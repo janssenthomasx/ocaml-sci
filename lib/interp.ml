@@ -22284,8 +22284,9 @@ and call_builtin it name args =
       in
       let ip = format_ipv6_bytes addr in
       let text =
-        "[" ^ ip ^ "]:" ^ string_of_int port
+        "[" ^ ip
         ^ (if scope <> 0 then "%" ^ string_of_int scope else "")
+        ^ "]:" ^ string_of_int port
       in
       if String.length text > cap then VInt 0L
       else begin

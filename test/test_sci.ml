@@ -6158,6 +6158,28 @@ L_N:\n\
     return 1\n\
 "
 
+(* url/ip/time P0: set_field minute keeps seconds; v6 scope inside brackets *)
+let iptime_src =
+  prog
+    ("@extern sa_time_set_field(ms: i64, field: u64, value: i64) -> i64\n"
+     ^ "@extern sa_net_socket_addr_v6_parse_ascii(&text: ptr, text_len: u64, &out: ptr) -> i32\n"
+     ^ "@extern sa_net_socket_addr_v6_format_ascii(&addr: ptr, &out: ptr, cap: u64, &out_len: ptr) -> i32\n"
+     ^ "@const ADDR = utf8:\"[fe80::1%5]:80\"\n"
+     ^ "@chk(v: i64, want: i64) -> i64:\nL_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\nL_Y:\n    !ok\n    return 1\nL_N:\n    !ok\n    return 0\n"
+     ^ "@chkb(&p: ptr, idx: i64, want: i64) -> i64:\nL_E:\n    q = ptr_add p, idx\n    v = load q+0 as u8\n    !q\n    !idx\n    !p\n    c = call @chk(v, want)\n    !v\n    !want\n    return c\n"
+     ^ "@main() -> i32:\nL_E:\n    cnt = 0 as i64\n    addr = alloc 32\n    buf = alloc 64\n    olen = alloc 8\n"
+     ^ "    r = call @sa_time_set_field(45296789, 4, 0)\n    c = call @chk(r, 43256789)\n    cnt = add cnt, c\n    !c\n    !r\n"
+     ^ "    v = call @sa_net_socket_addr_v6_parse_ascii(&ADDR, 14, &addr)\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    !v\n"
+     ^ "    v = call @sa_net_socket_addr_v6_format_ascii(&addr, &buf, 64, &olen)\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    !v\n"
+     ^ "    iv = load olen+0 as i64\n    c = call @chk(iv, 14)\n    cnt = add cnt, c\n    !c\n    !iv\n"
+     ^ "    c = call @chkb(&buf, 8, 37)\n    cnt = add cnt, c\n    !c\n"
+     ^ "    c = call @chkb(&buf, 9, 53)\n    cnt = add cnt, c\n    !c\n"
+     ^ "    c = call @chkb(&buf, 10, 93)\n    cnt = add cnt, c\n    !c\n"
+     ^ "    c = call @chkb(&buf, 11, 58)\n    cnt = add cnt, c\n    !c\n"
+     ^ "    v = call @sa_net_socket_addr_v6_parse_ascii(&buf, 14, &addr)\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    !v\n"
+     ^ "    !addr\n    !buf\n    !olen\n    ok = eq cnt, 9\n    !cnt\n    br ok -> L_Y, L_N\nL_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n")
+
+
 let test_interp () =
   expect_run "hello print"
     (prog "@main() -> i32:\nL_E:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n")
@@ -6275,6 +6297,7 @@ let test_interp () =
   expect_run "malformed negative table interp" malformed_src 0 "ok\n";
   expect_run "toml scalar hardening interp" tomlscalar_src 0 "ok\n";
   expect_run "multipart interp" multipart_src 0 "ok\n";
+  expect_run "ip/time p0 interp" iptime_src 0 "ok\n";
   expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
   expect_run "peer helpers interp" peer_src 0 "ok\n";
   expect_run "probe surface interp" probe_src 0 "ok\n";
@@ -11585,6 +11608,7 @@ let test_asm_e2e () =
         ("malformed", malformed_src, 0, "ok\n");
         ("tomlscalar", tomlscalar_src, 0, "ok\n");
         ("multipart", multipart_src, 0, "ok\n");
+        ("iptime", iptime_src, 0, "ok\n");
         ("tls", tls_src, 0, "ok\n");
         ("peer", peer_src, 0, "ok\n");
         ("probe", probe_src, 0, "ok\n");
