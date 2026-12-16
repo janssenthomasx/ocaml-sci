@@ -11627,7 +11627,7 @@ and call_builtin it name args =
   | "sa_std_quic_buffer_data" | "sa_std_dtls_buffer_data" |
     "sa_std_tls_server_buffer_data" | "sa_std_http2_buffer_data" |
     "sa_std_ws_client_buffer_data" | "sa_std_tls_client_buffer_data" |
-    "sa_std_tls_shaped_buffer_data" ->
+    "sa_std_tls_shaped_buffer_data" | "sa_std_ssh_buffer_data" ->
       let fam =
         match name with
         | "sa_std_quic_buffer_data" -> "quic"
@@ -11636,6 +11636,7 @@ and call_builtin it name args =
         | "sa_std_http2_buffer_data" -> "http2"
         | "sa_std_tls_client_buffer_data" -> "tls_client"
         | "sa_std_tls_shaped_buffer_data" -> "tls_shaped"
+        | "sa_std_ssh_buffer_data" -> "ssh"
         | _ -> "ws_client"
       in
       let h = Int64.to_int (to_int64 (need 0)) in
@@ -11645,7 +11646,7 @@ and call_builtin it name args =
   | "sa_std_quic_buffer_len" | "sa_std_dtls_buffer_len" |
     "sa_std_tls_server_buffer_len" | "sa_std_http2_buffer_len" |
     "sa_std_ws_client_buffer_len" | "sa_std_tls_client_buffer_len" |
-    "sa_std_tls_shaped_buffer_len" ->
+    "sa_std_tls_shaped_buffer_len" | "sa_std_ssh_buffer_len" ->
       let fam =
         match name with
         | "sa_std_quic_buffer_len" -> "quic"
@@ -11654,6 +11655,7 @@ and call_builtin it name args =
         | "sa_std_http2_buffer_len" -> "http2"
         | "sa_std_tls_client_buffer_len" -> "tls_client"
         | "sa_std_tls_shaped_buffer_len" -> "tls_shaped"
+        | "sa_std_ssh_buffer_len" -> "ssh"
         | _ -> "ws_client"
       in
       let h = Int64.to_int (to_int64 (need 0)) in
@@ -11684,6 +11686,47 @@ and call_builtin it name args =
         | _ -> VInt (-22L)
       end
 
+  | "sa_std_ssh_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.probe_buffers h with
+       | Some (f, _) when f = "ssh" ->
+           Hashtbl.remove it.probe_buffers h;
+           VInt 0L
+       | _ -> VInt 2L)
+  | "sa_std_ssh_supported" ->
+      if to_int64 (need 0) = 0L then VInt 1L
+      else begin
+        mem_store it (need 0) U32 (VInt 0L);
+        VInt 0L
+      end
+  | "sa_std_ssh_client_connect" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        VInt 8L
+      end
+  | "sa_std_ssh_server_listen" ->
+      if to_int64 (need 5) = 0L then VInt 1L
+      else begin
+        mem_store it (need 5) U64 (VInt 0L);
+        VInt 8L
+      end
+  | "sa_std_ssh_server_accept" | "sa_std_ssh_server_channel_accept" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        VInt 2L
+      end
+  | "sa_std_ssh_hostkey_fingerprint" | "sa_std_ssh_auth_password"
+  | "sa_std_ssh_auth_keyfile" | "sa_std_ssh_exec"
+  | "sa_std_ssh_sftp_read" | "sa_std_ssh_sftp_write"
+  | "sa_std_ssh_sftp_stat" | "sa_std_ssh_session_close"
+  | "sa_std_ssh_server_bind_close" | "sa_std_ssh_server_auth_next"
+  | "sa_std_ssh_server_auth_accept" | "sa_std_ssh_server_auth_deny"
+  | "sa_std_ssh_server_channel_exec" | "sa_std_ssh_channel_write"
+  | "sa_std_ssh_channel_read" | "sa_std_ssh_channel_send_exit"
+  | "sa_std_ssh_channel_close" | "sa_std_ssh_server_session_close" ->
+      VInt 2L
   | "sa_netx_init" ->
       let cap = to_int64 (need 0) in
       let reactors = Int64.to_int (to_int64 (need 1)) in
