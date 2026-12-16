@@ -1981,6 +1981,123 @@ and call_builtin it name args =
         | None -> 0
       in
       VInt (Int64.of_int n)
+  | "sa_io_stdin" -> VInt 1L
+  | "sa_io_stdout" -> VInt 2L
+  | "sa_io_stderr" -> VInt 3L
+  | "sa_io_write" | "sa_io_write_all" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let blen = Int64.to_int (to_int64 (need 2)) in
+      let data = bytes_of_ptr it (need 1) blen in
+      if h < 1 || h > 3 then VInt 2L
+      else begin
+        (match h with
+         | 2 -> it.stdout_cb data
+         | 3 -> it.stderr_cb data
+         | _ ->
+             (try ignore (Unix.write Unix.stdout (Bytes.of_string data) 0 blen)
+              with _ -> ()));
+        if name = "sa_io_write" then begin
+          (match arg 3 with
+           | Some ptr -> mem_store it ptr U64 (VInt (Int64.of_int blen))
+           | None -> ());
+          VInt 0L
+        end
+        else VInt 0L
+      end
+  | "sa_io_read" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      if h <> 1 then VInt 2L
+      else begin
+        let buf = Bytes.create cap in
+        let n = try Unix.read Unix.stdin buf 0 cap with _ -> 0 in
+        if n > 0 then mem_copy_in it (need 1) (Bytes.sub_string buf 0 n);
+        (match arg 3 with
+         | Some ptr -> mem_store it ptr U64 (VInt (Int64.of_int n))
+         | None -> ());
+        VInt 0L
+      end
+  | "sa_io_read_exact" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      if h <> 1 then VInt 2L
+      else begin
+        let buf = Buffer.create len in
+        let got = ref 0 in
+        let failed = ref false in
+        while !got < len && not !failed do
+          let chunk = Bytes.create (len - !got) in
+          let n = try Unix.read Unix.stdin chunk 0 (len - !got) with _ -> 0 in
+          if n <= 0 then failed := true
+          else begin
+            Buffer.add_substring buf (Bytes.sub_string chunk 0 n) 0 n;
+            got := !got + n
+          end
+        done;
+        if !failed then VInt 6L
+        else begin
+          mem_copy_in it (need 1) (Buffer.contents buf);
+          VInt 0L
+        end
+      end
+  | "sa_io_read_line" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let maxb = Int64.to_int (to_int64 (need 1)) in
+      if h <> 1 then VInt 2L
+      else begin
+        let buf = Buffer.create 256 in
+        let done_ = ref false in
+        while not !done_ && Buffer.length buf < maxb do
+          let one = Bytes.create 1 in
+          let n = try Unix.read Unix.stdin one 0 1 with _ -> 0 in
+          if n <= 0 then done_ := true
+          else begin
+            Buffer.add_char buf (Bytes.get one 0);
+            if Bytes.get one 0 = '\n' then done_ := true
+          end
+        done;
+        let hv = fmt_new it (Buffer.contents buf) in
+        mem_store it (need 2) U64 hv;
+        VInt 0L
+      end
+  | "sa_io_buffer_data" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> intern_text it s
+       | None -> null_ptr)
+  | "sa_io_buffer_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> VInt (Int64.of_int (String.length s))
+       | None -> VInt 0L)
+  | "sa_io_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.fmt_buffers h;
+      VInt 0L
+  | "sa_io_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h >= 1 && h <= 3 then VInt 0L else VInt 2L
+  | "sa_io_flush" -> VInt 0L
+  | "sa_io_writev_all" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let count = Int64.to_int (to_int64 (need 2)) in
+      let stride = Int64.to_int (to_int64 (need 3)) in
+      if h < 1 || h > 3 || stride < 16 then VInt 2L
+      else begin
+        let base = need 1 in
+        let rec go i =
+          if i >= count then VInt 0L
+          else begin
+            let off = i * stride in
+            let len2 = Int64.to_int (load_u64 base (off + 8)) in
+            let pv = mem_load it (ptr_add base off) Ptr in
+            let data = bytes_of_ptr it pv len2 in
+            if h = 2 then it.stdout_cb data else if h = 3 then it.stderr_cb data;
+            go (i + 1)
+          end
+        in
+        go 0
+      end
   | "sa_http_client_new" ->
       let h = !(it.next_handle) in
       incr it.next_handle;
