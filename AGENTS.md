@@ -14,9 +14,7 @@
 ## 工具链
 
 ```bash
-# 依赖: OCaml 4.14.x, dune >= 3.0
-# 当前工具链: opam switch 4.14.2 (系统 apt 4.14.1 亦可, 源码兼容)
-eval $(opam env --switch=4.14.2)
+# 依赖: OCaml >= 4.14, dune >= 3.0 （Ubuntu: apt install ocaml dune）
 dune build            # 库 + sa 可执行文件 + 测试
 dune exec -- sa --help
 # 单元测试（89 项，含 ASM 端到端 spot check，需 as/ld 在 PATH）
