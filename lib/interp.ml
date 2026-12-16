@@ -21227,6 +21227,355 @@ and call_builtin it name args =
         VInt 0L
       end
       else VInt 1L
+  | "sa_http_client_sse_turn" | "sa_http_client_sse_turn_ex" ->
+      let ex = name = "sa_http_client_sse_turn_ex" in
+      if to_int64 (need 7) = 0L || to_int64 (need 8) = 0L
+         || to_int64 (need 9) = 0L || to_int64 (need 10) = 0L
+      then VInt 2L
+      else begin
+        mem_store it (need 7) U64 (VInt 0L);
+        mem_store it (need 8) U64 (VInt 0L);
+        mem_store it (need 9) U64 (VInt 0L);
+        mem_store it (need 10) U64 (VInt 0L);
+        if ex && to_int64 (need 11) <> 0L && to_int64 (need 12) <> 0L then begin
+          mem_store it (need 11) U64 (VInt 0L);
+          mem_store it (need 12) U64 (VInt 0L)
+        end;
+        if ex && to_int64 (need 13) <> 0L && to_int64 (need 14) <> 0L then begin
+          mem_store it (need 13) U64 (VInt 0L);
+          mem_store it (need 14) U64 (VInt 0L)
+        end;
+        if to_int64 (need 0) = 0L then VInt 2L
+        else
+          let url =
+            bytes_of_ptr it (need 0) (Int64.to_int (to_int64 (need 1)))
+          in
+          let body_len = Int64.to_int (to_int64 (need 3)) in
+          let body =
+            if body_len = 0 || to_int64 (need 2) = 0L then ""
+            else bytes_of_ptr it (need 2) body_len
+          in
+          let headers = ref [] in
+          if to_int64 (need 4) <> 0L then begin
+            let key =
+              bytes_of_ptr it (need 4) (Int64.to_int (to_int64 (need 5)))
+            in
+            headers := ("Authorization", "Bearer " ^ key) :: !headers
+          end;
+          headers :=
+            ("Accept", "text/event-stream")
+            :: ("Content-Type", "application/json") :: !headers;
+          let req =
+            { hr_method = 2; hr_url = url; hr_headers = ref !headers;
+              hr_body = ref body; hr_proxy = None;
+              hr_max = ref (16 * 1024 * 1024) }
+          in
+          let api_mode = to_int64 (need 6) in
+          (try
+             let resp = http_do_request req in
+             if resp.hrp_status <> 200 then VInt 2L
+             else begin
+               let text = Buffer.create 256 in
+               let reasoning = Buffer.create 64 in
+               let usage = ref "" in
+               let calls = ref [] in
+               let active = ref [] in
+               let stream_done = ref false in
+               let jget obj key =
+                 if obj.jk <> 7 then None
+                 else List.assoc_opt key !(obj.jo)
+               in
+               let jstr = function
+                 | Some v when v.jk = 5 -> Some v.js
+                 | _ -> None
+               in
+               let find_active key =
+                 List.find_opt (fun (k, _, _, _) -> k = key) !active
+               in
+               let finalize_key key =
+                 match find_active key with
+                 | None -> ()
+                 | Some ((_, cid, nm, args) as entry) ->
+                     active := List.filter (fun e -> e != entry) !active;
+                     if nm <> "" then calls := !calls @ [ (cid, nm, !args) ]
+               in
+               let capture_usage payload =
+                 let key = "\"usage\"" in
+                 let n = String.length payload in
+                 let rec search i =
+                   if i + String.length key > n then ()
+                   else if String.sub payload i (String.length key) = key then begin
+                     let j = ref (i + String.length key) in
+                     while !j < n && (payload.[!j] = ' ' || payload.[!j] = '\t') do
+                       incr j
+                     done;
+                     if !j < n && payload.[!j] = ':' then begin
+                       incr j;
+                       while !j < n && (payload.[!j] = ' ' || payload.[!j] = '\t') do
+                         incr j
+                       done;
+                       if !j < n && payload.[!j] = '{' then begin
+                         let depth = ref 0 in
+                         let in_str = ref false in
+                         let esc = ref false in
+                         let k = ref !j in
+                         let found = ref false in
+                         while !k < n && not !found do
+                           let c = payload.[!k] in
+                           if !in_str then begin
+                             if !esc then esc := false
+                             else if c = '\\' then esc := true
+                             else if c = '"' then in_str := false
+                           end
+                           else if c = '"' then in_str := true
+                           else if c = '{' then incr depth
+                           else if c = '}' then begin
+                             decr depth;
+                             if !depth = 0 then begin
+                               usage := String.sub payload !j (!k - !j + 1);
+                               found := true
+                             end
+                           end;
+                           incr k
+                         done
+                       end
+                       else search (i + String.length key)
+                     end
+                     else search (i + String.length key)
+                   end
+                   else search (i + 1)
+                 in
+                 search 0
+               in
+               let handle_event payload =
+                 capture_usage payload;
+                 match json_parse_document payload with
+                 | None -> ()
+                 | Some root ->
+                     if api_mode = 0L then begin
+                       match jstr (jget root "type") with
+                       | Some "response.output_text.delta" ->
+                           (match jstr (jget root "delta") with
+                            | Some ds ->
+                                print_string ds; flush stdout;
+                                Buffer.add_string text ds
+                            | None -> ())
+                       | Some "response.reasoning_summary_text.delta"
+                       | Some "response.reasoning_text.delta" ->
+                           (match jstr (jget root "delta") with
+                            | Some ds -> Buffer.add_string reasoning ds
+                            | None -> ())
+                       | Some "response.output_item.added" ->
+                           (match jget root "item" with
+                            | Some item
+                              when jstr (jget item "type")
+                                   = Some "function_call" ->
+                                let cid =
+                                  Option.value (jstr (jget item "call_id"))
+                                    ~default:""
+                                in
+                                let nm =
+                                  Option.value (jstr (jget item "name"))
+                                    ~default:""
+                                in
+                                finalize_key cid;
+                                active :=
+                                  !active @ [ (cid, cid, nm, ref "") ]
+                            | _ -> ())
+                       | Some "response.function_call_arguments.delta" ->
+                           let target =
+                             match jstr (jget root "item_id") with
+                             | Some ids -> find_active ids
+                             | None -> None
+                           in
+                           let target =
+                             match target with
+                             | Some _ -> target
+                             | None ->
+                                 (match List.rev !active with
+                                  | x :: _ -> Some x
+                                  | [] -> None)
+                           in
+                           (match (target, jstr (jget root "delta")) with
+                            | Some (_, _, _, args), Some ds ->
+                                args := !args ^ ds
+                            | _ -> ())
+                       | Some "response.completed" -> stream_done := true
+                       | _ -> ()
+                     end
+                     else begin
+                       match jget root "choices" with
+                       | Some carr when carr.jk = 6 && !(carr.ja) <> [] ->
+                           let choice = List.hd !(carr.ja) in
+                           (match jget choice "delta" with
+                            | Some delta ->
+                                (match jstr (jget delta "content") with
+                                 | Some cs ->
+                                     print_string cs; flush stdout;
+                                     Buffer.add_string text cs
+                                 | None -> ());
+                                (match jstr (jget delta "reasoning") with
+                                 | Some rs -> Buffer.add_string reasoning rs
+                                 | None -> ());
+                                (match jstr (jget delta "reasoning_content") with
+                                 | Some rs -> Buffer.add_string reasoning rs
+                                 | None -> ());
+                                (match jget delta "tool_calls" with
+                                 | Some tcarr when tcarr.jk = 6 ->
+                                     List.iter
+                                       (fun tc ->
+                                         let idx =
+                                           match jget tc "index" with
+                                           | Some v when v.jk = 2 ->
+                                               Int64.to_string v.ji
+                                           | _ -> "0"
+                                         in
+                                         match jstr (jget tc "id") with
+                                         | Some ids ->
+                                             finalize_key idx;
+                                             let func = jget tc "function" in
+                                             let nm =
+                                               match func with
+                                               | Some f ->
+                                                   Option.value
+                                                     (jstr (jget f "name"))
+                                                     ~default:""
+                                               | None -> ""
+                                             in
+                                             let ag =
+                                               match func with
+                                               | Some f ->
+                                                   Option.value
+                                                     (jstr
+                                                        (jget f "arguments"))
+                                                     ~default:""
+                                               | None -> ""
+                                             in
+                                             active :=
+                                               !active
+                                               @ [ (idx, ids, nm, ref ag) ]
+                                         | None ->
+                                             (match
+                                                ( find_active idx,
+                                                  jget tc "function" )
+                                              with
+                                              | Some (_, _, _, args), Some f ->
+                                                  (match
+                                                     jstr
+                                                       (jget f "arguments")
+                                                   with
+                                                   | Some ds ->
+                                                       args := !args ^ ds
+                                                   | None -> ())
+                                              | _ -> ()))
+                                       !(tcarr.ja)
+                                 | _ -> ())
+                            | None -> ())
+                       | _ -> ()
+                     end
+               in
+               let process_event ev =
+                 let parts = ref [] in
+                 let is_done = ref false in
+                 List.iter
+                   (fun line ->
+                     let trimmed = trim_ws_t line in
+                     if Util.starts_with trimmed "data:" then begin
+                       let d =
+                         trim_ws_t
+                           (String.sub trimmed 5 (String.length trimmed - 5))
+                       in
+                       if d = "[DONE]" then is_done := true
+                       else parts := !parts @ [ d ]
+                     end)
+                   (String.split_on_char '\n' ev);
+                 if !is_done then stream_done := true
+                 else if !parts <> [] then
+                   handle_event (String.concat "\n" !parts)
+               in
+               let body_text = resp.hrp_body in
+               let rec split_events s =
+                 if !stream_done then ()
+                 else
+                   let find_delim () =
+                     let n = String.length s in
+                     let rec go i =
+                       if i + 1 >= n then None
+                       else if s.[i] = '\n' && s.[i + 1] = '\n' then
+                         Some (i, 2)
+                       else if
+                         i + 3 < n && s.[i] = '\r' && s.[i + 1] = '\n'
+                         && s.[i + 2] = '\r' && s.[i + 3] = '\n'
+                       then Some (i, 4)
+                       else go (i + 1)
+                     in
+                     go 0
+                   in
+                   match find_delim () with
+                   | Some (pos, dlen) ->
+                       process_event (String.sub s 0 pos);
+                       split_events
+                         (String.sub s (pos + dlen)
+                            (String.length s - pos - dlen))
+                   | None -> if s <> "" then process_event s
+               in
+               split_events body_text;
+               List.iter
+                 (fun (_, cid, nm, args) ->
+                   if nm <> "" then calls := !calls @ [ (cid, nm, !args) ])
+                 !active;
+               print_string "\n"; flush stdout;
+               let escape s =
+                 let buf = Buffer.create (String.length s + 8) in
+                 String.iter
+                   (fun c ->
+                     match c with
+                     | '"' -> Buffer.add_string buf "\\\""
+                     | '\\' -> Buffer.add_string buf "\\\\"
+                     | '\n' -> Buffer.add_string buf "\\n"
+                     | '\r' -> Buffer.add_string buf "\\r"
+                     | '\t' -> Buffer.add_string buf "\\t"
+                     | _ -> Buffer.add_char buf c)
+                   s;
+                 Buffer.contents buf
+               in
+               let calls_json =
+                 "["
+                 ^ String.concat ","
+                     (List.map
+                        (fun (cid, nm, args) ->
+                          "{\"call_id\":\"" ^ escape cid
+                          ^ "\",\"name\":\"" ^ escape nm
+                          ^ "\",\"args\":\"" ^ escape args ^ "\"}")
+                        !calls)
+                 ^ "]"
+               in
+               let text_s = Buffer.contents text in
+               mem_store it (need 7) Ptr (intern_text it text_s);
+               mem_store it (need 8) U64
+                 (VInt (Int64.of_int (String.length text_s)));
+               mem_store it (need 9) Ptr (intern_text it calls_json);
+               mem_store it (need 10) U64
+                 (VInt (Int64.of_int (String.length calls_json)));
+               if ex && to_int64 (need 11) <> 0L && to_int64 (need 12) <> 0L
+               then begin
+                 mem_store it (need 11) Ptr (intern_text it !usage);
+                 mem_store it (need 12) U64
+                   (VInt (Int64.of_int (String.length !usage)))
+               end;
+               if ex && to_int64 (need 13) <> 0L && to_int64 (need 14) <> 0L
+               then begin
+                 let reasoning_s = Buffer.contents reasoning in
+                 mem_store it (need 13) Ptr (intern_text it reasoning_s);
+                 mem_store it (need 14) U64
+                   (VInt (Int64.of_int (String.length reasoning_s)))
+               end;
+               if !calls <> [] then VInt 1L else VInt 0L
+             end
+           with _ -> VInt 2L)
+      end
+  | "sa_http_client_sse_turn_free" -> VInt 0L
+  | "sa_http_client_sse_turn_free_all" -> VInt 0L
   | "sa_http_websocket_read_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_ws h with
