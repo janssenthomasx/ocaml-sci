@@ -10152,9 +10152,10 @@ let test_asm_e2e () =
        (try
          let m = Compile.load_source ~filename:"<asm-test>" src in
          ignore (Compile.verify m);
-         let spath = Filename.concat dir (name ^ ".s") in
-         let opath = Filename.concat dir (name ^ ".o") in
-         let bpath = Filename.concat dir (name ^ ".bin") in
+         let fname = String.map (fun ch -> if ch = ' ' then '_' else ch) name in
+         let spath = Filename.concat dir (fname ^ ".s") in
+         let opath = Filename.concat dir (fname ^ ".o") in
+         let bpath = Filename.concat dir (fname ^ ".bin") in
          let oc = open_out spath in
          output_string oc (Emit_asm.emit_asm m);
          close_out oc;
@@ -10613,7 +10614,8 @@ let test_pg () =
               (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
           end
         with e -> report ("pg asm " ^ mode) false (Printexc.to_string e));
-       (try Unix.kill pid Sys.sigkill with _ -> ());
+   
+    (try Unix.kill pid Sys.sigkill with _ -> ());
        (try ignore (Unix.waitpid [] pid) with _ -> ());
        (try close_in ic with _ -> ()))
     [ "trust"; "clear"; "md5"; "scram" ]
@@ -11820,9 +11822,13 @@ srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(('127.0.0.1', 0))
 srv.listen(5)
 print(srv.getsockname()[1], flush=True)
-for _ in range(2):
+for _ in range(10):
     conn, _ = srv.accept()
-    ss = ctx.wrap_socket(conn, server_side=True)
+    try:
+        ss = ctx.wrap_socket(conn, server_side=True)
+    except Exception:
+        conn.close()
+        continue
     req = b''
     while b'\r\n\r\n' not in req:
         chunk = ss.recv(4096)
@@ -11835,6 +11841,11 @@ for _ in range(2):
             key = line.split(':', 1)[1].strip()
     accept = base64.b64encode(hashlib.sha1(
         (key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+    if b'/bad101' in req.split(b'\r\n')[0]:
+        ss.sendall(('HTTP/1.1 101 Switching Protocols\r\n'
+                    'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n').encode())
+        ss.close()
+        continue
     ss.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
                 'Connection: Upgrade\r\nSec-WebSocket-Accept: ' + accept +
                 '\r\n\r\n').encode())
@@ -12028,6 +12039,175 @@ let test_wss_client () =
            (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
        end
      with e -> report "wss client asm" false (Printexc.to_string e));
+    (* wss v2 surface: connect_v2 over TLS, poll_v2 readable,
+       read_v2 echo; -100 verify passthrough without CA;
+       101 without Upgrade/Connection headers rejected. *)
+    let subst src url =
+      replace_all
+        (replace_all
+           (replace_all
+              (replace_all src "URL_PLACEHOLDER" url)
+              "URLLEN_PLACEHOLDER" (string_of_int (String.length url)))
+           "CAPATH_PLACEHOLDER" cert)
+        "CAPATHLEN_PLACEHOLDER" (string_of_int (String.length cert))
+    in
+    let run_both name src =
+      (try expect_run (name ^ " interp") src 0 "ok\n"
+       with e -> report (name ^ " interp") false (Printexc.to_string e));
+      (try
+         let m = Compile.load_source ~filename:("<" ^ name ^ "-asm>") src in
+         ignore (Compile.verify m);
+         let fname = String.map (fun ch -> if ch = ' ' then '_' else ch) name in
+         let spath = Filename.concat dir (fname ^ ".s") in
+         let opath = Filename.concat dir (fname ^ ".o") in
+         let bpath = Filename.concat dir (fname ^ ".bin") in
+         let oc = open_out spath in
+         output_string oc (Emit_asm.emit_asm m);
+         close_out oc;
+         let build =
+           Sys.command
+             (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+         in
+         if build <> 0 then report (name ^ " asm") false "as/ld failed"
+         else begin
+           let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+           let buf = Buffer.create 64 in
+           (try while true do Buffer.add_channel buf ic2 128 done
+            with End_of_file -> ());
+           let status = Unix.close_process_in ic2 in
+           let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+           report (name ^ " asm")
+             (code = 0 && Buffer.contents buf = "ok\n")
+             (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+         end
+       with e -> report (name ^ " asm") false (Printexc.to_string e))
+    in
+    let chk = {|
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+|} in
+    let tail = {|
+    done = eq cnt, CNT_PLACEHOLDER
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(ERR_MSG, 4)
+    return 1
+|} in
+    let v2_src =
+      "@const URL = utf8:\"URL_PLACEHOLDER\"\n"
+      ^ "@const CAPATH = utf8:\"CAPATH_PLACEHOLDER\"\n"
+      ^ "@const MSG = utf8:\"hello-wss\"\n"
+      ^ "@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n"
+      ^ "@extern sa_http_client_new_v2(use_tls: u8, &ca: ptr, ca_len: u64, &out: ptr) -> u32\n"
+      ^ "@extern sa_http_client_websocket_connect_v2(client: ptr, &url: ptr, url_len: u64, timeout_ms: u32, &out_ws: ptr) -> u32\n"
+      ^ "@extern sa_http_websocket_poll_v2(ws: ptr, interests: u32, timeout_ms: u32, &out_events: ptr) -> u32\n"
+      ^ "@extern sa_http_websocket_read_v2(ws: ptr, max_len: u64, &out_op: ptr, &out_ptr: ptr, &out_len: ptr) -> u32\n"
+      ^ "@extern sa_http_websocket_write_v2(ws: ptr, opcode: u8, &data: ptr, data_len: u64, &out_written: ptr) -> u32\n"
+      ^ "@extern sa_http_websocket_close_v2(ws: ptr, code: u16, &reason: ptr, reason_len: u64) -> u32\n"
+      ^ "@extern sa_http_websocket_free_v2(ws: ptr) -> u32\n"
+      ^ "@extern sa_print_bytes(msg: ptr, len: u64) -> void\n"
+      ^ chk
+      ^ "@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n"
+      ^ "    slot = alloc 8\n"
+      ^ "    r = call @sa_http_client_new_v2(1, &CAPATH, CAPATHLEN_PLACEHOLDER, &slot)\n"
+      ^ "    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n"
+      ^ "    client = load slot+0 as i64\n"
+      ^ "    r = call @sa_http_client_websocket_connect_v2(client, &URL, URLLEN_PLACEHOLDER, 5000, &slot)\n"
+      ^ "    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n"
+      ^ "    ws = load slot+0 as i64\n"
+      ^ "    r = call @sa_http_websocket_write_v2(ws, 1, &MSG, 9, &slot)\n"
+      ^ "    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n"
+      ^ "    r = call @sa_http_websocket_poll_v2(ws, 1, 5000, &slot)\n"
+      ^ "    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n"
+      ^ "    ev = load slot+0 as u32\n"
+      ^ "    c = call @chk(ev, 1)\n    cnt = add cnt, c\n    !c\n    !ev\n"
+      ^ "    op = alloc 8\n    dp = alloc 8\n    dl = alloc 8\n"
+      ^ "    r = call @sa_http_websocket_read_v2(ws, 4096, &op, &dp, &dl)\n"
+      ^ "    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n"
+      ^ "    n = load dl+0 as i64\n"
+      ^ "    c = call @chk(n, 14)\n    cnt = add cnt, c\n    !c\n    !n\n"
+      ^ "    r = call @sa_http_websocket_close_v2(ws, 1000, &MSG, 0)\n"
+      ^ "    r = call @sa_http_websocket_free_v2(ws)\n"
+      ^ "    !client\n    !ws\n    !op\n    !dp\n    !dl\n    !slot\n"
+      ^ replace_all tail "CNT_PLACEHOLDER" "7"
+    in
+    run_both "wss v2" (subst v2_src url);
+    let verify_src =
+      "@const URL = utf8:\"URL_PLACEHOLDER\"\n"
+      ^ "@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n"
+      ^ "@extern sa_std_ws_client_connect(&url: ptr, url_len: u64, &out: ptr) -> i32\n"
+      ^ "@extern sa_print_bytes(msg: ptr, len: u64) -> void\n"
+      ^ chk
+      ^ "@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n"
+      ^ "    slot = alloc 8\n"
+      ^ "    r = call @sa_std_ws_client_connect(&URL, URLLEN_PLACEHOLDER, &slot)\n"
+      ^ "    c = call @chk(r, -100)\n    cnt = add cnt, c\n    !c\n"
+      ^ "    h = load slot+0 as i64\n"
+      ^ "    c = call @chk(h, 0)\n    cnt = add cnt, c\n    !c\n    !h\n    !slot\n"
+      ^ replace_all tail "CNT_PLACEHOLDER" "2"
+    in
+    let cert2 = Filename.concat dir "cert2.pem" in
+    let key2 = Filename.concat dir "key2.pem" in
+    let gen2 =
+      Sys.command
+        (Printf.sprintf
+           "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+            -nodes -subj /CN=localhost -addext \
+            subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
+           key2 cert2)
+    in
+    if gen2 <> 0 then report "wss verify interp" false "cert2 gen failed"
+    else begin
+      let (rd2, wr2) = Unix.pipe () in
+      let pid2 =
+        Unix.create_process "python3"
+          [| "python3"; script; cert2; key2 |]
+          Unix.stdin wr2 Unix.stderr
+      in
+      Unix.close wr2;
+      let ic2 = Unix.in_channel_of_descr rd2 in
+      let port2 = (try input_line ic2 with _ -> "0") in
+      run_both "wss verify"
+        (subst verify_src ("wss://localhost:" ^ port2 ^ "/chat"));
+      (try Unix.kill pid2 Sys.sigkill with _ -> ());
+      (try ignore (Unix.waitpid [] pid2) with _ -> ());
+      (try close_in ic2 with _ -> ())
+    end;
+    let bad101_src =
+      "@const URL = utf8:\"URL_PLACEHOLDER\"\n"
+      ^ "@const CAPATH = utf8:\"CAPATH_PLACEHOLDER\"\n"
+      ^ "@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n"
+      ^ "@extern sa_http_client_new_v2(use_tls: u8, &ca: ptr, ca_len: u64, &out: ptr) -> u32\n"
+      ^ "@extern sa_http_client_websocket_connect_v2(client: ptr, &url: ptr, url_len: u64, timeout_ms: u32, &out_ws: ptr) -> u32\n"
+      ^ "@extern sa_print_bytes(msg: ptr, len: u64) -> void\n"
+      ^ chk
+      ^ "@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n"
+      ^ "    slot = alloc 8\n"
+      ^ "    r = call @sa_http_client_new_v2(1, &CAPATH, CAPATHLEN_PLACEHOLDER, &slot)\n"
+      ^ "    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n"
+      ^ "    client = load slot+0 as i64\n"
+      ^ "    r = call @sa_http_client_websocket_connect_v2(client, &URL, URLLEN_PLACEHOLDER, 5000, &slot)\n"
+      ^ "    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n"
+      ^ "    h = load slot+0 as i64\n"
+      ^ "    c = call @chk(h, 0)\n    cnt = add cnt, c\n    !c\n    !h\n    !client\n    !slot\n"
+      ^ replace_all tail "CNT_PLACEHOLDER" "3"
+    in
+    run_both "wss bad101"
+      (subst bad101_src ("wss://localhost:" ^ port ^ "/bad101"));
     (try Unix.kill pid Sys.sigkill with _ -> ());
     (try ignore (Unix.waitpid [] pid) with _ -> ());
     (try close_in ic with _ -> ())
