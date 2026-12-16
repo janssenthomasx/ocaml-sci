@@ -14683,10 +14683,12 @@ and call_builtin it name args =
           mem_store it (need 5) U32 (VInt 0L);
         if to_int64 (need 6) <> 0L then
           mem_store it (need 6) U32 (VInt 0L);
-        let llen = Int64.to_int (to_int64 (need 1)) in
-        if to_int64 (need 0) = 0L || llen = 0 || llen > 64
+        let llen64 = to_int64 (need 1) in
+        let llen = Int64.to_int llen64 in
+        if to_int64 (need 0) = 0L || llen64 = 0L
+           || Int64.unsigned_compare llen64 64L > 0
            || to_int64 (need 2) = 0L
-           || to_int64 (need 3) > 0xFFFFFFFFL
+           || Int64.unsigned_compare (to_int64 (need 3)) 0xFFFFFFFFL > 0
            || not
                 (String.for_all
                    (fun c ->
@@ -14697,8 +14699,11 @@ and call_builtin it name args =
         else VInt 8L
       end
   | "sa_ts_parser_set_language" ->
-      let nlen = Int64.to_int (to_int64 (need 2)) in
-      if to_int64 (need 1) = 0L || nlen = 0 || nlen > 64 then VInt 1L
+      let nlen64 = to_int64 (need 2) in
+      let nlen = Int64.to_int nlen64 in
+      if to_int64 (need 1) = 0L || nlen64 = 0L
+         || Int64.unsigned_compare nlen64 64L > 0
+      then VInt 1L
       else if
         not
           (String.for_all
@@ -14711,7 +14716,8 @@ and call_builtin it name args =
       if to_int64 (need 3) = 0L then VInt 1L
       else begin
         mem_store it (need 3) U64 (VInt 0L);
-        if to_int64 (need 1) = 0L || to_int64 (need 2) > 0xFFFFFFFFL
+        if to_int64 (need 1) = 0L
+           || Int64.unsigned_compare (to_int64 (need 2)) 0xFFFFFFFFL > 0
         then VInt 1L
         else VInt 8L
       end
@@ -14720,25 +14726,32 @@ and call_builtin it name args =
       else if to_int64 (need 4) = 0L then VInt 1L
       else begin
         mem_store it (need 4) U64 (VInt 0L);
-        if to_int64 (need 2) = 0L || to_int64 (need 3) > 0xFFFFFFFFL
+        if to_int64 (need 2) = 0L
+           || Int64.unsigned_compare (to_int64 (need 3)) 0xFFFFFFFFL > 0
         then VInt 1L
         else VInt 8L
       end
-  | "sa_ts_tree_root" | "sa_ts_node_child_count"
-  | "sa_ts_node_named_child_count" | "sa_ts_node_parent"
-  | "sa_ts_node_is_named" | "sa_ts_node_is_missing" | "sa_ts_node_has_error"
-  | "sa_ts_query_pattern_count" | "sa_ts_query_capture_count" ->
+  | "sa_ts_tree_root" | "sa_ts_node_parent" ->
       if to_int64 (need 1) = 0L then VInt 1L
       else begin
         mem_store it (need 1) U64 (VInt 0L);
+        VInt 2L
+      end
+  | "sa_ts_node_child_count" | "sa_ts_node_named_child_count"
+  | "sa_ts_node_is_named" | "sa_ts_node_is_missing" | "sa_ts_node_has_error"
+  | "sa_ts_query_pattern_count" | "sa_ts_query_capture_count" ->
+      (* u32 out: only clear 4 bytes, do not clobber adjacent u32 *)
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U32 (VInt 0L);
         VInt 2L
       end
   | "sa_ts_node_byte_range" | "sa_ts_node_start_point"
   | "sa_ts_node_end_point" ->
       if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then VInt 1L
       else begin
-        mem_store it (need 1) U64 (VInt 0L);
-        mem_store it (need 2) U64 (VInt 0L);
+        mem_store it (need 1) U32 (VInt 0L);
+        mem_store it (need 2) U32 (VInt 0L);
         VInt 2L
       end
   | "sa_ts_node_child" ->
@@ -14752,7 +14765,7 @@ and call_builtin it name args =
       else begin
         mem_store it (need 3) U64 (VInt 0L);
         if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L
-           || to_int64 (need 2) > 64L
+           || Int64.unsigned_compare (to_int64 (need 2)) 64L > 0
         then VInt 1L
         else VInt 2L
       end
@@ -14761,21 +14774,25 @@ and call_builtin it name args =
          || to_int64 (need 3) = 0L
       then VInt 1L
       else begin
-        mem_store it (need 1) U64 (VInt 0L);
-        mem_store it (need 2) U64 (VInt 0L);
-        mem_store it (need 3) U64 (VInt 0L);
+        mem_store it (need 1) U32 (VInt 0L);
+        mem_store it (need 2) U32 (VInt 0L);
+        mem_store it (need 3) U32 (VInt 0L);
         VInt 2L
       end
   | "sa_ts_query_match_capture" ->
       if to_int64 (need 2) = 0L || to_int64 (need 3) = 0L then VInt 1L
       else begin
         mem_store it (need 2) U64 (VInt 0L);
-        mem_store it (need 3) U64 (VInt 0L);
+        mem_store it (need 3) U32 (VInt 0L);
         VInt 2L
       end
-  | "sa_ts_parser_free" | "sa_ts_tree_free" | "sa_ts_tree_sexp"
-  | "sa_ts_node_free" | "sa_ts_node_type" | "sa_ts_node_text"
-  | "sa_ts_query_free" | "sa_ts_query_capture_name"
+  (* buffer/copyOut four: handle checked first in sci, buffer validated
+     after; do not add buffer pre-checks here (would invert order) *)
+  | "sa_ts_tree_sexp" | "sa_ts_node_type" | "sa_ts_node_text"
+  | "sa_ts_query_capture_name" -> VInt 2L
+  | "sa_ts_parser_free" | "sa_ts_tree_free"
+  | "sa_ts_node_free"
+  | "sa_ts_query_free"
   | "sa_ts_query_cursor_free" | "sa_ts_query_exec" | "sa_ts_tree_edit" ->
       VInt 2L
   | "sa_mysql_supported" ->
