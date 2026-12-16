@@ -8,9 +8,15 @@
 #
 # Started by hand (no cron/systemd in this container):
 #   GIT_TOKEN=... setsid nohup tools/autopush.sh >/tmp/ocaml-sci-autopush.log 2>&1 &
-# Stop:
-#   pkill -f 'ocaml-sci/tools/autopush.sh'   (or kill the pid in autopush.pid)
+# Stop (use the pidfile; do NOT use pkill -f: it also matches the
+# caller's own shell command line and kills the invoking shell):
+#   kill "$(cat /tmp/ocaml-sci-autopush.pid)"
 set -u
+# CRITICAL: without pipefail, "dune build | tail | redact" reports the
+# exit code of `redact` (sed), so a failed build looks successful and
+# broken code gets committed. pipefail makes the pipeline fail if ANY
+# stage fails. (This bug shipped a non-building tree on 2026-12-16 03:04.)
+set -o pipefail
 
 REPO_DIR="/content/sa_all/ocaml-sci"
 INTERVAL=1800          # 30 minutes
