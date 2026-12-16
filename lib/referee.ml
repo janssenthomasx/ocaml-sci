@@ -311,16 +311,26 @@ let unlock_view st view_id =
          ((mask_of st parent land lnot (Cap.mask_locked_read lor Cap.mask_locked_mut))
           lor Cap.mask_active)
    end);
-  if not (is_const_origin st view_id) then
-    (match Hashtbl.find_opt st.children view_id with
-     | Some kids ->
-         List.iter
-           (fun kid ->
-              if iparent_of st kid = view_id then
-                set_mask st kid (Cap.mask_consumed))
-           kids;
-         Hashtbl.remove st.children view_id
-     | None -> ());
+   if not (is_const_origin st view_id) then
+     (match Hashtbl.find_opt st.children view_id with
+      | Some kids ->
+          (* derived addresses (ptr loads / ptr_adds from the view) outlive
+             the view as raw pointers: detach instead of consuming *)
+          List.iter
+            (fun kid ->
+               if iparent_of st kid = view_id then begin
+                 let r = row_of st kid in
+                 st.rows <-
+                   IntMap.add kid
+                     { r with
+                       mask = r.mask land lnot Cap.mask_interior_ptr;
+                       iparent = -1 }
+                     st.rows;
+                 set_flag st kid f_ephemeral
+               end)
+            kids;
+          Hashtbl.remove st.children view_id
+      | None -> ());
   set_mask st view_id (0)
 
 let move_check st fctx inst id ~escape_stack =
