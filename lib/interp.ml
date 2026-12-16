@@ -106,6 +106,20 @@ type fs_meta = {
   fm_blocks : int64;
 }
 
+type net_addr = {
+  na_ip : string; (* 4 or 16 network-order bytes *)
+  na_port : int;
+  na_v6 : bool;
+  na_scope : int64;
+  na_host : string;
+  na_sa : Unix.sockaddr option;
+}
+
+type net_addr_list = {
+  nal_addrs : net_addr list;
+  nal_idx : int ref;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -139,6 +153,12 @@ type interp = {
   fs_metas : (int, fs_meta) Hashtbl.t;
   fs_entries : (int, (string * int * int64) list) Hashtbl.t;
   fs_next : int ref;
+  net_addrs : (int, net_addr) Hashtbl.t;
+  net_addr_lists : (int, net_addr_list) Hashtbl.t;
+  net_listeners : (int, Unix.file_descr) Hashtbl.t;
+  net_streams : (int, Unix.file_descr) Hashtbl.t;
+  net_udps : (int, Unix.file_descr) Hashtbl.t;
+  net_stream_opts : (int, (string * int64) list) Hashtbl.t;
   next_handle : int ref;
   next_block : int ref;
   next_fmt : int ref;
@@ -188,6 +208,12 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       fs_metas = Hashtbl.create 16;
       fs_entries = Hashtbl.create 16;
       fs_next = ref 1000000;
+      net_addrs = Hashtbl.create 16;
+      net_addr_lists = Hashtbl.create 16;
+      net_listeners = Hashtbl.create 16;
+      net_streams = Hashtbl.create 16;
+      net_udps = Hashtbl.create 16;
+      net_stream_opts = Hashtbl.create 16;
       next_handle = ref 100000;
       next_block = ref 1;
       next_fmt = ref 1;
@@ -1975,6 +2001,424 @@ let fs_read_into it fd bufv cap =
     n
   end
 
+let parse_ipv4_ascii s =
+  let parts = String.split_on_char '.' s in
+  match parts with
+  | [ a; b; c; d ] ->
+      let parse_part p =
+        let n = String.length p in
+        if n = 0 || n > 3 then None
+        else if n > 1 && p.[0] = '0' then None
+        else begin
+          let v = ref 0 in
+          let ok = ref true in
+          String.iter
+            (fun ch ->
+               if ch < '0' || ch > '9' then ok := false
+               else v := !v * 10 + (Char.code ch - 48))
+            p;
+          if !ok && !v <= 255 then Some !v else None
+        end
+      in
+      (match (parse_part a, parse_part b, parse_part c, parse_part d) with
+       | Some w, Some x, Some y, Some z ->
+           Some (String.init 4 (fun i ->
+             Char.chr (match i with 0 -> w | 1 -> x | 2 -> y | _ -> z)))
+       | _ -> None)
+  | _ -> None
+
+let rec parse_ipv6_ascii s =
+  let n = String.length s in
+  let parse_hex_group str =
+    let m = String.length str in
+    if m = 0 || m > 4 then None
+    else begin
+      let v = ref 0 in
+      let ok = ref true in
+      String.iter
+        (fun ch ->
+           let d =
+             if ch >= '0' && ch <= '9' then Char.code ch - 48
+             else if ch >= 'a' && ch <= 'f' then Char.code ch - 87
+             else if ch >= 'A' && ch <= 'F' then Char.code ch - 55
+             else -1
+           in
+           if d < 0 then ok := false else v := !v * 16 + d)
+        str;
+      if !ok then Some !v else None
+    end
+  in
+  let hex_groups_of_parts parts =
+    let rec go acc = function
+      | [] -> Some (List.rev acc)
+      | p :: rest ->
+          (match parse_hex_group p with
+           | Some v -> go (v :: acc) rest
+           | None -> None)
+    in
+    go [] parts
+  in
+  let split_dbl s =
+    let rec find i =
+      if i + 1 >= n then -1
+      else if s.[i] = ':' && s.[i + 1] = ':' then i
+      else find (i + 1)
+    in
+    find 0
+  in
+  let finish groups =
+    if List.length groups <> 8 then None
+    else
+      Some
+        (String.init 16 (fun i ->
+           let g = List.nth groups (i / 2) in
+           Char.chr (if i mod 2 = 0 then g lsr 8 else g land 0xFF)))
+  in
+  let dbl = split_dbl s in
+  if dbl >= 0 && split_dbl_from s (dbl + 2) >= 0 then None
+  else if dbl >= 0 then begin
+    let left =
+      if dbl = 0 then [] else String.split_on_char ':' (String.sub s 0 dbl)
+    in
+    let right_str = String.sub s (dbl + 2) (n - dbl - 2) in
+    let right = if right_str = "" then [] else String.split_on_char ':' right_str in
+    let expand_side side =
+      (* last part may be ipv4 dotted *)
+      match side with
+      | [] -> Some []
+      | _ ->
+          let last = List.nth side (List.length side - 1) in
+          if String.contains last '.' then begin
+            match parse_ipv4_ascii last with
+            | None -> None
+            | Some ip4 ->
+                let hi =
+                  (Char.code ip4.[0] lsl 8) lor Char.code ip4.[1]
+                in
+                let lo =
+                  (Char.code ip4.[2] lsl 8) lor Char.code ip4.[3]
+                in
+                let init =
+                  match hex_groups_of_parts (List.rev (List.tl (List.rev side))) with
+                  | Some g -> Some g
+                  | None -> None
+                in
+                (match init with
+                 | Some g -> Some (g @ [ hi; lo ])
+                 | None -> None)
+          end
+          else hex_groups_of_parts side
+    in
+    (match (expand_side left, expand_side right) with
+     | Some lg, Some rg ->
+         let total = List.length lg + List.length rg in
+         if total > 7 then None
+         else begin
+           let zeros = List.init (8 - total) (fun _ -> 0) in
+           finish (lg @ zeros @ rg)
+         end
+     | _ -> None)
+  end
+  else begin
+    let parts = String.split_on_char ':' s in
+    (match expand_ipv6_tail parts with
+     | Some groups -> finish groups
+     | None -> None)
+  end
+
+and split_dbl_from s start =
+  let n = String.length s in
+  let rec find i =
+    if i + 1 >= n then -1
+    else if i >= start && s.[i] = ':' && s.[i + 1] = ':' then i
+    else find (i + 1)
+  in
+  find start
+
+and expand_ipv6_tail parts =
+  match parts with
+  | [] -> None
+  | _ ->
+      let last = List.nth parts (List.length parts - 1) in
+      if String.contains last '.' then begin
+        match parse_ipv4_ascii last with
+        | None -> None
+        | Some ip4 ->
+            let hi = (Char.code ip4.[0] lsl 8) lor Char.code ip4.[1] in
+            let lo = (Char.code ip4.[2] lsl 8) lor Char.code ip4.[3] in
+            let init_parts = List.rev (List.tl (List.rev parts)) in
+            let rec go acc = function
+              | [] -> Some (List.rev acc)
+              | p :: rest ->
+                  let m = String.length p in
+                  if m = 0 || m > 4 then None
+                  else begin
+                    let v = ref 0 and ok = ref true in
+                    String.iter
+                      (fun ch ->
+                         let d =
+                           if ch >= '0' && ch <= '9' then Char.code ch - 48
+                           else if ch >= 'a' && ch <= 'f' then Char.code ch - 87
+                           else if ch >= 'A' && ch <= 'F' then Char.code ch - 55
+                           else -1
+                         in
+                         if d < 0 then ok := false else v := !v * 16 + d)
+                      p;
+                    if !ok then go (!v :: acc) rest else None
+                  end
+            in
+            (match go [] init_parts with
+             | Some g -> Some (g @ [ hi; lo ])
+             | None -> None)
+      end
+      else begin
+        let rec go acc = function
+          | [] -> Some (List.rev acc)
+          | p :: rest ->
+              let m = String.length p in
+              if m = 0 || m > 4 then None
+              else begin
+                let v = ref 0 and ok = ref true in
+                String.iter
+                  (fun ch ->
+                     let d =
+                       if ch >= '0' && ch <= '9' then Char.code ch - 48
+                       else if ch >= 'a' && ch <= 'f' then Char.code ch - 87
+                       else if ch >= 'A' && ch <= 'F' then Char.code ch - 55
+                       else -1
+                     in
+                     if d < 0 then ok := false else v := !v * 16 + d)
+                  p;
+                if !ok then go (!v :: acc) rest else None
+              end
+        in
+        go [] parts
+      end
+
+let format_ipv6_bytes bytes16 =
+  let seg i =
+    (Char.code bytes16.[2 * i] lsl 8) lor Char.code bytes16.[2 * i + 1]
+  in
+  let segs = List.init 8 seg in
+  (* ipv4-mapped ::ffff:a.b.c.d *)
+  let is_mapped =
+    List.nth segs 0 = 0 && List.nth segs 1 = 0 && List.nth segs 2 = 0 &&
+    List.nth segs 3 = 0 && List.nth segs 4 = 0 && List.nth segs 5 = 0xFFFF
+  in
+  if is_mapped then
+    "::ffff:" ^ string_of_int (Char.code bytes16.[12]) ^ "."
+    ^ string_of_int (Char.code bytes16.[13]) ^ "."
+    ^ string_of_int (Char.code bytes16.[14]) ^ "."
+    ^ string_of_int (Char.code bytes16.[15])
+  else begin
+    (* longest run of >=2 zero segments (first) *)
+    let best_start = ref (-1) and best_len = ref 0 in
+    let cur_start = ref (-1) and cur_len = ref 0 in
+    for i = 0 to 7 do
+      if List.nth segs i = 0 then begin
+        if !cur_start < 0 then begin cur_start := i; cur_len := 1 end
+        else incr cur_len;
+        if !cur_len > !best_len then begin
+          best_len := !cur_len;
+          best_start := !cur_start
+        end
+      end
+      else begin
+        cur_start := -1;
+        cur_len := 0
+      end
+    done;
+    let hex v = Printf.sprintf "%x" v in
+    if !best_len < 2 then String.concat ":" (List.map hex segs)
+    else begin
+      let left = List.init !best_start (fun i -> hex (List.nth segs i)) in
+      let right_start = !best_start + !best_len in
+      let right =
+        List.init (8 - right_start) (fun i -> hex (List.nth segs (right_start + i)))
+      in
+      String.concat ":" left ^ "::" ^ String.concat ":" right
+    end
+  end
+
+let parse_port_ascii s =
+  let n = String.length s in
+  if n = 0 || n > 5 then None
+  else begin
+    let v = ref 0 and ok = ref true in
+    String.iter
+      (fun ch ->
+         if ch < '0' || ch > '9' then ok := false
+         else v := !v * 10 + (Char.code ch - 48))
+      s;
+    if !ok && !v <= 65535 then Some !v else None
+  end
+
+let net_resolve host port =
+  let from_addr_info ai =
+    match ai.Unix.ai_addr with
+    | Unix.ADDR_INET (addr, _) ->
+        let packed = Unix.string_of_inet_addr addr in
+        (match parse_ipv4_ascii packed with
+         | Some b4 ->
+             Some
+               { na_ip = b4; na_port = port; na_v6 = false; na_scope = 0L;
+                 na_host = host; na_sa = None }
+         | None -> None)
+    | sa ->
+        (try
+           let ni =
+             Unix.getnameinfo sa [ Unix.NI_NUMERICHOST; Unix.NI_NUMERICSERV ]
+           in
+           let htext = ni.Unix.ni_hostname in
+           (match parse_ipv6_ascii htext with
+            | Some b16 ->
+                Some
+                  { na_ip = b16; na_port = port; na_v6 = true; na_scope = 0L;
+                    na_host = host; na_sa = Some sa }
+            | None -> None)
+         with _ -> None)
+  in
+  let via_getaddrinfo () =
+    try
+      let infos = Unix.getaddrinfo host (string_of_int port) [] in
+      (match infos with
+       | ai :: _ -> from_addr_info ai
+       | [] -> None)
+    with _ -> None
+  in
+  match via_getaddrinfo () with
+  | Some a -> Some a
+  | None ->
+      (match parse_ipv4_ascii host with
+       | Some bytes4 ->
+           Some
+             { na_ip = bytes4; na_port = port; na_v6 = false; na_scope = 0L;
+               na_host = host; na_sa = None }
+       | None ->
+           (match parse_ipv6_ascii host with
+            | Some bytes16 ->
+                Some
+                  { na_ip = bytes16; na_port = port; na_v6 = true;
+                    na_scope = 0L; na_host = host; na_sa = None }
+            | None -> None))
+
+let net_addr_unix = function
+  | { na_v6 = false; na_ip; na_port; _ } ->
+      let ip =
+        string_of_int (Char.code na_ip.[0]) ^ "."
+        ^ string_of_int (Char.code na_ip.[1]) ^ "."
+        ^ string_of_int (Char.code na_ip.[2]) ^ "."
+        ^ string_of_int (Char.code na_ip.[3])
+      in
+      Unix.ADDR_INET (Unix.inet_addr_of_string ip, na_port)
+  | { na_v6 = true; na_sa = Some sa; _ } -> sa
+  | { na_v6 = true; na_ip; na_port; _ } ->
+      let text = format_ipv6_bytes na_ip in
+      let infos = Unix.getaddrinfo text (string_of_int na_port) [] in
+      (match infos with
+       | ai :: _ -> ai.Unix.ai_addr
+       | [] -> raise (Invalid_argument "ipv6 resolve failed"))
+
+let net_addr_of_unix = function
+  | Unix.ADDR_INET (addr, port) ->
+      let s = Unix.string_of_inet_addr addr in
+      (match parse_ipv4_ascii s with
+       | Some b4 -> { na_ip = b4; na_port = port; na_v6 = false; na_scope = 0L; na_host = s; na_sa = None }
+       | None -> { na_ip = String.make 4 '\000'; na_port = port; na_v6 = false; na_scope = 0L; na_host = s; na_sa = None })
+  | sa ->
+      (try
+         let ni =
+           Unix.getnameinfo sa [ Unix.NI_NUMERICHOST; Unix.NI_NUMERICSERV ]
+         in
+         let htext = ni.Unix.ni_hostname in
+         let port = try int_of_string ni.Unix.ni_service with _ -> 0 in
+         (match parse_ipv6_ascii htext with
+          | Some b16 ->
+              { na_ip = b16; na_port = port; na_v6 = true; na_scope = 0L;
+                na_host = htext; na_sa = Some sa }
+          | None ->
+              (match parse_ipv4_ascii htext with
+               | Some b4 ->
+                   { na_ip = b4; na_port = port; na_v6 = false; na_scope = 0L;
+                     na_host = htext; na_sa = None }
+               | None ->
+                   { na_ip = String.make 4 '\000'; na_port = port;
+                     na_v6 = false; na_scope = 0L; na_host = htext;
+                     na_sa = None }))
+       with _ ->
+         { na_ip = String.make 4 '\000'; na_port = 0; na_v6 = false;
+           na_scope = 0L; na_host = ""; na_sa = None })
+
+let net_alloc_addr it na =
+  let h = !(it.fs_next) in
+  incr it.fs_next;
+  Hashtbl.replace it.net_addrs h na;
+  h
+
+let net_connect_timeout it na timeout_ns =
+  let dom = if na.na_v6 then Unix.PF_INET6 else Unix.PF_INET in
+  let fd = Unix.socket dom Unix.SOCK_STREAM 0 in
+  try
+    Unix.set_nonblock fd;
+    let connected =
+      try
+        Unix.connect fd (net_addr_unix na);
+        true
+      with Unix.Unix_error (Unix.EINPROGRESS, _, _) -> false
+    in
+    let ok =
+      if connected then true
+      else begin
+        let timeout_s =
+          if timeout_ns <= 0L then 0.0
+          else Int64.to_float timeout_ns /. 1000000000.0
+        in
+        let timed_out =
+          match Unix.select [] [ fd ] [] timeout_s with
+          | _, [], _ -> true
+          | _ -> false
+        in
+        if timed_out then false
+        else
+          match Unix.getsockopt_error fd with
+          | Some _ -> false
+          | None -> true
+      end
+    in
+    if ok then begin
+      Unix.clear_nonblock fd;
+      let h = !(it.fs_next) in
+      incr it.fs_next;
+      Hashtbl.replace it.net_streams h fd;
+      Some h
+    end
+    else begin
+      (try Unix.close fd with _ -> ());
+      None
+    end
+  with _ ->
+    (try Unix.close fd with _ -> ());
+    None
+
+let net_stream_opt_set it sh key v =
+  let cur =
+    match Hashtbl.find_opt it.net_stream_opts sh with
+    | Some l -> l
+    | None -> []
+  in
+  let cur =
+    List.filter (fun (k, _) -> k <> key) cur
+  in
+  Hashtbl.replace it.net_stream_opts sh ((key, v) :: cur)
+
+let net_stream_opt_get it sh key =
+  match Hashtbl.find_opt it.net_stream_opts sh with
+  | None -> 0L
+  | Some l ->
+      (match List.assoc_opt key l with Some v -> v | None -> 0L)
+
+let net_try_setsockopt_int _it _sh _opt _v = ()
+
 let rec exec it fsig args =
   it.depth := !(it.depth) + 1;
   if !(it.depth) > 1024 then begin
@@ -2048,14 +2492,19 @@ and exec_body it fsig args =
          incr pc
      | Load { dst; base; offset; ty; is_take = _ } ->
          let bv = eval_value it frame (Reg base) in
-         let ptr =
-           match bv with
-           | VPtr (b, o) -> VPtr (b, Int64.add o offset)
-           | _ -> raise (Runtime_error "load base is not a pointer")
-         in
-         set_reg frame dst (mem_load it ptr ty);
-         set_ty dst ty;
-         incr pc
+         (match bv with
+          | VFallible (st, v) ->
+              (* fallible result viewed as {status, value} struct *)
+              set_reg frame dst
+                (if offset = 0L then VInt st else if offset = 8L then v else VInt 0L);
+              set_ty dst ty;
+              incr pc
+          | VPtr (b, o) ->
+              let ptr = VPtr (b, Int64.add o offset) in
+              set_reg frame dst (mem_load it ptr ty);
+              set_ty dst ty;
+              incr pc
+          | _ -> raise (Runtime_error "load base is not a pointer"))
      | Store { base; offset; value; ty } ->
          let bv = eval_value it frame (Reg base) in
          let ptr =
@@ -3590,12 +4039,24 @@ and call_builtin it name args =
                  | _ -> VInt 6L))
   | "sa_std_close" ->
       let h = Int64.to_int (to_int64 (need 0)) in
-      (match Hashtbl.find_opt it.fs_files h with
-       | Some (fd, _) ->
-           Hashtbl.remove it.fs_files h;
-           (try Unix.close fd with _ -> ());
-           VInt 0L
-       | None -> if h >= 1 && h <= 3 then VInt 0L else VInt 2L)
+      let close_from table =
+        match Hashtbl.find_opt table h with
+        | Some fd ->
+            Hashtbl.remove table h;
+            (try Unix.close fd with _ -> ());
+            true
+        | None -> false
+      in
+      if close_from it.net_streams then VInt 0L
+      else if close_from it.net_listeners then VInt 0L
+      else if close_from it.net_udps then VInt 0L
+      else
+        (match Hashtbl.find_opt it.fs_files h with
+         | Some (fd, _) ->
+             Hashtbl.remove it.fs_files h;
+             (try Unix.close fd with _ -> ());
+             VInt 0L
+         | None -> if h >= 1 && h <= 3 then VInt 0L else VInt 2L)
   | "sa_std_fs_remove" ->
       let plen = Int64.to_int (to_int64 (need 1)) in
       (try
@@ -4364,6 +4825,1035 @@ and call_builtin it name args =
   | "sa_fs_watch_add" | "sa_fs_watch_remove" | "sa_fs_watch_poll"
   | "sa_fs_watch_next" | "sa_fs_watch_close" ->
       VInt 8L
+  | "sa_net_addr_host" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_addrs ah with
+       | Some na -> intern_text it na.na_host
+       | None -> null_ptr)
+  | "sa_net_addr_host_len" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_addrs ah with
+       | Some na -> VInt (Int64.of_int (String.length na.na_host))
+       | None -> VInt 0L)
+  | "sa_net_addr_port" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_addrs ah with
+       | Some na -> VInt (Int64.of_int na.na_port)
+       | None -> VInt 0L)
+  | "sa_net_addr_family" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_addrs ah with
+       | Some na -> VInt (Int64.of_int (if na.na_v6 then 10 else 2))
+       | None -> VInt 0L)
+  | "sa_net_addr_scope_id" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_addrs ah with
+       | Some na -> VInt (if na.na_v6 then na.na_scope else 0L)
+       | None -> VInt 0L)
+  | "sa_net_addr_free" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.net_addrs ah then begin
+        Hashtbl.remove it.net_addrs ah;
+        VInt 0L
+      end
+      else VInt 2L
+  | "sa_std_net_addr_format" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_addrs ah with
+       | None -> VInt 2L
+       | Some na ->
+           let text =
+             if na.na_v6 then
+               "[" ^ format_ipv6_bytes na.na_ip
+               ^ (if na.na_scope <> 0L then "%" ^ Int64.to_string na.na_scope else "")
+               ^ "]:" ^ string_of_int na.na_port
+             else
+               let b = na.na_ip in
+               string_of_int (Char.code b.[0]) ^ "." ^ string_of_int (Char.code b.[1])
+               ^ "." ^ string_of_int (Char.code b.[2]) ^ "."
+               ^ string_of_int (Char.code b.[3]) ^ ":" ^ string_of_int na.na_port
+           in
+           if String.length text > cap then VInt 9L
+           else begin
+             mem_copy_in it (need 1) text;
+             mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
+             VInt 0L
+           end)
+  | "sa_std_net_tcp_listener_set_ttl" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      net_stream_opt_set it lh "ttl" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_tcp_listener_ttl" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it lh "ttl"));
+      VInt 0L
+  | "sa_net_ipv4_parse_ascii" ->
+      let tlen = Int64.to_int (to_int64 (need 1)) in
+      let outv = need 2 in
+      mem_copy_in it outv (String.make 4 '\000');
+      (try
+         let text = bytes_of_ptr it (need 0) tlen in
+         (match parse_ipv4_ascii text with
+          | Some b4 ->
+              mem_copy_in it outv b4;
+              VInt 1L
+          | None -> VInt 0L)
+       with _ -> VInt 0L)
+  | "sa_net_ipv6_parse_ascii" ->
+      let tlen = Int64.to_int (to_int64 (need 1)) in
+      let outv = need 2 in
+      mem_copy_in it outv (String.make 16 '\000');
+      (try
+         let text = bytes_of_ptr it (need 0) tlen in
+         (match parse_ipv6_ascii text with
+          | Some b16 ->
+              mem_copy_in it outv b16;
+              VInt 1L
+          | None -> VInt 0L)
+       with _ -> VInt 0L)
+  | "sa_net_socket_addr_v4_parse_ascii" ->
+      let tlen = Int64.to_int (to_int64 (need 1)) in
+      let outv = need 2 in
+      mem_copy_in it outv (String.make 8 '\000');
+      (try
+         let text = bytes_of_ptr it (need 0) tlen in
+         match String.rindex_opt text ':' with
+         | None -> VInt 0L
+         | Some ci ->
+             let ip_str = String.sub text 0 ci in
+             let port_str =
+               String.sub text (ci + 1) (String.length text - ci - 1)
+             in
+             (match (parse_ipv4_ascii ip_str, parse_port_ascii port_str) with
+              | Some b4, Some port ->
+                  let bytes =
+                    b4
+                    ^ String.init 2 (fun i ->
+                        Char.chr (if i = 0 then port land 0xFF else port lsr 8))
+                    ^ String.make 2 '\000'
+                  in
+                  mem_copy_in it outv bytes;
+                  VInt 1L
+              | _ -> VInt 0L)
+       with _ -> VInt 0L)
+  | "sa_net_socket_addr_v6_parse_ascii" ->
+      let tlen = Int64.to_int (to_int64 (need 1)) in
+      let outv = need 2 in
+      mem_copy_in it outv (String.make 32 '\000');
+      (try
+         let text = bytes_of_ptr it (need 0) tlen in
+         let (addr_str, port_str, scope) =
+           let t =
+             if String.length text > 0 && text.[0] = '[' then begin
+               match String.index_opt text ']' with
+               | Some ci ->
+                   let inside = String.sub text 1 (ci - 1) in
+                   let rest = String.sub text (ci + 1) (String.length text - ci - 1) in
+                   if String.length rest >= 2 && rest.[0] = ':' then
+                     (inside, String.sub rest 1 (String.length rest - 1), 0L)
+                   else ("", "", 0L)
+               | None -> ("", "", 0L)
+             end
+             else ("", "", 0L)
+           in
+           if (let (a, _, _) = t in a) <> "" then t
+           else begin
+             match String.rindex_opt text ':' with
+             | None -> ("", "", 0L)
+             | Some ci ->
+                 let a = String.sub text 0 ci in
+                 let p = String.sub text (ci + 1) (String.length text - ci - 1) in
+                 (match String.index_opt a '%' with
+                  | Some si ->
+                      let scope_str =
+                        String.sub a (si + 1) (String.length a - si - 1)
+                      in
+                      let sc =
+                        try Int64.of_string scope_str with _ -> 0L
+                      in
+                      (String.sub a 0 si, p, sc)
+                  | None -> (a, p, 0L))
+           end
+         in
+         if addr_str = "" then VInt 0L
+         else
+           (match (parse_ipv6_ascii addr_str, parse_port_ascii port_str) with
+            | Some b16, Some port ->
+                let bytes =
+                  b16
+                  ^ String.init 2 (fun i ->
+                      Char.chr (if i = 0 then port land 0xFF else port lsr 8))
+                  ^ String.make 2 '\000'
+                  ^ String.make 4 '\000'
+                  ^ String.init 4 (fun i ->
+                      Char.chr (Int64.to_int
+                                  (Int64.logand (Int64.shift_right_logical scope (8 * i)) 0xFFL)))
+                in
+                mem_copy_in it outv bytes;
+                VInt 1L
+            | _ -> VInt 0L)
+       with _ -> VInt 0L)
+  | "sa_net_ipv4_format_ascii" ->
+      let addr = bytes_of_ptr it (need 0) 4 in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      let text =
+        string_of_int (Char.code addr.[0]) ^ "." ^ string_of_int (Char.code addr.[1])
+        ^ "." ^ string_of_int (Char.code addr.[2]) ^ "."
+        ^ string_of_int (Char.code addr.[3])
+      in
+      if String.length text > cap then VInt 0L
+      else begin
+        mem_copy_in it (need 1) text;
+        mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
+        VInt 1L
+      end
+  | "sa_net_ipv6_format_ascii" ->
+      let addr = bytes_of_ptr it (need 0) 16 in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      let text = format_ipv6_bytes addr in
+      if String.length text > cap then VInt 0L
+      else begin
+        mem_copy_in it (need 1) text;
+        mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
+        VInt 1L
+      end
+  | "sa_net_socket_addr_v4_format_ascii" ->
+      let addr = bytes_of_ptr it (need 0) 6 in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      let port =
+        Char.code addr.[4] lor (Char.code addr.[5] lsl 8)
+      in
+      let text =
+        string_of_int (Char.code addr.[0]) ^ "." ^ string_of_int (Char.code addr.[1])
+        ^ "." ^ string_of_int (Char.code addr.[2]) ^ "."
+        ^ string_of_int (Char.code addr.[3]) ^ ":" ^ string_of_int port
+      in
+      if String.length text > cap then VInt 0L
+      else begin
+        mem_copy_in it (need 1) text;
+        mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
+        VInt 1L
+      end
+  | "sa_net_socket_addr_v6_format_ascii" ->
+      let addr = bytes_of_ptr it (need 0) 16 in
+      let portb = bytes_of_ptr it (ptr_add (need 0) 16) 2 in
+      let scopeb = bytes_of_ptr it (ptr_add (need 0) 24) 4 in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      let port = Char.code portb.[0] lor (Char.code portb.[1] lsl 8) in
+      let scope =
+        (Char.code scopeb.[0])
+        lor (Char.code scopeb.[1] lsl 8)
+        lor (Char.code scopeb.[2] lsl 16)
+        lor (Char.code scopeb.[3] lsl 24)
+      in
+      let ip = format_ipv6_bytes addr in
+      let text =
+        "[" ^ ip ^ "]:" ^ string_of_int port
+        ^ (if scope <> 0 then "%" ^ string_of_int scope else "")
+      in
+      if String.length text > cap then VInt 0L
+      else begin
+        mem_copy_in it (need 1) text;
+        mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
+        VInt 1L
+      end
+  | "sa_std_net_to_socket_addr_first" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let port = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      if port < 0 || port > 65535 then VInt 1L
+      else
+        (try
+           let host = bytes_of_ptr it (need 0) hlen in
+           (match net_resolve host port with
+            | Some na ->
+                let h = net_alloc_addr it na in
+                mem_store it (need 3) U64 (VInt (Int64.of_int h));
+                VInt 0L
+            | None -> VInt 6L)
+         with _ -> VInt 6L)
+  | "sa_std_net_to_socket_addr_list" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let port = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      if port < 0 || port > 65535 then VInt 1L
+      else
+        (try
+           let host = bytes_of_ptr it (need 0) hlen in
+           let addr_list =
+             match net_resolve host port with
+             | Some na -> [ na ]
+             | None ->
+                 (try
+                    let he = Unix.gethostbyname host in
+                    List.filter_map
+                      (fun raw ->
+                         match parse_ipv4_ascii (Unix.string_of_inet_addr raw) with
+                         | Some b4 ->
+                             Some
+                               { na_ip = b4; na_port = port; na_v6 = false;
+                                 na_scope = 0L; na_host = host; na_sa = None }
+                         | None -> None)
+                      (Array.to_list he.Unix.h_addr_list)
+                  with _ -> [])
+           in
+           if addr_list = [] then VInt 6L
+           else begin
+             let h = !(it.fs_next) in
+             incr it.fs_next;
+             Hashtbl.replace it.net_addr_lists h
+               { nal_addrs = addr_list; nal_idx = ref 0 };
+             mem_store it (need 3) U64 (VInt (Int64.of_int h));
+             VInt 0L
+           end
+         with _ -> VInt 6L)
+  | "sa_std_net_addr_list_next" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_addr_lists lh with
+       | None -> VInt 2L
+       | Some lst ->
+           if !(lst.nal_idx) >= List.length lst.nal_addrs then begin
+             mem_store it (need 1) U64 (VInt 0L);
+             mem_store it (need 2) U64 (VInt 0L);
+             VInt 0L
+           end
+           else begin
+             let na = List.nth lst.nal_addrs !(lst.nal_idx) in
+             incr lst.nal_idx;
+             let h = net_alloc_addr it na in
+             mem_store it (need 1) U64 (VInt 1L);
+             mem_store it (need 2) U64 (VInt (Int64.of_int h));
+             VInt 0L
+           end)
+  | "sa_std_net_addr_list_remaining" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_addr_lists lh with
+       | None -> VInt 2L
+       | Some lst ->
+           mem_store it (need 1) U64
+             (VInt (Int64.of_int (List.length lst.nal_addrs - !(lst.nal_idx))));
+           VInt 0L)
+  | "sa_std_net_addr_list_reset" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_addr_lists lh with
+       | None -> VInt 2L
+       | Some lst -> lst.nal_idx := 0; VInt 0L)
+  | "sa_std_net_addr_list_free" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.net_addr_lists lh;
+      VInt 0L
+  | "sa_std_net_tcp_listen" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let port = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      mem_store it (need 4) U32 (VInt 0L);
+      (try
+         let host = bytes_of_ptr it (need 0) hlen in
+         let na =
+           if host = "" || host = "0.0.0.0" then
+             { na_ip = "\000\000\000\000"; na_port = port; na_v6 = false;
+               na_scope = 0L; na_host = host; na_sa = None }
+           else
+             (match net_resolve host port with
+              | Some a -> a
+              | None -> raise Not_found)
+         in
+         let dom = if na.na_v6 then Unix.PF_INET6 else Unix.PF_INET in
+         let fd = Unix.socket dom Unix.SOCK_STREAM 0 in
+         Unix.setsockopt fd Unix.SO_REUSEADDR true;
+         Unix.bind fd (net_addr_unix na);
+         Unix.listen fd 128;
+         let bound =
+           match Unix.getsockname fd with
+           | Unix.ADDR_INET (_, p) -> p
+           | _ -> port
+         in
+         let h = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.net_listeners h fd;
+         mem_store it (need 3) U64 (VInt (Int64.of_int h));
+         mem_store it (need 4) U32 (VInt (Int64.of_int bound));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_net_tcp_accept" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_listeners lh with
+       | None -> VInt 2L
+       | Some lfd ->
+           (try
+              let (fd, _) = Unix.accept lfd in
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_streams h fd;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_net_tcp_accept_addr" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      mem_store it (need 2) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_listeners lh with
+       | None -> VInt 2L
+       | Some lfd ->
+           (try
+              let (fd, peer) = Unix.accept lfd in
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_streams h fd;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              let ah = net_alloc_addr it (net_addr_of_unix peer) in
+              mem_store it (need 2) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_net_tcp_listener_local_addr" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_listeners lh with
+       | None -> VInt 2L
+       | Some lfd ->
+           (try
+              let ah = net_alloc_addr it (net_addr_of_unix (Unix.getsockname lfd)) in
+              mem_store it (need 1) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_tcp_connect" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let port = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      (try
+         let host = bytes_of_ptr it (need 0) hlen in
+         (match net_resolve host port with
+          | None -> VInt 6L
+          | Some na ->
+              let dom = if na.na_v6 then Unix.PF_INET6 else Unix.PF_INET in
+              let fd = Unix.socket dom Unix.SOCK_STREAM 0 in
+              Unix.connect fd (net_addr_unix na);
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_streams h fd;
+              mem_store it (need 3) U64 (VInt (Int64.of_int h));
+              VInt 0L)
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_net_tcp_connect_timeout" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let port = Int64.to_int (to_int64 (need 2)) in
+      let timeout_ns = to_int64 (need 3) in
+      mem_store it (need 4) U64 (VInt 0L);
+      (try
+         let host = bytes_of_ptr it (need 0) hlen in
+         (match net_resolve host port with
+          | None -> VInt 6L
+          | Some na ->
+              match net_connect_timeout it na timeout_ns with
+              | Some h ->
+                  mem_store it (need 4) U64 (VInt (Int64.of_int h));
+                  VInt 0L
+              | None -> VInt 3L)
+       with _ -> VInt 6L)
+  | "sa_std_net_tcp_connect_timeout_addr" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      let timeout_ns = to_int64 (need 1) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_addrs ah with
+       | None -> VInt 2L
+       | Some na ->
+           (match net_connect_timeout it na timeout_ns with
+            | Some h ->
+                mem_store it (need 2) U64 (VInt (Int64.of_int h));
+                VInt 0L
+            | None -> VInt 3L))
+  | "sa_std_net_tcp_connect_timeout_all" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let port = Int64.to_int (to_int64 (need 2)) in
+      let timeout_ns = to_int64 (need 3) in
+      mem_store it (need 4) U64 (VInt 0L);
+      (try
+         let host = bytes_of_ptr it (need 0) hlen in
+         (match net_resolve host port with
+          | None -> VInt 6L
+          | Some na ->
+              match net_connect_timeout it na timeout_ns with
+              | Some h ->
+                  mem_store it (need 4) U64 (VInt (Int64.of_int h));
+                  VInt 0L
+              | None -> VInt 3L)
+       with _ -> VInt 6L)
+  | "sa_std_net_tcp_stream_read" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let n = fs_read_into it fd (need 1) cap in
+              mem_store it (need 3) U64 (VInt (Int64.of_int n));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_tcp_stream_peek" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let buf = Bytes.create cap in
+              let n = Unix.recv fd buf 0 cap [Unix.MSG_PEEK] in
+              if n > 0 then mem_copy_in it (need 1) (Bytes.sub_string buf 0 n);
+              mem_store it (need 3) U64 (VInt (Int64.of_int n));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_tcp_stream_write" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let data = bytes_of_ptr it (need 1) len in
+              let n = Unix.write fd (Bytes.of_string data) 0 len in
+              mem_store it (need 3) U64 (VInt (Int64.of_int n));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_net_tcp_stream_write_all" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let data = bytes_of_ptr it (need 1) len in
+              (match fs_write_all_fd fd (Bytes.of_string data) with
+               | Some _ -> VInt 0L
+               | None -> VInt 6L)
+            with _ -> VInt 6L))
+  | "sa_net_tcp_stream_read_exact" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let buf = Bytes.create len in
+              let got = ref 0 in
+              while !got < len do
+                let n = Unix.read fd buf !got (len - !got) in
+                if n <= 0 then raise End_of_file;
+                got := !got + n
+              done;
+              mem_copy_in it (need 1) (Bytes.sub_string buf 0 len);
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_tcp_stream_read_vectored" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let iovs = need 1 in
+      let count = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let total = ref 0 in
+              let i = ref 0 in
+              while !i < count do
+                let base = ptr_add iovs (!i * 16) in
+                let bufv = mem_load it base Ptr in
+                let blen = Int64.to_int (to_int64 (mem_load it (ptr_add base 8) U64)) in
+                let n = fs_read_into it fd bufv blen in
+                total := !total + n;
+                if n < blen then i := count
+                else incr i
+              done;
+              mem_store it (need 3) U64 (VInt (Int64.of_int !total));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_tcp_stream_write_vectored" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let iovs = need 1 in
+      let count = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let total = ref 0 in
+              let i = ref 0 in
+              while !i < count do
+                let base = ptr_add iovs (!i * 16) in
+                let bufv = mem_load it base Ptr in
+                let blen = Int64.to_int (to_int64 (mem_load it (ptr_add base 8) U64)) in
+                let data = bytes_of_ptr it bufv blen in
+                (match fs_write_all_fd fd (Bytes.of_string data) with
+                 | Some n -> total := !total + n
+                 | None -> raise End_of_file);
+                incr i
+              done;
+              mem_store it (need 3) U64 (VInt (Int64.of_int !total));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_net_tcp_stream_shutdown" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let how = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let sd =
+                match how with
+                | 0 -> Unix.SHUTDOWN_RECEIVE
+                | 1 -> Unix.SHUTDOWN_SEND
+                | _ -> Unix.SHUTDOWN_ALL
+              in
+              Unix.shutdown fd sd;
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_net_tcp_stream_close" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           Hashtbl.remove it.net_streams sh;
+           (try Unix.close fd with _ -> ());
+           VInt 0L)
+  | "sa_net_tcp_listener_close" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_listeners lh with
+       | None -> VInt 2L
+       | Some fd ->
+           Hashtbl.remove it.net_listeners lh;
+           (try Unix.close fd with _ -> ());
+           VInt 0L)
+  | "sa_std_net_tcp_stream_local_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let ah = net_alloc_addr it (net_addr_of_unix (Unix.getsockname fd)) in
+              mem_store it (need 1) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_tcp_stream_peer_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let ah = net_alloc_addr it (net_addr_of_unix (Unix.getpeername fd)) in
+              mem_store it (need 1) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_tcp_stream_try_clone" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let fd2 = Unix.dup fd in
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_streams h fd2;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_tcp_listener_try_clone" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_listeners lh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let fd2 = Unix.dup fd in
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_listeners h fd2;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_tcp_stream_from_raw_fd" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      if fdnum < 0 then VInt 2L
+      else begin
+        let h = !(it.fs_next) in
+        incr it.fs_next;
+        Hashtbl.replace it.net_streams h (Obj.magic fdnum);
+        mem_store it (need 1) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_std_net_tcp_listener_from_raw_fd" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      if fdnum < 0 then VInt 2L
+      else begin
+        let h = !(it.fs_next) in
+        incr it.fs_next;
+        Hashtbl.replace it.net_listeners h (Obj.magic fdnum);
+        mem_store it (need 1) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_std_net_tcp_stream_set_nonblocking" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let enabled = to_int64 (need 1) <> 0L in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try (if enabled then Unix.set_nonblock fd else Unix.clear_nonblock fd); VInt 0L with _ -> VInt 6L))
+  | "sa_std_net_tcp_listener_set_nonblocking" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      let enabled = to_int64 (need 1) <> 0L in
+      (match Hashtbl.find_opt it.net_listeners lh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try (if enabled then Unix.set_nonblock fd else Unix.clear_nonblock fd); VInt 0L with _ -> VInt 6L))
+  | "sa_std_net_tcp_stream_set_read_timeout" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let ns = to_int64 (need 1) in
+      net_stream_opt_set it sh "rtime" ns;
+      VInt 0L
+  | "sa_std_net_tcp_stream_set_write_timeout" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let ns = to_int64 (need 1) in
+      net_stream_opt_set it sh "wtime" ns;
+      VInt 0L
+  | "sa_std_net_tcp_stream_read_timeout" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it sh "rtime"));
+      VInt 0L
+  | "sa_std_net_tcp_stream_write_timeout" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it sh "wtime"));
+      VInt 0L
+  | "sa_std_net_tcp_stream_set_nodelay" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let en = to_int64 (need 1) in
+      net_stream_opt_set it sh "nodelay" en;
+      net_try_setsockopt_int it sh Unix.TCP_NODELAY (Int64.to_int en);
+      VInt 0L
+  | "sa_std_net_tcp_stream_nodelay" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it sh "nodelay"));
+      VInt 0L
+  | "sa_std_net_tcp_stream_set_ttl" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let v = to_int64 (need 1) in
+      net_stream_opt_set it sh "ttl" v;
+      VInt 0L
+  | "sa_std_net_tcp_stream_ttl" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it sh "ttl"));
+      VInt 0L
+  | "sa_std_net_tcp_stream_set_recv_buffer_size" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      net_stream_opt_set it sh "rcvbuf" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_tcp_stream_recv_buffer_size" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it sh "rcvbuf"));
+      VInt 0L
+  | "sa_std_net_tcp_stream_set_send_buffer_size" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      net_stream_opt_set it sh "sndbuf" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_tcp_stream_send_buffer_size" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it sh "sndbuf"));
+      VInt 0L
+  | "sa_std_net_tcp_stream_set_linger" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      net_stream_opt_set it sh "linger_on" (to_int64 (need 1));
+      net_stream_opt_set it sh "linger_ns" (to_int64 (need 2));
+      VInt 0L
+  | "sa_std_net_tcp_stream_linger" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it sh "linger_on"));
+      mem_store it (need 2) U64 (VInt (net_stream_opt_get it sh "linger_ns"));
+      VInt 0L
+  | "sa_std_net_tcp_stream_take_error" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let _ = sh in
+      mem_store it (need 1) U64 (VInt 0L);
+      VInt 0L
+  | "sa_std_net_tcp_stream_set_quickack" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      net_stream_opt_set it sh "quickack" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_tcp_stream_quickack" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it sh "quickack"));
+      VInt 0L
+  | "sa_std_net_tcp_stream_set_deferaccept" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      net_stream_opt_set it sh "deferaccept" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_tcp_stream_deferaccept" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it sh "deferaccept"));
+      VInt 0L
+  | "sa_std_net_tcp_stream_set_keepalive" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      net_stream_opt_set it sh "keepalive" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_tcp_stream_keepalive" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it sh "keepalive"));
+      VInt 0L
+  | "sa_std_net_tcp_stream_set_keepalive_params" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      net_stream_opt_set it sh "ka_idle" (to_int64 (need 1));
+      net_stream_opt_set it sh "ka_intvl" (to_int64 (need 2));
+      net_stream_opt_set it sh "ka_cnt" (to_int64 (need 3));
+      VInt 0L
+  | "sa_std_net_udp_bind" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let port = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      (try
+         let host = bytes_of_ptr it (need 0) hlen in
+         let na =
+           if host = "" || host = "0.0.0.0" then
+             { na_ip = "\000\000\000\000"; na_port = port; na_v6 = false;
+               na_scope = 0L; na_host = host; na_sa = None }
+           else
+             (match net_resolve host port with
+              | Some a -> a
+              | None -> raise Not_found)
+         in
+         let dom = if na.na_v6 then Unix.PF_INET6 else Unix.PF_INET in
+         let fd = Unix.socket dom Unix.SOCK_DGRAM 0 in
+         Unix.bind fd (net_addr_unix na);
+         let h = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.net_udps h fd;
+         mem_store it (need 3) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_net_udp_send_to" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      let hlen = Int64.to_int (to_int64 (need 4)) in
+      let port = Int64.to_int (to_int64 (need 5)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let host = bytes_of_ptr it (need 3) hlen in
+              (match net_resolve host port with
+               | None -> VInt 6L
+               | Some na ->
+                   let data = bytes_of_ptr it (need 1) len in
+                   let n =
+                     Unix.sendto fd (Bytes.of_string data) 0 len [] (net_addr_unix na)
+                   in
+                   mem_store it (need 6) U64 (VInt (Int64.of_int n));
+                   VInt 0L)
+            with _ -> VInt 6L))
+  | "sa_std_net_udp_send_to_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      let ah = Int64.to_int (to_int64 (need 3)) in
+      (match (Hashtbl.find_opt it.net_udps sh, Hashtbl.find_opt it.net_addrs ah) with
+       | Some fd, Some na ->
+           (try
+              let data = bytes_of_ptr it (need 1) len in
+              let n =
+                Unix.sendto fd (Bytes.of_string data) 0 len [] (net_addr_unix na)
+              in
+              mem_store it (need 4) U64 (VInt (Int64.of_int n));
+              VInt 0L
+            with _ -> VInt 6L)
+       | _ -> VInt 2L)
+  | "sa_std_net_udp_recv_from" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let buf = Bytes.create cap in
+              let (n, peer) = Unix.recvfrom fd buf 0 cap [] in
+              if n > 0 then mem_copy_in it (need 1) (Bytes.sub_string buf 0 n);
+              mem_store it (need 3) U64 (VInt (Int64.of_int n));
+              let ah = net_alloc_addr it (net_addr_of_unix peer) in
+              mem_store it (need 4) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_udp_peek_from" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let buf = Bytes.create cap in
+              let (n, peer) = Unix.recvfrom fd buf 0 cap [Unix.MSG_PEEK] in
+              if n > 0 then mem_copy_in it (need 1) (Bytes.sub_string buf 0 n);
+              mem_store it (need 3) U64 (VInt (Int64.of_int n));
+              let ah = net_alloc_addr it (net_addr_of_unix peer) in
+              mem_store it (need 4) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_udp_connect" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let hlen = Int64.to_int (to_int64 (need 2)) in
+      let port = Int64.to_int (to_int64 (need 3)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let host = bytes_of_ptr it (need 1) hlen in
+              (match net_resolve host port with
+               | None -> VInt 6L
+               | Some na -> Unix.connect fd (net_addr_unix na); VInt 0L)
+            with _ -> VInt 6L))
+  | "sa_std_net_udp_connect_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let ah = Int64.to_int (to_int64 (need 1)) in
+      (match (Hashtbl.find_opt it.net_udps sh, Hashtbl.find_opt it.net_addrs ah) with
+       | Some fd, Some na ->
+           (try Unix.connect fd (net_addr_unix na); VInt 0L with _ -> VInt 6L)
+       | _ -> VInt 2L)
+  | "sa_std_net_udp_send" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let data = bytes_of_ptr it (need 1) len in
+              let n = Unix.send fd (Bytes.of_string data) 0 len [] in
+              mem_store it (need 3) U64 (VInt (Int64.of_int n));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_udp_recv" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let n = fs_read_into it fd (need 1) cap in
+              mem_store it (need 3) U64 (VInt (Int64.of_int n));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_udp_local_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let ah = net_alloc_addr it (net_addr_of_unix (Unix.getsockname fd)) in
+              mem_store it (need 1) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_udp_peer_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let ah = net_alloc_addr it (net_addr_of_unix (Unix.getpeername fd)) in
+              mem_store it (need 1) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_udp_try_clone" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let fd2 = Unix.dup fd in
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_udps h fd2;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_udp_from_raw_fd" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      if fdnum < 0 then VInt 2L
+      else begin
+        let h = !(it.fs_next) in
+        incr it.fs_next;
+        Hashtbl.replace it.net_udps h (Obj.magic fdnum);
+        mem_store it (need 1) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_std_net_udp_set_nonblocking" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let en = to_int64 (need 1) <> 0L in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try (if en then Unix.set_nonblock fd else Unix.clear_nonblock fd); VInt 0L with _ -> VInt 6L))
+  | "sa_std_net_udp_set_read_timeout" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "rtime" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_udp_set_write_timeout" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "wtime" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_udp_read_timeout" ->
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "rtime"));
+      VInt 0L
+  | "sa_std_net_udp_write_timeout" ->
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "wtime"));
+      VInt 0L
+  | "sa_std_net_udp_set_broadcast" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "bcast" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_udp_broadcast" ->
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "bcast"));
+      VInt 0L
+  | "sa_std_net_udp_set_ttl" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "ttl" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_udp_set_recv_buffer_size" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "rcvbuf" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_udp_recv_buffer_size" ->
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "rcvbuf"));
+      VInt 0L
+  | "sa_std_net_udp_set_send_buffer_size" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "sndbuf" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_udp_send_buffer_size" ->
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "sndbuf"));
+      VInt 0L
+  | "sa_net_udp_close" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           Hashtbl.remove it.net_udps sh;
+           (try Unix.close fd with _ -> ());
+           VInt 0L)
+  | "sa_std_net_hostname" ->
+      let cap = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      let name = try Unix.gethostname () with _ -> "" in
+      if String.length name > cap then VInt 9L
+      else begin
+        mem_copy_in it (need 0) name;
+        mem_store it (need 2) U64 (VInt (Int64.of_int (String.length name)));
+        VInt 0L
+      end
+  | "sa_std_last_error" -> VInt 0L
   | "sa_mem_copy" | "sa_mem_copy_nonoverlapping" ->
       let dstv = need 0 in
       let srcv = need 1 in
