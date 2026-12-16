@@ -17657,6 +17657,64 @@ and call_builtin it name args =
                       "yaml: non-finite number cannot be represented in JSON";
                     VInt 1L))
       end
+  | "sa_ed25519_public_key_from_spki" ->
+      if to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        let dlen = Int64.to_int (to_int64 (need 1)) in
+        if dlen < 0 || (dlen > 0 && to_int64 (need 0) = 0L) then VInt 1L
+        else
+          (try
+             let der = bytes_of_ptr it (need 0) dlen in
+             (match der_top der 0x30 with
+              | None -> VInt 1L
+              | Some outer -> (
+                  match der_children outer with
+                  | Some (alg :: bits :: _) -> (
+                      match der_children alg with
+                      | Some (oid :: _) ->
+                          if not (der_oid_is oid oid_ed25519) then VInt 1L
+                          else if
+                            bits.de_tag <> 0x03
+                            || String.length bits.de_content <> 33
+                            || bits.de_content.[0] <> '\000'
+                          then VInt 1L
+                          else begin
+                            write_bytes it (need 2)
+                              (String.sub bits.de_content 1 32);
+                            VInt 0L
+                          end
+                      | _ -> VInt 1L)
+                  | _ -> VInt 1L))
+           with _ -> VInt 1L)
+      end
+  | "sa_ed25519_seed_from_pkcs8" ->
+      if to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        let dlen = Int64.to_int (to_int64 (need 1)) in
+        if dlen < 0 || (dlen > 0 && to_int64 (need 0) = 0L) then VInt 1L
+        else
+          (try
+             let der = bytes_of_ptr it (need 0) dlen in
+             (match der_top der 0x30 with
+              | None -> VInt 1L
+              | Some outer -> (
+                  match der_children outer with
+                  | Some (_version :: alg :: oct :: _) -> (
+                      match der_children alg with
+                      | Some (oid :: _) ->
+                          if not (der_oid_is oid oid_ed25519) then VInt 1L
+                          else if oct.de_tag <> 0x04 then VInt 1L
+                          else
+                            (match der_top oct.de_content 0x04 with
+                             | Some inner
+                               when String.length inner.de_content = 32 ->
+                                 write_bytes it (need 2) inner.de_content;
+                                 VInt 0L
+                             | _ -> VInt 1L)
+                      | _ -> VInt 1L)
+                  | _ -> VInt 1L))
+           with _ -> VInt 1L)
+      end
   | "sa_x509_spki" | "sa_x509_subject" | "sa_x509_subject_cn" ->
       let clen = Int64.to_int (to_int64 (need 1)) in
       if clen < 0 || (clen > 0 && to_int64 (need 0) = 0L) then VInt 1L
