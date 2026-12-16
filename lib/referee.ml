@@ -1118,6 +1118,13 @@ let join_states_go a b =
          if not (Hashtbl.mem merged.children k) then
            Hashtbl.replace merged.children k v)
       b.children;
+    (* atomic-ordering history from either predecessor must survive
+       the join, else a later conflicting ordering is missed *)
+    Hashtbl.iter
+      (fun k v ->
+         if not (Hashtbl.mem merged.atomics k) then
+           Hashtbl.replace merged.atomics k v)
+      b.atomics;
     (match !conflict with
      | Some (reg_id, ma, mb) -> Join_conflict (reg_id, ma, mb)
      | None -> Join_ok (merged, !mask_changed))
@@ -1268,24 +1275,34 @@ let verify_func module_ fsig =
   done;
   (* loop-local allocation regions (for the leak-check exemption) *)
   (let regions = ref [] in
+   let max_back : (string, int) Hashtbl.t = Hashtbl.create 16 in
+   for i = lo to hi - 1 do
+     let targets =
+       match module_.insts.(i).body with
+       | Jmp l -> [ l ]
+       | Br { then_label; else_label; _ } -> [ then_label; else_label ]
+       | Br_null { null_label; notnull_label; _ } -> [ null_label; notnull_label ]
+       | _ -> []
+     in
+     List.iter
+       (fun name ->
+          match Hashtbl.find_opt labels name with
+          | Some head_idx when i > head_idx ->
+              let cur =
+                match Hashtbl.find_opt max_back name with
+                | Some mm -> max mm i
+                | None -> i
+              in
+              Hashtbl.replace max_back name cur
+          | _ -> ())
+       targets
+   done;
    Hashtbl.iter
-     (fun name head_idx ->
-        let max_back = ref None in
-        for i = lo to hi - 1 do
-          let targets =
-            match module_.insts.(i).body with
-            | Jmp l -> [ l ]
-            | Br { then_label; else_label; _ } -> [ then_label; else_label ]
-            | Br_null { null_label; notnull_label; _ } -> [ null_label; notnull_label ]
-            | _ -> []
-          in
-          if List.mem name targets && i > head_idx then
-            max_back := Some (match !max_back with Some mm -> max mm i | None -> i)
-        done;
-        (match !max_back with
-         | Some b -> regions := (head_idx, b) :: !regions
-         | None -> ()))
-     labels;
+     (fun name b ->
+        match Hashtbl.find_opt labels name with
+        | Some head_idx -> regions := (head_idx, b) :: !regions
+        | None -> ())
+     max_back;
    for i = lo to hi - 1 do
      match module_.insts.(i).body with
      | Alloc { dst; _ } ->

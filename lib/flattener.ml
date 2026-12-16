@@ -1347,8 +1347,7 @@ let classify_assignment ctx ln lhs rhs =
   end
   else
     (match parse_op_kind first_word with
-     | Some _ when List.length lhs_names = 1 && first_word <> "alloc" ->
-         let op = Option.get (parse_op_kind first_word) in
+     | Some op when List.length lhs_names = 1 && first_word <> "alloc" ->
          let rest = rest_of first_word in
          let toks0 = Util.split_ws rest in
          let (toks1, ty_opt) = split_as_type toks0 in

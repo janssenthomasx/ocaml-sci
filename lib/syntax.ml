@@ -178,12 +178,12 @@ let op_kind_name = function
   | Op_ctsel -> "ctsel"
   | Op_ctsel_mask -> "ctsel_mask"
 
-let parse_op_kind s =
-  let rec go = function
-    | [] -> None
-    | k :: r -> if op_kind_name k = s then Some k else go r
-  in
-  go op_kind_list
+let op_kind_tbl : (string, op_kind) Hashtbl.t =
+  let t = Hashtbl.create 64 in
+  List.iter (fun k -> Hashtbl.replace t (op_kind_name k) k) op_kind_list;
+  t
+
+let parse_op_kind s = Hashtbl.find_opt op_kind_tbl s
 
 let op_is_unary = function
   | Op_neg | Op_not | Op_fneg | Op_zext | Op_sext | Op_trunc | Op_fptosi
@@ -325,13 +325,32 @@ type const_decl = {
 
 type module_ = { sigs : func_sig list; consts : const_decl list; insts : instruction array }
 
-let find_sig m name =
-  let rec go = function [] -> None | s :: r -> if s.fname = name then Some s else go r in
-  go m.sigs
+(* Name indexes for the most recent module (modules are immutable;
+   referee/emit/interp all query the same module in sequence).
+   First definition wins, matching the old linear scan. *)
+let sig_index_cache :
+    (module_ * (string, func_sig) Hashtbl.t * (string, const_decl) Hashtbl.t)
+    option ref =
+  ref None
 
-let find_const m name =
-  let rec go = function [] -> None | c :: r -> if c.cname = name then Some c else go r in
-  go m.consts
+let module_indexes m =
+  match !sig_index_cache with
+  | Some (m', sigs, consts) when m' == m -> (sigs, consts)
+  | _ ->
+      let sigs = Hashtbl.create 64 in
+      List.iter
+        (fun s -> if not (Hashtbl.mem sigs s.fname) then Hashtbl.add sigs s.fname s)
+        m.sigs;
+      let consts = Hashtbl.create 64 in
+      List.iter
+        (fun c -> if not (Hashtbl.mem consts c.cname) then Hashtbl.add consts c.cname c)
+        m.consts;
+      sig_index_cache := Some (m, sigs, consts);
+      (sigs, consts)
+
+let find_sig m name = Hashtbl.find_opt (fst (module_indexes m)) name
+
+let find_const m name = Hashtbl.find_opt (snd (module_indexes m)) name
 
 let func_range m s =
   let next =

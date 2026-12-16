@@ -1,4 +1,4 @@
-# Security audit cross-check vs sci (Zig) issue7
+# Security audit cross-check vs sci (Zig) issue7 / issue8 / issue13
 
 Date: 2026-12-16. Scope: ocaml-sci ASM backend + interpreter only
 (JS/LLVM/WASM/C backends, SAB, package manager and plugin loader are
@@ -11,8 +11,9 @@ muse was asked for the source (relay 57119). This file cross-checks
 the vulnerability list that does exist in the sci tree:
 `docs/issue7.md` (35 numbered items + 7 architectural suggestions),
 with `docs/issue9.md` / `docs/issue13_audit_summary.md` as the
-fix-verification record. `docs/issue8.md` P1-P25 is a performance
-list, not vulnerabilities, and is not annotated here.
+fix-verification record. Per muse relay 57122 the ledger is checked
+by issue7/8/13, so issue8 P1-P25/A1-A5 and the issue13 audit areas
+are annotated in their own sections below.
 
 Legend: AVOIDED = not present in OCaml version; NOT-AVOIDED = same
 risk present; NEW-FORM = same class, different mechanism.
@@ -68,3 +69,66 @@ sci corpus locally, same trust as sci.
 Open items worth a unit each: #7 canonicalize root check (needs a
 grants/root design decision), #20 source-file size cap, #1 interp
 64-bit WS length truncation, arch-1 fuzz harness.
+
+## issue8 (performance P1-P25 + A1-A5) cross-check, 2026-12-16
+
+Per muse relay 57122 (ledger in sala; check by issue7/8/13).
+AVOIDED = pattern absent; NOT-AVOIDED = same pattern present;
+NEW-FORM = same class, different mechanism. Fixes landed with this
+section are marked FIXED.
+
+| # | issue8 item | OCaml status | Evidence |
+|---|---|---|---|
+| P1 | slotOf O(N) per register in interp | NEW-FORM | no slot table: frame is a (string,tvalue) Hashtbl per call plus frame_ty/fallible_payload tables (interp.ml exec_body) - O(1) but string hashing per operand and 3 table allocs per call |
+| P2 | sig lookup O(M*N) at call sites | FIXED 2026-12-16 | was NOT-AVOIDED: Syntax.find_sig/find_const linear-scanned module lists, called per call site in referee/emit_asm and per interp call. Now a per-module Hashtbl index (first definition wins, as the scan did) cached on physical module identity (syntax.ml module_indexes) |
+| P3 | label map rebuilt per call | AVOIDED | label tables built once at interpreter init (it.labels, interp.ml) and looked up per call |
+| P4 | classifyLine twice | AVOIDED | classified once in flattener into body variants; referee/interp/emit consume body, never re-parse text (raw_text only for trace/diagnostics) |
+| P5 | parseOpKind 60-deep eql cascade | FIXED 2026-12-16 | was NOT-AVOIDED and worse: linear scan of 57 op kinds, called twice per op line in flattener. Now Hashtbl lookup (syntax.ml op_kind_tbl) and a single call |
+| P6 | blockIndexAt linear scan | AVOIDED | blocks are a Hashtbl keyed by opaque block id (interp.ml it.blocks) |
+| P7 | verifier 11 arrays per function | NEW-FORM | referee state is an IntMap of rows + locks/atomics/children Hashtbls, cloned per block/join (clone_state); no 11-array churn, but IntMap path-copying per row update |
+| P8 | per-function hashmap allocs | NEW-FORM | reg_id/const_index/labels/leaders rebuilt per function (verify_func); state tables cloned per join. No pooling |
+| P9 | consumed-regs redundant prepass | NEW-FORM | no consumed prepass, but collect_reg_names + released_anywhere + label/fallthrough passes each walk the function; loop-local region scan was O(labels*insts), FIXED 2026-12-16 to a single pass (referee.ml verify_func) |
+| P10 | symbol-id casts | AVOIDED | ids are OCaml ints / strings; no u32 truncation class |
+| P11 | synthetic lines alloc + re-parse | NEW-FORM | macro expansion is still text: hygiene rename + substitution produce lines that emit_lines re-classifies (flattener.ml); no direct Instruction construction. Bounded by the issue7-17 expansion budget |
+| P12 | RegValue ~96B | AVOIDED (shape) | tvalue is a small variant; cost moved to boxing + Hashtbl frame (see P1) |
+| P13 | Instruction ~200B, no SOA | NEW-FORM | instruction record (body variant + 6 metadata fields incl. raw_text) in an array of pointers; no SOA split, GC-scanned. Smaller than Zig's, same class |
+| P14 | classify prefix cascade | NOT-AVOIDED | classify_direct/classify_assignment are first_word string-compare cascades (flattener.ml); mitigated only by P4 (runs once) |
+| P15 | parallel symbol tables | NEW-FORM | flattener sig_tbl/consts are not handed over; referee rebuilds reg_id/const_index per function and module name lookup needed its own index (P2) |
+| P16 | foldText double scan | AVOIDED | fold_defs is a single pass (flattener.ml); but it always allocates a Buffer and copies the line even when no def matches |
+| P17 | dense switches fine | AVOIDED | variant matches throughout |
+| P18 | caret rescan of raw_text | AVOIDED | referee works on structured body operands; no raw_text scans |
+| P19 | addPart fixed-slot copies | AVOIDED | no fixed parts array; split helpers allocate lists instead |
+| P20 | appendOwnedSource no prealloc | AVOIDED | read_file_lines reads the whole file sized by in_channel_length; the unbounded-size risk is issue7 #20 |
+| P21 | hygiene name allocs | NEW-FORM | __m<serial> suffix + nm^suffix per renamed register, rename_map Hashtbl per expansion (flattener.ml hygiene_rename) |
+| P22 | PRINT_LIT const names | AVOIDED (scope) | no PRINT! synthetic const naming in flattener; print goes through sa_print_bytes extern |
+| P23 | SourceLine array rebuilt per chunk | NEW-FORM | read_file_lines splits and builds a line record per line on every compile; no import cache at all (see issue13 #3) |
+| P24 | localize regs redone per inst | NEW-FORM | instructions keep register names; referee does a reg_id Hashtbl lookup per operand per pass, interp hashes names per access (P1). No pre-localized slot operands |
+| P25 | alloc returns host pointer | AVOIDED | exactly the recommended design: opaque monotonic block ids (next_block only increments, ids never reused, so no ABA), (block,offset) pointer values |
+
+Architectural: A1 SOA/MultiArrayList - NOT done (P13 new-form);
+A2 FunctionContext built once - partial (interp labels + module name
+index now; no slot operands, P24); A3 verifier buffer pool - NOT
+done (P7/P8 new-form); A4 bench harness in CI - NOT done (SA_PROFILE
+timers in flattener/referee + corpus runner timings only);
+A5 RegValue SOA - n/a shape (P12), frame hashing is the analogue.
+
+Remaining perf units worth doing, in order: P24/P1 pre-localized
+register slots for referee+interp (biggest), P14 length/first-char
+bucketed classify dispatch, P16 fold_defs no-match fast path,
+A4 bench baseline.
+
+## issue13 (audit summary) cross-check, 2026-12-16
+
+| # | issue13 area | OCaml status | Evidence |
+|---|---|---|---|
+| 1 | phi-node merge soundness | MOSTLY AVOIDED, 1 fix | join_states (referee.ml) conflicts on Active vs Consumed for owned registers (test "phi conflict" passes), borrow views merge by AND, uninitialized takes the defined side. Deliberate deviations from issue13's strict rule: ephemeral scalars and moved registers take the non-consumed side (sci EphemeralScalar exemption), untracked absorbs, locked-vs-active takes the locked side; non-mask row fields (origin/flags) come from the left predecessor only. FIXED 2026-12-16: atomic-ordering history from the right predecessor was dropped at joins (locks/children were merged, atomics were not), so a later conflicting ordering could be missed; atomics now merge like children. Residual: if both sides recorded different orderings for one address, the left one wins silently |
+| 2 | package resolution TOCTOU | AVOIDED (scope) | no package manager, lockfile or fetch ported; imports are local files read once into memory (read_file_lines). Re-audit if pkg is ported |
+| 3 | import cache staleness | AVOIDED | no import cache exists; seen/visiting dedup is per-compile only, keyed by lexical normalized path (symlinked duplicates dedup by spelling, issue7 #33 caveat). Cost is P23 |
+| 4 | interpreter memory hardening | NEW-FORM | opaque block ids + Hashtbl lookup (P6/P25), null/invalid/negative trap Panic 105/101; but check_bounds deliberately grows a live block zero-filled on overflow instead of trapping, with no size cap: a huge offset forces a huge allocation (OOM) and Int64.to_int truncation on extreme offsets. Slack-growth matches sci demo behaviour; a cap is an open unit |
+
+issue13 recommendations: verification-first - followed here (every
+row above is from reading the OCaml source, fixes above are the
+ones confirmed in code); logic-bug focus - join deviations in #1 are
+the live surface; fuzzing - NOT done (issue7 arch-1, still open);
+threat model - this file is the current record (ASM+interp scope,
+local-file imports, no pkg/plugin/LLVM/WASM trust surface).
