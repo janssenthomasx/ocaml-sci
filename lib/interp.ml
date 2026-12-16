@@ -1978,6 +1978,16 @@ let net_fd_of_handle it h =
 
 let fs_do_open it path flags create_mode custom =
   let (fl, mode) = fs_open_flags flags create_mode custom in
+  if custom land 131072 <> 0 then begin
+    let st = Unix.lstat path in
+    if st.Unix.st_kind = Unix.S_LNK then
+      raise (Unix.Unix_error (Unix.ELOOP, "open", path))
+  end;
+  if custom land 65536 <> 0 then begin
+    let st = Unix.stat path in
+    if st.Unix.st_kind <> Unix.S_DIR then
+      raise (Unix.Unix_error (Unix.ENOTDIR, "open", path))
+  end;
   let fd = Unix.openfile path fl mode in
   let h = fs_alloc_file it fd path in
   h
@@ -4662,8 +4672,22 @@ and call_builtin it name args =
       let plen = Int64.to_int (to_int64 (need 1)) in
       (try
          let path = bytes_of_ptr it (need 0) plen in
-         (try Unix.unlink path
-          with Unix.Unix_error _ -> Unix.rmdir path);
+         let rec rm_tree p =
+           let st = Unix.lstat p in
+           if st.Unix.st_kind = Unix.S_DIR then begin
+             let dh = Unix.opendir p in
+             (try
+                while true do
+                  let n = Unix.readdir dh in
+                  if n <> "." && n <> ".." then rm_tree (Filename.concat p n)
+                done
+              with End_of_file -> ());
+             Unix.closedir dh;
+             Unix.rmdir p
+           end
+           else Unix.unlink p
+         in
+         rm_tree path;
          VInt 0L
        with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
             | _ -> VInt 6L)
@@ -4830,7 +4854,14 @@ and call_builtin it name args =
               VInt 0L
             with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
                  | _ -> VInt 6L))
-  | "sa_fs_chroot" -> VInt 8L
+  | "sa_fs_chroot" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.chroot path;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
   | "sa_fs_mkfifo" ->
       let plen = Int64.to_int (to_int64 (need 1)) in
       let mode = Int64.to_int (to_int64 (need 2)) in
