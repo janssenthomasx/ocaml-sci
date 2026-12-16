@@ -26,7 +26,9 @@ LOCK_FILE="/tmp/ocaml-sci-autopush.lock"
 PID_FILE="/tmp/ocaml-sci-autopush.pid"
 
 cd "$REPO_DIR" || exit 1
-echo $$ > "$PID_FILE"
+# NOTE: pidfile is written only in loop mode below. Writing it here
+# unconditionally made a manual `--once` run overwrite the daemon's
+# pidfile with its own (soon-dead) pid.
 
 log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$*"; }
 
@@ -125,6 +127,7 @@ if [ "${1:-}" = "--once" ]; then
   exit $?
 fi
 
+echo $$ > "$PID_FILE"
 log "autopush loop started (pid=$$, interval=${INTERVAL}s)"
 while true; do
   push_once || true
