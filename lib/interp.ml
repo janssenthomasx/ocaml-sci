@@ -6638,6 +6638,151 @@ let hmac_sha1 key msg = hmac_digest 64 sha1_digest key msg
 let hmac_sha256 key msg = hmac_digest 64 sha256_digest key msg
 let hmac_sha512 key msg = hmac_digest 128 sha512_digest key msg
 
+(* ---- AES-GCM (NIST SP 800-38D), AES-128/256, 12-byte nonce ---- *)
+let aes_sbox = [| 99; 124; 119; 123; 242; 107; 111; 197; 48; 1; 103; 43; 254; 215; 171; 118; 202; 130; 201; 125; 250; 89; 71; 240; 173; 212; 162; 175; 156; 164; 114; 192; 183; 253; 147; 38; 54; 63; 247; 204; 52; 165; 229; 241; 113; 216; 49; 21; 4; 199; 35; 195; 24; 150; 5; 154; 7; 18; 128; 226; 235; 39; 178; 117; 9; 131; 44; 26; 27; 110; 90; 160; 82; 59; 214; 179; 41; 227; 47; 132; 83; 209; 0; 237; 32; 252; 177; 91; 106; 203; 190; 57; 74; 76; 88; 207; 208; 239; 170; 251; 67; 77; 51; 133; 69; 249; 2; 127; 80; 60; 159; 168; 81; 163; 64; 143; 146; 157; 56; 245; 188; 182; 218; 33; 16; 255; 243; 210; 205; 12; 19; 236; 95; 151; 68; 23; 196; 167; 126; 61; 100; 93; 25; 115; 96; 129; 79; 220; 34; 42; 144; 136; 70; 238; 184; 20; 222; 94; 11; 219; 224; 50; 58; 10; 73; 6; 36; 92; 194; 211; 172; 98; 145; 149; 228; 121; 231; 200; 55; 109; 141; 213; 78; 169; 108; 86; 244; 234; 101; 122; 174; 8; 186; 120; 37; 46; 28; 166; 180; 198; 232; 221; 116; 31; 75; 189; 139; 138; 112; 62; 181; 102; 72; 3; 246; 14; 97; 53; 87; 185; 134; 193; 29; 158; 225; 248; 152; 17; 105; 217; 142; 148; 155; 30; 135; 233; 206; 85; 40; 223; 140; 161; 137; 13; 191; 230; 66; 104; 65; 153; 45; 15; 176; 84; 187; 22 |]
+
+let aes_xtime x =
+  let x = x lsl 1 in
+  if x land 0x100 <> 0 then (x lxor 0x11b) land 0xff else x land 0xff
+
+let aes_expand_key key =
+  let nk = String.length key / 4 in
+  let nr = nk + 6 in
+  let w = Bytes.make (16 * (nr + 1)) '\000' in
+  Bytes.blit_string key 0 w 0 (String.length key);
+  let rcon = ref 1 in
+  for i = nk to (4 * (nr + 1)) - 1 do
+    let t = Array.init 4 (fun j -> Char.code (Bytes.get w ((4 * (i - 1)) + j))) in
+    if i mod nk = 0 then begin
+      let t0 = t.(0) in
+      t.(0) <- aes_sbox.(t.(1)) lxor !rcon;
+      t.(1) <- aes_sbox.(t.(2));
+      t.(2) <- aes_sbox.(t.(3));
+      t.(3) <- aes_sbox.(t0);
+      rcon := aes_xtime !rcon
+    end else if nk > 6 && i mod nk = 4 then
+      for j = 0 to 3 do t.(j) <- aes_sbox.(t.(j)) done;
+    for j = 0 to 3 do
+      Bytes.set w ((4 * i) + j)
+        (Char.chr (Char.code (Bytes.get w ((4 * (i - nk)) + j)) lxor t.(j)))
+    done
+  done;
+  (Bytes.to_string w, nr)
+
+let aes_encrypt_block (w, nr) input =
+  let s = Array.init 16 (fun i -> Char.code input.[i]) in
+  let add_rk round =
+    for i = 0 to 15 do
+      s.(i) <- s.(i) lxor Char.code w.[(16 * round) + i]
+    done
+  in
+  add_rk 0;
+  for round = 1 to nr do
+    for i = 0 to 15 do s.(i) <- aes_sbox.(s.(i)) done;
+    let t = Array.copy s in
+    for r = 0 to 3 do
+      for c = 0 to 3 do
+        s.((4 * c) + r) <- t.((4 * ((c + r) mod 4)) + r)
+      done
+    done;
+    if round < nr then
+      for c = 0 to 3 do
+        let a0 = s.((4 * c) + 0) and a1 = s.((4 * c) + 1) in
+        let a2 = s.((4 * c) + 2) and a3 = s.((4 * c) + 3) in
+        s.((4 * c) + 0) <- aes_xtime a0 lxor (aes_xtime a1 lxor a1) lxor a2 lxor a3;
+        s.((4 * c) + 1) <- a0 lxor aes_xtime a1 lxor (aes_xtime a2 lxor a2) lxor a3;
+        s.((4 * c) + 2) <- a0 lxor a1 lxor aes_xtime a2 lxor (aes_xtime a3 lxor a3);
+        s.((4 * c) + 3) <- (aes_xtime a0 lxor a0) lxor a1 lxor a2 lxor aes_xtime a3
+      done;
+    add_rk round
+  done;
+  String.init 16 (fun i -> Char.chr s.(i))
+
+let ghash_mul x h =
+  let z = Bytes.make 16 '\000' in
+  let v = Bytes.of_string h in
+  for i = 0 to 127 do
+    if (Char.code x.[i / 8] lsr (7 - (i mod 8))) land 1 = 1 then
+      for j = 0 to 15 do
+        Bytes.set z j (Char.chr (Char.code (Bytes.get z j) lxor Char.code (Bytes.get v j)))
+      done;
+    let lsb = Char.code (Bytes.get v 15) land 1 in
+    for j = 15 downto 1 do
+      Bytes.set v j
+        (Char.chr
+           ((Char.code (Bytes.get v j) lsr 1)
+            lor ((Char.code (Bytes.get v (j - 1)) land 1) lsl 7)))
+    done;
+    Bytes.set v 0 (Char.chr (Char.code (Bytes.get v 0) lsr 1));
+    if lsb = 1 then
+      Bytes.set v 0 (Char.chr (Char.code (Bytes.get v 0) lxor 0xe1))
+  done;
+  Bytes.to_string z
+
+let ghash h aad ct =
+  let y = ref (String.make 16 '\000') in
+  let feed data =
+    let len = String.length data in
+    let blocks = (len + 15) / 16 in
+    for b = 0 to blocks - 1 do
+      let blk = Bytes.make 16 '\000' in
+      let n = min 16 (len - (16 * b)) in
+      Bytes.blit_string data (16 * b) blk 0 n;
+      let x =
+        String.init 16 (fun i ->
+            Char.chr (Char.code !y.[i] lxor Char.code (Bytes.get blk i)))
+      in
+      y := ghash_mul x h
+    done
+  in
+  feed aad;
+  feed ct;
+  let lens = Bytes.make 16 '\000' in
+  let put64 off v =
+    for i = 0 to 7 do
+      Bytes.set lens (off + i)
+        (Char.chr ((v lsr (8 * (7 - i))) land 0xff))
+    done
+  in
+  put64 0 (String.length aad * 8);
+  put64 8 (String.length ct * 8);
+  let x =
+    String.init 16 (fun i ->
+        Char.chr (Char.code !y.[i] lxor Char.code (Bytes.get lens i)))
+  in
+  ghash_mul x h
+
+let aes_gcm_crypt key nonce aad data encrypt =
+  let expanded = aes_expand_key key in
+  let h = aes_encrypt_block expanded (String.make 16 '\000') in
+  let j0 = nonce ^ "\000\000\000\001" in
+  let ctr = Bytes.of_string j0 in
+  let out = Bytes.make (String.length data) '\000' in
+  let blocks = (String.length data + 15) / 16 in
+  for b = 0 to blocks - 1 do
+    let counter =
+      let v = ref 0 in
+      for i = 12 to 15 do v := (!v lsl 8) lor Char.code (Bytes.get ctr i) done;
+      !v + 1
+    in
+    for i = 0 to 3 do
+      Bytes.set ctr (15 - i) (Char.chr ((counter lsr (8 * i)) land 0xff))
+    done;
+    let ks = aes_encrypt_block expanded (Bytes.to_string ctr) in
+    let n = min 16 (String.length data - (16 * b)) in
+    for i = 0 to n - 1 do
+      Bytes.set out ((16 * b) + i)
+        (Char.chr (Char.code data.[(16 * b) + i] lxor Char.code ks.[i]))
+    done
+  done;
+  let ct = if encrypt then Bytes.to_string out else data in
+  let s = ghash h aad ct in
+  let ej0 = aes_encrypt_block expanded j0 in
+  let tag =
+    String.init 16 (fun i -> Char.chr (Char.code s.[i] lxor Char.code ej0.[i]))
+  in
+  (Bytes.to_string out, tag)
+
 (* ---- Ed25519 (RFC 8032), field 2^255-19, extended coordinates ---- *)
 let ed_p =
   p256_of_hex "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"
@@ -18236,6 +18381,46 @@ and call_builtin it name args =
               | None -> VInt 1L)
            end
          with _ -> VInt 1L)
+  | "sa_aes_gcm_encrypt" | "sa_aes_gcm_decrypt" ->
+      let encrypt = name = "sa_aes_gcm_encrypt" in
+      let klen = Int64.to_int (to_int64 (need 1)) in
+      let alen = Int64.to_int (to_int64 (need 4)) in
+      let dlen = Int64.to_int (to_int64 (need 6)) in
+      let cap = Int64.to_int (to_int64 (need 8)) in
+      if (klen > 0 && to_int64 (need 0) = 0L) || to_int64 (need 2) = 0L
+         || alen < 0 || (alen > 0 && to_int64 (need 3) = 0L)
+         || dlen < 0 || (dlen > 0 && to_int64 (need 5) = 0L)
+         || to_int64 (need 9) = 0L
+      then VInt 1L
+      else if (not encrypt) && dlen < 16 then VInt 1L
+      else begin
+        let out_len = if encrypt then dlen + 16 else dlen - 16 in
+        mem_store it (need 9) U64 (VInt (Int64.of_int out_len));
+        if out_len > cap then VInt 9L
+        else if to_int64 (need 7) = 0L then VInt 1L
+        else if klen <> 16 && klen <> 32 then VInt 1L
+        else
+          (try
+             let key = bytes_of_ptr it (need 0) klen in
+             let nonce = bytes_of_ptr it (need 2) 12 in
+             let aad = bytes_of_ptr it (need 3) alen in
+             let data = bytes_of_ptr it (need 5) dlen in
+             if encrypt then begin
+               let (ct, tag) = aes_gcm_crypt key nonce aad data true in
+               write_bytes it (need 7) (ct ^ tag);
+               VInt 0L
+             end else begin
+               let body = String.sub data 0 (dlen - 16) in
+               let want_tag = String.sub data (dlen - 16) 16 in
+               let (pt, tag) = aes_gcm_crypt key nonce aad body false in
+               if tag <> want_tag then VInt 4L
+               else begin
+                 write_bytes it (need 7) pt;
+                 VInt 0L
+               end
+             end
+           with _ -> VInt 1L)
+      end
   | "sa_ed25519_public_key" ->
       if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt 1L
       else
