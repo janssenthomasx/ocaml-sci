@@ -338,3 +338,27 @@ val aes_gcm_decrypt :
   ciphertext:string ->
   tag:string ->
   string option
+
+(** {1 DTLS 1.2 server reuse}
+
+    Primitives for the [sa_std_dtls_*] session layer in [Dtls]:
+    certificate chain access, TLS 1.2 ServerKeyExchange signing,
+    and ephemeral P-256 ECDHE. *)
+
+val ctx_chain_ders : ctx -> string list
+val ctx_key_matches : ctx -> bool
+val ctx_key_kind : ctx -> [ `Rsa | `Ec256 | `Ec384 | `Ed25519 ]
+
+val ctx_sign_tls12 :
+  ctx -> sigalg:int -> string -> rng:(int -> string) -> string option
+(** 0x0401/0x0501 RSA PKCS#1 v1.5 SHA-256/384, 0x0403 ECDSA P-256
+    SHA-256, 0x0503 ECDSA P-384 SHA-384, 0x0807 Ed25519; [None]
+    when the algorithm does not fit the ctx key. *)
+
+val ecdhe_p256_keypair :
+  rng:(int -> string) -> (string * string) option
+(** [(private scalar, uncompressed public point)]. *)
+
+val ecdhe_p256_shared : priv:string -> string -> string option
+(** X coordinate of the shared point; [None] on an invalid peer
+    point or scalar. *)

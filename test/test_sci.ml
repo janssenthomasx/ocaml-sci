@@ -24,6 +24,24 @@ let report name ok detail =
     Printf.printf "FAIL %s  (%s)\n%!" name detail
   end
 
+
+let str_replace_all s pat rep =
+  let buf = Buffer.create (String.length s) in
+  let plen = String.length pat in
+  let rec go i =
+    if i < String.length s then begin
+      if i + plen <= String.length s && String.sub s i plen = pat then begin
+        Buffer.add_string buf rep;
+        go (i + plen)
+      end else begin
+        Buffer.add_char buf s.[i];
+        go (i + 1)
+      end
+    end
+  in
+  go 0;
+  Buffer.contents buf
+
 let check name cond = report name cond "condition false"
 
 let check_eq name expected actual =
@@ -4609,7 +4627,22 @@ let test_interp () =
   expect_run "netx" netx_src 0 "ok\n";
   expect_run "wslen" wslen_src 0 "ok\n";
   expect_run "unicode normalize" unicode_src 0 "ok\n";
-  expect_run "dtls quic http3 probe" probe2_src 0 "ok\n";
+  (* dtls is a real stack in interp (missing cert file -> -5,
+     unknown handles -> -22); ASM keeps probe semantics (-1) *)
+  expect_run "dtls quic http3 probe"
+    (str_replace_all
+       (str_replace_all
+          (str_replace_all
+             (str_replace_all probe2_src
+                "sa_std_dtls_server_ctx_create(&CERT, 8, &CERT, 8, &slot)\n    c = call @chk(r, -1)"
+                "sa_std_dtls_server_ctx_create(&CERT, 8, &CERT, 8, &slot)\n    c = call @chk(r, -5)")
+             "sa_std_dtls_server_ctx_free(5)\n    c = call @chk(r, -1)"
+             "sa_std_dtls_server_ctx_free(5)\n    c = call @chk(r, -22)")
+          "sa_std_dtls_server_accept(5, 3, &slot)\n    c = call @chk(r, -1)"
+          "sa_std_dtls_server_accept(5, 3, &slot)\n    c = call @chk(r, -22)")
+       "sa_std_dtls_server_read(5, &buf, 64, &slot)\n    c = call @chk(r, -1)"
+       "sa_std_dtls_server_read(5, &buf, 64, &slot)\n    c = call @chk(r, -22)")
+    0 "ok\n";
   expect_run "tls probe" probe3_src 0 "ok\n";
   expect_run "tls server/shaped only" tls_only_src 0 "ok\n";
   expect_run "bcrypt" bcrypt_src 0 "ok\n";
@@ -12255,6 +12288,226 @@ let test_source_cap () =
   Unix.putenv "SA_MAX_SOURCE_BYTES" "67108864"
 
 (* DTLS 1.2 pure core: framing, reassembly, PRF, cookie, AEAD inputs. *)
+
+let dtls_server_src_template = {|
+@const HOST = utf8:"127.0.0.1"
+@const CERTPATH = utf8:"CERTPATH_PLACEHOLDER"
+@const KEYPATH = utf8:"KEYPATH_PLACEHOLDER"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_net_udp_bind(&host: ptr, host_len: u64, port: u32, &out_handle: ptr) -> i32
+@extern sa_std_dtls_supported(&out: ptr) -> i32
+@extern sa_std_dtls_server_ctx_create(&cert_path: ptr, cert_path_len: u64, &key_path: ptr, key_path_len: u64, &out_ctx: ptr) -> i32
+@extern sa_std_dtls_server_accept(ctx: u64, fd: i32, &out_ssl: ptr) -> i32
+@extern sa_std_dtls_server_read(ssl: u64, &out: ptr, cap: u64, &out_read: ptr) -> i32
+@extern sa_std_dtls_server_write(ssl: u64, &buf: ptr, len: u64, &out_written: ptr) -> i32
+@extern sa_std_dtls_server_close(ssl: u64) -> i32
+@extern sa_std_dtls_server_ctx_free(ctx: u64) -> i32
+@extern sa_std_dtls_status_json(&out_handle: ptr) -> i32
+@extern sa_std_dtls_buffer_len(buffer: u64) -> u64
+@extern sa_std_dtls_buffer_free(buffer: u64) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 8
+    buf = alloc 256
+    r = call @sa_std_dtls_supported(&slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_dtls_status_json(&slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    bh = load slot+0 as i64
+    bl = call @sa_std_dtls_buffer_len(bh)
+    c = call @chk(bl, 82)
+    cnt = add cnt, c
+    !c
+    !bl
+    r = call @sa_std_dtls_buffer_free(bh)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !bh
+    r = call @sa_std_dtls_server_ctx_free(5)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_dtls_server_accept(5, 3, &slot)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_dtls_server_read(5, &buf, 64, &slot)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_dtls_server_close(5)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_dtls_server_ctx_create(&CERTPATH, CERTPATHLEN_PLACEHOLDER, &KEYPATH, KEYPATHLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    ctx = load slot+0 as i64
+    r = call @sa_std_net_udp_bind(&HOST, 9, PORT_PLACEHOLDER, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sock = load slot+0 as i64
+    r = call @sa_std_dtls_server_accept(ctx, sock, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    ssl = load slot+0 as i64
+    r = call @sa_std_dtls_server_read(ssl, &buf, 256, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    n = load slot+0 as i64
+    c = call @chk(n, 10)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_dtls_server_write(ssl, &buf, n, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !n
+    r = call @sa_std_dtls_server_close(ssl)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !ssl
+    !sock
+    r = call @sa_std_dtls_server_ctx_free(ctx)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !ctx
+    !slot
+    !buf
+    done = eq cnt, 17
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+
+let test_dtls_server () =
+  let dir = Filename.temp_file "dtlssrv" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let cert = Filename.concat dir "cert.pem" in
+  let key = Filename.concat dir "key.pem" in
+  let gen =
+    Sys.command
+      (Printf.sprintf
+         "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+          -nodes -subj /CN=localhost -addext \
+          subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
+         key cert)
+  in
+  if gen <> 0 then report "dtls server interp" false "openssl cert gen failed"
+  else begin
+    let probe = Unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in
+    Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+    let port =
+      match Unix.getsockname probe with
+      | Unix.ADDR_INET (_, p) -> p
+      | _ -> 0
+    in
+    Unix.close probe;
+    let replace_all s pat rep =
+      let buf = Buffer.create (String.length s) in
+      let plen = String.length pat in
+      let rec go i =
+        if i < String.length s then begin
+          if i + plen <= String.length s && String.sub s i plen = pat
+          then begin
+            Buffer.add_string buf rep;
+            go (i + plen)
+          end else begin
+            Buffer.add_char buf s.[i];
+            go (i + 1)
+          end
+        end
+      in
+      go 0;
+      Buffer.contents buf
+    in
+    let src =
+      replace_all
+        (replace_all
+           (replace_all
+              (replace_all
+                 (replace_all dtls_server_src_template "CERTPATH_PLACEHOLDER"
+                    cert)
+                 "CERTPATHLEN_PLACEHOLDER" (string_of_int (String.length cert)))
+              "KEYPATH_PLACEHOLDER" key)
+           "KEYPATHLEN_PLACEHOLDER" (string_of_int (String.length key)))
+        "PORT_PLACEHOLDER" (string_of_int port)
+    in
+    (* openssl DTLS 1.2 client: verified chain + echo *)
+    let client_py = Filename.concat dir "client.py" in
+    let oc = open_out client_py in
+    output_string oc
+      (Printf.sprintf
+         "import subprocess, sys, time\n\
+          cmd = ['openssl', 's_client', '-dtls1_2', '-connect',\n\
+          '127.0.0.1:%d', '-CAfile', %S, '-verify_hostname', 'localhost',\n\
+          '-verify_return_error', '-brief']\n\
+          p = subprocess.Popen(cmd, stdin=subprocess.PIPE,\n\
+          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n\
+          time.sleep(1.0)\n\
+          p.stdin.write(b'hello-dtls')\n\
+          p.stdin.flush()\n\
+          time.sleep(2.0)\n\
+          out = b''\n\
+          p.stdin.close()\n\
+          try:\n\
+          \    out = p.stdout.read()\n\
+          \    p.wait(timeout=10)\n\
+          except Exception as e:\n\
+          \    p.kill(); print('client error', e, out); sys.exit(1)\n\
+          print(out.decode('utf-8', 'replace'))\n\
+          sys.exit(0 if b'hello-dtls' in out and b'Verification: OK' in out else 1)\n"
+         port cert);
+    close_out oc;
+    let pid =
+      Unix.create_process "python3" [| "python3"; client_py |] Unix.stdin
+        Unix.stdout Unix.stderr
+    in
+    (try expect_run "dtls server interp" src 0 "ok\n"
+     with e -> report "dtls server interp" false (Printexc.to_string e));
+    let (_, status) = Unix.waitpid [] pid in
+    report "dtls server openssl client"
+      (status = Unix.WEXITED 0)
+      "openssl dtls client failed"
+  end
+
 let test_dtls_core () =
   let hex s =
     let b = Buffer.create (String.length s * 2) in
@@ -12334,6 +12587,7 @@ let test_dtls_core () =
 
 let () =
   test_dtls_core ();
+  test_dtls_server ();
   test_types ();
   test_boundary ();
   test_canonicalize_root ();

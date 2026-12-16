@@ -73,3 +73,37 @@ val aead_nonce : salt:string -> epoch:int -> seq:int64 -> string
 val aead_additional_data : record -> plaintext_len:int -> string
 (** epoch||seq || type || version || plaintext length (RFC 6347 4.1.2.1
     with the AEAD construction of RFC 5288). *)
+
+(** {1 DTLS 1.2 server session}
+
+    Native session layer for [sa_std_dtls_server_*] (sci semantics in
+    [src/runtime/sa_dtls.zig], OpenSSL-backed there): ECDHE P-256 +
+    AES-128/256-GCM, HelloVerifyRequest cookie, Finished
+    verification, app-data read/write. The UDP fd stays caller-owned
+    (sci BIO_NOCLOSE). Status codes: 0 ok, -5 io/handshake failure,
+    -22 invalid argument (caller-side handle checks). *)
+
+type session
+
+val accept_fd :
+  Tls_server.ctx ->
+  Unix.file_descr ->
+  rng:(int -> string) ->
+  (session, int) result
+(** Full DTLS 1.2 handshake over a bound UDP fd; learns the peer
+    from the first datagram. [Error -5] on handshake/transport
+    failure, unsupported certificate key (Ed25519), or no common
+    ECDHE+AES-GCM suite. *)
+
+val read : session -> cap:int -> (string, int) result
+(** Up to [cap] bytes of app data (one record, leftovers buffered).
+    [Error -5] on close_notify/alert, transport failure, dead
+    session, or [cap <= 0] (sci [SSL_read] <= 0). *)
+
+val write : session -> string -> (int, int) result
+(** Send all bytes (record-chunked), return count. [Error -5] on
+    failure, dead session, or empty input. *)
+
+val close : session -> int
+(** Best-effort encrypted close_notify, mark dead, return 0.
+    Does not close the fd. *)

@@ -8744,6 +8744,8 @@ let tls_conns : (int, tls_conn) Hashtbl.t = Hashtbl.create 8
 let tls_server_ctxs : (int, Tls_server.ctx) Hashtbl.t = Hashtbl.create 8
 let tls_server_sessions : (int, Tls_server.session * Unix.file_descr) Hashtbl.t =
   Hashtbl.create 8
+let dtls_ctxs : (int, Tls_server.ctx) Hashtbl.t = Hashtbl.create 8
+let dtls_sessions : (int, Dtls.session) Hashtbl.t = Hashtbl.create 8
 let tls_global_ca_files : string list ref = ref []
 
 let tls_write_all fd s =
@@ -13863,7 +13865,13 @@ and call_builtin it name args =
         mem_store it (need 0) U32 (VInt 1L);
         VInt 0L
       end
-  | "sa_std_quic_supported" | "sa_std_http3_supported" | "sa_std_dtls_supported" ->
+  | "sa_std_dtls_supported" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 0) U32 (VInt 1L);
+        VInt 0L
+      end
+  | "sa_std_quic_supported" | "sa_std_http3_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
         mem_store it (need 0) U32 (VInt 0L);
@@ -13874,11 +13882,10 @@ and call_builtin it name args =
      (UNSUPPORTED) after zeroing the out slot; null out slots and invalid
      handles report -22; destroy/close of handle 0 succeed. No valid
      handle can ever be created, so nonzero handles are invalid. *)
-  | "sa_std_dtls_server_ctx_create" | "sa_std_quic_endpoint_create" |
+  | "sa_std_quic_endpoint_create" |
     "sa_std_http3_session_create" | "sa_std_quic_client_connect" ->
       let out_idx =
         match name with
-        | "sa_std_dtls_server_ctx_create" -> 4
         | "sa_std_quic_client_connect" -> 10
         | _ -> 0
       in
@@ -13887,26 +13894,14 @@ and call_builtin it name args =
         mem_store it (need out_idx) U64 (VInt 0L);
         VInt (-1L)
       end
-  | "sa_std_dtls_server_ctx_free" | "sa_std_dtls_server_close" ->
-      if to_int64 (need 0) = 0L then VInt 0L else VInt (-1L)
   | "sa_std_quic_endpoint_destroy" | "sa_std_quic_conn_close" |
     "sa_std_http3_session_destroy" ->
       if to_int64 (need 0) = 0L then VInt 0L else VInt (-22L)
-  | "sa_std_dtls_server_accept" | "sa_std_quic_server_accept" ->
-      let out_idx = if name = "sa_std_dtls_server_accept" then 2 else 1 in
-      if to_int64 (need out_idx) = 0L then VInt (-22L)
+  | "sa_std_quic_server_accept" ->
+      if to_int64 (need 1) = 0L then VInt (-22L)
       else begin
-        mem_store it (need out_idx) U64 (VInt 0L);
-        if to_int64 (need 0) = 0L then VInt (-22L)
-        else if name = "sa_std_dtls_server_accept" then VInt (-1L)
-        else VInt (-22L)
-      end
-  | "sa_std_dtls_server_read" | "sa_std_dtls_server_write" ->
-      if to_int64 (need 3) = 0L then VInt (-22L)
-      else begin
-        mem_store it (need 3) U64 (VInt 0L);
-        if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt (-22L)
-        else VInt (-1L)
+        mem_store it (need 1) U64 (VInt 0L);
+        VInt (-22L)
       end
   | "sa_std_quic_server_listen" ->
       let port = to_int64 (need 1) in
@@ -14074,6 +14069,112 @@ and call_builtin it name args =
          | Tls_fail code -> VInt (Int64.of_int code)
          | _ -> VInt (-5L))
       end
+  | "sa_std_dtls_server_ctx_create" ->
+      if to_int64 (need 4) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 4) U64 (VInt 0L);
+        let l0 = Int64.to_int (to_int64 (need 1)) in
+        let l1 = Int64.to_int (to_int64 (need 3)) in
+        if to_int64 (need 0) = 0L || to_int64 (need 2) = 0L
+           || l0 < 0 || l1 < 0 || l0 >= 4096 || l1 >= 4096
+        then VInt (-22L)
+        else
+          (try
+             let cert_path = bytes_of_ptr it (need 0) l0 in
+             let key_path = bytes_of_ptr it (need 2) l1 in
+             (match
+                Tls_server.create_files ~cert_path ~key_path
+              with
+              | Error code -> VInt (Int64.of_int code)
+              | Ok ctx ->
+                  let h = !(it.fs_next) in
+                  incr it.fs_next;
+                  Hashtbl.replace dtls_ctxs h ctx;
+                  mem_store it (need 4) U64 (VInt (Int64.of_int h));
+                  VInt 0L)
+           with _ -> VInt (-22L))
+      end
+  | "sa_std_dtls_server_ctx_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 0L
+      else if Hashtbl.mem dtls_ctxs h then begin
+        Hashtbl.remove dtls_ctxs h;
+        VInt 0L
+      end else VInt (-22L)
+  | "sa_std_dtls_server_accept" ->
+      if to_int64 (need 2) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt dtls_ctxs h with
+         | None -> VInt (-22L)
+         | Some ctx ->
+             let fd_int = Int64.to_int (to_int64 (need 1)) in
+             if fd_int < 0 then VInt (-22L)
+             else
+               (* fd may be a net_udps/net_streams handle or a raw fd;
+                  caller keeps ownership (sci BIO_NOCLOSE) *)
+               let fd =
+                 match Hashtbl.find_opt it.net_udps fd_int with
+                 | Some udp_fd -> udp_fd
+                 | None -> (
+                     match Hashtbl.find_opt it.net_streams fd_int with
+                     | Some stream_fd -> stream_fd
+                     | None -> Obj.magic fd_int)
+               in
+               (match
+                  Dtls.accept_fd ctx fd ~rng:Tls_server.random_bytes
+                with
+                | Error code -> VInt (Int64.of_int code)
+                | Ok sess ->
+                    let sh = !(it.fs_next) in
+                    incr it.fs_next;
+                    Hashtbl.replace dtls_sessions sh sess;
+                    mem_store it (need 2) U64 (VInt (Int64.of_int sh));
+                    VInt 0L))
+      end
+  | "sa_std_dtls_server_read" | "sa_std_dtls_server_write" ->
+      if to_int64 (need 3) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt dtls_sessions h with
+         | None -> VInt (-22L)
+         | Some sess ->
+             if to_int64 (need 1) = 0L then VInt (-22L)
+             else
+               let n = Int64.to_int (to_int64 (need 2)) in
+               if n < 0 then VInt (-22L)
+               else if name = "sa_std_dtls_server_read" then
+                 (match Dtls.read sess ~cap:n with
+                  | Error code -> VInt (Int64.of_int code)
+                  | Ok data ->
+                      write_bytes it (need 1) data;
+                      mem_store it (need 3) U64
+                        (VInt (Int64.of_int (String.length data)));
+                      VInt 0L)
+               else
+                 (try
+                    let data =
+                      if n = 0 then "" else bytes_of_ptr it (need 1) n
+                    in
+                    (match Dtls.write sess data with
+                     | Error code -> VInt (Int64.of_int code)
+                     | Ok written ->
+                         mem_store it (need 3) U64
+                           (VInt (Int64.of_int written));
+                         VInt 0L)
+                  with _ -> VInt (-22L)))
+      end
+  | "sa_std_dtls_server_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 0L
+      else
+        (match Hashtbl.find_opt dtls_sessions h with
+         | None -> VInt (-22L)
+         | Some sess ->
+             Hashtbl.remove dtls_sessions h;
+             VInt (Int64.of_int (Dtls.close sess)))
   | "sa_std_tls_server_ctx_create" | "sa_std_tls_server_ctx_create_memory" ->
       if to_int64 (need 4) = 0L then VInt (-22L)
       else begin
@@ -14429,7 +14530,7 @@ and call_builtin it name args =
                "{\"ALPN_H3\":\"h3\",\"RFC_HTTP3\":9114,\"RFC_QPACK\":9204,\"RFC_HTTP_DATAGRAM\":9297,\"RFC_WEBSOCKETS_OVER_HTTP3\":9220}")
           | "sa_std_dtls_status_json" ->
               ("dtls",
-               "{\"module\":\"dtls\",\"backend\":\"openssl\",\"supported\":false,\"protocolMachine\":true}")
+               "{\"module\":\"dtls\",\"backend\":\"native-ocaml\",\"supported\":true,\"protocolMachine\":true}")
           | "sa_std_tls_client_status_json" ->
               ("tls_client",
                "{\"module\":\"tls_client\",\"backend\":\"std.crypto.tls\",\"supported\":true,\"protocolMachine\":true}")

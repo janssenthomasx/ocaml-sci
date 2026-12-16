@@ -1511,6 +1511,22 @@ let rsa_pkcs1_verify n_bytes e_bytes hash_code msg sig_bytes =
         ps_len >= 8
         && em = "\x00\x01" ^ String.make ps_len '\xff' ^ "\x00" ^ t
 
+let rsa_pkcs1_sign key hash_code msg =
+  let k = key.rsa_k in
+  let prefix =
+    match hash_code with
+    | 0 -> bytes_of_hex "3031300d060960864801650304020105000420"
+    | 1 -> bytes_of_hex "3041300d060960864801650304020205000430"
+    | _ -> bytes_of_hex "3051300d060960864801650304020305000440"
+  in
+  let t = prefix ^ (hash_of_code hash_code) msg in
+  let ps_len = k - String.length t - 3 in
+  if ps_len < 8 then None
+  else
+    Some
+      (rsa_private_op key
+         ("\x00\x01" ^ String.make ps_len '\xff' ^ "\x00" ^ t))
+
 (* ---- DER ---- *)
 
 type der = { d_tag : int; d_content : string; d_full : string }
@@ -3693,3 +3709,57 @@ let peer_cert_chain_json session =
   peer_cert_chain_json_of_ders session.s_peer_chain
 
 let session_verify_result session = session.s_verify_result
+
+(* ---- DTLS 1.2 server reuse (lib/dtls.ml session layer) ---- *)
+
+let ctx_chain_ders ctx = ctx.ctx_chain
+
+let ctx_key_matches ctx = ctx.ctx_key_matches
+
+let ctx_key_kind ctx =
+  match ctx.ctx_key with
+  | Rsa_key _ -> `Rsa
+  | Ec_key (curve, _, _) ->
+      if curve.cname = "P-256" then `Ec256 else `Ec384
+  | Ed_key _ -> `Ed25519
+
+(* TLS 1.2 SignatureAndHashAlgorithm signing for ServerKeyExchange:
+   0x0401/0x0501 RSA PKCS#1 v1.5 SHA-256/384, 0x0403 ECDSA P-256
+   SHA-256, 0x0503 ECDSA P-384 SHA-384, 0x0807 Ed25519. *)
+let ctx_sign_tls12 ctx ~sigalg msg ~rng =
+  match (ctx.ctx_key, sigalg) with
+  | Rsa_key k, 0x0401 -> rsa_pkcs1_sign k 0 msg
+  | Rsa_key k, 0x0501 -> rsa_pkcs1_sign k 1 msg
+  | Ec_key (curve, d, _), 0x0403 when curve.cname = "P-256" ->
+      ecdsa_sign curve d 0 msg rng
+  | Ec_key (curve, d, _), 0x0503 when curve.cname = "P-384" ->
+      ecdsa_sign curve d 1 msg rng
+  | Ed_key (seed, _), 0x0807 -> Some (ed_sign seed msg)
+  | _ -> None
+
+let ecdhe_p256_keypair ~rng =
+  let c = Lazy.force curve_p256 in
+  let rec attempt tries =
+    if tries <= 0 then None
+    else
+      let d_bytes = rng 32 in
+      let d = bn_of_bytes_be d_bytes c.cn.ml in
+      if bn_is_zero d || bn_cmp d c.cn.mn >= 0 then attempt (tries - 1)
+      else
+        match ec_pub_of_priv c d_bytes with
+        | None -> attempt (tries - 1)
+        | Some pub -> Some (d_bytes, pub)
+  in
+  attempt 100
+
+let ecdhe_p256_shared ~priv peer_pub =
+  let c = Lazy.force curve_p256 in
+  match ec_parse_pub c peer_pub with
+  | None -> None
+  | Some q -> (
+      let d = bn_of_bytes_be priv c.cn.ml in
+      if bn_is_zero d || bn_cmp d c.cn.mn >= 0 then None
+      else
+        match ec_to_affine c (ec_mul c d q) with
+        | None -> None
+        | Some (x, _) -> Some (bn_to_bytes_be x 32))
