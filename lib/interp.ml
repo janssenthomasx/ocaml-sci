@@ -2040,6 +2040,295 @@ let toml_out_str it out_ptr out_len s =
   mem_store it out_len U64 (VInt (Int64.of_int (String.length s)))
 
 
+(* sa_toml write side: set_* replaces at path (intermediate tables
+   created on demand, inline tables descendable, arrays addressed by
+   explicit numeric segments only), array_push_* appends creating the
+   array when free, remove deletes a key or array element, stringify
+   emits TOML that parse reads back. Mirrors sa_toml.zig builder. *)
+type toml_walk = Walk_ok of tval | Walk_not_found | Walk_invalid
+
+let toml_walk_parent root segs create =
+  let table = ref root in
+  let i = ref 0 in
+  let n = List.length segs in
+  let seg_at k = List.nth segs k in
+  let result = ref None in
+  while !result = None && !i < n do
+    let seg = seg_at !i in
+    (match List.assoc_opt seg !(!table.ttab) with
+     | None ->
+         if not create then result := Some Walk_not_found
+         else begin
+           let t = toml_new_table 1 in
+           !table.ttab := !(!table.ttab) @ [ (seg, t) ];
+           table := t;
+           incr i
+         end
+     | Some entry ->
+         if entry.tk = 6 && !i + 1 < n then begin
+           match toml_parse_index (seg_at (!i + 1)) with
+           | Some idx
+             when idx >= 0L
+                  && idx < Int64.of_int (List.length !(entry.ta)) ->
+               let elem = List.nth !(entry.ta) (Int64.to_int idx) in
+               if elem.tk <> 7 then result := Some Walk_invalid
+               else begin
+                 table := elem;
+                 i := !i + 2
+               end
+           | _ -> result := Some Walk_invalid
+         end else if entry.tk = 7 then begin
+           table := entry;
+           incr i
+         end else result := Some Walk_invalid)
+  done;
+  match !result with Some r -> r | None -> Walk_ok !table
+
+let toml_parent_segs segs = List.rev (List.tl (List.rev segs))
+let toml_last_seg segs = List.hd (List.rev segs)
+
+let toml_set_value doc path value =
+  let segs = toml_split_path path in
+  if segs = [] then 1
+  else begin
+    let parent_segs = toml_parent_segs segs in
+    match toml_walk_parent doc.td_root parent_segs false with
+    | Walk_invalid -> 1
+    | Walk_ok _ | Walk_not_found ->
+        (match toml_walk_parent doc.td_root parent_segs true with
+         | Walk_ok parent ->
+             let key = toml_last_seg segs in
+             if List.mem_assoc key !(parent.ttab) then
+               parent.ttab :=
+                 List.map
+                   (fun (k, v) -> if k = key then (k, value) else (k, v))
+                   !(parent.ttab)
+             else parent.ttab := !(parent.ttab) @ [ (key, value) ];
+             doc.td_ser := "";
+             0
+         | _ -> 1)
+  end
+
+let toml_push_value doc path value is_table =
+  let segs = toml_split_path path in
+  if segs = [] then 1
+  else begin
+    let blocked =
+      match toml_resolve doc.td_root path with
+      | Some existing ->
+          existing.tk <> 6 || (existing.t_aot && not is_table)
+      | None -> false
+    in
+    if blocked then 1
+    else begin
+      let parent_segs = toml_parent_segs segs in
+      match toml_walk_parent doc.td_root parent_segs false with
+      | Walk_invalid -> 1
+      | Walk_ok _ | Walk_not_found ->
+          (match toml_walk_parent doc.td_root parent_segs true with
+           | Walk_ok parent ->
+               let key = toml_last_seg segs in
+               (match List.assoc_opt key !(parent.ttab) with
+                | Some arr -> arr.ta := !(arr.ta) @ [ value ]
+                | None ->
+                    let arr = new_tval 6 in
+                    arr.t_aot <- is_table;
+                    arr.ta := [ value ];
+                    parent.ttab := !(parent.ttab) @ [ (key, arr) ]);
+               doc.td_ser := "";
+               0
+           | _ -> 1)
+    end
+  end
+
+let toml_remove_at doc path =
+  let segs = toml_split_path path in
+  if segs = [] then 1
+  else begin
+    let n = List.length segs in
+    let table = ref doc.td_root in
+    let i = ref 0 in
+    let result = ref None in
+    while !result = None && !i + 1 < n do
+      let seg = List.nth segs !i in
+      (match List.assoc_opt seg !(!table.ttab) with
+       | None -> result := Some 3
+       | Some entry ->
+           if entry.tk = 7 then begin
+             table := entry;
+             incr i
+           end else if entry.tk = 6 then begin
+             match toml_parse_index (List.nth segs (!i + 1)) with
+             | Some idx
+               when idx >= 0L
+                    && idx < Int64.of_int (List.length !(entry.ta)) ->
+                 if !i + 2 = n then begin
+                   entry.ta :=
+                     List.filteri
+                       (fun k _ -> k <> Int64.to_int idx)
+                       !(entry.ta);
+                   doc.td_ser := "";
+                   result := Some 0
+                 end else begin
+                   let elem = List.nth !(entry.ta) (Int64.to_int idx) in
+                   if elem.tk <> 7 then result := Some 3
+                   else begin
+                     table := elem;
+                     i := !i + 2
+                   end
+                 end
+             | _ -> result := Some 3
+           end else result := Some 3)
+    done;
+    match !result with
+    | Some code -> code
+    | None ->
+        let key = toml_last_seg segs in
+        if List.mem_assoc key !(!table.ttab) then begin
+          !table.ttab :=
+            List.filter (fun (k, _) -> k <> key) !(!table.ttab);
+          doc.td_ser := "";
+          0
+        end else 3
+  end
+
+let toml_is_bare_key key =
+  key <> ""
+  && (let ok = ref true in
+      String.iter
+        (fun c ->
+           if
+             not
+               ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9') || c = '_' || c = '-')
+           then ok := false)
+        key;
+      !ok)
+
+let toml_write_escaped buf s =
+  let hexd = "0123456789ABCDEF" in
+  String.iter
+    (fun c ->
+       match c with
+       | '"' -> Buffer.add_string buf "\\\""
+       | '\\' -> Buffer.add_string buf "\\\\"
+       | '\008' -> Buffer.add_string buf "\\b"
+       | '\t' -> Buffer.add_string buf "\\t"
+       | '\n' -> Buffer.add_string buf "\\n"
+       | '\012' -> Buffer.add_string buf "\\f"
+       | '\r' -> Buffer.add_string buf "\\r"
+       | _ ->
+           let code = Char.code c in
+           if code < 0x20 || code = 0x7F then begin
+             Buffer.add_string buf "\\u00";
+             Buffer.add_char buf hexd.[(code lsr 4) land 15];
+             Buffer.add_char buf hexd.[code land 15]
+           end else Buffer.add_char buf c)
+    s
+
+let toml_write_key buf key =
+  if toml_is_bare_key key then Buffer.add_string buf key
+  else begin
+    Buffer.add_char buf '"';
+    toml_write_escaped buf key;
+    Buffer.add_char buf '"'
+  end
+
+let toml_write_float buf v =
+  if v <> v then Buffer.add_string buf "nan"
+  else if v = infinity then Buffer.add_string buf "inf"
+  else if v = neg_infinity then Buffer.add_string buf "-inf"
+  else
+    match json_f64_text v with
+    | Some text ->
+        Buffer.add_string buf text;
+        if
+          not
+            (String.contains text '.' || String.contains text 'e'
+             || String.contains text 'E')
+        then Buffer.add_string buf ".0"
+    | None -> Buffer.add_string buf "nan"
+
+let rec toml_write_value buf v =
+  match v.tk with
+  | 1 ->
+      Buffer.add_char buf '"';
+      toml_write_escaped buf v.ts;
+      Buffer.add_char buf '"'
+  | 5 -> Buffer.add_string buf v.ts
+  | 2 -> Buffer.add_string buf (Int64.to_string v.ti)
+  | 3 -> toml_write_float buf v.tf
+  | 4 -> Buffer.add_string buf (if v.tb then "true" else "false")
+  | 6 ->
+      Buffer.add_char buf '[';
+      List.iteri
+        (fun idx item ->
+           if idx > 0 then Buffer.add_string buf ", ";
+           toml_write_value buf item)
+        !(v.ta);
+      Buffer.add_char buf ']'
+  | 7 ->
+      Buffer.add_char buf '{';
+      List.iteri
+        (fun idx (k, item) ->
+           if idx > 0 then Buffer.add_char buf ',';
+           Buffer.add_char buf ' ';
+           toml_write_key buf k;
+           Buffer.add_string buf " = ";
+           toml_write_value buf item)
+        !(v.ttab);
+      if !(v.ttab) <> [] then Buffer.add_char buf ' ';
+      Buffer.add_char buf '}'
+  | _ -> ()
+
+let toml_child_prefix prefix key =
+  let buf = Buffer.create 32 in
+  toml_write_key buf key;
+  let seg = Buffer.contents buf in
+  if prefix = "" then seg else prefix ^ "." ^ seg
+
+let rec toml_write_table buf table prefix =
+  List.iter
+    (fun (k, v) ->
+       if v.tk <> 7 && not (v.tk = 6 && v.t_aot) then begin
+         toml_write_key buf k;
+         Buffer.add_string buf " = ";
+         toml_write_value buf v;
+         Buffer.add_char buf '\n'
+       end)
+    !(table.ttab);
+  List.iter
+    (fun (k, v) ->
+       if v.tk = 7 then begin
+         let p = toml_child_prefix prefix k in
+         Buffer.add_char buf '[';
+         Buffer.add_string buf p;
+         Buffer.add_string buf "]\n";
+         toml_write_table buf v p
+       end)
+    !(table.ttab);
+  List.iter
+    (fun (k, v) ->
+       if v.tk = 6 && v.t_aot then begin
+         let p = toml_child_prefix prefix k in
+         List.iter
+           (fun elem ->
+              if elem.tk = 7 then begin
+                Buffer.add_string buf "[[";
+                Buffer.add_string buf p;
+                Buffer.add_string buf "]]\n";
+                toml_write_table buf elem p
+              end)
+           !(v.ta)
+       end)
+    !(table.ttab)
+
+let toml_stringify_doc doc =
+  let buf = Buffer.create 256 in
+  toml_write_table buf doc.td_root "";
+  Buffer.contents buf
+
+
 let crc32_of_string data =
   let crc = ref 0xFFFFFFFFL in
   String.iter
@@ -13467,6 +13756,151 @@ and call_builtin it name args =
                          VInt 0L
                        end)
                 with _ -> VInt 1L))
+      end
+  | "sa_toml_set_string" | "sa_toml_set_datetime"
+  | "sa_toml_array_push_string" | "sa_toml_array_push_datetime" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match toml_doc_of it h with
+       | None -> VInt 2L
+       | Some doc ->
+           let plen = Int64.to_int (to_int64 (need 2)) in
+           let vlen = Int64.to_int (to_int64 (need 4)) in
+           if plen > 0 && to_int64 (need 1) = 0L then VInt 1L
+           else if vlen > 0 && to_int64 (need 3) = 0L then VInt 1L
+           else
+             (try
+                let path = bytes_of_ptr it (need 1) plen in
+                let raw = bytes_of_ptr it (need 3) vlen in
+                let kind =
+                  if
+                    name = "sa_toml_set_string"
+                    || name = "sa_toml_array_push_string"
+                  then 1
+                  else 5
+                in
+                let v = new_tval kind in
+                v.ts <- raw;
+                VInt
+                  (Int64.of_int
+                     (if
+                        name = "sa_toml_set_string"
+                        || name = "sa_toml_set_datetime"
+                      then toml_set_value doc path v
+                      else toml_push_value doc path v false))
+              with _ -> VInt 1L))
+  | "sa_toml_set_i64" | "sa_toml_set_f64" | "sa_toml_set_bool"
+  | "sa_toml_array_push_i64" | "sa_toml_array_push_f64"
+  | "sa_toml_array_push_bool" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match toml_doc_of it h with
+       | None -> VInt 2L
+       | Some doc ->
+           let plen = Int64.to_int (to_int64 (need 2)) in
+           if plen > 0 && to_int64 (need 1) = 0L then VInt 1L
+           else
+             (try
+                let path = bytes_of_ptr it (need 1) plen in
+                let is_set =
+                  name = "sa_toml_set_i64" || name = "sa_toml_set_f64"
+                  || name = "sa_toml_set_bool"
+                in
+                let v =
+                  if name = "sa_toml_set_i64"
+                     || name = "sa_toml_array_push_i64"
+                  then begin
+                    let v = new_tval 2 in
+                    v.ti <- to_int64 (need 3);
+                    v
+                  end else if
+                    name = "sa_toml_set_f64"
+                    || name = "sa_toml_array_push_f64"
+                  then begin
+                    let v = new_tval 3 in
+                    v.tf <- to_float (need 3);
+                    v
+                  end else begin
+                    let v = new_tval 4 in
+                    v.tb <-
+                      Int64.logand (to_int64 (need 3)) 0xFFFFFFFFL <> 0L;
+                    v
+                  end
+                in
+                VInt
+                  (Int64.of_int
+                     (if is_set then toml_set_value doc path v
+                      else toml_push_value doc path v false))
+              with _ -> VInt 1L))
+  | "sa_toml_set_table" | "sa_toml_array_push_table" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match toml_doc_of it h with
+       | None -> VInt 2L
+       | Some doc ->
+           let plen = Int64.to_int (to_int64 (need 2)) in
+           if plen > 0 && to_int64 (need 1) = 0L then VInt 1L
+           else
+             (try
+                let path = bytes_of_ptr it (need 1) plen in
+                if name = "sa_toml_array_push_table" then begin
+                  let t = toml_new_table 2 in
+                  t.t_header <- true;
+                  VInt (Int64.of_int (toml_push_value doc path t true))
+                end else begin
+                  let segs = toml_split_path path in
+                  if segs = [] then VInt 1L
+                  else begin
+                    let parent_segs = toml_parent_segs segs in
+                    match
+                      toml_walk_parent doc.td_root parent_segs false
+                    with
+                    | Walk_invalid -> VInt 1L
+                    | Walk_ok _ | Walk_not_found ->
+                        (match
+                           toml_walk_parent doc.td_root parent_segs true
+                         with
+                         | Walk_ok parent ->
+                             let key = toml_last_seg segs in
+                             (match List.assoc_opt key !(parent.ttab) with
+                              | Some existing ->
+                                  if existing.tk <> 7 then VInt 1L
+                                  else begin
+                                    doc.td_ser := "";
+                                    VInt 0L
+                                  end
+                              | None ->
+                                  let t = toml_new_table 1 in
+                                  parent.ttab :=
+                                    !(parent.ttab) @ [ (key, t) ];
+                                  doc.td_ser := "";
+                                  VInt 0L)
+                         | _ -> VInt 1L)
+                  end
+                end
+              with _ -> VInt 1L))
+  | "sa_toml_remove" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match toml_doc_of it h with
+       | None -> VInt 2L
+       | Some doc ->
+           let plen = Int64.to_int (to_int64 (need 2)) in
+           if plen > 0 && to_int64 (need 1) = 0L then VInt 1L
+           else
+             (try
+                let path = bytes_of_ptr it (need 1) plen in
+                VInt (Int64.of_int (toml_remove_at doc path))
+              with _ -> VInt 1L))
+  | "sa_toml_stringify" ->
+      if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) Ptr null_ptr;
+        mem_store it (need 2) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match toml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let text = toml_stringify_doc doc in
+             doc.td_ser := text;
+             toml_out_str it (need 1) (need 2) text;
+             VInt 0L)
       end
   | "sa_http_client_new" ->
       let h = !(it.next_handle) in
