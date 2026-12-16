@@ -33869,7 +33869,17 @@ let emit_builtins m buf =
   end;
   (* ---- ASM net family helpers ---- *)
   if List.exists (fun fs -> (Util.starts_with fs.fname "sa_net_" ||
-                             Util.starts_with fs.fname "sa_std_net_") &&
+                             Util.starts_with fs.fname "sa_std_net_" ||
+                             Util.starts_with fs.fname "sa_std_tls_server_" ||
+                             Util.starts_with fs.fname "sa_std_tls_shaped_" ||
+                             Util.starts_with fs.fname "sa_std_tls_client_" ||
+                             Util.starts_with fs.fname "sa_std_dtls_" ||
+                             Util.starts_with fs.fname "sa_std_quic_" ||
+                             Util.starts_with fs.fname "sa_std_http3_" ||
+                             Util.starts_with fs.fname "sa_std_http2_" ||
+                             Util.starts_with fs.fname "sa_std_ssh_" ||
+                             Util.starts_with fs.fname "sa_std_ws_" ||
+                             Util.starts_with fs.fname "sa_ts_") &&
                             not (defined fs.fname)) m.sigs ||
      List.exists (fun n -> declared n && not (defined n))
        [ "sa_netx_init"; "sa_netx_listen"; "sa_netx_recv_ticket"; "sa_std_http2_get_packed_settings"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_std_http2_perform_server_handshake"; "sa_std_http2_get_unpacked_settings_json"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_netx_init"; "sa_netx_listen"; "sa_netx_recv_ticket"; "sa_netx_push_outbound"; "sa_netx_broadcast"; "sa_netx_close_slot"; "sa_netx_shutdown"; "sa_std_ws_client_recv"; "sa_net_ipv4_parse_ascii"; "sa_net_ipv6_parse_ascii";
@@ -50171,7 +50181,9 @@ end;
     e "    ret";
   end;
   (* ---- sa_cookie value layer (ASM, RFC 6265) ---- *)
-  if List.exists (fun n -> declared n && not (defined n))
+  if List.exists (fun fs -> Util.starts_with fs.fname "sa_std_tls_shaped_" &&
+                            not (defined fs.fname)) m.sigs ||
+     List.exists (fun n -> declared n && not (defined n))
        [ "sa_cookie_parse_set_cookie"; "sa_cookie_last_error"; "sa_cookie_free"; "sa_cookie_new"; "sa_cookie_name"; "sa_cookie_value"; "sa_cookie_domain"; "sa_cookie_path"; "sa_cookie_expires"; "sa_cookie_max_age"; "sa_cookie_flags"; "sa_cookie_same_site"; "sa_cookie_is_host_only"; "sa_cookie_set_domain"; "sa_cookie_set_path"; "sa_cookie_set_expires"; "sa_cookie_set_max_age"; "sa_cookie_clear_expiry"; "sa_cookie_set_secure"; "sa_cookie_set_http_only"; "sa_cookie_set_partitioned"; "sa_cookie_set_same_site"; "sa_cookie_serialize"; "sa_cookie_serialize_pair"; "sa_cookie_is_expired"; "sa_cookie_domain_match"; "sa_cookie_path_match"; "sa_cookie_header_pair_count"; "sa_cookie_header_pair_at"; "sa_cookie_jar_new"; "sa_cookie_jar_free"; "sa_cookie_jar_set_policy"; "sa_cookie_jar_policy"; "sa_cookie_jar_store"; "sa_cookie_jar_header"; "sa_cookie_jar_count"; "sa_cookie_jar_at"; "sa_cookie_jar_clear"; "sa_cookie_jar_evict_expired"; "sa_cookie_jar_save"; "sa_cookie_jar_load"; "sa_cookie_jar_request_header"; "sa_cookie_jar_store_response"; "sa_std_tls_client_config_new"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || List.exists (fun n -> declared n && not (defined n)) [ "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ]
   then begin
     e "# ---- sa_cookie value layer (RFC 6265) ----";
