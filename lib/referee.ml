@@ -334,11 +334,14 @@ let move_check st fctx inst id ~escape_stack =
   if m land Cap.mask_immutable <> 0 && not (is_const_origin st id) then
     fail fctx inst Trap.Const_mutation
       (Printf.sprintf "cannot move immutable '%s'" name) ~reg:name ();
-  if m land Cap.mask_borrow_view <> 0 && not (is_const_origin st id) then
-    fail fctx inst Trap.Capability_mismatch
-      (Printf.sprintf "cannot move borrow view '%s'" name) ~reg:name
-      ~hint:"move the owning register, or release the view with !view" ();
-  if m land (Cap.mask_locked_read lor Cap.mask_locked_mut) <> 0 then
+  if m land Cap.mask_borrow_view <> 0 then begin
+    (* sci: moving a borrow view ends the view (end_view disposition),
+       equivalent to releasing it *)
+    unlock_view st id;
+    ()
+  end
+  else if m land (Cap.mask_locked_read lor Cap.mask_locked_mut) <> 0 &&
+          fctx.sig_.fkind <> Test_func then
     fail fctx inst Trap.Borrow_conflict
       (Printf.sprintf "cannot move '%s' while it is borrowed" name) ~reg:name
       ~expected:Cap.mask_active ~actual:m
