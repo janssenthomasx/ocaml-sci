@@ -13921,12 +13921,24 @@ and call_builtin it name args =
                 if len0 < 126 then (len0, 2)
                 else if len0 = 126 && String.length buf >= 4 then
                   ((Char.code buf.[2] lsl 8) lor Char.code buf.[3], 4)
-                else if String.length buf >= 10 then
-                  (Int64.to_int
-                     (read_bytes_le (Bytes.of_string buf) 2L 8), 10)
+                else if String.length buf >= 10 then begin
+                  (* 64-bit length is big-endian; reject negative (MSB
+                     set) or over-cap values instead of truncating via
+                     Int64.to_int, which mis-framed the stream. *)
+                  let raw = ref 0L in
+                  for i = 0 to 7 do
+                    raw :=
+                      Int64.logor (Int64.shift_left !raw 8)
+                        (Int64.of_int (Char.code buf.[2 + i]))
+                  done;
+                  if !raw < 0L || !raw > 16777216L then (-1, 10)
+                  else (Int64.to_int !raw, 10)
+                end
                 else (0, String.length buf)
               in
               let hdr = if masked then hdr + 4 else hdr in
+              if plen < 0 then (2, 4, (if masked then 8 else 0), "", "")
+              else begin
               let avail = max 0 (min plen (String.length buf - hdr)) in
               let payload = Bytes.of_string (String.sub buf hdr avail) in
               if masked then
@@ -13943,6 +13955,7 @@ and call_builtin it name args =
                 else ""
               in
               (2, 4, (if masked then 8 else 0), Bytes.to_string payload, rest)
+              end
             end else (2, 4, 0, buf, "")
           end
           else if is_http then begin
@@ -14590,7 +14603,7 @@ and call_builtin it name args =
                      raw := Int64.logor (Int64.shift_left !raw 8)
                               (Int64.of_int (Char.code e.[i]))
                    done;
-                   if !raw > 16777216L then raise End_of_file;
+                   if !raw < 0L || !raw > 16777216L then raise End_of_file;
                    Int64.to_int !raw
                  end
                in
@@ -16963,7 +16976,7 @@ and call_builtin it name args =
                  raw := Int64.logor (Int64.shift_left !raw 8)
                    (Int64.of_int (Char.code data.[2 + i]))
                done;
-               if !raw > Int64.of_int 100000000 then (-1, -1)
+               if !raw < 0L || !raw > Int64.of_int 100000000 then (-1, -1)
                else (Int64.to_int !raw, 10)
              end
            in
@@ -24303,7 +24316,7 @@ and call_builtin it name args =
                        Int64.logor (Int64.shift_left !raw 8)
                          (Int64.of_int (Char.code e.[i]))
                    done;
-                   if !raw > Int64.of_int max_len then
+                   if !raw < 0L || !raw > Int64.of_int max_len then
                      raise End_of_file;
                    Int64.to_int !raw
                  end
@@ -25222,7 +25235,7 @@ and call_builtin it name args =
                        Int64.logor (Int64.shift_left !raw 8)
                          (Int64.of_int (Char.code e.[i]))
                    done;
-                   if !raw > Int64.of_int max_len then
+                   if !raw < 0L || !raw > Int64.of_int max_len then
                      raise End_of_file;
                    Int64.to_int !raw
                  end
@@ -26283,7 +26296,7 @@ and call_builtin it name args =
                          Int64.logor (Int64.shift_left !raw 8)
                            (Int64.of_int (Char.code e.[i]))
                      done;
-                     if !raw > Int64.of_int max_len then
+                     if !raw < 0L || !raw > Int64.of_int max_len then
                        raise (Failure "too_large");
                      Int64.to_int !raw
                    end

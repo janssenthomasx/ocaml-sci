@@ -20,7 +20,7 @@ risk present; NEW-FORM = same class, different mechanism.
 
 | # | issue7 item | OCaml status | Evidence |
 |---|---|---|---|
-| 1 | WS frame length cast panic | NEW-FORM (bounded) | ASM checks cmp 126/65535 before length bytes (emit_asm.ml ws send paths); interp netx clamps payload to available bytes, but 64-bit frame length goes through Int64.to_int truncation (interp.ml sa_netx_recv_ticket) - no OOB, possible mis-frame |
+| 1 | WS frame length cast panic | FIXED 2026-12-16 | ASM unsigned-cmp length against data_len; interp netx now parses the 64-bit length big-endian (was little-endian) and rejects MSB-set/over-16MiB lengths, dropping the malformed frame; ws_client/http/server recv and frame_parse reject negative (MSB-set) lengths before Int64.to_int. Regression wslen interp+ASM |
 | 2 | Ticket.payload raw pointer UAF | AVOIDED | interp tickets hold OCaml strings (GC-owned copies); ASM netx uses bounded slot buffers |
 | 3 | debug.assert socket-option length | AVOIDED | no assert on input paths in lib/ (grep); interp uses Unix.getsockopt_error; ASM getsockopt writes fixed-size results |
 | 4 | JSON refcount init 0 underflow | AVOIDED | no refcount field anywhere (grep ref_count = 0 hits); interp JSON is GC values, ASM JSON is bounded arena |
