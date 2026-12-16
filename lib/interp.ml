@@ -6638,6 +6638,175 @@ let hmac_sha1 key msg = hmac_digest 64 sha1_digest key msg
 let hmac_sha256 key msg = hmac_digest 64 sha256_digest key msg
 let hmac_sha512 key msg = hmac_digest 128 sha512_digest key msg
 
+(* ---- Ed25519 (RFC 8032), field 2^255-19, extended coordinates ---- *)
+let ed_p =
+  p256_of_hex "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"
+
+let ed_d =
+  p256_of_hex "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3"
+
+let ed_i =
+  p256_of_hex "2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0"
+
+let ed_l =
+  p256_of_hex "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"
+
+let ed_bx =
+  p256_of_hex "216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a"
+
+let ed_by =
+  p256_of_hex "6666666666666666666666666666666666666666666666666666666666666658"
+
+let ed_add a b = p256_addmod_m ed_p a b
+let ed_sub a b = p256_submod_m ed_p a b
+let ed_mul a b = p256_mulmod_m ed_p a b
+let ed_pow a e = p256_powmod_m ed_p a e
+
+let ed_p_minus_2 =
+  p256_of_hex "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeb"
+
+let ed_sqrt_exp =
+  p256_of_hex "0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+
+let ed_of_le bytes off =
+  let a = Array.make 8 0L in
+  for i = 0 to 7 do
+    let v = ref 0L in
+    for j = 3 downto 0 do
+      v :=
+        Int64.logor (Int64.shift_left !v 8)
+          (Int64.of_int (Char.code bytes.[off + (4 * i) + j]))
+    done;
+    a.(i) <- !v
+  done;
+  a
+
+let ed_to_le a =
+  let b = Bytes.make 32 '\000' in
+  for i = 0 to 7 do
+    for j = 0 to 3 do
+      Bytes.set b ((4 * i) + j)
+        (Char.chr
+           (Int64.to_int
+              (Int64.logand (Int64.shift_right_logical a.(i) (8 * j)) 0xffL)))
+    done
+  done;
+  Bytes.to_string b
+
+let ed_pt_add (x1, y1, z1, t1) (x2, y2, z2, t2) =
+  let a_ = ed_mul (ed_sub y1 x1) (ed_sub y2 x2) in
+  let b_ = ed_mul (ed_add y1 x1) (ed_add y2 x2) in
+  let c_ = ed_mul (ed_add ed_d ed_d) (ed_mul t1 t2) in
+  let d_ = ed_mul (ed_add z1 z1) z2 in
+  let e_ = ed_sub b_ a_ in
+  let f_ = ed_sub d_ c_ in
+  let g_ = ed_add d_ c_ in
+  let h_ = ed_add b_ a_ in
+  (ed_mul e_ f_, ed_mul g_ h_, ed_mul f_ g_, ed_mul e_ h_)
+
+let ed_pt_mul scalar pt =
+  let result = ref (p256_zero, p256_one, p256_one, p256_zero) in
+  for i = 255 downto 0 do
+    result := ed_pt_add !result !result;
+    if Int64.logand (Int64.shift_right_logical scalar.(i / 32) (i mod 32)) 1L
+       = 1L
+    then result := ed_pt_add !result pt
+  done;
+  !result
+
+let ed_base = (ed_bx, ed_by, p256_one, ed_mul ed_bx ed_by)
+
+let ed_encode (x, y, z, _t) =
+  let zinv = ed_pow z ed_p_minus_2 in
+  let xa = ed_mul x zinv in
+  let ya = ed_mul y zinv in
+  let b = Bytes.of_string (ed_to_le ya) in
+  if Int64.logand xa.(0) 1L = 1L then
+    Bytes.set b 31 (Char.chr (Char.code (Bytes.get b 31) lor 0x80));
+  Bytes.to_string b
+
+let ed_decode bytes =
+  let sign = Char.code bytes.[31] lsr 7 in
+  let yb = Bytes.of_string (String.sub bytes 0 32) in
+  Bytes.set yb 31 (Char.chr (Char.code (Bytes.get yb 31) land 0x7f));
+  let y = ed_of_le (Bytes.to_string yb) 0 in
+  if p256_cmp y ed_p >= 0 then None
+  else begin
+    let y2 = ed_mul y y in
+    let u = ed_sub y2 p256_one in
+    let v = ed_add (ed_mul ed_d y2) p256_one in
+    let xx = ed_mul u (ed_pow v ed_p_minus_2) in
+    let x0 = ed_pow xx ed_sqrt_exp in
+    let x =
+      if p256_cmp (ed_mul x0 x0) xx = 0 then Some x0
+      else begin
+        let x1 = ed_mul x0 ed_i in
+        if p256_cmp (ed_mul x1 x1) xx = 0 then Some x1 else None
+      end
+    in
+    match x with
+    | None -> None
+    | Some x ->
+        if p256_is_zero x && sign = 1 then None
+        else begin
+          let x =
+            if Int64.to_int (Int64.logand x.(0) 1L) <> sign
+            then ed_sub p256_zero x
+            else x
+          in
+          Some (x, y, p256_one, ed_mul x y)
+        end
+  end
+
+let ed_scalar_reduce512 hash =
+  let result = ref (Array.make 8 0L) in
+  for i = 511 downto 0 do
+    result := p256_addmod_m ed_l !result !result;
+    let byte = Char.code hash.[i / 8] in
+    if (byte lsr (i mod 8)) land 1 = 1 then
+      result := p256_addmod_m ed_l !result p256_one
+  done;
+  !result
+
+let ed_clamp hash =
+  let b = Bytes.of_string (String.sub hash 0 32) in
+  Bytes.set b 0 (Char.chr (Char.code (Bytes.get b 0) land 248));
+  Bytes.set b 31 (Char.chr ((Char.code (Bytes.get b 31) land 127) lor 64));
+  ed_of_le (Bytes.to_string b) 0
+
+let ed_public_key seed =
+  let h = sha512_digest seed in
+  ed_encode (ed_pt_mul (ed_clamp h) ed_base)
+
+let ed_sign seed msg =
+  let h = sha512_digest seed in
+  let a = ed_clamp h in
+  let pk = ed_encode (ed_pt_mul a ed_base) in
+  let r = ed_scalar_reduce512 (sha512_digest (String.sub h 32 32 ^ msg)) in
+  let r_enc = ed_encode (ed_pt_mul r ed_base) in
+  let k = ed_scalar_reduce512 (sha512_digest (r_enc ^ pk ^ msg)) in
+  let s =
+    p256_addmod_m ed_l r (p256_mulmod_m ed_l k a)
+  in
+  r_enc ^ ed_to_le s
+
+let ed_verify pk msg sig_bytes =
+  match (ed_decode pk, ed_decode (String.sub sig_bytes 0 32)) with
+  | None, _ -> None
+  | _, None -> None
+  | Some a_pt, Some r_pt ->
+      let s = ed_of_le sig_bytes 32 in
+      if p256_cmp s ed_l >= 0 then Some false
+      else begin
+        let k =
+          ed_scalar_reduce512
+            (sha512_digest (String.sub sig_bytes 0 32 ^ pk ^ msg))
+        in
+        let lhs = ed_pt_mul s ed_base in
+        let rhs = ed_pt_add r_pt (ed_pt_mul k a_pt) in
+        Some (ed_encode lhs = ed_encode rhs)
+      end
+
 let pbkdf2_hmac_sha256 pw salt iterations out_len =
   let out = Buffer.create out_len in
   let block = ref 1 in
@@ -18067,6 +18236,46 @@ and call_builtin it name args =
               | None -> VInt 1L)
            end
          with _ -> VInt 1L)
+  | "sa_ed25519_public_key" ->
+      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt 1L
+      else
+        (try
+           let seed = bytes_of_ptr it (need 0) 32 in
+           write_bytes it (need 1) (ed_public_key seed);
+           VInt 0L
+         with _ -> VInt 1L)
+  | "sa_ed25519_sign" ->
+      let mlen = Int64.to_int (to_int64 (need 2)) in
+      if to_int64 (need 0) = 0L || to_int64 (need 3) = 0L || mlen < 0
+         || (mlen > 0 && to_int64 (need 1) = 0L)
+      then VInt 1L
+      else
+        (try
+           let seed = bytes_of_ptr it (need 0) 32 in
+           let msg = bytes_of_ptr it (need 1) mlen in
+           write_bytes it (need 3) (ed_sign seed msg);
+           VInt 0L
+         with _ -> VInt 1L)
+  | "sa_ed25519_verify" ->
+      if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) U32 (VInt 0L);
+        let mlen = Int64.to_int (to_int64 (need 2)) in
+        if to_int64 (need 0) = 0L || to_int64 (need 3) = 0L || mlen < 0
+           || (mlen > 0 && to_int64 (need 1) = 0L)
+        then VInt 1L
+        else
+          (try
+             let pk = bytes_of_ptr it (need 0) 32 in
+             let msg = bytes_of_ptr it (need 1) mlen in
+             let sig_bytes = bytes_of_ptr it (need 3) 64 in
+             (match ed_verify pk msg sig_bytes with
+              | None -> VInt 1L
+              | Some valid ->
+                  if valid then mem_store it (need 4) U32 (VInt 1L);
+                  VInt 0L)
+           with _ -> VInt 1L)
+      end
   | "sa_ecdsa_p256_verify_prehashed" ->
       if to_int64 (need 3) = 0L then VInt 1L
       else begin
