@@ -8,12 +8,19 @@ ASM 静态 syscall-only 不能 dlopen, 同等语义靠原生实现; interp 可 d
 
 ## ssh (26) — 照抄源 src/runtime/sa_ssh.zig + sa_ssh_server.zig (dlopen libssh2 client / libssh server)
 
-interp client 面已原生实现 (supported flags=1): connect/fingerprint/
-auth_password/auth_keyfile (未加密 ed25519 OpenSSH/PKCS8)/exec/
-sftp_read/write/stat/session_close + buffer 三件套, 回环 server
-transport 与 OpenSSH client 互通验证。剩余: server 13 (pending
-状态机未接 interp) + ASM 全 26 仍 probe。interp probe 剩余约
-80 (ssh server13/ts34/quic18/http3 11/keyring4)。
+interp client+server 全 26 面已原生实现 (supported flags=3):
+client connect/fingerprint/auth_password/auth_keyfile (未加密
+ed25519 OpenSSH/PKCS8)/exec/sftp/session_close + buffer 三件套;
+server 13 pending 状态机 (listen/accept/auth_next/accept/deny/
+channel_accept/channel_exec/channel write/read/send_exit/close/
+bind_close/session_close, hostkey 未加密 ed25519 文件)。
+系统 OpenSSH pubkey (query+signed) 与 SA client password
+(deny 后 accept) 双会话互通验证。ASM 全 26 仍 probe (flags=0)。
+interp probe 剩余约 67 (ts34/quic18/http3 11/keyring4)。
+并发侦察结论: keyring interp C stub dlopen libsecret 为下一小
+单元 (本机无 libsecret, 假库仅作测试夹具, ASM 保持 probe);
+quic/http3 为 sci 真协议机 (ngtcp2+gnutls+nghttp3, 本机三库缺席,
+装库决策前保持诚实 probe, 不造假库不翻 supported)。
 
 - sa_std_ssh_auth_keyfile (sa_std/crypto/ssh.sai)
 - sa_std_ssh_auth_password (sa_std/crypto/ssh.sai)

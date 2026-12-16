@@ -392,6 +392,9 @@ type interp = {
   my_results : (int, my_result) Hashtbl.t;
   probe_buffers : (int, string * string) Hashtbl.t;
   ssh_sessions : (int, ssh_client) Hashtbl.t;
+  ssh_binds : (int, Ssh_transport.server_bind) Hashtbl.t;
+  ssh_server_sessions : (int, Ssh_transport.server_session) Hashtbl.t;
+  ssh_channels : (int, Ssh_transport.channel) Hashtbl.t;
   regexes : (int, rx_prog) Hashtbl.t;
   regex_matches : (int, rx_match_data) Hashtbl.t;
   regex_lists : (int, rx_list_data) Hashtbl.t;
@@ -503,6 +506,9 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       my_results = Hashtbl.create 4;
       probe_buffers = Hashtbl.create 8;
       ssh_sessions = Hashtbl.create 4;
+      ssh_binds = Hashtbl.create 2;
+      ssh_server_sessions = Hashtbl.create 4;
+      ssh_channels = Hashtbl.create 4;
       regexes = Hashtbl.create 8;
       regex_matches = Hashtbl.create 8;
       regex_lists = Hashtbl.create 8;
@@ -14652,11 +14658,11 @@ and call_builtin it name args =
            VInt 0L
        | _ -> VInt 2L)
   | "sa_std_ssh_supported" ->
-      (* native client (bit0); server pending state machine not yet
-         wired, so bit1 stays clear -- sci flags semantics *)
+      (* native client (bit0) + server pending state machine
+         (bit1) -- sci flags semantics; ASM stays probe 0 *)
       if to_int64 (need 0) = 0L then VInt 1L
       else begin
-        mem_store it (need 0) U32 (VInt 1L);
+        mem_store it (need 0) U32 (VInt 3L);
         VInt 0L
       end
   | "sa_std_ssh_client_connect" ->
@@ -14689,16 +14695,77 @@ and call_builtin it name args =
                  (Int64.of_int (Ssh_core.status_of_error e)))
       end
   | "sa_std_ssh_server_listen" ->
+      (* sci sa_ssh_server.zig: out null -> 1 (cleared first);
+         hostkey unreadable/bad -> 6; bind failure -> 6 *)
       if to_int64 (need 5) = 0L then VInt 1L
       else begin
         mem_store it (need 5) U64 (VInt 0L);
-        VInt 8L
+        let addr_len = to_int64 (need 1) in
+        let hk_len = to_int64 (need 4) in
+        let port = to_int64 (need 2) in
+        if to_int64 (need 3) = 0L
+           || Int64.unsigned_compare addr_len 65536L > 0
+           || Int64.unsigned_compare hk_len 65536L > 0
+           || port < 0L || port > 65535L
+           || (addr_len > 0L && to_int64 (need 0) = 0L)
+        then VInt 1L
+        else
+          let addr =
+            if addr_len = 0L then ""
+            else bytes_of_ptr it (need 0) (Int64.to_int addr_len)
+          in
+          let hostkey_path =
+            bytes_of_ptr it (need 3) (Int64.to_int hk_len)
+          in
+          (match
+             Ssh_transport.server_listen Ssh_transport.real_prims
+               ~addr ~port:(Int64.to_int port) ~hostkey_path
+           with
+           | Ok bind ->
+               let h = !(it.next_handle) in
+               incr it.next_handle;
+               Hashtbl.replace it.ssh_binds h bind;
+               mem_store it (need 5) U64 (VInt (Int64.of_int h));
+               VInt 0L
+           | Error e ->
+               VInt (Int64.of_int (Ssh_core.status_of_error e)))
       end
-  | "sa_std_ssh_server_accept" | "sa_std_ssh_server_channel_accept" ->
+  | "sa_std_ssh_server_accept" ->
       if to_int64 (need 1) = 0L then VInt 1L
       else begin
         mem_store it (need 1) U64 (VInt 0L);
-        VInt 2L
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt it.ssh_binds h with
+         | None -> VInt 2L
+         | Some bind -> (
+             match
+               Ssh_transport.server_accept Ssh_transport.real_prims bind
+             with
+             | Ok ss ->
+                 let sh = !(it.next_handle) in
+                 incr it.next_handle;
+                 Hashtbl.replace it.ssh_server_sessions sh ss;
+                 mem_store it (need 1) U64 (VInt (Int64.of_int sh));
+                 VInt 0L
+             | Error _ -> VInt 7L))
+      end
+  | "sa_std_ssh_server_channel_accept" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt it.ssh_server_sessions h with
+         | None -> VInt 2L
+         | Some ss -> (
+             match Ssh_transport.server_channel_accept ss with
+             | Ok ch ->
+                 let ch_h = !(it.next_handle) in
+                 incr it.next_handle;
+                 Hashtbl.replace it.ssh_channels ch_h ch;
+                 mem_store it (need 1) U64
+                   (VInt (Int64.of_int ch_h));
+                 VInt 0L
+             | Error _ -> VInt 6L))
       end
   | "sa_std_ssh_hostkey_fingerprint" | "sa_std_ssh_auth_password"
   | "sa_std_ssh_auth_keyfile" | "sa_std_ssh_exec"
@@ -14904,12 +14971,153 @@ and call_builtin it name args =
                 Hashtbl.remove it.ssh_sessions ssh_handle;
                 Ssh_transport.disconnect client.ssh_sess;
                 VInt 0L))
-  | "sa_std_ssh_server_bind_close" | "sa_std_ssh_server_auth_next"
-  | "sa_std_ssh_server_auth_accept" | "sa_std_ssh_server_auth_deny"
-  | "sa_std_ssh_server_channel_exec" | "sa_std_ssh_channel_write"
-  | "sa_std_ssh_channel_read" | "sa_std_ssh_channel_send_exit"
-  | "sa_std_ssh_channel_close" | "sa_std_ssh_server_session_close" ->
-      VInt 2L
+  | "sa_std_ssh_server_bind_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.ssh_binds h with
+       | None -> VInt 2L
+       | Some bind ->
+           Hashtbl.remove it.ssh_binds h;
+           Ssh_transport.server_bind_close bind;
+           VInt 0L)
+  | "sa_std_ssh_server_auth_next" | "sa_std_ssh_server_auth_accept"
+  | "sa_std_ssh_server_auth_deny" | "sa_std_ssh_server_channel_exec"
+  | "sa_std_ssh_server_session_close" ->
+      (* pending-message state machine (sci sa_ssh_server.zig):
+         bad session -> 2, null out / no pending / double pending
+         -> 1, wire io -> 6 *)
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.ssh_server_sessions h with
+       | None -> VInt 2L
+       | Some ss -> (
+           let register_ssh_buffer text =
+             let bh = !(it.fs_next) in
+             incr it.fs_next;
+             Hashtbl.replace it.probe_buffers bh ("ssh", text);
+             bh
+           in
+           match name with
+           | "sa_std_ssh_server_auth_next" ->
+               if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L
+                  || to_int64 (need 3) = 0L || to_int64 (need 4) = 0L
+               then VInt 1L
+               else (
+                 match Ssh_transport.server_auth_next ss with
+                 | Error e ->
+                     VInt
+                       (Int64.of_int (Ssh_core.status_of_error e))
+                 | Ok pa ->
+                     mem_store it (need 1) U32
+                       (VInt (Int64.of_int pa.Ssh_transport.pa_kind));
+                     mem_store it (need 2) U64
+                       (VInt
+                          (Int64.of_int
+                             (register_ssh_buffer
+                                pa.Ssh_transport.pa_user)));
+                     mem_store it (need 3) U64
+                       (VInt
+                          (Int64.of_int
+                             (register_ssh_buffer
+                                pa.Ssh_transport.pa_secret)));
+                     mem_store it (need 4) I32
+                       (VInt (Int64.of_int pa.Ssh_transport.pa_state));
+                     VInt 0L)
+           | "sa_std_ssh_server_auth_accept" -> (
+               match Ssh_transport.server_auth_accept ss with
+               | Ok () -> VInt 0L
+               | Error e ->
+                   VInt (Int64.of_int (Ssh_core.status_of_error e)))
+           | "sa_std_ssh_server_auth_deny" -> (
+               match Ssh_transport.server_auth_deny ss with
+               | Ok () -> VInt 0L
+               | Error e ->
+                   VInt (Int64.of_int (Ssh_core.status_of_error e)))
+           | "sa_std_ssh_server_channel_exec" ->
+               if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L
+               then VInt 1L
+               else begin
+                 mem_store it (need 2) U64 (VInt 0L);
+                 match Ssh_transport.server_channel_exec ss with
+                 | Error e ->
+                     VInt
+                       (Int64.of_int (Ssh_core.status_of_error e))
+                 | Ok (kind, command) ->
+                     mem_store it (need 1) U32
+                       (VInt (Int64.of_int kind));
+                     if kind = 1 then
+                       mem_store it (need 2) U64
+                         (VInt
+                            (Int64.of_int
+                               (register_ssh_buffer command)));
+                     VInt 0L
+               end
+           | _ ->
+               (* sa_std_ssh_server_session_close *)
+               Hashtbl.remove it.ssh_server_sessions h;
+               Ssh_transport.server_session_close ss;
+               VInt 0L))
+  | "sa_std_ssh_channel_write" | "sa_std_ssh_channel_read"
+  | "sa_std_ssh_channel_send_exit" | "sa_std_ssh_channel_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.ssh_channels h with
+       | None -> VInt 2L
+       | Some ch -> (
+           match name with
+           | "sa_std_ssh_channel_write" ->
+               if to_int64 (need 2) = 0L || to_int64 (need 4) = 0L
+               then VInt 1L
+               else
+                 let len = to_int64 (need 3) in
+                 if Int64.unsigned_compare len
+                      (Int64.of_int (64 * 1024 * 1024))
+                    > 0
+                 then VInt 1L
+                 else
+                   let data =
+                     bytes_of_ptr it (need 2) (Int64.to_int len)
+                   in
+                   (match
+                      Ssh_transport.channel_write_stream ch
+                        ~stream:(Int64.to_int (to_int64 (need 1)))
+                        data
+                    with
+                    | Ok n ->
+                        mem_store it (need 4) U64
+                          (VInt (Int64.of_int n));
+                        VInt 0L
+                    | Error _ -> VInt 6L)
+           | "sa_std_ssh_channel_read" ->
+               if to_int64 (need 2) = 0L || to_int64 (need 4) = 0L
+               then VInt 1L
+               else
+                 let cap = to_int64 (need 3) in
+                 if Int64.unsigned_compare cap
+                      (Int64.of_int (64 * 1024 * 1024))
+                    > 0
+                 then VInt 1L
+                 else (
+                   match
+                     Ssh_transport.channel_read_some ch
+                       ~cap:(Int64.to_int cap)
+                   with
+                   | Ok data ->
+                       if data <> "" then
+                         write_bytes it (need 2) data;
+                       mem_store it (need 4) U64
+                         (VInt (Int64.of_int (String.length data)));
+                       VInt 0L
+                   | Error _ -> VInt 6L)
+           | "sa_std_ssh_channel_send_exit" -> (
+               match
+                 Ssh_transport.channel_send_exit ch
+                   ~exit_code:(Int64.to_int (to_int64 (need 1)))
+               with
+               | Ok () -> VInt 0L
+               | Error _ -> VInt 6L)
+           | _ ->
+               (* sa_std_ssh_channel_close *)
+               Hashtbl.remove it.ssh_channels h;
+               Ssh_transport.channel_close ch;
+               VInt 0L))
   | "sa_ts_available" -> VInt 0L
   | "sa_ts_parser_new" | "sa_ts_query_cursor_new" ->
       if to_int64 (need 0) = 0L then VInt 1L

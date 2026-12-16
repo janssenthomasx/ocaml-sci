@@ -2051,3 +2051,327 @@ let sftp_stat (sf : sftp) ~(path : string) : (int64 * bool) C.res =
       else C.ok ()
     in
     C.ok (!size, !perm land 0o170000 = 0o040000)
+
+(* ---------- server pending-message state machine (sci
+   sa_ssh_server.zig surface) ----------
+
+   Unlike the callback shapes above, the sci server API exposes one
+   pending auth message at a time: auth_next blocks until a password
+   or publickey attempt arrives (none / other methods are answered
+   with a failure listing password,publickey and pumping continues,
+   matching libssh message_reply_default), then auth_accept /
+   auth_deny resolve exactly that message.  Accepting a publickey
+   query (state 0) sends PK_OK; accepting a signed attempt
+   (state 1, signature already verified here) or a password sends
+   auth success.  channel_exec pumps channel requests on the
+   session's accepted channel: exec/shell are reported, pty/env and
+   other requests are accepted and pumping continues (sci). *)
+
+type server_bind = { sb_fd : Unix.file_descr; sb_host_seed : string }
+
+type pending_auth = {
+  pa_kind : int; (* 1 password, 2 publickey *)
+  pa_user : string;
+  pa_secret : string; (* password, or base64 key blob *)
+  pa_state : int; (* publickey: 0 query, 1 signed; password: 0 *)
+  pa_alg : string;
+  pa_blob : string;
+}
+
+type server_session = {
+  ss_sess : session;
+  mutable ss_service_started : bool;
+  mutable ss_pending : pending_auth option;
+  mutable ss_authed : bool;
+  mutable ss_channel : channel option;
+}
+
+let server_listen (prims : prims) ~(addr : string) ~(port : int)
+    ~(hostkey_path : string) : server_bind C.res =
+  ignore prims;
+  if port < 0 || port > 65535 then
+    C.err (C.Invalid "port out of range")
+  else
+    let text =
+      try
+        let ic = open_in_bin hostkey_path in
+        let len = in_channel_length ic in
+        if len > 1024 * 1024 then begin
+          close_in ic;
+          None
+        end
+        else begin
+          let buf = Bytes.create len in
+          really_input ic buf 0 len;
+          close_in ic;
+          Some (Bytes.to_string buf)
+        end
+      with _ -> None
+    in
+    match text with
+    | None -> C.err (C.Io "cannot read hostkey")
+    | Some text -> (
+        match parse_ed25519_private_key_text text with
+        | Error _ -> C.err (C.Io "bad hostkey (unencrypted ed25519 only)")
+        | Ok seed -> (
+            match listen_tcp ~addr ~port ~backlog:16 with
+            | Ok fd -> C.ok { sb_fd = fd; sb_host_seed = seed }
+            | Error _ as e -> e))
+
+let server_bind_close (b : server_bind) : unit =
+  try Unix.close b.sb_fd with Unix.Unix_error _ -> ()
+
+let server_accept (prims : prims) (b : server_bind) :
+    server_session C.res =
+  let* fd = accept_one b.sb_fd in
+  match handshake_server prims fd ~host_seed:b.sb_host_seed () with
+  | Ok sess ->
+      C.ok
+        { ss_sess = sess; ss_service_started = false; ss_pending = None;
+          ss_authed = false; ss_channel = None }
+  | Error _ as e -> e
+
+let server_auth_failure (ss : server_session) : unit C.res =
+  send_packet ss.ss_sess
+    (auth_failure_payload [ "password"; "publickey" ])
+
+let server_auth_next (ss : server_session) : pending_auth C.res =
+  if ss.ss_pending <> None then
+    C.err (C.Invalid "auth message already pending")
+  else if ss.ss_authed then C.err (C.Io "already authenticated")
+  else
+    let s = ss.ss_sess in
+    let rec ensure_service () =
+      if ss.ss_service_started then C.ok ()
+      else
+        let* payload = recv_msg s in
+        if msg_code payload = C.msg_service_request then
+          let r = C.reader payload in
+          let* _ = C.get_u8 r in
+          let* service = C.get_string r in
+          if service <> "ssh-userauth" then
+            C.err (C.Net ("unknown service " ^ service))
+          else begin
+            ss.ss_service_started <- true;
+            send_packet s
+              (build C.msg_service_accept (fun b ->
+                   C.put_string b "ssh-userauth"))
+          end
+        else
+          let* was_global = handle_global s payload in
+          if was_global then ensure_service ()
+          else C.err (C.Net "expected service request")
+    in
+    let* () = ensure_service () in
+    let rec loop () =
+      let* payload = recv_msg s in
+      if msg_code payload <> msg_userauth_request then
+        let* was_global = handle_global s payload in
+        if was_global then loop ()
+        else C.err (C.Io "expected userauth request")
+      else
+        let r = C.reader payload in
+        let* _ = C.get_u8 r in
+        let* user = C.get_string r in
+        let* _service = C.get_string r in
+        let* method_ = C.get_string r in
+        if method_ = "password" then
+          let* change = C.get_boolean r in
+          if change then
+            let* () = server_auth_failure ss in
+            loop ()
+          else
+            let* password = C.get_string r in
+            let pa =
+              { pa_kind = 1; pa_user = user; pa_secret = password;
+                pa_state = 0; pa_alg = ""; pa_blob = "" }
+            in
+            ss.ss_pending <- Some pa;
+            C.ok pa
+        else if method_ = "publickey" then
+          let* has_sig = C.get_boolean r in
+          let* alg = C.get_string r in
+          let* blob = C.get_string r in
+          if alg <> "ssh-ed25519" then
+            let* () = server_auth_failure ss in
+            loop ()
+          else if not has_sig then
+            let pa =
+              { pa_kind = 2; pa_user = user;
+                pa_secret = C.base64_encode blob; pa_state = 0;
+                pa_alg = alg; pa_blob = blob }
+            in
+            ss.ss_pending <- Some pa;
+            C.ok pa
+          else
+            let* sig_blob = C.get_string r in
+            let verified =
+              match
+                ( parse_ed25519_blob blob,
+                  C.parse_signature_blob sig_blob,
+                  publickey_auth_data s ~user ~blob )
+              with
+              | Ok pub, Ok (sig_alg, sig_bytes), Ok data ->
+                  sig_alg = "ssh-ed25519"
+                  && String.length sig_bytes = 64
+                  && s.prims.ed25519_verify ~pub data sig_bytes
+              | _ -> false
+            in
+            if not verified then
+              (* bad signature never reaches the pending slot *)
+              let* () = server_auth_failure ss in
+              loop ()
+            else
+              let pa =
+                { pa_kind = 2; pa_user = user;
+                  pa_secret = C.base64_encode blob; pa_state = 1;
+                  pa_alg = alg; pa_blob = blob }
+              in
+              ss.ss_pending <- Some pa;
+              C.ok pa
+        else
+          (* none / keyboard-interactive / others: default failure *)
+          let* () = server_auth_failure ss in
+          loop ()
+    in
+    loop ()
+
+let server_auth_accept (ss : server_session) : unit C.res =
+  match ss.ss_pending with
+  | None -> C.err (C.Invalid "no pending auth message")
+  | Some pa ->
+      ss.ss_pending <- None;
+      if pa.pa_kind = 2 && pa.pa_state = 0 then
+        send_packet ss.ss_sess
+          (build msg_userauth_info (fun b ->
+               C.put_string b pa.pa_alg;
+               C.put_string b pa.pa_blob))
+      else
+        let* () =
+          send_packet ss.ss_sess
+            (build msg_userauth_success (fun _ -> ()))
+        in
+        ss.ss_authed <- true;
+        C.ok ()
+
+let server_auth_deny (ss : server_session) : unit C.res =
+  match ss.ss_pending with
+  | None -> C.err (C.Invalid "no pending auth message")
+  | Some _ ->
+      ss.ss_pending <- None;
+      server_auth_failure ss
+
+let server_channel_accept (ss : server_session) : channel C.res =
+  if not ss.ss_authed then C.err (C.Io "not authenticated")
+  else
+    let* ch = server_accept_channel ss.ss_sess in
+    ss.ss_channel <- Some ch;
+    C.ok ch
+
+(* Returns (kind, command): kind 1 exec, 2 shell (command ""). *)
+let server_channel_exec (ss : server_session) : (int * string) C.res =
+  match ss.ss_channel with
+  | None -> C.err (C.Invalid "no accepted channel")
+  | Some ch ->
+      let rec loop () =
+        let* req, r, want_reply = server_channel_request ch in
+        if req = "exec" then
+          let* command = C.get_string r in
+          let* () =
+            if want_reply then channel_reply ch ~success:true
+            else C.ok ()
+          in
+          C.ok (1, command)
+        else if req = "shell" then
+          let* () =
+            if want_reply then channel_reply ch ~success:true
+            else C.ok ()
+          in
+          C.ok (2, "")
+        else
+          (* pty-req / env / subsystem / others: accept and pump *)
+          let* () =
+            if want_reply then channel_reply ch ~success:true
+            else C.ok ()
+          in
+          loop ()
+      in
+      loop ()
+
+let channel_write_stream (ch : channel) ~(stream : int)
+    (data : string) : int C.res =
+  if stream <> 1 then
+    let* () = channel_write_data ch data in
+    C.ok (String.length data)
+  else
+    (* extended data (stderr), same window discipline *)
+    let s = ch.ch_session in
+    let chunk_cap = min ch.ch_peer_max our_max_packet - 13 in
+    if chunk_cap <= 0 then C.err (C.Net "peer max packet too small")
+    else
+      let rec go off =
+        if off >= String.length data then C.ok (String.length data)
+        else if !(ch.ch_peer_window) <= 0 then
+          let* st = channel_pump ch in
+          match st with
+          | `Closed -> C.err (C.Io "channel closed by peer mid-write")
+          | `Ok -> go off
+        else
+          let n =
+            min (String.length data - off)
+              (min chunk_cap !(ch.ch_peer_window))
+          in
+          let chunk = String.sub data off n in
+          let* () =
+            send_packet s
+              (build msg_channel_extended_data (fun b ->
+                   C.put_u32 b ch.ch_peer_id;
+                   C.put_u32 b 1;
+                   C.put_string b chunk))
+          in
+          ch.ch_peer_window := !(ch.ch_peer_window) - n;
+          go (off + n)
+      in
+      go 0
+
+(* One read: buffered data first, else pump a single message.
+   EOF/close surfaces as "" (sci SSH_EOF -> ok, out_read 0). *)
+let channel_read_some (ch : channel) ~(cap : int) : string C.res =
+  if cap <= 0 then C.ok ""
+  else
+    let take () =
+      let n = min cap (String.length !(ch.ch_inbuf)) in
+      let out = String.sub !(ch.ch_inbuf) 0 n in
+      ch.ch_inbuf :=
+        String.sub !(ch.ch_inbuf) n
+          (String.length !(ch.ch_inbuf) - n);
+      ch.ch_unadjusted := !(ch.ch_unadjusted) + n;
+      if !(ch.ch_unadjusted) >= 512 * 1024 then begin
+        let add = !(ch.ch_unadjusted) in
+        ch.ch_unadjusted := 0;
+        match send_window_adjust ch.ch_session ch.ch_peer_id add with
+        | Ok () -> C.ok out
+        | Error _ as e -> e
+      end
+      else C.ok out
+    in
+    let rec go () =
+      if !(ch.ch_inbuf) <> "" then take ()
+      else if !(ch.ch_eof) || !(ch.ch_closed) then C.ok ""
+      else
+        let* st = channel_pump ch in
+        match st with `Ok -> go () | `Closed -> go ()
+    in
+    go ()
+
+let channel_send_exit (ch : channel) ~(exit_code : int) : unit C.res =
+  send_packet ch.ch_session
+    (build msg_channel_request (fun b ->
+         C.put_u32 b ch.ch_peer_id;
+         C.put_string b "exit-status";
+         C.put_boolean b false;
+         C.put_u32 b exit_code))
+
+let server_session_close (ss : server_session) : unit =
+  ss.ss_pending <- None;
+  disconnect ss.ss_sess
