@@ -866,7 +866,173 @@ let test_asm_e2e () =
              !ok\n\
              return 1\n\
          ",
-         0, "{\"name\":\"bear\\n\",\"n\":43,\"f\":1.5,\"ok\":true,\"arr\":[1,\"x\",null,9],\"obj\":{\"a\":-7}}") ]
+         0, "{\"name\":\"bear\\n\",\"n\":43,\"f\":1.5,\"ok\":true,\"arr\":[1,\"x\",null,9],\"obj\":{\"a\":-7}}");
+        ("jsonwriter",
+         prelude ^
+         "@extern sa_json_parse(&bytes: ptr, len: u64) -> u64\n\
+         @extern sa_json_writer_new(ws: u32, emit_null: u8, str_arr: u8, esc: u8, nonport: u8, &out: ptr) -> i32\n\
+         @extern sa_json_writer_begin_object(w: u64) -> i32\n\
+         @extern sa_json_writer_end_object(w: u64) -> i32\n\
+         @extern sa_json_writer_begin_array(w: u64) -> i32\n\
+         @extern sa_json_writer_end_array(w: u64) -> i32\n\
+         @extern sa_json_writer_object_field(w: u64, &key: ptr, key_len: u64) -> i32\n\
+         @extern sa_json_writer_field_string(w: u64, &key: ptr, key_len: u64, &data: ptr, len: u64) -> i32\n\
+         @extern sa_json_writer_field_i64(w: u64, &key: ptr, key_len: u64, value: i64) -> i32\n\
+         @extern sa_json_writer_field_f64(w: u64, &key: ptr, key_len: u64, value: f64) -> i32\n\
+         @extern sa_json_writer_field_node(w: u64, &key: ptr, key_len: u64, node: u64) -> i32\n\
+         @extern sa_json_writer_write_i64(w: u64, value: i64) -> i32\n\
+         @extern sa_json_writer_write_string(w: u64, &data: ptr, len: u64) -> i32\n\
+         @extern sa_json_writer_write_bool(w: u64, value: u8) -> i32\n\
+         @extern sa_json_writer_write_null(w: u64) -> i32\n\
+         @extern sa_json_writer_finish(w: u64, &out: ptr) -> i32\n\
+         @extern sa_json_writer_free(w: u64) -> i32\n\
+         @extern sa_json_buffer_data(buffer: u64) -> ptr\n\
+         @extern sa_json_buffer_len(buffer: u64) -> u64\n\
+         @extern sa_json_buffer_free(buffer: u64) -> i32\n\
+         @extern sa_json_scanner_new(&out: ptr) -> i32\n\
+         @extern sa_json_stream_next(stream: u64) -> u32\n\
+         @const NODE_DOC = utf8:\"{\\\"a\\\":-7}\"\n\
+         @const K_NAME = utf8:\"name\"\n\
+         @const K_N = utf8:\"n\"\n\
+         @const K_F = utf8:\"f\"\n\
+         @const K_ARR = utf8:\"arr\"\n\
+         @const K_NODE = utf8:\"node\"\n\
+         @const V_BEAR = utf8:\"bear\"\n\
+         @const V_X = utf8:\"x\"\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             slot = alloc 8\n\
+             st = call @sa_json_writer_new(2, 0, 0, 0, 0, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             w = load slot+0 as u64\n\
+             st = call @sa_json_writer_begin_object(w)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_writer_field_string(w, &K_NAME, 4, &V_BEAR, 4)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_writer_field_i64(w, &K_N, 1, 42)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_writer_field_f64(w, &K_F, 1, 1.5)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_writer_object_field(w, &K_ARR, 3)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_writer_begin_array(w)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_writer_write_i64(w, 1)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_writer_write_string(w, &V_X, 1)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_writer_write_bool(w, 1)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_writer_write_null(w)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_writer_end_array(w)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             node = call @sa_json_parse(&NODE_DOC, 8)\n\
+             st = call @sa_json_writer_field_node(w, &K_NODE, 4, node)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !node\n\
+             st = call @sa_json_writer_end_object(w)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_writer_finish(w, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             buf = load slot+0 as u64\n\
+             bp = call @sa_json_buffer_data(buf)\n\
+             bl = call @sa_json_buffer_len(buf)\n\
+             call @sa_print_bytes(&bp, bl)\n\
+             !bp\n\
+             !bl\n\
+             st = call @sa_json_buffer_free(buf)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !buf\n\
+             st = call @sa_json_writer_free(w)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !w\n\
+             st = call @sa_json_scanner_new(&slot)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = call @sa_json_stream_next(0)\n\
+             c = call @chk(v, 4294967295)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             !slot\n\
+             ok = eq cnt, 19\n\
+             !cnt\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             return 1\n\
+         ",
+         0, "{\n  \"name\": \"bear\",\n  \"n\": 42,\n  \"f\": 1.5,\n  \"arr\": [\n    1,\n    \"x\",\n    true,\n    null\n  ],\n  \"node\": {\n    \"a\": -7\n  }\n}") ]
     in
     List.iter
       (fun (name, src, want_code, want_out) ->

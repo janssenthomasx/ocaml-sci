@@ -1163,7 +1163,7 @@ let jw_after_value w consumed_pending =
   match !(w.jw_stack) with
   | [] -> w.jw_complete <- true
   | _ ->
-      if not consumed_pending then begin
+      if consumed_pending then begin
         match !(w.jw_counts) with
         | c :: rest -> w.jw_counts := (c + 1) :: rest
         | [] -> ()
@@ -9390,7 +9390,7 @@ and call_builtin it name args =
              w.jw_counts := 0 :: !(w.jw_counts);
              w.jw_started <- true;
              w.jw_complete <- false;
-             if has_parent && not consumed then begin
+             if has_parent && consumed then begin
                match !(w.jw_counts) with
                | c0 :: pc :: rest -> w.jw_counts := c0 :: (pc + 1) :: rest
                | _ -> ()
