@@ -16258,6 +16258,395 @@ L_BAD:
     end
   end
 
+(* ssh S4b ASM server auth pending: ASM server auth_next/accept/deny
+   (service request, password deny then accept, publickey query
+   PK_OK + signed verify via OpenSSH, double-pending/authed/null
+   errors; flags stay 1 until channel S4c). *)
+let test_ssh_s4b () =
+  if not (Sys.file_exists "/usr/bin/ssh"
+          && Sys.file_exists "/usr/bin/ssh-keygen")
+  then begin
+    incr skipped;
+    Printf.printf "skip ssh s4b (no openssh)\n%!"
+  end
+  else begin
+    let dir = Filename.temp_file "sshs4b" "" in
+    Sys.remove dir;
+    Unix.mkdir dir 0o700;
+    let hostkey = Filename.concat dir "hostkey" in
+    let clientkey = Filename.concat dir "clientkey" in
+    let rc1 =
+      Sys.command
+        (Printf.sprintf "ssh-keygen -t ed25519 -N '' -f %s -q" hostkey)
+    in
+    let rc2 =
+      Sys.command
+        (Printf.sprintf "ssh-keygen -t ed25519 -N '' -f %s -q" clientkey)
+    in
+    let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Unix.bind probe
+      (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+    let port =
+      match Unix.getsockname probe with
+      | Unix.ADDR_INET (_, p) -> p
+      | _ -> 0
+    in
+    Unix.close probe;
+    let server_src =
+      Printf.sprintf
+        {|@const HOST = utf8:"127.0.0.1"
+@const HK = utf8:"%s"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_supported(&out_flags: ptr) -> i32
+@extern sa_std_ssh_buffer_len(buffer: u64) -> u64
+@extern sa_std_ssh_buffer_free(buffer: u64) -> i32
+@extern sa_std_ssh_server_listen(&bind_addr: ptr, bind_addr_len: u64, port: u32, &hostkey_path: ptr, hostkey_path_len: u64, &out_bind: ptr) -> i32
+@extern sa_std_ssh_server_bind_close(bind: ptr) -> i32
+@extern sa_std_ssh_server_accept(bind: ptr, &out_session: ptr) -> i32
+@extern sa_std_ssh_server_auth_next(session: ptr, &out_kind: ptr, &out_user: ptr, &out_secret: ptr, &out_state: ptr) -> i32
+@extern sa_std_ssh_server_auth_accept(session: ptr) -> i32
+@extern sa_std_ssh_server_auth_deny(session: ptr) -> i32
+@extern sa_std_ssh_server_session_close(session: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@serve_pw(bind: i64) -> i64:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 128
+    r = call @sa_std_ssh_server_accept(bind, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sess = load slot+0 as i64
+    r = call @sa_std_ssh_server_auth_accept(sess)
+    c = call @chk(r, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_server_auth_deny(sess)
+    c = call @chk(r, 1)
+    cnt = add cnt, c
+    !c
+    attempts = 0
+    jmp L_AUTH
+L_AUTH:
+    slot2 = alloc 64
+    slot3 = alloc 64
+    slot4 = alloc 64
+    r = call @sa_std_ssh_server_auth_next(sess, &slot, &slot2, &slot3, &slot4)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    kind = load slot+0 as i64
+    c = call @chk(kind, 1)
+    cnt = add cnt, c
+    !c
+    !kind
+    user = load slot2+0 as i64
+    secret = load slot3+0 as i64
+    state = load slot4+0 as i64
+    c = call @chk(state, 0)
+    cnt = add cnt, c
+    !c
+    !state
+    l = call @sa_std_ssh_buffer_len(user)
+    c = call @chk(l, 4)
+    cnt = add cnt, c
+    !c
+    !l
+    l = call @sa_std_ssh_buffer_len(secret)
+    first = eq attempts, 0
+    br first -> L_FIRST, L_SECOND
+L_FIRST:
+    !first
+    c = call @chk(l, 4)
+    cnt = add cnt, c
+    !c
+    !l
+    r = call @sa_std_ssh_buffer_free(user)
+    r = call @sa_std_ssh_buffer_free(secret)
+    !user
+    !secret
+    !slot2
+    !slot3
+    !slot4
+    r = call @sa_std_ssh_server_auth_next(sess, &slot, &slot, &slot, &slot)
+    c = call @chk(r, 1)
+    cnt = add cnt, c
+    !c
+    attempts = 1
+    r = call @sa_std_ssh_server_auth_deny(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    jmp L_AUTH
+L_SECOND:
+    !first
+    c = call @chk(l, 6)
+    cnt = add cnt, c
+    !c
+    !l
+    r = call @sa_std_ssh_buffer_free(user)
+    r = call @sa_std_ssh_buffer_free(secret)
+    !user
+    !secret
+    !slot2
+    !slot3
+    !slot4
+    r = call @sa_std_ssh_server_auth_accept(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_server_auth_next(sess, &slot, &slot, &slot, &slot)
+    c = call @chk(r, 6)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_server_session_close(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_server_auth_next(sess, &slot, &slot, &slot, &slot)
+    c = call @chk(r, 2)
+    cnt = add cnt, c
+    !c
+    !sess
+    !slot
+    !r
+    !attempts
+    return cnt
+@serve_pk(bind: i64) -> i64:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 128
+    r = call @sa_std_ssh_server_accept(bind, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sess = load slot+0 as i64
+    jmp L_AUTH
+L_AUTH:
+    slot2 = alloc 64
+    slot3 = alloc 64
+    slot4 = alloc 64
+    r = call @sa_std_ssh_server_auth_next(sess, &slot, &slot2, &slot3, &slot4)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    kind = load slot+0 as i64
+    c = call @chk(kind, 2)
+    cnt = add cnt, c
+    !c
+    !kind
+    user = load slot2+0 as i64
+    secret = load slot3+0 as i64
+    state = load slot4+0 as i64
+    l = call @sa_std_ssh_buffer_len(user)
+    c = call @chk(l, 4)
+    cnt = add cnt, c
+    !c
+    !l
+    l = call @sa_std_ssh_buffer_len(secret)
+    c = call @chk(l, 68)
+    cnt = add cnt, c
+    !c
+    !l
+    r = call @sa_std_ssh_buffer_free(user)
+    r = call @sa_std_ssh_buffer_free(secret)
+    !user
+    !secret
+    !slot2
+    !slot3
+    !slot4
+    r = call @sa_std_ssh_server_auth_accept(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    query = eq state, 0
+    br query -> L_QUERY, L_DONE
+L_QUERY:
+    !query
+    !state
+    jmp L_AUTH
+L_DONE:
+    !query
+    c = call @chk(state, 1)
+    cnt = add cnt, c
+    !c
+    !state
+    r = call @sa_std_ssh_server_auth_next(sess, &slot, &slot, &slot, &slot)
+    c = call @chk(r, 6)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_server_session_close(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !sess
+    !slot
+    !r
+    return cnt
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 64
+    r = call @sa_std_ssh_supported(&slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_ssh_server_listen(&HOST, 9, %d, &HK, %d, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    bind = load slot+0 as i64
+    n = call @serve_pw(bind)
+    cnt = add cnt, n
+    !n
+    n = call @serve_pk(bind)
+    cnt = add cnt, n
+    !n
+    r = call @sa_std_ssh_server_bind_close(bind)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_server_bind_close(bind)
+    c = call @chk(r, 2)
+    cnt = add cnt, c
+    !c
+    !bind
+    !slot
+    !r
+    done = eq cnt, 38
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|} hostkey port (String.length hostkey)
+    in
+    let client_src =
+      Printf.sprintf
+        {|@const HOST = utf8:"127.0.0.1"
+@const USER = utf8:"bear"
+@const WRONG = utf8:"nope"
+@const PASS = utf8:"s3cret"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_client_connect(&host: ptr, host_len: u64, port: u32, &out_session: ptr) -> i32
+@extern sa_std_ssh_auth_password(session: ptr, &user: ptr, user_len: u64, &password: ptr, password_len: u64) -> i32
+@extern sa_std_ssh_session_close(session: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 64
+    r = call @sa_std_ssh_client_connect(&HOST, 9, %d, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sess = load slot+0 as i64
+    r = call @sa_std_ssh_auth_password(sess, &USER, 4, &WRONG, 4)
+    c = call @chk(r, 4)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_auth_password(sess, &USER, 4, &PASS, 6)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_session_close(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !sess
+    !slot
+    !r
+    done = eq cnt, 4
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|} port
+    in
+    let spath = Filename.concat dir "s4b.s" in
+    let opath = Filename.concat dir "s4b.o" in
+    let bpath = Filename.concat dir "s4b.bin" in
+    let build_rc =
+      try
+        let m = Compile.load_source ~filename:"<ssh-s4b-asm>" server_src in
+        ignore (Compile.verify m);
+        let oc = open_out spath in
+        output_string oc (Emit_asm.emit_asm m);
+        close_out oc;
+        Sys.command
+          (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+             opath)
+      with _ -> 1
+    in
+    if build_rc <> 0 then report "ssh s4b asm auth" false "as/ld failed"
+    else begin
+      flush_all ();
+      match Unix.fork () with
+      | 0 ->
+          ignore (Unix.alarm 30);
+          Unix.execv bpath [| bpath |]
+      | pid ->
+          Unix.sleepf 0.5;
+          let code, out =
+            try run_str client_src with _ -> (1, "")
+          in
+          let ssh_rc =
+            Sys.command
+              (Printf.sprintf
+                 "timeout 15 ssh -i %s -p %d \
+                  -o StrictHostKeyChecking=no \
+                  -o UserKnownHostsFile=/dev/null -o BatchMode=yes \
+                  -o IdentitiesOnly=yes -o ConnectTimeout=10 \
+                  bear@127.0.0.1 echo-from-openssh > /dev/null 2>/dev/null"
+                 clientkey port)
+          in
+          let _, status = Unix.waitpid [] pid in
+          report "ssh s4b asm auth"
+            (rc1 = 0 && rc2 = 0 && code = 0 && out = "ok\n"
+             && ssh_rc <> 0 && status = Unix.WEXITED 0)
+            (Printf.sprintf "client_code=%d out=[%s] ssh_rc=%d" code out
+               ssh_rc)
+    end
+  end
+
 (* sa_keyring interp dlopen libsecret (sci sa_crypto_keyring.zig).
    This machine has no libsecret and tests must never touch a real
    keyring, so a fake libsecret fixture (in-memory map, GError
@@ -18031,6 +18420,7 @@ let () =
   test_ssh_client ();
   test_ssh_server ();
   test_ssh_s4a ();
+  test_ssh_s4b ();
   test_dtls_core ();
   test_dtls_server ();
   test_types ();
