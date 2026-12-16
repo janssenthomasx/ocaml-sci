@@ -10992,6 +10992,208 @@ let test_canonicalize_root () =
   end
 
 
+
+(* ws fragmentation reassembly: mock server sends text FIN=0,
+   interleaved ping, continuation FIN=0, continuation FIN=1;
+   client must deliver one assembled message and answer pong. *)
+let ws_frag_mock_py = {|#!/usr/bin/env python3
+import socket, hashlib, base64, sys
+srv=socket.socket(); srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+srv.bind(('127.0.0.1',0)); srv.listen(4)
+print(srv.getsockname()[1],flush=True)
+def frame(fin,op,payload):
+    return bytes([((0x80 if fin else 0)|op),len(payload)])+payload
+for _ in range(2):
+    c,_=srv.accept(); c.settimeout(10)
+    req=b''
+    while b'\r\n\r\n' not in req:
+        chunk=c.recv(4096)
+        if not chunk: break
+        req+=chunk
+    key=''
+    for line in req.decode('latin1').split('\r\n'):
+        if line.lower().startswith('sec-websocket-key:'):
+            key=line.split(':',1)[1].strip()
+    accept=base64.b64encode(hashlib.sha1((key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+    c.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n').encode())
+    c.sendall(frame(False,1,b'hel'))
+    c.sendall(frame(True,9,b'p'))
+    c.sendall(frame(False,0,b'lo '))
+    c.sendall(frame(True,0,b'world'))
+    # expect masked pong frame
+    hdr=c.recv(2)
+    if len(hdr)==2:
+        ln=hdr[1]&0x7f
+        mask=c.recv(4); data=c.recv(ln)
+        pong=bytes(b^mask[i%4] for i,b in enumerate(data))
+        assert hdr[0]&0x0f==10 and pong==b'p', (hdr,pong)
+    c.sendall(frame(True,8,b''))
+    c.close()
+|}
+
+let ws_frag_src_template = {|
+@const URL = utf8:"ws://127.0.0.1:PORT_PLACEHOLDER/x"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_http_client_new(use_tls: u8, &out_client: ptr) -> u32
+@extern sa_http_client_websocket_connect(client: ptr, &url: ptr, url_len: u64, &out_ws: ptr) -> u32
+@extern sa_http_websocket_read(ws: ptr, max_len: u64, &out_opcode: ptr, &out_ptr: ptr, &out_len: ptr) -> u32
+@extern sa_http_websocket_free(ws: ptr) -> u32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    cslot = alloc 8
+    wslot = alloc 8
+    oslot = alloc 8
+    pslot = alloc 8
+    lslot = alloc 8
+    r = call @sa_http_client_new(0, &cslot)
+    client = load cslot+0 as i64
+    r = call @sa_http_client_websocket_connect(client, &URL, URLLEN_PLACEHOLDER, &wslot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    ws = load wslot+0 as i64
+    r = call @sa_http_websocket_read(ws, 4096, &oslot, &pslot, &lslot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    op = load oslot+0 as u8
+    c = call @chk(op, 1)
+    cnt = add cnt, c
+    !c
+    !op
+    ln = load lslot+0 as i64
+    c = call @chk(ln, 11)
+    cnt = add cnt, c
+    !c
+    !ln
+    data = load pslot+0 as ptr
+    b0 = load data+0 as u8
+    c = call @chk(b0, 104)
+    cnt = add cnt, c
+    !c
+    !b0
+    b4 = load data+4 as u8
+    c = call @chk(b4, 111)
+    cnt = add cnt, c
+    !c
+    !b4
+    b10 = load data+10 as u8
+    c = call @chk(b10, 100)
+    cnt = add cnt, c
+    !c
+    !b10
+    !data
+    r = call @sa_http_websocket_read(ws, 4096, &oslot, &pslot, &lslot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    op = load oslot+0 as u8
+    c = call @chk(op, 8)
+    cnt = add cnt, c
+    !c
+    !op
+    r = call @sa_http_websocket_free(ws)
+    !r
+    !ws
+    !client
+    !cslot
+    !wslot
+    !oslot
+    !pslot
+    !lslot
+    done = eq cnt, 9
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+
+let test_ws_frag () =
+  let dir = Filename.temp_file "wsfrag" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let script = Filename.concat dir "mock.py" in
+  let oc = open_out script in
+  output_string oc ws_frag_mock_py;
+  close_out oc;
+  let (rd, wr) = Unix.pipe () in
+  let pid =
+    Unix.create_process "python3" [| "python3"; script |]
+      Unix.stdin wr Unix.stderr
+  in
+  Unix.close wr;
+  let ic = Unix.in_channel_of_descr rd in
+  let port = (try input_line ic with _ -> "0") in
+  let url = "ws://127.0.0.1:" ^ port ^ "/x" in
+  let src =
+    let s = ws_frag_src_template in
+    let replace_all s pat rep =
+      let buf = Buffer.create (String.length s) in
+      let plen = String.length pat in
+      let rec go i =
+        if i < String.length s then begin
+          if i + plen <= String.length s
+             && String.sub s i plen = pat
+          then begin Buffer.add_string buf rep; go (i + plen) end
+          else begin Buffer.add_char buf s.[i]; go (i + 1) end
+        end
+      in
+      go 0; Buffer.contents buf
+    in
+    replace_all
+      (replace_all s "PORT_PLACEHOLDER" port)
+      "URLLEN_PLACEHOLDER" (string_of_int (String.length url))
+  in
+  (try expect_run "ws frag interp" src 0 "ok\n"
+   with e -> report "ws frag interp" false (Printexc.to_string e));
+  (try
+     let m = Compile.load_source ~filename:"<ws-frag-asm>" src in
+     ignore (Compile.verify m);
+     let spath = Filename.concat dir "ws.s" in
+     let opath = Filename.concat dir "ws.o" in
+     let bpath = Filename.concat dir "ws.bin" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+     in
+     if build <> 0 then report "ws frag asm" false "as/ld failed"
+     else begin
+       let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+       let buf = Buffer.create 64 in
+       (try while true do Buffer.add_channel buf ic2 128 done
+        with End_of_file -> ());
+       let status = Unix.close_process_in ic2 in
+       let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+       report "ws frag asm" (code = 0 && Buffer.contents buf = "ok\n")
+         (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+     end
+   with e -> report "ws frag asm" false (Printexc.to_string e));
+  (try Unix.kill pid Sys.sigkill with _ -> ());
+  (try ignore (Unix.waitpid [] pid) with _ -> ());
+  (try close_in ic with _ -> ())
+
 (* issue7 #20: source-file size cap (SA_MAX_SOURCE_BYTES). *)
 let test_source_cap () =
   let dir =
@@ -11035,5 +11237,6 @@ let () =
   test_asm_e2e ();
   test_pg ();
   test_mysql ();
+  test_ws_frag ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1

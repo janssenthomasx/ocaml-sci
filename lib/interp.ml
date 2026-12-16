@@ -24300,12 +24300,12 @@ and call_builtin it name args =
                buf := String.sub !buf n (String.length !buf - n);
                out
              in
-             let rec loop () =
+             let rec loop frag_opcode frag =
                let hdr = read_exact 2 in
                let b0 = Char.code hdr.[0] and b1 = Char.code hdr.[1] in
                if b0 land 0x70 <> 0 then raise End_of_file;
-               if b0 land 0x80 = 0 then raise End_of_file;
                if b1 land 0x80 <> 0 then raise End_of_file;
+               let fin = b0 land 0x80 <> 0 in
                let opcode = b0 land 0x0F in
                let plen0 = b1 land 0x7F in
                let plen =
@@ -24328,7 +24328,22 @@ and call_builtin it name args =
                  end
                in
                if plen > max_len then raise End_of_file;
+               if opcode >= 8 && (not fin || plen > 125) then
+                 raise End_of_file;
                let payload = if plen = 0 then "" else read_exact plen in
+               let deliver op data =
+                 mem_store it (need 2) U8 (VInt (Int64.of_int op));
+                 if data = "" then begin
+                   mem_store it (need 3) Ptr (VInt 0L);
+                   mem_store it (need 4) U64 (VInt 0L)
+                 end
+                 else begin
+                   mem_store it (need 3) Ptr (intern_text it data);
+                   mem_store it (need 4) U64
+                     (VInt (Int64.of_int (String.length data)))
+                 end;
+                 VInt 0L
+               in
                if opcode = 9 then begin
                  (* ping -> pong, same payload *)
                  let mask =
@@ -24346,25 +24361,25 @@ and call_builtin it name args =
                         lxor Char.code mask.[i mod 4]))
                  in
                  http_send_all fd (header ^ mask ^ masked);
-                 loop ()
+                 loop frag_opcode frag
                end
-               else if opcode = 10 then loop ()
-               else if opcode = 1 || opcode = 2 || opcode = 8 then begin
-                 mem_store it (need 2) U8 (VInt (Int64.of_int opcode));
-                 if plen = 0 then begin
-                   mem_store it (need 3) Ptr (VInt 0L);
-                   mem_store it (need 4) U64 (VInt 0L)
-                 end
-                 else begin
-                   mem_store it (need 3) Ptr (intern_text it payload);
-                   mem_store it (need 4) U64
-                     (VInt (Int64.of_int plen))
-                 end;
-                 VInt 0L
+               else if opcode = 10 then loop frag_opcode frag
+               else if opcode = 8 then deliver opcode payload
+               else if opcode = 1 || opcode = 2 then begin
+                 if frag_opcode <> 0 then raise End_of_file;
+                 if fin then deliver opcode payload
+                 else loop opcode payload
+               end
+               else if opcode = 0 then begin
+                 if frag_opcode = 0 then raise End_of_file;
+                 let data = frag ^ payload in
+                 if String.length data > max_len then raise End_of_file;
+                 if fin then deliver frag_opcode data
+                 else loop frag_opcode data
                end
                else raise End_of_file
              in
-             try loop () with _ -> VInt 2L
+             try loop 0 "" with _ -> VInt 2L
            end)
   | "sa_http_websocket_free" ->
       let h = Int64.to_int (to_int64 (need 0)) in
@@ -25219,12 +25234,12 @@ and call_builtin it name args =
                buf := String.sub !buf n (String.length !buf - n);
                out
              in
-             let rec loop () =
+             let rec loop frag_opcode frag =
                let hdr = read_exact 2 in
                let b0 = Char.code hdr.[0] and b1 = Char.code hdr.[1] in
                if b0 land 0x70 <> 0 then raise End_of_file;
-               if b0 land 0x80 = 0 then raise End_of_file;
                if b1 land 0x80 <> 0 then raise End_of_file;
+               let fin = b0 land 0x80 <> 0 in
                let opcode = b0 land 0x0F in
                let plen0 = b1 land 0x7F in
                let plen =
@@ -25247,7 +25262,22 @@ and call_builtin it name args =
                  end
                in
                if plen > max_len then raise End_of_file;
+               if opcode >= 8 && (not fin || plen > 125) then
+                 raise End_of_file;
                let payload = if plen = 0 then "" else read_exact plen in
+               let deliver op data =
+                 mem_store it (need 2) U8 (VInt (Int64.of_int op));
+                 if data = "" then begin
+                   mem_store it (need 3) Ptr (VInt 0L);
+                   mem_store it (need 4) U64 (VInt 0L)
+                 end
+                 else begin
+                   mem_store it (need 3) Ptr (intern_text it data);
+                   mem_store it (need 4) U64
+                     (VInt (Int64.of_int (String.length data)))
+                 end;
+                 VInt 0L
+               in
                if opcode = 9 then begin
                  (* ping -> pong, same payload *)
                  let mask =
@@ -25265,25 +25295,25 @@ and call_builtin it name args =
                         lxor Char.code mask.[i mod 4]))
                  in
                  http_send_all fd (header ^ mask ^ masked);
-                 loop ()
+                 loop frag_opcode frag
                end
-               else if opcode = 10 then loop ()
-               else if opcode = 1 || opcode = 2 || opcode = 8 then begin
-                 mem_store it (need 2) U8 (VInt (Int64.of_int opcode));
-                 if plen = 0 then begin
-                   mem_store it (need 3) Ptr (VInt 0L);
-                   mem_store it (need 4) U64 (VInt 0L)
-                 end
-                 else begin
-                   mem_store it (need 3) Ptr (intern_text it payload);
-                   mem_store it (need 4) U64
-                     (VInt (Int64.of_int plen))
-                 end;
-                 VInt 0L
+               else if opcode = 10 then loop frag_opcode frag
+               else if opcode = 8 then deliver opcode payload
+               else if opcode = 1 || opcode = 2 then begin
+                 if frag_opcode <> 0 then raise End_of_file;
+                 if fin then deliver opcode payload
+                 else loop opcode payload
+               end
+               else if opcode = 0 then begin
+                 if frag_opcode = 0 then raise End_of_file;
+                 let data = frag ^ payload in
+                 if String.length data > max_len then raise End_of_file;
+                 if fin then deliver frag_opcode data
+                 else loop frag_opcode data
                end
                else raise End_of_file
              in
-             try loop () with _ -> VInt 6L
+             try loop 0 "" with _ -> VInt 6L
            end)
   | "sa_http_websocket_poll_v2" ->
       if to_int64 (need 3) = 0L then VInt 5L
@@ -26280,12 +26310,13 @@ and call_builtin it name args =
                  buf := String.sub !buf n (String.length !buf - n);
                  out
                in
-               let rec loop () =
+               let rec loop frag_opcode frag =
                  let hdr = read_exact 2 in
                  let b0 = Char.code hdr.[0] and b1 = Char.code hdr.[1] in
-                 if b0 land 0x70 <> 0 || b0 land 0x80 = 0 then
+                 if b0 land 0x70 <> 0 then
                    raise (Invalid_argument "frame");
                  if b1 land 0x80 = 0 then raise (Invalid_argument "unmasked");
+                 let fin = b0 land 0x80 <> 0 in
                  let opcode = b0 land 0x0F in
                  let plen0 = b1 land 0x7F in
                  let plen =
@@ -26308,6 +26339,8 @@ and call_builtin it name args =
                    end
                  in
                  if plen > max_len then raise (Failure "too_large");
+                 if opcode >= 8 && (not fin || plen > 125) then
+                   raise (Invalid_argument "control");
                  let mask = read_exact 4 in
                  let masked = if plen = 0 then "" else read_exact plen in
                  let payload =
@@ -26316,26 +26349,43 @@ and call_builtin it name args =
                        (Char.code masked.[i]
                         lxor Char.code mask.[i mod 4]))
                  in
-                 if opcode = 9 then begin
-                   write_frame 10 payload; loop ()
-                 end
-                 else if opcode = 10 then loop ()
-                 else if opcode = 1 || opcode = 2 || opcode = 8 then begin
-                   if opcode = 8 then closed := true;
-                   mem_store it (need 2) U8 (VInt (Int64.of_int opcode));
-                   if plen = 0 then begin
+                 let deliver op data =
+                   if op = 8 then closed := true;
+                   mem_store it (need 2) U8 (VInt (Int64.of_int op));
+                   if data = "" then begin
                      mem_store it (need 3) Ptr (VInt 0L);
                      mem_store it (need 4) U64 (VInt 0L)
                    end
                    else begin
-                     mem_store it (need 3) Ptr (intern_text it payload);
-                     mem_store it (need 4) U64 (VInt (Int64.of_int plen))
+                     mem_store it (need 3) Ptr (intern_text it data);
+                     mem_store it (need 4) U64
+                       (VInt (Int64.of_int (String.length data)))
                    end;
                    VInt 0L
+                 in
+                 if opcode = 9 then begin
+                   write_frame 10 payload; loop frag_opcode frag
+                 end
+                 else if opcode = 10 then loop frag_opcode frag
+                 else if opcode = 8 then deliver opcode payload
+                 else if opcode = 1 || opcode = 2 then begin
+                   if frag_opcode <> 0 then
+                     raise (Invalid_argument "opcode");
+                   if fin then deliver opcode payload
+                   else loop opcode payload
+                 end
+                 else if opcode = 0 then begin
+                   if frag_opcode = 0 then
+                     raise (Invalid_argument "opcode");
+                   let data = frag ^ payload in
+                   if String.length data > max_len then
+                     raise (Failure "too_large");
+                   if fin then deliver frag_opcode data
+                   else loop frag_opcode data
                  end
                  else raise (Invalid_argument "opcode")
                in
-               (try loop ()
+               (try loop 0 "" 
                 with Failure _ -> closed := true; if v2 then VInt 4L else VInt 2L
                    | Invalid_argument _ ->
                        closed := true; if v2 then VInt 5L else VInt 2L
