@@ -13905,7 +13905,8 @@ and call_builtin it name args =
       end
   | "sa_std_quic_server_listen" ->
       let port = to_int64 (need 1) in
-      if to_int64 (need 0) = 0L || port = 0L || port > 65535L then VInt (-22L)
+      if to_int64 (need 0) = 0L || port = 0L || port < 0L || port > 65535L
+      then VInt (-22L)
       else VInt (-1L)
   | "sa_std_quic_server_poll" | "sa_std_quic_conn_handshake_completed" |
     "sa_std_http3_request_field" | "sa_std_http3_submit_response" ->
@@ -14095,8 +14096,9 @@ and call_builtin it name args =
            with _ -> VInt (-22L))
       end
   | "sa_std_dtls_server_ctx_free" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      if h = 0 then VInt 0L
+      let h64 = to_int64 (need 0) in
+      let h = if h64 < 0L then -1 else Int64.to_int h64 in
+      if h64 = 0L then VInt 0L
       else if Hashtbl.mem dtls_ctxs h then begin
         Hashtbl.remove dtls_ctxs h;
         VInt 0L
@@ -14167,8 +14169,9 @@ and call_builtin it name args =
                   with _ -> VInt (-22L)))
       end
   | "sa_std_dtls_server_close" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      if h = 0 then VInt 0L
+      let h64 = to_int64 (need 0) in
+      let h = if h64 < 0L then -1 else Int64.to_int h64 in
+      if h64 = 0L then VInt 0L
       else
         (match Hashtbl.find_opt dtls_sessions h with
          | None -> VInt (-22L)
@@ -14311,8 +14314,9 @@ and call_builtin it name args =
                   with _ -> VInt (-22L)))
       end
   | "sa_std_tls_client_close" | "sa_std_tls_shaped_close" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      if h = 0 then VInt 0L
+      let h64 = to_int64 (need 0) in
+      let h = if h64 < 0L then -1 else Int64.to_int h64 in
+      if h64 = 0L then VInt 0L
       else
         (match Hashtbl.find_opt tls_conns h with
          | None -> VInt (-22L)
@@ -14327,15 +14331,17 @@ and call_builtin it name args =
              (try Unix.close conn.t_fd with _ -> ());
              VInt 0L)
   | "sa_std_tls_server_ctx_free" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      if h = 0 then VInt 0L
+      let h64 = to_int64 (need 0) in
+      let h = if h64 < 0L then -1 else Int64.to_int h64 in
+      if h64 = 0L then VInt 0L
       else if Hashtbl.mem tls_server_ctxs h then begin
         Hashtbl.remove tls_server_ctxs h;
         VInt 0L
       end else VInt (-22L)
   | "sa_std_tls_server_close" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      if h = 0 then VInt 0L
+      let h64 = to_int64 (need 0) in
+      let h = if h64 < 0L then -1 else Int64.to_int h64 in
+      if h64 = 0L then VInt 0L
       else
         (match Hashtbl.find_opt tls_server_sessions h with
          | None -> VInt (-22L)
@@ -14580,7 +14586,8 @@ and call_builtin it name args =
         | "sa_std_ssh_buffer_data" -> "ssh"
         | _ -> "ws_client"
       in
-      let h = Int64.to_int (to_int64 (need 0)) in
+      let h64 = to_int64 (need 0) in
+      let h = if h64 < 0L then -1 else Int64.to_int h64 in
       (match Hashtbl.find_opt it.probe_buffers h with
        | Some (f, text) when f = fam -> intern_text it text
        | _ -> null_ptr)
@@ -14599,7 +14606,8 @@ and call_builtin it name args =
         | "sa_std_ssh_buffer_len" -> "ssh"
         | _ -> "ws_client"
       in
-      let h = Int64.to_int (to_int64 (need 0)) in
+      let h64 = to_int64 (need 0) in
+      let h = if h64 < 0L then -1 else Int64.to_int h64 in
       (match Hashtbl.find_opt it.probe_buffers h with
        | Some (f, text) when f = fam -> VInt (Int64.of_int (String.length text))
        | _ -> VInt 0L)
@@ -14617,8 +14625,9 @@ and call_builtin it name args =
         | "sa_std_tls_shaped_buffer_free" -> "tls_shaped"
         | _ -> "ws_client"
       in
-      let h = Int64.to_int (to_int64 (need 0)) in
-      if h = 0 then VInt 0L
+      let h64 = to_int64 (need 0) in
+      let h = if h64 < 0L then -1 else Int64.to_int h64 in
+      if h64 = 0L then VInt 0L
       else begin
         match Hashtbl.find_opt it.probe_buffers h with
         | Some (f, _) when f = fam ->
@@ -14628,7 +14637,8 @@ and call_builtin it name args =
       end
 
   | "sa_std_ssh_buffer_free" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
+      let h64 = to_int64 (need 0) in
+      let h = if h64 < 0L then -1 else Int64.to_int h64 in
       (match Hashtbl.find_opt it.probe_buffers h with
        | Some (f, _) when f = "ssh" ->
            Hashtbl.remove it.probe_buffers h;
