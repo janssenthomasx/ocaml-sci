@@ -16487,18 +16487,42 @@ and call_builtin it name args =
       else begin
         mem_store it (need 5) U64 (VInt 0L);
         let cost = Int64.logand (to_int64 (need 2)) 0xFFFFFFFFL in
-        if to_int64 (need 0) = 0L && to_int64 (need 1) > 0L then VInt 1L
+        if to_int64 (need 0) = 0L || to_int64 (need 1) <= 0L then VInt 1L
         else if cost < 4L || cost > 31L then VInt 1L
-        else VInt 8L
+        else begin
+          let pw =
+            bytes_of_ptr it (need 0) (Int64.to_int (to_int64 (need 1)))
+          in
+          match Bcrypt.hash ~pw ~cost:(Int64.to_int cost) with
+          | Error e -> VInt (Int64.of_int e)
+          | Ok text ->
+              mem_store it (need 5) U64 (VInt 60L);
+              if to_int64 (need 4) < 60L then VInt 9L
+              else if to_int64 (need 3) = 0L then VInt 1L
+              else begin
+                write_bytes it (need 3) text;
+                VInt 0L
+              end
+        end
       end
   | "sa_bcrypt_verify" ->
       if to_int64 (need 4) = 0L then VInt 1L
       else begin
         mem_store it (need 4) U32 (VInt 0L);
-        if (to_int64 (need 0) = 0L && to_int64 (need 1) > 0L)
-           || (to_int64 (need 2) = 0L && to_int64 (need 3) > 0L)
-        then VInt 1L
-        else VInt 8L
+        if to_int64 (need 0) = 0L || to_int64 (need 2) = 0L then VInt 1L
+        else begin
+          let pw =
+            bytes_of_ptr it (need 0) (Int64.to_int (to_int64 (need 1)))
+          in
+          let hash =
+            bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))
+          in
+          match Bcrypt.verify ~pw ~hash with
+          | Error e -> VInt (Int64.of_int e)
+          | Ok m ->
+              mem_store it (need 4) U32 (VInt (if m then 1L else 0L));
+              VInt 0L
+        end
       end
   | "sa_keyring_available" -> VInt 0L
   | "sa_keyring_set" ->
