@@ -83,6 +83,29 @@ type http_sresp = {
   mutable hsr_ct : string option;
 }
 
+type fs_meta = {
+  fm_size : int64;
+  fm_perm : int;
+  fm_uid : int;
+  fm_gid : int;
+  fm_ino : int64;
+  fm_nlink : int;
+  fm_dev : int64;
+  fm_rdev : int64;
+  fm_atime : float;
+  fm_mtime : float;
+  fm_ctime : float;
+  fm_is_file : bool;
+  fm_is_dir : bool;
+  fm_is_symlink : bool;
+  fm_is_fifo : bool;
+  fm_is_socket : bool;
+  fm_is_block : bool;
+  fm_is_char : bool;
+  fm_blksize : int64;
+  fm_blocks : int64;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -112,6 +135,10 @@ type interp = {
   http_sreqs : (int, http_sreq) Hashtbl.t;
   http_sresps : (int, http_sresp) Hashtbl.t;
   env_overrides : (string, string option) Hashtbl.t;
+  fs_files : (int, (Unix.file_descr * string)) Hashtbl.t;
+  fs_metas : (int, fs_meta) Hashtbl.t;
+  fs_entries : (int, (string * int * int64) list) Hashtbl.t;
+  fs_next : int ref;
   next_handle : int ref;
   next_block : int ref;
   next_fmt : int ref;
@@ -157,6 +184,10 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       http_sreqs = Hashtbl.create 8;
       http_sresps = Hashtbl.create 8;
       env_overrides = Hashtbl.create 16;
+      fs_files = Hashtbl.create 16;
+      fs_metas = Hashtbl.create 16;
+      fs_entries = Hashtbl.create 16;
+      fs_next = ref 1000000;
       next_handle = ref 100000;
       next_block = ref 1;
       next_fmt = ref 1;
@@ -1741,6 +1772,197 @@ let utf8_encode_cp cp =
          | 2 -> 0x80 lor ((cp lsr 6) land 0x3F)
          | _ -> 0x80 lor (cp land 0x3F)))
 
+let fs_err_code = function
+  | Unix.Unix_error (code, _, _) ->
+      (match code with
+       | Unix.ENOENT -> 3
+       | Unix.EACCES | Unix.EPERM -> 4
+       | Unix.EINVAL | Unix.EFAULT -> 1
+       | Unix.EBADF -> 2
+       | Unix.ENOMEM -> 5
+       | Unix.EEXIST -> 6
+       | _ -> 6)
+  | Not_found -> 3
+  | _ -> 6
+
+let fs_open_flags flags create_mode custom =
+  let read = flags land 1 <> 0 in
+  let write = flags land 2 <> 0 in
+  let create = flags land 4 <> 0 in
+  let trunc = flags land 8 <> 0 in
+  let append = flags land 16 <> 0 in
+  let wants_write = write || append in
+  let accmode =
+    if read && wants_write then Unix.O_RDWR
+    else if wants_write then Unix.O_WRONLY
+    else Unix.O_RDONLY
+  in
+  let fl = ref [accmode] in
+  if create then fl := Unix.O_CREAT :: !fl;
+  if trunc then fl := Unix.O_TRUNC :: !fl;
+  if append then fl := Unix.O_APPEND :: !fl;
+  if custom land 128 <> 0 then fl := Unix.O_EXCL :: !fl;
+  (!fl, create_mode)
+
+let fs_alloc_file it fd path =
+  let h = !(it.fs_next) in
+  incr it.fs_next;
+  Hashtbl.replace it.fs_files h (fd, path);
+  h
+
+let fs_blksize_blocks path =
+  try
+    let cmd =
+      "stat -c '%o %b' -- " ^ Filename.quote path ^ " 2>/dev/null"
+    in
+    let ic = Unix.open_process_in cmd in
+    let line = input_line ic in
+    let _ = Unix.close_process_in ic in
+    (match String.split_on_char ' ' (String.trim line) with
+     | [ a; b ] ->
+         (Int64.of_string a, Int64.of_string b)
+     | _ -> (4096L, 0L))
+  with _ -> (4096L, 0L)
+
+let fs_meta_of_stat path st =
+  let kind = st.Unix.st_kind in
+  let (blksize, blocks) = fs_blksize_blocks path in
+  { fm_size = Int64.of_int st.Unix.st_size;
+    fm_perm = st.Unix.st_perm;
+    fm_uid = st.Unix.st_uid;
+    fm_gid = st.Unix.st_gid;
+    fm_ino = Int64.of_int st.Unix.st_ino;
+    fm_nlink = st.Unix.st_nlink;
+    fm_dev = Int64.of_int st.Unix.st_dev;
+    fm_rdev = 0L;
+    fm_atime = st.Unix.st_atime;
+    fm_mtime = st.Unix.st_mtime;
+    fm_ctime = st.Unix.st_ctime;
+    fm_is_file = kind = Unix.S_REG;
+    fm_is_dir = kind = Unix.S_DIR;
+    fm_is_symlink = kind = Unix.S_LNK;
+    fm_is_fifo = kind = Unix.S_FIFO;
+    fm_is_socket = kind = Unix.S_SOCK;
+    fm_is_block = kind = Unix.S_BLK;
+    fm_is_char = kind = Unix.S_CHR;
+    fm_blksize = blksize;
+    fm_blocks = blocks }
+
+let fs_kind_code = function
+  | Unix.S_REG -> 1
+  | Unix.S_DIR -> 2
+  | Unix.S_LNK -> 3
+  | Unix.S_FIFO -> 255
+  | Unix.S_SOCK -> 255
+  | Unix.S_BLK -> 255
+  | Unix.S_CHR -> 255
+
+let fs_read_all_fd fd max_bytes =
+  let buf = Buffer.create 4096 in
+  let chunk = Bytes.create 8192 in
+  let rec loop () =
+    if Buffer.length buf >= max_bytes then Buffer.contents buf
+    else begin
+      let want = min 8192 (max_bytes - Buffer.length buf) in
+      let n = Unix.read fd chunk 0 want in
+      if n <= 0 then Buffer.contents buf
+      else begin
+        Buffer.add_substring buf (Bytes.sub_string chunk 0 n) 0 n;
+        loop ()
+      end
+    end
+  in
+  loop ()
+
+let fs_write_all_fd fd bytes =
+  let len = Bytes.length bytes in
+  let sent = ref 0 in
+  let failed = ref false in
+  while !sent < len && not !failed do
+    let n = try Unix.write fd bytes !sent (len - !sent) with _ -> -1 in
+    if n <= 0 then failed := true else sent := !sent + n
+  done;
+  if !failed then None else Some !sent
+
+let base64_encode s =
+  let table =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  in
+  let n = String.length s in
+  let buf = Buffer.create (((n + 2) / 3) * 4) in
+  let i = ref 0 in
+  while !i < n do
+    let b0 = Char.code s.[!i] in
+    let b1 = if !i + 1 < n then Char.code s.[!i + 1] else 0 in
+    let b2 = if !i + 2 < n then Char.code s.[!i + 2] else 0 in
+    Buffer.add_char buf table.[b0 lsr 2];
+    Buffer.add_char buf table.[((b0 land 3) lsl 4) lor (b1 lsr 4)];
+    Buffer.add_char buf
+      (if !i + 1 < n then table.[((b1 land 15) lsl 2) lor (b2 lsr 6)] else '=');
+    Buffer.add_char buf (if !i + 2 < n then table.[b2 land 63] else '=');
+    i := !i + 3
+  done;
+  Buffer.contents buf
+
+let base64_decode_exn s =
+  let val_of c =
+    match c with
+    | 'A'..'Z' -> Char.code c - 65
+    | 'a'..'z' -> Char.code c - 71
+    | '0'..'9' -> Char.code c + 4
+    | '+' -> 62
+    | '/' -> 63
+    | _ -> raise (Invalid_argument "base64")
+  in
+  let n = String.length s in
+  let buf = Buffer.create n in
+  let i = ref 0 in
+  while !i < n do
+    let rem = n - !i in
+    if rem < 4 then raise (Invalid_argument "base64");
+    let c2 = s.[!i + 2] and c3 = s.[!i + 3] in
+    let v0 = val_of s.[!i] and v1 = val_of s.[!i + 1] in
+    let v2 = if c2 = '=' then 0 else val_of c2 in
+    let v3 = if c3 = '=' then 0 else val_of c3 in
+    Buffer.add_char buf (Char.chr ((v0 lsl 2) lor (v1 lsr 4)));
+    if c2 <> '=' then
+      Buffer.add_char buf (Char.chr (((v1 land 15) lsl 4) lor (v2 lsr 2)));
+    if c3 <> '=' then
+      Buffer.add_char buf (Char.chr (((v2 land 3) lsl 6) lor v3));
+    i := !i + 4
+  done;
+  Buffer.contents buf
+
+let fs_get_file it h =
+  Hashtbl.find_opt it.fs_files (Int64.to_int h)
+
+let fs_do_open it path flags create_mode custom =
+  let (fl, mode) = fs_open_flags flags create_mode custom in
+  let fd = Unix.openfile path fl mode in
+  let h = fs_alloc_file it fd path in
+  h
+
+let fs_mkdir_p path mode =
+  let parts = String.split_on_char '/' path in
+  let cur = ref (if String.length path > 0 && path.[0] = '/' then "/" else "") in
+  List.iter
+    (fun part ->
+       if part <> "" && part <> "." then begin
+         cur := Filename.concat !cur part;
+         (try Unix.mkdir !cur mode
+          with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+       end)
+    parts
+
+let fs_read_into it fd bufv cap =
+  if cap <= 0 then 0
+  else begin
+    let buf = Bytes.create cap in
+    let n = Unix.read fd buf 0 cap in
+    if n > 0 then mem_copy_in it bufv (Bytes.sub_string buf 0 n);
+    n
+  end
+
 let rec exec it fsig args =
   it.depth := !(it.depth) + 1;
   if !(it.depth) > 1024 then begin
@@ -3010,6 +3232,1123 @@ and call_builtin it name args =
          let s = bytes_of_ptr it (need 0) len in
          VFloat (float_of_string (String.trim s))
        with _ -> VFloat 0.0)
+  | "sa_std_fd_dup_raw" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      if fdnum < 0 then VInt 2L
+      else
+        (try
+           let fd2 = Unix.dup (Obj.magic fdnum) in
+           let h = fs_alloc_file it fd2 "" in
+           mem_store it (need 1) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         with _ -> VInt 6L)
+  | "sa_std_fd_from_raw" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      if fdnum < 0 then VInt 2L
+      else begin
+        let h = fs_alloc_file it (Obj.magic fdnum) "" in
+        mem_store it (need 1) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_std_fd_into_raw" ->
+      let h = to_int64 (need 0) in
+      mem_store it (need 1) I32 (VInt (-1L));
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           Hashtbl.remove it.fs_files (Int64.to_int h);
+           mem_store it (need 1) I32 (VInt (Int64.of_int (Obj.magic fd : int)));
+           VInt 0L)
+  | "sa_std_fd_close_raw" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      if fdnum < 0 then VInt 1L
+      else begin
+        (try Unix.close (Obj.magic fdnum) with _ -> ());
+        VInt 0L
+      end
+  | "sa_std_fd_is_terminal" ->
+      let h = to_int64 (need 0) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           let isatty = try Unix.isatty fd with _ -> false in
+           mem_store it (need 1) U64 (VInt (if isatty then 1L else 0L));
+           VInt 0L)
+  | "sa_fs_file_open" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let flags = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         VInt (Int64.of_int (fs_do_open it path flags 0o666 0))
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_file_create" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fd = Unix.openfile path [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC] 0o666 in
+         Unix.close fd;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_file_close" ->
+      let h = to_int64 (need 0) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           Hashtbl.remove it.fs_files (Int64.to_int h);
+           (try Unix.close fd with _ -> ());
+           VInt 0L)
+  | "sa_fs_file_read" ->
+      let h = to_int64 (need 0) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try ignore (fs_read_into it fd (need 1) cap); VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_fs_file_read_exact" ->
+      let h = to_int64 (need 0) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              let buf = Bytes.create len in
+              let got = ref 0 in
+              while !got < len do
+                let n = Unix.read fd buf !got (len - !got) in
+                if n <= 0 then raise End_of_file;
+                got := !got + n
+              done;
+              mem_copy_in it (need 1) (Bytes.sub_string buf 0 len);
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_fs_file_write" | "sa_fs_file_write_all" ->
+      let h = to_int64 (need 0) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              let data = bytes_of_ptr it (need 1) len in
+              (match fs_write_all_fd fd (Bytes.of_string data) with
+               | Some _ -> VInt 0L
+               | None -> VInt 6L)
+            with _ -> VInt 6L))
+  | "sa_fs_file_flush" -> VInt 0L
+  | "sa_fs_file_sync" | "sa_fs_file_sync_data" ->
+      let h = to_int64 (need 0) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try Unix.fsync fd; VInt 0L with _ -> VInt 6L))
+  | "sa_fs_file_truncate" ->
+      let h = to_int64 (need 0) in
+      let new_size = Int64.to_int (to_int64 (need 1)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (_, path) when path <> "" ->
+           (try Unix.truncate path new_size; VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L)
+       | Some _ -> VInt 6L)
+  | "sa_fs_file_seek" ->
+      let h = to_int64 (need 0) in
+      let whence = Int64.to_int (to_int64 (need 1)) in
+      let offset = Int64.to_int (to_int64 (need 2)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              let w =
+                match whence with
+                | 0 -> Unix.SEEK_SET
+                | 1 -> Unix.SEEK_CUR
+                | 2 -> Unix.SEEK_END
+                | _ -> raise (Invalid_argument "whence")
+              in
+              ignore (Unix.lseek fd offset w);
+              VInt 0L
+            with Invalid_argument _ -> VInt 1L
+                 | Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_fd_as_raw" ->
+      let h = to_int64 (need 0) in
+      mem_store it (need 1) I32 (VInt (-1L));
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           mem_store it (need 1) I32 (VInt (Int64.of_int (Obj.magic fd : int)));
+           VInt 0L)
+  | "sa_std_fd_dup" ->
+      let h = to_int64 (need 0) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, path) ->
+           (try
+              let fd2 = Unix.dup fd in
+              let nh = fs_alloc_file it fd2 path in
+              mem_store it (need 1) U64 (VInt (Int64.of_int nh));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_fs_open_read" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fd = Unix.openfile path [Unix.O_RDONLY] 0 in
+         let h = fs_alloc_file it fd path in
+         mem_store it (need 2) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_fs_open_write" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let trunc = to_int64 (need 2) <> 0L in
+      mem_store it (need 3) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fl = ref [Unix.O_RDWR; Unix.O_CREAT] in
+         if trunc then fl := Unix.O_TRUNC :: !fl;
+         let fd = Unix.openfile path !fl 0o666 in
+         let h = fs_alloc_file it fd path in
+         mem_store it (need 3) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_fs_open_options" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let flags = Int64.to_int (to_int64 (need 2)) in
+      let cmode = Int64.to_int (to_int64 (need 3)) in
+      let custom = Int64.to_int (to_int64 (need 4)) in
+      mem_store it (need 5) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let h = fs_do_open it path flags cmode custom in
+         mem_store it (need 5) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_fs_open_create_excl" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let h = fs_do_open it path (1 lor 2 lor 4) 0o666 128 in
+         mem_store it (need 2) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_fs_file_from_raw_fd" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      if fdnum < 0 then VInt 1L
+      else begin
+        let h = fs_alloc_file it (Obj.magic fdnum) "" in
+        mem_store it (need 1) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_std_fs_file_read" ->
+      let h = to_int64 (need 0) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              let n = fs_read_into it fd (need 1) cap in
+              (match arg 3 with
+               | Some ptr -> mem_store it ptr U64 (VInt (Int64.of_int n))
+               | None -> ());
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_fs_file_read_at" ->
+      let h = to_int64 (need 0) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      let offset = Int64.to_int (to_int64 (need 3)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              let cur = Unix.lseek fd 0 Unix.SEEK_CUR in
+              ignore (Unix.lseek fd offset Unix.SEEK_SET);
+              let n = fs_read_into it fd (need 1) cap in
+              ignore (Unix.lseek fd cur Unix.SEEK_SET);
+              (match arg 4 with
+               | Some ptr -> mem_store it ptr U64 (VInt (Int64.of_int n))
+               | None -> ());
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_fs_file_read_exact_at" ->
+      let h = to_int64 (need 0) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      let offset = Int64.to_int (to_int64 (need 3)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              let cur = Unix.lseek fd 0 Unix.SEEK_CUR in
+              ignore (Unix.lseek fd offset Unix.SEEK_SET);
+              let buf = Bytes.create len in
+              let got = ref 0 in
+              while !got < len do
+                let n = Unix.read fd buf !got (len - !got) in
+                if n <= 0 then raise End_of_file;
+                got := !got + n
+              done;
+              ignore (Unix.lseek fd cur Unix.SEEK_SET);
+              mem_copy_in it (need 1) (Bytes.sub_string buf 0 len);
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_fs_file_write" ->
+      let h = to_int64 (need 0) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              let data = bytes_of_ptr it (need 1) len in
+              let n = Unix.write fd (Bytes.of_string data) 0 len in
+              (match arg 3 with
+               | Some ptr -> mem_store it ptr U64 (VInt (Int64.of_int n))
+               | None -> ());
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_fs_file_write_at" ->
+      let h = to_int64 (need 0) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      let offset = Int64.to_int (to_int64 (need 3)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              let data = bytes_of_ptr it (need 1) len in
+              let cur = Unix.lseek fd 0 Unix.SEEK_CUR in
+              ignore (Unix.lseek fd offset Unix.SEEK_SET);
+              let n = Unix.write fd (Bytes.of_string data) 0 len in
+              ignore (Unix.lseek fd cur Unix.SEEK_SET);
+              (match arg 4 with
+               | Some ptr -> mem_store it ptr U64 (VInt (Int64.of_int n))
+               | None -> ());
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_fs_file_write_all_at" ->
+      let h = to_int64 (need 0) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      let offset = Int64.to_int (to_int64 (need 3)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              let data = bytes_of_ptr it (need 1) len in
+              let cur = Unix.lseek fd 0 Unix.SEEK_CUR in
+              ignore (Unix.lseek fd offset Unix.SEEK_SET);
+              (match fs_write_all_fd fd (Bytes.of_string data) with
+               | Some _ ->
+                   ignore (Unix.lseek fd cur Unix.SEEK_SET);
+                   VInt 0L
+               | None -> VInt 6L)
+            with _ -> VInt 6L))
+  | "sa_std_fs_file_seek" ->
+      let h = to_int64 (need 0) in
+      let whence = Int64.to_int (to_int64 (need 1)) in
+      let offset = Int64.to_int (to_int64 (need 2)) in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              let w =
+                match whence with
+                | 0 -> Unix.SEEK_SET
+                | 1 -> Unix.SEEK_CUR
+                | 2 -> Unix.SEEK_END
+                | _ -> raise (Invalid_argument "whence")
+              in
+              let pos = Unix.lseek fd offset w in
+              (match arg 3 with
+               | Some ptr -> mem_store it ptr U64 (VInt (Int64.of_int pos))
+               | None -> ());
+              VInt 0L
+            with Invalid_argument _ -> VInt 1L
+                 | Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_files h with
+       | Some (fd, _) ->
+           Hashtbl.remove it.fs_files h;
+           (try Unix.close fd with _ -> ());
+           VInt 0L
+       | None -> if h >= 1 && h <= 3 then VInt 0L else VInt 2L)
+  | "sa_std_fs_remove" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.unlink path;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_fs_exists" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.access path [Unix.F_OK];
+         VInt 0L
+       with _ -> VInt 3L)
+  | "sa_std_fs_try_exists" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.access path [Unix.F_OK];
+         mem_store it (need 2) U64 (VInt 1L);
+         VInt 0L
+       with _ ->
+         mem_store it (need 2) U64 (VInt 0L);
+         VInt 0L)
+  | "sa_std_fs_len" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let st = Unix.stat path in
+         mem_store it (need 2) U64 (VInt (Int64.of_int st.Unix.st_size));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_fs_read_file" | "sa_std_fs_read_to_string" | "sa_std_fs_read_file_base64" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let maxb = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fd = Unix.openfile path [Unix.O_RDONLY] 0 in
+         let content =
+           try fs_read_all_fd fd maxb with e ->
+             Unix.close fd;
+             raise e
+         in
+         Unix.close fd;
+         if String.length content > maxb then VInt 6L
+         else if name = "sa_std_fs_read_to_string" && not (utf8_validate_strict content) then VInt 1L
+         else begin
+           let out_s =
+             if name = "sa_std_fs_read_file_base64" then base64_encode content
+             else content
+           in
+           let hv = fmt_new it out_s in
+           mem_store it (need 3) U64 hv;
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_fs_read_dir_json" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let maxe = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let dh = Unix.opendir path in
+         let names = ref [] in
+         (try
+            while List.length !names < maxe do
+              let n = Unix.readdir dh in
+              if n <> "." && n <> ".." then names := n :: !names
+            done
+          with End_of_file -> ());
+         Unix.closedir dh;
+         let names = List.rev !names in
+         let items =
+           List.map
+             (fun n ->
+                let isd =
+                  try (Unix.lstat (Filename.concat path n)).Unix.st_kind = Unix.S_DIR
+                  with _ -> false
+                in
+                let isf =
+                  try (Unix.lstat (Filename.concat path n)).Unix.st_kind = Unix.S_REG
+                  with _ -> false
+                in
+                "{\"name\":" ^ json_escape_str n ^ ",\"isDirectory\":"
+                ^ (if isd then "true" else "false")
+                ^ ",\"isFile\":" ^ (if isf then "true" else "false") ^ "}")
+             names
+         in
+         let hv = fmt_new it ("{\"entries\":[" ^ String.concat "," items ^ "]}") in
+         mem_store it (need 3) U64 hv;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_fs_read_dir_entries" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let maxe = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let dh = Unix.opendir path in
+         let entries = ref [] in
+         (try
+            while List.length !entries < maxe do
+              let n = Unix.readdir dh in
+              if n <> "." && n <> ".." then begin
+                let (kind, ino) =
+                  try
+                    let st = Unix.lstat (Filename.concat path n) in
+                    (fs_kind_code st.Unix.st_kind, Int64.of_int st.Unix.st_ino)
+                  with _ -> (255, 0L)
+                in
+                entries := (n, kind, ino) :: !entries
+              end
+            done
+          with End_of_file -> ());
+         Unix.closedir dh;
+         let entries = List.rev !entries in
+         let h = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.fs_entries h entries;
+         mem_store it (need 3) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_fs_dir_entries_get" ->
+      let eh = Int64.to_int (to_int64 (need 0)) in
+      let idx = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.fs_entries eh with
+       | None -> VInt 2L
+       | Some entries when idx >= 0 && idx < List.length entries ->
+           let entry = List.nth entries idx in
+           let h = !(it.fs_next) in
+           incr it.fs_next;
+           Hashtbl.replace it.fs_entries h [ entry ];
+           mem_store it (need 2) U64 (VInt (Int64.of_int h));
+           VInt 0L
+       | Some _ -> VInt 3L)
+  | "sa_std_fs_metadata" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let st = Unix.lstat path in
+         let h = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.fs_metas h (fs_meta_of_stat path st);
+         mem_store it (need 2) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_fs_metadata_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.fs_metas h;
+      VInt 0L
+  | "sa_std_fs_canonicalize" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let canon = try Unix.realpath path with _ -> path in
+         let hv = fmt_new it canon in
+         mem_store it (need 2) U64 hv;
+         VInt 0L
+       with _ -> VInt 6L)
+  | "sa_std_fs_read_link" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let target = Unix.readlink path in
+         let hv = fmt_new it target in
+         mem_store it (need 2) U64 hv;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_read_file" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let maxb = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fd = Unix.openfile path [Unix.O_RDONLY] 0 in
+         let content = fs_read_all_fd fd maxb in
+         Unix.close fd;
+         if String.length content > maxb then VFallible (6L, VInt 0L)
+         else fmt_new it content
+       with Unix.Unix_error _ as e ->
+         VFallible (Int64.of_int (fs_err_code e), VInt 0L)
+            | _ -> VFallible (6L, VInt 0L))
+  | "sa_fs_read_to_string" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let maxb = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fd = Unix.openfile path [Unix.O_RDONLY] 0 in
+         let content = fs_read_all_fd fd maxb in
+         Unix.close fd;
+         if String.length content > maxb then VFallible (6L, VInt 0L)
+         else if not (utf8_validate_strict content) then VFallible (1L, VInt 0L)
+         else fmt_new it content
+       with Unix.Unix_error _ as e ->
+         VFallible (Int64.of_int (fs_err_code e), VInt 0L)
+            | _ -> VFallible (6L, VInt 0L))
+  | "sa_fs_read_file_base64" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let maxb = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fd = Unix.openfile path [Unix.O_RDONLY] 0 in
+         let content = fs_read_all_fd fd maxb in
+         Unix.close fd;
+         if String.length content > maxb then VFallible (6L, VInt 0L)
+         else fmt_new it (base64_encode content)
+       with Unix.Unix_error _ as e ->
+         VFallible (Int64.of_int (fs_err_code e), VInt 0L)
+            | _ -> VFallible (6L, VInt 0L))
+  | "sa_fs_write_file" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let blen = Int64.to_int (to_int64 (need 3)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let data = bytes_of_ptr it (need 2) blen in
+         let fd = Unix.openfile path [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC] 0o666 in
+         (match fs_write_all_fd fd (Bytes.of_string data) with
+          | Some _ -> Unix.close fd; VInt 0L
+          | None -> Unix.close fd; VInt 6L)
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_write_file_base64" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let blen = Int64.to_int (to_int64 (need 3)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let data = base64_decode_exn (bytes_of_ptr it (need 2) blen) in
+         let fd = Unix.openfile path [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC] 0o666 in
+         (match fs_write_all_fd fd (Bytes.of_string data) with
+          | Some _ -> Unix.close fd; VInt 0L
+          | None -> Unix.close fd; VInt 6L)
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_read_file_view" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let maxb = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) Ptr null_ptr;
+      mem_store it (need 4) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fd = Unix.openfile path [Unix.O_RDONLY] 0 in
+         let content = fs_read_all_fd fd maxb in
+         Unix.close fd;
+         if String.length content > maxb then VInt 6L
+         else begin
+           mem_store it (need 3) Ptr (intern_text it content);
+           mem_store it (need 4) U64 (VInt (Int64.of_int (String.length content)));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_read_buffer_data" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> intern_text it s
+       | None -> null_ptr)
+  | "sa_fs_read_buffer_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> VInt (Int64.of_int (String.length s))
+       | None -> VInt 0L)
+  | "sa_fs_read_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.fmt_buffers h;
+      VInt 0L
+  | "sa_fs_read_dir_json" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let maxe = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let dh = Unix.opendir path in
+         let names = ref [] in
+         (try
+            while List.length !names < maxe do
+              let n = Unix.readdir dh in
+              if n <> "." && n <> ".." then names := n :: !names
+            done
+          with End_of_file -> ());
+         Unix.closedir dh;
+         let names = List.rev !names in
+         let items =
+           List.map
+             (fun n ->
+                let isd =
+                  try (Unix.lstat (Filename.concat path n)).Unix.st_kind = Unix.S_DIR
+                  with _ -> false
+                in
+                let isf =
+                  try (Unix.lstat (Filename.concat path n)).Unix.st_kind = Unix.S_REG
+                  with _ -> false
+                in
+                "{\"name\":" ^ json_escape_str n ^ ",\"isDirectory\":"
+                ^ (if isd then "true" else "false")
+                ^ ",\"isFile\":" ^ (if isf then "true" else "false") ^ "}")
+             names
+         in
+         fmt_new it ("{\"entries\":[" ^ String.concat "," items ^ "]}")
+       with Unix.Unix_error _ as e -> VFallible (Int64.of_int (fs_err_code e), VInt 0L)
+            | _ -> VFallible (6L, VInt 0L))
+  | "sa_fs_dir_buffer_data" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> intern_text it s
+       | None -> null_ptr)
+  | "sa_fs_dir_buffer_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> VInt (Int64.of_int (String.length s))
+       | None -> VInt 0L)
+  | "sa_fs_dir_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.fmt_buffers h;
+      VInt 0L
+  | "sa_fs_read_dir_entries" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let maxe = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let dh = Unix.opendir path in
+         let entries = ref [] in
+         (try
+            while List.length !entries < maxe do
+              let n = Unix.readdir dh in
+              if n <> "." && n <> ".." then begin
+                let (kind, ino) =
+                  try
+                    let st = Unix.lstat (Filename.concat path n) in
+                    (fs_kind_code st.Unix.st_kind, Int64.of_int st.Unix.st_ino)
+                  with _ -> (255, 0L)
+                in
+                entries := (n, kind, ino) :: !entries
+              end
+            done
+          with End_of_file -> ());
+         Unix.closedir dh;
+         let entries = List.rev !entries in
+         let h = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.fs_entries h entries;
+         VInt (Int64.of_int h)
+       with Unix.Unix_error _ as e -> VFallible (Int64.of_int (fs_err_code e), VInt 0L)
+            | _ -> VFallible (6L, VInt 0L))
+  | "sa_fs_dir_entries_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_entries h with
+       | Some es -> VInt (Int64.of_int (List.length es))
+       | None -> VInt 0L)
+  | "sa_fs_dir_entries_entry" ->
+      let eh = Int64.to_int (to_int64 (need 0)) in
+      let idx = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.fs_entries eh with
+       | None -> VInt 2L
+       | Some entries when idx >= 0 && idx < List.length entries ->
+           let (n, kind, _ino) = List.nth entries idx in
+           mem_store it (need 2) Ptr (intern_text it n);
+           mem_store it (need 3) U64 (VInt (Int64.of_int (String.length n)));
+           mem_store it (need 4) U32 (VInt (Int64.of_int kind));
+           VInt 0L
+       | Some _ -> VInt 3L)
+  | "sa_fs_dir_entries_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.fs_entries h;
+      VInt 0L
+  | "sa_fs_dir_entry_name_ptr" | "sa_fs_dir_entry_file_name_ptr" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_entries h with
+       | Some entries ->
+           (match entries with
+            | (n, _, _) :: _ -> intern_text it n
+            | [] -> null_ptr)
+       | None -> null_ptr)
+  | "sa_fs_dir_entry_name_len" | "sa_fs_dir_entry_file_name_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_entries h with
+       | Some ((n, _, _) :: _) -> VInt (Int64.of_int (String.length n))
+       | _ -> VInt 0L)
+  | "sa_fs_dir_entry_kind" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_entries h with
+       | Some ((_, k, _) :: _) -> VInt (Int64.of_int k)
+       | _ -> VInt 0L)
+  | "sa_fs_dir_entry_ino" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_entries h with
+       | Some ((_, _, ino) :: _) -> VInt ino
+       | _ -> VInt 0L)
+  | "sa_fs_dir_entry_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.fs_entries h;
+      VInt 0L
+  | "sa_fs_metadata" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let st = Unix.lstat path in
+         let h = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.fs_metas h (fs_meta_of_stat path st);
+         VInt (Int64.of_int h)
+       with Unix.Unix_error _ as e -> VFallible (Int64.of_int (fs_err_code e), VInt 0L)
+            | _ -> VFallible (6L, VInt 0L))
+  | "sa_fs_metadata_json" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let m = fs_meta_of_stat path (Unix.lstat path) in
+         let j =
+           Printf.sprintf
+             "{\"size\":%Ld,\"isFile\":%s,\"isDirectory\":%s,\"isSymlink\":%s,\"mode\":%d,\"uid\":%d,\"gid\":%d}"
+             m.fm_size (if m.fm_is_file then "true" else "false")
+             (if m.fm_is_dir then "true" else "false")
+             (if m.fm_is_symlink then "true" else "false")
+             m.fm_perm m.fm_uid m.fm_gid
+         in
+         fmt_new it j
+       with Unix.Unix_error _ as e -> VFallible (Int64.of_int (fs_err_code e), VInt 0L)
+            | _ -> VFallible (6L, VInt 0L))
+  | "sa_fs_metadata_is_file" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (if m.fm_is_file then 1L else 0L)
+       | None -> VInt 0L)
+  | "sa_fs_metadata_is_directory" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (if m.fm_is_dir then 1L else 0L)
+       | None -> VInt 0L)
+  | "sa_fs_metadata_is_symlink" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (if m.fm_is_symlink then 1L else 0L)
+       | None -> VInt 0L)
+  | "sa_fs_metadata_is_block_device" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (if m.fm_is_block then 1L else 0L)
+       | None -> VInt 0L)
+  | "sa_fs_metadata_is_char_device" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (if m.fm_is_char then 1L else 0L)
+       | None -> VInt 0L)
+  | "sa_fs_metadata_is_fifo" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (if m.fm_is_fifo then 1L else 0L)
+       | None -> VInt 0L)
+  | "sa_fs_metadata_is_socket" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (if m.fm_is_socket then 1L else 0L)
+       | None -> VInt 0L)
+  | "sa_fs_metadata_len" | "sa_fs_metadata_st_size" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt m.fm_size
+       | None -> VInt 0L)
+  | "sa_fs_metadata_mode" | "sa_fs_metadata_st_mode" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (Int64.of_int m.fm_perm)
+       | None -> VInt 0L)
+  | "sa_fs_metadata_uid" | "sa_fs_metadata_st_uid" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (Int64.of_int m.fm_uid)
+       | None -> VInt 0L)
+  | "sa_fs_metadata_gid" | "sa_fs_metadata_st_gid" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (Int64.of_int m.fm_gid)
+       | None -> VInt 0L)
+  | "sa_fs_metadata_ino" | "sa_fs_metadata_st_ino" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt m.fm_ino
+       | None -> VInt 0L)
+  | "sa_fs_metadata_dev" | "sa_fs_metadata_st_dev" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt m.fm_dev
+       | None -> VInt 0L)
+  | "sa_fs_metadata_nlink" | "sa_fs_metadata_st_nlink" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (Int64.of_int m.fm_nlink)
+       | None -> VInt 0L)
+  | "sa_fs_metadata_rdev" | "sa_fs_metadata_st_rdev" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt m.fm_rdev
+       | None -> VInt 0L)
+  | "sa_fs_metadata_blksize" | "sa_fs_metadata_st_blksize" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt m.fm_blksize
+       | None -> VInt 0L)
+  | "sa_fs_metadata_blocks" | "sa_fs_metadata_st_blocks" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt m.fm_blocks
+       | None -> VInt 0L)
+  | "sa_fs_metadata_modified_ms" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (Int64.of_float (m.fm_mtime *. 1000.0))
+       | None -> VInt 0L)
+  | "sa_fs_metadata_created_ms" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (Int64.of_float (m.fm_ctime *. 1000.0))
+       | None -> VInt 0L)
+  | "sa_fs_metadata_accessed_ms" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (Int64.of_float (m.fm_atime *. 1000.0))
+       | None -> VInt 0L)
+  | "sa_fs_metadata_changed_ms" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (Int64.of_float (m.fm_ctime *. 1000.0))
+       | None -> VInt 0L)
+  | "sa_fs_metadata_st_atime" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (Int64.of_float (floor m.fm_atime))
+       | None -> VInt 0L)
+  | "sa_fs_metadata_st_atime_nsec" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m ->
+           VInt (Int64.of_float ((m.fm_atime -. floor m.fm_atime) *. 1000000000.0))
+       | None -> VInt 0L)
+  | "sa_fs_metadata_st_mtime" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (Int64.of_float (floor m.fm_mtime))
+       | None -> VInt 0L)
+  | "sa_fs_metadata_st_mtime_nsec" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m ->
+           VInt (Int64.of_float ((m.fm_mtime -. floor m.fm_mtime) *. 1000000000.0))
+       | None -> VInt 0L)
+  | "sa_fs_metadata_st_ctime" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m -> VInt (Int64.of_float (floor m.fm_ctime))
+       | None -> VInt 0L)
+  | "sa_fs_metadata_st_ctime_nsec" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fs_metas h with
+       | Some m ->
+           VInt (Int64.of_float ((m.fm_ctime -. floor m.fm_ctime) *. 1000000000.0))
+       | None -> VInt 0L)
+  | "sa_fs_metadata_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.fs_metas h;
+      VInt 0L
+  | "sa_fs_remove_file" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.unlink path;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_remove_path" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         (try Unix.unlink path
+          with Unix.Unix_error _ -> Unix.rmdir path);
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_rename" ->
+      let flen = Int64.to_int (to_int64 (need 1)) in
+      let tlen = Int64.to_int (to_int64 (need 3)) in
+      (try
+         let fromp = bytes_of_ptr it (need 0) flen in
+         let top = bytes_of_ptr it (need 2) tlen in
+         Unix.rename fromp top;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_make_dir" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         fs_mkdir_p path 0o777;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_create_dir" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.mkdir path 0o777;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_make_dir_mode" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let mode = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         fs_mkdir_p path mode;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_create_dir_mode" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let mode = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.mkdir path mode;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_mkdir_p" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         fs_mkdir_p path 0o777;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_remove_dir" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.rmdir path;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_remove_dir_all" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let rec rm_tree p =
+           let st = Unix.lstat p in
+           if st.Unix.st_kind = Unix.S_DIR then begin
+             let dh = Unix.opendir p in
+             (try
+                while true do
+                  let n = Unix.readdir dh in
+                  if n <> "." && n <> ".." then rm_tree (Filename.concat p n)
+                done
+              with End_of_file -> ());
+             Unix.closedir dh;
+             Unix.rmdir p
+           end
+           else Unix.unlink p
+         in
+         rm_tree path;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_copy_file" ->
+      let flen = Int64.to_int (to_int64 (need 1)) in
+      let tlen = Int64.to_int (to_int64 (need 3)) in
+      (try
+         let fromp = bytes_of_ptr it (need 0) flen in
+         let top = bytes_of_ptr it (need 2) tlen in
+         let ifd = Unix.openfile fromp [Unix.O_RDONLY] 0 in
+         let data = fs_read_all_fd ifd 268435456 in
+         Unix.close ifd;
+         let ofd = Unix.openfile top [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC] 0o666 in
+         (match fs_write_all_fd ofd (Bytes.of_string data) with
+          | Some _ -> Unix.close ofd; VInt 0L
+          | None -> Unix.close ofd; VInt 6L)
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_set_permissions" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let mode = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.chmod path mode;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_set_times_ms" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let accessed = Int64.to_float (to_int64 (need 2)) /. 1000.0 in
+      let modified = Int64.to_float (to_int64 (need 3)) /. 1000.0 in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.utimes path accessed modified;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_hard_link" ->
+      let flen = Int64.to_int (to_int64 (need 1)) in
+      let tlen = Int64.to_int (to_int64 (need 3)) in
+      (try
+         let fromp = bytes_of_ptr it (need 0) flen in
+         let top = bytes_of_ptr it (need 2) tlen in
+         Unix.link fromp top;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_symlink" ->
+      let tlen = Int64.to_int (to_int64 (need 1)) in
+      let llen = Int64.to_int (to_int64 (need 3)) in
+      (try
+         let target = bytes_of_ptr it (need 0) tlen in
+         let linkp = bytes_of_ptr it (need 2) llen in
+         Unix.symlink target linkp;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_chown" | "sa_fs_lchown" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let uid = Int64.to_int (to_int64 (need 2)) in
+      let gid = Int64.to_int (to_int64 (need 3)) in
+      let has_uid = to_int64 (need 4) <> 0L in
+      let has_gid = to_int64 (need 5) <> 0L in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.chown path (if has_uid then uid else -1) (if has_gid then gid else -1);
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_fchown" ->
+      let h = to_int64 (need 0) in
+      let uid = Int64.to_int (to_int64 (need 1)) in
+      let gid = Int64.to_int (to_int64 (need 2)) in
+      let has_uid = to_int64 (need 3) <> 0L in
+      let has_gid = to_int64 (need 4) <> 0L in
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              Unix.fchown fd (if has_uid then uid else -1) (if has_gid then gid else -1);
+              VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_fs_chroot" -> VInt 8L
+  | "sa_fs_mkfifo" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let mode = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         Unix.mkfifo path mode;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_fs_watch_create" ->
+      mem_store it (need 0) U64 (VInt 0L);
+      VInt 8L
+  | "sa_fs_watch_add" | "sa_fs_watch_remove" | "sa_fs_watch_poll"
+  | "sa_fs_watch_next" | "sa_fs_watch_close" ->
+      VInt 8L
   | "sa_mem_copy" | "sa_mem_copy_nonoverlapping" ->
       let dstv = need 0 in
       let srcv = need 1 in
