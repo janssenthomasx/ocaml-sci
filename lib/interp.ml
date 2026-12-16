@@ -564,19 +564,28 @@ let mem_load it ptr ty =
   in
   let width = prim_type_bytes ty in
   let bytes = check_bounds it (b, off) width in
+  let raw_result () =
+    let raw = read_bytes_le bytes off width in
+    (match ty with
+     | F32 -> VFloat (Int32.float_of_bits (Int32.of_int (Int64.to_int raw)))
+     | F64 -> VFloat (Int64.float_of_bits raw)
+     | Ptr | Blob_handle ->
+         (* byte-written pointer values surface as raw integers;
+            pointer-typed stores round-trip through the overlay *)
+         if raw = 0L then null_ptr else VInt raw
+     | I8 | I16 | I32 | I64 -> VInt (sign_extend (prim_type_bits ty) raw)
+     | _ -> VInt raw)
+  in
   (match Hashtbl.find_opt it.overlay (b, off) with
-   | Some v -> v
-   | _ ->
-       let raw = read_bytes_le bytes off width in
-       (match ty with
-        | F32 -> VFloat (Int32.float_of_bits (Int32.of_int (Int64.to_int raw)))
-        | F64 -> VFloat (Int64.float_of_bits raw)
-        | Ptr | Blob_handle ->
-            (* byte-written pointer values surface as raw integers;
-               pointer-typed stores round-trip through the overlay *)
-            if raw = 0L then null_ptr else VInt raw
-        | I8 | I16 | I32 | I64 -> VInt (sign_extend (prim_type_bits ty) raw)
-        | _ -> VInt raw))
+   | Some v ->
+       let compatible =
+         match v with
+         | VFloat _ -> ty = F32 || ty = F64
+         | VPtr _ | VFn _ -> ty = Ptr || ty = Blob_handle
+         | _ -> true
+       in
+       if compatible then v else raw_result ()
+   | None -> raw_result ())
 
 let mem_store it ptr ty value =
   let (b, off) =
