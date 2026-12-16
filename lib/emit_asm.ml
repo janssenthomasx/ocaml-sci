@@ -13618,6 +13618,9 @@ let emit_builtins m buf =
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
     e "    mov [rsp+24], rcx";
+    e "    mov rdi, [rsp]";
+    e "    mov rsi, [rsp+8]";
+    e "    mov rdx, [rsp+16]";
     e "    mov eax, 0";
     e "    syscall";
     e "    cmp rax, 0";
@@ -13710,6 +13713,9 @@ let emit_builtins m buf =
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
     e "    mov [rsp+24], rcx";
+    e "    mov rdi, [rsp]";
+    e "    mov rsi, [rsp+8]";
+    e "    mov rdx, [rsp+16]";
     e "    mov eax, 1";
     e "    syscall";
     e "    cmp rax, 0";
