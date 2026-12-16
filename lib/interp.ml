@@ -8734,6 +8734,10 @@ type tls_conn = {
   t_iv_r : string;
   t_key_w : string;
   t_iv_w : string;
+  t_hello : string;
+  t_alpn : string;
+  t_suite : int;
+  t_certs_der : string list;
 }
 
 let tls_conns : (int, tls_conn) Hashtbl.t = Hashtbl.create 8
@@ -8822,10 +8826,19 @@ let tls_encrypt_record key iv seq content_type plaintext =
 
 type tls_client_cfg = {
   tcc_server_name : string;
+  tcc_verify_host : string;
   tcc_anchors : tls_cert list;
   tcc_insecure : bool;
   tcc_verify_ss : bool;
+  tcc_alpn : string list;
+  tcc_suites : int list;
+  tcc_sigalgs : int list;
+  tcc_groups : int list;
 }
+
+let tls_default_suites = [ 0x1301; 0x1302 ]
+let tls_default_sigalgs = [ 0x0403; 0x0804; 0x0401; 0x0807; 0x0808 ]
+let tls_default_groups = [ 0x001d ]
 
 let tls13_handshake fd cfg =
   let server_name = cfg.tcc_server_name in
@@ -8845,15 +8858,32 @@ let tls13_handshake fd cfg =
       ext 0 (u16 (String.length entry) ^ entry)
     end
   in
+  let alpn_ext =
+    if cfg.tcc_alpn = [] then ""
+    else begin
+      let entries =
+        String.concat ""
+          (List.map
+             (fun a -> String.make 1 (Char.chr (String.length a)) ^ a)
+             cfg.tcc_alpn)
+      in
+      ext 16 (u16 (String.length entries) ^ entries)
+    end
+  in
+  let groups =
+    if List.mem 0x001d cfg.tcc_groups then cfg.tcc_groups
+    else cfg.tcc_groups @ [ 0x001d ]
+  in
   let extensions =
     sni_ext
+    ^ alpn_ext
     ^ ext 43 "\x02\x03\x04" (* supported_versions: TLS 1.3 *)
-    ^ ext 10 "\x00\x02\x00\x1d" (* supported_groups: x25519 *)
+    ^ ext 10
+        (u16 (2 * List.length groups)
+         ^ String.concat "" (List.map u16 groups))
     ^ ext 13
-        ("\x00\x0a" ^ u16 0x0403 ^ u16 0x0804 ^ u16 0x0401 ^ u16 0x0807
-         ^ u16 0x0808)
-      (* sigalgs: ecdsa_p256_sha256, rsa_pss_sha256, rsa_pkcs1_sha256,
-         ed25519, rsa_pss_sha384 *)
+        (u16 (2 * List.length cfg.tcc_sigalgs)
+         ^ String.concat "" (List.map u16 cfg.tcc_sigalgs))
     ^ ext 51
         (u16 (4 + 32) ^ u16 0x001d ^ u16 32 ^ pub)
       (* key_share x25519 *)
@@ -8863,7 +8893,8 @@ let tls13_handshake fd cfg =
     "\x03\x03" ^ random
     ^ String.make 1 (Char.chr (String.length session_id))
     ^ session_id
-    ^ u16 4 ^ u16 0x1301 ^ u16 0x1302
+    ^ u16 (2 * List.length cfg.tcc_suites)
+    ^ String.concat "" (List.map u16 cfg.tcc_suites)
     ^ "\x01\x00"
     ^ u16 (String.length extensions)
     ^ extensions
@@ -8971,6 +9002,8 @@ let tls13_handshake fd cfg =
   let seq_r = ref 0L in
   let flight = Buffer.create 4096 in
   let certs = ref [] in
+  let certs_der = ref [] in
+  let negotiated_alpn = ref "" in
   let cert_verify = ref None in
   let server_finished = ref None in
   let th_before_cert_verify = ref "" in
@@ -9003,6 +9036,7 @@ let tls13_handshake fd cfg =
             in
             if !q + 3 + clen + 2 > len then tls_fail (-5);
             let der = String.sub body (!q + 3) clen in
+            certs_der := der :: !certs_der;
             (match tls_parse_cert der with
              | Some c -> parsed := c :: !parsed
              | None -> tls_fail (-100));
@@ -9012,7 +9046,30 @@ let tls13_handshake fd cfg =
             in
             q := !q + 3 + clen + 2 + ext_len
           done;
-          certs := List.rev !parsed
+          certs := List.rev !parsed;
+          certs_der := List.rev !certs_der
+        end else if typ = 8 then begin
+          (* EncryptedExtensions: parse ALPN *)
+          if len >= 2 then begin
+            let elen = (Char.code body.[0] lsl 8) lor Char.code body.[1] in
+            let q = ref 2 in
+            let eend = min len (2 + elen) in
+            while !q + 4 <= eend do
+              let etyp =
+                (Char.code body.[!q] lsl 8) lor Char.code body.[!q + 1]
+              in
+              let el =
+                (Char.code body.[!q + 2] lsl 8) lor Char.code body.[!q + 3]
+              in
+              if etyp = 16 && !q + 4 + el <= eend && el >= 3 then begin
+                let data = String.sub body (!q + 4) el in
+                let alen = Char.code data.[2] in
+                if 3 + alen <= el then
+                  negotiated_alpn := String.sub data 3 alen
+              end;
+              q := !q + 4 + el
+            done
+          end
         end else if typ = 15 then begin
           th_before_cert_verify := th ();
           if len < 4 then tls_fail (-5);
@@ -9065,7 +9122,7 @@ let tls13_handshake fd cfg =
     if
       not
         (tls_verify_chain ~anchors:cfg.tcc_anchors
-           ~verify_ss:cfg.tcc_verify_ss ~host:server_name !certs)
+           ~verify_ss:cfg.tcc_verify_ss ~host:cfg.tcc_verify_host !certs)
     then tls_fail (-100);
     (match (!cert_verify, !certs) with
      | Some (alg, sig_bytes), leaf :: _ ->
@@ -9148,7 +9205,11 @@ let tls13_handshake fd cfg =
     t_key_r = key_of s_ap_secret;
     t_iv_r = iv_of s_ap_secret;
     t_key_w = key_of c_ap_secret;
-    t_iv_w = iv_of c_ap_secret }
+    t_iv_w = iv_of c_ap_secret;
+    t_hello = hello;
+    t_alpn = !negotiated_alpn;
+    t_suite = suite;
+    t_certs_der = !certs_der }
 
 let tls_conn_read conn cap =
   if conn.t_plain <> "" then begin
@@ -9237,9 +9298,194 @@ let tls_effective_cfg host (cfg : tls_cfg option) : tls_client_cfg =
       @ List.concat_map anchors_of_pem ca_pem
   in
   { tcc_server_name = server_name;
+    tcc_verify_host = server_name;
     tcc_anchors = anchors;
     tcc_insecure = insecure;
-    tcc_verify_ss = verify_ss }
+    tcc_verify_ss = verify_ss;
+    tcc_alpn = [];
+    tcc_suites = tls_default_suites;
+    tcc_sigalgs = tls_default_sigalgs;
+    tcc_groups = tls_default_groups }
+
+
+(* ---- tls_shaped profile ---- *)
+
+let tls_shaped_cfg host profile : tls_client_cfg =
+  let obj =
+    if String.trim profile = "" then []
+    else
+      match json_parse_document profile with
+      | Some v when v.jk = 7 -> !(v.jo)
+      | _ -> tls_fail (-22)
+  in
+  let get k = List.assoc_opt k obj in
+  let known =
+    [ "preset"; "alpn"; "ciphersuites"; "ciphers"; "groups"; "sigalgs";
+      "min_version"; "max_version"; "ca_file"; "ca_pem"; "sni";
+      "verify_host"; "cert_file"; "key_file"; "insecure_skip_verify";
+      "session"; "grease" ]
+  in
+  List.iter
+    (fun (k, _) -> if not (List.mem k known) then tls_fail (-22))
+    obj;
+  (match get "grease" with
+   | Some v when v.jk = 1 && v.jb -> tls_fail (-1)
+   | _ -> ());
+  (match get "session" with
+   | Some _ -> tls_fail (-1)
+   | None -> ());
+  (match (get "cert_file", get "key_file") with
+   | Some _, Some _ -> tls_fail (-1)
+   | None, None -> ()
+   | _ -> tls_fail (-22));
+  let str_of k =
+    match get k with
+    | None -> None
+    | Some v when v.jk = 4 || v.jk = 5 -> Some v.js
+    | Some _ -> tls_fail (-22)
+  in
+  let str_list k =
+    match get k with
+    | None -> None
+    | Some v when v.jk = 6 ->
+        Some
+          (List.map
+             (fun e ->
+               if e.jk = 4 || e.jk = 5 then e.js else tls_fail (-22))
+             !(v.ja))
+    | Some v when v.jk = 4 || v.jk = 5 ->
+        Some
+          (String.split_on_char ':' v.js
+           |> List.filter (fun x -> x <> ""))
+    | Some _ -> tls_fail (-22)
+  in
+  let preset =
+    match str_of "preset" with None -> "default" | Some p -> p
+  in
+  if not (List.mem preset [ "chrome"; "firefox"; "safari"; "go"; "default" ])
+  then tls_fail (-22);
+  let alpn =
+    match str_list "alpn" with
+    | Some l -> l
+    | None ->
+        if preset = "default" then [] else [ "h2"; "http/1.1" ]
+  in
+  List.iter
+    (fun a ->
+      if a = "" || String.length a > 255 then tls_fail (-22))
+    alpn;
+  let suite_of_name = function
+    | "TLS_AES_128_GCM_SHA256" -> Some 0x1301
+    | "TLS_AES_256_GCM_SHA384" -> Some 0x1302
+    | "TLS_CHACHA20_POLY1305_SHA256" -> None
+    | _ -> tls_fail (-22)
+  in
+  let suites =
+    match str_list "ciphersuites" with
+    | None -> tls_default_suites
+    | Some names ->
+        let mapped = List.filter_map suite_of_name names in
+        if mapped = [] then tls_fail (-1) else mapped
+  in
+  (match str_list "ciphers" with
+   | Some (_ :: _) -> () (* TLS1.2 ciphers advertised by preset only *)
+   | _ -> ());
+  let group_of_name = function
+    | "x25519" | "X25519" -> 0x001d
+    | "secp256r1" | "P-256" | "prime256v1" -> 0x0017
+    | "secp384r1" | "P-384" -> 0x0018
+    | "secp521r1" | "P-521" -> 0x0019
+    | "x448" | "X448" -> 0x001e
+    | "ffdhe2048" -> 0x0100
+    | "ffdhe3072" -> 0x0101
+    | _ -> tls_fail (-22)
+  in
+  let groups =
+    match str_list "groups" with
+    | None ->
+        if preset = "chrome" then [ 0x001d; 0x0017; 0x0018 ]
+        else if preset = "firefox" then [ 0x001d; 0x0017; 0x0018; 0x0019 ]
+        else tls_default_groups
+    | Some names -> List.map group_of_name names
+  in
+  let sigalg_of_name = function
+    | "ecdsa_secp256r1_sha256" -> 0x0403
+    | "ecdsa_secp384r1_sha384" -> 0x0503
+    | "ecdsa_secp521r1_sha512" -> 0x0603
+    | "rsa_pss_rsae_sha256" -> 0x0804
+    | "rsa_pss_rsae_sha384" -> 0x0805
+    | "rsa_pss_rsae_sha512" -> 0x0806
+    | "rsa_pkcs1_sha256" -> 0x0401
+    | "rsa_pkcs1_sha384" -> 0x0501
+    | "rsa_pkcs1_sha512" -> 0x0601
+    | "ed25519" -> 0x0807
+    | _ -> tls_fail (-22)
+  in
+  let sigalgs =
+    match str_list "sigalgs" with
+    | None -> tls_default_sigalgs
+    | Some names -> List.map sigalg_of_name names
+  in
+  let version_of k =
+    match get k with
+    | None -> None
+    | Some v when v.jk = 2 -> Some (Int64.to_int v.ji)
+    | Some v when v.jk = 4 || v.jk = 5 ->
+        (match v.js with
+         | "TLS1.2" | "tls1.2" | "1.2" -> Some 2
+         | "TLS1.3" | "tls1.3" | "1.3" -> Some 3
+         | _ -> tls_fail (-22))
+    | Some _ -> tls_fail (-22)
+  in
+  (match version_of "max_version" with
+   | Some v when v < 3 -> tls_fail (-1)
+   | _ -> ());
+  (match version_of "min_version" with
+   | Some v when v > 3 -> tls_fail (-22)
+   | _ -> ());
+  let insecure =
+    match get "insecure_skip_verify" with
+    | None -> false
+    | Some v when v.jk = 1 -> v.jb
+    | Some _ -> tls_fail (-22)
+  in
+  let ca_file = str_of "ca_file" in
+  let ca_pem = str_of "ca_pem" in
+  if ca_file <> None && ca_pem <> None then tls_fail (-22);
+  let anchors =
+    if insecure then []
+    else
+      match (ca_file, ca_pem) with
+      | Some path, None ->
+          (match tls_read_file path with
+           | None -> tls_fail (-5)
+           | Some pem ->
+               List.filter_map tls_parse_cert (tls_pem_certs pem))
+      | None, Some pem ->
+          List.filter_map tls_parse_cert (tls_pem_certs pem)
+      | _ ->
+          tls_load_system_anchors ()
+          @ List.concat_map
+              (fun path ->
+                match tls_read_file path with
+                | None -> tls_fail (-5)
+                | Some pem ->
+                    List.filter_map tls_parse_cert (tls_pem_certs pem))
+              !tls_global_ca_files
+  in
+  let sni = match str_of "sni" with Some n -> n | None -> host in
+  let verify_host =
+    match str_of "verify_host" with Some n -> n | None -> sni
+  in
+  { tcc_server_name = sni;
+    tcc_verify_host = verify_host;
+    tcc_anchors = anchors;
+    tcc_insecure = insecure;
+    tcc_verify_ss = false;
+    tcc_alpn = alpn;
+    tcc_suites = suites;
+    tcc_sigalgs = sigalgs;
+    tcc_groups = groups }
 
 let tls_dial host port =
   let addr =
@@ -13766,11 +14012,60 @@ and call_builtin it name args =
          | Tls_fail code -> VInt (Int64.of_int code)
          | _ -> VInt (-5L))
       end
-  | "sa_std_tls_shaped_start_tls" ->
+  | "sa_std_tls_shaped_start_tls" | "sa_std_tls_shaped_connect" ->
       if to_int64 (need 5) = 0L then VInt (-22L)
       else begin
         mem_store it (need 5) U64 (VInt 0L);
-        VInt (-1L)
+        (try
+           let host_idx = if name = "sa_std_tls_shaped_connect" then 0 else 1 in
+           let host_len = Int64.to_int (to_int64 (need (host_idx + 1))) in
+           let profile_len = Int64.to_int (to_int64 (need 4)) in
+           if to_int64 (need host_idx) = 0L || host_len <= 0
+              || to_int64 (need 3) = 0L || profile_len < 0
+           then VInt (-22L)
+           else begin
+             let host = bytes_of_ptr it (need host_idx) host_len in
+             let profile =
+               if profile_len = 0 then ""
+               else bytes_of_ptr it (need 3) profile_len
+             in
+             let cfg = tls_shaped_cfg host profile in
+             let fd =
+               if name = "sa_std_tls_shaped_start_tls" then begin
+                 let raw = Int64.to_int (to_int64 (need 0)) in
+                 if raw < 0 then tls_fail (-22);
+                 let fd =
+                   match Hashtbl.find_opt it.net_streams raw with
+                   | Some stream_fd ->
+                       Hashtbl.remove it.net_streams raw;
+                       stream_fd
+                   | None -> Obj.magic raw
+                 in
+                 (try
+                    Unix.setsockopt_float fd Unix.SO_RCVTIMEO 15.0;
+                    Unix.setsockopt_float fd Unix.SO_SNDTIMEO 15.0
+                  with _ -> tls_fail (-22));
+                 fd
+               end else begin
+                 let port = Int64.to_int (to_int64 (need 2)) in
+                 if port <= 0 || port > 65535 then tls_fail (-22);
+                 tls_dial host port
+               end
+             in
+             (try
+                let conn = tls13_handshake fd cfg in
+                let h = !(it.fs_next) in
+                incr it.fs_next;
+                Hashtbl.replace tls_conns h conn;
+                mem_store it (need 5) U64 (VInt (Int64.of_int h));
+                VInt 0L
+              with e ->
+                (try Unix.close fd with _ -> ());
+                raise e)
+           end
+         with
+         | Tls_fail code -> VInt (Int64.of_int code)
+         | _ -> VInt (-5L))
       end
   | "sa_std_tls_server_ctx_create" | "sa_std_tls_server_ctx_create_memory" ->
       if to_int64 (need 4) = 0L then VInt (-22L)
@@ -13829,7 +14124,8 @@ and call_builtin it name args =
                     mem_store it (need 2) U64 (VInt (Int64.of_int sh));
                     VInt 0L))
       end
-  | "sa_std_tls_client_read" | "sa_std_tls_client_write" ->
+  | "sa_std_tls_client_read" | "sa_std_tls_client_write" |
+    "sa_std_tls_shaped_read" | "sa_std_tls_shaped_write" ->
       if to_int64 (need 3) = 0L then VInt (-22L)
       else begin
         mem_store it (need 3) U64 (VInt 0L);
@@ -13841,7 +14137,8 @@ and call_builtin it name args =
              else if conn.t_dead then VInt 0L
              else
                (try
-                  if name = "sa_std_tls_client_read" then begin
+                  if name = "sa_std_tls_client_read"
+                     || name = "sa_std_tls_shaped_read" then begin
                     let cap = Int64.to_int (to_int64 (need 2)) in
                     if cap < 0 then VInt (-22L)
                     else if cap = 0 then VInt 0L
@@ -13871,13 +14168,6 @@ and call_builtin it name args =
                 | _ ->
                     conn.t_dead <- true;
                     VInt (-5L)))
-      end
-  | "sa_std_tls_shaped_read" | "sa_std_tls_shaped_write" ->
-      if to_int64 (need 3) = 0L then VInt (-22L)
-      else begin
-        mem_store it (need 3) U64 (VInt 0L);
-        if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt (-22L)
-        else VInt (-1L)
       end
   | "sa_std_tls_server_read" | "sa_std_tls_server_write" ->
       if to_int64 (need 3) = 0L then VInt (-22L)
@@ -13912,7 +14202,7 @@ and call_builtin it name args =
                          VInt 0L)
                   with _ -> VInt (-22L)))
       end
-  | "sa_std_tls_client_close" ->
+  | "sa_std_tls_client_close" | "sa_std_tls_shaped_close" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       if h = 0 then VInt 0L
       else
@@ -13928,8 +14218,6 @@ and call_builtin it name args =
               with _ -> ());
              (try Unix.close conn.t_fd with _ -> ());
              VInt 0L)
-  | "sa_std_tls_shaped_close" ->
-      if to_int64 (need 0) = 0L then VInt 0L else VInt (-1L)
   | "sa_std_tls_server_ctx_free" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       if h = 0 then VInt 0L
@@ -14041,7 +14329,29 @@ and call_builtin it name args =
       if to_int64 (need 1) = 0L then VInt (-22L)
       else begin
         mem_store it (need 1) U64 (VInt 0L);
-        if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt tls_conns h with
+         | None -> VInt (-22L)
+         | Some conn ->
+             if name = "sa_std_tls_shaped_session_blob" then VInt (-1L)
+             else begin
+               let text =
+                 if name = "sa_std_tls_shaped_negotiated_json" then
+                   Printf.sprintf
+                     "{\"version\":\"TLSv1.3\",\"cipher\":\"%s\",\"alpn\":\"%s\",\"session_reused\":false}"
+                     (if conn.t_suite = 0x1302 then
+                        "TLS_AES_256_GCM_SHA384"
+                      else "TLS_AES_128_GCM_SHA256")
+                     conn.t_alpn
+                 else
+                   Tls_server.peer_cert_chain_json_of_ders conn.t_certs_der
+               in
+               let bh = !(it.fs_next) in
+               incr it.fs_next;
+               Hashtbl.replace it.probe_buffers bh ("tls_shaped", text);
+               mem_store it (need 1) U64 (VInt (Int64.of_int bh));
+               VInt 0L
+             end)
       end
   | "sa_std_tls_server_session_verify_result" ->
       if to_int64 (need 1) = 0L then VInt (-22L)
@@ -14059,8 +14369,35 @@ and call_builtin it name args =
     "sa_std_tls_shaped_hello_ja4" ->
       if to_int64 (need 3) = 0L then VInt (-22L)
       else begin
-        mem_store it (need 3) U64 (VInt 0L);
-        if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt tls_conns h with
+         | None -> VInt (-22L)
+         | Some conn ->
+             if conn.t_hello = "" then VInt (-22L)
+             else
+               let computed =
+                 if name = "sa_std_tls_shaped_hello_ja3" then
+                   Ja3ja4.ja3_of_hello conn.t_hello
+                 else if name = "sa_std_tls_shaped_hello_ja3_string" then
+                   Ja3ja4.ja3_string_of_hello conn.t_hello
+                 else Ja3ja4.ja4_of_hello conn.t_hello
+               in
+               (match computed with
+                | None -> VInt (-22L)
+                | Some text ->
+                    let cap = Int64.to_int (to_int64 (need 2)) in
+                    if cap < 0 then VInt (-22L)
+                    else if cap > 0 && to_int64 (need 1) = 0L then
+                      VInt (-22L)
+                    else begin
+                      mem_store it (need 3) U64
+                        (VInt (Int64.of_int (String.length text)));
+                      let (code, prefix) =
+                        Ja3ja4.write_out ~cap ~bytes:text
+                      in
+                      if prefix <> "" then write_bytes it (need 1) prefix;
+                      VInt (Int64.of_int code)
+                    end))
       end
   | "sa_std_quic_capabilities_json" | "sa_std_quic_constants_json" |
     "sa_std_http3_constants_json" | "sa_std_dtls_status_json" |
@@ -30018,14 +30355,8 @@ and call_builtin it name args =
   | "sa_std_tls_shaped_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
-        mem_store it (need 0) U32 (VInt 0L);
+        mem_store it (need 0) U32 (VInt 1L);
         VInt 0L
-      end
-  | "sa_std_tls_shaped_connect" ->
-      if to_int64 (need 5) = 0L then VInt (-22L)
-      else begin
-        mem_store it (need 5) U64 (VInt 0L);
-        VInt (-1L)
       end
   | _ ->
       if Sys.getenv_opt "SA_DEBUG_EXTERN" <> None then
