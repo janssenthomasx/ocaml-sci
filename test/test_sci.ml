@@ -10166,6 +10166,7 @@ L_ENTRY:
     c = call @chk(v, -99)
     cnt = add cnt, c
     !c
+    store slot+0, 0 as i64
     r = call @sa_pg_cell_is_null(h, 3, 0, &slot)
     v = load slot+0 as u64
     c = call @chk(v, 1)
@@ -10187,7 +10188,7 @@ L_ENTRY:
     c = call @chk(r, 8)
     cnt = add cnt, c
     !c
-    done = eq cnt, 32
+    done = eq cnt, 33
     br done -> L_OK, L_BAD
 L_OK:
     !done
@@ -10239,6 +10240,31 @@ let test_pg () =
        (try expect_run ("pg interp " ^ mode) src 0 "ok\n"
         with e ->
           report ("pg interp " ^ mode) false (Printexc.to_string e));
+       (try
+          let m = Compile.load_source ~filename:"<pg-asm-test>" src in
+          ignore (Compile.verify m);
+          let spath = Filename.concat dir "pg.s" in
+          let opath = Filename.concat dir "pg.o" in
+          let bpath = Filename.concat dir "pg.bin" in
+          let oc = open_out spath in
+          output_string oc (Emit_asm.emit_asm m);
+          close_out oc;
+          let build =
+            Sys.command (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+          in
+          if build <> 0 then report ("pg asm " ^ mode) false "as/ld failed"
+          else begin
+            let ic = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+            let buf = Buffer.create 64 in
+            (try while true do Buffer.add_channel buf ic 128 done
+             with End_of_file -> ());
+            let status = Unix.close_process_in ic in
+            let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+            report ("pg asm " ^ mode)
+              (code = 0 && Buffer.contents buf = "ok\n")
+              (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+          end
+        with e -> report ("pg asm " ^ mode) false (Printexc.to_string e));
        (try Unix.kill pid Sys.sigkill with _ -> ());
        (try ignore (Unix.waitpid [] pid) with _ -> ());
        (try close_in ic with _ -> ()))
