@@ -1588,6 +1588,156 @@ let sleep_ns_total ns =
     remaining := !remaining -. chunk
   done
 
+let utf8_scalar_at s i =
+  let n = String.length s in
+  if i >= n then None
+  else begin
+    let b0 = Char.code s.[i] in
+    if b0 < 0x80 then Some (b0, 1)
+    else begin
+      let width =
+        if b0 >= 0xC2 && b0 <= 0xDF then 2
+        else if b0 >= 0xE0 && b0 <= 0xEF then 3
+        else if b0 >= 0xF0 && b0 <= 0xF4 then 4
+        else 0
+      in
+      if width = 0 || i + width > n then None
+      else begin
+        let b1 = Char.code s.[i + 1] in
+        if b1 < 0x80 || b1 > 0xBF then None
+        else if width = 2 then
+          Some (((b0 land 0x1F) lsl 6) lor (b1 land 0x3F), 2)
+        else begin
+          let b2 = Char.code s.[i + 2] in
+          if b2 < 0x80 || b2 > 0xBF then None
+          else if width = 3 then begin
+            if (b0 = 0xE0 && b1 < 0xA0) || (b0 = 0xED && b1 >= 0xA0) then None
+            else
+              Some
+                (((b0 land 0x0F) lsl 12) lor ((b1 land 0x3F) lsl 6)
+                 lor (b2 land 0x3F), 3)
+          end
+          else begin
+            let b3 = Char.code s.[i + 3] in
+            if b3 < 0x80 || b3 > 0xBF then None
+            else if (b0 = 0xF0 && b1 < 0x90) || (b0 = 0xF4 && b1 >= 0x90) then None
+            else
+              Some
+                (((b0 land 0x07) lsl 18) lor ((b1 land 0x3F) lsl 12)
+                 lor ((b2 land 0x3F) lsl 6) lor (b3 land 0x3F), 4)
+          end
+        end
+      end
+    end
+  end
+
+let utf8_validate_strict s =
+  let n = String.length s in
+  let rec loop i =
+    if i >= n then true
+    else
+      match utf8_scalar_at s i with
+      | Some (_, w) -> loop (i + w)
+      | None -> false
+  in
+  loop 0
+
+let utf8_lossy_width s i =
+  let n = String.length s in
+  let b0 = Char.code s.[i] in
+  let expected =
+    if b0 >= 0xC2 && b0 <= 0xDF then 2
+    else if b0 >= 0xE0 && b0 <= 0xEF then 3
+    else if b0 >= 0xF0 && b0 <= 0xF4 then 4
+    else 1
+  in
+  let w = ref 1 in
+  while !w < expected && i + !w < n do
+    let b = Char.code s.[i + !w] in
+    if b < 0x80 || b > 0xBF then w := expected
+    else incr w
+  done;
+  !w
+
+let fold_ascii_byte c =
+  let b = Char.code c in
+  if b >= 65 && b <= 90 then Char.chr (b + 32) else c
+
+let str_index_of_impl hay ndl from fold =
+  let hl = String.length hay and nl = String.length ndl in
+  let start = min from hl in
+  if nl = 0 then start
+  else if nl > hl || start > hl - nl then -1
+  else begin
+    let rec go i =
+      if i > hl - nl then -1
+      else if
+        (let rec cmp j =
+           j >= nl
+           || ((if fold then
+                  fold_ascii_byte hay.[i + j] = fold_ascii_byte ndl.[j]
+                else hay.[i + j] = ndl.[j])
+               && cmp (j + 1))
+         in
+         cmp 0)
+      then i
+      else go (i + 1)
+    in
+    go start
+  end
+
+let str_last_index_of_impl hay ndl from =
+  let hl = String.length hay and nl = String.length ndl in
+  let start = min from hl in
+  if nl = 0 then start
+  else if nl > hl then -1
+  else begin
+    let max_i = min start (hl - nl) in
+    let rec go i =
+      if i < 0 then -1
+      else if String.sub hay i nl = ndl then i
+      else go (i - 1)
+    in
+    go max_i
+  end
+
+let is_ascii_ws c =
+  c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\011' || c = '\012'
+
+let tile_pad fill pad =
+  let buf = Buffer.create fill in
+  let plen = String.length pad in
+  let rec loop n =
+    if n < fill && plen > 0 then begin
+      let take = min plen (fill - n) in
+      Buffer.add_substring buf pad 0 take;
+      loop (n + take)
+    end
+  in
+  loop 0;
+  Buffer.contents buf
+
+let utf8_encode_cp cp =
+  if cp < 0x80 then String.make 1 (Char.chr cp)
+  else if cp < 0x800 then
+    String.init 2 (fun i ->
+      Char.chr (if i = 0 then 0xC0 lor (cp lsr 6) else 0x80 lor (cp land 0x3F)))
+  else if cp < 0x10000 then
+    String.init 3 (fun i ->
+      Char.chr
+        (match i with
+         | 0 -> 0xE0 lor (cp lsr 12)
+         | 1 -> 0x80 lor ((cp lsr 6) land 0x3F)
+         | _ -> 0x80 lor (cp land 0x3F)))
+  else
+    String.init 4 (fun i ->
+      Char.chr
+        (match i with
+         | 0 -> 0xF0 lor (cp lsr 18)
+         | 1 -> 0x80 lor ((cp lsr 12) land 0x3F)
+         | 2 -> 0x80 lor ((cp lsr 6) land 0x3F)
+         | _ -> 0x80 lor (cp land 0x3F)))
+
 let rec exec it fsig args =
   it.depth := !(it.depth) + 1;
   if !(it.depth) > 1024 then begin
@@ -2482,6 +2632,365 @@ and call_builtin it name args =
         | None -> 0
       in
       VInt (Int64.of_int n)
+  | "sa_str_is_ascii" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         VInt (if
+                 (let rec go i =
+                    i >= String.length s
+                    || (Char.code s.[i] <= 0x7F && go (i + 1))
+                  in
+                  go 0)
+               then 1L else 0L)
+       with _ -> VInt 0L)
+  | "sa_str_eq_ignore_ascii_case" ->
+      let llen = Int64.to_int (to_int64 (need 1)) in
+      let rlen = Int64.to_int (to_int64 (need 3)) in
+      (try
+         let a = bytes_of_ptr it (need 0) llen in
+         let b = bytes_of_ptr it (need 2) rlen in
+         VInt
+           (if String.length a = String.length b &&
+                (let rec go i =
+                   i >= String.length a
+                   || (fold_ascii_byte a.[i] = fold_ascii_byte b.[i]
+                       && go (i + 1))
+                 in
+                 go 0)
+            then 1L else 0L)
+       with _ -> VInt 0L)
+  | "sa_str_utf8_char_count" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         let n = String.length s in
+         let rec loop i acc =
+           if i >= n then Some acc
+           else
+             match utf8_scalar_at s i with
+             | Some (_, w) -> loop (i + w) (acc + 1)
+             | None -> None
+         in
+         (match loop 0 0 with Some c -> VInt (Int64.of_int c) | None -> VInt 0L)
+       with _ -> VInt 0L)
+  | "sa_str_utf8_validate" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         VInt (if utf8_validate_strict s then 0L else 1L)
+       with _ -> VInt 1L)
+  | "sa_str_utf8_char_at" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      let cidx = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         let n = String.length s in
+         let rec loop i cur =
+           if i >= n then None
+           else
+             match utf8_scalar_at s i with
+             | None -> None
+             | Some (cp, w) ->
+                 if cur = cidx then Some cp else loop (i + w) (cur + 1)
+         in
+         (match loop 0 0 with
+          | Some cp ->
+              mem_store it (need 3) U64 (VInt (Int64.of_int cp));
+              VInt 0L
+          | None -> VInt 3L)
+       with _ -> VInt 3L)
+  | "sa_str_utf8_char_at_byte" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      let bidx = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      mem_store it (need 4) U64 (VInt 0L);
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         (match utf8_scalar_at s bidx with
+          | Some (cp, w) ->
+              mem_store it (need 3) U64 (VInt (Int64.of_int cp));
+              mem_store it (need 4) U64 (VInt (Int64.of_int w));
+              VInt 0L
+          | None ->
+              if bidx >= String.length s then VInt 3L else VInt 1L)
+       with _ -> VInt 3L)
+  | "sa_str_utf8_lossy_next" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      let bidx = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      mem_store it (need 4) U64 (VInt 0L);
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         if bidx >= String.length s then VInt 1L
+         else
+           (match utf8_scalar_at s bidx with
+            | Some (cp, w) ->
+                mem_store it (need 3) U64 (VInt (Int64.of_int cp));
+                mem_store it (need 4) U64 (VInt (Int64.of_int w));
+                VInt 0L
+            | None ->
+                mem_store it (need 3) U64 (VInt 65533L);
+                mem_store it (need 4) U64
+                  (VInt (Int64.of_int (utf8_lossy_width s bidx)));
+                VInt 0L)
+       with _ -> VInt 1L)
+  | "sa_str_utf8_char_range_at" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      let cidx = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      mem_store it (need 4) U64 (VInt 0L);
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         let n = String.length s in
+         let rec loop i cur =
+           if i >= n then None
+           else
+             match utf8_scalar_at s i with
+             | None -> None
+             | Some (_, w) ->
+                 if cur = cidx then Some (i, w) else loop (i + w) (cur + 1)
+         in
+         (match loop 0 0 with
+          | Some (st, w) ->
+              mem_store it (need 3) U64 (VInt (Int64.of_int st));
+              mem_store it (need 4) U64 (VInt (Int64.of_int w));
+              VInt 0L
+          | None -> VInt 3L)
+       with _ -> VInt 3L)
+  | "sa_str_trim_ascii_start_index" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         let i = ref 0 in
+         while !i < String.length s && is_ascii_ws s.[!i] do incr i done;
+         VInt (Int64.of_int !i)
+       with _ -> VInt 0L)
+  | "sa_str_trim_ascii_end_len" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         let e = ref (String.length s) in
+         while !e > 0 && is_ascii_ws s.[!e - 1] do decr e done;
+         VInt (Int64.of_int !e)
+       with _ -> VInt 0L)
+  | "sa_string_concat" ->
+      let llen = Int64.to_int (to_int64 (need 1)) in
+      let rlen = Int64.to_int (to_int64 (need 3)) in
+      (try
+         fmt_new it
+           (bytes_of_ptr it (need 0) llen ^ bytes_of_ptr it (need 2) rlen)
+       with _ -> VInt 0L)
+  | "sa_string_from_char_code" ->
+      let b = Int64.to_int (Int64.logand (to_int64 (need 0)) 0xFFL) in
+      fmt_new it (String.make 1 (Char.chr b))
+  | "sa_string_index_stat" -> VInt 0L
+  | "sa_string_index_of" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let nlen = Int64.to_int (to_int64 (need 3)) in
+      let from = Int64.to_int (to_int64 (need 4)) in
+      (try
+         let hay = bytes_of_ptr it (need 0) hlen in
+         let ndl = bytes_of_ptr it (need 2) nlen in
+         VInt (Int64.of_int (str_index_of_impl hay ndl from false))
+       with _ -> VInt (-1L))
+  | "sa_string_index_of_fold" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let nlen = Int64.to_int (to_int64 (need 3)) in
+      let from = Int64.to_int (to_int64 (need 4)) in
+      (try
+         let hay = bytes_of_ptr it (need 0) hlen in
+         let ndl = bytes_of_ptr it (need 2) nlen in
+         VInt (Int64.of_int (str_index_of_impl hay ndl from true))
+       with _ -> VInt (-1L))
+  | "sa_string_index_rel" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let nlen = Int64.to_int (to_int64 (need 3)) in
+      let from = Int64.to_int (to_int64 (need 4)) in
+      let fold = to_int64 (need 5) <> 0L in
+      if from > hlen then VInt (-1L)
+      else
+        (try
+           let hay = bytes_of_ptr it (need 0) hlen in
+           let ndl = bytes_of_ptr it (need 2) nlen in
+           let r = str_index_of_impl hay ndl from fold in
+           VInt (Int64.of_int (if r < 0 then -1 else r - from))
+         with _ -> VInt (-1L))
+  | "sa_string_last_index_of" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let nlen = Int64.to_int (to_int64 (need 3)) in
+      let from = Int64.to_int (to_int64 (need 4)) in
+      (try
+         let hay = bytes_of_ptr it (need 0) hlen in
+         let ndl = bytes_of_ptr it (need 2) nlen in
+         VInt (Int64.of_int (str_last_index_of_impl hay ndl from))
+       with _ -> VInt (-1L))
+  | "sa_string_last_byte" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let from = Int64.to_int (to_int64 (need 2)) in
+      let byte = Int64.to_int (Int64.logand (to_int64 (need 3)) 0xFFL) in
+      (try
+         let hay = bytes_of_ptr it (need 0) hlen in
+         let endpos = min from (String.length hay) in
+         let rec go i =
+           if i < 0 then -1
+           else if Char.code hay.[i] = byte then i
+           else go (i - 1)
+         in
+         VInt (Int64.of_int (go (endpos - 1)))
+       with _ -> VInt (-1L))
+  | "sa_string_index_byte" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let from = Int64.to_int (to_int64 (need 2)) in
+      let byte = Int64.to_int (Int64.logand (to_int64 (need 3)) 0xFFL) in
+      if from > hlen then VInt (-1L)
+      else
+        (try
+           let hay = bytes_of_ptr it (need 0) hlen in
+           let rec go i =
+             if i >= String.length hay then -1
+             else if Char.code hay.[i] = byte then i - from
+             else go (i + 1)
+           in
+           VInt (Int64.of_int (go from))
+         with _ -> VInt (-1L))
+  | "sa_string_starts_with" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let nlen = Int64.to_int (to_int64 (need 3)) in
+      (try
+         let hay = bytes_of_ptr it (need 0) hlen in
+         let ndl = bytes_of_ptr it (need 2) nlen in
+         VInt (Int64.of_int
+                 (if String.length ndl <= String.length hay &&
+                     String.sub hay 0 (String.length ndl) = ndl
+                  then 1 else 0))
+       with _ -> VInt 0L)
+  | "sa_string_ends_with" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let nlen = Int64.to_int (to_int64 (need 3)) in
+      (try
+         let hay = bytes_of_ptr it (need 0) hlen in
+         let ndl = bytes_of_ptr it (need 2) nlen in
+         VInt (Int64.of_int
+                 (if String.length ndl <= String.length hay &&
+                     String.sub hay
+                       (String.length hay - String.length ndl)
+                       (String.length ndl) = ndl
+                  then 1 else 0))
+       with _ -> VInt 0L)
+  | "sa_string_to_lower_ascii" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         fmt_new it
+           (String.map
+              (fun c ->
+                 let b = Char.code c in
+                 if b >= 65 && b <= 90 then Char.chr (b + 32) else c)
+              s)
+       with _ -> VInt 0L)
+  | "sa_string_to_upper_ascii" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         fmt_new it
+           (String.map
+              (fun c ->
+                 let b = Char.code c in
+                 if b >= 97 && b <= 122 then Char.chr (b - 32) else c)
+              s)
+       with _ -> VInt 0L)
+  | "sa_string_repeat" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      let count = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         if count <= 0 || len = 0 then fmt_new it ""
+         else fmt_new it (String.concat "" (List.init count (fun _ -> s)))
+       with _ -> VInt 0L)
+  | "sa_string_pad_start" | "sa_string_pad_end" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      let target = Int64.to_int (to_int64 (need 2)) in
+      let plen = Int64.to_int (to_int64 (need 4)) in
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         let pad = bytes_of_ptr it (need 3) plen in
+         if target <= String.length s || plen = 0 then fmt_new it s
+         else begin
+           let fill = tile_pad (target - String.length s) pad in
+           fmt_new it
+             (if name = "sa_string_pad_start" then fill ^ s else s ^ fill)
+         end
+       with _ -> VInt 0L)
+  | "sa_string_replace" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let nlen = Int64.to_int (to_int64 (need 3)) in
+      let rlen = Int64.to_int (to_int64 (need 5)) in
+      let all = to_int64 (need 6) <> 0L in
+      (try
+         let hay = bytes_of_ptr it (need 0) hlen in
+         let ndl = bytes_of_ptr it (need 2) nlen in
+         let rep = bytes_of_ptr it (need 4) rlen in
+         let hl = String.length hay and nl = String.length ndl in
+         if nl = 0 then begin
+           if not all then fmt_new it (rep ^ hay)
+           else begin
+             let buf = Buffer.create (hl + (hl + 1) * String.length rep) in
+             String.iter
+               (fun c -> Buffer.add_string buf rep; Buffer.add_char buf c) hay;
+             Buffer.add_string buf rep;
+             fmt_new it (Buffer.contents buf)
+           end
+         end
+         else if nl > hl then fmt_new it hay
+         else begin
+           let buf = Buffer.create hl in
+           let i = ref 0 in
+           let replaced = ref false in
+           while !i + nl <= hl do
+             if String.sub hay !i nl = ndl && (all || not !replaced) then begin
+               Buffer.add_string buf rep;
+               i := !i + nl;
+               replaced := true
+             end
+             else begin
+               Buffer.add_char buf hay.[!i];
+               incr i
+             end
+           done;
+           while !i < hl do
+             Buffer.add_char buf hay.[!i];
+             incr i
+           done;
+           fmt_new it (Buffer.contents buf)
+         end
+       with _ -> VInt 0L)
+  | "sa_string_code_point_at" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      let idx = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         if idx < 0 || idx >= String.length s then VInt (-1L)
+         else VInt (Int64.of_int (Char.code s.[idx]))
+       with _ -> VInt (-1L))
+  | "sa_string_from_code_point" ->
+      let code = Int64.to_int (to_int64 (need 0)) in
+      let cp =
+        if code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)
+        then 0xFFFD
+        else code
+      in
+      fmt_new it (utf8_encode_cp cp)
+  | "sa_string_from_bytes" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      (try fmt_new it (bytes_of_ptr it (need 0) len) with _ -> VInt 0L)
+  | "sa_parse_float" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let s = bytes_of_ptr it (need 0) len in
+         VFloat (float_of_string (String.trim s))
+       with _ -> VFloat 0.0)
   | "sa_time_instant_ns" -> VInt (monotonic_ns ())
   | "sa_time_unix_s" ->
       VInt (Int64.of_float (floor (Unix.gettimeofday ())))
