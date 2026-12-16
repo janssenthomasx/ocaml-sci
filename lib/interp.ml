@@ -1652,9 +1652,10 @@ let utf8_lossy_width s i =
     else 1
   in
   let w = ref 1 in
-  while !w < expected && i + !w < n do
+  let stop = ref false in
+  while !w < expected && i + !w < n && not !stop do
     let b = Char.code s.[i + !w] in
-    if b < 0x80 || b > 0xBF then w := expected
+    if b < 0x80 || b > 0xBF then stop := true
     else incr w
   done;
   !w
