@@ -1289,6 +1289,305 @@ let parse_json_string_array s =
     loop []
   end
 
+let div_floor_i64 a b =
+  let q = Int64.div a b and r = Int64.rem a b in
+  if r <> 0L && ((r < 0L) <> (b < 0L)) then Int64.sub q 1L else q
+
+let mod_floor_i64 a b =
+  let r = Int64.rem a b in
+  if r <> 0L && ((r < 0L) <> (b < 0L)) then Int64.add r b else r
+
+let civil_parts ms =
+  let ms_per_day = 86400000L in
+  let days = ref (div_floor_i64 ms ms_per_day) in
+  let day_ms = ref (mod_floor_i64 ms ms_per_day) in
+  if !day_ms < 0L then begin
+    day_ms := Int64.add !day_ms ms_per_day;
+    days := Int64.sub !days 1L
+  end;
+  let z = Int64.add !days 719468L in
+  let era = div_floor_i64 z 146097L in
+  let doe = Int64.sub z (Int64.mul era 146097L) in
+  let yoe =
+    div_floor_i64
+      (Int64.sub doe
+         (Int64.add
+            (div_floor_i64 doe 1460L)
+            (Int64.sub (div_floor_i64 doe 36524L)
+               (div_floor_i64 doe 146096L))))
+      365L
+  in
+  let y = Int64.add yoe (Int64.mul era 400L) in
+  let doy =
+    Int64.sub doe
+      (Int64.add (Int64.mul yoe 365L)
+         (Int64.sub
+            (Int64.add (div_floor_i64 yoe 4L) (div_floor_i64 yoe 100L))
+            (div_floor_i64 yoe 400L)))
+  in
+  let mp = div_floor_i64 (Int64.add (Int64.mul 5L doy) 2L) 153L in
+  let day =
+    Int64.sub
+      (Int64.sub doy (div_floor_i64 (Int64.add (Int64.mul 153L mp) 2L) 5L))
+      (-1L)
+  in
+  let month = if mp < 10L then Int64.add mp 3L else Int64.sub mp 9L in
+  let year = if month <= 2L then Int64.add y 1L else y in
+  let hour = div_floor_i64 !day_ms 3600000L in
+  let minute = div_floor_i64 (mod_floor_i64 !day_ms 3600000L) 60000L in
+  let second =
+    div_floor_i64 (mod_floor_i64 !day_ms 60000L) 1000L
+  in
+  let milli = mod_floor_i64 !day_ms 1000L in
+  (year, month, day, hour, minute, second, milli, !days)
+
+let days_from_civil y_in m_in d =
+  let y = if m_in <= 2L then Int64.sub y_in 1L else y_in in
+  let era = div_floor_i64 y 400L in
+  let yoe = Int64.sub y (Int64.mul era 400L) in
+  let mp = mod_floor_i64 (Int64.sub m_in 3L) 12L in
+  let doy =
+    Int64.add
+      (div_floor_i64 (Int64.add (Int64.mul 153L mp) 2L) 5L)
+      (Int64.sub d 1L)
+  in
+  let doe =
+    Int64.add
+      (Int64.add (Int64.mul yoe 365L) (div_floor_i64 yoe 4L))
+      (Int64.sub doy (div_floor_i64 yoe 100L))
+  in
+  Int64.sub (Int64.add (Int64.mul era 146097L) doe) 719468L
+
+let pad_num v width =
+  let s = Int64.to_string v in
+  let neg = v < 0L in
+  let digits = if neg then String.sub s 1 (String.length s - 1) else s in
+  let cur_len = String.length digits + (if neg then 1 else 0) in
+  let zeros =
+    if cur_len < width then String.make (width - cur_len) '0' else ""
+  in
+  if neg then "-" ^ zeros ^ digits else zeros ^ digits
+
+let iso_from_ms_string ms =
+  let (year, month, day, hour, minute, second, milli, _days) =
+    civil_parts ms
+  in
+  pad_num year 4 ^ "-" ^ pad_num month 2 ^ "-" ^ pad_num day 2 ^ "T"
+  ^ pad_num hour 2 ^ ":" ^ pad_num minute 2 ^ ":" ^ pad_num second 2
+  ^ "." ^ pad_num milli 3 ^ "Z"
+
+let rec parse_iso_ms s =
+  let n = String.length s in
+  let pos = ref 0 in
+  let take k =
+    if !pos + k > n then None
+    else begin
+      let v = ref 0L in
+      let ok = ref true in
+      for i = 0 to k - 1 do
+        let c = s.[!pos + i] in
+        if c < '0' || c > '9' then ok := false
+        else v := Int64.add (Int64.mul !v 10L) (Int64.of_int (Char.code c - 48))
+      done;
+      if !ok then begin
+        pos := !pos + k;
+        Some !v
+      end
+      else None
+    end
+  in
+  let expect ch =
+    if !pos < n && s.[!pos] = ch then begin
+      incr pos;
+      true
+    end
+    else false
+  in
+  let year = take 4 in
+  let month =
+    if expect '-' then take 2 else None
+  in
+  match (year, month) with
+  | Some year, Some month ->
+      (match (if expect '-' then take 2 else None) with
+       | None -> None
+       | Some day ->
+           let hour = ref 0L and minute = ref 0L and second = ref 0L
+           and milli = ref 0L and offset_min = ref 0L in
+           let bad = ref false in
+           if !pos < n then begin
+             if s.[!pos] <> 'T' && s.[!pos] <> 't' && s.[!pos] <> ' ' then bad := true
+             else begin
+               incr pos;
+               (match take 2 with
+                | Some h when expect ':' ->
+                    hour := h;
+                    (match take 2 with
+                     | Some mi when expect ':' ->
+                         minute := mi;
+                         (match take 2 with
+                          | Some sec ->
+                              second := sec;
+                              if !pos < n && s.[!pos] = '.' then begin
+                                incr pos;
+                                let fstart = !pos in
+                                while !pos < n && s.[!pos] >= '0' && s.[!pos] <= '9'
+                                do incr pos done;
+                                let flen = !pos - fstart in
+                                if flen = 0 || flen > 3 then bad := true
+                                else begin
+                                  let f = ref 0L in
+                                  for i = fstart to !pos - 1 do
+                                    f := Int64.add (Int64.mul !f 10L)
+                                           (Int64.of_int (Char.code s.[i] - 48))
+                                  done;
+                                  milli :=
+                                    (if flen = 1 then Int64.mul !f 100L
+                                     else if flen = 2 then Int64.mul !f 10L
+                                     else !f)
+                                end
+                              end
+                          | None -> bad := true)
+                     | _ -> bad := true)
+                | _ -> bad := true)
+             end
+           end;
+           if !bad then None
+           else if !pos < n then begin
+             if s.[!pos] = 'Z' || s.[!pos] = 'z' then incr pos
+             else if s.[!pos] = '+' || s.[!pos] = '-' then begin
+               let neg = s.[!pos] = '-' in
+               incr pos;
+               (match take 2 with
+                | Some oh when expect ':' ->
+                    (match take 2 with
+                     | Some om when oh <= 23L && om <= 59L ->
+                         offset_min :=
+                           (let v = Int64.add (Int64.mul oh 60L) om in
+                            if neg then Int64.neg v else v)
+                     | _ -> bad := true)
+                | _ -> bad := true)
+             end
+             else bad := true;
+             if !bad || !pos <> n then None
+             else finish_parse_iso year month day !hour !minute !second !milli !offset_min
+           end
+           else finish_parse_iso year month day !hour !minute !second !milli !offset_min)
+  | _ -> None
+
+and finish_parse_iso year month day hour minute second milli offset_min =
+  if month < 1L || month > 12L then None
+  else begin
+    let leap =
+      mod_floor_i64 year 4L = 0L &&
+      (mod_floor_i64 year 100L <> 0L || mod_floor_i64 year 400L = 0L)
+    in
+    let dim =
+      match month with
+      | 1L | 3L | 5L | 7L | 8L | 10L | 12L -> 31L
+      | 4L | 6L | 9L | 11L -> 30L
+      | _ -> if leap then 29L else 28L
+    in
+    if day < 1L || day > dim || hour > 23L || minute > 59L || second > 59L
+    then None
+    else begin
+      let days = days_from_civil year month day in
+      let total =
+        Int64.add
+          (Int64.mul
+             (Int64.add
+                (Int64.add (Int64.mul days 86400L) (Int64.mul hour 3600L))
+                (Int64.add (Int64.mul minute 60L) second))
+             1000L)
+          milli
+      in
+      Some (Int64.sub total (Int64.mul offset_min 60000L))
+    end
+  end
+
+let time_set_field ms field value =
+  let (y0, mo0, d0, hour, minute, second, milli, _days) = civil_parts ms in
+  let y = ref y0 and mo = ref mo0 and d = ref d0 in
+  let tod =
+    ref
+      (Int64.add
+         (Int64.add (Int64.mul hour 3600000L) (Int64.mul minute 60000L))
+         (Int64.add (Int64.mul second 1000L) milli))
+  in
+  (match field with
+   | 0L -> y := value
+   | 1L ->
+       let tm = Int64.add (Int64.mul y0 12L) value in
+       y := div_floor_i64 tm 12L;
+       mo := Int64.add (mod_floor_i64 tm 12L) 1L
+   | 2L -> d := value
+   | 3L -> tod := Int64.add (Int64.mul value 3600000L) (mod_floor_i64 !tod 3600000L)
+   | 4L ->
+       tod :=
+         Int64.add
+           (Int64.sub !tod (mod_floor_i64 !tod 3600000L))
+           (Int64.add (Int64.mul value 60000L) (mod_floor_i64 !tod 60000L))
+   | 5L ->
+       tod :=
+         Int64.add
+           (Int64.sub !tod (mod_floor_i64 !tod 60000L))
+           (Int64.add (Int64.mul value 1000L) (mod_floor_i64 !tod 1000L))
+   | 6L -> tod := Int64.add (Int64.sub !tod (mod_floor_i64 !tod 1000L)) value
+   | _ -> raise Not_found);
+  let tm = Int64.add (Int64.mul !y 12L) (Int64.sub !mo 1L) in
+  let y2 = div_floor_i64 tm 12L in
+  let m2 = Int64.add (mod_floor_i64 tm 12L) 1L in
+  let days = Int64.add (days_from_civil y2 m2 1L) (Int64.sub !d 1L) in
+  let total_days =
+    Int64.add days (div_floor_i64 !tod 86400000L)
+  in
+  let tod_norm =
+    Int64.sub !tod
+      (Int64.mul (div_floor_i64 !tod 86400000L) 86400000L)
+  in
+  Int64.add (Int64.mul (Int64.mul total_days 86400L) 1000L) tod_norm
+
+let time_format_utc ms fmt_id =
+  let (year, month, day, hour, minute, second, _milli, days) =
+    civil_parts ms
+  in
+  let wday = Int64.to_int (mod_floor_i64 (Int64.add days 4L) 7L) in
+  let weekdays =
+    [| "Sun"; "Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat" |]
+  in
+  let months =
+    [| "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun";
+       "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec" |]
+  in
+  let wd = weekdays.(wday) in
+  let mon = months.(Int64.to_int month - 1) in
+  let p2 v = pad_num v 2 in
+  let p4 v = pad_num v 4 in
+  match fmt_id with
+  | 0L ->
+      wd ^ " " ^ mon ^ " " ^ p2 day ^ " " ^ p4 year ^ " " ^ p2 hour ^ ":"
+      ^ p2 minute ^ ":" ^ p2 second
+      ^ " GMT+0000 (Coordinated Universal Time)"
+  | 1L -> wd ^ " " ^ mon ^ " " ^ p2 day ^ " " ^ p4 year
+  | 2L ->
+      p2 hour ^ ":" ^ p2 minute ^ ":" ^ p2 second
+      ^ " GMT+0000 (Coordinated Universal Time)"
+  | 3L ->
+      wd ^ ", " ^ p2 day ^ " " ^ mon ^ " " ^ p4 year ^ " " ^ p2 hour ^ ":"
+      ^ p2 minute ^ ":" ^ p2 second ^ " GMT"
+  | _ -> ""
+
+let monotonic_ns () =
+  Int64.of_float (Unix.gettimeofday () *. 1000000000.0)
+
+let sleep_ns_total ns =
+  let remaining = ref ns in
+  while !remaining > 0.0 do
+    let chunk = min !remaining 3600.0 in
+    ignore (Unix.select [] [] [] chunk);
+    remaining := !remaining -. chunk
+  done
+
 let rec exec it fsig args =
   it.depth := !(it.depth) + 1;
   if !(it.depth) > 1024 then begin
@@ -2183,6 +2482,93 @@ and call_builtin it name args =
         | None -> 0
       in
       VInt (Int64.of_int n)
+  | "sa_time_instant_ns" -> VInt (monotonic_ns ())
+  | "sa_time_unix_s" ->
+      VInt (Int64.of_float (floor (Unix.gettimeofday ())))
+  | "sa_time_unix_ms" ->
+      VInt (Int64.of_float (floor (Unix.gettimeofday () *. 1000.0)))
+  | "sa_time_unix_ns" ->
+      VInt (Int64.of_float (Unix.gettimeofday () *. 1000000000.0))
+  | "sa_time_sleep_ns" ->
+      let ns = to_int64 (need 0) in
+      sleep_ns_total (Int64.to_float ns /. 1000000000.0);
+      VInt 0L
+  | "sa_time_sleep_ms" ->
+      let ms = Int64.to_float (to_int64 (need 0)) in
+      sleep_ns_total (ms /. 1000.0);
+      VInt 0L
+  | "sa_time_iso_from_unix_ms" ->
+      fmt_new it (iso_from_ms_string (to_int64 (need 0)))
+  | "sa_time_parse_iso" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let text = bytes_of_ptr it (need 0) plen in
+      (match parse_iso_ms text with
+       | Some ms ->
+           mem_store it (need 2) I64 (VInt ms);
+           VInt 0L
+       | None ->
+           mem_store it (need 2) I64 (VInt 0L);
+           VInt 1L)
+  | "sa_time_get_full_year" ->
+      let (y, _, _, _, _, _, _, _) = civil_parts (to_int64 (need 0)) in
+      VInt y
+  | "sa_time_get_month" ->
+      let (_, m, _, _, _, _, _, _) = civil_parts (to_int64 (need 0)) in
+      VInt (Int64.sub m 1L)
+  | "sa_time_get_date" ->
+      let (_, _, d, _, _, _, _, _) = civil_parts (to_int64 (need 0)) in
+      VInt d
+  | "sa_time_get_hours" ->
+      let (_, _, _, h, _, _, _, _) = civil_parts (to_int64 (need 0)) in
+      VInt h
+  | "sa_time_get_minutes" ->
+      let (_, _, _, _, m, _, _, _) = civil_parts (to_int64 (need 0)) in
+      VInt m
+  | "sa_time_get_seconds" ->
+      let (_, _, _, _, _, s, _, _) = civil_parts (to_int64 (need 0)) in
+      VInt s
+  | "sa_time_get_milliseconds" ->
+      let (_, _, _, _, _, _, ms', _) = civil_parts (to_int64 (need 0)) in
+      VInt ms'
+  | "sa_time_get_day" ->
+      let (_, _, _, _, _, _, _, days) = civil_parts (to_int64 (need 0)) in
+      VInt (mod_floor_i64 (Int64.add days 4L) 7L)
+  | "sa_time_set_field" ->
+      let ms = to_int64 (need 0) in
+      let field = to_int64 (need 1) in
+      let value = to_int64 (need 2) in
+      (try VInt (time_set_field ms field value) with Not_found -> VInt ms)
+  | "sa_time_format_utc" ->
+      fmt_new it (time_format_utc (to_int64 (need 0)) (to_int64 (need 1)))
+  | "sa_time_utc_now" ->
+      let now_ms = Int64.of_float (floor (Unix.gettimeofday () *. 1000.0)) in
+      let now_ns = Int64.of_float (Unix.gettimeofday () *. 1000000000.0) in
+      let (y, mo, d, h, mi, sec, milli, _days) = civil_parts now_ms in
+      let outp = need 0 in
+      mem_store it outp I64 (VInt now_ms);
+      mem_store it (ptr_add outp 8) I64 (VInt now_ns);
+      mem_store it (ptr_add outp 16) U16 (VInt y);
+      mem_store it (ptr_add outp 18) U8 (VInt mo);
+      mem_store it (ptr_add outp 19) U8 (VInt d);
+      mem_store it (ptr_add outp 20) U8 (VInt h);
+      mem_store it (ptr_add outp 21) U8 (VInt mi);
+      mem_store it (ptr_add outp 22) U8 (VInt sec);
+      mem_store it (ptr_add outp 24) U16 (VInt milli);
+      VInt 0L
+  | "sa_time_buffer_data" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> intern_text it s
+       | None -> null_ptr)
+  | "sa_time_buffer_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> VInt (Int64.of_int (String.length s))
+       | None -> VInt 0L)
+  | "sa_time_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.fmt_buffers h;
+      VInt 0L
   | "sa_env_get" ->
       let klen = Int64.to_int (to_int64 (need 1)) in
       let key = bytes_of_ptr it (need 0) klen in
