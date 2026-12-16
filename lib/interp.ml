@@ -18765,6 +18765,94 @@ and call_builtin it name args =
                           VInt 0L
                         end)
          with _ -> VInt 1L)
+  | "sa_rsa_oaep_sha256_decrypt" ->
+      (* (key_der, key_len, label, label_len, ct, ct_len, out, cap,
+         out_len); every decryption failure past key parsing is 4 *)
+      if to_int64 (need 8) = 0L then VInt 1L
+      else begin
+        mem_store it (need 8) U64 (VInt 0L);
+        let klen = Int64.to_int (to_int64 (need 1)) in
+        let llen = Int64.to_int (to_int64 (need 3)) in
+        let clen = Int64.to_int (to_int64 (need 5)) in
+        let cap = Int64.to_int (to_int64 (need 7)) in
+        if
+          klen < 0 || llen < 0 || clen < 0
+          || (klen > 0 && to_int64 (need 0) = 0L)
+          || (llen > 0 && to_int64 (need 2) = 0L)
+          || (clen > 0 && to_int64 (need 4) = 0L)
+        then VInt 1L
+        else
+          (try
+             let key = bytes_of_ptr it (need 0) klen in
+             match rsa_parse_private key with
+             | None -> VInt 1L
+             | Some (n_bytes, d_bytes) ->
+                 let k = String.length n_bytes in
+                 if clen <> k || k < 66 || k > 512 then VInt 4L
+                 else
+                   let label = bytes_of_ptr it (need 2) llen in
+                   let ct = bytes_of_ptr it (need 4) clen in
+                   let n = bn_of_bytes n_bytes in
+                   let c_raw = bn_of_bytes ct in
+                   let c = Array.make (Array.length n) 0 in
+                   Array.blit c_raw 0 c 0
+                     (min (Array.length c_raw) (Array.length n));
+                   if bn_cmp c n >= 0 then VInt 4L
+                   else
+                     let m = bn_modexp c d_bytes n in
+                     let em = bn_to_bytes m k in
+                     if em.[0] <> '\000' then VInt 4L
+                     else
+                       let mgf1 seed out_len =
+                         let out = Buffer.create out_len in
+                         let counter = ref 0 in
+                         while Buffer.length out < out_len do
+                           let cbe =
+                             String.init 4 (fun i ->
+                                 Char.chr
+                                   (!counter lsr (24 - (8 * i)) land 0xff))
+                           in
+                           Buffer.add_string out
+                             (sha256_digest (seed ^ cbe));
+                           incr counter
+                         done;
+                         String.sub (Buffer.contents out) 0 out_len
+                       in
+                       let xor_str a b =
+                         String.init (String.length a) (fun i ->
+                             Char.chr
+                               (Char.code a.[i] lxor Char.code b.[i]))
+                       in
+                       let masked_seed = String.sub em 1 32 in
+                       let masked_db = String.sub em 33 (k - 33) in
+                       let seed = xor_str masked_seed (mgf1 masked_db 32) in
+                       let db = xor_str masked_db (mgf1 seed (k - 33)) in
+                       if String.sub db 0 32 <> sha256_digest label then
+                         VInt 4L
+                       else
+                         let sep = ref (-1) in
+                         let bad = ref false in
+                         for i = 32 to String.length db - 1 do
+                           if !sep < 0 then
+                             if db.[i] = '\x01' then sep := i
+                             else if db.[i] <> '\000' then bad := true
+                         done;
+                         if !bad || !sep < 0 then VInt 4L
+                         else
+                           let msg =
+                             String.sub db (!sep + 1)
+                               (String.length db - !sep - 1)
+                           in
+                           mem_store it (need 8) U64
+                             (VInt (Int64.of_int (String.length msg)));
+                           if String.length msg > cap then VInt 9L
+                           else if to_int64 (need 6) = 0L then VInt 1L
+                           else begin
+                             write_bytes it (need 6) msg;
+                             VInt 0L
+                           end
+           with _ -> VInt 1L)
+      end
   | "sa_rsa_jwk_to_spki" ->
       (* (n_b64, n_len, e_b64, e_len, out, cap, out_len) *)
       let nlen = Int64.to_int (to_int64 (need 1)) in
