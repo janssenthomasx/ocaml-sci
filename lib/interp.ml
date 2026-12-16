@@ -14840,6 +14840,10 @@ and call_builtin it name args =
                     | Some text -> (
                         match
                           Ssh_transport.parse_ed25519_private_key_text
+                            ~passphrase:
+                              (match str_arg 7 8 65536 with
+                               | Some p -> p
+                               | None -> "")
                             text
                         with
                         | Error _ -> VInt 4L

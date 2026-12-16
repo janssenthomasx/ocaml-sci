@@ -34,3 +34,14 @@ val hash : pw:string -> cost:int -> (string, int) result
     sign-extension is emulated; [$2a$]/[$2b$]/[$2y$] are identical.
     Comparison is constant-time. *)
 val verify : pw:string -> hash:string -> (bool, int) result
+
+(** bcrypt_pbkdf (OpenSSH key KDF): derive [keylen] bytes from
+    [pass]/[salt] with [rounds] (>= 1).  [sha512] is supplied by
+    the caller to avoid a module cycle. *)
+val pbkdf :
+  sha512:(string -> string) ->
+  pass:string ->
+  salt:string ->
+  rounds:int ->
+  keylen:int ->
+  (string, int) result

@@ -459,3 +459,76 @@ let verify ~pw ~hash =
                   !diff lor (Char.code candidate.[i] lxor Char.code hash.[i])
               done;
               Ok (!diff = 0)
+
+(* bcrypt_pbkdf (OpenSSH PROTOCOL.key / OpenBSD bcrypt_pbkdf.c):
+   bcrypt_hash = EksBlowfish over SHA512(pass)/SHA512(salt) with
+   64 expand0 rounds (salt then pass), magic ciphertext encrypted
+   64 times, little-endian word output.  PBKDF2-style outer loop:
+   subsequent rounds hash the previous output as salt and XOR
+   accumulate; output bytes interleaved with stride =
+   ceil(keylen/32), amt = ceil(keylen/stride) per block. *)
+let pbkdf ~sha512 ~pass ~salt ~rounds ~keylen =
+  if rounds < 1 || keylen < 1 || keylen > 1024 || salt = "" then
+    Error status_invalid
+  else
+    let sha2pass = sha512 pass in
+    let bcrypt_hash sha2salt =
+      let st = fresh_state () in
+      expand_key_salt st ~key:sha2pass ~salt:sha2salt
+        ~sign_extend:false;
+      for _ = 1 to 64 do
+        expand_key_zero st ~key:sha2salt ~sign_extend:false;
+        expand_key_zero st ~key:sha2pass ~sign_extend:false
+      done;
+      let magic = "OxychromaticBlowfishSwatDynamite" in
+      let cdata = Array.make 8 0 in
+      for i = 0 to 7 do
+        let w = ref 0 in
+        for j = 0 to 3 do
+          w := (!w lsl 8) lor Char.code magic.[(4 * i) + j]
+        done;
+        cdata.(i) <- !w
+      done;
+      for _ = 1 to 64 do
+        for i = 0 to 3 do
+          let blk = [| cdata.(2 * i); cdata.((2 * i) + 1) |] in
+          encrypt st blk;
+          cdata.(2 * i) <- blk.(0);
+          cdata.((2 * i) + 1) <- blk.(1)
+        done
+      done;
+      String.init 32 (fun i ->
+          Char.chr
+            ((cdata.(i / 4) lsr (8 * (i mod 4))) land 0xff))
+    in
+    let stride = (keylen + 31) / 32 in
+    let amt0 = (keylen + stride - 1) / stride in
+    let out_key = Bytes.make keylen '\000' in
+    let remaining = ref keylen in
+    let count = ref 1 in
+    while !remaining > 0 do
+      let countsalt =
+        salt
+        ^ String.init 4 (fun i ->
+              Char.chr ((!count lsr (24 - (8 * i))) land 0xff))
+      in
+      let tmp = ref (bcrypt_hash (sha512 countsalt)) in
+      let out = Bytes.of_string !tmp in
+      for _ = 2 to rounds do
+        tmp := bcrypt_hash (sha512 !tmp);
+        for j = 0 to 31 do
+          Bytes.set out j
+            (Char.chr
+               (Char.code (Bytes.get out j)
+                lxor Char.code !tmp.[j]))
+        done
+      done;
+      let amt = min amt0 !remaining in
+      for i = 0 to amt - 1 do
+        Bytes.set out_key ((i * stride) + (!count - 1))
+          (Bytes.get out i)
+      done;
+      remaining := !remaining - amt;
+      incr count
+    done;
+    Ok (Bytes.to_string out_key)

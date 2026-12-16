@@ -1420,10 +1420,13 @@ let pem_body (text : string) : string option =
   in
   seek lines
 
-(* Unencrypted OpenSSH ed25519 private key -> 32-byte seed.
-   Encrypted keys and other algorithms are Unsupported (interp maps
-   auth_keyfile failures to sci's access-denied code). *)
-let parse_openssh_ed25519_seed (der : string) : string C.res =
+(* OpenSSH ed25519 private key -> 32-byte seed.  Unencrypted
+   (cipher/kdf "none") and aes256-ctr + bcrypt_pbkdf encrypted
+   (PROTOCOL.key) are supported; other ciphers/algorithms are
+   Unsupported (interp maps auth_keyfile failures to sci's
+   access-denied code 4). *)
+let parse_openssh_ed25519_seed ?(passphrase = "") (der : string) :
+    string C.res =
   let magic = "openssh-key-v1\000" in
   if String.length der < String.length magic
      || String.sub der 0 (String.length magic) <> magic
@@ -1433,29 +1436,53 @@ let parse_openssh_ed25519_seed (der : string) : string C.res =
     let* _ = C.get_bytes r (String.length magic) in
     let* cipher = C.get_string r in
     let* kdf = C.get_string r in
-    let* _kdfopts = C.get_string r in
-    if cipher <> "none" || kdf <> "none" then
-      C.err (C.Unsupported "encrypted openssh key")
+    let* kdfopts = C.get_string r in
+    let* nkeys = C.get_u32 r in
+    if nkeys <> 1 then C.err (C.Invalid "openssh key count")
     else
-      let* nkeys = C.get_u32 r in
-      if nkeys <> 1 then C.err (C.Invalid "openssh key count")
-      else
-        let* _pub_blob = C.get_string r in
-        let* priv_block = C.get_string r in
-        let pr = C.reader priv_block in
-        let* check1 = C.get_u32 pr in
-        let* check2 = C.get_u32 pr in
-        if check1 <> check2 then C.err (C.Invalid "openssh checkints")
-        else
-          let* keytype = C.get_string pr in
-          if keytype <> "ssh-ed25519" then
-            C.err (C.Unsupported ("key type " ^ keytype))
+      let* _pub_blob = C.get_string r in
+      let* priv_block_enc = C.get_string r in
+      let* priv_block =
+        if cipher = "none" && kdf = "none" then C.ok priv_block_enc
+        else if cipher = "aes256-ctr" && kdf = "bcrypt" then
+          if passphrase = "" then
+            C.err (C.Access_denied)
           else
-            let* _pub = C.get_string pr in
-            let* priv = C.get_string pr in
-            if String.length priv <> 64 then
-              C.err (C.Invalid "ed25519 private length")
-            else C.ok (String.sub priv 0 32)
+            let kr = C.reader kdfopts in
+            let* salt = C.get_string kr in
+            let* rounds = C.get_u32 kr in
+            if rounds < 1 || rounds > 1000 then
+              C.err (C.Invalid "bcrypt rounds")
+            else if String.length priv_block_enc mod 16 <> 0 then
+              C.err (C.Invalid "encrypted block length")
+            else
+              match
+                Bcrypt.pbkdf ~sha512:Tls_server.sha512
+                  ~pass:passphrase ~salt ~rounds ~keylen:48
+              with
+              | Error _ -> C.err (C.Invalid "bcrypt_pbkdf")
+              | Ok material ->
+                  C.ok
+                    (Tls_server.aes_ctr_crypt
+                       ~key:(String.sub material 0 32)
+                       ~iv:(String.sub material 32 16)
+                       priv_block_enc)
+        else C.err (C.Unsupported ("openssh cipher/kdf " ^ cipher ^ "/" ^ kdf))
+      in
+      let pr = C.reader priv_block in
+      let* check1 = C.get_u32 pr in
+      let* check2 = C.get_u32 pr in
+      if check1 <> check2 then C.err C.Access_denied
+      else
+        let* keytype = C.get_string pr in
+        if keytype <> "ssh-ed25519" then
+          C.err (C.Unsupported ("key type " ^ keytype))
+        else
+          let* _pub = C.get_string pr in
+          let* priv = C.get_string pr in
+          if String.length priv <> 64 then
+            C.err (C.Invalid "ed25519 private length")
+          else C.ok (String.sub priv 0 32)
 
 (* PKCS#8 Ed25519 (RFC 8410): SEQ(version, SEQ(OID 1.3.101.112),
    OCTET STRING(OCTET STRING seed)). *)
@@ -1534,7 +1561,7 @@ let parse_pkcs8_ed25519_seed (der : string) : string C.res =
       else C.ok (String.sub inner 2 32)
   with Exit -> C.err (C.Invalid "pkcs8 der")
 
-let parse_ed25519_private_key_text (text : string) : string C.res =
+let parse_ed25519_private_key_text ?(passphrase = "") (text : string) : string C.res =
   match pem_body text with
   | None -> C.err (C.Invalid "no pem block")
   | Some b64 -> (
@@ -1543,7 +1570,7 @@ let parse_ed25519_private_key_text (text : string) : string C.res =
       | Some der ->
           if String.length der >= 15
              && String.sub der 0 14 = "openssh-key-v1"
-          then parse_openssh_ed25519_seed der
+          then parse_openssh_ed25519_seed ~passphrase der
           else parse_pkcs8_ed25519_seed der)
 
 (* ---------- generic session channel (client + server) ---------- *)

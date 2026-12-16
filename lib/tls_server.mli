@@ -366,3 +366,6 @@ val ecdhe_p256_shared : priv:string -> string -> string option
 val ed_public_key : string -> string
 val ed_sign : string -> string -> string
 val ed_verify : string -> string -> string -> bool
+
+val aes_ctr_crypt : key:string -> iv:string -> string -> string
+(** AES-CTR with 128-bit big-endian counter (OpenSSH aes256-ctr). *)

@@ -539,6 +539,31 @@ let aes_gcm_crypt key nonce aad data encrypt =
   let ej0 = aes_encrypt_block expanded j0 in
   (Bytes.to_string out, xor_bytes s ej0)
 
+(* AES-CTR (128-bit big-endian counter) for OpenSSH aes256-ctr
+   private-key decryption; encrypt and decrypt are the same. *)
+let aes_ctr_crypt ~key ~iv data =
+  let expanded = aes_expand_key key in
+  let out = Bytes.make (String.length data) '\000' in
+  let ctr = Bytes.of_string iv in
+  let blocks = (String.length data + 15) / 16 in
+  for b = 0 to blocks - 1 do
+    let ks = aes_encrypt_block expanded (Bytes.to_string ctr) in
+    let n = min 16 (String.length data - (16 * b)) in
+    for i = 0 to n - 1 do
+      Bytes.set out ((16 * b) + i)
+        (Char.chr (Char.code data.[(16 * b) + i] lxor Char.code ks.[i]))
+    done;
+    let rec inc i =
+      if i >= 0 then begin
+        let v = (Char.code (Bytes.get ctr i) + 1) land 0xff in
+        Bytes.set ctr i (Char.chr v);
+        if v = 0 then inc (i - 1)
+      end
+    in
+    inc 15
+  done;
+  Bytes.to_string out
+
 let aes_gcm_encrypt ~key ~nonce ~aad data =
   aes_gcm_crypt key nonce aad data true
 
