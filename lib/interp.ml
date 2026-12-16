@@ -4505,6 +4505,280 @@ let yaml_to_json_doc doc =
 
 
 
+
+(* Minimal DER reader + x509 field extraction + ECDSA signature
+   DER/raw conversion, mirroring sci sa_crypto_asym(_x509).zig.
+   Single-byte tags, definite lengths up to two long-form bytes. *)
+type der_elem = { de_tag : int; de_content : string; de_full : string }
+
+let der_read bytes pos =
+  let n = String.length bytes in
+  if !pos + 2 > n then None
+  else begin
+    let start = !pos in
+    let tag = Char.code bytes.[start] in
+    let lb = Char.code bytes.[start + 1] in
+    let hdr = ref (start + 2) in
+    let len = ref (-1) in
+    if lb land 0x80 = 0 then len := lb
+    else begin
+      let cnt = lb land 0x7F in
+      if cnt = 0 || cnt > 2 || !hdr + cnt > n then len := -1
+      else begin
+        let v = ref 0 in
+        for i = 0 to cnt - 1 do
+          v := (!v lsl 8) lor Char.code bytes.[!hdr + i]
+        done;
+        hdr := !hdr + cnt;
+        len := !v
+      end
+    end;
+    if !len < 0 || !hdr + !len > n then None
+    else begin
+      pos := !hdr + !len;
+      Some
+        { de_tag = tag;
+          de_content = String.sub bytes !hdr !len;
+          de_full = String.sub bytes start (!hdr + !len - start) }
+    end
+  end
+
+let der_top bytes tag =
+  let pos = ref 0 in
+  match der_read bytes pos with
+  | Some e when e.de_tag = tag && !pos = String.length bytes -> Some e
+  | _ -> None
+
+let der_children e =
+  if e.de_tag <> 0x30 then None
+  else begin
+    let pos = ref 0 in
+    let acc = ref [] in
+    let ok = ref true in
+    while !ok && !pos < String.length e.de_content do
+      match der_read e.de_content pos with
+      | Some c -> acc := c :: !acc
+      | None -> ok := false
+    done;
+    if !ok then Some (List.rev !acc) else None
+  end
+
+let der_oid_is e oid = e.de_tag = 0x06 && e.de_content = oid
+
+let oid_rsa_encryption = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"
+let oid_ec_public_key = "\x2a\x86\x48\xce\x3d\x02\x01"
+let oid_ed25519 = "\x2b\x65\x70"
+let oid_rsa_pss = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a"
+let oid_cn = "\x55\x04\x03"
+
+(* (subject, spki, validity) elements of a DER certificate *)
+let x509_cert_parts cert =
+  match der_top cert 0x30 with
+  | None -> None
+  | Some outer -> (
+      match der_children outer with
+      | Some (tbs :: _) -> (
+          match der_children tbs with
+          | Some kids ->
+              let kids =
+                match kids with
+                | v :: rest when v.de_tag = 0xA0 -> rest
+                | _ -> kids
+              in
+              (match kids with
+               | _serial :: _sigalg :: _issuer :: validity :: subject :: spki
+                 :: _ ->
+                   Some (subject, spki, validity)
+               | _ -> None)
+          | None -> None)
+      | _ -> None)
+
+let write_bytes it out data =
+  match decode_ptr it out with
+  | None -> raise (Runtime_error "write to non-pointer")
+  | Some (b, o) ->
+      String.iteri
+        (fun i c ->
+           mem_store it (VPtr (b, Int64.add o (Int64.of_int i))) U8
+             (VInt (Int64.of_int (Char.code c))))
+        data
+
+let x509_write_out it out cap out_len data =
+  if to_int64 out_len = 0L then VInt 1L
+  else begin
+    mem_store it out_len U64 (VInt (Int64.of_int (String.length data)));
+    if String.length data > Int64.to_int (to_int64 cap) then VInt 9L
+    else if to_int64 out = 0L then VInt 1L
+    else begin
+      write_bytes it out data;
+      VInt 0L
+    end
+  end
+
+let x509_subject_cn subject =
+  let pos = ref 0 in
+  let result = ref None in
+  let bad = ref false in
+  while !result = None && not !bad && !pos < String.length subject.de_content
+  do
+    match der_read subject.de_content pos with
+    | None -> bad := true
+    | Some rdn ->
+        if rdn.de_tag <> 0x31 then bad := true
+        else begin
+          let p2 = ref 0 in
+          while
+            !result = None && not !bad
+            && !p2 < String.length rdn.de_content
+          do
+            match der_read rdn.de_content p2 with
+            | None -> bad := true
+            | Some atv -> (
+                match der_children atv with
+                | Some (oid :: v :: _) ->
+                    if der_oid_is oid oid_cn then begin
+                      if
+                        v.de_tag = 0x0C || v.de_tag = 0x13
+                        || v.de_tag = 0x16 || v.de_tag = 0x14
+                      then result := Some (Ok v.de_content)
+                      else bad := true
+                    end
+                | _ -> bad := true)
+          done
+        end
+  done;
+  if !bad then Some (Error ()) else !result
+
+let x509_days_from_civil y0 m d =
+  let y = if m <= 2 then y0 - 1 else y0 in
+  let era = if y >= 0 then y / 400 else - ((-y + 399) / 400) in
+  let yoe = y - (era * 400) in
+  let mp = if m > 2 then m - 3 else m + 9 in
+  let doy = ((153 * mp) + 2) / 5 + d - 1 in
+  let doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy in
+  (era * 146097) + doe - 719468
+
+let x509_parse_uint b =
+  let v = ref 0 in
+  let ok = ref (String.length b > 0) in
+  String.iter
+    (fun c ->
+       if c < '0' || c > '9' then ok := false
+       else v := (!v * 10) + Char.code c - 48)
+    b;
+  if !ok then Some !v else None
+
+let x509_parse_time e =
+  let b = e.de_content in
+  let parsed =
+    if e.de_tag = 0x17 then begin
+      if String.length b <> 13 || b.[12] <> 'Z' then None
+      else
+        match x509_parse_uint (String.sub b 0 2) with
+        | None -> None
+        | Some yy ->
+            Some
+              ( (if yy < 50 then 2000 + yy else 1900 + yy),
+                String.sub b 2 10 )
+    end else if e.de_tag = 0x18 then begin
+      if String.length b <> 15 || b.[14] <> 'Z' then None
+      else
+        match x509_parse_uint (String.sub b 0 4) with
+        | None -> None
+        | Some y -> Some (y, String.sub b 4 10)
+    end else None
+  in
+  match parsed with
+  | None -> None
+  | Some (year, rest) -> (
+      match
+        ( x509_parse_uint (String.sub rest 0 2),
+          x509_parse_uint (String.sub rest 2 2),
+          x509_parse_uint (String.sub rest 4 2),
+          x509_parse_uint (String.sub rest 6 2),
+          x509_parse_uint (String.sub rest 8 2) )
+      with
+      | Some mo, Some dy, Some hh, Some mi, Some ss ->
+          if mo < 1 || mo > 12 || dy < 1 || dy > 31 || hh > 23 || mi > 59
+             || ss > 60
+          then None
+          else
+            Some
+              (Int64.of_int
+                 ((x509_days_from_civil year mo dy * 86400)
+                  + (hh * 3600) + (mi * 60) + ss))
+      | _ -> None)
+
+(* ECDSA P-256 signature DER <-> raw r||s. DER integers must be
+   positive, minimal, and fit 32 bytes of magnitude. *)
+let ecdsa_der_int e =
+  if e.de_tag <> 0x02 || String.length e.de_content = 0 then None
+  else begin
+    let b = e.de_content in
+    if Char.code b.[0] land 0x80 <> 0 then None
+    else begin
+      let start = ref 0 in
+      while
+        !start < String.length b - 1 && b.[!start] = '\000'
+        && Char.code b.[!start + 1] land 0x80 = 0
+      do
+        incr start
+      done;
+      (* non-minimal leading zero is invalid DER *)
+      if
+        !start > 0
+        || (String.length b > 1 && b.[0] = '\000'
+            && Char.code b.[1] land 0x80 = 0)
+      then None
+      else begin
+        let mag =
+          if b.[0] = '\000' then String.sub b 1 (String.length b - 1)
+          else b
+        in
+        if String.length mag > 32 then None
+        else
+          Some
+            (String.make (32 - String.length mag) '\000' ^ mag)
+      end
+    end
+  end
+
+let ecdsa_der_to_raw der =
+  match der_top der 0x30 with
+  | None -> None
+  | Some outer -> (
+      match der_children outer with
+      | Some [ r; s ] -> (
+          match (ecdsa_der_int r, ecdsa_der_int s) with
+          | Some rb, Some sb -> Some (rb ^ sb)
+          | _ -> None)
+      | _ -> None)
+
+let ecdsa_raw_to_der raw =
+  if String.length raw <> 64 then None
+  else begin
+    let comp off =
+      let b = String.sub raw off 32 in
+      let start = ref 0 in
+      while !start < 31 && b.[!start] = '\000' do
+        incr start
+      done;
+      let mag = String.sub b !start (32 - !start) in
+      if mag = "\000" then None
+      else begin
+        let body =
+          if Char.code mag.[0] land 0x80 <> 0 then "\000" ^ mag else mag
+        in
+        Some ("\x02" ^ String.make 1 (Char.chr (String.length body)) ^ body)
+      end
+    in
+    match (comp 0, comp 32) with
+    | Some r, Some s ->
+        let body = r ^ s in
+        Some ("\x30" ^ String.make 1 (Char.chr (String.length body)) ^ body)
+    | _ -> None
+  end
+
 let crc32_of_string data =
   let crc = ref 0xFFFFFFFFL in
   String.iter
@@ -17383,6 +17657,117 @@ and call_builtin it name args =
                       "yaml: non-finite number cannot be represented in JSON";
                     VInt 1L))
       end
+  | "sa_x509_spki" | "sa_x509_subject" | "sa_x509_subject_cn" ->
+      let clen = Int64.to_int (to_int64 (need 1)) in
+      if clen < 0 || (clen > 0 && to_int64 (need 0) = 0L) then VInt 1L
+      else
+        (try
+           let cert = bytes_of_ptr it (need 0) clen in
+           (match x509_cert_parts cert with
+            | None -> VInt 1L
+            | Some (subject, spki, _validity) ->
+                if name = "sa_x509_spki" then
+                  x509_write_out it (need 2) (need 3) (need 4) spki.de_full
+                else if name = "sa_x509_subject" then
+                  x509_write_out it (need 2) (need 3) (need 4)
+                    subject.de_full
+                else
+                  (match x509_subject_cn subject with
+                   | Some (Ok cn) ->
+                       x509_write_out it (need 2) (need 3) (need 4) cn
+                   | Some (Error ()) -> VInt 1L
+                   | None ->
+                       if to_int64 (need 4) = 0L then VInt 1L
+                       else begin
+                         mem_store it (need 4) U64 (VInt 0L);
+                         VInt 3L
+                       end))
+         with _ -> VInt 1L)
+  | "sa_x509_public_key" ->
+      if to_int64 (need 5) = 0L then VInt 1L
+      else begin
+        let clen = Int64.to_int (to_int64 (need 1)) in
+        if clen < 0 || (clen > 0 && to_int64 (need 0) = 0L) then VInt 1L
+        else
+          (try
+             let cert = bytes_of_ptr it (need 0) clen in
+             (match x509_cert_parts cert with
+              | None -> VInt 1L
+              | Some (_subject, spki, _validity) -> (
+                  match der_children spki with
+                  | Some (alg :: bits :: _) -> (
+                      match der_children alg with
+                      | Some (oid :: _) ->
+                          let algo =
+                            if der_oid_is oid oid_rsa_encryption then 1
+                            else if der_oid_is oid oid_ec_public_key then 2
+                            else if der_oid_is oid oid_ed25519 then 3
+                            else if der_oid_is oid oid_rsa_pss then 4
+                            else 0
+                          in
+                          if algo = 0 then VInt 1L
+                          else if
+                            bits.de_tag <> 0x03
+                            || String.length bits.de_content = 0
+                            || bits.de_content.[0] <> '\000'
+                          then VInt 1L
+                          else begin
+                            mem_store it (need 5) U32
+                              (VInt (Int64.of_int algo));
+                            x509_write_out it (need 2) (need 3) (need 4)
+                              (String.sub bits.de_content 1
+                                 (String.length bits.de_content - 1))
+                          end
+                      | _ -> VInt 1L)
+                  | _ -> VInt 1L))
+           with _ -> VInt 1L)
+      end
+  | "sa_x509_validity" ->
+      if to_int64 (need 2) = 0L || to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        let clen = Int64.to_int (to_int64 (need 1)) in
+        if clen < 0 || (clen > 0 && to_int64 (need 0) = 0L) then VInt 1L
+        else
+          (try
+             let cert = bytes_of_ptr it (need 0) clen in
+             (match x509_cert_parts cert with
+              | None -> VInt 1L
+              | Some (_s, _spki, validity) -> (
+                  match der_children validity with
+                  | Some (nb :: na :: _) -> (
+                      match (x509_parse_time nb, x509_parse_time na) with
+                      | Some a, Some b ->
+                          mem_store it (need 2) I64 (VInt a);
+                          mem_store it (need 3) I64 (VInt b);
+                          VInt 0L
+                      | _ -> VInt 1L)
+                  | _ -> VInt 1L))
+           with _ -> VInt 1L)
+      end
+  | "sa_ecdsa_signature_der_to_raw" ->
+      if to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        let dlen = Int64.to_int (to_int64 (need 1)) in
+        if dlen < 0 || (dlen > 0 && to_int64 (need 0) = 0L) then VInt 1L
+        else
+          (try
+             let der = bytes_of_ptr it (need 0) dlen in
+             (match ecdsa_der_to_raw der with
+              | None -> VInt 1L
+              | Some raw ->
+                  write_bytes it (need 2) raw;
+                  VInt 0L)
+           with _ -> VInt 1L)
+      end
+  | "sa_ecdsa_signature_raw_to_der" ->
+      if to_int64 (need 0) = 0L then VInt 1L
+      else
+        (try
+           let raw = bytes_of_ptr it (need 0) 64 in
+           (match ecdsa_raw_to_der raw with
+            | None -> VInt 1L
+            | Some der -> x509_write_out it (need 1) (need 2) (need 3) der)
+         with _ -> VInt 1L)
   | "sa_toml_parse" ->
       it.toml_err := "";
       let len = Int64.to_int (to_int64 (need 1)) in
