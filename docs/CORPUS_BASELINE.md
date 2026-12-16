@@ -32,8 +32,9 @@ runner 对每例执行 check → build-asm → as → ld → 原生运行并分�
 - rosetta 8 例 check_reject 为预期拒绝型 demo（循环导入、多版本冲突、
   影子定义、契约签名不匹配、裸跨目录导入等），正确拦截。
 - support 30 例 check_reject 为预期陷阱夹具；10 例 run_exit 含
-  panic 探针（237/227/151）、sys_exit 码探针（44/42）、参数探针（1）、
-  jsh 拒绝探针调用桩（99）与 dts 探针段错误（-11，两例，待查）。
+  panic 探针（237/227/151）、sys_exit 码探针（44/42）、参数探针（1）与
+  jsh 拒绝探针调用桩（99）。dts 两例为 build-js 导出探针、无 `@main`，
+  现记 `no_main`（support ok 25、no_main 2、run_exit 8）。
 - tests 659 例 no_main 为 `@test` 单元文件，应以 `sa test`（解释器）
   为预言机；37 例带 `@main` 非零退出多为预期失败夹具，待逐例标注。
 - tests 1 例 asm_fail 为真实 bug：

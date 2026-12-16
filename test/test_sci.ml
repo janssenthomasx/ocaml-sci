@@ -10773,8 +10773,30 @@ let test_mysql () =
        (try close_in ic with _ -> ()))
     [ "native"; "caching"; "switch" ]
 
+let test_boundary () =
+  let emit_ok src =
+    try
+      let m = Compile.load_source ~filename:"<boundary>" src in
+      ignore (Compile.verify m);
+      ignore (Emit_asm.emit_asm m);
+      true
+    with _ -> false
+  in
+  check "native empty template is asm no-op"
+    (emit_ok
+       "@main() -> i32:\nL_E:\n    $call void asm sideeffect \"\", \"\"()$\n    return 0\n");
+  check "native non-empty template fails loudly in asm"
+    (not
+       (emit_ok
+          "@main() -> i32:\nL_E:\n    $call void asm sideeffect \"nop\", \"\"()$\n    return 0\n"));
+  check "va op fails loudly in asm"
+    (not
+       (emit_ok
+          "@main() -> i32:\nL_E:\n    ap = va_start\n    !ap\n    return 0\n"))
+
 let () =
   test_types ();
+  test_boundary ();
   test_parser ();
   test_referee ();
   test_interp ();

@@ -949,7 +949,25 @@ let emit_function m fsig texts =
      | Va_op _ -> emit_error "va_* instructions are not supported by the asm emitter"
      | Label l -> emit ctx (Printf.sprintf "%s:" (local_label ctx l))
      | Native text ->
-         emit ctx (Printf.sprintf "    # native escape dropped by asm backend: %s" text))
+         (* LLVM-style inline asm escape: an empty template is a no-op;
+            anything else cannot be translated to GNU as and must fail
+            loudly instead of silently dropping the instruction. *)
+         let trimmed = String.trim text in
+         let empty_template =
+           trimmed = ""
+           || (try
+                 let i = String.index trimmed '"' in
+                 let j = String.index_from trimmed (i + 1) '"' in
+                 j = i + 1
+               with Not_found -> false)
+         in
+         if empty_template then
+           emit ctx "    # native escape with empty template (no-op)"
+         else
+           emit_error
+             (Printf.sprintf
+                "native escape with non-empty inline asm is not supported by the asm backend: %s"
+                trimmed))
   done;
   emit ctx (Printf.sprintf "%s:" (ret_label ctx));
   emit ctx "    leave";
