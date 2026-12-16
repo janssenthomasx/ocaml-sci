@@ -342,6 +342,7 @@ type interp = {
   http_resps : (int, http_resp) Hashtbl.t;
   http_async_ops : (int, int option) Hashtbl.t;
   http_ws : (int, Unix.file_descr * string ref) Hashtbl.t;
+  http_sse : (int, int * string * int ref * bool) Hashtbl.t;
   http_readers : (int, http_reader) Hashtbl.t;
   http_servers : (int, http_server_obj) Hashtbl.t;
   http_sreqs : (int, http_sreq) Hashtbl.t;
@@ -437,6 +438,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       http_resps = Hashtbl.create 8;
       http_async_ops = Hashtbl.create 8;
       http_ws = Hashtbl.create 8;
+      http_sse = Hashtbl.create 8;
       http_readers = Hashtbl.create 8;
       http_servers = Hashtbl.create 8;
       http_sreqs = Hashtbl.create 8;
@@ -21135,6 +21137,91 @@ and call_builtin it name args =
               | None -> VInt 6L
             end
       end
+  | "sa_http_client_sse_post" ->
+      if to_int64 (need 6) = 0L || to_int64 (need 0) = 0L then VInt 1L
+      else begin
+        let url =
+          bytes_of_ptr it (need 0) (Int64.to_int (to_int64 (need 1)))
+        in
+        let body_len = Int64.to_int (to_int64 (need 3)) in
+        let body =
+          if body_len = 0 || to_int64 (need 2) = 0L then ""
+          else bytes_of_ptr it (need 2) body_len
+        in
+        let headers = ref [] in
+        if to_int64 (need 4) <> 0L then begin
+          let key =
+            bytes_of_ptr it (need 4) (Int64.to_int (to_int64 (need 5)))
+          in
+          headers := ("Authorization", "Bearer " ^ key) :: !headers
+        end;
+        headers :=
+          ("Accept", "text/event-stream")
+          :: ("Content-Type", "application/json") :: !headers;
+        let req =
+          { hr_method = 2; hr_url = url;
+            hr_headers = ref !headers;
+            hr_body = ref body; hr_proxy = None;
+            hr_max = ref (16 * 1024 * 1024) }
+        in
+        let status, resp_body, failed =
+          try
+            let resp = http_do_request req in
+            (resp.hrp_status, resp.hrp_body, false)
+          with _ -> (0, "", true)
+        in
+        let h = !(it.next_handle) in
+        incr it.next_handle;
+        Hashtbl.replace it.http_sse h (status, resp_body, ref 0, failed);
+        mem_store it (need 6) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_http_client_sse_read" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_sse h with
+       | None -> VInt 1L
+       | Some (_, body, offset, _) ->
+           if to_int64 (need 1) = 0L || to_int64 (need 3) = 0L then
+             VInt 1L
+           else begin
+             mem_store it (need 3) U64 (VInt 0L);
+             let cap = Int64.to_int (to_int64 (need 2)) in
+             if cap <= 0 then VInt 0L
+             else begin
+               let avail = String.length body - !offset in
+               let n = min cap (max 0 avail) in
+               if n > 0 then begin
+                 let chunk = String.sub body !offset n in
+                 write_bytes it (need 1) chunk;
+                 offset := !offset + n
+               end;
+               mem_store it (need 3) U64 (VInt (Int64.of_int n));
+               VInt 0L
+             end
+           end)
+  | "sa_http_client_sse_poll" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_sse h with
+       | None -> VInt 1L
+       | Some (_, _, _, failed) ->
+           if to_int64 (need 1) = 0L then VInt 1L
+           else begin
+             mem_store it (need 1) U8
+               (VInt (if failed then 2L else 1L));
+             VInt 0L
+           end)
+  | "sa_http_client_sse_status" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_sse h with
+       | None -> VInt 0L
+       | Some (status, _, _, _) -> VInt (Int64.of_int status))
+  | "sa_http_client_sse_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.http_sse h then begin
+        Hashtbl.remove it.http_sse h;
+        VInt 0L
+      end
+      else VInt 1L
   | "sa_http_websocket_read_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_ws h with
