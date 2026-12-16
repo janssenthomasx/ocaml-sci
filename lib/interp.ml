@@ -130,6 +130,31 @@ type proc_st = {
   pp_status : int ref;
 }
 
+
+type jval = {
+  mutable jk : int;
+  mutable jb : bool;
+  mutable ji : int64;
+  mutable jf : float;
+  mutable js : string;
+  mutable ja : jval list ref;
+  mutable jo : (string * jval) list ref;
+}
+
+type jwriter = {
+  jw_buf : string ref;
+  jw_ws : int;
+  jw_esc_unicode : bool;
+  jw_nonportable : bool;
+  jw_str_arr : bool;
+  jw_stack : int list ref;
+  jw_counts : int list ref;
+  mutable jw_started : bool;
+  mutable jw_complete : bool;
+  mutable jw_pending : bool;
+  mutable jw_result : int;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -137,6 +162,9 @@ type interp = {
   const_ids : (string, int) Hashtbl.t;
   fmt_buffers : (int, string) Hashtbl.t;
   bytes_buffers : (int, string ref) Hashtbl.t;
+  json_nodes : (int, jval) Hashtbl.t;
+  json_buffers : (int, string ref) Hashtbl.t;
+  json_writers : (int, jwriter) Hashtbl.t;
   tl_cells : (int64, tvalue) Hashtbl.t;
   handles : (int, string) Hashtbl.t;
   ee_listeners : (int, (string * int) list) Hashtbl.t;
@@ -199,6 +227,9 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       const_ids = Hashtbl.create 16;
       fmt_buffers = Hashtbl.create 8;
       bytes_buffers = Hashtbl.create 8;
+      json_nodes = Hashtbl.create 16;
+      json_buffers = Hashtbl.create 8;
+      json_writers = Hashtbl.create 8;
       tl_cells = Hashtbl.create 8;
       handles = Hashtbl.create 8;
       ee_listeners = Hashtbl.create 8;
@@ -704,6 +735,565 @@ let f64_shortest_text v =
       else body ^ ".0"
     in
     sign ^ body
+  end
+
+
+let new_jval kind =
+  { jk = kind; jb = false; ji = 0L; jf = 0.0; js = "";
+    ja = ref []; jo = ref [] }
+
+let json_f64_text v =
+  if v <> v || v = infinity || v = neg_infinity then None
+  else begin
+    let bits = Int64.bits_of_float v in
+    let neg = Int64.shift_right_logical bits 63 <> 0L in
+    let find_digits =
+      let rec go ndig =
+        if ndig > 17 then (17, Printf.sprintf "%.*e" 16 (abs_float v))
+        else begin
+          let txt = Printf.sprintf "%.*e" (ndig - 1) (abs_float v) in
+          if Int64.bits_of_float (float_of_string txt)
+             = Int64.logand bits 0x7fffffffffffffffL
+          then (ndig, txt)
+          else go (ndig + 1)
+        end
+      in
+      go 1
+    in
+    let (_sig, etxt) = find_digits in
+    let (mant, exp10) =
+      match String.split_on_char 'e' etxt with
+      | [ m; e ] -> (String.concat "" (String.split_on_char '.' m), int_of_string e)
+      | _ -> ("0", 0)
+    in
+    let digits =
+      let d = ref mant in
+      while String.length !d > 1 && !d.[String.length !d - 1] = '0' do
+        d := String.sub !d 0 (String.length !d - 1)
+      done;
+      !d
+    in
+    let n = String.length digits in
+    let sign = if neg then "-" else "" in
+    let body =
+      if exp10 >= n - 1 then digits ^ String.make (exp10 - (n - 1)) '0'
+      else if exp10 >= 0 then
+        String.sub digits 0 (exp10 + 1) ^ "." ^ String.sub digits (exp10 + 1) (n - exp10 - 1)
+      else "0." ^ String.make (-exp10 - 1) '0' ^ digits
+    in
+    Some (sign ^ body)
+  end
+
+let json_escape_append buf s escape_unicode =
+  let fail = ref false in
+  Buffer.add_char buf '"';
+  let n = String.length s in
+  let i = ref 0 in
+  let hexd = "0123456789abcdef" in
+  let add_u cp =
+    Buffer.add_string buf "\\u";
+    Buffer.add_char buf hexd.[(cp lsr 12) land 15];
+    Buffer.add_char buf hexd.[(cp lsr 8) land 15];
+    Buffer.add_char buf hexd.[(cp lsr 4) land 15];
+    Buffer.add_char buf hexd.[cp land 15]
+  in
+  while !i < n && not !fail do
+    let c = Char.code s.[!i] in
+    if c = 34 then begin Buffer.add_string buf "\\\""; incr i end
+    else if c = 92 then begin Buffer.add_string buf "\\\\"; incr i end
+    else if c = 10 then begin Buffer.add_string buf "\\n"; incr i end
+    else if c = 13 then begin Buffer.add_string buf "\\r"; incr i end
+    else if c = 9 then begin Buffer.add_string buf "\\t"; incr i end
+    else if c = 8 then begin Buffer.add_string buf "\\b"; incr i end
+    else if c = 12 then begin Buffer.add_string buf "\\f"; incr i end
+    else if c < 32 then begin add_u c; incr i end
+    else if escape_unicode && c >= 128 then begin
+      if c >= 240 && !i + 3 < n then begin
+        let c1 = Char.code s.[!i+1] in
+        let c2 = Char.code s.[!i+2] in
+        let c3 = Char.code s.[!i+3] in
+        if c1 land 192 = 128 && c2 land 192 = 128 && c3 land 192 = 128 then begin
+          let cp = ((c land 7) lsl 18) lor ((c1 land 63) lsl 12)
+                   lor ((c2 land 63) lsl 6) lor (c3 land 63) in
+          if cp > 65535 then begin
+            let v = cp - 65536 in
+            add_u (55296 lor (v lsr 10));
+            add_u (56320 lor (v land 1023))
+          end else add_u cp;
+          i := !i + 4
+        end else fail := true
+      end else if c >= 224 && !i + 2 < n then begin
+        let c1 = Char.code s.[!i+1] in
+        let c2 = Char.code s.[!i+2] in
+        if c1 land 192 = 128 && c2 land 192 = 128 then begin
+          add_u (((c land 15) lsl 12) lor ((c1 land 63) lsl 6) lor (c2 land 63));
+          i := !i + 3
+        end else fail := true
+      end else if c >= 192 && !i + 1 < n then begin
+        let c1 = Char.code s.[!i+1] in
+        if c1 land 192 = 128 then begin
+          add_u (((c land 31) lsl 6) lor (c1 land 63));
+          i := !i + 2
+        end else fail := true
+      end else fail := true
+    end
+    else begin Buffer.add_char buf s.[!i]; incr i end
+  done;
+  Buffer.add_char buf '"';
+  not !fail
+
+let rec json_stringify_to buf escape_unicode v =
+  match v.jk with
+  | 0 -> Buffer.add_string buf "null"; true
+  | 1 -> Buffer.add_string buf (if v.jb then "true" else "false"); true
+  | 2 -> Buffer.add_string buf (Int64.to_string v.ji); true
+  | 3 ->
+      (match json_f64_text v.jf with
+       | Some t -> Buffer.add_string buf t; true
+       | None -> false)
+  | 4 -> Buffer.add_string buf v.js; true
+  | 5 -> json_escape_append buf v.js escape_unicode
+  | 6 ->
+      Buffer.add_char buf '[';
+      let ok = ref true in
+      let first = ref true in
+      List.iter (fun el ->
+        if !ok then begin
+          if not !first then Buffer.add_char buf ',';
+          first := false;
+          if not (json_stringify_to buf escape_unicode el) then ok := false
+        end) !(v.ja);
+      Buffer.add_char buf ']';
+      !ok
+  | 7 ->
+      Buffer.add_char buf '{';
+      let ok = ref true in
+      let first = ref true in
+      List.iter (fun (k, el) ->
+        if !ok then begin
+          if not !first then Buffer.add_char buf ',';
+          first := false;
+          if not (json_escape_append buf k escape_unicode) then ok := false
+          else begin
+            Buffer.add_char buf ':';
+            if not (json_stringify_to buf escape_unicode el) then ok := false
+          end
+        end) !(v.jo);
+      Buffer.add_char buf '}';
+      !ok
+  | _ -> false
+
+let rec json_clone (v : jval) : jval =
+  let c = new_jval v.jk in
+  c.jb <- v.jb; c.ji <- v.ji; c.jf <- v.jf; c.js <- v.js;
+  c.ja := List.map json_clone !(v.ja);
+  c.jo := List.map (fun (k, el) -> (k, json_clone el)) !(v.jo);
+  c
+
+let json_parse_document (s : string) : jval option =
+  let n = String.length s in
+  let i = ref 0 in
+  let failed = ref false in
+  let peek () = if !i < n then Char.code s.[!i] else -1 in
+  let skip_ws () =
+    while !i < n && (s.[!i] = ' ' || s.[!i] = '\t' || s.[!i] = '\n' || s.[!i] = '\r') do
+      incr i
+    done
+  in
+  let parse_string () : string option =
+    if peek () <> 34 then None
+    else begin
+      incr i;
+      let buf = Buffer.create 32 in
+      let hexval ch =
+        if ch >= 48 && ch <= 57 then ch - 48
+        else if ch >= 97 && ch <= 102 then ch - 87
+        else if ch >= 65 && ch <= 70 then ch - 55
+        else -1
+      in
+      let read_hex4 () =
+        if !i + 4 > n then -1
+        else begin
+          let v = ref 0 in
+          let bad = ref false in
+          for k = 0 to 3 do
+            let h = hexval (Char.code s.[!i + k]) in
+            if h < 0 then bad := true else v := !v * 16 + h
+          done;
+          if !bad then -1 else begin i := !i + 4; !v end
+        end
+      in
+      let add_utf8 cp =
+        if cp < 128 then Buffer.add_char buf (Char.chr cp)
+        else if cp < 2048 then begin
+          Buffer.add_char buf (Char.chr (192 lor (cp lsr 6)));
+          Buffer.add_char buf (Char.chr (128 lor (cp land 63)))
+        end else if cp < 65536 then begin
+          Buffer.add_char buf (Char.chr (224 lor (cp lsr 12)));
+          Buffer.add_char buf (Char.chr (128 lor ((cp lsr 6) land 63)));
+          Buffer.add_char buf (Char.chr (128 lor (cp land 63)))
+        end else begin
+          Buffer.add_char buf (Char.chr (240 lor (cp lsr 18)));
+          Buffer.add_char buf (Char.chr (128 lor ((cp lsr 12) land 63)));
+          Buffer.add_char buf (Char.chr (128 lor ((cp lsr 6) land 63)));
+          Buffer.add_char buf (Char.chr (128 lor (cp land 63)))
+        end
+      in
+      let rec loop () =
+        if !failed then () else if !i >= n then failed := true
+        else begin
+          let c = Char.code s.[!i] in
+          if c = 34 then incr i
+          else if c = 92 then begin
+            incr i;
+            if !i >= n then failed := true
+            else begin
+              let e = s.[!i] in
+              incr i;
+              match e with
+              | '"' -> Buffer.add_char buf '"'; loop ()
+              | '\\' -> Buffer.add_char buf '\\'; loop ()
+              | '/' -> Buffer.add_char buf '/'; loop ()
+              | 'b' -> Buffer.add_char buf '\b'; loop ()
+              | 'f' -> Buffer.add_char buf '\012'; loop ()
+              | 'n' -> Buffer.add_char buf '\n'; loop ()
+              | 'r' -> Buffer.add_char buf '\r'; loop ()
+              | 't' -> Buffer.add_char buf '\t'; loop ()
+              | 'u' ->
+                  let cp = read_hex4 () in
+                  if cp < 0 then failed := true
+                  else if cp >= 55296 && cp <= 56319 then begin
+                    if !i + 1 < n && s.[!i] = '\\' && s.[!i + 1] = 'u' then begin
+                      i := !i + 2;
+                      let lo = read_hex4 () in
+                      if lo >= 56320 && lo <= 57343 then begin
+                        add_utf8 (65536 + ((cp - 55296) lsl 10) + (lo - 56320));
+                        loop ()
+                      end else failed := true
+                    end else failed := true
+                  end else if cp >= 56320 && cp <= 57343 then failed := true
+                  else begin add_utf8 cp; loop () end
+              | _ -> failed := true
+            end
+          end
+          else if c < 32 then failed := true
+          else begin Buffer.add_char buf s.[!i]; incr i; loop () end
+        end
+      in
+      loop ();
+      if !failed then None else Some (Buffer.contents buf)
+    end
+  in
+  let rec parse_number () : jval option =
+    let start = !i in
+    if peek () = 45 then incr i;
+    if !i >= n || s.[!i] < '0' || s.[!i] > '9' then None
+    else begin
+      if s.[!i] = '0' then incr i
+      else while !i < n && s.[!i] >= '0' && s.[!i] <= '9' do incr i done;
+      let is_float = ref false in
+      if !i < n && s.[!i] = '.' then begin
+        is_float := true;
+        incr i;
+        if !i >= n || s.[!i] < '0' || s.[!i] > '9' then None
+        else begin
+          while !i < n && s.[!i] >= '0' && s.[!i] <= '9' do incr i done;
+          parse_exp start is_float
+        end
+      end else parse_exp start is_float
+    end
+  and parse_exp start is_float =
+    if !i < n && (s.[!i] = 'e' || s.[!i] = 'E') then begin
+      is_float := true;
+      incr i;
+      if !i < n && (s.[!i] = '+' || s.[!i] = '-') then incr i;
+      if !i >= n || s.[!i] < '0' || s.[!i] > '9' then None
+      else begin
+        while !i < n && s.[!i] >= '0' && s.[!i] <= '9' do incr i done;
+        finish_number start !is_float
+      end
+    end else finish_number start !is_float
+  and finish_number start is_float =
+    let txt = String.sub s start (!i - start) in
+    if is_float then begin
+      let f = float_of_string txt in
+      if f = infinity || f = neg_infinity then None
+      else begin let v = new_jval 3 in v.jf <- f; Some v end
+    end else begin
+      match (try Some (Int64.of_string txt) with _ -> None) with
+      | Some iv -> let v = new_jval 2 in v.ji <- iv; Some v
+      | None ->
+          let f = float_of_string txt in
+          if f = infinity || f = neg_infinity then None
+          else begin let v = new_jval 3 in v.jf <- f; Some v end
+    end
+  in
+  let rec parse_value depth : jval option =
+    if depth > 128 then None
+    else begin
+      skip_ws ();
+      if !i >= n then None
+      else begin
+        let c = s.[!i] in
+        if c = '{' then begin
+          incr i;
+          let v = new_jval 7 in
+          skip_ws ();
+          if !i < n && s.[!i] = '}' then begin incr i; Some v end
+          else begin
+            let rec loop () : bool =
+              skip_ws ();
+              match parse_string () with
+              | None -> false
+              | Some key ->
+                  skip_ws ();
+                  if !i >= n || s.[!i] <> ':' then false
+                  else begin
+                    incr i;
+                    match parse_value (depth + 1) with
+                    | None -> false
+                    | Some el ->
+                        (match List.assoc_opt key !(v.jo) with
+                         | Some _ ->
+                             v.jo := List.map (fun (k, old) -> if k = key then (k, el) else (k, old)) !(v.jo)
+                         | None -> v.jo := !(v.jo) @ [ (key, el) ]);
+                        skip_ws ();
+                        if !i < n && s.[!i] = ',' then begin incr i; loop () end
+                        else if !i < n && s.[!i] = '}' then begin incr i; true end
+                        else false
+                  end
+            in
+            if loop () then Some v else None
+          end
+        end
+        else if c = '[' then begin
+          incr i;
+          let v = new_jval 6 in
+          skip_ws ();
+          if !i < n && s.[!i] = ']' then begin incr i; Some v end
+          else begin
+            let rec loop () : bool =
+              match parse_value (depth + 1) with
+              | None -> false
+              | Some el ->
+                  v.ja := !(v.ja) @ [ el ];
+                  skip_ws ();
+                  if !i < n && s.[!i] = ',' then begin incr i; loop () end
+                  else if !i < n && s.[!i] = ']' then begin incr i; true end
+                  else false
+            in
+            if loop () then Some v else None
+          end
+        end
+        else if c = '"' then begin
+          match parse_string () with
+          | Some txt -> let v = new_jval 5 in v.js <- txt; Some v
+          | None -> None
+        end
+        else if c = 't' then begin
+          if !i + 4 <= n && String.sub s !i 4 = "true" then begin
+            i := !i + 4; let v = new_jval 1 in v.jb <- true; Some v
+          end else None
+        end
+        else if c = 'f' then begin
+          if !i + 5 <= n && String.sub s !i 5 = "false" then begin
+            i := !i + 5; Some (new_jval 1)
+          end else None
+        end
+        else if c = 'n' then begin
+          if !i + 4 <= n && String.sub s !i 4 = "null" then begin
+            i := !i + 4; Some (new_jval 0)
+          end else None
+        end
+        else if c = '-' || (c >= '0' && c <= '9') then parse_number ()
+        else None
+      end
+    end
+  in
+  match parse_value 0 with
+  | None -> None
+  | Some v ->
+      skip_ws ();
+      if !i = n then Some v else None
+
+
+let json_indent_unit ws =
+  match ws with
+  | 0 -> ""
+  | 1 -> " "
+  | 2 -> "  "
+  | 3 -> "   "
+  | 4 -> "    "
+  | 5 -> "        "
+  | 6 -> "\t"
+  | _ -> ""
+
+let json_writer_of it h =
+  match Hashtbl.find_opt it.json_writers h with
+  | Some w when w.jw_result = 0 -> Some w
+  | _ -> None
+
+let json_writer_finished it h =
+  match Hashtbl.find_opt it.json_writers h with
+  | Some w -> w.jw_result <> 0
+  | None -> false
+
+let jw_append w t = w.jw_buf := !(w.jw_buf) ^ t
+
+let jw_sep w =
+  match !(w.jw_stack) with
+  | [] -> true
+  | top :: _ ->
+      if top = 7 && w.jw_pending then begin
+        w.jw_pending <- false;
+        false
+      end else begin
+        let count = match !(w.jw_counts) with c :: _ -> c | [] -> 0 in
+        if count > 0 then jw_append w ",";
+        if w.jw_ws <> 0 then begin
+          jw_append w "\n";
+          let depth = List.length !(w.jw_stack) in
+          jw_append w (String.concat "" (List.init depth (fun _ -> json_indent_unit w.jw_ws)))
+        end;
+        true
+      end
+
+let jw_after_value w consumed_pending =
+  w.jw_started <- true;
+  match !(w.jw_stack) with
+  | [] -> w.jw_complete <- true
+  | _ ->
+      if not consumed_pending then begin
+        match !(w.jw_counts) with
+        | c :: rest -> w.jw_counts := (c + 1) :: rest
+        | [] -> ()
+      end
+
+let jw_write_scalar w text =
+  let consumed = jw_sep w in
+  jw_append w text;
+  jw_after_value w consumed
+
+let jw_write_string_text w data =
+  if w.jw_str_arr then begin
+    let buf = Buffer.create (String.length data * 4 + 2) in
+    Buffer.add_char buf '[';
+    String.iteri (fun i ch ->
+      if i > 0 then Buffer.add_char buf ',';
+      Buffer.add_string buf (string_of_int (Char.code ch))) data;
+    Buffer.add_char buf ']';
+    Some (Buffer.contents buf)
+  end else begin
+    let buf = Buffer.create (String.length data + 2) in
+    match json_escape_append buf data w.jw_esc_unicode with
+    | true -> Some (Buffer.contents buf)
+    | false -> None
+  end
+
+let json_f64_writer_text w v =
+  match json_f64_text v with
+  | Some t -> Some t
+  | None ->
+      if w.jw_nonportable then begin
+        let buf = Buffer.create 16 in
+        if v <> v then ignore (json_escape_append buf "nan" false)
+        else if v = infinity then ignore (json_escape_append buf "inf" false)
+        else ignore (json_escape_append buf "-inf" false);
+        Some (Buffer.contents buf)
+      end else None
+
+let rec json_stringify_pretty_to w buf v depth =
+  match v.jk with
+  | 0 -> Buffer.add_string buf "null"; true
+  | 1 -> Buffer.add_string buf (if v.jb then "true" else "false"); true
+  | 2 -> Buffer.add_string buf (Int64.to_string v.ji); true
+  | 3 ->
+      (match json_f64_writer_text w v.jf with
+       | Some t -> Buffer.add_string buf t; true
+       | None -> false)
+  | 4 -> Buffer.add_string buf v.js; true
+  | 5 -> json_escape_append buf v.js w.jw_esc_unicode
+  | 6 ->
+      Buffer.add_char buf '[';
+      let ok = ref true in
+      let first = ref true in
+      List.iter (fun el ->
+        if !ok then begin
+          if w.jw_ws <> 0 then begin
+            if not !first then Buffer.add_char buf ',';
+            Buffer.add_char buf '\n';
+            Buffer.add_string buf
+              (String.concat "" (List.init (depth + 1) (fun _ -> json_indent_unit w.jw_ws)))
+          end else if not !first then Buffer.add_char buf ',';
+          first := false;
+          if not (json_stringify_pretty_to w buf el (depth + 1)) then ok := false
+        end) !(v.ja);
+      if w.jw_ws <> 0 && not !first then begin
+        Buffer.add_char buf '\n';
+        Buffer.add_string buf
+          (String.concat "" (List.init depth (fun _ -> json_indent_unit w.jw_ws)))
+      end;
+      Buffer.add_char buf ']';
+      !ok
+  | 7 ->
+      Buffer.add_char buf '{';
+      let ok = ref true in
+      let first = ref true in
+      List.iter (fun (k, el) ->
+        if !ok then begin
+          if w.jw_ws <> 0 then begin
+            if not !first then Buffer.add_char buf ',';
+            Buffer.add_char buf '\n';
+            Buffer.add_string buf
+              (String.concat "" (List.init (depth + 1) (fun _ -> json_indent_unit w.jw_ws)))
+          end else if not !first then Buffer.add_char buf ',';
+          first := false;
+          if not (json_escape_append buf k w.jw_esc_unicode) then ok := false
+          else begin
+            Buffer.add_string buf (if w.jw_ws <> 0 then ": " else ":");
+            if not (json_stringify_pretty_to w buf el (depth + 1)) then ok := false
+          end
+        end) !(v.jo);
+      if w.jw_ws <> 0 && not !first then begin
+        Buffer.add_char buf '\n';
+        Buffer.add_string buf
+          (String.concat "" (List.init depth (fun _ -> json_indent_unit w.jw_ws)))
+      end;
+      Buffer.add_char buf '}';
+      !ok
+  | _ -> false
+
+let jw_object_field w key =
+  match !(w.jw_stack) with
+  | 7 :: _ ->
+      let count = match !(w.jw_counts) with c :: _ -> c | [] -> 0 in
+      if count > 0 then jw_append w ",";
+      if w.jw_ws <> 0 then begin
+        jw_append w "\n";
+        let depth = List.length !(w.jw_stack) in
+        jw_append w (String.concat "" (List.init depth (fun _ -> json_indent_unit w.jw_ws)))
+      end;
+      (match jw_write_string_text w key with
+       | None -> false
+       | Some qt ->
+           jw_append w qt;
+           jw_append w (if w.jw_ws <> 0 then ": " else ":");
+           w.jw_pending <- true;
+           (match !(w.jw_counts) with
+            | c :: rest -> w.jw_counts := (c + 1) :: rest
+            | [] -> ());
+           true)
+  | _ -> false
+
+let json_writer_finish_internal it w =
+  if w.jw_result <> 0 then Some w.jw_result
+  else if not w.jw_started || not w.jw_complete || !(w.jw_stack) <> [] then None
+  else begin
+    let h = !(it.fs_next) in
+    incr it.fs_next;
+    Hashtbl.replace it.json_buffers h (ref !(w.jw_buf));
+    w.jw_result <- h;
+    Some h
   end
 
 let crc32_of_string data =
@@ -8366,6 +8956,595 @@ and call_builtin it name args =
               mem_store it (need 4) U64 (VInt (Int64.of_int ah));
               VInt 0L
             with _ -> VInt 6L))
+  | "sa_json_parse" ->
+      (try
+         let len = Int64.to_int (to_int64 (need 1)) in
+         let data = bytes_of_ptr it (need 0) len in
+         (match json_parse_document data with
+          | None -> VInt 0L
+          | Some v ->
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.json_nodes h v;
+              VInt (Int64.of_int h))
+       with _ -> VInt 0L)
+  | "sa_json_kind" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.json_nodes h with
+       | None -> VInt 4294967295L
+       | Some v -> VInt (Int64.of_int v.jk))
+  | "sa_json_object_get" | "sa_json_array_get" ->
+      let is_obj = name = "sa_json_object_get" in
+      if to_int64 (need (if is_obj then 3 else 2)) = 0L then VInt 1L
+      else begin
+        mem_store it (need (if is_obj then 3 else 2)) U64 (VInt 0L);
+        let nh = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt it.json_nodes nh with
+         | None -> VInt 2L
+         | Some v ->
+             if is_obj then begin
+               if v.jk <> 7 then VInt 2L
+               else
+                 (try
+                    let klen = Int64.to_int (to_int64 (need 2)) in
+                    let key = bytes_of_ptr it (need 1) klen in
+                    if klen = 0 then VInt 1L
+                    else
+                      (match List.assoc_opt key !(v.jo) with
+                       | None -> VInt 3L
+                       | Some child ->
+                           let h = !(it.fs_next) in
+                           incr it.fs_next;
+                           Hashtbl.replace it.json_nodes h child;
+                           mem_store it (need 3) U64 (VInt (Int64.of_int h));
+                           VInt 0L)
+                  with _ -> VInt 1L)
+             end else begin
+               if v.jk <> 6 then VInt 2L
+               else begin
+                 let idx = Int64.to_int (to_int64 (need 1)) in
+                 let arr = !(v.ja) in
+                 if idx < 0 || idx >= List.length arr then VInt 3L
+                 else begin
+                   let h = !(it.fs_next) in
+                   incr it.fs_next;
+                   Hashtbl.replace it.json_nodes h (List.nth arr idx);
+                   mem_store it (need 2) U64 (VInt (Int64.of_int h));
+                   VInt 0L
+                 end
+               end
+             end)
+      end
+  | "sa_json_object_key_at" ->
+      if to_int64 (need 2) = 0L || to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 2) Ptr null_ptr;
+        mem_store it (need 3) U64 (VInt 0L);
+        let nh = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt it.json_nodes nh with
+         | None -> VInt 2L
+         | Some v ->
+             if v.jk <> 7 then VInt 2L
+             else begin
+               let idx = Int64.to_int (to_int64 (need 1)) in
+               let obj = !(v.jo) in
+               if idx < 0 || idx >= List.length obj then VInt 3L
+               else begin
+                 let (key, _) = List.nth obj idx in
+                 mem_store it (need 2) Ptr (intern_text it key);
+                 mem_store it (need 3) U64 (VInt (Int64.of_int (String.length key)));
+                 VInt 0L
+               end
+             end)
+      end
+  | "sa_json_object_get_string" ->
+      if to_int64 (need 3) = 0L || to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) Ptr null_ptr;
+        mem_store it (need 4) U64 (VInt 0L);
+        let nh = Int64.to_int (to_int64 (need 0)) in
+        (try
+           let klen = Int64.to_int (to_int64 (need 2)) in
+           if klen = 0 then VInt 1L
+           else begin
+             let key = bytes_of_ptr it (need 1) klen in
+             (match Hashtbl.find_opt it.json_nodes nh with
+              | None -> VInt 2L
+              | Some v ->
+                  if v.jk <> 7 then VInt 2L
+                  else
+                    (match List.assoc_opt key !(v.jo) with
+                     | None -> VInt 3L
+                     | Some child ->
+                         if child.jk = 5 || child.jk = 4 then begin
+                           mem_store it (need 3) Ptr (intern_text it child.js);
+                           mem_store it (need 4) U64
+                             (VInt (Int64.of_int (String.length child.js)));
+                           VInt 0L
+                         end else VInt 1L))
+           end
+         with _ -> VInt 1L)
+      end
+  | "sa_json_object_get_bool" | "sa_json_as_bool" ->
+      let is_obj = name = "sa_json_object_get_bool" in
+      let out_i = if is_obj then 3 else 1 in
+      if to_int64 (need out_i) = 0L then VInt 1L
+      else begin
+        mem_store it (need out_i) U8 (VInt 0L);
+        let nh = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt it.json_nodes nh with
+         | None -> VInt 2L
+         | Some root ->
+             let child =
+               if is_obj then begin
+                 if root.jk <> 7 then None
+                 else
+                   (try
+                      let klen = Int64.to_int (to_int64 (need 2)) in
+                      if klen = 0 then raise Not_found;
+                      List.assoc_opt (bytes_of_ptr it (need 1) klen) !(root.jo)
+                    with _ -> raise Not_found)
+               end else Some root
+             in
+             (match child with
+              | None -> if is_obj && root.jk = 7 then VInt 3L else VInt 2L
+              | Some c ->
+                  if c.jk = 1 then begin
+                    mem_store it (need out_i) U8 (VInt (if c.jb then 1L else 0L));
+                    VInt 0L
+                  end else VInt 1L))
+      end
+  | "sa_json_object_get_i64" | "sa_json_as_i64" ->
+      let is_obj = name = "sa_json_object_get_i64" in
+      let out_i = if is_obj then 3 else 1 in
+      let conv (c : jval) : int64 option =
+        match c.jk with
+        | 2 -> Some c.ji
+        | 3 ->
+            if c.jf <> c.jf || c.jf = infinity || c.jf = neg_infinity then None
+            else if Float.round c.jf <> c.jf then None
+            else if c.jf > 9223372036854775807.0 || c.jf < -9223372036854775808.0 then None
+            else Some (Int64.of_float c.jf)
+        | 4 ->
+            (try Some (Int64.of_string c.js) with _ -> None)
+        | _ -> None
+      in
+      if to_int64 (need out_i) = 0L then VInt 1L
+      else begin
+        mem_store it (need out_i) U64 (VInt 0L);
+        let nh = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt it.json_nodes nh with
+         | None -> VInt 2L
+         | Some root ->
+             let child =
+               if is_obj then begin
+                 if root.jk <> 7 then None
+                 else
+                   (try
+                      let klen = Int64.to_int (to_int64 (need 2)) in
+                      if klen = 0 then raise Not_found;
+                      List.assoc_opt (bytes_of_ptr it (need 1) klen) !(root.jo)
+                    with _ -> raise Not_found)
+               end else Some root
+             in
+             (match child with
+              | None -> if is_obj && root.jk = 7 then VInt 3L else VInt 2L
+              | Some c ->
+                  (match conv c with
+                   | Some iv -> mem_store it (need out_i) U64 (VInt iv); VInt 0L
+                   | None -> VInt 1L)))
+      end
+  | "sa_json_object_get_f64" | "sa_json_as_f64" ->
+      let is_obj = name = "sa_json_object_get_f64" in
+      let out_i = if is_obj then 3 else 1 in
+      let conv (c : jval) : float option =
+        match c.jk with
+        | 2 -> Some (Int64.to_float c.ji)
+        | 3 ->
+            if c.jf <> c.jf || c.jf = infinity || c.jf = neg_infinity then None
+            else Some c.jf
+        | 4 ->
+            (try
+               let f = float_of_string c.js in
+               if f <> f || f = infinity || f = neg_infinity then None else Some f
+             with _ -> None)
+        | _ -> None
+      in
+      if to_int64 (need out_i) = 0L then VInt 1L
+      else begin
+        mem_store it (need out_i) F64 (VFloat 0.0);
+        let nh = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt it.json_nodes nh with
+         | None -> VInt 2L
+         | Some root ->
+             let child =
+               if is_obj then begin
+                 if root.jk <> 7 then None
+                 else
+                   (try
+                      let klen = Int64.to_int (to_int64 (need 2)) in
+                      if klen = 0 then raise Not_found;
+                      List.assoc_opt (bytes_of_ptr it (need 1) klen) !(root.jo)
+                    with _ -> raise Not_found)
+               end else Some root
+             in
+             (match child with
+              | None -> if is_obj && root.jk = 7 then VInt 3L else VInt 2L
+              | Some c ->
+                  (match conv c with
+                   | Some f -> mem_store it (need out_i) F64 (VFloat f); VInt 0L
+                   | None -> VInt 1L)))
+      end
+  | "sa_json_object_set_string" | "sa_json_object_set_i64" |
+    "sa_json_object_set_f64" | "sa_json_object_set_bool" |
+    "sa_json_object_set_null" | "sa_json_object_set_node" ->
+      let nh = Int64.to_int (to_int64 (need 0)) in
+      (try
+         let klen = Int64.to_int (to_int64 (need 2)) in
+         if klen = 0 then VInt 1L
+         else begin
+           let key = bytes_of_ptr it (need 1) klen in
+           match Hashtbl.find_opt it.json_nodes nh with
+           | None -> VInt 2L
+           | Some root ->
+               if root.jk <> 7 then VInt 2L
+               else begin
+                 let child =
+                   if name = "sa_json_object_set_string" then begin
+                     let dlen = Int64.to_int (to_int64 (need 4)) in
+                     let v = new_jval 5 in
+                     v.js <- bytes_of_ptr it (need 3) dlen;
+                     v
+                   end else if name = "sa_json_object_set_i64" then begin
+                     let v = new_jval 2 in v.ji <- to_int64 (need 3); v
+                   end else if name = "sa_json_object_set_f64" then begin
+                     let v = new_jval 3 in v.jf <- to_float (need 3); v
+                   end else if name = "sa_json_object_set_bool" then begin
+                     let v = new_jval 1 in v.jb <- to_int64 (need 3) <> 0L; v
+                   end else if name = "sa_json_object_set_null" then new_jval 0
+                   else begin
+                     let ch = Int64.to_int (to_int64 (need 3)) in
+                     match Hashtbl.find_opt it.json_nodes ch with
+                     | None -> raise Not_found
+                     | Some cv -> json_clone cv
+                   end
+                 in
+                 (match List.assoc_opt key !(root.jo) with
+                  | Some _ ->
+                      root.jo := List.map
+                        (fun (k, old) -> if k = key then (k, child) else (k, old)) !(root.jo);
+                      VInt 0L
+                  | None ->
+                      root.jo := !(root.jo) @ [ (key, child) ];
+                      VInt 0L)
+               end
+         end
+       with Not_found -> VInt 2L
+            | _ -> VInt 1L)
+  | "sa_json_object_remove" ->
+      let nh = Int64.to_int (to_int64 (need 0)) in
+      (try
+         let klen = Int64.to_int (to_int64 (need 2)) in
+         if klen = 0 then VInt 1L
+         else begin
+           let key = bytes_of_ptr it (need 1) klen in
+           (match Hashtbl.find_opt it.json_nodes nh with
+            | None -> VInt 2L
+            | Some root ->
+                if root.jk <> 7 then VInt 2L
+                else if List.mem_assoc key !(root.jo) then begin
+                  root.jo := List.filter (fun (k, _) -> k <> key) !(root.jo);
+                  VInt 0L
+                end else VInt 3L)
+         end
+       with _ -> VInt 1L)
+  | "sa_json_array_push_string" | "sa_json_array_push_i64" |
+    "sa_json_array_push_f64" | "sa_json_array_push_bool" |
+    "sa_json_array_push_null" | "sa_json_array_push_node" ->
+      let nh = Int64.to_int (to_int64 (need 0)) in
+      (try
+         (match Hashtbl.find_opt it.json_nodes nh with
+          | None -> VInt 2L
+          | Some root ->
+              if root.jk <> 6 then VInt 2L
+              else begin
+                let child =
+                  if name = "sa_json_array_push_string" then begin
+                    let dlen = Int64.to_int (to_int64 (need 2)) in
+                    let v = new_jval 5 in
+                    v.js <- bytes_of_ptr it (need 1) dlen;
+                    v
+                  end else if name = "sa_json_array_push_i64" then begin
+                    let v = new_jval 2 in v.ji <- to_int64 (need 1); v
+                  end else if name = "sa_json_array_push_f64" then begin
+                    let v = new_jval 3 in v.jf <- to_float (need 1); v
+                  end else if name = "sa_json_array_push_bool" then begin
+                    let v = new_jval 1 in v.jb <- to_int64 (need 1) <> 0L; v
+                  end else if name = "sa_json_array_push_null" then new_jval 0
+                  else begin
+                    let ch = Int64.to_int (to_int64 (need 1)) in
+                    match Hashtbl.find_opt it.json_nodes ch with
+                    | None -> raise Not_found
+                    | Some cv -> json_clone cv
+                  end
+                in
+                root.ja := !(root.ja) @ [ child ];
+                VInt 0L
+              end)
+       with Not_found -> VInt 2L
+            | _ -> VInt 1L)
+  | "sa_json_string_ptr" ->
+      let nh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.json_nodes nh with
+       | Some v when v.jk = 5 || v.jk = 4 -> intern_text it v.js
+       | _ -> null_ptr)
+  | "sa_json_string_len" ->
+      let nh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.json_nodes nh with
+       | Some v when v.jk = 5 || v.jk = 4 ->
+           VInt (Int64.of_int (String.length v.js))
+       | _ -> VInt 0L)
+  | "sa_json_value_count" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        let nh = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt it.json_nodes nh with
+         | None -> VInt 2L
+         | Some v ->
+             if v.jk = 6 then begin
+               mem_store it (need 1) U64 (VInt (Int64.of_int (List.length !(v.ja))));
+               VInt 0L
+             end else if v.jk = 7 then begin
+               mem_store it (need 1) U64 (VInt (Int64.of_int (List.length !(v.jo))));
+               VInt 0L
+             end else VInt 1L)
+      end
+  | "sa_json_free" ->
+      let nh = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.json_nodes nh then begin
+        Hashtbl.remove it.json_nodes nh;
+        VInt 0L
+      end else VInt 2L
+  | "sa_json_stringify" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        let nh = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt it.json_nodes nh with
+         | None -> VInt 2L
+         | Some v ->
+             let buf = Buffer.create 64 in
+             if json_stringify_to buf false v then begin
+               let h = !(it.fs_next) in
+               incr it.fs_next;
+               Hashtbl.replace it.json_buffers h (ref (Buffer.contents buf));
+               mem_store it (need 1) U64 (VInt (Int64.of_int h));
+               VInt 0L
+             end else VInt 1L)
+      end
+  | "sa_json_buffer_data" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.json_buffers h with
+       | Some r -> intern_text it !r
+       | None -> null_ptr)
+  | "sa_json_buffer_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.json_buffers h with
+       | Some r -> VInt (Int64.of_int (String.length !r))
+       | None -> VInt 0L)
+  | "sa_json_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.json_buffers h then begin
+        Hashtbl.remove it.json_buffers h;
+        VInt 0L
+      end else VInt 2L
+  | "sa_json_writer_new" ->
+      if to_int64 (need 5) = 0L then VInt 1L
+      else begin
+        mem_store it (need 5) U64 (VInt 0L);
+        let ws = Int64.to_int (to_int64 (need 0)) in
+        if ws < 0 || ws > 6 then VInt 1L
+        else begin
+          let w =
+            { jw_buf = ref "";
+              jw_ws = ws;
+              jw_esc_unicode = to_int64 (need 3) <> 0L;
+              jw_nonportable = to_int64 (need 4) <> 0L;
+              jw_str_arr = to_int64 (need 2) <> 0L;
+              jw_stack = ref [];
+              jw_counts = ref [];
+              jw_started = false;
+              jw_complete = false;
+              jw_pending = false;
+              jw_result = 0 }
+          in
+          ignore (to_int64 (need 1));
+          let h = !(it.fs_next) in
+          incr it.fs_next;
+          Hashtbl.replace it.json_writers h w;
+          mem_store it (need 5) U64 (VInt (Int64.of_int h));
+          VInt 0L
+        end
+      end
+  | "sa_json_writer_begin_object" | "sa_json_writer_begin_array" |
+    "sa_json_writer_write_bool" | "sa_json_writer_write_i64" |
+    "sa_json_writer_write_f64" | "sa_json_writer_write_string" |
+    "sa_json_writer_write_null" | "sa_json_writer_write_node" ->
+      let wh = Int64.to_int (to_int64 (need 0)) in
+      (match json_writer_of it wh with
+       | None -> VInt (if json_writer_finished it wh then 2L else 2L)
+       | Some w ->
+           if w.jw_complete && !(w.jw_stack) = [] then VInt 1L
+           else if name = "sa_json_writer_begin_object" || name = "sa_json_writer_begin_array" then begin
+             let has_parent = !(w.jw_stack) <> [] in
+             let consumed = jw_sep w in
+             jw_append w (if name = "sa_json_writer_begin_object" then "{" else "[");
+             w.jw_stack := (if name = "sa_json_writer_begin_object" then 7 else 6) :: !(w.jw_stack);
+             w.jw_counts := 0 :: !(w.jw_counts);
+             w.jw_started <- true;
+             w.jw_complete <- false;
+             if has_parent && not consumed then begin
+               match !(w.jw_counts) with
+               | c0 :: pc :: rest -> w.jw_counts := c0 :: (pc + 1) :: rest
+               | _ -> ()
+             end;
+             VInt 0L
+           end else begin
+             let text =
+               if name = "sa_json_writer_write_bool" then
+                 Some (if to_int64 (need 1) <> 0L then "true" else "false")
+               else if name = "sa_json_writer_write_i64" then
+                 Some (Int64.to_string (to_int64 (need 1)))
+               else if name = "sa_json_writer_write_f64" then
+                 json_f64_writer_text w (to_float (need 1))
+               else if name = "sa_json_writer_write_null" then Some "null"
+               else if name = "sa_json_writer_write_string" then begin
+                 try
+                   let dlen = Int64.to_int (to_int64 (need 2)) in
+                   let data = bytes_of_ptr it (need 1) dlen in
+                   match jw_write_string_text w data with
+                   | Some t -> Some t
+                   | None -> None
+                 with _ -> None
+               end else begin
+                 let nh = Int64.to_int (to_int64 (need 1)) in
+                 (match Hashtbl.find_opt it.json_nodes nh with
+                  | None -> None
+                  | Some v ->
+                      let buf = Buffer.create 64 in
+                      let depth = List.length !(w.jw_stack) in
+                      if json_stringify_pretty_to w buf v depth then
+                        Some (Buffer.contents buf)
+                      else None)
+               end
+             in
+             (match text with
+              | None -> VInt 1L
+              | Some t -> jw_write_scalar w t; VInt 0L)
+           end)
+  | "sa_json_writer_end_object" | "sa_json_writer_end_array" ->
+      let wh = Int64.to_int (to_int64 (need 0)) in
+      let want = if name = "sa_json_writer_end_object" then 7 else 6 in
+      (match json_writer_of it wh with
+       | None -> VInt 2L
+       | Some w ->
+           (match !(w.jw_stack) with
+            | [] -> VInt 1L
+            | top :: rest ->
+                if top <> want then VInt 1L
+                else begin
+                  let count = match !(w.jw_counts) with c :: _ -> c | [] -> 0 in
+                  w.jw_stack := rest;
+                  w.jw_counts := (match !(w.jw_counts) with _ :: r -> r | [] -> []);
+                  if w.jw_ws <> 0 && count > 0 then begin
+                    jw_append w "\n";
+                    let depth = List.length rest in
+                    jw_append w (String.concat "" (List.init depth (fun _ -> json_indent_unit w.jw_ws)))
+                  end;
+                  jw_append w (if want = 7 then "}" else "]");
+                  if rest = [] then w.jw_complete <- true;
+                  VInt 0L
+                end))
+  | "sa_json_writer_object_field" ->
+      let wh = Int64.to_int (to_int64 (need 0)) in
+      (match json_writer_of it wh with
+       | None -> VInt 2L
+       | Some w ->
+           if w.jw_complete && !(w.jw_stack) = [] then VInt 1L
+           else
+             (try
+                let klen = Int64.to_int (to_int64 (need 2)) in
+                let key = bytes_of_ptr it (need 1) klen in
+                if jw_object_field w key then VInt 0L else VInt 1L
+              with _ -> VInt 1L))
+  | "sa_json_writer_field_string" | "sa_json_writer_field_bool" |
+    "sa_json_writer_field_i64" | "sa_json_writer_field_f64" |
+    "sa_json_writer_field_null" | "sa_json_writer_field_node" ->
+      let wh = Int64.to_int (to_int64 (need 0)) in
+      (match json_writer_of it wh with
+       | None -> VInt 2L
+       | Some w ->
+           if w.jw_complete && !(w.jw_stack) = [] then VInt 1L
+           else
+             (try
+                let klen = Int64.to_int (to_int64 (need 2)) in
+                let key = bytes_of_ptr it (need 1) klen in
+                let text =
+                  if name = "sa_json_writer_field_string" then begin
+                    let dlen = Int64.to_int (to_int64 (need 4)) in
+                    let data = bytes_of_ptr it (need 3) dlen in
+                    jw_write_string_text w data
+                  end else if name = "sa_json_writer_field_bool" then
+                    Some (if to_int64 (need 3) <> 0L then "true" else "false")
+                  else if name = "sa_json_writer_field_i64" then
+                    Some (Int64.to_string (to_int64 (need 3)))
+                  else if name = "sa_json_writer_field_f64" then
+                    json_f64_writer_text w (to_float (need 3))
+                  else if name = "sa_json_writer_field_null" then Some "null"
+                  else begin
+                    let nh = Int64.to_int (to_int64 (need 3)) in
+                    (match Hashtbl.find_opt it.json_nodes nh with
+                     | None -> None
+                     | Some v ->
+                         let buf = Buffer.create 64 in
+                         let depth = List.length !(w.jw_stack) in
+                         if json_stringify_pretty_to w buf v depth then
+                           Some (Buffer.contents buf)
+                         else None)
+                  end
+                in
+                (match text with
+                 | None -> VInt 1L
+                 | Some t ->
+                     if jw_object_field w key then begin
+                       jw_append w t;
+                       w.jw_pending <- false;
+                       w.jw_started <- true;
+                       if !(w.jw_stack) = [] then w.jw_complete <- true;
+                       VInt 0L
+                     end else VInt 1L)
+              with _ -> VInt 1L))
+  | "sa_json_writer_finish" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        let wh = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt it.json_writers wh with
+         | None -> VInt 2L
+         | Some w ->
+             (match json_writer_finish_internal it w with
+              | None -> VInt 1L
+              | Some bh ->
+                  mem_store it (need 1) U64 (VInt (Int64.of_int bh));
+                  VInt 0L))
+      end
+  | "sa_json_writer_finish_buffer" ->
+      let wh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.json_writers wh with
+       | None -> VInt 0L
+       | Some w ->
+           (match json_writer_finish_internal it w with
+            | Some bh -> VInt (Int64.of_int bh)
+            | None -> VInt 0L))
+  | "sa_json_writer_free" ->
+      let wh = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.json_writers wh then begin
+        Hashtbl.remove it.json_writers wh;
+        VInt 0L
+      end else VInt 2L
+  | "sa_json_scanner_new" ->
+      if to_int64 (need 0) = 0L then VInt 1L
+      else begin mem_store it (need 0) U64 (VInt 0L); VInt 1L end
+  | "sa_json_scanner_feed" | "sa_json_scanner_end_input" ->
+      VInt 2L
+  | "sa_json_scanner_next" -> VInt 2L
+  | "sa_json_scanner_free" -> VInt 2L
+  | "sa_json_stream_new" -> VInt 0L
+  | "sa_json_stream_next" -> VInt 4294967295L
+  | "sa_json_stream_get_slice_ptr" -> null_ptr
+  | "sa_json_stream_get_slice_len" -> VInt 0L
+  | "sa_json_stream_free" -> VInt 2L
   | "sa_host_is_bun" -> VInt 0L
   | "sa_thread_local_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
