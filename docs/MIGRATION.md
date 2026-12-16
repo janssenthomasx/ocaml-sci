@@ -7,11 +7,15 @@
 
 | 语料 | 口径 | 结果 |
 |---|---|---|
-| `sci/demos/rosetta` 970 例 | check → build-asm → as → ld → 原生运行 | **958 exit 0**；8 例为 sci 预期的拒绝型 demo（205×3/226 循环导入拒绝、207 多版本冲突、227 影子定义拒绝、243 契约签名不匹配、502 裸跨目录导入拒绝——均正确拦截）；4 例缺运行时（301/302 HTTP、963/964 gzip 压缩） |
-| `sci/demos/js` 974 例 | 同上 | **962 exit 0**；12 例缺运行时 extern（task_spawn/http/compress 等） |
-| `sci/tests` 750 个 .sa | check + `sa test`（解释器）+ build-asm/as | 见测试普查（保存在仓库外调查脚本输出）；@test 语义以解释器为预言机 |
-| `sci/demos/support` 65 例 | check 陷阱名核对 | 预期陷阱夹具全部命中对应 Trap；探针类（*_probe/macro_*）全部通过 |
-| ocaml-sci 自带单测 | `test/test_sci.ml` | 89 项（类型/陷阱表/真值表、Parser 形式、Referee 陷阱、解释器语义、layout、SAB deferred、ASM 端到端） |
+| `sci/demos/rosetta` 970 例 | check → build-asm → as → ld → 原生运行 | **961 exit 0**；8 例预期拒绝型 demo 正确拦截；1 例常驻 HTTP 服务器 timeout（预期） |
+| `sci/demos/js` 974 例 | 同上 | **973 exit 0**；1 例常驻 HTTP 服务器 timeout（预期） |
+| `sci/tests` 750 个 .sa | 同上（无 `@main` 记 no_main） | ok 22、no_main 659（`@test` 单元）、check_reject 30、run_exit 37、timeout 1；asm_fail 已修复 |
+| `sci/demos/support` 65 例 | 同上 | ok 25、预期陷阱拒绝 30、run_exit 8、no_main 2（dts 导出探针） |
+| ocaml-sci 自带单测 | `test/test_sci.ml` | 222 项（类型/陷阱表、Parser、Referee、解释器、layout、边界负例、ASM 端到端、pg/mysql mock） |
+| sa_std extern 覆盖 | sci sa_std 声明对照 | ASM builtin 1300/1300，解释器分发 1300/1300 |
+
+普查口径与逐项说明见 `docs/CORPUS_BASELINE.md`，runner 为
+`tools/corpus_runner.py`。
 
 ## Phase 1：基础语法与语义（已完成）
 
@@ -39,7 +43,7 @@
 - x86-64 Intel 语法发码：全核心指令（atomics 降级为单线程序、
   memcpy/memmove/memset、fallible 约定、call_indirect、vtable 数据段）。
 - 自包含运行时内置：sa_print_bytes/sys_*、sa_fmt_*（i64/u64/bool/bytes
-  + buffer 三元组 + into 变体；**f64 格式化未实现**，桩 exit 99）、
+  + buffer 三元组 + into 变体 + f64/shortest 格式化）、
   堆分配（尺寸头 bump + sa_mem_free/realloc）、libc memcpy/memset/
   memmove/memcmp/strlen、malloc/free/realloc、mmap/munmap/mprotect
   （含 demo 型 2 参 mmap 的静态兼容页形式）、sa_math_floor/ceil/sqrt/
@@ -50,15 +54,12 @@
   （ee_new/on/emit、make_callback/poll 队列、os_user_info/ui_username、
   hash_new/update/digest/buf_length、sa_js_value_release）。
 
-未完成（按优先级）：
-1. sa_http_client/server 表面（301/302）：需要套接字运行时 +
-   外部 echo 服务器夹具；解释器侧可用 Unix socket 实现，ASM 侧
-   为 syscall 级 HTTP，均未做。
-2. gzip 压缩 extern（963/964 的 sa_std_compress_*）：未实现。
-3. sa_fmt_f64 / sa_fmt_f64_into（ASM）：未实现（解释器已实现）。
-4. task_spawn/join（demos/js 的 sa_task_*）：未实现，12 例 exit99
-   的主要来源之一；语义为协作式任务队列，可在解释器与 ASM 各做
-   简化实现（spawn 入队、join 从队列头取回调执行）。
+后续已完成（bear-ocaml-asm 单元 1-78）：sa_math 全族、sa_json
+DOM/writer、sa_time_buffer、sa_num checked、sa_global、sa_idmap/idset、
+sa_sync/sa_chan、sa_task 全面、net/http/tls/ssh/quic/cookie/http2-3、
+tree-sitter、regex、toml/yaml、crypto、pg wire v3 与 mysql wire v10
+（interp 与 ASM 有界实现，mock 验证）、sys 文件内在函数与 sa_std_read。
+sa_std 声明 extern 已全覆盖；剩余工作为语料回归、边界加固与性能。
 
 ## Phase 3：SAB（暂缓，规格已确认）
 
@@ -89,13 +90,10 @@ JS/LLVM/WASM/C 后端按 ASM-only 方向冻结：CLI 命令保留但响亮报错
 - femtolisp 宏卫生：sci 的宏卫生重命名规则本工程以
   「%param 构造名/参数值豁免」近似；标签必须列首的 sci 约束
   本工程放宽（缩进标签也可定义）。
-- 原生逃逸 `$...$`：ASM 后端输出为注释丢弃（LLVM 风格 asm 语法
-  与 GNU as 不互通）；解释器 panic(102)。117 号 demo 的空 asm
-  因此可运行，非空 native 将静默不一致（已在发码处注释标明）。
+- 原生逃逸 `$...$`：空模板为 no-op（117 号 demo 可运行）；非空
+  LLVM 内联汇编 ASM 后端响亮报错，不再静默丢弃；解释器 panic(102)。
 - 解释器内存越界：按 sci 宿主指针行为扩容块而非 panic(101)
   （176 号 demo 的布局越界写靠此通过）；空指针/负偏移仍 panic。
-- f64 格式化（sa_fmt_f64）：解释器已实现，ASM 未实现。
-- http/compress/task 运行时 extern 未实现（exit 99 桩）。
 - `sci/tests/include_macro_unit.sa` fixture 本身不把 INCLUDE_STR! 的常量
   存入 text_slice（与 sci 宏实现一致，疑似上游坏 fixture；被 cli_smoke
   引用的 expand_unit 变体可正常工作）。

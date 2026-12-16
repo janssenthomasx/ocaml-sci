@@ -21,7 +21,7 @@ JS/LLVM/WASM/C 后端冻结为响亮报错桩；SAB 互通待 Phase 3。
 
 ## 构建与使用
 
-依赖：OCaml ≥ 4.14、dune ≥ 3.0（Ubuntu：`apt install ocaml dune`）。
+依赖：OCaml ≥ 4.14、dune ≥ 3.0（Ubuntu：`apt install ocaml ocaml-dune`）。
 
 ```bash
 dune build
@@ -31,7 +31,7 @@ SA_STD_PATH=/path/to/sci ./_build/default/bin/main.exe run prog.sa
 SA_STD_PATH=/path/to/sci ./_build/default/bin/main.exe build-asm prog.sa -o prog.s
 as -o prog.o prog.s && ld -o prog prog.o && ./prog
 # 测试
-./_build/default/test/test_sci.exe          # 89 项基础语法回归
+./_build/default/test/test_sci.exe          # 222 项回归（含 ASM 端到端）
 ./_build/default/bin/main.exe test prog.sa  # 运行 @test 函数（解释器）
 ./_build/default/bin/main.exe layout --name Entity --fields "id:u32,pos_x:f64"
 ./_build/default/bin/main.exe explain 1009  # 陷阱码解释
@@ -41,10 +41,13 @@ as -o prog.o prog.s && ld -o prog prog.o && ./prog
 
 | 语料 | 结果 |
 |---|---|
-| `sci/demos/rosetta` 970 例 | **958 原生 exit 0**；8 例拒绝型 demo 正确拦截；4 例缺 HTTP/gzip 运行时 |
-| `sci/demos/js` 974 例 | **962 原生 exit 0**；12 例缺 task/http/compress 运行时 |
-| `sci/demos/support` 65 例 | 陷阱夹具名全部命中；探针全部通过 |
-| `sci/tests` 750 个 .sa | 见 `docs/MIGRATION.md` |
+| `sci/demos/rosetta` 970 例 | **961 原生 exit 0**；8 例拒绝型 demo 正确拦截；1 例服务器 timeout |
+| `sci/demos/js` 974 例 | **973 原生 exit 0**；1 例服务器 timeout |
+| `sci/demos/support` 65 例 | ok 25、预期陷阱拒绝 30、run_exit 8、no_main 2 |
+| `sci/tests` 750 个 .sa | ok 22、no_main 659、check_reject 30、run_exit 37、timeout 1 |
+| sa_std extern | ASM 与解释器均 1300/1300 覆盖 |
+
+语料普查口径见 `docs/CORPUS_BASELINE.md`（`tools/corpus_runner.py`）。
 
 ## 仓库结构
 
@@ -55,7 +58,7 @@ ocaml-sci/
 │                 flattener / referee / interp / emit_asm /
 │                 layout / compile / sab(桩) / emit_js|llvm|wasm|c(桩)
 ├── bin/main.ml   `sa` CLI（check/run/build-asm/test/layout/explain…）
-├── test/         基础语法回归（89 项）
+├── test/         回归测试（222 项）
 ├── examples/     hello / fib / vtable（自包含，无 sa_std 依赖）
 └── docs/         ARCHITECTURE.md（映射与语义决策）/ MIGRATION.md（台账）
 ```
