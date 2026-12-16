@@ -12254,7 +12254,86 @@ let test_source_cap () =
   check "source cap: raised cap admits file" ok;
   Unix.putenv "SA_MAX_SOURCE_BYTES" "67108864"
 
+(* DTLS 1.2 pure core: framing, reassembly, PRF, cookie, AEAD inputs. *)
+let test_dtls_core () =
+  let hex s =
+    let b = Buffer.create (String.length s * 2) in
+    String.iter (fun c -> Printf.bprintf b "%02x" (Char.code c)) s;
+    Buffer.contents b
+  in
+  let r =
+    { Dtls.content_type = 22; epoch = 1; seq = 0x010203040506L;
+      fragment = "abc" }
+  in
+  check_eq "dtls record encode" "16fefd00010102030405060003616263"
+    (hex (Dtls.encode_record r));
+  (match Dtls.decode_record (Dtls.encode_record r ^ "junk") with
+   | Some (d, used) ->
+       check "dtls record decode"
+         (d = r && used = 16)
+   | None -> check "dtls record decode" false);
+  check "dtls record truncated" (Dtls.decode_record "\x16\xfe" = None);
+  check "dtls record bad version"
+    (Dtls.decode_record "\x16\x03\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+     = None);
+  let h =
+    { Dtls.msg_type = 1; total_len = 10; msg_seq = 2; frag_offset = 4;
+      body = "xyz" }
+  in
+  check "dtls handshake roundtrip"
+    (Dtls.decode_handshake (Dtls.encode_handshake h) = Some h);
+  let re = Dtls.reassembler_create ~total_len:10 in
+  check "dtls reassembly partial"
+    (not (Dtls.reassembler_add re ~offset:4 "456"));
+  check "dtls reassembly oob rejected"
+    (not (Dtls.reassembler_add re ~offset:9 "ab"));
+  check "dtls reassembly overlap completes"
+    (Dtls.reassembler_add re ~offset:0 "0123456789");
+  check "dtls reassembly body"
+    (Dtls.reassembler_body re = Some "0123456789");
+  (* RFC 4231 HMAC-SHA256 case 1 *)
+  check_eq "dtls hmac rfc4231"
+    "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    (hex
+       (Dtls.hmac_sha256 ~key:(String.make 20 '\x0b') "Hi There"));
+  let ms =
+    Dtls.master_secret ~pre_master:(String.make 48 'p')
+      ~client_random:(String.make 32 'c')
+      ~server_random:(String.make 32 's')
+  in
+  check "dtls master secret len" (String.length ms = 48);
+  check "dtls master secret deterministic"
+    (ms
+     = Dtls.master_secret ~pre_master:(String.make 48 'p')
+         ~client_random:(String.make 32 'c')
+         ~server_random:(String.make 32 's'));
+  let kb =
+    Dtls.key_block ~master:ms ~client_random:(String.make 32 'c')
+      ~server_random:(String.make 32 's') ~key_len:16
+  in
+  check "dtls key block shapes"
+    (String.length kb.Dtls.client_write_key = 16
+     && String.length kb.Dtls.server_write_iv = 4
+     && kb.Dtls.client_write_key <> kb.Dtls.server_write_key);
+  let cookie =
+    Dtls.cookie_make ~secret:"sekret" ~client_addr:"1.2.3.4:5000"
+      ~params:"hello"
+  in
+  check "dtls cookie verify"
+    (Dtls.cookie_verify ~secret:"sekret" ~client_addr:"1.2.3.4:5000"
+       ~params:"hello" cookie);
+  check "dtls cookie rejects other addr"
+    (not
+       (Dtls.cookie_verify ~secret:"sekret" ~client_addr:"1.2.3.5:5000"
+          ~params:"hello" cookie));
+  check_eq "dtls aead nonce" "010203040001010203040506"
+    (hex (Dtls.aead_nonce ~salt:"\x01\x02\x03\x04" ~epoch:1
+            ~seq:0x010203040506L));
+  check_eq "dtls aead aad" "000101020304050616fefd0003"
+    (hex (Dtls.aead_additional_data r ~plaintext_len:3))
+
 let () =
+  test_dtls_core ();
   test_types ();
   test_boundary ();
   test_canonicalize_root ();
