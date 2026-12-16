@@ -14362,6 +14362,262 @@ L_BAD:
        (try Unix.kill pid Sys.sigkill with _ -> ());
        (try ignore (Unix.waitpid [] pid) with _ -> ()))
 
+let test_ssh_s3a () =
+  let module T = Ssh_transport in
+  let module C = Ssh_core in
+  let prims = T.real_prims in
+  let host_seed = String.make 32 '\011' in
+  let listener = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt listener Unix.SO_REUSEADDR true;
+  Unix.bind listener (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+  Unix.listen listener 4;
+  let port =
+    match Unix.getsockname listener with
+    | Unix.ADDR_INET (_, p) -> p
+    | _ -> 0
+  in
+  flush_all ();
+  (match Unix.fork () with
+   | 0 ->
+       ignore (Unix.alarm 30);
+       let fd, _ = Unix.accept listener in
+       let ok =
+         match T.handshake_server prims fd ~host_seed ~timeout:10.0 () with
+         | Error _ -> false
+         | Ok sess ->
+             let ok =
+               match
+                 T.server_auth sess
+                   ~password_handler:
+                     (Some
+                        (fun ~user ~password ->
+                          user = "bear" && password = "s3cret"))
+                   ~publickey_handler:None
+               with
+               | Error _ -> false
+               | Ok _ -> (
+                   match T.server_accept_channel sess with
+                   | Error _ -> false
+                   | Ok ch -> (
+                       match T.server_channel_request ch with
+                       | Ok ("subsystem", r, want_reply) -> (
+                           match C.get_string r with
+                           | Ok "sftp" ->
+                               if want_reply then
+                                 ignore (T.channel_reply ch ~success:true);
+                               let send_packet payload =
+                                 let b =
+                                   Buffer.create
+                                     (String.length payload + 4)
+                                 in
+                                 C.put_u32 b (String.length payload);
+                                 Buffer.add_string b payload;
+                                 ignore
+                                   (T.channel_write_data ch
+                                      (Buffer.contents b))
+                               in
+                               let rec loop () =
+                                 match T.channel_read_exactly ch 4 with
+                                 | Error _ -> true
+                                 | Ok len_str -> (
+                                     let r = C.reader len_str in
+                                     match C.get_u32 r with
+                                     | Error _ -> false
+                                     | Ok len -> (
+                                         match
+                                           T.channel_read_exactly ch len
+                                         with
+                                         | Error _ -> false
+                                         | Ok payload ->
+                                             let r = C.reader payload in
+                                             (match C.get_u8 r with
+                                              | Ok 1 ->
+                                                  send_packet
+                                                    (T.build 2 (fun b ->
+                                                         C.put_u32 b 3))
+                                              | Ok 16 -> (
+                                                  let id =
+                                                    match C.get_u32 r with
+                                                    | Ok i -> i
+                                                    | Error _ -> 0
+                                                  in
+                                                  match C.get_string r with
+                                                  | Ok "/data" ->
+                                                      send_packet
+                                                        (T.build 104
+                                                           (fun b ->
+                                                             C.put_u32 b id;
+                                                             C.put_u32 b
+                                                               (1 lor 2 lor 4);
+                                                             C.put_u32 b 0;
+                                                             C.put_u32 b
+                                                               12345;
+                                                             C.put_u32 b 1000;
+                                                             C.put_u32 b 1000;
+                                                             C.put_u32 b
+                                                               0o40755))
+                                                  | Ok "/file" ->
+                                                      send_packet
+                                                        (T.build 104
+                                                           (fun b ->
+                                                             C.put_u32 b id;
+                                                             C.put_u32 b
+                                                               (1 lor 4);
+                                                             C.put_u32 b 0;
+                                                             C.put_u32 b 9;
+                                                             C.put_u32 b
+                                                               0o100644))
+                                                  | _ ->
+                                                      send_packet
+                                                        (T.build 101
+                                                           (fun b ->
+                                                             C.put_u32 b id;
+                                                             C.put_u32 b 2;
+                                                             C.put_string b
+                                                               "";
+                                                             C.put_string b
+                                                               "")))
+                                              | _ -> ());
+                                             loop ()))
+                               in
+                               loop ()
+                           | _ -> false)
+                       | _ -> false))
+             in
+             Unix.sleep 1;
+             T.disconnect sess;
+             ok
+       in
+       Unix._exit (if ok then 0 else 2)
+   | pid ->
+       Unix.close listener;
+       let dir = Filename.temp_file "sshs3a" "" in
+       Sys.remove dir;
+       Unix.mkdir dir 0o755;
+       let src =
+         Printf.sprintf
+           {|@const HOST = utf8:"127.0.0.1"
+@const USER = utf8:"bear"
+@const PASS = utf8:"s3cret"
+@const PDIR = utf8:"/data"
+@const PFILE = utf8:"/file"
+@const PMISS = utf8:"/missing"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_client_connect(&host: ptr, host_len: u64, port: u32, &out: ptr) -> i32
+@extern sa_std_ssh_auth_password(session: ptr, &user: ptr, user_len: u64, &password: ptr, password_len: u64) -> i32
+@extern sa_std_ssh_sftp_stat(session: ptr, &path: ptr, path_len: u64, &out_size: ptr, &out_is_dir: ptr) -> i32
+@extern sa_std_ssh_session_close(session: ptr) -> i32
+@extern sa_print_bytes(msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 128
+    slot2 = alloc 128
+    r = call @sa_std_ssh_client_connect(&HOST, 9, %d, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sess = load slot+0 as i64
+    r = call @sa_std_ssh_auth_password(sess, &USER, 4, &PASS, 6)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_sftp_stat(sess, &PDIR, 5, &slot, &slot2)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 12345)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as i64
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_ssh_sftp_stat(sess, &PFILE, 5, &slot, &slot2)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 9)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_ssh_sftp_stat(sess, &PMISS, 8, &slot, &slot2)
+    c = call @chk(r, 3)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_session_close(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !sess
+    !slot
+    !slot2
+    done = eq cnt, 10
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    !cnt
+    call @sa_print_bytes(ERR_MSG, 4)
+    return 1
+|}
+           port
+       in
+       (try
+          let m = Compile.load_source ~filename:"<ssh-s3a-asm>" src in
+          ignore (Compile.verify m);
+          let spath = Filename.concat dir "s3a.s" in
+          let opath = Filename.concat dir "s3a.o" in
+          let bpath = Filename.concat dir "s3a.bin" in
+          let oc = open_out spath in
+          output_string oc (Emit_asm.emit_asm m);
+          close_out oc;
+          let build =
+            Sys.command
+              (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+                 opath)
+          in
+          if build <> 0 then
+            report "ssh s3a asm sftp stat" false "as/ld failed"
+          else begin
+            let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+            let buf = Buffer.create 64 in
+            (try while true do Buffer.add_channel buf ic2 128 done
+             with End_of_file -> ());
+            let status = Unix.close_process_in ic2 in
+            let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+            report "ssh s3a asm sftp stat"
+              (code = 0 && Buffer.contents buf = "ok\n")
+              (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+          end
+        with e ->
+          report "ssh s3a asm sftp stat" false (Printexc.to_string e));
+       (try Unix.kill pid Sys.sigkill with _ -> ());
+       (try ignore (Unix.waitpid [] pid) with _ -> ()))
+
 let test_ssh_client () =
   let module T = Ssh_transport in
   let module C = Ssh_core in
@@ -17134,6 +17390,7 @@ let () =
   test_ssh_s1 ();
   test_ssh_s2 ();
   test_ssh_s2b ();
+  test_ssh_s3a ();
   test_ssh_client ();
   test_ssh_server ();
   test_dtls_core ();
