@@ -184,9 +184,10 @@ let is_live_mask m =
 
 let bind st fctx inst id mask ?(okind = o_none) ?(oid = 0) ?(stack = false)
     ?(mut = false) ?(iparent = -1) ?(ephemeral = false) ?fallible_ty
-    ?(alloc_root = false) ?(moved_in = false) () =
+    ?(alloc_root = false) ?(moved_in = false) ?(replace_alloc = false) () =
   (if is_live_mask (mask_of st id) && not (has_flag st id f_ephemeral) &&
-      not fctx.loop_locals.(id)
+      not fctx.loop_locals.(id) &&
+      not (replace_alloc && has_flag st id f_alloc_root)
    then
      fail fctx inst Trap.Register_redefinition
        (Printf.sprintf "register '%s' is still live" fctx.reg_names.(id))
@@ -725,7 +726,7 @@ let process_inst st fctx idx =
       check_value_read st fctx inst expected;
       check_value_read st fctx inst new_value;
       ignore
-        (bind st fctx inst (rid fctx inst dst) Cap.mask_active ~ephemeral:true ());
+        (bind st fctx inst (rid fctx inst dst) Cap.mask_active ~ephemeral:true ~replace_alloc:true ());
       (match ok with
        | Some o ->
            ignore
@@ -785,7 +786,7 @@ let process_inst st fctx idx =
                                     | None -> None)
                                  else None)
                    ~alloc_root:(sflags land f_alloc_root <> 0)
-                   ~moved_in:true ());
+                   ~moved_in:true ~replace_alloc:true ());
               if sok = o_reg then
                 Hashtbl.replace st.locks soid
                   ((match Hashtbl.find_opt st.locks soid with
@@ -813,21 +814,21 @@ let process_inst st fctx idx =
                                     | None -> None)
                                  else None)
                    ~alloc_root:(sflags land f_alloc_root <> 0)
-                   ~moved_in:true ())
+                   ~moved_in:true ~replace_alloc:true ())
             end)
        | Const_ref _ ->
            ignore
-             (bind st fctx inst did (Cap.mask_active lor Cap.mask_immutable) ())
+             (bind st fctx inst did (Cap.mask_active lor Cap.mask_immutable) ~replace_alloc:true ())
        | v ->
            check_value_read st fctx inst v;
            ignore
-             (bind st fctx inst did Cap.mask_active ~ephemeral:true ()))
+             (bind st fctx inst did Cap.mask_active ~ephemeral:true ~replace_alloc:true ()))
   | Op { dst; a; b; c; _ } ->
       check_value_read st fctx inst a;
       Option.iter (check_value_read st fctx inst) b;
       Option.iter (check_value_read st fctx inst) c;
       ignore
-        (bind st fctx inst (rid fctx inst dst) Cap.mask_active ~ephemeral:true ())
+        (bind st fctx inst (rid fctx inst dst) Cap.mask_active ~ephemeral:true ~replace_alloc:true ())
   | Ptr_add { dst; base; off } ->
       let bid = rid fctx inst base in
       read_check st fctx inst bid;
@@ -842,7 +843,7 @@ let process_inst st fctx idx =
             else Cap.mask_active lor Cap.mask_interior_ptr)
            ~iparent:parent
            ~stack:(has_flag st bid f_stack)
-           ~ephemeral:(has_flag st bid f_ephemeral) ())
+           ~ephemeral:(has_flag st bid f_ephemeral || has_flag st bid f_stack) ())
   | Jmp _ | Br _ | Br_null _ | Label _ -> ()
   | Call { dst; func; args } ->
       do_call st fctx inst ~dst ~func ~args
