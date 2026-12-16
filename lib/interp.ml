@@ -65,6 +65,7 @@ type http_reader = {
 
 type http_server_obj = {
   mutable hs_fd : Unix.file_descr option;
+  mutable hs_max_body : int64;
 }
 
 type http_sreq = {
@@ -21608,7 +21609,7 @@ and call_builtin it name args =
       else begin
       let h = !(it.next_handle) in
       incr it.next_handle;
-      Hashtbl.replace it.http_servers h { hs_fd = None };
+      Hashtbl.replace it.http_servers h { hs_fd = None; hs_max_body = 2097152L };
       mem_store it (need 0) U64 (VInt (Int64.of_int h));
       VInt 0L
       end
@@ -22034,6 +22035,104 @@ and call_builtin it name args =
            (match srv.hs_fd with
             | Some fd -> (try Unix.close fd with _ -> ()); VInt 0L
             | None -> VInt 0L))
+  | "sa_http_server_set_max_body_bytes" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let maxb = to_int64 (need 1) in
+      (match Hashtbl.find_opt it.http_servers h with
+       | None -> VInt 2L
+       | Some srv ->
+           if maxb <= 0L || maxb > 1073741824L then VInt 2L
+           else begin srv.hs_max_body <- maxb; VInt 0L end)
+  | "sa_http_server_stop_serving" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_servers h with
+       | None -> VInt 2L
+       | Some srv ->
+           (match srv.hs_fd with
+            | Some fd ->
+                (try Unix.shutdown fd Unix.SHUTDOWN_ALL with _ -> ());
+                VInt 0L
+            | None -> VInt 0L))
+  | "sa_http_server_req_peer_addr_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      if to_int64 (need 3) = 0L || to_int64 (need 4) = 0L then VInt 5L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        mem_store it (need 4) U32 (VInt 0L);
+        if cap > 0 && to_int64 (need 1) = 0L then VInt 5L
+        else
+          (match Hashtbl.find_opt it.http_sreqs h with
+           | None -> VInt 5L
+           | Some r ->
+               (try
+                  match Unix.getpeername r.hsq_fd with
+                  | Unix.ADDR_INET (addr, port) ->
+                      let text = Unix.string_of_inet_addr addr in
+                      mem_store it (need 4) U32 (VInt (Int64.of_int port));
+                      mem_store it (need 3) U64
+                        (VInt (Int64.of_int (String.length text)));
+                      if cap < String.length text then VInt 4L
+                      else begin
+                        write_bytes it (need 1) text; VInt 0L
+                      end
+                  | Unix.ADDR_UNIX _ -> VInt 5L
+                with _ -> VInt 6L))
+      end
+  | "sa_http_server_resp_send_file_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let file_fd = to_int64 (need 1) in
+      let offset = to_int64 (need 2) in
+      let count = to_int64 (need 3) in
+      if to_int64 (need 5) = 0L then VInt 5L
+      else begin
+        mem_store it (need 5) U64 (VInt 0L);
+        if file_fd < 0L || file_fd > 2147483647L then VInt 5L
+        else
+          (match Hashtbl.find_opt it.http_sresps h with
+           | None -> VInt 5L
+           | Some r ->
+               if r.hsr_ended || r.hsr_sent then VInt 2L
+               else
+                 (try
+                    let fd : Unix.file_descr = Obj.magic (Int64.to_int file_fd) in
+                    ignore (Unix.lseek fd (Int64.to_int offset) Unix.SEEK_SET);
+                    let ct_line =
+                      (match r.hsr_ct with
+                       | Some ct -> "Content-Type: " ^ ct ^ "\r\n"
+                       | None -> "")
+                      ^ String.concat ""
+                          (List.map
+                             (fun (hn, hv) -> hn ^ ": " ^ hv ^ "\r\n")
+                             r.hsr_headers)
+                    in
+                    http_send_all r.hsr_fd
+                      (Printf.sprintf
+                         "HTTP/1.1 %d %s\r\n%sContent-Length: %Ld\r\nConnection: close\r\n\r\n"
+                         r.hsr_status (http_reason r.hsr_status) ct_line count);
+                    r.hsr_sent <- true;
+                    let remaining = ref count in
+                    let sent = ref 0L in
+                    let buf = Bytes.create 8192 in
+                    while !remaining > 0L do
+                      let want =
+                        min 8192 (Int64.to_int (min !remaining 8192L))
+                      in
+                      let n = Unix.read fd buf 0 want in
+                      if n = 0 then remaining := 0L
+                      else begin
+                        http_send_all r.hsr_fd (Bytes.sub_string buf 0 n);
+                        sent := Int64.add !sent (Int64.of_int n);
+                        remaining := Int64.sub !remaining (Int64.of_int n)
+                      end
+                    done;
+                    mem_store it (need 5) U64 (VInt !sent);
+                    r.hsr_ended <- true;
+                    (try Unix.shutdown r.hsr_fd Unix.SHUTDOWN_ALL with _ -> ());
+                    (try Unix.close r.hsr_fd with _ -> ());
+                    if !sent <> count then VInt 6L else VInt 0L
+                  with _ -> VInt 6L))
+      end
   | "sa_std_multipart_parse" ->
       let blen = Int64.to_int (to_int64 (need 1)) in
       let ctlen = Int64.to_int (to_int64 (need 3)) in
