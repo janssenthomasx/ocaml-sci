@@ -13747,6 +13747,101 @@ let test_dtls_server () =
       "openssl dtls client failed"
   end
 
+(* DTLS B2 ASM e2e: native binary server + openssl dtls1_2 client,
+   stateless cookie + flight + epoch-1 AEAD, verified chain + echo. *)
+let test_dtls_server_asm () =
+  let dir = Filename.temp_file "dtlsasm" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let cert = Filename.concat dir "cert.pem" in
+  let key = Filename.concat dir "key.pem" in
+  let gen =
+    Sys.command
+      (Printf.sprintf
+         "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+          -nodes -subj /CN=localhost -addext \
+          subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
+         key cert)
+  in
+  if gen <> 0 then report "dtls server asm" false "openssl cert gen failed"
+  else begin
+    let probe = Unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in
+    Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+    let port =
+      match Unix.getsockname probe with
+      | Unix.ADDR_INET (_, p) -> p
+      | _ -> 0
+    in
+    Unix.close probe;
+    let replace_all s pat rep =
+      let buf = Buffer.create (String.length s) in
+      let plen = String.length pat in
+      let rec go i =
+        if i < String.length s then begin
+          if i + plen <= String.length s && String.sub s i plen = pat
+          then begin Buffer.add_string buf rep; go (i + plen) end
+          else begin Buffer.add_char buf s.[i]; go (i + 1) end
+        end
+      in
+      go 0; Buffer.contents buf
+    in
+    let src =
+      dtls_server_src_template
+      |> (fun s -> replace_all s "CERTPATH_PLACEHOLDER" cert)
+      |> (fun s -> replace_all s "CERTPATHLEN_PLACEHOLDER"
+             (string_of_int (String.length cert)))
+      |> (fun s -> replace_all s "KEYPATH_PLACEHOLDER" key)
+      |> (fun s -> replace_all s "KEYPATHLEN_PLACEHOLDER"
+             (string_of_int (String.length key)))
+      |> (fun s -> replace_all s "PORT_PLACEHOLDER" (string_of_int port))
+    in
+    (try
+       let m = Compile.load_source ~filename:"<dtls-asm>" src in
+       ignore (Compile.verify m);
+       let spath = Filename.concat dir "dtls.s" in
+       let opath = Filename.concat dir "dtls.o" in
+       let bpath = Filename.concat dir "dtls.bin" in
+       let oc = open_out spath in
+       output_string oc (Emit_asm.emit_asm m);
+       close_out oc;
+       let build =
+         Sys.command
+           (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+       in
+       report "dtls server asm build" (build = 0) "as/ld failed";
+       if build = 0 then begin
+         let driver = Filename.concat dir "driver.py" in
+         let oc = open_out driver in
+         output_string oc
+           (Printf.sprintf
+              "import subprocess, sys, time\n\
+               srv = subprocess.Popen([%S], stdout=subprocess.PIPE,\n\
+               stderr=subprocess.PIPE)\n\
+               time.sleep(1.0)\n\
+               cmd = ['openssl', 's_client', '-dtls1_2', '-connect',\n\
+               '127.0.0.1:%d', '-CAfile', %S, '-verify_hostname',\n\
+               'localhost', '-verify_return_error', '-brief']\n\
+               p = subprocess.Popen(cmd, stdin=subprocess.PIPE,\n\
+               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n\
+               time.sleep(1.0)\n\
+               p.stdin.write(b'hello-dtls'); p.stdin.flush()\n\
+               time.sleep(2.0); p.stdin.close()\n\
+               out = p.stdout.read(); p.wait(timeout=10)\n\
+               sout, serr = srv.communicate(timeout=10)\n\
+               print(out.decode('utf-8', 'replace'))\n\
+               print('server', srv.returncode, sout, serr)\n\
+               ok = (b'hello-dtls' in out and b'Verification: OK' in out\n\
+               and srv.returncode == 0 and sout == b'ok\\n')\n\
+               sys.exit(0 if ok else 1)\n"
+              bpath port cert);
+         close_out oc;
+         let code = Sys.command ("python3 " ^ driver) in
+         report "dtls server asm openssl" (code = 0)
+           "openssl dtls1_2 asm e2e failed"
+       end
+     with e -> report "dtls server asm" false (Printexc.to_string e))
+  end
+
 let test_dtls_core () =
   let hex s =
     let b = Buffer.create (String.length s * 2) in
@@ -19221,6 +19316,7 @@ let () =
   test_ssh_s4c ();
   test_dtls_core ();
   test_dtls_server ();
+  test_dtls_server_asm ();
   test_types ();
   test_boundary ();
   test_canonicalize_root ();
