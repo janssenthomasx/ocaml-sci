@@ -17864,7 +17864,10 @@ let emit_builtins m buf =
          "sa_cookie_new";
          "sa_std_tls_client_config_new";
          "sa_regex_compile";
-         "sa_std_quic_supported" ]
+         "sa_std_quic_supported";
+         "sa_std_http2_supported"; "sa_std_dtls_supported";
+         "sa_std_tls_server_supported"; "sa_std_ws_client_status_json";
+         "sa_std_quic_capabilities_json" ]
   then begin
     e ".Lsa_net_alloc:";
     e "    mov r8, r11";

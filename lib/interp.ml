@@ -581,7 +581,6 @@ let mem_load it ptr ty =
        let compatible =
          match v with
          | VFloat _ -> ty = F32 || ty = F64
-         | VPtr _ | VFn _ -> ty = Ptr || ty = Blob_handle
          | _ -> true
        in
        if compatible then v else raw_result ()
