@@ -17748,7 +17748,32 @@ let test_keyring () =
          \    cnt = add cnt, c\n\
          \    !c\n\
          \    !v\n\
-         \    ok = eq cnt, 19\n\
+         \    v = call @sa_keyring_set(&COL, 7, &KEY, 2, &PW, 6)\n\
+         \    c = call @chk(v, 0)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    neg = sub 0, 1\n\
+         \    v = call @sa_keyring_get(&KEY, 2, &buf, neg, &slot)\n\
+         \    c = call @chk(v, 0)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = load slot+0 as i64\n\
+         \    c = call @chk(v, 6)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    !neg\n\
+         \    store slot+0, 0 as i64\n\
+         \    zp = load slot+0 as ptr\n\
+         \    v = call @sa_keyring_set(&zp, 3, &KEY, 2, &PW, 6)\n\
+         \    c = call @chk(v, 5)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    !zp\n\
+         \    ok = eq cnt, 23\n\
          \    !cnt\n\
          \    !buf\n\
          \    !slot\n\
@@ -18730,6 +18755,35 @@ L_E:
     cnt = add cnt, c
     !c
     !v
+    v = call @sa_ts_node_child(fn, 4294967296, 0, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    nz = ne v, 0
+    c = call @chk(nz, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    !nz
+    v = call @sa_ts_node_child(fn, 0, 4294967296, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    kw = load slot+0 as i64
+    v = call @sa_ts_node_is_named(kw, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    !kw
     v = call @sa_ts_node_child_by_field(fn, &NOFIELD, 3, &slot)
     c = call @chk(v, 0)
     cnt = add cnt, c
@@ -19263,7 +19317,7 @@ L_E:
     !fn4
     !nm4
     !slot3
-    ok = eq cnt, 143
+    ok = eq cnt, 148
     !cnt
     !buf
     !slot

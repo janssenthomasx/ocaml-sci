@@ -15306,9 +15306,10 @@ and call_builtin it name args =
       else begin
         mem_store it (need 3) U64 (VInt 0L);
         let (status, h) =
+          (* sci truncates index/named to u32 before use *)
           Ts.node_child (to_int64 (need 0))
-            (Int64.to_int (to_int64 (need 1)))
-            (Int64.to_int (to_int64 (need 2)))
+            (Int64.to_int (Int64.logand (to_int64 (need 1)) 0xffffffffL))
+            (Int64.to_int (Int64.logand (to_int64 (need 2)) 0xffffffffL))
         in
         if status = 0 && h <> 0L then
           mem_store it (need 3) U64 (VInt h);
@@ -17900,7 +17901,8 @@ and call_builtin it name args =
           else begin
             mem_store it (need 4) U64
               (VInt (Int64.of_int (String.length secret)));
-            if Int64.of_int (String.length secret) > to_int64 (need 3)
+            if Int64.unsigned_compare
+                 (Int64.of_int (String.length secret)) (to_int64 (need 3)) > 0
             then VInt 9L
             else if to_int64 (need 2) = 0L then VInt 1L
             else begin

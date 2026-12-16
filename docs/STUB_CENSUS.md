@@ -22,7 +22,7 @@ aes256-gcm@openssh.com seal+open packet 层; hostkey_fingerprint
 (base64 SHA256, 截断 9) 与 auth_password (service+password,
 错密 4) 及 session_close 真实现, e2e 对 interp server 12 项校验。
 ASM S2 keyfile 未加密+exec、S2b 加密钥 (bcrypt_pbkdf+aes256-ctr, 错密/无密回 4) 已真; S3a sftp channel+stat 已真 (subsystem/INIT/VERSION/STAT, miss 回 3); S3b sftp read/write 已真 (OPEN/READ 32768 循环/EOF, WRITE|CREAT|TRUNC 32768 分块, CLOSE 收尾, miss 回 6, ASM 读上限 4MiB); S4a server listen/accept 已真 (hostkey 未加密 ed25519 加载/TCP listen/accept 内完成 banner+KEXINIT+curve25519 ECDH+hostkey 签 H+NEWKEYS, GCM 方向槽互换, bind/session close 真, flags 保持 1); S4b server auth pending 已真 (service request/password deny-accept/publickey query PK_OK+signed ed25519 验签/double-pending 与 authed 错误码, OpenSSH pubkey 互通, flags 保持 1); S4c server channel 已真 (channel_accept session 确认/非 session 拒绝、channel_exec exec/shell 与 pty/env 泵、channel write/read/send_exit/close 窗口纪律、session_close disconnect, OpenSSH 与 interp 客户端 exec 互通), ASM flags 翻 3 与 interp 一致。
-interp probe 剩余约 29 (quic18/http3 11)。
+interp probe 剩余 29 (quic18/http3 11, 确数)。
 keyring interp 已真实现 (C stub dlopen libsecret-1.so.0, 假库夹具
 19 项校验, 本机无 libsecret 时 available=0/unsupported=8 与 sci
 一致); ASM 保持 probe, 登记 partial (见下)。
@@ -140,10 +140,12 @@ available=0/构造器 8/句柄类 2 与 sci 一致); ASM 保持 probe,
 interp 原生 session; ASM B1 ctx + B2 cookie/flight/accept/read/
 write/close 原生 (stateless HMAC cookie + HelloVerifyRequest,
 ServerHello/Cert/SKE/SHD flight, epoch-1 AEAD Finished 验/发,
-openssl s_client -dtls1_2 验证链+echo 双路 e2e)。ASM partial:
-优先 AES-128/SHA256 套件 (AES-256 套件为 SHA384 PRF, 仅在无
-128 套件时尝试); RSA/EC P-256 证书签名 (EC P-384/Ed25519/
-RSA-PSS accept -5); handshake 分片不重组; 明文缓冲 16384 上限。
+openssl s_client -dtls1_2 验证链+echo 双路 e2e)。双路 partial:
+AES-256 套件未实现 SHA384 PRF (双路 PRF 硬编码 SHA256, 选中
+256 后与真客户端 Finished 对不上, 实际仅 AES-128 可互通)。
+ASM partial: RSA/EC P-256 证书签名 (EC P-384/Ed25519/RSA-PSS
+accept -5; interp 支持 EC P-384); handshake 分片不重组 (interp
+有重组); 明文缓冲 16384 上限。
 
 - sa_std_dtls_buffer_data (sa_std/net/dtls.sai)
 - sa_std_dtls_buffer_free (sa_std/net/dtls.sai)
@@ -230,12 +232,17 @@ S3c peer_cert_chain_json ASM 已真: session 存呈现链, 渲染 subject/issuer
 - sa_keyring_remove (sa_std/crypto/crypto.sai)
 - sa_keyring_set (sa_std/crypto/crypto.sai)
 
-## 合计 (2026-12-17 刷新, HEAD baf3fac)
+## 合计 (2026-12-17 刷新, HEAD 528e16e)
 
 家族总面 139: 双路全真 72 (ssh26+tls_server18+tls_shaped15+dtls11+bcrypt2);
 interp 真/ASM probe 38 (tree_sitter34+keyring4);
 双路 probe 29 (quic18+http3 11, 未批准装包保持诚实 probe)。
 interp probe 剩余 29; ASM probe 剩余 67。
+计数口径: probe 按家族计 (supported=0 且无有效会话句柄可创建;
+家族内 JSON/buffer/available 子面功能性不单独扣减)。复核 grep:
+census 清单 grep -c '^- sa' =139; ASM 标签 grep -oE '"sa_ts_[a-z0-9_]+:"'
+lib/emit_asm.ml | sort -u (dtls 回退桩同名标签须 sort -u, 否则多计 4);
+interp dispatch 同理 sort -u, keyring 须排除 C 桩 *_c 后缀名。
 tls_client ASM 证书验证已真 (非 insecure 必验链+主机名+CA 锚点);
 http2 server 仅 perform_server_handshake 与 sci 对等, 非 stub。
 http retry: interp 已按 sci httpRequestExec 落地 (429/5xx/传输错误
