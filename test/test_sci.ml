@@ -11351,7 +11351,7 @@ srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(('127.0.0.1', 0))
 srv.listen(5)
 print(srv.getsockname()[1], flush=True)
-for _ in range(3):
+for _ in range(6):
     conn, _ = srv.accept()
     try:
         ss = ctx.wrap_socket(conn, server_side=True)
@@ -11518,6 +11518,32 @@ let test_tls_client () =
     in
     (try expect_run "tls client interp" src 0 "echo:hello-tlsok\n"
      with e -> report "tls client interp" false (Printexc.to_string e));
+    (try
+       let m = Compile.load_source ~filename:"<tls-asm>" src in
+       ignore (Compile.verify m);
+       let spath = Filename.concat dir "tls.s" in
+       let opath = Filename.concat dir "tls.o" in
+       let bpath = Filename.concat dir "tls.bin" in
+       let oc = open_out spath in
+       output_string oc (Emit_asm.emit_asm m);
+       close_out oc;
+       let build =
+         Sys.command
+           (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+       in
+       if build <> 0 then report "tls client asm" false "as/ld failed"
+       else begin
+         let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+         let buf = Buffer.create 64 in
+         (try while true do Buffer.add_channel buf ic2 128 done
+          with End_of_file -> ());
+         let status = Unix.close_process_in ic2 in
+         let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+         report "tls client asm"
+           (code = 0 && Buffer.contents buf = "echo:hello-tlsok\n")
+           (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+       end
+     with e -> report "tls client asm" false (Printexc.to_string e));
     (try Unix.kill pid Sys.sigkill with _ -> ());
     (try ignore (Unix.waitpid [] pid) with _ -> ());
     (try close_in ic with _ -> ())
