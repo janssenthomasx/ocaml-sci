@@ -297,6 +297,29 @@ type tls_cfg = {
   mutable tc_verify_ss : bool;
 }
 
+
+exception Pg_proto
+exception Pg_server
+
+type pg_conn = {
+  pg_fd : Unix.file_descr;
+  mutable pg_dead : bool;
+  mutable pg_txn : char;
+  mutable pg_version : string;
+  mutable pg_fields : (string * int) list;
+  mutable pg_rows : string option list list;
+  mutable pg_tag : string;
+  mutable pg_has_result : bool;
+  mutable pg_err : (string * string * string * string) option;
+  mutable pg_stmt_counter : int;
+}
+
+type pg_stmt = {
+  pg_stmt_conn : int;
+  pg_stmt_name : string;
+  pg_stmt_binds : string option array;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -308,6 +331,8 @@ type interp = {
   json_buffers : (int, string ref) Hashtbl.t;
   json_writers : (int, jwriter) Hashtbl.t;
   tls_cfgs : (int, tls_cfg) Hashtbl.t;
+  pg_conns : (int, pg_conn) Hashtbl.t;
+  pg_stmts : (int, pg_stmt) Hashtbl.t;
   probe_buffers : (int, string * string) Hashtbl.t;
   regexes : (int, rx_prog) Hashtbl.t;
   regex_matches : (int, rx_match_data) Hashtbl.t;
@@ -413,6 +438,8 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       json_buffers = Hashtbl.create 8;
       json_writers = Hashtbl.create 8;
       tls_cfgs = Hashtbl.create 8;
+      pg_conns = Hashtbl.create 4;
+      pg_stmts = Hashtbl.create 4;
       probe_buffers = Hashtbl.create 8;
       regexes = Hashtbl.create 8;
       regex_matches = Hashtbl.create 8;
@@ -11242,6 +11269,388 @@ and call_builtin it name args =
     | Some v when v <> "" -> fmt_new it v
     | _ -> fmt_new it default
   in
+  (* ---- sa_pg: PostgreSQL wire v3 client (interp) ---- *)
+  let pg_u16 s i = (Char.code s.[i] lsl 8) lor Char.code s.[i + 1] in
+  let pg_u32 s i =
+    Int32.logor
+      (Int32.shift_left (Int32.of_int (Char.code s.[i])) 24)
+      (Int32.logor
+         (Int32.shift_left (Int32.of_int (Char.code s.[i + 1])) 16)
+         (Int32.logor
+            (Int32.shift_left (Int32.of_int (Char.code s.[i + 2])) 8)
+            (Int32.of_int (Char.code s.[i + 3]))))
+  in
+  let pg_put_u16 buf v =
+    Buffer.add_char buf (Char.chr ((v lsr 8) land 0xFF));
+    Buffer.add_char buf (Char.chr (v land 0xFF))
+  in
+  let pg_put_u32 buf v =
+    Buffer.add_char buf (Char.chr ((v lsr 24) land 0xFF));
+    Buffer.add_char buf (Char.chr ((v lsr 16) land 0xFF));
+    Buffer.add_char buf (Char.chr ((v lsr 8) land 0xFF));
+    Buffer.add_char buf (Char.chr (v land 0xFF))
+  in
+  let pg_send fd kind body =
+    let buf = Buffer.create (String.length body + 5) in
+    (match kind with Some c -> Buffer.add_char buf c | None -> ());
+    pg_put_u32 buf (String.length body + 4);
+    Buffer.add_string buf body;
+    let s = Buffer.contents buf in
+    let b = Bytes.of_string s in
+    let rec loop off =
+      if off < Bytes.length b then begin
+        let n = Unix.write fd b off (Bytes.length b - off) in
+        if n = 0 then raise End_of_file;
+        loop (off + n)
+      end
+    in
+    loop 0
+  in
+  let pg_read_exact fd n =
+    let b = Bytes.create n in
+    let rec loop off =
+      if off < n then begin
+        let r = Unix.read fd b off (n - off) in
+        if r = 0 then raise End_of_file;
+        loop (off + r)
+      end
+    in
+    loop 0;
+    Bytes.to_string b
+  in
+  (* Returns (kind, body); raises Pg_proto on a corrupt length. *)
+  let pg_read_msg (c : pg_conn) =
+    let head = pg_read_exact c.pg_fd 5 in
+    let len = Int32.to_int (pg_u32 head 1) in
+    if len < 4 || len > (1 lsl 30) then begin
+      c.pg_dead <- true;
+      raise Pg_proto
+    end;
+    (head.[0], pg_read_exact c.pg_fd (len - 4))
+  in
+  let pg_cstr_at s i =
+    match String.index_from_opt s i '\000' with
+    | Some j -> (String.sub s i (j - i), j + 1)
+    | None -> raise Pg_proto
+  in
+  let pg_parse_error body =
+    let sev = ref "" and code = ref "" and msg = ref "" and det = ref "" in
+    let i = ref 0 in
+    (try
+       while !i < String.length body && body.[!i] <> '\000' do
+         let kind = body.[!i] in
+         let (v, ni) = pg_cstr_at body (!i + 1) in
+         i := ni;
+         match kind with
+         | 'S' -> if !sev = "" then sev := v
+         | 'V' -> sev := v
+         | 'C' -> code := v
+         | 'M' -> msg := v
+         | 'D' -> det := v
+         | _ -> ()
+       done
+     with Pg_proto -> ());
+    (!sev, !code, !msg, !det)
+  in
+  let pg_set_error c body = c.pg_err <- Some (pg_parse_error body) in
+  let pg_param_status c body =
+    try
+      let (name, i) = pg_cstr_at body 0 in
+      let (value, _) = pg_cstr_at body i in
+      if name = "server_version" then c.pg_version <- value
+    with Pg_proto -> ()
+  in
+  (* Drain until ReadyForQuery. collect fills the result set.
+     Returns 0, or 12 when an ErrorResponse was seen.
+     Raises Pg_proto / Unix errors on surprises (caller poisons). *)
+  let pg_drain (c : pg_conn) collect =
+    let saw_error = ref false in
+    let rec loop () =
+      let (kind, body) = pg_read_msg c in
+      match kind with
+      | 'Z' ->
+          if String.length body = 1 then c.pg_txn <- body.[0];
+          if !saw_error then 12 else 0
+      | 'T' ->
+          if collect then begin
+            if String.length body < 2 then raise Pg_proto;
+            let count = pg_u16 body 0 in
+            let i = ref 2 in
+            let fields = ref [] in
+            for _ = 1 to count do
+              let (name, ni) = pg_cstr_at body !i in
+              i := ni;
+              if !i + 18 > String.length body then raise Pg_proto;
+              let oid = Int32.to_int (pg_u32 body (!i + 6)) in
+              i := !i + 18;
+              fields := (name, oid) :: !fields
+            done;
+            c.pg_fields <- List.rev !fields;
+            c.pg_rows <- [];
+            c.pg_tag <- "";
+            c.pg_has_result <- true
+          end;
+          loop ()
+      | 'D' ->
+          if collect then begin
+            if String.length body < 2 then raise Pg_proto;
+            let count = pg_u16 body 0 in
+            let i = ref 2 in
+            let row = ref [] in
+            for _ = 1 to count do
+              if !i + 4 > String.length body then raise Pg_proto;
+              let len = Int32.to_int (pg_u32 body !i) in
+              i := !i + 4;
+              if len = -1 then row := None :: !row
+              else if len < 0 || !i + len > String.length body then
+                raise Pg_proto
+              else begin
+                row := Some (String.sub body !i len) :: !row;
+                i := !i + len
+              end
+            done;
+            c.pg_rows <- c.pg_rows @ [ List.rev !row ]
+          end;
+          loop ()
+      | 'C' ->
+          if collect then begin
+            let tag =
+              if String.length body > 0
+                 && body.[String.length body - 1] = '\000'
+              then String.sub body 0 (String.length body - 1)
+              else body
+            in
+            c.pg_tag <- tag;
+            c.pg_has_result <- true
+          end;
+          loop ()
+      | 'E' ->
+          pg_set_error c body;
+          saw_error := true;
+          loop ()
+      | 'I' ->
+          if collect then begin
+            c.pg_fields <- [];
+            c.pg_rows <- [];
+            c.pg_tag <- "";
+            c.pg_has_result <- true
+          end;
+          loop ()
+      | 'n' | 't' | '1' | '2' | 's' | 'N' | 'A' | 'K' -> loop ()
+      | 'S' ->
+          pg_param_status c body;
+          loop ()
+      | _ ->
+          c.pg_dead <- true;
+          raise Pg_proto
+    in
+    loop ()
+  in
+  let pg_copy_out text outv capv lenv =
+    if to_int64 lenv <> 0L then
+      mem_store it lenv U64 (VInt (Int64.of_int (String.length text)));
+    if String.length text > Int64.to_int (to_int64 capv) then VInt 9L
+    else if String.length text = 0 then VInt 0L
+    else if to_int64 outv = 0L then VInt 1L
+    else begin
+      mem_copy_in it outv text;
+      VInt 0L
+    end
+  in
+  let pg_conn_of idx =
+    Hashtbl.find_opt it.pg_conns (Int64.to_int (to_int64 (need idx)))
+  in
+  let pg_slice ptrv lenv =
+    let len = Int64.to_int (to_int64 lenv) in
+    if len < 0 || (len > 0 && to_int64 ptrv = 0L) then None
+    else Some (bytes_of_ptr it ptrv len)
+  in
+  let pg_has_nul s = String.contains s '\000' in
+  let pg_result_conn idx =
+    match pg_conn_of idx with
+    | Some c when c.pg_has_result -> Some c
+    | _ -> None
+  in
+  let pg_cell c row col =
+    if row < 0 || col < 0 then None
+    else
+      match List.nth_opt c.pg_rows row with
+      | Some r -> List.nth_opt r col
+      | None -> None
+  in
+  let pg_xor a b =
+    String.init (String.length a) (fun i ->
+        Char.chr (Char.code a.[i] lxor Char.code b.[i]))
+  in
+  let pg_sasl_escape s =
+    let buf = Buffer.create (String.length s) in
+    String.iter
+      (fun ch ->
+         match ch with
+         | '=' -> Buffer.add_string buf "=3D"
+         | ',' -> Buffer.add_string buf "=2C"
+         | _ -> Buffer.add_char buf ch)
+      s;
+    Buffer.contents buf
+  in
+  (* Authenticate after startup. Returns 0 ok, 8 unsupported,
+     12 server error; raises Pg_proto / Unix on protocol/io failure. *)
+  let pg_authenticate (c : pg_conn) user password =
+    let method_ = ref `None in
+    let scram_bare = ref "" in
+    let scram_nonce = ref "" in
+    let expected_sig = ref None in
+    let verified = ref false in
+    let rec loop n =
+      if n > 32 then raise Pg_proto;
+      let (kind, body) = pg_read_msg c in
+      match kind with
+      | 'R' ->
+          if String.length body < 4 then raise Pg_proto;
+          let code = Int32.to_int (pg_u32 body 0) in
+          (match code with
+           | 0 ->
+               if !expected_sig <> None && not !verified then
+                 raise Pg_proto;
+               0
+           | 3 ->
+               if !method_ <> `None then raise Pg_proto;
+               method_ := `Clear;
+               pg_send c.pg_fd (Some 'p') (password ^ "\000");
+               loop (n + 1)
+           | 5 ->
+               if !method_ <> `None then raise Pg_proto;
+               if String.length body < 8 then raise Pg_proto;
+               method_ := `Md5;
+               let salt = String.sub body 4 4 in
+               let inner = hex_lower_of (md5_digest (password ^ user)) in
+               let resp =
+                 "md5" ^ hex_lower_of (md5_digest (inner ^ salt)) ^ "\000"
+               in
+               pg_send c.pg_fd (Some 'p') resp;
+               loop (n + 1)
+           | 10 ->
+               if !method_ <> `None then raise Pg_proto;
+               let mechs = String.sub body 4 (String.length body - 4) in
+               let offered =
+                 List.mem "SCRAM-SHA-256"
+                   (String.split_on_char '\000' mechs)
+               in
+               if not offered then 8
+               else begin
+                 method_ := `Sasl;
+                 let raw = Bytes.create 18 in
+                 (try
+                    let ic = open_in_bin "/dev/urandom" in
+                    really_input ic raw 0 18;
+                    close_in ic
+                  with _ ->
+                    for i = 0 to 17 do
+                      Bytes.set raw i
+                        (Char.chr (Random.int 256))
+                    done);
+                 let nonce = base64_encode (Bytes.to_string raw) in
+                 scram_nonce := nonce;
+                 let bare =
+                   "n=" ^ pg_sasl_escape user ^ ",r=" ^ nonce
+                 in
+                 scram_bare := bare;
+                 let first = "n,," ^ bare in
+                 let buf = Buffer.create 64 in
+                 Buffer.add_string buf "SCRAM-SHA-256\000";
+                 pg_put_u32 buf (String.length first);
+                 Buffer.add_string buf first;
+                 pg_send c.pg_fd (Some 'p') (Buffer.contents buf);
+                 loop (n + 1)
+               end
+           | 11 ->
+               if !method_ <> `Sasl then raise Pg_proto;
+               let server_first =
+                 String.sub body 4 (String.length body - 4)
+               in
+               let server_nonce = ref "" and salt_b64 = ref "" in
+               let iterations = ref 0 in
+               List.iter
+                 (fun part ->
+                    if String.length part < 2 || part.[1] <> '=' then
+                      raise Pg_proto;
+                    let v =
+                      String.sub part 2 (String.length part - 2)
+                    in
+                    match part.[0] with
+                    | 'r' -> server_nonce := v
+                    | 's' -> salt_b64 := v
+                    | 'i' ->
+                        iterations :=
+                          (try int_of_string v with _ -> raise Pg_proto)
+                    | 'e' -> raise Pg_server
+                    | _ -> raise Pg_proto)
+                 (String.split_on_char ',' server_first);
+               if !server_nonce = "" || !salt_b64 = ""
+                  || !iterations = 0 || !iterations > 1_000_000
+                  || String.length !server_nonce
+                     < String.length !scram_nonce
+                  || String.sub !server_nonce 0
+                       (String.length !scram_nonce)
+                     <> !scram_nonce
+               then raise Pg_proto;
+               let salt =
+                 try base64_decode_exn !salt_b64
+                 with _ -> raise Pg_proto
+               in
+               if String.length salt > 64 then raise Pg_proto;
+               let salted =
+                 pbkdf2_hmac_sha256 password salt !iterations 32
+               in
+               let client_key = hmac_sha256 salted "Client Key" in
+               let stored_key = sha256_digest client_key in
+               let without_proof = "c=biws,r=" ^ !server_nonce in
+               let auth_msg =
+                 !scram_bare ^ "," ^ server_first ^ "," ^ without_proof
+               in
+               let client_sig = hmac_sha256 stored_key auth_msg in
+               let proof = pg_xor client_key client_sig in
+               let server_key = hmac_sha256 salted "Server Key" in
+               expected_sig := Some (hmac_sha256 server_key auth_msg);
+               pg_send c.pg_fd (Some 'p')
+                 (without_proof ^ ",p=" ^ base64_encode proof);
+               loop (n + 1)
+           | 12 ->
+               if !method_ <> `Sasl then raise Pg_proto;
+               let server_final =
+                 String.sub body 4 (String.length body - 4)
+               in
+               if String.length server_final < 2
+                  || server_final.[1] <> '='
+                  || String.contains server_final ','
+               then raise Pg_proto;
+               (match server_final.[0] with
+                | 'v' ->
+                    let got =
+                      try
+                        base64_decode_exn
+                          (String.sub server_final 2
+                             (String.length server_final - 2))
+                      with _ -> raise Pg_proto
+                    in
+                    (match !expected_sig with
+                     | Some exp when got = exp -> verified := true
+                     | _ -> raise Pg_proto)
+                | 'e' -> raise Pg_server
+                | _ -> raise Pg_proto);
+               loop (n + 1)
+           | _ -> 8)
+      | 'E' ->
+          pg_set_error c body;
+          12
+      | 'S' ->
+          pg_param_status c body;
+          loop (n + 1)
+      | 'N' -> loop (n + 1)
+      | _ -> raise Pg_proto
+    in
+    loop 0
+  in
   let result =
     match name with
     | "sa_print_bytes" | "sys_print" ->
@@ -11767,6 +12176,523 @@ and call_builtin it name args =
       end
   | "sa_ts_parser_free" | "sa_ts_tree_free" | "sa_ts_tree_root" | "sa_ts_tree_sexp" | "sa_ts_node_free" | "sa_ts_node_type" | "sa_ts_node_text" | "sa_ts_node_byte_range" | "sa_ts_node_child_count" | "sa_ts_node_named_child_count" | "sa_ts_node_child" | "sa_ts_node_child_by_field" | "sa_ts_node_parent" | "sa_ts_node_is_named" | "sa_ts_node_is_missing" | "sa_ts_node_has_error" | "sa_ts_node_start_point" | "sa_ts_node_end_point" | "sa_ts_query_free" | "sa_ts_query_pattern_count" | "sa_ts_query_capture_count" | "sa_ts_query_capture_name" | "sa_ts_query_cursor_free" | "sa_ts_query_exec" | "sa_ts_query_next_match" | "sa_ts_query_match_capture" | "sa_ts_tree_edit" ->
       VInt 2L
+  | "sa_pg_connect" ->
+      if to_int64 (need 11) = 0L then VInt 1L
+      else begin
+        mem_store it (need 11) U64 (VInt 0L);
+        let port = Int64.to_int (to_int64 (need 2)) in
+        let ssl_mode = Int64.to_int (to_int64 (need 10)) in
+        if ssl_mode <> 0 then VInt 8L
+        else
+          match
+            ( pg_slice (need 0) (need 1), pg_slice (need 3) (need 4),
+              pg_slice (need 5) (need 6), pg_slice (need 7) (need 8) )
+          with
+          | Some host, Some user, Some password, Some database ->
+              if host = "" || user = "" || database = ""
+                 || pg_has_nul host || pg_has_nul user
+                 || pg_has_nul password || pg_has_nul database
+                 || port < 0 || port > 65535
+              then VInt 1L
+              else begin
+                let eff_port = if port = 0 then 5432 else port in
+                let timeout_ms =
+                  let t = Int64.to_int (to_int64 (need 9)) in
+                  if t = 0 then 10000 else t
+                in
+                try
+                  let addr =
+                    try Unix.inet_addr_of_string host
+                    with _ ->
+                      (Unix.gethostbyname host).Unix.h_addr_list.(0)
+                  in
+                  let fd =
+                    Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0
+                  in
+                  (try
+                     Unix.connect fd
+                       (Unix.ADDR_INET (addr, eff_port));
+                     Unix.setsockopt_float fd Unix.SO_RCVTIMEO
+                       (float_of_int timeout_ms /. 1000.0);
+                     Unix.setsockopt_float fd Unix.SO_SNDTIMEO
+                       (float_of_int timeout_ms /. 1000.0);
+                     let c =
+                       { pg_fd = fd; pg_dead = false; pg_txn = 'I';
+                         pg_version = ""; pg_fields = []; pg_rows = [];
+                         pg_tag = ""; pg_has_result = false;
+                         pg_err = None; pg_stmt_counter = 0 }
+                     in
+                     let buf = Buffer.create 128 in
+                     pg_put_u32 buf 196608;
+                     let kv k v =
+                       Buffer.add_string buf k;
+                       Buffer.add_char buf '\000';
+                       Buffer.add_string buf v;
+                       Buffer.add_char buf '\000'
+                     in
+                     kv "user" user;
+                     kv "database" database;
+                     kv "client_encoding" "UTF8";
+                     kv "application_name" "sa_std_pg";
+                     Buffer.add_char buf '\000';
+                     pg_send fd None (Buffer.contents buf);
+                     let auth_rc =
+                       try pg_authenticate c user password
+                       with Pg_server -> 12
+                     in
+                     if auth_rc <> 0 then begin
+                       (try Unix.close fd with _ -> ());
+                       VInt (Int64.of_int auth_rc)
+                     end
+                     else begin
+                       (* startup tail until ReadyForQuery *)
+                       let rec tail () =
+                         let (kind, body) = pg_read_msg c in
+                         match kind with
+                         | 'Z' ->
+                             if String.length body = 1 then
+                               c.pg_txn <- body.[0];
+                             0
+                         | 'S' -> pg_param_status c body; tail ()
+                         | 'E' -> pg_set_error c body; 12
+                         | 'N' | 'K' -> tail ()
+                         | _ -> raise Pg_proto
+                       in
+                       let rc = tail () in
+                       if rc <> 0 then begin
+                         (try Unix.close fd with _ -> ());
+                         VInt (Int64.of_int rc)
+                       end
+                       else begin
+                         let h = !(it.next_handle) in
+                         incr it.next_handle;
+                         Hashtbl.replace it.pg_conns h c;
+                         mem_store it (need 11) U64
+                           (VInt (Int64.of_int h));
+                         VInt 0L
+                       end
+                     end
+                   with e ->
+                     (try Unix.close fd with _ -> ());
+                     raise e)
+                with
+                | Pg_proto -> VInt 7L
+                | Unix.Unix_error _ | End_of_file -> VInt 7L
+                | Not_found -> VInt 7L
+              end
+          | _ -> VInt 1L
+      end
+  | "sa_pg_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.pg_conns h with
+       | None -> VInt 2L
+       | Some c ->
+           Hashtbl.remove it.pg_conns h;
+           let doomed =
+             Hashtbl.fold
+               (fun sid st acc ->
+                  if st.pg_stmt_conn = h then sid :: acc else acc)
+               it.pg_stmts []
+           in
+           List.iter (Hashtbl.remove it.pg_stmts) doomed;
+           if not c.pg_dead then
+             (try pg_send c.pg_fd (Some 'X') "" with _ -> ());
+           (try Unix.close c.pg_fd with _ -> ());
+           VInt 0L)
+  | "sa_pg_server_version" ->
+      (match pg_conn_of 0 with
+       | None -> VInt 2L
+       | Some c -> pg_copy_out c.pg_version (need 1) (need 2) (need 3))
+  | "sa_pg_txn_status" ->
+      (match pg_conn_of 0 with
+       | None -> VInt 2L
+       | Some c ->
+           if to_int64 (need 1) = 0L then VInt 1L
+           else begin
+             let v =
+               match c.pg_txn with
+               | 'I' -> 0L | 'T' -> 1L | 'E' -> 2L | _ -> 3L
+             in
+             mem_store it (need 1) U32 (VInt v);
+             VInt 0L
+           end)
+  | "sa_pg_last_sqlstate" ->
+      (match pg_conn_of 0 with
+       | None -> VInt 2L
+       | Some c ->
+           (match c.pg_err with
+            | None -> VInt 3L
+            | Some (_, code, _, _) ->
+                if to_int64 (need 1) = 0L then VInt 1L
+                else begin
+                  let s =
+                    if String.length code = 5 then code else "00000"
+                  in
+                  mem_copy_in it (need 1) s;
+                  VInt 0L
+                end))
+  | "sa_pg_last_error" | "sa_pg_last_error_detail" ->
+      (match pg_conn_of 0 with
+       | None -> VInt 2L
+       | Some c ->
+           (match c.pg_err with
+            | None -> VInt 3L
+            | Some (_, _, msg, det) ->
+                pg_copy_out
+                  (if name = "sa_pg_last_error" then msg else det)
+                  (need 1) (need 2) (need 3)))
+  | "sa_pg_exec" ->
+      (match pg_conn_of 0 with
+       | None -> VInt 2L
+       | Some c ->
+           if c.pg_dead then VInt 7L
+           else
+             (match pg_slice (need 1) (need 2) with
+              | None -> VInt 1L
+              | Some sql ->
+                  if sql = "" || pg_has_nul sql then VInt 1L
+                  else begin
+                    c.pg_err <- None;
+                    c.pg_fields <- [];
+                    c.pg_rows <- [];
+                    c.pg_tag <- "";
+                    c.pg_has_result <- false;
+                    try
+                      pg_send c.pg_fd (Some 'Q') (sql ^ "\000");
+                      VInt (Int64.of_int (pg_drain c true))
+                    with
+                    | Pg_proto ->
+                        c.pg_dead <- true;
+                        VInt 7L
+                    | Unix.Unix_error _ | End_of_file ->
+                        c.pg_dead <- true;
+                        VInt 6L
+                  end))
+  | "sa_pg_prepare" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        match pg_conn_of 0 with
+        | None -> VInt 2L
+        | Some c ->
+            if c.pg_dead then VInt 7L
+            else
+              (match pg_slice (need 1) (need 2) with
+               | None -> VInt 1L
+               | Some sql ->
+                   if sql = "" || pg_has_nul sql then VInt 1L
+                   else begin
+                     let h = Int64.to_int (to_int64 (need 0)) in
+                     c.pg_err <- None;
+                     c.pg_stmt_counter <- c.pg_stmt_counter + 1;
+                     let sname =
+                       Printf.sprintf "sa_pg_%d" c.pg_stmt_counter
+                     in
+                     try
+                       pg_send c.pg_fd (Some 'P')
+                         (sname ^ "\000" ^ sql ^ "\000\000\000");
+                       pg_send c.pg_fd (Some 'D')
+                         ("S" ^ sname ^ "\000");
+                       pg_send c.pg_fd (Some 'S') "";
+                       let params = ref 0 in
+                       let saw_error = ref false in
+                       let rec loop () =
+                         let (kind, body) = pg_read_msg c in
+                         match kind with
+                         | 'Z' ->
+                             if String.length body = 1 then
+                               c.pg_txn <- body.[0]
+                         | 't' ->
+                             if String.length body < 2 then
+                               raise Pg_proto;
+                             params := pg_u16 body 0;
+                             loop ()
+                         | 'E' ->
+                             pg_set_error c body;
+                             saw_error := true;
+                             loop ()
+                         | 'T' | 'n' | '1' | 'S' | 'N' | 'A' | 'K' ->
+                             if kind = 'S' then
+                               pg_param_status c body;
+                             loop ()
+                         | _ ->
+                             c.pg_dead <- true;
+                             raise Pg_proto
+                       in
+                       loop ();
+                       if !saw_error then VInt 12L
+                       else begin
+                         let sid = !(it.next_handle) in
+                         incr it.next_handle;
+                         Hashtbl.replace it.pg_stmts sid
+                           { pg_stmt_conn = h; pg_stmt_name = sname;
+                             pg_stmt_binds =
+                               Array.make !params None };
+                         mem_store it (need 3) U64
+                           (VInt (Int64.of_int sid));
+                         VInt 0L
+                       end
+                     with
+                     | Pg_proto ->
+                         c.pg_dead <- true;
+                         VInt 7L
+                     | Unix.Unix_error _ | End_of_file ->
+                         c.pg_dead <- true;
+                         VInt 7L
+                   end)
+      end
+  | "sa_pg_stmt_param_count" ->
+      (match
+         Hashtbl.find_opt it.pg_stmts
+           (Int64.to_int (to_int64 (need 0)))
+       with
+       | None -> VInt 2L
+       | Some st ->
+           if to_int64 (need 1) = 0L then VInt 1L
+           else begin
+             mem_store it (need 1) U64
+               (VInt (Int64.of_int (Array.length st.pg_stmt_binds)));
+             VInt 0L
+           end)
+  | "sa_pg_stmt_free" ->
+      let sid = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.pg_stmts sid with
+       | None -> VInt 2L
+       | Some st ->
+           Hashtbl.remove it.pg_stmts sid;
+           (match Hashtbl.find_opt it.pg_conns st.pg_stmt_conn with
+            | Some c when not c.pg_dead ->
+                (try
+                   pg_send c.pg_fd (Some 'C')
+                     ("S" ^ st.pg_stmt_name ^ "\000");
+                   pg_send c.pg_fd (Some 'S') "";
+                   ignore (pg_drain c false)
+                 with _ -> c.pg_dead <- true)
+            | _ -> ());
+           VInt 0L)
+  | "sa_pg_bind_null" | "sa_pg_bind_text" | "sa_pg_bind_i64"
+  | "sa_pg_bind_f64" | "sa_pg_bind_bool" ->
+      (match
+         Hashtbl.find_opt it.pg_stmts
+           (Int64.to_int (to_int64 (need 0)))
+       with
+       | None -> VInt 2L
+       | Some st ->
+           let index = Int64.to_int (to_int64 (need 1)) in
+           if index < 1 || index > Array.length st.pg_stmt_binds then
+             VInt 1L
+           else begin
+             let value =
+               match name with
+               | "sa_pg_bind_null" -> Some None
+               | "sa_pg_bind_text" ->
+                   (match pg_slice (need 2) (need 3) with
+                    | Some v -> Some (Some v)
+                    | None -> None)
+               | "sa_pg_bind_i64" ->
+                   Some (Some (Int64.to_string (to_int64 (need 2))))
+               | "sa_pg_bind_f64" ->
+                   Some
+                     (Some
+                        (Printf.sprintf "%.17g" (to_float (need 2))))
+               | _ ->
+                   Some
+                     (Some
+                        (if to_int64 (need 2) <> 0L then "t" else "f"))
+             in
+             match value with
+             | None -> VInt 1L
+             | Some v ->
+                 st.pg_stmt_binds.(index - 1) <- v;
+                 VInt 0L
+           end)
+  | "sa_pg_execute" ->
+      (match pg_conn_of 0 with
+       | None -> VInt 2L
+       | Some c ->
+           (match
+              Hashtbl.find_opt it.pg_stmts
+                (Int64.to_int (to_int64 (need 1)))
+            with
+            | None -> VInt 2L
+            | Some st ->
+                if st.pg_stmt_conn
+                   <> Int64.to_int (to_int64 (need 0))
+                then VInt 1L
+                else if c.pg_dead then VInt 7L
+                else begin
+                  c.pg_err <- None;
+                  c.pg_fields <- [];
+                  c.pg_rows <- [];
+                  c.pg_tag <- "";
+                  c.pg_has_result <- false;
+                  try
+                    let buf = Buffer.create 128 in
+                    Buffer.add_char buf '\000';
+                    Buffer.add_string buf st.pg_stmt_name;
+                    Buffer.add_char buf '\000';
+                    pg_put_u16 buf 0;
+                    pg_put_u16 buf (Array.length st.pg_stmt_binds);
+                    Array.iter
+                      (fun b ->
+                         match b with
+                         | None -> pg_put_u32 buf 0xFFFFFFFF
+                         | Some v ->
+                             pg_put_u32 buf (String.length v);
+                             Buffer.add_string buf v)
+                      st.pg_stmt_binds;
+                    pg_put_u16 buf 0;
+                    pg_send c.pg_fd (Some 'B') (Buffer.contents buf);
+                    pg_send c.pg_fd (Some 'D') "P\000";
+                    let ebuf = Buffer.create 8 in
+                    Buffer.add_char ebuf '\000';
+                    pg_put_u32 ebuf 0;
+                    pg_send c.pg_fd (Some 'E') (Buffer.contents ebuf);
+                    pg_send c.pg_fd (Some 'S') "";
+                    VInt (Int64.of_int (pg_drain c true))
+                  with
+                  | Pg_proto ->
+                      c.pg_dead <- true;
+                      VInt 7L
+                  | Unix.Unix_error _ | End_of_file ->
+                      c.pg_dead <- true;
+                      VInt 6L
+                end))
+  | "sa_pg_result_rows" | "sa_pg_result_cols" ->
+      (match pg_result_conn 0 with
+       | None -> VInt 3L
+       | Some c ->
+           if to_int64 (need 1) = 0L then VInt 1L
+           else begin
+             let n =
+               if name = "sa_pg_result_rows" then List.length c.pg_rows
+               else List.length c.pg_fields
+             in
+             mem_store it (need 1) U64 (VInt (Int64.of_int n));
+             VInt 0L
+           end)
+  | "sa_pg_col_name" ->
+      (match pg_result_conn 0 with
+       | None -> VInt 3L
+       | Some c ->
+           let col = Int64.to_int (to_int64 (need 1)) in
+           (match List.nth_opt c.pg_fields col with
+            | None -> VInt 1L
+            | Some (n, _) ->
+                pg_copy_out n (need 2) (need 3) (need 4)))
+  | "sa_pg_col_type_oid" ->
+      (match pg_result_conn 0 with
+       | None -> VInt 3L
+       | Some c ->
+           let col = Int64.to_int (to_int64 (need 1)) in
+           (match List.nth_opt c.pg_fields col with
+            | None -> VInt 1L
+            | Some (_, oid) ->
+                if to_int64 (need 2) = 0L then VInt 1L
+                else begin
+                  mem_store it (need 2) U32 (VInt (Int64.of_int oid));
+                  VInt 0L
+                end))
+  | "sa_pg_cell_is_null" | "sa_pg_cell_len" ->
+      (match pg_result_conn 0 with
+       | None -> VInt 3L
+       | Some c ->
+           let row = Int64.to_int (to_int64 (need 1)) in
+           let col = Int64.to_int (to_int64 (need 2)) in
+           (match pg_cell c row col with
+            | None -> VInt 1L
+            | Some cell ->
+                if to_int64 (need 3) = 0L then VInt 1L
+                else begin
+                  if name = "sa_pg_cell_is_null" then
+                    mem_store it (need 3) U32
+                      (VInt (if cell = None then 1L else 0L))
+                  else
+                    mem_store it (need 3) U64
+                      (VInt
+                         (Int64.of_int
+                            (match cell with
+                             | None -> 0
+                             | Some s -> String.length s)));
+                  VInt 0L
+                end))
+  | "sa_pg_cell_copy" ->
+      (match pg_result_conn 0 with
+       | None -> VInt 3L
+       | Some c ->
+           let row = Int64.to_int (to_int64 (need 1)) in
+           let col = Int64.to_int (to_int64 (need 2)) in
+           (match pg_cell c row col with
+            | None -> VInt 1L
+            | Some None -> VInt 3L
+            | Some (Some s) ->
+                pg_copy_out s (need 3) (need 4) (need 5)))
+  | "sa_pg_cell_i64" | "sa_pg_cell_f64" | "sa_pg_cell_bool" ->
+      (match pg_result_conn 0 with
+       | None -> VInt 3L
+       | Some c ->
+           let row = Int64.to_int (to_int64 (need 1)) in
+           let col = Int64.to_int (to_int64 (need 2)) in
+           (match pg_cell c row col with
+            | None -> VInt 1L
+            | Some None -> VInt 3L
+            | Some (Some s) ->
+                if to_int64 (need 3) = 0L then VInt 1L
+                else begin
+                  let t = String.trim s in
+                  match name with
+                  | "sa_pg_cell_i64" ->
+                      (match Int64.of_string_opt t with
+                       | Some v ->
+                           mem_store it (need 3) I64 (VInt v);
+                           VInt 0L
+                       | None -> VInt 1L)
+                  | "sa_pg_cell_f64" ->
+                      let v =
+                        match t with
+                        | "Infinity" -> Some infinity
+                        | "-Infinity" -> Some neg_infinity
+                        | "NaN" -> Some nan
+                        | _ -> float_of_string_opt t
+                      in
+                      (match v with
+                       | Some f ->
+                           mem_store it (need 3) F64 (VFloat f);
+                           VInt 0L
+                       | None -> VInt 1L)
+                  | _ ->
+                      if t = "t" then begin
+                        mem_store it (need 3) U32 (VInt 1L);
+                        VInt 0L
+                      end
+                      else if t = "f" then begin
+                        mem_store it (need 3) U32 (VInt 0L);
+                        VInt 0L
+                      end
+                      else VInt 1L
+                end))
+  | "sa_pg_rows_affected" ->
+      (match pg_result_conn 0 with
+       | None -> VInt 3L
+       | Some c ->
+           if to_int64 (need 1) = 0L then VInt 1L
+           else begin
+             let tag = String.trim c.pg_tag in
+             let n = String.length tag in
+             let i = ref n in
+             while !i > 0 && tag.[!i - 1] >= '0' && tag.[!i - 1] <= '9'
+             do
+               decr i
+             done;
+             if !i = n || (!i > 0 && tag.[!i - 1] <> ' ') then
+               VInt 3L
+             else begin
+               mem_store it (need 1) U64
+                 (VInt
+                    (Int64.of_string (String.sub tag !i (n - !i))));
+               VInt 0L
+             end
+           end)
   | "sa_netx_init" ->
       let cap = to_int64 (need 0) in
       let reactors = Int64.to_int (to_int64 (need 1)) in

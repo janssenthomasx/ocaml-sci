@@ -9838,6 +9838,412 @@ let test_asm_e2e () =
       cases
   end
 
+
+let pg_mock_py = {|#!/usr/bin/env python3
+import socket, struct, sys, hashlib, hmac, base64, os
+
+mode = sys.argv[1]
+srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', 0)); srv.listen(8)
+print(srv.getsockname()[1], flush=True)
+
+def msg(c, kind, body=b''):
+    c.sendall(kind + struct.pack('>I', len(body)+4) + body)
+def cstr(s): return s.encode()+b'\0'
+def readn(c, n):
+    b=b''
+    while len(b)<n:
+        d=c.recv(n-len(b))
+        if not d: raise EOFError
+        b+=d
+    return b
+def readmsg(c):
+    h=readn(c,5); ln=struct.unpack('>I',h[1:5])[0]
+    return h[0:1], readn(c, ln-4)
+def ready(c, txn=b'I'): msg(c,b'Z',txn)
+def rowdesc(c, fields):
+    body=struct.pack('>H',len(fields))
+    for name,oid in fields:
+        body+=cstr(name)+struct.pack('>IhIhih',0,0,oid,-1,-1,0)
+    msg(c,b'T',body)
+def datarow(c, cells):
+    body=struct.pack('>H',len(cells))
+    for v in cells:
+        if v is None: body+=struct.pack('>i',-1)
+        else: body+=struct.pack('>I',len(v))+v.encode()
+    msg(c,b'D',body)
+def err(c, code, message, detail=''):
+    body=b'SERROR\0VERROR\0C'+cstr(code)+b'M'+cstr(message)
+    if detail: body+=b'D'+cstr(detail)
+    msg(c,b'E',body+b'\0')
+
+while True:
+    try: c,_=srv.accept()
+    except KeyboardInterrupt: break
+    try:
+        ln=struct.unpack('>I',readn(c,4))[0]; body=readn(c,ln-4)
+        assert struct.unpack('>I',body[:4])[0]==196608
+        user='bear'; password='secret'
+        if mode=='clear':
+            msg(c,b'R',struct.pack('>I',3))
+            k,b=readmsg(c); assert b==b'secret\0', b
+        elif mode=='md5':
+            salt=b'\x01\x02\x03\x04'
+            msg(c,b'R',struct.pack('>I',5)+salt)
+            inner=hashlib.md5((password+user).encode()).hexdigest()
+            want='md5'+hashlib.md5(inner.encode()+salt).hexdigest()
+            k,b=readmsg(c); assert b.decode().rstrip('\0')==want, (b,want)
+        elif mode=='scram':
+            msg(c,b'R',struct.pack('>I',10)+b'SCRAM-SHA-256\0\0')
+            k,b=readmsg(c)
+            mech,rest=b.split(b'\0',1); assert mech==b'SCRAM-SHA-256'
+            flen=struct.unpack('>I',rest[:4])[0]; first=rest[4:4+flen].decode()
+            assert first.startswith('n,,n=bear,r=')
+            bare=first[3:]; cnonce=bare.split('r=')[1]
+            snonce=cnonce+'ServerNonce123'
+            salt=os.urandom(16); iters=4096
+            sfirst=f"r={snonce},s={base64.b64encode(salt).decode()},i={iters}"
+            msg(c,b'R',struct.pack('>I',11)+sfirst.encode())
+            k,b=readmsg(c); final=b.decode()
+            assert final.startswith(f"c=biws,r={snonce},p=")
+            proof=base64.b64decode(final.split(',p=')[1])
+            salted=hashlib.pbkdf2_hmac('sha256',password.encode(),salt,iters)
+            ckey=hmac.new(salted,b'Client Key',hashlib.sha256).digest()
+            skey=hashlib.sha256(ckey).digest()
+            authmsg=f"{bare},{sfirst},c=biws,r={snonce}"
+            csig=hmac.new(skey,authmsg.encode(),hashlib.sha256).digest()
+            assert bytes(x^y for x,y in zip(proof,csig))==ckey
+            servkey=hmac.new(salted,b'Server Key',hashlib.sha256).digest()
+            ssig=hmac.new(servkey,authmsg.encode(),hashlib.sha256).digest()
+            msg(c,b'R',struct.pack('>I',12)+('v='+base64.b64encode(ssig).decode()).encode())
+        msg(c,b'R',struct.pack('>I',0))
+        msg(c,b'S',cstr('server_version')+cstr('16.2'))
+        msg(c,b'K',struct.pack('>II',123,456))
+        ready(c)
+        binds=[]; npar_saved=[0]
+        while True:
+            k,b=readmsg(c)
+            if k==b'X': break
+            elif k==b'Q':
+                sql=b.rstrip(b'\0').decode()
+                if 'bad' in sql:
+                    err(c,'42601','syntax error at or near "bad"','detail here'); ready(c,b'E')
+                elif sql.strip().upper().startswith('INSERT'):
+                    msg(c,b'C',cstr('INSERT 0 3')); ready(c)
+                elif 'empty' in sql:
+                    msg(c,b'I'); ready(c)
+                else:
+                    rowdesc(c,[('id',23),('name',25),('flag',16),('score',701)])
+                    datarow(c,['42','alice','t','2.5'])
+                    datarow(c,['-7',None,'f','-0.25'])
+                    msg(c,b'C',cstr('SELECT 2')); ready(c)
+            elif k==b'P':
+                parts=b.split(b'\0'); sql=parts[1].decode()
+                import re; npar=len(set(re.findall(r'\$\d+',sql)))
+                msg(c,b'1')
+                # stash for describe via closure var
+                npar_saved[0]=npar
+            elif k==b'D':
+                if b[:1]==b'S':
+                    msg(c,b't',struct.pack('>H',npar_saved[0])+b''.join(struct.pack('>I',25) for _ in range(npar_saved[0])))
+                    rowdesc(c,[('v',25)])
+                else:
+                    rowdesc(c,[('v',25)])
+            elif k==b'B':
+                # portal\0 stmt\0 fmtcount params...
+                i=b.index(b'\0')+1; j=b.index(b'\0',i)+1
+                nfmt=struct.unpack('>H',b[j:j+2])[0]; j+=2+2*nfmt
+                npar=struct.unpack('>H',b[j:j+2])[0]; j+=2
+                binds=[]; npar_saved=[0]
+                for _ in range(npar):
+                    ln=struct.unpack('>i',b[j:j+4])[0]; j+=4
+                    if ln<0: binds.append(None)
+                    else: binds.append(b[j:j+ln].decode()); j+=ln
+                msg(c,b'2')
+            elif k==b'E':
+                for v in binds: datarow(c,[v])
+                msg(c,b'C',cstr(f'SELECT {len(binds)}'))
+            elif k==b'C':
+                msg(c,b'3')
+            elif k==b'S':
+                ready(c)
+            elif k==b'H':
+                pass
+            else:
+                raise AssertionError(k)
+    except (EOFError, ConnectionResetError, BrokenPipeError):
+        pass
+    finally:
+        try: c.close()
+        except Exception: pass
+|}
+
+let pg_src_template = {|
+@const HOST = utf8:"127.0.0.1"
+@const USER = utf8:"bear"
+@const PASS = utf8:"secret"
+@const DB = utf8:"appdb"
+@const SQL_SEL = utf8:"select id, name, flag, score from t"
+@const SQL_INS = utf8:"insert into t values (1)"
+@const SQL_BAD = utf8:"bad syntax"
+@const SQL_PREP = utf8:"select $1, $2, $3, $4"
+@const TXT = utf8:"hello"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_pg_connect(&host: ptr, host_len: u64, port: u32, &user: ptr, user_len: u64, &password: ptr, password_len: u64, &database: ptr, database_len: u64, timeout_ms: u32, ssl_mode: u32, &out_handle: ptr) -> i32
+@extern sa_pg_close(handle: u64) -> i32
+@extern sa_pg_server_version(handle: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_pg_txn_status(handle: u64, &out_status: ptr) -> i32
+@extern sa_pg_last_sqlstate(handle: u64, &out: ptr) -> i32
+@extern sa_pg_last_error(handle: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_pg_exec(handle: u64, &sql: ptr, sql_len: u64) -> i32
+@extern sa_pg_prepare(handle: u64, &sql: ptr, sql_len: u64, &out_stmt: ptr) -> i32
+@extern sa_pg_stmt_param_count(stmt: u64, &out_count: ptr) -> i32
+@extern sa_pg_stmt_free(stmt: u64) -> i32
+@extern sa_pg_bind_null(stmt: u64, index: u32) -> i32
+@extern sa_pg_bind_text(stmt: u64, index: u32, &value: ptr, value_len: u64) -> i32
+@extern sa_pg_bind_i64(stmt: u64, index: u32, value: i64) -> i32
+@extern sa_pg_bind_bool(stmt: u64, index: u32, value: u32) -> i32
+@extern sa_pg_execute(handle: u64, stmt: u64) -> i32
+@extern sa_pg_result_rows(handle: u64, &out_rows: ptr) -> i32
+@extern sa_pg_result_cols(handle: u64, &out_cols: ptr) -> i32
+@extern sa_pg_col_name(handle: u64, col: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_pg_col_type_oid(handle: u64, col: u64, &out_oid: ptr) -> i32
+@extern sa_pg_cell_is_null(handle: u64, row: u64, col: u64, &out_is_null: ptr) -> i32
+@extern sa_pg_cell_len(handle: u64, row: u64, col: u64, &out_len: ptr) -> i32
+@extern sa_pg_cell_copy(handle: u64, row: u64, col: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_pg_cell_i64(handle: u64, row: u64, col: u64, &out_value: ptr) -> i32
+@extern sa_pg_cell_f64(handle: u64, row: u64, col: u64, &out_value: ptr) -> i32
+@extern sa_pg_cell_bool(handle: u64, row: u64, col: u64, &out_value: ptr) -> i32
+@extern sa_pg_rows_affected(handle: u64, &out_count: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 64
+    buf = alloc 64
+    store slot+0, 77 as i64
+    r = call @sa_pg_connect(&HOST, 9, PORT_PLACEHOLDER, &USER, 4, &PASS, 6, &DB, 5, 5000, 0, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    h = load slot+0 as u64
+    r = call @sa_pg_server_version(h, &buf, 64, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as u64
+    c = call @chk(v, 4)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_txn_status(h, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_exec(h, &SQL_SEL, 35)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_result_rows(h, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_result_cols(h, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 4)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_cell_i64(h, 0, 0, &slot)
+    v = load slot+0 as i64
+    c = call @chk(v, 42)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_cell_copy(h, 0, 1, &buf, 64, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 5)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_cell_is_null(h, 1, 1, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_cell_bool(h, 0, 2, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_col_type_oid(h, 3, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 701)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_col_name(h, 1, &buf, 64, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 4)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_rows_affected(h, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_exec(h, &SQL_INS, 24)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_rows_affected(h, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 3)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_exec(h, &SQL_BAD, 10)
+    c = call @chk(r, 12)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_last_sqlstate(h, &buf)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    b0 = load buf+0 as u8
+    c = call @chk(b0, 52)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_last_error(h, &buf, 64, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 29)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_prepare(h, &SQL_PREP, 21, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    stmt = load slot+0 as u64
+    r = call @sa_pg_stmt_param_count(stmt, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 4)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_bind_text(stmt, 1, &TXT, 5)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_bind_i64(stmt, 2, -99)
+    r = call @sa_pg_bind_bool(stmt, 3, 1)
+    r = call @sa_pg_bind_null(stmt, 4)
+    r = call @sa_pg_bind_text(stmt, 5, &TXT, 5)
+    c = call @chk(r, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_execute(h, stmt)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_result_rows(h, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 4)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_cell_copy(h, 0, 0, &buf, 64, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 5)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_cell_i64(h, 1, 0, &slot)
+    v = load slot+0 as i64
+    c = call @chk(v, -99)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_cell_is_null(h, 3, 0, &slot)
+    v = load slot+0 as u64
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_stmt_free(stmt)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_close(h)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_close(h)
+    c = call @chk(r, 2)
+    cnt = add cnt, c
+    !c
+    r = call @sa_pg_connect(&HOST, 9, PORT_PLACEHOLDER, &USER, 4, &PASS, 6, &DB, 5, 5000, 1, &slot)
+    c = call @chk(r, 8)
+    cnt = add cnt, c
+    !c
+    done = eq cnt, 32
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+
+let test_pg () =
+  List.iter
+    (fun mode ->
+       let dir = Filename.temp_file "pgmock" "" in
+       Sys.remove dir;
+       Unix.mkdir dir 0o755;
+       let script = Filename.concat dir "mock.py" in
+       let oc = open_out script in
+       output_string oc pg_mock_py;
+       close_out oc;
+       let (rd, wr) = Unix.pipe () in
+       let pid =
+         Unix.create_process "python3" [| "python3"; script; mode |]
+           Unix.stdin wr Unix.stderr
+       in
+       Unix.close wr;
+       let ic = Unix.in_channel_of_descr rd in
+       let port = (try input_line ic with _ -> "0") in
+       let src =
+         let buf = Buffer.create (String.length pg_src_template) in
+         let rec go i =
+           if i < String.length pg_src_template then begin
+             if i + 16 <= String.length pg_src_template
+                && String.sub pg_src_template i 16 = "PORT_PLACEHOLDER"
+             then begin
+               Buffer.add_string buf port;
+               go (i + 16)
+             end
+             else begin
+               Buffer.add_char buf pg_src_template.[i];
+               go (i + 1)
+             end
+           end
+         in
+         go 0;
+         Buffer.contents buf
+       in
+       (try expect_run ("pg interp " ^ mode) src 0 "ok\n"
+        with e ->
+          report ("pg interp " ^ mode) false (Printexc.to_string e));
+       (try Unix.kill pid Sys.sigkill with _ -> ());
+       (try ignore (Unix.waitpid [] pid) with _ -> ());
+       (try close_in ic with _ -> ()))
+    [ "trust"; "clear"; "md5"; "scram" ]
+
 let () =
   test_types ();
   test_parser ();
@@ -9845,5 +10251,6 @@ let () =
   test_interp ();
   test_layout_sab ();
   test_asm_e2e ();
+  test_pg ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1
