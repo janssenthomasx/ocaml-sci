@@ -995,6 +995,233 @@ let test_asm_e2e () =
              return 1\n\
          ",
          0, "hellook\n");
+        ("idmap",
+         prelude ^
+         "@extern sa_idmap_new(&out: ptr) -> i32\n\
+         @extern sa_idmap_free(handle: u64) -> i32\n\
+         @extern sa_idmap_set(handle: u64, key: u64, &value: ptr, value_len: u64) -> i32\n\
+         @extern sa_idmap_get(handle: u64, key: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32\n\
+         @extern sa_idmap_set_u64(handle: u64, key: u64, value: u64) -> i32\n\
+         @extern sa_idmap_get_u64(handle: u64, key: u64, &out: ptr) -> i32\n\
+         @extern sa_idmap_has(handle: u64, key: u64, &out: ptr) -> i32\n\
+         @extern sa_idmap_remove(handle: u64, key: u64) -> i32\n\
+         @extern sa_idmap_len(handle: u64, &out: ptr) -> i32\n\
+         @extern sa_idmap_clear(handle: u64) -> i32\n\
+         @extern sa_idset_new(&out: ptr) -> i32\n\
+         @extern sa_idset_free(handle: u64) -> i32\n\
+         @extern sa_idset_add(handle: u64, key: u64) -> i32\n\
+         @extern sa_idset_has(handle: u64, key: u64, &out: ptr) -> i32\n\
+         @extern sa_idset_remove(handle: u64, key: u64) -> i32\n\
+         @extern sa_idset_len(handle: u64, &out: ptr) -> i32\n\
+         @extern sa_idset_clear(handle: u64) -> i32\n\
+         @const VAL = utf8:\"world\"\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             slot = alloc 8\n\
+             buf = alloc 16\n\
+             st = call @sa_idmap_new(&slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             m = load slot+0 as u64\n\
+             st = call @sa_idmap_set(m, 111, &VAL, 5)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idmap_set_u64(m, 222, 42)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idmap_len(m, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 2)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_idmap_get(m, 111, &buf, 16, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 5)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             call @sa_print_bytes(&buf, 5)\n\
+             st = call @sa_idmap_get(m, 111, &buf, 2, &slot)\n\
+             c = call @chk(st, 9)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idmap_get_u64(m, 222, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 42)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_idmap_get_u64(m, 111, &slot)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idmap_has(m, 999, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_idmap_remove(m, 111)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idmap_remove(m, 111)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idmap_clear(m)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idmap_len(m, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_idmap_free(m)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idmap_len(m, &slot)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !m\n\
+             st = call @sa_idmap_free(0)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idset_new(&slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             s = load slot+0 as u64\n\
+             st = call @sa_idset_add(s, 7)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idset_add(s, 7)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idset_add(s, 8)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idset_len(s, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 2)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_idset_has(s, 7, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 1)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_idset_remove(s, 7)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idset_clear(s)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_idset_len(s, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_idset_free(s)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !s\n\
+             !buf\n\
+             !slot\n\
+             ok = eq cnt, 34\n\
+             !cnt\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "worldok\n");
         ("jsonwriter",
          prelude ^
          "@extern sa_json_parse(&bytes: ptr, len: u64) -> u64\n\

@@ -177,6 +177,8 @@ type interp = {
   waitgroups : (int, int ref) Hashtbl.t;
   globals_u64 : (string, int64) Hashtbl.t;
   globals_bytes : (string, string) Hashtbl.t;
+  idmaps : (int, (int64, string) Hashtbl.t) Hashtbl.t;
+  idsets : (int, (int64, unit) Hashtbl.t) Hashtbl.t;
   comp_buffers : (int, string) Hashtbl.t;
   mp_parsed : (int, mp_part list) Hashtbl.t;
   mp_builders : (int, mp_builder) Hashtbl.t;
@@ -243,6 +245,8 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       waitgroups = Hashtbl.create 8;
       globals_u64 = Hashtbl.create 8;
       globals_bytes = Hashtbl.create 8;
+      idmaps = Hashtbl.create 4;
+      idsets = Hashtbl.create 4;
       comp_buffers = Hashtbl.create 8;
       mp_parsed = Hashtbl.create 8;
       mp_builders = Hashtbl.create 8;
@@ -11456,6 +11460,153 @@ and call_builtin it name args =
       Hashtbl.replace it.globals_u64 key nv;
       mem_store it (need 3) U64 (VInt nv);
       VInt 0L
+  | "sa_idmap_new" ->
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.idmaps h (Hashtbl.create 16);
+      mem_store it (need 0) U64 (VInt (Int64.of_int h));
+      VInt 0L
+  | "sa_idmap_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else if Hashtbl.mem it.idmaps h then begin
+        Hashtbl.remove it.idmaps h; VInt 0L
+      end else VInt 3L
+  | "sa_idmap_set" | "sa_idmap_set_u64" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idmaps h with
+       | None -> VInt 3L
+       | Some m ->
+           let v =
+             if name = "sa_idmap_set_u64" then begin
+               let b = Bytes.create 8 in
+               Bytes.set_int64_le b 0 (to_int64 (need 2));
+               Bytes.to_string b
+             end else
+               bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))
+           in
+           Hashtbl.replace m (to_int64 (need 1)) v;
+           VInt 0L)
+  | "sa_idmap_get" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idmaps h with
+       | None -> VInt 3L
+       | Some m ->
+           (match Hashtbl.find_opt m (to_int64 (need 1)) with
+            | None ->
+                mem_store it (need 4) U64 (VInt 0L);
+                VInt 3L
+            | Some v ->
+                let cap = Int64.to_int (to_int64 (need 3)) in
+                let vlen = String.length v in
+                mem_store it (need 4) U64 (VInt (Int64.of_int vlen));
+                let to_copy = min cap vlen in
+                if to_copy > 0 then
+                  (match decode_ptr it (need 2) with
+                   | Some (b, off) ->
+                       let bytes = block_bytes it (b, off) in
+                       Bytes.blit_string v 0 bytes (Int64.to_int off) to_copy
+                   | None -> ());
+                VInt (if cap < vlen then 9L else 0L)))
+  | "sa_idmap_get_u64" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idmaps h with
+       | None -> VInt 3L
+       | Some m ->
+           (match Hashtbl.find_opt m (to_int64 (need 1)) with
+            | None -> VInt 3L
+            | Some v ->
+                if String.length v <> 8 then VInt 1L
+                else begin
+                  mem_store it (need 2) U64
+                    (VInt (Bytes.get_int64_le (Bytes.of_string v) 0));
+                  VInt 0L
+                end))
+  | "sa_idmap_has" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idmaps h with
+       | None -> VInt 3L
+       | Some m ->
+           mem_store it (need 2) U64
+             (VInt (if Hashtbl.mem m (to_int64 (need 1)) then 1L else 0L));
+           VInt 0L)
+  | "sa_idmap_remove" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idmaps h with
+       | None -> VInt 3L
+       | Some m ->
+           if Hashtbl.mem m (to_int64 (need 1)) then begin
+             Hashtbl.remove m (to_int64 (need 1)); VInt 0L
+           end else VInt 3L)
+  | "sa_idmap_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idmaps h with
+       | None -> VInt 3L
+       | Some m ->
+           mem_store it (need 1) U64 (VInt (Int64.of_int (Hashtbl.length m)));
+           VInt 0L)
+  | "sa_idmap_clear" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idmaps h with
+       | None -> VInt 3L
+       | Some m -> Hashtbl.clear m; VInt 0L)
+  | "sa_idset_new" ->
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.idsets h (Hashtbl.create 16);
+      mem_store it (need 0) U64 (VInt (Int64.of_int h));
+      VInt 0L
+  | "sa_idset_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else if Hashtbl.mem it.idsets h then begin
+        Hashtbl.remove it.idsets h; VInt 0L
+      end else VInt 3L
+  | "sa_idset_add" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idsets h with
+       | None -> VInt 3L
+       | Some m -> Hashtbl.replace m (to_int64 (need 1)) (); VInt 0L)
+  | "sa_idset_has" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idsets h with
+       | None -> VInt 3L
+       | Some m ->
+           mem_store it (need 2) U64
+             (VInt (if Hashtbl.mem m (to_int64 (need 1)) then 1L else 0L));
+           VInt 0L)
+  | "sa_idset_remove" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idsets h with
+       | None -> VInt 3L
+       | Some m ->
+           if Hashtbl.mem m (to_int64 (need 1)) then begin
+             Hashtbl.remove m (to_int64 (need 1)); VInt 0L
+           end else VInt 3L)
+  | "sa_idset_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idsets h with
+       | None -> VInt 3L
+       | Some m ->
+           mem_store it (need 1) U64 (VInt (Int64.of_int (Hashtbl.length m)));
+           VInt 0L)
+  | "sa_idset_clear" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else (match Hashtbl.find_opt it.idsets h with
+       | None -> VInt 3L
+       | Some m -> Hashtbl.clear m; VInt 0L)
   | "sa_num_add_checked" | "sa_num_sub_checked" | "sa_num_mul_checked" ->
       let a = to_int64 (need 0) in
       let b = to_int64 (need 1) in
