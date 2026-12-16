@@ -338,6 +338,7 @@ type interp = {
   http_clients : (int, unit) Hashtbl.t;
   http_reqs : (int, http_req) Hashtbl.t;
   http_resps : (int, http_resp) Hashtbl.t;
+  http_async_ops : (int, int option) Hashtbl.t;
   http_readers : (int, http_reader) Hashtbl.t;
   http_servers : (int, http_server_obj) Hashtbl.t;
   http_sreqs : (int, http_sreq) Hashtbl.t;
@@ -431,6 +432,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       http_clients = Hashtbl.create 8;
       http_reqs = Hashtbl.create 8;
       http_resps = Hashtbl.create 8;
+      http_async_ops = Hashtbl.create 8;
       http_readers = Hashtbl.create 8;
       http_servers = Hashtbl.create 8;
       http_sreqs = Hashtbl.create 8;
@@ -20097,6 +20099,56 @@ and call_builtin it name args =
               mem_store it (need 1) U64 (VInt (Int64.of_int rh));
               VInt 0L
             with _ -> VInt 2L))
+  | "sa_http_client_req_send_async" ->
+      (* synchronous model: execute now, op is immediately done;
+         a transport failure yields a done op with no response *)
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_reqs h with
+       | None -> VInt 2L
+       | Some req ->
+           if to_int64 (need 1) = 0L then VInt 2L
+           else begin
+             let result =
+               try
+                 let resp = http_do_request req in
+                 let rh = !(it.next_handle) in
+                 incr it.next_handle;
+                 Hashtbl.replace it.http_resps rh resp;
+                 Some rh
+               with _ -> None
+             in
+             let op = !(it.next_handle) in
+             incr it.next_handle;
+             Hashtbl.replace it.http_async_ops op result;
+             mem_store it (need 1) U64 (VInt (Int64.of_int op));
+             VInt 0L
+           end)
+  | "sa_http_client_async_poll" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if to_int64 (need 1) = 0L || not (Hashtbl.mem it.http_async_ops h)
+      then VInt 2L
+      else begin
+        mem_store it (need 1) U8 (VInt 1L);
+        VInt 0L
+      end
+  | "sa_http_client_async_take_response" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_async_ops h with
+       | Some (Some rh) ->
+           if to_int64 (need 1) = 0L then VInt 2L
+           else begin
+             Hashtbl.replace it.http_async_ops h None;
+             mem_store it (need 1) U64 (VInt (Int64.of_int rh));
+             VInt 0L
+           end
+       | _ -> VInt 2L)
+  | "sa_http_client_async_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.http_async_ops h then begin
+        Hashtbl.remove it.http_async_ops h;
+        VInt 0L
+      end
+      else VInt 2L
   | "sa_http_client_resp_status" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_resps h with
