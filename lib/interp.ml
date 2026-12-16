@@ -3126,14 +3126,15 @@ and call_builtin it name args =
       let entry = need 0 in
       let arg = need 1 in
       let outp = need 2 in
-      let h = !(it.next_handle) in
-      incr it.next_handle;
-      mem_store it outp U64 (VInt (Int64.of_int h));
       (match entry with
-       | VFn fname -> ignore (call_by_name it fname [ arg ])
-       | _ -> ());
-      Hashtbl.replace it.tasks_done h true;
-      VInt 0L
+       | VFn fname ->
+           let h = !(it.next_handle) in
+           incr it.next_handle;
+           mem_store it outp U64 (VInt (Int64.of_int h));
+           ignore (call_by_name it fname [ arg ]);
+           Hashtbl.replace it.tasks_done h true;
+           VInt 0L
+       | _ -> VInt 2L)
   | "sa_task_join" -> VInt 0L
   | "sa_task_yield" -> VInt 0L
   | "sa_task_sleep_ms" ->

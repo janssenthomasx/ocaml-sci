@@ -330,10 +330,10 @@ let move_check st fctx inst id ~escape_stack =
     fail fctx inst Trap.Ffi_ownership_violation
       (Printf.sprintf "cannot move FFI borrow '%s'" name) ~reg:name
       ~hint:"FFI borrows are views; the foreign owner frees the memory" ();
-  if m land Cap.mask_immutable <> 0 then
+  if m land Cap.mask_immutable <> 0 && not (is_const_origin st id) then
     fail fctx inst Trap.Const_mutation
       (Printf.sprintf "cannot move immutable '%s'" name) ~reg:name ();
-  if m land Cap.mask_borrow_view <> 0 then
+  if m land Cap.mask_borrow_view <> 0 && not (is_const_origin st id) then
     fail fctx inst Trap.Capability_mismatch
       (Printf.sprintf "cannot move borrow view '%s'" name) ~reg:name
       ~hint:"move the owning register, or release the view with !view" ();
