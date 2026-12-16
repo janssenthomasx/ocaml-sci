@@ -39,6 +39,11 @@ type interp = {
   ee_listeners : (int, (string * int) list) Hashtbl.t;
   cb_handles : (int, tvalue) Hashtbl.t;
   cb_queue : (tvalue * float) Queue.t;
+  chans : (int, (int64 * int64) Queue.t) Hashtbl.t;
+  tasks_done : (int, bool) Hashtbl.t;
+  mutexes : (int, bool) Hashtbl.t;
+  waitgroups : (int, int ref) Hashtbl.t;
+  globals_u64 : (string, int64) Hashtbl.t;
   next_handle : int ref;
   next_block : int ref;
   next_fmt : int ref;
@@ -65,6 +70,11 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       ee_listeners = Hashtbl.create 8;
       cb_handles = Hashtbl.create 8;
       cb_queue = Queue.create ();
+      chans = Hashtbl.create 8;
+      tasks_done = Hashtbl.create 8;
+      mutexes = Hashtbl.create 8;
+      waitgroups = Hashtbl.create 8;
+      globals_u64 = Hashtbl.create 8;
       next_handle = ref 100000;
       next_block = ref 1;
       next_fmt = ref 1;
@@ -842,6 +852,18 @@ and call_builtin it name args =
         (match v with VFallible _ -> v | _ -> VFallible (0L, v))
     | _ -> v
   in
+  let ptr_add v off =
+    match decode_ptr it v with
+    | Some (b, o) -> VPtr (b, Int64.add o (Int64.of_int off))
+    | None -> raise (Runtime_error (name ^ ": bad pointer argument"))
+  in
+  let load_u64 ptr off = to_int64 (mem_load it (ptr_add ptr off) U64) in
+  let load_u32 ptr off = to_int64 (mem_load it (ptr_add ptr off) U32) in
+  let chan_of h =
+    match Hashtbl.find_opt it.chans h with
+    | Some q -> q
+    | None -> let q = Queue.create () in Hashtbl.replace it.chans h q; q
+  in
   let result =
     match name with
     | "sa_print_bytes" | "sys_print" ->
@@ -1302,6 +1324,163 @@ and call_builtin it name args =
         | None -> 0
       in
       VInt (Int64.of_int n)
+  | "sa_task_spawn" ->
+      (* synchronous model (mirrors the ASM backend): run the entry
+         to completion now; its writes through the shared arg block
+         are visible before join, matching the observable output of
+         the blocking demos. *)
+      let entry = need 0 in
+      let arg = need 1 in
+      let outp = need 2 in
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      mem_store it outp U64 (VInt (Int64.of_int h));
+      (match entry with
+       | VFn fname -> ignore (call_by_name it fname [ arg ])
+       | _ -> ());
+      Hashtbl.replace it.tasks_done h true;
+      VInt 0L
+  | "sa_task_join" -> VInt 0L
+  | "sa_task_yield" -> VInt 0L
+  | "sa_task_sleep_ms" ->
+      let ms = Int64.to_float (to_int64 (need 0)) in
+      if ms > 0.0 then ignore (Unix.select [] [] [] (ms /. 1000.0));
+      VInt 0L
+  | "sa_chan_make" ->
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.chans h (Queue.create ());
+      mem_store it (need 1) U64 (VInt (Int64.of_int h));
+      VInt 0L
+  | "sa_chan_send" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let vp = need 1 in
+      let v = load_u64 vp 0 in
+      let second = load_u64 vp 8 in
+      Queue.add (v, second) (chan_of h);
+      VInt 0L
+  | "sa_chan_recv" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let outv = need 1 in
+      let outc = need 2 in
+      let q = chan_of h in
+      if Queue.is_empty q then begin
+        mem_store it outv U64 (VInt 0L);
+        mem_store it (ptr_add outv 8) U64 (VInt 0L);
+        mem_store it outc U64 (VInt 1L);
+        VInt 0L
+      end
+      else begin
+        let (v, second) = Queue.pop q in
+        mem_store it outv U64 (VInt v);
+        mem_store it (ptr_add outv 8) U64 (VInt second);
+        mem_store it outc U64 (VInt 0L);
+        VInt 0L
+      end
+  | "sa_chan_select" ->
+      let cases = need 0 in
+      let ops = need 1 in
+      let slots = need 2 in
+      let count = Int64.to_int (to_int64 (need 3)) in
+      let has_default = to_int64 (need 4) <> 0L in
+      let out_index = need 6 in
+      let out_closed = need 7 in
+      let chosen = ref (-1) in
+      let i = ref 0 in
+      while !chosen < 0 && !i < count do
+        let ch = Int64.to_int (load_u64 cases (!i * 8)) in
+        let op = Int64.to_int (load_u32 ops (!i * 4)) in
+        let q = chan_of ch in
+        if op = 0 then begin
+          if not (Queue.is_empty q) then begin
+            let (v, second) = Queue.pop q in
+            mem_store it (ptr_add slots (!i * 16)) U64 (VInt v);
+            mem_store it (ptr_add slots (!i * 16 + 8)) U64 (VInt second);
+            chosen := !i
+          end
+        end
+        else begin
+          let v = load_u64 slots (!i * 16) in
+          let second = load_u64 slots (!i * 16 + 8) in
+          Queue.add (v, second) q;
+          chosen := !i
+        end;
+        incr i
+      done;
+      if !chosen >= 0 then begin
+        mem_store it out_index I64 (VInt (Int64.of_int !chosen));
+        mem_store it out_closed U64 (VInt 0L);
+        VInt 0L
+      end
+      else if has_default then begin
+        mem_store it out_index I64 (VInt (-1L));
+        VInt 0L
+      end
+      else VInt 1073741824L
+  | "sa_sync_mutex_new" ->
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.mutexes h false;
+      mem_store it (need 0) U64 (VInt (Int64.of_int h));
+      VInt 0L
+  | "sa_sync_mutex_lock" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.replace it.mutexes h true;
+      VInt 0L
+  | "sa_sync_mutex_unlock" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.replace it.mutexes h false;
+      VInt 0L
+  | "sa_sync_waitgroup_new" ->
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.waitgroups h (ref 0);
+      mem_store it (need 0) U64 (VInt (Int64.of_int h));
+      VInt 0L
+  | "sa_sync_waitgroup_add" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let delta = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.waitgroups h with
+       | Some r -> r := max 0 (!r + delta)
+       | None -> Hashtbl.replace it.waitgroups h (ref (max 0 delta)));
+      VInt 0L
+  | "sa_sync_waitgroup_done" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.waitgroups h with
+       | Some r -> r := max 0 (!r - 1)
+       | None -> ());
+      VInt 0L
+  | "sa_sync_waitgroup_wait" -> VInt 0L
+  | "sa_coop_take_result" ->
+      mem_store it (need 0) I32 (VInt 0L);
+      VInt 1L
+  | "sa_coop_finish" -> VInt 0L
+  | "sa_coop_run_main" ->
+      let entry = need 0 in
+      let arg = need 1 in
+      (match entry with
+       | VFn fname -> ignore (call_by_name it fname [ arg ])
+       | _ -> ());
+      VInt 0L
+  | "sa_global_u64_add" ->
+      let nlen = Int64.to_int (to_int64 (need 1)) in
+      let key = bytes_of_ptr it (need 0) nlen in
+      let delta = to_int64 (need 2) in
+      let cur =
+        match Hashtbl.find_opt it.globals_u64 key with Some v -> v | None -> 0L
+      in
+      let nv = Int64.add cur delta in
+      Hashtbl.replace it.globals_u64 key nv;
+      mem_store it (need 3) U64 (VInt nv);
+      VInt 0L
+  | "sa_global_u64_get" ->
+      let nlen = Int64.to_int (to_int64 (need 1)) in
+      let key = bytes_of_ptr it (need 0) nlen in
+      let cur =
+        match Hashtbl.find_opt it.globals_u64 key with Some v -> v | None -> 0L
+      in
+      mem_store it (need 2) U64 (VInt cur);
+      VInt 0L
   | _ ->
       raise
         (Runtime_error
