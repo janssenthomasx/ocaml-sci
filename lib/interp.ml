@@ -4930,6 +4930,168 @@ let p256_point_xy point =
     end
   end else None
 
+(* ECDSA P-256 verification: Jacobian point arithmetic over the field
+   ops above, scalar arithmetic modulo the group order n. *)
+let p256_n =
+  p256_of_hex "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+
+let p256_gx =
+  p256_of_hex "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+
+let p256_gy =
+  p256_of_hex "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+
+let p256_zero = Array.make 8 0L
+let p256_one = p256_of_hex
+  "0000000000000000000000000000000000000000000000000000000000000001"
+let p256_is_zero a = Array.for_all (fun v -> v = 0L) a
+
+let p256_addmod_m m a b =
+  let (r, carry) = p256_add_raw a b in
+  if carry <> 0L || p256_cmp r m >= 0 then fst (p256_sub_raw r m) else r
+
+let p256_submod_m m a b =
+  let (r, borrow) = p256_sub_raw a b in
+  if borrow <> 0L then fst (p256_add_raw r m) else r
+
+let p256_mulmod_m m a b =
+  let result = ref (Array.make 8 0L) in
+  for i = 255 downto 0 do
+    result := p256_addmod_m m !result !result;
+    if Int64.logand (Int64.shift_right_logical b.(i / 32) (i mod 32)) 1L = 1L
+    then result := p256_addmod_m m !result a
+  done;
+  !result
+
+let p256_powmod_m m base exp =
+  let result = ref p256_one in
+  for i = 255 downto 0 do
+    result := p256_mulmod_m m !result !result;
+    if Int64.logand (Int64.shift_right_logical exp.(i / 32) (i mod 32)) 1L = 1L
+    then result := p256_mulmod_m m !result base
+  done;
+  !result
+
+(* Jacobian point (x, y, z); infinity has z = 0. *)
+let p256_double (x, y, z) =
+  if p256_is_zero z || p256_is_zero y then (p256_one, p256_one, p256_zero)
+  else begin
+    let delta = p256_mulmod z z in
+    let gamma = p256_mulmod y y in
+    let beta = p256_mulmod x gamma in
+    let alpha =
+      let t = p256_mulmod (p256_submod x delta) (p256_addmod x delta) in
+      p256_addmod (p256_addmod t t) t
+    in
+    let beta4 = p256_addmod (p256_addmod beta beta) (p256_addmod beta beta) in
+    let beta8 = p256_addmod beta4 beta4 in
+    let x' = p256_submod (p256_mulmod alpha alpha) beta8 in
+    let z' =
+      let t = p256_addmod y z in
+      p256_submod (p256_submod (p256_mulmod t t) gamma) delta
+    in
+    let gamma2 = p256_mulmod gamma gamma in
+    let gamma8 =
+      let g2 = p256_addmod gamma2 gamma2 in
+      let g4 = p256_addmod g2 g2 in
+      p256_addmod g4 g4
+    in
+    let y' = p256_submod (p256_mulmod alpha (p256_submod beta4 x')) gamma8 in
+    (x', y', z')
+  end
+
+let p256_add_pt (x1, y1, z1) (x2, y2, z2) =
+  if p256_is_zero z1 then (x2, y2, z2)
+  else if p256_is_zero z2 then (x1, y1, z1)
+  else begin
+    let z1z1 = p256_mulmod z1 z1 in
+    let z2z2 = p256_mulmod z2 z2 in
+    let u1 = p256_mulmod x1 z2z2 in
+    let u2 = p256_mulmod x2 z1z1 in
+    let s1 = p256_mulmod (p256_mulmod y1 z2) z2z2 in
+    let s2 = p256_mulmod (p256_mulmod y2 z1) z1z1 in
+    let h = p256_submod u2 u1 in
+    if p256_is_zero h then
+      if p256_cmp s1 s2 = 0 then p256_double (x1, y1, z1)
+      else (p256_one, p256_one, p256_zero)
+    else begin
+      let r0 = p256_submod s2 s1 in
+      let r = p256_addmod r0 r0 in
+      let h2 = p256_addmod h h in
+      let i_ = p256_mulmod h2 h2 in
+      let j = p256_mulmod h i_ in
+      let v = p256_mulmod u1 i_ in
+      let x3 =
+        p256_submod (p256_submod (p256_mulmod r r) j) (p256_addmod v v)
+      in
+      let s1j = p256_mulmod s1 j in
+      let y3 =
+        p256_submod (p256_mulmod r (p256_submod v x3)) (p256_addmod s1j s1j)
+      in
+      let zsum = p256_addmod z1 z2 in
+      let z3 =
+        p256_mulmod
+          (p256_submod (p256_submod (p256_mulmod zsum zsum) z1z1) z2z2) h
+      in
+      (x3, y3, z3)
+  end
+  end
+
+let p256_mul_pt scalar pt =
+  let result = ref (p256_one, p256_one, p256_zero) in
+  for i = 255 downto 0 do
+    result := p256_double !result;
+    if Int64.logand (Int64.shift_right_logical scalar.(i / 32) (i mod 32)) 1L
+       = 1L
+    then result := p256_add_pt !result pt
+  done;
+  !result
+
+(* None = invalid public key; Some valid = verification outcome. *)
+let p256_ecdsa_verify pk_xy digest sig_rs =
+  let qx = p256_of_be pk_xy 0 in
+  let qy = p256_of_be pk_xy 32 in
+  if p256_cmp qx p256_p >= 0 || p256_cmp qy p256_p >= 0
+     || p256_cmp (p256_mulmod qy qy) (p256_rhs qx) <> 0
+  then None
+  else begin
+    let r = p256_of_be sig_rs 0 in
+    let s = p256_of_be sig_rs 32 in
+    if p256_is_zero r || p256_cmp r p256_n >= 0 || p256_is_zero s
+       || p256_cmp s p256_n >= 0
+    then Some false
+    else begin
+      let e0 = p256_of_be digest 0 in
+      let e =
+        if p256_cmp e0 p256_n >= 0 then fst (p256_sub_raw e0 p256_n) else e0
+      in
+      let n_minus_2 = fst (p256_sub_raw p256_n
+        (p256_of_hex
+           "0000000000000000000000000000000000000000000000000000000000000002")) in
+      let w = p256_powmod_m p256_n s n_minus_2 in
+      let u1 = p256_mulmod_m p256_n e w in
+      let u2 = p256_mulmod_m p256_n r w in
+      let pt =
+        p256_add_pt
+          (p256_mul_pt u1 (p256_gx, p256_gy, p256_one))
+          (p256_mul_pt u2 (qx, qy, p256_one))
+      in
+      match pt with
+      | (_, _, z) when p256_is_zero z -> Some false
+      | (x, _, z) ->
+          let p_minus_2 = fst (p256_sub_raw p256_p
+            (p256_of_hex
+               "0000000000000000000000000000000000000000000000000000000000000002")) in
+          let zinv = p256_powmod_m p256_p z p_minus_2 in
+          let x_aff = p256_mulmod x (p256_mulmod zinv zinv) in
+          let v =
+            if p256_cmp x_aff p256_n >= 0
+            then fst (p256_sub_raw x_aff p256_n) else x_aff
+          in
+          Some (p256_cmp v r = 0)
+    end
+  end
+
 let crc32_of_string data =
   let crc = ref 0xFFFFFFFFL in
   String.iter
@@ -17807,6 +17969,45 @@ and call_builtin it name args =
                     it.yaml_err :=
                       "yaml: non-finite number cannot be represented in JSON";
                     VInt 1L))
+      end
+  | "sa_ecdsa_p256_verify" ->
+      if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) U32 (VInt 0L);
+        let mlen = Int64.to_int (to_int64 (need 2)) in
+        if to_int64 (need 0) = 0L || to_int64 (need 3) = 0L || mlen < 0
+           || (mlen > 0 && to_int64 (need 1) = 0L)
+        then VInt 1L
+        else
+          (try
+             let pk = bytes_of_ptr it (need 0) 64 in
+             let msg = bytes_of_ptr it (need 1) mlen in
+             let sig_rs = bytes_of_ptr it (need 3) 64 in
+             (match p256_ecdsa_verify pk (sha256_digest msg) sig_rs with
+              | None -> VInt 1L
+              | Some valid ->
+                  if valid then mem_store it (need 4) U32 (VInt 1L);
+                  VInt 0L)
+           with _ -> VInt 1L)
+      end
+  | "sa_ecdsa_p256_verify_prehashed" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U32 (VInt 0L);
+        if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L
+           || to_int64 (need 2) = 0L
+        then VInt 1L
+        else
+          (try
+             let pk = bytes_of_ptr it (need 0) 64 in
+             let digest = bytes_of_ptr it (need 1) 32 in
+             let sig_rs = bytes_of_ptr it (need 2) 64 in
+             (match p256_ecdsa_verify pk digest sig_rs with
+              | None -> VInt 1L
+              | Some valid ->
+                  if valid then mem_store it (need 3) U32 (VInt 1L);
+                  VInt 0L)
+           with _ -> VInt 1L)
       end
   | "sa_ecdsa_p256_public_key_from_spki" ->
       if to_int64 (need 2) = 0L then VInt 1L
