@@ -11308,6 +11308,31 @@ let test_http2_client () =
   in
   (try expect_run "http2 client interp" src 0 expected
    with e -> report "http2 client interp" false (Printexc.to_string e));
+  (try
+     let m = Compile.load_source ~filename:"<h2-asm>" src in
+     ignore (Compile.verify m);
+     let spath = Filename.concat dir "h2.s" in
+     let opath = Filename.concat dir "h2.o" in
+     let bpath = Filename.concat dir "h2.bin" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+     in
+     if build <> 0 then report "http2 client asm" false "as/ld failed"
+     else begin
+       let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+       let buf = Buffer.create 64 in
+       (try while true do Buffer.add_channel buf ic2 128 done
+        with End_of_file -> ());
+       let status = Unix.close_process_in ic2 in
+       let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+       report "http2 client asm" (code = 0 && Buffer.contents buf = expected)
+         (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+     end
+   with e -> report "http2 client asm" false (Printexc.to_string e));
   (try Unix.kill pid Sys.sigkill with _ -> ());
   (try ignore (Unix.waitpid [] pid) with _ -> ());
   (try close_in ic with _ -> ())
