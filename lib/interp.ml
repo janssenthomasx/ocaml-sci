@@ -110,6 +110,7 @@ type interp = {
   http_servers : (int, http_server_obj) Hashtbl.t;
   http_sreqs : (int, http_sreq) Hashtbl.t;
   http_sresps : (int, http_sresp) Hashtbl.t;
+  env_overrides : (string, string option) Hashtbl.t;
   next_handle : int ref;
   next_block : int ref;
   next_fmt : int ref;
@@ -153,6 +154,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       http_servers = Hashtbl.create 8;
       http_sreqs = Hashtbl.create 8;
       http_sresps = Hashtbl.create 8;
+      env_overrides = Hashtbl.create 16;
       next_handle = ref 100000;
       next_block = ref 1;
       next_fmt = ref 1;
@@ -370,6 +372,8 @@ let mem_store it ptr ty value =
    | _ -> write_bytes_le bytes off width (to_int64 value))
 
 let bytes_of_ptr it ptr len =
+  if len <= 0 then ""
+  else
   let (b, off) =
     match decode_ptr it ptr with
     | Some p -> p
@@ -1110,6 +1114,181 @@ let http_do_request req =
       Unix.close fd;
       { hrp_status = status; hrp_body = body; hrp_headers = hdrs }
 
+let env_opt k = try Some (Unix.getenv k) with Not_found -> None
+
+let env_lookup it k =
+  match Hashtbl.find_opt it.env_overrides k with
+  | Some v -> v
+  | None -> env_opt k
+
+let json_escape_str s =
+  let buf = Buffer.create (String.length s + 2) in
+  Buffer.add_char buf '"';
+  String.iter
+    (fun c ->
+       match c with
+       | '"' -> Buffer.add_string buf "\\\""
+       | '\\' -> Buffer.add_string buf "\\\\"
+       | '\n' -> Buffer.add_string buf "\\n"
+       | '\r' -> Buffer.add_string buf "\\r"
+       | '\t' -> Buffer.add_string buf "\\t"
+       | c when Char.code c < 0x20 ->
+           Buffer.add_string buf (Printf.sprintf "\\u%04x" (Char.code c))
+       | c -> Buffer.add_char buf c)
+    s;
+  Buffer.add_char buf '"';
+  Buffer.contents buf
+
+let json_string_array parts =
+  "[" ^ String.concat "," (List.map json_escape_str parts) ^ "]"
+
+let json_kv_array pairs =
+  "["
+  ^ String.concat ","
+      (List.map
+         (fun (k, v) ->
+            "{\"key\":" ^ json_escape_str k ^ ",\"value\":" ^ json_escape_str v ^ "}")
+         pairs)
+  ^ "]"
+
+let split_keep_empty s sep =
+  let n = String.length s in
+  let rec loop i acc =
+    if i > n then List.rev acc
+    else begin
+      let j =
+        try String.index_from s i sep
+        with Not_found -> n + 1
+      in
+      if j > n then List.rev (String.sub s i (n - i) :: acc)
+      else loop (j + 1) (String.sub s i (j - i) :: acc)
+    end
+  in
+  loop 0 []
+
+let parse_json_string_array s =
+  let n = String.length s in
+  let pos = ref 0 in
+  let skip_ws () =
+    while !pos < n &&
+          (s.[!pos] = ' ' || s.[!pos] = '\t' || s.[!pos] = '\n' || s.[!pos] = '\r')
+    do incr pos done
+  in
+  let parse_string () =
+    if !pos >= n || s.[!pos] <> '"' then None
+    else begin
+      incr pos;
+      let buf = Buffer.create 32 in
+      let ok = ref true in
+      let closed = ref false in
+      while !ok && not !closed && !pos < n do
+        let c = s.[!pos] in
+        if c = '"' then begin
+          incr pos;
+          closed := true
+        end
+        else if c = '\\' then begin
+          incr pos;
+          if !pos >= n then ok := false
+          else begin
+            (match s.[!pos] with
+             | '"' -> Buffer.add_char buf '"'
+             | '\\' -> Buffer.add_char buf '\\'
+             | '/' -> Buffer.add_char buf '/'
+             | 'b' -> Buffer.add_char buf '\008'
+             | 'f' -> Buffer.add_char buf '\012'
+             | 'n' -> Buffer.add_char buf '\n'
+             | 'r' -> Buffer.add_char buf '\r'
+             | 't' -> Buffer.add_char buf '\t'
+             | 'u' ->
+                 if !pos + 4 >= n then ok := false
+                 else begin
+                   let hex = String.sub s (!pos + 1) 4 in
+                   let valid =
+                     try
+                       ignore (int_of_string ("0x" ^ hex));
+                       true
+                     with _ -> false
+                   in
+                   if not valid then ok := false
+                   else begin
+                     let cp0 = int_of_string ("0x" ^ hex) in
+                     pos := !pos + 4;
+                     let cp =
+                       if cp0 >= 0xD800 && cp0 <= 0xDBFF &&
+                          !pos + 6 < n && s.[!pos + 1] = '\\' && s.[!pos + 2] = 'u'
+                       then begin
+                         let hex2 = String.sub s (!pos + 3) 4 in
+                         let cp1 =
+                           try int_of_string ("0x" ^ hex2) with _ -> -1
+                         in
+                         if cp1 >= 0xDC00 && cp1 <= 0xDFFF then begin
+                           pos := !pos + 6;
+                           0x10000 + ((cp0 - 0xD800) lsl 10) + (cp1 - 0xDC00)
+                         end
+                         else cp0
+                       end
+                       else cp0
+                     in
+                     if cp < 0x80 then Buffer.add_char buf (Char.chr cp)
+                     else if cp < 0x800 then begin
+                       Buffer.add_char buf (Char.chr (0xC0 lor (cp lsr 6)));
+                       Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F)))
+                     end
+                     else if cp < 0x10000 then begin
+                       Buffer.add_char buf (Char.chr (0xE0 lor (cp lsr 12)));
+                       Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 6) land 0x3F)));
+                       Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F)))
+                     end
+                     else begin
+                       Buffer.add_char buf (Char.chr (0xF0 lor (cp lsr 18)));
+                       Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 12) land 0x3F)));
+                       Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 6) land 0x3F)));
+                       Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F)))
+                     end
+                   end
+                 end
+             | _ -> ok := false);
+            incr pos
+          end
+        end
+        else begin
+          Buffer.add_char buf c;
+          incr pos
+        end
+      done;
+      if !ok && !closed then Some (Buffer.contents buf) else None
+    end
+  in
+  skip_ws ();
+  if !pos >= n || s.[!pos] <> '[' then None
+  else begin
+    incr pos;
+    skip_ws ();
+    let rec loop acc =
+      if !pos < n && s.[!pos] = ']' then begin
+        incr pos;
+        Some (List.rev acc)
+      end
+      else
+        match parse_string () with
+        | None -> None
+        | Some item ->
+            skip_ws ();
+            if !pos < n && s.[!pos] = ',' then begin
+              incr pos;
+              skip_ws ();
+              loop (item :: acc)
+            end
+            else if !pos < n && s.[!pos] = ']' then begin
+              incr pos;
+              Some (List.rev (item :: acc))
+            end
+            else None
+    in
+    loop []
+  end
+
 let rec exec it fsig args =
   it.depth := !(it.depth) + 1;
   if !(it.depth) > 1024 then begin
@@ -1514,6 +1693,29 @@ and call_builtin it name args =
        | None -> ());
       VInt 0L
     end
+  in
+  let env_xdg_home key subdir =
+    let from_key =
+      match env_lookup it key with Some v when v <> "" -> Some v | _ -> None
+    in
+    match from_key with
+    | Some v -> fmt_new it v
+    | None ->
+        (match env_lookup it "HOME" with
+         | None -> VInt 0L
+         | Some home ->
+             let home = if home = "" then "/" else home in
+             let joined =
+               if String.length home > 0 && home.[String.length home - 1] = '/'
+               then home ^ subdir
+               else home ^ "/" ^ subdir
+             in
+             fmt_new it joined)
+  in
+  let env_xdg_dirs key default =
+    match env_lookup it key with
+    | Some v when v <> "" -> fmt_new it v
+    | _ -> fmt_new it default
   in
   let result =
     match name with
@@ -1981,6 +2183,153 @@ and call_builtin it name args =
         | None -> 0
       in
       VInt (Int64.of_int n)
+  | "sa_env_get" ->
+      let klen = Int64.to_int (to_int64 (need 1)) in
+      let key = bytes_of_ptr it (need 0) klen in
+      if key = "" || String.contains key '\000' || String.contains key '='
+      then VInt 0L
+      else (match env_lookup it key with
+            | Some v -> fmt_new it v
+            | None -> VInt 0L)
+  | "sa_env_has" ->
+      let klen = Int64.to_int (to_int64 (need 1)) in
+      let key = bytes_of_ptr it (need 0) klen in
+      if key = "" || String.contains key '\000' || String.contains key '='
+      then VInt 1L
+      else (match env_lookup it key with
+            | Some _ -> VInt 0L
+            | None -> VInt 3L)
+  | "sa_env_set_var" ->
+      let klen = Int64.to_int (to_int64 (need 1)) in
+      let vlen = Int64.to_int (to_int64 (need 3)) in
+      let key = bytes_of_ptr it (need 0) klen in
+      let value = bytes_of_ptr it (need 2) vlen in
+      if key = "" || String.contains key '\000' || String.contains key '='
+      then VInt 1L
+      else begin
+        Hashtbl.replace it.env_overrides key (Some value);
+        VInt 0L
+      end
+  | "sa_env_remove_var" ->
+      let klen = Int64.to_int (to_int64 (need 1)) in
+      let key = bytes_of_ptr it (need 0) klen in
+      if key = "" || String.contains key '\000' || String.contains key '='
+      then VInt 1L
+      else begin
+        Hashtbl.replace it.env_overrides key None;
+        VInt 0L
+      end
+  | "sa_env_current_dir" ->
+      fmt_new it (try Unix.getcwd () with _ -> "")
+  | "sa_env_set_current_dir" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let path = bytes_of_ptr it (need 0) plen in
+      (try Unix.chdir path; VInt 0L with _ -> VInt 3L)
+  | "sa_env_temp_dir" ->
+      let pick k =
+        match env_lookup it k with Some v when v <> "" -> Some v | _ -> None
+      in
+      fmt_new it
+        (match pick "TMPDIR" with
+         | Some v -> v
+         | None ->
+             (match pick "TMP" with
+              | Some v -> v
+              | None ->
+                  (match pick "TEMP" with Some v -> v | None -> "/tmp")))
+  | "sa_env_current_exe" ->
+      fmt_new it (try Unix.readlink "/proc/self/exe" with _ -> "")
+  | "sa_env_home_dir" ->
+      (match env_lookup it "HOME" with
+       | Some v -> fmt_new it v
+       | None -> VInt 0L)
+  | "sa_env_args_json" ->
+      let raw =
+        try
+          let ic = open_in_bin "/proc/self/cmdline" in
+          let n = in_channel_length ic in
+          let s = really_input_string ic n in
+          close_in ic;
+          s
+        with _ -> ""
+      in
+      let args = List.filter (fun x -> x <> "") (String.split_on_char '\000' raw) in
+      fmt_new it (json_string_array args)
+  | "sa_env_argc" ->
+      let raw =
+        try
+          let ic = open_in_bin "/proc/self/cmdline" in
+          let n = in_channel_length ic in
+          let s = really_input_string ic n in
+          close_in ic;
+          s
+        with _ -> ""
+      in
+      let args = List.filter (fun x -> x <> "") (String.split_on_char '\000' raw) in
+      VInt (Int64.of_int (List.length args))
+  | "sa_env_vars_json" ->
+      let base =
+        List.filter_map
+          (fun e ->
+             match String.index_opt e '=' with
+             | Some i when i > 0 ->
+                 let k = String.sub e 0 i in
+                 (match Hashtbl.find_opt it.env_overrides k with
+                  | Some (Some v) -> Some (k, v)
+                  | Some None -> None
+                  | None ->
+                      Some (k, String.sub e (i + 1) (String.length e - i - 1)))
+             | _ -> None)
+          (Array.to_list (Unix.environment ()))
+      in
+      let base_keys = List.map fst base in
+      let extra =
+        Hashtbl.fold
+          (fun k vo acc ->
+             match vo with
+             | Some v when not (List.mem k base_keys) -> (k, v) :: acc
+             | _ -> acc)
+          it.env_overrides []
+      in
+      fmt_new it (json_kv_array (base @ extra))
+  | "sa_env_split_paths_json" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let input = bytes_of_ptr it (need 0) plen in
+      fmt_new it (json_string_array (split_keep_empty input ':'))
+  | "sa_env_join_paths_json" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let input = bytes_of_ptr it (need 0) plen in
+      (match parse_json_string_array input with
+       | None -> VInt 0L
+       | Some parts ->
+           if List.exists (fun x -> String.contains x '\000') parts then VInt 0L
+           else fmt_new it (String.concat ":" parts))
+  | "sa_env_xdg_data_home_dir" ->
+      env_xdg_home "XDG_DATA_HOME" ".local/share"
+  | "sa_env_xdg_config_home_dir" ->
+      env_xdg_home "XDG_CONFIG_HOME" ".config"
+  | "sa_env_xdg_state_home_dir" ->
+      env_xdg_home "XDG_STATE_HOME" ".local/state"
+  | "sa_env_xdg_cache_home_dir" ->
+      env_xdg_home "XDG_CACHE_HOME" ".cache"
+  | "sa_env_xdg_data_dirs" ->
+      env_xdg_dirs "XDG_DATA_DIRS" "/usr/local/share/:/usr/share/"
+  | "sa_env_xdg_config_dirs" ->
+      env_xdg_dirs "XDG_CONFIG_DIRS" "/etc/xdg"
+  | "sa_env_buffer_data" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> intern_text it s
+       | None -> null_ptr)
+  | "sa_env_buffer_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> VInt (Int64.of_int (String.length s))
+       | None -> VInt 0L)
+  | "sa_env_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.fmt_buffers h;
+      VInt 0L
   | "sa_io_stdin" -> VInt 1L
   | "sa_io_stdout" -> VInt 2L
   | "sa_io_stderr" -> VInt 3L
