@@ -136,6 +136,8 @@ type interp = {
   overlay : ((int * int64), tvalue) Hashtbl.t;
   const_ids : (string, int) Hashtbl.t;
   fmt_buffers : (int, string) Hashtbl.t;
+  bytes_buffers : (int, string ref) Hashtbl.t;
+  tl_cells : (int64, tvalue) Hashtbl.t;
   handles : (int, string) Hashtbl.t;
   ee_listeners : (int, (string * int) list) Hashtbl.t;
   cb_handles : (int, tvalue) Hashtbl.t;
@@ -196,6 +198,8 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       overlay = Hashtbl.create 32;
       const_ids = Hashtbl.create 16;
       fmt_buffers = Hashtbl.create 8;
+      bytes_buffers = Hashtbl.create 8;
+      tl_cells = Hashtbl.create 8;
       handles = Hashtbl.create 8;
       ee_listeners = Hashtbl.create 8;
       cb_handles = Hashtbl.create 8;
@@ -2189,6 +2193,90 @@ let net_error_code_name = function
   | 22 -> "broken_pipe" | 23 -> "already_exists" | 24 -> "interrupted"
   | 25 -> "unexpected_eof" | 26 -> "invalid_data" | 27 -> "network_down"
   | 28 -> "write_zero" | _ -> "unknown"
+
+
+let base64url_encode (data : string) : string =
+  let tbl =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+  in
+  let n = String.length data in
+  let out = Buffer.create (((n + 2) / 3) * 4) in
+  let i = ref 0 in
+  while !i + 3 <= n do
+    let b0 = Char.code data.[!i] in
+    let b1 = Char.code data.[!i + 1] in
+    let b2 = Char.code data.[!i + 2] in
+    Buffer.add_char out tbl.[b0 lsr 2];
+    Buffer.add_char out tbl.[((b0 land 3) lsl 4) lor (b1 lsr 4)];
+    Buffer.add_char out tbl.[((b1 land 15) lsl 2) lor (b2 lsr 6)];
+    Buffer.add_char out tbl.[b2 land 63];
+    i := !i + 3
+  done;
+  let rem = n - !i in
+  if rem = 1 then begin
+    let b0 = Char.code data.[!i] in
+    Buffer.add_char out tbl.[b0 lsr 2];
+    Buffer.add_char out tbl.[(b0 land 3) lsl 4]
+  end else if rem = 2 then begin
+    let b0 = Char.code data.[!i] in
+    let b1 = Char.code data.[!i + 1] in
+    Buffer.add_char out tbl.[b0 lsr 2];
+    Buffer.add_char out tbl.[((b0 land 3) lsl 4) lor (b1 lsr 4)];
+    Buffer.add_char out tbl.[(b1 land 15) lsl 2]
+  end;
+  Buffer.contents out
+
+let base64url_decode (data : string) : string option =
+  let n = String.length data in
+  if n mod 4 = 1 then None
+  else begin
+    let valof ch =
+      match ch with
+      | 'A' .. 'Z' -> Char.code ch - 65
+      | 'a' .. 'z' -> Char.code ch - 71
+      | '0' .. '9' -> Char.code ch + 4
+      | '-' -> 62
+      | '_' -> 63
+      | _ -> -1
+    in
+    let out = Buffer.create (n * 3 / 4 + 3) in
+    let bad = ref false in
+    let i = ref 0 in
+    while !i < n && not !bad do
+      let rem = n - !i in
+      if rem >= 4 then begin
+        let v0 = valof data.[!i] in
+        let v1 = valof data.[!i + 1] in
+        let v2 = valof data.[!i + 2] in
+        let v3 = valof data.[!i + 3] in
+        if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 then bad := true
+        else begin
+          Buffer.add_char out (Char.chr ((v0 lsl 2) lor (v1 lsr 4)));
+          Buffer.add_char out (Char.chr (((v1 land 15) lsl 4) lor (v2 lsr 2)));
+          Buffer.add_char out (Char.chr (((v2 land 3) lsl 6) lor v3))
+        end;
+        i := !i + 4
+      end else if rem = 3 then begin
+        let v0 = valof data.[!i] in
+        let v1 = valof data.[!i + 1] in
+        let v2 = valof data.[!i + 2] in
+        if v0 < 0 || v1 < 0 || v2 < 0 then bad := true
+        else begin
+          Buffer.add_char out (Char.chr ((v0 lsl 2) lor (v1 lsr 4)));
+          Buffer.add_char out (Char.chr (((v1 land 15) lsl 4) lor (v2 lsr 2)))
+        end;
+        i := n
+      end else if rem = 2 then begin
+        let v0 = valof data.[!i] in
+        let v1 = valof data.[!i + 1] in
+        if v0 < 0 || v1 < 0 then bad := true
+        else
+          Buffer.add_char out (Char.chr ((v0 lsl 2) lor (v1 lsr 4)));
+        i := n
+      end else bad := true
+    done;
+    if !bad then None else Some (Buffer.contents out)
+  end
 
 let base64_encode s =
   let table =
@@ -8278,6 +8366,161 @@ and call_builtin it name args =
               mem_store it (need 4) U64 (VInt (Int64.of_int ah));
               VInt 0L
             with _ -> VInt 6L))
+  | "sa_host_is_bun" -> VInt 0L
+  | "sa_thread_local_supported" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 0) U32 (VInt 1L);
+        VInt 0L
+      end
+  | "sa_thread_local_slot" ->
+      let key = to_int64 (need 0) in
+      (match Hashtbl.find_opt it.tl_cells key with
+       | Some v -> v
+       | None ->
+           let id = !(it.next_block) in
+           incr it.next_block;
+           Hashtbl.replace it.blocks id (Bytes.create 8);
+           let v = VPtr (id, 0L) in
+           Hashtbl.replace it.tl_cells key v;
+           v)
+  | "sa_crypto_random_bytes" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      if len = 0 then VInt 0L
+      else if to_int64 (need 0) = 0L then VInt 1L
+      else
+        (try
+           let ic = open_in_bin "/dev/urandom" in
+           let data = really_input_string ic len in
+           close_in ic;
+           mem_copy_in it (need 0) data;
+           VInt 0L
+         with _ -> VInt 6L)
+  | "sa_crypto_timing_safe_equal" ->
+      if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) U32 (VInt 0L);
+        let alen = Int64.to_int (to_int64 (need 1)) in
+        let blen = Int64.to_int (to_int64 (need 3)) in
+        (try
+           let a = bytes_of_ptr it (need 0) alen in
+           let b = bytes_of_ptr it (need 2) blen in
+           if alen = blen && a = b then
+             mem_store it (need 4) U32 (VInt 1L);
+           VInt 0L
+         with _ -> VInt 1L)
+      end
+  | "sa_base64url_encode" ->
+      let dlen = Int64.to_int (to_int64 (need 1)) in
+      let cap = Int64.to_int (to_int64 (need 3)) in
+      if to_int64 (need 4) = 0L then VInt 1L
+      else
+        (try
+           let data = bytes_of_ptr it (need 0) dlen in
+           let enc = base64url_encode data in
+           mem_store it (need 4) U64 (VInt (Int64.of_int (String.length enc)));
+           if String.length enc > cap then VInt 9L
+           else if to_int64 (need 2) = 0L then VInt 1L
+           else begin
+             mem_copy_in it (need 2) enc;
+             VInt 0L
+           end
+         with _ -> VInt 1L)
+  | "sa_base64url_decode" ->
+      let dlen0 = Int64.to_int (to_int64 (need 1)) in
+      let cap = Int64.to_int (to_int64 (need 3)) in
+      if to_int64 (need 4) = 0L then VInt 1L
+      else
+        (try
+           let raw = bytes_of_ptr it (need 0) dlen0 in
+           let data =
+             let n = ref (String.length raw) in
+             while !n > 0 && raw.[!n - 1] = '=' do decr n done;
+             String.sub raw 0 !n
+           in
+           match base64url_decode data with
+           | None -> VInt 1L
+           | Some dec ->
+               mem_store it (need 4) U64
+                 (VInt (Int64.of_int (String.length dec)));
+               if String.length dec > cap then VInt 9L
+               else if to_int64 (need 2) = 0L then VInt 1L
+               else begin
+                 mem_copy_in it (need 2) dec;
+                 VInt 0L
+               end
+         with _ -> VInt 1L)
+  | "sa_bytes_buffer_new" ->
+      let h = !(it.fs_next) in
+      incr it.fs_next;
+      Hashtbl.replace it.bytes_buffers h (ref "");
+      VInt (Int64.of_int h)
+  | "sa_bytes_buffer_append" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.bytes_buffers h with
+       | None -> VInt 2L
+       | Some r ->
+           (try
+              let dlen = Int64.to_int (to_int64 (need 2)) in
+              r := !r ^ bytes_of_ptr it (need 1) dlen;
+              VInt 0L
+            with _ -> VInt 1L))
+  | "sa_bytes_buffer_append_byte" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.bytes_buffers h with
+       | None -> VInt 2L
+       | Some r ->
+           r := !r ^ String.make 1 (Char.chr (Int64.to_int (to_int64 (need 1)) land 0xFF));
+           VInt 0L)
+  | "sa_bytes_buffer_data" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.bytes_buffers h with
+       | Some r when String.length !r > 0 -> intern_text it !r
+       | _ -> null_ptr)
+  | "sa_bytes_buffer_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.bytes_buffers h with
+       | Some r -> VInt (Int64.of_int (String.length !r))
+       | None -> VInt 0L)
+  | "sa_bytes_buffer_clear" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.bytes_buffers h with
+       | None -> VInt 2L
+       | Some r -> r := ""; VInt 0L)
+  | "sa_bytes_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.bytes_buffers h then begin
+        Hashtbl.remove it.bytes_buffers h;
+        VInt 0L
+      end else VInt 2L
+  | "sa_fmt_buffer_write_to" ->
+      let bh = Int64.to_int (to_int64 (need 0)) in
+      let wh = to_int64 (need 1) in
+      (match Hashtbl.find_opt it.fmt_buffers bh with
+       | None -> VInt 2L
+       | Some data ->
+           let write_all_fd fd =
+             let buf = Bytes.of_string data in
+             let rec go off =
+               if off < String.length data then begin
+                 let n = Unix.write fd buf off (String.length data - off) in
+                 if n <= 0 then raise (Unix.Unix_error (Unix.EIO, "write_to", ""));
+                 go (off + n)
+               end
+             in
+             go 0
+           in
+           (try
+              if wh = 1L then it.stdout_cb data
+              else if wh = 2L then it.stderr_cb data
+              else if wh = 0L then raise Not_found
+              else
+                (match net_fd_of_handle it wh with
+                 | Some fd -> write_all_fd fd
+                 | None -> raise Not_found);
+              VInt 0L
+            with Unix.Unix_error _ -> VInt 6L
+                 | Not_found -> VInt 2L))
   | "sa_std_net_error_code_from_status" ->
       VInt (Int64.of_int (net_error_code_from_status (Int64.to_int (to_int64 (need 0)))))
   | "sa_std_net_error_code_from_posix_errno" ->
