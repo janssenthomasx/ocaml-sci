@@ -13855,8 +13855,15 @@ and call_builtin it name args =
         mem_store it (need 0) U32 (VInt 1L);
         VInt 0L
       end
-  | "sa_std_quic_supported" | "sa_std_http3_supported" | "sa_std_dtls_supported" |
-    "sa_std_http2_supported" ->
+  | "sa_std_http2_supported" ->
+      (* native h2c client is implemented (interp+ASM); sci reports the
+         dlopen libnghttp2 availability, null out -> ERR_INVALID_ARGUMENT=1 *)
+      if to_int64 (need 0) = 0L then VInt 1L
+      else begin
+        mem_store it (need 0) U32 (VInt 1L);
+        VInt 0L
+      end
+  | "sa_std_quic_supported" | "sa_std_http3_supported" | "sa_std_dtls_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
         mem_store it (need 0) U32 (VInt 0L);
@@ -14405,7 +14412,8 @@ and call_builtin it name args =
     "sa_std_tls_client_status_json" |
     "sa_std_http2_constants_json" | "sa_std_http2_get_default_settings_json" |
     "sa_std_http2_sensitive_headers" | "sa_std_ws_client_status_json" ->
-      if to_int64 (need 0) = 0L then VInt (-22L)
+      if to_int64 (need 0) = 0L
+      then VInt (if name = "sa_std_http2_status_json" then 1L else -22L)
       else begin
         mem_store it (need 0) U64 (VInt 0L);
         let (fam, text) =
@@ -14430,7 +14438,7 @@ and call_builtin it name args =
                Tls_server.status_json ())
           | "sa_std_http2_status_json" ->
               ("http2",
-               "{\"module\":\"http2\",\"backend\":\"libnghttp2\",\"supported\":false,\"protocolMachine\":true,\"exports\":[\"client_request\",\"supported\",\"status\",\"version\",\"getDefaultSettings\",\"getPackedSettings\",\"getUnpackedSettings\",\"performServerHandshake\",\"constants\",\"sensitiveHeaders\"]}")
+               "{\"module\":\"http2\",\"backend\":\"libnghttp2\",\"supported\":true,\"protocolMachine\":true,\"exports\":[\"client_request\",\"supported\",\"status\",\"version\",\"getDefaultSettings\",\"getPackedSettings\",\"getUnpackedSettings\",\"performServerHandshake\",\"constants\",\"sensitiveHeaders\"]}")
           | "sa_std_http2_constants_json" ->
               ("http2",
                "{\"NGHTTP2_NV_FLAG_NONE\":0,\"NGHTTP2_NV_FLAG_NO_INDEX\":1,\"NGHTTP2_NV_FLAG_NO_EMIT_NAME\":2,\"NGHTTP2_NV_FLAG_NO_EMIT_VALUE\":4,\"NGHTTP2_NV_FLAG_NO_NEVER_INDEX\":8,\"FRAME_SETTINGS\":4,\"FRAME_HEADERS\":1,\"FRAME_DATA\":0,\"FRAME_PING\":6,\"FRAME_GOAWAY\":7,\"FRAME_WINDOW_UPDATE\":8,\"FRAME_PRIORITY\":2,\"FRAME_RST_STREAM\":3,\"FLAG_ACK\":1,\"FLAG_END_STREAM\":1,\"FLAG_END_HEADERS\":4,\"DEFAULT_HEADER_TABLE_SIZE\":4096,\"DEFAULT_MAX_CONCURRENT_STREAMS\":4294967295,\"DEFAULT_INITIAL_WINDOW_SIZE\":65535,\"DEFAULT_MAX_FRAME_SIZE\":16384,\"NGHTTP2_SETTINGS_ENABLE_PUSH\":2,\"NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE\":4,\"HTTP_STATUS_OK\":200,\"HTTP2_HEADER_PATH\":\":path\",\"HTTP2_METHOD_GET\":\"GET\"}")

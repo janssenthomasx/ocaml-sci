@@ -3735,7 +3735,12 @@ L_E:\n\
     c = call @chk(v, 0)\n\
     cnt = add cnt, c\n\
     !c\n\
+    !v\n\    v = load slot+0 as u32\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
     !v\n\
+
     v = call @sa_std_dtls_supported(&slot)\n\
     c = call @chk(v, 0)\n\
     cnt = add cnt, c\n\
@@ -3805,7 +3810,7 @@ L_E:\n\
     cnt = add cnt, c\n\
     !c\n\
     !v\n\
-    ok = eq cnt, 15\n\
+    ok = eq cnt, 16\n\
     !cnt\n\
     !slot\n\
     br ok -> L_Y, L_N\n\
