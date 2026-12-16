@@ -6257,6 +6257,7 @@ let http_do_request_once req =
           (Unix.gethostbyname connect_host).Unix.h_addr_list.(0)
       in
       let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      (try
       Unix.connect fd (Unix.ADDR_INET (addr, connect_port));
       let headers =
         let base = List.rev !(req.hr_headers) in
@@ -6334,6 +6335,7 @@ let http_do_request_once req =
       in
       Unix.close fd;
       { hrp_status = status; hrp_body = body; hrp_headers = hdrs }
+       with e -> (try Unix.close fd with _ -> ()); raise e)
 
 (* sci httpRequestExec retry wrapper (sa_http_client/exec.zig): up to
    5 retries (6 attempts) on 429/5xx and transient transport errors,
