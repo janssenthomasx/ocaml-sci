@@ -14200,7 +14200,742 @@ let test_keyring () =
       0 ""
   end
 
+let test_tree_sitter () =
+  let dir =
+    let b = Filename.temp_file "tsfake" "" in
+    (try Sys.remove b with _ -> ());
+    Unix.mkdir b 0o755;
+    b
+  in
+  let c_path = Filename.concat dir "fake_ts.c" in
+  let oc = open_out c_path in
+  output_string oc {|/* Fake libtree-sitter core + grammar fixture for batch-A tests,
+ * modelled on the fake libsecret fixture in test/test_sci.ml
+ * (test_keyring): compiled to a temp dir at test time and injected
+ * through SA_TREE_SITTER_DIR, so tests never need (or touch) a real
+ * tree-sitter install.  This machine has no libtree-sitter; the
+ * fixture is how the dlopen path gets exercised at all.
+ *
+ * Build (test harness does this; see README test plan):
+ *   cc -shared -fPIC -o $DIR/libtree-sitter.so fake_libtree_sitter.c
+ *   cc -shared -fPIC -DFAKE_GRAMMAR -o $DIR/libtree-sitter-typescript.so \
+ *      fake_libtree_sitter.c
+ *   cc -shared -fPIC -DFAKE_GRAMMAR -DFAKE_ABI=12 \
+ *      -o $DIR/libtree-sitter-oldabi.so fake_libtree_sitter.c
+ * Then SA_TREE_SITTER_DIR=$DIR.  Grammar symbol name must match the
+ * file: tree_sitter_typescript / tree_sitter_oldabi -- rename via
+ * -DFAKE_LANG=oldabi if the harness wants both from one source.
+ *
+ * The fake tree is canned and deterministic, shaped like parsing
+ *   function add(a) { return a; }
+ * regardless of the actual source (byte ranges are clamped to the
+ * source length; node_text therefore slices the real source at
+ * canned offsets -- tests should use a source at least 29 bytes and
+ * assert on types/counts/sexp, or use exactly the canned source
+ * when asserting text).  Special cases:
+ *   - source containing "!!"  -> root has_error=1 and a MISSING
+ *     child appears (is_missing=1, zero-width at end of root);
+ *   - parse with no language  -> NULL (drives ERR_INVALID);
+ *   - language ABI = FAKE_ABI (default 14; 12 drives the
+ *     ERR_UNSUPPORTED ABI gate in parser_set_language).
+ *
+ * Fidelity limits: this validates our stub/interp wiring (dlopen,
+ * dlsym, registries, status codes, out slots, copyOut), not real
+ * grammar behaviour.  Node identity is the node struct pointer;
+ * context[] is zeroed.  Points are computed from the stored source
+ * by scanning for '\n', column in bytes, like the real core.
+ */
+
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  uint32_t context[4];
+  const void *id;
+  const void *tree;
+} TSNode;
+
+typedef struct {
+  uint32_t row;
+  uint32_t column;
+} TSPoint;
+
+#ifndef FAKE_ABI
+#define FAKE_ABI 14
+#endif
+
+#ifdef FAKE_GRAMMAR
+
+/* ---- grammar side: one language object, ABI version in-band ---- */
+static const uint32_t fake_lang_abi = FAKE_ABI;
+
+#ifndef FAKE_LANG
+#define FAKE_LANG typescript
+#endif
+#define CAT_(a, b) a##b
+#define CAT(a, b) CAT_(a, b)
+const void *CAT(tree_sitter_, FAKE_LANG)(void) { return &fake_lang_abi; }
+
+#else /* core side */
+
+struct fake_node {
+  const char *type;
+  uint32_t start, end;
+  int named, missing, has_error;
+  const char *field; /* field name in parent, or NULL */
+  struct fake_node *parent;
+  struct fake_node *children[8];
+  uint32_t child_count;
+};
+
+struct fake_tree {
+  char *source;
+  uint32_t source_len;
+  struct fake_node *root;
+  struct fake_node pool[16];
+  int pool_used;
+};
+
+struct fake_parser {
+  const void *lang;
+};
+
+static struct fake_node *new_node(struct fake_tree *t, const char *type,
+                                  uint32_t start, uint32_t end, int named,
+                                  const char *field,
+                                  struct fake_node *parent)
+{
+  struct fake_node *n = &t->pool[t->pool_used++];
+  memset(n, 0, sizeof(*n));
+  n->type = type;
+  n->start = start > t->source_len ? t->source_len : start;
+  n->end = end > t->source_len ? t->source_len : end;
+  if (n->end < n->start) n->end = n->start;
+  n->named = named;
+  n->field = field;
+  n->parent = parent;
+  if (parent) parent->children[parent->child_count++] = n;
+  return n;
+}
+
+static TSNode wrap(const struct fake_tree *t, const struct fake_node *n)
+{
+  TSNode r;
+  memset(&r, 0, sizeof(r));
+  r.id = n;
+  r.tree = t;
+  return r;
+}
+
+static const struct fake_node *unwrap(TSNode n)
+{
+  return (const struct fake_node *)n.id;
+}
+
+void *ts_parser_new(void) { return calloc(1, sizeof(struct fake_parser)); }
+void ts_parser_delete(void *p) { free(p); }
+
+int ts_parser_set_language(void *p, const void *lang)
+{
+  ((struct fake_parser *)p)->lang = lang;
+  return lang != NULL;
+}
+
+uint32_t ts_language_version(const void *lang)
+{
+  return lang ? *(const uint32_t *)lang : 0;
+}
+
+void *ts_parser_parse_string(void *p, const void *old_tree,
+                             const char *src, uint32_t len)
+{
+  struct fake_tree *t;
+  struct fake_node *root, *fn, *body;
+  int bad;
+  (void)old_tree;
+  if (!((struct fake_parser *)p)->lang) return NULL;
+  t = calloc(1, sizeof(*t));
+  if (!t) return NULL;
+  t->source = malloc(len ? len : 1);
+  memcpy(t->source, src, len);
+  t->source_len = len;
+  bad = len >= 2 && memmem(src, len, "!!", 2) != NULL;
+  /* program[0,len) > function_declaration[0,29) >
+   *   "function"[0,8) name:identifier[9,12) parameters[12,15)
+   *   body:statement_block[16,29) > return_statement[18,27) */
+  root = new_node(t, "program", 0, len, 1, NULL, NULL);
+  root->has_error = bad;
+  fn = new_node(t, "function_declaration", 0, 29, 1, NULL, root);
+  new_node(t, "function", 0, 8, 0, NULL, fn);
+  new_node(t, "identifier", 9, 12, 1, "name", fn);
+  new_node(t, "formal_parameters", 12, 15, 1, "parameters", fn);
+  body = new_node(t, "statement_block", 16, 29, 1, "body", fn);
+  new_node(t, "return_statement", 18, 27, 1, NULL, body);
+  if (bad) {
+    struct fake_node *m = new_node(t, "}", len, len, 0, NULL, root);
+    m->missing = 1;
+  }
+  t->root = root;
+  return t;
+}
+
+void ts_tree_delete(void *tree)
+{
+  struct fake_tree *t = tree;
+  if (!t) return;
+  free(t->source);
+  free(t);
+}
+
+TSNode ts_tree_root_node(const void *tree)
+{
+  const struct fake_tree *t = tree;
+  return wrap(t, t->root);
+}
+
+char *ts_node_string(TSNode n)
+{
+  (void)n;
+  return strdup("(program (function_declaration "
+                "name: (identifier) parameters: (formal_parameters) "
+                "body: (statement_block (return_statement))))");
+}
+
+const char *ts_node_type(TSNode n) { return unwrap(n)->type; }
+int ts_node_is_null(TSNode n) { return n.id == NULL; }
+uint32_t ts_node_child_count(TSNode n) { return unwrap(n)->child_count; }
+
+uint32_t ts_node_named_child_count(TSNode n)
+{
+  const struct fake_node *node = unwrap(n);
+  uint32_t i, c = 0;
+  for (i = 0; i < node->child_count; i++)
+    if (node->children[i]->named) c++;
+  return c;
+}
+
+TSNode ts_node_child(TSNode n, uint32_t i)
+{
+  const struct fake_node *node = unwrap(n);
+  if (i >= node->child_count) return wrap(n.tree, NULL);
+  return wrap(n.tree, node->children[i]);
+}
+
+TSNode ts_node_named_child(TSNode n, uint32_t i)
+{
+  const struct fake_node *node = unwrap(n);
+  uint32_t j;
+  for (j = 0; j < node->child_count; j++) {
+    if (!node->children[j]->named) continue;
+    if (i == 0) return wrap(n.tree, node->children[j]);
+    i--;
+  }
+  return wrap(n.tree, NULL);
+}
+
+TSNode ts_node_child_by_field_name(TSNode n, const char *field,
+                                   uint32_t len)
+{
+  const struct fake_node *node = unwrap(n);
+  uint32_t i;
+  for (i = 0; i < node->child_count; i++) {
+    const char *f = node->children[i]->field;
+    if (f && strlen(f) == len && memcmp(f, field, len) == 0)
+      return wrap(n.tree, node->children[i]);
+  }
+  return wrap(n.tree, NULL);
+}
+
+uint32_t ts_node_start_byte(TSNode n) { return unwrap(n)->start; }
+uint32_t ts_node_end_byte(TSNode n) { return unwrap(n)->end; }
+
+TSNode ts_node_parent(TSNode n)
+{
+  return wrap(n.tree, unwrap(n)->parent);
+}
+
+int ts_node_is_named(TSNode n) { return unwrap(n)->named; }
+int ts_node_is_missing(TSNode n) { return unwrap(n)->missing; }
+
+int ts_node_has_error(TSNode n)
+{
+  const struct fake_node *node = unwrap(n);
+  uint32_t i;
+  if (node->has_error || node->missing) return 1;
+  for (i = 0; i < node->child_count; i++)
+    if (ts_node_has_error(wrap(n.tree, node->children[i]))) return 1;
+  return 0;
+}
+
+static TSPoint point_at(TSNode n, uint32_t byte)
+{
+  const struct fake_tree *t = n.tree;
+  TSPoint pt = {0, 0};
+  uint32_t i;
+  for (i = 0; i < byte && i < t->source_len; i++) {
+    if (t->source[i] == '\n') {
+      pt.row++;
+      pt.column = 0;
+    } else {
+      pt.column++;
+    }
+  }
+  return pt;
+}
+
+TSPoint ts_node_start_point(TSNode n)
+{
+  return point_at(n, unwrap(n)->start);
+}
+
+TSPoint ts_node_end_point(TSNode n)
+{
+  return point_at(n, unwrap(n)->end);
+}
+
+#endif /* FAKE_GRAMMAR */
+|};
+  close_out oc;
+  let build args out =
+    Sys.command
+      (Printf.sprintf "cc -shared -fPIC %s -o %s/%s %s 2>/dev/null" args dir
+         out c_path)
+    = 0
+  in
+  let built =
+    build "" "libtree-sitter.so"
+    && build "-DFAKE_GRAMMAR" "libtree-sitter-typescript.so"
+    && build "-DFAKE_GRAMMAR -DFAKE_ABI=12 -DFAKE_LANG=oldabi"
+         "libtree-sitter-oldabi.so"
+  in
+  if not built then begin
+    incr skipped;
+    Printf.printf "skip tree-sitter fake lib build\n%!"
+  end
+  else begin
+    Unix.putenv "SA_TREE_SITTER_DIR" dir;
+    expect_run "tree-sitter interp dlopen fake lib" (prog {|@extern sa_ts_available() -> u32
+@extern sa_ts_parser_new(&out: ptr) -> i32
+@extern sa_ts_parser_free(h: u64) -> i32
+@extern sa_ts_parser_set_language(h: u64, &name: ptr, n: u64) -> i32
+@extern sa_ts_parse(h: u64, &src: ptr, n: u64, &out: ptr) -> i32
+@extern sa_ts_tree_free(h: u64) -> i32
+@extern sa_ts_tree_root(h: u64, &out: ptr) -> i32
+@extern sa_ts_tree_sexp(h: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_ts_node_free(h: u64) -> i32
+@extern sa_ts_node_type(h: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_ts_node_text(h: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_ts_node_byte_range(h: u64, &a: ptr, &b: ptr) -> i32
+@extern sa_ts_node_child_count(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_named_child_count(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_child(h: u64, i: u32, named: u32, &out: ptr) -> i32
+@extern sa_ts_node_child_by_field(h: u64, &f: ptr, n: u64, &out: ptr) -> i32
+@extern sa_ts_node_parent(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_is_named(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_is_missing(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_has_error(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_start_point(h: u64, &a: ptr, &b: ptr) -> i32
+@extern sa_ts_node_end_point(h: u64, &a: ptr, &b: ptr) -> i32
+@const LANG = utf8:"typescript"
+@const COBOL = utf8:"cobol"
+@const OLD = utf8:"oldabi"
+@const BAD = utf8:"bad-name!"
+@const SRC = utf8:"function add(a) { return a; }"
+@const BADSRC = utf8:"function add(a) { return a; } !!"
+@const FIELD = utf8:"name"
+@const NOFIELD = utf8:"zzz"
+@chk(v: i64, want: i64) -> i64:
+L_E:
+    ok = eq v, want
+    !v
+    !want
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 1
+L_N:
+    !ok
+    return 0
+@chknz(v: i64) -> i64:
+L_E:
+    ok = ne v, 0
+    !v
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 1
+L_N:
+    !ok
+    return 0
+@main() -> i32:
+L_E:
+    cnt = 0 as i64
+    buf = stack_alloc 256
+    slot = stack_alloc 8
+    slot2 = stack_alloc 8
+    v = call @sa_ts_available()
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_new(&slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    p = load slot+0 as i64
+    v = add p, 0
+    c = call @chknz(v)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_set_language(p, &LANG, 10)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_set_language(p, &COBOL, 5)
+    c = call @chk(v, 3)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_set_language(p, &OLD, 6)
+    c = call @chk(v, 8)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_set_language(p, &BAD, 9)
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_set_language(0, &LANG, 10)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parse(p, &SRC, 29, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    t = load slot+0 as i64
+    v = call @sa_ts_tree_root(t, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    root = load slot+0 as i64
+    v = call @sa_ts_node_type(root, &buf, 256, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 7)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load buf+0 as u8
+    c = call @chk(v, 112)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_named_child_count(root, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_child(root, 0, 1, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    fn = load slot+0 as i64
+    v = call @sa_ts_node_child_count(fn, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 4)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_child_by_field(fn, &FIELD, 4, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    nm = load slot+0 as i64
+    v = call @sa_ts_node_text(nm, &buf, 256, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 3)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load buf+0 as u8
+    c = call @chk(v, 97)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_byte_range(nm, &slot, &slot2)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 9)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as u32
+    c = call @chk(v, 12)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_start_point(fn, &slot, &slot2)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_end_point(fn, &slot, &slot2)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as u32
+    c = call @chk(v, 29)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_parent(root, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_is_named(root, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_has_error(root, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_tree_sexp(t, &buf, 256, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 126)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_tree_sexp(t, &buf, 3, &slot)
+    c = call @chk(v, 9)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 126)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_child(fn, 99, 0, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_child_by_field(fn, &NOFIELD, 3, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parse(p, &BADSRC, 32, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    t2 = load slot+0 as i64
+    v = call @sa_ts_tree_root(t2, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    root2 = load slot+0 as i64
+    v = call @sa_ts_node_has_error(root2, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_child_count(root2, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_child(root2, 1, 0, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    miss = load slot+0 as i64
+    v = call @sa_ts_node_is_missing(miss, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_free(nm)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    store slot+0, 99 as i64
+    v = call @sa_ts_node_type(nm, &buf, 256, &slot)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 99)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_tree_free(t)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_type(root, &buf, 256, &slot)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_tree_free(t)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_free(p)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_free(p)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_type(root2, &buf, 256, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_tree_free(t2)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    ok = eq cnt, 63
+    !cnt
+    !buf
+    !slot
+    !slot2
+    !p
+    !t
+    !root
+    !fn
+    !nm
+    !t2
+    !root2
+    !miss
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_N:
+    !ok
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}) 0
+      "ok\n";
+    Unix.putenv "SA_TREE_SITTER_DIR" "";
+    expect_run "tree-sitter interp absent after fixture"
+      (prog
+         "@extern sa_ts_available() -> u32\n\
+          @main() -> i32:\n\
+          L_E:\n\
+          \    v = call @sa_ts_available()\n\
+          \    return v\n")
+      0 ""
+  end
+
 let () =
+  test_tree_sitter ();
   test_keyring ();
   test_ssh_core ();
   test_ssh_client ();

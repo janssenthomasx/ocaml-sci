@@ -16,7 +16,7 @@ channel_accept/channel_exec/channel write/read/send_exit/close/
 bind_close/session_close, hostkey 未加密 ed25519 文件)。
 系统 OpenSSH pubkey (query+signed) 与 SA client password
 (deny 后 accept) 双会话互通验证。ASM 全 26 仍 probe (flags=0)。
-interp probe 剩余约 63 (ts34/quic18/http3 11)。
+interp probe 剩余约 41 (ts12/quic18/http3 11)。
 keyring interp 已真实现 (C stub dlopen libsecret-1.so.0, 假库夹具
 19 项校验, 本机无 libsecret 时 available=0/unsupported=8 与 sci
 一致); ASM 保持 probe, 登记 partial (见下)。
@@ -51,6 +51,12 @@ quic/http3 为 sci 真协议机 (ngtcp2+gnutls+nghttp3, 本机三库缺席,
 - sa_std_ssh_supported (sa_std/crypto/ssh.sai)
 
 ## tree_sitter (34) — 照抄源 src/runtime/sa_tree_sitter.zig (dlopen libtree-sitter + grammars)
+
+批 A 22 面 interp 已真实现 (lib/ts_stubs.c dlopen core+grammar,
+句柄注册表在 C 侧, 假库夹具 63 项校验; 本机无 libtree-sitter 时
+available=0/构造器 8/句柄类 2 与 sci 一致); ASM 保持 probe,
+登记 partial。批 B 剩余 12: query 十件套 + tree_edit +
+parse_incremental, interp 仍 probe。
 
 - sa_ts_available (sa_std/tree_sitter/tree_sitter.sai)
 - sa_ts_node_byte_range (sa_std/tree_sitter/tree_sitter.sai)
