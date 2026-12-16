@@ -1078,6 +1078,18 @@ let join_states_go a b =
                    if (ma land mb) <> ma then mask_changed := true;
                    Some { ra with mask = ma land mb }
                  end
+               else if (ma land lnot Cap.mask_immutable) = Cap.mask_active &&
+                       (mb land (Cap.mask_locked_read lor Cap.mask_locked_mut)) <> 0 &&
+                       (mb land Cap.mask_active) = 0 then begin
+                 if mb <> ma then mask_changed := true;
+                 Some rb
+               end
+               else if (mb land lnot Cap.mask_immutable) = Cap.mask_active &&
+                       (ma land (Cap.mask_locked_read lor Cap.mask_locked_mut)) <> 0 &&
+                       (ma land Cap.mask_active) = 0 then begin
+                 if ma <> mb then mask_changed := true;
+                 Some ra
+               end
                else if (ra.flags land f_moved <> 0) ||
                        (rb.flags land f_moved <> 0) then begin
                  let nm = if ma = Cap.mask_consumed then mb else ma in
