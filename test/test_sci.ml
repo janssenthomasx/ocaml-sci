@@ -12383,6 +12383,235 @@ let test_tls_server_asm () =
   run_one "ec256" "ec -pkeyopt ec_paramgen_curve:P-256";
   run_one "ed25519" "ed25519"
 
+let tls_mtls_src_template = {|
+@const HOST = utf8:"127.0.0.1"
+@const CERTPATH = utf8:"CERTPATH_PLACEHOLDER"
+@const KEYPATH = utf8:"KEYPATH_PLACEHOLDER"
+@const CAPATH = utf8:"CAPATH_PLACEHOLDER"
+@const BADPATH = utf8:"/nonexistent-bear-ca.pem"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_net_tcp_listen(&host: ptr, host_len: u64, port: u32, &out_handle: ptr, &out_bound_port: ptr) -> i32
+@extern sa_std_net_tcp_accept(listener: u64, &out_handle: ptr) -> i32
+@extern sa_std_tls_server_ctx_create(&cert_path: ptr, cert_path_len: u64, &key_path: ptr, key_path_len: u64, &out_ctx: ptr) -> i32
+@extern sa_std_tls_server_ctx_require_client_cert(ctx: u64, &ca_path: ptr, ca_path_len: u64) -> i32
+@extern sa_std_tls_server_accept(ctx: u64, fd: i32, &out_ssl: ptr) -> i32
+@extern sa_std_tls_server_read(ssl: u64, &out: ptr, cap: u64, &out_read: ptr) -> i32
+@extern sa_std_tls_server_write(ssl: u64, &buf: ptr, len: u64, &out_written: ptr) -> i32
+@extern sa_std_tls_server_session_verify_result(ssl: u64, &out_code: ptr) -> i32
+@extern sa_std_tls_server_close(ssl: u64) -> i32
+@extern sa_std_tls_server_ctx_free(ctx: u64) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 8
+    pslot = alloc 8
+    buf = alloc 256
+    r = call @sa_std_tls_server_ctx_create(&CERTPATH, CERTPATHLEN_PLACEHOLDER, &KEYPATH, KEYPATHLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    ctx = load slot+0 as i64
+    r = call @sa_std_tls_server_ctx_require_client_cert(ctx, &BADPATH, 24)
+    c = call @chk(r, -5)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_tls_server_ctx_require_client_cert(ctx, &CAPATH, CAPATHLEN_PLACEHOLDER)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_net_tcp_listen(&HOST, 9, PORT_PLACEHOLDER, &slot, &pslot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    listener = load slot+0 as i64
+    r = call @sa_std_net_tcp_accept(listener, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    stream = load slot+0 as i64
+    r = call @sa_std_tls_server_accept(ctx, stream, &slot)
+    c = call @chk(r, EXPECT_PLACEHOLDER)
+    cnt = add cnt, c
+    !c
+    ssl = load slot+0 as i64
+    want_ok = eq EXPECT_PLACEHOLDER, 0
+    br want_ok -> L_ECHO, L_DONE
+L_ECHO:
+    !want_ok
+    r = call @sa_std_tls_server_session_verify_result(ssl, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_tls_server_read(ssl, &buf, 256, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    n = load slot+0 as i64
+    c = call @chk(n, 9)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_tls_server_write(ssl, &buf, n, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !n
+    r = call @sa_std_tls_server_close(ssl)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    jmp L_DONE
+L_DONE:
+    !want_ok
+    !ssl
+    !stream
+    !listener
+    r = call @sa_std_tls_server_ctx_free(ctx)
+    !ctx
+    !slot
+    !pslot
+    !buf
+    done = eq cnt, CNT_PLACEHOLDER
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+
+(* ASM tls_server S3 mTLS e2e: require_client_cert + CertificateRequest +
+   chain/CV gate. Pin self-signed EC client1 as anchor; no-cert and rogue
+   clients must fail accept with -100. Interp positive case for parity. *)
+let test_tls_mtls () =
+  let replace_all s pat rep =
+    let buf = Buffer.create (String.length s) in
+    let plen = String.length pat in
+    let rec go i =
+      if i < String.length s then begin
+        if i + plen <= String.length s && String.sub s i plen = pat
+        then begin Buffer.add_string buf rep; go (i + plen) end
+        else begin Buffer.add_char buf s.[i]; go (i + 1) end
+      end
+    in go 0; Buffer.contents buf
+  in
+  let dir = Filename.temp_file "tlsmtls" "" in
+  Sys.remove dir; Unix.mkdir dir 0o755;
+  let cert = Filename.concat dir "cert.pem" in
+  let key = Filename.concat dir "key.pem" in
+  let ccert = Filename.concat dir "client1.pem" in
+  let ckey = Filename.concat dir "client1key.pem" in
+  let rcert = Filename.concat dir "rogue.pem" in
+  let rkey = Filename.concat dir "roguekey.pem" in
+  let gen cmd = Sys.command (cmd ^ " 2>/dev/null") in
+  let ok_gen =
+    gen (Printf.sprintf "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 -nodes -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1" key cert) = 0
+    && gen (Printf.sprintf "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout %s -out %s -days 2 -nodes -subj /CN=client1" ckey ccert) = 0
+    && gen (Printf.sprintf "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout %s -out %s -days 2 -nodes -subj /CN=rogue" rkey rcert) = 0
+  in
+  if not ok_gen then report "tls mtls asm" false "openssl cert gen failed"
+  else begin
+    let run_case name asm expect client_cert client_key =
+      let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+      let port = match Unix.getsockname probe with Unix.ADDR_INET (_, p) -> p | _ -> 0 in
+      Unix.close probe;
+      let cnt = if expect = 0 then 12 else 6 in
+      let src =
+        replace_all (replace_all (replace_all (replace_all (replace_all (replace_all (replace_all
+          tls_mtls_src_template "CERTPATH_PLACEHOLDER" cert)
+          "CERTPATHLEN_PLACEHOLDER" (string_of_int (String.length cert)))
+          "KEYPATH_PLACEHOLDER" key)
+          "KEYPATHLEN_PLACEHOLDER" (string_of_int (String.length key)))
+          "CAPATH_PLACEHOLDER" ccert)
+          "CAPATHLEN_PLACEHOLDER" (string_of_int (String.length ccert)))
+          "PORT_PLACEHOLDER" (string_of_int port)
+      in
+      let src = replace_all (replace_all src "EXPECT_PLACEHOLDER" (string_of_int expect)) "CNT_PLACEHOLDER" (string_of_int cnt) in
+      let client_py = Filename.concat dir ("client_" ^ name ^ ".py") in
+      let oc = open_out client_py in
+      output_string oc (Printf.sprintf
+        "import socket, ssl, sys, time\n\
+         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n\
+         ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n\
+         ctx.load_verify_locations(%S)\n\
+         %s\
+         raw = None\n\
+         for _ in range(100):\n\
+         \    try:\n\
+         \        raw = socket.create_connection(('127.0.0.1', %d), 5); break\n\
+         \    except OSError:\n\
+         \        time.sleep(0.1)\n\
+         try:\n\
+         \    ss = ctx.wrap_socket(raw, server_hostname='localhost')\n\
+         \    ss.sendall(b'hello-srv')\n\
+         \    data = ss.recv(64)\n\
+         except Exception:\n\
+         \    data = b''\n\
+         if %d == 0:\n\
+         \    assert data == b'hello-srv', data\n\
+         else:\n\
+         \    assert data != b'hello-srv', data\n"
+        cert
+        (if client_cert = "" then "" else Printf.sprintf "ctx.load_cert_chain(%S, %S)\n" client_cert client_key)
+        port expect);
+      close_out oc;
+      let cpid = Unix.create_process "python3" [| "python3"; client_py |] Unix.stdin Unix.stdout Unix.stderr in
+      if asm then begin
+        (try
+           let m = Compile.load_source ~filename:"<asm-tls-mtls>" src in
+           ignore (Compile.verify m);
+           let spath = Filename.concat dir ("srv_" ^ name ^ ".s") in
+           let opath = Filename.concat dir ("srv_" ^ name ^ ".o") in
+           let bpath = Filename.concat dir ("srv_" ^ name ^ ".bin") in
+           let oc = open_out spath in output_string oc (Emit_asm.emit_asm m); close_out oc;
+           let build = Sys.command (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath) in
+           if build <> 0 then report ("tls mtls asm " ^ name) false "as/ld failed"
+           else begin
+             let outpath = Filename.concat dir ("srv_" ^ name ^ ".out") in
+             let outfd = Unix.openfile outpath [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o644 in
+             let spid = Unix.create_process bpath [| bpath |] Unix.stdin outfd Unix.stderr in
+             Unix.close outfd;
+             let (_, sstatus) = Unix.waitpid [] spid in
+             let ic = open_in outpath in
+             let out = try really_input_string ic (in_channel_length ic) with _ -> "" in
+             close_in ic;
+             report ("tls mtls asm " ^ name) (sstatus = Unix.WEXITED 0 && out = "ok\n")
+               (Printf.sprintf "server status/out=[%s]" out)
+           end
+         with e -> report ("tls mtls asm " ^ name) false (Printexc.to_string e))
+      end else
+        (try expect_run ("tls mtls interp " ^ name) src 0 "ok\n"
+         with e -> report ("tls mtls interp " ^ name) false (Printexc.to_string e));
+      let (_, cstatus) = Unix.waitpid [] cpid in
+      report ("tls mtls " ^ name ^ " python client") (cstatus = Unix.WEXITED 0) "python client failed"
+    in
+    run_case "pin" true 0 ccert ckey;
+    run_case "nocert" true (-100) "" "";
+    run_case "rogue" true (-100) rcert rkey;
+    run_case "pin" false 0 ccert ckey
+  end
+
 let tls_shaped_src_template = {|
 @const HOST = utf8:"localhost"
 @const PROFILE = utf8:"PROFILE_PLACEHOLDER"
@@ -15071,6 +15300,7 @@ let () =
   test_wss_client ();
   test_tls_server ();
   test_tls_server_asm ();
+  test_tls_mtls ();
   test_tls_shaped ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1

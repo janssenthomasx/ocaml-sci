@@ -155,8 +155,14 @@ EC P-256 走 ECDSA-SHA256, Ed25519; python ssl 客户端真验证
 ASM partial: EC P-384 密钥 accept 诚实 -5 (无 P-384 签名原语);
 不协商 AES-256-GCM/SHA-384 与 PSS-SHA384/512 sigalg; 无
 HelloRetryRequest (缺 X25519 share 即 -5); 无 PSK/session ticket。
-ASM 剩余 probe: ctx_require_client_cert / peer_cert_chain_json
-(S3 mTLS)。
+ASM S3 mTLS 已真: ctx_require_client_cert (CA 文件/默认路径、
+锚点解析替换、失败不改旧状态) + accept CertificateRequest +
+客户端链捕获 + 链验证 (有效期/路径构建/验签, 码 9/10/20/21) +
+CertificateVerify 验签 (alg 与叶子公钥种类配对); 无证书/链坏
+accept -100 (alert 116/48/42), CV 坏 -5 (alert 51)。mTLS partial:
+不查 EKU/basicConstraints/吊销, 锚点有效期不查, 重复 require
+替换非累积 (同 interp), 呈现链 cap 8、锚点 cap 512。
+ASM 剩余 probe: peer_cert_chain_json (S3c 渲染)。
 
 - sa_std_tls_server_accept (sa_std/net/tls_server.sai)
 - sa_std_tls_server_buffer_data (sa_std/net/tls_server.sai)
@@ -218,8 +224,8 @@ ASM 剩余 probe: ctx_require_client_cert / peer_cert_chain_json
 - keyring (4): interp dlopen libsecret 真实现 (SA_KEYRING_LIB 仅测试
   夹具注入, 默认 libsecret-1.so.0); ASM probe (available=0, 操作
   unsupported=8), 照抄源 src/runtime/sa_crypto_keyring.zig
-- tls_server ASM: S1+S2 已真 (见上节 partial 登记); 剩余
-  ctx_require_client_cert/peer_cert_chain_json (S3 mTLS) 仍 probe。
+- tls_server ASM: S1+S2+S3 mTLS 已真 (见上节 partial 登记); 剩余
+  peer_cert_chain_json (S3c) 仍 probe。
   tls_shaped ASM: interp 真, ASM probe (H1-H3 未做)
 
 ## 批次计划
