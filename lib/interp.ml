@@ -4779,6 +4779,157 @@ let ecdsa_raw_to_der raw =
     | _ -> None
   end
 
+
+(* P-256 field arithmetic on 8x32-bit limbs (little endian) for
+   SPKI public-key point validation / decompression. *)
+let p256_of_hex hex =
+  let a = Array.make 8 0L in
+  for i = 0 to 7 do
+    let chunk = String.sub hex (64 - (8 * (i + 1))) 8 in
+    a.(i) <- Int64.of_string ("0x" ^ chunk)
+  done;
+  a
+
+let p256_p =
+  p256_of_hex "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+
+let p256_b =
+  p256_of_hex "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"
+
+let p256_sqrt_exp =
+  "3fffffffc0000000400000000000000000000000400000000000000000000000"
+
+let p256_cmp a b =
+  let r = ref 0 in
+  for i = 7 downto 0 do
+    if !r = 0 then r := Int64.compare a.(i) b.(i)
+  done;
+  !r
+
+let p256_add_raw a b =
+  let r = Array.make 8 0L in
+  let carry = ref 0L in
+  for i = 0 to 7 do
+    let v = Int64.add (Int64.add a.(i) b.(i)) !carry in
+    r.(i) <- Int64.logand v 0xFFFFFFFFL;
+    carry := Int64.shift_right_logical v 32
+  done;
+  (r, !carry)
+
+let p256_sub_raw a b =
+  let r = Array.make 8 0L in
+  let borrow = ref 0L in
+  for i = 0 to 7 do
+    let v = Int64.sub (Int64.sub a.(i) b.(i)) !borrow in
+    if v < 0L then begin
+      r.(i) <- Int64.add v 0x100000000L;
+      borrow := 1L
+    end else begin
+      r.(i) <- v;
+      borrow := 0L
+    end
+  done;
+  (r, !borrow)
+
+let p256_addmod a b =
+  let (r, carry) = p256_add_raw a b in
+  if carry <> 0L || p256_cmp r p256_p >= 0 then fst (p256_sub_raw r p256_p)
+  else r
+
+let p256_submod a b =
+  let (r, borrow) = p256_sub_raw a b in
+  if borrow <> 0L then fst (p256_add_raw r p256_p) else r
+
+let p256_mulmod a b =
+  (* double-and-add over the bits of b, MSB first *)
+  let result = ref (Array.make 8 0L) in
+  for i = 255 downto 0 do
+    result := p256_addmod !result !result;
+    let limb = b.(i / 32) in
+    if Int64.logand (Int64.shift_right_logical limb (i mod 32)) 1L = 1L
+    then result := p256_addmod !result a
+  done;
+  !result
+
+let p256_powmod base exp_hex =
+  let result = ref (p256_of_hex
+    "0000000000000000000000000000000000000000000000000000000000000001") in
+  for i = 0 to 255 do
+    result := p256_mulmod !result !result;
+    let nibble =
+      let c = exp_hex.[i / 4] in
+      if c >= '0' && c <= '9' then Char.code c - 48
+      else Char.code c - 87
+    in
+    if nibble land (1 lsl (3 - (i mod 4))) <> 0 then
+      result := p256_mulmod !result base
+  done;
+  !result
+
+let p256_of_be bytes off =
+  let a = Array.make 8 0L in
+  for i = 0 to 7 do
+    let o = off + (28 - (4 * i)) in
+    let v = ref 0L in
+    for j = 0 to 3 do
+      v :=
+        Int64.logor (Int64.shift_left !v 8)
+          (Int64.of_int (Char.code bytes.[o + j]))
+    done;
+    a.(i) <- !v
+  done;
+  a
+
+let p256_to_be a =
+  let buf = Bytes.make 32 '\000' in
+  for i = 0 to 7 do
+    let o = 28 - (4 * i) in
+    for j = 0 to 3 do
+      Bytes.set buf (o + j)
+        (Char.chr
+           (Int64.to_int
+              (Int64.logand
+                 (Int64.shift_right_logical a.(i) (8 * (3 - j)))
+                 0xFFL)))
+    done
+  done;
+  Bytes.to_string buf
+
+let p256_rhs x =
+  let x3 = p256_mulmod (p256_mulmod x x) x in
+  let x3 = p256_submod x3 (p256_addmod (p256_addmod x x) x) in
+  p256_addmod x3 p256_b
+
+(* Validate a SEC1 point; return raw x||y or None. *)
+let p256_point_xy point =
+  let n = String.length point in
+  if n = 65 && point.[0] = '\004' then begin
+    let x = p256_of_be point 1 in
+    let y = p256_of_be point 33 in
+    if p256_cmp x p256_p >= 0 || p256_cmp y p256_p >= 0 then None
+    else if p256_cmp (p256_mulmod y y) (p256_rhs x) <> 0 then None
+    else Some (String.sub point 1 64)
+  end else if n = 33 && (point.[0] = '\002' || point.[0] = '\003') then begin
+    let x = p256_of_be point 1 in
+    if p256_cmp x p256_p >= 0 then None
+    else begin
+      let alpha = p256_rhs x in
+      let y = p256_powmod alpha p256_sqrt_exp in
+      if p256_cmp (p256_mulmod y y) alpha <> 0 then None
+      else begin
+        let want_odd = Char.code point.[0] land 1 in
+        let y_odd = Int64.to_int (Int64.logand y.(0) 1L) in
+        if y_odd = want_odd then
+          Some (String.sub point 1 32 ^ p256_to_be y)
+        else if Array.for_all (fun v -> v = 0L) y then None
+        else
+          Some
+            (String.sub point 1 32
+             ^ p256_to_be (p256_submod (Array.make 8 0L) y))
+      end
+    end
+  end else None
+
 let crc32_of_string data =
   let crc = ref 0xFFFFFFFFL in
   String.iter
@@ -17656,6 +17807,46 @@ and call_builtin it name args =
                     it.yaml_err :=
                       "yaml: non-finite number cannot be represented in JSON";
                     VInt 1L))
+      end
+  | "sa_ecdsa_p256_public_key_from_spki" ->
+      if to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        let dlen = Int64.to_int (to_int64 (need 1)) in
+        if dlen < 0 || (dlen > 0 && to_int64 (need 0) = 0L) then VInt 1L
+        else
+          (try
+             let der = bytes_of_ptr it (need 0) dlen in
+             (match der_top der 0x30 with
+              | None -> VInt 1L
+              | Some outer -> (
+                  match der_children outer with
+                  | Some (alg :: bits :: _) -> (
+                      match der_children alg with
+                      | Some (oid1 :: oid2 :: _) ->
+                          if
+                            not
+                              (der_oid_is oid1 oid_ec_public_key
+                               && der_oid_is oid2
+                                    "\x2a\x86\x48\xce\x3d\x03\x01\x07")
+                          then VInt 1L
+                          else if
+                            bits.de_tag <> 0x03
+                            || String.length bits.de_content = 0
+                            || bits.de_content.[0] <> '\000'
+                          then VInt 1L
+                          else
+                            (match
+                               p256_point_xy
+                                 (String.sub bits.de_content 1
+                                    (String.length bits.de_content - 1))
+                             with
+                             | None -> VInt 1L
+                             | Some xy ->
+                                 write_bytes it (need 2) xy;
+                                 VInt 0L)
+                      | _ -> VInt 1L)
+                  | _ -> VInt 1L))
+           with _ -> VInt 1L)
       end
   | "sa_ed25519_public_key_from_spki" ->
       if to_int64 (need 2) = 0L then VInt 1L
