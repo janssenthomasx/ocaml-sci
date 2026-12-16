@@ -12585,7 +12585,53 @@ let test_dtls_core () =
   check_eq "dtls aead aad" "000101020304050616fefd0003"
     (hex (Dtls.aead_additional_data r ~plaintext_len:3))
 
+let test_ssh_core () =
+  let open Ssh_core in
+  let hex s =
+    let b = Buffer.create (String.length s * 2) in
+    String.iter
+      (fun c -> Buffer.add_string b (Printf.sprintf "%02x" (Char.code c)))
+      s;
+    Buffer.contents b
+  in
+  let checks = ref 0 and bad = ref 0 in
+  let ck cond = incr checks; if not cond then incr bad in
+  (match encode_packet ~block_size:8 ~padding:(String.make 10 '\000') "\021" with
+   | Ok pkt ->
+       ck (hex pkt = "0000000c0a15" ^ String.make 20 '0');
+       (match decode_packet ~block_size:8 pkt with
+        | Ok (payload, consumed) -> ck (payload = "\021" && consumed = 16)
+        | Error _ -> ck false)
+   | Error _ -> ck false);
+  List.iter
+    (fun block ->
+      for len = 1 to 64 do
+        let payload = String.init len (fun i -> Char.chr (i land 0xff)) in
+        let pad = padding_length ~block_size:block ~payload_len:len in
+        ck (pad >= 4);
+        ck ((4 + 1 + len + pad) mod max 8 block = 0);
+        match
+          encode_packet ~block_size:block
+            ~padding:(String.make pad '\171') payload
+        with
+        | Ok pkt -> (
+            match decode_packet ~block_size:block pkt with
+            | Ok (p2, consumed) ->
+                ck (p2 = payload);
+                ck (consumed = String.length pkt)
+            | Error _ -> ck false)
+        | Error _ -> ck false
+      done)
+    [ 8; 16 ];
+  ck (match decode_packet ~block_size:8 "\127\255\255\255" with
+      | Error _ -> true | Ok _ -> false);
+  ck (status_of_error (Invalid "x") = 1);
+  ck (status_of_error Truncated = 9);
+  report "ssh core" (!bad = 0)
+    (Printf.sprintf "%d/%d checks bad" !bad !checks)
+
 let () =
+  test_ssh_core ();
   test_dtls_core ();
   test_dtls_server ();
   test_types ();
