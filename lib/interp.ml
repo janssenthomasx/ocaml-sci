@@ -3276,6 +3276,8 @@ and call_builtin it name args =
       mem_store it (need 2) U64 (VInt cur);
       VInt 0L
   | _ ->
+      if Sys.getenv_opt "SA_DEBUG_EXTERN" <> None then
+        Printf.eprintf "[unknown-extern] %s\n%!" name;
       raise
         (Runtime_error
            (Printf.sprintf "unknown extern '%s' (not implemented by the ocaml-sci interpreter)" name))
