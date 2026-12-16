@@ -1541,7 +1541,7 @@ let precheck_calls module_ =
        | _ -> ())
     module_.insts
 
-let fn_size_limit = 10000
+let fn_size_limit = ref 10000
 
 let verify module_ =
   let t0 =
@@ -1555,14 +1555,14 @@ let verify module_ =
     (fun fsig ->
        if has_body fsig then begin
          let (lo, hi) = func_range module_ fsig in
-         (match hi - lo > fn_size_limit with
+         (match hi - lo > !fn_size_limit with
           | true ->
               let inst = module_.insts.(lo) in
               Trap.raise_report
                 (Trap.make Trap.Fn_size_limit_exceeded
                    ~message:
                      (Printf.sprintf "function '%s' has %d instructions (limit %d)"
-                        fsig.fname (hi - lo) fn_size_limit)
+                        fsig.fname (hi - lo) !fn_size_limit)
                    ~file:inst.origin_file ~line:inst.expanded_line
                    ~source_line:inst.source_line
                    ?func:(Some (write_header fsig))

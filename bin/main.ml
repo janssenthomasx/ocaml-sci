@@ -400,8 +400,26 @@ let run argv =
            prerr_string usage;
            2)
 
+let strip_fn_size_flag argv =
+  let rec go acc = function
+    | [] -> List.rev acc
+    | "--fn-size-error" :: v :: rest ->
+        (match int_of_string_opt v with
+         | Some n when n > 0 -> Compile.set_fn_size_limit n
+         | _ -> ());
+        go acc rest
+    | a :: rest when Util.starts_with a "--fn-size-error=" ->
+        let v = String.sub a 16 (String.length a - 16) in
+        (match int_of_string_opt v with
+         | Some n when n > 0 -> Compile.set_fn_size_limit n
+         | _ -> ());
+        go acc rest
+    | a :: rest -> go (a :: acc) rest
+  in
+  go [] argv
+
 let () =
-  let argv = List.tl (Array.to_list Sys.argv) in
+  let argv = strip_fn_size_flag (List.tl (Array.to_list Sys.argv)) in
   let code =
     try run argv with
     | Trap.Trap_exn r ->

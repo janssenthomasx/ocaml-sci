@@ -14,3 +14,5 @@ let load_source ?filename source =
   Flattener.parse_string ~filename source
 
 let verify m = Referee.verify m
+
+let set_fn_size_limit n = Referee.fn_size_limit := n
