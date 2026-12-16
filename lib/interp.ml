@@ -6841,6 +6841,152 @@ let utf8_encode_cp cp =
          | 2 -> 0x80 lor ((cp lsr 6) land 0x3F)
          | _ -> 0x80 lor (cp land 0x3F)))
 
+(* Unicode normalization (sa_unicode_normalize): form 0=NFC 1=NFD 2=NFKC
+   3=NFKD, tables in Unicode_data, Hangul algorithmic. Raises
+   Panic_exn 1402 on invalid form or invalid UTF-8, mirroring sci. *)
+let uni_bsearch entries stride key0 key1 =
+  let n = Array.length entries / stride in
+  let lo = ref 0 and hi = ref (n - 1) and found = ref (-1) in
+  while !lo <= !hi && !found < 0 do
+    let mid = (!lo + !hi) / 2 in
+    let a = entries.(mid * stride) in
+    let cmp =
+      if a <> key0 then compare a key0
+      else if stride >= 3 && key1 >= 0 then compare entries.(mid * stride + 1) key1
+      else 0
+    in
+    if cmp = 0 then found := mid
+    else if cmp < 0 then lo := mid + 1
+    else hi := mid - 1
+  done;
+  !found
+
+let uni_ccc cp =
+  let i = uni_bsearch Unicode_data.uni_ccc_entries 2 cp (-1) in
+  if i < 0 then 0 else Unicode_data.uni_ccc_entries.(i * 2 + 1)
+
+let uni_decompose form cp acc =
+  if cp >= 0xAC00 && cp <= 0xD7A3 then begin
+    let s = cp - 0xAC00 in
+    acc := (0x1100 + s / 588) :: !acc;
+    acc := (0x1161 + (s mod 588) / 28) :: !acc;
+    if s mod 28 <> 0 then acc := (0x11A7 + s mod 28) :: !acc
+  end
+  else begin
+    let entries, pool =
+      if form = 0 || form = 1 then
+        (Unicode_data.uni_canon_entries, Unicode_data.uni_canon_pool)
+      else (Unicode_data.uni_compat_entries, Unicode_data.uni_compat_pool)
+    in
+    let i = uni_bsearch entries 3 cp (-1) in
+    if i < 0 then acc := cp :: !acc
+    else begin
+      let off = entries.(i * 3 + 1) and len = entries.(i * 3 + 2) in
+      for k = 0 to len - 1 do acc := pool.(off + k) :: !acc done
+    end
+  end
+
+let uni_compose_pair a b =
+  if a >= 0x1100 && a <= 0x1112 && b >= 0x1161 && b <= 0x1175 then
+    Some (0xAC00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28)
+  else if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) mod 28 = 0
+          && b >= 0x11A8 && b <= 0x11C2 then
+    Some (a + (b - 0x11A7))
+  else begin
+    let i = uni_bsearch Unicode_data.uni_compose_entries 3 a b in
+    if i < 0 then None
+    else Some Unicode_data.uni_compose_entries.(i * 3 + 2)
+  end
+
+let unicode_normalize form s =
+  if form < 0 || form > 3 then
+    raise (Panic_exn (1402, "sa_unicode_normalize: invalid form code"));
+  let n = String.length s in
+  let cps = ref [] in
+  let i = ref 0 in
+  let byte k = Char.code s.[k] in
+  let invalid () =
+    raise (Panic_exn (1402, "sa_unicode_normalize: invalid UTF-8 input"))
+  in
+  while !i < n do
+    let b0 = byte !i in
+    let cp, len =
+      if b0 < 0x80 then (b0, 1)
+      else if b0 >= 0xC2 && b0 <= 0xDF then begin
+        if !i + 1 >= n then invalid ();
+        let b1 = byte (!i + 1) in
+        if b1 land 0xC0 <> 0x80 then invalid ();
+        (((b0 land 0x1F) lsl 6) lor (b1 land 0x3F), 2)
+      end
+      else if b0 >= 0xE0 && b0 <= 0xEF then begin
+        if !i + 2 >= n then invalid ();
+        let b1 = byte (!i + 1) and b2 = byte (!i + 2) in
+        if b1 land 0xC0 <> 0x80 || b2 land 0xC0 <> 0x80 then invalid ();
+        if b0 = 0xE0 && b1 < 0xA0 then invalid ();
+        if b0 = 0xED && b1 > 0x9F then invalid ();
+        (((b0 land 0x0F) lsl 12) lor ((b1 land 0x3F) lsl 6)
+         lor (b2 land 0x3F), 3)
+      end
+      else if b0 >= 0xF0 && b0 <= 0xF4 then begin
+        if !i + 3 >= n then invalid ();
+        let b1 = byte (!i + 1) and b2 = byte (!i + 2)
+        and b3 = byte (!i + 3) in
+        if b1 land 0xC0 <> 0x80 || b2 land 0xC0 <> 0x80
+           || b3 land 0xC0 <> 0x80 then invalid ();
+        if b0 = 0xF0 && b1 < 0x90 then invalid ();
+        if b0 = 0xF4 && b1 > 0x8F then invalid ();
+        (((b0 land 0x07) lsl 18) lor ((b1 land 0x3F) lsl 12)
+         lor ((b2 land 0x3F) lsl 6) lor (b3 land 0x3F), 4)
+      end
+      else invalid ()
+    in
+    uni_decompose form cp cps;
+    i := !i + len
+  done;
+  let arr = Array.of_list (List.rev !cps) in
+  (* canonical ordering: stable bubble of combining marks by ccc *)
+  for k = 1 to Array.length arr - 1 do
+    let c = uni_ccc arr.(k) in
+    if c <> 0 then begin
+      let j = ref k in
+      while !j > 0 && (let pc = uni_ccc arr.(!j - 1) in pc <> 0 && pc > c) do
+        let tmp = arr.(!j - 1) in
+        arr.(!j - 1) <- arr.(!j);
+        arr.(!j) <- tmp;
+        decr j
+      done
+    end
+  done;
+  let buf = Buffer.create (n + 16) in
+  if form = 1 || form = 3 then
+    Array.iter (fun cp -> Buffer.add_string buf (utf8_encode_cp cp)) arr
+  else begin
+    let res = Array.make (Array.length arr) 0 in
+    let rlen = ref 0 in
+    let starter = ref (-1) in
+    let last_ccc = ref 0 in
+    Array.iter
+      (fun cp ->
+         let c = uni_ccc cp in
+         let composed =
+           if !starter >= 0 && (!last_ccc < c || !last_ccc = 0) then
+             uni_compose_pair res.(!starter) cp
+           else None
+         in
+         match composed with
+         | Some comp -> res.(!starter) <- comp
+         | None ->
+             if c = 0 then starter := !rlen;
+             last_ccc := c;
+             res.(!rlen) <- cp;
+             incr rlen)
+      arr;
+    for k = 0 to !rlen - 1 do
+      Buffer.add_string buf (utf8_encode_cp res.(k))
+    done
+  end;
+  Buffer.contents buf
+
 let fs_err_code = function
   | Unix.Unix_error (code, _, _) ->
       (match code with
@@ -13098,6 +13244,21 @@ and call_builtin it name args =
          let s = bytes_of_ptr it (need 0) len in
          VFloat (float_of_string (String.trim s))
        with _ -> VFloat 0.0)
+  | "sa_unicode_normalize" ->
+      (* two-pass: cap 0 or too small returns needed length, writes
+         nothing; empty input returns 0 before form validation (sci) *)
+      let len = Int64.to_int (to_int64 (need 1)) in
+      if len <= 0 then VInt 0L
+      else begin
+        let form = Int64.to_int (to_int64 (need 2)) in
+        let s = bytes_of_ptr it (need 0) len in
+        let out_s = unicode_normalize form s in
+        let needed = String.length out_s in
+        let cap = Int64.to_int (to_int64 (need 4)) in
+        if cap >= needed && to_int64 (need 3) <> 0L then
+          write_bytes it (need 3) out_s;
+        VInt (Int64.of_int needed)
+      end
   | "sa_std_fd_dup_raw" ->
       let fdnum = Int64.to_int (to_int64 (need 0)) in
       mem_store it (need 1) U64 (VInt 0L);
