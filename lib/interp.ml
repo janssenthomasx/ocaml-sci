@@ -1916,6 +1916,229 @@ let fs_write_all_fd fd bytes =
   done;
   if !failed then None else Some !sent
 
+
+let sha256_k = [|
+  0x428a2f98l; 0x71374491l; 0xb5c0fbcfl; 0xe9b5dba5l;
+  0x3956c25bl; 0x59f111f1l; 0x923f82a4l; 0xab1c5ed5l;
+  0xd807aa98l; 0x12835b01l; 0x243185bel; 0x550c7dc3l;
+  0x72be5d74l; 0x80deb1fel; 0x9bdc06a7l; 0xc19bf174l;
+  0xe49b69c1l; 0xefbe4786l; 0x0fc19dc6l; 0x240ca1ccl;
+  0x2de92c6fl; 0x4a7484aal; 0x5cb0a9dcl; 0x76f988dal;
+  0x983e5152l; 0xa831c66dl; 0xb00327c8l; 0xbf597fc7l;
+  0xc6e00bf3l; 0xd5a79147l; 0x06ca6351l; 0x14292967l;
+  0x27b70a85l; 0x2e1b2138l; 0x4d2c6dfcl; 0x53380d13l;
+  0x650a7354l; 0x766a0abbl; 0x81c2c92el; 0x92722c85l;
+  0xa2bfe8a1l; 0xa81a664bl; 0xc24b8b70l; 0xc76c51a3l;
+  0xd192e819l; 0xd6990624l; 0xf40e3585l; 0x106aa070l;
+  0x19a4c116l; 0x1e376c08l; 0x2748774cl; 0x34b0bcb5l;
+  0x391c0cb3l; 0x4ed8aa4al; 0x5b9cca4fl; 0x682e6ff3l;
+  0x748f82eel; 0x78a5636fl; 0x84c87814l; 0x8cc70208l;
+  0x90befffal; 0xa4506cebl; 0xbef9a3f7l; 0xc67178f2l;
+|]
+let sha256_h0 = [|
+  0x6a09e667l; 0xbb67ae85l; 0x3c6ef372l; 0xa54ff53al;
+  0x510e527fl; 0x9b05688cl; 0x1f83d9abl; 0x5be0cd19l;
+|]
+let md5_k = [|
+  0xd76aa478l; 0xe8c7b756l; 0x242070dbl; 0xc1bdceeel;
+  0xf57c0fafl; 0x4787c62al; 0xa8304613l; 0xfd469501l;
+  0x698098d8l; 0x8b44f7afl; 0xffff5bb1l; 0x895cd7bel;
+  0x6b901122l; 0xfd987193l; 0xa679438el; 0x49b40821l;
+  0xf61e2562l; 0xc040b340l; 0x265e5a51l; 0xe9b6c7aal;
+  0xd62f105dl; 0x02441453l; 0xd8a1e681l; 0xe7d3fbc8l;
+  0x21e1cde6l; 0xc33707d6l; 0xf4d50d87l; 0x455a14edl;
+  0xa9e3e905l; 0xfcefa3f8l; 0x676f02d9l; 0x8d2a4c8al;
+  0xfffa3942l; 0x8771f681l; 0x6d9d6122l; 0xfde5380cl;
+  0xa4beea44l; 0x4bdecfa9l; 0xf6bb4b60l; 0xbebfbc70l;
+  0x289b7ec6l; 0xeaa127fal; 0xd4ef3085l; 0x04881d05l;
+  0xd9d4d039l; 0xe6db99e5l; 0x1fa27cf8l; 0xc4ac5665l;
+  0xf4292244l; 0x432aff97l; 0xab9423a7l; 0xfc93a039l;
+  0x655b59c3l; 0x8f0ccc92l; 0xffeff47dl; 0x85845dd1l;
+  0x6fa87e4fl; 0xfe2ce6e0l; 0xa3014314l; 0x4e0811a1l;
+  0xf7537e82l; 0xbd3af235l; 0x2ad7d2bbl; 0xeb86d391l;
+|]
+
+let i32_of_u32 v = Int32.of_int (v land 0xFFFFFFFF)
+let rotr32 x n = Int32.logor (Int32.shift_right_logical x n) (Int32.shift_left x (32 - n))
+let rotl32 x n = Int32.logor (Int32.shift_left x n) (Int32.shift_right_logical x (32 - n))
+
+let sha256_digest (data : string) : string =
+  let bitlen = Int64.mul (Int64.of_int (String.length data)) 8L in
+  let pad_len =
+    let rem = (String.length data + 1) mod 64 in
+    if rem <= 56 then 56 - rem else 120 - rem
+  in
+  let total = String.length data + 1 + pad_len + 8 in
+  let msg = Bytes.make total '\000' in
+  Bytes.blit_string data 0 msg 0 (String.length data);
+  Bytes.set msg (String.length data) '\128';
+  for i = 0 to 7 do
+    Bytes.set msg (total - 8 + i)
+      (Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical bitlen (8 * (7 - i))) 0xFFL)))
+  done;
+  let h = Array.copy sha256_h0 in
+  let w = Array.make 64 0l in
+  let be32 (b : bytes) i =
+    Int32.of_int
+      (((Char.code (Bytes.get b (i)) lsl 24) lor (Char.code (Bytes.get b (i+1)) lsl 16)
+        lor (Char.code (Bytes.get b (i+2)) lsl 8) lor Char.code (Bytes.get b (i+3))) land 0xFFFFFFFF)
+  in
+  let off = ref 0 in
+  while !off < total do
+    for t = 0 to 15 do w.(t) <- be32 msg (!off + t * 4) done;
+    for t = 16 to 63 do
+      let x = w.(t-15) and y = w.(t-2) in
+      let s0 = Int32.logxor (Int32.logxor (rotr32 x 7) (rotr32 x 18)) (Int32.shift_right_logical x 3) in
+      let s1 = Int32.logxor (Int32.logxor (rotr32 y 17) (rotr32 y 19)) (Int32.shift_right_logical y 10) in
+      w.(t) <- Int32.add (Int32.add (Int32.add w.(t-16) s0) w.(t-7)) s1
+    done;
+    let a,b,c,d,e,f,g,hh = h.(0),h.(1),h.(2),h.(3),h.(4),h.(5),h.(6),h.(7) in
+    let a=ref a and b=ref b and c=ref c and d=ref d and e=ref e and f=ref f and g=ref g and hh=ref hh in
+    for t = 0 to 63 do
+      let s1 = Int32.logxor (Int32.logxor (rotr32 !e 6) (rotr32 !e 11)) (rotr32 !e 25) in
+      let ch = Int32.logxor (Int32.logand !e !f) (Int32.logand (Int32.lognot !e) !g) in
+      let t1 = Int32.add (Int32.add (Int32.add (Int32.add !hh s1) ch) sha256_k.(t)) w.(t) in
+      let s0 = Int32.logxor (Int32.logxor (rotr32 !a 2) (rotr32 !a 13)) (rotr32 !a 22) in
+      let maj = Int32.logxor (Int32.logxor (Int32.logand !a !b) (Int32.logand !a !c)) (Int32.logand !b !c) in
+      let t2 = Int32.add s0 maj in
+      hh := !g; g := !f; f := !e;
+      e := Int32.add !d t1;
+      d := !c; c := !b; b := !a;
+      a := Int32.add t1 t2
+    done;
+    let vals = [!a;!b;!c;!d;!e;!f;!g;!hh] in
+    List.iteri (fun i v -> h.(i) <- Int32.add h.(i) v) vals;
+    off := !off + 64
+  done;
+  let out = Bytes.make 32 '\000' in
+  for i = 0 to 7 do
+    for j = 0 to 3 do
+      Bytes.set out (i*4+j)
+        (Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical (Int64.of_int32 h.(i)) (8*(3-j))) 0xFFL)))
+    done
+  done;
+  Bytes.to_string out
+
+let md5_digest (data : string) : string =
+  let bitlen = Int64.mul (Int64.of_int (String.length data)) 8L in
+  let pad_len =
+    let rem = (String.length data + 1) mod 64 in
+    if rem <= 56 then 56 - rem else 120 - rem
+  in
+  let total = String.length data + 1 + pad_len + 8 in
+  let msg = Bytes.make total '\000' in
+  Bytes.blit_string data 0 msg 0 (String.length data);
+  Bytes.set msg (String.length data) '\128';
+  for i = 0 to 7 do
+    Bytes.set msg (total - 8 + i)
+      (Char.chr (Int64.to_int (Int64.logand (Int64.shift_right bitlen (8 * i)) 0xFFL)))
+  done;
+  let s_shifts =
+    [| 7;12;17;22; 7;12;17;22; 7;12;17;22; 7;12;17;22;
+       5;9;14;20; 5;9;14;20; 5;9;14;20; 5;9;14;20;
+       4;11;16;23; 4;11;16;23; 4;11;16;23; 4;11;16;23;
+       6;10;15;21; 6;10;15;21; 6;10;15;21; 6;10;15;21 |]
+  in
+  let a0 = ref 0x67452301l and b0 = ref 0xefcdab89l
+  and c0 = ref 0x98badcfel and d0 = ref 0x10325476l in
+  let le32 b i =
+    Int32.of_int (((Char.code (Bytes.get b (i))) lor (Char.code (Bytes.get b (i+1)) lsl 8)
+                   lor (Char.code (Bytes.get b (i+2)) lsl 16) lor (Char.code (Bytes.get b (i+3)) lsl 24)) land 0xFFFFFFFF)
+  in
+  let off = ref 0 in
+  while !off < total do
+    let m = Array.init 16 (fun i -> le32 msg (!off + i*4)) in
+    let a = ref !a0 and b = ref !b0 and c = ref !c0 and d = ref !d0 in
+    for i = 0 to 63 do
+      let (f, g) =
+        if i < 16 then (Int32.logor (Int32.logand !b !c) (Int32.logand (Int32.lognot !b) !d), i)
+        else if i < 32 then (Int32.logor (Int32.logand !d !b) (Int32.logand (Int32.lognot !d) !c), (5*i+1) mod 16)
+        else if i < 48 then (Int32.logxor (Int32.logxor !b !c) !d, (3*i+5) mod 16)
+        else (Int32.logxor !c (Int32.logor !b (Int32.lognot !d)), (7*i) mod 16)
+      in
+      let tmp = Int32.add (Int32.add (Int32.add !a f) md5_k.(i)) m.(g) in
+      let rot = rotl32 tmp s_shifts.(i) in
+      let nb = Int32.add !b rot in
+      a := !d; d := !c; c := !b; b := nb
+    done;
+    a0 := Int32.add !a0 !a; b0 := Int32.add !b0 !b;
+    c0 := Int32.add !c0 !c; d0 := Int32.add !d0 !d;
+    off := !off + 64
+  done;
+  let out = Bytes.make 16 '\000' in
+  List.iteri
+    (fun idx v ->
+       for j = 0 to 3 do
+         Bytes.set out (idx*4+j)
+           (Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical (Int64.of_int32 v) (8*j)) 0xFFL)))
+     done)
+    [!a0;!b0;!c0;!d0];
+  Bytes.to_string out
+
+let sha1_digest (data : string) : string =
+  let bitlen = Int64.mul (Int64.of_int (String.length data)) 8L in
+  let pad_len =
+    let rem = (String.length data + 1) mod 64 in
+    if rem <= 56 then 56 - rem else 120 - rem
+  in
+  let total = String.length data + 1 + pad_len + 8 in
+  let msg = Bytes.make total '\000' in
+  Bytes.blit_string data 0 msg 0 (String.length data);
+  Bytes.set msg (String.length data) '\128';
+  for i = 0 to 7 do
+    Bytes.set msg (total - 8 + i)
+      (Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical bitlen (8 * (7 - i))) 0xFFL)))
+  done;
+  let h0 = ref 0x67452301l and h1 = ref 0xEFCDAB89l and h2 = ref 0x98BADCFEl
+  and h3 = ref 0x10325476l and h4 = ref 0xC3D2E1F0l in
+  let be32 (b : bytes) i =
+    Int32.of_int
+      (((Char.code (Bytes.get b (i)) lsl 24) lor (Char.code (Bytes.get b (i+1)) lsl 16)
+        lor (Char.code (Bytes.get b (i+2)) lsl 8) lor Char.code (Bytes.get b (i+3))) land 0xFFFFFFFF)
+  in
+  let off = ref 0 in
+  while !off < total do
+    let w = Array.make 80 0l in
+    for t = 0 to 15 do w.(t) <- be32 msg (!off + t*4) done;
+    for t = 16 to 79 do
+      w.(t) <- rotl32 (Int32.logxor (Int32.logxor w.(t-3) w.(t-8)) (Int32.logxor w.(t-14) w.(t-16))) 1
+    done;
+    let a = ref !h0 and b = ref !h1 and c = ref !h2 and d = ref !h3 and e = ref !h4 in
+    for t = 0 to 79 do
+      let (f, k) =
+        if t < 20 then (Int32.logor (Int32.logand !b !c) (Int32.logand (Int32.lognot !b) !d), 0x5A827999l)
+        else if t < 40 then (Int32.logxor (Int32.logxor !b !c) !d, 0x6ED9EBA1l)
+        else if t < 60 then (Int32.logor (Int32.logor (Int32.logand !b !c) (Int32.logand !b !d)) (Int32.logand !c !d), 0x8F1BBCDCl)
+        else (Int32.logxor (Int32.logxor !b !c) !d, 0xCA62C1D6l)
+      in
+      let tmp = Int32.add (Int32.add (Int32.add (rotl32 !a 5) f) !e) (Int32.add k w.(t)) in
+      e := !d; d := !c; c := rotl32 !b 30; b := !a; a := tmp
+    done;
+    h0 := Int32.add !h0 !a; h1 := Int32.add !h1 !b; h2 := Int32.add !h2 !c;
+    h3 := Int32.add !h3 !d; h4 := Int32.add !h4 !e;
+    off := !off + 64
+  done;
+  let out = Bytes.make 20 '\000' in
+  List.iteri
+    (fun idx v ->
+       for j = 0 to 3 do
+         Bytes.set out (idx*4+j)
+           (Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical (Int64.of_int32 v) (8*(3-j))) 0xFFL)))
+     done)
+    [!h0;!h1;!h2;!h3;!h4];
+  Bytes.to_string out
+
+let hex_lower_of (s : string) : string =
+  let tbl = "0123456789abcdef" in
+  let out = Bytes.make (String.length s * 2) '\000' in
+  String.iteri
+    (fun i ch ->
+       let b = Char.code ch in
+       Bytes.set out (2*i) tbl.[b lsr 4];
+       Bytes.set out (2*i+1) tbl.[b land 15])
+    s;
+  Bytes.to_string out
+
 let base64_encode s =
   let table =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -4937,6 +5160,291 @@ and call_builtin it name args =
       else raise (Panic_exn (code, "assert_eq"))
   | "sa_test_fallible_i32_value" ->
       VFallible (0L, VInt (to_int64 (need 0)))
+  | "sa_std_net_sha256_hex" ->
+      let ilen = Int64.to_int (to_int64 (need 1)) in
+      let cap = Int64.to_int (to_int64 (need 3)) in
+      mem_store it (need 4) U64 (VInt 0L);
+      if cap < 64 then VInt 9L
+      else
+        (try
+           let input = bytes_of_ptr it (need 0) ilen in
+           let hex = hex_lower_of (sha256_digest input) in
+           mem_copy_in it (need 2) hex;
+           mem_store it (need 4) U64 (VInt 64L);
+           VInt 0L
+         with _ -> VInt 6L)
+  | "sa_std_net_ja3_hash" ->
+      let ilen = Int64.to_int (to_int64 (need 1)) in
+      let cap = Int64.to_int (to_int64 (need 3)) in
+      mem_store it (need 4) U64 (VInt 0L);
+      if cap < 32 then VInt 9L
+      else
+        (try
+           let input = bytes_of_ptr it (need 0) ilen in
+           let hex = hex_lower_of (md5_digest input) in
+           mem_copy_in it (need 2) hex;
+           mem_store it (need 4) U64 (VInt 32L);
+           VInt 0L
+         with _ -> VInt 6L)
+  | "sa_std_net_ja4_hash12" ->
+      let ilen = Int64.to_int (to_int64 (need 1)) in
+      let cap = Int64.to_int (to_int64 (need 3)) in
+      mem_store it (need 4) U64 (VInt 0L);
+      if cap < 12 then VInt 9L
+      else
+        (try
+           let input = bytes_of_ptr it (need 0) ilen in
+           let hex = String.sub (hex_lower_of (sha256_digest input)) 0 12 in
+           mem_copy_in it (need 2) hex;
+           mem_store it (need 4) U64 (VInt 12L);
+           VInt 0L
+         with _ -> VInt 6L)
+  | "sa_std_ws_accept_key" ->
+      let klen = Int64.to_int (to_int64 (need 1)) in
+      let cap = Int64.to_int (to_int64 (need 3)) in
+      mem_store it (need 4) U64 (VInt 0L);
+      if cap < 28 then VInt 9L
+      else
+        (try
+           let key = bytes_of_ptr it (need 0) klen in
+           let digest =
+             sha1_digest (key ^ "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+           in
+           let accept = base64_encode digest in
+           mem_copy_in it (need 2) accept;
+           mem_store it (need 4) U64 (VInt (Int64.of_int (String.length accept)));
+           VInt 0L
+         with _ -> VInt 1L)
+  | "sa_std_ws_frame_parse" ->
+      let dlen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let data = bytes_of_ptr it (need 0) dlen in
+         let n = String.length data in
+         if n < 2 then VInt 9L
+         else begin
+           let b0 = Char.code data.[0] and b1 = Char.code data.[1] in
+           let fin = b0 land 0x80 <> 0 in
+           let opcode = b0 land 0x0F in
+           let masked = b1 land 0x80 <> 0 in
+           let plen0 = b1 land 0x7F in
+           let (plen, idx) =
+             if plen0 < 126 then (plen0, 2)
+             else if plen0 = 126 then
+               if n < 4 then (-1, -1)
+               else (((Char.code data.[2] lsl 8) lor Char.code data.[3]), 4)
+             else if n < 10 then (-1, -1)
+             else begin
+               let raw = ref 0L in
+               for i = 0 to 7 do
+                 raw := Int64.logor (Int64.shift_left !raw 8)
+                   (Int64.of_int (Char.code data.[2 + i]))
+               done;
+               if !raw > Int64.of_int 100000000 then (-1, -1)
+               else (Int64.to_int !raw, 10)
+             end
+           in
+           if plen < 0 then VInt 9L
+           else begin
+             let mask = if masked then
+               if n < idx + 4 then None
+               else Some (String.sub data idx 4)
+             else Some "\000\000\000\000" in
+             match mask with
+             | None -> VInt 9L
+             | Some mask_bytes ->
+                 let pstart = if masked then idx + 4 else idx in
+                 if n < pstart + plen then VInt 9L
+                 else begin
+                   mem_store it (need 2) U8 (VInt (if fin then 1L else 0L));
+                   mem_store it (need 3) U8 (VInt (Int64.of_int opcode));
+                   mem_store it (need 4) U8 (VInt (if masked then 1L else 0L));
+                   mem_store it (need 5) U64 (VInt (Int64.of_int pstart));
+                   mem_store it (need 6) U64 (VInt (Int64.of_int plen));
+                   mem_store it (need 7) U64 (VInt (Int64.of_int (pstart + plen)));
+                   mem_copy_in it (need 8) mask_bytes;
+                   VInt 0L
+                 end
+           end
+         end
+       with _ -> VInt 9L)
+  | "sa_std_ws_unmask" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let payload = bytes_of_ptr it (need 0) plen in
+         let mask = bytes_of_ptr it (need 2) 4 in
+         let out = String.init plen (fun i ->
+           Char.chr (Char.code payload.[i] lxor Char.code mask.[i mod 4])) in
+         mem_copy_in it (need 0) out;
+         VInt 0L
+       with _ -> VInt 1L)
+  | "sa_std_ws_frame_build" | "sa_std_ws_frame_build_unmasked" ->
+      let is_build = name = "sa_std_ws_frame_build" in
+      let opcode = Int64.to_int (to_int64 (need 0)) land 0x0F in
+      let fin = to_int64 (need 1) <> 0L in
+      let plen = Int64.to_int (to_int64 (need 3)) in
+      let out_idx = if is_build then 5 else 4 in
+      let cap = Int64.to_int (to_int64 (need (if is_build then 6 else 5))) in
+      let outlen_idx = if is_build then 7 else 6 in
+      mem_store it (need outlen_idx) U64 (VInt 0L);
+      (try
+         let payload = bytes_of_ptr it (need 2) plen in
+         let mask_opt =
+           if is_build then
+             match arg 4 with
+             | Some mv ->
+                 (match decode_ptr it mv with
+                  | Some _ -> Some (bytes_of_ptr it mv 4)
+                  | None -> None)
+             | None -> None
+           else None
+         in
+         let masked = is_build && (match mask_opt with Some _ -> true | None -> false) in
+         let header_len = 1 + (if plen < 126 then 1 else if plen <= 0xFFFF then 3 else 9)
+                          + (if masked then 4 else 0) in
+         let total = header_len + plen in
+         if total > cap then VInt 9L
+         else begin
+           let buf = Buffer.create total in
+           Buffer.add_char buf (Char.chr ((if fin then 0x80 else 0) lor opcode));
+           let mbit = if masked then 0x80 else 0 in
+           if plen < 126 then
+             Buffer.add_char buf (Char.chr (mbit lor plen))
+           else if plen <= 0xFFFF then begin
+             Buffer.add_char buf (Char.chr (mbit lor 126));
+             Buffer.add_char buf (Char.chr ((plen lsr 8) land 0xFF));
+             Buffer.add_char buf (Char.chr (plen land 0xFF))
+           end else begin
+             Buffer.add_char buf (Char.chr (mbit lor 127));
+             for i = 0 to 7 do
+               Buffer.add_char buf
+                 (Char.chr (Int64.to_int
+                   (Int64.logand (Int64.shift_right_logical (Int64.of_int plen) (8 * (7 - i))) 0xFFL)))
+             done
+           end;
+           (match mask_opt with
+            | Some mask_bytes when masked ->
+                Buffer.add_string buf mask_bytes;
+                for i = 0 to plen - 1 do
+                  Buffer.add_char buf
+                    (Char.chr (Char.code payload.[i] lxor Char.code mask_bytes.[i mod 4]))
+                done
+            | _ -> Buffer.add_string buf payload);
+           mem_copy_in it (need out_idx) (Buffer.contents buf);
+           mem_store it (need outlen_idx) U64 (VInt (Int64.of_int total));
+           VInt 0L
+         end
+       with _ -> VInt 1L)
+  | "sa_std_url_parse" ->
+      let ulen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let url = bytes_of_ptr it (need 0) ulen in
+         let sep = try Some (let i = ref 0 in
+           while !i + 2 < String.length url && not (url.[!i] = ':' && url.[!i+1] = '/' && url.[!i+2] = '/') do incr i done;
+           if url.[!i] = ':' && !i + 2 < String.length url then !i else -1)
+           with _ -> None in
+         (match sep with
+          | Some spi when spi > 0 && spi + 3 <= String.length url ->
+              let scheme = String.sub url 0 spi in
+              let rest0 = String.sub url (spi + 3) (String.length url - spi - 3) in
+              let (path, rest1) =
+                match String.index_opt rest0 '/' with
+                | Some sl -> (String.sub rest0 sl (String.length rest0 - sl), String.sub rest0 0 sl)
+                | None -> ("/", rest0)
+              in
+              let rest2 =
+                match String.index_opt rest1 '@' with
+                | Some at -> String.sub rest1 (at + 1) (String.length rest1 - at - 1)
+                | None -> rest1
+              in
+              let default_port = if scheme = "https" || scheme = "wss" then 443 else 80 in
+              let parse_port s =
+                if s = "" then None
+                else
+                  let v = ref 0 and ok = ref true in
+                  String.iter (fun ch ->
+                    if ch < '0' || ch > '9' then ok := false
+                    else v := !v * 10 + (Char.code ch - 48)) s;
+                  if !ok && !v <= 65535 then Some !v else None
+              in
+              let (host, port, valid) =
+                if String.length rest2 > 0 && rest2.[0] = '[' then
+                  match String.index_opt rest2 ']' with
+                  | Some ci ->
+                      let h = String.sub rest2 1 (ci - 1) in
+                      let after = String.sub rest2 (ci + 1) (String.length rest2 - ci - 1) in
+                      if after = "" then (h, default_port, true)
+                      else if String.length after > 1 && after.[0] = ':' then
+                        (match parse_port (String.sub after 1 (String.length after - 1)) with
+                         | Some p -> (h, p, true)
+                         | None -> (h, default_port, false))
+                      else (h, default_port, false)
+                  | None -> ("", default_port, false)
+                else
+                  match String.rindex_opt rest2 ':' with
+                  | Some ci ->
+                      (match parse_port (String.sub rest2 (ci + 1) (String.length rest2 - ci - 1)) with
+                       | Some p -> (String.sub rest2 0 ci, p, true)
+                       | None -> (String.sub rest2 0 ci, default_port, false))
+                  | None -> (rest2, default_port, true)
+              in
+              if not valid || host = "" then VInt 1L
+              else begin
+                let copy_out src out_idx cap_idx len_idx =
+                  match (arg out_idx, arg len_idx) with
+                  | Some outv, Some lenv ->
+                      let cap = Int64.to_int (to_int64 (need cap_idx)) in
+                      if (match decode_ptr it outv with Some _ -> String.length src > cap | None -> false)
+                      then false
+                      else begin
+                        (match decode_ptr it outv with
+                         | Some _ -> mem_copy_in it outv src
+                         | None -> ());
+                        mem_store it lenv U64 (VInt (Int64.of_int (String.length src)));
+                        true
+                      end
+                  | Some _, None -> true
+                  | None, Some lenv ->
+                      mem_store it lenv U64 (VInt (Int64.of_int (String.length src)));
+                      true
+                  | None, None -> true
+                in
+                if not (copy_out scheme 2 3 4) then VInt 9L
+                else if not (copy_out host 5 6 7) then VInt 9L
+                else if not (copy_out path 8 9 10) then VInt 9L
+                else begin
+                  (match arg 11 with
+                   | Some pv -> mem_store it pv U32 (VInt (Int64.of_int port))
+                   | None -> ());
+                  VInt 0L
+                end
+              end
+          | _ -> VInt 1L)
+       with _ -> VInt 1L)
+  | "sa_std_net_udp_set_multicast_if_v4" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      (try
+         let bytes = bytes_of_ptr it (need 1) 4 in
+         let packed = ref 0L in
+         for i = 0 to 3 do
+           packed := Int64.add !packed
+             (Int64.shift_left (Int64.of_int (Char.code bytes.[i])) (8 * i))
+         done;
+         net_stream_opt_set it sh "mif4" !packed;
+         VInt 0L
+       with _ -> VInt 6L)
+  | "sa_std_net_udp_multicast_if_v4" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let packed = net_stream_opt_get it sh "mif4" in
+      let bytes = String.init 4 (fun i ->
+        Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical packed (8*i)) 0xFFL))) in
+      mem_copy_in it (need 1) bytes;
+      VInt 0L
+  | "sa_std_net_udp_set_multicast_if_v6" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "mif6" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_udp_multicast_if_v6" ->
+      mem_store it (need 1) U32 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "mif6"));
+      VInt 0L
   | "sa_std_process_id" -> VInt (Int64.of_int (Unix.getpid ()))
   | "sa_std_process_parent_id" -> VInt (Int64.of_int (Unix.getppid ()))
   | "sa_std_process_user_id" -> VInt (Int64.of_int (Unix.getuid ()))
