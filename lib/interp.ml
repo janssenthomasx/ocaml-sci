@@ -7076,6 +7076,33 @@ let fs_err_code = function
   | Not_found -> 3
   | _ -> 6
 
+(* issue7 #7: canonicalize root check.  When SA_FS_ROOT is set
+   (colon-separated directory list), a canonicalized path must equal
+   one of the roots (themselves canonicalized, so a symlinked root
+   spelling cannot be used to escape) or live under it; anything else
+   is denied with EACCES (4).  Unset/empty keeps the legacy
+   unrestricted semantics, since no grants/root concept exists in the
+   language yet; a set-but-all-invalid root list fails closed. *)
+let fs_roots () =
+  match Sys.getenv_opt "SA_FS_ROOT" with
+  | None | Some "" -> None
+  | Some s ->
+      Some (List.filter (fun r -> r <> "") (String.split_on_char ':' s))
+
+let fs_root_allowed canon =
+  match fs_roots () with
+  | None -> true
+  | Some roots ->
+      List.exists
+        (fun root ->
+          match (try Some (Unix.realpath root) with _ -> None) with
+          | None -> false
+          | Some r ->
+              canon = r
+              || (r = "/" && Util.starts_with canon "/")
+              || Util.starts_with canon (r ^ "/"))
+        roots
+
 let fs_open_flags flags create_mode custom =
   let read = flags land 1 <> 0 in
   let write = flags land 2 <> 0 in
@@ -16188,10 +16215,27 @@ and call_builtin it name args =
       mem_store it (need 2) U64 (VInt 0L);
       (try
          let path = bytes_of_ptr it (need 0) plen in
-         let canon = try Unix.realpath path with _ -> path in
-         let hv = fmt_new it canon in
-         mem_store it (need 2) U64 hv;
-         VInt 0L
+         (match fs_roots () with
+          | None ->
+              let canon = try Unix.realpath path with _ -> path in
+              let hv = fmt_new it canon in
+              mem_store it (need 2) U64 hv;
+              VInt 0L
+          | Some _ ->
+              (* Root check configured: no echo-the-input fallback,
+                 it would defeat the check.  realpath failure maps
+                 to its fs error (ENOENT -> 3); escape -> EACCES 4
+                 with out_handle left 0. *)
+              (try
+                 let canon = Unix.realpath path in
+                 if fs_root_allowed canon then begin
+                   let hv = fmt_new it canon in
+                   mem_store it (need 2) U64 hv;
+                   VInt 0L
+                 end
+                 else VInt 4L
+               with Unix.Unix_error _ as e ->
+                 VInt (Int64.of_int (fs_err_code e))))
        with _ -> VInt 6L)
   | "sa_std_fs_read_link" ->
       let plen = Int64.to_int (to_int64 (need 1)) in

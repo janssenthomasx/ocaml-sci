@@ -26,7 +26,7 @@ risk present; NEW-FORM = same class, different mechanism.
 | 4 | JSON refcount init 0 underflow | AVOIDED | no refcount field anywhere (grep ref_count = 0 hits); interp JSON is GC values, ASM JSON is bounded arena |
 | 5 | package pin sha256 not verified | AVOIDED (scope) | no package resolver ported; imports are local files only (flattener resolve_import) |
 | 6 | git clone argument injection | AVOIDED (scope) | no git/fetch code; no Sys.command in lib/bin |
-| 7 | canonicalize symlink escape | NOT-AVOIDED | sa_std_fs_canonicalize = Unix.realpath with no sandbox-root check (interp.ml); ASM same semantics. No grants-root concept exists yet, so same caveat as Zig |
+| 7 | canonicalize symlink escape | FIXED 2026-12-16 (opt-in root) | SA_FS_ROOT (colon-separated dirs) configures the root set: canonical result must equal or live under a canonicalized root, else EACCES 4 and out_handle 0, interp + ASM; echo-input fallback disabled when configured (missing path -> 3). Unset/empty keeps legacy unrestricted semantics until a grants design lands. Also fixed: ASM canonicalize alone failed to link (.Lsa_fs_puts/putu gating). Tests: 11 canon-root checks |
 | 8 | sprintf 64B test harness | AVOIDED (scope) | no LLVM-C shim; Printf.sprintf is bounds-safe |
 | 9 | LLVM-C NULL checks | AVOIDED (scope) | no LLVM-C |
 | 10 | size_t->unsigned truncation LLVM | AVOIDED (scope) | no LLVM-C; ASM emitter is text |
@@ -66,9 +66,10 @@ Obj.magic uses are fd casts in interp.ml, audited sites only);
 7 sandbox test harness - corpus runner runs native binaries from the
 sci corpus locally, same trust as sci.
 
-Open items worth a unit each: #7 canonicalize root check (needs a
-grants/root design decision), #20 source-file size cap, #1 interp
-64-bit WS length truncation, arch-1 fuzz harness.
+Open items worth a unit each: #20 source-file size cap, #1 interp
+64-bit WS length truncation, arch-1 fuzz harness. (#7 canonicalize
+root check landed 2026-12-16 as opt-in SA_FS_ROOT; making it
+default-on still needs the grants/root design decision.)
 
 ## issue8 (performance P1-P25 + A1-A5) cross-check, 2026-12-16
 

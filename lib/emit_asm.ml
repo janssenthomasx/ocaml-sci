@@ -31975,7 +31975,10 @@ let emit_builtins m buf =
       ("sa_fs_metadata_st_ctime_nsec", 1, 112, 0) ];
   if List.exists (fun n -> declared n && not (defined n))
        [ "sa_fs_metadata_json"; "sa_std_fs_metadata_json";
-         "sa_fs_read_dir_json"; "sa_std_fs_read_dir_json" ]
+         "sa_fs_read_dir_json"; "sa_std_fs_read_dir_json";
+         (* canonicalize also calls .Lsa_fs_puts/.Lsa_fs_putu below;
+            without this it failed to link when declared alone *)
+         "sa_std_fs_canonicalize" ]
   then begin
     let emit_ascii lab s =
       e (lab ^ ":");
@@ -33185,13 +33188,21 @@ let emit_builtins m buf =
     e "    ret"
   end;
   if declared "sa_std_fs_canonicalize" && not (defined "sa_std_fs_canonicalize") then begin
+    (* issue7 #7 root check: when SA_FS_ROOT is set (colon-separated
+       dirs), the canonical result must equal or live under one of
+       the roots (roots canonicalized the same way); escape -> 4,
+       and the echo-input fallback is disabled (real errno mapped).
+       Unset/empty keeps legacy unrestricted semantics. *)
     e ".Lfsj_procfd2:";
     e "    .ascii \"/proc/self/fd/\"";
+    e ".Lsfcan_rootkey:";
+    e "    .ascii \"SA_FS_ROOT=\"";
     e "sa_std_fs_canonicalize:";
-    e "    sub rsp, 8320";
+    e "    sub rsp, 16512";
     e "    mov [rsp], rdi";
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
+    e "    mov qword ptr [rsp+40], -22";
     e "    mov rax, rdx";
     e "    mov qword ptr [rax], 0";
     e "    cmp qword ptr [rsp+8], 4095";
@@ -33205,6 +33216,7 @@ let emit_builtins m buf =
     e "    xor edx, edx";
     e "    mov eax, 2";
     e "    syscall";
+    e "    mov [rsp+40], rax";
     e "    cmp rax, 0";
     e "    jl .Lsfcan_fallback";
     e "    mov [rsp+24], rax";
@@ -33213,8 +33225,7 @@ let emit_builtins m buf =
     e "    mov edx, 14";
     e "    call .Lsa_fs_puts";
     e "    mov rsi, [rsp+24]";
-    e "    mov rdx, rsp";
-    e "    add rdx, 64";
+    e "    lea rdx, [rsp+64]";
     e "    mov rdi, rax";
     e "    call .Lsa_fs_putu";
     e "    mov byte ptr [rax], 0";
@@ -33228,19 +33239,124 @@ let emit_builtins m buf =
     e "    mov eax, 3";
     e "    syscall";
     e "    mov rax, [rsp+32]";
+    e "    mov [rsp+40], rax";
     e "    cmp rax, 0";
     e "    jl .Lsfcan_fallback";
+    e "    call .Lsfcan_rootval";
+    e "    test rax, rax";
+    e "    jz .Lsfcan_finish";
+    e "    mov [rsp+48], rax";
+    e ".Lsfcan_entry:";
+    e "    mov rax, [rsp+48]";
+    e "    test rax, rax";
+    e "    jz .Lsfcan_deny";
+    e "    xor ecx, ecx";
+    e ".Lsfcan_scan:";
+    e "    movzx edx, byte ptr [rax+rcx]";
+    e "    test dl, dl";
+    e "    jz .Lsfcan_last";
+    e "    cmp dl, 58";
+    e "    je .Lsfcan_colon";
+    e "    inc rcx";
+    e "    jmp .Lsfcan_scan";
+    e ".Lsfcan_last:";
+    e "    mov qword ptr [rsp+96], 0";
+    e "    jmp .Lsfcan_have";
+    e ".Lsfcan_colon:";
+    e "    lea rdx, [rax+rcx+1]";
+    e "    mov [rsp+96], rdx";
+    e ".Lsfcan_have:";
+    e "    mov [rsp+56], rax";
+    e "    mov [rsp+72], rcx";
+    e "    test rcx, rcx";
+    e "    jz .Lsfcan_next";
+    e "    cmp rcx, 4095";
+    e "    ja .Lsfcan_next";
+    e "    mov rdi, rax";
+    e "    mov rsi, rcx";
+    e "    lea rdx, [rsp+8320]";
+    e "    call .Lsa_fs_pathz";
+    e "    lea rdi, [rsp+8320]";
+    e "    mov esi, 2097152";
+    e "    xor edx, edx";
+    e "    mov eax, 2";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lsfcan_next";
+    e "    mov [rsp+88], rax";
+    e "    lea rdi, [rsp+4224]";
+    e "    lea rsi, [rip + .Lfsj_procfd2]";
+    e "    mov edx, 14";
+    e "    call .Lsa_fs_puts";
+    e "    mov rsi, [rsp+88]";
+    e "    lea rdx, [rsp+64]";
+    e "    mov rdi, rax";
+    e "    call .Lsa_fs_putu";
+    e "    mov byte ptr [rax], 0";
+    e "    lea rdi, [rsp+4224]";
+    e "    lea rsi, [rsp+12416]";
+    e "    mov edx, 4096";
+    e "    mov eax, 89";
+    e "    syscall";
+    e "    mov [rsp+104], rax";
+    e "    mov rdi, [rsp+88]";
+    e "    mov eax, 3";
+    e "    syscall";
+    e "    mov rax, [rsp+104]";
+    e "    cmp rax, 0";
+    e "    jl .Lsfcan_next";
+    e "    mov [rsp+80], rax";
+    e "    cmp rax, 1";
+    e "    jne .Lsfcan_cmp";
+    e "    cmp byte ptr [rsp+12416], 47";
+    e "    jne .Lsfcan_cmp";
+    e "    cmp byte ptr [rsp+128], 47";
+    e "    je .Lsfcan_finish";
+    e "    jmp .Lsfcan_next";
+    e ".Lsfcan_cmp:";
+    e "    mov rcx, [rsp+80]";
+    e "    cmp [rsp+32], rcx";
+    e "    jb .Lsfcan_next";
+    e "    lea rsi, [rsp+12416]";
+    e "    lea rdi, [rsp+128]";
+    e "    cld";
+    e "    repe cmpsb";
+    e "    jne .Lsfcan_next";
+    e "    mov rax, [rsp+32]";
+    e "    cmp rax, [rsp+80]";
+    e "    je .Lsfcan_finish";
+    e "    mov rcx, [rsp+80]";
+    e "    lea rdx, [rsp+128]";
+    e "    cmp byte ptr [rdx+rcx], 47";
+    e "    je .Lsfcan_finish";
+    e ".Lsfcan_next:";
+    e "    mov rax, [rsp+96]";
+    e "    mov [rsp+48], rax";
+    e "    jmp .Lsfcan_entry";
+    e ".Lsfcan_deny:";
+    e "    mov eax, 4";
+    e "    add rsp, 16512";
+    e "    ret";
+    e ".Lsfcan_finish:";
     e "    lea r10, [rsp+128]";
-    e "    mov r11, rax";
+    e "    mov r11, [rsp+32]";
     e "    call .Lsa_fs_finish";
     e "    test rax, rax";
     e "    jz .Lsfcan_err6";
     e "    mov rcx, [rsp+16]";
     e "    mov [rcx], rax";
     e "    xor eax, eax";
-    e "    add rsp, 8320";
+    e "    add rsp, 16512";
     e "    ret";
     e ".Lsfcan_fallback:";
+    e "    call .Lsfcan_rootval";
+    e "    test rax, rax";
+    e "    jz .Lsfcan_echo";
+    e "    mov rax, [rsp+40]";
+    e "    call .Lsa_fs_map_err";
+    e "    add rsp, 16512";
+    e "    ret";
+    e ".Lsfcan_echo:";
     e "    mov r10, [rsp]";
     e "    mov r11, [rsp+8]";
     e "    call .Lsa_fs_finish";
@@ -33249,11 +33365,38 @@ let emit_builtins m buf =
     e "    mov rcx, [rsp+16]";
     e "    mov [rcx], rax";
     e "    xor eax, eax";
-    e "    add rsp, 8320";
+    e "    add rsp, 16512";
     e "    ret";
     e ".Lsfcan_err6:";
     e "    mov eax, 6";
-    e "    add rsp, 8320";
+    e "    add rsp, 16512";
+    e "    ret";
+    (* .Lsfcan_rootval: -> rax = SA_FS_ROOT value ptr, or 0 if
+       unset/empty.  Clobbers rcx rdx rsi rdi r8 r9. *)
+    e ".Lsfcan_rootval:";
+    e "    mov r9, [rip + sa_envp]";
+    e "    test r9, r9";
+    e "    jz .Lsfcan_rv_none";
+    e "    xor r8, r8";
+    e ".Lsfcan_rv_loop:";
+    e "    mov rdx, [r9+r8*8]";
+    e "    test rdx, rdx";
+    e "    jz .Lsfcan_rv_none";
+    e "    lea rsi, [rip + .Lsfcan_rootkey]";
+    e "    mov rdi, rdx";
+    e "    mov ecx, 11";
+    e "    cld";
+    e "    repe cmpsb";
+    e "    jne .Lsfcan_rv_next";
+    e "    lea rax, [rdx+11]";
+    e "    cmp byte ptr [rax], 0";
+    e "    je .Lsfcan_rv_none";
+    e "    ret";
+    e ".Lsfcan_rv_next:";
+    e "    inc r8";
+    e "    jmp .Lsfcan_rv_loop";
+    e ".Lsfcan_rv_none:";
+    e "    xor eax, eax";
     e "    ret"
   end;
   if List.exists (fun n -> declared n && not (defined n))

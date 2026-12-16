@@ -10834,9 +10834,105 @@ let test_boundary () =
      in
      find 0)
 
+
+(* issue7 #7: SA_FS_ROOT canonicalize root check, interp + ASM.
+   Symlink inside the root pointing outside must be denied (4);
+   a real file inside passes (0); missing path under a configured
+   root is NOT_FOUND (3), not echoed; unset/empty root keeps the
+   legacy unrestricted semantics. *)
+let test_canonicalize_root () =
+  let base =
+    let b = Filename.temp_file "ocaml_sci_canon_" "" in
+    (try Sys.remove b with _ -> ());
+    Unix.mkdir b 0o755;
+    b
+  in
+  let root = Filename.concat base "root" in
+  let outside = Filename.concat base "outside" in
+  Unix.mkdir root 0o755;
+  Unix.mkdir outside 0o755;
+  let write path =
+    let oc = open_out path in
+    output_string oc "x";
+    close_out oc
+  in
+  let inside = Filename.concat root "inside.txt" in
+  let secret = Filename.concat outside "secret.txt" in
+  write inside;
+  write secret;
+  let escape = Filename.concat root "escape.txt" in
+  Unix.symlink secret escape;
+  let missing = Filename.concat root "missing.txt" in
+  let src_of path =
+    Printf.sprintf
+      "@extern sa_std_fs_canonicalize(&path: ptr, path_len: u64, &out: ptr) -> i32\n\
+       @const P = utf8:\"%s\"\n\
+       @main() -> i32:\nL_E:\n    slot = stack_alloc 8\n    st = call @sa_std_fs_canonicalize(&P, %d, &slot)\n    return st\n"
+      path (String.length path)
+  in
+  let interp_code path =
+    try fst (run_str (src_of path)) with _ -> -1
+  in
+  Unix.putenv "SA_FS_ROOT" root;
+  check_int "canon root: symlink escape denied (interp)" 4 (interp_code escape);
+  check_int "canon root: inside allowed (interp)" 0 (interp_code inside);
+  check_int "canon root: root itself allowed (interp)" 0 (interp_code root);
+  check_int "canon root: missing is not-found (interp)" 3 (interp_code missing);
+  Unix.putenv "SA_FS_ROOT" "";
+  check_int "canon root: unset keeps legacy (interp)" 0 (interp_code escape);
+  (* ASM route, same cases via child env *)
+  let have_tools =
+    Sys.command "command -v as >/dev/null 2>&1 && command -v ld >/dev/null 2>&1" = 0
+  in
+  if not have_tools then begin
+    incr skipped;
+    Printf.printf "skip canon root asm (as/ld not available)\n%!"
+  end
+  else begin
+    let asm_code path root_env =
+      try
+        let m = Compile.load_source ~filename:"<canon>" (src_of path) in
+        ignore (Compile.verify m);
+        let asm = Emit_asm.emit_asm m in
+        let sp = Filename.concat base "prog.s" in
+        let op = Filename.concat base "prog.o" in
+        let xp = Filename.concat base "prog" in
+        let oc = open_out sp in
+        output_string oc asm;
+        close_out oc;
+        if Sys.command (Printf.sprintf "as -o %s %s && ld -o %s %s" op sp xp op) <> 0
+        then -2
+        else begin
+          let env =
+            Array.of_list
+              (List.filter
+                 (fun kv ->
+                   not (String.length kv >= 11 && String.sub kv 0 11 = "SA_FS_ROOT="))
+                 (Array.to_list (Unix.environment ()))
+               @ (match root_env with
+                  | Some r -> [ "SA_FS_ROOT=" ^ r ]
+                  | None -> []))
+          in
+          let pid = Unix.create_process_env xp [| xp |] env Unix.stdin Unix.stdout Unix.stderr in
+          match snd (Unix.waitpid [] pid) with
+          | Unix.WEXITED c -> c
+          | _ -> -3
+        end
+      with _ -> -1
+    in
+    check_int "canon root: symlink escape denied (asm)" 4 (asm_code escape (Some root));
+    check_int "canon root: inside allowed (asm)" 0 (asm_code inside (Some root));
+    check_int "canon root: root itself allowed (asm)" 0 (asm_code root (Some root));
+    check_int "canon root: missing is not-found (asm)" 3 (asm_code missing (Some root));
+    check_int "canon root: unset keeps legacy (asm)" 0 (asm_code escape None);
+    check_int "canon root: multi-root second matches (asm)" 0
+      (asm_code escape (Some (root ^ ":" ^ outside)))
+  end
+
 let () =
   test_types ();
   test_boundary ();
+  test_canonicalize_root ();
   test_parser ();
   test_referee ();
   test_interp ();
