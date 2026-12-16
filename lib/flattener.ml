@@ -58,7 +58,14 @@ let read_file_lines path =
              ~message:(Printf.sprintf "cannot open '%s'" path)
              ~file:path ~hint:"check the @import path or SA_PATH" ())
   in
-  let content = really_input_string ic (in_channel_length ic) in
+  let content =
+    try Util.read_channel_capped ic path with
+    | Sys_error msg ->
+        (try close_in ic with _ -> ());
+        Trap.raise_report
+          (Trap.make Trap.Import_resolution_failed ~message:msg ~file:path
+             ~hint:"split the file or raise SA_MAX_SOURCE_BYTES" ())
+  in
   close_in ic;
   let raw_lines = Util.split_on_char '\n' content in
   List.mapi
@@ -2365,11 +2372,13 @@ let rec emit_lines ctx ~depth lines =
            let read_all_file path =
              try
                let ic = open_in_bin path in
-               let len = in_channel_length ic in
-               let content = really_input_string ic len in
+               let content = Util.read_channel_capped ic path in
                close_in ic;
                content
-             with _ ->
+             with Sys_error msg ->
+               trap_at Trap.Import_resolution_failed ~file:ln.file ~lineno:ln.lineno
+                 ~msg ()
+             | _ ->
                trap_at Trap.Import_resolution_failed ~file:ln.file ~lineno:ln.lineno
                  ~msg:(Printf.sprintf "cannot read include file '%s'" path) ()
            in

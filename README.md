@@ -31,7 +31,7 @@ SA_STD_PATH=/path/to/sci ./_build/default/bin/main.exe run prog.sa
 SA_STD_PATH=/path/to/sci ./_build/default/bin/main.exe build-asm prog.sa -o prog.s
 as -o prog.o prog.s && ld -o prog prog.o && ./prog
 # 测试
-./_build/default/test/test_sci.exe          # 237 项回归（含 ASM 端到端）
+./_build/default/test/test_sci.exe          # 239 项回归（含 ASM 端到端）
 ./_build/default/bin/main.exe test prog.sa  # 运行 @test 函数（解释器）
 ./_build/default/bin/main.exe layout --name Entity --fields "id:u32,pos_x:f64"
 ./_build/default/bin/main.exe explain 1009  # 陷阱码解释
@@ -58,7 +58,7 @@ ocaml-sci/
 │                 flattener / referee / interp / emit_asm /
 │                 layout / compile / sab(桩) / emit_js|llvm|wasm|c(桩)
 ├── bin/main.ml   `sa` CLI（check/run/build-asm/test/layout/explain…）
-├── test/         回归测试（237 项）
+├── test/         回归测试（239 项）
 ├── examples/     hello / fib / vtable（自包含，无 sa_std 依赖）
 └── docs/         ARCHITECTURE.md（映射与语义决策）/ MIGRATION.md（台账）
 ```

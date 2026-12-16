@@ -39,7 +39,7 @@ risk present; NEW-FORM = same class, different mechanism.
 | 17 | macro fan-out unbounded | FIXED 2026-12-16 | was NOT-AVOIDED: only depth 256. Now 10M expanded-line budget in emit_lines + [REP] pre-check count > 10M/body_len (flattener.ml), test "REP expansion budget" |
 | 18 | symbol-id unchecked casts | NEW-FORM | OCaml int is 63-bit, ids are strings/Hashtbl keys; residual risk is Int64.to_int truncation on user counts (see #1, REP count now budget-checked) |
 | 19 | #loc line number trusts user | NEW-FORM (benign) | int_of_string with fallback 0, stored as OCaml int, only used for diagnostics; no line_no-1 indexing |
-| 20 | manifest unbounded allocation | NEW-FORM | no manifest parser, but read_file_lines / bin read_file read whole source files unbounded (flattener.ml, main.ml) - a huge .sa file OOMs the compiler |
+| 20 | manifest unbounded allocation | FIXED 2026-12-16 | no manifest parser; whole-file compiler inputs now capped at 64 MiB by default (SA_MAX_SOURCE_BYTES override): flattener read_file_lines + INCLUDE read, compile .sab load, bin read_file (util.ml read_channel_capped), oversized -> Import_resolution_failed / CLI error before allocation |
 | 21 | git clone env passthrough | AVOIDED (scope) | no fetch; child processes (proc family) inherit env by design, same as sci semantics |
 | 22 | host slice embedded NUL for DNS | NEW-FORM | interp host strings come from length-prefixed buffers converted to OCaml strings; gethostbyname path may truncate at NUL - bounded, no memory unsafety |
 | 23 | panic-code 4-byte buffer | AVOIDED | panic exit 128+(code land 0x7f) both routes, expression codes rejected (unit 80, a628a07) |
@@ -66,8 +66,8 @@ Obj.magic uses are fd casts in interp.ml, audited sites only);
 7 sandbox test harness - corpus runner runs native binaries from the
 sci corpus locally, same trust as sci.
 
-Open items worth a unit each: #20 source-file size cap, #1 interp
-64-bit WS length truncation, arch-1 fuzz harness. (#7 canonicalize
+Open items worth a unit each: #1 interp 64-bit WS length
+truncation, arch-1 fuzz harness. (#7 canonicalize, #20 source cap
 root check landed 2026-12-16 as opt-in SA_FS_ROOT; making it
 default-on still needs the grants/root design decision.)
 

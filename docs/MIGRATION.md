@@ -11,7 +11,7 @@
 | `sci/demos/js` 974 例 | 同上 | **973 exit 0**；1 例常驻 HTTP 服务器 timeout（预期） |
 | `sci/tests` 750 个 .sa | 同上（无 `@main` 记 no_main） | ok 22、no_main 659（`@test` 单元）、check_reject 30、run_exit 37、timeout 1；asm_fail 已修复 |
 | `sci/demos/support` 65 例 | 同上 | ok 25、预期陷阱拒绝 30、run_exit 8、no_main 2（dts 导出探针） |
-| ocaml-sci 自带单测 | `test/test_sci.ml` | 237 项（类型/陷阱表、Parser、Referee、解释器、layout、边界负例、ASM 端到端、pg/mysql mock） |
+| ocaml-sci 自带单测 | `test/test_sci.ml` | 239 项（类型/陷阱表、Parser、Referee、解释器、layout、边界负例、ASM 端到端、pg/mysql mock） |
 | sa_std extern 覆盖 | sci sa_std 声明对照 | ASM builtin 1300/1300，解释器分发 1300/1300 |
 
 普查口径与逐项说明见 `docs/CORPUS_BASELINE.md`，runner 为

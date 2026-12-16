@@ -129,3 +129,26 @@ let is_ident s =
   String.length s > 0 && is_ident_start s.[0] &&
   (let rec go i = i >= String.length s || (is_ident_char s.[i] && go (i + 1)) in
    go 1)
+
+(* issue7 #20: cap whole-file reads of compiler inputs so a huge .sa
+   (or include/.sab) cannot OOM the compiler before any other budget
+   applies.  Default 64 MiB (largest corpus .sa is ~1.7 MB);
+   SA_MAX_SOURCE_BYTES overrides with a positive byte count. *)
+let max_source_bytes () =
+  match Sys.getenv_opt "SA_MAX_SOURCE_BYTES" with
+  | Some s ->
+      (match int_of_string_opt (String.trim s) with
+       | Some n when n > 0 -> n
+       | _ -> 64 * 1024 * 1024)
+  | None -> 64 * 1024 * 1024
+
+let read_channel_capped ic path =
+  let len = in_channel_length ic in
+  let cap = max_source_bytes () in
+  if len > cap then
+    raise
+      (Sys_error
+         (Printf.sprintf
+            "'%s' is %d bytes, over the %d-byte source cap (SA_MAX_SOURCE_BYTES)"
+            path len cap));
+  really_input_string ic len

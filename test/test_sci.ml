@@ -10929,10 +10929,43 @@ let test_canonicalize_root () =
       (asm_code escape (Some (root ^ ":" ^ outside)))
   end
 
+
+(* issue7 #20: source-file size cap (SA_MAX_SOURCE_BYTES). *)
+let test_source_cap () =
+  let dir =
+    let b = Filename.temp_file "ocaml_sci_cap_" "" in
+    (try Sys.remove b with _ -> ());
+    Unix.mkdir b 0o755;
+    b
+  in
+  let big = Filename.concat dir "big.sa" in
+  let oc = open_out big in
+  output_string oc (String.make 4096 ' ');
+  output_string oc "\n@main() -> i32:\nL_E:\n    return 0\n";
+  close_out oc;
+  Unix.putenv "SA_MAX_SOURCE_BYTES" "1024";
+  let capped =
+    try
+      ignore (Compile.load_path big);
+      false
+    with Trap.Trap_exn r -> r.Trap.trap = Trap.Import_resolution_failed
+  in
+  check "source cap: oversized .sa rejected" capped;
+  Unix.putenv "SA_MAX_SOURCE_BYTES" "1048576";
+  let ok =
+    try
+      ignore (Compile.load_path big);
+      true
+    with _ -> false
+  in
+  check "source cap: raised cap admits file" ok;
+  Unix.putenv "SA_MAX_SOURCE_BYTES" "67108864"
+
 let () =
   test_types ();
   test_boundary ();
   test_canonicalize_root ();
+  test_source_cap ();
   test_parser ();
   test_referee ();
   test_interp ();

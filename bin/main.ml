@@ -65,8 +65,13 @@ let read_file path =
         Printf.eprintf "error: cannot open '%s': %s\n%!" path msg;
         exit 1
   in
-  let len = in_channel_length ic in
-  let s = really_input_string ic len in
+  let s =
+    try Util.read_channel_capped ic path with
+    | Sys_error msg ->
+        (try close_in ic with _ -> ());
+        Printf.eprintf "error: %s\n%!" msg;
+        exit 1
+  in
   close_in ic;
   s
 
