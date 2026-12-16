@@ -84,6 +84,7 @@ type http_sresp = {
   mutable hsr_buf : string;
   mutable hsr_ended : bool;
   mutable hsr_ct : string option;
+  mutable hsr_headers : (string * string) list;
 }
 
 type fs_meta = {
@@ -21772,19 +21773,26 @@ and call_builtin it name args =
       if Hashtbl.mem it.http_sreqs h then begin
         Hashtbl.remove it.http_sreqs h; VInt 0L
       end else if name = "sa_http_server_req_free_v2" then VInt 5L else VInt 2L
-  | "sa_http_server_resp_stream_new" ->
+  | "sa_http_server_resp_stream_new" | "sa_http_server_resp_stream_new_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       let status = Int64.to_int (to_int64 (need 1)) in
+      let v2 = name = "sa_http_server_resp_stream_new_v2" in
+      if v2 && (status < 100 || status > 599 || to_int64 (need 2) = 0L)
+      then VInt 5L
+      else begin
+        if v2 then mem_store it (need 2) U64 (VInt 0L);
       (match Hashtbl.find_opt it.http_sreqs h with
-       | None -> VInt 2L
+       | None -> if v2 then VInt 5L else VInt 2L
        | Some r ->
            let rh = !(it.next_handle) in
            incr it.next_handle;
            Hashtbl.replace it.http_sresps rh
              { hsr_fd = r.hsq_fd; hsr_status = status; hsr_chunked = true;
-               hsr_sent = false; hsr_buf = ""; hsr_ended = false; hsr_ct = None };
+               hsr_sent = false; hsr_buf = ""; hsr_ended = false; hsr_ct = None;
+               hsr_headers = [] };
            mem_store it (need 2) U64 (VInt (Int64.of_int rh));
            VInt 0L)
+      end
   | "sa_http_server_resp_new" | "sa_http_server_resp_new_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       let status = Int64.to_int (to_int64 (need 1)) in
@@ -21800,10 +21808,80 @@ and call_builtin it name args =
            incr it.next_handle;
            Hashtbl.replace it.http_sresps rh
              { hsr_fd = r.hsq_fd; hsr_status = status; hsr_chunked = false;
-               hsr_sent = false; hsr_buf = ""; hsr_ended = false; hsr_ct = None };
+               hsr_sent = false; hsr_buf = ""; hsr_ended = false; hsr_ct = None;
+               hsr_headers = [] };
            mem_store it (need 2) U64 (VInt (Int64.of_int rh));
            VInt 0L)
       end
+  | "sa_http_server_resp_add_header_v2"
+  | "sa_http_server_resp_stream_add_header_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let nlen = Int64.to_int (to_int64 (need 2)) in
+      let vlen = Int64.to_int (to_int64 (need 4)) in
+      if nlen = 0 || to_int64 (need 1) = 0L
+         || (vlen > 0 && to_int64 (need 3) = 0L)
+      then VInt 5L
+      else
+        (match Hashtbl.find_opt it.http_sresps h with
+         | None -> VInt 5L
+         | Some r ->
+             if r.hsr_sent || r.hsr_ended then VInt 2L
+             else
+               let hn = bytes_of_ptr it (need 1) nlen in
+               let hv = if vlen > 0 then bytes_of_ptr it (need 3) vlen else "" in
+               let token_ok =
+                 String.length hn > 0
+                 && String.for_all
+                      (fun ch ->
+                        (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                        || (ch >= '0' && ch <= '9')
+                        || String.contains "!#$%&'*+-.^_`|~" ch)
+                      hn
+               in
+               let value_ok =
+                 String.for_all
+                   (fun ch -> ch = '\t' || (ch >= ' ' && ch <> '\x7f'))
+                   hv
+               in
+               let lower = String.lowercase_ascii hn in
+               if not token_ok || not value_ok then VInt 5L
+               else if lower = "content-type" then begin
+                 r.hsr_ct <- Some hv; VInt 0L
+               end
+               else if lower = "content-length" || lower = "connection"
+                       || lower = "transfer-encoding"
+               then VInt 5L
+               else begin
+                 r.hsr_headers <- r.hsr_headers @ [ (hn, hv) ]; VInt 0L
+               end)
+  | "sa_http_server_resp_send_head_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_sresps h with
+       | None -> VInt 5L
+       | Some r ->
+           if r.hsr_ended || r.hsr_sent then VInt 2L
+           else
+             (try
+                let clen = to_int64 (need 1) in
+                let ct_line =
+                  (match r.hsr_ct with
+                   | Some ct -> "Content-Type: " ^ ct ^ "\r\n"
+                   | None -> "")
+                  ^ String.concat ""
+                      (List.map
+                         (fun (hn, hv) -> hn ^ ": " ^ hv ^ "\r\n")
+                         r.hsr_headers)
+                in
+                http_send_all r.hsr_fd
+                  (Printf.sprintf
+                     "HTTP/1.1 %d %s\r\n%sContent-Length: %Ld\r\nConnection: close\r\n\r\n"
+                     r.hsr_status (http_reason r.hsr_status) ct_line clen);
+                r.hsr_sent <- true;
+                r.hsr_ended <- true;
+                (try Unix.shutdown r.hsr_fd Unix.SHUTDOWN_ALL with _ -> ());
+                (try Unix.close r.hsr_fd with _ -> ());
+                VInt 0L
+              with _ -> VInt 6L))
   | "sa_http_server_resp_set_content_type" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_sresps h with
@@ -21812,30 +21890,39 @@ and call_builtin it name args =
            let clen = Int64.to_int (to_int64 (need 2)) in
            r.hsr_ct <- Some (bytes_of_ptr it (need 1) clen);
            VInt 0L)
-  | "sa_http_server_resp_stream_write" ->
+  | "sa_http_server_resp_stream_write" | "sa_http_server_resp_stream_write_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
+      let v2 = name = "sa_http_server_resp_stream_write_v2" in
+      let blen = Int64.to_int (to_int64 (need 2)) in
+      if v2 && blen > 16777216 then VInt 4L
+      else if v2 && blen > 0 && to_int64 (need 1) = 0L then VInt 5L
+      else
       (match Hashtbl.find_opt it.http_sresps h with
-       | None -> VInt 2L
+       | None -> if v2 then VInt 5L else VInt 2L
        | Some r ->
            if r.hsr_ended then VInt 2L
            else begin
-             let blen = Int64.to_int (to_int64 (need 2)) in
-             r.hsr_buf <- r.hsr_buf ^ bytes_of_ptr it (need 1) blen;
+             r.hsr_buf <-
+               r.hsr_buf ^ (if blen > 0 then bytes_of_ptr it (need 1) blen else "");
              VInt 0L
            end)
-  | "sa_http_server_resp_stream_flush" ->
+  | "sa_http_server_resp_stream_flush" | "sa_http_server_resp_stream_flush_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_sresps h with
-       | None -> VInt 2L
+       | None -> if Util.ends_with name "_v2" then VInt 5L else VInt 2L
        | Some r ->
            if r.hsr_ended then VInt 2L
            else begin
              (try
                 if not r.hsr_sent then begin
                   let ct_line =
-                    match r.hsr_ct with
-                    | Some ct -> "Content-Type: " ^ ct ^ "\r\n"
-                    | None -> ""
+                    (match r.hsr_ct with
+                     | Some ct -> "Content-Type: " ^ ct ^ "\r\n"
+                     | None -> "")
+                    ^ String.concat ""
+                        (List.map
+                           (fun (hn, hv) -> hn ^ ": " ^ hv ^ "\r\n")
+                           r.hsr_headers)
                   in
                   let te_line =
                     if r.hsr_chunked then "Transfer-Encoding: chunked\r\n" else ""
@@ -21853,19 +21940,23 @@ and call_builtin it name args =
                 VInt 0L
               with _ -> VInt 2L)
            end)
-  | "sa_http_server_resp_stream_end" ->
+  | "sa_http_server_resp_stream_end" | "sa_http_server_resp_stream_end_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_sresps h with
-       | None -> VInt 2L
+       | None -> if Util.ends_with name "_v2" then VInt 5L else VInt 2L
        | Some r ->
            if r.hsr_ended then VInt 2L
            else begin
              (try
                 if not r.hsr_sent then begin
                   let ct_line =
-                    match r.hsr_ct with
-                    | Some ct -> "Content-Type: " ^ ct ^ "\r\n"
-                    | None -> ""
+                    (match r.hsr_ct with
+                     | Some ct -> "Content-Type: " ^ ct ^ "\r\n"
+                     | None -> "")
+                    ^ String.concat ""
+                        (List.map
+                           (fun (hn, hv) -> hn ^ ": " ^ hv ^ "\r\n")
+                           r.hsr_headers)
                   in
                   let te_line =
                     if r.hsr_chunked then "Transfer-Encoding: chunked\r\n"
@@ -21890,10 +21981,10 @@ and call_builtin it name args =
                 VInt 0L
               with _ -> VInt 2L)
            end)
-  | "sa_http_server_resp_send" ->
+  | "sa_http_server_resp_send" | "sa_http_server_resp_send_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_sresps h with
-       | None -> VInt 2L
+       | None -> if Util.ends_with name "_v2" then VInt 5L else VInt 2L
        | Some r ->
            if r.hsr_ended then VInt 2L
            else begin
@@ -21901,9 +21992,13 @@ and call_builtin it name args =
                 let blen = Int64.to_int (to_int64 (need 2)) in
                 let body = if blen > 0 then bytes_of_ptr it (need 1) blen else "" in
                 let ct_line =
-                  match r.hsr_ct with
-                  | Some ct -> "Content-Type: " ^ ct ^ "\r\n"
-                  | None -> ""
+                  (match r.hsr_ct with
+                   | Some ct -> "Content-Type: " ^ ct ^ "\r\n"
+                   | None -> "")
+                  ^ String.concat ""
+                      (List.map
+                         (fun (hn, hv) -> hn ^ ": " ^ hv ^ "\r\n")
+                         r.hsr_headers)
                 in
                 http_send_all r.hsr_fd
                   (Printf.sprintf "HTTP/1.1 %d %s\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n"
@@ -21915,11 +22010,12 @@ and call_builtin it name args =
                 VInt 0L
               with _ -> VInt 2L)
            end)
-  | "sa_http_server_resp_stream_free" ->
+  | "sa_http_server_resp_stream_free" | "sa_http_server_resp_stream_free_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       if Hashtbl.mem it.http_sresps h then begin
         Hashtbl.remove it.http_sresps h; VInt 0L
-      end else VInt 2L
+      end else if name = "sa_http_server_resp_stream_free_v2" then VInt 5L
+      else VInt 2L
   | "sa_http_server_resp_free" | "sa_http_server_resp_free_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       if Hashtbl.mem it.http_sresps h then begin
