@@ -1954,6 +1954,18 @@ let fs_mkdir_p path mode =
        end)
     parts
 
+let fs_metadata_json_ext m =
+  let ts_ms t = Int64.of_float (floor (t *. 1000.0)) in
+  Printf.sprintf
+    "{\"createdAtMs\":%Ld,\"isDirectory\":%s,\"isFile\":%s,\"isSymlink\":%s,\"modifiedAtMs\":%Ld,\"accessedAtMs\":%Ld,\"changedAtMs\":%Ld,\"size\":%Ld,\"mode\":%d,\"uid\":%d,\"gid\":%d,\"dev\":%Ld,\"ino\":%Ld,\"nlink\":%d,\"rdev\":%Ld,\"blksize\":%Ld,\"blocks\":%Ld}"
+    (ts_ms m.fm_ctime)
+    (if m.fm_is_dir then "true" else "false")
+    (if m.fm_is_file then "true" else "false")
+    (if m.fm_is_symlink then "true" else "false")
+    (ts_ms m.fm_mtime) (ts_ms m.fm_atime) (ts_ms m.fm_ctime)
+    m.fm_size m.fm_perm m.fm_uid m.fm_gid m.fm_dev m.fm_ino m.fm_nlink
+    m.fm_rdev m.fm_blksize m.fm_blocks
+
 let fs_read_into it fd bufv cap =
   if cap <= 0 then 0
   else begin
@@ -3725,6 +3737,17 @@ and call_builtin it name args =
            mem_store it (need 2) U64 (VInt (Int64.of_int h));
            VInt 0L
        | Some _ -> VInt 3L)
+  | "sa_std_fs_metadata_json" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let m = fs_meta_of_stat path (Unix.lstat path) in
+         let hv = fmt_new it (fs_metadata_json_ext m) in
+         mem_store it (need 2) U64 hv;
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
   | "sa_std_fs_metadata" ->
       let plen = Int64.to_int (to_int64 (need 1)) in
       mem_store it (need 2) U64 (VInt 0L);
@@ -4000,15 +4023,7 @@ and call_builtin it name args =
       (try
          let path = bytes_of_ptr it (need 0) plen in
          let m = fs_meta_of_stat path (Unix.lstat path) in
-         let j =
-           Printf.sprintf
-             "{\"size\":%Ld,\"isFile\":%s,\"isDirectory\":%s,\"isSymlink\":%s,\"mode\":%d,\"uid\":%d,\"gid\":%d}"
-             m.fm_size (if m.fm_is_file then "true" else "false")
-             (if m.fm_is_dir then "true" else "false")
-             (if m.fm_is_symlink then "true" else "false")
-             m.fm_perm m.fm_uid m.fm_gid
-         in
-         fmt_new it j
+         fmt_new it (fs_metadata_json_ext m)
        with Unix.Unix_error _ as e -> VFallible (Int64.of_int (fs_err_code e), VInt 0L)
             | _ -> VFallible (6L, VInt 0L))
   | "sa_fs_metadata_is_file" ->
