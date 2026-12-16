@@ -11353,6 +11353,327 @@ and call_builtin it name args =
             VInt 0L
         | _ -> VInt (-22L)
       end
+  | "sa_std_http2_client_request" | "sa_std_http2_client_request_with_settings" ->
+      (* no nghttp2 backend: matches sci when libnghttp2 is unavailable *)
+      let out_idx = if name = "sa_std_http2_client_request" then 6 else 8 in
+      if to_int64 (need out_idx) = 0L then VInt 1L
+      else begin
+        mem_store it (need out_idx) U64 (VInt 0L);
+        VInt 1L
+      end
+  | "sa_std_http2_get_packed_settings" ->
+      if to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        let jlen = Int64.to_int (to_int64 (need 1)) in
+        let json = if jlen <= 0 then "" else bytes_of_ptr it (need 0) jlen in
+        (match json_parse_document json with
+         | Some v when v.jk = 7 ->
+             let obj = !(v.jo) in
+             let out = Buffer.create 64 in
+             let bad = ref false in
+             let append_setting id value =
+               Buffer.add_char out (Char.chr ((id lsr 8) land 0xFF));
+               Buffer.add_char out (Char.chr (id land 0xFF));
+               Buffer.add_char out (Char.chr ((value lsr 24) land 0xFF));
+               Buffer.add_char out (Char.chr ((value lsr 16) land 0xFF));
+               Buffer.add_char out (Char.chr ((value lsr 8) land 0xFF));
+               Buffer.add_char out (Char.chr (value land 0xFF))
+             in
+             let json_number = function
+               | { jk = 2; ji; _ } ->
+                   if ji >= 0L && ji <= 4294967295L then Some (Int64.to_int ji)
+                   else None
+               | { jk = 3; jf; _ } ->
+                   if jf >= 0.0 && jf <= 4294967295.0
+                      && Float.floor jf = jf
+                   then Some (Int64.to_int (Int64.of_float jf))
+                   else None
+               | _ -> None
+             in
+             (match List.assoc_opt "customSettings" obj with
+              | None -> ()
+              | Some cv ->
+                  if cv.jk <> 7 then bad := true
+                  else begin
+                    let entries = !(cv.jo) in
+                    if List.length entries > 10 then bad := true;
+                    List.iter
+                      (fun (k, value) ->
+                         match (int_of_string_opt k, json_number value) with
+                         | Some id, Some n when id > 0 && id <= 65535 ->
+                             if not (List.mem id [1;2;3;4;5;6;8]) then
+                               append_setting id n
+                         | _ -> bad := true)
+                      entries
+                  end);
+             let numeric key id min_v max_v =
+               match List.assoc_opt key obj with
+               | None -> ()
+               | Some value ->
+                   (match json_number value with
+                    | Some n when n >= min_v && n <= max_v ->
+                        append_setting id n
+                    | _ -> bad := true)
+             in
+             numeric "headerTableSize" 1 0 4294967295;
+             numeric "maxConcurrentStreams" 3 0 4294967295;
+             numeric "initialWindowSize" 4 0 2147483647;
+             numeric "maxFrameSize" 5 16384 16777215;
+             (match (List.assoc_opt "maxHeaderSize" obj,
+                     List.assoc_opt "maxHeaderListSize" obj) with
+              | None, None -> ()
+              | Some value, _ | None, Some value ->
+                  (match json_number value with
+                   | Some n -> append_setting 6 n
+                   | None -> bad := true));
+             let boolean key id =
+               match List.assoc_opt key obj with
+               | None -> ()
+               | Some { jk = 1; jb; _ } ->
+                   append_setting id (if jb then 1 else 0)
+               | Some _ -> bad := true
+             in
+             boolean "enablePush" 2;
+             boolean "enableConnectProtocol" 8;
+             if !bad then VInt 1L
+             else begin
+               let h = !(it.fs_next) in
+               incr it.fs_next;
+               Hashtbl.replace it.probe_buffers h
+                 ("http2", Buffer.contents out);
+               mem_store it (need 2) U64 (VInt (Int64.of_int h));
+               VInt 0L
+             end
+         | _ -> VInt 1L)
+      end
+  | "sa_std_http2_get_unpacked_settings_json" ->
+      if to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        let blen = Int64.to_int (to_int64 (need 1)) in
+        if blen < 0 || blen mod 6 <> 0 then VInt 1L
+        else begin
+          let buf = if blen = 0 then "" else bytes_of_ptr it (need 0) blen in
+          let fields = ref [] in
+          let custom = ref [] in
+          let i = ref 0 in
+          while !i < blen do
+            let id = (Char.code buf.[!i] lsl 8) lor Char.code buf.[!i+1] in
+            let value =
+              (Char.code buf.[!i+2] lsl 24) lor (Char.code buf.[!i+3] lsl 16)
+              lor (Char.code buf.[!i+4] lsl 8) lor Char.code buf.[!i+5]
+            in
+            (match id with
+             | 1 -> fields := Printf.sprintf "\"headerTableSize\":%d" value :: !fields
+             | 2 -> fields := Printf.sprintf "\"enablePush\":%s"
+                        (if value <> 0 then "true" else "false") :: !fields
+             | 3 -> fields := Printf.sprintf "\"maxConcurrentStreams\":%d" value :: !fields
+             | 4 -> fields := Printf.sprintf "\"initialWindowSize\":%d" value :: !fields
+             | 5 -> fields := Printf.sprintf "\"maxFrameSize\":%d" value :: !fields
+             | 6 ->
+                 fields := Printf.sprintf "\"maxHeaderSize\":%d" value :: !fields;
+                 fields := Printf.sprintf "\"maxHeaderListSize\":%d" value :: !fields
+             | 8 -> fields := Printf.sprintf "\"enableConnectProtocol\":%s"
+                        (if value <> 0 then "true" else "false") :: !fields
+             | _ -> custom := (id, value) :: !custom);
+            i := !i + 6
+          done;
+          let fields = List.rev !fields in
+          let fields =
+            if !custom = [] then fields
+            else
+              fields @ [ Printf.sprintf "\"customSettings\":{%s}"
+                           (String.concat ","
+                              (List.map
+                                 (fun (id, value) ->
+                                    Printf.sprintf "\"%d\":%d" id value)
+                                 (List.rev !custom))) ]
+          in
+          let text = "{" ^ String.concat "," fields ^ "}" in
+          let h = !(it.fs_next) in
+          incr it.fs_next;
+          Hashtbl.replace it.probe_buffers h ("http2", text);
+          mem_store it (need 2) U64 (VInt (Int64.of_int h));
+          VInt 0L
+        end
+      end
+  | "sa_std_http2_perform_server_handshake" ->
+      if to_int64 (need 4) = 0L || to_int64 (need 5) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) U64 (VInt 0L);
+        mem_store it (need 5) U64 (VInt 0L);
+        let ilen = Int64.to_int (to_int64 (need 1)) in
+        let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" in
+        if ilen < String.length preface + 9 then VInt 1L
+        else begin
+          let input = bytes_of_ptr it (need 0) ilen in
+          if String.sub input 0 (String.length preface) <> preface then VInt 1L
+          else begin
+            let fs = String.length preface in
+            let flen =
+              (Char.code input.[fs] lsl 16) lor (Char.code input.[fs+1] lsl 8)
+              lor Char.code input.[fs+2]
+            in
+            let ftype = Char.code input.[fs+3] in
+            let flags = Char.code input.[fs+4] in
+            let sid =
+              ((Char.code input.[fs+5] land 0x7F) lsl 24)
+              lor (Char.code input.[fs+6] lsl 16)
+              lor (Char.code input.[fs+7] lsl 8) lor Char.code input.[fs+8]
+            in
+            if ftype <> 4 || sid <> 0 || flags land 1 <> 0
+               || flen mod 6 <> 0 || fs + 9 + flen > ilen
+            then VInt 1L
+            else begin
+              let client_settings = String.sub input (fs + 9) flen in
+              (* unpack client settings via a scratch buffer handle *)
+              let unpack buf =
+                let fields = ref [] in
+                let custom = ref [] in
+                let i = ref 0 in
+                while !i < String.length buf do
+                  let id = (Char.code buf.[!i] lsl 8) lor Char.code buf.[!i+1] in
+                  let value =
+                    (Char.code buf.[!i+2] lsl 24)
+                    lor (Char.code buf.[!i+3] lsl 16)
+                    lor (Char.code buf.[!i+4] lsl 8) lor Char.code buf.[!i+5]
+                  in
+                  (match id with
+                   | 1 -> fields := Printf.sprintf "\"headerTableSize\":%d" value :: !fields
+                   | 2 -> fields := Printf.sprintf "\"enablePush\":%s" (if value <> 0 then "true" else "false") :: !fields
+                   | 3 -> fields := Printf.sprintf "\"maxConcurrentStreams\":%d" value :: !fields
+                   | 4 -> fields := Printf.sprintf "\"initialWindowSize\":%d" value :: !fields
+                   | 5 -> fields := Printf.sprintf "\"maxFrameSize\":%d" value :: !fields
+                   | 6 ->
+                       fields := Printf.sprintf "\"maxHeaderSize\":%d" value :: !fields;
+                       fields := Printf.sprintf "\"maxHeaderListSize\":%d" value :: !fields
+                   | 8 -> fields := Printf.sprintf "\"enableConnectProtocol\":%s" (if value <> 0 then "true" else "false") :: !fields
+                   | _ -> custom := (id, value) :: !custom);
+                  i := !i + 6
+                done;
+                let fields = List.rev !fields in
+                let fields =
+                  if !custom = [] then fields
+                  else fields @ [ Printf.sprintf "\"customSettings\":{%s}"
+                                    (String.concat ","
+                                       (List.map (fun (id, value) ->
+                                          Printf.sprintf "\"%d\":%d" id value)
+                                          (List.rev !custom))) ]
+                in
+                "{" ^ String.concat "," fields ^ "}"
+              in
+              let client_json = unpack client_settings in
+              let slen = Int64.to_int (to_int64 (need 3)) in
+              let sjson = if slen <= 0 then "" else bytes_of_ptr it (need 2) slen in
+              (match json_parse_document sjson with
+               | Some v when v.jk = 7 ->
+                   let obj = !(v.jo) in
+                   let out = Buffer.create 64 in
+                   let bad = ref false in
+                   let append_setting id value =
+                     Buffer.add_char out (Char.chr ((id lsr 8) land 0xFF));
+                     Buffer.add_char out (Char.chr (id land 0xFF));
+                     Buffer.add_char out (Char.chr ((value lsr 24) land 0xFF));
+                     Buffer.add_char out (Char.chr ((value lsr 16) land 0xFF));
+                     Buffer.add_char out (Char.chr ((value lsr 8) land 0xFF));
+                     Buffer.add_char out (Char.chr (value land 0xFF))
+                   in
+                   let json_number = function
+                     | { jk = 2; ji; _ } ->
+                         if ji >= 0L && ji <= 4294967295L
+                         then Some (Int64.to_int ji) else None
+                     | { jk = 3; jf; _ } ->
+                         if jf >= 0.0 && jf <= 4294967295.0
+                            && Float.floor jf = jf
+                         then Some (Int64.to_int (Int64.of_float jf))
+                         else None
+                     | _ -> None
+                   in
+                   (match List.assoc_opt "customSettings" obj with
+                    | None -> ()
+                    | Some cv ->
+                        if cv.jk <> 7 then bad := true
+                        else begin
+                          let entries = !(cv.jo) in
+                          if List.length entries > 10 then bad := true;
+                          List.iter
+                            (fun (k, value) ->
+                               match (int_of_string_opt k, json_number value) with
+                               | Some id, Some n when id > 0 && id <= 65535 ->
+                                   if not (List.mem id [1;2;3;4;5;6;8]) then
+                                     append_setting id n
+                               | _ -> bad := true)
+                            entries
+                        end);
+                   let numeric key id min_v max_v =
+                     match List.assoc_opt key obj with
+                     | None -> ()
+                     | Some value ->
+                         (match json_number value with
+                          | Some n when n >= min_v && n <= max_v ->
+                              append_setting id n
+                          | _ -> bad := true)
+                   in
+                   numeric "headerTableSize" 1 0 4294967295;
+                   numeric "maxConcurrentStreams" 3 0 4294967295;
+                   numeric "initialWindowSize" 4 0 2147483647;
+                   numeric "maxFrameSize" 5 16384 16777215;
+                   (match (List.assoc_opt "maxHeaderSize" obj,
+                           List.assoc_opt "maxHeaderListSize" obj) with
+                    | None, None -> ()
+                    | Some value, _ | None, Some value ->
+                        (match json_number value with
+                         | Some n -> append_setting 6 n
+                         | None -> bad := true));
+                   let boolean key id =
+                     match List.assoc_opt key obj with
+                     | None -> ()
+                     | Some { jk = 1; jb; _ } ->
+                         append_setting id (if jb then 1 else 0)
+                     | Some _ -> bad := true
+                   in
+                   boolean "enablePush" 2;
+                   boolean "enableConnectProtocol" 8;
+                   if !bad then VInt 1L
+                   else begin
+                     let server_settings = Buffer.contents out in
+                     let frame flags payload =
+                       let plen = String.length payload in
+                       String.init 9 (fun i ->
+                         match i with
+                         | 0 -> Char.chr ((plen lsr 16) land 0xFF)
+                         | 1 -> Char.chr ((plen lsr 8) land 0xFF)
+                         | 2 -> Char.chr (plen land 0xFF)
+                         | 3 -> Char.chr 4
+                         | 4 -> Char.chr flags
+                         | _ -> Char.chr 0) ^ payload
+                     in
+                     let outbound =
+                       frame 0 server_settings ^ frame 1 ""
+                     in
+                     let meta =
+                       Printf.sprintf
+                         "{\"preface\":true,\"clientSettings\":%s,\"clientSettingsBytes\":%d,\"serverSettingsBytes\":%d,\"outboundBytes\":%d,\"frames\":[\"SETTINGS\",\"SETTINGS_ACK\"]}"
+                         client_json flen
+                         (String.length server_settings)
+                         (String.length outbound)
+                     in
+                     let bh = !(it.fs_next) in
+                     incr it.fs_next;
+                     Hashtbl.replace it.probe_buffers bh ("http2", outbound);
+                     mem_store it (need 4) U64 (VInt (Int64.of_int bh));
+                     let jh = !(it.fs_next) in
+                     incr it.fs_next;
+                     Hashtbl.replace it.probe_buffers jh ("http2", meta);
+                     mem_store it (need 5) U64 (VInt (Int64.of_int jh));
+                     VInt 0L
+                   end
+               | _ -> VInt 1L)
+            end
+          end
+        end
+      end
   | "sa_std_ws_client_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
