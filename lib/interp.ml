@@ -2153,6 +2153,43 @@ let hex_lower_of (s : string) : string =
     s;
   Bytes.to_string out
 
+
+let net_error_code_from_status = function
+  | 0 -> 0 | 1 -> 10 | 2 -> 11 | 3 -> 12 | 4 -> 8 | 5 -> 13
+  | 6 -> 14 | 7 -> 15 | 8 -> 9 | 9 -> 14 | _ -> 1
+
+let net_error_code_from_posix = function
+  | 0 -> 0 | 1 | 13 -> 8 | 2 | 20 -> 12 | 4 -> 24 | 9 -> 11
+  | 11 -> 6 | 12 -> 13 | 14 | 22 -> 10 | 17 -> 23 | 32 -> 22
+  | 98 -> 16 | 99 -> 17 | 100 -> 27 | 101 -> 15 | 103 -> 19
+  | 104 -> 18 | 107 -> 20 | 110 -> 4 | 111 -> 3 | 113 -> 21
+  | (-2) | (-4) | (-5) -> 2 | (-3) -> 4 | (-6) | (-7) -> 9
+  | (-8) -> 10 | (-10) -> 13 | (-11) -> 14 | _ -> 1
+
+let net_error_code_from_wsa = function
+  | 0 -> 0 | 10004 -> 24 | 10013 -> 8 | 10022 -> 10
+  | 10024 | 10055 -> 13 | 10035 | 10036 | 10037 -> 6
+  | 10038 -> 11 | 10040 -> 26
+  | 10041 | 10042 | 10043 | 10044 | 10045 | 10046 | 10047 -> 9
+  | 10048 -> 16 | 10049 -> 17 | 10050 | 10052 -> 27
+  | 10051 -> 15 | 10053 -> 19 | 10054 -> 18
+  | 10057 | 10058 -> 20 | 10060 -> 4 | 10061 -> 3
+  | 10064 | 10065 -> 21 | 11001 | 11003 | 11004 -> 2
+  | 11002 -> 4 | _ -> 1
+
+let net_error_code_name = function
+  | 0 -> "ok" | 2 -> "dns" | 3 -> "connection_refused"
+  | 4 -> "timed_out" | 5 -> "connection_closed" | 6 -> "would_block"
+  | 7 -> "invalid_address" | 8 -> "permission_denied" | 9 -> "unsupported"
+  | 10 -> "invalid_input" | 11 -> "invalid_handle" | 12 -> "not_found"
+  | 13 -> "out_of_memory" | 14 -> "io" | 15 -> "network_unreachable"
+  | 16 -> "addr_in_use" | 17 -> "addr_not_available"
+  | 18 -> "connection_reset" | 19 -> "connection_aborted"
+  | 20 -> "not_connected" | 21 -> "host_unreachable"
+  | 22 -> "broken_pipe" | 23 -> "already_exists" | 24 -> "interrupted"
+  | 25 -> "unexpected_eof" | 26 -> "invalid_data" | 27 -> "network_down"
+  | 28 -> "write_zero" | _ -> "unknown"
+
 let base64_encode s =
   let table =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -8241,6 +8278,274 @@ and call_builtin it name args =
               mem_store it (need 4) U64 (VInt (Int64.of_int ah));
               VInt 0L
             with _ -> VInt 6L))
+  | "sa_std_net_error_code_from_status" ->
+      VInt (Int64.of_int (net_error_code_from_status (Int64.to_int (to_int64 (need 0)))))
+  | "sa_std_net_error_code_from_posix_errno" ->
+      VInt (Int64.of_int (net_error_code_from_posix (Int64.to_int (to_int64 (need 0)))))
+  | "sa_std_net_error_code_from_wsa_error" ->
+      VInt (Int64.of_int (net_error_code_from_wsa (Int64.to_int (to_int64 (need 0)))))
+  | "sa_std_net_error_code_from_native_error" ->
+      VInt (Int64.of_int (net_error_code_from_posix (Int64.to_int (to_int64 (need 0)))))
+  | "sa_std_net_error_platform" -> VInt 1L
+  | "sa_std_net_error_code_name" ->
+      let code = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      let name = net_error_code_name code in
+      let nlen = String.length name in
+      if to_int64 (need 3) <> 0L then
+        mem_store it (need 3) U64 (VInt (Int64.of_int nlen));
+      if cap = 0 then VInt 0L
+      else if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        let cl = min cap nlen in
+        mem_copy_in it (need 1) (String.sub name 0 cl);
+        if cl <> nlen then VInt 9L else VInt 0L
+      end
+  | "sa_std_net_udp_recv_msg" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if to_int64 (need 6) <> 0L then mem_store it (need 6) U32 (VInt 0L);
+        if to_int64 (need 7) <> 0L then mem_store it (need 7) U64 (VInt 0L);
+        if to_int64 (need 8) <> 0L then mem_store it (need 8) U32 (VInt 0L);
+        (match Hashtbl.find_opt it.net_udps sh with
+         | None -> VInt 2L
+         | Some fd ->
+             (try
+                let big = Bytes.create 70000 in
+                let (pn, peer) = Unix.recvfrom fd big 0 70000 [Unix.MSG_PEEK] in
+                let flags = if pn > cap then 8L else 0L in
+                let buf = Bytes.create cap in
+                let (n, _) =
+                  if cap = 0 then (0, peer)
+                  else Unix.recvfrom fd buf 0 cap []
+                in
+                if n > 0 then mem_copy_in it (need 1) (Bytes.sub_string buf 0 n);
+                mem_store it (need 3) U64 (VInt (Int64.of_int n));
+                if to_int64 (need 4) <> 0L then begin
+                  let ah = net_alloc_addr it (net_addr_of_unix peer) in
+                  mem_store it (need 4) U64 (VInt (Int64.of_int ah))
+                end;
+                if to_int64 (need 5) <> 0L then begin
+                  let ah =
+                    net_alloc_addr it (net_addr_of_unix (Unix.getsockname fd))
+                  in
+                  mem_store it (need 5) U64 (VInt (Int64.of_int ah))
+                end;
+                if to_int64 (need 8) <> 0L then
+                  mem_store it (need 8) U32 (VInt flags);
+                VInt 0L
+              with _ -> VInt 6L))
+      end
+  | "sa_std_net_udp_recv_multi" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let buf_cap = Int64.to_int (to_int64 (need 2)) in
+      let slot = Int64.to_int (to_int64 (need 3)) in
+      let max_msgs = Int64.to_int (to_int64 (need 4)) in
+      if to_int64 (need 5) = 0L then VInt 1L
+      else begin
+        mem_store it (need 5) U64 (VInt 0L);
+        if to_int64 (need 6) = 0L then VInt 1L
+        else if max_msgs <= 0 || max_msgs > 64 then VInt 1L
+        else if slot <= 0 then VInt 1L
+        else if buf_cap < slot * max_msgs then VInt 1L
+        else
+          (match Hashtbl.find_opt it.net_udps sh with
+           | None -> VInt 2L
+           | Some fd ->
+               (try
+                  let count = ref 0 in
+                  let stop = ref false in
+                  while !count < max_msgs && not !stop do
+                    let ready =
+                      if !count = 0 then true
+                      else
+                        (match Unix.select [fd] [] [] 0.0 with
+                         | ([_], _, _) -> true
+                         | _ -> false)
+                    in
+                    if ready then begin
+                      let buf = Bytes.create slot in
+                      let (n, peer) = Unix.recvfrom fd buf 0 slot [] in
+                      if n > 0 then
+                        mem_copy_in it
+                          (ptr_add (need 1) (!count * slot))
+                          (Bytes.sub_string buf 0 n);
+                      mem_store it
+                        (ptr_add (need 6) (!count * 8))
+                        U64 (VInt (Int64.of_int n));
+                      if to_int64 (need 7) <> 0L then begin
+                        let ah = net_alloc_addr it (net_addr_of_unix peer) in
+                        mem_store it
+                          (ptr_add (need 7) (!count * 8))
+                          U64 (VInt (Int64.of_int ah))
+                      end;
+                      incr count
+                    end else stop := true
+                  done;
+                  mem_store it (need 5) U64 (VInt (Int64.of_int !count));
+                  VInt 0L
+                with _ -> VInt 6L))
+      end
+  | "sa_std_net_poll_wait" ->
+      let count = Int64.to_int (to_int64 (need 2)) in
+      let timeout_ms = Int64.to_int (to_int64 (need 3)) in
+      if to_int64 (need 5) = 0L then VInt 1L
+      else begin
+        mem_store it (need 5) U64 (VInt 0L);
+        if count < 0 || count > 4096 then VInt 1L
+        else if count = 0 then
+          (try
+             ignore (Unix.select [] [] []
+                       (if timeout_ms < 0 then (-1.0)
+                        else float_of_int timeout_ms /. 1000.0));
+             VInt 0L
+           with _ -> VInt 6L)
+        else if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L
+                || to_int64 (need 4) = 0L then VInt 1L
+        else
+          (try
+             let fds = Array.init count (fun i ->
+               let hv =
+                 to_int64 (mem_load it (ptr_add (need 0) (i*8)) U64)
+               in
+               let iv =
+                 Int64.to_int
+                   (to_int64 (mem_load it (ptr_add (need 1) (i*4)) U32))
+               in
+               (match net_fd_of_handle it hv with
+                | None -> raise Not_found
+                | Some fd -> (fd, iv))) in
+             let rfds =
+               List.filter_map (fun (fd, iv) -> if iv land 1 <> 0 then Some fd else None)
+                 (Array.to_list fds) in
+             let wfds =
+               List.filter_map (fun (fd, iv) -> if iv land 2 <> 0 then Some fd else None)
+                 (Array.to_list fds) in
+             let timeout =
+               if timeout_ms < 0 then (-1.0)
+               else float_of_int timeout_ms /. 1000.0 in
+             let rec do_select () =
+               try Unix.select rfds wfds [] timeout
+               with Unix.Unix_error (Unix.EINTR, _, _) -> do_select () in
+             let (rr, ww, _) = do_select () in
+             let ready_total = ref 0 in
+             Array.iteri (fun i (fd, _) ->
+               let mask = ref 0 in
+               if List.mem fd rr then mask := !mask lor 1;
+               if List.mem fd ww then mask := !mask lor 2;
+               if !mask <> 0 then incr ready_total;
+               mem_store it (ptr_add (need 4) (i*4)) U32
+                 (VInt (Int64.of_int !mask))) fds;
+             mem_store it (need 5) U64 (VInt (Int64.of_int !ready_total));
+             VInt 0L
+           with Not_found -> VInt 2L
+                | _ -> VInt 6L)
+      end
+  | "sa_std_net_raw_socket" ->
+      let dom = Int64.to_int (to_int64 (need 0)) in
+      let typ = Int64.to_int (to_int64 (need 1)) in
+      let proto = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      if not (dom = 2 || dom = 10) then VInt 1L
+      else if not (typ = 3 || typ = 2) then VInt 1L
+      else if proto < 0 || proto > 255 then VInt 1L
+      else
+        (try
+           let d = if dom = 2 then Unix.PF_INET else Unix.PF_INET6 in
+           let t = if typ = 3 then Unix.SOCK_RAW else Unix.SOCK_DGRAM in
+           let fd = Unix.socket ~cloexec:true d t proto in
+           let h = !(it.fs_next) in
+           incr it.fs_next;
+           Hashtbl.replace it.net_udps h fd;
+           mem_store it (need 3) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+              | _ -> VInt 6L)
+  | "sa_std_net_tcp_stream_send_file" ->
+      let stream_h = Int64.to_int (to_int64 (need 0)) in
+      let file_h = Int64.to_int (to_int64 (need 1)) in
+      let offset = to_int64 (need 2) in
+      let count = to_int64 (need 3) in
+      if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) U64 (VInt 0L);
+        if to_int64 (need 5) <> 0L then mem_store it (need 5) U64 (VInt offset);
+        let out_fd = Hashtbl.find_opt it.net_streams stream_h in
+        let in_fd =
+          match Hashtbl.find_opt it.fs_files file_h with
+          | Some (fd, _) -> Some fd
+          | None -> None
+        in
+        (match (out_fd, in_fd) with
+         | (Some ofd, Some ifd) ->
+             let sent = ref 0L in
+             let finish code =
+               mem_store it (need 4) U64 (VInt !sent);
+               if to_int64 (need 5) <> 0L then
+                 mem_store it (need 5) U64
+                   (VInt (Int64.add offset !sent));
+               VInt (Int64.of_int code)
+             in
+             (try
+                let orig = Unix.lseek ifd 0 Unix.SEEK_CUR in
+                (try
+                   ignore (Unix.lseek ifd (Int64.to_int offset) Unix.SEEK_SET);
+                   let eof = ref false in
+                   while Int64.compare !sent count < 0 && not !eof do
+                     let want0 = Int64.sub count !sent in
+                     let want =
+                       if Int64.compare want0 8192L > 0 then 8192
+                       else Int64.to_int want0 in
+                     let buf = Bytes.create want in
+                     let n = Unix.read ifd buf 0 want in
+                     if n = 0 then eof := true
+                     else begin
+                       let wbuf = Bytes.sub buf 0 n in
+                       let wpos = ref 0 in
+                       while !wpos < n do
+                         let w = Unix.write ofd wbuf !wpos (n - !wpos) in
+                         wpos := !wpos + w
+                       done;
+                       sent := Int64.add !sent (Int64.of_int n)
+                     end
+                   done;
+                   ignore (Unix.lseek ifd orig Unix.SEEK_SET);
+                   finish 0
+                 with Unix.Unix_error _ as e ->
+                   (try ignore (Unix.lseek ifd orig Unix.SEEK_SET) with _ -> ());
+                   finish (fs_err_code e))
+              with _ -> finish 6)
+         | _ -> VInt 2L)
+      end
+  | "sa_std_net_addr_reverse_lookup" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      if to_int64 (need 3) = 0L then VInt 1L
+      else
+        (match Hashtbl.find_opt it.net_addrs ah with
+         | None -> VInt 2L
+         | Some na ->
+             let iptext =
+               if na.na_v6 then format_ipv6_bytes na.na_ip
+               else
+                 String.concat "."
+                   (List.init 4 (fun i ->
+                      string_of_int (Char.code na.na_ip.[i])))
+             in
+             (try
+                let he = Unix.gethostbyaddr (Unix.inet_addr_of_string iptext) in
+                let name = he.Unix.h_name in
+                mem_store it (need 3) U64
+                  (VInt (Int64.of_int (String.length name)));
+                if String.length name > cap then VInt 9L
+                else begin
+                  mem_copy_in it (need 1) name;
+                  VInt 0L
+                end
+              with _ -> VInt 6L))
   | "sa_std_net_udp_peek_from" ->
       let sh = Int64.to_int (to_int64 (need 0)) in
       let cap = Int64.to_int (to_int64 (need 2)) in
