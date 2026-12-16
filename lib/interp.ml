@@ -48,6 +48,7 @@ type http_req = {
   hr_url : string;
   hr_headers : (string * string) list ref;
   hr_body : string ref;
+  hr_proxy : string option;
 }
 
 type http_resp = {
@@ -335,7 +336,7 @@ type interp = {
   mp_builders : (int, mp_builder) Hashtbl.t;
   mp_buffers : (int, string) Hashtbl.t;
   mp_bnd_counter : int ref;
-  http_clients : (int, unit) Hashtbl.t;
+  http_clients : (int, string option) Hashtbl.t;
   http_reqs : (int, http_req) Hashtbl.t;
   http_resps : (int, http_resp) Hashtbl.t;
   http_async_ops : (int, int option) Hashtbl.t;
@@ -6065,19 +6066,90 @@ let http_do_request req =
   match http_parse_url req.hr_url with
   | None -> raise End_of_file
   | Some (host, port, path) ->
+      let proxy_info =
+        match req.hr_proxy with
+        | None -> None
+        | Some purl ->
+            let rest =
+              let se = find_sub purl "://" 0 in
+              if se >= 0 then
+                String.sub purl (se + 3) (String.length purl - se - 3)
+              else purl
+            in
+            let slash =
+              match String.index_opt rest '/' with
+              | Some i -> i
+              | None -> String.length rest
+            in
+            let authority = String.sub rest 0 slash in
+            let userinfo, hostport =
+              match String.rindex_opt authority '@' with
+              | Some ai ->
+                  ( Some (String.sub authority 0 ai),
+                    String.sub authority (ai + 1)
+                      (String.length authority - ai - 1) )
+              | None -> (None, authority)
+            in
+            let phost, pport =
+              match String.index_opt hostport ':' with
+              | Some ci ->
+                  ( String.sub hostport 0 ci,
+                    try
+                      int_of_string
+                        (String.sub hostport (ci + 1)
+                           (String.length hostport - ci - 1))
+                    with _ -> 80 )
+              | None -> (hostport, 80)
+            in
+            if phost = "" then None else Some (phost, pport, userinfo)
+      in
+      let connect_host, connect_port, target =
+        match proxy_info with
+        | Some (ph, pp, _) -> (ph, pp, req.hr_url)
+        | None -> (host, port, path)
+      in
       let addr =
-        try Unix.inet_addr_of_string host
-        with _ -> (Unix.gethostbyname host).Unix.h_addr_list.(0)
+        try Unix.inet_addr_of_string connect_host
+        with _ ->
+          (Unix.gethostbyname connect_host).Unix.h_addr_list.(0)
       in
       let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-      Unix.connect fd (Unix.ADDR_INET (addr, port));
-      let headers = List.rev !(req.hr_headers) in
+      Unix.connect fd (Unix.ADDR_INET (addr, connect_port));
+      let headers =
+        let base = List.rev !(req.hr_headers) in
+        match proxy_info with
+        | Some (_, _, Some ui) ->
+            let table =
+              "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            in
+            let n = String.length ui in
+            let buf = Buffer.create (((n + 2) / 3) * 4) in
+            let i = ref 0 in
+            while !i < n do
+              let b0 = Char.code ui.[!i] in
+              let b1 = if !i + 1 < n then Char.code ui.[!i + 1] else 0 in
+              let b2 = if !i + 2 < n then Char.code ui.[!i + 2] else 0 in
+              Buffer.add_char buf table.[b0 lsr 2];
+              Buffer.add_char buf
+                table.[((b0 land 3) lsl 4) lor (b1 lsr 4)];
+              Buffer.add_char buf
+                (if !i + 1 < n then
+                   table.[((b1 land 15) lsl 2) lor (b2 lsr 6)]
+                 else '=');
+              Buffer.add_char buf
+                (if !i + 2 < n then table.[b2 land 63] else '=');
+              i := !i + 3
+            done;
+            base
+            @ [ ("Proxy-Authorization", "Basic " ^ Buffer.contents buf) ]
+        | _ -> base
+      in
       let host_hdr =
         if port = 80 then host else Printf.sprintf "%s:%d" host port
       in
       let body = !(req.hr_body) in
       let req_txt =
-        Printf.sprintf "%s %s HTTP/1.1\r\nHost: %s\r\n" (http_method_name req.hr_method) path host_hdr
+        Printf.sprintf "%s %s HTTP/1.1\r\nHost: %s\r\n" (http_method_name req.hr_method) target host_hdr
         ^ String.concat ""
             (List.map (fun (k, v) -> k ^ ": " ^ v ^ "\r\n") headers)
         ^ Printf.sprintf "Content-Length: %d\r\nConnection: close\r\n\r\n" (String.length body)
@@ -19938,11 +20010,109 @@ and call_builtin it name args =
              VInt 0L)
       end
   | "sa_http_client_new" ->
-      let h = !(it.next_handle) in
-      incr it.next_handle;
-      Hashtbl.replace it.http_clients h ();
-      mem_store it (need 1) U64 (VInt (Int64.of_int h));
-      VInt 0L
+      if to_int64 (need 1) = 0L then VInt 2L
+      else begin
+        let h = !(it.next_handle) in
+        incr it.next_handle;
+        Hashtbl.replace it.http_clients h None;
+        mem_store it (need 1) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_http_client_new_with_profile"
+  | "sa_http_client_new_with_proxy"
+  | "sa_http_client_new_with_profile_proxy" ->
+      let profile_ok profile =
+        match json_parse_document profile with
+        | Some v when v.jk = 7 ->
+            let known =
+              [ "preset"; "alpn"; "ciphersuites"; "ciphers"; "groups";
+                "sigalgs"; "min_version"; "max_version"; "ca_file";
+                "ca_pem"; "sni"; "verify_host"; "cert_file"; "key_file";
+                "insecure_skip_verify"; "session"; "grease" ]
+            in
+            List.for_all (fun (k, _) -> List.mem k known) !(v.jo)
+        | _ -> false
+      in
+      let proxy_ok purl =
+        let scheme_end = find_sub purl "://" 0 in
+        let scheme_ok, rest =
+          if scheme_end >= 0 then begin
+            let scheme = String.sub purl 0 scheme_end in
+            ( scheme = "http" || scheme = "https",
+              String.sub purl (scheme_end + 3)
+                (String.length purl - scheme_end - 3) )
+          end
+          else (true, purl)
+        in
+        if not scheme_ok then false
+        else begin
+          let slash =
+            match String.index_opt rest '/' with
+            | Some i -> i
+            | None -> String.length rest
+          in
+          let authority = String.sub rest 0 slash in
+          let hostport =
+            match String.rindex_opt authority '@' with
+            | Some ai ->
+                String.sub authority (ai + 1)
+                  (String.length authority - ai - 1)
+            | None -> authority
+          in
+          let host =
+            match String.index_opt hostport ':' with
+            | Some ci -> String.sub hostport 0 ci
+            | None -> hostport
+          in
+          host <> ""
+        end
+      in
+      let make proxy out_idx =
+        let h = !(it.next_handle) in
+        incr it.next_handle;
+        Hashtbl.replace it.http_clients h proxy;
+        mem_store it (need out_idx) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      in
+      if name = "sa_http_client_new_with_profile" then begin
+        if to_int64 (need 1) = 0L || to_int64 (need 3) = 0L then VInt 2L
+        else begin
+          let profile =
+            bytes_of_ptr it (need 1) (Int64.to_int (to_int64 (need 2)))
+          in
+          if profile = "" || not (profile_ok profile) then VInt 2L
+          else make None 3
+        end
+      end
+      else if name = "sa_http_client_new_with_proxy" then begin
+        if to_int64 (need 1) = 0L || to_int64 (need 3) = 0L then VInt 2L
+        else begin
+          let purl =
+            bytes_of_ptr it (need 1) (Int64.to_int (to_int64 (need 2)))
+          in
+          if purl = "" || not (proxy_ok purl) then VInt 2L
+          else make (Some purl) 3
+        end
+      end
+      else begin
+        if
+          to_int64 (need 1) = 0L || to_int64 (need 3) = 0L
+          || to_int64 (need 5) = 0L
+        then VInt 2L
+        else begin
+          let profile =
+            bytes_of_ptr it (need 1) (Int64.to_int (to_int64 (need 2)))
+          in
+          let purl =
+            bytes_of_ptr it (need 3) (Int64.to_int (to_int64 (need 4)))
+          in
+          if
+            profile = "" || purl = "" || not (profile_ok profile)
+            || not (proxy_ok purl)
+          then VInt 2L
+          else make (Some purl) 5
+        end
+      end
   | "sa_http_client_req_new" ->
       let client = Int64.to_int (to_int64 (need 0)) in
       let method_ = Int64.to_int (to_int64 (need 1)) in
@@ -19955,7 +20125,9 @@ and call_builtin it name args =
         incr it.next_handle;
         Hashtbl.replace it.http_reqs h
           { hr_method = method_; hr_url = url;
-            hr_headers = ref []; hr_body = ref "" };
+            hr_headers = ref []; hr_body = ref "";
+            hr_proxy = Hashtbl.find_opt it.http_clients client
+                       |> Option.join };
         mem_store it (need 4) U64 (VInt (Int64.of_int h));
         VInt 0L
       end
@@ -20048,7 +20220,9 @@ and call_builtin it name args =
         incr it.next_handle;
         Hashtbl.replace it.http_reqs h
           { hr_method = method_; hr_url = url; hr_headers = ref [];
-            hr_body = ref "" };
+            hr_body = ref "";
+            hr_proxy = Hashtbl.find_opt it.http_clients client
+                       |> Option.join };
         mem_store it (need 7) U64 (VInt (Int64.of_int h));
         VInt 0L
       end
@@ -20547,7 +20721,7 @@ and call_builtin it name args =
                let resp =
                  http_do_request
                    { hr_method = 1; hr_url = url; hr_headers = ref [];
-                     hr_body = ref "" }
+                     hr_body = ref ""; hr_proxy = None }
                in
                let body = resp.hrp_body in
                mem_store it (need 4) U64
