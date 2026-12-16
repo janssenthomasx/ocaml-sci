@@ -3199,7 +3199,7 @@ L_ENTRY:
 |}
 
 let netif_src = "@const NEEDLE = utf8:\"127.0.0.1\"\n@const NEEDLE6 = utf8:\"::1\"\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_std_net_interface_addresses_json(&out_handle: ptr) -> i32\n@extern sa_fs_read_buffer_data(buffer: u64) -> ptr\n@extern sa_fs_read_buffer_len(buffer: u64) -> u64\n@extern sa_fs_read_buffer_free(buffer: u64) -> i32\n@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@contains(&hay: ptr, hlen: u64, &ndl: ptr, nlen: u64) -> i64:\nL_ENTRY:\n    i = 0\nL_OUTER:\n    lim = sub hlen, nlen\n    over = gt i, lim\n    br over -> L_NO, L_INNER_INIT\nL_INNER_INIT:\n    j = 0\nL_INNER:\n    done_j = eq j, nlen\n    br done_j -> L_YES, L_CMP\nL_CMP:\n    hp = ptr_add hay, i\n    hp2 = ptr_add hp, j\n    hb = load hp2+0 as u8\n    np = ptr_add ndl, j\n    nb = load np+0 as u8\n    eqb = eq hb, nb\n    !hp\n    !hp2\n    !hb\n    !np\n    !nb\n    br eqb -> L_NEXTJ, L_NEXTI\nL_NEXTJ:\n    !eqb\n    j = add j, 1\n    jmp L_INNER\nL_NEXTI:\n    !eqb\n    i = add i, 1\n    jmp L_OUTER\nL_YES:\n    !i\n    !j\n    !lim\n    !over\n    return 1\nL_NO:\n    !i\n    !lim\n    !over\n    return 0\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    slot = alloc 8\n    r = call @sa_std_net_interface_addresses_json(&slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    h = load slot+0 as i64\n    len = call @sa_fs_read_buffer_len(h)\n    big = gt len, 50\n    c = call @chk(big, 1)\n    cnt = add cnt, c\n    !c\n    !big\n    data = call @sa_fs_read_buffer_data(h)\n    b0 = load data+0 as u8\n    c = call @chk(b0, 91)\n    cnt = add cnt, c\n    !c\n    !b0\n    last = sub len, 1\n    lp = ptr_add data, last\n    bl = load lp+0 as u8\n    c = call @chk(bl, 93)\n    cnt = add cnt, c\n    !c\n    !bl\n    !lp\n    !last\n    f = call @contains(&data, len, &NEEDLE, 9)\n    c = call @chk(f, 1)\n    cnt = add cnt, c\n    !c\n    !f\n    f = call @contains(&data, len, &NEEDLE6, 3)\n    c = call @chk(f, 1)\n    cnt = add cnt, c\n    !c\n    !f\n    r = call @sa_fs_read_buffer_free(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !h\n    !len\n    !data\n    !slot\n    done = eq cnt, 7\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
-let probe4_src = "@const HOST = utf8:\"127.0.0.1\"\n@const USER = utf8:\"u\"\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_std_ssh_supported(&out_flags: ptr) -> i32\n@extern sa_std_ssh_buffer_data(buffer: u64) -> ptr\n@extern sa_std_ssh_buffer_len(buffer: u64) -> u64\n@extern sa_std_ssh_buffer_free(buffer: u64) -> i32\n@extern sa_std_ssh_client_connect(&host: ptr, host_len: u64, port: u32, &out_session: ptr) -> i32\n@extern sa_std_ssh_hostkey_fingerprint(session: ptr, &out: ptr, cap: u64, &out_len: ptr) -> i32\n@extern sa_std_ssh_auth_password(session: ptr, &user: ptr, user_len: u64, &password: ptr, password_len: u64) -> i32\n@extern sa_std_ssh_auth_keyfile(session: ptr, &user: ptr, user_len: u64, &pub_path: ptr, pub_path_len: u64, &priv_path: ptr, priv_path_len: u64, &passphrase: ptr, passphrase_len: u64) -> i32\n@extern sa_std_ssh_exec(session: ptr, &command: ptr, command_len: u64, &out_stdout: ptr, &out_stderr: ptr, &out_exit: ptr) -> i32\n@extern sa_std_ssh_sftp_read(session: ptr, &path: ptr, path_len: u64, &out_handle: ptr) -> i32\n@extern sa_std_ssh_sftp_write(session: ptr, &path: ptr, path_len: u64, &data: ptr, data_len: u64) -> i32\n@extern sa_std_ssh_sftp_stat(session: ptr, &path: ptr, path_len: u64, &out_size: ptr, &out_is_dir: ptr) -> i32\n@extern sa_std_ssh_session_close(session: ptr) -> i32\n@extern sa_std_ssh_server_listen(&bind_addr: ptr, bind_addr_len: u64, port: u32, &hostkey_path: ptr, hostkey_path_len: u64, &out_bind: ptr) -> i32\n@extern sa_std_ssh_server_bind_close(bind: ptr) -> i32\n@extern sa_std_ssh_server_accept(bind: ptr, &out_session: ptr) -> i32\n@extern sa_std_ssh_server_auth_next(session: ptr, &out_kind: ptr, &out_user: ptr, &out_secret: ptr, &out_state: ptr) -> i32\n@extern sa_std_ssh_server_auth_accept(session: ptr) -> i32\n@extern sa_std_ssh_server_auth_deny(session: ptr) -> i32\n@extern sa_std_ssh_server_channel_accept(session: ptr, &out_channel: ptr) -> i32\n@extern sa_std_ssh_server_channel_exec(session: ptr, &out_kind: ptr, &out_command: ptr) -> i32\n@extern sa_std_ssh_channel_write(channel: ptr, stream: u32, &data: ptr, data_len: u64, &out_written: ptr) -> i32\n@extern sa_std_ssh_channel_read(channel: ptr, stream: u32, &out: ptr, cap: u64, &out_read: ptr) -> i32\n@extern sa_std_ssh_channel_send_exit(channel: ptr, exit_code: i32) -> i32\n@extern sa_std_ssh_channel_close(channel: ptr) -> i32\n@extern sa_std_ssh_server_session_close(session: ptr) -> i32\n@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    slot = alloc 64\n    store slot+0, 99 as i64\n    r = call @sa_std_ssh_supported(&slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    !v\n    store slot+0, 99 as i64\n    r = call @sa_std_ssh_client_connect(&HOST, 9, 22, &slot)\n    c = call @chk(r, 7)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    store slot+0, 99 as i64\n    r = call @sa_std_ssh_server_listen(&HOST, 9, 2222, &USER, 1, &slot)\n    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_ssh_server_accept(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_channel_accept(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_hostkey_fingerprint(0, &slot, 64, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_auth_password(0, &USER, 1, &USER, 1)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_auth_keyfile(0, &USER, 1, &USER, 1, &USER, 1, &USER, 1)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_exec(0, &USER, 1, &slot, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_sftp_read(0, &USER, 1, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_sftp_write(0, &USER, 1, &USER, 1)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_sftp_stat(0, &USER, 1, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_session_close(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_bind_close(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_auth_next(0, &slot, &slot, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_auth_accept(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_auth_deny(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_channel_exec(0, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_channel_write(0, 0, &USER, 1, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_channel_read(0, 0, &slot, 64, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_channel_send_exit(0, 0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_channel_close(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_session_close(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    d = call @sa_std_ssh_buffer_data(0)\n    c = call @chk(d, 0)\n    cnt = add cnt, c\n    !c\n    !d\n    l = call @sa_std_ssh_buffer_len(0)\n    c = call @chk(l, 0)\n    cnt = add cnt, c\n    !c\n    !l\n    r = call @sa_std_ssh_buffer_free(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    !r\n    !slot\n    done = eq cnt, 29\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+let probe4_src = "@const HOST = utf8:\"127.0.0.1\"\n@const USER = utf8:\"u\"\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_std_ssh_supported(&out_flags: ptr) -> i32\n@extern sa_std_ssh_buffer_data(buffer: u64) -> ptr\n@extern sa_std_ssh_buffer_len(buffer: u64) -> u64\n@extern sa_std_ssh_buffer_free(buffer: u64) -> i32\n@extern sa_std_ssh_client_connect(&host: ptr, host_len: u64, port: u32, &out_session: ptr) -> i32\n@extern sa_std_ssh_hostkey_fingerprint(session: ptr, &out: ptr, cap: u64, &out_len: ptr) -> i32\n@extern sa_std_ssh_auth_password(session: ptr, &user: ptr, user_len: u64, &password: ptr, password_len: u64) -> i32\n@extern sa_std_ssh_auth_keyfile(session: ptr, &user: ptr, user_len: u64, &pub_path: ptr, pub_path_len: u64, &priv_path: ptr, priv_path_len: u64, &passphrase: ptr, passphrase_len: u64) -> i32\n@extern sa_std_ssh_exec(session: ptr, &command: ptr, command_len: u64, &out_stdout: ptr, &out_stderr: ptr, &out_exit: ptr) -> i32\n@extern sa_std_ssh_sftp_read(session: ptr, &path: ptr, path_len: u64, &out_handle: ptr) -> i32\n@extern sa_std_ssh_sftp_write(session: ptr, &path: ptr, path_len: u64, &data: ptr, data_len: u64) -> i32\n@extern sa_std_ssh_sftp_stat(session: ptr, &path: ptr, path_len: u64, &out_size: ptr, &out_is_dir: ptr) -> i32\n@extern sa_std_ssh_session_close(session: ptr) -> i32\n@extern sa_std_ssh_server_listen(&bind_addr: ptr, bind_addr_len: u64, port: u32, &hostkey_path: ptr, hostkey_path_len: u64, &out_bind: ptr) -> i32\n@extern sa_std_ssh_server_bind_close(bind: ptr) -> i32\n@extern sa_std_ssh_server_accept(bind: ptr, &out_session: ptr) -> i32\n@extern sa_std_ssh_server_auth_next(session: ptr, &out_kind: ptr, &out_user: ptr, &out_secret: ptr, &out_state: ptr) -> i32\n@extern sa_std_ssh_server_auth_accept(session: ptr) -> i32\n@extern sa_std_ssh_server_auth_deny(session: ptr) -> i32\n@extern sa_std_ssh_server_channel_accept(session: ptr, &out_channel: ptr) -> i32\n@extern sa_std_ssh_server_channel_exec(session: ptr, &out_kind: ptr, &out_command: ptr) -> i32\n@extern sa_std_ssh_channel_write(channel: ptr, stream: u32, &data: ptr, data_len: u64, &out_written: ptr) -> i32\n@extern sa_std_ssh_channel_read(channel: ptr, stream: u32, &out: ptr, cap: u64, &out_read: ptr) -> i32\n@extern sa_std_ssh_channel_send_exit(channel: ptr, exit_code: i32) -> i32\n@extern sa_std_ssh_channel_close(channel: ptr) -> i32\n@extern sa_std_ssh_server_session_close(session: ptr) -> i32\n@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    slot = alloc 64\n    store slot+0, 99 as i64\n    r = call @sa_std_ssh_supported(&slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 3)\n    cnt = add cnt, c\n    !c\n    !v\n    store slot+0, 99 as i64\n    r = call @sa_std_ssh_client_connect(&HOST, 9, 22, &slot)\n    c = call @chk(r, 7)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    store slot+0, 99 as i64\n    r = call @sa_std_ssh_server_listen(&HOST, 9, 2222, &USER, 1, &slot)\n    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_ssh_server_accept(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_channel_accept(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_hostkey_fingerprint(0, &slot, 64, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_auth_password(0, &USER, 1, &USER, 1)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_auth_keyfile(0, &USER, 1, &USER, 1, &USER, 1, &USER, 1)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_exec(0, &USER, 1, &slot, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_sftp_read(0, &USER, 1, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_sftp_write(0, &USER, 1, &USER, 1)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_sftp_stat(0, &USER, 1, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_session_close(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_bind_close(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_auth_next(0, &slot, &slot, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_auth_accept(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_auth_deny(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_channel_exec(0, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_channel_write(0, 0, &USER, 1, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_channel_read(0, 0, &slot, 64, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_channel_send_exit(0, 0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_channel_close(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ssh_server_session_close(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    d = call @sa_std_ssh_buffer_data(0)\n    c = call @chk(d, 0)\n    cnt = add cnt, c\n    !c\n    !d\n    l = call @sa_std_ssh_buffer_len(0)\n    c = call @chk(l, 0)\n    cnt = add cnt, c\n    !c\n    !l\n    r = call @sa_std_ssh_buffer_free(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    !r\n    !slot\n    done = eq cnt, 29\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
 let probe5_src = "@const LANG = utf8:\"typescript\"\n@const SRC = utf8:\"let x = 1;\"\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_ts_available() -> u32\n@extern sa_ts_parser_new(&out_handle: ptr) -> i32\n@extern sa_ts_parser_free(handle: u64) -> i32\n@extern sa_ts_parser_set_language(handle: u64, &name: ptr, name_len: u64) -> i32\n@extern sa_ts_parse(handle: u64, &src: ptr, src_len: u64, &out_tree: ptr) -> i32\n@extern sa_ts_tree_free(handle: u64) -> i32\n@extern sa_ts_tree_root(handle: u64, &out_node: ptr) -> i32\n@extern sa_ts_tree_sexp(handle: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32\n@extern sa_ts_node_free(handle: u64) -> i32\n@extern sa_ts_node_type(handle: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32\n@extern sa_ts_node_text(handle: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32\n@extern sa_ts_node_byte_range(handle: u64, &out_start: ptr, &out_end: ptr) -> i32\n@extern sa_ts_node_child_count(handle: u64, &out_count: ptr) -> i32\n@extern sa_ts_node_named_child_count(handle: u64, &out_count: ptr) -> i32\n@extern sa_ts_node_child(handle: u64, index: u32, named: u32, &out_node: ptr) -> i32\n@extern sa_ts_node_child_by_field(handle: u64, &field: ptr, field_len: u64, &out_node: ptr) -> i32\n@extern sa_ts_node_parent(handle: u64, &out_node: ptr) -> i32\n@extern sa_ts_node_is_named(handle: u64, &out_flag: ptr) -> i32\n@extern sa_ts_node_is_missing(handle: u64, &out_flag: ptr) -> i32\n@extern sa_ts_node_has_error(handle: u64, &out_flag: ptr) -> i32\n@extern sa_ts_node_start_point(handle: u64, &out_row: ptr, &out_col: ptr) -> i32\n@extern sa_ts_node_end_point(handle: u64, &out_row: ptr, &out_col: ptr) -> i32\n@extern sa_ts_query_new(&lang: ptr, lang_len: u64, &src: ptr, src_len: u64, &out_query: ptr, &out_err_offset: ptr, &out_err_kind: ptr) -> i32\n@extern sa_ts_query_free(handle: u64) -> i32\n@extern sa_ts_query_pattern_count(handle: u64, &out_count: ptr) -> i32\n@extern sa_ts_query_capture_count(handle: u64, &out_count: ptr) -> i32\n@extern sa_ts_query_capture_name(handle: u64, index: u32, &buf: ptr, cap: u64, &out_len: ptr) -> i32\n@extern sa_ts_query_cursor_new(&out_cursor: ptr) -> i32\n@extern sa_ts_query_cursor_free(handle: u64) -> i32\n@extern sa_ts_query_exec(cursor: u64, query: u64, node: u64) -> i32\n@extern sa_ts_query_next_match(cursor: u64, &out_has: ptr, &out_pattern: ptr, &out_captures: ptr) -> i32\n@extern sa_ts_query_match_capture(cursor: u64, index: u32, &out_node: ptr, &out_capture: ptr) -> i32\n@extern sa_ts_tree_edit(handle: u64, start_byte: u32, old_end_byte: u32, new_end_byte: u32, start_row: u32, start_col: u32, old_end_row: u32, old_end_col: u32, new_end_row: u32, new_end_col: u32) -> i32\n@extern sa_ts_parse_incremental(handle: u64, old_tree: u64, &src: ptr, src_len: u64, &out_tree: ptr) -> i32\n@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    slot = alloc 64\n    r = call @sa_ts_available()\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    store slot+0, 99 as i64\n    r = call @sa_ts_parser_new(&slot)\n    c = call @chk(r, 8)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_ts_query_cursor_new(&slot)\n    c = call @chk(r, 8)\n    cnt = add cnt, c\n    !c\n    store slot+0, 99 as i64\n    r = call @sa_ts_query_new(&LANG, 10, &SRC, 10, &slot, &slot, &slot)\n    c = call @chk(r, 8)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_ts_parser_set_language(0, &LANG, 10)\n    c = call @chk(r, 8)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_parse(0, &SRC, 10, &slot)\n    c = call @chk(r, 8)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_parse_incremental(0, 0, &SRC, 10, &slot)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_parse_incremental(0, 7, &SRC, 10, &slot)\n    c = call @chk(r, 8)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_parser_free(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_tree_free(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_tree_root(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_tree_sexp(0, &slot, 64, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_free(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_type(0, &slot, 64, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_text(0, &slot, 64, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_byte_range(0, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_child_count(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_named_child_count(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_child(0, 0, 0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_child_by_field(0, &LANG, 10, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_parent(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_is_named(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_is_missing(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_has_error(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_start_point(0, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_node_end_point(0, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_query_free(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_query_pattern_count(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_query_capture_count(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_query_capture_name(0, 0, &slot, 64, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_query_cursor_free(0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_query_exec(0, 0, 0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_query_next_match(0, &slot, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_query_match_capture(0, 0, &slot, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_tree_edit(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    neg = sub 0, 1\n    s4 = ptr_add slot, 4\n    s8 = ptr_add slot, 8\n    r = call @sa_ts_parser_set_language(0, &LANG, neg)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_query_new(&LANG, neg, &SRC, 10, &slot, &slot, &slot)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_query_new(&LANG, 10, &SRC, neg, &slot, &slot, &slot)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    store slot+0, 99 as i64\n    r = call @sa_ts_parse(0, &SRC, neg, &slot)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_ts_parse_incremental(0, 7, &SRC, neg, &slot)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    store slot+0, 99 as i64\n    r = call @sa_ts_node_child_by_field(0, &LANG, neg, &slot)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_ts_parser_set_language(0, &LANG, 65)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    store slot+0, neg as i64\n    r = call @sa_ts_node_child_count(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    want = mul neg, 4294967296\n    c = call @chk(v, want)\n    cnt = add cnt, c\n    !c\n    !v\n    !want\n    store slot+0, neg as i64\n    store slot+8, 77 as i64\n    r = call @sa_ts_node_start_point(0, &slot, &s4)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load slot+8 as i64\n    c = call @chk(v, 77)\n    cnt = add cnt, c\n    !c\n    !v\n    store slot+12, 88 as i64\n    r = call @sa_ts_query_next_match(0, &slot, &s4, &s8)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load slot+12 as i64\n    c = call @chk(v, 88)\n    cnt = add cnt, c\n    !c\n    !v\n    store slot+0, neg as i64\n    store slot+8, neg as i64\n    store slot+12, 66 as i64\n    r = call @sa_ts_query_match_capture(0, 0, &slot, &s8)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load slot+12 as i64\n    c = call @chk(v, 66)\n    cnt = add cnt, c\n    !c\n    !v\n    store slot+0, neg as i64\n    r = call @sa_ts_tree_root(0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_ts_tree_sexp(0, &slot, 0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    store slot+0, 99 as i64\n    r = call @sa_ts_node_type(0, &slot, 0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 99)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_ts_node_text(7, &slot, 0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ts_query_capture_name(0, 999, &slot, 0, &slot)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    !neg\n    !r\n    !slot\n    done = eq cnt, 62\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
 (* WS 64-bit frame length: MSB-set / over-cap lengths must be rejected
    (9), never truncated; a well-formed 127-length frame still parses. *)
@@ -13624,7 +13624,7 @@ let test_ssh_s0 () =
     ^ "@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    slot = alloc 8\n"
     ^ "    store slot+0, 99 as i64\n"
     ^ "    r = call @sa_std_ssh_supported(&slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n"
-    ^ "    v = load slot+0 as i64\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    !v\n"
+    ^ "    v = load slot+0 as i64\n    c = call @chk(v, 3)\n    cnt = add cnt, c\n    !c\n    !v\n"
     ^ "    r = call @sa_std_ssh_client_connect(&HOST, 9, " ^ port ^ ", &slot)\n    c = call @chk(r, 7)\n    cnt = add cnt, c\n    !c\n"
     ^ "    r = call @sa_std_ssh_client_connect(&HOST, 9, " ^ port ^ ", &slot)\n    c = call @chk(r, 7)\n    cnt = add cnt, c\n    !c\n"
     ^ "    r = call @sa_std_ssh_client_connect(&HOST, 9, " ^ port ^ ", &slot)\n    c = call @chk(r, 7)\n    cnt = add cnt, c\n    !c\n"
@@ -13761,7 +13761,7 @@ L_ENTRY:
     cnt = add cnt, c
     !c
     v = load slot+0 as i64
-    c = call @chk(v, 1)
+    c = call @chk(v, 3)
     cnt = add cnt, c
     !c
     !v
@@ -16054,7 +16054,7 @@ L_ENTRY:
     cnt = add cnt, c
     !c
     v = load slot+0 as i64
-    c = call @chk(v, 1)
+    c = call @chk(v, 3)
     cnt = add cnt, c
     !c
     !v
@@ -16503,7 +16503,7 @@ L_ENTRY:
     cnt = add cnt, c
     !c
     v = load slot+0 as i64
-    c = call @chk(v, 1)
+    c = call @chk(v, 3)
     cnt = add cnt, c
     !c
     !v
@@ -16644,6 +16644,445 @@ L_BAD:
              && ssh_rc <> 0 && status = Unix.WEXITED 0)
             (Printf.sprintf "client_code=%d out=[%s] ssh_rc=%d" code out
                ssh_rc)
+    end
+  end
+
+let test_ssh_s4c () =
+  if not (Sys.file_exists "/usr/bin/ssh"
+          && Sys.file_exists "/usr/bin/ssh-keygen")
+  then begin
+    incr skipped;
+    Printf.printf "skip ssh s4c (no openssh)\n%!"
+  end
+  else begin
+    let dir = Filename.temp_file "sshs4c" "" in
+    Sys.remove dir;
+    Unix.mkdir dir 0o700;
+    let hostkey = Filename.concat dir "hostkey" in
+    let clientkey = Filename.concat dir "clientkey" in
+    let rc1 =
+      Sys.command
+        (Printf.sprintf "ssh-keygen -t ed25519 -N '' -f %s -q" hostkey)
+    in
+    let rc2 =
+      Sys.command
+        (Printf.sprintf "ssh-keygen -t ed25519 -N '' -f %s -q" clientkey)
+    in
+    let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Unix.bind probe
+      (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+    let port =
+      match Unix.getsockname probe with
+      | Unix.ADDR_INET (_, p) -> p
+      | _ -> 0
+    in
+    Unix.close probe;
+    let server_src =
+      Printf.sprintf {|@const HOST = utf8:"127.0.0.1"
+@const HK = utf8:"%s"
+@const OUT = utf8:"srv-out\n"
+@const ERR = utf8:"srv-err\n"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_supported(&out_flags: ptr) -> i32
+@extern sa_std_ssh_buffer_len(buffer: u64) -> u64
+@extern sa_std_ssh_buffer_free(buffer: u64) -> i32
+@extern sa_std_ssh_server_listen(&bind_addr: ptr, bind_addr_len: u64, port: u32, &hostkey_path: ptr, hostkey_path_len: u64, &out_bind: ptr) -> i32
+@extern sa_std_ssh_server_bind_close(bind: ptr) -> i32
+@extern sa_std_ssh_server_accept(bind: ptr, &out_session: ptr) -> i32
+@extern sa_std_ssh_server_auth_next(session: ptr, &out_kind: ptr, &out_user: ptr, &out_secret: ptr, &out_state: ptr) -> i32
+@extern sa_std_ssh_server_auth_accept(session: ptr) -> i32
+@extern sa_std_ssh_server_auth_deny(session: ptr) -> i32
+@extern sa_std_ssh_server_channel_accept(session: ptr, &out_channel: ptr) -> i32
+@extern sa_std_ssh_server_channel_exec(session: ptr, &out_kind: ptr, &out_command: ptr) -> i32
+@extern sa_std_ssh_channel_write(channel: ptr, stream: u32, &data: ptr, data_len: u64, &out_written: ptr) -> i32
+@extern sa_std_ssh_channel_read(channel: ptr, stream: u32, &out: ptr, cap: u64, &out_read: ptr) -> i32
+@extern sa_std_ssh_channel_send_exit(channel: ptr, exit_code: i32) -> i32
+@extern sa_std_ssh_channel_close(channel: ptr) -> i32
+@extern sa_std_ssh_server_session_close(session: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@serve(bind: i64, mode: i64) -> i64:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 128
+    r = call @sa_std_ssh_server_accept(bind, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sess = load slot+0 as i64
+    r = call @sa_std_ssh_server_auth_accept(sess)
+    c = call @chk(r, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_server_channel_exec(sess, &slot, &slot)
+    c = call @chk(r, 1)
+    cnt = add cnt, c
+    !c
+    attempts = 0
+    jmp L_AUTH
+L_AUTH:
+    slot2 = alloc 64
+    slot3 = alloc 64
+    slot4 = alloc 64
+    r = call @sa_std_ssh_server_auth_next(sess, &slot, &slot2, &slot3, &slot4)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    kind = load slot+0 as i64
+    user = load slot2+0 as i64
+    secret = load slot3+0 as i64
+    state = load slot4+0 as i64
+    l = call @sa_std_ssh_buffer_len(user)
+    c = call @chk(l, 4)
+    cnt = add cnt, c
+    !c
+    !l
+    l = call @sa_std_ssh_buffer_len(secret)
+    pos = gt l, 0
+    c = call @chk(pos, 1)
+    cnt = add cnt, c
+    !c
+    !pos
+    !l
+    r = call @sa_std_ssh_buffer_free(user)
+    r = call @sa_std_ssh_buffer_free(secret)
+    !user
+    !secret
+    !slot2
+    !slot3
+    !slot4
+    is_pw = eq kind, 1
+    br is_pw -> L_PW, L_PK
+L_PW:
+    !is_pw
+    first = eq attempts, 0
+    br first -> L_DENY, L_ACCEPT
+L_DENY:
+    !first
+    attempts = 1
+    r = call @sa_std_ssh_server_auth_deny(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !kind
+    !state
+    jmp L_AUTH
+L_PK:
+    !is_pw
+    r = call @sa_std_ssh_server_auth_accept(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    query = eq state, 0
+    br query -> L_QUERY, L_DONE_AUTH
+L_QUERY:
+    !query
+    !kind
+    !state
+    jmp L_AUTH
+L_ACCEPT:
+    !first
+    r = call @sa_std_ssh_server_auth_accept(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    jmp L_DONE_AUTH
+L_DONE_AUTH:
+    !kind
+    !state
+    r = call @sa_std_ssh_server_channel_accept(sess, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    chan = load slot+0 as i64
+    slot2 = alloc 64
+    r = call @sa_std_ssh_server_channel_exec(sess, &slot, &slot2)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    kind = load slot+0 as i64
+    c = call @chk(kind, 1)
+    cnt = add cnt, c
+    !c
+    !kind
+    cmd = load slot2+0 as i64
+    l = call @sa_std_ssh_buffer_len(cmd)
+    pos = gt l, 0
+    c = call @chk(pos, 1)
+    cnt = add cnt, c
+    !c
+    !pos
+    !l
+    r = call @sa_std_ssh_buffer_free(cmd)
+    !cmd
+    !slot2
+    r = call @sa_std_ssh_channel_write(chan, 0, &OUT, 8, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 8)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_ssh_channel_write(chan, 1, &ERR, 8, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    want_read = eq mode, 1
+    br want_read -> L_READ, L_EXIT
+L_READ:
+    !want_read
+    buf = alloc 64
+    r = call @sa_std_ssh_channel_read(chan, 0, &buf, 64, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 5)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_ssh_channel_read(chan, 0, &buf, 64, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    !buf
+    jmp L_EXIT
+L_EXIT:
+    r = call @sa_std_ssh_channel_send_exit(chan, 7)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_channel_close(chan)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_channel_close(chan)
+    c = call @chk(r, 2)
+    cnt = add cnt, c
+    !c
+    !chan
+    r = call @sa_std_ssh_server_session_close(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_server_auth_next(sess, &slot, &slot, &slot, &slot)
+    c = call @chk(r, 2)
+    cnt = add cnt, c
+    !c
+    !sess
+    !slot
+    !r
+    !attempts
+    return cnt
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 64
+    r = call @sa_std_ssh_supported(&slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 3)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_ssh_server_listen(&HOST, 9, %d, &HK, %d, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    bind = load slot+0 as i64
+    n = call @serve(bind, 1)
+    cnt = add cnt, n
+    !n
+    n = call @serve(bind, 0)
+    cnt = add cnt, n
+    !n
+    r = call @sa_std_ssh_server_bind_close(bind)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_server_bind_close(bind)
+    c = call @chk(r, 2)
+    cnt = add cnt, c
+    !c
+    !bind
+    !slot
+    !r
+    done = eq cnt, 55
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|} hostkey port
+        (String.length hostkey)
+    in
+    let client_src = Printf.sprintf {|@const HOST = utf8:"127.0.0.1"
+@const USER = utf8:"bear"
+@const WRONG = utf8:"nope"
+@const PASS = utf8:"s3cret"
+@const CMD = utf8:"echo hi"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_client_connect(&host: ptr, host_len: u64, port: u32, &out_session: ptr) -> i32
+@extern sa_std_ssh_auth_password(session: ptr, &user: ptr, user_len: u64, &password: ptr, password_len: u64) -> i32
+@extern sa_std_ssh_exec(session: ptr, &command: ptr, command_len: u64, &out_stdout: ptr, &out_stderr: ptr, &out_exit: ptr) -> i32
+@extern sa_std_ssh_buffer_data(buffer: u64) -> ptr
+@extern sa_std_ssh_buffer_len(buffer: u64) -> u64
+@extern sa_std_ssh_buffer_free(buffer: u64) -> i32
+@extern sa_std_ssh_session_close(session: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 64
+    slot2 = alloc 64
+    slot3 = alloc 64
+    r = call @sa_std_ssh_client_connect(&HOST, 9, %d, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sess = load slot+0 as i64
+    r = call @sa_std_ssh_auth_password(sess, &USER, 4, &WRONG, 4)
+    c = call @chk(r, 4)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_auth_password(sess, &USER, 4, &PASS, 6)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_exec(sess, &CMD, 7, &slot, &slot2, &slot3)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    so = load slot+0 as i64
+    se = load slot2+0 as i64
+    ex = load slot3+0 as i64
+    c = call @chk(ex, 7)
+    cnt = add cnt, c
+    !c
+    !ex
+    l = call @sa_std_ssh_buffer_len(so)
+    d = call @sa_std_ssh_buffer_data(so)
+    call @sa_print_bytes(&d, l)
+    !d
+    !l
+    r = call @sa_std_ssh_buffer_free(so)
+    r = call @sa_std_ssh_buffer_free(se)
+    !so
+    !se
+    r = call @sa_std_ssh_session_close(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !sess
+    !slot
+    !slot2
+    !slot3
+    !r
+    done = eq cnt, 6
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|} port in
+    let spath = Filename.concat dir "s4c.s" in
+    let opath = Filename.concat dir "s4c.o" in
+    let bpath = Filename.concat dir "s4c.bin" in
+    let build_rc =
+      try
+        let m = Compile.load_source ~filename:"<ssh-s4c-asm>" server_src in
+        ignore (Compile.verify m);
+        let oc = open_out spath in
+        output_string oc (Emit_asm.emit_asm m);
+        close_out oc;
+        Sys.command
+          (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+             opath)
+      with _ -> 1
+    in
+    if build_rc <> 0 then report "ssh s4c asm channel" false "as/ld failed"
+    else begin
+    flush_all ();
+    match Unix.fork () with
+    | 0 ->
+        ignore (Unix.alarm 30);
+        Unix.execv bpath [| bpath |]
+    | pid ->
+        Unix.sleepf 0.5;
+        let out_file = Filename.concat dir "ssh.out" in
+        let err_file = Filename.concat dir "ssh.err" in
+        let ssh_rc =
+          Sys.command
+            (Printf.sprintf
+               "printf 'ping\\n' | timeout 15 ssh -i %s -p %d \
+                -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null -o BatchMode=yes \
+                -o IdentitiesOnly=yes -o ConnectTimeout=10 \
+                bear@127.0.0.1 echo-from-openssh > %s 2> %s"
+               clientkey port out_file err_file)
+        in
+        let read_file f =
+          try
+            let ic = open_in_bin f in
+            let s = really_input_string ic (in_channel_length ic) in
+            close_in ic;
+            s
+          with _ -> ""
+        in
+        let ssh_out = read_file out_file in
+        let ssh_err = read_file err_file in
+        expect_run "ssh s4c asm password exec client"
+          client_src 0 "srv-out\nok\n";
+        let _, status = Unix.waitpid [] pid in
+        report "ssh s4c asm openssh pubkey interop"
+          (rc1 = 0 && rc2 = 0 && ssh_rc = 7
+           && ssh_out = "srv-out\n"
+           && String.length ssh_err >= 8
+           && String.sub ssh_err (String.length ssh_err - 8) 8
+              = "srv-err\n"
+           && status = Unix.WEXITED 0)
+          (Printf.sprintf "ssh_rc=%d out=[%s] err=[%s]" ssh_rc ssh_out
+             ssh_err)
     end
   end
 
@@ -18421,6 +18860,7 @@ let () =
   test_ssh_server ();
   test_ssh_s4a ();
   test_ssh_s4b ();
+  test_ssh_s4c ();
   test_dtls_core ();
   test_dtls_server ();
   test_types ();
