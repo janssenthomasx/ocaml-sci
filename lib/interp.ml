@@ -291,6 +291,8 @@ type interp = {
   cookie_err : string ref;
   toml_docs : (int, toml_doc) Hashtbl.t;
   toml_err : string ref;
+  yaml_docs : (int, toml_doc) Hashtbl.t;
+  yaml_err : string ref;
   next_handle : int ref;
   next_block : int ref;
   next_fmt : int ref;
@@ -373,6 +375,8 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       cookie_err = ref "";
       toml_docs = Hashtbl.create 8;
       toml_err = ref "";
+      yaml_docs = Hashtbl.create 8;
+      yaml_err = ref "";
       next_handle = ref 100000;
       next_block = ref 1;
       next_fmt = ref 1;
@@ -2353,6 +2357,1723 @@ let toml_stringify_doc doc =
   let buf = Buffer.create 256 in
   toml_write_table buf doc.td_root "";
   Buffer.contents buf
+
+
+
+(* sa_yaml read layer (configuration-grade YAML 1.2 subset mirroring
+   sci sa_yaml.zig). Kinds: 0 undefined, 1 null, 2 bool, 3 integer,
+   4 float, 5 string, 6 array, 7 table. Reuses the tval DOM with
+   YAML kind numbers. Block/flow collections, plain/single/double
+   scalars, literal/folded block scalars, comments, multi-document
+   streams, anchors/aliases (deep copies) and merge keys. Tags,
+   complex keys, tab indentation and duplicate keys are hard errors
+   reported through sa_yaml_last_error with line/column. *)
+
+exception Yaml_fail of string
+
+let y_fail_at line col msg =
+  raise
+    (Yaml_fail
+       (Printf.sprintf "yaml: syntax error (%s) at line %d, col %d" msg line
+          col))
+
+let y_fail_unsupported line col msg =
+  raise
+    (Yaml_fail
+       (Printf.sprintf "yaml: unsupported (%s) at line %d, col %d" msg line
+          col))
+
+let y_fail_dup key line col =
+  raise
+    (Yaml_fail
+       (Printf.sprintf "yaml: duplicate key (%s) at line %d, col %d" key line
+          col))
+
+let y_fail_alias name line col =
+  raise
+    (Yaml_fail
+       (Printf.sprintf "yaml: unknown alias (%s) at line %d, col %d" name line
+          col))
+
+let y_starts s prefix =
+  let n = String.length prefix in
+  String.length s >= n && String.sub s 0 n = prefix
+
+let y_rtrim s =
+  let e = ref (String.length s) in
+  while
+    !e > 0
+    && (s.[!e - 1] = ' ' || s.[!e - 1] = '\t' || s.[!e - 1] = '\r')
+  do
+    decr e
+  done;
+  String.sub s 0 !e
+
+let y_trim s =
+  let n = String.length s in
+  let i = ref 0 in
+  while !i < n && (s.[!i] = ' ' || s.[!i] = '\t') do
+    incr i
+  done;
+  y_rtrim (String.sub s !i (n - !i))
+
+let y_is_blank s =
+  let ok = ref true in
+  String.iter (fun c -> if c <> ' ' && c <> '\t' then ok := false) s;
+  !ok
+
+let y_is_comment s =
+  let n = String.length s in
+  let i = ref 0 in
+  while !i < n && (s.[!i] = ' ' || s.[!i] = '\t') do
+    incr i
+  done;
+  !i < n && s.[!i] = '#'
+
+let y_strip_comment s =
+  let n = String.length s in
+  let i = ref 0 in
+  let quote = ref '\000' in
+  let result = ref None in
+  while !result = None && !i < n do
+    let c = s.[!i] in
+    if !quote = '\'' then begin
+      if c = '\'' then begin
+        if !i + 1 < n && s.[!i + 1] = '\'' then i := !i + 2
+        else begin
+          quote := '\000';
+          incr i
+        end
+      end
+      else incr i
+    end
+    else if !quote = '"' then begin
+      if c = '\\' then i := !i + 2
+      else begin
+        if c = '"' then quote := '\000';
+        incr i
+      end
+    end
+    else if c = '#' && (!i = 0 || s.[!i - 1] = ' ' || s.[!i - 1] = '\t')
+    then result := Some (y_rtrim (String.sub s 0 !i))
+    else begin
+      if
+        (c = '\'' || c = '"')
+        && (!i = 0
+           || s.[!i - 1] = ' ' || s.[!i - 1] = '\t' || s.[!i - 1] = ':'
+           || s.[!i - 1] = '[' || s.[!i - 1] = '{' || s.[!i - 1] = ',')
+      then quote := c;
+      incr i
+    end
+  done;
+  match !result with Some r -> r | None -> y_rtrim s
+
+type y_cursor = {
+  yc_buf : string;
+  mutable yc_i : int;
+  mutable yc_line : int;
+  mutable yc_col : int;
+}
+
+let y_peek cur =
+  if cur.yc_i < String.length cur.yc_buf then Some cur.yc_buf.[cur.yc_i]
+  else None
+
+let y_peek_at cur off =
+  let j = cur.yc_i + off in
+  if j < String.length cur.yc_buf then Some cur.yc_buf.[j] else None
+
+let y_bump cur =
+  match y_peek cur with
+  | None -> None
+  | Some c ->
+      cur.yc_i <- cur.yc_i + 1;
+      if c = '\n' then begin
+        cur.yc_line <- cur.yc_line + 1;
+        cur.yc_col <- 1
+      end
+      else cur.yc_col <- cur.yc_col + 1;
+      Some c
+
+let y_consume_newline_run cur =
+  let n = ref 0 in
+  while y_peek cur = Some '\n' do
+    ignore (y_bump cur);
+    incr n;
+    while y_peek cur = Some ' ' || y_peek cur = Some '\t' do
+      ignore (y_bump cur)
+    done
+  done;
+  !n
+
+let y_append_folded buf newlines =
+  if newlines <= 1 then Buffer.add_char buf ' '
+  else
+    for _ = 1 to newlines - 1 do
+      Buffer.add_char buf '\n'
+    done
+
+let y_spaces_before_newline cur =
+  let j = ref cur.yc_i in
+  let n = String.length cur.yc_buf in
+  while !j < n && (cur.yc_buf.[!j] = ' ' || cur.yc_buf.[!j] = '\t') do
+    incr j
+  done;
+  !j < n && cur.yc_buf.[!j] = '\n'
+
+exception Yaml_unterminated
+
+let y_parse_single cur =
+  ignore (y_bump cur);
+  let buf = Buffer.create 32 in
+  let rec loop () =
+    match y_peek cur with
+    | None -> raise Yaml_unterminated
+    | Some '\'' ->
+        if y_peek_at cur 1 = Some '\'' then begin
+          ignore (y_bump cur);
+          ignore (y_bump cur);
+          Buffer.add_char buf '\'';
+          loop ()
+        end
+        else begin
+          ignore (y_bump cur);
+          Buffer.contents buf
+        end
+    | Some '\n' ->
+        let n = y_consume_newline_run cur in
+        let next = y_peek cur in
+        if next <> None && next <> Some '\'' && Buffer.length buf > 0 then
+          y_append_folded buf n;
+        loop ()
+    | Some (' ' | '\t') when y_spaces_before_newline cur ->
+        while y_peek cur = Some ' ' || y_peek cur = Some '\t' do
+          ignore (y_bump cur)
+        done;
+        loop ()
+    | Some c ->
+        Buffer.add_char buf c;
+        ignore (y_bump cur);
+        loop ()
+  in
+  loop ()
+
+let y_append_codepoint buf cp line col =
+  if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) then
+    y_fail_at line col "escape sequence is not a valid unicode codepoint";
+  if cp < 0x80 then Buffer.add_char buf (Char.chr cp)
+  else if cp < 0x800 then begin
+    Buffer.add_char buf (Char.chr (0xC0 lor (cp lsr 6)));
+    Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F)))
+  end
+  else if cp < 0x10000 then begin
+    Buffer.add_char buf (Char.chr (0xE0 lor (cp lsr 12)));
+    Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 6) land 0x3F)));
+    Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F)))
+  end
+  else begin
+    Buffer.add_char buf (Char.chr (0xF0 lor (cp lsr 18)));
+    Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 12) land 0x3F)));
+    Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 6) land 0x3F)));
+    Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F)))
+  end
+
+let y_parse_double cur =
+  ignore (y_bump cur);
+  let buf = Buffer.create 32 in
+  let rec loop () =
+    match y_peek cur with
+    | None -> raise Yaml_unterminated
+    | Some '"' ->
+        ignore (y_bump cur);
+        Buffer.contents buf
+    | Some '\n' ->
+        let n = y_consume_newline_run cur in
+        let next = y_peek cur in
+        if next <> None && next <> Some '"' && Buffer.length buf > 0 then
+          y_append_folded buf n;
+        loop ()
+    | Some (' ' | '\t') when y_spaces_before_newline cur ->
+        while y_peek cur = Some ' ' || y_peek cur = Some '\t' do
+          ignore (y_bump cur)
+        done;
+        loop ()
+    | Some '\\' ->
+        let esc_line = cur.yc_line and esc_col = cur.yc_col in
+        ignore (y_bump cur);
+        (match y_peek cur with
+         | None -> raise Yaml_unterminated
+         | Some '\n' -> ignore (y_consume_newline_run cur)
+         | Some e ->
+             ignore (y_bump cur);
+             (match e with
+              | '0' -> Buffer.add_char buf '\000'
+              | 'a' -> Buffer.add_char buf '\007'
+              | 'b' -> Buffer.add_char buf '\b'
+              | 't' | '\t' -> Buffer.add_char buf '\t'
+              | 'n' -> Buffer.add_char buf '\n'
+              | 'v' -> Buffer.add_char buf '\011'
+              | 'f' -> Buffer.add_char buf '\012'
+              | 'r' -> Buffer.add_char buf '\r'
+              | 'e' -> Buffer.add_char buf '\027'
+              | '"' -> Buffer.add_char buf '"'
+              | '/' -> Buffer.add_char buf '/'
+              | '\\' -> Buffer.add_char buf '\\'
+              | ' ' -> Buffer.add_char buf ' '
+              | 'N' -> y_append_codepoint buf 0x85 esc_line esc_col
+              | '_' -> y_append_codepoint buf 0xA0 esc_line esc_col
+              | 'L' -> y_append_codepoint buf 0x2028 esc_line esc_col
+              | 'P' -> y_append_codepoint buf 0x2029 esc_line esc_col
+              | 'x' | 'u' | 'U' ->
+                  let digits = if e = 'x' then 2 else if e = 'u' then 4 else 8 in
+                  let cp = ref 0 in
+                  for _ = 1 to digits do
+                    match y_peek cur with
+                    | None -> raise Yaml_unterminated
+                    | Some h ->
+                        let d =
+                          if h >= '0' && h <= '9' then Char.code h - 48
+                          else if h >= 'a' && h <= 'f' then Char.code h - 87
+                          else if h >= 'A' && h <= 'F' then Char.code h - 55
+                          else
+                            y_fail_at esc_line esc_col
+                              "invalid hex digit in escape sequence"
+                        in
+                        cp := (!cp * 16) + d;
+                        ignore (y_bump cur)
+                  done;
+                  y_append_codepoint buf !cp esc_line esc_col
+              | _ ->
+                  y_fail_at esc_line esc_col
+                    "unknown escape character in double-quoted scalar"));
+        loop ()
+    | Some c ->
+        Buffer.add_char buf c;
+        ignore (y_bump cur);
+        loop ()
+  in
+  loop ()
+
+let y_is_null t =
+  t = "" || t = "~" || t = "null" || t = "Null" || t = "NULL"
+
+let y_digit_val c =
+  if c >= '0' && c <= '9' then Char.code c - 48
+  else if c >= 'a' && c <= 'f' then Char.code c - 87
+  else if c >= 'A' && c <= 'F' then Char.code c - 55
+  else 0
+
+let y_is_digit_base c base =
+  let v =
+    if c >= '0' && c <= '9' then Some (Char.code c - 48)
+    else if c >= 'a' && c <= 'f' then Some (Char.code c - 87)
+    else if c >= 'A' && c <= 'F' then Some (Char.code c - 55)
+    else None
+  in
+  match v with Some d -> d < base | None -> false
+
+let y_valid_digit_run s base =
+  let n = String.length s in
+  if n = 0 || s.[0] = '_' || s.[n - 1] = '_' then false
+  else begin
+    let prev_us = ref false in
+    let ok = ref true in
+    String.iter
+      (fun c ->
+         if c = '_' then begin
+           if !prev_us then ok := false;
+           prev_us := true
+         end
+         else begin
+           if not (y_is_digit_base c base) then ok := false;
+           prev_us := false
+         end)
+      s;
+    !ok
+  end
+
+(* (neg, base, digits) *)
+let y_int_syntax text =
+  let n = String.length text in
+  let neg = ref false in
+  let start = ref 0 in
+  if n > 0 && (text.[0] = '+' || text.[0] = '-') then begin
+    neg := text.[0] = '-';
+    start := 1
+  end;
+  let s = String.sub text !start (n - !start) in
+  let m = String.length s in
+  if m = 0 then None
+  else if m > 2 && s.[0] = '0' && (s.[1] = 'x' || s.[1] = 'X') then
+    if y_valid_digit_run (String.sub s 2 (m - 2)) 16 then
+      Some (!neg, 16, String.sub s 2 (m - 2))
+    else None
+  else if m > 2 && s.[0] = '0' && (s.[1] = 'o' || s.[1] = 'O') then
+    if y_valid_digit_run (String.sub s 2 (m - 2)) 8 then
+      Some (!neg, 8, String.sub s 2 (m - 2))
+    else None
+  else if m > 2 && s.[0] = '0' && (s.[1] = 'b' || s.[1] = 'B') then
+    if y_valid_digit_run (String.sub s 2 (m - 2)) 2 then
+      Some (!neg, 2, String.sub s 2 (m - 2))
+    else None
+  else if m > 1 && s.[0] = '0' && y_valid_digit_run s 8 then
+    Some (!neg, 8, s)
+  else if y_valid_digit_run s 10 then Some (!neg, 10, s)
+  else None
+
+let y_parse_int_exact (neg, base, digits) =
+  let mag = ref 0L in
+  let overflow = ref false in
+  String.iter
+    (fun c ->
+       if c <> '_' && not !overflow then begin
+         let d = Int64.of_int (y_digit_val c) in
+         let b = Int64.of_int base in
+         (* unsigned mag*b+d overflow check *)
+         let limit =
+           Int64.unsigned_div (Int64.sub (-1L) d) b
+         in
+         if Int64.unsigned_compare !mag limit > 0 then overflow := true
+         else mag := Int64.add (Int64.mul !mag b) d
+       end)
+    digits;
+  if !overflow then None
+  else if neg then begin
+    if Int64.unsigned_compare !mag 9223372036854775808L > 0 then None
+    else if !mag = Int64.min_int then Some Int64.min_int
+    else Some (Int64.neg !mag)
+  end
+  else if Int64.unsigned_compare !mag Int64.max_int > 0 then None
+  else Some !mag
+
+let y_float_from_int (neg, base, digits) =
+  let v = ref 0.0 in
+  String.iter
+    (fun c ->
+       if c <> '_' then
+         v := (!v *. float_of_int base) +. float_of_int (y_digit_val c))
+    digits;
+  if neg then -. !v else !v
+
+let y_parse_float text =
+  let n = String.length text in
+  let neg = ref false in
+  let start = ref 0 in
+  if n > 0 && (text.[0] = '+' || text.[0] = '-') then begin
+    neg := text.[0] = '-';
+    start := 1
+  end;
+  let s = String.sub text !start (n - !start) in
+  if s = ".inf" || s = ".Inf" || s = ".INF" then
+    Some (if !neg then neg_infinity else infinity)
+  else if s = ".nan" || s = ".NaN" || s = ".NAN" then Some nan
+  else begin
+    let mant, exp =
+      match String.index_opt s 'e', String.index_opt s 'E' with
+      | Some i, Some j ->
+          let ei = min i j in
+          (String.sub s 0 ei, Some (String.sub s (ei + 1) (String.length s - ei - 1)))
+      | Some i, None ->
+          (String.sub s 0 i, Some (String.sub s (i + 1) (String.length s - i - 1)))
+      | None, Some i ->
+          (String.sub s 0 i, Some (String.sub s (i + 1) (String.length s - i - 1)))
+      | None, None -> (s, None)
+    in
+    let exp_ok =
+      match exp with
+      | None -> true
+      | Some e ->
+          let ed =
+            if String.length e > 0 && (e.[0] = '+' || e.[0] = '-') then
+              String.sub e 1 (String.length e - 1)
+            else e
+          in
+          y_valid_digit_run ed 10
+    in
+    let mant_ok =
+      match String.index_opt mant '.' with
+      | Some di ->
+          let a = String.sub mant 0 di in
+          let b = String.sub mant (di + 1) (String.length mant - di - 1) in
+          not (a = "" && b = "")
+          && (a = "" || y_valid_digit_run a 10)
+          && (b = "" || y_valid_digit_run b 10)
+      | None -> exp <> None && y_valid_digit_run mant 10
+    in
+    if not (exp_ok && mant_ok) then None
+    else begin
+      let buf = Buffer.create 32 in
+      if !neg then Buffer.add_char buf '-';
+      String.iter (fun c -> if c <> '_' then Buffer.add_char buf c) s;
+      let cleaned = Buffer.contents buf in
+      if String.length cleaned >= 128 then None
+      else begin
+        let cleaned =
+          match String.index_opt cleaned '.' with
+          | Some di
+            when di + 1 = String.length cleaned
+                 || cleaned.[di + 1] = 'e' || cleaned.[di + 1] = 'E' ->
+              String.sub cleaned 0 (di + 1)
+              ^ "0"
+              ^ String.sub cleaned (di + 1) (String.length cleaned - di - 1)
+          | _ -> cleaned
+        in
+        try Some (float_of_string cleaned) with _ -> None
+      end
+    end
+  end
+
+let y_null () = new_tval 1
+
+let y_string s =
+  let v = new_tval 5 in
+  v.ts <- s;
+  v
+
+let y_resolve_plain text =
+  if y_is_null text then y_null ()
+  else if text = "true" || text = "True" || text = "TRUE" then begin
+    let v = new_tval 2 in
+    v.tb <- true;
+    v
+  end
+  else if text = "false" || text = "False" || text = "FALSE" then
+    new_tval 2
+  else
+    match y_int_syntax text with
+    | Some syn -> (
+        match y_parse_int_exact syn with
+        | Some i ->
+            let v = new_tval 3 in
+            v.ti <- i;
+            v
+        | None ->
+            let v = new_tval 4 in
+            v.tf <- y_float_from_int syn;
+            v)
+    | None -> (
+        match y_parse_float text with
+        | Some f ->
+            let v = new_tval 4 in
+            v.tf <- f;
+            v
+        | None -> y_string text)
+
+let rec y_clone v =
+  let out = new_tval v.tk in
+  out.tb <- v.tb;
+  out.ti <- v.ti;
+  out.tf <- v.tf;
+  out.ts <- v.ts;
+  out.ta := List.map y_clone !(v.ta);
+  out.ttab := List.map (fun (k, x) -> (k, y_clone x)) !(v.ttab);
+  out
+
+let y_is_indicator c =
+  match c with
+  | '!' | '&' | '*' | '[' | ']' | '{' | '}' | ',' | '#' | '|' | '>' | '@'
+  | '%' | '`' ->
+      true
+  | _ -> false
+
+(* (key, colon index) *)
+let y_scan_block_key content line_no =
+  let n = String.length content in
+  if n = 0 then None
+  else begin
+    let c0 = content.[0] in
+    if c0 = '\'' || c0 = '"' then begin
+      let cur = { yc_buf = content; yc_i = 0; yc_line = line_no; yc_col = 1 } in
+      try
+        let key = if c0 = '\'' then y_parse_single cur else y_parse_double cur in
+        let j = ref cur.yc_i in
+        while !j < n && content.[!j] = ' ' do
+          incr j
+        done;
+        if !j < n && content.[!j] = ':' && (!j + 1 = n || content.[!j + 1] = ' ')
+        then Some (key, !j)
+        else None
+      with Yaml_unterminated -> None
+    end
+    else if y_is_indicator c0 then None
+    else begin
+      let found = ref None in
+      let i = ref 0 in
+      while !found = None && !i < n do
+        let c = content.[!i] in
+        if c = ':' && (!i + 1 = n || content.[!i + 1] = ' ') then begin
+          let key = y_rtrim (String.sub content 0 !i) in
+          if key <> "" then found := Some (key, !i)
+          else i := n
+        end
+        else if c = '#' && !i > 0 && content.[!i - 1] = ' ' then i := n
+        else incr i
+      done;
+      !found
+    end
+  end
+
+type y_line = { yl_no : int; yl_raw : string; yl_col0 : int }
+
+let y_marker_rest raw marker =
+  if not (y_starts raw marker) then None
+  else if String.length raw = String.length marker then Some ""
+  else begin
+    let c = raw.[String.length marker] in
+    if c <> ' ' && c <> '\t' then None
+    else
+      Some
+        (String.sub raw
+           (String.length marker + 1)
+           (String.length raw - String.length marker - 1))
+  end
+
+(* lines array + document ranges (start, end) *)
+let y_split_documents src =
+  let lines = ref [] in
+  let ranges = ref [] in
+  let doc_open = ref false in
+  let after_end = ref false in
+  let cur_start = ref 0 in
+  let phys =
+    let parts = String.split_on_char '\n' src in
+    (* splitScalar yields a trailing empty piece for a final newline *)
+    parts
+  in
+  List.iteri
+    (fun idx raw0 ->
+       let line_no = idx + 1 in
+       let raw =
+         if String.length raw0 > 0 && raw0.[String.length raw0 - 1] = '\r'
+         then String.sub raw0 0 (String.length raw0 - 1)
+         else raw0
+       in
+       let handled = ref false in
+       if (not !doc_open) && String.length raw > 0 && raw.[0] = '%' then begin
+         handled := true;
+         if y_starts raw "%YAML" then begin
+           let rest = y_trim (String.sub raw 5 (String.length raw - 5)) in
+           let tok =
+             match String.index_opt rest ' ', String.index_opt rest '\t' with
+             | Some i, Some j -> String.sub rest 0 (min i j)
+             | Some i, None -> String.sub rest 0 i
+             | None, Some i -> String.sub rest 0 i
+             | None, None -> rest
+           in
+           let ok =
+             match String.index_opt tok '.' with
+             | Some dot ->
+                 let major = String.sub tok 0 dot in
+                 let minor =
+                   String.sub tok (dot + 1) (String.length tok - dot - 1)
+                 in
+                 major = "1" && minor <> ""
+                 && begin
+                      let all = ref true in
+                      String.iter
+                        (fun c -> if c < '0' || c > '9' then all := false)
+                        minor;
+                      !all
+                    end
+             | None -> false
+           in
+           if not ok then
+             y_fail_unsupported line_no 1
+               "only %YAML 1.x documents are supported"
+         end
+         else if y_starts raw "%TAG" then
+           y_fail_unsupported line_no 1 "%TAG directive"
+         else y_fail_unsupported line_no 1 "unknown directive"
+       end;
+       if not !handled then begin
+         match y_marker_rest raw "---" with
+         | Some rest ->
+             handled := true;
+             if !doc_open then
+               ranges := (!cur_start, List.length !lines) :: !ranges;
+             doc_open := true;
+             after_end := false;
+             cur_start := List.length !lines;
+             let trimmed = y_trim rest in
+             if trimmed <> "" && not (y_is_comment rest) then begin
+               let off = ref 0 in
+               while
+                 !off < String.length rest
+                 && (rest.[!off] = ' ' || rest.[!off] = '\t')
+               do
+                 incr off
+               done;
+               lines :=
+                 !lines
+                 @ [ { yl_no = line_no;
+                       yl_raw =
+                         String.sub rest !off (String.length rest - !off);
+                       yl_col0 = 4 + !off } ]
+             end
+         | None -> ()
+       end;
+       if not !handled then begin
+         match y_marker_rest raw "..." with
+         | Some rest ->
+             handled := true;
+             if y_trim rest <> "" then
+               y_fail_at line_no 5
+                 "unexpected content after document end marker";
+             if !doc_open then begin
+               ranges := (!cur_start, List.length !lines) :: !ranges;
+               doc_open := false
+             end;
+             after_end := true
+         | None -> ()
+       end;
+       if not !handled then begin
+         let significant = (not (y_is_blank raw)) && not (y_is_comment raw) in
+         if significant && !after_end then
+           y_fail_at line_no 1 "did not find expected <document start>";
+         if not !doc_open then begin
+           if significant then begin
+             doc_open := true;
+             after_end := false;
+             cur_start := List.length !lines;
+             lines := !lines @ [ { yl_no = line_no; yl_raw = raw; yl_col0 = 0 } ]
+           end
+         end
+         else lines := !lines @ [ { yl_no = line_no; yl_raw = raw; yl_col0 = 0 } ]
+       end)
+    phys;
+  if !doc_open then ranges := (!cur_start, List.length !lines) :: !ranges;
+  (Array.of_list !lines, List.rev !ranges)
+
+type y_part = Y_entry of string * tval | Y_merge of tval
+
+let y_builder_add parts key value line col =
+  List.iter
+    (function
+      | Y_entry (k, _) -> if k = key then y_fail_dup key line col
+      | Y_merge _ -> ())
+    !parts;
+  parts := !parts @ [ Y_entry (key, value) ]
+
+let y_builder_merge parts value line col =
+  if value.tk = 7 then parts := !parts @ [ Y_merge value ]
+  else if value.tk = 6 then
+    List.iter
+      (fun item ->
+         if item.tk <> 7 then
+           y_fail_at line col
+             "merge key value must be a mapping or a sequence of mappings";
+         parts := !parts @ [ Y_merge item ])
+      !(value.ta)
+  else
+    y_fail_at line col
+      "merge key value must be a mapping or a sequence of mappings"
+
+let y_builder_finish parts =
+  let table = new_tval 7 in
+  let has_explicit key =
+    List.exists
+      (function Y_entry (k, _) -> k = key | Y_merge _ -> false)
+      !parts
+  in
+  List.iter
+    (function
+      | Y_entry (k, v) -> table.ttab := !(table.ttab) @ [ (k, v) ]
+      | Y_merge m ->
+          List.iter
+            (fun (k, v) ->
+               if
+                 (not (List.mem_assoc k !(table.ttab)))
+                 && not (has_explicit k)
+               then table.ttab := !(table.ttab) @ [ (k, v) ])
+            !(m.ttab))
+    !parts;
+  table
+
+type y_view = {
+  yv_no : int;
+  yv_ind : int;
+  yv_content : string;
+  yv_col : int;
+  yv_physical : bool;
+}
+
+type y_parser = {
+  yp_lines : y_line array;
+  yp_end : int;
+  yp_pos : int ref;
+  yp_anchors : (string, tval) Hashtbl.t;
+  yp_pending : y_view option ref;
+}
+
+let y_line_indent line =
+  let n = String.length line.yl_raw in
+  let i = ref 0 in
+  let first_tab = ref None in
+  while !i < n && (line.yl_raw.[!i] = ' ' || line.yl_raw.[!i] = '\t') do
+    if line.yl_raw.[!i] = '\t' && !first_tab = None then first_tab := Some !i;
+    incr i
+  done;
+  if !i >= n then 0
+  else begin
+    (match !first_tab with
+     | Some t ->
+         y_fail_at line.yl_no (line.yl_col0 + t + 1)
+           "tab character used for indentation"
+     | None -> ());
+    !i
+  end
+
+let y_is_seq_start content =
+  (String.length content = 1 && content.[0] = '-')
+  || (String.length content > 1 && content.[0] = '-' && content.[1] = ' ')
+
+let y_is_anchor_char c =
+  (c >= 'a' && c <= 'z')
+  || (c >= 'A' && c <= 'Z')
+  || (c >= '0' && c <= '9')
+  || c = '_' || c = '-'
+
+let y_valid_anchor name =
+  name <> ""
+  && begin
+       let ok = ref true in
+       String.iter (fun c -> if not (y_is_anchor_char c) then ok := false) name;
+       !ok
+     end
+
+(* (anchor, rest, col) *)
+let y_strip_prefixes text line_no col existing =
+  let rest = ref text in
+  let c = ref col in
+  let anchor = ref existing in
+  let go = ref true in
+  while !go do
+    let k = ref 0 in
+    while
+      !k < String.length !rest && (!rest.[!k] = ' ' || !rest.[!k] = '\t')
+    do
+      incr k
+    done;
+    rest := String.sub !rest !k (String.length !rest - !k);
+    c := !c + !k;
+    if !rest = "" then go := false
+    else if !rest.[0] = '&' then begin
+      if !anchor <> None then
+        y_fail_at line_no !c "duplicate anchor on the same node";
+      let e = ref 1 in
+      while !e < String.length !rest && y_is_anchor_char !rest.[!e] do
+        incr e
+      done;
+      if !e = 1 then y_fail_at line_no !c "empty anchor name";
+      anchor := Some (String.sub !rest 1 (!e - 1));
+      rest := String.sub !rest !e (String.length !rest - !e);
+      c := !c + !e
+    end
+    else if !rest.[0] = '!' then
+      y_fail_unsupported line_no !c "explicit tags are not supported"
+    else go := false
+  done;
+  (!anchor, !rest, !c)
+
+let y_skip_blank p =
+  while
+    !(p.yp_pos) < p.yp_end
+    && (y_is_blank p.yp_lines.(!(p.yp_pos)).yl_raw
+       || y_is_comment p.yp_lines.(!(p.yp_pos)).yl_raw)
+  do
+    incr p.yp_pos
+  done
+
+let y_peek_view p =
+  let line = p.yp_lines.(!(p.yp_pos)) in
+  let ind = y_line_indent line in
+  { yv_no = line.yl_no;
+    yv_ind = ind;
+    yv_content =
+      String.sub line.yl_raw ind (String.length line.yl_raw - ind);
+    yv_col = line.yl_col0 + ind + 1;
+    yv_physical = true }
+
+let y_register p anchor value =
+  match anchor with
+  | Some a -> Hashtbl.replace p.yp_anchors a value
+  | None -> ()
+
+let rec y_parse_block_node p min_indent anchor parent_indent =
+  let first =
+    match !(p.yp_pending) with
+    | Some v ->
+        p.yp_pending := None;
+        Some v
+    | None -> begin
+        y_skip_blank p;
+        if !(p.yp_pos) >= p.yp_end then None
+        else begin
+          let v = y_peek_view p in
+          if v.yv_ind < min_indent then None else Some v
+        end
+      end
+  in
+  match first with
+  | None -> y_null ()
+  | Some first ->
+      let content = y_strip_comment first.yv_content in
+      let pfx_anchor, rest, pfx_col =
+        y_strip_prefixes content first.yv_no first.yv_col anchor
+      in
+      if rest = "" then begin
+        if first.yv_physical then incr p.yp_pos;
+        y_skip_blank p;
+        if !(p.yp_pos) >= p.yp_end then begin
+          y_register p pfx_anchor (y_null ());
+          y_null ()
+        end
+        else begin
+          let nv = y_peek_view p in
+          if nv.yv_ind < first.yv_ind then begin
+            y_register p pfx_anchor (y_null ());
+            y_null ()
+          end
+          else y_parse_block_node p first.yv_ind pfx_anchor parent_indent
+        end
+      end
+      else if y_is_seq_start rest then
+        y_parse_block_sequence p first.yv_ind pfx_anchor
+          { first with yv_content = rest; yv_col = pfx_col }
+      else if y_scan_block_key rest first.yv_no <> None then
+        y_parse_block_mapping p first.yv_ind pfx_anchor
+          { first with yv_content = rest; yv_col = pfx_col }
+      else begin
+        if first.yv_physical then incr p.yp_pos;
+        y_parse_inline_node p rest first.yv_no pfx_col parent_indent pfx_anchor
+      end
+
+and y_parse_nested_value p key_indent anchor allow_same_seq =
+  y_skip_blank p;
+  if !(p.yp_pos) >= p.yp_end then begin
+    y_register p anchor (y_null ());
+    y_null ()
+  end
+  else begin
+    let nv = y_peek_view p in
+    if nv.yv_ind > key_indent then
+      y_parse_block_node p (key_indent + 1) anchor key_indent
+    else if allow_same_seq && nv.yv_ind = key_indent then begin
+      let content = y_strip_comment nv.yv_content in
+      let pfx_anchor, rest, pfx_col =
+        y_strip_prefixes content nv.yv_no nv.yv_col anchor
+      in
+      if y_is_seq_start rest then
+        y_parse_block_sequence p key_indent pfx_anchor
+          { nv with yv_content = rest; yv_col = pfx_col }
+      else begin
+        y_register p anchor (y_null ());
+        y_null ()
+      end
+    end
+    else begin
+      y_register p anchor (y_null ());
+      y_null ()
+    end
+  end
+
+and y_parse_value_after_key p rest_raw line_no rest_col key_indent =
+  let anchor, rest, col = y_strip_prefixes rest_raw line_no rest_col None in
+  if rest = "" then y_parse_nested_value p key_indent anchor true
+  else y_parse_inline_node p rest line_no col key_indent anchor
+
+and y_parse_block_mapping p indent anchor first =
+  let parts = ref [] in
+  let first_pending = ref (Some first) in
+  let go = ref true in
+  while !go do
+    let v =
+      match !first_pending with
+      | Some f ->
+          first_pending := None;
+          Some f
+      | None -> begin
+          y_skip_blank p;
+          if !(p.yp_pos) >= p.yp_end then None
+          else begin
+            let pv = y_peek_view p in
+            if pv.yv_ind <> indent then None else Some pv
+          end
+        end
+    in
+    match v with
+    | None -> go := false
+    | Some v ->
+        let content = y_strip_comment v.yv_content in
+        if content = "" then begin
+          if v.yv_physical then incr p.yp_pos
+        end
+        else if y_is_seq_start content then begin
+          if not v.yv_physical then
+            y_fail_at v.yv_no v.yv_col
+              "unexpected sequence entry inside a mapping";
+          go := false
+        end
+        else begin
+          if
+            String.length content >= 2
+            && content.[0] = '?' && content.[1] = ' '
+          then y_fail_unsupported v.yv_no v.yv_col "explicit (complex) keys";
+          (match y_scan_block_key content v.yv_no with
+           | None -> y_fail_at v.yv_no v.yv_col "could not find expected ':'"
+           | Some (key, colon) ->
+               if v.yv_physical then incr p.yp_pos;
+               let rest =
+                 String.sub content (colon + 1)
+                   (String.length content - colon - 1)
+               in
+               let value =
+                 y_parse_value_after_key p rest v.yv_no
+                   (v.yv_col + colon + 1) indent
+               in
+               if key = "<<" then y_builder_merge parts value v.yv_no v.yv_col
+               else y_builder_add parts key value v.yv_no v.yv_col)
+        end
+  done;
+  let result = y_builder_finish parts in
+  y_register p anchor result;
+  result
+
+and y_parse_block_sequence p indent anchor first =
+  let items = ref [] in
+  let first_pending = ref (Some first) in
+  let go = ref true in
+  while !go do
+    let v =
+      match !first_pending with
+      | Some f ->
+          first_pending := None;
+          Some f
+      | None -> begin
+          y_skip_blank p;
+          if !(p.yp_pos) >= p.yp_end then None
+          else begin
+            let pv = y_peek_view p in
+            if pv.yv_ind <> indent then None else Some pv
+          end
+        end
+    in
+    match v with
+    | None -> go := false
+    | Some v ->
+        let content = y_strip_comment v.yv_content in
+        if not (y_is_seq_start content) then begin
+          if not v.yv_physical then
+            y_fail_at v.yv_no v.yv_col "expected a sequence entry";
+          go := false
+        end
+        else begin
+          if v.yv_physical then incr p.yp_pos;
+          let idx = ref 1 in
+          while !idx < String.length content && content.[!idx] = ' ' do
+            incr idx
+          done;
+          let rest =
+            String.sub content !idx (String.length content - !idx)
+          in
+          let item =
+            if rest = "" then y_parse_nested_value p indent None false
+            else begin
+              p.yp_pending :=
+                Some
+                  { yv_no = v.yv_no;
+                    yv_ind = indent + !idx;
+                    yv_content = rest;
+                    yv_col = v.yv_col + !idx;
+                    yv_physical = false };
+              y_parse_block_node p (indent + !idx) None indent
+            end
+          in
+          items := !items @ [ item ]
+        end
+  done;
+  let result = new_tval 6 in
+  result.ta := !items;
+  y_register p anchor result;
+  result
+
+and y_parse_inline_node p text line_no col parent_indent anchor =
+  let c0 = text.[0] in
+  let value =
+    if c0 = '|' || c0 = '>' then
+      y_parse_block_scalar p text line_no col parent_indent
+    else if c0 = '[' || c0 = '{' then begin
+      let buf = y_gather_flow p text line_no in
+      let cur = { yc_buf = buf; yc_i = 0; yc_line = line_no; yc_col = col } in
+      let v = y_flow_parse_node p cur in
+      y_flow_skip_ws cur;
+      if cur.yc_i <> String.length buf then
+        y_fail_at cur.yc_line cur.yc_col
+          "unexpected content after flow collection";
+      v
+    end
+    else if c0 = '\'' || c0 = '"' then
+      y_string (y_parse_quoted_gathered p text line_no col c0)
+    else if c0 = '*' then begin
+      let name = y_trim (String.sub text 1 (String.length text - 1)) in
+      if not (y_valid_anchor name) then
+        y_fail_at line_no col "invalid alias name";
+      match Hashtbl.find_opt p.yp_anchors name with
+      | None -> y_fail_alias name line_no (col + 1)
+      | Some src -> y_clone src
+    end
+    else y_parse_plain_block p text line_no col parent_indent
+  in
+  y_register p anchor value;
+  value
+
+and y_parse_quoted_gathered p first_text line_no col quote =
+  let buf = ref first_text in
+  let rec loop () =
+    let cur = { yc_buf = !buf; yc_i = 0; yc_line = line_no; yc_col = col } in
+    try
+      let text =
+        if quote = '\'' then y_parse_single cur else y_parse_double cur
+      in
+      let rest =
+        String.sub !buf cur.yc_i (String.length !buf - cur.yc_i)
+      in
+      let rest =
+        match String.index_opt rest '\n' with
+        | Some nl -> String.sub rest 0 nl
+        | None -> rest
+      in
+      if y_trim (y_strip_comment rest) <> "" then
+        y_fail_at cur.yc_line cur.yc_col
+          "unexpected content after quoted scalar";
+      text
+    with Yaml_unterminated ->
+      if !(p.yp_pos) >= p.yp_end then
+        y_fail_at line_no col "unterminated quoted scalar";
+      buf := !buf ^ "\n" ^ p.yp_lines.(!(p.yp_pos)).yl_raw;
+      incr p.yp_pos;
+      loop ()
+  in
+  loop ()
+
+and y_parse_plain_block p first_text line_no col parent_indent =
+  if
+    String.length first_text > 1
+    && first_text.[0] = '-' && first_text.[1] = ' '
+  then
+    y_fail_at line_no col
+      "block sequence entries are not allowed in this context";
+  if
+    String.length first_text > 1
+    && first_text.[0] = '?' && first_text.[1] = ' '
+  then y_fail_unsupported line_no col "explicit (complex) keys";
+  let has_colon_space =
+    let found = ref false in
+    for i = 0 to String.length first_text - 2 do
+      if first_text.[i] = ':' && first_text.[i + 1] = ' ' then found := true
+    done;
+    !found
+  in
+  if has_colon_space then
+    y_fail_at line_no col "mapping values are not allowed here";
+  let parts = ref [ (y_rtrim first_text, 0) ] in
+  let scan = ref !(p.yp_pos) in
+  let consumed = ref !(p.yp_pos) in
+  let pending_blanks = ref 0 in
+  let go = ref true in
+  while !go && !scan < p.yp_end do
+    let line = p.yp_lines.(!scan) in
+    if y_is_blank line.yl_raw || y_is_comment line.yl_raw then begin
+      incr pending_blanks;
+      incr scan
+    end
+    else begin
+      let ind = y_line_indent line in
+      if ind <= parent_indent then go := false
+      else begin
+        let content =
+          y_strip_comment
+            (String.sub line.yl_raw ind (String.length line.yl_raw - ind))
+        in
+        if content = "" then begin
+          incr pending_blanks;
+          incr scan
+        end
+        else if y_is_seq_start content then
+          y_fail_at line.yl_no (line.yl_col0 + ind + 1)
+            "block sequence entries are not allowed in this context"
+        else if y_scan_block_key content line.yl_no <> None then
+          y_fail_at line.yl_no (line.yl_col0 + ind + 1)
+            "mapping values are not allowed here"
+        else begin
+          parts := !parts @ [ (content, !pending_blanks + 1) ];
+          pending_blanks := 0;
+          incr scan;
+          consumed := !scan
+        end
+      end
+    end
+  done;
+  p.yp_pos := !consumed;
+  let buf = Buffer.create 64 in
+  List.iteri
+    (fun idx (text, gap) ->
+       if idx > 0 then y_append_folded buf gap;
+       Buffer.add_string buf text)
+    !parts;
+  y_resolve_plain (Buffer.contents buf)
+
+and y_parse_block_scalar p header line_no col parent_indent =
+  let folded = header.[0] = '>' in
+  let chomp = ref 0 in
+  (* 0 clip, 1 strip, 2 keep *)
+  let indicator = ref None in
+  let seen_chomp = ref false in
+  let seen_ind = ref false in
+  let i = ref 1 in
+  let go = ref true in
+  while !go && !i < String.length header do
+    let c = header.[!i] in
+    if c = '+' || c = '-' then begin
+      if !seen_chomp then
+        y_fail_at line_no (col + !i)
+          "duplicate chomping indicator in block scalar header";
+      seen_chomp := true;
+      chomp := (if c = '+' then 2 else 1);
+      incr i
+    end
+    else if c >= '1' && c <= '9' then begin
+      if !seen_ind then
+        y_fail_at line_no (col + !i)
+          "duplicate indent indicator in block scalar header";
+      seen_ind := true;
+      indicator := Some (Char.code c - 48);
+      incr i
+    end
+    else go := false
+  done;
+  if
+    y_trim (String.sub header !i (String.length header - !i)) <> ""
+  then y_fail_at line_no (col + !i) "invalid block scalar header";
+  let count_spaces s =
+    let k = ref 0 in
+    while !k < String.length s && s.[!k] = ' ' do
+      incr k
+    done;
+    !k
+  in
+  let content_indent =
+    match !indicator with
+    | Some d -> Some (parent_indent + d)
+    | None ->
+        let detected = ref None in
+        let j = ref !(p.yp_pos) in
+        while !detected = None && !j < p.yp_end do
+          let line = p.yp_lines.(!j) in
+          if not (y_is_blank line.yl_raw) then
+            detected := Some (count_spaces line.yl_raw);
+          incr j
+        done;
+        (match !detected with
+         | None -> None
+         | Some d -> if d <= parent_indent then None else Some d)
+  in
+  match content_indent with
+  | None -> y_string ""
+  | Some content_indent ->
+      let collected = ref [] in
+      let j = ref !(p.yp_pos) in
+      let go = ref true in
+      while !go && !j < p.yp_end do
+        let line = p.yp_lines.(!j) in
+        if y_is_blank line.yl_raw then begin
+          collected := !collected @ [ "" ];
+          incr j
+        end
+        else if count_spaces line.yl_raw < content_indent then go := false
+        else begin
+          collected :=
+            !collected
+            @ [ String.sub line.yl_raw content_indent
+                  (String.length line.yl_raw - content_indent) ];
+          incr j
+        end
+      done;
+      p.yp_pos := !j;
+      let trailing = ref 0 in
+      let body = ref !collected in
+      while !body <> [] && List.hd (List.rev !body) = "" do
+        incr trailing;
+        body := List.rev (List.tl (List.rev !body))
+      done;
+      let buf = Buffer.create 64 in
+      if not folded then
+        List.iteri
+          (fun idx l ->
+             if idx > 0 then Buffer.add_char buf '\n';
+             Buffer.add_string buf l)
+          !body
+      else begin
+        let arr = Array.of_list !body in
+        let idx = ref 0 in
+        while !idx < Array.length arr && arr.(!idx) = "" do
+          Buffer.add_char buf '\n';
+          incr idx
+        done;
+        let have_prev = ref false in
+        let prev = ref "" in
+        let gap = ref 0 in
+        while !idx < Array.length arr do
+          let l = arr.(!idx) in
+          if !have_prev then begin
+            if !gap = 1 then begin
+              if (!prev <> "" && !prev.[0] = ' ') || (l <> "" && l.[0] = ' ')
+              then Buffer.add_char buf '\n'
+              else Buffer.add_char buf ' '
+            end
+            else
+              for _ = 1 to !gap - 1 do
+                Buffer.add_char buf '\n'
+              done
+          end;
+          Buffer.add_string buf l;
+          prev := l;
+          have_prev := true;
+          let blanks = ref 0 in
+          let nxt = ref (!idx + 1) in
+          while !nxt < Array.length arr && arr.(!nxt) = "" do
+            incr blanks;
+            incr nxt
+          done;
+          gap := !blanks + 1;
+          idx := !nxt
+        done
+      end;
+      if !body <> [] then
+        for _ = 0 to !trailing do
+          Buffer.add_char buf '\n'
+        done
+      else
+        for _ = 1 to !trailing do
+          Buffer.add_char buf '\n'
+        done;
+      let text = Buffer.contents buf in
+      let strip_nl s =
+        let e = ref (String.length s) in
+        while !e > 0 && s.[!e - 1] = '\n' do
+          decr e
+        done;
+        String.sub s 0 !e
+      in
+      let text =
+        match !chomp with
+        | 1 -> strip_nl text
+        | 0 ->
+            let s = strip_nl text in
+            if s = "" then "" else s ^ "\n"
+        | _ -> text
+      in
+      y_string text
+
+and y_gather_flow p first_text line_no =
+  let buf = ref first_text in
+  while not (y_flow_balanced !buf) do
+    if !(p.yp_pos) >= p.yp_end then
+      y_fail_at line_no 1 "unterminated flow collection";
+    buf := !buf ^ "\n" ^ p.yp_lines.(!(p.yp_pos)).yl_raw;
+    incr p.yp_pos
+  done;
+  !buf
+
+and y_flow_balanced buf =
+  let depth = ref 0 in
+  let quote = ref '\000' in
+  let comment = ref false in
+  let i = ref 0 in
+  let n = String.length buf in
+  while !i < n do
+    let c = buf.[!i] in
+    if !comment then begin
+      if c = '\n' then comment := false;
+      incr i
+    end
+    else if !quote = '\'' then begin
+      if c = '\'' then begin
+        if !i + 1 < n && buf.[!i + 1] = '\'' then i := !i + 2
+        else begin
+          quote := '\000';
+          incr i
+        end
+      end
+      else incr i
+    end
+    else if !quote = '"' then begin
+      if c = '\\' then i := !i + 2
+      else begin
+        if c = '"' then quote := '\000';
+        incr i
+      end
+    end
+    else if
+      c = '#'
+      && (!i = 0 || buf.[!i - 1] = ' ' || buf.[!i - 1] = '\t'
+         || buf.[!i - 1] = '\n')
+    then begin
+      comment := true;
+      incr i
+    end
+    else begin
+      if c = '\'' || c = '"' then quote := c;
+      if c = '[' || c = '{' then incr depth;
+      if c = ']' || c = '}' then decr depth;
+      incr i
+    end
+  done;
+  !depth <= 0
+
+and y_flow_skip_ws cur =
+  let go = ref true in
+  while !go do
+    match y_peek cur with
+    | Some (' ' | '\t' | '\n' | '\r') -> ignore (y_bump cur)
+    | Some '#' ->
+        while y_peek cur <> None && y_peek cur <> Some '\n' do
+          ignore (y_bump cur)
+        done
+    | _ -> go := false
+  done
+
+and y_flow_read_anchor cur =
+  let start = cur.yc_i in
+  let go = ref true in
+  while !go do
+    match y_peek cur with
+    | Some c when y_is_anchor_char c -> ignore (y_bump cur)
+    | _ -> go := false
+  done;
+  if cur.yc_i = start then
+    y_fail_at cur.yc_line cur.yc_col "empty anchor name";
+  String.sub cur.yc_buf start (cur.yc_i - start)
+
+(* (value, key_text) *)
+and y_flow_parse_node_full p cur =
+  let anchor = ref None in
+  let go = ref true in
+  while !go do
+    y_flow_skip_ws cur;
+    match y_peek cur with
+    | None ->
+        y_fail_at cur.yc_line cur.yc_col
+          "unexpected end of flow collection"
+    | Some '&' ->
+        if !anchor <> None then
+          y_fail_at cur.yc_line cur.yc_col
+            "duplicate anchor on the same node";
+        ignore (y_bump cur);
+        anchor := Some (y_flow_read_anchor cur)
+    | Some '!' ->
+        y_fail_unsupported cur.yc_line cur.yc_col
+          "explicit tags are not supported"
+    | Some _ -> go := false
+  done;
+  let node = y_flow_parse_atom p cur in
+  y_register p !anchor (fst node);
+  node
+
+and y_flow_parse_node p cur = fst (y_flow_parse_node_full p cur)
+
+and y_flow_parse_atom p cur =
+  match y_peek cur with
+  | None ->
+      y_fail_at cur.yc_line cur.yc_col "unexpected end of flow collection"
+  | Some '[' -> y_flow_parse_sequence p cur
+  | Some '{' -> y_flow_parse_mapping p cur
+  | Some ('|' | '>') ->
+      y_fail_at cur.yc_line cur.yc_col
+        "block scalars are not allowed in flow collections"
+  | Some ('\'' | '"') ->
+      let c = match y_peek cur with Some c -> c | None -> '"' in
+      let text =
+        try if c = '\'' then y_parse_single cur else y_parse_double cur
+        with Yaml_unterminated ->
+          y_fail_at cur.yc_line cur.yc_col "unterminated quoted scalar"
+      in
+      (y_string text, Some text)
+  | Some '*' ->
+      ignore (y_bump cur);
+      let name = y_flow_read_anchor cur in
+      (match Hashtbl.find_opt p.yp_anchors name with
+       | None -> y_fail_alias name cur.yc_line cur.yc_col
+       | Some src ->
+           let v = y_clone src in
+           (v, if v.tk = 5 then Some v.ts else None))
+  | Some _ -> y_flow_parse_plain p cur
+
+and y_flow_parse_plain _p cur =
+  let start_line = cur.yc_line and start_col = cur.yc_col in
+  let raw = Buffer.create 32 in
+  let prev = ref None in
+  let go = ref true in
+  while !go do
+    match y_peek cur with
+    | None -> go := false
+    | Some c ->
+        if c = ',' || c = '[' || c = ']' || c = '{' || c = '}' then
+          go := false
+        else if
+          c = ':'
+          && (match y_peek_at cur 1 with
+              | None -> true
+              | Some n ->
+                  n = ' ' || n = '\t' || n = '\n' || n = ',' || n = ']'
+                  || n = '}' || n = '[' || n = '{')
+        then go := false
+        else if
+          c = '#'
+          && (!prev = None || !prev = Some ' ' || !prev = Some '\t'
+             || !prev = Some '\n')
+        then go := false
+        else begin
+          Buffer.add_char raw c;
+          prev := Some c;
+          ignore (y_bump cur)
+        end
+  done;
+  let text = y_fold_flow_plain (Buffer.contents raw) in
+  if text = "" then y_fail_at start_line start_col "expected a value";
+  (y_resolve_plain text, Some text)
+
+and y_fold_flow_plain raw =
+  let buf = Buffer.create 32 in
+  let started = ref false in
+  let pending = ref 0 in
+  List.iter
+    (fun seg0 ->
+       let seg = y_trim seg0 in
+       if not !started then begin
+         if seg <> "" then begin
+           Buffer.add_string buf seg;
+           started := true
+         end
+       end
+       else if seg = "" then incr pending
+       else begin
+         y_append_folded buf (!pending + 1);
+         Buffer.add_string buf seg;
+         pending := 0
+       end)
+    (String.split_on_char '\n' raw);
+  Buffer.contents buf
+
+and y_flow_parse_pair_value p cur =
+  y_flow_skip_ws cur;
+  match y_peek cur with
+  | None | Some ',' | Some '}' | Some ']' -> y_null ()
+  | Some _ -> y_flow_parse_node p cur
+
+and y_flow_parse_sequence p cur =
+  ignore (y_bump cur);
+  let items = ref [] in
+  y_flow_skip_ws cur;
+  if y_peek cur = Some ']' then begin
+    ignore (y_bump cur);
+    let v = new_tval 6 in
+    (v, None)
+  end
+  else begin
+    let go = ref true in
+    while !go do
+      let entry = y_flow_parse_entry p cur in
+      items := !items @ [ entry ];
+      y_flow_skip_ws cur;
+      match y_peek cur with
+      | None ->
+          y_fail_at cur.yc_line cur.yc_col "unterminated flow sequence"
+      | Some ',' ->
+          ignore (y_bump cur);
+          y_flow_skip_ws cur;
+          if y_peek cur = Some ']' then begin
+            ignore (y_bump cur);
+            go := false
+          end
+      | Some ']' ->
+          ignore (y_bump cur);
+          go := false
+      | Some _ ->
+          y_fail_at cur.yc_line cur.yc_col
+            "expected ',' or ']' in flow sequence"
+    done;
+    let v = new_tval 6 in
+    v.ta := !items;
+    (v, None)
+  end
+
+and y_flow_parse_entry p cur =
+  let first_value, first_key = y_flow_parse_node_full p cur in
+  y_flow_skip_ws cur;
+  if y_peek cur = Some ':' then begin
+    let key =
+      match first_key with
+      | Some k -> k
+      | None ->
+          y_fail_at cur.yc_line cur.yc_col
+            "mapping key in a flow sequence must be a scalar"
+    in
+    let key_line = cur.yc_line and key_col = cur.yc_col in
+    ignore (y_bump cur);
+    let parts = ref [] in
+    let value = y_flow_parse_pair_value p cur in
+    if key = "<<" then y_builder_merge parts value key_line key_col
+    else y_builder_add parts key value key_line key_col;
+    y_builder_finish parts
+  end
+  else first_value
+
+and y_flow_parse_mapping p cur =
+  ignore (y_bump cur);
+  let parts = ref [] in
+  y_flow_skip_ws cur;
+  if y_peek cur = Some '}' then begin
+    ignore (y_bump cur);
+    (y_builder_finish parts, None)
+  end
+  else begin
+    let go = ref true in
+    while !go do
+      y_flow_skip_ws cur;
+      if y_peek cur = Some '?' then begin
+        match y_peek_at cur 1 with
+        | None | Some ' ' | Some '\t' | Some '\n' | Some ',' | Some '}' ->
+            y_fail_unsupported cur.yc_line cur.yc_col
+              "explicit (complex) keys"
+        | Some _ -> ()
+      end;
+      let key_line = cur.yc_line and key_col = cur.yc_col in
+      let _kv, key_opt = y_flow_parse_node_full p cur in
+      let key =
+        match key_opt with
+        | Some k -> k
+        | None ->
+            y_fail_at key_line key_col
+              "mapping key must be a scalar (complex keys are unsupported)"
+      in
+      y_flow_skip_ws cur;
+      let value =
+        if y_peek cur = Some ':' then begin
+          ignore (y_bump cur);
+          y_flow_parse_pair_value p cur
+        end
+        else y_null ()
+      in
+      if key = "<<" then y_builder_merge parts value key_line key_col
+      else y_builder_add parts key value key_line key_col;
+      y_flow_skip_ws cur;
+      match y_peek cur with
+      | None ->
+          y_fail_at cur.yc_line cur.yc_col "unterminated flow mapping"
+      | Some ',' ->
+          ignore (y_bump cur);
+          y_flow_skip_ws cur;
+          if y_peek cur = Some '}' then begin
+            ignore (y_bump cur);
+            go := false
+          end
+      | Some '}' ->
+          ignore (y_bump cur);
+          go := false
+      | Some _ ->
+          y_fail_at cur.yc_line cur.yc_col
+            "expected ',' or '}' in flow mapping"
+    done;
+    (y_builder_finish parts, None)
+  end
+
+let y_parse_root p =
+  y_skip_blank p;
+  if !(p.yp_pos) >= p.yp_end then y_null ()
+  else begin
+    let v = y_parse_block_node p 0 None 0 in
+    y_skip_blank p;
+    if !(p.yp_pos) < p.yp_end then begin
+      let line = p.yp_lines.(!(p.yp_pos)) in
+      y_fail_at line.yl_no 1
+        "unexpected content after the document's root node"
+    end;
+    v
+  end
+
+let yaml_parse_document src index =
+  try
+    let lines, ranges = y_split_documents src in
+    match index with
+    | Some which when which >= List.length ranges ->
+        Error
+          (Printf.sprintf
+             "yaml: document index %d out of range (%d document(s) in stream)"
+             which (List.length ranges))
+    | _ ->
+        if ranges = [] then Ok (y_null ())
+        else begin
+          let start, finish = List.nth ranges (match index with Some i -> i | None -> 0) in
+          let p =
+            { yp_lines = lines;
+              yp_end = finish;
+              yp_pos = ref start;
+              yp_anchors = Hashtbl.create 8;
+              yp_pending = ref None }
+          in
+          Ok (y_parse_root p)
+        end
+  with Yaml_fail msg -> Error msg
+
+let yaml_count_documents src =
+  try
+    let _lines, ranges = y_split_documents src in
+    Ok (List.length ranges)
+  with Yaml_fail msg -> Error msg
+
+let yaml_parse_index seg =
+  if seg = "" then None
+  else begin
+    let ok = ref true in
+    String.iter (fun c -> if c < '0' || c > '9' then ok := false) seg;
+    if not !ok then None
+    else
+      try
+        let v = Int64.of_string seg in
+        if v < 0L then None else Some v
+      with _ -> None
+  end
+
+let yaml_resolve root path =
+  if path = "" then Some root
+  else begin
+    let cursor = ref (Some root) in
+    List.iter
+      (fun seg ->
+         match !cursor with
+         | None -> ()
+         | Some v ->
+             if v.tk = 7 then cursor := List.assoc_opt seg !(v.ttab)
+             else if v.tk = 6 then begin
+               match yaml_parse_index seg with
+               | Some idx
+                 when idx < Int64.of_int (List.length !(v.ta)) ->
+                   cursor := Some (List.nth !(v.ta) (Int64.to_int idx))
+               | _ -> cursor := None
+             end
+             else cursor := None)
+      (String.split_on_char '.' path);
+    !cursor
+  end
+
+let yaml_register it root =
+  let h = !(it.next_handle) in
+  incr it.next_handle;
+  Hashtbl.replace it.yaml_docs h { td_root = root; td_ser = ref "" };
+  h
+
+let yaml_doc_of it h = Hashtbl.find_opt it.yaml_docs h
 
 
 let crc32_of_string data =
@@ -13614,6 +15335,244 @@ and call_builtin it name args =
       Hashtbl.replace it.blocks scratch_id (Bytes.make 8 '\000');
       ck_jar_store_at it (need 0) (need 1) (need 2) (need 3) (need 4)
         (Int64.of_float (Unix.time ())) (VPtr (scratch_id, 0L))
+  | "sa_yaml_parse" | "sa_yaml_parse_at" ->
+      it.yaml_err := "";
+      let len = Int64.to_int (to_int64 (need 1)) in
+      if len < 0 || (len > 0 && to_int64 (need 0) = 0L) then begin
+        it.yaml_err := "yaml: invalid argument (null bytes)";
+        VInt 0L
+      end
+      else
+        (try
+           let data = bytes_of_ptr it (need 0) len in
+           let index =
+             if name = "sa_yaml_parse_at" then
+               Some (Int64.to_int (to_int64 (need 2)))
+             else None
+           in
+           (match yaml_parse_document data index with
+            | Error msg ->
+                it.yaml_err := msg;
+                VInt 0L
+            | Ok root -> VInt (Int64.of_int (yaml_register it root)))
+         with _ -> VInt 0L)
+  | "sa_yaml_count_documents" ->
+      it.yaml_err := "";
+      if to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        let len = Int64.to_int (to_int64 (need 1)) in
+        if len < 0 || (len > 0 && to_int64 (need 0) = 0L) then VInt 1L
+        else
+          (try
+             let data = bytes_of_ptr it (need 0) len in
+             (match yaml_count_documents data with
+              | Error msg ->
+                  it.yaml_err := msg;
+                  VInt 1L
+              | Ok n ->
+                  mem_store it (need 2) U64 (VInt (Int64.of_int n));
+                  VInt 0L)
+           with _ -> VInt 1L)
+      end
+  | "sa_yaml_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.yaml_docs h then begin
+        Hashtbl.remove it.yaml_docs h;
+        VInt 0L
+      end
+      else VInt 2L
+  | "sa_yaml_last_error" ->
+      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt 1L
+      else if !(it.yaml_err) = "" then begin
+        mem_store it (need 0) Ptr null_ptr;
+        mem_store it (need 1) U64 (VInt 0L);
+        VInt 3L
+      end
+      else begin
+        toml_out_str it (need 0) (need 1) !(it.yaml_err);
+        VInt 0L
+      end
+  | "sa_yaml_kind" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U32 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match yaml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let plen = Int64.to_int (to_int64 (need 2)) in
+             if plen < 0 || (plen > 0 && to_int64 (need 1) = 0L) then VInt 1L
+             else
+               (try
+                  let path = bytes_of_ptr it (need 1) plen in
+                  (match yaml_resolve doc.td_root path with
+                   | None -> VInt 3L
+                   | Some v ->
+                       mem_store it (need 3) U32 (VInt (Int64.of_int v.tk));
+                       VInt 0L)
+                with _ -> VInt 1L))
+      end
+  | "sa_yaml_get_string" ->
+      if to_int64 (need 3) = 0L || to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) Ptr null_ptr;
+        mem_store it (need 4) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match yaml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let plen = Int64.to_int (to_int64 (need 2)) in
+             if plen < 0 || (plen > 0 && to_int64 (need 1) = 0L) then VInt 1L
+             else
+               (try
+                  let path = bytes_of_ptr it (need 1) plen in
+                  (match yaml_resolve doc.td_root path with
+                   | None -> VInt 3L
+                   | Some v ->
+                       if v.tk <> 5 then VInt 1L
+                       else begin
+                         toml_out_str it (need 3) (need 4) v.ts;
+                         VInt 0L
+                       end)
+                with _ -> VInt 1L))
+      end
+  | "sa_yaml_get_i64" | "sa_yaml_get_f64" | "sa_yaml_get_bool"
+  | "sa_yaml_array_len" | "sa_yaml_table_len" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        (match name with
+         | "sa_yaml_get_f64" -> mem_store it (need 3) F64 (VFloat 0.0)
+         | "sa_yaml_get_bool" -> mem_store it (need 3) U32 (VInt 0L)
+         | _ -> mem_store it (need 3) U64 (VInt 0L));
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match yaml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let plen = Int64.to_int (to_int64 (need 2)) in
+             if plen < 0 || (plen > 0 && to_int64 (need 1) = 0L) then VInt 1L
+             else
+               (try
+                  let path = bytes_of_ptr it (need 1) plen in
+                  (match yaml_resolve doc.td_root path with
+                   | None -> VInt 3L
+                   | Some v ->
+                       (match name with
+                        | "sa_yaml_get_i64" ->
+                            if v.tk <> 3 then VInt 1L
+                            else begin
+                              mem_store it (need 3) I64 (VInt v.ti);
+                              VInt 0L
+                            end
+                        | "sa_yaml_get_f64" ->
+                            if v.tk <> 4 then VInt 1L
+                            else begin
+                              mem_store it (need 3) F64 (VFloat v.tf);
+                              VInt 0L
+                            end
+                        | "sa_yaml_get_bool" ->
+                            if v.tk <> 2 then VInt 1L
+                            else begin
+                              mem_store it (need 3) U32
+                                (VInt (if v.tb then 1L else 0L));
+                              VInt 0L
+                            end
+                        | "sa_yaml_array_len" ->
+                            if v.tk <> 6 then VInt 1L
+                            else begin
+                              mem_store it (need 3) U64
+                                (VInt (Int64.of_int (List.length !(v.ta))));
+                              VInt 0L
+                            end
+                        | _ ->
+                            if v.tk <> 7 then VInt 1L
+                            else begin
+                              mem_store it (need 3) U64
+                                (VInt (Int64.of_int (List.length !(v.ttab))));
+                              VInt 0L
+                            end))
+                with _ -> VInt 1L))
+      end
+  | "sa_yaml_array_get_string" | "sa_yaml_table_key_at" ->
+      if to_int64 (need 4) = 0L || to_int64 (need 5) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) Ptr null_ptr;
+        mem_store it (need 5) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match yaml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let plen = Int64.to_int (to_int64 (need 2)) in
+             if plen < 0 || (plen > 0 && to_int64 (need 1) = 0L) then VInt 1L
+             else
+               (try
+                  let path = bytes_of_ptr it (need 1) plen in
+                  (match yaml_resolve doc.td_root path with
+                   | None -> VInt 3L
+                   | Some v ->
+                       let idx = to_int64 (need 3) in
+                       if name = "sa_yaml_table_key_at" then begin
+                         if v.tk <> 7 then VInt 1L
+                         else if
+                           idx < 0L
+                           || idx >= Int64.of_int (List.length !(v.ttab))
+                         then VInt 3L
+                         else begin
+                           let key, _ =
+                             List.nth !(v.ttab) (Int64.to_int idx)
+                           in
+                           toml_out_str it (need 4) (need 5) key;
+                           VInt 0L
+                         end
+                       end
+                       else if v.tk <> 6 then VInt 1L
+                       else if
+                         idx < 0L || idx >= Int64.of_int (List.length !(v.ta))
+                       then VInt 3L
+                       else begin
+                         let item = List.nth !(v.ta) (Int64.to_int idx) in
+                         if item.tk <> 5 then VInt 1L
+                         else begin
+                           toml_out_str it (need 4) (need 5) item.ts;
+                           VInt 0L
+                         end
+                       end)
+                with _ -> VInt 1L))
+      end
+  | "sa_yaml_array_get_i64" ->
+      if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) I64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match yaml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let plen = Int64.to_int (to_int64 (need 2)) in
+             if plen < 0 || (plen > 0 && to_int64 (need 1) = 0L) then VInt 1L
+             else
+               (try
+                  let path = bytes_of_ptr it (need 1) plen in
+                  (match yaml_resolve doc.td_root path with
+                   | None -> VInt 3L
+                   | Some v ->
+                       if v.tk <> 6 then VInt 1L
+                       else begin
+                         let idx = to_int64 (need 3) in
+                         if
+                           idx < 0L
+                           || idx >= Int64.of_int (List.length !(v.ta))
+                         then VInt 3L
+                         else begin
+                           let item = List.nth !(v.ta) (Int64.to_int idx) in
+                           if item.tk <> 3 then VInt 1L
+                           else begin
+                             mem_store it (need 4) I64 (VInt item.ti);
+                             VInt 0L
+                           end
+                         end
+                       end)
+                with _ -> VInt 1L))
+      end
   | "sa_toml_parse" ->
       it.toml_err := "";
       let len = Int64.to_int (to_int64 (need 1)) in

@@ -1728,6 +1728,842 @@ L_N:\n\
    handles -> 2.  PTY output carries \r\n, so reads accumulate
    and check containment, never exact equality.  The same
    program also passes under the interpreter (sa run). *)
+let yaml_src =
+  prog
+    "@extern sa_yaml_parse(&bytes: ptr, len: u64) -> u64\n\
+@extern sa_yaml_parse_at(&bytes: ptr, len: u64, index: u64) -> u64\n\
+@extern sa_yaml_count_documents(&bytes: ptr, len: u64, &out_count: ptr) -> i32\n\
+@extern sa_yaml_free(doc: u64) -> i32\n\
+@extern sa_yaml_last_error(&out_ptr: ptr, &out_len: ptr) -> i32\n\
+@extern sa_yaml_kind(doc: u64, &path: ptr, path_len: u64, &out_kind: ptr) -> i32\n\
+@extern sa_yaml_get_string(doc: u64, &path: ptr, path_len: u64, &out_ptr: ptr, &out_len: ptr) -> i32\n\
+@extern sa_yaml_get_i64(doc: u64, &path: ptr, path_len: u64, &out_value: ptr) -> i32\n\
+@extern sa_yaml_get_f64(doc: u64, &path: ptr, path_len: u64, &out_value: ptr) -> i32\n\
+@extern sa_yaml_get_bool(doc: u64, &path: ptr, path_len: u64, &out_value: ptr) -> i32\n\
+@extern sa_yaml_array_len(doc: u64, &path: ptr, path_len: u64, &out_len: ptr) -> i32\n\
+@extern sa_yaml_table_len(doc: u64, &path: ptr, path_len: u64, &out_len: ptr) -> i32\n\
+@extern sa_yaml_array_get_string(doc: u64, &path: ptr, path_len: u64, index: u64, &out_ptr: ptr, &out_len: ptr) -> i32\n\
+@extern sa_yaml_array_get_i64(doc: u64, &path: ptr, path_len: u64, index: u64, &out_value: ptr) -> i32\n\
+@extern sa_yaml_table_key_at(doc: u64, &path: ptr, path_len: u64, index: u64, &out_ptr: ptr, &out_len: ptr) -> i32\n\
+@const DOC = utf8:\"# comment\\nmodel: gpt-cxu\\ntemperature: 0.2\\nmax_turns: 42\\ndebug: true\\nnothing: ~\\nempty:\\nyes_word: yes\\nhex: 0xdead_BEEF\\noct: 0o17\\nlegacy: 017\\nbin: 0b101\\nunder: 1_000\\nneg: -17\\nratio: 1.5e3\\ninf: .inf\\nlit: 'it''s'\\nesc: \\\"a\\\\tb\\\\u00e9\\\"\\nserver:\\n  host: example.invalid\\n  port: 8080\\n  tags: [alpha, beta]\\n  ports: [8001, 8002]\\n  opts: {retries: 3, verbose: false}\\ngroups:\\n  - name: first\\n    weight: 1.5\\n  - name: second\\n    weight: 2\\nsame_indent:\\n- x\\n- y\\nliteral: |\\n  line1\\n  line2\\nfolded: >\\n  word1\\n  word2\\n\\n  para\\nstrip: |-\\n  x\\nanchored: &def\\n  retries: 5\\n  mode: fast\\nderived:\\n  <<: *def\\n  mode: slow\\nalias_scalar: &greeting hello\\ncopy: *greeting\\nflow_map: {a: 1, b: [2, 3]}\\n'quoted': single\\nplain_multi: first\\n  second\\n\"\n\
+@const STREAM = utf8:\"---\\na: 1\\n---\\nb: 2\\n...\\n\"\n\
+@const DUP = utf8:\"a: 1\\na: 2\\n\"\n\
+@const TAG = utf8:\"a: !!str x\\n\"\n\
+@const TAB = utf8:\"a:\\n\\tb: 1\\n\"\n\
+@const ALIAS = utf8:\"a: *nope\\n\"\n\
+@const EMPTY = utf8:\"\"\n\
+@const P0 = utf8:\"model\"\n\
+@const P1 = utf8:\"max_turns\"\n\
+@const P2 = utf8:\"hex\"\n\
+@const P3 = utf8:\"oct\"\n\
+@const P4 = utf8:\"legacy\"\n\
+@const P5 = utf8:\"bin\"\n\
+@const P6 = utf8:\"under\"\n\
+@const P7 = utf8:\"neg\"\n\
+@const P8 = utf8:\"temperature\"\n\
+@const P9 = utf8:\"ratio\"\n\
+@const P10 = utf8:\"inf\"\n\
+@const P11 = utf8:\"debug\"\n\
+@const P12 = utf8:\"\"\n\
+@const P13 = utf8:\"nothing\"\n\
+@const P14 = utf8:\"empty\"\n\
+@const P15 = utf8:\"yes_word\"\n\
+@const P16 = utf8:\"server\"\n\
+@const P17 = utf8:\"groups\"\n\
+@const P18 = utf8:\"missing\"\n\
+@const P19 = utf8:\"lit\"\n\
+@const P20 = utf8:\"esc\"\n\
+@const P21 = utf8:\"server.host\"\n\
+@const P22 = utf8:\"server.port\"\n\
+@const P23 = utf8:\"server.opts.retries\"\n\
+@const P24 = utf8:\"server.opts.verbose\"\n\
+@const P25 = utf8:\"server.tags\"\n\
+@const P26 = utf8:\"server.ports\"\n\
+@const P27 = utf8:\"groups.1.name\"\n\
+@const P28 = utf8:\"groups.0.weight\"\n\
+@const P29 = utf8:\"groups.1.weight\"\n\
+@const P30 = utf8:\"same_indent\"\n\
+@const P31 = utf8:\"literal\"\n\
+@const P32 = utf8:\"folded\"\n\
+@const P33 = utf8:\"strip\"\n\
+@const P34 = utf8:\"derived.retries\"\n\
+@const P35 = utf8:\"derived.mode\"\n\
+@const P36 = utf8:\"derived\"\n\
+@const P37 = utf8:\"copy\"\n\
+@const P38 = utf8:\"flow_map.b.1\"\n\
+@const P39 = utf8:\"quoted\"\n\
+@const P40 = utf8:\"plain_multi\"\n\
+@const P41 = utf8:\"b\"\n\
+@chk(v: i64, want: i64) -> i64:\n\
+L_E:\n\
+    ok = eq v, want\n\
+    !v\n\
+    !want\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@chkb(&p: ptr, idx: i64, want: i64) -> i64:\n\
+L_E:\n\
+    q = ptr_add p, idx\n\
+    v = load q+0 as u8\n\
+    !q\n\
+    !idx\n\
+    !p\n\
+    c = call @chk(v, want)\n\
+    !v\n\
+    !want\n\
+    return c\n\
+@near(v: f64, want: f64) -> i64:\n\
+L_E:\n\
+    d = fsub v, want\n\
+    a = fcmp_lt d, 0.000001\n\
+    b = fcmp_gt d, -0.000001\n\
+    ok = and a, b\n\
+    !v\n\
+    !want\n\
+    !d\n\
+    !a\n\
+    !b\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@ffi_wrapper main() -> i32:\n\
+L_E:\n\
+    cnt = 0 as i64\n\
+    slot = alloc 16\n\
+    slot2 = alloc 16\n\
+    doc = call @sa_yaml_parse(&DOC, 712)\n\
+    v = ne doc, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P0, 5, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c2 = call @chkb(&op, 0, 103)\n\
+    !op\n\
+    v = c2\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P1, 9, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 42)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P2, 3, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 3735928559)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P3, 3, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 15)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P4, 6, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 15)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P5, 3, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P6, 5, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 1000)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P7, 3, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, -17)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_f64(doc, &P8, 11, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    fv = load slot+0 as f64\n\
+    c2 = call @near(fv, 0.2)\n\
+    v = c2\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_f64(doc, &P9, 5, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    fv = load slot+0 as f64\n\
+    c2 = call @near(fv, 1500.0)\n\
+    v = c2\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P10, 3, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_bool(doc, &P11, 5, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P12, 0, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P13, 7, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P14, 5, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P15, 8, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P0, 5, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P1, 9, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P8, 11, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P11, 5, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P16, 6, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P17, 6, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 6)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc, &P18, 7, &slot)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P15, 8, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P19, 3, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P20, 3, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c2 = call @chkb(&op, 1, 9)\n\
+    !op\n\
+    v = c2\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P21, 11, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 15)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P22, 11, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 8080)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P23, 19, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_bool(doc, &P24, 19, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_array_len(doc, &P25, 11, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_array_get_string(doc, &P25, 11, 1, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_array_get_i64(doc, &P26, 12, 1, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 8002)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_array_len(doc, &P17, 6, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P27, 13, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 6)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_f64(doc, &P28, 15, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    fv = load slot+0 as f64\n\
+    c2 = call @near(fv, 1.5)\n\
+    v = c2\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P29, 15, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_array_len(doc, &P30, 11, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_array_get_string(doc, &P30, 11, 0, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P31, 7, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 12)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P32, 6, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 17)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P33, 5, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P34, 15, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P35, 12, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_table_len(doc, &P36, 7, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P37, 4, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P38, 12, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P39, 6, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 6)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P40, 11, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 12)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_table_len(doc, &P12, 0, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 30)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_table_key_at(doc, &P16, 6, 0, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_table_key_at(doc, &P16, 6, 9, &slot, &slot2)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_array_get_string(doc, &P25, 11, 9, &slot, &slot2)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_string(doc, &P1, 9, &slot, &slot2)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc, &P0, 5, &slot)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(999999, &P0, 5, &slot)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_free(doc)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_free(doc)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    doc2 = call @sa_yaml_count_documents(&STREAM, 22, &slot)\n\
+    v = eq doc2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !doc2\n\
+    doc2 = call @sa_yaml_parse_at(&STREAM, 22, 1)\n\
+    v = ne doc2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_get_i64(doc2, &P41, 1, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_free(doc2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !doc2\n\
+    doc2 = call @sa_yaml_parse_at(&STREAM, 22, 2)\n\
+    v = eq doc2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_last_error(&slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c2 = call @chk(v, 0)\n\
+    !v\n\
+    v = ne c2, 0\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !doc2\n\
+    doc2 = call @sa_yaml_count_documents(&EMPTY, 0, &slot)\n\
+    v = eq doc2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !doc2\n\
+    doc2 = call @sa_yaml_parse(&EMPTY, 0)\n\
+    v = ne doc2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_kind(doc2, &P12, 0, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_free(doc2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !doc2\n\
+    doc2 = call @sa_yaml_parse(&DUP, 10)\n\
+    v = eq doc2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_last_error(&slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !doc2\n\
+    doc2 = call @sa_yaml_parse(&TAG, 11)\n\
+    v = eq doc2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_last_error(&slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !doc2\n\
+    doc2 = call @sa_yaml_parse(&TAB, 9)\n\
+    v = eq doc2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_last_error(&slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !doc2\n\
+    doc2 = call @sa_yaml_parse(&ALIAS, 9)\n\
+    v = eq doc2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_yaml_last_error(&slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !doc\n\
+    !slot\n\
+    !slot2\n\
+    ok = eq cnt, 135\n\
+    !cnt\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n\
+"
+
 let pty_src =
   prog
     "@extern sa_pty_spawn(&file: ptr, file_len: u64, &argv: ptr, argv_len: u64, cols: u16, rows: u16, &out_handle: ptr) -> i32\n\
@@ -2283,7 +3119,8 @@ let test_interp () =
   in
   check "gas limit is GasExceeded trap" gas_traps;
   expect_run "sa_toml read layer" toml_src 0 "ok\n";
-  expect_run "sa_toml write layer" toml2_src 0 "ok\n"
+  expect_run "sa_toml write layer" toml2_src 0 "ok\n";
+  expect_run "sa_yaml read layer" yaml_src 0 "ok\n"
 
 (* ------------------------------------------------------------------ *)
 (* 5. Layout + deferred SAB                                           *)
@@ -7535,6 +8372,7 @@ let test_asm_e2e () =
          0, "ok\n");
         ("toml", toml_src, 0, "ok\n");
         ("toml2", toml2_src, 0, "ok\n");
+        ("yaml", yaml_src, 0, "ok\n");
         ("pty", pty_src, 0, "ok\n");
         ("procpath", procpath_src, 0, "ok\n");
         ]
