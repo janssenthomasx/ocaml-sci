@@ -929,7 +929,7 @@ let parse_call_rhs ctx rhs ~file ~lineno =
           in
           nm
         in
-        if not (Util.is_ident fname) then
+        if not (Util.is_ident fname) && not (Util.starts_with fname "\"") then
           trap_at Trap.Forbidden_syntax ~file ~lineno
             ~msg:(Printf.sprintf "invalid callee '%s'" callee_text) ();
         (Reg fname, args, carried_sig)
