@@ -19955,6 +19955,116 @@ and call_builtin it name args =
         mem_store it (need 4) U64 (VInt (Int64.of_int h));
         VInt 0L
       end
+  | "sa_http_client_req_new_joined" ->
+      let client = Int64.to_int (to_int64 (need 0)) in
+      let method_ = Int64.to_int (to_int64 (need 1)) in
+      if
+        (not (Hashtbl.mem it.http_clients client))
+        || method_ < 1 || method_ > 9
+        || to_int64 (need 2) = 0L || to_int64 (need 4) = 0L
+        || to_int64 (need 7) = 0L
+      then VInt 2L
+      else begin
+        let target =
+          bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))
+        in
+        let path =
+          bytes_of_ptr it (need 4) (Int64.to_int (to_int64 (need 5)))
+        in
+        let preserve = to_int64 (need 6) <> 0L in
+        let tlen = String.length target in
+        let authority_start =
+          let rec scan i =
+            if i + 2 >= tlen then 0
+            else if
+              target.[i] = ':' && target.[i + 1] = '/'
+              && target.[i + 2] = '/'
+            then i + 3
+            else scan (i + 1)
+          in
+          scan 0
+        in
+        let origin_len =
+          let rec scan i =
+            if i >= tlen then tlen
+            else if
+              target.[i] = '/' || target.[i] = '?' || target.[i] = '#'
+            then i
+            else scan (i + 1)
+          in
+          scan authority_start
+        in
+        let origin = String.sub target 0 origin_len in
+        let url =
+          if not preserve then
+            if String.length path > 0 && path.[0] = '/' then origin ^ path
+            else origin ^ "/" ^ path
+          else begin
+            let base =
+              if origin_len >= tlen || target.[origin_len] <> '/' then ""
+              else begin
+                let rec scan i =
+                  if i >= tlen || target.[i] = '?' || target.[i] = '#'
+                  then i
+                  else scan (i + 1)
+                in
+                let rec trim e =
+                  if e > origin_len && target.[e - 1] = '/' then
+                    trim (e - 1)
+                  else e
+                in
+                let e = trim (scan origin_len) in
+                if e <= origin_len then ""
+                else String.sub target origin_len (e - origin_len)
+              end
+            in
+            let rel =
+              let rec strip i =
+                if i < String.length path && path.[i] = '/' then
+                  strip (i + 1)
+                else i
+              in
+              let i = strip 0 in
+              String.sub path i (String.length path - i)
+            in
+            let rel =
+              if
+                String.length base >= 3
+                && String.sub base (String.length base - 3) 3 = "/v1"
+                && String.length rel >= 3
+                && String.sub rel 0 3 = "v1/"
+              then String.sub rel 3 (String.length rel - 3)
+              else rel
+            in
+            if rel = "" then origin ^ base
+            else origin ^ base ^ "/" ^ rel
+          end
+        in
+        let h = !(it.next_handle) in
+        incr it.next_handle;
+        Hashtbl.replace it.http_reqs h
+          { hr_method = method_; hr_url = url; hr_headers = ref [];
+            hr_body = ref "" };
+        mem_store it (need 7) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_http_client_req_add_openai_auth" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_reqs h with
+       | None -> VInt 2L
+       | Some req ->
+           if to_int64 (need 1) = 0L then VInt 2L
+           else begin
+             let key =
+               bytes_of_ptr it (need 1) (Int64.to_int (to_int64 (need 2)))
+             in
+             if key <> "" then
+               req.hr_headers :=
+                 ("x-api-key", key)
+                 :: ("authorization", "Bearer " ^ key)
+                 :: !(req.hr_headers);
+             VInt 0L
+           end)
   | "sa_http_client_req_add_header" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_reqs h with
