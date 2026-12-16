@@ -183,6 +183,26 @@ type cookie_jar = {
   mutable jar_next_seq : int;
 }
 
+(* sa_toml (TOML v1.0 document model mirroring sci sa_toml.zig).
+   Kinds: 1 string, 2 integer, 3 float, 4 bool, 5 datetime (raw text),
+   6 array, 7 table. Tables keep insertion order; created_as tracks
+   0 implicit / 1 dotted / 2 header / 3 inline_table so duplicate keys
+   and table redefinitions are hard parse errors, never last-wins. *)
+type tval = {
+  mutable tk : int;
+  mutable tb : bool;
+  mutable ti : int64;
+  mutable tf : float;
+  mutable ts : string;
+  mutable ta : tval list ref;
+  mutable ttab : (string * tval) list ref;
+  mutable t_aot : bool;
+  mutable t_created : int;
+  mutable t_header : bool;
+}
+
+type toml_doc = { td_root : tval; td_ser : string ref }
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -245,6 +265,8 @@ type interp = {
   cookies : (int, cookie) Hashtbl.t;
   cookie_jars : (int, cookie_jar) Hashtbl.t;
   cookie_err : string ref;
+  toml_docs : (int, toml_doc) Hashtbl.t;
+  toml_err : string ref;
   next_handle : int ref;
   next_block : int ref;
   next_fmt : int ref;
@@ -323,6 +345,8 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       cookies = Hashtbl.create 8;
       cookie_jars = Hashtbl.create 4;
       cookie_err = ref "";
+      toml_docs = Hashtbl.create 8;
+      toml_err = ref "";
       next_handle = ref 100000;
       next_block = ref 1;
       next_fmt = ref 1;
@@ -1349,6 +1373,672 @@ let json_writer_finish_internal it w =
     w.jw_result <- h;
     Some h
   end
+
+let new_tval kind =
+  { tk = kind; tb = false; ti = 0L; tf = 0.0; ts = "";
+    ta = ref []; ttab = ref []; t_aot = false; t_created = 0;
+    t_header = false }
+
+let toml_new_table created =
+  let v = new_tval 7 in
+  v.t_created <- created;
+  v
+
+exception Toml_fail of string
+
+let toml_parse_document (src : string) : (tval, string) result =
+  let n = String.length src in
+  let pos = ref 0 in
+  let line_col () =
+    let line = ref 1 and col = ref 1 in
+    for i = 0 to min !pos n - 1 do
+      if src.[i] = '\n' then begin incr line; col := 1 end
+      else incr col
+    done;
+    (!line, !col)
+  in
+  let fail dup msg =
+    let (line, col) = line_col () in
+    raise
+      (Toml_fail
+         (Printf.sprintf "toml: %s (%s) at line %d, col %d"
+            (if dup then "duplicate key" else "syntax error")
+            msg line col))
+  in
+  let peek () = if !pos < n then Some src.[!pos] else None in
+  let skip_inline_ws () =
+    while !pos < n && (src.[!pos] = ' ' || src.[!pos] = '\t') do
+      incr pos
+    done
+  in
+  let skip_comment () =
+    if peek () = Some '#' then
+      while !pos < n && src.[!pos] <> '\n' do incr pos done
+  in
+  let skip_trivia () =
+    let go = ref true in
+    while !go && !pos < n do
+      let c = src.[!pos] in
+      if c = ' ' || c = '\t' || c = '\n' || c = '\r' then incr pos
+      else if c = '#' then skip_comment ()
+      else go := false
+    done
+  in
+  let expect_eol () =
+    skip_inline_ws ();
+    skip_comment ();
+    if !pos < n then begin
+      if src.[!pos] = '\r' then incr pos;
+      if !pos < n && src.[!pos] = '\n' then incr pos
+      else fail false "expected end of line"
+    end
+  in
+  let add_utf8 buf cp =
+    if cp < 0x80 then Buffer.add_char buf (Char.chr cp)
+    else if cp < 0x800 then begin
+      Buffer.add_char buf (Char.chr (0xC0 lor (cp lsr 6)));
+      Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F)))
+    end else if cp < 0x10000 then begin
+      Buffer.add_char buf (Char.chr (0xE0 lor (cp lsr 12)));
+      Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 6) land 0x3F)));
+      Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F)))
+    end else begin
+      Buffer.add_char buf (Char.chr (0xF0 lor (cp lsr 18)));
+      Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 12) land 0x3F)));
+      Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 6) land 0x3F)));
+      Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F)))
+    end
+  in
+  let parse_escape buf =
+    match peek () with
+    | None -> fail false "dangling escape"
+    | Some c ->
+        incr pos;
+        (match c with
+         | 'b' -> Buffer.add_char buf '\008'
+         | 't' -> Buffer.add_char buf '\t'
+         | 'n' -> Buffer.add_char buf '\n'
+         | 'f' -> Buffer.add_char buf '\012'
+         | 'r' -> Buffer.add_char buf '\r'
+         | '"' -> Buffer.add_char buf '"'
+         | '\\' -> Buffer.add_char buf '\\'
+         | 'e' -> Buffer.add_char buf '\027'
+         | 'u' | 'U' ->
+             let digits = if c = 'u' then 4 else 8 in
+             if !pos + digits > n then fail false "short unicode escape";
+             let hex = String.sub src !pos digits in
+             let cp =
+               try int_of_string ("0x" ^ hex)
+               with _ -> fail false "bad unicode escape"
+             in
+             pos := !pos + digits;
+             if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) then
+               fail false "invalid unicode scalar";
+             add_utf8 buf cp
+         | _ -> fail false "unknown escape")
+  in
+  let starts_with s =
+    let m = String.length s in
+    !pos + m <= n && String.sub src !pos m = s
+  in
+  (* pos is just past the opening quote(s) *)
+  let parse_basic_string multiline =
+    let buf = Buffer.create 32 in
+    if multiline then begin
+      if peek () = Some '\r' then incr pos;
+      if peek () = Some '\n' then incr pos
+    end;
+    let done_ = ref false in
+    while not !done_ do
+      match peek () with
+      | None -> fail false "unterminated string"
+      | Some c ->
+          if multiline && starts_with "\"\"\"" then begin
+            pos := !pos + 3;
+            let extra = ref 0 in
+            while !extra < 2 && peek () = Some '"' do
+              Buffer.add_char buf '"';
+              incr pos;
+              incr extra
+            done;
+            done_ := true
+          end else if not multiline && c = '"' then begin
+            incr pos;
+            done_ := true
+          end else if not multiline && c = '\n' then
+            fail false "newline in string"
+          else if c = '\\' then begin
+            incr pos;
+            let trimmed = ref false in
+            if multiline then begin
+              let p = ref !pos in
+              let saw_ws = ref false in
+              while
+                !p < n
+                && (src.[!p] = ' ' || src.[!p] = '\t' || src.[!p] = '\n'
+                    || src.[!p] = '\r')
+              do
+                saw_ws := true;
+                incr p
+              done;
+              if !saw_ws then begin pos := !p; trimmed := true end
+            end;
+            if not !trimmed then parse_escape buf
+          end else begin
+            Buffer.add_char buf c;
+            incr pos
+          end
+    done;
+    Buffer.contents buf
+  in
+  let parse_literal_string multiline =
+    let buf = Buffer.create 32 in
+    if multiline then begin
+      if peek () = Some '\r' then incr pos;
+      if peek () = Some '\n' then incr pos
+    end;
+    let done_ = ref false in
+    while not !done_ do
+      match peek () with
+      | None -> fail false "unterminated literal string"
+      | Some c ->
+          if multiline && starts_with "'''" then begin
+            pos := !pos + 3;
+            let extra = ref 0 in
+            while !extra < 2 && peek () = Some '\'' do
+              Buffer.add_char buf '\'';
+              incr pos;
+              incr extra
+            done;
+            done_ := true
+          end else if not multiline && c = '\'' then begin
+            incr pos;
+            done_ := true
+          end else if not multiline && c = '\n' then
+            fail false "newline in literal string"
+          else begin
+            Buffer.add_char buf c;
+            incr pos
+          end
+    done;
+    Buffer.contents buf
+  in
+  let parse_key_segment () =
+    skip_inline_ws ();
+    match peek () with
+    | None -> fail false "expected key"
+    | Some '"' ->
+        incr pos;
+        parse_basic_string false
+    | Some '\'' ->
+        incr pos;
+        parse_literal_string false
+    | Some _ ->
+        let start = !pos in
+        while
+          !pos < n
+          && (let c = src.[!pos] in
+              (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+              || (c >= '0' && c <= '9') || c = '_' || c = '-')
+        do
+          incr pos
+        done;
+        if !pos = start then fail false "expected key";
+        String.sub src start (!pos - start)
+  in
+  let parse_dotted_key () =
+    let segs = ref [] in
+    let go = ref true in
+    while !go do
+      segs := parse_key_segment () :: !segs;
+      skip_inline_ws ();
+      if peek () = Some '.' then incr pos else go := false
+    done;
+    List.rev !segs
+  in
+  let find_entry table key = List.assoc_opt key !(table.ttab) in
+  let descend v =
+    if v.tk = 7 then begin
+      if v.t_created = 3 then
+        fail false "cannot extend an inline table";
+      v
+    end else if v.tk = 6 && v.t_aot then begin
+      match List.rev !(v.ta) with
+      | last :: _ when last.tk = 7 -> last
+      | _ -> fail false "empty array of tables"
+    end else fail false "key conflicts with an existing value"
+  in
+  let navigate root segs flavor =
+    List.fold_left
+      (fun current seg ->
+         match find_entry current seg with
+         | Some entry -> descend entry
+         | None ->
+             let t = toml_new_table flavor in
+             current.ttab := !(current.ttab) @ [ (seg, t) ];
+             t)
+      root segs
+  in
+  let insert_value table key value =
+    if find_entry table key <> None then fail true key;
+    table.ttab := !(table.ttab) @ [ (key, value) ]
+  in
+  let parse_bare_token () =
+    let start = !pos in
+    while
+      !pos < n
+      && (let c = src.[!pos] in
+          c <> ' ' && c <> '\t' && c <> '\n' && c <> '\r' && c <> ','
+          && c <> ']' && c <> '}' && c <> '#')
+    do
+      incr pos
+    done;
+    String.sub src start (!pos - start)
+  in
+  let is_digit c = c >= '0' && c <= '9' in
+  let looks_like_datetime token =
+    let m = String.length token in
+    (m >= 5 && is_digit token.[0] && is_digit token.[1]
+     && is_digit token.[2] && is_digit token.[3] && token.[4] = '-')
+    || (m >= 5 && is_digit token.[0] && is_digit token.[1]
+        && token.[2] = ':')
+  in
+  let parse_int_token cleaned =
+    let m = String.length cleaned in
+    if m = 0 then None
+    else begin
+      let i = ref 0 in
+      let neg = ref false in
+      if cleaned.[0] = '+' || cleaned.[0] = '-' then begin
+        neg := cleaned.[0] = '-';
+        i := 1
+      end;
+      let base = ref 10 in
+      if !i + 1 < m && cleaned.[!i] = '0' then begin
+        match cleaned.[!i + 1] with
+        | 'x' | 'X' -> base := 16; i := !i + 2
+        | 'o' | 'O' -> base := 8; i := !i + 2
+        | 'b' | 'B' -> base := 2; i := !i + 2
+        | _ -> ()
+      end;
+      if !i >= m then None
+      else begin
+        let limit =
+          if !neg then 0x8000000000000000L else 0x7FFFFFFFFFFFFFFFL
+        in
+        let acc = ref 0L in
+        let ok = ref true in
+        while !ok && !i < m do
+          let c = cleaned.[!i] in
+          let d =
+            if is_digit c then Char.code c - 48
+            else if c >= 'a' && c <= 'f' then Char.code c - 87
+            else if c >= 'A' && c <= 'F' then Char.code c - 55
+            else -1
+          in
+          if d < 0 || d >= !base then ok := false
+          else begin
+            let b = Int64.of_int !base in
+            (* acc * base + d <= limit, unsigned compare via limit *)
+            if
+              Int64.compare !acc
+                (Int64.div (Int64.sub limit (Int64.of_int d)) b)
+              > 0
+            then ok := false
+            else begin
+              acc := Int64.add (Int64.mul !acc b) (Int64.of_int d);
+              incr i
+            end
+          end
+        done;
+        if not !ok then None
+        else Some (if !neg then Int64.neg !acc else !acc)
+      end
+    end
+  in
+  let parse_float_token cleaned =
+    let m = String.length cleaned in
+    let i = ref 0 in
+    if m > 0 && (cleaned.[0] = '+' || cleaned.[0] = '-') then i := 1;
+    let rest = if !i < m then String.sub cleaned !i (m - !i) else "" in
+    if rest = "inf" || rest = "nan" then
+      (try Some (float_of_string cleaned) with _ -> None)
+    else begin
+      let digits = ref 0 in
+      while !i < m && is_digit cleaned.[!i] do incr i; incr digits done;
+      if !digits = 0 then None
+      else begin
+        if !i < m && cleaned.[!i] = '.' then begin
+          incr i;
+          while !i < m && is_digit cleaned.[!i] do incr i done
+        end;
+        if !i < m && (cleaned.[!i] = 'e' || cleaned.[!i] = 'E') then begin
+          incr i;
+          if !i < m && (cleaned.[!i] = '+' || cleaned.[!i] = '-') then
+            incr i;
+          let edigits = ref 0 in
+          while !i < m && is_digit cleaned.[!i] do
+            incr i; incr edigits
+          done;
+          if !edigits = 0 then i := -1
+        end;
+        if !i <> m then None
+        else (try Some (float_of_string cleaned) with _ -> None)
+      end
+    end
+  in
+  let parse_scalar_token token =
+    if token = "true" || token = "false" then begin
+      let v = new_tval 4 in
+      v.tb <- token = "true";
+      v
+    end else begin
+      let cleaned =
+        let buf = Buffer.create (String.length token) in
+        String.iter (fun c -> if c <> '_' then Buffer.add_char buf c) token;
+        Buffer.contents buf
+      in
+      match parse_int_token cleaned with
+      | Some iv ->
+          let v = new_tval 2 in
+          v.ti <- iv;
+          v
+      | None ->
+          let first_ok =
+            String.length cleaned > 0
+            && (is_digit cleaned.[0] || cleaned.[0] = '+'
+                || cleaned.[0] = '-' || cleaned = "inf"
+                || cleaned = "nan")
+          in
+          (match
+             if first_ok && not (looks_like_datetime token) then
+               parse_float_token cleaned
+             else None
+           with
+           | Some fv ->
+               let v = new_tval 3 in
+               v.tf <- fv;
+               v
+           | None ->
+               if looks_like_datetime token then begin
+                 let v = new_tval 5 in
+                 v.ts <- token;
+                 v
+               end else fail false "unrecognized value")
+    end
+  in
+  let rec parse_value () =
+    skip_inline_ws ();
+    match peek () with
+    | None -> fail false "expected value"
+    | Some '"' ->
+        let s =
+          if starts_with "\"\"\"" then begin
+            pos := !pos + 3;
+            parse_basic_string true
+          end else begin
+            incr pos;
+            parse_basic_string false
+          end
+        in
+        let v = new_tval 1 in
+        v.ts <- s;
+        v
+    | Some '\'' ->
+        let s =
+          if starts_with "'''" then begin
+            pos := !pos + 3;
+            parse_literal_string true
+          end else begin
+            incr pos;
+            parse_literal_string false
+          end
+        in
+        let v = new_tval 1 in
+        v.ts <- s;
+        v
+    | Some '[' ->
+        incr pos;
+        let items = ref [] in
+        let go = ref true in
+        while !go do
+          skip_trivia ();
+          if peek () = Some ']' then begin incr pos; go := false end
+          else begin
+            items := parse_value () :: !items;
+            skip_trivia ();
+            if peek () = Some ',' then incr pos
+            else if peek () = Some ']' then begin
+              incr pos; go := false
+            end else fail false "expected ',' or ']' in array"
+          end
+        done;
+        let v = new_tval 6 in
+        v.ta := List.rev !items;
+        v
+    | Some '{' ->
+        incr pos;
+        let table = toml_new_table 3 in
+        let go = ref true in
+        while !go do
+          skip_inline_ws ();
+          if peek () = Some '}' then begin incr pos; go := false end
+          else begin
+            parse_keyval_into table;
+            skip_inline_ws ();
+            if peek () = Some ',' then incr pos
+            else if peek () = Some '}' then begin
+              incr pos; go := false
+            end else fail false "expected ',' or '}' in inline table"
+          end
+        done;
+        table
+    | Some _ ->
+        let token = parse_bare_token () in
+        if token = "" then fail false "expected value";
+        (* Offset datetime with a space instead of 'T'. *)
+        let joined = ref None in
+        if
+          looks_like_datetime token && String.length token >= 10
+          && peek () = Some ' '
+        then begin
+          incr pos;
+          let tail_start = !pos in
+          while
+            !pos < n
+            && (let c = src.[!pos] in
+                c <> ' ' && c <> '\t' && c <> '\n' && c <> ','
+                && c <> ']' && c <> '}' && c <> '#')
+          do
+            incr pos
+          done;
+          let tail = String.sub src tail_start (!pos - tail_start) in
+          if
+            String.length tail >= 5 && is_digit tail.[0]
+            && is_digit tail.[1] && tail.[2] = ':'
+          then joined := Some (token ^ "T" ^ tail)
+          else pos := tail_start - 1
+        end;
+        (match !joined with
+         | Some text ->
+             let v = new_tval 5 in
+             v.ts <- text;
+             v
+         | None -> parse_scalar_token token)
+  and parse_keyval_into table =
+    let segs = parse_dotted_key () in
+    skip_inline_ws ();
+    if peek () <> Some '=' then fail false "expected '='";
+    incr pos;
+    let value = parse_value () in
+    let parent =
+      navigate table (List.rev (List.tl (List.rev segs))) 1
+    in
+    insert_value parent (List.hd (List.rev segs)) value
+  in
+  let parse_header root =
+    incr pos;
+    let is_array = ref false in
+    if peek () = Some '[' then begin is_array := true; incr pos end;
+    let segs = parse_dotted_key () in
+    skip_inline_ws ();
+    if peek () <> Some ']' then fail false "expected ']'";
+    incr pos;
+    if !is_array then begin
+      if peek () <> Some ']' then fail false "expected ']]'";
+      incr pos
+    end;
+    expect_eol ();
+    let parent =
+      navigate root (List.rev (List.tl (List.rev segs))) 0
+    in
+    let last = List.hd (List.rev segs) in
+    if !is_array then begin
+      match find_entry parent last with
+      | Some entry ->
+          if entry.tk <> 6 || not entry.t_aot then
+            fail false "array table conflicts with existing value";
+          let t = toml_new_table 2 in
+          t.t_header <- true;
+          entry.ta := !(entry.ta) @ [ t ];
+          t
+      | None ->
+          let t = toml_new_table 2 in
+          t.t_header <- true;
+          let arr = new_tval 6 in
+          arr.t_aot <- true;
+          arr.ta := [ t ];
+          insert_value parent last arr;
+          t
+    end else begin
+      match find_entry parent last with
+      | Some entry ->
+          if entry.tk <> 7 then
+            fail false "table header conflicts with existing value";
+          if entry.t_created <> 0 || entry.t_header then
+            fail true last;
+          entry.t_created <- 2;
+          entry.t_header <- true;
+          entry
+      | None ->
+          let t = toml_new_table 2 in
+          t.t_header <- true;
+          insert_value parent last t;
+          t
+    end
+  in
+  try
+    let root = toml_new_table 2 in
+    root.t_header <- true;
+    let current = ref root in
+    let go = ref true in
+    while !go do
+      skip_trivia ();
+      if !pos >= n then go := false
+      else if peek () = Some '[' then current := parse_header root
+      else begin
+        parse_keyval_into !current;
+        expect_eol ()
+      end
+    done;
+    Ok root
+  with Toml_fail msg -> Error msg
+
+let toml_split_path path =
+  let n = String.length path in
+  let segs = ref [] in
+  let i = ref 0 in
+  while !i < n do
+    if path.[!i] = '.' then incr i
+    else if path.[!i] = '"' || path.[!i] = '\'' then begin
+      let quote = path.[!i] in
+      let start = !i + 1 in
+      let j = ref start in
+      while !j < n && path.[!j] <> quote do incr j done;
+      segs := String.sub path start (!j - start) :: !segs;
+      i := if !j < n then !j + 1 else !j
+    end else begin
+      let start = !i in
+      while !i < n && path.[!i] <> '.' do incr i done;
+      segs := String.sub path start (!i - start) :: !segs
+    end
+  done;
+  List.rev !segs
+
+let toml_parse_index seg =
+  let n = String.length seg in
+  let i = ref 0 in
+  if n > 0 && seg.[0] = '+' then i := 1;
+  if !i >= n then None
+  else begin
+    let acc = ref 0L in
+    let ok = ref true in
+    while !ok && !i < n do
+      let c = seg.[!i] in
+      if c < '0' || c > '9' then ok := false
+      else begin
+        let d = Int64.of_int (Char.code c - 48) in
+        if Int64.compare !acc (Int64.div (Int64.sub Int64.max_int d) 10L) > 0
+        then ok := false
+        else begin
+          acc := Int64.add (Int64.mul !acc 10L) d;
+          incr i
+        end
+      end
+    done;
+    if !ok then Some !acc else None
+  end
+
+let toml_resolve root path =
+  match toml_split_path path with
+  | [] -> None
+  | segs ->
+      let current_table = ref (Some root) in
+      let current = ref None in
+      let failed = ref false in
+      List.iter
+        (fun seg ->
+           if not !failed then begin
+             (match !current_table with
+              | Some t ->
+                  (match List.assoc_opt seg !(t.ttab) with
+                   | Some v -> current := Some v
+                   | None -> failed := true)
+              | None ->
+                  (match !current with
+                   | Some v when v.tk = 6 ->
+                       (match toml_parse_index seg with
+                        | Some idx
+                          when idx >= 0L
+                               && idx
+                                  < Int64.of_int (List.length !(v.ta)) ->
+                            current :=
+                              Some (List.nth !(v.ta) (Int64.to_int idx))
+                        | _ -> failed := true)
+                   | _ -> failed := true));
+             if not !failed then
+               current_table :=
+                 (match !current with
+                  | Some v when v.tk = 7 -> Some v
+                  | _ -> None)
+           end)
+        segs;
+      if !failed then None else !current
+
+let toml_register it root =
+  let h = !(it.next_handle) in
+  incr it.next_handle;
+  Hashtbl.replace it.toml_docs h { td_root = root; td_ser = ref "" };
+  h
+
+let toml_doc_of it h = Hashtbl.find_opt it.toml_docs h
+
+(* Shared read-side prologue: validate out slots, prefill them, look
+   the document up. Returns the doc or the error status. *)
+let toml_out_str it out_ptr out_len s =
+  mem_store it out_ptr Ptr (intern_text it s);
+  mem_store it out_len U64 (VInt (Int64.of_int (String.length s)))
+
 
 let crc32_of_string data =
   let crc = ref 0xFFFFFFFFL in
@@ -12500,6 +13190,284 @@ and call_builtin it name args =
       Hashtbl.replace it.blocks scratch_id (Bytes.make 8 '\000');
       ck_jar_store_at it (need 0) (need 1) (need 2) (need 3) (need 4)
         (Int64.of_float (Unix.time ())) (VPtr (scratch_id, 0L))
+  | "sa_toml_parse" ->
+      it.toml_err := "";
+      let len = Int64.to_int (to_int64 (need 1)) in
+      if len > 0 && to_int64 (need 0) = 0L then begin
+        it.toml_err := "toml: invalid argument (null bytes)";
+        VInt 0L
+      end else if len < 0 then begin
+        it.toml_err := "toml: invalid argument (null bytes)";
+        VInt 0L
+      end else
+        (try
+           let data = bytes_of_ptr it (need 0) len in
+           (match toml_parse_document data with
+            | Error msg ->
+                it.toml_err := msg;
+                VInt 0L
+            | Ok root -> VInt (Int64.of_int (toml_register it root)))
+         with _ -> VInt 0L)
+  | "sa_toml_new" ->
+      let root = toml_new_table 2 in
+      root.t_header <- true;
+      VInt (Int64.of_int (toml_register it root))
+  | "sa_toml_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.toml_docs h then begin
+        Hashtbl.remove it.toml_docs h;
+        VInt 0L
+      end else VInt 2L
+  | "sa_toml_last_error" ->
+      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt 1L
+      else if !(it.toml_err) = "" then begin
+        mem_store it (need 0) Ptr null_ptr;
+        mem_store it (need 1) U64 (VInt 0L);
+        VInt 3L
+      end else begin
+        toml_out_str it (need 0) (need 1) !(it.toml_err);
+        VInt 0L
+      end
+  | "sa_toml_kind" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U32 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match toml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let plen = Int64.to_int (to_int64 (need 2)) in
+             if plen > 0 && to_int64 (need 1) = 0L then VInt 1L
+             else
+               (try
+                  let path = bytes_of_ptr it (need 1) plen in
+                  if path = "" then begin
+                    mem_store it (need 3) U32 (VInt 7L);
+                    VInt 0L
+                  end else
+                    (match toml_resolve doc.td_root path with
+                     | None -> VInt 3L
+                     | Some v ->
+                         mem_store it (need 3) U32
+                           (VInt (Int64.of_int v.tk));
+                         VInt 0L)
+                with _ -> VInt 1L))
+      end
+  | "sa_toml_get_string" | "sa_toml_get_datetime" ->
+      let want = if name = "sa_toml_get_string" then 1 else 5 in
+      if to_int64 (need 3) = 0L || to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) Ptr null_ptr;
+        mem_store it (need 4) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match toml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let plen = Int64.to_int (to_int64 (need 2)) in
+             if plen > 0 && to_int64 (need 1) = 0L then VInt 1L
+             else
+               (try
+                  let path = bytes_of_ptr it (need 1) plen in
+                  (match toml_resolve doc.td_root path with
+                   | None -> VInt 3L
+                   | Some v ->
+                       if v.tk <> want then VInt 1L
+                       else begin
+                         toml_out_str it (need 3) (need 4) v.ts;
+                         VInt 0L
+                       end)
+                with _ -> VInt 1L))
+      end
+  | "sa_toml_get_i64" | "sa_toml_get_f64" | "sa_toml_get_bool"
+  | "sa_toml_array_len" | "sa_toml_table_len" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        (match name with
+         | "sa_toml_get_f64" ->
+             mem_store it (need 3) F64 (VFloat 0.0)
+         | "sa_toml_get_bool" -> mem_store it (need 3) U32 (VInt 0L)
+         | _ -> mem_store it (need 3) U64 (VInt 0L));
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match toml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let plen = Int64.to_int (to_int64 (need 2)) in
+             if plen > 0 && to_int64 (need 1) = 0L then VInt 1L
+             else
+               (try
+                  let path = bytes_of_ptr it (need 1) plen in
+                  if name = "sa_toml_table_len" && path = "" then begin
+                    mem_store it (need 3) U64
+                      (VInt
+                         (Int64.of_int
+                            (List.length !(doc.td_root.ttab))));
+                    VInt 0L
+                  end else
+                    (match toml_resolve doc.td_root path with
+                     | None -> VInt 3L
+                     | Some v ->
+                         (match name with
+                          | "sa_toml_get_i64" ->
+                              if v.tk <> 2 then VInt 1L
+                              else begin
+                                mem_store it (need 3) I64 (VInt v.ti);
+                                VInt 0L
+                              end
+                          | "sa_toml_get_f64" ->
+                              if v.tk <> 3 then VInt 1L
+                              else begin
+                                mem_store it (need 3) F64 (VFloat v.tf);
+                                VInt 0L
+                              end
+                          | "sa_toml_get_bool" ->
+                              if v.tk <> 4 then VInt 1L
+                              else begin
+                                mem_store it (need 3) U32
+                                  (VInt (if v.tb then 1L else 0L));
+                                VInt 0L
+                              end
+                          | "sa_toml_array_len" ->
+                              if v.tk <> 6 then VInt 1L
+                              else begin
+                                mem_store it (need 3) U64
+                                  (VInt
+                                     (Int64.of_int
+                                        (List.length !(v.ta))));
+                                VInt 0L
+                              end
+                          | _ ->
+                              if v.tk <> 7 then VInt 1L
+                              else begin
+                                mem_store it (need 3) U64
+                                  (VInt
+                                     (Int64.of_int
+                                        (List.length !(v.ttab))));
+                                VInt 0L
+                              end))
+                with _ -> VInt 1L))
+      end
+  | "sa_toml_array_get_string" ->
+      if to_int64 (need 4) = 0L || to_int64 (need 5) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) Ptr null_ptr;
+        mem_store it (need 5) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match toml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let plen = Int64.to_int (to_int64 (need 2)) in
+             if plen > 0 && to_int64 (need 1) = 0L then VInt 1L
+             else
+               (try
+                  let path = bytes_of_ptr it (need 1) plen in
+                  (match toml_resolve doc.td_root path with
+                   | None -> VInt 3L
+                   | Some v ->
+                       if v.tk <> 6 then VInt 1L
+                       else begin
+                         let idx = to_int64 (need 3) in
+                         if
+                           idx < 0L
+                           || idx
+                              >= Int64.of_int (List.length !(v.ta))
+                         then VInt 3L
+                         else begin
+                           let item =
+                             List.nth !(v.ta) (Int64.to_int idx)
+                           in
+                           if item.tk <> 1 then VInt 1L
+                           else begin
+                             toml_out_str it (need 4) (need 5) item.ts;
+                             VInt 0L
+                           end
+                         end
+                       end)
+                with _ -> VInt 1L))
+      end
+  | "sa_toml_array_get_i64" ->
+      if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) I64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match toml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let plen = Int64.to_int (to_int64 (need 2)) in
+             if plen > 0 && to_int64 (need 1) = 0L then VInt 1L
+             else
+               (try
+                  let path = bytes_of_ptr it (need 1) plen in
+                  (match toml_resolve doc.td_root path with
+                   | None -> VInt 3L
+                   | Some v ->
+                       if v.tk <> 6 then VInt 1L
+                       else begin
+                         let idx = to_int64 (need 3) in
+                         if
+                           idx < 0L
+                           || idx
+                              >= Int64.of_int (List.length !(v.ta))
+                         then VInt 3L
+                         else begin
+                           let item =
+                             List.nth !(v.ta) (Int64.to_int idx)
+                           in
+                           if item.tk <> 2 then VInt 1L
+                           else begin
+                             mem_store it (need 4) I64 (VInt item.ti);
+                             VInt 0L
+                           end
+                         end
+                       end)
+                with _ -> VInt 1L))
+      end
+  | "sa_toml_table_key_at" ->
+      if to_int64 (need 4) = 0L || to_int64 (need 5) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) Ptr null_ptr;
+        mem_store it (need 5) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match toml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             let plen = Int64.to_int (to_int64 (need 2)) in
+             if plen > 0 && to_int64 (need 1) = 0L then VInt 1L
+             else
+               (try
+                  let path = bytes_of_ptr it (need 1) plen in
+                  let table =
+                    if path = "" then Some doc.td_root
+                    else
+                      (match toml_resolve doc.td_root path with
+                       | Some v when v.tk = 7 -> Some v
+                       | Some _ -> None
+                       | None -> None)
+                  in
+                  (match table with
+                   | None ->
+                       if
+                         path <> ""
+                         && (match toml_resolve doc.td_root path with
+                             | Some _ -> true
+                             | None -> false)
+                       then VInt 1L
+                       else VInt 3L
+                   | Some t ->
+                       let idx = to_int64 (need 3) in
+                       if
+                         idx < 0L
+                         || idx
+                            >= Int64.of_int (List.length !(t.ttab))
+                       then VInt 3L
+                       else begin
+                         let (key, _) =
+                           List.nth !(t.ttab) (Int64.to_int idx)
+                         in
+                         toml_out_str it (need 4) (need 5) key;
+                         VInt 0L
+                       end)
+                with _ -> VInt 1L))
+      end
   | "sa_http_client_new" ->
       let h = !(it.next_handle) in
       incr it.next_handle;

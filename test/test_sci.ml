@@ -317,6 +317,740 @@ let test_referee () =
 
 let prog body = prelude ^ body
 
+let toml_src =
+  prog
+    "@extern sa_toml_parse(&bytes: ptr, len: u64) -> u64\n\
+@extern sa_toml_free(doc: u64) -> i32\n\
+@extern sa_toml_last_error(&out_ptr: ptr, &out_len: ptr) -> i32\n\
+@extern sa_toml_kind(doc: u64, &path: ptr, path_len: u64, &out_kind: ptr) -> i32\n\
+@extern sa_toml_get_string(doc: u64, &path: ptr, path_len: u64, &out_ptr: ptr, &out_len: ptr) -> i32\n\
+@extern sa_toml_get_datetime(doc: u64, &path: ptr, path_len: u64, &out_ptr: ptr, &out_len: ptr) -> i32\n\
+@extern sa_toml_get_i64(doc: u64, &path: ptr, path_len: u64, &out_value: ptr) -> i32\n\
+@extern sa_toml_get_f64(doc: u64, &path: ptr, path_len: u64, &out_value: ptr) -> i32\n\
+@extern sa_toml_get_bool(doc: u64, &path: ptr, path_len: u64, &out_value: ptr) -> i32\n\
+@extern sa_toml_array_len(doc: u64, &path: ptr, path_len: u64, &out_len: ptr) -> i32\n\
+@extern sa_toml_table_len(doc: u64, &path: ptr, path_len: u64, &out_len: ptr) -> i32\n\
+@extern sa_toml_array_get_string(doc: u64, &path: ptr, path_len: u64, index: u64, &out_ptr: ptr, &out_len: ptr) -> i32\n\
+@extern sa_toml_array_get_i64(doc: u64, &path: ptr, path_len: u64, index: u64, &out_value: ptr) -> i32\n\
+@extern sa_toml_new() -> u64\n\
+@extern sa_toml_table_key_at(doc: u64, &path: ptr, path_len: u64, index: u64, &out_ptr: ptr, &out_len: ptr) -> i32\n\
+@const DOC = utf8:\"model = \\\"gpt-cxu\\\"\\ntemperature = 0.2\\nmax_turns = 42\\ndebug = true\\nreleased = 2026-10-25T07:32:00Z\\nhex = 0xdead_BEEF\\nunder = 1_000_000\\nneg = -17\\nratio = 1.5e3\\nlit = 'C:\\\\path'\\nesc = \\\"a\\\\tb\\\\u00e9\\\"\\nwhen = 1979-05-27 07:32:00Z\\nclock = 07:32:00\\n[model_providers.cxu]\\nbase_url = \\\"https://example.invalid/v1\\\"\\n[mcp_servers.jex]\\ncommand = \\\"node\\\"\\nargs = [\\\"server.js\\\", \\\"--port\\\", \\\"8080\\\"]\\nports = [8001, 8002]\\nenv = { API_KEY = \\\"redacted\\\", RETRIES = 3 }\\n[[servers]]\\nhost = \\\"a.example\\\"\\nport = 8001\\n[[servers]]\\nhost = \\\"b.example\\\"\\nport = 8002\\n\"\n\
+@const P0 = utf8:\"model\"\n\
+@const P1 = utf8:\"model_providers.cxu.base_url\"\n\
+@const P2 = utf8:\"max_turns\"\n\
+@const P3 = utf8:\"hex\"\n\
+@const P4 = utf8:\"under\"\n\
+@const P5 = utf8:\"neg\"\n\
+@const P6 = utf8:\"mcp_servers.jex.env.RETRIES\"\n\
+@const P7 = utf8:\"servers.1.port\"\n\
+@const P8 = utf8:\"servers.0.host\"\n\
+@const P9 = utf8:\"temperature\"\n\
+@const P10 = utf8:\"ratio\"\n\
+@const P11 = utf8:\"debug\"\n\
+@const P12 = utf8:\"released\"\n\
+@const P13 = utf8:\"servers\"\n\
+@const P14 = utf8:\"mcp_servers.jex.env\"\n\
+@const P15 = utf8:\"missing\"\n\
+@const P16 = utf8:\"missing.key\"\n\
+@const P17 = utf8:\"when\"\n\
+@const P18 = utf8:\"clock\"\n\
+@const P19 = utf8:\"mcp_servers.jex.args\"\n\
+@const P20 = utf8:\"mcp_servers.jex\"\n\
+@const P21 = utf8:\"mcp_servers.jex.ports\"\n\
+@const P22 = utf8:\"lit\"\n\
+@const P23 = utf8:\"esc\"\n\
+@const P24 = utf8:\"\"\n\
+@const DUP = utf8:\"a = 1\\na = 2\\n\"\n\
+@const DUPTAB = utf8:\"[t]\\na = 1\\n[t]\\nb = 2\\n\"\n\
+@const DOTHDR = utf8:\"a.b = 1\\n[a]\\nc = 2\\n\"\n\
+@const BAD = utf8:\"a = \\n\"\n\
+@const INL = utf8:\"a = { b = 1 }\\n[a.c]\\nd = 2\\n\"\n\
+@const SMALL = utf8:\"x = 1\\n\"\n\
+@chk(v: i64, want: i64) -> i64:\n\
+L_E:\n\
+    ok = eq v, want\n\
+    !v\n\
+    !want\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@chkb(&p: ptr, idx: i64, want: i64) -> i64:\n\
+L_E:\n\
+    q = ptr_add p, idx\n\
+    v = load q+0 as u8\n\
+    !q\n\
+    !idx\n\
+    !p\n\
+    c = call @chk(v, want)\n\
+    !v\n\
+    !want\n\
+    return c\n\
+@near(v: f64, want: f64) -> i64:\n\
+L_E:\n\
+    d = fsub v, want\n\
+    a = fcmp_lt d, 0.000001\n\
+    b = fcmp_gt d, -0.000001\n\
+    ok = and a, b\n\
+    !v\n\
+    !want\n\
+    !d\n\
+    !a\n\
+    !b\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@ffi_wrapper main() -> i32:\n\
+L_E:\n\
+    cnt = 0 as i64\n\
+    slot = alloc 16\n\
+    slot2 = alloc 16\n\
+    doc = call @sa_toml_parse(&DOC, 523)\n\
+    v = ne doc, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_string(doc, &P0, 5, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 0, 103)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    c = call @chkb(&op, 6, 117)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    v = call @sa_toml_get_string(doc, &P1, 28, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 26)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 0, 104)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    v = call @sa_toml_get_string(doc, &P8, 14, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 9)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 0, 97)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    v = call @sa_toml_get_string(doc, &P22, 3, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 2, 92)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    v = call @sa_toml_get_string(doc, &P23, 3, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 1, 9)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    c = call @chkb(&op, 3, 195)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    v = call @sa_toml_get_i64(doc, &P2, 9, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 42)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_i64(doc, &P3, 3, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 3735928559)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_i64(doc, &P4, 5, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 1000000)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_i64(doc, &P5, 3, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, -17)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_i64(doc, &P6, 27, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_i64(doc, &P7, 14, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 8002)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_f64(doc, &P9, 11, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    fv = load slot+0 as f64\n\
+    c = call @near(fv, 0.2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !fv\n\
+    v = call @sa_toml_get_f64(doc, &P10, 5, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    fv = load slot+0 as f64\n\
+    c = call @near(fv, 1500.0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !fv\n\
+    v = call @sa_toml_get_bool(doc, &P11, 5, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_kind(doc, &P12, 8, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_kind(doc, &P24, 0, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_kind(doc, &P13, 7, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 6)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_kind(doc, &P14, 19, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_kind(doc, &P0, 5, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_kind(doc, &P2, 9, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_kind(doc, &P9, 11, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_kind(doc, &P11, 5, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_kind(doc, &P15, 7, &slot)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_datetime(doc, &P12, 8, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 20)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 0, 50)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    c = call @chkb(&op, 19, 90)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    v = call @sa_toml_get_datetime(doc, &P17, 4, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 20)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 10, 84)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    v = call @sa_toml_get_datetime(doc, &P18, 5, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 8)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_string(doc, &P12, 8, &slot, &slot2)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_array_len(doc, &P19, 20, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_array_len(doc, &P13, 7, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_table_len(doc, &P24, 0, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 16)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_table_len(doc, &P20, 15, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_table_len(doc, &P14, 19, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_array_len(doc, &P0, 5, &slot)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_table_len(doc, &P13, 7, &slot)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_array_get_string(doc, &P19, 20, 1, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 6)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 0, 45)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    c = call @chkb(&op, 2, 112)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    v = call @sa_toml_array_get_i64(doc, &P21, 21, 1, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 8002)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_array_get_string(doc, &P19, 20, 9, &slot, &slot2)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_array_get_i64(doc, &P19, 20, 0, &slot)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_string(doc, &P16, 11, &slot, &slot2)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_string(doc, &P2, 9, &slot, &slot2)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_i64(doc, &P0, 5, &slot)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_kind(999999, &P0, 5, &slot)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_string(999999, &P0, 5, &slot, &slot2)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_table_key_at(doc, &P24, 0, 0, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 0, 109)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    v = call @sa_toml_table_key_at(doc, &P24, 0, 15, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 0, 115)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    v = call @sa_toml_table_key_at(doc, &P20, 15, 1, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 0, 97)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    v = call @sa_toml_table_key_at(doc, &P24, 0, 16, &slot, &slot2)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_table_key_at(doc, &P0, 5, 0, &slot, &slot2)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    d2 = call @sa_toml_parse(&DUP, 12)\n\
+    v = eq d2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !d2\n\
+    v = call @sa_toml_last_error(&slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as i64\n\
+    c = call @chk(v, 40)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    op = load slot+0 as ptr\n\
+    c = call @chkb(&op, 0, 116)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    c = call @chkb(&op, 6, 100)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    c = call @chkb(&op, 20, 40)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !op\n\
+    d2 = call @sa_toml_parse(&DUPTAB, 20)\n\
+    v = eq d2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !d2\n\
+    d2 = call @sa_toml_parse(&DOTHDR, 18)\n\
+    v = eq d2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !d2\n\
+    d2 = call @sa_toml_parse(&BAD, 5)\n\
+    v = eq d2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !d2\n\
+    d2 = call @sa_toml_parse(&INL, 26)\n\
+    v = eq d2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !d2\n\
+    d2 = call @sa_toml_parse(&SMALL, 6)\n\
+    v = ne d2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_last_error(&slot, &slot2)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_free(d2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !d2\n\
+    d2 = call @sa_toml_new()\n\
+    v = ne d2, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_table_len(d2, &P24, 0, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_kind(d2, &P24, 0, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i32\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_table_key_at(d2, &P24, 0, 0, &slot, &slot2)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_free(d2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_free(d2)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !d2\n\
+    v = call @sa_toml_free(doc)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_free(doc)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_toml_get_string(doc, &P0, 5, &slot, &slot2)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !doc\n\
+    !slot\n\
+    !slot2\n\
+    ok = eq cnt, 124\n\
+    !cnt\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n\
+"
+
 let test_interp () =
   expect_run "hello print"
     (prog "@main() -> i32:\nL_E:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n")
@@ -374,7 +1108,8 @@ let test_interp () =
       false
     with Trap.Trap_exn r -> r.Trap.trap = Trap.Gas_exceeded
   in
-  check "gas limit is GasExceeded trap" gas_traps
+  check "gas limit is GasExceeded trap" gas_traps;
+  expect_run "sa_toml read layer" toml_src 0 "ok\n"
 
 (* ------------------------------------------------------------------ *)
 (* 5. Layout + deferred SAB                                           *)
@@ -5544,6 +6279,7 @@ let test_asm_e2e () =
                       call @sa_print_bytes(&ERR_MSG, 4)\n\
                       return 1\n",
          0, "ok\n");
+        ("toml", toml_src, 0, "ok\n");
         ]
     in
     List.iter
