@@ -1,0 +1,479 @@
+(* ocaml-sci basic-syntax test suite.
+
+   Pure stdlib harness (no alcotest dependency so the suite builds
+   offline with a stock dune).  Each check prints one line; the
+   process exits non-zero if anything failed.
+
+   Coverage intent, in priority order (per project direction):
+   basic SA syntax and semantics first (parser forms, referee traps,
+   interpreter semantics, ASM emit+assemble+run spot checks);
+   sa_std runtime surface is exercised through the demo corpus
+   surveys, not here. *)
+
+let passed = ref 0
+let failed = ref 0
+let skipped = ref 0
+
+let report name ok detail =
+  if ok then begin
+    incr passed;
+    Printf.printf "ok   %s\n%!" name
+  end
+  else begin
+    incr failed;
+    Printf.printf "FAIL %s  (%s)\n%!" name detail
+  end
+
+let check name cond = report name cond "condition false"
+
+let check_eq name expected actual =
+  report name (expected = actual)
+    (Printf.sprintf "expected [%s] got [%s]" expected actual)
+
+let check_int name expected actual =
+  report name (expected = actual)
+    (Printf.sprintf "expected %d got %d" expected actual)
+
+(** Parse + verify a source string; [Ok gas] or [Trap trap]. *)
+let verify_str src =
+  try
+    let m = Compile.load_source ~filename:"<test>" src in
+    let gas = Compile.verify m in
+    Ok gas
+  with Trap.Trap_exn r -> Error r.Trap.trap
+
+let expect_ok name src =
+  match verify_str src with
+  | Ok _ -> report name true ""
+  | Error t ->
+      report name false ("unexpected trap " ^ Trap.name t)
+
+let expect_trap name src trap =
+  match verify_str src with
+  | Error t when t = trap -> report name true ""
+  | Error t ->
+      report name false
+        (Printf.sprintf "expected %s got %s" (Trap.name trap) (Trap.name t))
+  | Ok _ ->
+      report name false ("expected trap " ^ Trap.name trap ^ " but verified")
+
+let run_str src =
+  let m = Compile.load_source ~filename:"<test>" src in
+  ignore (Compile.verify m);
+  let out = Buffer.create 256 in
+  let code =
+    Interp.run_module m ~argv:[] ~gas_limit:None
+      ~stdout:(Buffer.add_string out) ~stderr:(fun _ -> ())
+  in
+  (code, Buffer.contents out)
+
+let expect_run name src expected_code expected_out =
+  try
+    let (code, out) = run_str src in
+    report name (code = expected_code && out = expected_out)
+      (Printf.sprintf "code=%d out=[%s]" code out)
+  with
+  | Trap.Trap_exn r ->
+      report name false ("trap " ^ Trap.name r.Trap.trap)
+  | Interp.Runtime_error msg -> report name false ("runtime: " ^ msg)
+  | Interp.Panic_exn (c, m) ->
+      report name false (Printf.sprintf "panic %d %s" c m)
+
+let prelude =
+  "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n\
+   @const OK_MSG = utf8:\"ok\\n\"\n\
+   @const ERR_MSG = utf8:\"err\\n\"\n"
+
+(* ------------------------------------------------------------------ *)
+(* 1. Primitive types, tags, trap table, truth table                  *)
+(* ------------------------------------------------------------------ *)
+
+let test_types () =
+  check "prim i32 tag" (Sa_types.prim_type_tag Sa_types.I32 = 4);
+  check "prim ptr tag" (Sa_types.prim_type_tag Sa_types.Ptr = 12);
+  check "prim v128 tag" (Sa_types.prim_type_tag Sa_types.V128 = 14);
+  check "prim string alias" (Sa_types.parse_prim_type "string" = Some Sa_types.Ptr);
+  check "prim bool alias" (Sa_types.parse_prim_type "bool" = Some Sa_types.I1);
+  check "prim nominal Fd(i32)"
+    (Sa_types.parse_nominal_type "Fd(i32)" = Ok (Sa_types.I32, Some "Fd"));
+  check "prim nominal bad"
+    (match Sa_types.parse_nominal_type "Fd(i33)" with Error _ -> true | Ok _ -> false);
+  check "scalar i64" (Sa_types.is_scalar Sa_types.I64);
+  check "scalar ptr false" (not (Sa_types.is_scalar Sa_types.Ptr));
+  check_int "inst kinds count" 44
+    (List.length
+       (List.filter_map
+          (fun n -> Syntax.inst_kind_of_tag n)
+          (List.init 64 (fun i -> i))));
+  (* Trap table: 63 traps, codes are exactly 1001..1063 *)
+  check_int "trap count" 63 (List.length Trap.all);
+  let codes = List.sort compare (List.map Trap.code Trap.all) in
+  check "trap codes contiguous 1001..1063"
+    (codes = List.init 63 (fun i -> 1001 + i));
+  check_int "code ForbiddenSyntax" 1001 (Trap.code Trap.Forbidden_syntax);
+  check_int "code UseAfterMove" 1009 (Trap.code Trap.Use_after_move);
+  check_int "code MemoryLeak" 1012 (Trap.code Trap.Memory_leak);
+  check_int "code FnSize" 1063 (Trap.code Trap.Fn_size_limit_exceeded);
+  check_int "code ImportResolution" 1050 (Trap.code Trap.Import_resolution_failed);
+  check "trap of_name roundtrip"
+    (List.for_all
+       (fun t -> Trap.of_name (Trap.name t) = Some t)
+       Trap.all);
+  (* capability truth table *)
+  check_int "truth table rows" 20 (List.length Capability.truth_table);
+  check "truth alloc"
+    (match Capability.lookup 0x00 Capability.Op_alloc with
+     | Some t -> t.legal && t.new_mask = 0x01
+     | None -> false);
+  check "truth read_write_conflict"
+    (match Capability.lookup 0x02 Capability.Op_borrow_mut with
+     | Some t -> t.trap = Some Trap.Read_write_conflict
+     | None -> false);
+  check "truth ffi assume_borrow mask"
+    (match Capability.lookup 0x40 Capability.Op_ffi_assume_borrow with
+     | Some t -> t.new_mask = 0x33
+     | None -> false);
+  check_eq "mask_name active" "Active" (Capability.mask_name 0x01);
+  check_eq "mask_name composite" "Composite" (Capability.mask_name 0x13)
+
+(* ------------------------------------------------------------------ *)
+(* 2. Parser / flattener forms                                        *)
+(* ------------------------------------------------------------------ *)
+
+let test_parser () =
+  expect_ok "hello const print"
+    (prelude ^
+     "@main() -> i32:\nL_ENTRY:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n");
+  expect_ok "typed literal assign"
+    (prelude ^
+     "@main() -> i32:\nL_ENTRY:\n    x = 0 as i64\n    y = 18446744073709551615 as u64\n    !x\n    !y\n    return 0\n");
+  expect_ok "panic direct form"
+    ("@main() -> i32:\nL_ENTRY:\n    panic(1701)\n");
+  expect_ok "ret synonym"
+    ("@main() -> i32:\nL_ENTRY:\n    ret 0\n");
+  expect_ok "bare ? form parses"
+    (prelude ^
+     "@f() -> i32!:\nL_ENTRY:\n    return 3\n\
+      @main() -> i32!:\nL_ENTRY:\n    r = call @f()\n    ? r\n    !r\n    return 0\n");
+  expect_trap "forbidden if"
+    ("@main() -> i32:\nL_ENTRY:\n    if x:\n    return 0\n")
+    Trap.Forbidden_syntax;
+  expect_trap "forbidden brace"
+    ("@main() -> i32:\nL_ENTRY:\n    x = alloc 8 {\n    return 0\n")
+    Trap.Forbidden_syntax;
+  expect_trap "forbidden property chain"
+    ("@main() -> i32:\nL_ENTRY:\n    x = a.b.c\n    return 0\n")
+    Trap.Forbidden_syntax;
+  (* macro with %param-constructed export name (DYN_CALL shape) *)
+  expect_ok "macro param-constructed export"
+    ("[MACRO] GETV %out, %obj\n\
+      %out = load %obj+0 as i64\n\
+     [END_MACRO]\n\
+      @main() -> i32:\nL_ENTRY:\n    p = alloc 8\n    store p+0, 42 as i64\n    EXPAND GETV v, p\n    ok = eq v, 42\n    !v\n    !p\n    br ok -> L_OK, L_ERR\n\
+      L_OK:\n    !ok\n    return 0\n\
+      L_ERR:\n    !ok\n    return 1\n");
+  (* [REP] unroll *)
+  expect_ok "REP unroll"
+    ("@main() -> i32:\nL_ENTRY:\n    x = alloc 8\n\
+      [REP 3]\n    store x+0, 1 as i64\n    [END_REP]\n    !x\n    return 0\n");
+  (* self-recursive macro hits the depth budget *)
+  expect_trap "macro recursion limit"
+    ("[MACRO] BOOM %x\n    EXPAND BOOM %x\n[END_MACRO]\n\
+      @main() -> i32:\nL_ENTRY:\n    EXPAND BOOM 1\n    return 0\n")
+    Trap.Macro_recursion_limit;
+  expect_trap "undefined macro"
+    ("@main() -> i32:\nL_ENTRY:\n    EXPAND NOPE 1\n    return 0\n")
+    Trap.Undefined_macro;
+  (* @target selection keeps only the native segment *)
+  expect_ok "target native selection"
+    ("@main() -> i32:\nL_ENTRY:\n    x = alloc 8\n\
+      // @target-begin\n// @target native\n    store x+0, 1 as i64\n\
+      // @target wasm32\n    store x+0, 2 as i64\n    store x+8, 3 as i64\n\
+      // @target-end\n    !x\n    return 0\n");
+  expect_trap "invalid cmpxchg ordering (acquire/seq_cst)"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 8\n    old, okv = cmpxchg n+0, 0, 1 acquire seq_cst\n    !old\n    !okv\n    !n\n    return 0\n")
+    Trap.Invalid_atomic_ordering;
+  expect_ok "cmpxchg ordering seq_cst/acquire ok"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 8\n    old, okv = cmpxchg n+0, 0, 1 seq_cst acquire\n    !old\n    !okv\n    !n\n    return 0\n");
+  (* variadic + nominal signatures parse *)
+  expect_ok "variadic extern"
+    ("@extern printf(fmt: ptr, ...) -> i32\n\
+      @main() -> i32:\nL_ENTRY:\n    return 0\n");
+  expect_ok "nominal param"
+    ("@open(fd: Fd(i32)) -> i32:\nL_ENTRY:\n    !fd\n    return 0\n\
+      @main() -> i32:\nL_ENTRY:\n    return 0\n");
+  (* #def expressions *)
+  expect_ok "def arithmetic"
+    ("#def SZ = (2 + 3) * 4\n\
+      @main() -> i32:\nL_ENTRY:\n    x = alloc SZ\n    !x\n    return 0\n");
+  expect_trap "duplicate def different value"
+    ("#def X = 1\n#def X = 2\n@main() -> i32:\nL_ENTRY:\n    return 0\n")
+    Trap.Duplicate_def;
+  expect_ok "duplicate def same value tolerated"
+    ("#def X = 1\n#def X = 1\n@main() -> i32:\nL_ENTRY:\n    return 0\n")
+
+(* ------------------------------------------------------------------ *)
+(* 3. Referee traps                                                   *)
+(* ------------------------------------------------------------------ *)
+
+let test_referee () =
+  expect_trap "use after move"
+    ("@main() -> i32:\n    v = alloc 8\n    ^v\n    x = load v+0 as i64\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "double free"
+    ("@main() -> i32:\n    v = alloc 8\n    !v\n    !v\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "memory leak"
+    ("@main() -> i32:\n    v = alloc 8\n    return 0\n")
+    Trap.Memory_leak;
+  expect_trap "memory leak after borrow"
+    ("@main() -> i32:\n    b = alloc 8\n    w = &b\n    !w\n    return 0\n")
+    Trap.Memory_leak;
+  expect_trap "borrow conflict (move while mut borrowed)"
+    ("@main() -> i32:\n    b = alloc 8\n    w = &mut b\n    x = load w+0 as i64\n    ^b\n    return 0\n")
+    Trap.Borrow_conflict;
+  expect_trap "double mutable borrow"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &mut b\n    w2 = &mut b\n    return 0\n")
+    Trap.Double_mutable_borrow;
+  expect_trap "read write conflict"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &b\n    w2 = &mut b\n    return 0\n")
+    Trap.Read_write_conflict;
+  expect_trap "phi conflict"
+    ("@main() -> i32:\n    v = alloc 8\n    c = eq 1, 1\n    br c -> L_A, L_B\n\
+      L_A:\n    !v\n    jmp L_J\n\
+      L_B:\n    jmp L_J\n\
+      L_J:\n    !c\n    return 0\n")
+    Trap.Phi_state_conflict;
+  expect_trap "early return leak"
+    ("@h() -> i32!:\nL_E:\n    return 7\n\
+      @main() -> i32!:\nL_E:\n    t = call @h()\n    leak = alloc 8\n    v = ? t\n    return v\n")
+    Trap.Early_return_leak;
+  expect_trap "illegal unsafe context"
+    ("@main() -> i32:\n    b = alloc 8\n    r = *b\n    return 0\n")
+    Trap.Illegal_unsafe_context;
+  expect_trap "ffi ownership violation"
+    ("@ffi_wrapper f(*p: ptr) -> i32:\nL_E:\n    v = assume_borrow p\n    ^v\n    return 0\n\
+      @main() -> i32:\nL_E:\n    return 0\n")
+    Trap.Ffi_ownership_violation;
+  expect_trap "const mutation release"
+    ("@const M = utf8:\"x\"\n@main() -> i32:\nL_E:\n    !M\n    return 0\n")
+    Trap.Const_mutation;
+  expect_trap "const mutation store"
+    ("@const M = utf8:\"x\"\n@main() -> i32:\nL_E:\n    v = &M\n    store v+0, 1 as i8\n    return 0\n")
+    Trap.Const_mutation;
+  expect_trap "stack escape move"
+    ("@main() -> i32:\n    t = stack_alloc 8\n    ^t\n    return 0\n")
+    Trap.Stack_escape;
+  expect_trap "stack escape return"
+    ("@f() -> ptr:\nL_E:\n    t = stack_alloc 8\n    return t\n\
+      @main() -> i32:\nL_E:\n    return 0\n")
+    Trap.Stack_escape;
+  expect_trap "unknown register"
+    ("@main() -> i32:\n    x = add ghost, 1\n    return 0\n")
+    Trap.Unknown_register;
+  expect_trap "duplicate label"
+    ("@main() -> i32:\nL_E:\n    jmp L_E\nL_E:\n    return 0\n")
+    Trap.Duplicate_label;
+  expect_trap "fallthrough body end"
+    ("@main() -> i32:\n    v = alloc 8\n")
+    Trap.Fallthrough_forbidden;
+  expect_trap "fallthrough after terminator"
+    ("@main() -> i32:\nL_E:\n    return 0\n    x = alloc 8\n")
+    Trap.Fallthrough_forbidden;
+  expect_trap "capability mismatch prefix"
+    ("@s(&p: ptr) -> i32:\nL_E:\n    return 0\n\
+      @main() -> i32:\nL_E:\n    v = alloc 8\n    r = call @s(^v)\n    return r\n")
+    Trap.Capability_mismatch;
+  expect_trap "fallible contract"
+    ("@main() -> i32:\nL_E:\n    x = alloc 8\n    !x\n    v = ? x\n    return 0\n")
+    Trap.Fallible_contract_mismatch;
+  expect_trap "register redefinition"
+    ("@main() -> i32:\n    v = alloc 8\n    v = alloc 8\n    return 0\n")
+    Trap.Register_redefinition;
+  expect_trap "atomic rmw ordering mismatch"
+    ("@main() -> i32:\n    n = alloc 8\n    a = atomic_rmw_add n+0, 1 acquire\n    b = atomic_rmw_sub n+0, 1 release\n    !a\n    !b\n    !n\n    return 0\n")
+    Trap.Atomic_ordering_mismatch;
+  (* positives that must NOT trap *)
+  expect_ok "ephemeral rebind ok"
+    ("@main() -> i32:\nL_E:\n    ok = eq 1, 1\n    ok = and ok, ok\n    br ok -> L_Y, L_N\n\
+      L_Y:\n    !ok\n    return 0\n\
+      L_N:\n    !ok\n    return 1\n");
+  expect_ok "borrow upgrade via store"
+    ("@main() -> i32:\nL_E:\n    b = alloc 8\n    w = &b\n    store w+0, 3 as i64\n    !w\n    !b\n    return 0\n");
+  expect_ok "try unpack then release holder"
+    ("@h() -> i64!:\nL_E:\n    return 4\n\
+      @main() -> i32:\nL_E:\n    r = call @h()\n    v = ? r\n    !r\n    !v\n    return 0\n");
+  expect_ok "sys intrinsic needs no declaration"
+    ("@main() -> i32:\nL_E:\n    n = call @sys_argc()\n    !n\n    return 0\n");
+  expect_ok "loop-carried alloc shell"
+    ("@main() -> i32:\nL_E:\n    slot = stack_alloc 8\n    store slot+0, 0 as u64\n    jmp L_H\n\
+      L_H:\n    i = load slot+0 as u64\n    done = uge i, 3\n    br done -> L_D, L_B\n\
+      L_B:\n    s = alloc 16\n    store s+0, i as u64\n    i2 = add i, 1\n    store slot+0, i2 as u64\n    !i2\n    !i\n    !done\n    jmp L_H\n\
+      L_D:\n    !i\n    !done\n    return 0\n")
+
+(* ------------------------------------------------------------------ *)
+(* 4. Interpreter semantics                                           *)
+(* ------------------------------------------------------------------ *)
+
+let prog body = prelude ^ body
+
+let test_interp () =
+  expect_run "hello print"
+    (prog "@main() -> i32:\nL_E:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n")
+    0 "ok\n";
+  expect_run "fib recursion"
+    (prog
+       "@fib(n: i64) -> i64:\nL_E:\n    small = slt n, 2\n    br small -> L_B, L_R\n\
+        L_B:\n    !small\n    return n\n\
+        L_R:\n    !small\n    n1 = sub n, 1\n    a = call @fib(n1)\n    !n1\n    n2 = sub n, 2\n    b = call @fib(n2)\n    !n2\n    !n\n    s = add a, b\n    !a\n    !b\n    return s\n\
+        @main() -> i32:\nL_E:\n    r = call @fib(10)\n    ok = eq r, 55\n    !r\n    br ok -> L_Y, L_N\n\
+        L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+        L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n")
+    0 "ok\n";
+  expect_run "unsigned compare"
+    (prog "@main() -> i32:\nL_E:\n    m = 18446744073709551615 as u64\n    c = ult m, 1\n    ok = eq c, 0\n    !m\n    !c\n    br ok -> L_Y, L_N\n\
+        L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+        L_N:\n    !ok\n    return 1\n")
+    0 "ok\n";
+  expect_run "sdiv by zero panics 100"
+    (prog "@main() -> i32:\nL_E:\n    z = 0 as i64\n    q = sdiv 10, z\n    return 0\n")
+    100 "";
+  expect_run "fallible try success"
+    (prog "@h() -> i64!:\nL_E:\n    return 9\n\
+        @main() -> i32:\nL_E:\n    r = call @h()\n    v = ? r\n    ok = eq v, 9\n    !r\n    !v\n    br ok -> L_Y, L_N\n\
+        L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+        L_N:\n    !ok\n    return 1\n")
+    0 "ok\n";
+  expect_run "vtable call_indirect"
+    (prog "@const VT = vtable { call = @dbl }\n\
+        @dbl(&self: ptr) -> i64:\nL_E:\n    v = load self+0 as i64\n    r = add v, v\n    !v\n    !self\n    return r\n\
+        @main() -> i32:\nL_E:\n    slot = alloc 16\n    store slot+0, 21 as i64\n    store slot+8, &VT as ptr\n    fnp = load slot+8 as ptr\n    fn = load fnp+0 as ptr\n    cellp = ptr_add slot, 0\n    v = call_indirect fn(&cellp)\n    ok = eq v, 42\n    !fn\n    !fnp\n    !cellp\n    !v\n    !slot\n    br ok -> L_Y, L_N\n\
+        L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+        L_N:\n    !ok\n    return 1\n")
+    0 "ok\n";
+  expect_run "trunc sign extend"
+    (prog "@main() -> i32:\nL_E:\n    big = 511 as u64\n    a = trunc big as i8\n    ok = eq a, -1\n    !big\n    !a\n    br ok -> L_Y, L_N\n\
+        L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+        L_N:\n    !ok\n    return 1\n")
+    0 "ok\n";
+  expect_run "memcpy inst + memset"
+    (prog "@main() -> i32:\nL_E:\n    a = alloc 8\n    b = alloc 8\n    store a+0, 65 as u8\n    memcpy b, a, 8\n    v = load b+0 as u8\n    ok = eq v, 65\n    !a\n    !b\n    !v\n    br ok -> L_Y, L_N\n\
+        L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+        L_N:\n    !ok\n    return 1\n")
+    0 "ok\n";
+  let gas_traps =
+    try
+      let m =
+        Compile.load_source ~filename:"<t>"
+          (prog "@main() -> i32:\nL_E:\n    jmp L_E\n")
+      in
+      ignore (Compile.verify m);
+      ignore
+        (Interp.run_module m ~argv:[] ~gas_limit:(Some 10)
+           ~stdout:(fun _ -> ()) ~stderr:(fun _ -> ()));
+      false
+    with Trap.Trap_exn r -> r.Trap.trap = Trap.Gas_exceeded
+  in
+  check "gas limit is GasExceeded trap" gas_traps
+
+(* ------------------------------------------------------------------ *)
+(* 5. Layout + deferred SAB                                           *)
+(* ------------------------------------------------------------------ *)
+
+let test_layout_sab () =
+  let fields =
+    Layout.parse_fields "id:u32, pos_x:f64, pos_y:f64, hp:i32"
+  in
+  let (laid, total, align) = Layout.layout ~target_bits:64 fields in
+  check_int "layout total" 32 total;
+  check_int "layout align" 8 align;
+  (match laid with
+   | [ (_n1, o1, _, _); (_n2, o2, _, _); (_n3, o3, _, _); (_n4, o4, _, _) ] ->
+       check "layout offsets" (o1 = 0 && o2 = 8 && o3 = 16 && o4 = 24)
+   | _ -> check "layout offsets" false);
+  let rendered = Layout.render_text ~name:"Entity" ~target_bits:64 fields in
+  check "layout render SIZE" (Util.contains rendered "#def Entity_SIZE = 32");
+  check "layout render field" (Util.contains rendered "#def Entity_pos_x = +8");
+  (* SAB is deferred: encode must fail loudly *)
+  (match (try ignore (Sab.encode ({ sigs = []; consts = []; insts = [||] } : Syntax.module_)); `Ok with Sab.Deferred _ -> `Deferred) with
+   | `Deferred -> report "sab encode deferred" true ""
+   | `Ok -> report "sab encode deferred" false "encoded without error")
+
+(* ------------------------------------------------------------------ *)
+(* 6. ASM end-to-end (when as/ld are available)                       *)
+(* ------------------------------------------------------------------ *)
+
+let test_asm_e2e () =
+  let have_tools =
+    match Sys.command "command -v as >/dev/null 2>&1 && command -v ld >/dev/null 2>&1" with
+    | 0 -> true
+    | _ -> false
+  in
+  if not have_tools then begin
+    incr skipped;
+    Printf.printf "skip asm e2e (as/ld not available)\n%!"
+  end
+  else begin
+    let dir =
+      let base = Filename.temp_file "ocaml_sci_asm_" "" in
+      (try Sys.remove base with _ -> ());
+      Unix.mkdir base 0o755;
+      base
+    in
+    let cases =
+      [ ("hello",
+         prelude ^ "@main() -> i32:\nL_E:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n",
+         0, "ok\n");
+        ("loop",
+         prelude ^
+         "@main() -> i32:\nL_E:\n    buf = alloc 4\n    store buf+0, 65 as u8\n    store buf+1, 66 as u8\n    call @sa_print_bytes(&buf, 2)\n    !buf\n    return 0\n",
+         0, "AB") ]
+    in
+    List.iter
+      (fun (name, src, want_code, want_out) ->
+       (try
+         let m = Compile.load_source ~filename:"<asm-test>" src in
+         ignore (Compile.verify m);
+         let spath = Filename.concat dir (name ^ ".s") in
+         let opath = Filename.concat dir (name ^ ".o") in
+         let bpath = Filename.concat dir (name ^ ".bin") in
+         let oc = open_out spath in
+         output_string oc (Emit_asm.emit_asm m);
+         close_out oc;
+         let build =
+           Sys.command (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+         in
+         if build <> 0 then
+           report ("asm e2e " ^ name) false "as/ld failed"
+         else begin
+           let ic = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+           let buf = Buffer.create 64 in
+           (try
+              while true do
+                Buffer.add_channel buf ic 128
+              done
+            with End_of_file -> ());
+           let status = Unix.close_process_in ic in
+           let code =
+             match status with
+             | Unix.WEXITED c -> c
+             | _ -> -1
+           in
+           report ("asm e2e " ^ name)
+             (code = want_code && Buffer.contents buf = want_out)
+             (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+         end
+       with Trap.Trap_exn r ->
+         report ("asm e2e " ^ name) false ("trap " ^ Trap.name r.Trap.trap)))
+      cases
+  end
+
+let () =
+  test_types ();
+  test_parser ();
+  test_referee ();
+  test_interp ();
+  test_layout_sab ();
+  test_asm_e2e ();
+  Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
+  if !failed > 0 then exit 1

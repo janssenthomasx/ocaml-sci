@@ -1,0 +1,45 @@
+// vtable + call_indirect: a fat struct { data_value, vtable } where the
+// vtable slot holds a function pointer loaded from a @const vtable.
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@const VT = vtable { call = @dbl }
+
+#def Obj_value = +0
+#def Obj_vt = +8
+
+@dbl(&self: ptr) -> i64:
+L_ENTRY:
+    v = load self+Obj_value as i64
+    r = add v, v
+    !v
+    !self
+    return r
+
+@main() -> i32:
+L_ENTRY:
+    obj = alloc 16
+    store obj+Obj_value, 21 as i64
+    store obj+Obj_vt, &VT as ptr
+    vt = load obj+Obj_vt as ptr
+    fn = load vt+0 as ptr
+    data_cell = ptr_add obj, 0
+    v = call_indirect fn(&data_cell)
+    ok = eq v, 42
+    !fn
+    !vt
+    !data_cell
+    !v
+    !obj
+    br ok -> L_OK, L_ERR
+
+L_OK:
+    !ok
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+
+L_ERR:
+    !ok
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1

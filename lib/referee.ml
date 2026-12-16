@@ -426,6 +426,20 @@ let do_borrow st fctx inst dst src mut =
     ()
   end
   else begin
+    unknown_or_moved st fctx inst src;
+    let pre_info = Hashtbl.find st.regs src in
+    if pre_info.mask land Cap.mask_borrow_view = 0 &&
+       pre_info.mask land Cap.mask_locked_mut <> 0
+    then begin
+      if mut then
+        fail fctx inst Trap.Double_mutable_borrow
+          (Printf.sprintf "register '%s' is already mutably borrowed" src)
+          ~reg:src ~expected:Cap.mask_active ~actual:pre_info.mask ();
+      fail fctx inst Trap.Borrow_conflict
+        (Printf.sprintf "register '%s' is mutably borrowed" src)
+        ~reg:src ~expected:Cap.mask_active ~actual:pre_info.mask
+        ~hint:"release the mutable borrow first" ();
+    end;
     let src_info = read_check st fctx inst src in
     if is_const_origin src_info.origin then
       ignore

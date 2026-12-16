@@ -1,0 +1,9 @@
+// hello world — standalone (declares its own print extern, no sa_std needed)
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+
+@const HELLO_MSG = utf8:"hello, saasm\n"
+
+@main() -> i32:
+L_ENTRY:
+    call @sa_print_bytes(&HELLO_MSG, 13)
+    return 0
