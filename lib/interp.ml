@@ -49,6 +49,7 @@ type http_req = {
   hr_headers : (string * string) list ref;
   hr_body : string ref;
   hr_proxy : string option;
+  hr_max : int ref;
 }
 
 type http_resp = {
@@ -20127,7 +20128,8 @@ and call_builtin it name args =
           { hr_method = method_; hr_url = url;
             hr_headers = ref []; hr_body = ref "";
             hr_proxy = Hashtbl.find_opt it.http_clients client
-                       |> Option.join };
+                       |> Option.join;
+            hr_max = ref (16 * 1024 * 1024) };
         mem_store it (need 4) U64 (VInt (Int64.of_int h));
         VInt 0L
       end
@@ -20222,7 +20224,8 @@ and call_builtin it name args =
           { hr_method = method_; hr_url = url; hr_headers = ref [];
             hr_body = ref "";
             hr_proxy = Hashtbl.find_opt it.http_clients client
-                       |> Option.join };
+                       |> Option.join;
+            hr_max = ref (16 * 1024 * 1024) };
         mem_store it (need 7) U64 (VInt (Int64.of_int h));
         VInt 0L
       end
@@ -20603,6 +20606,196 @@ and call_builtin it name args =
            Hashtbl.remove it.http_ws h;
            (try Unix.close fd with _ -> ());
            VInt 0L)
+  | "sa_http_client_new_v2" ->
+      if to_int64 (need 3) = 0L then VInt 5L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        let ca_len = Int64.to_int (to_int64 (need 2)) in
+        if ca_len > 0 && to_int64 (need 1) = 0L then VInt 5L
+        else if
+          ca_len > 0
+          && not
+               (Sys.file_exists
+                  (bytes_of_ptr it (need 1) ca_len))
+        then VInt 6L
+        else begin
+          let h = !(it.next_handle) in
+          incr it.next_handle;
+          Hashtbl.replace it.http_clients h None;
+          mem_store it (need 3) U64 (VInt (Int64.of_int h));
+          VInt 0L
+        end
+      end
+  | "sa_http_client_req_new_v2" ->
+      if to_int64 (need 4) = 0L then VInt 5L
+      else begin
+        mem_store it (need 4) U64 (VInt 0L);
+        let client = Int64.to_int (to_int64 (need 0)) in
+        let method_ = Int64.to_int (to_int64 (need 1)) in
+        let ulen = Int64.to_int (to_int64 (need 3)) in
+        if
+          (not (Hashtbl.mem it.http_clients client))
+          || method_ < 1 || method_ > 9 || ulen <= 0
+          || to_int64 (need 2) = 0L
+        then VInt 5L
+        else begin
+          let url = bytes_of_ptr it (need 2) ulen in
+          let h = !(it.next_handle) in
+          incr it.next_handle;
+          Hashtbl.replace it.http_reqs h
+            { hr_method = method_; hr_url = url; hr_headers = ref [];
+              hr_body = ref "";
+              hr_proxy =
+                Hashtbl.find_opt it.http_clients client |> Option.join;
+              hr_max = ref (16 * 1024 * 1024) };
+          mem_store it (need 4) U64 (VInt (Int64.of_int h));
+          VInt 0L
+        end
+      end
+  | "sa_http_client_req_add_header_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_reqs h with
+       | None -> VInt 5L
+       | Some req ->
+           let klen = Int64.to_int (to_int64 (need 2)) in
+           let vlen = Int64.to_int (to_int64 (need 4)) in
+           if
+             (klen > 0 && to_int64 (need 1) = 0L)
+             || (vlen > 0 && to_int64 (need 3) = 0L)
+           then VInt 5L
+           else begin
+             let key =
+               if klen = 0 then "" else bytes_of_ptr it (need 1) klen
+             in
+             let value =
+               if vlen = 0 then "" else bytes_of_ptr it (need 3) vlen
+             in
+             let name_ok =
+               key <> ""
+               && String.for_all
+                    (fun c ->
+                      let code = Char.code c in
+                      code > 32 && code < 127 && c <> ':')
+                    key
+             in
+             let value_ok =
+               String.for_all
+                 (fun c -> c <> '\r' && c <> '\n')
+                 value
+             in
+             if not name_ok || not value_ok then VInt 5L
+             else begin
+               req.hr_headers := (key, value) :: !(req.hr_headers);
+               VInt 0L
+             end
+           end)
+  | "sa_http_client_req_set_body_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_reqs h with
+       | None -> VInt 5L
+       | Some req ->
+           let blen = Int64.to_int (to_int64 (need 2)) in
+           if blen > 0 && to_int64 (need 1) = 0L then VInt 5L
+           else begin
+             req.hr_body :=
+               (if blen = 0 then "" else bytes_of_ptr it (need 1) blen);
+             VInt 0L
+           end)
+  | "sa_http_client_req_set_timeout_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.http_reqs h then VInt 0L else VInt 5L
+  | "sa_http_client_req_set_max_response_bytes_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_reqs h with
+       | None -> VInt 5L
+       | Some req ->
+           let max_bytes = to_int64 (need 1) in
+           if max_bytes <= 0L then VInt 5L
+           else begin
+             req.hr_max := Int64.to_int max_bytes;
+             VInt 0L
+           end)
+  | "sa_http_client_req_send_v2" ->
+      if to_int64 (need 1) = 0L then VInt 5L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.http_reqs h with
+        | None -> VInt 5L
+        | Some req ->
+            (try
+               let resp = http_do_request req in
+               if String.length resp.hrp_body > !(req.hr_max) then
+                 VInt 4L
+               else begin
+                 let rh = !(it.next_handle) in
+                 incr it.next_handle;
+                 Hashtbl.replace it.http_resps rh resp;
+                 mem_store it (need 1) U64 (VInt (Int64.of_int rh));
+                 VInt 0L
+               end
+             with _ -> VInt 6L)
+      end
+  | "sa_http_client_req_send_async_v2" ->
+      if to_int64 (need 1) = 0L then VInt 5L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.http_reqs h with
+        | None -> VInt 5L
+        | Some req ->
+            let result =
+              try
+                let resp = http_do_request req in
+                if String.length resp.hrp_body > !(req.hr_max) then None
+                else begin
+                  let rh = !(it.next_handle) in
+                  incr it.next_handle;
+                  Hashtbl.replace it.http_resps rh resp;
+                  Some rh
+                end
+              with _ -> None
+            in
+            let op = !(it.next_handle) in
+            incr it.next_handle;
+            Hashtbl.replace it.http_async_ops op result;
+            mem_store it (need 1) U64 (VInt (Int64.of_int op));
+            VInt 0L
+      end
+  | "sa_http_client_async_poll_v2" ->
+      if to_int64 (need 2) = 0L then VInt 5L
+      else begin
+        mem_store it (need 2) U8 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        if not (Hashtbl.mem it.http_async_ops h) then VInt 5L
+        else begin
+          mem_store it (need 2) U8 (VInt 1L);
+          VInt 0L
+        end
+      end
+  | "sa_http_client_async_take_response_v2" ->
+      if to_int64 (need 1) = 0L then VInt 5L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.http_async_ops h with
+        | Some (Some rh) ->
+            Hashtbl.replace it.http_async_ops h None;
+            mem_store it (need 1) U64 (VInt (Int64.of_int rh));
+            VInt 0L
+        | Some None -> VInt 6L
+        | None -> VInt 5L
+      end
+  | "sa_http_client_async_cancel_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.http_async_ops h then VInt 0L else VInt 5L
+  | "sa_http_client_async_free_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.http_async_ops h then begin
+        Hashtbl.remove it.http_async_ops h;
+        VInt 0L
+      end
+      else VInt 5L
   | "sa_http_client_resp_status" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_resps h with
@@ -20721,7 +20914,7 @@ and call_builtin it name args =
                let resp =
                  http_do_request
                    { hr_method = 1; hr_url = url; hr_headers = ref [];
-                     hr_body = ref ""; hr_proxy = None }
+                     hr_body = ref ""; hr_proxy = None; hr_max = ref (16 * 1024 * 1024) }
                in
                let body = resp.hrp_body in
                mem_store it (need 4) U64
