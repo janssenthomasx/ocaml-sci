@@ -282,6 +282,14 @@ type json_stream = {
   mutable js_ended : bool;
 }
 
+type tls_cfg = {
+  mutable tc_server_name : string option;
+  mutable tc_ca_files : string list;
+  mutable tc_ca_pem : string list;
+  mutable tc_insecure : bool;
+  mutable tc_verify_ss : bool;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -292,6 +300,7 @@ type interp = {
   json_nodes : (int, jval) Hashtbl.t;
   json_buffers : (int, string ref) Hashtbl.t;
   json_writers : (int, jwriter) Hashtbl.t;
+  tls_cfgs : (int, tls_cfg) Hashtbl.t;
   regexes : (int, rx_prog) Hashtbl.t;
   regex_matches : (int, rx_match_data) Hashtbl.t;
   regex_lists : (int, rx_list_data) Hashtbl.t;
@@ -383,6 +392,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       json_nodes = Hashtbl.create 16;
       json_buffers = Hashtbl.create 8;
       json_writers = Hashtbl.create 8;
+      tls_cfgs = Hashtbl.create 8;
       regexes = Hashtbl.create 8;
       regex_matches = Hashtbl.create 8;
       regex_lists = Hashtbl.create 8;
@@ -8457,6 +8467,105 @@ let json_scan_token text start ended =
       | Invalid_argument _ -> (-1L, None, !i, 2)
     end else (-1L, None, !i, 2)
   end
+
+
+let tls_pem_validate pem =
+  let begin_marker = "-----BEGIN CERTIFICATE-----" in
+  let end_marker = "-----END CERTIFICATE-----" in
+  let n = String.length pem in
+  let find_from needle start =
+    if start > n then -1 else find_sub pem needle start
+  in
+  let b64_val c =
+    if c >= 'A' && c <= 'Z' then Char.code c - 65
+    else if c >= 'a' && c <= 'z' then Char.code c - 71
+    else if c >= '0' && c <= '9' then Char.code c + 4
+    else if c = '+' then 62
+    else if c = '/' then 63
+    else -1
+  in
+  let validate_block body =
+    (* strip whitespace space/tab/CR/LF like decoderWithIgnore *)
+    let clean =
+      let b = Buffer.create (String.length body) in
+      String.iter (fun c ->
+        if c <> ' ' && c <> '\t' && c <> '\r' && c <> '\n' then
+          Buffer.add_char b c) body;
+      Buffer.contents b
+    in
+    let cn = String.length clean in
+    if cn = 0 then false
+    else begin
+      let pad = ref 0 in
+      let ok = ref true in
+      String.iteri (fun _i c ->
+        if c = '=' then incr pad
+        else if !pad > 0 then ok := false
+        else if b64_val c < 0 then ok := false) clean;
+      if not !ok || !pad > 2 then false
+      else if cn mod 4 = 1 then false
+      else begin
+        (* decode length check + DER SEQUENCE structure *)
+        let body_deg =
+          let meaningful = cn - !pad in
+          let groups = meaningful / 4 in
+          let rem = meaningful mod 4 in
+          if rem = 0 then groups * 3
+          else if rem = 2 then groups * 3 + 1
+          else if rem = 3 then groups * 3 + 2
+          else -1
+        in
+        if body_deg <= 0 then false
+        else begin
+          (* actually decode first bytes to check SEQUENCE header *)
+          let byte_at idx =
+            let v_at k =
+              if k >= cn then 0 else b64_val clean.[k]
+            in
+            let a = v_at (idx * 4) in
+            let b = v_at (idx * 4 + 1) in
+            let c = v_at (idx * 4 + 2) in
+            let d = v_at (idx * 4 + 3) in
+            (a lsl 18) lor (b lsl 12) lor (c lsl 6) lor d
+          in
+          let get_byte i =
+            let grp = byte_at (i / 3) in
+            let shift = 16 - 8 * (i mod 3) in
+            (grp lsr shift) land 255
+          in
+          if get_byte 0 <> 0x30 then false
+          else begin
+            let lb = get_byte 1 in
+            if lb < 128 then body_deg = 2 + lb
+            else begin
+              let nb = lb land 127 in
+              if nb < 1 || nb > 4 || body_deg < 2 + nb then false
+              else begin
+                let v = ref 0 in
+                for i = 0 to nb - 1 do
+                  v := (!v lsl 8) lor get_byte (2 + i)
+                done;
+                body_deg = 2 + nb + !v
+              end
+            end
+          end
+        end
+      end
+    end
+  in
+  let rec loop start count =
+    let b = find_from begin_marker start in
+    if b < 0 then count > 0
+    else begin
+      let content_start = b + String.length begin_marker in
+      let e = find_from end_marker content_start in
+      if e < 0 then false
+      else if validate_block (String.sub pem content_start (e - content_start)) then
+        loop (e + String.length end_marker) (count + 1)
+      else false
+    end
+  in
+  loop 0 0
 
 
 let rec exec it fsig args =
@@ -18715,6 +18824,109 @@ and call_builtin it name args =
         Hashtbl.remove it.regex_splits h;
         VInt 0L
       end else VInt 2L
+  | "sa_std_tls_client_config_new" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 0) U64 (VInt 0L);
+        let h = !(it.fs_next) in
+        incr it.fs_next;
+        Hashtbl.replace it.tls_cfgs h
+          { tc_server_name = None; tc_ca_files = []; tc_ca_pem = [];
+            tc_insecure = false; tc_verify_ss = false };
+        mem_store it (need 0) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_std_tls_client_config_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h <> 0 then Hashtbl.remove it.tls_cfgs h;
+      VInt 0L
+  | "sa_std_tls_client_config_set_server_name" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tls_cfgs h with
+       | None -> VInt (-22L)
+       | Some cfg ->
+           (try
+              let len = Int64.to_int (to_int64 (need 2)) in
+              if len = 0 then begin
+                cfg.tc_server_name <- None;
+                VInt 0L
+              end else if to_int64 (need 1) = 0L then VInt (-22L)
+              else begin
+                cfg.tc_server_name <- Some (bytes_of_ptr it (need 1) len);
+                VInt 0L
+              end
+            with _ -> VInt (-22L)))
+  | "sa_std_tls_client_config_add_ca_file" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tls_cfgs h with
+       | None -> VInt (-22L)
+       | Some cfg ->
+           (try
+              let len = Int64.to_int (to_int64 (need 2)) in
+              if len = 0 || to_int64 (need 1) = 0L then VInt (-22L)
+              else begin
+                let path = bytes_of_ptr it (need 1) len in
+                if String.length path = 0 || path.[0] <> '/' then VInt (-22L)
+                else begin
+                  cfg.tc_ca_files <- cfg.tc_ca_files @ [ path ];
+                  VInt 0L
+                end
+              end
+            with _ -> VInt (-22L)))
+  | "sa_std_tls_client_config_add_ca_memory" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tls_cfgs h with
+       | None -> VInt (-22L)
+       | Some cfg ->
+           (try
+              let len = Int64.to_int (to_int64 (need 2)) in
+              if len = 0 || to_int64 (need 1) = 0L then VInt (-22L)
+              else begin
+                let pem = bytes_of_ptr it (need 1) len in
+                if tls_pem_validate pem then begin
+                  cfg.tc_ca_pem <- cfg.tc_ca_pem @ [ pem ];
+                  VInt 0L
+                end else VInt (-22L)
+              end
+            with _ -> VInt (-22L)))
+  | "sa_std_tls_client_config_set_insecure_no_verification" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tls_cfgs h with
+       | None -> VInt (-22L)
+       | Some cfg ->
+           cfg.tc_insecure <- to_int64 (need 1) <> 0L;
+           VInt 0L)
+  | "sa_std_tls_client_config_set_verify_self_signed" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tls_cfgs h with
+       | None -> VInt (-22L)
+       | Some cfg ->
+           cfg.tc_verify_ss <- to_int64 (need 1) <> 0L;
+           VInt 0L)
+  | "sa_std_tls_client_supported" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 0) U32 (VInt 0L);
+        VInt 0L
+      end
+  | "sa_std_tls_client_peer_cert_json" ->
+      if to_int64 (need 1) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+      end
+  | "sa_std_tls_shaped_supported" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 0) U32 (VInt 0L);
+        VInt 0L
+      end
+  | "sa_std_tls_shaped_connect" ->
+      if to_int64 (need 5) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 5) U64 (VInt 0L);
+        VInt (-1L)
+      end
   | _ ->
       if Sys.getenv_opt "SA_DEBUG_EXTERN" <> None then
         Printf.eprintf "[unknown-extern] %s\n%!" name;

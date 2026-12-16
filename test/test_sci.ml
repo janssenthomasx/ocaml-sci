@@ -2965,6 +2965,137 @@ L_N:\n\
     call @sa_print_bytes(&ERR_MSG, 4)\n\
     return 1\n"
 
+let tls_src =
+  prog
+    "@extern sa_std_tls_client_config_new(&out: ptr) -> i32\n\
+@extern sa_std_tls_client_config_free(cfg: u64) -> i32\n\
+@extern sa_std_tls_client_config_set_server_name(cfg: u64, &name: ptr, len: u64) -> i32\n\
+@extern sa_std_tls_client_config_add_ca_file(cfg: u64, &path: ptr, len: u64) -> i32\n\
+@extern sa_std_tls_client_config_add_ca_memory(cfg: u64, &pem: ptr, len: u64) -> i32\n\
+@extern sa_std_tls_client_config_set_insecure_no_verification(cfg: u64, enabled: u32) -> i32\n\
+@extern sa_std_tls_client_config_set_verify_self_signed(cfg: u64, enabled: u32) -> i32\n\
+@extern sa_std_tls_client_supported(&out: ptr) -> i32\n\
+@extern sa_std_tls_client_peer_cert_json(h: u64, &out: ptr) -> i32\n\
+@extern sa_std_tls_shaped_supported(&out: ptr) -> i32\n\
+@extern sa_std_tls_shaped_connect(&host: ptr, len: u64, port: u32, &prof: ptr, plen: u64, &out: ptr) -> i32\n\
+@const NAME = utf8:\"example.invalid\"\n\
+@const ABSPATH = utf8:\"/tmp/ca.pem\"\n\
+@const RELPATH = utf8:\"ca.pem\"\n\
+@const JUNK = utf8:\"not a pem\"\n\
+@const PEM = utf8:\"-----BEGIN CERTIFICATE-----\\nMAYCAQACAQA=\\n-----END CERTIFICATE-----\\n\"\n\
+@const HOST = utf8:\"example.invalid\"\n\
+@const PROF = utf8:\"{}\"\n\
+@chk(v: i64, want: i64) -> i64:\n\
+L_E:\n\
+    ok = eq v, want\n\
+    !v\n\
+    !want\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@main() -> i32:\n\
+L_E:\n\
+    cnt = 0 as i64\n\
+    slot = stack_alloc 24\n\
+    v = call @sa_std_tls_client_config_new(&slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    cfg = load slot+0 as u64\n\
+    v = call @sa_std_tls_client_config_set_server_name(cfg, &NAME, 15)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_client_config_add_ca_file(cfg, &ABSPATH, 11)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_client_config_add_ca_file(cfg, &RELPATH, 6)\n\
+    c = call @chk(v, -22)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_client_config_add_ca_memory(cfg, &JUNK, 9)\n\
+    c = call @chk(v, -22)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_client_config_add_ca_memory(cfg, &PEM, 67)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_client_config_set_insecure_no_verification(cfg, 1)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_client_config_set_verify_self_signed(cfg, 1)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_client_config_set_server_name(0, &NAME, 15)\n\
+    c = call @chk(v, -22)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_client_supported(&slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as u32\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_client_peer_cert_json(0, &slot)\n\
+    c = call @chk(v, -22)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_client_peer_cert_json(7, &slot)\n\
+    c = call @chk(v, -1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_shaped_supported(&slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_shaped_connect(&HOST, 15, 443, &PROF, 2, &slot)\n\
+    c = call @chk(v, -1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_tls_client_config_free(cfg)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    ok = eq cnt, 16\n\
+    !cnt\n\
+    !cfg\n\
+    !slot\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\\n"
+
 let overlay_src =
   prog
     "@ffi_wrapper main() -> i32:\n\
@@ -3551,6 +3682,7 @@ let test_interp () =
   expect_run "sa_yaml read layer" yaml_src 0 "ok\n";
   expect_run "sa_regex interp" regex_src 0 "ok\n";
   expect_run "sa_json stream/scanner interp" jsonstream_src 0 "ok\n";
+  expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
   expect_run "interp overlay f32 bits" overlay_src 0 "ok\n"
 
 (* ------------------------------------------------------------------ *)
@@ -8806,6 +8938,7 @@ let test_asm_e2e () =
         ("yaml", yaml_src, 0, "ok\n");
         ("regex", regex_src, 0, "ok\n");
         ("jsonstream", jsonstream_src, 0, "ok\n");
+        ("tls", tls_src, 0, "ok\n");
         ("overlay", overlay_src, 0, "ok\n");
         ("pty", pty_src, 0, "ok\n");
         ("procpath", procpath_src, 0, "ok\n");
