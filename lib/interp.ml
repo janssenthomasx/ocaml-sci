@@ -10742,6 +10742,137 @@ and call_builtin it name args =
         Hashtbl.remove it.regex_splits h;
         VInt 0L
       end else VInt 2L
+  | "sa_b64dec" | "sa_b64dec_simd" ->
+      (try
+         let ilen = Int64.to_int (to_int64 (need 1)) in
+         if ilen > 0 && to_int64 (need 0) = 0L then VInt 0L
+         else if ilen > 0 && to_int64 (need 2) = 0L then VInt 0L
+         else begin
+           let data = bytes_of_ptr it (need 0) ilen in
+           let sextet c =
+             if c >= 'A' && c <= 'Z' then Char.code c - 65
+             else if c >= 'a' && c <= 'z' then Char.code c - 71
+             else if c >= '0' && c <= '9' then Char.code c + 4
+             else if c = '+' then 62
+             else if c = '/' then 63
+             else -1
+           in
+           let out = Buffer.create (String.length data) in
+           let n = String.length data in
+           let i = ref 0 in
+           let stop = ref false in
+           while !i + 4 <= n && not !stop do
+             let a = sextet data.[!i] in
+             let b = sextet data.[!i + 1] in
+             let c = sextet data.[!i + 2] in
+             let d = sextet data.[!i + 3] in
+             if a < 0 || b < 0 || c < 0 || d < 0 then stop := true
+             else begin
+               Buffer.add_char out (Char.chr ((a lsl 2) lor (b lsr 4)));
+               Buffer.add_char out (Char.chr (((b land 15) lsl 4) lor (c lsr 2)));
+               Buffer.add_char out (Char.chr (((c land 3) lsl 6) lor d));
+               i := !i + 4
+             end
+           done;
+           let dec = Buffer.contents out in
+           if String.length dec > 0 then mem_copy_in it (need 2) dec;
+           VInt (Int64.of_int (String.length dec))
+         end
+       with _ -> VInt 0L)
+  | "sa_hexdec" | "sa_hexdec_simd" ->
+      (try
+         let ilen = Int64.to_int (to_int64 (need 1)) in
+         if ilen > 0 && to_int64 (need 0) = 0L then VInt 0L
+         else if ilen > 0 && to_int64 (need 2) = 0L then VInt 0L
+         else begin
+           let data = bytes_of_ptr it (need 0) ilen in
+           let nib c =
+             if c >= '0' && c <= '9' then Char.code c - 48
+             else if c >= 'a' && c <= 'f' then Char.code c - 87
+             else if c >= 'A' && c <= 'F' then Char.code c - 55
+             else -1
+           in
+           let out = Buffer.create (String.length data / 2) in
+           let n = String.length data in
+           let i = ref 0 in
+           let stop = ref false in
+           while !i + 2 <= n && not !stop do
+             let hi = nib data.[!i] in
+             let lo = nib data.[!i + 1] in
+             if hi < 0 || lo < 0 then stop := true
+             else begin
+               Buffer.add_char out (Char.chr ((hi lsl 4) lor lo));
+               i := !i + 2
+             end
+           done;
+           let dec = Buffer.contents out in
+           if String.length dec > 0 then mem_copy_in it (need 2) dec;
+           VInt (Int64.of_int (String.length dec))
+         end
+       with _ -> VInt 0L)
+  | "sa_mfind_u8" ->
+      (try
+         let hlen = Int64.to_int (to_int64 (need 1)) in
+         let hay =
+           if hlen > 0 && to_int64 (need 0) = 0L then raise (Invalid_argument "null")
+           else bytes_of_ptr it (need 0) hlen
+         in
+         let nlen = Int64.to_int (to_int64 (need 3)) in
+         if nlen = 0 then VInt 0L
+         else if nlen > String.length hay then VInt (Int64.of_int (String.length hay))
+         else if nlen > 0 && to_int64 (need 2) = 0L then
+           VInt (Int64.of_int (String.length hay))
+         else begin
+           let ndl = bytes_of_ptr it (need 2) nlen in
+           let idx = find_sub hay ndl 0 in
+           if idx < 0 then VInt (Int64.of_int (String.length hay))
+           else VInt (Int64.of_int idx)
+         end
+       with _ -> VInt (to_int64 (need 1)))
+  | "sa_mfind_u32" ->
+      (try
+         let cnt = Int64.to_int (to_int64 (need 1)) in
+         let needle = Int64.to_int (Int64.logand (to_int64 (need 2)) 0xFFFFFFFFL) in
+         if cnt > 0 && to_int64 (need 0) = 0L then VInt (Int64.of_int cnt)
+         else begin
+           let data = bytes_of_ptr it (need 0) (cnt * 4) in
+           let found = ref (-1) in
+           for i = 0 to cnt - 1 do
+             if !found < 0 then begin
+               let w =
+                 Char.code data.[i * 4] lor
+                 (Char.code data.[i * 4 + 1] lsl 8) lor
+                 (Char.code data.[i * 4 + 2] lsl 16) lor
+                 (Char.code data.[i * 4 + 3] lsl 24)
+               in
+               if w = needle then found := i
+             end
+           done;
+           if !found < 0 then VInt (Int64.of_int cnt)
+           else VInt (Int64.of_int !found)
+         end
+       with _ -> VInt (to_int64 (need 1)))
+  | "sa_esc_html" ->
+      (try
+         let ilen = Int64.to_int (to_int64 (need 1)) in
+         if ilen > 0 && to_int64 (need 0) = 0L then VInt 0L
+         else if ilen > 0 && to_int64 (need 2) = 0L then VInt 0L
+         else begin
+           let data = bytes_of_ptr it (need 0) ilen in
+           let out = Buffer.create (String.length data) in
+           String.iter (fun c ->
+             match c with
+             | '<' -> Buffer.add_string out "&lt;"
+             | '>' -> Buffer.add_string out "&gt;"
+             | '&' -> Buffer.add_string out "&amp;"
+             | '"' -> Buffer.add_string out "&quot;"
+             | '\'' -> Buffer.add_string out "&#39;"
+             | _ -> Buffer.add_char out c) data;
+           let esc = Buffer.contents out in
+           if String.length esc > 0 then mem_copy_in it (need 2) esc;
+           VInt (Int64.of_int (String.length esc))
+         end
+       with _ -> VInt 0L)
   | "sa_std_tls_client_config_new" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
