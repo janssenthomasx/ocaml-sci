@@ -45,13 +45,13 @@ push_once() {
     || git remote add "$REMOTE_NAME" https://github.com/layola13/ocaml-sci.git
 
   # Refresh remote refs (token-authenticated, in-memory URL only).
+  # An empty remote has no $BRANCH ref yet: fetch the whole repo then.
   if ! git fetch --quiet "https://x-access-token:${GIT_TOKEN}@github.com/layola13/ocaml-sci.git" "$BRANCH" 2>&1 | redact; then
-    log "ERROR: fetch failed, skipping"
-    return 1
-  fi
-
-  if git status --porcelain --untracked-files=all | grep -qv '^!!'; then
-    :
+    if git ls-remote --heads "https://x-access-token:${GIT_TOKEN}@github.com/layola13/ocaml-sci.git" 2>/dev/null | grep -q .; then
+      log "ERROR: fetch failed, skipping"
+      return 1
+    fi
+    log "remote is empty (no $BRANCH yet), will create it on push"
   fi
 
   if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
@@ -75,14 +75,19 @@ push_once() {
   fi
 
   local ahead behind
-  ahead=$(git rev-list --count "$REMOTE_NAME/$BRANCH..HEAD" 2>/dev/null || echo "?")
+  if git rev-parse --verify --quiet "refs/remotes/$REMOTE_NAME/$BRANCH" >/dev/null; then
+    ahead=$(git rev-list --count "$REMOTE_NAME/$BRANCH..HEAD")
+    behind=$(git rev-list --count "HEAD..$REMOTE_NAME/$BRANCH")
+  else
+    ahead="all"
+    behind="0"
+  fi
   if [ "$ahead" = "0" ]; then
     log "already up to date with $REMOTE_NAME/$BRANCH"
     return 0
   fi
   # Fast-forward only: never force-push, never merge remote surprises silently.
-  behind=$(git rev-list --count "HEAD..$REMOTE_NAME/$BRANCH" 2>/dev/null || echo "?")
-  if [ "$behind" != "0" ] && [ "$behind" != "?" ]; then
+  if [ "$behind" != "0" ]; then
     log "ERROR: local and remote have diverged (behind=$behind ahead=$ahead), refusing to push; manual intervention needed"
     return 1
   fi
