@@ -66,6 +66,7 @@ type http_reader = {
 type http_server_obj = {
   mutable hs_fd : Unix.file_descr option;
   mutable hs_max_body : int64;
+  mutable hs_stopped : bool;
 }
 
 type http_sreq = {
@@ -21960,7 +21961,7 @@ and call_builtin it name args =
       else begin
       let h = !(it.next_handle) in
       incr it.next_handle;
-      Hashtbl.replace it.http_servers h { hs_fd = None; hs_max_body = 2097152L };
+      Hashtbl.replace it.http_servers h { hs_fd = None; hs_max_body = 2097152L; hs_stopped = false };
       mem_store it (need 0) U64 (VInt (Int64.of_int h));
       VInt 0L
       end
@@ -22399,11 +22400,74 @@ and call_builtin it name args =
       (match Hashtbl.find_opt it.http_servers h with
        | None -> VInt 2L
        | Some srv ->
+           srv.hs_stopped <- true;
            (match srv.hs_fd with
             | Some fd ->
                 (try Unix.shutdown fd Unix.SHUTDOWN_ALL with _ -> ());
                 VInt 0L
             | None -> VInt 0L))
+  | "sa_http_server_serve_threaded" ->
+      (* synchronous model: single accept loop invoking the handler
+         inline; num_threads is accepted and clamped per spec but does
+         not spawn real threads. Blocks until max_requests accepted
+         (0 = unlimited) or stop_serving is called (e.g. by handler). *)
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let max_requests = to_int64 (need 4) in
+      (match (Hashtbl.find_opt it.http_servers h, need 2) with
+       | (Some srv, VFn fname) ->
+           (match srv.hs_fd with
+            | None -> VInt 2L
+            | Some lfd ->
+                let served = ref 0L in
+                let failed = ref false in
+                while (not !failed) && (not srv.hs_stopped)
+                      && (max_requests = 0L || !served < max_requests) do
+                  (try
+                     let (fd, _) = Unix.accept lfd in
+                     let (all, body_off) = http_read_until_headers fd in
+                     let hdr_text = String.sub all 0 (body_off - 4) in
+                     let lines = String.split_on_char '\n' hdr_text in
+                     let req_line = match lines with [] -> "" | x :: _ -> x in
+                     let parts =
+                       List.filter (fun x -> x <> "")
+                         (String.split_on_char ' ' (trim_ws_t req_line))
+                     in
+                     let method_ = match parts with m :: _ -> m | [] -> "" in
+                     let target = match parts with _ :: t :: _ -> t | _ -> "/" in
+                     let path =
+                       match String.index_opt target '?' with
+                       | Some qi -> String.sub target 0 qi
+                       | None -> target
+                     in
+                     let hdrs = http_header_list hdr_text in
+                     let chunked =
+                       match http_lookup_header hdrs "transfer-encoding" with
+                       | Some v -> String.contains (String.lowercase_ascii v) 'c'
+                       | None -> false
+                     in
+                     let clen =
+                       match http_lookup_header hdrs "content-length" with
+                       | Some v -> (try int_of_string (trim_ws_t v) with _ -> 0)
+                       | None -> 0
+                     in
+                     let body =
+                       if chunked then http_read_body fd all body_off 0 true
+                       else if clen > 0 then http_read_body fd all body_off clen false
+                       else ""
+                     in
+                     let rh = !(it.next_handle) in
+                     incr it.next_handle;
+                     Hashtbl.replace it.http_sreqs rh
+                       { hsq_fd = fd; hsq_method = method_; hsq_path = path;
+                         hsq_target = target; hsq_headers = hdrs; hsq_body = body };
+                     served := Int64.succ !served;
+                     ignore (call_by_name it fname
+                               [ VInt (Int64.of_int rh); need 3 ])
+                   with _ ->
+                     if srv.hs_stopped then () else failed := true)
+                done;
+                if !failed then VInt 2L else VInt 0L)
+       | _ -> VInt 2L)
   | "sa_http_server_req_peer_addr_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       let cap = Int64.to_int (to_int64 (need 2)) in

@@ -1067,6 +1067,7 @@ let builtin_externs =
     "sa_http_server_resp_stream_free_v2";
     "sa_http_server_req_peer_addr_v2"; "sa_http_server_resp_send_file_v2";
     "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving";
+    "sa_http_server_serve_threaded";
     "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read";
     "sa_http_server_websocket_write"; "sa_http_server_websocket_free";
     "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2";
@@ -19514,7 +19515,7 @@ let emit_builtins m buf =
       e "sa_h_xapikey:";
       e "    .byte 120,45,97,112,105,45,107,101,121";
   end;
-  if (declared "sa_http_client_websocket_connect" || declared "sa_http_websocket_read" || declared "sa_http_websocket_write" || declared "sa_http_websocket_free" || declared "sa_http_client_websocket_connect_v2" || declared "sa_http_client_websocket_connect_unix_v2" || declared "sa_http_client_req_websocket_connect_v2" || declared "sa_http_client_req_websocket_connect_unix_v2" || declared "sa_http_websocket_poll_v2" || declared "sa_http_websocket_read_v2" || declared "sa_http_websocket_write_v2" || declared "sa_http_websocket_close_v2" || declared "sa_http_websocket_free_v2" || declared "sa_http_server_websocket_upgrade" || declared "sa_http_server_websocket_read" || declared "sa_http_server_websocket_write" || declared "sa_http_server_websocket_free" || declared "sa_http_server_websocket_upgrade_v2" || declared "sa_http_server_websocket_read_v2" || declared "sa_http_server_websocket_write_v2" || declared "sa_http_server_websocket_poll_v2" || declared "sa_http_server_websocket_close_v2" || declared "sa_http_server_websocket_free_v2" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || declared "sa_http_server_set_max_body_bytes" || declared "sa_http_server_stop_serving") && not (defined "sa_http_client_websocket_connect") && not (defined "sa_http_websocket_read") && not (defined "sa_http_websocket_write") && not (defined "sa_http_websocket_free") then begin
+  if (declared "sa_http_client_websocket_connect" || declared "sa_http_websocket_read" || declared "sa_http_websocket_write" || declared "sa_http_websocket_free" || declared "sa_http_client_websocket_connect_v2" || declared "sa_http_client_websocket_connect_unix_v2" || declared "sa_http_client_req_websocket_connect_v2" || declared "sa_http_client_req_websocket_connect_unix_v2" || declared "sa_http_websocket_poll_v2" || declared "sa_http_websocket_read_v2" || declared "sa_http_websocket_write_v2" || declared "sa_http_websocket_close_v2" || declared "sa_http_websocket_free_v2" || declared "sa_http_server_websocket_upgrade" || declared "sa_http_server_websocket_read" || declared "sa_http_server_websocket_write" || declared "sa_http_server_websocket_free" || declared "sa_http_server_websocket_upgrade_v2" || declared "sa_http_server_websocket_read_v2" || declared "sa_http_server_websocket_write_v2" || declared "sa_http_server_websocket_poll_v2" || declared "sa_http_server_websocket_close_v2" || declared "sa_http_server_websocket_free_v2" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || declared "sa_http_server_set_max_body_bytes" || declared "sa_http_server_stop_serving" || declared "sa_http_server_serve_threaded") && not (defined "sa_http_client_websocket_connect") && not (defined "sa_http_websocket_read") && not (defined "sa_http_websocket_write") && not (defined "sa_http_websocket_free") then begin
       e ".Lws_b64:";
       e "    push rbx";
       e "    push r12";
@@ -21037,7 +21038,7 @@ let emit_builtins m buf =
       e "    pop rbx";
       e "    ret";
   end;
-  if (declared "sa_http_server_new" || declared "sa_http_server_start" || declared "sa_http_server_free" || declared "sa_http_server_new_v2" || declared "sa_http_server_start_v2" || declared "sa_http_server_free_v2" || declared "sa_http_server_accept_v2" || declared "sa_http_server_try_ready_v2" || declared "sa_http_server_hist_reset_v2" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_new") && not (defined "sa_http_server_start") && not (defined "sa_http_server_free") then begin
+  if (declared "sa_http_server_new" || declared "sa_http_server_start" || declared "sa_http_server_free" || declared "sa_http_server_new_v2" || declared "sa_http_server_start_v2" || declared "sa_http_server_free_v2" || declared "sa_http_server_accept_v2" || declared "sa_http_server_try_ready_v2" || declared "sa_http_server_hist_reset_v2" || declared "sa_http_server_serve_threaded" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_new") && not (defined "sa_http_server_start") && not (defined "sa_http_server_free") then begin
       e "sa_http_server_new:";
       e "    mov rax, [rip + sa_hs_next]";
       e "    inc rax";
@@ -21153,7 +21154,7 @@ let emit_builtins m buf =
       e "    xor eax, eax";
       e "    ret";
   end;
-  if (declared "sa_http_server_accept" || declared "sa_http_server_accept_v2" || declared "sa_http_server_try_ready_v2" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_accept") then begin
+  if (declared "sa_http_server_accept" || declared "sa_http_server_serve_threaded" || declared "sa_http_server_accept_v2" || declared "sa_http_server_try_ready_v2" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_accept") then begin
       e "sa_http_server_accept:";
       e "    push rbx";
       e "    push r12";
@@ -21503,7 +21504,7 @@ let emit_builtins m buf =
       e "    pop rbx";
       e "    ret";
   end;
-  if (declared "sa_http_server_req_get_method" || declared "sa_http_server_req_get_path" || declared "sa_http_server_req_get_body" || declared "sa_http_server_req_get_header" || declared "sa_http_server_req_free" || declared "sa_http_server_req_free_v2" || declared "sa_http_server_req_get_target_v2" || declared "sa_http_server_req_get_query_v2" || declared "sa_http_server_resp_new_v2" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_req_get_method") && not (defined "sa_http_server_req_get_path") && not (defined "sa_http_server_req_get_body") && not (defined "sa_http_server_req_get_header") && not (defined "sa_http_server_req_free") then begin
+  if (declared "sa_http_server_req_get_method" || declared "sa_http_server_req_get_path" || declared "sa_http_server_req_get_body" || declared "sa_http_server_req_get_header" || declared "sa_http_server_req_free" || declared "sa_http_server_req_free_v2" || declared "sa_http_server_req_get_target_v2" || declared "sa_http_server_req_get_query_v2" || declared "sa_http_server_resp_new_v2" || declared "sa_http_server_serve_threaded" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_req_get_method") && not (defined "sa_http_server_req_get_path") && not (defined "sa_http_server_req_get_body") && not (defined "sa_http_server_req_get_header") && not (defined "sa_http_server_req_free") then begin
       e "sa_http_server_req_get_method:";
       e "    push rbx";
       e "    push r12";
@@ -21702,7 +21703,7 @@ let emit_builtins m buf =
       e "    xor eax, eax";
       e "    ret";
   end;
-  if (declared "sa_http_server_resp_stream_new" || declared "sa_http_server_resp_new" || declared "sa_http_server_resp_set_content_type" || declared "sa_http_server_resp_stream_write" || declared "sa_http_server_resp_new_v2" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_stream_new_v2" || declared "sa_http_server_resp_add_header_v2" || declared "sa_http_server_resp_stream_add_header_v2" || declared "sa_http_server_resp_stream_write_v2" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_resp_stream_new") && not (defined "sa_http_server_resp_new") && not (defined "sa_http_server_resp_set_content_type") && not (defined "sa_http_server_resp_stream_write") then begin
+  if (declared "sa_http_server_resp_stream_new" || declared "sa_http_server_resp_new" || declared "sa_http_server_resp_set_content_type" || declared "sa_http_server_resp_stream_write" || declared "sa_http_server_resp_new_v2" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_stream_new_v2" || declared "sa_http_server_resp_add_header_v2" || declared "sa_http_server_resp_stream_add_header_v2" || declared "sa_http_server_resp_stream_write_v2" || declared "sa_http_server_serve_threaded" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_resp_stream_new") && not (defined "sa_http_server_resp_new") && not (defined "sa_http_server_resp_set_content_type") && not (defined "sa_http_server_resp_stream_write") then begin
       e "sa_http_server_resp_stream_new:";
       e "    push rbx";
       e "    push r12";
@@ -21905,7 +21906,7 @@ let emit_builtins m buf =
       e "    pop rbx";
       e "    ret";
   end;
-  if (declared "sa_http_server_resp_stream_flush" || declared "sa_http_server_resp_stream_end" || declared "sa_http_server_resp_send" || declared "sa_http_server_resp_stream_free" || declared "sa_http_server_resp_free" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_send_v2" || declared "sa_http_server_resp_send_head_v2" || declared "sa_http_server_resp_stream_flush_v2" || declared "sa_http_server_resp_stream_end_v2" || declared "sa_http_server_resp_stream_free_v2" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_resp_stream_flush") && not (defined "sa_http_server_resp_stream_end") && not (defined "sa_http_server_resp_send") && not (defined "sa_http_server_resp_stream_free") && not (defined "sa_http_server_resp_free") then begin
+  if (declared "sa_http_server_resp_stream_flush" || declared "sa_http_server_resp_stream_end" || declared "sa_http_server_resp_send" || declared "sa_http_server_resp_stream_free" || declared "sa_http_server_resp_free" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_send_v2" || declared "sa_http_server_resp_send_head_v2" || declared "sa_http_server_resp_stream_flush_v2" || declared "sa_http_server_resp_stream_end_v2" || declared "sa_http_server_resp_stream_free_v2" || declared "sa_http_server_serve_threaded" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_resp_stream_flush") && not (defined "sa_http_server_resp_stream_end") && not (defined "sa_http_server_resp_send") && not (defined "sa_http_server_resp_stream_free") && not (defined "sa_http_server_resp_free") then begin
       e "sa_http_server_resp_stream_flush:";
       e "    push rbx";
       e "    push r12";
@@ -22132,7 +22133,7 @@ let emit_builtins m buf =
       e "    xor eax, eax";
       e "    ret";
   end;
-  if List.exists (fun fs -> (Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) || fs.fname = "sa_http_server_set_max_body_bytes" || fs.fname = "sa_http_server_stop_serving") m.sigs then begin
+  if List.exists (fun fs -> (Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) || fs.fname = "sa_http_server_set_max_body_bytes" || fs.fname = "sa_http_server_stop_serving" || fs.fname = "sa_http_server_serve_threaded") m.sigs then begin
       e "sa_http_server_new_v2:";
       e "    test rdi, rdi";
       e "    jz .Lsv2_invalid_ret";
@@ -22858,6 +22859,7 @@ let emit_builtins m buf =
       e "    call .Lsv2_server_slot";
       e "    test rax, rax";
       e "    jz .Lsv2_stop_fail";
+      e "    mov qword ptr [rip + sa_hs_stopped], 1";
       e "    mov rdi, qword ptr [rax]";
       e "    cmp rdi, 0";
       e "    jl .Lsv2_stop_ok";
@@ -22869,6 +22871,61 @@ let emit_builtins m buf =
       e "    ret";
       e ".Lsv2_stop_fail:";
       e "    mov eax, 2";
+      e "    ret";
+      e "sa_http_server_serve_threaded:";
+      e "    push rbx";
+      e "    push r12";
+      e "    push r13";
+      e "    push r14";
+      e "    push r15";
+      e "    sub rsp, 32";
+      e "    mov rbx, rdi";
+      e "    mov r12, rdx";
+      e "    mov r13, rcx";
+      e "    mov r14, r8";
+      e "    xor r15, r15";
+      e "    test r12, r12";
+      e "    jz .Lsv2_serve_fail";
+      e "    mov rdi, rbx";
+      e "    call .Lsv2_server_slot";
+      e "    test rax, rax";
+      e "    jz .Lsv2_serve_fail";
+      e "    cmp qword ptr [rax], 0";
+      e "    jl .Lsv2_serve_fail";
+      e "    mov qword ptr [rip + sa_hs_stopped], 0";
+      e ".Lsv2_serve_loop:";
+      e "    cmp qword ptr [rip + sa_hs_stopped], 0";
+      e "    jne .Lsv2_serve_ok";
+      e "    test r14, r14";
+      e "    jz .Lsv2_serve_accept";
+      e "    cmp r15, r14";
+      e "    jae .Lsv2_serve_ok";
+      e ".Lsv2_serve_accept:";
+      e "    mov rdi, rbx";
+      e "    lea rsi, [rsp]";
+      e "    call sa_http_server_accept";
+      e "    test eax, eax";
+      e "    jnz .Lsv2_serve_accept_fail";
+      e "    inc r15";
+      e "    mov rdi, qword ptr [rsp]";
+      e "    mov rsi, r13";
+      e "    call r12";
+      e "    jmp .Lsv2_serve_loop";
+      e ".Lsv2_serve_accept_fail:";
+      e "    cmp qword ptr [rip + sa_hs_stopped], 0";
+      e "    jne .Lsv2_serve_ok";
+      e ".Lsv2_serve_fail:";
+      e "    mov eax, 2";
+      e "    jmp .Lsv2_serve_out";
+      e ".Lsv2_serve_ok:";
+      e "    xor eax, eax";
+      e ".Lsv2_serve_out:";
+      e "    add rsp, 32";
+      e "    pop r15";
+      e "    pop r14";
+      e "    pop r13";
+      e "    pop r12";
+      e "    pop rbx";
       e "    ret";
       e "sa_http_server_req_peer_addr_v2:";
       e "    push rbx";
@@ -38315,9 +38372,10 @@ let emit_builtins m buf =
          "sa_pbkdf2_hmac_sha256"; "sa_hkdf_sha256"; "sa_ecdsa_p256_verify";
          "sa_ecdsa_p256_sign"; "sa_ed25519_public_key"; "sa_rsa_oaep_sha256_decrypt";
          "sa_ed25519_sign"; "sa_ed25519_verify" ]
-       || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs
+       || declared "sa_http_server_serve_threaded" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs
        || declared "sa_http_server_set_max_body_bytes"
        || declared "sa_http_server_stop_serving"
+       || declared "sa_http_server_serve_threaded"
   then begin
     e ".Lsha256_block:";
     e "    sub rsp, 512";
@@ -82069,6 +82127,7 @@ let emit_asm m =
   e "sa_hsse_next: .skip 8";
   e "sa_hs_servers: .skip 512";
   e "sa_hs_maxbody: .skip 256";
+  e "sa_hs_stopped: .skip 8";
   e "sa_http_sreqs: .skip 3072";
   e "sa_http_sresps: .skip 3072";
   e "sa_env_tab: .skip 1536";
