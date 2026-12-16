@@ -362,3 +362,7 @@ val ecdhe_p256_keypair :
 val ecdhe_p256_shared : priv:string -> string -> string option
 (** X coordinate of the shared point; [None] on an invalid peer
     point or scalar. *)
+
+val ed_public_key : string -> string
+val ed_sign : string -> string -> string
+val ed_verify : string -> string -> string -> bool

@@ -12627,6 +12627,14 @@ let test_ssh_core () =
       | Error _ -> true | Ok _ -> false);
   ck (status_of_error (Invalid "x") = 1);
   ck (status_of_error Truncated = 9);
+  let prims = Ssh_transport.real_prims in
+  let seed = String.make 32 '\007' in
+  let pub = prims.Ssh_transport.ed25519_public_key seed in
+  let sig_bytes = prims.Ssh_transport.ed25519_sign ~seed "bear" in
+  ck (String.length pub = 32);
+  ck (String.length sig_bytes = 64);
+  ck (prims.Ssh_transport.ed25519_verify ~pub "bear" sig_bytes);
+  ck (not (prims.Ssh_transport.ed25519_verify ~pub "bear!" sig_bytes));
   report "ssh core" (!bad = 0)
     (Printf.sprintf "%d/%d checks bad" !bad !checks)
 
