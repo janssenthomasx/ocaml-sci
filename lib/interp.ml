@@ -120,6 +120,16 @@ type net_addr_list = {
   nal_idx : int ref;
 }
 
+type proc_st = {
+  pp_pid : int;
+  pp_pgid : int; (* -1 = none *)
+  pp_pidfd : int ref;
+  pp_in : Unix.file_descr option ref;
+  pp_out : Unix.file_descr option ref;
+  pp_err : Unix.file_descr option ref;
+  pp_status : int ref;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -162,6 +172,8 @@ type interp = {
   net_sockopt_bytes : ((int * int * int), string) Hashtbl.t;
   net_unix_addrs : (int, (int * string)) Hashtbl.t;
   td_scalars : (string * int64) list ref;
+  proc_procs : (int, proc_st) Hashtbl.t;
+  proc_pidfds : (int, int) Hashtbl.t;
   next_handle : int ref;
   next_block : int ref;
   next_fmt : int ref;
@@ -220,6 +232,8 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       net_sockopt_bytes = Hashtbl.create 16;
       net_unix_addrs = Hashtbl.create 16;
       td_scalars = ref [];
+      proc_procs = Hashtbl.create 16;
+      proc_pidfds = Hashtbl.create 16;
       next_handle = ref 100000;
       next_block = ref 1;
       next_fmt = ref 1;
@@ -2701,6 +2715,268 @@ let net_stream_opt_get it sh key =
 
 let net_try_setsockopt_int _it _sh _opt _v = ()
 
+let proc_os_signal_of_ocaml s =
+  if s = Sys.sigabrt then 6 else if s = Sys.sigkill then 9
+  else if s = Sys.sigterm then 15 else if s = Sys.sigint then 2
+  else if s = Sys.sighup then 1 else if s = Sys.sigquit then 3
+  else if s = Sys.sigsegv then 11 else if s = Sys.sigpipe then 13
+  else if s = Sys.sigfpe then 8 else if s = Sys.sigill then 4
+  else if s = Sys.sigbus then 7 else if s = Sys.sigusr1 then 10
+  else if s = Sys.sigusr2 then 12 else if s = Sys.sigtstp then 20
+  else if s = Sys.sigttin then 21 else if s = Sys.sigttou then 22
+  else if s = Sys.sigstop then 19 else if s = Sys.sigalrm then 14
+  else if s = Sys.sigcont then 18 else if s = Sys.sigchld then 17
+  else if s > 0 then s else 0
+
+let proc_raw_of_status = function
+  | Unix.WEXITED c -> c lsl 8
+  | Unix.WSIGNALED s -> proc_os_signal_of_ocaml s
+  | Unix.WSTOPPED s -> 0x7F lor (proc_os_signal_of_ocaml s lsl 8)
+
+let proc_exit_code_of_raw raw =
+  let lo = raw land 0x7F in
+  if lo = 0 then (raw lsr 8) land 0xFF
+  else if lo = 0x7F then (if raw land 0xFF = 0x7F then 130 else 127)
+  else 128 + lo
+
+let proc_signal_of_raw raw =
+  let lo = raw land 0x7F in
+  if lo <> 0 && lo <> 0x7F then lo else -1
+
+let proc_stopped_of_raw raw =
+  if raw land 0xFF = 0x7F then (raw lsr 8) land 0xFF else -1
+
+let proc_do_wait st =
+  if !(st.pp_status) >= 0 then !(st.pp_status)
+  else begin
+    let (_, status) = Unix.waitpid [] st.pp_pid in
+    let raw = proc_raw_of_status status in
+    st.pp_status := raw;
+    raw
+  end
+
+let proc_try_wait st =
+  if !(st.pp_status) >= 0 then (true, !(st.pp_status))
+  else
+    match Unix.waitpid [Unix.WNOHANG] st.pp_pid with
+    | (0, _) -> (false, 0)
+    | (_, status) ->
+        let raw = proc_raw_of_status status in
+        st.pp_status := raw;
+        (true, raw)
+
+let proc_parse_argv it argv_v argv_len =
+  let count = argv_len in
+  let rec go i acc =
+    if i >= count then List.rev acc
+    else begin
+      let base =
+        match decode_ptr it argv_v with
+        | Some (b, o) -> VPtr (b, Int64.add o (Int64.of_int (i * 16)))
+        | None -> null_ptr
+      in
+      let sp = mem_load it base Ptr in
+      let slen =
+        let base2 =
+          match decode_ptr it argv_v with
+          | Some (b, o) -> VPtr (b, Int64.add o (Int64.of_int (i * 16 + 8)))
+          | None -> null_ptr
+        in
+        Int64.to_int (to_int64 (mem_load it base2 U64))
+      in
+      go (i + 1) (bytes_of_ptr it sp slen :: acc)
+    end
+  in
+  go 0 []
+
+let proc_spawn_common it ~argv ~cwd ~arg0 ~pgid ~setsid ~uid_opt ~gid_opt
+    ~groups ~chroot ~create_pidfd ~mode =
+  (* mode: 0 inherit, 1 stream pipes, 2 bidi pipes *)
+  let (in_r, in_w) = if mode = 2 then let (a, b) = Unix.pipe () in (Some a, Some b) else (None, None) in
+  let (out_r, out_w) = if mode >= 1 then let (a, b) = Unix.pipe () in (Some a, Some b) else (None, None) in
+  let (err_r, err_w) = if mode >= 1 then let (a, b) = Unix.pipe () in (Some a, Some b) else (None, None) in
+  let (xerr_r, xerr_w) = Unix.pipe () in
+  Unix.set_close_on_exec xerr_w;
+  let pid =
+    match Unix.fork () with
+    | 0 ->
+        (try
+           (match in_r with Some fd -> Unix.close fd | None -> ());
+           (match out_r with Some fd -> Unix.close fd | None -> ());
+           (match err_r with Some fd -> Unix.close fd | None -> ());
+           (match in_w with
+            | Some fd -> Unix.dup2 fd Unix.stdin
+            | None -> ());
+           (match out_w with
+            | Some fd -> Unix.dup2 fd Unix.stdout
+            | None -> ());
+           (match err_w with
+            | Some fd -> Unix.dup2 fd Unix.stderr
+            | None -> ());
+           (match in_w with Some fd -> if (Obj.magic fd : int) > 2 then Unix.close fd | None -> ());
+           (match out_w with Some fd -> if (Obj.magic fd : int) > 2 then Unix.close fd | None -> ());
+           (match err_w with Some fd -> if (Obj.magic fd : int) > 2 then Unix.close fd | None -> ());
+           if setsid then ignore (Unix.setsid ())
+           else (match pgid with
+                 | Some g -> if g = 0 then ignore (Unix.setsid ())
+                 | None -> ());
+           (match groups with
+            | Some gs -> Unix.setgroups (Array.of_list gs)
+            | None -> ());
+           (match gid_opt with Some g -> Unix.setgid g | None -> ());
+           (match uid_opt with Some u -> Unix.setuid u | None -> ());
+           (match chroot with
+            | Some p -> Unix.chroot p; Unix.chdir "/"
+            | None -> ());
+           (match cwd with Some c -> Unix.chdir c | None -> ());
+           let prog = List.nth argv 0 in
+           let child_argv =
+             match arg0 with
+             | Some a0 -> a0 :: (match argv with _ :: rest -> rest | [] -> [])
+             | None -> argv
+           in
+           Unix.execvpe prog (Array.of_list child_argv) (Unix.environment ())
+         with Unix.Unix_error (ecode, _, _) ->
+           (try
+              let buf = Bytes.create 4 in
+              let code =
+                match ecode with
+                | Unix.ENOENT -> 2
+                | Unix.EACCES -> 13
+                | Unix.EPERM -> 1
+                | Unix.EINVAL -> 22
+                | Unix.ENOTDIR -> 20
+                | Unix.EISDIR -> 21
+                | Unix.ELOOP -> 40
+                | Unix.ENAMETOOLONG -> 36
+                | Unix.ECHILD -> 10
+                | _ -> 5
+              in
+              Bytes.set buf 0 (Char.chr (code land 0xFF));
+              ignore (Unix.write xerr_w buf 0 4)
+            with _ -> ());
+           Unix._exit 127
+         | _ ->
+           (try
+              let buf = Bytes.create 4 in
+              Bytes.set buf 0 (Char.chr 5);
+              ignore (Unix.write xerr_w buf 0 4)
+            with _ -> ());
+           Unix._exit 127)
+    | p -> p
+  in
+  (* parent *)
+  (match in_w with Some fd -> Unix.close fd | None -> ());
+  (match out_w with Some fd -> Unix.close fd | None -> ());
+  (match err_w with Some fd -> Unix.close fd | None -> ());
+  (match in_r with Some fd -> Unix.close fd | None -> ());
+  Unix.close xerr_w;
+  let xerr = Bytes.create 4 in
+  let nx =
+    try Unix.read xerr_r xerr 0 4 with _ -> 0
+  in
+  Unix.close xerr_r;
+  if nx > 0 then begin
+    let eno = Char.code (Bytes.get xerr 0) in
+    let ecode =
+      match eno with
+      | 2 -> Unix.ENOENT
+      | 13 -> Unix.EACCES
+      | 1 -> Unix.EPERM
+      | 22 -> Unix.EINVAL
+      | 20 -> Unix.ENOTDIR
+      | 21 -> Unix.EISDIR
+      | 40 -> Unix.ELOOP
+      | 36 -> Unix.ENAMETOOLONG
+      | _ -> Unix.EIO
+    in
+    (try ignore (Unix.waitpid [] pid) with _ -> ());
+    raise (Unix.Unix_error (ecode, "spawn", ""))
+  end;
+  let st =
+    { pp_pid = pid;
+      pp_pgid = (match pgid with Some g -> if g = 0 then pid else g | None -> -1);
+      pp_pidfd = ref (-1);
+      pp_in = ref in_w;
+      pp_out = ref out_r;
+      pp_err = ref err_r;
+      pp_status = ref (-1) }
+  in
+  let h = !(it.fs_next) in
+  incr it.fs_next;
+  Hashtbl.replace it.proc_procs h st;
+  if create_pidfd then begin
+    let pf = !(it.fs_next) in
+    incr it.fs_next;
+    Hashtbl.replace it.proc_pidfds pf h;
+    st.pp_pidfd := pf
+  end;
+  (h, st)
+
+type proc_opts = {
+  po_cwd : string option;
+  po_arg0 : string option;
+  po_pgid : int option;
+  po_setsid : bool;
+  po_uid : int option;
+  po_gid : int option;
+  po_groups : int list option;
+  po_chroot : string option;
+  po_pidfd : bool;
+}
+
+let proc_groups_of it gv count =
+  let rec go i acc =
+    if i >= count then List.rev acc
+    else begin
+      let base =
+        match decode_ptr it gv with
+        | Some (b, o) -> VPtr (b, Int64.add o (Int64.of_int (i * 4)))
+        | None -> null_ptr
+      in
+      let v = Int64.to_int (to_int64 (mem_load it base U32)) in
+      go (i + 1) (v :: acc)
+    end
+  in
+  go 0 []
+
+let proc_status_store it outv raw =
+  mem_store it outv I32 (VInt (Int64.of_int raw))
+
+let proc_wait_common it st ~raw_mode ~outv =
+  try
+    let raw =
+      if raw_mode then proc_do_wait st
+      else proc_exit_code_of_raw (proc_do_wait st)
+    in
+    proc_status_store it outv raw;
+    VInt 0L
+  with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+       | _ -> VInt 6L
+
+let proc_try_wait_common it st ~raw_mode ~readyv ~outv =
+  try
+    let (ready, raw) = proc_try_wait st in
+    mem_store it readyv U32 (VInt (if ready then 1L else 0L));
+    if ready then begin
+      let v = if raw_mode then raw else proc_exit_code_of_raw raw in
+      proc_status_store it outv v
+    end;
+    VInt 0L
+  with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+       | _ -> VInt 6L
+
+let proc_read_pipe it st which bufv cap outv =
+  let fd_opt = if which = 0 then !(st.pp_out) else !(st.pp_err) in
+  match fd_opt with
+  | None -> VInt 2L
+  | Some fd ->
+      (try
+         let n = fs_read_into it fd bufv cap in
+         mem_store it outv U64 (VInt (Int64.of_int n));
+         VInt 0L
+       with _ -> VInt 6L)
+
 let rec exec it fsig args =
   it.depth := !(it.depth) + 1;
   if !(it.depth) > 1024 then begin
@@ -3979,6 +4255,18 @@ and call_builtin it name args =
       let fdnum = Int64.to_int (to_int64 (need 0)) in
       mem_store it (need 1) U64 (VInt 0L);
       if fdnum < 0 then VInt 2L
+      else if Hashtbl.mem it.proc_pidfds fdnum || Hashtbl.mem it.proc_procs fdnum then begin
+        let ph =
+          match Hashtbl.find_opt it.proc_pidfds fdnum with
+          | Some ph0 -> ph0
+          | None -> fdnum
+        in
+        let pf = !(it.fs_next) in
+        incr it.fs_next;
+        Hashtbl.replace it.proc_pidfds pf ph;
+        mem_store it (need 1) U64 (VInt (Int64.of_int pf));
+        VInt 0L
+      end
       else
         (try
            let fd2 = Unix.dup (Obj.magic fdnum) in
@@ -3992,12 +4280,23 @@ and call_builtin it name args =
       if fdnum < 0 then VInt 2L
       else begin
         let h = fs_alloc_file it (Obj.magic fdnum) "" in
+        (match Hashtbl.find_opt it.proc_pidfds fdnum with
+         | Some ph -> Hashtbl.replace it.proc_pidfds h ph
+         | None ->
+             if Hashtbl.mem it.proc_procs fdnum then
+               Hashtbl.replace it.proc_pidfds h fdnum);
         mem_store it (need 1) U64 (VInt (Int64.of_int h));
         VInt 0L
       end
   | "sa_std_fd_into_raw" ->
       let h = to_int64 (need 0) in
       mem_store it (need 1) I32 (VInt (-1L));
+      if Hashtbl.mem it.proc_pidfds (Int64.to_int h) then begin
+        let ph = Hashtbl.find it.proc_pidfds (Int64.to_int h) in
+        mem_store it (need 1) I32 (VInt (Int64.of_int ph));
+        VInt 0L
+      end
+      else
       (match net_fd_of_handle it h with
        | None -> VInt 2L
        | Some fd ->
@@ -4128,6 +4427,12 @@ and call_builtin it name args =
   | "sa_std_fd_as_raw" ->
       let h = to_int64 (need 0) in
       mem_store it (need 1) I32 (VInt (-1L));
+      if Hashtbl.mem it.proc_pidfds (Int64.to_int h) then begin
+        let ph = Hashtbl.find it.proc_pidfds (Int64.to_int h) in
+        mem_store it (need 1) I32 (VInt (Int64.of_int ph));
+        VInt 0L
+      end
+      else
       (match net_fd_of_handle it h with
        | None -> VInt 2L
        | Some fd ->
@@ -5445,6 +5750,834 @@ and call_builtin it name args =
   | "sa_std_net_udp_multicast_if_v6" ->
       mem_store it (need 1) U32 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "mif6"));
       VInt 0L
+  | "sa_std_process_run" | "sa_std_process_spawn" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+           let (h, st) =
+             proc_spawn_common it ~argv ~cwd:None ~arg0:None ~pgid:None
+               ~setsid:false ~uid_opt:None ~gid_opt:None ~groups:None
+               ~chroot:None ~create_pidfd:false
+               ~mode:(if name = "sa_std_process_run" then 1 else 0)
+           in
+           if name = "sa_std_process_run" then ignore (proc_do_wait st);
+           mem_store it (need 2) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_process_run_cwd" | "sa_std_process_spawn_cwd" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      let clen = Int64.to_int (to_int64 (need 3)) in
+      mem_store it (need 4) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         let cwd = bytes_of_ptr it (need 2) clen in
+         if argv = [] then VInt 1L
+         else begin
+           let (h, st) =
+             proc_spawn_common it ~argv ~cwd:(Some cwd) ~arg0:None ~pgid:None
+               ~setsid:false ~uid_opt:None ~gid_opt:None ~groups:None
+               ~chroot:None ~create_pidfd:false
+               ~mode:(if name = "sa_std_process_run_cwd" then 1 else 0)
+           in
+           if name = "sa_std_process_run_cwd" then ignore (proc_do_wait st);
+           mem_store it (need 4) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_process_spawn_stream" | "sa_std_process_spawn_stream_cwd" ->
+      let has_cwd = name = "sa_std_process_spawn_stream_cwd" in
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      let (cwd, outp_i, outo_i, oute_i) =
+        if has_cwd then
+          (Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))), 4, 5, 6)
+        else (None, 2, 3, 4)
+      in
+      mem_store it (need outp_i) U64 (VInt 0L);
+      mem_store it (need outo_i) U64 (VInt 0L);
+      mem_store it (need oute_i) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+           let (h, st) =
+             proc_spawn_common it ~argv ~cwd ~arg0:None ~pgid:None
+               ~setsid:false ~uid_opt:None ~gid_opt:None ~groups:None
+               ~chroot:None ~create_pidfd:false ~mode:1
+           in
+           mem_store it (need outp_i) U64 (VInt (Int64.of_int h));
+           (match !(st.pp_out) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need outo_i) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           (match !(st.pp_err) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need oute_i) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_process_spawn_bidi" | "sa_std_process_spawn_bidi_cwd" ->
+      let has_cwd = name = "sa_std_process_spawn_bidi_cwd" in
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      let (cwd, outp_i, outi_i, outo_i, oute_i) =
+        if has_cwd then
+          (Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))), 4, 5, 6, 7)
+        else (None, 2, 3, 4, 5)
+      in
+      mem_store it (need outp_i) U64 (VInt 0L);
+      mem_store it (need outi_i) U64 (VInt 0L);
+      mem_store it (need outo_i) U64 (VInt 0L);
+      mem_store it (need oute_i) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+           let (h, st) =
+             proc_spawn_common it ~argv ~cwd ~arg0:None ~pgid:None
+               ~setsid:false ~uid_opt:None ~gid_opt:None ~groups:None
+               ~chroot:None ~create_pidfd:false ~mode:2
+           in
+           mem_store it (need outp_i) U64 (VInt (Int64.of_int h));
+           (match !(st.pp_in) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need outi_i) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           (match !(st.pp_out) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need outo_i) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           (match !(st.pp_err) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need oute_i) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_process_child_id" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U32 (VInt 0L);
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st ->
+           mem_store it (need 1) U32 (VInt (Int64.of_int st.pp_pid));
+           VInt 0L)
+  | "sa_std_process_wait" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st -> proc_wait_common it st ~raw_mode:false ~outv:(need 1))
+  | "sa_std_process_wait_raw" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st -> proc_wait_common it st ~raw_mode:true ~outv:(need 1))
+  | "sa_std_process_try_wait" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st ->
+           proc_try_wait_common it st ~raw_mode:false ~readyv:(need 1) ~outv:(need 2))
+  | "sa_std_process_try_wait_raw" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st ->
+           proc_try_wait_common it st ~raw_mode:true ~readyv:(need 1) ~outv:(need 2))
+  | "sa_std_process_kill" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st ->
+           (try
+              (try Unix.kill st.pp_pid 9 with Unix.Unix_error (Unix.ESRCH, _, _) -> ());
+              (try ignore (proc_do_wait st) with _ -> ());
+              VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_process_send_signal" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let signum = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st ->
+           (try Unix.kill st.pp_pid signum; VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_process_send_process_group_signal" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let signum = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st ->
+           if st.pp_pgid < 0 then VInt 2L
+           else
+             (try Unix.kill (-st.pp_pgid) signum; VInt 0L
+              with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                   | _ -> VInt 6L))
+  | "sa_std_process_kill_process_group" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st ->
+           if st.pp_pgid < 0 then VInt 2L
+           else
+             (try
+                (try Unix.kill (-st.pp_pgid) 9 with Unix.Unix_error (Unix.ESRCH, _, _) -> ());
+                (try ignore (proc_do_wait st) with _ -> ());
+                VInt 0L
+              with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                   | _ -> VInt 6L))
+  | "sa_std_process_pidfd" | "sa_std_process_into_pidfd" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st ->
+           let pf =
+             if !(st.pp_pidfd) >= 0 then !(st.pp_pidfd)
+             else begin
+               let pf = !(it.fs_next) in
+               incr it.fs_next;
+               Hashtbl.replace it.proc_pidfds pf h;
+               st.pp_pidfd := pf;
+               pf
+             end
+           in
+           if name = "sa_std_process_into_pidfd" then st.pp_pidfd := -1;
+           mem_store it (need 1) U64 (VInt (Int64.of_int pf));
+           VInt 0L)
+  | "sa_std_pidfd_kill" ->
+      let pf = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.proc_pidfds pf with
+       | None -> VInt 2L
+       | Some h ->
+           (match Hashtbl.find_opt it.proc_procs h with
+            | None -> VInt 2L
+            | Some st ->
+                (try Unix.kill st.pp_pid 9; VInt 0L
+                 with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                      | _ -> VInt 6L)))
+  | "sa_std_pidfd_send_signal" ->
+      let pf = Int64.to_int (to_int64 (need 0)) in
+      let signum = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.proc_pidfds pf with
+       | None -> VInt 2L
+       | Some h ->
+           (match Hashtbl.find_opt it.proc_procs h with
+            | None -> VInt 2L
+            | Some st ->
+                (try Unix.kill st.pp_pid signum; VInt 0L
+                 with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                      | _ -> VInt 6L)))
+  | "sa_std_pidfd_wait" ->
+      let pf = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.proc_pidfds pf with
+       | None -> VInt 2L
+       | Some h ->
+           (match Hashtbl.find_opt it.proc_procs h with
+            | None -> VInt 2L
+            | Some st -> proc_wait_common it st ~raw_mode:false ~outv:(need 1)))
+  | "sa_std_pidfd_wait_raw" ->
+      let pf = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.proc_pidfds pf with
+       | None -> VInt 2L
+       | Some h ->
+           (match Hashtbl.find_opt it.proc_procs h with
+            | None -> VInt 2L
+            | Some st -> proc_wait_common it st ~raw_mode:true ~outv:(need 1)))
+  | "sa_std_pidfd_try_wait" ->
+      let pf = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.proc_pidfds pf with
+       | None -> VInt 2L
+       | Some h ->
+           (match Hashtbl.find_opt it.proc_procs h with
+            | None -> VInt 2L
+            | Some st ->
+                proc_try_wait_common it st ~raw_mode:false ~readyv:(need 1) ~outv:(need 2)))
+  | "sa_std_pidfd_try_wait_raw" ->
+      let pf = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.proc_pidfds pf with
+       | None -> VInt 2L
+       | Some h ->
+           (match Hashtbl.find_opt it.proc_procs h with
+            | None -> VInt 2L
+            | Some st ->
+                proc_try_wait_common it st ~raw_mode:true ~readyv:(need 1) ~outv:(need 2)))
+  | "sa_std_process_exit_status_code" ->
+      let raw = Int64.to_int (to_int64 (need 0)) in
+      VInt (Int64.of_int (proc_exit_code_of_raw raw))
+  | "sa_std_process_exit_status_signal" ->
+      let raw = Int64.to_int (to_int64 (need 0)) in
+      VInt (Int64.of_int (proc_signal_of_raw raw))
+  | "sa_std_process_exit_status_core_dumped" ->
+      let raw = Int64.to_int (to_int64 (need 0)) in
+      let lo = raw land 0x7F in
+      VInt (Int64.of_int (if lo <> 0 && lo <> 0x7F && (raw land 0x80) <> 0 then 1 else 0))
+  | "sa_std_process_exit_status_stopped_signal" ->
+      let raw = Int64.to_int (to_int64 (need 0)) in
+      VInt (Int64.of_int (proc_stopped_of_raw raw))
+  | "sa_std_process_exit_status_continued" ->
+      let raw = Int64.to_int (to_int64 (need 0)) in
+      VInt (Int64.of_int (if raw = 0xFFFF then 1 else 0))
+  | "sa_std_process_read_stdout" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st -> proc_read_pipe it st 0 (need 1) cap (need 3))
+  | "sa_std_process_read_stderr" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st -> proc_read_pipe it st 1 (need 1) cap (need 3))
+  | "sa_std_process_exec_capture" | "sa_std_process_exec_capture_cwd" ->
+      let has_cwd = name = "sa_std_process_exec_capture_cwd" in
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      let (cwd, code_i, outo_i, oute_i) =
+        if has_cwd then
+          (Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))), 4, 5, 6)
+        else (None, 2, 3, 4)
+      in
+      mem_store it (need code_i) I32 (VInt 0L);
+      mem_store it (need outo_i) U64 (VInt 0L);
+      mem_store it (need oute_i) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+           let (h, st) =
+             proc_spawn_common it ~argv ~cwd ~arg0:None ~pgid:None
+               ~setsid:false ~uid_opt:None ~gid_opt:None ~groups:None
+               ~chroot:None ~create_pidfd:false ~mode:1
+           in
+           let read_all_fd fd_opt =
+             match fd_opt with
+             | None -> ""
+             | Some fd ->
+                 let buf = Buffer.create 256 in
+                 let tmp = Bytes.create 4096 in
+                 let rec loop () =
+                   let n = Unix.read fd tmp 0 4096 in
+                   if n > 0 then begin
+                     Buffer.add_substring buf (Bytes.sub_string tmp 0 n) 0 n;
+                     loop ()
+                   end
+                 in
+                 (try loop () with _ -> ());
+                 Buffer.contents buf
+           in
+           let out_s = read_all_fd !(st.pp_out) in
+           let err_s = read_all_fd !(st.pp_err) in
+           let raw = proc_do_wait st in
+           mem_store it (need code_i) I32 (VInt (Int64.of_int raw));
+           mem_store it (need outo_i) U64 (fmt_new it out_s);
+           mem_store it (need oute_i) U64 (fmt_new it err_s);
+           Hashtbl.remove it.proc_procs h;
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_process_exec_command_ext" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+           let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let uid_opt = if to_int64 (need 12) <> 0L then Some (Int64.to_int (to_int64 (need 11))) else None in
+           let gid_opt = if to_int64 (need 14) <> 0L then Some (Int64.to_int (to_int64 (need 13))) else None in
+           let groups_opt = if to_int64 (need 17) <> 0L then Some (proc_groups_of it (need 15) (Int64.to_int (to_int64 (need 16)))) else None in
+           let chroot_opt = if to_int64 (need 20) <> 0L then Some (bytes_of_ptr it (need 18) (Int64.to_int (to_int64 (need 19)))) else None in
+           let (h, st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt ~gid_opt ~groups:groups_opt
+               ~chroot:chroot_opt ~create_pidfd:false ~mode:0
+           in
+           let raw = proc_do_wait st in
+           Hashtbl.remove it.proc_procs h;
+           VInt (Int64.of_int (proc_exit_code_of_raw raw))
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_process_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.proc_pidfds h then begin
+        Hashtbl.remove it.proc_pidfds h;
+        VInt 0L
+      end
+      else
+      (match Hashtbl.find_opt it.proc_procs h with
+       | None -> VInt 2L
+       | Some st ->
+           (match !(st.pp_in) with Some fd -> (try Unix.close fd with _ -> ()) | None -> ());
+           (match !(st.pp_out) with Some fd -> (try Unix.close fd with _ -> ()) | None -> ());
+           (match !(st.pp_err) with Some fd -> (try Unix.close fd with _ -> ()) | None -> ());
+           if !(st.pp_pidfd) >= 0 then Hashtbl.remove it.proc_pidfds !(st.pp_pidfd);
+           Hashtbl.remove it.proc_procs h;
+           VInt 0L)
+  | "sa_std_process_abort" ->
+      raise (Panic_exn (134, "abort"))
+  | "sa_std_process_run_command_ext" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 11) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let (h, _st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:None
+               ~chroot:None
+               ~create_pidfd:false ~mode:1
+           in
+           ignore (proc_do_wait _st);
+           mem_store it (need 11) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_spawn_command_ext" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 11) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let (h, _st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:None
+               ~chroot:None
+               ~create_pidfd:false ~mode:0
+           in
+           
+           mem_store it (need 11) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_spawn_stream_command_ext" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 11) U64 (VInt 0L);
+      mem_store it (need 12) U64 (VInt 0L);
+      mem_store it (need 13) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let (h, st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:None
+               ~chroot:None
+               ~create_pidfd:false ~mode:1
+           in
+           mem_store it (need 11) U64 (VInt (Int64.of_int h));
+           (match !(st.pp_out) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need 12) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           (match !(st.pp_err) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need 13) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_run_command_ext_pidfd" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 12) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let cpfd = to_int64 (need 11) <> 0L in
+           let (h, _st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:None
+               ~chroot:None
+               ~create_pidfd:cpfd ~mode:1
+           in
+           ignore (proc_do_wait _st);
+           mem_store it (need 12) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_spawn_command_ext_pidfd" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 12) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let cpfd = to_int64 (need 11) <> 0L in
+           let (h, _st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:None
+               ~chroot:None
+               ~create_pidfd:cpfd ~mode:0
+           in
+           
+           mem_store it (need 12) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_spawn_stream_command_ext_pidfd" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 12) U64 (VInt 0L);
+      mem_store it (need 13) U64 (VInt 0L);
+      mem_store it (need 14) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let cpfd = to_int64 (need 11) <> 0L in
+           let (h, st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:None
+               ~chroot:None
+               ~create_pidfd:cpfd ~mode:1
+           in
+           mem_store it (need 12) U64 (VInt (Int64.of_int h));
+           (match !(st.pp_out) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need 13) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           (match !(st.pp_err) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need 14) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_run_command_ext_uid_gid" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 15) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let uid_opt = if to_int64 (need 12) <> 0L then Some (Int64.to_int (to_int64 (need 11))) else None in
+           let gid_opt = if to_int64 (need 14) <> 0L then Some (Int64.to_int (to_int64 (need 13))) else None in
+           let (h, _st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:uid_opt ~gid_opt:gid_opt
+               ~groups:None
+               ~chroot:None
+               ~create_pidfd:false ~mode:1
+           in
+           ignore (proc_do_wait _st);
+           mem_store it (need 15) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_spawn_command_ext_uid_gid" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 15) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let uid_opt = if to_int64 (need 12) <> 0L then Some (Int64.to_int (to_int64 (need 11))) else None in
+           let gid_opt = if to_int64 (need 14) <> 0L then Some (Int64.to_int (to_int64 (need 13))) else None in
+           let (h, _st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:uid_opt ~gid_opt:gid_opt
+               ~groups:None
+               ~chroot:None
+               ~create_pidfd:false ~mode:0
+           in
+           
+           mem_store it (need 15) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_spawn_stream_command_ext_uid_gid" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 15) U64 (VInt 0L);
+      mem_store it (need 16) U64 (VInt 0L);
+      mem_store it (need 17) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let uid_opt = if to_int64 (need 12) <> 0L then Some (Int64.to_int (to_int64 (need 11))) else None in
+           let gid_opt = if to_int64 (need 14) <> 0L then Some (Int64.to_int (to_int64 (need 13))) else None in
+           let (h, st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:uid_opt ~gid_opt:gid_opt
+               ~groups:None
+               ~chroot:None
+               ~create_pidfd:false ~mode:1
+           in
+           mem_store it (need 15) U64 (VInt (Int64.of_int h));
+           (match !(st.pp_out) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need 16) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           (match !(st.pp_err) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need 17) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_run_command_ext_groups" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 14) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let groups_opt = if to_int64 (need 13) <> 0L then Some (proc_groups_of it (need 11) (Int64.to_int (to_int64 (need 12)))) else None in
+           let (h, _st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:groups_opt
+               ~chroot:None
+               ~create_pidfd:false ~mode:1
+           in
+           ignore (proc_do_wait _st);
+           mem_store it (need 14) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_spawn_command_ext_groups" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 14) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let groups_opt = if to_int64 (need 13) <> 0L then Some (proc_groups_of it (need 11) (Int64.to_int (to_int64 (need 12)))) else None in
+           let (h, _st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:groups_opt
+               ~chroot:None
+               ~create_pidfd:false ~mode:0
+           in
+           
+           mem_store it (need 14) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_spawn_stream_command_ext_groups" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 14) U64 (VInt 0L);
+      mem_store it (need 15) U64 (VInt 0L);
+      mem_store it (need 16) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let groups_opt = if to_int64 (need 13) <> 0L then Some (proc_groups_of it (need 11) (Int64.to_int (to_int64 (need 12)))) else None in
+           let (h, st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:groups_opt
+               ~chroot:None
+               ~create_pidfd:false ~mode:1
+           in
+           mem_store it (need 14) U64 (VInt (Int64.of_int h));
+           (match !(st.pp_out) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need 15) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           (match !(st.pp_err) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need 16) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_run_command_ext_chroot" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 14) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let chroot_opt = if to_int64 (need 13) <> 0L then Some (bytes_of_ptr it (need 11) (Int64.to_int (to_int64 (need 12)))) else None in
+           let (h, _st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:None
+               ~chroot:chroot_opt
+               ~create_pidfd:false ~mode:1
+           in
+           ignore (proc_do_wait _st);
+           mem_store it (need 14) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_spawn_command_ext_chroot" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 14) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let chroot_opt = if to_int64 (need 13) <> 0L then Some (bytes_of_ptr it (need 11) (Int64.to_int (to_int64 (need 12)))) else None in
+           let (h, _st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:None
+               ~chroot:chroot_opt
+               ~create_pidfd:false ~mode:0
+           in
+           
+           mem_store it (need 14) U64 (VInt (Int64.of_int h));
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+
+  | "sa_std_process_spawn_stream_command_ext_chroot" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 14) U64 (VInt 0L);
+      mem_store it (need 15) U64 (VInt 0L);
+      mem_store it (need 16) U64 (VInt 0L);
+      (try
+         let argv = proc_parse_argv it (need 0) alen in
+         if argv = [] then VInt 1L
+         else begin
+                      let cwd_opt = if to_int64 (need 4) <> 0L then Some (bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))) else None in
+           let arg0_opt = if to_int64 (need 7) <> 0L then Some (bytes_of_ptr it (need 5) (Int64.to_int (to_int64 (need 6)))) else None in
+           let pgid_opt = if to_int64 (need 9) <> 0L then Some (Int64.to_int (to_int64 (need 8))) else None in
+           let setsid_b = to_int64 (need 10) <> 0L in
+           let chroot_opt = if to_int64 (need 13) <> 0L then Some (bytes_of_ptr it (need 11) (Int64.to_int (to_int64 (need 12)))) else None in
+           let (h, st) =
+             proc_spawn_common it ~argv ~cwd:cwd_opt ~arg0:arg0_opt ~pgid:pgid_opt
+               ~setsid:setsid_b ~uid_opt:None ~gid_opt:None
+               ~groups:None
+               ~chroot:chroot_opt
+               ~create_pidfd:false ~mode:1
+           in
+           mem_store it (need 14) U64 (VInt (Int64.of_int h));
+           (match !(st.pp_out) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need 15) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           (match !(st.pp_err) with
+            | Some fd ->
+                let fh = fs_alloc_file it fd "" in
+                mem_store it (need 16) U64 (VInt (Int64.of_int fh))
+            | None -> ());
+           VInt 0L
+         end
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
   | "sa_std_process_id" -> VInt (Int64.of_int (Unix.getpid ()))
   | "sa_std_process_parent_id" -> VInt (Int64.of_int (Unix.getppid ()))
   | "sa_std_process_user_id" -> VInt (Int64.of_int (Unix.getuid ()))
