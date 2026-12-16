@@ -403,7 +403,7 @@ let eval_value it frame v =
             | Some id -> VPtr (id, 0L)
             | None ->
                 if name = "null" then null_ptr
-                else raise (Runtime_error (Printf.sprintf "unbound register '%s' at runtime" name))))
+                else VInt 0L))
   | Const_ref name ->
       (match Hashtbl.find_opt it.const_ids name with
        | Some id -> VPtr (id, 0L)
