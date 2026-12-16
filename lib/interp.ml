@@ -692,13 +692,28 @@ let decode_ptr it = function
       if b > 0 && Hashtbl.mem it.blocks b then Some (b, o) else None
   | _ -> None
 
+(* Slack growth cap: a wild offset must trap (101) instead of forcing
+   a huge zero-filled allocation or truncating through Int64.to_int.
+   Default matches the 1GiB alloc cap; SA_MAX_BLOCK_BYTES overrides. *)
+let max_block_bytes () =
+  match Sys.getenv_opt "SA_MAX_BLOCK_BYTES" with
+  | Some v -> (try max 4096 (int_of_string v) with _ -> 0x40000000)
+  | None -> 0x40000000
+
 let check_bounds it (b, off) width =
   (* sci's interpreter runs on host allocations without bounds
      checks; overflow within a live block grows it zero-filled so
      demos with slack layouts keep their observable behaviour.
-     Null/invalid blocks and negative offsets still trap. *)
+     Null/invalid blocks, negative offsets, and growth past
+     max_block_bytes trap. *)
   let bytes = block_bytes it (b, off) in
-  if b = 0 || Int64.compare off 0L < 0 then
+  if b = 0 || Int64.compare off 0L < 0 || width < 0
+     || Int64.compare off (Int64.of_int (max_block_bytes ())) > 0
+     || Int64.compare
+          (Int64.add off (Int64.of_int width))
+          (Int64.of_int (max_block_bytes ()))
+        > 0
+  then
     raise
       (Panic_exn
          (101,
@@ -6002,17 +6017,7 @@ let mem_copy_in it ptr s =
   | Some (b, off) ->
       let len = String.length s in
       if len > 0 then begin
-        let bytes = block_bytes it (b, off) in
-        let grown =
-          if Int64.to_int off + len > Bytes.length bytes
-          then begin
-            let nb = Bytes.make (Int64.to_int off + len) '\000' in
-            Bytes.blit bytes 0 nb 0 (Bytes.length bytes);
-            Hashtbl.replace it.blocks b nb;
-            nb
-          end
-          else bytes
-        in
+        let grown = check_bounds it (b, off) len in
         Bytes.blit_string s 0 grown (Int64.to_int off) len
       end
   | None -> ()
@@ -11230,17 +11235,7 @@ and call_builtin it name args =
       (match decode_ptr it outv with
        | Some (b, off) ->
            if String.length value > 0 then begin
-             let bytes = block_bytes it (b, off) in
-             let grown =
-               if Int64.to_int off + String.length value > Bytes.length bytes
-               then begin
-                 let nb = Bytes.make (Int64.to_int off + String.length value) '\000' in
-                 Bytes.blit bytes 0 nb 0 (Bytes.length bytes);
-                 Hashtbl.replace it.blocks b nb;
-                 nb
-               end
-               else bytes
-             in
+             let grown = check_bounds it (b, off) (String.length value) in
              Bytes.blit_string value 0 grown (Int64.to_int off) (String.length value)
            end
        | None -> ());

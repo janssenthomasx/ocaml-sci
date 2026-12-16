@@ -10831,6 +10831,29 @@ let test_boundary () =
     ignore (Compile.verify m);
     Emit_asm.emit_asm m
   in
+  (* interp slack growth is capped: wild offset traps 101, no huge alloc *)
+  Unix.putenv "SA_MAX_BLOCK_BYTES" "4096";
+  let growth_capped =
+    try
+      let (code, _) =
+        run_str
+          "@main() -> i32:\nL_E:\n    buf = alloc 16\n    store buf+8192, 1 as u64\n    !buf\n    return 0\n"
+      in
+      code = 128 + 101
+    with _ -> false
+  in
+  check "interp block growth cap traps 101" growth_capped;
+  let slack_ok =
+    try
+      let (code, _) =
+        run_str
+          "@main() -> i32:\nL_E:\n    buf = alloc 16\n    store buf+2048, 7 as u64\n    v = load buf+2048 as u64\n    c = eq v, 7\n    !v\n    !buf\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 0\nL_N:\n    !c\n    return 1\n"
+      in
+      code = 0
+    with _ -> false
+  in
+  check "interp slack growth under cap still works" slack_ok;
+  Unix.putenv "SA_MAX_BLOCK_BYTES" "1073741824";
   check "void main exits zero in asm"
     (let needle = "xor edi, edi" in
      let rec find i =
