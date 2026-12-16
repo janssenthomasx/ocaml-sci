@@ -1848,7 +1848,8 @@ let builtin_externs =
 
 (* DTLS 1.2 server ASM (B2): cookie exchange, server flight,
    client flight verification, epoch-1 AEAD app data. Mirrors the
-   interp session in lib/dtls.ml: ECDHE P-256 + AES-128/256-GCM,
+   interp session in lib/dtls.ml: ECDHE P-256 + AES-128-GCM-SHA256
+   / AES-256-GCM-SHA384 (PRF hash per RFC 5288),
    RSA (0401) / ECDSA P-256 (0403) SKE signatures, stateless
    HelloVerifyRequest cookie, retransmitted-flight tolerance.
    EC384/Ed25519 certs fail accept with -5 in ASM for now. *)
@@ -1867,6 +1868,7 @@ let emit_dtls_server_asm e =
   let w_eph_pub = 408 and w_premaster = 480 and w_cookie_off = 512 in
   let w_cookie_len = 520 and w_ciphers_off = 528 and w_ciphers_len = 536 in
   let w_sig_off = 544 and w_sig_len = 552 and w_grp_off = 560 in
+  let w_hash_len = 624 in
   let w_grp_len = 568 and w_ch_ok = 576 and w_sess = 584 in
   let w_recv = 1024 and w_ch = 17408 and w_trans = 21504 in
   let w_flight = 54272 and w_scratch = 87040 and w_final = 102400 in
@@ -2087,7 +2089,83 @@ let emit_dtls_server_asm e =
   l "    pop r12";
   l "    pop rbx";
   l "    ret";
-  (* PRF: rdi=secret rsi=slen rdx=seed(label||seed) rcx=seedlen r8=out r9=outlen *)
+  (* HMAC-SHA384: rdi=key rsi=klen(<=128) rdx=msg rcx=mlen r8=out48 *)
+  l ".Ldt_hmac384:";
+  l "    push rbx";
+  l "    push r12";
+  l "    push r13";
+  l "    push r14";
+  l "    push r15";
+  l "    sub rsp, 2200";
+  l "    mov rbx, rdi";
+  l "    mov r12, rsi";
+  l "    mov r13, rdx";
+  l "    mov r14, rcx";
+  l "    mov r15, r8";
+  l "    lea rdi, [rsp]";
+  l "    xor esi, esi";
+  l "    mov edx, 128";
+  l "    call .Lt_memset";
+  l "    lea rdi, [rsp]";
+  l "    mov rsi, rbx";
+  l "    mov rdx, r12";
+  l "    call .Lt_memcpy";
+  l "    xor ecx, ecx";
+  l ".Ldt_h384_ipad:";
+  l "    cmp rcx, 128";
+  l "    jae .Ldt_h384_msg";
+  l "    xor byte ptr [rsp+rcx], 0x36";
+  l "    inc rcx";
+  l "    jmp .Ldt_h384_ipad";
+  l ".Ldt_h384_msg:";
+  l "    lea rdi, [rsp+128]";
+  l "    mov rsi, r13";
+  l "    mov rdx, r14";
+  l "    call .Lt_memcpy";
+  l "    mov edi, 1";
+  l "    lea rsi, [rsp]";
+  l "    lea rdx, [r14+128]";
+  l "    lea rcx, [rsp+1200]";
+  l "    call .Lt_digest";
+  l "    lea rdi, [rsp]";
+  l "    xor esi, esi";
+  l "    mov edx, 128";
+  l "    call .Lt_memset";
+  l "    lea rdi, [rsp]";
+  l "    mov rsi, rbx";
+  l "    mov rdx, r12";
+  l "    call .Lt_memcpy";
+  l "    xor ecx, ecx";
+  l ".Ldt_h384_opad:";
+  l "    cmp rcx, 128";
+  l "    jae .Ldt_h384_outer";
+  l "    xor byte ptr [rsp+rcx], 0x5c";
+  l "    inc rcx";
+  l "    jmp .Ldt_h384_opad";
+  l ".Ldt_h384_outer:";
+  l "    lea rdi, [rsp+128]";
+  l "    lea rsi, [rsp+1200]";
+  l "    mov edx, 48";
+  l "    call .Lt_memcpy";
+  l "    mov edi, 1";
+  l "    lea rsi, [rsp]";
+  l "    mov edx, 176";
+  l "    mov rcx, r15";
+  l "    call .Lt_digest";
+  l "    add rsp, 2200";
+  l "    pop r15";
+  l "    pop r14";
+  l "    pop r13";
+  l "    pop r12";
+  l "    pop rbx";
+  l "    ret";
+  (* HMAC dispatch: same args as .Lt_hmac plus r9=hashlen 32/48 *)
+  l ".Ldt_hmac_any:";
+  l "    cmp r9, 48";
+  l "    je .Ldt_hmac384";
+  l "    jmp .Lt_hmac";
+  (* PRF: rdi=secret rsi=slen rdx=seed(label||seed) rcx=seedlen
+     r8=out r9=outlen r10=hashlen 32 (SHA256) / 48 (SHA384) *)
   l ".Ldt_prf:";
   l "    push rbx";
   l "    push r12";
@@ -2101,6 +2179,7 @@ let emit_dtls_server_asm e =
   l "    mov r14, rcx";
   l "    mov r15, r8";
   l "    mov [rsp+512], r9";
+  l "    mov [rsp+536], r10";
   l "    mov qword ptr [rsp+520], 0";
   (* A1 = HMAC(secret, seed) at rsp *)
   l "    mov rdi, rbx";
@@ -2108,7 +2187,8 @@ let emit_dtls_server_asm e =
   l "    mov rdx, r13";
   l "    mov rcx, r14";
   l "    lea r8, [rsp]";
-  l "    call .Lt_hmac";
+  l "    mov r9, [rsp+536]";
+  l "    call .Ldt_hmac_any";
   l ".Ldtprf_loop:";
   l "    mov rax, [rsp+520]";
   l "    cmp rax, [rsp+512]";
@@ -2116,23 +2196,26 @@ let emit_dtls_server_asm e =
   (* msg = A || seed at rsp+64 *)
   l "    lea rdi, [rsp+64]";
   l "    lea rsi, [rsp]";
-  l "    mov edx, 32";
+  l "    mov rdx, [rsp+536]";
   l "    call .Lt_memcpy";
-  l "    lea rdi, [rsp+96]";
+  l "    lea rdi, [rsp+64]";
+  l "    add rdi, [rsp+536]";
   l "    mov rsi, r13";
   l "    mov rdx, r14";
   l "    call .Lt_memcpy";
   l "    mov rdi, rbx";
   l "    mov rsi, r12";
   l "    lea rdx, [rsp+64]";
-  l "    lea rcx, [r14+32]";
+  l "    mov rcx, r14";
+  l "    add rcx, [rsp+536]";
   l "    lea r8, [rsp+256]";
-  l "    call .Lt_hmac";
+  l "    mov r9, [rsp+536]";
+  l "    call .Ldt_hmac_any";
   l "    mov rax, [rsp+512]";
   l "    sub rax, [rsp+520]";
-  l "    cmp rax, 32";
+  l "    cmp rax, [rsp+536]";
   l "    jbe .Ldtprf_n";
-  l "    mov rax, 32";
+  l "    mov rax, [rsp+536]";
   l ".Ldtprf_n:";
   l "    mov [rsp+528], rax";
   l "    mov rdi, r15";
@@ -2146,12 +2229,13 @@ let emit_dtls_server_asm e =
   l "    mov rdi, rbx";
   l "    mov rsi, r12";
   l "    lea rdx, [rsp]";
-  l "    mov ecx, 32";
-  l "    lea r8, [rsp+288]";
-  l "    call .Lt_hmac";
+  l "    mov rcx, [rsp+536]";
+  l "    lea r8, [rsp+320]";
+  l "    mov r9, [rsp+536]";
+  l "    call .Ldt_hmac_any";
   l "    lea rdi, [rsp]";
-  l "    lea rsi, [rsp+288]";
-  l "    mov edx, 32";
+  l "    lea rsi, [rsp+320]";
+  l "    mov rdx, [rsp+536]";
   l "    call .Lt_memcpy";
   l "    jmp .Ldtprf_loop";
   l ".Ldtprf_done:";
@@ -2837,8 +2921,8 @@ let emit_dtls_server_asm e =
   l "    mov qword ptr [rbp+600], 0xc02c";
   f "    mov qword ptr [rbp+%d], 0x0403" w_sigalg;
   l ".Ldtac_cipher:";
-  (* scan ciphers preferring AES-128/SHA256 suite (interp parity;
-     AES-256 suites are SHA384-PRF in TLS1.2) *)
+  (* scan ciphers preferring AES-128/SHA256 suite (interp parity);
+     AES-256 suites select SHA384 PRF below *)
   f "    mov qword ptr [rbp+%d], 0" w_cipher;
   l "    mov qword ptr [rbp+616], 0";
   l ".Ldtac_ciph_pass:";
@@ -2865,6 +2949,7 @@ let emit_dtls_server_asm e =
   l "    mov rax, [rbp+592]";
   f "    mov [rbp+%d], rax" w_cipher;
   f "    mov qword ptr [rbp+%d], 16" w_key_len;
+  f "    mov qword ptr [rbp+%d], 32" w_hash_len;
   l "    jmp .Ldtac_ciph_next";
   l ".Ldtac_ciph_256:";
   f "    cmp qword ptr [rbp+%d], 0" w_cipher;
@@ -2872,6 +2957,7 @@ let emit_dtls_server_asm e =
   l "    mov rax, [rbp+600]";
   f "    mov [rbp+%d], rax" w_cipher;
   f "    mov qword ptr [rbp+%d], 32" w_key_len;
+  f "    mov qword ptr [rbp+%d], 48" w_hash_len;
   l ".Ldtac_ciph_next:";
   l "    add r14, 2";
   l "    jmp .Ldtac_ciph_loop";
@@ -3564,6 +3650,7 @@ let emit_dtls_server_asm e =
   l "    mov ecx, 77";
   f "    lea r8, [rbp+%d]" w_master;
   l "    mov r9, 48";
+  f "    mov r10, [rbp+%d]" w_hash_len;
   l "    call .Ldt_prf";
   (* key block *)
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1408);
@@ -3586,6 +3673,7 @@ let emit_dtls_server_asm e =
   f "    mov r9, [rbp+%d]" w_key_len;
   l "    add r9, r9";
   l "    add r9, 8";
+  f "    mov r10, [rbp+%d]" w_hash_len;
   l "    call .Ldt_prf";
   (* alloc session early (decrypt helper needs it) *)
   l "    mov r11, 16896";
@@ -3650,25 +3738,37 @@ let emit_dtls_server_asm e =
   l "    jne .Ldtac_fail";
   f "    cmp byte ptr [rbp+%d], 20" (sc_tmp + 1536);
   l "    jne .Ldtac_fail";
-  (* expected = PRF(master, client finished || sha256(transcript)) *)
+  (* expected = PRF(master, client finished || Hash(transcript)) *)
+  f "    cmp qword ptr [rbp+%d], 48" w_hash_len;
+  l "    je .Ldt_th384_cfin";
   f "    lea rdi, [rbp+%d]" w_trans;
   f "    mov rsi, [rbp+%d]" w_tlen;
   f "    lea rdx, [rbp+%d]" (sc_tmp + 1600);
   l "    call .Lsa_sha256_digest";
+  l "    jmp .Ldt_thdone_cfin";
+  l ".Ldt_th384_cfin:";
+  l "    mov edi, 1";
+  f "    lea rsi, [rbp+%d]" w_trans;
+  f "    mov rdx, [rbp+%d]" w_tlen;
+  f "    lea rcx, [rbp+%d]" (sc_tmp + 1600);
+  l "    call .Lt_digest";
+  l ".Ldt_thdone_cfin:";
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1408);
   l "    lea rsi, [rip+.Ldt_lbl_cfin]";
   l "    mov edx, 15";
   l "    call .Lt_memcpy";
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1423);
   f "    lea rsi, [rbp+%d]" (sc_tmp + 1600);
-  l "    mov edx, 32";
+  f "    mov rdx, [rbp+%d]" w_hash_len;
   l "    call .Lt_memcpy";
   f "    lea rdi, [rbp+%d]" w_master;
   l "    mov esi, 48";
   f "    lea rdx, [rbp+%d]" (sc_tmp + 1408);
-  l "    mov ecx, 47";
+  f "    mov rcx, [rbp+%d]" w_hash_len;
+  l "    add rcx, 15";
   f "    lea r8, [rbp+%d]" (sc_tmp + 1632);
   l "    mov r9, 12";
+  f "    mov r10, [rbp+%d]" w_hash_len;
   l "    call .Ldt_prf";
   f "    lea rsi, [rbp+%d]" (sc_tmp + 1548);
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1632);
@@ -3689,24 +3789,36 @@ let emit_dtls_server_asm e =
   l "    mov r8, 1";
   l "    call .Ldt_put";
   (* server verify *)
+  f "    cmp qword ptr [rbp+%d], 48" w_hash_len;
+  l "    je .Ldt_th384_sfin";
   f "    lea rdi, [rbp+%d]" w_trans;
   f "    mov rsi, [rbp+%d]" w_tlen;
   f "    lea rdx, [rbp+%d]" (sc_tmp + 1600);
   l "    call .Lsa_sha256_digest";
+  l "    jmp .Ldt_thdone_sfin";
+  l ".Ldt_th384_sfin:";
+  l "    mov edi, 1";
+  f "    lea rsi, [rbp+%d]" w_trans;
+  f "    mov rdx, [rbp+%d]" w_tlen;
+  f "    lea rcx, [rbp+%d]" (sc_tmp + 1600);
+  l "    call .Lt_digest";
+  l ".Ldt_thdone_sfin:";
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1408);
   l "    lea rsi, [rip+.Ldt_lbl_sfin]";
   l "    mov edx, 15";
   l "    call .Lt_memcpy";
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1423);
   f "    lea rsi, [rbp+%d]" (sc_tmp + 1600);
-  l "    mov edx, 32";
+  f "    mov rdx, [rbp+%d]" w_hash_len;
   l "    call .Lt_memcpy";
   f "    lea rdi, [rbp+%d]" w_master;
   l "    mov esi, 48";
   f "    lea rdx, [rbp+%d]" (sc_tmp + 1408);
-  l "    mov ecx, 47";
+  f "    mov rcx, [rbp+%d]" w_hash_len;
+  l "    add rcx, 15";
   f "    lea r8, [rbp+%d]" (sc_tmp + 1632);
   l "    mov r9, 12";
+  f "    mov r10, [rbp+%d]" w_hash_len;
   l "    call .Ldt_prf";
   (* final flight at w_final: CCS + Finished record *)
   f "    lea rbx, [rbp+%d]" w_final;

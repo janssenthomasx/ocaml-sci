@@ -41,12 +41,21 @@ val reassembler_add : reassembler -> offset:int -> string -> bool
 
 val reassembler_body : reassembler -> string option
 
+type prf_hash = Sha256 | Sha384
+(** TLS 1.2 PRF hash: SHA256 for AES-128-GCM suites, SHA384 for
+    AES-256-GCM suites (RFC 5288). *)
+
 val hmac_sha256 : key:string -> string -> string
-val prf : secret:string -> label:string -> seed:string -> int -> string
-(** TLS 1.2 P_SHA256 PRF. *)
+val hmac : prf_hash -> key:string -> string -> string
+val prf :
+  prf_hash -> secret:string -> label:string -> seed:string -> int -> string
 
 val master_secret :
-  pre_master:string -> client_random:string -> server_random:string -> string
+  prf_hash ->
+  pre_master:string ->
+  client_random:string ->
+  server_random:string ->
+  string
 
 type key_block = {
   client_write_key : string;
@@ -56,6 +65,7 @@ type key_block = {
 }
 
 val key_block :
+  prf_hash ->
   master:string ->
   client_random:string ->
   server_random:string ->

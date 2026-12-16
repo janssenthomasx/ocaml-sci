@@ -13655,7 +13655,7 @@ L_BAD:
     return 1
 |}
 
-let test_dtls_server () =
+let test_dtls_server cipher =
   let dir = Filename.temp_file "dtlssrv" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
@@ -13669,7 +13669,8 @@ let test_dtls_server () =
           subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
          key cert)
   in
-  if gen <> 0 then report "dtls server interp" false "openssl cert gen failed"
+  if gen <> 0 then
+    report ("dtls server interp " ^ cipher) false "openssl cert gen failed"
   else begin
     let probe = Unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in
     Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
@@ -13717,7 +13718,7 @@ let test_dtls_server () =
          "import subprocess, sys, time\n\
           cmd = ['openssl', 's_client', '-dtls1_2', '-connect',\n\
           '127.0.0.1:%d', '-CAfile', %S, '-verify_hostname', 'localhost',\n\
-          '-verify_return_error', '-brief']\n\
+          '-verify_return_error', '-brief'%s]\n\
           p = subprocess.Popen(cmd, stdin=subprocess.PIPE,\n\
           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n\
           time.sleep(1.0)\n\
@@ -13733,23 +13734,26 @@ let test_dtls_server () =
           \    p.kill(); print('client error', e, out); sys.exit(1)\n\
           print(out.decode('utf-8', 'replace'))\n\
           sys.exit(0 if b'hello-dtls' in out and b'Verification: OK' in out else 1)\n"
-         port cert);
+         port cert
+         (if cipher = "" then ""
+          else ", '-cipher', '" ^ cipher ^ "'"));
     close_out oc;
     let pid =
       Unix.create_process "python3" [| "python3"; client_py |] Unix.stdin
         Unix.stdout Unix.stderr
     in
-    (try expect_run "dtls server interp" src 0 "ok\n"
-     with e -> report "dtls server interp" false (Printexc.to_string e));
+    (try expect_run ("dtls server interp " ^ cipher) src 0 "ok\n"
+     with e ->
+       report ("dtls server interp " ^ cipher) false (Printexc.to_string e));
     let (_, status) = Unix.waitpid [] pid in
-    report "dtls server openssl client"
+    report ("dtls server openssl client " ^ cipher)
       (status = Unix.WEXITED 0)
       "openssl dtls client failed"
   end
 
 (* DTLS B2 ASM e2e: native binary server + openssl dtls1_2 client,
    stateless cookie + flight + epoch-1 AEAD, verified chain + echo. *)
-let test_dtls_server_asm () =
+let test_dtls_server_asm cipher =
   let dir = Filename.temp_file "dtlsasm" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
@@ -13763,7 +13767,8 @@ let test_dtls_server_asm () =
           subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
          key cert)
   in
-  if gen <> 0 then report "dtls server asm" false "openssl cert gen failed"
+  if gen <> 0 then
+    report ("dtls server asm " ^ cipher) false "openssl cert gen failed"
   else begin
     let probe = Unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in
     Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
@@ -13808,7 +13813,8 @@ let test_dtls_server_asm () =
          Sys.command
            (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
        in
-       report "dtls server asm build" (build = 0) "as/ld failed";
+       report ("dtls server asm build " ^ cipher) (build = 0)
+         "as/ld failed";
        if build = 0 then begin
          let driver = Filename.concat dir "driver.py" in
          let oc = open_out driver in
@@ -13820,7 +13826,7 @@ let test_dtls_server_asm () =
                time.sleep(1.0)\n\
                cmd = ['openssl', 's_client', '-dtls1_2', '-connect',\n\
                '127.0.0.1:%d', '-CAfile', %S, '-verify_hostname',\n\
-               'localhost', '-verify_return_error', '-brief']\n\
+               'localhost', '-verify_return_error', '-brief'%s]\n\
                p = subprocess.Popen(cmd, stdin=subprocess.PIPE,\n\
                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n\
                time.sleep(1.0)\n\
@@ -13833,13 +13839,16 @@ let test_dtls_server_asm () =
                ok = (b'hello-dtls' in out and b'Verification: OK' in out\n\
                and srv.returncode == 0 and sout == b'ok\\n')\n\
                sys.exit(0 if ok else 1)\n"
-              bpath port cert);
+              bpath port cert
+              (if cipher = "" then ""
+               else ", '-cipher', '" ^ cipher ^ "'"));
          close_out oc;
          let code = Sys.command ("python3 " ^ driver) in
-         report "dtls server asm openssl" (code = 0)
+         report ("dtls server asm openssl " ^ cipher) (code = 0)
            "openssl dtls1_2 asm e2e failed"
        end
-     with e -> report "dtls server asm" false (Printexc.to_string e))
+     with e ->
+       report ("dtls server asm " ^ cipher) false (Printexc.to_string e))
   end
 
 let test_dtls_core () =
@@ -13883,19 +13892,30 @@ let test_dtls_core () =
     "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
     (hex
        (Dtls.hmac_sha256 ~key:(String.make 20 '\x0b') "Hi There"));
+  check_eq "dtls hmac384 rfc4231"
+    "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"
+    (hex
+       (Dtls.hmac Dtls.Sha384 ~key:(String.make 20 '\x0b') "Hi There"));
+  check_eq "dtls master secret sha384 prf"
+    "2221b020c952eaed8900f886a6a53a25aec3ed028229e31775e8518bfeb49bff77135f46a04597d44cec366a725fc2c8"
+    (hex
+       (Dtls.master_secret Dtls.Sha384
+          ~pre_master:(String.make 48 'p')
+          ~client_random:(String.make 32 'c')
+          ~server_random:(String.make 32 's')));
   let ms =
-    Dtls.master_secret ~pre_master:(String.make 48 'p')
+    Dtls.master_secret Dtls.Sha256 ~pre_master:(String.make 48 'p')
       ~client_random:(String.make 32 'c')
       ~server_random:(String.make 32 's')
   in
   check "dtls master secret len" (String.length ms = 48);
   check "dtls master secret deterministic"
     (ms
-     = Dtls.master_secret ~pre_master:(String.make 48 'p')
+     = Dtls.master_secret Dtls.Sha256 ~pre_master:(String.make 48 'p')
          ~client_random:(String.make 32 'c')
          ~server_random:(String.make 32 's'));
   let kb =
-    Dtls.key_block ~master:ms ~client_random:(String.make 32 'c')
+    Dtls.key_block Dtls.Sha256 ~master:ms ~client_random:(String.make 32 'c')
       ~server_random:(String.make 32 's') ~key_len:16
   in
   check "dtls key block shapes"
@@ -19369,8 +19389,10 @@ let () =
   test_ssh_s4b ();
   test_ssh_s4c ();
   test_dtls_core ();
-  test_dtls_server ();
-  test_dtls_server_asm ();
+  test_dtls_server "";
+  test_dtls_server "ECDHE-RSA-AES256-GCM-SHA384";
+  test_dtls_server_asm "";
+  test_dtls_server_asm "ECDHE-RSA-AES256-GCM-SHA384";
   test_types ();
   test_boundary ();
   test_canonicalize_root ();

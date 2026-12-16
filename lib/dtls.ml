@@ -113,29 +113,39 @@ let reassembler_add r ~offset frag =
 let reassembler_body r =
   if r.count >= r.total then Some (Bytes.to_string r.buf) else None
 
-let hmac_sha256 ~key msg =
-  let key =
-    if String.length key > 64 then Tls_server.sha256 key else key
-  in
-  let padded = key ^ String.make (64 - String.length key) '\x00' in
+(* TLS 1.2 PRF hash follows the cipher suite: AES-128-GCM suites
+   (0xc02b/0xc02f) use SHA256, AES-256-GCM suites (0xc02c/0xc030)
+   use SHA384 (RFC 5288). *)
+type prf_hash = Sha256 | Sha384
+
+let hash_fn = function Sha256 -> Tls_server.sha256 | Sha384 -> Tls_server.sha384
+let hash_block = function Sha256 -> 64 | Sha384 -> 128
+
+let hmac hash ~key msg =
+  let digest = hash_fn hash in
+  let block = hash_block hash in
+  let key = if String.length key > block then digest key else key in
+  let padded = key ^ String.make (block - String.length key) '\x00' in
   let xor c =
     String.map (fun ch -> Char.chr (Char.code ch lxor c)) padded
   in
-  Tls_server.sha256 (xor 0x5c ^ Tls_server.sha256 (xor 0x36 ^ msg))
+  digest (xor 0x5c ^ digest (xor 0x36 ^ msg))
 
-let prf ~secret ~label ~seed len =
+let hmac_sha256 ~key msg = hmac Sha256 ~key msg
+
+let prf hash ~secret ~label ~seed len =
   let seed = label ^ seed in
   let rec loop a acc have =
     if have >= len then String.sub acc 0 len
     else
-      let a = hmac_sha256 ~key:secret a in
-      let out = hmac_sha256 ~key:secret (a ^ seed) in
+      let a = hmac hash ~key:secret a in
+      let out = hmac hash ~key:secret (a ^ seed) in
       loop a (acc ^ out) (have + String.length out)
   in
   if len <= 0 then "" else loop seed "" 0
 
-let master_secret ~pre_master ~client_random ~server_random =
-  prf ~secret:pre_master ~label:"master secret"
+let master_secret hash ~pre_master ~client_random ~server_random =
+  prf hash ~secret:pre_master ~label:"master secret"
     ~seed:(client_random ^ server_random) 48
 
 type key_block = {
@@ -145,9 +155,9 @@ type key_block = {
   server_write_iv : string;
 }
 
-let key_block ~master ~client_random ~server_random ~key_len =
+let key_block hash ~master ~client_random ~server_random ~key_len =
   let raw =
-    prf ~secret:master ~label:"key expansion"
+    prf hash ~secret:master ~label:"key expansion"
       ~seed:(server_random ^ client_random)
       ((2 * key_len) + 8)
   in
@@ -182,8 +192,8 @@ let aead_additional_data r ~plaintext_len =
 
    Native replacement for sci's OpenSSL-backed sa_std_dtls_server_*
    surface (sci src/runtime/sa_dtls.zig): ECDHE P-256 with
-   AES-128/256-GCM (TLS_ECDHE_RSA_WITH_AES_*_GCM_SHA256 0xc02f/0xc030,
-   TLS_ECDHE_ECDSA_WITH_AES_*_GCM_SHA256 0xc02b/0xc02c), stateless
+   AES-128-GCM-SHA256 / AES-256-GCM-SHA384 (ECDHE-RSA 0xc02f/0xc030,
+   ECDHE-ECDSA 0xc02b/0xc02c; PRF hash per RFC 5288), stateless
    HelloVerifyRequest cookie, retransmitted-flight tolerance, and
    app-data read/write/close. The UDP fd stays caller-owned
    (sci BIO_NOCLOSE): [close] sends close_notify but never closes
@@ -551,16 +561,16 @@ let accept_fd ctx fd ~rng =
       | Some s -> s
       | None -> dtls_fail (-5)
     in
+    let prf_hash = if key_len = 32 then Sha384 else Sha256 in
     let master =
-      master_secret ~pre_master ~client_random ~server_random
+      master_secret prf_hash ~pre_master ~client_random ~server_random
     in
     let kb =
-      key_block ~master ~client_random ~server_random ~key_len
+      key_block prf_hash ~master ~client_random ~server_random ~key_len
     in
     add_transcript 16 2 cke;
     let transcript_hash =
-      Tls_server.sha256
-        (String.concat "" (List.rev !transcript))
+      hash_fn prf_hash (String.concat "" (List.rev !transcript))
     in
     let decrypt_epoch1 key iv (r : record) =
       let frag = r.fragment in
@@ -583,7 +593,8 @@ let accept_fd ctx fd ~rng =
       | None -> dtls_fail (-5)
     in
     let expected_client =
-      prf ~secret:master ~label:"client finished" ~seed:transcript_hash 12
+      prf prf_hash ~secret:master ~label:"client finished"
+        ~seed:transcript_hash 12
     in
     (match decode_handshake fin_plain with
      | Some h
@@ -592,9 +603,8 @@ let accept_fd ctx fd ~rng =
          add_transcript 20 3 h.body
      | _ -> dtls_fail (-5));
     let server_verify =
-      prf ~secret:master ~label:"server finished"
-        ~seed:
-          (Tls_server.sha256 (String.concat "" (List.rev !transcript)))
+      prf prf_hash ~secret:master ~label:"server finished"
+        ~seed:(hash_fn prf_hash (String.concat "" (List.rev !transcript)))
         12
     in
     let fin_msg = hs_msg 20 5 server_verify in
