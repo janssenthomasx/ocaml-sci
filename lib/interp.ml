@@ -1931,9 +1931,9 @@ let toml_parse_document (src : string) : (tval, string) result =
       let base = ref 10 in
       if !i + 1 < m && cleaned.[!i] = '0' then begin
         match cleaned.[!i + 1] with
-        | 'x' | 'X' -> base := 16; i := !i + 2
-        | 'o' | 'O' -> base := 8; i := !i + 2
-        | 'b' | 'B' -> base := 2; i := !i + 2
+        | 'x' -> base := 16; i := !i + 2
+        | 'o' -> base := 8; i := !i + 2
+        | 'b' -> base := 2; i := !i + 2
         | _ -> ()
       end;
       if !i >= m then None
@@ -1956,8 +1956,8 @@ let toml_parse_document (src : string) : (tval, string) result =
             let b = Int64.of_int !base in
             (* acc * base + d <= limit, unsigned compare via limit *)
             if
-              Int64.compare !acc
-                (Int64.div (Int64.sub limit (Int64.of_int d)) b)
+              Int64.unsigned_compare !acc
+                (Int64.unsigned_div (Int64.sub limit (Int64.of_int d)) b)
               > 0
             then ok := false
             else begin
@@ -1981,12 +1981,15 @@ let toml_parse_document (src : string) : (tval, string) result =
     else begin
       let digits = ref 0 in
       while !i < m && is_digit cleaned.[!i] do incr i; incr digits done;
-      if !digits = 0 then None
+      let frac_digits = ref 0 in
+      if !i < m && cleaned.[!i] = '.' then begin
+        incr i;
+        while !i < m && is_digit cleaned.[!i] do
+          incr i; incr frac_digits
+        done
+      end;
+      if !digits = 0 && !frac_digits = 0 then None
       else begin
-        if !i < m && cleaned.[!i] = '.' then begin
-          incr i;
-          while !i < m && is_digit cleaned.[!i] do incr i done
-        end;
         if !i < m && (cleaned.[!i] = 'e' || cleaned.[!i] = 'E') then begin
           incr i;
           if !i < m && (cleaned.[!i] = '+' || cleaned.[!i] = '-') then
@@ -2002,44 +2005,190 @@ let toml_parse_document (src : string) : (tval, string) result =
       end
     end
   in
+  (* Strict TOML v1.0 scalar validation (hardening): sci sa_toml.zig
+     only strips underscores and delegates to Zig parseInt/parseFloat
+     plus a datetime prefix check, so it accepts leading zeros,
+     misplaced underscores, signed radix forms and bad dates.  We
+     validate the raw token first: categories 1 int, 2 float,
+     3 datetime, 4 inf/nan, 0 invalid. *)
+  let validate_scalar token =
+    let m = String.length token in
+    let digit_at i = i < m && is_digit token.[i] in
+    let num i len =
+      let rec go j acc =
+        if j = i + len then Some acc
+        else if digit_at j then
+          go (j + 1) (acc * 10 + (Char.code token.[j] - 48))
+        else None
+      in
+      if i + len <= m then go i 0 else None
+    in
+    (* digit run with underscores only between digits; returns
+       (digit count, next index) *)
+    let digits_us i is_dig =
+      let rec go j count prev_dig =
+        if j < m && is_dig token.[j] then go (j + 1) (count + 1) true
+        else if
+          j < m && token.[j] = '_' && prev_dig && j + 1 < m
+          && is_dig token.[j + 1]
+        then go (j + 1) count false
+        else (count, j)
+      in
+      go i 0 false
+    in
+    let valid_date i =
+      match (num i 4, num (i + 5) 2, num (i + 8) 2) with
+      | Some y, Some mo, Some d
+        when i + 10 <= m && token.[i + 4] = '-' && token.[i + 7] = '-'
+             && mo >= 1 && mo <= 12 ->
+          let leap = y mod 4 = 0 && (y mod 100 <> 0 || y mod 400 = 0) in
+          let dim =
+            match mo with
+            | 2 -> if leap then 29 else 28
+            | 4 | 6 | 9 | 11 -> 30
+            | _ -> 31
+          in
+          if d >= 1 && d <= dim then Some (i + 10) else None
+      | _ -> None
+    in
+    let valid_time i =
+      match (num i 2, num (i + 3) 2, num (i + 6) 2) with
+      | Some h, Some mi, Some sec
+        when i + 8 <= m && token.[i + 2] = ':' && token.[i + 5] = ':'
+             && h <= 23 && mi <= 59 && sec <= 59 ->
+          let j = i + 8 in
+          if j < m && token.[j] = '.' then begin
+            let k = ref (j + 1) in
+            while digit_at !k do incr k done;
+            if !k = j + 1 then None else Some !k
+          end else Some j
+      | _ -> None
+    in
+    let datetime_cat =
+      if m >= 10 && digit_at 0 && digit_at 4 = false && token.[4] = '-'
+      then begin
+        match valid_date 0 with
+        | None -> 0
+        | Some j ->
+            if j = m then 3
+            else if token.[j] = 'T' || token.[j] = 't' then begin
+              match valid_time (j + 1) with
+              | None -> 0
+              | Some k ->
+                  if k = m then 3
+                  else if (token.[k] = 'Z' || token.[k] = 'z') && k + 1 = m
+                  then 3
+                  else if token.[k] = '+' || token.[k] = '-' then begin
+                    match (num (k + 1) 2, num (k + 4) 2) with
+                    | Some oh, Some om
+                      when k + 6 = m && token.[k + 3] = ':' && oh <= 23
+                           && om <= 59 -> 3
+                    | _ -> 0
+                  end else 0
+            end else 0
+      end else if m >= 8 && digit_at 0 && digit_at 1 && token.[2] = ':'
+      then (match valid_time 0 with Some k when k = m -> 3 | _ -> 0)
+      else -1
+    in
+    if datetime_cat >= 0 then datetime_cat
+    else begin
+      let i = ref 0 in
+      let signed = ref false in
+      if m > 0 && (token.[0] = '+' || token.[0] = '-') then begin
+        signed := true; i := 1
+      end;
+      let rest = if !i < m then String.sub token !i (m - !i) else "" in
+      if rest = "inf" || rest = "nan" then 4
+      else if
+        (not !signed) && m >= 2 && token.[0] = '0'
+        && (token.[1] = 'x' || token.[1] = 'o' || token.[1] = 'b')
+      then begin
+        let is_dig =
+          match token.[1] with
+          | 'x' ->
+              fun c ->
+                is_digit c || (c >= 'a' && c <= 'f')
+                || (c >= 'A' && c <= 'F')
+          | 'o' -> fun c -> c >= '0' && c <= '7'
+          | _ -> fun c -> c = '0' || c = '1'
+        in
+        let count, j = digits_us 2 is_dig in
+        if count > 0 && j = m then 1 else 0
+      end else if digit_at !i then begin
+        let int_ok, j =
+          if token.[!i] = '0' then
+            (not (digit_at (!i + 1))
+             && not (!i + 1 < m && token.[!i + 1] = '_'), !i + 1)
+          else
+            let count, j = digits_us !i is_digit in
+            (count > 0, j)
+        in
+        if not int_ok then 0
+        else begin
+          let is_float = ref false in
+          let ok = ref true in
+          let j = ref j in
+          if !j < m && token.[!j] = '.' then begin
+            is_float := true;
+            let count, k = digits_us (!j + 1) is_digit in
+            if count = 0 then ok := false;
+            j := k
+          end;
+          if !ok && !j < m && (token.[!j] = 'e' || token.[!j] = 'E')
+          then begin
+            is_float := true;
+            let k = ref (!j + 1) in
+            if !k < m && (token.[!k] = '+' || token.[!k] = '-') then
+              incr k;
+            let count, k2 = digits_us !k is_digit in
+            if count = 0 then ok := false;
+            j := k2
+          end;
+          if not !ok || !j <> m then 0
+          else if !is_float then 2
+          else 1
+        end
+      end else 0
+    end
+  in
   let parse_scalar_token token =
     if token = "true" || token = "false" then begin
       let v = new_tval 4 in
       v.tb <- token = "true";
       v
     end else begin
-      let cleaned =
-        let buf = Buffer.create (String.length token) in
-        String.iter (fun c -> if c <> '_' then Buffer.add_char buf c) token;
-        Buffer.contents buf
-      in
-      match parse_int_token cleaned with
-      | Some iv ->
-          let v = new_tval 2 in
-          v.ti <- iv;
-          v
-      | None ->
-          let first_ok =
-            String.length cleaned > 0
-            && (is_digit cleaned.[0] || cleaned.[0] = '+'
-                || cleaned.[0] = '-' || cleaned = "inf"
-                || cleaned = "nan")
-          in
-          (match
-             if first_ok && not (looks_like_datetime token) then
-               parse_float_token cleaned
-             else None
-           with
-           | Some fv ->
-               let v = new_tval 3 in
-               v.tf <- fv;
-               v
-           | None ->
-               if looks_like_datetime token then begin
-                 let v = new_tval 5 in
-                 v.ts <- token;
-                 v
-               end else fail false "unrecognized value")
+      let cat = validate_scalar token in
+      if cat = 0 then fail false "unrecognized value"
+      else if cat = 3 then begin
+        let v = new_tval 5 in
+        v.ts <- token;
+        v
+      end else if String.length token > 128 then
+        (* sci cleans into a 128-byte buffer: longer numeric tokens
+           are rejected there; keep the same bound. *)
+        fail false "unrecognized value"
+      else begin
+        let cleaned =
+          let buf = Buffer.create (String.length token) in
+          String.iter (fun c -> if c <> '_' then Buffer.add_char buf c) token;
+          Buffer.contents buf
+        in
+        if cat = 1 then begin
+          match parse_int_token cleaned with
+          | Some iv ->
+              let v = new_tval 2 in
+              v.ti <- iv;
+              v
+          | None -> fail false "unrecognized value"
+        end else begin
+          match parse_float_token cleaned with
+          | Some fv ->
+              let v = new_tval 3 in
+              v.tf <- fv;
+              v
+          | None -> fail false "unrecognized value"
+        end
+      end
     end
   in
   let rec parse_value () =
