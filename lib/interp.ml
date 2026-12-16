@@ -2285,14 +2285,22 @@ let parse_port_ascii s =
 let net_resolve host port =
   let from_addr_info ai =
     match ai.Unix.ai_addr with
-    | Unix.ADDR_INET (addr, _) ->
+    | Unix.ADDR_INET (addr, _) as sa ->
         let packed = Unix.string_of_inet_addr addr in
-        (match parse_ipv4_ascii packed with
-         | Some b4 ->
-             Some
-               { na_ip = b4; na_port = port; na_v6 = false; na_scope = 0L;
-                 na_host = host; na_sa = None }
-         | None -> None)
+        if Unix.is_inet6_addr addr then
+          (match parse_ipv6_ascii packed with
+           | Some b16 ->
+               Some
+                 { na_ip = b16; na_port = port; na_v6 = true; na_scope = 0L;
+                   na_host = host; na_sa = Some sa }
+           | None -> None)
+        else
+          (match parse_ipv4_ascii packed with
+           | Some b4 ->
+               Some
+                 { na_ip = b4; na_port = port; na_v6 = false; na_scope = 0L;
+                   na_host = host; na_sa = None }
+           | None -> None)
     | sa ->
         (try
            let ni =
@@ -2349,11 +2357,16 @@ let net_addr_unix = function
        | [] -> raise (Invalid_argument "ipv6 resolve failed"))
 
 let net_addr_of_unix = function
-  | Unix.ADDR_INET (addr, port) ->
+  | Unix.ADDR_INET (addr, port) as sa ->
       let s = Unix.string_of_inet_addr addr in
-      (match parse_ipv4_ascii s with
-       | Some b4 -> { na_ip = b4; na_port = port; na_v6 = false; na_scope = 0L; na_host = s; na_sa = None }
-       | None -> { na_ip = String.make 4 '\000'; na_port = port; na_v6 = false; na_scope = 0L; na_host = s; na_sa = None })
+      if Unix.is_inet6_addr addr then
+        (match parse_ipv6_ascii s with
+         | Some b16 -> { na_ip = b16; na_port = port; na_v6 = true; na_scope = 0L; na_host = s; na_sa = Some sa }
+         | None -> { na_ip = String.make 16 '\000'; na_port = port; na_v6 = true; na_scope = 0L; na_host = s; na_sa = Some sa })
+      else
+        (match parse_ipv4_ascii s with
+         | Some b4 -> { na_ip = b4; na_port = port; na_v6 = false; na_scope = 0L; na_host = s; na_sa = None }
+         | None -> { na_ip = String.make 4 '\000'; na_port = port; na_v6 = false; na_scope = 0L; na_host = s; na_sa = None })
   | sa ->
       (try
          let ni =
@@ -5519,6 +5532,11 @@ and call_builtin it name args =
       let sh = Int64.to_int (to_int64 (need 0)) in
       let iovs = need 1 in
       let count = Int64.to_int (to_int64 (need 2)) in
+      if count = 0 then begin
+        (match arg 3 with Some ptr -> mem_store it ptr U64 (VInt 0L) | None -> ());
+        VInt 1L
+      end
+      else
       (match Hashtbl.find_opt it.net_udps sh with
        | None -> VInt 2L
        | Some fd ->
@@ -5542,6 +5560,11 @@ and call_builtin it name args =
       let sh = Int64.to_int (to_int64 (need 0)) in
       let iovs = need 1 in
       let count = Int64.to_int (to_int64 (need 2)) in
+      if count = 0 then begin
+        (match arg 6 with Some ptr -> mem_store it ptr U64 (VInt 0L) | None -> ());
+        VInt 1L
+      end
+      else
       let hlen = Int64.to_int (to_int64 (need 4)) in
       let port = Int64.to_int (to_int64 (need 5)) in
       (match Hashtbl.find_opt it.net_udps sh with
@@ -5572,6 +5595,11 @@ and call_builtin it name args =
       let sh = Int64.to_int (to_int64 (need 0)) in
       let iovs = need 1 in
       let count = Int64.to_int (to_int64 (need 2)) in
+      if count = 0 then begin
+        (match arg 3 with Some ptr -> mem_store it ptr U64 (VInt 0L) | None -> ());
+        VInt 1L
+      end
+      else
       (match Hashtbl.find_opt it.net_udps sh with
        | None -> VInt 2L
        | Some fd ->
@@ -6040,6 +6068,8 @@ and call_builtin it name args =
       let port = Int64.to_int (to_int64 (need 2)) in
       let timeout_ns = to_int64 (need 3) in
       mem_store it (need 4) U64 (VInt 0L);
+      if timeout_ns = 0L then VInt 1L
+      else
       (try
          let host = bytes_of_ptr it (need 0) hlen in
          (match net_resolve host port with
@@ -6055,6 +6085,8 @@ and call_builtin it name args =
       let ah = Int64.to_int (to_int64 (need 0)) in
       let timeout_ns = to_int64 (need 1) in
       mem_store it (need 2) U64 (VInt 0L);
+      if timeout_ns = 0L then VInt 1L
+      else
       (match Hashtbl.find_opt it.net_addrs ah with
        | None -> VInt 2L
        | Some na ->
@@ -6068,6 +6100,8 @@ and call_builtin it name args =
       let port = Int64.to_int (to_int64 (need 2)) in
       let timeout_ns = to_int64 (need 3) in
       mem_store it (need 4) U64 (VInt 0L);
+      if timeout_ns = 0L then VInt 1L
+      else
       (try
          let host = bytes_of_ptr it (need 0) hlen in
          (match net_resolve host port with
@@ -6148,6 +6182,11 @@ and call_builtin it name args =
       let sh = Int64.to_int (to_int64 (need 0)) in
       let iovs = need 1 in
       let count = Int64.to_int (to_int64 (need 2)) in
+      if count = 0 then begin
+        (match arg 3 with Some ptr -> mem_store it ptr U64 (VInt 0L) | None -> ());
+        VInt 1L
+      end
+      else
       (match Hashtbl.find_opt it.net_streams sh with
        | None -> VInt 2L
        | Some fd ->
@@ -6170,6 +6209,11 @@ and call_builtin it name args =
       let sh = Int64.to_int (to_int64 (need 0)) in
       let iovs = need 1 in
       let count = Int64.to_int (to_int64 (need 2)) in
+      if count = 0 then begin
+        (match arg 3 with Some ptr -> mem_store it ptr U64 (VInt 0L) | None -> ());
+        VInt 1L
+      end
+      else
       (match Hashtbl.find_opt it.net_streams sh with
        | None -> VInt 2L
        | Some fd ->
