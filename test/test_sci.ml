@@ -2564,6 +2564,217 @@ L_N:\n\
     return 1\n\
 "
 
+let regex_src =
+  prog
+    "@extern sa_regex_compile(&pat: ptr, len: u64, flags: i32) -> u64\n\
+@extern sa_regex_match(re: u64, &text: ptr, len: u64) -> u64\n\
+@extern sa_regex_group_ptr(m: u64, idx: u64) -> ptr\n\
+@extern sa_regex_group_len(m: u64, idx: u64) -> u64\n\
+@extern sa_regex_group_start(m: u64, idx: u64) -> u64\n\
+@extern sa_regex_group_count(re: u64) -> u64\n\
+@extern sa_regex_free(re: u64) -> i32\n\
+@extern sa_regex_match_free(m: u64) -> i32\n\
+@extern sa_regex_match_all(re: u64, &text: ptr, len: u64) -> u64\n\
+@extern sa_regex_match_list_count(l: u64) -> u64\n\
+@extern sa_regex_match_list_at(l: u64, idx: u64) -> u64\n\
+@extern sa_regex_match_list_free(l: u64) -> i32\n\
+@extern sa_regex_replace_all(re: u64, &text: ptr, len: u64, &repl: ptr, rlen: u64) -> u64\n\
+@extern sa_regex_buffer_data(b: u64) -> ptr\n\
+@extern sa_regex_buffer_len(b: u64) -> u64\n\
+@extern sa_regex_buffer_free(b: u64) -> i32\n\
+@extern sa_regex_split(re: u64, &text: ptr, len: u64, limit: i64) -> u64\n\
+@extern sa_regex_split_count(s: u64) -> u64\n\
+@extern sa_regex_split_len(s: u64, idx: u64) -> u64\n\
+@extern sa_regex_split_free(s: u64) -> i32\n\
+@const PAT = utf8:\"([a-z]+)-([0-9]+)\"\n\
+@const TEXT = utf8:\"xx abc-123 yy\"\n\
+@const PAT2 = utf8:\"[0-9]+\"\n\
+@const TEXT2 = utf8:\"a1 b22 c333\"\n\
+@const TEXT3 = utf8:\"a1b22\"\n\
+@const REPL = utf8:\"<X>\"\n\
+@const TEXT4 = utf8:\"a1b22c\"\n\
+@const PAT3 = utf8:\"hello\"\n\
+@const TEXT5 = utf8:\"HELLO\"\n\
+@const BAD = utf8:\"(\"\n\
+@chk(v: i64, want: i64) -> i64:\n\
+L_E:\n\
+    ok = eq v, want\n\
+    !v\n\
+    !want\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@chkb(&p: ptr, idx: i64, want: i64) -> i64:\n\
+L_E:\n\
+    q = ptr_add p, idx\n\
+    v = load q+0 as u8\n\
+    !q\n\
+    !idx\n\
+    !p\n\
+    c = call @chk(v, want)\n\
+    !v\n\
+    !want\n\
+    return c\n\
+@main() -> i32:\n\
+L_E:\n\
+    cnt = 0 as i64\n\
+    re = call @sa_regex_compile(&PAT, 17, 1)\n\
+    v = call @sa_regex_group_count(re)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    m = call @sa_regex_match(re, &TEXT, 13)\n\
+    v = call @sa_regex_group_len(m, 0)\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_group_start(m, 0)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_group_len(m, 1)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_group_start(m, 2)\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_group_len(m, 2)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    gp = call @sa_regex_group_ptr(m, 1)\n\
+    c = call @chkb(&gp, 0, 97)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !gp\n\
+    v = call @sa_regex_match_free(m)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    re2 = call @sa_regex_compile(&PAT2, 6, 1)\n\
+    lst = call @sa_regex_match_all(re2, &TEXT2, 11)\n\
+    v = call @sa_regex_match_list_count(lst)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    m2 = call @sa_regex_match_list_at(lst, 1)\n\
+    v = call @sa_regex_group_len(m2, 0)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_match_free(m2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_match_list_free(lst)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    buf = call @sa_regex_replace_all(re2, &TEXT3, 5, &REPL, 3)\n\
+    v = call @sa_regex_buffer_len(buf)\n\
+    c = call @chk(v, 8)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    bp = call @sa_regex_buffer_data(buf)\n\
+    c = call @chkb(&bp, 1, 60)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    c = call @chkb(&bp, 7, 62)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !bp\n\
+    v = call @sa_regex_buffer_free(buf)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    sp = call @sa_regex_split(re2, &TEXT4, 6, 0)\n\
+    v = call @sa_regex_split_count(sp)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_split_len(sp, 1)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_split_free(sp)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    re3 = call @sa_regex_compile(&PAT3, 5, 3)\n\
+    m3 = call @sa_regex_match(re3, &TEXT5, 5)\n\
+    v = call @sa_regex_group_len(m3, 0)\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_match_free(m3)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_compile(&BAD, 1, 1)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_free(re)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_free(re2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_regex_free(re3)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    ok = eq cnt, 25\n\
+    !cnt\n\
+    !re\n\
+    !m\n\
+    !re2\n\
+    !lst\n\
+    !m2\n\
+    !buf\n\
+    !sp\n\
+    !re3\n\
+    !m3\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n"
+
 let overlay_src =
   prog
     "@ffi_wrapper main() -> i32:\n\
@@ -3148,6 +3359,7 @@ let test_interp () =
   expect_run "sa_toml read layer" toml_src 0 "ok\n";
   expect_run "sa_toml write layer" toml2_src 0 "ok\n";
   expect_run "sa_yaml read layer" yaml_src 0 "ok\n";
+  expect_run "sa_regex interp" regex_src 0 "ok\n";
   expect_run "interp overlay f32 bits" overlay_src 0 "ok\n"
 
 (* ------------------------------------------------------------------ *)
@@ -8401,6 +8613,7 @@ let test_asm_e2e () =
         ("toml", toml_src, 0, "ok\n");
         ("toml2", toml2_src, 0, "ok\n");
         ("yaml", yaml_src, 0, "ok\n");
+        ("regex", regex_src, 0, "ok\n");
         ("overlay", overlay_src, 0, "ok\n");
         ("pty", pty_src, 0, "ok\n");
         ("procpath", procpath_src, 0, "ok\n");
