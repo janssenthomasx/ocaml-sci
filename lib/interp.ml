@@ -44,6 +44,7 @@ type interp = {
   mutexes : (int, bool) Hashtbl.t;
   waitgroups : (int, int ref) Hashtbl.t;
   globals_u64 : (string, int64) Hashtbl.t;
+  comp_buffers : (int, string) Hashtbl.t;
   next_handle : int ref;
   next_block : int ref;
   next_fmt : int ref;
@@ -75,6 +76,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       mutexes = Hashtbl.create 8;
       waitgroups = Hashtbl.create 8;
       globals_u64 = Hashtbl.create 8;
+      comp_buffers = Hashtbl.create 8;
       next_handle = ref 100000;
       next_block = ref 1;
       next_fmt = ref 1;
@@ -540,6 +542,112 @@ let f64_shortest_text v =
     in
     sign ^ body
   end
+
+let crc32_of_string data =
+  let crc = ref 0xFFFFFFFFL in
+  String.iter
+    (fun ch ->
+       let b = Int64.of_int (Char.code ch) in
+       crc := Int64.logxor !crc b;
+       for _i = 1 to 8 do
+         let mask = Int64.logand (Int64.neg (Int64.logand !crc 1L)) 0xEDB88320L in
+         crc := Int64.logxor (Int64.shift_right_logical !crc 1) mask
+       done)
+    data;
+  Int64.logxor !crc 0xFFFFFFFFL
+
+let adler32_of_string data =
+  let a = ref 1L and b = ref 0L in
+  String.iter
+    (fun ch ->
+       a := Int64.rem (Int64.add !a (Int64.of_int (Char.code ch))) 65521L;
+       b := Int64.rem (Int64.add !b !a) 65521L)
+    data;
+  Int64.logor (Int64.shift_left !b 16) !a
+
+let deflate_stored_encode data =
+  let n = String.length data in
+  let buf = Buffer.create (n + 5 * (n / 65535 + 1)) in
+  let pos = ref 0 in
+  let more = ref true in
+  while !more do
+    let chunk = min (n - !pos) 65535 in
+    let last = !pos + chunk >= n in
+    Buffer.add_char buf (Char.chr (if last then 1 else 0));
+    Buffer.add_char buf (Char.chr (chunk land 0xFF));
+    Buffer.add_char buf (Char.chr ((chunk lsr 8) land 0xFF));
+    let nchunk = lnot chunk in
+    Buffer.add_char buf (Char.chr (nchunk land 0xFF));
+    Buffer.add_char buf (Char.chr ((nchunk lsr 8) land 0xFF));
+    Buffer.add_substring buf data !pos chunk;
+    pos := !pos + chunk;
+    more := not last
+  done;
+  Buffer.contents buf
+
+exception Deflate_error
+
+let deflate_stored_decode data start =
+  let n = String.length data in
+  let buf = Buffer.create n in
+  let pos = ref start in
+  let finished = ref false in
+  while not !finished do
+    if !pos + 5 > n then raise Deflate_error;
+    let hdr = Char.code data.[!pos] in
+    if (hdr lsr 1) land 3 <> 0 then raise Deflate_error;
+    let len =
+      Char.code data.[!pos + 1] lor (Char.code data.[!pos + 2] lsl 8)
+    in
+    if !pos + 5 + len > n then raise Deflate_error;
+    Buffer.add_substring buf data (!pos + 5) len;
+    pos := !pos + 5 + len;
+    finished := hdr land 1 <> 0
+  done;
+  (Buffer.contents buf, !pos)
+
+let le32_bytes v =
+  String.init 4 (fun i -> Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xFFL)))
+
+let be32_bytes v =
+  String.init 4 (fun i -> Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical v (8 * (3 - i))) 0xFFL)))
+
+let gzip_encode data =
+  let crc = crc32_of_string data in
+  let isize = Int64.of_int (String.length data) in
+  "\031\139\008\000\000\000\000\000\000\255"
+  ^ deflate_stored_encode data ^ le32_bytes crc ^ le32_bytes isize
+
+let zlib_encode data =
+  "\120\001" ^ deflate_stored_encode data ^ be32_bytes (adler32_of_string data)
+
+let gzip_decode data =
+  let n = String.length data in
+  if n < 18 || Char.code data.[0] <> 0x1F || Char.code data.[1] <> 0x8B ||
+     Char.code data.[2] <> 8
+  then raise Deflate_error;
+  let flg = Char.code data.[3] in
+  let pos = ref 10 in
+  if flg land 4 <> 0 then begin
+    if !pos + 2 > n then raise Deflate_error;
+    let xlen = Char.code data.[!pos] lor (Char.code data.[!pos + 1] lsl 8) in
+    pos := !pos + 2 + xlen
+  end;
+  if flg land 8 <> 0 then begin
+    while !pos < n && data.[!pos] <> '\000' do incr pos done;
+    incr pos
+  end;
+  if flg land 16 <> 0 then begin
+    while !pos < n && data.[!pos] <> '\000' do incr pos done;
+    incr pos
+  end;
+  if flg land 2 <> 0 then pos := !pos + 2;
+  if !pos > n then raise Deflate_error;
+  fst (deflate_stored_decode data !pos)
+
+let zlib_decode data =
+  if String.length data < 2 then raise Deflate_error;
+  fst (deflate_stored_decode data 2)
 
 let rec exec it fsig args =
   it.depth := !(it.depth) + 1;
@@ -1387,6 +1495,66 @@ and call_builtin it name args =
         | None -> 0
       in
       VInt (Int64.of_int n)
+  | "sa_std_compress_supported" ->
+      mem_store it (need 0) U32 (VInt 1L);
+      VInt 0L
+  | "sa_std_compress_encode" ->
+      let fmt = Int64.to_int (to_int64 (need 0)) in
+      let dlen = Int64.to_int (to_int64 (need 2)) in
+      let data = bytes_of_ptr it (need 1) dlen in
+      (match fmt with
+       | 1 | 2 | 3 ->
+           let out_s =
+             match fmt with
+             | 1 -> gzip_encode data
+             | 2 -> zlib_encode data
+             | _ -> deflate_stored_encode data
+           in
+           let h = !(it.next_handle) in
+           incr it.next_handle;
+           Hashtbl.replace it.comp_buffers h out_s;
+           mem_store it (need 3) U64 (VInt (Int64.of_int h));
+           VInt 0L
+       | 4 -> VInt 8L
+       | _ -> VInt 1L)
+  | "sa_std_compress_decode" ->
+      let fmt = Int64.to_int (to_int64 (need 0)) in
+      let dlen = Int64.to_int (to_int64 (need 2)) in
+      let data = bytes_of_ptr it (need 1) dlen in
+      (match fmt with
+       | 1 | 2 | 3 ->
+           (try
+              let out_s =
+                match fmt with
+                | 1 -> gzip_decode data
+                | 2 -> zlib_decode data
+                | _ -> fst (deflate_stored_decode data 0)
+              in
+              let h = !(it.next_handle) in
+              incr it.next_handle;
+              Hashtbl.replace it.comp_buffers h out_s;
+              mem_store it (need 3) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with Deflate_error -> VInt 1L)
+       | 4 -> VInt 8L
+       | _ -> VInt 1L)
+  | "sa_std_compress_buffer_data" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.comp_buffers h with
+       | Some cs -> intern_text it cs
+       | None -> null_ptr)
+  | "sa_std_compress_buffer_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.comp_buffers h with
+       | Some cs -> VInt (Int64.of_int (String.length cs))
+       | None -> VInt 0L)
+  | "sa_std_compress_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.comp_buffers h then begin
+        Hashtbl.remove it.comp_buffers h;
+        VInt 0L
+      end
+      else VInt 2L
   | "sa_task_spawn" ->
       (* synchronous model (mirrors the ASM backend): run the entry
          to completion now; its writes through the shared arg block
