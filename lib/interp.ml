@@ -11353,6 +11353,229 @@ and call_builtin it name args =
             VInt 0L
         | _ -> VInt (-22L)
       end
+  | "sa_std_ws_client_supported" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 0) U32 (VInt 1L);
+        VInt 0L
+      end
+  | "sa_std_ws_client_connect" ->
+      if to_int64 (need 2) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        let ulen = Int64.to_int (to_int64 (need 1)) in
+        if ulen <= 0 || to_int64 (need 0) = 0L then VInt (-22L)
+        else begin
+          let url = bytes_of_ptr it (need 0) ulen in
+          if String.length url >= 6 && String.sub url 0 6 = "wss://" then
+            VInt (-1L)
+          else if not (String.length url >= 5 && String.sub url 0 5 = "ws://") then
+            VInt (-22L)
+          else
+            (match ws_connect_handle it url [] None with
+             | Some h ->
+                 mem_store it (need 2) U64 (VInt (Int64.of_int h));
+                 VInt 0L
+             | None -> VInt (-5L))
+        end
+      end
+  | "sa_std_ws_client_add_ca_file" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      if plen <= 0 || to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        let path = bytes_of_ptr it (need 0) plen in
+        if Sys.file_exists path then VInt 0L else VInt (-22L)
+      end
+  | "sa_std_ws_client_send_text" | "sa_std_ws_client_send_binary"
+  | "sa_std_ws_client_ping" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.http_ws h with
+       | None -> VInt (-22L)
+       | Some (fd, _) ->
+           if len < 0 || (len > 0 && to_int64 (need 1) = 0L) then VInt (-22L)
+           else if name = "sa_std_ws_client_ping" && len > 125 then VInt (-22L)
+           else
+             (try
+                let payload = if len = 0 then "" else bytes_of_ptr it (need 1) len in
+                let opcode =
+                  match name with
+                  | "sa_std_ws_client_send_text" -> 1
+                  | "sa_std_ws_client_send_binary" -> 2
+                  | _ -> 9
+                in
+                let mask = String.init 4 (fun _ -> Char.chr (Random.int 256)) in
+                let hdr =
+                  if len < 126 then
+                    String.init 2 (fun i ->
+                      if i = 0 then Char.chr (0x80 lor opcode)
+                      else Char.chr (0x80 lor len))
+                  else if len <= 0xFFFF then
+                    String.init 4 (fun i ->
+                      match i with
+                      | 0 -> Char.chr (0x80 lor opcode)
+                      | 1 -> Char.chr (0x80 lor 126)
+                      | 2 -> Char.chr (len lsr 8)
+                      | _ -> Char.chr (len land 0xFF))
+                  else
+                    String.init 10 (fun i ->
+                      match i with
+                      | 0 -> Char.chr (0x80 lor opcode)
+                      | 1 -> Char.chr (0x80 lor 127)
+                      | _ ->
+                          let shift = 8 * (9 - i) in
+                          Char.chr ((len lsr shift) land 0xFF))
+                in
+                let masked =
+                  String.init len (fun i ->
+                    Char.chr (Char.code payload.[i]
+                              lxor Char.code mask.[i mod 4]))
+                in
+                http_send_all fd (hdr ^ mask ^ masked);
+                VInt 0L
+              with _ -> VInt (-5L)))
+  | "sa_std_ws_client_recv" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 1) U32 (VInt 0L);
+        mem_store it (need 2) U64 (VInt 0L);
+        (match Hashtbl.find_opt it.http_ws h with
+         | None -> VInt (-22L)
+         | Some (fd, buf) ->
+             let read_exact n =
+               while String.length !buf < n do
+                 let chunk = http_recv_chunk fd in
+                 if chunk = "" then raise End_of_file;
+                 buf := !buf ^ chunk
+               done;
+               let out = String.sub !buf 0 n in
+               buf := String.sub !buf n (String.length !buf - n);
+               out
+             in
+             let send_frame opcode payload =
+               let plen = String.length payload in
+               let mask = String.init 4 (fun _ -> Char.chr (Random.int 256)) in
+               let hdr =
+                 String.init 2 (fun i ->
+                   if i = 0 then Char.chr (0x80 lor opcode)
+                   else Char.chr (0x80 lor plen))
+               in
+               let masked =
+                 String.init plen (fun i ->
+                   Char.chr (Char.code payload.[i]
+                             lxor Char.code mask.[i mod 4]))
+               in
+               http_send_all fd (hdr ^ mask ^ masked)
+             in
+             let rec loop frag_opcode frag =
+               let hdr = read_exact 2 in
+               let b0 = Char.code hdr.[0] and b1 = Char.code hdr.[1] in
+               if b0 land 0x70 <> 0 then raise End_of_file;
+               if b1 land 0x80 <> 0 then raise End_of_file;
+               let fin = b0 land 0x80 <> 0 in
+               let opcode = b0 land 0x0F in
+               let plen0 = b1 land 0x7F in
+               let plen =
+                 if plen0 < 126 then plen0
+                 else if plen0 = 126 then begin
+                   let e = read_exact 2 in
+                   (Char.code e.[0] lsl 8) lor Char.code e.[1]
+                 end
+                 else begin
+                   let e = read_exact 8 in
+                   let raw = ref 0L in
+                   for i = 0 to 7 do
+                     raw := Int64.logor (Int64.shift_left !raw 8)
+                              (Int64.of_int (Char.code e.[i]))
+                   done;
+                   if !raw > 16777216L then raise End_of_file;
+                   Int64.to_int !raw
+                 end
+               in
+               if opcode >= 8 && (not fin || plen > 125) then
+                 raise End_of_file;
+               let payload = if plen = 0 then "" else read_exact plen in
+               if opcode = 9 then begin
+                 send_frame 10 payload;
+                 loop frag_opcode frag
+               end
+               else if opcode = 10 then loop frag_opcode frag
+               else if opcode = 8 then begin
+                 mem_store it (need 1) U32 (VInt 8L);
+                 let bh = !(it.fs_next) in
+                 incr it.fs_next;
+                 Hashtbl.replace it.probe_buffers bh ("ws_client", "");
+                 mem_store it (need 2) U64 (VInt (Int64.of_int bh));
+                 VInt 0L
+               end
+               else if opcode = 1 || opcode = 2 then begin
+                 if frag_opcode <> 0 then raise End_of_file;
+                 if fin then begin
+                   mem_store it (need 1) U32 (VInt (Int64.of_int opcode));
+                   let bh = !(it.fs_next) in
+                   incr it.fs_next;
+                   Hashtbl.replace it.probe_buffers bh ("ws_client", payload);
+                   mem_store it (need 2) U64 (VInt (Int64.of_int bh));
+                   VInt 0L
+                 end
+                 else loop opcode payload
+               end
+               else if opcode = 0 then begin
+                 if frag_opcode = 0 then raise End_of_file;
+                 let data = frag ^ payload in
+                 if fin then begin
+                   mem_store it (need 1) U32
+                     (VInt (Int64.of_int frag_opcode));
+                   let bh = !(it.fs_next) in
+                   incr it.fs_next;
+                   Hashtbl.replace it.probe_buffers bh ("ws_client", data);
+                   mem_store it (need 2) U64 (VInt (Int64.of_int bh));
+                   VInt 0L
+                 end
+                 else loop frag_opcode data
+               end
+               else raise End_of_file
+             in
+             try loop 0 "" with _ -> VInt (-5L))
+      end
+  | "sa_std_ws_client_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_ws h with
+       | None -> VInt (-22L)
+       | Some (fd, _) ->
+           let code = Int64.to_int (to_int64 (need 1)) land 0xFFFF in
+           let rlen = Int64.to_int (to_int64 (need 3)) in
+           (try
+              let reason =
+                if rlen <= 0 then "" else bytes_of_ptr it (need 2) rlen
+              in
+              let payload =
+                String.init 2 (fun i ->
+                  if i = 0 then Char.chr (code lsr 8)
+                  else Char.chr (code land 0xFF)) ^ reason
+              in
+              let plen = String.length payload in
+              if plen <= 125 then begin
+                let mask =
+                  String.init 4 (fun _ -> Char.chr (Random.int 256))
+                in
+                let hdr =
+                  String.init 2 (fun i ->
+                    if i = 0 then Char.chr 0x88
+                    else Char.chr (0x80 lor plen))
+                in
+                let masked =
+                  String.init plen (fun i ->
+                    Char.chr (Char.code payload.[i]
+                              lxor Char.code mask.[i mod 4]))
+                in
+                http_send_all fd (hdr ^ mask ^ masked)
+              end
+            with _ -> ());
+           Hashtbl.remove it.http_ws h;
+           (try Unix.close fd with _ -> ());
+           VInt 0L)
   | "sa_bcrypt_hash" ->
       if to_int64 (need 5) = 0L then VInt 1L
       else begin
