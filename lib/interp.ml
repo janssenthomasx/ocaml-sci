@@ -160,6 +160,8 @@ type interp = {
   net_udps : (int, Unix.file_descr) Hashtbl.t;
   net_stream_opts : (int, (string * int64) list) Hashtbl.t;
   net_sockopt_bytes : ((int * int * int), string) Hashtbl.t;
+  net_unix_addrs : (int, (int * string)) Hashtbl.t;
+  td_scalars : (string * int64) list ref;
   next_handle : int ref;
   next_block : int ref;
   next_fmt : int ref;
@@ -216,6 +218,8 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       net_udps = Hashtbl.create 16;
       net_stream_opts = Hashtbl.create 16;
       net_sockopt_bytes = Hashtbl.create 16;
+      net_unix_addrs = Hashtbl.create 16;
+      td_scalars = ref [];
       next_handle = ref 100000;
       next_block = ref 1;
       next_fmt = ref 1;
@@ -2373,6 +2377,23 @@ let net_addr_of_unix = function
        with _ ->
          { na_ip = String.make 4 '\000'; na_port = 0; na_v6 = false;
            na_scope = 0L; na_host = ""; na_sa = None })
+
+let net_unix_alloc_addr it kind bytes =
+  let h = !(it.fs_next) in
+  incr it.fs_next;
+  Hashtbl.replace it.net_unix_addrs h (kind, bytes);
+  h
+
+let net_unix_of_sockaddr = function
+  | Unix.ADDR_UNIX p ->
+      if p = "" then (0, "") else (1, p)
+  | _ -> (0, "")
+
+let net_unix_sockaddr_of_handle it h =
+  match Hashtbl.find_opt it.net_unix_addrs (Int64.to_int h) with
+  | None -> None
+  | Some (kind, bytes) ->
+      Some (Unix.ADDR_UNIX (if kind = 2 then "\000" ^ bytes else bytes))
 
 let net_alloc_addr it na =
   let h = !(it.fs_next) in
@@ -4877,6 +4898,531 @@ and call_builtin it name args =
   | "sa_fs_watch_add" | "sa_fs_watch_remove" | "sa_fs_watch_poll"
   | "sa_fs_watch_next" | "sa_fs_watch_close" ->
       VInt 8L
+  | "sa_test_debug_i64" ->
+      let nlen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let name = bytes_of_ptr it (need 0) nlen in
+         let v = to_int64 (need 2) in
+         let cur = (name, v) :: !(it.td_scalars) in
+         let cur =
+           if List.length cur > 16 then
+             let rec take n = function
+               | [] -> []
+               | x :: xs -> if n <= 0 then [] else x :: take (n - 1) xs
+             in
+             take 16 cur
+           else cur
+         in
+         it.td_scalars := cur
+       with _ -> ());
+      VVoid
+  | "sa_assert_eq_i64" | "sa_assert_eq_i64_at" ->
+      let actual = to_int64 (need 0) in
+      let expected = to_int64 (need 1) in
+      let code = Int64.to_int (to_int64 (need 2)) in
+      if actual = expected then VVoid
+      else raise (Panic_exn (code, "assert_eq"))
+  | "sa_test_fallible_i32_value" ->
+      VFallible (0L, VInt (to_int64 (need 0)))
+  | "sa_std_process_id" -> VInt (Int64.of_int (Unix.getpid ()))
+  | "sa_std_process_parent_id" -> VInt (Int64.of_int (Unix.getppid ()))
+  | "sa_std_process_user_id" -> VInt (Int64.of_int (Unix.getuid ()))
+  | "sa_std_process_group_id" -> VInt (Int64.of_int (Unix.getgid ()))
+  | "sa_std_net_tcp_listener_set_reuseaddr" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "reuseaddr" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_tcp_listener_set_reuseport" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "reuseport" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_tcp_listener_set_only_v6" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "onlyv6" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_tcp_listener_only_v6" ->
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "onlyv6"));
+      VInt 0L
+  | "sa_std_net_unix_listen" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+         Unix.bind fd (Unix.ADDR_UNIX path);
+         Unix.listen fd 128;
+         let h = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.net_listeners h fd;
+         mem_store it (need 2) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_net_unix_accept" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_listeners lh with
+       | None -> VInt 2L
+       | Some lfd ->
+           (try
+              let (fd, _) = Unix.accept lfd in
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_streams h fd;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_net_unix_accept_addr" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      mem_store it (need 2) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_listeners lh with
+       | None -> VInt 2L
+       | Some lfd ->
+           (try
+              let (fd, peer) = Unix.accept lfd in
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_streams h fd;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              let (kind, bytes) = net_unix_of_sockaddr peer in
+              let ah = net_unix_alloc_addr it kind bytes in
+              mem_store it (need 2) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_net_unix_connect" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+         Unix.connect fd (Unix.ADDR_UNIX path);
+         let h = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.net_streams h fd;
+         mem_store it (need 2) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_net_unix_pair" ->
+      mem_store it (need 0) U64 (VInt 0L);
+      mem_store it (need 1) U64 (VInt 0L);
+      (try
+         let (fd1, fd2) = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+         let h1 = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.net_streams h1 fd1;
+         let h2 = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.net_streams h2 fd2;
+         mem_store it (need 0) U64 (VInt (Int64.of_int h1));
+         mem_store it (need 1) U64 (VInt (Int64.of_int h2));
+         VInt 0L
+       with _ -> VInt 6L)
+  | "sa_std_net_unix_addr_from_abstract_name" ->
+      let nlen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let name = bytes_of_ptr it (need 0) nlen in
+         let h = net_unix_alloc_addr it 2 name in
+         mem_store it (need 2) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with _ -> VInt 6L)
+  | "sa_std_net_unix_addr_from_pathname" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let h = net_unix_alloc_addr it (if path = "" then 0 else 1) path in
+         mem_store it (need 2) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with _ -> VInt 6L)
+  | "sa_std_net_unix_listen_addr" ->
+      let ah = to_int64 (need 0) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match net_unix_sockaddr_of_handle it ah with
+       | None -> VInt 2L
+       | Some sa ->
+           (try
+              let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+              Unix.bind fd sa;
+              Unix.listen fd 128;
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_listeners h fd;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_net_unix_connect_addr" ->
+      let ah = to_int64 (need 0) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match net_unix_sockaddr_of_handle it ah with
+       | None -> VInt 2L
+       | Some sa ->
+           (try
+              let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+              Unix.connect fd sa;
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_streams h fd;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_net_unix_listener_local_addr" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_listeners lh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let (kind, bytes) = net_unix_of_sockaddr (Unix.getsockname fd) in
+              let ah = net_unix_alloc_addr it kind bytes in
+              mem_store it (need 1) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_listener_try_clone" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_listeners lh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let fd2 = Unix.dup fd in
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_listeners h fd2;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_listener_from_raw_fd" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      if fdnum < 0 then VInt 2L
+      else begin
+        let h = !(it.fs_next) in
+        incr it.fs_next;
+        Hashtbl.replace it.net_listeners h (Obj.magic fdnum);
+        mem_store it (need 1) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_std_net_unix_stream_local_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let (kind, bytes) = net_unix_of_sockaddr (Unix.getsockname fd) in
+              let ah = net_unix_alloc_addr it kind bytes in
+              mem_store it (need 1) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_stream_peer_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let (kind, bytes) = net_unix_of_sockaddr (Unix.getpeername fd) in
+              let ah = net_unix_alloc_addr it kind bytes in
+              mem_store it (need 1) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_stream_try_clone" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let fd2 = Unix.dup fd in
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_streams h fd2;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_stream_from_raw_fd" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      if fdnum < 0 then VInt 2L
+      else begin
+        let h = !(it.fs_next) in
+        incr it.fs_next;
+        Hashtbl.replace it.net_streams h (Obj.magic fdnum);
+        mem_store it (need 1) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_std_net_unix_stream_set_passcred" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "passcred" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_unix_stream_passcred" ->
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "passcred"));
+      VInt 0L
+  | "sa_std_net_unix_stream_set_mark" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "mark" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_unix_stream_peer_cred" ->
+      mem_store it (need 1) U64 (VInt (Int64.of_int (Unix.getpid ())));
+      mem_store it (need 2) U64 (VInt (Int64.of_int (Unix.getuid ())));
+      mem_store it (need 3) U64 (VInt (Int64.of_int (Unix.getgid ())));
+      VInt 0L
+  | "sa_std_net_unix_datagram_unbound" ->
+      mem_store it (need 0) U64 (VInt 0L);
+      (try
+         let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_DGRAM 0 in
+         let h = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.net_udps h fd;
+         mem_store it (need 0) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with _ -> VInt 6L)
+  | "sa_std_net_unix_datagram_bind" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_DGRAM 0 in
+         Unix.bind fd (Unix.ADDR_UNIX path);
+         let h = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.net_udps h fd;
+         mem_store it (need 2) U64 (VInt (Int64.of_int h));
+         VInt 0L
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_std_net_unix_datagram_bind_addr" ->
+      let ah = to_int64 (need 0) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match net_unix_sockaddr_of_handle it ah with
+       | None -> VInt 2L
+       | Some sa ->
+           (try
+              let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_DGRAM 0 in
+              Unix.bind fd sa;
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_udps h fd;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_net_unix_datagram_pair" ->
+      mem_store it (need 0) U64 (VInt 0L);
+      mem_store it (need 1) U64 (VInt 0L);
+      (try
+         let (fd1, fd2) = Unix.socketpair Unix.PF_UNIX Unix.SOCK_DGRAM 0 in
+         let h1 = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.net_udps h1 fd1;
+         let h2 = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.net_udps h2 fd2;
+         mem_store it (need 0) U64 (VInt (Int64.of_int h1));
+         mem_store it (need 1) U64 (VInt (Int64.of_int h2));
+         VInt 0L
+       with _ -> VInt 6L)
+  | "sa_std_net_unix_datagram_connect" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let plen = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let path = bytes_of_ptr it (need 1) plen in
+              Unix.connect fd (Unix.ADDR_UNIX path);
+              VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
+  | "sa_std_net_unix_datagram_connect_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let ah = to_int64 (need 1) in
+      (match (Hashtbl.find_opt it.net_udps sh, net_unix_sockaddr_of_handle it ah) with
+       | Some fd, Some sa ->
+           (try Unix.connect fd sa; VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L)
+       | _ -> VInt 2L)
+  | "sa_std_net_unix_datagram_try_clone" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let fd2 = Unix.dup fd in
+              let h = !(it.fs_next) in
+              incr it.fs_next;
+              Hashtbl.replace it.net_udps h fd2;
+              mem_store it (need 1) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_datagram_from_raw_fd" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      if fdnum < 0 then VInt 2L
+      else begin
+        let h = !(it.fs_next) in
+        incr it.fs_next;
+        Hashtbl.replace it.net_udps h (Obj.magic fdnum);
+        mem_store it (need 1) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_std_net_unix_datagram_local_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let (kind, bytes) = net_unix_of_sockaddr (Unix.getsockname fd) in
+              let ah = net_unix_alloc_addr it kind bytes in
+              mem_store it (need 1) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_datagram_peer_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let (kind, bytes) = net_unix_of_sockaddr (Unix.getpeername fd) in
+              let ah = net_unix_alloc_addr it kind bytes in
+              mem_store it (need 1) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_datagram_set_passcred" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "passcred" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_unix_datagram_passcred" ->
+      mem_store it (need 1) U64 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "passcred"));
+      VInt 0L
+  | "sa_std_net_unix_datagram_set_mark" ->
+      net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "mark" (to_int64 (need 1));
+      VInt 0L
+  | "sa_std_net_unix_datagram_shutdown" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let how = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let sd =
+                match how with
+                | 0 -> Unix.SHUTDOWN_RECEIVE
+                | 1 -> Unix.SHUTDOWN_SEND
+                | _ -> Unix.SHUTDOWN_ALL
+              in
+              Unix.shutdown fd sd;
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_datagram_send_to" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      let plen = Int64.to_int (to_int64 (need 4)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let path = bytes_of_ptr it (need 3) plen in
+              let data = bytes_of_ptr it (need 1) len in
+              let n =
+                Unix.sendto fd (Bytes.of_string data) 0 len [] (Unix.ADDR_UNIX path)
+              in
+              mem_store it (need 5) U64 (VInt (Int64.of_int n));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_datagram_send_to_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      let ah = to_int64 (need 3) in
+      (match (Hashtbl.find_opt it.net_udps sh, net_unix_sockaddr_of_handle it ah) with
+       | Some fd, Some sa ->
+           (try
+              let data = bytes_of_ptr it (need 1) len in
+              let n = Unix.sendto fd (Bytes.of_string data) 0 len [] sa in
+              mem_store it (need 4) U64 (VInt (Int64.of_int n));
+              VInt 0L
+            with _ -> VInt 6L)
+       | _ -> VInt 2L)
+  | "sa_std_net_unix_datagram_recv_from" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let buf = Bytes.create cap in
+              let (n, peer) = Unix.recvfrom fd buf 0 cap [] in
+              if n > 0 then mem_copy_in it (need 1) (Bytes.sub_string buf 0 n);
+              mem_store it (need 3) U64 (VInt (Int64.of_int n));
+              let (kind, bytes) = net_unix_of_sockaddr peer in
+              let ah = net_unix_alloc_addr it kind bytes in
+              mem_store it (need 4) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_datagram_peek_from" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let buf = Bytes.create cap in
+              let (n, peer) = Unix.recvfrom fd buf 0 cap [Unix.MSG_PEEK] in
+              if n > 0 then mem_copy_in it (need 1) (Bytes.sub_string buf 0 n);
+              mem_store it (need 3) U64 (VInt (Int64.of_int n));
+              let (kind, bytes) = net_unix_of_sockaddr peer in
+              let ah = net_unix_alloc_addr it kind bytes in
+              mem_store it (need 4) U64 (VInt (Int64.of_int ah));
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_std_net_unix_datagram_peer_cred" ->
+      mem_store it (need 1) U64 (VInt (Int64.of_int (Unix.getpid ())));
+      mem_store it (need 2) U64 (VInt (Int64.of_int (Unix.getuid ())));
+      mem_store it (need 3) U64 (VInt (Int64.of_int (Unix.getgid ())));
+      VInt 0L
+  | "sa_net_unix_addr_kind" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_unix_addrs ah with
+       | Some (kind, _) -> VInt (Int64.of_int kind)
+       | None -> VInt 0L)
+  | "sa_net_unix_addr_is_unnamed" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_unix_addrs ah with
+       | Some (0, _) -> VInt 1L
+       | Some _ -> VInt 0L
+       | None -> VInt 1L)
+  | "sa_net_unix_addr_path_ptr" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_unix_addrs ah with
+       | Some (1, bytes) -> intern_text it bytes
+       | _ -> null_ptr)
+  | "sa_net_unix_addr_path_len" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_unix_addrs ah with
+       | Some (1, bytes) -> VInt (Int64.of_int (String.length bytes))
+       | _ -> VInt 0L)
+  | "sa_net_unix_addr_abstract_ptr" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_unix_addrs ah with
+       | Some (2, bytes) -> intern_text it bytes
+       | _ -> null_ptr)
+  | "sa_net_unix_addr_abstract_len" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_unix_addrs ah with
+       | Some (2, bytes) -> VInt (Int64.of_int (String.length bytes))
+       | _ -> VInt 0L)
+  | "sa_net_unix_addr_free" ->
+      let ah = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.net_unix_addrs ah then begin
+        Hashtbl.remove it.net_unix_addrs ah;
+        VFallible (0L, VInt 0L)
+      end
+      else VFallible (2L, VInt 0L)
   | "sa_net_addr_host" ->
       let ah = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.net_addrs ah with
