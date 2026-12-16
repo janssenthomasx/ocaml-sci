@@ -350,6 +350,7 @@ type interp = {
   http_servers : (int, http_server_obj) Hashtbl.t;
   http_sreqs : (int, http_sreq) Hashtbl.t;
   http_sresps : (int, http_sresp) Hashtbl.t;
+  http_sws : (int, Unix.file_descr * string ref * bool ref) Hashtbl.t;
   env_overrides : (string, string option) Hashtbl.t;
   fs_files : (int, (Unix.file_descr * string)) Hashtbl.t;
   fs_metas : (int, fs_meta) Hashtbl.t;
@@ -446,6 +447,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       http_servers = Hashtbl.create 8;
       http_sreqs = Hashtbl.create 8;
       http_sresps = Hashtbl.create 8;
+      http_sws = Hashtbl.create 8;
       env_overrides = Hashtbl.create 16;
       fs_files = Hashtbl.create 16;
       fs_metas = Hashtbl.create 16;
@@ -22133,6 +22135,305 @@ and call_builtin it name args =
                     if !sent <> count then VInt 6L else VInt 0L
                   with _ -> VInt 6L))
       end
+  | "sa_http_server_websocket_upgrade" | "sa_http_server_websocket_upgrade_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let v2 = name = "sa_http_server_websocket_upgrade_v2" in
+      let fail = if v2 then VInt 5L else VInt 2L in
+      if to_int64 (need 1) = 0L then fail
+      else begin
+        if v2 then mem_store it (need 1) U64 (VInt 0L);
+        (match Hashtbl.find_opt it.http_sreqs h with
+         | None -> fail
+         | Some r ->
+             let get hn =
+               match http_lookup_header r.hsq_headers hn with
+               | Some v -> Some (trim_ws_t v)
+               | None -> None
+             in
+             let upgrade_ok =
+               match get "upgrade" with
+               | Some v -> String.lowercase_ascii v = "websocket"
+               | None -> false
+             in
+             let conn_ok =
+               match get "connection" with
+               | Some v ->
+                   List.exists
+                     (fun t -> String.lowercase_ascii (trim_ws_t t) = "upgrade")
+                     (String.split_on_char ',' v)
+               | None -> false
+             in
+             let key = get "sec-websocket-key" in
+             let key_ok =
+               match key with
+               | Some k ->
+                   String.length k = 24
+                   && (try String.length (base64_decode_exn k) = 16
+                       with _ -> false)
+               | None -> false
+             in
+             let version_ok = get "sec-websocket-version" = Some "13" in
+             if not (upgrade_ok && conn_ok && key_ok && version_ok) then fail
+             else
+               (try
+                  let accept =
+                    base64_encode
+                      (sha1_digest
+                         ((Option.get key)
+                          ^ "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+                  in
+                  http_send_all r.hsq_fd
+                    ("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: "
+                     ^ accept ^ "\r\n\r\n");
+                  Hashtbl.remove it.http_sreqs h;
+                  let wh = !(it.next_handle) in
+                  incr it.next_handle;
+                  Hashtbl.replace it.http_sws wh (r.hsq_fd, ref "", ref false);
+                  mem_store it (need 1) U64 (VInt (Int64.of_int wh));
+                  VInt 0L
+                with _ -> if v2 then VInt 6L else VInt 2L))
+      end
+  | "sa_http_server_websocket_read" | "sa_http_server_websocket_read_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let v2 = name = "sa_http_server_websocket_read_v2" in
+      if to_int64 (need 2) = 0L || to_int64 (need 3) = 0L
+         || to_int64 (need 4) = 0L
+      then if v2 then VInt 5L else VInt 2L
+      else begin
+        if v2 then begin
+          mem_store it (need 2) U8 (VInt 0L);
+          mem_store it (need 3) U64 (VInt 0L);
+          mem_store it (need 4) U64 (VInt 0L)
+        end;
+        (match Hashtbl.find_opt it.http_sws h with
+         | None -> if v2 then VInt 5L else VInt 2L
+         | Some (fd, buf, closed) ->
+             if !closed then VInt 2L
+             else
+               let max_len =
+                 min (Int64.to_int (to_int64 (need 1))) (16 * 1024 * 1024)
+               in
+               let write_frame opcode payload =
+                 let plen = String.length payload in
+                 let header =
+                   if plen < 126 then
+                     String.init 2 (fun i ->
+                       if i = 0 then Char.chr (0x80 lor opcode)
+                       else Char.chr plen)
+                   else if plen <= 0xFFFF then
+                     String.init 4 (fun i ->
+                       match i with
+                       | 0 -> Char.chr (0x80 lor opcode)
+                       | 1 -> Char.chr 126
+                       | 2 -> Char.chr ((plen lsr 8) land 0xFF)
+                       | _ -> Char.chr (plen land 0xFF))
+                   else
+                     String.init 10 (fun i ->
+                       match i with
+                       | 0 -> Char.chr (0x80 lor opcode)
+                       | 1 -> Char.chr 127
+                       | _ -> Char.chr ((plen lsr (8 * (9 - i))) land 0xFF))
+                 in
+                 http_send_all fd (header ^ payload)
+               in
+               let read_exact n =
+                 while String.length !buf < n do
+                   let chunk = http_recv_chunk fd in
+                   if chunk = "" then raise End_of_file;
+                   buf := !buf ^ chunk
+                 done;
+                 let out = String.sub !buf 0 n in
+                 buf := String.sub !buf n (String.length !buf - n);
+                 out
+               in
+               let rec loop () =
+                 let hdr = read_exact 2 in
+                 let b0 = Char.code hdr.[0] and b1 = Char.code hdr.[1] in
+                 if b0 land 0x70 <> 0 || b0 land 0x80 = 0 then
+                   raise (Invalid_argument "frame");
+                 if b1 land 0x80 = 0 then raise (Invalid_argument "unmasked");
+                 let opcode = b0 land 0x0F in
+                 let plen0 = b1 land 0x7F in
+                 let plen =
+                   if plen0 < 126 then plen0
+                   else if plen0 = 126 then begin
+                     let e = read_exact 2 in
+                     (Char.code e.[0] lsl 8) lor Char.code e.[1]
+                   end
+                   else begin
+                     let e = read_exact 8 in
+                     let raw = ref 0L in
+                     for i = 0 to 7 do
+                       raw :=
+                         Int64.logor (Int64.shift_left !raw 8)
+                           (Int64.of_int (Char.code e.[i]))
+                     done;
+                     if !raw > Int64.of_int max_len then
+                       raise (Failure "too_large");
+                     Int64.to_int !raw
+                   end
+                 in
+                 if plen > max_len then raise (Failure "too_large");
+                 let mask = read_exact 4 in
+                 let masked = if plen = 0 then "" else read_exact plen in
+                 let payload =
+                   String.init plen (fun i ->
+                     Char.chr
+                       (Char.code masked.[i]
+                        lxor Char.code mask.[i mod 4]))
+                 in
+                 if opcode = 9 then begin
+                   write_frame 10 payload; loop ()
+                 end
+                 else if opcode = 10 then loop ()
+                 else if opcode = 1 || opcode = 2 || opcode = 8 then begin
+                   if opcode = 8 then closed := true;
+                   mem_store it (need 2) U8 (VInt (Int64.of_int opcode));
+                   if plen = 0 then begin
+                     mem_store it (need 3) Ptr (VInt 0L);
+                     mem_store it (need 4) U64 (VInt 0L)
+                   end
+                   else begin
+                     mem_store it (need 3) Ptr (intern_text it payload);
+                     mem_store it (need 4) U64 (VInt (Int64.of_int plen))
+                   end;
+                   VInt 0L
+                 end
+                 else raise (Invalid_argument "opcode")
+               in
+               (try loop ()
+                with Failure _ -> closed := true; if v2 then VInt 4L else VInt 2L
+                   | Invalid_argument _ ->
+                       closed := true; if v2 then VInt 5L else VInt 2L
+                   | _ -> closed := true; VInt 2L))
+      end
+  | "sa_http_server_websocket_write" | "sa_http_server_websocket_write_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let v2 = name = "sa_http_server_websocket_write_v2" in
+      let plen = Int64.to_int (to_int64 (need 3)) in
+      if v2 && to_int64 (need 4) = 0L then VInt 5L
+      else begin
+        if v2 then mem_store it (need 4) U64 (VInt 0L);
+        if v2 && plen > 16 * 1024 * 1024 then VInt 4L
+        else if plen > 0 && to_int64 (need 2) = 0L then
+          if v2 then VInt 5L else VInt 2L
+        else
+          (match Hashtbl.find_opt it.http_sws h with
+           | None -> if v2 then VInt 5L else VInt 2L
+           | Some (fd, _, closed) ->
+               if !closed then VInt 2L
+               else
+                 (try
+                    let opcode = Int64.to_int (to_int64 (need 1)) land 0x0F in
+                    let payload =
+                      if plen = 0 then "" else bytes_of_ptr it (need 2) plen
+                    in
+                    let header =
+                      if plen < 126 then
+                        String.init 2 (fun i ->
+                          if i = 0 then Char.chr (0x80 lor opcode)
+                          else Char.chr plen)
+                      else if plen <= 0xFFFF then
+                        String.init 4 (fun i ->
+                          match i with
+                          | 0 -> Char.chr (0x80 lor opcode)
+                          | 1 -> Char.chr 126
+                          | 2 -> Char.chr ((plen lsr 8) land 0xFF)
+                          | _ -> Char.chr (plen land 0xFF))
+                      else
+                        String.init 10 (fun i ->
+                          match i with
+                          | 0 -> Char.chr (0x80 lor opcode)
+                          | 1 -> Char.chr 127
+                          | _ ->
+                              Char.chr ((plen lsr (8 * (9 - i))) land 0xFF))
+                    in
+                    http_send_all fd (header ^ payload);
+                    if v2 then
+                      mem_store it (need 4) U64 (VInt (Int64.of_int plen));
+                    VInt 0L
+                  with _ -> if v2 then VInt 6L else VInt 2L))
+      end
+  | "sa_http_server_websocket_poll_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let interests = Int64.to_int (to_int64 (need 1)) in
+      let timeout_ms = Int64.to_int (to_int64 (need 2)) in
+      if to_int64 (need 3) = 0L then VInt 5L
+      else begin
+        mem_store it (need 3) U32 (VInt 0L);
+        (match Hashtbl.find_opt it.http_sws h with
+         | None -> VInt 5L
+         | Some (fd, buf, closed) ->
+             if !closed then begin
+               mem_store it (need 3) U32 (VInt 4L); VInt 2L
+             end
+             else if interests = 0 || interests land (lnot 3) <> 0 then VInt 5L
+             else if interests land 1 <> 0 && !buf <> "" then begin
+               mem_store it (need 3) U32 (VInt 1L); VInt 0L
+             end
+             else
+               (try
+                  let (r, w, _) =
+                    Unix.select
+                      (if interests land 1 <> 0 then [ fd ] else [])
+                      (if interests land 2 <> 0 then [ fd ] else [])
+                      []
+                      (float_of_int timeout_ms /. 1000.0)
+                  in
+                  let events =
+                    (if r <> [] then 1 else 0) lor (if w <> [] then 2 else 0)
+                  in
+                  mem_store it (need 3) U32 (VInt (Int64.of_int events));
+                  if events = 0 then
+                    if timeout_ms = 0 then VInt 1L else VInt 3L
+                  else VInt 0L
+                with _ -> VInt 6L))
+      end
+  | "sa_http_server_websocket_close_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let code = Int64.to_int (to_int64 (need 1)) in
+      let rlen = Int64.to_int (to_int64 (need 3)) in
+      if rlen > 123 then VInt 4L
+      else if rlen > 0 && to_int64 (need 2) = 0L then VInt 5L
+      else
+        (match Hashtbl.find_opt it.http_sws h with
+         | None -> VInt 5L
+         | Some (fd, _, closed) ->
+             if !closed then VInt 2L
+             else
+               let code_ok =
+                 (code >= 1000 && code <= 1014 && code <> 1004
+                  && code <> 1005 && code <> 1006)
+                 || (code >= 3000 && code <= 4999)
+               in
+               if not code_ok then VInt 5L
+               else
+                 (try
+                    let reason =
+                      if rlen = 0 then "" else bytes_of_ptr it (need 2) rlen
+                    in
+                    let payload =
+                      String.init 2 (fun i ->
+                        if i = 0 then Char.chr ((code lsr 8) land 0xFF)
+                        else Char.chr (code land 0xFF))
+                      ^ reason
+                    in
+                    let plen = String.length payload in
+                    http_send_all fd
+                      (String.init 2 (fun i ->
+                         if i = 0 then Char.chr 0x88 else Char.chr plen)
+                       ^ payload);
+                    closed := true;
+                    VInt 0L
+                  with _ -> VInt 6L))
+  | "sa_http_server_websocket_free" | "sa_http_server_websocket_free_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_sws h with
+       | None -> if name = "sa_http_server_websocket_free_v2" then VInt 5L else VInt 2L
+       | Some (fd, _, _) ->
+           Hashtbl.remove it.http_sws h;
+           (try Unix.close fd with _ -> ());
+           VInt 0L)
   | "sa_std_multipart_parse" ->
       let blen = Int64.to_int (to_int64 (need 1)) in
       let ctlen = Int64.to_int (to_int64 (need 3)) in
