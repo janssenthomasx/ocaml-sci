@@ -14159,6 +14159,209 @@ L_BAD:
        (try Unix.kill pid Sys.sigkill with _ -> ());
        (try ignore (Unix.waitpid [] pid) with _ -> ()))
 
+let test_ssh_s2b () =
+  let module T = Ssh_transport in
+  let prims = T.real_prims in
+  let enc_key =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    ^ "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABDSjBc9pY\n"
+    ^ "wfgM5vRILTN34ZAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIGBA1W07EWibEdhV\n"
+    ^ "VQbzy94tdmSEQfn0I7EMtanboh9yAAAAkPhw2t69wVq3EvlyltVJCEOqeo0OLCXNkhr94L\n"
+    ^ "yw78AhS3HrB0Ok6SNpNNEyGEF9pfl685D+t7PX0glcMnxlqZnAdZcxfvcfuOrdPugCegDC\n"
+    ^ "OWJS213hOz3iiMGbaObi/XpUb2L4O5YCrDt5OwQKt5CpvmB1bUBlKDeqe8NF7/Wkk1xLKN\n"
+    ^ "XU/qmRcHUFobvpeA==\n-----END OPENSSH PRIVATE KEY-----\n"
+  in
+  let enc_blob =
+    match
+      T.parse_ed25519_private_key_text ~passphrase:"bear-pass-123" enc_key
+    with
+    | Ok seed -> T.ed25519_blob (prims.T.ed25519_public_key seed)
+    | Error _ -> ""
+  in
+  let host_seed = String.make 32 '\011' in
+  let key_dir = Filename.temp_file "sshkey2b" "" in
+  Sys.remove key_dir;
+  Unix.mkdir key_dir 0o700;
+  let key_path = Filename.concat key_dir "id_ed25519" in
+  let oc = open_out_bin key_path in
+  output_string oc enc_key;
+  close_out oc;
+  let listener = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt listener Unix.SO_REUSEADDR true;
+  Unix.bind listener (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+  Unix.listen listener 4;
+  let port =
+    match Unix.getsockname listener with
+    | Unix.ADDR_INET (_, p) -> p
+    | _ -> 0
+  in
+  flush_all ();
+  (match Unix.fork () with
+   | 0 ->
+       ignore (Unix.alarm 30);
+       let fd, _ = Unix.accept listener in
+       let ok =
+         match T.handshake_server prims fd ~host_seed ~timeout:10.0 () with
+         | Error _ -> false
+         | Ok sess ->
+             let ok =
+               match
+                 T.server_auth sess ~password_handler:None
+                   ~publickey_handler:
+                     (Some
+                        (fun ~user ~blob ~signed:_ ->
+                          user = "bear" && blob = enc_blob))
+               with
+               | Error _ -> false
+               | Ok _ -> (
+                   match
+                     T.server_exec_once sess
+                       ~handler:(fun ~command:_ -> ("enc-ok\n", "", 3))
+                   with
+                   | Error _ -> false
+                   | Ok _ -> true)
+             in
+             Unix.sleep 1;
+             T.disconnect sess;
+             ok
+       in
+       Unix._exit (if ok then 0 else 2)
+   | pid ->
+       Unix.close listener;
+       let dir = Filename.temp_file "sshs2b" "" in
+       Sys.remove dir;
+       Unix.mkdir dir 0o755;
+       let src =
+         Printf.sprintf
+           {|@const HOST = utf8:"127.0.0.1"
+@const USER = utf8:"bear"
+@const KEY = utf8:"%s"
+@const PASS = utf8:"bear-pass-123"
+@const WRONG = utf8:"wrong-pass"
+@const CMD = utf8:"echo hi"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_client_connect(&host: ptr, host_len: u64, port: u32, &out: ptr) -> i32
+@extern sa_std_ssh_auth_keyfile(session: ptr, &user: ptr, user_len: u64, &pub: ptr, pub_len: u64, &priv: ptr, priv_len: u64, &pass: ptr, pass_len: u64) -> i32
+@extern sa_std_ssh_exec(session: ptr, &command: ptr, command_len: u64, &out_stdout: ptr, &out_stderr: ptr, &out_exit: ptr) -> i32
+@extern sa_std_ssh_buffer_len(buffer: u64) -> u64
+@extern sa_std_ssh_buffer_free(buffer: u64) -> i32
+@extern sa_std_ssh_session_close(session: ptr) -> i32
+@extern sa_print_bytes(msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 128
+    r = call @sa_std_ssh_client_connect(&HOST, 9, %d, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sess = load slot+0 as i64
+    r = call @sa_std_ssh_auth_keyfile(sess, &USER, 4, &USER, 0, &KEY, %d, &USER, 0)
+    c = call @chk(r, 4)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_auth_keyfile(sess, &USER, 4, &USER, 0, &KEY, %d, &WRONG, 10)
+    c = call @chk(r, 4)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_auth_keyfile(sess, &USER, 4, &USER, 0, &KEY, %d, &PASS, 13)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    slot2 = alloc 128
+    slot3 = alloc 128
+    r = call @sa_std_ssh_exec(sess, &CMD, 7, &slot, &slot2, &slot3)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot3+0 as i64
+    c = call @chk(v, 3)
+    cnt = add cnt, c
+    !c
+    !v
+    so = load slot+0 as i64
+    l = call @sa_std_ssh_buffer_len(so)
+    c = call @chk(l, 7)
+    cnt = add cnt, c
+    !c
+    !l
+    r = call @sa_std_ssh_buffer_free(so)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !so
+    se = load slot2+0 as i64
+    r = call @sa_std_ssh_buffer_free(se)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !se
+    !slot2
+    !slot3
+    r = call @sa_std_ssh_session_close(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !sess
+    !slot
+    done = eq cnt, 10
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    !cnt
+    call @sa_print_bytes(ERR_MSG, 4)
+    return 1
+|}
+           key_path port (String.length key_path) (String.length key_path)
+           (String.length key_path)
+       in
+       (try
+          let m = Compile.load_source ~filename:"<ssh-s2b-asm>" src in
+          ignore (Compile.verify m);
+          let spath = Filename.concat dir "s2b.s" in
+          let opath = Filename.concat dir "s2b.o" in
+          let bpath = Filename.concat dir "s2b.bin" in
+          let oc = open_out spath in
+          output_string oc (Emit_asm.emit_asm m);
+          close_out oc;
+          let build =
+            Sys.command
+              (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+                 opath)
+          in
+          if build <> 0 then
+            report "ssh s2b asm encrypted keyfile" false "as/ld failed"
+          else begin
+            let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+            let buf = Buffer.create 64 in
+            (try while true do Buffer.add_channel buf ic2 128 done
+             with End_of_file -> ());
+            let status = Unix.close_process_in ic2 in
+            let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+            report "ssh s2b asm encrypted keyfile"
+              (code = 0 && Buffer.contents buf = "ok\n")
+              (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+          end
+        with e ->
+          report "ssh s2b asm encrypted keyfile" false (Printexc.to_string e));
+       (try Unix.kill pid Sys.sigkill with _ -> ());
+       (try ignore (Unix.waitpid [] pid) with _ -> ()))
+
 let test_ssh_client () =
   let module T = Ssh_transport in
   let module C = Ssh_core in
@@ -16930,6 +17133,7 @@ let () =
   test_ssh_s0 ();
   test_ssh_s1 ();
   test_ssh_s2 ();
+  test_ssh_s2b ();
   test_ssh_client ();
   test_ssh_server ();
   test_dtls_core ();
