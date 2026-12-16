@@ -2246,11 +2246,19 @@ and call_builtin it name args =
   | "sa_env_args_json" ->
       let raw =
         try
-          let ic = open_in_bin "/proc/self/cmdline" in
-          let n = in_channel_length ic in
-          let s = really_input_string ic n in
-          close_in ic;
-          s
+          let fd = Unix.openfile "/proc/self/cmdline" [Unix.O_RDONLY] 0 in
+          let buf = Buffer.create 256 in
+          let chunk = Bytes.create 4096 in
+          let rec loop () =
+            let n = Unix.read fd chunk 0 4096 in
+            if n > 0 then begin
+              Buffer.add_substring buf (Bytes.sub_string chunk 0 n) 0 n;
+              loop ()
+            end
+          in
+          loop ();
+          Unix.close fd;
+          Buffer.contents buf
         with _ -> ""
       in
       let args = List.filter (fun x -> x <> "") (String.split_on_char '\000' raw) in
@@ -2258,11 +2266,19 @@ and call_builtin it name args =
   | "sa_env_argc" ->
       let raw =
         try
-          let ic = open_in_bin "/proc/self/cmdline" in
-          let n = in_channel_length ic in
-          let s = really_input_string ic n in
-          close_in ic;
-          s
+          let fd = Unix.openfile "/proc/self/cmdline" [Unix.O_RDONLY] 0 in
+          let buf = Buffer.create 256 in
+          let chunk = Bytes.create 4096 in
+          let rec loop () =
+            let n = Unix.read fd chunk 0 4096 in
+            if n > 0 then begin
+              Buffer.add_substring buf (Bytes.sub_string chunk 0 n) 0 n;
+              loop ()
+            end
+          in
+          loop ();
+          Unix.close fd;
+          Buffer.contents buf
         with _ -> ""
       in
       let args = List.filter (fun x -> x <> "") (String.split_on_char '\000' raw) in
