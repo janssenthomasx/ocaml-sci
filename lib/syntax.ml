@@ -143,7 +143,7 @@ let op_kind_list =
     Op_fneg; Op_fcmp_eq; Op_fcmp_ne; Op_fcmp_lt; Op_fcmp_le; Op_fcmp_gt;
     Op_fcmp_ge; Op_trunc; Op_zext; Op_sext; Op_fptosi; Op_sitofp; Op_uitofp;
     Op_fptrunc; Op_fpext; Op_bitcast; Op_add_v128; Op_sub_v128; Op_mul_v128;
-    Op_shuffle_v128; Op_extract_lane; Op_insert_lane ]
+    Op_shuffle_v128; Op_extract_lane; Op_insert_lane; Op_ctsel; Op_ctsel_mask ]
 
 let op_kind_tag k =
   let rec go i = function

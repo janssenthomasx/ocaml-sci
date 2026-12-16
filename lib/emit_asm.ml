@@ -432,8 +432,8 @@ let emit_op ctx dst op a b c target_ty =
              | _ -> ());
             store_op ctx "rax" dst)
    | Op_ctsel ->
-       load_op ctx "rax" (Option.value ~default:(Imm 0L) b);
-       load_op ctx "rcx" (Option.value ~default:(Imm 0L) c);
+       load_op ctx "rax" (Option.value ~default:(Imm 0L) c);
+       load_op ctx "rcx" (Option.value ~default:(Imm 0L) b);
        load_op ctx "rdx" a;
        emit ctx "    test rdx, rdx";
        emit ctx "    cmove rax, rcx";
@@ -444,10 +444,10 @@ let emit_op ctx dst op a b c target_ty =
        emit ctx "    setne dl";
        emit ctx "    movzx rdx, dl";
        emit ctx "    neg rdx";
-       load_op ctx "rax" (Option.value ~default:(Imm 0L) b);
+       load_op ctx "rax" (Option.value ~default:(Imm 0L) c);
        emit ctx "    and rax, rdx";
        emit ctx "    not rdx";
-       load_op ctx "rcx" (Option.value ~default:(Imm 0L) c);
+       load_op ctx "rcx" (Option.value ~default:(Imm 0L) b);
        emit ctx "    and rcx, rdx";
        emit ctx "    or rax, rcx";
        store_op ctx "rax" dst

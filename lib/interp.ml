@@ -554,14 +554,14 @@ let eval_op op a b c target_ty ~lhs_ty =
        | _ -> a)
   | Op_ctsel ->
       if iv a <> 0L then
-        (match b with Some bv -> VInt (iv bv) | None -> VInt 0L)
-      else
         (match c with Some cv -> VInt (iv cv) | None -> VInt 0L)
+      else
+        (match b with Some bv -> VInt (iv bv) | None -> VInt 0L)
   | Op_ctsel_mask ->
       let mask = if iv a <> 0L then -1L else 0L in
       let bv = match b with Some x -> iv x | None -> 0L in
       let cv = match c with Some x -> iv x | None -> 0L in
-      VInt (Int64.logor (Int64.logand bv mask) (Int64.logand cv (Int64.lognot mask)))
+      VInt (Int64.logor (Int64.logand cv mask) (Int64.logand bv (Int64.lognot mask)))
   | _ ->
       ignore c;
       raise (Runtime_error (Printf.sprintf "unsupported op '%s' in interpreter" (op_kind_name op)))
