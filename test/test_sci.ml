@@ -3987,6 +3987,12 @@ let multipart_src =
 "
      ^ "@const FD = utf8:\"xyz\"
 "
+     ^ "@const BARE = utf8:\"Bb\"
+"
+     ^ "@const BARE2 = hex:\\x0d\\x0a\\x20\\x42\\x62\\x20\\x0d\\x0a
+"
+     ^ "@const QCT = utf8:\"multipart/form-data; boundary=\\\"\"
+"
      ^ "@chk(v: i64, want: i64) -> i64:
 L_E:
     ok = eq v, want
@@ -4838,6 +4844,32 @@ L_E:
 "
      ^ "    !iv
 "
+     ^ "    v = call @sa_std_multipart_part_content_type(h, 1, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 24)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    c = call @chkb(&buf, 23, 109)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
      ^ "    v = call @sa_std_multipart_part_body(h, 1, &bslot, &olen)
 "
      ^ "    c = call @chk(v, 0)
@@ -4922,6 +4954,94 @@ L_E:
 "
      ^ "    !v
 "
+     ^ "    v = call @sa_std_multipart_parse(&BODY, 186, &BARE, 2, &slot)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    h = load slot+0 as i64
+"
+     ^ "    cc = call @sa_std_multipart_count(h)
+"
+     ^ "    c = call @chk(cc, 2)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !cc
+"
+     ^ "    v = call @sa_std_multipart_free(h)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    !h
+"
+     ^ "    v = call @sa_std_multipart_parse(&BODY, 186, &BARE2, 8, &slot)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    h = load slot+0 as i64
+"
+     ^ "    v = call @sa_std_multipart_free(h)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    !h
+"
+     ^ "    v = call @sa_std_multipart_parse(&BODY, 0, &CT, 32, &slot)
+"
+     ^ "    c = call @chk(v, 1)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_parse(&BODY, 3, &CT, 32, &slot)
+"
+     ^ "    c = call @chk(v, 1)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_parse(&BODY, 186, &QCT, 31, &slot)
+"
+     ^ "    c = call @chk(v, 1)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
      ^ "    !b
 "
      ^ "    !slot
@@ -4932,7 +5052,7 @@ L_E:
 "
      ^ "    !bslot
 "
-     ^ "    ok = eq cnt, 79
+     ^ "    ok = eq cnt, 90
 "
      ^ "    !cnt
 "

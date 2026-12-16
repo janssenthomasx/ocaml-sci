@@ -6107,12 +6107,12 @@ let mp_extract_boundary ct =
   | -1 ->
       if String.contains ct '/' || String.contains ct ';' then None
       else begin
-        let t0 = trim_ws_t ct in
-        let n = String.length t0 in
+        let n = String.length ct in
+        let is_trim c = c = ' ' || c = '\t' || c = '\r' || c = '\n' in
         let lo = ref 0 and hi = ref n in
-        while !lo < !hi && (t0.[!lo] = '\r' || t0.[!lo] = '\n') do incr lo done;
-        while !hi > !lo && (t0.[!hi - 1] = '\r' || t0.[!hi - 1] = '\n') do decr hi done;
-        let t = String.sub t0 !lo (!hi - !lo) in
+        while !lo < !hi && is_trim ct.[!lo] do incr lo done;
+        while !hi > !lo && is_trim ct.[!hi - 1] do decr hi done;
+        let t = String.sub ct !lo (!hi - !lo) in
         if String.length t > 0 then Some t else None
       end
   | i ->
