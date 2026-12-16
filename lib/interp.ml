@@ -9335,85 +9335,60 @@ let tls_effective_cfg host (cfg : tls_cfg option) : tls_client_cfg =
 (* ---- tls_shaped profile ---- *)
 
 let tls_shaped_cfg host profile : tls_client_cfg =
-  let obj =
-    if String.trim profile = "" then []
-    else
-      match json_parse_document profile with
-      | Some v when v.jk = 7 -> !(v.jo)
-      | _ -> tls_fail (-22)
+  (* H1: descriptor parse/preset/validate via Shaped_profile
+     (sci sa_tls_shaped_profile.zig semantics); mapping layer below
+     applies Effective to the native TLS1.3 client.  Known JA3
+     differences vs sci/OpenSSL: CHACHA20 suite and TLS<=1.2 ciphers
+     are not advertised, key_share is x25519 only, IP SNI not sent. *)
+  let eff =
+    match Shaped_profile.resolve profile with
+    | Shaped_profile.Resolved e -> e
+    | Shaped_profile.Failed code -> tls_fail code
   in
-  let get k = List.assoc_opt k obj in
-  let known =
-    [ "preset"; "alpn"; "ciphersuites"; "ciphers"; "groups"; "sigalgs";
-      "min_version"; "max_version"; "ca_file"; "ca_pem"; "sni";
-      "verify_host"; "cert_file"; "key_file"; "insecure_skip_verify";
-      "session"; "grease" ]
-  in
-  List.iter
-    (fun (k, _) -> if not (List.mem k known) then tls_fail (-22))
-    obj;
-  (match get "grease" with
-   | Some v when v.jk = 1 && v.jb -> tls_fail (-1)
+  (match (eff.e_cert_file, eff.e_key_file) with
+   | Some _, Some _ -> tls_fail (-1) (* client cert: honest unsupported *)
    | _ -> ());
-  (match get "session" with
-   | Some _ -> tls_fail (-1)
+  (match eff.e_session_der with
+   | Some _ -> tls_fail (-1) (* session resumption unsupported *)
    | None -> ());
-  (match (get "cert_file", get "key_file") with
-   | Some _, Some _ -> tls_fail (-1)
-   | None, None -> ()
-   | _ -> tls_fail (-22));
-  let str_of k =
-    match get k with
+  let version_const = function
     | None -> None
-    | Some v when v.jk = 4 || v.jk = 5 -> Some v.js
-    | Some _ -> tls_fail (-22)
+    | Some v ->
+        (match Shaped_profile.version_const v with
+         | Some c -> Some c
+         | None -> tls_fail (-22))
   in
-  let str_list k =
-    match get k with
+  let min_v = version_const eff.e_min_version in
+  let max_v = version_const eff.e_max_version in
+  (match (min_v, max_v) with
+   | Some a, Some b when a > b -> tls_fail (-22)
+   | _ -> ());
+  (match max_v with Some v when v < 0x0304 -> tls_fail (-1) | _ -> ());
+  if Shaped_profile.validate_alpn_wire eff.e_alpn <> 0 then
+    tls_fail (-22);
+  let colon_names = function
     | None -> None
-    | Some v when v.jk = 6 ->
-        Some
-          (List.map
-             (fun e ->
-               if e.jk = 4 || e.jk = 5 then e.js else tls_fail (-22))
-             !(v.ja))
-    | Some v when v.jk = 4 || v.jk = 5 ->
-        Some
-          (String.split_on_char ':' v.js
-           |> List.filter (fun x -> x <> ""))
-    | Some _ -> tls_fail (-22)
+    | Some s ->
+        (match Shaped_profile.split_colon_list s with
+         | [] -> tls_fail (-22) (* empty list: OpenSSL setter rejects *)
+         | names -> Some names)
   in
-  let preset =
-    match str_of "preset" with None -> "default" | Some p -> p
-  in
-  if not (List.mem preset [ "chrome"; "firefox"; "safari"; "go"; "default" ])
-  then tls_fail (-22);
-  let alpn =
-    match str_list "alpn" with
-    | Some l -> l
-    | None ->
-        if preset = "default" then [] else [ "h2"; "http/1.1" ]
-  in
-  List.iter
-    (fun a ->
-      if a = "" || String.length a > 255 then tls_fail (-22))
-    alpn;
   let suite_of_name = function
     | "TLS_AES_128_GCM_SHA256" -> Some 0x1301
     | "TLS_AES_256_GCM_SHA384" -> Some 0x1302
-    | "TLS_CHACHA20_POLY1305_SHA256" -> None
+    | "TLS_CHACHA20_POLY1305_SHA256" -> None (* not implemented: dropped *)
     | _ -> tls_fail (-22)
   in
   let suites =
-    match str_list "ciphersuites" with
+    match colon_names eff.e_ciphersuites with
     | None -> tls_default_suites
     | Some names ->
         let mapped = List.filter_map suite_of_name names in
         if mapped = [] then tls_fail (-1) else mapped
   in
-  (match str_list "ciphers" with
-   | Some (_ :: _) -> () (* TLS1.2 ciphers advertised by preset only *)
-   | _ -> ());
+  (* TLS<=1.2 ciphers cannot be advertised by the TLS1.3-only client;
+     names are not validated (documented JA3 difference). *)
+  ignore (colon_names eff.e_ciphers);
   let group_of_name = function
     | "x25519" | "X25519" -> 0x001d
     | "secp256r1" | "P-256" | "prime256v1" -> 0x0017
@@ -9422,14 +9397,14 @@ let tls_shaped_cfg host profile : tls_client_cfg =
     | "x448" | "X448" -> 0x001e
     | "ffdhe2048" -> 0x0100
     | "ffdhe3072" -> 0x0101
+    | "ffdhe4096" -> 0x0102
+    | "ffdhe6144" -> 0x0103
+    | "ffdhe8192" -> 0x0104
     | _ -> tls_fail (-22)
   in
   let groups =
-    match str_list "groups" with
-    | None ->
-        if preset = "chrome" then [ 0x001d; 0x0017; 0x0018 ]
-        else if preset = "firefox" then [ 0x001d; 0x0017; 0x0018; 0x0019 ]
-        else tls_default_groups
+    match colon_names eff.e_groups with
+    | None -> tls_default_groups
     | Some names -> List.map group_of_name names
   in
   let sigalg_of_name = function
@@ -9439,74 +9414,59 @@ let tls_shaped_cfg host profile : tls_client_cfg =
     | "rsa_pss_rsae_sha256" -> 0x0804
     | "rsa_pss_rsae_sha384" -> 0x0805
     | "rsa_pss_rsae_sha512" -> 0x0806
+    | "ed25519" -> 0x0807
+    | "ed448" -> 0x0808
+    | "rsa_pss_pss_sha256" -> 0x0809
+    | "rsa_pss_pss_sha384" -> 0x080a
+    | "rsa_pss_pss_sha512" -> 0x080b
     | "rsa_pkcs1_sha256" -> 0x0401
     | "rsa_pkcs1_sha384" -> 0x0501
     | "rsa_pkcs1_sha512" -> 0x0601
-    | "ed25519" -> 0x0807
+    | "ecdsa_sha1" -> 0x0203
+    | "rsa_pkcs1_sha1" -> 0x0201
     | _ -> tls_fail (-22)
   in
   let sigalgs =
-    match str_list "sigalgs" with
+    match colon_names eff.e_sigalgs with
     | None -> tls_default_sigalgs
     | Some names -> List.map sigalg_of_name names
   in
-  let version_of k =
-    match get k with
-    | None -> None
-    | Some v when v.jk = 2 -> Some (Int64.to_int v.ji)
-    | Some v when v.jk = 4 || v.jk = 5 ->
-        (match v.js with
-         | "TLS1.2" | "tls1.2" | "1.2" -> Some 2
-         | "TLS1.3" | "tls1.3" | "1.3" -> Some 3
-         | _ -> tls_fail (-22))
-    | Some _ -> tls_fail (-22)
+  let insecure = eff.e_insecure_skip_verify in
+  let anchors_of_pem pem =
+    List.filter_map tls_parse_cert (tls_pem_certs pem)
   in
-  (match version_of "max_version" with
-   | Some v when v < 3 -> tls_fail (-1)
-   | _ -> ());
-  (match version_of "min_version" with
-   | Some v when v > 3 -> tls_fail (-22)
-   | _ -> ());
-  let insecure =
-    match get "insecure_skip_verify" with
-    | None -> false
-    | Some v when v.jk = 1 -> v.jb
-    | Some _ -> tls_fail (-22)
+  let ca_anchors =
+    match (eff.e_ca_file, eff.e_ca_pem) with
+    | Some path, None ->
+        (match tls_read_file path with
+         | None -> tls_fail (-5)
+         | Some pem ->
+             (match anchors_of_pem pem with
+              | [] -> tls_fail (-5) (* readable but no certificate *)
+              | anchors -> anchors))
+    | None, Some pem ->
+        (match anchors_of_pem pem with
+         | [] -> tls_fail (-22) (* no usable certificate *)
+         | anchors -> anchors)
+    | _ ->
+        tls_load_system_anchors ()
+        @ List.concat_map
+            (fun path ->
+              match tls_read_file path with
+              | None -> tls_fail (-5)
+              | Some pem -> anchors_of_pem pem)
+            !tls_global_ca_files
   in
-  let ca_file = str_of "ca_file" in
-  let ca_pem = str_of "ca_pem" in
-  if ca_file <> None && ca_pem <> None then tls_fail (-22);
-  let anchors =
-    if insecure then []
-    else
-      match (ca_file, ca_pem) with
-      | Some path, None ->
-          (match tls_read_file path with
-           | None -> tls_fail (-5)
-           | Some pem ->
-               List.filter_map tls_parse_cert (tls_pem_certs pem))
-      | None, Some pem ->
-          List.filter_map tls_parse_cert (tls_pem_certs pem)
-      | _ ->
-          tls_load_system_anchors ()
-          @ List.concat_map
-              (fun path ->
-                match tls_read_file path with
-                | None -> tls_fail (-5)
-                | Some pem ->
-                    List.filter_map tls_parse_cert (tls_pem_certs pem))
-              !tls_global_ca_files
-  in
-  let sni = match str_of "sni" with Some n -> n | None -> host in
+  let sni = match eff.e_sni with Some n -> n | None -> host in
   let verify_host =
-    match str_of "verify_host" with Some n -> n | None -> sni
+    match eff.e_verify_host with Some n -> n | None -> sni
   in
   { tcc_server_name = sni;
     tcc_verify_host = verify_host;
-    tcc_anchors = anchors;
+    tcc_anchors = (if insecure then [] else ca_anchors);
     tcc_insecure = insecure;
     tcc_verify_ss = false;
-    tcc_alpn = alpn;
+    tcc_alpn = eff.e_alpn;
     tcc_suites = suites;
     tcc_sigalgs = sigalgs;
     tcc_groups = groups }
@@ -14046,7 +14006,8 @@ and call_builtin it name args =
            let host_len = Int64.to_int (to_int64 (need (host_idx + 1))) in
            let profile_len = Int64.to_int (to_int64 (need 4)) in
            if to_int64 (need host_idx) = 0L || host_len <= 0
-              || to_int64 (need 3) = 0L || profile_len < 0
+              || profile_len < 0
+              || (to_int64 (need 3) = 0L && profile_len > 0)
            then VInt (-22L)
            else begin
              let host = bytes_of_ptr it (need host_idx) host_len in

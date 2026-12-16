@@ -14200,6 +14200,117 @@ let test_keyring () =
       0 ""
   end
 
+let test_shaped_profile () =
+  let module SP = Shaped_profile in
+  let eff_of doc =
+    match SP.resolve doc with SP.Resolved e -> Some e | SP.Failed _ -> None
+  in
+  let chrome = eff_of "{\"preset\":\"chrome\"}" in
+  let go = eff_of "{\"preset\":\"go\"}" in
+  let vectors =
+    [ SP.check "" = 0;
+      SP.check "{}" = 0;
+      SP.check "  " = -22;
+      SP.check "{" = -22;
+      SP.check "[]" = -22;
+      SP.check "{\"nope\":1}" = -22;
+      SP.check "{\"preset\":1}" = -22;
+      SP.check "{\"preset\":\"Chrome\"}" = -22;
+      SP.check "{\"alpn\":\"h2\"}" = -22;
+      SP.check "{\"ciphersuites\":[]}" = -22;
+      SP.check "{\"grease\":true}" = -1;
+      SP.check "{\"grease\":true,\"preset\":\"nope\"}" = -1;
+      SP.check "{\"grease\":null}" = -22;
+      SP.check "{\"preset\":null}" = 0;
+      SP.check "{\"min_version\":\"TLS1.3\"}" = -22;
+      SP.check "{\"min_version\":\"1.2\",\"max_version\":\"1.3\"}" = 0;
+      SP.check "{\"ca_file\":\"a\",\"ca_pem\":\"b\"}" = -22;
+      SP.check "{\"sni\":\"\"}" = -22;
+      SP.check "{\"verify_host\":\"\"}" = -22;
+      SP.check "{\"cert_file\":\"a\"}" = -22;
+      SP.check "{\"cert_file\":\"a\",\"key_file\":\"b\"}" = 0;
+      SP.check "{\"session\":\"!!!\"}" = -22;
+      SP.check "{\"session\":\"\"}" = -22;
+      SP.check "{\"session\":\"aGVsbG8=\"}" = 0;
+      SP.check "{\"insecure_skip_verify\":true}" = 0;
+      SP.validate_alpn_wire [ "h2"; "http/1.1" ] = 0;
+      SP.validate_alpn_wire [ "" ] = -22;
+      SP.validate_alpn_wire [ String.make 256 'a' ] = -22;
+      (match chrome with
+       | Some e ->
+           e.e_alpn = [ "h2"; "http/1.1" ]
+           && e.e_ciphersuites = Some SP.tls13_suites
+           && e.e_groups = Some "X25519:P-256:P-384"
+           && e.e_sigalgs = Some SP.browser_sigalgs
+       | None -> false);
+      (match go with Some e -> e.e_alpn = [] | None -> false);
+      (match eff_of "{\"preset\":\"chrome\",\"alpn\":[]}" with
+       | Some e -> e.e_alpn = []
+       | None -> false) ]
+  in
+  check "shaped profile descriptor vectors"
+    (List.for_all (fun b -> b) vectors);
+  (* pre-dial rejection through the extern surface: validation must
+     fire before any dial to 127.0.0.1:1 *)
+  let prof_src doc want =
+    let esc =
+      String.concat ""
+        (List.map
+           (fun c ->
+             if c = '"' then "\\\"" else if c = '\\' then "\\\\"
+             else String.make 1 c)
+           (List.init (String.length doc) (String.get doc)))
+    in
+    prog
+      (Printf.sprintf
+         "@const HOST = utf8:\"127.0.0.1\"\n\
+          @const PROF = utf8:\"%s\"\n\
+          @extern sa_std_tls_shaped_connect(&h: ptr, hl: u64, port: u32, \
+          &p: ptr, pl: u64, &out: ptr) -> i32\n\
+          @main() -> i32:\n\
+          L_E:\n\
+          \    slot = stack_alloc 8\n\
+          \    store slot+0, 77 as i64\n\
+          \    r = call @sa_std_tls_shaped_connect(&HOST, 9, 1, &PROF, %d, \
+          &slot)\n\
+          \    v = load slot+0 as i64\n\
+          \    ok = eq r, %d\n\
+          \    ok2 = eq v, 0\n\
+          \    both = and ok, ok2\n\
+          \    !r\n\
+          \    !v\n\
+          \    !ok\n\
+          \    !ok2\n\
+          \    !slot\n\
+          \    br both -> L_Y, L_N\n\
+          L_Y:\n\
+          \    !both\n\
+          \    call @sa_print_bytes(&OK_MSG, 3)\n\
+          \    return 0\n\
+          L_N:\n\
+          \    !both\n\
+          \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+          \    return 1\n"
+         esc (String.length doc) want)
+  in
+  List.iter
+    (fun (name, doc, want) ->
+      expect_run name (prof_src doc want) 0 "ok\n")
+    [ ("shaped connect unknown key pre-dial", "{\"nope\":1}", -22);
+      ("shaped connect grease pre-dial", "{\"grease\":true}", -1);
+      ("shaped connect bad session pre-dial",
+       "{\"session\":\"!!!not-base64!!!\"}", -22);
+      ("shaped connect whitespace profile", " ", -22);
+      ("shaped connect cert pair unsupported",
+       "{\"cert_file\":\"a\",\"key_file\":\"b\"}", -1);
+      ("shaped connect valid session unsupported",
+       "{\"session\":\"aGVsbG8=\"}", -1);
+      ("shaped connect max_version 1.2 unsupported",
+       "{\"max_version\":\"1.2\"}", -1);
+      ("shaped connect ca_pem garbage", "{\"ca_pem\":\"junk\"}", -22);
+      ("shaped connect alpn string rejected", "{\"alpn\":\"h2\"}", -22) ]
+
+
 let test_tree_sitter () =
   let dir =
     let b = Filename.temp_file "tsfake" "" in
@@ -14935,6 +15046,7 @@ L_N:
   end
 
 let () =
+  test_shaped_profile ();
   test_tree_sitter ();
   test_keyring ();
   test_ssh_core ();

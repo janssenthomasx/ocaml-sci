@@ -121,3 +121,16 @@ verify_host/cert_file+key_file（同有同无）/insecure_skip_verify
 UNSUPPORTED；扩展集/序为实现方自有（sci 为 OpenSSL 的），故
 JA3/JA4 必须以捕获字节为准。状态码: 0 ok、-1 unsupported、
 -5 io、-12 no memory、-22 invalid、-100 tls verify、9 truncated。
+
+## H1 合入 (descriptor 解析/校验层)
+
+lib/shaped_profile.ml/.mli 已合入, interp tls_shaped_cfg 改走
+Shaped_profile.resolve + Effective 映射: 未知键/类型不符/未知
+preset/版本串/双 CA/空 sni/半 cert/坏 session 拨号前 -22,
+grease -1, cert 对与合法 session 诚实 -1, max_version<1.3 -1,
+min>max -22, ca_pem 无证书 -22, ca_file 无证书/缺失 -5,
+ALPN wire 总长校验, profile null+len0 = default, 纯空白 -22。
+preset 展开逐字对 sci (chrome/firefox/safari/go, go 无 ALPN)。
+已知 JA3 差异: CHACHA20 与 TLS<=1.2 ciphers 不广告,
+key_share 仅 x25519 (groups 缺 x25519 时 hello 追加),
+IP SNI 不发。ASM shaped 仍 probe, 待 shaped client 真实现。
