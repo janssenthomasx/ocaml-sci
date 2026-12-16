@@ -10672,6 +10672,31 @@ let test_mysql () =
        (try expect_run ("mysql interp " ^ mode) src 0 "ok\n"
         with e ->
           report ("mysql interp " ^ mode) false (Printexc.to_string e));
+       (try
+          let m = Compile.load_source ~filename:"<mysql-asm-test>" src in
+          ignore (Compile.verify m);
+          let spath = Filename.concat dir "my.s" in
+          let opath = Filename.concat dir "my.o" in
+          let bpath = Filename.concat dir "my.bin" in
+          let oc = open_out spath in
+          output_string oc (Emit_asm.emit_asm m);
+          close_out oc;
+          let build =
+            Sys.command (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+          in
+          if build <> 0 then report ("mysql asm " ^ mode) false "as/ld failed"
+          else begin
+            let ic = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+            let buf = Buffer.create 64 in
+            (try while true do Buffer.add_channel buf ic 128 done
+             with End_of_file -> ());
+            let status = Unix.close_process_in ic in
+            let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+            report ("mysql asm " ^ mode)
+              (code = 0 && Buffer.contents buf = "ok\n")
+              (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+          end
+        with e -> report ("mysql asm " ^ mode) false (Printexc.to_string e));
        (try Unix.kill pid Sys.sigkill with _ -> ());
        (try ignore (Unix.waitpid [] pid) with _ -> ());
        (try close_in ic with _ -> ()))
