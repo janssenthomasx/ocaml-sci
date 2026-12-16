@@ -320,6 +320,48 @@ type pg_stmt = {
   pg_stmt_binds : string option array;
 }
 
+
+exception My_proto
+exception My_server
+exception My_unsupported
+
+type my_conn = {
+  mutable my_fd : Unix.file_descr;
+  mutable my_dead : bool;
+  mutable my_seq : int;
+  mutable my_version : string;
+  mutable my_conn_id : int;
+  mutable my_status : int;
+  mutable my_errno : int;
+  mutable my_sqlstate : string;
+  mutable my_errmsg : string;
+}
+
+type my_bind =
+  | My_bind_null
+  | My_bind_i64 of int64
+  | My_bind_u64 of int64
+  | My_bind_f64 of float
+  | My_bind_bytes of string
+
+type my_stmt = {
+  my_stmt_conn : int;
+  my_stmt_id : int;
+  my_stmt_binds : my_bind array;
+}
+
+type my_result = {
+  mutable my_res_conn : int;
+  mutable my_res_cols : (string * int * int) list;
+  mutable my_res_rows : string option list list;
+  mutable my_res_cursor : int;
+  mutable my_res_has_set : bool;
+  mutable my_res_affected : int64;
+  mutable my_res_insert : int64;
+  mutable my_res_warnings : int;
+  mutable my_res_status : int;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -333,6 +375,9 @@ type interp = {
   tls_cfgs : (int, tls_cfg) Hashtbl.t;
   pg_conns : (int, pg_conn) Hashtbl.t;
   pg_stmts : (int, pg_stmt) Hashtbl.t;
+  my_conns : (int, my_conn) Hashtbl.t;
+  my_stmts : (int, my_stmt) Hashtbl.t;
+  my_results : (int, my_result) Hashtbl.t;
   probe_buffers : (int, string * string) Hashtbl.t;
   regexes : (int, rx_prog) Hashtbl.t;
   regex_matches : (int, rx_match_data) Hashtbl.t;
@@ -440,6 +485,9 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       tls_cfgs = Hashtbl.create 8;
       pg_conns = Hashtbl.create 4;
       pg_stmts = Hashtbl.create 4;
+      my_conns = Hashtbl.create 4;
+      my_stmts = Hashtbl.create 4;
+      my_results = Hashtbl.create 4;
       probe_buffers = Hashtbl.create 8;
       regexes = Hashtbl.create 8;
       regex_matches = Hashtbl.create 8;
@@ -11269,6 +11317,477 @@ and call_builtin it name args =
     | Some v when v <> "" -> fmt_new it v
     | _ -> fmt_new it default
   in
+  (* ---- MySQL/MariaDB client (wire protocol v10) ---- *)
+  let my_slice ptrv lenv =
+    let len = Int64.to_int (to_int64 lenv) in
+    if len < 0 || (len > 0 && to_int64 ptrv = 0L) then None
+    else Some (bytes_of_ptr it ptrv len)
+  in
+  let my_conn_of idx =
+    Hashtbl.find_opt it.my_conns (Int64.to_int (to_int64 (need idx)))
+  in
+  let my_stmt_of idx =
+    Hashtbl.find_opt it.my_stmts (Int64.to_int (to_int64 (need idx)))
+  in
+  let my_result_of idx =
+    Hashtbl.find_opt it.my_results (Int64.to_int (to_int64 (need idx)))
+  in
+  let my_out_str text ptrv lenv =
+    if to_int64 ptrv = 0L || to_int64 lenv = 0L then VInt (-22L)
+    else begin
+      mem_store it ptrv Ptr (intern_text it text);
+      mem_store it lenv U64 (VInt (Int64.of_int (String.length text)));
+      VInt 0L
+    end
+  in
+  let my_read_exact fd n =
+    let b = Bytes.create n in
+    let rec loop off =
+      if off < n then begin
+        let r = Unix.read fd b off (n - off) in
+        if r = 0 then raise End_of_file;
+        loop (off + r)
+      end
+    in
+    loop 0;
+    Bytes.to_string b
+  in
+  let my_write_all fd s =
+    let b = Bytes.of_string s in
+    let rec loop off =
+      if off < Bytes.length b then begin
+        let n = Unix.write fd b off (Bytes.length b - off) in
+        if n = 0 then raise End_of_file;
+        loop (off + n)
+      end
+    in
+    loop 0
+  in
+  let my_write_packet (c : my_conn) payload =
+    let rec go rest =
+      let chunk = min (String.length rest) 0xFFFFFF in
+      let hdr =
+        String.init 4 (fun i ->
+            match i with
+            | 0 -> Char.chr (chunk land 0xFF)
+            | 1 -> Char.chr ((chunk lsr 8) land 0xFF)
+            | 2 -> Char.chr ((chunk lsr 16) land 0xFF)
+            | _ -> Char.chr c.my_seq)
+      in
+      c.my_seq <- (c.my_seq + 1) land 0xFF;
+      my_write_all c.my_fd hdr;
+      my_write_all c.my_fd (String.sub rest 0 chunk);
+      let rest = String.sub rest chunk (String.length rest - chunk) in
+      if chunk = 0xFFFFFF then go rest
+    in
+    go payload
+  in
+  let my_read_packet (c : my_conn) =
+    let buf = Buffer.create 256 in
+    let rec go () =
+      let hdr = my_read_exact c.my_fd 4 in
+      let len =
+        Char.code hdr.[0]
+        lor (Char.code hdr.[1] lsl 8)
+        lor (Char.code hdr.[2] lsl 16)
+      in
+      if Char.code hdr.[3] <> c.my_seq then begin
+        c.my_dead <- true;
+        raise My_proto
+      end;
+      c.my_seq <- (c.my_seq + 1) land 0xFF;
+      Buffer.add_string buf (my_read_exact c.my_fd len);
+      if len = 0xFFFFFF then go ()
+    in
+    go ();
+    Buffer.contents buf
+  in
+  let my_record_error (c : my_conn) p =
+    if String.length p < 3 then begin
+      c.my_errno <- 0;
+      c.my_sqlstate <- "HY000";
+      c.my_errmsg <- ""
+    end
+    else begin
+      c.my_errno <- Char.code p.[1] lor (Char.code p.[2] lsl 8);
+      if String.length p >= 9 && p.[3] = '#' then begin
+        let st = String.sub p 4 5 in
+        let valid =
+          st <> "00000"
+          && String.for_all
+               (fun ch ->
+                  (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z'))
+               st
+        in
+        c.my_sqlstate <- (if valid then st else "HY000");
+        c.my_errmsg <- String.sub p 9 (String.length p - 9)
+      end
+      else begin
+        c.my_sqlstate <- "HY000";
+        c.my_errmsg <-
+          (if String.length p > 3 && p.[3] = '#' then ""
+           else String.sub p 3 (String.length p - 3))
+      end
+    end
+  in
+  let my_clear_error (c : my_conn) =
+    c.my_errno <- 0;
+    c.my_sqlstate <- "00000";
+    c.my_errmsg <- ""
+  in
+  let my_lenenc s pos =
+    if pos >= String.length s then raise My_proto;
+    let b = Char.code s.[pos] in
+    if b < 0xFB then (Int64.of_int b, pos + 1, false)
+    else if b = 0xFB then (0L, pos + 1, true)
+    else if b = 0xFC then begin
+      if pos + 3 > String.length s then raise My_proto;
+      ( Int64.of_int (Char.code s.[pos + 1] lor (Char.code s.[pos + 2] lsl 8)),
+        pos + 3, false )
+    end
+    else if b = 0xFD then begin
+      if pos + 4 > String.length s then raise My_proto;
+      ( Int64.of_int
+          (Char.code s.[pos + 1]
+           lor (Char.code s.[pos + 2] lsl 8)
+           lor (Char.code s.[pos + 3] lsl 16)),
+        pos + 4, false )
+    end
+    else begin
+      if pos + 9 > String.length s then raise My_proto;
+      let v = ref 0L in
+      for i = 8 downto 1 do
+        v :=
+          Int64.logor (Int64.shift_left !v 8)
+            (Int64.of_int (Char.code s.[pos + i]))
+      done;
+      (!v, pos + 9, false)
+    end
+  in
+  let my_lenenc_bytes s pos =
+    let (n, pos, is_null) = my_lenenc s pos in
+    if is_null then raise My_proto;
+    let n = Int64.to_int n in
+    if n < 0 || pos + n > String.length s then raise My_proto;
+    (String.sub s pos n, pos + n)
+  in
+  let my_put_lenenc buf v =
+    if v < 251L then Buffer.add_char buf (Char.chr (Int64.to_int v))
+    else if v < 65536L then begin
+      Buffer.add_char buf '\xFC';
+      Buffer.add_char buf (Char.chr (Int64.to_int (Int64.logand v 0xFFL)));
+      Buffer.add_char buf
+        (Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical v 8) 0xFFL)))
+    end
+    else if v < 16777216L then begin
+      Buffer.add_char buf '\xFD';
+      for i = 0 to 2 do
+        Buffer.add_char buf
+          (Char.chr
+             (Int64.to_int
+                (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xFFL)))
+      done
+    end
+    else begin
+      Buffer.add_char buf '\xFE';
+      for i = 0 to 7 do
+        Buffer.add_char buf
+          (Char.chr
+             (Int64.to_int
+                (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xFFL)))
+      done
+    end
+  in
+  let my_is_eof p = String.length p >= 1 && p.[0] = '\xFE' && String.length p < 9 in
+  let my_parse_ok p =
+    if String.length p = 0 || p.[0] <> '\000' then raise My_proto;
+    let (affected, pos, _) = my_lenenc p 1 in
+    let (insert_id, pos, _) = my_lenenc p pos in
+    let (status, warnings) =
+      if String.length p - pos >= 4 then
+        ( Char.code p.[pos] lor (Char.code p.[pos + 1] lsl 8),
+          Char.code p.[pos + 2] lor (Char.code p.[pos + 3] lsl 8) )
+      else (0, 0)
+    in
+    (affected, insert_id, status, warnings)
+  in
+  let my_parse_column p =
+    let pos = ref 0 in
+    let skip () =
+      let (_, np) = my_lenenc_bytes p !pos in
+      pos := np
+    in
+    skip (); skip (); skip (); skip ();
+    let (name, np) = my_lenenc_bytes p !pos in
+    pos := np;
+    skip ();
+    let (_, np, _) = my_lenenc p !pos in
+    pos := np;
+    if !pos + 12 > String.length p then raise My_proto;
+    let type_code = Char.code p.[!pos + 6] in
+    let flags = Char.code p.[!pos + 7] lor (Char.code p.[!pos + 8] lsl 8) in
+    (name, type_code, flags)
+  in
+  let my_decode_binary (col : string * int * int) p pos =
+    let (_, type_code, flags) = col in
+    let unsigned = flags land 0x20 <> 0 in
+    let take n =
+      if pos + n > String.length p then raise My_proto;
+      String.sub p pos n
+    in
+    let le n =
+      let s = take n in
+      let v = ref 0L in
+      for i = n - 1 downto 0 do
+        v := Int64.logor (Int64.shift_left !v 8) (Int64.of_int (Char.code s.[i]))
+      done;
+      !v
+    in
+    let sign_extend bits v =
+      let shift = 64 - bits in
+      Int64.shift_right (Int64.shift_left v shift) shift
+    in
+    let fmt_int bits =
+      let v = le (bits / 8) in
+      let v = if unsigned then v else sign_extend bits v in
+      (Int64.to_string v, pos + bits / 8)
+    in
+    let frac_trim micros =
+      if micros = 0 then ""
+      else begin
+        let s = Printf.sprintf ".%06d" micros in
+        let rec trim i = if i > 1 && s.[i - 1] = '0' then trim (i - 1) else i in
+        String.sub s 0 (trim (String.length s))
+      end
+    in
+    match type_code with
+    | 1 -> fmt_int 8
+    | 2 -> fmt_int 16
+    | 13 ->
+        let v = le 2 in
+        (Int64.to_string v, pos + 2)
+    | 3 | 9 -> fmt_int 32
+    | 8 -> fmt_int 64
+    | 4 ->
+        let v = le 4 in
+        let f = Int32.float_of_bits (Int32.of_int (Int64.to_int v)) in
+        (Printf.sprintf "%.17g" f, pos + 4)
+    | 5 ->
+        let v = le 8 in
+        (Printf.sprintf "%.17g" (Int64.float_of_bits v), pos + 8)
+    | 10 ->
+        if pos >= String.length p then raise My_proto;
+        let n = Char.code p.[pos] in
+        let b = take (1 + n) in
+        if n = 0 then ("0000-00-00", pos + 1)
+        else if n < 4 then raise My_proto
+        else
+          ( Printf.sprintf "%04d-%02d-%02d"
+              (Char.code b.[1] lor (Char.code b.[2] lsl 8))
+              (Char.code b.[3]) (Char.code b.[4]),
+            pos + 1 + n )
+    | 12 | 7 ->
+        if pos >= String.length p then raise My_proto;
+        let n = Char.code p.[pos] in
+        let b = take (1 + n) in
+        if n = 0 then ("0000-00-00 00:00:00", pos + 1)
+        else if n < 4 then raise My_proto
+        else begin
+          let year = Char.code b.[1] lor (Char.code b.[2] lsl 8) in
+          if n < 7 then
+            ( Printf.sprintf "%04d-%02d-%02d 00:00:00" year (Char.code b.[3])
+                (Char.code b.[4]),
+              pos + 1 + n )
+          else begin
+            let micros =
+              if n >= 11 then
+                Char.code b.[8]
+                lor (Char.code b.[9] lsl 8)
+                lor (Char.code b.[10] lsl 16)
+                lor (Char.code b.[11] lsl 24)
+              else 0
+            in
+            ( Printf.sprintf "%04d-%02d-%02d %02d:%02d:%02d%s" year
+                (Char.code b.[3]) (Char.code b.[4]) (Char.code b.[5])
+                (Char.code b.[6]) (Char.code b.[7]) (frac_trim micros),
+              pos + 1 + n )
+          end
+        end
+    | 11 ->
+        if pos >= String.length p then raise My_proto;
+        let n = Char.code p.[pos] in
+        let b = take (1 + n) in
+        if n = 0 then ("00:00:00", pos + 1)
+        else if n < 8 then raise My_proto
+        else begin
+          let days =
+            Char.code b.[2]
+            lor (Char.code b.[3] lsl 8)
+            lor (Char.code b.[4] lsl 16)
+            lor (Char.code b.[5] lsl 24)
+          in
+          let hours = days * 24 + Char.code b.[6] in
+          let micros =
+            if n >= 12 then
+              Char.code b.[9]
+              lor (Char.code b.[10] lsl 8)
+              lor (Char.code b.[11] lsl 16)
+              lor (Char.code b.[12] lsl 24)
+            else 0
+          in
+          ( Printf.sprintf "%s%d:%02d:%02d%s"
+              (if b.[1] <> '\000' then "-" else "")
+              hours (Char.code b.[7]) (Char.code b.[8]) (frac_trim micros),
+            pos + 1 + n )
+        end
+    | _ -> my_lenenc_bytes p pos
+  in
+  let my_read_result (c : my_conn) first binary_rows =
+    if String.length first = 0 then raise My_proto;
+    if first.[0] = '\xFF' then begin
+      my_record_error c first;
+      raise My_server
+    end;
+    let r =
+      { my_res_conn = 0; my_res_cols = []; my_res_rows = [];
+        my_res_cursor = 0; my_res_has_set = false; my_res_affected = 0L;
+        my_res_insert = 0L; my_res_warnings = 0; my_res_status = 0 }
+    in
+    if first.[0] = '\000' then begin
+      let (affected, insert_id, status, warnings) = my_parse_ok first in
+      r.my_res_affected <- affected;
+      r.my_res_insert <- insert_id;
+      r.my_res_status <- status;
+      r.my_res_warnings <- warnings;
+      c.my_status <- status;
+      r
+    end
+    else if first.[0] = '\xFB' then begin
+      c.my_dead <- true;
+      raise My_unsupported
+    end
+    else begin
+      let (col_count, _, is_null) = my_lenenc first 0 in
+      if is_null then raise My_proto;
+      let col_count = Int64.to_int col_count in
+      if col_count < 0 || col_count > 4096 then raise My_proto;
+      r.my_res_has_set <- true;
+      let cols = ref [] in
+      for _ = 1 to col_count do
+        let pkt = my_read_packet c in
+        if String.length pkt > 0 && pkt.[0] = '\xFF' then begin
+          my_record_error c pkt;
+          raise My_server
+        end;
+        cols := my_parse_column pkt :: !cols
+      done;
+      r.my_res_cols <- List.rev !cols;
+      let pkt = my_read_packet c in
+      if String.length pkt > 0 && pkt.[0] = '\xFF' then begin
+        my_record_error c pkt;
+        raise My_server
+      end;
+      if not (my_is_eof pkt) then raise My_proto;
+      let rows = ref [] in
+      let rec loop () =
+        let pkt = my_read_packet c in
+        if String.length pkt = 0 then raise My_proto;
+        if pkt.[0] = '\xFF' then begin
+          my_record_error c pkt;
+          raise My_server
+        end;
+        if my_is_eof pkt then begin
+          if String.length pkt >= 5 then begin
+            r.my_res_warnings <-
+              Char.code pkt.[1] lor (Char.code pkt.[2] lsl 8);
+            r.my_res_status <-
+              Char.code pkt.[3] lor (Char.code pkt.[4] lsl 8);
+            c.my_status <- r.my_res_status
+          end
+        end
+        else begin
+          let row =
+            if binary_rows then begin
+              if pkt.[0] <> '\000' then raise My_proto;
+              let bitmap_len = (col_count + 7 + 2) / 8 in
+              if String.length pkt < 1 + bitmap_len then raise My_proto;
+              let pos = ref (1 + bitmap_len) in
+              List.mapi
+                (fun i col ->
+                   let bitpos = i + 2 in
+                   let is_null =
+                     (Char.code pkt.[1 + bitpos / 8] lsr (bitpos mod 8))
+                     land 1 = 1
+                   in
+                   if is_null then None
+                   else begin
+                     let (v, np) = my_decode_binary col pkt !pos in
+                     pos := np;
+                     Some v
+                   end)
+                r.my_res_cols
+            end
+            else begin
+              let pos = ref 0 in
+              List.init col_count (fun _ ->
+                  let (n, np, is_null) = my_lenenc pkt !pos in
+                  pos := np;
+                  if is_null then None
+                  else begin
+                    let n = Int64.to_int n in
+                    if n < 0 || !pos + n > String.length pkt then
+                      raise My_proto;
+                    let v = String.sub pkt !pos n in
+                    pos := !pos + n;
+                    Some v
+                  end)
+            end
+          in
+          rows := row :: !rows;
+          loop ()
+        end
+      in
+      loop ();
+      r.my_res_rows <- List.rev !rows;
+      r
+    end
+  in
+  let my_run_command (c : my_conn) conn_handle payload binary_rows =
+    my_clear_error c;
+    c.my_seq <- 0;
+    my_write_packet c payload;
+    let first = my_read_packet c in
+    let r = my_read_result c first binary_rows in
+    r.my_res_conn <- conn_handle;
+    let rec drain_more () =
+      if r.my_res_status land 0x0008 <> 0 then begin
+        let first = my_read_packet c in
+        let extra = my_read_result c first binary_rows in
+        r.my_res_status <- extra.my_res_status;
+        drain_more ()
+      end
+    in
+    drain_more ();
+    let h = !(it.next_handle) in
+    incr it.next_handle;
+    Hashtbl.replace it.my_results h r;
+    h
+  in
+  let my_auth_token plugin password salt =
+    if password = "" then ""
+    else if plugin = "mysql_native_password" then begin
+      let stage1 = sha1_digest password in
+      let stage2 = sha1_digest stage1 in
+      let mask = sha1_digest (salt ^ stage2) in
+      String.init (String.length stage1) (fun i -> Char.chr (Char.code stage1.[i] lxor Char.code mask.[i]))
+    end
+    else begin
+      let stage1 = sha256_digest password in
+      let stage2 = sha256_digest stage1 in
+      let mask = sha256_digest (stage2 ^ salt) in
+      String.init (String.length stage1) (fun i -> Char.chr (Char.code stage1.[i] lxor Char.code mask.[i]))
+    end
+  in
   (* ---- sa_pg: PostgreSQL wire v3 client (interp) ---- *)
   let pg_u16 s i = (Char.code s.[i] lsl 8) lor Char.code s.[i + 1] in
   let pg_u32 s i =
@@ -12176,6 +12695,616 @@ and call_builtin it name args =
       end
   | "sa_ts_parser_free" | "sa_ts_tree_free" | "sa_ts_tree_root" | "sa_ts_tree_sexp" | "sa_ts_node_free" | "sa_ts_node_type" | "sa_ts_node_text" | "sa_ts_node_byte_range" | "sa_ts_node_child_count" | "sa_ts_node_named_child_count" | "sa_ts_node_child" | "sa_ts_node_child_by_field" | "sa_ts_node_parent" | "sa_ts_node_is_named" | "sa_ts_node_is_missing" | "sa_ts_node_has_error" | "sa_ts_node_start_point" | "sa_ts_node_end_point" | "sa_ts_query_free" | "sa_ts_query_pattern_count" | "sa_ts_query_capture_count" | "sa_ts_query_capture_name" | "sa_ts_query_cursor_free" | "sa_ts_query_exec" | "sa_ts_query_next_match" | "sa_ts_query_match_capture" | "sa_ts_tree_edit" ->
       VInt 2L
+  | "sa_mysql_supported" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 0) U32 (VInt 1L);
+        VInt 0L
+      end
+  | "sa_mysql_connect" ->
+      if to_int64 (need 9) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 9) U64 (VInt 0L);
+        let port = Int64.to_int (to_int64 (need 2)) in
+        match
+          ( my_slice (need 0) (need 1), my_slice (need 3) (need 4),
+            my_slice (need 5) (need 6), my_slice (need 7) (need 8) )
+        with
+        | Some host, Some user, Some password, Some database ->
+            if host = "" || user = "" || String.contains host '\000'
+               || String.contains user '\000'
+               || String.contains database '\000'
+               || port <= 0 || port > 65535
+            then VInt (-22L)
+            else begin
+              let c =
+                { my_fd = Unix.stdin; my_dead = true; my_seq = 0;
+                  my_version = ""; my_conn_id = 0; my_status = 0;
+                  my_errno = 0; my_sqlstate = "00000"; my_errmsg = "" }
+              in
+              let h = !(it.next_handle) in
+              incr it.next_handle;
+              Hashtbl.replace it.my_conns h c;
+              mem_store it (need 9) U64 (VInt (Int64.of_int h));
+              try
+                let addr =
+                  try Unix.inet_addr_of_string host
+                  with _ -> (Unix.gethostbyname host).Unix.h_addr_list.(0)
+                in
+                let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+                c.my_fd <- fd;
+                Unix.connect fd (Unix.ADDR_INET (addr, port));
+                Unix.setsockopt_float fd Unix.SO_RCVTIMEO 10.0;
+                Unix.setsockopt_float fd Unix.SO_SNDTIMEO 10.0;
+                c.my_dead <- false;
+                c.my_seq <- 0;
+                let hs_pkt = my_read_packet c in
+                if String.length hs_pkt > 0 && hs_pkt.[0] = '\xFF' then begin
+                  my_record_error c hs_pkt;
+                  c.my_dead <- true;
+                  VInt (-101L)
+                end
+                else begin
+                  (* parse HandshakeV10 *)
+                  let pos = ref 1 in
+                  let ver_end =
+                    match String.index_from_opt hs_pkt !pos '\000' with
+                    | Some i -> i
+                    | None -> raise My_proto
+                  in
+                  c.my_version <- String.sub hs_pkt !pos (ver_end - !pos);
+                  pos := ver_end + 1;
+                  if !pos + 31 > String.length hs_pkt then raise My_proto;
+                  c.my_conn_id <-
+                    Char.code hs_pkt.[!pos]
+                    lor (Char.code hs_pkt.[!pos + 1] lsl 8)
+                    lor (Char.code hs_pkt.[!pos + 2] lsl 16)
+                    lor (Char.code hs_pkt.[!pos + 3] lsl 24);
+                  pos := !pos + 4;
+                  let salt1 = String.sub hs_pkt !pos 8 in
+                  pos := !pos + 9;
+                  let cap_lo =
+                    Char.code hs_pkt.[!pos]
+                    lor (Char.code hs_pkt.[!pos + 1] lsl 8)
+                  in
+                  pos := !pos + 2 + 1 + 2;
+                  let cap_hi =
+                    Char.code hs_pkt.[!pos]
+                    lor (Char.code hs_pkt.[!pos + 1] lsl 8)
+                  in
+                  pos := !pos + 2;
+                  let caps = cap_lo lor (cap_hi lsl 16) in
+                  let auth_data_len = Char.code hs_pkt.[!pos] in
+                  pos := !pos + 1 + 10;
+                  let part2_len =
+                    if caps land 0x8000 <> 0 then
+                      max 13 (if auth_data_len > 8 then auth_data_len - 8 else 0)
+                    else 0
+                  in
+                  if !pos + part2_len > String.length hs_pkt then
+                    raise My_proto;
+                  let copy2 = min part2_len 12 in
+                  let eff2 =
+                    if copy2 > 0 && hs_pkt.[!pos + copy2 - 1] = '\000'
+                    then copy2 - 1
+                    else copy2
+                  in
+                  let salt = salt1 ^ String.sub hs_pkt !pos eff2 in
+                  pos := !pos + part2_len;
+                  let plugin0 =
+                    if caps land 0x80000 <> 0 && !pos < String.length hs_pkt
+                    then begin
+                      let e =
+                        match String.index_from_opt hs_pkt !pos '\000' with
+                        | Some i -> i
+                        | None -> String.length hs_pkt
+                      in
+                      String.sub hs_pkt !pos (e - !pos)
+                    end
+                    else "mysql_native_password"
+                  in
+                  if plugin0 <> "mysql_native_password"
+                     && plugin0 <> "caching_sha2_password"
+                  then begin
+                    c.my_dead <- true;
+                    VInt (-104L)
+                  end
+                  else begin
+                    let plugin = ref plugin0 in
+                    let salt = ref salt in
+                    let base_caps =
+                      (0x1 lor 0x4 lor 0x200 lor 0x2000 lor 0x8000 lor 0x80000)
+                      land caps
+                    in
+                    let out_caps =
+                      base_caps lor 0x200 lor 0x8000 lor 0x80000
+                      lor (if database <> "" then 0x8 else 0)
+                    in
+                    let token = my_auth_token !plugin password !salt in
+                    let buf = Buffer.create 128 in
+                    for i = 0 to 3 do
+                      Buffer.add_char buf
+                        (Char.chr ((out_caps lsr (8 * i)) land 0xFF))
+                    done;
+                    for _ = 1 to 4 do Buffer.add_char buf '\000' done;
+                    Buffer.add_char buf (Char.chr 45);
+                    for _ = 1 to 23 do Buffer.add_char buf '\000' done;
+                    Buffer.add_string buf user;
+                    Buffer.add_char buf '\000';
+                    Buffer.add_char buf (Char.chr (String.length token));
+                    Buffer.add_string buf token;
+                    if database <> "" then begin
+                      Buffer.add_string buf database;
+                      Buffer.add_char buf '\000'
+                    end;
+                    Buffer.add_string buf !plugin;
+                    Buffer.add_char buf '\000';
+                    my_write_packet c (Buffer.contents buf);
+                    let switched = ref false in
+                    let fast_done = ref false in
+                    let msgs = ref 0 in
+                    let rec auth_loop () =
+                      incr msgs;
+                      if !msgs > 8 then raise My_proto;
+                      let resp = my_read_packet c in
+                      if String.length resp = 0 then raise My_proto;
+                      match resp.[0] with
+                      | '\000' -> VInt 0L
+                      | '\xFF' ->
+                          my_record_error c resp;
+                          VInt (-101L)
+                      | '\xFE' ->
+                          if !switched then raise My_proto;
+                          switched := true;
+                          let name_end =
+                            match String.index_from_opt resp 1 '\000' with
+                            | Some i -> i
+                            | None -> raise My_proto
+                          in
+                          let name =
+                            String.sub resp 1 (name_end - 1)
+                          in
+                          if name <> "mysql_native_password"
+                             && name <> "caching_sha2_password"
+                          then begin
+                            c.my_dead <- true;
+                            VInt (-104L)
+                          end
+                          else begin
+                            plugin := name;
+                            let ns =
+                              String.sub resp (name_end + 1)
+                                (String.length resp - name_end - 1)
+                            in
+                            let ns =
+                              if String.length ns > 0
+                                 && ns.[String.length ns - 1] = '\000'
+                              then String.sub ns 0 (String.length ns - 1)
+                              else ns
+                            in
+                            if String.length ns > 20 then raise My_proto;
+                            salt := ns;
+                            my_write_packet c
+                              (my_auth_token !plugin password !salt);
+                            auth_loop ()
+                          end
+                      | '\x01' ->
+                          if !plugin <> "caching_sha2_password"
+                             || String.length resp < 2
+                          then raise My_proto;
+                          (match resp.[1] with
+                           | '\x03' ->
+                               if !fast_done then raise My_proto;
+                               fast_done := true;
+                               auth_loop ()
+                           | '\x04' ->
+                               c.my_dead <- true;
+                               VInt (-103L)
+                           | _ -> raise My_proto)
+                      | _ -> raise My_proto
+                    in
+                    auth_loop ()
+                  end
+                end
+              with
+              | My_proto ->
+                  c.my_dead <- true;
+                  VInt (-102L)
+              | Unix.Unix_error _ | End_of_file ->
+                  c.my_dead <- true;
+                  VInt (-5L)
+            end
+        | _ -> VInt (-22L)
+      end
+  | "sa_mysql_close" ->
+      (match my_conn_of 0 with
+       | None -> VInt (-22L)
+       | Some c ->
+           let h = Int64.to_int (to_int64 (need 0)) in
+           if not c.my_dead then begin
+             c.my_seq <- 0;
+             (try my_write_packet c "\x01" with _ -> ())
+           end;
+           (try Unix.close c.my_fd with _ -> ());
+           Hashtbl.remove it.my_conns h;
+           let dead_stmts = ref [] in
+           Hashtbl.iter
+             (fun k st -> if st.my_stmt_conn = h then dead_stmts := k :: !dead_stmts)
+             it.my_stmts;
+           List.iter (Hashtbl.remove it.my_stmts) !dead_stmts;
+           let dead_res = ref [] in
+           Hashtbl.iter
+             (fun k r -> if r.my_res_conn = h then dead_res := k :: !dead_res)
+             it.my_results;
+           List.iter (Hashtbl.remove it.my_results) !dead_res;
+           VInt 0L)
+  | "sa_mysql_ping" ->
+      (match my_conn_of 0 with
+       | None -> VInt (-22L)
+       | Some c ->
+           if c.my_dead then VInt (-102L)
+           else begin
+             my_clear_error c;
+             try
+               c.my_seq <- 0;
+               my_write_packet c "\x0E";
+               let pkt = my_read_packet c in
+               if String.length pkt > 0 && pkt.[0] = '\xFF' then begin
+                 my_record_error c pkt;
+                 VInt (-101L)
+               end
+               else if String.length pkt = 0 || pkt.[0] <> '\000' then begin
+                 c.my_dead <- true;
+                 VInt (-102L)
+               end
+               else VInt 0L
+             with
+             | My_proto -> c.my_dead <- true; VInt (-102L)
+             | Unix.Unix_error _ | End_of_file ->
+                 c.my_dead <- true; VInt (-5L)
+           end)
+  | "sa_mysql_query" ->
+      if to_int64 (need 3) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        match my_conn_of 0 with
+        | None -> VInt (-22L)
+        | Some c ->
+            if c.my_dead then VInt (-102L)
+            else
+              match my_slice (need 1) (need 2) with
+              | Some sql when sql <> "" && not (String.contains sql '\000') ->
+                  (try
+                     let h =
+                       my_run_command c
+                         (Int64.to_int (to_int64 (need 0)))
+                         ("\x03" ^ sql) false
+                     in
+                     mem_store it (need 3) U64 (VInt (Int64.of_int h));
+                     VInt 0L
+                   with
+                   | My_server -> VInt (-101L)
+                   | My_unsupported -> VInt (-1L)
+                   | My_proto -> c.my_dead <- true; VInt (-102L)
+                   | Unix.Unix_error _ | End_of_file ->
+                       c.my_dead <- true; VInt (-5L))
+              | _ -> VInt (-22L)
+      end
+  | "sa_mysql_prepare" ->
+      if to_int64 (need 3) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        match my_conn_of 0 with
+        | None -> VInt (-22L)
+        | Some c ->
+            if c.my_dead then VInt (-102L)
+            else
+              match my_slice (need 1) (need 2) with
+              | Some sql when sql <> "" ->
+                  (try
+                     my_clear_error c;
+                     c.my_seq <- 0;
+                     my_write_packet c ("\x16" ^ sql);
+                     let first = my_read_packet c in
+                     if String.length first = 0 then raise My_proto;
+                     if first.[0] = '\xFF' then begin
+                       my_record_error c first;
+                       raise My_server
+                     end;
+                     if first.[0] <> '\000' || String.length first < 12 then
+                       raise My_proto;
+                     let stmt_id =
+                       Char.code first.[1]
+                       lor (Char.code first.[2] lsl 8)
+                       lor (Char.code first.[3] lsl 16)
+                       lor (Char.code first.[4] lsl 24)
+                     in
+                     let num_columns =
+                       Char.code first.[5] lor (Char.code first.[6] lsl 8)
+                     in
+                     let num_params =
+                       Char.code first.[7] lor (Char.code first.[8] lsl 8)
+                     in
+                     for _ = 1 to num_params do
+                       let pkt = my_read_packet c in
+                       if String.length pkt > 0 && pkt.[0] = '\xFF' then begin
+                         my_record_error c pkt;
+                         raise My_server
+                       end
+                     done;
+                     if num_params > 0 then begin
+                       let pkt = my_read_packet c in
+                       if not (my_is_eof pkt) then raise My_proto
+                     end;
+                     for _ = 1 to num_columns do
+                       let pkt = my_read_packet c in
+                       if String.length pkt > 0 && pkt.[0] = '\xFF' then begin
+                         my_record_error c pkt;
+                         raise My_server
+                       end
+                     done;
+                     if num_columns > 0 then begin
+                       let pkt = my_read_packet c in
+                       if not (my_is_eof pkt) then raise My_proto
+                     end;
+                     let st =
+                       { my_stmt_conn = Int64.to_int (to_int64 (need 0));
+                         my_stmt_id = stmt_id;
+                         my_stmt_binds =
+                           Array.make num_params My_bind_null }
+                     in
+                     let h = !(it.next_handle) in
+                     incr it.next_handle;
+                     Hashtbl.replace it.my_stmts h st;
+                     mem_store it (need 3) U64 (VInt (Int64.of_int h));
+                     VInt 0L
+                   with
+                   | My_server -> VInt (-101L)
+                   | My_proto -> c.my_dead <- true; VInt (-102L)
+                   | Unix.Unix_error _ | End_of_file ->
+                       c.my_dead <- true; VInt (-5L))
+              | _ -> VInt (-22L)
+      end
+  | "sa_mysql_stmt_bind_null" | "sa_mysql_stmt_bind_i64"
+  | "sa_mysql_stmt_bind_u64" | "sa_mysql_stmt_bind_f64"
+  | "sa_mysql_stmt_bind_bytes" ->
+      (match my_stmt_of 0 with
+       | None -> VInt (-22L)
+       | Some st ->
+           let idx = Int64.to_int (to_int64 (need 1)) in
+           if idx < 0 || idx >= Array.length st.my_stmt_binds then
+             VInt (-22L)
+           else begin
+             let binding =
+               match name with
+               | "sa_mysql_stmt_bind_null" -> Some My_bind_null
+               | "sa_mysql_stmt_bind_i64" ->
+                   Some (My_bind_i64 (to_int64 (need 2)))
+               | "sa_mysql_stmt_bind_u64" ->
+                   Some (My_bind_u64 (to_int64 (need 2)))
+               | "sa_mysql_stmt_bind_f64" ->
+                   Some (My_bind_f64 (to_float (need 2)))
+               | _ ->
+                   (match my_slice (need 2) (need 3) with
+                    | Some s -> Some (My_bind_bytes s)
+                    | None -> None)
+             in
+             match binding with
+             | None -> VInt (-22L)
+             | Some b ->
+                 st.my_stmt_binds.(idx) <- b;
+                 VInt 0L
+           end)
+  | "sa_mysql_stmt_param_count" ->
+      (match my_stmt_of 0 with
+       | None -> VInt 0L
+       | Some st -> VInt (Int64.of_int (Array.length st.my_stmt_binds)))
+  | "sa_mysql_stmt_execute" ->
+      if to_int64 (need 1) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        match my_stmt_of 0 with
+        | None -> VInt (-22L)
+        | Some st ->
+            (match Hashtbl.find_opt it.my_conns st.my_stmt_conn with
+             | None -> VInt (-22L)
+             | Some c ->
+                 if c.my_dead then VInt (-102L)
+                 else begin
+                   let buf = Buffer.create 128 in
+                   Buffer.add_char buf '\x17';
+                   for i = 0 to 3 do
+                     Buffer.add_char buf
+                       (Char.chr ((st.my_stmt_id lsr (8 * i)) land 0xFF))
+                   done;
+                   Buffer.add_char buf '\000';
+                   Buffer.add_string buf "\x01\000\000\000";
+                   let n = Array.length st.my_stmt_binds in
+                   let bitmap = Bytes.make ((n + 7) / 8) '\000' in
+                   Array.iteri
+                     (fun i b ->
+                        if b = My_bind_null then
+                          Bytes.set bitmap (i / 8)
+                            (Char.chr
+                               (Char.code (Bytes.get bitmap (i / 8))
+                                lor (1 lsl (i mod 8)))))
+                     st.my_stmt_binds;
+                   Buffer.add_bytes buf bitmap;
+                   Buffer.add_char buf '\x01';
+                   Array.iter
+                     (fun b ->
+                        let (t, unsigned) =
+                          match b with
+                          | My_bind_null -> (6, 0)
+                          | My_bind_i64 _ -> (8, 0)
+                          | My_bind_u64 _ -> (8, 0x80)
+                          | My_bind_f64 _ -> (5, 0)
+                          | My_bind_bytes _ -> (253, 0)
+                        in
+                        Buffer.add_char buf (Char.chr t);
+                        Buffer.add_char buf (Char.chr unsigned))
+                     st.my_stmt_binds;
+                   Array.iter
+                     (fun b ->
+                        match b with
+                        | My_bind_null -> ()
+                        | My_bind_i64 v | My_bind_u64 v ->
+                            for i = 0 to 7 do
+                              Buffer.add_char buf
+                                (Char.chr
+                                   (Int64.to_int
+                                      (Int64.logand
+                                         (Int64.shift_right_logical v (8 * i))
+                                         0xFFL)))
+                            done
+                        | My_bind_f64 f ->
+                            let v = Int64.bits_of_float f in
+                            for i = 0 to 7 do
+                              Buffer.add_char buf
+                                (Char.chr
+                                   (Int64.to_int
+                                      (Int64.logand
+                                         (Int64.shift_right_logical v (8 * i))
+                                         0xFFL)))
+                            done
+                        | My_bind_bytes s ->
+                            my_put_lenenc buf (Int64.of_int (String.length s));
+                            Buffer.add_string buf s)
+                     st.my_stmt_binds;
+                   try
+                     let h =
+                       my_run_command c st.my_stmt_conn
+                         (Buffer.contents buf) true
+                     in
+                     mem_store it (need 1) U64 (VInt (Int64.of_int h));
+                     VInt 0L
+                   with
+                   | My_server -> VInt (-101L)
+                   | My_unsupported -> VInt (-1L)
+                   | My_proto -> c.my_dead <- true; VInt (-102L)
+                   | Unix.Unix_error _ | End_of_file ->
+                       c.my_dead <- true; VInt (-5L)
+                 end)
+      end
+  | "sa_mysql_stmt_close" ->
+      (match my_stmt_of 0 with
+       | None -> VInt (-22L)
+       | Some st ->
+           (match Hashtbl.find_opt it.my_conns st.my_stmt_conn with
+            | Some c when not c.my_dead ->
+                c.my_seq <- 0;
+                let payload =
+                  String.init 5 (fun i ->
+                      if i = 0 then '\x19'
+                      else
+                        Char.chr ((st.my_stmt_id lsr (8 * (i - 1))) land 0xFF))
+                in
+                (try my_write_packet c payload with _ -> ())
+            | _ -> ());
+           Hashtbl.remove it.my_stmts (Int64.to_int (to_int64 (need 0)));
+           VInt 0L)
+  | "sa_mysql_errno" ->
+      (match my_conn_of 0 with None -> VInt 0L | Some c -> VInt (Int64.of_int c.my_errno))
+  | "sa_mysql_sqlstate" ->
+      (match my_conn_of 0 with
+       | None -> VInt (-22L)
+       | Some c -> my_out_str c.my_sqlstate (need 1) (need 2))
+  | "sa_mysql_error_message" ->
+      (match my_conn_of 0 with
+       | None -> VInt (-22L)
+       | Some c -> my_out_str c.my_errmsg (need 1) (need 2))
+  | "sa_mysql_server_version" ->
+      (match my_conn_of 0 with
+       | None -> VInt (-22L)
+       | Some c -> my_out_str c.my_version (need 1) (need 2))
+  | "sa_mysql_connection_id" ->
+      (match my_conn_of 0 with
+       | None -> VInt 0L
+       | Some c -> VInt (Int64.of_int c.my_conn_id))
+  | "sa_mysql_result_free" ->
+      (match my_result_of 0 with
+       | None -> VInt (-22L)
+       | Some _ ->
+           Hashtbl.remove it.my_results (Int64.to_int (to_int64 (need 0)));
+           VInt 0L)
+  | "sa_mysql_result_has_result_set" ->
+      (match my_result_of 0 with
+       | None -> VInt 0L
+       | Some r -> VInt (if r.my_res_has_set then 1L else 0L))
+  | "sa_mysql_result_column_count" ->
+      (match my_result_of 0 with
+       | None -> VInt 0L
+       | Some r -> VInt (Int64.of_int (List.length r.my_res_cols)))
+  | "sa_mysql_result_column_name" ->
+      (match my_result_of 0 with
+       | None -> VInt (-22L)
+       | Some r ->
+           let idx = Int64.to_int (to_int64 (need 1)) in
+           (match List.nth_opt r.my_res_cols idx with
+            | None -> VInt (-22L)
+            | Some (name, _, _) -> my_out_str name (need 2) (need 3)))
+  | "sa_mysql_result_column_type" ->
+      (match my_result_of 0 with
+       | None -> VInt 0xFFFFFFFFL
+       | Some r ->
+           let idx = Int64.to_int (to_int64 (need 1)) in
+           (match List.nth_opt r.my_res_cols idx with
+            | None -> VInt 0xFFFFFFFFL
+            | Some (_, t, _) -> VInt (Int64.of_int t)))
+  | "sa_mysql_result_row_count" ->
+      (match my_result_of 0 with
+       | None -> VInt 0L
+       | Some r -> VInt (Int64.of_int (List.length r.my_res_rows)))
+  | "sa_mysql_result_next" ->
+      (match my_result_of 0 with
+       | None -> VInt (-22L)
+       | Some r ->
+           if to_int64 (need 1) = 0L then VInt (-22L)
+           else if r.my_res_cursor >= List.length r.my_res_rows then VInt 0L
+           else begin
+             mem_store it (need 1) U64 (VInt (Int64.of_int r.my_res_cursor));
+             r.my_res_cursor <- r.my_res_cursor + 1;
+             VInt 1L
+           end)
+  | "sa_mysql_result_value" ->
+      (match my_result_of 0 with
+       | None -> VInt (-22L)
+       | Some r ->
+           if to_int64 (need 3) = 0L || to_int64 (need 4) = 0L
+              || to_int64 (need 5) = 0L
+           then VInt (-22L)
+           else begin
+             let row = Int64.to_int (to_int64 (need 1)) in
+             let col = Int64.to_int (to_int64 (need 2)) in
+             match List.nth_opt r.my_res_rows row with
+             | None -> VInt (-22L)
+             | Some rowv ->
+                 (match List.nth_opt rowv col with
+                  | None -> VInt (-22L)
+                  | Some None ->
+                      mem_store it (need 3) Ptr (intern_text it "");
+                      mem_store it (need 4) U64 (VInt 0L);
+                      mem_store it (need 5) U32 (VInt 1L);
+                      VInt 0L
+                  | Some (Some v) ->
+                      mem_store it (need 3) Ptr (intern_text it v);
+                      mem_store it (need 4) U64
+                        (VInt (Int64.of_int (String.length v)));
+                      mem_store it (need 5) U32 (VInt 0L);
+                      VInt 0L)
+           end)
+  | "sa_mysql_affected_rows" ->
+      (match my_result_of 0 with
+       | None -> VInt 0L
+       | Some r -> VInt r.my_res_affected)
+  | "sa_mysql_last_insert_id" ->
+      (match my_result_of 0 with
+       | None -> VInt 0L
+       | Some r -> VInt r.my_res_insert)
+  | "sa_mysql_result_warnings" ->
+      (match my_result_of 0 with
+       | None -> VInt 0L
+       | Some r -> VInt (Int64.of_int r.my_res_warnings))
   | "sa_pg_connect" ->
       if to_int64 (need 11) = 0L then VInt 1L
       else begin

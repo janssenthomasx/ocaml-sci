@@ -10270,6 +10270,413 @@ let test_pg () =
        (try close_in ic with _ -> ()))
     [ "trust"; "clear"; "md5"; "scram" ]
 
+let my_mock_py = {|#!/usr/bin/env python3
+import socket, struct, sys, hashlib
+mode=sys.argv[1]  # native | caching | switch | fullauth | badplugin
+salt=b'12345678abcdefgh1234'[:20]
+caps=0x1|0x4|0x8|0x200|0x2000|0x8000|0x80000
+def pkt(seq,payload):
+    return struct.pack('<I',len(payload))[:3]+bytes([seq&0xff])+payload
+def read_pkt(c):
+    hdr=b''
+    while len(hdr)<4:
+        d=c.recv(4-len(hdr))
+        if not d: raise EOFError
+        hdr+=d
+    ln=hdr[0]|hdr[1]<<8|hdr[2]<<16; seq=hdr[3]
+    body=b''
+    while len(body)<ln:
+        d=c.recv(ln-len(body))
+        if not d: raise EOFError
+        body+=d
+    return seq,body
+def lenenc(n):
+    if n<251: return bytes([n])
+    if n<65536: return b'\xfc'+struct.pack('<H',n)
+    if n<16777216: return b'\xfd'+struct.pack('<I',n)[:3]
+    return b'\xfe'+struct.pack('<Q',n)
+def lenstr(s):
+    if isinstance(s,str): s=s.encode()
+    return lenenc(len(s))+s
+def coldef(name,typ,flags=0):
+    return lenstr('def')+lenstr('')+lenstr('')+lenstr('')+lenstr(name)+lenstr('')+b'\x0c'+struct.pack('<H',45)+struct.pack('<I',255)+bytes([typ])+struct.pack('<H',flags)+b'\x00\x00\x00'
+def ok(affected=0,insert=0,status=2,warn=0):
+    return b'\x00'+lenenc(affected)+lenenc(insert)+struct.pack('<HH',status,warn)
+def eof(status=2,warn=0):
+    return b'\xfe'+struct.pack('<HH',warn,status)
+def err(errno,state,msg):
+    return b'\xff'+struct.pack('<H',errno)+b'#'+state.encode()+msg.encode()
+srv=socket.socket(); srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+srv.bind(('127.0.0.1',0)); srv.listen(5)
+print(srv.getsockname()[1],flush=True)
+while True:
+    c,_=srv.accept()
+    try:
+        plugin={'native':'mysql_native_password','caching':'caching_sha2_password','switch':'caching_sha2_password','fullauth':'caching_sha2_password','badplugin':'sha256_password'}[mode]
+        hs=b'\x0a'+b'8.0.36-mock\x00'+struct.pack('<I',4242)+salt[:8]+b'\x00'+struct.pack('<H',caps&0xffff)+bytes([45])+struct.pack('<H',2)+struct.pack('<H',caps>>16)+bytes([21])+b'\x00'*10+salt[8:20]+b'\x00'+plugin.encode()+b'\x00'
+        c.sendall(pkt(0,hs))
+        seq,resp=read_pkt(c)
+        assert seq==1,seq
+        # parse handshake response
+        pos=32
+        end=resp.index(b'\x00',pos); user=resp[pos:end].decode(); pos=end+1
+        tlen=resp[pos]; pos+=1; token=resp[pos:pos+tlen]; pos+=tlen
+        assert user=='bear',user
+        pw=b'secret'
+        def native_token(s):
+            s1=hashlib.sha1(pw).digest(); s2=hashlib.sha1(s1).digest()
+            return bytes(a^b for a,b in zip(s1,hashlib.sha1(s+s2).digest()))
+        def caching_token(s):
+            s1=hashlib.sha256(pw).digest(); s2=hashlib.sha256(s1).digest()
+            return bytes(a^b for a,b in zip(s1,hashlib.sha256(s2+s).digest()))
+        if mode=='badplugin':
+            c.close(); continue
+        if mode=='switch':
+            assert token==caching_token(salt), 'switch first token'
+            nsalt=b'ABCDEFGHIJ1234567890'[:20]
+            c.sendall(pkt(2,b'\xfe'+b'mysql_native_password\x00'+nsalt+b'\x00'))
+            seq,token2=read_pkt(c); assert seq==3
+            assert token2==native_token(nsalt),'switch token'
+            c.sendall(pkt(4,ok()))
+            seq=5
+        elif mode=='native':
+            assert token==native_token(salt),'native token'
+            c.sendall(pkt(2,ok())); seq=3
+        elif mode in ('caching','fullauth'):
+            assert token==caching_token(salt),'caching token'
+            if mode=='fullauth':
+                c.sendall(pkt(2,b'\x01\x04')); c.close(); continue
+            c.sendall(pkt(2,b'\x01\x03')); c.sendall(pkt(3,ok())); seq=4
+        # command loop
+        while True:
+            seq0,cmd=read_pkt(c)
+            assert seq0==0,seq0
+            code=cmd[0]; s=1
+            def send(payload):
+                global s
+                c.sendall(pkt(s,payload)); s+=1
+            if code==0x01: break
+            elif code==0x0e: send(ok())
+            elif code==0x03:
+                sql=cmd[1:].decode()
+                if sql.startswith('SELECT'):
+                    send(lenenc(3))
+                    send(coldef('id',8,0x20)); send(coldef('name',253)); send(coldef('note',253))
+                    send(eof())
+                    send(lenstr('7')+lenstr('hello')+b'\xfb')
+                    send(lenstr('8')+lenstr('world')+lenstr('x'))
+                    send(eof())
+                elif sql.startswith('INSERT'):
+                    send(ok(affected=1,insert=99))
+                else:
+                    send(err(1146,'42S02',"Table 'appdb.nope' doesn't exist"))
+            elif code==0x16:
+                # prepare: stmt id 77, 1 column, 4 params
+                send(b'\x00'+struct.pack('<I',77)+struct.pack('<H',1)+struct.pack('<H',4)+b'\x00'+struct.pack('<H',0))
+                for _ in range(4): send(coldef('?',253))
+                send(eof())
+                send(coldef('v',253)); send(eof())
+            elif code==0x17:
+                sid=struct.unpack('<I',cmd[1:5])[0]; assert sid==77
+                pos=5+1+4
+                bitmap=cmd[pos]; pos+=1
+                assert cmd[pos]==1; pos+=1
+                types=[]
+                for i in range(4):
+                    types.append((cmd[pos],cmd[pos+1])); pos+=2
+                assert types==[(253,0),(8,0),(5,0),(6,0)],types
+                assert bitmap==0b1000,bitmap
+                # bytes bind
+                ln=cmd[pos]; pos+=1; assert cmd[pos:pos+ln]==b'hello'; pos+=ln
+                iv=struct.unpack('<q',cmd[pos:pos+8])[0]; pos+=8; assert iv==-99
+                fv=struct.unpack('<d',cmd[pos:pos+8])[0]; pos+=8; assert abs(fv-1.5)<1e-9
+                send(lenenc(4))
+                send(coldef('a',253)); send(coldef('b',8)); send(coldef('c',5)); send(coldef('d',253))
+                send(eof())
+                # binary row: 0x00 bitmap(1) values
+                row=b'\x00'+bytes([0b1000<<2])+lenstr('hello')+struct.pack('<q',-99)+struct.pack('<d',1.5)
+                send(row); send(eof())
+            elif code==0x19:
+                pass
+            else:
+                send(err(1047,'08S01','unknown command'))
+    except (EOFError,ConnectionResetError,BrokenPipeError):
+        pass
+    finally:
+        try: c.close()
+        except: pass
+|}
+
+let my_src_template = {|@const HOST = utf8:"127.0.0.1"
+@const USER = utf8:"bear"
+@const PASS = utf8:"secret"
+@const DB = utf8:"appdb"
+@const SQL_SEL = utf8:"SELECT id, name, note FROM t"
+@const SQL_INS = utf8:"INSERT INTO t VALUES (1)"
+@const SQL_BAD = utf8:"DELETE FROM nope"
+@const SQL_PREP = utf8:"SELECT ?, ?, ?, ?"
+@const TXT = utf8:"hello"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_mysql_supported(&out: ptr) -> i32
+@extern sa_mysql_connect(&host: ptr, host_len: u64, port: u32, &user: ptr, user_len: u64, &pass: ptr, pass_len: u64, &db: ptr, db_len: u64, &out_conn: ptr) -> i32
+@extern sa_mysql_close(conn: u64) -> i32
+@extern sa_mysql_ping(conn: u64) -> i32
+@extern sa_mysql_query(conn: u64, &sql: ptr, sql_len: u64, &out_result: ptr) -> i32
+@extern sa_mysql_prepare(conn: u64, &sql: ptr, sql_len: u64, &out_stmt: ptr) -> i32
+@extern sa_mysql_stmt_bind_null(stmt: u64, idx: u64) -> i32
+@extern sa_mysql_stmt_bind_i64(stmt: u64, idx: u64, value: i64) -> i32
+@extern sa_mysql_stmt_bind_f64(stmt: u64, idx: u64, value: f64) -> i32
+@extern sa_mysql_stmt_bind_bytes(stmt: u64, idx: u64, &data: ptr, data_len: u64) -> i32
+@extern sa_mysql_stmt_param_count(stmt: u64) -> u64
+@extern sa_mysql_stmt_execute(stmt: u64, &out_result: ptr) -> i32
+@extern sa_mysql_stmt_close(stmt: u64) -> i32
+@extern sa_mysql_errno(conn: u64) -> u32
+@extern sa_mysql_sqlstate(conn: u64, &out_ptr: ptr, &out_len: ptr) -> i32
+@extern sa_mysql_error_message(conn: u64, &out_ptr: ptr, &out_len: ptr) -> i32
+@extern sa_mysql_server_version(conn: u64, &out_ptr: ptr, &out_len: ptr) -> i32
+@extern sa_mysql_connection_id(conn: u64) -> u32
+@extern sa_mysql_result_free(result: u64) -> i32
+@extern sa_mysql_result_has_result_set(result: u64) -> u32
+@extern sa_mysql_result_column_count(result: u64) -> u64
+@extern sa_mysql_result_column_name(result: u64, idx: u64, &out_ptr: ptr, &out_len: ptr) -> i32
+@extern sa_mysql_result_column_type(result: u64, idx: u64) -> u32
+@extern sa_mysql_result_row_count(result: u64) -> u64
+@extern sa_mysql_result_next(result: u64, &out_row: ptr) -> i32
+@extern sa_mysql_result_value(result: u64, row_idx: u64, col_idx: u64, &out_ptr: ptr, &out_len: ptr, &out_is_null: ptr) -> i32
+@extern sa_mysql_affected_rows(result: u64) -> u64
+@extern sa_mysql_last_insert_id(result: u64) -> u64
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 8
+    slot2 = alloc 8
+    slot3 = alloc 8
+    r = call @sa_mysql_supported(&slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_connect(&HOST, 9, PORT_PLACEHOLDER, &USER, 4, &PASS, 6, &DB, 5, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    h = load slot+0 as u64
+    r = call @sa_mysql_connection_id(h)
+    c = call @chk(r, 4242)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_server_version(h, &slot, &slot2)
+    v = load slot2+0 as u64
+    c = call @chk(v, 11)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_ping(h)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_query(h, &SQL_SEL, 28, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    res = load slot+0 as u64
+    r = call @sa_mysql_result_has_result_set(res)
+    c = call @chk(r, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_result_column_count(res)
+    c = call @chk(r, 3)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_result_row_count(res)
+    c = call @chk(r, 2)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_result_column_type(res, 0)
+    c = call @chk(r, 8)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_result_column_name(res, 1, &slot, &slot2)
+    v = load slot2+0 as u64
+    c = call @chk(v, 4)
+    cnt = add cnt, c
+    !c
+    store slot3+0, 0 as i64
+    r = call @sa_mysql_result_value(res, 0, 1, &slot, &slot2, &slot3)
+    v = load slot2+0 as u64
+    c = call @chk(v, 5)
+    cnt = add cnt, c
+    !c
+    store slot3+0, 0 as i64
+    r = call @sa_mysql_result_value(res, 0, 2, &slot, &slot2, &slot3)
+    v = load slot3+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_result_next(res, &slot)
+    c = call @chk(r, 1)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as u64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_result_free(res)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_query(h, &SQL_INS, 24, &slot)
+    res = load slot+0 as u64
+    r = call @sa_mysql_affected_rows(res)
+    c = call @chk(r, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_last_insert_id(res)
+    c = call @chk(r, 99)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_result_free(res)
+    r = call @sa_mysql_query(h, &SQL_BAD, 16, &slot)
+    c = call @chk(r, -101)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_errno(h)
+    c = call @chk(r, 1146)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_sqlstate(h, &slot, &slot2)
+    v = load slot2+0 as u64
+    c = call @chk(v, 5)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_error_message(h, &slot, &slot2)
+    v = load slot2+0 as u64
+    c = call @chk(v, 32)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_prepare(h, &SQL_PREP, 17, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    stmt = load slot+0 as u64
+    r = call @sa_mysql_stmt_param_count(stmt)
+    c = call @chk(r, 4)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_stmt_bind_bytes(stmt, 0, &TXT, 5)
+    r = call @sa_mysql_stmt_bind_i64(stmt, 1, -99)
+    r = call @sa_mysql_stmt_bind_f64(stmt, 2, 1.5)
+    r = call @sa_mysql_stmt_bind_null(stmt, 3)
+    r = call @sa_mysql_stmt_bind_null(stmt, 4)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_stmt_execute(stmt, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    res = load slot+0 as u64
+    r = call @sa_mysql_result_row_count(res)
+    c = call @chk(r, 1)
+    cnt = add cnt, c
+    !c
+    store slot3+0, 0 as i64
+    r = call @sa_mysql_result_value(res, 0, 1, &slot, &slot2, &slot3)
+    v = load slot2+0 as u64
+    c = call @chk(v, 3)
+    cnt = add cnt, c
+    !c
+    store slot3+0, 0 as i64
+    r = call @sa_mysql_result_value(res, 0, 3, &slot, &slot2, &slot3)
+    v = load slot3+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_result_free(res)
+    r = call @sa_mysql_stmt_close(stmt)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_close(h)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_mysql_close(h)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    done = eq cnt, 33
+    store slot+0, cnt as i64
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return cnt
+|}
+
+let test_mysql () =
+  List.iter
+    (fun mode ->
+       let dir = Filename.temp_file "mymock" "" in
+       Sys.remove dir;
+       Unix.mkdir dir 0o755;
+       let script = Filename.concat dir "mock.py" in
+       let oc = open_out script in
+       output_string oc my_mock_py;
+       close_out oc;
+       let (rd, wr) = Unix.pipe () in
+       let pid =
+         Unix.create_process "python3" [| "python3"; script; mode |]
+           Unix.stdin wr Unix.stderr
+       in
+       Unix.close wr;
+       let ic = Unix.in_channel_of_descr rd in
+       let port = (try input_line ic with _ -> "0") in
+       let src =
+         let buf = Buffer.create (String.length my_src_template) in
+         let rec go i =
+           if i < String.length my_src_template then begin
+             if i + 16 <= String.length my_src_template
+                && String.sub my_src_template i 16 = "PORT_PLACEHOLDER"
+             then begin
+               Buffer.add_string buf port;
+               go (i + 16)
+             end
+             else begin
+               Buffer.add_char buf my_src_template.[i];
+               go (i + 1)
+             end
+           end
+         in
+         go 0;
+         Buffer.contents buf
+       in
+       (try expect_run ("mysql interp " ^ mode) src 0 "ok\n"
+        with e ->
+          report ("mysql interp " ^ mode) false (Printexc.to_string e));
+       (try Unix.kill pid Sys.sigkill with _ -> ());
+       (try ignore (Unix.waitpid [] pid) with _ -> ());
+       (try close_in ic with _ -> ()))
+    [ "native"; "caching"; "switch" ]
+
 let () =
   test_types ();
   test_parser ();
@@ -10278,5 +10685,6 @@ let () =
   test_layout_sab ();
   test_asm_e2e ();
   test_pg ();
+  test_mysql ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1
