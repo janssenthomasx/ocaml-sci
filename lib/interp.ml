@@ -14157,12 +14157,430 @@ and call_builtin it name args =
         VInt 0L
       end
   | "sa_std_http2_client_request" | "sa_std_http2_client_request_with_settings" ->
-      (* no nghttp2 backend: matches sci when libnghttp2 is unavailable *)
-      let out_idx = if name = "sa_std_http2_client_request" then 6 else 8 in
-      if to_int64 (need out_idx) = 0L then VInt 1L
+      (* real h2c client (RFC 7540/7541), sci sa_http2 semantics:
+         0 + out handle on success; url/connect failure returns the
+         error-JSON buffer handle as the i32 result (sci quirk);
+         other failures -22 with out cleared *)
+      let with_settings =
+        name = "sa_std_http2_client_request_with_settings"
+      in
+      let out_idx = if with_settings then 8 else 6 in
+      if to_int64 (need out_idx) = 0L then VInt (-22L)
       else begin
         mem_store it (need out_idx) U64 (VInt 0L);
-        VInt 1L
+        let register text =
+          let h = !(it.fs_next) in
+          incr it.fs_next;
+          Hashtbl.replace it.probe_buffers h ("http2", text);
+          h
+        in
+        let str_arg i len_i =
+          let n = Int64.to_int (to_int64 (need len_i)) in
+          if n < 0 then raise End_of_file;
+          if n = 0 then ""
+          else if to_int64 (need i) = 0L then raise End_of_file
+          else bytes_of_ptr it (need i) n
+        in
+        (* packed SETTINGS payload from settings JSON, sci dialect *)
+        let packed_settings () =
+          if not with_settings then Some ""
+          else begin
+            let json = str_arg 6 7 in
+            match json_parse_document json with
+            | Some v when v.jk = 7 ->
+                let obj = !(v.jo) in
+                let out = Buffer.create 64 in
+                let bad = ref false in
+                let append_setting id value =
+                  Buffer.add_char out (Char.chr ((id lsr 8) land 0xFF));
+                  Buffer.add_char out (Char.chr (id land 0xFF));
+                  Buffer.add_char out
+                    (Char.chr ((value lsr 24) land 0xFF));
+                  Buffer.add_char out
+                    (Char.chr ((value lsr 16) land 0xFF));
+                  Buffer.add_char out (Char.chr ((value lsr 8) land 0xFF));
+                  Buffer.add_char out (Char.chr (value land 0xFF))
+                in
+                let json_number = function
+                  | { jk = 2; ji; _ } ->
+                      if ji >= 0L && ji <= 4294967295L then
+                        Some (Int64.to_int ji)
+                      else None
+                  | { jk = 3; jf; _ } ->
+                      if jf >= 0.0 && jf <= 4294967295.0
+                         && Float.floor jf = jf
+                      then Some (Int64.to_int (Int64.of_float jf))
+                      else None
+                  | _ -> None
+                in
+                (match List.assoc_opt "customSettings" obj with
+                 | None -> ()
+                 | Some cv ->
+                     if cv.jk <> 7 then bad := true
+                     else begin
+                       let entries = !(cv.jo) in
+                       if List.length entries > 10 then bad := true;
+                       List.iter
+                         (fun (k, value) ->
+                            match (int_of_string_opt k, json_number value) with
+                            | Some id, Some n when id > 0 && id <= 65535 ->
+                                if not (List.mem id [1;2;3;4;5;6;8]) then
+                                  append_setting id n
+                            | _ -> bad := true)
+                         entries
+                     end);
+                let numeric key id min_v max_v =
+                  match List.assoc_opt key obj with
+                  | None -> ()
+                  | Some value ->
+                      (match json_number value with
+                       | Some n when n >= min_v && n <= max_v ->
+                           append_setting id n
+                       | _ -> bad := true)
+                in
+                numeric "headerTableSize" 1 0 4294967295;
+                numeric "maxConcurrentStreams" 3 0 4294967295;
+                numeric "initialWindowSize" 4 0 2147483647;
+                numeric "maxFrameSize" 5 16384 16777215;
+                (match (List.assoc_opt "maxHeaderSize" obj,
+                        List.assoc_opt "maxHeaderListSize" obj) with
+                 | None, None -> ()
+                 | Some value, _ | None, Some value ->
+                     (match json_number value with
+                      | Some n -> append_setting 6 n
+                      | None -> bad := true));
+                let boolean key id =
+                  match List.assoc_opt key obj with
+                  | None -> ()
+                  | Some { jk = 1; jb; _ } ->
+                      append_setting id (if jb then 1 else 0)
+                  | Some _ -> bad := true
+                in
+                boolean "enablePush" 2;
+                boolean "enableConnectProtocol" 8;
+                if !bad then None else Some (Buffer.contents out)
+            | _ -> None
+          end
+        in
+        let parse_url url =
+          let marker = find_sub url "://" 0 in
+          if marker < 0 then None
+          else begin
+            let scheme = String.sub url 0 marker in
+            if scheme <> "http" then None
+            else begin
+              let rest =
+                String.sub url (marker + 3)
+                  (String.length url - marker - 3)
+              in
+              let slash =
+                match String.index_opt rest '/' with
+                | Some i -> i
+                | None -> String.length rest
+              in
+              let authority = String.sub rest 0 slash in
+              let path =
+                if slash < String.length rest then
+                  String.sub rest slash (String.length rest - slash)
+                else "/"
+              in
+              let host_port =
+                if String.length authority > 0 && authority.[0] = '[' then
+                  match String.index_opt authority ']' with
+                  | Some e when e > 1 ->
+                      if e + 1 = String.length authority then
+                        Some (String.sub authority 1 (e - 1), 80)
+                      else if authority.[e + 1] = ':' then
+                        (match
+                           int_of_string_opt
+                             (String.sub authority (e + 2)
+                                (String.length authority - e - 2))
+                         with
+                         | Some p when p > 0 && p <= 65535 ->
+                             Some (String.sub authority 1 (e - 1), p)
+                         | _ -> None)
+                      else None
+                  | _ -> None
+                else
+                  match String.rindex_opt authority ':' with
+                  | Some ci ->
+                      (match
+                         int_of_string_opt
+                           (String.sub authority (ci + 1)
+                              (String.length authority - ci - 1))
+                       with
+                       | Some p when p > 0 && p <= 65535 ->
+                           Some (String.sub authority 0 ci, p)
+                       | _ -> None)
+                  | None -> Some (authority, 80)
+              in
+              match host_port with
+              | Some (host, port) when host <> "" ->
+                  Some (host, port, path)
+              | _ -> None
+            end
+          end
+        in
+        try
+          let url = str_arg 0 1 in
+          let method_ =
+            if to_int64 (need 2) = 0L then "GET" else str_arg 2 3
+          in
+          let body =
+            if to_int64 (need 4) = 0L then "" else str_arg 4 5
+          in
+          match packed_settings () with
+          | None -> VInt (-22L)
+          | Some settings_payload ->
+              (match parse_url url with
+               | None ->
+                   VInt (Int64.of_int (register "{\"error\":\"url\"}"))
+               | Some (host, port, path) ->
+                   let fd_opt =
+                     try
+                       let addr =
+                         try Unix.inet_addr_of_string host
+                         with _ ->
+                           (Unix.gethostbyname host).Unix.h_addr_list.(0)
+                       in
+                       let fd =
+                         Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0
+                       in
+                       Unix.setsockopt_float fd Unix.SO_RCVTIMEO 10.0;
+                       Unix.setsockopt_float fd Unix.SO_SNDTIMEO 10.0;
+                       Unix.connect fd (Unix.ADDR_INET (addr, port));
+                       Some fd
+                     with _ -> None
+                   in
+                   (match fd_opt with
+                    | None ->
+                        VInt
+                          (Int64.of_int
+                             (register "{\"error\":\"connect\"}"))
+                    | Some fd ->
+                        let cleanup () =
+                          try Unix.close fd with _ -> ()
+                        in
+                        (try
+                           let frame ftype flags sid payload =
+                             let n = String.length payload in
+                             let hdr =
+                               String.init 9 (fun i ->
+                                 match i with
+                                 | 0 -> Char.chr ((n lsr 16) land 0xFF)
+                                 | 1 -> Char.chr ((n lsr 8) land 0xFF)
+                                 | 2 -> Char.chr (n land 0xFF)
+                                 | 3 -> Char.chr ftype
+                                 | 4 -> Char.chr flags
+                                 | 5 -> Char.chr ((sid lsr 24) land 0x7F)
+                                 | 6 -> Char.chr ((sid lsr 16) land 0xFF)
+                                 | 7 -> Char.chr ((sid lsr 8) land 0xFF)
+                                 | _ -> Char.chr (sid land 0xFF))
+                             in
+                             hdr ^ payload
+                           in
+                           let authority =
+                             if port = 80 then host
+                             else Printf.sprintf "%s:%d" host port
+                           in
+                           let hblock = Buffer.create 128 in
+                           Hpack.encode_literal hblock ":method" method_;
+                           Hpack.encode_literal hblock ":scheme" "http";
+                           Hpack.encode_literal hblock ":authority"
+                             authority;
+                           Hpack.encode_literal hblock ":path" path;
+                           let end_stream =
+                             if body = "" then 0x1 else 0
+                           in
+                           http_send_all fd
+                             ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                              ^ frame 0x4 0 0 settings_payload
+                              ^ frame 0x1 (0x4 lor end_stream) 1
+                                  (Buffer.contents hblock));
+                           if body <> "" then begin
+                             let rec send_data off =
+                               if off < String.length body then begin
+                                 let n =
+                                   min 16384 (String.length body - off)
+                                 in
+                                 let last = off + n = String.length body in
+                                 http_send_all fd
+                                   (frame 0x0 (if last then 0x1 else 0) 1
+                                      (String.sub body off n));
+                                 send_data (off + n)
+                               end
+                             in
+                             send_data 0
+                           end;
+                           let inbuf = ref "" in
+                           let read_exact n =
+                             while String.length !inbuf < n do
+                               let chunk = http_recv_chunk fd in
+                               if chunk = "" then raise End_of_file;
+                               inbuf := !inbuf ^ chunk
+                             done;
+                             let out = String.sub !inbuf 0 n in
+                             inbuf :=
+                               String.sub !inbuf n
+                                 (String.length !inbuf - n);
+                             out
+                           in
+                           let decoder = Hpack.make_decoder () in
+                           let status = ref 0 in
+                           let headers = ref [] in
+                           let resp_body = Buffer.create 256 in
+                           let frames = ref 0 in
+                           let data_since_wu = ref 0 in
+                           let done_ = ref false in
+                           while not !done_ do
+                             let hdr = read_exact 9 in
+                             let flen =
+                               (Char.code hdr.[0] lsl 16)
+                               lor (Char.code hdr.[1] lsl 8)
+                               lor Char.code hdr.[2]
+                             in
+                             if flen > 16777215 then raise End_of_file;
+                             let ftype = Char.code hdr.[3] in
+                             let flags = Char.code hdr.[4] in
+                             let sid =
+                               ((Char.code hdr.[5] land 0x7F) lsl 24)
+                               lor (Char.code hdr.[6] lsl 16)
+                               lor (Char.code hdr.[7] lsl 8)
+                               lor Char.code hdr.[8]
+                             in
+                             let payload =
+                               if flen = 0 then "" else read_exact flen
+                             in
+                             incr frames;
+                             (match ftype with
+                              | 0x4 (* SETTINGS *) ->
+                                  if flags land 0x1 = 0 then
+                                    http_send_all fd (frame 0x4 0x1 0 "")
+                              | 0x6 (* PING *) ->
+                                  if flags land 0x1 = 0 && flen = 8 then
+                                    http_send_all fd
+                                      (frame 0x6 0x1 0 payload)
+                              | 0x1 | 0x5 (* HEADERS / PUSH_PROMISE *) ->
+                                  let block = ref payload in
+                                  let fl = ref flags in
+                                  let strip b f =
+                                    let off = ref 0 in
+                                    let pad = ref 0 in
+                                    if f land 0x8 <> 0 then begin
+                                      if String.length b < 1 then
+                                        raise End_of_file;
+                                      pad := Char.code b.[0];
+                                      off := 1
+                                    end;
+                                    if ftype = 0x5 then off := !off + 4;
+                                    if f land 0x20 <> 0 then
+                                      off := !off + 5;
+                                    if !off + !pad > String.length b then
+                                      raise End_of_file;
+                                    String.sub b !off
+                                      (String.length b - !off - !pad)
+                                  in
+                                  block := strip !block !fl;
+                                  while !fl land 0x4 = 0 do
+                                    let chdr = read_exact 9 in
+                                    let clen =
+                                      (Char.code chdr.[0] lsl 16)
+                                      lor (Char.code chdr.[1] lsl 8)
+                                      lor Char.code chdr.[2]
+                                    in
+                                    if Char.code chdr.[3] <> 0x9 then
+                                      raise End_of_file;
+                                    fl := Char.code chdr.[4];
+                                    let cpayload =
+                                      if clen = 0 then ""
+                                      else read_exact clen
+                                    in
+                                    incr frames;
+                                    block := !block ^ cpayload
+                                  done;
+                                  if sid = 1 then begin
+                                    let fields =
+                                      Hpack.decode_block decoder !block
+                                    in
+                                    List.iter
+                                      (fun (n, v) ->
+                                         if n = ":status" then
+                                           status :=
+                                             (match int_of_string_opt v with
+                                              | Some x -> x
+                                              | None -> 0)
+                                         else if
+                                           String.length n = 0
+                                           || n.[0] <> ':'
+                                         then headers := (n, v) :: !headers)
+                                      fields;
+                                    if flags land 0x1 <> 0 then
+                                      done_ := true
+                                  end
+                              | 0x0 (* DATA *) ->
+                                  if sid = 1 then begin
+                                    let off = ref 0 in
+                                    let pad = ref 0 in
+                                    if flags land 0x8 <> 0 then begin
+                                      if flen < 1 then raise End_of_file;
+                                      pad := Char.code payload.[0];
+                                      off := 1
+                                    end;
+                                    if !off + !pad > flen then
+                                      raise End_of_file;
+                                    Buffer.add_string resp_body
+                                      (String.sub payload !off
+                                         (flen - !off - !pad));
+                                    data_since_wu :=
+                                      !data_since_wu + flen;
+                                    if !data_since_wu >= 32768 then begin
+                                      let inc = !data_since_wu in
+                                      data_since_wu := 0;
+                                      let wu =
+                                        String.init 4 (fun i ->
+                                          Char.chr
+                                            ((inc lsr (8 * (3 - i)))
+                                             land 0xFF))
+                                      in
+                                      http_send_all fd
+                                        (frame 0x8 0 0 wu
+                                         ^ frame 0x8 0 1 wu)
+                                    end;
+                                    if flags land 0x1 <> 0 then
+                                      done_ := true
+                                  end
+                              | 0x7 (* GOAWAY *) -> done_ := true
+                              | 0x3 (* RST_STREAM *) ->
+                                  if sid = 1 then done_ := true
+                              | _ -> ())
+                           done;
+                           cleanup ();
+                           if !status = 0 then VInt (-22L)
+                           else begin
+                             let body_s = Buffer.contents resp_body in
+                             let hdrs =
+                               String.concat ","
+                                 (List.map
+                                    (fun (n, v) ->
+                                       json_escape_str n ^ ":"
+                                       ^ json_escape_str v)
+                                    (List.rev !headers))
+                             in
+                             let json =
+                               Printf.sprintf
+                                 "{\"status\":%d,\"headers\":{%s},\"body\":%s,\"bodyLen\":%d,\"frames\":%d}"
+                                 !status hdrs (json_escape_str body_s)
+                                 (String.length body_s) !frames
+                             in
+                             let h = register json in
+                             mem_store it (need out_idx) U64
+                               (VInt (Int64.of_int h));
+                             VInt 0L
+                           end
+                         with _ ->
+                           cleanup ();
+                           VInt (-22L))))
+        with _ -> VInt (-22L)
       end
   | "sa_std_http2_get_packed_settings" ->
       if to_int64 (need 2) = 0L then VInt 1L
