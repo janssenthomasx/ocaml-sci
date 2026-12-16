@@ -56,3 +56,19 @@ runner 对每例执行 check → build-asm → as → ld → 原生运行并分�
 
 新基线与上表对比：ok 数下降、asm_fail/link_fail 新增、或桩 extern
 新增即视为回归；check_reject/run_exit 变化需逐例核对预期。
+
+## interp/ASM 差分普查（2026-12-16，--diff rosetta,js）
+
+1944 例全量差分（退出码 + stdout 比对）：rosetta ok 960 /
+check_reject 8 / run_exit 1 / timeout 1；js ok 963 / no_main 9 /
+run_exit 1 / timeout 1；**diff_mismatch 0**。
+
+首轮普查发现 3 类不一致（rosetta/js 镜像各一份），已修复：
+117 空 native escape 模板 interp 误 panic 102，现与 ASM 同为
+no-op（非空仍响亮失败）；184 interp sa_pthread_join 误写 out
+格损坏调用方块，按 sci join ABI 改为只回状态 0 不写 out；
+301 fallible @main 的 ASM 入口只取 status 丢 payload，
+return 1 退出 0，现 status 非零取 status、否则取 payload，
+与 interp exit_code_of_result 一致。301 现双路同为 run_exit 1
+（本地无 18090 服务，预期 error 路径）；timeout 仍为 302
+常驻服务器。

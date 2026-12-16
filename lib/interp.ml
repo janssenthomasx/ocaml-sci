@@ -11182,7 +11182,22 @@ and exec_body it fsig args =
          incr pc
      | Va_op _ -> raise (Runtime_error "variadic va_* not supported by the interpreter")
      | Label _ -> incr pc
-     | Native _ -> raise (Panic_exn (102, "native escape ($) unsupported in interpreter")))
+     | Native text ->
+         (* empty template is a no-op, matching the ASM backend;
+            non-empty inline asm cannot run in the interpreter *)
+         let trimmed = String.trim text in
+         let empty_template =
+           trimmed = ""
+           || (try
+                 let i = String.index trimmed '"' in
+                 let j = String.index_from trimmed (i + 1) '"' in
+                 j = i + 1
+               with Not_found -> false)
+         in
+         if empty_template then incr pc
+         else
+           raise
+             (Panic_exn (102, "native escape ($) unsupported in interpreter")))
   done;
   match !finished with
   | Some v -> v
@@ -15025,15 +15040,11 @@ and call_builtin it name args =
       Hashtbl.replace it.thread_results h result;
       VInt (Int64.of_int h)
   | "sa_pthread_join" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      let result =
-        match Hashtbl.find_opt it.thread_results h with
-        | Some v -> v
-        | None -> 0L
-      in
-      (match arg 1 with
-       | Some ptr -> mem_store it ptr U64 (VInt result)
-       | None -> ());
+      (* sci join ABI: entry already ran inside pthread_spawn, join
+         only reports status 0 and does NOT write the out cell
+         (build_asm_link.zig / JS shim); writing the result here
+         corrupted caller blocks passed as out (demo 184) *)
+      ignore (need 0);
       VInt 0L
   | "pthread_drop" -> VVoid
   | "fd_open" -> VInt 3L

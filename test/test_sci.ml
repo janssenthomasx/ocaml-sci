@@ -4702,6 +4702,12 @@ let test_asm_e2e () =
       [ ("hello",
          prelude ^ "@main() -> i32:\nL_E:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n",
          0, "ok\n");
+        ("fallible_main",
+         "@main() -> i32!:\nL_E:\n    return 7\n",
+         7, "");
+        ("native_empty",
+         "@main() -> i32:\nL_E:\n    $call void asm sideeffect \"\", \"\"()$\n    return 7\n",
+         7, "");
         ("loop",
          prelude ^
          "@main() -> i32:\nL_E:\n    buf = alloc 4\n    store buf+0, 65 as u8\n    store buf+1, 66 as u8\n    call @sa_print_bytes(&buf, 2)\n    !buf\n    return 0\n",
@@ -10795,6 +10801,33 @@ let test_boundary () =
     (not
        (emit_ok
           "@main() -> i32:\nL_E:\n    $call void asm sideeffect \"nop\", \"\"()$\n    return 0\n"));
+  (* corpus diff 117/184/301: interp must agree with ASM *)
+  expect_run "native empty template is interp no-op"
+    "@main() -> i32:\nL_E:\n    $call void asm sideeffect \"\", \"\"()$\n    return 7\n"
+    7 "";
+  expect_run "fallible main payload is interp exit"
+    "@main() -> i32!:\nL_E:\n    return 7\n" 7 "";
+  expect_run "pthread join does not write out cell in interp"
+    ("@extern pthread_spawn(*entry: ptr, *arg: ptr) -> i32\n" ^
+     "@extern sa_pthread_join(handle: i32, *out: ptr) -> i32\n" ^
+     "@extern pthread_drop(handle: i32) -> void\n" ^
+     "@const WORKER_VT = vtable { call = @worker }\n" ^
+     "@worker(&slot: ptr) -> i32:\nL_E:\n" ^
+     "    v = load slot+4 as i32\n    r = add v, 4\n" ^
+     "    store slot+4, r as i32\n    !v\n    !slot\n    return r\n" ^
+     "@ffi_wrapper spawn_w(*slot: ptr) -> i32:\nL_E:\n" ^
+     "    vt = &WORKER_VT\n    fn = load vt+0 as ptr\n" ^
+     "    safe = assume_safe fn\n" ^
+     "    h = call @pthread_spawn(*safe, *slot)\n    !slot\n    return h\n" ^
+     "@ffi_wrapper join_w(handle: i32, *slot: ptr) -> i32:\nL_E:\n" ^
+     "    j = call @sa_pthread_join(handle, *slot)\n" ^
+     "    !slot\n    !handle\n    return j\n" ^
+     "@main() -> i32:\nL_E:\n" ^
+     "    t = alloc 8\n    store t+0, 0 as i32\n    store t+4, 1 as i32\n" ^
+     "    h = call @spawn_w(*t)\n    j = call @join_w(h, *t)\n" ^
+     "    call @pthread_drop(h)\n    v = load t+4 as i32\n" ^
+     "    !j\n    !h\n    !t\n    return v\n")
+    5 "";
   check "va op fails loudly in asm"
     (not
        (emit_ok

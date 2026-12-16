@@ -1886,6 +1886,15 @@ let emit_builtins m buf =
     (match main_sig with
      | Some fs when fs.return_ty = Sa_types.Void && not fs.return_fallible ->
          e "    xor edi, edi"
+     | Some fs when fs.return_fallible ->
+         (* fallible main: eax=status, rdx=payload; exit is the
+            status when non-zero, else the payload (interp
+            exit_code_of_result); plain eax dropped return 1 *)
+         e "    test eax, eax";
+         e "    jnz .Lsa_main_exit";
+         e "    mov eax, edx";
+         e ".Lsa_main_exit:";
+         e "    mov edi, eax"
      | _ -> e "    mov edi, eax");
     e "    mov eax, 60";
     e "    syscall"
