@@ -25536,6 +25536,7 @@ let emit_builtins m buf =
     e "    mov eax, r8d";
     e "    and eax, 1";
     e "    neg eax";
+    e "    movsxd rax, eax";
     e "    and eax, 0xEDB88320";
     e "    shr r8d, 1";
     e "    xor r8d, eax";
@@ -35005,11 +35006,12 @@ let emit_builtins m buf =
     e "    syscall";
     e "    cmp rax, 0";
     e "    jl .Lnbtsp_map";
-    e "    xor eax, eax";
     e "    add rsp, 40";
     e "    ret";
     e ".Lnbtsp_map:";
     e "    call .Lsa_net_map_err";
+    e "    neg eax";
+    e "    movsxd rax, eax";
     e "    add rsp, 40";
     e "    ret"
   end;
@@ -35031,11 +35033,12 @@ let emit_builtins m buf =
     e "    syscall";
     e "    cmp rax, 0";
     e "    jl .Lnbtsw_map";
-    e "    xor eax, eax";
     e "    add rsp, 40";
     e "    ret";
     e ".Lnbtsw_map:";
     e "    call .Lsa_net_map_err";
+    e "    neg eax";
+    e "    movsxd rax, eax";
     e "    add rsp, 40";
     e "    ret"
   end;
@@ -35641,8 +35644,10 @@ let emit_builtins m buf =
          e "    mov [rsp], rdi";
          e "    mov eax, esi";
          e "    mov [rsp+16], rax";
-         e "    test rdi, rdi";
-         e (Printf.sprintf "    jz %s" (".Loptset_" ^ nm));
+         e "    cmp rdi, 1100000";
+         e (Printf.sprintf "    jb %s" (".Loptset_bad_" ^ nm));
+         e "    cmp rdi, 34000000";
+         e (Printf.sprintf "    jae %s" (".Loptset_bad_" ^ nm));
          e (Printf.sprintf "    mov qword ptr [rdi+%d], rax" off);
          e "    mov rdi, [rsp]";
          e "    call .Lsa_net_fd";
@@ -35653,6 +35658,10 @@ let emit_builtins m buf =
          e "    call .Lsa_net_sockopt_int";
          e (".Loptset_" ^ nm ^ ":");
          e "    xor eax, eax";
+         e "    add rsp, 40";
+         e "    ret";
+         e (".Loptset_bad_" ^ nm ^ ":");
+         e "    mov eax, 2";
          e "    add rsp, 40";
          e "    ret"
        end)
@@ -35821,12 +35830,18 @@ let emit_builtins m buf =
          e "    sub rsp, 40";
          e "    mov [rsp], rdi";
          e "    mov [rsp+8], rsi";
-         e "    test rdi, rdi";
-         e (Printf.sprintf "    jz %s" (".Loptstore_" ^ nm));
+         e "    cmp rdi, 1100000";
+         e (Printf.sprintf "    jb %s" (".Loptstore_bad_" ^ nm));
+         e "    cmp rdi, 34000000";
+         e (Printf.sprintf "    jae %s" (".Loptstore_bad_" ^ nm));
          e "    mov rax, [rsp+8]";
          e (Printf.sprintf "    mov [rdi+%d], rax" (if nm = "sa_std_net_tcp_stream_set_read_timeout" || nm = "sa_net_tcp_stream_set_read_timeout" || nm = "sa_std_net_udp_set_read_timeout" || nm = "sa_net_udp_set_read_timeout" then 104 else 112));
          e (".Loptstore_" ^ nm ^ ":");
          e "    xor eax, eax";
+         e "    add rsp, 40";
+         e "    ret";
+         e (".Loptstore_bad_" ^ nm ^ ":");
+         e "    mov eax, 2";
          e "    add rsp, 40";
          e "    ret"
        end)
@@ -53717,11 +53732,12 @@ end;
          e "    syscall";
          e "    cmp rax, 0";
          e (Printf.sprintf "    jl %s" (".Lnbuio_" ^ nm));
-         e "    xor eax, eax";
          e "    add rsp, 40";
          e "    ret";
          e (".Lnbuio_" ^ nm ^ ":");
          e "    call .Lsa_net_map_err";
+         e "    neg eax";
+    e "    movsxd rax, eax";
          e "    add rsp, 40";
          e "    ret"
        end)
@@ -53762,15 +53778,16 @@ end;
     e "    syscall";
     e "    cmp rax, 0";
     e "    jl .Lnbut_map";
-    e "    xor eax, eax";
     e "    add rsp, 512";
     e "    ret";
     e ".Lnbut_map:";
     e "    call .Lsa_net_map_err";
+    e "    neg eax";
+    e "    movsxd rax, eax";
     e "    add rsp, 512";
     e "    ret";
     e ".Lnbut_err6:";
-    e "    mov eax, 6";
+    e "    mov eax, -6";
     e "    add rsp, 512";
     e "    ret"
   end;
@@ -53783,8 +53800,10 @@ end;
          e "    mov [rsp+8], rsi";
          e "    mov [rsp+16], rdx";
          e "    mov [rsp+24], rcx";
-         e "    mov rax, rcx";
-         e "    mov qword ptr [rax], 0";
+         e "    test rcx, rcx";
+         e (Printf.sprintf "    jz %s" (".Lnburx_go_" ^ nm));
+         e "    mov qword ptr [rcx], 0";
+         e (".Lnburx_go_" ^ nm ^ ":");
          e "    call .Lsa_net_fd";
          e "    mov rdi, rax";
          e "    mov rsi, [rsp+8]";
@@ -53798,16 +53817,22 @@ end;
          e "    syscall";
          e "    cmp rax, 0";
          e (Printf.sprintf "    jl %s" (".Lnburx_" ^ nm));
+         e "    mov [rsp+32], rax";
+         e "    cmp qword ptr [rsp+24], 0";
+         e (Printf.sprintf "    je %s" (".Lnburx_ret_" ^ nm));
          e "    lea rdi, [rsp+128]";
          e "    mov rsi, [rsp+120]";
          e "    call .Lsa_net_sa_to_addr";
          e "    mov rcx, [rsp+24]";
          e "    mov [rcx], rax";
-         e "    xor eax, eax";
+         e (".Lnburx_ret_" ^ nm ^ ":");
+         e "    mov rax, [rsp+32]";
          e "    add rsp, 512";
          e "    ret";
          e (".Lnburx_" ^ nm ^ ":");
          e "    call .Lsa_net_map_err";
+         e "    neg eax";
+    e "    movsxd rax, eax";
          e "    add rsp, 512";
          e "    ret"
        end)
@@ -53822,6 +53847,9 @@ end;
     e "    mov [rsp+24], rcx";
     e "    cmp rcx, 65535";
     e "    ja .Lnbuco_err6";
+    e "    mov rdi, [rsp+8]";
+    e "    mov rsi, [rsp+16]";
+    e "    mov rdx, [rsp+24]";
     e "    call .Lsa_net_resolve";
     e "    test rax, rax";
     e "    jz .Lnbuco_err6";

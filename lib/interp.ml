@@ -8288,6 +8288,12 @@ let net_resolve host port =
        | [] -> None)
     with _ -> None
   in
+  match parse_ipv4_ascii host with
+  | Some bytes4 ->
+      Some
+        { na_ip = bytes4; na_port = port; na_v6 = false; na_scope = 0L;
+          na_host = host; na_sa = None }
+  | None ->
   match via_getaddrinfo () with
   | Some a -> Some a
   | None ->
@@ -17611,6 +17617,185 @@ and call_builtin it name args =
   | "sa_std_net_udp_send_buffer_size" ->
       mem_store it (need 1) U64 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "sndbuf"));
       VInt 0L
+  | "sa_net_tcp_stream_peek" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt (-2L)
+       | Some fd ->
+           (try
+              let buf = Bytes.create cap in
+              let n = Unix.recv fd buf 0 cap [Unix.MSG_PEEK] in
+              if n > 0 then mem_copy_in it (need 1) (Bytes.sub_string buf 0 n);
+              VInt (Int64.of_int n)
+            with _ -> VInt (-6L)))
+  | "sa_net_tcp_stream_write" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt (-2L)
+       | Some fd ->
+           (try
+              let data = bytes_of_ptr it (need 1) len in
+              VInt (Int64.of_int (Unix.write fd (Bytes.of_string data) 0 len))
+            with _ -> VInt (-6L)))
+  | "sa_net_tcp_stream_set_read_timeout" | "sa_net_tcp_stream_set_write_timeout"
+  | "sa_net_tcp_stream_set_nodelay" | "sa_net_tcp_stream_set_ttl" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      if not (Hashtbl.mem it.net_streams sh) then VInt 2L
+      else begin
+        let key =
+          match name with
+          | "sa_net_tcp_stream_set_read_timeout" -> "rtime"
+          | "sa_net_tcp_stream_set_write_timeout" -> "wtime"
+          | "sa_net_tcp_stream_set_nodelay" -> "nodelay"
+          | _ -> "ttl"
+        in
+        net_stream_opt_set it sh key (to_int64 (need 1));
+        if name = "sa_net_tcp_stream_set_nodelay" then
+          net_try_setsockopt_int it sh Unix.TCP_NODELAY
+            (Int64.to_int (to_int64 (need 1)));
+        VInt 0L
+      end
+  | "sa_net_tcp_stream_set_nonblocking" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let enabled = to_int64 (need 1) <> 0L in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try (if enabled then Unix.set_nonblock fd else Unix.clear_nonblock fd);
+                VInt 0L with _ -> VInt 6L))
+  | "sa_net_udp_bind" ->
+      let hlen = Int64.to_int (to_int64 (need 1)) in
+      let port = Int64.to_int (to_int64 (need 2)) in
+      (try
+         let host = bytes_of_ptr it (need 0) hlen in
+         let na =
+           if host = "" || host = "0.0.0.0" then
+             { na_ip = "\000\000\000\000"; na_port = port; na_v6 = false;
+               na_scope = 0L; na_host = host; na_sa = None }
+           else
+             (match net_resolve host port with
+              | Some a -> a
+              | None -> raise Not_found)
+         in
+         let dom = if na.na_v6 then Unix.PF_INET6 else Unix.PF_INET in
+         let fd = Unix.socket dom Unix.SOCK_DGRAM 0 in
+         Unix.bind fd (net_addr_unix na);
+         let h = !(it.fs_next) in
+         incr it.fs_next;
+         Hashtbl.replace it.net_udps h fd;
+         VInt (Int64.of_int h)
+       with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+            | _ -> VInt 6L)
+  | "sa_net_udp_connect" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let hlen = Int64.to_int (to_int64 (need 2)) in
+      let port = Int64.to_int (to_int64 (need 3)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let host = bytes_of_ptr it (need 1) hlen in
+              (match net_resolve host port with
+               | None -> VInt 6L
+               | Some na -> Unix.connect fd (net_addr_unix na); VInt 0L)
+            with _ -> VInt 6L))
+  | "sa_net_udp_local_addr" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let ah = net_alloc_addr it (net_addr_of_unix (Unix.getsockname fd)) in
+              VInt (Int64.of_int ah)
+            with _ -> VInt 6L))
+  | "sa_net_udp_send" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt (-2L)
+       | Some fd ->
+           (try
+              let data = bytes_of_ptr it (need 1) len in
+              VInt (Int64.of_int (Unix.send fd (Bytes.of_string data) 0 len []))
+            with _ -> VInt (-6L)))
+  | "sa_net_udp_recv" | "sa_net_udp_peek" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt (-2L)
+       | Some fd ->
+           (try
+              let buf = Bytes.create cap in
+              let flags = if name = "sa_net_udp_peek" then [Unix.MSG_PEEK] else [] in
+              let n = Unix.recv fd buf 0 cap flags in
+              if n > 0 then mem_copy_in it (need 1) (Bytes.sub_string buf 0 n);
+              VInt (Int64.of_int n)
+            with _ -> VInt (-6L)))
+  | "sa_net_udp_send_to" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      let hlen = Int64.to_int (to_int64 (need 4)) in
+      let port = Int64.to_int (to_int64 (need 5)) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt (-2L)
+       | Some fd ->
+           (try
+              let host = bytes_of_ptr it (need 3) hlen in
+              (match net_resolve host port with
+               | None -> VInt (-6L)
+               | Some na ->
+                   let data = bytes_of_ptr it (need 1) len in
+                   VInt (Int64.of_int
+                           (Unix.sendto fd (Bytes.of_string data) 0 len []
+                              (net_addr_unix na))))
+            with _ -> VInt (-6L)))
+  | "sa_net_udp_recv_from" | "sa_net_udp_peek_from" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (need 2 |> to_int64) in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt (-2L)
+       | Some fd ->
+           (try
+              let buf = Bytes.create cap in
+              let flags = if name = "sa_net_udp_peek_from" then [Unix.MSG_PEEK] else [] in
+              let (n, peer) = Unix.recvfrom fd buf 0 cap flags in
+              if n > 0 then mem_copy_in it (need 1) (Bytes.sub_string buf 0 n);
+              (match arg 3 with
+               | Some out when to_int64 out <> 0L ->
+                   let ah = net_alloc_addr it (net_addr_of_unix peer) in
+                   mem_store it out U64 (VInt (Int64.of_int ah))
+               | _ -> ());
+              VInt (Int64.of_int n)
+            with _ -> VInt (-6L)))
+  | "sa_net_udp_set_read_timeout" | "sa_net_udp_set_write_timeout"
+  | "sa_net_udp_set_broadcast" | "sa_net_udp_set_ttl" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      if not (Hashtbl.mem it.net_udps sh) then VInt 2L
+      else begin
+        let key =
+          match name with
+          | "sa_net_udp_set_read_timeout" -> "rtime"
+          | "sa_net_udp_set_write_timeout" -> "wtime"
+          | "sa_net_udp_set_broadcast" -> "bcast"
+          | _ -> "ttl"
+        in
+        net_stream_opt_set it sh key (to_int64 (need 1));
+        VInt 0L
+      end
+  | "sa_net_udp_set_nonblocking" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      let en = to_int64 (need 1) <> 0L in
+      (match Hashtbl.find_opt it.net_udps sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try (if en then Unix.set_nonblock fd else Unix.clear_nonblock fd);
+                VInt 0L with _ -> VInt 6L))
+  | "sa_net_udp_join_multicast_v4" | "sa_net_udp_leave_multicast_v4"
+  | "sa_net_udp_join_multicast_v6" | "sa_net_udp_leave_multicast_v6" ->
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.net_udps sh then VInt 0L else VInt 2L
   | "sa_net_udp_close" ->
       let sh = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.net_udps sh with
