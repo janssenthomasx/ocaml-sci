@@ -13905,7 +13905,7 @@ and call_builtin it name args =
           match name with
           | "sa_std_quic_capabilities_json" ->
               ("quic",
-               "{\"module\":\"quic\",\"supported\":false,\"ngtcp2\":false,\"nghttp3\":false,\"gnutls\":false,\"openssl\":false,\"alpn\":[\"h3\"],\"protocolMachine\":false,\"reason\":\"libngtcp2, libngtcp2_crypto_gnutls, libgnutls and libnghttp3 are required for QUIC sessions\"}")
+               "{\"module\":\"quic\",\"supported\":false,\"ngtcp2\":false,\"nghttp3\":false,\"gnutls\":true,\"openssl\":false,\"alpn\":[\"h3\"],\"protocolMachine\":false,\"reason\":\"libngtcp2, libngtcp2_crypto_gnutls, libgnutls and libnghttp3 are required for QUIC sessions\"}")
           | "sa_std_quic_constants_json" ->
               ("quic",
                "{\"cc\":{\"RENO\":\"reno\",\"CUBIC\":\"cubic\",\"BBR\":\"bbr\"},\"DEFAULT_CIPHERS\":\"TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_CCM_SHA256\",\"DEFAULT_GROUPS\":\"X25519:P-256:P-384:P-521\",\"ALPN_H3\":\"h3\",\"STREAM_DIRECTION_BIDIRECTIONAL\":0,\"STREAM_DIRECTION_UNIDIRECTIONAL\":1}")
@@ -14070,27 +14070,97 @@ and call_builtin it name args =
         let llen = Int64.to_int (to_int64 (need 1)) in
         if to_int64 (need 0) = 0L || llen = 0 || llen > 64
            || to_int64 (need 2) = 0L
+           || to_int64 (need 3) > 0xFFFFFFFFL
+           || not
+                (String.for_all
+                   (fun c ->
+                      (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                      || c = '_')
+                   (bytes_of_ptr it (need 0) llen))
         then VInt 1L
         else VInt 8L
       end
   | "sa_ts_parser_set_language" ->
       let nlen = Int64.to_int (to_int64 (need 2)) in
       if to_int64 (need 1) = 0L || nlen = 0 || nlen > 64 then VInt 1L
+      else if
+        not
+          (String.for_all
+             (fun c ->
+                (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '_')
+             (bytes_of_ptr it (need 1) nlen))
+      then VInt 1L
       else VInt 8L
   | "sa_ts_parse" ->
       if to_int64 (need 3) = 0L then VInt 1L
       else begin
         mem_store it (need 3) U64 (VInt 0L);
-        if to_int64 (need 1) = 0L then VInt 1L else VInt 8L
+        if to_int64 (need 1) = 0L || to_int64 (need 2) > 0xFFFFFFFFL
+        then VInt 1L
+        else VInt 8L
       end
   | "sa_ts_parse_incremental" ->
       if to_int64 (need 1) = 0L then VInt 1L
       else if to_int64 (need 4) = 0L then VInt 1L
       else begin
         mem_store it (need 4) U64 (VInt 0L);
-        if to_int64 (need 2) = 0L then VInt 1L else VInt 8L
+        if to_int64 (need 2) = 0L || to_int64 (need 3) > 0xFFFFFFFFL
+        then VInt 1L
+        else VInt 8L
       end
-  | "sa_ts_parser_free" | "sa_ts_tree_free" | "sa_ts_tree_root" | "sa_ts_tree_sexp" | "sa_ts_node_free" | "sa_ts_node_type" | "sa_ts_node_text" | "sa_ts_node_byte_range" | "sa_ts_node_child_count" | "sa_ts_node_named_child_count" | "sa_ts_node_child" | "sa_ts_node_child_by_field" | "sa_ts_node_parent" | "sa_ts_node_is_named" | "sa_ts_node_is_missing" | "sa_ts_node_has_error" | "sa_ts_node_start_point" | "sa_ts_node_end_point" | "sa_ts_query_free" | "sa_ts_query_pattern_count" | "sa_ts_query_capture_count" | "sa_ts_query_capture_name" | "sa_ts_query_cursor_free" | "sa_ts_query_exec" | "sa_ts_query_next_match" | "sa_ts_query_match_capture" | "sa_ts_tree_edit" ->
+  | "sa_ts_tree_root" | "sa_ts_node_child_count"
+  | "sa_ts_node_named_child_count" | "sa_ts_node_parent"
+  | "sa_ts_node_is_named" | "sa_ts_node_is_missing" | "sa_ts_node_has_error"
+  | "sa_ts_query_pattern_count" | "sa_ts_query_capture_count" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        VInt 2L
+      end
+  | "sa_ts_node_byte_range" | "sa_ts_node_start_point"
+  | "sa_ts_node_end_point" ->
+      if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        mem_store it (need 2) U64 (VInt 0L);
+        VInt 2L
+      end
+  | "sa_ts_node_child" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        VInt 2L
+      end
+  | "sa_ts_node_child_by_field" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L
+           || to_int64 (need 2) > 64L
+        then VInt 1L
+        else VInt 2L
+      end
+  | "sa_ts_query_next_match" ->
+      if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L
+         || to_int64 (need 3) = 0L
+      then VInt 1L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        mem_store it (need 2) U64 (VInt 0L);
+        mem_store it (need 3) U64 (VInt 0L);
+        VInt 2L
+      end
+  | "sa_ts_query_match_capture" ->
+      if to_int64 (need 2) = 0L || to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        mem_store it (need 3) U64 (VInt 0L);
+        VInt 2L
+      end
+  | "sa_ts_parser_free" | "sa_ts_tree_free" | "sa_ts_tree_sexp"
+  | "sa_ts_node_free" | "sa_ts_node_type" | "sa_ts_node_text"
+  | "sa_ts_query_free" | "sa_ts_query_capture_name"
+  | "sa_ts_query_cursor_free" | "sa_ts_query_exec" | "sa_ts_tree_edit" ->
       VInt 2L
   | "sa_mysql_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)

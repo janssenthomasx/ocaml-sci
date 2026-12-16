@@ -3707,7 +3707,7 @@ L_E:\n\
     !v\n\
     h = load slot+0 as u64\n\
     v = call @sa_std_quic_buffer_len(h)\n\
-    c = call @chk(v, 238)\n\
+    c = call @chk(v, 237)\n\
     cnt = add cnt, c\n\
     !c\n\
     !v\n\
