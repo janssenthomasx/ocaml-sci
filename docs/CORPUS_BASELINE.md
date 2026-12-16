@@ -21,7 +21,7 @@ runner 对每例执行 check → build-asm → as → ld → 原生运行并分�
 | demos/rosetta | 970 | 961 | 8 | 0 | 1 | 0 | 0 |
 | demos/js | 974 | 973 | 0 | 0 | 1 | 0 | 0 |
 | demos/support | 65 | 25 | 30 | 10 | 0 | 0 | 0 |
-| tests | 750 | 22 | 30 | 37 | 1 | 659 | 1 |
+| tests | 750 | 22 | 32 | 35 | 1 | 660 | 0 |
 
 全量 2759 例，4 并行耗时约 160 秒。
 
@@ -35,13 +35,19 @@ runner 对每例执行 check → build-asm → as → ld → 原生运行并分�
   panic 探针（237/227/151）、sys_exit 码探针（44/42）、参数探针（1）与
   jsh 拒绝探针调用桩（99）。dts 两例为 build-js 导出探针、无 `@main`，
   现记 `no_main`（support ok 25、no_main 2、run_exit 8）。
-- tests 659 例 no_main 为 `@test` 单元文件，应以 `sa test`（解释器）
-  为预言机；37 例带 `@main` 非零退出多为预期失败夹具，待逐例标注。
-- tests 1 例 asm_fail 为真实 bug：
-  `tests/unit_framework/std_prelude_import_surface.sa` 生成汇编中
-  `.Lpa_fail` 标签重复定义，待修。
-- tests 1 例 timeout：`std_string_macro_surface.sa` build-asm 超过
-  10 秒，待查性能。
+- tests 660 例 no_main 为 `@test` 单元文件，应以 `sa test`（解释器）
+  为预言机。35 例 run_exit 已逐例差分标注（2026-12-16，runner
+  --diff 现也比对 run_exit 例）：31 例 interp/ASM 退出码与 stdout
+  完全一致，均为夹具预期返回值/panic 码（如 k_fixtures 系列、
+  asm_hosted_imports 37/42、wasm32 探针 42）；3 例 ASM 段错误
+  （build_threshold_013 两例、k13_returns_ptr）为程序自身非法
+  解引用，interp 同位置 panic 105/运行时拒绝，非 codegen bug；
+  1 例 unit_test_arc_barrier123 线程时序相关，退出码不稳定。
+- tests asm_fail 已清零（重复标签修复后 std_prelude_import_surface
+  通过）；std_string_macro_surface 性能修复后为 check_reject
+  （预期 FnSize 拒绝），不再 timeout。
+- tests 1 例 timeout：seg105_indirect_bench ASM 正常退出 0，
+  interp 超过 10 秒（基准程序，解释器慢，预期）。
 - 桩 extern 残留：rosetta/js 各 14 例含 demo 自声明的契约/探针
   extern 桩（contract_*、ffi_*_probe、handle_open/close 等），
   程序未调用或调用路径不触发；support 残留 bad_* 拒绝探针桩。

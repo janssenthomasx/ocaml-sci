@@ -143,20 +143,24 @@ def run_case(case, args, env):
             return rec
         rec["exit"] = rc
         rec["stdout_tail"] = tail(out, 200)
+        if args.diff:
+            # also diff run_exit cases: record interp exit/stdout so
+            # expected-failure fixtures can be told from real divergence
+            irc, iout, ierr = run_cmd([args.sa_bin, "run", path],
+                                      args.timeout, env=env, cwd=work)
+            rec["interp_exit"] = irc
+            rec["interp_stdout_tail"] = tail(iout, 200)
+            rec["diff"] = not (irc == rc and iout == out)
+            if rc == 0 and irc is None:
+                rec.update(status="timeout", stage="interp")
+                return rec
+            if rc == 0 and rec["diff"]:
+                rec.update(status="diff_mismatch", detail=tail(ierr))
+                return rec
         if rc != 0:
             rec.update(status="run_exit", detail=tail(err))
             return rec
         rec["status"] = "ok"
-        if args.diff:
-            irc, iout, ierr = run_cmd([args.sa_bin, "run", path],
-                                      args.timeout, env=env, cwd=work)
-            rec["interp_exit"] = irc
-            if irc is None:
-                rec.update(status="timeout", stage="interp")
-            elif irc != rc or iout != out:
-                rec.update(status="diff_mismatch",
-                           interp_stdout_tail=tail(iout, 200),
-                           detail=tail(ierr))
         return rec
     finally:
         rec["elapsed_s"] = round(time.time() - started, 3)
