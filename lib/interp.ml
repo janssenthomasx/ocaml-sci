@@ -11498,9 +11498,78 @@ and call_builtin it name args =
         mem_store it (need 2) U32 (VInt 0L);
         VInt (-22L)
       end
+  (* tls client/server/shaped probe surface: same no-stack semantics *)
+  | "sa_std_tls_client_connect" | "sa_std_tls_client_connect_config" |
+    "sa_std_tls_client_start_tls" | "sa_std_tls_server_ctx_create" |
+    "sa_std_tls_server_ctx_create_memory" | "sa_std_tls_shaped_start_tls" ->
+      let out_idx =
+        match name with
+        | "sa_std_tls_client_connect" -> 3
+        | "sa_std_tls_shaped_start_tls" -> 5
+        | _ -> 4
+      in
+      if to_int64 (need out_idx) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need out_idx) U64 (VInt 0L);
+        VInt (-1L)
+      end
+  | "sa_std_tls_server_accept" ->
+      if to_int64 (need 2) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+      end
+  | "sa_std_tls_client_read" | "sa_std_tls_client_write" |
+    "sa_std_tls_server_read" | "sa_std_tls_server_write" |
+    "sa_std_tls_shaped_read" | "sa_std_tls_shaped_write" ->
+      if to_int64 (need 3) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt (-22L)
+        else VInt (-1L)
+      end
+  | "sa_std_tls_client_close" | "sa_std_tls_server_close" |
+    "sa_std_tls_shaped_close" | "sa_std_tls_server_ctx_free" ->
+      if to_int64 (need 0) = 0L then VInt 0L else VInt (-1L)
+  | "sa_std_tls_client_add_ca_file" ->
+      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt (-22L)
+      else VInt (-1L)
+  | "sa_std_tls_server_ctx_set_alpn" |
+    "sa_std_tls_server_ctx_require_client_cert" ->
+      if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+  | "sa_std_tls_server_ctx_set_version_bounds" ->
+      let mn = to_int64 (need 1) and mx = to_int64 (need 2) in
+      let ok v = v = 0L || v = 2L || v = 3L in
+      if to_int64 (need 0) = 0L || not (ok mn) || not (ok mx)
+         || (mn <> 0L && mx <> 0L && mn > mx) then VInt (-22L)
+      else VInt (-1L)
+  | "sa_std_tls_server_negotiated_json" |
+    "sa_std_tls_server_peer_cert_chain_json" |
+    "sa_std_tls_shaped_negotiated_json" |
+    "sa_std_tls_shaped_peer_cert_chain_json" |
+    "sa_std_tls_shaped_session_blob" ->
+      if to_int64 (need 1) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+      end
+  | "sa_std_tls_server_session_verify_result" ->
+      if to_int64 (need 1) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 1) U32 (VInt 0L);
+        if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+      end
+  | "sa_std_tls_shaped_hello_ja3" | "sa_std_tls_shaped_hello_ja3_string" |
+    "sa_std_tls_shaped_hello_ja4" ->
+      if to_int64 (need 3) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+      end
   | "sa_std_quic_capabilities_json" | "sa_std_quic_constants_json" |
     "sa_std_http3_constants_json" | "sa_std_dtls_status_json" |
     "sa_std_tls_server_status_json" | "sa_std_http2_status_json" |
+    "sa_std_tls_client_status_json" |
     "sa_std_http2_constants_json" | "sa_std_http2_get_default_settings_json" |
     "sa_std_http2_sensitive_headers" | "sa_std_ws_client_status_json" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
@@ -11520,6 +11589,9 @@ and call_builtin it name args =
           | "sa_std_dtls_status_json" ->
               ("dtls",
                "{\"module\":\"dtls\",\"backend\":\"openssl\",\"supported\":false,\"protocolMachine\":true}")
+          | "sa_std_tls_client_status_json" ->
+              ("tls_client",
+               "{\"module\":\"tls_client\",\"backend\":\"openssl\",\"supported\":false,\"protocolMachine\":true}")
           | "sa_std_tls_server_status_json" ->
               ("tls_server",
                "{\"module\":\"tls_server\",\"backend\":\"openssl\",\"supported\":false,\"protocolMachine\":true}")
@@ -11553,13 +11625,16 @@ and call_builtin it name args =
       end
   | "sa_std_quic_buffer_data" | "sa_std_dtls_buffer_data" |
     "sa_std_tls_server_buffer_data" | "sa_std_http2_buffer_data" |
-    "sa_std_ws_client_buffer_data" ->
+    "sa_std_ws_client_buffer_data" | "sa_std_tls_client_buffer_data" |
+    "sa_std_tls_shaped_buffer_data" ->
       let fam =
         match name with
         | "sa_std_quic_buffer_data" -> "quic"
         | "sa_std_dtls_buffer_data" -> "dtls"
         | "sa_std_tls_server_buffer_data" -> "tls_server"
         | "sa_std_http2_buffer_data" -> "http2"
+        | "sa_std_tls_client_buffer_data" -> "tls_client"
+        | "sa_std_tls_shaped_buffer_data" -> "tls_shaped"
         | _ -> "ws_client"
       in
       let h = Int64.to_int (to_int64 (need 0)) in
@@ -11568,13 +11643,16 @@ and call_builtin it name args =
        | _ -> null_ptr)
   | "sa_std_quic_buffer_len" | "sa_std_dtls_buffer_len" |
     "sa_std_tls_server_buffer_len" | "sa_std_http2_buffer_len" |
-    "sa_std_ws_client_buffer_len" ->
+    "sa_std_ws_client_buffer_len" | "sa_std_tls_client_buffer_len" |
+    "sa_std_tls_shaped_buffer_len" ->
       let fam =
         match name with
         | "sa_std_quic_buffer_len" -> "quic"
         | "sa_std_dtls_buffer_len" -> "dtls"
         | "sa_std_tls_server_buffer_len" -> "tls_server"
         | "sa_std_http2_buffer_len" -> "http2"
+        | "sa_std_tls_client_buffer_len" -> "tls_client"
+        | "sa_std_tls_shaped_buffer_len" -> "tls_shaped"
         | _ -> "ws_client"
       in
       let h = Int64.to_int (to_int64 (need 0)) in
@@ -11583,13 +11661,16 @@ and call_builtin it name args =
        | _ -> VInt 0L)
   | "sa_std_quic_buffer_free" | "sa_std_dtls_buffer_free" |
     "sa_std_tls_server_buffer_free" | "sa_std_http2_buffer_free" |
-    "sa_std_ws_client_buffer_free" ->
+    "sa_std_ws_client_buffer_free" | "sa_std_tls_client_buffer_free" |
+    "sa_std_tls_shaped_buffer_free" ->
       let fam =
         match name with
         | "sa_std_quic_buffer_free" -> "quic"
         | "sa_std_dtls_buffer_free" -> "dtls"
         | "sa_std_tls_server_buffer_free" -> "tls_server"
         | "sa_std_http2_buffer_free" -> "http2"
+        | "sa_std_tls_client_buffer_free" -> "tls_client"
+        | "sa_std_tls_shaped_buffer_free" -> "tls_shaped"
         | _ -> "ws_client"
       in
       let h = Int64.to_int (to_int64 (need 0)) in
