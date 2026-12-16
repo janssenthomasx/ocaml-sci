@@ -9866,7 +9866,7 @@ let test_asm_e2e () =
     ("wslen", wslen_src, 0, "ok\n");
     ("unicode", unicode_src, 0, "ok\n");
     ("probe2", probe2_src, 0, "ok\n");
-    (* probe3 ASM pending ASM tls client unit *)
+    ("probe3", probe3_src, 0, "ok\n");
     ("netif", netif_src, 0, "ok\n");
     ("probe4", probe4_src, 0, "ok\n");
     ("probe5", probe5_src, 0, "ok\n");
