@@ -8737,6 +8737,9 @@ type tls_conn = {
 }
 
 let tls_conns : (int, tls_conn) Hashtbl.t = Hashtbl.create 8
+let tls_server_ctxs : (int, Tls_server.ctx) Hashtbl.t = Hashtbl.create 8
+let tls_server_sessions : (int, Tls_server.session * Unix.file_descr) Hashtbl.t =
+  Hashtbl.create 8
 let tls_global_ca_files : string list ref = ref []
 
 let tls_write_all fd s =
@@ -13600,8 +13603,14 @@ and call_builtin it name args =
            VInt (Int64.of_int (String.length esc))
          end
        with _ -> VInt 0L)
+  | "sa_std_tls_server_supported" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 0) U32 (VInt 1L);
+        VInt 0L
+      end
   | "sa_std_quic_supported" | "sa_std_http3_supported" | "sa_std_dtls_supported" |
-    "sa_std_tls_server_supported" | "sa_std_http2_supported" ->
+    "sa_std_http2_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
         mem_store it (need 0) U32 (VInt 0L);
@@ -13757,21 +13766,68 @@ and call_builtin it name args =
          | Tls_fail code -> VInt (Int64.of_int code)
          | _ -> VInt (-5L))
       end
-  | "sa_std_tls_server_ctx_create" |
-    "sa_std_tls_server_ctx_create_memory" | "sa_std_tls_shaped_start_tls" ->
-      let out_idx =
-        match name with "sa_std_tls_shaped_start_tls" -> 5 | _ -> 4
-      in
-      if to_int64 (need out_idx) = 0L then VInt (-22L)
+  | "sa_std_tls_shaped_start_tls" ->
+      if to_int64 (need 5) = 0L then VInt (-22L)
       else begin
-        mem_store it (need out_idx) U64 (VInt 0L);
+        mem_store it (need 5) U64 (VInt 0L);
         VInt (-1L)
+      end
+  | "sa_std_tls_server_ctx_create" | "sa_std_tls_server_ctx_create_memory" ->
+      if to_int64 (need 4) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 4) U64 (VInt 0L);
+        let l0 = Int64.to_int (to_int64 (need 1)) in
+        let l1 = Int64.to_int (to_int64 (need 3)) in
+        if to_int64 (need 0) = 0L || to_int64 (need 2) = 0L
+           || l0 < 0 || l1 < 0 then VInt (-22L)
+        else
+          (try
+             let a = bytes_of_ptr it (need 0) l0 in
+             let b = bytes_of_ptr it (need 2) l1 in
+             let res =
+               if name = "sa_std_tls_server_ctx_create" then
+                 if l0 >= 4096 || l1 >= 4096 then Error (-22)
+                 else Tls_server.create_files ~cert_path:a ~key_path:b
+               else Tls_server.create_memory ~cert_pem:a ~key_pem:b
+             in
+             (match res with
+              | Error code -> VInt (Int64.of_int code)
+              | Ok ctx ->
+                  let h = !(it.fs_next) in
+                  incr it.fs_next;
+                  Hashtbl.replace tls_server_ctxs h ctx;
+                  mem_store it (need 4) U64 (VInt (Int64.of_int h));
+                  VInt 0L)
+           with _ -> VInt (-22L))
       end
   | "sa_std_tls_server_accept" ->
       if to_int64 (need 2) = 0L then VInt (-22L)
       else begin
         mem_store it (need 2) U64 (VInt 0L);
-        if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt tls_server_ctxs h with
+         | None -> VInt (-22L)
+         | Some ctx ->
+             let fd_int = Int64.to_int (to_int64 (need 1)) in
+             if fd_int < 0 then VInt (-22L)
+             else
+               let fd =
+                 match Hashtbl.find_opt it.net_streams fd_int with
+                 | Some stream_fd ->
+                     Hashtbl.remove it.net_streams fd_int;
+                     stream_fd
+                 | None -> Obj.magic fd_int
+               in
+               (match
+                  Tls_server.accept_fd ctx fd ~rng:Tls_server.random_bytes
+                with
+                | Error code -> VInt (Int64.of_int code)
+                | Ok sess ->
+                    let sh = !(it.fs_next) in
+                    incr it.fs_next;
+                    Hashtbl.replace tls_server_sessions sh (sess, fd);
+                    mem_store it (need 2) U64 (VInt (Int64.of_int sh));
+                    VInt 0L))
       end
   | "sa_std_tls_client_read" | "sa_std_tls_client_write" ->
       if to_int64 (need 3) = 0L then VInt (-22L)
@@ -13816,13 +13872,45 @@ and call_builtin it name args =
                     conn.t_dead <- true;
                     VInt (-5L)))
       end
-  | "sa_std_tls_server_read" | "sa_std_tls_server_write" |
-    "sa_std_tls_shaped_read" | "sa_std_tls_shaped_write" ->
+  | "sa_std_tls_shaped_read" | "sa_std_tls_shaped_write" ->
       if to_int64 (need 3) = 0L then VInt (-22L)
       else begin
         mem_store it (need 3) U64 (VInt 0L);
         if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt (-22L)
         else VInt (-1L)
+      end
+  | "sa_std_tls_server_read" | "sa_std_tls_server_write" ->
+      if to_int64 (need 3) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt tls_server_sessions h with
+         | None -> VInt (-22L)
+         | Some (sess, _fd) ->
+             if to_int64 (need 1) = 0L then VInt (-22L)
+             else
+               let n = Int64.to_int (to_int64 (need 2)) in
+               if n < 0 then VInt (-22L)
+               else if name = "sa_std_tls_server_read" then
+                 (match Tls_server.read sess ~cap:n with
+                  | Error code -> VInt (Int64.of_int code)
+                  | Ok data ->
+                      write_bytes it (need 1) data;
+                      mem_store it (need 3) U64
+                        (VInt (Int64.of_int (String.length data)));
+                      VInt 0L)
+               else
+                 (try
+                    let data =
+                      if n = 0 then "" else bytes_of_ptr it (need 1) n
+                    in
+                    (match Tls_server.write sess data with
+                     | Error code -> VInt (Int64.of_int code)
+                     | Ok written ->
+                         mem_store it (need 3) U64
+                           (VInt (Int64.of_int written));
+                         VInt 0L)
+                  with _ -> VInt (-22L)))
       end
   | "sa_std_tls_client_close" ->
       let h = Int64.to_int (to_int64 (need 0)) in
@@ -13840,9 +13928,26 @@ and call_builtin it name args =
               with _ -> ());
              (try Unix.close conn.t_fd with _ -> ());
              VInt 0L)
-  | "sa_std_tls_server_close" |
-    "sa_std_tls_shaped_close" | "sa_std_tls_server_ctx_free" ->
+  | "sa_std_tls_shaped_close" ->
       if to_int64 (need 0) = 0L then VInt 0L else VInt (-1L)
+  | "sa_std_tls_server_ctx_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 0L
+      else if Hashtbl.mem tls_server_ctxs h then begin
+        Hashtbl.remove tls_server_ctxs h;
+        VInt 0L
+      end else VInt (-22L)
+  | "sa_std_tls_server_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 0L
+      else
+        (match Hashtbl.find_opt tls_server_sessions h with
+         | None -> VInt (-22L)
+         | Some (sess, fd) ->
+             Hashtbl.remove tls_server_sessions h;
+             ignore (Tls_server.close sess);
+             (try Unix.close fd with _ -> ());
+             VInt 0L)
   | "sa_std_tls_client_add_ca_file" ->
       let len = Int64.to_int (to_int64 (need 1)) in
       if to_int64 (need 0) = 0L || len <= 0 then VInt (-22L)
@@ -13862,16 +13967,75 @@ and call_builtin it name args =
          with _ -> VInt (-22L))
   | "sa_std_tls_server_ctx_set_alpn" |
     "sa_std_tls_server_ctx_require_client_cert" ->
-      if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt tls_server_ctxs h with
+       | None -> VInt (-22L)
+       | Some ctx ->
+           let len = Int64.to_int (to_int64 (need 2)) in
+           if len < 0 then VInt (-22L)
+           else if name = "sa_std_tls_server_ctx_set_alpn" then
+             if to_int64 (need 1) = 0L then VInt (-22L)
+             else
+               (try
+                  let protos =
+                    if len = 0 then "" else bytes_of_ptr it (need 1) len
+                  in
+                  (match Tls_server.ctx_set_alpn ctx protos with
+                   | Ok () -> VInt 0L
+                   | Error code -> VInt (Int64.of_int code))
+                with _ -> VInt (-22L))
+           else if len = 0 then
+             (match Tls_server.ctx_require_client_cert ctx ~ca_pem:None with
+              | Ok () -> VInt 0L
+              | Error code -> VInt (Int64.of_int code))
+           else if to_int64 (need 1) = 0L || len >= 4096 then VInt (-22L)
+           else
+             (try
+                let path = bytes_of_ptr it (need 1) len in
+                (match tls_read_file path with
+                 | None -> VInt (-5L)
+                 | Some pem ->
+                     (match
+                        Tls_server.ctx_require_client_cert ctx
+                          ~ca_pem:(Some pem)
+                      with
+                      | Ok () -> VInt 0L
+                      | Error code -> VInt (Int64.of_int code)))
+              with _ -> VInt (-22L)))
   | "sa_std_tls_server_ctx_set_version_bounds" ->
-      let mn = to_int64 (need 1) and mx = to_int64 (need 2) in
-      let ok v = v = 0L || v = 2L || v = 3L in
-      if to_int64 (need 0) = 0L || not (ok mn) || not (ok mx)
-         || (mn <> 0L && mx <> 0L && mn > mx) then VInt (-22L)
-      else VInt (-1L)
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt tls_server_ctxs h with
+       | None -> VInt (-22L)
+       | Some ctx ->
+           let mn = Int64.to_int (to_int64 (need 1)) in
+           let mx = Int64.to_int (to_int64 (need 2)) in
+           (match
+              Tls_server.ctx_set_version_bounds ctx ~min_version:mn
+                ~max_version:mx
+            with
+            | Ok () -> VInt 0L
+            | Error code -> VInt (Int64.of_int code)))
   | "sa_std_tls_server_negotiated_json" |
-    "sa_std_tls_server_peer_cert_chain_json" |
-    "sa_std_tls_shaped_negotiated_json" |
+    "sa_std_tls_server_peer_cert_chain_json" ->
+      if to_int64 (need 1) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt tls_server_sessions h with
+         | None -> VInt (-22L)
+         | Some (sess, _fd) ->
+             let text =
+               if name = "sa_std_tls_server_negotiated_json" then
+                 Tls_server.negotiated_json sess
+               else Tls_server.peer_cert_chain_json sess
+             in
+             let bh = !(it.fs_next) in
+             incr it.fs_next;
+             Hashtbl.replace it.probe_buffers bh ("tls_server", text);
+             mem_store it (need 1) U64 (VInt (Int64.of_int bh));
+             VInt 0L)
+      end
+  | "sa_std_tls_shaped_negotiated_json" |
     "sa_std_tls_shaped_peer_cert_chain_json" |
     "sa_std_tls_shaped_session_blob" ->
       if to_int64 (need 1) = 0L then VInt (-22L)
@@ -13883,7 +14047,13 @@ and call_builtin it name args =
       if to_int64 (need 1) = 0L then VInt (-22L)
       else begin
         mem_store it (need 1) U32 (VInt 0L);
-        if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt tls_server_sessions h with
+         | None -> VInt (-22L)
+         | Some (sess, _fd) ->
+             mem_store it (need 1) U32
+               (VInt (Int64.of_int (Tls_server.session_verify_result sess)));
+             VInt 0L)
       end
   | "sa_std_tls_shaped_hello_ja3" | "sa_std_tls_shaped_hello_ja3_string" |
     "sa_std_tls_shaped_hello_ja4" ->
@@ -13920,7 +14090,7 @@ and call_builtin it name args =
                "{\"module\":\"tls_client\",\"backend\":\"std.crypto.tls\",\"supported\":true,\"protocolMachine\":true}")
           | "sa_std_tls_server_status_json" ->
               ("tls_server",
-               "{\"module\":\"tls_server\",\"backend\":\"openssl\",\"supported\":false,\"protocolMachine\":true}")
+               Tls_server.status_json ())
           | "sa_std_http2_status_json" ->
               ("http2",
                "{\"module\":\"http2\",\"backend\":\"libnghttp2\",\"supported\":false,\"protocolMachine\":true,\"exports\":[\"client_request\",\"supported\",\"status\",\"version\",\"getDefaultSettings\",\"getPackedSettings\",\"getUnpackedSettings\",\"performServerHandshake\",\"constants\",\"sensitiveHeaders\"]}")
