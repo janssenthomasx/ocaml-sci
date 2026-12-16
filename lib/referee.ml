@@ -682,9 +682,6 @@ let process_inst st fctx idx =
           (Printf.sprintf "cannot take from @const '%s'" base) ~reg:base ();
       let bid = rid fctx inst base in
       read_check st fctx inst bid;
-      if is_take && mask_of st bid land Cap.mask_interior_ptr <> 0 then
-        fail fctx inst Trap.Interior_ptr_escape
-          (Printf.sprintf "take from interior pointer '%s'" base) ~reg:base ();
       let interior = ty = Ptr in
       let parent =
         if mask_of st bid land Cap.mask_borrow_view <> 0 then bid
