@@ -11412,6 +11412,92 @@ and call_builtin it name args =
         mem_store it (need 0) U32 (VInt 0L);
         VInt 0L
       end
+  (* dtls/quic/http3 probe surface: no protocol stack is linked, matching
+     sci without OpenSSL/ngtcp2/nghttp3. Constructors report -1
+     (UNSUPPORTED) after zeroing the out slot; null out slots and invalid
+     handles report -22; destroy/close of handle 0 succeed. No valid
+     handle can ever be created, so nonzero handles are invalid. *)
+  | "sa_std_dtls_server_ctx_create" | "sa_std_quic_endpoint_create" |
+    "sa_std_http3_session_create" | "sa_std_quic_client_connect" ->
+      let out_idx =
+        match name with
+        | "sa_std_dtls_server_ctx_create" -> 4
+        | "sa_std_quic_client_connect" -> 10
+        | _ -> 0
+      in
+      if to_int64 (need out_idx) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need out_idx) U64 (VInt 0L);
+        VInt (-1L)
+      end
+  | "sa_std_dtls_server_ctx_free" | "sa_std_dtls_server_close" ->
+      if to_int64 (need 0) = 0L then VInt 0L else VInt (-1L)
+  | "sa_std_quic_endpoint_destroy" | "sa_std_quic_conn_close" |
+    "sa_std_http3_session_destroy" ->
+      if to_int64 (need 0) = 0L then VInt 0L else VInt (-22L)
+  | "sa_std_dtls_server_accept" | "sa_std_quic_server_accept" ->
+      let out_idx = if name = "sa_std_dtls_server_accept" then 2 else 1 in
+      if to_int64 (need out_idx) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need out_idx) U64 (VInt 0L);
+        if to_int64 (need 0) = 0L then VInt (-22L)
+        else if name = "sa_std_dtls_server_accept" then VInt (-1L)
+        else VInt (-22L)
+      end
+  | "sa_std_dtls_server_read" | "sa_std_dtls_server_write" ->
+      if to_int64 (need 3) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt (-22L)
+        else VInt (-1L)
+      end
+  | "sa_std_quic_server_listen" ->
+      let port = to_int64 (need 1) in
+      if to_int64 (need 0) = 0L || port = 0L || port > 65535L then VInt (-22L)
+      else VInt (-1L)
+  | "sa_std_quic_server_poll" | "sa_std_quic_conn_handshake_completed" |
+    "sa_std_http3_request_field" | "sa_std_http3_submit_response" ->
+      VInt (-22L)
+  | "sa_std_quic_conn_poll" ->
+      if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+  | "sa_std_quic_stream_open" ->
+      if to_int64 (need 1) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 1) I64 (VInt (-1L));
+        if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+      end
+  | "sa_std_quic_stream_write" ->
+      if to_int64 (need 5) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 5) U64 (VInt 0L);
+        VInt (-22L)
+      end
+  | "sa_std_quic_stream_read" | "sa_std_http3_stream_read" ->
+      if to_int64 (need 4) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 4) U64 (VInt 0L);
+        if to_int64 (need 5) <> 0L then
+          mem_store it (need 5) U32 (VInt 0L);
+        if to_int64 (need 0) = 0L then VInt (-22L)
+        else if name = "sa_std_quic_stream_read" then VInt (-11L)
+        else VInt (-22L)
+      end
+  | "sa_std_http3_session_bind" ->
+      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt (-22L)
+      else VInt (-1L)
+  | "sa_std_http3_submit_request" | "sa_std_http3_server_next_request" ->
+      let out_idx = if name = "sa_std_http3_submit_request" then 9 else 1 in
+      if to_int64 (need out_idx) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need out_idx) I64 (VInt (-1L));
+        VInt (-22L)
+      end
+  | "sa_std_http3_response_status" ->
+      if to_int64 (need 2) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 2) U32 (VInt 0L);
+        VInt (-22L)
+      end
   | "sa_std_quic_capabilities_json" | "sa_std_quic_constants_json" |
     "sa_std_http3_constants_json" | "sa_std_dtls_status_json" |
     "sa_std_tls_server_status_json" | "sa_std_http2_status_json" |
