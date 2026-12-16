@@ -56,7 +56,9 @@ risk present; NEW-FORM = same class, different mechanism.
 | 34 | copyTree double walk | AVOIDED (scope) | no fetch/copy |
 | 35 | setReadOnly follows symlinks | AVOIDED (scope) | no fetch/copy |
 
-Architectural suggestions (issue7): 1 fuzz harness - NOT done;
+Architectural suggestions (issue7): 1 fuzz harness - DONE 2026-12-16
+(tools/fuzz_runner.py deterministic mutation of .sa seeds through
+sa check; 1300 mutants, 0 crash/timeout);
 2 differential emitter-vs-interp - DONE (corpus runner + census,
 docs/CORPUS_BASELINE.md); 3 capability enforcement at runtime -
 partial (capability.ml truth table + referee checks, no manifest
@@ -66,8 +68,8 @@ Obj.magic uses are fd casts in interp.ml, audited sites only);
 7 sandbox test harness - corpus runner runs native binaries from the
 sci corpus locally, same trust as sci.
 
-Open items worth a unit each: #1 interp 64-bit WS length
-truncation, arch-1 fuzz harness. (#7 canonicalize, #20 source cap
+Open items worth a unit each: none from issue7 (#1 WS length,
+arch-1 fuzz harness landed 2026-12-16). (#7 canonicalize, #20 source cap
 root check landed 2026-12-16 as opt-in SA_FS_ROOT; making it
 default-on still needs the grants/root design decision.)
 
@@ -130,6 +132,6 @@ A4 bench baseline.
 issue13 recommendations: verification-first - followed here (every
 row above is from reading the OCaml source, fixes above are the
 ones confirmed in code); logic-bug focus - join deviations in #1 are
-the live surface; fuzzing - NOT done (issue7 arch-1, still open);
+the live surface; fuzzing - DONE (tools/fuzz_runner.py, issue7 arch-1);
 threat model - this file is the current record (ASM+interp scope,
 local-file imports, no pkg/plugin/LLVM/WASM trust surface).
