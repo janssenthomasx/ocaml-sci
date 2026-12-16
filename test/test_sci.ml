@@ -14618,6 +14618,381 @@ L_BAD:
        (try Unix.kill pid Sys.sigkill with _ -> ());
        (try ignore (Unix.waitpid [] pid) with _ -> ()))
 
+let test_ssh_s3b () =
+  let module T = Ssh_transport in
+  let module C = Ssh_core in
+  let prims = T.real_prims in
+  let host_seed = String.make 32 '\011' in
+  let big = String.init 70000 (fun i -> Char.chr (i mod 251)) in
+  let listener = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt listener Unix.SO_REUSEADDR true;
+  Unix.bind listener (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+  Unix.listen listener 4;
+  let port =
+    match Unix.getsockname listener with
+    | Unix.ADDR_INET (_, p) -> p
+    | _ -> 0
+  in
+  flush_all ();
+  (match Unix.fork () with
+   | 0 ->
+       ignore (Unix.alarm 30);
+       let fd, _ = Unix.accept listener in
+       let ok =
+         match T.handshake_server prims fd ~host_seed ~timeout:10.0 () with
+         | Error _ -> false
+         | Ok sess ->
+             (match
+                T.server_auth sess
+                  ~password_handler:
+                    (Some
+                       (fun ~user ~password ->
+                         user = "bear" && password = "s3cret"))
+                  ~publickey_handler:None
+              with
+              | Error _ -> false
+              | Ok _ -> (
+                  match T.server_accept_channel sess with
+                  | Error _ -> false
+                  | Ok ch -> (
+                      match T.server_channel_request ch with
+                      | Ok ("subsystem", r, want_reply) -> (
+                          match C.get_string r with
+                          | Ok "sftp" ->
+                              if want_reply then
+                                ignore (T.channel_reply ch ~success:true);
+                              let send_packet payload =
+                                let b =
+                                  Buffer.create
+                                    (String.length payload + 4)
+                                in
+                                C.put_u32 b (String.length payload);
+                                Buffer.add_string b payload;
+                                ignore
+                                  (T.channel_write_data ch
+                                     (Buffer.contents b))
+                              in
+                              let status id code =
+                                send_packet
+                                  (T.build 101 (fun b ->
+                                       C.put_u32 b id;
+                                       C.put_u32 b code;
+                                       C.put_string b "";
+                                       C.put_string b ""))
+                              in
+                              let out_buf = ref "" in
+                              let cur = ref "" in
+                              let rec loop () =
+                                match T.channel_read_exactly ch 4 with
+                                | Error _ -> true
+                                | Ok len_str -> (
+                                    let r = C.reader len_str in
+                                    match C.get_u32 r with
+                                    | Error _ -> false
+                                    | Ok len -> (
+                                        match
+                                          T.channel_read_exactly ch len
+                                        with
+                                        | Error _ -> false
+                                        | Ok payload ->
+                                            let r = C.reader payload in
+                                            (match C.get_u8 r with
+                                             | Ok 1 ->
+                                                 send_packet
+                                                   (T.build 2 (fun b ->
+                                                        C.put_u32 b 3))
+                                             | Ok 3 -> (
+                                                 let id =
+                                                   match C.get_u32 r with
+                                                   | Ok i -> i
+                                                   | Error _ -> 0
+                                                 in
+                                                 match
+                                                   ( C.get_string r,
+                                                     C.get_u32 r )
+                                                 with
+                                                 | Ok path, Ok flags ->
+                                                     if
+                                                       (path = "/big"
+                                                       && flags = 1)
+                                                       || (path = "/out"
+                                                          && flags = 1)
+                                                     then begin
+                                                       cur := path;
+                                                       send_packet
+                                                         (T.build 102
+                                                            (fun b ->
+                                                              C.put_u32 b
+                                                                id;
+                                                              C.put_string
+                                                                b "h"))
+                                                     end
+                                                     else if
+                                                       path = "/out"
+                                                       && flags = 26
+                                                     then begin
+                                                       cur := path;
+                                                       out_buf := "";
+                                                       send_packet
+                                                         (T.build 102
+                                                            (fun b ->
+                                                              C.put_u32 b
+                                                                id;
+                                                              C.put_string
+                                                                b "h"))
+                                                     end
+                                                     else status id 2
+                                                 | _ -> status id 4)
+                                             | Ok 5 -> (
+                                                 let id =
+                                                   match C.get_u32 r with
+                                                   | Ok i -> i
+                                                   | Error _ -> 0
+                                                 in
+                                                 match
+                                                   ( C.get_string r,
+                                                     C.get_u32 r,
+                                                     C.get_u32 r,
+                                                     C.get_u32 r )
+                                                 with
+                                                 | Ok _, Ok _hi, Ok off, Ok want ->
+                                                     let src =
+                                                       if !cur = "/big"
+                                                       then big
+                                                       else !out_buf
+                                                     in
+                                                     if
+                                                       off
+                                                       >= String.length src
+                                                     then status id 1
+                                                     else begin
+                                                       let n =
+                                                         min
+                                                           (min want 10000)
+                                                           (String.length src
+                                                           - off)
+                                                       in
+                                                       send_packet
+                                                         (T.build 103
+                                                            (fun b ->
+                                                              C.put_u32 b
+                                                                id;
+                                                              C.put_string
+                                                                b
+                                                                (String.sub
+                                                                   src off
+                                                                   n)))
+                                                     end
+                                                 | _ -> status id 4)
+                                             | Ok 6 -> (
+                                                 let id =
+                                                   match C.get_u32 r with
+                                                   | Ok i -> i
+                                                   | Error _ -> 0
+                                                 in
+                                                 match
+                                                   ( C.get_string r,
+                                                     C.get_u32 r,
+                                                     C.get_u32 r,
+                                                     C.get_string r )
+                                                 with
+                                                 | Ok _, Ok _hi, Ok off, Ok data
+                                                   ->
+                                                     if
+                                                       off
+                                                       = String.length
+                                                           !out_buf
+                                                     then begin
+                                                       out_buf :=
+                                                         !out_buf ^ data;
+                                                       status id 0
+                                                     end
+                                                     else status id 4
+                                                 | _ -> status id 4)
+                                             | Ok 4 -> (
+                                                 let id =
+                                                   match C.get_u32 r with
+                                                   | Ok i -> i
+                                                   | Error _ -> 0
+                                                 in
+                                                 status id 0)
+                                             | _ -> ());
+                                            loop ()))
+                              in
+                              loop ()
+                          | _ -> false)
+                      | _ -> false)))
+       in
+       Unix._exit (if ok then 0 else 2)
+   | pid ->
+       Unix.close listener;
+       let dir = Filename.temp_file "sshs3b" "" in
+       Sys.remove dir;
+       Unix.mkdir dir 0o755;
+       let src =
+         Printf.sprintf
+           {|@const HOST = utf8:"127.0.0.1"
+@const USER = utf8:"bear"
+@const PASS = utf8:"s3cret"
+@const POUT = utf8:"/out"
+@const PBIG = utf8:"/big"
+@const PMISS = utf8:"/missing"
+@const DATA = utf8:"hello-sftp"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_client_connect(&host: ptr, host_len: u64, port: u32, &out: ptr) -> i32
+@extern sa_std_ssh_auth_password(session: ptr, &user: ptr, user_len: u64, &password: ptr, password_len: u64) -> i32
+@extern sa_std_ssh_sftp_read(session: ptr, &path: ptr, path_len: u64, &out_handle: ptr) -> i32
+@extern sa_std_ssh_sftp_write(session: ptr, &path: ptr, path_len: u64, &data: ptr, data_len: u64) -> i32
+@extern sa_std_ssh_buffer_data(buffer: u64) -> ptr
+@extern sa_std_ssh_buffer_len(buffer: u64) -> u64
+@extern sa_std_ssh_buffer_free(buffer: u64) -> i32
+@extern sa_std_ssh_session_close(session: ptr) -> i32
+@extern sa_print_bytes(msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 128
+    r = call @sa_std_ssh_client_connect(&HOST, 9, %d, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sess = load slot+0 as i64
+    r = call @sa_std_ssh_auth_password(sess, &USER, 4, &PASS, 6)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_sftp_write(sess, &POUT, 4, &DATA, 10)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_sftp_read(sess, &POUT, 4, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    h = load slot+0 as i64
+    l = call @sa_std_ssh_buffer_len(h)
+    c = call @chk(l, 10)
+    cnt = add cnt, c
+    !c
+    !l
+    p = call @sa_std_ssh_buffer_data(h)
+    b = load p+0 as u8
+    c = call @chk(b, 104)
+    cnt = add cnt, c
+    !c
+    !b
+    b = load p+9 as u8
+    c = call @chk(b, 112)
+    cnt = add cnt, c
+    !c
+    !b
+    !p
+    r = call @sa_std_ssh_buffer_free(h)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !h
+    r = call @sa_std_ssh_sftp_read(sess, &PBIG, 4, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    h = load slot+0 as i64
+    l = call @sa_std_ssh_buffer_len(h)
+    c = call @chk(l, 70000)
+    cnt = add cnt, c
+    !c
+    !l
+    p = call @sa_std_ssh_buffer_data(h)
+    q = ptr_add p, 69999
+    b = load q+0 as u8
+    c = call @chk(b, 221)
+    cnt = add cnt, c
+    !c
+    !b
+    !q
+    !p
+    r = call @sa_std_ssh_buffer_free(h)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !h
+    store slot+0, 99 as i64
+    r = call @sa_std_ssh_sftp_read(sess, &PMISS, 8, &slot)
+    c = call @chk(r, 6)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_ssh_sftp_write(sess, &POUT, 70000, &DATA, 10)
+    c = call @chk(r, 1)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_session_close(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !sess
+    !slot
+    done = eq cnt, 16
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    !cnt
+    call @sa_print_bytes(ERR_MSG, 4)
+    return 1
+|}
+           port
+       in
+       (try
+          let m = Compile.load_source ~filename:"<ssh-s3b-asm>" src in
+          ignore (Compile.verify m);
+          let spath = Filename.concat dir "s3b.s" in
+          let opath = Filename.concat dir "s3b.o" in
+          let bpath = Filename.concat dir "s3b.bin" in
+          let oc = open_out spath in
+          output_string oc (Emit_asm.emit_asm m);
+          close_out oc;
+          let build =
+            Sys.command
+              (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+                 opath)
+          in
+          if build <> 0 then
+            report "ssh s3b asm sftp read/write" false "as/ld failed"
+          else begin
+            let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+            let buf = Buffer.create 64 in
+            (try while true do Buffer.add_channel buf ic2 128 done
+             with End_of_file -> ());
+            let status = Unix.close_process_in ic2 in
+            let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+            report "ssh s3b asm sftp read/write"
+              (code = 0 && Buffer.contents buf = "ok\n")
+              (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+          end
+        with e ->
+          report "ssh s3b asm sftp read/write" false (Printexc.to_string e));
+       (try Unix.kill pid Sys.sigkill with _ -> ());
+       (try ignore (Unix.waitpid [] pid) with _ -> ()))
+
 let test_ssh_client () =
   let module T = Ssh_transport in
   let module C = Ssh_core in
@@ -17391,6 +17766,7 @@ let () =
   test_ssh_s2 ();
   test_ssh_s2b ();
   test_ssh_s3a ();
+  test_ssh_s3b ();
   test_ssh_client ();
   test_ssh_server ();
   test_dtls_core ();

@@ -21,7 +21,7 @@ ECDH/ssh-ed25519 hostkey 验签 (H)/密钥派生 A-D/NEWKEYS/
 aes256-gcm@openssh.com seal+open packet 层; hostkey_fingerprint
 (base64 SHA256, 截断 9) 与 auth_password (service+password,
 错密 4) 及 session_close 真实现, e2e 对 interp server 12 项校验。
-ASM S2 keyfile 未加密+exec、S2b 加密钥 (bcrypt_pbkdf+aes256-ctr, 错密/无密回 4) 已真; S3a sftp channel+stat 已真 (subsystem/INIT/VERSION/STAT, miss 回 3); 余 sftp read/write (S3b) 与 server 面 (S4) 仍 probe。
+ASM S2 keyfile 未加密+exec、S2b 加密钥 (bcrypt_pbkdf+aes256-ctr, 错密/无密回 4) 已真; S3a sftp channel+stat 已真 (subsystem/INIT/VERSION/STAT, miss 回 3); S3b sftp read/write 已真 (OPEN/READ 32768 循环/EOF, WRITE|CREAT|TRUNC 32768 分块, CLOSE 收尾, miss 回 6, ASM 读上限 4MiB); 余 server 面 (S4) 仍 probe。
 interp probe 剩余约 29 (quic18/http3 11)。
 keyring interp 已真实现 (C stub dlopen libsecret-1.so.0, 假库夹具
 19 项校验, 本机无 libsecret 时 available=0/unsupported=8 与 sci
