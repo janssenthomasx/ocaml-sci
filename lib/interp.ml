@@ -352,6 +352,14 @@ type interp = {
   http_sreqs : (int, http_sreq) Hashtbl.t;
   http_sresps : (int, http_sresp) Hashtbl.t;
   http_sws : (int, Unix.file_descr * string ref * bool ref) Hashtbl.t;
+  netx_initialized : bool ref;
+  netx_capacity : int ref;
+  netx_reactors : int ref;
+  netx_listener : Unix.file_descr option ref;
+  netx_listened : bool ref;
+  netx_slots : (int, Unix.file_descr * int ref * string ref) Hashtbl.t;
+  netx_queue : (int * int * int * int * string) list ref;
+  netx_next_slot : int ref;
   env_overrides : (string, string option) Hashtbl.t;
   fs_files : (int, (Unix.file_descr * string)) Hashtbl.t;
   fs_metas : (int, fs_meta) Hashtbl.t;
@@ -449,6 +457,14 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       http_sreqs = Hashtbl.create 8;
       http_sresps = Hashtbl.create 8;
       http_sws = Hashtbl.create 8;
+      netx_initialized = ref false;
+      netx_capacity = ref 0;
+      netx_reactors = ref 0;
+      netx_listener = ref None;
+      netx_listened = ref false;
+      netx_slots = Hashtbl.create 16;
+      netx_queue = ref [];
+      netx_next_slot = ref 1;
       env_overrides = Hashtbl.create 16;
       fs_files = Hashtbl.create 16;
       fs_metas = Hashtbl.create 16;
@@ -11352,6 +11368,291 @@ and call_builtin it name args =
             Hashtbl.remove it.probe_buffers h;
             VInt 0L
         | _ -> VInt (-22L)
+      end
+
+  | "sa_netx_init" ->
+      let cap = to_int64 (need 0) in
+      let reactors = Int64.to_int (to_int64 (need 1)) in
+      if cap = 0L || reactors = 0 || !(it.netx_initialized)
+         || Int64.compare cap 4294967295L > 0 || Int64.compare cap 0L < 0
+      then VInt 1L
+      else begin
+        it.netx_initialized := true;
+        it.netx_capacity := Int64.to_int cap;
+        it.netx_reactors := reactors;
+        it.netx_listener := None;
+        it.netx_listened := false;
+        Hashtbl.clear it.netx_slots;
+        it.netx_queue := [];
+        it.netx_next_slot := 1;
+        VInt 0L
+      end
+  | "sa_netx_listen" ->
+      if not !(it.netx_initialized) then VInt 2L
+      else if !(it.netx_listened) then VInt 1L
+      else begin
+        let hlen = Int64.to_int (to_int64 (need 1)) in
+        let port = Int64.to_int (to_int64 (need 2)) land 0xFFFF in
+        if hlen < 0 || (hlen > 0 && to_int64 (need 0) = 0L) then VInt 1L
+        else begin
+          let host =
+            if hlen = 0 then "0.0.0.0" else bytes_of_ptr it (need 0) hlen
+          in
+          if String.contains host '\000' then VInt 1L
+          else
+            try
+              let addr =
+                if host = "0.0.0.0" then Unix.inet_addr_any
+                else (Unix.gethostbyname host).Unix.h_addr_list.(0)
+              in
+              let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+              Unix.setsockopt fd Unix.SO_REUSEADDR true;
+              Unix.bind fd (Unix.ADDR_INET (addr, port));
+              Unix.listen fd 128;
+              it.netx_listener := Some fd;
+              it.netx_listened := true;
+              VInt 0L
+            with _ -> VInt 7L
+        end
+      end
+  | "sa_netx_recv_ticket" ->
+      let reactor = Int64.to_int (to_int64 (need 0)) in
+      if to_int64 (need 1) = 0L then VInt 1L
+      else if not !(it.netx_initialized) || reactor < 0
+              || reactor >= !(it.netx_reactors) then VInt 2L
+      else begin
+        let enqueue t = it.netx_queue := !(it.netx_queue) @ [ t ] in
+        let classify _slot proto_ref buf =
+          let lower = String.lowercase_ascii buf in
+          let is_http =
+            List.exists
+              (fun m ->
+                 String.length buf >= String.length m
+                 && String.sub buf 0 (String.length m) = m)
+              [ "GET "; "POST "; "PUT "; "DELETE "; "HEAD "; "OPTIONS ";
+                "PATCH " ]
+          in
+          if !proto_ref = 2 then begin
+            (* websocket frame: unmask payload *)
+            if String.length buf >= 2 then begin
+              let b1 = Char.code buf.[1] in
+              let masked = b1 land 0x80 <> 0 in
+              let len0 = b1 land 0x7F in
+              let (plen, hdr) =
+                if len0 < 126 then (len0, 2)
+                else if len0 = 126 && String.length buf >= 4 then
+                  ((Char.code buf.[2] lsl 8) lor Char.code buf.[3], 4)
+                else if String.length buf >= 10 then
+                  (Int64.to_int
+                     (read_bytes_le (Bytes.of_string buf) 2L 8), 10)
+                else (0, String.length buf)
+              in
+              let hdr = if masked then hdr + 4 else hdr in
+              let avail = max 0 (min plen (String.length buf - hdr)) in
+              let payload = Bytes.of_string (String.sub buf hdr avail) in
+              if masked then
+                for i = 0 to avail - 1 do
+                  Bytes.set payload i
+                    (Char.chr
+                       (Char.code (Bytes.get payload i)
+                        lxor Char.code buf.[hdr - 4 + (i mod 4)]))
+                done;
+              let rest =
+                if hdr + plen < String.length buf then
+                  String.sub buf (hdr + plen)
+                    (String.length buf - hdr - plen)
+                else ""
+              in
+              (2, 4, (if masked then 8 else 0), Bytes.to_string payload, rest)
+            end else (2, 4, 0, buf, "")
+          end
+          else if is_http then begin
+            let upgrade =
+              find_sub lower "upgrade: websocket" 0 >= 0
+              || find_sub lower "upgrade:websocket" 0 >= 0
+            in
+            if upgrade then begin
+              proto_ref := 2;
+              (2, 3, 2, buf, "")
+            end else (1, 2, 0, buf, "")
+          end
+          else begin
+            proto_ref := 3;
+            (3, 5, 0, buf, "")
+          end
+        in
+        let rec wait_ticket () =
+          match !(it.netx_queue) with
+          | t :: rest ->
+              it.netx_queue := rest;
+              Some t
+          | [] ->
+              if not !(it.netx_initialized) then None
+              else begin
+                let fds = ref [] in
+                (match !(it.netx_listener) with
+                 | Some fd -> fds := fd :: !fds
+                 | None -> ());
+                Hashtbl.iter
+                  (fun _ (fd, _, _) -> fds := fd :: !fds) it.netx_slots;
+                if !fds = [] then None
+                else begin
+                  let (ready, _, _) =
+                    try Unix.select !fds [] [] (-1.0)
+                    with _ -> ([], [], [])
+                  in
+                  List.iter
+                    (fun fd ->
+                       match !(it.netx_listener) with
+                       | Some lfd when fd = lfd ->
+                           (try
+                              let (cfd, _) = Unix.accept lfd in
+                              if Hashtbl.length it.netx_slots
+                                 >= !(it.netx_capacity)
+                              then Unix.close cfd
+                              else begin
+                                let slot = !(it.netx_next_slot) in
+                                incr it.netx_next_slot;
+                                Hashtbl.replace it.netx_slots slot
+                                  (cfd, ref 1, ref "");
+                                enqueue (slot, 1, 1, 0, "")
+                              end
+                            with _ -> ())
+                       | _ ->
+                           let found = ref None in
+                           Hashtbl.iter
+                             (fun slot (sfd, proto_ref, buf_ref) ->
+                                if sfd = fd then
+                                  found := Some (slot, proto_ref, buf_ref))
+                             it.netx_slots;
+                           (match !found with
+                            | None -> ()
+                            | Some (slot, proto_ref, buf_ref) ->
+                                let chunk = Bytes.create 4096 in
+                                let n =
+                                  try Unix.recv fd chunk 0 4096 []
+                                  with _ -> 0
+                                in
+                                if n <= 0 then begin
+                                  Hashtbl.remove it.netx_slots slot;
+                                  (try Unix.close fd with _ -> ());
+                                  enqueue (slot, 6, !proto_ref, 4, "")
+                                end else begin
+                                  let data =
+                                    !buf_ref ^ Bytes.sub_string chunk 0 n
+                                  in
+                                  let (proto, op, flags, payload, rest) =
+                                    classify slot proto_ref data
+                                  in
+                                  buf_ref := rest;
+                                  let payload =
+                                    if String.length payload > 4096 then
+                                      String.sub payload 0 4096
+                                    else payload
+                                  in
+                                  enqueue (slot, op, proto, flags, payload)
+                                end))
+                    ready;
+                  wait_ticket ()
+                end
+              end
+        in
+        match wait_ticket () with
+        | None -> VInt 3L
+        | Some (slot, op, proto, flags, payload) ->
+            let out = need 1 in
+            let pid = !(it.next_block) in
+            incr it.next_block;
+            Hashtbl.replace it.blocks pid (Bytes.of_string payload);
+            let store off ty v =
+              match out with
+              | VPtr (b, o) ->
+                  mem_store it (VPtr (b, Int64.add o (Int64.of_int off)))
+                    ty v
+              | _ -> ()
+            in
+            store 0 U32 (VInt (Int64.of_int slot));
+            store 4 U16 (VInt (Int64.of_int op));
+            store 6 U8 (VInt (Int64.of_int proto));
+            store 7 U8 (VInt (Int64.of_int flags));
+            store 8 U64 (VPtr (pid, 0L));
+            store 16 U32 (VInt (Int64.of_int (String.length payload)));
+            store 20 U32 (VInt 0L);
+            VInt 0L
+      end
+  | "sa_netx_push_outbound" | "sa_netx_broadcast" ->
+      let reactor = Int64.to_int (to_int64 (need 0)) in
+      if not !(it.netx_initialized) || reactor < 0
+         || reactor >= !(it.netx_reactors) then VInt 2L
+      else begin
+        let (slots, msg, mlen) =
+          if name = "sa_netx_push_outbound" then
+            ([ Int64.to_int (to_int64 (need 1)) ], need 2,
+             Int64.to_int (to_int64 (need 3)))
+          else begin
+            let n = Int64.to_int (to_int64 (need 2)) in
+            let ids =
+              if n <= 0 then []
+              else begin
+                let raw = bytes_of_ptr it (need 1) (n * 4) in
+                List.init n (fun i ->
+                    Int64.to_int
+                      (read_bytes_le (Bytes.of_string raw)
+                         (Int64.of_int (i * 4)) 4))
+              end
+            in
+            (ids, need 3, Int64.to_int (to_int64 (need 4)))
+          end
+        in
+        if mlen < 0 || (mlen > 0 && to_int64 msg = 0L) then VInt 1L
+        else begin
+          let data = if mlen = 0 then "" else bytes_of_ptr it msg mlen in
+          let bad = ref false in
+          List.iter
+            (fun slot ->
+               match Hashtbl.find_opt it.netx_slots slot with
+               | None -> bad := true
+               | Some (fd, _, _) ->
+                   let rec send_all off =
+                     if off < String.length data then begin
+                       let n =
+                         Unix.send fd (Bytes.of_string data) off
+                           (String.length data - off) []
+                       in
+                       send_all (off + n)
+                     end
+                   in
+                   (try send_all 0 with _ -> bad := true))
+            slots;
+          if !bad then VInt 2L else VInt 0L
+        end
+      end
+  | "sa_netx_close_slot" ->
+      if not !(it.netx_initialized) then VInt 2L
+      else begin
+        let slot = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.netx_slots slot with
+        | None -> VInt 2L
+        | Some (fd, _, _) ->
+            Hashtbl.remove it.netx_slots slot;
+            (try Unix.close fd with _ -> ());
+            VInt 0L
+      end
+  | "sa_netx_shutdown" ->
+      if not !(it.netx_initialized) then VInt 0L
+      else begin
+        (match !(it.netx_listener) with
+         | Some fd -> (try Unix.close fd with _ -> ())
+         | None -> ());
+        Hashtbl.iter
+          (fun _ (fd, _, _) -> try Unix.close fd with _ -> ())
+          it.netx_slots;
+        Hashtbl.clear it.netx_slots;
+        it.netx_queue := [];
+        it.netx_listener := None;
+        it.netx_listened := false;
+        it.netx_initialized := false;
+        VInt 0L
       end
   | "sa_std_http2_client_request" | "sa_std_http2_client_request_with_settings" ->
       (* no nghttp2 backend: matches sci when libnghttp2 is unavailable *)
