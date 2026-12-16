@@ -1932,7 +1932,10 @@ and exec_body it fsig args =
            else if op_is_compare op then I1
            else if op_is_conversion op then
              (match target_ty with Some t -> t | None -> value_ty a)
-           else value_ty a
+           else
+             (match value_ty a with
+              | U8 | U16 | U32 | U64 -> U64
+              | _ -> I64)
          in
          set_reg frame dst (eval_op op av bv cv target_ty ~lhs_ty:(value_ty a));
          set_ty dst dst_ty;
