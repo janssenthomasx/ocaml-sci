@@ -4169,6 +4169,341 @@ let yaml_register it root =
 
 let yaml_doc_of it h = Hashtbl.find_opt it.yaml_docs h
 
+(* sa_yaml write side: new/set/push/remove/stringify/to_json mirroring
+   sa_yaml.zig y05. Path segments split on plain dots; set creates
+   intermediate tables and replaces, push appends creating the array,
+   remove deletes a key or numeric array element. *)
+let yaml_walk_parent root segs =
+  let cursor = ref root in
+  let status = ref 0 in
+  List.iter
+    (fun seg ->
+       if !status = 0 then begin
+         if (!cursor).tk = 7 then begin
+           match List.assoc_opt seg !((!cursor).ttab) with
+           | Some v -> cursor := v
+           | None ->
+               let t = new_tval 7 in
+               (!cursor).ttab := !((!cursor).ttab) @ [ (seg, t) ];
+               cursor := t
+         end else if (!cursor).tk = 6 then begin
+           match yaml_parse_index seg with
+           | None -> status := 1
+           | Some idx ->
+               if idx >= Int64.of_int (List.length !((!cursor).ta)) then
+                 status := 3
+               else cursor := List.nth !((!cursor).ta) (Int64.to_int idx)
+         end else status := 1
+       end)
+    segs;
+  if !status <> 0 then Error !status
+  else if (!cursor).tk <> 7 then Error 1
+  else Ok !cursor
+
+let yaml_parent_segs segs = List.rev (List.tl (List.rev segs))
+let yaml_last_seg segs = List.hd (List.rev segs)
+
+let yaml_set_value doc path value =
+  if path = "" then 1
+  else begin
+    let segs = String.split_on_char '.' path in
+    match yaml_walk_parent doc.td_root (yaml_parent_segs segs) with
+    | Error code -> code
+    | Ok parent ->
+        let key = yaml_last_seg segs in
+        if List.mem_assoc key !(parent.ttab) then
+          parent.ttab :=
+            List.map
+              (fun (k, v) -> if k = key then (k, value) else (k, v))
+              !(parent.ttab)
+        else parent.ttab := !(parent.ttab) @ [ (key, value) ];
+        doc.td_ser := "";
+        0
+  end
+
+let yaml_push_value doc path value =
+  if path = "" then 1
+  else begin
+    let blocked =
+      match yaml_resolve doc.td_root path with
+      | Some existing -> existing.tk <> 6
+      | None -> false
+    in
+    if blocked then 1
+    else begin
+      let segs = String.split_on_char '.' path in
+      match yaml_walk_parent doc.td_root (yaml_parent_segs segs) with
+      | Error code -> code
+      | Ok parent ->
+          let key = yaml_last_seg segs in
+          (match List.assoc_opt key !(parent.ttab) with
+           | Some arr -> arr.ta := !(arr.ta) @ [ value ]
+           | None ->
+               let arr = new_tval 6 in
+               arr.ta := [ value ];
+               parent.ttab := !(parent.ttab) @ [ (key, arr) ]);
+          doc.td_ser := "";
+          0
+    end
+  end
+
+let yaml_remove_at doc path =
+  if path = "" then 1
+  else begin
+    let segs = String.split_on_char '.' path in
+    let cursor = ref doc.td_root in
+    let status = ref 0 in
+    List.iter
+      (fun seg ->
+         if !status = 0 then begin
+           if (!cursor).tk = 7 then begin
+             match List.assoc_opt seg !((!cursor).ttab) with
+             | Some v -> cursor := v
+             | None -> status := 3
+           end else if (!cursor).tk = 6 then begin
+             match yaml_parse_index seg with
+             | None -> status := 1
+             | Some idx ->
+                 if idx >= Int64.of_int (List.length !((!cursor).ta)) then
+                   status := 3
+                 else cursor := List.nth !((!cursor).ta) (Int64.to_int idx)
+           end else status := 1
+         end)
+      (yaml_parent_segs segs);
+    if !status <> 0 then !status
+    else begin
+      let last = yaml_last_seg segs in
+      if (!cursor).tk = 7 then begin
+        if List.mem_assoc last !((!cursor).ttab) then begin
+          (!cursor).ttab :=
+            List.filter (fun (k, _) -> k <> last) !((!cursor).ttab);
+          doc.td_ser := "";
+          0
+        end else 3
+      end else if (!cursor).tk = 6 then begin
+        match yaml_parse_index last with
+        | None -> 1
+        | Some idx ->
+            if idx >= Int64.of_int (List.length !((!cursor).ta)) then 3
+            else begin
+              (!cursor).ta :=
+                List.filteri
+                  (fun k _ -> k <> Int64.to_int idx)
+                  !((!cursor).ta);
+              doc.td_ser := "";
+              0
+            end
+      end else 1
+    end
+  end
+
+let yaml_plain_safe s is_key =
+  let n = String.length s in
+  if n = 0 then false
+  else if y_is_null s then false
+  else if
+    List.mem s [ "true"; "True"; "TRUE"; "false"; "False"; "FALSE" ]
+  then false
+  else if y_int_syntax s <> None then false
+  else if y_parse_float s <> None then false
+  else if is_key && s = "<<" then false
+  else begin
+    let c0 = s.[0] in
+    if y_is_indicator c0 || c0 = '\'' || c0 = '"' then false
+    else if (c0 = '-' || c0 = '?') && (n = 1 || s.[1] = ' ') then false
+    else if c0 = ':' then false
+    else if s.[0] = ' ' || s.[n - 1] = ' ' || s.[n - 1] = ':' then false
+    else begin
+      let ok = ref true in
+      String.iter
+        (fun c ->
+           let code = Char.code c in
+           if code < 0x20 || code = 0x7F || c = '\t' then ok := false)
+        s;
+      if not !ok then false
+      else if
+        let found = ref false in
+        for i = 0 to n - 2 do
+          if s.[i] = ':' && s.[i + 1] = ' ' then found := true;
+          if s.[i] = ' ' && s.[i + 1] = '#' then found := true
+        done;
+        !found
+      then false
+      else if is_key && String.contains s ':' then false
+      else true
+    end
+  end
+
+let yaml_write_string buf s is_key =
+  if yaml_plain_safe s is_key then Buffer.add_string buf s
+  else begin
+    Buffer.add_char buf '"';
+    String.iter
+      (fun c ->
+         match c with
+         | '"' -> Buffer.add_string buf "\\\""
+         | '\\' -> Buffer.add_string buf "\\\\"
+         | '\n' -> Buffer.add_string buf "\\n"
+         | '\r' -> Buffer.add_string buf "\\r"
+         | '\t' -> Buffer.add_string buf "\\t"
+         | '\000' -> Buffer.add_string buf "\\0"
+         | _ ->
+             let code = Char.code c in
+             if code < 0x20 || code = 0x7F then
+               Buffer.add_string buf (Printf.sprintf "\\x%02X" code)
+             else Buffer.add_char buf c)
+      s;
+    Buffer.add_char buf '"'
+  end
+
+let yaml_write_float buf v =
+  if v <> v then Buffer.add_string buf ".nan"
+  else if v = infinity then Buffer.add_string buf ".inf"
+  else if v = neg_infinity then Buffer.add_string buf "-.inf"
+  else
+    match json_f64_text v with
+    | Some text ->
+        Buffer.add_string buf text;
+        if
+          not
+            (String.contains text '.' || String.contains text 'e'
+             || String.contains text 'E')
+        then Buffer.add_string buf ".0"
+    | None -> Buffer.add_string buf ".nan"
+
+let yaml_write_scalar buf v =
+  match v.tk with
+  | 2 -> Buffer.add_string buf (if v.tb then "true" else "false")
+  | 3 -> Buffer.add_string buf (Int64.to_string v.ti)
+  | 4 -> yaml_write_float buf v.tf
+  | 5 -> yaml_write_string buf v.ts false
+  | 6 -> Buffer.add_string buf "[]"
+  | 7 -> Buffer.add_string buf "{}"
+  | _ -> Buffer.add_string buf "null"
+
+let rec yaml_emit_mapping buf table indent =
+  List.iter
+    (fun (k, v) ->
+       Buffer.add_string buf (String.make indent ' ');
+       yaml_write_string buf k true;
+       Buffer.add_char buf ':';
+       match v.tk with
+       | 7 ->
+           if !(v.ttab) = [] then Buffer.add_string buf " {}\n"
+           else begin
+             Buffer.add_char buf '\n';
+             yaml_emit_mapping buf v (indent + 2)
+           end
+       | 6 ->
+           if !(v.ta) = [] then Buffer.add_string buf " []\n"
+           else begin
+             Buffer.add_char buf '\n';
+             yaml_emit_sequence buf v (indent + 2)
+           end
+       | _ ->
+           Buffer.add_char buf ' ';
+           yaml_write_scalar buf v;
+           Buffer.add_char buf '\n')
+    !(table.ttab)
+
+and yaml_emit_sequence buf arr indent =
+  List.iter
+    (fun item ->
+       Buffer.add_string buf (String.make indent ' ');
+       match item.tk with
+       | 7 ->
+           if !(item.ttab) = [] then Buffer.add_string buf "- {}\n"
+           else begin
+             Buffer.add_string buf "-\n";
+             yaml_emit_mapping buf item (indent + 2)
+           end
+       | 6 ->
+           if !(item.ta) = [] then Buffer.add_string buf "- []\n"
+           else begin
+             Buffer.add_string buf "-\n";
+             yaml_emit_sequence buf item (indent + 2)
+           end
+       | _ ->
+           Buffer.add_string buf "- ";
+           yaml_write_scalar buf item;
+           Buffer.add_char buf '\n')
+    !(arr.ta)
+
+let yaml_stringify_doc doc =
+  let buf = Buffer.create 256 in
+  let root = doc.td_root in
+  (match root.tk with
+   | 7 ->
+       if !(root.ttab) = [] then Buffer.add_string buf "{}\n"
+       else yaml_emit_mapping buf root 0
+   | 6 ->
+       if !(root.ta) = [] then Buffer.add_string buf "[]\n"
+       else yaml_emit_sequence buf root 0
+   | _ ->
+       yaml_write_scalar buf root;
+       Buffer.add_char buf '\n');
+  Buffer.contents buf
+
+exception Yaml_nonfinite
+
+let yaml_write_json_string buf s =
+  Buffer.add_char buf '"';
+  String.iter
+    (fun c ->
+       match c with
+       | '"' -> Buffer.add_string buf "\\\""
+       | '\\' -> Buffer.add_string buf "\\\\"
+       | '\n' -> Buffer.add_string buf "\\n"
+       | '\r' -> Buffer.add_string buf "\\r"
+       | '\t' -> Buffer.add_string buf "\\t"
+       | '\008' -> Buffer.add_string buf "\\b"
+       | '\012' -> Buffer.add_string buf "\\f"
+       | _ ->
+           let code = Char.code c in
+           if code < 0x20 then
+             Buffer.add_string buf (Printf.sprintf "\\u%04X" code)
+           else Buffer.add_char buf c)
+    s;
+  Buffer.add_char buf '"'
+
+let rec yaml_emit_json buf v =
+  match v.tk with
+  | 1 -> Buffer.add_string buf "null"
+  | 2 -> Buffer.add_string buf (if v.tb then "true" else "false")
+  | 3 -> Buffer.add_string buf (Int64.to_string v.ti)
+  | 4 ->
+      if v.tf <> v.tf || v.tf = infinity || v.tf = neg_infinity then
+        raise Yaml_nonfinite;
+      yaml_write_float buf v.tf
+  | 5 -> yaml_write_json_string buf v.ts
+  | 6 ->
+      Buffer.add_char buf '[';
+      List.iteri
+        (fun idx item ->
+           if idx > 0 then Buffer.add_char buf ',';
+           yaml_emit_json buf item)
+        !(v.ta);
+      Buffer.add_char buf ']'
+  | 7 ->
+      Buffer.add_char buf '{';
+      List.iteri
+        (fun idx (k, item) ->
+           if idx > 0 then Buffer.add_char buf ',';
+           yaml_write_json_string buf k;
+           Buffer.add_char buf ':';
+           yaml_emit_json buf item)
+        !(v.ttab);
+      Buffer.add_char buf '}'
+  | _ -> raise Yaml_nonfinite
+
+let yaml_to_json_doc doc =
+  let buf = Buffer.create 256 in
+  try
+    yaml_emit_json buf doc.td_root;
+    Ok (Buffer.contents buf)
+  with Yaml_nonfinite -> Error ()
+
+
 
 let crc32_of_string data =
   let crc = ref 0xFFFFFFFFL in
@@ -16916,6 +17251,137 @@ and call_builtin it name args =
                          end
                        end)
                 with _ -> VInt 1L))
+      end
+  | "sa_yaml_new" ->
+      it.yaml_err := "";
+      VInt (Int64.of_int (yaml_register it (new_tval 7)))
+  | "sa_yaml_set_string" | "sa_yaml_array_push_string" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match yaml_doc_of it h with
+       | None -> VInt 2L
+       | Some doc ->
+           let plen = Int64.to_int (to_int64 (need 2)) in
+           let vlen = Int64.to_int (to_int64 (need 4)) in
+           if plen < 0 || (plen > 0 && to_int64 (need 1) = 0L) then VInt 1L
+           else if vlen < 0 || (vlen > 0 && to_int64 (need 3) = 0L) then
+             VInt 1L
+           else
+             (try
+                let path = bytes_of_ptr it (need 1) plen in
+                let raw = bytes_of_ptr it (need 3) vlen in
+                let v = new_tval 5 in
+                v.ts <- raw;
+                VInt
+                  (Int64.of_int
+                     (if name = "sa_yaml_set_string" then
+                        yaml_set_value doc path v
+                      else yaml_push_value doc path v))
+              with _ -> VInt 1L))
+  | "sa_yaml_set_i64" | "sa_yaml_set_f64" | "sa_yaml_set_bool"
+  | "sa_yaml_array_push_i64" | "sa_yaml_array_push_f64"
+  | "sa_yaml_array_push_bool" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match yaml_doc_of it h with
+       | None -> VInt 2L
+       | Some doc ->
+           let plen = Int64.to_int (to_int64 (need 2)) in
+           if plen < 0 || (plen > 0 && to_int64 (need 1) = 0L) then VInt 1L
+           else
+             (try
+                let path = bytes_of_ptr it (need 1) plen in
+                let is_set =
+                  name = "sa_yaml_set_i64" || name = "sa_yaml_set_f64"
+                  || name = "sa_yaml_set_bool"
+                in
+                let v =
+                  if
+                    name = "sa_yaml_set_i64"
+                    || name = "sa_yaml_array_push_i64"
+                  then begin
+                    let v = new_tval 3 in
+                    v.ti <- to_int64 (need 3);
+                    v
+                  end else if
+                    name = "sa_yaml_set_f64"
+                    || name = "sa_yaml_array_push_f64"
+                  then begin
+                    let v = new_tval 4 in
+                    v.tf <- to_float (need 3);
+                    v
+                  end else begin
+                    let v = new_tval 2 in
+                    v.tb <-
+                      Int64.logand (to_int64 (need 3)) 0xFFFFFFFFL <> 0L;
+                    v
+                  end
+                in
+                VInt
+                  (Int64.of_int
+                     (if is_set then yaml_set_value doc path v
+                      else yaml_push_value doc path v))
+              with _ -> VInt 1L))
+  | "sa_yaml_set_null" | "sa_yaml_set_table" | "sa_yaml_array_push_null"
+  | "sa_yaml_array_push_table" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match yaml_doc_of it h with
+       | None -> VInt 2L
+       | Some doc ->
+           let plen = Int64.to_int (to_int64 (need 2)) in
+           if plen < 0 || (plen > 0 && to_int64 (need 1) = 0L) then VInt 1L
+           else
+             (try
+                let path = bytes_of_ptr it (need 1) plen in
+                let v =
+                  if
+                    name = "sa_yaml_set_table"
+                    || name = "sa_yaml_array_push_table"
+                  then new_tval 7
+                  else new_tval 1
+                in
+                VInt
+                  (Int64.of_int
+                     (if
+                        name = "sa_yaml_set_null"
+                        || name = "sa_yaml_set_table"
+                      then yaml_set_value doc path v
+                      else yaml_push_value doc path v))
+              with _ -> VInt 1L))
+  | "sa_yaml_remove" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match yaml_doc_of it h with
+       | None -> VInt 2L
+       | Some doc ->
+           let plen = Int64.to_int (to_int64 (need 2)) in
+           if plen < 0 || (plen > 0 && to_int64 (need 1) = 0L) then VInt 1L
+           else
+             (try
+                let path = bytes_of_ptr it (need 1) plen in
+                VInt (Int64.of_int (yaml_remove_at doc path))
+              with _ -> VInt 1L))
+  | "sa_yaml_stringify" | "sa_yaml_to_json" ->
+      if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) Ptr null_ptr;
+        mem_store it (need 2) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match yaml_doc_of it h with
+         | None -> VInt 2L
+         | Some doc ->
+             if name = "sa_yaml_stringify" then begin
+               let text = yaml_stringify_doc doc in
+               doc.td_ser := text;
+               toml_out_str it (need 1) (need 2) text;
+               VInt 0L
+             end else
+               (match yaml_to_json_doc doc with
+                | Ok text ->
+                    doc.td_ser := text;
+                    toml_out_str it (need 1) (need 2) text;
+                    VInt 0L
+                | Error () ->
+                    it.yaml_err :=
+                      "yaml: non-finite number cannot be represented in JSON";
+                    VInt 1L))
       end
   | "sa_toml_parse" ->
       it.toml_err := "";
