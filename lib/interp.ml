@@ -2069,10 +2069,11 @@ let rec parse_ipv6_ascii s =
   let finish groups =
     if List.length groups <> 8 then None
     else
+      (* sci stores segments as native (little-endian) u16 values *)
       Some
         (String.init 16 (fun i ->
            let g = List.nth groups (i / 2) in
-           Char.chr (if i mod 2 = 0 then g lsr 8 else g land 0xFF)))
+           Char.chr (if i mod 2 = 0 then g land 0xFF else g lsr 8)))
   in
   let dbl = split_dbl s in
   if dbl >= 0 && split_dbl_from s (dbl + 2) >= 0 then None
@@ -2197,7 +2198,7 @@ and expand_ipv6_tail parts =
 
 let format_ipv6_bytes bytes16 =
   let seg i =
-    (Char.code bytes16.[2 * i] lsl 8) lor Char.code bytes16.[2 * i + 1]
+    (Char.code bytes16.[2 * i + 1] lsl 8) lor Char.code bytes16.[2 * i]
   in
   let segs = List.init 8 seg in
   (* ipv4-mapped ::ffff:a.b.c.d *)
@@ -2206,10 +2207,10 @@ let format_ipv6_bytes bytes16 =
     List.nth segs 3 = 0 && List.nth segs 4 = 0 && List.nth segs 5 = 0xFFFF
   in
   if is_mapped then
-    "::ffff:" ^ string_of_int (Char.code bytes16.[12]) ^ "."
-    ^ string_of_int (Char.code bytes16.[13]) ^ "."
-    ^ string_of_int (Char.code bytes16.[14]) ^ "."
-    ^ string_of_int (Char.code bytes16.[15])
+    "::ffff:" ^ string_of_int (Char.code bytes16.[13]) ^ "."
+    ^ string_of_int (Char.code bytes16.[12]) ^ "."
+    ^ string_of_int (Char.code bytes16.[15]) ^ "."
+    ^ string_of_int (Char.code bytes16.[14])
   else begin
     (* longest run of >=2 zero segments (first) *)
     let best_start = ref (-1) and best_len = ref 0 in
