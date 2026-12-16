@@ -1431,17 +1431,69 @@ let verify_func module_ fsig =
      walk 0
    end);
   let arrivals = Array.make nblocks 0 in
-  let queue = Queue.create () in
+  (* worklist as a min-heap by block index: processing in near-topological
+     order prevents join blocks from being evaluated before all forward
+     predecessors have arrived (structured if/else joins) *)
+  let heap : int array ref = ref [||] in
   let inqueue = Array.make nblocks false in
   let enqueue b =
     if not inqueue.(b) then begin
       inqueue.(b) <- true;
-      Queue.add b queue
+      let h = !heap in
+      let n = Array.length h in
+      let h =
+        if n = 0 then [| b |]
+        else begin
+          let h2 = Array.make (n + 1) 0 in
+          Array.blit h 0 h2 0 n;
+          h2.(n) <- b;
+          let i = ref n in
+          while !i > 0 do
+            let par = (!i - 1) / 2 in
+            if h2.(par) <= h2.(!i) then i := -1
+            else begin
+              let t = h2.(par) in
+              h2.(par) <- h2.(!i);
+              h2.(!i) <- t;
+              i := par
+            end
+          done;
+          h2
+        end
+      in
+      heap := h
     end
   in
+  let dequeue () =
+    let h = !heap in
+    let n = Array.length h in
+    let top = h.(0) in
+    if n = 1 then heap := [||]
+    else begin
+      let h2 = Array.make (n - 1) 0 in
+      Array.blit h 1 h2 0 (n - 1);
+      h2.(0) <- h.(n - 1);
+      let rec down i =
+        let l = 2 * i + 1 in
+        let r = l + 1 in
+        let smallest = ref i in
+        if l < n - 1 && h2.(l) < h2.(!smallest) then smallest := l;
+        if r < n - 1 && h2.(r) < h2.(!smallest) then smallest := r;
+        if !smallest <> i then begin
+          let t = h2.(i) in
+          h2.(i) <- h2.(!smallest);
+          h2.(!smallest) <- t;
+          down !smallest
+        end
+      in
+      down 0;
+      heap := h2
+    end;
+    top
+  in
   if nblocks > 0 then enqueue 0;
-  while not (Queue.is_empty queue) do
-    let b = Queue.pop queue in
+  while Array.length !heap > 0 do
+    let b = dequeue () in
     inqueue.(b) <- false;
     incr stat_blocks;
     (match in_states.(b) with
