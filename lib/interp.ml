@@ -1141,13 +1141,14 @@ let json_writer_finished it h =
 let jw_append w t = w.jw_buf := !(w.jw_buf) ^ t
 
 let jw_sep w =
+  (* separator before a value: consumes a pending object key, or emits
+     array element separator (comma/indent) and counts the element *)
   match !(w.jw_stack) with
-  | [] -> true
+  | [] -> ()
   | top :: _ ->
       if top = 7 && w.jw_pending then begin
-        w.jw_pending <- false;
-        false
-      end else begin
+        w.jw_pending <- false
+      end else if top = 6 then begin
         let count = match !(w.jw_counts) with c :: _ -> c | [] -> 0 in
         if count > 0 then jw_append w ",";
         if w.jw_ws <> 0 then begin
@@ -1155,24 +1156,21 @@ let jw_sep w =
           let depth = List.length !(w.jw_stack) in
           jw_append w (String.concat "" (List.init depth (fun _ -> json_indent_unit w.jw_ws)))
         end;
-        true
+        (match !(w.jw_counts) with
+         | c :: rest -> w.jw_counts := (c + 1) :: rest
+         | [] -> ())
       end
 
-let jw_after_value w consumed_pending =
+let jw_after_value w =
   w.jw_started <- true;
   match !(w.jw_stack) with
   | [] -> w.jw_complete <- true
-  | _ ->
-      if not consumed_pending then begin
-        match !(w.jw_counts) with
-        | c :: rest -> w.jw_counts := (c + 1) :: rest
-        | [] -> ()
-      end
+  | _ -> ()
 
 let jw_write_scalar w text =
-  let consumed = jw_sep w in
+  jw_sep w;
   jw_append w text;
-  jw_after_value w consumed
+  jw_after_value w
 
 let jw_write_string_text w data =
   if w.jw_str_arr then begin
@@ -9377,18 +9375,12 @@ and call_builtin it name args =
        | Some w ->
            if w.jw_complete && !(w.jw_stack) = [] then VInt 1L
            else if name = "sa_json_writer_begin_object" || name = "sa_json_writer_begin_array" then begin
-             let has_parent = !(w.jw_stack) <> [] in
-             let consumed = jw_sep w in
+             jw_sep w;
              jw_append w (if name = "sa_json_writer_begin_object" then "{" else "[");
              w.jw_stack := (if name = "sa_json_writer_begin_object" then 7 else 6) :: !(w.jw_stack);
              w.jw_counts := 0 :: !(w.jw_counts);
              w.jw_started <- true;
              w.jw_complete <- false;
-             if has_parent && not consumed then begin
-               match !(w.jw_counts) with
-               | c0 :: pc :: rest -> w.jw_counts := c0 :: (pc + 1) :: rest
-               | _ -> ()
-             end;
              VInt 0L
            end else begin
              let text =
