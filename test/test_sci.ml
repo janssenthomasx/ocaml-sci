@@ -2775,6 +2775,196 @@ L_N:\n\
     call @sa_print_bytes(&ERR_MSG, 4)\n\
     return 1\n"
 
+let jsonstream_src =
+  prog
+    "@extern sa_json_stream_new(&bytes: ptr, len: u64) -> u64\n\
+@extern sa_json_stream_next(s: u64) -> u32\n\
+@extern sa_json_stream_get_slice_ptr(s: u64) -> ptr\n\
+@extern sa_json_stream_get_slice_len(s: u64) -> u64\n\
+@extern sa_json_stream_free(s: u64) -> i32\n\
+@extern sa_json_scanner_new(&out: ptr) -> i32\n\
+@extern sa_json_scanner_feed(sc: u64, &bytes: ptr, len: u64) -> i32\n\
+@extern sa_json_scanner_end_input(sc: u64) -> i32\n\
+@extern sa_json_scanner_next(sc: u64, &tok: ptr) -> i32\n\
+@extern sa_json_scanner_free(sc: u64) -> i32\n\
+@const DOC = utf8:\"{\\\"a\\\":[1,true,null]}\"\n\
+@const PART1 = utf8:\"{\\\"a\\\":12\"\n\
+@const PART2 = utf8:\"3}\"\n\
+@chk(v: i64, want: i64) -> i64:\n\
+L_E:\n\
+    ok = eq v, want\n\
+    !v\n\
+    !want\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@main() -> i32:\n\
+L_E:\n\
+    cnt = 0 as i64\n\
+    slot = stack_alloc 24\n\
+    tok = stack_alloc 24\n\
+    s = call @sa_json_stream_new(&DOC, 19)\n\
+    v = call @sa_json_stream_next(s)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_stream_next(s)\n\
+    c = call @chk(v, 9)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_stream_get_slice_len(s)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_stream_next(s)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_stream_next(s)\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_stream_get_slice_len(s)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_stream_next(s)\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_stream_next(s)\n\
+    c = call @chk(v, 6)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_stream_next(s)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_stream_next(s)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_stream_next(s)\n\
+    c = call @chk(v, 15)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_stream_free(s)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_scanner_new(&slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    sc = load slot+0 as u64\n\
+    v = call @sa_json_scanner_feed(sc, &PART1, 7)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_scanner_next(sc, &tok)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load tok+0 as u32\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_scanner_next(sc, &tok)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load tok+0 as u32\n\
+    c = call @chk(v, 9)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load tok+16 as u64\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_scanner_next(sc, &tok)\n\
+    c = call @chk(v, 9)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_scanner_feed(sc, &PART2, 2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_scanner_end_input(sc)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_scanner_next(sc, &tok)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load tok+0 as u32\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load tok+16 as u64\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_scanner_next(sc, &tok)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load tok+0 as u32\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_json_scanner_free(sc)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    ok = eq cnt, 28\n\
+    !cnt\n\
+    !s\n\
+    !sc\n\
+    !slot\n\
+    !tok\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n"
+
 let overlay_src =
   prog
     "@ffi_wrapper main() -> i32:\n\
@@ -3360,6 +3550,7 @@ let test_interp () =
   expect_run "sa_toml write layer" toml2_src 0 "ok\n";
   expect_run "sa_yaml read layer" yaml_src 0 "ok\n";
   expect_run "sa_regex interp" regex_src 0 "ok\n";
+  expect_run "sa_json stream/scanner interp" jsonstream_src 0 "ok\n";
   expect_run "interp overlay f32 bits" overlay_src 0 "ok\n"
 
 (* ------------------------------------------------------------------ *)
@@ -4433,7 +4624,7 @@ let test_asm_e2e () =
              !c\n\
              !w\n\
              st = call @sa_json_scanner_new(&slot)\n\
-             c = call @chk(st, 1)\n\
+             c = call @chk(st, 0)\n\
              cnt = add cnt, c\n\
              !st\n\
              !c\n\
@@ -8614,6 +8805,7 @@ let test_asm_e2e () =
         ("toml2", toml2_src, 0, "ok\n");
         ("yaml", yaml_src, 0, "ok\n");
         ("regex", regex_src, 0, "ok\n");
+        ("jsonstream", jsonstream_src, 0, "ok\n");
         ("overlay", overlay_src, 0, "ok\n");
         ("pty", pty_src, 0, "ok\n");
         ("procpath", procpath_src, 0, "ok\n");
