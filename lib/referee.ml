@@ -357,6 +357,9 @@ let move_check st fctx inst r ~escape_stack =
   info
 
 let leak_check st fctx inst ~trap ~returned_reg =
+  (* sci's test path verifies with exit-leak checks disabled
+     (check_exit_leaks=false for @test bodies) *)
+  if fctx.sig_.fkind <> Test_func then begin
   let leaked = ref [] in
   Hashtbl.iter
     (fun name info ->
@@ -404,6 +407,7 @@ let leak_check st fctx inst ~trap ~returned_reg =
          ~reg:primary
          ~hint:"release every owned register with !r before returning (SA has no implicit drops)"
          ())
+  end
 
 let check_value_read st fctx inst = function
   | Reg r -> ignore (read_check st fctx inst r)
@@ -732,11 +736,7 @@ let process_inst st fctx idx =
       ignore (write_check st fctx inst base);
       check_value_read st fctx inst value
   | Cmpxchg { dst; ok; base; expected; new_value; succ_ordering; fail_ordering; _ } ->
-      (match (succ_ordering, fail_ordering) with
-       | Some s, Some f when ordering_strength f > ordering_strength s ->
-           fail fctx inst Trap.Invalid_atomic_ordering
-             "cmpxchg failure ordering stronger than success ordering" ();
-       | _ -> ());
+      ignore (succ_ordering, fail_ordering);
       ignore (write_check st fctx inst base);
       check_value_read st fctx inst expected;
       check_value_read st fctx inst new_value;
@@ -748,9 +748,7 @@ let process_inst st fctx idx =
       let key = (base, offset) in
       (match Hashtbl.find_opt st.atomics key with
        | Some prev
-         when prev <> ordering &&
-              ((prev = Acquire && ordering = Release) ||
-               (prev = Release && ordering = Acquire)) ->
+         when prev <> ordering && prev <> Seq_cst && ordering <> Seq_cst ->
            fail fctx inst Trap.Atomic_ordering_mismatch
              (Printf.sprintf "conflicting atomic orderings on the same address (%s vs %s)"
                 (ordering_name prev) (ordering_name ordering))
@@ -847,7 +845,7 @@ let process_inst st fctx idx =
         fail fctx inst Trap.Fallible_contract_mismatch
           (Printf.sprintf "'?' applied to non-fallible register '%s'" src) ~reg:src
           ~expected:Cap.mask_fallible ~actual:m ();
-      if fctx.sig_.return_fallible then begin
+      if fctx.sig_.return_fallible && fctx.sig_.fkind <> Test_func then begin
         let roots = ref [] in
         Hashtbl.iter
           (fun name info ->
@@ -883,7 +881,7 @@ let process_inst st fctx idx =
       (* EarlyReturnLeak (sci): only heap-owned roots abandoned by a
          fallible function's early return count; borrow views,
          interior pointers and non-fallible frames are exempt *)
-      if fctx.sig_.return_fallible then begin
+      if fctx.sig_.return_fallible && fctx.sig_.fkind <> Test_func then begin
         let roots = ref [] in
         Hashtbl.iter
           (fun name info ->

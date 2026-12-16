@@ -1221,20 +1221,27 @@ let classify_assignment ctx ln lhs rhs =
       | _ -> (None, None)
     in
     let ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
-    (* LLVM cmpxchg ordering rules are enforced at flatten time in
-       sci: failure ordering must not be release/acq_rel/seq_cst and
-       must not be stronger than the success ordering *)
-    let strength = function
-      | Relaxed -> 0 | Acquire -> 1 | Release -> 2 | Acq_rel -> 3 | Seq_cst -> 4
+    (* sci atomic.zig cmpxchgFailureAllowed, with its defaults:
+       no ordering -> (seq_cst, acquire); one ordering X ->
+       (X, acquire); two -> (success, failure) as written *)
+    let (eff_succ, eff_fail) =
+      match (succ, fail) with
+      | Some so, Some fo -> (so, fo)
+      | Some so, None -> (so, Acquire)
+      | None, Some fo -> (Seq_cst, fo)
+      | None, None -> (Seq_cst, Acquire)
     in
-    (match (succ, fail) with
-     | Some so, Some fo ->
-         if fo = Release || fo = Acq_rel || fo = Seq_cst ||
-            strength fo > strength so
-         then
-           trap_at Trap.Invalid_atomic_ordering ~file ~lineno
-             ~msg:"invalid cmpxchg ordering combination (failure ordering too strong)" ()
-     | _ -> ());
+    let allowed =
+      match eff_succ with
+      | Relaxed -> eff_fail = Relaxed
+      | Acquire | Acq_rel -> eff_fail = Relaxed || eff_fail = Acquire
+      | Release -> eff_fail = Relaxed
+      | Seq_cst ->
+          eff_fail = Relaxed || eff_fail = Acquire || eff_fail = Seq_cst
+    in
+    if not allowed then
+      trap_at Trap.Invalid_atomic_ordering ~file ~lineno
+        ~msg:"invalid cmpxchg ordering combination" ();
     append_inst ctx ln
       (Cmpxchg { dst = dst'; ok = ok'; base; offset; expected; new_value; ty;
                  succ_ordering = succ; fail_ordering = fail })

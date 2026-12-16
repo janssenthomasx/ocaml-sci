@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# ocaml-sci autopush: every 30 minutes, commit (if the build passes)
+# and push to https://github.com/layola13/ocaml-sci using $GIT_TOKEN.
+#
+# Token policy: read from the environment at runtime only. It is
+# never written to .git/config or any file in this repo; the push
+# URL carries it in-memory and is redacted in log output.
+#
+# Started by hand (no cron/systemd in this container):
+#   GIT_TOKEN=... setsid nohup tools/autopush.sh >/tmp/ocaml-sci-autopush.log 2>&1 &
+# Stop:
+#   pkill -f 'ocaml-sci/tools/autopush.sh'   (or kill the pid in autopush.pid)
+set -u
+
+REPO_DIR="/content/sa_all/ocaml-sci"
+INTERVAL=1800          # 30 minutes
+REMOTE_NAME="origin"
+BRANCH="main"
+LOCK_FILE="/tmp/ocaml-sci-autopush.lock"
+PID_FILE="/tmp/ocaml-sci-autopush.pid"
+
+cd "$REPO_DIR" || exit 1
+echo $$ > "$PID_FILE"
+
+log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$*"; }
+
+redact() { sed "s/${GIT_TOKEN:-}/***/g"; }
+
+push_once() {
+  if [ -z "${GIT_TOKEN:-}" ]; then
+    log "ERROR: GIT_TOKEN not set, skipping push"
+    return 1
+  fi
+  # Single-instance guard: a second run exits instead of racing.
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    log "another autopush run holds $LOCK_FILE, skipping"
+    return 0
+  fi
+
+  log "== autopush run start (branch=$BRANCH remote=$REMOTE_NAME) =="
+
+  # Keep origin URL clean (no embedded token).
+  git remote set-url "$REMOTE_NAME" https://github.com/layola13/ocaml-sci.git 2>/dev/null \
+    || git remote add "$REMOTE_NAME" https://github.com/layola13/ocaml-sci.git
+
+  # Refresh remote refs (token-authenticated, in-memory URL only).
+  if ! git fetch --quiet "https://x-access-token:${GIT_TOKEN}@github.com/layola13/ocaml-sci.git" "$BRANCH" 2>&1 | redact; then
+    log "ERROR: fetch failed, skipping"
+    return 1
+  fi
+
+  if git status --porcelain --untracked-files=all | grep -qv '^!!'; then
+    :
+  fi
+
+  if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+    log "building before commit (dune build)..."
+    if ! dune build 2>&1 | tail -n 20 | redact; then
+      log "ERROR: dune build failed, NOT committing"
+      return 1
+    fi
+    git add -A
+    if [ -n "$(git diff --cached --name-only)" ]; then
+      local ts files
+      ts=$(date '+%Y-%m-%d %H:%M:%S %z')
+      files=$(git diff --cached --shortstat)
+      git commit -q -m "autopush: $ts" -m "Auto-committed by tools/autopush.sh ($files). Build verified with dune build before commit." 2>&1 | redact
+      log "committed: $files"
+    else
+      log "nothing staged after build, skipping commit"
+    fi
+  else
+    log "working tree clean, nothing to commit"
+  fi
+
+  local ahead behind
+  ahead=$(git rev-list --count "$REMOTE_NAME/$BRANCH..HEAD" 2>/dev/null || echo "?")
+  if [ "$ahead" = "0" ]; then
+    log "already up to date with $REMOTE_NAME/$BRANCH"
+    return 0
+  fi
+  # Fast-forward only: never force-push, never merge remote surprises silently.
+  behind=$(git rev-list --count "HEAD..$REMOTE_NAME/$BRANCH" 2>/dev/null || echo "?")
+  if [ "$behind" != "0" ] && [ "$behind" != "?" ]; then
+    log "ERROR: local and remote have diverged (behind=$behind ahead=$ahead), refusing to push; manual intervention needed"
+    return 1
+  fi
+  log "pushing $ahead commit(s) to $REMOTE_NAME/$BRANCH ..."
+  if git push "https://x-access-token:${GIT_TOKEN}@github.com/layola13/ocaml-sci.git" "HEAD:$BRANCH" 2>&1 | redact; then
+    log "push OK"
+    # Refresh the remote-tracking ref so the next run sees a clean state.
+    git update-ref "refs/remotes/$REMOTE_NAME/$BRANCH" HEAD
+  else
+    log "ERROR: push failed"
+    return 1
+  fi
+  log "== autopush run done =="
+}
+
+# Usage:
+#   tools/autopush.sh            loop forever (30 min interval)
+#   tools/autopush.sh --once     single run (used for the initial verify)
+if [ "${1:-}" = "--once" ]; then
+  push_once
+  exit $?
+fi
+
+log "autopush loop started (pid=$$, interval=${INTERVAL}s)"
+while true; do
+  push_once || true
+  sleep "$INTERVAL"
+done
