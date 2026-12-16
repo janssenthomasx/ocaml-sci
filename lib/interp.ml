@@ -484,6 +484,63 @@ let eval_op op a b c target_ty ~lhs_ty =
       ignore c;
       raise (Runtime_error (Printf.sprintf "unsupported op '%s' in interpreter" (op_kind_name op)))
 
+let f64_shortest_text v =
+  if v <> v then "nan"
+  else if v = infinity then "inf"
+  else if v = neg_infinity then "-inf"
+  else begin
+    let bits = Int64.bits_of_float v in
+    let neg = Int64.shift_right_logical bits 63 <> 0L in
+    let find_digits =
+      let rec go ndig =
+        if ndig > 17 then (17, Printf.sprintf "%.*e" 16 (abs_float v))
+        else begin
+          let txt = Printf.sprintf "%.*e" (ndig - 1) (abs_float v) in
+          if Int64.bits_of_float (float_of_string txt) = Int64.logand bits 0x7fffffffffffffffL
+          then (ndig, txt)
+          else go (ndig + 1)
+        end
+      in
+      go 1
+    in
+    let (_sig, etxt) = find_digits in
+    (* etxt like "d.dddde+XX" or "de+XX" *)
+    let (mant, exp10) =
+      match String.split_on_char 'e' etxt with
+      | [ m; e ] -> (String.concat "" (String.split_on_char '.' m), int_of_string e)
+      | _ -> ("0", 0)
+    in
+    let digits =
+      let d = ref mant in
+      while String.length !d > 1 && !d.[String.length !d - 1] = '0' do
+        d := String.sub !d 0 (String.length !d - 1)
+      done;
+      !d
+    in
+    let n = String.length digits in
+    let sign = if neg then "-" else "" in
+    let body =
+      if exp10 < -4 || exp10 >= 16 then begin
+        let frac = if n > 1 then "." ^ String.sub digits 1 (n - 1) else "" in
+        let esign = if exp10 < 0 then "-" else "+" in
+        let eabs = abs exp10 in
+        let estr = if eabs < 10 then "0" ^ string_of_int eabs else string_of_int eabs in
+        String.make 1 digits.[0] ^ frac ^ "e" ^ esign ^ estr
+      end
+      else if exp10 >= n - 1 then
+        digits ^ String.make (exp10 - (n - 1)) '0'
+      else if exp10 >= 0 then
+        String.sub digits 0 (exp10 + 1) ^ "." ^ String.sub digits (exp10 + 1) (n - exp10 - 1)
+      else
+        "0." ^ String.make (-exp10 - 1) '0' ^ digits
+    in
+    let body =
+      if String.contains body '.' || String.contains body 'e' then body
+      else body ^ ".0"
+    in
+    sign ^ body
+  end
+
 let rec exec it fsig args =
   it.depth := !(it.depth) + 1;
   if !(it.depth) > 1024 then begin
@@ -901,6 +958,8 @@ and call_builtin it name args =
       let v = to_float (need 0) in
       let prec = match arg 1 with Some b -> Int64.to_int (to_int64 b) | None -> 6 in
       fmt_new it (Printf.sprintf "%.*f" prec v)
+  | "sa_fmt_f64_shortest" ->
+      fmt_new it (f64_shortest_text (to_float (need 0)))
   | "sa_fmt_bool" ->
       fmt_new it (if to_int64 (need 0) <> 0L then "true" else "false")
   | "sa_fmt_bytes" ->
@@ -908,6 +967,7 @@ and call_builtin it name args =
       let len = Int64.to_int (to_int64 (need 1)) in
       fmt_new it (bytes_of_ptr it ptr len)
   | "sa_fmt_i64_into" | "sa_fmt_u64_into" | "sa_fmt_f64_into"
+    | "sa_fmt_f64_shortest_into"
     | "sa_fmt_bool_into" | "sa_fmt_bytes_into" ->
       let text =
         match name with
@@ -925,6 +985,8 @@ and call_builtin it name args =
             let v = to_float (need 0) in
             let prec = match arg 1 with Some b -> Int64.to_int (to_int64 b) | None -> 6 in
             Printf.sprintf "%.*f" prec v
+        | "sa_fmt_f64_shortest_into" ->
+            f64_shortest_text (to_float (need 0))
         | "sa_fmt_bool_into" ->
             if to_int64 (need 0) <> 0L then "true" else "false"
         | _ ->
@@ -932,7 +994,8 @@ and call_builtin it name args =
             bytes_of_ptr it (need 0) len
       in
       let (outv, capv, lenv) =
-        if name = "sa_fmt_bool_into" || name = "sa_fmt_bytes_into" then
+        if name = "sa_fmt_bool_into" || name = "sa_fmt_bytes_into" ||
+           name = "sa_fmt_f64_shortest_into" then
           (need 1, need 2, need 3)
         else (need 2, need 3, need 4)
       in
