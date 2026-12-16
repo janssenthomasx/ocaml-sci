@@ -238,6 +238,13 @@ type rx_split_data = {
   rsd_pieces : (int * int) option array;
 }
 
+type json_stream = {
+  mutable js_text : string;
+  mutable js_pos : int;
+  mutable js_slice : string option;
+  mutable js_ended : bool;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -257,6 +264,8 @@ type interp = {
   regex_lists : (int, rx_list_data) Hashtbl.t;
   regex_splits : (int, rx_split_data) Hashtbl.t;
   regex_buffers : (int, string ref) Hashtbl.t;
+  json_streams : (int, json_stream) Hashtbl.t;
+  json_scanners : (int, json_stream) Hashtbl.t;
   tl_cells : (int64, tvalue) Hashtbl.t;
   handles : (int, string) Hashtbl.t;
   ee_listeners : (int, (string * int) list) Hashtbl.t;
@@ -331,6 +340,8 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       regex_lists = Hashtbl.create 8;
       regex_splits = Hashtbl.create 8;
       regex_buffers = Hashtbl.create 8;
+      json_streams = Hashtbl.create 8;
+      json_scanners = Hashtbl.create 8;
       tl_cells = Hashtbl.create 8;
       handles = Hashtbl.create 8;
       ee_listeners = Hashtbl.create 8;
@@ -2457,7 +2468,7 @@ and rx_word_bitmap neg =
 and rx_space_bitmap neg =
   let bm = Bytes.make 32 '\000' in
   let test c =
-    c = ' ' || c = '\t' || c = '\n' || c = '\012' || c = '\013'
+    c = ' ' || c = '\t' || c = '\n' || c = '\011' || c = '\012' || c = '\013'
   in
   for code = 0 to 255 do
     if test (Char.chr code) <> neg then begin
@@ -2798,6 +2809,153 @@ let rx_build_split prog text limit =
     if not !done_flag then push_opt (Some (!p, n))
   end;
   Array.of_list (List.rev !pieces)
+
+let json_scan_string_token text start =
+  (* returns (decoded, endpos) or raises to signal invalid/partial via string tag *)
+  let n = String.length text in
+  let i = ref (start + 1) in
+  let buf = Buffer.create 32 in
+  let hexval c =
+    if c >= '0' && c <= '9' then Char.code c - 48
+    else if c >= 'a' && c <= 'f' then Char.code c - 87
+    else if c >= 'A' && c <= 'F' then Char.code c - 55
+    else -1
+  in
+  let read_hex4 () =
+    if !i + 4 > n then raise (End_of_file)
+    else begin
+      let v = ref 0 in
+      for _ = 1 to 4 do
+        let h = hexval text.[!i] in
+        if h < 0 then raise (Invalid_argument "hex");
+        v := !v * 16 + h;
+        incr i
+      done;
+      !v
+    end
+  in
+  let add_utf8 cp =
+    if cp < 128 then Buffer.add_char buf (Char.chr cp)
+    else if cp < 2048 then begin
+      Buffer.add_char buf (Char.chr (192 lor (cp lsr 6)));
+      Buffer.add_char buf (Char.chr (128 lor (cp land 63)))
+    end else if cp < 65536 then begin
+      Buffer.add_char buf (Char.chr (224 lor (cp lsr 12)));
+      Buffer.add_char buf (Char.chr (128 lor ((cp lsr 6) land 63)));
+      Buffer.add_char buf (Char.chr (128 lor (cp land 63)))
+    end else begin
+      Buffer.add_char buf (Char.chr (240 lor (cp lsr 18)));
+      Buffer.add_char buf (Char.chr (128 lor ((cp lsr 12) land 63)));
+      Buffer.add_char buf (Char.chr (128 lor ((cp lsr 6) land 63)));
+      Buffer.add_char buf (Char.chr (128 lor (cp land 63)))
+    end
+  in
+  let rec loop () =
+    if !i >= n then raise End_of_file
+    else begin
+      let c = text.[!i] in
+      if c = '"' then begin incr i; (Buffer.contents buf, !i) end
+      else if c = '\\' then begin
+        incr i;
+        if !i >= n then raise End_of_file;
+        let e = text.[!i] in
+        incr i;
+        (match e with
+         | '"' -> Buffer.add_char buf '"'; loop ()
+         | '\\' -> Buffer.add_char buf '\\'; loop ()
+         | '/' -> Buffer.add_char buf '/'; loop ()
+         | 'b' -> Buffer.add_char buf '\008'; loop ()
+         | 'f' -> Buffer.add_char buf '\012'; loop ()
+         | 'n' -> Buffer.add_char buf '\n'; loop ()
+         | 'r' -> Buffer.add_char buf '\r'; loop ()
+         | 't' -> Buffer.add_char buf '\t'; loop ()
+         | 'u' ->
+             let cp = read_hex4 () in
+             if cp >= 55296 && cp <= 56319 then begin
+               if !i + 1 < n && text.[!i] = '\\' && text.[!i + 1] = 'u' then begin
+                 i := !i + 2;
+                 let lo = read_hex4 () in
+                 if lo >= 56320 && lo <= 57343 then begin
+                   add_utf8 (65536 + ((cp - 55296) lsl 10) + (lo - 56320));
+                   loop ()
+                 end else raise (Invalid_argument "surrogate")
+               end else raise (Invalid_argument "surrogate")
+             end else if cp >= 56320 && cp <= 57343 then
+               raise (Invalid_argument "surrogate")
+             else begin add_utf8 cp; loop () end
+         | _ -> raise (Invalid_argument "escape"))
+      end else if Char.code c < 32 then raise (Invalid_argument "ctl")
+      else begin Buffer.add_char buf c; incr i; loop () end
+    end
+  in
+  loop ()
+
+let json_scan_number_token text start =
+  let n = String.length text in
+  let i = ref start in
+  let digit () = !i < n && text.[!i] >= '0' && text.[!i] <= '9' in
+  if !i < n && text.[!i] = '-' then incr i;
+  if not (digit ()) then
+    if !i >= n then raise End_of_file else raise (Invalid_argument "number");
+  if text.[!i] = '0' then incr i
+  else while digit () do incr i done;
+  if !i < n && text.[!i] = '.' then begin
+    incr i;
+    if not (digit ()) then
+      if !i >= n then raise End_of_file else raise (Invalid_argument "number");
+    while digit () do incr i done
+  end;
+  if !i < n && (text.[!i] = 'e' || text.[!i] = 'E') then begin
+    incr i;
+    if !i < n && (text.[!i] = '+' || text.[!i] = '-') then incr i;
+    if not (digit ()) then
+      if !i >= n then raise End_of_file else raise (Invalid_argument "number");
+    while digit () do incr i done
+  end;
+  !i
+
+let json_scan_token text start ended =
+  (* returns (kind:int64, slice:string option, newpos:int, status)
+     status: 0 ok, 1 partial, 2 invalid *)
+  let n = String.length text in
+  let i = ref start in
+  let is_sep c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = ',' || c = ':' in
+  while !i < n && is_sep text.[!i] do incr i done;
+  if !i >= n then
+    if ended then (15L, None, n, 0) else (100L, None, n, 1)
+  else begin
+    let c = text.[!i] in
+    let lit word kind =
+      let wl = String.length word in
+      if !i + wl > n then (if ended then (-1L, None, !i, 2) else (100L, None, !i, 1))
+      else if String.sub text !i wl = word then (kind, None, !i + wl, 0)
+      else (-1L, None, !i, 2)
+    in
+    if c = '{' then (0L, None, !i + 1, 0)
+    else if c = '}' then (1L, None, !i + 1, 0)
+    else if c = '[' then (2L, None, !i + 1, 0)
+    else if c = ']' then (3L, None, !i + 1, 0)
+    else if c = 't' then lit "true" 4L
+    else if c = 'f' then lit "false" 5L
+    else if c = 'n' then lit "null" 6L
+    else if c = '"' then begin
+      try
+        let (decoded, endpos) = json_scan_string_token text !i in
+        (9L, Some decoded, endpos, 0)
+      with End_of_file ->
+        if ended then (-1L, None, !i, 2) else (100L, None, !i, 1)
+      | Invalid_argument _ -> (-1L, None, !i, 2)
+    end else if c = '-' || (c >= '0' && c <= '9') then begin
+      try
+        let endpos = json_scan_number_token text !i in
+        if endpos >= n && not ended then (100L, None, endpos, 1)
+        else (7L, Some (String.sub text !i (endpos - !i)), endpos, 0)
+      with End_of_file ->
+        if ended then (-1L, None, !i, 2) else (100L, None, !i, 1)
+      | Invalid_argument _ -> (-1L, None, !i, 2)
+    end else (-1L, None, !i, 2)
+  end
+
 
 let trim_ws_t s =
   let is_ws c = c = ' ' || c = '\t' in
@@ -11911,16 +12069,123 @@ and call_builtin it name args =
       end else VInt 2L
   | "sa_json_scanner_new" ->
       if to_int64 (need 0) = 0L then VInt 1L
-      else begin mem_store it (need 0) U64 (VInt 0L); VInt 1L end
-  | "sa_json_scanner_feed" | "sa_json_scanner_end_input" ->
-      VInt 2L
-  | "sa_json_scanner_next" -> VInt 2L
-  | "sa_json_scanner_free" -> VInt 2L
-  | "sa_json_stream_new" -> VInt 0L
-  | "sa_json_stream_next" -> VInt 4294967295L
-  | "sa_json_stream_get_slice_ptr" -> null_ptr
-  | "sa_json_stream_get_slice_len" -> VInt 0L
-  | "sa_json_stream_free" -> VInt 2L
+      else begin
+        mem_store it (need 0) U64 (VInt 0L);
+        let h = !(it.fs_next) in
+        incr it.fs_next;
+        Hashtbl.replace it.json_scanners h
+          { js_text = ""; js_pos = 0; js_slice = None; js_ended = false };
+        mem_store it (need 0) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_json_scanner_feed" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.json_scanners h with
+       | None -> VInt 2L
+       | Some sc ->
+           if sc.js_ended then VInt 1L
+           else begin
+             try
+               let len = Int64.to_int (to_int64 (need 2)) in
+               if len > 0 && to_int64 (need 1) = 0L then VInt 1L
+               else begin
+                 sc.js_text <- sc.js_text ^ bytes_of_ptr it (need 1) len;
+                 VInt 0L
+               end
+             with _ -> VInt 1L
+           end)
+  | "sa_json_scanner_end_input" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.json_scanners h with
+       | None -> VInt 2L
+       | Some sc -> sc.js_ended <- true; VInt 0L)
+  | "sa_json_scanner_next" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        let tok = need 1 in
+        let at off =
+          match tok with
+          | VPtr (b, o) -> VPtr (b, Int64.add o (Int64.of_int off))
+          | _ -> tok
+        in
+        mem_store it (at 0) U32 (VInt 4294967295L);
+        mem_store it (at 8) Ptr null_ptr;
+        mem_store it (at 16) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.json_scanners h with
+        | None -> VInt 2L
+        | Some sc ->
+            let (kind, slice, newpos, status) =
+              json_scan_token sc.js_text sc.js_pos sc.js_ended in
+            if status = 1 then VInt 9L
+            else if status = 2 then VInt 1L
+            else begin
+              sc.js_pos <- newpos;
+              sc.js_slice <- slice;
+              mem_store it (at 0) U32 (VInt kind);
+              (match slice with
+               | None -> ()
+               | Some txt ->
+                   mem_store it (at 8) Ptr (intern_text it txt);
+                   mem_store it (at 16) U64
+                     (VInt (Int64.of_int (String.length txt))));
+              VInt 0L
+            end
+      end
+  | "sa_json_scanner_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.json_scanners h then begin
+        Hashtbl.remove it.json_scanners h;
+        VInt 0L
+      end else VInt 2L
+  | "sa_json_stream_new" ->
+      (try
+         let len = Int64.to_int (to_int64 (need 1)) in
+         if len > 0 && to_int64 (need 0) = 0L then VInt 0L
+         else begin
+           let text = bytes_of_ptr it (need 0) len in
+           let h = !(it.fs_next) in
+           incr it.fs_next;
+           Hashtbl.replace it.json_streams h
+             { js_text = text; js_pos = 0; js_slice = None; js_ended = true };
+           VInt (Int64.of_int h)
+         end
+       with _ -> VInt 0L)
+  | "sa_json_stream_next" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.json_streams h with
+       | None -> VInt 4294967295L
+       | Some sc ->
+           let (kind, slice, newpos, status) =
+             json_scan_token sc.js_text sc.js_pos true in
+           if status <> 0 then VInt 4294967295L
+           else begin
+             sc.js_pos <- newpos;
+             sc.js_slice <- slice;
+             VInt kind
+           end)
+  | "sa_json_stream_get_slice_ptr" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.json_streams h with
+       | Some sc ->
+           (match sc.js_slice with
+            | Some s -> intern_text it s
+            | None -> null_ptr)
+       | None -> null_ptr)
+  | "sa_json_stream_get_slice_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.json_streams h with
+       | Some sc ->
+           (match sc.js_slice with
+            | Some s -> VInt (Int64.of_int (String.length s))
+            | None -> VInt 0L)
+       | None -> VInt 0L)
+  | "sa_json_stream_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.json_streams h then begin
+        Hashtbl.remove it.json_streams h;
+        VInt 0L
+      end else VInt 2L
   | "sa_host_is_bun" -> VInt 0L
   | "sa_thread_local_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
