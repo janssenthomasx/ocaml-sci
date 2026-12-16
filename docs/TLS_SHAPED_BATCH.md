@@ -133,4 +133,23 @@ ALPN wire 总长校验, profile null+len0 = default, 纯空白 -22。
 preset 展开逐字对 sci (chrome/firefox/safari/go, go 无 ALPN)。
 已知 JA3 差异: CHACHA20 与 TLS<=1.2 ciphers 不广告,
 key_share 仅 x25519 (groups 缺 x25519 时 hello 追加),
-IP SNI 不发。ASM shaped 仍 probe, 待 shaped client 真实现。
+IP SNI 不发。
+
+## ASM 合入 (profile client + hello 捕获 + JA3/JA4)
+
+lib/emit_asm.ml: shaped profile JSON 汇编解析器 (17 键严格校验,
+preset chrome/firefox/safari/go/default 展开, ALPN wire, suites/
+groups/sigalgs 冒号表映射, ca_file/ca_pem 替换信任库, sni/
+verify_host, insecure, grease/cert 对/session -1, 版本界校验);
+connect/start_tls 走 TLS client common (动态 ClientHello: suites/
+ALPN/groups/sigalgs 塑形, x25519 key_share, hello 捕获入 conn);
+read/write/close 复用 client; negotiated_json (ALPN 捕获自
+EncryptedExtensions); peer_cert_chain_json 复用 server 渲染;
+session_blob 有效句柄 -1; supported=1。JA3/JA3-string/JA4 汇编
+parseHello 镜像 lib/ja3ja4.ml (GREASE 过滤/cap 截断/write_out
+四态), MD5/SHA256 复用 hash 核心。测试: test_tls_shaped mock 接
+两连接, interp+ASM 同模板双跑 (chrome preset+ALPN h2+ca_file,
+echo/JA3 len32/JA4 len36/negotiated len90), 319 passed。
+实测 ASM JA3=14f3e1962a39f0abfb61eb0de8b3d204,
+JA4=t13d0107h1_0f2cb44170f4_bb0e4a07f19e (仅广告 0x1301,
+与 interp 双 suite 指纹不同, 已登记差异)。

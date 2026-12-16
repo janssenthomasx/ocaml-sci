@@ -12864,12 +12864,13 @@ let test_tls_shaped () =
        srv.bind(('127.0.0.1', 0))\n\
        srv.listen(5)\n\
        print(srv.getsockname()[1], flush=True)\n\
-       conn, _ = srv.accept()\n\
-       ss = ctx.wrap_socket(conn, server_side=True)\n\
-       assert ss.selected_alpn_protocol() == 'h2'\n\
-       data = ss.recv(4096)\n\
-       ss.sendall(b'echo:' + data)\n\
-       ss.close()\n";
+       for _ in range(2):\n\032\032\032\032\
+           conn, _ = srv.accept()\n\032\032\032\032\
+           ss = ctx.wrap_socket(conn, server_side=True)\n\032\032\032\032\
+           assert ss.selected_alpn_protocol() == 'h2'\n\032\032\032\032\
+           data = ss.recv(4096)\n\032\032\032\032\
+           ss.sendall(b'echo:' + data)\n\
+           ss.close()\n";
     close_out oc;
     let (rd, wr) = Unix.pipe () in
     let pid =
@@ -12913,6 +12914,47 @@ let test_tls_shaped () =
     in
     (try expect_run "tls shaped interp" src 0 "echo:hello-shapedok\n"
      with e -> report "tls shaped interp" false (Printexc.to_string e));
+    (try
+       let m = Compile.load_source ~filename:"<test>" src in
+       ignore (Compile.verify m);
+       let spath = Filename.concat dir "shaped.s" in
+       let opath = Filename.concat dir "shaped.o" in
+       let bpath = Filename.concat dir "shaped" in
+       let oc = open_out spath in
+       output_string oc (Emit_asm.emit_asm m);
+       close_out oc;
+       let build =
+         Sys.command
+           (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+              opath)
+       in
+       if build <> 0 then report "tls shaped asm" false "as/ld failed"
+       else begin
+         let (rd2, wr2) = Unix.pipe () in
+         let pid2 =
+           Unix.create_process bpath [| bpath |] Unix.stdin wr2 Unix.stderr
+         in
+         Unix.close wr2;
+         let ic2 = Unix.in_channel_of_descr rd2 in
+         let out =
+           let buf = Buffer.create 64 in
+           (try
+              while true do
+                Buffer.add_channel buf ic2 64
+              done
+            with End_of_file -> ());
+           Buffer.contents buf
+         in
+         let (_, status) = Unix.waitpid [] pid2 in
+         (try close_in ic2 with _ -> ());
+         let code =
+           match status with Unix.WEXITED c -> c | _ -> -1
+         in
+         report "tls shaped asm"
+           (code = 0 && out = "echo:hello-shapedok\n")
+           (Printf.sprintf "code=%d out=[%s]" code out)
+       end
+     with e -> report "tls shaped asm" false (Printexc.to_string e));
     (try Unix.kill pid Sys.sigkill with _ -> ());
     (try ignore (Unix.waitpid [] pid) with _ -> ());
     (try close_in ic with _ -> ())

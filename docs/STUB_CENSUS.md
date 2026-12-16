@@ -218,14 +218,19 @@ S3c peer_cert_chain_json ASM 已真: session 存呈现链, 渲染 subject/issuer
 ## 部分 stub (interp 真 / ASM 缺, 或反之)
 
 - tls_client ASM 验证模式: connect/connect_config/start_tls/read/write/close/add_ca_file (7) — interp 真 TLS1.3, ASM 仅 insecure; 照抄源 src/runtime/sa_tls_client.zig
-- wss ASM: sa_std_ws_client_connect wss + http websocket wss — interp 真, ASM 缺; 照抄源 src/runtime/sa_ws_client.zig
+- wss ASM: 已真实现 (a9a04b2, ws over ASM TLS transport, test_wss_client interp+ASM 双跑); 旧登记已过期
 - http2 server session: 仅 perform_server_handshake, 无 server 请求处理; 照抄源 src/runtime/sa_http2.zig
 - va_* / native escape 非空: 双路响亮报错 (sci 同为边界)
 - keyring (4): interp dlopen libsecret 真实现 (SA_KEYRING_LIB 仅测试
   夹具注入, 默认 libsecret-1.so.0); ASM probe (available=0, 操作
   unsupported=8), 照抄源 src/runtime/sa_crypto_keyring.zig
 - tls_server ASM: S1+S2+S3 mTLS+S3c peer 渲染已真 (见上节 partial 登记)。
-  tls_shaped ASM: interp 真, ASM probe (H1-H3 未做)
+  tls_shaped ASM: 已真实现 (profile JSON 解析/preset/ALPN/groups/sigalgs
+  塑形 hello + hello 捕获 + JA3/JA3-string/JA4 汇编 + negotiated/peer
+  chain/session_blob=-1, supported=1); 已知差异: ASM 仅广告
+  TLS_AES_128_GCM_SHA256 (0x1302/CHACHA20 丢弃, 故 JA3/JA4 与 interp
+  不同), key_share 仅 x25519, TLS<=1.2 ciphers 名不校验不广告,
+  cert 对/session/grease 回 -1, ca_file 预检读首 64KiB
 
 ## 批次计划
 
