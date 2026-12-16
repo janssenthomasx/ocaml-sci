@@ -4792,6 +4792,292 @@ let bn_modexp (base : int array) (exp : string) (n : int array) : int array =
   done;
   !result
 
+
+(* ---- RSA key generation (Miller-Rabin, CRT DER) ---- *)
+
+let bn_resize (a : int array) (l : int) : int array =
+  let out = Array.make l 0 in
+  Array.blit a 0 out 0 (min (Array.length a) l);
+  out
+
+let bn_is_zero a = Array.for_all (fun x -> x = 0) a
+
+let bn_of_int (v : int) (l : int) : int array =
+  let out = Array.make l 0 in
+  out.(0) <- v land 0x3fffffff;
+  if l > 1 then out.(1) <- (v lsr 30) land 0x3fffffff;
+  out
+
+let bn_bitlen a =
+  let i = ref (Array.length a - 1) in
+  while !i > 0 && a.(!i) = 0 do
+    decr i
+  done;
+  if a.(!i) = 0 then 0
+  else begin
+    let v = ref a.(!i) in
+    let bits = ref 0 in
+    while !v > 0 do
+      incr bits;
+      v := !v lsr 1
+    done;
+    (!i * 30) + !bits
+  end
+
+let bn_to_bytes_trim a =
+  let bits = bn_bitlen a in
+  let k = max 1 ((bits + 7) / 8) in
+  bn_to_bytes a k
+
+let bn_add a b =
+  let l = max (Array.length a) (Array.length b) + 1 in
+  let out = Array.make l 0 in
+  let carry = ref 0 in
+  for i = 0 to l - 1 do
+    let av = if i < Array.length a then a.(i) else 0 in
+    let bv = if i < Array.length b then b.(i) else 0 in
+    let v = av + bv + !carry in
+    out.(i) <- v land 0x3fffffff;
+    carry := v lsr 30
+  done;
+  out
+
+let bn_sub a b =
+  let out = Array.copy a in
+  bn_sub_inplace out (bn_resize b (Array.length a));
+  out
+
+let bn_mul a b =
+  let la = Array.length a and lb = Array.length b in
+  let out = Array.make (la + lb) 0 in
+  for i = 0 to la - 1 do
+    if a.(i) <> 0 then begin
+      let carry = ref 0L in
+      for j = 0 to lb - 1 do
+        let idx = i + j in
+        let cur =
+          Int64.add
+            (Int64.mul (Int64.of_int a.(i)) (Int64.of_int b.(j)))
+            (Int64.add (Int64.of_int out.(idx)) !carry)
+        in
+        out.(idx) <- Int64.to_int (Int64.logand cur 0x3fffffffL);
+        carry := Int64.shift_right_logical cur 30
+      done;
+      let idx = i + lb in
+      let cur = Int64.add (Int64.of_int out.(idx)) !carry in
+      out.(idx) <- Int64.to_int (Int64.logand cur 0x3fffffffL);
+      if idx + 1 < la + lb then
+        out.(idx + 1) <-
+          out.(idx + 1) + Int64.to_int (Int64.shift_right_logical cur 30)
+    end
+  done;
+  out
+
+(* Bitwise long division: returns (quotient, remainder), both resized
+   to the dividend length. *)
+let bn_divmod a b =
+  let l = Array.length a in
+  let bb = bn_resize b l in
+  let quot = Array.make l 0 in
+  let rem = Array.make (l + 1) 0 in
+  for bit = bn_bitlen a - 1 downto 0 do
+    let carry = ref 0 in
+    for i = 0 to l do
+      let v = (rem.(i) lsl 1) lor !carry in
+      rem.(i) <- v land 0x3fffffff;
+      carry := v lsr 30
+    done;
+    if a.(bit / 30) lsr (bit mod 30) land 1 = 1 then
+      rem.(0) <- rem.(0) lor 1;
+    if bn_cmp rem bb >= 0 then begin
+      bn_sub_inplace rem bb;
+      quot.(bit / 30) <- quot.(bit / 30) lor (1 lsl (bit mod 30))
+    end
+  done;
+  (quot, Array.sub rem 0 l)
+
+let bn_mod a b = snd (bn_divmod a b)
+
+let rec bn_gcd a b =
+  if bn_is_zero b then a else bn_gcd b (bn_mod a b)
+
+let bn_mod_small a m =
+  let rem = ref 0L in
+  for i = Array.length a - 1 downto 0 do
+    rem :=
+      Int64.rem
+        (Int64.add
+           (Int64.mul !rem 0x40000000L)
+           (Int64.of_int a.(i)))
+        (Int64.of_int m)
+  done;
+  Int64.to_int !rem
+
+let bn_div_small a m =
+  let out = Array.make (Array.length a) 0 in
+  let rem = ref 0L in
+  for i = Array.length a - 1 downto 0 do
+    let cur =
+      Int64.add (Int64.mul !rem 0x40000000L) (Int64.of_int a.(i))
+    in
+    out.(i) <- Int64.to_int (Int64.div cur (Int64.of_int m));
+    rem := Int64.rem cur (Int64.of_int m)
+  done;
+  (out, Int64.to_int !rem)
+
+let bn_mul_small a m =
+  let out = Array.make (Array.length a + 1) 0 in
+  let carry = ref 0L in
+  for i = 0 to Array.length a - 1 do
+    let cur =
+      Int64.add
+        (Int64.mul (Int64.of_int a.(i)) (Int64.of_int m))
+        !carry
+    in
+    out.(i) <- Int64.to_int (Int64.logand cur 0x3fffffffL);
+    carry := Int64.shift_right_logical cur 30
+  done;
+  out.(Array.length a) <- Int64.to_int !carry;
+  out
+
+let rsa_small_primes =
+  [ 3; 5; 7; 11; 13; 17; 19; 23; 29; 31; 37; 41; 43; 47; 53; 59; 61;
+    67; 71; 73; 79; 83; 89; 97; 101; 103; 107; 109; 113; 127; 131; 137;
+    139; 149; 151; 157; 163; 167; 173; 179; 181; 191; 193; 197; 199;
+    211; 223; 227; 229; 233; 239; 241; 251 ]
+
+let bn_is_probable_prime n =
+  if List.exists (fun p -> bn_mod_small n p = 0) rsa_small_primes then
+    false
+  else begin
+    let l = Array.length n in
+    let one = bn_of_int 1 l in
+    let nm1 = bn_sub n one in
+    let d = ref (Array.copy nm1) in
+    let s = ref 0 in
+    while !d.(0) land 1 = 0 do
+      let carry = ref 0 in
+      for i = l - 1 downto 0 do
+        let v = !d.(i) in
+        !d.(i) <- (v lsr 1) lor (!carry lsl 29);
+        carry := v land 1
+      done;
+      incr s
+    done;
+    let d_bytes = bn_to_bytes_trim !d in
+    let bases = [ 2; 3; 5; 7; 11; 13; 17; 19; 23; 29; 31; 37 ] in
+    List.for_all
+      (fun base ->
+         let x = ref (bn_modexp (bn_of_int base l) d_bytes n) in
+         if bn_cmp !x one = 0 || bn_cmp !x nm1 = 0 then true
+         else begin
+           let passed = ref false in
+           for _ = 1 to !s - 1 do
+             if not !passed then begin
+               x := bn_mulmod !x !x n;
+               if bn_cmp !x nm1 = 0 then passed := true
+             end
+           done;
+           !passed
+         end)
+      bases
+  end
+
+let rsa_random_bytes n =
+  let ic = open_in_bin "/dev/urandom" in
+  let buf = Bytes.make n '\000' in
+  really_input ic buf 0 n;
+  close_in ic;
+  buf
+
+let bn_gen_prime half_bits =
+  let nbytes = (half_bits + 7) / 8 in
+  let excess = (nbytes * 8) - half_bits in
+  let l = (half_bits + 29) / 30 + 1 in
+  let rec loop () =
+    let buf = rsa_random_bytes nbytes in
+    Bytes.set buf 0
+      (Char.chr
+         ((Char.code (Bytes.get buf 0) land (0xff lsr excess))
+          lor (0xc0 lsr excess)));
+    Bytes.set buf (nbytes - 1)
+      (Char.chr (Char.code (Bytes.get buf (nbytes - 1)) lor 1));
+    let cand = bn_resize (bn_of_bytes (Bytes.to_string buf)) l in
+    if bn_is_probable_prime cand then cand else loop ()
+  in
+  loop ()
+
+let rsa_generate_keypair bits =
+  let half = bits / 2 in
+  let rec attempt () =
+    let p = bn_gen_prime half in
+    let q = bn_gen_prime (bits - half) in
+    if bn_cmp p q = 0 then attempt ()
+    else begin
+      let n = bn_mul p q in
+      if bn_bitlen n <> bits then attempt ()
+      else begin
+        let pm1 = bn_sub p (bn_of_int 1 (Array.length p)) in
+        let qm1 = bn_sub q (bn_of_int 1 (Array.length q)) in
+        let g = bn_gcd pm1 qm1 in
+        let lam = bn_mul (fst (bn_divmod pm1 g)) qm1 in
+        let lam_mod_e = bn_mod_small lam 65537 in
+        if lam_mod_e = 0 then attempt ()
+        else begin
+          (* d = (1 + k*lambda) / 65537 with k*lambda = -1 (mod e) *)
+          let rec egcd a b =
+            if b = 0 then (a, 1, 0)
+            else
+              let g, x, y = egcd b (a mod b) in
+              (g, y, x - (a / b * y))
+          in
+          let _, inv, _ = egcd lam_mod_e 65537 in
+          let inv = ((inv mod 65537) + 65537) mod 65537 in
+          let k = (65537 - inv) mod 65537 in
+          let d =
+            fst
+              (bn_div_small
+                 (bn_add (bn_mul_small lam k)
+                    (bn_of_int 1 (Array.length lam)))
+                 65537)
+          in
+          let dp = bn_mod d pm1 in
+          let dq = bn_mod d qm1 in
+          let qinv =
+            bn_modexp
+              (bn_resize q (Array.length p))
+              (bn_to_bytes_trim
+                 (bn_sub p (bn_of_int 2 (Array.length p))))
+              p
+          in
+          let int_tlv v =
+            der_tlv 0x02 (der_int_content (bn_to_bytes_trim v))
+          in
+          let e_tlv = der_tlv 0x02 "\x01\x00\x01" in
+          let ver_tlv = der_tlv 0x02 "\x00" in
+          let pkcs1_priv =
+            der_tlv 0x30
+              (ver_tlv ^ int_tlv n ^ e_tlv ^ int_tlv d ^ int_tlv p
+               ^ int_tlv q ^ int_tlv dp ^ int_tlv dq ^ int_tlv qinv)
+          in
+          let alg =
+            der_tlv 0x30
+              (der_tlv 0x06 oid_rsa_encryption ^ der_tlv 0x05 "")
+          in
+          let pkcs8 =
+            der_tlv 0x30 (ver_tlv ^ alg ^ der_tlv 0x04 pkcs1_priv)
+          in
+          let pkcs1_pub = der_tlv 0x30 (int_tlv n ^ e_tlv) in
+          let spki =
+            der_tlv 0x30 (alg ^ der_tlv 0x03 ("\000" ^ pkcs1_pub))
+          in
+          (spki, pkcs8)
+        end
+      end
+    end
+  in
+  attempt ()
+
 let rsa_hash_alg = function
   | 0 ->
       Some
@@ -18852,6 +19138,37 @@ and call_builtin it name args =
                              VInt 0L
                            end
            with _ -> VInt 1L)
+      end
+  | "sa_rsa_generate_keypair" ->
+      (* (bits, pub_out, pub_cap, pub_len, priv_out, priv_cap,
+         priv_len); sci range 1024..4096 even bits, e = 65537,
+         SPKI public + PKCS#8 private.  Lens are zeroed first and
+         set to the required sizes before the truncation check. *)
+      if to_int64 (need 3) = 0L || to_int64 (need 6) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        mem_store it (need 6) U64 (VInt 0L);
+        let bits = Int64.to_int (to_int64 (need 0)) in
+        if bits < 1024 || bits > 4096 || bits mod 2 <> 0 then VInt 1L
+        else
+          (try
+             let spki, pkcs8 = rsa_generate_keypair bits in
+             mem_store it (need 3) U64
+               (VInt (Int64.of_int (String.length spki)));
+             mem_store it (need 6) U64
+               (VInt (Int64.of_int (String.length pkcs8)));
+             if
+               String.length spki > Int64.to_int (to_int64 (need 2))
+               || String.length pkcs8 > Int64.to_int (to_int64 (need 5))
+             then VInt 9L
+             else if to_int64 (need 1) = 0L || to_int64 (need 4) = 0L
+             then VInt 1L
+             else begin
+               write_bytes it (need 1) spki;
+               write_bytes it (need 4) pkcs8;
+               VInt 0L
+             end
+           with _ -> VInt 5L)
       end
   | "sa_rsa_jwk_to_spki" ->
       (* (n_b64, n_len, e_b64, e_len, out, cap, out_len) *)
