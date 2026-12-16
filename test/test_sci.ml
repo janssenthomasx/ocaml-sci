@@ -2243,6 +2243,172 @@ let test_asm_e2e () =
              return 1\n\
          ",
          0, "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)\nok\n");
+        ("term",
+         prelude ^
+         "@extern sa_term_raw_enter(handle: u64, &out_session: ptr) -> i32\n\
+         @extern sa_term_raw_leave(session: u64) -> i32\n\
+         @extern sa_term_winsize(handle: u64, &out_size: ptr) -> i32\n\
+         @extern sa_term_epoll_create(flags: u32, &out_handle: ptr) -> i32\n\
+         @extern sa_term_epoll_ctl(epoll: u64, op: u32, target: u64, events: u32, data: u64) -> i32\n\
+         @extern sa_term_epoll_wait(epoll: u64, &events: ptr, max_events: u64, timeout_ms: i32, &out_count: ptr) -> i32\n\
+         @extern sa_term_epoll_close(epoll: u64) -> i32\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @chknz(v: i64) -> i64:\n\
+         L_E:\n\
+             ok = ne v, 0\n\
+             !v\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @ffi_wrapper main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             slot = alloc 8\n\
+             slot2 = alloc 8\n\
+             evbuf = alloc 32\n\
+             st = call @sa_term_epoll_create(1, &slot)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_create(524288, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             ep = load slot+0 as u64\n\
+             st = call @chknz(ep)\n\
+             c = call @chknz(st)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_ctl(ep, 99, 2, 4, 777)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_ctl(ep, 1, 2, 0, 777)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_ctl(ep, 1, 2, 4, 777)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_ctl(ep, 1, 2, 4, 777)\n\
+             c = call @chk(st, 11)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_wait(ep, &evbuf, 4, 100, &slot2)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot2+0 as i64\n\
+             c = call @chk(v, 1)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             v = load evbuf+8 as i64\n\
+             c = call @chk(v, 777)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             v = load evbuf+0 as u32\n\
+             c = call @chknz(v)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_term_epoll_ctl(ep, 3, 2, 4, 888)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_ctl(ep, 2, 2, 0, 0)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_ctl(ep, 2, 2, 0, 0)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_wait(ep, &evbuf, 0, 0, &slot2)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_wait(424242, &evbuf, 4, 0, &slot2)\n\
+             c = call @chk(st, 2)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_close(ep)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_epoll_close(ep)\n\
+             c = call @chk(st, 2)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !ep\n\
+             st = call @sa_term_winsize(999, &slot)\n\
+             c = call @chk(st, 2)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_raw_enter(999, &slot)\n\
+             c = call @chk(st, 2)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_term_raw_leave(999)\n\
+             c = call @chk(st, 2)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !slot\n\
+             !slot2\n\
+             !evbuf\n\
+             ok = eq cnt, 22\n\
+             !cnt\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "ok\n");
         ]
     in
     List.iter

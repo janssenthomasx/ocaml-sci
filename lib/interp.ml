@@ -183,6 +183,8 @@ type interp = {
   globals_bytes : (string, string) Hashtbl.t;
   idmaps : (int, (int64, string) Hashtbl.t) Hashtbl.t;
   idsets : (int, (int64, unit) Hashtbl.t) Hashtbl.t;
+  term_sessions : (int, (Unix.file_descr * Unix.terminal_io)) Hashtbl.t;
+  epolls : (int, (int64, (Unix.file_descr * int * int64)) Hashtbl.t) Hashtbl.t;
   comp_buffers : (int, string) Hashtbl.t;
   mp_parsed : (int, mp_part list) Hashtbl.t;
   mp_builders : (int, mp_builder) Hashtbl.t;
@@ -255,6 +257,8 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       globals_bytes = Hashtbl.create 8;
       idmaps = Hashtbl.create 4;
       idsets = Hashtbl.create 4;
+      term_sessions = Hashtbl.create 4;
+      epolls = Hashtbl.create 4;
       comp_buffers = Hashtbl.create 8;
       mp_parsed = Hashtbl.create 8;
       mp_builders = Hashtbl.create 8;
@@ -2944,6 +2948,13 @@ let net_fd_of_handle it h =
            (match Hashtbl.find_opt it.net_listeners hi with
             | Some fd -> Some fd
             | None -> Hashtbl.find_opt it.net_udps hi))
+
+let term_fd_of_handle it h =
+  match Int64.to_int h with
+  | 1 -> Some Unix.stdin
+  | 2 -> Some Unix.stdout
+  | 3 -> Some Unix.stderr
+  | _ -> net_fd_of_handle it h
 
 let fs_do_open it path flags create_mode custom =
   let (fl, mode) = fs_open_flags flags create_mode custom in
@@ -11653,6 +11664,176 @@ and call_builtin it name args =
         VInt 0L
       end
       else VInt 3L
+  | "sa_term_raw_enter" ->
+      (match decode_ptr it (need 1) with
+       | None -> VInt 1L
+       | Some _ ->
+           mem_store it (need 1) U64 (VInt 0L);
+           (match term_fd_of_handle it (to_int64 (need 0)) with
+            | None -> VInt 2L
+            | Some fd ->
+                (try
+                   let orig = Unix.tcgetattr fd in
+                   let raw =
+                     { orig with
+                       Unix.c_ignbrk = false; c_brkint = false;
+                       c_parmrk = false; c_istrip = false;
+                       c_inlcr = false; c_igncr = false;
+                       c_icrnl = false; c_ixon = false;
+                       c_ixoff = false; c_opost = false;
+                       c_csize = 8; c_parenb = false; c_cread = true;
+                       c_isig = false; c_icanon = false;
+                       c_echo = false; c_echoe = false;
+                       c_echok = false; c_echonl = false;
+                       c_vmin = 1; c_vtime = 0 }
+                   in
+                   Unix.tcsetattr fd Unix.TCSAFLUSH raw;
+                   let h = !(it.next_handle) in
+                   incr it.next_handle;
+                   Hashtbl.replace it.term_sessions h (fd, orig);
+                   mem_store it (need 1) U64 (VInt (Int64.of_int h));
+                   VInt 0L
+                 with Unix.Unix_error (Unix.ENOTTY, _, _) -> VInt 8L
+                    | Unix.Unix_error (Unix.EBADF, _, _) -> VInt 2L
+                    | Unix.Unix_error _ -> VInt 6L)))
+  | "sa_term_raw_leave" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.term_sessions h with
+       | None -> VInt 2L
+       | Some (fd, orig) ->
+           Hashtbl.remove it.term_sessions h;
+           (try Unix.tcsetattr fd Unix.TCSAFLUSH orig; VInt 0L
+            with Unix.Unix_error _ -> VInt 6L))
+  | "sa_term_winsize" ->
+      (match decode_ptr it (need 1) with
+       | None -> VInt 1L
+       | Some (b, off) ->
+           mem_store it (VPtr (b, off)) U64 (VInt 0L);
+           (match term_fd_of_handle it (to_int64 (need 0)) with
+            | None -> VInt 2L
+            | Some fd ->
+                if Unix.isatty fd then begin
+                  let rows =
+                    try int_of_string (Sys.getenv "LINES") with _ -> 24
+                  in
+                  let cols =
+                    try int_of_string (Sys.getenv "COLUMNS") with _ -> 80
+                  in
+                  mem_store it (VPtr (b, off)) U16 (VInt (Int64.of_int rows));
+                  mem_store it (VPtr (b, Int64.add off 2L)) U16
+                    (VInt (Int64.of_int cols));
+                  VInt 0L
+                end
+                else VInt 8L))
+  | "sa_term_epoll_create" ->
+      (match decode_ptr it (need 1) with
+       | None -> VInt 1L
+       | Some _ ->
+           mem_store it (need 1) U64 (VInt 0L);
+           let flags = Int64.to_int (to_int64 (need 0)) in
+           if flags land (lnot 524288) <> 0 then VInt 1L
+           else begin
+             let h = !(it.next_handle) in
+             incr it.next_handle;
+             Hashtbl.replace it.epolls h (Hashtbl.create 8);
+             mem_store it (need 1) U64 (VInt (Int64.of_int h));
+             VInt 0L
+           end)
+  | "sa_term_epoll_ctl" ->
+      let ep = Int64.to_int (to_int64 (need 0)) in
+      let op = Int64.to_int (to_int64 (need 1)) in
+      let target = to_int64 (need 2) in
+      let events = Int64.to_int (to_int64 (need 3)) in
+      let data = to_int64 (need 4) in
+      if op < 1 || op > 3 then VInt 1L
+      else if op <> 2 && events = 0 then VInt 1L
+      else
+        (match Hashtbl.find_opt it.epolls ep with
+         | None -> VInt 2L
+         | Some tbl ->
+             (match term_fd_of_handle it target with
+              | None -> VInt 2L
+              | Some fd ->
+                  if op = 1 then
+                    if Hashtbl.mem tbl target then VInt 11L
+                    else begin
+                      Hashtbl.replace tbl target (fd, events, data);
+                      VInt 0L
+                    end
+                  else if op = 3 then
+                    if Hashtbl.mem tbl target then begin
+                      Hashtbl.replace tbl target (fd, events, data);
+                      VInt 0L
+                    end
+                    else VInt 3L
+                  else if Hashtbl.mem tbl target then begin
+                    Hashtbl.remove tbl target;
+                    VInt 0L
+                  end
+                  else VInt 3L))
+  | "sa_term_epoll_wait" ->
+      let ep = Int64.to_int (to_int64 (need 0)) in
+      let max_events = Int64.to_int (to_int64 (need 2)) in
+      let timeout_ms = Int64.to_int (to_int64 (need 3)) in
+      (match (decode_ptr it (need 1), decode_ptr it (need 4)) with
+       | (None, _) | (_, None) -> VInt 1L
+       | (Some (b, off), Some _) ->
+           mem_store it (need 4) U64 (VInt 0L);
+           if max_events <= 0 then VInt 1L
+           else
+             (match Hashtbl.find_opt it.epolls ep with
+              | None -> VInt 2L
+              | Some tbl ->
+                  let entries = Hashtbl.fold (fun _ v acc -> v :: acc) tbl [] in
+                  let rd =
+                    List.filter_map
+                      (fun (fd, ev, _) -> if ev land 1 <> 0 then Some fd else None)
+                      entries
+                  in
+                  let wr =
+                    List.filter_map
+                      (fun (fd, ev, _) -> if ev land 4 <> 0 then Some fd else None)
+                      entries
+                  in
+                  let timeout =
+                    if timeout_ms < 0 then -1.0
+                    else float_of_int timeout_ms /. 1000.0
+                  in
+                  let (rready, wready, _) =
+                    try Unix.select rd wr [] timeout
+                    with Unix.Unix_error _ -> ([], [], [])
+                  in
+                  let ready =
+                    List.filter_map
+                      (fun (fd, ev, data) ->
+                         let got =
+                           (if ev land 1 <> 0 && List.mem fd rready then 1 else 0)
+                           lor (if ev land 4 <> 0 && List.mem fd wready then 4 else 0)
+                         in
+                         if got <> 0 then Some (got, data) else None)
+                      entries
+                  in
+                  let ready =
+                    List.filteri (fun i _ -> i < max_events) ready
+                  in
+                  List.iteri
+                    (fun i (got, data) ->
+                       let base = Int64.add off (Int64.of_int (16 * i)) in
+                       mem_store it (VPtr (b, base)) U32
+                         (VInt (Int64.of_int got));
+                       mem_store it (VPtr (b, Int64.add base 4L)) U32 (VInt 0L);
+                       mem_store it (VPtr (b, Int64.add base 8L)) U64 (VInt data))
+                    ready;
+                  mem_store it (need 4) U64
+                    (VInt (Int64.of_int (List.length ready)));
+                  VInt 0L))
+  | "sa_term_epoll_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.epolls h then begin
+        Hashtbl.remove it.epolls h;
+        VInt 0L
+      end
+      else VInt 2L
   | "sa_coop_take_result" ->
       mem_store it (need 0) I32 (VInt 0L);
       VInt 1L
