@@ -3352,6 +3352,104 @@ L_N:\n\
     call @sa_print_bytes(&ERR_MSG, 4)\n\
     return 1\n"
 
+let small_src =
+  prog
+    "@extern sa_bcrypt_hash(&pw: ptr, pw_len: u64, cost: u32, &out: ptr, cap: u64, &out_len: ptr) -> i32\n\
+@extern sa_bcrypt_verify(&pw: ptr, pw_len: u64, &hash: ptr, hash_len: u64, &out_match: ptr) -> i32\n\
+@extern sa_keyring_available() -> u32\n\
+@extern sa_keyring_set(&col: ptr, col_len: u64, &key: ptr, key_len: u64, &secret: ptr, secret_len: u64) -> i32\n\
+@extern sa_keyring_get(&key: ptr, key_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32\n\
+@extern sa_keyring_remove(&key: ptr, key_len: u64) -> i32\n\
+@extern sa_fs_dir_entries_bulk(entries: u64, &dst: ptr, cap: u64) -> u64\n\
+@const PW = utf8:\"secret\"\n\
+@const KEY = utf8:\"k1\"\n\
+@const COL = utf8:\"session\"\n\
+@chk(v: i64, want: i64) -> i64:\n\
+L_E:\n\
+    ok = eq v, want\n\
+    !v\n\
+    !want\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@main() -> i32:\n\
+L_E:\n\
+    cnt = 0 as i64\n\
+    buf = stack_alloc 128\n\
+    slot = stack_alloc 8\n\
+    v = call @sa_keyring_available()\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_bcrypt_hash(&PW, 6, 4, &buf, 128, &slot)\n\
+    c = call @chk(v, 8)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as u64\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_bcrypt_hash(&PW, 6, 3, &buf, 128, &slot)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_bcrypt_verify(&PW, 6, &PW, 6, &slot)\n\
+    c = call @chk(v, 8)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_keyring_set(&COL, 7, &KEY, 2, &PW, 6)\n\
+    c = call @chk(v, 8)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_keyring_get(&KEY, 2, &buf, 128, &slot)\n\
+    c = call @chk(v, 8)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_keyring_remove(&KEY, 2)\n\
+    c = call @chk(v, 8)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_keyring_remove(&KEY, 0)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_fs_dir_entries_bulk(0, &buf, 4)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_fs_dir_entries_bulk(7, &buf, 0)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    ok = eq cnt, 11\n\
+    !cnt\n\
+    !buf\n\
+    !slot\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n"
+
 let overlay_src =
   prog
     "@ffi_wrapper main() -> i32:\n\
@@ -3941,6 +4039,7 @@ let test_interp () =
   expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
   expect_run "peer helpers interp" peer_src 0 "ok\n";
   expect_run "probe surface interp" probe_src 0 "ok\n";
+  expect_run "bcrypt keyring bulk interp" small_src 0 "ok\n";
   expect_run "interp overlay f32 bits" overlay_src 0 "ok\n"
 
 (* ------------------------------------------------------------------ *)
@@ -9199,6 +9298,7 @@ let test_asm_e2e () =
         ("tls", tls_src, 0, "ok\n");
         ("peer", peer_src, 0, "ok\n");
         ("probe", probe_src, 0, "ok\n");
+        ("small", small_src, 0, "ok\n");
         ("overlay", overlay_src, 0, "ok\n");
         ("pty", pty_src, 0, "ok\n");
         ("procpath", procpath_src, 0, "ok\n");

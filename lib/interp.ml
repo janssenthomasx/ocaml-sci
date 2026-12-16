@@ -9354,6 +9354,72 @@ and call_builtin it name args =
             VInt 0L
         | _ -> VInt (-22L)
       end
+  | "sa_bcrypt_hash" ->
+      if to_int64 (need 5) = 0L then VInt 1L
+      else begin
+        mem_store it (need 5) U64 (VInt 0L);
+        let cost = Int64.logand (to_int64 (need 2)) 0xFFFFFFFFL in
+        if to_int64 (need 0) = 0L && to_int64 (need 1) > 0L then VInt 1L
+        else if cost < 4L || cost > 31L then VInt 1L
+        else VInt 8L
+      end
+  | "sa_bcrypt_verify" ->
+      if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) U32 (VInt 0L);
+        if (to_int64 (need 0) = 0L && to_int64 (need 1) > 0L)
+           || (to_int64 (need 2) = 0L && to_int64 (need 3) > 0L)
+        then VInt 1L
+        else VInt 8L
+      end
+  | "sa_keyring_available" -> VInt 0L
+  | "sa_keyring_set" ->
+      if to_int64 (need 2) = 0L || to_int64 (need 3) = 0L
+         || to_int64 (need 4) = 0L
+      then VInt 1L
+      else VInt 8L
+  | "sa_keyring_get" ->
+      if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) U64 (VInt 0L);
+        if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt 1L
+        else VInt 8L
+      end
+  | "sa_keyring_remove" ->
+      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt 1L
+      else VInt 8L
+  | "sa_fs_dir_entries_bulk" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let cap = to_int64 (need 2) in
+      if cap <= 0L || to_int64 (need 1) = 0L then VInt 0L
+      else
+        (match Hashtbl.find_opt it.fs_entries h with
+         | None -> VInt 0L
+         | Some entries ->
+             let n = min (Int64.to_int cap) (List.length entries) in
+             for i = 0 to n - 1 do
+               let (name, kind, _ino) = List.nth entries i in
+               let str_id = !(it.next_block) in
+               incr it.next_block;
+               Hashtbl.replace it.blocks str_id (Bytes.make 16 '\000');
+               mem_store it (VPtr (str_id, 0L)) Ptr (intern_text it name);
+               mem_store it (VPtr (str_id, 8L)) U64
+                 (VInt (Int64.of_int (String.length name)));
+               let rec_id = !(it.next_block) in
+               incr it.next_block;
+               Hashtbl.replace it.blocks rec_id (Bytes.make 24 '\000');
+               mem_store it (VPtr (rec_id, 0L)) Ptr (VPtr (str_id, 0L));
+               mem_store it (VPtr (rec_id, 8L)) U64
+                 (VInt (if kind = 2 then 1L else 0L));
+               mem_store it (VPtr (rec_id, 16L)) I64 (VInt (Int64.of_int kind));
+               (match decode_ptr it (need 1) with
+                | Some (b, off) ->
+                    mem_store it
+                      (VPtr (b, Int64.add off (Int64.of_int (i * 8))))
+                      Ptr (VPtr (rec_id, 0L))
+                | None -> ())
+             done;
+             VInt (Int64.of_int n))
   | "sys_argc" -> VInt (Int64.of_int (List.length it.argv))
   | "sys_argv" ->
       let idx = Int64.to_int (to_int64 (need 0)) in
