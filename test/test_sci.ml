@@ -13655,7 +13655,245 @@ L_BAD:
              ssh_err)
   end
 
+(* sa_keyring interp dlopen libsecret (sci sa_crypto_keyring.zig).
+   This machine has no libsecret and tests must never touch a real
+   keyring, so a fake libsecret fixture (in-memory map, GError
+   injection on key "boom" / collection "badcol", schema and attr
+   checks) is compiled to a temp dir and injected via
+   SA_KEYRING_LIB.  ASM keeps the probe surface: small_src in the
+   ASM e2e table still expects available=0 / unsupported=8. *)
+let test_keyring () =
+  let dir =
+    let b = Filename.temp_file "keyringfake" "" in
+    (try Sys.remove b with _ -> ());
+    Unix.mkdir b 0o755;
+    b
+  in
+  let c_path = Filename.concat dir "fake_secret.c" in
+  let so_path = Filename.concat dir "libsecret-1.so.0" in
+  let oc = open_out c_path in
+  output_string oc
+    "#include <stdarg.h>\n\
+     #include <stdlib.h>\n\
+     #include <string.h>\n\
+     typedef struct { unsigned int domain; int code; const char *message; } GError;\n\
+     typedef struct { const char *name; int type_; } Attr;\n\
+     typedef struct { const char *name; int flags; Attr attributes[32];\n\
+       int reserved; void *r1,*r2,*r3,*r4,*r5,*r6,*r7; } Schema;\n\
+     static char *keys[64]; static char *vals[64]; static int n = 0;\n\
+     static void set_err(GError **err) {\n\
+       *err = malloc(sizeof(GError));\n\
+       (*err)->domain = 1; (*err)->code = 1; (*err)->message = \"boom\"; }\n\
+     static int schema_ok(const Schema *s) {\n\
+       return s && strcmp(s->name, \"org.sa.std.Keyring\") == 0\n\
+         && s->flags == 2 && s->attributes[0].name\n\
+         && strcmp(s->attributes[0].name, \"key\") == 0; }\n\
+     static const char *attr_key(va_list ap) {\n\
+       const char *name = va_arg(ap, const char *);\n\
+       const char *value = va_arg(ap, const char *);\n\
+       if (!name || strcmp(name, \"key\") != 0) return NULL;\n\
+       return value; }\n\
+     int secret_password_store_sync(const Schema *s, const char *collection,\n\
+       const char *label, const char *password, void *cancellable,\n\
+       GError **err, ...) {\n\
+       va_list ap; const char *k; int i;\n\
+       (void)cancellable;\n\
+       va_start(ap, err); k = attr_key(ap); va_end(ap);\n\
+       if (!schema_ok(s) || !k || strcmp(k, label) != 0\n\
+           || strcmp(collection, \"badcol\") == 0\n\
+           || strcmp(k, \"boom\") == 0) { set_err(err); return 0; }\n\
+       for (i = 0; i < n; i++) if (strcmp(keys[i], k) == 0) {\n\
+         free(vals[i]); vals[i] = strdup(password); return 1; }\n\
+       keys[n] = strdup(k); vals[n] = strdup(password); n++; return 1; }\n\
+     char *secret_password_lookup_sync(const Schema *s, void *cancellable,\n\
+       GError **err, ...) {\n\
+       va_list ap; const char *k; int i;\n\
+       (void)cancellable;\n\
+       va_start(ap, err); k = attr_key(ap); va_end(ap);\n\
+       if (!schema_ok(s) || !k || strcmp(k, \"boom\") == 0) {\n\
+         set_err(err); return NULL; }\n\
+       for (i = 0; i < n; i++)\n\
+         if (strcmp(keys[i], k) == 0) return strdup(vals[i]);\n\
+       return NULL; }\n\
+     int secret_password_clear_sync(const Schema *s, void *cancellable,\n\
+       GError **err, ...) {\n\
+       va_list ap; const char *k; int i;\n\
+       (void)cancellable;\n\
+       va_start(ap, err); k = attr_key(ap); va_end(ap);\n\
+       if (!schema_ok(s) || !k || strcmp(k, \"boom\") == 0) {\n\
+         set_err(err); return 0; }\n\
+       for (i = 0; i < n; i++) if (strcmp(keys[i], k) == 0) {\n\
+         free(keys[i]); free(vals[i]); n--;\n\
+         keys[i] = keys[n]; vals[i] = vals[n]; return 1; }\n\
+       return 0; }\n\
+     void g_error_free(GError *err) { free(err); }\n\
+     void g_free(void *p) { free(p); }\n";
+  close_out oc;
+  let built =
+    Sys.command
+      (Printf.sprintf "cc -shared -fPIC -o %s %s 2>/dev/null" so_path c_path)
+    = 0
+  in
+  if not built then begin
+    incr skipped;
+    Printf.printf "skip keyring fake libsecret build\n%!"
+  end
+  else begin
+    let src =
+      prog
+        "@extern sa_keyring_available() -> u32\n\
+         @extern sa_keyring_set(&col: ptr, col_len: u64, &key: ptr, key_len: u64, &secret: ptr, secret_len: u64) -> i32\n\
+         @extern sa_keyring_get(&key: ptr, key_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32\n\
+         @extern sa_keyring_remove(&key: ptr, key_len: u64) -> i32\n\
+         @const PW = utf8:\"secret\"\n\
+         @const PW2 = utf8:\"pw\"\n\
+         @const KEY = utf8:\"k1\"\n\
+         @const MISS = utf8:\"zz\"\n\
+         @const BOOM = utf8:\"boom\"\n\
+         @const COL = utf8:\"session\"\n\
+         @const BADCOL = utf8:\"badcol\"\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+         \    ok = eq v, want\n\
+         \    !v\n\
+         \    !want\n\
+         \    br ok -> L_Y, L_N\n\
+         L_Y:\n\
+         \    !ok\n\
+         \    return 1\n\
+         L_N:\n\
+         \    !ok\n\
+         \    return 0\n\
+         @main() -> i32:\n\
+         L_E:\n\
+         \    cnt = 0 as i64\n\
+         \    buf = stack_alloc 128\n\
+         \    slot = stack_alloc 8\n\
+         \    v = call @sa_keyring_available()\n\
+         \    c = call @chk(v, 1)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_set(&COL, 7, &KEY, 2, &PW, 6)\n\
+         \    c = call @chk(v, 0)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_get(&KEY, 2, &buf, 128, &slot)\n\
+         \    c = call @chk(v, 0)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = load slot+0 as u64\n\
+         \    c = call @chk(v, 6)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = load buf+0 as u8\n\
+         \    c = call @chk(v, 115)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = load buf+5 as u8\n\
+         \    c = call @chk(v, 116)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_get(&MISS, 2, &buf, 128, &slot)\n\
+         \    c = call @chk(v, 3)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = load slot+0 as u64\n\
+         \    c = call @chk(v, 0)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_get(&KEY, 2, &buf, 3, &slot)\n\
+         \    c = call @chk(v, 9)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = load slot+0 as u64\n\
+         \    c = call @chk(v, 6)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_set(&COL, 0, &MISS, 2, &PW2, 2)\n\
+         \    c = call @chk(v, 0)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_set(&COL, 7, &BOOM, 4, &PW, 6)\n\
+         \    c = call @chk(v, 6)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_get(&BOOM, 4, &buf, 128, &slot)\n\
+         \    c = call @chk(v, 6)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_remove(&BOOM, 4)\n\
+         \    c = call @chk(v, 6)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_set(&BADCOL, 6, &KEY, 2, &PW, 6)\n\
+         \    c = call @chk(v, 6)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_remove(&KEY, 2)\n\
+         \    c = call @chk(v, 0)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_remove(&KEY, 2)\n\
+         \    c = call @chk(v, 3)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_remove(&KEY, 0)\n\
+         \    c = call @chk(v, 1)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    v = call @sa_keyring_set(&COL, 7, &KEY, 0, &PW, 6)\n\
+         \    c = call @chk(v, 1)\n\
+         \    cnt = add cnt, c\n\
+         \    !c\n\
+         \    !v\n\
+         \    ok = eq cnt, 19\n\
+         \    !cnt\n\
+         \    !buf\n\
+         \    !slot\n\
+         \    br ok -> L_Y, L_N\n\
+         L_Y:\n\
+         \    !ok\n\
+         \    call @sa_print_bytes(&OK_MSG, 3)\n\
+         \    return 0\n\
+         L_N:\n\
+         \    !ok\n\
+         \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+         \    return 1\n"
+    in
+    Unix.putenv "SA_KEYRING_LIB" so_path;
+    expect_run "keyring interp dlopen fake libsecret" src 0 "ok\n";
+    Unix.putenv "SA_KEYRING_LIB" "";
+    (* Path change reloads: back to the real (absent) libsecret. *)
+    expect_run "keyring interp absent after fixture"
+      (prog
+         "@extern sa_keyring_available() -> u32\n\
+          @main() -> i32:\n\
+          L_E:\n\
+          \    v = call @sa_keyring_available()\n\
+          \    return v\n")
+      0 ""
+  end
+
 let () =
+  test_keyring ();
   test_ssh_core ();
   test_ssh_client ();
   test_ssh_server ();

@@ -16,9 +16,10 @@ channel_accept/channel_exec/channel write/read/send_exit/close/
 bind_close/session_close, hostkey 未加密 ed25519 文件)。
 系统 OpenSSH pubkey (query+signed) 与 SA client password
 (deny 后 accept) 双会话互通验证。ASM 全 26 仍 probe (flags=0)。
-interp probe 剩余约 67 (ts34/quic18/http3 11/keyring4)。
-并发侦察结论: keyring interp C stub dlopen libsecret 为下一小
-单元 (本机无 libsecret, 假库仅作测试夹具, ASM 保持 probe);
+interp probe 剩余约 63 (ts34/quic18/http3 11)。
+keyring interp 已真实现 (C stub dlopen libsecret-1.so.0, 假库夹具
+19 项校验, 本机无 libsecret 时 available=0/unsupported=8 与 sci
+一致); ASM 保持 probe, 登记 partial (见下)。
 quic/http3 为 sci 真协议机 (ngtcp2+gnutls+nghttp3, 本机三库缺席,
 装库决策前保持诚实 probe, 不造假库不翻 supported)。
 
@@ -194,6 +195,12 @@ quic/http3 为 sci 真协议机 (ngtcp2+gnutls+nghttp3, 本机三库缺席,
 - wss ASM: sa_std_ws_client_connect wss + http websocket wss — interp 真, ASM 缺; 照抄源 src/runtime/sa_ws_client.zig
 - http2 server session: 仅 perform_server_handshake, 无 server 请求处理; 照抄源 src/runtime/sa_http2.zig
 - va_* / native escape 非空: 双路响亮报错 (sci 同为边界)
+- keyring (4): interp dlopen libsecret 真实现 (SA_KEYRING_LIB 仅测试
+  夹具注入, 默认 libsecret-1.so.0); ASM probe (available=0, 操作
+  unsupported=8), 照抄源 src/runtime/sa_crypto_keyring.zig
+- tls_server/shaped ASM: interp 真, ASM probe; 并发评估结论可行,
+  7 批 (server S1-S4 + shaped H1-H3), 无需新密码学大件, 主风险
+  emit_asm 触发守卫单次发射与私钥签名侧 (PSS 编码/ECDSA P-384 sign)
 
 ## 批次计划
 

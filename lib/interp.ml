@@ -159,6 +159,15 @@ external pty_winsize_set : Unix.file_descr -> int -> int -> int
 external pty_poll_events : Unix.file_descr -> int -> int = "sa_pty_poll"
 external ifaddrs_json : unit -> string = "sa_ifaddrs_json"
 
+(* sa_keyring: dlopen libsecret via keyring_stubs.c, mirroring sci
+   sa_crypto_keyring.zig.  ASM keeps the probe surface (no dlopen in
+   static syscall-only code), so keyring is interp-real / ASM-probe. *)
+external keyring_available_c : unit -> int = "sa_keyring_available_c"
+external keyring_set_c : string -> string -> string -> int
+  = "sa_keyring_set_c"
+external keyring_get_c : string -> int * string = "sa_keyring_get_c"
+external keyring_remove_c : string -> int = "sa_keyring_remove_c"
+
 
 type jval = {
   mutable jk : int;
@@ -17677,22 +17686,61 @@ and call_builtin it name args =
               VInt 0L
         end
       end
-  | "sa_keyring_available" -> VInt 0L
+  | "sa_keyring_available" -> VInt (Int64.of_int (keyring_available_c ()))
   | "sa_keyring_set" ->
-      if to_int64 (need 2) = 0L || to_int64 (need 3) = 0L
-         || to_int64 (need 4) = 0L
+      (* sci order: key/secret null or key_len 0 -> 1 before the
+         libsecret probe; empty collection means "default", a null
+         collection with nonzero length surfaces as NOMEM 5 (sci
+         maps collectionZ failure to ERR_NOMEM). *)
+      if to_int64 (need 2) = 0L || to_int64 (need 4) = 0L
+         || to_int64 (need 3) = 0L
       then VInt 1L
-      else VInt 8L
+      else if keyring_available_c () = 0 then VInt 8L
+      else if to_int64 (need 1) <> 0L && to_int64 (need 0) = 0L
+      then VInt 5L
+      else
+        let collection =
+          if to_int64 (need 1) = 0L then "default"
+          else
+            bytes_of_ptr it (need 0) (Int64.to_int (to_int64 (need 1)))
+        in
+        let key =
+          bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))
+        in
+        let secret =
+          bytes_of_ptr it (need 4) (Int64.to_int (to_int64 (need 5)))
+        in
+        VInt (Int64.of_int (keyring_set_c collection key secret))
   | "sa_keyring_get" ->
       if to_int64 (need 4) = 0L then VInt 1L
       else begin
         mem_store it (need 4) U64 (VInt 0L);
         if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt 1L
-        else VInt 8L
+        else
+          let key =
+            bytes_of_ptr it (need 0) (Int64.to_int (to_int64 (need 1)))
+          in
+          let (status, secret) = keyring_get_c key in
+          if status <> 0 then VInt (Int64.of_int status)
+          else begin
+            mem_store it (need 4) U64
+              (VInt (Int64.of_int (String.length secret)));
+            if Int64.of_int (String.length secret) > to_int64 (need 3)
+            then VInt 9L
+            else if to_int64 (need 2) = 0L then VInt 1L
+            else begin
+              write_bytes it (need 2) secret;
+              VInt 0L
+            end
+          end
       end
   | "sa_keyring_remove" ->
       if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt 1L
-      else VInt 8L
+      else
+        let key =
+          bytes_of_ptr it (need 0) (Int64.to_int (to_int64 (need 1)))
+        in
+        VInt (Int64.of_int (keyring_remove_c key))
   | "sa_fs_dir_entries_bulk" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       let cap = to_int64 (need 2) in
