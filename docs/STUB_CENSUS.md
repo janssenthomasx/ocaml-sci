@@ -140,9 +140,9 @@ available=0/构造器 8/句柄类 2 与 sci 一致); ASM 保持 probe,
 interp 原生 session; ASM B1 ctx + B2 cookie/flight/accept/read/
 write/close 原生 (stateless HMAC cookie + HelloVerifyRequest,
 ServerHello/Cert/SKE/SHD flight, epoch-1 AEAD Finished 验/发,
-openssl s_client -dtls1_2 验证链+echo 双路 e2e)。双路 partial:
-AES-256 套件未实现 SHA384 PRF (双路 PRF 硬编码 SHA256, 选中
-256 后与真客户端 Finished 对不上, 实际仅 AES-128 可互通)。
+openssl s_client -dtls1_2 验证链+echo 双路 e2e)。AES-256 套件
+已补 SHA384 PRF + transcript hash 双路 (d742563, RFC 5288,
+openssl ECDHE-RSA-AES256-GCM-SHA384 e2e)。
 ASM partial: RSA/EC P-256 证书签名 (EC P-384/Ed25519/RSA-PSS
 accept -5; interp 支持 EC P-384); handshake 分片不重组 (interp
 有重组); 明文缓冲 16384 上限。
