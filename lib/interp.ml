@@ -2753,6 +2753,146 @@ let sha1_digest (data : string) : string =
     [!h0;!h1;!h2;!h3;!h4];
   Bytes.to_string out
 
+
+let sha512_k = [|
+  0x428a2f98d728ae22L; 0x7137449123ef65cdL; 0xb5c0fbcfec4d3b2fL; 0xe9b5dba58189dbbcL;
+  0x3956c25bf348b538L; 0x59f111f1b605d019L; 0x923f82a4af194f9bL; 0xab1c5ed5da6d8118L;
+  0xd807aa98a3030242L; 0x12835b0145706fbeL; 0x243185be4ee4b28cL; 0x550c7dc3d5ffb4e2L;
+  0x72be5d74f27b896fL; 0x80deb1fe3b1696b1L; 0x9bdc06a725c71235L; 0xc19bf174cf692694L;
+  0xe49b69c19ef14ad2L; 0xefbe4786384f25e3L; 0x0fc19dc68b8cd5b5L; 0x240ca1cc77ac9c65L;
+  0x2de92c6f592b0275L; 0x4a7484aa6ea6e483L; 0x5cb0a9dcbd41fbd4L; 0x76f988da831153b5L;
+  0x983e5152ee66dfabL; 0xa831c66d2db43210L; 0xb00327c898fb213fL; 0xbf597fc7beef0ee4L;
+  0xc6e00bf33da88fc2L; 0xd5a79147930aa725L; 0x06ca6351e003826fL; 0x142929670a0e6e70L;
+  0x27b70a8546d22ffcL; 0x2e1b21385c26c926L; 0x4d2c6dfc5ac42aedL; 0x53380d139d95b3dfL;
+  0x650a73548baf63deL; 0x766a0abb3c77b2a8L; 0x81c2c92e47edaee6L; 0x92722c851482353bL;
+  0xa2bfe8a14cf10364L; 0xa81a664bbc423001L; 0xc24b8b70d0f89791L; 0xc76c51a30654be30L;
+  0xd192e819d6ef5218L; 0xd69906245565a910L; 0xf40e35855771202aL; 0x106aa07032bbd1b8L;
+  0x19a4c116b8d2d0c8L; 0x1e376c085141ab53L; 0x2748774cdf8eeb99L; 0x34b0bcb5e19b48a8L;
+  0x391c0cb3c5c95a63L; 0x4ed8aa4ae3418acbL; 0x5b9cca4f7763e373L; 0x682e6ff3d6b2b8a3L;
+  0x748f82ee5defb2fcL; 0x78a5636f43172f60L; 0x84c87814a1f0ab72L; 0x8cc702081a6439ecL;
+  0x90befffa23631e28L; 0xa4506cebde82bde9L; 0xbef9a3f7b2c67915L; 0xc67178f2e372532bL;
+  0xca273eceea26619cL; 0xd186b8c721c0c207L; 0xeada7dd6cde0eb1eL; 0xf57d4f7fee6ed178L;
+  0x06f067aa72176fbaL; 0x0a637dc5a2c898a6L; 0x113f9804bef90daeL; 0x1b710b35131c471bL;
+  0x28db77f523047d84L; 0x32caab7b40c72493L; 0x3c9ebe0a15c9bebcL; 0x431d67c49c100d4cL;
+  0x4cc5d4becb3e42b6L; 0x597f299cfc657e2aL; 0x5fcb6fab3ad6faecL; 0x6c44198c4a475817L;
+|]
+let sha512_h0 = [|
+  0x6a09e667f3bcc908L; 0xbb67ae8584caa73bL; 0x3c6ef372fe94f82bL; 0xa54ff53a5f1d36f1L;
+  0x510e527fade682d1L; 0x9b05688c2b3e6c1fL; 0x1f83d9abfb41bd6bL; 0x5be0cd19137e2179L;
+|]
+let sha384_h0 = [|
+  0xcbbb9d5dc1059ed8L; 0x629a292a367cd507L; 0x9159015a3070dd17L; 0x152fecd8f70e5939L;
+  0x67332667ffc00b31L; 0x8eb44a8768581511L; 0xdb0c2e0d64f98fa7L; 0x47b5481dbefa4fa4L;
+|]
+let rotr64 x n = Int64.logor (Int64.shift_right_logical x n) (Int64.shift_left x (64 - n))
+
+let sha512_digest_gen h0 out_words (data : string) : string =
+  let bitlen = Int64.mul (Int64.of_int (String.length data)) 8L in
+  let pad_len =
+    let rem = (String.length data + 1) mod 128 in
+    if rem <= 112 then 112 - rem else 240 - rem
+  in
+  let total = String.length data + 1 + pad_len + 16 in
+  let msg = Bytes.make total '\000' in
+  Bytes.blit_string data 0 msg 0 (String.length data);
+  Bytes.set msg (String.length data) '\128';
+  for i = 0 to 7 do
+    Bytes.set msg (total - 8 + i)
+      (Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical bitlen (8 * (7 - i))) 0xFFL)))
+  done;
+  let h = Array.copy h0 in
+  let w = Array.make 80 0L in
+  let be64 (b : bytes) i =
+    let v = ref 0L in
+    for j = 0 to 7 do
+      v := Int64.logor (Int64.shift_left !v 8) (Int64.of_int (Char.code (Bytes.get b (i + j))))
+    done;
+    !v
+  in
+  let off = ref 0 in
+  while !off < total do
+    for t = 0 to 15 do w.(t) <- be64 msg (!off + t * 8) done;
+    for t = 16 to 79 do
+      let x = w.(t-15) and y = w.(t-2) in
+      let s0 = Int64.logxor (Int64.logxor (rotr64 x 1) (rotr64 x 8)) (Int64.shift_right_logical x 7) in
+      let s1 = Int64.logxor (Int64.logxor (rotr64 y 19) (rotr64 y 61)) (Int64.shift_right_logical y 6) in
+      w.(t) <- Int64.add (Int64.add (Int64.add w.(t-16) s0) w.(t-7)) s1
+    done;
+    let a=ref h.(0) and b=ref h.(1) and c=ref h.(2) and d=ref h.(3)
+    and e=ref h.(4) and f=ref h.(5) and g=ref h.(6) and hh=ref h.(7) in
+    for t = 0 to 79 do
+      let s1 = Int64.logxor (Int64.logxor (rotr64 !e 14) (rotr64 !e 18)) (rotr64 !e 41) in
+      let ch = Int64.logxor (Int64.logand !e !f) (Int64.logand (Int64.lognot !e) !g) in
+      let t1 = Int64.add (Int64.add (Int64.add (Int64.add !hh s1) ch) sha512_k.(t)) w.(t) in
+      let s0 = Int64.logxor (Int64.logxor (rotr64 !a 28) (rotr64 !a 34)) (rotr64 !a 39) in
+      let maj = Int64.logxor (Int64.logxor (Int64.logand !a !b) (Int64.logand !a !c)) (Int64.logand !b !c) in
+      let t2 = Int64.add s0 maj in
+      hh := !g; g := !f; f := !e;
+      e := Int64.add !d t1;
+      d := !c; c := !b; b := !a;
+      a := Int64.add t1 t2
+    done;
+    let vals = [!a;!b;!c;!d;!e;!f;!g;!hh] in
+    List.iteri (fun i v -> h.(i) <- Int64.add h.(i) v) vals;
+    off := !off + 128
+  done;
+  let out = Bytes.make (out_words * 8) '\000' in
+  for i = 0 to out_words - 1 do
+    for j = 0 to 7 do
+      Bytes.set out (i*8+j)
+        (Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical h.(i) (8*(7-j))) 0xFFL)))
+    done
+  done;
+  Bytes.to_string out
+
+let sha512_digest data = sha512_digest_gen sha512_h0 8 data
+let sha384_digest data = sha512_digest_gen sha384_h0 6 data
+
+let hmac_digest block_size digest key msg =
+  let key = if String.length key > block_size then digest key else key in
+  let kpad = Bytes.make block_size '\000' in
+  Bytes.blit_string key 0 kpad 0 (String.length key);
+  let ipad = Bytes.map (fun ch -> Char.chr (Char.code ch lxor 0x36)) kpad in
+  let opad = Bytes.map (fun ch -> Char.chr (Char.code ch lxor 0x5c)) kpad in
+  digest (Bytes.to_string opad ^ digest (Bytes.to_string ipad ^ msg))
+
+let hmac_sha1 key msg = hmac_digest 64 sha1_digest key msg
+let hmac_sha256 key msg = hmac_digest 64 sha256_digest key msg
+let hmac_sha512 key msg = hmac_digest 128 sha512_digest key msg
+
+let pbkdf2_hmac_sha256 pw salt iterations out_len =
+  let out = Buffer.create out_len in
+  let block = ref 1 in
+  while Buffer.length out < out_len do
+    let idx =
+      String.init 4 (fun i -> Char.chr ((!block lsr (8 * (3 - i))) land 0xFF))
+    in
+    let u = ref (hmac_sha256 pw (salt ^ idx)) in
+    let t = Bytes.of_string !u in
+    for _ = 2 to iterations do
+      u := hmac_sha256 pw !u;
+      for i = 0 to 31 do
+        Bytes.set t i (Char.chr (Char.code (Bytes.get t i) lxor Char.code !u.[i]))
+      done
+    done;
+    Buffer.add_bytes out t;
+    incr block
+  done;
+  String.sub (Buffer.contents out) 0 out_len
+
+let hkdf_sha256 salt ikm info out_len =
+  let salt = if salt = "" then String.make 32 '\000' else salt in
+  let prk = hmac_sha256 salt ikm in
+  let out = Buffer.create out_len in
+  let prev = ref "" in
+  let counter = ref 1 in
+  while Buffer.length out < out_len do
+    prev := hmac_sha256 prk (!prev ^ info ^ String.make 1 (Char.chr !counter));
+    Buffer.add_string out !prev;
+    incr counter
+  done;
+  String.sub (Buffer.contents out) 0 out_len
+
 let hex_lower_of (s : string) : string =
   let tbl = "0123456789abcdef" in
   let out = Bytes.make (String.length s * 2) '\000' in
@@ -9663,6 +9803,103 @@ and call_builtin it name args =
            let v = VPtr (id, 0L) in
            Hashtbl.replace it.tl_cells key v;
            v)
+  | "sa_md5" | "sa_sha1" | "sa_sha256" | "sa_sha384" | "sa_sha512" as name ->
+      let dlen = Int64.to_int (to_int64 (need 1)) in
+      if to_int64 (need 2) = 0L then VInt 1L
+      else if dlen > 0 && to_int64 (need 0) = 0L then VInt 1L
+      else
+        (try
+           let data = bytes_of_ptr it (need 0) dlen in
+           let digest =
+             match name with
+             | "sa_md5" -> md5_digest data
+             | "sa_sha1" -> sha1_digest data
+             | "sa_sha256" -> sha256_digest data
+             | "sa_sha384" -> sha384_digest data
+             | _ -> sha512_digest data
+           in
+           mem_copy_in it (need 2) digest;
+           VInt 0L
+         with _ -> VInt 1L)
+  | "sa_hmac_sha1" | "sa_hmac_sha256" | "sa_hmac_sha512" as name ->
+      let klen = Int64.to_int (to_int64 (need 1)) in
+      let mlen = Int64.to_int (to_int64 (need 3)) in
+      if to_int64 (need 4) = 0L then VInt 1L
+      else if (klen > 0 && to_int64 (need 0) = 0L)
+              || (mlen > 0 && to_int64 (need 2) = 0L) then VInt 1L
+      else
+        (try
+           let key = bytes_of_ptr it (need 0) klen in
+           let msg = bytes_of_ptr it (need 2) mlen in
+           let digest =
+             match name with
+             | "sa_hmac_sha1" -> hmac_sha1 key msg
+             | "sa_hmac_sha256" -> hmac_sha256 key msg
+             | _ -> hmac_sha512 key msg
+           in
+           mem_copy_in it (need 4) digest;
+           VInt 0L
+         with _ -> VInt 1L)
+  | "sa_hmac_sha1_hex" | "sa_hmac_sha256_hex" as name ->
+      let klen = Int64.to_int (to_int64 (need 1)) in
+      let mlen = Int64.to_int (to_int64 (need 3)) in
+      let cap = Int64.to_int (to_int64 (need 5)) in
+      let need_len = if name = "sa_hmac_sha1_hex" then 40 else 64 in
+      if to_int64 (need 6) = 0L then VInt 1L
+      else begin
+        mem_store it (need 6) U64 (VInt (Int64.of_int need_len));
+        if cap < need_len then VInt 9L
+        else if (klen > 0 && to_int64 (need 0) = 0L)
+                || (mlen > 0 && to_int64 (need 2) = 0L)
+                || to_int64 (need 4) = 0L then VInt 1L
+        else
+          (try
+             let key = bytes_of_ptr it (need 0) klen in
+             let msg = bytes_of_ptr it (need 2) mlen in
+             let digest =
+               if name = "sa_hmac_sha1_hex" then hmac_sha1 key msg
+               else hmac_sha256 key msg
+             in
+             mem_copy_in it (need 4) (hex_lower_of digest);
+             VInt 0L
+           with _ -> VInt 1L)
+      end
+  | "sa_pbkdf2_hmac_sha256" ->
+      let pwlen = Int64.to_int (to_int64 (need 1)) in
+      let slen = Int64.to_int (to_int64 (need 3)) in
+      let iterations = Int64.to_int (to_int64 (need 4)) in
+      let out_len = Int64.to_int (to_int64 (need 6)) in
+      if iterations < 1 || out_len < 0 then VInt 1L
+      else if out_len > 0 && to_int64 (need 5) = 0L then VInt 1L
+      else if (pwlen > 0 && to_int64 (need 0) = 0L)
+              || (slen > 0 && to_int64 (need 2) = 0L) then VInt 1L
+      else
+        (try
+           let pw = bytes_of_ptr it (need 0) pwlen in
+           let salt = bytes_of_ptr it (need 2) slen in
+           if out_len > 0 then
+             mem_copy_in it (need 5) (pbkdf2_hmac_sha256 pw salt iterations out_len);
+           VInt 0L
+         with _ -> VInt 1L)
+  | "sa_hkdf_sha256" ->
+      let slen = Int64.to_int (to_int64 (need 1)) in
+      let ilen = Int64.to_int (to_int64 (need 3)) in
+      let flen = Int64.to_int (to_int64 (need 5)) in
+      let out_len = Int64.to_int (to_int64 (need 7)) in
+      if out_len < 0 || out_len > 255 * 32 then VInt 1L
+      else if out_len > 0 && to_int64 (need 6) = 0L then VInt 1L
+      else if (slen > 0 && to_int64 (need 0) = 0L)
+              || (ilen > 0 && to_int64 (need 2) = 0L)
+              || (flen > 0 && to_int64 (need 4) = 0L) then VInt 1L
+      else
+        (try
+           let salt = bytes_of_ptr it (need 0) slen in
+           let ikm = bytes_of_ptr it (need 2) ilen in
+           let info = bytes_of_ptr it (need 4) flen in
+           if out_len > 0 then
+             mem_copy_in it (need 6) (hkdf_sha256 salt ikm info out_len);
+           VInt 0L
+         with _ -> VInt 1L)
   | "sa_crypto_random_bytes" ->
       let len = Int64.to_int (to_int64 (need 1)) in
       if len = 0 then VInt 0L

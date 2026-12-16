@@ -2409,6 +2409,454 @@ let test_asm_e2e () =
              return 1\n\
          ",
          0, "ok\n");
+        ("hash",
+         prelude ^
+         "@extern sa_md5(&data: ptr, data_len: u64, &out: ptr) -> i32\n\
+         @extern sa_sha1(&data: ptr, data_len: u64, &out: ptr) -> i32\n\
+         @extern sa_sha256(&data: ptr, data_len: u64, &out: ptr) -> i32\n\
+         @extern sa_sha384(&data: ptr, data_len: u64, &out: ptr) -> i32\n\
+         @extern sa_sha512(&data: ptr, data_len: u64, &out: ptr) -> i32\n\
+         @extern sa_hmac_sha1(&key: ptr, key_len: u64, &msg: ptr, msg_len: u64, &out: ptr) -> i32\n\
+         @extern sa_hmac_sha256(&key: ptr, key_len: u64, &msg: ptr, msg_len: u64, &out: ptr) -> i32\n\
+         @extern sa_hmac_sha512(&key: ptr, key_len: u64, &msg: ptr, msg_len: u64, &out: ptr) -> i32\n\
+         @extern sa_hmac_sha1_hex(&key: ptr, key_len: u64, &msg: ptr, msg_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32\n\
+         @extern sa_hmac_sha256_hex(&key: ptr, key_len: u64, &msg: ptr, msg_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32\n\
+         @extern sa_pbkdf2_hmac_sha256(&pw: ptr, pw_len: u64, &salt: ptr, salt_len: u64, iterations: u32, &out: ptr, out_len: u64) -> i32\n\
+         @extern sa_hkdf_sha256(&salt: ptr, salt_len: u64, &ikm: ptr, ikm_len: u64, &info: ptr, info_len: u64, &out: ptr, out_len: u64) -> i32\n\
+         @const ABC = utf8:\"abc\"\n\
+         @const KEY = utf8:\"key\"\n\
+         @const MSG = utf8:\"The quick brown fox jumps over the lazy dog\"\n\
+         @const PW = utf8:\"password\"\n\
+         @const SALT = utf8:\"salt\"\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @chkb(&p: ptr, idx: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             q = ptr_add p, idx\n\
+             v = load q+0 as u8\n\
+             !q\n\
+             !idx\n\
+             !p\n\
+             c = call @chk(v, want)\n\
+             !v\n\
+             !want\n\
+             return c\n\
+         @ffi_wrapper main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             buf = alloc 128\n\
+             slot = alloc 8\n\
+             st = call @sa_md5(&ABC, 3, &buf)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 144)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 1)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 8, 214)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 15, 114)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_sha1(&ABC, 3, &buf)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 169)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 153)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 10, 37)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 19, 157)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_sha256(&ABC, 3, &buf)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 186)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 120)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 16, 176)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 31, 173)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_sha384(&ABC, 3, &buf)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 203)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 24, 26)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 47, 167)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_sha512(&ABC, 3, &buf)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 221)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 175)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 32, 33)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 63, 159)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_sha512(&ABC, 0, &buf)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 207)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 131)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 32, 71)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 63, 62)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_hmac_sha1(&KEY, 3, &MSG, 43, &buf)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 222)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 124)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 10, 122)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 19, 217)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_hmac_sha256(&KEY, 3, &MSG, 43, &buf)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 247)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 188)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 16, 239)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 31, 216)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_hmac_sha512(&KEY, 3, &MSG, 43, &buf)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 180)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 42)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 32, 130)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 63, 58)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_hmac_sha1_hex(&KEY, 3, &MSG, 43, &buf, 128, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 40)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 100)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 101)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 39, 57)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_hmac_sha1_hex(&KEY, 3, &MSG, 43, &buf, 10, &slot)\n\
+             c = call @chk(st, 9)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_hmac_sha256_hex(&KEY, 3, &MSG, 43, &buf, 128, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 64)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 102)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 55)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 63, 56)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_hmac_sha256_hex(&KEY, 3, &MSG, 43, &buf, 10, &slot)\n\
+             c = call @chk(st, 9)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_pbkdf2_hmac_sha256(&PW, 8, &SALT, 4, 4096, &buf, 40)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 197)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 228)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 20, 1)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 39, 63)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             buf2 = alloc 64\n\
+             q = ptr_add buf2, 0\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 1\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 2\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 3\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 4\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 5\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 6\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 7\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 8\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 9\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 10\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 11\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 12\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 13\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 14\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 15\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 16\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 17\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 18\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 19\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 20\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 21\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 22\n\
+             store q+0, 0 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 23\n\
+             store q+0, 1 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 24\n\
+             store q+0, 2 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 25\n\
+             store q+0, 3 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 26\n\
+             store q+0, 4 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 27\n\
+             store q+0, 5 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 28\n\
+             store q+0, 6 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 29\n\
+             store q+0, 7 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 30\n\
+             store q+0, 8 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 31\n\
+             store q+0, 9 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 32\n\
+             store q+0, 10 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 33\n\
+             store q+0, 11 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 34\n\
+             store q+0, 12 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 35\n\
+             store q+0, 240 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 36\n\
+             store q+0, 241 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 37\n\
+             store q+0, 242 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 38\n\
+             store q+0, 243 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 39\n\
+             store q+0, 244 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 40\n\
+             store q+0, 245 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 41\n\
+             store q+0, 246 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 42\n\
+             store q+0, 247 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 43\n\
+             store q+0, 248 as u8\n\
+             !q\n\
+             q = ptr_add buf2, 44\n\
+             store q+0, 249 as u8\n\
+             !q\n\
+             sp = ptr_add buf2, 22\n\
+             ip = ptr_add buf2, 35\n\
+             st = call @sa_hkdf_sha256(&sp, 13, &buf2, 22, &ip, 10, &buf, 42)\n\
+             !sp\n\
+             !ip\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             c = call @chkb(&buf, 0, 60)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 178)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 21, 26)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 41, 101)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_pbkdf2_hmac_sha256(&PW, 8, &SALT, 4, 0, &buf, 32)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_hkdf_sha256(&SALT, 4, &PW, 8, &ABC, 3, &buf, 8161)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !buf\n\
+             !buf2\n\
+             !slot\n\
+             ok = eq cnt, 69\n\
+             !cnt\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "ok\n");
         ]
     in
     List.iter
