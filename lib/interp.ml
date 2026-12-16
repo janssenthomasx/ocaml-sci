@@ -171,9 +171,12 @@ type interp = {
   cb_handles : (int, tvalue) Hashtbl.t;
   cb_queue : (tvalue * float) Queue.t;
   chans : (int, (int64 * int64) Queue.t) Hashtbl.t;
+  chan_caps : (int, int) Hashtbl.t;
   tasks_done : (int, bool) Hashtbl.t;
   thread_results : (int, int64) Hashtbl.t;
   mutexes : (int, bool) Hashtbl.t;
+  rwlocks : (int, int ref) Hashtbl.t;
+  onces : (int, bool ref) Hashtbl.t;
   waitgroups : (int, int ref) Hashtbl.t;
   globals_u64 : (string, int64) Hashtbl.t;
   globals_bytes : (string, string) Hashtbl.t;
@@ -239,9 +242,12 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       cb_handles = Hashtbl.create 8;
       cb_queue = Queue.create ();
       chans = Hashtbl.create 8;
+      chan_caps = Hashtbl.create 8;
       tasks_done = Hashtbl.create 8;
       thread_results = Hashtbl.create 8;
       mutexes = Hashtbl.create 8;
+      rwlocks = Hashtbl.create 8;
+      onces = Hashtbl.create 8;
       waitgroups = Hashtbl.create 8;
       globals_u64 = Hashtbl.create 8;
       globals_bytes = Hashtbl.create 8;
@@ -11337,6 +11343,7 @@ and call_builtin it name args =
       let h = !(it.next_handle) in
       incr it.next_handle;
       Hashtbl.replace it.chans h (Queue.create ());
+      Hashtbl.replace it.chan_caps h (Int64.to_int (to_int64 (need 0)));
       mem_store it (need 1) U64 (VInt (Int64.of_int h));
       VInt 0L
   | "sa_chan_send" ->
@@ -11364,6 +11371,25 @@ and call_builtin it name args =
         mem_store it outc U64 (VInt 0L);
         VInt 0L
       end
+  | "sa_chan_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.chans h with
+       | Some q -> mem_store it (need 1) U64 (VInt (Int64.of_int (Queue.length q))); VInt 0L
+       | None -> VInt 3L)
+  | "sa_chan_cap" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.chan_caps h with
+       | Some cap -> mem_store it (need 1) U64 (VInt (Int64.of_int cap)); VInt 0L
+       | None -> VInt 3L)
+  | "sa_chan_destroy" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else if Hashtbl.mem it.chans h then begin
+        Hashtbl.remove it.chans h;
+        Hashtbl.remove it.chan_caps h;
+        VInt 0L
+      end
+      else VInt 3L
   | "sa_chan_select" ->
       let cases = need 0 in
       let ops = need 1 in
@@ -11438,6 +11464,71 @@ and call_builtin it name args =
        | None -> ());
       VInt 0L
   | "sa_sync_waitgroup_wait" -> VInt 0L
+  | "sa_sync_mutex_try_lock" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let locked = match Hashtbl.find_opt it.mutexes h with Some b -> b | None -> false in
+      if locked then begin mem_store it (need 1) U32 (VInt 0L); VInt 0L end
+      else begin
+        Hashtbl.replace it.mutexes h true;
+        mem_store it (need 1) U32 (VInt 1L);
+        VInt 0L
+      end
+  | "sa_sync_rwlock_new" ->
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.rwlocks h (ref 0);
+      mem_store it (need 0) U64 (VInt (Int64.of_int h));
+      VInt 0L
+  | "sa_sync_rwlock_rlock" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.rwlocks h with
+       | Some r -> if !r >= 0 then incr r; VInt 0L
+       | None -> VInt 3L)
+  | "sa_sync_rwlock_runlock" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.rwlocks h with
+       | Some r -> if !r > 0 then decr r; VInt 0L
+       | None -> VInt 3L)
+  | "sa_sync_rwlock_lock" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.rwlocks h with
+       | Some r -> r := -1; VInt 0L
+       | None -> VInt 3L)
+  | "sa_sync_rwlock_unlock" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.rwlocks h with
+       | Some r -> r := 0; VInt 0L
+       | None -> VInt 3L)
+  | "sa_sync_once_new" ->
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.onces h (ref false);
+      mem_store it (need 0) U64 (VInt (Int64.of_int h));
+      VInt 0L
+  | "sa_sync_once_do" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.onces h with
+       | None -> VInt 3L
+       | Some done_ref ->
+           if !done_ref then VInt 0L
+           else begin
+             done_ref := true;
+             (match need 1 with
+              | VFn fname -> ignore (call_by_name it fname [ need 2 ]); VInt 0L
+              | _ -> VInt 2L)
+           end)
+  | "sa_sync_destroy" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else if Hashtbl.mem it.mutexes h || Hashtbl.mem it.rwlocks h ||
+              Hashtbl.mem it.onces h || Hashtbl.mem it.waitgroups h then begin
+        Hashtbl.remove it.mutexes h;
+        Hashtbl.remove it.rwlocks h;
+        Hashtbl.remove it.onces h;
+        Hashtbl.remove it.waitgroups h;
+        VInt 0L
+      end
+      else VInt 3L
   | "sa_coop_take_result" ->
       mem_store it (need 0) I32 (VInt 0L);
       VInt 1L

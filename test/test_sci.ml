@@ -1387,7 +1387,307 @@ let test_asm_e2e () =
              !ok\n\
              return 1\n\
          ",
-         0, "{\n  \"name\": \"bear\",\n  \"n\": 42,\n  \"f\": 1.5,\n  \"arr\": [\n    1,\n    \"x\",\n    true,\n    null\n  ],\n  \"node\": {\n    \"a\": -7\n  }\n}") ]
+         0, "{\n  \"name\": \"bear\",\n  \"n\": 42,\n  \"f\": 1.5,\n  \"arr\": [\n    1,\n    \"x\",\n    true,\n    null\n  ],\n  \"node\": {\n    \"a\": -7\n  }\n}");
+        ("syncchan",
+         prelude ^
+         "@extern sa_chan_make(capacity: u32, &out_handle: ptr) -> i32\n\
+         @extern sa_chan_destroy(handle: u64) -> i32\n\
+         @extern sa_chan_send(handle: u64, *value: ptr) -> i32\n\
+         @extern sa_chan_recv(handle: u64, &out_value: ptr, &out_closed: ptr) -> i32\n\
+         @extern sa_chan_len(handle: u64, &out_len: ptr) -> i32\n\
+         @extern sa_chan_cap(handle: u64, &out_cap: ptr) -> i32\n\
+         @extern sa_sync_mutex_new(&out_handle: ptr) -> i32\n\
+         @extern sa_sync_mutex_try_lock(handle: u64, &out_acquired: ptr) -> i32\n\
+         @extern sa_sync_mutex_unlock(handle: u64) -> i32\n\
+         @extern sa_sync_rwlock_new(&out_handle: ptr) -> i32\n\
+         @extern sa_sync_rwlock_rlock(handle: u64) -> i32\n\
+         @extern sa_sync_rwlock_runlock(handle: u64) -> i32\n\
+         @extern sa_sync_rwlock_lock(handle: u64) -> i32\n\
+         @extern sa_sync_rwlock_unlock(handle: u64) -> i32\n\
+         @extern sa_sync_once_new(&out_handle: ptr) -> i32\n\
+         @extern sa_sync_once_do(handle: u64, *entry: ptr, arg: ptr) -> i32\n\
+         @extern sa_sync_destroy(handle: u64) -> i32\n\
+         @const ONCE_VT = vtable { call = @once_fn }\n\
+         @once_fn(arg: ptr) -> void:\n\
+         L_E:\n\
+             v = load arg+0 as i64\n\
+             v2 = add v, 1\n\
+             store arg+0, v2 as i64\n\
+             !v\n\
+             !v2\n\
+             !arg\n\
+             return\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @ffi_wrapper main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             slot = alloc 8\n\
+             val = alloc 16\n\
+             out = alloc 16\n\
+             closed = alloc 8\n\
+             cell = alloc 8\n\
+             store cell+0, 0 as i64\n\
+             st = call @sa_chan_make(4, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             ch = load slot+0 as u64\n\
+             st = call @sa_chan_cap(ch, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 4)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_chan_len(ch, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             store val+0, 42 as i64\n\
+             store val+8, 7 as i64\n\
+             st = call @sa_chan_send(ch, *val)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_chan_len(ch, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 1)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_chan_recv(ch, &out, &closed)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load out+0 as i64\n\
+             c = call @chk(v, 42)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             v = load out+8 as i64\n\
+             c = call @chk(v, 7)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             v = load closed+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_chan_len(ch, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_chan_destroy(ch)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_chan_len(ch, &slot)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_chan_destroy(ch)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_chan_destroy(0)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !ch\n\
+             st = call @sa_sync_mutex_new(&slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             mh = load slot+0 as u64\n\
+             store slot+0, 0 as i64\n\
+             st = call @sa_sync_mutex_try_lock(mh, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 1)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             store slot+0, 0 as i64\n\
+             st = call @sa_sync_mutex_try_lock(mh, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_sync_mutex_unlock(mh)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             store slot+0, 0 as i64\n\
+             st = call @sa_sync_mutex_try_lock(mh, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 1)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_sync_mutex_unlock(mh)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_sync_destroy(mh)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !mh\n\
+             st = call @sa_sync_destroy(0)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_sync_rwlock_new(&slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             rh = load slot+0 as u64\n\
+             st = call @sa_sync_rwlock_rlock(rh)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_sync_rwlock_rlock(rh)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_sync_rwlock_runlock(rh)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_sync_rwlock_runlock(rh)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_sync_rwlock_lock(rh)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_sync_rwlock_unlock(rh)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_sync_destroy(rh)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !rh\n\
+             st = call @sa_sync_once_new(&slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             oh = load slot+0 as u64\n\
+             vt = &ONCE_VT\n\
+             fncell = load vt+0 as ptr\n\
+             raw = *fncell\n\
+             safe = assume_safe raw\n\
+             st = call @sa_sync_once_do(oh, *safe, cell)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_sync_once_do(oh, *safe, cell)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load cell+0 as i64\n\
+             c = call @chk(v, 1)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_sync_destroy(oh)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !oh\n\
+             !safe\n\
+             !raw\n\
+             !fncell\n\
+             !vt\n\
+             !cell\n\
+             !closed\n\
+             !out\n\
+             !val\n\
+             !slot\n\
+             ok = eq cnt, 42\n\
+             !cnt\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "ok\n");
+        ]
     in
     List.iter
       (fun (name, src, want_code, want_out) ->

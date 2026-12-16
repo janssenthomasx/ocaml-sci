@@ -985,7 +985,12 @@ let builtin_externs =
     "sa_thread_into_pthread_t"; "sa_thread_raw_pthread_join";
     "sa_task_spawn"; "sa_task_join"; "sa_task_yield"; "sa_task_sleep_ms";
     "sa_chan_make"; "sa_chan_send"; "sa_chan_recv"; "sa_chan_select"; "sa_chan_close";
+    "sa_chan_destroy"; "sa_chan_len"; "sa_chan_cap";
     "sa_sync_mutex_new"; "sa_sync_mutex_lock"; "sa_sync_mutex_unlock";
+    "sa_sync_mutex_try_lock";
+    "sa_sync_rwlock_new"; "sa_sync_rwlock_rlock"; "sa_sync_rwlock_runlock";
+    "sa_sync_rwlock_lock"; "sa_sync_rwlock_unlock";
+    "sa_sync_once_new"; "sa_sync_once_do"; "sa_sync_destroy";
     "sa_sync_waitgroup_new"; "sa_sync_waitgroup_add"; "sa_sync_waitgroup_done";
     "sa_sync_waitgroup_wait";
     "sa_coop_take_result"; "sa_coop_finish"; "sa_coop_run_main";
@@ -7037,6 +7042,10 @@ let emit_builtins m buf =
     e "    mov qword ptr [rdx+rcx*8], 0";
     e "    lea rdx, [rip + sa_chan_tail]";
     e "    mov qword ptr [rdx+rcx*8], 0";
+    e "    lea rdx, [rip + sa_chan_cap_tab]";
+    e "    mov [rdx+rcx*8], rdi";
+    e "    lea rdx, [rip + sa_chan_alive]";
+    e "    mov qword ptr [rdx+rcx*8], 1";
     e "    mov [rsi], rax";
     e "    xor eax, eax";
     e "    ret"
@@ -7106,6 +7115,70 @@ let emit_builtins m buf =
     e "    pop r12";
     e "    pop rbx";
     e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_chan_len" && not (defined "sa_chan_len") then begin
+    e "sa_chan_len:";
+    e "    test rdi, rdi";
+    e "    jz .Lsa_chan_len_bad";
+    e "    mov rcx, rdi";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_chan_alive]";
+    e "    cmp qword ptr [rdx+rcx*8], 0";
+    e "    je .Lsa_chan_len_bad";
+    e "    lea rdx, [rip + sa_chan_tail]";
+    e "    mov rax, [rdx+rcx*8]";
+    e "    lea rdx, [rip + sa_chan_head]";
+    e "    sub rax, [rdx+rcx*8]";
+    e "    mov [rsi], rax";
+    e "    xor eax, eax";
+    e "    ret";
+    e ".Lsa_chan_len_bad:";
+    e "    mov eax, 3";
+    e "    ret"
+  end;
+  if declared "sa_chan_cap" && not (defined "sa_chan_cap") then begin
+    e "sa_chan_cap:";
+    e "    test rdi, rdi";
+    e "    jz .Lsa_chan_cap_bad";
+    e "    mov rcx, rdi";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_chan_alive]";
+    e "    cmp qword ptr [rdx+rcx*8], 0";
+    e "    je .Lsa_chan_cap_bad";
+    e "    lea rdx, [rip + sa_chan_cap_tab]";
+    e "    mov rax, [rdx+rcx*8]";
+    e "    mov [rsi], rax";
+    e "    xor eax, eax";
+    e "    ret";
+    e ".Lsa_chan_cap_bad:";
+    e "    mov eax, 3";
+    e "    ret"
+  end;
+  if declared "sa_chan_destroy" && not (defined "sa_chan_destroy") then begin
+    e "sa_chan_destroy:";
+    e "    test rdi, rdi";
+    e "    jnz .Lsa_chan_destroy_go";
+    e "    mov eax, 1";
+    e "    ret";
+    e ".Lsa_chan_destroy_go:";
+    e "    mov rcx, rdi";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_chan_alive]";
+    e "    cmp qword ptr [rdx+rcx*8], 0";
+    e "    je .Lsa_chan_destroy_bad";
+    e "    mov qword ptr [rdx+rcx*8], 0";
+    e "    lea rdx, [rip + sa_chan_head]";
+    e "    mov qword ptr [rdx+rcx*8], 0";
+    e "    lea rdx, [rip + sa_chan_tail]";
+    e "    mov qword ptr [rdx+rcx*8], 0";
+    e "    xor eax, eax";
+    e "    ret";
+    e ".Lsa_chan_destroy_bad:";
+    e "    mov eax, 3";
     e "    ret"
   end;
   if declared "sa_chan_close" && not (defined "sa_chan_close") then begin e "sa_chan_close:"; e "    xor eax, eax"; e "    ret" end;
@@ -7237,6 +7310,139 @@ let emit_builtins m buf =
     e "    dec rcx";
     e "    and ecx, 63";
     e "    lea rdx, [rip + sa_mutex_state]";
+    e "    mov qword ptr [rdx+rcx*8], 0";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_sync_mutex_try_lock" && not (defined "sa_sync_mutex_try_lock") then begin
+    e "sa_sync_mutex_try_lock:";
+    e "    mov rcx, rdi";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_mutex_state]";
+    e "    cmp qword ptr [rdx+rcx*8], 0";
+    e "    jne .Lsa_try_lock_held";
+    e "    mov qword ptr [rdx+rcx*8], 1";
+    e "    mov dword ptr [rsi], 1";
+    e "    xor eax, eax";
+    e "    ret";
+    e ".Lsa_try_lock_held:";
+    e "    mov dword ptr [rsi], 0";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_sync_rwlock_new" && not (defined "sa_sync_rwlock_new") then begin
+    e "sa_sync_rwlock_new:";
+    e "    mov rax, [rip + sa_sync_next]";
+    e "    inc rax";
+    e "    mov [rip + sa_sync_next], rax";
+    e "    mov rcx, rax";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_rwlock_state]";
+    e "    mov qword ptr [rdx+rcx*8], 0";
+    e "    mov [rdi], rax";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_sync_rwlock_rlock" && not (defined "sa_sync_rwlock_rlock") then begin
+    e "sa_sync_rwlock_rlock:";
+    e "    mov rcx, rdi";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_rwlock_state]";
+    e "    cmp qword ptr [rdx+rcx*8], 0";
+    e "    jl .Lsa_rlock_done";
+    e "    inc qword ptr [rdx+rcx*8]";
+    e ".Lsa_rlock_done:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_sync_rwlock_runlock" && not (defined "sa_sync_rwlock_runlock") then begin
+    e "sa_sync_rwlock_runlock:";
+    e "    mov rcx, rdi";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_rwlock_state]";
+    e "    cmp qword ptr [rdx+rcx*8], 0";
+    e "    jle .Lsa_runlock_done";
+    e "    dec qword ptr [rdx+rcx*8]";
+    e ".Lsa_runlock_done:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_sync_rwlock_lock" && not (defined "sa_sync_rwlock_lock") then begin
+    e "sa_sync_rwlock_lock:";
+    e "    mov rcx, rdi";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_rwlock_state]";
+    e "    mov qword ptr [rdx+rcx*8], -1";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_sync_rwlock_unlock" && not (defined "sa_sync_rwlock_unlock") then begin
+    e "sa_sync_rwlock_unlock:";
+    e "    mov rcx, rdi";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_rwlock_state]";
+    e "    mov qword ptr [rdx+rcx*8], 0";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_sync_once_new" && not (defined "sa_sync_once_new") then begin
+    e "sa_sync_once_new:";
+    e "    mov rax, [rip + sa_sync_next]";
+    e "    inc rax";
+    e "    mov [rip + sa_sync_next], rax";
+    e "    mov rcx, rax";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_once_state]";
+    e "    mov qword ptr [rdx+rcx*8], 0";
+    e "    mov [rdi], rax";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_sync_once_do" && not (defined "sa_sync_once_do") then begin
+    e "sa_sync_once_do:";
+    e "    push r12";
+    e "    push r13";
+    e "    mov r12, rsi";
+    e "    mov r13, rdx";
+    e "    mov rcx, rdi";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_once_state]";
+    e "    cmp qword ptr [rdx+rcx*8], 0";
+    e "    jne .Lsa_once_done";
+    e "    mov qword ptr [rdx+rcx*8], 1";
+    e "    mov rdi, r13";
+    e "    call r12";
+    e ".Lsa_once_done:";
+    e "    pop r13";
+    e "    pop r12";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_sync_destroy" && not (defined "sa_sync_destroy") then begin
+    e "sa_sync_destroy:";
+    e "    test rdi, rdi";
+    e "    jnz .Lsa_sync_destroy_go";
+    e "    mov eax, 1";
+    e "    ret";
+    e ".Lsa_sync_destroy_go:";
+    e "    mov rcx, rdi";
+    e "    dec rcx";
+    e "    and ecx, 63";
+    e "    lea rdx, [rip + sa_mutex_state]";
+    e "    mov qword ptr [rdx+rcx*8], 0";
+    e "    lea rdx, [rip + sa_rwlock_state]";
+    e "    mov qword ptr [rdx+rcx*8], 0";
+    e "    lea rdx, [rip + sa_once_state]";
+    e "    mov qword ptr [rdx+rcx*8], 0";
+    e "    lea rdx, [rip + sa_wg_count]";
     e "    mov qword ptr [rdx+rcx*8], 0";
     e "    xor eax, eax";
     e "    ret"
@@ -42875,6 +43081,10 @@ let emit_asm m =
   e "sa_chan_buf: .skip 65536";
   e "sa_mutex_state: .skip 512";
   e "sa_wg_count: .skip 512";
+  e "sa_chan_cap_tab: .skip 512";
+  e "sa_chan_alive: .skip 512";
+  e "sa_rwlock_state: .skip 512";
+  e "sa_once_state: .skip 512";
   e "sa_glob_tab: .skip 2048";
   e "sa_glob_bytes_tab: .skip 2560";
   e "sa_glob_bytes_arena: .skip 65536";
