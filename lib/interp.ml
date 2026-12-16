@@ -4642,6 +4642,153 @@ let rec rsa_parse_public der =
       | Some [] -> None
       | None -> None)
 
+(* Schoolbook bignum (30-bit limbs, little endian) for RSA modexp,
+   mirroring sci's std.math.big.int usage. *)
+let bn_of_bytes (bytes : string) : int array =
+  let n = String.length bytes in
+  let limbs = Array.make ((n * 8 + 29) / 30 + 1) 0 in
+  for i = 0 to n - 1 do
+    let byte = Char.code bytes.[n - 1 - i] in
+    let bit = i * 8 in
+    let limb = bit / 30 in
+    let off = bit mod 30 in
+    limbs.(limb) <- limbs.(limb) lor ((byte lsl off) land 0x3fffffff);
+    if off > 22 then
+      limbs.(limb + 1) <- limbs.(limb + 1) lor (byte lsr (30 - off))
+  done;
+  limbs
+
+let bn_to_bytes (limbs : int array) (k : int) : string =
+  let out = Bytes.make k '\000' in
+  for i = 0 to k - 1 do
+    let bit = i * 8 in
+    let limb = bit / 30 in
+    let off = bit mod 30 in
+    let lo =
+      if limb < Array.length limbs then limbs.(limb) lsr off else 0
+    in
+    let hi =
+      if off > 0 && limb + 1 < Array.length limbs then
+        limbs.(limb + 1) lsl (30 - off)
+      else 0
+    in
+    Bytes.set out (k - 1 - i) (Char.chr ((lo lor hi) land 0xff))
+  done;
+  Bytes.to_string out
+
+let bn_cmp (a : int array) (b : int array) : int =
+  let la = Array.length a in
+  let lb = Array.length b in
+  let rec go i =
+    if i < 0 then 0
+    else
+      let av = if i < la then a.(i) else 0 in
+      let bv = if i < lb then b.(i) else 0 in
+      if av <> bv then compare av bv else go (i - 1)
+  in
+  go (max la lb - 1)
+
+let bn_sub_inplace (a : int array) (b : int array) : unit =
+  let borrow = ref 0 in
+  for i = 0 to Array.length a - 1 do
+    let bv = if i < Array.length b then b.(i) else 0 in
+    let v = a.(i) - bv - !borrow in
+    if v < 0 then begin
+      a.(i) <- v + 0x40000000;
+      borrow := 1
+    end else begin
+      a.(i) <- v;
+      borrow := 0
+    end
+  done
+
+(* (a * b) mod n, all same limb length as n (a, b < n). *)
+let bn_mulmod (a : int array) (b : int array) (n : int array) : int array =
+  let l = Array.length n in
+  let prod = Array.make (2 * l) 0 in
+  for i = 0 to l - 1 do
+    if a.(i) <> 0 then begin
+      let carry = ref 0L in
+      for j = 0 to l - 1 do
+        let idx = i + j in
+        let cur =
+          Int64.add
+            (Int64.mul (Int64.of_int a.(i)) (Int64.of_int b.(j)))
+            (Int64.add (Int64.of_int prod.(idx)) !carry)
+        in
+        prod.(idx) <- Int64.to_int (Int64.logand cur 0x3fffffffL);
+        carry := Int64.shift_right_logical cur 30
+      done;
+      let idx = i + l in
+      let cur = Int64.add (Int64.of_int prod.(idx)) !carry in
+      prod.(idx) <- Int64.to_int (Int64.logand cur 0x3fffffffL);
+      if idx + 1 < 2 * l then
+        prod.(idx + 1) <-
+          prod.(idx + 1) + Int64.to_int (Int64.shift_right_logical cur 30)
+    end
+  done;
+  (* bitwise long division *)
+  let rem = Array.make (l + 1) 0 in
+  let total_bits = 2 * l * 30 in
+  for bit = total_bits - 1 downto 0 do
+    let carry = ref 0 in
+    for i = 0 to l do
+      let v = (rem.(i) lsl 1) lor !carry in
+      rem.(i) <- v land 0x3fffffff;
+      carry := v lsr 30
+    done;
+    let limb = bit / 30 in
+    let off = bit mod 30 in
+    if prod.(limb) lsr off land 1 = 1 then rem.(0) <- rem.(0) lor 1;
+    if bn_cmp rem n >= 0 then bn_sub_inplace rem n
+  done;
+  Array.sub rem 0 l
+
+(* base^exp mod n; exp big-endian bytes, base < n. *)
+let bn_modexp (base : int array) (exp : string) (n : int array) : int array =
+  let l = Array.length n in
+  let result = Array.make l 0 in
+  result.(0) <- 1;
+  let result = ref result in
+  let started = ref false in
+  for i = 0 to String.length exp - 1 do
+    let byte = Char.code exp.[i] in
+    for bit = 7 downto 0 do
+      if !started then result := bn_mulmod !result !result n;
+      if byte lsr bit land 1 = 1 then begin
+        started := true;
+        result := bn_mulmod !result base n
+      end
+    done
+  done;
+  !result
+
+let rsa_hash_alg = function
+  | 0 ->
+      Some
+        ( 32,
+          "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20" )
+  | 1 ->
+      Some
+        ( 48,
+          "\x30\x41\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\x04\x30" )
+  | 2 ->
+      Some
+        ( 64,
+          "\x30\x51\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\x04\x40" )
+  | _ -> None
+
+let rsa_emsa_encode k prefix digest =
+  let t_len = String.length prefix + String.length digest in
+  let em = Bytes.make k '\xff' in
+  Bytes.set em 0 '\000';
+  Bytes.set em 1 '\x01';
+  Bytes.set em (k - t_len - 1) '\000';
+  Bytes.blit_string prefix 0 em (k - t_len) (String.length prefix);
+  Bytes.blit_string digest 0 em (k - String.length digest)
+    (String.length digest);
+  Bytes.to_string em
+
 (* (subject, spki, validity) elements of a DER certificate *)
 let x509_cert_parts cert =
   match der_top cert 0x30 with
@@ -18490,6 +18637,56 @@ and call_builtin it name args =
                  VInt 0L
                end
              end
+           with _ -> VInt 1L)
+      end
+  | "sa_rsa_pkcs1_verify" ->
+      (* (key_der, key_len, hash_alg, digest, digest_len, sig, sig_len,
+         out_valid) *)
+      if to_int64 (need 7) = 0L then VInt 1L
+      else begin
+        mem_store it (need 7) U32 (VInt 0L);
+        let klen = Int64.to_int (to_int64 (need 1)) in
+        let dlen = Int64.to_int (to_int64 (need 4)) in
+        let slen = Int64.to_int (to_int64 (need 6)) in
+        if
+          klen < 0 || dlen < 0 || slen < 0
+          || (klen > 0 && to_int64 (need 0) = 0L)
+          || (dlen > 0 && to_int64 (need 3) = 0L)
+          || (slen > 0 && to_int64 (need 5) = 0L)
+        then VInt 1L
+        else
+          (try
+             match rsa_hash_alg (Int64.to_int (to_int64 (need 2))) with
+             | None -> VInt 1L
+             | Some (want_dlen, prefix) ->
+                 if dlen <> want_dlen then VInt 1L
+                 else
+                   let key = bytes_of_ptr it (need 0) klen in
+                   (match rsa_parse_public key with
+                    | None -> VInt 1L
+                    | Some (n_bytes, e_bytes) ->
+                        let k = String.length n_bytes in
+                        if
+                          k < String.length prefix + want_dlen + 11
+                          || k > 512
+                        then VInt 1L
+                        else if slen <> k then VInt 0L
+                        else
+                          let sig_bytes = bytes_of_ptr it (need 5) slen in
+                          let digest = bytes_of_ptr it (need 3) dlen in
+                          let n = bn_of_bytes n_bytes in
+                          let s_raw = bn_of_bytes sig_bytes in
+                          let s = Array.make (Array.length n) 0 in
+                          Array.blit s_raw 0 s 0
+                            (min (Array.length s_raw) (Array.length n));
+                          if bn_cmp s n >= 0 then VInt 0L
+                          else
+                            let m = bn_modexp s e_bytes n in
+                            let em = bn_to_bytes m k in
+                            let expect = rsa_emsa_encode k prefix digest in
+                            if em = expect then
+                              mem_store it (need 7) U32 (VInt 1L);
+                            VInt 0L)
            with _ -> VInt 1L)
       end
   | "sa_rsa_jwk_to_spki" ->
