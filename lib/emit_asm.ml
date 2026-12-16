@@ -20294,7 +20294,7 @@ let emit_builtins m buf =
          e "    mov rax, r8";
          e "    mov qword ptr [rax], 0";
          e "    cmp rdx, 65535";
-         e (Printf.sprintf "    ja %serr6" lp);
+         e (Printf.sprintf "    ja %sport1" lp);
          e "    call .Lsa_net_resolve";
          e "    test rax, rax";
          e (Printf.sprintf "    jz %serr6" lp);
@@ -20310,6 +20310,10 @@ let emit_builtins m buf =
          e "    ret";
          e (lp ^ "err:");
          e "    mov rax, rdx";
+         e "    add rsp, 48";
+         e "    ret";
+         e (lp ^ "sport1:");
+         e "    mov eax, 1";
          e "    add rsp, 48";
          e "    ret";
          e (lp ^ "err6:");

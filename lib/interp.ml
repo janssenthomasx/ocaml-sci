@@ -6068,7 +6068,8 @@ and call_builtin it name args =
       let port = Int64.to_int (to_int64 (need 2)) in
       let timeout_ns = to_int64 (need 3) in
       mem_store it (need 4) U64 (VInt 0L);
-      if timeout_ns = 0L then VInt 1L
+      if port > 65535 then VInt 1L
+      else if timeout_ns = 0L then VInt 1L
       else
       (try
          let host = bytes_of_ptr it (need 0) hlen in
@@ -6100,7 +6101,8 @@ and call_builtin it name args =
       let port = Int64.to_int (to_int64 (need 2)) in
       let timeout_ns = to_int64 (need 3) in
       mem_store it (need 4) U64 (VInt 0L);
-      if timeout_ns = 0L then VInt 1L
+      if port > 65535 then VInt 1L
+      else if timeout_ns = 0L then VInt 1L
       else
       (try
          let host = bytes_of_ptr it (need 0) hlen in
