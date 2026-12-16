@@ -157,6 +157,27 @@ let resolve_import ~from_file ~extra_paths path =
            in
            p1 @ p2)
         std_bases
+    @ (* last resort: one-level sibling search under each std root's
+         parent (plugin layout: sa_plugin_deno imports the bare
+         "sa_http_client.sai" shipped by sa_plugin_http_client) *)
+    List.concat_map
+      (fun base ->
+         let parent = dirname base in
+         let try_dir d =
+           match find_with_stripping d path with Some c -> [ c ] | None -> []
+         in
+         let direct = try_dir parent in
+         let subs =
+           try
+             Array.to_list (Sys.readdir parent)
+             |> List.concat_map
+                  (fun name ->
+                     let d = Filename.concat parent name in
+                     if Sys.is_directory d then try_dir d else [])
+           with _ -> []
+         in
+         direct @ subs)
+      (env_list "SA_STD_PATH" @ extra_paths @ env_list "SA_PATH")
   in
   match attempts with
   | c :: _ -> normalize_path c
