@@ -20041,6 +20041,86 @@ and call_builtin it name args =
                 mem_store it (need 3) Ptr (intern_text it v);
                 mem_store it (need 4) U64 (VInt (Int64.of_int (String.length v)));
                 VInt 0L))
+  | "sa_http_client_resp_header_count" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_resps h with
+       | Some r -> VInt (Int64.of_int (List.length r.hrp_headers))
+       | None -> VInt 0L)
+  | "sa_http_client_resp_header_at" ->
+      if
+        to_int64 (need 2) = 0L || to_int64 (need 3) = 0L
+        || to_int64 (need 4) = 0L || to_int64 (need 5) = 0L
+      then VInt 2L
+      else begin
+        let h = Int64.to_int (to_int64 (need 0)) in
+        let index = Int64.to_int (to_int64 (need 1)) in
+        match Hashtbl.find_opt it.http_resps h with
+        | None -> VInt 2L
+        | Some r ->
+            if index < 0 || index >= List.length r.hrp_headers then
+              VInt 2L
+            else begin
+              let name, value = List.nth r.hrp_headers index in
+              mem_store it (need 2) Ptr (intern_text it name);
+              mem_store it (need 3) U64
+                (VInt (Int64.of_int (String.length name)));
+              mem_store it (need 4) Ptr (intern_text it value);
+              mem_store it (need 5) U64
+                (VInt (Int64.of_int (String.length value)));
+              VInt 0L
+            end
+      end
+  | "sa_http_client_resp_body_slice" ->
+      if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then VInt 2L
+      else begin
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.http_resps h with
+        | None -> VInt 2L
+        | Some r ->
+            mem_store it (need 1) Ptr (intern_text it r.hrp_body);
+            mem_store it (need 2) U64
+              (VInt (Int64.of_int (String.length r.hrp_body)));
+            VInt 0L
+      end
+  | "sa_http_fetch_bytes" ->
+      (* (url, url_len, buf, cap, out_len): one-shot GET; 0 ok,
+         1 invalid, 6 io, 9 truncated with full length reported *)
+      if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) U64 (VInt 0L);
+        let ulen = Int64.to_int (to_int64 (need 1)) in
+        let cap = Int64.to_int (to_int64 (need 3)) in
+        if to_int64 (need 0) = 0L || ulen <= 0 || ulen > 8192 then
+          VInt 1L
+        else begin
+          let url = bytes_of_ptr it (need 0) ulen in
+          let has_prefix p =
+            String.length url >= String.length p
+            && String.sub url 0 (String.length p) = p
+          in
+          if not (has_prefix "http://" || has_prefix "https://") then
+            VInt 1L
+          else
+            (try
+               let resp =
+                 http_do_request
+                   { hr_method = 1; hr_url = url; hr_headers = ref [];
+                     hr_body = ref "" }
+               in
+               let body = resp.hrp_body in
+               mem_store it (need 4) U64
+                 (VInt (Int64.of_int (String.length body)));
+               if String.length body > cap then VInt 9L
+               else if String.length body > 0 && to_int64 (need 2) = 0L
+               then VInt 1L
+               else begin
+                 if String.length body > 0 then
+                   write_bytes it (need 2) body;
+                 VInt 0L
+               end
+             with _ -> VInt 6L)
+        end
+      end
   | "sa_http_client_resp_free" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       if Hashtbl.mem it.http_resps h then begin
