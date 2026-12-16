@@ -2007,10 +2007,9 @@ let civil_parts ms =
   let y = Int64.add yoe (Int64.mul era 400L) in
   let doy =
     Int64.sub doe
-      (Int64.add (Int64.mul yoe 365L)
-         (Int64.sub
-            (Int64.add (div_floor_i64 yoe 4L) (div_floor_i64 yoe 100L))
-            (div_floor_i64 yoe 400L)))
+      (Int64.sub
+         (Int64.add (Int64.mul yoe 365L) (div_floor_i64 yoe 4L))
+         (div_floor_i64 yoe 100L))
   in
   let mp = div_floor_i64 (Int64.add (Int64.mul 5L doy) 2L) 153L in
   let day =
@@ -11886,11 +11885,13 @@ and call_builtin it name args =
   | "sa_global_u64_get" ->
       let nlen = Int64.to_int (to_int64 (need 1)) in
       let key = bytes_of_ptr it (need 0) nlen in
-      let cur =
-        match Hashtbl.find_opt it.globals_u64 key with Some v -> v | None -> 0L
-      in
-      mem_store it (need 2) U64 (VInt cur);
-      VInt 0L
+      (match Hashtbl.find_opt it.globals_u64 key with
+       | None ->
+           mem_store it (need 2) U64 (VInt 0L);
+           VInt 3L
+       | Some cur ->
+           mem_store it (need 2) U64 (VInt cur);
+           VInt 0L)
   | _ ->
       if Sys.getenv_opt "SA_DEBUG_EXTERN" <> None then
         Printf.eprintf "[unknown-extern] %s\n%!" name;

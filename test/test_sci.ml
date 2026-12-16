@@ -2170,6 +2170,79 @@ let test_asm_e2e () =
              return 1\n\
          ",
          0, "ok\n");
+        ("selfrule",
+         prelude ^
+         "@extern sa_time_format_utc(ms: i64, fmt: u64) -> u64\n\
+         @extern sa_time_buffer_data(h: u64) -> ptr\n\
+         @extern sa_time_buffer_len(h: u64) -> u64\n\
+         @extern sa_global_u64_set(&name: ptr, name_len: u64, value: u64) -> i32\n\
+         @extern sa_global_u64_get(&name: ptr, name_len: u64, &out: ptr) -> i32\n\
+         @const KEY = utf8:\"bear_selfrule\"\n\
+         @const NL = utf8:\"\\n\"\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @ffi_wrapper main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             slot = alloc 8\n\
+             store slot+0, 99 as i64\n\
+             st = call @sa_global_u64_get(&KEY, 13, &slot)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_global_u64_set(&KEY, 13, 42)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_global_u64_get(&KEY, 13, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 42)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             h = call @sa_time_format_utc(0, 0)\n\
+             p = call @sa_time_buffer_data(h)\n\
+             n = call @sa_time_buffer_len(h)\n\
+             call @sa_print_bytes(&p, n)\n\
+             call @sa_print_bytes(&NL, 1)\n\
+             !n\n\
+             !p\n\
+             !h\n\
+             !slot\n\
+             ok = eq cnt, 5\n\
+             !cnt\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)\nok\n");
         ]
     in
     List.iter

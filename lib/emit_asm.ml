@@ -8227,14 +8227,15 @@ let emit_builtins m buf =
     e ".Lsa_glob_get_found:";
     e "    mov rax, [r9+24]";
     e "    mov [r14], rax";
+    e "    xor eax, eax";
     e "    jmp .Lsa_glob_get_done";
     e ".Lsa_glob_get_none:";
     e "    mov qword ptr [r14], 0";
+    e "    mov eax, 3";
     e ".Lsa_glob_get_done:";
     e "    pop r14";
     e "    pop r13";
     e "    pop r12";
-    e "    xor eax, eax";
     e "    ret"
   end;
   (* ---- sa_num checked arithmetic + sa_global cells (ASM) ---- *)
