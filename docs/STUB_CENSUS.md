@@ -162,7 +162,7 @@ CertificateVerify 验签 (alg 与叶子公钥种类配对); 无证书/链坏
 accept -100 (alert 116/48/42), CV 坏 -5 (alert 51)。mTLS partial:
 不查 EKU/basicConstraints/吊销, 锚点有效期不查, 重复 require
 替换非累积 (同 interp), 呈现链 cap 8、锚点 cap 512。
-ASM 剩余 probe: peer_cert_chain_json (S3c 渲染)。
+S3c peer_cert_chain_json ASM 已真: session 存呈现链, 渲染 subject/issuer spaced 名、指纹、CN、SAN dns/ip (IPv6 冒号 hex 照 sci)、有效期、serial; 空链 {"certificates":[]}; 解析失败退化 fields_parsed:false 形状同 interp。tls_server ASM 18 面全真。
 
 - sa_std_tls_server_accept (sa_std/net/tls_server.sai)
 - sa_std_tls_server_buffer_data (sa_std/net/tls_server.sai)
@@ -224,8 +224,7 @@ ASM 剩余 probe: peer_cert_chain_json (S3c 渲染)。
 - keyring (4): interp dlopen libsecret 真实现 (SA_KEYRING_LIB 仅测试
   夹具注入, 默认 libsecret-1.so.0); ASM probe (available=0, 操作
   unsupported=8), 照抄源 src/runtime/sa_crypto_keyring.zig
-- tls_server ASM: S1+S2+S3 mTLS 已真 (见上节 partial 登记); 剩余
-  peer_cert_chain_json (S3c) 仍 probe。
+- tls_server ASM: S1+S2+S3 mTLS+S3c peer 渲染已真 (见上节 partial 登记)。
   tls_shaped ASM: interp 真, ASM probe (H1-H3 未做)
 
 ## 批次计划

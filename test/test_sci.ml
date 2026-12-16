@@ -12050,7 +12050,9 @@ let tls_server_src_template = {|
 @extern sa_std_tls_server_read(ssl: u64, &out: ptr, cap: u64, &out_read: ptr) -> i32
 @extern sa_std_tls_server_write(ssl: u64, &buf: ptr, len: u64, &out_written: ptr) -> i32
 @extern sa_std_tls_server_negotiated_json(ssl: u64, &out_handle: ptr) -> i32
+@extern sa_std_tls_server_peer_cert_chain_json(ssl: u64, &out_handle: ptr) -> i32
 @extern sa_std_tls_server_buffer_len(buffer: u64) -> u64
+@extern sa_std_tls_server_buffer_free(buffer: u64) -> i32
 @extern sa_std_tls_server_close(ssl: u64) -> i32
 @extern sa_std_tls_server_ctx_free(ctx: u64) -> i32
 @extern sa_print_bytes(&msg: ptr, len: u64) -> void
@@ -12127,6 +12129,21 @@ L_ENTRY:
     !c
     !bl
     !bh
+    r = call @sa_std_tls_server_peer_cert_chain_json(ssl, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    bh = load slot+0 as i64
+    bl = call @sa_std_tls_server_buffer_len(bh)
+    c = call @chk(bl, 19)
+    cnt = add cnt, c
+    !c
+    !bl
+    r = call @sa_std_tls_server_buffer_free(bh)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !bh
     r = call @sa_std_tls_server_close(ssl)
     c = call @chk(r, 0)
     cnt = add cnt, c
@@ -12139,7 +12156,7 @@ L_ENTRY:
     !slot
     !pslot
     !buf
-    done = eq cnt, 13
+    done = eq cnt, 16
     !cnt
     br done -> L_OK, L_BAD
 L_OK:
@@ -12389,6 +12406,9 @@ let tls_mtls_src_template = {|
 @const KEYPATH = utf8:"KEYPATH_PLACEHOLDER"
 @const CAPATH = utf8:"CAPATH_PLACEHOLDER"
 @const BADPATH = utf8:"/nonexistent-bear-ca.pem"
+@const NEEDLE1 = utf8:"{\"certificates\":[{\"subject\":\"CN = client1\",\"issuer\":\"CN = client1\",\"sha256_fingerprint\":\""
+@const NEEDLE2 = utf8:"\"common_name\":\"client1\",\"san_dns\":[],\"san_ip\":[],\"not_before\":"
+@const NEEDLE3 = utf8:",\"serial_hex\":\""
 @const OK_MSG = utf8:"ok\n"
 @const ERR_MSG = utf8:"err\n"
 @extern sa_std_net_tcp_listen(&host: ptr, host_len: u64, port: u32, &out_handle: ptr, &out_bound_port: ptr) -> i32
@@ -12399,6 +12419,10 @@ let tls_mtls_src_template = {|
 @extern sa_std_tls_server_read(ssl: u64, &out: ptr, cap: u64, &out_read: ptr) -> i32
 @extern sa_std_tls_server_write(ssl: u64, &buf: ptr, len: u64, &out_written: ptr) -> i32
 @extern sa_std_tls_server_session_verify_result(ssl: u64, &out_code: ptr) -> i32
+@extern sa_std_tls_server_peer_cert_chain_json(ssl: u64, &out_handle: ptr) -> i32
+@extern sa_std_tls_server_buffer_data(buffer: u64) -> ptr
+@extern sa_std_tls_server_buffer_len(buffer: u64) -> u64
+@extern sa_std_tls_server_buffer_free(buffer: u64) -> i32
 @extern sa_std_tls_server_close(ssl: u64) -> i32
 @extern sa_std_tls_server_ctx_free(ctx: u64) -> i32
 @extern sa_print_bytes(&msg: ptr, len: u64) -> void
@@ -12411,6 +12435,74 @@ L_Y:
     return 1
 L_N:
     !c
+    return 0
+@contains(buf: ptr, len: i64, &ndl: ptr, nlen: i64) -> i64:
+L_E:
+    pos = 0 as i64
+    jmp L_H
+L_H:
+    end = add pos, nlen
+    over = ugt end, len
+    br over -> L_NO, L_TRY
+L_TRY:
+    !over
+    !end
+    k = 0 as i64
+    matched = 1 as i64
+    jmp L_KH
+L_KH:
+    kdone = uge k, nlen
+    br kdone -> L_KD, L_KB
+L_KB:
+    !kdone
+    idx = add pos, k
+    q = ptr_add buf, idx
+    b1 = load q+0 as u8
+    !q
+    !idx
+    q2 = ptr_add ndl, k
+    b2 = load q2+0 as u8
+    !q2
+    same = eq b1, b2
+    !b1
+    !b2
+    br same -> L_KS, L_KF
+L_KS:
+    !same
+    k = add k, 1
+    jmp L_KH
+L_KF:
+    !same
+    matched = 0 as i64
+    jmp L_KD2
+L_KD:
+    !kdone
+    jmp L_KD2
+L_KD2:
+    !k
+    ok = eq matched, 1
+    !matched
+    br ok -> L_YES, L_NEXT
+L_NEXT:
+    !ok
+    pos = add pos, 1
+    jmp L_H
+L_YES:
+    !ok
+    !pos
+    !buf
+    !len
+    !ndl
+    !nlen
+    return 1
+L_NO:
+    !over
+    !end
+    !pos
+    !buf
+    !len
+    !ndl
+    !nlen
     return 0
 @ffi_wrapper main() -> i32:
 L_ENTRY:
@@ -12472,6 +12564,29 @@ L_ECHO:
     cnt = add cnt, c
     !c
     !n
+    r = call @sa_std_tls_server_peer_cert_chain_json(ssl, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    bh = load slot+0 as i64
+    bp = call @sa_std_tls_server_buffer_data(bh)
+    bl = call @sa_std_tls_server_buffer_len(bh)
+    c = call @contains(bp, bl, &NEEDLE1, 89)
+    cnt = add cnt, c
+    !c
+    c = call @contains(bp, bl, &NEEDLE2, 62)
+    cnt = add cnt, c
+    !c
+    c = call @contains(bp, bl, &NEEDLE3, 15)
+    cnt = add cnt, c
+    !c
+    !bp
+    !bl
+    r = call @sa_std_tls_server_buffer_free(bh)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !bh
     r = call @sa_std_tls_server_close(ssl)
     c = call @chk(r, 0)
     cnt = add cnt, c
@@ -12536,7 +12651,7 @@ let test_tls_mtls () =
       Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
       let port = match Unix.getsockname probe with Unix.ADDR_INET (_, p) -> p | _ -> 0 in
       Unix.close probe;
-      let cnt = if expect = 0 then 12 else 6 in
+      let cnt = if expect = 0 then 17 else 6 in
       let src =
         replace_all (replace_all (replace_all (replace_all (replace_all (replace_all (replace_all
           tls_mtls_src_template "CERTPATH_PLACEHOLDER" cert)
