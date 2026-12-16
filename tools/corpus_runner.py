@@ -19,6 +19,8 @@ Classification per case:
   link_fail      ld failed
   run_exit       native run exited non-zero (code recorded; 99 = stub)
   timeout        a stage exceeded --timeout
+  no_main        assembled and linked, but the source has no @main
+                 (typical for @test unit files; native run is skipped)
   diff_mismatch  --diff: interpreter and native exit/output disagree
 
 Exit-99 loud stubs emitted for unknown externs are detected in the
@@ -131,6 +133,10 @@ def run_case(case, args, env):
         if rc != 0:
             rec.update(status="link_fail", detail=tail(err or out))
             return rec
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            if "@main" not in f.read():
+                rec.update(status="no_main")
+                return rec
         rc, out, err = run_cmd([exe_path], args.timeout, cwd=work)
         if rc is None:
             rec.update(status="timeout", stage="run")
