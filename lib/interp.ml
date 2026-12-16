@@ -4642,6 +4642,35 @@ let rec rsa_parse_public der =
       | Some [] -> None
       | None -> None)
 
+(* RSA private key (n, d) magnitude bytes from PKCS#8 or bare
+   PKCS#1, auto-detected by the second child's tag, as in sci. *)
+let rec rsa_parse_private der =
+  match der_top der 0x30 with
+  | None -> None
+  | Some outer -> (
+      match der_children outer with
+      | Some (_version :: second :: rest) ->
+          if second.de_tag = 0x30 then
+            match rest with
+            | oct :: _ -> (
+                match der_children second with
+                | Some (oid :: _)
+                  when der_oid_is oid oid_rsa_encryption
+                       && oct.de_tag = 0x04 ->
+                    rsa_parse_private oct.de_content
+                | _ -> None)
+            | [] -> None
+          else
+            (match rest with
+             | _e :: d_e :: _ -> (
+                 match
+                   (der_int_magnitude second, der_int_magnitude d_e)
+                 with
+                 | Some n, Some d -> Some (n, d)
+                 | _ -> None)
+             | _ -> None)
+      | _ -> None)
+
 (* Schoolbook bignum (30-bit limbs, little endian) for RSA modexp,
    mirroring sci's std.math.big.int usage. *)
 let bn_of_bytes (bytes : string) : int array =
@@ -18689,6 +18718,53 @@ and call_builtin it name args =
                             VInt 0L)
            with _ -> VInt 1L)
       end
+  | "sa_rsa_pkcs1_sign" ->
+      (* (key_der, key_len, hash_alg, digest, digest_len, out, cap,
+         out_len) *)
+      let klen = Int64.to_int (to_int64 (need 1)) in
+      let dlen = Int64.to_int (to_int64 (need 4)) in
+      let cap = Int64.to_int (to_int64 (need 6)) in
+      if
+        klen < 0 || dlen < 0
+        || (klen > 0 && to_int64 (need 0) = 0L)
+        || (dlen > 0 && to_int64 (need 3) = 0L)
+        || to_int64 (need 7) = 0L
+      then VInt 1L
+      else
+        (try
+           match rsa_hash_alg (Int64.to_int (to_int64 (need 2))) with
+           | None -> VInt 1L
+           | Some (want_dlen, prefix) ->
+               if dlen <> want_dlen then VInt 1L
+               else
+                 let key = bytes_of_ptr it (need 0) klen in
+                 (match rsa_parse_private key with
+                  | None -> VInt 1L
+                  | Some (n_bytes, d_bytes) ->
+                      let k = String.length n_bytes in
+                      if
+                        k < String.length prefix + want_dlen + 11
+                        || k > 512
+                      then VInt 1L
+                      else
+                        let digest = bytes_of_ptr it (need 3) dlen in
+                        let em = rsa_emsa_encode k prefix digest in
+                        let n = bn_of_bytes n_bytes in
+                        let m_raw = bn_of_bytes em in
+                        let m = Array.make (Array.length n) 0 in
+                        Array.blit m_raw 0 m 0
+                          (min (Array.length m_raw) (Array.length n));
+                        let s = bn_modexp m d_bytes n in
+                        let sig_bytes = bn_to_bytes s k in
+                        mem_store it (need 7) U64
+                          (VInt (Int64.of_int k));
+                        if k > cap then VInt 9L
+                        else if to_int64 (need 5) = 0L then VInt 1L
+                        else begin
+                          write_bytes it (need 5) sig_bytes;
+                          VInt 0L
+                        end)
+         with _ -> VInt 1L)
   | "sa_rsa_jwk_to_spki" ->
       (* (n_b64, n_len, e_b64, e_len, out, cap, out_len) *)
       let nlen = Int64.to_int (to_int64 (need 1)) in
