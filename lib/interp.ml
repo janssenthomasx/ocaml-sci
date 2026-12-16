@@ -15764,6 +15764,56 @@ and call_builtin it name args =
               mem_store it (need 1) U64 (VInt (Int64.of_int nh));
               VInt 0L
             with _ -> VInt 6L))
+  | "sys_write_file" ->
+      (* sci native_sys: create/truncate, return bytes written or -1 *)
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let dlen = Int64.to_int (to_int64 (need 3)) in
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let data = bytes_of_ptr it (need 2) dlen in
+         let fd = Unix.openfile path
+             [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC] 0o666 in
+         let ok = fs_write_all_fd fd (Bytes.of_string data) in
+         Unix.close fd;
+         (match ok with Some _ -> VInt (Int64.of_int dlen) | None -> VInt (-1L))
+       with _ -> VInt (-1L))
+  | "sys_read_file" ->
+      (* sci native_sys: whole file into a fresh buffer, len via out slot,
+         null on any failure *)
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 2) U64 (VInt 0L);
+      (try
+         let path = bytes_of_ptr it (need 0) plen in
+         let fd = Unix.openfile path [Unix.O_RDONLY] 0 in
+         let buf = Buffer.create 8192 in
+         let chunk = Bytes.create 8192 in
+         let rec drain () =
+           let n = Unix.read fd chunk 0 8192 in
+           if n > 0 then begin Buffer.add_subbytes buf chunk 0 n; drain () end
+         in
+         drain ();
+         Unix.close fd;
+         let data = Buffer.contents buf in
+         let id = !(it.next_block) in
+         incr it.next_block;
+         Hashtbl.replace it.blocks id
+           (Bytes.of_string (if data = "" then "\000" else data));
+         mem_store it (need 2) U64 (VInt (Int64.of_int (String.length data)));
+         VPtr (id, 0L)
+       with _ -> null_ptr)
+  | "sa_std_read" ->
+      let h = to_int64 (need 0) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      mem_store it (need 3) U64 (VInt 0L);
+      (match fs_get_file it h with
+       | None -> VInt 2L
+       | Some (fd, _) ->
+           (try
+              let n = fs_read_into it fd (need 1) cap in
+              mem_store it (need 3) U64 (VInt (Int64.of_int n));
+              VInt 0L
+            with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
+                 | _ -> VInt 6L))
   | "sa_std_fs_open_read" ->
       let plen = Int64.to_int (to_int64 (need 1)) in
       mem_store it (need 2) U64 (VInt 0L);

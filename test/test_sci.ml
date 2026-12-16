@@ -3771,6 +3771,76 @@ L_N:\n\
     call @sa_print_bytes(&ERR_MSG, 4)\n\
     return 1\n"
 
+let sysfile_src =
+  prog
+    "@extern sa_std_fs_open_read(&path: ptr, path_len: u64, &out_handle: ptr) -> i32!\n\
+@extern sa_std_read(handle: ptr, &out: ptr, out_cap: u64, &out_read: ptr) -> i32!\n\
+@extern sa_fs_file_close(^file: ptr) -> i32!\n\
+@const PATH = utf8:\"bear_sysfile_test.txt\"\n\
+@const PAYLOAD = utf8:\"saasm\"\n\
+@main() -> i32!:\n\
+L_E:\n\
+    written = call @sys_write_file(*PATH, 21, *PAYLOAD, 5)\n\
+    w_ok = eq written, 5\n\
+    !written\n\
+    len_slot = stack_alloc 8\n\
+    buf = call @sys_read_file(*PATH, 21, *len_slot)\n\
+    read_len = load len_slot+0 as u64\n\
+    len_ok = eq read_len, 5\n\
+    b0 = load buf+0 as u8\n\
+    b4 = load buf+4 as u8\n\
+    m_ok = eq b0, 115\n\
+    n_ok = eq b4, 109\n\
+    !read_len\n\
+    !b0\n\
+    !b4\n\
+    open_slot = stack_alloc 8\n\
+    open_res = call @sa_std_fs_open_read(&PATH, 21, &open_slot)\n\
+    open_status = ? open_res\n\
+    !open_res\n\
+    !open_status\n\
+    file = load open_slot+0 as ptr\n\
+    read_buf = stack_alloc 6\n\
+    count_slot = stack_alloc 8\n\
+    read_res = call @sa_std_read(file, &read_buf, 6, &count_slot)\n\
+    read_status = ? read_res\n\
+    !read_res\n\
+    !read_status\n\
+    close_res = call @sa_fs_file_close(^file)\n\
+    close_status = ? close_res\n\
+    !close_res\n\
+    !close_status\n\
+    count = load count_slot+0 as u64\n\
+    c_ok = eq count, 5\n\
+    c0 = load read_buf+0 as u8\n\
+    d_ok = eq c0, 115\n\
+    !count\n\
+    !c0\n\
+    ok_a = and w_ok, len_ok\n\
+    ok_b = and m_ok, n_ok\n\
+    ok_c = and c_ok, d_ok\n\
+    ok_d = and ok_a, ok_b\n\
+    ok = and ok_d, ok_c\n\
+    !w_ok\n\
+    !len_ok\n\
+    !m_ok\n\
+    !n_ok\n\
+    !c_ok\n\
+    !d_ok\n\
+    !ok_a\n\
+    !ok_b\n\
+    !ok_c\n\
+    !ok_d\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n"
+
 let small_src =
   prog
     "@extern sa_bcrypt_hash(&pw: ptr, pw_len: u64, cost: u32, &out: ptr, cap: u64, &out_len: ptr) -> i32\n\
@@ -9797,6 +9867,7 @@ let test_asm_e2e () =
         ("overlay", overlay_src, 0, "ok\n");
         ("pty", pty_src, 0, "ok\n");
         ("procpath", procpath_src, 0, "ok\n");
+        ("sysfile", sysfile_src, 0, "ok\n");
         ]
     in
     List.iter

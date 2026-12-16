@@ -959,6 +959,7 @@ let emit_function m fsig texts =
 let builtin_externs =
   [ "sa_mysql_supported"; "sa_mysql_connect"; "sa_mysql_close"; "sa_mysql_ping"; "sa_mysql_query"; "sa_mysql_prepare"; "sa_mysql_stmt_bind_null"; "sa_mysql_stmt_bind_i64"; "sa_mysql_stmt_bind_u64"; "sa_mysql_stmt_bind_f64"; "sa_mysql_stmt_bind_bytes"; "sa_mysql_stmt_param_count"; "sa_mysql_stmt_execute"; "sa_mysql_stmt_close"; "sa_mysql_errno"; "sa_mysql_sqlstate"; "sa_mysql_error_message"; "sa_mysql_server_version"; "sa_mysql_connection_id"; "sa_mysql_result_free"; "sa_mysql_result_has_result_set"; "sa_mysql_result_column_count"; "sa_mysql_result_column_name"; "sa_mysql_result_column_type"; "sa_mysql_result_row_count"; "sa_mysql_result_next"; "sa_mysql_result_value"; "sa_mysql_affected_rows"; "sa_mysql_last_insert_id"; "sa_mysql_result_warnings";
     "sa_print_bytes"; "sys_print"; "sys_exit"; "sys_argc"; "sys_argv";
+    "sys_write_file"; "sys_read_file"; "sa_std_read";
     "sa_pg_connect"; "sa_pg_close"; "sa_pg_server_version"; "sa_pg_txn_status"; "sa_pg_last_sqlstate"; "sa_pg_last_error"; "sa_pg_last_error_detail"; "sa_pg_exec"; "sa_pg_prepare"; "sa_pg_stmt_param_count"; "sa_pg_stmt_free"; "sa_pg_bind_null"; "sa_pg_bind_text"; "sa_pg_bind_i64"; "sa_pg_bind_f64"; "sa_pg_bind_bool"; "sa_pg_execute"; "sa_pg_result_rows"; "sa_pg_result_cols"; "sa_pg_col_name"; "sa_pg_col_type_oid"; "sa_pg_cell_is_null"; "sa_pg_cell_len"; "sa_pg_cell_copy"; "sa_pg_cell_i64"; "sa_pg_cell_f64"; "sa_pg_cell_bool"; "sa_pg_rows_affected";
     "sa_mem_free"; "sa_mem_realloc"; "memcpy"; "memset"; "memmove";
     "memcmp"; "strlen"; "sa_math_floor"; "sa_math_ceil"; "sa_math_sqrt";
@@ -28159,12 +28160,13 @@ let emit_builtins m buf =
     e "    jmp .Lsa_str_finish"
   end;
   (* ---- sa_fs_* / sa_std_fs_* family (mirrors interp semantics) ---- *)
-  if List.exists (fun n -> declared n && not (defined n))
+  if List.exists (fun n -> (declared n || called n) && not (defined n))
        [ "sa_fs_file_open"; "sa_fs_file_create"; "sa_fs_file_close";
          "sa_fs_file_read"; "sa_fs_file_read_exact"; "sa_fs_file_write";
          "sa_fs_file_write_all"; "sa_fs_file_flush"; "sa_fs_file_sync";
          "sa_fs_file_sync_data"; "sa_fs_file_truncate"; "sa_fs_file_seek";
          "sa_std_fs_open_read"; "sa_std_fs_open_write";
+         "sys_write_file"; "sys_read_file"; "sa_std_read";
          "sa_std_fs_open_options"; "sa_std_fs_open_create_excl";
          "sa_std_fs_file_from_raw_fd"; "sa_std_fs_file_read";
          "sa_std_fs_file_read_at"; "sa_std_fs_file_read_exact_at";
@@ -28694,6 +28696,151 @@ let emit_builtins m buf =
     e "    ret";
     e ".Lfr_map:";
     e "    jmp .Lsa_fs_map_err"
+  end;
+  if (declared "sa_std_read" || called "sa_std_read") && not (defined "sa_std_read") then begin
+    (* handle, out, cap, out_read -> status; mirrors interp *)
+    e "sa_std_read:";
+    e "    sub rsp, 32";
+    e "    mov [rsp], rsi";
+    e "    mov [rsp+8], rdx";
+    e "    mov [rsp+16], rcx";
+    e "    mov qword ptr [rcx], 0";
+    e "    call .Lsa_fs_fd";
+    e "    mov rdi, rax";
+    e "    mov rsi, [rsp]";
+    e "    mov rdx, [rsp+8]";
+    e "    mov eax, 0";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lsrd_map";
+    e "    mov rcx, [rsp+16]";
+    e "    mov [rcx], rax";
+    e "    xor eax, eax";
+    e "    add rsp, 32";
+    e "    ret";
+    e ".Lsrd_map:";
+    e "    call .Lsa_fs_map_err";
+    e "    add rsp, 32";
+    e "    ret"
+  end;
+  if (declared "sys_write_file" || called "sys_write_file") && not (defined "sys_write_file") then begin
+    (* path, plen, data, dlen -> bytes written or -1 (sci native_sys) *)
+    e "sys_write_file:";
+    e "    sub rsp, 4240";
+    e "    cmp rsi, 4096";
+    e "    jae .Lswf_fail";
+    e "    mov [rsp+4096], rdx";
+    e "    mov [rsp+4104], rcx";
+    e "    lea rdx, [rsp]";
+    e "    call .Lsa_fs_pathz";
+    e "    mov rdi, rax";
+    e "    mov esi, 577";
+    e "    mov edx, 438";
+    e "    mov eax, 2";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lswf_fail";
+    e "    mov [rsp+4112], rax";
+    e "    mov rdi, rax";
+    e "    mov rsi, [rsp+4096]";
+    e "    mov rdx, [rsp+4104]";
+    e "    call .Lsa_fs_write_all";
+    e "    mov [rsp+4120], rax";
+    e "    mov rdi, [rsp+4112]";
+    e "    mov eax, 3";
+    e "    syscall";
+    e "    cmp qword ptr [rsp+4120], 0";
+    e "    jne .Lswf_fail";
+    e "    mov rax, [rsp+4104]";
+    e "    add rsp, 4240";
+    e "    ret";
+    e ".Lswf_fail:";
+    e "    mov rax, -1";
+    e "    add rsp, 4240";
+    e "    ret"
+  end;
+  if (declared "sys_read_file" || called "sys_read_file") && not (defined "sys_read_file") then begin
+    (* path, plen, out_len -> heap buffer or 0 (sci native_sys, 1GiB cap) *)
+    e "sys_read_file:";
+    e "    sub rsp, 4240";
+    e "    mov qword ptr [rdx], 0";
+    e "    cmp rsi, 4096";
+    e "    jae .Lsrf_fail";
+    e "    mov [rsp+4096], rdx";
+    e "    lea rdx, [rsp]";
+    e "    call .Lsa_fs_pathz";
+    e "    mov rdi, rax";
+    e "    xor esi, esi";
+    e "    xor edx, edx";
+    e "    mov eax, 2";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lsrf_fail";
+    e "    mov [rsp+4104], rax";
+    e "    mov rdi, rax";
+    e "    xor esi, esi";
+    e "    mov edx, 2";
+    e "    mov eax, 8";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lsrf_close_fail";
+    e "    cmp rax, 1073741824";
+    e "    ja .Lsrf_close_fail";
+    e "    mov [rsp+4112], rax";
+    e "    mov rdi, [rsp+4104]";
+    e "    xor esi, esi";
+    e "    xor edx, edx";
+    e "    mov eax, 8";
+    e "    syscall";
+    e "    mov r8, [rsp+4112]";
+    e "    inc r8";
+    e "    mov rcx, [rip + sa_heap_cursor]";
+    e "    mov rdx, rcx";
+    e "    add rdx, r8";
+    e "    add rdx, 23";
+    e "    and rdx, -16";
+    e "    cmp rdx, 16777216";
+    e "    ja .Lsrf_close_fail";
+    e "    mov [rip + sa_heap_cursor], rdx";
+    e "    lea rax, [rip + sa_heap]";
+    e "    add rax, rcx";
+    e "    mov [rax], r8";
+    e "    add rax, 8";
+    e "    mov [rsp+4120], rax";
+    e "    mov qword ptr [rsp+4128], 0";
+    e ".Lsrf_loop:";
+    e "    mov rax, [rsp+4128]";
+    e "    cmp rax, [rsp+4112]";
+    e "    jae .Lsrf_done";
+    e "    mov rdi, [rsp+4104]";
+    e "    mov rsi, [rsp+4120]";
+    e "    add rsi, rax";
+    e "    mov rdx, [rsp+4112]";
+    e "    sub rdx, rax";
+    e "    mov eax, 0";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jle .Lsrf_close_fail";
+    e "    add [rsp+4128], rax";
+    e "    jmp .Lsrf_loop";
+    e ".Lsrf_done:";
+    e "    mov rdi, [rsp+4104]";
+    e "    mov eax, 3";
+    e "    syscall";
+    e "    mov rcx, [rsp+4096]";
+    e "    mov rax, [rsp+4112]";
+    e "    mov [rcx], rax";
+    e "    mov rax, [rsp+4120]";
+    e "    add rsp, 4240";
+    e "    ret";
+    e ".Lsrf_close_fail:";
+    e "    mov rdi, [rsp+4104]";
+    e "    mov eax, 3";
+    e "    syscall";
+    e ".Lsrf_fail:";
+    e "    xor eax, eax";
+    e "    add rsp, 4240";
+    e "    ret"
   end;
   if declared "sa_fs_file_read_exact" && not (defined "sa_fs_file_read_exact") then begin
     e "sa_fs_file_read_exact:";
