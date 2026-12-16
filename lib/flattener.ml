@@ -41,6 +41,7 @@ type ctx = {
   mutable sig_counter : int;
   mutable include_stack : string list;
   mutable macro_depth : int;
+  mutable expanded_lines : int;
 }
 
 let trap_at (t : Trap.t) ~file ~lineno ~msg ?hint ?reg () =
@@ -2192,6 +2193,11 @@ let materialize_target_native lines =
 let rec emit_lines ctx ~depth lines =
   let prev_depth = ctx.macro_depth in
   ctx.macro_depth <- depth;
+  ctx.expanded_lines <- ctx.expanded_lines + List.length lines;
+  if ctx.expanded_lines > 10_000_000 then
+    Trap.raise_report
+      (Trap.make Trap.Macro_recursion_limit
+         ~message:"macro expansion budget exceeded 10000000 expanded lines" ());
   (try
      if depth > 256 then
     Trap.raise_report
@@ -2226,6 +2232,10 @@ let rec emit_lines ctx ~depth lines =
              ~msg:"unterminated [REP] (missing [END_REP])" ();
        | Some stop ->
            let body = Array.sub arr (!i + 1) (stop - !i - 1) |> Array.to_list in
+           let body_len = List.length body in
+           if count < 0 || (body_len > 0 && count > 10_000_000 / body_len) then
+             trap_at Trap.Macro_recursion_limit ~file:ln.file ~lineno:ln.lineno
+               ~msg:"[REP n] expansion exceeds 10000000 expanded-line budget" ();
            for iter = 0 to count - 1 do
              let subst_lines =
                List.map
@@ -2628,7 +2638,7 @@ let flatten_lines ~extra_paths root_lines =
       expanded_counter = 0;
       pending_upstream = None;
       macro_serial = 0;
-      sig_counter = 0; include_stack = []; macro_depth = 0 }
+      sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
   let root_lines = materialize_target_native root_lines in
   List.iter (check_forbidden) root_lines;
@@ -2652,7 +2662,7 @@ let parse_file ?(extra_paths = []) path =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = [];
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
   let lines = collect_file ctx0 ~sidecar:false path in
   flatten_lines ~extra_paths lines
@@ -2676,7 +2686,7 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = [];
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
   let expanded =
     List.concat_map
@@ -2701,6 +2711,6 @@ let parse_call_args_text args_text =
       consts = Hashtbl.create 4; extra_paths = []; sigs_rev = []; sig_tbl = Hashtbl.create 64;
       consts_rev = []; insts_rev = []; inst_count = 0; expanded_counter = 0;
       pending_upstream = None; macro_serial = 0; sig_counter = 0;
-      include_stack = []; macro_depth = 0 }
+      include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
   parse_call_args ctx args_text ~file:"<sab>" ~lineno:0

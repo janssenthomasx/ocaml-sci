@@ -161,7 +161,7 @@ let do_run opts pos =
   ignore (Compile.verify m);
   let stdout_cb s = print_string s; flush stdout in
   let stderr_cb s = output_string stderr s; flush stderr in
-  Interp.run_module m ~argv:prog_args ~gas_limit ~stdout:stdout_cb
+  Interp.run_module m ~argv:(path :: prog_args) ~gas_limit ~stdout:stdout_cb
     ~stderr:stderr_cb
 
 let do_build_asm opts pos =

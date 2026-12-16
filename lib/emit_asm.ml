@@ -1876,13 +1876,17 @@ let emit_builtins m buf =
     e "    mov rcx, [rip + sa_argc]";
     e "    lea rax, [rax+rcx*8+8]";
     e "    mov [rip + sa_envp], rax";
+    let main_sig =
+      List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs
+    in
     let main_label =
-      match List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs with
-      | Some fs -> fn_label fs
-      | None -> "main"
+      match main_sig with Some fs -> fn_label fs | None -> "main"
     in
     e (Printf.sprintf "    call %s" main_label);
-    e "    mov edi, eax";
+    (match main_sig with
+     | Some fs when fs.return_ty = Sa_types.Void && not fs.return_fallible ->
+         e "    xor edi, edi"
+     | _ -> e "    mov edi, eax");
     e "    mov eax, 60";
     e "    syscall"
   end;

@@ -10810,9 +10810,29 @@ let test_boundary () =
            || find (i + 1))
      in
      find 0);
+  expect_trap "REP expansion budget"
+    "@main() -> i32:\nL_E:\n    [REP 20000000]\n    x = add 1, 2\n    [END_REP]\n    return 0\n"
+    Trap.Macro_recursion_limit;
   expect_trap "panic expression code rejected"
     "@main() -> i32:\nL_E:\n    panic(1+1)\n"
-    Trap.Forbidden_syntax
+    Trap.Forbidden_syntax;
+  (* void @main exits 0 natively, not with a garbage rax *)
+  let void_asm =
+    let m =
+      Compile.load_source ~filename:"<boundary>"
+        "@main():\nL_E:\n    return\n"
+    in
+    ignore (Compile.verify m);
+    Emit_asm.emit_asm m
+  in
+  check "void main exits zero in asm"
+    (let needle = "xor edi, edi" in
+     let rec find i =
+       i + String.length needle <= String.length void_asm
+       && (String.sub void_asm i (String.length needle) = needle
+           || find (i + 1))
+     in
+     find 0)
 
 let () =
   test_types ();
