@@ -8193,6 +8193,1198 @@ let base64_decode_exn s =
   done;
   Buffer.contents buf
 
+
+(* ---- TLS 1.3 client (interp): x25519 + AES-GCM suites, full chain
+   verification against system bundle + config anchors. Mirrors sci
+   sa_tls_client.zig semantics: plain connect always verifies; the
+   only bypass is the explicitly named insecure config switch. ---- *)
+
+exception Tls_fail of int
+
+let tls_fail code = raise (Tls_fail code)
+
+let bn_add_raw a b =
+  let l = max (Array.length a) (Array.length b) in
+  let out = Array.make (l + 1) 0 in
+  let carry = ref 0 in
+  for i = 0 to l - 1 do
+    let av = if i < Array.length a then a.(i) else 0 in
+    let bv = if i < Array.length b then b.(i) else 0 in
+    let v = av + bv + !carry in
+    out.(i) <- v land 0x3fffffff;
+    carry := v lsr 30
+  done;
+  out.(l) <- !carry;
+  out
+
+let bn_addmod a b n =
+  let s = bn_add_raw a b in
+  if bn_cmp s n >= 0 then bn_sub_inplace s n;
+  bn_resize s (Array.length n)
+
+let bn_submod a b n =
+  if bn_cmp a b >= 0 then begin
+    let t = Array.copy a in
+    bn_sub_inplace t b;
+    bn_resize t (Array.length n)
+  end else begin
+    let t = bn_add_raw a n in
+    bn_sub_inplace t b;
+    bn_resize t (Array.length n)
+  end
+
+let x25519_p =
+  bn_of_bytes ("\x7f" ^ String.make 30 '\xff' ^ "\xed")
+
+let x25519 scalar u_bytes =
+  let kb = Bytes.of_string scalar in
+  Bytes.set kb 0 (Char.chr (Char.code (Bytes.get kb 0) land 248));
+  Bytes.set kb 31
+    (Char.chr ((Char.code (Bytes.get kb 31) land 127) lor 64));
+  let k_le = Bytes.to_string kb in
+  let u_b = Bytes.of_string u_bytes in
+  Bytes.set u_b 31 (Char.chr (Char.code (Bytes.get u_b 31) land 127));
+  let rev s =
+    String.init (String.length s) (fun i -> s.[String.length s - 1 - i])
+  in
+  let u = bn_resize (bn_of_bytes (rev (Bytes.to_string u_b))) 10 in
+  let u =
+    if bn_cmp u x25519_p >= 0 then bn_submod u x25519_p x25519_p else u
+  in
+  let one = bn_of_int 1 10 and zero = bn_of_int 0 10 in
+  let a24 = bn_of_int 121665 10 in
+  let x1 = u in
+  let x2 = ref one and z2 = ref zero and x3 = ref u and z3 = ref one in
+  let swap = ref 0 in
+  let cswap s a b = if s = 1 then (b, a) else (a, b) in
+  for t = 254 downto 0 do
+    let kt = (Char.code k_le.[t / 8] lsr (t mod 8)) land 1 in
+    swap := !swap lxor kt;
+    let a, b = cswap !swap !x2 !x3 in
+    x2 := a;
+    x3 := b;
+    let a, b = cswap !swap !z2 !z3 in
+    z2 := a;
+    z3 := b;
+    let a_ = bn_addmod !x2 !z2 x25519_p in
+    let aa = bn_mulmod a_ a_ x25519_p in
+    let b_ = bn_submod !x2 !z2 x25519_p in
+    let bb = bn_mulmod b_ b_ x25519_p in
+    let e = bn_submod aa bb x25519_p in
+    let c_ = bn_addmod !x3 !z3 x25519_p in
+    let d_ = bn_submod !x3 !z3 x25519_p in
+    let da = bn_mulmod d_ a_ x25519_p in
+    let cb = bn_mulmod c_ b_ x25519_p in
+    let da_cb = bn_addmod da cb x25519_p in
+    x3 := bn_mulmod da_cb da_cb x25519_p;
+    let da_m_cb = bn_submod da cb x25519_p in
+    z3 := bn_mulmod x1 (bn_mulmod da_m_cb da_m_cb x25519_p) x25519_p;
+    x2 := bn_mulmod aa bb x25519_p;
+    z2 :=
+      bn_mulmod e
+        (bn_addmod aa (bn_mulmod a24 e x25519_p) x25519_p)
+        x25519_p;
+    swap := kt
+  done;
+  let a, b = cswap !swap !x2 !x3 in
+  x2 := a;
+  x3 := b;
+  let a, b = cswap !swap !z2 !z3 in
+  z2 := a;
+  z3 := b;
+  let p_minus_2 = "\x7f" ^ String.make 30 '\xff' ^ "\xeb" in
+  let zinv = bn_modexp !z2 p_minus_2 x25519_p in
+  rev (bn_to_bytes (bn_mulmod !x2 zinv x25519_p) 32)
+
+let tls_hmac hash block key msg =
+  let key = if String.length key > block then hash key else key in
+  let k = Bytes.make block '\000' in
+  Bytes.blit_string key 0 k 0 (String.length key);
+  let ipad =
+    String.init block (fun i ->
+        Char.chr (Char.code (Bytes.get k i) lxor 0x36))
+  in
+  let opad =
+    String.init block (fun i ->
+        Char.chr (Char.code (Bytes.get k i) lxor 0x5c))
+  in
+  hash (opad ^ hash (ipad ^ msg))
+
+let tls_hkdf_expand hash block prk info out_len =
+  let hmac = tls_hmac hash block in
+  let out = Buffer.create out_len in
+  let prev = ref "" in
+  let counter = ref 1 in
+  while Buffer.length out < out_len do
+    prev := hmac prk (!prev ^ info ^ String.make 1 (Char.chr !counter));
+    Buffer.add_string out !prev;
+    incr counter
+  done;
+  String.sub (Buffer.contents out) 0 out_len
+
+let tls_expand_label2 hash block secret label context out_len =
+  let full_label = "tls13 " ^ label in
+  let info =
+    String.make 1 (Char.chr (out_len lsr 8))
+    ^ String.make 1 (Char.chr (out_len land 0xff))
+    ^ String.make 1 (Char.chr (String.length full_label))
+    ^ full_label
+    ^ String.make 1 (Char.chr (String.length context))
+    ^ context
+  in
+  tls_hkdf_expand hash block secret info out_len
+
+let tls_hkdf_extract hash block hlen salt ikm =
+  let salt = if salt = "" then String.make hlen '\000' else salt in
+  tls_hmac hash block salt ikm
+
+(* ---- X.509 parsing / verification ---- *)
+
+type tls_cert = {
+  tc_der : string;
+  tc_tbs : string;
+  tc_subject : string;
+  tc_issuer : string;
+  tc_spki : string;
+  tc_sig_alg : string;
+  tc_sig_params : string;
+  tc_sig : string;
+  tc_not_before : int64;
+  tc_not_after : int64;
+  tc_san_dns : string list;
+  tc_san_ip : string list;
+  tc_is_ca : bool;
+}
+
+let der_children_of_content content =
+  let pos = ref 0 in
+  let acc = ref [] in
+  let ok = ref true in
+  while !ok && !pos < String.length content do
+    match der_read content pos with
+    | Some c -> acc := c :: !acc
+    | None -> ok := false
+  done;
+  if !ok then Some (List.rev !acc) else None
+
+let tls_parse_cert der =
+  match der_top der 0x30 with
+  | None -> None
+  | Some outer -> (
+      match der_children outer with
+      | Some [ tbs; alg; sigbits ] -> (
+          match (der_children alg, der_children tbs) with
+          | Some (alg_oid :: alg_rest), Some kids
+            when sigbits.de_tag = 0x03
+                 && String.length sigbits.de_content > 0
+                 && sigbits.de_content.[0] = '\000' ->
+              let kids =
+                match kids with
+                | v :: rest when v.de_tag = 0xA0 -> rest
+                | _ -> kids
+              in
+              (match kids with
+               | _serial :: _tbsalg :: issuer :: validity :: subject :: spki
+                 :: rest -> (
+                   match der_children validity with
+                   | Some [ nb; na ] -> (
+                       match (x509_parse_time nb, x509_parse_time na) with
+                       | Some not_before, Some not_after ->
+                           let san_dns = ref [] in
+                           let san_ip = ref [] in
+                           let is_ca = ref false in
+                           List.iter
+                             (fun e ->
+                                if e.de_tag = 0xA3 then
+                                  match der_children_of_content e.de_content with
+                                  | Some [ exts ] -> (
+                                      match der_children exts with
+                                      | Some ext_list ->
+                                          List.iter
+                                            (fun ext ->
+                                               match der_children ext with
+                                               | Some (oid :: vals) ->
+                                                   let value =
+                                                     List.find_opt
+                                                       (fun v -> v.de_tag = 0x04)
+                                                       vals
+                                                   in
+                                                   (match value with
+                                                    | None -> ()
+                                                    | Some v ->
+                                                        if oid.de_content
+                                                           = "\x55\x1d\x11"
+                                                        then begin
+                                                          match
+                                                            der_top
+                                                              v.de_content
+                                                              0x30
+                                                          with
+                                                          | Some seq -> (
+                                                              match
+                                                                der_children
+                                                                  seq
+                                                              with
+                                                              | Some names ->
+                                                                  List.iter
+                                                                    (fun gn ->
+                                                                       if gn.de_tag = 0x82 then
+                                                                         san_dns := gn.de_content :: !san_dns
+                                                                       else if gn.de_tag = 0x87 then
+                                                                         san_ip := gn.de_content :: !san_ip)
+                                                                    names
+                                                              | None -> ())
+                                                          | None -> ()
+                                                        end
+                                                        else if oid.de_content
+                                                                = "\x55\x1d\x13"
+                                                        then begin
+                                                          match
+                                                            der_top
+                                                              v.de_content
+                                                              0x30
+                                                          with
+                                                          | Some seq -> (
+                                                              match
+                                                                der_children
+                                                                  seq
+                                                              with
+                                                              | Some (b :: _)
+                                                                when b.de_tag
+                                                                     = 0x01 ->
+                                                                  is_ca :=
+                                                                    b.de_content
+                                                                    <> "\000"
+                                                              | _ -> ())
+                                                          | None -> ()
+                                                        end)
+                                               | _ -> ())
+                                            ext_list
+                                      | None -> ())
+                                  | _ -> ())
+                             rest;
+                           Some
+                             { tc_der = der;
+                               tc_tbs = tbs.de_full;
+                               tc_subject = subject.de_full;
+                               tc_issuer = issuer.de_full;
+                               tc_spki = spki.de_full;
+                               tc_sig_alg = alg_oid.de_content;
+                               tc_sig_params =
+                                 (match alg_rest with
+                                  | p :: _ -> p.de_full
+                                  | [] -> "");
+                               tc_sig =
+                                 String.sub sigbits.de_content 1
+                                   (String.length sigbits.de_content - 1);
+                               tc_not_before = not_before;
+                               tc_not_after = not_after;
+                               tc_san_dns = List.rev !san_dns;
+                               tc_san_ip = List.rev !san_ip;
+                               tc_is_ca = !is_ca }
+                       | _ -> None)
+                   | _ -> None)
+               | _ -> None)
+          | _ -> None)
+      | _ -> None)
+
+let tls_pem_certs pem =
+  let marker = "-----BEGIN CERTIFICATE-----" in
+  let end_marker = "-----END CERTIFICATE-----" in
+  let find_from s sub start =
+    let n = String.length s and m = String.length sub in
+    let rec go i =
+      if i + m > n then None
+      else if String.sub s i m = sub then Some i
+      else go (i + 1)
+    in
+    go start
+  in
+  let acc = ref [] in
+  let pos = ref 0 in
+  let rec loop () =
+    match find_from pem marker !pos with
+    | None -> ()
+    | Some i -> (
+        let start = i + String.length marker in
+        match find_from pem end_marker start with
+        | None -> ()
+        | Some j ->
+            let b64 =
+              String.sub pem start (j - start)
+              |> String.to_seq
+              |> Seq.filter (fun c ->
+                     (c >= 'A' && c <= 'Z')
+                     || (c >= 'a' && c <= 'z')
+                     || (c >= '0' && c <= '9')
+                     || c = '+' || c = '/' || c = '=')
+              |> String.of_seq
+            in
+            (try acc := base64_decode_exn b64 :: !acc with _ -> ());
+            pos := j + String.length end_marker;
+            loop ())
+  in
+  loop ();
+  List.rev !acc
+
+let tls_system_anchors : tls_cert list option ref = ref None
+
+let tls_load_system_anchors () =
+  match !tls_system_anchors with
+  | Some a -> a
+  | None ->
+      let anchors =
+        try
+          let ic = open_in_bin "/etc/ssl/certs/ca-certificates.crt" in
+          let len = in_channel_length ic in
+          let pem = really_input_string ic len in
+          close_in ic;
+          List.filter_map tls_parse_cert (tls_pem_certs pem)
+        with _ -> []
+      in
+      tls_system_anchors := Some anchors;
+      anchors
+
+(* RSA PKCS#1 v1.5 / PSS verify over digest; spki DER in, bool out *)
+let tls_rsa_verify spki sig_bytes digest hash_code pss =
+  match rsa_parse_public spki with
+  | None -> false
+  | Some (n_bytes, e_bytes) -> (
+      let k = String.length n_bytes in
+      if k > 512 || String.length sig_bytes <> k then false
+      else
+        let n = bn_of_bytes n_bytes in
+        let s_raw = bn_of_bytes sig_bytes in
+        let s = Array.make (Array.length n) 0 in
+        Array.blit s_raw 0 s 0 (min (Array.length s_raw) (Array.length n));
+        if bn_cmp s n >= 0 then false
+        else
+          let em = bn_to_bytes (bn_modexp s e_bytes n) k in
+          if not pss then
+            match rsa_hash_alg hash_code with
+            | None -> false
+            | Some (_, prefix) -> em = rsa_emsa_encode k prefix digest
+          else begin
+            (* EMSA-PSS verify, MGF1 with same hash, salt len = digest len *)
+            let hash, hlen =
+              match hash_code with
+              | 0 -> (sha256_digest, 32)
+              | 1 -> (sha384_digest, 48)
+              | _ -> (sha512_digest, 64)
+            in
+            if String.length digest <> hlen || k < hlen + hlen + 2 then false
+            else if em.[k - 1] <> '\xbc' then false
+            else begin
+              let db = String.sub em 0 (k - hlen - 1) in
+              let h = String.sub em (k - hlen - 1) hlen in
+              let mgf seed len =
+                let out = Buffer.create len in
+                let counter = ref 0 in
+                while Buffer.length out < len do
+                  let c = !counter in
+                  Buffer.add_string out
+                    (hash
+                       (seed
+                        ^ String.make 1 (Char.chr (c lsr 24))
+                        ^ String.make 1 (Char.chr (c lsr 16 land 0xff))
+                        ^ String.make 1 (Char.chr (c lsr 8 land 0xff))
+                        ^ String.make 1 (Char.chr (c land 0xff))));
+                  incr counter
+                done;
+                String.sub (Buffer.contents out) 0 len
+              in
+              let mask = mgf h (k - hlen - 1) in
+              let db' =
+                String.init (String.length db) (fun i ->
+                    Char.chr (Char.code db.[i] lxor Char.code mask.[i]))
+              in
+              (* top bits of first byte must be zero (modBits-1) *)
+              let mod_bits =
+                let first = Char.code n_bytes.[0] in
+                let rec bits v acc =
+                  if v = 0 then acc else bits (v lsr 1) (acc + 1)
+                in
+                ((k - 1) * 8) + bits first 0
+              in
+              let excess = (8 * k) - (mod_bits - 1) in
+              let db' =
+                if excess > 0 && excess < 8 then begin
+                  let b = Bytes.of_string db' in
+                  Bytes.set b 0
+                    (Char.chr
+                       (Char.code (Bytes.get b 0)
+                        land (0xff lsr excess)));
+                  Bytes.to_string b
+                end else db'
+              in
+              (* DB = PS(0x00..) || 0x01 || salt *)
+              let salt_len = hlen in
+              let ps_len = k - hlen - salt_len - 2 in
+              if ps_len < 0 then false
+              else begin
+                let ps_ok =
+                  let rec go i =
+                    i >= ps_len || (db'.[i] = '\000' && go (i + 1))
+                  in
+                  go 0
+                in
+                if not ps_ok || db'.[ps_len] <> '\x01' then false
+                else begin
+                  let salt = String.sub db' (ps_len + 1) salt_len in
+                  let m' =
+                    String.make 8 '\000' ^ digest ^ salt
+                  in
+                  hash m' = h
+                end
+              end
+            end
+          end)
+
+(* verify signature (alg oid + params) over msg with issuer spki *)
+let tls_verify_sig spki alg_oid alg_params msg sig_bytes =
+  let hash_of_code = function
+    | 0 -> sha256_digest
+    | 1 -> sha384_digest
+    | _ -> sha512_digest
+  in
+  let spki_alg =
+    match der_top spki 0x30 with
+    | Some outer -> (
+        match der_children outer with
+        | Some (alg :: bits :: _) -> (
+            match der_children alg with
+            | Some (oid :: params) ->
+                Some
+                  ( oid.de_content,
+                    (match params with p :: _ -> p.de_full | [] -> ""),
+                    if bits.de_tag = 0x03 && String.length bits.de_content > 0
+                    then
+                      String.sub bits.de_content 1
+                        (String.length bits.de_content - 1)
+                    else "" )
+            | _ -> None)
+        | _ -> None)
+    | None -> None
+  in
+  match spki_alg with
+  | None -> false
+  | Some (key_oid, key_params, key_bits) ->
+      if alg_oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b" then
+        tls_rsa_verify spki sig_bytes (sha256_digest msg) 0 false
+      else if alg_oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c" then
+        tls_rsa_verify spki sig_bytes (sha384_digest msg) 1 false
+      else if alg_oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d" then
+        tls_rsa_verify spki sig_bytes (sha512_digest msg) 2 false
+      else if alg_oid = oid_rsa_pss then begin
+        (* parse PSS params for hash alg; default sha1 unsupported *)
+        let code =
+          match der_top alg_params 0x30 with
+          | Some seq -> (
+              match der_children seq with
+              | Some fields ->
+                  let found = ref (-1) in
+                  List.iter
+                    (fun f ->
+                       if f.de_tag = 0xA0 then
+                         match der_children_of_content f.de_content with
+                         | Some [ halg ] -> (
+                             match der_children halg with
+                             | Some (oid :: _) ->
+                                 if oid.de_content
+                                    = "\x60\x86\x48\x01\x65\x03\x04\x02\x01"
+                                 then found := 0
+                                 else if oid.de_content
+                                         = "\x60\x86\x48\x01\x65\x03\x04\x02\x02"
+                                 then found := 1
+                                 else if oid.de_content
+                                         = "\x60\x86\x48\x01\x65\x03\x04\x02\x03"
+                                 then found := 2
+                             | _ -> ())
+                         | _ -> ())
+                    fields;
+                  !found
+              | None -> -1)
+          | None -> -1
+        in
+        if code < 0 then false
+        else
+          tls_rsa_verify spki sig_bytes ((hash_of_code code) msg) code true
+      end
+      else if alg_oid = "\x2a\x86\x48\xce\x3d\x04\x03\x02"
+              || alg_oid = "\x2a\x86\x48\xce\x3d\x04\x03\x03"
+      then begin
+        (* ecdsa-with-SHA256/384, P-256 key only *)
+        if key_oid <> oid_ec_public_key
+           || key_params <> "\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+           || String.length key_bits <> 65 || key_bits.[0] <> '\x04'
+        then false
+        else
+          match ecdsa_der_to_raw sig_bytes with
+          | None -> false
+          | Some raw ->
+              let digest =
+                if alg_oid = "\x2a\x86\x48\xce\x3d\x04\x03\x02" then
+                  sha256_digest msg
+                else String.sub (sha384_digest msg) 0 32
+              in
+              (match
+                 p256_ecdsa_verify (String.sub key_bits 1 64) digest raw
+               with
+               | Some ok -> ok
+               | None -> false)
+      end
+      else if alg_oid = oid_ed25519 then
+        if key_oid <> oid_ed25519 || String.length key_bits <> 32 then false
+        else
+          (match ed_verify key_bits msg sig_bytes with
+           | Some ok -> ok
+           | None -> false)
+      else false
+
+let tls_hostname_match pattern host =
+  let lower = String.lowercase_ascii in
+  let pattern = lower pattern and host = lower host in
+  if String.length pattern >= 2 && String.sub pattern 0 2 = "*." then begin
+    let suffix = String.sub pattern 1 (String.length pattern - 1) in
+    let hl = String.length host and sl = String.length suffix in
+    hl > sl
+    && String.sub host (hl - sl) sl = suffix
+    && not (String.contains (String.sub host 0 (hl - sl)) '.')
+  end else pattern = host
+
+let tls_cert_cn subject_full =
+  match der_top subject_full 0x30 with
+  | Some seq -> (
+      match der_children seq with
+      | Some rdns ->
+          let cn = ref None in
+          List.iter
+            (fun rdn ->
+               if rdn.de_tag = 0x31 then
+                 match der_children_of_content rdn.de_content with
+                 | Some atvs ->
+                     List.iter
+                       (fun atv ->
+                          match der_children atv with
+                          | Some [ oid; value ]
+                            when oid.de_content = oid_cn ->
+                              cn := Some value.de_content
+                          | _ -> ())
+                       atvs
+                 | None -> ())
+            rdns;
+          !cn
+      | None -> None)
+  | None -> None
+
+let tls_ip_bytes host =
+  match String.split_on_char '.' host with
+  | [ a; b; c; d ] -> (
+      let parse s =
+        if s = "" || String.length s > 3 then None
+        else
+          try
+            let v = int_of_string s in
+            if v >= 0 && v <= 255 then Some v else None
+          with _ -> None
+      in
+      match (parse a, parse b, parse c, parse d) with
+      | Some a, Some b, Some c, Some d ->
+          Some
+            (String.init 4 (fun i ->
+                 Char.chr [| a; b; c; d |].(i)))
+      | _ -> None)
+  | _ -> None
+
+(* chain verification: leaf first list; anchors trusted roots.
+   Returns true iff chain builds to an anchor (or self-signed leaf
+   when verify_ss), validity windows hold, hostname matches. *)
+let tls_verify_chain ~anchors ~verify_ss ~host certs =
+  let now = Int64.of_float (Unix.time ()) in
+  let valid c = c.tc_not_before <= now && now <= c.tc_not_after in
+  match certs with
+  | [] -> false
+  | leaf :: _ ->
+      if not (List.for_all valid certs) then false
+      else begin
+        let host_ok =
+          match tls_ip_bytes host with
+          | Some ip -> List.mem ip leaf.tc_san_ip
+          | None ->
+              if leaf.tc_san_dns <> [] then
+                List.exists (fun p -> tls_hostname_match p host)
+                  leaf.tc_san_dns
+              else
+                (match tls_cert_cn leaf.tc_subject with
+                 | Some cn -> tls_hostname_match cn host
+                 | None -> false)
+        in
+        if not host_ok then false
+        else begin
+          (* walk up: each cert signed by next; last signed by anchor
+             (or itself when verify_ss and self-signed) *)
+          let rec walk = function
+            | [ last ] ->
+                if verify_ss && last.tc_subject = last.tc_issuer then
+                  tls_verify_sig last.tc_spki last.tc_sig_alg
+                    last.tc_sig_params last.tc_tbs last.tc_sig
+                else
+                  List.exists
+                    (fun anchor ->
+                       anchor.tc_subject = last.tc_issuer
+                       && valid anchor
+                       && tls_verify_sig anchor.tc_spki last.tc_sig_alg
+                            last.tc_sig_params last.tc_tbs last.tc_sig)
+                    anchors
+            | cert :: (issuer :: _ as rest) ->
+                cert.tc_issuer = issuer.tc_subject
+                && tls_verify_sig issuer.tc_spki cert.tc_sig_alg
+                     cert.tc_sig_params cert.tc_tbs cert.tc_sig
+                && walk rest
+            | [] -> false
+          in
+          walk certs
+        end
+      end
+
+(* ---- record layer + handshake ---- *)
+
+type tls_conn = {
+  t_fd : Unix.file_descr;
+  mutable t_dead : bool;
+  mutable t_plain : string;
+  mutable t_seq_r : int64;
+  mutable t_seq_w : int64;
+  t_key_r : string;
+  t_iv_r : string;
+  t_key_w : string;
+  t_iv_w : string;
+}
+
+let tls_conns : (int, tls_conn) Hashtbl.t = Hashtbl.create 8
+let tls_global_ca_files : string list ref = ref []
+
+let tls_write_all fd s =
+  let len = String.length s in
+  let rec go off =
+    if off < len then begin
+      let n =
+        try Unix.write_substring fd s off (len - off)
+        with Unix.Unix_error _ -> tls_fail (-5)
+      in
+      if n <= 0 then tls_fail (-5);
+      go (off + n)
+    end
+  in
+  go 0
+
+let tls_read_exact fd n =
+  let buf = Bytes.make n '\000' in
+  let rec go off =
+    if off < n then begin
+      let r =
+        try Unix.read fd buf off (n - off)
+        with Unix.Unix_error _ -> tls_fail (-5)
+      in
+      if r <= 0 then tls_fail (-5);
+      go (off + r)
+    end
+  in
+  go 0;
+  Bytes.to_string buf
+
+let tls_read_record fd =
+  let hdr = tls_read_exact fd 5 in
+  let len =
+    (Char.code hdr.[3] lsl 8) lor Char.code hdr.[4]
+  in
+  if len > 18432 then tls_fail (-5);
+  let payload = tls_read_exact fd len in
+  (Char.code hdr.[0], hdr, payload)
+
+let tls_nonce iv seq =
+  let b = Bytes.of_string iv in
+  for i = 0 to 7 do
+    let byte =
+      Int64.to_int
+        (Int64.logand (Int64.shift_right_logical seq (8 * (7 - i))) 0xffL)
+    in
+    Bytes.set b (4 + i)
+      (Char.chr (Char.code (Bytes.get b (4 + i)) lxor byte))
+  done;
+  Bytes.to_string b
+
+let tls_decrypt_record key iv seq hdr payload =
+  let plen = String.length payload in
+  if plen < 17 then tls_fail (-5);
+  let ct = String.sub payload 0 (plen - 16) in
+  let tag = String.sub payload (plen - 16) 16 in
+  let pt, want_tag =
+    aes_gcm_crypt key (tls_nonce iv seq) hdr ct false
+  in
+  if want_tag <> tag then tls_fail (-5);
+  (* strip zero padding, last nonzero byte is inner content type *)
+  let i = ref (String.length pt - 1) in
+  while !i >= 0 && pt.[!i] = '\000' do
+    decr i
+  done;
+  if !i < 0 then tls_fail (-5);
+  (Char.code pt.[!i], String.sub pt 0 !i)
+
+let tls_encrypt_record key iv seq content_type plaintext =
+  let inner = plaintext ^ String.make 1 (Char.chr content_type) in
+  let total = String.length inner + 16 in
+  let hdr =
+    "\x17\x03\x03"
+    ^ String.make 1 (Char.chr (total lsr 8))
+    ^ String.make 1 (Char.chr (total land 0xff))
+  in
+  let ct, tag = aes_gcm_crypt key (tls_nonce iv seq) hdr inner true in
+  hdr ^ ct ^ tag
+
+type tls_client_cfg = {
+  tcc_server_name : string;
+  tcc_anchors : tls_cert list;
+  tcc_insecure : bool;
+  tcc_verify_ss : bool;
+}
+
+let tls13_handshake fd cfg =
+  let server_name = cfg.tcc_server_name in
+  let priv = Bytes.to_string (rsa_random_bytes 32) in
+  let pub = x25519 priv ("\x09" ^ String.make 31 '\000') in
+  let random = Bytes.to_string (rsa_random_bytes 32) in
+  let session_id = Bytes.to_string (rsa_random_bytes 32) in
+  let u16 v =
+    String.make 1 (Char.chr (v lsr 8))
+    ^ String.make 1 (Char.chr (v land 0xff))
+  in
+  let ext typ data = u16 typ ^ u16 (String.length data) ^ data in
+  let sni_ext =
+    if server_name = "" || tls_ip_bytes server_name <> None then ""
+    else begin
+      let entry = "\x00" ^ u16 (String.length server_name) ^ server_name in
+      ext 0 (u16 (String.length entry) ^ entry)
+    end
+  in
+  let extensions =
+    sni_ext
+    ^ ext 43 "\x02\x03\x04" (* supported_versions: TLS 1.3 *)
+    ^ ext 10 "\x00\x02\x00\x1d" (* supported_groups: x25519 *)
+    ^ ext 13
+        ("\x00\x0a" ^ u16 0x0403 ^ u16 0x0804 ^ u16 0x0401 ^ u16 0x0807
+         ^ u16 0x0808)
+      (* sigalgs: ecdsa_p256_sha256, rsa_pss_sha256, rsa_pkcs1_sha256,
+         ed25519, rsa_pss_sha384 *)
+    ^ ext 51
+        (u16 (4 + 32) ^ u16 0x001d ^ u16 32 ^ pub)
+      (* key_share x25519 *)
+    ^ ext 45 "\x01\x01" (* psk_key_exchange_modes: psk_dhe_ke *)
+  in
+  let hello_body =
+    "\x03\x03" ^ random
+    ^ String.make 1 (Char.chr (String.length session_id))
+    ^ session_id
+    ^ u16 4 ^ u16 0x1301 ^ u16 0x1302
+    ^ "\x01\x00"
+    ^ u16 (String.length extensions)
+    ^ extensions
+  in
+  let hello =
+    "\x01"
+    ^ String.make 1 (Char.chr (String.length hello_body lsr 16))
+    ^ u16 (String.length hello_body)
+    ^ hello_body
+  in
+  tls_write_all fd
+    ("\x16\x03\x01" ^ u16 (String.length hello) ^ hello);
+  (* read ServerHello (skip CCS / alerts) *)
+  let rec read_hello () =
+    let typ, _hdr, payload = tls_read_record fd in
+    if typ = 20 then read_hello ()
+    else if typ = 21 then tls_fail (-5)
+    else if typ <> 22 then tls_fail (-5)
+    else payload
+  in
+  let sh = read_hello () in
+  if String.length sh < 4 || sh.[0] <> '\x02' then tls_fail (-5);
+  let sh_len =
+    (Char.code sh.[1] lsl 16) lor (Char.code sh.[2] lsl 8)
+    lor Char.code sh.[3]
+  in
+  if String.length sh < 4 + sh_len then tls_fail (-5);
+  let sh_body = String.sub sh 4 sh_len in
+  (* HRR random check *)
+  let hrr_random =
+    "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91"
+    ^ "\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
+  in
+  if String.length sh_body < 38 then tls_fail (-5);
+  if String.sub sh_body 2 32 = hrr_random then tls_fail (-1);
+  let pos = ref 34 in
+  let sid_len = Char.code sh_body.[!pos] in
+  pos := !pos + 1 + sid_len;
+  if !pos + 3 > String.length sh_body then tls_fail (-5);
+  let suite =
+    (Char.code sh_body.[!pos] lsl 8) lor Char.code sh_body.[!pos + 1]
+  in
+  pos := !pos + 3;
+  (* compression byte skipped *)
+  let hash, hlen, key_len, block =
+    if suite = 0x1301 then (sha256_digest, 32, 16, 64)
+    else if suite = 0x1302 then (sha384_digest, 48, 32, 128)
+    else tls_fail (-1)
+  in
+  if !pos + 2 > String.length sh_body then tls_fail (-5);
+  let ext_len =
+    (Char.code sh_body.[!pos] lsl 8) lor Char.code sh_body.[!pos + 1]
+  in
+  pos := !pos + 2;
+  let ext_end = min (String.length sh_body) (!pos + ext_len) in
+  let server_pub = ref None in
+  let saw_version = ref false in
+  while !pos + 4 <= ext_end do
+    let typ =
+      (Char.code sh_body.[!pos] lsl 8) lor Char.code sh_body.[!pos + 1]
+    in
+    let len =
+      (Char.code sh_body.[!pos + 2] lsl 8)
+      lor Char.code sh_body.[!pos + 3]
+    in
+    if !pos + 4 + len > ext_end then tls_fail (-5);
+    let data = String.sub sh_body (!pos + 4) len in
+    if typ = 43 then begin
+      if len = 2 && data = "\x03\x04" then saw_version := true
+    end else if typ = 51 then begin
+      if len = 36
+         && (Char.code data.[0] lsl 8 lor Char.code data.[1]) = 0x001d
+      then server_pub := Some (String.sub data 4 32)
+    end;
+    pos := !pos + 4 + len
+  done;
+  if not !saw_version then tls_fail (-1);
+  let server_pub =
+    match !server_pub with Some p -> p | None -> tls_fail (-5)
+  in
+  let shared = x25519 priv server_pub in
+  if shared = String.make 32 '\000' then tls_fail (-5);
+  let transcript = ref [ sh; hello ] in
+  let th () = hash (String.concat "" (List.rev !transcript)) in
+  let early_secret =
+    tls_hkdf_extract hash block hlen "" (String.make hlen '\000')
+  in
+  let derived =
+    tls_expand_label2 hash block early_secret "derived" (hash "") hlen
+  in
+  let handshake_secret = tls_hkdf_extract hash block hlen derived shared in
+  let c_hs_secret =
+    tls_expand_label2 hash block handshake_secret "c hs traffic" (th ()) hlen
+  in
+  let s_hs_secret =
+    tls_expand_label2 hash block handshake_secret "s hs traffic" (th ()) hlen
+  in
+  let key_of secret =
+    tls_expand_label2 hash block secret "key" "" key_len
+  in
+  let iv_of secret = tls_expand_label2 hash block secret "iv" "" 12 in
+  let hs_key_r = key_of s_hs_secret and hs_iv_r = iv_of s_hs_secret in
+  let hs_key_w = key_of c_hs_secret and hs_iv_w = iv_of c_hs_secret in
+  (* read encrypted handshake flight *)
+  let seq_r = ref 0L in
+  let flight = Buffer.create 4096 in
+  let certs = ref [] in
+  let cert_verify = ref None in
+  let server_finished = ref None in
+  let th_before_cert_verify = ref "" in
+  let process_handshake_messages () =
+    let data = Buffer.contents flight in
+    let p = ref 0 in
+    let done_ = ref false in
+    while not !done_ && !p + 4 <= String.length data do
+      let typ = Char.code data.[!p] in
+      let len =
+        (Char.code data.[!p + 1] lsl 16)
+        lor (Char.code data.[!p + 2] lsl 8)
+        lor Char.code data.[!p + 3]
+      in
+      if !p + 4 + len > String.length data then done_ := true
+      else begin
+        let msg = String.sub data !p (4 + len) in
+        let body = String.sub data (!p + 4) len in
+        if typ = 11 then begin
+          (* Certificate: ctx(1) + list(3) + entries *)
+          if len < 4 then tls_fail (-5);
+          let ctx_len = Char.code body.[0] in
+          let q = ref (1 + ctx_len + 3) in
+          let parsed = ref [] in
+          while !q + 3 <= len do
+            let clen =
+              (Char.code body.[!q] lsl 16)
+              lor (Char.code body.[!q + 1] lsl 8)
+              lor Char.code body.[!q + 2]
+            in
+            if !q + 3 + clen + 2 > len then tls_fail (-5);
+            let der = String.sub body (!q + 3) clen in
+            (match tls_parse_cert der with
+             | Some c -> parsed := c :: !parsed
+             | None -> tls_fail (-100));
+            let ext_len =
+              (Char.code body.[!q + 3 + clen] lsl 8)
+              lor Char.code body.[!q + 3 + clen + 1]
+            in
+            q := !q + 3 + clen + 2 + ext_len
+          done;
+          certs := List.rev !parsed
+        end else if typ = 15 then begin
+          th_before_cert_verify := th ();
+          if len < 4 then tls_fail (-5);
+          let alg =
+            (Char.code body.[0] lsl 8) lor Char.code body.[1]
+          in
+          let slen =
+            (Char.code body.[2] lsl 8) lor Char.code body.[3]
+          in
+          if 4 + slen > len then tls_fail (-5);
+          cert_verify := Some (alg, String.sub body 4 slen)
+        end else if typ = 20 then
+          server_finished := Some body;
+        transcript := msg :: !transcript;
+        p := !p + 4 + len
+      end
+    done;
+    (* keep unprocessed tail *)
+    let rest =
+      String.sub data !p (String.length data - !p)
+    in
+    Buffer.clear flight;
+    Buffer.add_string flight rest
+  in
+  let rec read_flight () =
+    if !server_finished <> None then ()
+    else begin
+      let typ, hdr, payload = tls_read_record fd in
+      if typ = 20 then read_flight ()
+      else if typ = 21 then tls_fail (-5)
+      else if typ <> 23 then tls_fail (-5)
+      else begin
+        let inner_type, plain =
+          tls_decrypt_record hs_key_r hs_iv_r !seq_r hdr payload
+        in
+        seq_r := Int64.add !seq_r 1L;
+        if inner_type = 21 then tls_fail (-5)
+        else if inner_type = 22 then begin
+          Buffer.add_string flight plain;
+          process_handshake_messages ();
+          read_flight ()
+        end else read_flight ()
+      end
+    end
+  in
+  read_flight ();
+  (* verify certificate chain + CertificateVerify + Finished *)
+  if not cfg.tcc_insecure then begin
+    if !certs = [] then tls_fail (-100);
+    if
+      not
+        (tls_verify_chain ~anchors:cfg.tcc_anchors
+           ~verify_ss:cfg.tcc_verify_ss ~host:server_name !certs)
+    then tls_fail (-100);
+    (match (!cert_verify, !certs) with
+     | Some (alg, sig_bytes), leaf :: _ ->
+         let content =
+           String.make 64 ' '
+           ^ "TLS 1.3, server CertificateVerify"
+           ^ "\x00" ^ !th_before_cert_verify
+         in
+         let ok =
+           if alg = 0x0403 then
+             tls_verify_sig leaf.tc_spki
+               "\x2a\x86\x48\xce\x3d\x04\x03\x02" "" content sig_bytes
+           else if alg = 0x0804 then
+             tls_rsa_verify leaf.tc_spki sig_bytes
+               (sha256_digest content) 0 true
+           else if alg = 0x0805 then
+             tls_rsa_verify leaf.tc_spki sig_bytes
+               (sha384_digest content) 1 true
+           else if alg = 0x0806 then
+             tls_rsa_verify leaf.tc_spki sig_bytes
+               (sha512_digest content) 2 true
+           else if alg = 0x0807 then
+             tls_verify_sig leaf.tc_spki oid_ed25519 "" content sig_bytes
+           else if alg = 0x0401 then
+             tls_rsa_verify leaf.tc_spki sig_bytes
+               (sha256_digest content) 0 false
+           else false
+         in
+         if not ok then tls_fail (-100)
+     | _ -> tls_fail (-100))
+  end;
+  (* server Finished verify: transcript currently includes Finished;
+     recompute hash without it *)
+  let finished_body =
+    match !server_finished with Some b -> b | None -> tls_fail (-5)
+  in
+  let transcript_no_finished =
+    match !transcript with _ :: rest -> rest | [] -> []
+  in
+  let th_no_fin =
+    hash (String.concat "" (List.rev transcript_no_finished))
+  in
+  let finished_key =
+    tls_expand_label2 hash block s_hs_secret "finished" "" hlen
+  in
+  let expected_finished = tls_hmac hash block finished_key th_no_fin in
+  if finished_body <> expected_finished then tls_fail (-5);
+  (* application traffic secrets *)
+  let derived2 =
+    tls_expand_label2 hash block handshake_secret "derived" (hash "") hlen
+  in
+  let master_secret =
+    tls_hkdf_extract hash block hlen derived2 (String.make hlen '\000')
+  in
+  let th_full = th () in
+  let c_ap_secret =
+    tls_expand_label2 hash block master_secret "c ap traffic" th_full hlen
+  in
+  let s_ap_secret =
+    tls_expand_label2 hash block master_secret "s ap traffic" th_full hlen
+  in
+  (* send client Finished under handshake write keys *)
+  let c_finished_key =
+    tls_expand_label2 hash block c_hs_secret "finished" "" hlen
+  in
+  let c_verify_data = tls_hmac hash block c_finished_key th_full in
+  let c_finished_msg =
+    "\x14"
+    ^ String.make 1 (Char.chr (String.length c_verify_data lsr 16))
+    ^ u16 (String.length c_verify_data)
+    ^ c_verify_data
+  in
+  tls_write_all fd
+    (tls_encrypt_record hs_key_w hs_iv_w 0L 22 c_finished_msg);
+  { t_fd = fd;
+    t_dead = false;
+    t_plain = "";
+    t_seq_r = 0L;
+    t_seq_w = 0L;
+    t_key_r = key_of s_ap_secret;
+    t_iv_r = iv_of s_ap_secret;
+    t_key_w = key_of c_ap_secret;
+    t_iv_w = iv_of c_ap_secret }
+
+let tls_conn_read conn cap =
+  if conn.t_plain <> "" then begin
+    let n = min cap (String.length conn.t_plain) in
+    let out = String.sub conn.t_plain 0 n in
+    conn.t_plain <-
+      String.sub conn.t_plain n (String.length conn.t_plain - n);
+    out
+  end else begin
+    let rec go () =
+      let typ, hdr, payload = tls_read_record conn.t_fd in
+      if typ = 20 then go ()
+      else if typ <> 23 then tls_fail (-5)
+      else begin
+        let inner_type, plain =
+          tls_decrypt_record conn.t_key_r conn.t_iv_r conn.t_seq_r hdr
+            payload
+        in
+        conn.t_seq_r <- Int64.add conn.t_seq_r 1L;
+        if inner_type = 23 then begin
+          if String.length plain <= cap then plain
+          else begin
+            conn.t_plain <-
+              String.sub plain cap (String.length plain - cap);
+            String.sub plain 0 cap
+          end
+        end else if inner_type = 21 then begin
+          conn.t_dead <- true;
+          ""
+        end else go ()
+        (* handshake inner type: session tickets etc, ignore *)
+      end
+    in
+    go ()
+  end
+
+let tls_conn_write conn data =
+  let rec go off =
+    if off < String.length data then begin
+      let chunk = min 16384 (String.length data - off) in
+      tls_write_all conn.t_fd
+        (tls_encrypt_record conn.t_key_w conn.t_iv_w conn.t_seq_w 23
+           (String.sub data off chunk));
+      conn.t_seq_w <- Int64.add conn.t_seq_w 1L;
+      go (off + chunk)
+    end
+  in
+  go 0;
+  String.length data
+
+
+let tls_read_file path =
+  try
+    let ic = open_in_bin path in
+    let len = in_channel_length ic in
+    let data = really_input_string ic len in
+    close_in ic;
+    Some data
+  with _ -> None
+
+(* build effective client cfg from optional config object *)
+let tls_effective_cfg host (cfg : tls_cfg option) : tls_client_cfg =
+  let server_name, ca_files, ca_pem, insecure, verify_ss =
+    match cfg with
+    | None -> (host, [], [], false, false)
+    | Some c ->
+        ( (match c.tc_server_name with Some n -> n | None -> host),
+          c.tc_ca_files, c.tc_ca_pem, c.tc_insecure, c.tc_verify_ss )
+  in
+  if verify_ss && (insecure || ca_files <> [] || ca_pem <> []) then
+    tls_fail (-22);
+  let anchors_of_pem pem =
+    List.filter_map tls_parse_cert (tls_pem_certs pem)
+  in
+  let file_anchors path =
+    match tls_read_file path with
+    | None -> tls_fail (-5)
+    | Some pem -> anchors_of_pem pem
+  in
+  let anchors =
+    if insecure || verify_ss then []
+    else
+      tls_load_system_anchors ()
+      @ List.concat_map file_anchors !tls_global_ca_files
+      @ List.concat_map file_anchors ca_files
+      @ List.concat_map anchors_of_pem ca_pem
+  in
+  { tcc_server_name = server_name;
+    tcc_anchors = anchors;
+    tcc_insecure = insecure;
+    tcc_verify_ss = verify_ss }
+
+let tls_dial host port =
+  let addr =
+    try
+      let entry = Unix.gethostbyname host in
+      if Array.length entry.Unix.h_addr_list = 0 then tls_fail (-5);
+      entry.Unix.h_addr_list.(0)
+    with Tls_fail _ as e -> raise e | _ -> tls_fail (-5)
+  in
+  let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  (try
+     Unix.setsockopt_float fd Unix.SO_RCVTIMEO 15.0;
+     Unix.setsockopt_float fd Unix.SO_SNDTIMEO 15.0;
+     Unix.connect fd (Unix.ADDR_INET (addr, port))
+   with
+   | Tls_fail _ as e ->
+       (try Unix.close fd with _ -> ());
+       raise e
+   | _ ->
+       (try Unix.close fd with _ -> ());
+       tls_fail (-5));
+  fd
+
 let fs_get_file it h =
   Hashtbl.find_opt it.fs_files (Int64.to_int h)
 
@@ -12464,15 +13656,74 @@ and call_builtin it name args =
         mem_store it (need 2) U32 (VInt 0L);
         VInt (-22L)
       end
-  (* tls client/server/shaped probe surface: same no-stack semantics *)
+  (* tls client: real TLS 1.3 (x25519 + AES-GCM, chain verification) *)
   | "sa_std_tls_client_connect" | "sa_std_tls_client_connect_config" |
-    "sa_std_tls_client_start_tls" | "sa_std_tls_server_ctx_create" |
+    "sa_std_tls_client_start_tls" ->
+      let out_idx =
+        match name with "sa_std_tls_client_connect" -> 3 | _ -> 4
+      in
+      if to_int64 (need out_idx) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need out_idx) U64 (VInt 0L);
+        (try
+           let host_idx =
+             match name with "sa_std_tls_client_start_tls" -> 1 | _ -> 0
+           in
+           let host_len =
+             Int64.to_int (to_int64 (need (host_idx + 1)))
+           in
+           if host_len <= 0 || to_int64 (need host_idx) = 0L then
+             VInt (-22L)
+           else begin
+             let host = bytes_of_ptr it (need host_idx) host_len in
+             let config_h =
+               match name with
+               | "sa_std_tls_client_connect" -> 0
+               | _ -> Int64.to_int (to_int64 (need 3))
+             in
+             let cfg_opt =
+               if config_h = 0 then None
+               else
+                 match Hashtbl.find_opt it.tls_cfgs config_h with
+                 | Some c -> Some c
+                 | None -> tls_fail (-22)
+             in
+             let cfg = tls_effective_cfg host cfg_opt in
+             let fd =
+               match name with
+               | "sa_std_tls_client_start_tls" ->
+                   let raw = Int64.to_int (to_int64 (need 0)) in
+                   if raw < 0 then tls_fail (-22);
+                   let fd : Unix.file_descr = Obj.magic raw in
+                   (try
+                      Unix.setsockopt_float fd Unix.SO_RCVTIMEO 15.0;
+                      Unix.setsockopt_float fd Unix.SO_SNDTIMEO 15.0
+                    with _ -> tls_fail (-22));
+                   fd
+               | _ ->
+                   let port = Int64.to_int (to_int64 (need 2)) in
+                   if port <= 0 || port > 65535 then tls_fail (-22);
+                   tls_dial host port
+             in
+             (try
+                let conn = tls13_handshake fd cfg in
+                let h = !(it.fs_next) in
+                incr it.fs_next;
+                Hashtbl.replace tls_conns h conn;
+                mem_store it (need out_idx) U64 (VInt (Int64.of_int h));
+                VInt 0L
+              with e ->
+                (try Unix.close fd with _ -> ());
+                raise e)
+           end
+         with
+         | Tls_fail code -> VInt (Int64.of_int code)
+         | _ -> VInt (-5L))
+      end
+  | "sa_std_tls_server_ctx_create" |
     "sa_std_tls_server_ctx_create_memory" | "sa_std_tls_shaped_start_tls" ->
       let out_idx =
-        match name with
-        | "sa_std_tls_client_connect" -> 3
-        | "sa_std_tls_shaped_start_tls" -> 5
-        | _ -> 4
+        match name with "sa_std_tls_shaped_start_tls" -> 5 | _ -> 4
       in
       if to_int64 (need out_idx) = 0L then VInt (-22L)
       else begin
@@ -12485,8 +13736,50 @@ and call_builtin it name args =
         mem_store it (need 2) U64 (VInt 0L);
         if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
       end
-  | "sa_std_tls_client_read" | "sa_std_tls_client_write" |
-    "sa_std_tls_server_read" | "sa_std_tls_server_write" |
+  | "sa_std_tls_client_read" | "sa_std_tls_client_write" ->
+      if to_int64 (need 3) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        (match Hashtbl.find_opt tls_conns h with
+         | None -> VInt (-22L)
+         | Some conn ->
+             if to_int64 (need 1) = 0L then VInt (-22L)
+             else if conn.t_dead then VInt 0L
+             else
+               (try
+                  if name = "sa_std_tls_client_read" then begin
+                    let cap = Int64.to_int (to_int64 (need 2)) in
+                    if cap < 0 then VInt (-22L)
+                    else if cap = 0 then VInt 0L
+                    else begin
+                      let data = tls_conn_read conn cap in
+                      write_bytes it (need 1) data;
+                      mem_store it (need 3) U64
+                        (VInt (Int64.of_int (String.length data)));
+                      VInt 0L
+                    end
+                  end else begin
+                    let len = Int64.to_int (to_int64 (need 2)) in
+                    if len < 0 then VInt (-22L)
+                    else begin
+                      let data =
+                        if len = 0 then "" else bytes_of_ptr it (need 1) len
+                      in
+                      let n = tls_conn_write conn data in
+                      mem_store it (need 3) U64 (VInt (Int64.of_int n));
+                      VInt 0L
+                    end
+                  end
+                with
+                | Tls_fail code ->
+                    conn.t_dead <- true;
+                    VInt (Int64.of_int code)
+                | _ ->
+                    conn.t_dead <- true;
+                    VInt (-5L)))
+      end
+  | "sa_std_tls_server_read" | "sa_std_tls_server_write" |
     "sa_std_tls_shaped_read" | "sa_std_tls_shaped_write" ->
       if to_int64 (need 3) = 0L then VInt (-22L)
       else begin
@@ -12494,12 +13787,42 @@ and call_builtin it name args =
         if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt (-22L)
         else VInt (-1L)
       end
-  | "sa_std_tls_client_close" | "sa_std_tls_server_close" |
+  | "sa_std_tls_client_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 0L
+      else
+        (match Hashtbl.find_opt tls_conns h with
+         | None -> VInt (-22L)
+         | Some conn ->
+             Hashtbl.remove tls_conns h;
+             (try
+                if not conn.t_dead then
+                  tls_write_all conn.t_fd
+                    (tls_encrypt_record conn.t_key_w conn.t_iv_w
+                       conn.t_seq_w 21 "\x01\x00")
+              with _ -> ());
+             (try Unix.close conn.t_fd with _ -> ());
+             VInt 0L)
+  | "sa_std_tls_server_close" |
     "sa_std_tls_shaped_close" | "sa_std_tls_server_ctx_free" ->
       if to_int64 (need 0) = 0L then VInt 0L else VInt (-1L)
   | "sa_std_tls_client_add_ca_file" ->
-      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt (-22L)
-      else VInt (-1L)
+      let len = Int64.to_int (to_int64 (need 1)) in
+      if to_int64 (need 0) = 0L || len <= 0 then VInt (-22L)
+      else
+        (try
+           let path = bytes_of_ptr it (need 0) len in
+           if path = "" || path.[0] <> '/' then VInt (-22L)
+           else
+             match tls_read_file path with
+             | None -> VInt (-5L)
+             | Some pem ->
+                 if tls_pem_certs pem = [] then VInt (-5L)
+                 else begin
+                   tls_global_ca_files := !tls_global_ca_files @ [ path ];
+                   VInt 0L
+                 end
+         with _ -> VInt (-22L))
   | "sa_std_tls_server_ctx_set_alpn" |
     "sa_std_tls_server_ctx_require_client_cert" ->
       if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
@@ -12557,7 +13880,7 @@ and call_builtin it name args =
                "{\"module\":\"dtls\",\"backend\":\"openssl\",\"supported\":false,\"protocolMachine\":true}")
           | "sa_std_tls_client_status_json" ->
               ("tls_client",
-               "{\"module\":\"tls_client\",\"backend\":\"openssl\",\"supported\":false,\"protocolMachine\":true}")
+               "{\"module\":\"tls_client\",\"backend\":\"std.crypto.tls\",\"supported\":true,\"protocolMachine\":true}")
           | "sa_std_tls_server_status_json" ->
               ("tls_server",
                "{\"module\":\"tls_server\",\"backend\":\"openssl\",\"supported\":false,\"protocolMachine\":true}")
@@ -28374,7 +29697,7 @@ and call_builtin it name args =
   | "sa_std_tls_client_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
-        mem_store it (need 0) U32 (VInt 0L);
+        mem_store it (need 0) U32 (VInt 1L);
         VInt 0L
       end
   | "sa_std_tls_client_peer_cert_json" ->
