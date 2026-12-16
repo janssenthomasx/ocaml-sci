@@ -7747,6 +7747,145 @@ let base64_encode s =
   done;
   Buffer.contents buf
 
+
+let ws_connect_handle it url headers unix_path =
+  let scheme_end = find_sub url "://" 0 in
+  if scheme_end < 0 then None
+  else begin
+    let scheme = String.sub url 0 scheme_end in
+    if scheme <> "ws" && scheme <> "http" then None
+    else begin
+      let rest_start = scheme_end + 3 in
+      let rest =
+        String.sub url rest_start (String.length url - rest_start)
+      in
+      let slash =
+        match String.index_opt rest '/' with
+        | Some i -> i
+        | None -> String.length rest
+      in
+      let authority = String.sub rest 0 slash in
+      let path =
+        if slash < String.length rest then
+          String.sub rest slash (String.length rest - slash)
+        else "/"
+      in
+      let host, port =
+        match String.index_opt authority ':' with
+        | Some ci ->
+            ( String.sub authority 0 ci,
+              try
+                int_of_string
+                  (String.sub authority (ci + 1)
+                     (String.length authority - ci - 1))
+              with _ -> 80 )
+        | None -> (authority, 80)
+      in
+      if host = "" then None
+      else
+        try
+          let fd =
+            match unix_path with
+            | Some socket_path ->
+                let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+                (try Unix.connect fd (Unix.ADDR_UNIX socket_path)
+                 with e -> Unix.close fd; raise e);
+                fd
+            | None ->
+                let addr =
+                  try Unix.inet_addr_of_string host
+                  with _ ->
+                    (Unix.gethostbyname host).Unix.h_addr_list.(0)
+                in
+                let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+                (try Unix.connect fd (Unix.ADDR_INET (addr, port))
+                 with e -> Unix.close fd; raise e);
+                fd
+          in
+          (try
+             let key =
+               base64_encode
+                 (String.init 16 (fun _ -> Char.chr (Random.int 256)))
+             in
+             let host_hdr =
+               if port = 80 then host
+               else Printf.sprintf "%s:%d" host port
+             in
+             let extra =
+               String.concat ""
+                 (List.map (fun (k, v) -> k ^ ": " ^ v ^ "\r\n") headers)
+             in
+             let req =
+               Printf.sprintf
+                 "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: %s\r\n%s\r\n"
+                 path host_hdr key extra
+             in
+             http_send_all fd req;
+             let acc = ref "" in
+             let head_end = ref (-1) in
+             while !head_end < 0 do
+               let chunk = http_recv_chunk fd in
+               if chunk = "" then raise End_of_file;
+               acc := !acc ^ chunk;
+               if String.length !acc > 65536 then raise End_of_file;
+               head_end := find_sub !acc "\r\n\r\n" 0
+             done;
+             let head = String.sub !acc 0 !head_end in
+             let leftover =
+               String.sub !acc (!head_end + 4)
+                 (String.length !acc - !head_end - 4)
+             in
+             let lines = String.split_on_char '\n' head in
+             let status_line =
+               match lines with [] -> "" | h :: _ -> h
+             in
+             let code =
+               match String.split_on_char ' ' status_line with
+               | _ :: c :: _ -> (try int_of_string c with _ -> 0)
+               | _ -> 0
+             in
+             let hdrs = http_header_list head in
+             let expected =
+               base64_encode
+                 (sha1_digest
+                    (key ^ "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+             in
+             let upgrade_ok =
+               match http_lookup_header hdrs "upgrade" with
+               | Some v ->
+                   String.lowercase_ascii (trim_ws_t v) = "websocket"
+               | None -> false
+             in
+             let connection_ok =
+               match http_lookup_header hdrs "connection" with
+               | Some v ->
+                   find_sub (String.lowercase_ascii v) "upgrade" 0 >= 0
+               | None -> false
+             in
+             let accept_ok =
+               match http_lookup_header hdrs "sec-websocket-accept" with
+               | Some v -> trim_ws_t v = expected
+               | None -> false
+             in
+             if code <> 101 || not upgrade_ok || not connection_ok
+                || not accept_ok
+             then begin
+               Unix.close fd;
+               None
+             end
+             else begin
+               let h = !(it.next_handle) in
+               incr it.next_handle;
+               Hashtbl.replace it.http_ws h (fd, ref leftover);
+               Some h
+             end
+           with e ->
+             (try Unix.close fd with _ -> ());
+             raise e)
+        with _ -> None
+    end
+  end
+
 let base64_decode_exn s =
   let val_of c =
     match c with
@@ -20934,6 +21073,67 @@ and call_builtin it name args =
                   (try Unix.close fd with _ -> ());
                   raise e)
              with _ -> VInt 6L)
+      end
+  | "sa_http_client_websocket_connect_unix_v2" ->
+      if to_int64 (need 6) = 0L then VInt 5L
+      else begin
+        mem_store it (need 6) U64 (VInt 0L);
+        let client = Int64.to_int (to_int64 (need 0)) in
+        let path_len = Int64.to_int (to_int64 (need 2)) in
+        let url_len = Int64.to_int (to_int64 (need 4)) in
+        if
+          (not (Hashtbl.mem it.http_clients client))
+          || to_int64 (need 1) = 0L || path_len <= 0
+          || to_int64 (need 3) = 0L || url_len <= 0
+        then VInt 5L
+        else begin
+          let socket_path = bytes_of_ptr it (need 1) path_len in
+          let url = bytes_of_ptr it (need 3) url_len in
+          match ws_connect_handle it url [] (Some socket_path) with
+          | Some h ->
+              mem_store it (need 6) U64 (VInt (Int64.of_int h));
+              VInt 0L
+          | None -> VInt 6L
+        end
+      end
+  | "sa_http_client_req_websocket_connect_v2" ->
+      if to_int64 (need 2) = 0L then VInt 5L
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.http_reqs h with
+        | None -> VInt 5L
+        | Some req ->
+            (match
+               ws_connect_handle it req.hr_url
+                 (List.rev !(req.hr_headers)) None
+             with
+             | Some wh ->
+                 mem_store it (need 2) U64 (VInt (Int64.of_int wh));
+                 VInt 0L
+             | None -> VInt 6L)
+      end
+  | "sa_http_client_req_websocket_connect_unix_v2" ->
+      if to_int64 (need 4) = 0L then VInt 5L
+      else begin
+        mem_store it (need 4) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        let path_len = Int64.to_int (to_int64 (need 2)) in
+        match Hashtbl.find_opt it.http_reqs h with
+        | None -> VInt 5L
+        | Some req ->
+            if to_int64 (need 1) = 0L || path_len <= 0 then VInt 5L
+            else begin
+              let socket_path = bytes_of_ptr it (need 1) path_len in
+              match
+                ws_connect_handle it req.hr_url
+                  (List.rev !(req.hr_headers)) (Some socket_path)
+              with
+              | Some wh ->
+                  mem_store it (need 4) U64 (VInt (Int64.of_int wh));
+                  VInt 0L
+              | None -> VInt 6L
+            end
       end
   | "sa_http_websocket_read_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
