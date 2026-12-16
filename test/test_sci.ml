@@ -867,6 +867,134 @@ let test_asm_e2e () =
              return 1\n\
          ",
          0, "{\"name\":\"bear\\n\",\"n\":43,\"f\":1.5,\"ok\":true,\"arr\":[1,\"x\",null,9],\"obj\":{\"a\":-7}}");
+        ("numglob",
+         prelude ^
+         "@extern sa_num_add_checked(a: i64, b: i64) -> i64\n\
+         @extern sa_num_sub_checked(a: i64, b: i64) -> i64\n\
+         @extern sa_num_mul_checked(a: i64, b: i64) -> i64\n\
+         @extern sa_global_u64_set(&name: ptr, name_len: u64, value: u64) -> i32\n\
+         @extern sa_global_u64_get(&name: ptr, name_len: u64, &out: ptr) -> i32\n\
+         @extern sa_global_u64_set_once(&name: ptr, name_len: u64, value: u64, &out_already: ptr) -> i32\n\
+         @extern sa_global_bytes_set(&name: ptr, name_len: u64, &value: ptr, value_len: u64) -> i32\n\
+         @extern sa_global_bytes_get(&name: ptr, name_len: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32\n\
+         @const K1 = utf8:\"bear_k1\"\n\
+         @const K2 = utf8:\"bear_k2\"\n\
+         @const KB = utf8:\"bear_greet\"\n\
+         @const VAL = utf8:\"hello\"\n\
+         @const MISS = utf8:\"bear_missing\"\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             v = call @sa_num_add_checked(40, 2)\n\
+             c = call @chk(v, 42)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             v = call @sa_num_sub_checked(50, 8)\n\
+             c = call @chk(v, 42)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             v = call @sa_num_mul_checked(-6, -7)\n\
+             c = call @chk(v, 42)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             slot = alloc 8\n\
+             st = call @sa_global_u64_set(&K1, 7, 41)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_global_u64_set_once(&K1, 7, 99, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 1)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_global_u64_get(&K1, 7, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 41)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_global_u64_set_once(&K2, 7, 7, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_global_bytes_set(&KB, 10, &VAL, 5)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             buf = alloc 16\n\
+             st = call @sa_global_bytes_get(&KB, 10, &buf, 16, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 5)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             call @sa_print_bytes(&buf, 5)\n\
+             st = call @sa_global_bytes_get(&KB, 10, &buf, 2, &slot)\n\
+             c = call @chk(st, 9)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 5)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_global_bytes_get(&MISS, 12, &buf, 16, &slot)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !buf\n\
+             !slot\n\
+             ok = eq cnt, 16\n\
+             !cnt\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "hellook\n");
         ("jsonwriter",
          prelude ^
          "@extern sa_json_parse(&bytes: ptr, len: u64) -> u64\n\

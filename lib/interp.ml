@@ -176,6 +176,7 @@ type interp = {
   mutexes : (int, bool) Hashtbl.t;
   waitgroups : (int, int ref) Hashtbl.t;
   globals_u64 : (string, int64) Hashtbl.t;
+  globals_bytes : (string, string) Hashtbl.t;
   comp_buffers : (int, string) Hashtbl.t;
   mp_parsed : (int, mp_part list) Hashtbl.t;
   mp_builders : (int, mp_builder) Hashtbl.t;
@@ -241,6 +242,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       mutexes = Hashtbl.create 8;
       waitgroups = Hashtbl.create 8;
       globals_u64 = Hashtbl.create 8;
+      globals_bytes = Hashtbl.create 8;
       comp_buffers = Hashtbl.create 8;
       mp_parsed = Hashtbl.create 8;
       mp_builders = Hashtbl.create 8;
@@ -11454,6 +11456,66 @@ and call_builtin it name args =
       Hashtbl.replace it.globals_u64 key nv;
       mem_store it (need 3) U64 (VInt nv);
       VInt 0L
+  | "sa_num_add_checked" | "sa_num_sub_checked" | "sa_num_mul_checked" ->
+      let a = to_int64 (need 0) in
+      let b = to_int64 (need 1) in
+      let overflow =
+        if name = "sa_num_add_checked" then
+          (b > 0L && a > Int64.sub Int64.max_int b)
+          || (b < 0L && a < Int64.sub Int64.min_int b)
+        else if name = "sa_num_sub_checked" then
+          (b < 0L && a > Int64.add Int64.max_int b)
+          || (b > 0L && a < Int64.add Int64.min_int b)
+        else if a = 0L || b = 0L then false
+        else if a = -1L then b = Int64.min_int
+        else if b = -1L then a = Int64.min_int
+        else
+          let r = Int64.mul a b in
+          Int64.div r a <> b
+      in
+      if overflow then raise (Panic_exn (9001, "arithmetic overflow"));
+      VInt
+        (if name = "sa_num_add_checked" then Int64.add a b
+         else if name = "sa_num_sub_checked" then Int64.sub a b
+         else Int64.mul a b)
+  | "sa_global_u64_set" ->
+      let nlen = Int64.to_int (to_int64 (need 1)) in
+      let key = bytes_of_ptr it (need 0) nlen in
+      Hashtbl.replace it.globals_u64 key (to_int64 (need 2));
+      VInt 0L
+  | "sa_global_u64_set_once" ->
+      let nlen = Int64.to_int (to_int64 (need 1)) in
+      let key = bytes_of_ptr it (need 0) nlen in
+      let already = Hashtbl.mem it.globals_u64 key in
+      if not already then
+        Hashtbl.replace it.globals_u64 key (to_int64 (need 2));
+      mem_store it (need 3) U64 (VInt (if already then 1L else 0L));
+      VInt 0L
+  | "sa_global_bytes_set" ->
+      let nlen = Int64.to_int (to_int64 (need 1)) in
+      let key = bytes_of_ptr it (need 0) nlen in
+      let vlen = Int64.to_int (to_int64 (need 3)) in
+      Hashtbl.replace it.globals_bytes key (bytes_of_ptr it (need 2) vlen);
+      VInt 0L
+  | "sa_global_bytes_get" ->
+      let nlen = Int64.to_int (to_int64 (need 1)) in
+      let key = bytes_of_ptr it (need 0) nlen in
+      (match Hashtbl.find_opt it.globals_bytes key with
+       | None ->
+           mem_store it (need 4) U64 (VInt 0L);
+           VInt 3L
+       | Some v ->
+           let cap = Int64.to_int (to_int64 (need 3)) in
+           let vlen = String.length v in
+           mem_store it (need 4) U64 (VInt (Int64.of_int vlen));
+           let to_copy = min cap vlen in
+           if to_copy > 0 then
+             (match decode_ptr it (need 2) with
+              | Some (b, off) ->
+                  let bytes = block_bytes it (b, off) in
+                  Bytes.blit_string v 0 bytes (Int64.to_int off) to_copy
+              | None -> ());
+           VInt (if cap < vlen then 9L else 0L))
   | "sa_global_u64_get" ->
       let nlen = Int64.to_int (to_int64 (need 1)) in
       let key = bytes_of_ptr it (need 0) nlen in
