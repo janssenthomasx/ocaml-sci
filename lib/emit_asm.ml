@@ -12905,6 +12905,14 @@ let emit_builtins m buf =
     e ".Lfme_5:";
     e "    mov eax, 5";
     e "    ret";
+    (* .Lsa_fs_fd: rdi=handle -> rax=fd (handles are fd+1000000) *)
+    e ".Lsa_fs_fd:";
+    e "    mov rax, rdi";
+    e "    cmp rax, 1000000";
+    e "    jb .Lfdx_done";
+    e "    sub rax, 1000000";
+    e ".Lfdx_done:";
+    e "    ret";
     (* .Lsa_fs_pathz: rdi=src rsi=len rdx=dst, copies + NUL, returns rax=dst *)
     e ".Lsa_fs_pathz:";
     e "    mov rcx, rsi";
@@ -13237,6 +13245,7 @@ let emit_builtins m buf =
     e "    call .Lsa_fs_open";
     e "    cmp rax, 0";
     e "    jl .Lfopen_map";
+    e "    add rax, 1000000";
     e "    add rsp, 4224";
     e "    ret";
     e ".Lfopen_map:";
@@ -13283,6 +13292,8 @@ let emit_builtins m buf =
   end;
   if declared "sa_fs_file_close" && not (defined "sa_fs_file_close") then begin
     e "sa_fs_file_close:";
+    e "    call .Lsa_fs_fd";
+    e "    mov rdi, rax";
     e "    mov eax, 3";
     e "    syscall";
     e "    cmp rax, 0";
@@ -13294,6 +13305,8 @@ let emit_builtins m buf =
   end;
   if declared "sa_fs_file_read" && not (defined "sa_fs_file_read") then begin
     e "sa_fs_file_read:";
+    e "    call .Lsa_fs_fd";
+    e "    mov rdi, rax";
     e "    mov eax, 0";
     e "    syscall";
     e "    cmp rax, 0";
@@ -13306,7 +13319,8 @@ let emit_builtins m buf =
   if declared "sa_fs_file_read_exact" && not (defined "sa_fs_file_read_exact") then begin
     e "sa_fs_file_read_exact:";
     e "    sub rsp, 32";
-    e "    mov [rsp], rdi";
+    e "    call .Lsa_fs_fd";
+    e "    mov [rsp], rax";
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
     e "    mov qword ptr [rsp+24], 0";
@@ -13342,6 +13356,8 @@ let emit_builtins m buf =
   end;
   if declared "sa_fs_file_write" && not (defined "sa_fs_file_write") then begin
     e "sa_fs_file_write:";
+    e "    call .Lsa_fs_fd";
+    e "    mov rdi, rax";
     e "    call .Lsa_fs_write_all";
     e "    cmp rax, 0";
     e "    jl .Lfw_map";
@@ -13352,6 +13368,8 @@ let emit_builtins m buf =
   end;
   if declared "sa_fs_file_write_all" && not (defined "sa_fs_file_write_all") then begin
     e "sa_fs_file_write_all:";
+    e "    call .Lsa_fs_fd";
+    e "    mov rdi, rax";
     e "    call .Lsa_fs_write_all";
     e "    cmp rax, 0";
     e "    jl .Lfwa_map";
@@ -13367,6 +13385,8 @@ let emit_builtins m buf =
   end;
   if declared "sa_fs_file_sync" && not (defined "sa_fs_file_sync") then begin
     e "sa_fs_file_sync:";
+    e "    call .Lsa_fs_fd";
+    e "    mov rdi, rax";
     e "    mov eax, 74";
     e "    syscall";
     e "    cmp rax, 0";
@@ -13378,6 +13398,8 @@ let emit_builtins m buf =
   end;
   if declared "sa_fs_file_sync_data" && not (defined "sa_fs_file_sync_data") then begin
     e "sa_fs_file_sync_data:";
+    e "    call .Lsa_fs_fd";
+    e "    mov rdi, rax";
     e "    mov eax, 74";
     e "    syscall";
     e "    cmp rax, 0";
@@ -13389,6 +13411,8 @@ let emit_builtins m buf =
   end;
   if declared "sa_fs_file_truncate" && not (defined "sa_fs_file_truncate") then begin
     e "sa_fs_file_truncate:";
+    e "    call .Lsa_fs_fd";
+    e "    mov rdi, rax";
     e "    mov eax, 77";
     e "    syscall";
     e "    cmp rax, 0";
@@ -13402,6 +13426,8 @@ let emit_builtins m buf =
     e "sa_fs_file_seek:";
     e "    cmp esi, 2";
     e "    ja .Lfseek_bad";
+    e "    call .Lsa_fs_fd";
+    e "    mov rdi, rax";
     e "    mov rcx, rdx";
     e "    mov edx, esi";
     e "    mov rsi, rcx";
@@ -13438,6 +13464,7 @@ let emit_builtins m buf =
     e "    syscall";
     e "    cmp rax, 0";
     e "    jl .Lsfor_map";
+    e "    add rax, 1000000";
     e "    mov rcx, [rsp+16]";
     e "    mov [rcx], rax";
     e "    xor eax, eax";
@@ -13478,6 +13505,7 @@ let emit_builtins m buf =
     e "    syscall";
     e "    cmp rax, 0";
     e "    jl .Lsfow_map";
+    e "    add rax, 1000000";
     e "    mov rcx, [rsp+24]";
     e "    mov [rcx], rax";
     e "    xor eax, eax";
@@ -13516,6 +13544,7 @@ let emit_builtins m buf =
     e "    call .Lsa_fs_open";
     e "    cmp rax, 0";
     e "    jl .Lsfoo_map";
+    e "    add rax, 1000000";
     e "    mov rcx, [rsp+40]";
     e "    mov [rcx], rax";
     e "    xor eax, eax";
@@ -13551,6 +13580,7 @@ let emit_builtins m buf =
     e "    call .Lsa_fs_open";
     e "    cmp rax, 0";
     e "    jl .Lsfce_map";
+    e "    add rax, 1000000";
     e "    mov rcx, [rsp+16]";
     e "    mov [rcx], rax";
     e "    xor eax, eax";
@@ -13571,7 +13601,9 @@ let emit_builtins m buf =
     e "    mov qword ptr [rax], 0";
     e "    cmp edi, 0";
     e "    jl .Lsffrf_bad";
-    e "    mov [rsi], rdi";
+    e "    mov rax, rdi";
+    e "    add rax, 1000000";
+    e "    mov [rsi], rax";
     e "    xor eax, eax";
     e "    ret";
     e ".Lsffrf_bad:";
@@ -13581,7 +13613,8 @@ let emit_builtins m buf =
   if declared "sa_std_fs_file_read" && not (defined "sa_std_fs_file_read") then begin
     e "sa_std_fs_file_read:";
     e "    sub rsp, 32";
-    e "    mov [rsp], rdi";
+    e "    call .Lsa_fs_fd";
+    e "    mov [rsp], rax";
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
     e "    mov [rsp+24], rcx";
@@ -13602,7 +13635,8 @@ let emit_builtins m buf =
   if declared "sa_std_fs_file_read_at" && not (defined "sa_std_fs_file_read_at") then begin
     e "sa_std_fs_file_read_at:";
     e "    sub rsp, 48";
-    e "    mov [rsp], rdi";
+    e "    call .Lsa_fs_fd";
+    e "    mov [rsp], rax";
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
     e "    mov [rsp+24], rcx";
@@ -13629,7 +13663,8 @@ let emit_builtins m buf =
   if declared "sa_std_fs_file_read_exact_at" && not (defined "sa_std_fs_file_read_exact_at") then begin
     e "sa_std_fs_file_read_exact_at:";
     e "    sub rsp, 48";
-    e "    mov [rsp], rdi";
+    e "    call .Lsa_fs_fd";
+    e "    mov [rsp], rax";
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
     e "    mov [rsp+24], rcx";
@@ -13670,7 +13705,8 @@ let emit_builtins m buf =
   if declared "sa_std_fs_file_write" && not (defined "sa_std_fs_file_write") then begin
     e "sa_std_fs_file_write:";
     e "    sub rsp, 32";
-    e "    mov [rsp], rdi";
+    e "    call .Lsa_fs_fd";
+    e "    mov [rsp], rax";
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
     e "    mov [rsp+24], rcx";
@@ -13691,7 +13727,8 @@ let emit_builtins m buf =
   if declared "sa_std_fs_file_write_at" && not (defined "sa_std_fs_file_write_at") then begin
     e "sa_std_fs_file_write_at:";
     e "    sub rsp, 48";
-    e "    mov [rsp], rdi";
+    e "    call .Lsa_fs_fd";
+    e "    mov [rsp], rax";
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
     e "    mov [rsp+24], rcx";
@@ -13718,7 +13755,8 @@ let emit_builtins m buf =
   if declared "sa_std_fs_file_write_all_at" && not (defined "sa_std_fs_file_write_all_at") then begin
     e "sa_std_fs_file_write_all_at:";
     e "    sub rsp, 48";
-    e "    mov [rsp], rdi";
+    e "    call .Lsa_fs_fd";
+    e "    mov [rsp], rax";
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
     e "    mov [rsp+24], rcx";
@@ -13759,7 +13797,8 @@ let emit_builtins m buf =
   if declared "sa_std_fs_file_seek" && not (defined "sa_std_fs_file_seek") then begin
     e "sa_std_fs_file_seek:";
     e "    sub rsp, 32";
-    e "    mov [rsp], rdi";
+    e "    call .Lsa_fs_fd";
+    e "    mov [rsp], rax";
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
     e "    mov [rsp+24], rcx";
@@ -13792,6 +13831,10 @@ let emit_builtins m buf =
     e "    jb .Lsfsc_bad";
     e "    cmp rdi, 3";
     e "    jbe .Lsfsc_zero";
+    e "    cmp rdi, 1000000";
+    e "    jb .Lsfsc_close";
+    e "    sub rdi, 1000000";
+    e ".Lsfsc_close:";
     e "    mov eax, 3";
     e "    syscall";
     e "    cmp rax, 0";
@@ -14389,6 +14432,8 @@ let emit_builtins m buf =
     e "    jne .Lffco_gid";
     e "    mov edx, -1";
     e ".Lffco_gid:";
+    e "    call .Lsa_fs_fd";
+    e "    mov rdi, rax";
     e "    mov eax, 93";
     e "    syscall";
     e "    cmp rax, 0";
@@ -14478,6 +14523,12 @@ let emit_builtins m buf =
     e "    add rsp, 16";
     e "    ret";
     e ".Lfdxr_raw:";
+    e "    mov rax, [rsp]";
+    e "    cmp rax, 1000000";
+    e "    jb .Lfdxr_fdok";
+    e "    sub rax, 1000000";
+    e "    mov [rsp], rax";
+    e ".Lfdxr_fdok:";
     e "    mov rdi, [rsp]";
     e "    mov esi, 1";
     e "    mov eax, 73";
@@ -14508,10 +14559,15 @@ let emit_builtins m buf =
     e "    ja .Lfd_dup_raw";
     e "    dec rdi";
     e ".Lfd_dup_raw:";
+    e "    cmp rdi, 1000000";
+    e "    jb .Lfd_dup_fdok";
+    e "    sub rdi, 1000000";
+    e ".Lfd_dup_fdok:";
     e "    mov eax, 32";
     e "    syscall";
     e "    cmp rax, 0";
     e "    jl .Lfd_dup_err";
+    e "    add rax, 1000000";
     e "    mov rcx, [rsp+8]";
     e "    mov [rcx], rax";
     e "    xor eax, eax";
@@ -14536,6 +14592,7 @@ let emit_builtins m buf =
     e "    syscall";
     e "    cmp rax, 0";
     e "    jl .Lfd_dupr_err";
+    e "    add rax, 1000000";
     e "    mov rcx, rsi";
     e "    mov [rcx], rax";
     e "    xor eax, eax";
@@ -14553,7 +14610,9 @@ let emit_builtins m buf =
     e "    mov qword ptr [rax], 0";
     e "    cmp edi, 0";
     e "    jl .Lfd_fromr_bad";
-    e "    mov [rsi], rdi";
+    e "    mov rax, rdi";
+    e "    add rax, 1000000";
+    e "    mov [rsi], rax";
     e "    xor eax, eax";
     e "    ret";
     e ".Lfd_fromr_bad:";
@@ -14581,6 +14640,10 @@ let emit_builtins m buf =
     e ".Lfd_into_raw:";
     e "    mov rcx, [rsp+8]";
     e "    mov rax, [rsp]";
+    e "    cmp rax, 1000000";
+    e "    jb .Lfd_into_fdok";
+    e "    sub rax, 1000000";
+    e ".Lfd_into_fdok:";
     e "    mov [rcx], rax";
     e "    xor eax, eax";
     e "    add rsp, 16";
@@ -14613,6 +14676,10 @@ let emit_builtins m buf =
     e "    ja .Lfd_term_fd";
     e "    dec rdi";
     e ".Lfd_term_fd:";
+    e "    cmp rdi, 1000000";
+    e "    jb .Lfd_term_fdok";
+    e "    sub rdi, 1000000";
+    e ".Lfd_term_fdok:";
     e "    mov esi, 21505";
     e "    lea rdx, [rsp+16]";
     e "    mov eax, 16";
