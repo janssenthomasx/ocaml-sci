@@ -2995,6 +2995,117 @@ and call_builtin it name args =
          let s = bytes_of_ptr it (need 0) len in
          VFloat (float_of_string (String.trim s))
        with _ -> VFloat 0.0)
+  | "sa_mem_copy" | "sa_mem_copy_nonoverlapping" ->
+      let dstv = need 0 in
+      let srcv = need 1 in
+      let count = Int64.to_int (to_int64 (need 2)) in
+      if count > 0 then begin
+        let data = bytes_of_ptr it srcv count in
+        mem_copy_in it dstv data;
+        (* copy pointer overlay metadata per 8-byte chunk *)
+        (match (decode_ptr it dstv, decode_ptr it srcv) with
+         | Some (db, doff), Some (sb, soff) ->
+             let off = ref 0 in
+             while !off + 8 <= count do
+               let so = Int64.add soff (Int64.of_int !off) in
+               (match Hashtbl.find_opt it.overlay (sb, so) with
+                | Some v ->
+                    Hashtbl.replace it.overlay
+                      (db, Int64.add doff (Int64.of_int !off)) v
+                | None -> ());
+               off := !off + 8
+             done
+         | _ -> ())
+      end;
+      VVoid
+  | "sa_growvec_new" ->
+      let elem_size = Int64.to_int (to_int64 (need 0)) in
+      let max_elems = Int64.to_int (to_int64 (need 1)) in
+      let eff_max = if max_elems = 0 then 1048576 else max_elems in
+      if elem_size > 0 && eff_max > Int64.to_int (Int64.div Int64.max_int (Int64.of_int elem_size)) then
+        raise (Panic_exn (1216, "growvec reservation overflow"));
+      let raw = eff_max * elem_size in
+      let rsv =
+        let pages = (raw + 4095) / 4096 in
+        let r = pages * 4096 in
+        if r = 0 then 4096 else r
+      in
+      let data_id = !(it.next_block) in
+      incr it.next_block;
+      Hashtbl.replace it.blocks data_id (Bytes.make rsv '\000');
+      let gv_id = !(it.next_block) in
+      incr it.next_block;
+      Hashtbl.replace it.blocks gv_id (Bytes.make 32 '\000');
+      let gvv = VPtr (gv_id, 0L) in
+      mem_store it gvv Ptr (VPtr (data_id, 0L));
+      mem_store it (ptr_add gvv 8) U64 (VInt 0L);
+      mem_store it (ptr_add gvv 16) U64 (VInt (Int64.of_int eff_max));
+      mem_store it (ptr_add gvv 24) U64 (VInt (Int64.of_int rsv));
+      gvv
+  | "sa_growvec_len" ->
+      let gv = need 0 in
+      mem_load it (ptr_add gv 8) U64
+  | "sa_growvec_reserved" ->
+      let gv = need 0 in
+      mem_load it (ptr_add gv 24) U64
+  | "sa_growvec_capacity" ->
+      let gv = need 0 in
+      mem_load it (ptr_add gv 16) U64
+  | "sa_growvec_is_empty" ->
+      let gv = need 0 in
+      VInt (if to_int64 (mem_load it (ptr_add gv 8) U64) = 0L then 1L else 0L)
+  | "sa_growvec_data_ptr" ->
+      let gv = need 0 in
+      mem_load it gv Ptr
+  | "sa_growvec_push" ->
+      let gv = need 0 in
+      let value = to_int64 (need 1) in
+      let elem_size = Int64.to_int (to_int64 (need 2)) in
+      let len = Int64.to_int (to_int64 (mem_load it (ptr_add gv 8) U64)) in
+      let cap = Int64.to_int (to_int64 (mem_load it (ptr_add gv 16) U64)) in
+      if len >= cap then raise (Panic_exn (1215, "growvec push exceeds reservation"));
+      let base = mem_load it gv Ptr in
+      let slot = ptr_add base (len * elem_size) in
+      let ty =
+        match elem_size with 1 -> U8 | 2 -> U16 | 4 -> U32 | _ -> U64
+      in
+      mem_store it slot ty (VInt value);
+      mem_store it (ptr_add gv 8) U64 (VInt (Int64.of_int (len + 1)));
+      gv
+  | "sa_growvec_extend_from_slice" ->
+      let gv = need 0 in
+      let slice = need 1 in
+      let elem_size = Int64.to_int (to_int64 (need 2)) in
+      let add_len = Int64.to_int (to_int64 (mem_load it (ptr_add slice 8) U64)) in
+      if add_len <> 0 then begin
+        let len = Int64.to_int (to_int64 (mem_load it (ptr_add gv 8) U64)) in
+        let cap = Int64.to_int (to_int64 (mem_load it (ptr_add gv 16) U64)) in
+        if add_len < 0 || len > Int64.to_int Int64.max_int - add_len then
+          raise (Panic_exn (1216, "growvec extend overflow"));
+        let needed = len + add_len in
+        if needed > cap then
+          raise (Panic_exn (1215, "growvec extend exceeds reservation"));
+        let base = mem_load it gv Ptr in
+        let src = mem_load it slice Ptr in
+        let count = add_len * elem_size in
+        if count > 0 then begin
+          let data = bytes_of_ptr it src count in
+          mem_copy_in it (ptr_add base (len * elem_size)) data
+        end;
+        mem_store it (ptr_add gv 8) U64 (VInt (Int64.of_int needed))
+      end;
+      gv
+  | "sa_growvec_free" ->
+      let gv = need 0 in
+      (match decode_ptr it gv with
+       | Some (gid, _) ->
+           let base = mem_load it gv Ptr in
+           (match decode_ptr it base with
+            | Some (bid, _) -> Hashtbl.remove it.blocks bid
+            | None -> ());
+           Hashtbl.remove it.blocks gid
+       | None -> ());
+      VVoid
   | "sa_time_instant_ns" -> VInt (monotonic_ns ())
   | "sa_time_unix_s" ->
       VInt (Int64.of_float (floor (Unix.gettimeofday ())))
