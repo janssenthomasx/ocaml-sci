@@ -11395,6 +11395,59 @@ and call_builtin it name args =
            Hashtbl.replace it.tasks_done h true;
            VInt 0L
        | _ -> VInt 2L)
+  | "sa_task_spawn_supervised" ->
+      let entry = need 0 in
+      let arg = need 1 in
+      let outp = need 4 in
+      (match entry with
+       | VFn fname ->
+           let h = !(it.next_handle) in
+           incr it.next_handle;
+           mem_store it outp U64 (VInt (Int64.of_int h));
+           ignore (call_by_name it fname [ arg ]);
+           Hashtbl.replace it.tasks_done h true;
+           VInt 0L
+       | _ -> VInt 2L)
+  | "sa_task_detach" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.tasks_done h then begin
+        Hashtbl.remove it.tasks_done h;
+        VInt 0L
+      end
+      else VInt 2L
+  | "sa_task_current" ->
+      mem_store it (need 0) U64 (VInt 0L);
+      VInt 0L
+  | "sa_task_live_count" ->
+      mem_store it (need 0) U64 (VInt 0L);
+      VInt 0L
+  | "sa_task_deadlock_guard_arm" -> VInt 0L
+  | "sa_task_trap_info" -> VInt 2L
+  | "sa_task_monitor" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.tasks_done h then begin
+        let ch = !(it.next_handle) in
+        incr it.next_handle;
+        let q = Queue.create () in
+        Queue.add (Int64.of_int h, 0L) q;
+        Hashtbl.replace it.chans ch q;
+        Hashtbl.replace it.chan_caps ch 1;
+        mem_store it (need 1) U64 (VInt (Int64.of_int ch));
+        VInt 0L
+      end
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        VInt 2L
+      end
+  | "sa_task_net_wait" ->
+      let interest = Int64.to_int (to_int64 (need 1)) in
+      mem_store it (need 3) U32 (VInt 0L);
+      if interest = 0 || interest land (lnot 7) <> 0 then VInt 1L
+      else VInt 2L
+  | "sa_task_sleep_ns" ->
+      let ns = Int64.to_float (to_int64 (need 0)) in
+      if ns > 0.0 then ignore (Unix.select [] [] [] (ns /. 1000000000.0));
+      VInt 0L
   | "sa_task_join" -> VInt 0L
   | "sa_task_yield" -> VInt 0L
   | "sa_task_sleep_ms" ->

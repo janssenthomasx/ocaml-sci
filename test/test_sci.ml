@@ -1822,6 +1822,206 @@ let test_asm_e2e () =
              return 1\n\
          ",
          0, "aGVsbG8=hellohellohellohi\nok\n");
+        ("taskx",
+         prelude ^
+         "@extern sa_task_spawn(*entry: ptr, arg: ptr, &out_handle: ptr) -> i32\n\
+         @extern sa_task_spawn_supervised(*entry: ptr, arg: ptr, *sink: ptr, *sink_ctx: ptr, &out_handle: ptr) -> i32\n\
+         @extern sa_task_join(handle: u64) -> i32\n\
+         @extern sa_task_detach(handle: u64) -> i32\n\
+         @extern sa_task_current(&out_handle: ptr) -> i32\n\
+         @extern sa_task_live_count(&out_count: ptr) -> i32\n\
+         @extern sa_task_deadlock_guard_arm() -> i32\n\
+         @extern sa_task_trap_info(handle: u64, &out_code: ptr, &out_msg_ptr: ptr, &out_msg_len: ptr) -> i32\n\
+         @extern sa_task_monitor(handle: u64, &out_chan: ptr) -> i32\n\
+         @extern sa_task_net_wait(handle: u64, interest: u32, timeout_ns: i64, &out_ready: ptr) -> i32\n\
+         @extern sa_task_sleep_ns(ns: u64) -> i32\n\
+         @extern sa_chan_recv(handle: u64, &out_value: ptr, &out_closed: ptr) -> i32\n\
+         @extern sa_chan_destroy(handle: u64) -> i32\n\
+         @const W_VT = vtable { call = @worker }\n\
+         @worker(arg: ptr) -> void:\n\
+         L_E:\n\
+             v = load arg+0 as i64\n\
+             v2 = add v, 42\n\
+             store arg+0, v2 as i64\n\
+             !v\n\
+             !v2\n\
+             !arg\n\
+             return\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @ffi_wrapper main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             slot = alloc 8\n\
+             cell = alloc 8\n\
+             out = alloc 16\n\
+             closed = alloc 8\n\
+             store cell+0, 0 as i64\n\
+             vt = &W_VT\n\
+             fncell = load vt+0 as ptr\n\
+             raw = *fncell\n\
+             safe = assume_safe raw\n\
+             st = call @sa_task_spawn(*safe, cell, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             h1 = load slot+0 as u64\n\
+             v = load cell+0 as i64\n\
+             c = call @chk(v, 42)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_task_monitor(h1, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             mch = load slot+0 as u64\n\
+             st = call @sa_task_trap_info(h1, &slot, &out, &closed)\n\
+             c = call @chk(st, 2)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_chan_recv(mch, &out, &closed)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load out+8 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             v = load closed+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_chan_destroy(mch)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !mch\n\
+             st = call @sa_task_detach(h1)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_task_detach(h1)\n\
+             c = call @chk(st, 2)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_task_monitor(h1, &slot)\n\
+             c = call @chk(st, 2)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             !h1\n\
+             st = call @sa_task_spawn_supervised(*safe, cell, *safe, *cell, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             h2 = load slot+0 as u64\n\
+             v = load cell+0 as i64\n\
+             c = call @chk(v, 84)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_task_join(h2)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_task_detach(h2)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !h2\n\
+             store slot+0, 99 as i64\n\
+             st = call @sa_task_current(&slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             store slot+0, 99 as i64\n\
+             st = call @sa_task_live_count(&slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_task_deadlock_guard_arm()\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_task_sleep_ns(1000000)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             store slot+0, 99 as i64\n\
+             st = call @sa_task_net_wait(9999, 0, 0, &slot)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             store slot+0, 99 as i64\n\
+             st = call @sa_task_net_wait(9999, 1, 0, &slot)\n\
+             c = call @chk(st, 2)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             !safe\n\
+             !raw\n\
+             !fncell\n\
+             !vt\n\
+             !closed\n\
+             !out\n\
+             !cell\n\
+             !slot\n\
+             ok = eq cnt, 24\n\
+             !cnt\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "ok\n");
         ]
     in
     List.iter
