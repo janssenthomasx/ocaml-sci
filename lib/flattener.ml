@@ -30,9 +30,11 @@ type ctx = {
   macros : (string, macro) Hashtbl.t;
   consts : (string, const_decl) Hashtbl.t;
   extra_paths : string list;
-  mutable sigs : func_sig list;
+  mutable sigs_rev : string list;
+  sig_tbl : (string, func_sig) Hashtbl.t;
   mutable consts_rev : const_decl list;
   mutable insts_rev : instruction list;
+  mutable inst_count : int;
   mutable expanded_counter : int;
   mutable pending_upstream : upstream_loc option;
   mutable macro_serial : int;
@@ -774,6 +776,7 @@ let append_inst ctx ln body raw =
       from_macro = ctx.macro_depth > 0 }
   in
   ctx.pending_upstream <- None;
+  ctx.inst_count <- ctx.inst_count + 1;
   ctx.insts_rev <- inst :: ctx.insts_rev
 
 let parse_ty tok ~file ~lineno =
@@ -1883,29 +1886,19 @@ let rec classify_line ctx ln =
   else if starts_word t "#def" then
     register_def ctx ln t
   else if header_kind_of_prefix t <> None then begin
-    let entry = List.length ctx.insts_rev in
-    (* entry must be the index the next instruction will occupy;
-       insts_rev length is that index only if we count from 0 --
-       we track via expanded count of emitted instructions instead *)
-    ignore entry;
-    let next_idx = Array.length (Array.of_list (List.rev ctx.insts_rev)) in
+    (* entry is the index the next instruction will occupy *)
+    let next_idx = ctx.inst_count in
     let fsig = parse_header ctx ln ~entry:next_idx in
     (* duplicate declarations: @externs may be redeclared (including
        target-conditional variants) and an @extern may later be
        satisfied by a definition; two bodies for one name trap *)
-    let existing_idx =
-      let rec find i = function
-        | [] -> None
-        | s :: r -> if s.fname = fsig.fname then Some (i, s) else find (i + 1) r
-      in
-      find 0 ctx.sigs
-    in
-    (match existing_idx with
-     | None -> ctx.sigs <- ctx.sigs @ [ fsig ]
-     | Some (idx, old) ->
+    (match Hashtbl.find_opt ctx.sig_tbl fsig.fname with
+     | None ->
+         Hashtbl.replace ctx.sig_tbl fsig.fname fsig;
+         ctx.sigs_rev <- fsig.fname :: ctx.sigs_rev
+     | Some old ->
          if old.fkind = External && fsig.fkind <> External then
-           ctx.sigs <-
-             List.mapi (fun i s -> if i = idx then fsig else s) ctx.sigs
+           Hashtbl.replace ctx.sig_tbl fsig.fname fsig
          else if fsig.fkind = External || old.fkind = External then
            () (* keep the first declaration *)
          else
@@ -2622,9 +2615,9 @@ let flatten_lines ~extra_paths root_lines =
       macros = Hashtbl.create 32;
       consts = Hashtbl.create 32;
       extra_paths;
-      sigs = [];
+      sigs_rev = []; sig_tbl = Hashtbl.create 64;
       consts_rev = [];
-      insts_rev = [];
+      insts_rev = []; inst_count = 0;
       expanded_counter = 0;
       pending_upstream = None;
       macro_serial = 0;
@@ -2642,7 +2635,7 @@ let flatten_lines ~extra_paths root_lines =
   if profile_enabled () then
     Printf.eprintf "[profile] emit %.3fs insts~%d\n%!"
       (Unix.gettimeofday () -. t1) (List.length ctx.insts_rev);
-  { sigs = ctx.sigs;
+  { sigs = List.rev_map (fun n -> Hashtbl.find ctx.sig_tbl n) ctx.sigs_rev;
     consts = List.rev ctx.consts_rev;
     insts = Array.of_list (List.rev ctx.insts_rev) }
 
@@ -2650,8 +2643,8 @@ let parse_file ?(extra_paths = []) path =
   let ctx0 =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
-      consts = Hashtbl.create 8; extra_paths; sigs = []; consts_rev = [];
-      insts_rev = []; expanded_counter = 0; pending_upstream = None;
+      consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = [];
+      insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0 }
   in
   let lines = collect_file ctx0 ~sidecar:false path in
@@ -2674,8 +2667,8 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
   let ctx0 =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
-      consts = Hashtbl.create 8; extra_paths; sigs = []; consts_rev = [];
-      insts_rev = []; expanded_counter = 0; pending_upstream = None;
+      consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = [];
+      insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0 }
   in
   let expanded =
@@ -2698,8 +2691,8 @@ let parse_call_args_text args_text =
   let ctx =
     { seen = Hashtbl.create 4; visiting = Hashtbl.create 4;
       defs = Hashtbl.create 4; macros = Hashtbl.create 4;
-      consts = Hashtbl.create 4; extra_paths = []; sigs = [];
-      consts_rev = []; insts_rev = []; expanded_counter = 0;
+      consts = Hashtbl.create 4; extra_paths = []; sigs_rev = []; sig_tbl = Hashtbl.create 64;
+      consts_rev = []; insts_rev = []; inst_count = 0; expanded_counter = 0;
       pending_upstream = None; macro_serial = 0; sig_counter = 0;
       include_stack = []; macro_depth = 0 }
   in
