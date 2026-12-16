@@ -1723,6 +1723,507 @@ L_N:\n\
     return 1\n\
 "
 
+(* sa_pty e2e: echo/cat/missing/PATH spawns, winsize+resize,
+   write/read echo, kill 9 -> 137, exec failure -> 127, invalid
+   handles -> 2.  PTY output carries \r\n, so reads accumulate
+   and check containment, never exact equality.  The same
+   program also passes under the interpreter (sa run). *)
+let pty_src =
+  prog
+    "@extern sa_pty_spawn(&file: ptr, file_len: u64, &argv: ptr, argv_len: u64, cols: u16, rows: u16, &out_handle: ptr) -> i32\n\
+@extern sa_pty_read(handle: u64, &buf: ptr, cap: u64, &out_read: ptr) -> i32\n\
+@extern sa_pty_write(handle: u64, &buf: ptr, len: u64, &out_written: ptr) -> i32\n\
+@extern sa_pty_poll(handle: u64, timeout_ms: i32, &out_events: ptr) -> i32\n\
+@extern sa_pty_resize(handle: u64, cols: u16, rows: u16) -> i32\n\
+@extern sa_pty_winsize(handle: u64, &out_cols: ptr, &out_rows: ptr) -> i32\n\
+@extern sa_pty_pid(handle: u64, &out_pid: ptr) -> i32\n\
+@extern sa_pty_kill(handle: u64, sig: u32) -> i32\n\
+@extern sa_pty_try_wait(handle: u64, &out_done: ptr, &out_status: ptr) -> i32\n\
+@extern sa_pty_close(^handle: u64) -> i32\n\
+@const ECHO = utf8:\"/bin/echo\"\n\
+@const HELLO = utf8:\"pty-hello\"\n\
+@const CAT = utf8:\"/bin/cat\"\n\
+@const MISSING = utf8:\"/nonexistent/definitely-missing\"\n\
+@const INPUT = utf8:\"hello\\n\"\n\
+@const HELL5 = utf8:\"hello\"\n\
+@const ECHOB = utf8:\"echo\"\n\
+@chk(v: i64, want: i64) -> i64:\n\
+L_E:\n\
+    ok = eq v, want\n\
+    !v\n\
+    !want\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@contains(&buf: ptr, len: i64, &ndl: ptr, nlen: i64) -> i64:\n\
+L_E:\n\
+    pos = 0 as i64\n\
+    jmp L_H\n\
+L_H:\n\
+    end = add pos, nlen\n\
+    over = ugt end, len\n\
+    br over -> L_NO, L_TRY\n\
+L_TRY:\n\
+    !over\n\
+    !end\n\
+    k = 0 as i64\n\
+    matched = 1 as i64\n\
+    jmp L_KH\n\
+L_KH:\n\
+    kdone = uge k, nlen\n\
+    br kdone -> L_KD, L_KB\n\
+L_KB:\n\
+    !kdone\n\
+    idx = add pos, k\n\
+    q = ptr_add buf, idx\n\
+    b1 = load q+0 as u8\n\
+    !q\n\
+    !idx\n\
+    q2 = ptr_add ndl, k\n\
+    b2 = load q2+0 as u8\n\
+    !q2\n\
+    same = eq b1, b2\n\
+    !b1\n\
+    !b2\n\
+    br same -> L_KS, L_KF\n\
+L_KS:\n\
+    !same\n\
+    k = add k, 1\n\
+    jmp L_KH\n\
+L_KF:\n\
+    !same\n\
+    matched = 0 as i64\n\
+    jmp L_KD2\n\
+L_KD:\n\
+    !kdone\n\
+    jmp L_KD2\n\
+L_KD2:\n\
+    !k\n\
+    ok = eq matched, 1\n\
+    !matched\n\
+    br ok -> L_YES, L_NEXT\n\
+L_NEXT:\n\
+    !ok\n\
+    pos = add pos, 1\n\
+    jmp L_H\n\
+L_YES:\n\
+    !ok\n\
+    !pos\n\
+    !buf\n\
+    !len\n\
+    !ndl\n\
+    !nlen\n\
+    return 1\n\
+L_NO:\n\
+    !over\n\
+    !end\n\
+    !pos\n\
+    !buf\n\
+    !len\n\
+    !ndl\n\
+    !nlen\n\
+    return 0\n\
+@read_until(handle: u64, &buf: ptr, cap: i64, &ndl: ptr, nlen: i64) -> i64:\n\
+L_E:\n\
+    slot = alloc 16\n\
+    ev = alloc 8\n\
+    total = 0 as i64\n\
+    rounds = 0 as i64\n\
+    jmp L_H\n\
+L_H:\n\
+    rdone = uge rounds, 200\n\
+    br rdone -> L_FIN, L_CHK\n\
+L_CHK:\n\
+    !rdone\n\
+    found = call @contains(&buf, total, &ndl, nlen)\n\
+    isf = eq found, 1\n\
+    !found\n\
+    br isf -> L_YES, L_POLL\n\
+L_POLL:\n\
+    !isf\n\
+    st = call @sa_pty_poll(handle, 100, &ev)\n\
+    !st\n\
+    evv = load ev+0 as u32\n\
+    has = ne evv, 0\n\
+    !evv\n\
+    br has -> L_READ, L_NEXT\n\
+L_READ:\n\
+    !has\n\
+    q = ptr_add buf, total\n\
+    room = sub cap, total\n\
+    st = call @sa_pty_read(handle, &q, room, &slot)\n\
+    !st\n\
+    !q\n\
+    !room\n\
+    n = load slot+0 as i64\n\
+    total = add total, n\n\
+    is0 = eq n, 0\n\
+    !n\n\
+    br is0 -> L_FIN2, L_NEXT\n\
+L_NEXT:\n\
+    rounds = add rounds, 1\n\
+    jmp L_H\n\
+L_FIN:\n\
+    !rdone\n\
+    jmp L_FIN2\n\
+L_FIN2:\n\
+    found = call @contains(&buf, total, &ndl, nlen)\n\
+    !slot\n\
+    !ev\n\
+    !total\n\
+    !rounds\n\
+    !handle\n\
+    !buf\n\
+    !cap\n\
+    !ndl\n\
+    !nlen\n\
+    return found\n\
+L_YES:\n\
+    !isf\n\
+    !slot\n\
+    !ev\n\
+    !total\n\
+    !rounds\n\
+    !handle\n\
+    !buf\n\
+    !cap\n\
+    !ndl\n\
+    !nlen\n\
+    return 1\n\
+@wait_done(handle: u64) -> i64:\n\
+L_E:\n\
+    slot = alloc 16\n\
+    slot2 = alloc 16\n\
+    ev = alloc 8\n\
+    rounds = 0 as i64\n\
+    jmp L_H\n\
+L_H:\n\
+    rdone = uge rounds, 600\n\
+    br rdone -> L_TO, L_TRY\n\
+L_TRY:\n\
+    !rdone\n\
+    st = call @sa_pty_try_wait(handle, &slot, &slot2)\n\
+    !st\n\
+    done = load slot+0 as u32\n\
+    isd = eq done, 1\n\
+    !done\n\
+    br isd -> L_DONE, L_POLL\n\
+L_POLL:\n\
+    !isd\n\
+    st = call @sa_pty_poll(handle, 50, &ev)\n\
+    !st\n\
+    rounds = add rounds, 1\n\
+    jmp L_H\n\
+L_DONE:\n\
+    !isd\n\
+    status = load slot2+0 as i32\n\
+    !slot\n\
+    !slot2\n\
+    !ev\n\
+    !rounds\n\
+    !handle\n\
+    return status\n\
+L_TO:\n\
+    !rdone\n\
+    !slot\n\
+    !slot2\n\
+    !ev\n\
+    !rounds\n\
+    !handle\n\
+    return -1\n\
+@ffi_wrapper main() -> i32:\n\
+L_E:\n\
+    cnt = 0 as i64\n\
+    slot = alloc 16\n\
+    slot2 = alloc 16\n\
+    argv = alloc 32\n\
+    buf = alloc 512\n\
+    v = call @sa_pty_read(999999, &buf, 16, &slot)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_write(999999, &INPUT, 6, &slot)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_poll(999999, 0, &slot)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_resize(999999, 80, 24)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_winsize(999999, &slot, &slot2)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_pid(999999, &slot)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_kill(999999, 9)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_try_wait(999999, &slot, &slot2)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    bad = 999999 as u64\n\
+    v = call @sa_pty_close(^bad)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    store argv+0, &ECHO as ptr\n\
+    store argv+8, 9 as u64\n\
+    store argv+16, &HELLO as ptr\n\
+    store argv+24, 9 as u64\n\
+    store slot+0, 777 as u64\n\
+    v = call @sa_pty_spawn(&ECHO, 9, &argv, 0, 80, 24, &slot)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_spawn(&ECHO, 0, &argv, 2, 80, 24, &slot)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_spawn(&ECHO, 9, &argv, 2, 80, 24, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h1 = load slot+0 as u64\n\
+    v = add h1, 0\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @read_until(h1, &buf, 512, &HELLO, 9)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @wait_done(h1)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_poll(h1, 100, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    evv = load slot+0 as u32\n\
+    hup = and evv, 2\n\
+    !evv\n\
+    v = hup\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h1b = add h1, 0\n\
+    v = call @sa_pty_close(^h1)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_close(^h1b)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    store argv+0, &CAT as ptr\n\
+    store argv+8, 8 as u64\n\
+    v = call @sa_pty_spawn(&CAT, 8, &argv, 1, 111, 33, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h2 = load slot+0 as u64\n\
+    v = add h2, 0\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_winsize(h2, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as u16\n\
+    c = call @chk(v, 111)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as u16\n\
+    c = call @chk(v, 33)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_resize(h2, 90, 40)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_winsize(h2, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as u16\n\
+    c = call @chk(v, 90)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot2+0 as u16\n\
+    c = call @chk(v, 40)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_pid(h2, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    pidv = load slot+0 as i32\n\
+    pos = sgt pidv, 0\n\
+    !pidv\n\
+    v = pos\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_try_wait(h2, &slot, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as u32\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_write(h2, &INPUT, 6, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 6)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @read_until(h2, &buf, 512, &HELL5, 5)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_kill(h2, 9)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @wait_done(h2)\n\
+    c = call @chk(v, 137)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_close(^h2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    store argv+0, &MISSING as ptr\n\
+    store argv+8, 31 as u64\n\
+    v = call @sa_pty_spawn(&MISSING, 31, &argv, 1, 80, 24, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h3 = load slot+0 as u64\n\
+    v = add h3, 0\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @wait_done(h3)\n\
+    c = call @chk(v, 127)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_close(^h3)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    store argv+0, &ECHOB as ptr\n\
+    store argv+8, 4 as u64\n\
+    store argv+16, &HELLO as ptr\n\
+    store argv+24, 9 as u64\n\
+    v = call @sa_pty_spawn(&ECHOB, 4, &argv, 2, 80, 24, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h4 = load slot+0 as u64\n\
+    v = add h4, 0\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @read_until(h4, &buf, 512, &HELLO, 9)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @wait_done(h4)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_close(^h4)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !slot\n\
+    !slot2\n\
+    !argv\n\
+    !buf\n\
+    ok = eq cnt, 48\n\
+    !cnt\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n\
+"
+
 let test_interp () =
   expect_run "hello print"
     (prog "@main() -> i32:\nL_E:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n")
@@ -6954,6 +7455,7 @@ let test_asm_e2e () =
          0, "ok\n");
         ("toml", toml_src, 0, "ok\n");
         ("toml2", toml2_src, 0, "ok\n");
+        ("pty", pty_src, 0, "ok\n");
         ]
     in
     List.iter

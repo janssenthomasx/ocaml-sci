@@ -2,4 +2,7 @@
  (name sci)
  (public_name ocaml-sci.sci)
  (wrapped false)
- (libraries unix))
+ (libraries unix)
+ (foreign_stubs
+  (language c)
+  (names pty_stubs)))

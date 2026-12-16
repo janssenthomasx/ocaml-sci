@@ -130,6 +130,28 @@ type proc_st = {
   pp_status : int ref;
 }
 
+(* sa_pty session: the caller owns the master side; the child owns
+   the slave as its controlling terminal.  Handles start at 1 and
+   are never reused, mirroring sci's sa_pty register. *)
+type pty_st = {
+  pt_master : Unix.file_descr;
+  pt_pid : int;
+}
+
+(* Unix has no ioctl binding and a fresh ptmx slave is locked until
+   TIOCSPTLCK, so the interpreter carries a minimal C stub
+   (pty_stubs.c) for ioctl/poll.  Convention: 0 or a non-negative
+   value on success, -errno on failure. *)
+external pty_ioctl_int : Unix.file_descr -> int -> int -> int
+  = "sa_pty_ioctl_int"
+external pty_ioctl_ptr_int : Unix.file_descr -> int -> int -> int
+  = "sa_pty_ioctl_ptr_int"
+external pty_pts_number : Unix.file_descr -> int = "sa_pty_pts_number"
+external pty_winsize_get : Unix.file_descr -> int = "sa_pty_winsize_get"
+external pty_winsize_set : Unix.file_descr -> int -> int -> int
+  = "sa_pty_winsize_set"
+external pty_poll_events : Unix.file_descr -> int -> int = "sa_pty_poll"
+
 
 type jval = {
   mutable jk : int;
@@ -262,6 +284,8 @@ type interp = {
   td_scalars : (string * int64) list ref;
   proc_procs : (int, proc_st) Hashtbl.t;
   proc_pidfds : (int, int) Hashtbl.t;
+  ptys : (int, pty_st) Hashtbl.t;
+  pty_next : int ref;
   cookies : (int, cookie) Hashtbl.t;
   cookie_jars : (int, cookie_jar) Hashtbl.t;
   cookie_err : string ref;
@@ -342,6 +366,8 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       td_scalars = ref [];
       proc_procs = Hashtbl.create 16;
       proc_pidfds = Hashtbl.create 16;
+      ptys = Hashtbl.create 8;
+      pty_next = ref 1;
       cookies = Hashtbl.create 8;
       cookie_jars = Hashtbl.create 4;
       cookie_err = ref "";
@@ -4870,6 +4896,115 @@ let proc_read_pipe it st which bufv cap outv =
          mem_store it outv U64 (VInt (Int64.of_int n));
          VInt 0L
        with _ -> VInt 6L)
+
+(* ---- sa_pty layer (Linux PTY sessions, mirroring sci sa_pty.zig) ----
+   Status codes: 0 ok, 1 invalid argument, 2 invalid handle,
+   5 no memory, 6 io.  sci's saStdPolicyAllowsRun host-authority
+   check has no equivalent in ocaml-sci's process spawn, so none
+   is applied here either. *)
+
+let pty_of it handle_v =
+  Hashtbl.find_opt it.ptys (Int64.to_int (to_int64 handle_v))
+
+let pty_spawn it file_v file_len argv_v argv_len cols rows out_v =
+  if to_int64 out_v = 0L then VInt 1L
+  else begin
+    mem_store it out_v U64 (VInt 0L);
+    if to_int64 file_v = 0L || file_len <= 0
+       || to_int64 argv_v = 0L || argv_len <= 0
+    then VInt 1L
+    else
+      (* Validate every argv entry pointer before opening anything,
+         in sci's order; only then materialise the strings. *)
+      let entries =
+        try
+          let rec go i acc =
+            if i >= argv_len then Some (List.rev acc)
+            else begin
+              let base =
+                match decode_ptr it argv_v with
+                | Some (b, o) ->
+                    VPtr (b, Int64.add o (Int64.of_int (i * 16)))
+                | None -> null_ptr
+              in
+              let sp = mem_load it base Ptr in
+              let base2 =
+                match decode_ptr it argv_v with
+                | Some (b, o) ->
+                    VPtr (b, Int64.add o (Int64.of_int (i * 16 + 8)))
+                | None -> null_ptr
+              in
+              let slen = Int64.to_int (to_int64 (mem_load it base2 U64)) in
+              if to_int64 sp = 0L || slen < 0 then None
+              else go (i + 1) ((sp, slen) :: acc)
+            end
+          in
+          go 0 []
+        with _ -> None
+      in
+      match entries with
+      | None -> VInt 1L
+      | Some entries ->
+          (try
+             let file = bytes_of_ptr it file_v file_len in
+             let argv =
+               List.map (fun (sp, slen) -> bytes_of_ptr it sp slen) entries
+             in
+             let master =
+               Unix.openfile "/dev/ptmx" [ Unix.O_RDWR; Unix.O_NOCTTY ] 0
+             in
+             let close_quiet fd = try Unix.close fd with _ -> () in
+             let slave = ref None in
+             (try
+                let ptsn = pty_pts_number master in
+                if ptsn < 0 then raise (Failure "TIOCGPTN");
+                (* TIOCSPTLCK with 0 unlocks the slave. *)
+                if pty_ioctl_ptr_int master 0x40045431 0 <> 0 then
+                  raise (Failure "TIOCSPTLCK");
+                let s =
+                  Unix.openfile
+                    (Printf.sprintf "/dev/pts/%d" ptsn)
+                    [ Unix.O_RDWR; Unix.O_NOCTTY ] 0
+                in
+                slave := Some s;
+                if pty_winsize_set master (cols land 0xFFFF)
+                     (rows land 0xFFFF) <> 0
+                then raise (Failure "TIOCSWINSZ");
+                match Unix.fork () with
+                | 0 ->
+                    (* Child: new session, slave as controlling
+                       terminal on 0/1/2, then execvp.  Any failure
+                       surfaces as exit 127, as in sci. *)
+                    (try
+                       close_quiet master;
+                       ignore (Unix.setsid ());
+                       Unix.dup2 s Unix.stdin;
+                       Unix.dup2 s Unix.stdout;
+                       Unix.dup2 s Unix.stderr;
+                       if (Obj.magic s : int) > 2 then close_quiet s;
+                       (* TIOCSCTTY, arg 0: do not steal. *)
+                       ignore (pty_ioctl_int Unix.stdin 0x540E 0);
+                       Unix.execvpe file (Array.of_list argv)
+                         (Unix.environment ())
+                     with _ -> ());
+                    Unix._exit 127
+                | pid ->
+                    close_quiet s;
+                    slave := None;
+                    let h = !(it.pty_next) in
+                    incr it.pty_next;
+                    Hashtbl.replace it.ptys h
+                      { pt_master = master; pt_pid = pid };
+                    mem_store it out_v U64 (VInt (Int64.of_int h));
+                    VInt 0L
+              with exn ->
+                (match !slave with
+                 | Some s -> close_quiet s
+                 | None -> ());
+                close_quiet master;
+                raise exn)
+           with _ -> VInt 6L)
+  end
 
 (* ---- sa_cookie value layer helpers (RFC 6265) ---- *)
 
@@ -14835,6 +14970,180 @@ and call_builtin it name args =
         VInt 0L
       end
       else VInt 3L
+  | "sa_pty_spawn" ->
+      pty_spawn it (need 0) (Int64.to_int (to_int64 (need 1))) (need 2)
+        (Int64.to_int (to_int64 (need 3)))
+        (Int64.to_int (Int64.logand (to_int64 (need 4)) 0xFFFFL))
+        (Int64.to_int (Int64.logand (to_int64 (need 5)) 0xFFFFL))
+        (need 6)
+  | "sa_pty_read" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if to_int64 (need 1) = 0L then VInt 1L
+        else
+          match pty_of it (need 0) with
+          | None -> VInt 2L
+          | Some pty ->
+              let cap = Int64.to_int (to_int64 (need 2)) in
+              if cap <= 0 then VInt 0L
+              else
+                (try
+                   (* A single short read is always legal, so cap the
+                      staging buffer instead of trusting cap. *)
+                   let n =
+                     fs_read_into it pty.pt_master (need 1)
+                       (min cap 65536)
+                   in
+                   mem_store it (need 3) U64 (VInt (Int64.of_int n));
+                   VInt 0L
+                 with
+                 | Unix.Unix_error (Unix.EIO, _, _) ->
+                     (* Master read after the slave vanished: EOF. *)
+                     VInt 0L
+                 | Unix.Unix_error (Unix.EINTR, _, _) -> VInt 0L
+                 | _ -> VInt 6L)
+      end
+  | "sa_pty_write" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if to_int64 (need 1) = 0L then VInt 1L
+        else
+          match pty_of it (need 0) with
+          | None -> VInt 2L
+          | Some pty ->
+              let len = Int64.to_int (to_int64 (need 2)) in
+              if len < 0 then VInt 6L
+              else if len = 0 then VInt 0L
+              else
+                (try
+                   let data = bytes_of_ptr it (need 1) len in
+                   let buf = Bytes.of_string data in
+                   let written = ref 0 in
+                   let failed = ref false in
+                   while !written < len && not !failed do
+                     match
+                       (try
+                          `N (Unix.write pty.pt_master buf !written
+                                (len - !written))
+                        with
+                        | Unix.Unix_error (Unix.EINTR, _, _) -> `Retry
+                        | Unix.Unix_error _ -> `Err)
+                     with
+                     | `Retry -> ()
+                     | `Err -> failed := true
+                     | `N n ->
+                         if n <= 0 then failed := true
+                         else written := !written + n
+                   done;
+                   mem_store it (need 3) U64
+                     (VInt (Int64.of_int !written));
+                   if !failed then VInt 6L else VInt 0L
+                 with _ -> VInt 6L)
+      end
+  | "sa_pty_poll" ->
+      if to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        mem_store it (need 2) U32 (VInt 0L);
+        match pty_of it (need 0) with
+        | None -> VInt 2L
+        | Some pty ->
+            let timeout_ms =
+              Int64.to_int
+                (sign_extend 32
+                   (Int64.logand (to_int64 (need 1)) 0xFFFFFFFFL))
+            in
+            let rc = pty_poll_events pty.pt_master timeout_ms in
+            if rc >= 0 then begin
+              mem_store it (need 2) U32 (VInt (Int64.of_int rc));
+              VInt 0L
+            end
+            else if rc = -4 (* EINTR: ok, zero events *) then VInt 0L
+            else VInt 6L
+      end
+  | "sa_pty_resize" ->
+      (match pty_of it (need 0) with
+       | None -> VInt 2L
+       | Some pty ->
+           let cols =
+             Int64.to_int (Int64.logand (to_int64 (need 1)) 0xFFFFL)
+           in
+           let rows =
+             Int64.to_int (Int64.logand (to_int64 (need 2)) 0xFFFFL)
+           in
+           if pty_winsize_set pty.pt_master cols rows = 0 then VInt 0L
+           else VInt 6L)
+  | "sa_pty_winsize" ->
+      (* sci validates both outs before the handle, and does not
+         zero them. *)
+      if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then VInt 1L
+      else
+        (match pty_of it (need 0) with
+         | None -> VInt 2L
+         | Some pty ->
+             let packed = pty_winsize_get pty.pt_master in
+             if packed < 0 then VInt 6L
+             else begin
+               mem_store it (need 1) U16
+                 (VInt (Int64.of_int (packed land 0xFFFF)));
+               mem_store it (need 2) U16
+                 (VInt (Int64.of_int ((packed lsr 16) land 0xFFFF)));
+               VInt 0L
+             end)
+  | "sa_pty_pid" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) I32 (VInt 0L);
+        match pty_of it (need 0) with
+        | None -> VInt 2L
+        | Some pty ->
+            mem_store it (need 1) I32 (VInt (Int64.of_int pty.pt_pid));
+            VInt 0L
+      end
+  | "sa_pty_kill" ->
+      (match pty_of it (need 0) with
+       | None -> VInt 2L
+       | Some pty ->
+           let sig_ =
+             Int64.to_int (Int64.logand (to_int64 (need 1)) 0xFFFFFFFFL)
+           in
+           (try
+              Unix.kill pty.pt_pid sig_;
+              VInt 0L
+            with _ -> VInt 6L))
+  | "sa_pty_try_wait" ->
+      if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U32 (VInt 0L);
+        mem_store it (need 2) I32 (VInt 0L);
+        match pty_of it (need 0) with
+        | None -> VInt 2L
+        | Some pty ->
+            (try
+               match Unix.waitpid [ Unix.WNOHANG ] pty.pt_pid with
+               | (0, _) -> VInt 0L
+               | (_, status) ->
+                   let code =
+                     match status with
+                     | Unix.WEXITED c -> c
+                     | Unix.WSIGNALED s ->
+                         128 + proc_os_signal_of_ocaml s
+                     | Unix.WSTOPPED _ -> proc_raw_of_status status
+                   in
+                   mem_store it (need 1) U32 (VInt 1L);
+                   mem_store it (need 2) I32 (VInt (Int64.of_int code));
+                   VInt 0L
+             with _ -> VInt 6L)
+      end
+  | "sa_pty_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.ptys h with
+       | None -> VInt 2L
+       | Some pty ->
+           Hashtbl.remove it.ptys h;
+           (try Unix.close pty.pt_master with _ -> ());
+           VInt 0L)
   | "sa_term_raw_enter" ->
       (match decode_ptr it (need 1) with
        | None -> VInt 1L
