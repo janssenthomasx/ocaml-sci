@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "sa-vm": {
+      "command": "node",
+      "args": [
+        "/content/sa_all/ocaml-sci/.codex-ultra/sa-vm/sa-vm-mcp.mjs"
+      ]
+    }
+  }
+}
