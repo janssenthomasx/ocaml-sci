@@ -427,7 +427,131 @@ let test_asm_e2e () =
         ("loop",
          prelude ^
          "@main() -> i32:\nL_E:\n    buf = alloc 4\n    store buf+0, 65 as u8\n    store buf+1, 66 as u8\n    call @sa_print_bytes(&buf, 2)\n    !buf\n    return 0\n",
-         0, "AB") ]
+         0, "AB");
+        ("math",
+         prelude ^
+         "@extern sa_math_tan(x: f64) -> f64\n\
+         @extern sa_math_asin(x: f64) -> f64\n\
+         @extern sa_math_acos(x: f64) -> f64\n\
+         @extern sa_math_atan(x: f64) -> f64\n\
+         @extern sa_math_atan2(y: f64, x: f64) -> f64\n\
+         @extern sa_math_hypot(x: f64, y: f64) -> f64\n\
+         @extern sa_math_sinh(x: f64) -> f64\n\
+         @extern sa_math_cosh(x: f64) -> f64\n\
+         @extern sa_math_tanh(x: f64) -> f64\n\
+         @extern sa_math_exp(x: f64) -> f64\n\
+         @extern sa_math_log(x: f64) -> f64\n\
+         @extern sa_math_log2(x: f64) -> f64\n\
+         @extern sa_math_log10(x: f64) -> f64\n\
+         @near(v: f64, want: f64) -> i64:\n\
+         L_E:\n\
+             d = fsub v, want\n\
+             a = fcmp_lt d, 0.000001\n\
+             b = fcmp_gt d, -0.000001\n\
+             ok = and a, b\n\
+             !v\n\
+             !want\n\
+             !d\n\
+             !a\n\
+             !b\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @main() -> i32:\n\
+         L_E:\n\
+             n = 0 as i64\n\
+             r = call @sa_math_tan(1.0)\n\
+             k = call @near(r, 1.5574077246549023)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_asin(0.5)\n\
+             k = call @near(r, 0.5235987755982989)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_acos(0.5)\n\
+             k = call @near(r, 1.0471975511965979)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_atan(1.0)\n\
+             k = call @near(r, 0.7853981633974483)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_atan2(1.0, 2.0)\n\
+             k = call @near(r, 0.4636476090008061)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_hypot(3.0, 4.0)\n\
+             k = call @near(r, 5.0)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_sinh(1.0)\n\
+             k = call @near(r, 1.1752011936438014)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_cosh(1.0)\n\
+             k = call @near(r, 1.5430806348152437)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_tanh(1.0)\n\
+             k = call @near(r, 0.7615941559557649)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_tanh(-20.0)\n\
+             k = call @near(r, -1.0)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_exp(1.0)\n\
+             k = call @near(r, 2.718281828459045)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_exp(-2.0)\n\
+             k = call @near(r, 0.1353352832366127)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_log(2.718281828459045)\n\
+             k = call @near(r, 1.0)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_log2(8.0)\n\
+             k = call @near(r, 3.0)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_log10(1000.0)\n\
+             k = call @near(r, 3.0)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             ok = eq n, 15\n\
+             !n\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "ok\n") ]
     in
     List.iter
       (fun (name, src, want_code, want_out) ->

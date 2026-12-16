@@ -962,6 +962,10 @@ let builtin_externs =
     "memcmp"; "strlen"; "sa_math_floor"; "sa_math_ceil"; "sa_math_sqrt";
     "malloc"; "free"; "realloc"; "mmap"; "munmap"; "mprotect";
     "sa_math_sin"; "sa_math_cos"; "sa_math_pow"; "sa_math_random";
+    "sa_math_tan"; "sa_math_asin"; "sa_math_acos"; "sa_math_atan";
+    "sa_math_atan2"; "sa_math_hypot"; "sa_math_sinh"; "sa_math_cosh";
+    "sa_math_tanh"; "sa_math_exp"; "sa_math_log"; "sa_math_log10";
+    "sa_math_log2";
     "sa_fmt_i64"; "sa_fmt_u64"; "sa_fmt_bool"; "sa_fmt_bytes";
     "sa_fmt_buffer_data"; "sa_fmt_buffer_len"; "sa_fmt_buffer_free";
     "sa_fmt_i64_into"; "sa_fmt_u64_into"; "sa_fmt_bool_into"; "sa_fmt_bytes_into";
@@ -1826,6 +1830,143 @@ let emit_builtins m buf =
     e "    fstp qword ptr [rsp]";
     e "    movq xmm0, [rsp]";
     e "    add rsp, 16";
+    e "    ret"
+  end;
+  (* Transcendental math family (x87).  Args arrive as f64 bits in
+     rdi/rsi, result in xmm0, mirroring sa_math_sin/cos/pow above and
+     the interpreter semantics in interp.ml. *)
+  let math1 name body =
+    if declared name && not (defined name) then begin
+      e (name ^ ":");
+      e "    sub rsp, 16";
+      e "    movq [rsp], rdi";
+      List.iter e body;
+      e "    fstp qword ptr [rsp+8]";
+      e "    movq xmm0, [rsp+8]";
+      e "    add rsp, 16";
+      e "    ret"
+    end
+  in
+  math1 "sa_math_tan"
+    [ "    fld qword ptr [rsp]"; "    fptan"; "    fstp st(0)" ];
+  math1 "sa_math_atan"
+    [ "    fld qword ptr [rsp]"; "    fld1"; "    fpatan" ];
+  math1 "sa_math_asin"
+    [ "    fld qword ptr [rsp]"; "    fld1"; "    fld qword ptr [rsp]";
+      "    fmul st(0), st(0)"; "    fsubp st(1), st(0)"; "    fsqrt";
+      "    fpatan" ];
+  math1 "sa_math_acos"
+    [ "    fld1"; "    fld qword ptr [rsp]"; "    fmul st(0), st(0)";
+      "    fsubp st(1), st(0)"; "    fsqrt"; "    fld qword ptr [rsp]";
+      "    fpatan" ];
+  math1 "sa_math_log"
+    [ "    fldln2"; "    fld qword ptr [rsp]"; "    fyl2x" ];
+  math1 "sa_math_log2"
+    [ "    fld1"; "    fld qword ptr [rsp]"; "    fyl2x" ];
+  math1 "sa_math_log10"
+    [ "    fldlg2"; "    fld qword ptr [rsp]"; "    fyl2x" ];
+  if declared "sa_math_atan2" && not (defined "sa_math_atan2") then begin
+    e "sa_math_atan2:";
+    e "    sub rsp, 16";
+    e "    movq [rsp], rdi";
+    e "    movq [rsp+8], rsi";
+    e "    fld qword ptr [rsp]";
+    e "    fld qword ptr [rsp+8]";
+    e "    fpatan";
+    e "    fstp qword ptr [rsp]";
+    e "    movq xmm0, [rsp]";
+    e "    add rsp, 16";
+    e "    ret"
+  end;
+  if declared "sa_math_hypot" && not (defined "sa_math_hypot") then begin
+    e "sa_math_hypot:";
+    e "    movq xmm0, rdi";
+    e "    mulsd xmm0, xmm0";
+    e "    movq xmm1, rsi";
+    e "    mulsd xmm1, xmm1";
+    e "    addsd xmm0, xmm1";
+    e "    sqrtsd xmm0, xmm0";
+    e "    ret"
+  end;
+  if List.exists declared
+       [ "sa_math_exp"; "sa_math_sinh"; "sa_math_cosh"; "sa_math_tanh" ]
+  then begin
+    (* e^x = 2^(x*log2 e); split exponent into int+frac for f2xm1/fscale *)
+    e ".Lsa_math_exp_core:";
+    e "    sub rsp, 16";
+    e "    movq [rsp], rdi";
+    e "    fldl2e";
+    e "    fld qword ptr [rsp]";
+    e "    fmulp";
+    e "    fld st(0)";
+    e "    frndint";
+    e "    fxch";
+    e "    fsub st(0), st(1)";
+    e "    f2xm1";
+    e "    fld1";
+    e "    faddp";
+    e "    fscale";
+    e "    fstp st(1)";
+    e "    fstp qword ptr [rsp]";
+    e "    movq xmm0, [rsp]";
+    e "    add rsp, 16";
+    e "    ret"
+  end;
+  if declared "sa_math_exp" && not (defined "sa_math_exp") then begin
+    e "sa_math_exp:";
+    e "    jmp .Lsa_math_exp_core"
+  end;
+  let math_hyp name combine =
+    if declared name && not (defined name) then begin
+      e (name ^ ":");
+      e "    sub rsp, 24";
+      e "    movq [rsp], rdi";
+      e "    call .Lsa_math_exp_core";
+      e "    movq [rsp+8], xmm0";
+      e "    mov rdi, [rsp]";
+      e "    mov rax, 0x8000000000000000";
+      e "    xor rdi, rax";
+      e "    call .Lsa_math_exp_core";
+      e "    movq xmm1, [rsp+8]";
+      List.iter e combine;
+      e "    mov rax, 0x3fe0000000000000";
+      e "    movq xmm1, rax";
+      e "    mulsd xmm0, xmm1";
+      e "    add rsp, 24";
+      e "    ret"
+    end
+  in
+  math_hyp "sa_math_sinh" [ "    subsd xmm1, xmm0"; "    movq xmm0, xmm1" ];
+  math_hyp "sa_math_cosh" [ "    addsd xmm0, xmm1" ];
+  if declared "sa_math_tanh" && not (defined "sa_math_tanh") then begin
+    (* stable form: t = e^(-2|x|), tanh = sign(x)*(1-t)/(1+t) *)
+    e "sa_math_tanh:";
+    e "    sub rsp, 24";
+    e "    movq [rsp], rdi";
+    e "    movq xmm0, rdi";
+    e "    mov rax, 0x7fffffffffffffff";
+    e "    movq xmm1, rax";
+    e "    andpd xmm0, xmm1";
+    e "    mov rax, 0xc000000000000000";
+    e "    movq xmm1, rax";
+    e "    mulsd xmm0, xmm1";
+    e "    movq rdi, xmm0";
+    e "    call .Lsa_math_exp_core";
+    e "    mov rax, 0x3ff0000000000000";
+    e "    movq xmm1, rax";
+    e "    movq xmm2, xmm1";
+    e "    subsd xmm2, xmm0";
+    e "    addsd xmm1, xmm0";
+    e "    divsd xmm2, xmm1";
+    e "    mov rax, [rsp]";
+    e "    test rax, rax";
+    e "    jns .Lsa_math_tanh_done";
+    e "    mov rax, 0x8000000000000000";
+    e "    movq xmm1, rax";
+    e "    xorpd xmm2, xmm1";
+    e ".Lsa_math_tanh_done:";
+    e "    movq xmm0, xmm2";
+    e "    add rsp, 24";
     e "    ret"
   end;
   if declared "sa_math_random" && not (defined "sa_math_random") then begin
