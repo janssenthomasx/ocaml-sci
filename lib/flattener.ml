@@ -700,7 +700,8 @@ let rec parse_value ctx tok ~file ~lineno =
   if tok = "" then
     trap_at Trap.Forbidden_syntax ~file ~lineno ~msg:"empty operand" ();
   if tok.[0] = '"' then Text_lit (decode_string_literal ~file ~lineno tok)
-  else if Util.starts_with tok "&" && Util.is_ident (String.trim (String.sub tok 1 (String.length tok - 1))) then begin
+  else if (Util.starts_with tok "&" || Util.starts_with tok "*")
+          && Util.is_ident (String.trim (String.sub tok 1 (String.length tok - 1))) then begin
     let nm = String.trim (String.sub tok 1 (String.length tok - 1)) in
     if Hashtbl.mem ctx.consts nm then Const_ref nm else Reg nm
   end
