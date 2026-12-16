@@ -17990,6 +17990,83 @@ and call_builtin it name args =
                   VInt 0L)
            with _ -> VInt 1L)
       end
+  | "sa_ecdsa_p256_sign" ->
+      let mlen = Int64.to_int (to_int64 (need 2)) in
+      if to_int64 (need 0) = 0L || to_int64 (need 3) = 0L || mlen < 0
+         || (mlen > 0 && to_int64 (need 1) = 0L)
+      then VInt 1L
+      else
+        (try
+           let priv_bytes = bytes_of_ptr it (need 0) 32 in
+           let msg = bytes_of_ptr it (need 1) mlen in
+           let priv = p256_of_be priv_bytes 0 in
+           if p256_is_zero priv || p256_cmp priv p256_n >= 0 then VInt 1L
+           else begin
+             let digest = sha256_digest msg in
+             let e0 = p256_of_be digest 0 in
+             let e =
+               if p256_cmp e0 p256_n >= 0
+               then fst (p256_sub_raw e0 p256_n) else e0
+             in
+             let h1 = p256_to_be e in
+             let v = ref (String.make 32 '\001') in
+             let k = ref (String.make 32 '\000') in
+             let hmac key data = hmac_sha256 key data in
+             k := hmac !k (!v ^ "\000" ^ priv_bytes ^ h1);
+             v := hmac !k !v;
+             k := hmac !k (!v ^ "\001" ^ priv_bytes ^ h1);
+             v := hmac !k !v;
+             let sig_rs = ref None in
+             while !sig_rs = None do
+               v := hmac !k !v;
+               let nonce = p256_of_be !v 0 in
+               if p256_is_zero nonce || p256_cmp nonce p256_n >= 0 then begin
+                 k := hmac !k (!v ^ "\000");
+                 v := hmac !k !v
+               end else begin
+                 let pt = p256_mul_pt nonce (p256_gx, p256_gy, p256_one) in
+                 (match pt with
+                  | (_, _, z) when p256_is_zero z ->
+                      k := hmac !k (!v ^ "\000");
+                      v := hmac !k !v
+                  | (x, _, z) ->
+                      let p_minus_2 = fst (p256_sub_raw p256_p
+                        (p256_of_hex
+                           "0000000000000000000000000000000000000000000000000000000000000002")) in
+                      let zinv = p256_powmod_m p256_p z p_minus_2 in
+                      let x_aff = p256_mulmod x (p256_mulmod zinv zinv) in
+                      let r =
+                        if p256_cmp x_aff p256_n >= 0
+                        then fst (p256_sub_raw x_aff p256_n) else x_aff
+                      in
+                      if p256_is_zero r then begin
+                        k := hmac !k (!v ^ "\000");
+                        v := hmac !k !v
+                      end else begin
+                        let n_minus_2 = fst (p256_sub_raw p256_n
+                          (p256_of_hex
+                             "0000000000000000000000000000000000000000000000000000000000000002")) in
+                        let kinv = p256_powmod_m p256_n nonce n_minus_2 in
+                        let s =
+                          p256_mulmod_m p256_n kinv
+                            (p256_addmod_m p256_n e
+                               (p256_mulmod_m p256_n r priv))
+                        in
+                        if p256_is_zero s then begin
+                          k := hmac !k (!v ^ "\000");
+                          v := hmac !k !v
+                        end else
+                          sig_rs := Some (p256_to_be r ^ p256_to_be s)
+                      end)
+               end
+             done;
+             (match !sig_rs with
+              | Some sig_bytes ->
+                  write_bytes it (need 3) sig_bytes;
+                  VInt 0L
+              | None -> VInt 1L)
+           end
+         with _ -> VInt 1L)
   | "sa_ecdsa_p256_verify_prehashed" ->
       if to_int64 (need 3) = 0L then VInt 1L
       else begin
