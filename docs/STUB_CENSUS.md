@@ -15,9 +15,13 @@ server 13 pending 状态机 (listen/accept/auth_next/accept/deny/
 channel_accept/channel_exec/channel write/read/send_exit/close/
 bind_close/session_close, hostkey 未加密 ed25519 文件)。
 系统 OpenSSH pubkey (query+signed) 与 SA client password
-(deny 后 accept) 双会话互通验证。ASM S0 共享传输核心已落地 (flags 仍 0 不翻): client_connect 真做
-TCP/版本交换/banner 跳过/KEXINIT 明文 packet 收发校验, kex 未实现
-返回 8, 网络/协议失败 7; 其余面仍 probe。
+(deny 后 accept) 双会话互通验证。ASM S1 已落地 (flags=1 client):
+client_connect 真做 TCP/版本交换/KEXINIT 协商校验/curve25519-sha256
+ECDH/ssh-ed25519 hostkey 验签 (H)/密钥派生 A-D/NEWKEYS/
+aes256-gcm@openssh.com seal+open packet 层; hostkey_fingerprint
+(base64 SHA256, 截断 9) 与 auth_password (service+password,
+错密 4) 及 session_close 真实现, e2e 对 interp server 12 项校验。
+ASM 其余 client 面 (keyfile/exec/sftp) 与 server 面仍 probe (S2/S3)。
 interp probe 剩余约 29 (quic18/http3 11)。
 keyring interp 已真实现 (C stub dlopen libsecret-1.so.0, 假库夹具
 19 项校验, 本机无 libsecret 时 available=0/unsupported=8 与 sci
