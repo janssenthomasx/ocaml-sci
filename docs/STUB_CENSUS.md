@@ -260,6 +260,6 @@ ASM http retry 已对齐 (wrapper+once 分流, 双路 mock 计数一致)。dtls 
 2. ~~bcrypt 原生 interp+ASM~~ 已完成
 3. ~~tls_server 原生 TLS1.3 interp+ASM~~ 已完成
 4. ~~tls_shaped 原生 interp+ASM~~ 已完成
-5. ~~ASM http retry~~ 已完成; dtls ASM 原生 1.2 分批 (B1 ctx 先行);
+5. ~~ASM http retry~~ 已完成; dtls ASM 原生 1.2 分批 (B1 ctx 已完成, accept 有效 ctx 仍 -1/supported 仍 0);
    tree_sitter/keyring ASM probe (dlopen 语义, ASM 无 dlopen);
    quic/http3 待装包批准

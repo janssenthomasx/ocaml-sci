@@ -2985,7 +2985,7 @@ let netlegacy2_src = "@const HOST = utf8:\"127.0.0.1\"\n@const MSG = utf8:\"ping
 let wsclient_src = "@const WSS = utf8:\"wss://127.0.0.1/ws\"\n@const BAD = utf8:\"http://x/\"\n@const MSG = utf8:\"hi\"\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_std_ws_client_supported(&out_supported: ptr) -> i32\n@extern sa_std_ws_client_connect(&url: ptr, url_len: u64, &out_handle: ptr) -> i32\n@extern sa_std_ws_client_add_ca_file(&path: ptr, path_len: u64) -> i32\n@extern sa_std_ws_client_send_text(handle: u64, &buf: ptr, len: u64) -> i32\n@extern sa_std_ws_client_send_binary(handle: u64, &buf: ptr, len: u64) -> i32\n@extern sa_std_ws_client_ping(handle: u64, &buf: ptr, len: u64) -> i32\n@extern sa_std_ws_client_recv(handle: u64, &out_opcode: ptr, &out_buf_handle: ptr) -> i32\n@extern sa_std_ws_client_close(handle: u64, code: u16, &reason: ptr, reason_len: u64) -> i32\n@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    sslot = alloc 8\n    r = call @sa_std_ws_client_supported(&sslot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    sv = load sslot+0 as i32\n    c = call @chk(sv, 1)\n    cnt = add cnt, c\n    !c\n    hslot = alloc 8\n    r = call @sa_std_ws_client_connect(&WSS, 18, &hslot)\n    c = call @chk(r, -5)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ws_client_connect(&BAD, 9, &hslot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ws_client_add_ca_file(&BAD, 9)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ws_client_send_text(0, &MSG, 2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ws_client_send_binary(0, &MSG, 2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ws_client_ping(0, &MSG, 2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    oslot = alloc 8\n    bslot = alloc 8\n    r = call @sa_std_ws_client_recv(0, &oslot, &bslot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_ws_client_close(0, 1000, &MSG, 2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !sslot\n    !hslot\n    !oslot\n    !bslot\n    done = eq cnt, 10\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
 let http2settings_src = "@const SETTINGS = utf8:\"{\\\"headerTableSize\\\":4096,\\\"enablePush\\\":false,\\\"initialWindowSize\\\":65535,\\\"customSettings\\\":{\\\"99\\\":7}}\"\n@const PREFACE = utf8:\"PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n\"\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_std_http2_get_packed_settings(&settings_json: ptr, settings_json_len: u64, &out_handle: ptr) -> i32\n@extern sa_std_http2_get_unpacked_settings_json(buf: ptr, buf_len: u64, &out_handle: ptr) -> i32\n@extern sa_std_http2_perform_server_handshake(input: ptr, input_len: u64, &settings_json: ptr, settings_json_len: u64, &out_bytes: ptr, &out_json: ptr) -> i32\n@extern sa_std_http2_client_request(&url: ptr, url_len: u64, &method: ptr, method_len: u64, &body: ptr, body_len: u64, &out_handle: ptr) -> i32\n@extern sa_std_http2_buffer_data(buffer: u64) -> &ptr\n@extern sa_std_http2_buffer_len(buffer: u64) -> u64\n@extern sa_std_http2_buffer_free(^buffer: u64) -> i32\n@extern sa_print_bytes(msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    pslot = alloc 8\n    r = call @sa_std_http2_get_packed_settings(&SETTINGS, 95, &pslot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    ph = load pslot+0 as i64\n    pl = call @sa_std_http2_buffer_len(ph)\n    c = call @chk(pl, 24)\n    cnt = add cnt, c\n    !c\n    pp = call @sa_std_http2_buffer_data(ph)\n    b0 = load pp+0 as u8\n    c = call @chk(b0, 0)\n    cnt = add cnt, c\n    !c\n    b1 = load pp+1 as u8\n    c = call @chk(b1, 99)\n    cnt = add cnt, c\n    !c\n    uslot = alloc 8\n    r = call @sa_std_http2_get_unpacked_settings_json(pp, pl, &uslot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    uh = load uslot+0 as i64\n    ul = call @sa_std_http2_buffer_len(uh)\n    pos = sgt ul, 50\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n    up = call @sa_std_http2_buffer_data(uh)\n    call @sa_print_bytes(up, ul)\n    r = call @sa_std_http2_buffer_free(^uh)\n    !r\n    input = alloc 64\n    i = 0\nL_COPY:\n    done_copy = eq i, 24\n    br done_copy -> L_FRAME, L_COPY1\nL_COPY1:\n    !done_copy\n    src = &PREFACE\n    sp = ptr_add src, i\n    b = load sp+0 as u8\n    dp = ptr_add input, i\n    store dp+0, b as u8\n    !sp\n    !dp\n    i = add i, 1\n    jmp L_COPY\nL_FRAME:\n    !done_copy\n    !i\n    store input+24, 0 as u8\n    store input+25, 0 as u8\n    store input+26, 6 as u8\n    store input+27, 4 as u8\n    store input+28, 0 as u8\n    store input+29, 0 as u8\n    store input+30, 0 as u8\n    store input+31, 0 as u8\n    store input+32, 0 as u8\n    store input+33, 0 as u8\n    store input+34, 3 as u8\n    store input+35, 0 as u8\n    store input+36, 0 as u8\n    store input+37, 0 as u8\n    store input+38, 100 as u8\n    bslot = alloc 8\n    jslot = alloc 8\n    r = call @sa_std_http2_perform_server_handshake(input, 39, &SETTINGS, 95, &bslot, &jslot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    bh = load bslot+0 as i64\n    bl = call @sa_std_http2_buffer_len(bh)\n    c = call @chk(bl, 42)\n    cnt = add cnt, c\n    !c\n    bp = call @sa_std_http2_buffer_data(bh)\n    b3 = load bp+3 as u8\n    c = call @chk(b3, 4)\n    cnt = add cnt, c\n    !c\n    jh = load jslot+0 as i64\n    jl = call @sa_std_http2_buffer_len(jh)\n    jp = call @sa_std_http2_buffer_data(jh)\n    call @sa_print_bytes(jp, jl)\n    r = call @sa_std_http2_buffer_free(^bh)\n    !r\n    r = call @sa_std_http2_buffer_free(^jh)\n    !r\n    r = call @sa_std_http2_buffer_free(^ph)\n    !r\n    cslot = alloc 8\n    r = call @sa_std_http2_client_request(&SETTINGS, 4, &SETTINGS, 3, &SETTINGS, 0, &cslot)\n    pos = sgt r, 0\n    c = call @chk(pos, 1)\n    !pos\n    cnt = add cnt, c\n    !c\n    !pslot\n    !uslot\n    !bslot\n    !jslot\n    !cslot\n    !input\n    done = eq cnt, 10\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(ERR_MSG, 4)\n    return 1\n"
 let unicode_src = "@const EDEC = hex:\\x65\\xcc\\x81\n@const FI = hex:\\xef\\xac\\x81\n@const JAMO = hex:\\xe1\\x84\\x80\\xe1\\x85\\xa1\n@const ARING = hex:\\xc3\\x85\n@const OHM = hex:\\xe2\\x84\\xa6\n@const ORDER = hex:\\x61\\xcc\\x95\\xcc\\x80\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_unicode_normalize(&text: ptr, text_len: u64, form: i32, &out: ptr, out_cap: u64) -> i64\n@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    buf = alloc 64\n    r = call @sa_unicode_normalize(&EDEC, 3, 0, &buf, 0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_unicode_normalize(&EDEC, 3, 0, &buf, 64)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load buf+0 as u8\n    c = call @chk(v, 195)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+1 as u8\n    c = call @chk(v, 169)\n    cnt = add cnt, c\n    !c\n    !v\n    store buf+0, 170 as u8\n    r = call @sa_unicode_normalize(&EDEC, 3, 0, &buf, 1)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load buf+0 as u8\n    c = call @chk(v, 170)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_unicode_normalize(&EDEC, 3, 1, &buf, 64)\n    c = call @chk(r, 3)\n    cnt = add cnt, c\n    !c\n    v = load buf+0 as u8\n    c = call @chk(v, 101)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+1 as u8\n    c = call @chk(v, 204)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+2 as u8\n    c = call @chk(v, 129)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_unicode_normalize(&FI, 3, 3, &buf, 64)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load buf+0 as u8\n    c = call @chk(v, 102)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+1 as u8\n    c = call @chk(v, 105)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_unicode_normalize(&FI, 3, 0, &buf, 64)\n    c = call @chk(r, 3)\n    cnt = add cnt, c\n    !c\n    v = load buf+0 as u8\n    c = call @chk(v, 239)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+1 as u8\n    c = call @chk(v, 172)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+2 as u8\n    c = call @chk(v, 129)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_unicode_normalize(&JAMO, 6, 0, &buf, 64)\n    c = call @chk(r, 3)\n    cnt = add cnt, c\n    !c\n    v = load buf+0 as u8\n    c = call @chk(v, 234)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+1 as u8\n    c = call @chk(v, 176)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+2 as u8\n    c = call @chk(v, 128)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_unicode_normalize(&ARING, 2, 1, &buf, 64)\n    c = call @chk(r, 3)\n    cnt = add cnt, c\n    !c\n    v = load buf+0 as u8\n    c = call @chk(v, 65)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+1 as u8\n    c = call @chk(v, 204)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+2 as u8\n    c = call @chk(v, 138)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_unicode_normalize(&OHM, 3, 0, &buf, 64)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load buf+0 as u8\n    c = call @chk(v, 206)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+1 as u8\n    c = call @chk(v, 169)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_unicode_normalize(&ORDER, 5, 1, &buf, 64)\n    c = call @chk(r, 5)\n    cnt = add cnt, c\n    !c\n    v = load buf+0 as u8\n    c = call @chk(v, 97)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+1 as u8\n    c = call @chk(v, 204)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+2 as u8\n    c = call @chk(v, 128)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+3 as u8\n    c = call @chk(v, 204)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+4 as u8\n    c = call @chk(v, 149)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_unicode_normalize(&ORDER, 5, 0, &buf, 64)\n    c = call @chk(r, 4)\n    cnt = add cnt, c\n    !c\n    v = load buf+0 as u8\n    c = call @chk(v, 195)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+1 as u8\n    c = call @chk(v, 160)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+2 as u8\n    c = call @chk(v, 204)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load buf+3 as u8\n    c = call @chk(v, 149)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_unicode_normalize(&buf, 0, 99, &buf, 0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !buf\n    done = eq cnt, 40\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
-let probe2_src = "@const CERT = utf8:\"cert.pem\"\n@const HOST = utf8:\"127.0.0.1\"\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_std_dtls_server_ctx_create(&cert_path: ptr, cert_path_len: u64, &key_path: ptr, key_path_len: u64, &out_ctx: ptr) -> i32\n@extern sa_std_dtls_server_ctx_free(ctx: u64) -> i32\n@extern sa_std_dtls_server_accept(ctx: u64, fd: i32, &out_ssl: ptr) -> i32\n@extern sa_std_dtls_server_read(ssl: u64, &out: ptr, cap: u64, &out_read: ptr) -> i32\n@extern sa_std_dtls_server_write(ssl: u64, &buf: ptr, len: u64, &out_written: ptr) -> i32\n@extern sa_std_dtls_server_close(ssl: u64) -> i32\n@extern sa_std_quic_endpoint_create(&out_handle: ptr) -> i32\n@extern sa_std_quic_endpoint_destroy(endpoint: u64) -> i32\n@extern sa_std_quic_client_connect(endpoint: u64, &host: ptr, host_len: u64, port: u32, &server_name: ptr, server_name_len: u64, &ca_file: ptr, ca_file_len: u64, &alpn: ptr, alpn_len: u64, &out_conn: ptr) -> i32\n@extern sa_std_quic_server_listen(endpoint: u64, port: u32, &cert_file: ptr, cert_file_len: u64, &key_file: ptr, key_file_len: u64) -> i32\n@extern sa_std_quic_server_poll(endpoint: u64, timeout_ms: u32) -> i32\n@extern sa_std_quic_server_accept(endpoint: u64, &out_conn: ptr) -> i32\n@extern sa_std_quic_conn_poll(conn: u64, timeout_ms: u32) -> i32\n@extern sa_std_quic_conn_handshake_completed(conn: u64, &out_done: ptr) -> i32\n@extern sa_std_quic_conn_close(conn: u64) -> i32\n@extern sa_std_quic_stream_open(conn: u64, &out_stream_id: ptr) -> i32\n@extern sa_std_quic_stream_write(conn: u64, stream_id: i64, &data: ptr, data_len: u64, fin: u32, &out_written: ptr) -> i32\n@extern sa_std_quic_stream_read(conn: u64, stream_id: i64, &out: ptr, out_cap: u64, &out_read: ptr, &out_fin: ptr) -> i32\n@extern sa_std_http3_session_create(&out_handle: ptr) -> i32\n@extern sa_std_http3_session_bind(session: u64, quic_conn: u64) -> i32\n@extern sa_std_http3_session_destroy(session: u64) -> i32\n@extern sa_std_http3_submit_request(session: u64, &method: ptr, method_len: u64, &authority: ptr, authority_len: u64, &path: ptr, path_len: u64, &body: ptr, body_len: u64, &out_stream_id: ptr) -> i32\n@extern sa_std_http3_server_next_request(session: u64, &out_stream_id: ptr) -> i32\n@extern sa_std_http3_request_field(session: u64, stream_id: i64, &name: ptr, name_len: u64, &out: ptr, out_cap: u64, &out_len: ptr) -> i32\n@extern sa_std_http3_submit_response(session: u64, stream_id: i64, status: u32, &body: ptr, body_len: u64) -> i32\n@extern sa_std_http3_response_status(session: u64, stream_id: i64, &out_status: ptr) -> i32\n@extern sa_std_http3_stream_read(session: u64, stream_id: i64, &out: ptr, out_cap: u64, &out_read: ptr, &out_fin: ptr) -> i32\n@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    slot = alloc 8\n    slot2 = alloc 8\n    buf = alloc 64\n    store slot+0, 77 as i64\n    r = call @sa_std_dtls_server_ctx_create(&CERT, 8, &CERT, 8, &slot)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_dtls_server_ctx_free(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_dtls_server_ctx_free(5)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_dtls_server_accept(0, 3, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_dtls_server_accept(5, 3, &slot)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_dtls_server_read(5, &buf, 64, &slot)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_dtls_server_write(0, &buf, 1, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_dtls_server_close(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_endpoint_create(&slot)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_quic_endpoint_destroy(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_endpoint_destroy(5)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_client_connect(0, &HOST, 9, 443, &HOST, 0, &HOST, 0, &HOST, 0, &slot)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_quic_server_listen(0, 443, &CERT, 8, &CERT, 8)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_server_listen(5, 0, &CERT, 8, &CERT, 8)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_server_listen(5, 443, &CERT, 8, &CERT, 8)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_server_poll(5, 0)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_server_accept(5, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_conn_poll(0, 0)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_conn_poll(5, 0)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_conn_handshake_completed(5, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_conn_close(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_stream_open(5, &slot)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, -1)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_quic_stream_write(5, 0, &buf, 1, 0, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    store slot2+0, 9 as i64\n    r = call @sa_std_quic_stream_read(5, 0, &buf, 64, &slot, &slot2)\n    c = call @chk(r, -11)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load slot2+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_http3_session_create(&slot)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_http3_session_bind(0, 5)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_http3_session_bind(5, 6)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_http3_session_destroy(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_http3_submit_request(5, &CERT, 3, &HOST, 9, &CERT, 1, &buf, 0, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, -1)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_http3_server_next_request(5, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, -1)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_http3_request_field(5, 0, &CERT, 4, &buf, 64, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_http3_submit_response(5, 0, 200, &buf, 0)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    store slot+0, 0 as i64\n    r = call @sa_std_http3_response_status(5, 0, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_http3_stream_read(5, 0, &buf, 64, &slot, &slot2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    neg = sub 0, 1\n    r = call @sa_std_quic_stream_read(0, 0, &buf, 64, &slot, &slot2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_server_listen(5, neg, &CERT, 8, &CERT, 8)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_http3_stream_read(0, 0, &buf, 64, &slot, &slot2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !neg\n    !slot\n    !slot2\n    !buf\n    done = eq cnt, 49\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+let probe2_src = "@const CERT = utf8:\"cert.pem\"\n@const HOST = utf8:\"127.0.0.1\"\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_std_dtls_server_ctx_create(&cert_path: ptr, cert_path_len: u64, &key_path: ptr, key_path_len: u64, &out_ctx: ptr) -> i32\n@extern sa_std_dtls_server_ctx_free(ctx: u64) -> i32\n@extern sa_std_dtls_server_accept(ctx: u64, fd: i32, &out_ssl: ptr) -> i32\n@extern sa_std_dtls_server_read(ssl: u64, &out: ptr, cap: u64, &out_read: ptr) -> i32\n@extern sa_std_dtls_server_write(ssl: u64, &buf: ptr, len: u64, &out_written: ptr) -> i32\n@extern sa_std_dtls_server_close(ssl: u64) -> i32\n@extern sa_std_quic_endpoint_create(&out_handle: ptr) -> i32\n@extern sa_std_quic_endpoint_destroy(endpoint: u64) -> i32\n@extern sa_std_quic_client_connect(endpoint: u64, &host: ptr, host_len: u64, port: u32, &server_name: ptr, server_name_len: u64, &ca_file: ptr, ca_file_len: u64, &alpn: ptr, alpn_len: u64, &out_conn: ptr) -> i32\n@extern sa_std_quic_server_listen(endpoint: u64, port: u32, &cert_file: ptr, cert_file_len: u64, &key_file: ptr, key_file_len: u64) -> i32\n@extern sa_std_quic_server_poll(endpoint: u64, timeout_ms: u32) -> i32\n@extern sa_std_quic_server_accept(endpoint: u64, &out_conn: ptr) -> i32\n@extern sa_std_quic_conn_poll(conn: u64, timeout_ms: u32) -> i32\n@extern sa_std_quic_conn_handshake_completed(conn: u64, &out_done: ptr) -> i32\n@extern sa_std_quic_conn_close(conn: u64) -> i32\n@extern sa_std_quic_stream_open(conn: u64, &out_stream_id: ptr) -> i32\n@extern sa_std_quic_stream_write(conn: u64, stream_id: i64, &data: ptr, data_len: u64, fin: u32, &out_written: ptr) -> i32\n@extern sa_std_quic_stream_read(conn: u64, stream_id: i64, &out: ptr, out_cap: u64, &out_read: ptr, &out_fin: ptr) -> i32\n@extern sa_std_http3_session_create(&out_handle: ptr) -> i32\n@extern sa_std_http3_session_bind(session: u64, quic_conn: u64) -> i32\n@extern sa_std_http3_session_destroy(session: u64) -> i32\n@extern sa_std_http3_submit_request(session: u64, &method: ptr, method_len: u64, &authority: ptr, authority_len: u64, &path: ptr, path_len: u64, &body: ptr, body_len: u64, &out_stream_id: ptr) -> i32\n@extern sa_std_http3_server_next_request(session: u64, &out_stream_id: ptr) -> i32\n@extern sa_std_http3_request_field(session: u64, stream_id: i64, &name: ptr, name_len: u64, &out: ptr, out_cap: u64, &out_len: ptr) -> i32\n@extern sa_std_http3_submit_response(session: u64, stream_id: i64, status: u32, &body: ptr, body_len: u64) -> i32\n@extern sa_std_http3_response_status(session: u64, stream_id: i64, &out_status: ptr) -> i32\n@extern sa_std_http3_stream_read(session: u64, stream_id: i64, &out: ptr, out_cap: u64, &out_read: ptr, &out_fin: ptr) -> i32\n@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    slot = alloc 8\n    slot2 = alloc 8\n    buf = alloc 64\n    store slot+0, 77 as i64\n    r = call @sa_std_dtls_server_ctx_create(&CERT, 8, &CERT, 8, &slot)\n    c = call @chk(r, -5)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_dtls_server_ctx_free(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_dtls_server_ctx_free(5)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_dtls_server_accept(0, 3, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_dtls_server_accept(5, 3, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_dtls_server_read(5, &buf, 64, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_dtls_server_write(0, &buf, 1, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_dtls_server_close(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_endpoint_create(&slot)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_quic_endpoint_destroy(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_endpoint_destroy(5)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_client_connect(0, &HOST, 9, 443, &HOST, 0, &HOST, 0, &HOST, 0, &slot)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_quic_server_listen(0, 443, &CERT, 8, &CERT, 8)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_server_listen(5, 0, &CERT, 8, &CERT, 8)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_server_listen(5, 443, &CERT, 8, &CERT, 8)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_server_poll(5, 0)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_server_accept(5, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_conn_poll(0, 0)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_conn_poll(5, 0)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_conn_handshake_completed(5, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_conn_close(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_stream_open(5, &slot)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, -1)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_quic_stream_write(5, 0, &buf, 1, 0, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    store slot2+0, 9 as i64\n    r = call @sa_std_quic_stream_read(5, 0, &buf, 64, &slot, &slot2)\n    c = call @chk(r, -11)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    v = load slot2+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_http3_session_create(&slot)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_http3_session_bind(0, 5)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_http3_session_bind(5, 6)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_http3_session_destroy(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_http3_submit_request(5, &CERT, 3, &HOST, 9, &CERT, 1, &buf, 0, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, -1)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_http3_server_next_request(5, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, -1)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_http3_request_field(5, 0, &CERT, 4, &buf, 64, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_http3_submit_response(5, 0, 200, &buf, 0)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    store slot+0, 0 as i64\n    r = call @sa_std_http3_response_status(5, 0, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_std_http3_stream_read(5, 0, &buf, 64, &slot, &slot2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    neg = sub 0, 1\n    r = call @sa_std_quic_stream_read(0, 0, &buf, 64, &slot, &slot2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_quic_server_listen(5, neg, &CERT, 8, &CERT, 8)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_http3_stream_read(0, 0, &buf, 64, &slot, &slot2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !neg\n    !slot\n    !slot2\n    !buf\n    done = eq cnt, 49\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
 let bcrypt_src = "@const PW = utf8:\"hello-cxu\"\n@const BADPW = utf8:\"wrong\"\n@const HASH = utf8:\"$2b$12$l0qFXIqXQKrXFMWfD8IOVu2.nCr6QMIzWrhPXFuLt5LnCN1e6/QWe\"\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_bcrypt_hash(&pw: ptr, pw_len: u64, cost: u32, &out: ptr, cap: u64, &out_len: ptr) -> i32\n@extern sa_bcrypt_verify(&pw: ptr, pw_len: u64, &hash: ptr, hash_len: u64, &out_match: ptr) -> i32\n@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    slot = alloc 8\n    out = alloc 128\n    r = call @sa_bcrypt_verify(&PW, 9, &HASH, 60, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i32\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_bcrypt_verify(&BADPW, 5, &HASH, 60, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i32\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_bcrypt_hash(&PW, 9, 4, &out, 128, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 60)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_bcrypt_verify(&PW, 9, &out, 60, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i32\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_bcrypt_hash(&PW, 9, 3, &out, 128, &slot)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_bcrypt_hash(&PW, 9, 4, &out, 10, &slot)\n    c = call @chk(r, 9)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 60)\n    cnt = add cnt, c\n    !c\n    !v\n    r = call @sa_bcrypt_verify(&PW, 9, &HASH, 59, &slot)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    !slot\n    !out\n    done = eq cnt, 12\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
 
 let tlssrvctx_src = {|@const EC_CERT = utf8:"-----BEGIN CERTIFICATE-----\nMIIBfjCCASOgAwIBAgIUT4Ku5UxUX+1evlGMkivJGIdlaqIwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxNjE3NDYxOFoXDTI2MTIxODE3\nNDYxOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAECEYDa33SbHdtQUID+XyFe7WpvwoHRdQftUlliCO3srElEPXMz9NSgrR0\nO8xRmf6AGbdfQiNBKAM0DHJULJDSk6NTMFEwHQYDVR0OBBYEFFvCOVd4z+PNZkHf\nvc0KH2SbeAC0MB8GA1UdIwQYMBaAFFvCOVd4z+PNZkHfvc0KH2SbeAC0MA8GA1Ud\nEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhALHqvwZJJSyF/KaaYFLk0ukz\nACpjjvVZedNjgTqMuT9MAiEA6BHqU3eApXz7VApUNa8oGIItzEYsJay1NLJ8aO/F\n4Es=\n-----END CERTIFICATE-----\n"
@@ -4795,22 +4795,9 @@ let test_interp () =
   expect_run "netx" netx_src 0 "ok\n";
   expect_run "wslen" wslen_src 0 "ok\n";
   expect_run "unicode normalize" unicode_src 0 "ok\n";
-  (* dtls is a real stack in interp (missing cert file -> -5,
-     unknown handles -> -22); ASM keeps probe semantics (-1) *)
-  expect_run "dtls quic http3 probe"
-    (str_replace_all
-       (str_replace_all
-          (str_replace_all
-             (str_replace_all probe2_src
-                "sa_std_dtls_server_ctx_create(&CERT, 8, &CERT, 8, &slot)\n    c = call @chk(r, -1)"
-                "sa_std_dtls_server_ctx_create(&CERT, 8, &CERT, 8, &slot)\n    c = call @chk(r, -5)")
-             "sa_std_dtls_server_ctx_free(5)\n    c = call @chk(r, -1)"
-             "sa_std_dtls_server_ctx_free(5)\n    c = call @chk(r, -22)")
-          "sa_std_dtls_server_accept(5, 3, &slot)\n    c = call @chk(r, -1)"
-          "sa_std_dtls_server_accept(5, 3, &slot)\n    c = call @chk(r, -22)")
-       "sa_std_dtls_server_read(5, &buf, 64, &slot)\n    c = call @chk(r, -1)"
-       "sa_std_dtls_server_read(5, &buf, 64, &slot)\n    c = call @chk(r, -22)")
-    0 "ok\n";
+  (* dtls ctx create/free real in both backends (B1); accept of a
+     valid ctx still -1 in ASM, interp would handshake *)
+  expect_run "dtls quic http3 probe" probe2_src 0 "ok\n";
   expect_run "tls probe" probe3_src 0 "ok\n";
   expect_run "tls server ctx" tlssrvctx_src 0 "ok\n";
   expect_run "tls server/shaped only" tls_only_src 0 "ok\n";
@@ -12651,6 +12638,165 @@ let test_tls_server () =
   end
 
 
+
+(* DTLS B1 ctx: create/free real in both backends, tls/dtls handle
+   namespaces isolated, accept of valid ctx with fd<0 -> -22. *)
+let dtls_ctx_src_template = {|
+@const CERT = utf8:"CERTPATH_PLACEHOLDER"
+@const KEY = utf8:"KEYPATH_PLACEHOLDER"
+@const MISSING = utf8:"/nonexistent/nope.pem"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_dtls_server_ctx_create(&cert_path: ptr, cert_path_len: u64, &key_path: ptr, key_path_len: u64, &out_ctx: ptr) -> i32
+@extern sa_std_dtls_server_ctx_free(ctx: u64) -> i32
+@extern sa_std_dtls_server_accept(ctx: u64, fd: i32, &out_ssl: ptr) -> i32
+@extern sa_std_tls_server_ctx_free(ctx: u64) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 8
+    slot2 = alloc 8
+    store slot+0, 77 as i64
+    r = call @sa_std_dtls_server_ctx_create(&MISSING, 21, &KEY, KEYLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, -5)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_dtls_server_ctx_create(&CERT, 4096, &KEY, KEYLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_dtls_server_ctx_create(&CERT, CERTLEN_PLACEHOLDER, &KEY, KEYLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    ctx = load slot+0 as i64
+    big = gt ctx, 0
+    c = call @chk(big, 1)
+    cnt = add cnt, c
+    !c
+    !big
+    neg = sub 0, 1
+    store slot2+0, 77 as i64
+    r = call @sa_std_dtls_server_accept(ctx, neg, &slot2)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    v = load slot2+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    !neg
+    r = call @sa_std_tls_server_ctx_free(ctx)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_dtls_server_ctx_free(ctx)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_dtls_server_ctx_free(ctx)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !ctx
+    !slot
+    !slot2
+    done = eq cnt, 10
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+
+let test_dtls_ctx () =
+  let replace_all s pat rep =
+    let buf = Buffer.create (String.length s) in
+    let plen = String.length pat in
+    let rec go i =
+      if i < String.length s then begin
+        if i + plen <= String.length s && String.sub s i plen = pat
+        then begin Buffer.add_string buf rep; go (i + plen) end
+        else begin Buffer.add_char buf s.[i]; go (i + 1) end
+      end
+    in
+    go 0; Buffer.contents buf
+  in
+  let dir = Filename.temp_file "dtlsctx" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let cert = Filename.concat dir "cert.pem" in
+  let key = Filename.concat dir "key.pem" in
+  let gen =
+    Sys.command
+      (Printf.sprintf
+         "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+          -keyout %s -out %s -days 2 -nodes -subj /CN=localhost \
+          2>/dev/null" key cert)
+  in
+  if gen <> 0 then report "dtls ctx" false "openssl cert gen failed"
+  else begin
+    let src =
+      dtls_ctx_src_template
+      |> (fun s -> replace_all s "CERTPATH_PLACEHOLDER" cert)
+      |> (fun s -> replace_all s "CERTLEN_PLACEHOLDER"
+             (string_of_int (String.length cert)))
+      |> (fun s -> replace_all s "KEYPATH_PLACEHOLDER" key)
+      |> (fun s -> replace_all s "KEYLEN_PLACEHOLDER"
+             (string_of_int (String.length key)))
+    in
+    (try expect_run "dtls ctx interp" src 0 "ok\n"
+     with e -> report "dtls ctx interp" false (Printexc.to_string e));
+    (try
+       let m = Compile.load_source ~filename:"<dtls-ctx>" src in
+       ignore (Compile.verify m);
+       let spath = Filename.concat dir "dtls.s" in
+       let opath = Filename.concat dir "dtls.o" in
+       let bpath = Filename.concat dir "dtls.bin" in
+       let oc = open_out spath in
+       output_string oc (Emit_asm.emit_asm m);
+       close_out oc;
+       let build =
+         Sys.command
+           (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+       in
+       if build <> 0 then report "dtls ctx asm" false "as/ld failed"
+       else begin
+         let ic = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+         let buf = Buffer.create 64 in
+         (try while true do Buffer.add_channel buf ic 128 done
+          with End_of_file -> ());
+         let status = Unix.close_process_in ic in
+         let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+         report "dtls ctx asm"
+           (code = 0 && Buffer.contents buf = "ok\n")
+           (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+       end
+     with e -> report "dtls ctx asm" false (Printexc.to_string e))
+  end
+
 (* ASM tls_server S2 e2e: native binary + python ssl client, verified
    chain + server-priority ALPN + echo, for RSA / EC P-256 / Ed25519. *)
 let test_tls_server_asm () =
@@ -19093,6 +19239,7 @@ let () =
   test_wss_client ();
   test_tls_server ();
   test_tls_server_asm ();
+  test_dtls_ctx ();
   test_tls_mtls ();
   test_tls_shaped ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
