@@ -95,6 +95,7 @@ type interp = {
   cb_queue : (tvalue * float) Queue.t;
   chans : (int, (int64 * int64) Queue.t) Hashtbl.t;
   tasks_done : (int, bool) Hashtbl.t;
+  thread_results : (int, int64) Hashtbl.t;
   mutexes : (int, bool) Hashtbl.t;
   waitgroups : (int, int ref) Hashtbl.t;
   globals_u64 : (string, int64) Hashtbl.t;
@@ -139,6 +140,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       cb_queue = Queue.create ();
       chans = Hashtbl.create 8;
       tasks_done = Hashtbl.create 8;
+      thread_results = Hashtbl.create 8;
       mutexes = Hashtbl.create 8;
       waitgroups = Hashtbl.create 8;
       globals_u64 = Hashtbl.create 8;
@@ -2438,13 +2440,26 @@ and call_builtin it name args =
          thread that finishes before join *)
       let entry = need 0 in
       let arg = need 1 in
-      (match entry with
-       | VFn name -> ignore (call_by_name it name [ arg ])
-       | _ -> ());
+      let result =
+        match entry with
+        | VFn name -> to_int64 (call_by_name it name [ arg ])
+        | _ -> 0L
+      in
       let h = !(it.next_handle) in
       incr it.next_handle;
+      Hashtbl.replace it.thread_results h result;
       VInt (Int64.of_int h)
-  | "sa_pthread_join" -> VInt 0L
+  | "sa_pthread_join" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let result =
+        match Hashtbl.find_opt it.thread_results h with
+        | Some v -> v
+        | None -> 0L
+      in
+      (match arg 1 with
+       | Some ptr -> mem_store it ptr U64 (VInt result)
+       | None -> ());
+      VInt 0L
   | "pthread_drop" -> VVoid
   | "fd_open" -> VInt 3L
   | "fd_read" -> VInt 3L
@@ -3106,6 +3121,36 @@ and call_builtin it name args =
            Hashtbl.remove it.blocks gid
        | None -> ());
       VVoid
+  | "pthread_spawn_detached" ->
+      let entry = need 0 in
+      let arg = need 1 in
+      (match entry with
+       | VFn name -> ignore (call_by_name it name [ arg ])
+       | _ -> ());
+      VInt 0L
+  | "sa_thread_current_id" ->
+      VInt (Int64.of_int (Unix.getpid ()))
+  | "sa_thread_yield_now" -> VInt 0L
+  | "sa_thread_as_pthread_t" | "sa_thread_into_pthread_t" ->
+      let h = to_int64 (need 0) in
+      mem_store it (need 1) U64 (VInt (if h = 0L then 0L else h));
+      VInt (if h = 0L then 2L else 0L)
+  | "sa_thread_raw_pthread_join" ->
+      let raw = to_int64 (need 0) in
+      let raw_i = Int64.to_int raw in
+      (match arg 1 with
+       | Some ptr -> mem_store it ptr U32 (VInt 0L)
+       | None -> ());
+      if raw = 0L then VInt 2L
+      else
+        (match Hashtbl.find_opt it.thread_results raw_i with
+         | None -> VInt 2L
+         | Some result ->
+             (match arg 1 with
+              | Some ptr -> mem_store it ptr U32 (VInt result)
+              | None -> ());
+             Hashtbl.remove it.thread_results raw_i;
+             VInt 0L)
   | "sa_time_instant_ns" -> VInt (monotonic_ns ())
   | "sa_time_unix_s" ->
       VInt (Int64.of_float (floor (Unix.gettimeofday ())))

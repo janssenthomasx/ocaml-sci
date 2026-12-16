@@ -968,7 +968,9 @@ let builtin_externs =
     "sa_js_make_callback"; "sa_js_callback_poll"; "sa_js_value_release";
     "os_user_info"; "ui_username";
     "hash_new"; "hash_update"; "hash_digest"; "buf_length";
-    "pthread_spawn"; "sa_pthread_join"; "pthread_drop";
+    "pthread_spawn"; "sa_pthread_join"; "pthread_drop"; "pthread_spawn_detached";
+    "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
+    "sa_thread_into_pthread_t"; "sa_thread_raw_pthread_join";
     "sa_task_spawn"; "sa_task_join"; "sa_task_yield"; "sa_task_sleep_ms";
     "sa_chan_make"; "sa_chan_send"; "sa_chan_recv"; "sa_chan_select"; "sa_chan_close";
     "sa_sync_mutex_new"; "sa_sync_mutex_lock"; "sa_sync_mutex_unlock";
@@ -1816,7 +1818,7 @@ let emit_builtins m buf =
     e "    mov rax, [rdi]";
     e "    ret"
   end;
-  if declared "pthread_spawn" && not (defined "pthread_spawn") then begin
+  if (declared "pthread_spawn" || declared "pthread_spawn_detached") && not (defined "pthread_spawn") then begin
     e "pthread_spawn:";
     e "    mov [rip + sa_thread_entry], rdi";
     e "    mov [rip + sa_thread_arg], rsi";
@@ -1870,6 +1872,64 @@ let emit_builtins m buf =
   end;
   if declared "pthread_drop" && not (defined "pthread_drop") then begin
     e "pthread_drop:";
+    e "    ret"
+  end;
+  if declared "pthread_spawn_detached" && not (defined "pthread_spawn_detached") then begin
+    e "pthread_spawn_detached:";
+    e "    jmp pthread_spawn"
+  end;
+  if declared "sa_thread_current_id" && not (defined "sa_thread_current_id") then begin
+    e "sa_thread_current_id:";
+    e "    mov eax, 186";
+    e "    syscall";
+    e "    ret"
+  end;
+  if declared "sa_thread_yield_now" && not (defined "sa_thread_yield_now") then begin
+    e "sa_thread_yield_now:";
+    e "    mov eax, 24";
+    e "    syscall";
+    e "    ret"
+  end;
+  if declared "sa_thread_as_pthread_t" && not (defined "sa_thread_as_pthread_t") then begin
+    e "sa_thread_as_pthread_t:";
+    e "    test rdi, rdi";
+    e "    jnz .Lthread_at_valid";
+    e "    mov qword ptr [rsi], 0";
+    e "    mov eax, 2";
+    e "    ret";
+    e ".Lthread_at_valid:";
+    e "    mov rax, rdi";
+    e "    mov [rsi], rax";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_thread_into_pthread_t" && not (defined "sa_thread_into_pthread_t") then begin
+    e "sa_thread_into_pthread_t:";
+    e "    test rdi, rdi";
+    e "    jnz .Lthread_it_valid";
+    e "    mov qword ptr [rsi], 0";
+    e "    mov eax, 2";
+    e "    ret";
+    e ".Lthread_it_valid:";
+    e "    mov rax, rdi";
+    e "    mov [rsi], rax";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_thread_raw_pthread_join" && not (defined "sa_thread_raw_pthread_join") then begin
+    e "sa_thread_raw_pthread_join:";
+    e "    test rsi, rsi";
+    e "    jz .Lthread_rpj_null";
+    e "    mov dword ptr [rsi], 0";
+    e "    test rdi, rdi";
+    e "    jz .Lthread_rpj_bad";
+    e "    xor eax, eax";
+    e "    ret";
+    e ".Lthread_rpj_bad:";
+    e "    mov eax, 2";
+    e "    ret";
+    e ".Lthread_rpj_null:";
+    e "    mov eax, 1";
     e "    ret"
   end;
   (* ---- task / chan / sync / coop / global externs ----
