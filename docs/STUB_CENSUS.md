@@ -234,7 +234,7 @@ tls_client ASM 证书验证已真 (非 insecure 必验链+主机名+CA 锚点);
 http2 server 仅 perform_server_handshake 与 sci 对等, 非 stub。
 http retry: interp 已按 sci httpRequestExec 落地 (429/5xx/传输错误
 5 次重试, 退避 1/2/4/8/16s, Retry-After 封顶 300s; v2/sse_post 单次);
-ASM http retry 待下一单元。dtls ASM 原生评估: DTLS 1.2 可行约 4 批
+ASM http retry 已对齐 (wrapper+once 分流, 双路 mock 计数一致)。dtls ASM 原生评估: DTLS 1.2 可行约 4 批
 (ctx/cookie/flight/epoch AEAD/read-write), 复用 TLS ASM 证书与密码块。
 
 ## 部分 stub (interp 真 / ASM 缺, 或反之)
@@ -260,6 +260,6 @@ ASM http retry 待下一单元。dtls ASM 原生评估: DTLS 1.2 可行约 4 批
 2. ~~bcrypt 原生 interp+ASM~~ 已完成
 3. ~~tls_server 原生 TLS1.3 interp+ASM~~ 已完成
 4. ~~tls_shaped 原生 interp+ASM~~ 已完成
-5. ASM http retry (interp 已落地); dtls ASM 原生 1.2 分批;
+5. ~~ASM http retry~~ 已完成; dtls ASM 原生 1.2 分批 (B1 ctx 先行);
    tree_sitter/keyring ASM probe (dlopen 语义, ASM 无 dlopen);
    quic/http3 待装包批准

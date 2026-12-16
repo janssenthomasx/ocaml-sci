@@ -11731,7 +11731,7 @@ let test_http_retry () =
     |> (fun s -> replace_all s "MISSING_LEN" (string_of_int (String.length missing)))
     |> (fun s -> replace_all s "SSE_LEN" (string_of_int (String.length sse)))
   in
-  (try expect_run "http retry interp" src 0 "retry-oknopehi"
+  (try expect_run "http retry interp" src 0 "retry-oknopehi\nhi"
    with e -> report "http retry interp" false (Printexc.to_string e));
   let got =
     try
@@ -11744,6 +11744,71 @@ let test_http_retry () =
   in
   report "http retry counts" (got = "/flaky=2\n/missing=1\n/sse=2\n")
     (Printf.sprintf "counts=[%s]" got);
+  (* ASM twin: same source through emit_asm + as/ld against a fresh
+     mock; retry wrapper must produce identical counts/output *)
+  (try
+     let counts2 = Filename.concat dir "counts2.txt" in
+     let (rd2, wr2) = Unix.pipe () in
+     let pid2 =
+       Unix.create_process "python3" [| "python3"; script; counts2 |]
+         Unix.stdin wr2 Unix.stderr
+     in
+     Unix.close wr2;
+     let ic2 = Unix.in_channel_of_descr rd2 in
+     let port2 = (try input_line ic2 with _ -> "0") in
+     let base2 = "http://127.0.0.1:" ^ port2 in
+     let flaky2 = base2 ^ "/flaky" in
+     let missing2 = base2 ^ "/missing" in
+     let sse2 = base2 ^ "/sse" in
+     let src2 =
+       http_retry_src_template
+       |> (fun s -> replace_all s "FLAKY_URL" flaky2)
+       |> (fun s -> replace_all s "MISSING_URL" missing2)
+       |> (fun s -> replace_all s "SSE_URL" sse2)
+       |> (fun s -> replace_all s "FLAKY_LEN" (string_of_int (String.length flaky2)))
+       |> (fun s -> replace_all s "MISSING_LEN" (string_of_int (String.length missing2)))
+       |> (fun s -> replace_all s "SSE_LEN" (string_of_int (String.length sse2)))
+     in
+     let m = Compile.load_source ~filename:"<asm-retry>" src2 in
+     ignore (Compile.verify m);
+     let spath = Filename.concat dir "retry.s" in
+     let opath = Filename.concat dir "retry.o" in
+     let bpath = Filename.concat dir "retry.bin" in
+     let oc2 = open_out spath in
+     output_string oc2 (Emit_asm.emit_asm m);
+     close_out oc2;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+     in
+     if build <> 0 then report "http retry asm" false "as/ld failed"
+     else begin
+       let ic3 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+       let buf = Buffer.create 64 in
+       (try while true do Buffer.add_channel buf ic3 128 done
+        with End_of_file -> ());
+       let status = Unix.close_process_in ic3 in
+       let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+       report "http retry asm"
+         (code = 0 && Buffer.contents buf = "retry-oknopehi\nhi")
+         (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf));
+       let got2 =
+         try
+           let ic4 = open_in counts2 in
+           let b = Buffer.create 64 in
+           (try while true do Buffer.add_channel b ic4 64 done
+            with End_of_file -> ());
+           close_in ic4; Buffer.contents b
+         with _ -> ""
+       in
+       report "http retry asm counts"
+         (got2 = "/flaky=2\n/missing=1\n/sse=2\n")
+         (Printf.sprintf "counts=[%s]" got2)
+     end;
+     (try Unix.kill pid2 Sys.sigkill with _ -> ());
+     (try ignore (Unix.waitpid [] pid2) with _ -> ());
+     (try close_in ic2 with _ -> ())
+   with e -> report "http retry asm" false (Printexc.to_string e));
   (try Unix.kill pid Sys.sigkill with _ -> ());
   (try ignore (Unix.waitpid [] pid) with _ -> ());
   (try close_in ic with _ -> ())

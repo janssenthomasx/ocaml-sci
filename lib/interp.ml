@@ -27940,7 +27940,7 @@ and call_builtin it name args =
                        | Some "response.output_text.delta" ->
                            (match jstr (jget root "delta") with
                             | Some ds ->
-                                print_string ds; flush stdout;
+                                it.stdout_cb ds;
                                 Buffer.add_string text ds
                             | None -> ())
                        | Some "response.reasoning_summary_text.delta"
@@ -27994,7 +27994,7 @@ and call_builtin it name args =
                             | Some delta ->
                                 (match jstr (jget delta "content") with
                                  | Some cs ->
-                                     print_string cs; flush stdout;
+                                     it.stdout_cb cs;
                                      Buffer.add_string text cs
                                  | None -> ());
                                 (match jstr (jget delta "reasoning") with
@@ -28107,7 +28107,7 @@ and call_builtin it name args =
                  (fun (_, cid, nm, args) ->
                    if nm <> "" then calls := !calls @ [ (cid, nm, !args) ])
                  !active;
-               print_string "\n"; flush stdout;
+               it.stdout_cb "\n";
                let escape s =
                  let buf = Buffer.create (String.length s + 8) in
                  String.iter
