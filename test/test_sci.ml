@@ -2022,6 +2022,154 @@ let test_asm_e2e () =
              return 1\n\
          ",
          0, "ok\n");
+        ("netlegacy",
+         prelude ^
+         "@extern sa_std_net_tcp_listen(&host: ptr, host_len: u64, port: u32, &out_handle: ptr, &out_bound_port: ptr) -> i32\n\
+         @extern sa_std_net_tcp_connect(&host: ptr, host_len: u64, port: u32, &out_handle: ptr) -> i32\n\
+         @extern sa_std_net_tcp_accept(listener: u64, &out_handle: ptr) -> i32\n\
+         @extern sa_net_tcp_stream_peer_addr(stream: u64) -> i32\n\
+         @extern sa_std_net_udp_bind(&host: ptr, host_len: u64, port: u32, &out_handle: ptr) -> i32\n\
+         @extern sa_net_udp_set_multicast_loop_v4(socket: u64, enabled: i32) -> i32\n\
+         @extern sa_net_udp_set_multicast_ttl_v4(socket: u64, ttl: u32) -> i32\n\
+         @extern sa_std_net_udp_multicast_loop_v4(socket: u64, &out_enabled: ptr) -> i32\n\
+         @extern sa_std_net_udp_multicast_ttl_v4(socket: u64, &out_ttl: ptr) -> i32\n\
+         @const HOST = utf8:\"127.0.0.1\"\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @chknz(v: i64) -> i64:\n\
+         L_E:\n\
+             ok = ne v, 0\n\
+             !v\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @ffi_wrapper main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             slot = alloc 8\n\
+             slot2 = alloc 8\n\
+             st = call @sa_net_tcp_stream_peer_addr(0)\n\
+             c = call @chknz(st)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_std_net_tcp_listen(&HOST, 9, 0, &slot, &slot2)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             lst = load slot+0 as u64\n\
+             port = load slot2+0 as i64\n\
+             c = call @chknz(port)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_std_net_tcp_connect(&HOST, 9, port, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             cli = load slot+0 as u64\n\
+             st = call @sa_std_net_tcp_accept(lst, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             acc = load slot+0 as u64\n\
+             pa = call @sa_net_tcp_stream_peer_addr(cli)\n\
+             c = call @chknz(pa)\n\
+             cnt = add cnt, c\n\
+             !pa\n\
+             !c\n\
+             pa = call @sa_net_tcp_stream_peer_addr(acc)\n\
+             c = call @chknz(pa)\n\
+             cnt = add cnt, c\n\
+             !pa\n\
+             !c\n\
+             st = call @sa_std_net_udp_bind(&HOST, 9, 0, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             udp = load slot+0 as u64\n\
+             st = call @sa_net_udp_set_multicast_loop_v4(udp, 1)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_std_net_udp_multicast_loop_v4(udp, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 1)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_net_udp_set_multicast_ttl_v4(udp, 7)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_std_net_udp_multicast_ttl_v4(udp, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 7)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_net_udp_set_multicast_loop_v4(udp, 0)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_std_net_udp_multicast_loop_v4(udp, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             !udp\n\
+             !acc\n\
+             !cli\n\
+             !lst\n\
+             !port\n\
+             !slot2\n\
+             !slot\n\
+             ok = eq cnt, 17\n\
+             !cnt\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "ok\n");
         ]
     in
     List.iter

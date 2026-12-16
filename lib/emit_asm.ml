@@ -1247,6 +1247,7 @@ let builtin_externs =
     "sa_net_tcp_listener_local_addr";
     "sa_net_tcp_stream_close";
     "sa_net_tcp_stream_flush";
+    "sa_net_tcp_stream_peer_addr";
     "sa_net_tcp_stream_peek";
     "sa_net_tcp_stream_read";
     "sa_net_tcp_stream_read_exact";
@@ -1271,6 +1272,8 @@ let builtin_externs =
     "sa_net_udp_send";
     "sa_net_udp_send_to";
     "sa_net_udp_set_broadcast";
+    "sa_net_udp_set_multicast_loop_v4";
+    "sa_net_udp_set_multicast_ttl_v4";
     "sa_net_udp_set_nonblocking";
     "sa_net_udp_set_read_timeout";
     "sa_net_udp_set_ttl";
@@ -24310,7 +24313,10 @@ let emit_builtins m buf =
     e "    ret"
   end;
   (* ---- ASM net family helpers ---- *)
-  if List.exists (fun n -> declared n && not (defined n))
+  if List.exists (fun fs -> (Util.starts_with fs.fname "sa_net_" ||
+                             Util.starts_with fs.fname "sa_std_net_") &&
+                            not (defined fs.fname)) m.sigs ||
+     List.exists (fun n -> declared n && not (defined n))
        [ "sa_net_ipv4_parse_ascii"; "sa_net_ipv6_parse_ascii";
          "sa_net_socket_addr_v4_parse_ascii";
          "sa_net_socket_addr_v6_parse_ascii";
@@ -24625,7 +24631,10 @@ let emit_builtins m buf =
     e "    add rsp, 72";
     e "    ret"
   end;
-  if List.exists (fun n -> declared n && not (defined n))
+  if List.exists (fun fs -> (Util.starts_with fs.fname "sa_net_" ||
+                             Util.starts_with fs.fname "sa_std_net_") &&
+                            not (defined fs.fname)) m.sigs ||
+     List.exists (fun n -> declared n && not (defined n))
        [ "sa_net_ipv6_parse_ascii"; "sa_net_socket_addr_v6_parse_ascii";
          "sa_net_ipv6_format_ascii"; "sa_net_socket_addr_v6_format_ascii";
          "sa_std_net_to_socket_addr_first";
@@ -24918,7 +24927,10 @@ let emit_builtins m buf =
     e "    add rsp, 320";
     e "    ret"
   end;
-  if List.exists (fun n -> declared n && not (defined n))
+  if List.exists (fun fs -> (Util.starts_with fs.fname "sa_net_" ||
+                             Util.starts_with fs.fname "sa_std_net_") &&
+                            not (defined fs.fname)) m.sigs ||
+     List.exists (fun n -> declared n && not (defined n))
        [ "sa_net_ipv6_format_ascii"; "sa_net_socket_addr_v6_format_ascii";
          "sa_net_ipv4_format_ascii"; "sa_net_socket_addr_v4_format_ascii" ]
   then begin
@@ -25590,7 +25602,10 @@ let emit_builtins m buf =
     e "    xor eax, eax";
     e "    ret"
   end;
-  if List.exists (fun n -> declared n && not (defined n))
+  if List.exists (fun fs -> (Util.starts_with fs.fname "sa_net_" ||
+                             Util.starts_with fs.fname "sa_std_net_") &&
+                            not (defined fs.fname)) m.sigs ||
+     List.exists (fun n -> declared n && not (defined n))
        [ "sa_std_net_to_socket_addr_first";
          "sa_std_net_to_socket_addr_list"; "sa_std_net_addr_list_next";
          "sa_std_net_addr_list_remaining"; "sa_std_net_addr_list_reset";
@@ -26394,6 +26409,9 @@ let emit_builtins m buf =
          "sa_net_udp_set_read_timeout"; "sa_net_udp_set_write_timeout";
          "sa_net_udp_set_nonblocking"; "sa_net_udp_set_broadcast";
          "sa_net_udp_set_ttl"; "sa_net_udp_local_addr";
+         "sa_net_tcp_stream_peer_addr";
+         "sa_net_udp_set_multicast_loop_v4";
+         "sa_net_udp_set_multicast_ttl_v4";
          "sa_std_net_socket_setsockopt";
          "sa_std_net_socket_getsockopt";
          "sa_std_net_socket_setsockopt_int";
@@ -27825,6 +27843,37 @@ let emit_builtins m buf =
        end)
     [ ("sa_std_net_tcp_stream_local_addr", 51);
       ("sa_std_net_tcp_stream_peer_addr", 52) ];
+  (* legacy sa_net_tcp_stream_peer_addr: returns the addr handle
+     truncated to i32, or the positive error status (sci net.zig) *)
+  if declared "sa_net_tcp_stream_peer_addr" && not (defined "sa_net_tcp_stream_peer_addr") then begin
+    e "sa_net_tcp_stream_peer_addr:";
+    e "    sub rsp, 512";
+    e "    mov [rsp], rdi";
+    e "    call .Lsa_net_fd";
+    e "    mov rdi, rax";
+    e "    lea rsi, [rsp+128]";
+    e "    lea rdx, [rsp+120]";
+    e "    mov qword ptr [rsp+120], 128";
+    e "    mov eax, 52";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lnbpeer_map";
+    e "    lea rdi, [rsp+128]";
+    e "    mov rsi, [rsp+120]";
+    e "    call .Lsa_net_sa_to_addr";
+    e "    test rax, rax";
+    e "    jz .Lnbpeer_err6";
+    e "    add rsp, 512";
+    e "    ret";
+    e ".Lnbpeer_map:";
+    e "    call .Lsa_net_map_err";
+    e "    add rsp, 512";
+    e "    ret";
+    e ".Lnbpeer_err6:";
+    e "    mov eax, 6";
+    e "    add rsp, 512";
+    e "    ret"
+  end;
   List.iter
     (fun nm ->
        if declared nm && not (defined nm) then begin
@@ -27939,7 +27988,9 @@ let emit_builtins m buf =
       ("sa_std_net_udp_set_recv_buffer_size", 24, 1, 8);
       ("sa_std_net_udp_set_send_buffer_size", 32, 1, 7);
       ("sa_std_net_udp_set_multicast_loop_v4", 120, 0, 34);
+      ("sa_net_udp_set_multicast_loop_v4", 120, 0, 34);
       ("sa_std_net_udp_set_multicast_ttl_v4", 128, 0, 33);
+      ("sa_net_udp_set_multicast_ttl_v4", 128, 0, 33);
       ("sa_std_net_udp_set_multicast_loop_v6", 136, 41, 35);
       ("sa_std_net_udp_set_multicast_hops_v6", 144, 41, 36);
       ("sa_std_net_udp_set_only_v6", 152, 41, 26) ];

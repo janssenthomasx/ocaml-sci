@@ -8065,13 +8065,13 @@ and call_builtin it name args =
   | "sa_std_net_udp_join_multicast_v4" | "sa_std_net_udp_leave_multicast_v4"
   | "sa_std_net_udp_join_multicast_v6" | "sa_std_net_udp_leave_multicast_v6" ->
       VInt 0L
-  | "sa_std_net_udp_set_multicast_loop_v4" ->
+  | "sa_std_net_udp_set_multicast_loop_v4" | "sa_net_udp_set_multicast_loop_v4" ->
       net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "mloop4" (to_int64 (need 1));
       VInt 0L
   | "sa_std_net_udp_multicast_loop_v4" ->
       mem_store it (need 1) U64 (VInt (net_stream_opt_get it (Int64.to_int (to_int64 (need 0))) "mloop4"));
       VInt 0L
-  | "sa_std_net_udp_set_multicast_ttl_v4" ->
+  | "sa_std_net_udp_set_multicast_ttl_v4" | "sa_net_udp_set_multicast_ttl_v4" ->
       net_stream_opt_set it (Int64.to_int (to_int64 (need 0))) "mttl4" (to_int64 (need 1));
       VInt 0L
   | "sa_std_net_udp_multicast_ttl_v4" ->
@@ -8798,6 +8798,16 @@ and call_builtin it name args =
               let ah = net_alloc_addr it (net_addr_of_unix (Unix.getpeername fd)) in
               mem_store it (need 1) U64 (VInt (Int64.of_int ah));
               VInt 0L
+            with _ -> VInt 6L))
+  | "sa_net_tcp_stream_peer_addr" ->
+      (* legacy form: addr handle truncated to i32, or error status *)
+      let sh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.net_streams sh with
+       | None -> VInt 2L
+       | Some fd ->
+           (try
+              let ah = net_alloc_addr it (net_addr_of_unix (Unix.getpeername fd)) in
+              VInt (Int64.of_int ah)
             with _ -> VInt 6L))
   | "sa_std_net_tcp_stream_try_clone" ->
       let sh = Int64.to_int (to_int64 (need 0)) in
