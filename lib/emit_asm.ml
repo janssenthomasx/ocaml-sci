@@ -1358,7 +1358,61 @@ let builtin_externs =
     "sa_std_net_udp_join_multicast_v4";
     "sa_std_net_udp_join_multicast_v6";
     "sa_std_net_udp_leave_multicast_v4";
-    "sa_std_net_udp_leave_multicast_v6" ]
+    "sa_std_net_udp_leave_multicast_v6";
+    "sa_assert_eq_i64";
+    "sa_assert_eq_i64_at";
+    "sa_net_unix_addr_abstract_len";
+    "sa_net_unix_addr_abstract_ptr";
+    "sa_net_unix_addr_free";
+    "sa_net_unix_addr_is_unnamed";
+    "sa_net_unix_addr_kind";
+    "sa_net_unix_addr_path_len";
+    "sa_net_unix_addr_path_ptr";
+    "sa_std_net_unix_accept";
+    "sa_std_net_unix_accept_addr";
+    "sa_std_net_unix_addr_from_abstract_name";
+    "sa_std_net_unix_addr_from_pathname";
+    "sa_std_net_unix_connect";
+    "sa_std_net_unix_connect_addr";
+    "sa_std_net_unix_datagram_bind";
+    "sa_std_net_unix_datagram_bind_addr";
+    "sa_std_net_unix_datagram_connect";
+    "sa_std_net_unix_datagram_connect_addr";
+    "sa_std_net_unix_datagram_from_raw_fd";
+    "sa_std_net_unix_datagram_local_addr";
+    "sa_std_net_unix_datagram_pair";
+    "sa_std_net_unix_datagram_passcred";
+    "sa_std_net_unix_datagram_peek_from";
+    "sa_std_net_unix_datagram_peer_addr";
+    "sa_std_net_unix_datagram_peer_cred";
+    "sa_std_net_unix_datagram_recv_from";
+    "sa_std_net_unix_datagram_send_to";
+    "sa_std_net_unix_datagram_send_to_addr";
+    "sa_std_net_unix_datagram_set_mark";
+    "sa_std_net_unix_datagram_set_passcred";
+    "sa_std_net_unix_datagram_shutdown";
+    "sa_std_net_unix_datagram_try_clone";
+    "sa_std_net_unix_datagram_unbound";
+    "sa_std_net_unix_listen";
+    "sa_std_net_unix_listen_addr";
+    "sa_std_net_unix_listener_from_raw_fd";
+    "sa_std_net_unix_listener_local_addr";
+    "sa_std_net_unix_listener_try_clone";
+    "sa_std_net_unix_pair";
+    "sa_std_net_unix_stream_from_raw_fd";
+    "sa_std_net_unix_stream_local_addr";
+    "sa_std_net_unix_stream_passcred";
+    "sa_std_net_unix_stream_peer_addr";
+    "sa_std_net_unix_stream_peer_cred";
+    "sa_std_net_unix_stream_set_mark";
+    "sa_std_net_unix_stream_set_passcred";
+    "sa_std_net_unix_stream_try_clone";
+    "sa_std_process_group_id";
+    "sa_std_process_id";
+    "sa_std_process_parent_id";
+    "sa_std_process_user_id";
+    "sa_test_debug_i64";
+    "sa_test_fallible_i32_value" ]
 
 let emit_builtins m buf =
   let defined name =
@@ -22385,6 +22439,1039 @@ let emit_builtins m buf =
       "sa_net_udp_leave_multicast_v4";
       "sa_net_udp_join_multicast_v6";
       "sa_net_udp_leave_multicast_v6" ];
+  (* ---- ASM net unix sockets + test assert externs ---- *)
+  if List.exists (fun n -> declared n && not (defined n))
+       [ "sa_std_net_unix_listen"; "sa_std_net_unix_accept";
+         "sa_std_net_unix_accept_addr"; "sa_std_net_unix_connect";
+         "sa_std_net_unix_pair"; "sa_std_net_unix_addr_from_abstract_name";
+         "sa_std_net_unix_addr_from_pathname";
+         "sa_std_net_unix_listen_addr"; "sa_std_net_unix_connect_addr";
+         "sa_std_net_unix_listener_local_addr";
+         "sa_std_net_unix_listener_try_clone";
+         "sa_std_net_unix_listener_from_raw_fd";
+         "sa_std_net_unix_stream_local_addr";
+         "sa_std_net_unix_stream_peer_addr";
+         "sa_std_net_unix_stream_try_clone";
+         "sa_std_net_unix_stream_from_raw_fd";
+         "sa_std_net_unix_stream_set_passcred";
+         "sa_std_net_unix_stream_passcred";
+         "sa_std_net_unix_stream_set_mark";
+         "sa_std_net_unix_stream_peer_cred";
+         "sa_std_net_unix_datagram_unbound";
+         "sa_std_net_unix_datagram_bind";
+         "sa_std_net_unix_datagram_bind_addr";
+         "sa_std_net_unix_datagram_pair";
+         "sa_std_net_unix_datagram_connect";
+         "sa_std_net_unix_datagram_connect_addr";
+         "sa_std_net_unix_datagram_try_clone";
+         "sa_std_net_unix_datagram_from_raw_fd";
+         "sa_std_net_unix_datagram_local_addr";
+         "sa_std_net_unix_datagram_peer_addr";
+         "sa_std_net_unix_datagram_set_passcred";
+         "sa_std_net_unix_datagram_passcred";
+         "sa_std_net_unix_datagram_set_mark";
+         "sa_std_net_unix_datagram_shutdown";
+         "sa_std_net_unix_datagram_send_to";
+         "sa_std_net_unix_datagram_send_to_addr";
+         "sa_std_net_unix_datagram_recv_from";
+         "sa_std_net_unix_datagram_peek_from";
+         "sa_std_net_unix_datagram_peer_cred";
+         "sa_net_unix_addr_kind"; "sa_net_unix_addr_is_unnamed";
+         "sa_net_unix_addr_path_ptr"; "sa_net_unix_addr_path_len";
+         "sa_net_unix_addr_abstract_ptr"; "sa_net_unix_addr_abstract_len";
+         "sa_net_unix_addr_free" ]
+  then begin
+    (* .Lsa_net_unix_new_addr: rdi=kind rsi=src rdx=len -> rax=blk|0 *)
+    e ".Lsa_net_unix_new_addr:";
+    e "    sub rsp, 40";
+    e "    mov [rsp], rdi";
+    e "    mov [rsp+8], rsi";
+    e "    mov [rsp+16], rdx";
+    e "    mov r11, 256";
+    e "    call .Lsa_net_alloc";
+    e "    test rax, rax";
+    e "    jz .Lnuna_done0";
+    e "    mov [rsp+24], rax";
+    e "    mov rcx, [rsp]";
+    e "    mov [rax], rcx";
+    e "    mov rcx, [rsp+16]";
+    e "    mov [rax+8], rcx";
+    e "    cmp rcx, 200";
+    e "    jbe .Lnuna_copy";
+    e "    mov ecx, 200";
+    e ".Lnuna_copy:";
+    e "    mov rsi, [rsp+8]";
+    e "    mov rax, [rsp+24]";
+    e "    lea rdi, [rax+16]";
+    e "    cld";
+    e "    rep movsb";
+    e "    mov byte ptr [rdi], 0";
+    e "    mov rax, [rsp+24]";
+    e "    add rsp, 40";
+    e "    ret";
+    e ".Lnuna_done0:";
+    e "    xor eax, eax";
+    e "    add rsp, 40";
+    e "    ret";
+    (* .Lsa_net_unix_build_sa: rdi=addrblk rsi=out -> rax=addrlen *)
+    e ".Lsa_net_unix_build_sa:";
+    e "    mov word ptr [rsi], 1";
+    e "    cmp qword ptr [rdi], 2";
+    e "    je .Lnubs_abstract";
+    e "    cmp qword ptr [rdi], 1";
+    e "    jne .Lnubs_unnamed";
+    e "    mov rcx, [rdi+8]";
+    e "    mov r8, rsi";
+    e "    lea rsi, [rdi+16]";
+    e "    lea rdi, [r8+2]";
+    e "    mov r9, rcx";
+    e "    cld";
+    e "    rep movsb";
+    e "    mov byte ptr [rdi], 0";
+    e "    mov rax, r9";
+    e "    add rax, 2";
+    e "    ret";
+    e ".Lnubs_abstract:";
+    e "    mov byte ptr [rsi+2], 0";
+    e "    mov rcx, [rdi+8]";
+    e "    mov r8, rsi";
+    e "    lea rsi, [rdi+16]";
+    e "    lea rdi, [r8+3]";
+    e "    mov r9, rcx";
+    e "    cld";
+    e "    rep movsb";
+    e "    mov rax, r9";
+    e "    add rax, 3";
+    e "    ret";
+    e ".Lnubs_unnamed:";
+    e "    mov eax, 2";
+    e "    ret";
+    (* .Lsa_net_unix_sa_to_addr: rdi=sabuf rsi=len -> rax=blk|0 *)
+    e ".Lsa_net_unix_sa_to_addr:";
+    e "    sub rsp, 40";
+    e "    mov [rsp], rdi";
+    e "    mov [rsp+8], rsi";
+    e "    cmp rsi, 2";
+    e "    jbe .Lnusta_unnamed";
+    e "    cmp byte ptr [rdi+2], 0";
+    e "    je .Lnusta_abstract";
+    e "    mov rdx, [rsp+8]";
+    e "    sub rdx, 2";
+    e ".Lnusta_trim:";
+    e "    test rdx, rdx";
+    e "    jz .Lnusta_trimdone";
+    e "    mov rcx, [rsp]";
+    e "    mov rax, rdx";
+    e "    dec rax";
+    e "    cmp byte ptr [rcx+rax+2], 0";
+    e "    jne .Lnusta_trimdone";
+    e "    dec rdx";
+    e "    jmp .Lnusta_trim";
+    e ".Lnusta_trimdone:";
+    e "    mov rdi, 1";
+    e "    mov rsi, [rsp]";
+    e "    add rsi, 2";
+    e "    call .Lsa_net_unix_new_addr";
+    e "    add rsp, 40";
+    e "    ret";
+    e ".Lnusta_abstract:";
+    e "    mov rdi, 2";
+    e "    mov rsi, [rsp]";
+    e "    add rsi, 3";
+    e "    mov rdx, [rsp+8]";
+    e "    sub rdx, 3";
+    e "    call .Lsa_net_unix_new_addr";
+    e "    add rsp, 40";
+    e "    ret";
+    e ".Lnusta_unnamed:";
+    e "    xor edi, edi";
+    e "    mov rsi, [rsp]";
+    e "    xor edx, edx";
+    e "    call .Lsa_net_unix_new_addr";
+    e "    add rsp, 40";
+    e "    ret";
+    (* .Lsa_net_unix_bind_listen: rdi=sabuf rsi=len rdx=type(1|2) -> rax=blk|0 rdx=err *)
+    e ".Lsa_net_unix_bind_listen:";
+    e "    sub rsp, 40";
+    e "    mov [rsp], rdi";
+    e "    mov [rsp+8], rsi";
+    e "    mov [rsp+16], rdx";
+    e "    mov rdi, 1";
+    e "    mov rsi, [rsp+16]";
+    e "    xor edx, edx";
+    e "    mov eax, 41";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lnubl_map";
+    e "    mov [rsp+24], rax";
+    e "    mov rdi, rax";
+    e "    mov rsi, [rsp]";
+    e "    mov rdx, [rsp+8]";
+    e "    mov eax, 49";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lnubl_mapclose";
+    e "    cmp qword ptr [rsp+16], 2";
+    e "    je .Lnubl_make";
+    e "    mov rdi, [rsp+24]";
+    e "    mov esi, 128";
+    e "    mov eax, 50";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lnubl_mapclose";
+    e ".Lnubl_make:";
+    e "    mov rdi, [rsp+24]";
+    e "    call .Lsa_net_new_sock";
+    e "    test rax, rax";
+    e "    jz .Lnubl_err6close";
+    e "    xor edx, edx";
+    e "    add rsp, 40";
+    e "    ret";
+    e ".Lnubl_map:";
+    e "    call .Lsa_net_map_err";
+    e "    mov rdx, rax";
+    e "    xor eax, eax";
+    e "    add rsp, 40";
+    e "    ret";
+    e ".Lnubl_mapclose:";
+    e "    call .Lsa_net_map_err";
+    e "    mov [rsp+32], rax";
+    e "    mov rdi, [rsp+24]";
+    e "    mov eax, 3";
+    e "    syscall";
+    e "    mov rdx, [rsp+32]";
+    e "    xor eax, eax";
+    e "    add rsp, 40";
+    e "    ret";
+    e ".Lnubl_err6close:";
+    e "    mov rdi, [rsp+24]";
+    e "    mov eax, 3";
+    e "    syscall";
+    e "    mov edx, 6";
+    e "    xor eax, eax";
+    e "    add rsp, 40";
+    e "    ret";
+    (* .Lsa_net_unix_connect_fd: rdi=sabuf rsi=len rdx=type -> rax=blk|0 rdx=err *)
+    e ".Lsa_net_unix_connect_fd:";
+    e "    sub rsp, 40";
+    e "    mov [rsp], rdi";
+    e "    mov [rsp+8], rsi";
+    e "    mov [rsp+16], rdx";
+    e "    mov rdi, 1";
+    e "    mov rsi, [rsp+16]";
+    e "    xor edx, edx";
+    e "    mov eax, 41";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lnucf_map";
+    e "    mov [rsp+24], rax";
+    e "    mov rdi, rax";
+    e "    mov rsi, [rsp]";
+    e "    mov rdx, [rsp+8]";
+    e "    mov eax, 42";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lnucf_mapclose";
+    e "    mov rdi, [rsp+24]";
+    e "    call .Lsa_net_new_sock";
+    e "    test rax, rax";
+    e "    jz .Lnucf_err6close";
+    e "    xor edx, edx";
+    e "    add rsp, 40";
+    e "    ret";
+    e ".Lnucf_map:";
+    e "    call .Lsa_net_map_err";
+    e "    mov rdx, rax";
+    e "    xor eax, eax";
+    e "    add rsp, 40";
+    e "    ret";
+    e ".Lnucf_mapclose:";
+    e "    call .Lsa_net_map_err";
+    e "    mov [rsp+32], rax";
+    e "    mov rdi, [rsp+24]";
+    e "    mov eax, 3";
+    e "    syscall";
+    e "    mov rdx, [rsp+32]";
+    e "    xor eax, eax";
+    e "    add rsp, 40";
+    e "    ret";
+    e ".Lnucf_err6close:";
+    e "    mov rdi, [rsp+24]";
+    e "    mov eax, 3";
+    e "    syscall";
+    e "    mov edx, 6";
+    e "    xor eax, eax";
+    e "    add rsp, 40";
+    e "    ret"
+  end;
+  List.iter
+    (fun (nm, typ, mode) ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    sub rsp, 512";
+         e "    mov [rsp], rdi";
+         e "    mov [rsp+8], rsi";
+         e "    mov [rsp+16], rdx";
+         e "    mov rax, rdx";
+         e "    mov qword ptr [rax], 0";
+         e "    cmp qword ptr [rsp+8], 105";
+         e (Printf.sprintf "    ja %s" (".Lupath_" ^ nm));
+         e "    mov word ptr [rsp+128], 1";
+         e "    mov rcx, [rsp+8]";
+         e "    mov rsi, [rsp]";
+         e "    lea rdi, [rsp+130]";
+         e "    cld";
+         e "    rep movsb";
+         e "    mov byte ptr [rdi], 0";
+         e "    lea rdi, [rsp+128]";
+         e "    mov rsi, [rsp+8]";
+         e "    add rsi, 2";
+         e (Printf.sprintf "    mov edx, %d" typ);
+         if mode = 0 then e "    call .Lsa_net_unix_bind_listen"
+         else e "    call .Lsa_net_unix_connect_fd";
+         e "    test rax, rax";
+         e (Printf.sprintf "    jz %se" (".Lupath_" ^ nm));
+         e "    mov rcx, [rsp+16]";
+         e "    mov [rcx], rax";
+         e "    xor eax, eax";
+         e "    add rsp, 512";
+         e "    ret";
+         e (".Lupath_" ^ nm ^ "e:");
+         e "    mov rax, rdx";
+         e "    add rsp, 512";
+         e "    ret";
+         e (".Lupath_" ^ nm ^ ":");
+         e "    mov eax, 6";
+         e "    add rsp, 512";
+         e "    ret"
+       end)
+    [ ("sa_std_net_unix_listen", 1, 0);
+      ("sa_std_net_unix_datagram_bind", 2, 0);
+      ("sa_std_net_unix_connect", 1, 1) ];
+  List.iter
+    (fun (nm, typ, mode) ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    sub rsp, 512";
+         e "    mov [rsp], rdi";
+         e "    mov [rsp+8], rsi";
+         e "    mov rax, rsi";
+         e "    mov qword ptr [rax], 0";
+         e "    test rdi, rdi";
+         e (Printf.sprintf "    jz %sb" (".Luaddr_" ^ nm));
+         e "    mov rdi, [rsp]";
+         e "    lea rsi, [rsp+128]";
+         e "    call .Lsa_net_unix_build_sa";
+         e "    mov [rsp+16], rax";
+         e "    lea rdi, [rsp+128]";
+         e "    mov rsi, [rsp+16]";
+         e (Printf.sprintf "    mov edx, %d" typ);
+         if mode = 0 then e "    call .Lsa_net_unix_bind_listen"
+         else e "    call .Lsa_net_unix_connect_fd";
+         e "    test rax, rax";
+         e (Printf.sprintf "    jz %se" (".Luaddr_" ^ nm));
+         e "    mov rcx, [rsp+8]";
+         e "    mov [rcx], rax";
+         e "    xor eax, eax";
+         e "    add rsp, 512";
+         e "    ret";
+         e (".Luaddr_" ^ nm ^ "e:");
+         e "    mov rax, rdx";
+         e "    add rsp, 512";
+         e "    ret";
+         e (".Luaddr_" ^ nm ^ "b:");
+         e "    mov eax, 2";
+         e "    add rsp, 512";
+         e "    ret"
+       end)
+    [ ("sa_std_net_unix_listen_addr", 1, 0);
+      ("sa_std_net_unix_datagram_bind_addr", 2, 0);
+      ("sa_std_net_unix_connect_addr", 1, 1) ];
+  List.iter
+    (fun (nm, with_addr) ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    sub rsp, 512";
+         e "    mov [rsp], rdi";
+         e "    mov [rsp+8], rsi";
+         if with_addr then e "    mov [rsp+16], rdx";
+         e "    mov rax, rsi";
+         e "    mov qword ptr [rax], 0";
+         if with_addr then begin
+           e "    mov rax, rdx";
+           e "    mov qword ptr [rax], 0"
+         end;
+         e "    call .Lsa_net_fd";
+         e "    mov rdi, rax";
+         if with_addr then begin
+           e "    lea rsi, [rsp+128]";
+           e "    lea rdx, [rsp+120]";
+           e "    mov qword ptr [rsp+120], 128"
+         end else begin
+           e "    xor esi, esi";
+           e "    xor edx, edx"
+         end;
+         e "    mov eax, 43";
+         e "    syscall";
+         e "    cmp rax, 0";
+         e (Printf.sprintf "    jl %s" (".Luacc_" ^ nm));
+         e "    mov [rsp+24], rax";
+         e "    mov rdi, rax";
+         e "    call .Lsa_net_new_sock";
+         e "    test rax, rax";
+         e (Printf.sprintf "    jz %se" (".Luacc_" ^ nm));
+         e "    mov rcx, [rsp+8]";
+         e "    mov [rcx], rax";
+         if with_addr then begin
+           e "    lea rdi, [rsp+128]";
+           e "    mov rsi, [rsp+120]";
+           e "    call .Lsa_net_unix_sa_to_addr";
+           e "    mov rcx, [rsp+16]";
+           e "    mov [rcx], rax"
+         end;
+         e "    xor eax, eax";
+         e "    add rsp, 512";
+         e "    ret";
+         e (".Luacc_" ^ nm ^ ":");
+         e "    call .Lsa_net_map_err";
+         e "    add rsp, 512";
+         e "    ret";
+         e (".Luacc_" ^ nm ^ "e:");
+         e "    mov rdi, [rsp+24]";
+         e "    mov eax, 3";
+         e "    syscall";
+         e "    mov eax, 6";
+         e "    add rsp, 512";
+         e "    ret"
+       end)
+    [ ("sa_std_net_unix_accept", false);
+      ("sa_std_net_unix_accept_addr", true) ];
+  List.iter
+    (fun (nm, typ) ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    sub rsp, 64";
+         e "    mov [rsp], rdi";
+         e "    mov [rsp+8], rsi";
+         e "    mov rax, rdi";
+         e "    mov qword ptr [rax], 0";
+         e "    mov rax, rsi";
+         e "    mov qword ptr [rax], 0";
+         e "    lea r10, [rsp+16]";
+         e "    mov edi, 1";
+         e (Printf.sprintf "    mov esi, %d" typ);
+         e "    xor edx, edx";
+         e "    mov eax, 53";
+         e "    syscall";
+         e "    cmp rax, 0";
+         e (Printf.sprintf "    jl %s" (".Lupair_" ^ nm));
+         e "    cmp rax, 0";
+         e (Printf.sprintf "    jl %s" (".Lupair_" ^ nm));
+         e "    mov eax, [rsp+16]";
+         e "    mov [rsp+24], rax";
+         e "    mov rdi, rax";
+         e "    call .Lsa_net_new_sock";
+         e "    test rax, rax";
+         e (Printf.sprintf "    jz %se" (".Lupair_" ^ nm));
+         e "    mov rcx, [rsp]";
+         e "    mov [rcx], rax";
+         e "    mov eax, [rsp+20]";
+         e "    mov rdi, rax";
+         e "    call .Lsa_net_new_sock";
+         e "    test rax, rax";
+         e (Printf.sprintf "    jz %se" (".Lupair_" ^ nm));
+         e "    mov rcx, [rsp+8]";
+         e "    mov [rcx], rax";
+         e "    xor eax, eax";
+         e "    add rsp, 64";
+         e "    ret";
+         e (".Lupair_" ^ nm ^ ":");
+         e "    call .Lsa_net_map_err";
+         e "    add rsp, 64";
+         e "    ret";
+         e (".Lupair_" ^ nm ^ "e:");
+         e "    mov eax, 6";
+         e "    add rsp, 64";
+         e "    ret"
+       end)
+    [ ("sa_std_net_unix_pair", 1);
+      ("sa_std_net_unix_datagram_pair", 2) ];
+  if declared "sa_std_net_unix_datagram_unbound" && not (defined "sa_std_net_unix_datagram_unbound") then begin
+    e "sa_std_net_unix_datagram_unbound:";
+    e "    sub rsp, 24";
+    e "    mov [rsp], rdi";
+    e "    mov rax, rdi";
+    e "    mov qword ptr [rax], 0";
+    e "    mov edi, 1";
+    e "    mov esi, 2";
+    e "    xor edx, edx";
+    e "    mov eax, 41";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lundu_map";
+    e "    mov rdi, rax";
+    e "    call .Lsa_net_new_sock";
+    e "    test rax, rax";
+    e "    jz .Lundu_err6";
+    e "    mov rcx, [rsp]";
+    e "    mov [rcx], rax";
+    e "    xor eax, eax";
+    e "    add rsp, 24";
+    e "    ret";
+    e ".Lundu_map:";
+    e "    call .Lsa_net_map_err";
+    e "    add rsp, 24";
+    e "    ret";
+    e ".Lundu_err6:";
+    e "    mov eax, 6";
+    e "    add rsp, 24";
+    e "    ret"
+  end;
+  List.iter
+    (fun (nm, kind) ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    sub rsp, 40";
+         e "    mov [rsp], rdi";
+         e "    mov [rsp+8], rsi";
+         e "    mov [rsp+16], rdx";
+         e "    mov rax, rdx";
+         e "    mov qword ptr [rax], 0";
+         e (Printf.sprintf "    mov edi, %d" kind);
+         e "    mov rsi, [rsp]";
+         e "    mov rdx, [rsp+8]";
+         e "    call .Lsa_net_unix_new_addr";
+         e "    test rax, rax";
+         e (Printf.sprintf "    jz %s" (".Lunaddr_" ^ nm));
+         e "    mov rcx, [rsp+16]";
+         e "    mov [rcx], rax";
+         e "    xor eax, eax";
+         e "    add rsp, 40";
+         e "    ret";
+         e (".Lunaddr_" ^ nm ^ ":");
+         e "    mov eax, 6";
+         e "    add rsp, 40";
+         e "    ret"
+       end)
+    [ ("sa_std_net_unix_addr_from_abstract_name", 2);
+      ("sa_std_net_unix_addr_from_pathname", 1) ];
+  List.iter
+    (fun (nm, sys) ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    sub rsp, 512";
+         e "    mov [rsp], rdi";
+         e "    mov [rsp+8], rsi";
+         e "    mov rax, rsi";
+         e "    mov qword ptr [rax], 0";
+         e "    call .Lsa_net_fd";
+         e "    mov rdi, rax";
+         e "    lea rsi, [rsp+128]";
+         e "    lea rdx, [rsp+120]";
+         e "    mov qword ptr [rsp+120], 128";
+         e (Printf.sprintf "    mov eax, %d" sys);
+         e "    syscall";
+         e "    cmp rax, 0";
+         e (Printf.sprintf "    jl %s" (".Lulocal_" ^ nm));
+         e "    lea rdi, [rsp+128]";
+         e "    mov rsi, [rsp+120]";
+         e "    call .Lsa_net_unix_sa_to_addr";
+         e "    mov rcx, [rsp+8]";
+         e "    mov [rcx], rax";
+         e "    xor eax, eax";
+         e "    add rsp, 512";
+         e "    ret";
+         e (".Lulocal_" ^ nm ^ ":");
+         e "    call .Lsa_net_map_err";
+         e "    add rsp, 512";
+         e "    ret"
+       end)
+    [ ("sa_std_net_unix_listener_local_addr", 51);
+      ("sa_std_net_unix_stream_local_addr", 51);
+      ("sa_std_net_unix_stream_peer_addr", 52);
+      ("sa_std_net_unix_datagram_local_addr", 51);
+      ("sa_std_net_unix_datagram_peer_addr", 52) ];
+  List.iter
+    (fun nm ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    sub rsp, 40";
+         e "    mov [rsp], rdi";
+         e "    mov [rsp+8], rsi";
+         e "    mov rax, rsi";
+         e "    mov qword ptr [rax], 0";
+         e "    test rdi, rdi";
+         e (Printf.sprintf "    jz %s" (".Luclone_" ^ nm));
+         e "    call .Lsa_net_clone_sock";
+         e "    test rax, rax";
+         e (Printf.sprintf "    jz %se" (".Luclone_" ^ nm));
+         e "    mov rcx, [rsp+8]";
+         e "    mov [rcx], rax";
+         e "    xor eax, eax";
+         e "    add rsp, 40";
+         e "    ret";
+         e (".Luclone_" ^ nm ^ ":");
+         e "    mov eax, 2";
+         e "    add rsp, 40";
+         e "    ret";
+         e (".Luclone_" ^ nm ^ "e:");
+         e "    mov eax, 6";
+         e "    add rsp, 40";
+         e "    ret"
+       end)
+    [ "sa_std_net_unix_listener_try_clone";
+      "sa_std_net_unix_stream_try_clone";
+      "sa_std_net_unix_datagram_try_clone" ];
+  List.iter
+    (fun nm ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    mov rax, rsi";
+         e "    mov qword ptr [rax], 0";
+         e "    cmp edi, 0";
+         e (Printf.sprintf "    jl %s" (".Luraw_" ^ nm));
+         e "    mov edi, edi";
+         e "    call .Lsa_net_new_sock";
+         e "    test rax, rax";
+         e (Printf.sprintf "    jz %se" (".Luraw_" ^ nm));
+         e "    mov rcx, rsi";
+         e "    mov [rcx], rax";
+         e "    xor eax, eax";
+         e "    ret";
+         e (".Luraw_" ^ nm ^ ":");
+         e "    mov eax, 2";
+         e "    ret";
+         e (".Luraw_" ^ nm ^ "e:");
+         e "    mov eax, 6";
+         e "    ret"
+       end)
+    [ "sa_std_net_unix_listener_from_raw_fd";
+      "sa_std_net_unix_stream_from_raw_fd";
+      "sa_std_net_unix_datagram_from_raw_fd" ];
+  List.iter
+    (fun (nm, off) ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    sub rsp, 40";
+         e "    mov [rsp], rdi";
+         e "    mov eax, esi";
+         e "    mov [rsp+16], rax";
+         e "    test rdi, rdi";
+         e (Printf.sprintf "    jz %s" (".Lupassset_" ^ nm));
+         e (Printf.sprintf "    mov qword ptr [rdi+%d], rax" off);
+         e "    mov rdi, [rsp]";
+         e "    call .Lsa_net_fd";
+         e "    mov rdi, rax";
+         e "    mov esi, 1";
+         e (Printf.sprintf "    mov edx, %d" (if off = 144 then 16 else 20));
+         e "    mov rcx, [rsp+16]";
+         e "    call .Lsa_net_sockopt_int";
+         e (".Lupassset_" ^ nm ^ ":");
+         e "    xor eax, eax";
+         e "    add rsp, 40";
+         e "    ret"
+       end)
+    [ ("sa_std_net_unix_stream_set_passcred", 144);
+      ("sa_std_net_unix_datagram_set_passcred", 144);
+      ("sa_std_net_unix_stream_set_mark", 152);
+      ("sa_std_net_unix_datagram_set_mark", 152) ];
+  List.iter
+    (fun nm ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    test rdi, rdi";
+         e (Printf.sprintf "    jz %s" (".Lupassget_" ^ nm));
+         e "    mov rax, [rdi+144]";
+         e "    mov [rsi], rax";
+         e "    xor eax, eax";
+         e "    ret";
+         e (".Lupassget_" ^ nm ^ ":");
+         e "    mov qword ptr [rsi], 0";
+         e "    xor eax, eax";
+         e "    ret"
+       end)
+    [ "sa_std_net_unix_stream_passcred";
+      "sa_std_net_unix_datagram_passcred" ];
+  List.iter
+    (fun nm ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    sub rsp, 64";
+         e "    mov [rsp], rdi";
+         e "    mov [rsp+8], rsi";
+         e "    mov [rsp+16], rdx";
+         e "    mov [rsp+24], rcx";
+         e "    mov rax, rsi";
+         e "    mov qword ptr [rax], 0";
+         e "    mov rax, rdx";
+         e "    mov qword ptr [rax], 0";
+         e "    mov rax, rcx";
+         e "    mov qword ptr [rax], 0";
+         e "    call .Lsa_net_fd";
+         e "    mov rdi, rax";
+         e "    mov esi, 1";
+         e "    mov edx, 17";
+         e "    lea r10, [rsp+32]";
+         e "    lea r8, [rsp+48]";
+         e "    mov qword ptr [rsp+48], 12";
+         e "    mov eax, 55";
+         e "    syscall";
+         e "    cmp rax, 0";
+         e (Printf.sprintf "    jl %s" (".Lupeercred_" ^ nm));
+         e "    mov rcx, [rsp+8]";
+         e "    mov eax, [rsp+32]";
+         e "    mov [rcx], rax";
+         e "    mov rcx, [rsp+16]";
+         e "    mov eax, [rsp+36]";
+         e "    mov [rcx], rax";
+         e "    mov rcx, [rsp+24]";
+         e "    mov eax, [rsp+40]";
+         e "    mov [rcx], rax";
+         e "    xor eax, eax";
+         e "    add rsp, 64";
+         e "    ret";
+         e (".Lupeercred_" ^ nm ^ ":");
+         e "    xor eax, eax";
+         e "    add rsp, 64";
+         e "    ret"
+       end)
+    [ "sa_std_net_unix_stream_peer_cred";
+      "sa_std_net_unix_datagram_peer_cred" ];
+  if declared "sa_std_net_unix_datagram_connect" && not (defined "sa_std_net_unix_datagram_connect") then begin
+    e "sa_std_net_unix_datagram_connect:";
+    e "    sub rsp, 512";
+    e "    mov [rsp], rdi";
+    e "    mov [rsp+8], rsi";
+    e "    mov [rsp+16], rdx";
+    e "    cmp qword ptr [rsp+16], 105";
+    e "    ja .Ludgco_err6";
+    e "    mov word ptr [rsp+128], 1";
+    e "    mov rcx, [rsp+16]";
+    e "    mov rsi, [rsp+8]";
+    e "    lea rdi, [rsp+130]";
+    e "    cld";
+    e "    rep movsb";
+    e "    mov byte ptr [rdi], 0";
+    e "    mov rdi, [rsp]";
+    e "    call .Lsa_net_fd";
+    e "    mov rdi, rax";
+    e "    lea rsi, [rsp+128]";
+    e "    mov rdx, [rsp+16]";
+    e "    add rdx, 2";
+    e "    mov eax, 42";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Ludgco_map";
+    e "    xor eax, eax";
+    e "    add rsp, 512";
+    e "    ret";
+    e ".Ludgco_map:";
+    e "    call .Lsa_net_map_err";
+    e "    add rsp, 512";
+    e "    ret";
+    e ".Ludgco_err6:";
+    e "    mov eax, 6";
+    e "    add rsp, 512";
+    e "    ret"
+  end;
+  if declared "sa_std_net_unix_datagram_connect_addr" && not (defined "sa_std_net_unix_datagram_connect_addr") then begin
+    e "sa_std_net_unix_datagram_connect_addr:";
+    e "    sub rsp, 512";
+    e "    mov [rsp], rdi";
+    e "    mov [rsp+8], rsi";
+    e "    test rsi, rsi";
+    e "    jz .Ludgca_bad";
+    e "    mov rdi, [rsp+8]";
+    e "    lea rsi, [rsp+128]";
+    e "    call .Lsa_net_unix_build_sa";
+    e "    mov [rsp+16], rax";
+    e "    mov rdi, [rsp]";
+    e "    call .Lsa_net_fd";
+    e "    mov rdi, rax";
+    e "    lea rsi, [rsp+128]";
+    e "    mov rdx, [rsp+16]";
+    e "    mov eax, 42";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Ludgca_map";
+    e "    xor eax, eax";
+    e "    add rsp, 512";
+    e "    ret";
+    e ".Ludgca_map:";
+    e "    call .Lsa_net_map_err";
+    e "    add rsp, 512";
+    e "    ret";
+    e ".Ludgca_bad:";
+    e "    mov eax, 2";
+    e "    add rsp, 512";
+    e "    ret"
+  end;
+  if declared "sa_std_net_unix_datagram_shutdown" && not (defined "sa_std_net_unix_datagram_shutdown") then begin
+    e "sa_std_net_unix_datagram_shutdown:";
+    e "    sub rsp, 24";
+    e "    mov [rsp+8], rsi";
+    e "    call .Lsa_net_fd";
+    e "    mov rdi, rax";
+    e "    mov rsi, [rsp+8]";
+    e "    cmp rsi, 2";
+    e "    jbe .Ludgsh_ok";
+    e "    mov esi, 2";
+    e ".Ludgsh_ok:";
+    e "    mov eax, 48";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Ludgsh_map";
+    e "    xor eax, eax";
+    e "    add rsp, 24";
+    e "    ret";
+    e ".Ludgsh_map:";
+    e "    call .Lsa_net_map_err";
+    e "    add rsp, 24";
+    e "    ret"
+  end;
+  if declared "sa_std_net_unix_datagram_send_to" && not (defined "sa_std_net_unix_datagram_send_to") then begin
+    e "sa_std_net_unix_datagram_send_to:";
+    e "    sub rsp, 512";
+    e "    mov [rsp], rdi";
+    e "    mov [rsp+8], rsi";
+    e "    mov [rsp+16], rdx";
+    e "    mov [rsp+24], rcx";
+    e "    mov [rsp+32], r8";
+    e "    mov [rsp+40], r9";
+    e "    mov rax, r9";
+    e "    mov qword ptr [rax], 0";
+    e "    cmp qword ptr [rsp+32], 105";
+    e "    ja .Ludgst_err6";
+    e "    mov word ptr [rsp+128], 1";
+    e "    mov rcx, [rsp+32]";
+    e "    mov rsi, [rsp+24]";
+    e "    lea rdi, [rsp+130]";
+    e "    cld";
+    e "    rep movsb";
+    e "    mov byte ptr [rdi], 0";
+    e "    mov rdi, [rsp]";
+    e "    call .Lsa_net_fd";
+    e "    mov rdi, rax";
+    e "    mov rsi, [rsp+8]";
+    e "    mov rdx, [rsp+16]";
+    e "    xor r10d, r10d";
+    e "    lea r8, [rsp+128]";
+    e "    mov r9, [rsp+32]";
+    e "    add r9, 2";
+    e "    mov eax, 44";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Ludgst_map";
+    e "    mov rcx, [rsp+40]";
+    e "    mov [rcx], rax";
+    e "    xor eax, eax";
+    e "    add rsp, 512";
+    e "    ret";
+    e ".Ludgst_map:";
+    e "    call .Lsa_net_map_err";
+    e "    add rsp, 512";
+    e "    ret";
+    e ".Ludgst_err6:";
+    e "    mov eax, 6";
+    e "    add rsp, 512";
+    e "    ret"
+  end;
+  if declared "sa_std_net_unix_datagram_send_to_addr" && not (defined "sa_std_net_unix_datagram_send_to_addr") then begin
+    e "sa_std_net_unix_datagram_send_to_addr:";
+    e "    sub rsp, 512";
+    e "    mov [rsp], rdi";
+    e "    mov [rsp+8], rsi";
+    e "    mov [rsp+16], rdx";
+    e "    mov [rsp+24], rcx";
+    e "    mov [rsp+32], r8";
+    e "    mov rax, r8";
+    e "    mov qword ptr [rax], 0";
+    e "    test rcx, rcx";
+    e "    jz .Ludgsta_bad";
+    e "    mov rdi, [rsp+24]";
+    e "    lea rsi, [rsp+128]";
+    e "    call .Lsa_net_unix_build_sa";
+    e "    mov [rsp+40], rax";
+    e "    mov rdi, [rsp]";
+    e "    call .Lsa_net_fd";
+    e "    mov rdi, rax";
+    e "    mov rsi, [rsp+8]";
+    e "    mov rdx, [rsp+16]";
+    e "    xor r10d, r10d";
+    e "    lea r8, [rsp+128]";
+    e "    mov r9, [rsp+40]";
+    e "    mov eax, 44";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Ludgsta_map";
+    e "    mov rcx, [rsp+32]";
+    e "    mov [rcx], rax";
+    e "    xor eax, eax";
+    e "    add rsp, 512";
+    e "    ret";
+    e ".Ludgsta_map:";
+    e "    call .Lsa_net_map_err";
+    e "    add rsp, 512";
+    e "    ret";
+    e ".Ludgsta_bad:";
+    e "    mov eax, 2";
+    e "    add rsp, 512";
+    e "    ret"
+  end;
+  List.iter
+    (fun (nm, flags) ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    sub rsp, 512";
+         e "    mov [rsp], rdi";
+         e "    mov [rsp+8], rsi";
+         e "    mov [rsp+16], rdx";
+         e "    mov [rsp+24], rcx";
+         e "    mov [rsp+32], r8";
+         e "    mov rax, rcx";
+         e "    mov qword ptr [rax], 0";
+         e "    mov rax, r8";
+         e "    mov qword ptr [rax], 0";
+         e "    call .Lsa_net_fd";
+         e "    mov rdi, rax";
+         e "    mov rsi, [rsp+8]";
+         e "    mov rdx, [rsp+16]";
+         e (Printf.sprintf "    mov r10d, %d" flags);
+         e "    lea r8, [rsp+128]";
+         e "    lea r9, [rsp+120]";
+         e "    mov qword ptr [rsp+120], 128";
+         e "    mov eax, 45";
+         e "    syscall";
+         e "    cmp rax, 0";
+         e (Printf.sprintf "    jl %s" (".Ludgrx_" ^ nm));
+         e "    mov [rsp+40], rax";
+         e "    lea rdi, [rsp+128]";
+         e "    mov rsi, [rsp+120]";
+         e "    call .Lsa_net_unix_sa_to_addr";
+         e "    mov rcx, [rsp+32]";
+         e "    mov [rcx], rax";
+         e "    mov rcx, [rsp+24]";
+         e "    mov rax, [rsp+40]";
+         e "    mov [rcx], rax";
+         e "    xor eax, eax";
+         e "    add rsp, 512";
+         e "    ret";
+         e (".Ludgrx_" ^ nm ^ ":");
+         e "    call .Lsa_net_map_err";
+         e "    add rsp, 512";
+         e "    ret"
+       end)
+    [ ("sa_std_net_unix_datagram_recv_from", 0);
+      ("sa_std_net_unix_datagram_peek_from", 2) ];
+  if declared "sa_net_unix_addr_kind" && not (defined "sa_net_unix_addr_kind") then begin
+    e "sa_net_unix_addr_kind:";
+    e "    test rdi, rdi";
+    e "    jz .Lnuak_zero";
+    e "    mov eax, [rdi]";
+    e "    ret";
+    e ".Lnuak_zero:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_net_unix_addr_is_unnamed" && not (defined "sa_net_unix_addr_is_unnamed") then begin
+    e "sa_net_unix_addr_is_unnamed:";
+    e "    test rdi, rdi";
+    e "    jz .Lnuaunn_one";
+    e "    cmp dword ptr [rdi], 0";
+    e "    jne .Lnuak_zero2";
+    e ".Lnuak_one:";
+    e "    mov eax, 1";
+    e "    ret";
+    e ".Lnuak_zero2:";
+    e "    xor eax, eax";
+    e "    ret";
+    e ".Lnuaunn_one:";
+    e "    mov eax, 1";
+    e "    ret"
+  end;
+  List.iter
+    (fun (nm, kind) ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    test rdi, rdi";
+         e (Printf.sprintf "    jz %s" (".Lnuaptr_" ^ nm));
+         e (Printf.sprintf "    cmp dword ptr [rdi], %d" kind);
+         e (Printf.sprintf "    jne %s" (".Lnuaptr_" ^ nm));
+         e "    lea rax, [rdi+16]";
+         e "    ret";
+         e (".Lnuaptr_" ^ nm ^ ":");
+         e "    xor eax, eax";
+         e "    ret"
+       end)
+    [ ("sa_net_unix_addr_path_ptr", 1);
+      ("sa_net_unix_addr_abstract_ptr", 2) ];
+  List.iter
+    (fun (nm, kind) ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    test rdi, rdi";
+         e (Printf.sprintf "    jz %s" (".Lnualen_" ^ nm));
+         e (Printf.sprintf "    cmp dword ptr [rdi], %d" kind);
+         e (Printf.sprintf "    jne %s" (".Lnualen_" ^ nm));
+         e "    mov rax, [rdi+8]";
+         e "    ret";
+         e (".Lnualen_" ^ nm ^ ":");
+         e "    xor eax, eax";
+         e "    ret"
+       end)
+    [ ("sa_net_unix_addr_path_len", 1);
+      ("sa_net_unix_addr_abstract_len", 2) ];
+  if declared "sa_net_unix_addr_free" && not (defined "sa_net_unix_addr_free") then begin
+    e "sa_net_unix_addr_free:";
+    e "    test rdi, rdi";
+    e "    jz .Lnufree_bad";
+    e "    xor eax, eax";
+    e "    xor edx, edx";
+    e "    ret";
+    e ".Lnufree_bad:";
+    e "    mov eax, 2";
+    e "    xor edx, edx";
+    e "    ret"
+  end;
+  if declared "sa_test_debug_i64" && not (defined "sa_test_debug_i64") then begin
+    e "sa_test_debug_i64:";
+    e "    ret"
+  end;
+  List.iter
+    (fun nm ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    cmp rdi, rsi";
+         e (Printf.sprintf "    je %s" (".Lassert_ok_" ^ nm));
+         e "    mov eax, edx";
+         e "    and eax, 127";
+         e "    add eax, 128";
+         e "    mov edi, eax";
+         e "    mov eax, 60";
+         e "    syscall";
+         e "    ud2";
+         e (".Lassert_ok_" ^ nm ^ ":");
+         e "    ret"
+       end)
+    [ "sa_assert_eq_i64"; "sa_assert_eq_i64_at" ];
+  if declared "sa_test_fallible_i32_value" && not (defined "sa_test_fallible_i32_value") then begin
+    e "sa_test_fallible_i32_value:";
+    e "    mov edx, edi";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  List.iter
+    (fun (nm, sys) ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e (Printf.sprintf "    mov eax, %d" sys);
+         e "    syscall";
+         e "    ret"
+       end)
+    [ ("sa_std_process_id", 39);
+      ("sa_std_process_parent_id", 110);
+      ("sa_std_process_user_id", 102);
+      ("sa_std_process_group_id", 104) ];
   (* loud stubs for every other extern *)
   List.iter
     (fun fsig ->
