@@ -26,16 +26,10 @@ log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$*"; }
 
 redact() { sed "s/${GIT_TOKEN:-}/***/g"; }
 
-push_once() {
+_push_inner() {
   if [ -z "${GIT_TOKEN:-}" ]; then
     log "ERROR: GIT_TOKEN not set, skipping push"
     return 1
-  fi
-  # Single-instance guard: a second run exits instead of racing.
-  exec 9>"$LOCK_FILE"
-  if ! flock -n 9; then
-    log "another autopush run holds $LOCK_FILE, skipping"
-    return 0
   fi
 
   log "== autopush run start (branch=$BRANCH remote=$REMOTE_NAME) =="
@@ -101,6 +95,20 @@ push_once() {
     return 1
   fi
   log "== autopush run done =="
+}
+
+# Single-instance guard in a subshell: the flock fd lives only for
+# the duration of this call and is never inherited by the loop's
+# `sleep`, so the lock cannot leak across iterations or restarts.
+push_once() {
+  (
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+      log "another autopush run holds $LOCK_FILE, skipping"
+      exit 0
+    fi
+    _push_inner
+  )
 }
 
 # Usage:

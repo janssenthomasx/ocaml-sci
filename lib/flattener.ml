@@ -953,7 +953,12 @@ let parse_header ctx ln ~entry =
         trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
           ~msg:(Printf.sprintf "unrecognized declaration '%s'" t) ()
   in
-  let require_colon = kind <> External in
+  (* colon-less @export lines are contract declarations (.sai
+     sidecars), treated like @extern declarations *)
+  let (kind, require_colon) =
+    if kind = Exported && not (Util.ends_with t ":") then (External, false)
+    else (kind, kind <> External)
+  in
   let body =
     let b = String.sub t (String.length prefix) (String.length t - String.length prefix) in
     let b = String.trim b in
@@ -962,8 +967,10 @@ let parse_header ctx ln ~entry =
       if n = 0 || b.[n - 1] <> ':' then
         trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
           ~msg:"function definition header must end with ':'" ();
-String.trim (String.sub b 0 (n - 1))
+      String.trim (String.sub b 0 (n - 1))
     end
+    else if Util.ends_with b ":" then
+      String.trim (String.sub b 0 (String.length b - 1))
     else b
   in
   let (body, ignored, should_panic) =

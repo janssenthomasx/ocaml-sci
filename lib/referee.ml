@@ -539,7 +539,10 @@ let do_call st fctx inst ~dst ~func ~args =
                 (arg.acap = Borrow || arg.acap = By_value) &&
                 (p.pcap = Borrow || p.pcap = By_value) &&
                 p.pty = Ptr
-            | _ -> false)
+            | _ ->
+                (* &reg passed to a by-value ptr parameter supplies
+                   the pointer value (out-param convention) *)
+                arg.acap = Borrow && p.pcap = By_value && p.pty = Ptr)
          in
          if arg.acap <> p.pcap && not const_arg_ok then
            fail fctx inst Trap.Capability_mismatch
@@ -1290,7 +1293,9 @@ let precheck_calls module_ =
                                  (arg.acap = Borrow || arg.acap = By_value) &&
                                  (prm.pcap = Borrow || prm.pcap = By_value) &&
                                  prm.pty = Ptr
-                             | _ -> false)
+                             | _ ->
+                                 arg.acap = Borrow && prm.pcap = By_value &&
+                                 prm.pty = Ptr)
                           in
                           if arg.acap <> prm.pcap && not const_ok then
                             fail_at inst

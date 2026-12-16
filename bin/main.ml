@@ -333,10 +333,15 @@ let do_test opts flags pos =
                  Interp.call_named m s.Syntax.fname []
                    ~stdout:(fun _ -> ()) ~stderr:(fun _ -> ()) ~gas_limit:None
                in
-               (match rv with
-                | Interp.VInt n when n <> 0L -> `Fail
-                | Interp.VFallible (st, _) when st <> 0L -> `Fail
-                | _ -> `Pass)
+               (* void test functions: only panic/runtime errors fail;
+                  a [return v] value is discarded (ASSERT macros fail
+                  via panic, not via the return value) *)
+               if s.Syntax.return_ty = Sa_types.Void then `Pass
+               else
+                 (match rv with
+                  | Interp.VInt n when n <> 0L -> `Fail
+                  | Interp.VFallible (st, _) when st <> 0L -> `Fail
+                  | _ -> `Pass)
              with
              | Interp.Panic_exn _ | Interp.Runtime_error _ -> `Panic
            in
