@@ -4571,6 +4571,77 @@ let oid_ed25519 = "\x2b\x65\x70"
 let oid_rsa_pss = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a"
 let oid_cn = "\x55\x04\x03"
 
+(* DER writer helpers for RSA JWK/SPKI conversion, mirroring sci
+   sa_crypto_asym.zig (lengths: short, 0x81, 0x82 forms). *)
+let der_len_bytes len =
+  if len < 128 then String.make 1 (Char.chr len)
+  else if len < 256 then "\x81" ^ String.make 1 (Char.chr len)
+  else
+    "\x82"
+    ^ String.make 1 (Char.chr (len lsr 8))
+    ^ String.make 1 (Char.chr (len land 0xff))
+
+let der_tlv tag content =
+  String.make 1 (Char.chr tag) ^ der_len_bytes (String.length content)
+  ^ content
+
+(* DER INTEGER content for an unsigned magnitude: leading zeros
+   stripped (keep one), sign pad when the top bit is set. *)
+let der_int_content mag =
+  let n = String.length mag in
+  let i = ref 0 in
+  while !i + 1 < n && mag.[!i] = '\000' do
+    incr i
+  done;
+  let body = String.sub mag !i (n - !i) in
+  if String.length body > 0 && Char.code body.[0] land 0x80 <> 0 then
+    "\000" ^ body
+  else body
+
+let der_int_magnitude e =
+  if e.de_tag <> 0x02 || String.length e.de_content = 0 then None
+  else if Char.code e.de_content.[0] land 0x80 <> 0 then None
+  else
+    let b = e.de_content in
+    let n = String.length b in
+    let i = ref 0 in
+    while !i + 1 < n && b.[!i] = '\000' do
+      incr i
+    done;
+    Some (String.sub b !i (n - !i))
+
+(* RSA public key (n, e) magnitude bytes from SPKI or bare PKCS#1,
+   auto-detected by the first child's tag, as in sci. *)
+let rec rsa_parse_public der =
+  match der_top der 0x30 with
+  | None -> None
+  | Some outer -> (
+      match der_children outer with
+      | Some (first :: rest) ->
+          if first.de_tag = 0x30 then
+            match rest with
+            | bits :: _ -> (
+                match der_children first with
+                | Some (oid :: _)
+                  when der_oid_is oid oid_rsa_encryption
+                       && bits.de_tag = 0x03
+                       && String.length bits.de_content > 0
+                       && bits.de_content.[0] = '\000' ->
+                    rsa_parse_public
+                      (String.sub bits.de_content 1
+                         (String.length bits.de_content - 1))
+                | _ -> None)
+            | [] -> None
+          else
+            (match rest with
+             | e_e :: _ -> (
+                 match (der_int_magnitude first, der_int_magnitude e_e) with
+                 | Some n, Some e -> Some (n, e)
+                 | _ -> None)
+             | [] -> None)
+      | Some [] -> None
+      | None -> None)
+
 (* (subject, spki, validity) elements of a DER certificate *)
 let x509_cert_parts cert =
   match der_top cert 0x30 with
@@ -18421,6 +18492,78 @@ and call_builtin it name args =
              end
            with _ -> VInt 1L)
       end
+  | "sa_rsa_jwk_to_spki" ->
+      (* (n_b64, n_len, e_b64, e_len, out, cap, out_len) *)
+      let nlen = Int64.to_int (to_int64 (need 1)) in
+      let elen = Int64.to_int (to_int64 (need 3)) in
+      let cap = Int64.to_int (to_int64 (need 5)) in
+      if
+        nlen < 0 || elen < 0
+        || (nlen > 0 && to_int64 (need 0) = 0L)
+        || (elen > 0 && to_int64 (need 2) = 0L)
+        || to_int64 (need 6) = 0L
+      then VInt 1L
+      else
+        (try
+           let n_b64 = bytes_of_ptr it (need 0) nlen in
+           let e_b64 = bytes_of_ptr it (need 2) elen in
+           (* sci uses the no-pad decoder: '=' is invalid here *)
+           if String.contains n_b64 '=' || String.contains e_b64 '=' then
+             VInt 1L
+           else
+             match (base64url_decode n_b64, base64url_decode e_b64) with
+             | Some n_raw, Some e_raw
+               when String.length n_raw > 0 && String.length e_raw > 0 ->
+                 let pkcs1 =
+                   der_tlv 0x30
+                     (der_tlv 0x02 (der_int_content n_raw)
+                      ^ der_tlv 0x02 (der_int_content e_raw))
+                 in
+                 let alg =
+                   der_tlv 0x30
+                     (der_tlv 0x06 oid_rsa_encryption ^ der_tlv 0x05 "")
+                 in
+                 let spki =
+                   der_tlv 0x30 (alg ^ der_tlv 0x03 ("\000" ^ pkcs1))
+                 in
+                 mem_store it (need 6) U64
+                   (VInt (Int64.of_int (String.length spki)));
+                 if String.length spki > cap then VInt 9L
+                 else if to_int64 (need 4) = 0L then VInt 1L
+                 else begin
+                   write_bytes it (need 4) spki;
+                   VInt 0L
+                 end
+             | _ -> VInt 1L
+         with _ -> VInt 1L)
+  | "sa_rsa_spki_to_jwk" ->
+      (* (key_der, key_len, out, cap, out_len) *)
+      let dlen = Int64.to_int (to_int64 (need 1)) in
+      let cap = Int64.to_int (to_int64 (need 3)) in
+      if
+        dlen < 0
+        || (dlen > 0 && to_int64 (need 0) = 0L)
+        || to_int64 (need 4) = 0L
+      then VInt 1L
+      else
+        (try
+           let der = bytes_of_ptr it (need 0) dlen in
+           match rsa_parse_public der with
+           | None -> VInt 1L
+           | Some (n, e) ->
+               let json =
+                 Printf.sprintf "{\"kty\":\"RSA\",\"n\":\"%s\",\"e\":\"%s\"}"
+                   (base64url_encode n) (base64url_encode e)
+               in
+               mem_store it (need 4) U64
+                 (VInt (Int64.of_int (String.length json)));
+               if String.length json > cap then VInt 9L
+               else if to_int64 (need 2) = 0L then VInt 1L
+               else begin
+                 write_bytes it (need 2) json;
+                 VInt 0L
+               end
+         with _ -> VInt 1L)
   | "sa_ed25519_public_key" ->
       if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt 1L
       else
