@@ -11727,6 +11727,46 @@ and call_builtin it name args =
   | "sa_std_ssh_channel_read" | "sa_std_ssh_channel_send_exit"
   | "sa_std_ssh_channel_close" | "sa_std_ssh_server_session_close" ->
       VInt 2L
+  | "sa_ts_available" -> VInt 0L
+  | "sa_ts_parser_new" | "sa_ts_query_cursor_new" ->
+      if to_int64 (need 0) = 0L then VInt 1L
+      else begin
+        mem_store it (need 0) U64 (VInt 0L);
+        VInt 8L
+      end
+  | "sa_ts_query_new" ->
+      if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) U64 (VInt 0L);
+        if to_int64 (need 5) <> 0L then
+          mem_store it (need 5) U32 (VInt 0L);
+        if to_int64 (need 6) <> 0L then
+          mem_store it (need 6) U32 (VInt 0L);
+        let llen = Int64.to_int (to_int64 (need 1)) in
+        if to_int64 (need 0) = 0L || llen = 0 || llen > 64
+           || to_int64 (need 2) = 0L
+        then VInt 1L
+        else VInt 8L
+      end
+  | "sa_ts_parser_set_language" ->
+      let nlen = Int64.to_int (to_int64 (need 2)) in
+      if to_int64 (need 1) = 0L || nlen = 0 || nlen > 64 then VInt 1L
+      else VInt 8L
+  | "sa_ts_parse" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if to_int64 (need 1) = 0L then VInt 1L else VInt 8L
+      end
+  | "sa_ts_parse_incremental" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) U64 (VInt 0L);
+        if to_int64 (need 2) = 0L then VInt 1L else VInt 8L
+      end
+  | "sa_ts_parser_free" | "sa_ts_tree_free" | "sa_ts_tree_root" | "sa_ts_tree_sexp" | "sa_ts_node_free" | "sa_ts_node_type" | "sa_ts_node_text" | "sa_ts_node_byte_range" | "sa_ts_node_child_count" | "sa_ts_node_named_child_count" | "sa_ts_node_child" | "sa_ts_node_child_by_field" | "sa_ts_node_parent" | "sa_ts_node_is_named" | "sa_ts_node_is_missing" | "sa_ts_node_has_error" | "sa_ts_node_start_point" | "sa_ts_node_end_point" | "sa_ts_query_free" | "sa_ts_query_pattern_count" | "sa_ts_query_capture_count" | "sa_ts_query_capture_name" | "sa_ts_query_cursor_free" | "sa_ts_query_exec" | "sa_ts_query_next_match" | "sa_ts_query_match_capture" | "sa_ts_tree_edit" ->
+      VInt 2L
   | "sa_netx_init" ->
       let cap = to_int64 (need 0) in
       let reactors = Int64.to_int (to_int64 (need 1)) in
