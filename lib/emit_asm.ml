@@ -965,7 +965,7 @@ let builtin_externs =
     "sa_math_tan"; "sa_math_asin"; "sa_math_acos"; "sa_math_atan";
     "sa_math_atan2"; "sa_math_hypot"; "sa_math_sinh"; "sa_math_cosh";
     "sa_math_tanh"; "sa_math_exp"; "sa_math_log"; "sa_math_log10";
-    "sa_math_log2";
+    "sa_math_log2"; "sa_math_expm1"; "sa_math_log1p"; "sa_math_frexp";
     "sa_fmt_i64"; "sa_fmt_u64"; "sa_fmt_bool"; "sa_fmt_bytes";
     "sa_fmt_buffer_data"; "sa_fmt_buffer_len"; "sa_fmt_buffer_free";
     "sa_fmt_i64_into"; "sa_fmt_u64_into"; "sa_fmt_bool_into"; "sa_fmt_bytes_into";
@@ -1889,7 +1889,8 @@ let emit_builtins m buf =
     e "    ret"
   end;
   if List.exists declared
-       [ "sa_math_exp"; "sa_math_sinh"; "sa_math_cosh"; "sa_math_tanh" ]
+       [ "sa_math_exp"; "sa_math_sinh"; "sa_math_cosh"; "sa_math_tanh";
+         "sa_math_expm1" ]
   then begin
     (* e^x = 2^(x*log2 e); split exponent into int+frac for f2xm1/fscale *)
     e ".Lsa_math_exp_core:";
@@ -1967,6 +1968,57 @@ let emit_builtins m buf =
     e ".Lsa_math_tanh_done:";
     e "    movq xmm0, xmm2";
     e "    add rsp, 24";
+    e "    ret"
+  end;
+  if declared "sa_math_expm1" && not (defined "sa_math_expm1") then begin
+    e "sa_math_expm1:";
+    e "    call .Lsa_math_exp_core";
+    e "    mov rax, 0x3ff0000000000000";
+    e "    movq xmm1, rax";
+    e "    subsd xmm0, xmm1";
+    e "    ret"
+  end;
+  math1 "sa_math_log1p"
+    [ "    fldln2"; "    fld1"; "    fld qword ptr [rsp]"; "    faddp";
+      "    fyl2x" ];
+  if declared "sa_math_frexp" && not (defined "sa_math_frexp") then begin
+    (* significand in [0.5,1), exponent (i32) through rsi; 0 for 0/inf/nan *)
+    e "sa_math_frexp:";
+    e "    mov rax, rdi";
+    e "    mov rcx, rax";
+    e "    shr rcx, 52";
+    e "    and ecx, 0x7ff";
+    e "    cmp ecx, 0x7ff";
+    e "    je .Lsa_frexp_zero_exp";
+    e "    test ecx, ecx";
+    e "    jnz .Lsa_frexp_normal";
+    e "    mov rcx, rax";
+    e "    mov rdx, 0x000fffffffffffff";
+    e "    and rcx, rdx";
+    e "    jz .Lsa_frexp_zero_exp";
+    (* subnormal: scale by 2^64, decompose, adjust exponent by -64 *)
+    e "    movq xmm0, rdi";
+    e "    mov rax, 0x43f0000000000000";
+    e "    movq xmm1, rax";
+    e "    mulsd xmm0, xmm1";
+    e "    movq rdi, xmm0";
+    e "    call sa_math_frexp";
+    e "    mov eax, [rsi]";
+    e "    sub eax, 64";
+    e "    mov [rsi], eax";
+    e "    ret";
+    e ".Lsa_frexp_zero_exp:";
+    e "    mov dword ptr [rsi], 0";
+    e "    movq xmm0, rdi";
+    e "    ret";
+    e ".Lsa_frexp_normal:";
+    e "    sub ecx, 1022";
+    e "    mov [rsi], ecx";
+    e "    mov rcx, 0x800fffffffffffff";
+    e "    and rax, rcx";
+    e "    mov rcx, 0x3fe0000000000000";
+    e "    or rax, rcx";
+    e "    movq xmm0, rax";
     e "    ret"
   end;
   if declared "sa_math_random" && not (defined "sa_math_random") then begin

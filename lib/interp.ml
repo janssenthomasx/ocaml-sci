@@ -4388,6 +4388,12 @@ and call_builtin it name args =
   | "sa_math_log2" ->
       let x = to_float (need 0) in
       VFloat (log x /. log 2.0)
+  | "sa_math_expm1" -> VFloat (Float.expm1 (to_float (need 0)))
+  | "sa_math_log1p" -> VFloat (Float.log1p (to_float (need 0)))
+  | "sa_math_frexp" ->
+      let (mantissa, exponent) = frexp (to_float (need 0)) in
+      mem_store it (need 1) I32 (VInt (Int64.of_int exponent));
+      VFloat mantissa
   | "sa_math_pow" -> VFloat (to_float (need 0) ** to_float (need 1))
   | "sa_math_random" -> VFloat (Random.State.float rand_state 1.0)
   | "pthread_spawn" ->

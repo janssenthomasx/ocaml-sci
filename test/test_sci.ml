@@ -551,6 +551,91 @@ let test_asm_e2e () =
              call @sa_print_bytes(&ERR_MSG, 4)\n\
              return 1\n\
          ",
+         0, "ok\n");
+        ("math2",
+         prelude ^
+         "@extern sa_math_expm1(x: f64) -> f64\n\
+         @extern sa_math_log1p(x: f64) -> f64\n\
+         @extern sa_math_frexp(x: f64, &exp_out: ptr) -> f64\n\
+         @near(v: f64, want: f64) -> i64:\n\
+         L_E:\n\
+             d = fsub v, want\n\
+             a = fcmp_lt d, 0.000001\n\
+             b = fcmp_gt d, -0.000001\n\
+             ok = and a, b\n\
+             !v\n\
+             !want\n\
+             !d\n\
+             !a\n\
+             !b\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @main() -> i32:\n\
+         L_E:\n\
+             n = 0 as i64\n\
+             r = call @sa_math_expm1(1.0)\n\
+             k = call @near(r, 1.718281828459045)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             r = call @sa_math_log1p(1.0)\n\
+             k = call @near(r, 0.6931471805599453)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             slot = alloc 8\n\
+             r = call @sa_math_frexp(12.0, &slot)\n\
+             k = call @near(r, 0.75)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             ev = load slot+0 as i32\n\
+             ok1 = eq ev, 4\n\
+             br ok1 -> L_A, L_B\n\
+         L_A:\n\
+             !ok1\n\
+             n = add n, 1\n\
+             jmp L_C\n\
+         L_B:\n\
+             !ok1\n\
+             jmp L_C\n\
+         L_C:\n\
+             !ev\n\
+             r = call @sa_math_frexp(0.0, &slot)\n\
+             k = call @near(r, 0.0)\n\
+             n = add n, k\n\
+             !r\n\
+             !k\n\
+             ev = load slot+0 as i32\n\
+             ok2 = eq ev, 0\n\
+             br ok2 -> L_D, L_E2\n\
+         L_D:\n\
+             !ok2\n\
+             n = add n, 1\n\
+             jmp L_F\n\
+         L_E2:\n\
+             !ok2\n\
+             jmp L_F\n\
+         L_F:\n\
+             !ev\n\
+             !slot\n\
+             ok = eq n, 6\n\
+             !n\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
          0, "ok\n") ]
     in
     List.iter
