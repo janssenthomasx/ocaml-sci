@@ -179,6 +179,7 @@ type interp = {
   onces : (int, bool ref) Hashtbl.t;
   waitgroups : (int, int ref) Hashtbl.t;
   globals_u64 : (string, int64) Hashtbl.t;
+  modstate : (int64, int64) Hashtbl.t;
   globals_bytes : (string, string) Hashtbl.t;
   idmaps : (int, (int64, string) Hashtbl.t) Hashtbl.t;
   idsets : (int, (int64, unit) Hashtbl.t) Hashtbl.t;
@@ -250,6 +251,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       onces = Hashtbl.create 8;
       waitgroups = Hashtbl.create 8;
       globals_u64 = Hashtbl.create 8;
+      modstate = Hashtbl.create 8;
       globals_bytes = Hashtbl.create 8;
       idmaps = Hashtbl.create 4;
       idsets = Hashtbl.create 4;
@@ -4148,8 +4150,68 @@ and call_builtin it name args =
       let s = bytes_of_ptr it ptr len in
       it.stdout_cb s;
       VVoid
-  | "sys_exit" ->
+  | "sys_exit" | "sa_sys_exit" ->
       raise (Exit_exn (Int64.to_int (to_int64 (need 0))))
+  | "sa_std_println" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      it.stdout_cb (bytes_of_ptr it (need 0) len ^ "\n");
+      VInt 0L
+  | "sa_modstate_get_u64" ->
+      (match Hashtbl.find_opt it.modstate (to_int64 (need 0)) with
+       | Some v -> VInt v
+       | None -> VInt 0L)
+  | "sa_modstate_set_u64" ->
+      Hashtbl.replace it.modstate (to_int64 (need 0)) (to_int64 (need 1));
+      VInt 0L
+  | "sa_deno_btoa" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      fmt_new it (base64_encode (bytes_of_ptr it (need 0) len))
+  | "sa_deno_atob" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      (try fmt_new it (base64_decode_exn (bytes_of_ptr it (need 0) len))
+       with Invalid_argument _ -> VInt 0L)
+  | "sa_b64dec_simd" ->
+      let len = Int64.to_int (to_int64 (need 1)) in
+      let data = bytes_of_ptr it (need 0) len in
+      let val_of c =
+        match c with
+        | 'A'..'Z' -> Some (Char.code c - 65)
+        | 'a'..'z' -> Some (Char.code c - 71)
+        | '0'..'9' -> Some (Char.code c + 4)
+        | '+' -> Some 62
+        | '/' -> Some 63
+        | _ -> None
+      in
+      let out = Buffer.create (len / 4 * 3 + 3) in
+      let acc = ref 0 and nch = ref 0 and stopped = ref false in
+      let i = ref 0 in
+      while not !stopped && !i < len do
+        (match val_of data.[!i] with
+         | None -> stopped := true
+         | Some v ->
+             acc := (!acc lsl 6) lor v;
+             incr nch;
+             if !nch = 4 then begin
+               Buffer.add_char out (Char.chr ((!acc lsr 16) land 255));
+               Buffer.add_char out (Char.chr ((!acc lsr 8) land 255));
+               Buffer.add_char out (Char.chr (!acc land 255));
+               acc := 0; nch := 0
+             end);
+        incr i
+      done;
+      if !nch = 2 then
+        Buffer.add_char out (Char.chr ((!acc lsr 4) land 255))
+      else if !nch = 3 then begin
+        Buffer.add_char out (Char.chr ((!acc lsr 10) land 255));
+        Buffer.add_char out (Char.chr ((!acc lsr 2) land 255))
+      end;
+      let text = Buffer.contents out in
+      (match decode_ptr it (need 2) with
+       | Some (b, off) ->
+           Bytes.blit_string text 0 (block_bytes it (b, off))
+             (Int64.to_int off) (String.length text)
+       | None -> ());
+      VInt (Int64.of_int (String.length text))
   | "sys_argc" -> VInt (Int64.of_int (List.length it.argv))
   | "sys_argv" ->
       let idx = Int64.to_int (to_int64 (need 0)) in

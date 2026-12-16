@@ -1687,6 +1687,141 @@ let test_asm_e2e () =
              return 1\n\
          ",
          0, "ok\n");
+        ("modstate",
+         prelude ^
+         "@extern sa_modstate_get_u64(key: u64) -> u64\n\
+         @extern sa_modstate_set_u64(key: u64, value: u64) -> i32\n\
+         @extern sa_deno_btoa(&data: ptr, data_len: u64) -> u64\n\
+         @extern sa_deno_atob(&data: ptr, data_len: u64) -> u64\n\
+         @extern sa_b64dec_simd(&data: ptr, data_len: u64, &out: ptr) -> u64\n\
+         @extern sa_fmt_buffer_data(buffer: u64) -> &ptr\n\
+         @extern sa_fmt_buffer_len(buffer: u64) -> u64\n\
+         @extern sa_fmt_buffer_free(^buffer: u64) -> i32\n\
+         @extern sa_std_println(&msg: ptr, len: u64) -> i32!\n\
+         @extern sa_sys_exit(code: i32) -> void\n\
+         @const HELLO = utf8:\"hello\"\n\
+         @const B64 = utf8:\"aGVsbG8=\"\n\
+         @const B64NP = utf8:\"aGVsbG8\"\n\
+         @const BAD = utf8:\"aGV!\"\n\
+         @const HI = utf8:\"hi\"\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             buf = alloc 32\n\
+             v = call @sa_modstate_get_u64(12345)\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !v\n\
+             st = call @sa_modstate_set_u64(12345, 42)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = call @sa_modstate_get_u64(12345)\n\
+             c = call @chk(v, 42)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !v\n\
+             st = call @sa_modstate_set_u64(12345, 7)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = call @sa_modstate_get_u64(12345)\n\
+             c = call @chk(v, 7)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !v\n\
+             v = call @sa_modstate_get_u64(999)\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !v\n\
+             h = call @sa_deno_btoa(&HELLO, 5)\n\
+             n = call @sa_fmt_buffer_len(h)\n\
+             c = call @chk(n, 8)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             p = call @sa_fmt_buffer_data(h)\n\
+             call @sa_print_bytes(&p, n)\n\
+             !p\n\
+             !n\n\
+             st = call @sa_fmt_buffer_free(^h)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             h = call @sa_deno_atob(&B64, 8)\n\
+             n = call @sa_fmt_buffer_len(h)\n\
+             c = call @chk(n, 5)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             p = call @sa_fmt_buffer_data(h)\n\
+             call @sa_print_bytes(&p, n)\n\
+             !p\n\
+             !n\n\
+             st = call @sa_fmt_buffer_free(^h)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             h = call @sa_deno_atob(&BAD, 4)\n\
+             c = call @chk(h, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !h\n\
+             n = call @sa_b64dec_simd(&B64, 8, &buf)\n\
+             c = call @chk(n, 5)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             call @sa_print_bytes(&buf, n)\n\
+             !n\n\
+             n = call @sa_b64dec_simd(&B64NP, 7, &buf)\n\
+             c = call @chk(n, 5)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             call @sa_print_bytes(&buf, n)\n\
+             !n\n\
+             n = call @sa_b64dec_simd(&BAD, 4, &buf)\n\
+             c = call @chk(n, 2)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !n\n\
+             !buf\n\
+             res = call @sa_std_println(&HI, 2)\n\
+    st = ? res\n\
+    c = call @chk(st, 0)\n\
+    cnt = add cnt, c\n\
+    !st\n\
+    !c\n\
+    !res\n\
+             ok = eq cnt, 15\n\
+             !cnt\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             call @sa_sys_exit(0)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "aGVsbG8=hellohellohellohi\nok\n");
         ]
     in
     List.iter
