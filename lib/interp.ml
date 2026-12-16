@@ -189,6 +189,55 @@ type tls_cfg = {
   mutable tc_verify_ss : bool;
 }
 
+type rx_ast =
+  | Rx_empty
+  | Rx_char of char
+  | Rx_any of bool (* true = matches newline too *)
+  | Rx_class of bytes
+  | Rx_bol
+  | Rx_eol
+  | Rx_group of int * rx_ast
+  | Rx_concat of rx_ast * rx_ast
+  | Rx_alt of rx_ast * rx_ast
+  | Rx_repeat of rx_ast * int * int (* min, max; max<0 = infinity *)
+  | Rx_backref of int
+  | Rx_wb of int (* 0=\b 1=\B 2=\< 3=\> *)
+
+type rx_inst =
+  | Ri_char of char
+  | Ri_any of bool
+  | Ri_class of bytes
+  | Ri_bol
+  | Ri_eol
+  | Ri_save of int
+  | Ri_split of int * int
+  | Ri_jmp of int
+  | Ri_match
+  | Ri_backref of int
+  | Ri_wb of int
+
+type rx_prog = {
+  rp_insts : rx_inst array;
+  rp_ngroups : int;
+  rp_icase : bool;
+  rp_newline : bool;
+}
+
+type rx_match_data = {
+  rm_text : string;
+  rm_groups : (int * int) option array;
+}
+
+type rx_list_data = {
+  rl_text : string;
+  rl_matches : (int * int) option array list;
+}
+
+type rx_split_data = {
+  rsd_text : string;
+  rsd_pieces : (int * int) option array;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -203,6 +252,11 @@ type interp = {
   cookie_jars : (int, cookie_jar) Hashtbl.t;
   cookie_last_err : string ref;
   tls_cfgs : (int, tls_cfg) Hashtbl.t;
+  regexes : (int, rx_prog) Hashtbl.t;
+  regex_matches : (int, rx_match_data) Hashtbl.t;
+  regex_lists : (int, rx_list_data) Hashtbl.t;
+  regex_splits : (int, rx_split_data) Hashtbl.t;
+  regex_buffers : (int, string ref) Hashtbl.t;
   tl_cells : (int64, tvalue) Hashtbl.t;
   handles : (int, string) Hashtbl.t;
   ee_listeners : (int, (string * int) list) Hashtbl.t;
@@ -272,6 +326,11 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       cookie_jars = Hashtbl.create 8;
       cookie_last_err = ref "";
       tls_cfgs = Hashtbl.create 8;
+      regexes = Hashtbl.create 8;
+      regex_matches = Hashtbl.create 8;
+      regex_lists = Hashtbl.create 8;
+      regex_splits = Hashtbl.create 8;
+      regex_buffers = Hashtbl.create 8;
       tl_cells = Hashtbl.create 8;
       handles = Hashtbl.create 8;
       ee_listeners = Hashtbl.create 8;
@@ -2113,6 +2172,632 @@ let tls_pem_validate pem =
   in
   loop 0 0
 
+
+exception Rx_compile_error
+
+let rx_class_char_pred name c =
+  let n = Char.code c in
+  match name with
+  | "alpha" -> (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+  | "digit" -> c >= '0' && c <= '9'
+  | "alnum" ->
+      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+  | "upper" -> c >= 'A' && c <= 'Z'
+  | "lower" -> c >= 'a' && c <= 'z'
+  | "space" -> c = ' ' || c = '\t' || c = '\n' || c = '\012' || c = '\013'
+  | "blank" -> c = ' ' || c = '\t'
+  | "punct" ->
+      (n >= 33 && n <= 47) || (n >= 58 && n <= 64) ||
+      (n >= 91 && n <= 96) || (n >= 123 && n <= 126)
+  | "cntrl" -> n < 32 || n = 127
+  | "xdigit" ->
+      (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+  | "graph" -> n >= 33 && n <= 126
+  | "print" -> n >= 32 && n <= 126
+  | _ -> raise Rx_compile_error
+
+let rec rx_parse_pattern pat extended newline =
+  let s = pat in
+  let n = String.length s in
+  let pos = ref 0 in
+  let ngroups = ref 0 in
+  let peek () = if !pos < n then Some s.[!pos] else None in
+  let peek2 () = if !pos + 1 < n then Some s.[!pos + 1] else None in
+  let bump () = if !pos < n then begin let c = s.[!pos] in incr pos; Some c end else None in
+  let is_alt_sep () =
+    match peek () with
+    | Some '|' when extended -> true
+    | Some '\\' when not extended ->
+        (match peek2 () with Some '|' -> true | _ -> false)
+    | _ -> false
+  in
+  let is_group_close () =
+    match peek () with
+    | Some ')' when extended -> true
+    | Some '\\' when not extended ->
+        (match peek2 () with Some ')' -> true | _ -> false)
+    | _ -> false
+  in
+  let rec parse_alt () =
+    let first = parse_concat () in
+    if is_alt_sep () then begin
+      if extended then incr pos else pos := !pos + 2;
+      let rest = parse_alt () in
+      Rx_alt (first, rest)
+    end else first
+  and parse_concat () =
+    let rec go acc_any last =
+      if !pos >= n || is_alt_sep () || is_group_close () then last
+      else begin
+        let item = parse_repeat (not acc_any) in
+        go true (match last with
+          | Rx_empty -> item
+          | _ -> Rx_concat (last, item))
+      end
+    in
+    go false Rx_empty
+  and parse_repeat first_in_concat =
+    let node = parse_atom first_in_concat in
+    let is_quantifier_ahead () =
+      match peek () with
+      | Some '*' -> true
+      | Some '+' when extended -> true
+      | Some '?' when extended -> true
+      | Some '{' when extended -> true
+      | Some '\\' when not extended ->
+          (match peek2 () with
+           | Some ('+' | '?' | '{') -> true
+           | _ -> false)
+      | _ -> false
+    in
+    let rec go node =
+      if not (is_quantifier_ahead ()) then node
+      else begin
+        let node =
+          match peek () with
+          | Some '*' -> incr pos; Rx_repeat (node, 0, -1)
+          | Some '+' -> incr pos; Rx_repeat (node, 1, -1)
+          | Some '?' -> incr pos; Rx_repeat (node, 0, 1)
+          | Some '{' -> incr pos; parse_interval node
+          | Some '\\' ->
+              incr pos;
+              (match bump () with
+               | Some '+' -> Rx_repeat (node, 1, -1)
+               | Some '?' -> Rx_repeat (node, 0, 1)
+               | Some '{' -> parse_interval node
+               | _ -> raise Rx_compile_error)
+          | _ -> node
+        in
+        go node
+      end
+    in
+    go node
+  and parse_interval node =
+    (* pos just past '{' (ERE) or '{' after backslash (BRE) *)
+    let read_uint () =
+      let acc = ref 0 and any = ref false in
+      while !pos < n && s.[!pos] >= '0' && s.[!pos] <= '9' do
+        acc := !acc * 10 + (Char.code s.[!pos] - 48);
+        any := true;
+        incr pos
+      done;
+      if !any then Some !acc else None
+    in
+    let lo =
+      match read_uint () with
+      | Some v -> v
+      | None -> raise Rx_compile_error
+    in
+    let hi =
+      if peek () = Some ',' then begin
+        incr pos;
+        match read_uint () with
+        | Some v -> v
+        | None -> -1
+      end else lo
+    in
+    let close_ok =
+      if extended then peek () = Some '}'
+      else peek () = Some '\\' && peek2 () = Some '}'
+    in
+    if not close_ok then raise Rx_compile_error;
+    if extended then incr pos else pos := !pos + 2;
+    if lo > 255 || hi > 255 || (hi >= 0 && hi < lo) then raise Rx_compile_error;
+    Rx_repeat (node, lo, hi)
+  and parse_atom _first =
+    match bump () with
+    | None -> Rx_empty
+    | Some c ->
+        (match c with
+         | '(' when extended ->
+             incr ngroups;
+             let slot = !ngroups in
+             let body = parse_alt () in
+             if is_group_close () then begin incr pos; Rx_group (slot, body) end
+             else raise Rx_compile_error
+         | '\\' when not extended ->
+             (match bump () with
+              | None -> raise Rx_compile_error
+              | Some c2 ->
+                  (match c2 with
+                   | '(' ->
+                       incr ngroups;
+                       let slot = !ngroups in
+                       let body = parse_alt () in
+                       if is_group_close () then begin pos := !pos + 2; Rx_group (slot, body) end
+                       else raise Rx_compile_error
+                   | '1' .. '9' ->
+                       let g = Char.code c2 - 48 in
+                       if g > !ngroups then raise Rx_compile_error;
+                       Rx_backref g
+                   | 'b' -> Rx_wb 0
+                   | 'B' -> Rx_wb 1
+                   | '<' -> Rx_wb 2
+                   | '>' -> Rx_wb 3
+                   | 'w' -> Rx_class (rx_word_bitmap false)
+                   | 'W' -> Rx_class (rx_word_bitmap true)
+                   | 's' -> Rx_class (rx_space_bitmap false)
+                   | 'S' -> Rx_class (rx_space_bitmap true)
+                   | _ -> Rx_char c2))
+         | '\\' ->
+             (match bump () with
+              | None -> raise Rx_compile_error
+              | Some c2 ->
+                  (match c2 with
+                   | '1' .. '9' ->
+                       let g = Char.code c2 - 48 in
+                       if g > !ngroups then raise Rx_compile_error;
+                       Rx_backref g
+                   | 'b' -> Rx_wb 0
+                   | 'B' -> Rx_wb 1
+                   | '<' -> Rx_wb 2
+                   | '>' -> Rx_wb 3
+                   | 'w' -> Rx_class (rx_word_bitmap false)
+                   | 'W' -> Rx_class (rx_word_bitmap true)
+                   | 's' -> Rx_class (rx_space_bitmap false)
+                   | 'S' -> Rx_class (rx_space_bitmap true)
+                   | _ -> Rx_char c2))
+         | '.' -> Rx_any (not newline)
+         | '[' -> Rx_class (parse_class ())
+         | '^' -> if extended || _first then Rx_bol else Rx_char '^'
+         | '$' ->
+             let at_end =
+               !pos >= n || is_alt_sep () || is_group_close ()
+             in
+             if extended || at_end then Rx_eol else Rx_char '$'
+         | '*' | '+' | '?' when extended -> raise Rx_compile_error
+         | _ -> Rx_char c)
+  and parse_class () =
+    let bm = Bytes.make 32 '\000' in
+    let negate = ref false in
+    if peek () = Some '^' then begin negate := true; incr pos end;
+    let first = ref true in
+    let set_char ch =
+      let code = Char.code ch in
+      let idx = code / 8 in
+      Bytes.set bm idx
+        (Char.chr (Char.code (Bytes.get bm idx) lor (1 lsl (code land 7))))
+    in
+    let rec loop () =
+      match peek () with
+      | None -> raise Rx_compile_error
+      | Some ']' when not !first -> incr pos
+      | Some _ ->
+          first := false;
+          parse_class_item bm set_char;
+          loop ()
+    in
+    loop ();
+    if !negate then begin
+      for i = 0 to 31 do
+        Bytes.set bm i (Char.chr (255 - Char.code (Bytes.get bm i)))
+      done;
+      if newline then begin
+        let idx = 10 / 8 in
+        Bytes.set bm idx
+          (Char.chr (Char.code (Bytes.get bm idx) land (255 - (1 lsl (10 land 7)))))
+      end
+    end;
+    bm
+  and parse_class_item _bm set_char =
+    let c1 = match bump () with Some c -> c | None -> raise Rx_compile_error in
+    if c1 = '[' && peek () = Some ':' then begin
+      (* POSIX class [:name:] *)
+      pos := !pos + 2;
+      let start = !pos in
+      let rec find_end i =
+        if i + 1 >= n then raise Rx_compile_error
+        else if s.[i] = ':' && s.[i + 1] = ']' then i
+        else find_end (i + 1)
+      in
+      let e = find_end start in
+      let name = String.sub s start (e - start) in
+      pos := e + 2;
+      for code = 0 to 255 do
+        if rx_class_char_pred name (Char.chr code) then set_char (Char.chr code)
+      done
+    end else if c1 = '[' && (peek () = Some '.' || peek () = Some '=') then begin
+      incr pos;
+      let x = match bump () with Some c -> c | None -> raise Rx_compile_error in
+      set_char x;
+      (match bump (), bump () with
+       | Some _, Some _ -> ()
+       | _ -> raise Rx_compile_error)
+    end else begin
+      (* range? *)
+      if peek () = Some '-' then begin
+        incr pos;
+        match peek () with
+        | Some ']' -> set_char c1; set_char '-'
+        | Some c2 ->
+            incr pos;
+            let lo = Char.code c1 and hi = Char.code c2 in
+            if hi < lo then raise Rx_compile_error;
+            for code = lo to hi do set_char (Char.chr code) done
+        | None -> raise Rx_compile_error
+      end else set_char c1
+    end
+  in
+  let ast = parse_alt () in
+  ignore !ngroups;
+  if !pos < n then raise Rx_compile_error;
+  (ast, !ngroups)
+and rx_word_bitmap neg =
+  let bm = Bytes.make 32 '\000' in
+  for code = 0 to 255 do
+    let c = Char.chr code in
+    let is = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+             (c >= '0' && c <= '9') || c = '_' in
+    if is <> neg then begin
+      let idx = code / 8 in
+      Bytes.set bm idx (Char.chr (Char.code (Bytes.get bm idx) lor (1 lsl (code land 7))))
+    end
+  done;
+  bm
+and rx_space_bitmap neg =
+  let bm = Bytes.make 32 '\000' in
+  let test c =
+    c = ' ' || c = '\t' || c = '\n' || c = '\012' || c = '\013'
+  in
+  for code = 0 to 255 do
+    if test (Char.chr code) <> neg then begin
+      let idx = code / 8 in
+      Bytes.set bm idx (Char.chr (Char.code (Bytes.get bm idx) lor (1 lsl (code land 7))))
+    end
+  done;
+  bm
+let rx_compile_ast ast ngroups icase newline =
+  let prog = ref [] in
+  let emit inst =
+    let idx = List.length !prog in
+    prog := inst :: !prog;
+    idx
+  in
+  let patch idx inst =
+    let rec rep i = function
+      | [] -> []
+      | _ :: tl when i = 0 -> inst :: tl
+      | h :: tl -> h :: rep (i - 1) tl
+    in
+    prog := rep (List.length !prog - 1 - idx) !prog
+  in
+  let pc_now () = List.length !prog in
+  let rec gen = function
+    | Rx_empty -> ()
+    | Rx_char c -> ignore (emit (Ri_char c))
+    | Rx_any incl -> ignore (emit (Ri_any incl))
+    | Rx_class bm -> ignore (emit (Ri_class bm))
+    | Rx_bol -> ignore (emit Ri_bol)
+    | Rx_eol -> ignore (emit Ri_eol)
+    | Rx_group (slot, body) ->
+        ignore (emit (Ri_save (slot * 2)));
+        gen body;
+        ignore (emit (Ri_save (slot * 2 + 1)))
+    | Rx_concat (a, b) -> gen a; gen b
+    | Rx_alt (a, b) ->
+        let split_at = emit (Ri_split (0, 0)) in
+        let branch_a = pc_now () in
+        gen a;
+        let jmp_at = emit (Ri_jmp 0) in
+        let branch_b = pc_now () in
+        patch split_at (Ri_split (branch_a, branch_b));
+        gen b;
+        patch jmp_at (Ri_jmp (pc_now ()))
+    | Rx_repeat (body, lo, hi) ->
+        if hi < 0 then begin
+          if lo = 0 then begin
+            let split_at = emit (Ri_split (0, 0)) in
+            let body_pc = pc_now () in
+            gen body;
+            ignore (emit (Ri_jmp split_at));
+            patch split_at (Ri_split (body_pc, pc_now ()))
+          end else begin
+            for _ = 2 to lo do gen body done;
+            let body_pc = pc_now () in
+            gen body;
+            let split_at = emit (Ri_split (body_pc, 0)) in
+            patch split_at (Ri_split (body_pc, pc_now ()))
+          end
+        end else begin
+          for _ = 1 to lo do gen body done;
+          let remaining = hi - lo in
+          let patches = ref [] in
+          for _ = 1 to remaining do
+            let split_at = emit (Ri_split (0, 0)) in
+            patches := split_at :: !patches;
+            let body_pc = pc_now () in
+            patch split_at (Ri_split (body_pc, 0));
+            gen body
+          done;
+          let after = pc_now () in
+          List.iter (fun p ->
+            let cur = List.nth !prog (List.length !prog - 1 - p) in
+            match cur with
+            | Ri_split (a, _) -> patch p (Ri_split (a, after))
+            | _ -> ()) !patches
+        end
+    | Rx_backref g -> ignore (emit (Ri_backref g))
+    | Rx_wb k -> ignore (emit (Ri_wb k))
+  in
+  ignore (emit (Ri_save 0));
+  gen ast;
+  ignore (emit (Ri_save 1));
+  ignore (emit Ri_match);
+  { rp_insts = Array.of_list (List.rev !prog);
+    rp_ngroups = ngroups; rp_icase = icase; rp_newline = newline }
+
+let rx_char_eq icase a b =
+  if icase then Char.lowercase_ascii a = Char.lowercase_ascii b else a = b
+
+let rx_class_match bm icase c =
+  let test ch =
+    let code = Char.code ch in
+    Char.code (Bytes.get bm (code / 8)) land (1 lsl (code land 7)) <> 0
+  in
+  test c ||
+  (icase && (test (Char.uppercase_ascii c) || test (Char.lowercase_ascii c)))
+
+let rx_is_word c =
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+  (c >= '0' && c <= '9') || c = '_'
+
+let rx_compile_pattern pat cflags =
+  let extended = cflags land 1 <> 0 in
+  let icase = cflags land 2 <> 0 in
+  let newline = cflags land 4 <> 0 in
+  try
+    let (ast, ngroups) = rx_parse_pattern pat extended newline in
+    Some (rx_compile_ast ast ngroups icase newline)
+  with Rx_compile_error -> None
+
+let rx_exec prog text range_start range_end =
+  let insts = prog.rp_insts in
+  let ntext = String.length text in
+  let caps = Array.make (2 * (prog.rp_ngroups + 1)) (-1) in
+  let steps = ref 0 in
+  let bol_ok sp =
+    sp = range_start ||
+    (prog.rp_newline && sp > 0 && sp <= ntext && text.[sp - 1] = '\n')
+  in
+  let eol_ok sp =
+    sp = range_end ||
+    (prog.rp_newline && sp < range_end && text.[sp] = '\n')
+  in
+  let word_at sp =
+    if sp < 0 || sp >= ntext then false else rx_is_word text.[sp]
+  in
+  let rec run pc sp =
+    incr steps;
+    if !steps > 2000000 then false
+    else begin
+      match insts.(pc) with
+      | Ri_char c ->
+          sp < range_end && rx_char_eq prog.rp_icase text.[sp] c &&
+          run (pc + 1) (sp + 1)
+      | Ri_any incl ->
+          sp < range_end && (incl || text.[sp] <> '\n') && run (pc + 1) (sp + 1)
+      | Ri_class bm ->
+          sp < range_end && rx_class_match bm prog.rp_icase text.[sp] &&
+          run (pc + 1) (sp + 1)
+      | Ri_bol -> bol_ok sp && run (pc + 1) sp
+      | Ri_eol -> eol_ok sp && run (pc + 1) sp
+      | Ri_save slot ->
+          let old = caps.(slot) in
+          caps.(slot) <- sp;
+          if run (pc + 1) sp then true
+          else begin caps.(slot) <- old; false end
+      | Ri_split (a, b) -> run a sp || run b sp
+      | Ri_jmp a -> run a sp
+      | Ri_match -> true
+      | Ri_backref g ->
+          let gs = caps.(g * 2) and ge = caps.(g * 2 + 1) in
+          if gs < 0 || ge < 0 then false
+          else begin
+            let len = ge - gs in
+            if sp + len > range_end then false
+            else begin
+              let ok = ref true in
+              for i = 0 to len - 1 do
+                if not (rx_char_eq prog.rp_icase text.[sp + i] text.[gs + i]) then
+                  ok := false
+              done;
+              !ok && run (pc + 1) (sp + len)
+            end
+          end
+      | Ri_wb kind ->
+          let before = word_at (sp - 1) in
+          let after = word_at sp in
+          let ok =
+            match kind with
+            | 0 -> before <> after
+            | 1 -> before = after
+            | 2 -> (not before) && after
+            | _ -> before && (not after)
+          in
+          ok && run (pc + 1) sp
+    end
+  in
+  let rec try_start start =
+    if start > range_end then None
+    else begin
+      Array.fill caps 0 (Array.length caps) (-1);
+      steps := 0;
+      if run 0 start then Some (Array.copy caps) else try_start (start + 1)
+    end
+  in
+  try_start range_start
+
+let rx_caps_to_groups caps ngroups =
+  Array.init (ngroups + 1) (fun i ->
+    let so = caps.(i * 2) and eo = caps.(i * 2 + 1) in
+    if so < 0 || eo < 0 then None else Some (so, eo))
+
+let rx_collect_matches prog text =
+  let n = String.length text in
+  let rec go pos acc =
+    if pos > n then List.rev acc
+    else begin
+      match rx_exec prog text pos n with
+      | None -> List.rev acc
+      | Some caps ->
+          let groups = rx_caps_to_groups caps prog.rp_ngroups in
+          let (ms, me) =
+            match groups.(0) with Some (a, b) -> (a, b) | None -> (pos, pos)
+          in
+          let next = if me = ms then me + 1 else me in
+          go next (groups :: acc)
+    end
+  in
+  go 0 []
+
+let rx_expand_replacement buf text groups replacement =
+  let total = Array.length groups - 1 in
+  let append_group idx =
+    if idx < Array.length groups then begin
+      match groups.(idx) with
+      | Some (a, b) -> Buffer.add_substring buf text a (b - a)
+      | None -> ()
+    end
+  in
+  let n = String.length replacement in
+  let i = ref 0 in
+  while !i < n do
+    let c = replacement.[!i] in
+    if c <> '$' || !i + 1 >= n then begin
+      Buffer.add_char buf c;
+      incr i
+    end else begin
+      let next = replacement.[!i + 1] in
+      if next = '$' then begin
+        Buffer.add_char buf '$';
+        i := !i + 2
+      end else if next = '&' then begin
+        append_group 0;
+        i := !i + 2
+      end else if next = '`' then begin
+        (match groups.(0) with
+         | Some (a, _) -> Buffer.add_substring buf text 0 a
+         | None -> ());
+        i := !i + 2
+      end else if next = '\'' then begin
+        (match groups.(0) with
+         | Some (_, b) ->
+             Buffer.add_substring buf text b (String.length text - b)
+         | None -> ());
+        i := !i + 2
+      end else if next >= '1' && next <= '9' then begin
+        let d1 = Char.code next - 48 in
+        let consumed = ref 0 in
+        if !i + 2 < n && replacement.[!i + 2] >= '0' && replacement.[!i + 2] <= '9' then begin
+          let nn = d1 * 10 + (Char.code replacement.[!i + 2] - 48) in
+          if nn >= 1 && nn <= total then begin
+            append_group nn;
+            consumed := 3
+          end
+        end;
+        if !consumed = 0 && d1 <= total then begin
+          append_group d1;
+          consumed := 2
+        end;
+        if !consumed = 0 then begin
+          Buffer.add_char buf '$';
+          incr i
+        end else i := !i + !consumed
+      end else begin
+        Buffer.add_char buf '$';
+        incr i
+      end
+    end
+  done
+
+let rx_build_replace prog text replacement global =
+  let buf = Buffer.create (String.length text + 16) in
+  if not global then begin
+    match rx_exec prog text 0 (String.length text) with
+    | None -> Buffer.add_string buf text
+    | Some caps ->
+        let groups = rx_caps_to_groups caps prog.rp_ngroups in
+        let (ms, me) = match groups.(0) with Some v -> v | None -> (0, 0) in
+        Buffer.add_substring buf text 0 ms;
+        rx_expand_replacement buf text groups replacement;
+        Buffer.add_substring buf text me (String.length text - me)
+  end else begin
+    let matches = rx_collect_matches prog text in
+    let last = ref 0 in
+    List.iter (fun groups ->
+      let (ms, me) = match groups.(0) with Some v -> v | None -> (!last, !last) in
+      Buffer.add_substring buf text !last (ms - !last);
+      rx_expand_replacement buf text groups replacement;
+      last := me) matches;
+    Buffer.add_substring buf text !last (String.length text - !last)
+  end;
+  Buffer.contents buf
+
+let rx_build_split prog text limit =
+  let n = String.length text in
+  let limit_n = if limit = 0L then Int64.max_int else limit in
+  let pieces = ref [] in
+  let count = ref 0L in
+  let push_opt o =
+    pieces := o :: !pieces;
+    count := Int64.add !count 1L
+  in
+  if n = 0 then begin
+    match rx_exec prog text 0 0 with
+    | None -> push_opt (Some (0, 0))
+    | Some _ -> ()
+  end else begin
+    let p = ref 0 in
+    let q = ref 0 in
+    let done_flag = ref false in
+    while not !done_flag && !q <= n do
+      match rx_exec prog text !q n with
+      | None -> q := n + 1
+      | Some caps ->
+          let groups = rx_caps_to_groups caps prog.rp_ngroups in
+          let (ms, me) = match groups.(0) with Some v -> v | None -> (!q, !q) in
+          if me = !p then begin
+            q := me + 1
+          end else begin
+            push_opt (Some (!p, ms));
+            if Int64.compare !count limit_n >= 0 then done_flag := true
+            else begin
+              let gi = ref 1 in
+              while !gi < Array.length groups && not !done_flag do
+                push_opt groups.(!gi);
+                if Int64.compare !count limit_n >= 0 then done_flag := true;
+                incr gi
+              done;
+              if not !done_flag then begin
+                p := me;
+                q := me
+              end
+            end
+          end
+    done;
+    if not !done_flag then push_opt (Some (!p, n))
+  end;
+  Array.of_list (List.rev !pieces)
 
 let trim_ws_t s =
   let is_ws c = c = ' ' || c = '\t' in
@@ -9659,6 +10344,246 @@ and call_builtin it name args =
               mem_store it (need 4) U64 (VInt (Int64.of_int ah));
               VInt 0L
             with _ -> VInt 6L))
+  | "sa_regex_compile" ->
+      (try
+         let plen = Int64.to_int (to_int64 (need 1)) in
+         if plen > 0 && to_int64 (need 0) = 0L then VInt 0L
+         else begin
+           let raw = bytes_of_ptr it (need 0) plen in
+           let pat =
+             match String.index_opt raw '\000' with
+             | Some zi -> String.sub raw 0 zi
+             | None -> raw
+           in
+           let cflags = Int64.to_int (to_int64 (need 2)) in
+           match rx_compile_pattern pat cflags with
+           | None -> VInt 0L
+           | Some prog ->
+               let h = !(it.fs_next) in
+               incr it.fs_next;
+               Hashtbl.replace it.regexes h prog;
+               VInt (Int64.of_int h)
+         end
+       with _ -> VInt 0L)
+  | "sa_regex_match" ->
+      let rh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.regexes rh with
+       | None -> VInt 0L
+       | Some prog ->
+           (try
+              let tlen = Int64.to_int (to_int64 (need 2)) in
+              if tlen > 0 && to_int64 (need 1) = 0L then VInt 0L
+              else begin
+                let text = bytes_of_ptr it (need 1) tlen in
+                if String.contains text '\000' then VInt 0L
+                else begin
+                  match rx_exec prog text 0 (String.length text) with
+                  | None -> VInt 0L
+                  | Some caps ->
+                      let h = !(it.fs_next) in
+                      incr it.fs_next;
+                      Hashtbl.replace it.regex_matches h
+                        { rm_text = text;
+                          rm_groups = rx_caps_to_groups caps prog.rp_ngroups };
+                      VInt (Int64.of_int h)
+                end
+              end
+            with _ -> VInt 0L))
+  | "sa_regex_group_ptr" ->
+      let mh = Int64.to_int (to_int64 (need 0)) in
+      let gi = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.regex_matches mh with
+       | None -> null_ptr
+       | Some md ->
+           if gi < 0 || gi >= Array.length md.rm_groups then null_ptr
+           else begin
+             match md.rm_groups.(gi) with
+             | None -> null_ptr
+             | Some (a, b) -> intern_text it (String.sub md.rm_text a (b - a))
+           end)
+  | "sa_regex_group_len" ->
+      let mh = Int64.to_int (to_int64 (need 0)) in
+      let gi = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.regex_matches mh with
+       | None -> VInt 0L
+       | Some md ->
+           if gi < 0 || gi >= Array.length md.rm_groups then VInt 0L
+           else begin
+             match md.rm_groups.(gi) with
+             | None -> VInt 0L
+             | Some (a, b) -> VInt (Int64.of_int (b - a))
+           end)
+  | "sa_regex_group_start" ->
+      let mh = Int64.to_int (to_int64 (need 0)) in
+      let gi = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.regex_matches mh with
+       | None -> VInt 0L
+       | Some md ->
+           if gi < 0 || gi >= Array.length md.rm_groups then VInt 0L
+           else begin
+             match md.rm_groups.(gi) with
+             | None -> VInt 0L
+             | Some (a, _) -> VInt (Int64.of_int a)
+           end)
+  | "sa_regex_group_count" ->
+      let rh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.regexes rh with
+       | None -> VInt 0L
+       | Some prog -> VInt (Int64.of_int (prog.rp_ngroups + 1)))
+  | "sa_regex_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.regexes h then begin
+        Hashtbl.remove it.regexes h;
+        VInt 0L
+      end else VInt 2L
+  | "sa_regex_match_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.regex_matches h then begin
+        Hashtbl.remove it.regex_matches h;
+        VInt 0L
+      end else VInt 2L
+  | "sa_regex_match_all" ->
+      let rh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.regexes rh with
+       | None -> VInt 0L
+       | Some prog ->
+           (try
+              let tlen = Int64.to_int (to_int64 (need 2)) in
+              if tlen > 0 && to_int64 (need 1) = 0L then VInt 0L
+              else begin
+                let text = bytes_of_ptr it (need 1) tlen in
+                if String.contains text '\000' then VInt 0L
+                else begin
+                  let h = !(it.fs_next) in
+                  incr it.fs_next;
+                  Hashtbl.replace it.regex_lists h
+                    { rl_text = text; rl_matches = rx_collect_matches prog text };
+                  VInt (Int64.of_int h)
+                end
+              end
+            with _ -> VInt 0L))
+  | "sa_regex_match_list_count" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.regex_lists lh with
+       | None -> VInt 0L
+       | Some ld -> VInt (Int64.of_int (List.length ld.rl_matches)))
+  | "sa_regex_match_list_at" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      let idx = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.regex_lists lh with
+       | None -> VInt 0L
+       | Some ld ->
+           if idx < 0 || idx >= List.length ld.rl_matches then VInt 0L
+           else begin
+             let h = !(it.fs_next) in
+             incr it.fs_next;
+             Hashtbl.replace it.regex_matches h
+               { rm_text = ld.rl_text;
+                 rm_groups = List.nth ld.rl_matches idx };
+             VInt (Int64.of_int h)
+           end)
+  | "sa_regex_match_list_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.regex_lists h then begin
+        Hashtbl.remove it.regex_lists h;
+        VInt 0L
+      end else VInt 2L
+  | "sa_regex_replace" | "sa_regex_replace_all" ->
+      let rh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.regexes rh with
+       | None -> VInt 0L
+       | Some prog ->
+           (try
+              let tlen = Int64.to_int (to_int64 (need 2)) in
+              let rlen = Int64.to_int (to_int64 (need 4)) in
+              if (tlen > 0 && to_int64 (need 1) = 0L) ||
+                 (rlen > 0 && to_int64 (need 3) = 0L) then VInt 0L
+              else begin
+                let text = bytes_of_ptr it (need 1) tlen in
+                let repl = bytes_of_ptr it (need 3) rlen in
+                if String.contains text '\000' then VInt 0L
+                else begin
+                  let out = rx_build_replace prog text repl
+                    (name = "sa_regex_replace_all") in
+                  let h = !(it.fs_next) in
+                  incr it.fs_next;
+                  Hashtbl.replace it.regex_buffers h (ref out);
+                  VInt (Int64.of_int h)
+                end
+              end
+            with _ -> VInt 0L))
+  | "sa_regex_buffer_data" ->
+      let bh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.regex_buffers bh with
+       | None -> null_ptr
+       | Some r -> intern_text it !r)
+  | "sa_regex_buffer_len" ->
+      let bh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.regex_buffers bh with
+       | None -> VInt 0L
+       | Some r -> VInt (Int64.of_int (String.length !r)))
+  | "sa_regex_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.regex_buffers h then begin
+        Hashtbl.remove it.regex_buffers h;
+        VInt 0L
+      end else VInt 2L
+  | "sa_regex_split" ->
+      let rh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.regexes rh with
+       | None -> VInt 0L
+       | Some prog ->
+           (try
+              let tlen = Int64.to_int (to_int64 (need 2)) in
+              if tlen > 0 && to_int64 (need 1) = 0L then VInt 0L
+              else begin
+                let text = bytes_of_ptr it (need 1) tlen in
+                if String.contains text '\000' then VInt 0L
+                else begin
+                  let h = !(it.fs_next) in
+                  incr it.fs_next;
+                  Hashtbl.replace it.regex_splits h
+                    { rsd_text = text;
+                      rsd_pieces = rx_build_split prog text (to_int64 (need 3)) };
+                  VInt (Int64.of_int h)
+                end
+              end
+            with _ -> VInt 0L))
+  | "sa_regex_split_count" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.regex_splits lh with
+       | None -> VInt 0L
+       | Some sd -> VInt (Int64.of_int (Array.length sd.rsd_pieces)))
+  | "sa_regex_split_ptr" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      let idx = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.regex_splits lh with
+       | None -> null_ptr
+       | Some sd ->
+           if idx < 0 || idx >= Array.length sd.rsd_pieces then null_ptr
+           else begin
+             match sd.rsd_pieces.(idx) with
+             | None -> null_ptr
+             | Some (a, b) -> intern_text it (String.sub sd.rsd_text a (b - a))
+           end)
+  | "sa_regex_split_len" ->
+      let lh = Int64.to_int (to_int64 (need 0)) in
+      let idx = Int64.to_int (to_int64 (need 1)) in
+      (match Hashtbl.find_opt it.regex_splits lh with
+       | None -> VInt 0L
+       | Some sd ->
+           if idx < 0 || idx >= Array.length sd.rsd_pieces then VInt 0L
+           else begin
+             match sd.rsd_pieces.(idx) with
+             | None -> VInt 0L
+             | Some (a, b) -> VInt (Int64.of_int (b - a))
+           end)
+  | "sa_regex_split_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.regex_splits h then begin
+        Hashtbl.remove it.regex_splits h;
+        VInt 0L
+      end else VInt 2L
   | "sa_std_tls_client_config_new" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
