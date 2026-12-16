@@ -460,6 +460,16 @@ let eval_op op a b c target_ty ~lhs_ty =
            in
            VInt (if signed_target then sign_extend (prim_type_bits t) masked else masked)
        | _ -> a)
+  | Op_ctsel ->
+      if iv a <> 0L then
+        (match b with Some bv -> VInt (iv bv) | None -> VInt 0L)
+      else
+        (match c with Some cv -> VInt (iv cv) | None -> VInt 0L)
+  | Op_ctsel_mask ->
+      let mask = if iv a <> 0L then -1L else 0L in
+      let bv = match b with Some x -> iv x | None -> 0L in
+      let cv = match c with Some x -> iv x | None -> 0L in
+      VInt (Int64.logor (Int64.logand bv mask) (Int64.logand cv (Int64.lognot mask)))
   | _ ->
       ignore c;
       raise (Runtime_error (Printf.sprintf "unsupported op '%s' in interpreter" (op_kind_name op)))
@@ -792,6 +802,11 @@ and exec_body it fsig args =
               clear_overlay_range it db doff nv
           | _ -> raise (Runtime_error "memset destination must be a pointer"));
          incr pc
+     | Rdtsc dst ->
+         set_reg frame dst
+           (VInt (Int64.of_float (Unix.gettimeofday () *. 1e6)));
+         set_ty dst U64;
+         incr pc
      | Va_op _ -> raise (Runtime_error "variadic va_* not supported by the interpreter")
      | Label _ -> incr pc
      | Native _ -> raise (Panic_exn (102, "native escape ($) unsupported in interpreter")))
@@ -870,6 +885,46 @@ and call_builtin it name args =
       let ptr = need 0 in
       let len = Int64.to_int (to_int64 (need 1)) in
       fmt_new it (bytes_of_ptr it ptr len)
+  | "sa_fmt_i64_into" | "sa_fmt_u64_into" | "sa_fmt_f64_into"
+    | "sa_fmt_bool_into" | "sa_fmt_bytes_into" ->
+      let text =
+        match name with
+        | "sa_fmt_i64_into" ->
+            let v = to_int64 (need 0) in
+            let base = match arg 1 with Some b -> Int64.to_int (to_int64 b) | None -> 10 in
+            if base = 16 then Printf.sprintf "%Lx" v else Int64.to_string v
+        | "sa_fmt_u64_into" ->
+            let v = to_int64 (need 0) in
+            let base = match arg 1 with Some b -> Int64.to_int (to_int64 b) | None -> 10 in
+            if base = 16 then Printf.sprintf "%Lx" v
+            else if v >= 0L then Int64.to_string v
+            else Printf.sprintf "%Lu" v
+        | "sa_fmt_f64_into" ->
+            let v = to_float (need 0) in
+            let prec = match arg 1 with Some b -> Int64.to_int (to_int64 b) | None -> 6 in
+            Printf.sprintf "%.*f" prec v
+        | "sa_fmt_bool_into" ->
+            if to_int64 (need 0) <> 0L then "true" else "false"
+        | _ ->
+            let len = Int64.to_int (to_int64 (need 1)) in
+            bytes_of_ptr it (need 0) len
+      in
+      let (outv, capv, lenv) =
+        if name = "sa_fmt_bool_into" || name = "sa_fmt_bytes_into" then
+          (need 1, need 2, need 3)
+        else (need 2, need 3, need 4)
+      in
+      let cap = Int64.to_int (to_int64 capv) in
+      let slen = String.length text in
+      mem_store it lenv U64 (VInt (Int64.of_int slen));
+      let to_copy = min cap slen in
+      if to_copy > 0 then
+        (match decode_ptr it outv with
+         | Some (b, off) ->
+             let bytes = block_bytes it (b, off) in
+             Bytes.blit_string text 0 bytes (Int64.to_int off) to_copy
+         | None -> ());
+      VInt 0L
   | "sa_fmt_buffer_data" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.fmt_buffers h with

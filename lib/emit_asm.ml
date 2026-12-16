@@ -371,7 +371,9 @@ let emit_op ctx dst op a b c target_ty =
        emit ctx (Printf.sprintf "    jns %s" l_ok);
        emit ctx "    btc rax, 63";
        emit ctx "    cvtsi2sd xmm0, rax";
-       emit ctx "    addsd xmm0, [rip + sa_f64_pow63]";
+       emit ctx "    mov rax, 0x43e0000000000000";
+       emit ctx "    movq xmm1, rax";
+       emit ctx "    addsd xmm0, xmm1";
        emit ctx (Printf.sprintf "    jmp %s" l_done);
        emit ctx (Printf.sprintf "%s:" l_ok);
        emit ctx "    cvtsi2sd xmm0, rax";
@@ -429,6 +431,26 @@ let emit_op ctx dst op a b c target_ty =
                  emit ctx "    sar rax, cl"
              | _ -> ());
             store_op ctx "rax" dst)
+   | Op_ctsel ->
+       load_op ctx "rax" (Option.value ~default:(Imm 0L) b);
+       load_op ctx "rcx" (Option.value ~default:(Imm 0L) c);
+       load_op ctx "rdx" a;
+       emit ctx "    test rdx, rdx";
+       emit ctx "    cmove rax, rcx";
+       store_op ctx "rax" dst
+   | Op_ctsel_mask ->
+       load_op ctx "rax" a;
+       emit ctx "    test rax, rax";
+       emit ctx "    setne dl";
+       emit ctx "    movzx rdx, dl";
+       emit ctx "    neg rdx";
+       load_op ctx "rax" (Option.value ~default:(Imm 0L) b);
+       emit ctx "    and rax, rdx";
+       emit ctx "    not rdx";
+       load_op ctx "rcx" (Option.value ~default:(Imm 0L) c);
+       emit ctx "    and rcx, rdx";
+       emit ctx "    or rax, rcx";
+       store_op ctx "rax" dst
    | _ ->
        emit_error
          (Printf.sprintf "op '%s' is not supported by the asm emitter" (op_kind_name op)))
@@ -521,6 +543,7 @@ let collect_regs_in_inst regs inst =
   | Memcpy { dst; src; n; _ } | Memmove { dst; src; n; _ } ->
       addv dst; addv src; addv n
   | Memset { dst; val_byte; n; _ } -> addv dst; addv val_byte; addv n
+  | Rdtsc dst -> add dst
   | Va_op { operands; _ } -> List.iter add operands
   | Fence _ | Jmp _ | Early_return | Label _ | Native _ -> ()
 
@@ -910,6 +933,11 @@ let emit_function m fsig texts =
          load_op ctx "rcx" n;
          emit ctx "    cld";
          emit ctx "    rep stosb"
+     | Rdtsc dst ->
+         emit ctx "    rdtsc";
+         emit ctx "    shl rdx, 32";
+         emit ctx "    or rax, rdx";
+         store_op ctx "rax" dst
      | Va_op _ -> emit_error "va_* instructions are not supported by the asm emitter"
      | Label l -> emit ctx (Printf.sprintf "%s:" (local_label ctx l))
      | Native text ->
@@ -929,6 +957,7 @@ let builtin_externs =
     "sa_fmt_i64"; "sa_fmt_u64"; "sa_fmt_bool"; "sa_fmt_bytes";
     "sa_fmt_buffer_data"; "sa_fmt_buffer_len"; "sa_fmt_buffer_free";
     "sa_fmt_i64_into"; "sa_fmt_u64_into"; "sa_fmt_bool_into"; "sa_fmt_bytes_into";
+    "sa_fmt_f64"; "sa_fmt_f64_into";
     "fd_open"; "fd_read"; "fd_close"; "signal";
     "sqlite3_prepare"; "sqlite3_step"; "sqlite3_finalize";
     "dlopen"; "dlsym"; "dlclose";
@@ -1293,6 +1322,7 @@ let emit_builtins m buf =
   if List.exists (fun n -> declared n && not (defined n))
        [ "sa_fmt_i64"; "sa_fmt_u64"; "sa_fmt_bool"; "sa_fmt_bytes";
          "sa_fmt_i64_into"; "sa_fmt_u64_into"; "sa_fmt_bool_into"; "sa_fmt_bytes_into";
+    "sa_fmt_f64"; "sa_fmt_f64_into";
     "fd_open"; "fd_read"; "fd_close"; "signal";
     "sqlite3_prepare"; "sqlite3_step"; "sqlite3_finalize";
     "dlopen"; "dlsym"; "dlclose";
@@ -1787,6 +1817,94 @@ let emit_builtins m buf =
     e "pthread_drop:";
     e "    ret"
   end;
+  if declared "sa_fmt_f64" || declared "sa_fmt_f64_into" then begin
+    e ".Lsa_fmt_f64_core:";
+    e "    sub rsp, 64";
+    e "    movq xmm0, rdi";
+    e "    mov rax, rdi";
+    e "    shr rax, 63";
+    e "    mov [rsp+0], rax";
+    e "    mov [rsp+8], rsi";
+    e "    mov rax, 0x7fffffffffffffff";
+    e "    movq xmm1, rax";
+    e "    andps xmm0, xmm1";
+    e "    mov rcx, [rsp+8]";
+    e "    mov rax, 0x3fe0000000000000";
+    e "    movq xmm1, rax";
+    e "    mov rax, 0x4024000000000000";
+    e "    movq xmm2, rax";
+    e ".Lfmt64_round_loop:";
+    e "    test rcx, rcx";
+    e "    jz .Lfmt64_round_done";
+    e "    divsd xmm1, xmm2";
+    e "    dec rcx";
+    e "    jmp .Lfmt64_round_loop";
+    e ".Lfmt64_round_done:";
+    e "    addsd xmm0, xmm1";
+    e "    cvttsd2si r8, xmm0";
+    e "    mov [rsp+16], r8";
+    e "    mov r9d, [rsp+0]";
+    e "    mov r12, r10";
+    e "    mov esi, 10";
+    e "    call .Lsa_fmt_core";
+    e "    mov rcx, [rsp+8]";
+    e "    test rcx, rcx";
+    e "    jz .Lfmt64_done";
+    e "    mov byte ptr [r12], 46";
+    e "    inc r12";
+    e "    mov r8, [rsp+16]";
+    e "    cvtsi2sd xmm1, r8";
+    e "    subsd xmm0, xmm1";
+    e ".Lfmt64_frac_loop:";
+    e "    mov rax, 0x4024000000000000";
+    e "    movq xmm1, rax";
+    e "    mulsd xmm0, xmm1";
+    e "    cvttsd2si rax, xmm0";
+    e "    mov r8, rax";
+    e "    add eax, 48";
+    e "    mov [r12], al";
+    e "    inc r12";
+    e "    cvtsi2sd xmm1, r8";
+    e "    subsd xmm0, xmm1";
+    e "    dec rcx";
+    e "    jnz .Lfmt64_frac_loop";
+    e ".Lfmt64_done:";
+    e "    mov r11, r12";
+    e "    sub r11, r10";
+    e "    add rsp, 64";
+    e "    ret"
+  end;
+  if declared "sa_fmt_f64" && not (defined "sa_fmt_f64") then begin
+    e "sa_fmt_f64:";
+    e "    sub rsp, 128";
+    e "    lea r10, [rsp+120]";
+    e "    call .Lsa_fmt_f64_core";
+    e "    call .Lsa_fmt_finish";
+    e "    add rsp, 128";
+    e "    ret"
+  end;
+  if declared "sa_fmt_f64_into" && not (defined "sa_fmt_f64_into") then begin
+    e "sa_fmt_f64_into:";
+    e "    sub rsp, 128";
+    e "    push rdx";
+    e "    push rcx";
+    e "    push r8";
+    e "    lea r10, [rsp+120]";
+    e "    call .Lsa_fmt_f64_core";
+    e "    pop r8";
+    e "    pop rcx";
+    e "    pop rdx";
+    e "    mov [r8], r11";
+    e "    cmp rcx, r11";
+    e "    cmovae rcx, r11";
+    e "    mov rsi, r10";
+    e "    mov rdi, rdx";
+    e "    cld";
+    e "    rep movsb";
+    e "    xor eax, eax";
+    e "    add rsp, 128";
+    e "    ret"
+  end;
   (* loud stubs for every other extern *)
   List.iter
     (fun fsig ->
@@ -1822,6 +1940,10 @@ let emit_asm m =
   e "    .p2align 3";
   e "sa_f64_pow63:";
   e (Printf.sprintf "    .quad %Ld" (Int64.bits_of_float 9223372036854775808.0));
+  e "sa_f64_absmask:";
+  e "    .quad 0x7fffffffffffffff";
+  e "sa_f64_ten:";
+  e (Printf.sprintf "    .quad %Ld" (Int64.bits_of_float 10.0));
   Hashtbl.iter
     (fun s label ->
        e (Printf.sprintf "%s:" label);

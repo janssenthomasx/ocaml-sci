@@ -37,6 +37,8 @@ type ctx = {
   mutable pending_upstream : upstream_loc option;
   mutable macro_serial : int;
   mutable sig_counter : int;
+  mutable include_stack : string list;
+  mutable macro_depth : int;
 }
 
 let trap_at (t : Trap.t) ~file ~lineno ~msg ?hint ?reg () =
@@ -53,14 +55,8 @@ let read_file_lines path =
              ~message:(Printf.sprintf "cannot open '%s'" path)
              ~file:path ~hint:"check the @import path or SA_PATH" ())
   in
-  let buf = Buffer.create 4096 in
-  (try
-     while true do
-       Buffer.add_char buf (input_char ic)
-     done
-   with End_of_file -> ());
+  let content = really_input_string ic (in_channel_length ic) in
   close_in ic;
-  let content = Buffer.contents buf in
   let raw_lines = Util.split_on_char '\n' content in
   List.mapi
     (fun i s ->
@@ -398,8 +394,15 @@ let collect_macros ctx lines =
            if not !closed then
              trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
                ~msg:"unterminated [MACRO] (missing [END_MACRO])" ();
-           Hashtbl.replace ctx.macros name
-             { mparams = params; mbody = List.rev !body })
+           let new_mac = { mparams = params; mbody = List.rev !body } in
+           (match Hashtbl.find_opt ctx.macros name with
+            | Some old_mac
+              when old_mac.mparams = new_mac.mparams &&
+                   old_mac.mbody = new_mac.mbody -> ()
+            | Some _ ->
+                trap_at Trap.Duplicate_def ~file:ln.file ~lineno:ln.lineno
+                  ~msg:(Printf.sprintf "duplicate macro '%s'" name) ()
+            | None -> Hashtbl.replace ctx.macros name new_mac))
     end
     else begin
       out := ln :: !out;
@@ -745,7 +748,8 @@ let append_inst ctx ln body raw =
       expanded_line = ctx.expanded_counter;
       upstream = ctx.pending_upstream;
       origin_file = ln.file;
-      raw_text = raw }
+      raw_text = raw;
+      from_macro = ctx.macro_depth > 0 }
   in
   ctx.pending_upstream <- None;
   ctx.insts_rev <- inst :: ctx.insts_rev
@@ -1302,6 +1306,8 @@ let classify_assignment ctx ln lhs rhs =
     let mut = List.length parts > 1 && String.trim (List.nth parts 1) = "mut" in
     append_inst ctx ln (Assume_borrow { dst; src; mut }) ln.text
   end
+  else if first_word = "rdtsc" then
+    append_inst ctx ln (Rdtsc dst) ln.text
   else if first_word = "va_arg" then begin
     let rest = rest_of "va_arg" in
     let inner =
@@ -1561,6 +1567,21 @@ let classify_direct ctx ln t =
      | _ ->
          trap_at Trap.Forbidden_syntax ~file ~lineno ~msg:"memset requires dst, val, n" ());
   end
+  else if first_word = "wipe" then begin
+    let rest = rest_of "wipe" in
+    let parts = List.map String.trim (Util.split_top_level rest ',') in
+    (match parts with
+     | [ pv; nv ] ->
+         append_inst ctx ln
+           (Memset { dst = value_of_text ctx pv ~file ~lineno;
+                     val_byte = Imm 0L;
+                     n = value_of_text ctx nv ~file ~lineno })
+           ln.text
+     | _ ->
+         trap_at Trap.Forbidden_syntax ~file ~lineno ~msg:"wipe requires ptr, len" ())
+  end
+  else if first_word = "lfence" || first_word = "verw" then
+    append_inst ctx ln (Fence (Some Seq_cst)) ln.text
   else if first_word = "va_start" || first_word = "va_end" then begin
     let rest = rest_of first_word in
     let inner =
@@ -1630,9 +1651,7 @@ let rec classify_line ctx ln =
         if not (Util.is_ident nm) then
           trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
             ~msg:(Printf.sprintf "invalid @const name '%s'" nm) ();
-        if Hashtbl.mem ctx.consts nm then
-          trap_at Trap.Duplicate_def ~file:ln.file ~lineno:ln.lineno
-            ~msg:(Printf.sprintf "duplicate @const '%s'" nm) ();
+        let duplicate_const = Hashtbl.mem ctx.consts nm in
         let decode_hex_literal lit =
           let inner = String.trim (String.sub lit 4 (String.length lit - 4)) in
           if Util.starts_with inner "\"" then
@@ -1640,6 +1659,7 @@ let rec classify_line ctx ln =
           else
             decode_escape_bytes ~file:ln.file ~lineno:ln.lineno inner
         in
+        let repeat_info = ref None in
         let (ckind, bytes, vtable_slots) =
           if Util.starts_with lit "utf8:" then begin
             (Utf8, decode_string_literal ~file:ln.file ~lineno:ln.lineno
@@ -1647,6 +1667,53 @@ let rec classify_line ctx ln =
           end
           else if Util.starts_with lit "hex:" then begin
             (Hex, decode_hex_literal lit, [])
+          end
+          else if Util.starts_with lit "repeat:" then begin
+            let body = String.trim (String.sub lit 7 (String.length lit - 7)) in
+            match Util.split_once_outside_quotes body ' ' with
+            | _, None ->
+                trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                  ~msg:"repeat literal requires <count> of <byte>" ()
+            | (count_text, Some rest) ->
+                let rest = String.trim rest in
+                if not (Util.starts_with rest "of ") && not (Util.starts_with rest "of\t") then
+                  trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                    ~msg:"repeat literal requires <count> of <byte>" ();
+                let byte_text =
+                  String.trim (String.sub rest 3 (String.length rest - 3))
+                in
+                let count =
+                  match parse_int_token (String.trim count_text) with
+                  | Some v -> Int64.to_int v
+                  | None ->
+                      trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                        ~msg:"bad repeat count" ()
+                in
+                let byte =
+                  if Util.starts_with byte_text "0x" then begin
+                    (try int_of_string byte_text
+                     with _ ->
+                       trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                         ~msg:"bad repeat byte" ())
+                  end
+                  else if Util.starts_with byte_text "\\x" then begin
+                    let hex = String.sub byte_text 2 (String.length byte_text - 2) in
+                    (try int_of_string ("0x" ^ hex)
+                     with _ ->
+                       trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                         ~msg:"bad repeat byte" ())
+                  end
+                  else if String.length byte_text = 3 && byte_text.[0] = '\'' && byte_text.[2] = '\'' then
+                    Char.code byte_text.[1]
+                  else
+                    (match parse_int_token byte_text with
+                     | Some v -> Int64.to_int v
+                     | None ->
+                         trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                           ~msg:"bad repeat byte" ())
+                in
+                repeat_info := Some (count, byte);
+                (Repeat, "", [])
           end
           else if Util.starts_with lit "vtable" then begin
             let open_brace =
@@ -1742,6 +1809,9 @@ let rec classify_line ctx ln =
                        trap_at Trap.Unsupported_type ~file:ln.file ~lineno:ln.lineno
                          ~msg:(Printf.sprintf "unsupported struct field literal '%s'" lit_text) ()
                    in
+                   if String.length field_bytes <> size then
+                     trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                       ~msg:"struct field value length does not match declared size" ();
                    let cur = Buffer.length ob in
                    Buffer.add_string ob field_bytes;
                    for _ = Buffer.length ob to cur + size - 1 do
@@ -1761,15 +1831,31 @@ let rec classify_line ctx ln =
             trap_at Trap.Unsupported_type ~file:ln.file ~lineno:ln.lineno
               ~msg:(Printf.sprintf "unsupported @const literal '%s' (utf8:/hex:/vtable/struct supported)" lit) ()
         in
+        let (rep_count, rep_byte) =
+          match !repeat_info with
+          | Some (c, b) -> (Some c, Some b)
+          | None -> (None, None)
+        in
         let decl =
           { cname = nm; literal_text = lit; ckind; cbytes = bytes;
-            crepeat_count = None; crepeat_byte = None;
+            crepeat_count = rep_count; crepeat_byte = rep_byte;
             vtable_slots;
             const_source_line = ln.lineno;
             const_expanded_line = ctx.expanded_counter + 1 }
         in
-        Hashtbl.replace ctx.consts nm decl;
-        ctx.consts_rev <- decl :: ctx.consts_rev;
+        if duplicate_const then begin
+          match Hashtbl.find_opt ctx.consts nm with
+          | Some old
+            when old.ckind = decl.ckind && old.cbytes = decl.cbytes &&
+                 old.vtable_slots = decl.vtable_slots -> ()
+          | _ ->
+              trap_at Trap.Duplicate_def ~file:ln.file ~lineno:ln.lineno
+                ~msg:(Printf.sprintf "duplicate @const '%s'" nm) ()
+        end
+        else begin
+          Hashtbl.replace ctx.consts nm decl;
+          ctx.consts_rev <- decl :: ctx.consts_rev
+        end;
         ctx.expanded_counter <- ctx.expanded_counter + 1
   end
   else if starts_word t "#def" then
@@ -1852,13 +1938,8 @@ and find_assignment t =
 
 (* ---------------- macro expansion emission ---------------- *)
 
-let subst_params_map text map =
+let subst_params_sorted text map names_sorted =
   let n = String.length text in
-  let names_sorted =
-    List.sort
-      (fun a b -> compare (String.length b) (String.length a))
-      (List.map fst map)
-  in
   let b = Buffer.create n in
   let i = ref 0 in
   while !i < n do
@@ -1886,6 +1967,14 @@ let subst_params_map text map =
     else begin Buffer.add_char b c; incr i end
   done;
   Buffer.contents b
+
+let subst_params_map text map =
+  let names_sorted =
+    List.sort
+      (fun a b -> compare (String.length b) (String.length a))
+      (List.map fst map)
+  in
+  subst_params_sorted text map names_sorted
 
 let replace_word text from_name to_name =
   let n = String.length text and m = String.length from_name in
@@ -1922,12 +2011,15 @@ let raw_lhs_names t =
 let hygiene_rename ctx ?(exclude = []) body_lines =
   ctx.macro_serial <- ctx.macro_serial + 1;
   let suffix = Printf.sprintf "__m%d" ctx.macro_serial in
-  let defined = ref [] in
+  let rename_map : (string, string) Hashtbl.t = Hashtbl.create 32 in
+  let defined = Hashtbl.create 32 in
   (* names arriving via %parameter substitution are caller-visible
      registers/labels by design and must not be renamed *)
   let add_def nm =
-    if not (List.mem nm !defined) && not (List.mem nm exclude) then
-      defined := nm :: !defined
+    if not (Hashtbl.mem defined nm) && not (List.mem nm exclude) then begin
+      Hashtbl.replace defined nm true;
+      Hashtbl.replace rename_map nm (nm ^ suffix)
+    end
   in
   List.iter
     (fun raw ->
@@ -1940,10 +2032,37 @@ let hygiene_rename ctx ?(exclude = []) body_lines =
                 (Util.split_on_char ',' lhs)
           | None -> ()))
     body_lines;
-  List.map
-    (fun raw ->
-       List.fold_left (fun acc nm -> replace_word acc nm (nm ^ suffix)) raw !defined)
-    body_lines
+  if Hashtbl.length rename_map = 0 then body_lines
+  else
+    List.map
+      (fun raw ->
+         let n = String.length raw in
+         let b = Buffer.create n in
+         let in_q = ref false and esc = ref false in
+         let i = ref 0 in
+         while !i < n do
+           let c = raw.[!i] in
+           if !esc then begin Buffer.add_char b c; esc := false; incr i end
+           else if c = '\\' && !in_q then begin
+             Buffer.add_char b c; esc := true; incr i
+           end
+           else if c = '"' then begin
+             Buffer.add_char b c; in_q := not !in_q; incr i
+           end
+           else if not !in_q && Util.is_ident_start c &&
+                   (!i = 0 || not (Util.is_ident_char raw.[!i - 1])) then begin
+             let j = ref !i in
+             while !j < n && Util.is_ident_char raw.[!j] do incr j done;
+             let word = String.sub raw !i (!j - !i) in
+             (match Hashtbl.find_opt rename_map word with
+              | Some rep -> Buffer.add_string b rep
+              | None -> Buffer.add_string b word);
+             i := !j
+           end
+           else begin Buffer.add_char b c; incr i end
+         done;
+         Buffer.contents b)
+      body_lines
 
 let find_block_end arr start opener closer =
   let depth = ref 1 in
@@ -1962,7 +2081,9 @@ let find_block_end arr start opener closer =
 
 let eval_if_cond ctx tok ~file ~lineno =
   let tok = String.trim tok in
-  if Util.starts_with tok "defined(" && Util.ends_with tok ")" then begin
+  if tok = "true" then true
+  else if tok = "false" then false
+  else if Util.starts_with tok "defined(" && Util.ends_with tok ")" then begin
     let nm =
       String.trim
         (String.sub tok 8 (String.length tok - 9))
@@ -1979,8 +2100,78 @@ let eval_if_cond ctx tok ~file ~lineno =
               trap_at Trap.Forbidden_syntax ~file ~lineno
                 ~msg:(Printf.sprintf "cannot evaluate [IF %s]" tok) ()))
 
+(* [@target-begin] / [@target NAME] / [@target-end] conditional
+   blocks (sci decl_materialize): ocaml-sci targets [native], so
+   only the native segment is kept.  Markers may be bare lines or
+   // comments. *)
+let target_marker_of text =
+  let t = String.trim text in
+  let t =
+    if Util.starts_with t "//" then String.trim (String.sub t 2 (String.length t - 2))
+    else t
+  in
+  if starts_word t "@target-begin" then Some `Begin
+  else if starts_word t "@target-end" then Some `End
+  else if starts_word t "@target" then begin
+    let rest = String.trim (String.sub t 7 (String.length t - 7)) in
+    match Util.split_ws rest with
+    | name :: _ -> Some (`Variant name)
+    | [] -> Some (`Variant "")
+  end
+  else None
+
+let materialize_target_native lines =
+  let out = ref [] in
+  let depth = ref 0 in
+  let current = ref false in
+  let saw_variant = ref false in
+  let selected = ref false in
+  let block_line = ref None in
+  List.iter
+    (fun ln ->
+       match target_marker_of ln.text with
+       | Some `Begin ->
+           if !depth = 0 then begin
+             depth := 1; current := false; saw_variant := false; selected := false;
+             block_line := Some ln
+           end
+           else incr depth
+       | Some `End ->
+           if !depth > 0 then begin
+             decr depth;
+             if !depth = 0 then begin
+               if !saw_variant && not !selected then
+                 (match !block_line with
+                  | Some bl ->
+                      trap_at Trap.Forbidden_syntax ~file:bl.file ~lineno:bl.lineno
+                        ~msg:"@target block has no native variant" ()
+                  | None -> ());
+               current := false; saw_variant := false; selected := false; block_line := None
+             end
+           end
+       | Some (`Variant name) ->
+           if !depth = 1 then begin
+             saw_variant := true;
+             let is_native = name = "native" in
+             current := is_native && not !selected;
+             if is_native then selected := true
+           end
+       | None ->
+           if !depth = 0 || !current then out := ln :: !out)
+    lines;
+  if !depth > 0 then
+    (match !block_line with
+     | Some bl ->
+         trap_at Trap.Forbidden_syntax ~file:bl.file ~lineno:bl.lineno
+           ~msg:"unterminated @target-begin block" ()
+     | None -> ());
+  List.rev !out
+
 let rec emit_lines ctx ~depth lines =
-  if depth > 256 then
+  let prev_depth = ctx.macro_depth in
+  ctx.macro_depth <- depth;
+  (try
+     if depth > 256 then
     Trap.raise_report
       (Trap.make Trap.Macro_recursion_limit
          ~message:"macro expansion depth exceeded 256" ());
@@ -2105,7 +2296,228 @@ let rec emit_lines ctx ~depth lines =
              else List.map String.trim (Util.split_top_level arg_text ',')
            in
            ignore arg_toks;
-           (match Hashtbl.find_opt ctx.macros name with
+           let effective_name = if name = "CFG!" then "CFG" else name in
+           let emit_synth text =
+             classify_line ctx { ln with text }
+           in
+           let unquote_arg (txt : string) =
+             let txt = String.trim txt in
+             if Util.starts_with txt "\"" then
+               decode_string_literal ~file:ln.file ~lineno:ln.lineno txt
+             else txt
+           in
+           let escape_sa_string content =
+             let b = Buffer.create (String.length content + 8) in
+             String.iter
+               (fun c ->
+                  match c with
+                  | '"' -> Buffer.add_string b "\\\""
+                  | '\\' -> Buffer.add_string b "\\\\"
+                  | '\n' -> Buffer.add_string b "\\n"
+                  | '\r' -> Buffer.add_string b "\\r"
+                  | '\t' -> Buffer.add_string b "\\t"
+                  | c when Char.code c < 32 || Char.code c > 126 ->
+                      Buffer.add_string b
+                        (Printf.sprintf "\\x%02x" (Char.code c))
+                  | c -> Buffer.add_char b c)
+               content;
+             Buffer.contents b
+           in
+           let hex_escape_bytes content =
+             let b = Buffer.create (String.length content * 4) in
+             String.iter
+               (fun c ->
+                  Buffer.add_string b (Printf.sprintf "\\x%02x" (Char.code c)))
+               content;
+             Buffer.contents b
+           in
+           let read_all_file path =
+             try
+               let ic = open_in_bin path in
+               let len = in_channel_length ic in
+               let content = really_input_string ic len in
+               close_in ic;
+               content
+             with _ ->
+               trap_at Trap.Import_resolution_failed ~file:ln.file ~lineno:ln.lineno
+                 ~msg:(Printf.sprintf "cannot read include file '%s'" path) ()
+           in
+           let handled =
+             match name with
+             | "LINE!" | "COLUMN!" ->
+                 (match args with
+                  | [ out_reg ] ->
+                      let (n, col) =
+                        match ctx.pending_upstream with
+                        | Some u -> (u.uline, u.ucol)
+                        | None -> (ln.lineno, 1)
+                      in
+                      let _ = n in
+                      let value =
+                        if name = "LINE!" then
+                          (match ctx.pending_upstream with
+                           | Some u -> u.uline
+                           | None -> ln.lineno)
+                        else col
+                      in
+                      emit_synth (Printf.sprintf "%s = add 0, %d" out_reg value);
+                      true
+                  | _ ->
+                      trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                        ~msg:(Printf.sprintf "%s requires one register argument" name) ())
+             | "FILE!" | "MODULE_PATH!" ->
+                 (match args with
+                  | [ out_reg ] ->
+                      let cname =
+                        Printf.sprintf "__%s_%d_%d"
+                          (if name = "FILE!" then "SOURCE_FILE" else "MODULE_PATH")
+                          ln.lineno (List.length ctx.consts_rev)
+                      in
+                      emit_synth
+                        (Printf.sprintf "@const %s = utf8:\"%s\"" cname
+                           (escape_sa_string ln.file));
+                      if name = "FILE!" then
+                        emit_synth (Printf.sprintf "%s = add 0, 0" out_reg);
+                      emit_synth (Printf.sprintf "%s = ^%s" out_reg cname);
+                      true
+                  | _ ->
+                      trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                        ~msg:(Printf.sprintf "%s requires one register argument" name) ())
+             | "ENV!" | "OPTION_ENV!" ->
+                 (match args with
+                  | [ out_reg; key_text ] ->
+                      let key = unquote_arg key_text in
+                      (match Sys.getenv_opt key with
+                       | None ->
+                           if name = "ENV!" then
+                             trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                               ~msg:(Printf.sprintf "ENV! variable '%s' is not set" key) ()
+                           else begin
+                             emit_synth
+                               (Printf.sprintf "store %s+Option_tag, Option_NONE as u64" out_reg);
+                             emit_synth
+                               (Printf.sprintf "store %s+Option_value, 0 as u64" out_reg);
+                             true
+                           end
+                       | Some value ->
+                           let cname =
+                             Printf.sprintf "__ENV_LIT_%d_%d" ln.lineno
+                               (List.length ctx.consts_rev)
+                           in
+                           emit_synth
+                             (Printf.sprintf "@const %s = hex:%s" cname
+                                (hex_escape_bytes value));
+                           if name = "ENV!" then begin
+                             emit_synth
+                               (Printf.sprintf "store %s+Slice_ptr, &%s as ptr" out_reg cname);
+                             emit_synth
+                               (Printf.sprintf "store %s+Slice_len, %d as u64" out_reg
+                                  (String.length value))
+                           end
+                           else begin
+                             let slice_reg =
+                               Printf.sprintf "__ENV_SLICE_%d_%d" ln.lineno
+                                 (List.length ctx.consts_rev)
+                             in
+                             emit_synth
+                               (Printf.sprintf "%s = stack_alloc Slice_SIZE" slice_reg);
+                             emit_synth
+                               (Printf.sprintf "store %s+Slice_ptr, &%s as ptr" slice_reg cname);
+                             emit_synth
+                               (Printf.sprintf "store %s+Slice_len, %d as u64" slice_reg
+                                  (String.length value));
+                             emit_synth
+                               (Printf.sprintf "store %s+Option_tag, Option_SOME as u64" out_reg);
+                             emit_synth
+                               (Printf.sprintf "store %s+Option_value, %s as ptr" out_reg slice_reg)
+                           end;
+                           true)
+                  | _ ->
+                      trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                        ~msg:(Printf.sprintf "%s requires out_reg, \"KEY\"" name) ())
+             | "INCLUDE!" ->
+                 (match args with
+                  | [ path_text ] ->
+                      let raw = unquote_arg path_text in
+                      let resolved =
+                        if Util.starts_with raw "/" then raw
+                        else Filename.concat (dirname ln.file) raw
+                      in
+                      let resolved =
+                        if Sys.file_exists resolved then resolved
+                        else begin
+                          let rec try_ancestors dir depth =
+                            let cand = Filename.concat dir raw in
+                            if Sys.file_exists cand then cand
+                            else if depth <= 0 then resolved
+                            else
+                              let parent = dirname dir in
+                              if parent = dir then resolved
+                              else try_ancestors parent (depth - 1)
+                          in
+                          try_ancestors (dirname ln.file) 8
+                        end
+                      in
+                      let canon = normalize_path resolved in
+                      if List.mem canon ctx.include_stack then
+                        trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                          ~msg:"include cycle" ();
+                      ctx.include_stack <- canon :: ctx.include_stack;
+                      (try
+                         let inc_lines = collect_file ctx ~sidecar:false canon in
+                         let inc_lines = materialize_target_native inc_lines in
+                         let inc_lines = collect_macros ctx inc_lines in
+                         let inc_lines = collect_defs ctx inc_lines in
+                         emit_lines ctx ~depth:(depth + 1) inc_lines
+                       with exn ->
+                         ctx.include_stack <- List.tl ctx.include_stack;
+                         raise exn);
+                      ctx.include_stack <- List.tl ctx.include_stack;
+                      true
+                  | _ ->
+                      trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                        ~msg:"INCLUDE! requires one quoted path" ())
+             | "INCLUDE_STR!" | "INCLUDE_BYTES!" ->
+                 (match args with
+                  | [ path_text ] ->
+                      let raw = unquote_arg path_text in
+                      let resolved =
+                        if Util.starts_with raw "/" then raw
+                        else Filename.concat (dirname ln.file) raw
+                      in
+                      let content =
+                        let rec try_ancestors dir depth =
+                          let cand = Filename.concat dir raw in
+                          if Sys.file_exists cand then read_all_file cand
+                          else if depth <= 0 then read_all_file resolved
+                          else
+                            let parent = dirname dir in
+                            if parent = dir then read_all_file resolved
+                            else try_ancestors parent (depth - 1)
+                        in
+                        if Sys.file_exists resolved then read_all_file resolved
+                        else try_ancestors (dirname ln.file) 8
+                      in
+                      let cname =
+                        Printf.sprintf "__INCLUDE_%d_%d" ln.lineno
+                          (List.length ctx.consts_rev)
+                      in
+                      if name = "INCLUDE_STR!" then
+                        emit_synth
+                          (Printf.sprintf "@const %s = utf8:\"%s\"" cname
+                             (escape_sa_string content))
+                      else
+                        emit_synth
+                          (Printf.sprintf "@const %s = hex:%s" cname
+                             (hex_escape_bytes content));
+                      true
+                  | _ ->
+                      trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+                        ~msg:"INCLUDE_STR!/BYTES! requires one quoted path" ())
+             | _ -> false
+           in
+           if handled then incr i else begin
+           (match Hashtbl.find_opt ctx.macros effective_name with
             | None ->
                 trap_at Trap.Undefined_macro ~file:ln.file ~lineno:ln.lineno
                   ~msg:(Printf.sprintf "undefined macro '%s'" name)
@@ -2124,8 +2536,13 @@ let rec emit_lines ctx ~depth lines =
                   in
                   bind mac.mparams args []
                 in
+                let sorted_names =
+                  List.sort
+                    (fun a b -> compare (String.length b) (String.length a))
+                    mac.mparams
+                in
                 let subst_texts =
-                  List.map (fun b -> subst_params_map b bindings) mac.mbody
+                  List.map (fun b -> subst_params_sorted b bindings sorted_names) mac.mbody
                 in
                 let exclude =
                   List.filter_map
@@ -2155,7 +2572,7 @@ let rec emit_lines ctx ~depth lines =
                   List.map (fun tx -> { ln with text = tx }) renamed
                 in
                 emit_lines ctx ~depth:(depth + 1) new_lines;
-                incr i));
+                incr i) end);
     end
     else if t = "[ELSE]" || t = "[END_IF]" || t = "[END_REP]" || t = "[END_MACRO]" then
       trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
@@ -2164,78 +2581,18 @@ let rec emit_lines ctx ~depth lines =
       classify_line ctx ln;
       incr i
     end
-  done
+  done;
+  with exn ->
+    ctx.macro_depth <- prev_depth;
+    raise exn);
+  ctx.macro_depth <- prev_depth
 
 (* ---------------- public entry points ---------------- *)
 
-(* [@target-begin] / [@target NAME] / [@target-end] conditional
-   blocks (sci decl_materialize): ocaml-sci targets [native], so
-   only the native segment is kept.  Markers may be bare lines or
-   // comments. *)
-let target_marker_of text =
-  let t = String.trim text in
-  let t =
-    if Util.starts_with t "//" then String.trim (String.sub t 2 (String.length t - 2))
-    else t
-  in
-  if starts_word t "@target-begin" then Some `Begin
-  else if starts_word t "@target-end" then Some `End
-  else if starts_word t "@target" then begin
-    let rest = String.trim (String.sub t 7 (String.length t - 7)) in
-    match Util.split_ws rest with
-    | name :: _ -> Some (`Variant name)
-    | [] -> Some (`Variant "")
-  end
-  else None
-
-let materialize_target_native lines =
-  let out = ref [] in
-  let depth = ref 0 in
-  let current = ref false in
-  let saw_variant = ref false in
-  let selected = ref false in
-  let block_line = ref None in
-  List.iter
-    (fun ln ->
-       match target_marker_of ln.text with
-       | Some `Begin ->
-           if !depth = 0 then begin
-             depth := 1; current := false; saw_variant := false; selected := false;
-             block_line := Some ln
-           end
-           else incr depth
-       | Some `End ->
-           if !depth > 0 then begin
-             decr depth;
-             if !depth = 0 then begin
-               if !saw_variant && not !selected then
-                 (match !block_line with
-                  | Some bl ->
-                      trap_at Trap.Forbidden_syntax ~file:bl.file ~lineno:bl.lineno
-                        ~msg:"@target block has no native variant" ()
-                  | None -> ());
-               current := false; saw_variant := false; selected := false; block_line := None
-             end
-           end
-       | Some (`Variant name) ->
-           if !depth = 1 then begin
-             saw_variant := true;
-             let is_native = name = "native" in
-             current := is_native && not !selected;
-             if is_native then selected := true
-           end
-       | None ->
-           if !depth = 0 || !current then out := ln :: !out)
-    lines;
-  if !depth > 0 then
-    (match !block_line with
-     | Some bl ->
-         trap_at Trap.Forbidden_syntax ~file:bl.file ~lineno:bl.lineno
-           ~msg:"unterminated @target-begin block" ()
-     | None -> ());
-  List.rev !out
+let profile_enabled () = Sys.getenv_opt "SA_PROFILE" <> None
 
 let flatten_lines ~extra_paths root_lines =
+  let t0 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   let ctx =
     { seen = Hashtbl.create 32;
       visiting = Hashtbl.create 32;
@@ -2249,13 +2606,20 @@ let flatten_lines ~extra_paths root_lines =
       expanded_counter = 0;
       pending_upstream = None;
       macro_serial = 0;
-      sig_counter = 0 }
+      sig_counter = 0; include_stack = []; macro_depth = 0 }
   in
   let root_lines = materialize_target_native root_lines in
   List.iter (check_forbidden) root_lines;
   let after_macros = collect_macros ctx root_lines in
+  if profile_enabled () then
+    Printf.eprintf "[profile] collect_macros %.3fs lines=%d\n%!"
+      (Unix.gettimeofday () -. t0) (List.length after_macros);
   let after_defs = collect_defs ctx after_macros in
+  let t1 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   emit_lines ctx ~depth:0 after_defs;
+  if profile_enabled () then
+    Printf.eprintf "[profile] emit %.3fs insts~%d\n%!"
+      (Unix.gettimeofday () -. t1) (List.length ctx.insts_rev);
   { sigs = ctx.sigs;
     consts = List.rev ctx.consts_rev;
     insts = Array.of_list (List.rev ctx.insts_rev) }
@@ -2266,7 +2630,7 @@ let parse_file ?(extra_paths = []) path =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs = []; consts_rev = [];
       insts_rev = []; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0 }
   in
   let lines = collect_file ctx0 ~sidecar:false path in
   flatten_lines ~extra_paths lines
@@ -2290,7 +2654,7 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs = []; consts_rev = [];
       insts_rev = []; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0 }
   in
   let expanded =
     List.concat_map
@@ -2314,6 +2678,7 @@ let parse_call_args_text args_text =
       defs = Hashtbl.create 4; macros = Hashtbl.create 4;
       consts = Hashtbl.create 4; extra_paths = []; sigs = [];
       consts_rev = []; insts_rev = []; expanded_counter = 0;
-      pending_upstream = None; macro_serial = 0; sig_counter = 0 }
+      pending_upstream = None; macro_serial = 0; sig_counter = 0;
+      include_stack = []; macro_depth = 0 }
   in
   parse_call_args ctx args_text ~file:"<sab>" ~lineno:0

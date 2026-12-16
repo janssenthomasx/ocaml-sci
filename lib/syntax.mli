@@ -84,6 +84,7 @@ type op_kind =
   | Op_trunc | Op_zext | Op_sext | Op_fptosi | Op_sitofp | Op_uitofp
   | Op_fptrunc | Op_fpext | Op_bitcast | Op_add_v128 | Op_sub_v128
   | Op_mul_v128 | Op_shuffle_v128 | Op_extract_lane | Op_insert_lane
+  | Op_ctsel | Op_ctsel_mask
 
 val op_kind_tag : op_kind -> int
 val op_kind_of_tag : int -> op_kind option
@@ -134,6 +135,7 @@ type body =
   | Memset of { dst : value; val_byte : value; n : value }
   | Memmove of { dst : value; src : value; n : value }
   | Va_op of { what : string; operands : string list }
+  | Rdtsc of string
   | Label of string
   | Native of string
 
@@ -148,6 +150,7 @@ type instruction = {
   upstream : upstream_loc option;
   origin_file : string;
   raw_text : string;
+  from_macro : bool;
 }
 
 type const_kind = Utf8 | Hex | Repeat | VTable | Struct_

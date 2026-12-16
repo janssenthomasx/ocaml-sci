@@ -96,3 +96,9 @@ JS/LLVM/WASM/C 后端按 ASM-only 方向冻结：CLI 命令保留但响亮报错
   （176 号 demo 的布局越界写靠此通过）；空指针/负偏移仍 panic。
 - f64 格式化（sa_fmt_f64）：解释器已实现，ASM 未实现。
 - http/compress/task 运行时 extern 未实现（exit 99 桩）。
+- `sci/tests/include_macro_unit.sa` fixture 本身不把 INCLUDE_STR! 的常量
+  存入 text_slice（与 sci 宏实现一致，疑似上游坏 fixture；被 cli_smoke
+  引用的 expand_unit 变体可正常工作）。
+- `sci/tests/build_threshold_013` 生成夹具的运行时约定（TS 转译柄布局）
+  非基础语法范围；k13_returns_ptr 是解引用整数常量的非法程序
+  （ASM 段错误、解释器干净报错，与源语义一致）。

@@ -133,6 +133,7 @@ type op_kind =
   | Op_trunc | Op_zext | Op_sext | Op_fptosi | Op_sitofp | Op_uitofp
   | Op_fptrunc | Op_fpext | Op_bitcast | Op_add_v128 | Op_sub_v128
   | Op_mul_v128 | Op_shuffle_v128 | Op_extract_lane | Op_insert_lane
+  | Op_ctsel | Op_ctsel_mask
 
 let op_kind_list =
   [ Op_add; Op_sub; Op_mul; Op_sdiv; Op_udiv; Op_srem; Op_urem; Op_neg;
@@ -174,6 +175,8 @@ let op_kind_name = function
   | Op_sub_v128 -> "sub_v128" | Op_mul_v128 -> "mul_v128"
   | Op_shuffle_v128 -> "shuffle_v128" | Op_extract_lane -> "extract_lane"
   | Op_insert_lane -> "insert_lane"
+  | Op_ctsel -> "ctsel"
+  | Op_ctsel_mask -> "ctsel_mask"
 
 let parse_op_kind s =
   let rec go = function
@@ -187,7 +190,9 @@ let op_is_unary = function
   | Op_sitofp | Op_uitofp | Op_fptrunc | Op_fpext | Op_bitcast -> true
   | _ -> false
 
-let op_is_ternary = function Op_shuffle_v128 | Op_insert_lane -> true | _ -> false
+let op_is_ternary = function
+  | Op_shuffle_v128 | Op_insert_lane | Op_ctsel | Op_ctsel_mask -> true
+  | _ -> false
 
 let op_is_binary k = not (op_is_unary k || op_is_ternary k)
 
@@ -246,6 +251,7 @@ type body =
   | Memset of { dst : value; val_byte : value; n : value }
   | Memmove of { dst : value; src : value; n : value }
   | Va_op of { what : string; operands : string list }
+  | Rdtsc of string
   | Label of string
   | Native of string
 
@@ -285,6 +291,7 @@ let kind_tag (b : body) : inst_kind_tag =
   | Memcpy _ -> Memcpy
   | Memset _ -> Memset
   | Memmove _ -> Memmove
+  | Rdtsc _ -> Native
   | Va_op { what; operands = _ } ->
       (match what with "va_start" -> Va_start | "va_arg" -> Va_arg | _ -> Va_end)
   | Label _ -> Label
@@ -299,6 +306,7 @@ type instruction = {
   upstream : upstream_loc option;
   origin_file : string;
   raw_text : string;
+  from_macro : bool;
 }
 
 type const_kind = Utf8 | Hex | Repeat | VTable | Struct_
