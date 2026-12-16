@@ -27918,7 +27918,7 @@ let run_module m ~argv ~gas_limit ~stdout ~stderr =
        | Panic_exn (code, msg) ->
            stderr
              (Printf.sprintf "PANIC: code=%d %s\n" code msg);
-           code land 0xFF)
+           128 + (code land 0x7F))
 
 let call_named m name args ~stdout ~stderr ~gas_limit =
   let it = create ~argv:[] ~gas_limit ~stdout_cb:stdout ~stderr_cb:stderr m in

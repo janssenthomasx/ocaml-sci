@@ -1519,10 +1519,17 @@ let classify_direct ctx ln t =
       else rest
     in
     let parts = List.map String.trim (Util.split_top_level inner ',') in
+    let panic_code tok =
+      match value_of_text ctx tok ~file ~lineno with
+      | (Reg _ | Const_ref _ | Imm _ | Imm_u _) as v -> v
+      | Float_lit _ | Text_lit _ ->
+          trap_at Trap.Forbidden_syntax ~file ~lineno
+            ~msg:"panic code must be an integer literal or register" ()
+    in
     if not is_msg then begin
       let code =
         match parts with
-        | [ c ] -> value_of_text ctx c ~file ~lineno
+        | [ c ] -> panic_code c
         | _ ->
             trap_at Trap.Forbidden_syntax ~file ~lineno
               ~msg:"panic requires one code argument" ()
@@ -1533,10 +1540,10 @@ let classify_direct ctx ln t =
       let (code, msg, len) =
         match parts with
         | [ c; m; l ] ->
-            (value_of_text ctx c ~file ~lineno,
+            (panic_code c,
              Some (value_of_text ctx m ~file ~lineno),
              Some (value_of_text ctx l ~file ~lineno))
-        | [ c ] -> (value_of_text ctx c ~file ~lineno, None, None)
+        | [ c ] -> (panic_code c, None, None)
         | _ ->
             trap_at Trap.Forbidden_syntax ~file ~lineno
               ~msg:"panic_msg requires (code, ptr, len)" ()

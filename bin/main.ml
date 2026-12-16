@@ -430,7 +430,7 @@ let () =
         1
     | Interp.Panic_exn (code, msg) ->
         Printf.eprintf "PANIC: code=%d %s\n%!" code msg;
-        code land 0xFF
+        128 + (code land 0x7F)
     | Emit_asm.Emit_error msg ->
         Printf.eprintf "error: build-asm: %s\n%!" msg;
         1

@@ -866,6 +866,7 @@ let emit_function m fsig texts =
      | Early_return -> emit ctx (Printf.sprintf "    jmp %s" (ret_label ctx))
      | Panic code ->
          load_op ctx "rax" code;
+         emit ctx "    and eax, 127";
          emit ctx "    add rax, 128";
          emit ctx "    mov edi, eax";
          emit ctx "    mov eax, 60";
@@ -873,6 +874,7 @@ let emit_function m fsig texts =
          emit ctx "    ud2"
      | Panic_msg { code; msg; len } ->
          load_op ctx "r8" code;
+         emit ctx "    and r8d, 127";
          emit ctx "    add r8, 128";
          (match (msg, len) with
           | Some mv, Some lv ->

@@ -4482,7 +4482,7 @@ let test_interp () =
     0 "ok\n";
   expect_run "sdiv by zero panics 100"
     (prog "@main() -> i32:\nL_E:\n    z = 0 as i64\n    q = sdiv 10, z\n    return 0\n")
-    100 "";
+    228 "";
   expect_run "fallible try success"
     (prog "@h() -> i64!:\nL_E:\n    return 9\n\
         @main() -> i32:\nL_E:\n    r = call @h()\n    v = ? r\n    ok = eq v, 9\n    !r\n    !v\n    br ok -> L_Y, L_N\n\
@@ -10792,7 +10792,27 @@ let test_boundary () =
   check "va op fails loudly in asm"
     (not
        (emit_ok
-          "@main() -> i32:\nL_E:\n    ap = va_start\n    !ap\n    return 0\n"))
+          "@main() -> i32:\nL_E:\n    ap = va_start\n    !ap\n    return 0\n"));
+  (* panic exit is 128 + (code & 0x7f) on both routes (sci spec) *)
+  let panic_asm =
+    let m =
+      Compile.load_source ~filename:"<boundary>"
+        "@main() -> i32:\nL_E:\n    panic(200)\n"
+    in
+    ignore (Compile.verify m);
+    Emit_asm.emit_asm m
+  in
+  check "asm panic masks code to 7 bits"
+    (let needle = "and eax, 127" in
+     let rec find i =
+       i + String.length needle <= String.length panic_asm
+       && (String.sub panic_asm i (String.length needle) = needle
+           || find (i + 1))
+     in
+     find 0);
+  expect_trap "panic expression code rejected"
+    "@main() -> i32:\nL_E:\n    panic(1+1)\n"
+    Trap.Forbidden_syntax
 
 let () =
   test_types ();
