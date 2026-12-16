@@ -3504,6 +3504,8 @@ let emit_builtins m buf =
       e "    mov edx, 8192";
       e ".Lh_recv_go:";
       e "    xor r10d, r10d";
+      e "    xor r8d, r8d";
+      e "    xor r9d, r9d";
       e "    mov eax, 45";
       e "    syscall";
       e "    test rax, rax";
@@ -3953,8 +3955,7 @@ let emit_builtins m buf =
       e "    mov rbx, [rsp]";
       e "    add [rbx+8], r8";
       e ".Lh_rc_store:";
-      e "    mov rax, [rsp+24]";
-      e "    mov [rax], r8";
+      e "    mov [r15], r8";
       e "    xor eax, eax";
       e "    add rsp, 32";
       e "    pop r15";
@@ -4160,6 +4161,8 @@ let emit_builtins m buf =
       e "    mov edx, 8192";
       e ".Lh_acc_go:";
       e "    xor r10d, r10d";
+      e "    xor r8d, r8d";
+      e "    xor r9d, r9d";
       e "    mov eax, 45";
       e "    syscall";
       e "    test rax, rax";
