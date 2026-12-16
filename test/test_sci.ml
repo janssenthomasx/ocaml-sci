@@ -2308,6 +2308,86 @@ let test_layout_sab () =
    | `Deferred -> report "sab encode deferred" true ""
    | `Ok -> report "sab encode deferred" false "encoded without error")
 
+(* process PATH search regression: bare "true"/"false" must resolve
+   via PATH (exit 0/1, not 127).  Guards the .Lsa_proc_execvp
+   "PATH" dword constant. *)
+let procpath_src =
+  prog
+    "@extern sa_std_process_spawn(&argv: ptr, argv_len: u64, &out_handle: ptr) -> i32\n\
+@extern sa_std_process_wait(handle: u64, &out_code: ptr) -> i32\n\
+@const TRUEB = utf8:\"true\"\n\
+@const FALSEB = utf8:\"false\"\n\
+@chk(v: i64, want: i64) -> i64:\n\
+L_E:\n\
+    ok = eq v, want\n\
+    !v\n\
+    !want\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@ffi_wrapper main() -> i32:\n\
+L_E:\n\
+    cnt = 0 as i64\n\
+    slot = alloc 16\n\
+    slot2 = alloc 16\n\
+    argv = alloc 16\n\
+    store argv+0, &TRUEB as ptr\n\
+    store argv+8, 4 as u64\n\
+    v = call @sa_std_process_spawn(&argv, 1, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h = load slot+0 as u64\n\
+    v = call @sa_std_process_wait(h, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !h\n\
+    v = load slot2+0 as i32\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    store argv+0, &FALSEB as ptr\n\
+    store argv+8, 5 as u64\n\
+    v = call @sa_std_process_spawn(&argv, 1, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h = load slot+0 as u64\n\
+    v = call @sa_std_process_wait(h, &slot2)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !h\n\
+    v = load slot2+0 as i32\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !argv\n\
+    !slot2\n\
+    !slot\n\
+    ok = eq cnt, 6\n\
+    !cnt\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n"
+
 (* ------------------------------------------------------------------ *)
 (* 6. ASM end-to-end (when as/ld are available)                       *)
 (* ------------------------------------------------------------------ *)
@@ -7456,6 +7536,7 @@ let test_asm_e2e () =
         ("toml", toml_src, 0, "ok\n");
         ("toml2", toml2_src, 0, "ok\n");
         ("pty", pty_src, 0, "ok\n");
+        ("procpath", procpath_src, 0, "ok\n");
         ]
     in
     List.iter

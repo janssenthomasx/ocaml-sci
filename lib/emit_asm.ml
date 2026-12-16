@@ -53932,7 +53932,7 @@ end;
     e "    mov rsi, [rax+rcx*8]";
     e "    test rsi, rsi";
     e "    jz .Lpev_notfound";
-    e "    cmp dword ptr [rsi], 1214592080";
+    e "    cmp dword ptr [rsi], 1213481296";
     e "    jne .Lpev_nextenv";
     e "    cmp byte ptr [rsi+4], 61";
     e "    jne .Lpev_nextenv";
