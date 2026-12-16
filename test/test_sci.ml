@@ -14549,7 +14549,7 @@ let test_tree_sitter () =
   in
   let c_path = Filename.concat dir "fake_ts.c" in
   let oc = open_out c_path in
-  output_string oc {|/* Fake libtree-sitter core + grammar fixture for batch-A tests,
+  output_string oc {|/* Fake libtree-sitter core + grammar fixture for batch-A+B tests,
  * modelled on the fake libsecret fixture in test/test_sci.ml
  * (test_keyring): compiled to a temp dir at test time and injected
  * through SA_TREE_SITTER_DIR, so tests never need (or touch) a real
@@ -14577,7 +14577,30 @@ let test_tree_sitter () =
  *     child appears (is_missing=1, zero-width at end of root);
  *   - parse with no language  -> NULL (drives ERR_INVALID);
  *   - language ABI = FAKE_ABI (default 14; 12 drives the
- *     ERR_UNSUPPORTED ABI gate in parser_set_language).
+ *     ERR_UNSUPPORTED ABI gate in parser_set_language / query_new).
+ * Batch B additions (query / cursor / tree_edit / incremental):
+ *   - ts_query_new is a crude scanner, not a query compiler:
+ *     source containing "missing_node_type" fails with kind 2
+ *     (node type) at that offset, "bad_field" kind 3, "bad_capture"
+ *     kind 4; unbalanced parentheses fail kind 1 (syntax).  Otherwise
+ *     pattern_count = number of top-level '(' groups and capture
+ *     names are the distinct @name tokens in first-seen order
+ *     (max 8, names truncated to 31 chars).
+ *   - a cursor yields exactly one match (pattern 0) whose single
+ *     capture (index 0, present iff the query has a capture) is the
+ *     first "identifier" node in the exec subtree -- "add" in the
+ *     canned tree -- then exhausts.  exec re-arms it.
+ *   - ts_tree_edit records the edit; a following parse_string with
+ *     that tree as old_tree shifts the canned identifier's end byte
+ *     by (new_end_byte - old_end_byte), clamped, so tests can see
+ *     the edit took effect (and that old/new were not swapped).
+ *     An edit whose row-0 point columns disagree with its bytes
+ *     marks the incremental tree has_error=1, so point field order
+ *     is observable too.  Parsing incrementally without an edit is
+ *     allowed and shifts nothing, like the real core.
+ *   - build with -DFAKE_OMIT_TREE_EDIT to omit ts_tree_edit: the
+ *     stub must then report available=0 (all 33 symbols required),
+ *     proving batch B's all-or-nothing symbol set.
  *
  * Fidelity limits: this validates our stub/interp wiring (dlopen,
  * dlsym, registries, status codes, out slots, copyOut), not real
@@ -14601,6 +14624,27 @@ typedef struct {
   uint32_t row;
   uint32_t column;
 } TSPoint;
+
+typedef struct {
+  TSNode node;
+  uint32_t index;
+} TSQueryCapture;
+
+typedef struct {
+  uint32_t id;
+  uint16_t pattern_index;
+  uint16_t capture_count;
+  const TSQueryCapture *captures;
+} TSQueryMatch;
+
+typedef struct {
+  uint32_t start_byte;
+  uint32_t old_end_byte;
+  uint32_t new_end_byte;
+  TSPoint start_point;
+  TSPoint old_end_point;
+  TSPoint new_end_point;
+} TSInputEdit;
 
 #ifndef FAKE_ABI
 #define FAKE_ABI 14
@@ -14636,6 +14680,9 @@ struct fake_tree {
   struct fake_node *root;
   struct fake_node pool[16];
   int pool_used;
+  int edited;     /* ts_tree_edit was called on this tree */
+  int edit_bad;   /* row-0 point columns disagreed with bytes */
+  int64_t edit_delta; /* new_end_byte - old_end_byte */
 };
 
 struct fake_parser {
@@ -14692,9 +14739,9 @@ void *ts_parser_parse_string(void *p, const void *old_tree,
                              const char *src, uint32_t len)
 {
   struct fake_tree *t;
-  struct fake_node *root, *fn, *body;
+  struct fake_node *root, *fn, *body, *idn;
+  const struct fake_tree *old = old_tree;
   int bad;
-  (void)old_tree;
   if (!((struct fake_parser *)p)->lang) return NULL;
   t = calloc(1, sizeof(*t));
   if (!t) return NULL;
@@ -14706,10 +14753,16 @@ void *ts_parser_parse_string(void *p, const void *old_tree,
    *   "function"[0,8) name:identifier[9,12) parameters[12,15)
    *   body:statement_block[16,29) > return_statement[18,27) */
   root = new_node(t, "program", 0, len, 1, NULL, NULL);
-  root->has_error = bad;
+  root->has_error = bad || (old && old->edit_bad);
   fn = new_node(t, "function_declaration", 0, 29, 1, NULL, root);
   new_node(t, "function", 0, 8, 0, NULL, fn);
-  new_node(t, "identifier", 9, 12, 1, "name", fn);
+  idn = new_node(t, "identifier", 9, 12, 1, "name", fn);
+  if (old && old->edited) {
+    int64_t end = (int64_t)idn->end + old->edit_delta;
+    if (end < (int64_t)idn->start) end = idn->start;
+    if (end > (int64_t)len) end = len;
+    idn->end = (uint32_t)end;
+  }
   new_node(t, "formal_parameters", 12, 15, 1, "parameters", fn);
   body = new_node(t, "statement_block", 16, 29, 1, "body", fn);
   new_node(t, "return_statement", 18, 27, 1, NULL, body);
@@ -14835,6 +14888,190 @@ TSPoint ts_node_end_point(TSNode n)
   return point_at(n, unwrap(n)->end);
 }
 
+
+/* ---- batch B: query / cursor / tree_edit ---- */
+
+struct fake_query {
+  char *src;
+  uint32_t pattern_count;
+  char captures[8][32];
+  uint32_t capture_count;
+};
+
+static int query_fail(const char *src, uint32_t len, const char *needle,
+                      uint32_t kind, uint32_t *err_offset,
+                      uint32_t *err_kind)
+{
+  const char *hit = memmem(src, len, needle, strlen(needle));
+  if (!hit) return 0;
+  *err_offset = (uint32_t)(hit - src);
+  *err_kind = kind;
+  return 1;
+}
+
+void *ts_query_new(const void *lang, const char *src, uint32_t len,
+                   uint32_t *err_offset, uint32_t *err_kind)
+{
+  struct fake_query *q;
+  uint32_t i;
+  int depth = 0;
+  (void)lang;
+  *err_offset = 0;
+  *err_kind = 0;
+  if (query_fail(src, len, "missing_node_type", 2, err_offset, err_kind) ||
+      query_fail(src, len, "bad_field", 3, err_offset, err_kind) ||
+      query_fail(src, len, "bad_capture", 4, err_offset, err_kind))
+    return NULL;
+  q = calloc(1, sizeof(*q));
+  if (!q) return NULL;
+  q->src = malloc(len ? len : 1);
+  if (!q->src) {
+    free(q);
+    return NULL;
+  }
+  memcpy(q->src, src, len);
+  for (i = 0; i < len; i++) {
+    char ch = src[i];
+    if (ch == '(') {
+      if (depth == 0) q->pattern_count++;
+      depth++;
+    } else if (ch == ')') {
+      depth--;
+      if (depth < 0) {
+        *err_offset = i;
+        *err_kind = 1;
+        free(q->src);
+        free(q);
+        return NULL;
+      }
+    } else if (ch == '@' && i + 1 < len &&
+               ((src[i + 1] >= 'a' && src[i + 1] <= 'z') ||
+                src[i + 1] == '_')) {
+      char name[32];
+      uint32_t n = 0, j;
+      int seen = 0;
+      i++;
+      while (i < len && n < sizeof(name) - 1 &&
+             ((src[i] >= 'a' && src[i] <= 'z') ||
+              (src[i] >= '0' && src[i] <= '9') || src[i] == '_'))
+        name[n++] = src[i++];
+      i--; /* outer loop re-advances */
+      name[n] = '\0';
+      for (j = 0; j < q->capture_count; j++)
+        if (strcmp(q->captures[j], name) == 0) seen = 1;
+      if (!seen && q->capture_count < 8)
+        strcpy(q->captures[q->capture_count++], name);
+    }
+  }
+  if (depth != 0) {
+    *err_offset = len;
+    *err_kind = 1;
+    free(q->src);
+    free(q);
+    return NULL;
+  }
+  return q;
+}
+
+void ts_query_delete(void *query)
+{
+  struct fake_query *q = query;
+  if (!q) return;
+  free(q->src);
+  free(q);
+}
+
+uint32_t ts_query_pattern_count(const void *query)
+{
+  return ((const struct fake_query *)query)->pattern_count;
+}
+
+uint32_t ts_query_capture_count(const void *query)
+{
+  return ((const struct fake_query *)query)->capture_count;
+}
+
+const char *ts_query_capture_name_for_id(const void *query, uint32_t index,
+                                         uint32_t *len)
+{
+  const struct fake_query *q = query;
+  if (index >= q->capture_count) return NULL;
+  *len = (uint32_t)strlen(q->captures[index]);
+  return q->captures[index];
+}
+
+struct fake_cursor {
+  const struct fake_query *query;
+  TSNode root;
+  int stage; /* 0 = match pending, 1 = exhausted */
+  TSQueryCapture caps[1];
+};
+
+void *ts_query_cursor_new(void)
+{
+  return calloc(1, sizeof(struct fake_cursor));
+}
+
+void ts_query_cursor_delete(void *cursor) { free(cursor); }
+
+void ts_query_cursor_exec(void *cursor, const void *query, TSNode node)
+{
+  struct fake_cursor *c = cursor;
+  c->query = query;
+  c->root = node;
+  c->stage = 0;
+}
+
+static const struct fake_node *find_identifier(const struct fake_node *n)
+{
+  uint32_t i;
+  if (!n) return NULL;
+  if (strcmp(n->type, "identifier") == 0) return n;
+  for (i = 0; i < n->child_count; i++) {
+    const struct fake_node *hit = find_identifier(n->children[i]);
+    if (hit) return hit;
+  }
+  return NULL;
+}
+
+int ts_query_cursor_next_match(void *cursor, TSQueryMatch *match)
+{
+  struct fake_cursor *c = cursor;
+  const struct fake_node *idn;
+  if (!c->query || c->stage != 0) return 0;
+  c->stage = 1;
+  match->id = 1;
+  match->pattern_index = 0;
+  idn = find_identifier(unwrap(c->root));
+  if (c->query->capture_count > 0 && idn) {
+    c->caps[0].node = wrap(c->root.tree, idn);
+    c->caps[0].index = 0;
+    match->capture_count = 1;
+    match->captures = c->caps;
+  } else {
+    match->capture_count = 0;
+    match->captures = NULL;
+  }
+  return 1;
+}
+
+#ifndef FAKE_OMIT_TREE_EDIT
+void ts_tree_edit(void *tree, const TSInputEdit *edit)
+{
+  struct fake_tree *t = tree;
+  t->edited = 1;
+  t->edit_delta =
+      (int64_t)edit->new_end_byte - (int64_t)edit->old_end_byte;
+  t->edit_bad =
+      (edit->start_point.row == 0 &&
+       edit->start_point.column != edit->start_byte) ||
+      (edit->old_end_point.row == 0 &&
+       edit->old_end_point.column != edit->old_end_byte) ||
+      (edit->new_end_point.row == 0 &&
+       edit->new_end_point.column != edit->new_end_byte);
+}
+#endif /* FAKE_OMIT_TREE_EDIT */
+
 #endif /* FAKE_GRAMMAR */
 |};
   close_out oc;
@@ -14878,6 +15115,18 @@ TSPoint ts_node_end_point(TSNode n)
 @extern sa_ts_node_has_error(h: u64, &out: ptr) -> i32
 @extern sa_ts_node_start_point(h: u64, &a: ptr, &b: ptr) -> i32
 @extern sa_ts_node_end_point(h: u64, &a: ptr, &b: ptr) -> i32
+@extern sa_ts_query_new(&lang: ptr, n: u64, &src: ptr, m: u64, &out: ptr, &eo: ptr, &ek: ptr) -> i32
+@extern sa_ts_query_free(h: u64) -> i32
+@extern sa_ts_query_pattern_count(h: u64, &out: ptr) -> i32
+@extern sa_ts_query_capture_count(h: u64, &out: ptr) -> i32
+@extern sa_ts_query_capture_name(h: u64, i: u32, &buf: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_ts_query_cursor_new(&out: ptr) -> i32
+@extern sa_ts_query_cursor_free(h: u64) -> i32
+@extern sa_ts_query_exec(c: u64, q: u64, n: u64) -> i32
+@extern sa_ts_query_next_match(c: u64, &has: ptr, &pat: ptr, &caps: ptr) -> i32
+@extern sa_ts_query_match_capture(c: u64, i: u32, &out: ptr, &cap: ptr) -> i32
+@extern sa_ts_tree_edit(h: u64, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, i: u32, j: u32) -> i32
+@extern sa_ts_parse_incremental(h: u64, old: u64, &src: ptr, n: u64, &out: ptr) -> i32
 @const LANG = utf8:"typescript"
 @const COBOL = utf8:"cobol"
 @const OLD = utf8:"oldabi"
@@ -14886,6 +15135,10 @@ TSPoint ts_node_end_point(TSNode n)
 @const BADSRC = utf8:"function add(a) { return a; } !!"
 @const FIELD = utf8:"name"
 @const NOFIELD = utf8:"zzz"
+@const QSRC = utf8:"(function_declaration name: (identifier) @func_name)"
+@const BADQ = utf8:"(missing_node_type) @x"
+@const SYNTAXQ = utf8:"((("
+@const SRC2 = utf8:"function addd(a) { return a; }"
 @chk(v: i64, want: i64) -> i64:
 L_E:
     ok = eq v, want
@@ -15239,7 +15492,431 @@ L_E:
     cnt = add cnt, c
     !c
     !v
-    ok = eq cnt, 63
+    slot3 = stack_alloc 8
+    v = call @sa_ts_parser_new(&slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    p2 = load slot+0 as i64
+    v = add p2, 0
+    c = call @chknz(v)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_set_language(p2, &LANG, 10)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parse(p2, &SRC, 29, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    t3 = load slot+0 as i64
+    v = call @sa_ts_tree_root(t3, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    root3 = load slot+0 as i64
+    v = call @sa_ts_query_new(&LANG, 10, &QSRC, 52, &slot, &slot2, &slot3)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    q = load slot+0 as i64
+    v = add q, 0
+    c = call @chknz(v)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot3+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_pattern_count(q, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_capture_count(q, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_capture_name(q, 0, &buf, 256, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 9)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load buf+0 as u8
+    c = call @chk(v, 102)
+    cnt = add cnt, c
+    !c
+    !v
+    store slot+0, 99 as i64
+    v = call @sa_ts_query_capture_name(q, 1, &buf, 256, &slot)
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 99)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_new(&LANG, 10, &BADQ, 22, &slot, &slot2, &slot3)
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot3+0 as u32
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_new(&LANG, 10, &SYNTAXQ, 3, &slot, &slot2, &slot3)
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot3+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_new(&COBOL, 5, &QSRC, 52, &slot, &slot2, &slot3)
+    c = call @chk(v, 3)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_new(&OLD, 6, &QSRC, 52, &slot, &slot2, &slot3)
+    c = call @chk(v, 8)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_cursor_new(&slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    cur = load slot+0 as i64
+    v = add cur, 0
+    c = call @chknz(v)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_next_match(cur, &slot, &slot2, &slot3)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_match_capture(cur, 0, &slot, &slot2)
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_exec(cur, 0, root3)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_exec(cur, q, root3)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_match_capture(cur, 0, &slot, &slot2)
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_next_match(cur, &slot, &slot2, &slot3)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot3+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_match_capture(cur, 5, &slot, &slot2)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_match_capture(cur, 0, &slot, &slot2)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    capn = load slot+0 as i64
+    v = add capn, 0
+    c = call @chknz(v)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_text(capn, &buf, 256, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 3)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load buf+0 as u8
+    c = call @chk(v, 97)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_next_match(cur, &slot, &slot2, &slot3)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_match_capture(cur, 0, &slot, &slot2)
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_free(cur)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_cursor_free(q)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_cursor_free(cur)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_cursor_free(cur)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_tree_edit(t3, 11, 12, 13, 0, 11, 0, 12, 0, 13)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parse_incremental(p2, t3, &SRC2, 30, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    t4 = load slot+0 as i64
+    v = add t4, 0
+    c = call @chknz(v)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_tree_root(t4, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    root4 = load slot+0 as i64
+    v = call @sa_ts_node_child(root4, 0, 1, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    fn4 = load slot+0 as i64
+    v = call @sa_ts_node_child_by_field(fn4, &FIELD, 4, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    nm4 = load slot+0 as i64
+    v = call @sa_ts_node_byte_range(nm4, &slot, &slot2)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 9)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as u32
+    c = call @chk(v, 13)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_text(nm4, &buf, 256, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 4)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load buf+3 as u8
+    c = call @chk(v, 100)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_has_error(root4, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_tree_free(t3)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_text(nm4, &buf, 256, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 4)
+    cnt = add cnt, c
+    !c
+    !v
+    store slot+0, 99 as i64
+    v = call @sa_ts_parse_incremental(p2, 0, &SRC2, 30, &slot)
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 99)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parse_incremental(p2, 999999, &SRC2, 30, &slot)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_free(q)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_free(q)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_query_pattern_count(q, &slot)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_tree_free(t4)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_free(p2)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    !p2
+    !t3
+    !root3
+    !q
+    !cur
+    !capn
+    !t4
+    !root4
+    !fn4
+    !nm4
+    !slot3
+    ok = eq cnt, 143
     !cnt
     !buf
     !slot

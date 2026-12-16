@@ -1,4 +1,4 @@
-(* sa_ts_* batch A: thin typed skin over ts_stubs.c (dlopen
+(* sa_ts_* batches A+B: thin typed skin over ts_stubs.c (dlopen
    libtree-sitter + grammars), mirroring sci sa_tree_sitter.zig.
    See ts.mli for the contract and INTERP_WIRING.md for how interp
    validates arguments / clears out slots in sci's order before
@@ -47,6 +47,49 @@ external node_start_point : int64 -> int * int * int
 
 external node_end_point : int64 -> int * int * int
   = "sa_ts_node_end_point_c"
+
+(* Batch B: query ten + incremental two.  u32 results (counts,
+   err offset/kind, pattern/capture indices) ride in OCaml ints as
+   their signed reinterpretation, like batch A's counts; interp
+   stores them back with U32 mem_stores, restoring the exact bits.
+   u32 arguments (capture index, edit fields) are the low 32 bits
+   of the SA argument, like node_child's index. *)
+
+external query_new : string -> string -> int * int64 * int * int
+  = "sa_ts_query_new_c"
+
+external query_free : int64 -> int = "sa_ts_query_free_c"
+
+external query_pattern_count : int64 -> int * int
+  = "sa_ts_query_pattern_count_c"
+
+external query_capture_count : int64 -> int * int
+  = "sa_ts_query_capture_count_c"
+
+external query_capture_name : int64 -> int -> int * string
+  = "sa_ts_query_capture_name_c"
+
+external query_cursor_new : unit -> int * int64
+  = "sa_ts_query_cursor_new_c"
+
+external query_cursor_free : int64 -> int = "sa_ts_query_cursor_free_c"
+
+external query_exec : int64 -> int64 -> int64 -> int
+  = "sa_ts_query_exec_c"
+
+external query_next_match : int64 -> int * int * int * int
+  = "sa_ts_query_next_match_c"
+
+external query_match_capture : int64 -> int -> int * int64 * int
+  = "sa_ts_query_match_capture_c"
+
+(* Ten arguments: bytecode + native entry points, in that order. *)
+external tree_edit :
+  int64 -> int -> int -> int -> int -> int -> int -> int -> int -> int
+  -> int = "sa_ts_tree_edit_bytecode" "sa_ts_tree_edit_c"
+
+external parse_incremental : int64 -> int64 -> string -> int * int64
+  = "sa_ts_parse_incremental_c"
 
 let valid_name s =
   let n = String.length s in

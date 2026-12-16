@@ -15101,7 +15101,9 @@ and call_builtin it name args =
       if to_int64 (need 0) = 0L then VInt 1L
       else begin
         mem_store it (need 0) U64 (VInt 0L);
-        VInt 8L
+        let (status, h) = Ts.query_cursor_new () in
+        if status = 0 then mem_store it (need 0) U64 (VInt h);
+        VInt (Int64.of_int status)
       end
   | "sa_ts_query_new" ->
       if to_int64 (need 4) = 0L then VInt 1L
@@ -15112,19 +15114,27 @@ and call_builtin it name args =
         if to_int64 (need 6) <> 0L then
           mem_store it (need 6) U32 (VInt 0L);
         let llen64 = to_int64 (need 1) in
-        let llen = Int64.to_int llen64 in
         if to_int64 (need 0) = 0L || llen64 = 0L
            || Int64.unsigned_compare llen64 64L > 0
-           || to_int64 (need 2) = 0L
-           || Int64.unsigned_compare (to_int64 (need 3)) 0xFFFFFFFFL > 0
-           || not
-                (String.for_all
-                   (fun c ->
-                      (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
-                      || c = '_')
-                   (bytes_of_ptr it (need 0) llen))
         then VInt 1L
-        else VInt 8L
+        else
+          let name = bytes_of_ptr it (need 0) (Int64.to_int llen64) in
+          if not (Ts.valid_name name) then VInt 1L
+          else if to_int64 (need 2) = 0L
+                  || Int64.unsigned_compare (to_int64 (need 3))
+                       0xFFFFFFFFL > 0
+          then VInt 1L
+          else
+            let src =
+              bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))
+            in
+            let (status, h, err_off, err_kind) = Ts.query_new name src in
+            if to_int64 (need 5) <> 0L then
+              mem_store it (need 5) U32 (VInt (Int64.of_int err_off));
+            if to_int64 (need 6) <> 0L then
+              mem_store it (need 6) U32 (VInt (Int64.of_int err_kind));
+            if status = 0 then mem_store it (need 4) U64 (VInt h);
+            VInt (Int64.of_int status)
       end
   | "sa_ts_parser_set_language" ->
       let nlen64 = to_int64 (need 2) in
@@ -15161,7 +15171,16 @@ and call_builtin it name args =
         if to_int64 (need 2) = 0L
            || Int64.unsigned_compare (to_int64 (need 3)) 0xFFFFFFFFL > 0
         then VInt 1L
-        else VInt 8L
+        else
+          let src =
+            bytes_of_ptr it (need 2) (Int64.to_int (to_int64 (need 3)))
+          in
+          let (status, h) =
+            Ts.parse_incremental (to_int64 (need 0)) (to_int64 (need 1))
+              src
+          in
+          if status = 0 then mem_store it (need 4) U64 (VInt h);
+          VInt (Int64.of_int status)
       end
   | ("sa_ts_tree_root" | "sa_ts_node_parent") as ts_name ->
       if to_int64 (need 1) = 0L then VInt 1L
@@ -15197,11 +15216,19 @@ and call_builtin it name args =
           mem_store it (need 1) U32 (VInt (Int64.of_int v));
         VInt (Int64.of_int status)
       end
-  | "sa_ts_query_pattern_count" | "sa_ts_query_capture_count" ->
+  | ("sa_ts_query_pattern_count" | "sa_ts_query_capture_count") as
+      ts_name ->
       if to_int64 (need 1) = 0L then VInt 1L
       else begin
         mem_store it (need 1) U32 (VInt 0L);
-        VInt 2L
+        let (status, v) =
+          if ts_name = "sa_ts_query_pattern_count" then
+            Ts.query_pattern_count (to_int64 (need 0))
+          else Ts.query_capture_count (to_int64 (need 0))
+        in
+        if status = 0 then
+          mem_store it (need 1) U32 (VInt (Int64.of_int v));
+        VInt (Int64.of_int status)
       end
   | ("sa_ts_node_byte_range" | "sa_ts_node_start_point"
     | "sa_ts_node_end_point") as ts_name ->
@@ -15262,14 +15289,30 @@ and call_builtin it name args =
         mem_store it (need 1) U32 (VInt 0L);
         mem_store it (need 2) U32 (VInt 0L);
         mem_store it (need 3) U32 (VInt 0L);
-        VInt 2L
+        let (status, has, pattern, captures) =
+          Ts.query_next_match (to_int64 (need 0))
+        in
+        if status = 0 then begin
+          mem_store it (need 1) U32 (VInt (Int64.of_int has));
+          mem_store it (need 2) U32 (VInt (Int64.of_int pattern));
+          mem_store it (need 3) U32 (VInt (Int64.of_int captures))
+        end;
+        VInt (Int64.of_int status)
       end
   | "sa_ts_query_match_capture" ->
       if to_int64 (need 2) = 0L || to_int64 (need 3) = 0L then VInt 1L
       else begin
         mem_store it (need 2) U64 (VInt 0L);
         mem_store it (need 3) U32 (VInt 0L);
-        VInt 2L
+        let (status, h, capture) =
+          Ts.query_match_capture (to_int64 (need 0))
+            (Int64.to_int (to_int64 (need 1)))
+        in
+        if status = 0 && h <> 0L then
+          mem_store it (need 2) U64 (VInt h);
+        if status = 0 then
+          mem_store it (need 3) U32 (VInt (Int64.of_int capture));
+        VInt (Int64.of_int status)
       end
   (* buffer/copyOut: handle checked first in sci, buffer validated
      after; do not add buffer pre-checks here (would invert order) *)
@@ -15291,15 +15334,50 @@ and call_builtin it name args =
          | Some n -> mem_store it (need 3) U64 (VInt n)
          | None -> ());
         VInt (Int64.of_int status)
-  | "sa_ts_query_capture_name" -> VInt 2L
+  | "sa_ts_query_capture_name" ->
+      let (status, text) =
+        Ts.query_capture_name (to_int64 (need 0))
+          (Int64.to_int (to_int64 (need 1)))
+      in
+      if status <> 0 then VInt (Int64.of_int status)
+      else if to_int64 (need 4) = 0L then VInt 1L
+      else
+        let (status, out_len) =
+          Ts.copy_out ~text ~buf_is_null:(to_int64 (need 2) = 0L)
+            ~cap:(to_int64 (need 3)) ~write:(write_bytes it (need 2))
+        in
+        (match out_len with
+         | Some n -> mem_store it (need 4) U64 (VInt n)
+         | None -> ());
+        VInt (Int64.of_int status)
   | "sa_ts_parser_free" ->
       VInt (Int64.of_int (Ts.parser_free (to_int64 (need 0))))
   | "sa_ts_tree_free" ->
       VInt (Int64.of_int (Ts.tree_free (to_int64 (need 0))))
   | "sa_ts_node_free" ->
       VInt (Int64.of_int (Ts.node_free (to_int64 (need 0))))
-  | "sa_ts_query_free" | "sa_ts_query_cursor_free" | "sa_ts_query_exec"
-  | "sa_ts_tree_edit" -> VInt 2L
+  | "sa_ts_query_free" ->
+      VInt (Int64.of_int (Ts.query_free (to_int64 (need 0))))
+  | "sa_ts_query_cursor_free" ->
+      VInt (Int64.of_int (Ts.query_cursor_free (to_int64 (need 0))))
+  | "sa_ts_query_exec" ->
+      VInt
+        (Int64.of_int
+           (Ts.query_exec (to_int64 (need 0)) (to_int64 (need 1))
+              (to_int64 (need 2))))
+  | "sa_ts_tree_edit" ->
+      VInt
+        (Int64.of_int
+           (Ts.tree_edit (to_int64 (need 0))
+              (Int64.to_int (to_int64 (need 1)))
+              (Int64.to_int (to_int64 (need 2)))
+              (Int64.to_int (to_int64 (need 3)))
+              (Int64.to_int (to_int64 (need 4)))
+              (Int64.to_int (to_int64 (need 5)))
+              (Int64.to_int (to_int64 (need 6)))
+              (Int64.to_int (to_int64 (need 7)))
+              (Int64.to_int (to_int64 (need 8)))
+              (Int64.to_int (to_int64 (need 9)))))
   | "sa_mysql_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
