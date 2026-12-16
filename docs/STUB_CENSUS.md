@@ -138,6 +138,20 @@ quic/http3 为 sci 真协议机 (ngtcp2+gnutls+nghttp3, 本机三库缺席,
 
 ## tls_server (18) — 照抄源 src/runtime/sa_tls_server.zig (dlopen OpenSSL)
 
+interp 全 18 面原生 TLS1.3 真实现。ASM S1 ctx 生命周期
+(create/create_memory/free/set_alpn/set_version_bounds) + S2
+accept/read/write/close/negotiated_json/session_verify_result/
+supported=1/status_json supported:true 已真实现 (原生 TLS1.3,
+X25519 + TLS_AES_128_GCM_SHA256; RSA/RSA-PSS 走 PSS-SHA256,
+EC P-256 走 ECDSA-SHA256, Ed25519; python ssl 客户端真验证
+链+ALPN 服务端优先+echo 三类密钥 e2e)。status_json backend
+为 "native-ocaml" (偏差5, 与 interp 一致, 非 sci 的 "openssl")。
+ASM partial: EC P-384 密钥 accept 诚实 -5 (无 P-384 签名原语);
+不协商 AES-256-GCM/SHA-384 与 PSS-SHA384/512 sigalg; 无
+HelloRetryRequest (缺 X25519 share 即 -5); 无 PSK/session ticket。
+ASM 剩余 probe: ctx_require_client_cert / peer_cert_chain_json
+(S3 mTLS)。
+
 - sa_std_tls_server_accept (sa_std/net/tls_server.sai)
 - sa_std_tls_server_buffer_data (sa_std/net/tls_server.sai)
 - sa_std_tls_server_buffer_free (sa_std/net/tls_server.sai)
@@ -198,9 +212,9 @@ quic/http3 为 sci 真协议机 (ngtcp2+gnutls+nghttp3, 本机三库缺席,
 - keyring (4): interp dlopen libsecret 真实现 (SA_KEYRING_LIB 仅测试
   夹具注入, 默认 libsecret-1.so.0); ASM probe (available=0, 操作
   unsupported=8), 照抄源 src/runtime/sa_crypto_keyring.zig
-- tls_server/shaped ASM: interp 真, ASM probe; 并发评估结论可行,
-  7 批 (server S1-S4 + shaped H1-H3), 无需新密码学大件, 主风险
-  emit_asm 触发守卫单次发射与私钥签名侧 (PSS 编码/ECDSA P-384 sign)
+- tls_server ASM: S1+S2 已真 (见上节 partial 登记); 剩余
+  ctx_require_client_cert/peer_cert_chain_json (S3 mTLS) 仍 probe。
+  tls_shaped ASM: interp 真, ASM probe (H1-H3 未做)
 
 ## 批次计划
 

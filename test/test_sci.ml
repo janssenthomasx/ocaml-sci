@@ -12245,6 +12245,144 @@ let test_tls_server () =
   end
 
 
+(* ASM tls_server S2 e2e: native binary + python ssl client, verified
+   chain + server-priority ALPN + echo, for RSA / EC P-256 / Ed25519. *)
+let test_tls_server_asm () =
+  let replace_all s pat rep =
+    let buf = Buffer.create (String.length s) in
+    let plen = String.length pat in
+    let rec go i =
+      if i < String.length s then begin
+        if i + plen <= String.length s && String.sub s i plen = pat
+        then begin
+          Buffer.add_string buf rep;
+          go (i + plen)
+        end else begin
+          Buffer.add_char buf s.[i];
+          go (i + 1)
+        end
+      end
+    in
+    go 0;
+    Buffer.contents buf
+  in
+  let run_one name newkey =
+    let dir = Filename.temp_file "tlssrvasm" "" in
+    Sys.remove dir;
+    Unix.mkdir dir 0o755;
+    let cert = Filename.concat dir "cert.pem" in
+    let key = Filename.concat dir "key.pem" in
+    let gen =
+      Sys.command
+        (Printf.sprintf
+           "openssl req -x509 -newkey %s -keyout %s -out %s -days 2 \
+            -nodes -subj /CN=localhost -addext \
+            subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
+           newkey key cert)
+    in
+    if gen <> 0 then
+      report ("tls server asm " ^ name) false "openssl cert gen failed"
+    else begin
+      let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+      let port =
+        match Unix.getsockname probe with
+        | Unix.ADDR_INET (_, p) -> p
+        | _ -> 0
+      in
+      Unix.close probe;
+      let src =
+        replace_all
+          (replace_all
+             (replace_all
+                (replace_all
+                   (replace_all tls_server_src_template "CERTPATH_PLACEHOLDER"
+                      cert)
+                   "CERTPATHLEN_PLACEHOLDER"
+                   (string_of_int (String.length cert)))
+                "KEYPATH_PLACEHOLDER" key)
+             "KEYPATHLEN_PLACEHOLDER" (string_of_int (String.length key)))
+          "PORT_PLACEHOLDER" (string_of_int port)
+      in
+      let client_py = Filename.concat dir "client.py" in
+      let oc = open_out client_py in
+      output_string oc
+        (Printf.sprintf
+           "import socket, ssl, sys, time\n\
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n\
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n\
+            ctx.load_verify_locations(%S)\n\
+            ctx.set_alpn_protocols(['http/1.1', 'h2'])\n\
+            for _ in range(100):\n\
+            \    try:\n\
+            \        raw = socket.create_connection(('127.0.0.1', %d), 5)\n\
+            \        break\n\
+            \    except OSError:\n\
+            \        time.sleep(0.1)\n\
+            ss = ctx.wrap_socket(raw, server_hostname='localhost')\n\
+            assert ss.version() == 'TLSv1.3', ss.version()\n\
+            assert ss.selected_alpn_protocol() == 'h2', ss.selected_alpn_protocol()\n\
+            assert ss.cipher()[0] == 'TLS_AES_128_GCM_SHA256', ss.cipher()\n\
+            ss.sendall(b'hello-srv')\n\
+            data = ss.recv(64)\n\
+            assert data == b'hello-srv', data\n\
+            ss.close()\n"
+           cert port);
+      close_out oc;
+      (try
+         let m = Compile.load_source ~filename:"<asm-tls-server>" src in
+         ignore (Compile.verify m);
+         let spath = Filename.concat dir "srv.s" in
+         let opath = Filename.concat dir "srv.o" in
+         let bpath = Filename.concat dir "srv.bin" in
+         let oc = open_out spath in
+         output_string oc (Emit_asm.emit_asm m);
+         close_out oc;
+         let build =
+           Sys.command
+             (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+                opath)
+         in
+         if build <> 0 then
+           report ("tls server asm " ^ name) false "as/ld failed"
+         else begin
+           let cpid =
+             Unix.create_process "python3" [| "python3"; client_py |]
+               Unix.stdin Unix.stdout Unix.stderr
+           in
+           let outpath = Filename.concat dir "srv.out" in
+           let outfd =
+             Unix.openfile outpath [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
+               0o644
+           in
+           let spid =
+             Unix.create_process bpath [| bpath |] Unix.stdin outfd
+               Unix.stderr
+           in
+           Unix.close outfd;
+           let (_, sstatus) = Unix.waitpid [] spid in
+           let (_, cstatus) = Unix.waitpid [] cpid in
+           let ic = open_in outpath in
+           let out =
+             try really_input_string ic (in_channel_length ic)
+             with _ -> ""
+           in
+           close_in ic;
+           report ("tls server asm " ^ name)
+             (sstatus = Unix.WEXITED 0 && out = "ok\n")
+             (Printf.sprintf "server status/out=[%s]" out);
+           report ("tls server asm " ^ name ^ " python client")
+             (cstatus = Unix.WEXITED 0)
+             "python client failed"
+         end
+       with e ->
+         report ("tls server asm " ^ name) false (Printexc.to_string e))
+    end
+  in
+  run_one "rsa" "rsa:2048";
+  run_one "ec256" "ec -pkeyopt ec_paramgen_curve:P-256";
+  run_one "ed25519" "ed25519"
+
 let tls_shaped_src_template = {|
 @const HOST = utf8:"localhost"
 @const PROFILE = utf8:"PROFILE_PLACEHOLDER"
@@ -14085,6 +14223,7 @@ let () =
   test_tls_client ();
   test_wss_client ();
   test_tls_server ();
+  test_tls_server_asm ();
   test_tls_shaped ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1
