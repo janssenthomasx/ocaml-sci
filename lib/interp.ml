@@ -29,6 +29,20 @@ type tvalue =
   | VFallible of int64 * tvalue
   | VVoid
 
+type mp_part = {
+  pp_name : string;
+  pp_filename : string option;
+  pp_ct : string option;
+  pp_headers : string;
+  pp_body : string;
+}
+
+type mp_builder = {
+  mb_boundary : string;
+  mutable mb_body : string;
+  mutable mb_finished : bool;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -45,6 +59,10 @@ type interp = {
   waitgroups : (int, int ref) Hashtbl.t;
   globals_u64 : (string, int64) Hashtbl.t;
   comp_buffers : (int, string) Hashtbl.t;
+  mp_parsed : (int, mp_part list) Hashtbl.t;
+  mp_builders : (int, mp_builder) Hashtbl.t;
+  mp_buffers : (int, string) Hashtbl.t;
+  mp_bnd_counter : int ref;
   next_handle : int ref;
   next_block : int ref;
   next_fmt : int ref;
@@ -77,6 +95,10 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       waitgroups = Hashtbl.create 8;
       globals_u64 = Hashtbl.create 8;
       comp_buffers = Hashtbl.create 8;
+      mp_parsed = Hashtbl.create 8;
+      mp_builders = Hashtbl.create 8;
+      mp_buffers = Hashtbl.create 8;
+      mp_bnd_counter = ref 0;
       next_handle = ref 100000;
       next_block = ref 1;
       next_fmt = ref 1;
@@ -649,6 +671,166 @@ let zlib_decode data =
   if String.length data < 2 then raise Deflate_error;
   fst (deflate_stored_decode data 2)
 
+let find_sub hay needle start =
+  let hl = String.length hay and nl = String.length needle in
+  let rec go i =
+    if i + nl > hl then -1
+    else if String.sub hay i nl = needle then i
+    else go (i + 1)
+  in
+  if nl = 0 then start else go start
+
+let trim_ws_t s =
+  let is_ws c = c = ' ' || c = '\t' in
+  let n = String.length s in
+  let lo = ref 0 and hi = ref n in
+  while !lo < !hi && is_ws s.[!lo] do incr lo done;
+  while !hi > !lo && is_ws s.[!hi - 1] do decr hi done;
+  String.sub s !lo (!hi - !lo)
+
+let mp_header_value headers name =
+  let lines = String.split_on_char '\n' headers in
+  let rec go = function
+    | [] -> None
+    | line0 :: rest ->
+        let line =
+          if String.length line0 > 0 && line0.[String.length line0 - 1] = '\r'
+          then String.sub line0 0 (String.length line0 - 1)
+          else line0
+        in
+        (match String.index_opt line ':' with
+         | None -> go rest
+         | Some ci ->
+             let hn = trim_ws_t (String.sub line 0 ci) in
+             if String.lowercase_ascii hn = String.lowercase_ascii name
+             then Some (trim_ws_t (String.sub line (ci + 1) (String.length line - ci - 1)))
+             else go rest)
+  in
+  go lines
+
+let mp_disposition_param disp param =
+  let n = String.length disp and plen = String.length param in
+  let rec go start =
+    if start + plen > n then None
+    else begin
+      let i = find_sub disp param start in
+      if i < 0 then None
+      else if i > 0 && disp.[i - 1] <> ';' && disp.[i - 1] <> ' ' && disp.[i - 1] <> '\t'
+      then go (i + plen)
+      else begin
+        let j = ref (i + plen) in
+        while !j < n && (disp.[!j] = ' ' || disp.[!j] = '\t') do incr j done;
+        if !j >= n || disp.[!j] <> '=' then go (i + plen)
+        else begin
+          incr j;
+          while !j < n && (disp.[!j] = ' ' || disp.[!j] = '\t') do incr j done;
+          if !j < n && disp.[!j] = '"' then begin
+            let k = ref (!j + 1) in
+            while !k < n && disp.[!k] <> '"' do incr k done;
+            if !k >= n then None
+            else Some (String.sub disp (!j + 1) (!k - !j - 1))
+          end
+          else begin
+            let k = ref !j in
+            while !k < n && disp.[!k] <> ';' && disp.[!k] <> ' ' && disp.[!k] <> '\t'
+            do incr k done;
+            Some (String.sub disp !j (!k - !j))
+          end
+        end
+      end
+    end
+  in
+  go 0
+
+let mp_extract_boundary ct =
+  match find_sub ct "boundary=" 0 with
+  | -1 ->
+      if String.contains ct '/' || String.contains ct ';' then None
+      else begin
+        let t0 = trim_ws_t ct in
+        let n = String.length t0 in
+        let lo = ref 0 and hi = ref n in
+        while !lo < !hi && (t0.[!lo] = '\r' || t0.[!lo] = '\n') do incr lo done;
+        while !hi > !lo && (t0.[!hi - 1] = '\r' || t0.[!hi - 1] = '\n') do decr hi done;
+        let t = String.sub t0 !lo (!hi - !lo) in
+        if String.length t > 0 then Some t else None
+      end
+  | i ->
+      let rest =
+        trim_ws_t (String.sub ct (i + 9) (String.length ct - i - 9))
+      in
+      if String.length rest > 0 && rest.[0] = '"' then begin
+        match (try String.index_from rest 1 '"' with Not_found -> -1) with
+        | -1 -> None
+        | j -> Some (String.sub rest 1 (j - 1))
+      end
+      else begin
+        let k = ref 0 in
+        while !k < String.length rest &&
+              not (String.contains "; \t\r\n" rest.[!k])
+        do incr k done;
+        Some (String.sub rest 0 !k)
+      end
+
+exception Mp_invalid
+
+let mp_parse_body body boundary =
+  let delim = "--" ^ boundary in
+  let n = String.length body in
+  let first = find_sub body delim 0 in
+  if first < 0 then raise Mp_invalid;
+  let cursor = ref (first + String.length delim) in
+  let parts = ref [] in
+  let done_ = ref false in
+  while not !done_ do
+    if !cursor + 2 <= n &&
+       String.sub body !cursor 2 = "--" then done_ := true
+    else begin
+      if !cursor + 2 > n || String.sub body !cursor 2 <> "\r\n"
+      then raise Mp_invalid;
+      cursor := !cursor + 2;
+      let hend = find_sub body "\r\n\r\n" !cursor in
+      if hend < 0 then raise Mp_invalid;
+      let headers = String.sub body !cursor (hend - !cursor) in
+      let cstart = hend + 4 in
+      let ndelim = find_sub body delim cstart in
+      if ndelim < 0 then raise Mp_invalid;
+      let cend =
+        if ndelim >= cstart + 2 && String.sub body (ndelim - 2) 2 = "\r\n"
+        then ndelim - 2
+        else ndelim
+      in
+      let disp =
+        match mp_header_value headers "content-disposition" with
+        | Some d -> d
+        | None -> raise Mp_invalid
+      in
+      let name =
+        match mp_disposition_param disp "name" with
+        | Some v -> v
+        | None -> raise Mp_invalid
+      in
+      parts :=
+        { pp_name = name;
+          pp_filename = mp_disposition_param disp "filename";
+          pp_ct = mp_header_value headers "content-type";
+          pp_headers = headers;
+          pp_body = String.sub body cstart (cend - cstart) }
+        :: !parts;
+      cursor := ndelim + String.length delim
+    end
+  done;
+  List.rev !parts
+
+let mp_escape_quoted v =
+  let buf = Buffer.create (String.length v) in
+  String.iter
+    (fun c ->
+       if c = '"' || c = '\\' then Buffer.add_char buf '\\';
+       if c <> '\r' && c <> '\n' then Buffer.add_char buf c)
+    v;
+  Buffer.contents buf
+
 let rec exec it fsig args =
   it.depth := !(it.depth) + 1;
   if !(it.depth) > 1024 then begin
@@ -1028,6 +1210,31 @@ and call_builtin it name args =
     match Hashtbl.find_opt it.chans h with
     | Some q -> q
     | None -> let q = Queue.create () in Hashtbl.replace it.chans h q; q
+  in
+  let mp_write_out value outv capv lenv =
+    let cap = Int64.to_int (to_int64 capv) in
+    mem_store it lenv U64 (VInt (Int64.of_int (String.length value)));
+    if cap < String.length value then VInt 9L
+    else begin
+      (match decode_ptr it outv with
+       | Some (b, off) ->
+           if String.length value > 0 then begin
+             let bytes = block_bytes it (b, off) in
+             let grown =
+               if Int64.to_int off + String.length value > Bytes.length bytes
+               then begin
+                 let nb = Bytes.make (Int64.to_int off + String.length value) '\000' in
+                 Bytes.blit bytes 0 nb 0 (Bytes.length bytes);
+                 Hashtbl.replace it.blocks b nb;
+                 nb
+               end
+               else bytes
+             in
+             Bytes.blit_string value 0 grown (Int64.to_int off) (String.length value)
+           end
+       | None -> ());
+      VInt 0L
+    end
   in
   let result =
     match name with
@@ -1495,6 +1702,201 @@ and call_builtin it name args =
         | None -> 0
       in
       VInt (Int64.of_int n)
+  | "sa_std_multipart_parse" ->
+      let blen = Int64.to_int (to_int64 (need 1)) in
+      let ctlen = Int64.to_int (to_int64 (need 3)) in
+      let body = bytes_of_ptr it (need 0) blen in
+      let ct = bytes_of_ptr it (need 2) ctlen in
+      mem_store it (need 4) U64 (VInt 0L);
+      (match mp_extract_boundary ct with
+       | None -> VInt 1L
+       | Some boundary when String.length boundary = 0 || String.length boundary > 200 ->
+           VInt 1L
+       | Some boundary ->
+           (try
+              let parts = mp_parse_body body boundary in
+              let h = !(it.next_handle) in
+              incr it.next_handle;
+              Hashtbl.replace it.mp_parsed h parts;
+              mem_store it (need 4) U64 (VInt (Int64.of_int h));
+              VInt 0L
+            with Mp_invalid -> VInt 1L))
+  | "sa_std_multipart_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.mp_parsed h then begin
+        Hashtbl.remove it.mp_parsed h;
+        VInt 0L
+      end
+      else VInt 2L
+  | "sa_std_multipart_count" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.mp_parsed h with
+       | Some parts -> VInt (Int64.of_int (List.length parts))
+       | None -> VInt 0L)
+  | "sa_std_multipart_part_name"
+  | "sa_std_multipart_part_filename"
+  | "sa_std_multipart_part_content_type" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let idx = Int64.to_int (to_int64 (need 1)) in
+      let part =
+        match Hashtbl.find_opt it.mp_parsed h with
+        | Some parts when idx >= 0 && idx < List.length parts ->
+            Some (List.nth parts idx)
+        | _ -> None
+      in
+      (match part with
+       | None -> VInt 3L
+       | Some p ->
+           let absent () =
+             mem_store it (need 4) U64 (VInt 0L);
+             VInt 100L
+           in
+           if name = "sa_std_multipart_part_name" then
+             mp_write_out p.pp_name (need 2) (need 3) (need 4)
+           else if name = "sa_std_multipart_part_filename" then
+             (match p.pp_filename with
+              | Some v -> mp_write_out v (need 2) (need 3) (need 4)
+              | None -> absent ())
+           else
+             (match p.pp_ct with
+              | Some v -> mp_write_out v (need 2) (need 3) (need 4)
+              | None -> absent ()))
+  | "sa_std_multipart_part_header" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let idx = Int64.to_int (to_int64 (need 1)) in
+      let nlen = Int64.to_int (to_int64 (need 3)) in
+      let hname = bytes_of_ptr it (need 2) nlen in
+      let part =
+        match Hashtbl.find_opt it.mp_parsed h with
+        | Some parts when idx >= 0 && idx < List.length parts ->
+            Some (List.nth parts idx)
+        | _ -> None
+      in
+      (match part with
+       | None -> VInt 3L
+       | Some p ->
+           (match mp_header_value p.pp_headers hname with
+            | Some v -> mp_write_out v (need 4) (need 5) (need 6)
+            | None -> VInt 3L))
+  | "sa_std_multipart_part_body" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let idx = Int64.to_int (to_int64 (need 1)) in
+      let part =
+        match Hashtbl.find_opt it.mp_parsed h with
+        | Some parts when idx >= 0 && idx < List.length parts ->
+            Some (List.nth parts idx)
+        | _ -> None
+      in
+      (match part with
+       | None -> VInt 3L
+       | Some p ->
+           mem_store it (need 2) Ptr (intern_text it p.pp_body);
+           mem_store it (need 3) U64 (VInt (Int64.of_int (String.length p.pp_body)));
+           VInt 0L)
+  | "sa_std_multipart_builder_new" ->
+      let n = !(it.mp_bnd_counter) in
+      incr it.mp_bnd_counter;
+      let boundary =
+        Printf.sprintf "----sa-std-multipart-%d-%d" (Unix.getpid ()) n
+      in
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.mp_builders h
+        { mb_boundary = boundary; mb_body = ""; mb_finished = false };
+      mem_store it (need 0) U64 (VInt (Int64.of_int h));
+      VInt 0L
+  | "sa_std_multipart_builder_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.mp_builders h then begin
+        Hashtbl.remove it.mp_builders h;
+        VInt 0L
+      end
+      else VInt 2L
+  | "sa_std_multipart_builder_add_field" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.mp_builders h with
+       | None -> VInt 2L
+       | Some b ->
+           if b.mb_finished then VInt 1L
+           else begin
+             let nlen = Int64.to_int (to_int64 (need 2)) in
+             let vlen = Int64.to_int (to_int64 (need 4)) in
+             let nm = bytes_of_ptr it (need 1) nlen in
+             let vv = bytes_of_ptr it (need 3) vlen in
+             b.mb_body <-
+               b.mb_body ^ "--" ^ b.mb_boundary
+               ^ "\r\nContent-Disposition: form-data; name=\""
+               ^ mp_escape_quoted nm ^ "\"\r\n\r\n" ^ vv ^ "\r\n";
+             VInt 0L
+           end)
+  | "sa_std_multipart_builder_add_file" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.mp_builders h with
+       | None -> VInt 2L
+       | Some b ->
+           if b.mb_finished then VInt 1L
+           else begin
+             let nlen = Int64.to_int (to_int64 (need 2)) in
+             let flen = Int64.to_int (to_int64 (need 4)) in
+             let ctlen = Int64.to_int (to_int64 (need 6)) in
+             let dlen = Int64.to_int (to_int64 (need 8)) in
+             let nm = bytes_of_ptr it (need 1) nlen in
+             let fn = bytes_of_ptr it (need 3) flen in
+             let ctv = bytes_of_ptr it (need 5) ctlen in
+             let dv = bytes_of_ptr it (need 7) dlen in
+             b.mb_body <-
+               b.mb_body ^ "--" ^ b.mb_boundary
+               ^ "\r\nContent-Disposition: form-data; name=\""
+               ^ mp_escape_quoted nm ^ "\"; filename=\""
+               ^ mp_escape_quoted fn ^ "\"\r\nContent-Type: " ^ ctv
+               ^ "\r\n\r\n" ^ dv ^ "\r\n";
+             VInt 0L
+           end)
+  | "sa_std_multipart_builder_boundary" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.mp_builders h with
+       | None -> VInt 2L
+       | Some b -> mp_write_out b.mb_boundary (need 1) (need 2) (need 3))
+  | "sa_std_multipart_builder_content_type" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.mp_builders h with
+       | None -> VInt 2L
+       | Some b ->
+           mp_write_out ("multipart/form-data; boundary=" ^ b.mb_boundary)
+             (need 1) (need 2) (need 3))
+  | "sa_std_multipart_builder_finish" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      mem_store it (need 1) U64 (VInt 0L);
+      (match Hashtbl.find_opt it.mp_builders h with
+       | None -> VInt 2L
+       | Some b ->
+           if b.mb_finished then VInt 1L
+           else begin
+             b.mb_finished <- true;
+             let bytes = b.mb_body ^ "--" ^ b.mb_boundary ^ "--\r\n" in
+             let bh = !(it.next_handle) in
+             incr it.next_handle;
+             Hashtbl.replace it.mp_buffers bh bytes;
+             mem_store it (need 1) U64 (VInt (Int64.of_int bh));
+             VInt 0L
+           end)
+  | "sa_std_multipart_buffer_data" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.mp_buffers h with
+       | Some cs -> intern_text it cs
+       | None -> null_ptr)
+  | "sa_std_multipart_buffer_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.mp_buffers h with
+       | Some cs -> VInt (Int64.of_int (String.length cs))
+       | None -> VInt 0L)
+  | "sa_std_multipart_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.mp_buffers h then begin
+        Hashtbl.remove it.mp_buffers h;
+        VInt 0L
+      end
+      else VInt 2L
   | "sa_std_compress_supported" ->
       mem_store it (need 0) U32 (VInt 1L);
       VInt 0L
