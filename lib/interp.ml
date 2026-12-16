@@ -289,6 +289,13 @@ type json_stream = {
   mutable js_ended : bool;
 }
 
+type ws_transport = {
+  wt_send : string -> unit;
+  wt_recv : unit -> string;
+  wt_close : unit -> unit;
+  wt_fd : Unix.file_descr option;
+}
+
 type tls_cfg = {
   mutable tc_server_name : string option;
   mutable tc_ca_files : string list;
@@ -416,7 +423,7 @@ type interp = {
   http_reqs : (int, http_req) Hashtbl.t;
   http_resps : (int, http_resp) Hashtbl.t;
   http_async_ops : (int, int option) Hashtbl.t;
-  http_ws : (int, Unix.file_descr * string ref) Hashtbl.t;
+  http_ws : (int, ws_transport * string ref) Hashtbl.t;
   http_sse : (int, int * string * int ref * bool) Hashtbl.t;
   http_readers : (int, http_reader) Hashtbl.t;
   http_servers : (int, http_server_obj) Hashtbl.t;
@@ -6036,6 +6043,12 @@ let http_recv_chunk fd =
   let n = Unix.recv fd buf 0 8192 [] in
   if n <= 0 then "" else Bytes.sub_string buf 0 n
 
+let ws_plain_transport fd =
+  { wt_send = (fun s -> http_send_all fd s);
+    wt_recv = (fun () -> http_recv_chunk fd);
+    wt_close = (fun () -> try Unix.close fd with _ -> ());
+    wt_fd = Some fd }
+
 let http_read_until_headers fd =
   let buf = Buffer.create 8192 in
   let acc = ref "" in
@@ -8026,144 +8039,6 @@ let base64_encode s =
   Buffer.contents buf
 
 
-let ws_connect_handle it url headers unix_path =
-  let scheme_end = find_sub url "://" 0 in
-  if scheme_end < 0 then None
-  else begin
-    let scheme = String.sub url 0 scheme_end in
-    if scheme <> "ws" && scheme <> "http" then None
-    else begin
-      let rest_start = scheme_end + 3 in
-      let rest =
-        String.sub url rest_start (String.length url - rest_start)
-      in
-      let slash =
-        match String.index_opt rest '/' with
-        | Some i -> i
-        | None -> String.length rest
-      in
-      let authority = String.sub rest 0 slash in
-      let path =
-        if slash < String.length rest then
-          String.sub rest slash (String.length rest - slash)
-        else "/"
-      in
-      let host, port =
-        match String.index_opt authority ':' with
-        | Some ci ->
-            ( String.sub authority 0 ci,
-              try
-                int_of_string
-                  (String.sub authority (ci + 1)
-                     (String.length authority - ci - 1))
-              with _ -> 80 )
-        | None -> (authority, 80)
-      in
-      if host = "" then None
-      else
-        try
-          let fd =
-            match unix_path with
-            | Some socket_path ->
-                let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
-                (try Unix.connect fd (Unix.ADDR_UNIX socket_path)
-                 with e -> Unix.close fd; raise e);
-                fd
-            | None ->
-                let addr =
-                  try Unix.inet_addr_of_string host
-                  with _ ->
-                    (Unix.gethostbyname host).Unix.h_addr_list.(0)
-                in
-                let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-                (try Unix.connect fd (Unix.ADDR_INET (addr, port))
-                 with e -> Unix.close fd; raise e);
-                fd
-          in
-          (try
-             let key =
-               base64_encode
-                 (String.init 16 (fun _ -> Char.chr (Random.int 256)))
-             in
-             let host_hdr =
-               if port = 80 then host
-               else Printf.sprintf "%s:%d" host port
-             in
-             let extra =
-               String.concat ""
-                 (List.map (fun (k, v) -> k ^ ": " ^ v ^ "\r\n") headers)
-             in
-             let req =
-               Printf.sprintf
-                 "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: %s\r\n%s\r\n"
-                 path host_hdr key extra
-             in
-             http_send_all fd req;
-             let acc = ref "" in
-             let head_end = ref (-1) in
-             while !head_end < 0 do
-               let chunk = http_recv_chunk fd in
-               if chunk = "" then raise End_of_file;
-               acc := !acc ^ chunk;
-               if String.length !acc > 65536 then raise End_of_file;
-               head_end := find_sub !acc "\r\n\r\n" 0
-             done;
-             let head = String.sub !acc 0 !head_end in
-             let leftover =
-               String.sub !acc (!head_end + 4)
-                 (String.length !acc - !head_end - 4)
-             in
-             let lines = String.split_on_char '\n' head in
-             let status_line =
-               match lines with [] -> "" | h :: _ -> h
-             in
-             let code =
-               match String.split_on_char ' ' status_line with
-               | _ :: c :: _ -> (try int_of_string c with _ -> 0)
-               | _ -> 0
-             in
-             let hdrs = http_header_list head in
-             let expected =
-               base64_encode
-                 (sha1_digest
-                    (key ^ "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-             in
-             let upgrade_ok =
-               match http_lookup_header hdrs "upgrade" with
-               | Some v ->
-                   String.lowercase_ascii (trim_ws_t v) = "websocket"
-               | None -> false
-             in
-             let connection_ok =
-               match http_lookup_header hdrs "connection" with
-               | Some v ->
-                   find_sub (String.lowercase_ascii v) "upgrade" 0 >= 0
-               | None -> false
-             in
-             let accept_ok =
-               match http_lookup_header hdrs "sec-websocket-accept" with
-               | Some v -> trim_ws_t v = expected
-               | None -> false
-             in
-             if code <> 101 || not upgrade_ok || not connection_ok
-                || not accept_ok
-             then begin
-               Unix.close fd;
-               None
-             end
-             else begin
-               let h = !(it.next_handle) in
-               incr it.next_handle;
-               Hashtbl.replace it.http_ws h (fd, ref leftover);
-               Some h
-             end
-           with e ->
-             (try Unix.close fd with _ -> ());
-             raise e)
-        with _ -> None
-    end
-  end
-
 let base64_decode_exn s =
   let val_of c =
     match c with
@@ -9384,6 +9259,168 @@ let tls_dial host port =
        (try Unix.close fd with _ -> ());
        tls_fail (-5));
   fd
+
+let ws_connect_handle it url headers unix_path =
+  let scheme_end = find_sub url "://" 0 in
+  if scheme_end < 0 then None
+  else begin
+    let scheme = String.sub url 0 scheme_end in
+    if scheme <> "ws" && scheme <> "http" && scheme <> "wss"
+       && scheme <> "https" then None
+    else begin
+      let rest_start = scheme_end + 3 in
+      let rest =
+        String.sub url rest_start (String.length url - rest_start)
+      in
+      let slash =
+        match String.index_opt rest '/' with
+        | Some i -> i
+        | None -> String.length rest
+      in
+      let authority = String.sub rest 0 slash in
+      let path =
+        if slash < String.length rest then
+          String.sub rest slash (String.length rest - slash)
+        else "/"
+      in
+      let host, port =
+        match String.index_opt authority ':' with
+        | Some ci ->
+            ( String.sub authority 0 ci,
+              try
+                int_of_string
+                  (String.sub authority (ci + 1)
+                     (String.length authority - ci - 1))
+              with _ -> if scheme = "wss" || scheme = "https" then 443 else 80 )
+        | None ->
+            (authority, if scheme = "wss" || scheme = "https" then 443 else 80)
+      in
+      if host = "" then None
+      else
+        try
+          let fd =
+            match unix_path with
+            | Some socket_path ->
+                let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+                (try Unix.connect fd (Unix.ADDR_UNIX socket_path)
+                 with e -> Unix.close fd; raise e);
+                fd
+            | None ->
+                let addr =
+                  try Unix.inet_addr_of_string host
+                  with _ ->
+                    (Unix.gethostbyname host).Unix.h_addr_list.(0)
+                in
+                let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+                (try Unix.connect fd (Unix.ADDR_INET (addr, port))
+                 with e -> Unix.close fd; raise e);
+                fd
+          in
+          let wt =
+            if scheme = "wss" || scheme = "https" then begin
+              let cfg = tls_effective_cfg host None in
+              let conn = tls13_handshake fd cfg in
+              { wt_send =
+                  (fun data -> ignore (tls_conn_write conn data));
+                wt_recv =
+                  (fun () ->
+                     try tls_conn_read conn 8192
+                     with Tls_fail _ -> "");
+                wt_close =
+                  (fun () ->
+                     (try
+                        if not conn.t_dead then
+                          tls_write_all conn.t_fd
+                            (tls_encrypt_record conn.t_key_w conn.t_iv_w
+                               conn.t_seq_w 21 "\x01\x00")
+                      with _ -> ());
+                     try Unix.close conn.t_fd with _ -> ());
+                wt_fd = Some conn.t_fd }
+            end else ws_plain_transport fd
+          in
+          (try
+             let key =
+               base64_encode
+                 (String.init 16 (fun _ -> Char.chr (Random.int 256)))
+             in
+             let host_hdr =
+               if port = 80 || port = 443 then host
+               else Printf.sprintf "%s:%d" host port
+             in
+             let extra =
+               String.concat ""
+                 (List.map (fun (k, v) -> k ^ ": " ^ v ^ "\r\n") headers)
+             in
+             let req =
+               Printf.sprintf
+                 "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: %s\r\n%s\r\n"
+                 path host_hdr key extra
+             in
+             wt.wt_send req;
+             let acc = ref "" in
+             let head_end = ref (-1) in
+             while !head_end < 0 do
+               let chunk = wt.wt_recv () in
+               if chunk = "" then raise End_of_file;
+               acc := !acc ^ chunk;
+               if String.length !acc > 65536 then raise End_of_file;
+               head_end := find_sub !acc "\r\n\r\n" 0
+             done;
+             let head = String.sub !acc 0 !head_end in
+             let leftover =
+               String.sub !acc (!head_end + 4)
+                 (String.length !acc - !head_end - 4)
+             in
+             let lines = String.split_on_char '\n' head in
+             let status_line =
+               match lines with [] -> "" | h :: _ -> h
+             in
+             let code =
+               match String.split_on_char ' ' status_line with
+               | _ :: c :: _ -> (try int_of_string c with _ -> 0)
+               | _ -> 0
+             in
+             let hdrs = http_header_list head in
+             let expected =
+               base64_encode
+                 (sha1_digest
+                    (key ^ "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+             in
+             let upgrade_ok =
+               match http_lookup_header hdrs "upgrade" with
+               | Some v ->
+                   String.lowercase_ascii (trim_ws_t v) = "websocket"
+               | None -> false
+             in
+             let connection_ok =
+               match http_lookup_header hdrs "connection" with
+               | Some v ->
+                   find_sub (String.lowercase_ascii v) "upgrade" 0 >= 0
+               | None -> false
+             in
+             let accept_ok =
+               match http_lookup_header hdrs "sec-websocket-accept" with
+               | Some v -> trim_ws_t v = expected
+               | None -> false
+             in
+             if code <> 101 || not upgrade_ok || not connection_ok
+                || not accept_ok
+             then begin
+               wt.wt_close ();
+               None
+             end
+             else begin
+               let h = !(it.next_handle) in
+               incr it.next_handle;
+               Hashtbl.replace it.http_ws h (wt, ref leftover);
+               Some h
+             end
+           with e ->
+             wt.wt_close ();
+             raise e)
+        with _ -> None
+    end
+  end
 
 let fs_get_file it h =
   Hashtbl.find_opt it.fs_files (Int64.to_int h)
@@ -16232,10 +16269,11 @@ and call_builtin it name args =
         if ulen <= 0 || to_int64 (need 0) = 0L then VInt (-22L)
         else begin
           let url = bytes_of_ptr it (need 0) ulen in
-          if String.length url >= 6 && String.sub url 0 6 = "wss://" then
-            VInt (-1L)
-          else if not (String.length url >= 5 && String.sub url 0 5 = "ws://") then
-            VInt (-22L)
+          if
+            not
+              ((String.length url >= 5 && String.sub url 0 5 = "ws://")
+               || (String.length url >= 6 && String.sub url 0 6 = "wss://"))
+          then VInt (-22L)
           else
             (match ws_connect_handle it url [] None with
              | Some h ->
@@ -16249,7 +16287,10 @@ and call_builtin it name args =
       if plen <= 0 || to_int64 (need 0) = 0L then VInt (-22L)
       else begin
         let path = bytes_of_ptr it (need 0) plen in
-        if Sys.file_exists path then VInt 0L else VInt (-22L)
+        if Sys.file_exists path then begin
+          tls_global_ca_files := !tls_global_ca_files @ [ path ];
+          VInt 0L
+        end else VInt (-22L)
       end
   | "sa_std_ws_client_send_text" | "sa_std_ws_client_send_binary"
   | "sa_std_ws_client_ping" ->
@@ -16296,7 +16337,7 @@ and call_builtin it name args =
                     Char.chr (Char.code payload.[i]
                               lxor Char.code mask.[i mod 4]))
                 in
-                http_send_all fd (hdr ^ mask ^ masked);
+                fd.wt_send (hdr ^ mask ^ masked);
                 VInt 0L
               with _ -> VInt (-5L)))
   | "sa_std_ws_client_recv" ->
@@ -16310,7 +16351,7 @@ and call_builtin it name args =
          | Some (fd, buf) ->
              let read_exact n =
                while String.length !buf < n do
-                 let chunk = http_recv_chunk fd in
+                 let chunk = fd.wt_recv () in
                  if chunk = "" then raise End_of_file;
                  buf := !buf ^ chunk
                done;
@@ -16331,7 +16372,7 @@ and call_builtin it name args =
                    Char.chr (Char.code payload.[i]
                              lxor Char.code mask.[i mod 4]))
                in
-               http_send_all fd (hdr ^ mask ^ masked)
+               fd.wt_send (hdr ^ mask ^ masked)
              in
              let rec loop frag_opcode frag =
                let hdr = read_exact 2 in
@@ -16435,11 +16476,11 @@ and call_builtin it name args =
                     Char.chr (Char.code payload.[i]
                               lxor Char.code mask.[i mod 4]))
                 in
-                http_send_all fd (hdr ^ mask ^ masked)
+                fd.wt_send (hdr ^ mask ^ masked)
               end
             with _ -> ());
            Hashtbl.remove it.http_ws h;
-           (try Unix.close fd with _ -> ());
+           fd.wt_close ();
            VInt 0L)
   | "sa_bcrypt_hash" ->
       if to_int64 (need 5) = 0L then VInt 1L
@@ -25967,7 +26008,7 @@ and call_builtin it name args =
                   else begin
                     let h = !(it.next_handle) in
                     incr it.next_handle;
-                    Hashtbl.replace it.http_ws h (fd, ref leftover);
+                    Hashtbl.replace it.http_ws h (ws_plain_transport fd, ref leftover);
                     mem_store it (need 3) U64 (VInt (Int64.of_int h));
                     VInt 0L
                   end
@@ -26017,7 +26058,7 @@ and call_builtin it name args =
                     (Char.code payload.[i]
                      lxor Char.code mask.[i mod 4]))
               in
-              http_send_all fd (header ^ mask ^ masked);
+              fd.wt_send (header ^ mask ^ masked);
               VInt 0L
             with _ -> VInt 2L))
   | "sa_http_websocket_read" ->
@@ -26033,7 +26074,7 @@ and call_builtin it name args =
              let max_len = Int64.to_int (to_int64 (need 1)) in
              let read_exact n =
                while String.length !buf < n do
-                 let chunk = http_recv_chunk fd in
+                 let chunk = fd.wt_recv () in
                  if chunk = "" then raise End_of_file;
                  buf := !buf ^ chunk
                done;
@@ -26101,7 +26142,7 @@ and call_builtin it name args =
                        (Char.code payload.[i]
                         lxor Char.code mask.[i mod 4]))
                  in
-                 http_send_all fd (header ^ mask ^ masked);
+                 fd.wt_send (header ^ mask ^ masked);
                  loop frag_opcode frag
                end
                else if opcode = 10 then loop frag_opcode frag
@@ -26128,7 +26169,7 @@ and call_builtin it name args =
        | None -> VInt 2L
        | Some (fd, _) ->
            Hashtbl.remove it.http_ws h;
-           (try Unix.close fd with _ -> ());
+           fd.wt_close ();
            VInt 0L)
   | "sa_http_client_new_v2" ->
       if to_int64 (need 3) = 0L then VInt 5L
@@ -26450,7 +26491,7 @@ and call_builtin it name args =
                   else begin
                     let h = !(it.next_handle) in
                     incr it.next_handle;
-                    Hashtbl.replace it.http_ws h (fd, ref leftover);
+                    Hashtbl.replace it.http_ws h (ws_plain_transport fd, ref leftover);
                     mem_store it (need 4) U64 (VInt (Int64.of_int h));
                     VInt 0L
                   end
@@ -26967,7 +27008,7 @@ and call_builtin it name args =
              let max_len = Int64.to_int (to_int64 (need 1)) in
              let read_exact n =
                while String.length !buf < n do
-                 let chunk = http_recv_chunk fd in
+                 let chunk = fd.wt_recv () in
                  if chunk = "" then raise End_of_file;
                  buf := !buf ^ chunk
                done;
@@ -27035,7 +27076,7 @@ and call_builtin it name args =
                        (Char.code payload.[i]
                         lxor Char.code mask.[i mod 4]))
                  in
-                 http_send_all fd (header ^ mask ^ masked);
+                 fd.wt_send (header ^ mask ^ masked);
                  loop frag_opcode frag
                end
                else if opcode = 10 then loop frag_opcode frag
@@ -27075,8 +27116,12 @@ and call_builtin it name args =
                in
                let rlist, wlist, _ =
                  Unix.select
-                   (if want_read && !buf = "" then [ fd ] else [])
-                   (if want_write then [ fd ] else [])
+                   (if want_read && !buf = "" then
+                      match fd.wt_fd with Some f -> [ f ] | None -> []
+                    else [])
+                   (if want_write then
+                      match fd.wt_fd with Some f -> [ f ] | None -> []
+                    else [])
                    [] timeout
                in
                let events =
@@ -27137,7 +27182,7 @@ and call_builtin it name args =
                        (Char.code payload.[i]
                         lxor Char.code mask.[i mod 4]))
                  in
-                 http_send_all fd (header ^ mask ^ masked);
+                 fd.wt_send (header ^ mask ^ masked);
                  mem_store it (need 4) U64 (VInt (Int64.of_int plen));
                  VInt 0L
                with _ -> VInt 6L)
@@ -27183,7 +27228,7 @@ and call_builtin it name args =
                       (Char.code payload.[i]
                        lxor Char.code mask.[i mod 4]))
                 in
-                http_send_all fd (header ^ mask ^ masked);
+                fd.wt_send (header ^ mask ^ masked);
                 VInt 0L
               with _ -> VInt 6L))
   | "sa_http_websocket_free_v2" ->
@@ -27192,7 +27237,7 @@ and call_builtin it name args =
        | None -> VInt 5L
        | Some (fd, _) ->
            Hashtbl.remove it.http_ws h;
-           (try Unix.close fd with _ -> ());
+           fd.wt_close ();
            VInt 0L)
   | "sa_http_client_resp_status" ->
       let h = Int64.to_int (to_int64 (need 0)) in
