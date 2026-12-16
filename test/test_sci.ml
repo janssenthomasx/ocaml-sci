@@ -636,7 +636,51 @@ let test_asm_e2e () =
              call @sa_print_bytes(&ERR_MSG, 4)\n\
              return 1\n\
          ",
-         0, "ok\n") ]
+         0, "ok\n");
+        ("timebuf",
+         prelude ^
+         "@extern sa_time_format_utc(ms: i64, fmt: u64) -> u64\n\
+         @extern sa_time_buffer_data(h: u64) -> ptr\n\
+         @extern sa_time_buffer_len(h: u64) -> u64\n\
+         @extern sa_time_buffer_free(h: u64) -> u64\n\
+         @extern sa_parse_float(ptr: ptr, len: u64) -> f64\n\
+         @const NUM = utf8:\" -12.5e2 \"\n\
+         @const BAD = utf8:\"abc\"\n\
+         @main() -> i32:\n\
+         L_E:\n\
+             h = call @sa_time_format_utc(0, 0)\n\
+             p = call @sa_time_buffer_data(h)\n\
+             n = call @sa_time_buffer_len(h)\n\
+             call @sa_print_bytes(&p, n)\n\
+             f = call @sa_time_buffer_free(h)\n\
+             !f\n\
+             !p\n\
+             !n\n\
+             !h\n\
+             v = call @sa_parse_float(&NUM, 9)\n\
+             d = fsub v, -1250.0\n\
+             a = fcmp_lt d, 0.000001\n\
+             b = fcmp_gt d, -0.000001\n\
+             ok = and a, b\n\
+             !v\n\
+             !d\n\
+             !a\n\
+             !b\n\
+             w = call @sa_parse_float(&BAD, 3)\n\
+             c = fcmp_eq w, 0.0\n\
+             ok2 = and ok, c\n\
+             !w\n\
+             !c\n\
+             !ok\n\
+             br ok2 -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok2\n\
+             return 0\n\
+         L_N:\n\
+             !ok2\n\
+             return 1\n\
+         ",
+         0, "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)") ]
     in
     List.iter
       (fun (name, src, want_code, want_out) ->
