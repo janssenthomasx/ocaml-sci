@@ -1,0 +1,12 @@
+/_build/
+/_build*
+*.a
+*.cm*
+*.o
+*.so
+*.wasm
+*.mjs
+*.cjs
+*.ll
+*.sab
+!test/fixtures/*.sab

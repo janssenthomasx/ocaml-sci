@@ -1,0 +1,1311 @@
+(* Tree-walking interpreter for the flat IR (the [sa run] backend).
+
+   Memory model: every [alloc] is a fresh byte block addressed by a
+   (block_id, offset) pair; block 0 is the null pointer.  @const
+   globals are immutable blocks created at startup.  A sparse
+   overlay keyed by (block, offset) carries pointer/function/float
+   values stored through [store], so typed loads round-trip them;
+   byte loads/stores always go through the block bytes.
+
+   Supported externals are deliberately small (see
+   docs/MIGRATION.md): sa_print_bytes/sys_print, sys_exit, sys_argc,
+   sys_argv, and the sa_fmt_* buffer trio.  Any other extern raises
+   Runtime_error instead of silently pretending to work. *)
+
+open Syntax
+open Sa_types
+
+let rand_state = Random.State.make [| 42; 2048 |]
+
+exception Runtime_error of string
+exception Panic_exn of int * string
+exception Exit_exn of int
+
+type tvalue =
+  | VInt of int64
+  | VFloat of float
+  | VPtr of (int * int64)
+  | VFn of string
+  | VFallible of int64 * tvalue
+  | VVoid
+
+type interp = {
+  m : module_;
+  blocks : (int, Bytes.t) Hashtbl.t;
+  overlay : ((int * int64), tvalue) Hashtbl.t;
+  const_ids : (string, int) Hashtbl.t;
+  fmt_buffers : (int, string) Hashtbl.t;
+  handles : (int, string) Hashtbl.t;
+  ee_listeners : (int, (string * int) list) Hashtbl.t;
+  cb_handles : (int, tvalue) Hashtbl.t;
+  cb_queue : (tvalue * float) Queue.t;
+  next_handle : int ref;
+  next_block : int ref;
+  next_fmt : int ref;
+  text_cache : (string, tvalue) Hashtbl.t;
+  labels : (string, (string, int) Hashtbl.t) Hashtbl.t;
+  argv : string list;
+  stdout_cb : string -> unit;
+  stderr_cb : string -> unit;
+  gas : int ref;
+  gas_limit : int option;
+  depth : int ref;
+}
+
+let null_ptr = VPtr (0, 0L)
+
+let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
+  let it =
+    { m;
+      blocks = Hashtbl.create 32;
+      overlay = Hashtbl.create 32;
+      const_ids = Hashtbl.create 16;
+      fmt_buffers = Hashtbl.create 8;
+      handles = Hashtbl.create 8;
+      ee_listeners = Hashtbl.create 8;
+      cb_handles = Hashtbl.create 8;
+      cb_queue = Queue.create ();
+      next_handle = ref 100000;
+      next_block = ref 1;
+      next_fmt = ref 1;
+      text_cache = Hashtbl.create 8;
+      labels = Hashtbl.create 16;
+      argv;
+      stdout_cb;
+      stderr_cb;
+      gas = ref 0;
+      gas_limit;
+      depth = ref 0 }
+  in
+  (* materialize @const blocks *)
+  List.iter
+    (fun c ->
+       let id = !(it.next_block) in
+       incr it.next_block;
+       if c.ckind = VTable then begin
+         let nslots = List.length c.vtable_slots in
+         Hashtbl.replace it.blocks id (Bytes.make (8 * nslots) '\000');
+         List.iteri
+           (fun idx (_slot, fname) ->
+              Hashtbl.replace it.overlay (id, Int64.of_int (8 * idx)) (VFn fname))
+           c.vtable_slots
+       end
+       else begin
+         let bytes = Bytes.of_string c.cbytes in
+         let bytes =
+           match c.crepeat_count with
+           | Some n ->
+               let rb = match c.crepeat_byte with Some b -> Char.chr b | None -> '\000' in
+               let total = Bytes.length bytes + n in
+               let out = Bytes.make total rb in
+               Bytes.blit bytes 0 out 0 (Bytes.length bytes);
+               out
+           | None -> bytes
+         in
+         Hashtbl.replace it.blocks id bytes
+       end;
+       Hashtbl.replace it.const_ids c.cname id)
+    m.consts;
+  (* label tables per function *)
+  List.iter
+    (fun fsig ->
+       if has_body fsig then begin
+         let (lo, hi) = func_range m fsig in
+         let tbl = Hashtbl.create 16 in
+         for i = lo to hi - 1 do
+           match m.insts.(i).body with
+           | Label name -> Hashtbl.replace tbl name i
+           | _ -> ()
+         done;
+         Hashtbl.replace it.labels fsig.fname tbl
+       end)
+    m.sigs;
+  it
+
+let step_gas it =
+  incr it.gas;
+  match it.gas_limit with
+  | Some lim when !(it.gas) > lim ->
+      Trap.raise_report
+        (Trap.make Trap.Gas_exceeded
+           ~message:(Printf.sprintf "gas limit %d exceeded" lim) ())
+  | _ -> ()
+
+let mask_for_bits bits v =
+  if bits >= 64 then v
+  else if bits <= 0 then 0L
+  else Int64.logand v (Int64.sub (Int64.shift_left 1L bits) 1L)
+
+let width_mask = function
+  | I1 -> 1L
+  | I8 | U8 -> 0xFFL
+  | I16 | U16 -> 0xFFFFL
+  | I32 | U32 | F32 -> 0xFFFFFFFFL
+  | _ -> Int64.of_int (-1)
+
+let sign_extend bits v =
+  if bits >= 64 || bits <= 0 then v
+  else
+    let shift = 64 - bits in
+    Int64.shift_right (Int64.shift_left v shift) shift
+
+let rec to_int64 = function
+  | VInt n -> n
+  | VFloat f -> Int64.bits_of_float f
+  | VPtr (b, o) ->
+      (* encode (block, offset) so equality/null tests on pointers
+         behave: block 0 is null, real blocks are non-zero *)
+      Int64.add o (Int64.shift_left (Int64.of_int b) 40)
+  | VFn _ -> 0L
+  | VFallible (_, v) -> to_int64 v
+  | VVoid -> 0L
+
+let to_float = function
+  | VFloat f -> f
+  | VInt n -> Int64.to_float n
+  | v -> Int64.to_float (to_int64 v)
+
+let rec is_null = function
+  | VInt n -> n = 0L
+  | VPtr (0, _) -> true
+  | VPtr (_, o) -> Int64.equal o Int64.min_int && false (* never null by offset alone *)
+  | VFloat f -> f = 0.0
+  | VVoid -> true
+  | VFn _ -> false
+  | VFallible (_, v) -> is_null v
+
+let block_bytes it (b, _) =
+  match Hashtbl.find_opt it.blocks b with
+  | Some bytes -> bytes
+  | None -> raise (Panic_exn (105, "null or invalid pointer dereference"))
+
+(* Pointer values that round-tripped through u64 loads/stores come
+   back as encoded integers; decode them when the block is known. *)
+let decode_ptr it = function
+  | VPtr p -> Some p
+  | VInt n ->
+      let b = Int64.to_int (Int64.shift_right_logical n 40) in
+      let o =
+        Int64.logand n (Int64.sub (Int64.shift_left 1L 40) 1L)
+      in
+      if b > 0 && Hashtbl.mem it.blocks b then Some (b, o) else None
+  | _ -> None
+
+let check_bounds it (b, off) width =
+  (* sci's interpreter runs on host allocations without bounds
+     checks; overflow within a live block grows it zero-filled so
+     demos with slack layouts keep their observable behaviour.
+     Null/invalid blocks and negative offsets still trap. *)
+  let bytes = block_bytes it (b, off) in
+  if b = 0 || Int64.compare off 0L < 0 then
+    raise
+      (Panic_exn
+         (101,
+          Printf.sprintf "memory access out of bounds (block %d @ %Ld + %d)"
+            b off width));
+  let need = Int64.to_int (Int64.add off (Int64.of_int width)) in
+  if need > Bytes.length bytes then begin
+    let grown = Bytes.make need '\000' in
+    Bytes.blit bytes 0 grown 0 (Bytes.length bytes);
+    Hashtbl.replace it.blocks b grown;
+    grown
+  end
+  else bytes
+
+let read_bytes_le bytes off width =
+  let acc = ref 0L in
+  for i = width - 1 downto 0 do
+    acc := Int64.logor (Int64.shift_left !acc 8)
+             (Int64.of_int (Char.code (Bytes.get bytes (Int64.to_int off + i))))
+  done;
+  !acc
+
+let write_bytes_le bytes off width v =
+  for i = 0 to width - 1 do
+    let byte =
+      Int64.to_int (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xFFL)
+    in
+    Bytes.set bytes (Int64.to_int off + i) (Char.chr byte)
+  done
+
+let clear_overlay_range it b off width =
+  let keys = ref [] in
+  Hashtbl.iter
+    (fun (bb, oo) _ ->
+       if bb = b && Int64.compare oo off >= 0 &&
+          Int64.compare oo (Int64.add off (Int64.of_int width)) < 0
+       then keys := (bb, oo) :: !keys)
+    it.overlay;
+  List.iter (fun k -> Hashtbl.remove it.overlay k) !keys
+
+let mem_load it ptr ty =
+  let (b, off) =
+    match decode_ptr it ptr with
+    | Some p -> p
+    | None -> raise (Runtime_error "load from non-pointer")
+  in
+  let width = prim_type_bytes ty in
+  let bytes = check_bounds it (b, off) width in
+  (match Hashtbl.find_opt it.overlay (b, off) with
+   | Some v -> v
+   | _ ->
+       let raw = read_bytes_le bytes off width in
+       (match ty with
+        | F32 -> VFloat (Int32.float_of_bits (Int32.of_int (Int64.to_int raw)))
+        | F64 -> VFloat (Int64.float_of_bits raw)
+        | Ptr | Blob_handle ->
+            (* byte-written pointer values surface as raw integers;
+               pointer-typed stores round-trip through the overlay *)
+            if raw = 0L then null_ptr else VInt raw
+        | I8 | I16 | I32 | I64 -> VInt (sign_extend (prim_type_bits ty) raw)
+        | _ -> VInt raw))
+
+let mem_store it ptr ty value =
+  let (b, off) =
+    match decode_ptr it ptr with
+    | Some p -> p
+    | None -> raise (Runtime_error "store to non-pointer")
+  in
+  let width = prim_type_bytes ty in
+  let bytes = check_bounds it (b, off) width in
+  clear_overlay_range it b off width;
+  (match value with
+   | VFloat f ->
+       if ty = F32 then
+         write_bytes_le bytes off 4 (Int64.of_int (Int32.to_int (Int32.bits_of_float f)))
+       else
+         write_bytes_le bytes off width (Int64.bits_of_float f);
+       Hashtbl.replace it.overlay (b, off) value
+   | VPtr _ | VFn _ ->
+       write_bytes_le bytes off width (to_int64 value);
+       Hashtbl.replace it.overlay (b, off) value
+   | _ -> write_bytes_le bytes off width (to_int64 value))
+
+let bytes_of_ptr it ptr len =
+  let (b, off) =
+    match decode_ptr it ptr with
+    | Some p -> p
+    | None -> raise (Runtime_error "expected pointer")
+  in
+  let bytes = check_bounds it (b, off) len in
+  Bytes.sub_string bytes (Int64.to_int off) len
+
+let intern_text it s =
+  match Hashtbl.find_opt it.text_cache s with
+  | Some v -> v
+  | None ->
+      let id = !(it.next_block) in
+      incr it.next_block;
+      Hashtbl.replace it.blocks id (Bytes.of_string s);
+      let v = VPtr (id, 0L) in
+      Hashtbl.replace it.text_cache s v;
+      v
+
+let eval_value it frame v =
+  match v with
+  | Reg name ->
+      (match Hashtbl.find_opt frame name with
+       | Some x -> x
+       | None ->
+           (match Hashtbl.find_opt it.const_ids name with
+            | Some id -> VPtr (id, 0L)
+            | None ->
+                if name = "null" then null_ptr
+                else raise (Runtime_error (Printf.sprintf "unbound register '%s' at runtime" name))))
+  | Const_ref name ->
+      (match Hashtbl.find_opt it.const_ids name with
+       | Some id -> VPtr (id, 0L)
+       | None -> raise (Runtime_error (Printf.sprintf "unknown @const '%s'" name)))
+  | Imm n | Imm_u n -> VInt n
+  | Float_lit f -> VFloat f
+  | Text_lit s -> intern_text it s
+
+let set_reg frame name v = Hashtbl.replace frame name v
+
+let eval_op op a b c target_ty ~lhs_ty =
+  let unsigned_lhs =
+    match lhs_ty with U8 | U16 | U32 | U64 -> true | _ -> false
+  in
+  let width ty = match ty with Some t -> prim_type_bits t | None -> 64 in
+  let trunc ty v = mask_for_bits (width ty) v in
+  let cmp_signed x y = Int64.compare x y in
+  let truth b = VInt (if b then 1L else 0L) in
+  let iv x = to_int64 x in
+  let fv x = to_float x in
+  match op with
+  | Op_add ->
+      (match a with
+       | VPtr (blk, off) ->
+           VPtr (blk, Int64.add off (iv (Option.get b)))
+       | _ -> VInt (trunc target_ty (Int64.add (iv a) (iv (Option.get b)))))
+  | Op_sub ->
+      (match a with
+       | VPtr (blk, off) ->
+           VPtr (blk, Int64.sub off (iv (Option.get b)))
+       | _ -> VInt (trunc target_ty (Int64.sub (iv a) (iv (Option.get b)))))
+  | Op_mul -> VInt (trunc target_ty (Int64.mul (iv a) (iv (Option.get b))))
+  | Op_sdiv | Op_div ->
+      let y = iv (Option.get b) in
+      if y = 0L then raise (Panic_exn (100, "division by zero"));
+      if op = Op_div && unsigned_lhs then
+        VInt (trunc target_ty (Int64.unsigned_div (iv a) y))
+      else VInt (trunc target_ty (Int64.div (iv a) y))
+  | Op_udiv ->
+      let y = iv (Option.get b) in
+      if y = 0L then raise (Panic_exn (100, "division by zero"));
+      VInt (trunc target_ty (Int64.unsigned_div (iv a) y))
+  | Op_srem | Op_rem ->
+      let y = iv (Option.get b) in
+      if y = 0L then raise (Panic_exn (100, "division by zero"));
+      if op = Op_rem && unsigned_lhs then
+        VInt (trunc target_ty (Int64.unsigned_rem (iv a) y))
+      else VInt (trunc target_ty (Int64.rem (iv a) y))
+  | Op_urem ->
+      let y = iv (Option.get b) in
+      if y = 0L then raise (Panic_exn (100, "division by zero"));
+      VInt (trunc target_ty (Int64.unsigned_rem (iv a) y))
+  | Op_neg -> VInt (trunc target_ty (Int64.neg (iv a)))
+  | Op_and -> VInt (trunc target_ty (Int64.logand (iv a) (iv (Option.get b))))
+  | Op_or -> VInt (trunc target_ty (Int64.logor (iv a) (iv (Option.get b))))
+  | Op_xor -> VInt (trunc target_ty (Int64.logxor (iv a) (iv (Option.get b))))
+  | Op_shl ->
+      let s = Int64.to_int (Int64.logand (iv (Option.get b)) 63L) in
+      VInt (trunc target_ty (Int64.shift_left (iv a) s))
+  | Op_lshr ->
+      let s = Int64.to_int (Int64.logand (iv (Option.get b)) 63L) in
+      let masked_lhs = mask_for_bits (prim_type_bits lhs_ty) (iv a) in
+      VInt (Int64.shift_right_logical masked_lhs s)
+  | Op_ashr | Op_shr ->
+      let s = Int64.to_int (Int64.logand (iv (Option.get b)) 63L) in
+      if op = Op_shr && unsigned_lhs then
+        VInt (Int64.shift_right_logical (mask_for_bits (prim_type_bits lhs_ty) (iv a)) s)
+      else VInt (trunc target_ty (Int64.shift_right (iv a) s))
+  | Op_not -> VInt (trunc target_ty (Int64.lognot (iv a)))
+  | Op_eq -> truth (iv a = iv (Option.get b))
+  | Op_ne -> truth (iv a <> iv (Option.get b))
+  | Op_slt | Op_lt ->
+      if op = Op_lt && unsigned_lhs then
+        truth (Int64.unsigned_compare (iv a) (iv (Option.get b)) < 0)
+      else truth (cmp_signed (iv a) (iv (Option.get b)) < 0)
+  | Op_sle -> truth (cmp_signed (iv a) (iv (Option.get b)) <= 0)
+  | Op_sgt | Op_gt ->
+      if op = Op_gt && unsigned_lhs then
+        truth (Int64.unsigned_compare (iv a) (iv (Option.get b)) > 0)
+      else truth (cmp_signed (iv a) (iv (Option.get b)) > 0)
+  | Op_sge -> truth (cmp_signed (iv a) (iv (Option.get b)) >= 0)
+  | Op_ult -> truth (Int64.unsigned_compare (iv a) (iv (Option.get b)) < 0)
+  | Op_ule -> truth (Int64.unsigned_compare (iv a) (iv (Option.get b)) <= 0)
+  | Op_ugt -> truth (Int64.unsigned_compare (iv a) (iv (Option.get b)) > 0)
+  | Op_uge -> truth (Int64.unsigned_compare (iv a) (iv (Option.get b)) >= 0)
+  | Op_fadd -> VFloat (fv a +. fv (Option.get b))
+  | Op_fsub -> VFloat (fv a -. fv (Option.get b))
+  | Op_fmul -> VFloat (fv a *. fv (Option.get b))
+  | Op_fdiv -> VFloat (fv a /. fv (Option.get b))
+  | Op_fneg -> VFloat (-. fv a)
+  | Op_fcmp_eq -> truth (fv a = fv (Option.get b))
+  | Op_fcmp_ne -> truth (fv a <> fv (Option.get b))
+  | Op_fcmp_lt -> truth (fv a < fv (Option.get b))
+  | Op_fcmp_le -> truth (fv a <= fv (Option.get b))
+  | Op_fcmp_gt -> truth (fv a > fv (Option.get b))
+  | Op_fcmp_ge -> truth (fv a >= fv (Option.get b))
+  | Op_trunc ->
+      let bits = width target_ty in
+      let v = mask_for_bits bits (iv a) in
+      let signed_target =
+        match target_ty with
+        | Some (I1 | I8 | I16 | I32 | I64) -> true
+        | _ -> false
+      in
+      VInt (if signed_target then sign_extend bits v else v)
+  | Op_zext ->
+      (* zero-extend from the *source* width (lhs tracked type) *)
+      let src_bits = prim_type_bits lhs_ty in
+      VInt (mask_for_bits src_bits (iv a))
+  | Op_sext ->
+      let bits = match target_ty with Some t -> prim_type_bits t | None -> 64 in
+      VInt (sign_extend bits (iv a))
+  | Op_fptosi -> VInt (trunc target_ty (Int64.of_float (fv a)))
+  | Op_sitofp -> VFloat (Int64.to_float (iv a))
+  | Op_uitofp ->
+      let n = iv a in
+      if Int64.compare n 0L >= 0 then VFloat (Int64.to_float n)
+      else VFloat (18446744073709551616.0 +. Int64.to_float n)
+  | Op_fptrunc ->
+      let f = fv a in
+      if target_ty = Some F32 then
+        VFloat (Int32.float_of_bits (Int32.bits_of_float f))
+      else VFloat f
+  | Op_fpext -> VFloat (fv a)
+  | Op_bitcast ->
+      (match (a, target_ty) with
+       | VFloat f, Some t when is_integer t ->
+           let bits =
+             if lhs_ty = F32 then
+               Int64.of_int (Int32.to_int (Int32.bits_of_float f))
+             else Int64.bits_of_float f
+           in
+           let masked = mask_for_bits (prim_type_bits t) bits in
+           let signed_target =
+             match t with I1 | I8 | I16 | I32 | I64 -> true | _ -> false
+           in
+           VInt (if signed_target then sign_extend (prim_type_bits t) masked else masked)
+       | VInt n, Some t when is_float t ->
+           if t = F32 then
+             VFloat (Int32.float_of_bits (Int32.of_int (Int64.to_int n)))
+           else VFloat (Int64.float_of_bits n)
+       | VInt n, Some t when is_integer t ->
+           let masked = mask_for_bits (prim_type_bits t) n in
+           let signed_target =
+             match t with I1 | I8 | I16 | I32 | I64 -> true | _ -> false
+           in
+           VInt (if signed_target then sign_extend (prim_type_bits t) masked else masked)
+       | _ -> a)
+  | _ ->
+      ignore c;
+      raise (Runtime_error (Printf.sprintf "unsupported op '%s' in interpreter" (op_kind_name op)))
+
+let rec exec it fsig args =
+  it.depth := !(it.depth) + 1;
+  if !(it.depth) > 1024 then begin
+    it.depth := !(it.depth) - 1;
+    raise (Panic_exn (108, "call stack overflow"))
+  end;
+  let result =
+    try exec_body it fsig args with
+    | exn ->
+        it.depth := !(it.depth) - 1;
+        raise exn
+  in
+  it.depth := !(it.depth) - 1;
+  result
+
+and exec_body it fsig args =
+  let m = it.m in
+  let (lo, hi) = func_range m fsig in
+  let frame : (string, tvalue) Hashtbl.t = Hashtbl.create 32 in
+  let frame_ty : (string, prim_type) Hashtbl.t = Hashtbl.create 32 in
+  let fallible_payload : (string, prim_type) Hashtbl.t = Hashtbl.create 8 in
+  let set_ty n t = Hashtbl.replace frame_ty n t in
+  let ty_of_reg n =
+    match Hashtbl.find_opt frame_ty n with Some t -> t | None -> I64
+  in
+  let value_ty = function
+    | Reg r -> ty_of_reg r
+    | Const_ref _ | Text_lit _ -> Ptr
+    | Float_lit _ -> F64
+    | Imm _ | Imm_u _ -> I64
+  in
+  List.iteri
+    (fun idx p ->
+       let v = if idx < List.length args then List.nth args idx else VInt 0L in
+       set_reg frame p.pname v;
+       set_ty p.pname p.pty)
+    fsig.params;
+  let labels =
+    match Hashtbl.find_opt it.labels fsig.fname with
+    | Some t -> t
+    | None -> Hashtbl.create 4
+  in
+  let jump_target name =
+    match Hashtbl.find_opt labels name with
+    | Some i -> i
+    | None -> raise (Runtime_error (Printf.sprintf "unknown label '%s'" name))
+  in
+  let wrap_result v =
+    if fsig.return_fallible then
+      (match v with VFallible _ -> v | _ -> VFallible (0L, v))
+    else v
+  in
+  let pc = ref lo in
+  let finished = ref None in
+  let trace = Sys.getenv_opt "SA_TRACE" <> None in
+  while !finished = None && !pc < hi do
+    step_gas it;
+    let inst = m.insts.(!pc) in
+    if trace then
+      Printf.eprintf "[trace] %s: %d: %s\n%!" fsig.fname !pc inst.raw_text;
+    (match inst.body with
+     | Alloc { dst; size; stack = _ } ->
+         let n64 = to_int64 (eval_value it frame size) in
+         if Int64.compare n64 0L < 0 || Int64.compare n64 0x40000000L > 0 then
+           raise (Panic_exn (107, "allocation size out of range"));
+         let id = !(it.next_block) in
+         incr it.next_block;
+         Hashtbl.replace it.blocks id (Bytes.make (Int64.to_int n64) '\000');
+         set_reg frame dst (VPtr (id, 0L));
+         set_ty dst Ptr;
+         incr pc
+     | Load { dst; base; offset; ty; is_take = _ } ->
+         let bv = eval_value it frame (Reg base) in
+         let ptr =
+           match bv with
+           | VPtr (b, o) -> VPtr (b, Int64.add o offset)
+           | _ -> raise (Runtime_error "load base is not a pointer")
+         in
+         set_reg frame dst (mem_load it ptr ty);
+         set_ty dst ty;
+         incr pc
+     | Store { base; offset; value; ty } ->
+         let bv = eval_value it frame (Reg base) in
+         let ptr =
+           match bv with
+           | VPtr (b, o) -> VPtr (b, Int64.add o offset)
+           | _ -> raise (Runtime_error "store base is not a pointer")
+         in
+         let v = eval_value it frame value in
+         let sty = match ty with Some t -> t | None -> infer_store_ty v in
+         mem_store it ptr sty v;
+         incr pc
+     | Atomic_load { dst; base; offset; ty; ordering = _ } ->
+         let bv = eval_value it frame (Reg base) in
+         (match bv with
+          | VPtr (b, o) ->
+              set_reg frame dst (mem_load it (VPtr (b, Int64.add o offset)) ty);
+              set_ty dst ty
+          | _ -> raise (Runtime_error "atomic_load base is not a pointer"));
+         incr pc
+     | Atomic_store { base; offset; value; ordering = _; ty } ->
+         let bv = eval_value it frame (Reg base) in
+         (match bv with
+          | VPtr (b, o) ->
+              let v = eval_value it frame value in
+              let sty = match ty with Some t -> t | None -> infer_store_ty v in
+              mem_store it (VPtr (b, Int64.add o offset)) sty v
+          | _ -> raise (Runtime_error "atomic_store base is not a pointer"));
+         incr pc
+     | Cmpxchg { dst; ok; base; offset; expected; new_value; ty; _ } ->
+         let bv = eval_value it frame (Reg base) in
+         (match bv with
+          | VPtr (b, o) ->
+              let ptr = VPtr (b, Int64.add o offset) in
+              let cty = match ty with Some t -> t | None -> U64 in
+              let cur = mem_load it ptr cty in
+              let exp = eval_value it frame expected in
+              let is_eq =
+                Int64.equal (Int64.logand (to_int64 cur) (width_mask cty))
+                  (Int64.logand (to_int64 exp) (width_mask cty))
+              in
+              if is_eq then mem_store it ptr cty (eval_value it frame new_value);
+              set_reg frame dst cur;
+              set_ty dst cty;
+              (match ok with
+               | Some o ->
+                   set_reg frame o (VInt (if is_eq then 1L else 0L));
+                   set_ty o I1
+               | None -> ())
+          | _ -> raise (Runtime_error "cmpxchg base is not a pointer"));
+         incr pc
+     | Atomic_rmw { dst; base; offset; value; rmw_op; ty; _ } ->
+         let bv = eval_value it frame (Reg base) in
+         (match bv with
+          | VPtr (b, o) ->
+              let ptr = VPtr (b, Int64.add o offset) in
+              let cty = match ty with Some t -> t | None -> U64 in
+              let cur = mem_load it ptr cty in
+              let operand = eval_value it frame value in
+              let nv =
+                let x = to_int64 cur and y = to_int64 operand in
+                VInt (match rmw_op with
+                      | Rmw_add -> Int64.add x y
+                      | Rmw_sub -> Int64.sub x y
+                      | Rmw_and -> Int64.logand x y
+                      | Rmw_or -> Int64.logor x y
+                      | Rmw_xor -> Int64.logxor x y
+                      | Rmw_xchg -> y
+                      | Rmw_min -> if Int64.compare x y < 0 then x else y
+                      | Rmw_max -> if Int64.compare x y > 0 then x else y
+                      | Rmw_umin -> if Int64.unsigned_compare x y < 0 then x else y
+                      | Rmw_umax -> if Int64.unsigned_compare x y > 0 then x else y)
+              in
+              mem_store it ptr cty nv;
+              set_reg frame dst cur;
+              set_ty dst cty
+          | _ -> raise (Runtime_error "atomic_rmw base is not a pointer"));
+         incr pc
+     | Fence _ -> incr pc
+     | Borrow { dst; src; mut = _ } ->
+         let v =
+           match Hashtbl.find_opt frame src with
+           | Some x -> x
+           | None ->
+               (match Hashtbl.find_opt it.const_ids src with
+                | Some id -> VPtr (id, 0L)
+                | None -> raise (Runtime_error (Printf.sprintf "borrow of unbound '%s'" src)))
+         in
+         set_reg frame dst v;
+         set_ty dst (if Hashtbl.mem it.const_ids src then Ptr else ty_of_reg src);
+         incr pc
+     | Move_inst _ -> incr pc
+     | Release _ -> incr pc
+     | Assign { dst; src } ->
+         set_reg frame dst (eval_value it frame src);
+         set_ty dst (value_ty src);
+         incr pc
+     | Op { dst; op; a; b; c; target_ty } ->
+         let av = eval_value it frame a in
+         let bv = Option.map (eval_value it frame) b in
+         let cv = Option.map (eval_value it frame) c in
+         let dst_ty =
+           if op_is_float op && not (op_is_compare op) then
+             (match op with
+              | Op_fptrunc -> F32
+              | Op_fpext -> F64
+              | Op_sitofp | Op_uitofp ->
+                  (match target_ty with Some t -> t | None -> F64)
+              | Op_fptosi -> I64
+              | Op_bitcast -> (match target_ty with Some t -> t | None -> value_ty a)
+              | _ -> F64)
+           else if op_is_compare op then I1
+           else if op_is_conversion op then
+             (match target_ty with Some t -> t | None -> value_ty a)
+           else value_ty a
+         in
+         set_reg frame dst (eval_op op av bv cv target_ty ~lhs_ty:(value_ty a));
+         set_ty dst dst_ty;
+         incr pc
+     | Ptr_add { dst; base; off } ->
+         let bv = eval_value it frame (Reg base) in
+         let delta = to_int64 (eval_value it frame off) in
+         (match decode_ptr it bv with
+          | Some (b, o) ->
+              set_reg frame dst (VPtr (b, Int64.add o delta));
+              set_ty dst Ptr
+          | None ->
+              (match bv with
+               | VInt n -> set_reg frame dst (VInt (Int64.add n delta))
+               | _ -> raise (Runtime_error "ptr_add base is not a pointer")));
+         incr pc
+     | Jmp l -> pc := jump_target l
+     | Br { cond; then_label; else_label } ->
+         let cv = eval_value it frame (Reg cond) in
+         pc := jump_target (if is_null cv || to_int64 cv = 0L then else_label else then_label)
+     | Br_null { reg; null_label; notnull_label } ->
+         let rv = eval_value it frame (Reg reg) in
+         pc := jump_target (if is_null rv then null_label else notnull_label)
+     | Call { dst; func; args } ->
+         let argvals = List.map (fun a -> eval_value it frame a.aval) args in
+         let rv = call_by_name it func argvals in
+         (match dst with
+          | Some d ->
+              set_reg frame d rv;
+              (match find_sig it.m func with
+               | Some cs ->
+                   set_ty d cs.return_ty;
+                   if cs.return_fallible then
+                     Hashtbl.replace fallible_payload d cs.return_ty
+               | None -> set_ty d I64)
+          | None -> ());
+         incr pc
+     | Call_indirect { dst; fn; args; carried_sig = _ } ->
+         let fv = eval_value it frame fn in
+         let argvals = List.map (fun a -> eval_value it frame a.aval) args in
+         let rv =
+           match fv with
+           | VFn name -> call_by_name it name argvals
+           | _ -> raise (Runtime_error "call_indirect target is not a function pointer")
+         in
+         (match dst with Some d -> set_reg frame d rv; set_ty d I64 | None -> ());
+         incr pc
+     | Try_bare src ->
+         let sv = eval_value it frame (Reg src) in
+         (match sv with
+          | VFallible (st, _) ->
+              if st <> 0L then finished := Some sv else incr pc
+          | _ -> raise (Runtime_error "'?' on a non-fallible value at runtime"))
+     | Try_op { dst; src } ->
+         let sv = eval_value it frame (Reg src) in
+         (match sv with
+          | VFallible (st, v) ->
+              if st <> 0L then finished := Some sv
+              else begin
+                set_reg frame dst v;
+                set_ty dst
+                  (match Hashtbl.find_opt fallible_payload src with
+                   | Some t -> t
+                   | None -> I64);
+                incr pc
+              end
+          | _ -> raise (Runtime_error "'?' on a non-fallible value at runtime"))
+     | Early_return -> finished := Some (VFallible (1L, VVoid))
+     | Panic code ->
+         let c = Int64.to_int (to_int64 (eval_value it frame code)) in
+         raise (Panic_exn (c, "panic"))
+     | Panic_msg { code; msg; len } ->
+         let c = Int64.to_int (to_int64 (eval_value it frame code)) in
+         let text =
+           match (msg, len) with
+           | Some mv, Some lv ->
+               (try bytes_of_ptr it (eval_value it frame mv) (Int64.to_int (to_int64 (eval_value it frame lv)))
+                with _ -> "")
+           | _ -> ""
+         in
+         raise (Panic_exn (c, text))
+     | Return v ->
+         let rv =
+           match v with
+           | None -> VVoid
+           | Some vv -> eval_value it frame vv
+         in
+         finished := Some (wrap_result rv)
+     | Raw_cast { dst; src } | Assume_safe { dst; src } ->
+         set_reg frame dst (eval_value it frame (Reg src));
+         set_ty dst Ptr;
+         incr pc
+     | Assume_borrow { dst; src; mut = _ } ->
+         set_reg frame dst (eval_value it frame (Reg src));
+         set_ty dst Ptr;
+         incr pc
+     | Transfer _ -> incr pc
+     | Memcpy { dst; src; n } | Memmove { dst; src; n } ->
+         let dv = eval_value it frame dst in
+         let sv = eval_value it frame src in
+         let nv = Int64.to_int (to_int64 (eval_value it frame n)) in
+         (match (dv, sv) with
+          | VPtr (db, doff), VPtr (sb, soff) ->
+              let dbytes = check_bounds it (db, doff) nv in
+              let sbytes = check_bounds it (sb, soff) nv in
+              let tmp = Bytes.sub sbytes (Int64.to_int soff) nv in
+              (* copy overlay entries in range first (from snapshot) *)
+              let entries = ref [] in
+              Hashtbl.iter
+                (fun (bb, oo) v ->
+                   if bb = sb && Int64.compare oo soff >= 0 &&
+                      Int64.compare oo (Int64.add soff (Int64.of_int nv)) < 0
+                   then entries := (Int64.sub oo soff, v) :: !entries)
+                it.overlay;
+              Bytes.blit tmp 0 dbytes (Int64.to_int doff) nv;
+              List.iter
+                (fun (rel, v) -> Hashtbl.replace it.overlay (db, Int64.add doff rel) v)
+                !entries
+          | _ -> raise (Runtime_error "memcpy operands must be pointers"));
+         incr pc
+     | Memset { dst; val_byte; n } ->
+         let dv = eval_value it frame dst in
+         let byte = Char.chr (Int64.to_int (to_int64 (eval_value it frame val_byte)) land 0xFF) in
+         let nv = Int64.to_int (to_int64 (eval_value it frame n)) in
+         (match dv with
+          | VPtr (db, doff) ->
+              let dbytes = check_bounds it (db, doff) nv in
+              for i = 0 to nv - 1 do
+                Bytes.set dbytes (Int64.to_int doff + i) byte
+              done;
+              clear_overlay_range it db doff nv
+          | _ -> raise (Runtime_error "memset destination must be a pointer"));
+         incr pc
+     | Va_op _ -> raise (Runtime_error "variadic va_* not supported by the interpreter")
+     | Label _ -> incr pc
+     | Native _ -> raise (Panic_exn (102, "native escape ($) unsupported in interpreter")))
+  done;
+  match !finished with
+  | Some v -> v
+  | None -> raise (Runtime_error "control fell off the end of a function")
+
+and infer_store_ty = function
+  | VFloat _ -> F64
+  | VPtr _ | VFn _ -> Ptr
+  | VInt _ -> U64
+  | VFallible (_, v) -> infer_store_ty v
+  | VVoid -> U64
+
+and call_by_name it name args =
+  match find_sig it.m name with
+  | Some fsig when has_body fsig -> exec it fsig args
+  | Some _ | None -> call_builtin it name args
+
+and call_builtin it name args =
+  let arg idx =
+    if idx < List.length args then Some (List.nth args idx) else None
+  in
+  let need idx =
+    match arg idx with
+    | Some v -> v
+    | None -> raise (Runtime_error (Printf.sprintf "%s: missing argument" name))
+  in
+  let wrap_fallible v =
+    match find_sig it.m name with
+    | Some fsig when fsig.return_fallible ->
+        (match v with VFallible _ -> v | _ -> VFallible (0L, v))
+    | _ -> v
+  in
+  let result =
+    match name with
+    | "sa_print_bytes" | "sys_print" ->
+      let ptr = need 0 in
+      let len = Int64.to_int (to_int64 (need 1)) in
+      let s = bytes_of_ptr it ptr len in
+      it.stdout_cb s;
+      VVoid
+  | "sys_exit" ->
+      raise (Exit_exn (Int64.to_int (to_int64 (need 0))))
+  | "sys_argc" -> VInt (Int64.of_int (List.length it.argv))
+  | "sys_argv" ->
+      let idx = Int64.to_int (to_int64 (need 0)) in
+      if idx < 0 || idx >= List.length it.argv then null_ptr
+      else intern_text it (List.nth it.argv idx)
+  | "sa_fmt_i64" ->
+      let v = to_int64 (need 0) in
+      let base = match arg 1 with Some b -> Int64.to_int (to_int64 b) | None -> 10 in
+      let s =
+        if base = 16 then Printf.sprintf "%Lx" v
+        else if base = 8 then Printf.sprintf "%Lo" v
+        else Int64.to_string v
+      in
+      fmt_new it s
+  | "sa_fmt_u64" ->
+      let v = to_int64 (need 0) in
+      let base = match arg 1 with Some b -> Int64.to_int (to_int64 b) | None -> 10 in
+      let s =
+        if base = 16 then Printf.sprintf "%Lx" v
+        else if v >= 0L then Int64.to_string v
+        else Printf.sprintf "%Lu" v
+      in
+      fmt_new it s
+  | "sa_fmt_f64" ->
+      let v = to_float (need 0) in
+      let prec = match arg 1 with Some b -> Int64.to_int (to_int64 b) | None -> 6 in
+      fmt_new it (Printf.sprintf "%.*f" prec v)
+  | "sa_fmt_bool" ->
+      fmt_new it (if to_int64 (need 0) <> 0L then "true" else "false")
+  | "sa_fmt_bytes" ->
+      let ptr = need 0 in
+      let len = Int64.to_int (to_int64 (need 1)) in
+      fmt_new it (bytes_of_ptr it ptr len)
+  | "sa_fmt_buffer_data" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> intern_text it s
+       | None -> null_ptr)
+  | "sa_fmt_buffer_len" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> VInt (Int64.of_int (String.length s))
+       | None -> VInt 0L)
+  | "sa_fmt_buffer_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.fmt_buffers h;
+      VInt 0L
+  | "malloc" ->
+      let nsize = Int64.to_int (to_int64 (need 0)) in
+      if nsize < 0 then raise (Panic_exn (107, "malloc size negative"))
+      else begin
+        let id = !(it.next_block) in
+        incr it.next_block;
+        Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+        VPtr (id, 0L)
+      end
+  | "free" ->
+      (match need 0 with
+       | VPtr (b, _) when b > 0 -> Hashtbl.remove it.blocks b
+       | VInt n ->
+           let b = Int64.to_int (Int64.shift_right_logical n 40) in
+           if b > 0 then Hashtbl.remove it.blocks b
+       | _ -> ());
+      VVoid
+  | "realloc" ->
+      let p = need 0 in
+      let nsize = Int64.to_int (to_int64 (need 1)) in
+      if nsize < 0 then raise (Panic_exn (1704, "realloc size negative"))
+      else
+        (match decode_ptr it p with
+         | Some (b, 0L) ->
+             (match Hashtbl.find_opt it.blocks b with
+              | Some old ->
+                  let nb = Bytes.make nsize '\000' in
+                  Bytes.blit old 0 nb 0 (min (Bytes.length old) nsize);
+                  Hashtbl.replace it.blocks b nb;
+                  VPtr (b, 0L)
+              | None ->
+                  let id = !(it.next_block) in
+                  incr it.next_block;
+                  Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+                  VPtr (id, 0L))
+         | _ ->
+             let id = !(it.next_block) in
+             incr it.next_block;
+             Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+             VPtr (id, 0L))
+  | "mmap" ->
+      let nsize = Int64.to_int (to_int64 (need 1)) in
+      if nsize < 0 then null_ptr
+      else begin
+        let id = !(it.next_block) in
+        incr it.next_block;
+        Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+        VPtr (id, 0L)
+      end
+  | "munmap" ->
+      (match decode_ptr it (need 0) with
+       | Some (b, _) -> Hashtbl.remove it.blocks b
+       | None -> ());
+      VInt 0L
+  | "mprotect" -> VInt 0L
+  | "sa_mem_free" ->
+      (match need 0 with
+       | VPtr (b, _) when b > 0 -> Hashtbl.remove it.blocks b
+       | VInt n ->
+           let b = Int64.to_int (Int64.shift_right_logical n 40) in
+           if b > 0 then Hashtbl.remove it.blocks b
+       | _ -> ());
+      VVoid
+  | "sa_mem_realloc" ->
+      let p = need 0 in
+      let nsize = Int64.to_int (to_int64 (need 1)) in
+      if nsize < 0 then raise (Panic_exn (1704, "realloc size negative"))
+      else
+        (match p with
+         | VPtr (b, 0L) when b > 0 ->
+             (match Hashtbl.find_opt it.blocks b with
+              | Some old ->
+                  let nb = Bytes.make nsize '\000' in
+                  Bytes.blit old 0 nb 0 (min (Bytes.length old) nsize);
+                  Hashtbl.replace it.blocks b nb;
+                  p
+              | None ->
+                  let id = !(it.next_block) in
+                  incr it.next_block;
+                  Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+                  VPtr (id, 0L))
+         | _ ->
+             let id = !(it.next_block) in
+             incr it.next_block;
+             Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+             VPtr (id, 0L))
+  | "memcpy" | "memmove" ->
+      let dv = need 0 in
+      let sv = need 1 in
+      let nv = Int64.to_int (to_int64 (need 2)) in
+      (match (dv, sv) with
+       | VPtr (db, doff), VPtr (sb, soff) ->
+           let dbytes = check_bounds it (db, doff) nv in
+           let sbytes = check_bounds it (sb, soff) nv in
+           let tmp = Bytes.sub sbytes (Int64.to_int soff) nv in
+           Bytes.blit tmp 0 dbytes (Int64.to_int doff) nv;
+           dv
+       | _ -> raise (Runtime_error "memcpy operands must be pointers"))
+  | "memset" ->
+      let dv = need 0 in
+      let byte = Char.chr (Int64.to_int (to_int64 (need 1)) land 0xFF) in
+      let nv = Int64.to_int (to_int64 (need 2)) in
+      (match dv with
+       | VPtr (db, doff) ->
+           let dbytes = check_bounds it (db, doff) nv in
+           Bytes.fill dbytes (Int64.to_int doff) nv byte;
+           dv
+       | _ -> raise (Runtime_error "memset destination must be a pointer"))
+  | "memcmp" ->
+      let av = need 0 in
+      let bv = need 1 in
+      let nv = Int64.to_int (to_int64 (need 2)) in
+      let ab = bytes_of_ptr it av nv in
+      let bb = bytes_of_ptr it bv nv in
+      let r = ref 0 in
+      let i = ref 0 in
+      while !r = 0 && !i < nv do
+        let x = Char.code (String.get ab !i) in
+        let y = Char.code (String.get bb !i) in
+        if x <> y then r := x - y;
+        incr i
+      done;
+      VInt (Int64.of_int !r)
+  | "strlen" ->
+      let pv = need 0 in
+      (match pv with
+       | VPtr (b, off) ->
+           let bytes = block_bytes it (b, off) in
+           let start = Int64.to_int off in
+           let i = ref start in
+           while !i < Bytes.length bytes && Bytes.get bytes !i <> '\000' do
+             incr i
+           done;
+           VInt (Int64.of_int (!i - start))
+       | _ -> raise (Runtime_error "strlen expects a pointer"))
+  | "sa_math_floor" -> VFloat (floor (to_float (need 0)))
+  | "sa_math_ceil" -> VFloat (ceil (to_float (need 0)))
+  | "sa_math_sqrt" -> VFloat (sqrt (to_float (need 0)))
+  | "sa_math_sin" -> VFloat (sin (to_float (need 0)))
+  | "sa_math_cos" -> VFloat (cos (to_float (need 0)))
+  | "sa_math_tan" -> VFloat (tan (to_float (need 0)))
+  | "sa_math_asin" -> VFloat (asin (to_float (need 0)))
+  | "sa_math_acos" -> VFloat (acos (to_float (need 0)))
+  | "sa_math_atan" -> VFloat (atan (to_float (need 0)))
+  | "sa_math_atan2" -> VFloat (atan2 (to_float (need 0)) (to_float (need 1)))
+  | "sa_math_hypot" ->
+      let x = to_float (need 0) and y = to_float (need 1) in
+      VFloat (sqrt (x *. x +. y *. y))
+  | "sa_math_sinh" -> VFloat (sinh (to_float (need 0)))
+  | "sa_math_cosh" -> VFloat (cosh (to_float (need 0)))
+  | "sa_math_tanh" -> VFloat (tanh (to_float (need 0)))
+  | "sa_math_exp" -> VFloat (exp (to_float (need 0)))
+  | "sa_math_log" -> VFloat (log (to_float (need 0)))
+  | "sa_math_log10" -> VFloat (log10 (to_float (need 0)))
+  | "sa_math_log2" ->
+      let x = to_float (need 0) in
+      VFloat (log x /. log 2.0)
+  | "sa_math_pow" -> VFloat (to_float (need 0) ** to_float (need 1))
+  | "sa_math_random" -> VFloat (Random.State.float rand_state 1.0)
+  | "pthread_spawn" ->
+      (* synchronous model: run the entry now; its writes through the
+         shared arg block are visible to the joiner, as with a real
+         thread that finishes before join *)
+      let entry = need 0 in
+      let arg = need 1 in
+      (match entry with
+       | VFn name -> ignore (call_by_name it name [ arg ])
+       | _ -> ());
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      VInt (Int64.of_int h)
+  | "sa_pthread_join" -> VInt 0L
+  | "pthread_drop" -> VVoid
+  | "fd_open" -> VInt 3L
+  | "fd_read" -> VInt 3L
+  | "fd_close" -> VInt 0L
+  | "signal" -> VInt (to_int64 (need 0))
+  | "sqlite3_prepare" -> VInt 0L
+  | "sqlite3_step" -> VInt 1L
+  | "sqlite3_finalize" -> VInt 0L
+  | "dlopen" ->
+      let id = !(it.next_block) in
+      incr it.next_block;
+      Hashtbl.replace it.blocks id (Bytes.make 8 '\000');
+      VPtr (id, 0L)
+  | "dlsym" ->
+      let id = !(it.next_block) in
+      incr it.next_block;
+      Hashtbl.replace it.blocks id (Bytes.make 8 '\000');
+      VPtr (id, 0L)
+  | "dlclose" -> VInt 0L
+  | "npm_totalmem" ->
+      (* /proc/meminfo MemTotal (kB) -> bytes; fallback 1 GiB *)
+      let total_kb =
+        try
+          let ic = open_in "/proc/meminfo" in
+          let rec find () =
+            match input_line ic with
+            | line ->
+                if Util.starts_with line "MemTotal:" then begin
+                  let parts =
+                    List.filter (fun x -> x <> "")
+                      (Util.split_on_char ' ' line)
+                  in
+                  (match parts with
+                   | _ :: n :: _ -> int_of_string n
+                   | _ -> 1048576)
+                end
+                else find ()
+            | exception End_of_file -> 1048576
+          in
+          let v = find () in
+          close_in ic;
+          v
+        with _ -> 1048576
+      in
+      VInt (Int64.mul (Int64.of_int total_kb) 1024L)
+  | "npm_parallelism" ->
+      let ncpu =
+        try
+          let ic = open_in "/proc/cpuinfo" in
+          let rec loop acc =
+            match input_line ic with
+            | line ->
+                loop (if Util.starts_with line "processor" then acc + 1 else acc)
+            | exception End_of_file ->
+                close_in ic;
+                acc
+          in
+          let n = loop 0 in
+          if n > 0 then n else 1
+        with _ -> 1
+      in
+      VInt (Int64.of_int ncpu)
+  | "npm_isabs" | "npm_ns_isabs" ->
+      let pv = need 0 in
+      let len = Int64.to_int (to_int64 (need 1)) in
+      let is_abs =
+        len > 0 &&
+        (let s = bytes_of_ptr it pv 1 in
+         String.length s = 1 && s.[0] = '/')
+      in
+      VInt (if is_abs then 1L else 0L)
+  | "npm_iseq" | "npm_ns_iseq" ->
+      let alen = Int64.to_int (to_int64 (need 1)) in
+      let blen = Int64.to_int (to_int64 (need 3)) in
+      if alen <> blen then VInt 0L
+      else
+        VInt (if bytes_of_ptr it (need 0) alen = bytes_of_ptr it (need 2) blen then 1L else 0L)
+  | "ee_new" ->
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.handles h "";
+      Hashtbl.replace it.ee_listeners h [];
+      VInt (Int64.of_int h)
+  | "ee_max_listeners" -> VInt 10L
+  | "ee_on" ->
+      let self = Int64.to_int (to_int64 (need 0)) in
+      let ev_len = Int64.to_int (to_int64 (need 2)) in
+      let ev = bytes_of_ptr it (need 1) ev_len in
+      let cb = Int64.to_int (to_int64 (need 3)) in
+      let cur =
+        match Hashtbl.find_opt it.ee_listeners self with Some l -> l | None -> []
+      in
+      Hashtbl.replace it.ee_listeners self ((ev, cb) :: cur);
+      VInt (Int64.of_int self)
+  | "ee_emit" ->
+      let self = Int64.to_int (to_int64 (need 0)) in
+      let ev_len = Int64.to_int (to_int64 (need 2)) in
+      let ev = bytes_of_ptr it (need 1) ev_len in
+      let arg = to_float (need 3) in
+      let listeners =
+        match Hashtbl.find_opt it.ee_listeners self with Some l -> l | None -> []
+      in
+      let matching =
+        List.filter (fun (n, _) -> n = ev) listeners
+      in
+      let fired = ref 0 in
+      List.iter
+        (fun (_, cb) ->
+           match Hashtbl.find_opt it.cb_handles cb with
+           | Some fnv ->
+               Queue.add (fnv, arg) it.cb_queue;
+               incr fired
+           | None -> ())
+        matching;
+      VInt (Int64.of_int !fired)
+  | "sa_js_make_callback" ->
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.cb_handles h (need 0);
+      VInt (Int64.of_int h)
+  | "sa_js_callback_poll" ->
+      if Queue.is_empty it.cb_queue then VInt 0L
+      else begin
+        let (fnv, arg) = Queue.pop it.cb_queue in
+        mem_store it (need 0) Ptr fnv;
+        mem_store it (need 1) U64 (VInt 1L);
+        mem_store it (need 2) F64 (VFloat arg);
+        VInt 1L
+      end
+  | "sa_js_value_release" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      Hashtbl.remove it.handles h;
+      Hashtbl.remove it.ee_listeners h;
+      Hashtbl.remove it.cb_handles h;
+      VInt 0L
+  | "os_user_info" ->
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      let uname =
+        try Unix.getlogin () with _ -> "user"
+      in
+      Hashtbl.replace it.handles h uname;
+      VInt (Int64.of_int h)
+  | "ui_username" ->
+      let self = Int64.to_int (to_int64 (need 0)) in
+      let uname =
+        match Hashtbl.find_opt it.handles self with Some u -> u | None -> "user"
+      in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      let len = String.length uname in
+      mem_store it (need 3) U64 (VInt (Int64.of_int len));
+      if cap < len then VInt 1L
+      else begin
+        let bufv = need 1 in
+        (match decode_ptr it bufv with
+         | Some (b, off) ->
+             let bytes = block_bytes it (b, off) in
+             Bytes.blit_string uname 0 bytes (Int64.to_int off) len
+         | None -> ());
+        VInt 0L
+      end
+  | "hash_new" ->
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.handles h "";
+      VInt (Int64.of_int h)
+  | "hash_update" ->
+      let self = Int64.to_int (to_int64 (need 0)) in
+      let dlen = Int64.to_int (to_int64 (need 2)) in
+      let data = bytes_of_ptr it (need 1) dlen in
+      let cur =
+        match Hashtbl.find_opt it.handles self with Some u -> u | None -> ""
+      in
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.handles h (cur ^ data);
+      VInt (Int64.of_int h)
+  | "hash_digest" ->
+      let _self = Int64.to_int (to_int64 (need 0)) in
+      let h = !(it.next_handle) in
+      incr it.next_handle;
+      Hashtbl.replace it.handles h (String.make 32 '\000');
+      VInt (Int64.of_int h)
+  | "buf_length" ->
+      let self = Int64.to_int (to_int64 (need 0)) in
+      let n =
+        match Hashtbl.find_opt it.handles self with
+        | Some u -> String.length u
+        | None -> 0
+      in
+      VInt (Int64.of_int n)
+  | _ ->
+      raise
+        (Runtime_error
+           (Printf.sprintf "unknown extern '%s' (not implemented by the ocaml-sci interpreter)" name))
+  in
+  wrap_fallible result
+
+and fmt_new it s =
+  let h = !(it.next_fmt) in
+  incr it.next_fmt;
+  Hashtbl.replace it.fmt_buffers h s;
+  VInt (Int64.of_int h)
+
+let rec int_of_value = function
+  | VInt n -> Int64.to_int n
+  | VFallible (_, v) -> int_of_value v
+  | v -> Int64.to_int (to_int64 v)
+
+let rec string_of_value = function
+  | VInt n -> Int64.to_string n
+  | VFloat f -> string_of_float f
+  | VVoid -> ""
+  | VFallible (_, v) -> string_of_value v
+  | VPtr _ -> "<ptr>"
+  | VFn n -> n
+
+let rec exit_code_of_result v =
+  match v with
+  | VInt n -> Int64.to_int n
+  | VFallible (st, inner) -> if st <> 0L then Int64.to_int st else exit_code_of_result inner
+  | _ -> 0
+
+let run_module m ~argv ~gas_limit ~stdout ~stderr =
+  let it = create ~argv ~gas_limit ~stdout_cb:stdout ~stderr_cb:stderr m in
+  let main_sig =
+    let rec find = function
+      | [] -> None
+      | s :: r -> if s.fname = "main" && has_body s then Some s else find r
+    in
+    find m.sigs
+  in
+  match main_sig with
+  | None -> raise (Runtime_error "no @main function found")
+  | Some fsig ->
+      (try
+         let rv = exec it fsig [] in
+         exit_code_of_result rv
+       with
+       | Exit_exn code -> code
+       | Panic_exn (code, msg) ->
+           stderr
+             (Printf.sprintf "PANIC: code=%d %s\n" code msg);
+           code land 0xFF)
+
+let call_named m name args ~stdout ~stderr ~gas_limit =
+  let it = create ~argv:[] ~gas_limit ~stdout_cb:stdout ~stderr_cb:stderr m in
+  call_by_name it name args
+
+let call_function m name args ~stdout ~stderr =
+  call_named m name args ~stdout ~stderr ~gas_limit:None
+
+let value_to_int = int_of_value

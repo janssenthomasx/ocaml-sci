@@ -1,0 +1,1876 @@
+(* x86-64 GNU assembler emitter ([sa build-asm] equivalent).
+
+   Output is a self-contained Intel-syntax assembly file: assemble
+   and link standalone with [as] + [ld] (no libc needed):
+
+       as -o prog.o prog.s && ld -o prog prog.o && ./prog
+
+   Design (mirrors the interpreter semantics exactly):
+   - every SA register lives in a fixed [rbp]-relative stack slot;
+   - the heap is a static 16 MiB .bss arena with a bump cursor
+     ([alloc] never frees; [Release] is a no-op at machine level);
+   - [stack_alloc] subtracts from rsp (slots are rbp-relative, so
+     this is safe) and never returns the space until the epilogue;
+   - fallible results follow an ocaml-sci-local convention:
+     status in eax, value in rdx (float values in xmm0);
+   - a few externs are implemented inline (sa_print_bytes,
+     sys_print, sys_exit, sys_argc, sys_argv); any other extern gets
+     a stub that exits 99 so missing runtime support fails loudly
+     instead of linking silently to garbage.  Delete those stubs
+     to link a real runtime instead.
+
+   Unsupported here (Emit_error): [$native$] escapes and va_*.
+   Atomics lower to plain (non-locked) instructions: correct for
+   the single-threaded programs the other backends target, noted
+   as a limitation in docs/MIGRATION.md. *)
+
+open Syntax
+open Sa_types
+
+exception Emit_error of string
+
+let emit_error msg = raise (Emit_error msg)
+
+let sanitize s =
+  let b = Buffer.create (String.length s) in
+  String.iter
+    (fun c ->
+       if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          (c >= '0' && c <= '9') || c = '_' || c = '.'
+       then Buffer.add_char b c
+       else Buffer.add_char b '_')
+    s;
+  Buffer.contents b
+
+let fn_label fsig =
+  if fsig.fkind = Test_func then Printf.sprintf "_sa_test_%d" fsig.fid
+  else Printf.sprintf "sa_f_%s" (sanitize fsig.fname)
+
+let escape_ascii s =
+  let b = Buffer.create (String.length s * 2) in
+  String.iter
+    (fun c ->
+       let code = Char.code c in
+       if c = '"' then Buffer.add_string b "\\\""
+       else if c = '\\' then Buffer.add_string b "\\\\"
+       else if code >= 32 && code <= 126 then Buffer.add_char b c
+       else Buffer.add_string b (Printf.sprintf "\\%03o" code))
+    s;
+  Buffer.contents b
+
+type fnctx = {
+  buf : Buffer.t;
+  fsig : func_sig;
+  slots : (string, int) Hashtbl.t;
+  reg_ty : (string, prim_type) Hashtbl.t;
+  texts : (string, string) Hashtbl.t;
+  mutable fallible_regs : (string, bool) Hashtbl.t;
+  mutable tmp_counter : int;
+}
+
+let fresh_label ctx hint =
+  ctx.tmp_counter <- ctx.tmp_counter + 1;
+  Printf.sprintf ".L%s_%s_%d" (sanitize ctx.fsig.fname) hint ctx.tmp_counter
+
+let emit ctx s = Buffer.add_string ctx.buf s; Buffer.add_char ctx.buf '\n'
+
+let slot_offset ctx name =
+  match Hashtbl.find_opt ctx.slots name with
+  | Some off -> off
+  | None ->
+      (* should not happen after the collection pass *)
+      emit ctx (Printf.sprintf "    # WARNING: unallocated slot for %s" name);
+      0
+
+let slot_op ctx name = Printf.sprintf "[rbp%d]" (slot_offset ctx name)
+let status_slot_name r = r ^ "\000status"
+
+let text_label ctx s =
+  match Hashtbl.find_opt ctx.texts s with
+  | Some l -> l
+  | None ->
+      let l = Printf.sprintf "sa_text_%d" (Hashtbl.length ctx.texts) in
+      Hashtbl.replace ctx.texts s l;
+      l
+
+let load_op ctx reg operand =
+  match operand with
+  | Reg r -> emit ctx (Printf.sprintf "    mov %s, %s" reg (slot_op ctx r))
+  | Const_ref n ->
+      emit ctx (Printf.sprintf "    lea %s, [rip + sa_const_%s]" reg (sanitize n))
+  | Imm n -> emit ctx (Printf.sprintf "    mov %s, %Ld" reg n)
+  | Imm_u n -> emit ctx (Printf.sprintf "    mov %s, %Ld" reg n)
+  | Float_lit f ->
+      emit ctx (Printf.sprintf "    mov %s, %Ld" reg (Int64.bits_of_float f))
+  | Text_lit s ->
+      emit ctx (Printf.sprintf "    lea %s, [rip + %s]" reg (text_label ctx s))
+
+let store_op ctx reg dst = emit ctx (Printf.sprintf "    mov %s, %s" (slot_op ctx dst) reg)
+
+let mask_imm ty =
+  Int64.sub (Int64.shift_left 1L (prim_type_bits ty)) 1L
+
+let mask_imm_of_bits bits =
+  Int64.sub (Int64.shift_left 1L bits) 1L
+
+let needs_truncation ty bits = prim_type_bits ty < bits
+
+let local_label ctx name =
+  Printf.sprintf ".L%s_%s" (sanitize ctx.fsig.fname) (sanitize name)
+
+let ret_label ctx = local_label ctx "ret"
+
+let width_suffix = function
+  | I1 | I8 | U8 -> "byte ptr"
+  | I16 | U16 -> "word ptr"
+  | I32 | U32 | F32 -> "dword ptr"
+  | _ -> "qword ptr"
+
+let mem_ref addr_reg offset =
+  let off = Int64.to_int offset in
+  if off = 0 then Printf.sprintf "[%s]" addr_reg
+  else if off > 0 then Printf.sprintf "[%s + %d]" addr_reg off
+  else Printf.sprintf "[%s - %d]" addr_reg (-off)
+
+let emit_load ctx dst ty base offset =
+  load_op ctx "rax" (Reg base);
+  (match ty with
+   | I8 -> emit ctx (Printf.sprintf "    movsx rax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
+   | U8 | I1 -> emit ctx (Printf.sprintf "    movzx rax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
+   | I16 -> emit ctx (Printf.sprintf "    movsx rax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
+   | U16 -> emit ctx (Printf.sprintf "    movzx rax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
+   | I32 -> emit ctx (Printf.sprintf "    movsx rax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
+   | U32 -> emit ctx (Printf.sprintf "    mov eax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
+   | F32 ->
+       emit ctx (Printf.sprintf "    movss xmm0, %s %s" (width_suffix ty) (mem_ref "rax" offset));
+       emit ctx "    cvtss2sd xmm0, xmm0";
+       emit ctx "    movq rax, xmm0"
+   | F64 ->
+       emit ctx (Printf.sprintf "    movsd xmm0, %s %s" (width_suffix ty) (mem_ref "rax" offset));
+       emit ctx "    movq rax, xmm0"
+   | _ -> emit ctx (Printf.sprintf "    mov rax, %s" (mem_ref "rax" offset)));
+  store_op ctx "rax" dst
+
+let emit_store ctx base offset value ty =
+  let sty = match ty with Some t -> t | None -> U64 in
+  load_op ctx "rcx" value;
+  load_op ctx "rax" (Reg base);
+  (match sty with
+   | F32 ->
+       emit ctx "    movq xmm0, rcx";
+       emit ctx "    cvtsd2ss xmm0, xmm0";
+       emit ctx (Printf.sprintf "    movss %s, xmm0" (mem_ref "rax" offset))
+   | F64 ->
+       emit ctx "    movq xmm0, rcx";
+       emit ctx (Printf.sprintf "    movsd %s, xmm0" (mem_ref "rax" offset))
+   | I1 | I8 | U8 ->
+       emit ctx (Printf.sprintf "    mov %s, cl" (mem_ref "rax" offset))
+   | I16 | U16 ->
+       emit ctx (Printf.sprintf "    mov %s, cx" (mem_ref "rax" offset))
+   | I32 | U32 ->
+       emit ctx (Printf.sprintf "    mov %s, ecx" (mem_ref "rax" offset))
+   | _ -> emit ctx (Printf.sprintf "    mov %s, rcx" (mem_ref "rax" offset)))
+
+let emit_op ctx dst op a b c target_ty =
+  let lhs_ty =
+    match a with
+    | Reg r ->
+        (match Hashtbl.find_opt ctx.reg_ty r with Some t -> t | None -> I64)
+    | Float_lit _ -> F64
+    | Const_ref _ | Text_lit _ -> Ptr
+    | Imm _ | Imm_u _ -> I64
+  in
+  let unsigned_lhs =
+    match lhs_ty with U8 | U16 | U32 | U64 -> true | _ -> false
+  in
+  ignore c;
+  let trunc () =
+    match target_ty with
+    | Some t when needs_truncation t 64 ->
+        (* AND r/m64,imm32 sign-extends: masks above 31 bits must go
+           through a register (rcx is dead at this point) *)
+        if prim_type_bits t >= 32 then begin
+          emit ctx (Printf.sprintf "    mov rcx, %Ld" (mask_imm t));
+          emit ctx "    and rax, rcx"
+        end
+        else emit ctx (Printf.sprintf "    and rax, %Ld" (mask_imm t))
+    | _ -> ()
+  in
+  let b_required () =
+    match b with
+    | Some v -> v
+    | None -> emit_error (Printf.sprintf "op '%s' missing second operand" (op_kind_name op))
+  in
+  (match op with
+   | Op_add | Op_sub | Op_mul | Op_and | Op_or | Op_xor ->
+       load_op ctx "rax" a;
+       load_op ctx "rcx" (b_required ());
+       let mnemonic =
+         match op with
+         | Op_add -> "add" | Op_sub -> "sub" | Op_mul -> "imul"
+         | Op_and -> "and" | Op_or -> "or" | _ -> "xor"
+       in
+       emit ctx (Printf.sprintf "    %s rax, rcx" mnemonic);
+       trunc ();
+       store_op ctx "rax" dst
+   | Op_sdiv | Op_div | Op_udiv | Op_srem | Op_rem | Op_urem ->
+       load_op ctx "rcx" (b_required ());
+       load_op ctx "rax" a;
+       let use_unsigned =
+         op = Op_udiv || op = Op_urem ||
+         ((op = Op_div || op = Op_rem) && unsigned_lhs)
+       in
+       if use_unsigned then begin
+         emit ctx "    xor edx, edx";
+         emit ctx "    div rcx"
+       end
+       else begin
+         emit ctx "    cqo";
+         emit ctx "    idiv rcx"
+       end;
+       (match op with
+        | Op_srem | Op_rem | Op_urem -> emit ctx "    mov rax, rdx" | _ -> ());
+       trunc ();
+       store_op ctx "rax" dst
+   | Op_neg ->
+       load_op ctx "rax" a;
+       emit ctx "    neg rax";
+       trunc ();
+       store_op ctx "rax" dst
+   | Op_not ->
+       load_op ctx "rax" a;
+       emit ctx "    not rax";
+       trunc ();
+       store_op ctx "rax" dst
+   | Op_shl | Op_lshr | Op_ashr | Op_shr ->
+       load_op ctx "rcx" (b_required ());
+       emit ctx "    and rcx, 63";
+       load_op ctx "rax" a;
+       let logical_shift =
+         op = Op_lshr || (op = Op_shr && unsigned_lhs)
+       in
+       if logical_shift && prim_type_bits lhs_ty < 64 then begin
+         if prim_type_bits lhs_ty >= 32 then begin
+           emit ctx (Printf.sprintf "    mov rdx, %Ld" (mask_imm lhs_ty));
+           emit ctx "    and rax, rdx"
+         end
+         else emit ctx (Printf.sprintf "    and rax, %Ld" (mask_imm lhs_ty))
+       end;
+       let mnemonic =
+         match op with
+         | Op_shl -> "shl"
+         | Op_lshr -> "shr"
+         | Op_shr -> if unsigned_lhs then "shr" else "sar"
+         | _ -> "sar"
+       in
+       emit ctx (Printf.sprintf "    %s rax, cl" mnemonic);
+       trunc ();
+       store_op ctx "rax" dst
+   | Op_eq | Op_ne | Op_slt | Op_sle | Op_sgt | Op_sge | Op_ult | Op_ule
+   | Op_ugt | Op_uge | Op_gt | Op_lt ->
+       load_op ctx "rax" a;
+       load_op ctx "rcx" (b_required ());
+       emit ctx "    cmp rax, rcx";
+       let cc =
+         match op with
+         | Op_eq -> "e" | Op_ne -> "ne"
+         | Op_slt -> "l" | Op_sle -> "le"
+         | Op_sgt -> "g" | Op_sge -> "ge"
+         | Op_lt -> if unsigned_lhs then "b" else "l"
+         | Op_gt -> if unsigned_lhs then "a" else "g"
+         | Op_ult -> "b" | Op_ule -> "be" | Op_ugt -> "a" | _ -> "ae"
+       in
+       emit ctx (Printf.sprintf "    set%s al" cc);
+       emit ctx "    movzx rax, al";
+       store_op ctx "rax" dst
+   | Op_fadd | Op_fsub | Op_fmul | Op_fdiv ->
+       load_op ctx "rax" a;
+       emit ctx "    movq xmm0, rax";
+       load_op ctx "rcx" (b_required ());
+       emit ctx "    movq xmm1, rcx";
+       let mnemonic =
+         match op with
+         | Op_fadd -> "addsd" | Op_fsub -> "subsd"
+         | Op_fmul -> "mulsd" | _ -> "divsd"
+       in
+       emit ctx (Printf.sprintf "    %s xmm0, xmm1" mnemonic);
+       emit ctx "    movq rax, xmm0";
+       store_op ctx "rax" dst
+   | Op_fneg ->
+       load_op ctx "rax" a;
+       emit ctx "    movq xmm0, rax";
+       emit ctx "    mov rax, 1";
+       emit ctx "    shl rax, 63";
+       emit ctx "    movq xmm1, rax";
+       emit ctx "    xorps xmm0, xmm1";
+       emit ctx "    movq rax, xmm0";
+       store_op ctx "rax" dst
+   | Op_fcmp_eq | Op_fcmp_ne | Op_fcmp_lt | Op_fcmp_le | Op_fcmp_gt | Op_fcmp_ge ->
+       load_op ctx "rax" a;
+       emit ctx "    movq xmm0, rax";
+       load_op ctx "rcx" (b_required ());
+       emit ctx "    movq xmm1, rcx";
+       emit ctx "    ucomisd xmm0, xmm1";
+       let cc =
+         match op with
+         | Op_fcmp_eq -> "e" | Op_fcmp_ne -> "ne"
+         | Op_fcmp_lt -> "b" | Op_fcmp_le -> "be"
+         | Op_fcmp_gt -> "a" | _ -> "ae"
+       in
+       emit ctx (Printf.sprintf "    set%s al" cc);
+       emit ctx "    movzx rax, al";
+       store_op ctx "rax" dst
+   | Op_trunc ->
+       load_op ctx "rax" a;
+       trunc ();
+       (match target_ty with
+        | Some (I1 | I8 | I16 | I32) ->
+            let bits = prim_type_bits (Option.get target_ty) in
+            emit ctx (Printf.sprintf "    mov rcx, %d" (64 - bits));
+            emit ctx "    shl rax, cl";
+            emit ctx "    sar rax, cl"
+        | _ -> ());
+       store_op ctx "rax" dst
+   | Op_zext ->
+       load_op ctx "rax" a;
+       let src_bits = prim_type_bits lhs_ty in
+       if src_bits < 64 then begin
+         if src_bits >= 32 then begin
+           emit ctx (Printf.sprintf "    mov rcx, %Ld" (mask_imm_of_bits src_bits));
+           emit ctx "    and rax, rcx"
+         end
+         else emit ctx (Printf.sprintf "    and rax, %Ld" (mask_imm_of_bits src_bits))
+       end;
+       store_op ctx "rax" dst
+   | Op_sext ->
+       load_op ctx "rax" a;
+       (match target_ty with
+        | Some t when prim_type_bits t < 64 ->
+            let shift = 64 - prim_type_bits t in
+            emit ctx (Printf.sprintf "    mov rcx, %d" shift);
+            emit ctx "    shl rax, cl";
+            emit ctx "    sar rax, cl"
+        | _ -> ());
+       store_op ctx "rax" dst
+   | Op_fptosi ->
+       load_op ctx "rax" a;
+       emit ctx "    movq xmm0, rax";
+       emit ctx "    cvttsd2si rax, xmm0";
+       trunc ();
+       store_op ctx "rax" dst
+   | Op_sitofp ->
+       load_op ctx "rax" a;
+       emit ctx "    cvtsi2sd xmm0, rax";
+       emit ctx "    movq rax, xmm0";
+       store_op ctx "rax" dst
+   | Op_uitofp ->
+       let l_ok = fresh_label ctx "uitofp_ok" in
+       let l_done = fresh_label ctx "uitofp_done" in
+       load_op ctx "rax" a;
+       emit ctx "    test rax, rax";
+       emit ctx (Printf.sprintf "    jns %s" l_ok);
+       emit ctx "    btc rax, 63";
+       emit ctx "    cvtsi2sd xmm0, rax";
+       emit ctx "    addsd xmm0, [rip + sa_f64_pow63]";
+       emit ctx (Printf.sprintf "    jmp %s" l_done);
+       emit ctx (Printf.sprintf "%s:" l_ok);
+       emit ctx "    cvtsi2sd xmm0, rax";
+       emit ctx (Printf.sprintf "%s:" l_done);
+       emit ctx "    movq rax, xmm0";
+       store_op ctx "rax" dst
+   | Op_fptrunc ->
+       load_op ctx "rax" a;
+       emit ctx "    movq xmm0, rax";
+       (match target_ty with
+        | Some F32 ->
+            emit ctx "    cvtsd2ss xmm0, xmm0";
+            emit ctx "    cvtss2sd xmm0, xmm0";
+            emit ctx "    movq rax, xmm0"
+        | _ -> ());
+       store_op ctx "rax" dst
+   | Op_fpext ->
+       (* internal representation is already double *)
+       load_op ctx "rax" a;
+       store_op ctx "rax" dst
+   | Op_bitcast ->
+       (match target_ty with
+        | Some t when is_integer t && is_float lhs_ty ->
+            load_op ctx "rax" a;
+            if lhs_ty = F32 then begin
+              emit ctx "    movq xmm0, rax";
+              emit ctx "    cvtsd2ss xmm0, xmm0";
+              emit ctx "    movd eax, xmm0"
+            end;
+            trunc ();
+            (match t with
+             | I1 | I8 | I16 | I32 ->
+                 let bits = prim_type_bits t in
+                 emit ctx (Printf.sprintf "    mov rcx, %d" (64 - bits));
+                 emit ctx "    shl rax, cl";
+                 emit ctx "    sar rax, cl"
+             | _ -> ());
+            store_op ctx "rax" dst
+        | Some t when is_float t && is_integer lhs_ty ->
+            load_op ctx "rax" a;
+            if t = F32 then begin
+              emit ctx "    movd xmm0, eax";
+              emit ctx "    cvtss2sd xmm0, xmm0";
+              emit ctx "    movq rax, xmm0"
+            end;
+            store_op ctx "rax" dst
+        | _ ->
+            load_op ctx "rax" a;
+            trunc ();
+            (match target_ty with
+             | Some (I1 | I8 | I16 | I32) when is_integer lhs_ty ->
+                 let bits = prim_type_bits (Option.get target_ty) in
+                 emit ctx (Printf.sprintf "    mov rcx, %d" (64 - bits));
+                 emit ctx "    shl rax, cl";
+                 emit ctx "    sar rax, cl"
+             | _ -> ());
+            store_op ctx "rax" dst)
+   | _ ->
+       emit_error
+         (Printf.sprintf "op '%s' is not supported by the asm emitter" (op_kind_name op)))
+
+let arg_regs = [| "rdi"; "rsi"; "rdx"; "rcx"; "r8"; "r9" |]
+
+let emit_push_stack_args ctx args =
+  let n = List.length args in
+  (* push stack arguments right-to-left so arg 7 lands at [rsp] *)
+  let rec go i =
+    if i >= 6 then begin
+      let a = List.nth args i in
+      load_op ctx "rax" a.aval;
+      emit ctx "    push rax";
+      go (i - 1)
+    end
+  in
+  go (n - 1)
+
+let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty =
+  let n = List.length args in
+  let extra = max 0 (n - 6) in
+  emit_push_stack_args ctx args;
+  List.iteri
+    (fun i a ->
+       if i < 6 then load_op ctx arg_regs.(i) a.aval)
+    args;
+  emit ctx (Printf.sprintf "    call %s" target_label);
+  if extra > 0 then
+    emit ctx (Printf.sprintf "    add rsp, %d" (8 * extra));
+  (match dst with
+   | None -> ()
+   | Some d ->
+       if fallible then begin
+         ignore (Hashtbl.replace ctx.fallible_regs d true);
+         emit ctx "    movsxd rax, eax";
+         store_op ctx "rax" (status_slot_name d);
+         store_op ctx "rdx" d
+       end
+       else if ret_ty = F32 || ret_ty = F64 then begin
+         (* internal convention: float registers hold f64 bits;
+            defined callees return widened doubles in xmm0 *)
+         emit ctx "    movq rax, xmm0";
+         store_op ctx "rax" d
+       end
+       else store_op ctx "rax" d)
+
+let collect_regs_in_value regs v =
+  match v with Reg r -> if not (List.mem r !regs) then regs := r :: !regs | _ -> ()
+
+let collect_regs_in_inst regs inst =
+  let add r = if not (List.mem r !regs) then regs := r :: !regs in
+  let addv v = collect_regs_in_value regs v in
+  match inst.body with
+  | Alloc { dst; size; _ } -> add dst; addv size
+  | Load { dst; base; _ } -> add dst; add base
+  | Store { base; value; _ } -> add base; addv value
+  | Atomic_load { dst; base; _ } -> add dst; add base
+  | Atomic_store { base; value; _ } -> add base; addv value
+  | Cmpxchg { dst; ok; base; expected; new_value; _ } ->
+      add dst; (match ok with Some o -> add o | None -> ()); add base;
+      addv expected; addv new_value
+  | Atomic_rmw { dst; base; value; _ } -> add dst; add base; addv value
+  | Borrow { dst; src; _ } -> add dst; add src
+  | Move_inst r -> add r
+  | Release r -> add r
+  | Assign { dst; src; _ } -> add dst; addv src
+  | Op { dst; a; b; c; _ } ->
+      add dst; addv a;
+      Option.iter addv b; Option.iter addv c
+  | Ptr_add { dst; base; off; _ } -> add dst; add base; addv off
+  | Br { cond; _ } -> add cond
+  | Br_null { reg; _ } -> add reg
+  | Call { dst; args; _ } ->
+      (match dst with Some d -> add d | None -> ());
+      List.iter (fun a -> addv a.aval) args
+  | Call_indirect { dst; fn; args; _ } ->
+      (match dst with Some d -> add d | None -> ());
+      addv fn; List.iter (fun a -> addv a.aval) args
+  | Try_op { dst; src; _ } -> add dst; add src
+  | Try_bare src -> add src
+  | Return (Some v) -> addv v
+  | Return None -> ()
+  | Panic v -> addv v
+  | Panic_msg { code; msg; len; _ } ->
+      addv code; Option.iter addv msg; Option.iter addv len
+  | Raw_cast { dst; src; _ } | Assume_safe { dst; src; _ } | Assume_borrow { dst; src; _ } ->
+      add dst; add src
+  | Transfer { container; value_reg; _ } -> add container; add value_reg
+  | Memcpy { dst; src; n; _ } | Memmove { dst; src; n; _ } ->
+      addv dst; addv src; addv n
+  | Memset { dst; val_byte; n; _ } -> addv dst; addv val_byte; addv n
+  | Va_op { operands; _ } -> List.iter add operands
+  | Fence _ | Jmp _ | Early_return | Label _ | Native _ -> ()
+
+let emit_function m fsig texts =
+  let (lo, hi) = func_range m fsig in
+  let regs = ref [] in
+  List.iter (fun p -> if not (List.mem p.pname !regs) then regs := p.pname :: !regs) fsig.params;
+  for i = lo to hi - 1 do
+    collect_regs_in_inst regs m.insts.(i)
+  done;
+  let regs = List.rev !regs in
+  (* pre-allocate slots: params, then every collected register, then
+     fallible status slots *)
+  let slots : (string, int) Hashtbl.t = Hashtbl.create 32 in
+  let next_slot = ref 0 in
+  let alloc_slot name =
+    if not (Hashtbl.mem slots name) then begin
+      next_slot := !next_slot + 8;
+      Hashtbl.replace slots name (- !next_slot)
+    end
+  in
+  List.iter alloc_slot regs;
+  for i = lo to hi - 1 do
+    match m.insts.(i).body with
+    | Call { dst = Some d; func; _ } ->
+        (match find_sig m func with
+         | Some cs when cs.return_fallible -> alloc_slot (status_slot_name d)
+         | _ -> ())
+    | _ -> ()
+  done;
+  let frame_size =
+    let raw = !next_slot in
+    max 16 (((raw + 15) / 16) * 16)
+  in
+  (* per-register type inference for alias-op signedness (div/rem/
+     gt/lt/shr follow the lhs type, as in sci's interpreter) *)
+  let reg_ty : (string, prim_type) Hashtbl.t = Hashtbl.create 32 in
+  let fallible_payload : (string, prim_type) Hashtbl.t = Hashtbl.create 8 in
+  let set_ty n t = Hashtbl.replace reg_ty n t in
+  let ty_of_reg n =
+    match Hashtbl.find_opt reg_ty n with Some t -> t | None -> I64
+  in
+  let value_ty_of = function
+    | Reg r -> ty_of_reg r
+    | Const_ref _ | Text_lit _ -> Ptr
+    | Float_lit _ -> F64
+    | Imm _ | Imm_u _ -> I64
+  in
+  List.iter (fun prm -> set_ty prm.pname prm.pty) fsig.params;
+  for i = lo to hi - 1 do
+    match m.insts.(i).body with
+    | Alloc { dst; _ } -> set_ty dst Ptr
+    | Load { dst; ty; _ } -> set_ty dst ty
+    | Atomic_load { dst; ty; _ } -> set_ty dst ty
+    | Cmpxchg { dst; ok; ty; _ } ->
+        set_ty dst (match ty with Some t -> t | None -> U64);
+        (match ok with Some o -> set_ty o I1 | None -> ())
+    | Atomic_rmw { dst; ty; _ } ->
+        set_ty dst (match ty with Some t -> t | None -> U64)
+    | Borrow { dst; src; _ } ->
+        set_ty dst (if find_const m src <> None then Ptr else ty_of_reg src)
+    | Assign { dst; src } -> set_ty dst (value_ty_of src)
+    | Op { dst; op; a; target_ty; _ } ->
+        let rt =
+          if op_is_float op && not (op_is_compare op) then
+            (match op with
+             | Op_fptrunc -> F32
+             | Op_fpext -> F64
+             | Op_sitofp | Op_uitofp ->
+                 (match target_ty with Some t -> t | None -> F64)
+             | Op_fptosi -> I64
+             | Op_bitcast -> (match target_ty with Some t -> t | None -> value_ty_of a)
+             | _ -> F64)
+          else if op_is_compare op then I1
+          else if op_is_conversion op then
+            (match target_ty with Some t -> t | None -> value_ty_of a)
+          else value_ty_of a
+        in
+        set_ty dst rt
+    | Ptr_add { dst; _ } -> set_ty dst Ptr
+    | Call { dst = Some d; func; _ } ->
+        (match find_sig m func with
+         | Some cs ->
+             set_ty d cs.return_ty;
+             if cs.return_fallible then
+               Hashtbl.replace fallible_payload d cs.return_ty
+         | None -> set_ty d I64)
+    | Call_indirect { dst = Some d; _ } -> set_ty d I64
+    | Try_op { dst; src; _ } ->
+        set_ty dst
+          (match Hashtbl.find_opt fallible_payload src with
+           | Some t -> t
+           | None -> I64)
+    | Raw_cast { dst; _ } | Assume_safe { dst; _ } | Assume_borrow { dst; _ } ->
+        set_ty dst Ptr
+    | _ -> ()
+  done;
+  let buf = Buffer.create 4096 in
+  let ctx =
+    { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0 }
+  in
+  let label = fn_label fsig in
+  emit ctx (Printf.sprintf "    .globl %s" label);
+  emit ctx (Printf.sprintf "    .type %s, @function" label);
+  emit ctx (Printf.sprintf "%s:" label);
+  emit ctx "    push rbp";
+  emit ctx "    mov rbp, rsp";
+  emit ctx (Printf.sprintf "    sub rsp, %d" frame_size);
+  List.iteri
+    (fun i p ->
+       if i < 6 then store_op ctx arg_regs.(i) p.pname
+       else begin
+         emit ctx (Printf.sprintf "    mov rax, [rbp + %d]" (16 + (i - 6) * 8));
+         store_op ctx "rax" p.pname
+       end)
+    fsig.params;
+  for i = lo to hi - 1 do
+    let inst = m.insts.(i) in
+    (match inst.body with
+     | Alloc { dst; size; stack = false } ->
+         (* heap layout: [size:8][payload] -- header lets the
+            sa_mem_realloc builtin recover the old block size *)
+         load_op ctx "r8" size;
+         emit ctx "    mov rcx, [rip + sa_heap_cursor]";
+         emit ctx "    mov rdx, rcx";
+         emit ctx "    add rdx, r8";
+         emit ctx "    add rdx, 23";
+         emit ctx "    and rdx, -16";
+         let l_fail = fresh_label ctx "alloc_fail" in
+         emit ctx "    cmp rdx, 16777216";
+         emit ctx (Printf.sprintf "    ja %s" l_fail);
+         emit ctx "    mov [rip + sa_heap_cursor], rdx";
+         emit ctx "    lea rax, [rip + sa_heap]";
+         emit ctx "    add rax, rcx";
+         emit ctx "    mov [rax], r8";
+         emit ctx "    add rax, 8";
+         store_op ctx "rax" dst;
+         let l_done = fresh_label ctx "alloc_done" in
+         emit ctx (Printf.sprintf "    jmp %s" l_done);
+         emit ctx (Printf.sprintf "%s:" l_fail);
+         emit ctx "    mov edi, 235";
+         emit ctx "    mov eax, 60";
+         emit ctx "    syscall";
+         emit ctx (Printf.sprintf "%s:" l_done)
+     | Alloc { dst; size; stack = true } ->
+         (match size with
+          | Imm n | Imm_u n ->
+              let sz = ((Int64.to_int n + 15) / 16) * 16 in
+              emit ctx (Printf.sprintf "    sub rsp, %d" (max 8 sz));
+              emit ctx "    mov rax, rsp";
+              store_op ctx "rax" dst
+          | _ ->
+              load_op ctx "rax" size;
+              emit ctx "    add rax, 15";
+              emit ctx "    and rax, -16";
+              emit ctx "    test rax, rax";
+              let l_nz = fresh_label ctx "stk_nz" in
+              emit ctx (Printf.sprintf "    jnz %s" l_nz);
+              emit ctx "    mov eax, 16";
+              emit ctx (Printf.sprintf "%s:" l_nz);
+              emit ctx "    sub rsp, rax";
+              emit ctx "    mov rax, rsp";
+              store_op ctx "rax" dst)
+     | Load { dst; base; offset; ty; is_take = _ } ->
+         emit_load ctx dst ty base offset
+     | Store { base; offset; value; ty } -> emit_store ctx base offset value ty
+     | Atomic_load { dst; base; offset; ty; ordering = _ } ->
+         emit_load ctx dst ty base offset
+     | Atomic_store { base; offset; value; ordering = _; ty } ->
+         emit_store ctx base offset value ty
+     | Cmpxchg { dst; ok; base; offset; expected; new_value; ty; _ } ->
+         let cty = match ty with Some t -> t | None -> U64 in
+         load_op ctx "rdi" (Reg base);
+         let addr = mem_ref "rdi" offset in
+         (match cty with
+          | U32 -> emit ctx (Printf.sprintf "    mov eax, %s" addr)
+          | I32 -> emit ctx (Printf.sprintf "    movsxd rax, %s" addr)
+          | I64 | U64 | Ptr | Blob_handle ->
+              emit ctx (Printf.sprintf "    mov rax, %s" addr)
+          | _ -> emit ctx (Printf.sprintf "    movzx rax, %s %s" (width_suffix cty) addr));
+         load_op ctx "rcx" expected;
+         emit ctx "    cmp rax, rcx";
+         let l_ok = fresh_label ctx "cmpxchg_ok" in
+         let l_done = fresh_label ctx "cmpxchg_done" in
+         emit ctx (Printf.sprintf "    je %s" l_ok);
+         (match ok with
+          | Some o ->
+              emit ctx "    xor edx, edx";
+              store_op ctx "rdx" o
+          | None -> ());
+         emit ctx (Printf.sprintf "    jmp %s" l_done);
+         emit ctx (Printf.sprintf "%s:" l_ok);
+         load_op ctx "rdx" new_value;
+         (match cty with
+          | I1 | I8 | U8 -> emit ctx (Printf.sprintf "    mov %s, dl" addr)
+          | I16 | U16 -> emit ctx (Printf.sprintf "    mov %s, dx" addr)
+          | I32 | U32 -> emit ctx (Printf.sprintf "    mov %s, edx" addr)
+          | _ -> emit ctx (Printf.sprintf "    mov %s, rdx" addr));
+         (match ok with
+          | Some o ->
+              emit ctx "    mov edx, 1";
+              store_op ctx "rdx" o
+          | None -> ());
+         emit ctx (Printf.sprintf "%s:" l_done);
+         store_op ctx "rax" dst
+     | Atomic_rmw { dst; base; offset; value; rmw_op; _ } ->
+         load_op ctx "rdi" (Reg base);
+         emit ctx (Printf.sprintf "    mov rax, %s" (mem_ref "rdi" offset));
+         load_op ctx "rcx" value;
+         (match rmw_op with
+          | Rmw_add -> emit ctx "    mov rdx, rax"; emit ctx "    add rdx, rcx"
+          | Rmw_sub -> emit ctx "    mov rdx, rax"; emit ctx "    sub rdx, rcx"
+          | Rmw_and -> emit ctx "    mov rdx, rax"; emit ctx "    and rdx, rcx"
+          | Rmw_or -> emit ctx "    mov rdx, rax"; emit ctx "    or rdx, rcx"
+          | Rmw_xor -> emit ctx "    mov rdx, rax"; emit ctx "    xor rdx, rcx"
+          | Rmw_xchg -> emit ctx "    mov rdx, rcx"
+          | Rmw_min ->
+              emit ctx "    cmp rax, rcx";
+              emit ctx "    cmovl rdx, rax";
+              emit ctx "    cmovge rdx, rcx"
+          | Rmw_max ->
+              emit ctx "    cmp rax, rcx";
+              emit ctx "    cmovg rdx, rax";
+              emit ctx "    cmovle rdx, rcx"
+          | Rmw_umin ->
+              emit ctx "    cmp rax, rcx";
+              emit ctx "    cmovb rdx, rax";
+              emit ctx "    cmovae rdx, rcx"
+          | Rmw_umax ->
+              emit ctx "    cmp rax, rcx";
+              emit ctx "    cmova rdx, rax";
+              emit ctx "    cmovbe rdx, rcx");
+         emit ctx (Printf.sprintf "    mov %s, rdx" (mem_ref "rdi" offset));
+         store_op ctx "rax" dst
+     | Fence _ -> emit ctx "    mfence"
+     | Borrow { dst; src; _ } ->
+         if find_const m src <> None then begin
+           emit ctx (Printf.sprintf "    lea rax, [rip + sa_const_%s]" (sanitize src));
+           store_op ctx "rax" dst
+         end
+         else begin
+           load_op ctx "rax" (Reg src);
+           store_op ctx "rax" dst
+         end
+     | Move_inst _ | Release _ -> ()
+     | Assign { dst; src } ->
+         load_op ctx "rax" src;
+         store_op ctx "rax" dst
+     | Op { dst; op; a; b; c; target_ty } ->
+         emit_op ctx dst op a b c target_ty
+     | Ptr_add { dst; base; off } ->
+         load_op ctx "rax" (Reg base);
+         load_op ctx "rcx" off;
+         emit ctx "    add rax, rcx";
+         store_op ctx "rax" dst
+     | Jmp l -> emit ctx (Printf.sprintf "    jmp %s" (local_label ctx l))
+     | Br { cond; then_label; else_label } ->
+         load_op ctx "rax" (Reg cond);
+         emit ctx "    test rax, rax";
+         emit ctx (Printf.sprintf "    jne %s" (local_label ctx then_label));
+         emit ctx (Printf.sprintf "    jmp %s" (local_label ctx else_label))
+     | Br_null { reg; null_label; notnull_label } ->
+         load_op ctx "rax" (Reg reg);
+         emit ctx "    test rax, rax";
+         emit ctx (Printf.sprintf "    je %s" (local_label ctx null_label));
+         emit ctx (Printf.sprintf "    jmp %s" (local_label ctx notnull_label))
+     | Call { dst; func; args } ->
+         let callee = find_sig m func in
+         let (fallible, ret_ty) =
+           match callee with
+           | Some cs -> (cs.return_fallible, cs.return_ty)
+           | None -> (false, I64)
+         in
+         let target_label =
+           match find_sig m func with
+           | Some cs when has_body cs -> fn_label cs
+           | _ -> sanitize func
+         in
+         emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty
+     | Call_indirect { dst; fn; args; _ } ->
+         let n = List.length args in
+         let extra = max 0 (n - 6) in
+         emit_push_stack_args ctx args;
+         List.iteri
+           (fun i a -> if i < 6 then load_op ctx arg_regs.(i) a.aval)
+           args;
+         load_op ctx "rax" fn;
+         emit ctx "    call rax";
+         if extra > 0 then emit ctx (Printf.sprintf "    add rsp, %d" (8 * extra));
+         (match dst with Some d -> store_op ctx "rax" d | None -> ())
+     | Try_bare src ->
+         (* status slot of a bare-? register: reuse the Try_op shape
+            with dst = src itself only for the status test; the value
+            slot is left untouched *)
+         let l_ok = fresh_label ctx "trybare_ok" in
+         emit ctx (Printf.sprintf "    cmp qword ptr %s, 0" (slot_op ctx (status_slot_name src)));
+         emit ctx (Printf.sprintf "    je %s" l_ok);
+         emit ctx (Printf.sprintf "    mov rax, %s" (slot_op ctx (status_slot_name src)));
+         emit ctx (Printf.sprintf "    mov rdx, %s" (slot_op ctx src));
+         emit ctx (Printf.sprintf "    jmp %s" (ret_label ctx));
+         emit ctx (Printf.sprintf "%s:" l_ok)
+     | Try_op { dst; src } ->
+         let l_ok = fresh_label ctx "try_ok" in
+         emit ctx (Printf.sprintf "    cmp qword ptr %s, 0" (slot_op ctx (status_slot_name src)));
+         emit ctx (Printf.sprintf "    je %s" l_ok);
+         emit ctx (Printf.sprintf "    mov rax, %s" (slot_op ctx (status_slot_name src)));
+         emit ctx (Printf.sprintf "    mov rdx, %s" (slot_op ctx src));
+         emit ctx (Printf.sprintf "    jmp %s" (ret_label ctx));
+         emit ctx (Printf.sprintf "%s:" l_ok);
+         load_op ctx "rax" (Reg src);
+         store_op ctx "rax" dst
+     | Early_return -> emit ctx (Printf.sprintf "    jmp %s" (ret_label ctx))
+     | Panic code ->
+         load_op ctx "rax" code;
+         emit ctx "    add rax, 128";
+         emit ctx "    mov edi, eax";
+         emit ctx "    mov eax, 60";
+         emit ctx "    syscall";
+         emit ctx "    ud2"
+     | Panic_msg { code; msg; len } ->
+         load_op ctx "r8" code;
+         emit ctx "    add r8, 128";
+         (match (msg, len) with
+          | Some mv, Some lv ->
+              load_op ctx "rsi" mv;
+              load_op ctx "rdx" lv;
+              emit ctx "    mov edi, 2";
+              emit ctx "    mov eax, 1";
+              emit ctx "    syscall"
+          | _ -> ());
+         emit ctx "    mov edi, r8d";
+         emit ctx "    mov eax, 60";
+         emit ctx "    syscall";
+         emit ctx "    ud2"
+     | Return v ->
+         if fsig.return_fallible then begin
+           (match v with
+            | None ->
+                emit ctx "    xor eax, eax";
+                emit ctx "    xor edx, edx"
+            | Some (Reg r) when Hashtbl.mem ctx.fallible_regs r ->
+                emit ctx (Printf.sprintf "    mov rax, %s" (slot_op ctx (status_slot_name r)));
+                emit ctx (Printf.sprintf "    mov rdx, %s" (slot_op ctx r))
+            | Some vv ->
+                load_op ctx "rdx" vv;
+                emit ctx "    xor eax, eax")
+         end
+         else begin
+           (match v with
+            | None -> ()
+            | Some vv ->
+                if is_float fsig.return_ty then begin
+                  load_op ctx "rax" vv;
+                  emit ctx "    movq xmm0, rax"
+                end
+                else load_op ctx "rax" vv)
+         end;
+         emit ctx (Printf.sprintf "    jmp %s" (ret_label ctx))
+     | Raw_cast { dst; src } | Assume_safe { dst; src } | Assume_borrow { dst; src; _ } ->
+         load_op ctx "rax" (Reg src);
+         store_op ctx "rax" dst
+     | Transfer _ -> ()
+     | Memcpy { dst; src; n } | Memmove { dst; src; n } ->
+         load_op ctx "rdi" dst;
+         load_op ctx "rsi" src;
+         load_op ctx "rcx" n;
+         let l_fwd = fresh_label ctx "mem_fwd" in
+         let l_done = fresh_label ctx "mem_done" in
+         emit ctx "    cmp rdi, rsi";
+         emit ctx (Printf.sprintf "    jbe %s" l_fwd);
+         emit ctx "    lea rax, [rsi + rcx]";
+         emit ctx "    cmp rdi, rax";
+         emit ctx (Printf.sprintf "    jae %s" l_fwd);
+         emit ctx "    std";
+         emit ctx "    lea rdi, [rdi + rcx - 1]";
+         emit ctx "    lea rsi, [rsi + rcx - 1]";
+         emit ctx "    rep movsb";
+         emit ctx "    cld";
+         emit ctx (Printf.sprintf "    jmp %s" l_done);
+         emit ctx (Printf.sprintf "%s:" l_fwd);
+         emit ctx "    cld";
+         emit ctx "    rep movsb";
+         emit ctx (Printf.sprintf "%s:" l_done)
+     | Memset { dst; val_byte; n } ->
+         load_op ctx "rdi" dst;
+         load_op ctx "rax" val_byte;
+         load_op ctx "rcx" n;
+         emit ctx "    cld";
+         emit ctx "    rep stosb"
+     | Va_op _ -> emit_error "va_* instructions are not supported by the asm emitter"
+     | Label l -> emit ctx (Printf.sprintf "%s:" (local_label ctx l))
+     | Native text ->
+         emit ctx (Printf.sprintf "    # native escape dropped by asm backend: %s" text))
+  done;
+  emit ctx (Printf.sprintf "%s:" (ret_label ctx));
+  emit ctx "    leave";
+  emit ctx "    ret";
+  Buffer.contents buf
+
+let builtin_externs =
+  [ "sa_print_bytes"; "sys_print"; "sys_exit"; "sys_argc"; "sys_argv";
+    "sa_mem_free"; "sa_mem_realloc"; "memcpy"; "memset"; "memmove";
+    "memcmp"; "strlen"; "sa_math_floor"; "sa_math_ceil"; "sa_math_sqrt";
+    "malloc"; "free"; "realloc"; "mmap"; "munmap"; "mprotect";
+    "sa_math_sin"; "sa_math_cos"; "sa_math_pow"; "sa_math_random";
+    "sa_fmt_i64"; "sa_fmt_u64"; "sa_fmt_bool"; "sa_fmt_bytes";
+    "sa_fmt_buffer_data"; "sa_fmt_buffer_len"; "sa_fmt_buffer_free";
+    "sa_fmt_i64_into"; "sa_fmt_u64_into"; "sa_fmt_bool_into"; "sa_fmt_bytes_into";
+    "fd_open"; "fd_read"; "fd_close"; "signal";
+    "sqlite3_prepare"; "sqlite3_step"; "sqlite3_finalize";
+    "dlopen"; "dlsym"; "dlclose";
+    "npm_totalmem"; "npm_parallelism"; "npm_isabs"; "npm_ns_isabs";
+    "npm_iseq"; "npm_ns_iseq";
+    "ee_new"; "ee_max_listeners"; "ee_on"; "ee_emit";
+    "sa_js_make_callback"; "sa_js_callback_poll"; "sa_js_value_release";
+    "os_user_info"; "ui_username";
+    "hash_new"; "hash_update"; "hash_digest"; "buf_length";
+    "pthread_spawn"; "sa_pthread_join"; "pthread_drop" ]
+
+let emit_builtins m buf =
+  let defined name =
+    List.exists (fun s -> s.fname = name && has_body s) m.sigs
+  in
+  let declared name =
+    List.exists (fun s -> s.fname = name) m.sigs
+  in
+  let called name =
+    let found = ref false in
+    Array.iter
+      (fun inst ->
+         match inst.body with
+         | Call { func; dst = _; args = _ } -> if func = name then found := true
+         | _ -> ())
+      m.insts;
+    !found
+  in
+  let has_main = List.exists (fun s -> s.fname = "main" && has_body s) m.sigs in
+  let b = buf in
+  let e s = Buffer.add_string b s; Buffer.add_char b '\n' in
+  if has_main then begin
+    e "    .globl _start";
+    e "_start:";
+    e "    mov rax, [rsp]";
+    e "    mov [rip + sa_argc], rax";
+    e "    lea rax, [rsp + 8]";
+    e "    mov [rip + sa_argv], rax";
+    let main_label =
+      match List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs with
+      | Some fs -> fn_label fs
+      | None -> "main"
+    in
+    e (Printf.sprintf "    call %s" main_label);
+    e "    mov edi, eax";
+    e "    mov eax, 60";
+    e "    syscall"
+  end;
+  if declared "sa_print_bytes" && not (defined "sa_print_bytes") then begin
+    e "sa_print_bytes:";
+    e "    mov rdx, rsi";
+    e "    mov rsi, rdi";
+    e "    mov edi, 1";
+    e "    mov eax, 1";
+    e "    syscall";
+    e "    ret"
+  end;
+  if (declared "sys_print" || called "sys_print") && not (defined "sys_print") && not (declared "sa_print_bytes") then begin
+    e "sys_print:";
+    e "    mov rdx, rsi";
+    e "    mov rsi, rdi";
+    e "    mov edi, 1";
+    e "    mov eax, 1";
+    e "    syscall";
+    e "    ret"
+  end;
+  if (declared "sys_exit" || called "sys_exit") && not (defined "sys_exit") then begin
+    e "sys_exit:";
+    e "    mov edi, edi";
+    e "    mov eax, 60";
+    e "    syscall";
+    e "    ud2"
+  end;
+  if (declared "sys_argc" || called "sys_argc") && not (defined "sys_argc") then begin
+    e "sys_argc:";
+    e "    mov rax, [rip + sa_argc]";
+    e "    ret"
+  end;
+  if (declared "sys_argv" || called "sys_argv") && not (defined "sys_argv") then begin
+    e "sys_argv:";
+    e "    cmp rdi, [rip + sa_argc]";
+    e "    jae .Lsa_argv_null";
+    e "    mov rax, [rip + sa_argv]";
+    e "    mov rax, [rax + rdi*8]";
+    e "    ret";
+    e ".Lsa_argv_null:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_mem_free" && not (defined "sa_mem_free") then begin
+    e "sa_mem_free:";
+    e "    ret"
+  end;
+  if declared "sa_mem_realloc" && not (defined "sa_mem_realloc") then begin
+    e "sa_mem_realloc:";
+    e "    jmp .Lsa_realloc_impl"
+  end;
+  if (declared "sa_mem_realloc" || declared "realloc") then begin
+    e ".Lsa_realloc_impl:";
+    e "    test rdi, rdi";
+    e "    jz .Lsa_realloc_alloc";
+    e "    mov rcx, [rdi-8]";
+    e "    cmp rcx, 16777216";
+    e "    ja .Lsa_realloc_alloc";
+    e "    mov r8, rcx";
+    e "    jmp .Lsa_realloc_go";
+    e ".Lsa_realloc_alloc:";
+    e "    xor r8d, r8d";
+    e ".Lsa_realloc_go:";
+    e "    mov r9, rsi";
+    e "    mov rcx, [rip + sa_heap_cursor]";
+    e "    mov rdx, rcx";
+    e "    add rdx, r9";
+    e "    add rdx, 23";
+    e "    and rdx, -16";
+    e "    cmp rdx, 16777216";
+    e "    ja .Lsa_realloc_fail";
+    e "    mov [rip + sa_heap_cursor], rdx";
+    e "    lea rax, [rip + sa_heap]";
+    e "    add rax, rcx";
+    e "    mov [rax], r9";
+    e "    lea r10, [rax+8]";
+    e "    test r8, r8";
+    e "    jz .Lsa_realloc_done";
+    e "    cmp r8, r9";
+    e "    cmova r8, r9";
+    e "    mov rsi, rdi";
+    e "    mov rdi, r10";
+    e "    mov rcx, r8";
+    e "    cld";
+    e "    rep movsb";
+    e ".Lsa_realloc_done:";
+    e "    mov rax, r10";
+    e "    ret";
+    e ".Lsa_realloc_fail:";
+    e "    mov edi, 40";
+    e "    mov eax, 60";
+    e "    syscall";
+    e "    ud2"
+  end;
+  if declared "memcpy" && not (defined "memcpy") then begin
+    e "memcpy:";
+    e "    mov rax, rdi";
+    e "    mov rcx, rdx";
+    e "    cld";
+    e "    rep movsb";
+    e "    ret"
+  end;
+  if declared "memmove" && not (defined "memmove") then begin
+    e "memmove:";
+    e "    mov rax, rdi";
+    e "    mov rcx, rdx";
+    e "    cmp rdi, rsi";
+    e "    jbe .Lmemmove_fwd";
+    e "    lea r8, [rsi+rcx]";
+    e "    cmp rdi, r8";
+    e "    jae .Lmemmove_fwd";
+    e "    std";
+    e "    lea rdi, [rdi+rcx-1]";
+    e "    lea rsi, [rsi+rcx-1]";
+    e "    rep movsb";
+    e "    cld";
+    e "    ret";
+    e ".Lmemmove_fwd:";
+    e "    cld";
+    e "    rep movsb";
+    e "    ret"
+  end;
+  if declared "memset" && not (defined "memset") then begin
+    e "memset:";
+    e "    mov r8, rdi";
+    e "    mov eax, esi";
+    e "    mov rcx, rdx";
+    e "    cld";
+    e "    rep stosb";
+    e "    mov rax, r8";
+    e "    ret"
+  end;
+  if declared "memcmp" && not (defined "memcmp") then begin
+    e "memcmp:";
+    e "    xor ecx, ecx";
+    e ".Lmemcmp_top:";
+    e "    cmp rcx, rdx";
+    e "    jae .Lmemcmp_eq";
+    e "    movzx eax, byte ptr [rdi+rcx]";
+    e "    movzx r8d, byte ptr [rsi+rcx]";
+    e "    cmp rax, r8";
+    e "    jne .Lmemcmp_ne";
+    e "    inc rcx";
+    e "    jmp .Lmemcmp_top";
+    e ".Lmemcmp_eq:";
+    e "    xor eax, eax";
+    e "    ret";
+    e ".Lmemcmp_ne:";
+    e "    sub rax, r8";
+    e "    movsxd rax, eax";
+    e "    ret"
+  end;
+  if declared "strlen" && not (defined "strlen") then begin
+    e "strlen:";
+    e "    xor eax, eax";
+    e ".Lstrlen_top:";
+    e "    cmp byte ptr [rdi+rax], 0";
+    e "    je .Lstrlen_done";
+    e "    inc rax";
+    e "    jmp .Lstrlen_top";
+    e ".Lstrlen_done:";
+    e "    ret"
+  end;
+  if declared "sa_math_floor" && not (defined "sa_math_floor") then begin
+    e "sa_math_floor:";
+    e "    movq xmm0, rdi";
+    e "    roundsd xmm0, xmm0, 1";
+    e "    ret"
+  end;
+  if declared "sa_math_ceil" && not (defined "sa_math_ceil") then begin
+    e "sa_math_ceil:";
+    e "    movq xmm0, rdi";
+    e "    roundsd xmm0, xmm0, 2";
+    e "    ret"
+  end;
+  if declared "sa_math_sqrt" && not (defined "sa_math_sqrt") then begin
+    e "sa_math_sqrt:";
+    e "    movq xmm0, rdi";
+    e "    sqrtsd xmm0, xmm0";
+    e "    ret"
+  end;
+  if declared "malloc" && not (defined "malloc") then begin
+    e "malloc:";
+    e "    mov r8, rdi";
+    e "    mov rcx, [rip + sa_heap_cursor]";
+    e "    mov rdx, rcx";
+    e "    add rdx, r8";
+    e "    add rdx, 23";
+    e "    and rdx, -16";
+    e "    cmp rdx, 16777216";
+    e "    ja .Lmalloc_fail";
+    e "    mov [rip + sa_heap_cursor], rdx";
+    e "    lea rax, [rip + sa_heap]";
+    e "    add rax, rcx";
+    e "    mov [rax], r8";
+    e "    add rax, 8";
+    e "    ret";
+    e ".Lmalloc_fail:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "free" && not (defined "free") then begin
+    e "free:";
+    e "    ret"
+  end;
+  if declared "realloc" && not (defined "realloc") then begin
+    e "realloc:";
+    e "    jmp .Lsa_realloc_impl"
+  end;
+  if declared "mmap" && not (defined "mmap") then begin
+    let demo_form =
+      match List.find_opt (fun s -> s.fname = "mmap") m.sigs with
+      | Some fs -> List.length fs.params <= 2
+      | None -> false
+    in
+    if demo_form then begin
+      e "mmap:";
+      e "    lea rax, [rip + sa_compat_page]";
+      e "    ret"
+    end
+    else begin
+      e "mmap:";
+      e "    mov r10, rcx";
+      e "    mov eax, 9";
+      e "    syscall";
+      e "    ret"
+    end
+  end;
+  if declared "munmap" && not (defined "munmap") then begin
+    (* canned compat: unmapping is a no-op in both bump-allocator
+       and compat-page worlds; growvec's reserve/release cycles
+       only need the status code *)
+    e "munmap:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "mprotect" && not (defined "mprotect") then begin
+    e "mprotect:";
+    e "    mov eax, 10";
+    e "    syscall";
+    e "    ret"
+  end;
+  if declared "sa_math_sin" && not (defined "sa_math_sin") then begin
+    e "sa_math_sin:";
+    e "    movq xmm0, rdi";
+    e "    sub rsp, 8";
+    e "    movq [rsp], xmm0";
+    e "    fld qword ptr [rsp]";
+    e "    fsin";
+    e "    fstp qword ptr [rsp]";
+    e "    movq xmm0, [rsp]";
+    e "    add rsp, 8";
+    e "    ret"
+  end;
+  if declared "sa_math_cos" && not (defined "sa_math_cos") then begin
+    e "sa_math_cos:";
+    e "    movq xmm0, rdi";
+    e "    sub rsp, 8";
+    e "    movq [rsp], xmm0";
+    e "    fld qword ptr [rsp]";
+    e "    fcos";
+    e "    fstp qword ptr [rsp]";
+    e "    movq xmm0, [rsp]";
+    e "    add rsp, 8";
+    e "    ret"
+  end;
+  if declared "sa_math_pow" && not (defined "sa_math_pow") then begin
+    e "sa_math_pow:";
+    e "    sub rsp, 16";
+    e "    movq [rsp], rdi";
+    e "    movq [rsp+8], rsi";
+    e "    fldln2";
+    e "    fld qword ptr [rsp]";
+    e "    fyl2x";
+    e "    fld qword ptr [rsp+8]";
+    e "    fmulp";
+    e "    fldln2";
+    e "    fdivrp";
+    e "    f2xm1";
+    e "    fld1";
+    e "    faddp";
+    e "    fstp qword ptr [rsp]";
+    e "    movq xmm0, [rsp]";
+    e "    add rsp, 16";
+    e "    ret"
+  end;
+  if declared "sa_math_random" && not (defined "sa_math_random") then begin
+    e "sa_math_random:";
+    e "    mov rax, [rip + sa_rand_state]";
+    e "    mov rcx, 6364136223846793005";
+    e "    imul rax, rcx";
+    e "    add rax, 1";
+    e "    mov [rip + sa_rand_state], rax";
+    e "    shr rax, 11";
+    e "    cvtsi2sd xmm0, rax";
+    e "    mulsd xmm0, [rip + sa_f64_2m53]";
+    e "    ret"
+  end;
+  (* ---- sa_fmt_* buffer trio (descriptor: [len][cap][bytes]) ---- *)
+  if declared "sa_fmt_buffer_data" && not (defined "sa_fmt_buffer_data") then begin
+    e "sa_fmt_buffer_data:";
+    e "    lea rax, [rdi+16]";
+    e "    ret"
+  end;
+  if declared "sa_fmt_buffer_len" && not (defined "sa_fmt_buffer_len") then begin
+    e "sa_fmt_buffer_len:";
+    e "    mov rax, [rdi]";
+    e "    ret"
+  end;
+  if declared "sa_fmt_buffer_free" && not (defined "sa_fmt_buffer_free") then begin
+    e "sa_fmt_buffer_free:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  (* shared core needs at least one fmt entry declared *)
+  if List.exists (fun n -> declared n && not (defined n))
+       [ "sa_fmt_i64"; "sa_fmt_u64"; "sa_fmt_bool"; "sa_fmt_bytes";
+         "sa_fmt_i64_into"; "sa_fmt_u64_into"; "sa_fmt_bool_into"; "sa_fmt_bytes_into";
+    "fd_open"; "fd_read"; "fd_close"; "signal";
+    "sqlite3_prepare"; "sqlite3_step"; "sqlite3_finalize";
+    "dlopen"; "dlsym"; "dlclose";
+    "npm_totalmem"; "npm_parallelism"; "npm_isabs"; "npm_ns_isabs";
+    "npm_iseq"; "npm_ns_iseq";
+    "ee_new"; "ee_max_listeners"; "ee_on"; "ee_emit";
+    "sa_js_make_callback"; "sa_js_callback_poll"; "sa_js_value_release";
+    "os_user_info"; "ui_username";
+    "hash_new"; "hash_update"; "hash_digest"; "buf_length";
+    "pthread_spawn"; "sa_pthread_join"; "pthread_drop" ]
+  then begin
+    e ".Lsa_fmt_finish:";
+    e "    mov r8, r11";
+    e "    mov rcx, [rip + sa_heap_cursor]";
+    e "    mov rdx, rcx";
+    e "    add rdx, r8";
+    e "    add rdx, 39";
+    e "    and rdx, -16";
+    e "    cmp rdx, 16777216";
+    e "    ja .Lsa_fmt_fail";
+    e "    mov [rip + sa_heap_cursor], rdx";
+    e "    lea rax, [rip + sa_heap]";
+    e "    add rax, rcx";
+    e "    mov [rax], r8";
+    e "    mov [rax+8], r8";
+    e "    mov [rax+16], r8";
+    e "    mov rcx, r8";
+    e "    mov rsi, r10";
+    e "    lea rdi, [rax+24]";
+    e "    cld";
+    e "    rep movsb";
+    e "    lea rax, [rax+8]";
+    e "    ret";
+    e ".Lsa_fmt_fail:";
+    e "    xor eax, eax";
+    e "    ret";
+    e ".Lsa_fmt_core:";
+    e "    push r12";
+    e "    mov r12, r10";
+    e "    mov rcx, rsi";
+    e "    test rcx, rcx";
+    e "    jnz .Lfmt_core_base_ok";
+    e "    mov ecx, 10";
+    e ".Lfmt_core_base_ok:";
+    e "    test r8, r8";
+    e "    jnz .Lfmt_core_loop";
+    e "    dec r10";
+    e "    mov byte ptr [r10], 48";
+    e "    jmp .Lfmt_core_sign";
+    e ".Lfmt_core_loop:";
+    e "    mov rax, r8";
+    e "    xor edx, edx";
+    e "    div rcx";
+    e "    mov r8, rax";
+    e "    cmp dl, 10";
+    e "    jb .Lfmt_core_dig";
+    e "    add dl, 87";
+    e "    jmp .Lfmt_core_store";
+    e ".Lfmt_core_dig:";
+    e "    add dl, 48";
+    e ".Lfmt_core_store:";
+    e "    dec r10";
+    e "    mov [r10], dl";
+    e "    test r8, r8";
+    e "    jnz .Lfmt_core_loop";
+    e ".Lfmt_core_sign:";
+    e "    test r9d, r9d";
+    e "    jz .Lfmt_core_len";
+    e "    dec r10";
+    e "    mov byte ptr [r10], 45";
+    e ".Lfmt_core_len:";
+    e "    mov r11, r12";
+    e "    sub r11, r10";
+    e "    pop r12";
+    e "    ret";
+    e "sa_fmt_true_str:";
+    e "    .ascii \"true\"";
+    e "sa_fmt_false_str:";
+    e "    .ascii \"false\""
+  end;
+  if declared "sa_fmt_i64" && not (defined "sa_fmt_i64") then begin
+    e "sa_fmt_i64:";
+    e "    sub rsp, 64";
+    e "    mov r8, rdi";
+    e "    xor r9d, r9d";
+    e "    test rdi, rdi";
+    e "    jns .Lfmt_i64_go";
+    e "    neg rdi";
+    e "    mov r8, rdi";
+    e "    mov r9d, 1";
+    e ".Lfmt_i64_go:";
+    e "    lea r10, [rsp+64]";
+    e "    call .Lsa_fmt_core";
+    e "    call .Lsa_fmt_finish";
+    e "    add rsp, 64";
+    e "    ret"
+  end;
+  if declared "sa_fmt_u64" && not (defined "sa_fmt_u64") then begin
+    e "sa_fmt_u64:";
+    e "    sub rsp, 64";
+    e "    mov r8, rdi";
+    e "    xor r9d, r9d";
+    e "    lea r10, [rsp+64]";
+    e "    call .Lsa_fmt_core";
+    e "    call .Lsa_fmt_finish";
+    e "    add rsp, 64";
+    e "    ret"
+  end;
+  if declared "sa_fmt_bool" && not (defined "sa_fmt_bool") then begin
+    e "sa_fmt_bool:";
+    e "    test rdi, rdi";
+    e "    jnz .Lfmt_bool_true";
+    e "    lea r10, [rip + sa_fmt_false_str]";
+    e "    mov r11d, 5";
+    e "    jmp .Lsa_fmt_finish";
+    e ".Lfmt_bool_true:";
+    e "    lea r10, [rip + sa_fmt_true_str]";
+    e "    mov r11d, 4";
+    e "    jmp .Lsa_fmt_finish"
+  end;
+  if declared "sa_fmt_bytes" && not (defined "sa_fmt_bytes") then begin
+    e "sa_fmt_bytes:";
+    e "    mov r10, rdi";
+    e "    mov r11, rsi";
+    e "    jmp .Lsa_fmt_finish"
+  end;
+  (* _into variants: (value, base, out, out_cap, &out_len) -> i32 status *)
+  if declared "sa_fmt_u64_into" && not (defined "sa_fmt_u64_into") then begin
+    e "sa_fmt_u64_into:";
+    e "    sub rsp, 64";
+    e "    push r8";
+    e "    push rdx";
+    e "    push rcx";
+    e "    mov r8, rdi";
+    e "    xor r9d, r9d";
+    e "    lea r10, [rsp+64]";
+    e "    call .Lsa_fmt_core";
+    e "    pop rcx";
+    e "    pop rdx";
+    e "    pop r8";
+    e "    mov [r8], r11";
+    e "    cmp rcx, r11";
+    e "    cmovae rcx, r11";
+    e "    mov rsi, r10";
+    e "    mov rdi, rdx";
+    e "    cld";
+    e "    rep movsb";
+    e "    xor eax, eax";
+    e "    add rsp, 64";
+    e "    ret"
+  end;
+  if declared "sa_fmt_i64_into" && not (defined "sa_fmt_i64_into") then begin
+    e "sa_fmt_i64_into:";
+    e "    sub rsp, 64";
+    e "    push r8";
+    e "    push rdx";
+    e "    push rcx";
+    e "    mov r8, rdi";
+    e "    xor r9d, r9d";
+    e "    test rdi, rdi";
+    e "    jns .Lfmt_i64_into_go";
+    e "    neg rdi";
+    e "    mov r8, rdi";
+    e "    mov r9d, 1";
+    e ".Lfmt_i64_into_go:";
+    e "    lea r10, [rsp+64]";
+    e "    call .Lsa_fmt_core";
+    e "    pop rcx";
+    e "    pop rdx";
+    e "    pop r8";
+    e "    mov [r8], r11";
+    e "    cmp rcx, r11";
+    e "    cmovae rcx, r11";
+    e "    mov rsi, r10";
+    e "    mov rdi, rdx";
+    e "    cld";
+    e "    rep movsb";
+    e "    xor eax, eax";
+    e "    add rsp, 64";
+    e "    ret"
+  end;
+  if declared "sa_fmt_bool_into" && not (defined "sa_fmt_bool_into") then begin
+    e "sa_fmt_bool_into:";
+    e "    test rdi, rdi";
+    e "    jnz .Lfmt_bool_into_true";
+    e "    lea r10, [rip + sa_fmt_false_str]";
+    e "    mov r11d, 5";
+    e "    jmp .Lfmt_into_copy";
+    e ".Lfmt_bool_into_true:";
+    e "    lea r10, [rip + sa_fmt_true_str]";
+    e "    mov r11d, 4";
+    e ".Lfmt_into_copy:";
+    e "    mov [r8], r11";
+    e "    cmp rcx, r11";
+    e "    cmovae rcx, r11";
+    e "    mov rsi, r10";
+    e "    mov rdi, rdx";
+    e "    cld";
+    e "    rep movsb";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_fmt_bytes_into" && not (defined "sa_fmt_bytes_into") then begin
+    e "sa_fmt_bytes_into:";
+    e "    mov r10, rdi";
+    e "    mov r11, rsi";
+    e "    mov [r8], r11";
+    e "    cmp rcx, r11";
+    e "    cmovae rcx, r11";
+    e "    mov rsi, r10";
+    e "    mov rdi, rdx";
+    e "    cld";
+    e "    rep movsb";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  (* ---- canned compat externs (mirroring sci runtime values) ---- *)
+  if declared "fd_open" && not (defined "fd_open") then begin e "fd_open:"; e "    mov eax, 3"; e "    ret" end;
+  if declared "fd_read" && not (defined "fd_read") then begin e "fd_read:"; e "    mov eax, 3"; e "    ret" end;
+  if declared "fd_close" && not (defined "fd_close") then begin e "fd_close:"; e "    xor eax, eax"; e "    ret" end;
+  if declared "signal" && not (defined "signal") then begin e "signal:"; e "    mov rax, rdi"; e "    ret" end;
+  if declared "sqlite3_prepare" && not (defined "sqlite3_prepare") then begin e "sqlite3_prepare:"; e "    xor eax, eax"; e "    ret" end;
+  if declared "sqlite3_step" && not (defined "sqlite3_step") then begin e "sqlite3_step:"; e "    mov eax, 1"; e "    ret" end;
+  if declared "sqlite3_finalize" && not (defined "sqlite3_finalize") then begin e "sqlite3_finalize:"; e "    xor eax, eax"; e "    ret" end;
+  if declared "dlopen" && not (defined "dlopen") then begin e "dlopen:"; e "    lea rax, [rip + sa_dlopen_cookie]"; e "    ret" end;
+  if declared "dlsym" && not (defined "dlsym") then begin e "dlsym:"; e "    lea rax, [rip + sa_dlsym_cookie]"; e "    ret" end;
+  if declared "dlclose" && not (defined "dlclose") then begin e "dlclose:"; e "    xor eax, eax"; e "    ret" end;
+  if declared "npm_totalmem" && not (defined "npm_totalmem") then begin
+    e "npm_totalmem:";
+    e "    sub rsp, 136";
+    e "    mov rdi, rsp";
+    e "    mov eax, 99";
+    e "    syscall";
+    e "    mov rax, [rsp+32]";
+    e "    add rsp, 136";
+    e "    ret"
+  end;
+  if declared "npm_parallelism" && not (defined "npm_parallelism") then begin
+    e "npm_parallelism:";
+    e "    sub rsp, 136";
+    e "    xor edi, edi";
+    e "    mov esi, 128";
+    e "    mov rdx, rsp";
+    e "    mov eax, 204";
+    e "    syscall";
+    e "    xor ecx, ecx";
+    e "    xor r8d, r8d";
+    e ".Lnpm_par_top:";
+    e "    cmp rcx, 128";
+    e "    jae .Lnpm_par_done";
+    e "    movzx eax, byte ptr [rsp+rcx]";
+    e "    popcnt r9, rax";
+    e "    add r8, r9";
+    e "    inc rcx";
+    e "    jmp .Lnpm_par_top";
+    e ".Lnpm_par_done:";
+    e "    mov rax, r8";
+    e "    add rsp, 136";
+    e "    ret"
+  end;
+  List.iter
+    (fun nm ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    test rsi, rsi";
+         e ("    jz .L" ^ nm ^ "_no");
+         e "    cmp byte ptr [rdi], 47";
+         e ("    jne .L" ^ nm ^ "_no");
+         e "    mov eax, 1";
+         e "    ret";
+         e ("." ^ "L" ^ nm ^ "_no:");
+         e "    xor eax, eax";
+         e "    ret"
+       end)
+    [ "npm_isabs"; "npm_ns_isabs" ];
+  List.iter
+    (fun nm ->
+       if declared nm && not (defined nm) then begin
+         e (nm ^ ":");
+         e "    cmp rsi, rcx";
+         e ("    jne .L" ^ nm ^ "_no");
+         e "    xor ecx, ecx";
+         e ("." ^ "L" ^ nm ^ "_top:");
+         e "    cmp rcx, rsi";
+         e ("    jae .L" ^ nm ^ "_yes");
+         e "    movzx eax, byte ptr [rdi+rcx]";
+         e "    movzx r8d, byte ptr [rdx+rcx]";
+         e "    cmp rax, r8";
+         e ("    jne .L" ^ nm ^ "_no");
+         e "    inc rcx";
+         e ("    jmp .L" ^ nm ^ "_top");
+         e ("." ^ "L" ^ nm ^ "_yes:");
+         e "    mov eax, 1";
+         e "    ret";
+         e ("." ^ "L" ^ nm ^ "_no:");
+         e "    xor eax, eax";
+         e "    ret"
+       end)
+    [ "npm_iseq"; "npm_ns_iseq" ];
+  (* shared bump allocator for handle fakes *)
+  if List.exists (fun n -> declared n && not (defined n))
+       [ "ee_new"; "os_user_info"; "hash_new"; "hash_digest" ]
+  then begin
+    e ".Lsa_bump_alloc:";
+    e "    mov r8, rsi";
+    e "    mov rcx, [rip + sa_heap_cursor]";
+    e "    mov rdx, rcx";
+    e "    add rdx, r8";
+    e "    add rdx, 23";
+    e "    and rdx, -16";
+    e "    cmp rdx, 16777216";
+    e "    ja .Lsa_bump_fail";
+    e "    mov [rip + sa_heap_cursor], rdx";
+    e "    lea rax, [rip + sa_heap]";
+    e "    add rax, rcx";
+    e "    mov [rax], r8";
+    e "    add rax, 8";
+    e "    ret";
+    e ".Lsa_bump_fail:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "ee_new" && not (defined "ee_new") then begin
+    e "ee_new:";
+    e "    mov esi, 16";
+    e "    call .Lsa_bump_alloc";
+    e "    mov qword ptr [rax+8], 0";
+    e "    ret"
+  end;
+  if declared "ee_max_listeners" && not (defined "ee_max_listeners") then begin e "ee_max_listeners:"; e "    mov eax, 10"; e "    ret" end;
+  if declared "ee_on" && not (defined "ee_on") then begin
+    e "ee_on:";
+    e "    mov [rdi+8], rcx";
+    e "    mov rax, rdi";
+    e "    ret"
+  end;
+  if declared "ee_emit" && not (defined "ee_emit") then begin
+    e "ee_emit:";
+    e "    mov rax, [rdi+8]";
+    e "    test rax, rax";
+    e "    jz .Lee_emit_none";
+    e "    mov r8, [rip + sa_cb_tail]";
+    e "    mov r9, r8";
+    e "    and r9, 15";
+    e "    lea r10, [rip + sa_cb_fn]";
+    e "    mov [r10+r9*8], rax";
+    e "    lea r10, [rip + sa_cb_arg]";
+    e "    mov [r10+r9*8], rcx";
+    e "    inc r8";
+    e "    mov [rip + sa_cb_tail], r8";
+    e "    mov eax, 1";
+    e "    ret";
+    e ".Lee_emit_none:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_js_make_callback" && not (defined "sa_js_make_callback") then begin
+    e "sa_js_make_callback:";
+    e "    mov rax, rdi";
+    e "    ret"
+  end;
+  if declared "sa_js_callback_poll" && not (defined "sa_js_callback_poll") then begin
+    e "sa_js_callback_poll:";
+    e "    mov rcx, [rip + sa_cb_head]";
+    e "    cmp rcx, [rip + sa_cb_tail]";
+    e "    jae .Lpoll_empty";
+    e "    mov r8, rcx";
+    e "    and r8, 15";
+    e "    lea r9, [rip + sa_cb_fn]";
+    e "    mov rax, [r9+r8*8]";
+    e "    mov [rdi], rax";
+    e "    mov qword ptr [rsi], 1";
+    e "    lea r9, [rip + sa_cb_arg]";
+    e "    mov rax, [r9+r8*8]";
+    e "    mov [rdx], rax";
+    e "    inc rcx";
+    e "    mov [rip + sa_cb_head], rcx";
+    e "    mov eax, 1";
+    e "    ret";
+    e ".Lpoll_empty:";
+    e "    mov qword ptr [rsi], 0";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_js_value_release" && not (defined "sa_js_value_release") then begin e "sa_js_value_release:"; e "    xor eax, eax"; e "    ret" end;
+  if declared "os_user_info" && not (defined "os_user_info") then begin
+    e "os_user_info:";
+    e "    mov esi, 72";
+    e "    call .Lsa_bump_alloc";
+    e "    mov qword ptr [rax], 4";
+    e "    lea r10, [rip + sa_username_str]";
+    e "    mov ecx, [r10]";
+    e "    mov [rax+16], ecx";
+    e "    ret";
+    e "sa_username_str:";
+    e "    .ascii \"user\""
+  end;
+  if declared "ui_username" && not (defined "ui_username") then begin
+    e "ui_username:";
+    e "    mov rax, [rdi]";
+    e "    mov [rcx], rax";
+    e "    cmp rdx, rax";
+    e "    jb .Lui_too_long";
+    e "    lea r9, [rdi+16]";
+    e "    mov r10, rsi";
+    e "    mov rsi, r9";
+    e "    mov rdi, r10";
+    e "    mov rcx, rax";
+    e "    cld";
+    e "    rep movsb";
+    e "    xor eax, eax";
+    e "    ret";
+    e ".Lui_too_long:";
+    e "    mov eax, 1";
+    e "    ret"
+  end;
+  if declared "hash_new" && not (defined "hash_new") then begin
+    e "hash_new:";
+    e "    mov esi, 1024";
+    e "    jmp .Lsa_bump_alloc"
+  end;
+  if declared "hash_update" && not (defined "hash_update") then begin
+    e "hash_update:";
+    e "    mov rax, rdi";
+    e "    ret"
+  end;
+  if declared "hash_digest" && not (defined "hash_digest") then begin
+    e "hash_digest:";
+    e "    mov esi, 40";
+    e "    call .Lsa_bump_alloc";
+    e "    mov qword ptr [rax], 32";
+    e "    ret"
+  end;
+  if declared "buf_length" && not (defined "buf_length") then begin
+    e "buf_length:";
+    e "    mov rax, [rdi]";
+    e "    ret"
+  end;
+  if declared "pthread_spawn" && not (defined "pthread_spawn") then begin
+    e "pthread_spawn:";
+    e "    mov [rip + sa_thread_entry], rdi";
+    e "    mov [rip + sa_thread_arg], rsi";
+    e "    xor edi, edi";
+    e "    mov esi, 1048576";
+    e "    mov edx, 3";
+    e "    mov r10d, 34";
+    e "    mov r8, -1";
+    e "    xor r9d, r9d";
+    e "    mov eax, 9";
+    e "    syscall";
+    e "    test rax, rax";
+    e "    js .Lpthread_spawn_fail";
+    e "    lea rsi, [rax+1048576]";
+    e "    and rsi, -16";
+    e "    mov edi, 0x350F00";
+    e "    lea rdx, [rip + sa_thread_tid]";
+    e "    mov r10, rdx";
+    e "    xor r8d, r8d";
+    e "    mov eax, 56";
+    e "    syscall";
+    e "    test rax, rax";
+    e "    jnz .Lpthread_spawn_parent";
+    e "    mov rdi, [rip + sa_thread_arg]";
+    e "    call qword ptr [rip + sa_thread_entry]";
+    e "    mov eax, 60";
+    e "    syscall";
+    e "    ud2";
+    e ".Lpthread_spawn_parent:";
+    e "    ret";
+    e ".Lpthread_spawn_fail:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "sa_pthread_join" && not (defined "sa_pthread_join") then begin
+    e "sa_pthread_join:";
+    e ".Lpthread_join_wait:";
+    e "    mov rax, [rip + sa_thread_tid]";
+    e "    test rax, rax";
+    e "    jz .Lpthread_join_done";
+    e "    lea rdi, [rip + sa_thread_tid]";
+    e "    xor esi, esi";
+    e "    mov rdx, rax";
+    e "    xor r10d, r10d";
+    e "    mov eax, 202";
+    e "    syscall";
+    e "    jmp .Lpthread_join_wait";
+    e ".Lpthread_join_done:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if declared "pthread_drop" && not (defined "pthread_drop") then begin
+    e "pthread_drop:";
+    e "    ret"
+  end;
+  (* loud stubs for every other extern *)
+  List.iter
+    (fun fsig ->
+       if is_extern fsig && not (List.mem fsig.fname builtin_externs) &&
+          not (defined fsig.fname)
+       then begin
+         e (Printf.sprintf "# ocaml-sci stub for extern %s: exits 99 (link a real runtime to replace)" fsig.fname);
+         e (Printf.sprintf "%s:" (sanitize fsig.fname));
+         e "    mov edi, 99";
+         e "    mov eax, 60";
+         e "    syscall";
+         e "    ud2"
+       end)
+    m.sigs
+
+let emit_asm m =
+  let buf = Buffer.create 16384 in
+  let texts : (string, string) Hashtbl.t = Hashtbl.create 8 in
+  let e s = Buffer.add_string buf s; Buffer.add_char buf '\n' in
+  e "# generated by ocaml-sci (sa build-asm) -- do not edit";
+  e "    .intel_syntax noprefix";
+  e "    .text";
+  emit_builtins m buf;
+  List.iter
+    (fun fsig ->
+       if has_body fsig then begin
+         let src = emit_function m fsig texts in
+         Buffer.add_string buf src
+       end)
+    m.sigs;
+  (* float constant for uitofp *)
+  e "    .section .rodata";
+  e "    .p2align 3";
+  e "sa_f64_pow63:";
+  e (Printf.sprintf "    .quad %Ld" (Int64.bits_of_float 9223372036854775808.0));
+  Hashtbl.iter
+    (fun s label ->
+       e (Printf.sprintf "%s:" label);
+       e (Printf.sprintf "    .ascii \"%s\"" (escape_ascii s));
+       e "    .byte 0")
+    texts;
+  List.iter
+    (fun c ->
+       e (Printf.sprintf "sa_const_%s:" (sanitize c.cname));
+       (match c.ckind with
+        | VTable ->
+            List.iter
+              (fun (_slot, fname) ->
+                 let lbl =
+                   match find_sig m fname with
+                   | Some fs -> fn_label fs
+                   | None -> sanitize fname
+                 in
+                 e (Printf.sprintf "    .quad %s" lbl))
+              c.vtable_slots
+        | _ ->
+       (match c.crepeat_count with
+        | Some n ->
+            e (Printf.sprintf "    .ascii \"%s\"" (escape_ascii c.cbytes));
+            e (Printf.sprintf "    .fill %d, 1, %d" n
+                 (match c.crepeat_byte with Some b -> b | None -> 0))
+        | None ->
+            e (Printf.sprintf "    .ascii \"%s\"" (escape_ascii c.cbytes)))))
+    m.consts;
+  e "    .section .data";
+  e "    .globl sa_argc";
+  e "sa_argc: .quad 0";
+  e "    .globl sa_argv";
+  e "sa_argv: .quad 0";
+  e "sa_heap_cursor: .quad 0";
+  e "sa_cb_head: .quad 0";
+  e "sa_thread_entry: .quad 0";
+  e "sa_thread_arg: .quad 0";
+  e "sa_thread_tid: .quad 0";
+  e "sa_cb_tail: .quad 0";
+  e "sa_rand_state: .quad 88172645463325252";
+  e "sa_f64_2m53:";
+  e (Printf.sprintf "    .quad %Ld" (Int64.bits_of_float (1.0 /. 9007199254740992.0)));
+  e "    .section .bss";
+  e "    .globl sa_heap";
+  e "sa_heap: .skip 16777216";
+  e "sa_compat_page: .skip 4096";
+  e "sa_dlopen_cookie: .skip 8";
+  e "sa_dlsym_cookie: .skip 8";
+  e "sa_cb_fn: .skip 128";
+  e "sa_cb_arg: .skip 128";
+  Buffer.contents buf

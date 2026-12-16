@@ -1,0 +1,421 @@
+(* [sa] command line driver for ocaml-sci.
+
+   Supported surface (host-native commands over .sa text; see
+   docs/MIGRATION.md for the full sci command inventory and what is
+   deliberately not ported yet):
+
+     sa check <file.sa> [--emit-sab <path>]   flatten + verify only
+     sa run <file.sa> [args...] [--gas N]     interpret via the in-process VM
+     sa build-asm <file.sa> [-o out.s]        x86-64 GNU as output
+     sa build-js <file.sa> [-o out.mjs] [--format esm|cjs]
+     sa build-ll <file.sa> [-o out.ll]        LLVM IR text (scalar subset)
+     sa build-wasm <file.sa> [-o out.wasm]    WebAssembly binary (subset)
+     sa build-c <file.sa>                     deferred (sci emit_c port)
+     sa layout --name N --fields a:u32,b:f64 [--format text|json] [--target 64]
+     sa explain <trap-code-or-name>
+     sa test <file.sa> [--list] [--filter sub]
+     sa sab-disasm <file.sab>                 deferred (SAB phase 3)
+     sa version | --version | help / --help
+
+   Global flag: --json (structured TrapReport JSON on stderr). *)
+
+let version_string = "ocaml-sci 0.1.0"
+
+let usage =
+  "usage: sa <command> [options]\n\
+  \n\
+  commands:\n\
+  \  check <file.sa> [--emit-sab <path>]      flatten + verify (.sa)\n\
+  \  run <file.sa> [args...] [--gas N]        interpret the program\n\
+  \  build-asm <file.sa> [-o out.s]           x86-64 GNU assembler output\n\
+  \  build-js <file.sa> [-o out.mjs] [--format esm|cjs]\n\
+  \  build-ll <file.sa> [-o out.ll]           LLVM IR text\n\
+  \  build-wasm <file.sa> [-o out.wasm]       WebAssembly binary\n\
+  \  build-c <file.sa> [-o out.c]             deferred\n\
+  \  test <file.sa> [--list] [--filter SUB]   run @test functions\n\
+  \  layout --name N --fields a:u32,b:f64     struct layout as #def dict\n\
+  \  explain <code-or-name>                    explain a trap code\n\
+  \  sab-disasm <file.sab>                     deferred (SAB phase 3)\n\
+  \  version | help\n\
+  \n\
+  global: --json  (structured diagnostics)\n"
+
+let json_mode = ref false
+
+let print_trap r =
+  if !json_mode then
+    Printf.eprintf "%s\n%!" (Trap.trap_json r)
+  else
+    Printf.eprintf "error[%s]: %s\n%!" (Trap.name r.Trap.trap) r.Trap.message;
+  if not !json_mode then
+    (match r.Trap.register with
+     | Some reg -> Printf.eprintf "  register: %s\n%!" reg
+     | None -> ());
+  ()
+
+let write_file path content =
+  let oc = open_out_bin path in
+  output_string oc content;
+  close_out oc
+
+let read_file path =
+  let ic =
+    try open_in_bin path with
+    | Sys_error msg ->
+        Printf.eprintf "error: cannot open '%s': %s\n%!" path msg;
+        exit 1
+  in
+  let len = in_channel_length ic in
+  let s = really_input_string ic len in
+  close_in ic;
+  s
+
+let load_and_verify path =
+  let m = Compile.load_path path in
+  let gas = Compile.verify m in
+  (m, gas)
+
+let replace_extension path ext =
+  let n = String.length path in
+  if n > 3 && String.sub path (n - 3) 3 = ".sa" then
+    String.sub path 0 (n - 3) ^ ext
+  else path ^ ext
+
+let split_options args =
+  (* returns (opts assoc, positionals) recognising -o/--out, --format,
+     --name, --fields, --target, --filter, --emit-sab, --gas *)
+  let value_opts = ref [] in
+  let flags = ref [] in
+  let pos = ref [] in
+  let rec go = function
+    | [] -> ()
+    | "--" :: rest ->
+        List.iter (fun x -> pos := x :: !pos) rest
+    | "-o" :: v :: rest ->
+        value_opts := ("o", v) :: !value_opts; go rest
+    | "--out" :: v :: rest ->
+        value_opts := ("o", v) :: !value_opts; go rest
+    | "--format" :: v :: rest ->
+        value_opts := ("format", v) :: !value_opts; go rest
+    | "--name" :: v :: rest ->
+        value_opts := ("name", v) :: !value_opts; go rest
+    | "--fields" :: v :: rest ->
+        value_opts := ("fields", v) :: !value_opts; go rest
+    | "--target" :: v :: rest ->
+        value_opts := ("target", v) :: !value_opts; go rest
+    | "--filter" :: v :: rest ->
+        value_opts := ("filter", v) :: !value_opts; go rest
+    | "--emit-sab" :: v :: rest ->
+        value_opts := ("emit-sab", v) :: !value_opts; go rest
+    | "--gas" :: v :: rest ->
+        value_opts := ("gas", v) :: !value_opts; go rest
+    | "--list" :: rest -> flags := "list" :: !flags; go rest
+    | "--dump-ir" :: rest -> flags := "dump-ir" :: !flags; go rest
+    | x :: rest -> pos := x :: !pos; go rest
+  in
+  go args;
+  (!value_opts, !flags, List.rev !pos)
+
+let opt_value opts key =
+  let rec go = function [] -> None | (k, v) :: r -> if k = key then Some v else go r in
+  go opts
+
+let file_arg pos cmd =
+  match pos with
+  | [] ->
+      Printf.eprintf "error: %s requires a file argument\n%!" cmd;
+      Printf.eprintf "%s%!" usage;
+      exit 2
+  | f :: _ -> f
+
+let do_check opts flags pos =
+  let path = file_arg pos "check" in
+  let m = Compile.load_path path in
+  if List.mem "dump-ir" flags then
+    Array.iteri
+      (fun i inst ->
+         Printf.printf "%d: %s [%s]\n%!" i inst.Syntax.raw_text inst.Syntax.origin_file)
+      m.Syntax.insts;
+  let gas = Compile.verify m in
+  (match opt_value opts "emit-sab" with
+   | Some out -> ignore (Sab.encode m); ignore out
+   | None -> ());
+  if !json_mode then
+    Printf.printf
+      "{\"file\":\"%s\",\"ok\":true,\"instructions\":%d,\"gas\":%d,\"trap\":null}\n%!"
+      (Trap.json_escape path) (Array.length m.Syntax.insts) gas
+  else
+    Printf.printf "%s: OK (%d instructions, gas %d)\n%!" path
+      (Array.length m.Syntax.insts) gas;
+  0
+
+let do_run opts pos =
+  let path = file_arg pos "run" in
+  let prog_args = match pos with _ :: r -> r | [] -> [] in
+  let gas_limit =
+    match opt_value opts "gas" with
+    | Some n -> Some (int_of_string n)
+    | None -> None
+  in
+  let m = Compile.load_path path in
+  ignore (Compile.verify m);
+  let stdout_cb s = print_string s; flush stdout in
+  let stderr_cb s = output_string stderr s; flush stderr in
+  Interp.run_module m ~argv:prog_args ~gas_limit ~stdout:stdout_cb
+    ~stderr:stderr_cb
+
+let do_build_asm opts pos =
+  let path = file_arg pos "build-asm" in
+  let (m, _gas) = load_and_verify path in
+  let out =
+    match opt_value opts "o" with
+    | Some o -> o
+    | None -> replace_extension path ".s"
+  in
+  let src = Emit_asm.emit_asm m in
+  write_file out src;
+  0
+
+let do_build_js opts pos =
+  let path = file_arg pos "build-js" in
+  let (m, _gas) = load_and_verify path in
+  let format =
+    match opt_value opts "format" with
+    | Some "cjs" -> `Cjs
+    | Some "esm" | None -> `Esm
+    | Some other ->
+        Printf.eprintf "error: unknown --format '%s' (esm|cjs)\n%!" other;
+        exit 2
+  in
+  let out =
+    match opt_value opts "o" with
+    | Some o -> o
+    | None -> replace_extension path (if format = `Cjs then ".cjs" else ".mjs")
+  in
+  (try
+     let src = Emit_js.emit_js m ~format in
+     write_file out src
+   with Emit_js.Emit_error msg ->
+     Printf.eprintf "error: build-js: %s\n%!" msg;
+     exit 1);
+  0
+
+let do_build_ll opts pos =
+  let path = file_arg pos "build-ll" in
+  let (m, _gas) = load_and_verify path in
+  let out =
+    match opt_value opts "o" with
+    | Some o -> o
+    | None -> replace_extension path ".ll"
+  in
+  (try write_file out (Emit_llvm.emit_llvm m)
+   with Emit_llvm.Emit_error msg ->
+     Printf.eprintf "error: build-ll: %s\n%!" msg;
+     exit 1);
+  0
+
+let do_build_wasm opts pos =
+  let path = file_arg pos "build-wasm" in
+  let (m, _gas) = load_and_verify path in
+  let out =
+    match opt_value opts "o" with
+    | Some o -> o
+    | None -> replace_extension path ".wasm"
+  in
+  (try write_file out (Emit_wasm.emit_wasm m)
+   with Emit_wasm.Emit_error msg ->
+     Printf.eprintf "error: build-wasm: %s\n%!" msg;
+     exit 1);
+  0
+
+let do_build_c opts pos =
+  ignore opts;
+  ignore (file_arg pos "build-c");
+  Printf.eprintf
+    "error: build-c is deferred in ocaml-sci (SA->C backend port is phase 4; see docs/MIGRATION.md)\n%!";
+  1
+
+let do_sab_disasm _opts pos =
+  let path = file_arg pos "sab-disasm" in
+  ignore (read_file path);
+  Printf.eprintf
+    "error: SAB support is deferred in ocaml-sci (see docs/MIGRATION.md phase 3)\n%!";
+  1
+
+let do_layout opts _pos =
+  let name =
+    match opt_value opts "name" with
+    | Some n -> n
+    | None ->
+        Printf.eprintf "error: layout requires --name <TypeName>\n%!";
+        exit 2
+  in
+  let fields_text =
+    match opt_value opts "fields" with
+    | Some f -> f
+    | None ->
+        Printf.eprintf "error: layout requires --fields <name:ty,...>\n%!";
+        exit 2
+  in
+  let target_bits =
+    match opt_value opts "target" with
+    | Some "32" -> 32
+    | _ -> 64
+  in
+  let fields = Layout.parse_fields fields_text in
+  (match opt_value opts "format" with
+   | Some "json" ->
+       Printf.printf "%s\n%!" (Layout.render_json ~name ~target_bits fields)
+   | _ -> print_string (Layout.render_text ~name ~target_bits fields));
+  0
+
+let do_explain pos =
+  match pos with
+  | [] ->
+      Printf.eprintf "usage: sa explain <trap-code-or-name>\n%!";
+      2
+  | arg :: _ ->
+      let by_code =
+        (try Some (int_of_string arg) with _ -> None)
+      in
+      let found =
+        match by_code with
+        | Some code ->
+            let rec go = function
+              | [] -> None
+              | t :: r -> if Trap.code t = code then Some t else go r
+            in
+            go Trap.all
+        | None -> Trap.of_name arg
+      in
+      (match found with
+       | Some t ->
+           Printf.printf "%s\n%!" (Trap.explain t);
+           0
+       | None ->
+           Printf.eprintf "error: unknown trap code or name '%s'\n%!" arg;
+           1)
+
+let display_test_name fsig =
+  let n = fsig.Syntax.fname in
+  let len = String.length n in
+  if len >= 2 && n.[0] = '"' && n.[len - 1] = '"' then
+    String.sub n 1 (len - 2)
+  else n
+
+let do_test opts flags pos =
+  let path = file_arg pos "test" in
+  let (m, _gas) = load_and_verify path in
+  let filter = opt_value opts "filter" in
+  let tests =
+    List.filter
+      (fun (s : Syntax.func_sig) ->
+         s.Syntax.fkind = Sa_types.Test_func && Syntax.has_body s &&
+         (match filter with
+          | None -> true
+          | Some sub -> Util.contains (display_test_name s) sub))
+      m.Syntax.sigs
+  in
+  if List.mem "list" flags then begin
+    List.iter (fun s -> Printf.printf "%s\n%!" (display_test_name s)) tests;
+    0
+  end
+  else begin
+    let passed = ref 0 and failed = ref 0 and skipped = ref 0 in
+    List.iter
+      (fun (s : Syntax.func_sig) ->
+         if s.Syntax.ignored then incr skipped
+         else begin
+           let name = display_test_name s in
+           let outcome =
+             try
+               let rv =
+                 Interp.call_named m s.Syntax.fname []
+                   ~stdout:(fun _ -> ()) ~stderr:(fun _ -> ()) ~gas_limit:None
+               in
+               (match rv with
+                | Interp.VInt n when n <> 0L -> `Fail
+                | Interp.VFallible (st, _) when st <> 0L -> `Fail
+                | _ -> `Pass)
+             with
+             | Interp.Panic_exn _ | Interp.Runtime_error _ -> `Panic
+           in
+           let ok =
+             (outcome = `Pass && not s.Syntax.should_panic) ||
+             (outcome = `Panic && s.Syntax.should_panic)
+           in
+           if ok then begin
+             incr passed;
+             Printf.printf "test %s ... ok\n%!" name
+           end
+           else begin
+             incr failed;
+             Printf.printf "test %s ... FAILED\n%!" name
+           end
+         end)
+      tests;
+    Printf.printf "%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
+    if !failed = 0 then 0 else 1
+  end
+
+let run argv =
+  let argv =
+    List.filter
+      (fun a ->
+         if a = "--json" then begin json_mode := true; false end else true)
+      argv
+  in
+  match argv with
+  | [] ->
+      prerr_string usage;
+      2
+  | "--version" :: _
+  | "version" :: _ ->
+      Printf.printf "sa %s\n%!" version_string;
+      0
+  | "--help" :: _ | "-h" :: _ | "help" :: _ ->
+      print_string usage;
+      0
+  | cmd :: rest ->
+      let (opts, flags, pos) = split_options rest in
+      (match cmd with
+       | "check" -> do_check opts flags pos
+       | "run" -> do_run opts pos
+       | "build-asm" -> do_build_asm opts pos
+       | "build-js" -> do_build_js opts pos
+       | "build-ll" | "emit-llvm" -> do_build_ll opts pos
+       | "build-wasm" -> do_build_wasm opts pos
+       | "build-c" -> do_build_c opts pos
+       | "sab-disasm" | "sab" -> do_sab_disasm opts pos
+       | "layout" -> do_layout opts pos
+       | "explain" -> do_explain pos
+       | "test" -> do_test opts flags pos
+       | _ ->
+           Printf.eprintf "error: unknown command '%s'\n%!" cmd;
+           prerr_string usage;
+           2)
+
+let () =
+  let argv = List.tl (Array.to_list Sys.argv) in
+  let code =
+    try run argv with
+    | Trap.Trap_exn r ->
+        print_trap r;
+        1
+    | Interp.Runtime_error msg ->
+        Printf.eprintf "error[Runtime]: %s\n%!" msg;
+        1
+    | Interp.Panic_exn (code, msg) ->
+        Printf.eprintf "PANIC: code=%d %s\n%!" code msg;
+        code land 0xFF
+    | Emit_asm.Emit_error msg ->
+        Printf.eprintf "error: build-asm: %s\n%!" msg;
+        1
+    | Sab.Deferred msg ->
+        Printf.eprintf "error: %s\n%!" msg;
+        1
+    | Sys_error msg ->
+        Printf.eprintf "error: %s\n%!" msg;
+        1
+  in
+  exit code

@@ -1,0 +1,131 @@
+(* Small string/list helpers shared by the pipeline stages. *)
+
+let starts_with s prefix =
+  let n = String.length prefix in
+  String.length s >= n && String.sub s 0 n = prefix
+
+let ends_with s suffix =
+  let n = String.length s and m = String.length suffix in
+  n >= m && String.sub s (n - m) m = suffix
+
+let split_on_char sep s =
+  let n = String.length s in
+  let parts = ref [] in
+  let start = ref 0 in
+  for i = 0 to n - 1 do
+    if s.[i] = sep then begin
+      parts := String.sub s !start (i - !start) :: !parts;
+      start := i + 1
+    end
+  done;
+  List.rev (String.sub s !start (n - !start) :: !parts)
+
+(* Split on runs of space/tab, dropping empty fields. *)
+let split_ws s =
+  let n = String.length s in
+  let parts = ref [] in
+  let i = ref 0 in
+  let cur = ref [] in
+  let flush () =
+    if !cur <> [] then begin
+      let chars = List.rev !cur in
+      let len = List.length chars in
+      let buf = Bytes.create len in
+      List.iteri (fun idx c -> Bytes.set buf idx c) chars;
+      parts := Bytes.to_string buf :: !parts;
+      cur := []
+    end
+  in
+  while !i < n do
+    let c = s.[!i] in
+    if c = ' ' || c = '\t' || c = '\r' then flush () else cur := c :: !cur;
+    incr i
+  done;
+  flush ();
+  List.rev !parts
+
+let contains s sub =
+  let n = String.length s and m = String.length sub in
+  let rec go i =
+    if i + m > n then false
+    else if String.sub s i m = sub then true
+    else go (i + 1)
+  in
+  if m = 0 then true else go 0
+
+(* Split [s] at the first occurrence of [sep] (a single char that is
+   not inside double quotes); returns (before, Some after) or (s, None). *)
+let split_once_outside_quotes s sep =
+  let n = String.length s in
+  let in_q = ref false and esc = ref false in
+  let rec go i =
+    if i >= n then (s, None)
+    else
+      let c = s.[i] in
+      if !esc then begin esc := false; go (i + 1) end
+      else if c = '\\' && !in_q then begin esc := true; go (i + 1) end
+      else if c = '"' then begin in_q := not !in_q; go (i + 1) end
+      else if c = sep && not !in_q then
+        (String.sub s 0 i, Some (String.sub s (i + 1) (n - i - 1)))
+      else go (i + 1)
+  in
+  go 0
+
+(* Split on [sep] at paren depth 0 and outside quotes (for call args
+   and parameter lists; nominal types contain parens). *)
+let split_top_level s sep =
+  let n = String.length s in
+  let parts = ref [] in
+  let depth = ref 0 and in_q = ref false and esc = ref false in
+  let start = ref 0 in
+  for i = 0 to n - 1 do
+    let c = s.[i] in
+    if !esc then esc := false
+    else if c = '\\' && !in_q then esc := true
+    else if c = '"' then in_q := not !in_q
+    else if not !in_q then
+      (match c with
+       | '(' -> incr depth
+       | ')' -> decr depth
+       | _ when c = sep && !depth = 0 ->
+           parts := String.sub s !start (i - !start) :: !parts;
+           start := i + 1
+       | _ -> ())
+  done;
+  List.rev (String.sub s !start (n - !start) :: !parts)
+
+let strip_comment line =
+  (* [#def] values and string literals may contain //; scan aware of quotes. *)
+  let n = String.length line in
+  let in_q = ref false and esc = ref false in
+  let rec go i =
+    if i >= n then line
+    else
+      let c = line.[i] in
+      if !esc then begin esc := false; go (i + 1) end
+      else if c = '\\' && !in_q then begin esc := true; go (i + 1) end
+      else if c = '"' then begin in_q := not !in_q; go (i + 1) end
+      else if not !in_q && c = '/' && i + 1 < n && line.[i + 1] = '/' then
+        String.sub line 0 i
+      else go (i + 1)
+  in
+  go 0
+
+let trim = String.trim
+
+let drop n xs =
+  let rec go n xs = if n <= 0 then xs else match xs with [] -> [] | _ :: r -> go (n - 1) r in
+  go n xs
+
+let take n xs =
+  let rec go n xs = if n <= 0 then [] else match xs with [] -> [] | x :: r -> x :: go (n - 1) r in
+  go n xs
+
+let is_ident_start c =
+  (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c = '_'
+let is_ident_char c = is_ident_start c || (c >= '0' && c <= '9')
+
+let is_ident s =
+  String.length s > 0 && is_ident_start s.[0] &&
+  (let rec go i = i >= String.length s || (is_ident_char s.[i] && go (i + 1)) in
+   go 1)
