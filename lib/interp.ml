@@ -301,6 +301,7 @@ type interp = {
   json_buffers : (int, string ref) Hashtbl.t;
   json_writers : (int, jwriter) Hashtbl.t;
   tls_cfgs : (int, tls_cfg) Hashtbl.t;
+  probe_buffers : (int, string * string) Hashtbl.t;
   regexes : (int, rx_prog) Hashtbl.t;
   regex_matches : (int, rx_match_data) Hashtbl.t;
   regex_lists : (int, rx_list_data) Hashtbl.t;
@@ -393,6 +394,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       json_buffers = Hashtbl.create 8;
       json_writers = Hashtbl.create 8;
       tls_cfgs = Hashtbl.create 8;
+      probe_buffers = Hashtbl.create 8;
       regexes = Hashtbl.create 8;
       regex_matches = Hashtbl.create 8;
       regex_lists = Hashtbl.create 8;
@@ -9242,6 +9244,116 @@ and call_builtin it name args =
            VInt (Int64.of_int (String.length esc))
          end
        with _ -> VInt 0L)
+  | "sa_std_quic_supported" | "sa_std_http3_supported" | "sa_std_dtls_supported" |
+    "sa_std_tls_server_supported" | "sa_std_http2_supported" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 0) U32 (VInt 0L);
+        VInt 0L
+      end
+  | "sa_std_quic_capabilities_json" | "sa_std_quic_constants_json" |
+    "sa_std_http3_constants_json" | "sa_std_dtls_status_json" |
+    "sa_std_tls_server_status_json" | "sa_std_http2_status_json" |
+    "sa_std_http2_constants_json" | "sa_std_http2_get_default_settings_json" |
+    "sa_std_http2_sensitive_headers" | "sa_std_ws_client_status_json" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 0) U64 (VInt 0L);
+        let (fam, text) =
+          match name with
+          | "sa_std_quic_capabilities_json" ->
+              ("quic",
+               "{\"module\":\"quic\",\"supported\":false,\"ngtcp2\":false,\"nghttp3\":false,\"gnutls\":false,\"openssl\":false,\"alpn\":[\"h3\"],\"protocolMachine\":false,\"reason\":\"libngtcp2, libngtcp2_crypto_gnutls, libgnutls and libnghttp3 are required for QUIC sessions\"}")
+          | "sa_std_quic_constants_json" ->
+              ("quic",
+               "{\"cc\":{\"RENO\":\"reno\",\"CUBIC\":\"cubic\",\"BBR\":\"bbr\"},\"DEFAULT_CIPHERS\":\"TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_CCM_SHA256\",\"DEFAULT_GROUPS\":\"X25519:P-256:P-384:P-521\",\"ALPN_H3\":\"h3\",\"STREAM_DIRECTION_BIDIRECTIONAL\":0,\"STREAM_DIRECTION_UNIDIRECTIONAL\":1}")
+          | "sa_std_http3_constants_json" ->
+              ("quic",
+               "{\"ALPN_H3\":\"h3\",\"RFC_HTTP3\":9114,\"RFC_QPACK\":9204,\"RFC_HTTP_DATAGRAM\":9297,\"RFC_WEBSOCKETS_OVER_HTTP3\":9220}")
+          | "sa_std_dtls_status_json" ->
+              ("dtls",
+               "{\"module\":\"dtls\",\"backend\":\"openssl\",\"supported\":false,\"protocolMachine\":true}")
+          | "sa_std_tls_server_status_json" ->
+              ("tls_server",
+               "{\"module\":\"tls_server\",\"backend\":\"openssl\",\"supported\":false,\"protocolMachine\":true}")
+          | "sa_std_http2_status_json" ->
+              ("http2",
+               "{\"module\":\"http2\",\"backend\":\"libnghttp2\",\"supported\":false,\"protocolMachine\":true,\"exports\":[\"client_request\",\"supported\",\"status\",\"version\",\"getDefaultSettings\",\"getPackedSettings\",\"getUnpackedSettings\",\"performServerHandshake\",\"constants\",\"sensitiveHeaders\"]}")
+          | "sa_std_http2_constants_json" ->
+              ("http2",
+               "{\"NGHTTP2_NV_FLAG_NONE\":0,\"NGHTTP2_NV_FLAG_NO_INDEX\":1,\"NGHTTP2_NV_FLAG_NO_EMIT_NAME\":2,\"NGHTTP2_NV_FLAG_NO_EMIT_VALUE\":4,\"NGHTTP2_NV_FLAG_NO_NEVER_INDEX\":8,\"FRAME_SETTINGS\":4,\"FRAME_HEADERS\":1,\"FRAME_DATA\":0,\"FRAME_PING\":6,\"FRAME_GOAWAY\":7,\"FRAME_WINDOW_UPDATE\":8,\"FRAME_PRIORITY\":2,\"FRAME_RST_STREAM\":3,\"FLAG_ACK\":1,\"FLAG_END_STREAM\":1,\"FLAG_END_HEADERS\":4,\"DEFAULT_HEADER_TABLE_SIZE\":4096,\"DEFAULT_MAX_CONCURRENT_STREAMS\":4294967295,\"DEFAULT_INITIAL_WINDOW_SIZE\":65535,\"DEFAULT_MAX_FRAME_SIZE\":16384,\"NGHTTP2_SETTINGS_ENABLE_PUSH\":2,\"NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE\":4,\"HTTP_STATUS_OK\":200,\"HTTP2_HEADER_PATH\":\":path\",\"HTTP2_METHOD_GET\":\"GET\"}")
+          | "sa_std_http2_get_default_settings_json" ->
+              ("http2",
+               "{\"headerTableSize\":4096,\"enablePush\":true,\"initialWindowSize\":65535,\"maxFrameSize\":16384,\"maxConcurrentStreams\":4294967295,\"maxHeaderListSize\":65535,\"maxHeaderSize\":65535,\"enableConnectProtocol\":false}")
+          | "sa_std_http2_sensitive_headers" ->
+              ("http2",
+               "[\"authorization\",\"proxy-authorization\",\"cookie\",\"set-cookie\",\"x-api-key\",\"x-auth-token\"]")
+          | _ ->
+              ("ws_client",
+               "{\"module\":\"ws_client\",\"backend\":\"pure-zig-rfc6455\",\"supported\":true,\"wss\":true}")
+        in
+        let h = !(it.fs_next) in
+        incr it.fs_next;
+        Hashtbl.replace it.probe_buffers h (fam, text);
+        mem_store it (need 0) U64 (VInt (Int64.of_int h));
+        VInt 0L
+      end
+  | "sa_std_http2_nghttp2_version_json" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 0) U64 (VInt 0L);
+        VInt (-22L)
+      end
+  | "sa_std_quic_buffer_data" | "sa_std_dtls_buffer_data" |
+    "sa_std_tls_server_buffer_data" | "sa_std_http2_buffer_data" |
+    "sa_std_ws_client_buffer_data" ->
+      let fam =
+        match name with
+        | "sa_std_quic_buffer_data" -> "quic"
+        | "sa_std_dtls_buffer_data" -> "dtls"
+        | "sa_std_tls_server_buffer_data" -> "tls_server"
+        | "sa_std_http2_buffer_data" -> "http2"
+        | _ -> "ws_client"
+      in
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.probe_buffers h with
+       | Some (f, text) when f = fam -> intern_text it text
+       | _ -> null_ptr)
+  | "sa_std_quic_buffer_len" | "sa_std_dtls_buffer_len" |
+    "sa_std_tls_server_buffer_len" | "sa_std_http2_buffer_len" |
+    "sa_std_ws_client_buffer_len" ->
+      let fam =
+        match name with
+        | "sa_std_quic_buffer_len" -> "quic"
+        | "sa_std_dtls_buffer_len" -> "dtls"
+        | "sa_std_tls_server_buffer_len" -> "tls_server"
+        | "sa_std_http2_buffer_len" -> "http2"
+        | _ -> "ws_client"
+      in
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.probe_buffers h with
+       | Some (f, text) when f = fam -> VInt (Int64.of_int (String.length text))
+       | _ -> VInt 0L)
+  | "sa_std_quic_buffer_free" | "sa_std_dtls_buffer_free" |
+    "sa_std_tls_server_buffer_free" | "sa_std_http2_buffer_free" |
+    "sa_std_ws_client_buffer_free" ->
+      let fam =
+        match name with
+        | "sa_std_quic_buffer_free" -> "quic"
+        | "sa_std_dtls_buffer_free" -> "dtls"
+        | "sa_std_tls_server_buffer_free" -> "tls_server"
+        | "sa_std_http2_buffer_free" -> "http2"
+        | _ -> "ws_client"
+      in
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 0L
+      else begin
+        match Hashtbl.find_opt it.probe_buffers h with
+        | Some (f, _) when f = fam ->
+            Hashtbl.remove it.probe_buffers h;
+            VInt 0L
+        | _ -> VInt (-22L)
+      end
   | "sys_argc" -> VInt (Int64.of_int (List.length it.argv))
   | "sys_argv" ->
       let idx = Int64.to_int (to_int64 (need 0)) in

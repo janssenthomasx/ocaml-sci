@@ -3224,6 +3224,134 @@ L_N:\n\
     call @sa_print_bytes(&ERR_MSG, 4)\n\
     return 1\n"
 
+let probe_src =
+  prog
+    "@extern sa_std_quic_supported(&out: ptr) -> i32\n\
+@extern sa_std_http2_supported(&out: ptr) -> i32\n\
+@extern sa_std_quic_capabilities_json(&out: ptr) -> i32\n\
+@extern sa_std_quic_buffer_data(h: u64) -> ptr\n\
+@extern sa_std_quic_buffer_len(h: u64) -> u64\n\
+@extern sa_std_quic_buffer_free(h: u64) -> i32\n\
+@extern sa_std_ws_client_status_json(&out: ptr) -> i32\n\
+@extern sa_std_ws_client_buffer_len(h: u64) -> u64\n\
+@extern sa_std_ws_client_buffer_free(h: u64) -> i32\n\
+@extern sa_std_http2_nghttp2_version_json(&out: ptr) -> i32\n\
+@extern sa_std_dtls_supported(&out: ptr) -> i32\n\
+@extern sa_std_tls_server_status_json(&out: ptr) -> i32\n\
+@extern sa_std_tls_server_buffer_free(h: u64) -> i32\n\
+@chk(v: i64, want: i64) -> i64:\n\
+L_E:\n\
+    ok = eq v, want\n\
+    !v\n\
+    !want\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@main() -> i32:\n\
+L_E:\n\
+    cnt = 0 as i64\n\
+    slot = stack_alloc 8\n\
+    v = call @sa_std_quic_supported(&slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as u32\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_http2_supported(&slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_dtls_supported(&slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_quic_capabilities_json(&slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h = load slot+0 as u64\n\
+    v = call @sa_std_quic_buffer_len(h)\n\
+    c = call @chk(v, 238)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    p = call @sa_std_quic_buffer_data(h)\n\
+    b = load p+0 as u8\n\
+    !p\n\
+    v = b\n\
+    c = call @chk(v, 123)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_quic_buffer_free(h)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !h\n\
+    v = call @sa_std_quic_buffer_free(0)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_ws_client_status_json(&slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h = load slot+0 as u64\n\
+    v = call @sa_std_ws_client_buffer_len(h)\n\
+    c = call @chk(v, 79)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_std_ws_client_buffer_free(h)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !h\n\
+    v = call @sa_std_tls_server_status_json(&slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h = load slot+0 as u64\n\
+    v = call @sa_std_tls_server_buffer_free(h)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !h\n\
+    v = call @sa_std_http2_nghttp2_version_json(&slot)\n\
+    c = call @chk(v, -22)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    ok = eq cnt, 15\n\
+    !cnt\n\
+    !slot\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n"
+
 let overlay_src =
   prog
     "@ffi_wrapper main() -> i32:\n\
@@ -3812,6 +3940,7 @@ let test_interp () =
   expect_run "sa_json stream/scanner interp" jsonstream_src 0 "ok\n";
   expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
   expect_run "peer helpers interp" peer_src 0 "ok\n";
+  expect_run "probe surface interp" probe_src 0 "ok\n";
   expect_run "interp overlay f32 bits" overlay_src 0 "ok\n"
 
 (* ------------------------------------------------------------------ *)
@@ -9069,6 +9198,7 @@ let test_asm_e2e () =
         ("jsonstream", jsonstream_src, 0, "ok\n");
         ("tls", tls_src, 0, "ok\n");
         ("peer", peer_src, 0, "ok\n");
+        ("probe", probe_src, 0, "ok\n");
         ("overlay", overlay_src, 0, "ok\n");
         ("pty", pty_src, 0, "ok\n");
         ("procpath", procpath_src, 0, "ok\n");
