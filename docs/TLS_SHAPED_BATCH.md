@@ -1,0 +1,123 @@
+# tls_shaped 批次: JA3/JA4 纯函数独立模块（BEAR B 并发线第二批）
+
+基线: `docs/STUB_CENSUS.md` tls_shaped 15 extern，声明在 sci
+`sa_std/net/tls_client.sai`，语义源 `src/runtime/sa_tls_shaped.zig`
++ `src/runtime/sa_tls_shaped_ja3.zig`（只读参考，未编译/运行 sci）。
+本批只备独立模块，不碰热文件（emit_asm/interp/test），不提交不推送。
+
+## 本批交付: lib/ja3ja4.ml + lib/ja3ja4.mli
+
+覆盖 15 项中的 3 项纯函数面（其余 12 项见下表）:
+`sa_std_tls_shaped_hello_ja3` / `_hello_ja3_string` / `_hello_ja4`
+的全部计算部分。`lib/dune` 无显式 modules 列表，新模块自动入
+`sci` 库，无需改 dune。MD5 用 stdlib `Digest`，SHA-256 为模块内
+纯 OCaml 实现，无新依赖。
+
+接口（详见 ja3ja4.mli）:
+
+- `Ja3ja4.parse_hello : string -> hello_info option` — sci parseHello，
+  输入为捕获的 ClientHello 握手消息字节（首字节 type=1）
+- `ja3_string_of_hello / ja3_of_hello / ja4_of_hello : string -> string option`
+- `ja3_string_of_info / ja3_of_info / ja4_of_info` — 已解析字段版
+- `md5_hex / sha256_hex / ja4_hash12` — 哈希原语（同时是
+  `sa_std_net_ja3_hash` / `sa_std_net_ja4_hash12` 的核心）
+- `write_out ~cap ~bytes : int * string` — sci writeOut 纯核心
+- 状态码常量 status_ok/invalid/no_memory/truncated = 0/-22/-12/9
+
+语义要点（与 sci 逐项对齐）:
+
+- GREASE 过滤: ciphers、extension types、supported groups、
+  supported versions 过滤；sigalgs、point formats **不**过滤
+  （sci 原样，勿"修正"）
+- 固定上限静默截断: ciphers/extensions 128、curves/sigalgs 64、
+  point formats 32、supported versions 16
+- 扩展可选: 压缩方法后恰好结束 -> 空扩展字段正常解析；尾部扩展
+  截断 -> 停解析但保留已收集；扩展体畸形 -> 跳过该扩展不致命；
+  必填字段越界或 type != 1 -> None（合入时报 -22）
+- JA3: `legacy,ciphers,extensions,curves,point_formats` 十进制
+  wire 顺序，空表为空字段；JA3 hash = MD5 hex 小写 32 字符
+- JA4: `t<ver><d|i><cc><ec><alpn首尾>_<b>_<c>` 共 36 字符；ver 取
+  supported_versions 与 legacy 的最大值映射 13/12/11/10/00；b 为
+  ciphers 排序后 4-hex 逗号串的 sha256 前 12 hex（无 cipher 时
+  12 个 0）；c 为 extensions 排序（排除 SNI 0 与 ALPN 16）加
+  `_` + sigalgs wire 顺序的 sha256 前 12 hex（两部分皆空时
+  12 个 0，仅 sigalgs 时输入以 `_` 开头）；cc/ec 为过滤后计数
+  上限 99；ALPN 首/尾字符缺省 '0'；has_sni 决定 d/i
+- writeOut: out_len 空 -> -22（调用方判）；先写 *out_len=全长；
+  cap=0 -> 0 不写 out（长度探针）；0<cap<len -> 9 且拷贝 cap
+  前缀；cap>=len -> 0 全拷贝
+
+## 合入点（A 主线）
+
+前置: shaped connect/start_tls 真实现时须捕获实际发出的
+ClientHello 字节存入句柄表（sci 用 OpenSSL message callback 只存
+首个 hello，hello_len=0 时三件套报 -22）。interp 现有 TLS1.3
+client 自构 ClientHello，捕获点即发送处；profile 塑形决定字节
+内容，JA3/JA4 只对捕获字节计算，永不估算。
+
+interp（`lib/interp.ml` 现 hello_ja3/ja3_string/ja4 stub 分支，
+need 3 为 out_len、need 0 为 handle）: out_len 空 -> -22；句柄
+不存在或无捕获 hello 或 parse None -> -22（注意 sci 此路径
+**不**清 *out_len，与现 stub 先清 0 不同，合入时改）；成功后
+*out_len=全长，按 `Ja3ja4.write_out ~cap:(need 2) ~bytes` 拷贝
+前缀并返回其状态（0 或 9）；out 指针空且 cap>0 -> -22（cap=0
+时不判 out）。
+
+ASM（`lib/emit_asm.ml` 现 shaped probe 块）: 需汇编版
+parseHello + JA3 串构造 + JA4 构造；MD5/SHA-256 核心已有
+（hash 单元），复用之。句柄表需新增 hello 缓冲槽（sci 为定长
+hello_buf 截断存首个 hello）。向量用下表 hello 字节经
+shaped connect 捕获路径或直接注入槽位验证。
+
+## 测试向量（B 线已独立验证全过，21 项断言）
+
+构造 ClientHello（147 字节，legacy 771，ciphers 含 GREASE
+0x0a0a + 4865/4866/4867/49195，扩展 SNI/supported_versions
+含 GREASE 0x1a1a/groups 含 GREASE/point_formats/sigalgs/
+ALPN h2+http/1.1/GREASE 扩展 0x3a3a/65037）:
+
+- ja3_string = `771,4865-4866-4867-49195,0-43-10-11-13-16-65037,29-23-24,0-1-2`
+- ja3 = `dbec55717343b08422b2e47bd583829a`
+- ja4 = `t13d0407h1_39e807bd56df_3f16740eecf0`（36 字符）
+
+无扩展最小 hello（legacy 769，cipher 47）:
+
+- ja3_string = `769,47,,,`，ja3 = `b02be259814e870a469a20ce9b2a7900`
+- ja4 = `t10i010000_ba72b8082249_000000000000`
+
+原语向量: sci tests_codec 参考 JA3 串 MD5
+`ada70206e40642a3e4461f35503241d5`；sha256("")/sha256("abc")
+标准向量；ja4_hash12("") = `e3b0c44298fc`。负例: type!=1、
+截断、空输入 -> None；write_out cap 0/截断/足量/负 cap 四态。
+期望值由 Python hashlib 独立计算核对（未运行 sci）。
+
+独立验证方式: `ocamlc -c lib/ja3ja4.mli` + `ocamlc -c lib/ja3ja4.ml`
+（-w +a-40 无警告）+ /tmp 断言程序全过。未跑 dune 全量构建，
+避免与 A 主线并发构建互扰；合入时 A 主线跑全套。
+
+## 剩余 shaped 项清单（12/15，未在本批）
+
+| extern | 形态 | 依赖 |
+|---|---|---|
+| sa_std_tls_shaped_supported | 探针（现 supported=0） | 真实现后改 1 |
+| sa_std_tls_shaped_connect | profile 塑形连接 | profile 解析 + TLS client + hello 捕获 |
+| sa_std_tls_shaped_start_tls | fd 升级 | 同上 |
+| sa_std_tls_shaped_read | 句柄读 | shaped 句柄表 |
+| sa_std_tls_shaped_write | 句柄写 | shaped 句柄表 |
+| sa_std_tls_shaped_close | 句柄关 | shaped 句柄表 |
+| sa_std_tls_shaped_negotiated_json | buffer JSON | 协商结果 + buffer 注册 |
+| sa_std_tls_shaped_peer_cert_chain_json | buffer JSON | 证书链解码（x509 面已有） |
+| sa_std_tls_shaped_session_blob | buffer base64 DER | session 票据；TLS1.3 无票据时 -1 |
+| sa_std_tls_shaped_buffer_data | buffer 访问器 | buffer 注册表 |
+| sa_std_tls_shaped_buffer_len | buffer 访问器 | buffer 注册表 |
+| sa_std_tls_shaped_buffer_free | buffer 访问器 | buffer 注册表 |
+
+profile 语义备忘（sai 原文要点，connect 合入时照此）: preset
+chrome|firefox|safari|go|default；键 alpn[]/ciphersuites/ciphers/
+groups/sigalgs/min_version/max_version/ca_file/ca_pem/sni/
+verify_host/cert_file+key_file（同有同无）/insecure_skip_verify
+（默认 false，唯一绕过）/session（base64 DER）；ca_file 与 ca_pem
+互斥 -22 且**替换**信任库；未知键拒绝；grease:true -> -1
+UNSUPPORTED；扩展集/序为实现方自有（sci 为 OpenSSL 的），故
+JA3/JA4 必须以捕获字节为准。状态码: 0 ok、-1 unsupported、
+-5 io、-12 no memory、-22 invalid、-100 tls verify、9 truncated。
