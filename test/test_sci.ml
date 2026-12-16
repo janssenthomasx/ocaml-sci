@@ -3925,6 +3925,1036 @@ let tomlscalar_src =
      ^ "    return 1\n"
      ^ "\n")
 
+(* multipart first dual-route coverage: parse/part_*/builder roundtrip,
+   part_header write-out, generation handles (no slot aliasing). *)
+let multipart_src =
+  prog
+    ("@extern sa_std_multipart_parse(&body: ptr, body_len: u64, &ct: ptr, ct_len: u64, &out: ptr) -> i32
+"
+     ^ "@extern sa_std_multipart_free(h: u64) -> i32
+"
+     ^ "@extern sa_std_multipart_count(h: u64) -> u64
+"
+     ^ "@extern sa_std_multipart_part_name(h: u64, idx: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+"
+     ^ "@extern sa_std_multipart_part_filename(h: u64, idx: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+"
+     ^ "@extern sa_std_multipart_part_content_type(h: u64, idx: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+"
+     ^ "@extern sa_std_multipart_part_header(h: u64, idx: u64, &name: ptr, name_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+"
+     ^ "@extern sa_std_multipart_part_body(h: u64, idx: u64, &out_ptr: ptr, &out_len: ptr) -> i32
+"
+     ^ "@extern sa_std_multipart_builder_new(&out: ptr) -> i32
+"
+     ^ "@extern sa_std_multipart_builder_free(h: u64) -> i32
+"
+     ^ "@extern sa_std_multipart_builder_add_field(h: u64, &name: ptr, nlen: u64, &val: ptr, vlen: u64) -> i32
+"
+     ^ "@extern sa_std_multipart_builder_add_file(h: u64, &name: ptr, nlen: u64, &file: ptr, flen: u64, &ct: ptr, ct_len: u64, &data: ptr, dlen: u64) -> i32
+"
+     ^ "@extern sa_std_multipart_builder_boundary(h: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+"
+     ^ "@extern sa_std_multipart_builder_content_type(h: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32
+"
+     ^ "@extern sa_std_multipart_builder_finish(h: u64, &out: ptr) -> i32
+"
+     ^ "@extern sa_std_multipart_buffer_data(h: u64) -> ptr
+"
+     ^ "@extern sa_std_multipart_buffer_len(h: u64) -> u64
+"
+     ^ "@extern sa_std_multipart_buffer_free(h: u64) -> i32
+"
+     ^ "@const BODY = hex:\\x2d\\x2d\\x42\\x62\\x0d\\x0a\\x43\\x6f\\x6e\\x74\\x65\\x6e\\x74\\x2d\\x44\\x69\\x73\\x70\\x6f\\x73\\x69\\x74\\x69\\x6f\\x6e\\x3a\\x20\\x66\\x6f\\x72\\x6d\\x2d\\x64\\x61\\x74\\x61\\x3b\\x20\\x6e\\x61\\x6d\\x65\\x3d\\x22\\x74\\x69\\x74\\x6c\\x65\\x22\\x0d\\x0a\\x58\\x2d\\x54\\x61\\x67\\x3a\\x20\\x68\\x65\\x6c\\x6c\\x6f\\x0d\\x0a\\x0d\\x0a\\x57\\x6f\\x72\\x6c\\x64\\x0d\\x0a\\x2d\\x2d\\x42\\x62\\x0d\\x0a\\x43\\x6f\\x6e\\x74\\x65\\x6e\\x74\\x2d\\x44\\x69\\x73\\x70\\x6f\\x73\\x69\\x74\\x69\\x6f\\x6e\\x3a\\x20\\x66\\x6f\\x72\\x6d\\x2d\\x64\\x61\\x74\\x61\\x3b\\x20\\x6e\\x61\\x6d\\x65\\x3d\\x22\\x66\\x69\\x6c\\x65\\x22\\x3b\\x20\\x66\\x69\\x6c\\x65\\x6e\\x61\\x6d\\x65\\x3d\\x22\\x61\\x2e\\x74\\x78\\x74\\x22\\x0d\\x0a\\x43\\x6f\\x6e\\x74\\x65\\x6e\\x74\\x2d\\x54\\x79\\x70\\x65\\x3a\\x20\\x74\\x65\\x78\\x74\\x2f\\x70\\x6c\\x61\\x69\\x6e\\x0d\\x0a\\x0d\\x0a\\x44\\x41\\x54\\x41\\x0d\\x0a\\x2d\\x2d\\x42\\x62\\x2d\\x2d\\x0d\\x0a
+"
+     ^ "@const CT = utf8:\"multipart/form-data; boundary=Bb\"
+"
+     ^ "@const BADCT = utf8:\"text/plain\"
+"
+     ^ "@const XTAG = utf8:\"x-tag\"
+"
+     ^ "@const XNONE = utf8:\"x-none\"
+"
+     ^ "@const F1 = utf8:\"field1\"
+"
+     ^ "@const V1 = utf8:\"value1\"
+"
+     ^ "@const F2 = utf8:\"upload\"
+"
+     ^ "@const FN = utf8:\"b.bin\"
+"
+     ^ "@const FCT = utf8:\"application/octet-stream\"
+"
+     ^ "@const FD = utf8:\"xyz\"
+"
+     ^ "@chk(v: i64, want: i64) -> i64:
+L_E:
+    ok = eq v, want
+    !v
+    !want
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 1
+L_N:
+    !ok
+    return 0
+"
+     ^ "@chkb(&p: ptr, idx: i64, want: i64) -> i64:
+L_E:
+    q = ptr_add p, idx
+    v = load q+0 as u8
+    !q
+    !idx
+    !p
+    c = call @chk(v, want)
+    !v
+    !want
+    return c
+"
+     ^ "@main() -> i32:
+L_E:
+    cnt = 0 as i64
+    slot = alloc 8
+    olen = alloc 8
+    buf = alloc 128
+    bslot = alloc 8
+"
+     ^ "    store slot+0, 77 as i64
+"
+     ^ "    v = call @sa_std_multipart_parse(&BODY, 186, &BADCT, 10, &slot)
+"
+     ^ "    c = call @chk(v, 1)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    h = load slot+0 as i64
+"
+     ^ "    c = call @chk(h, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !h
+"
+     ^ "    v = call @sa_std_multipart_parse(&BODY, 186, &CT, 32, &slot)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    h = load slot+0 as i64
+"
+     ^ "    nz = ne h, 0
+"
+     ^ "    c = call @chk(nz, 1)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !nz
+"
+     ^ "    v = call @sa_std_multipart_count(h)
+"
+     ^ "    c = call @chk(v, 2)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    store olen+0, 99 as i64
+"
+     ^ "    v = call @sa_std_multipart_part_name(h, 0, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 5)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    c = call @chkb(&buf, 0, 116)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    c = call @chkb(&buf, 4, 101)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    store olen+0, 99 as i64
+"
+     ^ "    v = call @sa_std_multipart_part_filename(h, 0, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 100)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    v = call @sa_std_multipart_part_content_type(h, 0, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 100)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    store olen+0, 99 as i64
+"
+     ^ "    v = call @sa_std_multipart_part_header(h, 0, &XTAG, 5, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 5)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    c = call @chkb(&buf, 0, 104)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    c = call @chkb(&buf, 4, 111)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    v = call @sa_std_multipart_part_header(h, 0, &XTAG, 5, &buf, 2, &olen)
+"
+     ^ "    c = call @chk(v, 9)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 5)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    v = call @sa_std_multipart_part_header(h, 0, &XNONE, 6, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 3)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_part_body(h, 0, &bslot, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 5)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    bp = load bslot+0 as ptr
+"
+     ^ "    c = call @chkb(&bp, 0, 87)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    c = call @chkb(&bp, 4, 100)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !bp
+"
+     ^ "    v = call @sa_std_multipart_part_filename(h, 1, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 5)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    c = call @chkb(&buf, 0, 97)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    c = call @chkb(&buf, 4, 116)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    v = call @sa_std_multipart_part_content_type(h, 1, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 10)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    c = call @chkb(&buf, 0, 116)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    v = call @sa_std_multipart_part_body(h, 1, &bslot, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 4)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    bp = load bslot+0 as ptr
+"
+     ^ "    c = call @chkb(&bp, 0, 68)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    c = call @chkb(&bp, 3, 65)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !bp
+"
+     ^ "    v = call @sa_std_multipart_part_name(h, 2, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 3)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_part_body(h, 9, &bslot, &olen)
+"
+     ^ "    c = call @chk(v, 3)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    arr = alloc 320
+"
+     ^ "    i = 0 as i64
+"
+     ^ "L_ALOOP:
+"
+     ^ "    done_i = eq i, 40
+"
+     ^ "    br done_i -> L_ADONE, L_ABODY
+"
+     ^ "L_ABODY:
+"
+     ^ "    !done_i
+"
+     ^ "    v = call @sa_std_multipart_parse(&BODY, 186, &CT, 32, &slot)
+"
+     ^ "    !v
+"
+     ^ "    hh = load slot+0 as i64
+"
+     ^ "    off = mul i, 8
+"
+     ^ "    ap = ptr_add arr, off
+"
+     ^ "    store ap+0, hh as i64
+"
+     ^ "    !ap
+"
+     ^ "    !off
+"
+     ^ "    !hh
+"
+     ^ "    i = add i, 1
+"
+     ^ "    jmp L_ALOOP
+"
+     ^ "L_ADONE:
+"
+     ^ "    !done_i
+"
+     ^ "    !i
+"
+     ^ "    h0 = load arr+0 as i64
+"
+     ^ "    v = call @sa_std_multipart_count(h0)
+"
+     ^ "    c = call @chk(v, 2)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    h39 = load arr+312 as i64
+"
+     ^ "    neq = ne h0, h39
+"
+     ^ "    c = call @chk(neq, 1)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !neq
+"
+     ^ "    v = call @sa_std_multipart_part_name(h39, 1, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 4)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    v = call @sa_std_multipart_free(h0)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_free(h0)
+"
+     ^ "    c = call @chk(v, 2)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_count(h0)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_part_name(h0, 0, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 3)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    !h0
+"
+     ^ "    !h39
+"
+     ^ "    i = 1 as i64
+"
+     ^ "L_FLOOP:
+"
+     ^ "    done_i = eq i, 40
+"
+     ^ "    br done_i -> L_FDONE, L_FBODY
+"
+     ^ "L_FBODY:
+"
+     ^ "    !done_i
+"
+     ^ "    off = mul i, 8
+"
+     ^ "    ap = ptr_add arr, off
+"
+     ^ "    hh = load ap+0 as i64
+"
+     ^ "    v = call @sa_std_multipart_free(hh)
+"
+     ^ "    !v
+"
+     ^ "    !hh
+"
+     ^ "    !ap
+"
+     ^ "    !off
+"
+     ^ "    i = add i, 1
+"
+     ^ "    jmp L_FLOOP
+"
+     ^ "L_FDONE:
+"
+     ^ "    !done_i
+"
+     ^ "    !i
+"
+     ^ "    !arr
+"
+     ^ "    v = call @sa_std_multipart_free(h)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_count(h)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    !h
+"
+     ^ "    v = call @sa_std_multipart_builder_new(&slot)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    b = load slot+0 as i64
+"
+     ^ "    v = call @sa_std_multipart_builder_add_field(b, &F1, 6, &V1, 6)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_builder_add_file(b, &F2, 6, &FN, 5, &FCT, 24, &FD, 3)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_builder_boundary(b, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    gt21 = gt iv, 21
+"
+     ^ "    c = call @chk(gt21, 1)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !gt21
+"
+     ^ "    !iv
+"
+     ^ "    c = call @chkb(&buf, 0, 45)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    c = call @chkb(&buf, 4, 115)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    ctbuf = alloc 128
+"
+     ^ "    v = call @sa_std_multipart_builder_content_type(b, &ctbuf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    ctl = load olen+0 as i64
+"
+     ^ "    c = call @chkb(&ctbuf, 0, 109)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    v = call @sa_std_multipart_builder_finish(b, &bslot)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    bufh = load bslot+0 as i64
+"
+     ^ "    bl = call @sa_std_multipart_buffer_len(bufh)
+"
+     ^ "    gt100 = gt bl, 100
+"
+     ^ "    c = call @chk(gt100, 1)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !gt100
+"
+     ^ "    bd = call @sa_std_multipart_buffer_data(bufh)
+"
+     ^ "    c = call @chkb(&bd, 0, 45)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    c = call @chkb(&bd, 1, 45)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    v = call @sa_std_multipart_builder_add_field(b, &F1, 6, &V1, 6)
+"
+     ^ "    c = call @chk(v, 1)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_builder_finish(b, &bslot)
+"
+     ^ "    c = call @chk(v, 1)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    body2 = alloc 1024
+"
+     ^ "    i = 0 as i64
+"
+     ^ "L_CLOOP:
+"
+     ^ "    done_i = eq i, bl
+"
+     ^ "    br done_i -> L_CDONE, L_CBODY
+"
+     ^ "L_CBODY:
+"
+     ^ "    !done_i
+"
+     ^ "    sp = ptr_add bd, i
+"
+     ^ "    byte = load sp+0 as u8
+"
+     ^ "    dp = ptr_add body2, i
+"
+     ^ "    store dp+0, byte as u8
+"
+     ^ "    !sp
+"
+     ^ "    !dp
+"
+     ^ "    !byte
+"
+     ^ "    i = add i, 1
+"
+     ^ "    jmp L_CLOOP
+"
+     ^ "L_CDONE:
+"
+     ^ "    !done_i
+"
+     ^ "    !i
+"
+     ^ "    v = call @sa_std_multipart_parse(&body2, bl, &ctbuf, ctl, &slot)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    !bd
+"
+     ^ "    !bl
+"
+     ^ "    !ctl
+"
+     ^ "    !ctbuf
+"
+     ^ "    !body2
+"
+     ^ "    h = load slot+0 as i64
+"
+     ^ "    v = call @sa_std_multipart_count(h)
+"
+     ^ "    c = call @chk(v, 2)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_part_name(h, 0, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 6)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    c = call @chkb(&buf, 0, 102)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    v = call @sa_std_multipart_part_body(h, 0, &bslot, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 6)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    bp = load bslot+0 as ptr
+"
+     ^ "    c = call @chkb(&bp, 0, 118)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !bp
+"
+     ^ "    v = call @sa_std_multipart_part_filename(h, 1, &buf, 128, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 5)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    v = call @sa_std_multipart_part_body(h, 1, &bslot, &olen)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    iv = load olen+0 as i64
+"
+     ^ "    c = call @chk(iv, 3)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !iv
+"
+     ^ "    v = call @sa_std_multipart_free(h)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    !h
+"
+     ^ "    v = call @sa_std_multipart_buffer_free(bufh)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    !bufh
+"
+     ^ "    v = call @sa_std_multipart_buffer_free(0)
+"
+     ^ "    c = call @chk(v, 2)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_builder_free(b)
+"
+     ^ "    c = call @chk(v, 0)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_builder_free(b)
+"
+     ^ "    c = call @chk(v, 2)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    v = call @sa_std_multipart_builder_add_field(b, &F1, 6, &V1, 6)
+"
+     ^ "    c = call @chk(v, 2)
+"
+     ^ "    cnt = add cnt, c
+"
+     ^ "    !c
+"
+     ^ "    !v
+"
+     ^ "    !b
+"
+     ^ "    !slot
+"
+     ^ "    !olen
+"
+     ^ "    !buf
+"
+     ^ "    !bslot
+"
+     ^ "    ok = eq cnt, 79
+"
+     ^ "    !cnt
+"
+     ^ "    br ok -> L_Y, L_N
+"
+     ^ "L_Y:
+"
+     ^ "    !ok
+"
+     ^ "    call @sa_print_bytes(&OK_MSG, 3)
+"
+     ^ "    return 0
+"
+     ^ "L_N:
+"
+     ^ "    !ok
+"
+     ^ "    call @sa_print_bytes(&ERR_MSG, 4)
+"
+     ^ "    return 1
+")
+
 let tls_src =
   prog
     "@extern sa_std_tls_client_config_new(&out: ptr) -> i32\n\
@@ -5124,6 +6154,7 @@ let test_interp () =
   expect_run "sa_json stream/scanner interp" jsonstream_src 0 "ok\n";
   expect_run "malformed negative table interp" malformed_src 0 "ok\n";
   expect_run "toml scalar hardening interp" tomlscalar_src 0 "ok\n";
+  expect_run "multipart interp" multipart_src 0 "ok\n";
   expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
   expect_run "peer helpers interp" peer_src 0 "ok\n";
   expect_run "probe surface interp" probe_src 0 "ok\n";
@@ -10433,6 +11464,7 @@ let test_asm_e2e () =
         ("jsonstream", jsonstream_src, 0, "ok\n");
         ("malformed", malformed_src, 0, "ok\n");
         ("tomlscalar", tomlscalar_src, 0, "ok\n");
+        ("multipart", multipart_src, 0, "ok\n");
         ("tls", tls_src, 0, "ok\n");
         ("peer", peer_src, 0, "ok\n");
         ("probe", probe_src, 0, "ok\n");
