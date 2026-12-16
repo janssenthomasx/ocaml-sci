@@ -11559,48 +11559,49 @@ srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(('127.0.0.1', 0))
 srv.listen(5)
 print(srv.getsockname()[1], flush=True)
-conn, _ = srv.accept()
-ss = ctx.wrap_socket(conn, server_side=True)
-req = b''
-while b'\r\n\r\n' not in req:
-    chunk = ss.recv(4096)
-    if not chunk:
-        sys.exit(1)
-    req += chunk
-key = None
-for line in req.decode('latin1').split('\r\n'):
-    if line.lower().startswith('sec-websocket-key:'):
-        key = line.split(':', 1)[1].strip()
-accept = base64.b64encode(hashlib.sha1(
-    (key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
-ss.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
-            'Connection: Upgrade\r\nSec-WebSocket-Accept: ' + accept +
-            '\r\n\r\n').encode())
-def read_exact(n):
-    data = b''
-    while len(data) < n:
-        chunk = ss.recv(n - len(data))
+for _ in range(2):
+    conn, _ = srv.accept()
+    ss = ctx.wrap_socket(conn, server_side=True)
+    req = b''
+    while b'\r\n\r\n' not in req:
+        chunk = ss.recv(4096)
         if not chunk:
-            raise EOFError
-        data += chunk
-    return data
-while True:
-    hdr = read_exact(2)
-    opcode = hdr[0] & 0x0f
-    masked = hdr[1] & 0x80
-    plen = hdr[1] & 0x7f
-    if plen == 126:
-        plen = struct.unpack('>H', read_exact(2))[0]
-    elif plen == 127:
-        plen = struct.unpack('>Q', read_exact(8))[0]
-    mask = read_exact(4) if masked else b'\x00' * 4
-    payload = bytes(b ^ mask[i % 4] for i, b in enumerate(read_exact(plen)))
-    if opcode == 8:
-        break
-    if opcode in (1, 2):
-        out = b'echo:' + payload
-        ss.sendall(bytes([0x81, len(out)]) + out)
-ss.close()
+            sys.exit(1)
+        req += chunk
+    key = None
+    for line in req.decode('latin1').split('\r\n'):
+        if line.lower().startswith('sec-websocket-key:'):
+            key = line.split(':', 1)[1].strip()
+    accept = base64.b64encode(hashlib.sha1(
+        (key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+    ss.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
+                'Connection: Upgrade\r\nSec-WebSocket-Accept: ' + accept +
+                '\r\n\r\n').encode())
+    def read_exact(n):
+        data = b''
+        while len(data) < n:
+            chunk = ss.recv(n - len(data))
+            if not chunk:
+                raise EOFError
+            data += chunk
+        return data
+    while True:
+        hdr = read_exact(2)
+        opcode = hdr[0] & 0x0f
+        masked = hdr[1] & 0x80
+        plen = hdr[1] & 0x7f
+        if plen == 126:
+            plen = struct.unpack('>H', read_exact(2))[0]
+        elif plen == 127:
+            plen = struct.unpack('>Q', read_exact(8))[0]
+        mask = read_exact(4) if masked else b'\x00' * 4
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(read_exact(plen)))
+        if opcode == 8:
+            break
+        if opcode in (1, 2):
+            out = b'echo:' + payload
+            ss.sendall(bytes([0x81, len(out)]) + out)
+    ss.close()
 |}
 
 let wss_client_src_template = {|
@@ -11740,6 +11741,32 @@ let test_wss_client () =
     in
     (try expect_run "wss client interp" src 0 "echo:hello-wssok\n"
      with e -> report "wss client interp" false (Printexc.to_string e));
+    (try
+       let m = Compile.load_source ~filename:"<wss-asm>" src in
+       ignore (Compile.verify m);
+       let spath = Filename.concat dir "wss.s" in
+       let opath = Filename.concat dir "wss.o" in
+       let bpath = Filename.concat dir "wss.bin" in
+       let oc = open_out spath in
+       output_string oc (Emit_asm.emit_asm m);
+       close_out oc;
+       let build =
+         Sys.command
+           (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+       in
+       if build <> 0 then report "wss client asm" false "as/ld failed"
+       else begin
+         let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+         let buf = Buffer.create 64 in
+         (try while true do Buffer.add_channel buf ic2 128 done
+          with End_of_file -> ());
+         let status = Unix.close_process_in ic2 in
+         let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+         report "wss client asm"
+           (code = 0 && Buffer.contents buf = "echo:hello-wssok\n")
+           (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+       end
+     with e -> report "wss client asm" false (Printexc.to_string e));
     (try Unix.kill pid Sys.sigkill with _ -> ());
     (try ignore (Unix.waitpid [] pid) with _ -> ());
     (try close_in ic with _ -> ())

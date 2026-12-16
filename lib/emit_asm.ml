@@ -20386,6 +20386,8 @@ let emit_builtins m buf =
       e ".Lws_re_recv:";
       e "    mov qword ptr [rbx+16], 0";
       e "    mov qword ptr [rbx+24], 0";
+      e "    cmp qword ptr [rbx+40], 0";
+      e "    jne .Lws_re_tls";
       e "    mov rdi, qword ptr [rbx]";
       e "    lea rsi, [r12+r14]";
       e "    mov rdx, r13";
@@ -20395,6 +20397,20 @@ let emit_builtins m buf =
       e "    xor r9d, r9d";
       e "    mov eax, 45";
       e "    syscall";
+      e "    jmp .Lws_re_done";
+      e ".Lws_re_tls:";
+      e "    mov rdi, qword ptr [rbx+40]";
+      e "    lea rsi, [r12+r14]";
+      e "    mov rdx, r13";
+      e "    sub rdx, r14";
+      e "    push 0";
+      e "    mov rcx, rsp";
+      e "    call sa_std_tls_client_read";
+      e "    pop rcx";
+      e "    test eax, eax";
+      e "    jnz .Lws_re_fail";
+      e "    mov rax, rcx";
+      e ".Lws_re_done:";
       e "    test rax, rax";
       e "    jle .Lws_re_fail";
       e "    add r14, rax";
@@ -20478,6 +20494,8 @@ let emit_builtins m buf =
       e "    inc r8";
       e "    jmp .Lws_wf_copy";
       e ".Lws_wf_send:";
+      e "    cmp qword ptr [rbx+40], 0";
+      e "    jne .Lws_wf_tls";
       e "    mov rdi, qword ptr [rbx]";
       e "    mov rsi, r15";
       e "    mov rdx, qword ptr [rsp]";
@@ -20486,6 +20504,18 @@ let emit_builtins m buf =
       e "    call .Lh_send_all";
       e "    test eax, eax";
       e "    jnz .Lws_wf_fail";
+      e "    jmp .Lws_wf_sent";
+      e ".Lws_wf_tls:";
+      e "    mov rdi, qword ptr [rbx+40]";
+      e "    mov rsi, r15";
+      e "    mov rdx, qword ptr [rsp]";
+      e "    add rdx, 4";
+      e "    add rdx, r14";
+      e "    lea rcx, [rsp+24]";
+      e "    call sa_std_tls_client_write";
+      e "    test eax, eax";
+      e "    jnz .Lws_wf_fail";
+      e ".Lws_wf_sent:";
       e "    xor eax, eax";
       e "    jmp .Lws_wf_out";
       e ".Lws_wf_fail:";
@@ -20510,6 +20540,8 @@ let emit_builtins m buf =
       e "    mov qword ptr [rsp+16], rdx";
       e "    mov qword ptr [rsp+24], rcx";
       e "    mov qword ptr [rsp+32], -1";
+      e "    mov qword ptr [rsp+360], 0";
+      e "    mov qword ptr [rsp+368], 0";
       e "    test rsi, rsi";
       e "    jz .Lws_c_fail";
       e "    test rcx, rcx";
@@ -20528,14 +20560,30 @@ let emit_builtins m buf =
       e "    cmp dword ptr [rax], 0x70747468";
       e "    jne .Lws_c_fail";
       e "    cmp byte ptr [rax+4], 58";
+      e "    je .Lws_c_http";
+      e "    cmp byte ptr [rax+4], 115";
       e "    jne .Lws_c_fail";
+      e "    cmp byte ptr [rax+5], 58";
+      e "    jne .Lws_c_fail";
+      e "    mov qword ptr [rsp+40], 8";
+      e "    mov qword ptr [rsp+368], 1";
+      e "    jmp .Lws_c_scheme_done";
+      e ".Lws_c_http:";
       e "    mov qword ptr [rsp+40], 7";
       e "    jmp .Lws_c_scheme_done";
       e ".Lws_c_ws:";
       e "    cmp byte ptr [rax+1], 115";
       e "    jne .Lws_c_fail";
       e "    cmp byte ptr [rax+2], 58";
+      e "    je .Lws_c_ws_plain";
+      e "    cmp byte ptr [rax+2], 115";
       e "    jne .Lws_c_fail";
+      e "    cmp byte ptr [rax+3], 58";
+      e "    jne .Lws_c_fail";
+      e "    mov qword ptr [rsp+40], 6";
+      e "    mov qword ptr [rsp+368], 1";
+      e "    jmp .Lws_c_scheme_done";
+      e ".Lws_c_ws_plain:";
       e "    mov qword ptr [rsp+40], 5";
       e ".Lws_c_scheme_done:";
       e "    mov rax, qword ptr [rsp+8]";
@@ -20573,6 +20621,10 @@ let emit_builtins m buf =
       e "    mov qword ptr [rsp+80], rax";
       e ".Lws_c_authdone:";
       e "    mov qword ptr [rsp+88], 80";
+      e "    cmp qword ptr [rsp+368], 0";
+      e "    je .Lws_c_port_default_done";
+      e "    mov qword ptr [rsp+88], 443";
+      e ".Lws_c_port_default_done:";
       e "    mov rax, qword ptr [rsp+64]";
       e "    mov qword ptr [rsp+96], rax";
       e "    xor r12d, r12d";
@@ -20657,6 +20709,18 @@ let emit_builtins m buf =
       e "    test rax, rax";
       e "    js .Lws_c_failclose";
       e ".Lws_c_connected:";
+      e "    cmp qword ptr [rsp+368], 0";
+      e "    je .Lws_c_plain_connected";
+      e "    mov rdi, qword ptr [rsp+32]";
+      e "    mov rsi, qword ptr [rsp+48]";
+      e "    mov rdx, qword ptr [rsp+96]";
+      e "    xor ecx, ecx";
+      e "    lea r8, [rsp+360]";
+      e "    call sa_std_tls_client_start_tls";
+      e "    mov qword ptr [rsp+32], -1";
+      e "    test eax, eax";
+      e "    jnz .Lws_c_failclose";
+      e ".Lws_c_plain_connected:";
       e "    lea rdi, [rsp+104]";
       e "    mov esi, 16";
       e "    xor edx, edx";
@@ -20744,11 +20808,23 @@ let emit_builtins m buf =
       e "    mov qword ptr [rsp+144], rax";
       e "    mov qword ptr [rsp+152], 0";
       e "    mov qword ptr [rsp+160], -1";
+      e "    cmp qword ptr [rsp+360], 0";
+      e "    jne .Lws_c_send_tls";
       e "    mov rdi, qword ptr [rsp+32]";
       e "    mov rsi, qword ptr [rsp+248]";
       e "    mov rdx, rbx";
       e "    sub rdx, rsi";
       e "    call .Lh_send_all";
+      e "    test eax, eax";
+      e "    jnz .Lws_c_failclose";
+      e "    jmp .Lws_c_headloop";
+      e ".Lws_c_send_tls:";
+      e "    mov rdi, qword ptr [rsp+360]";
+      e "    mov rsi, qword ptr [rsp+248]";
+      e "    mov rdx, rbx";
+      e "    sub rdx, rsi";
+      e "    lea rcx, [rsp+376]";
+      e "    call sa_std_tls_client_write";
       e "    test eax, eax";
       e "    jnz .Lws_c_failclose";
       e ".Lws_c_headloop:";
@@ -20763,11 +20839,24 @@ let emit_builtins m buf =
       e "    jbe .Lws_c_recvgo";
       e "    mov edx, 8192";
       e ".Lws_c_recvgo:";
+      e "    cmp qword ptr [rsp+360], 0";
+      e "    jne .Lws_c_recv_tls";
       e "    xor r10d, r10d";
       e "    xor r8d, r8d";
       e "    xor r9d, r9d";
       e "    mov eax, 45";
       e "    syscall";
+      e "    jmp .Lws_c_recv_done";
+      e ".Lws_c_recv_tls:";
+      e "    mov rdi, qword ptr [rsp+360]";
+      e "    mov rsi, qword ptr [rsp+144]";
+      e "    add rsi, qword ptr [rsp+152]";
+      e "    lea rcx, [rsp+376]";
+      e "    call sa_std_tls_client_read";
+      e "    test eax, eax";
+      e "    jnz .Lws_c_failclose";
+      e "    mov rax, qword ptr [rsp+376]";
+      e ".Lws_c_recv_done:";
       e "    test rax, rax";
       e "    jle .Lws_c_failclose";
       e "    add qword ptr [rsp+152], rax";
@@ -20829,6 +20918,8 @@ let emit_builtins m buf =
       e "    add rcx, 4";
       e "    mov qword ptr [rdx+24], rcx";
       e "    mov qword ptr [rdx+32], 1";
+      e "    mov rcx, qword ptr [rsp+360]";
+      e "    mov qword ptr [rdx+40], rcx";
       e "    mov rcx, qword ptr [rsp+24]";
       e "    mov qword ptr [rcx], rax";
       e "    xor eax, eax";
@@ -20840,6 +20931,12 @@ let emit_builtins m buf =
       e "    pop rbx";
       e "    ret";
       e ".Lws_c_failclose:";
+      e "    cmp qword ptr [rsp+360], 0";
+      e "    je .Lws_c_failclose_fd";
+      e "    mov rdi, qword ptr [rsp+360]";
+      e "    call sa_std_tls_client_close";
+      e "    jmp .Lws_c_fail";
+      e ".Lws_c_failclose_fd:";
       e "    mov rdi, qword ptr [rsp+32]";
       e "    cmp rdi, 0";
       e "    jl .Lws_c_fail";
@@ -21096,6 +21193,16 @@ let emit_builtins m buf =
       e "    cmp qword ptr [rax+32], 0";
       e "    je .Lws_f_fail";
       e "    mov qword ptr [rax+32], 0";
+      e "    cmp qword ptr [rax+40], 0";
+      e "    je .Lws_f_fd";
+      e "    push rax";
+      e "    mov rdi, qword ptr [rax+40]";
+      e "    call sa_std_tls_client_close";
+      e "    pop rax";
+      e "    mov qword ptr [rax+40], 0";
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Lws_f_fd:";
       e "    mov rdi, qword ptr [rax]";
       e "    mov eax, 3";
       e "    syscall";
@@ -33765,7 +33872,7 @@ let emit_builtins m buf =
                              Util.starts_with fs.fname "sa_std_net_") &&
                             not (defined fs.fname)) m.sigs ||
      List.exists (fun n -> declared n && not (defined n))
-       [ "sa_netx_init"; "sa_netx_listen"; "sa_netx_recv_ticket"; "sa_std_http2_get_packed_settings"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_std_http2_perform_server_handshake"; "sa_std_http2_get_unpacked_settings_json"; "sa_std_ws_client_connect"; "sa_std_ws_client_recv"; "sa_net_ipv4_parse_ascii"; "sa_net_ipv6_parse_ascii";
+       [ "sa_netx_init"; "sa_netx_listen"; "sa_netx_recv_ticket"; "sa_std_http2_get_packed_settings"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_std_http2_perform_server_handshake"; "sa_std_http2_get_unpacked_settings_json"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_netx_init"; "sa_netx_listen"; "sa_netx_recv_ticket"; "sa_netx_push_outbound"; "sa_netx_broadcast"; "sa_netx_close_slot"; "sa_netx_shutdown"; "sa_std_ws_client_recv"; "sa_net_ipv4_parse_ascii"; "sa_net_ipv6_parse_ascii";
          "sa_net_socket_addr_v4_parse_ascii";
          "sa_net_socket_addr_v6_parse_ascii";
          "sa_net_ipv4_format_ascii"; "sa_net_ipv6_format_ascii";
@@ -33779,7 +33886,7 @@ let emit_builtins m buf =
          "sa_net_addr_family"; "sa_net_addr_scope_id";
          "sa_std_net_addr_format"; "sa_net_addr_free";
          "sa_std_net_hostname"; "sa_std_last_error";
-         "sa_std_ws_accept_key"; "sa_bytes_buffer_new"; "sa_regex_compile"; "sa_json_stream_new"; "sa_json_scanner_new"; "sa_std_tls_client_config_new"; "sa_std_quic_supported"; "sa_std_quic_endpoint_create"; "sa_std_tls_client_connect"; "sa_fs_dir_entries_bulk"; "sa_std_ssh_buffer_data"; "sa_ts_available" ]
+         "sa_std_ws_accept_key"; "sa_bytes_buffer_new"; "sa_regex_compile"; "sa_json_stream_new"; "sa_json_scanner_new"; "sa_std_tls_client_config_new"; "sa_std_quic_supported"; "sa_std_quic_endpoint_create"; "sa_std_tls_client_connect"; "sa_fs_dir_entries_bulk"; "sa_std_ssh_buffer_data"; "sa_ts_available" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || List.exists (fun n -> declared n && not (defined n)) [ "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ]
   then begin
     e ".Lsa_net_alloc:";
     e "    mov r8, r11";
@@ -40139,13 +40246,13 @@ let emit_builtins m buf =
   end;
   if List.exists (fun n -> declared n && not (defined n))
        [ "sa_std_net_sha256_hex"; "sa_std_net_ja4_hash12";
-         "sa_std_net_ja3_hash"; "sa_std_ws_accept_key"; "sa_std_ws_client_connect"; "sa_http_client_websocket_connect"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_upgrade_v2";
+         "sa_std_net_ja3_hash"; "sa_std_ws_accept_key"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_netx_init"; "sa_netx_listen"; "sa_netx_recv_ticket"; "sa_netx_push_outbound"; "sa_netx_broadcast"; "sa_netx_close_slot"; "sa_netx_shutdown"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_upgrade_v2";
          "sa_md5"; "sa_sha1"; "sa_sha256"; "sa_sha384"; "sa_sha512";
          "sa_hmac_sha1"; "sa_hmac_sha256"; "sa_hmac_sha512";
          "sa_hmac_sha1_hex"; "sa_hmac_sha256_hex";
          "sa_pbkdf2_hmac_sha256"; "sa_hkdf_sha256"; "sa_ecdsa_p256_verify";
          "sa_ecdsa_p256_sign"; "sa_ed25519_public_key"; "sa_rsa_oaep_sha256_decrypt";
-         "sa_ed25519_sign"; "sa_ed25519_verify"; "sa_pg_connect"; "sa_mysql_connect"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls" ]
+         "sa_ed25519_sign"; "sa_ed25519_verify"; "sa_pg_connect"; "sa_mysql_connect"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || List.exists (fun n -> declared n && not (defined n)) [ "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ]
        || declared "sa_http_server_serve_threaded" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs
        || declared "sa_http_server_set_max_body_bytes"
        || declared "sa_http_server_stop_serving"
@@ -48768,7 +48875,7 @@ end;
 end;
   if List.exists (fun n -> declared n && not (defined n))
        [ "sa_md5"; "sa_sha1"; "sa_sha256"; "sa_sha384"; "sa_sha512"; "sa_hmac_sha1"; "sa_hmac_sha256"; "sa_hmac_sha512"; "sa_hmac_sha1_hex"; "sa_hmac_sha256_hex"; "sa_pbkdf2_hmac_sha256"; "sa_hkdf_sha256"; "sa_ecdsa_p256_sign";
-         "sa_ed25519_public_key"; "sa_ed25519_sign"; "sa_ed25519_verify"; "sa_rsa_oaep_sha256_decrypt"; "sa_pg_connect"; "sa_mysql_connect"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls" ]
+         "sa_ed25519_public_key"; "sa_ed25519_sign"; "sa_ed25519_verify"; "sa_rsa_oaep_sha256_decrypt"; "sa_pg_connect"; "sa_mysql_connect"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || List.exists (fun n -> declared n && not (defined n)) [ "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ]
   then begin
     e ".Lsa_hash_alloc:";
     e "    mov r8, rdi";
@@ -50065,7 +50172,7 @@ end;
   end;
   (* ---- sa_cookie value layer (ASM, RFC 6265) ---- *)
   if List.exists (fun n -> declared n && not (defined n))
-       [ "sa_cookie_parse_set_cookie"; "sa_cookie_last_error"; "sa_cookie_free"; "sa_cookie_new"; "sa_cookie_name"; "sa_cookie_value"; "sa_cookie_domain"; "sa_cookie_path"; "sa_cookie_expires"; "sa_cookie_max_age"; "sa_cookie_flags"; "sa_cookie_same_site"; "sa_cookie_is_host_only"; "sa_cookie_set_domain"; "sa_cookie_set_path"; "sa_cookie_set_expires"; "sa_cookie_set_max_age"; "sa_cookie_clear_expiry"; "sa_cookie_set_secure"; "sa_cookie_set_http_only"; "sa_cookie_set_partitioned"; "sa_cookie_set_same_site"; "sa_cookie_serialize"; "sa_cookie_serialize_pair"; "sa_cookie_is_expired"; "sa_cookie_domain_match"; "sa_cookie_path_match"; "sa_cookie_header_pair_count"; "sa_cookie_header_pair_at"; "sa_cookie_jar_new"; "sa_cookie_jar_free"; "sa_cookie_jar_set_policy"; "sa_cookie_jar_policy"; "sa_cookie_jar_store"; "sa_cookie_jar_header"; "sa_cookie_jar_count"; "sa_cookie_jar_at"; "sa_cookie_jar_clear"; "sa_cookie_jar_evict_expired"; "sa_cookie_jar_save"; "sa_cookie_jar_load"; "sa_cookie_jar_request_header"; "sa_cookie_jar_store_response"; "sa_std_tls_client_config_new"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls" ]
+       [ "sa_cookie_parse_set_cookie"; "sa_cookie_last_error"; "sa_cookie_free"; "sa_cookie_new"; "sa_cookie_name"; "sa_cookie_value"; "sa_cookie_domain"; "sa_cookie_path"; "sa_cookie_expires"; "sa_cookie_max_age"; "sa_cookie_flags"; "sa_cookie_same_site"; "sa_cookie_is_host_only"; "sa_cookie_set_domain"; "sa_cookie_set_path"; "sa_cookie_set_expires"; "sa_cookie_set_max_age"; "sa_cookie_clear_expiry"; "sa_cookie_set_secure"; "sa_cookie_set_http_only"; "sa_cookie_set_partitioned"; "sa_cookie_set_same_site"; "sa_cookie_serialize"; "sa_cookie_serialize_pair"; "sa_cookie_is_expired"; "sa_cookie_domain_match"; "sa_cookie_path_match"; "sa_cookie_header_pair_count"; "sa_cookie_header_pair_at"; "sa_cookie_jar_new"; "sa_cookie_jar_free"; "sa_cookie_jar_set_policy"; "sa_cookie_jar_policy"; "sa_cookie_jar_store"; "sa_cookie_jar_header"; "sa_cookie_jar_count"; "sa_cookie_jar_at"; "sa_cookie_jar_clear"; "sa_cookie_jar_evict_expired"; "sa_cookie_jar_save"; "sa_cookie_jar_load"; "sa_cookie_jar_request_header"; "sa_cookie_jar_store_response"; "sa_std_tls_client_config_new"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || List.exists (fun n -> declared n && not (defined n)) [ "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ]
   then begin
     e "# ---- sa_cookie value layer (RFC 6265) ----";
     e "# slot (192 bytes): 0 handle, 8 name_ptr, 16 name_len, 24 value_ptr,";
@@ -75760,7 +75867,7 @@ end;
     e "    ret";
   end;
   if List.exists (fun n -> declared n && not (defined n))
-       [ "sa_std_tls_client_config_new"; "sa_std_tls_client_config_free"; "sa_std_tls_client_config_set_server_name"; "sa_std_tls_client_config_add_ca_file"; "sa_std_tls_client_config_add_ca_memory"; "sa_std_tls_client_config_set_insecure_no_verification"; "sa_std_tls_client_config_set_verify_self_signed"; "sa_std_tls_client_supported"; "sa_std_tls_client_peer_cert_json"; "sa_std_tls_shaped_supported"; "sa_std_tls_shaped_connect"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls" ] then begin
+       [ "sa_std_tls_client_config_new"; "sa_std_tls_client_config_free"; "sa_std_tls_client_config_set_server_name"; "sa_std_tls_client_config_add_ca_file"; "sa_std_tls_client_config_add_ca_memory"; "sa_std_tls_client_config_set_insecure_no_verification"; "sa_std_tls_client_config_set_verify_self_signed"; "sa_std_tls_client_supported"; "sa_std_tls_client_peer_cert_json"; "sa_std_tls_shaped_supported"; "sa_std_tls_shaped_connect"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || List.exists (fun n -> declared n && not (defined n)) [ "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ] then begin
     e "    # === TLS client config block (transcribe) ===";
     e "    # cfg 256B: [0]magic 1129532500 [8]server_name_p [16]server_name_l";
     e "    #   [24]ca_files_arr {ptr,len}* [32]insecure [40]verify_ss";
@@ -76779,7 +76886,7 @@ end;
     e "    ret";
   end;
   if List.exists (fun n -> declared n && not (defined n))
-       [ "sa_std_tls_client_add_ca_file"; "sa_std_tls_client_buffer_data"; "sa_std_tls_client_buffer_free"; "sa_std_tls_client_buffer_len"; "sa_std_tls_client_close"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_read"; "sa_std_tls_client_start_tls"; "sa_std_tls_client_status_json"; "sa_std_tls_client_write"; "sa_std_tls_server_accept"; "sa_std_tls_server_close"; "sa_std_tls_server_ctx_create"; "sa_std_tls_server_ctx_create_memory"; "sa_std_tls_server_ctx_free"; "sa_std_tls_server_ctx_require_client_cert"; "sa_std_tls_server_ctx_set_alpn"; "sa_std_tls_server_ctx_set_version_bounds"; "sa_std_tls_server_negotiated_json"; "sa_std_tls_server_peer_cert_chain_json"; "sa_std_tls_server_read"; "sa_std_tls_server_session_verify_result"; "sa_std_tls_server_write"; "sa_std_tls_shaped_buffer_data"; "sa_std_tls_shaped_buffer_free"; "sa_std_tls_shaped_buffer_len"; "sa_std_tls_shaped_close"; "sa_std_tls_shaped_hello_ja3"; "sa_std_tls_shaped_hello_ja3_string"; "sa_std_tls_shaped_hello_ja4"; "sa_std_tls_shaped_negotiated_json"; "sa_std_tls_shaped_peer_cert_chain_json"; "sa_std_tls_shaped_read"; "sa_std_tls_shaped_session_blob"; "sa_std_tls_shaped_start_tls"; "sa_std_tls_shaped_write"; "sa_std_dtls_server_ctx_create"; "sa_std_dtls_server_ctx_free"; "sa_std_dtls_server_accept"; "sa_std_dtls_server_read"; "sa_std_dtls_server_write"; "sa_std_dtls_server_close"; "sa_std_quic_endpoint_create"; "sa_std_quic_endpoint_destroy"; "sa_std_quic_client_connect"; "sa_std_quic_server_listen"; "sa_std_quic_server_poll"; "sa_std_quic_server_accept"; "sa_std_quic_conn_poll"; "sa_std_quic_conn_handshake_completed"; "sa_std_quic_conn_close"; "sa_std_quic_stream_open"; "sa_std_quic_stream_write"; "sa_std_quic_stream_read"; "sa_std_http3_session_create"; "sa_std_http3_session_bind"; "sa_std_http3_session_destroy"; "sa_std_http3_submit_request"; "sa_std_http3_server_next_request"; "sa_std_http3_request_field"; "sa_std_http3_submit_response"; "sa_std_http3_response_status"; "sa_std_http3_stream_read"; "sa_std_quic_supported"; "sa_std_http3_supported"; "sa_std_quic_capabilities_json"; "sa_std_quic_constants_json"; "sa_std_http3_constants_json"; "sa_std_quic_buffer_data"; "sa_std_quic_buffer_len"; "sa_std_quic_buffer_free"; "sa_std_dtls_supported"; "sa_std_dtls_status_json"; "sa_std_dtls_buffer_data"; "sa_std_dtls_buffer_len"; "sa_std_dtls_buffer_free"; "sa_std_tls_server_supported"; "sa_std_tls_server_status_json"; "sa_std_tls_server_buffer_data"; "sa_std_tls_server_buffer_len"; "sa_std_tls_server_buffer_free"; "sa_std_http2_supported"; "sa_std_http2_status_json"; "sa_std_http2_constants_json"; "sa_std_http2_get_default_settings_json"; "sa_std_http2_sensitive_headers"; "sa_std_http2_nghttp2_version_json"; "sa_std_http2_buffer_data"; "sa_std_http2_buffer_len"; "sa_std_http2_buffer_free"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_std_http2_get_packed_settings"; "sa_std_http2_get_unpacked_settings_json"; "sa_std_http2_perform_server_handshake"; "sa_std_ws_client_status_json"; "sa_std_ws_client_buffer_data"; "sa_std_ws_client_buffer_len"; "sa_std_ws_client_buffer_free"; "sa_std_ws_client_supported"; "sa_std_ws_client_connect"; "sa_std_ws_client_add_ca_file"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_netx_init"; "sa_netx_listen"; "sa_netx_recv_ticket"; "sa_netx_push_outbound"; "sa_netx_broadcast"; "sa_netx_close_slot"; "sa_netx_shutdown"; "sa_std_ssh_supported"; "sa_std_ssh_buffer_data"; "sa_std_ssh_buffer_len"; "sa_std_ssh_buffer_free"; "sa_std_ssh_client_connect"; "sa_std_ssh_hostkey_fingerprint"; "sa_std_ssh_auth_password"; "sa_std_ssh_auth_keyfile"; "sa_std_ssh_exec"; "sa_std_ssh_sftp_read"; "sa_std_ssh_sftp_write"; "sa_std_ssh_sftp_stat"; "sa_std_ssh_session_close"; "sa_std_ssh_server_listen"; "sa_std_ssh_server_bind_close"; "sa_std_ssh_server_accept"; "sa_std_ssh_server_auth_next"; "sa_std_ssh_server_auth_accept"; "sa_std_ssh_server_auth_deny"; "sa_std_ssh_server_channel_accept"; "sa_std_ssh_server_channel_exec"; "sa_std_ssh_channel_write"; "sa_std_ssh_channel_read"; "sa_std_ssh_channel_send_exit"; "sa_std_ssh_channel_close"; "sa_std_ssh_server_session_close"; "sa_ts_available"; "sa_ts_parser_new"; "sa_ts_parser_free"; "sa_ts_parser_set_language"; "sa_ts_parse"; "sa_ts_tree_free"; "sa_ts_tree_root"; "sa_ts_tree_sexp"; "sa_ts_node_free"; "sa_ts_node_type"; "sa_ts_node_text"; "sa_ts_node_byte_range"; "sa_ts_node_child_count"; "sa_ts_node_named_child_count"; "sa_ts_node_child"; "sa_ts_node_child_by_field"; "sa_ts_node_parent"; "sa_ts_node_is_named"; "sa_ts_node_is_missing"; "sa_ts_node_has_error"; "sa_ts_node_start_point"; "sa_ts_node_end_point"; "sa_ts_query_new"; "sa_ts_query_free"; "sa_ts_query_pattern_count"; "sa_ts_query_capture_count"; "sa_ts_query_capture_name"; "sa_ts_query_cursor_new"; "sa_ts_query_cursor_free"; "sa_ts_query_exec"; "sa_ts_query_next_match"; "sa_ts_query_match_capture"; "sa_ts_tree_edit"; "sa_ts_parse_incremental" ] then begin
+       [ "sa_std_tls_client_add_ca_file"; "sa_std_tls_client_buffer_data"; "sa_std_tls_client_buffer_free"; "sa_std_tls_client_buffer_len"; "sa_std_tls_client_close"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_read"; "sa_std_tls_client_start_tls"; "sa_std_tls_client_status_json"; "sa_std_tls_client_write"; "sa_std_tls_server_accept"; "sa_std_tls_server_close"; "sa_std_tls_server_ctx_create"; "sa_std_tls_server_ctx_create_memory"; "sa_std_tls_server_ctx_free"; "sa_std_tls_server_ctx_require_client_cert"; "sa_std_tls_server_ctx_set_alpn"; "sa_std_tls_server_ctx_set_version_bounds"; "sa_std_tls_server_negotiated_json"; "sa_std_tls_server_peer_cert_chain_json"; "sa_std_tls_server_read"; "sa_std_tls_server_session_verify_result"; "sa_std_tls_server_write"; "sa_std_tls_shaped_buffer_data"; "sa_std_tls_shaped_buffer_free"; "sa_std_tls_shaped_buffer_len"; "sa_std_tls_shaped_close"; "sa_std_tls_shaped_hello_ja3"; "sa_std_tls_shaped_hello_ja3_string"; "sa_std_tls_shaped_hello_ja4"; "sa_std_tls_shaped_negotiated_json"; "sa_std_tls_shaped_peer_cert_chain_json"; "sa_std_tls_shaped_read"; "sa_std_tls_shaped_session_blob"; "sa_std_tls_shaped_start_tls"; "sa_std_tls_shaped_write"; "sa_std_dtls_server_ctx_create"; "sa_std_dtls_server_ctx_free"; "sa_std_dtls_server_accept"; "sa_std_dtls_server_read"; "sa_std_dtls_server_write"; "sa_std_dtls_server_close"; "sa_std_quic_endpoint_create"; "sa_std_quic_endpoint_destroy"; "sa_std_quic_client_connect"; "sa_std_quic_server_listen"; "sa_std_quic_server_poll"; "sa_std_quic_server_accept"; "sa_std_quic_conn_poll"; "sa_std_quic_conn_handshake_completed"; "sa_std_quic_conn_close"; "sa_std_quic_stream_open"; "sa_std_quic_stream_write"; "sa_std_quic_stream_read"; "sa_std_http3_session_create"; "sa_std_http3_session_bind"; "sa_std_http3_session_destroy"; "sa_std_http3_submit_request"; "sa_std_http3_server_next_request"; "sa_std_http3_request_field"; "sa_std_http3_submit_response"; "sa_std_http3_response_status"; "sa_std_http3_stream_read"; "sa_std_quic_supported"; "sa_std_http3_supported"; "sa_std_quic_capabilities_json"; "sa_std_quic_constants_json"; "sa_std_http3_constants_json"; "sa_std_quic_buffer_data"; "sa_std_quic_buffer_len"; "sa_std_quic_buffer_free"; "sa_std_dtls_supported"; "sa_std_dtls_status_json"; "sa_std_dtls_buffer_data"; "sa_std_dtls_buffer_len"; "sa_std_dtls_buffer_free"; "sa_std_tls_server_supported"; "sa_std_tls_server_status_json"; "sa_std_tls_server_buffer_data"; "sa_std_tls_server_buffer_len"; "sa_std_tls_server_buffer_free"; "sa_std_http2_supported"; "sa_std_http2_status_json"; "sa_std_http2_constants_json"; "sa_std_http2_get_default_settings_json"; "sa_std_http2_sensitive_headers"; "sa_std_http2_nghttp2_version_json"; "sa_std_http2_buffer_data"; "sa_std_http2_buffer_len"; "sa_std_http2_buffer_free"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_std_http2_get_packed_settings"; "sa_std_http2_get_unpacked_settings_json"; "sa_std_http2_perform_server_handshake"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_ws_client_status_json"; "sa_std_ws_client_buffer_data"; "sa_std_ws_client_buffer_len"; "sa_std_ws_client_buffer_free"; "sa_std_ws_client_supported"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_netx_init"; "sa_netx_listen"; "sa_netx_recv_ticket"; "sa_netx_push_outbound"; "sa_netx_broadcast"; "sa_netx_close_slot"; "sa_netx_shutdown"; "sa_std_ws_client_add_ca_file"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_netx_init"; "sa_netx_listen"; "sa_netx_recv_ticket"; "sa_netx_push_outbound"; "sa_netx_broadcast"; "sa_netx_close_slot"; "sa_netx_shutdown"; "sa_std_ssh_supported"; "sa_std_ssh_buffer_data"; "sa_std_ssh_buffer_len"; "sa_std_ssh_buffer_free"; "sa_std_ssh_client_connect"; "sa_std_ssh_hostkey_fingerprint"; "sa_std_ssh_auth_password"; "sa_std_ssh_auth_keyfile"; "sa_std_ssh_exec"; "sa_std_ssh_sftp_read"; "sa_std_ssh_sftp_write"; "sa_std_ssh_sftp_stat"; "sa_std_ssh_session_close"; "sa_std_ssh_server_listen"; "sa_std_ssh_server_bind_close"; "sa_std_ssh_server_accept"; "sa_std_ssh_server_auth_next"; "sa_std_ssh_server_auth_accept"; "sa_std_ssh_server_auth_deny"; "sa_std_ssh_server_channel_accept"; "sa_std_ssh_server_channel_exec"; "sa_std_ssh_channel_write"; "sa_std_ssh_channel_read"; "sa_std_ssh_channel_send_exit"; "sa_std_ssh_channel_close"; "sa_std_ssh_server_session_close"; "sa_ts_available"; "sa_ts_parser_new"; "sa_ts_parser_free"; "sa_ts_parser_set_language"; "sa_ts_parse"; "sa_ts_tree_free"; "sa_ts_tree_root"; "sa_ts_tree_sexp"; "sa_ts_node_free"; "sa_ts_node_type"; "sa_ts_node_text"; "sa_ts_node_byte_range"; "sa_ts_node_child_count"; "sa_ts_node_named_child_count"; "sa_ts_node_child"; "sa_ts_node_child_by_field"; "sa_ts_node_parent"; "sa_ts_node_is_named"; "sa_ts_node_is_missing"; "sa_ts_node_has_error"; "sa_ts_node_start_point"; "sa_ts_node_end_point"; "sa_ts_query_new"; "sa_ts_query_free"; "sa_ts_query_pattern_count"; "sa_ts_query_capture_count"; "sa_ts_query_capture_name"; "sa_ts_query_cursor_new"; "sa_ts_query_cursor_free"; "sa_ts_query_exec"; "sa_ts_query_next_match"; "sa_ts_query_match_capture"; "sa_ts_tree_edit"; "sa_ts_parse_incremental"; "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || List.exists (fun n -> declared n && not (defined n)) [ "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs then begin
     e "    # === probe/JSON buffer family (transcribe) ===";
     e "    # buffer block 64B: [0]magic [8]data [16]len";
     e "    # magics: QUIC=1128879441 DTLS=1397511236 TLSV=1448299604 H2BF=1178743368 WSCL=1279480663";
@@ -77035,10 +77142,10 @@ end;
     e "    mov dword ptr [rdx], 0";
     e "    jmp .Lpf_bad22";
   if List.exists (fun n -> declared n && not (defined n))
-       [ "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config";
+       [ "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config";
          "sa_std_tls_client_start_tls"; "sa_std_tls_client_read";
          "sa_std_tls_client_write"; "sa_std_tls_client_close";
-         "sa_std_tls_client_add_ca_file" ] then begin
+         "sa_std_tls_client_add_ca_file"; "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs then begin
     e "# ---- ASM TLS 1.3 client (x25519 + AES128-GCM-SHA256) ----";
     e ".Lt_memcpy:";
     e "    mov rcx, rdx";
@@ -77873,28 +77980,28 @@ end;
     e "    push rbx";
     e "    push r12";
     e "    push r13";
-    e "    sub rsp, 16896";
-    e "    mov rax, [rsp+16928]";
-    e "    mov [rsp+16800], rax";
-    e "    mov [rsp+16808], rdi";
-    e "    mov [rsp+16816], rsi";
-    e "    mov [rsp+16824], rdx";
-    e "    mov [rsp+16832], rcx";
-    e "    mov [rsp+16840], r8";
-    e "    mov [rsp+16848], r9";
-    e "    # inner at rsp+512: plain || type";
-    e "    lea rdi, [rsp+512]";
+    e "    sub rsp, 34000";
+    e "    mov rax, [rsp+34032]";
+    e "    mov [rsp+33600], rax";
+    e "    mov [rsp+33608], rdi";
+    e "    mov [rsp+33616], rsi";
+    e "    mov [rsp+33624], rdx";
+    e "    mov [rsp+33632], rcx";
+    e "    mov [rsp+33640], r8";
+    e "    mov [rsp+33648], r9";
+    e "    # inner at rsp+17000: plain || type";
+    e "    lea rdi, [rsp+17000]";
     e "    mov rsi, r9";
-    e "    mov rdx, [rsp+16800]";
+    e "    mov rdx, [rsp+33600]";
     e "    call .Lt_memcpy";
-    e "    mov rax, [rsp+16800]";
-    e "    mov rcx, [rsp+16840]";
-    e "    mov byte ptr [rsp+512+rax], cl";
+    e "    mov rax, [rsp+33600]";
+    e "    mov rcx, [rsp+33640]";
+    e "    mov byte ptr [rsp+17000+rax], cl";
     e "    # hdr at rsp+256";
     e "    mov byte ptr [rsp+256], 0x17";
     e "    mov byte ptr [rsp+257], 3";
     e "    mov byte ptr [rsp+258], 3";
-    e "    mov rax, [rsp+16800]";
+    e "    mov rax, [rsp+33600]";
     e "    add rax, 17";
     e "    mov rcx, rax";
     e "    shr rcx, 8";
@@ -77902,14 +78009,14 @@ end;
     e "    mov byte ptr [rsp+260], al";
     e "    # nonce rsp+272";
     e "    lea rdi, [rsp+272]";
-    e "    mov rsi, [rsp+16824]";
+    e "    mov rsi, [rsp+33624]";
     e "    mov edx, 12";
     e "    call .Lt_memcpy";
-    e "    mov rax, [rsp+16832]";
+    e "    mov rax, [rsp+33632]";
     e "    bswap rax";
     e "    xor [rsp+276], rax";
     e "    # argstruct rsp";
-    e "    mov rax, [rsp+16816]";
+    e "    mov rax, [rsp+33616]";
     e "    mov [rsp], rax";
     e "    mov qword ptr [rsp+8], 16";
     e "    lea rax, [rsp+272]";
@@ -77917,25 +78024,25 @@ end;
     e "    lea rax, [rsp+256]";
     e "    mov [rsp+24], rax";
     e "    mov qword ptr [rsp+32], 5";
-    e "    lea rax, [rsp+512]";
+    e "    lea rax, [rsp+17000]";
     e "    mov [rsp+40], rax";
-    e "    mov rax, [rsp+16800]";
+    e "    mov rax, [rsp+33600]";
     e "    inc rax";
     e "    mov [rsp+48], rax";
     e "    lea rax, [rsp+261]";
     e "    mov [rsp+56], rax";
     e "    mov edi, 1";
     e "    lea rsi, [rsp]";
-    e "    lea rdx, [rsp+320]";
+    e "    lea rdx, [rsp+33568]";
     e "    call .Laes_gcm_core";
-    e "    mov rax, [rsp+16800]";
+    e "    mov rax, [rsp+33600]";
     e "    lea rdi, [rsp+261+rax+1]";
-    e "    lea rsi, [rsp+320]";
+    e "    lea rsi, [rsp+33568]";
     e "    mov edx, 16";
     e "    call .Lt_memcpy";
-    e "    mov rdi, [rsp+16808]";
+    e "    mov rdi, [rsp+33608]";
     e "    lea rsi, [rsp+256]";
-    e "    mov rdx, [rsp+16800]";
+    e "    mov rdx, [rsp+33600]";
     e "    add rdx, 22";
     e "    call .Lh_send_all";
     e "    test eax, eax";
@@ -77945,7 +78052,7 @@ end;
     e ".Lt_rs_ok:";
     e "    xor eax, eax";
     e ".Lt_rs_out:";
-    e "    add rsp, 16896";
+    e "    add rsp, 34000";
     e "    pop r13";
     e "    pop r12";
     e "    pop rbx";
@@ -81168,8 +81275,7 @@ end;
     e ".Lt_hello_mid: .byte 0,2,0x13,1,1,0";
     e ".Lt_hello_exts: .byte 0,43,0,3,2,3,4, 0,10,0,4,0,2,0,29, 0,13,0,12,0,10,4,3,8,4,4,1,8,7,8,8, 0,51,0,38,0,36,0,29,0,32";
     e ".Lt_hello_tail: .byte 0,45,0,2,1,1";
-    e ".Lt_global_ca_count: .quad 0";
-    e ".Lt_global_ca: .zero 256";
+
   end;
     e "    # tls client/server/shaped probe surface (no stack linked)";
     e ".Lpf_ctor_rcx:";
@@ -84823,17 +84929,28 @@ end;
     e "    jz .Lwscl_conn_bad22";
     e "    cmp r12, 6";
     e "    jb .Lwscl_conn_check_ws";
+    e "    cmp dword ptr [rbx], 0x7373772f";
+    e "    je .Lwscl_conn_check_ws";
     e "    cmp dword ptr [rbx], 0x3a737377";
     e "    jne .Lwscl_conn_check_ws";
     e "    cmp word ptr [rbx+4], 0x2f2f";
-    e "    je .Lwscl_conn_unsup";
+    e "    je .Lwscl_conn_go";
     e ".Lwscl_conn_check_ws:";
     e "    cmp r12, 5";
     e "    jb .Lwscl_conn_bad22";
     e "    cmp dword ptr [rbx], 0x2f3a7377";
+    e "    je .Lwscl_conn_ws_slash";
+    e "    cmp r12, 8";
+    e "    jb .Lwscl_conn_bad22";
+    e "    cmp dword ptr [rbx], 0x70747468";
     e "    jne .Lwscl_conn_bad22";
+    e "    cmp dword ptr [rbx+4], 0x2f2f3a73";
+    e "    jne .Lwscl_conn_bad22";
+    e "    jmp .Lwscl_conn_go";
+    e ".Lwscl_conn_ws_slash:";
     e "    cmp byte ptr [rbx+4], 47";
     e "    jne .Lwscl_conn_bad22";
+    e ".Lwscl_conn_go:";
     e "    xor edi, edi";
     e "    lea rsi, [rsp]";
     e "    call sa_http_client_new";
@@ -84866,7 +84983,11 @@ end;
   end;
     e "sa_std_ws_client_add_ca_file:";
     e "    push rbx";
+    e "    push r12";
+    e "    push r13";
     e "    sub rsp, 512";
+    e "    mov r12, rdi";
+    e "    mov r13, rsi";
     e "    test rdi, rdi";
     e "    jz .Lwscl_ca_bad";
     e "    test rsi, rsi";
@@ -84896,12 +85017,23 @@ end;
     e "    mov rdi, rax";
     e "    mov eax, 3";
     e "    syscall";
+    e "    mov rax, [rip + .Lt_global_ca_count]";
+    e "    cmp rax, 16";
+    e "    jae .Lwscl_ca_ok";
+    e "    lea rcx, [rip + .Lt_global_ca]";
+    e "    shl rax, 4";
+    e "    mov [rcx+rax], r12";
+    e "    mov [rcx+rax+8], r13";
+    e "    inc qword ptr [rip + .Lt_global_ca_count]";
+    e ".Lwscl_ca_ok:";
     e "    xor eax, eax";
     e "    jmp .Lwscl_ca_out";
     e ".Lwscl_ca_bad:";
     e "    mov rax, -22";
     e ".Lwscl_ca_out:";
     e "    add rsp, 512";
+    e "    pop r13";
+    e "    pop r12";
     e "    pop rbx";
     e "    ret";
   if List.exists (fun n -> declared n && not (defined n)) [ "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close" ] then begin
@@ -85134,10 +85266,11 @@ end;
          "sa_aes_gcm_encrypt"; "sa_aes_gcm_decrypt";
          "sa_rsa_jwk_to_spki"; "sa_rsa_spki_to_jwk";
          "sa_rsa_pkcs1_verify"; "sa_rsa_pkcs1_sign"; "sa_rsa_oaep_sha256_decrypt";
-         "sa_rsa_generate_keypair"; "sa_std_tls_client_connect";
+         "sa_rsa_generate_keypair"; "sa_std_ws_client_connect";
+         "sa_http_client_websocket_connect"; "sa_std_tls_client_connect";
          "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls";
          "sa_std_tls_client_read"; "sa_std_tls_client_write";
-         "sa_std_tls_client_close" ]
+         "sa_std_tls_client_close" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || List.exists (fun n -> declared n && not (defined n)) [ "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ]
   then begin
     e "# ---- x509 reader + ECDSA signature DER conversion ----";
     e ".Lx_read:";
@@ -87333,7 +87466,7 @@ end;
     e "    ret";
     end;
     if List.exists (fun n -> declared n && not (defined n))
-         [ "sa_aes_gcm_encrypt"; "sa_aes_gcm_decrypt"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls"; "sa_std_tls_client_read"; "sa_std_tls_client_write"; "sa_std_tls_client_close" ]
+         [ "sa_aes_gcm_encrypt"; "sa_aes_gcm_decrypt"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_start_tls"; "sa_std_tls_client_read"; "sa_std_tls_client_write"; "sa_std_tls_client_close" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || List.exists (fun n -> declared n && not (defined n)) [ "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ]
     then begin
     e "# ---- AES-GCM ----";
     e ".Laes_expand:";
@@ -88223,8 +88356,9 @@ end;
     end;
     if List.exists (fun n -> declared n && not (defined n))
          [ "sa_ed25519_public_key"; "sa_ed25519_sign"; "sa_ed25519_verify";
+           "sa_std_ws_client_connect"; "sa_http_client_websocket_connect";
            "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config";
-           "sa_std_tls_client_start_tls" ]
+           "sa_std_tls_client_start_tls" ] || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || List.exists (fun n -> declared n && not (defined n)) [ "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded" ]
     then begin
     e "# ---- Ed25519 (RFC 8032) ----";
     e ".Le_addmod:";
@@ -99271,6 +99405,8 @@ let emit_asm m =
   e "sa_http_readers: .skip 1024";
   e "sa_http_async_ops: .skip 512";
   e "sa_http_ws_slots: .skip 2048";
+  e ".Lt_global_ca_count: .skip 8";
+  e ".Lt_global_ca: .skip 256";
   e "sa_http_sws_slots: .skip 2048";
   e "sa_hsws_next: .skip 8";
   e "sa_http_sse_slots: .skip 2048";
