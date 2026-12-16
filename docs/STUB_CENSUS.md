@@ -136,6 +136,9 @@ available=0/构造器 8/句柄类 2 与 sci 一致); ASM 保持 probe,
 
 ## dtls (11) — 照抄源 src/runtime/sa_dtls.zig (dlopen OpenSSL)
 
+interp 已真 (DTLS 1.2 ECDHE P-256 + AES-GCM, supported=1);
+ASM probe (supported=0), 登记 partial, 原生分批计划见合计节。
+
 - sa_std_dtls_buffer_data (sa_std/net/dtls.sai)
 - sa_std_dtls_buffer_free (sa_std/net/dtls.sai)
 - sa_std_dtls_buffer_len (sa_std/net/dtls.sai)
@@ -209,6 +212,8 @@ S3c peer_cert_chain_json ASM 已真: session 存呈现链, 渲染 subject/issuer
 
 ## bcrypt (2) — 照抄源 src/runtime/sa_crypto.zig (dlopen libcrypt)
 
+双路原生 EksBlowfish 已真。
+
 - sa_bcrypt_hash (sa_std/crypto/crypto.sai)
 - sa_bcrypt_verify (sa_std/crypto/crypto.sai)
 
@@ -219,11 +224,22 @@ S3c peer_cert_chain_json ASM 已真: session 存呈现链, 渲染 subject/issuer
 - sa_keyring_remove (sa_std/crypto/crypto.sai)
 - sa_keyring_set (sa_std/crypto/crypto.sai)
 
-## 合计 probe-only 家族 139
+## 合计 (2026-12-17 刷新, HEAD baf3fac)
+
+家族总面 139: 双路全真 61 (ssh26+tls_server18+tls_shaped15+bcrypt2);
+interp 真/ASM probe 49 (tree_sitter34+dtls11+keyring4);
+双路 probe 29 (quic18+http3 11, 未批准装包保持诚实 probe)。
+interp probe 剩余 29; ASM probe 剩余 78。
+tls_client ASM 证书验证已真 (非 insecure 必验链+主机名+CA 锚点);
+http2 server 仅 perform_server_handshake 与 sci 对等, 非 stub。
+http retry: interp 已按 sci httpRequestExec 落地 (429/5xx/传输错误
+5 次重试, 退避 1/2/4/8/16s, Retry-After 封顶 300s; v2/sse_post 单次);
+ASM http retry 待下一单元。dtls ASM 原生评估: DTLS 1.2 可行约 4 批
+(ctx/cookie/flight/epoch AEAD/read-write), 复用 TLS ASM 证书与密码块。
 
 ## 部分 stub (interp 真 / ASM 缺, 或反之)
 
-- tls_client ASM 验证模式: connect/connect_config/start_tls/read/write/close/add_ca_file (7) — interp 真 TLS1.3, ASM 仅 insecure; 照抄源 src/runtime/sa_tls_client.zig
+- tls_client ASM 验证模式: 已真 (connect/connect_config/start_tls/read/write/close/add_ca_file, 非 insecure 必验链); peer_cert_json 双路 -1
 - wss ASM: 已真实现 (a9a04b2, ws over ASM TLS transport, test_wss_client interp+ASM 双跑); 旧登记已过期
 - http2 server session: 仅 perform_server_handshake, 无 server 请求处理; 照抄源 src/runtime/sa_http2.zig
 - va_* / native escape 非空: 双路响亮报错 (sci 同为边界)
@@ -240,8 +256,10 @@ S3c peer_cert_chain_json ASM 已真: session 存呈现链, 渲染 subject/issuer
 
 ## 批次计划
 
-1. ASM tls_client 证书验证 (清 7 + 恢复 probe3/wsclient ASM e2e)
-2. bcrypt 原生 interp+ASM (EksBlowfish, 照抄 sa_crypto.zig 错误码)
-3. tls_server 原生 TLS1.3 interp+ASM (照抄 sa_tls_server.zig)
-4. tls_shaped 原生 interp+ASM (profile/JA3/JA4, 照抄 sa_tls_shaped*.zig)
-5. dtls / ssh / quic / http3 / tree_sitter / keyring: 先逐项核对无库时 unsupported 语义与 sci 一致; 有库家族 (ssh server libssh) 再评估原生或 interp dlopen
+1. ~~ASM tls_client 证书验证~~ 已完成
+2. ~~bcrypt 原生 interp+ASM~~ 已完成
+3. ~~tls_server 原生 TLS1.3 interp+ASM~~ 已完成
+4. ~~tls_shaped 原生 interp+ASM~~ 已完成
+5. ASM http retry (interp 已落地); dtls ASM 原生 1.2 分批;
+   tree_sitter/keyring ASM probe (dlopen 语义, ASM 无 dlopen);
+   quic/http3 待装包批准

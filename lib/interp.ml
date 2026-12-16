@@ -6205,7 +6205,7 @@ let http_reason = function
   | 500 -> "Internal Server Error"
   | _ -> ""
 
-let http_do_request req =
+let http_do_request_once req =
   match http_parse_url req.hr_url with
   | None -> raise End_of_file
   | Some (host, port, path) ->
@@ -6334,6 +6334,43 @@ let http_do_request req =
       in
       Unix.close fd;
       { hrp_status = status; hrp_body = body; hrp_headers = hdrs }
+
+(* sci httpRequestExec retry wrapper (sa_http_client/exec.zig): up to
+   5 retries (6 attempts) on 429/5xx and transient transport errors,
+   exponential backoff 1/2/4/8/16s, Retry-After honoured capped 300s.
+   Deterministic failures (unparseable URL) are not retried, mirroring
+   sci's PermissionDenied carve-out. v2 send paths call _once directly,
+   as sci v2 does not use this wrapper. *)
+let http_retry_after_secs hdrs =
+  match http_lookup_header hdrs "retry-after" with
+  | None -> 0
+  | Some v ->
+      (try min 300 (max 0 (int_of_string (trim_ws_t v))) with _ -> 0)
+
+let http_do_request req =
+  if http_parse_url req.hr_url = None then http_do_request_once req
+  else
+    let rec attempt n =
+      match (try Ok (http_do_request_once req) with e -> Error e) with
+      | Error e ->
+          if n < 5 then begin
+            Unix.sleepf (float_of_int (1 lsl min n 4));
+            attempt (n + 1)
+          end else raise e
+      | Ok resp ->
+          let retryable =
+            resp.hrp_status = 429
+            || (resp.hrp_status >= 500 && resp.hrp_status < 600)
+          in
+          if retryable && n < 5 then begin
+            let wait =
+              max (1 lsl min n 4) (http_retry_after_secs resp.hrp_headers)
+            in
+            Unix.sleepf (float_of_int wait);
+            attempt (n + 1)
+          end else resp
+    in
+    attempt 0
 
 let env_opt k = try Some (Unix.getenv k) with Not_found -> None
 
@@ -13867,8 +13904,8 @@ and call_builtin it name args =
         mem_store it (need 0) U32 (VInt 0L);
         VInt 0L
       end
-  (* dtls/quic/http3 probe surface: no protocol stack is linked, matching
-     sci without OpenSSL/ngtcp2/nghttp3. Constructors report -1
+  (* quic/http3 probe surface: no protocol stack is linked, matching
+     sci without ngtcp2/nghttp3 (dtls is native below). Constructors report -1
      (UNSUPPORTED) after zeroing the out slot; null out slots and invalid
      handles report -22; destroy/close of handle 0 succeed. No valid
      handle can ever be created, so nonzero handles are invalid. *)
@@ -14637,7 +14674,7 @@ and call_builtin it name args =
        | _ -> VInt 2L)
   | "sa_std_ssh_supported" ->
       (* native client (bit0) + server pending state machine
-         (bit1) -- sci flags semantics; ASM stays probe 0 *)
+         (bit1) -- sci flags semantics; ASM also flags 3 since S4c *)
       if to_int64 (need 0) = 0L then VInt 1L
       else begin
         mem_store it (need 0) U32 (VInt 3L);
@@ -27533,7 +27570,7 @@ and call_builtin it name args =
         | None -> VInt 5L
         | Some req ->
             (try
-               let resp = http_do_request req in
+               let resp = http_do_request_once req in
                if String.length resp.hrp_body > !(req.hr_max) then
                  VInt 4L
                else begin
@@ -27555,7 +27592,7 @@ and call_builtin it name args =
         | Some req ->
             let result =
               try
-                let resp = http_do_request req in
+                let resp = http_do_request_once req in
                 if String.length resp.hrp_body > !(req.hr_max) then None
                 else begin
                   let rh = !(it.next_handle) in
@@ -27715,7 +27752,7 @@ and call_builtin it name args =
         in
         let status, resp_body, failed =
           try
-            let resp = http_do_request req in
+            let resp = http_do_request_once req in
             (resp.hrp_status, resp.hrp_body, false)
           with _ -> (0, "", true)
         in
