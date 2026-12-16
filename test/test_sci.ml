@@ -3096,6 +3096,134 @@ L_N:\n\
     call @sa_print_bytes(&ERR_MSG, 4)\n\
     return 1\\n"
 
+let peer_src =
+  prog
+    "@extern sa_b64dec(&in: ptr, len: u64, &out: ptr) -> u64\n\
+@extern sa_b64dec_simd(&in: ptr, len: u64, &out: ptr) -> u64\n\
+@extern sa_hexdec(&in: ptr, len: u64, &out: ptr) -> u64\n\
+@extern sa_hexdec_simd(&in: ptr, len: u64, &out: ptr) -> u64\n\
+@extern sa_mfind_u8(&hay: ptr, hlen: u64, &ndl: ptr, nlen: u64) -> u64\n\
+@extern sa_mfind_u32(&data: ptr, cnt: u64, needle: u32) -> u64\n\
+@extern sa_esc_html(&in: ptr, len: u64, &out: ptr) -> u64\n\
+@const B64 = utf8:\"aGVsbG8=\"\n\
+@const B64BAD = utf8:\"aGVs!G8=\"\n\
+@const HEX = utf8:\"48656c6c6f\"\n\
+@const HEXBAD = utf8:\"4865zz\"\n\
+@const HAY = utf8:\"hello world\"\n\
+@const NDL = utf8:\"wor\"\n\
+@const NDL2 = utf8:\"xyz\"\n\
+@const HTML = utf8:\"<a&b>\"\n\
+@chk(v: i64, want: i64) -> i64:\n\
+L_E:\n\
+    ok = eq v, want\n\
+    !v\n\
+    !want\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@chkb(&p: ptr, idx: i64, want: i64) -> i64:\n\
+L_E:\n\
+    q = ptr_add p, idx\n\
+    v = load q+0 as u8\n\
+    !q\n\
+    !idx\n\
+    !p\n\
+    c = call @chk(v, want)\n\
+    !v\n\
+    !want\n\
+    return c\n\
+@main() -> i32:\n\
+L_E:\n\
+    cnt = 0 as i64\n\
+    buf = stack_alloc 64\n\
+    arr = stack_alloc 16\n\
+    store arr+0, 10 as u32\n\
+    store arr+4, 20 as u32\n\
+    store arr+8, 30 as u32\n\
+    v = call @sa_b64dec(&B64, 8, &buf)\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    c = call @chkb(&buf, 0, 104)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    c = call @chkb(&buf, 4, 111)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    v = call @sa_b64dec_simd(&B64BAD, 8, &buf)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_hexdec(&HEX, 10, &buf)\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    c = call @chkb(&buf, 0, 72)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    c = call @chkb(&buf, 4, 111)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    v = call @sa_hexdec_simd(&HEXBAD, 6, &buf)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_mfind_u8(&HAY, 11, &NDL, 3)\n\
+    c = call @chk(v, 6)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_mfind_u8(&HAY, 11, &NDL2, 3)\n\
+    c = call @chk(v, 11)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_mfind_u32(&arr, 3, 20)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_mfind_u32(&arr, 3, 99)\n\
+    c = call @chk(v, 3)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_esc_html(&HTML, 5, &buf)\n\
+    c = call @chk(v, 15)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    c = call @chkb(&buf, 0, 38)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    c = call @chkb(&buf, 1, 108)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    c = call @chkb(&buf, 11, 38)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    ok = eq cnt, 16\n\
+    !cnt\n\
+    !buf\n\
+    !arr\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n"
+
 let overlay_src =
   prog
     "@ffi_wrapper main() -> i32:\n\
@@ -3683,6 +3811,7 @@ let test_interp () =
   expect_run "sa_regex interp" regex_src 0 "ok\n";
   expect_run "sa_json stream/scanner interp" jsonstream_src 0 "ok\n";
   expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
+  expect_run "peer helpers interp" peer_src 0 "ok\n";
   expect_run "interp overlay f32 bits" overlay_src 0 "ok\n"
 
 (* ------------------------------------------------------------------ *)
@@ -8939,6 +9068,7 @@ let test_asm_e2e () =
         ("regex", regex_src, 0, "ok\n");
         ("jsonstream", jsonstream_src, 0, "ok\n");
         ("tls", tls_src, 0, "ok\n");
+        ("peer", peer_src, 0, "ok\n");
         ("overlay", overlay_src, 0, "ok\n");
         ("pty", pty_src, 0, "ok\n");
         ("procpath", procpath_src, 0, "ok\n");
