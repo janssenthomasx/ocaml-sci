@@ -155,6 +155,32 @@ type jwriter = {
   mutable jw_result : int;
 }
 
+type cookie = {
+  mutable ck_name : string;
+  mutable ck_value : string;
+  mutable ck_domain : string;
+  mutable ck_has_domain : bool;
+  mutable ck_host_only : bool;
+  mutable ck_path : string;
+  mutable ck_has_path : bool;
+  mutable ck_expires : int64 option;
+  mutable ck_max_age : int64 option;
+  mutable ck_secure : bool;
+  mutable ck_http_only : bool;
+  mutable ck_partitioned : bool;
+  mutable ck_same_site : int;
+  mutable ck_seq : int64;
+  mutable ck_serial : string;
+  mutable ck_pair : string;
+}
+
+type cookie_jar = {
+  mutable jar_entries : cookie list;
+  mutable jar_policy : int;
+  mutable jar_next_seq : int64;
+  mutable jar_header_buf : string;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -165,6 +191,9 @@ type interp = {
   json_nodes : (int, jval) Hashtbl.t;
   json_buffers : (int, string ref) Hashtbl.t;
   json_writers : (int, jwriter) Hashtbl.t;
+  cookies : (int, cookie) Hashtbl.t;
+  cookie_jars : (int, cookie_jar) Hashtbl.t;
+  cookie_last_err : string ref;
   tl_cells : (int64, tvalue) Hashtbl.t;
   handles : (int, string) Hashtbl.t;
   ee_listeners : (int, (string * int) list) Hashtbl.t;
@@ -230,6 +259,9 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       json_nodes = Hashtbl.create 16;
       json_buffers = Hashtbl.create 8;
       json_writers = Hashtbl.create 8;
+      cookies = Hashtbl.create 8;
+      cookie_jars = Hashtbl.create 8;
+      cookie_last_err = ref "";
       tl_cells = Hashtbl.create 8;
       handles = Hashtbl.create 8;
       ee_listeners = Hashtbl.create 8;
@@ -1408,6 +1440,570 @@ let find_sub hay needle start =
     else go (i + 1)
   in
   if nl = 0 then start else go start
+
+let ck_new name value =
+  { ck_name = name; ck_value = value; ck_domain = ""; ck_has_domain = false;
+    ck_host_only = true; ck_path = ""; ck_has_path = false;
+    ck_expires = None; ck_max_age = None; ck_secure = false;
+    ck_http_only = false; ck_partitioned = false; ck_same_site = 0;
+    ck_seq = 0L; ck_serial = ""; ck_pair = "" }
+
+let ck_clone c =
+  { c with ck_serial = ""; ck_pair = "" }
+
+let ck_days_from_civil y0 m d =
+  let y = if m <= 2 then Int64.sub y0 1L else y0 in
+  let era = Int64.div y 400L in
+  let era = if Int64.rem y 400L < 0L then Int64.sub era 1L else era in
+  let yoe = Int64.to_int (Int64.sub y (Int64.mul era 400L)) in
+  let mp = if m > 2 then m - 3 else m + 9 in
+  let doy = (153 * mp + 2) / 5 + d - 1 in
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy in
+  Int64.add (Int64.mul era 146097L) (Int64.sub (Int64.of_int doe) 719468L)
+
+let ck_civil_from_days z0 =
+  let z = Int64.add z0 719468L in
+  let era = Int64.div z 146097L in
+  let era = if Int64.rem z 146097L < 0L then Int64.sub era 1L else era in
+  let doe = Int64.to_int (Int64.sub z (Int64.mul era 146097L)) in
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 in
+  let y = Int64.add (Int64.of_int yoe) (Int64.mul era 400L) in
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100) in
+  let mp = (5 * doy + 2) / 153 in
+  let d = doy - (153 * mp + 2) / 5 + 1 in
+  let m = if mp < 10 then mp + 3 else mp - 9 in
+  let year = if m <= 2 then Int64.add y 1L else y in
+  (year, m, d)
+
+let ck_is_date_delim c =
+  let n = Char.code c in
+  n = 9 || (n >= 0x20 && n <= 0x2f) || (n >= 0x3b && n <= 0x40) ||
+  (n >= 0x5b && n <= 0x60) || (n >= 0x7b && n <= 0x7e)
+
+let ck_leading_uint s start max_digits =
+  let n = String.length s in
+  let v = ref 0 and i = ref start in
+  while !i < n && !i - start < max_digits && s.[!i] >= '0' && s.[!i] <= '9' do
+    v := !v * 10 + (Char.code s.[!i] - 48);
+    incr i
+  done;
+  if !i = start then None else Some (!v, !i - start)
+
+let ck_token_time tok =
+  match ck_leading_uint tok 0 2 with
+  | None -> None
+  | Some (h, dh) ->
+      let n = String.length tok in
+      if dh >= n || tok.[dh] <> ':' then None
+      else begin
+        match ck_leading_uint tok (dh + 1) 2 with
+        | None -> None
+        | Some (m, dm) ->
+            let p = dh + 1 + dm in
+            if p >= n || tok.[p] <> ':' then None
+            else begin
+              match ck_leading_uint tok (p + 1) 2 with
+              | None -> None
+              | Some (sec, _ds) -> Some (h, m, sec)
+            end
+      end
+
+let ck_month_names =
+  [ "jan"; "feb"; "mar"; "apr"; "may"; "jun";
+    "jul"; "aug"; "sep"; "oct"; "nov"; "dec" ]
+
+let ck_parse_cookie_date s =
+  let n = String.length s in
+  let time = ref None and day = ref None and month = ref None and year = ref None in
+  let i = ref 0 in
+  while !i < n do
+    while !i < n && ck_is_date_delim s.[!i] do incr i done;
+    if !i < n then begin
+      let start = !i in
+      while !i < n && not (ck_is_date_delim s.[!i]) do incr i done;
+      let tok = String.sub s start (!i - start) in
+      let tlen = String.length tok in
+      let filled = ref false in
+      if !time = None then begin
+        match ck_token_time tok with
+        | Some t -> time := Some t; filled := true
+        | None -> ()
+      end;
+      if not !filled && !day = None then begin
+        match ck_leading_uint tok 0 2 with
+        | Some (dv, dd) ->
+            if dd = tlen || tok.[dd] < '0' || tok.[dd] > '9' then begin
+              day := Some dv; filled := true
+            end
+        | None -> ()
+      end;
+      if not !filled && !month = None && tlen >= 3 then begin
+        let pre = String.lowercase_ascii (String.sub tok 0 3) in
+        let rec find li = function
+          | [] -> ()
+          | x :: rest -> if x = pre then month := Some li else find (li + 1) rest
+        in
+        find 1 ck_month_names
+      end;
+      if not !filled && !year = None then begin
+        match ck_leading_uint tok 0 4 with
+        | Some (yv, yd) ->
+            if yd >= 2 && (yd = tlen || tok.[yd] < '0' || tok.[yd] > '9') then begin
+              let v =
+                if yd = 2 then (if yv >= 70 then yv + 1900 else yv + 2000)
+                else yv
+              in
+              year := Some v
+            end
+        | None -> ()
+      end
+    end
+  done;
+  match (!time, !day, !month, !year) with
+  | (Some (h, mi, sec), Some d, Some mo, Some y) ->
+      if d < 1 || d > 31 || y < 1601 || h > 23 || mi > 59 || sec > 59 then None
+      else begin
+        let days = ck_days_from_civil (Int64.of_int y) mo d in
+        Some (Int64.add (Int64.mul days 86400L)
+                (Int64.of_int (h * 3600 + mi * 60 + sec)))
+      end
+  | _ -> None
+
+let ck_weekday_names =
+  [| "Sun"; "Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat" |]
+
+let ck_month_full =
+  [| "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun";
+     "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec" |]
+
+let ck_format_imf ts =
+  let days = Int64.div ts 86400L in
+  let days = if Int64.rem ts 86400L < 0L then Int64.sub days 1L else days in
+  let rem = Int64.to_int (Int64.sub ts (Int64.mul days 86400L)) in
+  let (year, month, day) = ck_civil_from_days days in
+  let wd = Int64.to_int (Int64.rem (Int64.add days 4L) 7L) in
+  let wd = if wd < 0 then wd + 7 else wd in
+  let hh = rem / 3600 and mm = (rem mod 3600) / 60 and ss = rem mod 60 in
+  let ytxt =
+    if year >= 0L && year <= 9999L then Printf.sprintf "%04Ld" year
+    else Int64.to_string year
+  in
+  Printf.sprintf "%s, %02d %s %s %02d:%02d:%02d GMT"
+    ck_weekday_names.(wd) day ck_month_full.(month - 1) ytxt hh mm ss
+
+let ck_trim_ows s =
+  let n = String.length s in
+  let a = ref 0 and b = ref n in
+  while !a < !b && (s.[!a] = ' ' || s.[!a] = '\t') do incr a done;
+  while !b > !a && (s.[!b - 1] = ' ' || s.[!b - 1] = '\t') do decr b done;
+  String.sub s !a (!b - !a)
+
+let ck_is_token_char c =
+  (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+  (match c with
+   | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_'
+   | '`' | '|' | '~' -> true
+   | _ -> false)
+
+let ck_valid_name s =
+  String.length s > 0 && String.for_all ck_is_token_char s
+
+let ck_is_cookie_octet c =
+  let n = Char.code c in
+  n = 0x21 || (n >= 0x23 && n <= 0x2b) || (n >= 0x2d && n <= 0x3a) ||
+  (n >= 0x3c && n <= 0x5b) || (n >= 0x5d && n <= 0x7e)
+
+let ck_valid_value s = String.for_all ck_is_cookie_octet s
+
+let ck_is_ctl c =
+  let n = Char.code c in n < 0x20 || n = 0x7f
+
+let ck_valid_domain_attr s =
+  String.length s > 0 &&
+  String.for_all (fun c ->
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+    c = '-' || c = '.' || c = '_') s
+
+let ck_eq_fold a b =
+  String.length a = String.length b &&
+  (let ok = ref true in
+   String.iteri (fun i c ->
+     if Char.lowercase_ascii c <> Char.lowercase_ascii b.[i] then ok := false) a;
+   !ok)
+
+let ck_ends_with_fold s suf =
+  let sl = String.length s and ul = String.length suf in
+  sl >= ul && ck_eq_fold (String.sub s (sl - ul) ul) suf
+
+let ck_host_is_ip host =
+  if String.length host = 0 then false
+  else if String.contains host ':' then true
+  else begin
+    let parts = String.split_on_char '.' host in
+    List.length parts = 4 &&
+    List.for_all (fun p ->
+      let l = String.length p in
+      l >= 1 && l <= 3 && String.for_all (fun c -> c >= '0' && c <= '9') p) parts
+  end
+
+let ck_domain_match domain host =
+  if String.length domain = 0 || String.length host = 0 then false
+  else if ck_eq_fold domain host then true
+  else if ck_host_is_ip host then false
+  else begin
+    let dl = String.length domain and hl = String.length host in
+    hl > dl && host.[hl - dl - 1] = '.' && ck_ends_with_fold host domain
+  end
+
+let ck_path_match cp rp0 =
+  if String.length cp = 0 then false
+  else begin
+    let rp = if String.length rp0 = 0 then "/" else rp0 in
+    if cp = rp then true
+    else begin
+      let cl = String.length cp in
+      String.length rp > cl && String.sub rp 0 cl = cp &&
+      (cp.[cl - 1] = '/' || rp.[cl] = '/')
+    end
+  end
+
+let ck_default_path uri_path =
+  let n = String.length uri_path in
+  if n = 0 || uri_path.[0] <> '/' then "/"
+  else begin
+    let last = ref (-1) in
+    String.iteri (fun i c -> if c = '/' then last := i) uri_path;
+    if !last <= 0 then "/" else String.sub uri_path 0 !last
+  end
+
+let ck_origin_ok scheme host =
+  ck_eq_fold scheme "https" || ck_eq_fold scheme "wss" ||
+  ck_eq_fold host "localhost" || ck_ends_with_fold host ".localhost" ||
+  host = "127.0.0.1" || host = "::1"
+
+let ck_rfind_char s ch =
+  let rec go i =
+    if i < 0 then None
+    else if s.[i] = ch then Some i
+    else go (i - 1)
+  in
+  go (String.length s - 1)
+
+let ck_find_char_from s ch start =
+  let n = String.length s in
+  let rec go i =
+    if i >= n then None
+    else if s.[i] = ch then Some i
+    else go (i + 1)
+  in
+  go start
+
+let ck_split_url url =
+  let se = find_sub url "://" 0 in
+  if se < 0 then None
+  else begin
+    let scheme = String.sub url 0 se in
+    if String.length scheme = 0 then None
+    else if String.exists (fun c -> ck_is_ctl c || c = ' ' || c = '/') scheme then None
+    else begin
+      let rest0 = se + 3 in
+      let n = String.length url in
+      let auth_end = ref n in
+      for i = rest0 to n - 1 do
+        let c = url.[i] in
+        if (c = '/' || c = '?' || c = '#') && !auth_end = n then auth_end := i
+      done;
+      let authority0 = String.sub url rest0 (!auth_end - rest0) in
+      let authority =
+        match ck_rfind_char authority0 '@' with
+        | Some at -> String.sub authority0 (at + 1) (String.length authority0 - at - 1)
+        | None -> authority0
+      in
+      let host =
+        if String.length authority > 0 && authority.[0] = '[' then begin
+          match ck_find_char_from authority ']' 1 with
+          | Some cl -> Some (String.sub authority 1 (cl - 1))
+          | None -> None
+        end else begin
+          match String.index_opt authority ':' with
+          | Some col -> Some (String.sub authority 0 col)
+          | None -> Some authority
+        end
+      in
+      match host with
+      | None -> None
+      | Some host ->
+          if String.length host = 0 then None
+          else begin
+            let path =
+              if !auth_end < n && url.[!auth_end] = '/' then begin
+                let pend = ref n in
+                for i = !auth_end to n - 1 do
+                  if (url.[i] = '?' || url.[i] = '#') && !pend = n then pend := i
+                done;
+                String.sub url !auth_end (!pend - !auth_end)
+              end else ""
+            in
+            Some (scheme, host, path)
+          end
+    end
+  end
+let ck_unquote v =
+  let n = String.length v in
+  if n >= 2 && v.[0] = '"' && v.[n - 1] = '"' then String.sub v 1 (n - 2)
+  else v
+
+let ck_parse_max_age s =
+  let n = String.length s in
+  if n = 0 then None
+  else begin
+    let (neg, start) = if s.[0] = '-' then (true, 1) else (false, 0) in
+    if start >= n then None
+    else begin
+      let cap = Int64.shift_left 1L 62 in
+      let limit = Int64.div (Int64.sub cap 9L) 10L in
+      let v = ref 0L and i = ref start and ok = ref true in
+      while !i < n && !ok do
+        let c = s.[!i] in
+        if c < '0' || c > '9' then ok := false
+        else begin
+          let d = Int64.of_int (Char.code c - 48) in
+          if Int64.compare !v limit >= 0 then v := cap
+          else v := Int64.add (Int64.mul !v 10L) d;
+          incr i
+        end
+      done;
+      if !ok then Some (if neg then Int64.neg !v else !v) else None
+    end
+  end
+
+let ck_strip_dot_lower s =
+  let s = if String.length s > 0 && s.[0] = '.' then String.sub s 1 (String.length s - 1) else s in
+  String.lowercase_ascii s
+
+let ck_parse_set_cookie raw =
+  let semi =
+    match String.index_opt raw ';' with Some i -> i | None -> String.length raw
+  in
+  let pair = ck_trim_ows (String.sub raw 0 semi) in
+  match String.index_opt pair '=' with
+  | None -> None
+  | Some eq ->
+      let name = ck_trim_ows (String.sub pair 0 eq) in
+      if not (ck_valid_name name) then None
+      else begin
+        let value =
+          ck_unquote (ck_trim_ows (String.sub pair (eq + 1) (String.length pair - eq - 1)))
+        in
+        if not (ck_valid_value value) then None
+        else begin
+          let c = ck_new name value in
+          if semi < String.length raw then begin
+            let rest = String.sub raw (semi + 1) (String.length raw - semi - 1) in
+            List.iter
+              (fun seg0 ->
+                 let attr = ck_trim_ows seg0 in
+                 if String.length attr > 0 then begin
+                   let (aname, avalue) =
+                     match String.index_opt attr '=' with
+                     | Some e ->
+                         (ck_trim_ows (String.sub attr 0 e),
+                          ck_trim_ows (String.sub attr (e + 1) (String.length attr - e - 1)))
+                     | None -> (attr, "")
+                   in
+                   if ck_eq_fold aname "expires" then begin
+                     match ck_parse_cookie_date avalue with
+                     | Some ts -> c.ck_expires <- Some ts
+                     | None -> ()
+                   end else if ck_eq_fold aname "max-age" then begin
+                     match ck_parse_max_age avalue with
+                     | Some ma -> c.ck_max_age <- Some ma
+                     | None -> ()
+                   end else if ck_eq_fold aname "domain" then begin
+                     let d =
+                       if String.length avalue > 0 && avalue.[0] = '.'
+                       then String.sub avalue 1 (String.length avalue - 1)
+                       else avalue
+                     in
+                     if ck_valid_domain_attr d then begin
+                       c.ck_domain <- String.lowercase_ascii d;
+                       c.ck_has_domain <- true;
+                       c.ck_host_only <- false
+                     end
+                   end else if ck_eq_fold aname "path" then begin
+                     if String.length avalue > 0 && avalue.[0] = '/' &&
+                        not (String.exists ck_is_ctl avalue) then begin
+                       c.ck_path <- avalue;
+                       c.ck_has_path <- true
+                     end
+                   end else if ck_eq_fold aname "secure" then c.ck_secure <- true
+                   else if ck_eq_fold aname "httponly" then c.ck_http_only <- true
+                   else if ck_eq_fold aname "partitioned" then c.ck_partitioned <- true
+                   else if ck_eq_fold aname "samesite" then begin
+                     if ck_eq_fold avalue "lax" then c.ck_same_site <- 1
+                     else if ck_eq_fold avalue "strict" then c.ck_same_site <- 2
+                     else if ck_eq_fold avalue "none" then c.ck_same_site <- 3
+                   end
+                 end)
+              (String.split_on_char ';' rest)
+          end;
+          Some c
+        end
+      end
+
+let ck_serialize_into buf c pair_only =
+  Buffer.add_string buf c.ck_name;
+  Buffer.add_char buf '=';
+  Buffer.add_string buf c.ck_value;
+  if not pair_only then begin
+    if c.ck_has_domain then begin
+      Buffer.add_string buf "; Domain=";
+      Buffer.add_string buf c.ck_domain
+    end;
+    if c.ck_has_path then begin
+      Buffer.add_string buf "; Path=";
+      Buffer.add_string buf c.ck_path
+    end;
+    (match c.ck_expires with
+     | Some ts ->
+         Buffer.add_string buf "; Expires=";
+         Buffer.add_string buf (ck_format_imf ts)
+     | None -> ());
+    (match c.ck_max_age with
+     | Some ma ->
+         Buffer.add_string buf "; Max-Age=";
+         Buffer.add_string buf (Int64.to_string ma)
+     | None -> ());
+    if c.ck_secure then Buffer.add_string buf "; Secure";
+    if c.ck_http_only then Buffer.add_string buf "; HttpOnly";
+    (match c.ck_same_site with
+     | 1 -> Buffer.add_string buf "; SameSite=Lax"
+     | 2 -> Buffer.add_string buf "; SameSite=Strict"
+     | 3 -> Buffer.add_string buf "; SameSite=None"
+     | _ -> ());
+    if c.ck_partitioned then Buffer.add_string buf "; Partitioned"
+  end
+
+let ck_serialize c pair_only =
+  let buf = Buffer.create 64 in
+  ck_serialize_into buf c pair_only;
+  Buffer.contents buf
+
+let ck_parse_header_pair seg =
+  match String.index_opt seg '=' with
+  | None -> None
+  | Some eq ->
+      let name = ck_trim_ows (String.sub seg 0 eq) in
+      if not (ck_valid_name name) then None
+      else begin
+        let value =
+          ck_unquote (ck_trim_ows (String.sub seg (eq + 1) (String.length seg - eq - 1)))
+        in
+        if ck_valid_value value then Some (ck_new name value) else None
+      end
+
+let ck_jar_find jar name domain path =
+  let rec go i = function
+    | [] -> None
+    | e :: rest ->
+        if e.ck_name = name && e.ck_domain = domain && e.ck_path = path then Some i
+        else go (i + 1) rest
+  in
+  go 0 jar.jar_entries
+
+let ck_jar_evict jar now =
+  let removed = ref 0 in
+  jar.jar_entries <-
+    List.filter (fun e ->
+      match e.ck_expires with
+      | Some ts when Int64.compare ts now <= 0 -> incr removed; false
+      | _ -> true) jar.jar_entries;
+  !removed
+
+let ck_jar_insert jar entry =
+  match ck_jar_find jar entry.ck_name entry.ck_domain entry.ck_path with
+  | Some idx ->
+      let old_seq =
+        List.nth jar.jar_entries idx
+      in
+      let seq = old_seq.ck_seq in
+      let entries = List.mapi (fun i e -> if i = idx then entry else e) jar.jar_entries in
+      entry.ck_seq <- seq;
+      jar.jar_entries <- entries;
+      1
+  | None ->
+      entry.ck_seq <- jar.jar_next_seq;
+      jar.jar_next_seq <- Int64.add jar.jar_next_seq 1L;
+      jar.jar_entries <- jar.jar_entries @ [ entry ];
+      0
+
+let ck_parse_i64_strict s =
+  let n = String.length s in
+  if n = 0 then None
+  else begin
+    let start = if s.[0] = '-' || s.[0] = '+' then 1 else 0 in
+    if start >= n then None
+    else begin
+      let ok = ref true in
+      for i = start to n - 1 do
+        let c = s.[i] in
+        if c < '0' || c > '9' then ok := false
+      done;
+      if !ok then begin
+        try Some (Int64.of_string s) with _ -> None
+      end else None
+    end
+  end
+
+let ck_netscape_line line_no http_only line =
+  let fields = String.split_on_char '\t' line in
+  let nf = List.length fields in
+  let errf fmt = Error (Printf.sprintf fmt line_no) in
+  if nf > 7 then errf "cookie: netscape line %d has too many fields"
+  else if nf <> 7 then
+    Error (Printf.sprintf "cookie: netscape line %d has %d fields, want 7" line_no nf)
+  else begin
+    let f = Array.of_list fields in
+    let parse_bool s =
+      if s = "TRUE" then Some true else if s = "FALSE" then Some false else None
+    in
+    match parse_bool f.(1) with
+    | None -> errf "cookie: netscape line %d has a bad domain flag"
+    | Some flag_all ->
+        (match parse_bool f.(3) with
+         | None -> errf "cookie: netscape line %d has a bad secure flag"
+         | Some secure ->
+             (match ck_parse_i64_strict f.(4) with
+              | None -> errf "cookie: netscape line %d has a bad expiry"
+              | Some expires_raw ->
+                  let domain0 = f.(0) in
+                  let domain =
+                    if String.length domain0 > 0 && domain0.[0] = '.'
+                    then String.sub domain0 1 (String.length domain0 - 1)
+                    else domain0
+                  in
+                  if not (ck_valid_domain_attr domain) then
+                    errf "cookie: netscape line %d has a bad domain"
+                  else if not (ck_valid_name f.(5)) then
+                    errf "cookie: netscape line %d has a bad name"
+                  else if not (ck_valid_value f.(6)) then
+                    errf "cookie: netscape line %d has a bad value"
+                  else if String.length f.(2) = 0 || f.(2).[0] <> '/' then
+                    errf "cookie: netscape line %d has a bad path"
+                  else begin
+                    let e = ck_new f.(5) f.(6) in
+                    e.ck_domain <- String.lowercase_ascii domain;
+                    e.ck_has_domain <- true;
+                    e.ck_host_only <- not flag_all;
+                    e.ck_path <- f.(2);
+                    e.ck_has_path <- true;
+                    e.ck_expires <-
+                      (if expires_raw = 0L then None else Some expires_raw);
+                    e.ck_secure <- secure;
+                    e.ck_http_only <- http_only;
+                    Ok e
+                  end))
+  end
 
 let trim_ws_t s =
   let is_ws c = c = ' ' || c = '\t' in
@@ -8954,6 +9550,657 @@ and call_builtin it name args =
               mem_store it (need 4) U64 (VInt (Int64.of_int ah));
               VInt 0L
             with _ -> VInt 6L))
+  | "sa_cookie_parse_set_cookie" ->
+      it.cookie_last_err := "";
+      (try
+         let len = Int64.to_int (to_int64 (need 1)) in
+         if len > 0 && to_int64 (need 0) = 0L then begin
+           it.cookie_last_err := "cookie: null bytes with nonzero length";
+           VInt 0L
+         end else begin
+           let raw = bytes_of_ptr it (need 0) len in
+           match ck_parse_set_cookie raw with
+           | None ->
+               it.cookie_last_err := "cookie: invalid Set-Cookie value";
+               VInt 0L
+           | Some c ->
+               let h = !(it.fs_next) in
+               incr it.fs_next;
+               Hashtbl.replace it.cookies h c;
+               VInt (Int64.of_int h)
+         end
+       with _ -> VInt 0L)
+  | "sa_cookie_new" ->
+      it.cookie_last_err := "";
+      (try
+         let nlen = Int64.to_int (to_int64 (need 1)) in
+         let vlen = Int64.to_int (to_int64 (need 3)) in
+         if (nlen > 0 && to_int64 (need 0) = 0L) ||
+            (vlen > 0 && to_int64 (need 2) = 0L) then VInt 0L
+         else begin
+           let name = bytes_of_ptr it (need 0) nlen in
+           let value = bytes_of_ptr it (need 2) vlen in
+           if not (ck_valid_name name) then begin
+             it.cookie_last_err := "cookie: invalid cookie name";
+             VInt 0L
+           end else if not (ck_valid_value value) then begin
+             it.cookie_last_err := "cookie: invalid cookie value";
+             VInt 0L
+           end else begin
+             let h = !(it.fs_next) in
+             incr it.fs_next;
+             Hashtbl.replace it.cookies h (ck_new name value);
+             VInt (Int64.of_int h)
+           end
+         end
+       with _ -> VInt 0L)
+  | "sa_cookie_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.cookies h then begin
+        Hashtbl.remove it.cookies h;
+        VInt 0L
+      end else VInt 2L
+  | "sa_cookie_last_error" ->
+      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt 1L
+      else if !(it.cookie_last_err) = "" then begin
+        mem_store it (need 0) Ptr null_ptr;
+        mem_store it (need 1) U64 (VInt 0L);
+        VInt 3L
+      end else begin
+        mem_store it (need 0) Ptr (intern_text it !(it.cookie_last_err));
+        mem_store it (need 1) U64 (VInt (Int64.of_int (String.length !(it.cookie_last_err))));
+        VInt 0L
+      end
+  | "sa_cookie_name" | "sa_cookie_value" | "sa_cookie_domain" | "sa_cookie_path" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookies h with
+       | None -> VInt 2L
+       | Some c ->
+           if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then VInt 1L
+           else begin
+             mem_store it (need 1) Ptr null_ptr;
+             mem_store it (need 2) U64 (VInt 0L);
+             let v =
+               if name = "sa_cookie_name" then Some c.ck_name
+               else if name = "sa_cookie_value" then Some c.ck_value
+               else if name = "sa_cookie_domain" then
+                 if c.ck_has_domain then Some c.ck_domain else None
+               else if c.ck_has_path then Some c.ck_path else None
+             in
+             match v with
+             | None -> VInt 3L
+             | Some s ->
+                 if String.length s > 0 then
+                   mem_store it (need 1) Ptr (intern_text it s);
+                 mem_store it (need 2) U64 (VInt (Int64.of_int (String.length s)));
+                 VInt 0L
+           end)
+  | "sa_cookie_expires" | "sa_cookie_max_age" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.cookies h with
+        | None -> VInt 2L
+        | Some c ->
+            let v =
+              if name = "sa_cookie_expires" then c.ck_expires else c.ck_max_age
+            in
+            (match v with
+             | None -> VInt 3L
+             | Some ts ->
+                 mem_store it (need 1) U64 (VInt ts);
+                 VInt 0L)
+      end
+  | "sa_cookie_flags" ->
+      if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L ||
+         to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.cookies h with
+        | None -> VInt 2L
+        | Some c ->
+            mem_store it (need 1) U32 (VInt (if c.ck_secure then 1L else 0L));
+            mem_store it (need 2) U32 (VInt (if c.ck_http_only then 1L else 0L));
+            mem_store it (need 3) U32 (VInt (if c.ck_partitioned then 1L else 0L));
+            VInt 0L
+      end
+  | "sa_cookie_same_site" | "sa_cookie_is_host_only" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U32 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.cookies h with
+        | None -> VInt 2L
+        | Some c ->
+            mem_store it (need 1) U32
+              (VInt (Int64.of_int
+                      (if name = "sa_cookie_same_site" then c.ck_same_site
+                       else if c.ck_host_only then 1 else 0)));
+            VInt 0L
+      end
+  | "sa_cookie_set_domain" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookies h with
+       | None -> VInt 2L
+       | Some c ->
+           (try
+              let len = Int64.to_int (to_int64 (need 2)) in
+              if len > 0 && to_int64 (need 1) = 0L then VInt 1L
+              else begin
+                let raw = bytes_of_ptr it (need 1) len in
+                let d =
+                  if String.length raw > 0 && raw.[0] = '.'
+                  then String.sub raw 1 (String.length raw - 1) else raw
+                in
+                if not (ck_valid_domain_attr d) then VInt 1L
+                else begin
+                  c.ck_domain <- String.lowercase_ascii d;
+                  c.ck_has_domain <- true;
+                  c.ck_host_only <- false;
+                  VInt 0L
+                end
+              end
+            with _ -> VInt 1L))
+  | "sa_cookie_set_path" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookies h with
+       | None -> VInt 2L
+       | Some c ->
+           (try
+              let len = Int64.to_int (to_int64 (need 2)) in
+              if len > 0 && to_int64 (need 1) = 0L then VInt 1L
+              else begin
+                let raw = bytes_of_ptr it (need 1) len in
+                if String.length raw = 0 || raw.[0] <> '/' ||
+                   String.exists ck_is_ctl raw then VInt 1L
+                else begin
+                  c.ck_path <- raw;
+                  c.ck_has_path <- true;
+                  VInt 0L
+                end
+              end
+            with _ -> VInt 1L))
+  | "sa_cookie_set_expires" | "sa_cookie_set_max_age" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookies h with
+       | None -> VInt 2L
+       | Some c ->
+           if name = "sa_cookie_set_expires" then
+             c.ck_expires <- Some (to_int64 (need 1))
+           else
+             c.ck_max_age <- Some (to_int64 (need 1));
+           VInt 0L)
+  | "sa_cookie_clear_expiry" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookies h with
+       | None -> VInt 2L
+       | Some c ->
+           c.ck_expires <- None;
+           c.ck_max_age <- None;
+           VInt 0L)
+  | "sa_cookie_set_secure" | "sa_cookie_set_http_only" | "sa_cookie_set_partitioned" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookies h with
+       | None -> VInt 2L
+       | Some c ->
+           let on = to_int64 (need 1) <> 0L in
+           if name = "sa_cookie_set_secure" then c.ck_secure <- on
+           else if name = "sa_cookie_set_http_only" then c.ck_http_only <- on
+           else c.ck_partitioned <- on;
+           VInt 0L)
+  | "sa_cookie_set_same_site" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookies h with
+       | None -> VInt 2L
+       | Some c ->
+           let mode = Int64.to_int (to_int64 (need 1)) in
+           if mode < 0 || mode > 3 then VInt 1L
+           else begin c.ck_same_site <- mode; VInt 0L end)
+  | "sa_cookie_serialize" | "sa_cookie_serialize_pair" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookies h with
+       | None -> VInt 2L
+       | Some c ->
+           let s = ck_serialize c (name = "sa_cookie_serialize_pair") in
+           if name = "sa_cookie_serialize_pair" then c.ck_pair <- s
+           else c.ck_serial <- s;
+           if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then VInt 1L
+           else begin
+             mem_store it (need 1) Ptr (intern_text it s);
+             mem_store it (need 2) U64 (VInt (Int64.of_int (String.length s)));
+             VInt 0L
+           end)
+  | "sa_cookie_is_expired" ->
+      if to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        mem_store it (need 2) U32 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.cookies h with
+        | None -> VInt 2L
+        | Some c ->
+            (match c.ck_expires with
+             | Some ts when Int64.compare ts (to_int64 (need 1)) <= 0 ->
+                 mem_store it (need 2) U32 (VInt 1L);
+                 VInt 0L
+             | _ -> VInt 0L)
+      end
+  | "sa_cookie_domain_match" | "sa_cookie_path_match" ->
+      if to_int64 (need 4) = 0L then VInt 1L
+      else begin
+        mem_store it (need 4) U32 (VInt 0L);
+        (try
+           let alen = Int64.to_int (to_int64 (need 1)) in
+           let blen = Int64.to_int (to_int64 (need 3)) in
+           if (alen > 0 && to_int64 (need 0) = 0L) ||
+              (blen > 0 && to_int64 (need 2) = 0L) then VInt 1L
+           else begin
+             let a = bytes_of_ptr it (need 0) alen in
+             let b = bytes_of_ptr it (need 2) blen in
+             let r =
+               if name = "sa_cookie_domain_match" then
+                 ck_domain_match (ck_strip_dot_lower a) b
+                 (* note: extern strips one leading dot but does not lowercase the domain arg;
+                    domainMatch folds case anyway *)
+               else ck_path_match a b
+             in
+             mem_store it (need 4) U32 (VInt (if r then 1L else 0L));
+             VInt 0L
+           end
+         with _ -> VInt 1L)
+      end
+  | "sa_cookie_header_pair_count" ->
+      if to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        (try
+           let len = Int64.to_int (to_int64 (need 1)) in
+           if len > 0 && to_int64 (need 0) = 0L then VInt 1L
+           else begin
+             let raw = bytes_of_ptr it (need 0) len in
+             let count = ref 0 and bad = ref false in
+             List.iter (fun seg0 ->
+               let seg = ck_trim_ows seg0 in
+               if String.length seg > 0 then begin
+                 match ck_parse_header_pair seg with
+                 | Some _ -> incr count
+                 | None -> bad := true
+               end) (String.split_on_char ';' raw);
+             if !bad then VInt 1L
+             else begin
+               mem_store it (need 2) U64 (VInt (Int64.of_int !count));
+               VInt 0L
+             end
+           end
+         with _ -> VInt 1L)
+      end
+  | "sa_cookie_header_pair_at" ->
+      it.cookie_last_err := "";
+      (try
+         let len = Int64.to_int (to_int64 (need 1)) in
+         let raw = bytes_of_ptr it (need 0) len in
+         let idx = to_int64 (need 2) in
+         let cur = ref 0L and result = ref None in
+         List.iter (fun seg0 ->
+           if !result = None then begin
+             let seg = ck_trim_ows seg0 in
+             if String.length seg > 0 then begin
+               if !cur = idx then begin
+                 result := Some seg
+               end else cur := Int64.add !cur 1L
+             end
+           end) (String.split_on_char ';' raw);
+         (match !result with
+          | None -> VInt 0L
+          | Some seg ->
+              (match ck_parse_header_pair seg with
+               | None ->
+                   it.cookie_last_err := "cookie: invalid Cookie header pair";
+                   VInt 0L
+               | Some c ->
+                   let h = !(it.fs_next) in
+                   incr it.fs_next;
+                   Hashtbl.replace it.cookies h c;
+                   VInt (Int64.of_int h)))
+       with _ -> VInt 0L)
+  | "sa_cookie_jar_new" ->
+      let h = !(it.fs_next) in
+      incr it.fs_next;
+      Hashtbl.replace it.cookie_jars h
+        { jar_entries = []; jar_policy = 0; jar_next_seq = 1L; jar_header_buf = "" };
+      VInt (Int64.of_int h)
+  | "sa_cookie_jar_free" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.cookie_jars h then begin
+        Hashtbl.remove it.cookie_jars h;
+        VInt 0L
+      end else VInt 2L
+  | "sa_cookie_jar_set_policy" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookie_jars h with
+       | None -> VInt 2L
+       | Some jar ->
+           let p = Int64.to_int (to_int64 (need 1)) in
+           if p < 0 || p > 2 then VInt 1L
+           else begin jar.jar_policy <- p; VInt 0L end)
+  | "sa_cookie_jar_policy" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U32 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.cookie_jars h with
+        | None -> VInt 2L
+        | Some jar ->
+            mem_store it (need 1) U32 (VInt (Int64.of_int jar.jar_policy));
+            VInt 0L
+      end
+  | "sa_cookie_jar_store" | "sa_cookie_jar_store_response" ->
+      let is_hook = name = "sa_cookie_jar_store_response" in
+      let out_i = if is_hook then 5 else 6 in
+      let now_i = if is_hook then -1 else 5 in
+      if not is_hook && to_int64 (need 6) = 0L then VInt 1L
+      else begin
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.cookie_jars h with
+        | None -> VInt 2L
+        | Some jar ->
+            (try
+               let ulen = Int64.to_int (to_int64 (need 2)) in
+               let slen = Int64.to_int (to_int64 (need 4)) in
+               if (ulen > 0 && to_int64 (need 1) = 0L) ||
+                  (slen > 0 && to_int64 (need 3) = 0L) then VInt 1L
+               else begin
+                 let url = bytes_of_ptr it (need 1) ulen in
+                 let raw = bytes_of_ptr it (need 3) slen in
+                 match ck_split_url url with
+                 | None -> VInt 1L
+                 | Some (scheme, host, upath) ->
+                     (match ck_parse_set_cookie raw with
+                      | None -> VInt 1L
+                      | Some parsed ->
+                          let set_result r =
+                            if not is_hook then
+                              mem_store it (need out_i) U32 (VInt (Int64.of_int r))
+                          in
+                          if jar.jar_policy = 1 then begin
+                            set_result 4;
+                            VInt 0L
+                          end else begin
+                            let host_lower = String.lowercase_ascii host in
+                            let now =
+                              if is_hook then
+                                Int64.of_float (Unix.gettimeofday ())
+                              else to_int64 (need now_i)
+                            in
+                            let (domain, host_only, rejected) =
+                              if parsed.ck_has_domain && jar.jar_policy <> 2 then begin
+                                if ck_domain_match parsed.ck_domain host_lower then
+                                  (parsed.ck_domain, false, false)
+                                else ("", true, true)
+                              end else (host_lower, true, false)
+                            in
+                            if rejected then begin
+                              set_result 4;
+                              VInt 0L
+                            end else if parsed.ck_secure &&
+                                        not (ck_origin_ok scheme host_lower) then begin
+                              set_result 4;
+                              VInt 0L
+                            end else begin
+                              let path =
+                                if parsed.ck_has_path then parsed.ck_path
+                                else ck_default_path upath
+                              in
+                              let expires =
+                                match parsed.ck_max_age with
+                                | Some ma ->
+                                    if Int64.compare ma 0L <= 0 then Some now
+                                    else begin
+                                      let s = Int64.add now ma in
+                                      if Int64.compare ma 0L >= 0 &&
+                                         Int64.compare s now < 0 then Some Int64.max_int
+                                      else Some s
+                                    end
+                                | None -> parsed.ck_expires
+                              in
+                              let entry = ck_new parsed.ck_name parsed.ck_value in
+                              entry.ck_domain <- domain;
+                              entry.ck_has_domain <- true;
+                              entry.ck_host_only <- host_only;
+                              entry.ck_path <- path;
+                              entry.ck_has_path <- true;
+                              entry.ck_expires <- expires;
+                              entry.ck_secure <- parsed.ck_secure;
+                              entry.ck_http_only <- parsed.ck_http_only;
+                              entry.ck_partitioned <- parsed.ck_partitioned;
+                              entry.ck_same_site <- parsed.ck_same_site;
+                              let expired_now =
+                                match expires with
+                                | Some ts -> Int64.compare ts now <= 0
+                                | None -> false
+                              in
+                              if expired_now then begin
+                                match ck_jar_find jar entry.ck_name domain path with
+                                | Some idx ->
+                                    jar.jar_entries <-
+                                      List.filteri (fun i _ -> i <> idx) jar.jar_entries;
+                                    set_result 2
+                                | None -> set_result 3
+                              end else begin
+                                let how = ck_jar_insert jar entry in
+                                set_result how
+                              end;
+                              VInt 0L
+                            end
+                          end)
+                 end
+             with _ -> VInt 1L)
+      end
+  | "sa_cookie_jar_header" | "sa_cookie_jar_request_header" ->
+      let is_hook = name = "sa_cookie_jar_request_header" in
+      let (ptr_i, len_i, url_i, ulen_i, now_i) =
+        if is_hook then (2, 3, 1, 2, -1) else (4, 5, 1, 2, 3)
+      in
+      if to_int64 (need ptr_i) = 0L || to_int64 (need len_i) = 0L then VInt 1L
+      else begin
+        mem_store it (need ptr_i) Ptr null_ptr;
+        mem_store it (need len_i) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.cookie_jars h with
+        | None -> VInt 2L
+        | Some jar ->
+            (try
+               let ulen = Int64.to_int (to_int64 (need ulen_i)) in
+               if ulen > 0 && to_int64 (need url_i) = 0L then VInt 1L
+               else begin
+                 let url = bytes_of_ptr it (need url_i) ulen in
+                 match ck_split_url url with
+                 | None -> VInt 1L
+                 | Some (scheme, host, upath) ->
+                     let now =
+                       if is_hook then Int64.of_float (Unix.gettimeofday ())
+                       else to_int64 (need now_i)
+                     in
+                     ignore (ck_jar_evict jar now);
+                     let matches =
+                       List.filter (fun e ->
+                         let host_ok =
+                           if e.ck_host_only then ck_eq_fold e.ck_domain host
+                           else ck_domain_match e.ck_domain host
+                         in
+                         host_ok && ck_path_match e.ck_path upath &&
+                         (not e.ck_secure || ck_origin_ok scheme host))
+                         jar.jar_entries
+                     in
+                     if matches = [] then VInt 3L
+                     else begin
+                       let sorted =
+                         List.stable_sort (fun a b ->
+                           let la = String.length a.ck_path in
+                           let lb = String.length b.ck_path in
+                           if la <> lb then compare lb la
+                           else Int64.compare a.ck_seq b.ck_seq) matches
+                       in
+                       let parts = List.map (fun e -> ck_serialize e true) sorted in
+                       let text = String.concat "; " parts in
+                       jar.jar_header_buf <- text;
+                       mem_store it (need ptr_i) Ptr (intern_text it text);
+                       mem_store it (need len_i) U64
+                         (VInt (Int64.of_int (String.length text)));
+                       VInt 0L
+                     end
+               end
+             with _ -> VInt 1L)
+      end
+  | "sa_cookie_jar_count" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.cookie_jars h with
+        | None -> VInt 2L
+        | Some jar ->
+            mem_store it (need 1) U64
+              (VInt (Int64.of_int (List.length jar.jar_entries)));
+            VInt 0L
+      end
+  | "sa_cookie_jar_at" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookie_jars h with
+       | None -> VInt 0L
+       | Some jar ->
+           let idx = Int64.to_int (to_int64 (need 1)) in
+           if idx < 0 || idx >= List.length jar.jar_entries then VInt 0L
+           else begin
+             let copy = ck_clone (List.nth jar.jar_entries idx) in
+             copy.ck_max_age <- None;
+             let nh = !(it.fs_next) in
+             incr it.fs_next;
+             Hashtbl.replace it.cookies nh copy;
+             VInt (Int64.of_int nh)
+           end)
+  | "sa_cookie_jar_clear" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookie_jars h with
+       | None -> VInt 2L
+       | Some jar -> jar.jar_entries <- []; VInt 0L)
+  | "sa_cookie_jar_evict_expired" ->
+      if to_int64 (need 2) = 0L then VInt 1L
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.cookie_jars h with
+        | None -> VInt 2L
+        | Some jar ->
+            let removed = ck_jar_evict jar (to_int64 (need 1)) in
+            mem_store it (need 2) U64 (VInt (Int64.of_int removed));
+            VInt 0L
+      end
+  | "sa_cookie_jar_save" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.cookie_jars h with
+       | None -> VInt 2L
+       | Some jar ->
+           (try
+              let plen = Int64.to_int (to_int64 (need 2)) in
+              if plen = 0 || (plen > 0 && to_int64 (need 1) = 0L) then VInt 1L
+              else begin
+                let path = bytes_of_ptr it (need 1) plen in
+                let buf = Buffer.create 256 in
+                Buffer.add_string buf "# Netscape HTTP Cookie File\n# Written by sa_std (sa_cookie_jar_save). HttpOnly cookies carry the #HttpOnly_ prefix.\n\n";
+                List.iter (fun e ->
+                  if e.ck_http_only then Buffer.add_string buf "#HttpOnly_";
+                  if e.ck_host_only then Buffer.add_string buf e.ck_domain
+                  else begin
+                    Buffer.add_char buf '.';
+                    Buffer.add_string buf e.ck_domain
+                  end;
+                  Buffer.add_char buf '\t';
+                  Buffer.add_string buf (if e.ck_host_only then "FALSE" else "TRUE");
+                  Buffer.add_char buf '\t';
+                  Buffer.add_string buf e.ck_path;
+                  Buffer.add_char buf '\t';
+                  Buffer.add_string buf (if e.ck_secure then "TRUE" else "FALSE");
+                  Buffer.add_char buf '\t';
+                  (match e.ck_expires with
+                   | Some ts -> Buffer.add_string buf (Int64.to_string ts)
+                   | None -> Buffer.add_string buf "0");
+                  Buffer.add_char buf '\t';
+                  Buffer.add_string buf e.ck_name;
+                  Buffer.add_char buf '\t';
+                  Buffer.add_string buf e.ck_value;
+                  Buffer.add_char buf '\n') jar.jar_entries;
+                let oc = open_out_bin path in
+                output_string oc (Buffer.contents buf);
+                close_out oc;
+                VInt 0L
+              end
+            with _ -> VInt 6L))
+  | "sa_cookie_jar_load" ->
+      if to_int64 (need 3) = 0L then VInt 1L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        let h = Int64.to_int (to_int64 (need 0)) in
+        match Hashtbl.find_opt it.cookie_jars h with
+        | None -> VInt 2L
+        | Some jar ->
+            (try
+               let plen = Int64.to_int (to_int64 (need 2)) in
+               if plen = 0 || (plen > 0 && to_int64 (need 1) = 0L) then VInt 1L
+               else begin
+                 let path = bytes_of_ptr it (need 1) plen in
+                 let ic = open_in_bin path in
+                 let data =
+                   let chunks = ref [] in
+                   (try
+                      while true do
+                        let b = Bytes.create 8192 in
+                        let nread = input ic b 0 8192 in
+                        if nread = 0 then raise End_of_file;
+                        chunks := Bytes.sub_string b 0 nread :: !chunks
+                      done;
+                      ""
+                    with End_of_file -> String.concat "" (List.rev !chunks))
+                 in
+                 close_in ic;
+                 let pending = ref [] in
+                 let bad = ref false in
+                 let line_no = ref 0 in
+                 List.iter (fun raw_line ->
+                   incr line_no;
+                   let line =
+                     let l = String.length raw_line in
+                     if l > 0 && raw_line.[l - 1] = '\r'
+                     then String.sub raw_line 0 (l - 1) else raw_line
+                   in
+                   if not !bad && String.length line > 0 then begin
+                     let (http_only, body) =
+                       if String.length line >= 10 &&
+                          String.sub line 0 10 = "#HttpOnly_"
+                       then (true, String.sub line 10 (String.length line - 10))
+                       else if line.[0] = '#' then (false, "")
+                       else (false, line)
+                     in
+                     if body <> "" || (String.length line >= 10 &&
+                        String.sub line 0 10 = "#HttpOnly_") then begin
+                       match ck_netscape_line !line_no http_only body with
+                       | Ok e -> pending := !pending @ [ e ]
+                       | Error msg ->
+                           it.cookie_last_err := msg;
+                           bad := true
+                     end
+                   end) (String.split_on_char '\n' data);
+                 if !bad then VInt 1L
+                 else begin
+                   List.iter (fun e -> ignore (ck_jar_insert jar e)) !pending;
+                   mem_store it (need 3) U64
+                     (VInt (Int64.of_int (List.length !pending)));
+                   VInt 0L
+                 end
+               end
+             with _ -> VInt 6L)
+      end
+
   | "sa_json_parse" ->
       (try
          let len = Int64.to_int (to_int64 (need 1)) in
