@@ -2857,6 +2857,238 @@ let test_asm_e2e () =
              return 1\n\
          ",
          0, "ok\n");
+        ("chanuuidpem",
+         prelude ^
+         "@extern sa_chan_make(capacity: u32, &out_handle: ptr) -> i32\n\
+         @extern sa_chan_close(handle: u64) -> i32\n\
+         @extern sa_chan_send(handle: u64, *value: ptr) -> i32\n\
+         @extern sa_chan_recv(handle: u64, &out_value: ptr, &out_closed: ptr) -> i32\n\
+         @extern sa_chan_destroy(handle: u64) -> i32\n\
+         @extern sa_io_writev_pairs(handle: u64, &base: ptr, base_len: u64, &pairs: ptr, pair_count: u64) -> i32\n\
+         @extern sa_deno_random_uuid() -> u64\n\
+         @extern sa_fmt_buffer_data(buffer: u64) -> &ptr\n\
+         @extern sa_fmt_buffer_len(buffer: u64) -> u64\n\
+         @extern sa_fmt_buffer_free(^buffer: u64) -> i32\n\
+         @extern sa_pem_decode(&pem: ptr, pem_len: u64, &label: ptr, label_len: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32\n\
+         @const BASE = utf8:\"hello world\"\n\
+         @const LABEL = utf8:\"PUBLIC KEY\"\n\
+         @const BADLABEL = utf8:\"PRIVATE KEY\"\n\
+         @const PEM = utf8:\"junk\\n-----BEGIN PUBLIC KEY-----\\nProc-Type: 4,ENCRYPTED\\n\\nAAECAwQFBgcICQoLDA0O\\nDxAREhMUFRYXGBkaGxwdHh8=\\n-----END PUBLIC KEY-----\\ntail\\n\"\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @chkb(&p: ptr, idx: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             q = ptr_add p, idx\n\
+             v = load q+0 as u8\n\
+             !q\n\
+             !idx\n\
+             !p\n\
+             c = call @chk(v, want)\n\
+             !v\n\
+             !want\n\
+             return c\n\
+         @ffi_wrapper main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             slot = alloc 8\n\
+             cell = alloc 16\n\
+             outv = alloc 16\n\
+             buf = alloc 128\n\
+             st = call @sa_chan_make(4, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             ch = load slot+0 as u64\n\
+             store cell+0, 42 as u64\n\
+             store cell+8, 7 as u64\n\
+             st = call @sa_chan_send(ch, *cell)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             st = call @sa_chan_close(ch)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             st = call @sa_chan_recv(ch, &outv, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             v = load outv+0 as i64\n\
+             c = call @chk(v, 42)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !v\n\
+             v = load outv+8 as i64\n\
+             c = call @chk(v, 7)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !v\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !v\n\
+             st = call @sa_chan_recv(ch, &outv, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 1)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !v\n\
+             st = call @sa_chan_close(ch)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             st = call @sa_chan_destroy(ch)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             st = call @sa_chan_close(ch)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             !ch\n\
+             st = call @sa_chan_close(0)\n\
+             c = call @chk(st, 1)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             pairs = alloc 32\n\
+             store pairs+0, 0 as u64\n\
+             store pairs+8, 5 as u64\n\
+             store pairs+16, 6 as u64\n\
+             store pairs+24, 11 as u64\n\
+             st = call @sa_io_writev_pairs(9, &BASE, 11, &pairs, 2)\n\
+             c = call @chk(st, 6)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             pairs2 = alloc 32\n\
+             store pairs2+0, 0 as u64\n\
+             store pairs2+8, 5 as u64\n\
+             store pairs2+16, 6 as u64\n\
+             store pairs2+24, 11 as u64\n\
+             st = call @sa_io_writev_pairs(2, &BASE, 11, &pairs2, 2)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             h = call @sa_deno_random_uuid()\n\
+             n = call @sa_fmt_buffer_len(h)\n\
+             c = call @chk(n, 36)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !n\n\
+             p = call @sa_fmt_buffer_data(h)\n\
+             c = call @chkb(&p, 8, 45)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&p, 13, 45)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&p, 14, 52)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&p, 18, 45)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&p, 23, 45)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             q = ptr_add p, 19\n\
+             v = load q+0 as u8\n\
+             !q\n\
+             ok1 = sge v, 56\n\
+             ok2 = sle v, 98\n\
+             !v\n\
+             c = call @chk(ok1, 1)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !ok1\n\
+             c = call @chk(ok2, 1)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !ok2\n\
+             !p\n\
+             st = call @sa_fmt_buffer_free(^h)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             st = call @sa_pem_decode(&PEM, 132, &LABEL, 10, &buf, 128, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 32)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !v\n\
+             c = call @chkb(&buf, 0, 0)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 1, 1)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 15, 15)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             c = call @chkb(&buf, 31, 31)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             st = call @sa_pem_decode(&PEM, 132, &LABEL, 10, &buf, 10, &slot)\n\
+             c = call @chk(st, 9)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             v = load slot+0 as i64\n\
+             c = call @chk(v, 32)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !v\n\
+             st = call @sa_pem_decode(&PEM, 132, &BADLABEL, 11, &buf, 128, &slot)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !c\n\
+             !st\n\
+             !slot\n\
+             !cell\n\
+             !outv\n\
+             !buf\n\
+             ok = eq cnt, 33\n\
+             !cnt\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_N:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "helloworldok\n");
         ]
     in
     List.iter

@@ -183,6 +183,7 @@ type interp = {
   globals_bytes : (string, string) Hashtbl.t;
   idmaps : (int, (int64, string) Hashtbl.t) Hashtbl.t;
   idsets : (int, (int64, unit) Hashtbl.t) Hashtbl.t;
+  chan_closed : (int, unit) Hashtbl.t;
   term_sessions : (int, (Unix.file_descr * Unix.terminal_io)) Hashtbl.t;
   epolls : (int, (int64, (Unix.file_descr * int * int64)) Hashtbl.t) Hashtbl.t;
   comp_buffers : (int, string) Hashtbl.t;
@@ -257,6 +258,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       globals_bytes = Hashtbl.create 8;
       idmaps = Hashtbl.create 4;
       idsets = Hashtbl.create 4;
+      chan_closed = Hashtbl.create 4;
       term_sessions = Hashtbl.create 4;
       epolls = Hashtbl.create 4;
       comp_buffers = Hashtbl.create 8;
@@ -10980,6 +10982,96 @@ and call_builtin it name args =
         in
         go 0
       end
+  | "sa_io_writev_pairs" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      let base_len = Int64.to_int (to_int64 (need 2)) in
+      let count = Int64.to_int (to_int64 (need 4)) in
+      if h < 1 || h > 3 then VInt 6L
+      else
+        (try
+           let base = bytes_of_ptr it (need 1) base_len in
+           let pairs = need 3 in
+           for i = 0 to count - 1 do
+             let lo = Int64.to_int (load_u64 pairs (i * 16)) in
+             let hi = Int64.to_int (load_u64 pairs (i * 16 + 8)) in
+             let lo = max 0 lo in
+             let hi = min base_len hi in
+             if lo < hi then begin
+               let data = String.sub base lo (hi - lo) in
+               if h = 2 then it.stdout_cb data
+               else if h = 3 then it.stderr_cb data
+             end
+           done;
+           VInt 0L
+         with _ -> VInt 6L)
+  | "sa_deno_random_uuid" ->
+      (try
+         let ic = open_in_bin "/dev/urandom" in
+         let raw = Bytes.of_string (really_input_string ic 16) in
+         close_in ic;
+         Bytes.set raw 6 (Char.chr ((Char.code (Bytes.get raw 6) land 0x0F) lor 0x40));
+         Bytes.set raw 8 (Char.chr ((Char.code (Bytes.get raw 8) land 0x3F) lor 0x80));
+         let hex = hex_lower_of (Bytes.to_string raw) in
+         let uuid =
+           String.sub hex 0 8 ^ "-" ^ String.sub hex 8 4 ^ "-"
+           ^ String.sub hex 12 4 ^ "-" ^ String.sub hex 16 4 ^ "-"
+           ^ String.sub hex 20 12
+         in
+         fmt_new it uuid
+       with _ -> VInt 0L)
+  | "sa_pem_decode" ->
+      let pem_len = Int64.to_int (to_int64 (need 1)) in
+      let label_len = Int64.to_int (to_int64 (need 3)) in
+      let cap = Int64.to_int (to_int64 (need 5)) in
+      if to_int64 (need 6) = 0L then VInt 1L
+      else
+        (try
+           let pem = bytes_of_ptr it (need 0) pem_len in
+           let label = bytes_of_ptr it (need 2) label_len in
+           let begin_marker = "-----BEGIN " ^ label ^ "-----" in
+           let end_marker = "-----END " ^ label ^ "-----" in
+           let find_sub hay needle start =
+             let n = String.length hay and m = String.length needle in
+             let rec go i =
+               if i + m > n then None
+               else if String.sub hay i m = needle then Some i
+               else go (i + 1)
+             in
+             go start
+           in
+           match find_sub pem begin_marker 0 with
+           | None ->
+               mem_store it (need 6) U64 (VInt 0L);
+               VInt 3L
+           | Some bpos ->
+               let body_start = bpos + String.length begin_marker in
+               (match find_sub pem end_marker body_start with
+                | None ->
+                    mem_store it (need 6) U64 (VInt 0L);
+                    VInt 3L
+                | Some epos ->
+                    let body = String.sub pem body_start (epos - body_start) in
+                    let lines = String.split_on_char '\n' body in
+                    let b64 =
+                      List.filter_map
+                        (fun line ->
+                           let line = String.trim line in
+                           if line = "" then None
+                           else if String.contains line ':' then None
+                           else Some line)
+                        lines
+                      |> String.concat ""
+                    in
+                    let decoded = base64_decode_exn b64 in
+                    mem_store it (need 6) U64
+                      (VInt (Int64.of_int (String.length decoded)));
+                    if String.length decoded > cap then VInt 9L
+                    else if to_int64 (need 4) = 0L then VInt 1L
+                    else begin
+                      mem_copy_in it (need 4) decoded;
+                      VInt 0L
+                    end)
+         with _ -> VInt 1L)
   | "sa_http_client_new" ->
       let h = !(it.next_handle) in
       incr it.next_handle;
@@ -11715,11 +11807,14 @@ and call_builtin it name args =
       let h = !(it.next_handle) in
       incr it.next_handle;
       Hashtbl.replace it.chans h (Queue.create ());
+      Hashtbl.remove it.chan_closed h;
       Hashtbl.replace it.chan_caps h (Int64.to_int (to_int64 (need 0)));
       mem_store it (need 1) U64 (VInt (Int64.of_int h));
       VInt 0L
   | "sa_chan_send" ->
       let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.chan_closed h then
+        raise (Panic_exn (109, "sa_task: send on closed channel"));
       let vp = need 1 in
       let v = load_u64 vp 0 in
       let second = load_u64 vp 8 in
@@ -11759,6 +11854,15 @@ and call_builtin it name args =
       else if Hashtbl.mem it.chans h then begin
         Hashtbl.remove it.chans h;
         Hashtbl.remove it.chan_caps h;
+        Hashtbl.remove it.chan_closed h;
+        VInt 0L
+      end
+      else VInt 3L
+  | "sa_chan_close" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if h = 0 then VInt 1L
+      else if Hashtbl.mem it.chans h then begin
+        Hashtbl.replace it.chan_closed h ();
         VInt 0L
       end
       else VInt 3L
