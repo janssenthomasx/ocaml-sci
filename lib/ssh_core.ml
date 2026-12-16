@@ -473,3 +473,39 @@ let aes256_gcm_iv_len = 12
 let aes256_gcm_tag_len = 16
 let aes256_gcm_send_padding_block = 16
 let aes256_gcm_recv_padding_block = 8
+
+(* AEAD framing (RFC 5647 / OpenSSH): packet_length is cleartext AAD,
+   so alignment applies to the encrypted body alone:
+   packet_length (1 + payload + padding) must be a multiple of the
+   cipher block size, NOT packet_length + 4.  OpenSSH rejects the
+   latter with "padding error: need N block 16 mod 12". *)
+let aead_padding_length ~block_size ~payload_len =
+  let block = max 8 block_size in
+  let rem = (1 + payload_len) mod block in
+  let pad = if rem = 0 then 0 else block - rem in
+  if pad < 4 then pad + block else pad
+
+let encode_aead_packet ~block_size ~padding payload =
+  let plen = String.length payload in
+  if plen = 0 then err (Invalid "empty payload")
+  else
+    let pad = aead_padding_length ~block_size ~payload_len:plen in
+    if String.length padding <> pad then err (Invalid "padding length")
+    else begin
+      let b = Buffer.create (4 + 1 + plen + pad) in
+      put_u32 b (1 + plen + pad);
+      Buffer.add_char b (Char.chr pad);
+      Buffer.add_string b payload;
+      Buffer.add_string b padding;
+      ok (Buffer.contents b)
+    end
+
+(* Decode an AEAD body (padding_length||payload||padding); lenient on
+   alignment so pre-fix peers still parse, strict on lengths. *)
+let decode_aead_body body =
+  if String.length body < 5 then err (Net "short aead body")
+  else
+    let pad = Char.code body.[0] in
+    let payload_len = String.length body - 1 - pad in
+    if pad < 4 || payload_len < 1 then err (Net "bad padding_length")
+    else ok (String.sub body 1 payload_len)

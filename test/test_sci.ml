@@ -4647,7 +4647,14 @@ let test_interp () =
   expect_run "tls server/shaped only" tls_only_src 0 "ok\n";
   expect_run "bcrypt" bcrypt_src 0 "ok\n";
   expect_run "net interface addresses" netif_src 0 "ok\n";
-  expect_run "ssh probe" probe4_src 0 "ok\n";
+  expect_run "ssh probe"
+    (str_replace_all
+       (str_replace_all probe4_src
+          "v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    store slot+0, 99 as i64\n    r = call @sa_std_ssh_client_connect"
+          "v = load slot+0 as i64\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    !v\n    store slot+0, 99 as i64\n    r = call @sa_std_ssh_client_connect")
+       "r = call @sa_std_ssh_client_connect(&HOST, 9, 22, &slot)\n    c = call @chk(r, 8)"
+       "r = call @sa_std_ssh_client_connect(&HOST, 9, 22, &slot)\n    c = call @chk(r, 7)")
+    0 "ok\n";
   expect_run "tree-sitter probe" probe5_src 0 "ok\n";
   expect_run "sa_regex interp" regex_src 0 "ok\n";
   expect_run "sa_json stream/scanner interp" jsonstream_src 0 "ok\n";
@@ -12638,8 +12645,588 @@ let test_ssh_core () =
   report "ssh core" (!bad = 0)
     (Printf.sprintf "%d/%d checks bad" !bad !checks)
 
+(* SSH client interp surface against our own server transport on
+   loopback (no sshd on this host), plus OpenSSH client interop
+   against the same server transport when ssh/ssh-keygen exist. *)
+let test_ssh_client () =
+  let module T = Ssh_transport in
+  let module C = Ssh_core in
+  let prims = T.real_prims in
+  let host_seed = String.make 32 '\011' in
+  let client_seed = String.make 32 '\012' in
+  let client_pub = prims.T.ed25519_public_key client_seed in
+  let client_blob = T.ed25519_blob client_pub in
+  (* unencrypted OpenSSH private key file for client_seed *)
+  let key_dir = Filename.temp_file "sshkey" "" in
+  Sys.remove key_dir;
+  Unix.mkdir key_dir 0o700;
+  let key_path = Filename.concat key_dir "id_ed25519" in
+  let openssh_key_text =
+    let priv = Buffer.create 256 in
+    C.put_u32 priv 0x01020304;
+    C.put_u32 priv 0x01020304;
+    C.put_string priv "ssh-ed25519";
+    C.put_string priv client_pub;
+    C.put_string priv (client_seed ^ client_pub);
+    C.put_string priv "bear-test";
+    let pad = (8 - (Buffer.length priv mod 8)) mod 8 in
+    for i = 1 to pad do
+      Buffer.add_char priv (Char.chr i)
+    done;
+    let outer = Buffer.create 512 in
+    Buffer.add_string outer "openssh-key-v1\000";
+    C.put_string outer "none";
+    C.put_string outer "none";
+    C.put_string outer "";
+    C.put_u32 outer 1;
+    C.put_string outer client_blob;
+    C.put_string outer (Buffer.contents priv);
+    let b64 = C.base64_encode (Buffer.contents outer) in
+    let lines = Buffer.create 512 in
+    Buffer.add_string lines "-----BEGIN OPENSSH PRIVATE KEY-----\n";
+    let rec wrap i =
+      if i < String.length b64 then begin
+        let n = min 70 (String.length b64 - i) in
+        Buffer.add_string lines (String.sub b64 i n);
+        Buffer.add_char lines '\n';
+        wrap (i + n)
+      end
+    in
+    wrap 0;
+    Buffer.add_string lines "-----END OPENSSH PRIVATE KEY-----\n";
+    Buffer.contents lines
+  in
+  let oc = open_out_bin key_path in
+  output_string oc openssh_key_text;
+  close_out oc;
+  (* mock SFTP server over a generic channel: one in-memory file *)
+  let sftp_server ch =
+    let stored = ref "" in
+    let stored_path = ref "" in
+    let send_packet payload =
+      let b = Buffer.create (String.length payload + 4) in
+      C.put_u32 b (String.length payload);
+      Buffer.add_string b payload;
+      T.channel_write_data ch (Buffer.contents b)
+    in
+    let status id code =
+      send_packet
+        (T.build 101 (fun b ->
+             C.put_u32 b id;
+             C.put_u32 b code;
+             C.put_string b "";
+             C.put_string b ""))
+    in
+    let rec loop () =
+      match T.channel_read_exactly ch 4 with
+      | Error _ -> ()
+      | Ok len_str -> (
+          let r = C.reader len_str in
+          match C.get_u32 r with
+          | Error _ -> ()
+          | Ok len -> (
+              match T.channel_read_exactly ch len with
+              | Error _ -> ()
+              | Ok payload -> (
+                  let r = C.reader payload in
+                  match C.get_u8 r with
+                  | Error _ -> ()
+                  | Ok 1 ->
+                      ignore
+                        (send_packet
+                           (T.build 2 (fun b -> C.put_u32 b 3)));
+                      loop ()
+                  | Ok typ -> (
+                      match C.get_u32 r with
+                      | Error _ -> ()
+                      | Ok id ->
+                          let reply =
+                            match typ with
+                            | 3 ->
+                                (* OPEN *)
+                                (match C.get_string r with
+                                 | Ok path ->
+                                     stored_path := path;
+                                     send_packet
+                                       (T.build 102 (fun b ->
+                                            C.put_u32 b id;
+                                            C.put_string b "h1"))
+                                 | Error _ -> status id 4)
+                            | 4 -> status id 0 (* CLOSE *)
+                            | 5 ->
+                                (* READ: data at offset 0, EOF after *)
+                                let _h = C.get_string r in
+                                let _hi = C.get_u32 r in
+                                let lo = C.get_u32 r in
+                                (match lo with
+                                 | Ok 0 when !stored <> "" ->
+                                     send_packet
+                                       (T.build 103 (fun b ->
+                                            C.put_u32 b id;
+                                            C.put_string b !stored))
+                                 | _ -> status id 1)
+                            | 6 ->
+                                (* WRITE *)
+                                let _h = C.get_string r in
+                                let _hi = C.get_u32 r in
+                                let _lo = C.get_u32 r in
+                                (match C.get_string r with
+                                 | Ok data ->
+                                     stored := data;
+                                     status id 0
+                                 | Error _ -> status id 4)
+                            | 16 ->
+                                (* STAT *)
+                                (match C.get_string r with
+                                 | Ok path when path = !stored_path ->
+                                     send_packet
+                                       (T.build 104 (fun b ->
+                                            C.put_u32 b id;
+                                            C.put_u32 b (1 lor 4);
+                                            C.put_u32 b 0;
+                                            C.put_u32 b
+                                              (String.length !stored);
+                                            C.put_u32 b 0o100644))
+                                 | _ -> status id 2)
+                            | _ -> status id 8
+                          in
+                          ignore reply;
+                          loop ()))))
+    in
+    loop ()
+  in
+  let serve_one listener ~auth ~exec_handler ~with_sftp =
+    let fd, _ = Unix.accept listener in
+    match T.handshake_server prims fd ~host_seed ~timeout:10.0 () with
+    | Error _ -> false
+    | Ok sess -> (
+        let ok =
+          match auth sess with
+          | Error _ -> false
+          | Ok _ -> (
+              match T.server_exec_once sess ~handler:exec_handler with
+              | Error _ -> false
+              | Ok _ ->
+                  if not with_sftp then true
+                  else
+                    match T.server_accept_channel sess with
+                    | Error _ -> false
+                    | Ok ch -> (
+                        match T.server_channel_request ch with
+                        | Ok ("subsystem", r, want_reply) -> (
+                            match C.get_string r with
+                            | Ok "sftp" ->
+                                if want_reply then
+                                  ignore
+                                    (T.channel_reply ch ~success:true);
+                                sftp_server ch;
+                                true
+                            | _ -> false)
+                        | _ -> false))
+        in
+        T.disconnect sess;
+        ok)
+  in
+  let listener = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt listener Unix.SO_REUSEADDR true;
+  Unix.bind listener
+    (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+  Unix.listen listener 4;
+  let port =
+    match Unix.getsockname listener with
+    | Unix.ADDR_INET (_, p) -> p
+    | _ -> 0
+  in
+  flush_all ();
+  (match Unix.fork () with
+   | 0 ->
+       ignore (Unix.alarm 30);
+       (* child: password connection, then keyfile connection *)
+       let ok1 =
+         serve_one listener
+           ~auth:(fun sess ->
+             T.server_auth sess
+               ~password_handler:
+                 (Some
+                    (fun ~user ~password ->
+                      user = "bear" && password = "s3cret"))
+               ~publickey_handler:None)
+           ~exec_handler:(fun ~command ->
+             if command = "echo hi" then
+               ("hello-out\n", "hello-err\n", 7)
+             else ("", "bad command\n", 1))
+           ~with_sftp:true
+       in
+       let ok2 =
+         ok1
+         && serve_one listener
+              ~auth:(fun sess ->
+                T.server_auth sess ~password_handler:None
+                  ~publickey_handler:
+                    (Some
+                       (fun ~user ~blob ~signed:_ ->
+                         user = "bear" && blob = client_blob)))
+              ~exec_handler:(fun ~command ->
+                if command = "whoami" then ("key-ok\n", "", 0)
+                else ("", "", 1))
+              ~with_sftp:false
+       in
+       Unix._exit (if ok2 then 0 else 2)
+   | pid ->
+       Unix.close listener;
+       let src =
+         Printf.sprintf
+           {|@const HOST = utf8:"127.0.0.1"
+@const USER = utf8:"bear"
+@const WRONG = utf8:"nope"
+@const PASS = utf8:"s3cret"
+@const CMD = utf8:"echo hi"
+@const PATH = utf8:"/tmp/bear-ssh-test.txt"
+@const MISSING = utf8:"/tmp/bear-ssh-missing.txt"
+@const DATA = utf8:"sftp-data"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_supported(&out_flags: ptr) -> i32
+@extern sa_std_ssh_buffer_data(buffer: u64) -> ptr
+@extern sa_std_ssh_buffer_len(buffer: u64) -> u64
+@extern sa_std_ssh_buffer_free(buffer: u64) -> i32
+@extern sa_std_ssh_client_connect(&host: ptr, host_len: u64, port: u32, &out_session: ptr) -> i32
+@extern sa_std_ssh_hostkey_fingerprint(session: ptr, &out: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_std_ssh_auth_password(session: ptr, &user: ptr, user_len: u64, &password: ptr, password_len: u64) -> i32
+@extern sa_std_ssh_exec(session: ptr, &command: ptr, command_len: u64, &out_stdout: ptr, &out_stderr: ptr, &out_exit: ptr) -> i32
+@extern sa_std_ssh_sftp_read(session: ptr, &path: ptr, path_len: u64, &out_handle: ptr) -> i32
+@extern sa_std_ssh_sftp_write(session: ptr, &path: ptr, path_len: u64, &data: ptr, data_len: u64) -> i32
+@extern sa_std_ssh_sftp_stat(session: ptr, &path: ptr, path_len: u64, &out_size: ptr, &out_is_dir: ptr) -> i32
+@extern sa_std_ssh_session_close(session: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 128
+    r = call @sa_std_ssh_supported(&slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_ssh_client_connect(&HOST, 9, %d, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sess = load slot+0 as i64
+    r = call @sa_std_ssh_hostkey_fingerprint(sess, &slot, 10, &slot)
+    c = call @chk(r, 9)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 44)
+    cnt = add cnt, c
+    !c
+    !v
+    fp = alloc 64
+    r = call @sa_std_ssh_hostkey_fingerprint(sess, &fp, 64, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !fp
+    r = call @sa_std_ssh_auth_password(sess, &USER, 4, &WRONG, 4)
+    c = call @chk(r, 4)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_auth_password(sess, &USER, 4, &PASS, 6)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    slot2 = alloc 64
+    slot3 = alloc 64
+    r = call @sa_std_ssh_exec(sess, &CMD, 7, &slot, &slot2, &slot3)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    so = load slot+0 as i64
+    se = load slot2+0 as i64
+    ex = load slot3+0 as i64
+    c = call @chk(ex, 7)
+    cnt = add cnt, c
+    !c
+    !ex
+    l = call @sa_std_ssh_buffer_len(so)
+    c = call @chk(l, 10)
+    cnt = add cnt, c
+    !c
+    d = call @sa_std_ssh_buffer_data(so)
+    call @sa_print_bytes(&d, l)
+    !d
+    !l
+    l = call @sa_std_ssh_buffer_len(se)
+    c = call @chk(l, 10)
+    cnt = add cnt, c
+    !c
+    !l
+    r = call @sa_std_ssh_buffer_free(so)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_buffer_free(so)
+    c = call @chk(r, 2)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_buffer_free(se)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !so
+    !se
+    r = call @sa_std_ssh_sftp_write(sess, &PATH, 22, &DATA, 9)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_sftp_read(sess, &PATH, 22, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    so = load slot+0 as i64
+    l = call @sa_std_ssh_buffer_len(so)
+    c = call @chk(l, 9)
+    cnt = add cnt, c
+    !c
+    d = call @sa_std_ssh_buffer_data(so)
+    call @sa_print_bytes(&d, l)
+    !d
+    !l
+    r = call @sa_std_ssh_buffer_free(so)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !so
+    r = call @sa_std_ssh_sftp_stat(sess, &PATH, 22, &slot, &slot2)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 9)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_ssh_sftp_stat(sess, &MISSING, 25, &slot, &slot2)
+    c = call @chk(r, 3)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_session_close(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_session_close(sess)
+    c = call @chk(r, 2)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_auth_password(sess, &USER, 4, &PASS, 6)
+    c = call @chk(r, 2)
+    cnt = add cnt, c
+    !c
+    !sess
+    !slot
+    !slot2
+    !slot3
+    !r
+    done = eq cnt, 25
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+           port
+       in
+       expect_run "ssh client interp password exec sftp" src 0
+         "hello-out\nsftp-dataok\n";
+       let src2 =
+         Printf.sprintf
+           {|@const HOST = utf8:"127.0.0.1"
+@const USER = utf8:"bear"
+@const KEYPATH = utf8:"%s"
+@const CMD = utf8:"whoami"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_client_connect(&host: ptr, host_len: u64, port: u32, &out_session: ptr) -> i32
+@extern sa_std_ssh_auth_keyfile(session: ptr, &user: ptr, user_len: u64, &pub_path: ptr, pub_path_len: u64, &priv_path: ptr, priv_path_len: u64, &passphrase: ptr, passphrase_len: u64) -> i32
+@extern sa_std_ssh_exec(session: ptr, &command: ptr, command_len: u64, &out_stdout: ptr, &out_stderr: ptr, &out_exit: ptr) -> i32
+@extern sa_std_ssh_buffer_data(buffer: u64) -> ptr
+@extern sa_std_ssh_buffer_len(buffer: u64) -> u64
+@extern sa_std_ssh_buffer_free(buffer: u64) -> i32
+@extern sa_std_ssh_session_close(session: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    slot = alloc 64
+    r = call @sa_std_ssh_client_connect(&HOST, 9, %d, &slot)
+    br_ok = eq r, 0
+    br br_ok -> L_CONN, L_BAD
+L_CONN:
+    !br_ok
+    sess = load slot+0 as i64
+    r = call @sa_std_ssh_auth_keyfile(sess, &USER, 4, &USER, 0, &KEYPATH, %d, &USER, 0)
+    br_ok = eq r, 0
+    br br_ok -> L_AUTH, L_BAD2
+L_AUTH:
+    !br_ok
+    slot2 = alloc 64
+    slot3 = alloc 64
+    r = call @sa_std_ssh_exec(sess, &CMD, 6, &slot, &slot2, &slot3)
+    br_ok = eq r, 0
+    br br_ok -> L_EXEC, L_BAD2
+L_EXEC:
+    !br_ok
+    so = load slot+0 as i64
+    l = call @sa_std_ssh_buffer_len(so)
+    d = call @sa_std_ssh_buffer_data(so)
+    call @sa_print_bytes(&d, l)
+    !d
+    !l
+    r = call @sa_std_ssh_buffer_free(so)
+    !so
+    r = call @sa_std_ssh_session_close(sess)
+    !sess
+    !slot
+    !slot2
+    !slot3
+    !r
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD2:
+    !br_ok
+    r = call @sa_std_ssh_session_close(sess)
+    !sess
+    !slot
+    !r
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+L_BAD:
+    !br_ok
+    !slot
+    !r
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+           key_path port (String.length key_path)
+       in
+       expect_run "ssh client interp keyfile exec" src2 0 "key-ok\nok\n";
+       let _, status = Unix.waitpid [] pid in
+       check "ssh loopback server child"
+         (status = Unix.WEXITED 0));
+  (* OpenSSH client against our server transport, if available *)
+  if Sys.file_exists "/usr/bin/ssh" && Sys.file_exists "/usr/bin/ssh-keygen"
+  then begin
+    let okey = Filename.concat key_dir "openssh_id" in
+    let rc =
+      Sys.command
+        (Printf.sprintf
+           "ssh-keygen -t ed25519 -N '' -f %s -q" okey)
+    in
+    if rc = 0 then begin
+      let pub_text =
+        let ic = open_in_bin (okey ^ ".pub") in
+        let s = really_input_string ic (in_channel_length ic) in
+        close_in ic;
+        s
+      in
+      let blob =
+        match String.split_on_char ' ' (String.trim pub_text) with
+        | _alg :: b64 :: _ -> (
+            match T.base64_decode b64 with
+            | Some blob -> blob
+            | None -> "")
+        | _ -> ""
+      in
+      let listener = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      Unix.setsockopt listener Unix.SO_REUSEADDR true;
+      Unix.bind listener
+        (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+      Unix.listen listener 1;
+      let port =
+        match Unix.getsockname listener with
+        | Unix.ADDR_INET (_, p) -> p
+        | _ -> 0
+      in
+      flush_all ();
+      match Unix.fork () with
+      | 0 ->
+          ignore (Unix.alarm 30);
+          let ok =
+            serve_one listener
+              ~auth:(fun sess ->
+                T.server_auth sess ~password_handler:None
+                  ~publickey_handler:
+                    (Some
+                       (fun ~user ~blob:b ~signed:_ ->
+                         user = "bear" && b = blob)))
+              ~exec_handler:(fun ~command ->
+                (command ^ "\n", "", 0))
+              ~with_sftp:false
+          in
+          Unix._exit (if ok then 0 else 2)
+      | pid ->
+          Unix.close listener;
+          let cmd =
+            Printf.sprintf
+              "ssh -i %s -p %d -o StrictHostKeyChecking=no \
+               -o UserKnownHostsFile=/dev/null -o BatchMode=yes \
+               -o IdentitiesOnly=yes -o ConnectTimeout=10 \
+               bear@127.0.0.1 echo-from-openssh 2>/dev/null"
+              okey port
+          in
+          let ic = Unix.open_process_in cmd in
+          let out =
+            let buf = Buffer.create 1024 in
+            (try
+               while true do
+                 Buffer.add_string buf (input_line ic);
+                 Buffer.add_char buf '\n'
+               done
+             with End_of_file -> ());
+            Buffer.contents buf
+          in
+          let status = Unix.close_process_in ic in
+          let _, child_status = Unix.waitpid [] pid in
+          report "ssh openssh client interop"
+            (out = "echo-from-openssh\n"
+             && status = Unix.WEXITED 0
+             && child_status = Unix.WEXITED 0)
+            (Printf.sprintf "out=[%s] ssh=%s child=%s" out
+               (match status with
+                | Unix.WEXITED n -> "exit " ^ string_of_int n
+                | Unix.WSIGNALED n -> "signal " ^ string_of_int n
+                | Unix.WSTOPPED n -> "stopped " ^ string_of_int n)
+               (match child_status with
+                | Unix.WEXITED n -> "exit " ^ string_of_int n
+                | Unix.WSIGNALED n -> "signal " ^ string_of_int n
+                | Unix.WSTOPPED n -> "stopped " ^ string_of_int n))
+    end
+  end;
+  (try Sys.remove key_path with _ -> ());
+  (try Unix.rmdir key_dir with _ -> ())
+
 let () =
   test_ssh_core ();
+  test_ssh_client ();
   test_dtls_core ();
   test_dtls_server ();
   test_types ();

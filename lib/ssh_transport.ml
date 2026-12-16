@@ -1,5 +1,5 @@
-(* ssh_transport.ml -- DRAFT for merge review (/tmp only, not merged).
-   SSH client+server transport/auth/channel layer on top of the pure
+(* ssh_transport.ml -- SSH client+server transport/auth/channel layer
+   on top of the pure
    Ssh_core codec (RFC 4251/4253/8731) with injected crypto primitives.
 
    Scope of this draft:
@@ -13,23 +13,22 @@
      clear as AAD, 12-byte IV with low-64 invocation counter, 16-byte
      tag, no MAC.  Send padding block 16, receive lenient block 8
      (Ssh_core constants; interop-verify before merge).
-   - password userauth (client + server callback), service request.
+   - password + ed25519 publickey userauth (client + server
+     callbacks), service request, unencrypted OpenSSH/PKCS8 key
+     parsing.
    - one session channel exec: client capture (stdout/stderr split,
      exit-status, window adjust, 64MiB cap) and server exec-once
      (handler callback, window-respecting chunked output).
+   - generic session channel + SFTP v3 client (read/write/stat).
    - disconnect/close, host-key fingerprint, TCP connect/listen helpers.
+   - AEAD packet alignment is on packet_length alone (OpenSSH
+     interop-verified); receive accepts the legacy form too.
 
-   NOT in this draft: rekey, strict-kex, ext-info advertisement,
-   keyboard-interactive, publickey auth, SFTP, shell/pty/env effect
-   (pty/env requests are accepted-and-ignored server-side, shell is
-   refused), multiple simultaneous channels, compression, CTR/HMAC
-   fallback cipher, agent/X11/tcpip channels.  See NOTES.md.
-
-   Primitives are injected so this file type-checks and self-tests
-   standalone with stubs.  At merge time the adapter is a record built
-   from Tls_server (sha256/x25519/aes_gcm_*/random_bytes already
-   exported; ed25519_* need adding to tls_server.mli -- see NOTES.md).
-   Field signatures below deliberately mirror tls_server.mli exactly.
+   NOT here: rekey, strict-kex, ext-info advertisement,
+   keyboard-interactive, encrypted/RSA/ECDSA keys, shell/pty/env
+   effect (pty/env requests are accepted-and-ignored server-side,
+   shell is refused), multiple simultaneous channels, compression,
+   CTR/HMAC fallback cipher, agent/X11/tcpip channels.
 
    Error values are Ssh_core.error; Ssh_core.status_of_error maps to
    sci status codes.  The interp layer still owes sci's convergence
@@ -86,11 +85,11 @@ let nonce_of (c : cipher) : string =
    uint32 packet_length (clear, AAD) || GCM(padding_length||payload||pad) || tag *)
 let gcm_seal (p : prims) (c : cipher) (payload : string) : string C.res =
   let pad_len =
-    C.padding_length ~block_size:C.aes256_gcm_send_padding_block
+    C.aead_padding_length ~block_size:C.aes256_gcm_send_padding_block
       ~payload_len:(String.length payload)
   in
   let* plain =
-    C.encode_packet ~block_size:C.aes256_gcm_send_padding_block
+    C.encode_aead_packet ~block_size:C.aes256_gcm_send_padding_block
       ~padding:(p.random_bytes pad_len) payload
   in
   let len_str = String.sub plain 0 4 in
@@ -112,11 +111,7 @@ let gcm_open (p : prims) (c : cipher) ~(len_str : string) ~(ct : string)
   | None -> C.err (C.Net "aes-gcm tag verification failed")
   | Some body ->
       c.counter <- Int64.succ c.counter;
-      let* payload, _consumed =
-        C.decode_packet ~block_size:C.aes256_gcm_recv_padding_block
-          (len_str ^ body)
-      in
-      C.ok payload
+      C.decode_aead_body body
 
 (* ---------- session / fd pump ---------- *)
 
@@ -243,9 +238,14 @@ let recv_packet (s : session) : string C.res =
   let* packet_length = C.get_u32 r in
   if packet_length < 5 || packet_length > C.max_packet_length then
     C.err (C.Net "bad packet_length")
-  else if (packet_length + 4) mod 8 <> 0 then
-    (* plain: block 8; GCM receive: lenient block 8 (see Ssh_core) *)
-    C.err (C.Net "packet not block aligned")
+  else if
+    (match s.recv_cipher with
+     | Plain -> (packet_length + 4) mod 8 <> 0
+     | Gcm _ ->
+         (* AEAD: packet_length itself is block aligned; accept the
+            legacy total-aligned form too *)
+         packet_length mod 8 <> 0 && (packet_length + 4) mod 8 <> 0)
+  then C.err (C.Net "packet not block aligned")
   else
     let* payload =
       match s.recv_cipher with
@@ -597,30 +597,30 @@ let auth_failure_payload (methods : string list) : string =
       C.put_name_list b methods;
       C.put_boolean b false (* partial success *))
 
+let ensure_userauth_service (s : session) : unit C.res =
+  if s.userauth_started then C.ok ()
+  else begin
+    s.userauth_started <- true;
+    let* () =
+      send_packet s
+        (build C.msg_service_request (fun b ->
+             C.put_string b "ssh-userauth"))
+    in
+    let rec wait_accept () =
+      let* payload = recv_msg s in
+      match msg_code payload with
+      | 6 -> C.ok ()
+      | 53 -> wait_accept () (* banner *)
+      | _ -> C.err (C.Net "expected service accept")
+    in
+    wait_accept ()
+  end
+
 let client_auth_password (s : session) ~(user : string)
     ~(password : string) : unit C.res =
   (* Service request only on the first auth attempt; retries after a
      failure go straight to a new userauth request (RFC 4252). *)
-  let was_started = s.userauth_started in
-  let* () =
-    if was_started then C.ok ()
-    else begin
-      s.userauth_started <- true;
-      send_packet s
-        (build C.msg_service_request (fun b ->
-             C.put_string b "ssh-userauth"))
-    end
-  in
-  let rec wait_accept () =
-    if was_started then C.ok ()
-    else
-    let* payload = recv_msg s in
-    match msg_code payload with
-    | 6 -> C.ok ()
-    | 53 -> wait_accept () (* banner *)
-    | _ -> C.err (C.Net "expected service accept")
-  in
-  let* () = wait_accept () in
+  let* () = ensure_userauth_service s in
   let* () =
     send_packet s
       (build msg_userauth_request (fun b ->
@@ -1157,3 +1157,897 @@ let real_prims : prims =
     ed25519_sign = (fun ~seed msg -> Tls_server.ed_sign seed msg);
     ed25519_verify =
       (fun ~pub msg sig_bytes -> Tls_server.ed_verify pub msg sig_bytes) }
+
+(* ---------- publickey userauth + key-file parsing ---------- *)
+
+let publickey_auth_data (s : session) ~(user : string) ~(blob : string)
+    : string C.res =
+  match s.session_id with
+  | None -> C.err (C.Net "publickey auth before kex")
+  | Some sid ->
+      let b = Buffer.create 256 in
+      C.put_string b sid;
+      Buffer.add_char b (Char.chr msg_userauth_request);
+      C.put_string b user;
+      C.put_string b "ssh-connection";
+      C.put_string b "publickey";
+      C.put_boolean b true;
+      C.put_string b "ssh-ed25519";
+      C.put_string b blob;
+      C.ok (Buffer.contents b)
+
+let client_auth_publickey_ed25519 (s : session) ~(user : string)
+    ~(seed : string) : unit C.res =
+  if String.length seed <> 32 then
+    C.err (C.Invalid "ed25519 seed must be 32 bytes")
+  else
+    let pub = s.prims.ed25519_public_key seed in
+    let blob = ed25519_blob pub in
+    let* () = ensure_userauth_service s in
+    let* () =
+      send_packet s
+        (build msg_userauth_request (fun b ->
+             C.put_string b user;
+             C.put_string b "ssh-connection";
+             C.put_string b "publickey";
+             C.put_boolean b false;
+             C.put_string b "ssh-ed25519";
+             C.put_string b blob))
+    in
+    let accepted_without_sig = ref false in
+    let rec wait_query () =
+      let* payload = recv_msg s in
+      match msg_code payload with
+      | 60 -> C.ok ()
+      | 52 ->
+          accepted_without_sig := true;
+          C.ok ()
+      | 53 -> wait_query ()
+      | 51 -> C.err C.Access_denied
+      | n -> C.err (C.Net (Printf.sprintf "unexpected auth msg %d" n))
+    in
+    let* () = wait_query () in
+    if !accepted_without_sig then C.ok ()
+    else
+      let* data = publickey_auth_data s ~user ~blob in
+      let sig_blob =
+        signature_blob (s.prims.ed25519_sign ~seed data)
+      in
+      let* () =
+        send_packet s
+          (build msg_userauth_request (fun b ->
+               C.put_string b user;
+               C.put_string b "ssh-connection";
+               C.put_string b "publickey";
+               C.put_boolean b true;
+               C.put_string b "ssh-ed25519";
+               C.put_string b blob;
+               C.put_string b sig_blob))
+      in
+      let rec wait_result () =
+        let* payload = recv_msg s in
+        match msg_code payload with
+        | 52 -> C.ok ()
+        | 53 -> wait_result ()
+        | 51 | 60 -> C.err C.Access_denied
+        | n -> C.err (C.Net (Printf.sprintf "unexpected auth msg %d" n))
+      in
+      wait_result ()
+
+(* Server auth with password and/or ed25519 publickey callbacks.
+   Publickey handler is called for the unsigned query (signed=false)
+   and again for the signed request after signature verification
+   (signed=true); it decides by user + key blob. *)
+let server_auth (s : session)
+    ~(password_handler : (user:string -> password:string -> bool) option)
+    ~(publickey_handler :
+       (user:string -> blob:string -> signed:bool -> bool) option)
+    : string C.res =
+  let* payload = recv_msg s in
+  if msg_code payload <> C.msg_service_request then
+    C.err (C.Net "expected service request")
+  else
+    let r = C.reader payload in
+    let* _ = C.get_u8 r in
+    let* service = C.get_string r in
+    if service <> "ssh-userauth" then
+      C.err (C.Net ("unknown service " ^ service))
+    else
+      let methods =
+        (if password_handler <> None then [ "password" ] else [])
+        @ if publickey_handler <> None then [ "publickey" ] else []
+      in
+      let* () =
+        send_packet s
+          (build C.msg_service_accept (fun b ->
+               C.put_string b "ssh-userauth"))
+      in
+      let fail attempts =
+        let* () = send_packet s (auth_failure_payload methods) in
+        C.ok (attempts - 1)
+      in
+      let rec loop attempts_left =
+        if attempts_left <= 0 then C.err C.Access_denied
+        else
+          let* payload = recv_msg s in
+          if msg_code payload <> msg_userauth_request then
+            let* was_global = handle_global s payload in
+            if was_global then loop attempts_left
+            else C.err (C.Net "expected userauth request")
+          else
+            let r = C.reader payload in
+            let* _ = C.get_u8 r in
+            let* user = C.get_string r in
+            let* _service = C.get_string r in
+            let* method_ = C.get_string r in
+            if method_ = "password" then
+              match password_handler with
+              | None ->
+                  let* left = fail attempts_left in
+                  loop left
+              | Some handler ->
+                  let* change = C.get_boolean r in
+                  if change then
+                    let* left = fail attempts_left in
+                    loop left
+                  else
+                    let* password = C.get_string r in
+                    if handler ~user ~password then
+                      let* () =
+                        send_packet s
+                          (build msg_userauth_success (fun _ -> ()))
+                      in
+                      C.ok user
+                    else
+                      let* left = fail attempts_left in
+                      loop left
+            else if method_ = "publickey" then
+              match publickey_handler with
+              | None ->
+                  let* left = fail attempts_left in
+                  loop left
+              | Some handler -> (
+                  let* has_sig = C.get_boolean r in
+                  let* alg = C.get_string r in
+                  let* blob = C.get_string r in
+                  if alg <> "ssh-ed25519" then
+                    let* left = fail attempts_left in
+                    loop left
+                  else if not has_sig then
+                    if handler ~user ~blob ~signed:false then
+                      let* () =
+                        send_packet s
+                          (build msg_userauth_info (fun b ->
+                               C.put_string b alg;
+                               C.put_string b blob))
+                      in
+                      loop attempts_left
+                    else
+                      let* left = fail attempts_left in
+                      loop left
+                  else
+                    let* sig_blob = C.get_string r in
+                    let verified =
+                      match
+                        ( parse_ed25519_blob blob,
+                          C.parse_signature_blob sig_blob,
+                          publickey_auth_data s ~user ~blob )
+                      with
+                      | Ok pub, Ok (sig_alg, sig_bytes), Ok data ->
+                          sig_alg = "ssh-ed25519"
+                          && String.length sig_bytes = 64
+                          && s.prims.ed25519_verify ~pub data sig_bytes
+                      | _ -> false
+                    in
+                    if verified && handler ~user ~blob ~signed:true then
+                      let* () =
+                        send_packet s
+                          (build msg_userauth_success (fun _ -> ()))
+                      in
+                      C.ok user
+                    else
+                      let* left = fail attempts_left in
+                      loop left)
+            else
+              let* left = fail attempts_left in
+              loop left
+      in
+      loop 20
+
+let base64_decode (s : string) : string option =
+  let val_of = function
+    | 'A' .. 'Z' as c -> Char.code c - Char.code 'A'
+    | 'a' .. 'z' as c -> Char.code c - Char.code 'a' + 26
+    | '0' .. '9' as c -> Char.code c - Char.code '0' + 52
+    | '+' -> 62
+    | '/' -> 63
+    | _ -> -1
+  in
+  let clean =
+    String.concat ""
+      (List.filter_map
+         (fun line ->
+           let line = String.trim line in
+           if line = "" then None else Some line)
+         (String.split_on_char '\n' s))
+  in
+  let n = String.length clean in
+  if n mod 4 <> 0 then None
+  else
+    let out = Buffer.create (n / 4 * 3) in
+    let rec go i =
+      if i >= n then Some (Buffer.contents out)
+      else
+        let pad =
+          if clean.[i + 3] = '=' then if clean.[i + 2] = '=' then 2 else 1
+          else 0
+        in
+        let a = val_of clean.[i] and b = val_of clean.[i + 1] in
+        let c = if pad = 2 then 0 else val_of clean.[i + 2] in
+        let d = if pad >= 1 then 0 else val_of clean.[i + 3] in
+        if a < 0 || b < 0 || c < 0 || d < 0 then None
+        else begin
+          Buffer.add_char out (Char.chr ((a lsl 2) lor (b lsr 4)));
+          if pad < 2 then
+            Buffer.add_char out
+              (Char.chr (((b land 15) lsl 4) lor (c lsr 2)));
+          if pad < 1 then
+            Buffer.add_char out (Char.chr (((c land 3) lsl 6) lor d));
+          go (i + 4)
+        end
+    in
+    go 0
+
+let pem_body (text : string) : string option =
+  let lines = String.split_on_char '\n' text in
+  let rec collect acc = function
+    | [] -> None
+    | line :: rest ->
+        let line = String.trim line in
+        if String.length line >= 5 && String.sub line 0 5 = "-----"
+           && String.length line > 10
+           && String.sub line 5 3 = "END"
+        then Some (String.concat "" (List.rev acc))
+        else collect (line :: acc) rest
+  in
+  let rec seek = function
+    | [] -> None
+    | line :: rest ->
+        let line = String.trim line in
+        if String.length line >= 10 && String.sub line 0 10 = "-----BEGIN"
+        then collect [] rest
+        else seek rest
+  in
+  seek lines
+
+(* Unencrypted OpenSSH ed25519 private key -> 32-byte seed.
+   Encrypted keys and other algorithms are Unsupported (interp maps
+   auth_keyfile failures to sci's access-denied code). *)
+let parse_openssh_ed25519_seed (der : string) : string C.res =
+  let magic = "openssh-key-v1\000" in
+  if String.length der < String.length magic
+     || String.sub der 0 (String.length magic) <> magic
+  then C.err (C.Invalid "not an openssh private key")
+  else
+    let r = C.reader der in
+    let* _ = C.get_bytes r (String.length magic) in
+    let* cipher = C.get_string r in
+    let* kdf = C.get_string r in
+    let* _kdfopts = C.get_string r in
+    if cipher <> "none" || kdf <> "none" then
+      C.err (C.Unsupported "encrypted openssh key")
+    else
+      let* nkeys = C.get_u32 r in
+      if nkeys <> 1 then C.err (C.Invalid "openssh key count")
+      else
+        let* _pub_blob = C.get_string r in
+        let* priv_block = C.get_string r in
+        let pr = C.reader priv_block in
+        let* check1 = C.get_u32 pr in
+        let* check2 = C.get_u32 pr in
+        if check1 <> check2 then C.err (C.Invalid "openssh checkints")
+        else
+          let* keytype = C.get_string pr in
+          if keytype <> "ssh-ed25519" then
+            C.err (C.Unsupported ("key type " ^ keytype))
+          else
+            let* _pub = C.get_string pr in
+            let* priv = C.get_string pr in
+            if String.length priv <> 64 then
+              C.err (C.Invalid "ed25519 private length")
+            else C.ok (String.sub priv 0 32)
+
+(* PKCS#8 Ed25519 (RFC 8410): SEQ(version, SEQ(OID 1.3.101.112),
+   OCTET STRING(OCTET STRING seed)). *)
+let parse_pkcs8_ed25519_seed (der : string) : string C.res =
+  let pos = ref 0 in
+  let byte () =
+    if !pos >= String.length der then raise Exit;
+    let c = Char.code der.[!pos] in
+    incr pos;
+    c
+  in
+  let length () =
+    let n = byte () in
+    if n < 0x80 then n
+    else
+      let k = n land 0x7f in
+      if k = 0 || k > 2 then raise Exit;
+      let acc = ref 0 in
+      for _ = 1 to k do
+        acc := (!acc lsl 8) lor byte ()
+      done;
+      !acc
+  in
+  let tlv want =
+    if byte () <> want then raise Exit;
+    let len = length () in
+    if !pos + len > String.length der then raise Exit;
+    let body = String.sub der !pos len in
+    pos := !pos + len;
+    body
+  in
+  try
+    let outer = tlv 0x30 in
+    let saved = !pos in
+    pos := 0;
+    let _ = saved in
+    (* re-parse inside outer by swapping the buffer via a sub-parse:
+       simpler to walk [outer] with a fresh cursor *)
+    let der = outer in
+    pos := 0;
+    let byte () =
+      if !pos >= String.length der then raise Exit;
+      let c = Char.code der.[!pos] in
+      incr pos;
+      c
+    in
+    let length () =
+      let n = byte () in
+      if n < 0x80 then n
+      else
+        let k = n land 0x7f in
+        if k = 0 || k > 2 then raise Exit;
+        let acc = ref 0 in
+        for _ = 1 to k do
+          acc := (!acc lsl 8) lor byte ()
+        done;
+        !acc
+    in
+    let tlv want =
+      if byte () <> want then raise Exit;
+      let len = length () in
+      if !pos + len > String.length der then raise Exit;
+      let body = String.sub der !pos len in
+      pos := !pos + len;
+      body
+    in
+    let _version = tlv 0x02 in
+    let alg = tlv 0x30 in
+    if alg <> "\006\003\042\101\160" then
+      C.err (C.Unsupported "pkcs8 algorithm")
+    else
+      let inner = tlv 0x04 in
+      if String.length inner <> 34 || inner.[0] <> '\004'
+         || inner.[1] <> '\032'
+      then C.err (C.Invalid "pkcs8 ed25519 inner")
+      else C.ok (String.sub inner 2 32)
+  with Exit -> C.err (C.Invalid "pkcs8 der")
+
+let parse_ed25519_private_key_text (text : string) : string C.res =
+  match pem_body text with
+  | None -> C.err (C.Invalid "no pem block")
+  | Some b64 -> (
+      match base64_decode b64 with
+      | None -> C.err (C.Invalid "pem base64")
+      | Some der ->
+          if String.length der >= 15
+             && String.sub der 0 14 = "openssh-key-v1"
+          then parse_openssh_ed25519_seed der
+          else parse_pkcs8_ed25519_seed der)
+
+(* ---------- generic session channel (client + server) ---------- *)
+
+type channel = {
+  ch_session : session;
+  ch_local_id : int;
+  ch_peer_id : int;
+  ch_peer_window : int ref;
+  ch_peer_max : int;
+  ch_inbuf : string ref;
+  ch_eof : bool ref;
+  ch_closed : bool ref;
+  ch_unadjusted : int ref;
+}
+
+let channel_pump (ch : channel) : [ `Ok | `Closed ] C.res =
+  let s = ch.ch_session in
+  let* payload = recv_msg s in
+  match msg_code payload with
+  | 93 ->
+      let r = C.reader payload in
+      let* _ = C.get_u8 r in
+      let* _recipient = C.get_u32 r in
+      let* add = C.get_u32 r in
+      ch.ch_peer_window := !(ch.ch_peer_window) + add;
+      C.ok `Ok
+  | 94 ->
+      let r = C.reader payload in
+      let* _ = C.get_u8 r in
+      let* _recipient = C.get_u32 r in
+      let* data = C.get_string r in
+      ch.ch_inbuf := !(ch.ch_inbuf) ^ data;
+      C.ok `Ok
+  | 95 ->
+      (* extended data on a generic channel: surface as data *)
+      let r = C.reader payload in
+      let* _ = C.get_u8 r in
+      let* _recipient = C.get_u32 r in
+      let* _type = C.get_u32 r in
+      let* data = C.get_string r in
+      ch.ch_inbuf := !(ch.ch_inbuf) ^ data;
+      C.ok `Ok
+  | 96 ->
+      ch.ch_eof := true;
+      C.ok `Ok
+  | 97 ->
+      ch.ch_closed := true;
+      C.ok `Closed
+  | 98 ->
+      let r = C.reader payload in
+      let* _ = C.get_u8 r in
+      let* _recipient = C.get_u32 r in
+      let* _req = C.get_string r in
+      let* want_reply = C.get_boolean r in
+      if want_reply then
+        let* () = channel_failure s ch.ch_peer_id in
+        C.ok `Ok
+      else C.ok `Ok
+  | 90 ->
+      let r = C.reader payload in
+      let* _ = C.get_u8 r in
+      let* _type = C.get_string r in
+      let* sender = C.get_u32 r in
+      let* () =
+        send_packet s
+          (build msg_channel_open_failure (fun b ->
+               C.put_u32 b sender;
+               C.put_u32 b 3;
+               C.put_string b "only one session channel";
+               C.put_string b ""))
+      in
+      C.ok `Ok
+  | _ ->
+      let* was_global = handle_global s payload in
+      if was_global then C.ok `Ok
+      else C.err (C.Net "unexpected msg on channel")
+
+let client_open_channel (s : session) : channel C.res =
+  let local_id = s.next_channel_id in
+  s.next_channel_id <- local_id + 1;
+  let* () =
+    send_packet s
+      (build msg_channel_open (fun b ->
+           C.put_string b "session";
+           C.put_u32 b local_id;
+           C.put_u32 b our_window;
+           C.put_u32 b our_max_packet))
+  in
+  let rec wait_open () =
+    let* payload = recv_msg s in
+    match msg_code payload with
+    | 91 ->
+        let r = C.reader payload in
+        let* _ = C.get_u8 r in
+        let* recipient = C.get_u32 r in
+        let* sender = C.get_u32 r in
+        let* window = C.get_u32 r in
+        let* max_packet = C.get_u32 r in
+        if recipient <> local_id then
+          C.err (C.Net "channel id mismatch")
+        else
+          C.ok
+            { ch_session = s; ch_local_id = local_id;
+              ch_peer_id = sender; ch_peer_window = ref window;
+              ch_peer_max = max_packet; ch_inbuf = ref "";
+              ch_eof = ref false; ch_closed = ref false;
+              ch_unadjusted = ref 0 }
+    | 92 -> C.err (C.Io "channel open refused")
+    | _ ->
+        let* was_global = handle_global s payload in
+        if was_global then wait_open ()
+        else C.err (C.Net "unexpected msg during channel open")
+  in
+  wait_open ()
+
+let server_accept_channel (s : session) : channel C.res =
+  let local_id = s.next_channel_id in
+  s.next_channel_id <- local_id + 1;
+  let rec wait_open () =
+    let* payload = recv_msg s in
+    match msg_code payload with
+    | 90 ->
+        let r = C.reader payload in
+        let* _ = C.get_u8 r in
+        let* chan_type = C.get_string r in
+        let* sender = C.get_u32 r in
+        let* window = C.get_u32 r in
+        let* max_packet = C.get_u32 r in
+        if chan_type <> "session" then
+          let* () =
+            send_packet s
+              (build msg_channel_open_failure (fun b ->
+                   C.put_u32 b sender;
+                   C.put_u32 b 3;
+                   C.put_string b "only session channels";
+                   C.put_string b ""))
+          in
+          wait_open ()
+        else
+          let* () =
+            send_packet s
+              (build msg_channel_open_confirmation (fun b ->
+                   C.put_u32 b sender;
+                   C.put_u32 b local_id;
+                   C.put_u32 b our_window;
+                   C.put_u32 b our_max_packet))
+          in
+          C.ok
+            { ch_session = s; ch_local_id = local_id;
+              ch_peer_id = sender; ch_peer_window = ref window;
+              ch_peer_max = max_packet; ch_inbuf = ref "";
+              ch_eof = ref false; ch_closed = ref false;
+              ch_unadjusted = ref 0 }
+    | _ ->
+        let* was_global = handle_global s payload in
+        if was_global then wait_open ()
+        else C.err (C.Net "expected channel open")
+  in
+  wait_open ()
+
+(* Client channel request with want-reply; data arriving before the
+   reply is buffered into the channel. *)
+let channel_request (ch : channel) ~(request : string)
+    ~(extra : Buffer.t -> unit) : unit C.res =
+  let s = ch.ch_session in
+  let* () =
+    send_packet s
+      (build msg_channel_request (fun b ->
+           C.put_u32 b ch.ch_peer_id;
+           C.put_string b request;
+           C.put_boolean b true;
+           extra b))
+  in
+  let rec wait_reply () =
+    let* payload = recv_msg s in
+    match msg_code payload with
+    | 99 -> C.ok ()
+    | 100 -> C.err (C.Io ("channel request refused: " ^ request))
+    | 94 | 95 | 93 | 96 ->
+        (* re-dispatch through the pump by hand: only data matters *)
+        if msg_code payload = 94 || msg_code payload = 95 then begin
+          let r = C.reader payload in
+          let* _ = C.get_u8 r in
+          let* _recipient = C.get_u32 r in
+          let* () =
+            if msg_code payload = 95 then
+              let* _t = C.get_u32 r in
+              C.ok ()
+            else C.ok ()
+          in
+          let* data = C.get_string r in
+          ch.ch_inbuf := !(ch.ch_inbuf) ^ data;
+          wait_reply ()
+        end
+        else if msg_code payload = 93 then begin
+          let r = C.reader payload in
+          let* _ = C.get_u8 r in
+          let* _recipient = C.get_u32 r in
+          let* add = C.get_u32 r in
+          ch.ch_peer_window := !(ch.ch_peer_window) + add;
+          wait_reply ()
+        end
+        else begin
+          ch.ch_eof := true;
+          wait_reply ()
+        end
+    | 97 -> C.err (C.Io "channel closed during request")
+    | _ ->
+        let* was_global = handle_global s payload in
+        if was_global then wait_reply ()
+        else C.err (C.Net "unexpected msg during channel request")
+  in
+  wait_reply ()
+
+(* Server: next channel request; returns request name and the raw
+   remainder reader positioned after want-reply. *)
+let server_channel_request (ch : channel)
+    : (string * C.reader * bool) C.res =
+  let s = ch.ch_session in
+  let rec go () =
+    let* payload = recv_msg s in
+    match msg_code payload with
+    | 98 ->
+        let r = C.reader payload in
+        let* _ = C.get_u8 r in
+        let* _recipient = C.get_u32 r in
+        let* req = C.get_string r in
+        let* want_reply = C.get_boolean r in
+        C.ok (req, r, want_reply)
+    | 94 | 95 | 93 | 96 ->
+        (* data before request (stdin): buffer/discard via pump logic *)
+        if msg_code payload = 94 || msg_code payload = 95 then begin
+          let r = C.reader payload in
+          let* _ = C.get_u8 r in
+          let* _recipient = C.get_u32 r in
+          let* () =
+            if msg_code payload = 95 then
+              let* _t = C.get_u32 r in
+              C.ok ()
+            else C.ok ()
+          in
+          let* data = C.get_string r in
+          ch.ch_inbuf := !(ch.ch_inbuf) ^ data;
+          go ()
+        end
+        else if msg_code payload = 93 then begin
+          let r = C.reader payload in
+          let* _ = C.get_u8 r in
+          let* _recipient = C.get_u32 r in
+          let* add = C.get_u32 r in
+          ch.ch_peer_window := !(ch.ch_peer_window) + add;
+          go ()
+        end
+        else begin
+          ch.ch_eof := true;
+          go ()
+        end
+    | 97 -> C.err (C.Io "channel closed before request")
+    | _ ->
+        let* was_global = handle_global s payload in
+        if was_global then go ()
+        else C.err (C.Net "expected channel request")
+  in
+  go ()
+
+let channel_reply (ch : channel) ~(success : bool) : unit C.res =
+  send_packet ch.ch_session
+    (build
+       (if success then msg_channel_success else msg_channel_failure)
+       (fun b -> C.put_u32 b ch.ch_peer_id))
+
+let channel_write_data (ch : channel) (data : string) : unit C.res =
+  let s = ch.ch_session in
+  let chunk_cap = min ch.ch_peer_max our_max_packet - 9 in
+  if chunk_cap <= 0 then C.err (C.Net "peer max packet too small")
+  else
+    let rec go off =
+      if off >= String.length data then C.ok ()
+      else if !(ch.ch_peer_window) <= 0 then
+        let* st = channel_pump ch in
+        match st with
+        | `Closed -> C.err (C.Io "channel closed by peer mid-write")
+        | `Ok -> go off
+      else
+        let n =
+          min (String.length data - off)
+            (min chunk_cap !(ch.ch_peer_window))
+        in
+        let chunk = String.sub data off n in
+        let* () =
+          send_packet s
+            (build msg_channel_data (fun b ->
+                 C.put_u32 b ch.ch_peer_id;
+                 C.put_string b chunk))
+        in
+        ch.ch_peer_window := !(ch.ch_peer_window) - n;
+        go (off + n)
+    in
+    go 0
+
+let channel_read_exactly (ch : channel) (n : int) : string C.res =
+  let rec go () =
+    if String.length !(ch.ch_inbuf) >= n then begin
+      let out = String.sub !(ch.ch_inbuf) 0 n in
+      ch.ch_inbuf :=
+        String.sub !(ch.ch_inbuf) n (String.length !(ch.ch_inbuf) - n);
+      ch.ch_unadjusted := !(ch.ch_unadjusted) + n;
+      if !(ch.ch_unadjusted) >= 512 * 1024 then begin
+        let add = !(ch.ch_unadjusted) in
+        ch.ch_unadjusted := 0;
+        let* () =
+          send_window_adjust ch.ch_session ch.ch_peer_id add
+        in
+        C.ok out
+      end
+      else C.ok out
+    end
+    else if !(ch.ch_eof) || !(ch.ch_closed) then
+      C.err (C.Io "channel eof")
+    else
+      let* st = channel_pump ch in
+      match st with `Ok -> go () | `Closed -> go ()
+  in
+  go ()
+
+let channel_close (ch : channel) : unit =
+  if not !(ch.ch_closed) then begin
+    ch.ch_closed := true;
+    ignore
+      (send_packet ch.ch_session
+         (build msg_channel_eof (fun b -> C.put_u32 b ch.ch_peer_id)));
+    ignore
+      (send_packet ch.ch_session
+         (build msg_channel_close (fun b ->
+              C.put_u32 b ch.ch_peer_id)))
+  end
+
+(* ---------- SFTP v3 client (draft-ietf-secsh-filexfer-02) ---------- *)
+
+type sftp = { sftp_channel : channel; sftp_next_id : int ref }
+
+let sftp_send (sf : sftp) (payload : string) : unit C.res =
+  let b = Buffer.create (String.length payload + 4) in
+  C.put_u32 b (String.length payload);
+  Buffer.add_string b payload;
+  channel_write_data sf.sftp_channel (Buffer.contents b)
+
+let sftp_recv (sf : sftp) : string C.res =
+  let* len_str = channel_read_exactly sf.sftp_channel 4 in
+  let r = C.reader len_str in
+  let* len = C.get_u32 r in
+  if len < 1 || len > 1024 * 1024 then
+    C.err (C.Io "sftp packet length")
+  else channel_read_exactly sf.sftp_channel len
+
+let sftp_call (sf : sftp) ~(typ : int) ~(extra : Buffer.t -> unit)
+    : (int * C.reader) C.res =
+  let id = !(sf.sftp_next_id) in
+  sf.sftp_next_id := id + 1;
+  let payload =
+    build typ (fun b ->
+        C.put_u32 b id;
+        extra b)
+  in
+  let* () = sftp_send sf payload in
+  let* resp = sftp_recv sf in
+  let r = C.reader resp in
+  let* rtyp = C.get_u8 r in
+  let* rid = C.get_u32 r in
+  if rid <> id then C.err (C.Io "sftp response id mismatch")
+  else C.ok (rtyp, r)
+
+let sftp_status_code (r : C.reader) : int =
+  match C.get_u32 r with Ok code -> code | Error _ -> -1
+
+let sftp_open_session (s : session) : sftp C.res =
+  let* ch = client_open_channel s in
+  let* () =
+    channel_request ch ~request:"subsystem" ~extra:(fun b ->
+        C.put_string b "sftp")
+  in
+  let sf = { sftp_channel = ch; sftp_next_id = ref 1 } in
+  let init =
+    build 1 (fun b -> C.put_u32 b 3 (* version 3 *))
+  in
+  let* () = sftp_send sf init in
+  let* resp = sftp_recv sf in
+  let r = C.reader resp in
+  let* typ = C.get_u8 r in
+  if typ <> 2 then C.err (C.Io "sftp version response")
+  else
+    let* _version = C.get_u32 r in
+    C.ok sf
+
+let sftp_open_file (sf : sftp) ~(path : string) ~(flags : int)
+    : string C.res =
+  let* typ, r =
+    sftp_call sf ~typ:3 ~extra:(fun b ->
+        C.put_string b path;
+        C.put_u32 b flags;
+        C.put_u32 b 0 (* attrs flags *))
+  in
+  if typ = 102 then C.get_string r
+  else if typ = 101 then
+    C.err (C.Io (Printf.sprintf "sftp open status %d" (sftp_status_code r)))
+  else C.err (C.Io "sftp open response")
+
+let sftp_close_handle (sf : sftp) (handle : string) : unit =
+  ignore
+    (sftp_call sf ~typ:4 ~extra:(fun b -> C.put_string b handle))
+
+let sftp_read_file (sf : sftp) ~(path : string) : string C.res =
+  let* handle = sftp_open_file sf ~path ~flags:1 in
+  let out = Buffer.create 8192 in
+  let rec go offset =
+    let* typ, r =
+      sftp_call sf ~typ:5 ~extra:(fun b ->
+          C.put_string b handle;
+          (* uint64 offset *)
+          C.put_u32 b (offset lsr 32);
+          C.put_u32 b (offset land 0xffffffff);
+          C.put_u32 b 32768)
+    in
+    if typ = 103 then
+      let* data = C.get_string r in
+      if Buffer.length out + String.length data > exec_capture_cap then
+        C.err (C.Io "sftp read exceeds 64MiB cap")
+      else begin
+        Buffer.add_string out data;
+        if data = "" then C.ok (Buffer.contents out)
+        else go (offset + String.length data)
+      end
+    else if typ = 101 then
+      let code = sftp_status_code r in
+      if code = 1 (* EOF *) then C.ok (Buffer.contents out)
+      else C.err (C.Io (Printf.sprintf "sftp read status %d" code))
+    else C.err (C.Io "sftp read response")
+  in
+  let result = go 0 in
+  sftp_close_handle sf handle;
+  result
+
+let sftp_write_file (sf : sftp) ~(path : string) ~(data : string)
+    : unit C.res =
+  (* WRITE|CREAT|TRUNC, sci flags *)
+  let* handle =
+    sftp_open_file sf ~path ~flags:(0x2 lor 0x8 lor 0x10)
+  in
+  let rec go offset =
+    if offset >= String.length data then C.ok ()
+    else
+      let n = min 32768 (String.length data - offset) in
+      let chunk = String.sub data offset n in
+      let* typ, r =
+        sftp_call sf ~typ:6 ~extra:(fun b ->
+            C.put_string b handle;
+            C.put_u32 b (offset lsr 32);
+            C.put_u32 b (offset land 0xffffffff);
+            C.put_string b chunk)
+      in
+      if typ = 101 && sftp_status_code r = 0 then go (offset + n)
+      else if typ = 101 then
+        C.err (C.Io "sftp write status")
+      else C.err (C.Io "sftp write response")
+  in
+  let result = go 0 in
+  sftp_close_handle sf handle;
+  result
+
+let sftp_stat (sf : sftp) ~(path : string) : (int64 * bool) C.res =
+  let* typ, r =
+    sftp_call sf ~typ:16 ~extra:(fun b -> C.put_string b path)
+  in
+  if typ = 101 then
+    let _code = sftp_status_code r in
+    C.err C.Not_found
+  else if typ <> 104 then C.err (C.Io "sftp stat response")
+  else
+    let* flags = C.get_u32 r in
+    let size = ref 0L in
+    let perm = ref 0 in
+    let* () =
+      if flags land 1 <> 0 then
+        let* hi = C.get_u32 r in
+        let* lo = C.get_u32 r in
+        size :=
+          Int64.logor (Int64.shift_left (Int64.of_int hi) 32)
+            (Int64.of_int lo);
+        C.ok ()
+      else C.ok ()
+    in
+    let* () =
+      if flags land 2 <> 0 then
+        let* _uid = C.get_u32 r in
+        let* _gid = C.get_u32 r in
+        C.ok ()
+      else C.ok ()
+    in
+    let* () =
+      if flags land 4 <> 0 then
+        let* p = C.get_u32 r in
+        perm := p;
+        C.ok ()
+      else C.ok ()
+    in
+    C.ok (!size, !perm land 0o170000 = 0o040000)

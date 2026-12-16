@@ -369,6 +369,11 @@ type my_result = {
   mutable my_res_status : int;
 }
 
+type ssh_client = {
+  ssh_sess : Ssh_transport.session;
+  mutable ssh_sftp : Ssh_transport.sftp option;
+}
+
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
@@ -386,6 +391,7 @@ type interp = {
   my_stmts : (int, my_stmt) Hashtbl.t;
   my_results : (int, my_result) Hashtbl.t;
   probe_buffers : (int, string * string) Hashtbl.t;
+  ssh_sessions : (int, ssh_client) Hashtbl.t;
   regexes : (int, rx_prog) Hashtbl.t;
   regex_matches : (int, rx_match_data) Hashtbl.t;
   regex_lists : (int, rx_list_data) Hashtbl.t;
@@ -496,6 +502,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       my_stmts = Hashtbl.create 4;
       my_results = Hashtbl.create 4;
       probe_buffers = Hashtbl.create 8;
+      ssh_sessions = Hashtbl.create 4;
       regexes = Hashtbl.create 8;
       regex_matches = Hashtbl.create 8;
       regex_lists = Hashtbl.create 8;
@@ -14645,16 +14652,41 @@ and call_builtin it name args =
            VInt 0L
        | _ -> VInt 2L)
   | "sa_std_ssh_supported" ->
+      (* native client (bit0); server pending state machine not yet
+         wired, so bit1 stays clear -- sci flags semantics *)
       if to_int64 (need 0) = 0L then VInt 1L
       else begin
-        mem_store it (need 0) U32 (VInt 0L);
+        mem_store it (need 0) U32 (VInt 1L);
         VInt 0L
       end
   | "sa_std_ssh_client_connect" ->
       if to_int64 (need 3) = 0L then VInt 1L
       else begin
         mem_store it (need 3) U64 (VInt 0L);
-        VInt 8L
+        let host_len = to_int64 (need 1) in
+        let port = to_int64 (need 2) in
+        if to_int64 (need 0) = 0L
+           || Int64.unsigned_compare host_len 65536L > 0
+           || port < 1L || port > 65535L
+        then VInt 1L
+        else
+          let host =
+            bytes_of_ptr it (need 0) (Int64.to_int host_len)
+          in
+          (match
+             Ssh_transport.client_connect Ssh_transport.real_prims
+               ~host ~port:(Int64.to_int port) ()
+           with
+           | Ok sess ->
+               let h = !(it.next_handle) in
+               incr it.next_handle;
+               Hashtbl.replace it.ssh_sessions h
+                 { ssh_sess = sess; ssh_sftp = None };
+               mem_store it (need 3) U64 (VInt (Int64.of_int h));
+               VInt 0L
+           | Error e ->
+               VInt
+                 (Int64.of_int (Ssh_core.status_of_error e)))
       end
   | "sa_std_ssh_server_listen" ->
       if to_int64 (need 5) = 0L then VInt 1L
@@ -14671,7 +14703,207 @@ and call_builtin it name args =
   | "sa_std_ssh_hostkey_fingerprint" | "sa_std_ssh_auth_password"
   | "sa_std_ssh_auth_keyfile" | "sa_std_ssh_exec"
   | "sa_std_ssh_sftp_read" | "sa_std_ssh_sftp_write"
-  | "sa_std_ssh_sftp_stat" | "sa_std_ssh_session_close"
+  | "sa_std_ssh_sftp_stat" | "sa_std_ssh_session_close" ->
+      (* native SSH client surface (sci sa_ssh.zig client semantics:
+         auth failure -> 4, exec/sftp io -> 6, sftp_stat miss -> 3,
+         fingerprint truncation -> 9 with out_len set) *)
+      let ssh_handle = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.ssh_sessions ssh_handle with
+       | None -> VInt 2L
+       | Some client ->
+           let str_arg idx len_idx cap =
+             let len = to_int64 (need len_idx) in
+             if to_int64 (need idx) = 0L
+                || Int64.unsigned_compare len (Int64.of_int cap) > 0
+             then None
+             else
+               Some (bytes_of_ptr it (need idx) (Int64.to_int len))
+           in
+           let ensure_sftp () =
+             match client.ssh_sftp with
+             | Some sf -> Ok sf
+             | None -> (
+                 match
+                   Ssh_transport.sftp_open_session client.ssh_sess
+                 with
+                 | Ok sf ->
+                     client.ssh_sftp <- Some sf;
+                     Ok sf
+                 | Error _ as e -> e)
+           in
+           let register_ssh_buffer text =
+             let h = !(it.fs_next) in
+             incr it.fs_next;
+             Hashtbl.replace it.probe_buffers h ("ssh", text);
+             h
+           in
+           (match name with
+            | "sa_std_ssh_hostkey_fingerprint" ->
+                if to_int64 (need 3) = 0L then VInt 1L
+                else
+                  (match Ssh_transport.fingerprint client.ssh_sess with
+                   | Error _ -> VInt 6L
+                   | Ok fp ->
+                       mem_store it (need 3) U64
+                         (VInt (Int64.of_int (String.length fp)));
+                       let cap = to_int64 (need 2) in
+                       if Int64.unsigned_compare cap
+                            (Int64.of_int (String.length fp))
+                          < 0
+                       then VInt 9L
+                       else if to_int64 (need 1) = 0L then VInt 1L
+                       else begin
+                         write_bytes it (need 1) fp;
+                         VInt 0L
+                       end)
+            | "sa_std_ssh_auth_password" -> (
+                match (str_arg 1 2 65536, str_arg 3 4 65536) with
+                | Some user, Some password -> (
+                    match
+                      Ssh_transport.client_auth_password
+                        client.ssh_sess ~user ~password
+                    with
+                    | Ok () -> VInt 0L
+                    | Error _ -> VInt 4L)
+                | _ -> VInt 1L)
+            | "sa_std_ssh_auth_keyfile" -> (
+                (* pub_path/passphrase may be null when length 0
+                   (sci); unencrypted ed25519 OpenSSH/PKCS8 keys *)
+                match
+                  ( str_arg 1 2 65536,
+                    str_arg 5 6 65536 )
+                with
+                | Some user, Some priv_path -> (
+                    let text =
+                      try
+                        let ic = open_in_bin priv_path in
+                        let len = in_channel_length ic in
+                        if len > 1024 * 1024 then begin
+                          close_in ic;
+                          None
+                        end
+                        else begin
+                          let buf = Bytes.create len in
+                          really_input ic buf 0 len;
+                          close_in ic;
+                          Some (Bytes.to_string buf)
+                        end
+                      with _ -> None
+                    in
+                    match text with
+                    | None -> VInt 4L
+                    | Some text -> (
+                        match
+                          Ssh_transport.parse_ed25519_private_key_text
+                            text
+                        with
+                        | Error _ -> VInt 4L
+                        | Ok seed -> (
+                            match
+                              Ssh_transport
+                              .client_auth_publickey_ed25519
+                                client.ssh_sess ~user ~seed
+                            with
+                            | Ok () -> VInt 0L
+                            | Error _ -> VInt 4L)))
+                | _ -> VInt 1L)
+            | "sa_std_ssh_exec" ->
+                if to_int64 (need 1) = 0L then VInt 1L
+                else if to_int64 (need 3) = 0L
+                        || to_int64 (need 4) = 0L
+                        || to_int64 (need 5) = 0L
+                then VInt 1L
+                else begin
+                  mem_store it (need 3) U64 (VInt 0L);
+                  mem_store it (need 4) U64 (VInt 0L);
+                  mem_store it (need 5) I32 (VInt (-1L));
+                  match str_arg 1 2 (1024 * 1024) with
+                  | None -> VInt 1L
+                  | Some command -> (
+                      match
+                        Ssh_transport.client_exec client.ssh_sess
+                          ~command
+                      with
+                      | Error _ -> VInt 6L
+                      | Ok result ->
+                          mem_store it (need 3) U64
+                            (VInt
+                               (Int64.of_int
+                                  (register_ssh_buffer
+                                     result.Ssh_transport.stdout)));
+                          mem_store it (need 4) U64
+                            (VInt
+                               (Int64.of_int
+                                  (register_ssh_buffer
+                                     result.Ssh_transport.stderr)));
+                          mem_store it (need 5) I32
+                            (VInt
+                               (Int64.of_int
+                                  result.Ssh_transport.exit_status));
+                          VInt 0L)
+                end
+            | "sa_std_ssh_sftp_read" ->
+                if to_int64 (need 3) = 0L then VInt 1L
+                else begin
+                  mem_store it (need 3) U64 (VInt 0L);
+                  match str_arg 1 2 65536 with
+                  | None -> VInt 1L
+                  | Some path -> (
+                      match ensure_sftp () with
+                      | Error _ -> VInt 6L
+                      | Ok sf -> (
+                          match
+                            Ssh_transport.sftp_read_file sf ~path
+                          with
+                          | Error _ -> VInt 6L
+                          | Ok data ->
+                              mem_store it (need 3) U64
+                                (VInt
+                                   (Int64.of_int
+                                      (register_ssh_buffer data)));
+                              VInt 0L))
+                end
+            | "sa_std_ssh_sftp_write" -> (
+                match
+                  (str_arg 1 2 65536, str_arg 3 4 (64 * 1024 * 1024))
+                with
+                | Some path, Some data -> (
+                    match ensure_sftp () with
+                    | Error _ -> VInt 6L
+                    | Ok sf -> (
+                        match
+                          Ssh_transport.sftp_write_file sf ~path
+                            ~data
+                        with
+                        | Ok () -> VInt 0L
+                        | Error _ -> VInt 6L))
+                | _ -> VInt 1L)
+            | "sa_std_ssh_sftp_stat" ->
+                if to_int64 (need 1) = 0L
+                   || to_int64 (need 3) = 0L
+                   || to_int64 (need 4) = 0L
+                then VInt 1L
+                else
+                  (match str_arg 1 2 65536 with
+                   | None -> VInt 1L
+                   | Some path -> (
+                       match ensure_sftp () with
+                       | Error _ -> VInt 3L
+                       | Ok sf -> (
+                           match
+                             Ssh_transport.sftp_stat sf ~path
+                           with
+                           | Error _ -> VInt 3L
+                           | Ok (size, is_dir) ->
+                               mem_store it (need 3) U64 (VInt size);
+                               mem_store it (need 4) U32
+                                 (VInt (if is_dir then 1L else 0L));
+                               VInt 0L)))
+            | _ ->
+                (* sa_std_ssh_session_close *)
+                Hashtbl.remove it.ssh_sessions ssh_handle;
+                Ssh_transport.disconnect client.ssh_sess;
+                VInt 0L))
   | "sa_std_ssh_server_bind_close" | "sa_std_ssh_server_auth_next"
   | "sa_std_ssh_server_auth_accept" | "sa_std_ssh_server_auth_deny"
   | "sa_std_ssh_server_channel_exec" | "sa_std_ssh_channel_write"
