@@ -157,6 +157,7 @@ external pty_winsize_get : Unix.file_descr -> int = "sa_pty_winsize_get"
 external pty_winsize_set : Unix.file_descr -> int -> int -> int
   = "sa_pty_winsize_set"
 external pty_poll_events : Unix.file_descr -> int -> int = "sa_pty_poll"
+external ifaddrs_json : unit -> string = "sa_ifaddrs_json"
 
 
 type jval = {
@@ -14097,6 +14098,17 @@ and call_builtin it name args =
          end
        with Unix.Unix_error _ as e -> VInt (Int64.of_int (fs_err_code e))
             | _ -> VInt 6L)
+  | "sa_std_net_interface_addresses_json" ->
+      if to_int64 (need 0) = 0L then VInt 1L
+      else begin
+        mem_store it (need 0) U64 (VInt 0L);
+        let json = ifaddrs_json () in
+        if json = "" then VInt 6L
+        else begin
+          mem_store it (need 0) U64 (fmt_new it json);
+          VInt 0L
+        end
+      end
   | "sa_fs_read_buffer_data" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.fmt_buffers h with
