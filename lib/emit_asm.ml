@@ -10017,7 +10017,7 @@ let emit_builtins m buf =
       e "    mov rcx, [rip + sa_heap_cursor]";
       e "    mov rdx, rcx";
       e "    add rdx, r8";
-      e "    add rdx, 8";
+      e "    add rdx, 23";
       e "    and rdx, -16";
       e "    cmp rdx, 16777216";
       e "    ja .Lgv_alloc_raw_fail";
@@ -10437,7 +10437,7 @@ let emit_builtins m buf =
       e "    mov rcx, [rip + sa_heap_cursor]";
       e "    mov rdx, rcx";
       e "    add rdx, r8";
-      e "    add rdx, 8";
+      e "    add rdx, 23";
       e "    and rdx, -16";
       e "    cmp rdx, 16777216";
       e "    ja .Ltime_alloc_raw_fail";
@@ -11702,7 +11702,7 @@ let emit_builtins m buf =
       e "    mov rcx, [rip + sa_heap_cursor]";
       e "    mov rdx, rcx";
       e "    add rdx, r8";
-      e "    add rdx, 8";
+      e "    add rdx, 23";
       e "    and rdx, -16";
       e "    cmp rdx, 16777216";
       e "    ja .Lenv_alloc_raw_fail";
@@ -13407,7 +13407,7 @@ let emit_builtins m buf =
       e "    mov rcx, [rip + sa_heap_cursor]";
       e "    mov rdx, rcx";
       e "    add rdx, r8";
-      e "    add rdx, 8";
+      e "    add rdx, 23";
       e "    and rdx, -16";
       e "    cmp rdx, 16777216";
       e "    ja .Lio_alloc_raw_fail";
@@ -14089,7 +14089,7 @@ let emit_builtins m buf =
       e "    mov rcx, [rip + sa_heap_cursor]";
       e "    mov rdx, rcx";
       e "    add rdx, r8";
-      e "    add rdx, 8";
+      e "    add rdx, 23";
       e "    and rdx, -16";
       e "    cmp rdx, 16777216";
       e "    ja .Lh_alloc_raw_fail";
@@ -17033,7 +17033,7 @@ let emit_builtins m buf =
       e "    mov rcx, [rip + sa_heap_cursor]";
       e "    mov rdx, rcx";
       e "    add rdx, r8";
-      e "    add rdx, 8";
+      e "    add rdx, 23";
       e "    and rdx, -16";
       e "    cmp rdx, 16777216";
       e "    ja .Lmp_alloc_raw_fail";

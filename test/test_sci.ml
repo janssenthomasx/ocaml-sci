@@ -2564,6 +2564,33 @@ L_N:\n\
     return 1\n\
 "
 
+let overlay_src =
+  prog
+    "@ffi_wrapper main() -> i32:\n\
+L_ENTRY:\n\
+    p = alloc 16\n\
+    store p+0, 3.75 as f32\n\
+    v = load p+0 as i32\n\
+    ok = eq v, 1081081856\n\
+    !v\n\
+    f = load p+0 as f32\n\
+    fbits_ok = eq f, 3.75\n\
+    !f\n\
+    ok2 = and ok, fbits_ok\n\
+    !ok\n\
+    !fbits_ok\n\
+    !p\n\
+    br ok2 -> L_OK, L_ERR\n\
+L_OK:\n\
+    !ok2\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_ERR:\n\
+    !ok2\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n\
+"
+
 let pty_src =
   prog
     "@extern sa_pty_spawn(&file: ptr, file_len: u64, &argv: ptr, argv_len: u64, cols: u16, rows: u16, &out_handle: ptr) -> i32\n\
@@ -3120,7 +3147,8 @@ let test_interp () =
   check "gas limit is GasExceeded trap" gas_traps;
   expect_run "sa_toml read layer" toml_src 0 "ok\n";
   expect_run "sa_toml write layer" toml2_src 0 "ok\n";
-  expect_run "sa_yaml read layer" yaml_src 0 "ok\n"
+  expect_run "sa_yaml read layer" yaml_src 0 "ok\n";
+  expect_run "interp overlay f32 bits" overlay_src 0 "ok\n"
 
 (* ------------------------------------------------------------------ *)
 (* 5. Layout + deferred SAB                                           *)
@@ -8373,6 +8401,7 @@ let test_asm_e2e () =
         ("toml", toml_src, 0, "ok\n");
         ("toml2", toml2_src, 0, "ok\n");
         ("yaml", yaml_src, 0, "ok\n");
+        ("overlay", overlay_src, 0, "ok\n");
         ("pty", pty_src, 0, "ok\n");
         ("procpath", procpath_src, 0, "ok\n");
         ]
