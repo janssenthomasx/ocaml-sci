@@ -71,6 +71,7 @@ type http_sreq = {
   hsq_fd : Unix.file_descr;
   hsq_method : string;
   hsq_path : string;
+  hsq_target : string;
   hsq_headers : (string * string) list;
   hsq_body : string;
 }
@@ -21601,19 +21602,25 @@ and call_builtin it name args =
       if Hashtbl.mem it.http_clients h then begin
         Hashtbl.remove it.http_clients h; VInt 0L
       end else VInt 2L
-  | "sa_http_server_new" ->
+  | "sa_http_server_new" | "sa_http_server_new_v2" ->
+      if name = "sa_http_server_new_v2" && to_int64 (need 0) = 0L then VInt 5L
+      else begin
       let h = !(it.next_handle) in
       incr it.next_handle;
       Hashtbl.replace it.http_servers h { hs_fd = None };
       mem_store it (need 0) U64 (VInt (Int64.of_int h));
       VInt 0L
-  | "sa_http_server_start" ->
+      end
+  | "sa_http_server_start" | "sa_http_server_start_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       let hlen = Int64.to_int (to_int64 (need 2)) in
       let host = bytes_of_ptr it (need 1) hlen in
       let port = Int64.to_int (to_int64 (need 3)) in
+      let v2 = name = "sa_http_server_start_v2" in
+      if v2 && (hlen = 0 || to_int64 (need 1) = 0L) then VInt 5L
+      else
       (match Hashtbl.find_opt it.http_servers h with
-       | None -> VInt 2L
+       | None -> if v2 then VInt 5L else VInt 2L
        | Some srv ->
            (try
               let addr =
@@ -21626,15 +21633,39 @@ and call_builtin it name args =
               Unix.listen fd 16;
               srv.hs_fd <- Some fd;
               VInt 0L
-            with _ -> VInt 2L))
-  | "sa_http_server_accept" ->
+            with _ -> if v2 then VInt 6L else VInt 2L))
+  | "sa_http_server_accept" | "sa_http_server_accept_v2"
+  | "sa_http_server_try_ready_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
+      let v2 = name <> "sa_http_server_accept" in
+      let timeout_ms = if v2 then Int64.to_int (to_int64 (need 1)) else -1 in
+      let out_arg = if v2 then need 2 else need 1 in
+      if v2 && to_int64 out_arg = 0L then VInt 5L
+      else if name = "sa_http_server_try_ready_v2" && timeout_ms = 0 then VInt 5L
+      else begin
+        if v2 then mem_store it out_arg U64 (VInt 0L);
       (match Hashtbl.find_opt it.http_servers h with
-       | None -> VInt 2L
+       | None -> if v2 then VInt 5L else VInt 2L
        | Some srv ->
            (match srv.hs_fd with
-            | None -> VInt 2L
+            | None -> if v2 then VInt 5L else VInt 2L
             | Some lfd ->
+                let ready =
+                  if not v2 then true
+                  else
+                    let wait_s =
+                      if name = "sa_http_server_try_ready_v2" then 0.0
+                      else float_of_int timeout_ms /. 1000.0
+                    in
+                    (try
+                       let (r, _, _) = Unix.select [ lfd ] [] [] wait_s in
+                       r <> []
+                     with _ -> false)
+                in
+                if not ready then
+                  if name = "sa_http_server_try_ready_v2" || timeout_ms = 0
+                  then VInt 1L else VInt 3L
+                else
                 (try
                    let (fd, _) = Unix.accept lfd in
                    let (all, body_off) = http_read_until_headers fd in
@@ -21671,11 +21702,12 @@ and call_builtin it name args =
                    let rh = !(it.next_handle) in
                    incr it.next_handle;
                    Hashtbl.replace it.http_sreqs rh
-                     { hsq_fd = fd; hsq_method = method_; hsq_path = path;
+                     { hsq_fd = fd; hsq_method = method_; hsq_path = path; hsq_target = target;
                        hsq_headers = hdrs; hsq_body = body };
-                   mem_store it (need 1) U64 (VInt (Int64.of_int rh));
+                   mem_store it out_arg U64 (VInt (Int64.of_int rh));
                    VInt 0L
-                 with _ -> VInt 2L)))
+                 with _ -> if v2 then VInt 6L else VInt 2L)))
+      end
   | "sa_http_server_req_get_method" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_sreqs h with
@@ -21692,6 +21724,28 @@ and call_builtin it name args =
            mem_store it (need 1) Ptr (intern_text it r.hsq_path);
            mem_store it (need 2) U64 (VInt (Int64.of_int (String.length r.hsq_path)));
            VInt 0L)
+  | "sa_http_server_req_get_target_v2" | "sa_http_server_req_get_query_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then VInt 5L
+      else begin
+        mem_store it (need 1) U64 (VInt 0L);
+        mem_store it (need 2) U64 (VInt 0L);
+        (match Hashtbl.find_opt it.http_sreqs h with
+         | None -> VInt 5L
+         | Some r ->
+             let v =
+               if name = "sa_http_server_req_get_target_v2" then r.hsq_target
+               else
+                 match String.index_opt r.hsq_target '?' with
+                 | Some qi ->
+                     String.sub r.hsq_target (qi + 1)
+                       (String.length r.hsq_target - qi - 1)
+                 | None -> ""
+             in
+             mem_store it (need 1) Ptr (intern_text it v);
+             mem_store it (need 2) U64 (VInt (Int64.of_int (String.length v)));
+             VInt 0L)
+      end
   | "sa_http_server_req_get_header" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       let klen = Int64.to_int (to_int64 (need 2)) in
@@ -21713,11 +21767,11 @@ and call_builtin it name args =
            mem_store it (need 1) Ptr (intern_text it r.hsq_body);
            mem_store it (need 2) U64 (VInt (Int64.of_int (String.length r.hsq_body)));
            VInt 0L)
-  | "sa_http_server_req_free" ->
+  | "sa_http_server_req_free" | "sa_http_server_req_free_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       if Hashtbl.mem it.http_sreqs h then begin
         Hashtbl.remove it.http_sreqs h; VInt 0L
-      end else VInt 2L
+      end else if name = "sa_http_server_req_free_v2" then VInt 5L else VInt 2L
   | "sa_http_server_resp_stream_new" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       let status = Int64.to_int (to_int64 (need 1)) in
@@ -21731,11 +21785,16 @@ and call_builtin it name args =
                hsr_sent = false; hsr_buf = ""; hsr_ended = false; hsr_ct = None };
            mem_store it (need 2) U64 (VInt (Int64.of_int rh));
            VInt 0L)
-  | "sa_http_server_resp_new" ->
+  | "sa_http_server_resp_new" | "sa_http_server_resp_new_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       let status = Int64.to_int (to_int64 (need 1)) in
+      let v2 = name = "sa_http_server_resp_new_v2" in
+      if v2 && (status < 100 || status > 599 || to_int64 (need 2) = 0L)
+      then VInt 5L
+      else begin
+        if v2 then mem_store it (need 2) U64 (VInt 0L);
       (match Hashtbl.find_opt it.http_sreqs h with
-       | None -> VInt 2L
+       | None -> if v2 then VInt 5L else VInt 2L
        | Some r ->
            let rh = !(it.next_handle) in
            incr it.next_handle;
@@ -21744,6 +21803,7 @@ and call_builtin it name args =
                hsr_sent = false; hsr_buf = ""; hsr_ended = false; hsr_ct = None };
            mem_store it (need 2) U64 (VInt (Int64.of_int rh));
            VInt 0L)
+      end
   | "sa_http_server_resp_set_content_type" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_sresps h with
@@ -21860,16 +21920,21 @@ and call_builtin it name args =
       if Hashtbl.mem it.http_sresps h then begin
         Hashtbl.remove it.http_sresps h; VInt 0L
       end else VInt 2L
-  | "sa_http_server_resp_free" ->
+  | "sa_http_server_resp_free" | "sa_http_server_resp_free_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       if Hashtbl.mem it.http_sresps h then begin
         Hashtbl.remove it.http_sresps h; VInt 0L
-      end else VInt 2L
-  | "sa_http_server_free" ->
+      end else if name = "sa_http_server_resp_free_v2" then VInt 5L else VInt 2L
+  | "sa_http_server_hist_v2" -> VInt 0L
+  | "sa_http_server_hist_reset_v2" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      if Hashtbl.mem it.http_servers h then VInt 0L else VInt 5L
+  | "sa_http_server_free" | "sa_http_server_free_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_servers h with
-       | None -> VInt 2L
+       | None -> if name = "sa_http_server_free_v2" then VInt 5L else VInt 2L
        | Some srv ->
+           Hashtbl.remove it.http_servers h;
            (match srv.hs_fd with
             | Some fd -> (try Unix.close fd with _ -> ()); VInt 0L
             | None -> VInt 0L))
