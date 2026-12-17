@@ -15346,10 +15346,10 @@ let test_tls_shaped () =
        srv.bind(('127.0.0.1', 0))\n\
        srv.listen(5)\n\
        print(srv.getsockname()[1], flush=True)\n\
-       for _ in range(2):\n\032\032\032\032\
+       for _ in range(4):\n\032\032\032\032\
            conn, _ = srv.accept()\n\032\032\032\032\
            ss = ctx.wrap_socket(conn, server_side=True)\n\032\032\032\032\
-           assert ss.selected_alpn_protocol() == 'h2'\n\032\032\032\032\
+           assert ss.selected_alpn_protocol() in ('h2', 'http/1.1')\n\032\032\032\032\
            data = ss.recv(4096)\n\032\032\032\032\
            ss.sendall(b'echo:' + data)\n\
            ss.close()\n";
@@ -15363,10 +15363,15 @@ let test_tls_shaped () =
     Unix.close wr;
     let ic = Unix.in_channel_of_descr rd in
     let port = (try input_line ic with _ -> "0") in
-    let profile =
-      Printf.sprintf
-        "{\"preset\":\"chrome\",\"alpn\":[\"h2\",\"http/1.1\"],\"ca_file\":%S}"
-        cert
+    let profiles =
+      [ ("tls shaped",
+         Printf.sprintf
+           "{\"preset\":\"chrome\",\"alpn\":[\"h2\",\"http/1.1\"],\"ca_file\":%S}"
+           cert,
+         false);
+        ("tls shaped bun",
+         Printf.sprintf "{\"preset\":\"bun\",\"ca_file\":%S}" cert,
+         true) ]
     in
     let replace_all s pat rep =
       let buf = Buffer.create (String.length s) in
@@ -15386,16 +15391,38 @@ let test_tls_shaped () =
       go 0;
       Buffer.contents buf
     in
-    let src =
-      replace_all
-        (replace_all
-           (replace_all tls_shaped_src_template "PROFILE_PLACEHOLDER"
-               (String.concat "\\\"" (String.split_on_char '"' profile)))
-           "PROFILELEN_PLACEHOLDER" (string_of_int (String.length profile)))
-        "PORT_PLACEHOLDER" port
-    in
-    (try expect_run "tls shaped interp" src 0 "echo:hello-shapedok\n"
-     with e -> report "tls shaped interp" false (Printexc.to_string e));
+    List.iter
+      (fun (name, profile, bun) ->
+        let src =
+          replace_all
+            (replace_all
+               (replace_all tls_shaped_src_template "PROFILE_PLACEHOLDER"
+                   (String.concat "\\\"" (String.split_on_char '"' profile)))
+               "PROFILELEN_PLACEHOLDER"
+               (string_of_int (String.length profile)))
+            "PORT_PLACEHOLDER" port
+        in
+        (* bun: also print JA3/JA4 in full and expect the BoringSSL
+           fingerprint (localhost => SNI present; no-SNI JA3 is
+           5260242a2eb12c71995767c24569bff5, lion 58925) and the
+           longer http/1.1 negotiated_json *)
+        let src, want =
+          if not bun then (src, "echo:hello-shapedok\n")
+          else
+            ( replace_all
+                (replace_all
+                   (replace_all src
+                      "    !n\n    r = call @sa_std_tls_shaped_hello_ja4"
+                      "    call @sa_print_bytes(&buf, 32)\n    !n\n    r = call @sa_std_tls_shaped_hello_ja4")
+                   "    !n\n    r = call @sa_std_tls_shaped_negotiated_json"
+                   "    call @sa_print_bytes(&buf, 36)\n    !n\n    r = call @sa_std_tls_shaped_negotiated_json")
+                "c = call @chk(bl, 90)" "c = call @chk(bl, 96)",
+              "echo:hello-shaped"
+              ^ "1523504b38f0fae0d881d4b6554aac1b"
+              ^ "t13d1713h1_5b57614c22b0_7f527383e249" ^ "ok\n" )
+        in
+        (try expect_run (name ^ " interp") src 0 want
+         with e -> report (name ^ " interp") false (Printexc.to_string e));
     (try
        let m = Compile.load_source ~filename:"<test>" src in
        ignore (Compile.verify m);
@@ -15410,7 +15437,7 @@ let test_tls_shaped () =
            (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
               opath)
        in
-       if build <> 0 then report "tls shaped asm" false "as/ld failed"
+       if build <> 0 then report (name ^ " asm") false "as/ld failed"
        else begin
          let (rd2, wr2) = Unix.pipe () in
          let pid2 =
@@ -15432,11 +15459,12 @@ let test_tls_shaped () =
          let code =
            match status with Unix.WEXITED c -> c | _ -> -1
          in
-         report "tls shaped asm"
-           (code = 0 && out = "echo:hello-shapedok\n")
+         report (name ^ " asm")
+           (code = 0 && out = want)
            (Printf.sprintf "code=%d out=[%s]" code out)
        end
-     with e -> report "tls shaped asm" false (Printexc.to_string e));
+     with e -> report (name ^ " asm") false (Printexc.to_string e)))
+      profiles;
     (try Unix.kill pid Sys.sigkill with _ -> ());
     (try ignore (Unix.waitpid [] pid) with _ -> ());
     (try close_in ic with _ -> ())
@@ -20338,6 +20366,12 @@ let test_shaped_profile () =
            && e.e_sigalgs = Some SP.browser_sigalgs
        | None -> false);
       (match go with Some e -> e.e_alpn = [] | None -> false);
+      (match eff_of "{\"preset\":\"bun\"}" with
+       | Some e ->
+           e.e_bun && e.e_alpn = [ "http/1.1" ]
+           && e.e_groups = Some "X25519MLKEM768:X25519:P-256:P-384"
+       | None -> false);
+      (match chrome with Some e -> not e.e_bun | None -> false);
       (match eff_of "{\"preset\":\"chrome\",\"alpn\":[]}" with
        | Some e -> e.e_alpn = []
        | None -> false) ]

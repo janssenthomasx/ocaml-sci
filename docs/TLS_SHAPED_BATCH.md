@@ -153,3 +153,26 @@ echo/JA3 len32/JA4 len36/negotiated len90), 319 passed。
 实测 ASM JA3=14f3e1962a39f0abfb61eb0de8b3d204,
 JA4=t13d0107h1_0f2cb44170f4_bb0e4a07f19e (仅广告 0x1301,
 与 interp 双 suite 指纹不同, 已登记差异)。
+
+## bun preset (2026-12-17, muse 58914/58917, lion 58925 字段)
+
+ocaml-sci 扩展 preset（sci 无此 preset）：Bun 1.4.4 fetch /
+uSockets BoringSSL 默认 ClientHello。双路（interp+ASM）同语义：
+
+- ciphers 17 项 wire 序全广告：1301,1302,1303,c02b,c02f,c02c,
+  c030,cca9,cca8,c009,c013,c00a,c014,009c,009d,002f,0035
+  （仅 1301/1302 可协商；1303/TLS1.2 只广告，偏好 CHACHA 的
+  服务端选中 1303 时握手失败——指纹优先取舍）
+- 扩展序：SNI?,23,65281,10,11,35,16,5,13,18,51,45,43
+- groups 11ec,001d,0017,0018；key_share 本单元仅 x25519
+  （MLKEM768 share 为下一单元，lib/mlkem.ml 已备纯 OCaml 核；
+  广告 11ec 无 share 合规，强制 MLKEM 的服务端 HRR 时双路
+  尚不支持 HRR 重试，连接失败）
+- sigalgs 0403,0804,0401,0503,0805,0501,0806,0601,0807,0603,0201
+- ALPN http/1.1 only；supported_versions 只 offer 0304
+  （Bun 还 offer 0303，JA3/JA4 不受影响）
+- JA3 无 SNI 5260242a2eb12c71995767c24569bff5；带 SNI
+  1523504b38f0fae0d881d4b6554aac1b；JA4 带 SNI
+  t13d1713h1_5b57614c22b0_7f527383e249（e2e 双路全文断言）
+- 显式覆盖 ciphersuites 后回落映射 suites（17 广告消失）；
+  覆盖 ciphers 对 bun hello 无效（硬编码广告表）

@@ -9073,6 +9073,10 @@ type tls_client_cfg = {
   tcc_suites : int list;
   tcc_sigalgs : int list;
   tcc_groups : int list;
+  tcc_bun : bool;
+  tcc_hello_ciphers : int list;
+    (* cipher_suites field as advertised; bun lists all 17 BoringSSL
+       ciphers while only 1301/1302 can be negotiated. *)
 }
 
 let tls_default_suites = [ 0x1301; 0x1302 ]
@@ -9113,27 +9117,53 @@ let tls13_handshake fd cfg =
     if List.mem 0x001d cfg.tcc_groups then cfg.tcc_groups
     else cfg.tcc_groups @ [ 0x001d ]
   in
+  let groups_ext =
+    ext 10
+      (u16 (2 * List.length groups)
+       ^ String.concat "" (List.map u16 groups))
+  in
+  let sigalgs_ext =
+    ext 13
+      (u16 (2 * List.length cfg.tcc_sigalgs)
+       ^ String.concat "" (List.map u16 cfg.tcc_sigalgs))
+  in
+  let key_share_ext = ext 51 (u16 (4 + 32) ^ u16 0x001d ^ u16 32 ^ pub) in
   let extensions =
-    sni_ext
-    ^ alpn_ext
-    ^ ext 43 "\x02\x03\x04" (* supported_versions: TLS 1.3 *)
-    ^ ext 10
-        (u16 (2 * List.length groups)
-         ^ String.concat "" (List.map u16 groups))
-    ^ ext 13
-        (u16 (2 * List.length cfg.tcc_sigalgs)
-         ^ String.concat "" (List.map u16 cfg.tcc_sigalgs))
-    ^ ext 51
-        (u16 (4 + 32) ^ u16 0x001d ^ u16 32 ^ pub)
-      (* key_share x25519 *)
-    ^ ext 45 "\x01\x01" (* psk_key_exchange_modes: psk_dhe_ke *)
+    if cfg.tcc_bun then
+      (* BoringSSL order (lion 58925): SNI, 23 EMS, 65281 reneg,
+         10 groups, 11 ec_point_formats, 35 session_ticket,
+         16 ALPN, 5 status_request, 13 sigalgs, 18 SCT,
+         51 key_share (x25519 only until MLKEM unit), 45 psk
+         modes, 43 supported_versions.  Versions offer 1.3 only
+         (native client limitation; Bun also offers 1.2). *)
+      sni_ext
+      ^ ext 23 ""
+      ^ ext 65281 "\x00"
+      ^ groups_ext
+      ^ ext 11 "\x01\x00"
+      ^ ext 35 ""
+      ^ alpn_ext
+      ^ ext 5 "\x01\x00\x00\x00\x00"
+      ^ sigalgs_ext
+      ^ ext 18 ""
+      ^ key_share_ext
+      ^ ext 45 "\x01\x01"
+      ^ ext 43 "\x02\x03\x04"
+    else
+      sni_ext
+      ^ alpn_ext
+      ^ ext 43 "\x02\x03\x04" (* supported_versions: TLS 1.3 *)
+      ^ groups_ext
+      ^ sigalgs_ext
+      ^ key_share_ext
+      ^ ext 45 "\x01\x01" (* psk_key_exchange_modes: psk_dhe_ke *)
   in
   let hello_body =
     "\x03\x03" ^ random
     ^ String.make 1 (Char.chr (String.length session_id))
     ^ session_id
-    ^ u16 (2 * List.length cfg.tcc_suites)
-    ^ String.concat "" (List.map u16 cfg.tcc_suites)
+    ^ u16 (2 * List.length cfg.tcc_hello_ciphers)
+    ^ String.concat "" (List.map u16 cfg.tcc_hello_ciphers)
     ^ "\x01\x00"
     ^ u16 (String.length extensions)
     ^ extensions
@@ -9544,7 +9574,9 @@ let tls_effective_cfg host (cfg : tls_cfg option) : tls_client_cfg =
     tcc_alpn = [];
     tcc_suites = tls_default_suites;
     tcc_sigalgs = tls_default_sigalgs;
-    tcc_groups = tls_default_groups }
+    tcc_groups = tls_default_groups;
+    tcc_bun = false;
+    tcc_hello_ciphers = tls_default_suites }
 
 
 (* ---- tls_shaped profile ---- *)
@@ -9605,6 +9637,7 @@ let tls_shaped_cfg host profile : tls_client_cfg =
      names are not validated (documented JA3 difference). *)
   ignore (colon_names eff.e_ciphers);
   let group_of_name = function
+    | "X25519MLKEM768" -> 0x11ec
     | "x25519" | "X25519" -> 0x001d
     | "secp256r1" | "P-256" | "prime256v1" -> 0x0017
     | "secp384r1" | "P-384" -> 0x0018
@@ -9684,7 +9717,15 @@ let tls_shaped_cfg host profile : tls_client_cfg =
     tcc_alpn = eff.e_alpn;
     tcc_suites = suites;
     tcc_sigalgs = sigalgs;
-    tcc_groups = groups }
+    tcc_groups = groups;
+    tcc_bun = eff.e_bun;
+    tcc_hello_ciphers =
+      (if eff.e_bun && eff.e_ciphersuites = Some Shaped_profile.tls13_suites
+       then
+         [ 0x1301; 0x1302; 0x1303; 0xc02b; 0xc02f; 0xc02c; 0xc030;
+           0xcca9; 0xcca8; 0xc009; 0xc013; 0xc00a; 0xc014; 0x009c;
+           0x009d; 0x002f; 0x0035 ]
+       else suites) }
 
 let tls_dial host port =
   let addr =

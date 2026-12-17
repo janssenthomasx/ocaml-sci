@@ -53,7 +53,10 @@ val status_tls_verify : int
     OpenSSL list syntax, NOT JSON arrays. *)
 type profile = {
   preset : string option;
-      (** ["chrome"] | ["firefox"] | ["safari"] | ["go"] | ["default"] *)
+      (** ["chrome"] | ["firefox"] | ["safari"] | ["go"] | ["bun"] |
+      ["default"].  ["bun"] is an ocaml-sci extension (not in sci):
+      Bun fetch / BoringSSL-default ClientHello as captured from
+      Bun 1.4.4, including the X25519MLKEM768 hybrid group. *)
   alpn : string list option;
   ciphersuites : string option;  (** TLS 1.3 suites, colon-separated *)
   ciphers : string option;  (** TLS <= 1.2 ciphers, colon-separated *)
@@ -103,6 +106,9 @@ type effective = {
   e_key_file : string option;
   e_insecure_skip_verify : bool;
   e_session_der : string option;
+  e_bun : bool;
+  (** True only from preset ["bun"]; connect layer uses it for the
+      17-cipher hello list and BoringSSL extension order. *)
 }
 
 type resolve_result = Resolved of effective | Failed of int
