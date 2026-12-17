@@ -16980,6 +16980,135 @@ let test_f4_bump_recycling () =
      end
    with e -> report "f4 bump recycling asm" false (Printexc.to_string e))
 
+(* Allocator hardening probes (audit 60658): meta state table +
+   safe-linking + whole-class zeroing.  ASM-only: the interp block
+   model has no freelist to poison and frees whole blocks. *)
+let test_heap_meta_hardening () =
+  let src =
+    prog
+      "       @extern malloc(n: u64) -> ptr\n\
+       @extern free(p: ptr) -> void\n\
+       @chk(v: i64, want: i64) -> i64:\n\
+       L_ENTRY:\n\
+       \        c = eq v, want\n\
+       \        br c -> L_Y, L_N\n\
+       L_Y:\n\
+       \        !c\n\
+       \        return 1\n\
+       L_N:\n\
+       \        !c\n\
+       \        return 0\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \        cnt = 0\n\
+       \        p = call @malloc(33)\n\
+       \        store p+56, 777 as u64\n\
+       \        call @free(p)\n\
+       \        q = call @malloc(33)\n\
+       \        v = load q+56 as u64\n\
+       \        c = call @chk(v, 0)\n\
+       \        cnt = add cnt, c\n\
+       \        e = eq q, p\n\
+       \        c = call @chk(e, 1)\n\
+       \        cnt = add cnt, c\n\
+       \        call @free(q)\n\
+       \        big = call @malloc(4096)\n\
+       \        store big+0, 111 as u64\n\
+       \        store big+64, 11605987350261272576 as u64\n\
+       \        store big+72, 32 as u64\n\
+       \        interior = ptr_add big, 80\n\
+       \        call @free(interior)\n\
+       \        a = call @malloc(4096)\n\
+       \        e = eq a, interior\n\
+       \        c = call @chk(e, 0)\n\
+       \        cnt = add cnt, c\n\
+       \        e = eq a, big\n\
+       \        c = call @chk(e, 0)\n\
+       \        cnt = add cnt, c\n\
+       \        v = load big+0 as u64\n\
+       \        c = call @chk(v, 111)\n\
+       \        cnt = add cnt, c\n\
+       \        call @free(big)\n\
+       \        call @free(a)\n\
+       \        x = call @malloc(64)\n\
+       \        y = call @malloc(64)\n\
+       \        call @free(x)\n\
+       \        call @free(y)\n\
+       \        store y+0, 1094795585 as u64\n\
+       \        a2 = call @malloc(64)\n\
+       \        e = eq a2, y\n\
+       \        c = call @chk(e, 1)\n\
+       \        cnt = add cnt, c\n\
+       \        b2 = call @malloc(64)\n\
+       \        e = eq b2, 0\n\
+       \        c = call @chk(e, 0)\n\
+       \        cnt = add cnt, c\n\
+       \        store b2+0, 4242 as u64\n\
+       \        v = load b2+0 as u64\n\
+       \        c = call @chk(v, 4242)\n\
+       \        cnt = add cnt, c\n\
+       \        call @free(a2)\n\
+       \        call @free(b2)\n\
+       \        d = call @malloc(128)\n\
+       \        call @free(d)\n\
+       \        call @free(d)\n\
+       \        e1 = call @malloc(128)\n\
+       \        f1 = call @malloc(128)\n\
+       \        e = eq e1, f1\n\
+       \        c = call @chk(e, 0)\n\
+       \        cnt = add cnt, c\n\
+       \        store e1+0, 1001 as u64\n\
+       \        store f1+0, 2002 as u64\n\
+       \        v = load e1+0 as u64\n\
+       \        c = call @chk(v, 1001)\n\
+       \        cnt = add cnt, c\n\
+       \        call @free(e1)\n\
+       \        call @free(f1)\n\
+       \        ok = eq cnt, 10\n\
+       \        br ok -> L_OK, L_ERR\n\
+       L_OK:\n\
+       \        call @sa_print_bytes(&OK_MSG, 3)\n\
+       \        return 0\n\
+       L_ERR:\n\
+       \        call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \        return 1\n"
+  in
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "heapmeta" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "hm.s" in
+     let opath = Filename.concat dir "hm.o" in
+     let bpath = Filename.concat dir "hm" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+            opath)
+     in
+     if build <> 0 then report "heap meta hardening asm" false "as/ld failed"
+     else begin
+       let outpath = Filename.concat dir "out.txt" in
+       let code =
+         Sys.command
+           (Printf.sprintf "%s > %s" (Filename.quote bpath)
+              (Filename.quote outpath))
+       in
+       let ic = open_in outpath in
+       let out = really_input_string ic (in_channel_length ic) in
+       close_in ic;
+       report "heap meta hardening asm" (code = 0 && out = "ok\n")
+         (Printf.sprintf "code=%d out=[%s]" code out)
+     end
+   with e -> report "heap meta hardening asm" false (Printexc.to_string e))
+
 (* arena_alloc (komodo 59991): ownership transfers at birth, referee
    never demands release, !p never recycles, derived pointers outlive
    the root.  Dual route. *)
@@ -27244,6 +27373,7 @@ let () =
   test_tls_shaped ();
   test_tls_shaped_mtls ();
   test_f4_bump_recycling ();
+  test_heap_meta_hardening ();
   test_cons_heap ();
   test_arena_alloc ();
   test_stdlib_exits ();
