@@ -161,3 +161,12 @@ local-file imports, no pkg/plugin/LLVM/WASM trust surface).
   digits, trailing junk rejected, port <=65535.
 - Full suite after fixes: 465 passed, 0 failed. DNS validate unit:
   466 total, dns validate ok; one tls mtls timing flake on rerun.
+- SSH flood: pending auth attempts capped at 20 dual route (interp
+  ss_auth_attempts, ASM session+1704), global requests capped at 100
+  in auth phase, swallowed ignore/debug/unimplemented/ext-info capped
+  at 1000 per session dual route, interp channel-exec pump capped at
+  100, ASM server accept sets SO_RCVTIMEO+SO_SNDTIMEO 20s (client
+  SNDTIMEO added). Test ssh flood auth cap (ASM server + interp
+  client, interp server + ASM client). Remaining: absolute handshake
+  deadline, inbound channel window enforcement, F4 bump recycling.
+- Full suite: 467 passed, 0 failed.

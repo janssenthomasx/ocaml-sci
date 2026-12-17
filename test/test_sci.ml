@@ -20932,6 +20932,184 @@ L_BAD:
    pure negotiation order, asymmetric per-direction ciphers against a
    restricted interp server (interp + ASM client), and OpenSSH client
    forced to aes128/alias against interp and ASM servers. *)
+(* SSH flood: pending auth attempts capped at 20 dual route.  Server
+   denies every password; the 21st auth_next must error instead of
+   returning another pending attempt. *)
+let test_ssh_flood () =
+  if not (Sys.file_exists "/usr/bin/ssh-keygen") then begin
+    incr skipped;
+    Printf.printf "skip ssh flood (no ssh-keygen)\n%!"
+  end
+  else begin
+    let dir = Filename.temp_file "sshflood" "" in
+    Sys.remove dir;
+    Unix.mkdir dir 0o700;
+    let hostkey = Filename.concat dir "hostkey" in
+    let rc =
+      Sys.command
+        (Printf.sprintf "ssh-keygen -t ed25519 -N '' -f %s -q" hostkey)
+    in
+    let free_port () =
+      let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      Unix.bind probe
+        (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+      let port =
+        match Unix.getsockname probe with
+        | Unix.ADDR_INET (_, p) -> p
+        | _ -> 0
+      in
+      Unix.close probe;
+      port
+    in
+    let server_src port =
+      Printf.sprintf
+        {|@const HOST = utf8:"127.0.0.1"
+@const HK = utf8:"%s"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_server_listen(&bind_addr: ptr, bind_addr_len: u64, port: u32, &hostkey_path: ptr, hostkey_path_len: u64, &out_bind: ptr) -> i32
+@extern sa_std_ssh_server_accept(bind: ptr, &out_session: ptr) -> i32
+@extern sa_std_ssh_server_auth_next(session: ptr, &out_kind: ptr, &out_user: ptr, &out_secret: ptr, &out_state: ptr) -> i32
+@extern sa_std_ssh_server_auth_deny(session: ptr) -> i32
+@extern sa_std_ssh_server_session_close(session: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    slot = alloc 128
+    r = call @sa_std_ssh_server_listen(&HOST, 9, %d, &HK, %d, &slot)
+    c = eq r, 0
+    br c -> L_L1, L_BAD
+L_L1:
+    !c
+    bind = load slot+0 as i64
+    r = call @sa_std_ssh_server_accept(bind, &slot)
+    c = eq r, 0
+    br c -> L_L2, L_BAD
+L_L2:
+    !c
+    sess = load slot+0 as i64
+    n = 0
+    jmp L_LOOP
+L_LOOP:
+    slot2 = alloc 64
+    slot3 = alloc 64
+    slot4 = alloc 64
+    r = call @sa_std_ssh_server_auth_next(sess, &slot, &slot2, &slot3, &slot4)
+    c = eq r, 0
+    br c -> L_DENY, L_DONE
+L_DENY:
+    !c
+    r = call @sa_std_ssh_server_auth_deny(sess)
+    n = add n, 1
+    c = gt n, 30
+    br c -> L_BAD, L_LOOP
+L_DONE:
+    !c
+    c = eq n, 20
+    br c -> L_OK, L_BAD
+L_OK:
+    !c
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+        hostkey port (String.length hostkey)
+    in
+    let client_src port =
+      Printf.sprintf
+        {|@const HOST = utf8:"127.0.0.1"
+@const USER = utf8:"bear"
+@const WRONG = utf8:"nope"
+@const OK_MSG = utf8:"ok\n"
+@extern sa_std_ssh_client_connect(&host: ptr, host_len: u64, port: u32, &out_session: ptr) -> i32
+@extern sa_std_ssh_auth_password(session: ptr, &user: ptr, user_len: u64, &password: ptr, password_len: u64) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    slot = alloc 64
+    r = call @sa_std_ssh_client_connect(&HOST, 9, %d, &slot)
+    sess = load slot+0 as i64
+    n = 0
+    jmp L_LOOP
+L_LOOP:
+    r = call @sa_std_ssh_auth_password(sess, &USER, 4, &WRONG, 4)
+    n = add n, 1
+    c = lt n, 25
+    br c -> L_LOOP, L_OK
+L_OK:
+    !c
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+|}
+        port
+    in
+    let build_asm name src =
+      let spath = Filename.concat dir (name ^ ".s") in
+      let opath = Filename.concat dir (name ^ ".o") in
+      let bpath = Filename.concat dir (name ^ ".bin") in
+      try
+        let m = Compile.load_source ~filename:"<ssh-flood>" src in
+        ignore (Compile.verify m);
+        let oc = open_out spath in
+        output_string oc (Emit_asm.emit_asm m);
+        close_out oc;
+        if
+          Sys.command
+            (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+               opath)
+          = 0
+        then Some bpath
+        else None
+      with _ -> None
+    in
+    (* ASM server + interp client *)
+    let port1 = free_port () in
+    let asm_ok =
+      match build_asm "floodsrv" (server_src port1) with
+      | None -> false
+      | Some bpath ->
+          flush_all ();
+          (match Unix.fork () with
+           | 0 ->
+               ignore (Unix.alarm 30);
+               Unix.execv bpath [| bpath |]
+           | pid ->
+               Unix.sleepf 0.5;
+               let code, out =
+                 try run_str (client_src port1) with _ -> (1, "")
+               in
+               let _, status = Unix.waitpid [] pid in
+               code = 0 && out = "ok\n" && status = Unix.WEXITED 0)
+    in
+    (* interp server + ASM client *)
+    let port2 = free_port () in
+    let interp_ok =
+      match build_asm "floodcli" (client_src port2) with
+      | None -> false
+      | Some bpath ->
+          flush_all ();
+          (match Unix.fork () with
+           | 0 ->
+               ignore (Unix.alarm 30);
+               let code, out =
+                 try run_str (server_src port2) with _ -> (1, "")
+               in
+               Unix._exit (if code = 0 && out = "ok\n" then 0 else 1)
+           | pid ->
+               Unix.sleepf 0.5;
+               let crc =
+                 Sys.command
+                   (Printf.sprintf "timeout 20 %s > /dev/null 2>/dev/null" bpath)
+               in
+               let _, status = Unix.waitpid [] pid in
+               crc = 0 && status = Unix.WEXITED 0)
+    in
+    report "ssh flood auth cap" (rc = 0 && asm_ok && interp_ok)
+      (Printf.sprintf "asm=%b interp=%b" asm_ok interp_ok)
+  end
+
 let test_ssh_fallback () =
   let module T = Ssh_transport in
   let module C = Ssh_core in
@@ -23405,6 +23583,7 @@ let () =
   test_ssh_s4b ();
   test_ssh_s4c ();
   test_ssh_fallback ();
+  test_ssh_flood ();
   test_dtls_core ();
   test_dtls_server "";
   test_dtls_server "ECDHE-RSA-AES256-GCM-SHA384";

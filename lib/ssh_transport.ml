@@ -133,6 +133,7 @@ type session = {
   mutable next_channel_id : int;
   mutable userauth_started : bool; (* service request sent (client) *)
   mutable closed : bool;
+  mutable junk_count : int; (* swallowed ignore/debug/ext-info budget *)
 }
 
 let io_error (s : session) (what : string) (e : exn) : C.error =
@@ -156,7 +157,7 @@ let make_session (prims : prims) (role : role) (fd : Unix.file_descr)
     send_seq = 0; recv_seq = 0; established = false; peer_version = "";
     host_key_blob = None; session_id = None; negotiated = None;
     next_channel_id = 0; userauth_started = false;
-    closed = false }
+    closed = false; junk_count = 0 }
 
 let write_all (s : session) (data : string) : unit C.res =
   let b = Bytes.of_string data in
@@ -307,7 +308,10 @@ let build (code : int) (f : Buffer.t -> unit) : string =
 let rec recv_msg (s : session) : string C.res =
   let* payload = recv_packet s in
   match msg_code payload with
-  | 2 | 3 | 4 | 7 -> recv_msg s (* ignore/unimplemented/debug/ext-info *)
+  | 2 | 3 | 4 | 7 ->
+      s.junk_count <- s.junk_count + 1;
+      if s.junk_count > 1000 then C.err (C.Net "junk packet flood")
+      else recv_msg s (* ignore/unimplemented/debug/ext-info *)
   | 1 ->
       let desc =
         let r = C.reader payload in
@@ -2120,6 +2124,8 @@ type server_session = {
   mutable ss_pending : pending_auth option;
   mutable ss_authed : bool;
   mutable ss_channel : channel option;
+  mutable ss_auth_attempts : int;
+  mutable ss_global_count : int;
 }
 
 let server_listen (prims : prims) ~(addr : string) ~(port : int)
@@ -2164,7 +2170,8 @@ let server_accept (prims : prims) (b : server_bind) :
   | Ok sess ->
       C.ok
         { ss_sess = sess; ss_service_started = false; ss_pending = None;
-          ss_authed = false; ss_channel = None }
+          ss_authed = false; ss_channel = None; ss_auth_attempts = 0;
+          ss_global_count = 0 }
   | Error _ as e -> e
 
 let server_auth_failure (ss : server_session) : unit C.res =
@@ -2195,7 +2202,12 @@ let server_auth_next (ss : server_session) : pending_auth C.res =
           end
         else
           let* was_global = handle_global s payload in
-          if was_global then ensure_service ()
+          if was_global then begin
+            ss.ss_global_count <- ss.ss_global_count + 1;
+            if ss.ss_global_count > 100 then
+              C.err (C.Net "global request flood")
+            else ensure_service ()
+          end
           else C.err (C.Net "expected service request")
     in
     let* () = ensure_service () in
@@ -2203,8 +2215,18 @@ let server_auth_next (ss : server_session) : pending_auth C.res =
       let* payload = recv_msg s in
       if msg_code payload <> msg_userauth_request then
         let* was_global = handle_global s payload in
-        if was_global then loop ()
+        if was_global then begin
+          ss.ss_global_count <- ss.ss_global_count + 1;
+          if ss.ss_global_count > 100 then
+            C.err (C.Net "global request flood")
+          else loop ()
+        end
         else C.err (C.Io "expected userauth request")
+      else if begin
+        ss.ss_auth_attempts <- ss.ss_auth_attempts + 1;
+        ss.ss_auth_attempts > 20
+      end then
+        C.err C.Access_denied (* too many auth attempts *)
       else
         let r = C.reader payload in
         let* _ = C.get_u8 r in
@@ -2309,6 +2331,7 @@ let server_channel_exec (ss : server_session) : (int * string) C.res =
   match ss.ss_channel with
   | None -> C.err (C.Invalid "no accepted channel")
   | Some ch ->
+      let pumped = ref 0 in
       let rec loop () =
         let* req, r, want_reply = server_channel_request ch in
         if req = "exec" then
@@ -2330,7 +2353,9 @@ let server_channel_exec (ss : server_session) : (int * string) C.res =
             if want_reply then channel_reply ch ~success:true
             else C.ok ()
           in
-          loop ()
+          incr pumped;
+          if !pumped > 100 then C.err (C.Net "channel request flood")
+          else loop ()
       in
       loop ()
 
