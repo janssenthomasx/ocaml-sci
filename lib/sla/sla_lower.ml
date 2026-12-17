@@ -576,10 +576,13 @@ let escape_utf8 content =
     content;
   Buffer.contents b
 
-(* Parse an integer lexeme into (rendered immediate text, fits) for
-   [ty].  [neg] folds a unary minus into the literal so that
-   [-2147483648] is accepted for i32. *)
-let int_operand span lexeme suffix_ty ty ~neg =
+(* Magnitude of an integer lexeme modulo 2^64, with the
+   referee's parse bound (decimal <= u64 max, hex <= 16 digits;
+   the referee parser reads unsuffixed literals as i64, so a
+   magnitude past i64 max is rejected by the fits check at
+   [i64] below, matching its parse failure).  Returns
+   [(bits, magnitude_ok)]. *)
+let int_lit_bits lexeme suffix_ty =
   let clean =
     let b = Buffer.create (String.length lexeme) in
     String.iter (fun c -> if c <> '_' then Buffer.add_char b c) lexeme;
@@ -630,9 +633,6 @@ let int_operand span lexeme suffix_ty ty ~neg =
       || (String.length trimmed = String.length max_u64 && trimmed <= max_u64)
     end
   in
-  if not magnitude_ok then
-    err span (Printf.sprintf "integer literal '%s' is out of range" lexeme);
-  (* Magnitude modulo 2^64, for range checks against [ty]. *)
   let bits =
     if is_hex then begin
       let acc = ref 0L in
@@ -659,8 +659,15 @@ let int_operand span lexeme suffix_ty ty ~neg =
       !acc
     end
   in
-  let width = Sa_types.prim_type_bits ty in
-  let fits =
+  (bits, magnitude_ok)
+
+(* Whether [lexeme] (with a folded unary minus when [neg])
+   fits in [ty] (unit 16 value-aware literal typing). *)
+let int_lit_fits lexeme suffix_ty ty ~neg =
+  let (bits, magnitude_ok) = int_lit_bits lexeme suffix_ty in
+  if not magnitude_ok then false
+  else begin
+    let width = Sa_types.prim_type_bits ty in
     if is_signed_ty ty then begin
       if neg then
         (* magnitude <= 2^(width-1) *)
@@ -674,8 +681,16 @@ let int_operand span lexeme suffix_ty ty ~neg =
     else
       let limit = Int64.sub (Int64.shift_left 1L width) 1L in
       Int64.unsigned_compare bits limit <= 0
-  in
-  if not fits then
+  end
+
+(* Parse an integer lexeme into (rendered immediate text, fits) for
+   [ty].  [neg] folds a unary minus into the literal so that
+   [-2147483648] is accepted for i32. *)
+let int_operand span lexeme suffix_ty ty ~neg =
+  let (bits, magnitude_ok) = int_lit_bits lexeme suffix_ty in
+  if not magnitude_ok then
+    err span (Printf.sprintf "integer literal '%s' is out of range" lexeme);
+  if not (int_lit_fits lexeme suffix_ty ty ~neg) then
     err span
       (Printf.sprintf "integer literal '%s' does not fit in %s" lexeme
          (prim_name ty));
@@ -1295,7 +1310,16 @@ and opt_closure_result_ty ctx env payload (c : expr) : ty option =
 
 and static_ty ctx env (e : expr) : ty option =
   match e.edesc with
-  | Int_lit (_, suf) -> Option.map (fun t -> Prim t) suf
+  | Int_lit (lexeme, suf) ->
+      (* Unit 16: an unsuffixed literal past i32 anchors as
+         [i64] (the referee's literal type); one that fits
+         [i32] stays unanchored so existing i32 contexts keep
+         their typing. *)
+      (match suf with
+       | Some t -> Some (Prim t)
+       | None ->
+           if int_lit_fits lexeme suf Sa_types.I32 ~neg:false then None
+           else Some (Prim Sa_types.I64))
   | Float_lit _ -> Some (Prim Sa_types.F64)
   | String_lit _ -> Some (Prim Sa_types.Ptr)
   | Bool_lit _ -> Some (Prim Sa_types.I1)
@@ -1478,19 +1502,46 @@ and static_ty ctx env (e : expr) : ty option =
   | Ok_ctor _ | Err_ctor _ ->
       None
 
-(* The primitive type an integer literal should take: its suffix,
-   else the expected primitive, else [i32] (the frontend scalar
-   default; array literals pass their element type explicitly). *)
-let int_lit_prim expected suf =
-  match (suf, expected) with
-  | Some t, _ -> t
-  | None, Some (Prim t) -> t
-  | None, _ -> Sa_types.I32
+(* The primitive type an integer literal should take (unit 16,
+   value-aware): its suffix when written (a suffixed literal
+   past its type still rejects loudly in [int_operand]); else
+   the expected primitive when the value fits it; an [i32]
+   expectation past i32 range widens to [i64] (the referee
+   reads literals as i64 and coerces at i32 positions, and
+   binary positions promote), as does a literal with no
+   expectation past i32 range; narrower expectations keep
+   their type so [int_operand] rejects loudly.  A value past
+   i64 range rejects in [int_operand] at [i64], matching the
+   referee parser's i64 parse bound. *)
+let int_lit_prim expected lexeme suf ~neg =
+  match suf with
+  | Some t -> t
+  | None ->
+      (match expected with
+       | Some (Prim t) when is_integer_ty t ->
+           if int_lit_fits lexeme suf t ~neg then t
+           else if t = Sa_types.I32
+                   && int_lit_fits lexeme suf Sa_types.I64 ~neg
+           then Sa_types.I64
+           else t
+       | Some (Prim t) -> t
+       | _ ->
+           if int_lit_fits lexeme suf Sa_types.I32 ~neg then Sa_types.I32
+           else Sa_types.I64)
+
+(* Default type of a bare integer-literal tail (if/match result
+   slots): [i32] when the value fits, else [i64] (unit 16). *)
+let int_lit_tail_prim (e : expr) =
+  match e.edesc with
+  | Int_lit (lexeme, suf) -> int_lit_prim None lexeme suf ~neg:false
+  | Unary (Neg, { edesc = Int_lit (lexeme, suf); _ }) ->
+      int_lit_prim None lexeme suf ~neg:true
+  | _ -> Sa_types.I32
 
 let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
   match e.edesc with
   | Int_lit (lexeme, suf) ->
-      let ty = int_lit_prim expected suf in
+      let ty = int_lit_prim expected lexeme suf ~neg:false in
       check_lowerable_ty e.espan ty;
       if not (is_integer_ty ty) then
         err e.espan
@@ -1549,7 +1600,7 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
              | Some (Prim t) when is_float_ty t -> None
              | other -> other
            in
-           let ty = int_lit_prim expected suf in
+           let ty = int_lit_prim expected lexeme suf ~neg:true in
            if not (is_signed_ty ty) then
              err e.espan "unary '-' on an unsigned literal";
            (int_operand e.espan lexeme suf ty ~neg:true, Prim ty)
@@ -4915,7 +4966,7 @@ and lower_call ctx env ~expected (e : expr) name args =
   end else if name = "len" then begin
     (match args with
      | [ a ] ->
-         let ty = int_lit_prim expected None in
+         let ty = int_lit_prim expected "0" None ~neg:false in
          if not (is_integer_ty ty) then
            err e.espan "len(...) result used where a non-integer was expected";
          (match static_ty ctx env a with
@@ -5136,7 +5187,10 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
           match (prim_of (static_ty ctx env a), prim_of (static_ty ctx env b)) with
           | Some t, _ -> t
           | None, Some t -> t
-          | None, None -> Sa_types.I32
+          (* Unit 16: unanchored literal comparisons take the
+             referee's i64 literal type, so [1 << 31] compares
+             as a positive 64-bit value. *)
+          | None, None -> Sa_types.I64
         in
         if not (is_integer_ty ty || ty = Sa_types.I1) then
           err e.espan
@@ -5223,7 +5277,11 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
         | Some (Prim t), _, _ when is_integer_ty t -> t
         | _, Some t, _ -> t
         | _, None, Some t -> t
-        | _, None, None -> Sa_types.I32
+        (* Unit 16: unanchored literal arithmetic takes the
+           referee's i64 literal type (64-bit, no i32 wrap:
+           [2147483647 + 1], [1 << 31], [1 << 33]).  Anchored
+           i32 arithmetic above keeps its i32 wrap. *)
+        | _, None, None -> Sa_types.I64
       in
       if not (is_integer_ty ty) then
         err e.espan "arithmetic operands must be integers";
@@ -5537,14 +5595,21 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
                               | _ -> false
                             in
                             if tail_is_int_lit then_b || tail_is_int_lit eb
-                            then Prim Sa_types.I32
+                            then
+                              Prim
+                                (match (then_b.tail, eb.tail) with
+                                 | Some t, _ -> int_lit_tail_prim t
+                                 | None, Some t -> int_lit_tail_prim t
+                                 | None, None -> Sa_types.I32)
                             else Prim Sa_types.Void)
                    | None ->
                        (match then_b.tail with
-                        | Some { edesc = Int_lit _; _ } -> Prim Sa_types.I32
+                        | Some ({ edesc = Int_lit _; _ } as t) ->
+                            Prim (int_lit_tail_prim t)
                         | Some
-                            { edesc = Unary (Neg, { edesc = Int_lit _; _ });
-                              _ } -> Prim Sa_types.I32
+                            ({ edesc =
+                                 Unary (Neg, { edesc = Int_lit _; _ });
+                               _ } as t) -> Prim (int_lit_tail_prim t)
                         | _ -> Prim Sa_types.Void))))
   in
   (* Result slot(s), allocated before the branch so both arms
@@ -5983,7 +6048,17 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
                    true
                | _ -> false
              in
-             if List.exists tail_is_int_lit arms then Prim Sa_types.I32
+             if List.exists tail_is_int_lit arms then
+               Prim
+                 (if
+                    List.exists
+                      (fun (arm : match_arm) ->
+                         match arm.body.tail with
+                         | Some t -> int_lit_tail_prim t = Sa_types.I64
+                         | None -> false)
+                      arms
+                  then Sa_types.I64
+                  else Sa_types.I32)
              else Prim Sa_types.Void)
   in
   let string_buf_size =

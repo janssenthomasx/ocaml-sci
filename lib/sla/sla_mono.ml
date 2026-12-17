@@ -263,10 +263,56 @@ let is_int_lit = function
   | { edesc = Unary (Neg, { edesc = Int_lit _; _ }); _ } -> true
   | _ -> false
 
+(* Unit 16: an unsuffixed literal past i32 range infers as
+   [i64], matching the lowering's value-aware literal typing
+   (the referee reads literals as i64).  The lexeme carries
+   no suffix here ([suf = None] means the parser found none),
+   so a plain magnitude scan suffices. *)
+let int_lit_fits_i32 lexeme =
+  let clean =
+    let b = Buffer.create (String.length lexeme) in
+    String.iter (fun c -> if c <> '_' then Buffer.add_char b c) lexeme;
+    Buffer.contents b
+  in
+  let is_hex =
+    String.length clean > 2 && clean.[0] = '0'
+    && (clean.[1] = 'x' || clean.[1] = 'X')
+  in
+  let bits =
+    let acc = ref 0L in
+    if is_hex then
+      String.iter
+        (fun c ->
+           let d =
+             if c >= '0' && c <= '9' then Char.code c - Char.code '0'
+             else if c >= 'a' && c <= 'f' then Char.code c - Char.code 'a' + 10
+             else if c >= 'A' && c <= 'F' then Char.code c - Char.code 'A' + 10
+             else -1
+           in
+           if d >= 0 then
+             acc := Int64.add (Int64.mul !acc 16L) (Int64.of_int d))
+        (String.sub clean 2 (String.length clean - 2))
+    else
+      String.iter
+        (fun c ->
+           if c >= '0' && c <= '9' then
+             acc := Int64.add (Int64.mul !acc 10L)
+                      (Int64.of_int (Char.code c - Char.code '0')))
+        clean;
+    !acc
+  in
+  Int64.unsigned_compare bits 2147483647L <= 0
+
 let rec infer_ty ctx subst env (e : expr) : ty option =
   match e.edesc with
-  | Int_lit (_, suf) ->
-      Some (Prim (match suf with Some t -> t | None -> Sa_types.I32))
+  | Int_lit (lexeme, suf) ->
+      Some
+        (Prim
+           (match suf with
+            | Some t -> t
+            | None ->
+                if int_lit_fits_i32 lexeme then Sa_types.I32
+                else Sa_types.I64))
   | Float_lit _ -> Some (Prim Sa_types.F64)
   | String_lit _ -> Some (Prim Sa_types.Ptr)
   | Bool_lit _ -> Some (Prim Sa_types.I1)

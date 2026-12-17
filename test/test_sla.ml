@@ -3048,6 +3048,39 @@ let test_unit14 () =
      return r; }"
     "Result pattern on a scrutinee"
 
+(* Unit 16: integer literals past i32 range take i64 (the
+   referee reads literals as i64 and its typesEqual treats
+   integer widths as interchangeable, so an i32-annotated
+   slot accepts and truncates; narrower expectations and
+   suffixed overflow still reject loudly, as does a value
+   past i64). *)
+let test_unit16 () =
+  expect_run_stdout "big literal shift 33"
+    "fn main() -> i32 { println(\"{}\", 1 << 33); return 0; }"
+    0 "8589934592\n";
+  expect_run_stdout "big literal add past i32"
+    "fn main() -> i32 { println(\"{}\", 2147483647 + 1); return 0; }"
+    0 "2147483648\n";
+  expect_run_stdout "big literal i32 annotated truncates"
+    "fn main() -> i32 { let x: i32 = 2147483648; \
+     println(\"{}\", x); return 0; }"
+    0 "-2147483648\n";
+  expect_run_stdout "big literal negative i64"
+    "fn main() -> i32 { println(\"{}\", -2147483649); return 0; }"
+    0 "-2147483649\n";
+  expect_run_stdout "big literal hex"
+    "fn main() -> i32 { println(\"{}\", 0x80000000); return 0; }"
+    0 "2147483648\n";
+  expect_sla_error "reject suffixed i32 overflow"
+    "fn main() -> i32 { let x = 2147483648i32; return 0; }"
+    "does not fit in i32";
+  expect_sla_error "reject literal past i64"
+    "fn main() -> i32 { let x = 99999999999999999999999; return 0; }"
+    "is out of range";
+  expect_sla_error "reject i8 expectation overflow"
+    "fn main() -> i32 { let x: i8 = 200; return 0; }"
+    "does not fit in i8"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -3067,5 +3100,6 @@ let () =
       test_unit12 ();
       test_unit13 ();
       test_unit14 ();
+      test_unit16 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1
