@@ -149,9 +149,15 @@ local-file imports, no pkg/plugin/LLVM/WASM trust surface).
   write-then-check heap overflow) + CCS/non-handshake count 4.
 - F5 transcript accumulation: ASM transcript alloc 320KiB + pre-append
   check in msg_done; interp certs_der reset per Certificate message.
-- M1 DNS (partial): four ASM resolver clones getrandom EINTR retry and
-  fail-closed (no predictable pid fallback), qtype whitelist {1,28}.
-  Remaining: question/owner validation, recv-window loop, TC/TCP.
+- M1 DNS: four ASM resolver clones getrandom EINTR retry and
+  fail-closed (no predictable pid fallback), qtype whitelist {1,28};
+  question echo validation (QDCOUNT=1, opcode=0, case-insensitive
+  qname+qtype+qclass vs query) and answer owner validation (decoded
+  name compare with pointer following, CNAME chain tracking, foreign
+  RR skipped) in all four clones, fake-UDP-server test (connected
+  send; sandbox blocks unconnected UDP sendto).
+  Remaining: recv-window loop, TC/TCP.
 - M3 sockaddr: Lh/Lssh numeric IPv4 per-digit 255 cap, octet <=3
   digits, trailing junk rejected, port <=65535.
-- Full suite after fixes: 465 passed, 0 failed.
+- Full suite after fixes: 465 passed, 0 failed. DNS validate unit:
+  466 total, dns validate ok; one tls mtls timing flake on rerun.

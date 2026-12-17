@@ -13831,6 +13831,169 @@ L_N:
        report "dns asm env fail" (code = 1 && out = "err\n")
          (Printf.sprintf "code=%d out=[%s]" code out))
 
+(* M1: ASM DNS question/owner validation against a fake UDP server.
+   Reject mismatched question echo and foreign owners; accept literal
+   owner, CNAME chain, and mixed answers (foreign RR skipped). *)
+let test_dns_validate () =
+  let py =
+    {|
+import socket,sys,struct
+mode=sys.argv[1]
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+s.bind(('127.0.0.1',0))
+port=s.getsockname()[1]
+print(port,flush=True)
+s.settimeout(15)
+def name(n):
+    return b''.join(bytes([len(x)])+x.encode() for x in n.split('.'))+b'\x00'
+def rr(owner,typ,rdata):
+    return owner+struct.pack('>HHIH',typ,1,60,len(rdata))+rdata
+for _ in range(6):
+    try:
+        q,addr=s.recvfrom(2048)
+    except Exception:
+        break
+    question=q[12:]
+    qd=1; an=1; ques=question
+    ans=rr(b'\xc0\x0c',1,socket.inet_aton('1.2.3.4'))
+    if mode=='badq':
+        ques=name('other.test')+question[-4:]
+    elif mode=='badqtype':
+        ques=question[:-4]+struct.pack('>HH',28,1)
+    elif mode=='qd0':
+        qd=0; ques=b''
+    elif mode=='upper':
+        ques=name('EXAMPLE.TEST')+question[-4:]
+    elif mode=='badowner':
+        ans=rr(name('evil.test'),1,socket.inet_aton('6.6.6.6'))
+    elif mode=='literalowner':
+        ans=rr(name('example.test'),1,socket.inet_aton('1.2.3.4'))
+    elif mode=='cname':
+        an=2; target=name('target.test')
+        ans=rr(b'\xc0\x0c',5,target)+rr(target,1,socket.inet_aton('1.2.3.4'))
+    elif mode=='mixowner':
+        an=2
+        ans=(rr(name('evil.test'),1,socket.inet_aton('6.6.6.6'))
+             +rr(b'\xc0\x0c',1,socket.inet_aton('1.2.3.4')))
+    resp=q[:2]+struct.pack('>HHHHH',0x8180,qd,an,0,0)+ques+ans
+    # sandbox seccomp blocks unconnected UDP sendto; connected send works.
+    # Rebind per query so retry attempts from new source ports are heard.
+    s.connect(addr)
+    s.send(resp)
+    s.close()
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+    s.bind(('127.0.0.1',port))
+    s.settimeout(15)
+|}
+  in
+  let src =
+    {|
+@const HOST = utf8:"example.test"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_net_to_socket_addr_first(&host: ptr, host_len: u64, port: u32, &out_handle: ptr) -> i32
+@extern sa_net_addr_host(addr: u64) -> &ptr
+@extern sa_net_addr_host_len(addr: u64) -> u64
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    slot = alloc 8
+    r = call @sa_std_net_to_socket_addr_first(&HOST, 12, 80, &slot)
+    c = eq r, 0
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    h = load slot+0 as i64
+    hp = call @sa_net_addr_host(h)
+    hl = call @sa_net_addr_host_len(h)
+    call @sa_print_bytes(&hp, hl)
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_N:
+    !c
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+  in
+  let dir = Filename.temp_file "dnsval" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let pypath = Filename.concat dir "fake_dns.py" in
+  let oc = open_out pypath in
+  output_string oc py;
+  close_out oc;
+  let m = Compile.load_source ~filename:"<dns-val>" src in
+  ignore (Compile.verify m);
+  let spath = Filename.concat dir "dns.s" in
+  let opath = Filename.concat dir "dns.o" in
+  let bpath = Filename.concat dir "dns.bin" in
+  let oc = open_out spath in
+  output_string oc (Emit_asm.emit_asm m);
+  close_out oc;
+  if
+    Sys.command
+      (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+    <> 0
+  then report "dns validate" false "as/ld failed"
+  else begin
+    let run_mode mode =
+      let (rd, wr) = Unix.pipe () in
+      let pid =
+        Unix.create_process "python3" [| "python3"; pypath; mode |] Unix.stdin
+          wr Unix.stderr
+      in
+      Unix.close wr;
+      let ic = Unix.in_channel_of_descr rd in
+      let port = input_line ic in
+      let env =
+        Array.append (Unix.environment ())
+          [| "SA_DNS_NAMESERVER=127.0.0.1:" ^ port |]
+      in
+      let (rd2, wr2) = Unix.pipe () in
+      let pid2 =
+        Unix.create_process_env bpath [| bpath |] env Unix.stdin wr2
+          Unix.stderr
+      in
+      Unix.close wr2;
+      let ic2 = Unix.in_channel_of_descr rd2 in
+      let buf = Buffer.create 64 in
+      (try while true do Buffer.add_channel buf ic2 128 done
+       with End_of_file -> ());
+      close_in ic2;
+      let _, status = Unix.waitpid [] pid2 in
+      let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+      (try Unix.kill pid Sys.sigkill with _ -> ());
+      (try ignore (Unix.waitpid [] pid) with _ -> ());
+      (try close_in ic with _ -> ());
+      (code, Buffer.contents buf)
+    in
+    let cases =
+      [
+        ("good", 0, "1.2.3.4ok\n");
+        ("upper", 0, "1.2.3.4ok\n");
+        ("literalowner", 0, "1.2.3.4ok\n");
+        ("cname", 0, "1.2.3.4ok\n");
+        ("mixowner", 0, "1.2.3.4ok\n");
+        ("badq", 1, "err\n");
+        ("badqtype", 1, "err\n");
+        ("qd0", 1, "err\n");
+        ("badowner", 1, "err\n");
+      ]
+    in
+    let fails =
+      List.filter_map
+        (fun (mode, ecode, eout) ->
+          let code, out = run_mode mode in
+          if code = ecode && out = eout then None
+          else
+            Some
+              (Printf.sprintf "%s code=%d out=[%s]" mode code out))
+        cases
+    in
+    report "dns validate" (fails = []) (String.concat "; " fails)
+  end
+
 let test_tls_client () = test_tls_client_gen "tls client" None
 
 let test_tls_client_p384_chain () =
@@ -23285,6 +23448,7 @@ let () =
   test_tls_client ();
   test_tls_client_p384_chain ();
   test_dns_asm ();
+  test_dns_validate ();
   test_tls_client_cross_chain ();
   test_tls_client_bad_eku ();
   test_tls_client_bad_ca ();
