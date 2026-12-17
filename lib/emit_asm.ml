@@ -653,7 +653,9 @@ let emit_function m fsig texts =
   done;
   (* F4 Release provenance: reg defined exactly once, by heap Alloc,
      and not a param -> Release frees; borrow/scalar/stack/assign
-     results stay no-op (leak but safe). *)
+     results stay no-op (leak but safe).  arena_alloc roots are
+     excluded: ownership already transferred to the arena/GC, so
+     !p on them is a machine no-op and never recycles the block. *)
   let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
   begin
     let defs : (string, int) Hashtbl.t = Hashtbl.create 32 in
@@ -678,7 +680,7 @@ let emit_function m fsig texts =
     done;
     for i = lo to hi - 1 do
       match m.insts.(i).body with
-      | Alloc { dst; stack = false; _ }
+      | Alloc { dst; stack = false; arena = false; _ }
         when Hashtbl.find_opt defs dst = Some 1 ->
           Hashtbl.replace alloc_roots dst ()
       | _ -> ()
@@ -706,7 +708,7 @@ let emit_function m fsig texts =
   for i = lo to hi - 1 do
     let inst = m.insts.(i) in
     (match inst.body with
-     | Alloc { dst; size; stack = false } ->
+     | Alloc { dst; size; stack = false; arena = _ } ->
          (* F4 core allocator: 16B header, [ptr-8]=req size *)
          load_op ctx "rdi" size;
          emit ctx "    call .Lsa_heap_alloc";
@@ -721,7 +723,7 @@ let emit_function m fsig texts =
          emit ctx "    mov eax, 60";
          emit ctx "    syscall";
          emit ctx (Printf.sprintf "%s:" l_done)
-     | Alloc { dst; size; stack = true } ->
+     | Alloc { dst; size; stack = true; arena = _ } ->
          (match size with
           | Imm n | Imm_u n ->
               let sz = ((Int64.to_int n + 15) / 16) * 16 in

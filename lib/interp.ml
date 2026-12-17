@@ -13122,7 +13122,7 @@ and exec_body it fsig args =
     done;
     for i = lo to hi - 1 do
       match m.insts.(i).body with
-      | Alloc { dst; stack = false; _ }
+      | Alloc { dst; stack = false; arena = false; _ }
         when Hashtbl.find_opt defs dst = Some 1 ->
           Hashtbl.replace alloc_roots dst ()
       | _ -> ()
@@ -13137,7 +13137,7 @@ and exec_body it fsig args =
     if trace then
       Printf.eprintf "[trace] %s: %d: %s\n%!" fsig.fname !pc inst.raw_text;
     (match inst.body with
-     | Alloc { dst; size; stack = _ } ->
+     | Alloc { dst; size; stack = _; arena = _ } ->
          let n64 = to_int64 (eval_value it frame size) in
          if Int64.compare n64 0L < 0 || Int64.compare n64 0x40000000L > 0 then
            raise (Panic_exn (107, "allocation size out of range"));

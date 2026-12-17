@@ -14,4 +14,9 @@ let load_source ?filename source =
 
 let verify m = Referee.verify m
 
+let default_fn_size_limit = Referee.default_fn_size_limit
+
+let fn_size_limit () = !Referee.fn_size_limit
+
+(* [n <= 0] disables the fn-size guard. *)
 let set_fn_size_limit n = Referee.fn_size_limit := n

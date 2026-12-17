@@ -42,6 +42,7 @@ let f_stack = 2
 let f_view_mut = 4
 let f_alloc_root = 8
 let f_moved = 16
+let f_arena = 32
 
 (* origin kinds *)
 let o_none = 0
@@ -184,7 +185,8 @@ let is_live_mask m =
 
 let bind st fctx inst id mask ?(okind = o_none) ?(oid = 0) ?(stack = false)
     ?(mut = false) ?(iparent = -1) ?(ephemeral = false) ?fallible_ty
-    ?(alloc_root = false) ?(moved_in = false) ?(replace_alloc = false) () =
+    ?(alloc_root = false) ?(moved_in = false) ?(replace_alloc = false)
+    ?(arena = false) () =
   (if is_live_mask (mask_of st id) && not (has_flag st id f_ephemeral) &&
       not fctx.loop_locals.(id) &&
       not (replace_alloc && has_flag st id f_alloc_root)
@@ -201,7 +203,8 @@ let bind st fctx inst id mask ?(okind = o_none) ?(oid = 0) ?(stack = false)
         (if stack then f_stack else 0) lor
         (if mut then f_view_mut else 0) lor
         (if alloc_root then f_alloc_root else 0) lor
-        (if moved_in then f_moved else 0);
+        (if moved_in then f_moved else 0) lor
+        (if arena then f_arena else 0);
       okind; oid; iparent;
       fty = (match fallible_ty with Some t -> prim_type_tag t | None -> -1) }
     st.rows;
@@ -390,6 +393,7 @@ let leak_check st fctx inst ~trap ~returned_id =
         is_consumed_mask m ||
         m = Cap.mask_untracked ||
         has_flag st id f_stack ||
+        has_flag st id f_arena ||
         (m land Cap.mask_immutable <> 0) ||
         (m land Cap.mask_interior_ptr <> 0 && root_escapes st returned_id id)
       in
@@ -671,10 +675,11 @@ let early_leak_check st fctx inst src_id =
 let process_inst st fctx idx =
   let inst = fctx.module_.insts.(idx) in
   match inst.body with
-  | Alloc { dst; stack; size = _ } ->
+  | Alloc { dst; stack; arena; size = _ } ->
       ignore
         (bind st fctx inst (rid fctx inst dst) Cap.mask_active
-           ~stack ~alloc_root:(not stack && not inst.from_macro)
+           ~stack ~arena
+           ~alloc_root:(not stack && not arena && not inst.from_macro)
            ~ephemeral:inst.from_macro ())
   | Load { dst; base; ty; is_take; _ } ->
       if is_take && is_const_name fctx base then
@@ -796,6 +801,7 @@ let process_inst st fctx idx =
                                     | None -> None)
                                  else None)
                    ~alloc_root:(sflags land f_alloc_root <> 0)
+                   ~arena:(sflags land f_arena <> 0)
                    ~moved_in:true ~replace_alloc:true ());
               if sok = o_reg then
                 Hashtbl.replace st.locks soid
@@ -824,6 +830,7 @@ let process_inst st fctx idx =
                                     | None -> None)
                                  else None)
                    ~alloc_root:(sflags land f_alloc_root <> 0)
+                   ~arena:(sflags land f_arena <> 0)
                    ~moved_in:true ~replace_alloc:true ())
             end)
        | Const_ref _ ->
@@ -853,7 +860,9 @@ let process_inst st fctx idx =
             else Cap.mask_active lor Cap.mask_interior_ptr)
            ~iparent:parent
            ~stack:(has_flag st bid f_stack)
-           ~ephemeral:(has_flag st bid f_ephemeral || has_flag st bid f_stack) ())
+           ~arena:(has_flag st bid f_arena)
+           ~ephemeral:(has_flag st bid f_ephemeral || has_flag st bid f_stack
+                       || has_flag st bid f_arena) ())
   | Jmp _ | Br _ | Br_null _ | Label _ -> ()
   | Call { dst; func; args } ->
       do_call st fctx inst ~dst ~func ~args
@@ -1176,7 +1185,7 @@ let collect_reg_names m fsig lo hi =
   List.iter (fun p -> add p.pname) fsig.params;
   for i = lo to hi - 1 do
     match m.insts.(i).body with
-    | Alloc { dst; size; stack = _ } -> add dst; add_value size
+    | Alloc { dst; size; stack = _; arena = _ } -> add dst; add_value size
     | Load { dst; base; _ } -> add dst; add_base base
     | Store { base; value; _ } -> add_base base; add_value value
     | Atomic_load { dst; base; _ } -> add dst; add_base base
@@ -1632,7 +1641,16 @@ let precheck_calls module_ =
        | _ -> ())
     module_.insts
 
-let fn_size_limit = ref 10000
+(* Default fn-size guard: 1_000_000 instructions per function.
+   The old 10_000 default (upstream sci) rejects legitimate large
+   generated mains, e.g. vendored-stdlib sweep mains at ~15k
+   instructions (komodo 60120).  Verify scales near-linearly at
+   120k instructions, so the guard now only catches runaway
+   expansion.  A limit <= 0 disables the guard entirely
+   (--fn-size-error 0); an explicit positive limit still traps. *)
+let default_fn_size_limit = 1_000_000
+
+let fn_size_limit = ref default_fn_size_limit
 
 let verify module_ =
   let t0 =
@@ -1646,7 +1664,7 @@ let verify module_ =
     (fun fsig ->
        if has_body fsig then begin
          let (lo, hi) = func_range module_ fsig in
-         (match hi - lo > !fn_size_limit with
+         (match !fn_size_limit > 0 && hi - lo > !fn_size_limit with
           | true ->
               let inst = module_.insts.(lo) in
               Trap.raise_report
@@ -1657,7 +1675,7 @@ let verify module_ =
                    ~file:inst.origin_file ~line:inst.expanded_line
                    ~source_line:inst.source_line
                    ?func:(Some (write_header fsig))
-                   ~hint:"split the function or raise --fn-size-error" ())
+                   ~hint:"split the function, raise --fn-size-error N, or disable with --fn-size-error 0" ())
           | false -> ());
          total := !total + verify_func module_ fsig
        end)

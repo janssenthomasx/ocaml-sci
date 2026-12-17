@@ -1167,9 +1167,16 @@ let classify_assignment ctx ln lhs rhs =
     else one_dst ()
   in
   if starts_word rhs "alloc" && first_word = "alloc" then
-    append_inst ctx ln (Alloc { dst; size = value_of_text ctx (rest_of "alloc") ~file ~lineno; stack = false }) ln.text
+    append_inst ctx ln (Alloc { dst; size = value_of_text ctx (rest_of "alloc") ~file ~lineno; stack = false; arena = false }) ln.text
+  else if first_word = "arena_alloc" then
+    (* arena_alloc N: ownership transfers to the arena/GC at birth.
+       Referee never demands !p (no MemoryLeak) and no backend ever
+       recycles the block on !p; reclaimed whole-arena only.  This is
+       the sanctioned escape shape for GC-heap allocators (komodo
+       59991): derived pointers may outlive the root register. *)
+    append_inst ctx ln (Alloc { dst; size = value_of_text ctx (rest_of "arena_alloc") ~file ~lineno; stack = false; arena = true }) ln.text
   else if first_word = "stack_alloc" then
-    append_inst ctx ln (Alloc { dst; size = value_of_text ctx (rest_of "stack_alloc") ~file ~lineno; stack = true }) ln.text
+    append_inst ctx ln (Alloc { dst; size = value_of_text ctx (rest_of "stack_alloc") ~file ~lineno; stack = true; arena = false }) ln.text
   else if first_word = "load" || first_word = "take" then begin
     let is_take = first_word = "take" in
     let rest = rest_of first_word in

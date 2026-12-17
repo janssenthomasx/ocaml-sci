@@ -65,7 +65,7 @@ type inst_kind_tag =
   | Early_return | Panic | Panic_msg | Return | Take | Func_decl
   | Ffi_wrapper_decl | Extern_decl | Export_decl | Test_decl | Label
   | Raw_cast | Assume_safe | Assume_borrow | Native | Va_start | Va_arg
-  | Va_end | Gpu_decl | Transfer | Memcpy | Memset | Memmove
+  | Va_end | Gpu_decl | Transfer | Memcpy | Memset | Memmove | Arena_alloc
 
 val inst_kind_tag : inst_kind_tag -> int
 val inst_kind_of_tag : int -> inst_kind_tag option
@@ -98,7 +98,7 @@ val op_is_compare : op_kind -> bool
 val op_is_conversion : op_kind -> bool
 
 type body =
-  | Alloc of { dst : string; size : value; stack : bool }
+  | Alloc of { dst : string; size : value; stack : bool; arena : bool }
   | Load of { dst : string; base : string; offset : int64; ty : prim_type; is_take : bool }
   | Store of { base : string; offset : int64; value : value; ty : prim_type option }
   | Atomic_load of { dst : string; base : string; offset : int64; ty : prim_type; ordering : atomic_ordering }

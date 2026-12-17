@@ -84,7 +84,7 @@ type inst_kind_tag =
   | Early_return | Panic | Panic_msg | Return | Take | Func_decl
   | Ffi_wrapper_decl | Extern_decl | Export_decl | Test_decl | Label
   | Raw_cast | Assume_safe | Assume_borrow | Native | Va_start | Va_arg
-  | Va_end | Gpu_decl | Transfer | Memcpy | Memset | Memmove
+  | Va_end | Gpu_decl | Transfer | Memcpy | Memset | Memmove | Arena_alloc
 
 let inst_kind_list =
   [ Alloc; Stack_alloc; Load; Store; Atomic_load; Atomic_store; Cmpxchg;
@@ -92,7 +92,8 @@ let inst_kind_list =
     Br_null; Call; Call_indirect; Try_; Early_return; Panic; Panic_msg;
     Return; Take; Func_decl; Ffi_wrapper_decl; Extern_decl; Export_decl;
     Test_decl; Label; Raw_cast; Assume_safe; Assume_borrow; Native;
-    Va_start; Va_arg; Va_end; Gpu_decl; Transfer; Memcpy; Memset; Memmove ]
+    Va_start; Va_arg; Va_end; Gpu_decl; Transfer; Memcpy; Memset; Memmove;
+    Arena_alloc ]
 
 let inst_kind_tag k =
   let rec go i = function
@@ -122,6 +123,7 @@ let inst_kind_name = function
   | Native -> "native" | Va_start -> "va_start" | Va_arg -> "va_arg"
   | Va_end -> "va_end" | Gpu_decl -> "gpu_decl" | Transfer -> "transfer"
   | Memcpy -> "memcpy" | Memset -> "memset" | Memmove -> "memmove"
+  | Arena_alloc -> "arena_alloc"
 
 type op_kind =
   | Op_add | Op_sub | Op_mul | Op_sdiv | Op_udiv | Op_srem | Op_urem
@@ -214,7 +216,7 @@ let op_is_conversion = function
   | _ -> false
 
 type body =
-  | Alloc of { dst : string; size : value; stack : bool }
+  | Alloc of { dst : string; size : value; stack : bool; arena : bool }
   | Load of { dst : string; base : string; offset : int64; ty : prim_type; is_take : bool }
   | Store of { base : string; offset : int64; value : value; ty : prim_type option }
   | Atomic_load of { dst : string; base : string; offset : int64; ty : prim_type; ordering : atomic_ordering }
@@ -257,8 +259,9 @@ type body =
 
 let kind_tag (b : body) : inst_kind_tag =
   match b with
-  | Alloc { stack = false; dst = _; size = _ } -> Alloc
-  | Alloc { stack = true; dst = _; size = _ } -> Stack_alloc
+  | Alloc { arena = true; dst = _; size = _; stack = _ } -> Arena_alloc
+  | Alloc { stack = false; dst = _; size = _; arena = _ } -> Alloc
+  | Alloc { stack = true; dst = _; size = _; arena = _ } -> Stack_alloc
   | Load { is_take = false; dst = _; base = _; offset = _; ty = _ } -> Load
   | Load { is_take = true; dst = _; base = _; offset = _; ty = _ } -> Take
   | Store _ -> Store

@@ -31,7 +31,7 @@
 - Referee：63 Trap 全表、Phi 合并、ephemeral 标量、借用升级、
   气闸舱、fallible 与 EarlyReturnLeak、常量不可变、栈逃逸、
   InteriorPtr 与 alloc 根规则、原子序（cmpxchg 组合在 Flattener、
-  同址 RMW 在 Referee）、fn-size 守卫（10000）、调用形状预检、
+  同址 RMW 在 Referee）、fn-size 守卫（默认 1000000，--fn-size-error 0 可取消）、调用形状预检、
   @test 出口泄漏豁免（对齐 sci check_exit_leaks 测试路径）、
   @sys_* 内在函数免声明。
 - 解释器：全部核心指令语义（含别名算子按跟踪类型分派、截断符号

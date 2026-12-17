@@ -118,7 +118,7 @@ let test_types () =
     (match Sa_types.parse_nominal_type "Fd(i33)" with Error _ -> true | Ok _ -> false);
   check "scalar i64" (Sa_types.is_scalar Sa_types.I64);
   check "scalar ptr false" (not (Sa_types.is_scalar Sa_types.Ptr));
-  check_int "inst kinds count" 44
+  check_int "inst kinds count" 45
     (List.length
        (List.filter_map
           (fun n -> Syntax.inst_kind_of_tag n)
@@ -16980,6 +16980,87 @@ let test_f4_bump_recycling () =
      end
    with e -> report "f4 bump recycling asm" false (Printexc.to_string e))
 
+(* arena_alloc (komodo 59991): ownership transfers at birth, referee
+   never demands release, !p never recycles, derived pointers outlive
+   the root.  Dual route. *)
+let test_arena_alloc () =
+  let src =
+    prog
+      "@ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \    p = arena_alloc 64\n\
+       \    store p+0, 111 as u64\n\
+       \    store p+8, 222 as u64\n\
+       \    d = add p, 8\n\
+       \    !p\n\
+       \    q = alloc 64\n\
+       \    store q+0, 999 as u64\n\
+       \    v = load d+0 as u64\n\
+       \    w = load q+0 as u64\n\
+       \    a = eq v, 222\n\
+       \    b = eq w, 999\n\
+       \    c = and a, b\n\
+       \    !d\n\
+       \    !q\n\
+       \    !v\n\
+       \    !w\n\
+       \    !a\n\
+       \    !b\n\
+       \    r = arena_alloc 32\n\
+       \    store r+0, 333 as u64\n\
+       \    u = load r+0 as u64\n\
+       \    e = eq u, 333\n\
+       \    f = and c, e\n\
+       \    !u\n\
+       \    !e\n\
+       \    !c\n\
+       \    br f -> L_OK, L_BAD\n\
+       L_OK:\n\
+       \    !f\n\
+       \    call @sa_print_bytes(&OK_MSG, 3)\n\
+       \    return 0\n\
+       L_BAD:\n\
+       \    !f\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n"
+  in
+  expect_run "arena_alloc interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "arenaasm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "arena.s" in
+     let opath = Filename.concat dir "arena.o" in
+     let bpath = Filename.concat dir "arena" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+            opath)
+     in
+     if build <> 0 then report "arena_alloc asm" false "as/ld failed"
+     else begin
+       let outpath = Filename.concat dir "out.txt" in
+       let code =
+         Sys.command
+           (Printf.sprintf "%s > %s" (Filename.quote bpath)
+              (Filename.quote outpath))
+       in
+       let ic = open_in outpath in
+       let out = really_input_string ic (in_channel_length ic) in
+       close_in ic;
+       report "arena_alloc asm" (code = 0 && out = "ok\n")
+         (Printf.sprintf "code=%d out=[%s]" code out)
+     end
+   with e -> report "arena_alloc asm" false (Printexc.to_string e))
+
 (* stdlib-mapping backend exits (komodo 59956): raw errno, process CPU
    time, bare-fd IO.  Dual route: interp + ASM must agree. *)
 let test_stdlib_exits () =
@@ -24491,6 +24572,7 @@ let () =
   test_tls_shaped_mtls ();
   test_f4_bump_recycling ();
   test_cons_heap ();
+  test_arena_alloc ();
   test_stdlib_exits ();
   test_quic_loader ();
   test_quic_loopback ();
