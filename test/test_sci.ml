@@ -15628,8 +15628,9 @@ L_BAD:
     return 1
 |}
 
-let test_tls_hrr () =
-  (* shaped chrome advertises P-256 without a share; openssl
+let test_tls_hrr_one preset label =
+  (* shaped preset advertises P-256 without a share (bun sends
+     MLKEM+x25519 shares); openssl
      restricted to secp256r1 + chacha must HRR, then negotiate
      1303 over the P-256 share from ClientHello2 *)
   let dir = Filename.temp_file "tlshrr" "" in
@@ -15645,7 +15646,7 @@ let test_tls_hrr () =
           subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
          key cert)
   in
-  if gen <> 0 then report "tls hrr interp" false "openssl cert gen failed"
+  if gen <> 0 then report (label ^ " interp") false "openssl cert gen failed"
   else begin
     let log = Filename.concat dir "s_server.log" in
     let fd =
@@ -15714,7 +15715,7 @@ let test_tls_hrr () =
       Buffer.contents buf
     in
     let profile =
-      Printf.sprintf "{\"preset\":\"chrome\",\"ca_file\":%S}" cert
+      Printf.sprintf "{\"preset\":%S,\"ca_file\":%S}" preset cert
     in
     let src =
       tls_shaped_src_template
@@ -15731,8 +15732,8 @@ let test_tls_hrr () =
       |> fun t -> replace_all t "chk(n, 17)" "chk(n, 13)"
       |> fun t -> replace_all t "chk(bl, 90)" "chk(1, 1)"
     in
-    (try expect_run "tls hrr interp" src 0 "depahs-olleh\nok\n"
-     with e -> report "tls hrr interp" false (Printexc.to_string e));
+    (try expect_run (label ^ " interp") src 0 "depahs-olleh\nok\n"
+     with e -> report (label ^ " interp") false (Printexc.to_string e));
     (try
        let m = Compile.load_source ~filename:"<hrr-asm>" src in
        ignore (Compile.verify m);
@@ -15747,7 +15748,7 @@ let test_tls_hrr () =
            (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
               opath)
        in
-       if build <> 0 then report "tls hrr asm" false "as/ld failed"
+       if build <> 0 then report (label ^ " asm") false "as/ld failed"
        else begin
          let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
          let buf = Buffer.create 64 in
@@ -15755,14 +15756,20 @@ let test_tls_hrr () =
           with End_of_file -> ());
          let status = Unix.close_process_in ic2 in
          let code = match status with Unix.WEXITED c -> c | _ -> -1 in
-         report "tls hrr asm"
+         report (label ^ " asm")
            (code = 0 && Buffer.contents buf = "depahs-olleh\nok\n")
            (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
        end
-     with e -> report "tls hrr asm" false (Printexc.to_string e));
+     with e -> report (label ^ " asm") false (Printexc.to_string e));
     (try Unix.kill pid Sys.sigkill with _ -> ());
     (try ignore (Unix.waitpid [] pid) with _ -> ())
   end
+
+let test_tls_hrr () =
+  test_tls_hrr_one "chrome" "tls hrr";
+  (* local gateway-style replay: bun fingerprint profile forced
+     through HRR (P-256) + 1303 by the server side *)
+  test_tls_hrr_one "bun" "tls hrr bun"
 
 let test_mlkem () =
   let hex s =
