@@ -21971,6 +21971,9 @@ and call_builtin it name args =
       end
       else VFallible (2L, VInt 0L)
   | "sa_std_net_addr_format" ->
+      if is_null (need 3) then VInt 1L else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if is_null (need 1) && to_int64 (need 2) <> 0L then VInt 1L else begin
       let ah = Int64.to_int (to_int64 (need 0)) in
       let cap = Int64.to_int (to_int64 (need 2)) in
       mem_store it (need 3) U64 (VInt 0L);
@@ -21993,6 +21996,8 @@ and call_builtin it name args =
              mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
              VInt 0L
            end)
+        end
+      end
   | "sa_std_net_tcp_listener_set_ttl" ->
       let lh = Int64.to_int (to_int64 (need 0)) in
       net_stream_opt_set it lh "ttl" (to_int64 (need 1));
@@ -22216,6 +22221,7 @@ and call_builtin it name args =
       mem_store it (need 3) I32 (VInt (Int64.of_int v));
       VInt 0L
   | "sa_net_ipv4_parse_ascii" ->
+      if is_null (need 2) then VInt 0L else begin
       let tlen = Int64.to_int (to_int64 (need 1)) in
       let outv = need 2 in
       mem_copy_in it outv (String.make 4 '\000');
@@ -22227,7 +22233,9 @@ and call_builtin it name args =
               VInt 1L
           | None -> VInt 0L)
        with _ -> VInt 0L)
+      end
   | "sa_net_ipv6_parse_ascii" ->
+      if is_null (need 2) then VInt 0L else begin
       let tlen = Int64.to_int (to_int64 (need 1)) in
       let outv = need 2 in
       mem_copy_in it outv (String.make 16 '\000');
@@ -22239,7 +22247,9 @@ and call_builtin it name args =
               VInt 1L
           | None -> VInt 0L)
        with _ -> VInt 0L)
+      end
   | "sa_net_socket_addr_v4_parse_ascii" ->
+      if is_null (need 2) then VInt 0L else begin
       let tlen = Int64.to_int (to_int64 (need 1)) in
       let outv = need 2 in
       mem_copy_in it outv (String.make 8 '\000');
@@ -22264,7 +22274,9 @@ and call_builtin it name args =
                   VInt 1L
               | _ -> VInt 0L)
        with _ -> VInt 0L)
+      end
   | "sa_net_socket_addr_v6_parse_ascii" ->
+      if is_null (need 2) then VInt 0L else begin
       let tlen = Int64.to_int (to_int64 (need 1)) in
       let outv = need 2 in
       mem_copy_in it outv (String.make 32 '\000');
@@ -22303,7 +22315,11 @@ and call_builtin it name args =
                     | _ -> fail0)
                end
        with _ -> VInt 0L)
+      end
   | "sa_net_ipv4_format_ascii" ->
+      if is_null (need 3) then VInt 0L else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if is_null (need 0) || is_null (need 1) then VInt 0L else begin
       let addr = bytes_of_ptr it (need 0) 4 in
       let cap = Int64.to_int (to_int64 (need 2)) in
       mem_store it (need 3) U64 (VInt 0L);
@@ -22318,7 +22334,12 @@ and call_builtin it name args =
         mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
         VInt 1L
       end
+        end
+      end
   | "sa_net_ipv6_format_ascii" ->
+      if is_null (need 3) then VInt 0L else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if is_null (need 0) || is_null (need 1) then VInt 0L else begin
       let addr = bytes_of_ptr it (need 0) 16 in
       let cap = Int64.to_int (to_int64 (need 2)) in
       mem_store it (need 3) U64 (VInt 0L);
@@ -22329,7 +22350,12 @@ and call_builtin it name args =
         mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
         VInt 1L
       end
+        end
+      end
   | "sa_net_socket_addr_v4_format_ascii" ->
+      if is_null (need 3) then VInt 0L else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if is_null (need 0) || is_null (need 1) then VInt 0L else begin
       let addr = bytes_of_ptr it (need 0) 6 in
       let cap = Int64.to_int (to_int64 (need 2)) in
       mem_store it (need 3) U64 (VInt 0L);
@@ -22347,7 +22373,12 @@ and call_builtin it name args =
         mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
         VInt 1L
       end
+        end
+      end
   | "sa_net_socket_addr_v6_format_ascii" ->
+      if is_null (need 3) then VInt 0L else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        if is_null (need 0) || is_null (need 1) then VInt 0L else begin
       let addr = bytes_of_ptr it (need 0) 16 in
       let portb = bytes_of_ptr it (ptr_add (need 0) 16) 2 in
       let scopeb = bytes_of_ptr it (ptr_add (need 0) 24) 4 in
@@ -22371,6 +22402,8 @@ and call_builtin it name args =
         mem_copy_in it (need 1) text;
         mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
         VInt 1L
+      end
+        end
       end
   | "sa_std_net_to_socket_addr_first" ->
       let hlen = Int64.to_int (to_int64 (need 1)) in
@@ -24822,6 +24855,9 @@ and call_builtin it name args =
   | "sa_time_iso_from_unix_ms" ->
       fmt_new it (iso_from_ms_string (to_int64 (need 0)))
   | "sa_time_parse_iso" ->
+      if is_null (need 2) then VInt 1L else begin
+        mem_store it (need 2) I64 (VInt 0L);
+        if is_null (need 0) && to_int64 (need 1) <> 0L then VInt 1L else begin
       let plen = Int64.to_int (to_int64 (need 1)) in
       let text = bytes_of_ptr it (need 0) plen in
       (match parse_iso_ms text with
@@ -24831,6 +24867,8 @@ and call_builtin it name args =
        | None ->
            mem_store it (need 2) I64 (VInt 0L);
            VInt 1L)
+        end
+      end
   | "sa_time_get_full_year" ->
       let (y, _, _, _, _, _, _, _) = civil_parts (to_int64 (need 0)) in
       VInt y
@@ -24863,6 +24901,7 @@ and call_builtin it name args =
   | "sa_time_format_utc" ->
       fmt_new it (time_format_utc (to_int64 (need 0)) (to_int64 (need 1)))
   | "sa_time_utc_now" ->
+      if is_null (need 0) then VInt 1L else begin
       let now_ms = Int64.of_float (floor (Unix.gettimeofday () *. 1000.0)) in
       let now_ns = Int64.of_float (Unix.gettimeofday () *. 1000000000.0) in
       let (y, mo, d, h, mi, sec, milli, _days) = civil_parts now_ms in
@@ -24877,6 +24916,7 @@ and call_builtin it name args =
       mem_store it (ptr_add outp 22) U8 (VInt sec);
       mem_store it (ptr_add outp 24) U16 (VInt milli);
       VInt 0L
+      end
   | "sa_time_buffer_data" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.fmt_buffers h with
@@ -24889,8 +24929,11 @@ and call_builtin it name args =
        | None -> VInt 0L)
   | "sa_time_buffer_free" ->
       let h = Int64.to_int (to_int64 (need 0)) in
-      Hashtbl.remove it.fmt_buffers h;
-      VInt 0L
+      if Hashtbl.mem it.fmt_buffers h then begin
+        Hashtbl.remove it.fmt_buffers h;
+        VInt 0L
+      end
+      else VInt 2L
   | "sa_env_get" ->
       let klen = Int64.to_int (to_int64 (need 1)) in
       let key = bytes_of_ptr it (need 0) klen in
