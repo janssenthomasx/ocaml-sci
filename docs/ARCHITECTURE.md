@@ -39,7 +39,7 @@ sci 源码基本一致，但数值表（枚举、错误码、命令清单、stdl
 | `src/flattener/`（行分类/#def/宏/导入） | `lib/flattener.ml` | 导入展开（含 .sai/.sal 侧车）、禁用语法扫描、[MACRO]/EXPAND/[REP]/[IF]、#def 求值与折叠、@target 物化（native）、逐行分类 |
 | `src/referee/` + `src/verifier/`(~29k 行) | `lib/referee.ml` | 基本块数据流：入边掩码合并（Phi）+ 线性转移；ephemeral 标量、借用升级、气闸舱、transfer、原子序、fn-size 守卫(10000)、调用形状预检 |
 | `src/interp/` | `lib/interp.ml` | (block,offset) 内存 + overlay 值槽；别名算子按 lhs 跟踪类型分派；sa_fmt/sa_math/memcpy 家族/pthread(同步)/npm/handle 罐头内置 |
-| `src/emit_x86/`（asm 后端）+ `src/cli/build_asm_link.zig` | `lib/emit_asm.ml` | 当前唯一产品后端：Intel 语法自包含汇编，栈槽寄存器模型、16MiB bump 堆（带尺寸头）、fallible 约定 eax=status/rdx=value |
+| `src/emit_x86/`（asm 后端）+ `src/cli/build_asm_link.zig` | `lib/emit_asm.ml` | 当前唯一产品后端：Intel 语法自包含汇编，栈槽寄存器模型、256MiB 堆（SA_HEAP_BYTES 单点定义，size-class 核心分配器 + raw bump）、fallible 约定 eax=status/rdx=value |
 | `src/emit_js|emit_llvm_llvmc|emit_wasm|emit_c/` | `lib/emit_js.ml` 等桩 | deferred，响亮报错（ASM-only 方向） |
 | `src/sab/` | `lib/sab.ml` | deferred（Phase 3）；格式规格已确认：容器/池/签名段/常量段与 sci 字节兼容，空模块黄金向量 19 字节 |
 | `src/cli/`（30 命令） | `bin/main.ml` | 实现 check/run/build-asm/build-js(桩)/build-ll(桩)/build-wasm(桩)/build-c(桩)/test/layout/explain/sab-disasm(桩) |

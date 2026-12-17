@@ -16912,6 +16912,131 @@ let test_f4_bump_recycling () =
      end
    with e -> report "f4 bump recycling asm" false (Printexc.to_string e))
 
+(* cons heap regression: N live 16B nodes, 48B stride each (16B header
+   + 32B size class).  400k needs 18.31 MiB (overflowed the old 16 MiB
+   arena -> alloc-fail exit 235); 2M needs 91.55 MiB, so a partial bump
+   (e.g. 64 MiB) still fails.  Nodes are never released: !node would
+   freelist-recycle them and mask the pressure.  ASM only: the heap cap
+   is an ASM-backend property, interp has no arena limit. *)
+let test_cons_heap () =
+  let src_of n =
+    let sum = n * (n - 1) / 2 in
+    prelude
+    ^ Printf.sprintf
+        {|
+@main() -> i32:
+L_E:
+    slot = stack_alloc 32
+    store slot+0, 0 as u64
+    store slot+8, 0 as u64
+    store slot+16, 0 as u64
+    store slot+24, 0 as u64
+    jmp L_BH
+L_BH:
+    i = load slot+0 as u64
+    done = uge i, %d
+    br done -> L_T0, L_BB
+L_BB:
+    node = alloc 16
+    store node+0, i as u64
+    head = load slot+8 as ptr
+    store node+8, head as ptr
+    store slot+8, node as ptr
+    i2 = add i, 1
+    store slot+0, i2 as u64
+    !i2
+    !i
+    !done
+    !head
+    jmp L_BH
+L_T0:
+    !i
+    !done
+    cur0 = load slot+8 as ptr
+    store slot+0, cur0 as ptr
+    !cur0
+    jmp L_TH
+L_TH:
+    cur = load slot+0 as ptr
+    br_null cur -> L_DONE, L_TB
+L_TB:
+    v = load cur+0 as u64
+    nxt = load cur+8 as ptr
+    store slot+0, nxt as ptr
+    sum = load slot+16 as u64
+    sum2 = add sum, v
+    store slot+16, sum2 as u64
+    cnt = load slot+24 as u64
+    cnt2 = add cnt, 1
+    store slot+24, cnt2 as u64
+    !v
+    !nxt
+    !sum
+    !sum2
+    !cnt
+    !cnt2
+    !cur
+    jmp L_TH
+L_DONE:
+    !cur
+    sum = load slot+16 as u64
+    cnt = load slot+24 as u64
+    ok1 = eq sum, %d
+    ok2 = eq cnt, %d
+    ok = and ok1, ok2
+    !sum
+    !cnt
+    !ok1
+    !ok2
+    br ok -> L_OK, L_ERR
+L_OK:
+    !ok
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_ERR:
+    !ok
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+        n sum n
+  in
+  List.iter
+    (fun n ->
+       let name = Printf.sprintf "cons heap %d asm" n in
+       try
+         let m = Compile.load_source ~filename:"<cons-heap>" (src_of n) in
+         ignore (Compile.verify m);
+         let dir =
+           let b = Filename.temp_file "consheap" "" in
+           (try Sys.remove b with _ -> ());
+           Unix.mkdir b 0o755;
+           b
+         in
+         let spath = Filename.concat dir "cons.s" in
+         let opath = Filename.concat dir "cons.o" in
+         let bpath = Filename.concat dir "cons" in
+         let oc = open_out spath in
+         output_string oc (Emit_asm.emit_asm m);
+         close_out oc;
+         let build =
+           Sys.command
+             (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+                opath)
+         in
+         if build <> 0 then report name false "as/ld failed"
+         else begin
+           let ic = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+           let buf = Buffer.create 64 in
+           (try while true do Buffer.add_channel buf ic 128 done
+            with End_of_file -> ());
+           let status = Unix.close_process_in ic in
+           let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+           report name (code = 0 && Buffer.contents buf = "ok\n")
+             (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+         end
+       with e -> report name false (Printexc.to_string e))
+    [ 400_000; 2_000_000 ]
+
 (* issue7 #20: source-file size cap (SA_MAX_SOURCE_BYTES). *)
 let test_source_cap () =
   let dir =
@@ -23927,5 +24052,6 @@ let () =
   test_tls_shaped ();
   test_tls_shaped_mtls ();
   test_f4_bump_recycling ();
+  test_cons_heap ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1
