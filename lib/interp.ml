@@ -9552,6 +9552,8 @@ let tls13_handshake fd cfg =
   (* read encrypted handshake flight *)
   let seq_r = ref 0L in
   let flight = Buffer.create 4096 in
+  let flight_total = ref 0 in
+  let ccs_count = ref 0 in
   let certs = ref [] in
   let certs_der = ref [] in
   let negotiated_alpn = ref "" in
@@ -9569,11 +9571,13 @@ let tls13_handshake fd cfg =
         lor (Char.code data.[!p + 2] lsl 8)
         lor Char.code data.[!p + 3]
       in
-      if !p + 4 + len > String.length data then done_ := true
+      if len > 262144 then tls_fail (-5)
+      else if !p + 4 + len > String.length data then done_ := true
       else begin
         let msg = String.sub data !p (4 + len) in
         let body = String.sub data (!p + 4) len in
         if typ = 11 then begin
+          certs_der := [];
           (* Certificate: ctx(1) + list(3) + entries *)
           if len < 4 then tls_fail (-5);
           let ctx_len = Char.code body.[0] in
@@ -9649,7 +9653,11 @@ let tls13_handshake fd cfg =
     if !server_finished <> None then ()
     else begin
       let typ, hdr, payload = tls_read_record fd in
-      if typ = 20 then read_flight ()
+      if typ = 20 then begin
+        incr ccs_count;
+        if !ccs_count > 4 then tls_fail (-5);
+        read_flight ()
+      end
       else if typ = 21 then tls_fail (-5)
       else if typ <> 23 then tls_fail (-5)
       else begin
@@ -9659,6 +9667,8 @@ let tls13_handshake fd cfg =
         seq_r := Int64.add !seq_r 1L;
         if inner_type = 21 then tls_fail (-5)
         else if inner_type = 22 then begin
+          flight_total := !flight_total + String.length plain;
+          if !flight_total > 262144 then tls_fail (-5);
           Buffer.add_string flight plain;
           process_handshake_messages ();
           read_flight ()

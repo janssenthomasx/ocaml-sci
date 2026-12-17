@@ -135,3 +135,23 @@ ones confirmed in code); logic-bug focus - join deviations in #1 are
 the live surface; fuzzing - DONE (tools/fuzz_runner.py, issue7 arch-1);
 threat model - this file is the current record (ASM+interp scope,
 local-file imports, no pkg/plugin/LLVM/WASM trust surface).
+
+## vuln review C/H/F/M, 2026-12-17
+
+- C2 cert chain CA/EKU/pathLen dual route: fc3417f.
+- C1 SH/HRR bounds + H1 PEM b64 cap + H2 rand fail-closed: d4a323e.
+  Regression found on full rerun (449 passed/16 failed): C1 ext-bound
+  check used lea rax, destroying ext type in eax, so supported_versions
+  was never recognised and ASM TLS client failed after ServerHello.
+  Fixed by using rcx for the bound check (SH + HRR loops).
+- F2 flight cap: interp cumulative flight_total 262144 + CCS count 4 +
+  declared msg len cap; ASM pre-decrypt flight bound check (was
+  write-then-check heap overflow) + CCS/non-handshake count 4.
+- F5 transcript accumulation: ASM transcript alloc 320KiB + pre-append
+  check in msg_done; interp certs_der reset per Certificate message.
+- M1 DNS (partial): four ASM resolver clones getrandom EINTR retry and
+  fail-closed (no predictable pid fallback), qtype whitelist {1,28}.
+  Remaining: question/owner validation, recv-window loop, TC/TCP.
+- M3 sockaddr: Lh/Lssh numeric IPv4 per-digit 255 cap, octet <=3
+  digits, trailing junk rejected, port <=65535.
+- Full suite after fixes: 465 passed, 0 failed.
