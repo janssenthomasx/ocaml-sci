@@ -165,12 +165,15 @@ interp 全 18 面原生 TLS1.3 真实现。ASM S1 ctx 生命周期
 (create/create_memory/free/set_alpn/set_version_bounds) + S2
 accept/read/write/close/negotiated_json/session_verify_result/
 supported=1/status_json supported:true 已真实现 (原生 TLS1.3,
-X25519 + TLS_AES_128_GCM_SHA256; RSA/RSA-PSS 走 PSS-SHA256,
+X25519 + TLS_AES_128_GCM_SHA256/TLS_AES_256_GCM_SHA384 双套件
+(服务端优先 1301); RSA/RSA-PSS 走 PSS 三档回退
+(0804>0805>0806 / 0809>080a>080b, 服务端偏好序与 interp 一致,
+openssl -client_sigalgs 限定 0805/0806 双路 e2e),
 EC P-256 走 ECDSA-SHA256, Ed25519; python ssl 客户端真验证
 链+ALPN 服务端优先+echo 三类密钥 e2e)。status_json backend
 为 "native-ocaml" (偏差5, 与 interp 一致, 非 sci 的 "openssl")。
-ASM partial: EC P-384 密钥 accept 诚实 -5 (无 P-384 签名原语);
-不协商 AES-256-GCM/SHA-384 与 PSS-SHA384/512 sigalg; 无
+ASM partial: EC P-384 密钥 accept 诚实 -5 (无 P-384 签名原语,
+interp 已支持 0503); 无
 HelloRetryRequest (缺 X25519 share 即 -5); 无 PSK/session ticket。
 ASM S3 mTLS 已真: ctx_require_client_cert (CA 文件/默认路径、
 锚点解析替换、失败不改旧状态) + accept CertificateRequest +
