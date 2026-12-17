@@ -389,9 +389,14 @@ static int ensure_ts(void)
       if (handle) dir_used = strdup(env);
     }
   }
-  if (!handle)
+  /* An explicit SA_TREE_SITTER_DIR is authoritative: if it does not
+     provide the core library, report unavailable instead of silently
+     falling back to a system copy (tests use this to exercise the
+     missing-library path on machines where the distro package is
+     installed). */
+  if (!handle && !(env && *env))
     handle = dlopen("libtree-sitter.so", RTLD_NOW | RTLD_LOCAL);
-  if (!handle) /* deviation 1: distro soname */
+  if (!handle && !(env && *env)) /* deviation 1: distro soname */
     handle = dlopen("libtree-sitter.so.0", RTLD_NOW | RTLD_LOCAL);
   if (!handle) {
     free(dir_used);

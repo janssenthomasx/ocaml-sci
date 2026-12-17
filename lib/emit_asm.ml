@@ -1025,6 +1025,7 @@ let builtin_externs =
     "sa_fmt_f64"; "sa_fmt_f64_into";
     "sa_fmt_f64_shortest"; "sa_fmt_f64_shortest_into";
     "fd_open"; "fd_read"; "fd_close"; "signal";
+    "sa_fd_read"; "sa_fd_write"; "sa_fd_close"; "sa_last_errno";
     "sqlite3_prepare"; "sqlite3_step"; "sqlite3_finalize";
     "dlopen"; "dlsym"; "dlclose";
     "npm_totalmem"; "npm_parallelism"; "npm_isabs"; "npm_ns_isabs";
@@ -1138,7 +1139,7 @@ let builtin_externs =
     "sa_env_xdg_data_home_dir"; "sa_env_xdg_config_home_dir"; "sa_env_xdg_state_home_dir";
     "sa_env_xdg_cache_home_dir"; "sa_env_xdg_data_dirs"; "sa_env_xdg_config_dirs";
     "sa_env_buffer_data"; "sa_env_buffer_len"; "sa_env_buffer_free";
-    "sa_time_instant_ns"; "sa_time_unix_s"; "sa_time_unix_ms"; "sa_time_unix_ns";
+    "sa_time_instant_ns"; "sa_time_cpu_ns"; "sa_time_unix_s"; "sa_time_unix_ms"; "sa_time_unix_ns";
     "sa_time_utc_now"; "sa_time_sleep_ns"; "sa_time_sleep_ms"; "sa_time_iso_from_unix_ms";
     "sa_time_parse_iso"; "sa_time_get_full_year"; "sa_time_get_month"; "sa_time_get_date";
     "sa_time_get_hours"; "sa_time_get_minutes"; "sa_time_get_seconds"; "sa_time_get_milliseconds";
@@ -11703,6 +11704,56 @@ let emit_builtins m buf =
   if declared "fd_open" && not (defined "fd_open") then begin e "fd_open:"; e "    mov eax, 3"; e "    ret" end;
   if declared "fd_read" && not (defined "fd_read") then begin e "fd_read:"; e "    mov eax, 3"; e "    ret" end;
   if declared "fd_close" && not (defined "fd_close") then begin e "fd_close:"; e "    xor eax, eax"; e "    ret" end;
+  (* Bare-fd IO + raw errno: byte count >= 0 (0 = EOF on read),
+     close 0, error -1 with raw errno in sa_last_errno.  Single
+     syscall, short counts are the caller's. *)
+  if declared "sa_last_errno" && not (defined "sa_last_errno") then begin
+    e "sa_last_errno:";
+    e "    mov eax, [rip + sa_last_errno_state]";
+    e "    ret"
+  end;
+  if declared "sa_fd_read" && not (defined "sa_fd_read") then begin
+    e "sa_fd_read:";
+    e "    cmp rdx, 0";
+    e "    jl .Lsfd_einval";
+    e "    mov eax, 0";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lsfd_err";
+    e "    ret"
+  end;
+  if declared "sa_fd_write" && not (defined "sa_fd_write") then begin
+    e "sa_fd_write:";
+    e "    cmp rdx, 0";
+    e "    jl .Lsfd_einval";
+    e "    mov eax, 1";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lsfd_err";
+    e "    ret"
+  end;
+  if declared "sa_fd_close" && not (defined "sa_fd_close") then begin
+    e "sa_fd_close:";
+    e "    mov eax, 3";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lsfd_err";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
+  if (declared "sa_fd_read" && not (defined "sa_fd_read"))
+     || (declared "sa_fd_write" && not (defined "sa_fd_write"))
+     || (declared "sa_fd_close" && not (defined "sa_fd_close")) then begin
+    e ".Lsfd_einval:";
+    e "    mov qword ptr [rip + sa_last_errno_state], 22";
+    e "    mov rax, -1";
+    e "    ret";
+    e ".Lsfd_err:";
+    e "    neg rax";
+    e "    mov [rip + sa_last_errno_state], rax";
+    e "    mov rax, -1";
+    e "    ret"
+  end;
   if declared "signal" && not (defined "signal") then begin e "signal:"; e "    mov rax, rdi"; e "    ret" end;
   if declared "sqlite3_prepare" && not (defined "sqlite3_prepare") then begin e "sqlite3_prepare:"; e "    xor eax, eax"; e "    ret" end;
   if declared "sqlite3_step" && not (defined "sqlite3_step") then begin e "sqlite3_step:"; e "    mov eax, 1"; e "    ret" end;
@@ -15580,10 +15631,21 @@ let emit_builtins m buf =
       e "sa_time_comma_sp:";
       e "    .byte 44,32";
   end;
-  if (declared "sa_time_instant_ns" || declared "sa_time_unix_s" || declared "sa_time_unix_ms" || declared "sa_time_unix_ns" || declared "sa_time_sleep_ns" || declared "sa_time_sleep_ms") && not (defined "sa_time_instant_ns") && not (defined "sa_time_unix_s") && not (defined "sa_time_unix_ms") && not (defined "sa_time_unix_ns") && not (defined "sa_time_sleep_ns") && not (defined "sa_time_sleep_ms") then begin
+  if (declared "sa_time_instant_ns" || declared "sa_time_cpu_ns" || declared "sa_time_unix_s" || declared "sa_time_unix_ms" || declared "sa_time_unix_ns" || declared "sa_time_sleep_ns" || declared "sa_time_sleep_ms") && not (defined "sa_time_instant_ns") && not (defined "sa_time_unix_s") && not (defined "sa_time_unix_ms") && not (defined "sa_time_unix_ns") && not (defined "sa_time_sleep_ns") && not (defined "sa_time_sleep_ms") then begin
       e "sa_time_instant_ns:";
       e "    sub rsp, 16";
       e "    mov edi, 1";
+      e "    mov rsi, rsp";
+      e "    mov eax, 228";
+      e "    syscall";
+      e "    mov rax, [rsp]";
+      e "    imul rax, rax, 1000000000";
+      e "    add rax, [rsp+8]";
+      e "    add rsp, 16";
+      e "    ret";
+      e "sa_time_cpu_ns:";
+      e "    sub rsp, 16";
+      e "    mov edi, 2";
       e "    mov rsi, rsp";
       e "    mov eax, 228";
       e "    syscall";
@@ -32970,6 +33032,9 @@ e ".Lmp_fin_fail1:";
     e ".Lfsf_ret:";
     e "    ret";
     e ".Lsa_fs_map_err:";
+    e "    mov rcx, rax";
+    e "    neg rcx";
+    e "    mov [rip + sa_last_errno_state], rcx";
     e "    cmp rax, -2";
     e "    je .Lfme_3";
     e "    cmp rax, -13";
@@ -129053,6 +129118,7 @@ let emit_asm m =
   e "sa_heap_lock: .quad 0";
   e "sa_heap_freelist: .skip 144";
   e "sa_std_last_error_state: .quad 0";
+  e "sa_last_errno_state: .quad 0";
   e "sa_cb_head: .quad 0";
   e "sa_thread_entry: .quad 0";
   e "sa_thread_arg: .quad 0";

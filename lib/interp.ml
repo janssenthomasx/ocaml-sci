@@ -714,6 +714,30 @@ let finish_std code =
   std_last_error_state := code;
   VInt code
 
+(* Raw errno of the most recent failing sa_fs_* / sa_fd_* call, for
+   sa_last_errno.  The compressed sa_fs status codes (ENOENT=3 etc.)
+   cannot reconstruct the original Sys_error text; this is the escape
+   hatch.  0 until the first failure; successes do not clear it. *)
+let last_errno_state = ref 0L
+let errno_of_unix_error = function
+  | Unix.EPERM -> 1 | Unix.ENOENT -> 2 | Unix.EINTR -> 4 | Unix.EIO -> 5
+  | Unix.EBADF -> 9 | Unix.ECHILD -> 10 | Unix.EAGAIN -> 11
+  | Unix.ENOMEM -> 12 | Unix.EACCES -> 13 | Unix.EFAULT -> 14
+  | Unix.EBUSY -> 16 | Unix.EEXIST -> 17 | Unix.EXDEV -> 18
+  | Unix.ENODEV -> 19 | Unix.ENOTDIR -> 20 | Unix.EISDIR -> 21
+  | Unix.EINVAL -> 22 | Unix.ENFILE -> 23 | Unix.EMFILE -> 24
+  | Unix.EFBIG -> 27 | Unix.ENOSPC -> 28 | Unix.ESPIPE -> 29
+  | Unix.EROFS -> 30 | Unix.EPIPE -> 32 | Unix.ENAMETOOLONG -> 36
+  | Unix.ENOSYS -> 38 | Unix.ENOTEMPTY -> 39 | Unix.ELOOP -> 40
+  | Unix.EOPNOTSUPP -> 95 | Unix.EAFNOSUPPORT -> 97
+  | Unix.EADDRINUSE -> 98 | Unix.EADDRNOTAVAIL -> 99
+  | Unix.ECONNRESET -> 104 | Unix.ETIMEDOUT -> 110
+  | Unix.ECONNREFUSED -> 111 | _ -> 5
+let note_errno_exn = function
+  | Unix.Unix_error (code, _, _) ->
+      last_errno_state := Int64.of_int (errno_of_unix_error code)
+  | _ -> ()
+
 let block_bytes it (b, _) =
   match Hashtbl.find_opt it.blocks b with
   | Some bytes -> bytes
@@ -7318,7 +7342,9 @@ let unicode_normalize form s =
   end;
   Buffer.contents buf
 
-let fs_err_code = function
+let fs_err_code e =
+  note_errno_exn e;
+  match e with
   | Unix.Unix_error (code, _, _) ->
       (match code with
        | Unix.ENOENT -> 3
@@ -18979,6 +19005,34 @@ and call_builtin it name args =
   | "fd_open" -> VInt 3L
   | "fd_read" -> VInt 3L
   | "fd_close" -> VInt 0L
+  (* Bare-fd IO for pipes / redirected stdio / Unix subsets.
+     sa_fd_read/write return the byte count (>= 0, 0 = EOF for read),
+     sa_fd_close returns 0; all return -1 on error with the raw errno
+     in sa_last_errno.  Single syscall, no looping: short counts are
+     the caller's to handle, buffering lives above this layer. *)
+  | "sa_fd_read" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      let cap = Int64.to_int (to_int64 (need 2)) in
+      if cap < 0 then begin last_errno_state := 22L; VInt (-1L) end
+      else
+        (try
+           let n = fs_read_into it (Obj.magic fdnum) (need 1) cap in
+           VInt (Int64.of_int n)
+         with e -> note_errno_exn e; VInt (-1L))
+  | "sa_fd_write" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      if len < 0 then begin last_errno_state := 22L; VInt (-1L) end
+      else
+        (try
+           let data = Bytes.of_string (bytes_of_ptr it (need 1) len) in
+           let n = Unix.write (Obj.magic fdnum) data 0 len in
+           VInt (Int64.of_int n)
+         with e -> note_errno_exn e; VInt (-1L))
+  | "sa_fd_close" ->
+      let fdnum = Int64.to_int (to_int64 (need 0)) in
+      (try Unix.close (Obj.magic fdnum); VInt 0L
+       with e -> note_errno_exn e; VInt (-1L))
   | "signal" -> VInt (to_int64 (need 0))
   | "sqlite3_prepare" -> VInt 0L
   | "sqlite3_step" -> VInt 1L
@@ -25278,6 +25332,7 @@ and call_builtin it name args =
         VInt 0L
       end
   | "sa_std_last_error" -> VInt !std_last_error_state
+  | "sa_last_errno" -> VInt !last_errno_state
   | "sa_mem_copy" | "sa_mem_copy_nonoverlapping" ->
       let dstv = need 0 in
       let srcv = need 1 in
@@ -25420,6 +25475,9 @@ and call_builtin it name args =
              Hashtbl.remove it.thread_results raw_i;
              VInt 0L)
   | "sa_time_instant_ns" -> VInt (monotonic_ns ())
+  | "sa_time_cpu_ns" ->
+      (* CLOCK_PROCESS_CPUTIME_ID equivalent for Sys.time *)
+      VInt (Int64.of_float (Sys.time () *. 1000000000.0))
   | "sa_time_unix_s" ->
       VInt (Int64.of_float (floor (Unix.gettimeofday ())))
   | "sa_time_unix_ms" ->

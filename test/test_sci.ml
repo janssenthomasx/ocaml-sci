@@ -6327,7 +6327,9 @@ let test_interp () =
        "r = call @sa_std_ssh_client_connect(&HOST, 9, 22, &slot)\n    c = call @chk(r, 7)"
        "r = call @sa_std_ssh_client_connect(&HOST, 9, 22, &slot)\n    c = call @chk(r, 7)")
     0 "ok\n";
+  Unix.putenv "SA_TREE_SITTER_DIR" "/nonexistent-bear-ts";
   expect_run "tree-sitter probe" probe5_src 0 "ok\n";
+  Unix.putenv "SA_TREE_SITTER_DIR" "";
   expect_run "sa_regex interp" regex_src 0 "ok\n";
   expect_run "sa_json stream/scanner interp" jsonstream_src 0 "ok\n";
   expect_run "malformed negative table interp" malformed_src 0 "ok\n";
@@ -6349,7 +6351,9 @@ let test_interp () =
   expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
   expect_run "peer helpers interp" peer_src 0 "ok\n";
   expect_run "probe surface interp" probe_src 0 "ok\n";
+  Unix.putenv "SA_KEYRING_LIB" "/nonexistent-bear-libsecret.so";
   expect_run "bcrypt keyring bulk interp" small_src 0 "ok\n";
+  Unix.putenv "SA_KEYRING_LIB" "";
   expect_run "interp overlay f32 bits" overlay_src 0 "ok\n"
 
 (* ------------------------------------------------------------------ *)
@@ -16912,6 +16916,133 @@ let test_f4_bump_recycling () =
      end
    with e -> report "f4 bump recycling asm" false (Printexc.to_string e))
 
+(* stdlib-mapping backend exits (komodo 59956): raw errno, process CPU
+   time, bare-fd IO.  Dual route: interp + ASM must agree. *)
+let test_stdlib_exits () =
+  let src =
+    prog
+      "@extern sa_fd_read(fd: i32, &buf: ptr, cap: i64) -> i64\n\
+       @extern sa_fd_write(fd: i32, &buf: ptr, len: i64) -> i64\n\
+       @extern sa_fd_close(fd: i32) -> i64\n\
+       @extern sa_last_errno() -> i32\n\
+       @extern sa_time_cpu_ns() -> i64\n\
+       @extern sa_fs_file_open(&path: ptr, path_len: u64, flags: u32) -> i32\n\
+       @const NOPATH = utf8:\"bear_no_such_file_xyz.txt\"\n\
+       @chk(v: i64, want: i64) -> i64:\n\
+       L_E:\n\
+       \    ok = eq v, want\n\
+       \    !v\n\
+       \    !want\n\
+       \    br ok -> L_Y, L_N\n\
+       L_Y:\n\
+       \    !ok\n\
+       \    return 1\n\
+       L_N:\n\
+       \    !ok\n\
+       \    return 0\n\
+       @main() -> i32:\n\
+       L_E:\n\
+       \    cnt = 0 as i64\n\
+       \    buf = stack_alloc 8\n\
+       \    w = call @sa_fd_write(1, &OK_MSG, 3)\n\
+       \    c = call @chk(w, 3)\n\
+       \    cnt = add cnt, c\n\
+       \    !c\n\
+       \    !w\n\
+       \    r = call @sa_fd_read(9999, &buf, 4)\n\
+       \    c = call @chk(r, -1)\n\
+       \    cnt = add cnt, c\n\
+       \    !c\n\
+       \    !r\n\
+       \    en = call @sa_last_errno()\n\
+       \    c = call @chk(en, 9)\n\
+       \    cnt = add cnt, c\n\
+       \    !c\n\
+       \    !en\n\
+       \    cl = call @sa_fd_close(9999)\n\
+       \    c = call @chk(cl, -1)\n\
+       \    cnt = add cnt, c\n\
+       \    !c\n\
+       \    !cl\n\
+       \    en = call @sa_last_errno()\n\
+       \    c = call @chk(en, 9)\n\
+       \    cnt = add cnt, c\n\
+       \    !c\n\
+       \    !en\n\
+       \    st = call @sa_fs_file_open(&NOPATH, 25, 1)\n\
+       \    c = call @chk(st, 3)\n\
+       \    cnt = add cnt, c\n\
+       \    !c\n\
+       \    !st\n\
+       \    en = call @sa_last_errno()\n\
+       \    c = call @chk(en, 2)\n\
+       \    cnt = add cnt, c\n\
+       \    !c\n\
+       \    !en\n\
+       \    t1 = call @sa_time_cpu_ns()\n\
+       \    t2 = call @sa_time_cpu_ns()\n\
+       \    ge = ige t2, t1\n\
+       \    pos = ige t1, 0\n\
+       \    both = and ge, pos\n\
+       \    br both -> L_TY, L_TN\n\
+       L_TY:\n\
+       \    cnt = add cnt, 1\n\
+       \    jmp L_TD\n\
+       L_TN:\n\
+       \    jmp L_TD\n\
+       L_TD:\n\
+       \    !t1\n\
+       \    !t2\n\
+       \    !ge\n\
+       \    !pos\n\
+       \    !both\n\
+       \    !buf\n\
+       \    ok = eq cnt, 8\n\
+       \    !cnt\n\
+       \    br ok -> L_Y, L_N\n\
+       L_Y:\n\
+       \    !ok\n\
+       \    call @sa_print_bytes(&OK_MSG, 3)\n\
+       \    return 0\n\
+       L_N:\n\
+       \    !ok\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n"
+  in
+  expect_run "stdlib exits interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<stdlib-exits>" src in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "stdexits" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "exits.s" in
+     let opath = Filename.concat dir "exits.o" in
+     let bpath = Filename.concat dir "exits" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+     in
+     if build <> 0 then report "stdlib exits asm" false "as/ld failed"
+     else begin
+       let ic = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+       let buf = Buffer.create 64 in
+       (try while true do Buffer.add_channel buf ic 128 done
+        with End_of_file -> ());
+       let st = Unix.close_process_in ic in
+       let code = match st with Unix.WEXITED c -> c | _ -> -1 in
+       let out = Buffer.contents buf in
+       report "stdlib exits asm" (code = 0 && out = "ok\nok\n")
+         (Printf.sprintf "code=%d out=[%s]" code out)
+     end
+   with e -> report "stdlib exits asm" false (Printexc.to_string e))
+
 (* cons heap regression: N live 16B nodes, 48B stride each (16B header
    + 32B size class).  400k needs 18.31 MiB (overflowed the old 16 MiB
    arena -> alloc-fail exit 235); 2M needs 91.55 MiB, so a partial bump
@@ -22274,8 +22405,8 @@ let test_keyring () =
     in
     Unix.putenv "SA_KEYRING_LIB" so_path;
     expect_run "keyring interp dlopen fake libsecret" src 0 "ok\n";
-    Unix.putenv "SA_KEYRING_LIB" "";
-    (* Path change reloads: back to the real (absent) libsecret. *)
+    Unix.putenv "SA_KEYRING_LIB" "/nonexistent-bear-libsecret.so";
+    (* Path change reloads: absent library (real one may be installed). *)
     expect_run "keyring interp absent after fixture"
       (prog
          "@extern sa_keyring_available() -> u32\n\
@@ -22283,7 +22414,8 @@ let test_keyring () =
           L_E:\n\
           \    v = call @sa_keyring_available()\n\
           \    return v\n")
-      0 ""
+      0 "";
+    Unix.putenv "SA_KEYRING_LIB" ""
   end
 
 let test_shaped_profile () =
@@ -23836,7 +23968,7 @@ L_N:
     return 1
 |}) 0
       "ok\n";
-    Unix.putenv "SA_TREE_SITTER_DIR" "";
+    Unix.putenv "SA_TREE_SITTER_DIR" "/nonexistent-bear-ts";
     expect_run "tree-sitter interp absent after fixture"
       (prog
          "@extern sa_ts_available() -> u32\n\
@@ -23844,7 +23976,8 @@ L_N:
           L_E:\n\
           \    v = call @sa_ts_available()\n\
           \    return v\n")
-      0 ""
+      0 "";
+    Unix.putenv "SA_TREE_SITTER_DIR" ""
   end
 
 let tui_pty_src =
@@ -24053,5 +24186,6 @@ let () =
   test_tls_shaped_mtls ();
   test_f4_bump_recycling ();
   test_cons_heap ();
+  test_stdlib_exits ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1
