@@ -180,11 +180,12 @@ val parse_client_hello : string -> (client_hello, int) result
 
 val cipher_name : int -> string
 (** [0x1301] TLS_AES_128_GCM_SHA256, [0x1302]
-    TLS_AES_256_GCM_SHA384, else [NONE]. *)
+    TLS_AES_256_GCM_SHA384, [0x1303] TLS_CHACHA20_POLY1305_SHA256,
+    else [NONE]. *)
 
 val negotiate_cipher : int list -> int option
-(** Server preference 0x1301 then 0x1302; ChaCha20-Poly1305 not
-    implemented. *)
+(** Server preference 0x1301, then 0x1302, then 0x1303
+    (ChaCha20-Poly1305, SHA-256 key schedule, 32-byte key). *)
 
 val negotiate_sigalg : ctx -> int list -> int option
 (** CertificateVerify algorithm for the ctx key among the client's

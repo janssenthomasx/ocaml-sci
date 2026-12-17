@@ -2722,14 +2722,18 @@ let ctx_set_version_bounds ctx ~min_version ~max_version =
 let cipher_name = function
   | 0x1301 -> "TLS_AES_128_GCM_SHA256"
   | 0x1302 -> "TLS_AES_256_GCM_SHA384"
+  | 0x1303 -> "TLS_CHACHA20_POLY1305_SHA256"
   | _ -> "NONE"
 
 let cipher_hash_code = function 0x1302 -> 1 | _ -> 0
-let cipher_key_len = function 0x1302 -> 32 | _ -> 16
+let cipher_key_len = function 0x1302 | 0x1303 -> 32 | _ -> 16
 
+(* Server preference 1301 > 1302 > 1303, mirroring the ASM accept
+   scan order. *)
 let negotiate_cipher offered =
   if List.mem 0x1301 offered then Some 0x1301
   else if List.mem 0x1302 offered then Some 0x1302
+  else if List.mem 0x1303 offered then Some 0x1303
   else None
 
 let hkdf_extract cipher salt ikm =
@@ -3147,26 +3151,35 @@ let nonce_of iv seq =
   done;
   Bytes.to_string b
 
-let encrypt_record key iv seq content_type plaintext =
+let encrypt_record cipher key iv seq content_type plaintext =
   let inner = plaintext ^ String.make 1 (Char.chr content_type) in
   let header =
     "\x17\x03\x03" ^ put_u16 (String.length inner + 16)
   in
   let ct, tag =
-    aes_gcm_encrypt ~key ~nonce:(nonce_of iv seq) ~aad:header inner
+    if cipher = 0x1303 then
+      Chacha.aead_encrypt ~key ~nonce:(nonce_of iv seq) ~aad:header inner
+    else aes_gcm_encrypt ~key ~nonce:(nonce_of iv seq) ~aad:header inner
   in
   header ^ ct ^ tag
 
-let decrypt_record key iv seq header payload =
+let decrypt_record cipher key iv seq header payload =
   let plen = String.length payload in
   if plen < 17 then None
   else begin
     let ct = String.sub payload 0 (plen - 16) in
     let tag = String.sub payload (plen - 16) 16 in
-    match
-      aes_gcm_decrypt ~key ~nonce:(nonce_of iv seq) ~aad:header
-        ~ciphertext:ct ~tag
-    with
+    let decrypted =
+      if cipher = 0x1303 then
+        let plain, want =
+          Chacha.aead_decrypt ~key ~nonce:(nonce_of iv seq) ~aad:header ct
+        in
+        if want = tag then Some plain else None
+      else
+        aes_gcm_decrypt ~key ~nonce:(nonce_of iv seq) ~aad:header
+          ~ciphertext:ct ~tag
+    in
+    match decrypted with
     | None -> None
     | Some inner ->
         let rec strip i =
@@ -3411,7 +3424,7 @@ let accept_transport ctx transport ~rng =
       if pos < String.length server_flight then begin
         let n = min 16384 (String.length server_flight - pos) in
         transport.send_all
-          (encrypt_record hs_keys.server_hs_key hs_keys.server_hs_iv
+          (encrypt_record cipher hs_keys.server_hs_key hs_keys.server_hs_iv
              !send_seq 22 (String.sub server_flight pos n));
         send_seq := Int64.succ !send_seq;
         send_flight (pos + n)
@@ -3428,7 +3441,7 @@ let accept_transport ctx transport ~rng =
     let send_app_alert desc =
       try
         transport.send_all
-          (encrypt_record app_keys.server_app_key app_keys.server_app_iv
+          (encrypt_record cipher app_keys.server_app_key app_keys.server_app_iv
              0L 21 (String.make 1 '\x02' ^ String.make 1 (Char.chr desc)))
       with _ -> ()
     in
@@ -3507,7 +3520,7 @@ let accept_transport ctx transport ~rng =
         if typ = 20 then ()
         else if typ = 23 then begin
           match
-            decrypt_record hs_keys.client_hs_key hs_keys.client_hs_iv
+            decrypt_record cipher hs_keys.client_hs_key hs_keys.client_hs_iv
               !recv_seq header payload
           with
           | Some (22, plaintext) ->
@@ -3679,7 +3692,7 @@ let read session ~cap =
           Error status_io
         end else
           match
-            decrypt_record session.s_recv_key session.s_recv_iv
+            decrypt_record session.s_cipher session.s_recv_key session.s_recv_iv
               session.s_recv_seq header payload
           with
           | None ->
@@ -3709,7 +3722,7 @@ let read session ~cap =
                        let ku = handshake_msg 24 "\x00" in
                        (try
                           session.s_transport.send_all
-                            (encrypt_record session.s_send_key
+                            (encrypt_record session.s_cipher session.s_send_key
                                session.s_send_iv session.s_send_seq 22 ku);
                           session.s_send_seq <-
                             Int64.succ session.s_send_seq
@@ -3739,7 +3752,7 @@ let write session data =
         if pos < String.length data then begin
           let n = min 16384 (String.length data - pos) in
           session.s_transport.send_all
-            (encrypt_record session.s_send_key session.s_send_iv
+            (encrypt_record session.s_cipher session.s_send_key session.s_send_iv
                session.s_send_seq 23 (String.sub data pos n));
           session.s_send_seq <- Int64.succ session.s_send_seq;
           go (pos + n)
@@ -3756,7 +3769,7 @@ let close session =
   if not session.s_dead then begin
     (try
        session.s_transport.send_all
-         (encrypt_record session.s_send_key session.s_send_iv
+         (encrypt_record session.s_cipher session.s_send_key session.s_send_iv
             session.s_send_seq 21 "\x01\x00")
      with _ -> ());
     session.s_dead <- true

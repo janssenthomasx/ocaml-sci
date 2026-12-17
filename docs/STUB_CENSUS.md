@@ -167,8 +167,8 @@ interp 全 18 面原生 TLS1.3 真实现。ASM S1 ctx 生命周期
 (create/create_memory/free/set_alpn/set_version_bounds) + S2
 accept/read/write/close/negotiated_json/session_verify_result/
 supported=1/status_json supported:true 已真实现 (原生 TLS1.3,
-X25519 + TLS_AES_128_GCM_SHA256/TLS_AES_256_GCM_SHA384 双套件
-(服务端优先 1301); RSA/RSA-PSS 走 PSS 三档回退
+X25519 + 1301/1302/1303 三套件 (服务端优先 1301>1302>1303,
+1303 ChaCha20-Poly1305 双路 openssl 限定套件 e2e); RSA/RSA-PSS 走 PSS 三档回退
 (0804>0805>0806 / 0809>080a>080b, 服务端偏好序与 interp 一致,
 openssl -client_sigalgs 限定 0805/0806 双路 e2e),
 EC P-256 走 ECDSA-SHA256, Ed25519; python ssl 客户端真验证

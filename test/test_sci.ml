@@ -15033,9 +15033,19 @@ let test_tls_server_asm () =
   run_one "ec384" "ec -pkeyopt ec_paramgen_curve:P-384";
   run_one "ed25519" "ed25519"
 
-(* ASM tls_server 1302 e2e: openssl s_client offering only
-   TLS_AES_256_GCM_SHA384 forces SHA-384/48B secrets/AES-256. *)
-let test_tls_server_asm_1302_run mtls =
+(* tls_server forced-suite e2e: openssl s_client offering only one
+   suite (1302 SHA-384/48B secrets/AES-256, or 1303 ChaCha20-
+   Poly1305/SHA-256/32B key), interp or ASM server route. *)
+let test_tls_server_suite_run suite mtls asm_route =
+  let tname =
+    Printf.sprintf "tls server %s %s%s openssl"
+      (if asm_route then "asm" else "interp") suite
+      (if mtls then " mtls" else "")
+  in
+  let suite_name =
+    if suite = "1303" then "TLS_CHACHA20_POLY1305_SHA256"
+    else "TLS_AES_256_GCM_SHA384"
+  in
   let replace_all s pat rep =
     let buf = Buffer.create (String.length s) in
     let plen = String.length pat in
@@ -15068,7 +15078,7 @@ let test_tls_server_asm_1302_run mtls =
          key cert)
   in
   if gen <> 0 then
-    report (if mtls then "tls server asm 1302 mtls openssl" else "tls server asm 1302 openssl") false "openssl cert gen failed"
+    report tname false "openssl cert gen failed"
   else begin
     let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
     Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
@@ -15092,6 +15102,11 @@ let test_tls_server_asm_1302_run mtls =
         "PORT_PLACEHOLDER" (string_of_int port)
     in
     let src =
+      if suite = "1303" then
+        replace_all src "c = call @chk(bl, 67)" "c = call @chk(bl, 73)"
+      else src
+    in
+    let src =
       if not mtls then src
       else
         replace_all
@@ -15112,8 +15127,9 @@ let test_tls_server_asm_1302_run mtls =
     output_string oc
       (Printf.sprintf
          "import subprocess, sys, time\n\
+          time.sleep(1.0)\n\
           cmd = ['openssl', 's_client', '-tls1_3', '-ciphersuites',\n\
-          \       'TLS_AES_256_GCM_SHA384', '-connect', '127.0.0.1:%d',\n\
+          \       %S, '-connect', '127.0.0.1:%d',\n\
           \       '-CAfile', %S, '-servername', 'localhost',\n\
           \       '-verify_hostname', 'localhost', '-verify_return_error',\n\
           \       '-brief', '-alpn', 'h2,http/1.1'%s]\n\
@@ -15127,16 +15143,28 @@ let test_tls_server_asm_1302_run mtls =
           p.stdin.close()\n\
           out = p.stdout.read().decode(errors='replace')\n\
           p.wait(timeout=10)\n\
-          ok = ('TLS_AES_256_GCM_SHA384' in out\n\
+          ok = (%S in out\n\
           \      and 'Verification: OK' in out and 'hello-srv' in out)\n\
           if not ok:\n\
           \    sys.stderr.write(out)\n\
           sys.exit(0 if ok else 1)\n"
-         port cert
-         (if mtls then Printf.sprintf ", '-cert', %S, '-key', %S" cert key else ""));
+         suite_name port cert
+         (if mtls then Printf.sprintf ", '-cert', %S, '-key', %S" cert key else "")
+         suite_name);
     close_out oc;
     (try
-       let m = Compile.load_source ~filename:"<asm-tls-server-1302>" src in
+       if not asm_route then begin
+         let cpid =
+           Unix.create_process "python3" [| "python3"; driver_py |]
+             Unix.stdin Unix.stdout Unix.stderr
+         in
+         (try expect_run tname src 0 "ok\n"
+          with e -> report tname false (Printexc.to_string e));
+         let (_, cstatus) = Unix.waitpid [] cpid in
+         report (tname ^ " client") (cstatus = Unix.WEXITED 0)
+           "openssl client failed"
+       end else begin
+       let m = Compile.load_source ~filename:"<asm-tls-server-suite>" src in
        ignore (Compile.verify m);
        let spath = Filename.concat dir "srv.s" in
        let opath = Filename.concat dir "srv.o" in
@@ -15150,7 +15178,7 @@ let test_tls_server_asm_1302_run mtls =
               opath)
        in
        if build <> 0 then
-         report (if mtls then "tls server asm 1302 mtls openssl" else "tls server asm 1302 openssl") false "as/ld failed"
+         report tname false "as/ld failed"
        else begin
          let outpath = Filename.concat dir "srv.out" in
          let outfd =
@@ -15175,18 +15203,21 @@ let test_tls_server_asm_1302_run mtls =
            with _ -> ""
          in
          close_in ic;
-         report (if mtls then "tls server asm 1302 mtls openssl" else "tls server asm 1302 openssl")
+         report tname
            (sstatus = Unix.WEXITED 0 && out = "ok\n"
             && cstatus = Unix.WEXITED 0)
            (Printf.sprintf "server out=[%s] client failed" out)
        end
+       end
      with e ->
-       report (if mtls then "tls server asm 1302 mtls openssl" else "tls server asm 1302 openssl") false (Printexc.to_string e))
+       report tname false (Printexc.to_string e))
   end
 
 let test_tls_server_asm_1302 () =
-  test_tls_server_asm_1302_run false;
-  test_tls_server_asm_1302_run true
+  test_tls_server_suite_run "1302" false true;
+  test_tls_server_suite_run "1302" true true;
+  test_tls_server_suite_run "1303" false false;
+  test_tls_server_suite_run "1303" false true
 
 (* Sigalg fallback: client offering only rsa_pss_rsae_sha384/512 must
    still handshake (server preference 0804>0805>0806, PSS hash follows
