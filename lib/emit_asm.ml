@@ -1026,6 +1026,7 @@ let builtin_externs =
     "sa_num_add_checked"; "sa_num_sub_checked"; "sa_num_mul_checked";
     "sa_idmap_new"; "sa_idmap_free"; "sa_idmap_set"; "sa_idmap_get"; "sa_idmap_set_u64"; "sa_idmap_get_u64"; "sa_idmap_has"; "sa_idmap_remove"; "sa_idmap_len"; "sa_idmap_clear"; "sa_idset_new"; "sa_idset_free"; "sa_idset_add"; "sa_idset_has"; "sa_idset_remove"; "sa_idset_len"; "sa_idset_clear";
     "sa_term_raw_enter"; "sa_term_raw_leave"; "sa_term_winsize";
+    "sa_std_tui_supported"; "sa_std_tui_create"; "sa_std_tui_destroy"; "sa_std_tui_enter"; "sa_std_tui_leave"; "sa_std_tui_resize"; "sa_std_tui_size"; "sa_std_tui_clear"; "sa_std_tui_invalidate"; "sa_std_tui_set_cell"; "sa_std_tui_write_text"; "sa_std_tui_render"; "sa_std_tui_flush"; "sa_std_tui_feed"; "sa_std_tui_poll_event";
     "sa_term_epoll_create"; "sa_term_epoll_ctl"; "sa_term_epoll_wait";
     "sa_term_epoll_close";
     "sa_std_compress_supported"; "sa_std_compress_encode"; "sa_std_compress_decode";
@@ -118842,6 +118843,7 @@ end;
     e "    xor eax, eax";
     e "    ret";
   end;
+  Tui_asm.emit_tui_asm e ~declared ~defined;
   (* loud stubs for every other extern *)
   List.iter
     (fun fsig ->
@@ -119008,6 +119010,16 @@ let emit_asm m =
   e "sa_term_sessions: .skip 1024";
   e "sa_term_epolls: .skip 256";
   e "sa_term_next: .skip 8";
+  if List.exists
+       (fun fsig ->
+          let n = fsig.fname in
+          String.length n > 11 && String.sub n 0 11 = "sa_std_tui_"
+          && n <> "sa_std_tui_supported")
+       m.sigs
+  then begin
+    e "sa_tui_slots: .skip 131072";
+    e "sa_tui_next: .skip 8"
+  end;
   e "sa_mp_pcount: .skip 2048";
   e "sa_mp_parsed_gen: .skip 2048";
   e "sa_mp_bld_gen: .skip 2048";

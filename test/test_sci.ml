@@ -6210,6 +6210,9 @@ let b64url_src =
 let h2pure_src =
   prog "@extern sa_std_http2_supported(&out: ptr) -> i32\n@extern sa_std_http2_status_json(&out: ptr) -> i32\n@extern sa_std_http2_constants_json(&out: ptr) -> i32\n@extern sa_std_http2_get_default_settings_json(&out: ptr) -> i32\n@extern sa_std_http2_sensitive_headers(&out: ptr) -> i32\n@extern sa_std_http2_nghttp2_version_json(&out: ptr) -> i32\n@extern sa_std_http2_get_packed_settings(&j: ptr, jlen: u64, &out: ptr) -> i32\n@extern sa_std_http2_get_unpacked_settings_json(&b: ptr, blen: u64, &out: ptr) -> i32\n@extern sa_std_http2_perform_server_handshake(&i: ptr, ilen: u64, &j: ptr, jlen: u64, &ob: ptr, &oj: ptr) -> i32\n@extern sa_std_http2_client_request(&u: ptr, ulen: u64, &m: ptr, mlen: u64, &b: ptr, blen: u64, &out: ptr) -> i32\n@extern sa_std_http2_client_request_with_settings(&u: ptr, ulen: u64, &m: ptr, mlen: u64, &b: ptr, blen: u64, &s: ptr, slen: u64, &out: ptr) -> i32\n@extern sa_std_http2_buffer_len(h: u64) -> u64\n@extern sa_std_http2_buffer_free(h: u64) -> i32\n@const EMPTYJSON = utf8:\"{}\"\n@const BADJSON = utf8:\"{bad\"\n@const BADURL = utf8:\"ftp://x/\"\n@const PREFACE = utf8:\"PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n\"\n@chk(v: i64, want: i64) -> i64:\nL_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\nL_Y:\n    !ok\n    return 1\nL_N:\n    !ok\n    return 0\n@main() -> i32:\nL_E:\n    cnt = 0 as i64\n    slot = alloc 8\n    slot2 = alloc 8\n    buf = alloc 64\n    buf2 = alloc 64\n    np = 0 as ptr\n    i = 0 as i64\nL_COPY:\n    done_copy = eq i, 24\n    br done_copy -> L_FRAME, L_COPY1\nL_COPY1:\n    !done_copy\n    src = &PREFACE\n    sp = ptr_add src, i\n    b = load sp+0 as u8\n    dp = ptr_add buf2, i\n    store dp+0, b as u8\n    !src\n    !sp\n    !b\n    !dp\n    i = add i, 1\n    jmp L_COPY\nL_FRAME:\n    !done_copy\n    !i\n    store buf2+24, 0 as u8\n    store buf2+25, 0 as u8\n    store buf2+26, 6 as u8\n    store buf2+27, 4 as u8\n    store buf2+28, 0 as u8\n    store buf2+29, 0 as u8\n    store buf2+30, 0 as u8\n    store buf2+31, 0 as u8\n    store buf2+32, 0 as u8\n    store buf2+33, 0 as u8\n    store buf2+34, 3 as u8\n    store buf2+35, 0 as u8\n    store buf2+36, 0 as u8\n    store buf2+37, 0 as u8\n    store buf2+38, 100 as u8\n    r = call @sa_std_http2_supported(&np)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    store slot+0, 777 as i64\n    r = call @sa_std_http2_supported(&slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load slot+0 as i64\n    c = call @chk(iv, 1)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_http2_status_json(&np)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_constants_json(&np)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_get_default_settings_json(&np)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_sensitive_headers(&np)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_nghttp2_version_json(&np)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_get_packed_settings(&BADJSON, 4, &np)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    store slot+0, 777 as i64\n    r = call @sa_std_http2_get_packed_settings(&BADJSON, 4, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load slot+0 as i64\n    c = call @chk(iv, 0)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_http2_get_packed_settings(&np, 5, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_get_packed_settings(&EMPTYJSON, 2, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    h = load slot+0 as i64\n    r = call @sa_std_http2_buffer_len(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_buffer_free(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    !h\n    r = call @sa_std_http2_get_unpacked_settings_json(&buf, 0, &np)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_get_unpacked_settings_json(&np, 0, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_get_unpacked_settings_json(&buf, 5, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_get_unpacked_settings_json(&buf, 0, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    h = load slot+0 as i64\n    r = call @sa_std_http2_buffer_len(h)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_buffer_free(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    !h\n    r = call @sa_std_http2_perform_server_handshake(&buf, 39, &EMPTYJSON, 2, &np, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    store slot+0, 777 as i64\n    r = call @sa_std_http2_perform_server_handshake(&buf, 39, &EMPTYJSON, 2, &slot, &np)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load slot+0 as i64\n    c = call @chk(iv, 0)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_http2_perform_server_handshake(&np, 39, &EMPTYJSON, 2, &slot, &slot2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_perform_server_handshake(&buf, 10, &EMPTYJSON, 2, &slot, &slot2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_perform_server_handshake(&buf, 39, &EMPTYJSON, 2, &slot, &slot2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_perform_server_handshake(&buf2, 39, &BADJSON, 4, &slot, &slot2)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_client_request(&np, 0, &np, 0, &np, 0, &slot)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_client_request_with_settings(&BADURL, 7, &np, 0, &np, 0, &BADJSON, 4, &slot)\n    store slot+0, r as i64\n    pos = sgt r, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n    h = load slot+0 as i64\n    r = call @sa_std_http2_buffer_len(h)\n    c = call @chk(r, 15)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_buffer_free(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    !h\n    r = call @sa_std_http2_buffer_free(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_http2_buffer_len(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    !np\n    !slot\n    !slot2\n    !buf\n    !buf2\n    ok = eq cnt, 34\n    !cnt\n    br ok -> L_Y, L_N\nL_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
 
+let tui_src =
+  prog "@extern sa_std_tui_supported(&out: ptr) -> i32\n@extern sa_std_tui_create(cols: u64, rows: u64, &out: ptr) -> i32\n@extern sa_std_tui_destroy(h: u64) -> i32\n@extern sa_std_tui_enter(h: u64) -> i32\n@extern sa_std_tui_leave(h: u64) -> i32\n@extern sa_std_tui_resize(h: u64, cols: u64, rows: u64) -> i32\n@extern sa_std_tui_size(h: u64, &cols: ptr, &rows: ptr) -> i32\n@extern sa_std_tui_clear(h: u64) -> i32\n@extern sa_std_tui_invalidate(h: u64) -> i32\n@extern sa_std_tui_set_cell(h: u64, x: u64, y: u64, cp: u32, fg: u32, bg: u32, attrs: u32) -> i32\n@extern sa_std_tui_write_text(h: u64, x: u64, y: u64, &text: ptr, len: u64, fg: u32, bg: u32, attrs: u32, &out_written: ptr) -> i32\n@extern sa_std_tui_render(h: u64, &out: ptr, cap: u64, &out_len: ptr) -> i32\n@extern sa_std_tui_flush(h: u64) -> i32\n@extern sa_std_tui_feed(h: u64, &bytes: ptr, len: u64) -> i32\n@extern sa_std_tui_poll_event(h: u64, timeout_ms: i32, &out_event: ptr) -> i32\n@const HI = utf8:\"Hi\"\n@const EV = hex:\\x61\\x1b\\x5b\\x41\\x1b\\x5b\\x3c\\x30\\x3b\\x31\\x30\\x3b\\x35\\x4d\\x1b\\x4f\\x50\\x1b\\x78\\xc3\\xa9\\x01\n@chk(v: i64, want: i64) -> i64:\nL_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\nL_Y:\n    !ok\n    return 1\nL_N:\n    !ok\n    return 0\n@chkb(&p: ptr, idx: i64, want: i64) -> i64:\nL_E:\n    q = ptr_add p, idx\n    v = load q+0 as u8\n    !q\n    !idx\n    !p\n    c = call @chk(v, want)\n    !v\n    !want\n    return c\n@main() -> i32:\nL_E:\n    cnt = 0 as i64\n    slot = alloc 8\n    slot2 = alloc 8\n    buf = alloc 4096\n    olen = alloc 8\n    ev = alloc 32\n    np = 0 as ptr\n    defc = 4294967295 as u64\n\n    r = call @sa_std_tui_supported(&np)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    !r\n    store slot+0, 0 as i64\n    r = call @sa_std_tui_supported(&slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load slot+0 as i64\n    c = call @chk(iv, 15)\n    cnt = add cnt, c\n    !c\n    !iv\n    store slot+0, 777 as i64\n    r = call @sa_std_tui_create(0, 2, &slot)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load slot+0 as i64\n    c = call @chk(iv, 0)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_create(513, 2, &slot)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_tui_create(4, 2, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    h = load slot+0 as i64\n    pos = sgt h, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n    r = call @sa_std_tui_size(h, &slot, &slot2)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load slot+0 as i64\n    c = call @chk(iv, 4)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load slot2+0 as i64\n    c = call @chk(iv, 2)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_write_text(h, 0, 0, &HI, 2, 16711680, defc, 1, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load olen+0 as i64\n    c = call @chk(iv, 2)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_render(h, &buf, 1, &olen)\n    c = call @chk(r, 9)\n    cnt = add cnt, c\n    !c\n    !r\n    need = load olen+0 as i64\n    pos = sgt need, 30\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n    r = call @sa_std_tui_render(h, &buf, 4096, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load olen+0 as i64\n    c = call @chk(iv, need)\n    cnt = add cnt, c\n    !c\n    !iv\n    !need\n    c = call @chkb(&buf, 0, 27)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&buf, 1, 91)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&buf, 2, 49)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&buf, 3, 59)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&buf, 4, 49)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&buf, 5, 72)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_tui_render(h, &buf, 4096, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load olen+0 as i64\n    c = call @chk(iv, 0)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_set_cell(h, 0, 0, 65, 16711680, defc, 1)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_tui_render(h, &buf, 4096, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load olen+0 as i64\n    c = call @chk(iv, 30)\n    cnt = add cnt, c\n    !c\n    !iv\n    c = call @chkb(&buf, 25, 65)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&buf, 26, 27)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_tui_set_cell(h, 4, 0, 65, 0, defc, 0)\n    c = call @chk(r, 3)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_tui_set_cell(999999, 0, 0, 65, 0, defc, 0)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_tui_set_cell(h, 0, 0, 55296, 0, defc, 0)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_tui_feed(h, &EV, 22)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_tui_poll_event(h, 0, &ev)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load ev+0 as u32\n    c = call @chk(iv, 1)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+4 as u32\n    c = call @chk(iv, 97)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_poll_event(h, 0, &ev)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load ev+0 as u32\n    c = call @chk(iv, 1)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+4 as u32\n    c = call @chk(iv, 1001)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_poll_event(h, 0, &ev)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load ev+0 as u32\n    c = call @chk(iv, 2)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+4 as u32\n    c = call @chk(iv, 1)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+8 as u32\n    c = call @chk(iv, 9)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+12 as u32\n    c = call @chk(iv, 4)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+20 as u32\n    c = call @chk(iv, 0)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_poll_event(h, 0, &ev)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load ev+0 as u32\n    c = call @chk(iv, 1)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+4 as u32\n    c = call @chk(iv, 1011)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_poll_event(h, 0, &ev)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load ev+0 as u32\n    c = call @chk(iv, 1)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+4 as u32\n    c = call @chk(iv, 120)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+16 as u32\n    c = call @chk(iv, 2)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_poll_event(h, 0, &ev)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load ev+0 as u32\n    c = call @chk(iv, 1)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+4 as u32\n    c = call @chk(iv, 233)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_poll_event(h, 0, &ev)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load ev+0 as u32\n    c = call @chk(iv, 1)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+4 as u32\n    c = call @chk(iv, 1)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load ev+16 as u32\n    c = call @chk(iv, 4)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_poll_event(h, 0, &ev)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load ev+0 as u32\n    c = call @chk(iv, 0)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_resize(h, 2, 1)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_tui_size(h, &slot, &slot2)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load slot+0 as i64\n    c = call @chk(iv, 2)\n    cnt = add cnt, c\n    !c\n    !iv\n    iv = load slot2+0 as i64\n    c = call @chk(iv, 1)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_clear(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_tui_invalidate(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_tui_render(h, &buf, 4096, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load olen+0 as i64\n    pos = sgt iv, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n    !iv\n    r = call @sa_std_tui_render(h, &buf, 4096, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load olen+0 as i64\n    c = call @chk(iv, 0)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_std_tui_destroy(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_tui_destroy(h)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    !r\n    r = call @sa_std_tui_poll_event(h, 0, &ev)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    !r\n    !h\n    !defc\n    !np\n    !slot\n    !slot2\n    !buf\n    !olen\n    !ev\n    ok = eq cnt, 75\n    !cnt\n    br ok -> L_Y, L_N\nL_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+
 let gate_src =
   prog "@extern sa_net_udp_join_multicast_v4(handle: u64) -> i32\n@main() -> i32:\nL_E:\n    r = call @sa_net_udp_join_multicast_v4(0)\n    !r\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n"
 
@@ -6342,6 +6345,7 @@ let test_interp () =
   expect_run "asm gating multicast interp" gate_src 0 "ok\n";
   expect_run "base64url order interp" b64url_src 0 "ok\n";
   expect_run "http2 pure order interp" h2pure_src 0 "ok\n";
+  expect_run "tui core interp" tui_src 0 "ok\n";
   expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
   expect_run "peer helpers interp" peer_src 0 "ok\n";
   expect_run "probe surface interp" probe_src 0 "ok\n";
@@ -11664,6 +11668,7 @@ let test_asm_e2e () =
         ("gate", gate_src, 0, "ok\n");
         ("b64url", b64url_src, 0, "ok\n");
         ("h2pure", h2pure_src, 0, "ok\n");
+        ("tui", tui_src, 0, "ok\n");
         ("tls", tls_src, 0, "ok\n");
         ("peer", peer_src, 0, "ok\n");
         ("probe", probe_src, 0, "ok\n");
@@ -21070,7 +21075,130 @@ L_N:
       0 ""
   end
 
+let tui_pty_src =
+  prog
+    ("@extern sa_std_tui_create(cols: u64, rows: u64, &out: ptr) -> i32\n"
+     ^ "@extern sa_std_tui_destroy(h: u64) -> i32\n"
+     ^ "@extern sa_std_tui_enter(h: u64) -> i32\n"
+     ^ "@extern sa_std_tui_leave(h: u64) -> i32\n"
+     ^ "@extern sa_std_tui_write_text(h: u64, x: u64, y: u64, &text: ptr, len: u64, fg: u32, bg: u32, attrs: u32, &out_written: ptr) -> i32\n"
+     ^ "@extern sa_std_tui_flush(h: u64) -> i32\n"
+     ^ "@extern sa_std_tui_poll_event(h: u64, timeout_ms: i32, &out_event: ptr) -> i32\n"
+     ^ "@const HI = utf8:\"Hi\"\n"
+     ^ "@main() -> i32:\nL_E:\n"
+     ^ "    slot = alloc 8\n    olen = alloc 8\n    ev = alloc 32\n"
+     ^ "    defc = 4294967295 as u64\n"
+     ^ "    r = call @sa_std_tui_create(10, 3, &slot)\n    !r\n"
+     ^ "    h = load slot+0 as i64\n"
+     ^ "    r = call @sa_std_tui_enter(h)\n    !r\n"
+     ^ "    r = call @sa_std_tui_write_text(h, 0, 0, &HI, 2, 16711680, defc, 1, &olen)\n    !r\n"
+     ^ "    r = call @sa_std_tui_flush(h)\n    !r\n"
+     ^ "    r = call @sa_std_tui_poll_event(h, -1, &ev)\n    !r\n"
+     ^ "    kind = load ev+0 as u32\n    code = load ev+4 as u32\n"
+     ^ "    ex = load ev+8 as u32\n    ey = load ev+12 as u32\n"
+     ^ "    r = call @sa_std_tui_poll_event(h, -1, &ev)\n    !r\n"
+     ^ "    kind2 = load ev+0 as u32\n    code2 = load ev+4 as u32\n"
+     ^ "    r = call @sa_std_tui_leave(h)\n    !r\n"
+     ^ "    r = call @sa_std_tui_destroy(h)\n    !r\n    !h\n    !defc\n"
+     ^ "    a1 = eq kind, 2\n    a2 = eq code, 1\n    a3 = eq ex, 9\n"
+     ^ "    a4 = eq ey, 4\n    a5 = eq kind2, 1\n    a6 = eq code2, 97\n"
+     ^ "    s1 = add a1, a2\n    s2 = add a3, a4\n    s3 = add a5, a6\n"
+     ^ "    s4 = add s1, s2\n    s5 = add s4, s3\n"
+     ^ "    !a1\n    !a2\n    !a3\n    !a4\n    !a5\n    !a6\n"
+     ^ "    !kind\n    !code\n    !ex\n    !ey\n    !kind2\n    !code2\n"
+     ^ "    !s1\n    !s2\n    !s3\n    !s4\n"
+     ^ "    ok = eq s5, 6\n    !s5\n    br ok -> L_Y, L_N\n"
+     ^ "L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n"
+     ^ "L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n")
+
+let test_tui_pty () =
+  let dir = Filename.temp_file "tuipty" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let sapath = Filename.concat dir "tui.sa" in
+  let oc = open_out sapath in
+  output_string oc tui_pty_src;
+  close_out oc;
+  let driver = Filename.concat dir "drive.py" in
+  let oc = open_out driver in
+  output_string oc
+    ("import os, pty, select, subprocess, sys, termios, time\n"
+     ^ "cmd = sys.argv[1:]\n"
+     ^ "master, slave = pty.openpty()\n"
+     ^ "before = termios.tcgetattr(slave)\n"
+     ^ "p = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)\n"
+     ^ "os.close(slave)\n"
+     ^ "data = b''\n"
+     ^ "deadline = time.time() + 20\n"
+     ^ "sent = False\n"
+     ^ "while time.time() < deadline:\n"
+     ^ "    r, _, _ = select.select([master], [], [], 0.2)\n"
+     ^ "    if r:\n"
+     ^ "        try:\n"
+     ^ "            chunk = os.read(master, 65536)\n"
+     ^ "        except OSError:\n"
+     ^ "            break\n"
+     ^ "        if not chunk:\n"
+     ^ "            break\n"
+     ^ "        data += chunk\n"
+     ^ "        if not sent and b'38;2;255;0;0' in data:\n"
+     ^ "            os.write(master, b'\\x1b[<0;10;5Ma')\n"
+     ^ "            sent = True\n"
+     ^ "    if p.poll() is not None:\n"
+     ^ "        try:\n"
+     ^ "            while True:\n"
+     ^ "                chunk = os.read(master, 65536)\n"
+     ^ "                if not chunk:\n"
+     ^ "                    break\n"
+     ^ "                data += chunk\n"
+     ^ "        except OSError:\n"
+     ^ "            pass\n"
+     ^ "        break\n"
+     ^ "rc = p.wait(timeout=5)\n"
+     ^ "assert rc == 0, (rc, data)\n"
+     ^ "assert b'\\x1b[?1049h' in data, data\n"
+     ^ "assert b'\\x1b[?1006h' in data, data\n"
+     ^ "assert b'38;2;255;0;0' in data, data\n"
+     ^ "assert b'\\x1b[?1049l' in data, data\n"
+     ^ "assert b'ok' in data, data\n");
+  close_out oc;
+  let run_driver name cmd =
+    let rc =
+      Sys.command
+        (Printf.sprintf "python3 %s %s" (Filename.quote driver) cmd)
+    in
+    report ("tui pty " ^ name) (rc = 0) (Printf.sprintf "rc=%d" rc)
+  in
+  (try
+     let m = Compile.load_source ~filename:"<tui-pty>" tui_pty_src in
+     ignore (Compile.verify m);
+     let spath = Filename.concat dir "tui.s" in
+     let opath = Filename.concat dir "tui.o" in
+     let bpath = Filename.concat dir "tui.bin" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+     in
+     if build <> 0 then report "tui pty asm" false "as/ld failed"
+     else run_driver "asm" (Filename.quote bpath)
+   with Trap.Trap_exn r ->
+     report "tui pty asm" false ("trap " ^ Trap.name r.Trap.trap));
+  let main_exe =
+    Filename.concat
+      (Filename.dirname Sys.argv.(0))
+      (Filename.concat ".." (Filename.concat "bin" "main.exe"))
+  in
+  if Sys.file_exists main_exe then
+    run_driver "interp"
+      (Printf.sprintf "%s run %s" (Filename.quote main_exe)
+         (Filename.quote sapath))
+  else report "tui pty interp" false "main.exe not found"
+
 let () =
+  test_tui_pty ();
   test_shaped_profile ();
   test_tree_sitter ();
   test_keyring ();

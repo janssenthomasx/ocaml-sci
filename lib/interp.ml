@@ -434,6 +434,7 @@ type interp = {
   idsets : (int, (int64, unit) Hashtbl.t) Hashtbl.t;
   chan_closed : (int, unit) Hashtbl.t;
   term_sessions : (int, (Unix.file_descr * Unix.terminal_io)) Hashtbl.t;
+  tuis : (int, Tui.session) Hashtbl.t;
   epolls : (int, (int64, (Unix.file_descr * int * int64)) Hashtbl.t) Hashtbl.t;
   comp_buffers : (int, string) Hashtbl.t;
   mp_parsed : (int, mp_part list) Hashtbl.t;
@@ -548,6 +549,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       idsets = Hashtbl.create 4;
       chan_closed = Hashtbl.create 4;
       term_sessions = Hashtbl.create 4;
+      tuis = Hashtbl.create 4;
       epolls = Hashtbl.create 4;
       comp_buffers = Hashtbl.create 8;
       mp_parsed = Hashtbl.create 8;
@@ -30713,6 +30715,198 @@ and call_builtin it name args =
         VInt 0L
       end
       else VInt 2L
+  | "sa_std_tui_supported" ->
+      (match decode_ptr it (need 0) with
+       | None -> VInt 1L
+       | Some _ ->
+           (* bits: 1 raw/alt, 2 mouse, 4 truecolor, 8 diff render *)
+           mem_store it (need 0) U32 (VInt 15L);
+           VInt 0L)
+  | "sa_std_tui_create" ->
+      (match decode_ptr it (need 2) with
+       | None -> VInt 1L
+       | Some _ ->
+           mem_store it (need 2) U64 (VInt 0L);
+           let cols = to_int64 (need 0) and rows = to_int64 (need 1) in
+           if cols < 1L || cols > Int64.of_int Tui.max_cols
+              || rows < 1L || rows > Int64.of_int Tui.max_rows
+           then VInt 1L
+           else if Hashtbl.length it.tuis >= Tui.max_sessions then VInt 5L
+           else begin
+             let h = !(it.next_handle) in
+             incr it.next_handle;
+             Hashtbl.replace it.tuis h
+               (Tui.create_session (Int64.to_int cols) (Int64.to_int rows));
+             mem_store it (need 2) U64 (VInt (Int64.of_int h));
+             VInt 0L
+           end)
+  | "sa_std_tui_destroy" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s ->
+           Hashtbl.remove it.tuis h;
+           ignore (Tui.leave s);
+           VInt 0L)
+  | "sa_std_tui_enter" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s -> VInt (Int64.of_int (Tui.enter s)))
+  | "sa_std_tui_leave" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s -> VInt (Int64.of_int (Tui.leave s)))
+  | "sa_std_tui_resize" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s ->
+           let cols = to_int64 (need 1) and rows = to_int64 (need 2) in
+           if cols < 1L || cols > Int64.of_int Tui.max_cols
+              || rows < 1L || rows > Int64.of_int Tui.max_rows
+           then VInt 1L
+           else begin
+             Tui.resize s (Int64.to_int cols) (Int64.to_int rows);
+             VInt 0L
+           end)
+  | "sa_std_tui_size" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match (Hashtbl.find_opt it.tuis h, decode_ptr it (need 1),
+              decode_ptr it (need 2)) with
+       | (None, _, _) -> VInt 2L
+       | (_, None, _) | (_, _, None) -> VInt 1L
+       | (Some s, Some _, Some _) ->
+           mem_store it (need 1) U64 (VInt (Int64.of_int s.Tui.cols));
+           mem_store it (need 2) U64 (VInt (Int64.of_int s.Tui.rows));
+           VInt 0L)
+  | "sa_std_tui_clear" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s -> Tui.clear s; VInt 0L)
+  | "sa_std_tui_invalidate" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s -> Tui.invalidate s; VInt 0L)
+  | "sa_std_tui_set_cell" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s ->
+           let u32 i =
+             Int64.to_int (Int64.logand (to_int64 (need i)) 0xFFFFFFFFL)
+           in
+           let x = to_int64 (need 1) and y = to_int64 (need 2) in
+           if x < 0L || x >= Int64.of_int s.Tui.cols
+              || y < 0L || y >= Int64.of_int s.Tui.rows
+           then VInt 3L
+           else
+             VInt
+               (Int64.of_int
+                  (Tui.set_cell s (Int64.to_int x) (Int64.to_int y)
+                     (u32 3) (u32 4) (u32 5) (u32 6))))
+  | "sa_std_tui_write_text" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s ->
+           (match decode_ptr it (need 8) with
+            | None -> VInt 1L
+            | Some _ ->
+                mem_store it (need 8) U64 (VInt 0L);
+                let x = to_int64 (need 1) and y = to_int64 (need 2) in
+                let len = to_int64 (need 4) in
+                if x < 0L || x >= Int64.of_int s.Tui.cols
+                   || y < 0L || y >= Int64.of_int s.Tui.rows
+                then VInt 3L
+                else if len < 0L || len > 1048576L then VInt 1L
+                else if len > 0L && decode_ptr it (need 3) = None then VInt 1L
+                else begin
+                  let u32 i =
+                    Int64.to_int
+                      (Int64.logand (to_int64 (need i)) 0xFFFFFFFFL)
+                  in
+                  let text =
+                    bytes_of_ptr it (need 3) (Int64.to_int len)
+                  in
+                  let (rc, written) =
+                    Tui.write_text s (Int64.to_int x) (Int64.to_int y)
+                      text (u32 5) (u32 6) (u32 7)
+                  in
+                  mem_store it (need 8) U64 (VInt (Int64.of_int written));
+                  VInt (Int64.of_int rc)
+                end))
+  | "sa_std_tui_render" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s ->
+           (match decode_ptr it (need 3) with
+            | None -> VInt 1L
+            | Some _ ->
+                let out = Tui.render_peek s in
+                let need_len = String.length out in
+                mem_store it (need 3) U64 (VInt (Int64.of_int need_len));
+                let cap = to_int64 (need 2) in
+                if cap < 0L || cap < Int64.of_int need_len then VInt 9L
+                else if need_len > 0 && decode_ptr it (need 1) = None
+                then VInt 1L
+                else begin
+                  ignore (Tui.render s);
+                  (match decode_ptr it (need 1) with
+                   | Some (b, off) ->
+                       String.iteri
+                         (fun i ch ->
+                            mem_store it
+                              (VPtr (b, Int64.add off (Int64.of_int i)))
+                              U8 (VInt (Int64.of_int (Char.code ch))))
+                         out
+                   | None -> ());
+                  VInt 0L
+                end))
+  | "sa_std_tui_flush" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s -> VInt (Int64.of_int (Tui.flush s)))
+  | "sa_std_tui_feed" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s ->
+           let len = to_int64 (need 2) in
+           if len < 0L || len > 1048576L then VInt 1L
+           else if len > 0L && decode_ptr it (need 1) = None then VInt 1L
+           else
+             VInt
+               (Int64.of_int
+                  (Tui.feed s (bytes_of_ptr it (need 1) (Int64.to_int len)))))
+  | "sa_std_tui_poll_event" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s ->
+           (match decode_ptr it (need 2) with
+            | None -> VInt 1L
+            | Some (b, off) ->
+                let timeout_ms =
+                  let v = to_int64 (need 1) in
+                  if v > 2147483647L then 2147483647
+                  else if v < -2147483648L then -1
+                  else Int64.to_int v
+                in
+                let (rc, ev) = Tui.poll_event s timeout_ms in
+                let put i v =
+                  mem_store it (VPtr (b, Int64.add off (Int64.of_int (4 * i))))
+                    U32 (VInt (Int64.of_int v))
+                in
+                put 0 ev.Tui.kind; put 1 ev.Tui.code; put 2 ev.Tui.x;
+                put 3 ev.Tui.y; put 4 ev.Tui.mods; put 5 ev.Tui.button;
+                put 6 0; put 7 0;
+                VInt (Int64.of_int rc)))
   | "sa_coop_take_result" ->
       mem_store it (need 0) I32 (VInt 0L);
       VInt 1L

@@ -276,3 +276,12 @@ ASM http retry 已对齐 (wrapper+once 分流, 双路 mock 计数一致)。dtls 
 5. ~~ASM http retry~~ 已完成; ~~dtls ASM 原生 1.2~~ 已完成 (B1 ctx + B2 cookie/flight/accept/read/write/close);
    tree_sitter/keyring ASM probe (dlopen 语义, ASM 无 dlopen);
    quic/http3 待装包批准
+
+## ocaml-sci 扩展 (非 sci 对照口径)
+
+sa_std_tui 15 面 (supported/create/destroy/enter/leave/resize/size/
+clear/invalidate/set_cell/write_text/render/flush/feed/poll_event):
+sci sa_std 无此声明, 为用户令新增的内置 TUI 核心, interp+ASM
+双路真实现 (raw/alt screen/键鼠 SGR 1006/单元格 diff/真彩),
+supported 标志 15。不并入 1300 对照计数与上方 139 probe 清单。
+ABI 见 docs/TUI.md。
