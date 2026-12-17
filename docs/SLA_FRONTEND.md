@@ -586,8 +586,70 @@ constructs or unresolved imports, 0 test-fail.
   scalar borrow parameters, `&` parameters — 25
   fail-loud demos remain.
 
+## Unit 12 — closures (muse 61175)
+
+- Closure literals `|params| body` and `|| body` with an
+  expression body, mirroring the referee parser
+  (`parseClosureLiteral`; block bodies do not parse there
+  and reject loudly here).  Parameters are `name` or
+  `name: ty`; annotations and inferred parameter types are
+  limited to integer/bool/`f64`/string scalars, with
+  unannotated parameters taking the argument's type
+  (integer literals default to `i32`).
+- A closure may only be bound with `let` (including the
+  referee's `^` move marker on the literal and plain
+  `let g = f` aliases, referee `test_unit_closure_alias`
+  / `test_unit_lxxv_let_closure_in_test`) or called
+  directly (`(|x: int| x * 2)(21)`, referee #13).
+  Closures are not first-class in this subset: passing,
+  returning, storing, formatting, or otherwise using a
+  closure as a value rejects loudly, as do closure
+  reassignment and annotated closure bindings.
+- Calls inline the body at the call site, mirroring the
+  referee's `genClosureCall`: arguments evaluate in the
+  caller's environment, parameters bind to fresh slots,
+  and the body lowers over the definition-point
+  environment.  Scalar captures are pinned at the
+  definition point, so a closure observes assignments
+  made after its binding (and assignments the body makes
+  to captured scalars write through); array/aggregate/
+  Vec/map captures go through their fixed homes.  String
+  captures keep their definition-point text (string
+  assignment rebinds rather than writing a slot; the
+  corpus does not reassign captured strings).  Results
+  are integer/bool/`f64`/string/void; aggregate, array,
+  Vec, map/set, and closure results reject loudly.
+  Inline expansion is capped at depth 64.  The referee's
+  once/move closure discipline is not modelled beyond
+  accepting the `^` marker.
+- The parser also accepts the referee corpus's trailing
+  `};` after function declarations (rosetta demos).
+- Tests: `test/test_sla.ml` unit-12 section (34 cases:
+  scalar/array captures with later-assignment visibility,
+  zero/multi/unannotated parameters, string and float
+  closures, aliases and move markers, nested IIFEs,
+  closure-calling-closure, loop captures, captured
+  assignment, and the first-class-use negatives);
+  referee differential (`sla-differential-unit12.py`):
+  the 6 closure demos (20, 57, 77, 99, 164, 206) join
+  Arm A stdout-asserted, rosetta `08_closures` joins the
+  rosetta arm (stdout `15`, main exit 15), referee
+  `tests/` closure cases run verbatim in Arm E
+  (`test_unit_closures`, `test_unit_iife_direct`,
+  `test_unit_closure_alias`,
+  `test_unit_lxxv_let_closure_in_test` pass); full-corpus
+  scan 906/925 pass (unit 11: 900, +6 exactly the
+  closure targets), 0 test-failures, 0 regressions.
+- Still loudly rejected: generics and generic
+  `Option`/`Result` values (7), unsuffixed literals that
+  overflow `i32` (5), string switch patterns (2), string
+  comparison, const arrays, string arrays, `|=` and
+  chained assignment (5 singletons), first-class closure
+  values, scalar borrow parameters, `&` parameters — 19
+  fail-loud demos remain.
+
 ## Next units (planned)
 
-12. Closures; string ordering/switch; generics and generic
+13. String ordering/switch; generics and generic
     `Option`/`Result` values.
-13. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.
+14. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.

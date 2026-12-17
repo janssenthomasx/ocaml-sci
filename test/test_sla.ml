@@ -2474,6 +2474,155 @@ let test_unit11 () =
      fn main() -> i32 { return 0; }"
     "borrow parameters (&name)"
 
+let test_unit12 () =
+  expect_run_stdout "closure scalar capture"
+    "fn main() -> i32 { let offset = 5; \
+     let add_offset = |x: int| x + offset; \
+     println(\"{}\", add_offset(10)); return 0; }"
+    0 "15\n";
+  expect_run_stdout "closure capture sees later assignment"
+    "fn main() -> i32 { let offset = 5; \
+     let add_offset = |x: int| x + offset; offset = 7; \
+     println(\"{}\", add_offset(10)); return 0; }"
+    0 "17\n";
+  expect_run_stdout "closure zero params and iife"
+    "fn main() -> i32 { let answer = || 42; \
+     println(\"{},{}\", answer(), (|x: int| x * 2)(21)); \
+     return 0; }"
+    0 "42,42\n";
+  expect_run_stdout "closure bool result in loop"
+    "fn main() -> i32 { let a = [3, 12, 7]; \
+     let big = |x: int| x > 10; let found = -1; \
+     for i in 0..3 { if big(a[i]) { found = i; } } \
+     println(\"{}\", found); return 0; }"
+    0 "1\n";
+  expect_run_stdout "closure multi param"
+    "fn main() -> i32 { let add = |left: int, right: int| left + right; \
+     println(\"{}\", add(19, 23)); return 0; }"
+    0 "42\n";
+  expect_run_stdout "closure unannotated param"
+    "fn main() -> i32 { let inc = |x| x + 1; \
+     println(\"{}\", inc(41)); return 0; }"
+    0 "42\n";
+  expect_run_stdout "closure array capture"
+    "fn main() -> i32 { let a = [1, 2, 3, 4]; \
+     let dbl_at = |i: int| a[i] * 2; a[3] = 10; \
+     println(\"{}\", dbl_at(3)); return 0; }"
+    0 "20\n";
+  expect_run_stdout "closure nested iife captures outer param"
+    "fn main() -> i32 { \
+     println(\"{}\", (|x: int| (|y: int| x + y)(5))(10)); \
+     return 0; }"
+    0 "15\n";
+  expect_run_stdout "closure alias"
+    "fn main() -> i32 { let f = |x: int| x + 1; let g = f; \
+     println(\"{},{}\", f(1), g(41)); return 0; }"
+    0 "2,42\n";
+  expect_run_stdout "move closure let"
+    "fn main() -> i32 { let f = ^|x: int| x + 1; \
+     let g = ^|| 42; println(\"{},{}\", f(1), g()); return 0; }"
+    0 "2,42\n";
+  expect_run_stdout "closure calls closure"
+    "fn main() -> i32 { let inc = |x: int| x + 1; \
+     let twice = |x: int| inc(inc(x)); \
+     println(\"{}\", twice(40)); return 0; }"
+    0 "42\n";
+  expect_run_stdout "closure param shadows capture"
+    "fn main() -> i32 { let x = 100; let f = |x: int| x + 1; \
+     println(\"{},{}\", f(1), x); return 0; }"
+    0 "2,100\n";
+  expect_run_stdout "closure string param and result"
+    "fn main() -> i32 { let shout = |s: string| s + \"!\"; \
+     println(\"{}\", shout(\"hi\")); return 0; }"
+    0 "hi!\n";
+  expect_run_stdout "closure unannotated string param"
+    "fn main() -> i32 { let n = |s| len(s); \
+     println(\"{}\", n(\"abcd\")); return 0; }"
+    0 "4\n";
+  expect_run_stdout "closure float"
+    "fn main() -> i32 { let dbl = |x: f64| x * 2.0; \
+     println(\"{}\", dbl(2.25)); return 0; }"
+    0 "4.5\n";
+  expect_run_stdout "closure void body"
+    "fn main() -> i32 { let p = || println(\"hi\"); p(); \
+     return 0; }"
+    0 "hi\n";
+  expect_run_stdout "closure assigns captured scalar"
+    "fn main() -> i32 { let n = 0; \
+     let set = |x: int| if x > 0 { n = x; n } else { n }; \
+     println(\"{},{}\", set(5), n); return 0; }"
+    0 "5,5\n";
+  expect_run_stdout "closure in loop captures loop var"
+    "fn main() -> i32 { let total = 0; \
+     for i in 0..3 { let f = |x: int| x + i; \
+     total = total + f(10); } \
+     println(\"{}\", total); return 0; }"
+    0 "33\n";
+  expect_run_stdout "closure defined and called in fn"
+    "fn compute() -> i32 { let base = 40; \
+     let add = |x: int| x + base; return add(2); } \
+     fn main() -> i32 { println(\"{}\", compute()); return 0; }"
+    0 "42\n";
+  expect_tests_pass "closure in test block"
+    "fn main() -> i32 { return 0; } \
+     @test \"closure\"() { let f = ^|| 42; \
+     if f() != 42 { panic(1); }; };"
+    1;
+  expect_sla_error "reject closure as argument"
+    "fn g(x: i32) -> i32 { return x; } \
+     fn main() -> i32 { let f = |x: int| x; return g(f); }"
+    "used as a value";
+  expect_sla_error "reject closure literal as argument"
+    "fn g(x: i32) -> i32 { return x; } \
+     fn main() -> i32 { return g(|x: int| x); }"
+    "may only appear as a let binding";
+  expect_sla_error "reject closure return"
+    "fn make() -> i32 { return |x: int| x; } \
+     fn main() -> i32 { return 0; }"
+    "may only appear as a let binding";
+  expect_sla_error "reject bare closure value"
+    "fn main() -> i32 { let f = |x: int| x; f; return 0; }"
+    "used as a value";
+  expect_sla_error "reject closure block body"
+    "fn main() -> i32 { let f = |x: int| { x }; return f(1); }"
+    "closure block bodies";
+  expect_sla_error "reject closure aggregate param"
+    "fn main() -> i32 { let f = |a: [int; 2]| a[0]; \
+     return 0; }"
+    "closure parameters are integer/bool/float/string";
+  expect_sla_error "reject closure aggregate result"
+    "fn main() -> i32 { let f = || [1, 2]; \
+     let a = f(); return a[0]; }"
+    "closure result of type";
+  expect_sla_error "reject closure arity mismatch"
+    "fn main() -> i32 { let f = |x: int| x; \
+     return f(1, 2); }"
+    "closure expects 1 arguments";
+  expect_sla_error "reject closure reassignment"
+    "fn main() -> i32 { let f = |x: int| x; \
+     f = |x: int| x + 1; return f(1); }"
+    "cannot assign to closure binding";
+  expect_sla_error "reject closure in array literal"
+    "fn main() -> i32 { let a = [|x: int| x]; return 0; }"
+    "arrays of";
+  expect_sla_error "reject closure annotation"
+    "fn main() -> i32 { let f: i32 = |x: int| x; \
+     return f(1); }"
+    "cannot carry a type annotation";
+  expect_sla_error "reject closure duplicate param"
+    "fn main() -> i32 { let f = |x: int, x: int| x; \
+     return f(1, 2); }"
+    "duplicate closure parameter";
+  expect_sla_error "reject closure result stored in field"
+    "struct B { n: i32 } \
+     fn main() -> i32 { let f = |x: int| x; \
+     let b = B { n: f }; return b.n; }"
+    "used as a value";
+  expect_sla_error "reject closure binary operand"
+    "fn main() -> i32 { let f = |x: int| x; \
+     return f + 1; }"
+    "used as a value"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -2490,5 +2639,6 @@ let () =
       test_unit9 ();
       test_unit10 ();
       test_unit11 ();
+      test_unit12 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1

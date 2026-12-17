@@ -143,6 +143,17 @@ type ctx = {
   (* borrow ([^]) parameter names of the function currently
      being lowered (unit 11); cleared at each function entry *)
   borrow_params : (string, unit) Hashtbl.t;
+  (* closure bindings (unit 12): binding register ->
+     (parameters, body, definition-point environment).
+     Calls inline the body over the definition environment
+     with parameters bound to fresh slots, mirroring the
+     referee's genClosureCall expansion. *)
+  closure_lits :
+    (string,
+     closure_param list * expr * (string * (string * ty * bool)) list)
+    Hashtbl.t;
+  (* inline expansion depth guard (unit 12) *)
+  mutable closure_depth : int;
 }
 
 let emit ctx line =
@@ -209,6 +220,10 @@ let rec ty_name = function
   | Set_ty (kind, key) ->
       Printf.sprintf "%s<%s>" (coll_kind_name false kind)
         (coll_key_name !key)
+  | Closure_ty (params, ret) ->
+      Printf.sprintf "|%s| -> %s"
+        (String.concat ", " (List.map ty_name params))
+        (ty_name ret)
 
 let is_aggregate_ty = function
   | Struct_ty _ | Enum_ty _ -> true
@@ -360,6 +375,10 @@ let build_layouts (prog : program) :
         (el.el_size, 8)
     | Vec_ty _ -> scalar_size_align span ty
     | Map_ty _ | Set_ty _ -> scalar_size_align span ty
+    | Closure_ty _ ->
+        err span
+          "closure values have no storage layout in sla unit \
+           12 (closures cannot be struct/enum fields)"
   and compute_struct visiting span name =
     match Hashtbl.find_opt structs name with
     | Some sl -> sl
@@ -1174,7 +1193,46 @@ let lookup_env span env name =
   | Some v -> v
   | None -> err span (Printf.sprintf "undefined variable '%s'" name)
 
-let rec static_ty ctx env (e : expr) : ty option =
+(* Closure parameter types (unit 12): the annotation when
+   written, else the argument's static type, else [i32]
+   (the integer-literal default).  [args] is [None] when
+   typing a literal outside a call. *)
+let rec closure_param_tys ctx env (params : closure_param list)
+    (args : expr list option) : ty list =
+  List.mapi
+    (fun i (p : closure_param) ->
+       match p.cpty with
+       | Some ty -> ty
+       | None ->
+           (match args with
+            | Some args when i < List.length args ->
+                (match static_ty ctx env (List.nth args i) with
+                 | Some (Prim _ as t) -> t
+                 | _ -> Prim Sa_types.I32)
+            | _ -> Prim Sa_types.I32))
+    params
+
+(* Static type of a closure literal (unit 12): parameter
+   types as above, result type from the body's static type
+   under the parameter bindings (defaulting to [i32] when
+   the body type is not statically known; the lowering
+   computes the real result type from the lowered body). *)
+and closure_static_ty ctx env (params : closure_param list)
+    (args : expr list option) (body : expr) : ty =
+  let ptys = closure_param_tys ctx env params args in
+  let env' =
+    List.map2 (fun (p : closure_param) ty -> (p.cpname, ("", ty, false)))
+      params ptys
+    @ env
+  in
+  let ret =
+    match static_ty ctx env' body with
+    | Some t -> t
+    | None -> Prim Sa_types.I32
+  in
+  Closure_ty (ptys, ret)
+
+and static_ty ctx env (e : expr) : ty option =
   match e.edesc with
   | Int_lit (_, suf) -> Option.map (fun t -> Prim t) suf
   | Float_lit _ -> Some (Prim Sa_types.F64)
@@ -1191,10 +1249,28 @@ let rec static_ty ctx env (e : expr) : ty option =
   | Call ("println", _) -> Some (Prim Sa_types.Void)
   | Call ("format", _) -> Some (Prim Sa_types.Ptr)
   | Call ("len", _) -> Some (Prim Sa_types.I32)
-  | Call (name, _) ->
-      (match Hashtbl.find_opt ctx.sigs name with
-       | Some f -> Some f.ret_ty
-       | None -> None)
+  | Call (name, args) ->
+      (match List.assoc_opt name env with
+       | Some (reg, Closure_ty _, _) ->
+           (match Hashtbl.find_opt ctx.closure_lits reg with
+            | Some (params, body, denv) ->
+                (match closure_static_ty ctx denv params (Some args) body with
+                 | Closure_ty (_, ret) -> Some ret
+                 | _ -> None)
+            | None -> None)
+       | _ ->
+           (match Hashtbl.find_opt ctx.sigs name with
+            | Some f -> Some f.ret_ty
+            | None -> None))
+  | Closure (params, body) ->
+      Some (closure_static_ty ctx env params None body)
+  | Apply (callee, args) ->
+      (match callee.edesc with
+       | Closure (params, body) ->
+           (match closure_static_ty ctx env params (Some args) body with
+            | Closure_ty (_, ret) -> Some ret
+            | _ -> None)
+       | _ -> None)
   | Binary (op, a, b) ->
       (match op with
        | Eq | Ne | Lt | Le | Gt | Ge | And | Or -> Some (Prim Sa_types.I1)
@@ -1352,6 +1428,14 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
       (match List.assoc_opt name env with
        | Some (reg, ty, _pinned) ->
            (match ty with
+            | Closure_ty _ ->
+                err e.espan
+                  (Printf.sprintf
+                     "closure '%s' used as a value; closures in \
+                      sla unit 12 may only be called or bound \
+                      with a plain let alias (they cannot be \
+                      passed, returned, or stored)"
+                     name)
             | Prim Sa_types.Ptr -> (Imm reg, ty)
             | _ -> (Reg reg, ty))
        | None ->
@@ -1428,6 +1512,23 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
       lower_assoc_call ctx env ~expected e tname mname args
   | Match_expr (scrut, arms) -> lower_match ctx env ~expected e scrut arms
   | Switch_expr (scrut, cases) -> lower_switch ctx env e scrut cases
+  | Closure _ ->
+      err e.espan
+        "a closure literal in sla unit 12 may only appear as \
+         a let binding or be called directly; closures cannot \
+         be passed, returned, or stored"
+  | Apply (callee, args) ->
+      (match callee.edesc with
+       | Closure (params, body) ->
+           lower_closure_call ctx env e params body env args
+       | _ ->
+           err e.espan
+             "only a closure literal can be called directly \
+              in sla unit 12")
+  | Borrow { edesc = Closure _; _ } ->
+      err e.espan
+        "a move closure (^|x| ...) in sla unit 12 may only \
+         appear as a let binding or be called directly"
   | Borrow _ ->
       (* Call arguments against [^] parameters are intercepted
          in [lower_arg] before reaching generic lowering. *)
@@ -1534,7 +1635,7 @@ and string_operand ctx env (e : expr) : string * string =
            err e.espan
              "expected a string field (a struct field of type \
               ptr/string) in sla unit 7")
-  | Call _ | Method_call _ | Assoc_call _ | Binary (Add, _, _) ->
+  | Call _ | Apply _ | Method_call _ | Assoc_call _ | Binary (Add, _, _) ->
       (* Computed strings ([format(...)], templates desugared to
          [format], [+]-concatenation) and string-returning calls
          lower to a ptr register whose length is registered in
@@ -1837,6 +1938,10 @@ and vec_check_elem ctx span elem =
   | Map_ty _ | Set_ty _ ->
       err span
         "Vec of maps/sets is not in the sla unit 10 subset"
+  | Closure_ty _ ->
+      err span
+        "Vec of closures is not in the sla unit 12 subset \
+         (closures cannot be stored)"
 
 and vec_elem_stride ctx span elem =
   vec_check_elem ctx span elem;
@@ -1847,6 +1952,7 @@ and vec_elem_stride ctx span elem =
   | Vec_ty _ -> 24
   | Array_ty _ -> err span "internal: vec stride of an array element"
   | Map_ty _ | Set_ty _ -> err span "internal: vec stride of a map/set element"
+  | Closure_ty _ -> err span "internal: vec stride of a closure element"
 
 and vec_home_alloc ctx =
   let home = fresh_reg ctx in
@@ -1882,6 +1988,7 @@ and vec_copy_elem ctx span dst src elem =
   | Vec_ty inner -> vec_copy_into ctx span dst src inner
   | Array_ty _ -> err span "internal: vec copy of an array element"
   | Map_ty _ | Set_ty _ -> err span "internal: vec copy of a map/set element"
+  | Closure_ty _ -> err span "internal: vec copy of a closure element"
 
 (* Runtime element-copy loop: copy [n] elements of [elem] from
    [src_buf] to [dst_buf]. *)
@@ -2057,6 +2164,10 @@ and lower_vec_index_read ctx env (e : expr) target idx elem
       err e.espan "Vec of fixed arrays is not in the sla unit 8 subset"
   | Map_ty _ | Set_ty _ ->
       err e.espan "Vec of maps/sets is not in the sla unit 10 subset"
+  | Closure_ty _ ->
+      err e.espan
+        "Vec of closures is not in the sla unit 12 subset \
+         (closures cannot be stored)"
 
 (* [v.push(x)]: the argument is materialised first (it may
    read [v] itself), then the buffer grows if full, then the
@@ -2105,6 +2216,10 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
         err arg.espan "Vec of fixed arrays is not in the sla unit 8 subset"
     | Map_ty _ | Set_ty _ ->
         err arg.espan "Vec of maps/sets is not in the sla unit 10 subset"
+    | Closure_ty _ ->
+        err arg.espan
+          "Vec of closures is not in the sla unit 12 subset \
+           (closures cannot be stored)"
   in
   (* Grow if full: new capacity is max(4, 2*cap). *)
   let len = vec_load_len ctx home in
@@ -2173,6 +2288,10 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
         err e.espan "Vec of fixed arrays is not in the sla unit 8 subset"
     | Map_ty _ | Set_ty _ ->
         err e.espan "Vec of maps/sets is not in the sla unit 10 subset"
+    | Closure_ty _ ->
+        err e.espan
+          "Vec of closures is not in the sla unit 12 subset \
+           (closures cannot be stored)"
   in
   let result_slot =
     match elem with
@@ -2762,6 +2881,10 @@ and vec_elem_eq ctx span a_addr b_addr elem : string =
       err span "Vec of fixed arrays is not in the sla unit 8 subset"
   | Map_ty _ | Set_ty _ ->
       err span "Vec of maps/sets is not in the sla unit 10 subset"
+  | Closure_ty _ ->
+      err span
+        "Vec of closures is not in the sla unit 12 subset \
+         (closures cannot be stored)"
 
 and vec_content_eq ctx span a_home b_home elem : string =
   let stride = vec_elem_stride ctx span elem in
@@ -2983,6 +3106,10 @@ and store_value_at ctx env span home off fty (value : expr) =
   | Map_ty _ | Set_ty _ ->
       err span
         "map/set fields are not in the sla unit 10 subset"
+  | Closure_ty _ ->
+      err span
+        "closure fields are not in the sla unit 12 subset \
+         (closures cannot be stored)"
 
 and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
   let sl = struct_layout ctx e.espan name in
@@ -3109,7 +3236,11 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
                 (Reg (addr_of ctx home off), fty)
             | Map_ty _ | Set_ty _ ->
                 err e.espan
-                  "map/set fields are not in the sla unit 10 subset"))
+                  "map/set fields are not in the sla unit 10 subset"
+            | Closure_ty _ ->
+                err e.espan
+                  "closure fields are not in the sla unit 12 \
+                   subset (closures cannot be stored)"))
   | Some (Enum_ty ename) ->
       err e.espan
         (Printf.sprintf
@@ -3192,6 +3323,10 @@ and lower_arg ctx env (p : param) arg : string list =
   | Map_ty _ | Set_ty _ ->
       err arg.espan
         "map/set parameters are not in the sla unit 10 subset          (generic parameter annotations are outside the subset)"
+  | Closure_ty _ ->
+      err arg.espan
+        "closure parameters are not in the sla unit 12 \
+         subset (closures cannot be passed)"
   | Prim Sa_types.Ptr ->
       let (t, l) = string_operand ctx env arg in
       [ borrow_text t; l ]
@@ -3273,6 +3408,149 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
       let r = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = %s" r call_text);
       (Reg r, f.ret_ty)
+
+(* Closure parameter annotations in this subset (unit 12):
+   integer/bool/float/string scalars only. *)
+and validate_closure_params span (params : closure_param list) =
+  List.iter
+    (fun (p : closure_param) ->
+       match p.cpty with
+       | None -> ()
+       | Some (Prim t)
+         when is_integer_ty t || is_float_ty t || t = Sa_types.I1
+              || t = Sa_types.Ptr -> ()
+       | Some (Prim Sa_types.F32) ->
+           err span
+             (Printf.sprintf
+                "closure parameter '%s' has type f32; f32 is \
+                 not in the sla unit 9 subset (floats are f64)"
+                p.cpname)
+       | Some ty ->
+           err span
+             (Printf.sprintf
+                "closure parameter '%s' has type %s; closure \
+                 parameters are integer/bool/float/string in \
+                 sla unit 12"
+                p.cpname (ty_name ty)))
+    params
+
+(* Inline closure call (unit 12), mirroring the referee's
+   genClosureCall: arguments are evaluated in the caller's
+   environment, parameters bind to fresh slots, and the body
+   is lowered over the definition-point environment ([denv])
+   with the parameters in front.  Scalar captures were
+   pinned at the definition point, so body reads observe
+   assignments made after the binding, as the referee's
+   expansion-point resolution does.  Results are limited to
+   scalar/string/void values. *)
+and lower_closure_call ctx env (e : expr)
+    (params : closure_param list) (body : expr) (denv : env) args
+    : operand * ty =
+  if List.length args <> List.length params then
+    err e.espan
+      (Printf.sprintf "closure expects %d arguments, got %d"
+         (List.length params) (List.length args));
+  validate_closure_params e.espan params;
+  if ctx.closure_depth >= 64 then
+    err e.espan
+      "closure expansion nested too deeply in sla unit 12 \
+       (inline expansion limit 64)";
+  ctx.closure_depth <- ctx.closure_depth + 1;
+  let bind_param (p : closure_param) arg =
+    let annotated =
+      match p.cpty with
+      | Some (Prim t) -> Some t
+      | _ -> None
+    in
+    let string_arg =
+      match annotated with
+      | Some Sa_types.Ptr -> true
+      | Some _ -> false
+      | None ->
+          (match static_ty ctx env arg with
+           | Some (Prim Sa_types.Ptr) -> true
+           | _ -> false)
+    in
+    if string_arg then begin
+      let (text, len_text) = string_operand ctx env arg in
+      Hashtbl.replace ctx.str_lens text len_text;
+      (p.cpname, (text, Prim Sa_types.Ptr, false))
+    end else begin
+      let expected = Option.map (fun t -> Prim t) annotated in
+      let (opnd, aty) = lower_expr ctx env ~expected arg in
+      let pty =
+        match annotated with Some t -> Prim t | None -> aty
+      in
+      match pty with
+      | Prim Sa_types.Ptr ->
+          let text = operand_text opnd in
+          (match Hashtbl.find_opt ctx.str_lens text with
+           | Some _ -> (p.cpname, (text, Prim Sa_types.Ptr, false))
+           | None ->
+               err arg.espan
+                 (Printf.sprintf
+                    "argument for closure parameter '%s' is a \
+                     string without a known length in sla \
+                     unit 12"
+                    p.cpname))
+      | Prim t when is_integer_ty t || is_float_ty t || t = Sa_types.I1 ->
+          let opnd = coerce ctx arg.espan opnd aty pty in
+          ctx.reg_counter <- ctx.reg_counter + 1;
+          let reg = Printf.sprintf "%s_%d" p.cpname ctx.reg_counter in
+          let v = copy_operand ctx arg.espan opnd t in
+          (match v with
+           | Imm txt ->
+               emit ctx
+                 (Printf.sprintf "%s = %s as %s" reg txt (prim_name t))
+           | Reg r ->
+               if r <> reg then emit ctx (Printf.sprintf "%s = %s" reg r));
+          (p.cpname, (reg, pty, false))
+      | _ ->
+          err arg.espan
+            (Printf.sprintf
+               "argument for closure parameter '%s' has type \
+                %s; closure parameters are \
+                integer/bool/float/string in sla unit 12"
+               p.cpname (ty_name aty))
+    end
+  in
+  let bindings =
+    List.rev
+      (List.fold_left2
+         (fun acc p arg -> bind_param p arg :: acc)
+         [] params args)
+  in
+  let body_env = bindings @ denv in
+  let result =
+    match static_ty ctx body_env body with
+    | Some (Prim Sa_types.Ptr) ->
+        let (text, len_text) = string_operand ctx body_env body in
+        Hashtbl.replace ctx.str_lens text len_text;
+        (Imm text, Prim Sa_types.Ptr)
+    | _ ->
+        let (opnd, rty) = lower_expr ctx body_env ~expected:None body in
+        (match rty with
+         | Prim Sa_types.Ptr ->
+             let text = operand_text opnd in
+             if Hashtbl.mem ctx.str_lens text then (opnd, rty)
+             else
+               err e.espan
+                 "closure string result lost its length in \
+                  sla unit 12"
+         | Prim Sa_types.Void -> (Imm "0", Prim Sa_types.Void)
+         | Prim t
+           when is_integer_ty t || is_float_ty t || t = Sa_types.I1 ->
+             (opnd, rty)
+         | _ ->
+             err e.espan
+               (Printf.sprintf
+                  "closure result of type %s is not in the sla \
+                   unit 12 subset (closure results are \
+                   integer/bool/float/string/void)"
+                  (ty_name rty)))
+  in
+  ctx.closure_depth <- ctx.closure_depth - 1;
+  result
 
 and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
   (* Fused [v.pop().unwrap()] (the referee's DIAG fix-4
@@ -3934,6 +4212,18 @@ and lower_format_print ctx env span (fmt : string) (args : expr list) =
     pieces
 
 and lower_call ctx env ~expected (e : expr) name args =
+  match List.assoc_opt name env with
+  | Some (reg, Closure_ty _, _) ->
+      (* A closure binding shadows function names (unit 12). *)
+      (match Hashtbl.find_opt ctx.closure_lits reg with
+       | Some (params, body, denv) ->
+           lower_closure_call ctx env e params body denv args
+       | None ->
+           err e.espan
+             (Printf.sprintf
+                "internal: closure binding '%s' has no literal"
+                name))
+  | _ ->
   if name = "println" then begin
     let newline () =
       let nl = string_const ctx "\n" in
@@ -4530,6 +4820,11 @@ and make_result_slot ctx span result_ty string_buf_size =
             result_ty)
   | Vec_ty elem -> `Vec (vec_home_alloc ctx, elem)
   | Map_ty _ | Set_ty _ -> `Coll (vec_home_alloc ctx, result_ty)
+  | Closure_ty _ ->
+      err span
+        "a branch producing a closure is not in the sla \
+         unit 12 subset (closures cannot be stored or \
+         returned)"
 
 and result_operand = function
   | `Scalar (r, t) -> (Reg r, Prim t)
@@ -4900,6 +5195,10 @@ and bind_payload_field ctx env span home fty off bname =
       (bname, (dst, fty, true)) :: env
   | Map_ty _ | Set_ty _ ->
       err span "map/set payload fields are not in the sla unit 10 subset"
+  | Closure_ty _ ->
+      err span
+        "closure payload fields are not in the sla unit 12 \
+         subset (closures cannot be stored)"
 
 and bind_match_arm ctx env home el (arm : match_arm) =
   match arm.pat.pdesc with
@@ -5359,6 +5658,93 @@ and lower_switch ctx env (e : expr) scrut cases : operand * ty =
    (not shadowed by a [let] inside [b]): the loop-carried set.
    These must be pinned to one slot before the loop head so back
    edges observe current values. *)
+(* Scalar variables captured by a closure body (unit 12):
+   free [Ident] uses resolving to integer/bool/float
+   bindings in [env].  These are pinned at the definition
+   point so the inlined body observes later assignments,
+   matching the referee's expansion-point capture
+   resolution.  Aggregate/array/Vec/map homes are fixed
+   pointers and need no pinning; string captures keep
+   their definition-point text (string assignment rebinds
+   rather than writing a slot). *)
+and free_scalar_captures (env : env) (params : closure_param list)
+    (body : expr) : string list =
+  let acc = ref [] in
+  let note bound name =
+    if not (List.mem name bound) then
+      match List.assoc_opt name env with
+      | Some (_, Prim t, _)
+        when is_integer_ty t || is_float_ty t || t = Sa_types.I1 ->
+          if not (List.mem name !acc) then acc := name :: !acc
+      | _ -> ()
+  in
+  let rec walk_block bound (b : block) =
+    let bound = List.fold_left walk_stmt bound b.stmts in
+    (match b.tail with Some e -> walk_expr bound e | None -> ())
+  and walk_stmt bound (s : stmt) =
+    match s.sdesc with
+    | Let (n, _, v) -> walk_expr bound v; n :: bound
+    | Place_assign (place, _, v) ->
+        walk_expr bound place; walk_expr bound v; bound
+    | Return (Some e) -> walk_expr bound e; bound
+    | Return None | Break | Continue -> bound
+    | Expr_stmt e -> walk_expr bound e; bound
+    | Block_stmt b -> walk_block bound b; bound
+    | While (c, b) -> walk_expr bound c; walk_block bound b; bound
+    | For (n, lo, hi, b) ->
+        walk_expr bound lo; walk_expr bound hi;
+        walk_block (n :: bound) b; bound
+  and walk_expr bound (e : expr) =
+    match e.edesc with
+    | Ident name -> note bound name
+    | Closure (ps, b) ->
+        walk_expr (List.map (fun (p : closure_param) -> p.cpname) ps @ bound) b
+    | Apply (callee, args) ->
+        walk_expr bound callee; List.iter (walk_expr bound) args
+    | Borrow inner -> walk_expr bound inner
+    | If_expr (c, t, el) ->
+        walk_expr bound c;
+        walk_block bound t;
+        (match el with Some b -> walk_block bound b | None -> ())
+    | Match_expr (scrut, arms) ->
+        walk_expr bound scrut;
+        List.iter
+          (fun (arm : match_arm) ->
+             let bindings =
+               match arm.pat.pdesc with
+               | PEnum (_, _, bs) -> bs
+               | PWildcard -> []
+             in
+             let bound' = bindings @ bound in
+             (match arm.guard with
+              | Some g -> walk_expr bound' g
+              | None -> ());
+             walk_block bound' arm.body)
+          arms
+    | Switch_expr (scrut, cases) ->
+        walk_expr bound scrut;
+        List.iter (fun c -> walk_block bound c.sbody) cases
+    | Binary (_, a, b) -> walk_expr bound a; walk_expr bound b
+    | Unary (_, e') -> walk_expr bound e'
+    | Cast (e', _) -> walk_expr bound e'
+    | Call (_, args) -> List.iter (walk_expr bound) args
+    | Method_call (recv, _, args) ->
+        walk_expr bound recv; List.iter (walk_expr bound) args
+    | Assoc_call (_, _, args) -> List.iter (walk_expr bound) args
+    | Field (base, _) -> walk_expr bound base
+    | Struct_lit (_, fields, update) ->
+        List.iter (fun (_, v) -> walk_expr bound v) fields;
+        (match update with Some b -> walk_expr bound b | None -> ())
+    | Enum_lit (_, _, fields) ->
+        List.iter (fun (_, v) -> walk_expr bound v) fields
+    | Array_lit elems -> List.iter (walk_expr bound) elems
+    | Array_repeat (v, _) -> walk_expr bound v
+    | Index (t, i) -> walk_expr bound t; walk_expr bound i
+    | _ -> ()
+  in
+  walk_expr (List.map (fun (p : closure_param) -> p.cpname) params) body;
+  !acc
+
 and collect_carried env (b : block) : string list =
   let acc = ref [] in
   let rec walk_block locals (b : block) =
@@ -5428,6 +5814,14 @@ and collect_carried env (b : block) : string list =
     | Array_lit elems -> List.iter (walk_expr locals) elems
     | Array_repeat (v, _) -> walk_expr locals v
     | Index (t, i) -> walk_expr locals t; walk_expr locals i
+    | Closure (ps, body) ->
+        walk_expr
+          (List.map (fun (p : closure_param) -> p.cpname) ps @ locals)
+          body
+    | Apply (callee, args) ->
+        walk_expr locals callee; List.iter (walk_expr locals) args
+    | Borrow inner -> walk_expr locals inner
+    | Cast (e', _) -> walk_expr locals e'
     | _ -> ()
   in
   walk_block [] b;
@@ -5492,6 +5886,10 @@ and body_has_continue (b : block) : bool =
     | Array_lit elems -> List.exists in_expr elems
     | Array_repeat (v, _) -> in_expr v
     | Index (t, i) -> in_expr t || in_expr i
+    | Closure (_, body) -> in_expr body
+    | Apply (callee, args) -> in_expr callee || List.exists in_expr args
+    | Borrow inner -> in_expr inner
+    | Cast (e', _) -> in_expr e'
     | _ -> false
   in
   in_block b
@@ -5611,6 +6009,45 @@ and lower_string_return ctx env (e : expr) =
 
 and lower_stmt ctx env (s : stmt) : env * bool =
   match s.sdesc with
+  | Let (name, ann, value)
+    when (match value.edesc with
+          | Closure _ -> true
+          | Borrow { edesc = Closure _; _ } -> true
+          | Ident src ->
+              (match List.assoc_opt src env with
+               | Some (_, Closure_ty _, _) -> true
+               | _ -> false)
+          | _ -> false) ->
+      (* Closure binding (unit 12): no SA instruction; the
+         literal and its definition-point environment are
+         recorded under a fresh binding register, with
+         scalar captures pinned so later assignments write
+         through.  A plain [let g = f] alias shares the
+         same literal; a [^] move marker on the literal is
+         accepted as in the referee. *)
+      (match ann with
+       | Some _ ->
+           err s.sspan
+             "closure bindings cannot carry a type \
+              annotation in sla unit 12"
+       | None -> ());
+      (match value.edesc with
+       | Ident src ->
+           let (reg, ty, _pinned) = lookup_env s.sspan env src in
+           ((name, (reg, ty, false)) :: env, false)
+       | Closure (params, body)
+       | Borrow { edesc = Closure (params, body); _ } ->
+           validate_closure_params s.sspan params;
+           let captured = free_scalar_captures env params body in
+           let denv = pin_env env captured in
+           ctx.reg_counter <- ctx.reg_counter + 1;
+           let reg =
+             Printf.sprintf "closure_%s_%d" name ctx.reg_counter
+           in
+           let ty = closure_static_ty ctx denv params None body in
+           Hashtbl.replace ctx.closure_lits reg (params, body, denv);
+           ((name, (reg, ty, false)) :: denv, false)
+       | _ -> err s.sspan "internal: closure binding shape")
   | Let (name, ann, value) ->
       let (opnd, ty) = lower_expr ctx env ~expected:ann value in
       let (opnd, ty) =
@@ -5631,6 +6068,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
         | _ -> (opnd, ty)
       in
       (match ty with
+       | Closure_ty _ ->
+           err s.sspan
+             "a closure value in sla unit 12 may only be \
+              bound directly from a closure literal or a \
+              plain let alias"
        | Prim Sa_types.Void -> err s.sspan "cannot bind a void value"
        | Prim Sa_types.Ptr ->
            (* String binding: the env reg is the string ptr operand
@@ -5727,6 +6169,15 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                        name)
             | Some _ -> ());
            let (old_reg, ty, pinned) = lookup_env s.sspan env name in
+           (match ty with
+            | Closure_ty _ ->
+                err s.sspan
+                  (Printf.sprintf
+                     "cannot assign to closure binding '%s' \
+                      in sla unit 12 (bind a new closure \
+                      with let instead)"
+                     name)
+            | _ -> ());
            (match compound with
             | Some op ->
                 (match ty with
@@ -5973,7 +6424,13 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                             if r <> reg then
                               emit ctx (Printf.sprintf "%s = %s" reg r));
                        ((name, (reg, ty, false)) :: env, false)
-                     end))
+                     end
+                 | Closure_ty _ ->
+                     err s.sspan
+                       (Printf.sprintf
+                          "cannot assign to closure binding \
+                           '%s' in sla unit 12"
+                          name)))
        | Field _ | Index _ ->
            let rec rooted (p : expr) =
              match p.edesc with
@@ -6108,7 +6565,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            emit_terminator ctx "return"
        | Some _, (Map_ty _ | Set_ty _) ->
            err s.sspan
-             "map/set return values are not in the sla unit 10               subset (generic return annotations are outside               the subset)");
+             "map/set return values are not in the sla unit 10               subset (generic return annotations are outside               the subset)"
+       | Some _, Closure_ty _ ->
+           err s.sspan
+             "closure return values are not in the sla unit \
+              12 subset (closures cannot be returned)");
       (env, true)
   | Expr_stmt e ->
       let (_opnd, _ty) = lower_expr ctx env ~expected:None e in
@@ -6236,7 +6697,11 @@ let lower_func ctx (f : func_decl) =
    | Vec_ty elem -> vec_check_elem ctx f.fspan elem
    | Map_ty _ | Set_ty _ ->
        err f.fspan
-         "map/set return values are not in the sla unit 10 subset");
+         "map/set return values are not in the sla unit 10 subset"
+   | Closure_ty _ ->
+       err f.fspan
+         "closure return values are not in the sla unit 12 \
+          subset (closures cannot be returned)");
   List.iter
     (fun (p : param) ->
        (match p.pty with
@@ -6246,7 +6711,11 @@ let lower_func ctx (f : func_decl) =
         | Vec_ty elem -> vec_check_elem ctx f.fspan elem
         | Map_ty _ | Set_ty _ ->
             err f.fspan
-              "map/set parameters are not in the sla unit 10 subset");
+              "map/set parameters are not in the sla unit 10 subset"
+        | Closure_ty _ ->
+            err f.fspan
+              "closure parameters are not in the sla unit 12 \
+               subset (closures cannot be passed)");
        if p.pborrow then
          match p.pty with
          | Prim Sa_types.Ptr | Array_ty _ | Struct_ty _ | Enum_ty _
@@ -6313,7 +6782,12 @@ let lower_func ctx (f : func_decl) =
                   [ Printf.sprintf "%s: ptr" p.pname ]
               | Map_ty _ | Set_ty _ ->
                   err f.fspan
-                    "map/set parameters are not in the sla unit                      10 subset")
+                    "map/set parameters are not in the sla unit                      10 subset"
+              | Closure_ty _ ->
+                  err f.fspan
+                    "closure parameters are not in the sla \
+                     unit 12 subset (closures cannot be \
+                     passed)")
            f.params)
   in
   if f.is_extern then begin
@@ -6358,6 +6832,10 @@ let lower_func ctx (f : func_decl) =
              err f.fspan
                "extern fn map/set parameters are not in the sla \
                 unit 10 subset"
+         | Closure_ty _ ->
+             err f.fspan
+               "extern fn closure parameters are not in the \
+                sla unit 12 subset"
          | Prim Sa_types.Ptr ->
              err f.fspan
                "extern fn string parameters are not in the sla \
@@ -6641,7 +7119,9 @@ let lower_program (prog : program) : string =
       need_print_i64 = false; need_print_u64 = false;
       need_print_bool = false; need_str_build = false;
       need_fmt_f64 = false; loops = [];
-      borrow_params = Hashtbl.create 8 }
+      borrow_params = Hashtbl.create 8;
+      closure_lits = Hashtbl.create 16;
+      closure_depth = 0 }
   in
   build_consts ctx prog;
   List.iter

@@ -364,10 +364,25 @@ and parse_postfix st =
              let args = parse_args st in
              expect_sym st Sla_lexer.R_paren "')'";
              loop { edesc = Call (name, args); espan = e.espan }
+         | Closure _ ->
+             (* Immediately-invoked closure literal (unit 12;
+                referee #13). *)
+             advance st;
+             let args = parse_args st in
+             expect_sym st Sla_lexer.R_paren "')'";
+             loop { edesc = Apply (e, args); espan = e.espan }
+         | Borrow ({ edesc = Closure _; _ } as lit) ->
+             (* [^|x| ...](args): the move marker on a directly
+                invoked literal. *)
+             advance st;
+             let args = parse_args st in
+             expect_sym st Sla_lexer.R_paren "')'";
+             loop { edesc = Apply (lit, args); espan = e.espan }
          | _ ->
              err st
-               "call target must be a function name, a method, or \
-                a Type::name associated function in sla unit 7")
+               "call target must be a function name, a method, a \
+                Type::name associated function, or a closure \
+                literal in sla unit 12")
     | Sla_lexer.Keyword "as" ->
         let sp = span st in
         advance st;
@@ -421,6 +436,37 @@ and parse_field_inits st ~allow_update =
   in
   loop ();
   (List.rev !fields, !update)
+
+(* Closure parameters (unit 12): [name] or [name: ty],
+   comma-separated, mirroring the referee parser (a missing
+   annotation is the referee's [infer] type). *)
+and parse_closure_params st =
+  let rec loop acc =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.Pipe -> List.rev acc
+    | _ ->
+        let name = expect_ident st "a closure parameter name" in
+        if List.exists (fun (p : closure_param) -> p.cpname = name) acc
+        then
+          err st
+            (Printf.sprintf "duplicate closure parameter '%s'" name);
+        let cpty =
+          if accept_sym st Sla_lexer.Colon then Some (parse_ty st)
+          else None
+        in
+        let acc = { cpname = name; cpty } :: acc in
+        if accept_sym st Sla_lexer.Comma then loop acc else List.rev acc
+  in
+  loop []
+
+(* A closure body is an expression (unit 12), as in the
+   referee parser; block bodies do not parse there and are
+   rejected loudly here. *)
+and parse_closure_body st =
+  match kind st with
+  | Sla_lexer.Symbol Sla_lexer.L_brace ->
+      unsupported st "closure block bodies (|x| { ... })"
+  | _ -> parse_expr st
 
 and parse_primary st =
   let sp = span st in
@@ -534,6 +580,21 @@ and parse_primary st =
                 let elems = rest [ first ] in
                 expect_sym st Sla_lexer.R_bracket "']' after array literal";
                 { edesc = Array_lit elems; espan = sp }))
+  | Sla_lexer.Symbol Sla_lexer.Pipe_pipe ->
+      (* [|| body]: zero-parameter closure (unit 12). *)
+      advance st;
+      let body = parse_closure_body st in
+      { edesc = Closure ([], body); espan = sp }
+  | Sla_lexer.Symbol Sla_lexer.Pipe ->
+      (* [|params| body] closure literal (unit 12).  In
+         primary position a leading [|] can only start a
+         closure; binary [|] is handled by [parse_binary]
+         after a left operand exists. *)
+      advance st;
+      let params = parse_closure_params st in
+      expect_sym st Sla_lexer.Pipe "'|' after closure parameters";
+      let body = parse_closure_body st in
+      { edesc = Closure (params, body); espan = sp }
   | Sla_lexer.Keyword "if" -> parse_if st
   | Sla_lexer.Keyword "match" -> parse_match st
   | Sla_lexer.Keyword "switch" -> parse_switch st
@@ -1237,8 +1298,15 @@ let parse_decl st =
       (match kind st with
        | Sla_lexer.Keyword "extern" ->
            advance st;
-           Func (parse_func st ~is_extern:true)
-       | Sla_lexer.Keyword "fn" -> Func (parse_func st ~is_extern:false)
+           let f = parse_func st ~is_extern:true in
+           ignore (accept_sym st Sla_lexer.Semicolon);
+           Func f
+       | Sla_lexer.Keyword "fn" ->
+           let f = parse_func st ~is_extern:false in
+           (* The referee corpus writes [};] after some
+              function declarations (rosetta demos). *)
+           ignore (accept_sym st Sla_lexer.Semicolon);
+           Func f
        | Sla_lexer.Keyword "struct" -> parse_struct_decl st
        | Sla_lexer.Keyword "enum" -> parse_enum_decl st
        | Sla_lexer.Keyword "impl" -> parse_impl_decl st
@@ -1250,8 +1318,13 @@ let parse_decl st =
                 (Sla_lexer.describe (cur st))))
   | Sla_lexer.Keyword "extern" ->
       advance st;
-      Func (parse_func st ~is_extern:true)
-  | Sla_lexer.Keyword "fn" -> Func (parse_func st ~is_extern:false)
+      let f = parse_func st ~is_extern:true in
+      ignore (accept_sym st Sla_lexer.Semicolon);
+      Func f
+  | Sla_lexer.Keyword "fn" ->
+      let f = parse_func st ~is_extern:false in
+      ignore (accept_sym st Sla_lexer.Semicolon);
+      Func f
   | Sla_lexer.Keyword "struct" -> parse_struct_decl st
   | Sla_lexer.Keyword "enum" -> parse_enum_decl st
   | Sla_lexer.Keyword "impl" -> parse_impl_decl st

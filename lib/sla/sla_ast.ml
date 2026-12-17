@@ -49,6 +49,13 @@ type ty =
       (* [HashSet<K>] / [BTreeSet<K>] (unit 10); B-tree [i32]
          keys are rejected loudly at resolution (referee
          gap #16). *)
+  | Closure_ty of ty list * ty
+      (* closure value (unit 12): parameter types and result
+         type.  Closures are not first-class in this subset:
+         a closure binding may only be called (directly or
+         through a plain [let] alias), never passed, returned
+         or stored; the type exists so static typing and the
+         loud rejections can name it. *)
 
 type binop =
   | Add | Sub | Mul | Div | Rem
@@ -97,7 +104,19 @@ and expr_desc =
          casts [len(...)] results and indices) *)
   | Borrow of expr
       (* [^place] borrow argument (unit 11); only supported
-         in call-argument position against a [^] parameter *)
+         in call-argument position against a [^] parameter.
+         [^] before a closure literal is the referee's move
+         marker (unit 12) and is accepted on [let] closure
+         bindings. *)
+  | Closure of closure_param list * expr
+      (* closure literal [|x: int| body] / [|| body]
+         (unit 12); the body is an expression, mirroring the
+         referee parser (block bodies do not parse there) *)
+  | Apply of expr * expr list
+      (* call of a closure literal (unit 12):
+         [(|x: int| x * 2)(21)] *)
+
+and closure_param = { cpname : string; cpty : ty option }
 
 and match_arm = {
   pat : pattern;
