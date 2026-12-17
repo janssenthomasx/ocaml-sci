@@ -17590,6 +17590,119 @@ let test_pf_buffer_recycling () =
        (Printf.sprintf "code=%d out=[%s]" build out)
    with e -> report "pf buffer recycling asm" false (Printexc.to_string e))
 
+
+(* json buffer/writer bump migration: .Ljson_alloc is the core
+   allocator; buffer_free/writer_free/handle free really release,
+   grow/reserve release old blocks, writer result survives
+   writer_free.  DOM tree nodes remain owned by handles (child
+   handles outlive root free, interp semantics) -- not recycled yet. *)
+let test_json_buffer_writer_recycling () =
+  let src n =
+    prelude
+    ^ "@const K = utf8:\"k\"\n\
+       @const V = utf8:\"bear\"\n\
+       @extern sa_json_writer_new(ws: u32, emit_null: u8, str_arr: u8, esc: u8, nonport: u8, &out: ptr) -> i32\n\
+       @extern sa_json_writer_begin_object(w: u64) -> i32\n\
+       @extern sa_json_writer_end_object(w: u64) -> i32\n\
+       @extern sa_json_writer_field_string(w: u64, &key: ptr, key_len: u64, &data: ptr, len: u64) -> i32\n\
+       @extern sa_json_writer_finish(w: u64, &out: ptr) -> i32\n\
+       @extern sa_json_writer_free(w: u64) -> i32\n\
+       @extern sa_json_buffer_len(buffer: u64) -> u64\n\
+       @extern sa_json_buffer_free(buffer: u64) -> i32\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \032\032\032\032slot = stack_alloc 8\n\
+       \032\032\032\032outslot = alloc 8\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_H:\n\
+       \032\032\032\032i = load slot+0 as u64\n"
+    ^ Printf.sprintf "       done = uge i, %d\n" n
+    ^ "       br done -> L_M, L_B\n\
+       L_B:\n\
+       \032\032\032\032r = call @sa_json_writer_new(0, 0, 0, 0, 0, &outslot)\n\
+       \032\032\032\032w = load outslot+0 as u64\n\
+       \032\032\032\032r2 = call @sa_json_writer_begin_object(w)\n\
+       \032\032\032\032r3 = call @sa_json_writer_field_string(w, &K, 1, &V, 4)\n\
+       \032\032\032\032r4 = call @sa_json_writer_end_object(w)\n\
+       \032\032\032\032r5 = call @sa_json_writer_finish(w, &outslot)\n\
+       \032\032\032\032buf = load outslot+0 as u64\n\
+       \032\032\032\032bl = call @sa_json_buffer_len(buf)\n\
+       \032\032\032\032f = call @sa_json_buffer_free(buf)\n\
+       \032\032\032\032f2 = call @sa_json_writer_free(w)\n\
+       \032\032\032\032sum = add r, r2\n\
+       \032\032\032\032sum2 = add sum, r3\n\
+       \032\032\032\032sum3 = add sum2, r4\n\
+       \032\032\032\032sum4 = add sum3, r5\n\
+       \032\032\032\032sum5 = add sum4, f\n\
+       \032\032\032\032sum6 = add sum5, f2\n\
+       \032\032\032\032ok1 = eq sum6, 0\n\
+       \032\032\032\032ok2 = eq bl, 12\n\
+       \032\032\032\032both = and ok1, ok2\n\
+       \032\032\032\032br both -> L_OK1, L_ERR\n\
+       L_OK1:\n\
+       \032\032\032\032i2 = add i, 1\n\
+       \032\032\032\032store slot+0, i2 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_M:\n\
+       \032\032\032\032r = call @sa_json_writer_new(0, 0, 0, 0, 0, &outslot)\n\
+       \032\032\032\032w = load outslot+0 as u64\n\
+       \032\032\032\032r2 = call @sa_json_writer_begin_object(w)\n\
+       \032\032\032\032r3 = call @sa_json_writer_end_object(w)\n\
+       \032\032\032\032r5 = call @sa_json_writer_finish(w, &outslot)\n\
+       \032\032\032\032buf = load outslot+0 as u64\n\
+       \032\032\032\032f2 = call @sa_json_writer_free(w)\n\
+       \032\032\032\032bl = call @sa_json_buffer_len(buf)\n\
+       \032\032\032\032f = call @sa_json_buffer_free(buf)\n\
+       \032\032\032\032fd = call @sa_json_buffer_free(buf)\n\
+       \032\032\032\032wd = call @sa_json_writer_free(w)\n\
+       \032\032\032\032c1 = eq bl, 2\n\
+       \032\032\032\032c2 = eq fd, 2\n\
+       \032\032\032\032c3 = eq wd, 2\n\
+       \032\032\032\032c4 = and c1, c2\n\
+       \032\032\032\032c5 = and c4, c3\n\
+       \032\032\032\032br c5 -> L_OK, L_ERR\n\
+       L_OK:\n\
+       \032\032\032\032call @sa_print_bytes(&OK_MSG, 3)\n\
+       \032\032\032\032return 0\n\
+       L_ERR:\n\
+       \032\032\032\032call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \032\032\032\032return 1\n"
+  in
+  expect_run "json buffer writer recycling interp" (src 1000) 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" (src 200000) in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "jsonasm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "j.s" in
+     let opath = Filename.concat dir "j.o" in
+     let bpath = Filename.concat dir "j" in
+     let outpath = Filename.concat dir "out" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s"
+            opath spath bpath opath bpath outpath)
+     in
+     let out =
+       try
+         let ic = open_in outpath in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "json buffer writer recycling asm" (build = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" build out)
+   with e ->
+     report "json buffer writer recycling asm" false (Printexc.to_string e))
+
 (* Allocator hardening probes (audit 60658): meta state table +
    safe-linking + whole-class zeroing.  ASM-only: the interp block
    model has no freelist to poison and frees whole blocks. *)
@@ -28294,6 +28407,7 @@ let () =
   test_tls_shaped_mtls ();
   test_f4_bump_recycling ();
   test_pf_buffer_recycling ();
+  test_json_buffer_writer_recycling ();
   test_heap_meta_hardening ();
   test_cons_heap ();
   test_arena_alloc ();
