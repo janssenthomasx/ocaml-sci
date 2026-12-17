@@ -89549,6 +89549,7 @@ end;
     e "    inc qword ptr [rbp+408]";
     e "    jmp .Lt_cc_cf_sum";
     e ".Lt_cc_cf_alloc_go:";
+    e "    mov rdi, r8";
     e "    call .Lsa_heap_alloc";
     e "    test rax, rax";
     e "    jz .Lt_cc_io5_close";
