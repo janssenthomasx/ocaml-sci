@@ -15810,6 +15810,15 @@ let emit_builtins m buf =
       e "    cmp r8, r13";
       e "    jae .Ltime_pi_offset";
       e "    movzx eax, byte ptr [r12+r8]";
+      (* sci: Z/offset may follow the date directly, no time part *)
+      e "    cmp al, 90";
+      e "    je .Ltime_pi_offset";
+      e "    cmp al, 122";
+      e "    je .Ltime_pi_offset";
+      e "    cmp al, 43";
+      e "    je .Ltime_pi_offset";
+      e "    cmp al, 45";
+      e "    je .Ltime_pi_offset";
       e "    cmp al, 84";
       e "    je .Ltime_pi_tsep";
       e "    cmp al, 116";

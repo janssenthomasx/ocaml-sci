@@ -6717,13 +6717,15 @@ let civil_parts ms =
   let z = Int64.add !days 719468L in
   let era = div_floor_i64 z 146097L in
   let doe = Int64.sub z (Int64.mul era 146097L) in
+  (* Hinnant civil_from_days: yoe = (doe - doe/1460 + doe/36524
+     - doe/146096) / 365 -- signs matter at century boundaries. *)
   let yoe =
     div_floor_i64
-      (Int64.sub doe
+      (Int64.sub
          (Int64.add
-            (div_floor_i64 doe 1460L)
-            (Int64.sub (div_floor_i64 doe 36524L)
-               (div_floor_i64 doe 146096L))))
+            (Int64.sub doe (div_floor_i64 doe 1460L))
+            (div_floor_i64 doe 36524L))
+         (div_floor_i64 doe 146096L))
       365L
   in
   let y = Int64.add yoe (Int64.mul era 400L) in
@@ -6824,7 +6826,11 @@ let rec parse_iso_ms s =
            and milli = ref 0L and offset_min = ref 0L in
            let bad = ref false in
            if !pos < n then begin
-             if s.[!pos] <> 'T' && s.[!pos] <> 't' && s.[!pos] <> ' ' then bad := true
+             (* sci: time part optional; Z/offset may follow date
+                directly (2020-01-01Z, 2020-01-01+05:00). *)
+             if s.[!pos] = 'Z' || s.[!pos] = 'z'
+                || s.[!pos] = '+' || s.[!pos] = '-' then ()
+             else if s.[!pos] <> 'T' && s.[!pos] <> 't' && s.[!pos] <> ' ' then bad := true
              else begin
                incr pos;
                (match take 2 with
