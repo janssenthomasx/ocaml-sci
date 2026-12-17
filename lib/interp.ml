@@ -5323,6 +5323,8 @@ let rsa_random_bytes n =
   close_in ic;
   buf
 
+let secure_random_string n = Bytes.to_string (rsa_random_bytes n)
+
 let bn_gen_prime half_bits =
   let nbytes = (half_bits + 7) / 8 in
   let excess = (nbytes * 8) - half_bits in
@@ -10266,7 +10268,7 @@ let ws_connect_handle it url headers unix_path =
           (try
              let key =
                base64_encode
-                 (String.init 16 (fun _ -> Char.chr (Random.int 256)))
+                 (secure_random_string 16)
              in
              let host_hdr =
                if port = 80 || port = 443 then host
@@ -14349,11 +14351,7 @@ and call_builtin it name args =
                     let ic = open_in_bin "/dev/urandom" in
                     really_input ic raw 0 18;
                     close_in ic
-                  with _ ->
-                    for i = 0 to 17 do
-                      Bytes.set raw i
-                        (Char.chr (Random.int 256))
-                    done);
+                  with _ -> raise Pg_proto);
                  let nonce = base64_encode (Bytes.to_string raw) in
                  scram_nonce := nonce;
                  let bare =
@@ -18607,7 +18605,7 @@ and call_builtin it name args =
                   | "sa_std_ws_client_send_binary" -> 2
                   | _ -> 9
                 in
-                let mask = String.init 4 (fun _ -> Char.chr (Random.int 256)) in
+                let mask = secure_random_string 4 in
                 let hdr =
                   if len < 126 then
                     String.init 2 (fun i ->
@@ -18658,7 +18656,7 @@ and call_builtin it name args =
              in
              let send_frame opcode payload =
                let plen = String.length payload in
-               let mask = String.init 4 (fun _ -> Char.chr (Random.int 256)) in
+               let mask = secure_random_string 4 in
                let hdr =
                  String.init 2 (fun i ->
                    if i = 0 then Char.chr (0x80 lor opcode)
@@ -18761,7 +18759,7 @@ and call_builtin it name args =
               let plen = String.length payload in
               if plen <= 125 then begin
                 let mask =
-                  String.init 4 (fun _ -> Char.chr (Random.int 256))
+                  secure_random_string 4
                 in
                 let hdr =
                   String.init 2 (fun i ->
@@ -28410,7 +28408,7 @@ and call_builtin it name args =
                 if plen = 0 then "" else bytes_of_ptr it (need 2) plen
               in
               let mask =
-                String.init 4 (fun _ -> Char.chr (Random.int 256))
+                secure_random_string 4
               in
               let header =
                 if plen < 126 then
@@ -28510,7 +28508,7 @@ and call_builtin it name args =
                if opcode = 9 then begin
                  (* ping -> pong, same payload *)
                  let mask =
-                   String.init 4 (fun _ -> Char.chr (Random.int 256))
+                   secure_random_string 4
                  in
                  let header =
                    String.init 2 (fun i ->
@@ -29330,7 +29328,7 @@ and call_builtin it name args =
                if opcode = 9 then begin
                  (* ping -> pong, same payload *)
                  let mask =
-                   String.init 4 (fun _ -> Char.chr (Random.int 256))
+                   secure_random_string 4
                  in
                  let header =
                    String.init 2 (fun i ->
@@ -29423,7 +29421,7 @@ and call_builtin it name args =
                    else bytes_of_ptr it (need 2) plen
                  in
                  let mask =
-                   String.init 4 (fun _ -> Char.chr (Random.int 256))
+                   secure_random_string 4
                  in
                  let header =
                    if plen < 126 then
@@ -29483,7 +29481,7 @@ and call_builtin it name args =
                 in
                 let plen = 2 + rlen in
                 let mask =
-                  String.init 4 (fun _ -> Char.chr (Random.int 256))
+                  secure_random_string 4
                 in
                 let header =
                   String.init 2 (fun i ->

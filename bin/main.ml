@@ -55,6 +55,10 @@ let print_trap r =
     (match r.Trap.register with
      | Some reg -> Printf.eprintf "  register: %s\n%!" reg
      | None -> ());
+  if not !json_mode then
+    (match r.Trap.hint with
+     | Some h -> Printf.eprintf "  hint: %s\n%!" h
+     | None -> ());
   ()
 
 let write_file path content =
