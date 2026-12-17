@@ -3743,18 +3743,24 @@ let ctx_key_matches ctx = ctx.ctx_key_matches
 
 let ctx_key_kind ctx =
   match ctx.ctx_key with
-  | Rsa_key _ -> `Rsa
+  | Rsa_key k -> if k.rsa_pss_key then `Rsa_pss else `Rsa
   | Ec_key (curve, _, _) ->
       if curve.cname = "P-256" then `Ec256 else `Ec384
   | Ed_key _ -> `Ed25519
 
 (* TLS 1.2 SignatureAndHashAlgorithm signing for ServerKeyExchange:
-   0x0401/0x0501 RSA PKCS#1 v1.5 SHA-256/384, 0x0403 ECDSA P-256
-   SHA-256, 0x0503 ECDSA P-384 SHA-384, 0x0807 Ed25519. *)
+   0x0401/0x0501/0x0601 RSA PKCS#1 v1.5 SHA-256/384/512,
+   0x0809/0x080a/0x080b RSA-PSS SHA-256/384/512 (PSS key only),
+   0x0403 ECDSA P-256 SHA-256, 0x0503 ECDSA P-384 SHA-384,
+   0x0807 Ed25519. *)
 let ctx_sign_tls12 ctx ~sigalg msg ~rng =
   match (ctx.ctx_key, sigalg) with
-  | Rsa_key k, 0x0401 -> rsa_pkcs1_sign k 0 msg
-  | Rsa_key k, 0x0501 -> rsa_pkcs1_sign k 1 msg
+  | Rsa_key k, 0x0401 when not k.rsa_pss_key -> rsa_pkcs1_sign k 0 msg
+  | Rsa_key k, 0x0501 when not k.rsa_pss_key -> rsa_pkcs1_sign k 1 msg
+  | Rsa_key k, 0x0601 when not k.rsa_pss_key -> rsa_pkcs1_sign k 2 msg
+  | Rsa_key k, 0x0809 when k.rsa_pss_key -> rsa_pss_sign k 0 msg rng
+  | Rsa_key k, 0x080a when k.rsa_pss_key -> rsa_pss_sign k 1 msg rng
+  | Rsa_key k, 0x080b when k.rsa_pss_key -> rsa_pss_sign k 2 msg rng
   | Ec_key (curve, d, _), 0x0403 when curve.cname = "P-256" ->
       ecdsa_sign curve d 0 msg rng
   | Ec_key (curve, d, _), 0x0503 when curve.cname = "P-384" ->

@@ -1851,10 +1851,10 @@ let builtin_externs =
    client flight verification, epoch-1 AEAD app data. Mirrors the
    interp session in lib/dtls.ml: ECDHE P-256 + AES-128-GCM-SHA256
    / AES-256-GCM-SHA384 (PRF hash per RFC 5288),
-   RSA (0401) / ECDSA P-256 (0403) / ECDSA P-384 (0503, .Lq_sign)
-   SKE signatures, stateless HelloVerifyRequest cookie,
-   retransmitted-flight tolerance.
-   Ed25519 certs fail accept with -5 in ASM for now. *)
+   RSA (0401/0501/0601) / RSA-PSS (0809/080a/080b, .Lsw_rsa_pss) /
+   ECDSA P-256 (0403) / ECDSA P-384 (0503, .Lq_sign) /
+   Ed25519 (0807, sa_ed25519_sign) SKE signatures, stateless
+   HelloVerifyRequest cookie, retransmitted-flight tolerance. *)
 let emit_dtls_server_asm e =
   let l s = e s in
   let f fmt = Printf.ksprintf e fmt in
@@ -2905,20 +2905,36 @@ let emit_dtls_server_asm e =
   l "    test r12, r12";
   l "    jz .Ldtac_fail";
   l ".Ldtac_grp_ok:";
-  (* cipher + sigalg by key kind *)
+  (* cipher + sigalg by key kind; sigalg fallbacks at rbp+632/640
+     (server preference base > alt1 > alt2, interp parity) *)
+  l "    mov qword ptr [rbp+632], 0";
+  l "    mov qword ptr [rbp+640], 0";
   f "    mov rax, [rbp+%d]" w_ctx;
   l "    mov rax, [rax+72]";
   l "    cmp rax, 1";
   l "    je .Ldtac_rsa";
+  l "    cmp rax, 2";
+  l "    je .Ldtac_pss";
   l "    cmp rax, 3";
   l "    je .Ldtac_ec";
   l "    cmp rax, 4";
   l "    je .Ldtac_ec384";
+  l "    cmp rax, 5";
+  l "    je .Ldtac_ed";
   l "    jmp .Ldtac_fail";
   l ".Ldtac_rsa:";
   l "    mov qword ptr [rbp+592], 0xc02f";
   l "    mov qword ptr [rbp+600], 0xc030";
   f "    mov qword ptr [rbp+%d], 0x0401" w_sigalg;
+  l "    mov qword ptr [rbp+632], 0x0501";
+  l "    mov qword ptr [rbp+640], 0x0601";
+  l "    jmp .Ldtac_cipher";
+  l ".Ldtac_pss:";
+  l "    mov qword ptr [rbp+592], 0xc02f";
+  l "    mov qword ptr [rbp+600], 0xc030";
+  f "    mov qword ptr [rbp+%d], 0x0809" w_sigalg;
+  l "    mov qword ptr [rbp+632], 0x080a";
+  l "    mov qword ptr [rbp+640], 0x080b";
   l "    jmp .Ldtac_cipher";
   l ".Ldtac_ec:";
   l "    mov qword ptr [rbp+592], 0xc02b";
@@ -2929,6 +2945,11 @@ let emit_dtls_server_asm e =
   l "    mov qword ptr [rbp+592], 0xc02b";
   l "    mov qword ptr [rbp+600], 0xc02c";
   f "    mov qword ptr [rbp+%d], 0x0503" w_sigalg;
+  l "    jmp .Ldtac_cipher";
+  l ".Ldtac_ed:";
+  l "    mov qword ptr [rbp+592], 0xc02b";
+  l "    mov qword ptr [rbp+600], 0xc02c";
+  f "    mov qword ptr [rbp+%d], 0x0807" w_sigalg;
   l ".Ldtac_cipher:";
   (* scan ciphers preferring AES-128/SHA256 suite (interp parity);
      AES-256 suites select SHA384 PRF below *)
@@ -2978,7 +2999,9 @@ let emit_dtls_server_asm e =
   l "    mov qword ptr [rbp+616], 1";
   l "    jmp .Ldtac_ciph_pass";
   l ".Ldtac_ciph_ok:";
-  (* sigalgs check if present *)
+  (* sigalgs check if present: base hit r12, alt hits rbp+648/656 *)
+  l "    mov qword ptr [rbp+648], 0";
+  l "    mov qword ptr [rbp+656], 0";
   f "    cmp qword ptr [rbp+%d], 0" w_sig_len;
   l "    je .Ldtac_sig_ok";
   f "    mov r14, [rbp+%d]" w_sig_off;
@@ -3001,14 +3024,38 @@ let emit_dtls_server_asm e =
   l "    ja .Ldtac_sig_done";
   l "    call .Ldtac_u16_at";
   f "    cmp rax, [rbp+%d]" w_sigalg;
-  l "    je .Ldtac_sig_found";
+  l "    jne .Ldtac_sig_alt1";
+  l "    mov r12, 1";
+  l "    jmp .Ldtac_sig_next";
+  l ".Ldtac_sig_alt1:";
+  l "    cmp rax, [rbp+632]";
+  l "    jne .Ldtac_sig_alt2";
+  l "    mov qword ptr [rbp+648], 1";
+  l "    jmp .Ldtac_sig_next";
+  l ".Ldtac_sig_alt2:";
+  l "    cmp rax, [rbp+640]";
+  l "    jne .Ldtac_sig_next";
+  l "    mov qword ptr [rbp+656], 1";
+  l ".Ldtac_sig_next:";
   l "    add r14, 2";
   l "    jmp .Ldtac_sig_loop";
-  l ".Ldtac_sig_found:";
-  l "    mov r12, 1";
   l ".Ldtac_sig_done:";
   l "    test r12, r12";
-  l "    jz .Ldtac_fail";
+  l "    jnz .Ldtac_sig_ok";
+  l "    cmp qword ptr [rbp+648], 0";
+  l "    je .Ldtac_sig_try2";
+  l "    cmp qword ptr [rbp+632], 0";
+  l "    je .Ldtac_sig_try2";
+  l "    mov rax, [rbp+632]";
+  f "    mov [rbp+%d], rax" w_sigalg;
+  l "    jmp .Ldtac_sig_ok";
+  l ".Ldtac_sig_try2:";
+  l "    cmp qword ptr [rbp+656], 0";
+  l "    je .Ldtac_fail";
+  l "    cmp qword ptr [rbp+640], 0";
+  l "    je .Ldtac_fail";
+  l "    mov rax, [rbp+640]";
+  f "    mov [rbp+%d], rax" w_sigalg;
   l ".Ldtac_sig_ok:";
   (* server random + ephemeral *)
   f "    lea rdi, [rbp+%d]" w_srandom;
@@ -3236,8 +3283,12 @@ let emit_dtls_server_asm e =
   f "    mov rax, [rbp+%d]" w_ctx;
   l "    cmp qword ptr [rax+72], 1";
   l "    je .Ldtac_sign_rsa";
+  l "    cmp qword ptr [rax+72], 2";
+  l "    je .Ldtac_sign_pss";
   l "    cmp qword ptr [rax+72], 4";
   l "    je .Ldtac_sign_ec384";
+  l "    cmp qword ptr [rax+72], 5";
+  l "    je .Ldtac_sign_ed";
   (* ECDSA P-256 sign *)
   f "    lea rdi, [rbp+%d]" sc_tmp;
   l "    xor esi, esi";
@@ -3329,12 +3380,62 @@ let emit_dtls_server_asm e =
   l "    add rax, 2";
   l "    mov [rbp+600], rax";
   l "    jmp .Ldtac_ske_body";
-  (* RSA PKCS1 v1.5 sha256 *)
+  (* Ed25519 sign: seed at ctx+240, raw 133B content, sig 64B *)
+  l ".Ldtac_sign_ed:";
+  f "    mov rax, [rbp+%d]" w_ctx;
+  l "    mov rdi, [rax+240]";
+  l "    test rdi, rdi";
+  l "    jz .Ldtac_fail";
+  f "    lea rsi, [rbp+%d]" sc_sign;
+  l "    mov edx, 133";
+  f "    lea rcx, [rbp+%d]" sc_sig;
+  l "    call sa_ed25519_sign";
+  l "    test eax, eax";
+  l "    jnz .Ldtac_fail";
+  l "    mov qword ptr [rbp+600], 64";
+  l "    jmp .Ldtac_ske_body";
+  (* RSA-PSS sign: .Lsw_rsa_pss ctx/content/len/out/hash_code *)
+  l ".Ldtac_sign_pss:";
+  f "    mov rdi, [rbp+%d]" w_ctx;
+  f "    lea rsi, [rbp+%d]" sc_sign;
+  l "    mov edx, 133";
+  f "    lea rcx, [rbp+%d]" sc_sig;
+  l "    xor r8d, r8d";
+  f "    mov rax, [rbp+%d]" w_sigalg;
+  l "    cmp rax, 0x080a";
+  l "    je .Ldtac_pss_h1";
+  l "    cmp rax, 0x080b";
+  l "    jne .Ldtac_pss_call";
+  l "    mov r8d, 2";
+  l "    jmp .Ldtac_pss_call";
+  l ".Ldtac_pss_h1:";
+  l "    mov r8d, 1";
+  l ".Ldtac_pss_call:";
+  l "    call .Lsw_rsa_pss";
+  l "    cmp rax, 0";
+  l "    jle .Ldtac_fail";
+  l "    mov [rbp+600], rax";
+  l "    jmp .Ldtac_ske_body";
+  (* RSA PKCS1 v1.5, hash by sigalg 0401/0501/0601 *)
   l ".Ldtac_sign_rsa:";
-  f "    lea rdi, [rbp+%d]" sc_sign;
-  l "    mov esi, 133";
-  f "    lea rdx, [rbp+%d]" sc_tmp;
-  l "    call .Lsa_sha256_digest";
+  l "    xor edi, edi";
+  l "    mov qword ptr [rbp+664], 32";
+  f "    mov rax, [rbp+%d]" w_sigalg;
+  l "    cmp rax, 0x0501";
+  l "    je .Ldtac_rsa_h1";
+  l "    cmp rax, 0x0601";
+  l "    jne .Ldtac_rsa_digest";
+  l "    mov edi, 2";
+  l "    mov qword ptr [rbp+664], 64";
+  l "    jmp .Ldtac_rsa_digest";
+  l ".Ldtac_rsa_h1:";
+  l "    mov edi, 1";
+  l "    mov qword ptr [rbp+664], 48";
+  l ".Ldtac_rsa_digest:";
+  f "    lea rsi, [rbp+%d]" sc_sign;
+  l "    mov edx, 133";
+  f "    lea rcx, [rbp+%d]" sc_tmp;
+  l "    call .Lt_digest";
   f "    mov rax, [rbp+%d]" w_ctx;
   l "    mov r12, [rax+248]";
   l "    cmp r12, 128";
@@ -3343,7 +3444,7 @@ let emit_dtls_server_asm e =
   l "    ja .Ldtac_fail";
   l "    cmp qword ptr [rax+272], 0";
   l "    je .Ldtac_fail";
-  (* EM at sc_tmp+64, len k *)
+  (* EM at sc_tmp+64, len k; T = DigestInfo19 || digest hlen *)
   f "    lea rdi, [rbp+%d]" (sc_tmp + 64);
   l "    mov esi, 0xff";
   l "    mov rdx, r12";
@@ -3351,15 +3452,27 @@ let emit_dtls_server_asm e =
   f "    lea rbx, [rbp+%d]" (sc_tmp + 64);
   l "    mov byte ptr [rbx], 0";
   l "    mov byte ptr [rbx+1], 1";
-  l "    lea rax, [r12-52]";
+  l "    lea rax, [r12-20]";
+  l "    sub rax, [rbp+664]";
   l "    mov byte ptr [rbx+rax], 0";
-  l "    lea rdi, [rbx+r12-51]";
+  l "    lea rdi, [rbx+r12-19]";
+  l "    sub rdi, [rbp+664]";
   l "    lea rsi, [rip+.Ldt_digestinfo256]";
+  f "    cmp qword ptr [rbp+%d], 0x0501" w_sigalg;
+  l "    je .Ldtac_rsa_di384";
+  f "    cmp qword ptr [rbp+%d], 0x0601" w_sigalg;
+  l "    jne .Ldtac_rsa_di_copy";
+  l "    lea rsi, [rip+.Ldt_digestinfo512]";
+  l "    jmp .Ldtac_rsa_di_copy";
+  l ".Ldtac_rsa_di384:";
+  l "    lea rsi, [rip+.Ldt_digestinfo384]";
+  l ".Ldtac_rsa_di_copy:";
   l "    mov edx, 19";
   l "    call .Lt_memcpy";
-  l "    lea rdi, [rbx+r12-32]";
+  l "    lea rdi, [rbx+r12]";
+  l "    sub rdi, [rbp+664]";
   f "    lea rsi, [rbp+%d]" sc_tmp;
-  l "    mov edx, 32";
+  l "    mov rdx, [rbp+664]";
   l "    call .Lt_memcpy";
   (* limbs n sc_tmp+640, em +1152, out +1664 (512 each) *)
   l "    lea rax, [r12+7]";
@@ -4290,7 +4403,9 @@ let emit_dtls_server_asm e =
   l ".Ldt_lbl_keyexp: .ascii \"key expansion\"";
   l ".Ldt_lbl_cfin: .ascii \"client finished\"";
   l ".Ldt_lbl_sfin: .ascii \"server finished\"";
-  l ".Ldt_digestinfo256: .byte 0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20"
+  l ".Ldt_digestinfo256: .byte 0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20";
+  l ".Ldt_digestinfo384: .byte 0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30";
+  l ".Ldt_digestinfo512: .byte 0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40"
 
 let emit_builtins m buf =
   let defined name =

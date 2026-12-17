@@ -347,13 +347,16 @@ val aes_gcm_decrypt :
 
 val ctx_chain_ders : ctx -> string list
 val ctx_key_matches : ctx -> bool
-val ctx_key_kind : ctx -> [ `Rsa | `Ec256 | `Ec384 | `Ed25519 ]
+val ctx_key_kind :
+  ctx -> [ `Rsa | `Rsa_pss | `Ec256 | `Ec384 | `Ed25519 ]
 
 val ctx_sign_tls12 :
   ctx -> sigalg:int -> string -> rng:(int -> string) -> string option
-(** 0x0401/0x0501 RSA PKCS#1 v1.5 SHA-256/384, 0x0403 ECDSA P-256
-    SHA-256, 0x0503 ECDSA P-384 SHA-384, 0x0807 Ed25519; [None]
-    when the algorithm does not fit the ctx key. *)
+(** 0x0401/0x0501/0x0601 RSA PKCS#1 v1.5 SHA-256/384/512,
+    0x0809/0x080a/0x080b RSA-PSS SHA-256/384/512 (PSS key only),
+    0x0403 ECDSA P-256 SHA-256, 0x0503 ECDSA P-384 SHA-384,
+    0x0807 Ed25519; [None] when the algorithm does not fit the
+    ctx key. *)
 
 val ecdhe_p256_keypair :
   rng:(int -> string) -> (string * string) option

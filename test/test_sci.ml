@@ -15602,7 +15602,9 @@ L_BAD:
     return 1
 |}
 
-let test_dtls_server ?(keygen = "rsa:2048") cipher =
+let test_dtls_server ?(keygen = "rsa:2048") ?(sigalg = "") ?(label = "") cipher =
+  let cipher = cipher ^ (if sigalg = "" then "" else " " ^ sigalg) ^ (if label = "" then "" else " " ^ label) in
+  let cipher_only = String.sub cipher 0 (try String.index cipher ' ' with Not_found -> String.length cipher) in
   let dir = Filename.temp_file "dtlssrv" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
@@ -15682,8 +15684,10 @@ let test_dtls_server ?(keygen = "rsa:2048") cipher =
           print(out.decode('utf-8', 'replace'))\n\
           sys.exit(0 if b'hello-dtls' in out and b'Verification: OK' in out else 1)\n"
          port cert
-         (if cipher = "" then ""
-          else ", '-cipher', '" ^ cipher ^ "'"));
+         ((if cipher_only = "" then ""
+           else ", '-cipher', '" ^ cipher_only ^ "'")
+          ^ (if sigalg = "" then ""
+             else ", '-sigalgs', '" ^ sigalg ^ "'")));
     close_out oc;
     let pid =
       Unix.create_process "python3" [| "python3"; client_py |] Unix.stdin
@@ -15700,7 +15704,9 @@ let test_dtls_server ?(keygen = "rsa:2048") cipher =
 
 (* DTLS B2 ASM e2e: native binary server + openssl dtls1_2 client,
    stateless cookie + flight + epoch-1 AEAD, verified chain + echo. *)
-let test_dtls_server_asm ?(keygen = "rsa:2048") cipher =
+let test_dtls_server_asm ?(keygen = "rsa:2048") ?(sigalg = "") ?(label = "") cipher =
+  let cipher = cipher ^ (if sigalg = "" then "" else " " ^ sigalg) ^ (if label = "" then "" else " " ^ label) in
+  let cipher_only = String.sub cipher 0 (try String.index cipher ' ' with Not_found -> String.length cipher) in
   let dir = Filename.temp_file "dtlsasm" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
@@ -15787,8 +15793,10 @@ let test_dtls_server_asm ?(keygen = "rsa:2048") cipher =
                and srv.returncode == 0 and sout == b'ok\\n')\n\
                sys.exit(0 if ok else 1)\n"
               bpath port cert
-              (if cipher = "" then ""
-               else ", '-cipher', '" ^ cipher ^ "'"));
+              ((if cipher_only = "" then ""
+                else ", '-cipher', '" ^ cipher_only ^ "'")
+               ^ (if sigalg = "" then ""
+                  else ", '-sigalgs', '" ^ sigalg ^ "'")));
          close_out oc;
          let code = Sys.command ("python3 " ^ driver) in
          report ("dtls server asm openssl " ^ cipher) (code = 0)
@@ -21987,6 +21995,21 @@ let () =
     "ECDHE-ECDSA-AES256-GCM-SHA384";
   test_dtls_server_asm ~keygen:"ec -pkeyopt ec_paramgen_curve:P-384"
     "ECDHE-ECDSA-AES256-GCM-SHA384";
+  (* Ed25519 cert: SKE sigalg 0807 over ECDHE-ECDSA suite *)
+  test_dtls_server ~keygen:"ed25519" ~label:"ed25519"
+    "ECDHE-ECDSA-AES128-GCM-SHA256";
+  test_dtls_server_asm ~keygen:"ed25519" ~label:"ed25519"
+    "ECDHE-ECDSA-AES128-GCM-SHA256";
+  (* RSA-PSS cert: SKE sigalg 0809 over ECDHE-RSA suite *)
+  test_dtls_server ~keygen:"rsa-pss" ~label:"rsapss"
+    "ECDHE-RSA-AES128-GCM-SHA256";
+  test_dtls_server_asm ~keygen:"rsa-pss" ~label:"rsapss"
+    "ECDHE-RSA-AES128-GCM-SHA256";
+  (* RSA sigalg fallback: client advertises only 0501 / 0601 *)
+  test_dtls_server ~sigalg:"rsa_pkcs1_sha384" "";
+  test_dtls_server_asm ~sigalg:"rsa_pkcs1_sha384" "";
+  test_dtls_server ~sigalg:"rsa_pkcs1_sha512" "";
+  test_dtls_server_asm ~sigalg:"rsa_pkcs1_sha512" "";
   test_types ();
   test_boundary ();
   test_canonicalize_root ();

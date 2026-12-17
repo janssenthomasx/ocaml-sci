@@ -197,8 +197,10 @@ let aead_additional_data r ~plaintext_len =
    HelloVerifyRequest cookie, retransmitted-flight tolerance, and
    app-data read/write/close. The UDP fd stays caller-owned
    (sci BIO_NOCLOSE): [close] sends close_notify but never closes
-   the fd. Ed25519 certificates and non-GCM suites fail accept
-   with -5. Status codes mirror sci: 0 ok, -5 io, -22 invalid. *)
+   the fd. Certificate key kinds: RSA (0401/0501/0601), RSA-PSS
+   (0809/080a/080b), ECDSA P-256 (0403) / P-384 (0503), Ed25519
+   (0807, ECDHE-ECDSA suites). Non-GCM suites fail accept with -5.
+   Status codes mirror sci: 0 ok, -5 io, -22 invalid. *)
 
 exception Dtls_fail of int
 
@@ -435,9 +437,8 @@ let accept_fd ctx fd ~rng =
     let kind = Tls_server.ctx_key_kind ctx in
     let cipher_candidates =
       match kind with
-      | `Rsa -> [ (0xc02f, 16); (0xc030, 32) ]
-      | `Ec256 | `Ec384 -> [ (0xc02b, 16); (0xc02c, 32) ]
-      | `Ed25519 -> []
+      | `Rsa | `Rsa_pss -> [ (0xc02f, 16); (0xc030, 32) ]
+      | `Ec256 | `Ec384 | `Ed25519 -> [ (0xc02b, 16); (0xc02c, 32) ]
     in
     let (cipher, key_len) =
       match
@@ -449,10 +450,11 @@ let accept_fd ctx fd ~rng =
     let sigalg =
       let preferred =
         match kind with
-        | `Rsa -> [ 0x0401; 0x0501 ]
+        | `Rsa -> [ 0x0401; 0x0501; 0x0601 ]
+        | `Rsa_pss -> [ 0x0809; 0x080a; 0x080b ]
         | `Ec256 -> [ 0x0403 ]
         | `Ec384 -> [ 0x0503 ]
-        | `Ed25519 -> []
+        | `Ed25519 -> [ 0x0807 ]
       in
       match preferred with
       | [] -> dtls_fail (-5)
