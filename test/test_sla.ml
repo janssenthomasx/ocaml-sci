@@ -1,0 +1,323 @@
+(* ocaml-sci SLA frontend unit-1 tests.
+
+   Pure stdlib harness in the same style as test_sci.ml.  Coverage:
+   lexer parity with the referee lexer tests (numeric separators,
+   scientific notation, malformed exponents), parser acceptance and
+   loud rejection outside the subset, lowering through the real
+   Flattener+Referee, and end-to-end runs whose expected values come
+   from the referee SLA corpus (demos/basic 02/03/07 @test bodies).
+
+   Modes:
+     test_sla.exe                  run the unit suite
+     test_sla.exe --run-file F     compile F, run @main (if any) and
+                                   every @test, exit non-zero on
+                                   failure (differential driver)
+     test_sla.exe --lex-file F     print one token tag per line *)
+
+let passed = ref 0
+let failed = ref 0
+
+let report name ok detail =
+  if ok then begin
+    incr passed;
+    Printf.printf "ok   %s\n%!" name
+  end else begin
+    incr failed;
+    Printf.printf "FAIL %s  (%s)\n%!" name detail
+  end
+
+let check name cond = report name cond "condition false"
+
+let tags src = List.map Sla_lexer.tag_name (Sla_lexer.tokenize src)
+
+let lexemes src =
+  List.map (fun t -> t.Sla_lexer.lexeme) (Sla_lexer.tokenize src)
+
+let expect_sla_error name src needle =
+  match (try ignore (Sla_frontend.compile_to_sa src); `Ok
+         with Sla_error.Error (_, msg) -> `Err msg) with
+  | `Err msg ->
+      report name
+        (let rec contains i =
+           i + String.length needle <= String.length msg
+           && (String.sub msg i (String.length needle) = needle
+               || contains (i + 1))
+         in
+         contains 0)
+        ("error was: " ^ msg)
+  | `Ok -> report name false "compiled but an error was expected"
+
+let expect_run name src expected_code =
+  try
+    let (code, _out) = Sla_frontend.run_main src in
+    report name (code = expected_code)
+      (Printf.sprintf "exit code %d, expected %d" code expected_code)
+  with
+  | Sla_error.Error (span, msg) ->
+      report name false
+        (Sla_error.format ~filename:"<test>" (span, msg))
+  | Trap.Trap_exn r ->
+      report name false ("SA referee trap " ^ Trap.name r.Trap.trap)
+  | Interp.Panic_exn (c, m) ->
+      report name false (Printf.sprintf "panic %d %s" c m)
+  | Interp.Runtime_error m -> report name false ("runtime: " ^ m)
+
+let expect_tests_pass name src expected_count =
+  try
+    let m = Sla_frontend.compile_and_verify src in
+    let tests =
+      List.filter
+        (fun (s : Syntax.func_sig) -> s.Syntax.fkind = Sa_types.Test_func)
+        m.Syntax.sigs
+    in
+    let ok_count = ref 0 in
+    List.iter
+      (fun (s : Syntax.func_sig) ->
+         try
+           ignore
+             (Interp.call_named m s.Syntax.fname [] ~stdout:(fun _ -> ())
+                ~stderr:(fun _ -> ()) ~gas_limit:None);
+           incr ok_count
+         with Interp.Panic_exn _ | Interp.Runtime_error _ -> ())
+      tests;
+    report name
+      (List.length tests = expected_count && !ok_count = expected_count)
+      (Printf.sprintf "%d/%d sla tests passed" !ok_count (List.length tests))
+  with
+  | Sla_error.Error (span, msg) ->
+      report name false (Sla_error.format ~filename:"<test>" (span, msg))
+  | Trap.Trap_exn r ->
+      report name false ("SA referee trap " ^ Trap.name r.Trap.trap)
+
+(* ------------------------------------------------------------------ *)
+(* Lexer parity with the referee lexer tests                          *)
+(* ------------------------------------------------------------------ *)
+
+let test_lexer () =
+  check "lex basic struct"
+    (tags "struct Option<T> { has_value: bool, value: T }"
+     = [ "keyword_struct"; "identifier"; "less_than"; "identifier";
+         "greater_than"; "l_brace"; "identifier"; "colon"; "identifier";
+         "comma"; "identifier"; "colon"; "identifier"; "r_brace"; "eof" ]);
+  check "lex numeric separators"
+    (tags "1_000 7_000.5 0xFF_FF 1_000..2"
+     = [ "int_literal"; "float_literal"; "int_literal"; "int_literal";
+         "range"; "int_literal"; "eof" ]);
+  check "lex separator lexemes"
+    (lexemes "1_000 0xFF_FF" = [ "1_000"; "0xFF_FF"; "" ]);
+  check "lex trailing underscore splits"
+    (tags "1_ " = [ "int_literal"; "identifier"; "eof" ]);
+  List.iter
+    (fun src ->
+       check ("lex exponent " ^ src)
+         (tags src = [ "float_literal"; "eof" ] && lexemes src = [ src; "" ]))
+    [ "1.0e10"; "1e5"; "1.5e-3"; "1.0E10"; "3.5e38"; "1e+7" ];
+  check "lex malformed exponent 1.0e"
+    (tags "1.0e" = [ "float_literal"; "identifier"; "eof" ]);
+  check "lex malformed exponent 1e+"
+    (tags "1e+" = [ "int_literal"; "plus"; "eof" ]
+     && lexemes "1e+" = [ "1e"; "+"; "" ]);
+  check "lex malformed exponent 1.0e+ x"
+    (tags "1.0e+ x"
+     = [ "float_literal"; "identifier"; "plus"; "identifier"; "eof" ]);
+  check "lex operators"
+    (tags "a?.b ??= c <=> d .. e -> f => g"
+     = [ "identifier"; "question_dot"; "identifier";
+         "question_question_equal"; "identifier"; "spaceship";
+         "identifier"; "range"; "identifier"; "arrow"; "identifier";
+         "fat_arrow"; "identifier"; "eof" ]);
+  check "lex ternary question dot digit"
+    (tags "a?.5:0"
+     = [ "identifier"; "question_mark"; "dot"; "int_literal"; "colon";
+         "int_literal"; "eof" ]);
+  check "lex template"
+    (tags "`hi ${x} bye`"
+     = [ "template_start"; "template_string"; "template_interp";
+         "identifier"; "r_brace"; "template_string"; "template_end";
+         "eof" ]);
+  check "lex unterminated string invalid"
+    (tags "\"abc" = [ "invalid"; "eof" ]);
+  check "lex comments skipped"
+    (tags "// note\nfn // x\nmain" = [ "keyword_fn"; "identifier"; "eof" ])
+
+(* ------------------------------------------------------------------ *)
+(* Parser + lowering: referee-corpus arithmetic                       *)
+(* ------------------------------------------------------------------ *)
+
+let arith_src =
+  "fn arith_values() -> i32 {\n\
+  \    let a = 2 + 3 * 4;\n\
+  \    let b = (20 - 8) / 3;\n\
+  \    let c = 17 % 5;\n\
+  \    let d = -(2 + 3);\n\
+  \    return a + b * 10 + c * 100 + d;\n\
+   }\n\
+   fn main() -> i32 { return arith_values(); }\n\
+   @test \"basic 02 arith precedence\"() {\n\
+  \    if 2 + 3 * 4 != 14 { panic(201); };\n\
+  \    if (20 - 8) / 3 != 4 { panic(202); };\n\
+  \    if 17 % 5 != 2 { panic(203); };\n\
+  \    if -(2 + 3) != -5 { panic(204); };\n\
+  \    if arith_values() != 14 + 40 + 200 - 5 { panic(205); };\n\
+   }\n"
+
+let max_src =
+  "fn max(a: i32, b: i32) -> i32 {\n\
+  \    if a > b { a } else { b }\n\
+   }\n\
+   fn main() -> i32 { return max(7, 42) + max(-3, -9); }\n\
+   @test \"basic 03 max branches\"() {\n\
+  \    if max(7, 42) != 42 { panic(301); };\n\
+  \    if max(-3, -9) != -3 { panic(302); };\n\
+  \    if max(5, 5) != 5 { panic(303); };\n\
+   }\n"
+
+let fact_src =
+  "fn fact(n: i32) -> i32 {\n\
+  \    if n <= 1 {\n\
+  \        return 1;\n\
+  \    } else {\n\
+  \        return n * fact(n - 1);\n\
+  \    };\n\
+   }\n\
+   fn add(a: i32, b: i32) -> i32 { return a + b; }\n\
+   fn main() -> i32 { return fact(5) + add(40, 2); }\n\
+   @test \"basic 07 functions recursion\"() {\n\
+  \    if fact(5) != 120 { panic(701); };\n\
+  \    if fact(0) != 1 { panic(702); };\n\
+  \    if add(40, 2) != 42 { panic(703); };\n\
+   }\n"
+
+let test_frontend () =
+  expect_run "arith main returns 249" arith_src 249;
+  expect_tests_pass "arith @test passes" arith_src 1;
+  expect_run "max main returns 39" max_src 39;
+  expect_tests_pass "max @test passes" max_src 1;
+  expect_run "fact main returns 162" fact_src 162;
+  expect_tests_pass "fact @test passes" fact_src 1;
+  expect_run "i32 wrap on overflow"
+    "fn main() -> i32 { let x: i32 = 2147483647; return x + 1; }"
+    (-2147483648);
+  expect_run "i32 min literal"
+    "fn main() -> i32 { return -2147483648; }" (-2147483648);
+  expect_run "u32 unsigned compare"
+    "fn main() -> i32 { let x: u32 = 4000000000; if x > 3 { return 7; }; return 1; }"
+    7;
+  expect_run "hex and separators"
+    "fn main() -> i32 { return 0xFF + 1_000; }" 1255;
+  expect_run "logical short circuit"
+    "fn boom() -> bool { panic(9); }\n\
+     fn main() -> i32 { if false && boom() { return 1; }; return 5; }"
+    5;
+  expect_run "else if chain"
+    "fn grade(n: i32) -> i32 { if n >= 90 { return 3; } else if n >= 60 { return 2; } else { return 1; }; }\n\
+     fn main() -> i32 { return grade(75); }"
+    2;
+  expect_run "compound assign and shadowing"
+    "fn main() -> i32 { let x = 10; x += 5; let x = x * 2; return x; }"
+    30;
+  expect_run "shifts and bitwise"
+    "fn main() -> i32 { return (1 << 5) | (12 & 10) ^ (256 >> 4); }"
+    ((1 lsl 5) lor (12 land 10) lxor (256 lsr 4));
+  expect_run "void helper call"
+    "fn sink(n: i32) -> void { if n == 0 { panic(1); }; return; }\n\
+     fn main() -> i32 { sink(3); return 11; }"
+    11;
+  expect_run "extern decl lowers"
+    "extern fn sa_abs(n: i64) -> i64;\n\
+     fn main() -> i32 { return 3; }"
+    3;
+  expect_sla_error "reject struct decl"
+    "struct Point { x: i32 }" "not in the sla unit 1 subset";
+  expect_sla_error "reject while loop"
+    "fn main() -> i32 { while true { }; return 0; }"
+    "not in the sla unit 1 subset";
+  expect_sla_error "reject string value"
+    "fn main() -> i32 { let s = \"hi\"; return 0; }"
+    "not in the sla unit 1 subset";
+  expect_sla_error "reject float value"
+    "fn main() -> i32 { let x = 1.5; return 0; }"
+    "not in the sla unit 1 subset";
+  expect_sla_error "reject undefined call"
+    "fn main() -> i32 { println(\"x\"); return 0; }"
+    "undefined function";
+  expect_sla_error "reject missing return"
+    "fn main() -> i32 { let x = 1; }" "without returning";
+  expect_sla_error "reject malformed exponent program"
+    "fn main() -> i32 { let x = 1.0e; return 0; }" "expected";
+  expect_sla_error "reject type mismatch"
+    "fn main() -> i32 { let x: i32 = true; return x; }" "annotated";
+  expect_sla_error "reject borrow param"
+    "fn f(&x: i32) -> i32 { return x; } fn main() -> i32 { return 0; }"
+    "not in the sla unit 1 subset"
+
+(* ------------------------------------------------------------------ *)
+(* Differential driver modes                                          *)
+(* ------------------------------------------------------------------ *)
+
+let read_file path =
+  let ic = open_in_bin path in
+  let s = really_input_string ic (in_channel_length ic) in
+  close_in ic;
+  s
+
+let run_file path =
+  let src = read_file path in
+  try
+    let m = Sla_frontend.compile_and_verify ~filename:path src in
+    let failures = ref 0 in
+    (match Syntax.find_sig m "main" with
+     | Some _ ->
+         let code =
+           Interp.run_module m ~argv:[ path ] ~gas_limit:None
+             ~stdout:(fun _ -> ()) ~stderr:(fun _ -> ())
+         in
+         Printf.printf "main exit %d\n%!" code
+     | None -> Printf.printf "no main\n%!");
+    List.iter
+      (fun (s : Syntax.func_sig) ->
+         if s.Syntax.fkind = Sa_types.Test_func then begin
+           let name =
+             let n = s.Syntax.fname in
+             if String.length n >= 2 && n.[0] = '"' then
+               String.sub n 1 (String.length n - 2)
+             else n
+           in
+           try
+             ignore
+               (Interp.call_named m s.Syntax.fname [] ~stdout:(fun _ -> ())
+                  ~stderr:(fun _ -> ()) ~gas_limit:None);
+             Printf.printf "test %s ... ok\n%!" name
+           with
+           | Interp.Panic_exn (c, _) ->
+               incr failures;
+               Printf.printf "test %s ... FAILED (panic %d)\n%!" name c
+           | Interp.Runtime_error msg ->
+               incr failures;
+               Printf.printf "test %s ... FAILED (%s)\n%!" name msg
+         end)
+      m.Syntax.sigs;
+    if !failures > 0 then exit 1 else exit 0
+  with
+  | Sla_error.Error (span, msg) ->
+      Printf.eprintf "%s\n%!" (Sla_error.format ~filename:path (span, msg));
+      exit 2
+  | Trap.Trap_exn r ->
+      Printf.eprintf "SA referee trap %s\n%!" (Trap.name r.Trap.trap);
+      exit 2
+
+let lex_file path =
+  let src = read_file path in
+  List.iter
+    (fun t -> Printf.printf "%s\n%!" (Sla_lexer.tag_name t))
+    (Sla_lexer.tokenize src)
+
+let () =
+  match Array.to_list Sys.argv with
+  | _ :: "--run-file" :: path :: _ -> run_file path
+  | _ :: "--lex-file" :: path :: _ -> lex_file path
+  | _ ->
+      test_lexer ();
+      test_frontend ();
+      Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
+      if !failed > 0 then exit 1

@@ -1,3 +1,9 @@
 (executable
  (name test_sci)
+ (modules test_sci)
  (libraries sci unix))
+
+(executable
+ (name test_sla)
+ (modules test_sla)
+ (libraries sci sla unix))
