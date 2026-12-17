@@ -24008,15 +24008,19 @@ and call_builtin it name args =
          with _ -> VInt 1L)
       end
   | "sa_base64url_encode" ->
+      (* sci sa_crypto.zig order: inSlice, out_len null, write need,
+         unsigned cap truncation, out null, encode. *)
       let dlen = Int64.to_int (to_int64 (need 1)) in
-      let cap = Int64.to_int (to_int64 (need 3)) in
-      if to_int64 (need 4) = 0L then VInt 1L
+      if dlen < 0 || (dlen > 0 && to_int64 (need 0) = 0L) then VInt 1L
+      else if to_int64 (need 4) = 0L then VInt 1L
       else
         (try
            let data = bytes_of_ptr it (need 0) dlen in
            let enc = base64url_encode data in
            mem_store it (need 4) U64 (VInt (Int64.of_int (String.length enc)));
-           if String.length enc > cap then VInt 9L
+           if Int64.unsigned_compare (Int64.of_int (String.length enc))
+                (to_int64 (need 3)) > 0
+           then VInt 9L
            else if to_int64 (need 2) = 0L then VInt 1L
            else begin
              mem_copy_in it (need 2) enc;
@@ -24024,9 +24028,12 @@ and call_builtin it name args =
            end
          with _ -> VInt 1L)
   | "sa_base64url_decode" ->
+      (* sci order: inSlice, strip all trailing '=', out_len null,
+         calcSizeForSlice (len%4=1 invalid, out_len untouched), write
+         need, unsigned cap truncation, out null, group-wise decode
+         writing each valid group before a later invalid group. *)
       let dlen0 = Int64.to_int (to_int64 (need 1)) in
-      let cap = Int64.to_int (to_int64 (need 3)) in
-      if to_int64 (need 4) = 0L then VInt 1L
+      if dlen0 < 0 || (dlen0 > 0 && to_int64 (need 0) = 0L) then VInt 1L
       else
         (try
            let raw = bytes_of_ptr it (need 0) dlen0 in
@@ -24035,17 +24042,35 @@ and call_builtin it name args =
              while !n > 0 && raw.[!n - 1] = '=' do decr n done;
              String.sub raw 0 !n
            in
-           match base64url_decode data with
-           | None -> VInt 1L
-           | Some dec ->
-               mem_store it (need 4) U64
-                 (VInt (Int64.of_int (String.length dec)));
-               if String.length dec > cap then VInt 9L
-               else if to_int64 (need 2) = 0L then VInt 1L
-               else begin
-                 mem_copy_in it (need 2) dec;
-                 VInt 0L
-               end
+           if to_int64 (need 4) = 0L then VInt 1L
+           else if String.length data mod 4 = 1 then VInt 1L
+           else begin
+             let n = String.length data in
+             let need_len =
+               n / 4 * 3 + (match n mod 4 with 2 -> 1 | 3 -> 2 | _ -> 0)
+             in
+             mem_store it (need 4) U64 (VInt (Int64.of_int need_len));
+             if Int64.unsigned_compare (Int64.of_int need_len)
+                  (to_int64 (need 3)) > 0
+             then VInt 9L
+             else if to_int64 (need 2) = 0L then VInt 1L
+             else begin
+               (* Decode group by group; on an invalid group the valid
+                  prefix is already observable in out, as in sci/ASM. *)
+               let out = Buffer.create need_len in
+               let bad = ref false in
+               let i = ref 0 in
+               while !i < n && not !bad do
+                 let take = min 4 (n - !i) in
+                 (match base64url_decode (String.sub data !i take) with
+                  | Some dec -> Buffer.add_string out dec
+                  | None -> bad := true);
+                 i := !i + take
+               done;
+               mem_copy_in it (need 2) (Buffer.contents out);
+               if !bad then VInt 1L else VInt 0L
+             end
+           end
          with _ -> VInt 1L)
   | "sa_bytes_buffer_new" ->
       let h = !(it.fs_next) in
