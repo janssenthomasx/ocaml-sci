@@ -66,10 +66,12 @@ protocolMachine=false), ASM static 保持 probe。
 批 A 22 面 + 批 B 12 面 interp 已真实现 34/34 (lib/ts_stubs.c
 dlopen core+grammar, 句柄注册表在 C 侧, 假库夹具 143 项校验;
 available 要求全部 33 符号全有全无; 本机无 libtree-sitter 时
-available=0/构造器 8/句柄类 2 与 sci 一致); ASM dynamic U4a
-批 A 22 面已真 (dlopen core+grammar、注册表、TSNode 按值 ABI,
-假库夹具 44 项校验, 缺目录 probe 语义, 缺符号 available=0),
-批 B 12 面 dynamic 保持 probe 桩待 U4b; ASM static 保持 probe。
+available=0/构造器 8/句柄类 2 与 sci 一致); ASM dynamic U4a+U4b
+批 A 22 面 + 批 B 12 面已真 34/34 (dlopen core+grammar、
+parser/tree/node/query/cursor 注册表、TSNode 按值 ABI、
+query 编译错误 offset/kind、match capture、tree_edit +
+增量解析, 假库夹具 44+72=116 项校验, 缺目录 probe 语义,
+缺符号 available=0); ASM static 保持 probe。
 
 - sa_ts_available (sa_std/tree_sitter/tree_sitter.sai)
 - sa_ts_node_byte_range (sa_std/tree_sitter/tree_sitter.sai)
