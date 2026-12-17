@@ -22270,6 +22270,10 @@ let test_shaped_profile () =
       ("shaped connect whitespace profile", " ", -22);
       ("shaped connect cert pair missing files",
        "{\"cert_file\":\"a\",\"key_file\":\"b\"}", -5);
+      ("shaped connect cert path too long",
+       Printf.sprintf "{\"cert_file\":\"%s\",\"key_file\":\"b\"}"
+         (String.make 5000 'a'),
+       -5);
       ("shaped connect valid session unsupported",
        "{\"session\":\"aGVsbG8=\"}", -1);
       ("shaped connect max_version 1.2 unsupported",

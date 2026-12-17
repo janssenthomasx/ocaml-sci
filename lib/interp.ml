@@ -9842,9 +9842,18 @@ let tls13_handshake fd cfg =
     ^ u16 (String.length c_verify_data)
     ^ c_verify_data
   in
-  tls_write_all fd
-    (tls_encrypt_record suite hs_key_w hs_iv_w 0L 22
-       (client_flight ^ c_finished_msg));
+  (* fragment client flight at the 16384 record plaintext cap *)
+  let flight = client_flight ^ c_finished_msg in
+  let rec send_flight seq off =
+    if off < String.length flight then begin
+      let n = min 16384 (String.length flight - off) in
+      tls_write_all fd
+        (tls_encrypt_record suite hs_key_w hs_iv_w seq 22
+           (String.sub flight off n));
+      send_flight (Int64.add seq 1L) (off + n)
+    end
+  in
+  send_flight 0L 0;
   { t_fd = fd;
     t_dead = false;
     t_plain = "";
