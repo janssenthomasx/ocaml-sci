@@ -202,3 +202,8 @@ local-file imports, no pkg/plugin/LLVM/WASM trust surface).
   send, outbound peer-window accumulation capped at 2^32-1.
   Raw-client flood test (>2MiB ignoring window) rejected by
   interp and ASM servers. Remaining: F4 bump recycling unit 2.
+- F4 unit2 slice (ssh): ASM ssh internal buffers move from raw
+  bump to size-class core allocator; client/server session close
+  frees session + inbuf/send/recv/hostkey/sftp/channel buffers,
+  channel inbuf grow frees the old block. Other raw-bump helper
+  families (net/tls/json descriptors) remain for later slices.
