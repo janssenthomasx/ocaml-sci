@@ -3216,6 +3216,117 @@ let rsakeygen_src = "@const DIGEST = hex:\\x12\\xdc\\xa1\\x53\\x85\\xcb\\x4f\\x9
 let edsign_src = "@const SEED = hex:\\x9d\\x61\\xb1\\x9d\\xef\\xfd\\x5a\\x60\\xba\\x84\\x4a\\xf4\\x92\\xec\\x2c\\xc4\\x44\\x49\\xc5\\x69\\x7b\\x32\\x69\\x19\\x70\\x3b\\xac\\x03\\x1c\\xae\\x7f\\x60\n@const MSGX = utf8:\"x\"\n@const MSGABC = utf8:\"abc\"\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_ed25519_public_key(&seed: ptr, &out_pk: ptr) -> i32\n@extern sa_ed25519_sign(&seed: ptr, &msg: ptr, msg_len: u64, &out_sig: ptr) -> i32\n@extern sa_ed25519_verify(&pk: ptr, &msg: ptr, msg_len: u64, &sig: ptr, &out_valid: ptr) -> i32\n@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@chkb(&p: ptr, idx: i64, want: i64) -> i64:\nL_ENTRY:\n    q = add p, idx\n    v = load q+0 as u8\n    !q\n    c = call @chk(v, want)\n    !v\n    return c\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    pk = alloc 32\n    sig = alloc 64\n    valid = alloc 8\n    r = call @sa_ed25519_public_key(&SEED, &pk)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&pk, 0, 215)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&pk, 31, 26)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ed25519_sign(&SEED, &MSGX, 0, &sig)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&sig, 0, 229)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&sig, 32, 95)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&sig, 63, 11)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ed25519_verify(&pk, &MSGX, 0, &sig, &valid)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load valid+0 as i32\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ed25519_verify(&pk, &MSGX, 1, &sig, &valid)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load valid+0 as i32\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ed25519_sign(&SEED, &MSGABC, 3, &sig)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ed25519_verify(&pk, &MSGABC, 3, &sig, &valid)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load valid+0 as i32\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    !pk\n    !sig\n    !valid\n    done = eq cnt, 14\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
 let ecsign_src = "@const PRIV = hex:\\xc9\\xaf\\xa9\\xd8\\x45\\xba\\x75\\x16\\x6b\\x5c\\x21\\x57\\x67\\xb1\\xd6\\x93\\x4e\\x50\\xc3\\xdb\\x36\\xe8\\x9b\\x12\\x7b\\x8a\\x62\\x2a\\x12\\x0f\\x67\\x21\n@const PK = hex:\\xdf\\xc4\\x9d\\xd7\\xb0\\x8e\\x0a\\x81\\x68\\x71\\xa7\\xed\\x92\\x1e\\x5c\\x97\\xcc\\xa5\\x36\\x40\\x5d\\x04\\x65\\xf7\\xe7\\x1d\\xa4\\x07\\x62\\x78\\xce\\xec\\x02\\x76\\x6c\\x3b\\x9e\\x68\\xe9\\x8e\\x06\\xd5\\xf6\\x28\\x59\\xe6\\xc9\\x91\\xff\\x69\\x05\\x4b\\xd9\\x4d\\x30\\xdf\\x3a\\x4a\\x1b\\x5f\\x31\\x04\\x0a\\x02\n@const SIG = hex:\\x28\\xdb\\x30\\x75\\x56\\x43\\x07\\xec\\x7a\\x1a\\xfd\\x2b\\x86\\x68\\x47\\xa9\\x89\\x11\\x65\\x31\\x47\\xda\\xd5\\xf8\\x1d\\x9f\\x86\\x02\\x71\\x04\\xcc\\x0d\\xe6\\x80\\x0c\\x96\\x40\\xd2\\x1f\\x2e\\x43\\xef\\xd1\\x47\\x9b\\x9a\\x28\\xb4\\xde\\x2a\\xc6\\x48\\x34\\xab\\x8c\\x58\\xa5\\xe0\\x85\\x1f\\x94\\xa9\\x5b\\x59\n@const ZERO = hex:\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\n@const MSG = utf8:\"sample\"\n@const OK_MSG = utf8:\"ok\\n\"\n@const ERR_MSG = utf8:\"err\\n\"\n@extern sa_ecdsa_p256_sign(&priv: ptr, &msg: ptr, msg_len: u64, &out_sig: ptr) -> i32\n@extern sa_ecdsa_p256_verify(&pk: ptr, &msg: ptr, msg_len: u64, &sig: ptr, &out_valid: ptr) -> i32\n@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n@chkb(&p: ptr, idx: i64, want: i64) -> i64:\nL_ENTRY:\n    q = add p, idx\n    v = load q+0 as u8\n    !q\n    c = call @chk(v, want)\n    !v\n    return c\n@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    sig = alloc 64\n    valid = alloc 8\n    r = call @sa_ecdsa_p256_sign(&PRIV, &MSG, 6, &sig)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&sig, 0, 40)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&sig, 31, 13)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&sig, 32, 230)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&sig, 63, 89)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ecdsa_p256_verify(&PK, &MSG, 6, &sig, &valid)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load valid+0 as i32\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    r = call @sa_ecdsa_p256_sign(&ZERO, &MSG, 6, &sig)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    !sig\n    !valid\n    done = eq cnt, 8\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
 
+let mlkem_src = prog
+  "@const D = hex:\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\\x01\n\
+@const Z = hex:\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\\x02\n\
+@const M = hex:\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\\x03\n\
+@const OK_MSG = utf8:\"ok\\n\"\n\
+@const ERR_MSG = utf8:\"err\\n\"\n\
+@extern sa_mlkem768_keygen(&d: ptr, &z: ptr, &out_ek: ptr, &out_dk: ptr) -> i32\n\
+@extern sa_mlkem768_encaps(&ek: ptr, &m: ptr, &out_ss: ptr, &out_ct: ptr) -> i32\n\
+@extern sa_mlkem768_decaps(&dk: ptr, &ct: ptr, &out_ss: ptr) -> i32\n\
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n\
+@chk(v: i64, want: i64) -> i64:\n\
+L_E:\n\
+    ok = eq v, want\n\
+    !v\n\
+    !want\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    return 1\n\
+L_N:\n\
+    !ok\n\
+    return 0\n\
+@ffi_wrapper main() -> i32:\n\
+L_E:\n\
+    cnt = 0 as i64\n\
+    ek = alloc 1184\n\
+    dk = alloc 2400\n\
+    ct = alloc 1088\n\
+    ss = alloc 32\n\
+    ss2 = alloc 32\n\
+    r = call @sa_mlkem768_keygen(&D, &Z, &ek, &dk)\n\
+    c = call @chk(r, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    r = call @sa_mlkem768_encaps(&ek, &M, &ss, &ct)\n\
+    c = call @chk(r, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    v = load ss+0 as u8\n\
+    c = call @chk(v, 243)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load ss+31 as u8\n\
+    c = call @chk(v, 186)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    r = call @sa_mlkem768_decaps(&dk, &ct, &ss2)\n\
+    c = call @chk(r, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    a = load ss+0 as u64\n\
+    b = load ss2+0 as u64\n\
+    c = call @chk(a, b)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !a\n\
+    !b\n\
+    x = load ct+0 as u8\n\
+    y = xor x, 1\n\
+    store ct+0, y as u8\n\
+    !x\n\
+    !y\n\
+    r = call @sa_mlkem768_decaps(&dk, &ct, &ss2)\n\
+    c = call @chk(r, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    a = load ss+0 as u64\n\
+    b = load ss2+0 as u64\n\
+    neq = ne a, b\n\
+    cnt = add cnt, neq\n\
+    !neq\n\
+    !a\n\
+    !b\n\
+    store ek+0, 255 as u8\n\
+    x = load ek+1 as u8\n\
+    y = or x, 15\n\
+    store ek+1, y as u8\n\
+    !x\n\
+    !y\n\
+    r = call @sa_mlkem768_encaps(&ek, &M, &ss, &ct)\n\
+    c = call @chk(r, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    x = load dk+2336 as u8\n\
+    y = xor x, 1\n\
+    store dk+2336, y as u8\n\
+    !x\n\
+    !y\n\
+    r = call @sa_mlkem768_decaps(&dk, &ct, &ss2)\n\
+    c = call @chk(r, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !ek\n\
+    !dk\n\
+    !ct\n\
+    !ss\n\
+    !ss2\n\
+    done = eq cnt, 10\n\
+    !cnt\n\
+    br done -> L_OK, L_BAD\n\
+L_OK:\n\
+    !done\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_BAD:\n\
+    !done\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n"
+
 let regex_src =
   prog
     "@extern sa_regex_compile(&pat: ptr, len: u64, flags: i32) -> u64\n\
@@ -6284,6 +6395,7 @@ let test_interp () =
   expect_run "ecdsa p256 verify" ecverify_src 0 "ok\n";
   expect_run "ecdsa p256 sign" ecsign_src 0 "ok\n";
   expect_run "ed25519 sign" edsign_src 0 "ok\n";
+  expect_run "mlkem768 extern" mlkem_src 0 "ok\n";
   expect_run "aes gcm" aesgcm_src 0 "ok\n";
   expect_run "rsa jwk spki" rsajwk_src 0 "ok\n";
   expect_run "rsa pkcs1 verify" rsaverify_src 0 "ok\n";
@@ -11684,6 +11796,7 @@ let test_asm_e2e () =
     ("ecverify", ecverify_src, 0, "ok\n");
     ("ecsign", ecsign_src, 0, "ok\n");
     ("edsign", edsign_src, 0, "ok\n");
+    ("mlkem768", mlkem_src, 0, "ok\n");
     ("aesgcm", aesgcm_src, 0, "ok\n");
     ("rsajwk", rsajwk_src, 0, "ok\n");
     ("rsaverify", rsaverify_src, 0, "ok\n");

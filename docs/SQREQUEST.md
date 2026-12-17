@@ -28,13 +28,18 @@ X25519MLKEM768 hybrid (1216B) plus X25519.
 
 ## ML-KEM
 
-Internal only, no SA extern: `lib/mlkem.mli` keygen (d/z 32B ->
-ek 1184 / dk 2400), encaps (ek + m 32B -> ss 32 / ct 1088, FIPS
-203 section 7.1 check), decaps (dk + ct -> ss 32, implicit
-rejection, section 7.2 check).  No constant-time claims:
-correctness-first, decaps selection branches.  Do not advertise
-CT.  If SA-level encaps/keygen is needed, ask bear for an extern
-ABI unit.
+SA externs (interp + ASM, deterministic internal form, caller
+supplies seed randomness; in/out must not overlap; 0=ok, 1=null
+or FIPS 203 section 7 check failure):
+
+    sa_mlkem768_keygen(&d, &z, &out_ek, &out_dk) -> i32
+    sa_mlkem768_encaps(&ek, &m, &out_ss, &out_ct) -> i32
+    sa_mlkem768_decaps(&dk, &ct, &out_ss) -> i32
+
+d/z/m 32B, ek 1184, dk 2400, ct 1088, ss 32.  Bad ct decaps
+still returns 0 with implicit-rejection ss.  No constant-time
+claims: correctness-first, decaps selection branches.  Do not
+advertise CT.
 
 ## Socket and memory boundaries
 

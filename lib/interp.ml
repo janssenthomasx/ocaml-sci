@@ -27420,6 +27420,43 @@ and call_builtin it name args =
                   VInt 0L)
            with _ -> VInt 1L)
       end
+  | "sa_mlkem768_keygen" ->
+      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L
+         || to_int64 (need 2) = 0L || to_int64 (need 3) = 0L
+      then VInt 1L
+      else
+        (try
+           let d = bytes_of_ptr it (need 0) 32 in
+           let z = bytes_of_ptr it (need 1) 32 in
+           let (ek, dk) = Mlkem.keygen ~d ~z in
+           mem_copy_in it (need 2) ek;
+           mem_copy_in it (need 3) dk;
+           VInt 0L
+         with _ -> VInt 1L)
+  | "sa_mlkem768_encaps" ->
+      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L
+         || to_int64 (need 2) = 0L || to_int64 (need 3) = 0L
+      then VInt 1L
+      else
+        (try
+           let ek = bytes_of_ptr it (need 0) Mlkem.ek_len in
+           let m = bytes_of_ptr it (need 1) 32 in
+           let (ss, ct) = Mlkem.encaps ~ek ~m in
+           mem_copy_in it (need 2) ss;
+           mem_copy_in it (need 3) ct;
+           VInt 0L
+         with _ -> VInt 1L)
+  | "sa_mlkem768_decaps" ->
+      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L
+         || to_int64 (need 2) = 0L
+      then VInt 1L
+      else
+        (try
+           let dk = bytes_of_ptr it (need 0) Mlkem.dk_len in
+           let ct = bytes_of_ptr it (need 1) Mlkem.ct_len in
+           mem_copy_in it (need 2) (Mlkem.decaps ~dk ~ct);
+           VInt 0L
+         with _ -> VInt 1L)
   | "sa_ecdsa_p256_verify_prehashed" ->
       if to_int64 (need 3) = 0L then VInt 1L
       else begin
