@@ -560,15 +560,31 @@ constructs or unresolved imports, 0 test-fail.
   out-home everywhere an array value is read (indexing,
   arguments, bindings).  An array-returning `main` and
   extern array returns stay loudly rejected.
-- Tests: `test/test_sla.ml` unit-11 section (29 cases:
+- A trailing match/switch/if statement whose arms
+  produce values is the function's return value (referee
+  `tests/test_unit_enum_match.sla` `pick_value`); a
+  trailing statement that diverges on its own keeps the
+  statement path.
+- Tests: `test/test_sla.ml` unit-11 section (31 cases:
   caller-visible borrow writes for arrays/structs/Vec,
   plain-parameter copy contrasts, borrow onward passing,
-  field places, array-return forms, and the borrow
-  mismatch negatives); referee differential
-  (`sla-differential-unit11.py`): the 7 borrow demos join
-  Arm A stdout-asserted, referee `test_unit_enum_match`
-  flips to passing in Arm E, the unit-7 `neg_array_return`
-  probe retires.
+  field places, array-return forms, trailing-match
+  returns, and the borrow mismatch negatives); referee
+  differential (`sla-differential-unit11.py`): the 7
+  borrow demos and the 3 array-return demos (19, 289,
+  316) join Arm A stdout-asserted, referee
+  `test_unit_enum_match` flips to passing in Arm E, the
+  unit-7 `neg_array_return` probe retires; full-corpus
+  scan 900/925 pass (unit 10: 890, +10 exactly the
+  borrow and array-return targets), 0 test-failures,
+  0 regressions.
+- Still loudly rejected: closures (6), generics and
+  generic `Option`/`Result` values (7), unsuffixed
+  literals that overflow `i32` (5), string switch
+  patterns (2), string comparison, const arrays, string
+  arrays, `|=` and chained assignment (5 singletons),
+  scalar borrow parameters, `&` parameters — 25
+  fail-loud demos remain.
 
 ## Next units (planned)
 
