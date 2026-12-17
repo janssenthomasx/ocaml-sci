@@ -18,7 +18,7 @@ bind_close/session_close, hostkey 未加密 ed25519 文件)。
 (deny 后 accept) 双会话互通验证。ASM S1 已落地 (flags=1 client):
 client_connect 真做 TCP/版本交换/KEXINIT 协商校验/curve25519-sha256
 ECDH/ssh-ed25519 hostkey 验签 (H)/密钥派生 A-D/NEWKEYS/
-aes256-gcm@openssh.com seal+open packet 层; hostkey_fingerprint
+aes256/128-gcm@openssh.com seal+open packet 层 (双路 aes128 回退 + curve25519-sha256@libssh.org 别名, per-direction key_len, OpenSSH 强制 aes128/别名互通); hostkey_fingerprint
 (base64 SHA256, 截断 9) 与 auth_password (service+password,
 错密 4) 及 session_close 真实现, e2e 对 interp server 12 项校验。
 ASM S2 keyfile 未加密+exec、S2b 加密钥 (bcrypt_pbkdf+aes256-ctr, 错密/无密回 4) 已真; S3a sftp channel+stat 已真 (subsystem/INIT/VERSION/STAT, miss 回 3); S3b sftp read/write 已真 (OPEN/READ 32768 循环/EOF, WRITE|CREAT|TRUNC 32768 分块, CLOSE 收尾, miss 回 6, ASM 读上限 4MiB); S4a server listen/accept 已真 (hostkey 未加密 ed25519 加载/TCP listen/accept 内完成 banner+KEXINIT+curve25519 ECDH+hostkey 签 H+NEWKEYS, GCM 方向槽互换, bind/session close 真, flags 保持 1); S4b server auth pending 已真 (service request/password deny-accept/publickey query PK_OK+signed ed25519 验签/double-pending 与 authed 错误码, OpenSSH pubkey 互通, flags 保持 1); S4c server channel 已真 (channel_accept session 确认/非 session 拒绝、channel_exec exec/shell 与 pty/env 泵、channel write/read/send_exit/close 窗口纪律、session_close disconnect, OpenSSH 与 interp 客户端 exec 互通), ASM flags 翻 3 与 interp 一致。

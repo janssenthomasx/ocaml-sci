@@ -214,12 +214,15 @@ type kexinit = {
 }
 
 (* Algorithm selection (U0 decision, see NOTES.md):
-   kex  curve25519-sha256 only (RFC 8731; X25519+SHA-256 already in
-        tls_server.ml).  Add curve25519-sha256@libssh.org alias only if
-        interop testing shows a peer needing it.
+   kex  curve25519-sha256 (RFC 8731) plus the identical
+        curve25519-sha256@libssh.org alias (same wire format, messages
+        30/31, SHA-256 exchange hash) for peers that only offer it.
    host ssh-ed25519 first, then ecdsa-sha2-nistp256, rsa-sha2-256/512
         (verify-side only for client; server needs signing keys).
-   enc  aes256-gcm@openssh.com: reuses tls_server AES-GCM; SSH framing
+   enc  aes256-gcm@openssh.com preferred, aes128-gcm@openssh.com
+        fallback (per-direction negotiation may mix them; key length
+        follows the negotiated cipher per direction): reuses
+        tls_server AES-GCM; SSH framing
         differs from TLS (packet_length sent in clear and used as AAD,
         12-byte IV = fixed part XOR invocation counter, 16-byte tag,
         no separate MAC).  chacha20-poly1305@openssh.com deferred: needs
@@ -232,11 +235,11 @@ type kexinit = {
         pre-auth anyway). *)
 let default_kexinit ~cookie = {
   cookie;
-  kex_algorithms = ["curve25519-sha256"];
+  kex_algorithms = ["curve25519-sha256"; "curve25519-sha256@libssh.org"];
   host_key_algorithms =
     ["ssh-ed25519"; "ecdsa-sha2-nistp256"; "rsa-sha2-512"; "rsa-sha2-256"];
-  encryption_c2s = ["aes256-gcm@openssh.com"];
-  encryption_s2c = ["aes256-gcm@openssh.com"];
+  encryption_c2s = ["aes256-gcm@openssh.com"; "aes128-gcm@openssh.com"];
+  encryption_s2c = ["aes256-gcm@openssh.com"; "aes128-gcm@openssh.com"];
   mac_c2s = ["hmac-sha2-256"];
   mac_s2c = ["hmac-sha2-256"];
   compression_c2s = ["none"];
@@ -402,10 +405,11 @@ type transport_keys = {
   mac_c2s : string; mac_s2c : string;
 }
 
-let derive_transport_keys ~hash ~k ~h ~session_id ~key_len ~iv_len ~mac_len =
+let derive_transport_keys ~hash ~k ~h ~session_id ~key_len_c2s ~key_len_s2c
+    ~iv_len ~mac_len =
   let d letter len = derive_key ~hash ~k ~h ~session_id ~letter ~len in
   { iv_c2s = d 'A' iv_len; iv_s2c = d 'B' iv_len;
-    key_c2s = d 'C' key_len; key_s2c = d 'D' key_len;
+    key_c2s = d 'C' key_len_c2s; key_s2c = d 'D' key_len_s2c;
     mac_c2s = d 'E' mac_len; mac_s2c = d 'F' mac_len }
 
 (* ---------- host key blob + fingerprint ---------- *)
@@ -469,6 +473,18 @@ let fingerprint ~hash host_key_blob = base64_encode (hash host_key_blob)
    16-alignment receivers); receive leniently with block 8.
    VERIFY against OpenSSH/libssh2 in interop test before merge. *)
 let aes256_gcm_key_len = 32
+let aes128_gcm_key_len = 16
+
+(* Negotiated-cipher key length; None for anything we cannot do. *)
+let gcm_key_len_of = function
+  | "aes256-gcm@openssh.com" -> Some aes256_gcm_key_len
+  | "aes128-gcm@openssh.com" -> Some aes128_gcm_key_len
+  | _ -> None
+
+let is_curve25519_kex = function
+  | "curve25519-sha256" | "curve25519-sha256@libssh.org" -> true
+  | _ -> false
+
 let aes256_gcm_iv_len = 12
 let aes256_gcm_tag_len = 16
 let aes256_gcm_send_padding_block = 16

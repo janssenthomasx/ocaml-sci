@@ -6,10 +6,11 @@
    - fd pump over a blocking Unix.file_descr (buffered reader, write-all,
      20s SO_RCVTIMEO/SNDTIMEO by default, matching sci/libssh2).
    - identification-string exchange (banner lines skipped, RFC 4253 4.2).
-   - KEXINIT + negotiation, curve25519-sha256 kex, ssh-ed25519 host key
+   - KEXINIT + negotiation, curve25519-sha256 (+@libssh.org alias) kex,
+     ssh-ed25519 host key
      (client verifies signature over H; identity/fingerprint is the
      caller's decision, same split as sci), NEWKEYS both directions.
-   - aes256-gcm@openssh.com record layer (RFC 5647): packet_length in
+   - aes256/128-gcm@openssh.com record layer (RFC 5647): packet_length in
      clear as AAD, 12-byte IV with low-64 invocation counter, 16-byte
      tag, no MAC.  Send padding block 16, receive lenient block 8
      (Ssh_core constants; interop-verify before merge).
@@ -356,12 +357,15 @@ let exchange_versions (s : session) : unit C.res =
 
 (* ---------- kex: KEXINIT + curve25519-sha256 + NEWKEYS ---------- *)
 
-let our_kexinit (p : prims) : C.kexinit =
+let our_kexinit (p : prims) ?kexinit_override () : C.kexinit =
   let k = C.default_kexinit ~cookie:(p.random_bytes 16) in
+  let k =
+    match kexinit_override with None -> k | Some f -> f k
+  in
   (* Only ssh-ed25519 host-key verification/signing exists in this
      draft; do not advertise ecdsa/rsa from the core default list or
      negotiation could pick an algorithm we then cannot check.
-     Cipher list stays aes256-gcm only (CTR/HMAC fallback: NOTES.md).
+     Cipher list aes256-gcm then aes128-gcm (CTR/HMAC: NOTES.md).
      No strict-kex / ext-info advertisement yet (NOTES.md risk). *)
   { k with C.host_key_algorithms = [ "ssh-ed25519" ] }
 
@@ -391,14 +395,15 @@ let signature_blob (sig_bytes : string) : string =
 
 (* Full transport handshake.  Client: [host_seed] must be None.
    Server: [host_seed] is the 32-byte Ed25519 seed of the host key. *)
-let do_kex (s : session) ~(host_seed : string option) : unit C.res =
+let do_kex (s : session) ~(host_seed : string option) ?kexinit_override ()
+    : unit C.res =
   let* () = exchange_versions s in
   let v_c, v_s =
     match s.role with
     | Client -> (C.our_version, s.peer_version)
     | Server -> (s.peer_version, C.our_version)
   in
-  let ours = our_kexinit s.prims in
+  let ours = our_kexinit s.prims ?kexinit_override () in
   let* our_payload = C.encode_kexinit ours in
   let* () = send_packet s our_payload in
   let* peer_payload = recv_msg s in
@@ -412,13 +417,13 @@ let do_kex (s : session) ~(host_seed : string option) : unit C.res =
     match s.role with Client -> (ours, peer) | Server -> (peer, ours)
   in
   let* neg = C.negotiate_all ~client:client_kex ~server:server_kex in
-  if neg.C.kex <> "curve25519-sha256" then
+  if not (C.is_curve25519_kex neg.C.kex) then
     C.err (C.Unsupported ("kex " ^ neg.C.kex))
   else if neg.C.host_key <> "ssh-ed25519" then
     C.err (C.Unsupported ("host key " ^ neg.C.host_key))
-  else if neg.C.enc_c2s <> "aes256-gcm@openssh.com"
-          || neg.C.enc_s2c <> "aes256-gcm@openssh.com"
-  then C.err (C.Unsupported "cipher (only aes256-gcm@openssh.com)")
+  else if C.gcm_key_len_of neg.C.enc_c2s = None
+          || C.gcm_key_len_of neg.C.enc_s2c = None
+  then C.err (C.Unsupported "cipher (only aes256/128-gcm@openssh.com)")
   else if neg.C.comp_c2s <> "none" || neg.C.comp_s2c <> "none" then
     C.err (C.Unsupported "compression")
   else begin
@@ -522,9 +527,13 @@ let do_kex (s : session) ~(host_seed : string option) : unit C.res =
                   C.ok ()
                 end
         in
+        let key_len_of enc =
+          match C.gcm_key_len_of enc with Some n -> n | None -> 32
+        in
         let keys =
           C.derive_transport_keys ~hash:s.prims.sha256 ~k ~h
-            ~session_id:h ~key_len:C.aes256_gcm_key_len
+            ~session_id:h ~key_len_c2s:(key_len_of neg.C.enc_c2s)
+            ~key_len_s2c:(key_len_of neg.C.enc_s2c)
             ~iv_len:C.aes256_gcm_iv_len ~mac_len:0
         in
         let send_key, send_iv, recv_key, recv_iv =
@@ -550,22 +559,22 @@ let do_kex (s : session) ~(host_seed : string option) : unit C.res =
         end
   end
 
-let handshake_client (prims : prims) (fd : Unix.file_descr) ?timeout () :
-    session C.res =
+let handshake_client (prims : prims) (fd : Unix.file_descr) ?timeout
+    ?kexinit_override () : session C.res =
   let s = make_session prims Client fd ?timeout () in
-  match do_kex s ~host_seed:None with
+  match do_kex s ~host_seed:None ?kexinit_override () with
   | Ok () -> C.ok s
   | Error _ as e ->
       (try Unix.close fd with Unix.Unix_error _ -> ());
       e
 
 let handshake_server (prims : prims) (fd : Unix.file_descr)
-    ~(host_seed : string) ?timeout () : session C.res =
+    ~(host_seed : string) ?timeout ?kexinit_override () : session C.res =
   if String.length host_seed <> 32 then
     C.err (C.Invalid "host_seed must be 32 bytes")
   else
     let s = make_session prims Server fd ?timeout () in
-    match do_kex s ~host_seed:(Some host_seed) with
+    match do_kex s ~host_seed:(Some host_seed) ?kexinit_override () with
     | Ok () -> C.ok s
     | Error _ as e ->
         (try Unix.close fd with Unix.Unix_error _ -> ());

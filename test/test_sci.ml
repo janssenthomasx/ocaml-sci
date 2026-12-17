@@ -19342,6 +19342,524 @@ L_BAD:
     end
   end
 
+(* SSH aes128-gcm fallback + curve25519-sha256@libssh.org alias:
+   pure negotiation order, asymmetric per-direction ciphers against a
+   restricted interp server (interp + ASM client), and OpenSSH client
+   forced to aes128/alias against interp and ASM servers. *)
+let test_ssh_fallback () =
+  let module T = Ssh_transport in
+  let module C = Ssh_core in
+  let prims = T.real_prims in
+  let host_seed = String.make 32 '\013' in
+  (* pure negotiation + derivation *)
+  let base = C.default_kexinit ~cookie:(String.make 16 '\000') in
+  let neg client server =
+    match C.negotiate_all ~client ~server with Ok n -> Some n | Error _ -> None
+  in
+  let enc128 = "aes128-gcm@openssh.com" in
+  let enc256 = "aes256-gcm@openssh.com" in
+  let alias = "curve25519-sha256@libssh.org" in
+  let pure_ok =
+    (match
+       neg
+         { base with C.encryption_c2s = [ enc128; enc256 ] }
+         { base with C.encryption_c2s = [ enc256; enc128 ] }
+     with
+     | Some n -> n.C.enc_c2s = enc128 (* client order wins *)
+     | None -> false)
+    && (match
+          neg base { base with C.encryption_c2s = [ enc128 ] }
+        with
+        | Some n -> n.C.enc_c2s = enc128
+        | None -> false)
+    && (match neg { base with C.kex_algorithms = [ alias ] } base with
+        | Some n -> n.C.kex = alias
+        | None -> false)
+    && (match neg base { base with C.kex_algorithms = [ alias ] } with
+        | Some n -> n.C.kex = alias
+        | None -> false)
+    && (match
+          neg base
+            { base with
+              C.encryption_c2s = [ enc128 ];
+              C.encryption_s2c = [ enc256 ] }
+        with
+        | Some n -> n.C.enc_c2s = enc128 && n.C.enc_s2c = enc256
+        | None -> false)
+    &&
+    let k = String.make 32 '\001' and h = String.make 32 '\002' in
+    let keys =
+      C.derive_transport_keys ~hash:prims.T.sha256 ~k ~h ~session_id:h
+        ~key_len_c2s:16 ~key_len_s2c:32 ~iv_len:12 ~mac_len:0
+    in
+    let keys32 =
+      C.derive_transport_keys ~hash:prims.T.sha256 ~k ~h ~session_id:h
+        ~key_len_c2s:32 ~key_len_s2c:16 ~iv_len:12 ~mac_len:0
+    in
+    String.length keys.C.key_c2s = 16
+    && String.length keys.C.key_s2c = 32
+    && keys.C.key_c2s = String.sub keys32.C.key_c2s 0 16
+    && keys32.C.key_s2c = String.sub keys.C.key_s2c 0 16
+  in
+  report "ssh fallback negotiate pure" pure_ok "negotiation/derive mismatch";
+  (* restricted interp server: alias-only kex, c2s aes128, s2c aes256 *)
+  let restricted k =
+    { k with
+      C.kex_algorithms = [ alias ];
+      C.encryption_c2s = [ enc128 ];
+      C.encryption_s2c = [ enc256 ] }
+  in
+  let start_server kexinit_override =
+    let listener = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Unix.setsockopt listener Unix.SO_REUSEADDR true;
+    Unix.bind listener
+      (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+    Unix.listen listener 1;
+    let port =
+      match Unix.getsockname listener with
+      | Unix.ADDR_INET (_, p) -> p
+      | _ -> 0
+    in
+    flush_all ();
+    match Unix.fork () with
+    | 0 ->
+        ignore (Unix.alarm 30);
+        let ok =
+          try
+            let fd, _ = Unix.accept listener in
+            match
+              T.handshake_server prims fd ~host_seed ~timeout:10.0
+                ?kexinit_override ()
+            with
+            | Error _ -> false
+            | Ok sess -> (
+                match
+                  T.server_auth sess
+                    ~password_handler:
+                      (Some
+                         (fun ~user ~password ->
+                           user = "bear" && password = "s3cret"))
+                    ~publickey_handler:
+                      (Some (fun ~user ~blob:_ ~signed:_ -> user = "bear"))
+                with
+                | Error _ -> false
+                | Ok _ -> (
+                    match
+                      T.server_exec_once sess
+                        ~handler:(fun ~command -> (command ^ "\n", "", 0))
+                    with
+                    | Ok _ -> true
+                    | Error _ -> false))
+          with _ -> false
+        in
+        Unix._exit (if ok then 0 else 2)
+    | pid ->
+        Unix.close listener;
+        (port, pid)
+  in
+  let wait_ok pid =
+    match Unix.waitpid [] pid with
+    | _, Unix.WEXITED 0 -> true
+    | _ -> false
+  in
+  (* interp client against restricted server (asymmetric ciphers) *)
+  let port, pid = start_server (Some restricted) in
+  let interp_ok =
+    match T.client_connect prims ~host:"127.0.0.1" ~port ~timeout:10.0 () with
+    | Error _ -> false
+    | Ok sess -> (
+        let ok =
+          match
+            T.client_auth_password sess ~user:"bear" ~password:"s3cret"
+          with
+          | Error _ -> false
+          | Ok () -> (
+              match T.client_exec sess ~command:"echo hi" with
+              | Ok r -> r.T.stdout = "echo hi\n" && r.T.exit_status = 0
+              | Error _ -> false)
+        in
+        T.disconnect sess;
+        ok)
+  in
+  report "ssh fallback interp asymmetric" (interp_ok && wait_ok pid)
+    "restricted server exec failed";
+  (* ASM client against restricted server *)
+  let dir = Filename.temp_file "sshfb" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o700;
+  let port, pid = start_server (Some restricted) in
+  let client_src =
+    Printf.sprintf
+      {|@const HOST = utf8:"127.0.0.1"
+@const USER = utf8:"bear"
+@const PASS = utf8:"s3cret"
+@const CMD = utf8:"echo hi"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_client_connect(&host: ptr, host_len: u64, port: u32, &out_session: ptr) -> i32
+@extern sa_std_ssh_auth_password(session: ptr, &user: ptr, user_len: u64, &password: ptr, password_len: u64) -> i32
+@extern sa_std_ssh_exec(session: ptr, &command: ptr, command_len: u64, &out_stdout: ptr, &out_stderr: ptr, &out_exit: ptr) -> i32
+@extern sa_std_ssh_buffer_data(buffer: u64) -> ptr
+@extern sa_std_ssh_buffer_len(buffer: u64) -> u64
+@extern sa_std_ssh_buffer_free(buffer: u64) -> i32
+@extern sa_std_ssh_session_close(session: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 64
+    slot2 = alloc 64
+    slot3 = alloc 64
+    r = call @sa_std_ssh_client_connect(&HOST, 9, %d, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sess = load slot+0 as i64
+    r = call @sa_std_ssh_auth_password(sess, &USER, 4, &PASS, 6)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_exec(sess, &CMD, 7, &slot, &slot2, &slot3)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    so = load slot+0 as i64
+    se = load slot2+0 as i64
+    ex = load slot3+0 as i64
+    c = call @chk(ex, 0)
+    cnt = add cnt, c
+    !c
+    !ex
+    l = call @sa_std_ssh_buffer_len(so)
+    d = call @sa_std_ssh_buffer_data(so)
+    call @sa_print_bytes(&d, l)
+    !d
+    !l
+    r = call @sa_std_ssh_buffer_free(so)
+    r = call @sa_std_ssh_buffer_free(se)
+    !so
+    !se
+    r = call @sa_std_ssh_session_close(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !sess
+    !slot
+    !slot2
+    !slot3
+    !r
+    done = eq cnt, 5
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+      port
+  in
+  let build_and_run name src =
+    try
+      let m = Compile.load_source ~filename:"<ssh-fallback-asm>" src in
+      ignore (Compile.verify m);
+      let spath = Filename.concat dir (name ^ ".s") in
+      let opath = Filename.concat dir (name ^ ".o") in
+      let bpath = Filename.concat dir (name ^ ".bin") in
+      let oc = open_out spath in
+      output_string oc (Emit_asm.emit_asm m);
+      close_out oc;
+      let build =
+        Sys.command
+          (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+             opath)
+      in
+      if build <> 0 then (None, "")
+      else begin
+        let ic = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+        let buf = Buffer.create 256 in
+        (try while true do Buffer.add_channel buf ic 128 done
+         with End_of_file -> ());
+        let status = Unix.close_process_in ic in
+        (Some status, Buffer.contents buf)
+      end
+    with _ -> (None, "")
+  in
+  let status, out = build_and_run "client" client_src in
+  report "ssh fallback asm client asymmetric"
+    (status = Some (Unix.WEXITED 0) && out = "echo hi\nok\n" && wait_ok pid)
+    (Printf.sprintf "out=[%s]" out);
+  (* OpenSSH forced aes128 + alias, interp then ASM server *)
+  if Sys.file_exists "/usr/bin/ssh" && Sys.file_exists "/usr/bin/ssh-keygen"
+  then begin
+    let clientkey = Filename.concat dir "clientkey" in
+    let hostkey = Filename.concat dir "hostkey" in
+    let rc1 =
+      Sys.command
+        (Printf.sprintf "ssh-keygen -t ed25519 -N '' -f %s -q" clientkey)
+    in
+    let rc2 =
+      Sys.command
+        (Printf.sprintf "ssh-keygen -t ed25519 -N '' -f %s -q" hostkey)
+    in
+    let contains hay needle =
+      let hn = String.length hay and nn = String.length needle in
+      let rec go i =
+        i + nn <= hn && (String.sub hay i nn = needle || go (i + 1))
+      in
+      nn = 0 || go 0
+    in
+    let run_openssh port tag =
+      let out_file = Filename.concat dir (tag ^ ".out") in
+      let err_file = Filename.concat dir (tag ^ ".err") in
+      let rc =
+        Sys.command
+          (Printf.sprintf
+             "timeout 15 ssh -v -i %s -p %d -c aes128-gcm@openssh.com \
+              -o KexAlgorithms=curve25519-sha256@libssh.org \
+              -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null -o BatchMode=yes \
+              -o IdentitiesOnly=yes -o ConnectTimeout=10 \
+              bear@127.0.0.1 echo-from-openssh > %s 2> %s"
+             clientkey port out_file err_file)
+      in
+      let read_file f =
+        try
+          let ic = open_in_bin f in
+          let s = really_input_string ic (in_channel_length ic) in
+          close_in ic;
+          s
+        with _ -> ""
+      in
+      (rc, read_file out_file, read_file err_file)
+    in
+    let port, pid = start_server None in
+    let rc, out, err = run_openssh port "interp" in
+    report "ssh fallback openssh interp server"
+      (rc1 = 0 && rc = 0 && out = "echo-from-openssh\n"
+       && contains err "aes128-gcm@openssh.com"
+       && contains err "curve25519-sha256@libssh.org" && wait_ok pid)
+      (Printf.sprintf "rc=%d out=[%s]" rc out);
+    (* ASM server program *)
+    let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Unix.bind probe
+      (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+    let aport =
+      match Unix.getsockname probe with
+      | Unix.ADDR_INET (_, p) -> p
+      | _ -> 0
+    in
+    Unix.close probe;
+    let server_src =
+      Printf.sprintf
+        {|@const HOST = utf8:"127.0.0.1"
+@const HK = utf8:"%s"
+@const OUT = utf8:"srv-out\n"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_buffer_len(buffer: u64) -> u64
+@extern sa_std_ssh_buffer_free(buffer: u64) -> i32
+@extern sa_std_ssh_server_listen(&bind_addr: ptr, bind_addr_len: u64, port: u32, &hostkey_path: ptr, hostkey_path_len: u64, &out_bind: ptr) -> i32
+@extern sa_std_ssh_server_bind_close(bind: ptr) -> i32
+@extern sa_std_ssh_server_accept(bind: ptr, &out_session: ptr) -> i32
+@extern sa_std_ssh_server_auth_next(session: ptr, &out_kind: ptr, &out_user: ptr, &out_secret: ptr, &out_state: ptr) -> i32
+@extern sa_std_ssh_server_auth_accept(session: ptr) -> i32
+@extern sa_std_ssh_server_channel_accept(session: ptr, &out_channel: ptr) -> i32
+@extern sa_std_ssh_server_channel_exec(session: ptr, &out_kind: ptr, &out_command: ptr) -> i32
+@extern sa_std_ssh_channel_write(channel: ptr, stream: u32, &data: ptr, data_len: u64, &out_written: ptr) -> i32
+@extern sa_std_ssh_channel_send_exit(channel: ptr, exit_code: i32) -> i32
+@extern sa_std_ssh_channel_close(channel: ptr) -> i32
+@extern sa_std_ssh_server_session_close(session: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 128
+    r = call @sa_std_ssh_server_listen(&HOST, 9, %d, &HK, %d, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    bind = load slot+0 as i64
+    r = call @sa_std_ssh_server_accept(bind, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    sess = load slot+0 as i64
+    jmp L_AUTH
+L_AUTH:
+    slot2 = alloc 64
+    slot3 = alloc 64
+    slot4 = alloc 64
+    r = call @sa_std_ssh_server_auth_next(sess, &slot, &slot2, &slot3, &slot4)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    kind = load slot+0 as i64
+    user = load slot2+0 as i64
+    secret = load slot3+0 as i64
+    state = load slot4+0 as i64
+    r = call @sa_std_ssh_buffer_free(user)
+    r = call @sa_std_ssh_buffer_free(secret)
+    !user
+    !secret
+    !slot2
+    !slot3
+    !slot4
+    is_pw = eq kind, 1
+    br is_pw -> L_PW, L_PK
+L_PW:
+    !is_pw
+    r = call @sa_std_ssh_server_auth_accept(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    jmp L_DONE_AUTH
+L_PK:
+    !is_pw
+    r = call @sa_std_ssh_server_auth_accept(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    query = eq state, 0
+    br query -> L_QUERY, L_DONE_AUTH
+L_QUERY:
+    !query
+    !kind
+    !state
+    jmp L_AUTH
+L_DONE_AUTH:
+    !kind
+    !state
+    r = call @sa_std_ssh_server_channel_accept(sess, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    chan = load slot+0 as i64
+    slot2 = alloc 64
+    r = call @sa_std_ssh_server_channel_exec(sess, &slot, &slot2)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    kind = load slot+0 as i64
+    c = call @chk(kind, 1)
+    cnt = add cnt, c
+    !c
+    !kind
+    cmd = load slot2+0 as i64
+    r = call @sa_std_ssh_buffer_free(cmd)
+    !cmd
+    !slot2
+    r = call @sa_std_ssh_channel_write(chan, 0, &OUT, 8, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    v = load slot+0 as i64
+    c = call @chk(v, 8)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_ssh_channel_send_exit(chan, 0)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_ssh_channel_close(chan)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !chan
+    r = call @sa_std_ssh_server_session_close(sess)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !sess
+    r = call @sa_std_ssh_server_bind_close(bind)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !bind
+    !slot
+    !r
+    done = eq cnt, 15
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+        hostkey aport (String.length hostkey)
+    in
+    (* build server binary, run in background, drive with OpenSSH *)
+    let server_bin =
+      try
+        let m = Compile.load_source ~filename:"<ssh-fallback-srv>" server_src in
+        ignore (Compile.verify m);
+        let spath = Filename.concat dir "server.s" in
+        let opath = Filename.concat dir "server.o" in
+        let bpath = Filename.concat dir "server.bin" in
+        let oc = open_out spath in
+        output_string oc (Emit_asm.emit_asm m);
+        close_out oc;
+        let build =
+          Sys.command
+            (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+               opath)
+        in
+        if build = 0 then Some bpath else None
+      with _ -> None
+    in
+    (match server_bin with
+     | None -> report "ssh fallback openssh asm server" false "build failed"
+     | Some bpath ->
+         flush_all ();
+         (match Unix.fork () with
+          | 0 ->
+              ignore (Unix.alarm 30);
+              Unix.execv bpath [| bpath |]
+          | pid ->
+              Unix.sleepf 0.5;
+              let rc, out, err = run_openssh aport "asm" in
+              let server_ok = wait_ok pid in
+              report "ssh fallback openssh asm server"
+                (rc2 = 0 && rc = 0 && out = "srv-out\n"
+                 && contains err "aes128-gcm@openssh.com"
+                 && contains err "curve25519-sha256@libssh.org"
+                 && server_ok)
+                (Printf.sprintf "rc=%d out=[%s] server_ok=%b" rc out
+                   server_ok)))
+  end
+  else begin
+    incr skipped;
+    Printf.printf "skip ssh fallback openssh (no openssh)\n%!"
+  end
+
 (* sa_keyring interp dlopen libsecret (sci sa_crypto_keyring.zig).
    This machine has no libsecret and tests must never touch a real
    keyring, so a fake libsecret fixture (in-memory map, GError
@@ -21294,6 +21812,7 @@ let () =
   test_ssh_s4a ();
   test_ssh_s4b ();
   test_ssh_s4c ();
+  test_ssh_fallback ();
   test_dtls_core ();
   test_dtls_server "";
   test_dtls_server "ECDHE-RSA-AES256-GCM-SHA384";
