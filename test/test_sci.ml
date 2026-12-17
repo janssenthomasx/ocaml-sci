@@ -14425,6 +14425,279 @@ let test_dtls_ctx () =
      with e -> report "dtls ctx asm" false (Printexc.to_string e))
   end
 
+(* ctx key-match parity: Ed25519 and EC (no embedded public key)
+   mismatch must fail create_memory (-5) in both backends; matching
+   derived public keys succeed.  DTLS file ctx with mismatched Ed
+   key creates but accept fails -5 before any IO. *)
+let ctx_match_src_template = {|
+@const ED_CERT = utf8:"EDCERT_PLACEHOLDER"
+@const ED_KEY = utf8:"EDKEY_PLACEHOLDER"
+@const ED2_KEY = utf8:"ED2KEY_PLACEHOLDER"
+@const EC_CERT = utf8:"ECCERT_PLACEHOLDER"
+@const EC_KEY = utf8:"ECKEY_PLACEHOLDER"
+@const EC2_KEY = utf8:"EC2KEY_PLACEHOLDER"
+@const EC384_CERT = utf8:"EC384CERT_PLACEHOLDER"
+@const EC384_KEY = utf8:"EC384KEY_PLACEHOLDER"
+@const EC3842_KEY = utf8:"EC3842KEY_PLACEHOLDER"
+@const ED_CERT_PATH = utf8:"EDCERTPATH_PLACEHOLDER"
+@const ED2_KEY_PATH = utf8:"ED2KEYPATH_PLACEHOLDER"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_tls_server_ctx_create_memory(&cert_pem: ptr, cert_pem_len: u64, &key_pem: ptr, key_pem_len: u64, &out_ctx: ptr) -> i32
+@extern sa_std_tls_server_ctx_free(ctx: u64) -> i32
+@extern sa_std_dtls_server_ctx_create(&cert_path: ptr, cert_path_len: u64, &key_path: ptr, key_path_len: u64, &out_ctx: ptr) -> i32
+@extern sa_std_dtls_server_ctx_free(ctx: u64) -> i32
+@extern sa_std_dtls_server_accept(ctx: u64, fd: i32, &out_ssl: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 8
+    slot2 = alloc 8
+    r = call @sa_std_tls_server_ctx_create_memory(&ED_CERT, EDCERTLEN_PLACEHOLDER, &ED_KEY, EDKEYLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    ctx = load slot+0 as i64
+    r = call @sa_std_tls_server_ctx_free(ctx)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    !ctx
+    r = call @sa_std_tls_server_ctx_create_memory(&ED_CERT, EDCERTLEN_PLACEHOLDER, &ED2_KEY, ED2KEYLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, -5)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_std_tls_server_ctx_create_memory(&EC_CERT, ECCERTLEN_PLACEHOLDER, &EC_KEY, ECKEYLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    ctx = load slot+0 as i64
+    r = call @sa_std_tls_server_ctx_free(ctx)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    !ctx
+    r = call @sa_std_tls_server_ctx_create_memory(&EC_CERT, ECCERTLEN_PLACEHOLDER, &EC2_KEY, EC2KEYLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, -5)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_std_tls_server_ctx_create_memory(&EC384_CERT, EC384CERTLEN_PLACEHOLDER, &EC384_KEY, EC384KEYLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    ctx = load slot+0 as i64
+    r = call @sa_std_tls_server_ctx_free(ctx)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    !ctx
+    r = call @sa_std_tls_server_ctx_create_memory(&EC384_CERT, EC384CERTLEN_PLACEHOLDER, &EC3842_KEY, EC3842KEYLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, -5)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_std_tls_server_ctx_create_memory(&EC_CERT, ECCERTLEN_PLACEHOLDER, &EC384_KEY, EC384KEYLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, -5)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_std_tls_server_ctx_create_memory(&ED_CERT, EDCERTLEN_PLACEHOLDER, &EC_KEY, ECKEYLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, -5)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_std_dtls_server_ctx_create(&ED_CERT_PATH, EDCERTPATHLEN_PLACEHOLDER, &ED2_KEY_PATH, ED2KEYPATHLEN_PLACEHOLDER, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    ctx = load slot+0 as i64
+    store slot2+0, 77 as i64
+    r = call @sa_std_dtls_server_accept(ctx, 3, &slot2)
+    c = call @chk(r, -5)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load slot2+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_dtls_server_ctx_free(ctx)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    !ctx
+    !slot
+    !slot2
+    done = eq cnt, 15
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+
+let test_ctx_match () =
+  let replace_all s pat rep =
+    let buf = Buffer.create (String.length s) in
+    let plen = String.length pat in
+    let rec go i =
+      if i < String.length s then begin
+        if i + plen <= String.length s && String.sub s i plen = pat
+        then begin Buffer.add_string buf rep; go (i + plen) end
+        else begin Buffer.add_char buf s.[i]; go (i + 1) end
+      end
+    in
+    go 0; Buffer.contents buf
+  in
+  let dir = Filename.temp_file "ctxmatch" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let p name = Filename.concat dir name in
+  let gen =
+    Sys.command
+      (Printf.sprintf
+         "openssl req -x509 -newkey ed25519 -keyout %s -out %s \
+          -days 2 -nodes -subj /CN=localhost 2>/dev/null && \
+          openssl genpkey -algorithm ed25519 -out %s 2>/dev/null && \
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+          -keyout %s -out %s -days 2 -nodes -subj /CN=localhost \
+          2>/dev/null && \
+          openssl ec -in %s -no_public -out %s 2>/dev/null && \
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+          -out %s 2>/dev/null && \
+          openssl ec -in %s -no_public -out %s 2>/dev/null && \
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 \
+          -keyout %s -out %s -days 2 -nodes -subj /CN=localhost \
+          2>/dev/null && \
+          openssl ec -in %s -no_public -out %s 2>/dev/null && \
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 \
+          -out %s 2>/dev/null && \
+          openssl ec -in %s -no_public -out %s 2>/dev/null"
+         (p "ed_key.pem") (p "ed_cert.pem") (p "ed2_key.pem")
+         (p "ec_key_full.pem") (p "ec_cert.pem") (p "ec_key_full.pem")
+         (p "ec_key.pem") (p "ec2_key_full.pem") (p "ec2_key_full.pem")
+         (p "ec2_key.pem")
+         (p "ec384_key_full.pem") (p "ec384_cert.pem")
+         (p "ec384_key_full.pem") (p "ec384_key.pem")
+         (p "ec3842_key_full.pem") (p "ec3842_key_full.pem")
+         (p "ec3842_key.pem"))
+  in
+  if gen <> 0 then report "ctx match" false "openssl cert gen failed"
+  else begin
+    let read_file path =
+      let ic = open_in_bin path in
+      let len = in_channel_length ic in
+      let buf = Bytes.create len in
+      really_input ic buf 0 len;
+      close_in ic;
+      Bytes.to_string buf
+    in
+    let esc s =
+      let buf = Buffer.create (String.length s * 2) in
+      String.iter
+        (fun ch ->
+           if ch = '\n' then Buffer.add_string buf "\\n"
+           else Buffer.add_char buf ch)
+        s;
+      Buffer.contents buf
+    in
+    let pem name =
+      let s = read_file (p name) in
+      (esc s, string_of_int (String.length s))
+    in
+    let (ed_cert, ed_cert_len) = pem "ed_cert.pem" in
+    let (ed_key, ed_key_len) = pem "ed_key.pem" in
+    let (ed2_key, ed2_key_len) = pem "ed2_key.pem" in
+    let (ec_cert, ec_cert_len) = pem "ec_cert.pem" in
+    let (ec_key, ec_key_len) = pem "ec_key.pem" in
+    let (ec2_key, ec2_key_len) = pem "ec2_key.pem" in
+    let (ec384_cert, ec384_cert_len) = pem "ec384_cert.pem" in
+    let (ec384_key, ec384_key_len) = pem "ec384_key.pem" in
+    let (ec3842_key, ec3842_key_len) = pem "ec3842_key.pem" in
+    let src =
+      ctx_match_src_template
+      |> (fun s -> replace_all s "EDCERTPATHLEN_PLACEHOLDER"
+             (string_of_int (String.length (p "ed_cert.pem"))))
+      |> (fun s -> replace_all s "ED2KEYPATHLEN_PLACEHOLDER"
+             (string_of_int (String.length (p "ed2_key.pem"))))
+      |> (fun s -> replace_all s "EDCERTPATH_PLACEHOLDER" (p "ed_cert.pem"))
+      |> (fun s -> replace_all s "ED2KEYPATH_PLACEHOLDER" (p "ed2_key.pem"))
+      |> (fun s -> replace_all s "EC384CERTLEN_PLACEHOLDER" ec384_cert_len)
+      |> (fun s -> replace_all s "EC3842KEYLEN_PLACEHOLDER" ec3842_key_len)
+      |> (fun s -> replace_all s "EC384KEYLEN_PLACEHOLDER" ec384_key_len)
+      |> (fun s -> replace_all s "EC384CERT_PLACEHOLDER" ec384_cert)
+      |> (fun s -> replace_all s "EC3842KEY_PLACEHOLDER" ec3842_key)
+      |> (fun s -> replace_all s "EC384KEY_PLACEHOLDER" ec384_key)
+      |> (fun s -> replace_all s "EDCERTLEN_PLACEHOLDER" ed_cert_len)
+      |> (fun s -> replace_all s "ED2KEYLEN_PLACEHOLDER" ed2_key_len)
+      |> (fun s -> replace_all s "EDKEYLEN_PLACEHOLDER" ed_key_len)
+      |> (fun s -> replace_all s "EDCERT_PLACEHOLDER" ed_cert)
+      |> (fun s -> replace_all s "ED2KEY_PLACEHOLDER" ed2_key)
+      |> (fun s -> replace_all s "EDKEY_PLACEHOLDER" ed_key)
+      |> (fun s -> replace_all s "ECCERTLEN_PLACEHOLDER" ec_cert_len)
+      |> (fun s -> replace_all s "EC2KEYLEN_PLACEHOLDER" ec2_key_len)
+      |> (fun s -> replace_all s "ECKEYLEN_PLACEHOLDER" ec_key_len)
+      |> (fun s -> replace_all s "ECCERT_PLACEHOLDER" ec_cert)
+      |> (fun s -> replace_all s "EC2KEY_PLACEHOLDER" ec2_key)
+      |> (fun s -> replace_all s "ECKEY_PLACEHOLDER" ec_key)
+    in
+    (try expect_run "ctx match interp" src 0 "ok\n"
+     with e -> report "ctx match interp" false (Printexc.to_string e));
+    (try
+       let m = Compile.load_source ~filename:"<ctx-match>" src in
+       ignore (Compile.verify m);
+       let spath = Filename.concat dir "ctxmatch.s" in
+       let opath = Filename.concat dir "ctxmatch.o" in
+       let bpath = Filename.concat dir "ctxmatch.bin" in
+       let oc = open_out spath in
+       output_string oc (Emit_asm.emit_asm m);
+       close_out oc;
+       let build =
+         Sys.command
+           (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+       in
+       if build <> 0 then report "ctx match asm" false "as/ld failed"
+       else begin
+         let ic = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+         let buf = Buffer.create 64 in
+         (try while true do Buffer.add_channel buf ic 128 done
+          with End_of_file -> ());
+         let status = Unix.close_process_in ic in
+         let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+         report "ctx match asm"
+           (code = 0 && Buffer.contents buf = "ok\n")
+           (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+       end
+     with e -> report "ctx match asm" false (Printexc.to_string e))
+  end
+
 (* ASM tls_server S2 e2e: native binary + python ssl client, verified
    chain + server-priority ALPN + echo, for RSA / EC P-256 / Ed25519. *)
 let test_tls_server_asm () =
@@ -22227,6 +22500,7 @@ let () =
   test_tls_server_asm_1302 ();
   test_tls_server_sigalg ();
   test_dtls_ctx ();
+  test_ctx_match ();
   test_tls_mtls ();
   test_mlkem ();
   test_tls_shaped ();

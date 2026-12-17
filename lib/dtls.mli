@@ -102,8 +102,8 @@ val accept_fd :
   (session, int) result
 (** Full DTLS 1.2 handshake over a bound UDP fd; learns the peer
     from the first datagram. [Error -5] on handshake/transport
-    failure, unsupported certificate key (Ed25519), or no common
-    ECDHE+AES-GCM suite. *)
+    failure, cert/key mismatch, or no common ECDHE+AES-GCM suite.
+    Certificate keys: RSA, RSA-PSS, ECDSA P-256/P-384, Ed25519. *)
 
 val read : session -> cap:int -> (string, int) result
 (** Up to [cap] bytes of app data (one record, leftovers buffered).
