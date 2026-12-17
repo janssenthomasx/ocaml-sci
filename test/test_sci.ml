@@ -15103,15 +15103,28 @@ let test_tls_mtls () =
   let ckey = Filename.concat dir "client1key.pem" in
   let rcert = Filename.concat dir "rogue.pem" in
   let rkey = Filename.concat dir "roguekey.pem" in
+  let c384cert = Filename.concat dir "client384.pem" in
+  let c384key = Filename.concat dir "client384key.pem" in
+  let ca384cert = Filename.concat dir "ca384.pem" in
+  let ca384key = Filename.concat dir "ca384key.pem" in
+  let leafcert = Filename.concat dir "leaf.pem" in
+  let leafkey = Filename.concat dir "leafkey.pem" in
+  let leafcsr = Filename.concat dir "leaf.csr" in
+  let leafchain = Filename.concat dir "leafchain.pem" in
   let gen cmd = Sys.command (cmd ^ " 2>/dev/null") in
   let ok_gen =
     gen (Printf.sprintf "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 -nodes -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1" key cert) = 0
     && gen (Printf.sprintf "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout %s -out %s -days 2 -nodes -subj /CN=client1" ckey ccert) = 0
     && gen (Printf.sprintf "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout %s -out %s -days 2 -nodes -subj /CN=rogue" rkey rcert) = 0
+    && gen (Printf.sprintf "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -keyout %s -out %s -days 2 -nodes -subj /CN=client1" c384key c384cert) = 0
+    && gen (Printf.sprintf "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -keyout %s -out %s -days 2 -nodes -subj /CN=client1 -addext basicConstraints=critical,CA:TRUE" ca384key ca384cert) = 0
+    && gen (Printf.sprintf "openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout %s -out %s -nodes -subj /CN=client1" leafkey leafcsr) = 0
+    && gen (Printf.sprintf "openssl x509 -req -in %s -CA %s -CAkey %s -CAcreateserial -out %s -days 2" leafcsr ca384cert ca384key leafcert) = 0
+    && gen (Printf.sprintf "cat %s %s > %s" leafcert ca384cert leafchain) = 0
   in
   if not ok_gen then report "tls mtls asm" false "openssl cert gen failed"
   else begin
-    let run_case name asm expect client_cert client_key =
+    let run_case name asm expect client_cert client_key ca_cert =
       let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
       Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
       let port = match Unix.getsockname probe with Unix.ADDR_INET (_, p) -> p | _ -> 0 in
@@ -15123,8 +15136,8 @@ let test_tls_mtls () =
           "CERTPATHLEN_PLACEHOLDER" (string_of_int (String.length cert)))
           "KEYPATH_PLACEHOLDER" key)
           "KEYPATHLEN_PLACEHOLDER" (string_of_int (String.length key)))
-          "CAPATH_PLACEHOLDER" ccert)
-          "CAPATHLEN_PLACEHOLDER" (string_of_int (String.length ccert)))
+          "CAPATH_PLACEHOLDER" ca_cert)
+          "CAPATHLEN_PLACEHOLDER" (string_of_int (String.length ca_cert)))
           "PORT_PLACEHOLDER" (string_of_int port)
       in
       let src = replace_all (replace_all src "EXPECT_PLACEHOLDER" (string_of_int expect)) "CNT_PLACEHOLDER" (string_of_int cnt) in
@@ -15186,10 +15199,14 @@ let test_tls_mtls () =
       let (_, cstatus) = Unix.waitpid [] cpid in
       report ("tls mtls " ^ name ^ " python client") (cstatus = Unix.WEXITED 0) "python client failed"
     in
-    run_case "pin" true 0 ccert ckey;
-    run_case "nocert" true (-100) "" "";
-    run_case "rogue" true (-100) rcert rkey;
-    run_case "pin" false 0 ccert ckey
+    run_case "pin" true 0 ccert ckey ccert;
+    run_case "nocert" true (-100) "" "" ccert;
+    run_case "rogue" true (-100) rcert rkey ccert;
+    run_case "pin" false 0 ccert ckey ccert;
+    run_case "pin384" true 0 c384cert c384key c384cert;
+    run_case "pin384" false 0 c384cert c384key c384cert;
+    run_case "ca384" true 0 leafchain leafkey ca384cert;
+    run_case "ca384" false 0 leafchain leafkey ca384cert
   end
 
 let tls_shaped_src_template = {|
