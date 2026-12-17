@@ -262,9 +262,9 @@ ASM http retry 已对齐 (wrapper+once 分流, 双路 mock 计数一致)。dtls 
 - tls_server ASM: S1+S2+S3 mTLS+S3c peer 渲染已真 (见上节 partial 登记)。
   tls_shaped ASM: 已真实现 (profile JSON 解析/preset/ALPN/groups/sigalgs
   塑形 hello + hello 捕获 + JA3/JA3-string/JA4 汇编 + negotiated/peer
-  chain/session_blob=-1, supported=1); 已知差异: ASM 仅广告
-  TLS_AES_128_GCM_SHA256 (0x1302/CHACHA20 丢弃, 故 JA3/JA4 与 interp
-  不同), key_share 仅 x25519, TLS<=1.2 ciphers 名不校验不广告,
+  chain/session_blob=-1, supported=1); tls_client/shaped ASM 已支持
+  0x1301+0x1302 (默认双广告, shaped profile 保留 1302, CHACHA20 丢弃);
+  已知差异: key_share 仅 x25519, TLS<=1.2 ciphers 名不校验不广告,
   cert 对/session/grease 回 -1, ca_file 预检读首 64KiB
 
 ## 批次计划

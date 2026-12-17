@@ -13468,7 +13468,7 @@ L_BAD:
     return 1
 |}
 
-let test_tls_client () =
+let test_tls_client_gen name suite =
   let dir = Filename.temp_file "tlsmock" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
@@ -13482,21 +13482,76 @@ let test_tls_client () =
           subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
          key cert)
   in
-  if gen <> 0 then report "tls client interp" false "openssl cert gen failed"
+  if gen <> 0 then report (name ^ " interp") false "openssl cert gen failed"
   else begin
     let script = Filename.concat dir "mock.py" in
     let oc = open_out script in
     output_string oc tls_mock_py;
     close_out oc;
-    let (rd, wr) = Unix.pipe () in
-    let pid =
-      Unix.create_process "python3"
-        [| "python3"; script; cert; key |]
-        Unix.stdin wr Unix.stderr
+    (* suite-restricted runs use openssl s_server -rev (python ssl has
+       no set_ciphersuites); it echoes each line reversed *)
+    let (pid, port, ic) =
+      match suite with
+      | None ->
+          let (rd, wr) = Unix.pipe () in
+          let pid =
+            Unix.create_process "python3"
+              [| "python3"; script; cert; key |] Unix.stdin wr Unix.stderr
+          in
+          Unix.close wr;
+          let ic = Unix.in_channel_of_descr rd in
+          let port = (try input_line ic with _ -> "0") in
+          (pid, port, Some ic)
+      | Some su ->
+          let log = Filename.concat dir "s_server.log" in
+          let fd =
+            Unix.openfile log [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
+              0o644
+          in
+          let pid =
+            Unix.create_process "openssl"
+              [| "openssl"; "s_server"; "-accept"; "127.0.0.1:0"; "-cert";
+                 cert; "-key"; key; "-tls1_3"; "-ciphersuites"; su; "-rev";
+                 "-naccept"; "6" |]
+              Unix.stdin fd fd
+          in
+          Unix.close fd;
+          let rec wait_port n =
+            let content =
+              try
+                let ic = open_in log in
+                let b = Buffer.create 256 in
+                (try Buffer.add_channel b ic 4096 with End_of_file -> ());
+                close_in ic;
+                Buffer.contents b
+              with _ -> ""
+            in
+            let marker = "ACCEPT 127.0.0.1:" in
+            let rec find i =
+              if i + String.length marker > String.length content then None
+              else if String.sub content i (String.length marker) = marker
+              then Some (i + String.length marker)
+              else find (i + 1)
+            in
+            match find 0 with
+            | Some i ->
+                let j = ref i in
+                while
+                  !j < String.length content
+                  && content.[!j] >= '0' && content.[!j] <= '9'
+                do
+                  incr j
+                done;
+                String.sub content i (!j - i)
+            | None ->
+                if n <= 0 then "0"
+                else begin
+                  Unix.sleepf 0.1;
+                  wait_port (n - 1)
+                end
+          in
+          (pid, wait_port 50, None)
     in
-    Unix.close wr;
-    let ic = Unix.in_channel_of_descr rd in
-    let port = (try input_line ic with _ -> "0") in
     let replace_all s pat rep =
       let buf = Buffer.create (String.length s) in
       let plen = String.length pat in
@@ -13515,16 +13570,36 @@ let test_tls_client () =
       go 0;
       Buffer.contents buf
     in
+    let template =
+      match suite with
+      | None -> tls_client_src_template
+      | Some _ ->
+          replace_all
+            (replace_all
+               (replace_all
+                  (replace_all tls_client_src_template "hello-tls\""
+                     "hello-tls\\n\"")
+                  "&MSG, 9" "&MSG, 10")
+               "chk(n, 14)" "chk(n, 10)")
+            "chk(n2, 14)" "chk(n2, 10)"
+          |> fun t -> replace_all t "sa_print_bytes(&buf, 14)"
+                        "sa_print_bytes(&buf, 10)"
+    in
+    let expected =
+      match suite with
+      | None -> "echo:hello-tlsok\n"
+      | Some _ -> "slt-olleh\nok\n"
+    in
     let src =
       replace_all
         (replace_all
-           (replace_all tls_client_src_template "CAPATH_PLACEHOLDER" cert)
+           (replace_all template "CAPATH_PLACEHOLDER" cert)
            "CAPATHLEN_PLACEHOLDER"
            (string_of_int (String.length cert)))
         "PORT_PLACEHOLDER" port
     in
-    (try expect_run "tls client interp" src 0 "echo:hello-tlsok\n"
-     with e -> report "tls client interp" false (Printexc.to_string e));
+    (try expect_run (name ^ " interp") src 0 expected
+     with e -> report (name ^ " interp") false (Printexc.to_string e));
     (try
        let m = Compile.load_source ~filename:"<tls-asm>" src in
        ignore (Compile.verify m);
@@ -13538,7 +13613,7 @@ let test_tls_client () =
          Sys.command
            (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
        in
-       if build <> 0 then report "tls client asm" false "as/ld failed"
+       if build <> 0 then report (name ^ " asm") false "as/ld failed"
        else begin
          let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
          let buf = Buffer.create 64 in
@@ -13546,15 +13621,20 @@ let test_tls_client () =
           with End_of_file -> ());
          let status = Unix.close_process_in ic2 in
          let code = match status with Unix.WEXITED c -> c | _ -> -1 in
-         report "tls client asm"
-           (code = 0 && Buffer.contents buf = "echo:hello-tlsok\n")
+         report (name ^ " asm")
+           (code = 0 && Buffer.contents buf = expected)
            (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
        end
-     with e -> report "tls client asm" false (Printexc.to_string e));
+     with e -> report (name ^ " asm") false (Printexc.to_string e));
     (try Unix.kill pid Sys.sigkill with _ -> ());
     (try ignore (Unix.waitpid [] pid) with _ -> ());
-    (try close_in ic with _ -> ())
+    (match ic with Some ic -> (try close_in ic with _ -> ()) | None -> ())
   end
+
+let test_tls_client () = test_tls_client_gen "tls client" None
+
+let test_tls_client_1302 () =
+  test_tls_client_gen "tls client 1302" (Some "TLS_AES_256_GCM_SHA384")
 
 let wss_mock_py = {|#!/usr/bin/env python3
 import socket, ssl, sys, hashlib, base64, struct
@@ -21234,6 +21314,7 @@ let () =
   test_http2_client ();
   test_http_retry ();
   test_tls_client ();
+  test_tls_client_1302 ();
   test_wss_client ();
   test_tls_server ();
   test_tls_server_asm ();
