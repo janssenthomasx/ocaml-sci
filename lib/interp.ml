@@ -22341,14 +22341,18 @@ and call_builtin it name args =
         mem_store it (need 3) U64 (VInt 0L);
         if is_null (need 0) || is_null (need 1) then VInt 0L else begin
       let addr = bytes_of_ptr it (need 0) 4 in
-      let cap = Int64.to_int (to_int64 (need 2)) in
+      let cap64 = to_int64 (need 2) in
+      let cap = if cap64 < 0L then max_int else Int64.to_int cap64 in
       mem_store it (need 3) U64 (VInt 0L);
       let text =
         string_of_int (Char.code addr.[0]) ^ "." ^ string_of_int (Char.code addr.[1])
         ^ "." ^ string_of_int (Char.code addr.[2]) ^ "."
         ^ string_of_int (Char.code addr.[3])
       in
-      if String.length text > cap then VInt 0L
+      if String.length text > cap then begin
+        mem_copy_in it (need 1) (String.sub text 0 cap);
+        VInt 0L
+      end
       else begin
         mem_copy_in it (need 1) text;
         mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
@@ -22361,10 +22365,14 @@ and call_builtin it name args =
         mem_store it (need 3) U64 (VInt 0L);
         if is_null (need 0) || is_null (need 1) then VInt 0L else begin
       let addr = bytes_of_ptr it (need 0) 16 in
-      let cap = Int64.to_int (to_int64 (need 2)) in
+      let cap64 = to_int64 (need 2) in
+      let cap = if cap64 < 0L then max_int else Int64.to_int cap64 in
       mem_store it (need 3) U64 (VInt 0L);
       let text = format_ipv6_bytes addr in
-      if String.length text > cap then VInt 0L
+      if String.length text > cap then begin
+        mem_copy_in it (need 1) (String.sub text 0 cap);
+        VInt 0L
+      end
       else begin
         mem_copy_in it (need 1) text;
         mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
@@ -22377,7 +22385,8 @@ and call_builtin it name args =
         mem_store it (need 3) U64 (VInt 0L);
         if is_null (need 0) || is_null (need 1) then VInt 0L else begin
       let addr = bytes_of_ptr it (need 0) 6 in
-      let cap = Int64.to_int (to_int64 (need 2)) in
+      let cap64 = to_int64 (need 2) in
+      let cap = if cap64 < 0L then max_int else Int64.to_int cap64 in
       mem_store it (need 3) U64 (VInt 0L);
       let port =
         Char.code addr.[4] lor (Char.code addr.[5] lsl 8)
@@ -22387,7 +22396,10 @@ and call_builtin it name args =
         ^ "." ^ string_of_int (Char.code addr.[2]) ^ "."
         ^ string_of_int (Char.code addr.[3]) ^ ":" ^ string_of_int port
       in
-      if String.length text > cap then VInt 0L
+      if String.length text > cap then begin
+        mem_copy_in it (need 1) (String.sub text 0 cap);
+        VInt 0L
+      end
       else begin
         mem_copy_in it (need 1) text;
         mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
@@ -22402,7 +22414,8 @@ and call_builtin it name args =
       let addr = bytes_of_ptr it (need 0) 16 in
       let portb = bytes_of_ptr it (ptr_add (need 0) 16) 2 in
       let scopeb = bytes_of_ptr it (ptr_add (need 0) 24) 4 in
-      let cap = Int64.to_int (to_int64 (need 2)) in
+      let cap64 = to_int64 (need 2) in
+      let cap = if cap64 < 0L then max_int else Int64.to_int cap64 in
       mem_store it (need 3) U64 (VInt 0L);
       let port = Char.code portb.[0] lor (Char.code portb.[1] lsl 8) in
       let scope =
@@ -22417,7 +22430,10 @@ and call_builtin it name args =
         ^ (if scope <> 0 then "%" ^ string_of_int scope else "")
         ^ "]:" ^ string_of_int port
       in
-      if String.length text > cap then VInt 0L
+      if String.length text > cap then begin
+        mem_copy_in it (need 1) (String.sub text 0 cap);
+        VInt 0L
+      end
       else begin
         mem_copy_in it (need 1) text;
         mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));

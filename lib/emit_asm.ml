@@ -38083,6 +38083,11 @@ e ".Lmp_fin_fail1:";
     e "    add rsp, 256";
     e "    ret";
     e ".Lnf4_fail:";
+    e "    mov rcx, [rsp+16]";
+    e "    lea rsi, [rsp+64]";
+    e "    mov rdi, [rsp+8]";
+    e "    cld";
+    e "    rep movsb";
     e "    xor eax, eax";
     e "    add rsp, 256";
     e "    ret"
@@ -38129,6 +38134,11 @@ e ".Lmp_fin_fail1:";
     e "    add rsp, 256";
     e "    ret";
     e ".Lnf6_fail:";
+    e "    mov rcx, [rsp+16]";
+    e "    lea rsi, [rsp+64]";
+    e "    mov rdi, [rsp+8]";
+    e "    cld";
+    e "    rep movsb";
     e "    xor eax, eax";
     e "    add rsp, 256";
     e "    ret"
@@ -38208,6 +38218,11 @@ e ".Lmp_fin_fail1:";
     e "    add rsp, 256";
     e "    ret";
     e ".Lnsf4_fail:";
+    e "    mov rcx, [rsp+16]";
+    e "    lea rsi, [rsp+64]";
+    e "    mov rdi, [rsp+8]";
+    e "    cld";
+    e "    rep movsb";
     e "    xor eax, eax";
     e "    add rsp, 256";
     e "    ret"
@@ -38287,6 +38302,11 @@ e ".Lmp_fin_fail1:";
     e "    add rsp, 256";
     e "    ret";
     e ".Lnsf6_fail:";
+    e "    mov rcx, [rsp+16]";
+    e "    lea rsi, [rsp+64]";
+    e "    mov rdi, [rsp+8]";
+    e "    cld";
+    e "    rep movsb";
     e "    xor eax, eax";
     e "    add rsp, 256";
     e "    ret"
