@@ -22,12 +22,14 @@ aes256/128-gcm@openssh.com seal+open packet 层 (双路 aes128 回退 + curve255
 (base64 SHA256, 截断 9) 与 auth_password (service+password,
 错密 4) 及 session_close 真实现, e2e 对 interp server 12 项校验。
 ASM S2 keyfile 未加密+exec、S2b 加密钥 (bcrypt_pbkdf+aes256-ctr, 错密/无密回 4) 已真; S3a sftp channel+stat 已真 (subsystem/INIT/VERSION/STAT, miss 回 3); S3b sftp read/write 已真 (OPEN/READ 32768 循环/EOF, WRITE|CREAT|TRUNC 32768 分块, CLOSE 收尾, miss 回 6, ASM 读上限 4MiB); S4a server listen/accept 已真 (hostkey 未加密 ed25519 加载/TCP listen/accept 内完成 banner+KEXINIT+curve25519 ECDH+hostkey 签 H+NEWKEYS, GCM 方向槽互换, bind/session close 真, flags 保持 1); S4b server auth pending 已真 (service request/password deny-accept/publickey query PK_OK+signed ed25519 验签/double-pending 与 authed 错误码, OpenSSH pubkey 互通, flags 保持 1); S4c server channel 已真 (channel_accept session 确认/非 session 拒绝、channel_exec exec/shell 与 pty/env 泵、channel write/read/send_exit/close 窗口纪律、session_close disconnect, OpenSSH 与 interp 客户端 exec 互通), ASM flags 翻 3 与 interp 一致。
-interp probe 剩余 29 (quic18/http3 11, 确数)。
+interp probe 剩余 0 (quic18/http3 11 已真, QI1/QI2)。
 keyring interp 已真实现 (C stub dlopen libsecret-1.so.0, 假库夹具
 19 项校验, 本机无 libsecret 时 available=0/unsupported=8 与 sci
 一致); ASM 保持 probe, 登记 partial (见下)。
-quic/http3 为 sci 真协议机 (ngtcp2+gnutls+nghttp3, 本机三库缺席,
-QI0 loader 已落地: 四库独立 dlopen+61 符号全有全无, caps 真实+缺库 apt 提示, supported 待 QI1 闭环翻)。
+quic/http3 interp 已真 (QI1/QI2: quic_stubs.c dlopen ngtcp2+
+ngtcp2_crypto_gnutls+gnutls+nghttp3, raw stream echo 与 HTTP/3
+GET loopback 双闭环, supported=1; 缺库 supported=0/构造器 -1,
+caps reason 点名缺库+apt 包名)。ASM 仍 probe, 登记 partial。
 
 - sa_std_ssh_auth_keyfile (sa_std/crypto/ssh.sai)
 - sa_std_ssh_auth_password (sa_std/crypto/ssh.sai)
@@ -238,12 +240,12 @@ S3c peer_cert_chain_json ASM 已真: session 存呈现链, 渲染 subject/issuer
 - sa_keyring_remove (sa_std/crypto/crypto.sai)
 - sa_keyring_set (sa_std/crypto/crypto.sai)
 
-## 合计 (2026-12-17 刷新, HEAD 528e16e)
+## 合计 (2026-12-17 刷新, QI1/QI2)
 
 家族总面 139: 双路全真 72 (ssh26+tls_server18+tls_shaped15+dtls11+bcrypt2);
-interp 真/ASM probe 38 (tree_sitter34+keyring4);
-双路 probe 29 (quic18+http3 11, 库已装, QI0 loader 落地, QI1/QI2 协议机待)。
-interp probe 剩余 29; ASM probe 剩余 67。
+interp 真/ASM probe 67 (tree_sitter34+keyring4+quic18+http3 11);
+双路 probe 0。
+interp probe 剩余 0; ASM probe 剩余 67。
 计数口径: probe 按家族计 (supported=0 且无有效会话句柄可创建;
 家族内 JSON/buffer/available 子面功能性不单独扣减)。复核 grep:
 census 清单 grep -c '^- sa' =139; ASM 标签 grep -oE '"sa_ts_[a-z0-9_]+:"'
@@ -262,6 +264,9 @@ ASM http retry 已对齐 (wrapper+once 分流, 双路 mock 计数一致)。dtls 
 - wss ASM: 已真实现 (a9a04b2, ws over ASM TLS transport, test_wss_client interp+ASM 双跑); 旧登记已过期
 - http2 server session: 仅 perform_server_handshake, 无 server 请求处理; 照抄源 src/runtime/sa_http2.zig
 - va_* / native escape 非空: 双路响亮报错 (sci 同为边界)
+- quic/http3 (29): interp dlopen ngtcp2/gnutls/nghttp3 真实现
+  (QI1 raw + QI2 HTTP/3 loopback); ASM probe (supported=0),
+  ASM dlopen/动态链接路径评估中
 - keyring (4): interp dlopen libsecret 真实现 (SA_KEYRING_LIB 仅测试
   夹具注入, 默认 libsecret-1.so.0); ASM probe (available=0, 操作
   unsupported=8), 照抄源 src/runtime/sa_crypto_keyring.zig

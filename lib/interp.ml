@@ -14643,56 +14643,139 @@ and call_builtin it name args =
   | "sa_std_quic_supported" | "sa_std_http3_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
-        mem_store it (need 0) U32 (VInt 0L);
+        mem_store it (need 0) U32
+          (VInt (if Quic.supported () then 1L else 0L));
         VInt 0L
       end
-  (* quic/http3 probe surface: no protocol stack is linked, matching
-     sci without ngtcp2/nghttp3 (dtls is native below). Constructors report -1
-     (UNSUPPORTED) after zeroing the out slot; null out slots and invalid
-     handles report -22; destroy/close of handle 0 succeed. No valid
-     handle can ever be created, so nonzero handles are invalid. *)
-  | "sa_std_quic_endpoint_create" |
-    "sa_std_http3_session_create" | "sa_std_quic_client_connect" ->
-      let out_idx =
-        match name with
-        | "sa_std_quic_client_connect" -> 10
-        | _ -> 0
-      in
-      if to_int64 (need out_idx) = 0L then VInt (-22L)
+  (* quic/http3 real protocol machine (QI1/QI2): dlopen ngtcp2 +
+     GnuTLS crypto backend + nghttp3 in quic_stubs.c, sci semantics.
+     Missing libraries: supported=0, constructors -1, capabilities
+     JSON names the missing library and apt package. *)
+  | "sa_std_quic_endpoint_create" | "sa_std_http3_session_create" ->
+      if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
-        mem_store it (need out_idx) U64 (VInt 0L);
-        VInt (-1L)
+        mem_store it (need 0) U64 (VInt 0L);
+        let (h, code) =
+          if name = "sa_std_quic_endpoint_create"
+          then Quic.endpoint_create_c ()
+          else Quic.h3_create_c ()
+        in
+        mem_store it (need 0) U64 (VInt h);
+        VInt (Int64.of_int code)
       end
   | "sa_std_quic_endpoint_destroy" | "sa_std_quic_conn_close" |
     "sa_std_http3_session_destroy" ->
-      if to_int64 (need 0) = 0L then VInt 0L else VInt (-22L)
+      let h = to_int64 (need 0) in
+      let code =
+        match name with
+        | "sa_std_quic_endpoint_destroy" -> Quic.endpoint_destroy_c h
+        | "sa_std_quic_conn_close" -> Quic.conn_close_c h
+        | _ -> Quic.h3_destroy_c h
+      in
+      VInt (Int64.of_int code)
+  | "sa_std_quic_client_connect" ->
+      if to_int64 (need 10) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 10) U64 (VInt 0L);
+        let str i li =
+          let len = to_int64 (need li) in
+          if len < 0L || len > 1048576L then None
+          else if len = 0L then Some ""
+          else if to_int64 (need i) = 0L then None
+          else
+            try Some (bytes_of_ptr it (need i) (Int64.to_int len))
+            with _ -> None
+        in
+        match str 1 2, str 4 5, str 6 7, str 8 9 with
+        | Some host, Some sni, Some ca, Some alpn ->
+            let port = to_int64 (need 3) in
+            if host = "" || port <= 0L || port > 65535L then VInt (-22L)
+            else begin
+              let (h, code) =
+                Quic.client_connect_c (to_int64 (need 0)) host
+                  (Int64.to_int port) sni ca alpn
+              in
+              mem_store it (need 10) U64 (VInt h);
+              VInt (Int64.of_int code)
+            end
+        | _ -> VInt (-22L)
+      end
+  | "sa_std_quic_server_listen" ->
+      let port = to_int64 (need 1) in
+      let str i li =
+        let len = to_int64 (need li) in
+        if len <= 0L || len > 1048576L || to_int64 (need i) = 0L then None
+        else
+          try Some (bytes_of_ptr it (need i) (Int64.to_int len))
+          with _ -> None
+      in
+      (match str 2 3, str 4 5 with
+       | Some cert, Some key ->
+           if port <= 0L || port > 65535L then VInt (-22L)
+           else
+             VInt
+               (Int64.of_int
+                  (Quic.server_listen_c (to_int64 (need 0))
+                     (Int64.to_int port) cert key))
+       | _ -> VInt (-22L))
+  | "sa_std_quic_server_poll" | "sa_std_quic_conn_poll" ->
+      let timeout = to_int64 (need 1) in
+      let timeout =
+        if timeout < 0L then 0
+        else if timeout > 2147483647L then 2147483647
+        else Int64.to_int timeout
+      in
+      let code =
+        if name = "sa_std_quic_server_poll"
+        then Quic.server_poll_c (to_int64 (need 0)) timeout
+        else Quic.conn_poll_c (to_int64 (need 0)) timeout
+      in
+      VInt (Int64.of_int code)
   | "sa_std_quic_server_accept" ->
       if to_int64 (need 1) = 0L then VInt (-22L)
       else begin
         mem_store it (need 1) U64 (VInt 0L);
-        VInt (-22L)
+        let (h, code) = Quic.server_accept_c (to_int64 (need 0)) in
+        mem_store it (need 1) U64 (VInt h);
+        VInt (Int64.of_int code)
       end
-  | "sa_std_quic_server_listen" ->
-      let port = to_int64 (need 1) in
-      if to_int64 (need 0) = 0L || port = 0L || port < 0L || port > 65535L
-      then VInt (-22L)
-      else VInt (-1L)
-  | "sa_std_quic_server_poll" | "sa_std_quic_conn_handshake_completed" |
-    "sa_std_http3_request_field" | "sa_std_http3_submit_response" ->
-      VInt (-22L)
-  | "sa_std_quic_conn_poll" ->
-      if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+  | "sa_std_quic_conn_handshake_completed" ->
+      if to_int64 (need 1) = 0L then VInt (-22L)
+      else begin
+        let (done_, code) = Quic.handshake_c (to_int64 (need 0)) in
+        if code = 0 then mem_store it (need 1) U32 (VInt done_);
+        VInt (Int64.of_int code)
+      end
   | "sa_std_quic_stream_open" ->
       if to_int64 (need 1) = 0L then VInt (-22L)
       else begin
         mem_store it (need 1) I64 (VInt (-1L));
-        if to_int64 (need 0) = 0L then VInt (-22L) else VInt (-1L)
+        let (sid, code) = Quic.stream_open_c (to_int64 (need 0)) in
+        mem_store it (need 1) I64 (VInt sid);
+        VInt (Int64.of_int code)
       end
   | "sa_std_quic_stream_write" ->
       if to_int64 (need 5) = 0L then VInt (-22L)
       else begin
         mem_store it (need 5) U64 (VInt 0L);
-        VInt (-22L)
+        let len = to_int64 (need 3) in
+        if len < 0L || len > 16777216L || to_int64 (need 2) = 0L
+        then VInt (-22L)
+        else begin
+          let data =
+            try bytes_of_ptr it (need 2) (Int64.to_int len)
+            with _ -> ""
+          in
+          if Int64.of_int (String.length data) <> len then VInt (-22L)
+          else begin
+            let (written, code) =
+              Quic.stream_write_c (to_int64 (need 0)) (to_int64 (need 1))
+                data (if to_int64 (need 4) <> 0L then 1 else 0)
+            in
+            mem_store it (need 5) U64 (VInt written);
+            VInt (Int64.of_int code)
+          end
+        end
       end
   | "sa_std_quic_stream_read" | "sa_std_http3_stream_read" ->
       if to_int64 (need 4) = 0L then VInt (-22L)
@@ -14700,25 +14783,133 @@ and call_builtin it name args =
         mem_store it (need 4) U64 (VInt 0L);
         if to_int64 (need 5) <> 0L then
           mem_store it (need 5) U32 (VInt 0L);
-        if to_int64 (need 0) = 0L then VInt (-22L)
-        else if name = "sa_std_quic_stream_read" then VInt (-11L)
-        else VInt (-22L)
+        let cap = to_int64 (need 3) in
+        if cap < 0L then VInt (-22L)
+        else begin
+          let (data, fin, code) =
+            if name = "sa_std_quic_stream_read"
+            then
+              Quic.stream_read_c (to_int64 (need 0)) (to_int64 (need 1)) cap
+            else
+              Quic.h3_stream_read_c (to_int64 (need 0)) (to_int64 (need 1))
+                cap
+          in
+          if data <> "" then begin
+            if to_int64 (need 2) = 0L then VInt (-22L)
+            else begin
+              write_bytes it (need 2) data;
+              mem_store it (need 4) U64
+                (VInt (Int64.of_int (String.length data)));
+              if to_int64 (need 5) <> 0L then
+                mem_store it (need 5) U32 (VInt (Int64.of_int fin));
+              VInt (Int64.of_int code)
+            end
+          end
+          else begin
+            if to_int64 (need 5) <> 0L then
+              mem_store it (need 5) U32 (VInt (Int64.of_int fin));
+            VInt (Int64.of_int code)
+          end
+        end
       end
   | "sa_std_http3_session_bind" ->
-      if to_int64 (need 0) = 0L || to_int64 (need 1) = 0L then VInt (-22L)
-      else VInt (-1L)
-  | "sa_std_http3_submit_request" | "sa_std_http3_server_next_request" ->
-      let out_idx = if name = "sa_std_http3_submit_request" then 9 else 1 in
-      if to_int64 (need out_idx) = 0L then VInt (-22L)
+      VInt
+        (Int64.of_int
+           (Quic.h3_bind_c (to_int64 (need 0)) (to_int64 (need 1))))
+  | "sa_std_http3_submit_request" ->
+      if to_int64 (need 9) = 0L then VInt (-22L)
       else begin
-        mem_store it (need out_idx) I64 (VInt (-1L));
-        VInt (-22L)
+        mem_store it (need 9) I64 (VInt (-1L));
+        let str i li =
+          let len = to_int64 (need li) in
+          if len < 0L || len > 16777216L then None
+          else if len = 0L then Some ""
+          else if to_int64 (need i) = 0L then None
+          else
+            try Some (bytes_of_ptr it (need i) (Int64.to_int len))
+            with _ -> None
+        in
+        match str 1 2, str 3 4, str 5 6, str 7 8 with
+        | Some method_, Some authority, Some path, Some body ->
+            if method_ = "" || authority = "" || path = ""
+            then VInt (-22L)
+            else begin
+              let (sid, code) =
+                Quic.h3_submit_request_c (to_int64 (need 0)) method_
+                  authority path body
+              in
+              mem_store it (need 9) I64 (VInt sid);
+              VInt (Int64.of_int code)
+            end
+        | _ -> VInt (-22L)
+      end
+  | "sa_std_http3_server_next_request" ->
+      if to_int64 (need 1) = 0L then VInt (-22L)
+      else begin
+        mem_store it (need 1) I64 (VInt (-1L));
+        let (sid, code) = Quic.h3_next_request_c (to_int64 (need 0)) in
+        mem_store it (need 1) I64 (VInt sid);
+        VInt (Int64.of_int code)
+      end
+  | "sa_std_http3_request_field" ->
+      (* (session, stream_id, name, name_len, out, out_cap, out_len) *)
+      if to_int64 (need 6) = 0L then VInt (-22L)
+      else begin
+        let len = to_int64 (need 3) in
+        if len < 0L || len > 1048576L
+           || (len > 0L && to_int64 (need 2) = 0L)
+        then VInt (-22L)
+        else begin
+          let field =
+            if len = 0L then ""
+            else bytes_of_ptr it (need 2) (Int64.to_int len)
+          in
+          let cap = to_int64 (need 5) in
+          if cap < 0L then VInt (-22L)
+          else begin
+            let (data, full_len, code) =
+              Quic.h3_request_field_c (to_int64 (need 0))
+                (to_int64 (need 1)) field cap
+            in
+            if code = -11 || code = -22 then VInt (Int64.of_int code)
+            else begin
+              mem_store it (need 6) U64 (VInt (Int64.of_int full_len));
+              if cap = 0L then VInt 0L
+              else if data <> "" && to_int64 (need 4) = 0L then VInt (-22L)
+              else begin
+                if data <> "" then write_bytes it (need 4) data;
+                VInt (Int64.of_int code)
+              end
+            end
+          end
+        end
+      end
+  | "sa_std_http3_submit_response" ->
+      let len = to_int64 (need 4) in
+      if len < 0L || len > 16777216L
+         || (len > 0L && to_int64 (need 3) = 0L)
+      then VInt (-22L)
+      else begin
+        let body =
+          if len = 0L then ""
+          else bytes_of_ptr it (need 3) (Int64.to_int len)
+        in
+        let status = to_int64 (need 2) in
+        VInt
+          (Int64.of_int
+             (Quic.h3_submit_response_c (to_int64 (need 0))
+                (to_int64 (need 1))
+                (Int64.to_int (Int64.logand status 0xffffffffL)) body))
       end
   | "sa_std_http3_response_status" ->
       if to_int64 (need 2) = 0L then VInt (-22L)
       else begin
         mem_store it (need 2) U32 (VInt 0L);
-        VInt (-22L)
+        let (status, code) =
+          Quic.h3_response_status_c (to_int64 (need 0)) (to_int64 (need 1))
+        in
+        if code = 0 then mem_store it (need 2) U32 (VInt status);
+        VInt (Int64.of_int code)
       end
   (* tls client: real TLS 1.3 (x25519 + AES-GCM, chain verification) *)
   | "sa_std_tls_client_connect" | "sa_std_tls_client_connect_config" |

@@ -6313,7 +6313,65 @@ let test_interp () =
   expect_run "unicode normalize" unicode_src 0 "ok\n";
   (* dtls ctx create/free real in both backends (B1); accept of a
      valid ctx still -1 in ASM, interp would handshake *)
-  expect_run "dtls quic http3 probe" probe2_src 0 "ok\n";
+  expect_run "dtls quic http3 probe interp"
+    (let s = probe2_src in
+     let s =
+       str_replace_all s
+         "r = call @sa_std_quic_endpoint_create(&slot)\n    c = call @chk(r, -1)"
+         "r = call @sa_std_quic_endpoint_create(&slot)\n    c = call @chk(r, 0)"
+     in
+     let s =
+       str_replace_all s
+         "r = call @sa_std_quic_client_connect(0, &HOST, 9, 443, &HOST, 0, &HOST, 0, &HOST, 0, &slot)\n    c = call @chk(r, -1)"
+         "r = call @sa_std_quic_client_connect(0, &HOST, 9, 443, &HOST, 0, &HOST, 0, &HOST, 0, &slot)\n    c = call @chk(r, 0)"
+     in
+     let s =
+       str_replace_all s
+         "r = call @sa_std_quic_server_listen(5, 443, &CERT, 8, &CERT, 8)\n    c = call @chk(r, -1)"
+         "r = call @sa_std_quic_server_listen(5, 443, &CERT, 8, &CERT, 8)\n    c = call @chk(r, -22)"
+     in
+     let s =
+       str_replace_all s
+         "r = call @sa_std_quic_conn_poll(5, 0)\n    c = call @chk(r, -1)"
+         "r = call @sa_std_quic_conn_poll(5, 0)\n    c = call @chk(r, -22)"
+     in
+     let s =
+       str_replace_all s
+         "r = call @sa_std_quic_stream_open(5, &slot)\n    c = call @chk(r, -1)"
+         "r = call @sa_std_quic_stream_open(5, &slot)\n    c = call @chk(r, -22)"
+     in
+     let s =
+       str_replace_all s
+         "r = call @sa_std_http3_session_create(&slot)\n    c = call @chk(r, -1)"
+         "r = call @sa_std_http3_session_create(&slot)\n    c = call @chk(r, 0)"
+     in
+     let s =
+       str_replace_all s
+         "r = call @sa_std_http3_session_bind(5, 6)\n    c = call @chk(r, -1)"
+         "r = call @sa_std_http3_session_bind(5, 6)\n    c = call @chk(r, -22)"
+     in
+     let s =
+       str_replace_all s
+         "r = call @sa_std_quic_stream_read(5, 0, &buf, 64, &slot, &slot2)\n    c = call @chk(r, -11)"
+         "r = call @sa_std_quic_stream_read(5, 0, &buf, 64, &slot, &slot2)\n    c = call @chk(r, -22)"
+     in
+     let s =
+       str_replace_all s
+         "r = call @sa_std_quic_endpoint_create(&slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)"
+         "r = call @sa_std_quic_endpoint_create(&slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = ne v, 0"
+     in
+     let s =
+       str_replace_all s
+         "r = call @sa_std_quic_client_connect(0, &HOST, 9, 443, &HOST, 0, &HOST, 0, &HOST, 0, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)"
+         "r = call @sa_std_quic_client_connect(0, &HOST, 9, 443, &HOST, 0, &HOST, 0, &HOST, 0, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = ne v, 0"
+     in
+     let s =
+       str_replace_all s
+         "r = call @sa_std_http3_session_create(&slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)"
+         "r = call @sa_std_http3_session_create(&slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = ne v, 0"
+     in
+     s)
+    0 "ok\n";
   expect_run "tls probe" probe3_src 0 "ok\n";
   expect_run "tls server ctx" tlssrvctx_src 0 "ok\n";
   expect_run "tls server/shaped only" tls_only_src 0 "ok\n";
@@ -6350,7 +6408,13 @@ let test_interp () =
   expect_run "tui core interp" tui_src 0 "ok\n";
   expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
   expect_run "peer helpers interp" peer_src 0 "ok\n";
-  expect_run "probe surface interp" (str_replace_all probe_src "c = call @chk(v, 248)" "c = call @chk(v, 187)") 0 "ok\n";
+  expect_run "probe surface interp"
+    (str_replace_all
+       (str_replace_all probe_src "c = call @chk(v, 248)"
+          "c = call @chk(v, 196)")
+       "v = load slot+0 as u32\nc = call @chk(v, 0)\ncnt = add cnt, c\n!c\n!v\nv = call @sa_std_http2_supported"
+       "v = load slot+0 as u32\nc = call @chk(v, 1)\ncnt = add cnt, c\n!c\n!v\nv = call @sa_std_http2_supported")
+    0 "ok\n";
   Unix.putenv "SA_KEYRING_LIB" "/nonexistent-bear-libsecret.so";
   expect_run "bcrypt keyring bulk interp" small_src 0 "ok\n";
   Unix.putenv "SA_KEYRING_LIB" "";
@@ -24119,6 +24183,229 @@ let test_quic_loader () =
   let p = Quic.probe () in
   report "quic loader reload present" p.Quic.ngtcp2 p.Quic.reason
 
+let quic_free_port () =
+  let fd = Unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in
+  Unix.bind fd (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+  let port =
+    match Unix.getsockname fd with
+    | Unix.ADDR_INET (_, p) -> p
+    | _ -> 0
+  in
+  Unix.close fd;
+  port
+
+let quic_cert_pair () =
+  let dir = Filename.temp_file "quic" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o700;
+  let cert = Filename.concat dir "cert.pem" in
+  let key = Filename.concat dir "key.pem" in
+  let cmd =
+    Printf.sprintf
+      "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2        -nodes -subj /CN=localhost        -addext subjectAltName=DNS:localhost >/dev/null 2>&1"
+      (Filename.quote key) (Filename.quote cert)
+  in
+  if Sys.command cmd <> 0 then None else Some (cert, key)
+
+(* QI1 raw QUIC loopback: handshake + stream echo, interp machine *)
+let test_quic_loopback () =
+  if not (Quic.supported ()) then
+    report "quic loopback" false "libraries missing"
+  else
+    match quic_cert_pair () with
+    | None -> report "quic loopback" false "cert gen failed"
+    | Some (cert, key) ->
+        let port = quic_free_port () in
+        let (ep, c1) = Quic.endpoint_create_c () in
+        let c2 = Quic.server_listen_c ep port cert key in
+        let (cep, _) = Quic.endpoint_create_c () in
+        let (conn, c3) =
+          Quic.client_connect_c cep "127.0.0.1" port "localhost" cert "h3"
+        in
+        let server = ref 0L in
+        let pump () =
+          ignore (Quic.server_poll_c ep 2);
+          ignore (Quic.conn_poll_c conn 2);
+          if !server = 0L then begin
+            let (h, c) = Quic.server_accept_c ep in
+            if c = 0 then server := h
+          end;
+          if !server <> 0L then ignore (Quic.conn_poll_c !server 0)
+        in
+        let hs_done () =
+          let (d1, _) = Quic.handshake_c conn in
+          let (d2, _) =
+            if !server <> 0L then Quic.handshake_c !server else (0L, 0)
+          in
+          d1 = 1L && d2 = 1L
+        in
+        let rec wait_hs n = n > 0 && (pump (); hs_done () || wait_hs (n - 1)) in
+        let ok_hs = wait_hs 300 in
+        let (sid, c4) = if ok_hs then Quic.stream_open_c conn else (-1L, -5) in
+        let (_, c5) =
+          if c4 = 0 then Quic.stream_write_c conn sid "ping-quic" 1
+          else (0L, -5)
+        in
+        let got = ref "" and got_fin = ref 0 in
+        let rec wait_read n =
+          if n <= 0 then false
+          else begin
+            pump ();
+            let (data, fin, code) =
+              if !server <> 0L
+              then Quic.stream_read_c !server sid 64L
+              else ("", 0, -11)
+            in
+            if code = 0 then begin
+              got := !got ^ data;
+              got_fin := fin;
+              !got_fin = 1 || wait_read (n - 1)
+            end
+            else wait_read (n - 1)
+          end
+        in
+        let ok_read = c5 = 0 && wait_read 300 in
+        let (_, c6) =
+          if ok_read then Quic.stream_write_c !server sid "pong-quic" 1
+          else (0L, -5)
+        in
+        let back = ref "" and back_fin = ref 0 in
+        let rec wait_back n =
+          if n <= 0 then false
+          else begin
+            pump ();
+            let (data, fin, code) = Quic.stream_read_c conn sid 64L in
+            if code = 0 then begin
+              back := !back ^ data;
+              back_fin := fin;
+              !back_fin = 1 || wait_back (n - 1)
+            end
+            else wait_back (n - 1)
+          end
+        in
+        let ok_back = c6 = 0 && wait_back 300 in
+        report "quic loopback"
+          (c1 = 0 && c2 = 0 && c3 = 0 && ok_hs && ok_read && ok_back
+           && !got = "ping-quic" && !back = "pong-quic")
+          (Printf.sprintf "codes %d %d %d %d %d %d hs=%b got=%S back=%S"
+             c1 c2 c3 c4 c5 c6 ok_hs !got !back);
+        ignore (Quic.conn_close_c conn);
+        if !server <> 0L then ignore (Quic.conn_close_c !server);
+        ignore (Quic.endpoint_destroy_c ep);
+        ignore (Quic.endpoint_destroy_c cep)
+
+(* QI2 HTTP/3 loopback: GET request/response over QUIC *)
+let test_http3_loopback () =
+  if not (Quic.supported ()) then
+    report "http3 loopback" false "libraries missing"
+  else
+    match quic_cert_pair () with
+    | None -> report "http3 loopback" false "cert gen failed"
+    | Some (cert, key) ->
+        let port = quic_free_port () in
+        let (ep, _) = Quic.endpoint_create_c () in
+        let c_listen = Quic.server_listen_c ep port cert key in
+        let (cep, _) = Quic.endpoint_create_c () in
+        let (conn, c_conn) =
+          Quic.client_connect_c cep "127.0.0.1" port "localhost" cert "h3"
+        in
+        let server = ref 0L in
+        let pump () =
+          ignore (Quic.server_poll_c ep 2);
+          ignore (Quic.conn_poll_c conn 2);
+          if !server = 0L then begin
+            let (h, c) = Quic.server_accept_c ep in
+            if c = 0 then server := h
+          end;
+          if !server <> 0L then ignore (Quic.conn_poll_c !server 0)
+        in
+        let hs_done () =
+          let (d1, _) = Quic.handshake_c conn in
+          let (d2, _) =
+            if !server <> 0L then Quic.handshake_c !server else (0L, 0)
+          in
+          d1 = 1L && d2 = 1L
+        in
+        let rec wait_hs n = n > 0 && (pump (); hs_done () || wait_hs (n - 1)) in
+        let ok_hs = wait_hs 300 in
+        let (csess, _) = Quic.h3_create_c () in
+        let (ssess, _) = Quic.h3_create_c () in
+        let c_bind1 = Quic.h3_bind_c csess conn in
+        let c_bind2 =
+          if !server <> 0L then Quic.h3_bind_c ssess !server else -5
+        in
+        for _ = 1 to 20 do pump () done;
+        let (sid, c_req) =
+          Quic.h3_submit_request_c csess "GET" "localhost" "/hello" ""
+        in
+        let req_sid = ref (-1L) in
+        let rec wait_req n =
+          if n <= 0 then false
+          else begin
+            pump ();
+            let (h, c) = Quic.h3_next_request_c ssess in
+            if c = 0 then begin req_sid := h; true end
+            else wait_req (n - 1)
+          end
+        in
+        let ok_req = c_req = 0 && wait_req 300 in
+        let (path_v, _, c_path) =
+          if ok_req
+          then Quic.h3_request_field_c ssess !req_sid ":path" 64L
+          else ("", 0, -5)
+        in
+        let (method_v, _, c_method) =
+          if ok_req
+          then Quic.h3_request_field_c ssess !req_sid ":method" 64L
+          else ("", 0, -5)
+        in
+        let c_resp =
+          if ok_req
+          then Quic.h3_submit_response_c ssess !req_sid 200 "hello-h3"
+          else -5
+        in
+        let status = ref 0L in
+        let rec wait_status n =
+          if n <= 0 then false
+          else begin
+            pump ();
+            let (st, c) = Quic.h3_response_status_c csess sid in
+            if c = 0 then begin status := st; true end
+            else wait_status (n - 1)
+          end
+        in
+        let ok_status = c_resp = 0 && wait_status 300 in
+        let body = ref "" and body_fin = ref 0 in
+        let rec wait_body n =
+          if n <= 0 then false
+          else begin
+            pump ();
+            let (data, fin, code) = Quic.h3_stream_read_c csess sid 64L in
+            if code = 0 then begin
+              body := !body ^ data;
+              body_fin := fin;
+              !body_fin = 1 || wait_body (n - 1)
+            end
+            else wait_body (n - 1)
+          end
+        in
+        let ok_body = ok_status && wait_body 300 in
+        report "http3 loopback"
+          (c_listen = 0 && c_conn = 0 && ok_hs && c_bind1 = 0
+           && c_bind2 = 0 && ok_req && c_path = 0 && path_v = "/hello"
+           && c_method = 0 && method_v = "GET" && ok_status
+           && !status = 200L && ok_body && !body = "hello-h3")
+          (Printf.sprintf
+             "listen=%d conn=%d hs=%b bind=%d/%d req=%b path=%S method=%S               status=%Ld body=%S"
+             c_listen c_conn ok_hs c_bind1 c_bind2 ok_req path_v method_v
+             !status !body);
+        ignore (Quic.h3_destroy_c csess);
+        ignore (Quic.h3_destroy_c ssess);
+        ignore (Quic.conn_close_c conn);
+        if !server <> 0L then ignore (Quic.conn_close_c !server);
+        ignore (Quic.endpoint_destroy_c ep);
+        ignore (Quic.endpoint_destroy_c cep)
+
 
 let () =
   test_tui_pty ();
@@ -24206,5 +24493,7 @@ let () =
   test_cons_heap ();
   test_stdlib_exits ();
   test_quic_loader ();
+  test_quic_loopback ();
+  test_http3_loopback ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1
