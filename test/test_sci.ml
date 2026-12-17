@@ -15342,10 +15342,30 @@ let test_mlkem () =
         = "f39b95557ee52af1954cd59f19febcb39f127e4abefc6f90546e7b8139ce94ba"
      && Mlkem.decaps ~dk ~ct = ss
      && Mlkem.decaps ~dk ~ct:(Bytes.to_string bad) <> ss);
+  (* FIPS 203 section 7 input checks (interp; ASM core mirrors) *)
+  let bad_ek = Bytes.of_string ek in
+  Bytes.set bad_ek 0 '\xff';
+  Bytes.set bad_ek 1
+    (Char.chr (Char.code ek.[1] lor 0x0f));
+  let bad_dk = Bytes.of_string dk in
+  Bytes.set bad_dk 2336 (Char.chr (Char.code dk.[2336] lxor 1));
+  check "mlkem768 section7 checks"
+    ((try
+        ignore
+          (Mlkem.encaps ~ek:(Bytes.to_string bad_ek)
+             ~m:(String.make 32 '\x03'));
+        false
+      with Invalid_argument _ -> true)
+     && (try
+           ignore (Mlkem.decaps ~dk:(Bytes.to_string bad_dk) ~ct);
+           false
+         with Invalid_argument _ -> true));
   (* bun (BoringSSL) server interop: forces the 0x11ec hybrid path
      when bun is on PATH; python/OpenSSL 3.0 mock above cannot. *)
-  if Sys.command "command -v bun >/dev/null 2>&1" <> 0 then
-    report "tls shaped bun mlkem interp" true "bun absent, skipped"
+  if Sys.command "command -v bun >/dev/null 2>&1" <> 0 then begin
+    report "tls shaped bun mlkem interp" true "bun absent, skipped";
+    report "tls shaped bun mlkem asm" true "bun absent, skipped"
+  end
   else begin
     let dir = Filename.temp_file "bunmlkem" "" in
     Sys.remove dir;
@@ -15420,6 +15440,37 @@ let test_mlkem () =
              "echo:hello-shapedok\n"
        with e ->
          report "tls shaped bun mlkem interp" false (Printexc.to_string e));
+      (* ASM route: same src, native MLKEM core must also negotiate
+         0x11ec with BoringSSL and echo. *)
+      (try
+         let m = Compile.load_source ~filename:"<bun-mlkem-asm>" src in
+         ignore (Compile.verify m);
+         let spath = Filename.concat dir "bunmlkem.s" in
+         let opath = Filename.concat dir "bunmlkem.o" in
+         let bpath = Filename.concat dir "bunmlkem.bin" in
+         let oc = open_out spath in
+         output_string oc (Emit_asm.emit_asm m);
+         close_out oc;
+         let build =
+           Sys.command
+             (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath
+                bpath opath)
+         in
+         if build <> 0 then
+           report "tls shaped bun mlkem asm" false "as/ld failed"
+         else begin
+           let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+           let buf = Buffer.create 64 in
+           (try while true do Buffer.add_channel buf ic2 128 done
+            with End_of_file -> ());
+           let status = Unix.close_process_in ic2 in
+           let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+           report "tls shaped bun mlkem asm"
+             (code = 0 && Buffer.contents buf = "echo:hello-shapedok\n")
+             (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+         end
+       with e ->
+         report "tls shaped bun mlkem asm" false (Printexc.to_string e));
       (try Unix.kill pid Sys.sigkill with _ -> ());
       (try ignore (Unix.waitpid [] pid) with _ -> ());
       (try close_in ic with _ -> ())

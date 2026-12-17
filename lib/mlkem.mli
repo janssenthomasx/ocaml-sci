@@ -3,8 +3,9 @@
     (Bun fetch / BoringSSL default).  Self-contained: Keccak-f[1600],
     SHA3-256/512, SHAKE128/256, NTT-domain K-PKE.  No constant-time
     claims: this is a correctness-first implementation matching the
-    rest of the native TLS client (interp).  The ASM route does not
-    yet emit an MLKEM share (x25519 share only). *)
+    rest of the native TLS client (interp).  The ASM route emits the
+    same hybrid share from a native ML-KEM-768 core in emit_asm.ml
+    (.Lmk_keygen/.Lmk_decaps, same FIPS 203 section 7 checks). *)
 
 val sha3_256 : string -> string
 val sha3_512 : string -> string
@@ -31,9 +32,12 @@ val keygen : d:string -> z:string -> string * string
 val encaps : ek:string -> m:string -> string * string
 (** [encaps ~ek ~m] is ML-KEM.Encaps_internal with 32-byte [m];
     returns [(shared_secret, ciphertext)].  Exposed for tests and
-    for a future server side; the TLS client only decapsulates. *)
+    for a future server side; the TLS client only decapsulates.
+    Raises [Invalid_argument] on the FIPS 203 section 7.1 ek
+    modulus check (a t-hat coefficient >= q). *)
 
 val decaps : dk:string -> ct:string -> string
 (** [decaps ~dk ~ct] is ML-KEM.Decaps (FO transform with implicit
-    rejection): always returns a 32-byte shared secret for
-    well-sized inputs, never fails on a bad ciphertext. *)
+    rejection): a bad ciphertext still returns a 32-byte shared
+    secret.  Raises [Invalid_argument] on the FIPS 203 section 7.2
+    dk hash check (stored h <> H(ek)). *)

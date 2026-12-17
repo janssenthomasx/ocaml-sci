@@ -164,13 +164,13 @@ uSockets BoringSSL 默认 ClientHello。双路（interp+ASM）同语义：
   （仅 1301/1302 可协商；1303/TLS1.2 只广告，偏好 CHACHA 的
   服务端选中 1303 时握手失败——指纹优先取舍）
 - 扩展序：SNI?,23,65281,10,11,35,16,5,13,18,51,45,43
-- groups 11ec,001d,0017,0018；key_share interp 双 share
+- groups 11ec,001d,0017,0018；key_share 双路双 share
   （11ec hybrid 1216B = ML-KEM-768 ek 1184 + 独立 x25519 32，
-  其后 x25519 32；lib/mlkem.ml 纯 OCaml FIPS 203 核，
-  secret = MLKEM ss || x25519 ss；bun/BoringSSL 服务端对测
-  抓包确认 SH 选 11ec 1120B 且 echo 通）。ASM 路线暂仅
-  x25519 share（广告 11ec 无 share 合规，服务端选 x25519；
-  MLKEM ASM 核为后续大单元）。双路尚不支持 HRR 重试。
+  其后 x25519 32；interp lib/mlkem.ml 纯 OCaml FIPS 203 核，
+  ASM emit_asm.ml 原生 ML-KEM-768 核（Keccak/SHAKE/NTT/K-PKE/
+  FO 解封装，含 section 7 ek 模数/dk 哈希检查双路）；
+  secret = MLKEM ss || x25519 ss；bun/BoringSSL 服务端双路
+  对测 echo 通，SH 选 11ec 1120B）。双路尚不支持 HRR 重试。
 - sigalgs 0403,0804,0401,0503,0805,0501,0806,0601,0807,0603,0201
 - ALPN http/1.1 only；supported_versions 只 offer 0304
   （Bun 还 offer 0303，JA3/JA4 不受影响）

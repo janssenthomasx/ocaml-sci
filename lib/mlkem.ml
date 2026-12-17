@@ -369,6 +369,11 @@ let keygen ~d ~z =
 let encaps ~ek ~m =
   if String.length ek <> ek_len || String.length m <> 32 then
     invalid_arg "Mlkem.encaps: bad input length";
+  (* FIPS 203 section 7.1 modulus check: the t-hat coefficients in
+     ek[0..1152) must all be < q (byte_decode 12 would otherwise
+     silently fold non-canonical coefficients). *)
+  if encode_vec12 (decode_vec12 ek 0) <> String.sub ek 0 (384 * k) then
+    invalid_arg "Mlkem.encaps: ek modulus check failed";
   let g = sha3_512 (m ^ sha3_256 ek) in
   let shared = String.sub g 0 32 and coins = String.sub g 32 32 in
   (shared, kpke_encrypt ek m coins)
@@ -380,6 +385,9 @@ let decaps ~dk ~ct =
   let ek = String.sub dk (384 * k) ek_len in
   let h = String.sub dk ((384 * k) + ek_len) 32 in
   let z = String.sub dk ((384 * k) + ek_len + 32) 32 in
+  (* FIPS 203 section 7.2 hash check: stored h must equal H(ek). *)
+  if sha3_256 ek <> h then
+    invalid_arg "Mlkem.decaps: dk hash check failed";
   let m' = kpke_decrypt dk_pke ct in
   let g = sha3_512 (m' ^ h) in
   let shared' = String.sub g 0 32 and coins' = String.sub g 32 32 in
