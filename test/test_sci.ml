@@ -16988,6 +16988,7 @@ let test_heap_meta_hardening () =
     prog
       "       @extern malloc(n: u64) -> ptr\n\
        @extern free(p: ptr) -> void\n\
+       @extern realloc(p: ptr, n: u64) -> ptr\n\
        @chk(v: i64, want: i64) -> i64:\n\
        L_ENTRY:\n\
        \        c = eq v, want\n\
@@ -17064,7 +17065,43 @@ let test_heap_meta_hardening () =
        \        cnt = add cnt, c\n\
        \        call @free(e1)\n\
        \        call @free(f1)\n\
-       \        ok = eq cnt, 10\n\
+       \        bp = call @malloc(8388608)\n\
+       \        store bp+0, 555 as u64\n\
+       \        call @free(bp)\n\
+       \        bq = call @malloc(8388608)\n\
+       \        e = eq bq, bp\n\
+       \        c = call @chk(e, 1)\n\
+       \        cnt = add cnt, c\n\
+       \        v = load bq+0 as u64\n\
+       \        c = call @chk(v, 0)\n\
+       \        cnt = add cnt, c\n\
+       \        call @free(bq)\n\
+       \        bg = call @malloc(4096)\n\
+       \        store bg+0, 222 as u64\n\
+       \        store bg+64, 11605987350261272576 as u64\n\
+       \        store bg+72, 32 as u64\n\
+       \        inn = ptr_add bg, 80\n\
+       \        rr = call @realloc(inn, 64)\n\
+       \        e = eq rr, inn\n\
+       \        c = call @chk(e, 0)\n\
+       \        cnt = add cnt, c\n\
+       \        store rr+0, 333 as u64\n\
+       \        v = load rr+0 as u64\n\
+       \        c = call @chk(v, 333)\n\
+       \        cnt = add cnt, c\n\
+       \        v = load bg+0 as u64\n\
+       \        c = call @chk(v, 222)\n\
+       \        cnt = add cnt, c\n\
+       \        call @free(rr)\n\
+       \        call @free(bg)\n\
+       \        rp = call @malloc(64)\n\
+       \        store rp+0, 999 as u64\n\
+       \        rq = call @realloc(rp, 4096)\n\
+       \        v = load rq+0 as u64\n\
+       \        c = call @chk(v, 999)\n\
+       \        cnt = add cnt, c\n\
+       \        call @free(rq)\n\
+       \        ok = eq cnt, 16\n\
        \        br ok -> L_OK, L_ERR\n\
        L_OK:\n\
        \        call @sa_print_bytes(&OK_MSG, 3)\n\
