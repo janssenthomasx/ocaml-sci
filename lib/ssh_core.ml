@@ -290,11 +290,28 @@ let decode_kexinit payload =
          compression_c2s; compression_s2c;
          languages_c2s; languages_s2c; first_kex_packet_follows }
 
+(* Strict key exchange (OpenSSH PROTOCOL, Terrapin mitigation):
+   pseudo-algorithms in the kex name-list, never negotiated.  The
+   client advertises the -c name, the server the -s name; when both
+   sides advertise, initial kex admits only KEXINIT/KEXDH/NEWKEYS
+   (no ignore/debug/unimplemented/ext-info) and packet sequence
+   numbers reset to zero after NEWKEYS. *)
+let strict_kex_client = "kex-strict-c-v00@openssh.com"
+let strict_kex_server = "kex-strict-s-v00@openssh.com"
+
+let is_kex_pseudo a =
+  a = strict_kex_client || a = strict_kex_server
+  || a = "ext-info-c" || a = "ext-info-s"
+
 (* RFC 4253 sec.7.1: chosen algorithm is the first on the CLIENT's
    name-list that is also on the server's.  Applies per category
    (encryption/mac/compression separately for c2s and s2c). *)
 let negotiate ~client ~server =
-  match List.find_opt (fun a -> List.mem a server) client with
+  match
+    List.find_opt
+      (fun a -> (not (is_kex_pseudo a)) && List.mem a server)
+      client
+  with
   | Some a -> ok a
   | None -> err (Unsupported "no mutually acceptable algorithm")
 

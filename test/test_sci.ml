@@ -22831,6 +22831,217 @@ L_BAD:
       (Printf.sprintf "interp=%b asm=%b" interp_ok asm_ok)
   end
 
+(* SSH strict-KEX: raw client advertises kex-strict-c and injects
+   an IGNORE packet between KEXINIT and KEXDH_INIT; interp and ASM
+   servers must reject (no KEXDH_REPLY).  Control without the
+   strict advertisement: interp tolerates the IGNORE and replies
+   (ASM handshake was already exact-type, so it rejects either
+   way -- asserted only for interp).  Also assert our server
+   KEXINIT advertises kex-strict-s.  Seq reset is not wire
+   observable with GCM; covered by code path + OpenSSH interop. *)
+let test_ssh_strict_kex () =
+  if not (Sys.file_exists "/usr/bin/ssh-keygen") then begin
+    incr skipped;
+    Printf.printf "skip ssh strict-kex (no ssh-keygen)\n%!"
+  end
+  else begin
+    let dir = Filename.temp_file "sshstrict" "" in
+    Sys.remove dir;
+    Unix.mkdir dir 0o700;
+    let hostkey = Filename.concat dir "hostkey" in
+    ignore
+      (Sys.command
+         (Printf.sprintf "ssh-keygen -t ed25519 -N '' -f %s -q" hostkey));
+    let free_port () =
+      let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      Unix.bind probe
+        (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+      let port =
+        match Unix.getsockname probe with
+        | Unix.ADDR_INET (_, p) -> p
+        | _ -> 0
+      in
+      Unix.close probe;
+      port
+    in
+    let server_src port =
+      Printf.sprintf
+        {|@const HOST = utf8:"127.0.0.1"
+@const HK = utf8:"%s"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_server_listen(&bind_addr: ptr, bind_addr_len: u64, port: u32, &hostkey_path: ptr, hostkey_path_len: u64, &out_bind: ptr) -> i32
+@extern sa_std_ssh_server_accept(bind: ptr, &out_session: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    slot = alloc 128
+    r = call @sa_std_ssh_server_listen(&HOST, 9, %d, &HK, %d, &slot)
+    c = eq r, 0
+    br c -> L_L1, L_BAD
+L_L1:
+    !c
+    bind = load slot+0 as i64
+    r = call @sa_std_ssh_server_accept(bind, &slot)
+    c = eq r, 0
+    br c -> L_BAD, L_OK
+L_OK:
+    !c
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+        hostkey port (String.length hostkey)
+    in
+    let u32 n =
+      String.init 4 (fun i ->
+          Char.chr ((n lsr (24 - (8 * i))) land 0xff))
+    in
+    let packet payload =
+      let pad =
+        let r = (4 + 1 + String.length payload) mod 8 in
+        if r = 0 then 8 else 8 - r
+      in
+      let pad = if pad < 4 then pad + 8 else pad in
+      u32 (1 + String.length payload + pad)
+      ^ String.make 1 (Char.chr pad)
+      ^ payload ^ String.make pad '\000'
+    in
+    let name_list s = u32 (String.length s) ^ s in
+    let kexinit strict =
+      packet
+        (String.make 1 (Char.chr 20)
+         ^ String.make 16 '\001'
+         ^ name_list
+             ("curve25519-sha256"
+              ^ if strict then ",kex-strict-c-v00@openssh.com" else "")
+         ^ name_list "ssh-ed25519"
+         ^ name_list "aes256-gcm@openssh.com"
+         ^ name_list "aes256-gcm@openssh.com"
+         ^ name_list "hmac-sha2-256" ^ name_list "hmac-sha2-256"
+         ^ name_list "none" ^ name_list "none" ^ name_list ""
+         ^ name_list "" ^ "\000" ^ u32 0)
+    in
+    let ignore_pkt = packet (String.make 1 (Char.chr 2) ^ u32 0) in
+    let init_pkt =
+      packet
+        (String.make 1 (Char.chr 30) ^ u32 32
+         ^ ("\009" ^ String.make 31 '\000'))
+    in
+    (* returns (saw strict-s advertisement, saw KEXDH_REPLY 31) *)
+    let probe port strict inject =
+      let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      (try
+         Unix.setsockopt_float fd Unix.SO_RCVTIMEO 3.0;
+         Unix.setsockopt_float fd Unix.SO_SNDTIMEO 3.0;
+         Unix.connect fd
+           (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+         let send s =
+           ignore
+             (Unix.write fd (Bytes.of_string s) 0 (String.length s))
+         in
+         send "SSH-2.0-rawstrict\r\n";
+         if inject = `Pre then send ignore_pkt;
+         send (kexinit strict);
+         if inject = `Mid then send ignore_pkt;
+         send init_pkt;
+         let buf = Buffer.create 4096 in
+         let chunk = Bytes.create 4096 in
+         (try
+            while true do
+              let n = Unix.read fd chunk 0 4096 in
+              if n = 0 then raise Exit;
+              Buffer.add_subbytes buf chunk 0 n;
+              if Buffer.length buf > 65536 then raise Exit
+            done
+          with Exit | Unix.Unix_error _ -> ());
+         Unix.close fd;
+         let data = Buffer.contents buf in
+         let contains sub =
+           let ls = String.length sub and ld = String.length data in
+           let rec go i =
+             i + ls <= ld && (String.sub data i ls = sub || go (i + 1))
+           in
+           go 0
+         in
+         (* KEXDH_REPLY payload starts after version line + server
+            KEXINIT packet; a bare 31 byte search is too loose, so
+            look for the host-key blob alg that only the reply
+            carries twice (kexinit list + blob): count occurrences *)
+         let count sub =
+           let ls = String.length sub and ld = String.length data in
+           let rec go i acc =
+             if i + ls > ld then acc
+             else if String.sub data i ls = sub then go (i + ls) (acc + 1)
+             else go (i + 1) acc
+           in
+           go 0 0
+         in
+         ( contains "kex-strict-s-v00@openssh.com",
+           count "ssh-ed25519" >= 2 )
+       with _ ->
+         (try Unix.close fd with Unix.Unix_error _ -> ());
+         (false, false))
+    in
+    let run_server ~asm port =
+      flush_all ();
+      match Unix.fork () with
+      | 0 ->
+          ignore (Unix.alarm 20);
+          if asm then begin
+            let spath = Filename.concat dir "strictsrv.s" in
+            let opath = Filename.concat dir "strictsrv.o" in
+            let bpath = Filename.concat dir "strictsrv.bin" in
+            (try
+               let m =
+                 Compile.load_source ~filename:"<ssh-strict>"
+                   (server_src port)
+               in
+               ignore (Compile.verify m);
+               let oc = open_out spath in
+               output_string oc (Emit_asm.emit_asm m);
+               close_out oc;
+               if
+                 Sys.command
+                   (Printf.sprintf "as -o %s %s && ld -o %s %s" opath
+                      spath bpath opath)
+                 <> 0
+               then Unix._exit 1;
+               Unix.execv bpath [| bpath |]
+             with _ -> Unix._exit 1)
+          end
+          else begin
+            let code, out =
+              try run_str (server_src port) with _ -> (1, "")
+            in
+            Unix._exit (if code = 0 && out = "ok\n" then 0 else 1)
+          end
+      | pid -> pid
+    in
+    let case ~asm strict inject =
+      let port = free_port () in
+      let pid = run_server ~asm port in
+      Unix.sleepf 0.5;
+      let adv, reply = probe port strict inject in
+      let _, status = Unix.waitpid [] pid in
+      (adv, reply, status = Unix.WEXITED 0)
+    in
+    let adv_i, reply_i, srv_i = case ~asm:false true `Mid in
+    let adv_a, reply_a, srv_a = case ~asm:true true `Mid in
+    let _, reply_pre, srv_pre = case ~asm:false true `Pre in
+    let _, reply_ctl, _ = case ~asm:false false `Mid in
+    report "ssh strict-kex junk reject"
+      (adv_i && adv_a && (not reply_i) && (not reply_a) && srv_i
+       && srv_a && (not reply_pre) && srv_pre && reply_ctl)
+      (Printf.sprintf
+         "adv_i=%b adv_a=%b reply_i=%b reply_a=%b srv_i=%b srv_a=%b \
+          reply_pre=%b srv_pre=%b reply_ctl=%b"
+         adv_i adv_a reply_i reply_a srv_i srv_a reply_pre srv_pre
+         reply_ctl)
+  end
+
 let test_ssh_fallback () =
   let module T = Ssh_transport in
   let module C = Ssh_core in
@@ -27877,6 +28088,7 @@ let () =
   test_ssh_flood ();
   test_ssh_deadline ();
   test_ssh_window ();
+  test_ssh_strict_kex ();
   test_dtls_core ();
   test_dtls_server "";
   test_dtls_server "ECDHE-RSA-AES256-GCM-SHA384";

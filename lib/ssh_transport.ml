@@ -25,7 +25,8 @@
    - AEAD packet alignment is on packet_length alone (OpenSSH
      interop-verified); receive accepts the legacy form too.
 
-   NOT here: rekey, strict-kex, ext-info advertisement,
+   Strict-kex advertised and enforced pre-NEWKEYS (junk rejected,
+   seq reset at NEWKEYS).  NOT here: rekey, ext-info advertisement,
    keyboard-interactive, encrypted/RSA/ECDSA keys, shell/pty/env
    effect (pty/env requests are accepted-and-ignored server-side,
    shell is refused), multiple simultaneous channels, compression,
@@ -123,8 +124,14 @@ type session = {
   mutable inbuf : string;
   mutable send_cipher : cipher_state;
   mutable recv_cipher : cipher_state;
-  mutable send_seq : int; (* uint32, wraps; strict-kex reset not done *)
+  mutable send_seq : int; (* uint32, wraps; strict-kex resets at NEWKEYS *)
   mutable recv_seq : int;
+  mutable strict_peer : bool;
+    (* peer advertised strict-kex: no junk packets before NEWKEYS *)
+  mutable strict : bool; (* both sides advertised: seq reset applies *)
+  mutable pre_kex_junk : int;
+    (* junk swallowed before peer KEXINIT was decoded; fatal if the
+       peer then turns out to advertise strict-kex *)
   mutable established : bool; (* NEWKEYS done both ways *)
   mutable peer_version : string;
   mutable host_key_blob : string option; (* client side *)
@@ -195,7 +202,8 @@ let make_session (prims : prims) (role : role) (fd : Unix.file_descr)
    with Unix.Unix_error _ -> ());
   (try Unix.setsockopt fd Unix.TCP_NODELAY true with Unix.Unix_error _ -> ());
   { prims; fd; role; inbuf = ""; send_cipher = Plain; recv_cipher = Plain;
-    send_seq = 0; recv_seq = 0; established = false; peer_version = "";
+    send_seq = 0; recv_seq = 0; strict_peer = false; strict = false;
+    pre_kex_junk = 0; established = false; peer_version = "";
     host_key_blob = None; session_id = None; negotiated = None;
     next_channel_id = 0; userauth_started = false;
     closed = false; junk_count = 0; base_timeout = timeout;
@@ -353,9 +361,19 @@ let rec recv_msg (s : session) : string C.res =
   let* payload = recv_packet s in
   match msg_code payload with
   | 2 | 3 | 4 | 7 ->
-      s.junk_count <- s.junk_count + 1;
-      if s.junk_count > 1000 then C.err (C.Net "junk packet flood")
-      else recv_msg s (* ignore/unimplemented/debug/ext-info *)
+      if s.strict_peer && not s.established then
+        C.err
+          (C.Net
+             (Printf.sprintf
+                "strict-kex: unexpected message %d before NEWKEYS"
+                (msg_code payload)))
+      else begin
+        if not s.established then
+          s.pre_kex_junk <- s.pre_kex_junk + 1;
+        s.junk_count <- s.junk_count + 1;
+        if s.junk_count > 1000 then C.err (C.Net "junk packet flood")
+        else recv_msg s (* ignore/unimplemented/debug/ext-info *)
+      end
   | 1 ->
       let desc =
         let r = C.reader payload in
@@ -405,8 +423,16 @@ let exchange_versions (s : session) : unit C.res =
 
 (* ---------- kex: KEXINIT + curve25519-sha256 + NEWKEYS ---------- *)
 
-let our_kexinit (p : prims) ?kexinit_override () : C.kexinit =
+let our_kexinit (p : prims) (role : role) ?kexinit_override () : C.kexinit =
   let k = C.default_kexinit ~cookie:(p.random_bytes 16) in
+  let strict_name =
+    match role with
+    | Client -> C.strict_kex_client
+    | Server -> C.strict_kex_server
+  in
+  let k =
+    { k with C.kex_algorithms = k.C.kex_algorithms @ [ strict_name ] }
+  in
   let k =
     match kexinit_override with None -> k | Some f -> f k
   in
@@ -414,7 +440,7 @@ let our_kexinit (p : prims) ?kexinit_override () : C.kexinit =
      draft; do not advertise ecdsa/rsa from the core default list or
      negotiation could pick an algorithm we then cannot check.
      Cipher list aes256-gcm then aes128-gcm (CTR/HMAC: NOTES.md).
-     No strict-kex / ext-info advertisement yet (NOTES.md risk). *)
+     Strict-kex advertised (Terrapin); ext-info not advertised. *)
   { k with C.host_key_algorithms = [ "ssh-ed25519" ] }
 
 let x25519_basepoint = "\009" ^ String.make 31 '\000'
@@ -451,11 +477,29 @@ let do_kex (s : session) ~(host_seed : string option) ?kexinit_override ()
     | Client -> (C.our_version, s.peer_version)
     | Server -> (s.peer_version, C.our_version)
   in
-  let ours = our_kexinit s.prims ?kexinit_override () in
+  let ours = our_kexinit s.prims s.role ?kexinit_override () in
   let* our_payload = C.encode_kexinit ours in
   let* () = send_packet s our_payload in
   let* peer_payload = recv_msg s in
   let* peer = C.decode_kexinit peer_payload in
+  let peer_strict_name =
+    match s.role with
+    | Client -> C.strict_kex_server
+    | Server -> C.strict_kex_client
+  in
+  let our_strict_name =
+    match s.role with
+    | Client -> C.strict_kex_client
+    | Server -> C.strict_kex_server
+  in
+  s.strict_peer <- List.mem peer_strict_name peer.C.kex_algorithms;
+  s.strict <-
+    s.strict_peer && List.mem our_strict_name ours.C.kex_algorithms;
+  let* () =
+    if s.strict_peer && s.pre_kex_junk > 0 then
+      C.err (C.Net "strict-kex: junk packet before KEXINIT")
+    else C.ok ()
+  in
   let i_c, i_s =
     match s.role with
     | Client -> (our_payload, peer_payload)
@@ -485,8 +529,15 @@ let do_kex (s : session) ~(host_seed : string option) ?kexinit_override ()
          && (first peer.C.kex_algorithms <> neg.C.kex
              || first peer.C.host_key_algorithms <> neg.C.host_key)
       then
-        let* _discarded = recv_packet s in
-        C.ok ()
+        let* discarded = recv_packet s in
+        let want =
+          match s.role with
+          | Client -> C.msg_kex_ecdh_reply
+          | Server -> C.msg_kex_ecdh_init
+        in
+        if msg_code discarded <> want then
+          C.err (C.Net "guessed kex packet has unexpected type")
+        else C.ok ()
       else C.ok ()
     in
     let priv = s.prims.random_bytes 32 in
@@ -594,11 +645,13 @@ let do_kex (s : session) ~(host_seed : string option) ?kexinit_override ()
         (* NEWKEYS: send ours (still plain), switch send direction,
            then the peer's NEWKEYS switches the receive direction. *)
         let* () = send_packet s (build C.msg_newkeys (fun _ -> ())) in
+        if s.strict then s.send_seq <- 0;
         s.send_cipher <- Gcm { key = send_key; iv = send_iv; counter = 0L };
         let* nk = recv_msg s in
-        if msg_code nk <> C.msg_newkeys then
+        if msg_code nk <> C.msg_newkeys || String.length nk <> 1 then
           C.err (C.Net "expected NEWKEYS")
         else begin
+          if s.strict then s.recv_seq <- 0;
           s.recv_cipher <-
             Gcm { key = recv_key; iv = recv_iv; counter = 0L };
           s.session_id <- Some h;
