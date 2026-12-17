@@ -159,6 +159,7 @@ external pty_winsize_set : Unix.file_descr -> int -> int -> int
 external pty_poll_events : Unix.file_descr -> int -> int = "sa_pty_poll"
 external ifaddrs_json : unit -> string = "sa_ifaddrs_json"
 external if_nametoindex_c : string -> int = "sa_if_nametoindex"
+external monotonic_ns_c : unit -> int64 = "sa_monotonic_ns"
 
 (* sa_keyring: dlopen libsecret via keyring_stubs.c, mirroring sci
    sa_crypto_keyring.zig.  ASM keeps the probe surface (no dlopen in
@@ -6982,7 +6983,12 @@ let time_format_utc ms fmt_id =
   let wd = weekdays.(wday) in
   let mon = months.(Int64.to_int month - 1) in
   let p2 v = pad_num v 2 in
-  let p4 v = pad_num v 4 in
+  (* sci appendFour: zero-pad before sign to total width 4 *)
+  let p4 v =
+    let str = Int64.to_string v in
+    let n = String.length str in
+    if n >= 4 then str else String.make (4 - n) '0' ^ str
+  in
   match fmt_id with
   | 0L ->
       wd ^ " " ^ mon ^ " " ^ p2 day ^ " " ^ p4 year ^ " " ^ p2 hour ^ ":"
@@ -6997,8 +7003,13 @@ let time_format_utc ms fmt_id =
       ^ p2 minute ^ ":" ^ p2 second ^ " GMT"
   | _ -> ""
 
-let monotonic_ns () =
-  Int64.of_float (Unix.gettimeofday () *. 1000000000.0)
+let monotonic_ns () = monotonic_ns_c ()
+
+(* unsigned u64 -> seconds float, for sleep durations *)
+let u64_seconds ns =
+  let sec = Int64.unsigned_div ns 1000000000L in
+  let rem = Int64.unsigned_rem ns 1000000000L in
+  Int64.to_float sec +. (Int64.to_float rem /. 1000000000.0)
 
 let sleep_ns_total ns =
   let remaining = ref ns in
@@ -24854,13 +24865,15 @@ and call_builtin it name args =
   | "sa_time_unix_ns" ->
       VInt (Int64.of_float (Unix.gettimeofday () *. 1000000000.0))
   | "sa_time_sleep_ns" ->
-      let ns = to_int64 (need 0) in
-      sleep_ns_total (Int64.to_float ns /. 1000000000.0);
+      sleep_ns_total (u64_seconds (to_int64 (need 0)));
       finish_std 0L
   | "sa_time_sleep_ms" ->
-      let ms = Int64.to_float (to_int64 (need 0)) in
-      sleep_ns_total (ms /. 1000.0);
-      finish_std 0L
+      let ms = to_int64 (need 0) in
+      if Int64.unsigned_compare ms 18446744073709L > 0 then finish_std 1L
+      else begin
+        sleep_ns_total (Int64.to_float ms /. 1000.0);
+        finish_std 0L
+      end
   | "sa_time_iso_from_unix_ms" ->
       fmt_new it (iso_from_ms_string (to_int64 (need 0)))
   | "sa_time_parse_iso" ->
@@ -24911,8 +24924,8 @@ and call_builtin it name args =
       fmt_new it (time_format_utc (to_int64 (need 0)) (to_int64 (need 1)))
   | "sa_time_utc_now" ->
       if is_null (need 0) then finish_std 1L else begin
-      let now_ms = Int64.of_float (floor (Unix.gettimeofday () *. 1000.0)) in
       let now_ns = Int64.of_float (Unix.gettimeofday () *. 1000000000.0) in
+      let now_ms = div_floor_i64 now_ns 1000000L in
       let (y, mo, d, h, mi, sec, milli, _days) = civil_parts now_ms in
       let outp = need 0 in
       mem_store it outp I64 (VInt now_ms);
@@ -30073,15 +30086,17 @@ and call_builtin it name args =
       if interest = 0 || interest land (lnot 7) <> 0 then VInt 1L
       else VInt 2L
   | "sa_task_sleep_ns" ->
-      let ns = Int64.to_float (to_int64 (need 0)) in
-      if ns > 0.0 then ignore (Unix.select [] [] [] (ns /. 1000000000.0));
+      sleep_ns_total (u64_seconds (to_int64 (need 0)));
       VInt 0L
   | "sa_task_join" -> VInt 0L
   | "sa_task_yield" -> VInt 0L
   | "sa_task_sleep_ms" ->
-      let ms = Int64.to_float (to_int64 (need 0)) in
-      if ms > 0.0 then ignore (Unix.select [] [] [] (ms /. 1000.0));
-      VInt 0L
+      let ms = to_int64 (need 0) in
+      if Int64.unsigned_compare ms 18446744073709L > 0 then VInt 1L
+      else begin
+        sleep_ns_total (Int64.to_float ms /. 1000.0);
+        VInt 0L
+      end
   | "sa_chan_make" ->
       let h = !(it.next_handle) in
       incr it.next_handle;

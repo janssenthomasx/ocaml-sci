@@ -194,3 +194,14 @@ CAMLprim value sa_if_nametoindex(value name) {
   unsigned idx = if_nametoindex(String_val(name));
   CAMLreturn(Val_int((int)idx));
 }
+
+/* CLOCK_MONOTONIC ns for sa_time_instant_ns. */
+#include <time.h>
+#include <stdint.h>
+CAMLprim value sa_monotonic_ns(value unit) {
+  CAMLparam1(unit);
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  int64_t ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+  CAMLreturn(caml_copy_int64(ns));
+}
