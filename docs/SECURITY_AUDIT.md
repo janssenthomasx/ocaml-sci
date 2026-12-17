@@ -195,3 +195,10 @@ local-file imports, no pkg/plugin/LLVM/WASM trust surface).
   census 0, static probe 67, default static byte-identical.
   Interp stream_read out=null now -22 without consuming (raw +
   http3), matching sci/ASM.
+- SSH inbound channel window: dual route deduct-before-buffer
+  against advertised 2MiB + issued adjusts (interp client exec,
+  server stdin, generic channel incl. request-phase buffering;
+  ASM session+1736 generic channel/exec/sftp), refill on adjust
+  send, outbound peer-window accumulation capped at 2^32-1.
+  Raw-client flood test (>2MiB ignoring window) rejected by
+  interp and ASM servers. Remaining: F4 bump recycling unit 2.

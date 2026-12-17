@@ -795,6 +795,21 @@ let send_window_adjust (s : session) (peer_id : int) (add : int) :
          C.put_u32 b peer_id;
          C.put_u32 b add))
 
+(* Inbound window enforcement: peer may not send more than the
+   window we advertised (our_window) plus adjusts we issued.
+   Deduct before buffering; refill when an adjust is sent. *)
+let window_deduct (remaining : int ref) (len : int) : unit C.res =
+  if len > !remaining then
+    C.err (C.Net "channel window exceeded")
+  else begin
+    remaining := !remaining - len;
+    C.ok ()
+  end
+
+(* Outbound peer window is a uint32; cap accumulation. *)
+let window_credit (window : int ref) (add : int) : unit =
+  window := min 0xffffffff (!window + add)
+
 (* Client: open session channel, exec, capture until close.
    stdout/stderr are consumed interleaved as they arrive (sci reads
    stdout to EOF first and can deadlock on a stderr flood; result set
@@ -843,15 +858,18 @@ let client_exec (s : session) ~(command : string) : exec_result C.res =
   let exit_status = ref (-1) in
   let exec_accepted = ref false in
   let unadjusted = ref 0 in
+  let in_remaining = ref our_window in
   let maybe_adjust () =
     if !unadjusted >= 512 * 1024 then begin
       let add = !unadjusted in
       unadjusted := 0;
+      in_remaining := !in_remaining + add;
       send_window_adjust s peer_id add
     end
     else C.ok ()
   in
   let append_capped buf data =
+    let* () = window_deduct in_remaining (String.length data) in
     if Buffer.length stdout + Buffer.length stderr + String.length data
        > exec_capture_cap
     then C.err (C.Io "exec output exceeds 64MiB cap")
@@ -884,7 +902,8 @@ let client_exec (s : session) ~(command : string) : exec_result C.res =
         let* data_type = C.get_u32 r in
         let* data = C.get_string r in
         let* () =
-          if data_type = 1 then append_capped stderr data else C.ok ()
+          if data_type = 1 then append_capped stderr data
+          else window_deduct in_remaining (String.length data)
         in
         loop ()
     | 93 -> loop () (* window adjust for our sends; exec sends none *)
@@ -990,6 +1009,7 @@ let server_exec_once (s : session)
   in
   let* peer_id, peer_window, peer_max = wait_open () in
   let stdin_unadjusted = ref 0 in
+  let in_remaining = ref our_window in
   (* Pump one inbound message while blocked on peer window / waiting
      for close.  Returns `Closed on channel close. *)
   let pump_inbound () : [ `Ok | `Closed ] C.res =
@@ -1000,7 +1020,7 @@ let server_exec_once (s : session)
         let* _ = C.get_u8 r in
         let* _recipient = C.get_u32 r in
         let* add = C.get_u32 r in
-        peer_window := !peer_window + add;
+        window_credit peer_window add;
         C.ok `Ok
     | 94 | 95 ->
         (* stdin: discard, top the peer's window back up *)
@@ -1014,10 +1034,12 @@ let server_exec_once (s : session)
           else C.ok ()
         in
         let* data = C.get_string r in
+        let* () = window_deduct in_remaining (String.length data) in
         stdin_unadjusted := !stdin_unadjusted + String.length data;
         if !stdin_unadjusted >= 512 * 1024 then begin
           let add = !stdin_unadjusted in
           stdin_unadjusted := 0;
+          in_remaining := !in_remaining + add;
           let* () = send_window_adjust s peer_id add in
           C.ok `Ok
         end
@@ -1112,7 +1134,7 @@ let server_exec_once (s : session)
           let* _ = C.get_u8 r in
           let* _recipient = C.get_u32 r in
           let* add = C.get_u32 r in
-          peer_window := !peer_window + add;
+          window_credit peer_window add;
           wait_exec ()
         end
         else wait_exec ()
@@ -1646,7 +1668,16 @@ type channel = {
   ch_eof : bool ref;
   ch_closed : bool ref;
   ch_unadjusted : int ref;
+  ch_in_remaining : int ref;
 }
+
+let channel_inbound (ch : channel) (data : string) : unit C.res =
+  let* () = window_deduct ch.ch_in_remaining (String.length data) in
+  ch.ch_inbuf := !(ch.ch_inbuf) ^ data;
+  C.ok ()
+
+let channel_adjust_sent (ch : channel) (add : int) : unit =
+  ch.ch_in_remaining := !(ch.ch_in_remaining) + add
 
 let channel_pump (ch : channel) : [ `Ok | `Closed ] C.res =
   let s = ch.ch_session in
@@ -1657,14 +1688,14 @@ let channel_pump (ch : channel) : [ `Ok | `Closed ] C.res =
       let* _ = C.get_u8 r in
       let* _recipient = C.get_u32 r in
       let* add = C.get_u32 r in
-      ch.ch_peer_window := !(ch.ch_peer_window) + add;
+      window_credit ch.ch_peer_window add;
       C.ok `Ok
   | 94 ->
       let r = C.reader payload in
       let* _ = C.get_u8 r in
       let* _recipient = C.get_u32 r in
       let* data = C.get_string r in
-      ch.ch_inbuf := !(ch.ch_inbuf) ^ data;
+      let* () = channel_inbound ch data in
       C.ok `Ok
   | 95 ->
       (* extended data on a generic channel: surface as data *)
@@ -1673,7 +1704,7 @@ let channel_pump (ch : channel) : [ `Ok | `Closed ] C.res =
       let* _recipient = C.get_u32 r in
       let* _type = C.get_u32 r in
       let* data = C.get_string r in
-      ch.ch_inbuf := !(ch.ch_inbuf) ^ data;
+      let* () = channel_inbound ch data in
       C.ok `Ok
   | 96 ->
       ch.ch_eof := true;
@@ -1739,7 +1770,7 @@ let client_open_channel (s : session) : channel C.res =
               ch_peer_id = sender; ch_peer_window = ref window;
               ch_peer_max = max_packet; ch_inbuf = ref "";
               ch_eof = ref false; ch_closed = ref false;
-              ch_unadjusted = ref 0 }
+              ch_unadjusted = ref 0; ch_in_remaining = ref our_window }
     | 92 -> C.err (C.Io "channel open refused")
     | _ ->
         let* was_global = handle_global s payload in
@@ -1785,7 +1816,7 @@ let server_accept_channel (s : session) : channel C.res =
               ch_peer_id = sender; ch_peer_window = ref window;
               ch_peer_max = max_packet; ch_inbuf = ref "";
               ch_eof = ref false; ch_closed = ref false;
-              ch_unadjusted = ref 0 }
+              ch_unadjusted = ref 0; ch_in_remaining = ref our_window }
     | _ ->
         let* was_global = handle_global s payload in
         if was_global then wait_open ()
@@ -1824,7 +1855,7 @@ let channel_request (ch : channel) ~(request : string)
             else C.ok ()
           in
           let* data = C.get_string r in
-          ch.ch_inbuf := !(ch.ch_inbuf) ^ data;
+          let* () = channel_inbound ch data in
           wait_reply ()
         end
         else if msg_code payload = 93 then begin
@@ -1832,7 +1863,7 @@ let channel_request (ch : channel) ~(request : string)
           let* _ = C.get_u8 r in
           let* _recipient = C.get_u32 r in
           let* add = C.get_u32 r in
-          ch.ch_peer_window := !(ch.ch_peer_window) + add;
+          window_credit ch.ch_peer_window add;
           wait_reply ()
         end
         else begin
@@ -1875,7 +1906,7 @@ let server_channel_request (ch : channel)
             else C.ok ()
           in
           let* data = C.get_string r in
-          ch.ch_inbuf := !(ch.ch_inbuf) ^ data;
+          let* () = channel_inbound ch data in
           go ()
         end
         else if msg_code payload = 93 then begin
@@ -1883,7 +1914,7 @@ let server_channel_request (ch : channel)
           let* _ = C.get_u8 r in
           let* _recipient = C.get_u32 r in
           let* add = C.get_u32 r in
-          ch.ch_peer_window := !(ch.ch_peer_window) + add;
+          window_credit ch.ch_peer_window add;
           go ()
         end
         else begin
@@ -1943,6 +1974,7 @@ let channel_read_exactly (ch : channel) (n : int) : string C.res =
       if !(ch.ch_unadjusted) >= 512 * 1024 then begin
         let add = !(ch.ch_unadjusted) in
         ch.ch_unadjusted := 0;
+        channel_adjust_sent ch add;
         let* () =
           send_window_adjust ch.ch_session ch.ch_peer_id add
         in
@@ -2459,6 +2491,7 @@ let channel_read_some (ch : channel) ~(cap : int) : string C.res =
       if !(ch.ch_unadjusted) >= 512 * 1024 then begin
         let add = !(ch.ch_unadjusted) in
         ch.ch_unadjusted := 0;
+        channel_adjust_sent ch add;
         match send_window_adjust ch.ch_session ch.ch_peer_id add with
         | Ok () -> C.ok out
         | Error _ as e -> e
