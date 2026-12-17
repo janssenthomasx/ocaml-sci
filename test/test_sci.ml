@@ -15365,6 +15365,151 @@ let test_tls_server_sigalg () =
   run_one "tls server sigalg asm 0805" true "rsa_pss_rsae_sha384";
   run_one "tls server sigalg asm 0806" true "rsa_pss_rsae_sha512"
 
+(* Server HRR: openssl client offering P-256 share first (groups
+   P-256:X25519) must get HelloRetryRequest selecting x25519 and
+   complete with synthetic transcript, both routes. *)
+let test_tls_server_hrr () =
+  let replace_all s pat rep =
+    let buf = Buffer.create (String.length s) in
+    let plen = String.length pat in
+    let rec go i =
+      if i < String.length s then begin
+        if i + plen <= String.length s && String.sub s i plen = pat
+        then begin
+          Buffer.add_string buf rep;
+          go (i + plen)
+        end else begin
+          Buffer.add_char buf s.[i];
+          go (i + 1)
+        end
+      end
+    in
+    go 0;
+    Buffer.contents buf
+  in
+  let run_one name asm groups =
+    let dir = Filename.temp_file "tlssrvhrr" "" in
+    Sys.remove dir;
+    Unix.mkdir dir 0o755;
+    let cert = Filename.concat dir "cert.pem" in
+    let key = Filename.concat dir "key.pem" in
+    let gen =
+      Sys.command
+        (Printf.sprintf
+           "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+            -nodes -subj /CN=localhost -addext \
+            subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
+           key cert)
+    in
+    if gen <> 0 then report name false "openssl cert gen failed"
+    else begin
+      let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+      let port =
+        match Unix.getsockname probe with
+        | Unix.ADDR_INET (_, p) -> p
+        | _ -> 0
+      in
+      Unix.close probe;
+      let src =
+        replace_all
+          (replace_all
+             (replace_all
+                (replace_all
+                   (replace_all tls_server_src_template "CERTPATH_PLACEHOLDER"
+                      cert)
+                   "CERTPATHLEN_PLACEHOLDER"
+                   (string_of_int (String.length cert)))
+                "KEYPATH_PLACEHOLDER" key)
+             "KEYPATHLEN_PLACEHOLDER" (string_of_int (String.length key)))
+          "PORT_PLACEHOLDER" (string_of_int port)
+      in
+      let driver_py = Filename.concat dir "driver.py" in
+      let oc = open_out driver_py in
+      output_string oc
+        (Printf.sprintf
+           "import subprocess, sys, time\n\
+            time.sleep(1.0)\n\
+            cmd = ['openssl', 's_client', '-tls1_3', '-groups', %S,\n\
+            \       '-connect', '127.0.0.1:%d', '-CAfile', %S,\n\
+            \       '-servername', 'localhost', '-verify_hostname', 'localhost',\n\
+            \       '-verify_return_error', '-brief', '-alpn', 'h2,http/1.1']\n\
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE,\n\
+            \                     stdout=subprocess.PIPE,\n\
+            \                     stderr=subprocess.STDOUT)\n\
+            time.sleep(1.5)\n\
+            p.stdin.write(b'hello-srv')\n\
+            p.stdin.flush()\n\
+            time.sleep(1.5)\n\
+            p.stdin.close()\n\
+            out = p.stdout.read().decode(errors='replace')\n\
+            p.wait(timeout=10)\n\
+            ok = ('Verification: OK' in out and 'hello-srv' in out)\n\
+            if not ok:\n\
+            \    sys.stderr.write(out)\n\
+            sys.exit(0 if ok else 1)\n"
+           groups port cert);
+      close_out oc;
+      if not asm then begin
+        let cpid =
+          Unix.create_process "python3" [| "python3"; driver_py |]
+            Unix.stdin Unix.stdout Unix.stderr
+        in
+        (try expect_run name src 0 "ok\n"
+         with e -> report name false (Printexc.to_string e));
+        let (_, cstatus) = Unix.waitpid [] cpid in
+        report (name ^ " openssl client")
+          (cstatus = Unix.WEXITED 0) "openssl client failed"
+      end else
+        (try
+           let m = Compile.load_source ~filename:"<tls-server-hrr>" src in
+           ignore (Compile.verify m);
+           let spath = Filename.concat dir "srv.s" in
+           let opath = Filename.concat dir "srv.o" in
+           let bpath = Filename.concat dir "srv.bin" in
+           let oc = open_out spath in
+           output_string oc (Emit_asm.emit_asm m);
+           close_out oc;
+           let build =
+             Sys.command
+               (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+                  opath)
+           in
+           if build <> 0 then report name false "as/ld failed"
+           else begin
+             let outpath = Filename.concat dir "srv.out" in
+             let outfd =
+               Unix.openfile outpath
+                 [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o644
+             in
+             let spid =
+               Unix.create_process bpath [| bpath |] Unix.stdin outfd
+                 Unix.stderr
+             in
+             Unix.close outfd;
+             let cpid =
+               Unix.create_process "python3" [| "python3"; driver_py |]
+                 Unix.stdin Unix.stdout Unix.stderr
+             in
+             let (_, cstatus) = Unix.waitpid [] cpid in
+             let (_, sstatus) = Unix.waitpid [] spid in
+             let ic = open_in outpath in
+             let out =
+               try really_input_string ic (in_channel_length ic)
+               with _ -> ""
+             in
+             close_in ic;
+             report name
+               (sstatus = Unix.WEXITED 0 && out = "ok\n"
+                && cstatus = Unix.WEXITED 0)
+               (Printf.sprintf "server out=[%s] client failed" out)
+           end
+         with e -> report name false (Printexc.to_string e))
+    end
+  in
+  run_one "tls server hrr interp" false "P-256:X25519";
+  run_one "tls server hrr asm" true "P-256:X25519"
+
 let tls_mtls_src_template = {|
 @const HOST = utf8:"127.0.0.1"
 @const CERTPATH = utf8:"CERTPATH_PLACEHOLDER"
@@ -22875,6 +23020,7 @@ let () =
   test_tls_server_asm ();
   test_tls_server_asm_1302 ();
   test_tls_server_sigalg ();
+  test_tls_server_hrr ();
   test_dtls_ctx ();
   test_ctx_match ();
   test_tls_mtls ();

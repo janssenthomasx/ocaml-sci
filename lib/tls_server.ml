@@ -3049,6 +3049,22 @@ let build_server_hello ~random ~session_id ~cipher ~key_share =
   in
   handshake_msg 2 body
 
+(* HelloRetryRequest: ServerHello shape with the magic random and a
+   key_share extension carrying only the selected group (x25519). *)
+let hrr_random =
+  "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91"
+  ^ "\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
+
+let build_hello_retry_request ~session_id ~cipher =
+  let extensions =
+    extension 43 "\x03\x04" ^ extension 51 (put_u16 0x001d)
+  in
+  let body =
+    "\x03\x03" ^ hrr_random ^ vec8 session_id ^ put_u16 cipher ^ "\x00"
+    ^ vec16 extensions
+  in
+  handshake_msg 2 body
+
 let build_encrypted_extensions ~alpn ~ack_sni =
   let extensions =
     (if ack_sni then extension 0 "" else "")
@@ -3303,7 +3319,7 @@ let accept_transport ctx transport ~rng =
   try
     (* ---- read ClientHello (plaintext handshake records) ---- *)
     let hs_buffer = ref "" in
-    let client_hello_msg =
+    let read_client_hello_msg () =
       let rec loop () =
         let msgs, leftover = split_handshake_messages !hs_buffer in
         match msgs with
@@ -3320,34 +3336,72 @@ let accept_transport ctx transport ~rng =
       in
       loop ()
     in
-    let hello =
-      match parse_client_hello client_hello_msg with
+    let parse_hello msg =
+      match parse_client_hello msg with
       | Ok hello -> hello
       | Error code ->
           send_plain_alert 50 (* decode_error *);
           raise (Accept_fail code)
     in
+    let hello1 = parse_hello (read_client_hello_msg ()) in
     (* version bounds: native stack speaks TLS 1.3 only *)
     if ctx.ctx_max_version = 2 then begin
       send_plain_alert 70 (* protocol_version *);
       raise (Accept_fail status_unsupported)
     end;
-    if not (List.mem 0x0304 hello.supported_versions) then begin
+    if not (List.mem 0x0304 hello1.supported_versions) then begin
       send_plain_alert 70;
       raise (Accept_fail status_io)
     end;
     let cipher =
-      match negotiate_cipher hello.ciphers with
+      match negotiate_cipher hello1.ciphers with
       | Some cipher -> cipher
       | None ->
           send_plain_alert 40 (* handshake_failure *);
           raise (Accept_fail status_io)
     in
-    let client_share =
+    let x25519_share hello =
       match List.assoc_opt 0x001d hello.key_shares with
-      | Some share when String.length share = 32 -> share
-      | _ ->
-          (* no X25519 share: HelloRetryRequest is not implemented *)
+      | Some share when String.length share = 32 -> Some share
+      | _ -> None
+    in
+    (* No x25519 share but the group is offered: HelloRetryRequest
+       selecting x25519, then read ClientHello2.  Transcript becomes
+       message_hash(CH1) || HRR || CH2 || SH ... (RFC 8446 4.4.1). *)
+    let hello, transcript_prefix =
+      match x25519_share hello1 with
+      | Some _ -> (hello1, [])
+      | None ->
+          if not (List.mem 0x001d hello1.supported_groups) then begin
+            send_plain_alert 40;
+            raise (Accept_fail status_io)
+          end;
+          let hrr =
+            build_hello_retry_request ~session_id:hello1.session_id
+              ~cipher
+          in
+          transport.send_all (record_bytes 22 hrr);
+          transport.send_all (record_bytes 20 "\x01");
+          let hello2 = parse_hello (read_client_hello_msg ()) in
+          if
+            (not (List.mem 0x0304 hello2.supported_versions))
+            || hello2.session_id <> hello1.session_id
+            || negotiate_cipher hello2.ciphers <> Some cipher
+            || x25519_share hello2 = None
+          then begin
+            send_plain_alert 40;
+            raise (Accept_fail status_io)
+          end;
+          let synthetic =
+            handshake_msg 254
+              ((hash_of_code (cipher_hash_code cipher)) hello1.raw)
+          in
+          (hello2, [ synthetic; hrr ])
+    in
+    let client_share =
+      match x25519_share hello with
+      | Some share -> share
+      | None ->
           send_plain_alert 40;
           raise (Accept_fail status_io)
     in
@@ -3384,7 +3438,9 @@ let accept_transport ctx transport ~rng =
     transport.send_all (record_bytes 20 "\x01");
     let hs_keys =
       derive_handshake_keys ~cipher ~shared
-        ~transcript_hash:(transcript_hash cipher [ hello.raw; server_hello ])
+        ~transcript_hash:
+          (transcript_hash cipher
+             (transcript_prefix @ [ hello.raw; server_hello ]))
     in
     (* ---- encrypted server flight ---- *)
     let ee =
@@ -3395,7 +3451,7 @@ let accept_transport ctx transport ~rng =
     in
     let cert_msg = build_certificate ctx.ctx_chain in
     let transcript_before_cv =
-      [ hello.raw; server_hello; ee ]
+      transcript_prefix @ [ hello.raw; server_hello; ee ]
       @ (if cert_req = "" then [] else [ cert_req ])
       @ [ cert_msg ]
     in

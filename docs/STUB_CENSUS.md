@@ -174,9 +174,10 @@ openssl -client_sigalgs 限定 0805/0806 双路 e2e),
 EC P-256 走 ECDSA-SHA256, Ed25519; python ssl 客户端真验证
 链+ALPN 服务端优先+echo 三类密钥 e2e)。status_json backend
 为 "native-ocaml" (偏差5, 与 interp 一致, 非 sci 的 "openssl")。
-ASM partial: EC P-384 密钥 accept 诚实 -5 (无 P-384 签名原语,
-interp 已支持 0503); 无
-HelloRetryRequest (缺 X25519 share 即 -5); 无 PSK/session ticket。
+Server HRR 双路已真 (缺 x25519 share 但 supported_groups 含
+x25519 时发 HRR 选 x25519, 合成 transcript, openssl -groups
+P-256:X25519 双路 e2e); EC P-384 签名/验签双路已真。
+partial: 无 PSK/session ticket。
 ASM S3 mTLS 已真: ctx_require_client_cert (CA 文件/默认路径、
 锚点解析替换、失败不改旧状态) + accept CertificateRequest +
 客户端链捕获 + 链验证 (有效期/路径构建/验签, 码 9/10/20/21) +
