@@ -232,11 +232,58 @@ against referee-pinned values (06/08/17/28/123/124/127/131/
 137/150/167/185 join arm A); 529 fail loudly on out-of-subset
 constructs or unresolved imports, 0 test-fail.
 
+## Unit 6 — structs, enums, impl, match, switch (muse 60408)
+
+- Struct declarations with named fields (integer/bool/`ptr`
+  string/fixed-array/struct/enum field types); literals with
+  full-field checking (missing/duplicate/unknown fields rejected
+  loudly), any field order, optional commas, and the referee
+  update form `S { x: v, ..base }`.
+- Field reads and writes through nested paths
+  (`a.b.c = v`, `a.b[i] = v`, compound assignment), with the
+  unit-5 width wrapping applied per field; writes to temporaries
+  (`mk().x = v`) rejected loudly.
+- Value semantics everywhere: `let`/assignment/parameters/returns
+  copy the whole aggregate (demo 182), unlike array parameters
+  which stay caller-visible (127). Aggregate returns use a
+  caller-allocated out-parameter home, so no stack pointer
+  escapes. String fields store the ptr+len pair and read back
+  through `len`/`str_eq`/format `println` (132).
+- `impl` blocks: value-`self` methods (copy in, new value out)
+  and associated functions `S::new(...)` for structs and enums;
+  method names are per-type.
+- Enums: unit variants with explicit discriminants (referee
+  rules: only fieldless variants take explicit values, negatives
+  allowed, auto-increment = previous + 1, duplicates rejected),
+  struct-payload variants `V { x: i32 }`, tuple-payload variants
+  `V(T, ...)`; construction via `E::V` forms.
+- `match` as expression and statement: variant patterns with
+  payload bindings (subset allowed, binding names are field
+  names), guards, `_` wildcard; exhaustiveness is checked
+  (guarded arms do not cover), unreachable arms rejected.
+  `switch` over integers and enum discriminants with a required
+  `default` and duplicate-pattern rejection.
+- Layout: aggregates live in `stack_alloc` homes like arrays;
+  natural field alignment (string field = 16-byte ptr+len);
+  enums carry an i64 discriminant at offset 0 with the payload
+  area sized by the largest variant.
+- Loudly rejected still: generics, tuple/opaque structs,
+  unions, trait impls, `&self`/`^self`, `Option`/`Result`
+  constructors and patterns, tuple expressions and `.0`
+  access, arrays of structs/enums, extern aggregate
+  parameters/returns, recursive aggregates, enum/struct
+  arithmetic (including enum `==`), switch as a value.
+- Tests: `test/test_sla.ml` unit-6 section (81 cases);
+  referee differential (`sla-differential-unit6.py`): 55 core
+  demos stdout-asserted, 374 wide, lexer arm, negative probes,
+  plus referee `tests/` enum-discriminant and struct-update
+  cases verbatim (498 checks); full-corpus scan 429/925 pass
+  (unit 5: 396), 0 test-failures.
+
 ## Next units (planned)
 
-6. Computed strings: `format(...)` as a value + template
+7. Computed strings: `format(...)` as a value + template
    literals (runtime buffers, ownership); then `94_nested_tpl`.
-7. Structs/enums and field access; `Vec` surface
-   (resolves `sa_std/vec.sa`); top-level `const`.
-8. Float arithmetic; casts (`as`).
-9. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.
+8. `Vec` surface (resolves `sa_std/vec.sa`); top-level `const`.
+9. Float arithmetic; casts (`as`).
+10. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.

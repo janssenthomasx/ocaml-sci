@@ -1,15 +1,31 @@
-(* SLA parser for the unit-5 subset (see Sla_ast).  Grammar shapes
+(* SLA parser for the unit-6 subset (see Sla_ast).  Grammar shapes
    follow the referee parser (sa_plugin_sla src/parser.zig):
-   [fn] declarations with [name: type] parameters and [-> type]
-   returns, [let]/[return] statements, [while]/[for] loops,
-   expression-oriented blocks with an optional tail expression,
-   and Rust-like operator precedence.  Constructs outside the
-   subset fail with a named "not in sla unit 5 subset" error at
-   the offending token. *)
+   [fn]/[struct]/[enum]/[impl] declarations, [name: type]
+   parameters and [-> type] returns, [let]/[return] statements,
+   [while]/[for] loops, expression-oriented blocks with an
+   optional tail expression, struct literals with the [..base]
+   update form, enum literals ([E::V], [E::V { ... }],
+   [E::V(...)]) , field/method postfix chains, [match] with
+   variant patterns and guards, [switch] with a [default] arm,
+   and Rust-like operator precedence.  A token pre-scan
+   collects the program's struct/enum names so struct literals
+   and named types parse unambiguously (the referee parser
+   keeps the same registry).  Constructs outside the subset
+   fail with a named "not in sla unit 6 subset" error at the
+   offending token. *)
 
 open Sla_ast
 
-type state = { toks : Sla_lexer.token array; mutable pos : int }
+type state = {
+  toks : Sla_lexer.token array;
+  mutable pos : int;
+  struct_names : string list;
+  enum_names : string list;
+  (* (enum, variant, payload kind) from the token pre-scan;
+     a fieldless variant must not swallow a following [{]
+     (e.g. an [if] block after [e == E::A]). *)
+  variant_kinds : (string * string * [ `Unit | `Struct | `Tuple ]) list;
+}
 
 let cur st = st.toks.(st.pos)
 let kind st = (cur st).Sla_lexer.kind
@@ -52,7 +68,7 @@ let expect_ident st what =
            (Sla_lexer.describe (cur st)))
 
 let unsupported st what =
-  err st (what ^ " is not in the sla unit 5 subset")
+  err st (what ^ " is not in the sla unit 6 subset")
 
 (* Decode a raw string lexeme (quotes included).  Only the escapes
    the unit-1 surface needs; anything else is a loud error. *)
@@ -79,20 +95,26 @@ let decode_string st raw =
   go 1;
   Buffer.contents buf
 
+let prim_of_name = function
+  | "i8" -> Some Sa_types.I8 | "i16" -> Some Sa_types.I16
+  | "i32" -> Some Sa_types.I32
+  | "i64" | "int" | "isize" -> Some Sa_types.I64
+  | "u8" -> Some Sa_types.U8 | "u16" -> Some Sa_types.U16
+  | "u32" -> Some Sa_types.U32
+  | "u64" | "usize" -> Some Sa_types.U64
+  | "f32" -> Some Sa_types.F32 | "f64" | "float" -> Some Sa_types.F64
+  | "bool" -> Some Sa_types.I1
+  | "void" -> Some Sa_types.Void
+  | "ptr" | "string" -> Some Sa_types.Ptr
+  | _ -> None
+
 let ty_of_name st name =
-  match name with
-  | "i8" -> Sa_types.I8 | "i16" -> Sa_types.I16 | "i32" -> Sa_types.I32
-  | "i64" | "int" | "isize" -> Sa_types.I64
-  | "u8" -> Sa_types.U8 | "u16" -> Sa_types.U16 | "u32" -> Sa_types.U32
-  | "u64" | "usize" -> Sa_types.U64
-  | "f32" -> Sa_types.F32 | "f64" | "float" -> Sa_types.F64
-  | "bool" -> Sa_types.I1
-  | "void" -> Sa_types.Void
-  | "ptr" | "string" -> Sa_types.Ptr
-  | _ ->
+  match prim_of_name name with
+  | Some t -> t
+  | None ->
       err st
         (Printf.sprintf
-           "type '%s' is not in the sla unit 5 subset (integer/bool/void types; string/ptr only as string literal values)"
+           "type '%s' is not in the sla unit 6 subset (integer/bool/void types; string/ptr only as string literal values)"
            name)
 
 (* Array length: a plain decimal literal (underscores allowed).
@@ -110,7 +132,7 @@ let parse_array_len st =
        | _ ->
            err st
              (Printf.sprintf
-                "array length '%s' is not in the sla unit 5 subset \
+                "array length '%s' is not in the sla unit 6 subset \
                  (decimal length 0..8192)"
                 lexeme))
   | _ ->
@@ -120,7 +142,26 @@ let parse_array_len st =
 
 let parse_ty st =
   match kind st with
-  | Sla_lexer.Ident name -> advance st; Prim (ty_of_name st name)
+  | Sla_lexer.Ident name ->
+      advance st;
+      (match prim_of_name name with
+       | Some t -> Prim t
+       | None ->
+           (match kind st with
+            | Sla_lexer.Symbol Sla_lexer.Less_than ->
+                unsupported st
+                  (Printf.sprintf "generic types (%s<...>)" name)
+            | _ ->
+                if List.mem name st.struct_names then Struct_ty name
+                else if List.mem name st.enum_names then Enum_ty name
+                else
+                  err st
+                    (Printf.sprintf
+                       "type '%s' is not declared in this program \
+                        (sla unit 6 types are integer/bool/void, \
+                        fixed arrays, and declared struct/enum \
+                        types)"
+                       name)))
   | Sla_lexer.Symbol Sla_lexer.L_bracket ->
       advance st;
       let elem =
@@ -260,18 +301,23 @@ and parse_unary st =
   | _ -> parse_postfix st
 
 and parse_postfix st =
-  let e = parse_primary st in
-  let e =
-    match (e.edesc, kind st) with
-    | Ident name, Sla_lexer.Symbol Sla_lexer.L_paren ->
-        advance st;
-        let args = parse_args st in
-        expect_sym st Sla_lexer.R_paren "')'";
-        { edesc = Call (name, args); espan = e.espan }
-    | _ -> e
-  in
-  let rec indices e =
+  let rec loop e =
     match kind st with
+    | Sla_lexer.Symbol Sla_lexer.Dot ->
+        let sp = span st in
+        advance st;
+        (match kind st with
+         | Sla_lexer.Int_lit _ ->
+             unsupported st "tuple field access (.0/.1)"
+         | _ -> ());
+        let field = expect_ident st "a field or method name" in
+        (match kind st with
+         | Sla_lexer.Symbol Sla_lexer.L_paren ->
+             advance st;
+             let args = parse_args st in
+             expect_sym st Sla_lexer.R_paren "')'";
+             loop { edesc = Method_call (e, field, args); espan = sp }
+         | _ -> loop { edesc = Field (e, field); espan = sp })
     | Sla_lexer.Symbol Sla_lexer.L_bracket ->
         let sp = span st in
         advance st;
@@ -281,12 +327,21 @@ and parse_postfix st =
              unsupported st "slice expressions (a[lo..hi])"
          | _ -> ());
         expect_sym st Sla_lexer.R_bracket "']' after index";
-        indices { edesc = Index (e, idx); espan = sp }
-    | Sla_lexer.Symbol Sla_lexer.Dot ->
-        unsupported st "field/method access"
+        loop { edesc = Index (e, idx); espan = sp }
+    | Sla_lexer.Symbol Sla_lexer.L_paren ->
+        (match e.edesc with
+         | Ident name ->
+             advance st;
+             let args = parse_args st in
+             expect_sym st Sla_lexer.R_paren "')'";
+             loop { edesc = Call (name, args); espan = e.espan }
+         | _ ->
+             err st
+               "call target must be a function name, a method, or \
+                a Type::name associated function in sla unit 6")
     | _ -> e
   in
-  indices e
+  loop (parse_primary st)
 
 and parse_args st =
   match kind st with
@@ -301,6 +356,37 @@ and parse_args st =
         else List.rev acc
       in
       rest [ first ]
+
+(* Named field initialisers inside [{ ... }] for struct literals
+   and struct-payload enum literals: [name: expr] pairs with
+   optional commas (the referee parser makes the comma
+   optional), plus the struct-update tail [..base]. *)
+and parse_field_inits st ~allow_update =
+  expect_sym st Sla_lexer.L_brace "'{'";
+  let fields = ref [] in
+  let update = ref None in
+  let rec loop () =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
+    | Sla_lexer.Symbol Sla_lexer.Range ->
+        if not allow_update then
+          err st
+            "struct update (..base) is only allowed in struct \
+             literals in sla unit 6";
+        advance st;
+        update := Some (parse_expr st);
+        ignore (accept_sym st Sla_lexer.Comma);
+        expect_sym st Sla_lexer.R_brace "'}' after struct update"
+    | _ ->
+        let name = expect_ident st "a field name" in
+        expect_sym st Sla_lexer.Colon "':' after field name";
+        let value = parse_expr st in
+        fields := (name, value) :: !fields;
+        ignore (accept_sym st Sla_lexer.Comma);
+        loop ()
+  in
+  loop ();
+  (List.rev !fields, !update)
 
 and parse_primary st =
   let sp = span st in
@@ -322,10 +408,70 @@ and parse_primary st =
       { edesc = String_lit (decode_string st raw); espan = sp }
   | Sla_lexer.Ident "true" -> advance st; { edesc = Bool_lit true; espan = sp }
   | Sla_lexer.Ident "false" -> advance st; { edesc = Bool_lit false; espan = sp }
-  | Sla_lexer.Ident name -> advance st; { edesc = Ident name; espan = sp }
+  | Sla_lexer.Ident name ->
+      let next_kind =
+        st.toks.(min (st.pos + 1) (Array.length st.toks - 1)).Sla_lexer.kind
+      in
+      (match next_kind with
+       | Sla_lexer.Symbol Sla_lexer.Double_colon ->
+           (* [E::V] enum literal or [T::m(...)] associated call *)
+           advance st;
+           advance st;
+           let member = expect_ident st "a variant or associated function name" in
+           if List.mem name st.enum_names then begin
+             let vkind : [ `Unit | `Struct | `Tuple | `Unknown ] =
+               match
+                 List.find_opt
+                   (fun (en, vn, _) -> en = name && vn = member)
+                   st.variant_kinds
+               with
+               | Some (_, _, k) -> (k :> [ `Unit | `Struct | `Tuple | `Unknown ])
+               | None -> `Unknown
+             in
+             match (vkind, kind st) with
+             | (`Struct | `Tuple | `Unknown),
+               Sla_lexer.Symbol Sla_lexer.L_brace ->
+                 let (fields, _) = parse_field_inits st ~allow_update:false in
+                 { edesc = Enum_lit (name, member, fields); espan = sp }
+             | (`Struct | `Tuple | `Unknown),
+               Sla_lexer.Symbol Sla_lexer.L_paren ->
+                 advance st;
+                 let args = parse_args st in
+                 expect_sym st Sla_lexer.R_paren "')'";
+                 let fields =
+                   List.mapi (fun i a -> (string_of_int i, a)) args
+                 in
+                 { edesc = Enum_lit (name, member, fields); espan = sp }
+             | _ -> { edesc = Enum_lit (name, member, []); espan = sp }
+           end else begin
+             expect_sym st Sla_lexer.L_paren
+               "'(' after Type::name (associated function call)";
+             let args = parse_args st in
+             expect_sym st Sla_lexer.R_paren "')'";
+             { edesc = Assoc_call (name, member, args); espan = sp }
+           end
+       | Sla_lexer.Symbol Sla_lexer.L_brace when List.mem name st.struct_names ->
+           advance st;
+           let (fields, update) = parse_field_inits st ~allow_update:true in
+           { edesc = Struct_lit (name, fields, update); espan = sp }
+       | Sla_lexer.Symbol Sla_lexer.Less_than
+         when List.mem name st.struct_names || List.mem name st.enum_names ->
+           unsupported st (Printf.sprintf "generic type literals (%s<...>)" name)
+       | Sla_lexer.Symbol Sla_lexer.L_paren
+         when List.mem name [ "Some"; "None"; "Ok"; "Err" ] ->
+           unsupported st
+             (Printf.sprintf
+                "Option/Result constructors (%s(...); they need the \
+                 generic std surface)"
+                name)
+       | _ -> advance st; { edesc = Ident name; espan = sp })
   | Sla_lexer.Symbol Sla_lexer.L_paren ->
       advance st;
       let e = parse_expr st in
+      (match kind st with
+       | Sla_lexer.Symbol Sla_lexer.Comma ->
+           unsupported st "tuple expressions"
+       | _ -> ());
       expect_sym st Sla_lexer.R_paren "')'";
       e
   | Sla_lexer.Symbol Sla_lexer.L_bracket ->
@@ -355,6 +501,8 @@ and parse_primary st =
                 expect_sym st Sla_lexer.R_bracket "']' after array literal";
                 { edesc = Array_lit elems; espan = sp }))
   | Sla_lexer.Keyword "if" -> parse_if st
+  | Sla_lexer.Keyword "match" -> parse_match st
+  | Sla_lexer.Keyword "switch" -> parse_switch st
   | Sla_lexer.Invalid ->
       err st (Printf.sprintf "invalid character '%s'" (cur st).Sla_lexer.lexeme)
   | _ ->
@@ -365,6 +513,9 @@ and parse_primary st =
 and parse_if st =
   let sp = span st in
   expect_kw st "if";
+  (match kind st with
+   | Sla_lexer.Keyword "let" -> unsupported st "if-let patterns"
+   | _ -> ());
   let cond = parse_expr st in
   let then_block = parse_block st in
   let else_block =
@@ -379,10 +530,146 @@ and parse_if st =
   in
   { edesc = If_expr (cond, then_block, else_block); espan = sp }
 
+and parse_pattern st =
+  let sp = span st in
+  match kind st with
+  | Sla_lexer.Ident "_" ->
+      advance st;
+      { pdesc = PWildcard; pspan = sp }
+  | Sla_lexer.Ident name ->
+      advance st;
+      (match kind st with
+       | Sla_lexer.Symbol Sla_lexer.Double_colon ->
+           advance st;
+           let variant = expect_ident st "a variant name" in
+           let bindings =
+             match kind st with
+             | Sla_lexer.Symbol Sla_lexer.L_brace ->
+                 advance st;
+                 let rec go acc =
+                   match kind st with
+                   | Sla_lexer.Symbol Sla_lexer.R_brace ->
+                       advance st; List.rev acc
+                   | _ ->
+                       let b = expect_ident st "a payload binding name" in
+                       ignore (accept_sym st Sla_lexer.Comma);
+                       go (b :: acc)
+                 in
+                 go []
+             | Sla_lexer.Symbol Sla_lexer.L_paren ->
+                 advance st;
+                 let rec go acc =
+                   match kind st with
+                   | Sla_lexer.Symbol Sla_lexer.R_paren ->
+                       advance st; List.rev acc
+                   | _ ->
+                       let b = expect_ident st "a payload binding name" in
+                       ignore (accept_sym st Sla_lexer.Comma);
+                       go (b :: acc)
+                 in
+                 go []
+             | _ -> []
+           in
+           { pdesc = PEnum (name, variant, bindings); pspan = sp }
+       | _ ->
+           if List.mem name [ "Some"; "None"; "Ok"; "Err" ] then
+             unsupported st
+               (Printf.sprintf
+                  "Option/Result patterns (%s; they need the \
+                   generic std surface)"
+                  name)
+           else
+             err st
+               (Printf.sprintf
+                  "match pattern '%s' is not in the sla unit 6 \
+                   subset (patterns are Enum::Variant with \
+                   optional payload bindings, or _)"
+                  name))
+  | _ ->
+      err st
+        (Printf.sprintf
+           "expected a match pattern (Enum::Variant or _), found %s"
+           (Sla_lexer.describe (cur st)))
+
+and parse_match st =
+  let sp = span st in
+  expect_kw st "match";
+  let scrut = parse_expr st in
+  expect_sym st Sla_lexer.L_brace "'{' after match scrutinee";
+  let arms = ref [] in
+  let rec loop () =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
+    | Sla_lexer.Eof -> err st "expected '}' after match arms, found end of file"
+    | _ ->
+        let pat = parse_pattern st in
+        let guard =
+          if accept_kw st "if" then Some (parse_expr st) else None
+        in
+        expect_sym st Sla_lexer.Fat_arrow "'=>' after match pattern";
+        let body = parse_block st in
+        arms := { pat; guard; body } :: !arms;
+        ignore (accept_sym st Sla_lexer.Comma);
+        loop ()
+  in
+  loop ();
+  { edesc = Match_expr (scrut, List.rev !arms); espan = sp }
+
+and parse_switch st =
+  let sp = span st in
+  expect_kw st "switch";
+  let scrut = parse_expr st in
+  expect_sym st Sla_lexer.L_brace "'{' after switch scrutinee";
+  let cases = ref [] in
+  let rec loop () =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
+    | Sla_lexer.Eof ->
+        err st "expected '}' after switch cases, found end of file"
+    | _ ->
+        let psp = span st in
+        let pat_e = parse_expr st in
+        let spat =
+          match pat_e.edesc with
+          | Int_lit (lexeme, _) -> SInt (lexeme, false)
+          | Unary (Neg, { edesc = Int_lit (lexeme, _); _ }) ->
+              SInt (lexeme, true)
+          | Enum_lit (e, v, []) -> SEnum (e, v)
+          | Ident "default" -> SDefault
+          | _ ->
+              err st
+                "switch patterns must be integer literals, \
+                 Enum::Variant, or default in sla unit 6"
+        in
+        ignore psp;
+        expect_sym st Sla_lexer.Fat_arrow "'=>' after switch pattern";
+        let body =
+          match kind st with
+          | Sla_lexer.Symbol Sla_lexer.L_brace -> parse_block st
+          | _ ->
+              err st
+                "switch case bodies must be blocks in sla unit 6"
+        in
+        cases := { spat; sbody = body } :: !cases;
+        ignore (accept_sym st Sla_lexer.Comma);
+        loop ()
+  in
+  loop ();
+  { edesc = Switch_expr (scrut, List.rev !cases); espan = sp }
+
 and parse_block st =
   expect_sym st Sla_lexer.L_brace "'{'";
   let stmts = ref [] in
   let tail = ref None in
+  let assign_op_of = function
+    | Sla_lexer.Symbol Sla_lexer.Equal -> Some None
+    | Sla_lexer.Symbol Sla_lexer.Plus_equal -> Some (Some Add)
+    | Sla_lexer.Symbol Sla_lexer.Minus_equal -> Some (Some Sub)
+    | Sla_lexer.Symbol Sla_lexer.Asterisk_equal -> Some (Some Mul)
+    | Sla_lexer.Symbol Sla_lexer.Slash_equal -> Some (Some Div)
+    | Sla_lexer.Symbol Sla_lexer.Percent_equal -> Some (Some Rem)
+    | _ -> None
+  in
   let rec loop () =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
@@ -412,59 +699,23 @@ and parse_block st =
         stmts := { sdesc = Block_stmt b; sspan = sp } :: !stmts;
         loop ()
     | _ ->
-        (* assignment or expression statement / tail *)
-        (match (kind st, st.toks.(min (st.pos + 1) (Array.length st.toks - 1)).Sla_lexer.kind) with
-         | Sla_lexer.Ident _, Sla_lexer.Symbol Sla_lexer.L_bracket ->
-             let e = parse_expr st in
-             (match kind st with
-              | Sla_lexer.Symbol s
-                when s = Sla_lexer.Equal || s = Sla_lexer.Plus_equal
-                     || s = Sla_lexer.Minus_equal
-                     || s = Sla_lexer.Asterisk_equal
-                     || s = Sla_lexer.Slash_equal
-                     || s = Sla_lexer.Percent_equal ->
-                  (match e.edesc with
-                   | Index (target, idx) ->
-                       advance st;
-                       let value = parse_expr st in
-                       expect_sym st Sla_lexer.Semicolon "';'";
-                       let op =
-                         match s with
-                         | Sla_lexer.Equal -> None
-                         | Sla_lexer.Plus_equal -> Some Add
-                         | Sla_lexer.Minus_equal -> Some Sub
-                         | Sla_lexer.Asterisk_equal -> Some Mul
-                         | Sla_lexer.Slash_equal -> Some Div
-                         | _ -> Some Rem
-                       in
-                       stmts :=
-                         { sdesc = Index_assign (target, idx, op, value);
-                           sspan = e.espan } :: !stmts;
-                       loop ()
-                   | _ ->
-                       err st
-                         "assignment target must be a variable or an \
-                          array index in sla unit 5")
+        let e = parse_expr st in
+        (match assign_op_of (kind st) with
+         | Some op ->
+             (match e.edesc with
+              | Ident _ | Index _ | Field _ ->
+                  advance st;
+                  let value = parse_expr st in
+                  expect_sym st Sla_lexer.Semicolon "';'";
+                  stmts :=
+                    { sdesc = Place_assign (e, op, value);
+                      sspan = e.espan } :: !stmts;
+                  loop ()
               | _ ->
-                  if accept_sym st Sla_lexer.Semicolon then begin
-                    stmts := { sdesc = Expr_stmt e; sspan = e.espan } :: !stmts;
-                    loop ()
-                  end else
-                    (match kind st with
-                     | Sla_lexer.Symbol Sla_lexer.R_brace ->
-                         tail := Some e; advance st
-                     | _ ->
-                         err st
-                           (Printf.sprintf
-                              "expected ';' or '}', found %s"
-                              (Sla_lexer.describe (cur st)))))
-         | Sla_lexer.Ident name, Sla_lexer.Symbol s
-           when s = Sla_lexer.Equal || s = Sla_lexer.Plus_equal
-                || s = Sla_lexer.Minus_equal || s = Sla_lexer.Asterisk_equal
-                || s = Sla_lexer.Slash_equal || s = Sla_lexer.Percent_equal ->
-             stmts := parse_assign st name s :: !stmts; loop ()
-         | _ ->
-             let e = parse_expr st in
+                  err st
+                    "assignment target must be a variable, a field \
+                     path, or an array index in sla unit 6")
+         | None ->
              if accept_sym st Sla_lexer.Semicolon then begin
                stmts := { sdesc = Expr_stmt e; sspan = e.espan } :: !stmts;
                loop ()
@@ -474,7 +725,7 @@ and parse_block st =
                     tail := Some e; advance st
                 | _ ->
                     (match e.edesc with
-                     | If_expr _ ->
+                     | If_expr _ | Match_expr _ | Switch_expr _ ->
                          stmts :=
                            { sdesc = Expr_stmt e; sspan = e.espan } :: !stmts;
                          loop ()
@@ -545,31 +796,8 @@ and parse_for st =
   ignore (accept_sym st Sla_lexer.Semicolon);
   { sdesc = For (name, lo, hi, body); sspan = sp }
 
-and parse_assign st name sym =
-  let sp = span st in
-  advance st; (* name *)
-  advance st; (* operator *)
-  let value = parse_expr st in
-  expect_sym st Sla_lexer.Semicolon "';'";
-  let rhs =
-    match sym with
-    | Sla_lexer.Equal -> value
-    | Sla_lexer.Plus_equal ->
-        { edesc = Binary (Add, { edesc = Ident name; espan = sp }, value); espan = sp }
-    | Sla_lexer.Minus_equal ->
-        { edesc = Binary (Sub, { edesc = Ident name; espan = sp }, value); espan = sp }
-    | Sla_lexer.Asterisk_equal ->
-        { edesc = Binary (Mul, { edesc = Ident name; espan = sp }, value); espan = sp }
-    | Sla_lexer.Slash_equal ->
-        { edesc = Binary (Div, { edesc = Ident name; espan = sp }, value); espan = sp }
-    | Sla_lexer.Percent_equal ->
-        { edesc = Binary (Rem, { edesc = Ident name; espan = sp }, value); espan = sp }
-    | _ -> value
-  in
-  { sdesc = Assign (name, rhs); sspan = sp }
-
-let parse_params st =
-  expect_sym st Sla_lexer.L_paren "'('";
+let parse_param_list st =
+  (* Parses [name: type, ...] up to (not consuming) [')']. *)
   let params = ref [] in
   (match kind st with
    | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
@@ -591,8 +819,13 @@ let parse_params st =
             | _ -> loop ())
        in
        loop ());
-  expect_sym st Sla_lexer.R_paren "')'";
   List.rev !params
+
+let parse_params st =
+  expect_sym st Sla_lexer.L_paren "'('";
+  let params = parse_param_list st in
+  expect_sym st Sla_lexer.R_paren "')'";
+  params
 
 let parse_func st ~is_extern =
   let sp = span st in
@@ -614,6 +847,209 @@ let parse_func st ~is_extern =
     let body = parse_block st in
     { fname; params; ret_ty; body; is_extern = false; fspan = sp }
   end
+
+let parse_struct_decl st =
+  let sp = span st in
+  expect_kw st "struct";
+  let sname = expect_ident st "a struct name" in
+  (match kind st with
+   | Sla_lexer.Symbol Sla_lexer.Less_than ->
+       unsupported st "generic structs"
+   | Sla_lexer.Symbol Sla_lexer.Semicolon ->
+       unsupported st "opaque structs (struct S;)"
+   | Sla_lexer.Symbol Sla_lexer.L_paren ->
+       unsupported st "tuple structs (struct S(T, ...))"
+   | _ -> ());
+  expect_sym st Sla_lexer.L_brace "'{' after struct name";
+  let fields = ref [] in
+  let rec loop () =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
+    | _ ->
+        let fname = expect_ident st "a field name" in
+        expect_sym st Sla_lexer.Colon "':' after field name";
+        let fty = parse_ty st in
+        fields := (fname, fty) :: !fields;
+        ignore (accept_sym st Sla_lexer.Comma);
+        loop ()
+  in
+  loop ();
+  ignore (accept_sym st Sla_lexer.Semicolon);
+  Struct { sname; sfields = List.rev !fields; sspan = sp }
+
+let parse_discriminant st =
+  (* After [=]: optional minus, decimal digits with [_]
+     separators and an ignored type suffix (referee grammar). *)
+  let neg = accept_sym st Sla_lexer.Minus in
+  match kind st with
+  | Sla_lexer.Int_lit lexeme ->
+      advance st;
+      let n = String.length lexeme in
+      if n > 2 && lexeme.[0] = '0' && (lexeme.[1] = 'x' || lexeme.[1] = 'X')
+      then
+        err st
+          (Printf.sprintf
+             "hexadecimal enum discriminant '%s' is not in the \
+              sla unit 6 subset (decimal discriminants)"
+             lexeme);
+      let digits = Buffer.create n in
+      let rec go i =
+        if i < n then begin
+          let c = lexeme.[i] in
+          if c >= '0' && c <= '9' then begin
+            Buffer.add_char digits c; go (i + 1)
+          end else if c = '_' then go (i + 1)
+          else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') then
+            (* type suffix: the rest must be a known suffix *)
+            let suffix = String.sub lexeme i (n - i) in
+            if not
+                 (List.mem suffix
+                    [ "i8"; "i16"; "i32"; "i64"; "u8"; "u16"; "u32";
+                      "u64"; "isize"; "usize" ])
+            then
+              err st
+                (Printf.sprintf "invalid enum discriminant '%s'" lexeme)
+          else
+            err st
+              (Printf.sprintf "invalid enum discriminant '%s'" lexeme)
+        end
+      in
+      go 0;
+      (match Int64.of_string_opt (Buffer.contents digits) with
+       | Some v -> if neg then Int64.neg v else v
+       | None ->
+           err st
+             (Printf.sprintf "enum discriminant '%s' is out of range" lexeme))
+  | _ ->
+      err st
+        (Printf.sprintf "expected an enum discriminant, found %s"
+           (Sla_lexer.describe (cur st)))
+
+let parse_enum_decl st =
+  let sp = span st in
+  expect_kw st "enum";
+  let ename = expect_ident st "an enum name" in
+  (match kind st with
+   | Sla_lexer.Symbol Sla_lexer.Less_than ->
+       unsupported st "generic enums"
+   | _ -> ());
+  expect_sym st Sla_lexer.L_brace "'{' after enum name";
+  let variants = ref [] in
+  let rec loop () =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
+    | _ ->
+        let vsp = span st in
+        let vname = expect_ident st "a variant name" in
+        let vdisc =
+          if accept_sym st Sla_lexer.Equal then
+            Some (parse_discriminant st)
+          else None
+        in
+        let (vfields, vtuple) =
+          match kind st with
+          | Sla_lexer.Symbol Sla_lexer.L_brace ->
+              advance st;
+              let fields = ref [] in
+              let rec floop () =
+                match kind st with
+                | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
+                | _ ->
+                    let fname = expect_ident st "a payload field name" in
+                    expect_sym st Sla_lexer.Colon "':' after field name";
+                    let fty = parse_ty st in
+                    fields := (fname, fty) :: !fields;
+                    ignore (accept_sym st Sla_lexer.Comma);
+                    floop ()
+              in
+              floop ();
+              (List.rev !fields, false)
+          | Sla_lexer.Symbol Sla_lexer.L_paren ->
+              advance st;
+              let fields = ref [] in
+              let idx = ref 0 in
+              let rec floop () =
+                match kind st with
+                | Sla_lexer.Symbol Sla_lexer.R_paren -> advance st
+                | _ ->
+                    let fty = parse_ty st in
+                    fields := (string_of_int !idx, fty) :: !fields;
+                    incr idx;
+                    ignore (accept_sym st Sla_lexer.Comma);
+                    floop ()
+              in
+              floop ();
+              (List.rev !fields, true)
+          | _ -> ([], false)
+        in
+        variants :=
+          { vname; vfields; vtuple; vdisc; vspan = vsp } :: !variants;
+        ignore (accept_sym st Sla_lexer.Comma);
+        loop ()
+  in
+  loop ();
+  ignore (accept_sym st Sla_lexer.Semicolon);
+  Enum { ename; evariants = List.rev !variants; espan = sp }
+
+let parse_method st =
+  let sp = span st in
+  expect_kw st "fn";
+  let fname = expect_ident st "a method name" in
+  (match kind st with
+   | Sla_lexer.Symbol Sla_lexer.Less_than ->
+       unsupported st "generic methods"
+   | _ -> ());
+  expect_sym st Sla_lexer.L_paren "'('";
+  let has_self =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.Ampersand
+    | Sla_lexer.Symbol Sla_lexer.Caret ->
+        (* [&self] / [^self]: look ahead for the receiver name
+           to name the unsupported form precisely. *)
+        let next_kind =
+          st.toks.(min (st.pos + 1) (Array.length st.toks - 1)).Sla_lexer.kind
+        in
+        (match next_kind with
+         | Sla_lexer.Ident "self" ->
+             unsupported st "borrow/move self receivers (&self/^self)"
+         | _ -> unsupported st "borrow/move parameters (&name/^name)")
+    | Sla_lexer.Ident "self" ->
+        advance st;
+        ignore (accept_sym st Sla_lexer.Comma);
+        true
+    | _ -> false
+  in
+  let params = parse_param_list st in
+  expect_sym st Sla_lexer.R_paren "')'";
+  let ret_ty =
+    if accept_sym st Sla_lexer.Arrow then parse_ty st else Prim Sa_types.Void
+  in
+  let body = parse_block st in
+  ({ fname; params; ret_ty; body; is_extern = false; fspan = sp }, has_self)
+
+let parse_impl_decl st =
+  let sp = span st in
+  expect_kw st "impl";
+  let itype = expect_ident st "an impl target type name" in
+  (match kind st with
+   | Sla_lexer.Symbol Sla_lexer.Less_than ->
+       unsupported st "generic impls"
+   | Sla_lexer.Keyword "for" ->
+       unsupported st "trait impls (impl Trait for T)"
+   | _ -> ());
+  expect_sym st Sla_lexer.L_brace "'{' after impl target";
+  let methods = ref [] in
+  let rec loop () =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
+    | _ ->
+        methods := parse_method st :: !methods;
+        ignore (accept_sym st Sla_lexer.Semicolon);
+        loop ()
+  in
+  loop ();
+  ignore (accept_sym st Sla_lexer.Semicolon);
+  Impl { itype; imethods = List.rev !methods; ispan = sp }
 
 let parse_decl st =
   let sp = span st in
@@ -638,28 +1074,44 @@ let parse_decl st =
                 expect_sym st Sla_lexer.L_paren "'('";
                 expect_sym st Sla_lexer.R_paren "')'";
                 let tbody = parse_block st in
+                ignore (accept_sym st Sla_lexer.Semicolon);
                 Test { tname; tbody; tspan = sp }
             | _ -> err st "expected a string name after @test")
        | Sla_lexer.Ident other ->
            err st
              (Printf.sprintf
-                "@%s declarations are not in the sla unit 5 subset" other)
+                "@%s declarations are not in the sla unit 6 subset" other)
        | _ ->
            err st
              (Printf.sprintf "expected a declaration after '@', found %s"
                 (Sla_lexer.describe (cur st))))
   | Sla_lexer.Keyword "pub" ->
       advance st;
-      let is_extern = accept_kw st "extern" in
-      Func (parse_func st ~is_extern)
+      (match kind st with
+       | Sla_lexer.Keyword "extern" ->
+           advance st;
+           Func (parse_func st ~is_extern:true)
+       | Sla_lexer.Keyword "fn" -> Func (parse_func st ~is_extern:false)
+       | Sla_lexer.Keyword "struct" -> parse_struct_decl st
+       | Sla_lexer.Keyword "enum" -> parse_enum_decl st
+       | Sla_lexer.Keyword "impl" -> parse_impl_decl st
+       | _ ->
+           err st
+             (Printf.sprintf
+                "expected a declaration after 'pub', found %s"
+                (Sla_lexer.describe (cur st))))
   | Sla_lexer.Keyword "extern" ->
       advance st;
       Func (parse_func st ~is_extern:true)
   | Sla_lexer.Keyword "fn" -> Func (parse_func st ~is_extern:false)
+  | Sla_lexer.Keyword "struct" -> parse_struct_decl st
+  | Sla_lexer.Keyword "enum" -> parse_enum_decl st
+  | Sla_lexer.Keyword "impl" -> parse_impl_decl st
+  | Sla_lexer.Keyword "union" -> unsupported st "union declarations"
   | Sla_lexer.Keyword kw ->
       err st
         (Printf.sprintf
-           "'%s' declarations are not in the sla unit 5 subset" kw)
+           "'%s' declarations are not in the sla unit 6 subset" kw)
   | Sla_lexer.Invalid ->
       err st (Printf.sprintf "invalid character '%s'" (cur st).Sla_lexer.lexeme)
   | _ ->
@@ -668,7 +1120,98 @@ let parse_decl st =
            (Sla_lexer.describe (cur st)))
 
 let parse_program toks =
-  let st = { toks = Array.of_list toks; pos = 0 } in
+  let toks = Array.of_list toks in
+  (* Pre-scan for struct/enum names and enum variant payload
+     kinds (the referee parser keeps the same registry for
+     struct-literal disambiguation). *)
+  let struct_names = ref [] in
+  let enum_names = ref [] in
+  let variant_kinds = ref [] in
+  let n = Array.length toks in
+  let kind_at i =
+    if i < n then toks.(i).Sla_lexer.kind else Sla_lexer.Eof
+  in
+  let scan_enum_variants ename i =
+    (* [i] points just past the enum name; skip generics and
+       the opening brace, then read variant shapes. *)
+    let rec skip_balanced i open_sym close_sym depth =
+      if i >= n then i
+      else
+        match kind_at i with
+        | Sla_lexer.Symbol s when s = open_sym ->
+            skip_balanced (i + 1) open_sym close_sym (depth + 1)
+        | Sla_lexer.Symbol s when s = close_sym ->
+            if depth <= 1 then i + 1
+            else skip_balanced (i + 1) open_sym close_sym (depth - 1)
+        | _ -> skip_balanced (i + 1) open_sym close_sym depth
+    in
+    let i =
+      match kind_at i with
+      | Sla_lexer.Symbol Sla_lexer.Less_than ->
+          skip_balanced i Sla_lexer.Less_than Sla_lexer.Greater_than 0
+      | _ -> i
+    in
+    let i =
+      match kind_at i with
+      | Sla_lexer.Symbol Sla_lexer.L_brace -> i + 1
+      | _ -> i
+    in
+    let rec variants i =
+      match kind_at i with
+      | Sla_lexer.Ident vname ->
+          let i = i + 1 in
+          let i =
+            match kind_at i with
+            | Sla_lexer.Symbol Sla_lexer.Equal ->
+                let i = i + 1 in
+                let i =
+                  match kind_at i with
+                  | Sla_lexer.Symbol Sla_lexer.Minus -> i + 1
+                  | _ -> i
+                in
+                (match kind_at i with
+                 | Sla_lexer.Int_lit _ -> i + 1
+                 | _ -> i)
+            | _ -> i
+          in
+          (match kind_at i with
+           | Sla_lexer.Symbol Sla_lexer.L_brace ->
+               variant_kinds := (ename, vname, `Struct) :: !variant_kinds;
+               variants
+                 (skip_balanced i Sla_lexer.L_brace Sla_lexer.R_brace 0)
+           | Sla_lexer.Symbol Sla_lexer.L_paren ->
+               variant_kinds := (ename, vname, `Tuple) :: !variant_kinds;
+               variants
+                 (skip_balanced i Sla_lexer.L_paren Sla_lexer.R_paren 0)
+           | _ ->
+               variant_kinds := (ename, vname, `Unit) :: !variant_kinds;
+               variants i)
+      | Sla_lexer.Symbol Sla_lexer.Comma -> variants (i + 1)
+      | _ -> ()
+    in
+    variants i
+  in
+  Array.iteri
+    (fun i t ->
+       match t.Sla_lexer.kind with
+       | Sla_lexer.Keyword "struct" ->
+           if i + 1 < n then
+             (match toks.(i + 1).Sla_lexer.kind with
+              | Sla_lexer.Ident nm -> struct_names := nm :: !struct_names
+              | _ -> ())
+       | Sla_lexer.Keyword "enum" ->
+           if i + 1 < n then
+             (match toks.(i + 1).Sla_lexer.kind with
+              | Sla_lexer.Ident nm ->
+                  enum_names := nm :: !enum_names;
+                  scan_enum_variants nm (i + 2)
+              | _ -> ())
+       | _ -> ())
+    toks;
+  let st =
+    { toks; pos = 0; struct_names = !struct_names;
+      enum_names = !enum_names; variant_kinds = !variant_kinds }
+  in
   let decls = ref [] in
   while kind st <> Sla_lexer.Eof do
     decls := parse_decl st :: !decls

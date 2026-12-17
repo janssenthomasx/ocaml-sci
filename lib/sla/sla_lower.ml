@@ -1,4 +1,4 @@
-(* SLA -> SA text lowering for the unit-5 subset.
+(* SLA -> SA text lowering for the unit-6 subset.
 
    The emitted SA is deliberately plain: scalar registers only, one
    instruction per line, explicit labels, [trunc] wraps for sub-64
@@ -18,10 +18,24 @@
    integer/bool/string arguments, lowered to generated
    digit-printing helpers on the [sa_print_bytes] surface;
    [format(...)] is accepted only as [println]'s argument.
-   String values exist only as literals or let-bound literals
-   with compile-time-known length; string parameters, string
-   returns, concatenation, indexing and computed strings stay
-   loudly rejected.  The result is fed through the existing ocaml-sci
+   Unit 5 adds string-valued [if] expressions and fixed arrays
+   on [stack_alloc] homes.  Unit 6 adds structs and enums on
+   the same home model: a struct/enum value is a [stack_alloc]
+   home holding its fields at fixed offsets (an enum keeps an
+   [i64] discriminant at offset 0 and its payload after it);
+   [let]/assignment/parameter/return positions copy aggregates
+   value-wise (referee demo 182 pins struct parameters as
+   value copies, unlike caller-visible array parameters), a
+   struct/enum return travels through a caller-allocated
+   out-parameter home, [impl] methods lower to mangled
+   functions taking the receiver home as first argument, and
+   [match]/[switch] dispatch on the discriminant (or the
+   integer scrutinee) with payload bindings copied out of the
+   scrutinee home.  String values exist only as literals,
+   let-bound literals, string-valued [if]/[match] results, or
+   string fields; string parameters, string returns,
+   concatenation, indexing and computed strings stay loudly
+   rejected.  The result is fed through the existing ocaml-sci
    Flattener + Referee, so every lowered program is verified by
    the same checker that verifies hand-written SA. *)
 
@@ -31,12 +45,34 @@ type operand = Reg of string | Imm of string
 
 let operand_text = function Reg r -> r | Imm s -> s
 
+(* Aggregate layouts (unit 6).  A struct layout lists its fields
+   with byte offsets; an enum layout lists its variants with
+   effective discriminants and payload field offsets (payloads
+   start at offset 8, after the [i64] tag). *)
+type struct_layout = {
+  sl_fields : (string * ty * int) list;
+  sl_size : int;
+}
+
+type enum_layout = {
+  el_variants : (string * int64 * (string * ty * int) list * bool) list;
+      (* variant name, discriminant, payload fields with
+         offsets, tuple-payload flag *)
+  el_size : int;
+}
+
 type ctx = {
   sigs : (string, func_decl) Hashtbl.t;
+  structs : (string, struct_layout) Hashtbl.t;
+  enums : (string, enum_layout) Hashtbl.t;
+  (* (type name, method name) -> (mangled function, has_self) *)
+  methods : (string * string, func_decl * bool) Hashtbl.t;
   out : Buffer.t;
   mutable reg_counter : int;
   mutable label_counter : int;
-  mutable cur_ret : Sa_types.prim_type;
+  mutable cur_ret : ty;
+  (* out-parameter home register when [cur_ret] is an aggregate *)
+  mutable cur_out : string option;
   mutable cur_fname : string;
   mutable diverged : bool;
   (* string literal content -> const name (without [&]) *)
@@ -100,12 +136,32 @@ let prim_name = Sa_types.prim_type_name
 let ty_name = function
   | Prim t -> prim_name t
   | Array_ty (elem, n) -> Printf.sprintf "[%s; %d]" (prim_name elem) n
+  | Struct_ty name -> name
+  | Enum_ty name -> name
+
+let is_aggregate_ty = function
+  | Struct_ty _ | Enum_ty _ -> true
+  | _ -> false
+
+(* Method functions are mangled [__sla_m_<Type>_<name>] in SA;
+   diagnostics show the source-level [Type::name] form. *)
+let display_fname name =
+  let prefix = "__sla_m_" in
+  let lp = String.length prefix in
+  if String.length name > lp && String.sub name 0 lp = prefix then
+    let rest = String.sub name lp (String.length name - lp) in
+    match String.index_opt rest '_' with
+    | Some i ->
+        String.sub rest 0 i ^ "::"
+        ^ String.sub rest (i + 1) (String.length rest - i - 1)
+    | None -> name
+  else name
 
 let check_lowerable_ty span ty =
   if not (is_integer_ty ty || ty = Sa_types.I1 || ty = Sa_types.Void) then
     err span
       (Printf.sprintf
-         "type '%s' is not in the sla unit 5 subset (integer/bool/void \
+         "type '%s' is not in the sla unit 6 subset (integer/bool/void \
           parameters and returns; strings only as literals or let-bound \
           values)"
          (prim_name ty))
@@ -116,7 +172,7 @@ let check_array_elem span elem =
   if not (is_integer_ty elem || elem = Sa_types.I1) then
     err span
       (Printf.sprintf
-         "arrays of '%s' are not in the sla unit 5 subset (integer/bool \
+         "arrays of '%s' are not in the sla unit 6 subset (integer/bool \
           elements only)"
          (prim_name elem))
 
@@ -126,6 +182,238 @@ let elem_stride elem =
   | Sa_types.I16 | Sa_types.U16 -> 2
   | Sa_types.I32 | Sa_types.U32 -> 4
   | _ -> 8
+
+(* ---- aggregate layouts (unit 6) ----
+
+   Field sizes: integer/bool fields take their width, a string
+   ([ptr]) field takes 16 bytes (pointer + length, the pair
+   [len]/[str_eq]/[println] consume), arrays take [n * stride],
+   nested aggregates take their layout size.  Offsets are
+   naturally aligned (alignment = min(size, 8) for scalars, 8
+   for aggregates/strings, the element stride for arrays).
+   Enum payloads share the region after the 8-byte tag, sized
+   by the largest variant payload.  Layouts are computed for
+   every declaration before any function lowers; recursive
+   aggregates (a struct containing itself by value) are loud
+   errors, as they have no finite layout. *)
+
+let align_up off align =
+  if align <= 1 then off else ((off + align - 1) / align) * align
+
+(* Size/alignment of scalar and array field types; aggregate
+   field sizes come from the memoised layout computation in
+   [build_layouts]. *)
+let scalar_size_align span ty : int * int =
+  match ty with
+  | Prim t ->
+      if is_integer_ty t || t = Sa_types.I1 then
+        let s = elem_stride t in
+        (s, s)
+      else if t = Sa_types.Ptr then (16, 8)
+      else
+        err span
+          (Printf.sprintf
+             "fields of type '%s' are not in the sla unit 6 subset \
+              (integer/bool/string fields, fixed arrays, and \
+              declared struct/enum types)"
+             (prim_name t))
+  | Array_ty (elem, n) ->
+      check_array_elem span elem;
+      (n * elem_stride elem, elem_stride elem)
+  | _ -> err span "internal: scalar_size_align on an aggregate type"
+
+let max_aggregate_size = 65536
+
+(* Compute layouts for all struct/enum declarations.  Two
+   passes: sizes may reference later declarations, so compute
+   with memoised recursion over the declaration tables. *)
+let build_layouts (prog : program) :
+    (string, struct_layout) Hashtbl.t * (string, enum_layout) Hashtbl.t =
+  let sdecls = Hashtbl.create 16 in
+  let edecls = Hashtbl.create 16 in
+  List.iter
+    (fun d ->
+       match d with
+       | Struct sd ->
+           if Hashtbl.mem sdecls sd.sname || Hashtbl.mem edecls sd.sname
+           then
+             err sd.sspan
+               (Printf.sprintf "duplicate type declaration '%s'" sd.sname);
+           let seen = ref [] in
+           List.iter
+             (fun (fname, _) ->
+                if List.mem fname !seen then
+                  err sd.sspan
+                    (Printf.sprintf
+                       "duplicate field '%s' in struct '%s'" fname sd.sname);
+                seen := fname :: !seen)
+             sd.sfields;
+           Hashtbl.add sdecls sd.sname sd
+       | Enum ed ->
+           if Hashtbl.mem sdecls ed.ename || Hashtbl.mem edecls ed.ename
+           then
+             err ed.espan
+               (Printf.sprintf "duplicate type declaration '%s'" ed.ename);
+           Hashtbl.add edecls ed.ename ed
+       | _ -> ())
+    prog.decls;
+  let structs = Hashtbl.create 16 in
+  let enums = Hashtbl.create 16 in
+  let rec size_align visiting span ty =
+    match ty with
+    | Prim _ | Array_ty _ -> scalar_size_align span ty
+    | Struct_ty name ->
+        let sl = compute_struct visiting span name in
+        (sl.sl_size, 8)
+    | Enum_ty name ->
+        let el = compute_enum visiting span name in
+        (el.el_size, 8)
+  and compute_struct visiting span name =
+    match Hashtbl.find_opt structs name with
+    | Some sl -> sl
+    | None ->
+        if List.mem name visiting then
+          err span
+            (Printf.sprintf
+               "struct '%s' contains itself by value; recursive \
+                aggregates have no finite layout in sla unit 6"
+               name);
+        (match Hashtbl.find_opt sdecls name with
+         | None -> err span (Printf.sprintf "struct '%s' is not declared" name)
+         | Some sd ->
+             let visiting = name :: visiting in
+             let off = ref 0 in
+             let laid =
+               List.map
+                 (fun (fname, fty) ->
+                    let (size, align) = size_align visiting sd.sspan fty in
+                    off := align_up !off align;
+                    let o = !off in
+                    off := !off + size;
+                    (fname, fty, o))
+                 sd.sfields
+             in
+             if !off > max_aggregate_size then
+               err sd.sspan
+                 (Printf.sprintf
+                    "struct '%s' layout is %d bytes, over the sla \
+                     unit 6 cap of %d"
+                    name !off max_aggregate_size);
+             let sl = { sl_fields = laid; sl_size = !off } in
+             Hashtbl.add structs name sl;
+             sl)
+  and compute_enum visiting span name =
+    match Hashtbl.find_opt enums name with
+    | Some el -> el
+    | None ->
+        if List.mem name visiting then
+          err span
+            (Printf.sprintf
+               "enum '%s' contains itself by value; recursive \
+                aggregates have no finite layout in sla unit 6"
+               name);
+        (match Hashtbl.find_opt edecls name with
+         | None -> err span (Printf.sprintf "enum '%s' is not declared" name)
+         | Some ed ->
+             let visiting = name :: visiting in
+             (* Effective discriminants: explicit values only on
+                fieldless variants, auto-increment from 0 (or
+                previous + 1), duplicates rejected — the
+                referee parser's rules. *)
+             let next_auto = ref 0L in
+             let seen_disc = ref [] in
+             let seen_var = ref [] in
+             let payload_size = ref 0 in
+             let variants =
+               List.map
+                 (fun (v : enum_variant) ->
+                    if List.mem v.vname !seen_var then
+                      err v.vspan
+                        (Printf.sprintf
+                           "duplicate variant '%s' in enum '%s'"
+                           v.vname name);
+                    seen_var := v.vname :: !seen_var;
+                    let seen_f = ref [] in
+                    List.iter
+                      (fun (fname, _) ->
+                         if List.mem fname !seen_f then
+                           err v.vspan
+                             (Printf.sprintf
+                                "duplicate payload field '%s' in \
+                                 variant '%s::%s'"
+                                fname name v.vname);
+                         seen_f := fname :: !seen_f)
+                      v.vfields;
+                    (match v.vdisc with
+                     | Some _ when v.vfields <> [] ->
+                         err v.vspan
+                           (Printf.sprintf
+                              "variant '%s::%s' has payload fields \
+                               and an explicit discriminant; the \
+                               referee grammar allows explicit \
+                               discriminants only on fieldless \
+                               variants"
+                              name v.vname)
+                     | _ -> ());
+                    let disc =
+                      match v.vdisc with
+                      | Some d -> d
+                      | None -> !next_auto
+                    in
+                    if List.mem disc !seen_disc then
+                      err v.vspan
+                        (Printf.sprintf
+                           "duplicate discriminant %Ld in enum '%s' \
+                            (variant '%s')"
+                           disc name v.vname);
+                    seen_disc := disc :: !seen_disc;
+                    next_auto := Int64.add disc 1L;
+                    let off = ref 8 in
+                    let laid =
+                      List.map
+                        (fun (fname, fty) ->
+                           let (size, align) =
+                             size_align visiting v.vspan fty
+                           in
+                           off := align_up !off align;
+                           let o = !off in
+                           off := !off + size;
+                           (fname, fty, o))
+                        v.vfields
+                    in
+                    payload_size := max !payload_size (!off - 8);
+                    (v.vname, disc, laid, v.vtuple))
+                 ed.evariants
+             in
+             let size = 8 + !payload_size in
+             if size > max_aggregate_size then
+               err ed.espan
+                 (Printf.sprintf
+                    "enum '%s' layout is %d bytes, over the sla \
+                     unit 6 cap of %d"
+                    name size max_aggregate_size);
+             let el = { el_variants = variants; el_size = size } in
+             Hashtbl.add enums name el;
+             el)
+  in
+  Hashtbl.iter (fun name sd -> ignore (compute_struct [] sd.sspan name)) sdecls;
+  Hashtbl.iter (fun name ed -> ignore (compute_enum [] ed.espan name)) edecls;
+  (structs, enums)
+
+let struct_layout ctx span name =
+  match Hashtbl.find_opt ctx.structs name with
+  | Some sl -> sl
+  | None -> err span (Printf.sprintf "struct '%s' is not declared" name)
+
+let enum_layout ctx span name =
+  match Hashtbl.find_opt ctx.enums name with
+  | Some el -> el
+  | None -> err span (Printf.sprintf "enum '%s' is not declared" name)
+
+let aggregate_size ctx span = function
+  | Struct_ty name -> (struct_layout ctx span name).sl_size
+  | Enum_ty name -> (enum_layout ctx span name).el_size
+  | ty -> err span (Printf.sprintf "type %s is not an aggregate" (ty_name ty))
 
 (* Register (or reuse) an [@const utf8] blob for [content] and
    return its ptr operand text ([&SLA_STR_n]). *)
@@ -455,6 +743,44 @@ let rec static_ty ctx env (e : expr) : ty option =
       (match static_ty ctx env target with
        | Some (Array_ty (elem, _)) -> Some (Prim elem)
        | _ -> None)
+  | Struct_lit (name, _, _) -> Some (Struct_ty name)
+  | Enum_lit (name, _, _) -> Some (Enum_ty name)
+  | Field (base, fname) ->
+      (match static_ty ctx env base with
+       | Some (Struct_ty sname) ->
+           (match Hashtbl.find_opt ctx.structs sname with
+            | Some sl ->
+                (match
+                   List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields
+                 with
+                 | Some (_, fty, _) -> Some fty
+                 | None -> None)
+            | None -> None)
+       | _ -> None)
+  | Method_call (recv, mname, _) ->
+      (match static_ty ctx env recv with
+       | Some (Struct_ty tname) | Some (Enum_ty tname) ->
+           (match Hashtbl.find_opt ctx.methods (tname, mname) with
+            | Some (f, _) -> Some f.ret_ty
+            | None -> None)
+       | _ -> None)
+  | Assoc_call (tname, mname, _) ->
+      (match Hashtbl.find_opt ctx.methods (tname, mname) with
+       | Some (f, _) -> Some f.ret_ty
+       | None -> None)
+  | Match_expr (_, arms) ->
+      let rec first_tail = function
+        | [] -> None
+        | (arm : match_arm) :: rest ->
+            (match arm.body.tail with
+             | Some t ->
+                 (match static_ty ctx env t with
+                  | Some _ as r -> r
+                  | None -> first_tail rest)
+             | None -> first_tail rest)
+      in
+      first_tail arms
+  | Switch_expr _ -> Some (Prim Sa_types.Void)
 
 (* The primitive type an integer literal should take: its suffix,
    else the expected primitive, else [i32] (the frontend scalar
@@ -474,7 +800,7 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
         err e.espan "integer literal used where a non-integer was expected";
       (int_operand e.espan lexeme suf ty ~neg:false, Prim ty)
   | Float_lit _ ->
-      err e.espan "float literals are not in the sla unit 5 subset"
+      err e.espan "float literals are not in the sla unit 6 subset"
   | String_lit s -> (Imm (string_const ctx s), Prim Sa_types.Ptr)
   | Bool_lit b -> (Imm (if b then "1" else "0"), Prim Sa_types.I1)
   | Ident name ->
@@ -525,6 +851,17 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
       (wrap ctx e.espan (Reg r) ty, Prim ty)
   | If_expr (cond, then_b, else_b) ->
       lower_if ctx env ~expected e cond then_b else_b
+  | Struct_lit (name, fields, update) ->
+      lower_struct_lit ctx env e name fields update
+  | Enum_lit (ename, vname, fields) ->
+      lower_enum_lit ctx env e ename vname fields
+  | Field (base, fname) -> lower_field_read ctx env e base fname
+  | Method_call (recv, mname, args) ->
+      lower_method_call ctx env e recv mname args
+  | Assoc_call (tname, mname, args) ->
+      lower_assoc_call ctx env e tname mname args
+  | Match_expr (scrut, arms) -> lower_match ctx env ~expected e scrut arms
+  | Switch_expr (scrut, cases) -> lower_switch ctx env e scrut cases
 
 (* Resolve a string-typed expression to (ptr operand text, length
    operand text).  Literal and let-bound literal strings have a
@@ -548,25 +885,39 @@ and string_operand ctx env (e : expr) : string * string =
            err e.espan
              (Printf.sprintf
                 "string variable '%s' has no known literal length in sla \
-                 unit 5" name))
-  | If_expr _ ->
+                 unit 6" name))
+  | If_expr _ | Match_expr _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:(Some (Prim Sa_types.Ptr)) e in
       if ty <> Prim Sa_types.Ptr then
-        err e.espan "expected a string-valued if expression";
+        err e.espan "expected a string-valued if/match expression";
       let text = operand_text opnd in
       (match Hashtbl.find_opt ctx.str_lens text with
        | Some len_text -> (text, len_text)
        | None ->
-           err e.espan "string-valued if expression lost its length slot")
+           err e.espan
+             "string-valued if/match expression lost its length slot")
+  | Field _ ->
+      (match static_ty ctx env e with
+       | Some (Prim Sa_types.Ptr) ->
+           let (opnd, _ty) = lower_expr ctx env ~expected:None e in
+           let text = operand_text opnd in
+           (match Hashtbl.find_opt ctx.str_lens text with
+            | Some len_text -> (text, len_text)
+            | None -> err e.espan "string field lost its length")
+       | _ ->
+           err e.espan
+             "expected a string field (a struct field of type \
+              ptr/string) in sla unit 6")
   | Call ("format", _) ->
       err e.espan
-        "format(...) as a value is not in the sla unit 5 subset \
+        "format(...) as a value is not in the sla unit 6 subset \
          (computed strings are a later unit; use format(...) directly \
          as println's argument)"
   | _ ->
       err e.espan
-        "expected a string literal or string variable in sla unit 5 \
-         (string concatenation and computed strings are not in the subset)"
+        "expected a string literal, string variable or string \
+         field in sla unit 6 (string concatenation and \
+         computed strings are not in the subset)"
 
 (* ---- fixed arrays (unit 5) ----
 
@@ -632,7 +983,7 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
        | [] ->
            err e.espan
              "cannot infer the element type of an empty array literal \
-              in sla unit 5 (annotate it, e.g. let a: [int; 0] = [];)"
+              in sla unit 6 (annotate it, e.g. let a: [int; 0] = [];)"
        | first :: _ ->
            (match static_ty ctx env first with
             | Some (Prim elem) ->
@@ -640,17 +991,23 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
                 elem
             | Some (Array_ty _) ->
                 err e.espan
-                  "nested arrays are not in the sla unit 5 subset"
+                  "nested arrays are not in the sla unit 6 subset"
+            | Some ty ->
+                err e.espan
+                  (Printf.sprintf
+                     "arrays of '%s' are not in the sla unit 6 \
+                      subset (integer/bool elements only)"
+                     (ty_name ty))
             | None ->
                 (match first.edesc with
                  | Int_lit _ -> Sa_types.I64
                  | Array_lit _ | Array_repeat _ ->
                      err e.espan
-                       "nested arrays are not in the sla unit 5 subset"
+                       "nested arrays are not in the sla unit 6 subset"
                  | _ ->
                      err e.espan
                        "cannot infer the array element type in sla \
-                        unit 5 (annotate the binding)")))
+                        unit 6 (annotate the binding)")))
 
 and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
   let elem = array_lit_elem ctx env ~expected e elems in
@@ -696,14 +1053,33 @@ and lower_array_value ctx env (e : expr) : string * Sa_types.prim_type * int =
        | Array_ty (elem, n) -> (operand_text opnd, elem, n)
        | _ ->
            err e.espan
-             "this if expression does not produce an array in sla unit 5")
+             "this if expression does not produce an array in sla unit 6")
+  | Field _ ->
+      (match static_ty ctx env e with
+       | Some (Array_ty (elem, n)) ->
+           let (opnd, _) = lower_expr ctx env ~expected:None e in
+           (operand_text opnd, elem, n)
+       | _ ->
+           err e.espan
+             "only array variables, array fields, array literals \
+              and array-valued if/match expressions can be \
+              indexed or passed as arrays in sla unit 6")
+  | Match_expr _ ->
+      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      (match ty with
+       | Array_ty (elem, n) -> (operand_text opnd, elem, n)
+       | _ ->
+           err e.espan
+             "this match expression does not produce an array in \
+              sla unit 6")
   | Index _ ->
-      err e.espan "nested arrays are not in the sla unit 5 subset"
+      err e.espan "nested arrays are not in the sla unit 6 subset"
   | _ ->
       err e.espan
-        "only array variables, array literals and array-valued if \
-         expressions can be indexed or passed as arrays in sla unit 5 \
-         (array return values are a later unit)"
+        "only array variables, array fields, array literals and \
+         array-valued if/match expressions can be indexed or \
+         passed as arrays in sla unit 6 (array return values \
+         are a later unit)"
 
 (* Bounds-checked element address: emits the [ult] check and
    branches to [l_hit] (in bounds, element pointer in the
@@ -752,6 +1128,416 @@ and lower_index_read ctx env (e : expr) target idx : operand * ty =
   emit_label ctx l_end;
   (Reg result, Prim elem)
 
+(* ---- structs and enums (unit 6) ----
+
+   A struct/enum value is a [stack_alloc] home pointer, like an
+   array home.  Fields sit at layout offsets; an enum keeps
+   its [i64] discriminant at offset 0 and payload fields after
+   it.  Aggregates have value semantics at every binding
+   boundary (referee demo 182): [let]/assignment copies into
+   the target home, parameters copy at callee entry, returns
+   copy into a caller-allocated out-parameter home.  Field
+   reads of aggregate fields yield a sub-home address into
+   the base home; every consumer that binds or stores the
+   value copies it, so aliasing never escapes. *)
+
+and aggregate_alloc ctx size =
+  let home = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = stack_alloc %d" home (max 1 size));
+  home
+
+and addr_of ctx home off =
+  if off = 0 then home
+  else begin
+    let r = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = ptr_add %s, %d" r home off);
+    r
+  end
+
+and copy_bytes ctx dst src size =
+  let rec go off =
+    if off + 8 <= size then begin
+      let r = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+%d as u64" r src off);
+      emit ctx (Printf.sprintf "store %s+%d, %s as u64" dst off r);
+      go (off + 8)
+    end else if off < size then begin
+      let r = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+%d as u8" r src off);
+      emit ctx (Printf.sprintf "store %s+%d, %s as u8" dst off r);
+      go (off + 1)
+    end
+  in
+  go 0
+
+and copy_aggregate ctx span dst src ty =
+  copy_bytes ctx dst src (aggregate_size ctx span ty)
+
+(* Lower an aggregate-valued expression to its home register
+   and type.  Field chains yield sub-home addresses into the
+   base home; literals, calls and value-producing branches
+   yield fresh homes. *)
+and aggregate_home ctx env (e : expr) : string * ty =
+  match e.edesc with
+  | Ident name ->
+      let (reg, ty, _pinned) = lookup_env e.espan env name in
+      (match ty with
+       | Struct_ty _ | Enum_ty _ -> (reg, ty)
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "'%s' has type %s, not a struct/enum value" name
+                (ty_name ty)))
+  | Field (base, fname) ->
+      let (home, bty) = aggregate_home ctx env base in
+      (match bty with
+       | Struct_ty sname ->
+           let sl = struct_layout ctx e.espan sname in
+           (match
+              List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields
+            with
+            | Some (_, fty, off) ->
+                (match fty with
+                 | Struct_ty _ | Enum_ty _ -> (addr_of ctx home off, fty)
+                 | _ ->
+                     err e.espan
+                       (Printf.sprintf
+                          "field '%s' of struct '%s' has type %s, \
+                           not a struct/enum value"
+                          fname sname (ty_name fty)))
+            | None ->
+                err e.espan
+                  (Printf.sprintf "struct '%s' has no field '%s'"
+                     sname fname))
+       | Enum_ty ename ->
+           err e.espan
+             (Printf.sprintf
+                "enum '%s' values have no fields; use match to \
+                 inspect them"
+                ename)
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "field access on a value of type %s; only structs \
+                 have fields in sla unit 6"
+                (ty_name bty)))
+  | Struct_lit _ | Enum_lit _ | Call _ | Method_call _
+  | Assoc_call _ | If_expr _ | Match_expr _ ->
+      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      (match ty with
+       | Struct_ty _ | Enum_ty _ -> (operand_text opnd, ty)
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "expected a struct/enum value, got %s" (ty_name ty)))
+  | _ ->
+      err e.espan
+        "expected a struct/enum value (a variable, literal, \
+         field path, call, or value branch) in sla unit 6"
+
+(* Store [value] into memory at [home + off] as field type
+   [fty]: scalars coerce and store at their width, strings
+   store their (pointer, length) pair, arrays and aggregates
+   copy in. *)
+and store_value_at ctx env span home off fty (value : expr) =
+  match fty with
+  | Prim Sa_types.Ptr ->
+      let (text, len_text) = string_operand ctx env value in
+      let a = addr_of ctx home off in
+      emit ctx (Printf.sprintf "store %s+0, %s as ptr" a text);
+      emit ctx (Printf.sprintf "store %s+8, %s as u64" a len_text)
+  | Prim t ->
+      let (opnd, ty) = lower_expr ctx env ~expected:(Some fty) value in
+      let opnd = coerce ctx span opnd ty fty in
+      let v = wrap ctx span opnd t in
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as %s" home off
+           (operand_text v) (prim_name t))
+  | Array_ty (elem, n) ->
+      let (opnd, vty) = lower_expr ctx env ~expected:(Some fty) value in
+      if vty <> fty then
+        err span
+          (Printf.sprintf "value has type %s, expected %s"
+             (ty_name vty) (ty_name fty));
+      array_copy ctx span (addr_of ctx home off) (operand_text opnd)
+        elem n
+  | Struct_ty _ | Enum_ty _ ->
+      let (src, sty) = aggregate_home ctx env value in
+      if sty <> fty then
+        err span
+          (Printf.sprintf "value has type %s, expected %s"
+             (ty_name sty) (ty_name fty));
+      copy_aggregate ctx span (addr_of ctx home off) src fty
+
+and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
+  let sl = struct_layout ctx e.espan name in
+  let home = aggregate_alloc ctx sl.sl_size in
+  (match update with
+   | Some base ->
+       let (src, sty) = aggregate_home ctx env base in
+       if sty <> Struct_ty name then
+         err base.espan
+           (Printf.sprintf
+              "struct update base has type %s, expected %s"
+              (ty_name sty) name);
+       copy_aggregate ctx e.espan home src (Struct_ty name)
+   | None -> ());
+  let seen = ref [] in
+  List.iter
+    (fun (fname, (value : expr)) ->
+       if List.mem fname !seen then
+         err value.espan
+           (Printf.sprintf
+              "duplicate field '%s' in struct literal for '%s'"
+              fname name);
+       seen := fname :: !seen;
+       match List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields with
+       | None ->
+           err value.espan
+             (Printf.sprintf "struct '%s' has no field '%s'" name fname)
+       | Some (_, fty, off) ->
+           store_value_at ctx env value.espan home off fty value)
+    fields;
+  (match update with
+   | None ->
+       List.iter
+         (fun (fname, _, _) ->
+            if not (List.mem fname !seen) then
+              err e.espan
+                (Printf.sprintf
+                   "struct literal for '%s' is missing field '%s' \
+                    (write every field, or use the ..base update \
+                    form)"
+                   name fname))
+         sl.sl_fields
+   | Some _ -> ());
+  (Reg home, Struct_ty name)
+
+and lower_enum_lit ctx env (e : expr) ename vname fields : operand * ty =
+  let el = enum_layout ctx e.espan ename in
+  match
+    List.find_opt (fun (n, _, _, _) -> n = vname) el.el_variants
+  with
+  | None ->
+      err e.espan
+        (Printf.sprintf "enum '%s' has no variant '%s'" ename vname)
+  | Some (_, disc, vfields, vtuple) ->
+      if vtuple && List.length fields <> List.length vfields then
+        err e.espan
+          (Printf.sprintf
+             "variant '%s::%s' takes %d payload value(s), got %d"
+             ename vname (List.length vfields) (List.length fields));
+      let home = aggregate_alloc ctx el.el_size in
+      emit ctx (Printf.sprintf "store %s+0, %Ld as i64" home disc);
+      let seen = ref [] in
+      List.iter
+        (fun (fname, (value : expr)) ->
+           if List.mem fname !seen then
+             err value.espan
+               (Printf.sprintf
+                  "duplicate payload field '%s' in '%s::%s' literal"
+                  fname ename vname);
+           seen := fname :: !seen;
+           match
+             List.find_opt (fun (n, _, _) -> n = fname) vfields
+           with
+           | None ->
+               err value.espan
+                 (Printf.sprintf
+                    "variant '%s::%s' has no payload field '%s'"
+                    ename vname fname)
+           | Some (_, fty, off) ->
+               store_value_at ctx env value.espan home off fty value)
+        fields;
+      List.iter
+        (fun (fname, _, _) ->
+           if not (List.mem fname !seen) then
+             err e.espan
+               (Printf.sprintf
+                  "'%s::%s' literal is missing payload field '%s'"
+                  ename vname fname))
+        vfields;
+      (Reg home, Enum_ty ename)
+
+and lower_field_read ctx env (e : expr) base fname : operand * ty =
+  match static_ty ctx env base with
+  | Some (Struct_ty sname) ->
+      let sl = struct_layout ctx e.espan sname in
+      (match List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields with
+       | None ->
+           err e.espan
+             (Printf.sprintf "struct '%s' has no field '%s'" sname fname)
+       | Some (_, fty, off) ->
+           let (home, _) = aggregate_home ctx env base in
+           (match fty with
+            | Prim Sa_types.Ptr ->
+                let a = addr_of ctx home off in
+                let p = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p a);
+                let l = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = load %s+8 as u64" l a);
+                Hashtbl.replace ctx.str_lens p l;
+                (Reg p, Prim Sa_types.Ptr)
+            | Prim t ->
+                let r = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+%d as %s" r home off
+                     (prim_name t));
+                (Reg r, Prim t)
+            | Array_ty _ | Struct_ty _ | Enum_ty _ ->
+                (Reg (addr_of ctx home off), fty)))
+  | Some (Enum_ty ename) ->
+      err e.espan
+        (Printf.sprintf
+           "enum '%s' values have no fields; use match to inspect \
+            them"
+           ename)
+  | Some ty ->
+      err e.espan
+        (Printf.sprintf
+           "field access on a value of type %s; only structs have \
+            fields in sla unit 6"
+           (ty_name ty))
+  | None ->
+      let (_home, bty) = aggregate_home ctx env base in
+      err e.espan
+        (Printf.sprintf
+           "field access on a value of type %s; only structs have \
+            fields in sla unit 6"
+           (ty_name bty))
+
+(* Lower one call argument against its parameter type. *)
+and lower_arg ctx env (p : param) arg =
+  match p.pty with
+  | Array_ty (elem, n) ->
+      let (home, aelem, an) = lower_array_value ctx env arg in
+      if aelem <> elem || an <> n then
+        err arg.espan
+          (Printf.sprintf
+             "argument for '%s' has type %s, expected %s" p.pname
+             (ty_name (Array_ty (aelem, an))) (ty_name p.pty));
+      home
+  | Struct_ty _ | Enum_ty _ ->
+      let (home, ty) = aggregate_home ctx env arg in
+      if ty <> p.pty then
+        err arg.espan
+          (Printf.sprintf
+             "argument for '%s' has type %s, expected %s" p.pname
+             (ty_name ty) (ty_name p.pty));
+      home
+  | Prim _ ->
+      let (opnd, ty) = lower_expr ctx env ~expected:(Some p.pty) arg in
+      if ty <> p.pty then
+        (match (ty, p.pty) with
+         | Prim _, Prim _ ->
+             operand_text (coerce ctx arg.espan opnd ty p.pty)
+         | _ ->
+             err arg.espan
+               (Printf.sprintf
+                  "argument for '%s' has type %s, expected %s"
+                  p.pname (ty_name ty) (ty_name p.pty)))
+      else operand_text opnd
+
+(* Shared call lowering for plain functions, methods and
+   associated functions.  [f.params] excludes the receiver;
+   [receiver] carries the receiver home for methods.
+   Aggregate returns travel through a caller-allocated
+   out-parameter home passed first. *)
+and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
+    : operand * ty =
+  (* [f.params] includes the [self] receiver for methods; the
+     call-site arguments cover only the remaining parameters. *)
+  let call_params =
+    match receiver with
+    | Some _ -> List.tl f.params
+    | None -> f.params
+  in
+  if List.length args <> List.length call_params then
+    err e.espan
+      (Printf.sprintf "function '%s' expects %d arguments, got %d"
+         (display_fname f.fname) (List.length call_params)
+         (List.length args));
+  let out_home =
+    match f.ret_ty with
+    | Struct_ty _ | Enum_ty _ ->
+        Some (aggregate_alloc ctx (aggregate_size ctx e.espan f.ret_ty))
+    | _ -> None
+  in
+  let arg_texts = List.map2 (lower_arg ctx env) call_params args in
+  let all_texts =
+    (match out_home with Some h -> [ h ] | None -> [])
+    @ (match receiver with Some h -> [ h ] | None -> [])
+    @ arg_texts
+  in
+  let call_text =
+    Printf.sprintf "call @%s(%s)" f.fname (String.concat ", " all_texts)
+  in
+  match f.ret_ty with
+  | Prim Sa_types.Void ->
+      emit ctx call_text;
+      (Imm "0", Prim Sa_types.Void)
+  | Struct_ty _ | Enum_ty _ ->
+      emit ctx call_text;
+      (Reg (Option.get out_home), f.ret_ty)
+  | _ ->
+      let r = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = %s" r call_text);
+      (Reg r, f.ret_ty)
+
+and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
+  match static_ty ctx env recv with
+  | Some (Struct_ty tname) | Some (Enum_ty tname) ->
+      (match Hashtbl.find_opt ctx.methods (tname, mname) with
+       | None ->
+           err e.espan
+             (Printf.sprintf
+                "type '%s' has no method '%s' in sla unit 6" tname mname)
+       | Some (_, false) ->
+           err e.espan
+             (Printf.sprintf
+                "'%s::%s' is an associated function without a \
+                 receiver; call it as %s::%s(...)"
+                tname mname tname mname)
+       | Some (f, true) ->
+           let (home, _rty) = aggregate_home ctx env recv in
+           lower_user_call ctx env e f args (Some home))
+  | Some ty ->
+      err e.espan
+        (Printf.sprintf
+           "method call on a value of type %s; methods exist only \
+            on struct/enum types in sla unit 6"
+           (ty_name ty))
+  | None ->
+      let (_home, rty) = aggregate_home ctx env recv in
+      err e.espan
+        (Printf.sprintf
+           "method call on a value of type %s; methods exist only \
+            on struct/enum types in sla unit 6"
+           (ty_name rty))
+
+and lower_assoc_call ctx env (e : expr) tname mname args : operand * ty =
+  match Hashtbl.find_opt ctx.methods (tname, mname) with
+  | None ->
+      if Hashtbl.mem ctx.structs tname || Hashtbl.mem ctx.enums tname
+      then
+        err e.espan
+          (Printf.sprintf
+             "type '%s' has no associated function '%s'" tname mname)
+      else
+        err e.espan
+          (Printf.sprintf
+             "'%s::%s' cannot be resolved: type '%s' is not \
+              declared in this program (module and std \
+              associated functions are outside sla unit 6)"
+             tname mname tname)
+  | Some (_, true) ->
+      err e.espan
+        (Printf.sprintf
+           "'%s::%s' is a method with a receiver; call it on a \
+            value of type '%s'"
+           tname mname tname)
+  | Some (f, false) -> lower_user_call ctx env e f args None
+
 (* Format-string pieces for unit-4 [println]: literal text and
    [{}] holes.  [{{] and [}}] are literal-brace escapes (referee
    fmt surface); any other placeholder shape is a loud error. *)
@@ -782,7 +1568,7 @@ and parse_format span (fmt : string) =
             if !j < n then
               err span
                 (Printf.sprintf
-                   "format placeholder '%s' is not in the sla unit 5 \
+                   "format placeholder '%s' is not in the sla unit 6 \
                     subset (only {} placeholders)"
                    (String.sub fmt i (!j - i + 1)))
             else
@@ -831,7 +1617,7 @@ and lower_format_print ctx env span (fmt : string) (args : expr list) =
         `Str (t, l)
     | Some (Array_ty _) ->
         err a.espan
-          "arrays cannot be printed with {} in sla unit 5 \
+          "arrays cannot be printed with {} in sla unit 6 \
            (print elements or len(a))"
     | _ ->
         let (opnd, ty) = lower_expr ctx env ~expected:None a in
@@ -850,12 +1636,12 @@ and lower_format_print ctx env span (fmt : string) (args : expr list) =
          | Prim Sa_types.F64 ->
              err a.espan
                "float values in format println are not in the sla \
-                unit 5 subset"
+                unit 6 subset"
          | _ ->
              err a.espan
                (Printf.sprintf
                   "a value of type %s cannot be printed with {} in \
-                   sla unit 5"
+                   sla unit 6"
                   (ty_name ty)))
   in
   let lowered = List.map lower_fmt_arg args in
@@ -921,7 +1707,7 @@ and lower_call ctx env ~expected (e : expr) name args =
     in
     (match args with
      | [] ->
-         err e.espan "println takes at least one argument in sla unit 5"
+         err e.espan "println takes at least one argument in sla unit 6"
      | [ { edesc = Call ("format", fargs); _ } ] ->
          (match fargs with
           | { edesc = String_lit fmt; _ } :: rest ->
@@ -930,7 +1716,7 @@ and lower_call ctx env ~expected (e : expr) name args =
           | _ ->
               err e.espan
                 "format(...) takes a string literal format as its \
-                 first argument in sla unit 5");
+                 first argument in sla unit 6");
          (Imm "0", Prim Sa_types.Void)
      | [ arg ] ->
          ctx.need_print_extern <- true;
@@ -953,11 +1739,11 @@ and lower_call ctx env ~expected (e : expr) name args =
           | _ ->
               err fmt_arg.espan
                 "println format string must be a string literal in \
-                 sla unit 5");
+                 sla unit 6");
          (Imm "0", Prim Sa_types.Void))
   end else if name = "format" then begin
     err e.espan
-      "format(...) as a value is not in the sla unit 5 subset \
+      "format(...) as a value is not in the sla unit 6 subset \
        (computed strings are a later unit; use format(...) directly \
        as println's argument)"
   end else if name = "str_eq" then begin
@@ -973,7 +1759,7 @@ and lower_call ctx env ~expected (e : expr) name args =
          (Reg r, Prim Sa_types.I1)
      | _ ->
          err e.espan
-           "str_eq takes exactly two string arguments in sla unit 5")
+           "str_eq takes exactly two string arguments in sla unit 6")
   end else if name = "len" then begin
     (match args with
      | [ a ] ->
@@ -996,75 +1782,69 @@ and lower_call ctx env ~expected (e : expr) name args =
                 (wrap ctx e.espan (Reg len_text) ty, Prim ty)
           | _ ->
               err a.espan
-                "len(...) takes an array or a string in sla unit 5")
-     | _ -> err e.espan "len takes exactly one argument in sla unit 5")
+                "len(...) takes an array or a string in sla unit 6")
+     | _ -> err e.espan "len takes exactly one argument in sla unit 6")
   end else if name = "panic" then begin
     (match args with
      | [ code ] ->
-         let (opnd, _ty) =
+         let (opnd, ty) =
            lower_expr ctx env ~expected:(Some (Prim Sa_types.I64)) code
          in
+         (match ty with
+          | Prim t when is_integer_ty t -> ()
+          | _ ->
+              err code.espan
+                (Printf.sprintf
+                   "panic code must be an integer, got %s" (ty_name ty)));
          emit_terminator ctx (Printf.sprintf "panic(%s)" (operand_text opnd));
          (Imm "0", Prim Sa_types.I32)
-     | _ -> err e.espan "panic takes exactly one argument in sla unit 5")
+     | _ -> err e.espan "panic takes exactly one argument in sla unit 6")
   end else begin
     match Hashtbl.find_opt ctx.sigs name with
     | None ->
         err e.espan
           (Printf.sprintf
              "call to undefined function '%s' (not defined in this \
-              program; sla unit 5 resolves imports sa_std/fmt.sai, \
+              program; sla unit 6 resolves imports sa_std/fmt.sai, \
               sa_std/io/print.sai, sa_std/string.sa)"
              name)
-    | Some f ->
-        if List.length args <> List.length f.params then
-          err e.espan
-            (Printf.sprintf "function '%s' expects %d arguments, got %d"
-               name (List.length f.params) (List.length args));
-        let arg_texts =
-          List.map2
-            (fun (p : param) arg ->
-               match p.pty with
-               | Array_ty (elem, n) ->
-                   let (home, aelem, an) = lower_array_value ctx env arg in
-                   if aelem <> elem || an <> n then
-                     err arg.espan
-                       (Printf.sprintf
-                          "argument for '%s' has type %s, expected %s"
-                          p.pname (ty_name (Array_ty (aelem, an)))
-                          (ty_name p.pty));
-                   home
-               | Prim _ ->
-                   let (opnd, ty) =
-                     lower_expr ctx env ~expected:(Some p.pty) arg
-                   in
-                   if ty <> p.pty then
-                     (match (ty, p.pty) with
-                      | Prim _, Prim _ ->
-                          operand_text (coerce ctx arg.espan opnd ty p.pty)
-                      | _ ->
-                          err arg.espan
-                            (Printf.sprintf
-                               "argument for '%s' has type %s, expected %s"
-                               p.pname (ty_name ty) (ty_name p.pty)))
-                   else operand_text opnd)
-            f.params args
-        in
-        let call_text =
-          Printf.sprintf "call @%s(%s)" name (String.concat ", " arg_texts)
-        in
-        if f.ret_ty = Prim Sa_types.Void then begin
-          emit ctx call_text;
-          (Imm "0", Prim Sa_types.Void)
-        end else begin
-          let r = fresh_reg ctx in
-          emit ctx (Printf.sprintf "%s = %s" r call_text);
-          (Reg r, f.ret_ty)
-        end
+    | Some f -> lower_user_call ctx env e f args None
   end
 
 
 and lower_binary ctx env ~expected (e : expr) op a b =
+  (* Struct/enum operands have no binary operators in the
+     referee grammar (enum equality in particular is not
+     parseable there; [match]/[switch] consume enums).  Array
+     [==]/[!=] identity below is the one aggregate exception. *)
+  let is_array_eq =
+    match op with
+    | Eq | Ne ->
+        (match (static_ty ctx env a, static_ty ctx env b) with
+         | Some (Array_ty _), _ | _, Some (Array_ty _) -> true
+         | _ -> false)
+    | _ -> false
+  in
+  if not is_array_eq then begin
+    let agg_check (x : expr) =
+      match static_ty ctx env x with
+      | Some (Enum_ty ename) ->
+          err x.espan
+            (Printf.sprintf
+               "enum '%s' values cannot be used in binary \
+                operations; consume them with match or switch"
+               ename)
+      | Some (Struct_ty sname) ->
+          err x.espan
+            (Printf.sprintf
+               "struct '%s' values cannot be used in binary \
+                operations in sla unit 6"
+               sname)
+      | _ -> ()
+    in
+    agg_check a;
+    agg_check b
+  end;
   match op with
   | And | Or -> lower_logical ctx env e op a b
   | Eq | Ne
@@ -1236,6 +2016,21 @@ and string_static_maxlen ctx env (e : expr) : int option =
             | Some b -> Some (max a b)
             | None -> None)
        | _ -> None)
+  | Match_expr (_, arms) ->
+      let maxima =
+        List.map
+          (fun (arm : match_arm) ->
+             match arm.body.tail with
+             | Some t -> string_static_maxlen ctx env t
+             | None -> None)
+          arms
+      in
+      if List.exists (fun m -> m = None) maxima then None
+      else
+        Some
+          (List.fold_left
+             (fun acc m -> max acc (Option.value m ~default:0))
+             0 maxima)
   | _ -> None
 
 (* Copy the string [(text, len_text)] into buffer [buf]: unrolled
@@ -1279,6 +2074,39 @@ and copy_string_into ctx buf (text, len_text) =
       emit ctx (Printf.sprintf "%s = %s" i_slot nxt);
       emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
       emit_label ctx l_end
+
+(* Allocate the result slot(s) a value-producing branch
+   construct ([if]/[match]) writes before its join: a scalar
+   slot, a string buffer+length pair (sized by the caller from
+   branch maxima), an array home, or an aggregate home. *)
+and make_result_slot ctx span result_ty string_buf_size =
+  match result_ty with
+  | Prim Sa_types.Void -> `Void
+  | Prim Sa_types.Ptr ->
+      let buf = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = stack_alloc %d" buf string_buf_size);
+      let len_slot = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as u64" len_slot);
+      Hashtbl.replace ctx.str_lens buf len_slot;
+      Hashtbl.replace ctx.str_maxlen buf string_buf_size;
+      `Str (buf, len_slot)
+  | Prim t ->
+      let r = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as %s" r (prim_name t));
+      `Scalar (r, t)
+  | Array_ty (elem, n) ->
+      check_array_elem span elem;
+      `Array (array_home ctx elem n, elem, n)
+  | Struct_ty _ | Enum_ty _ ->
+      `Agg (aggregate_alloc ctx (aggregate_size ctx span result_ty),
+            result_ty)
+
+and result_operand = function
+  | `Scalar (r, t) -> (Reg r, Prim t)
+  | `Str (buf, _) -> (Reg buf, Prim Sa_types.Ptr)
+  | `Array (home, elem, n) -> (Reg home, Array_ty (elem, n))
+  | `Agg (home, ty) -> (Reg home, ty)
+  | `Void -> (Imm "0", Prim Sa_types.Void)
 
 and lower_if ctx env ~expected (e : expr) cond then_b else_b =
   (* Variables assigned inside a branch that resolve to bindings
@@ -1328,11 +2156,9 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
              else Prim Sa_types.Void)
   in
   (* Result slot(s), allocated before the branch so both arms
-     write the same slot(s): a scalar slot, a string ptr/len
-     slot pair, or an array home the arms copy into. *)
-  let result =
+     write the same slot(s). *)
+  let string_buf_size =
     match result_ty with
-    | Prim Sa_types.Void -> `Void
     | Prim Sa_types.Ptr ->
         (* The chosen string is copied into a pre-allocated
            buffer (see [copy_string_into]). *)
@@ -1341,35 +2167,21 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
           | Some t -> string_static_maxlen ctx env t
           | None -> None
         in
-        let buf_size =
-          match (branch_max then_b, else_b) with
-          | Some a, Some eb ->
-              (match branch_max eb with
-               | Some b -> max 1 (max a b)
-               | None ->
-                   err e.espan
-                     "string-valued if branches must be string literals \
-                      or string variables in sla unit 5")
-          | _ ->
-              err e.espan
-                "string-valued if branches must be string literals or \
-                 string variables in sla unit 5"
-        in
-        let buf = fresh_reg ctx in
-        emit ctx (Printf.sprintf "%s = stack_alloc %d" buf buf_size);
-        let len_slot = fresh_reg ctx in
-        emit ctx (Printf.sprintf "%s = 0 as u64" len_slot);
-        Hashtbl.replace ctx.str_lens buf len_slot;
-        Hashtbl.replace ctx.str_maxlen buf buf_size;
-        `Str (buf, len_slot)
-    | Prim t ->
-        let r = fresh_reg ctx in
-        emit ctx (Printf.sprintf "%s = 0 as %s" r (prim_name t));
-        `Scalar (r, t)
-    | Array_ty (elem, n) ->
-        check_array_elem e.espan elem;
-        `Array (array_home ctx elem n, elem, n)
+        (match (branch_max then_b, else_b) with
+         | Some a, Some eb ->
+             (match branch_max eb with
+              | Some b -> max 1 (max a b)
+              | None ->
+                  err e.espan
+                    "string-valued if branches must be string literals \
+                     or string variables in sla unit 6")
+         | _ ->
+             err e.espan
+               "string-valued if branches must be string literals or \
+                string variables in sla unit 6")
+    | _ -> 1
   in
+  let result = make_result_slot ctx e.espan result_ty string_buf_size in
   (match else_b with
    | Some _ ->
        emit_terminator ctx
@@ -1381,27 +2193,23 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
          (Printf.sprintf "br %s -> %s, %s" (operand_text cc) l_then l_end));
   emit_label ctx l_then;
   lower_block_into ctx env then_b result;
-  if not (block_diverges then_b) then
+  if not (block_diverges ctx env then_b) then
     emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
   (match else_b with
    | Some eb ->
        emit_label ctx l_else;
        lower_block_into ctx env eb result;
-       if not (block_diverges eb) then
+       if not (block_diverges ctx env eb) then
          emit_terminator ctx (Printf.sprintf "jmp %s" l_end)
    | None -> ());
   let both_diverge =
-    block_diverges then_b
+    block_diverges ctx env then_b
     && (match else_b with
-        | Some eb -> block_diverges eb
+        | Some eb -> block_diverges ctx env eb
         | None -> false)
   in
   if both_diverge then ctx.diverged <- true else emit_label ctx l_end;
-  (match result with
-   | `Scalar (r, t) -> (Reg r, Prim t)
-   | `Str (buf, _) -> (Reg buf, Prim Sa_types.Ptr)
-   | `Array (home, elem, n) -> (Reg home, Array_ty (elem, n))
-   | `Void -> (Imm "0", Prim Sa_types.Void))
+  result_operand result
 
 and lower_block_into ctx env (b : block) result =
   let (env', _ret) = lower_stmts ctx env b.stmts in
@@ -1410,9 +2218,9 @@ and lower_block_into ctx env (b : block) result =
        definitely diverges (return/panic/break/continue);
        otherwise the pre-initialised slot would silently invent
        a value. *)
-    if not (block_diverges b) then
+    if not (block_diverges ctx env' b) then
       err Sla_error.dummy_span
-        "if branch used as a value must end with a tail expression or return"
+        "branch used as a value must end with a tail expression or return"
   in
   match (b.tail, result) with
   | Some t, `Scalar (r, rt) ->
@@ -1429,9 +2237,17 @@ and lower_block_into ctx env (b : block) result =
       if selem <> elem || sn <> n then
         err t.espan
           (Printf.sprintf
-             "if branch tail has type %s, expected %s"
+             "branch tail has type %s, expected %s"
              (ty_name (Array_ty (selem, sn))) (ty_name (Array_ty (elem, n))));
       array_copy ctx t.espan home src elem n
+  | Some t, `Agg (home, aty) ->
+      let (src, sty) = aggregate_home ctx env' t in
+      if sty <> aty then
+        err t.espan
+          (Printf.sprintf
+             "branch tail has type %s, expected %s" (ty_name sty)
+             (ty_name aty));
+      copy_aggregate ctx t.espan home src aty
   | Some t, `Void ->
       let (_opnd, _ty) = lower_expr ctx env' ~expected:None t in
       ()
@@ -1439,30 +2255,502 @@ and lower_block_into ctx env (b : block) result =
   | None, _ -> need_tail ()
 
 (* A block diverges when control never falls through to whatever
-   follows it: a [return]/[panic]/[break]/[continue], or an [if]
-   whose branches all diverge.  Loops never diverge by this
-   analysis (conservative may-fall-through, matching the unit-3
-   prep ruling), so a function ending in a loop still needs a
-   [return] after it. *)
-and block_diverges (b : block) =
-  List.exists stmt_diverges b.stmts
+   follows it: a [return]/[panic]/[break]/[continue], an [if]
+   whose branches all diverge, an exhaustive [match] whose arms
+   all diverge, or a [switch] (default required) whose cases
+   all diverge.  Loops never diverge by this analysis
+   (conservative may-fall-through, matching the unit-3 prep
+   ruling), so a function ending in a loop still needs a
+   [return] after it.  [env] is threaded so match scrutinee
+   types resolve for the exhaustiveness check. *)
+and block_diverges ctx env (b : block) =
+  List.exists (stmt_diverges ctx env) b.stmts
   || (match b.tail with
       | Some { edesc = If_expr (_, t, Some el); _ } ->
-          block_diverges t && block_diverges el
+          block_diverges ctx env t && block_diverges ctx env el
       | Some { edesc = Call ("panic", _); _ } -> true
+      | Some { edesc = Match_expr (scrut, arms); _ } ->
+          match_diverges ctx env scrut arms
+      | Some { edesc = Switch_expr (_, cases); _ } ->
+          switch_diverges ctx env cases
       | _ -> false)
 
-and stmt_diverges (s : stmt) =
+and stmt_diverges ctx env (s : stmt) =
   match s.sdesc with
   | Return _ | Break | Continue -> true
   | Expr_stmt e ->
       (match e.edesc with
        | If_expr (_, t, Some el) ->
-           block_diverges t && block_diverges el
+           block_diverges ctx env t && block_diverges ctx env el
        | Call ("panic", _) -> true
+       | Match_expr (scrut, arms) -> match_diverges ctx env scrut arms
+       | Switch_expr (_, cases) -> switch_diverges ctx env cases
        | _ -> false)
-  | Block_stmt b -> block_diverges b
+  | Block_stmt b -> block_diverges ctx env b
   | _ -> false
+
+(* Environment extension with a match arm's payload bindings
+   (types only; registers are dummies) for static analyses. *)
+and match_arm_static_env ctx env scrut_ty (arm : match_arm) =
+  match (arm.pat.pdesc, scrut_ty) with
+  | PEnum (_, pv, bindings), Some (Enum_ty ename) ->
+      (match Hashtbl.find_opt ctx.enums ename with
+       | Some el ->
+           (match
+              List.find_opt (fun (n, _, _, _) -> n = pv) el.el_variants
+            with
+            | Some (_, _, vfields, vtuple) ->
+                if vtuple then
+                  List.fold_left2
+                    (fun env bname (_, fty, _) ->
+                       if bname = "_" then env
+                       else (bname, ("", fty, true)) :: env)
+                    env
+                    (bindings
+                     @ List.init
+                         (max 0 (List.length vfields - List.length bindings))
+                         (fun _ -> "_"))
+                    vfields
+                else
+                  List.fold_left
+                    (fun env bname ->
+                       match
+                         List.find_opt (fun (n, _, _) -> n = bname) vfields
+                       with
+                       | Some (_, fty, _) -> (bname, ("", fty, true)) :: env
+                       | None -> env)
+                    env bindings
+            | None -> env)
+       | None -> env)
+  | _ -> env
+
+and match_diverges ctx env scrut arms =
+  let scrut_ty = static_ty ctx env scrut in
+  let exhaustive =
+    match scrut_ty with
+    | Some (Enum_ty ename) ->
+        (match Hashtbl.find_opt ctx.enums ename with
+         | Some el ->
+             let covered_unguarded =
+               List.fold_left
+                 (fun acc arm ->
+                    match (arm.pat.pdesc, arm.guard) with
+                    | PEnum (_, pv, _), None -> pv :: acc
+                    | _ -> acc)
+                 [] arms
+             in
+             let has_unguarded_wildcard =
+               List.exists
+                 (fun (arm : match_arm) ->
+                    arm.pat.pdesc = PWildcard && arm.guard = None)
+                 arms
+             in
+             has_unguarded_wildcard
+             || List.for_all
+                  (fun (vname, _, _, _) -> List.mem vname covered_unguarded)
+                  el.el_variants
+         | None -> false)
+    | _ -> false
+  in
+  exhaustive
+  && List.for_all
+       (fun (arm : match_arm) ->
+          block_diverges ctx
+            (match_arm_static_env ctx env scrut_ty arm)
+            arm.body)
+       arms
+
+and switch_diverges ctx env cases =
+  List.exists (fun c -> c.spat = SDefault) cases
+  && List.for_all (fun c -> block_diverges ctx env c.sbody) cases
+
+(* Bind one payload field of a matched variant into [env]:
+   scalars load, strings load their (pointer, length) pair,
+   arrays and aggregates copy into fresh homes (value
+   semantics, like every other binding boundary). *)
+and bind_payload_field ctx env span home fty off bname =
+  match fty with
+  | Prim Sa_types.Ptr ->
+      let a = addr_of ctx home off in
+      let p = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p a);
+      let l = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" l a);
+      Hashtbl.replace ctx.str_lens p l;
+      (bname, (p, Prim Sa_types.Ptr, false)) :: env
+  | Prim t ->
+      let r = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = load %s+%d as %s" r home off (prim_name t));
+      (bname, (r, Prim t, false)) :: env
+  | Array_ty (elem, n) ->
+      let dst = array_home ctx elem n in
+      array_copy ctx span dst (addr_of ctx home off) elem n;
+      (bname, (dst, fty, true)) :: env
+  | Struct_ty _ | Enum_ty _ ->
+      let dst = aggregate_alloc ctx (aggregate_size ctx span fty) in
+      copy_aggregate ctx span dst (addr_of ctx home off) fty;
+      (bname, (dst, fty, true)) :: env
+
+and bind_match_arm ctx env home el (arm : match_arm) =
+  match arm.pat.pdesc with
+  | PWildcard -> env
+  | PEnum (_, pv, bindings) ->
+      let (_, _, vfields, vtuple) =
+        List.find (fun (n, _, _, _) -> n = pv) el.el_variants
+      in
+      let seen = ref [] in
+      let bind env bname fty off =
+        if bname = "_" then env
+        else begin
+          if List.mem bname !seen then
+            err arm.pat.pspan
+              (Printf.sprintf
+                 "duplicate payload binding '%s' in match pattern"
+                 bname);
+          seen := bname :: !seen;
+          bind_payload_field ctx env arm.pat.pspan home fty off bname
+        end
+      in
+      if vtuple then begin
+        if List.length bindings <> List.length vfields then
+          err arm.pat.pspan
+            (Printf.sprintf
+               "pattern for variant '%s' binds %d payload \
+                value(s) but the variant has %d (use _ to skip)"
+               pv (List.length bindings) (List.length vfields));
+        List.fold_left2
+          (fun env bname (_, fty, off) -> bind env bname fty off)
+          env bindings vfields
+      end else
+        List.fold_left
+          (fun env bname ->
+             if bname = "_" then env
+             else
+               match
+                 List.find_opt (fun (n, _, _) -> n = bname) vfields
+               with
+               | None ->
+                   err arm.pat.pspan
+                     (Printf.sprintf
+                        "variant '%s' has no payload field '%s' to \
+                         bind"
+                        pv bname)
+               | Some (_, fty, off) -> bind env bname fty off)
+          env bindings
+
+and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
+  let carried =
+    List.concat_map (fun (arm : match_arm) -> collect_carried env arm.body) arms
+  in
+  let env = pin_env env carried in
+  (match static_ty ctx env scrut with
+   | Some (Enum_ty _) | None -> ()
+   | Some ty ->
+       err scrut.espan
+         (Printf.sprintf
+            "match scrutinee must be an enum value, got %s \
+             (switch covers integer scrutinees)"
+            (ty_name ty)));
+  let (home, sty) = aggregate_home ctx env scrut in
+  let ename =
+    match sty with
+    | Enum_ty n -> n
+    | _ ->
+        err scrut.espan
+          (Printf.sprintf
+             "match scrutinee must be an enum value, got %s \
+              (switch covers integer scrutinees)"
+             (ty_name sty))
+  in
+  let el = enum_layout ctx e.espan ename in
+  (* Validate arms: pattern enum, variant existence,
+     reachability (an unguarded arm covers its variant; a
+     guarded arm does not), and exhaustiveness. *)
+  let covered_unguarded = ref [] in
+  let wildcard_unguarded = ref false in
+  List.iter
+    (fun (arm : match_arm) ->
+       match arm.pat.pdesc with
+       | PWildcard ->
+           if !wildcard_unguarded then
+             err arm.pat.pspan "unreachable match arm after an unguarded _ arm";
+           if arm.guard = None then wildcard_unguarded := true
+       | PEnum (pe, pv, _) ->
+           if pe <> ename then
+             err arm.pat.pspan
+               (Printf.sprintf
+                  "pattern names enum '%s' but the scrutinee has \
+                   type '%s'"
+                  pe ename);
+           (match
+              List.find_opt (fun (n, _, _, _) -> n = pv) el.el_variants
+            with
+            | None ->
+                err arm.pat.pspan
+                  (Printf.sprintf "enum '%s' has no variant '%s'" ename pv)
+            | Some _ -> ());
+           if !wildcard_unguarded || List.mem pv !covered_unguarded then
+             err arm.pat.pspan
+               (Printf.sprintf
+                  "unreachable match arm for variant '%s' (an \
+                   earlier unguarded arm already covers it)"
+                  pv);
+           if arm.guard = None then
+             covered_unguarded := pv :: !covered_unguarded)
+    arms;
+  if not !wildcard_unguarded then begin
+    let missing =
+      List.filter_map
+        (fun (vname, _, _, _) ->
+           if List.mem vname !covered_unguarded then None else Some vname)
+        el.el_variants
+    in
+    if missing <> [] then
+      err e.espan
+        (Printf.sprintf
+           "non-exhaustive match on enum '%s': variant(s) %s not \
+            covered by an unguarded arm (add arms or a _ arm)"
+           ename (String.concat ", " missing))
+  end;
+  (* Result type: expected wins; otherwise the first arm tail
+     with a static type (binding-aware), else the integer
+     literal default, else void. *)
+  let result_ty =
+    match expected with
+    | Some t -> t
+    | None ->
+        let rec find_ty = function
+          | [] -> None
+          | (arm : match_arm) :: rest ->
+              (match arm.body.tail with
+               | Some t ->
+                   let env' =
+                     match_arm_static_env ctx env (Some sty) arm
+                   in
+                   (match static_ty ctx env' t with
+                    | Some _ as r -> r
+                    | None -> find_ty rest)
+               | None -> find_ty rest)
+        in
+        (match find_ty arms with
+         | Some t -> t
+         | None ->
+             let tail_is_int_lit (arm : match_arm) =
+               match arm.body.tail with
+               | Some { edesc = Int_lit _; _ } -> true
+               | Some { edesc = Unary (Neg, { edesc = Int_lit _; _ }); _ } ->
+                   true
+               | _ -> false
+             in
+             if List.exists tail_is_int_lit arms then Prim Sa_types.I32
+             else Prim Sa_types.Void)
+  in
+  let string_buf_size =
+    match result_ty with
+    | Prim Sa_types.Ptr ->
+        let maxima =
+          List.map
+            (fun (arm : match_arm) ->
+               match arm.body.tail with
+               | Some t ->
+                   let env' =
+                     match_arm_static_env ctx env (Some sty) arm
+                   in
+                   string_static_maxlen ctx env' t
+               | None -> None)
+            arms
+        in
+        if List.exists (fun m -> m = None) maxima then
+          err e.espan
+            "string-valued match arms must end with string \
+             literals or string variables in sla unit 6";
+        List.fold_left
+          (fun acc m -> max acc (Option.value m ~default:1))
+          1 maxima
+    | _ -> 1
+  in
+  let result = make_result_slot ctx e.espan result_ty string_buf_size in
+  let tag = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag home);
+  let l_end = fresh_label ctx "MATCH_END" in
+  List.iter
+    (fun (arm : match_arm) ->
+       let l_body = fresh_label ctx "MATCH_ARM" in
+       let l_next = fresh_label ctx "MATCH_NEXT" in
+       (match arm.pat.pdesc with
+        | PWildcard ->
+            emit_terminator ctx (Printf.sprintf "jmp %s" l_body)
+        | PEnum (_, pv, _) ->
+            let (_, disc, _, _) =
+              List.find (fun (n, _, _, _) -> n = pv) el.el_variants
+            in
+            let c = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = eq %s, %Ld" c tag disc);
+            emit_terminator ctx
+              (Printf.sprintf "br %s -> %s, %s" c l_body l_next));
+       emit_label ctx l_body;
+       let env' = bind_match_arm ctx env home el arm in
+       (match arm.guard with
+        | Some g ->
+            let (og, tg) =
+              lower_expr ctx env' ~expected:(Some (Prim Sa_types.I1)) g
+            in
+            (match tg with
+             | Prim t when t = Sa_types.I1 || is_integer_ty t -> ()
+             | _ -> err g.espan "match guard must be a bool");
+            let cg = ensure_reg ctx og Sa_types.I32 in
+            let l_go = fresh_label ctx "MATCH_GO" in
+            emit_terminator ctx
+              (Printf.sprintf "br %s -> %s, %s" (operand_text cg)
+                 l_go l_next);
+            emit_label ctx l_go
+        | None -> ());
+       lower_block_into ctx env' arm.body result;
+       if not (block_diverges ctx env' arm.body) then
+         emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+       emit_label ctx l_next)
+    arms;
+  (* Exhaustiveness makes the fallthrough unreachable; panic
+     loudly rather than inventing a result if a tag ever
+     arrives that no arm claimed. *)
+  emit_terminator ctx "panic(88)";
+  let all_diverge =
+    List.for_all
+      (fun (arm : match_arm) ->
+         block_diverges ctx (match_arm_static_env ctx env (Some sty) arm)
+           arm.body)
+      arms
+  in
+  if all_diverge then ctx.diverged <- true else emit_label ctx l_end;
+  result_operand result
+
+and lower_switch ctx env (e : expr) scrut cases : operand * ty =
+  let carried =
+    List.concat_map (fun c -> collect_carried env c.sbody) cases
+  in
+  let env = pin_env env carried in
+  (* Scrutinee: an enum (dispatch on its tag) or an integer. *)
+  let (disc_text, disc_ty, enum_name) =
+    match static_ty ctx env scrut with
+    | Some (Enum_ty ename) ->
+        let (home, _) = aggregate_home ctx env scrut in
+        let tag = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag home);
+        (tag, Sa_types.I64, Some ename)
+    | Some (Prim t) when is_integer_ty t ->
+        let (opnd, _) =
+          lower_expr ctx env ~expected:(Some (Prim t)) scrut
+        in
+        (operand_text (ensure_reg ctx opnd t), t, None)
+    | _ ->
+        let (opnd, ty) = lower_expr ctx env ~expected:None scrut in
+        (match ty with
+         | Enum_ty ename ->
+             let tag = fresh_reg ctx in
+             emit ctx
+               (Printf.sprintf "%s = load %s+0 as i64" tag
+                  (operand_text opnd));
+             (tag, Sa_types.I64, Some ename)
+         | Prim t when is_integer_ty t ->
+             (operand_text (ensure_reg ctx opnd t), t, None)
+         | _ ->
+             err scrut.espan
+               (Printf.sprintf
+                  "switch scrutinee must be an integer or an \
+                   enum value, got %s"
+                  (ty_name ty)))
+  in
+  (* Validate cases: exactly one default (the referee grammar
+     requires it), no duplicate patterns. *)
+  let defaults =
+    List.filter (fun c -> c.spat = SDefault) cases
+  in
+  (match defaults with
+   | [] ->
+       err e.espan
+         "switch without a default arm is not in the sla unit 6 \
+          subset (the referee grammar requires default)"
+   | [ _ ] -> ()
+   | _ -> err e.espan "switch has more than one default arm");
+  let seen = ref [] in
+  let case_value (c : switch_case) : string =
+    match c.spat with
+    | SDefault -> "default"
+    | SInt (lexeme, neg) ->
+        (match enum_name with
+         | Some ename ->
+             err e.espan
+               (Printf.sprintf
+                  "integer switch pattern against enum '%s' \
+                   scrutinee; use %s::Variant patterns"
+                  ename ename)
+         | None ->
+             let opnd =
+               int_operand e.espan lexeme None disc_ty ~neg
+             in
+             operand_text opnd)
+    | SEnum (pe, pv) ->
+        (match enum_name with
+         | None ->
+             err e.espan
+               (Printf.sprintf
+                  "enum switch pattern '%s::%s' against an \
+                   integer scrutinee"
+                  pe pv)
+         | Some ename ->
+             if pe <> ename then
+               err e.espan
+                 (Printf.sprintf
+                    "switch pattern names enum '%s' but the \
+                     scrutinee has type '%s'"
+                    pe ename);
+             let el = enum_layout ctx e.espan ename in
+             (match
+                List.find_opt (fun (n, _, _, _) -> n = pv) el.el_variants
+              with
+              | None ->
+                  err e.espan
+                    (Printf.sprintf
+                       "enum '%s' has no variant '%s'" ename pv)
+              | Some (_, disc, _, _) -> Int64.to_string disc))
+  in
+  let valued_cases =
+    List.map
+      (fun c ->
+         let v = case_value c in
+         if c.spat <> SDefault then begin
+           if List.mem v !seen then
+             err e.espan
+               (Printf.sprintf "duplicate switch pattern for value %s" v);
+           seen := v :: !seen
+         end;
+         (v, c))
+      cases
+  in
+  let l_end = fresh_label ctx "SWITCH_END" in
+  List.iter
+    (fun (v, c) ->
+       if c.spat <> SDefault then begin
+         let l_body = fresh_label ctx "SWITCH_CASE" in
+         let l_next = fresh_label ctx "SWITCH_NEXT" in
+         let cmp = fresh_reg ctx in
+         emit ctx (Printf.sprintf "%s = eq %s, %s" cmp disc_text v);
+         emit_terminator ctx
+           (Printf.sprintf "br %s -> %s, %s" cmp l_body l_next);
+         emit_label ctx l_body;
+         lower_block_into ctx env c.sbody `Void;
+         if not (block_diverges ctx env c.sbody) then
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+         emit_label ctx l_next
+       end)
+    valued_cases;
+  (* The default body runs at the fallthrough. *)
+  let default_case = List.find (fun c -> c.spat = SDefault) cases in
+  lower_block_into ctx env default_case.sbody `Void;
+  if switch_diverges ctx env cases then ctx.diverged <- true
+  else emit_label ctx l_end;
+  (Imm "0", Prim Sa_types.Void)
 
 (* Names assigned inside [b] that resolve to bindings in [env]
    (not shadowed by a [let] inside [b]): the loop-carried set.
@@ -1476,20 +2764,22 @@ and collect_carried env (b : block) : string list =
   and walk_stmt locals (s : stmt) =
     match s.sdesc with
     | Let (n, _, v) -> walk_expr locals v; n :: locals
-    | Assign (n, v) ->
+    | Place_assign (place, _, v) ->
+        walk_expr locals place;
         walk_expr locals v;
-        if (not (List.mem n locals)) && List.mem_assoc n env
-           && not (List.mem n !acc)
-        then acc := n :: !acc;
+        (match place.edesc with
+         | Ident n ->
+             if (not (List.mem n locals)) && List.mem_assoc n env
+                && not (List.mem n !acc)
+             then acc := n :: !acc
+         | _ ->
+             (* Field/index writes go through fixed home
+                pointers, so the aggregate binding itself is
+                not loop-carried. *)
+             ());
         locals
     | Return (Some e) -> walk_expr locals e; locals
     | Return None | Break | Continue -> locals
-    | Index_assign (target, idx, _, v) ->
-        (* Index writes go through the fixed home pointer, so the
-           array binding itself is not loop-carried; only the
-           index/value expressions can carry scalar assignments. *)
-        walk_expr locals target; walk_expr locals idx; walk_expr locals v;
-        locals
     | Expr_stmt e -> walk_expr locals e; locals
     | Block_stmt b -> walk_block locals b; locals
     | While (c, b) -> walk_expr locals c; walk_block locals b; locals
@@ -1502,9 +2792,36 @@ and collect_carried env (b : block) : string list =
         walk_expr locals c;
         walk_block locals t;
         (match el with Some b -> walk_block locals b | None -> ())
+    | Match_expr (scrut, arms) ->
+        walk_expr locals scrut;
+        List.iter
+          (fun (arm : match_arm) ->
+             let bindings =
+               match arm.pat.pdesc with
+               | PEnum (_, _, bs) -> bs
+               | PWildcard -> []
+             in
+             let locals' = bindings @ locals in
+             (match arm.guard with
+              | Some g -> walk_expr locals' g
+              | None -> ());
+             walk_block locals' arm.body)
+          arms
+    | Switch_expr (scrut, cases) ->
+        walk_expr locals scrut;
+        List.iter (fun c -> walk_block locals c.sbody) cases
     | Binary (_, a, b) -> walk_expr locals a; walk_expr locals b
     | Unary (_, e') -> walk_expr locals e'
     | Call (_, args) -> List.iter (walk_expr locals) args
+    | Method_call (recv, _, args) ->
+        walk_expr locals recv; List.iter (walk_expr locals) args
+    | Assoc_call (_, _, args) -> List.iter (walk_expr locals) args
+    | Field (base, _) -> walk_expr locals base
+    | Struct_lit (_, fields, update) ->
+        List.iter (fun (_, v) -> walk_expr locals v) fields;
+        (match update with Some b -> walk_expr locals b | None -> ())
+    | Enum_lit (_, _, fields) ->
+        List.iter (fun (_, v) -> walk_expr locals v) fields
     | Array_lit elems -> List.iter (walk_expr locals) elems
     | Array_repeat (v, _) -> walk_expr locals v
     | Index (t, i) -> walk_expr locals t; walk_expr locals i
@@ -1536,22 +2853,94 @@ and body_has_continue (b : block) : bool =
     | Continue -> true
     | Block_stmt b -> in_block b
     | Expr_stmt e -> in_expr e
-    | Index_assign (t, i, _, v) -> in_expr t || in_expr i || in_expr v
+    | Place_assign (p, _, v) -> in_expr p || in_expr v
+    | Let (_, _, v) -> in_expr v
+    | Return (Some e) -> in_expr e
     | _ -> false
   and in_expr (e : expr) =
     match e.edesc with
     | If_expr (_, t, el) ->
         in_block t
         || (match el with Some b -> in_block b | None -> false)
+    | Match_expr (scrut, arms) ->
+        in_expr scrut
+        || List.exists
+             (fun (arm : match_arm) ->
+                (match arm.guard with
+                 | Some g -> in_expr g
+                 | None -> false)
+                || in_block arm.body)
+             arms
+    | Switch_expr (scrut, cases) ->
+        in_expr scrut
+        || List.exists (fun c -> in_block c.sbody) cases
     | Binary (_, a, b) -> in_expr a || in_expr b
     | Unary (_, e') -> in_expr e'
     | Call (_, args) -> List.exists in_expr args
+    | Method_call (recv, _, args) ->
+        in_expr recv || List.exists in_expr args
+    | Assoc_call (_, _, args) -> List.exists in_expr args
+    | Field (base, _) -> in_expr base
+    | Struct_lit (_, fields, update) ->
+        List.exists (fun (_, v) -> in_expr v) fields
+        || (match update with Some b -> in_expr b | None -> false)
+    | Enum_lit (_, _, fields) ->
+        List.exists (fun (_, v) -> in_expr v) fields
     | Array_lit elems -> List.exists in_expr elems
     | Array_repeat (v, _) -> in_expr v
     | Index (t, i) -> in_expr t || in_expr i
     | _ -> false
   in
   in_block b
+
+(* Resolve an assignment place ([Field]/[Index] chains rooted
+   at a variable or aggregate field) to the address register
+   pointing at the place value, its type, and an optional
+   out-of-bounds miss label from index steps (the caller emits
+   the panic-87 write path there). *)
+and resolve_place ctx env (e : expr) : string * ty * string option =
+  match e.edesc with
+  | Field (base, fname) ->
+      (match static_ty ctx env base with
+       | Some (Struct_ty sname) ->
+           let sl = struct_layout ctx e.espan sname in
+           (match
+              List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields
+            with
+            | None ->
+                err e.espan
+                  (Printf.sprintf "struct '%s' has no field '%s'"
+                     sname fname)
+            | Some (_, fty, off) ->
+                let (home, _) = aggregate_home ctx env base in
+                (addr_of ctx home off, fty, None))
+       | Some (Enum_ty ename) ->
+           err e.espan
+             (Printf.sprintf
+                "enum '%s' values have no fields to assign; use \
+                 match to inspect them"
+                ename)
+       | Some ty ->
+           err e.espan
+             (Printf.sprintf
+                "field assignment on a value of type %s; only \
+                 structs have fields in sla unit 6"
+                (ty_name ty))
+       | None ->
+           let (_home, bty) = aggregate_home ctx env base in
+           err e.espan
+             (Printf.sprintf
+                "field assignment on a value of type %s; only \
+                 structs have fields in sla unit 6"
+                (ty_name bty)))
+  | Index (target, idx) ->
+      let (home, elem, n) = lower_array_value ctx env target in
+      let (ptr, l_miss) = index_addr ctx env e home elem n idx in
+      (ptr, Prim elem, Some l_miss)
+  | _ ->
+      err e.espan
+        "assignment target must be a variable, a field path, or \
+         an array index in sla unit 6"
 
 and lower_stmts ctx env stmts =
   let rec go env = function
@@ -1601,15 +2990,30 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            ((name, (text, ty, false)) :: env, false)
        | Array_ty (elem, n) ->
            (match value.edesc with
-            | Array_lit _ | Array_repeat _ | If_expr _ ->
-                (* Fresh home from the literal / if-expression:
-                   bind it directly. *)
+            | Array_lit _ | Array_repeat _ | If_expr _ | Match_expr _ ->
+                (* Fresh home from the literal / branch
+                   expression: bind it directly. *)
                 ((name, (operand_text opnd, ty, true)) :: env, false)
             | _ ->
                 (* Copy semantics: a fresh home with the source
                    elements copied in. *)
                 let home = array_home ctx elem n in
                 array_copy ctx s.sspan home (operand_text opnd) elem n;
+                ((name, (home, ty, true)) :: env, false))
+       | Struct_ty _ | Enum_ty _ ->
+           (match value.edesc with
+            | Struct_lit _ | Enum_lit _ | Call _ | Method_call _
+            | Assoc_call _ | If_expr _ | Match_expr _ ->
+                (* Fresh home from the literal / call / branch
+                   expression: bind it directly. *)
+                ((name, (operand_text opnd, ty, true)) :: env, false)
+            | _ ->
+                (* Copy semantics: a fresh home with the source
+                   aggregate copied in. *)
+                let home =
+                  aggregate_alloc ctx (aggregate_size ctx s.sspan ty)
+                in
+                copy_aggregate ctx s.sspan home (operand_text opnd) ty;
                 ((name, (home, ty, true)) :: env, false))
        | Prim t ->
            ctx.reg_counter <- ctx.reg_counter + 1;
@@ -1621,153 +3025,269 @@ and lower_stmt ctx env (s : stmt) : env * bool =
             | Reg r ->
                 if r <> reg then emit ctx (Printf.sprintf "%s = %s" reg r));
            ((name, (reg, ty, false)) :: env, false))
-  | Assign (name, value) ->
-      let (old_reg, ty, pinned) = lookup_env s.sspan env name in
-      (match ty with
-       | Array_ty (elem, n) ->
-           (* Whole-array assignment copies into the existing home. *)
-           (match value.edesc with
-            | Array_lit elems ->
-                let elem' =
-                  array_lit_elem ctx env ~expected:(Some ty) value elems
-                in
-                ignore elem';
-                List.iteri
-                  (fun i el ->
-                     let (opnd, ety) =
-                       lower_expr ctx env ~expected:(Some (Prim elem)) el
+  | Place_assign (place, compound, value) ->
+      (match place.edesc with
+       | Ident name ->
+           let (old_reg, ty, pinned) = lookup_env s.sspan env name in
+           (match compound with
+            | Some op ->
+                (match ty with
+                 | Prim t when is_integer_ty t ->
+                     let bin =
+                       { edesc =
+                           Binary
+                             (op,
+                              { edesc = Ident name; espan = s.sspan },
+                              value);
+                         espan = s.sspan }
                      in
-                     let opnd = coerce ctx el.espan opnd ety (Prim elem) in
-                     store_elem ctx el.espan old_reg elem i opnd)
-                  elems;
-                (env, false)
-            | Array_repeat (v, m) ->
-                if m <> n then
-                  err s.sspan
-                    (Printf.sprintf
-                       "repeat array has %d element(s) but '%s' has type %s"
-                       m name (ty_name ty));
-                let (opnd, ety) =
-                  lower_expr ctx env ~expected:(Some (Prim elem)) v
-                in
-                let opnd = coerce ctx v.espan opnd ety (Prim elem) in
-                for i = 0 to n - 1 do
-                  store_elem ctx v.espan old_reg elem i opnd
-                done;
-                (env, false)
-            | _ ->
-                let (src, selem, sn) = lower_array_value ctx env value in
-                if selem <> elem || sn <> n then
-                  err s.sspan
-                    (Printf.sprintf
-                       "assignment to '%s' has type %s, expected %s" name
-                       (ty_name (Array_ty (selem, sn))) (ty_name ty));
-                array_copy ctx s.sspan old_reg src elem n;
-                (env, false))
-       | Prim Sa_types.Ptr ->
-           if ctx.loops <> [] then
+                     let (opnd, vty) =
+                       lower_expr ctx env ~expected:(Some ty) bin
+                     in
+                     let opnd = coerce ctx s.sspan opnd vty ty in
+                     if pinned then begin
+                       let v = copy_operand ctx s.sspan opnd t in
+                       (match v with
+                        | Imm txt ->
+                            emit ctx
+                              (Printf.sprintf "%s = %s as %s" old_reg txt
+                                 (prim_name t))
+                        | Reg r ->
+                            if r <> old_reg then
+                              emit ctx (Printf.sprintf "%s = %s" old_reg r));
+                       (env, false)
+                     end else begin
+                       ctx.reg_counter <- ctx.reg_counter + 1;
+                       let reg =
+                         Printf.sprintf "%s_%d" name ctx.reg_counter
+                       in
+                       let v = copy_operand ctx s.sspan opnd t in
+                       (match v with
+                        | Imm txt ->
+                            emit ctx
+                              (Printf.sprintf "%s = %s as %s" reg txt
+                                 (prim_name t))
+                        | Reg r ->
+                            if r <> reg then
+                              emit ctx (Printf.sprintf "%s = %s" reg r));
+                       ((name, (reg, ty, false)) :: env, false)
+                     end
+                 | _ ->
+                     err s.sspan
+                       (Printf.sprintf
+                          "compound assignment to '%s' of type %s is \
+                           not in the sla unit 6 subset (compound \
+                           assignment needs an integer variable, \
+                           field, or array element)"
+                          name (ty_name ty)))
+            | None ->
+                (match ty with
+                 | Array_ty (elem, n) ->
+                     (* Whole-array assignment copies into the
+                        existing home. *)
+                     (match value.edesc with
+                      | Array_lit elems ->
+                          let elem' =
+                            array_lit_elem ctx env ~expected:(Some ty)
+                              value elems
+                          in
+                          ignore elem';
+                          List.iteri
+                            (fun i el ->
+                               let (opnd, ety) =
+                                 lower_expr ctx env
+                                   ~expected:(Some (Prim elem)) el
+                               in
+                               let opnd =
+                                 coerce ctx el.espan opnd ety (Prim elem)
+                               in
+                               store_elem ctx el.espan old_reg elem i opnd)
+                            elems;
+                          (env, false)
+                      | Array_repeat (v, m) ->
+                          if m <> n then
+                            err s.sspan
+                              (Printf.sprintf
+                                 "repeat array has %d element(s) but \
+                                  '%s' has type %s"
+                                 m name (ty_name ty));
+                          let (opnd, ety) =
+                            lower_expr ctx env
+                              ~expected:(Some (Prim elem)) v
+                          in
+                          let opnd =
+                            coerce ctx v.espan opnd ety (Prim elem)
+                          in
+                          for i = 0 to n - 1 do
+                            store_elem ctx v.espan old_reg elem i opnd
+                          done;
+                          (env, false)
+                      | _ ->
+                          let (src, selem, sn) =
+                            lower_array_value ctx env value
+                          in
+                          if selem <> elem || sn <> n then
+                            err s.sspan
+                              (Printf.sprintf
+                                 "assignment to '%s' has type %s, \
+                                  expected %s"
+                                 name
+                                 (ty_name (Array_ty (selem, sn)))
+                                 (ty_name ty));
+                          array_copy ctx s.sspan old_reg src elem n;
+                          (env, false))
+                 | Struct_ty _ | Enum_ty _ ->
+                     (* Whole-aggregate assignment copies into
+                        the existing home. *)
+                     let (src, sty) = aggregate_home ctx env value in
+                     if sty <> ty then
+                       err s.sspan
+                         (Printf.sprintf
+                            "assignment to '%s' has type %s, \
+                             expected %s"
+                            name (ty_name sty) (ty_name ty));
+                     copy_aggregate ctx s.sspan old_reg src ty;
+                     (env, false)
+                 | Prim Sa_types.Ptr ->
+                     if ctx.loops <> [] then
+                       err s.sspan
+                         "assignment to a string variable inside a \
+                          loop is not in the sla unit 6 subset";
+                     let (text, _len) = string_operand ctx env value in
+                     ((name, (text, ty, false)) :: env, false)
+                 | Prim t ->
+                     let (opnd, vty) =
+                       lower_expr ctx env ~expected:(Some ty) value
+                     in
+                     let opnd = coerce ctx s.sspan opnd vty ty in
+                     if pinned then begin
+                       let v = copy_operand ctx s.sspan opnd t in
+                       (match v with
+                        | Imm txt ->
+                            emit ctx
+                              (Printf.sprintf "%s = %s as %s" old_reg txt
+                                 (prim_name t))
+                        | Reg r ->
+                            if r <> old_reg then
+                              emit ctx (Printf.sprintf "%s = %s" old_reg r));
+                       (env, false)
+                     end else begin
+                       ctx.reg_counter <- ctx.reg_counter + 1;
+                       let reg =
+                         Printf.sprintf "%s_%d" name ctx.reg_counter
+                       in
+                       let v = copy_operand ctx s.sspan opnd t in
+                       (match v with
+                        | Imm txt ->
+                            emit ctx
+                              (Printf.sprintf "%s = %s as %s" reg txt
+                                 (prim_name t))
+                        | Reg r ->
+                            if r <> reg then
+                              emit ctx (Printf.sprintf "%s = %s" reg r));
+                       ((name, (reg, ty, false)) :: env, false)
+                     end))
+       | Field _ | Index _ ->
+           let rec rooted (p : expr) =
+             match p.edesc with
+             | Ident _ -> true
+             | Field (b, _) -> rooted b
+             | Index (t, _) -> rooted t
+             | _ -> false
+           in
+           if not (rooted place) then
              err s.sspan
-               "assignment to a string variable inside a loop is not in \
-                the sla unit 5 subset";
-           let (text, _len) = string_operand ctx env value in
-           ((name, (text, ty, false)) :: env, false)
-       | Prim t ->
-           let (opnd, vty) = lower_expr ctx env ~expected:(Some ty) value in
-           let opnd = coerce ctx s.sspan opnd vty ty in
-           if pinned then begin
-             let v = copy_operand ctx s.sspan opnd t in
-             (match v with
-              | Imm txt ->
-                  emit ctx
-                    (Printf.sprintf "%s = %s as %s" old_reg txt (prim_name t))
-              | Reg r ->
-                  if r <> old_reg then
-                    emit ctx (Printf.sprintf "%s = %s" old_reg r));
-             (env, false)
-           end else begin
-             ctx.reg_counter <- ctx.reg_counter + 1;
-             let reg = Printf.sprintf "%s_%d" name ctx.reg_counter in
-             let v = copy_operand ctx s.sspan opnd t in
-             (match v with
-              | Imm txt ->
-                  emit ctx
-                    (Printf.sprintf "%s = %s as %s" reg txt (prim_name t))
-              | Reg r ->
-                  if r <> reg then emit ctx (Printf.sprintf "%s = %s" reg r));
-             ((name, (reg, ty, false)) :: env, false)
-           end)
-  | Index_assign (target, idx, compound, value) ->
-      let name =
-        match target.edesc with
-        | Ident name -> name
-        | _ ->
-            err target.espan
-              "index assignment target must be an array variable in \
-               sla unit 5"
-      in
-      let (home, ty, _pinned) = lookup_env s.sspan env name in
-      let (elem, n) =
-        match ty with
-        | Array_ty (elem, n) -> (elem, n)
-        | _ ->
-            err s.sspan
-              (Printf.sprintf
-                 "'%s' has type %s, not an array" name (ty_name ty))
-      in
-      let (ptr, l_miss) = index_addr ctx env target home elem n idx in
-      (match compound with
-       | None ->
-           let (opnd, vty) =
-             lower_expr ctx env ~expected:(Some (Prim elem)) value
-           in
-           let opnd = coerce ctx s.sspan opnd vty (Prim elem) in
-           let v = wrap ctx s.sspan opnd elem in
-           emit ctx
-             (Printf.sprintf "store %s+0, %s as %s" ptr (operand_text v)
-                (prim_name elem))
-       | Some op ->
-           let old_v = fresh_reg ctx in
-           emit ctx
-             (Printf.sprintf "%s = load %s+0 as %s" old_v ptr
-                (prim_name elem));
-           let bin =
-             { edesc =
-                 Binary
-                   (op, { edesc = Ident "__sla_idx_old"; espan = s.sspan },
-                    value);
-               espan = s.sspan }
-           in
-           let env' = ("__sla_idx_old", (old_v, Prim elem, true)) :: env in
-           let (opnd, vty) =
-             lower_expr ctx env' ~expected:(Some (Prim elem)) bin
-           in
-           let opnd = coerce ctx s.sspan opnd vty (Prim elem) in
-           let v = wrap ctx s.sspan opnd elem in
-           emit ctx
-             (Printf.sprintf "store %s+0, %s as %s" ptr (operand_text v)
-                (prim_name elem)));
-      let l_end = fresh_label ctx "IDXW_END" in
-      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
-      emit_label ctx l_miss;
-      (* Out-of-bounds write panics with code 87, the referee
-         index-assign path's code. *)
-      emit_terminator ctx "panic(87)";
-      emit_label ctx l_end;
-      (env, false)
+               "assignment target must be rooted at a variable \
+                (fields of temporaries such as call results \
+                cannot be assigned) in sla unit 6";
+           let (addr, fty, miss) = resolve_place ctx env place in
+           (match compound with
+            | None ->
+                store_value_at ctx env s.sspan addr 0 fty value
+            | Some op ->
+                (match fty with
+                 | Prim t when is_integer_ty t ->
+                     let old_v = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+0 as %s" old_v addr
+                          (prim_name t));
+                     let bin =
+                       { edesc =
+                           Binary
+                             (op,
+                              { edesc = Ident "__sla_place_old";
+                                espan = s.sspan },
+                              value);
+                         espan = s.sspan }
+                     in
+                     let env' =
+                       ("__sla_place_old", (old_v, Prim t, true)) :: env
+                     in
+                     let (opnd, vty) =
+                       lower_expr ctx env' ~expected:(Some (Prim t)) bin
+                     in
+                     let opnd = coerce ctx s.sspan opnd vty (Prim t) in
+                     let v = wrap ctx s.sspan opnd t in
+                     emit ctx
+                       (Printf.sprintf "store %s+0, %s as %s" addr
+                          (operand_text v) (prim_name t))
+                 | _ ->
+                     err s.sspan
+                       (Printf.sprintf
+                          "compound assignment to a place of type \
+                           %s is not in the sla unit 6 subset \
+                           (compound assignment needs an integer \
+                           field or array element)"
+                          (ty_name fty))));
+           (match miss with
+            | Some l_miss ->
+                let l_end = fresh_label ctx "PLACEW_END" in
+                emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+                emit_label ctx l_miss;
+                (* Out-of-bounds write panics with code 87, the
+                   referee index-assign path's code. *)
+                emit_terminator ctx "panic(87)";
+                emit_label ctx l_end
+            | None -> ());
+           (env, false)
+       | _ ->
+           err s.sspan
+             "assignment target must be a variable, a field path, \
+              or an array index in sla unit 6")
   | Return value ->
       (match (value, ctx.cur_ret) with
-       | None, Sa_types.Void -> emit_terminator ctx "return"
+       | None, Prim Sa_types.Void -> emit_terminator ctx "return"
        | None, _ -> err s.sspan "return without a value in a non-void function"
-       | Some _, Sa_types.Void -> err s.sspan "return with a value in a void function"
-       | Some e, ret ->
+       | Some _, Prim Sa_types.Void -> err s.sspan "return with a value in a void function"
+       | Some e, (Struct_ty _ | Enum_ty _ as ret) ->
+           let out =
+             match ctx.cur_out with
+             | Some o -> o
+             | None ->
+                 err s.sspan
+                   "internal: aggregate return without an \
+                    out-parameter home"
+           in
+           let (src, sty) = aggregate_home ctx env e in
+           if sty <> ret then
+             err s.sspan
+               (Printf.sprintf
+                  "return value has type %s, expected %s"
+                  (ty_name sty) (ty_name ret));
+           copy_aggregate ctx s.sspan out src ret;
+           emit_terminator ctx "return"
+       | Some e, Prim ret ->
            let (opnd, ty) = lower_expr ctx env ~expected:(Some (Prim ret)) e in
            let opnd = coerce ctx s.sspan opnd ty (Prim ret) in
            let wrapped = wrap ctx s.sspan opnd ret in
-           emit_terminator ctx (Printf.sprintf "return %s" (operand_text wrapped)));
+           emit_terminator ctx (Printf.sprintf "return %s" (operand_text wrapped))
+       | Some _, Array_ty _ ->
+           err s.sspan
+             "array return values are not in the sla unit 6 subset");
       (env, true)
   | Expr_stmt e ->
       let (_opnd, _ty) = lower_expr ctx env ~expected:None e in
-      (env, stmt_diverges s)
+      (env, stmt_diverges ctx env s)
   | Block_stmt b ->
       (* Same write-through rule as [if] branches: assignments to
          outer bindings inside the block must reach the outer
@@ -1779,7 +3299,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            let (_opnd, _ty) = lower_expr ctx env' ~expected:None t in
            ()
        | None -> ());
-      (env, block_diverges b)
+      (env, block_diverges ctx env b)
   | While (cond, body) ->
       let carried = collect_carried env body in
       let env' = pin_env env carried in
@@ -1884,52 +3404,104 @@ and lower_stmt ctx env (s : stmt) : env * bool =
        | [] -> err s.sspan "continue outside a loop")
 
 let lower_func ctx (f : func_decl) =
-  let ret_prim =
-    match f.ret_ty with
-    | Prim t ->
-        check_lowerable_ty f.fspan t;
-        t
-    | Array_ty _ ->
-        err f.fspan
-          "array return values are not in the sla unit 5 subset"
-  in
+  (match f.ret_ty with
+   | Prim t -> check_lowerable_ty f.fspan t
+   | Array_ty _ ->
+       err f.fspan
+         "array return values are not in the sla unit 6 subset"
+   | Struct_ty _ | Enum_ty _ -> ());
   List.iter
     (fun (p : param) ->
        match p.pty with
        | Prim t -> check_lowerable_ty f.fspan t
-       | Array_ty (elem, _) -> check_array_elem f.fspan elem)
+       | Array_ty (elem, _) -> check_array_elem f.fspan elem
+       | Struct_ty _ | Enum_ty _ -> ())
     f.params;
-  ctx.cur_ret <- ret_prim;
+  ctx.cur_ret <- f.ret_ty;
   ctx.cur_fname <- f.fname;
+  let agg_ret = is_aggregate_ty f.ret_ty in
+  ctx.cur_out <- (if agg_ret then Some "__sla_out" else None);
+  let sa_ret_name =
+    match f.ret_ty with
+    | Prim t -> prim_name t
+    | _ -> "void"
+  in
   let param_text =
     String.concat ", "
-      (List.map
-         (fun (p : param) ->
-            match p.pty with
-            | Prim t -> Printf.sprintf "%s: %s" p.pname (prim_name t)
-            | Array_ty _ -> Printf.sprintf "%s: ptr" p.pname)
-         f.params)
+      ((if agg_ret then [ "__sla_out: ptr" ] else [])
+       @ List.map
+           (fun (p : param) ->
+              match p.pty with
+              | Prim t -> Printf.sprintf "%s: %s" p.pname (prim_name t)
+              | Array_ty _ | Struct_ty _ | Enum_ty _ ->
+                  Printf.sprintf "%s: ptr" p.pname)
+           f.params)
   in
   if f.is_extern then begin
-    (match List.find_opt (fun (p : param) -> match p.pty with Array_ty _ -> true | Prim _ -> false) f.params with
-     | Some _ ->
+    (match f.ret_ty with
+     | Struct_ty _ | Enum_ty _ ->
          err f.fspan
-           "extern fn array parameters are not in the sla unit 5 subset"
-     | None -> ());
+           "extern fn struct/enum return values are not in the \
+            sla unit 6 subset"
+     | _ -> ());
+    List.iter
+      (fun (p : param) ->
+         match p.pty with
+         | Array_ty _ ->
+             err f.fspan
+               "extern fn array parameters are not in the sla \
+                unit 6 subset"
+         | Struct_ty _ | Enum_ty _ ->
+             err f.fspan
+               "extern fn struct/enum parameters are not in the \
+                sla unit 6 subset"
+         | Prim _ -> ())
+      f.params;
     Buffer.add_string ctx.out
       (Printf.sprintf "@extern %s(%s) -> %s\n\n" f.fname param_text
-         (prim_name ret_prim))
+         sa_ret_name)
   end else begin
     Buffer.add_string ctx.out
-      (Printf.sprintf "@%s(%s) -> %s:\n" f.fname param_text (prim_name ret_prim));
+      (Printf.sprintf "@%s(%s) -> %s:\n" f.fname param_text sa_ret_name);
     emit_label ctx "L_ENTRY";
+    (* Aggregate parameters arrive as caller home pointers and
+       copy into fresh local homes at entry (value semantics,
+       referee demo 182); array parameters stay caller-visible
+       references (demo 127). *)
     let env =
-      List.map (fun (p : param) -> (p.pname, (p.pname, p.pty, false))) f.params
+      List.map
+        (fun (p : param) ->
+           match p.pty with
+           | Struct_ty _ | Enum_ty _ ->
+               let home =
+                 aggregate_alloc ctx (aggregate_size ctx f.fspan p.pty)
+               in
+               copy_aggregate ctx f.fspan home p.pname p.pty;
+               (p.pname, (home, p.pty, true))
+           | _ -> (p.pname, (p.pname, p.pty, false)))
+        f.params
     in
     let (env', diverged) = lower_stmts ctx env f.body.stmts in
     if not diverged then begin
-      match (f.body.tail, ret_prim) with
-      | Some t, ret when ret <> Sa_types.Void ->
+      match (f.body.tail, f.ret_ty) with
+      | Some t, (Struct_ty _ | Enum_ty _ as ret) ->
+          let out =
+            match ctx.cur_out with
+            | Some o -> o
+            | None ->
+                err t.espan
+                  "internal: aggregate return without an \
+                   out-parameter home"
+          in
+          let (src, sty) = aggregate_home ctx env' t in
+          if sty <> ret then
+            err t.espan
+              (Printf.sprintf
+                 "function tail has type %s, expected %s"
+                 (ty_name sty) (ty_name ret));
+          copy_aggregate ctx t.espan out src ret;
+          emit_terminator ctx "return"
+      | Some t, Prim ret when ret <> Sa_types.Void ->
           let (opnd, ty) = lower_expr ctx env' ~expected:(Some (Prim ret)) t in
           let opnd = coerce ctx t.espan opnd ty (Prim ret) in
           let wrapped = wrap ctx t.espan opnd ret in
@@ -1937,18 +3509,19 @@ let lower_func ctx (f : func_decl) =
       | Some t, _ ->
           let (_opnd, _ty) = lower_expr ctx env' ~expected:None t in
           emit_terminator ctx "return"
-      | None, Sa_types.Void -> emit_terminator ctx "return"
+      | None, Prim Sa_types.Void -> emit_terminator ctx "return"
       | None, _ ->
           err f.fspan
             (Printf.sprintf
                "function '%s' may reach its end without returning a value"
-               f.fname)
+               (display_fname f.fname))
     end;
     Buffer.add_char ctx.out '\n'
   end
 
 let lower_test ctx (t : test_decl) =
-  ctx.cur_ret <- Sa_types.Void;
+  ctx.cur_ret <- Prim Sa_types.Void;
+  ctx.cur_out <- None;
   ctx.cur_fname <- t.tname;
   let escaped =
     let b = Buffer.create (String.length t.tname) in
@@ -1982,7 +3555,9 @@ let resolved_imports =
   [ "sa_std/fmt.sai"; "sa_std/io/print.sai"; "sa_std/string.sa" ]
 
 let lower_program (prog : program) : string =
+  let (structs, enums) = build_layouts prog in
   let sigs = Hashtbl.create 16 in
+  let methods = Hashtbl.create 16 in
   List.iter
     (fun d ->
        match d with
@@ -1990,6 +3565,43 @@ let lower_program (prog : program) : string =
            if Hashtbl.mem sigs f.fname then
              err f.fspan (Printf.sprintf "duplicate function '%s'" f.fname);
            Hashtbl.add sigs f.fname f
+       | Impl im ->
+           let self_ty =
+             if Hashtbl.mem structs im.itype then Struct_ty im.itype
+             else if Hashtbl.mem enums im.itype then Enum_ty im.itype
+             else
+               err im.ispan
+                 (Printf.sprintf
+                    "impl target '%s' is not a struct/enum declared \
+                     in this program"
+                    im.itype)
+           in
+           List.iter
+             (fun ((m : func_decl), has_self) ->
+                if Hashtbl.mem methods (im.itype, m.fname) then
+                  err m.fspan
+                    (Printf.sprintf
+                       "duplicate method '%s::%s'" im.itype m.fname);
+                let mangled =
+                  Printf.sprintf "__sla_m_%s_%s" im.itype m.fname
+                in
+                if Hashtbl.mem sigs mangled then
+                  err m.fspan
+                    (Printf.sprintf
+                       "method '%s::%s' collides with function '%s'"
+                       im.itype m.fname mangled);
+                let full =
+                  { m with
+                    fname = mangled;
+                    params =
+                      (if has_self then
+                         { pname = "self"; pty = self_ty } :: m.params
+                       else m.params) }
+                in
+                Hashtbl.add sigs mangled full;
+                Hashtbl.add methods (im.itype, m.fname)
+                  (full, has_self))
+             im.imethods
        | _ -> ())
     prog.decls;
   List.iter
@@ -1999,15 +3611,17 @@ let lower_program (prog : program) : string =
            if not (List.mem path resolved_imports) then
              err span
                (Printf.sprintf
-                  "import \"%s\" is not resolved in sla unit 5 \
+                  "import \"%s\" is not resolved in sla unit 6 \
                    (resolved imports: %s); symbols from unresolved \
                    imports are outside the subset"
                   path (String.concat ", " resolved_imports))
        | _ -> ())
     prog.decls;
   let ctx =
-    { sigs; out = Buffer.create 4096; reg_counter = 0; label_counter = 0;
-      cur_ret = Sa_types.Void; cur_fname = ""; diverged = false;
+    { sigs; structs; enums; methods;
+      out = Buffer.create 4096; reg_counter = 0; label_counter = 0;
+      cur_ret = Prim Sa_types.Void; cur_out = None;
+      cur_fname = ""; diverged = false;
       consts = Hashtbl.create 16; const_order = [];
       str_info = Hashtbl.create 16;
     str_lens = Hashtbl.create 16;
@@ -2020,8 +3634,16 @@ let lower_program (prog : program) : string =
     (fun d ->
        match d with
        | Func f -> lower_func ctx f
+       | Impl im ->
+           List.iter
+             (fun ((m : func_decl), _has_self) ->
+                let (full, _) =
+                  Hashtbl.find methods (im.itype, m.fname)
+                in
+                lower_func ctx full)
+             im.imethods
        | Test t -> lower_test ctx t
-       | Import _ -> ())
+       | Import _ | Struct _ | Enum _ -> ())
     prog.decls;
   (* Register the constants the format-print helpers reference so
      they join the [@const] block below. *)
@@ -2041,7 +3663,7 @@ let lower_program (prog : program) : string =
   in
   let head = Buffer.create 1024 in
   Buffer.add_string head
-    "// generated by ocaml-sci sla frontend unit 4 (sla -> sa)\n";
+    "// generated by ocaml-sci sla frontend unit 6 (sla -> sa)\n";
   if ctx.need_print_extern then
     Buffer.add_string head
       "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n\n";

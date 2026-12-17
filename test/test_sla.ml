@@ -1,4 +1,4 @@
-(* ocaml-sci SLA frontend unit-1 tests.
+(* ocaml-sci SLA frontend tests (units 1-6).
 
    Pure stdlib harness in the same style as test_sci.ml.  Coverage:
    lexer parity with the referee lexer tests (numeric separators,
@@ -273,8 +273,8 @@ let test_frontend () =
     \    if !str_eq(\"hello world\", \"hello world\") { panic(101); };\n\
      }\n"
     1;
-  expect_sla_error "reject struct decl"
-    "struct Point { x: i32 }" "not in the sla unit 5 subset";
+  expect_run "struct decl compiles"
+    "struct Point { x: i32 } fn main() -> i32 { return 0; }" 0;
   expect_run "while true break"
     "fn main() -> i32 { while true { break; }; return 0; }" 0;
   expect_run "while sum 04"
@@ -387,7 +387,7 @@ let test_frontend () =
     "for range bounds must be integers";
   expect_sla_error "reject float value"
     "fn main() -> i32 { let x = 1.5; return 0; }"
-    "not in the sla unit 5 subset";
+    "not in the sla unit 6 subset";
   expect_sla_error "reject println non-string"
     "fn main() -> i32 { println(42); return 0; }"
     "string";
@@ -405,10 +405,10 @@ let test_frontend () =
     "str_eq";
   expect_sla_error "reject string parameter"
     "fn f(s: string) -> i32 { return 0; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 5 subset";
+    "not in the sla unit 6 subset";
   expect_sla_error "reject string return"
     "fn f() -> string { return \"x\"; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 5 subset";
+    "not in the sla unit 6 subset";
   expect_sla_error "reject undefined call"
     "fn main() -> i32 { nosuchfn(1); return 0; }"
     "undefined function";
@@ -420,7 +420,7 @@ let test_frontend () =
     "fn main() -> i32 { let x: i32 = true; return x; }" "annotated";
   expect_sla_error "reject borrow param"
     "fn f(&x: i32) -> i32 { return x; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 5 subset"
+    "not in the sla unit 6 subset"
 
 (* ------------------------------------------------------------------ *)
 (* Unit 4: @import resolution and format println                      *)
@@ -541,7 +541,7 @@ let test_unit4 () =
     "unmatched";
   expect_sla_error "reject float format arg"
     "fn main() -> i32 { println(\"{}\", 1.5); return 0; }"
-    "not in the sla unit 5 subset";
+    "not in the sla unit 6 subset";
   expect_sla_error "reject format as value"
     "fn main() -> i32 { if str_eq(format(\"{}\", 1), \"1\") { return 1; }; return 0; }"
     "format(...) as a value";
@@ -795,7 +795,7 @@ let test_unit5 () =
     "slice expressions";
   expect_sla_error "reject index assign literal"
     "fn main() -> i32 { [1, 2][0] = 9; return 0; }"
-    "expected ';'";
+    "rooted at a variable";
   expect_sla_error "reject array format arg"
     "fn main() -> i32 { let a = [1, 2]; println(\"{}\", a); return 0; }"
     "arrays cannot be printed";
@@ -897,6 +897,393 @@ let lex_file path =
     (fun t -> Printf.printf "%s\n%!" (Sla_lexer.tag_name t))
     (Sla_lexer.tokenize src)
 
+(* ------------------------------------------------------------------ *)
+(* Unit 6: structs, enums, impl, match, switch                        *)
+(* ------------------------------------------------------------------ *)
+
+let test_unit6 () =
+  (* Referee demo shapes (11/73/74/225 struct fields and params). *)
+  expect_run_stdout "struct fields 11"
+    "struct Pt { x: i32, y: i32 } \
+     fn pt_sum(p: Pt) -> i32 { return p.x + p.y; } \
+     fn main() -> i32 { let p = Pt { x: 3, y: 4 }; \
+       println(\"{}\", p.x + p.y); p.x = 10; \
+       println(\"{}\", p.x * p.y); return pt_sum(p); }"
+    14 "7\n40\n";
+  expect_run "struct param value semantics 182"
+    "struct Ctx { n: i32 } \
+     fn bumped(ctx: Ctx) -> i32 { ctx.n += 1; return ctx.n; } \
+     fn main() -> i32 { let c = Ctx { n: 10 }; \
+       let r = bumped(c); return r * 100 + c.n; }"
+    1110;
+  expect_run "struct copy independence"
+    "struct P { x: i32 } \
+     fn main() -> i32 { let a = P { x: 1 }; let b = a; b.x = 9; \
+       return a.x * 10 + b.x; }"
+    19;
+  expect_run "struct literal arg 111"
+    "struct Q { x: i32, y: i32 } \
+     fn add(o: Q) -> i32 { return o.x + o.y; } \
+     fn main() -> i32 { return add(Q { x: 1, y: 2 }) * 10 + add(Q { x: 5, y: 6 }); }"
+    41;
+  expect_run "struct return factory 183"
+    "struct Pint { x: i32 } \
+     fn mk() -> Pint { return Pint { x: 41 }; } \
+     fn main() -> i32 { return mk().x + 1; }"
+    42;
+  expect_run "nested struct read/write 79/87/270"
+    "struct L3 { v: i32 } struct L2 { mid: L3 } struct L1 { top: L2 } \
+     fn main() -> i32 { let o = L1 { top: L2 { mid: L3 { v: 1 } } }; \
+       o.top.mid.v = 42; return o.top.mid.v; }"
+    42;
+  expect_run "nested struct copy independence"
+    "struct In { v: i32 } struct Out { inner: In } \
+     fn main() -> i32 { let o = Out { inner: In { v: 5 } }; \
+       let i2 = o.inner; i2.v = 9; return o.inner.v * 10 + i2.v; }"
+    59;
+  expect_run "struct bool field 144"
+    "struct B { f: bool, n: i32 } \
+     fn main() -> i32 { let o = B { f: true, n: 3 }; \
+       let r = 0; if o.f { r = o.n; }; return o.n * 10 + r; }"
+    33;
+  expect_run_stdout "struct string field 132"
+    "struct O { s: ptr, v: i32 } \
+     fn main() -> i32 { let o = O { s: \"hi\", v: 3 }; \
+       println(\"{},{}\", len(o.s), o.v); \
+       if str_eq(o.s, \"hi\") { return 1; }; return 0; }"
+    1 "2,3\n";
+  expect_run "struct string field assign"
+    "struct O { s: ptr } \
+     fn main() -> i32 { let o = O { s: \"a\" }; o.s = \"abcd\"; \
+       return len(o.s); }"
+    4;
+  expect_run "struct array field"
+    "struct W { a: [i32; 3] } \
+     fn main() -> i32 { let w = W { a: [10, 20, 30] }; \
+       w.a[1] = 99; return w.a[0] + w.a[1] + w.a[2] + len(w.a); }"
+    142;
+  expect_run "struct update form"
+    "struct Position { x: i32, y: i32 } \
+     fn shift(old_item: Position) -> Position { \
+       return Position { x: old_item.x + 10, ..old_item }; } \
+     fn main() -> i32 { let p = Position { x: 1, y: 2 }; \
+       let q = shift(p); return q.x * 10 + q.y + p.x; }"
+    113;
+  expect_run "struct field compound"
+    "struct C { n: i32 } \
+     fn main() -> i32 { let c = C { n: 5 }; c.n *= 3; c.n -= 2; \
+       return c.n; }"
+    13;
+  expect_run "struct in if value"
+    "struct P { x: i32 } \
+     fn main() -> i32 { let p = if 1 > 0 { P { x: 7 } } else { P { x: 9 } }; \
+       return p.x; }"
+    7;
+  expect_run "struct loop carried field writes"
+    "struct Acc { total: i32 } \
+     fn main() -> i32 { let a = Acc { total: 0 }; \
+       for i in 1..6 { a.total += i; } return a.total; }"
+    15;
+  expect_run "struct whole assign copy"
+    "struct P { x: i32, y: i32 } \
+     fn main() -> i32 { let a = P { x: 1, y: 2 }; \
+       let b = P { x: 0, y: 0 }; b = a; b.x = 9; \
+       return a.x * 100 + b.x * 10 + b.y; }"
+    192;
+  expect_run "struct field widths wrap"
+    "struct W { a: i8, b: u8 } \
+     fn main() -> i32 { let w = W { a: 100, b: 200 }; \
+       w.a = w.a + 100; return w.a * 1000 + w.b; }"
+    (-55800);
+  (* impl: associated functions and value-self methods (12/66/276). *)
+  expect_run "impl counter 12"
+    "struct Counter { count: i32 } \
+     impl Counter { \
+       fn new() -> Counter { return Counter { count: 0 }; } \
+       fn inc(self) -> Counter { return Counter { count: self.count + 1 }; } \
+     } \
+     fn main() -> i32 { let c = Counter::new(); \
+       c = c.inc(); c = c.inc(); return c.count; }"
+    2;
+  expect_run "impl method args 276"
+    "struct Counter { count: i32 } \
+     impl Counter { \
+       fn new() -> Counter { return Counter { count: 0 }; } \
+       fn add(self, n: i32) -> Counter { \
+         return Counter { count: self.count + n }; } \
+     } \
+     fn main() -> i32 { let c = Counter::new(); \
+       c = c.add(5); c = c.add(3); return c.count; }"
+    8;
+  expect_run "impl read method 66"
+    "struct Pair { a: i32, b: i32 } \
+     impl Pair { \
+       fn new(a: i32, b: i32) -> Pair { return Pair { a: a, b: b }; } \
+       fn sum(self) -> i32 { return self.a + self.b; } \
+     } \
+     fn main() -> i32 { let p = Pair::new(11, 22); return p.sum(); }"
+    33;
+  expect_run "impl two types same method 93"
+    "struct Animal { tag: i32 } \
+     impl Animal { fn voice(self) -> i32 { return 1; } } \
+     struct Dog { tag: i32 } \
+     impl Dog { fn voice(self) -> i32 { return 2; } } \
+     fn main() -> i32 { let a = Animal { tag: 0 }; \
+       let d = Dog { tag: 0 }; return a.voice() * 10 + d.voice(); }"
+    12;
+  expect_run "method chained call"
+    "struct C { n: i32 } \
+     impl C { fn bump(self) -> C { return C { n: self.n + 1 }; } } \
+     fn main() -> i32 { let c = C { n: 0 }; return c.bump().bump().n; }"
+    2;
+  (* Enums, discriminants, match (75/135/149 + referee tests). *)
+  expect_run_stdout "enum weekend match 75"
+    "enum D { Sun, Mon, Tue, Wed, Thu, Fri, Sat } \
+     fn is_weekend(d: D) -> i32 { \
+       let r = match d { \
+         D::Sun => { 1 }, D::Mon => { 0 }, D::Tue => { 0 }, \
+         D::Wed => { 0 }, D::Thu => { 0 }, D::Fri => { 0 }, \
+         D::Sat => { 1 }, }; return r; } \
+     fn main() -> i32 { \
+       println(\"{},{},{}\", is_weekend(D::Sun), is_weekend(D::Mon), is_weekend(D::Sat)); \
+       return 0; }"
+    0 "1,0,1\n";
+  expect_run "enum return match 135"
+    "enum E { A, B } \
+     fn f() -> E { return E::B; } \
+     fn val(e: E) -> i32 { return match e { E::A => { 0 }, E::B => { 1 }, }; } \
+     fn main() -> i32 { return val(f()); }"
+    1;
+  expect_run "enum explicit discriminants"
+    "enum Code { Ok, NotFound = 5, Denied } \
+     fn code_name(c: Code) -> i32 { \
+       return match c { Code::Ok => { 0 }, Code::NotFound => { 5 }, Code::Denied => { 6 }, }; } \
+     fn main() -> i32 { return code_name(Code::Denied) * 10 + code_name(Code::NotFound); }"
+    65;
+  expect_run "enum negative discriminant"
+    "enum E { Neg = -3, Zero, Pos } \
+     fn v(e: E) -> i32 { return match e { E::Neg => { 1 }, E::Zero => { 2 }, E::Pos => { 3 }, }; } \
+     fn main() -> i32 { return v(E::Zero) * 10 + v(E::Pos); }"
+    23;
+  expect_run "enum struct payload match"
+    "enum Message { Quit, Move { x: int, y: int } } \
+     fn process_msg(msg: Message) -> int { \
+       match msg { Message::Quit => { return 0; }, \
+         Message::Move { x, y } => { return x + y; }, }; } \
+     fn main() -> i32 { let m = Message::Move { x: 10, y: 20 }; \
+       return process_msg(m); }"
+    30;
+  expect_run "enum tuple payload match"
+    "enum Shape { Dot, Seg(i32, i32) } \
+     fn len2(s: Shape) -> i32 { \
+       return match s { Shape::Dot => { 0 }, Shape::Seg(a, b) => { b - a }, }; } \
+     fn main() -> i32 { return len2(Shape::Seg(3, 10)); }"
+    7;
+  expect_run "match wildcard arm"
+    "enum E { A, B, C } \
+     fn v(e: E) -> i32 { return match e { E::A => { 1 }, _ => { 9 }, }; } \
+     fn main() -> i32 { return v(E::C) * 10 + v(E::A); }"
+    91;
+  expect_run "match guard"
+    "enum Pick { Have { x: i32 }, Lack } \
+     fn pick(e: Pick, dflt: i32) -> i32 { \
+       return match e { Pick::Have { x } if x > dflt => { x }, \
+         Pick::Have { x } => { x + dflt }, Pick::Lack => { dflt }, }; } \
+     fn main() -> i32 { return pick(Pick::Have { x: 3 }, 10) * 100 + pick(Pick::Have { x: 30 }, 10); }"
+    1330;
+  expect_run "match statement arms assign"
+    "enum E { A, B } \
+     fn main() -> i32 { let e = E::B; let r = 0; \
+       match e { E::A => { r = 1; }, E::B => { r = 2; }, }; return r; }"
+    2;
+  expect_run "match on call result"
+    "enum E { A, B } fn g() -> E { return E::A; } \
+     fn main() -> i32 { return match g() { E::A => { 5 }, E::B => { 6 }, }; }"
+    5;
+  expect_run "match string result"
+    "enum E { A, B } \
+     fn name(e: E) -> i32 { let s = match e { E::A => { \"aa\" }, E::B => { \"bbbb\" }, }; \
+       return len(s); } \
+     fn main() -> i32 { return name(E::B); }"
+    4;
+  expect_run "match struct result"
+    "enum E { A, B } struct P { x: i32 } \
+     fn mk(e: E) -> P { return match e { E::A => { P { x: 1 } }, E::B => { P { x: 2 } }, }; } \
+     fn main() -> i32 { return mk(E::B).x; }"
+    2;
+  expect_run "enum in struct field"
+    "enum Color { R, G } struct Light { c: Color, n: i32 } \
+     fn main() -> i32 { let l = Light { c: Color::G, n: 4 }; \
+       return match l.c { Color::R => { 1 }, Color::G => { l.n }, }; }"
+    4;
+  expect_run "struct in enum payload"
+    "struct Pt { x: i32, y: i32 } enum Wrap { Empty, Has { p: Pt } } \
+     fn main() -> i32 { let w = Wrap::Has { p: Pt { x: 3, y: 4 } }; \
+       return match w { Wrap::Empty => { 0 }, Wrap::Has { p } => { p.x + p.y }, }; }"
+    7;
+  expect_run "enum copy independence"
+    "enum E { V { x: i32 } } \
+     fn main() -> i32 { let a = E::V { x: 1 }; let b = a; \
+       return match b { E::V { x } => { x }, }; }"
+    1;
+  expect_run "enum method impl"
+    "enum E { A, B } \
+     impl E { fn val(self) -> i32 { return match self { E::A => { 1 }, E::B => { 2 }, }; } } \
+     fn main() -> i32 { let e = E::B; return e.val(); }"
+    2;
+  expect_run "match payload subset binding"
+    "enum M { Pair { x: i32, y: i32 } } \
+     fn main() -> i32 { let m = M::Pair { x: 3, y: 4 }; \
+       return match m { M::Pair { y } => { y }, }; }"
+    4;
+  (* Switch (13/152/210). *)
+  expect_run "switch int 13"
+    "fn classify(c: i32) -> i32 { let r: i32 = 0; \
+       switch c { 0 => { r = 10; }, 1 => { r = 20; }, default => { r = 30; }, }; \
+       return r; } \
+     fn main() -> i32 { return classify(1) + classify(2); }"
+    50;
+  expect_run "switch enum 152"
+    "enum E { A = 1, B = 2 } \
+     fn val(e: E) -> i32 { let r: i32 = 0; \
+       switch e { E::A => { r = 1; }, E::B => { r = 2; }, default => {}, }; \
+       return r; } \
+     fn main() -> i32 { return val(E::B) * 10 + val(E::A); }"
+    21;
+  expect_run "switch field scrutinee 210"
+    "struct P { v: i32 } \
+     fn main() -> i32 { let o = P { v: 2 }; let r = 0; \
+       switch o.v { 1 => { r = 1; }, 2 => { r = 2; }, default => {}, }; \
+       return r; }"
+    2;
+  expect_run "switch negative pattern"
+    "fn f(c: i32) -> i32 { let r = 0; \
+       switch c { -1 => { r = 7; }, default => { r = 1; }, }; return r; } \
+     fn main() -> i32 { return f(-1) * 10 + f(3); }"
+    71;
+  expect_tests_pass "struct @test shape 11"
+    "struct Pt { x: i32, y: i32 } \
+     fn pt_sum(p: Pt) -> i32 { return p.x + p.y; } \
+     fn main() -> i32 { return 0; } \
+     @test \"basic 11 struct fields\"() { \
+       let p = Pt { x: 3, y: 4 }; \
+       if pt_sum(p) != 7 { panic(1101); }; \
+       p.x = 10; \
+       if p.x * p.y != 40 { panic(1103); }; }"
+    1;
+  (* Negative probes. *)
+  expect_sla_error "reject unknown field read"
+    "struct P { x: i32 } fn main() -> i32 { let p = P { x: 1 }; return p.y; }"
+    "has no field 'y'";
+  expect_sla_error "reject missing literal field"
+    "struct P { x: i32, y: i32 } fn main() -> i32 { let p = P { x: 1 }; return p.x; }"
+    "missing field 'y'";
+  expect_sla_error "reject duplicate literal field"
+    "struct P { x: i32 } fn main() -> i32 { let p = P { x: 1, x: 2 }; return p.x; }"
+    "duplicate field 'x'";
+  expect_sla_error "reject field on scalar"
+    "fn main() -> i32 { let x: i32 = 5; return x.foo; }"
+    "only structs have fields";
+  expect_sla_error "reject field on enum"
+    "enum E { A } fn main() -> i32 { let e = E::A; return e.x; }"
+    "have no fields";
+  expect_sla_error "reject enum equality"
+    "enum E { A, B } fn main() -> i32 { let e = E::A; if e == E::A { return 1; }; return 0; }"
+    "match or switch";
+  expect_sla_error "reject struct arithmetic"
+    "struct P { x: i32 } fn main() -> i32 { let p = P { x: 1 }; return p + 1; }"
+    "binary operations";
+  expect_sla_error "reject non-exhaustive match"
+    "enum E { A, B } fn main() -> i32 { let e = E::A; return match e { E::A => { 1 }, }; }"
+    "non-exhaustive match";
+  expect_sla_error "reject duplicate match arm"
+    "enum E { A, B } fn main() -> i32 { let e = E::A; return match e { E::A => { 1 }, E::A => { 2 }, E::B => { 3 }, }; }"
+    "unreachable match arm";
+  expect_sla_error "reject guarded-only coverage"
+    "enum E { A, B } fn main() -> i32 { let e = E::A; return match e { E::A if true => { 1 }, E::B => { 2 }, }; }"
+    "non-exhaustive match";
+  expect_sla_error "reject match on int"
+    "fn main() -> i32 { let x = 1; return match x { _ => { 1 }, }; }"
+    "match scrutinee must be an enum";
+  expect_sla_error "reject unknown variant pattern"
+    "enum E { A } fn main() -> i32 { let e = E::A; return match e { E::Z => { 1 }, _ => { 2 }, }; }"
+    "has no variant 'Z'";
+  expect_sla_error "reject payload binding unknown"
+    "enum E { V { x: i32 } } fn main() -> i32 { let e = E::V { x: 1 }; return match e { E::V { y } => { y }, }; }"
+    "no payload field 'y'";
+  expect_sla_error "reject discriminant on payload variant"
+    "enum E { V = 3 { x: i32 } }"
+    "fieldless";
+  expect_sla_error "reject duplicate discriminant"
+    "enum E { A, B = 0 }"
+    "duplicate discriminant";
+  expect_sla_error "reject unknown variant literal"
+    "enum E { A } fn main() -> i32 { let e = E::Z; return 0; }"
+    "has no variant 'Z'";
+  expect_sla_error "reject tuple payload arity"
+    "enum E { V(i32, i32) } fn main() -> i32 { let e = E::V(1); return 0; }"
+    "payload value(s)";
+  expect_sla_error "reject generic struct"
+    "struct Box<T> { v: T } fn main() -> i32 { return 0; }"
+    "generic structs";
+  expect_sla_error "reject tuple struct"
+    "struct S(i32, i32) fn main() -> i32 { return 0; }"
+    "tuple structs";
+  expect_sla_error "reject recursive struct"
+    "struct Node { next: Node } fn main() -> i32 { return 0; }"
+    "contains itself";
+  expect_sla_error "reject borrow self"
+    "struct C { n: i32 } impl C { fn get(&self) -> i32 { return self.n; } } fn main() -> i32 { return 0; }"
+    "borrow/move self";
+  expect_sla_error "reject trait impl"
+    "struct C { n: i32 } impl Show for C { } fn main() -> i32 { return 0; }"
+    "trait impls";
+  expect_sla_error "reject unknown method"
+    "struct C { n: i32 } fn main() -> i32 { let c = C { n: 1 }; return c.nope(); }"
+    "has no method 'nope'";
+  expect_sla_error "reject method as assoc"
+    "struct C { n: i32 } impl C { fn get(self) -> i32 { return self.n; } } fn main() -> i32 { return C::get(); }"
+    "method with a receiver";
+  expect_sla_error "reject assoc as method"
+    "struct C { n: i32 } impl C { fn make() -> C { return C { n: 1 }; } } fn main() -> i32 { let c = C { n: 0 }; let d = c.make(); return d.n; }"
+    "associated function without a receiver";
+  expect_sla_error "reject switch missing default"
+    "fn main() -> i32 { let x = 1; switch x { 1 => { return 1; }, }; return 0; }"
+    "without a default arm";
+  expect_sla_error "reject switch duplicate pattern"
+    "fn main() -> i32 { let x = 1; switch x { 1 => { return 1; }, 1 => { return 2; }, default => {}, }; return 0; }"
+    "duplicate switch pattern";
+  expect_sla_error "reject switch as value"
+    "fn main() -> i32 { let r = switch 1 { 1 => { 5 }, default => { 6 }, }; return r; }"
+    "void";
+  expect_sla_error "reject assign to call field"
+    "struct P { x: i32 } fn mk() -> P { return P { x: 1 }; } fn main() -> i32 { mk().x = 2; return 0; }"
+    "rooted at a variable";
+  expect_sla_error "reject struct type mismatch arg"
+    "struct A { x: i32 } struct B { x: i32 } fn f(a: A) -> i32 { return a.x; } fn main() -> i32 { return f(B { x: 1 }); }"
+    "expected A";
+  expect_sla_error "reject extern struct param"
+    "struct P { x: i32 } extern fn f(p: P) -> i32; fn main() -> i32 { return 0; }"
+    "extern fn struct/enum parameters";
+  expect_sla_error "reject array of structs"
+    "struct P { x: i32 } fn main() -> i32 { let a = [P { x: 1 }]; return 0; }"
+    "arrays of 'P'";
+  expect_sla_error "reject Option constructor"
+    "fn main() -> i32 { let o = Some(5); return 0; }"
+    "Option/Result constructors";
+  expect_sla_error "reject float field"
+    "struct P { x: f64 } fn main() -> i32 { return 0; }"
+    "fields of type 'f64'";
+  expect_sla_error "reject duplicate struct field decl"
+    "struct P { x: i32, x: i32 } fn main() -> i32 { return 0; }"
+    "duplicate field 'x'";
+  expect_sla_error "reject unknown type name"
+    "fn f(x: Nope) -> i32 { return 0; } fn main() -> i32 { return 0; }"
+    "not declared";
+  expect_sla_error "reject Vec assoc call"
+    "@import \"sa_std/io/print.sai\" fn main() -> i32 { let v = Vec::new(); return 0; }"
+    "cannot be resolved"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -907,5 +1294,6 @@ let () =
       test_frontend ();
       test_unit4 ();
       test_unit5 ();
+      test_unit6 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1
