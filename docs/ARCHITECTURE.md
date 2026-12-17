@@ -93,3 +93,18 @@ dune exec -- sa build-asm prog.sa -o prog.s
 as -o prog.o prog.s && ld -o prog prog.o && ./prog
 ./_build/default/test/test_sci.exe   # 89 项基础语法回归
 ```
+
+## ASM 链接模式（U0/U1，2026-12-17 用户批准 A 路线）
+
+- 默认 `--link=static`：历史 syscall-only 输出，字节不变，
+  `as + ld` 静态链接，无 libc。
+- opt-in `--link=dynamic`：入口经 `__libc_start_main`，仅
+  DT_NEEDED libc.so.6；quic/ts/keyring 等可选库运行时 dlopen，
+  缺库保持 probe/caps/apt 提示语义，不在 ld.so 阶段失败。
+  链接：`as -o prog.o prog.s && ld -pie --dynamic-linker
+  /lib64/ld-linux-x86-64.so.2 -o prog prog.o -lc`。
+- dynamic 卫生：vtable/time/regex 指针表入 `.data.rel.ro`
+  （无 TEXTREL）、`.note.GNU-stack`、`__dso_handle`、奇数栈参
+  调用对齐垫、stack_alloc 最小 16；libc 同名本地桩
+  （dlopen/dlsym/malloc/free/realloc/mem*/strlen/mmap/munmap/
+  mprotect/signal）在 dynamic 下抑制，改走 libc PLT，避免截获。

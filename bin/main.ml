@@ -6,7 +6,8 @@
 
      sa check <file.sa> [--emit-sab <path>]   flatten + verify only
      sa run <file.sa> [args...] [--gas N]     interpret via the in-process VM
-     sa build-asm <file.sa> [-o out.s]        x86-64 GNU as output
+     sa build-asm <file.sa> [-o out.s] [--link=static|dynamic]
+     x86-64 GNU as output (dynamic: opt-in libc entry + dlopen)
      sa build-js <file.sa> [-o out.mjs] [--format esm|cjs]
      sa build-ll <file.sa> [-o out.ll]        LLVM IR text (scalar subset)
      sa build-wasm <file.sa> [-o out.wasm]    WebAssembly binary (subset)
@@ -27,7 +28,8 @@ let usage =
   commands:\n\
   \  check <file.sa> [--emit-sab <path>]      flatten + verify (.sa)\n\
   \  run <file.sa> [args...] [--gas N]        interpret the program\n\
-  \  build-asm <file.sa> [-o out.s]           x86-64 GNU assembler output\n\
+  \  build-asm <file.sa> [-o out.s] [--link=static|dynamic]\n\
+  \                                           x86-64 GNU assembler output\n\
   \  build-js <file.sa> [-o out.mjs] [--format esm|cjs]\n\
   \  build-ll <file.sa> [-o out.ll]           LLVM IR text\n\
   \  build-wasm <file.sa> [-o out.wasm]       WebAssembly binary\n\
@@ -114,6 +116,11 @@ let split_options args =
         value_opts := ("emit-sab", v) :: !value_opts; go rest
     | "--gas" :: v :: rest ->
         value_opts := ("gas", v) :: !value_opts; go rest
+    | "--link" :: v :: rest ->
+        value_opts := ("link", v) :: !value_opts; go rest
+    | x :: rest when String.length x > 7 && String.sub x 0 7 = "--link=" ->
+        value_opts := ("link", String.sub x 7 (String.length x - 7)) :: !value_opts;
+        go rest
     | "--list" :: rest -> flags := "list" :: !flags; go rest
     | "--dump-ir" :: rest -> flags := "dump-ir" :: !flags; go rest
     | x :: rest -> pos := x :: !pos; go rest
@@ -177,7 +184,15 @@ let do_build_asm opts pos =
     | Some o -> o
     | None -> replace_extension path ".s"
   in
-  let src = Emit_asm.emit_asm m in
+  let link =
+    match opt_value opts "link" with
+    | None | Some "static" -> Emit_asm.Static
+    | Some "dynamic" -> Emit_asm.Dynamic
+    | Some other ->
+        Printf.eprintf "error: unknown --link '%s' (static|dynamic)\n%!" other;
+        exit 2
+  in
+  let src = Emit_asm.emit_asm ~link m in
   write_file out src;
   0
 

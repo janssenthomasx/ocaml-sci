@@ -24488,6 +24488,73 @@ let test_http3_loopback () =
         ignore (Quic.endpoint_destroy_c cep)
 
 
+(* U0/U1 dynamic link: default static output unchanged, opt-in
+   --link=dynamic enters via __libc_start_main, vtable in
+   .data.rel.ro (no TEXTREL), dlopen/malloc resolve to libc. *)
+let test_dynamic_link () =
+  let src =
+    "@const VT = vtable { call = @dbl }\n" ^
+    "@const MSG = utf8:\"vt\\n\"\n" ^
+    "@const LIBC = utf8:\"libc.so.6\\0\"\n" ^
+    "@const SYM = utf8:\"strlen\\0\"\n" ^
+    "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n" ^
+    "@extern dlopen(&path: ptr, flags: i32) -> ptr\n" ^
+    "@extern dlsym(handle: ptr, &name: ptr) -> ptr\n" ^
+    "@extern malloc(size: u64) -> ptr\n" ^
+    "@extern free(p: ptr) -> void\n" ^
+    "@dbl(x: i64) -> i64:\nL_ENTRY:\n    y = add x, x\n    !x\n    return y\n" ^
+    "@main() -> i32:\nL_ENTRY:\n" ^
+    "    call @sa_print_bytes(&MSG, 3)\n" ^
+    "    h = call @dlopen(&LIBC, 2)\n" ^
+    "    s = call @dlsym(h, &SYM)\n" ^
+    "    p = call @malloc(64)\n" ^
+    "    call @free(p)\n" ^
+    "    c = eq s, 0\n    !s\n    !h\n    !p\n" ^
+    "    br c -> L_BAD, L_OK\nL_OK:\n    !c\n    return 0\n" ^
+    "L_BAD:\n    !c\n    return 1\n"
+  in
+  let m = Compile.load_source ~filename:"<dynlink>" src in
+  ignore (Compile.verify m);
+  let static_default = Emit_asm.emit_asm m in
+  let static_explicit = Emit_asm.emit_asm ~link:Emit_asm.Static m in
+  check "dynlink static default byte-identical" (static_default = static_explicit);
+  check "dynlink static has no libc entry"
+    (not (Util.contains static_default "__libc_start_main"));
+  let dyn = Emit_asm.emit_asm ~link:Emit_asm.Dynamic m in
+  check "dynlink dynamic libc entry" (Util.contains dyn "__libc_start_main@PLT");
+  check "dynlink dynamic vtable data.rel.ro" (Util.contains dyn ".data.rel.ro");
+  check "dynlink dynamic no fake dlopen"
+    (not (Util.contains dyn "\ndlopen:\n"));
+  check "dynlink dynamic no fake malloc"
+    (not (Util.contains dyn "\nmalloc:\n"));
+  let dir = Filename.temp_file "dynlink" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o700;
+  let spath = Filename.concat dir "prog.s" in
+  let oc = open_out spath in
+  output_string oc dyn;
+  close_out oc;
+  let cmd =
+    Printf.sprintf
+      "as -o %s %s && ld -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -o %s %s -lc && %s > %s"
+      (Filename.quote (Filename.concat dir "prog.o")) (Filename.quote spath)
+      (Filename.quote (Filename.concat dir "prog"))
+      (Filename.quote (Filename.concat dir "prog.o"))
+      (Filename.quote (Filename.concat dir "prog"))
+      (Filename.quote (Filename.concat dir "out.txt"))
+  in
+  let rc = Sys.command cmd in
+  let out =
+    try
+      let ic = open_in (Filename.concat dir "out.txt") in
+      let b = really_input_string ic (in_channel_length ic) in
+      close_in ic; b
+    with _ -> ""
+  in
+  report "dynlink dynamic assemble link run dlopen" (rc = 0 && out = "vt\n")
+    (Printf.sprintf "rc=%d out=[%s]" rc out)
+
+
 let () =
   test_tui_pty ();
   test_shaped_profile ();
@@ -24577,5 +24644,6 @@ let () =
   test_quic_loader ();
   test_quic_loopback ();
   test_http3_loopback ();
+  test_dynamic_link ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1

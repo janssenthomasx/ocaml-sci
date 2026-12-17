@@ -31,6 +31,18 @@ open Sa_types
 
 exception Emit_error of string
 
+(* Link mode for [emit_asm].  [Static] (default) is the historical
+   syscall-only output, byte-for-byte unchanged.  [Dynamic] is the
+   opt-in A route approved for ASM dlopen (quic/ts/keyring): the
+   program enters through __libc_start_main, links only libc.so.6,
+   and dlopens the optional libraries at runtime so a missing
+   library still yields probe/caps/apt-hint semantics instead of
+   an ld.so startup failure.  Link a dynamic unit with:
+     as -o prog.o prog.s
+     ld -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -o prog prog.o -lc
+   (or gcc -pie -nostartfiles -o prog prog.o). *)
+type link_mode = Static | Dynamic
+
 let emit_error msg = raise (Emit_error msg)
 
 let sanitize s =
@@ -68,6 +80,7 @@ type fnctx = {
   texts : (string, string) Hashtbl.t;
   mutable fallible_regs : (string, bool) Hashtbl.t;
   mutable tmp_counter : int;
+  dynamic : bool;
 }
 
 let fresh_label ctx hint =
@@ -483,14 +496,19 @@ let emit_push_stack_args ctx args =
 let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty =
   let n = List.length args in
   let extra = max 0 (n - 6) in
+  (* U0: SysV stack alignment for libc callees in dynamic mode:
+     odd stack-arg count needs an 8-byte pad below the stack args.
+     Static output is unchanged. *)
+  let pad = if ctx.dynamic && extra mod 2 = 1 then 8 else 0 in
+  if pad > 0 then emit ctx "    sub rsp, 8";
   emit_push_stack_args ctx args;
   List.iteri
     (fun i a ->
        if i < 6 then load_op ctx arg_regs.(i) a.aval)
     args;
   emit ctx (Printf.sprintf "    call %s" target_label);
-  if extra > 0 then
-    emit ctx (Printf.sprintf "    add rsp, %d" (8 * extra));
+  if extra > 0 || pad > 0 then
+    emit ctx (Printf.sprintf "    add rsp, %d" (8 * extra + pad));
   (match dst with
    | None -> ()
    | Some d ->
@@ -557,7 +575,7 @@ let collect_regs_in_inst regs inst =
   | Va_op { operands; _ } -> List.iter add operands
   | Fence _ | Jmp _ | Early_return | Label _ | Native _ -> ()
 
-let emit_function m fsig texts =
+let emit_function ~link m fsig texts =
   let (lo, hi) = func_range m fsig in
   let regs = ref [] in
   List.iter (fun p -> if not (List.mem p.pname !regs) then regs := p.pname :: !regs) fsig.params;
@@ -688,7 +706,7 @@ let emit_function m fsig texts =
   end;
   let buf = Buffer.create 4096 in
   let ctx =
-    { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0 }
+    { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic }
   in
   let label = fn_label fsig in
   emit ctx (Printf.sprintf "    .globl %s" label);
@@ -727,7 +745,7 @@ let emit_function m fsig texts =
          (match size with
           | Imm n | Imm_u n ->
               let sz = ((Int64.to_int n + 15) / 16) * 16 in
-              emit ctx (Printf.sprintf "    sub rsp, %d" (max 8 sz));
+              emit ctx (Printf.sprintf "    sub rsp, %d" (max (if ctx.dynamic then 16 else 8) sz));
               emit ctx "    mov rax, rsp";
               store_op ctx "rax" dst
           | _ ->
@@ -866,13 +884,16 @@ let emit_function m fsig texts =
      | Call_indirect { dst; fn; args; _ } ->
          let n = List.length args in
          let extra = max 0 (n - 6) in
+         let pad = if ctx.dynamic && extra mod 2 = 1 then 8 else 0 in
+         if pad > 0 then emit ctx "    sub rsp, 8";
          emit_push_stack_args ctx args;
          List.iteri
            (fun i a -> if i < 6 then load_op ctx arg_regs.(i) a.aval)
            args;
          load_op ctx "rax" fn;
          emit ctx "    call rax";
-         if extra > 0 then emit ctx (Printf.sprintf "    add rsp, %d" (8 * extra));
+         if extra > 0 || pad > 0 then
+           emit ctx (Printf.sprintf "    add rsp, %d" (8 * extra + pad));
          (match dst with Some d -> store_op ctx "rax" d | None -> ())
      | Try_bare src ->
          (* status slot of a bare-? register: reuse the Try_op shape
@@ -4562,7 +4583,8 @@ let emit_dtls_server_asm e =
   l ".Ldt_digestinfo384: .byte 0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30";
   l ".Ldt_digestinfo512: .byte 0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40"
 
-let emit_builtins m buf =
+let emit_builtins ~link m buf =
+  let dynamic = link = Dynamic in
   let defined name =
     List.exists (fun s -> s.fname = name && has_body s) m.sigs
   in
@@ -4721,6 +4743,46 @@ let emit_builtins m buf =
   if has_main then begin
     e "    .globl _start";
     e "_start:";
+    if dynamic then begin
+      (* __libc_start_main(main, argc, argv, init, fini, rtld_fini,
+         stack_end): rdx on entry is rtld_fini, [rsp]=argc. *)
+      e "    xor ebp, ebp";
+      e "    mov r9, rdx";
+      e "    pop rsi";
+      e "    mov rdx, rsp";
+      e "    and rsp, -16";
+      e "    push rax";
+      e "    push rsp";
+      e "    xor r8d, r8d";
+      e "    xor ecx, ecx";
+      e "    lea rdi, [rip + .Lsa_dyn_main]";
+      e "    call __libc_start_main@PLT";
+      e "    hlt";
+      e ".Lsa_dyn_main:";
+      e "    push rbp";
+      e "    mov rbp, rsp";
+      e "    mov [rip + sa_argc], rdi";
+      e "    mov [rip + sa_argv], rsi";
+      e "    mov [rip + sa_envp], rdx";
+      let main_sig =
+        List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs
+      in
+      let main_label =
+        match main_sig with Some fs -> fn_label fs | None -> "main"
+      in
+      e (Printf.sprintf "    call %s" main_label);
+      (match main_sig with
+       | Some fs when fs.return_ty = Sa_types.Void && not fs.return_fallible ->
+           e "    xor eax, eax"
+       | Some fs when fs.return_fallible ->
+           e "    test eax, eax";
+           e "    jnz .Lsa_dyn_exit";
+           e "    mov eax, edx";
+           e ".Lsa_dyn_exit:"
+       | _ -> ());
+      e "    pop rbp";
+      e "    ret"
+    end else begin
     e "    mov rax, [rsp]";
     e "    mov [rip + sa_argc], rax";
     e "    lea rax, [rsp + 8]";
@@ -4750,6 +4812,7 @@ let emit_builtins m buf =
      | _ -> e "    mov edi, eax");
     e "    mov eax, 60";
     e "    syscall"
+    end
   end;
   if declared "sa_print_bytes" && not (defined "sa_print_bytes") then begin
     e "sa_print_bytes:";
@@ -4846,7 +4909,7 @@ let emit_builtins m buf =
     e "    syscall";
     e "    ud2"
   end;
-  if declared "memcpy" && not (defined "memcpy") then begin
+  if not dynamic && declared "memcpy" && not (defined "memcpy") then begin
     e "memcpy:";
     e "    mov rax, rdi";
     e "    mov rcx, rdx";
@@ -4854,7 +4917,7 @@ let emit_builtins m buf =
     e "    rep movsb";
     e "    ret"
   end;
-  if declared "memmove" && not (defined "memmove") then begin
+  if not dynamic && declared "memmove" && not (defined "memmove") then begin
     e "memmove:";
     e "    mov rax, rdi";
     e "    mov rcx, rdx";
@@ -4874,7 +4937,7 @@ let emit_builtins m buf =
     e "    rep movsb";
     e "    ret"
   end;
-  if declared "memset" && not (defined "memset") then begin
+  if not dynamic && declared "memset" && not (defined "memset") then begin
     e "memset:";
     e "    mov r8, rdi";
     e "    mov eax, esi";
@@ -4884,7 +4947,7 @@ let emit_builtins m buf =
     e "    mov rax, r8";
     e "    ret"
   end;
-  if declared "memcmp" && not (defined "memcmp") then begin
+  if not dynamic && declared "memcmp" && not (defined "memcmp") then begin
     e "memcmp:";
     e "    xor ecx, ecx";
     e ".Lmemcmp_top:";
@@ -4904,7 +4967,7 @@ let emit_builtins m buf =
     e "    movsxd rax, eax";
     e "    ret"
   end;
-  if declared "strlen" && not (defined "strlen") then begin
+  if not dynamic && declared "strlen" && not (defined "strlen") then begin
     e "strlen:";
     e "    xor eax, eax";
     e ".Lstrlen_top:";
@@ -4933,19 +4996,19 @@ let emit_builtins m buf =
     e "    sqrtsd xmm0, xmm0";
     e "    ret"
   end;
-  if declared "malloc" && not (defined "malloc") then begin
+  if not dynamic && declared "malloc" && not (defined "malloc") then begin
     e "malloc:";
     e "    jmp .Lsa_heap_alloc"
   end;
-  if declared "free" && not (defined "free") then begin
+  if not dynamic && declared "free" && not (defined "free") then begin
     e "free:";
     e "    jmp .Lsa_heap_free"
   end;
-  if declared "realloc" && not (defined "realloc") then begin
+  if not dynamic && declared "realloc" && not (defined "realloc") then begin
     e "realloc:";
     e "    jmp .Lsa_realloc_impl"
   end;
-  if declared "mmap" && not (defined "mmap") then begin
+  if not dynamic && declared "mmap" && not (defined "mmap") then begin
     let demo_form =
       match List.find_opt (fun s -> s.fname = "mmap") m.sigs with
       | Some fs -> List.length fs.params <= 2
@@ -4964,7 +5027,7 @@ let emit_builtins m buf =
       e "    ret"
     end
   end;
-  if declared "munmap" && not (defined "munmap") then begin
+  if not dynamic && declared "munmap" && not (defined "munmap") then begin
     (* canned compat: unmapping is a no-op in both bump-allocator
        and compat-page worlds; growvec's reserve/release cycles
        only need the status code *)
@@ -4972,7 +5035,7 @@ let emit_builtins m buf =
     e "    xor eax, eax";
     e "    ret"
   end;
-  if declared "mprotect" && not (defined "mprotect") then begin
+  if not dynamic && declared "mprotect" && not (defined "mprotect") then begin
     e "mprotect:";
     e "    mov eax, 10";
     e "    syscall";
@@ -11756,13 +11819,13 @@ let emit_builtins m buf =
     e "    mov rax, -1";
     e "    ret"
   end;
-  if declared "signal" && not (defined "signal") then begin e "signal:"; e "    mov rax, rdi"; e "    ret" end;
+  if not dynamic && declared "signal" && not (defined "signal") then begin e "signal:"; e "    mov rax, rdi"; e "    ret" end;
   if declared "sqlite3_prepare" && not (defined "sqlite3_prepare") then begin e "sqlite3_prepare:"; e "    xor eax, eax"; e "    ret" end;
   if declared "sqlite3_step" && not (defined "sqlite3_step") then begin e "sqlite3_step:"; e "    mov eax, 1"; e "    ret" end;
   if declared "sqlite3_finalize" && not (defined "sqlite3_finalize") then begin e "sqlite3_finalize:"; e "    xor eax, eax"; e "    ret" end;
-  if declared "dlopen" && not (defined "dlopen") then begin e "dlopen:"; e "    lea rax, [rip + sa_dlopen_cookie]"; e "    ret" end;
-  if declared "dlsym" && not (defined "dlsym") then begin e "dlsym:"; e "    lea rax, [rip + sa_dlsym_cookie]"; e "    ret" end;
-  if declared "dlclose" && not (defined "dlclose") then begin e "dlclose:"; e "    xor eax, eax"; e "    ret" end;
+  if not dynamic && declared "dlopen" && not (defined "dlopen") then begin e "dlopen:"; e "    lea rax, [rip + sa_dlopen_cookie]"; e "    ret" end;
+  if not dynamic && declared "dlsym" && not (defined "dlsym") then begin e "dlsym:"; e "    lea rax, [rip + sa_dlsym_cookie]"; e "    ret" end;
+  if not dynamic && declared "dlclose" && not (defined "dlclose") then begin e "dlclose:"; e "    xor eax, eax"; e "    ret" end;
   if declared "npm_totalmem" && not (defined "npm_totalmem") then begin
     e "npm_totalmem:";
     e "    sub rsp, 136";
@@ -15565,6 +15628,7 @@ let emit_builtins m buf =
       e "    rep movsb";
       e "    mov rbx, rdi";
       e "    ret";
+      if dynamic then e "    .section .data.rel.ro";
       e "sa_time_weekdays:";
       e "    .quad sa_time_wd0";
       e "    .quad sa_time_wd1";
@@ -15586,6 +15650,7 @@ let emit_builtins m buf =
       e "    .quad sa_time_mo9";
       e "    .quad sa_time_mo10";
       e "    .quad sa_time_mo11";
+      if dynamic then e "    .text";
       e "sa_time_wd0:";
       e "    .byte 83,117,110";
       e "sa_time_wd1:";
@@ -79449,6 +79514,7 @@ end;
     e "    pop r13";
     e "    pop r12";
     e "    ret";
+    if dynamic then e "    .section .data.rel.ro";
     e ".Lrx_posix_names:";
     e "    .quad .Lrx_pn0";
     e "    .quad 5";
@@ -129055,7 +129121,8 @@ end;
        end)
     m.sigs
 
-let emit_asm m =
+let emit_asm ?(link = Static) m =
+  let dynamic = link = Dynamic in
   let buf = Buffer.create 16384 in
   let texts : (string, string) Hashtbl.t = Hashtbl.create 8 in
   let e s = Buffer.add_string buf s; Buffer.add_char buf '\n' in
@@ -129064,11 +129131,11 @@ let emit_asm m =
   e "    .equ SA_HEAP_BYTES, 268435456";
   e "    .text";
   e "sa_text_begin:";
-  emit_builtins m buf;
+  emit_builtins ~link m buf;
   List.iter
     (fun fsig ->
        if has_body fsig then begin
-         let src = emit_function m fsig texts in
+         let src = emit_function ~link m fsig texts in
          Buffer.add_string buf src
        end)
     m.sigs;
@@ -129090,6 +129157,11 @@ let emit_asm m =
     texts;
   List.iter
     (fun c ->
+       (* U0 hygiene: function-pointer tables need dynamic relocations
+          in PIE mode; .rodata would force TEXTREL.  Static output
+          keeps the historical .rodata placement byte-for-byte. *)
+       if dynamic && c.ckind = VTable then
+         e "    .section .data.rel.ro";
        e (Printf.sprintf "sa_const_%s:" (sanitize c.cname));
        (match c.ckind with
         | VTable ->
@@ -129111,6 +129183,13 @@ let emit_asm m =
         | None ->
             e (Printf.sprintf "    .ascii \"%s\"" (escape_ascii c.cbytes)))))
     m.consts;
+  if dynamic then begin
+    e "    .section .data.rel.ro";
+    e "    .globl __dso_handle";
+    e "    .hidden __dso_handle";
+    e "__dso_handle: .quad __dso_handle";
+    e "    .section .note.GNU-stack,\"\",@progbits"
+  end;
   e "    .section .data";
   e "    .globl sa_argc";
   e "sa_argc: .quad 0";
