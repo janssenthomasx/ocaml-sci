@@ -26,6 +26,10 @@ type ty =
       (* named struct declared in this program *)
   | Enum_ty of string
       (* named enum declared in this program *)
+  | Vec_ty of ty
+      (* growable vector [Vec<T>]; [T] is an integer/bool
+         primitive, a declared struct/enum, or another [Vec]
+         (unit 8) *)
 
 type binop =
   | Add | Sub | Mul | Div | Rem
@@ -69,6 +73,9 @@ and expr_desc =
       (* type name, associated function name, arguments *)
   | Match_expr of expr * match_arm list
   | Switch_expr of expr * switch_case list
+  | Cast of expr * ty
+      (* [e as T] numeric cast (unit 8; the referee corpus
+         casts [len(...)] results and indices) *)
 
 and match_arm = {
   pat : pattern;
@@ -91,6 +98,11 @@ and switch_pat =
   | SInt of string * bool
       (* integer lexeme and whether a unary minus preceded it *)
   | SEnum of string * string
+  | SConst of string * bool
+      (* top-level [const] name as a case label (unit 8) and
+         whether a unary minus preceded it *)
+  | SBool of bool
+      (* [true]/[false] literal arm for bool scrutinees *)
   | SDefault
 
 and stmt = { sdesc : stmt_desc; sspan : Sla_error.span }
@@ -156,6 +168,13 @@ type impl_decl = {
   ispan : Sla_error.span;
 }
 
+type const_decl = {
+  cname : string;
+  cty : ty;
+  cvalue : expr;
+  cspan : Sla_error.span;
+}
+
 type decl =
   | Func of func_decl
   | Test of test_decl
@@ -163,5 +182,6 @@ type decl =
   | Struct of struct_decl
   | Enum of enum_decl
   | Impl of impl_decl
+  | Const of const_decl
 
 type program = { decls : decl list }

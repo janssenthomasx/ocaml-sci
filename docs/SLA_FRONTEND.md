@@ -338,8 +338,74 @@ constructs or unresolved imports, 0 test-fail.
   `69_serializer` and `175_thiserror_macro_derive` flip to
   full passes.
 
+## Unit 8: `Vec` surface and top-level `const` (2026-12-17)
+
+- `Vec<T>` types in annotations, parameters, returns, `impl`
+  blocks and generic arguments (`Vec<Vec<i32>>` parses: the
+  lexer emits one `>>` token, the parser splits it back into
+  two closers). Elements: integer/bool prims, structs, enums
+  and nested `Vec`s; `Vec<string>`/`Vec<f64>` stay loudly
+  rejected, as do `Vec` struct fields and `Vec` array
+  elements.
+- Home layout: a 24-byte triple (buffer ptr, len, cap) in a
+  `stack_alloc` home, elements in a heap `alloc` buffer.
+  `Vec::new()` (element type from the expected type;
+  unannotated `Vec::new()` is a loud inference error),
+  `push` (grow to `max(4, 2*cap)`, element deep-copied in),
+  `pop().unwrap()` (fused: empty pops trap `panic(17)`,
+  mirroring the referee's `Option::unwrap` lowering; a bare
+  `pop()` Option value stays loudly rejected), indexing read
+  (out-of-bounds traps `panic(32)` — unlike fixed arrays,
+  which read 0) and write (out-of-bounds traps `panic(87)`),
+  `len(...)`/`is_empty()`/`contains(x)`, method calls and
+  field writes through elements (`v[i].m()`, `v[i].f = x`,
+  `v[i].push(x)`).
+- Value semantics: assignment, parameter passing, returns
+  and `push` deep-copy (buffer plus nested Vec elements), so
+  no aliasing is observable; `let b = a; b.push(x)` leaves
+  `a` unchanged, and `a = Vec::new()` rebinds a fresh empty
+  home (121). `==`/`!=` compare contents (length, then
+  elements; struct elements compare scalar fields), matching
+  the referee's RESULT-VEC-EQ; enum-element equality stays
+  loudly rejected. Traps verified against the referee
+  `codegen.zig` lowerings.
+- Top-level `const NAME: ty = expr;` (optional `pub`):
+  integer/bool/string consts fold at compile time with
+  referee-width wrapping; a const may reference earlier
+  consts only; uses inline the folded value (strings keep
+  the `@const` surface). Consts work as `switch` case labels
+  (153), including negated integer consts; assigning to a
+  const is a loud error; a local `let` shadows a const.
+  Float/array/struct consts stay loudly rejected (133/136
+  wait for the float and const-array surfaces).
+- `as` casts between integer/bool prims (the corpus
+  `len(...) as i32` shape, 09/103); float/string casts stay
+  loudly rejected.
+- Switch: bool scrutinees with `true`/`false` arms (166),
+  and a diverging switch (all arms return) as a function
+  tail (88).
+- Imports: `sa_std/vec.sa` resolves.
+- Tests: `test/test_sla.ml` unit-8 section (57 cases);
+  referee differential (`sla-differential-unit8.py`): 77
+  core basic demos + 2 rosetta demos stdout-asserted, 790
+  wide, lexer arm, negative probes, referee `tests/` cases
+  (952 checks); full-corpus scan 867/925 pass (unit 7:
+  431), 0 test-failures, 0 regressions. The Vec demos
+  (09/103/112/121/141/154/201/223/229/240/246/248/249/250/
+  271/272), `153_case_const`, `176_shift_varcount`,
+  `88_grade` and `166_switch_bool` flip to full passes; the
+  scan jump is mostly the `sa_std/vec.sa` import resolution
+  unblocking demos that were already inside the subset.
+- Still loudly rejected: `Vec::with_capacity`, `clear()`
+  and other unlisted methods, move/borrow parameters
+  (`^name`, the remaining sort demos), closures, generics,
+  `Option`/`Result` values, map/btree/hash imports, string
+  switch and string ordering, float arithmetic, array
+  returns, const arrays, unsuffixed literals that overflow
+  the expected integer width (128/168/171/177/198).
+
 ## Next units (planned)
 
-8. `Vec` surface (resolves `sa_std/vec.sa`); top-level `const`.
-9. Float arithmetic; casts (`as`).
+9. Float arithmetic; string ordering/switch; move/borrow
+   parameters (`^name`).
 10. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.

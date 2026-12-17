@@ -140,8 +140,34 @@ let parse_array_len st =
         (Printf.sprintf "expected an array length, found %s"
            (Sla_lexer.describe (cur st)))
 
-let parse_ty st =
+let rec parse_ty st =
   match kind st with
+  | Sla_lexer.Ident "Vec" ->
+      advance st;
+      (match kind st with
+       | Sla_lexer.Symbol Sla_lexer.Less_than ->
+           advance st;
+           let elem = parse_ty st in
+           (* The lexer folds [>>] into one token; split it so
+              nested [Vec<Vec<T>>] closes one bracket at a
+              time. *)
+           (match kind st with
+            | Sla_lexer.Symbol Sla_lexer.Greater_than -> advance st
+            | Sla_lexer.Symbol Sla_lexer.Greater_greater ->
+                st.toks.(st.pos) <-
+                  { (cur st) with
+                    Sla_lexer.kind =
+                      Sla_lexer.Symbol Sla_lexer.Greater_than }
+            | _ ->
+                err st
+                  (Printf.sprintf
+                     "expected '>' after Vec element type, found %s"
+                     (Sla_lexer.describe (cur st))));
+           Vec_ty elem
+       | _ ->
+           err st
+             "bare 'Vec' without an element type is not in the \
+              sla unit 8 subset (write Vec<T>)")
   | Sla_lexer.Ident name ->
       advance st;
       (match prim_of_name name with
@@ -158,9 +184,9 @@ let parse_ty st =
                   err st
                     (Printf.sprintf
                        "type '%s' is not declared in this program \
-                        (sla unit 7 types are integer/bool/void, \
-                        fixed arrays, and declared struct/enum \
-                        types)"
+                        (sla unit 8 types are integer/bool/void, \
+                        fixed arrays, Vec<T>, and declared \
+                        struct/enum types)"
                        name)))
   | Sla_lexer.Symbol Sla_lexer.L_bracket ->
       advance st;
@@ -339,6 +365,11 @@ and parse_postfix st =
              err st
                "call target must be a function name, a method, or \
                 a Type::name associated function in sla unit 7")
+    | Sla_lexer.Keyword "as" ->
+        let sp = span st in
+        advance st;
+        let ty = parse_ty st in
+        loop { edesc = Cast (e, ty); espan = sp }
     | _ -> e
   in
   loop (parse_primary st)
@@ -730,11 +761,15 @@ and parse_switch st =
           | Unary (Neg, { edesc = Int_lit (lexeme, _); _ }) ->
               SInt (lexeme, true)
           | Enum_lit (e, v, []) -> SEnum (e, v)
+          | Bool_lit b -> SBool b
           | Ident "default" -> SDefault
+          | Ident name -> SConst (name, false)
+          | Unary (Neg, { edesc = Ident name; _ }) -> SConst (name, true)
           | _ ->
               err st
                 "switch patterns must be integer literals, \
-                 Enum::Variant, or default in sla unit 7"
+                 const names, Enum::Variant, or default in sla \
+                 unit 8"
         in
         ignore psp;
         expect_sym st Sla_lexer.Fat_arrow "'=>' after switch pattern";
@@ -1146,6 +1181,17 @@ let parse_impl_decl st =
   ignore (accept_sym st Sla_lexer.Semicolon);
   Impl { itype; imethods = List.rev !methods; ispan = sp }
 
+let parse_const_decl st =
+  let sp = span st in
+  expect_kw st "const";
+  let cname = expect_ident st "a const name" in
+  expect_sym st Sla_lexer.Colon "':' after const name";
+  let cty = parse_ty st in
+  expect_sym st Sla_lexer.Equal "'=' in const declaration";
+  let cvalue = parse_expr st in
+  expect_sym st Sla_lexer.Semicolon "';' after const declaration";
+  Const { cname; cty; cvalue; cspan = sp }
+
 let parse_decl st =
   let sp = span st in
   match kind st with
@@ -1190,6 +1236,7 @@ let parse_decl st =
        | Sla_lexer.Keyword "struct" -> parse_struct_decl st
        | Sla_lexer.Keyword "enum" -> parse_enum_decl st
        | Sla_lexer.Keyword "impl" -> parse_impl_decl st
+       | Sla_lexer.Keyword "const" -> parse_const_decl st
        | _ ->
            err st
              (Printf.sprintf
@@ -1202,6 +1249,7 @@ let parse_decl st =
   | Sla_lexer.Keyword "struct" -> parse_struct_decl st
   | Sla_lexer.Keyword "enum" -> parse_enum_decl st
   | Sla_lexer.Keyword "impl" -> parse_impl_decl st
+  | Sla_lexer.Keyword "const" -> parse_const_decl st
   | Sla_lexer.Keyword "union" -> unsupported st "union declarations"
   | Sla_lexer.Keyword kw ->
       err st

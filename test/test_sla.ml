@@ -502,8 +502,8 @@ let test_unit4 () =
     \    println(\"{}\", a);\n\
      }\n"
     1;
-  expect_sla_error "reject unresolved vec import"
-    "@import \"sa_std/vec.sa\"\nfn main() -> i32 { return 0; }"
+  expect_sla_error "reject unresolved hashmap import"
+    "@import \"sa_std/hashmap.sa\"\nfn main() -> i32 { return 0; }"
     "not resolved";
   expect_sla_error "reject unknown import path"
     "@import \"sa_std/nope.sai\"\nfn main() -> i32 { return 0; }"
@@ -766,7 +766,7 @@ let test_unit5 () =
     "not an array";
   expect_sla_error "reject len of int"
     "fn main() -> i32 { return len(5); }"
-    "len(...) takes an array or a string";
+    "len(...) takes an array, a Vec, or a string";
   expect_sla_error "reject array return"
     "fn f() -> [int; 2] { return [1, 2]; } fn main() -> i32 { return 0; }"
     "array return values";
@@ -1270,8 +1270,8 @@ let test_unit6 () =
     "fn f(x: Nope) -> i32 { return 0; } fn main() -> i32 { return 0; }"
     "not declared";
   expect_sla_error "reject Vec assoc call"
-    "@import \"sa_std/io/print.sai\" fn main() -> i32 { let v = Vec::new(); return 0; }"
-    "cannot be resolved"
+    "@import \"sa_std/io/print.sai\" fn main() -> i32 { let v = Vec::with_capacity(4); return 0; }"
+    "no associated function"
 
 (* ------------------------------------------------------------------ *)
 (* Unit 7: computed strings (format values, templates, concat,      *)
@@ -1509,6 +1509,329 @@ let test_unit7 () =
     "fn main() -> i32 { let s = `a\\qb`; return 0; }"
     "unsupported template escape"
 
+(* Unit 8: Vec surface and top-level const                      *)
+(* ------------------------------------------------------------------ *)
+
+let test_unit8 () =
+  (* Vec basics (09/103/112 shapes). *)
+  expect_run_stdout "vec push len sum 09"
+    "fn vec_sum(values: Vec<i32>) -> i32 { let t: i32 = 0; \
+       let i: i32 = 0; \
+       while i < len(values) as i32 { t = t + values[i]; i = i + 1; } \
+       return t; } \
+     fn main() -> i32 { let a: Vec<i32> = Vec::new(); \
+       a.push(1); a.push(2); a.push(3); a.push(4); \
+       println(\"{}\", len(a)); println(\"{}\", vec_sum(a)); return 0; }"
+    0 "4\n10\n";
+  expect_run "vec grow past capacity"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); let i = 0; \
+       while i < 40 { v.push(i); i += 1; } \
+       if len(v) != 40 { return 1; }; \
+       let s = 0; let j = 0; \
+       while j < 40 { s += v[j]; j += 1; } \
+       if s != 780 { return 2; }; return 0; }"
+    0;
+  expect_run_stdout "vec index write 248"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+       v.push(1); v.push(2); v.push(3); \
+       v[0] = 9; v[2] = v[2] + v[0]; \
+       println(\"{},{},{}\", v[0], v[1], v[2]); return 0; }"
+    0 "9,2,12\n";
+  expect_run "vec index compound assign"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(5); \
+       v[0] += 3; if v[0] != 8 { return 1; }; return 0; }"
+    0;
+  expect_run_stdout "vec rebind clear 121"
+    "fn main() -> i32 { let a: Vec<i32> = Vec::new(); \
+       a.push(1); a.push(2); a.push(3); let n0 = len(a); \
+       a = Vec::new(); let n1 = len(a); a.push(9); \
+       println(\"{},{},{},{}\", n0, n1, len(a), a[0]); return 0; }"
+    0 "3,0,1,9\n";
+  expect_run_stdout "vec pop unwrap 141"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+       v.push(1); v.push(2); let p = v.pop().unwrap(); \
+       println(\"{},{},{}\", p, len(v), v[0]); return 0; }"
+    0 "2,1,1\n";
+  expect_run "vec pop drain 201"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(5); \
+       let s = 0; while len(v) > 0 { s = s + v.pop().unwrap(); } \
+       if s != 5 { return 1; }; if len(v) != 0 { return 2; }; return 0; }"
+    0;
+  expect_run_stdout "vec bool 154"
+    "fn main() -> i32 { let v: Vec<bool> = Vec::new(); \
+       v.push(true); v.push(false); \
+       println(\"{},{},{}\", len(v), v[0], v[1]); return 0; }"
+    0 "2,true,false\n";
+  expect_run_stdout "vec struct read 223"
+    "struct Pt { x: i32, y: i32 } \
+     fn main() -> i32 { let v: Vec<Pt> = Vec::new(); \
+       v.push(Pt { x: 1, y: 2 }); v.push(Pt { x: 3, y: 4 }); \
+       println(\"{},{},{}\", len(v), v[0].x + v[1].y, v[1].x); return 0; }"
+    0 "2,5,3\n";
+  expect_run "vec struct write 271"
+    "struct Pt { x: i32, y: i32 } \
+     fn main() -> i32 { let v: Vec<Pt> = Vec::new(); \
+       v.push(Pt { x: 1, y: 2 }); v[0].x = 9; \
+       if v[0].x != 9 { return 1; }; if v[0].y != 2 { return 2; }; \
+       return 0; }"
+    0;
+  expect_run_stdout "vec enum match 272"
+    "enum Color { R = 0, G = 1, B = 2 } \
+     fn main() -> i32 { let e: Vec<Color> = Vec::new(); \
+       e.push(Color::R); e.push(Color::G); let r = 0; \
+       match e[0] { Color::R => { r = 1; }, Color::G => { r = 2; }, \
+         Color::B => { r = 3; } }; \
+       println(\"{},{}\", len(e), r); return 0; }"
+    0 "2,1\n";
+  expect_run_stdout "nested vec 229"
+    "fn main() -> i32 { let outer: Vec<Vec<i32>> = Vec::new(); \
+       let inner: Vec<i32> = Vec::new(); \
+       inner.push(1); inner.push(2); outer.push(inner); \
+       println(\"{},{},{}\", len(outer), len(outer[0]), \
+         outer[0][0] + outer[0][1]); return 0; }"
+    0 "1,2,3\n";
+  expect_run "nested vec write through"
+    "fn main() -> i32 { let outer: Vec<Vec<i32>> = Vec::new(); \
+       let inner: Vec<i32> = Vec::new(); inner.push(1); \
+       outer.push(inner); outer[0][0] = 9; \
+       if outer[0][0] != 9 { return 1; }; \
+       if inner[0] != 1 { return 2; }; return 0; }"
+    0;
+  expect_run "nested vec push isolation"
+    "fn main() -> i32 { let outer: Vec<Vec<i32>> = Vec::new(); \
+       let inner: Vec<i32> = Vec::new(); inner.push(1); \
+       outer.push(inner); inner.push(2); \
+       if len(outer[0]) != 1 { return 1; }; \
+       if len(inner) != 2 { return 2; }; return 0; }"
+    0;
+  (* Value semantics: let/assign/param/return copy. *)
+  expect_run "vec let copy isolation"
+    "fn main() -> i32 { let a: Vec<i32> = Vec::new(); a.push(1); \
+       let b = a; b.push(2); \
+       if len(a) != 1 { return 1; }; if len(b) != 2 { return 2; }; \
+       return 0; }"
+    0;
+  expect_run "vec assign copy isolation"
+    "fn main() -> i32 { let a: Vec<i32> = Vec::new(); a.push(1); \
+       let b: Vec<i32> = Vec::new(); b = a; b[0] = 9; \
+       if a[0] != 1 { return 1; }; if b[0] != 9 { return 2; }; \
+       return 0; }"
+    0;
+  expect_run "vec param copy isolation"
+    "fn grow(v: Vec<i32>) -> i32 { v.push(9); return len(v); } \
+     fn main() -> i32 { let a: Vec<i32> = Vec::new(); a.push(1); \
+       if grow(a) != 2 { return 1; }; \
+       if len(a) != 1 { return 2; }; return 0; }"
+    0;
+  expect_run_stdout "vec dot param 240"
+    "fn vec_dot(a: Vec<i32>, b: Vec<i32>) -> int { let t = 0; \
+       for i in 0..len(a) { t = t + a[i] * b[i]; } return t; } \
+     fn main() -> i32 { let x: Vec<i32> = Vec::new(); \
+       x.push(1); x.push(2); x.push(3); \
+       let y: Vec<i32> = Vec::new(); \
+       y.push(4); y.push(5); y.push(6); \
+       println(\"{}\", vec_dot(x, y)); return 0; }"
+    0 "32\n";
+  expect_run "vec return value"
+    "fn mk() -> Vec<i32> { let v: Vec<i32> = Vec::new(); \
+       v.push(7); v.push(8); return v; } \
+     fn main() -> i32 { let a = mk(); \
+       if len(a) != 2 { return 1; }; if a[1] != 8 { return 2; }; \
+       return 0; }"
+    0;
+  expect_run "vec if expr value"
+    "fn main() -> i32 { let c = true; \
+       let v = if c { let a: Vec<i32> = Vec::new(); a.push(3); a } \
+         else { Vec::new() }; \
+       if len(v) != 1 { return 1; }; if v[0] != 3 { return 2; }; \
+       return 0; }"
+    0;
+  expect_run "vec self push read"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(4); \
+       v.push(v[0] + 1); \
+       if v[1] != 5 { return 1; }; return 0; }"
+    0;
+  expect_run "vec push pop roundtrip"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(1); \
+       v.push(v.pop().unwrap() + 10); \
+       if len(v) != 1 { return 1; }; if v[0] != 11 { return 2; }; \
+       return 0; }"
+    0;
+  (* Content equality (RESULT-VEC-EQ). *)
+  expect_run "vec content equality"
+    "fn main() -> i32 { let a: Vec<i32> = Vec::new(); \
+       a.push(1); a.push(2); \
+       let b: Vec<i32> = Vec::new(); b.push(1); b.push(2); \
+       if a != b { return 1; }; \
+       b.push(3); if a == b { return 2; }; \
+       let e1: Vec<i32> = Vec::new(); let e2: Vec<i32> = Vec::new(); \
+       if e1 != e2 { return 3; }; return 0; }"
+    0;
+  expect_run "vec nested equality"
+    "fn main() -> i32 { \
+       let a: Vec<Vec<i32>> = Vec::new(); \
+       let i1: Vec<i32> = Vec::new(); i1.push(5); a.push(i1); \
+       let b: Vec<Vec<i32>> = Vec::new(); \
+       let i2: Vec<i32> = Vec::new(); i2.push(5); b.push(i2); \
+       if a != b { return 1; }; \
+       b[0].push(6); if a == b { return 2; }; return 0; }"
+    0;
+  expect_run "vec struct equality"
+    "struct Pt { x: i32, y: i32 } \
+     fn main() -> i32 { let a: Vec<Pt> = Vec::new(); \
+       a.push(Pt { x: 1, y: 2 }); \
+       let b: Vec<Pt> = Vec::new(); b.push(Pt { x: 1, y: 2 }); \
+       if a != b { return 1; }; \
+       b[0].y = 3; if a == b { return 2; }; return 0; }"
+    0;
+  expect_tests_pass "vec test shape 09"
+    "@test \"t09\"() { let a: Vec<i32> = Vec::new(); \
+       a.push(1); a.push(2); a.push(3); a.push(4); \
+       if len(a) != 4 { panic(901); }; \
+       if a[0] + a[3] != 5 { panic(902); }; }"
+    1;
+  (* Top-level const. *)
+  expect_run_stdout "const shift 176"
+    "const K: i32 = 3; \
+     fn main() -> i32 { println(\"{},{}\", 1 << K, 16 >> K); return 0; }"
+    0 "8,2\n";
+  expect_run_stdout "const switch case 153"
+    "const K: i32 = 3; \
+     fn pick(x: i32) -> i32 { let r: i32 = 0; \
+       switch x { K => { r = 1; }, default => {} }; return r; } \
+     fn main() -> i32 { println(\"{},{}\", pick(3), pick(4)); return 0; }"
+    0 "1,0\n";
+  expect_run "const arithmetic and reference"
+    "const A: i32 = 2 + 3 * 4; const B: i32 = A + 1; \
+     const C: i32 = -5; \
+     fn main() -> i32 { if A != 14 { return 1; }; \
+       if B != 15 { return 2; }; if C + B != 10 { return 3; }; \
+       return 0; }"
+    0;
+  expect_run "const negative switch case"
+    "const N: i32 = -2; \
+     fn pick(x: i32) -> i32 { let r = 0; \
+       switch x { N => { r = 7; }, default => {} }; return r; } \
+     fn main() -> i32 { if pick(0 - 2) != 7 { return 1; }; \
+       if pick(2) != 0 { return 2; }; return 0; }"
+    0;
+  expect_run "const bool"
+    "const B: bool = 1 < 2; const D: bool = B && false; \
+     fn main() -> i32 { if !B { return 1; }; if D { return 2; }; \
+       return 0; }"
+    0;
+  expect_run_stdout "const string"
+    "const S: string = \"hi\"; const T: string = S + \"!\"; \
+     fn main() -> i32 { println(T); \
+       if !str_eq(S, \"hi\") { return 1; }; return len(T); }"
+    3 "hi!\n";
+  expect_run "const shadowed by local"
+    "const K: i32 = 3; \
+     fn main() -> i32 { let K = 10; if K != 10 { return 1; }; \
+       return 0; }"
+    0;
+  expect_run "const as index and bound"
+    "const N: i32 = 3; \
+     fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+       for i in 0..N { v.push(i * 2); } \
+       if len(v) != 3 { return 1; }; if v[N - 1] != 4 { return 2; }; \
+       return 0; }"
+    0;
+  expect_run "const width wrap"
+    "const W: u8 = 200 + 100; \
+     fn main() -> i32 { if W != 44 { return 1; }; return 0; }"
+    0;
+  expect_run_stdout "switch bool 166"
+    "fn pick(b: bool) -> i32 { let r: i32 = 9; \
+       switch b { true => { r = 1; }, false => { r = 0; }, \
+         default => {} }; return r; } \
+     fn main() -> i32 { println(\"{},{}\", pick(false), pick(true)); \
+       return 0; }"
+    0 "0,1\n";
+  expect_run_stdout "switch diverging tail 88"
+    "fn grade(s: i32) -> i32 { \
+       switch s { 90 => { return 1; }, 80 => { return 2; }, \
+         default => { return 3; } } } \
+     fn main() -> i32 { println(\"{},{},{}\", grade(90), grade(80), \
+       grade(70)); return 0; }"
+    0 "1,2,3\n";
+  expect_run "cast len as i32"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(1); \
+       let n: i32 = len(v) as i32; if n != 1 { return 1; }; \
+       let u: u64 = 5; let w: i32 = u as i32; \
+       if w != 5 { return 2; }; return 0; }"
+    0;
+  (* Negatives: outside the unit-8 subset, loudly. *)
+  expect_sla_error "reject vec clear"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.clear(); \
+       return 0; }"
+    "no method 'clear'";
+  expect_sla_error "reject vec bare pop"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(1); \
+       let x = v.pop(); return 0; }"
+    "Option";
+  expect_sla_error "reject vec string elem"
+    "fn main() -> i32 { let v: Vec<string> = Vec::new(); return 0; }"
+    "Vec<string>";
+  expect_sla_error "reject vec float elem"
+    "fn main() -> i32 { let v: Vec<f64> = Vec::new(); return 0; }"
+    "Vec<f64>";
+  expect_sla_error "reject vec new unannotated"
+    "fn main() -> i32 { let v = Vec::new(); return 0; }"
+    "cannot infer";
+  expect_sla_error "reject vec push type mismatch"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(true); \
+       return 0; }"
+    "type mismatch";
+  expect_sla_error "reject vec push arg count"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(1, 2); \
+       return 0; }"
+    "exactly one argument";
+  expect_sla_error "reject vec method on int"
+    "fn main() -> i32 { let x = 1; x.push(2); return 0; }"
+    "methods exist only";
+  expect_sla_error "reject vec field in struct"
+    "struct S { v: Vec<i32> } fn main() -> i32 { return 0; }"
+    "Vec fields";
+  expect_sla_error "reject vec compare nonvec"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+       if v == 1 { return 1; }; return 0; }"
+    "cannot compare a Vec";
+  expect_sla_error "reject vec compare elem mismatch"
+    "fn main() -> i32 { let a: Vec<i32> = Vec::new(); \
+       let b: Vec<bool> = Vec::new(); \
+       if a == b { return 1; }; return 0; }"
+    "cannot compare";
+  expect_sla_error "reject vec arithmetic"
+    "fn main() -> i32 { let a: Vec<i32> = Vec::new(); \
+       let b = a + 1; return 0; }"
+    "binary operations";
+  expect_sla_error "reject const assign"
+    "const K: i32 = 3; fn main() -> i32 { K = 4; return 0; }"
+    "cannot assign to const";
+  expect_sla_error "reject const duplicate"
+    "const K: i32 = 3; const K: i32 = 4; \
+     fn main() -> i32 { return 0; }"
+    "duplicate const";
+  expect_sla_error "reject const float"
+    "const P: f64 = 3.5; fn main() -> i32 { return 0; }"
+    "float consts";
+  expect_sla_error "reject const forward reference"
+    "const A: i32 = B + 1; const B: i32 = 2; \
+     fn main() -> i32 { return 0; }"
+    "not an earlier";
+  expect_sla_error "reject const div zero"
+    "const A: i32 = 1 / 0; fn main() -> i32 { return 0; }"
+    "division by zero";
+  expect_sla_error "reject switch nonconst pattern"
+    "fn main() -> i32 { let x = 1; \
+       switch x { y => { return 1; }, default => {} }; return 0; }"
+    "not a top-level const";
+  expect_sla_error "reject vec format"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+       println(\"{}\", v); return 0; }"
+    "cannot be formatted"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -1521,5 +1844,6 @@ let () =
       test_unit5 ();
       test_unit6 ();
       test_unit7 ();
+      test_unit8 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1
