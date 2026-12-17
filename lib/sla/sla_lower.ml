@@ -1,16 +1,21 @@
-(* SLA -> SA text lowering for the unit-2 subset.
+(* SLA -> SA text lowering for the unit-3 subset.
 
    The emitted SA is deliberately plain: scalar registers only, one
    instruction per line, explicit labels, [trunc] wraps for sub-64
-   bit integer widths.  Unit 2 adds string literals (lowered to
+   bit integer widths.  Unit 2 added string literals (lowered to
    [@const utf8] blobs), the [println] builtin (lowered to the
    [sa_print_bytes] extern surface) and the [str_eq] builtin
-   (lowered to a byte-compare helper).  String values exist only as
-   literals or let-bound literals with compile-time-known length;
-   string parameters, string returns, concatenation and indexing
-   stay loudly rejected.  The result is fed through the existing
-   ocaml-sci Flattener + Referee, so every lowered program is
-   verified by the same checker that verifies hand-written SA. *)
+   (lowered to a byte-compare helper).  Unit 3 adds [while]/[for]
+   loops with [break]/[continue]: loop-carried variables are
+   pinned to a single SA slot so back edges read current values,
+   and the [for] counter lives in its own slot with the loop
+   variable bound as a per-iteration copy, matching the referee
+   codegen.  String values exist only as literals or let-bound
+   literals with compile-time-known length; string parameters,
+   string returns, concatenation and indexing stay loudly
+   rejected.  The result is fed through the existing ocaml-sci
+   Flattener + Referee, so every lowered program is verified by
+   the same checker that verifies hand-written SA. *)
 
 open Sla_ast
 
@@ -33,6 +38,8 @@ type ctx = {
   str_info : (string, int * string) Hashtbl.t;
   mutable need_print_extern : bool;
   mutable need_str_eq_helper : bool;
+  (* innermost first: (break label, continue label) *)
+  mutable loops : (string * string) list;
 }
 
 let emit ctx line =
@@ -76,7 +83,7 @@ let check_lowerable_ty span ty =
   if not (is_integer_ty ty || ty = Sa_types.I1 || ty = Sa_types.Void) then
     err span
       (Printf.sprintf
-         "type '%s' is not in the sla unit 2 subset (integer/bool/void \
+         "type '%s' is not in the sla unit 3 subset (integer/bool/void \
           parameters and returns; strings only as literals or let-bound \
           values)"
          (ty_name ty))
@@ -259,7 +266,12 @@ let ensure_reg ctx operand ty =
       emit ctx (Printf.sprintf "%s = %s as %s" r s (ty_name ty));
       Reg r
 
-type env = (string * (string * ty)) list
+(* (name, (register, type, pinned)).  A pinned binding keeps one
+   SA slot across assignments; loop-carried variables and [for]
+   variables are pinned so loop back edges observe current values
+   (SA registers are mutable slots, as the referee codegen's
+   assigned-binding collection assumes). *)
+type env = (string * (string * ty * bool)) list
 
 let lookup_env span env name =
   match List.assoc_opt name env with
@@ -274,7 +286,7 @@ let rec static_ty ctx env (e : expr) : ty option =
   | Bool_lit _ -> Some Sa_types.I1
   | Ident name ->
       (match List.assoc_opt name env with
-       | Some (_, ty) -> Some ty
+       | Some (_, ty, _) -> Some ty
        | None -> None)
   | Call ("str_eq", _) -> Some Sa_types.I1
   | Call ("println", _) -> Some Sa_types.Void
@@ -316,11 +328,11 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
         err e.espan "integer literal used where a non-integer was expected";
       (int_operand e.espan lexeme suf ty ~neg:false, ty)
   | Float_lit _ ->
-      err e.espan "float literals are not in the sla unit 2 subset"
+      err e.espan "float literals are not in the sla unit 3 subset"
   | String_lit s -> (Imm (string_const ctx s), Sa_types.Ptr)
   | Bool_lit b -> (Imm (if b then "1" else "0"), Sa_types.I1)
   | Ident name ->
-      let (reg, ty) = lookup_env e.espan env name in
+      let (reg, ty, _pinned) = lookup_env e.espan env name in
       if ty = Sa_types.Ptr then (Imm reg, ty) else (Reg reg, ty)
   | Call (name, args) -> lower_call ctx env e name args
   | Binary (op, a, b) -> lower_binary ctx env ~expected e op a b
@@ -368,7 +380,7 @@ and string_operand ctx env (e : expr) : string * int =
   match e.edesc with
   | String_lit s -> (string_const ctx s, String.length s)
   | Ident name ->
-      let (reg, ty) = lookup_env e.espan env name in
+      let (reg, ty, _pinned) = lookup_env e.espan env name in
       if ty <> Sa_types.Ptr then
         err e.espan
           (Printf.sprintf
@@ -379,10 +391,10 @@ and string_operand ctx env (e : expr) : string * int =
            err e.espan
              (Printf.sprintf
                 "string variable '%s' has no known literal length in sla \
-                 unit 2" name))
+                 unit 3" name))
   | _ ->
       err e.espan
-        "expected a string literal or string variable in sla unit 2 \
+        "expected a string literal or string variable in sla unit 3 \
          (string concatenation and computed strings are not in the subset)"
 
 and lower_call ctx env (e : expr) name args =
@@ -405,7 +417,7 @@ and lower_call ctx env (e : expr) name args =
          (Imm "0", Sa_types.Void)
      | _ ->
          err e.espan
-           "println takes exactly one string argument in sla unit 2")
+           "println takes exactly one string argument in sla unit 3")
   end else if name = "str_eq" then begin
     (match args with
      | [ a; b ] ->
@@ -419,7 +431,7 @@ and lower_call ctx env (e : expr) name args =
          (Reg r, Sa_types.I1)
      | _ ->
          err e.espan
-           "str_eq takes exactly two string arguments in sla unit 2")
+           "str_eq takes exactly two string arguments in sla unit 3")
   end else if name = "panic" then begin
     (match args with
      | [ code ] ->
@@ -428,13 +440,13 @@ and lower_call ctx env (e : expr) name args =
          in
          emit_terminator ctx (Printf.sprintf "panic(%s)" (operand_text opnd));
          (Imm "0", Sa_types.I32)
-     | _ -> err e.espan "panic takes exactly one argument in sla unit 2")
+     | _ -> err e.espan "panic takes exactly one argument in sla unit 3")
   end else begin
     match Hashtbl.find_opt ctx.sigs name with
     | None ->
         err e.espan
           (Printf.sprintf
-             "call to undefined function '%s' (imports are not resolved in sla unit 2)"
+             "call to undefined function '%s' (imports are not resolved in sla unit 3)"
              name)
     | Some f ->
         if List.length args <> List.length f.params then
@@ -584,7 +596,7 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
   in
   if result_ty = Sa_types.Ptr then
     err e.espan
-      "string values in if expressions are not in the sla unit 2 subset";
+      "string values in if expressions are not in the sla unit 3 subset";
   let result =
     if result_ty = Sa_types.Void then None
     else begin
@@ -604,22 +616,22 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
          (Printf.sprintf "br %s -> %s, %s" (operand_text cc) l_then l_end));
   emit_label ctx l_then;
   lower_block_into ctx env then_b result result_ty;
-  if not (block_definitely_returns then_b) then
+  if not (block_diverges then_b) then
     emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
   (match else_b with
    | Some eb ->
        emit_label ctx l_else;
        lower_block_into ctx env eb result result_ty;
-       if not (block_definitely_returns eb) then
+       if not (block_diverges eb) then
          emit_terminator ctx (Printf.sprintf "jmp %s" l_end)
    | None -> ());
-  let both_return =
-    block_definitely_returns then_b
+  let both_diverge =
+    block_diverges then_b
     && (match else_b with
-        | Some eb -> block_definitely_returns eb
+        | Some eb -> block_diverges eb
         | None -> false)
   in
-  if both_return then ctx.diverged <- true else emit_label ctx l_end;
+  if both_diverge then ctx.diverged <- true else emit_label ctx l_end;
   (match result with
    | Some r -> (Reg r, result_ty)
    | None -> (Imm "0", Sa_types.Void))
@@ -638,39 +650,122 @@ and lower_block_into ctx env (b : block) result result_ty =
       ()
   | None, Some _ ->
       (* Branch yields no value: acceptable only when the branch
-         definitely returns; otherwise the pre-initialised 0 would
-         silently invent a value. *)
-      if not (block_definitely_returns b) then
+         definitely diverges (return/panic/break/continue);
+         otherwise the pre-initialised 0 would silently invent a
+         value. *)
+      if not (block_diverges b) then
         err Sla_error.dummy_span
           "if branch used as a value must end with a tail expression or return"
   | None, None -> ()
 
-and block_definitely_returns (b : block) =
-  List.exists stmt_definitely_returns b.stmts
+(* A block diverges when control never falls through to whatever
+   follows it: a [return]/[panic]/[break]/[continue], or an [if]
+   whose branches all diverge.  Loops never diverge by this
+   analysis (conservative may-fall-through, matching the unit-3
+   prep ruling), so a function ending in a loop still needs a
+   [return] after it. *)
+and block_diverges (b : block) =
+  List.exists stmt_diverges b.stmts
   || (match b.tail with
       | Some { edesc = If_expr (_, t, Some el); _ } ->
-          block_definitely_returns t && block_definitely_returns el
+          block_diverges t && block_diverges el
       | Some { edesc = Call ("panic", _); _ } -> true
       | _ -> false)
 
-and stmt_definitely_returns (s : stmt) =
+and stmt_diverges (s : stmt) =
   match s.sdesc with
-  | Return _ -> true
+  | Return _ | Break | Continue -> true
   | Expr_stmt e ->
       (match e.edesc with
        | If_expr (_, t, Some el) ->
-           block_definitely_returns t && block_definitely_returns el
+           block_diverges t && block_diverges el
        | Call ("panic", _) -> true
        | _ -> false)
-  | Block_stmt b -> block_definitely_returns b
+  | Block_stmt b -> block_diverges b
   | _ -> false
+
+(* Names assigned inside [b] that resolve to bindings in [env]
+   (not shadowed by a [let] inside [b]): the loop-carried set.
+   These must be pinned to one slot before the loop head so back
+   edges observe current values. *)
+and collect_carried env (b : block) : string list =
+  let acc = ref [] in
+  let rec walk_block locals (b : block) =
+    let locals = List.fold_left walk_stmt locals b.stmts in
+    (match b.tail with Some e -> walk_expr locals e | None -> ())
+  and walk_stmt locals (s : stmt) =
+    match s.sdesc with
+    | Let (n, _, v) -> walk_expr locals v; n :: locals
+    | Assign (n, v) ->
+        walk_expr locals v;
+        if (not (List.mem n locals)) && List.mem_assoc n env
+           && not (List.mem n !acc)
+        then acc := n :: !acc;
+        locals
+    | Return (Some e) -> walk_expr locals e; locals
+    | Return None | Break | Continue -> locals
+    | Expr_stmt e -> walk_expr locals e; locals
+    | Block_stmt b -> walk_block locals b; locals
+    | While (c, b) -> walk_expr locals c; walk_block locals b; locals
+    | For (n, lo, hi, b) ->
+        walk_expr locals lo; walk_expr locals hi;
+        walk_block (n :: locals) b; locals
+  and walk_expr locals (e : expr) =
+    match e.edesc with
+    | If_expr (c, t, el) ->
+        walk_expr locals c;
+        walk_block locals t;
+        (match el with Some b -> walk_block locals b | None -> ())
+    | Binary (_, a, b) -> walk_expr locals a; walk_expr locals b
+    | Unary (_, e') -> walk_expr locals e'
+    | Call (_, args) -> List.iter (walk_expr locals) args
+    | _ -> ()
+  in
+  walk_block [] b;
+  !acc
+
+(* Mark the first (innermost) binding of each name in [names] as
+   pinned, keeping its current register as the loop slot. *)
+and pin_env env names =
+  let rec go seen = function
+    | [] -> []
+    | (n, (r, t, p)) :: rest ->
+        if List.mem n names && not (List.mem n seen)
+        then (n, (r, t, true)) :: go (n :: seen) rest
+        else (n, (r, t, p)) :: go seen rest
+  in
+  go [] env
+
+(* Whether [b] contains a [continue] targeting the loop whose body
+   [b] is (continues inside nested loops target those loops). *)
+and body_has_continue (b : block) : bool =
+  let rec in_block (b : block) =
+    List.exists in_stmt b.stmts
+    || (match b.tail with Some e -> in_expr e | None -> false)
+  and in_stmt (s : stmt) =
+    match s.sdesc with
+    | Continue -> true
+    | Block_stmt b -> in_block b
+    | Expr_stmt e -> in_expr e
+    | _ -> false
+  and in_expr (e : expr) =
+    match e.edesc with
+    | If_expr (_, t, el) ->
+        in_block t
+        || (match el with Some b -> in_block b | None -> false)
+    | Binary (_, a, b) -> in_expr a || in_expr b
+    | Unary (_, e') -> in_expr e'
+    | Call (_, args) -> List.exists in_expr args
+    | _ -> false
+  in
+  in_block b
 
 and lower_stmts ctx env stmts =
   let rec go env = function
     | [] -> (env, false)
     | s :: rest ->
-        let (env', returned) = lower_stmt ctx env s in
-        if returned then (env', true) else go env' rest
+        let (env', diverged) = lower_stmt ctx env s in
+        if diverged then (env', true) else go env' rest
   in
   go env stmts
 
@@ -690,7 +785,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
         (* String binding: the env reg is the [&SLA_STR_n] operand
            text itself; no SA instruction materialises it. *)
         let (text, _len) = string_operand ctx env value in
-        ((name, (text, ty)) :: env, false)
+        ((name, (text, ty, false)) :: env, false)
       end else begin
         ctx.reg_counter <- ctx.reg_counter + 1;
         let reg = Printf.sprintf "%s_%d" name ctx.reg_counter in
@@ -698,22 +793,34 @@ and lower_stmt ctx env (s : stmt) : env * bool =
          | Imm txt -> emit ctx (Printf.sprintf "%s = %s as %s" reg txt (ty_name ty))
          | Reg r ->
              if r <> reg then emit ctx (Printf.sprintf "%s = %s" reg r));
-        ((name, (reg, ty)) :: env, false)
+        ((name, (reg, ty, false)) :: env, false)
       end
   | Assign (name, value) ->
-      let (_old_reg, ty) = lookup_env s.sspan env name in
+      let (old_reg, ty, pinned) = lookup_env s.sspan env name in
       let (opnd, vty) = lower_expr ctx env ~expected:(Some ty) value in
       if vty <> ty then err s.sspan "assignment type mismatch";
       if ty = Sa_types.Ptr then begin
+        if ctx.loops <> [] then
+          err s.sspan
+            "assignment to a string variable inside a loop is not in \
+             the sla unit 3 subset";
         let (text, _len) = string_operand ctx env value in
-        ((name, (text, ty)) :: env, false)
+        ((name, (text, ty, false)) :: env, false)
+      end else if pinned then begin
+        (match opnd with
+         | Imm txt ->
+             emit ctx (Printf.sprintf "%s = %s as %s" old_reg txt (ty_name ty))
+         | Reg r ->
+             if r <> old_reg then
+               emit ctx (Printf.sprintf "%s = %s" old_reg r));
+        (env, false)
       end else begin
         ctx.reg_counter <- ctx.reg_counter + 1;
         let reg = Printf.sprintf "%s_%d" name ctx.reg_counter in
         (match opnd with
          | Imm txt -> emit ctx (Printf.sprintf "%s = %s as %s" reg txt (ty_name ty))
          | Reg r -> if r <> reg then emit ctx (Printf.sprintf "%s = %s" reg r));
-        ((name, (reg, ty)) :: env, false)
+        ((name, (reg, ty, false)) :: env, false)
       end
   | Return value ->
       (match (value, ctx.cur_ret) with
@@ -728,22 +835,113 @@ and lower_stmt ctx env (s : stmt) : env * bool =
       (env, true)
   | Expr_stmt e ->
       let (_opnd, _ty) = lower_expr ctx env ~expected:None e in
-      let returned =
-        match e.edesc with
-        | Call ("panic", _) -> true
-        | If_expr (_, t, Some el) ->
-            block_definitely_returns t && block_definitely_returns el
-        | _ -> false
-      in
-      (env, returned)
+      (env, stmt_diverges s)
   | Block_stmt b ->
-      let (env', returned) = lower_stmts ctx env b.stmts in
+      let (env', _diverged) = lower_stmts ctx env b.stmts in
       (match b.tail with
        | Some t ->
            let (_opnd, _ty) = lower_expr ctx env' ~expected:None t in
            ()
        | None -> ());
-      (env, returned)
+      (env, block_diverges b)
+  | While (cond, body) ->
+      let carried = collect_carried env body in
+      let env' = pin_env env carried in
+      let l_cond = fresh_label ctx "WHILE_COND" in
+      let l_body = fresh_label ctx "WHILE_BODY" in
+      let l_end = fresh_label ctx "WHILE_END" in
+      emit_label ctx l_cond;
+      let (oc, tc) = lower_expr ctx env' ~expected:(Some Sa_types.I1) cond in
+      if tc <> Sa_types.I1 && not (is_integer_ty tc) then
+        err cond.espan "while condition must be a bool";
+      let cc = ensure_reg ctx oc Sa_types.I32 in
+      emit_terminator ctx
+        (Printf.sprintf "br %s -> %s, %s" (operand_text cc) l_body l_end);
+      emit_label ctx l_body;
+      ctx.loops <- (l_end, l_cond) :: ctx.loops;
+      let (env'', _diverged) = lower_stmts ctx env' body.stmts in
+      ctx.loops <- List.tl ctx.loops;
+      (match body.tail with
+       | Some t ->
+           let (_opnd, _ty) = lower_expr ctx env'' ~expected:None t in
+           ()
+       | None -> ());
+      if not ctx.diverged then
+        emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
+      emit_label ctx l_end;
+      (env, false)
+  | For (name, lo, hi, body) ->
+      let ty =
+        match (static_ty ctx env lo, static_ty ctx env hi) with
+        | Some t, _ -> t
+        | None, Some t -> t
+        | None, None -> Sa_types.I32
+      in
+      if not (is_integer_ty ty) then
+        err s.sspan "for range bounds must be integers";
+      let (olo, tlo) = lower_expr ctx env ~expected:(Some ty) lo in
+      let (ohi, thi) = lower_expr ctx env ~expected:(Some ty) hi in
+      if tlo <> ty || thi <> ty then
+        err s.sspan "for range bound type mismatch";
+      ctx.reg_counter <- ctx.reg_counter + 1;
+      let slot = Printf.sprintf "%s_slot_%d" name ctx.reg_counter in
+      (match olo with
+       | Imm txt ->
+           emit ctx (Printf.sprintf "%s = %s as %s" slot txt (ty_name ty))
+       | Reg r -> emit ctx (Printf.sprintf "%s = %s" slot r));
+      let hi_reg = ensure_reg ctx ohi ty in
+      let carried = collect_carried env body in
+      let env' = pin_env env carried in
+      let l_cond = fresh_label ctx "FOR_COND" in
+      let l_body = fresh_label ctx "FOR_BODY" in
+      let l_step = fresh_label ctx "FOR_STEP" in
+      let l_end = fresh_label ctx "FOR_END" in
+      emit_label ctx l_cond;
+      let cmp = fresh_reg ctx in
+      let cmp_op = if is_signed_ty ty then "slt" else "ult" in
+      emit ctx
+        (Printf.sprintf "%s = %s %s, %s" cmp cmp_op slot
+           (operand_text hi_reg));
+      emit_terminator ctx
+        (Printf.sprintf "br %s -> %s, %s" cmp l_body l_end);
+      emit_label ctx l_body;
+      ctx.reg_counter <- ctx.reg_counter + 1;
+      let var_reg = Printf.sprintf "%s_%d" name ctx.reg_counter in
+      emit ctx (Printf.sprintf "%s = %s" var_reg slot);
+      let body_env = (name, (var_reg, ty, true)) :: env' in
+      ctx.loops <- (l_end, l_step) :: ctx.loops;
+      let (env'', _diverged) = lower_stmts ctx body_env body.stmts in
+      ctx.loops <- List.tl ctx.loops;
+      (match body.tail with
+       | Some t ->
+           let (_opnd, _ty) = lower_expr ctx env'' ~expected:None t in
+           ()
+       | None -> ());
+      let step_reachable = (not ctx.diverged) || body_has_continue body in
+      if not ctx.diverged then
+        emit_terminator ctx (Printf.sprintf "jmp %s" l_step);
+      if step_reachable then begin
+        emit_label ctx l_step;
+        let nxt = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = add %s, 1" nxt slot);
+        let wrapped = wrap ctx s.sspan (Reg nxt) ty in
+        emit ctx (Printf.sprintf "%s = %s" slot (operand_text wrapped));
+        emit_terminator ctx (Printf.sprintf "jmp %s" l_cond)
+      end;
+      emit_label ctx l_end;
+      (env, false)
+  | Break ->
+      (match ctx.loops with
+       | (l_break, _) :: _ ->
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_break);
+           (env, true)
+       | [] -> err s.sspan "break outside a loop")
+  | Continue ->
+      (match ctx.loops with
+       | (_, l_cont) :: _ ->
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_cont);
+           (env, true)
+       | [] -> err s.sspan "continue outside a loop")
 
 let lower_func ctx (f : func_decl) =
   check_lowerable_ty f.fspan f.ret_ty;
@@ -765,10 +963,10 @@ let lower_func ctx (f : func_decl) =
       (Printf.sprintf "@%s(%s) -> %s:\n" f.fname param_text (ty_name f.ret_ty));
     emit_label ctx "L_ENTRY";
     let env =
-      List.map (fun (p : param) -> (p.pname, (p.pname, p.pty))) f.params
+      List.map (fun (p : param) -> (p.pname, (p.pname, p.pty, false))) f.params
     in
-    let (env', returned) = lower_stmts ctx env f.body.stmts in
-    if not returned then begin
+    let (env', diverged) = lower_stmts ctx env f.body.stmts in
+    if not diverged then begin
       match (f.body.tail, f.ret_ty) with
       | Some t, ret when ret <> Sa_types.Void ->
           let (opnd, ty) = lower_expr ctx env' ~expected:(Some ret) t in
@@ -805,13 +1003,13 @@ let lower_test ctx (t : test_decl) =
   Buffer.add_string ctx.out
     (Printf.sprintf "@test \"%s\"() -> void:\n" escaped);
   emit_label ctx "L_ENTRY";
-  let (env', returned) = lower_stmts ctx [] t.tbody.stmts in
+  let (env', diverged) = lower_stmts ctx [] t.tbody.stmts in
   (match t.tbody.tail with
    | Some e ->
        let (_opnd, _ty) = lower_expr ctx env' ~expected:None e in
        ()
    | None -> ());
-  if not returned then emit_terminator ctx "return";
+  if not diverged then emit_terminator ctx "return";
   Buffer.add_char ctx.out '\n'
 
 let lower_program (prog : program) : string =
@@ -830,7 +1028,7 @@ let lower_program (prog : program) : string =
       cur_ret = Sa_types.Void; cur_fname = ""; diverged = false;
       consts = Hashtbl.create 16; const_order = [];
       str_info = Hashtbl.create 16;
-      need_print_extern = false; need_str_eq_helper = false }
+      need_print_extern = false; need_str_eq_helper = false; loops = [] }
   in
   List.iter
     (fun d ->
@@ -841,7 +1039,7 @@ let lower_program (prog : program) : string =
     prog.decls;
   let head = Buffer.create 1024 in
   Buffer.add_string head
-    "// generated by ocaml-sci sla frontend unit 2 (sla -> sa)\n";
+    "// generated by ocaml-sci sla frontend unit 3 (sla -> sa)\n";
   if ctx.need_print_extern then
     Buffer.add_string head
       "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n\n";

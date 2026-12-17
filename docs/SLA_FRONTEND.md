@@ -84,9 +84,51 @@ to a full pass (main exit 0, stdout `hello world`, `@test` ok) and
 keeps the unit-1 02/03/07 stripped-println arm as the regression
 arm, unchanged in caliber.
 
+## Unit 3 (this commit)
+
+Loops — `while`/`for` with `break`/`continue` (muse 60037):
+
+- `while cond { ... }`: the condition is re-evaluated at the loop
+  head each iteration.  `while let` patterns stay rejected.
+- `for i in lo..hi { ... }`: integer range, `hi` exclusive, no
+  step form (the referee grammar has none; `..=` and C-style
+  three-part heads are loud errors, as is `for` over collections).
+  Bounds are evaluated once before the loop; the counter lives in
+  its own SA slot and the loop variable is bound as a
+  per-iteration copy of the counter, matching the referee
+  codegen — assigning to the loop variable inside the body does
+  not steer iteration.  The loop variable shadows any outer
+  binding of the same name and goes out of scope at the loop end.
+- `break;` / `continue;` target the innermost enclosing loop
+  (labels are unsupported in SLA itself).  Outside a loop they
+  are loud errors.
+- Loop-carried variables (assigned in the body, resolving to an
+  outer binding) are pinned to a single SA slot before the loop
+  head, so back edges and the condition observe current values;
+  straight-line assignments keep the fresh-register form.
+  Assignment to a string variable inside a loop is rejected
+  (string values are compile-time literal bindings in this
+  subset).
+- Loops are conservatively may-fall-through for return analysis:
+  a non-void function whose body ends in a loop still needs a
+  `return` after it, even for `while true { return ...; }`.
+- do-while stays loudly rejected (not named by muse for this
+  unit).
+
+Verification: `test/test_sla.ml` flips the unit-1 "reject while
+loop" probe to a positive and adds loop execution cases (while
+sum/zero-iteration, break/continue semantics, for sum/break/
+continue/zero-range/negative-range, loop-variable copy and
+shadowing semantics, nested and deep breaks, loop-carried reads
+after the loop, body-`let` reset per iteration) plus negative
+probes (break/continue outside a loop, do-while, `..=`, `for`
+over a collection, `while let`, missing return after a loop,
+string assignment in a loop, float range bounds).  The referee
+differential extends the stripped-println arm to the loop demos
+04/05/32/147/202/48/146/161 with their `@test` bodies verbatim.
+
 ## Next units (planned)
 
-3. Loops (`while`, `for .. in` over ranges) with `break`/`continue`.
 4. `@import` resolution against `.sai`/`.sal` contracts; format
    `println` and the wider `sa_std` print surface.
 5. Structs/enums and field access; arrays/`Vec` surface.

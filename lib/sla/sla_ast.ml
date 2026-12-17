@@ -1,12 +1,14 @@
 (* SLA abstract syntax for the ocaml-sci SLA frontend.
 
-   Unit 1 scope (see docs/SLA_FRONTEND.md): integer/bool functions,
+   Unit 3 scope (see docs/SLA_FRONTEND.md): integer/bool functions,
    [let]/assignment/[return], [if]/[else] as statement and
-   expression, calls, [panic], [@import] records, [@test]
-   declarations and [extern fn] declarations.  Everything else in
-   the referee grammar (structs, enums, traits, generics, loops,
-   strings-as-values, ...) parses only where noted and is rejected
-   loudly by the parser or the lowering, never silently dropped. *)
+   expression, [while]/[for] loops with [break]/[continue], calls,
+   [panic], string literals with [println]/[str_eq], [@import]
+   records, [@test] declarations and [extern fn] declarations.
+   Everything else in the referee grammar (structs, enums, traits,
+   generics, do-while, strings-as-values, ...) parses only where
+   noted and is rejected loudly by the parser or the lowering,
+   never silently dropped. *)
 
 type ty = Sa_types.prim_type
 
@@ -41,6 +43,11 @@ and stmt_desc =
   | Return of expr option
   | Expr_stmt of expr
   | Block_stmt of block
+  | While of expr * block
+  | For of string * expr * expr * block
+      (* loop variable, range start, range end (exclusive), body *)
+  | Break
+  | Continue
 
 and block = { stmts : stmt list; tail : expr option }
 

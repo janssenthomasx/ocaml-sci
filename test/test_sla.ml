@@ -274,13 +274,120 @@ let test_frontend () =
      }\n"
     1;
   expect_sla_error "reject struct decl"
-    "struct Point { x: i32 }" "not in the sla unit 2 subset";
-  expect_sla_error "reject while loop"
-    "fn main() -> i32 { while true { }; return 0; }"
-    "not in the sla unit 2 subset";
+    "struct Point { x: i32 }" "not in the sla unit 3 subset";
+  expect_run "while true break"
+    "fn main() -> i32 { while true { break; }; return 0; }" 0;
+  expect_run "while sum 04"
+    "fn while_sum(limit: i32) -> i32 { let t: i32 = 0; let i: i32 = 0; \
+     while i < limit { t = t + i; i = i + 1; } return t; } \
+     fn main() -> i32 { return while_sum(10); }"
+    45;
+  expect_run "while zero iterations"
+    "fn main() -> i32 { let t = 7; let i = 0; while i < 0 { t = 1; i = i + 1; } return t; }"
+    7;
+  expect_run "while break continue 32"
+    "fn main() -> i32 { let i: i32 = 0; let t: i32 = 0; \
+     while true { if i >= 5 { break; }; \
+     if i % 2 == 0 { i = i + 1; continue; }; t = t + i; i = i + 1; } \
+     return t; }"
+    4;
+  expect_run "while continue 147"
+    "fn main() -> i32 { let i = 0; let t = 0; \
+     while i < 10 { i = i + 1; if i % 3 == 0 { continue; }; t = t + i; } \
+     return t; }"
+    37;
+  expect_run "for sum even 05"
+    "fn main() -> i32 { let t: i32 = 0; \
+     for i in 0..10 { if i % 2 == 0 { t = t + i; }; } return t; }"
+    20;
+  expect_run "for break 202"
+    "fn main() -> i32 { let s = 0; \
+     for i in 0..10 { if i == 5 { break; }; s = s + i; } return s; }"
+    10;
+  expect_run "for continue step runs"
+    "fn main() -> i32 { let s = 0; \
+     for i in 0..6 { if i % 2 == 0 { continue; }; s = s + i; } return s; }"
+    9;
+  expect_run "for zero range"
+    "fn main() -> i32 { let s = 3; for i in 5..5 { s = 9; } return s; }"
+    3;
+  expect_run "for negative range"
+    "fn main() -> i32 { let s = 0; for i in 0 - 3..2 { s = s + i; } return s; }"
+    (-5);
+  expect_run "for var assign does not steer iteration"
+    "fn main() -> i32 { let s = 0; \
+     for i in 0..3 { i = i + 10; s = s + i; } return s; }"
+    33;
+  expect_run "for var shadows outer"
+    "fn main() -> i32 { let i = 100; let s = 0; \
+     for i in 0..3 { s = s + i; } return s + i; }"
+    103;
+  expect_run "nested break 48"
+    "fn main() -> i32 { let t: i32 = 0; \
+     for i in 0..3 { for j in 0..3 { if j == 1 { break; }; t = t + 1; } } \
+     return t; }"
+    3;
+  expect_run "nested continue 146"
+    "fn main() -> i32 { let t = 0; let i = 0; \
+     while i < 4 { let j = 0; \
+     while j < 4 { if (i + j) % 2 == 0 { j = j + 1; continue; }; \
+     t = t + 1; j = j + 1; } i = i + 1; } return t; }"
+    8;
+  expect_run "deep break 161"
+    "fn main() -> i32 { let t = 0; let i = 0; \
+     while i < 5 { let j = 0; \
+     while j < 5 { let k = 0; \
+     while k < 5 { if k == 2 { break; }; t = t + 1; k = k + 1; } \
+     if j == 3 { break; }; j = j + 1; } i = i + 1; } return t; }"
+    40;
+  expect_run "loop carried read after loop"
+    "fn main() -> i32 { let i = 0; while i < 7 { i = i + 2; } return i; }"
+    8;
+  expect_run "loop body let resets each iteration"
+    "fn main() -> i32 { let t = 0; let i = 0; \
+     while i < 3 { let x = i * 10; t = t + x; i = i + 1; } return t; }"
+    30;
+  expect_run "return inside loop"
+    "fn f() -> i32 { let i = 0; while true { if i == 3 { return i; }; i = i + 1; } return 0; } \
+     fn main() -> i32 { return f(); }"
+    3;
+  expect_run "while compound assign"
+    "fn main() -> i32 { let t = 0; let i = 0; \
+     while i < 5 { t += i; i += 1; } return t; }"
+    10;
+  expect_tests_pass "loop @test shape"
+    "fn main() -> i32 { return 0; }\n\
+     @test \"loops\"() { let s = 0; for i in 0..4 { s = s + i; } \
+     if s != 6 { panic(9001); }; }\n"
+    1;
+  expect_sla_error "reject break outside loop"
+    "fn main() -> i32 { break; return 0; }" "break outside a loop";
+  expect_sla_error "reject continue outside loop"
+    "fn main() -> i32 { continue; return 0; }" "continue outside a loop";
+  expect_sla_error "reject do-while loop"
+    "fn main() -> i32 { do { } while true; return 0; }"
+    "do-while loops";
+  expect_sla_error "reject inclusive range"
+    "fn main() -> i32 { for i in 0..=3 { } return 0; }"
+    "inclusive ranges";
+  expect_sla_error "reject for over collection"
+    "fn main() -> i32 { for x in xs { } return 0; }"
+    "for over collections";
+  expect_sla_error "reject while-let"
+    "fn main() -> i32 { while let x = 1 { } return 0; }"
+    "while-let patterns";
+  expect_sla_error "reject loop missing return"
+    "fn f() -> i32 { while true { break; } } fn main() -> i32 { return f(); }"
+    "without returning";
+  expect_sla_error "reject string assign in loop"
+    "fn main() -> i32 { let s = \"a\"; while true { s = \"b\"; break; } return 0; }"
+    "string variable";
+  expect_sla_error "reject for float bounds"
+    "fn main() -> i32 { for i in 0.0..3 { } return 0; }"
+    "for range bounds must be integers";
   expect_sla_error "reject float value"
     "fn main() -> i32 { let x = 1.5; return 0; }"
-    "not in the sla unit 2 subset";
+    "not in the sla unit 3 subset";
   expect_sla_error "reject println non-string"
     "fn main() -> i32 { println(42); return 0; }"
     "string";
@@ -298,10 +405,10 @@ let test_frontend () =
     "str_eq";
   expect_sla_error "reject string parameter"
     "fn f(s: string) -> i32 { return 0; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 2 subset";
+    "not in the sla unit 3 subset";
   expect_sla_error "reject string return"
     "fn f() -> string { return \"x\"; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 2 subset";
+    "not in the sla unit 3 subset";
   expect_sla_error "reject undefined call"
     "fn main() -> i32 { nosuchfn(1); return 0; }"
     "undefined function";
@@ -313,7 +420,7 @@ let test_frontend () =
     "fn main() -> i32 { let x: i32 = true; return x; }" "annotated";
   expect_sla_error "reject borrow param"
     "fn f(&x: i32) -> i32 { return x; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 2 subset"
+    "not in the sla unit 3 subset"
 
 (* ------------------------------------------------------------------ *)
 (* Differential driver modes                                          *)
