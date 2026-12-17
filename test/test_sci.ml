@@ -25342,8 +25342,9 @@ let test_dynamic_link () =
 (* U5 quic loader: dynamic ASM dlopens the four libraries
    independently (61 symbols all-or-nothing per library), caps
    booleans are real, the first missing library is named with its
-   apt package, and supported/protocolMachine stay false until the
-   U6 protocol machine.  Static output keeps the probe caps. *)
+   apt package, and supported/protocolMachine stay false until
+   HTTP/3 lands (U6a raw machine alone does not flip them).
+   Static output keeps the probe caps. *)
 let test_quic_dynamic_loader () =
   let src =
     "@extern sa_std_quic_supported(&out: ptr) -> i32\n" ^
@@ -25436,7 +25437,7 @@ let test_quic_dynamic_loader () =
     Sys.file_exists ngtcp2
     && Sys.file_exists "/lib/x86_64-linux-gnu/libnghttp3.so.3"
   in
-  report "quic dyn caps real booleans, supported pending U6"
+  report "quic dyn caps real booleans, supported pending http3"
     (rc = 0
      && Util.contains present "\"supported\":false"
      && Util.contains present "\"protocolMachine\":false"
@@ -25444,9 +25445,621 @@ let test_quic_dynamic_loader () =
          then Util.contains present "\"ngtcp2\":true"
               && Util.contains present "\"nghttp3\":true"
               && Util.contains present "\"gnutls\":true"
-              && Util.contains present "ASM protocol machine pending"
+              && Util.contains present
+                   "ASM raw QUIC machine available, HTTP/3 pending"
          else Util.contains present "missing lib"))
     (Printf.sprintf "rc=%d out=[%s]" rc present)
+
+
+(* U6a raw QUIC machine in dynamic ASM: registry/endpoint,
+   server listen/poll/accept, client connect, handshake and
+   stream ping/pong loopback in one SA program, plus bogus
+   handle and double-destroy checks.  supported stays 0 (HTTP/3
+   pending).  Missing-library leg keeps the apt hint and the
+   interp validation order (invalid args -22 before -1). *)
+let test_quic_dynamic_loopback () =
+  let dir = Filename.temp_file "qdynlb" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o700;
+  let assemble_and_run tag asm env =
+    let spath = Filename.concat dir (tag ^ ".s") in
+    let oc = open_out spath in
+    output_string oc asm;
+    close_out oc;
+    let rc =
+      Sys.command
+        (Printf.sprintf
+           "as -o %s %s && ld -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -o %s %s -lc && %s timeout 30 %s > %s 2>%s"
+           (Filename.quote (Filename.concat dir (tag ^ ".o")))
+           (Filename.quote spath)
+           (Filename.quote (Filename.concat dir tag))
+           (Filename.quote (Filename.concat dir (tag ^ ".o")))
+           env
+           (Filename.quote (Filename.concat dir tag))
+           (Filename.quote (Filename.concat dir (tag ^ ".out")))
+           (Filename.quote (Filename.concat dir (tag ^ ".err"))))
+    in
+    let out =
+      try
+        let ic = open_in (Filename.concat dir (tag ^ ".out")) in
+        let b = really_input_string ic (in_channel_length ic) in
+        close_in ic; b
+      with _ -> ""
+    in
+    (rc, out)
+  in
+  (* missing-library leg *)
+  let missing_src =
+    "@const HOST = utf8:\"127.0.0.1\"\n" ^
+    "@const CERT = utf8:\"cert.pem\"\n" ^
+    "@extern sa_std_quic_supported(&out: ptr) -> i32\n" ^
+    "@extern sa_std_quic_capabilities_json(&out: ptr) -> i32\n" ^
+    "@extern sa_std_quic_buffer_data(h: u64) -> ptr\n" ^
+    "@extern sa_std_quic_buffer_len(h: u64) -> u64\n" ^
+    "@extern sa_std_quic_buffer_free(h: u64) -> i32\n" ^
+    "@extern sa_std_quic_endpoint_create(&out_handle: ptr) -> i32\n" ^
+    "@extern sa_std_quic_client_connect(endpoint: u64, &host: ptr, host_len: u64, port: u32, &server_name: ptr, server_name_len: u64, &ca_file: ptr, ca_file_len: u64, &alpn: ptr, alpn_len: u64, &out_conn: ptr) -> i32\n" ^
+    "@extern sa_std_quic_server_listen(endpoint: u64, port: u32, &cert_file: ptr, cert_file_len: u64, &key_file: ptr, key_file_len: u64) -> i32\n" ^
+    "@extern sa_std_quic_stream_open(conn: u64, &out_stream_id: ptr) -> i32\n" ^
+    "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n" ^
+    "@const NL = utf8:\"\\n\"\n" ^
+    "@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n" ^
+    "@ffi_wrapper main() -> i32:\nL_ENTRY:\n    cnt = 0\n    tmp = alloc 8\n" ^
+    "    r = call @sa_std_quic_supported(&tmp)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n" ^
+    "    v = load tmp+0 as u32\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n" ^
+    "    r = call @sa_std_quic_endpoint_create(&tmp)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    !r\n" ^
+    "    v = load tmp+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n" ^
+    "    r = call @sa_std_quic_client_connect(0, &HOST, 9, 443, &HOST, 0, &HOST, 0, &HOST, 0, &tmp)\n    c = call @chk(r, -1)\n    cnt = add cnt, c\n    !c\n    !r\n" ^
+    "    r = call @sa_std_quic_client_connect(0, &HOST, 9, 0, &HOST, 0, &HOST, 0, &HOST, 0, &tmp)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n" ^
+    "    r = call @sa_std_quic_server_listen(5, 443, &CERT, 8, &CERT, 8)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n" ^
+    "    r = call @sa_std_quic_stream_open(5, &tmp)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n" ^
+    "    v = load tmp+0 as i64\n    c = call @chk(v, -1)\n    cnt = add cnt, c\n    !c\n    !v\n" ^
+    "    r = call @sa_std_quic_capabilities_json(&tmp)\n    !r\n" ^
+    "    h = load tmp+0 as u64\n    p = call @sa_std_quic_buffer_data(h)\n    n = call @sa_std_quic_buffer_len(h)\n" ^
+    "    call @sa_print_bytes(&p, n)\n    call @sa_print_bytes(&NL, 1)\n    !p\n    !n\n" ^
+    "    r = call @sa_std_quic_buffer_free(h)\n    !r\n    !h\n    !tmp\n    return cnt\n"
+  in
+  let mm = Compile.load_source ~filename:"<qdynlb-missing>" missing_src in
+  ignore (Compile.verify mm);
+  let missing_dyn = Emit_asm.emit_asm ~link:Emit_asm.Dynamic mm in
+  let (rc, out) =
+    assemble_and_run "qmissing" missing_dyn
+      "SA_QUIC_LIB_DIR=/nonexistent-bear-quic"
+  in
+  report "quic dyn missing lib machine codes + apt hint"
+    (rc = 9
+     && Util.contains out "\"supported\":false"
+     && Util.contains out
+          "missing libngtcp2.so.9 (apt install libngtcp2-9)")
+    (Printf.sprintf "rc=%d out=[%s]" rc out);
+  if not (Quic.supported ()) then
+    report "quic dyn loopback" false "libraries missing"
+  else
+    match quic_cert_pair () with
+    | None -> report "quic dyn loopback" false "cert gen failed"
+    | Some (cert, key) ->
+        let port = quic_free_port () in
+        let src =
+          Printf.sprintf
+            {|
+@const CERT = utf8:"%s"
+@const KEY = utf8:"%s"
+@const HOST = utf8:"127.0.0.1"
+@const SNI = utf8:"localhost"
+@const ALPN = utf8:"h3"
+@const PING = utf8:"ping-quic"
+@const PONG = utf8:"pong-quic"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_quic_supported(&out: ptr) -> i32
+@extern sa_std_quic_endpoint_create(&out_handle: ptr) -> i32
+@extern sa_std_quic_endpoint_destroy(endpoint: u64) -> i32
+@extern sa_std_quic_client_connect(endpoint: u64, &host: ptr, host_len: u64, port: u32, &server_name: ptr, server_name_len: u64, &ca_file: ptr, ca_file_len: u64, &alpn: ptr, alpn_len: u64, &out_conn: ptr) -> i32
+@extern sa_std_quic_server_listen(endpoint: u64, port: u32, &cert_file: ptr, cert_file_len: u64, &key_file: ptr, key_file_len: u64) -> i32
+@extern sa_std_quic_server_poll(endpoint: u64, timeout_ms: u32) -> i32
+@extern sa_std_quic_server_accept(endpoint: u64, &out_conn: ptr) -> i32
+@extern sa_std_quic_conn_poll(conn: u64, timeout_ms: u32) -> i32
+@extern sa_std_quic_conn_handshake_completed(conn: u64, &out_done: ptr) -> i32
+@extern sa_std_quic_conn_close(conn: u64) -> i32
+@extern sa_std_quic_stream_open(conn: u64, &out_stream_id: ptr) -> i32
+@extern sa_std_quic_stream_write(conn: u64, stream_id: i64, &data: ptr, data_len: u64, fin: u32, &out_written: ptr) -> i32
+@extern sa_std_quic_stream_read(conn: u64, stream_id: i64, &out: ptr, out_cap: u64, &out_read: ptr, &out_fin: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    ep = alloc 8
+    cep = alloc 8
+    conn = alloc 8
+    server = alloc 8
+    sid = alloc 8
+    tmp = alloc 8
+    tmp2 = alloc 8
+    fin = alloc 8
+    i_slot = alloc 8
+    flag = alloc 8
+    buf = alloc 64
+    store server+0, 0 as i64
+    store flag+0, 0 as i64
+    r = call @sa_std_quic_supported(&tmp)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load tmp+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_quic_endpoint_create(&tmp)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load tmp+0 as i64
+    c = ne v, 0
+    cnt = add cnt, c
+    !c
+    store ep+0, v as i64
+    !v
+    r = call @sa_std_quic_endpoint_create(&tmp)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load tmp+0 as i64
+    store cep+0, v as i64
+    !v
+    v = load ep+0 as i64
+    r = call @sa_std_quic_server_listen(v, %d, &CERT, %d, &KEY, %d)
+    !v
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load cep+0 as i64
+    r = call @sa_std_quic_client_connect(v, &HOST, 9, %d, &SNI, 9, &CERT, %d, &ALPN, 2, &tmp)
+    !v
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load tmp+0 as i64
+    c = ne v, 0
+    cnt = add cnt, c
+    !c
+    store conn+0, v as i64
+    !v
+    r = call @sa_std_quic_endpoint_destroy(5)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_std_quic_conn_poll(5, 0)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_std_quic_stream_open(5, &tmp)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load tmp+0 as i64
+    c = call @chk(v, -1)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_quic_conn_handshake_completed(5, &tmp)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load cep+0 as i64
+    r = call @sa_std_quic_server_accept(v, &tmp)
+    !v
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_std_quic_client_connect(0, &HOST, 9, 0, &HOST, 0, &HOST, 0, &HOST, 0, &tmp)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load tmp+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_std_quic_stream_write(5, 0, &PING, 9, 1, &tmp)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load tmp+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    store i_slot+0, 0 as i64
+    store flag+0, 0 as i64
+    jmp L_HS_HEAD
+L_HS_HEAD:
+    i = load i_slot+0 as i64
+    cond = uge i, 600
+    br cond -> L_HS_EXIT, L_HS_BODY
+L_HS_BODY:
+    !cond
+    !i
+    v = load ep+0 as i64
+    r = call @sa_std_quic_server_poll(v, 2)
+    !v
+    !r
+    v = load conn+0 as i64
+    r = call @sa_std_quic_conn_poll(v, 2)
+    !v
+    !r
+    v = load server+0 as i64
+    cond2 = eq v, 0
+    !v
+    br cond2 -> L_HS_ACCEPT, L_HS_SRV_POLL
+L_HS_ACCEPT:
+    !cond2
+    v = load ep+0 as i64
+    r = call @sa_std_quic_server_accept(v, &tmp)
+    !v
+    cond3 = eq r, 0
+    !r
+    br cond3 -> L_HS_GOT, L_HS_CHECK
+L_HS_GOT:
+    !cond3
+    v = load tmp+0 as i64
+    store server+0, v as i64
+    !v
+    jmp L_HS_CHECK
+L_HS_SRV_POLL:
+    !cond2
+    v = load server+0 as i64
+    r = call @sa_std_quic_conn_poll(v, 0)
+    !v
+    !r
+    jmp L_HS_CHECK
+L_HS_CHECK:
+    v = load conn+0 as i64
+    r = call @sa_std_quic_conn_handshake_completed(v, &tmp)
+    !v
+    !r
+    store tmp2+0, 0 as i64
+    v = load server+0 as i64
+    cond2 = eq v, 0
+    br cond2 -> L_HS_NO_SRV, L_HS_SRV_HS
+L_HS_NO_SRV:
+    !cond2
+    !v
+    jmp L_HS_EVAL
+L_HS_SRV_HS:
+    !cond2
+    r = call @sa_std_quic_conn_handshake_completed(v, &tmp2)
+    !v
+    !r
+    jmp L_HS_EVAL
+L_HS_EVAL:
+    x = load tmp+0 as u32
+    y = load tmp2+0 as u32
+    a = eq x, 1
+    b = eq y, 1
+    cond = and a, b
+    !a
+    !b
+    !x
+    !y
+    br cond -> L_HS_DONE, L_HS_NEXT
+L_HS_DONE:
+    !cond
+    store flag+0, 1 as i64
+    jmp L_HS_END
+L_HS_NEXT:
+    !cond
+    i = load i_slot+0 as i64
+    i2 = add i, 1
+    store i_slot+0, i2 as i64
+    !i2
+    !i
+    jmp L_HS_HEAD
+L_HS_EXIT:
+    !cond
+    !i
+    jmp L_HS_END
+L_HS_END:
+    v = load flag+0 as i64
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load conn+0 as i64
+    r = call @sa_std_quic_stream_open(v, &tmp)
+    !v
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load tmp+0 as i64
+    store sid+0, v as i64
+    !v
+    v = load conn+0 as i64
+    w = load sid+0 as i64
+    r = call @sa_std_quic_stream_write(v, w, &PING, 9, 1, &tmp)
+    !v
+    !w
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load tmp+0 as i64
+    c = call @chk(v, 9)
+    cnt = add cnt, c
+    !c
+    !v
+    store i_slot+0, 0 as i64
+    store flag+0, 0 as i64
+    jmp L_SR_HEAD
+L_SR_HEAD:
+    i = load i_slot+0 as i64
+    cond = uge i, 600
+    br cond -> L_SR_EXIT, L_SR_BODY
+L_SR_BODY:
+    !cond
+    !i
+    v = load ep+0 as i64
+    r = call @sa_std_quic_server_poll(v, 2)
+    !v
+    !r
+    v = load conn+0 as i64
+    r = call @sa_std_quic_conn_poll(v, 2)
+    !v
+    !r
+    v = load server+0 as i64
+    r = call @sa_std_quic_conn_poll(v, 0)
+    !v
+    !r
+    v = load server+0 as i64
+    w = load sid+0 as i64
+    r = call @sa_std_quic_stream_read(v, w, &buf, 64, &tmp, &fin)
+    !v
+    !w
+    a = eq r, 0
+    !r
+    x = load tmp+0 as i64
+    b = eq x, 9
+    !x
+    y = load fin+0 as u32
+    c2 = eq y, 1
+    !y
+    cond = and a, b
+    cond = and cond, c2
+    !a
+    !b
+    !c2
+    br cond -> L_SR_BYTES, L_SR_NEXT
+L_SR_BYTES:
+    !cond
+    v = load buf+0 as u8
+    a = eq v, 112
+    !v
+    v = load buf+8 as u8
+    b = eq v, 99
+    !v
+    cond = and a, b
+    !a
+    !b
+    br cond -> L_SR_DONE, L_SR_NEXT
+L_SR_DONE:
+    !cond
+    store flag+0, 1 as i64
+    jmp L_SR_END
+L_SR_NEXT:
+    !cond
+    i = load i_slot+0 as i64
+    i2 = add i, 1
+    store i_slot+0, i2 as i64
+    !i2
+    !i
+    jmp L_SR_HEAD
+L_SR_EXIT:
+    !cond
+    !i
+    jmp L_SR_END
+L_SR_END:
+    v = load flag+0 as i64
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load server+0 as i64
+    w = load sid+0 as i64
+    r = call @sa_std_quic_stream_write(v, w, &PONG, 9, 1, &tmp)
+    !v
+    !w
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load tmp+0 as i64
+    c = call @chk(v, 9)
+    cnt = add cnt, c
+    !c
+    !v
+    store i_slot+0, 0 as i64
+    store flag+0, 0 as i64
+    jmp L_CR_HEAD
+L_CR_HEAD:
+    i = load i_slot+0 as i64
+    cond = uge i, 600
+    br cond -> L_CR_EXIT, L_CR_BODY
+L_CR_BODY:
+    !cond
+    !i
+    v = load ep+0 as i64
+    r = call @sa_std_quic_server_poll(v, 2)
+    !v
+    !r
+    v = load server+0 as i64
+    r = call @sa_std_quic_conn_poll(v, 0)
+    !v
+    !r
+    v = load conn+0 as i64
+    r = call @sa_std_quic_conn_poll(v, 2)
+    !v
+    !r
+    v = load conn+0 as i64
+    w = load sid+0 as i64
+    r = call @sa_std_quic_stream_read(v, w, &buf, 64, &tmp, &fin)
+    !v
+    !w
+    a = eq r, 0
+    !r
+    x = load tmp+0 as i64
+    b = eq x, 9
+    !x
+    y = load fin+0 as u32
+    c2 = eq y, 1
+    !y
+    cond = and a, b
+    cond = and cond, c2
+    !a
+    !b
+    !c2
+    br cond -> L_CR_BYTES, L_CR_NEXT
+L_CR_BYTES:
+    !cond
+    v = load buf+0 as u8
+    a = eq v, 112
+    !v
+    v = load buf+8 as u8
+    b = eq v, 99
+    !v
+    cond = and a, b
+    !a
+    !b
+    br cond -> L_CR_DONE, L_CR_NEXT
+L_CR_DONE:
+    !cond
+    store flag+0, 1 as i64
+    jmp L_CR_END
+L_CR_NEXT:
+    !cond
+    i = load i_slot+0 as i64
+    i2 = add i, 1
+    store i_slot+0, i2 as i64
+    !i2
+    !i
+    jmp L_CR_HEAD
+L_CR_EXIT:
+    !cond
+    !i
+    jmp L_CR_END
+L_CR_END:
+    v = load flag+0 as i64
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load conn+0 as i64
+    r = call @sa_std_quic_conn_close(v)
+    !v
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load server+0 as i64
+    r = call @sa_std_quic_conn_close(v)
+    !v
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load ep+0 as i64
+    r = call @sa_std_quic_endpoint_destroy(v)
+    !v
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load cep+0 as i64
+    r = call @sa_std_quic_endpoint_destroy(v)
+    !v
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load ep+0 as i64
+    r = call @sa_std_quic_endpoint_destroy(v)
+    !v
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load conn+0 as i64
+    r = call @sa_std_quic_conn_close(v)
+    !v
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    !ep
+    !cep
+    !conn
+    !server
+    !sid
+    !tmp
+    !tmp2
+    !fin
+    !i_slot
+    !flag
+    !buf
+    done = eq cnt, 32
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+            cert key port (String.length cert) (String.length key) port
+            (String.length cert)
+        in
+        let m = Compile.load_source ~filename:"<qdynlb>" src in
+        ignore (Compile.verify m);
+        let static_asm = Emit_asm.emit_asm m in
+        check "quic dyn loopback static probe unchanged"
+          (not (Util.contains static_asm "sa_quic_state")
+           && Util.contains static_asm
+                "sa_std_quic_endpoint_create:\n    jmp .Lpf_ctor_rdi");
+        let dyn = Emit_asm.emit_asm ~link:Emit_asm.Dynamic m in
+        check "quic dyn loopback machine emitted"
+          (Util.contains dyn ".Lq_flush_writes:"
+           && Util.contains dyn "sa_quic_state: .skip 1712");
+        let (rc, out) =
+          assemble_and_run "qloopback" dyn "SA_QUIC_LIB_DIR="
+        in
+        report "quic dyn loopback handshake stream echo"
+          (rc = 0 && out = "ok\n")
+          (Printf.sprintf "rc=%d out=[%s] port=%d" rc out port)
 
 
 (* Fn-size guard sci policy (komodo relay 60217): warn >2000,
@@ -25618,6 +26231,7 @@ let () =
   test_http3_loopback ();
   test_dynamic_link ();
   test_quic_dynamic_loader ();
+  test_quic_dynamic_loopback ();
   test_fn_size_and_oom ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1

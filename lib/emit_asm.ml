@@ -83501,8 +83501,10 @@ end;
     e "    jz .Lpf_bad22";
     e "    mov qword ptr [rdi], 0";
     e "    jmp .Lpf_unsup";
+    if not dynamic then begin
     e "sa_std_quic_endpoint_create:";
-    e "    jmp .Lpf_ctor_rdi";
+    e "    jmp .Lpf_ctor_rdi"
+    end;
     e "sa_std_http3_session_create:";
     e "    jmp .Lpf_ctor_rdi";
     (* dtls B1: ctx create/free real (reuse .Lsv_create flags=0:
@@ -83585,12 +83587,14 @@ end;
     e "    pop r12";
     e "    pop rbx";
     e "    ret";
+    if not dynamic then begin
     e "sa_std_quic_client_connect:";
     e "    mov rax, [rsp+40]";
     e "    test rax, rax";
     e "    jz .Lpf_bad22";
     e "    mov qword ptr [rax], 0";
-    e "    jmp .Lpf_unsup";
+    e "    jmp .Lpf_unsup"
+    end;
     e "sa_std_dtls_server_ctx_free:";
     e "    test rdi, rdi";
     e "    jz .Lpf_ok0";
@@ -83625,12 +83629,15 @@ end;
     e "    test rdi, rdi";
     e "    jz .Lpf_ok0";
     e "    jmp .Lpf_bad22";
+    if not dynamic then begin
     e "sa_std_quic_endpoint_destroy:";
     e "    jmp .Lpf_destroy";
     e "sa_std_quic_conn_close:";
-    e "    jmp .Lpf_destroy";
+    e "    jmp .Lpf_destroy"
+    end;
     e "sa_std_http3_session_destroy:";
     e "    jmp .Lpf_destroy";
+    if not dynamic then begin
     e "sa_std_quic_server_accept:";
     e "    test rsi, rsi";
     e "    jz .Lpf_bad22";
@@ -83647,11 +83654,13 @@ end;
     e "sa_std_quic_server_poll:";
     e "    jmp .Lpf_bad22";
     e "sa_std_quic_conn_handshake_completed:";
-    e "    jmp .Lpf_bad22";
+    e "    jmp .Lpf_bad22"
+    end;
     e "sa_std_http3_request_field:";
     e "    jmp .Lpf_bad22";
     e "sa_std_http3_submit_response:";
     e "    jmp .Lpf_bad22";
+    if not dynamic then begin
     e "sa_std_quic_conn_poll:";
     e "    test rdi, rdi";
     e "    jz .Lpf_bad22";
@@ -83667,7 +83676,8 @@ end;
     e "    test r9, r9";
     e "    jz .Lpf_bad22";
     e "    mov qword ptr [r9], 0";
-    e "    jmp .Lpf_bad22";
+    e "    jmp .Lpf_bad22"
+    end;
     e ".Lpf_stream_read_common:";
     e "    test r8, r8";
     e "    jz .Lpf_sr_bad22";
@@ -83683,13 +83693,15 @@ end;
     e ".Lpf_sr_bad22:";
     e "    mov rax, -22";
     e "    ret";
+    if not dynamic then begin
     e "sa_std_quic_stream_read:";
     e "    call .Lpf_stream_read_common";
     e "    test rax, rax";
     e "    jnz .Lpf_sr_ret";
     e "    mov rax, -11";
     e ".Lpf_sr_ret:";
-    e "    ret";
+    e "    ret"
+    end;
     e "sa_std_http3_stream_read:";
     e "    call .Lpf_stream_read_common";
     e "    jmp .Lpf_bad22";
@@ -119662,6 +119674,13 @@ end;
           [ "sa_keyring_available"; "sa_keyring_set"; "sa_keyring_get";
             "sa_keyring_remove"; "sa_std_quic_supported";
             "sa_std_http3_supported"; "sa_std_quic_capabilities_json";
+            "sa_std_quic_endpoint_create"; "sa_std_quic_endpoint_destroy";
+            "sa_std_quic_client_connect"; "sa_std_quic_server_listen";
+            "sa_std_quic_server_poll"; "sa_std_quic_server_accept";
+            "sa_std_quic_conn_poll";
+            "sa_std_quic_conn_handshake_completed";
+            "sa_std_quic_conn_close"; "sa_std_quic_stream_open";
+            "sa_std_quic_stream_write"; "sa_std_quic_stream_read";
             "sa_ts_available"; "sa_ts_parser_new"; "sa_ts_parser_free";
             "sa_ts_parser_set_language"; "sa_ts_parse"; "sa_ts_tree_free";
             "sa_ts_tree_root"; "sa_ts_tree_sexp"; "sa_ts_node_free";
@@ -119686,7 +119705,14 @@ end;
   if dynamic
      && List.exists (fun n -> declared n && not (defined n))
           [ "sa_std_quic_supported"; "sa_std_http3_supported";
-            "sa_std_quic_capabilities_json" ]
+            "sa_std_quic_capabilities_json";
+            "sa_std_quic_endpoint_create"; "sa_std_quic_endpoint_destroy";
+            "sa_std_quic_client_connect"; "sa_std_quic_server_listen";
+            "sa_std_quic_server_poll"; "sa_std_quic_server_accept";
+            "sa_std_quic_conn_poll";
+            "sa_std_quic_conn_handshake_completed";
+            "sa_std_quic_conn_close"; "sa_std_quic_stream_open";
+            "sa_std_quic_stream_write"; "sa_std_quic_stream_read" ]
   then Dyn_loader_asm.emit_quic_dynamic e;
   if dynamic
      && List.exists (fun n -> declared n && not (defined n))
@@ -129321,7 +129347,7 @@ let emit_asm ?(link = Static) m =
   e "    .globl sa_heap";
   e "sa_heap: .skip SA_HEAP_BYTES";
   if dynamic then e "sa_kr_state: .skip 64";
-  if dynamic then e "sa_quic_state: .skip 1664";
+  if dynamic then e "sa_quic_state: .skip 1712";
   if dynamic then e "sa_quic_syms: .skip 488";
   if dynamic then e "sa_ts_state: .skip 384";
   e "sa_pg_conns: .skip 4096";
