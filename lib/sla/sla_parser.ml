@@ -21,6 +21,10 @@ type state = {
   mutable pos : int;
   struct_names : string list;
   enum_names : string list;
+  generic_fn_names : string list;
+  (* type parameters of the generic declaration currently
+     being parsed (unit 13); empty outside one *)
+  mutable tparams : string list;
   (* (enum, variant, payload kind) from the token pre-scan;
      a fieldless variant must not swallow a following [{]
      (e.g. an [if] block after [e == E::A]). *)
@@ -140,6 +144,22 @@ let parse_array_len st =
         (Printf.sprintf "expected an array length, found %s"
            (Sla_lexer.describe (cur st)))
 
+(* Consume the closing [>] of a generic argument list.  The
+   lexer folds [>>] into one token; split it so nested
+   applications ([Vec<Vec<T>>], [Option<Vec<T>>]) close one
+   bracket at a time. *)
+let expect_gt st what =
+  match kind st with
+  | Sla_lexer.Symbol Sla_lexer.Greater_than -> advance st
+  | Sla_lexer.Symbol Sla_lexer.Greater_greater ->
+      st.toks.(st.pos) <-
+        { (cur st) with
+          Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Greater_than }
+  | _ ->
+      err st
+        (Printf.sprintf "expected '>' after %s, found %s" what
+           (Sla_lexer.describe (cur st)))
+
 let rec parse_ty st =
   match kind st with
   | Sla_lexer.Ident "Vec" ->
@@ -148,21 +168,7 @@ let rec parse_ty st =
        | Sla_lexer.Symbol Sla_lexer.Less_than ->
            advance st;
            let elem = parse_ty st in
-           (* The lexer folds [>>] into one token; split it so
-              nested [Vec<Vec<T>>] closes one bracket at a
-              time. *)
-           (match kind st with
-            | Sla_lexer.Symbol Sla_lexer.Greater_than -> advance st
-            | Sla_lexer.Symbol Sla_lexer.Greater_greater ->
-                st.toks.(st.pos) <-
-                  { (cur st) with
-                    Sla_lexer.kind =
-                      Sla_lexer.Symbol Sla_lexer.Greater_than }
-            | _ ->
-                err st
-                  (Printf.sprintf
-                     "expected '>' after Vec element type, found %s"
-                     (Sla_lexer.describe (cur st))));
+           expect_gt st "Vec element type";
            Vec_ty elem
        | _ ->
            err st
@@ -173,21 +179,41 @@ let rec parse_ty st =
       (match prim_of_name name with
        | Some t -> Prim t
        | None ->
-           (match kind st with
-            | Sla_lexer.Symbol Sla_lexer.Less_than ->
-                unsupported st
-                  (Printf.sprintf "generic types (%s<...>)" name)
-            | _ ->
-                if List.mem name st.struct_names then Struct_ty name
-                else if List.mem name st.enum_names then Enum_ty name
-                else
-                  err st
-                    (Printf.sprintf
-                       "type '%s' is not declared in this program \
-                        (sla unit 8 types are integer/bool/void, \
-                        fixed arrays, Vec<T>, and declared \
-                        struct/enum types)"
-                       name)))
+           if List.mem name st.tparams then Ty_var name
+           else
+             (match kind st with
+              | Sla_lexer.Symbol Sla_lexer.Less_than ->
+                  if
+                    List.mem name st.struct_names
+                    || name = "Option" || name = "Result"
+                  then begin
+                    advance st;
+                    let args = parse_ty_args st in
+                    expect_gt st
+                      (Printf.sprintf "%s type arguments" name);
+                    Generic_ty (name, args)
+                  end else
+                    unsupported st
+                      (Printf.sprintf "generic types (%s<...>)" name)
+              | _ ->
+                  if List.mem name st.struct_names then Struct_ty name
+                  else if List.mem name st.enum_names then Enum_ty name
+                  else if name = "Option" || name = "Result" then
+                    err st
+                      (Printf.sprintf
+                         "bare '%s' without type arguments is not \
+                          in the sla unit 13 subset (write %s<T>)"
+                         name name)
+                  else
+                    err st
+                      (Printf.sprintf
+                         "type '%s' is not declared in this program \
+                          (sla unit 13 types are integer/bool/void, \
+                          fixed arrays, Vec<T>, Option<T>, generic \
+                          struct applications, and declared \
+                          struct/enum types)"
+                         name)))
+
   | Sla_lexer.Symbol Sla_lexer.L_bracket ->
       advance st;
       let elem =
@@ -210,6 +236,14 @@ let rec parse_ty st =
       err st
         (Printf.sprintf "expected a type, found %s"
            (Sla_lexer.describe (cur st)))
+
+and parse_ty_args st =
+  let first = parse_ty st in
+  let rec rest acc =
+    if accept_sym st Sla_lexer.Comma then rest (parse_ty st :: acc)
+    else List.rev acc
+  in
+  rest [ first ]
 
 let int_suffix_ty st lexeme =
   (* Strip a trailing type suffix (i32/u64/...) from a decimal or hex
@@ -493,6 +527,40 @@ and parse_primary st =
         st.toks.(min (st.pos + 1) (Array.length st.toks - 1)).Sla_lexer.kind
       in
       (match next_kind with
+       | Sla_lexer.Symbol Sla_lexer.Double_colon when name = "Option" ->
+           (* [Option::Some(v)] / [Option::None] / [Option::None()]
+              (unit 13) *)
+           advance st;
+           advance st;
+           let member = expect_ident st "an Option constructor name" in
+           (match member with
+            | "Some" ->
+                expect_sym st Sla_lexer.L_paren "'(' after Option::Some";
+                let args = parse_args st in
+                expect_sym st Sla_lexer.R_paren "')'";
+                (match args with
+                 | [ v ] -> { edesc = Some_ctor v; espan = sp }
+                 | _ ->
+                     err st
+                       (Printf.sprintf
+                          "Option::Some takes exactly one argument, \
+                           got %d"
+                          (List.length args)))
+            | "None" ->
+                (match kind st with
+                 | Sla_lexer.Symbol Sla_lexer.L_paren ->
+                     advance st;
+                     expect_sym st Sla_lexer.R_paren
+                       "')' after Option::None(";
+                     { edesc = None_ctor; espan = sp }
+                 | _ -> { edesc = None_ctor; espan = sp })
+            | _ ->
+                err st
+                  (Printf.sprintf
+                     "Option has no constructor '%s' in sla unit 13 \
+                      (the constructors are Option::Some(v) and \
+                      Option::None)"
+                     member))
        | Sla_lexer.Symbol Sla_lexer.Double_colon ->
            (* [E::V] enum literal or [T::m(...)] associated call *)
            advance st;
@@ -535,15 +603,60 @@ and parse_primary st =
            let (fields, update) = parse_field_inits st ~allow_update:true in
            { edesc = Struct_lit (name, fields, update); espan = sp }
        | Sla_lexer.Symbol Sla_lexer.Less_than
-         when List.mem name st.struct_names || List.mem name st.enum_names ->
+         when List.mem name st.struct_names ->
+           (* [Box<int> { v: 5 }] generic struct literal (unit 13) *)
+           advance st;
+           advance st;
+           let targs = parse_ty_args st in
+           expect_gt st (Printf.sprintf "%s type arguments" name);
+           let (fields, update) = parse_field_inits st ~allow_update:true in
+           { edesc = Generic_struct_lit (name, targs, fields, update);
+             espan = sp }
+       | Sla_lexer.Symbol Sla_lexer.Less_than
+         when List.mem name st.generic_fn_names ->
+           (* [id<int>(5)] explicit generic call (unit 13) *)
+           advance st;
+           advance st;
+           let targs = parse_ty_args st in
+           expect_gt st (Printf.sprintf "%s type arguments" name);
+           expect_sym st Sla_lexer.L_paren
+             "'(' after generic function type arguments";
+           let args = parse_args st in
+           expect_sym st Sla_lexer.R_paren "')'";
+           { edesc = Generic_call (name, targs, args); espan = sp }
+       | Sla_lexer.Symbol Sla_lexer.Less_than
+         when List.mem name st.enum_names ->
            unsupported st (Printf.sprintf "generic type literals (%s<...>)" name)
+       | Sla_lexer.Symbol Sla_lexer.L_paren when name = "Some" ->
+           advance st;
+           advance st;
+           let args = parse_args st in
+           expect_sym st Sla_lexer.R_paren "')'";
+           (match args with
+            | [ v ] -> { edesc = Some_ctor v; espan = sp }
+            | _ ->
+                err st
+                  (Printf.sprintf
+                     "Some takes exactly one argument, got %d"
+                     (List.length args)))
+       | Sla_lexer.Symbol Sla_lexer.L_paren when name = "None" ->
+           advance st;
+           advance st;
+           expect_sym st Sla_lexer.R_paren "')' after None(";
+           { edesc = None_ctor; espan = sp }
        | Sla_lexer.Symbol Sla_lexer.L_paren
-         when List.mem name [ "Some"; "None"; "Ok"; "Err" ] ->
+         when List.mem name [ "Ok"; "Err" ] ->
            unsupported st
              (Printf.sprintf
-                "Option/Result constructors (%s(...); they need the \
-                 generic std surface)"
+                "Result constructors (%s(...); Result values are a \
+                 later unit)"
                 name)
+       | _ when name = "None" ->
+           advance st; { edesc = None_ctor; espan = sp }
+       | _ when name = "Some" ->
+           err st
+             "Some needs a payload argument in sla unit 13 \
+              (write Some(v))"
        | _ -> advance st; { edesc = Ident name; espan = sp })
   | Sla_lexer.Symbol Sla_lexer.L_paren ->
       advance st;
@@ -762,18 +875,44 @@ and parse_pattern st =
            in
            { pdesc = PEnum (name, variant, bindings); pspan = sp }
        | _ ->
-           if List.mem name [ "Some"; "None"; "Ok"; "Err" ] then
+           if name = "Some" then begin
+             (* [Some(v)] / [Some(_)] (unit 13) *)
+             match kind st with
+             | Sla_lexer.Symbol Sla_lexer.L_paren ->
+                 advance st;
+                 let rec go acc =
+                   match kind st with
+                   | Sla_lexer.Symbol Sla_lexer.R_paren ->
+                       advance st; List.rev acc
+                   | _ ->
+                       let b = expect_ident st "a payload binding name" in
+                       ignore (accept_sym st Sla_lexer.Comma);
+                       go (b :: acc)
+                 in
+                 { pdesc = PSome (go []); pspan = sp }
+             | _ ->
+                 err st
+                   "Some pattern needs a payload binding in sla \
+                    unit 13 (write Some(v) or Some(_))"
+           end else if name = "None" then begin
+             (match kind st with
+              | Sla_lexer.Symbol Sla_lexer.L_paren ->
+                  advance st;
+                  expect_sym st Sla_lexer.R_paren "')' after None("
+              | _ -> ());
+             { pdesc = PNone; pspan = sp }
+           end else if List.mem name [ "Ok"; "Err" ] then
              unsupported st
                (Printf.sprintf
-                  "Option/Result patterns (%s; they need the \
-                   generic std surface)"
+                  "Result patterns (%s; Result values are a later \
+                   unit)"
                   name)
            else
              err st
                (Printf.sprintf
-                  "match pattern '%s' is not in the sla unit 7 \
-                   subset (patterns are Enum::Variant with \
-                   optional payload bindings, or _)"
+                  "match pattern '%s' is not in the sla unit 13 \
+                   subset (patterns are Enum::Variant, Some(v), \
+                   None, with optional payload bindings, or _)"
                   name))
   | _ ->
       err st
@@ -1024,40 +1163,67 @@ let parse_params st =
   expect_sym st Sla_lexer.R_paren "')'";
   params
 
+(* Generic type parameter list [<T, U>] after a declaration
+   name (unit 13); empty when no [<] follows. *)
+let parse_tparams st =
+  match kind st with
+  | Sla_lexer.Symbol Sla_lexer.Less_than ->
+      advance st;
+      let rec go acc =
+        let name = expect_ident st "a type parameter name" in
+        if List.mem name acc then
+          err st
+            (Printf.sprintf "duplicate type parameter '%s'" name);
+        let acc = name :: acc in
+        if accept_sym st Sla_lexer.Comma then go acc else List.rev acc
+      in
+      let tps = go [] in
+      expect_sym st Sla_lexer.Greater_than "'>' after type parameters";
+      tps
+  | _ -> []
+
 let parse_func st ~is_extern =
   let sp = span st in
   expect_kw st "fn";
   let fname = expect_ident st "a function name" in
-  (match kind st with
-   | Sla_lexer.Symbol Sla_lexer.Less_than ->
-       unsupported st "generic functions"
-   | _ -> ());
+  let ftparams = parse_tparams st in
+  if is_extern && ftparams <> [] then
+    unsupported st "generic extern functions";
+  let saved_tparams = st.tparams in
+  st.tparams <- ftparams;
   let params = parse_params st in
   let ret_ty =
     if accept_sym st Sla_lexer.Arrow then parse_ty st else Prim Sa_types.Void
   in
-  if is_extern then begin
-    expect_sym st Sla_lexer.Semicolon "';' after extern fn declaration";
-    { fname; params; ret_ty; body = { stmts = []; tail = None };
-      is_extern = true; fspan = sp }
-  end else begin
-    let body = parse_block st in
-    { fname; params; ret_ty; body; is_extern = false; fspan = sp }
-  end
+  let result =
+    if is_extern then begin
+      expect_sym st Sla_lexer.Semicolon "';' after extern fn declaration";
+      { fname; ftparams; params; ret_ty;
+        body = { stmts = []; tail = None };
+        is_extern = true; fspan = sp }
+    end else begin
+      let body = parse_block st in
+      { fname; ftparams; params; ret_ty; body;
+        is_extern = false; fspan = sp }
+    end
+  in
+  st.tparams <- saved_tparams;
+  result
 
 let parse_struct_decl st =
   let sp = span st in
   expect_kw st "struct";
   let sname = expect_ident st "a struct name" in
+  let stparams = parse_tparams st in
   (match kind st with
-   | Sla_lexer.Symbol Sla_lexer.Less_than ->
-       unsupported st "generic structs"
    | Sla_lexer.Symbol Sla_lexer.Semicolon ->
        unsupported st "opaque structs (struct S;)"
    | Sla_lexer.Symbol Sla_lexer.L_paren ->
        unsupported st "tuple structs (struct S(T, ...))"
    | _ -> ());
   expect_sym st Sla_lexer.L_brace "'{' after struct name";
+  let saved_tparams = st.tparams in
+  st.tparams <- stparams;
   let fields = ref [] in
   let rec loop () =
     match kind st with
@@ -1071,8 +1237,9 @@ let parse_struct_decl st =
         loop ()
   in
   loop ();
+  st.tparams <- saved_tparams;
   ignore (accept_sym st Sla_lexer.Semicolon);
-  Struct { sname; sfields = List.rev !fields; sspan = sp }
+  Struct { sname; stparams; sfields = List.rev !fields; sspan = sp }
 
 let parse_discriminant st =
   (* After [=]: optional minus, decimal digits with [_]
@@ -1222,7 +1389,8 @@ let parse_method st =
     if accept_sym st Sla_lexer.Arrow then parse_ty st else Prim Sa_types.Void
   in
   let body = parse_block st in
-  ({ fname; params; ret_ty; body; is_extern = false; fspan = sp }, has_self)
+  ({ fname; ftparams = []; params; ret_ty; body;
+     is_extern = false; fspan = sp }, has_self)
 
 let parse_impl_decl st =
   let sp = span st in
@@ -1348,6 +1516,7 @@ let parse_program toks =
      struct-literal disambiguation). *)
   let struct_names = ref [] in
   let enum_names = ref [] in
+  let generic_fn_names = ref [] in
   let variant_kinds = ref [] in
   let n = Array.length toks in
   let kind_at i =
@@ -1416,6 +1585,14 @@ let parse_program toks =
   Array.iteri
     (fun i t ->
        match t.Sla_lexer.kind with
+       | Sla_lexer.Keyword "fn" ->
+           if i + 2 < n then
+             (match
+                (toks.(i + 1).Sla_lexer.kind, toks.(i + 2).Sla_lexer.kind)
+              with
+              | Sla_lexer.Ident nm, Sla_lexer.Symbol Sla_lexer.Less_than ->
+                  generic_fn_names := nm :: !generic_fn_names
+              | _ -> ())
        | Sla_lexer.Keyword "struct" ->
            if i + 1 < n then
              (match toks.(i + 1).Sla_lexer.kind with
@@ -1432,7 +1609,9 @@ let parse_program toks =
     toks;
   let st =
     { toks; pos = 0; struct_names = !struct_names;
-      enum_names = !enum_names; variant_kinds = !variant_kinds }
+      enum_names = !enum_names;
+      generic_fn_names = !generic_fn_names; tparams = [];
+      variant_kinds = !variant_kinds }
   in
   let decls = ref [] in
   while kind st <> Sla_lexer.Eof do

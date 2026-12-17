@@ -1,0 +1,1538 @@
+(* Monomorphization for the unit-13 generic surface: generic
+   functions, generic structs, and the builtin [Option<T>].
+
+   The pass rewrites a parsed program into the concrete
+   subset the lowering already handles:
+
+   - [Option<T>] becomes a synthetic enum instantiation
+     ([__sla_opt_<T>] with variants [None] = 0 and
+     [Some(T)] = 1, mirroring the SA stdlib tag order);
+     [Some(v)] / [None] constructors and [Some(v)] / [None]
+     match patterns become plain enum literals/patterns of
+     that instantiation.  [Option] method calls stay as
+     method calls and are lowered by the [Option] method
+     surface in the lowering.
+   - A generic struct [Box<T>] becomes one concrete struct
+     per distinct type-argument tuple ([Box__i64], ...).
+   - A generic function [id<T>] becomes one concrete
+     function per distinct instantiation; explicit
+     [id<int>(5)] calls take their type arguments as
+     written, plain [id(7)] calls infer them by unifying
+     the parameter types against the argument types.
+   - [Result<T, E>] stays loudly rejected (a later unit).
+
+   Generic templates are also rewritten once under the
+   identity substitution as a validation pass, so an
+   uninstantiated template with an undefined variable or
+   an undeclared type still fails loudly instead of being
+   silently dropped.
+
+   Type inference here is deliberately small: it only has
+   to type the expressions that feed generic calls,
+   [Option] constructors, and [Option] method results.
+   Everything it cannot type is a loud error naming the
+   construct, never a silent default (the one default is
+   the frontend's integer-literal type [i32], matching the
+   lowering's literal default). *)
+
+open Sla_ast
+
+let err span msg = Sla_error.error span msg
+
+type ctx = {
+  gstructs : (string, struct_decl) Hashtbl.t;
+  gfns : (string, func_decl) Hashtbl.t;
+  plain_structs : (string, struct_decl) Hashtbl.t;
+  plain_enums : (string, enum_decl) Hashtbl.t;
+  fn_sigs : (string, func_decl) Hashtbl.t;
+  methods : (string * string, func_decl * bool) Hashtbl.t;
+  const_tys : (string, ty) Hashtbl.t;
+  inst_structs : (string, struct_decl) Hashtbl.t;
+  inst_info : (string, string * ty list) Hashtbl.t;
+  opt_enums : (string, enum_decl) Hashtbl.t;
+  inst_fns : (string, func_decl) Hashtbl.t;
+  fn_queue : (string * ty list * Sla_error.span) Queue.t;
+  fn_started : (string, unit) Hashtbl.t;
+  struct_in_progress : (string, unit) Hashtbl.t;
+  user_option : bool;
+  validate : bool;
+  mutable cur_ret : ty;
+}
+
+type env = (string * ty) list
+
+let mangle_args name args =
+  name ^ "__" ^ String.concat "_" (List.map ty_mangle args)
+
+let opt_payload_of ctx = function
+  | Enum_ty m when is_opt_enum_name m ->
+      (match Hashtbl.find_opt ctx.inst_info m with
+       | Some ("Option", [ p ]) -> Some p
+       | _ -> None)
+  | _ -> None
+
+let register_opt ctx payload =
+  let m = opt_enum_name payload in
+  if not (Hashtbl.mem ctx.opt_enums m) then begin
+    let ed =
+      { ename = m;
+        evariants =
+          [ { vname = "None"; vfields = []; vtuple = false;
+              vdisc = None; vspan = Sla_error.dummy_span };
+            { vname = "Some"; vfields = [ ("0", payload) ];
+              vtuple = true; vdisc = None;
+              vspan = Sla_error.dummy_span } ];
+        espan = Sla_error.dummy_span }
+    in
+    Hashtbl.add ctx.opt_enums m ed;
+    Hashtbl.replace ctx.inst_info m ("Option", [ payload ])
+  end;
+  m
+
+let rec resolve_ty ctx subst span ty =
+  match ty with
+  | Ty_var n ->
+      (match List.assoc_opt n subst with
+       | Some t -> t
+       | None ->
+           if ctx.validate then Ty_var n
+           else
+             err span
+               (Printf.sprintf
+                  "type variable '%s' is not bound in this scope \
+                   in sla unit 13"
+                  n))
+  | Generic_ty ("Result", _) ->
+      err span
+        "Result<T, E> values are not in the sla unit 13 subset \
+         (Option and generic fn/struct land first; Result is a \
+         later unit)"
+  | Generic_ty ("Option", args) ->
+      (match args with
+       | [ t ] ->
+           let payload = resolve_ty ctx subst span t in
+           if ctx.user_option then
+             Struct_ty (instantiate_struct ctx span "Option" [ payload ])
+           else Enum_ty (register_opt ctx payload)
+       | _ ->
+           err span
+             (Printf.sprintf
+                "Option takes exactly one type argument, got %d"
+                (List.length args)))
+  | Generic_ty (name, args) ->
+      if Hashtbl.mem ctx.gstructs name then begin
+        let args' = List.map (resolve_ty ctx subst span) args in
+        Struct_ty (instantiate_struct ctx span name args')
+      end else if
+        Hashtbl.mem ctx.plain_structs name
+        || Hashtbl.mem ctx.plain_enums name
+      then
+        err span
+          (Printf.sprintf
+             "type '%s' is not generic in sla unit 13 (it takes \
+              no type arguments)"
+             name)
+      else
+        err span
+          (Printf.sprintf
+             "generic type '%s' is not declared in this program \
+              in sla unit 13"
+             name)
+  | Struct_ty name ->
+      if Hashtbl.mem ctx.gstructs name then
+        err span
+          (Printf.sprintf
+             "generic struct '%s' needs type arguments in sla \
+              unit 13 (write %s<T>)"
+             name name)
+      else ty
+  | Vec_ty t -> Vec_ty (resolve_ty ctx subst span t)
+  | Closure_ty (ps, r) ->
+      Closure_ty
+        (List.map (resolve_ty ctx subst span) ps,
+         resolve_ty ctx subst span r)
+  | Prim _ | Array_ty _ | Enum_ty _ | Map_ty _ | Set_ty _ -> ty
+
+and instantiate_struct ctx span name args =
+  let mangled = mangle_args name args in
+  if Hashtbl.mem ctx.inst_structs mangled then mangled
+  else if Hashtbl.mem ctx.struct_in_progress mangled then
+    err span
+      (Printf.sprintf
+         "generic struct '%s' instantiates itself by value; \
+          recursive generic structs have no finite layout in \
+          sla unit 13"
+         name)
+  else begin
+    let template =
+      match Hashtbl.find_opt ctx.gstructs name with
+      | Some sd -> sd
+      | None ->
+          err span
+            (Printf.sprintf "struct '%s' is not declared" name)
+    in
+    if List.length args <> List.length template.stparams then
+      err span
+        (Printf.sprintf
+           "generic struct '%s' takes %d type argument(s), got %d"
+           name
+           (List.length template.stparams)
+           (List.length args));
+    Hashtbl.replace ctx.struct_in_progress mangled ();
+    let subst = List.combine template.stparams args in
+    let fields =
+      List.map
+        (fun (fname, fty) -> (fname, resolve_ty ctx subst span fty))
+        template.sfields
+    in
+    Hashtbl.remove ctx.struct_in_progress mangled;
+    let decl =
+      { sname = mangled; stparams = []; sfields = fields;
+        sspan = template.sspan }
+    in
+    Hashtbl.add ctx.inst_structs mangled decl;
+    Hashtbl.replace ctx.inst_info mangled (name, args);
+    mangled
+  end
+
+let struct_fields_of ctx name =
+  match Hashtbl.find_opt ctx.plain_structs name with
+  | Some sd -> Some sd.sfields
+  | None ->
+      (match Hashtbl.find_opt ctx.inst_structs name with
+       | Some sd -> Some sd.sfields
+       | None -> None)
+
+let enum_variants_of ctx name =
+  match Hashtbl.find_opt ctx.plain_enums name with
+  | Some ed -> Some ed.evariants
+  | None ->
+      (match Hashtbl.find_opt ctx.opt_enums name with
+       | Some ed -> Some ed.evariants
+       | None -> None)
+
+let is_int_lit = function
+  | { edesc = Int_lit _; _ } -> true
+  | { edesc = Unary (Neg, { edesc = Int_lit _; _ }); _ } -> true
+  | _ -> false
+
+let rec infer_ty ctx subst env (e : expr) : ty option =
+  match e.edesc with
+  | Int_lit (_, suf) ->
+      Some (Prim (match suf with Some t -> t | None -> Sa_types.I32))
+  | Float_lit _ -> Some (Prim Sa_types.F64)
+  | String_lit _ -> Some (Prim Sa_types.Ptr)
+  | Bool_lit _ -> Some (Prim Sa_types.I1)
+  | Ident name ->
+      (match List.assoc_opt name env with
+       | Some t -> Some t
+       | None -> Hashtbl.find_opt ctx.const_tys name)
+  | Call ("str_eq", _) -> Some (Prim Sa_types.I1)
+  | Call ("println", _) -> Some (Prim Sa_types.Void)
+  | Call ("panic", _) -> Some (Prim Sa_types.Void)
+  | Call ("format", _) -> Some (Prim Sa_types.Ptr)
+  | Call ("len", _) -> Some (Prim Sa_types.I32)
+  | Call (name, args) ->
+      (match List.assoc_opt name env with
+       | Some (Closure_ty _) -> closure_result_ty ctx subst env name args
+       | _ ->
+           if Hashtbl.mem ctx.gfns name then
+             Some (instantiate_inferred ctx subst env e name args)
+           else
+             (match Hashtbl.find_opt ctx.fn_sigs name with
+              | Some f -> Some f.ret_ty
+              | None -> None))
+  | Generic_call (name, targs, _) ->
+      let targs' = List.map (resolve_ty ctx subst e.espan) targs in
+      let mangled = instantiate_fn ctx e.espan name targs' in
+      (match Hashtbl.find_opt ctx.fn_sigs mangled with
+       | Some f -> Some f.ret_ty
+       | None -> None)
+  | Some_ctor v ->
+      (match infer_ty ctx subst env v with
+       | Some p ->
+           if ctx.user_option then None
+           else Some (Enum_ty (register_opt ctx p))
+       | None -> None)
+  | None_ctor -> None
+  | Struct_lit (name, _, _) -> Some (Struct_ty name)
+  | Generic_struct_lit (name, targs, _, _) ->
+      let targs' = List.map (resolve_ty ctx subst e.espan) targs in
+      Some (Struct_ty (instantiate_struct ctx e.espan name targs'))
+  | Enum_lit (name, _, _) -> Some (Enum_ty name)
+  | Field (base, fname) ->
+      (match infer_ty ctx subst env base with
+       | Some (Struct_ty sname) ->
+           (match struct_fields_of ctx sname with
+            | Some fields ->
+                (match List.assoc_opt fname fields with
+                 | Some t -> Some t
+                 | None -> None)
+            | None -> None)
+       | _ -> None)
+  | Method_call (recv, mname, args) ->
+      infer_method_ty ctx subst env e recv mname args
+  | Assoc_call (tname, mname, _) ->
+      (match Hashtbl.find_opt ctx.methods (tname, mname) with
+       | Some (f, _) -> Some f.ret_ty
+       | None -> None)
+  | Binary (op, a, b) ->
+      (match op with
+       | Eq | Ne | Lt | Le | Gt | Ge | And | Or -> Some (Prim Sa_types.I1)
+       | _ ->
+           (match (infer_ty ctx subst env a, infer_ty ctx subst env b) with
+            | Some ta, Some tb ->
+                if is_int_lit a && not (is_int_lit b) then Some tb
+                else if is_int_lit b && not (is_int_lit a) then Some ta
+                else Some ta
+            | Some _ as t, None -> t
+            | None, t -> t))
+  | Unary (Not, _) -> Some (Prim Sa_types.I1)
+  | Unary (_, e') -> infer_ty ctx subst env e'
+  | Borrow e' -> infer_ty ctx subst env e'
+  | If_expr (_, then_b, else_b) ->
+      (match block_tail_ty ctx subst env then_b with
+       | Some _ as t -> t
+       | None ->
+           (match else_b with
+            | Some b -> block_tail_ty ctx subst env b
+            | None -> None))
+  | Match_expr (scrut, arms) ->
+      let sty = infer_ty ctx subst env scrut in
+      let rec first = function
+        | [] -> None
+        | (arm : match_arm) :: rest ->
+            let env' = arm_env ctx subst env sty arm in
+            (match block_tail_ty ctx subst env' arm.body with
+             | Some _ as t -> t
+             | None -> first rest)
+      in
+      first arms
+  | Switch_expr _ -> Some (Prim Sa_types.Void)
+  | Cast (_, ty) -> Some (resolve_ty ctx subst e.espan ty)
+  | Array_lit elems ->
+      (match elems with
+       | [] -> None
+       | first :: _ ->
+           (match infer_ty ctx subst env first with
+            | Some (Prim elem) ->
+                Some (Array_ty (elem, List.length elems))
+            | _ -> None))
+  | Array_repeat (v, n) ->
+      (match infer_ty ctx subst env v with
+       | Some (Prim elem) -> Some (Array_ty (elem, n))
+       | _ -> None)
+  | Index (target, _) ->
+      (match infer_ty ctx subst env target with
+       | Some (Array_ty (elem, _)) -> Some (Prim elem)
+       | Some (Vec_ty elem) -> Some elem
+       | _ -> None)
+  | Closure (params, body) ->
+      let ptys = closure_param_tys ctx subst env params None in
+      let env' =
+        List.map2 (fun (p : closure_param) t -> (p.cpname, t)) params ptys
+        @ env
+      in
+      let ret =
+        match infer_ty ctx subst env' body with
+        | Some t -> t
+        | None -> Prim Sa_types.I32
+      in
+      Some (Closure_ty (ptys, ret))
+  | Apply (callee, args) ->
+      (match callee.edesc with
+       | Closure (params, body) ->
+           let ptys = closure_param_tys ctx subst env params (Some args) in
+           let env' =
+             List.map2
+               (fun (p : closure_param) t -> (p.cpname, t))
+               params ptys
+             @ env
+           in
+           infer_ty ctx subst env' body
+       | _ -> None)
+
+and block_tail_ty ctx subst env (b : block) : ty option =
+  let env =
+    List.fold_left
+      (fun env (s : stmt) ->
+         match s.sdesc with
+         | Let (name, ann, value) ->
+             let ty =
+               match ann with
+               | Some t -> Some (resolve_ty ctx subst s.sspan t)
+               | None -> infer_ty ctx subst env value
+             in
+             (match ty with Some t -> (name, t) :: env | None -> env)
+         | _ -> env)
+      env b.stmts
+  in
+  match b.tail with
+  | Some t -> infer_ty ctx subst env t
+  | None -> None
+
+and closure_param_tys ctx subst env (params : closure_param list)
+    (args : expr list option) : ty list =
+  List.mapi
+    (fun i (p : closure_param) ->
+       match p.cpty with
+       | Some ty -> resolve_ty ctx subst Sla_error.dummy_span ty
+       | None ->
+           (match args with
+            | Some args when i < List.length args ->
+                (match infer_ty ctx subst env (List.nth args i) with
+                 | Some (Prim _ as t) -> t
+                 | _ -> Prim Sa_types.I32)
+            | _ -> Prim Sa_types.I32))
+    params
+
+and closure_result_ty _ctx _subst env name _args =
+  match List.assoc_opt name env with
+  | Some (Closure_ty (_, ret)) -> Some ret
+  | _ -> None
+
+and arm_env ctx _subst env sty (arm : match_arm) : env =
+  match (arm.pat.pdesc, sty) with
+  | PSome [ b ], Some sty' ->
+      (match opt_payload_of ctx sty' with
+       | Some p when b <> "_" -> (b, p) :: env
+       | _ -> env)
+  | PEnum ("Option", "Some", [ b ]), Some sty' ->
+      (match opt_payload_of ctx sty' with
+       | Some p when b <> "_" -> (b, p) :: env
+       | _ -> env)
+  | PEnum (pe, pv, bindings), Some (Enum_ty ename) when pe = ename ->
+      (match enum_variants_of ctx ename with
+       | Some variants ->
+           (match List.find_opt (fun (v : enum_variant) -> v.vname = pv) variants with
+            | Some v ->
+                if v.vtuple then
+                  List.fold_left2
+                    (fun env b (_, fty) ->
+                       if b = "_" then env else (b, fty) :: env)
+                    env
+                    (bindings
+                     @ List.init
+                         (max 0 (List.length v.vfields - List.length bindings))
+                         (fun _ -> "_"))
+                    v.vfields
+                else
+                  List.fold_left
+                    (fun env b ->
+                       match List.assoc_opt b v.vfields with
+                       | Some fty -> (b, fty) :: env
+                       | None ->
+                           err arm.pat.pspan
+                             (Printf.sprintf
+                                "variant '%s' has no payload \
+                                 field '%s' to bind"
+                                pv b))
+                    env bindings
+            | None -> env)
+       | None -> env)
+  | _ -> env
+
+and infer_method_ty ctx subst env _e recv mname args =
+  let rty = infer_ty ctx subst env recv in
+  match rty with
+  | Some ty ->
+      (match opt_payload_of ctx ty with
+       | Some payload ->
+           (match mname with
+            | "is_some" | "is_none" -> Some (Prim Sa_types.I1)
+            | "unwrap" | "unwrap_or" | "unwrap_or_else" -> Some payload
+            | "map" ->
+                (match args with
+                 | [ c ] ->
+                     (match closure_result_with ctx subst env c payload with
+                      | Some u -> Some (Enum_ty (register_opt ctx u))
+                      | None -> None)
+                 | _ -> None)
+            | "and_then" ->
+                (match args with
+                 | [ c ] -> closure_result_with ctx subst env c payload
+                 | _ -> None)
+            | _ -> None)
+       | None ->
+           (match ty with
+            | Struct_ty tname | Enum_ty tname ->
+                (match Hashtbl.find_opt ctx.methods (tname, mname) with
+                 | Some (f, _) -> Some f.ret_ty
+                 | None -> None)
+            | Vec_ty _ ->
+                if mname = "push" then Some (Prim Sa_types.Void) else None
+            | Map_ty _ ->
+                (match mname with
+                 | "insert" | "clear" -> Some (Prim Sa_types.Void)
+                 | "contains_key" -> Some (Prim Sa_types.I1)
+                 | "len" -> Some (Prim Sa_types.I32)
+                 | _ -> None)
+            | Set_ty _ ->
+                (match mname with
+                 | "clear" -> Some (Prim Sa_types.Void)
+                 | "insert" | "contains" -> Some (Prim Sa_types.I1)
+                 | "len" -> Some (Prim Sa_types.I32)
+                 | _ -> None)
+            | _ -> None))
+  | None ->
+      (match (recv.edesc, mname) with
+       | Method_call (vrecv, "pop", []), "unwrap" ->
+           (match infer_ty ctx subst env vrecv with
+            | Some (Vec_ty elem) -> Some elem
+            | _ -> None)
+       | Method_call (grecv, "copied", []), ("unwrap_or_default" | "unwrap_or") ->
+           (match grecv.edesc with
+            | Method_call (mrecv, "get", [ _ ]) ->
+                (match infer_ty ctx subst env mrecv with
+                 | Some (Map_ty _) -> Some (Prim Sa_types.I32)
+                 | _ -> None)
+            | _ -> None)
+       | _ -> None)
+
+(* Result type of a one-parameter closure applied to a
+   payload of type [payload] (the [Option.map]/[and_then]
+   argument shape). *)
+and closure_result_with ctx subst env (c : expr) payload : ty option =
+  match c.edesc with
+  | Closure (params, body) ->
+      (match params with
+       | [ p ] ->
+           let env' = (p.cpname, payload) :: env in
+           infer_ty ctx subst env' body
+       | _ -> None)
+  | Ident name ->
+      (match List.assoc_opt name env with
+       | Some (Closure_ty (_, ret)) -> Some ret
+       | _ -> None)
+  | _ -> None
+
+and instantiate_fn ctx span name args =
+  let mangled = mangle_args name args in
+  if Hashtbl.mem ctx.fn_started mangled then mangled
+  else begin
+    let template =
+      match Hashtbl.find_opt ctx.gfns name with
+      | Some f -> f
+      | None ->
+          err span
+            (Printf.sprintf "'%s' is not a generic function" name)
+    in
+    if List.length args <> List.length template.ftparams then
+      err span
+        (Printf.sprintf
+           "generic function '%s' takes %d type argument(s), got %d"
+           name
+           (List.length template.ftparams)
+           (List.length args));
+    Hashtbl.replace ctx.fn_started mangled ();
+    let subst = List.combine template.ftparams args in
+    let params =
+      List.map
+        (fun (p : param) ->
+           { p with pty = resolve_ty ctx subst span p.pty })
+        template.params
+    in
+    let ret_ty = resolve_ty ctx subst span template.ret_ty in
+    (* Register the signature before rewriting the body so
+       recursive instantiations resolve. *)
+    Hashtbl.replace ctx.fn_sigs mangled
+      { template with
+        fname = mangled; ftparams = []; params; ret_ty };
+    Queue.add (name, args, span) ctx.fn_queue;
+    mangled
+  end
+
+and infer_generic_targs ctx subst env (e : expr) name args : ty list =
+  let template =
+    match Hashtbl.find_opt ctx.gfns name with
+    | Some f -> f
+    | None -> err e.espan (Printf.sprintf "'%s' is not generic" name)
+  in
+  if List.length args <> List.length template.params then
+    err e.espan
+      (Printf.sprintf "function '%s' expects %d arguments, got %d" name
+         (List.length template.params) (List.length args));
+  let subst_ref = ref [] in
+  (* Two passes: [None]/[Some] arguments carry no standalone
+     type, so defer them until sibling arguments have bound
+     the type variables they mention. *)
+  let deferred = ref [] in
+  List.iter2
+    (fun (p : param) a ->
+       match infer_ty ctx subst env a with
+       | Some aty -> unify ctx e.espan name subst_ref p.pty aty a
+       | None -> deferred := (p, a) :: !deferred)
+    template.params args;
+  List.iter
+    (fun ((p : param), a) ->
+       let aty =
+         match (a.edesc, p.pty) with
+         | None_ctor, Generic_ty ("Option", [ t ]) ->
+             let t' =
+               match t with
+               | Ty_var n ->
+                   (match List.assoc_opt n !subst_ref with
+                    | Some bound -> bound
+                    | None -> t)
+               | _ -> t
+             in
+             Some (Enum_ty (register_opt ctx t'))
+         | Some_ctor v, Generic_ty ("Option", _) ->
+             (match infer_ty ctx subst env v with
+              | Some vt -> Some (Enum_ty (register_opt ctx vt))
+              | None -> None)
+         | _ -> None
+       in
+       match aty with
+       | Some aty -> unify ctx e.espan name subst_ref p.pty aty a
+       | None ->
+           err a.espan
+             (Printf.sprintf
+                "cannot infer the type of this argument to generic \
+                 function '%s' in sla unit 13 (annotate the \
+                 binding or write %s<T>(...) explicitly)"
+                name name))
+    (List.rev !deferred);
+  let targs =
+    List.map
+      (fun tp ->
+         match List.assoc_opt tp !subst_ref with
+         | Some t -> t
+         | None ->
+             err e.espan
+               (Printf.sprintf
+                  "cannot infer type argument '%s' for generic \
+                   function '%s' in sla unit 13 (write %s<%s>(...) \
+                   explicitly)"
+                  tp name name tp))
+      template.ftparams
+  in
+  targs
+
+and instantiate_inferred ctx subst env (e : expr) name args : ty =
+  let targs = infer_generic_targs ctx subst env e name args in
+  let mangled = instantiate_fn ctx e.espan name targs in
+  match Hashtbl.find_opt ctx.fn_sigs mangled with
+  | Some f -> f.ret_ty
+  | None -> err e.espan "internal: generic instantiation missing"
+
+and unify ctx span fname subst_ref pat aty (a : expr) =
+  match pat with
+  | Ty_var n ->
+      (match List.assoc_opt n !subst_ref with
+       | Some bound -> check_compat ctx span fname bound aty a
+       | None -> subst_ref := (n, aty) :: !subst_ref)
+  | Generic_ty (name, pargs) ->
+      let inst =
+        match aty with
+        | Struct_ty m | Enum_ty m -> Hashtbl.find_opt ctx.inst_info m
+        | _ -> None
+      in
+      (match inst with
+       | Some (iname, aargs) when iname = name ->
+           if List.length pargs <> List.length aargs then
+             err span
+               (Printf.sprintf
+                  "type argument count mismatch for generic \
+                   function '%s'"
+                  fname);
+           List.iter2
+             (fun p at -> unify ctx span fname subst_ref p at a)
+             pargs aargs
+       | _ ->
+           err span
+             (Printf.sprintf
+                "argument to generic function '%s' has type %s, \
+                 expected %s<...>"
+                fname (ty_name_of aty) name))
+  | Vec_ty p ->
+      (match aty with
+       | Vec_ty at -> unify ctx span fname subst_ref p at a
+       | _ ->
+           err span
+             (Printf.sprintf
+                "argument to generic function '%s' has type %s, \
+                 expected a Vec"
+                fname (ty_name_of aty)))
+  | Closure_ty _ ->
+      err span
+        (Printf.sprintf
+           "generic function '%s' has a closure parameter; \
+            closure parameters are not in the sla unit 13 subset"
+           fname)
+  | _ ->
+      let resolved = resolve_ty ctx !subst_ref span pat in
+      check_compat ctx span fname resolved aty a
+
+and check_compat ctx span fname bound aty (_a : expr) =
+  let _ = ctx in
+  if bound = aty then ()
+  else
+    match (bound, aty) with
+    | Prim _, Prim _ -> ()
+    | _ ->
+        err span
+          (Printf.sprintf
+             "argument to generic function '%s' has type %s, \
+              expected %s"
+             fname (ty_name_of aty) (ty_name_of bound))
+
+and ty_name_of = function
+  | Prim t -> Sa_types.prim_type_name t
+  | Array_ty (elem, n) ->
+      Printf.sprintf "[%s; %d]" (Sa_types.prim_type_name elem) n
+  | Struct_ty n -> n
+  | Enum_ty n -> n
+  | Vec_ty t -> Printf.sprintf "Vec<%s>" (ty_name_of t)
+  | Map_ty _ -> "HashMap<...>"
+  | Set_ty _ -> "HashSet<...>"
+  | Closure_ty _ -> "closure"
+  | Ty_var n -> n
+  | Generic_ty (n, args) ->
+      Printf.sprintf "%s<%s>" n
+        (String.concat ", " (List.map ty_name_of args))
+
+let check_ident ctx env (e : expr) name =
+  match List.assoc_opt name env with
+  | Some _ -> ()
+  | None ->
+      if Hashtbl.mem ctx.const_tys name then ()
+      else
+        err e.espan (Printf.sprintf "undefined variable '%s'" name)
+
+let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
+  let mk edesc = { edesc; espan = e.espan } in
+  match e.edesc with
+  | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _ -> e
+  | Ident name ->
+      check_ident ctx env e name;
+      e
+  | Some_ctor v ->
+      if ctx.user_option then
+        err e.espan
+          "Some/None constructors need the builtin Option \
+           surface; this program declares its own type Option \
+           in sla unit 13 (construct it with a struct literal)";
+      let payload =
+        match expected with
+        | Some t ->
+            (match opt_payload_of ctx t with
+             | Some p -> p
+             | None ->
+                 err e.espan
+                   (Printf.sprintf
+                      "Some(...) used where %s was expected (an \
+                       Option value was expected)"
+                      (ty_name_of t)))
+        | None ->
+            (match infer_ty ctx subst env v with
+             | Some p -> p
+             | None ->
+                 err e.espan
+                   "cannot infer the payload type of Some(...) \
+                    in sla unit 13 (annotate the binding, e.g. \
+                    let o: Option<int> = Some(v);)")
+      in
+      let m = register_opt ctx payload in
+      let v' = rewrite_expr ctx subst env ~expected:(Some payload) v in
+      mk (Enum_lit (m, "Some", [ ("0", v') ]))
+  | None_ctor ->
+      if ctx.user_option then
+        err e.espan
+          "Some/None constructors need the builtin Option \
+           surface; this program declares its own type Option \
+           in sla unit 13 (construct it with a struct literal)";
+      let payload =
+        match expected with
+        | Some t ->
+            (match opt_payload_of ctx t with
+             | Some p -> p
+             | None ->
+                 err e.espan
+                   (Printf.sprintf
+                      "None used where %s was expected (an Option \
+                       value was expected)"
+                      (ty_name_of t)))
+        | None ->
+            err e.espan
+              "cannot infer the payload type of None in sla \
+               unit 13 (annotate the binding, e.g. let n: \
+               Option<int> = None;)"
+      in
+      let m = register_opt ctx payload in
+      mk (Enum_lit (m, "None", []))
+  | Call (name, args) ->
+      (match List.assoc_opt name env with
+       | Some (Closure_ty _) ->
+           mk
+             (Call
+                (name,
+                 List.map
+                   (rewrite_expr ctx subst env ~expected:None)
+                   args))
+       | _ ->
+           if Hashtbl.mem ctx.gfns name then begin
+             let targs = infer_generic_targs ctx subst env e name args in
+             let mangled = instantiate_fn ctx e.espan name targs in
+             let f = Hashtbl.find ctx.fn_sigs mangled in
+             let args' =
+               List.map2
+                 (fun (p : param) a ->
+                    rewrite_expr ctx subst env ~expected:(Some p.pty) a)
+                 f.params args
+             in
+             mk (Call (mangled, args'))
+           end else
+             (match Hashtbl.find_opt ctx.fn_sigs name with
+              | Some f when List.length f.params = List.length args ->
+                  let args' =
+                    List.map2
+                      (fun (p : param) a ->
+                         rewrite_expr ctx subst env
+                           ~expected:(Some p.pty) a)
+                      f.params args
+                  in
+                  mk (Call (name, args'))
+              | _ ->
+                  mk
+                    (Call
+                       (name,
+                        List.map
+                          (rewrite_expr ctx subst env ~expected:None)
+                          args))))
+  | Generic_call (name, targs, args) ->
+      if not (Hashtbl.mem ctx.gfns name) then
+        err e.espan
+          (Printf.sprintf
+             "'%s' is not a generic function in sla unit 13 \
+              (explicit type arguments need a generic fn \
+              declaration)"
+             name);
+      let targs' = List.map (resolve_ty ctx subst e.espan) targs in
+      let mangled = instantiate_fn ctx e.espan name targs' in
+      let f = Hashtbl.find ctx.fn_sigs mangled in
+      if List.length f.params <> List.length args then
+        err e.espan
+          (Printf.sprintf "function '%s' expects %d arguments, got %d"
+             name (List.length f.params) (List.length args));
+      let args' =
+        List.map2
+          (fun (p : param) a ->
+             rewrite_expr ctx subst env ~expected:(Some p.pty) a)
+          f.params args
+      in
+      mk (Call (mangled, args'))
+  | Generic_struct_lit (name, targs, fields, update) ->
+      let targs' = List.map (resolve_ty ctx subst e.espan) targs in
+      let mangled = instantiate_struct ctx e.espan name targs' in
+      let decl_fields =
+        match struct_fields_of ctx mangled with
+        | Some f -> f
+        | None -> []
+      in
+      let fields' =
+        List.map
+          (fun (fname, v) ->
+             let expected = List.assoc_opt fname decl_fields in
+             (fname, rewrite_expr ctx subst env ~expected v))
+          fields
+      in
+      let update' =
+        Option.map
+          (rewrite_expr ctx subst env
+             ~expected:(Some (Struct_ty mangled)))
+          update
+      in
+      mk (Struct_lit (mangled, fields', update'))
+  | Struct_lit (name, fields, update) ->
+      if Hashtbl.mem ctx.gstructs name then
+        err e.espan
+          (Printf.sprintf
+             "generic struct '%s' needs type arguments in sla \
+              unit 13 (write %s<T> { ... })"
+             name name);
+      let decl_fields =
+        match struct_fields_of ctx name with
+        | Some f -> f
+        | None -> []
+      in
+      let fields' =
+        List.map
+          (fun (fname, v) ->
+             let expected = List.assoc_opt fname decl_fields in
+             (fname, rewrite_expr ctx subst env ~expected v))
+          fields
+      in
+      let update' =
+        Option.map
+          (rewrite_expr ctx subst env ~expected:(Some (Struct_ty name)))
+          update
+      in
+      mk (Struct_lit (name, fields', update'))
+  | Enum_lit (name, vname, fields) ->
+      let vfields =
+        match enum_variants_of ctx name with
+        | Some variants ->
+            (match
+               List.find_opt
+                 (fun (v : enum_variant) -> v.vname = vname)
+                 variants
+             with
+             | Some v -> v.vfields
+             | None -> [])
+        | None -> []
+      in
+      let fields' =
+        List.map
+          (fun (fname, v) ->
+             let expected = List.assoc_opt fname vfields in
+             (fname, rewrite_expr ctx subst env ~expected v))
+          fields
+      in
+      mk (Enum_lit (name, vname, fields'))
+  | Method_call (recv, mname, args) ->
+      rewrite_method_call ctx subst env e recv mname args
+  | Assoc_call (tname, mname, args) ->
+      let args' =
+        match Hashtbl.find_opt ctx.methods (tname, mname) with
+        | Some (f, false) when List.length f.params = List.length args ->
+            List.map2
+              (fun (p : param) a ->
+                 rewrite_expr ctx subst env ~expected:(Some p.pty) a)
+              f.params args
+        | _ ->
+            List.map (rewrite_expr ctx subst env ~expected:None) args
+      in
+      mk (Assoc_call (tname, mname, args'))
+  | Field (base, fname) ->
+      mk (Field (rewrite_expr ctx subst env ~expected:None base, fname))
+  | Index (target, idx) ->
+      mk
+        (Index
+           ( rewrite_expr ctx subst env ~expected:None target,
+             rewrite_expr ctx subst env ~expected:None idx ))
+  | Binary (op, a, b) ->
+      let (ea, eb) =
+        match op with
+        | Eq | Ne ->
+            let ta = infer_ty ctx subst env a in
+            let tb = infer_ty ctx subst env b in
+            ( (match tb with
+               | Some t when opt_payload_of ctx t <> None -> Some t
+               | _ -> None),
+              match ta with
+              | Some t when opt_payload_of ctx t <> None -> Some t
+              | _ -> None )
+        | _ -> (None, None)
+      in
+      mk
+        (Binary
+           ( op,
+             rewrite_expr ctx subst env ~expected:ea a,
+             rewrite_expr ctx subst env ~expected:eb b ))
+  | Unary (op, e') ->
+      mk (Unary (op, rewrite_expr ctx subst env ~expected:None e'))
+  | Borrow e' ->
+      mk (Borrow (rewrite_expr ctx subst env ~expected:None e'))
+  | Cast (e', ty) ->
+      mk
+        (Cast
+           ( rewrite_expr ctx subst env ~expected:None e',
+             resolve_ty ctx subst e.espan ty ))
+  | If_expr (cond, then_b, else_b) ->
+      mk
+        (If_expr
+           ( rewrite_expr ctx subst env ~expected:None cond,
+             rewrite_block ctx subst env ~expected then_b,
+             Option.map (rewrite_block ctx subst env ~expected) else_b ))
+  | Match_expr (scrut, arms) ->
+      let scrut' = rewrite_expr ctx subst env ~expected:None scrut in
+      let sty = infer_ty ctx subst env scrut' in
+      let arms' =
+        List.map (rewrite_arm ctx subst env sty expected) arms
+      in
+      mk (Match_expr (scrut', arms'))
+  | Switch_expr (scrut, cases) ->
+      let scrut' = rewrite_expr ctx subst env ~expected:None scrut in
+      let cases' =
+        List.map
+          (fun (c : switch_case) ->
+             { c with
+               sbody = rewrite_block ctx subst env ~expected:None c.sbody })
+          cases
+      in
+      mk (Switch_expr (scrut', cases'))
+  | Array_lit elems ->
+      let elem_expected =
+        match expected with
+        | Some (Array_ty (elem, _)) -> Some (Prim elem)
+        | _ -> None
+      in
+      mk
+        (Array_lit
+           (List.map
+              (rewrite_expr ctx subst env ~expected:elem_expected)
+              elems))
+  | Array_repeat (v, n) ->
+      let elem_expected =
+        match expected with
+        | Some (Array_ty (elem, _)) -> Some (Prim elem)
+        | _ -> None
+      in
+      mk
+        (Array_repeat
+           (rewrite_expr ctx subst env ~expected:elem_expected v, n))
+  | Closure (params, body) ->
+      let params' =
+        List.map
+          (fun (p : closure_param) ->
+             { p with
+               cpty =
+                 Option.map (resolve_ty ctx subst e.espan) p.cpty })
+          params
+      in
+      let ptys = closure_param_tys ctx subst env params' None in
+      let env' =
+        List.map2 (fun (p : closure_param) t -> (p.cpname, t)) params' ptys
+        @ env
+      in
+      mk (Closure (params', rewrite_expr ctx subst env' ~expected:None body))
+  | Apply (callee, args) ->
+      let args' =
+        List.map (rewrite_expr ctx subst env ~expected:None) args
+      in
+      (match callee.edesc with
+       | Closure (params, body) ->
+           let params' =
+             List.map
+               (fun (p : closure_param) ->
+                  { p with
+                    cpty =
+                      Option.map (resolve_ty ctx subst e.espan) p.cpty })
+               params
+           in
+           let ptys =
+             closure_param_tys ctx subst env params' (Some args')
+           in
+           let env' =
+             List.map2
+               (fun (p : closure_param) t -> (p.cpname, t))
+               params' ptys
+             @ env
+           in
+           mk
+             (Apply
+                ( { callee with
+                    edesc =
+                      Closure
+                        ( params',
+                          rewrite_expr ctx subst env' ~expected:None body )
+                  },
+                  args' ))
+       | _ ->
+           mk
+             (Apply
+                (rewrite_expr ctx subst env ~expected:None callee, args')))
+
+and rewrite_method_call ctx subst env (e : expr) recv mname args =
+  let mk edesc = { edesc; espan = e.espan } in
+  let recv' = rewrite_expr ctx subst env ~expected:None recv in
+  let rty = infer_ty ctx subst env recv' in
+  match rty with
+  | Some ty ->
+      (match opt_payload_of ctx ty with
+       | Some payload ->
+           let args' =
+             match (mname, args) with
+             | "unwrap_or", [ d ] ->
+                 [ rewrite_expr ctx subst env ~expected:(Some payload) d ]
+             | "map", [ c ] ->
+                 [ rewrite_opt_closure ctx subst env e c payload `Map ]
+             | "and_then", [ c ] ->
+                 [ rewrite_opt_closure ctx subst env e c payload `And_then ]
+             | "unwrap_or_else", [ c ] ->
+                 [ rewrite_opt_closure ctx subst env e c payload
+                     `Unwrap_or_else ]
+             | _ ->
+                 List.map
+                   (rewrite_expr ctx subst env ~expected:None)
+                   args
+           in
+           mk (Method_call (recv', mname, args'))
+       | None ->
+           let args' =
+             match ty with
+             | Struct_ty tname | Enum_ty tname ->
+                 (match Hashtbl.find_opt ctx.methods (tname, mname) with
+                  | Some (f, true)
+                    when List.length f.params - 1 = List.length args ->
+                      List.map2
+                        (fun (p : param) a ->
+                           rewrite_expr ctx subst env
+                             ~expected:(Some p.pty) a)
+                        (List.tl f.params) args
+                  | _ ->
+                      List.map
+                        (rewrite_expr ctx subst env ~expected:None)
+                        args)
+             | _ ->
+                 List.map (rewrite_expr ctx subst env ~expected:None) args
+           in
+           mk (Method_call (recv', mname, args')))
+  | None ->
+      mk
+        (Method_call
+           ( recv', mname,
+             List.map (rewrite_expr ctx subst env ~expected:None) args ))
+
+and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
+  match c.edesc with
+  | Closure (params, body) ->
+      let params' =
+        List.map
+          (fun (p : closure_param) ->
+             { p with
+               cpty = Option.map (resolve_ty ctx subst e.espan) p.cpty })
+          params
+      in
+      let env' =
+        match (kind, params') with
+        | `Unwrap_or_else, [] -> env
+        | (`Map | `And_then), [ p ] -> (p.cpname, payload) :: env
+        | `Unwrap_or_else, _ ->
+            err e.espan
+              "Option.unwrap_or_else takes a zero-parameter \
+               closure in sla unit 13"
+        | _ ->
+            err e.espan
+              "Option.map/and_then take a one-parameter closure \
+               in sla unit 13"
+      in
+      let expected =
+        match kind with
+        | `Unwrap_or_else -> Some payload
+        | `Map ->
+            (match infer_ty ctx subst env' body with
+             | Some u ->
+                 ignore (register_opt ctx u);
+                 Some u
+             | None ->
+                 err e.espan
+                   "cannot infer the Option.map result type in \
+                    sla unit 13")
+        | `And_then ->
+            (match infer_ty ctx subst env' body with
+             | Some t ->
+                 (match opt_payload_of ctx t with
+                  | Some _ -> Some t
+                  | None ->
+                      err e.espan
+                        (Printf.sprintf
+                           "Option.and_then closure returns %s; \
+                            it must return an Option in sla unit 13"
+                           (ty_name_of t)))
+             | None ->
+                 err e.espan
+                   "cannot infer the Option.and_then result type \
+                    in sla unit 13")
+      in
+      { c with
+        edesc =
+          Closure
+            (params', rewrite_expr ctx subst env' ~expected body) }
+  | Ident name ->
+      check_ident ctx env c name;
+      (match (kind, List.assoc_opt name env) with
+       | `Map, Some (Closure_ty (_, ret)) ->
+           ignore (register_opt ctx ret)
+       | `And_then, Some (Closure_ty (_, ret)) ->
+           (match opt_payload_of ctx ret with
+            | Some _ -> ()
+            | None ->
+                err e.espan
+                  "Option.and_then closure must return an Option \
+                   in sla unit 13")
+       | _, Some (Closure_ty _) -> ()
+       | _ ->
+           err e.espan
+             "Option.map/and_then/unwrap_or_else argument must \
+              be a closure literal or closure binding in sla \
+              unit 13");
+      c
+  | _ ->
+      err e.espan
+        "Option.map/and_then/unwrap_or_else argument must be a \
+         closure literal or closure binding in sla unit 13"
+
+and rewrite_arm ctx subst env sty expected (arm : match_arm) : match_arm =
+  let opt_mangled () =
+    match sty with
+    | Some t ->
+        (match opt_payload_of ctx t with
+         | Some _ -> (match t with Enum_ty m -> m | _ -> assert false)
+         | None ->
+             err arm.pat.pspan
+               (Printf.sprintf
+                  "Option pattern on a scrutinee of type %s in \
+                   sla unit 13 (the scrutinee must be an Option \
+                   value)"
+                  (ty_name_of t)))
+    | None ->
+        err arm.pat.pspan
+          "cannot infer the scrutinee type of this match in \
+           sla unit 13 (bind the scrutinee with a type \
+           annotation first)"
+  in
+  let (pat', env') =
+    match arm.pat.pdesc with
+    | PSome bindings | PEnum ("Option", "Some", bindings) ->
+        let m = opt_mangled () in
+        let payload =
+          match sty with
+          | Some t -> Option.get (opt_payload_of ctx t)
+          | None -> assert false
+        in
+        (match bindings with
+         | [ b ] ->
+             ( { arm.pat with pdesc = PEnum (m, "Some", bindings) },
+               if b = "_" then env else (b, payload) :: env )
+         | _ ->
+             err arm.pat.pspan
+               (Printf.sprintf
+                  "pattern for variant 'Some' binds %d payload \
+                   value(s) but the variant has 1 (use _ to skip)"
+                  (List.length bindings)))
+    | PNone | PEnum ("Option", "None", _) ->
+        let m = opt_mangled () in
+        ({ arm.pat with pdesc = PEnum (m, "None", []) }, env)
+    | PEnum ("Option", v, _) ->
+        err arm.pat.pspan
+          (Printf.sprintf
+             "Option has no variant '%s' in sla unit 13 (the \
+              variants are Some and None)"
+             v)
+    | PEnum ("Result", _, _) ->
+        err arm.pat.pspan
+          "Result patterns are not in the sla unit 13 subset \
+           (Result is a later unit)"
+    | PEnum _ | PWildcard ->
+        (arm.pat, arm_env ctx subst env sty arm)
+  in
+  let guard' =
+    Option.map (rewrite_expr ctx subst env' ~expected:None) arm.guard
+  in
+  { pat = pat'; guard = guard';
+    body = rewrite_block ctx subst env' ~expected arm.body }
+
+and rewrite_block ctx subst env ~expected (b : block) : block =
+  let (stmts', env') =
+    List.fold_left
+      (fun (acc, env) s ->
+         let (s', env') = rewrite_stmt ctx subst env s in
+         (s' :: acc, env'))
+      ([], env) b.stmts
+  in
+  { stmts = List.rev stmts';
+    tail =
+      Option.map (rewrite_expr ctx subst env' ~expected) b.tail }
+
+and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
+  let mk sdesc = { sdesc; sspan = s.sspan } in
+  match s.sdesc with
+  | Let (name, ann, value) ->
+      let ann' = Option.map (resolve_ty ctx subst s.sspan) ann in
+      let value' = rewrite_expr ctx subst env ~expected:ann' value in
+      let ty =
+        match ann' with
+        | Some t -> t
+        | None ->
+            (match infer_ty ctx subst env value' with
+             | Some t -> t
+             | None -> Prim Sa_types.I32)
+      in
+      (mk (Let (name, ann', value')), (name, ty) :: env)
+  | Place_assign (place, compound, value) ->
+      let place' = rewrite_expr ctx subst env ~expected:None place in
+      let pty = infer_ty ctx subst env place' in
+      let value' = rewrite_expr ctx subst env ~expected:pty value in
+      (mk (Place_assign (place', compound, value')), env)
+  | Return v ->
+      ( mk
+          (Return
+             (Option.map
+                (rewrite_expr ctx subst env
+                   ~expected:(Some ctx.cur_ret))
+                v)),
+        env )
+  | Expr_stmt e ->
+      (mk (Expr_stmt (rewrite_expr ctx subst env ~expected:None e)), env)
+  | Block_stmt b ->
+      (mk (Block_stmt (rewrite_block ctx subst env ~expected:None b)), env)
+  | While (cond, body) ->
+      ( mk
+          (While
+             ( rewrite_expr ctx subst env ~expected:None cond,
+               rewrite_block ctx subst env ~expected:None body )),
+        env )
+  | For (name, lo, hi, body) ->
+      let lo' = rewrite_expr ctx subst env ~expected:None lo in
+      let hi' = rewrite_expr ctx subst env ~expected:None hi in
+      let varty =
+        match (infer_ty ctx subst env lo', infer_ty ctx subst env hi') with
+        | Some (Prim t), _ -> Prim t
+        | _, Some (Prim t) -> Prim t
+        | _ -> Prim Sa_types.I32
+      in
+      ( mk
+          (For
+             ( name, lo', hi',
+               rewrite_block ctx subst ((name, varty) :: env)
+                 ~expected:None body )),
+        env )
+  | Break -> (s, env)
+  | Continue -> (s, env)
+
+let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
+  let params =
+    List.map
+      (fun (p : param) ->
+         { p with pty = resolve_ty ctx subst f.fspan p.pty })
+      f.params
+  in
+  let ret_ty = resolve_ty ctx subst f.fspan f.ret_ty in
+  let saved_ret = ctx.cur_ret in
+  ctx.cur_ret <- ret_ty;
+  let env =
+    List.map (fun (p : param) -> (p.pname, p.pty)) params
+  in
+  let env =
+    match self_ty with
+    | Some t -> ("self", t) :: env
+    | None -> env
+  in
+  let body =
+    if f.is_extern then f.body
+    else rewrite_block ctx subst env ~expected:(Some ret_ty) f.body
+  in
+  ctx.cur_ret <- saved_ret;
+  { f with ftparams = []; params; ret_ty; body }
+
+let process_fn_queue ctx =
+  while not (Queue.is_empty ctx.fn_queue) do
+    let (name, args, span) = Queue.pop ctx.fn_queue in
+    let mangled = mangle_args name args in
+    let template = Hashtbl.find ctx.gfns name in
+    let subst = List.combine template.ftparams args in
+    let decl = rewrite_func ctx subst template in
+    let decl = { decl with fname = mangled } in
+    ignore span;
+    Hashtbl.replace ctx.inst_fns mangled decl;
+    Hashtbl.replace ctx.fn_sigs mangled decl
+  done
+
+let make_ctx (prog : program) ~validate =
+  let user_option =
+    List.exists
+      (fun d ->
+         match d with
+         | Struct sd -> sd.sname = "Option"
+         | Enum ed -> ed.ename = "Option"
+         | _ -> false)
+      prog.decls
+  in
+  let ctx =
+    { gstructs = Hashtbl.create 8; gfns = Hashtbl.create 8;
+      plain_structs = Hashtbl.create 16;
+      plain_enums = Hashtbl.create 16;
+      fn_sigs = Hashtbl.create 16; methods = Hashtbl.create 16;
+      const_tys = Hashtbl.create 8;
+      inst_structs = Hashtbl.create 8;
+      inst_info = Hashtbl.create 8; opt_enums = Hashtbl.create 8;
+      inst_fns = Hashtbl.create 8; fn_queue = Queue.create ();
+      fn_started = Hashtbl.create 8;
+      struct_in_progress = Hashtbl.create 8;
+      user_option; validate; cur_ret = Prim Sa_types.Void }
+  in
+  (* Collect templates first so plain declarations can
+     instantiate them. *)
+  List.iter
+    (fun d ->
+       match d with
+       | Struct sd when sd.stparams <> [] ->
+           if Hashtbl.mem ctx.gstructs sd.sname then
+             err sd.sspan
+               (Printf.sprintf "duplicate type declaration '%s'" sd.sname);
+           Hashtbl.add ctx.gstructs sd.sname sd
+       | Func f when f.ftparams <> [] ->
+           if Hashtbl.mem ctx.gfns f.fname then
+             err f.fspan
+               (Printf.sprintf "duplicate function '%s'" f.fname);
+           Hashtbl.add ctx.gfns f.fname f
+       | _ -> ())
+    prog.decls;
+  (* Resolve plain struct/enum field types. *)
+  List.iter
+    (fun d ->
+       match d with
+       | Struct sd when sd.stparams = [] ->
+           if Hashtbl.mem ctx.gstructs sd.sname then
+             err sd.sspan
+               (Printf.sprintf "duplicate type declaration '%s'" sd.sname);
+           let fields =
+             List.map
+               (fun (n, t) -> (n, resolve_ty ctx [] sd.sspan t))
+               sd.sfields
+           in
+           Hashtbl.add ctx.plain_structs sd.sname
+             { sd with sfields = fields }
+       | Enum ed ->
+           let variants =
+             List.map
+               (fun (v : enum_variant) ->
+                  { v with
+                    vfields =
+                      List.map
+                        (fun (n, t) ->
+                           (n, resolve_ty ctx [] v.vspan t))
+                        v.vfields })
+               ed.evariants
+           in
+           Hashtbl.add ctx.plain_enums ed.ename
+             { ed with evariants = variants }
+       | _ -> ())
+    prog.decls;
+  (* Concrete function and method signatures (resolved). *)
+  List.iter
+    (fun d ->
+       match d with
+       | Func f when f.ftparams = [] ->
+           let params =
+             List.map
+               (fun (p : param) ->
+                  { p with pty = resolve_ty ctx [] f.fspan p.pty })
+               f.params
+           in
+           let ret_ty = resolve_ty ctx [] f.fspan f.ret_ty in
+           Hashtbl.add ctx.fn_sigs f.fname { f with params; ret_ty }
+       | Impl im ->
+           if Hashtbl.mem ctx.gstructs im.itype then
+             err im.ispan
+               (Printf.sprintf
+                  "impl for generic struct '%s' is not in the sla \
+                   unit 13 subset (generic impls are a later unit)"
+                  im.itype);
+           let self_ty =
+             if Hashtbl.mem ctx.plain_structs im.itype then
+               Struct_ty im.itype
+             else if Hashtbl.mem ctx.plain_enums im.itype then
+               Enum_ty im.itype
+             else
+               err im.ispan
+                 (Printf.sprintf
+                    "impl target '%s' is not a struct/enum declared \
+                     in this program"
+                    im.itype)
+           in
+           List.iter
+             (fun ((m : func_decl), has_self) ->
+                let params =
+                  List.map
+                    (fun (p : param) ->
+                       { p with pty = resolve_ty ctx [] m.fspan p.pty })
+                    m.params
+                in
+                let ret_ty = resolve_ty ctx [] m.fspan m.ret_ty in
+                let full =
+                  { m with
+                    params =
+                      (if has_self then
+                         { pname = "self"; pty = self_ty;
+                           pborrow = false }
+                         :: params
+                       else params);
+                    ret_ty }
+                in
+                Hashtbl.add ctx.methods (im.itype, m.fname)
+                  (full, has_self))
+             im.imethods
+       | Const c ->
+           Hashtbl.add ctx.const_tys c.cname
+             (resolve_ty ctx [] c.cspan c.cty)
+       | _ -> ())
+    prog.decls;
+  ctx
+
+let monomorphize (prog : program) : program =
+  (* Validation pass over the templates under the identity
+     substitution, in a throwaway context. *)
+  let vctx = make_ctx prog ~validate:true in
+  Hashtbl.iter
+    (fun _name (sd : struct_decl) ->
+       let subst = List.map (fun tp -> (tp, Ty_var tp)) sd.stparams in
+       List.iter
+         (fun (_, t) -> ignore (resolve_ty vctx subst sd.sspan t))
+         sd.sfields)
+    vctx.gstructs;
+  Hashtbl.iter
+    (fun _name (f : func_decl) ->
+       let subst = List.map (fun tp -> (tp, Ty_var tp)) f.ftparams in
+       ignore (rewrite_func vctx subst f))
+    vctx.gfns;
+  process_fn_queue vctx;
+  let ctx = make_ctx prog ~validate:false in
+  let decls' =
+    List.filter_map
+      (fun d ->
+         match d with
+         | Func f when f.ftparams <> [] -> None
+         | Func f -> Some (Func (rewrite_func ctx [] f))
+         | Struct sd when sd.stparams <> [] -> None
+         | Struct sd ->
+             Some (Struct (Hashtbl.find ctx.plain_structs sd.sname))
+         | Enum ed -> Some (Enum (Hashtbl.find ctx.plain_enums ed.ename))
+         | Impl im ->
+             let self_ty =
+               if Hashtbl.mem ctx.plain_structs im.itype then
+                 Struct_ty im.itype
+               else Enum_ty im.itype
+             in
+             let methods =
+               List.map
+                 (fun ((m : func_decl), has_self) ->
+                    ( (if has_self then
+                         rewrite_func ctx [] ~self_ty m
+                       else rewrite_func ctx [] m),
+                      has_self ))
+                 im.imethods
+             in
+             Some (Impl { im with imethods = methods })
+         | Test t ->
+             ctx.cur_ret <- Prim Sa_types.Void;
+             Some
+               (Test
+                  { t with
+                    tbody =
+                      rewrite_block ctx [] [] ~expected:None t.tbody })
+         | Const c ->
+             let cty = resolve_ty ctx [] c.cspan c.cty in
+             Some
+               (Const
+                  { c with
+                    cty;
+                    cvalue =
+                      rewrite_expr ctx [] [] ~expected:(Some cty)
+                        c.cvalue })
+         | Import _ -> Some d)
+      prog.decls
+  in
+  process_fn_queue ctx;
+  let opt_decls =
+    Hashtbl.fold (fun _ ed acc -> Enum ed :: acc) ctx.opt_enums []
+  in
+  let inst_struct_decls =
+    Hashtbl.fold (fun _ sd acc -> Struct sd :: acc) ctx.inst_structs []
+  in
+  let inst_fn_decls =
+    Hashtbl.fold (fun _ f acc -> Func f :: acc) ctx.inst_fns []
+  in
+  { decls = opt_decls @ inst_struct_decls @ decls' @ inst_fn_decls }

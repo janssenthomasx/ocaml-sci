@@ -224,6 +224,10 @@ let rec ty_name = function
       Printf.sprintf "|%s| -> %s"
         (String.concat ", " (List.map ty_name params))
         (ty_name ret)
+  | Ty_var name -> name
+  | Generic_ty (name, args) ->
+      Printf.sprintf "%s<%s>" name
+        (String.concat ", " (List.map ty_name args))
 
 let is_aggregate_ty = function
   | Struct_ty _ | Enum_ty _ -> true
@@ -325,6 +329,8 @@ let scalar_size_align span ty : int * int =
       err span
         "map/set fields are not in the sla unit 10 subset (a \
          map or set cannot be a struct/enum field yet)"
+  | Ty_var _ | Generic_ty _ ->
+      err span "internal: generic type was not monomorphized"
   | _ -> err span "internal: scalar_size_align on an aggregate type"
 
 let max_aggregate_size = 65536
@@ -379,6 +385,8 @@ let build_layouts (prog : program) :
         err span
           "closure values have no storage layout in sla unit \
            12 (closures cannot be struct/enum fields)"
+    | Ty_var _ | Generic_ty _ ->
+        err span "internal: generic type was not monomorphized"
   and compute_struct visiting span name =
     match Hashtbl.find_opt structs name with
     | Some sl -> sl
@@ -1232,6 +1240,39 @@ and closure_static_ty ctx env (params : closure_param list)
   in
   Closure_ty (ptys, ret)
 
+(* [Option] instantiation payload (unit 13): the synthetic
+   enum's [Some] variant carries one tuple field. *)
+and opt_payload_ty ctx tname : ty option =
+  if not (is_opt_enum_name tname) then None
+  else
+    match Hashtbl.find_opt ctx.enums tname with
+    | Some el ->
+        (match
+           List.find_opt (fun (n, _, _, _) -> n = "Some") el.el_variants
+         with
+         | Some (_, _, [ (_, fty, _) ], _) -> Some fty
+         | _ -> None)
+    | None -> None
+
+(* Result type of a one-parameter closure applied to an
+   [Option] payload (unit 13 [map]/[and_then]). *)
+and opt_closure_result_ty ctx env payload (c : expr) : ty option =
+  match c.edesc with
+  | Closure (params, body) ->
+      (match params with
+       | [ p ] ->
+           let pty =
+             match p.cpty with Some t -> t | None -> payload
+           in
+           let env' = (p.cpname, ("", pty, false)) :: env in
+           static_ty ctx env' body
+       | _ -> None)
+  | Ident name ->
+      (match List.assoc_opt name env with
+       | Some (_, Closure_ty (_, ret), _) -> Some ret
+       | _ -> None)
+  | _ -> None
+
 and static_ty ctx env (e : expr) : ty option =
   match e.edesc with
   | Int_lit (_, suf) -> Option.map (fun t -> Prim t) suf
@@ -1344,6 +1385,24 @@ and static_ty ctx env (e : expr) : ty option =
             | _ -> None)
        | _ ->
       (match static_ty ctx env recv with
+       | Some (Enum_ty tname) when opt_payload_ty ctx tname <> None ->
+           let payload = Option.get (opt_payload_ty ctx tname) in
+           (match mname with
+            | "is_some" | "is_none" -> Some (Prim Sa_types.I1)
+            | "unwrap" | "unwrap_or" | "unwrap_or_else" -> Some payload
+            | "map" ->
+                (match e.edesc with
+                 | Method_call (_, _, [ c ]) ->
+                     (match opt_closure_result_ty ctx env payload c with
+                      | Some u -> Some (Enum_ty (opt_enum_name u))
+                      | None -> None)
+                 | _ -> None)
+            | "and_then" ->
+                (match e.edesc with
+                 | Method_call (_, _, [ c ]) ->
+                     opt_closure_result_ty ctx env payload c
+                 | _ -> None)
+            | _ -> None)
        | Some (Struct_ty tname) | Some (Enum_ty tname) ->
            (match Hashtbl.find_opt ctx.methods (tname, mname) with
             | Some (f, _) -> Some f.ret_ty
@@ -1389,6 +1448,8 @@ and static_ty ctx env (e : expr) : ty option =
       first_tail arms
   | Switch_expr _ -> Some (Prim Sa_types.Void)
   | Cast (_, ty) -> Some ty
+  | Generic_call _ | Generic_struct_lit _ | Some_ctor _ | None_ctor ->
+      None
 
 (* The primitive type an integer literal should take: its suffix,
    else the expected primitive, else [i32] (the frontend scalar
@@ -1535,6 +1596,8 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
       err e.espan
         "borrow expressions (^x) are only supported as call \
          arguments against borrow parameters in sla unit 11"
+  | Generic_call _ | Generic_struct_lit _ | Some_ctor _ | None_ctor ->
+      err e.espan "internal: generic construct was not monomorphized"
   | Cast (inner, ty) ->
       (match ty with
        | Prim pt ->
@@ -1942,6 +2005,7 @@ and vec_check_elem ctx span elem =
       err span
         "Vec of closures is not in the sla unit 12 subset \
          (closures cannot be stored)"
+  | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_elem_stride ctx span elem =
   vec_check_elem ctx span elem;
@@ -1953,6 +2017,7 @@ and vec_elem_stride ctx span elem =
   | Array_ty _ -> err span "internal: vec stride of an array element"
   | Map_ty _ | Set_ty _ -> err span "internal: vec stride of a map/set element"
   | Closure_ty _ -> err span "internal: vec stride of a closure element"
+  | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_home_alloc ctx =
   let home = fresh_reg ctx in
@@ -1989,6 +2054,7 @@ and vec_copy_elem ctx span dst src elem =
   | Array_ty _ -> err span "internal: vec copy of an array element"
   | Map_ty _ | Set_ty _ -> err span "internal: vec copy of a map/set element"
   | Closure_ty _ -> err span "internal: vec copy of a closure element"
+  | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 (* Runtime element-copy loop: copy [n] elements of [elem] from
    [src_buf] to [dst_buf]. *)
@@ -2168,6 +2234,7 @@ and lower_vec_index_read ctx env (e : expr) target idx elem
       err e.espan
         "Vec of closures is not in the sla unit 12 subset \
          (closures cannot be stored)"
+  | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
 
 (* [v.push(x)]: the argument is materialised first (it may
    read [v] itself), then the buffer grows if full, then the
@@ -2220,6 +2287,7 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
         err arg.espan
           "Vec of closures is not in the sla unit 12 subset \
            (closures cannot be stored)"
+    | Ty_var _ | Generic_ty _ -> err arg.espan "internal: generic type was not monomorphized"
   in
   (* Grow if full: new capacity is max(4, 2*cap). *)
   let len = vec_load_len ctx home in
@@ -2292,6 +2360,7 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
         err e.espan
           "Vec of closures is not in the sla unit 12 subset \
            (closures cannot be stored)"
+    | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
   in
   let result_slot =
     match elem with
@@ -2885,6 +2954,7 @@ and vec_elem_eq ctx span a_addr b_addr elem : string =
       err span
         "Vec of closures is not in the sla unit 12 subset \
          (closures cannot be stored)"
+  | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_content_eq ctx span a_home b_home elem : string =
   let stride = vec_elem_stride ctx span elem in
@@ -3110,6 +3180,7 @@ and store_value_at ctx env span home off fty (value : expr) =
       err span
         "closure fields are not in the sla unit 12 subset \
          (closures cannot be stored)"
+  | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
   let sl = struct_layout ctx e.espan name in
@@ -3240,7 +3311,8 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
             | Closure_ty _ ->
                 err e.espan
                   "closure fields are not in the sla unit 12 \
-                   subset (closures cannot be stored)"))
+                   subset (closures cannot be stored)"
+            | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"))
   | Some (Enum_ty ename) ->
       err e.espan
         (Printf.sprintf
@@ -3296,6 +3368,7 @@ and lower_arg ctx env (p : param) arg : string list =
            "borrow argument must be a place (a variable or \
             field path) in sla unit 11");
   match p.pty with
+  | Ty_var _ | Generic_ty _ -> err arg.espan "internal: generic type was not monomorphized"
   | Array_ty (elem, n) ->
       let (home, aelem, an) = lower_array_value ctx env arg in
       if aelem <> elem || an <> n then
@@ -3552,6 +3625,353 @@ and lower_closure_call ctx env (e : expr)
   ctx.closure_depth <- ctx.closure_depth - 1;
   result
 
+(* [Option] method surface (unit 13), mirroring the SA
+   stdlib [OPTION_*] macros: [is_some]/[is_none] compare
+   the tag, [unwrap] panics 17 on [None] (the referee's
+   OPTION_UNWRAP panic), [unwrap_or] evaluates its default
+   eagerly (the macro binds it first), [unwrap_or_else]
+   expands its closure only on the [None] edge, and
+   [map]/[and_then] expand their closure only on the
+   [Some] edge with the payload bound to the parameter. *)
+and lower_option_method ctx env (e : expr) recv tname payload mname args
+    : operand * ty =
+  let (home, _ty) = aggregate_home ctx env recv in
+  let el = enum_layout ctx e.espan tname in
+  let (_, some_disc, some_fields, _) =
+    List.find (fun (n, _, _, _) -> n = "Some") el.el_variants
+  in
+  let payload_off =
+    match some_fields with [ (_, _, off) ] -> off | _ -> 8
+  in
+  let opt_closure c =
+    match c.edesc with
+    | Closure (params, body) -> (params, body, env)
+    | Ident name ->
+        let (reg, ty, _pinned) = lookup_env c.espan env name in
+        (match ty with
+         | Closure_ty _ ->
+             (match Hashtbl.find_opt ctx.closure_lits reg with
+              | Some (params, body, denv) -> (params, body, denv)
+              | None ->
+                  err c.espan
+                    "closure binding lost its literal in sla unit 13")
+         | _ ->
+             err c.espan
+               "Option.map/and_then/unwrap_or_else argument must \
+                be a closure literal or closure binding in sla \
+                unit 13")
+    | _ ->
+        err c.espan
+          "Option.map/and_then/unwrap_or_else argument must be \
+           a closure literal or closure binding in sla unit 13"
+  in
+  let bind_default d =
+    match payload with
+    | Prim Sa_types.Ptr ->
+        let (text, len_text) = string_operand ctx env d in
+        Hashtbl.replace ctx.str_lens text len_text;
+        ("__sla_opt_default", (text, payload, false)) :: env
+    | Prim _ ->
+        let (opnd, ty) = lower_expr ctx env ~expected:(Some payload) d in
+        let opnd = coerce ctx d.espan opnd ty payload in
+        ("__sla_opt_default", (operand_text opnd, payload, false)) :: env
+    | Struct_ty _ | Enum_ty _ ->
+        let (h, ty) = aggregate_home ctx env d in
+        if ty <> payload then
+          err d.espan
+            (Printf.sprintf
+               "unwrap_or default has type %s, expected %s"
+               (ty_name ty) (ty_name payload));
+        ("__sla_opt_default", (h, payload, true)) :: env
+    | Array_ty (elem, n) ->
+        let (h, selem, sn) = lower_array_value ctx env d in
+        if selem <> elem || sn <> n then
+          err d.espan
+            (Printf.sprintf
+               "unwrap_or default has type %s, expected %s"
+               (ty_name (Array_ty (selem, sn))) (ty_name payload));
+        ("__sla_opt_default", (h, payload, true)) :: env
+    | _ ->
+        err d.espan
+          (Printf.sprintf
+             "Option payloads of type %s are not in the sla unit \
+              13 subset"
+             (ty_name payload))
+  in
+  let payload_tail name =
+    { stmts = []; tail = Some { edesc = Ident name; espan = e.espan } }
+  in
+  let branch_on_tag () =
+    let tag = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag home);
+    let c = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = eq %s, %Ld" c tag some_disc);
+    let l_some = fresh_label ctx "OPT_SOME" in
+    let l_none = fresh_label ctx "OPT_NONE" in
+    let l_end = fresh_label ctx "OPT_END" in
+    emit_terminator ctx
+      (Printf.sprintf "br %s -> %s, %s" c l_some l_none);
+    (l_some, l_none, l_end)
+  in
+  match (mname, args) with
+  | "is_some", [] ->
+      let tag = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag home);
+      let c = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = eq %s, %Ld" c tag some_disc);
+      (Reg c, Prim Sa_types.I1)
+  | "is_none", [] ->
+      let tag = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag home);
+      let c = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = eq %s, 0" c tag);
+      (Reg c, Prim Sa_types.I1)
+  | "is_some", _ | "is_none", _ ->
+      err e.espan (Printf.sprintf "%s takes no arguments" mname)
+  | "unwrap", [] ->
+      (match payload with
+       | Prim Sa_types.Ptr ->
+           let pair = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = stack_alloc 16" pair);
+           let (l_some, l_none, l_end) = branch_on_tag () in
+           emit_label ctx l_some;
+           copy_bytes ctx pair (addr_of ctx home payload_off) 16;
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_none;
+           emit_terminator ctx "panic(17)";
+           emit_label ctx l_end;
+           let p = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p pair);
+           let l = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+8 as u64" l pair);
+           Hashtbl.replace ctx.str_lens p l;
+           Hashtbl.replace ctx.str_durable p false;
+           (Reg p, Prim Sa_types.Ptr)
+       | _ ->
+           let result = make_result_slot ctx e.espan payload 1 in
+           let (l_some, l_none, l_end) = branch_on_tag () in
+           emit_label ctx l_some;
+           let env' =
+             bind_payload_field ctx env e.espan home payload payload_off
+               "__sla_opt_payload"
+           in
+           lower_block_into ctx env' (payload_tail "__sla_opt_payload")
+             result;
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_none;
+           emit_terminator ctx "panic(17)";
+           emit_label ctx l_end;
+           result_operand result)
+  | "unwrap", _ -> err e.espan "unwrap takes no arguments"
+  | "unwrap_or", [ d ] ->
+      let env_d = bind_default d in
+      (match payload with
+       | Prim Sa_types.Ptr ->
+           let pair = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = stack_alloc 16" pair);
+           let (l_some, l_none, l_end) = branch_on_tag () in
+           emit_label ctx l_some;
+           copy_bytes ctx pair (addr_of ctx home payload_off) 16;
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_none;
+           let (text, len_text) =
+             string_operand ctx env_d
+               { edesc = Ident "__sla_opt_default"; espan = e.espan }
+           in
+           emit ctx (Printf.sprintf "store %s+0, %s as ptr" pair text);
+           emit ctx (Printf.sprintf "store %s+8, %s as u64" pair len_text);
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_end;
+           let p = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p pair);
+           let l = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+8 as u64" l pair);
+           Hashtbl.replace ctx.str_lens p l;
+           Hashtbl.replace ctx.str_durable p false;
+           (Reg p, Prim Sa_types.Ptr)
+       | _ ->
+           let result = make_result_slot ctx e.espan payload 1 in
+           let (l_some, l_none, l_end) = branch_on_tag () in
+           emit_label ctx l_some;
+           let env' =
+             bind_payload_field ctx env e.espan home payload payload_off
+               "__sla_opt_payload"
+           in
+           lower_block_into ctx env' (payload_tail "__sla_opt_payload")
+             result;
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_none;
+           lower_block_into ctx env_d (payload_tail "__sla_opt_default")
+             result;
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_end;
+           result_operand result)
+  | "unwrap_or", _ -> err e.espan "unwrap_or takes exactly one argument"
+  | "unwrap_or_else", [ c ] ->
+      let (params, body, denv) = opt_closure c in
+      if params <> [] then
+        err e.espan
+          "Option.unwrap_or_else takes a zero-parameter closure \
+           in sla unit 13";
+      if ctx.closure_depth >= 64 then
+        err e.espan
+          "closure expansion nested too deeply in sla unit 13 \
+           (inline expansion limit 64)";
+      ctx.closure_depth <- ctx.closure_depth + 1;
+      let result =
+        match payload with
+        | Prim Sa_types.Ptr ->
+            let pair = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = stack_alloc 16" pair);
+            let (l_some, l_none, l_end) = branch_on_tag () in
+            emit_label ctx l_some;
+            copy_bytes ctx pair (addr_of ctx home payload_off) 16;
+            emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+            emit_label ctx l_none;
+            let (text, len_text) = string_operand ctx denv body in
+            emit ctx (Printf.sprintf "store %s+0, %s as ptr" pair text);
+            emit ctx
+              (Printf.sprintf "store %s+8, %s as u64" pair len_text);
+            emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+            emit_label ctx l_end;
+            let p = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p pair);
+            let l = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = load %s+8 as u64" l pair);
+            Hashtbl.replace ctx.str_lens p l;
+            Hashtbl.replace ctx.str_durable p false;
+            (Reg p, Prim Sa_types.Ptr)
+        | _ ->
+            let result = make_result_slot ctx e.espan payload 1 in
+            let (l_some, l_none, l_end) = branch_on_tag () in
+            emit_label ctx l_some;
+            let env' =
+              bind_payload_field ctx env e.espan home payload payload_off
+                "__sla_opt_payload"
+            in
+            lower_block_into ctx env' (payload_tail "__sla_opt_payload")
+              result;
+            emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+            emit_label ctx l_none;
+            lower_block_into ctx denv
+              { stmts = []; tail = Some body } result;
+            emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+            emit_label ctx l_end;
+            result_operand result
+      in
+      ctx.closure_depth <- ctx.closure_depth - 1;
+      result
+  | "unwrap_or_else", _ ->
+      err e.espan
+        "unwrap_or_else takes exactly one argument (a closure)"
+  | "map", [ c ] ->
+      let u =
+        match opt_closure_result_ty ctx env payload c with
+        | Some u -> u
+        | None ->
+            err e.espan
+              "cannot infer the Option.map result type in sla \
+               unit 13"
+      in
+      let rname = opt_enum_name u in
+      let rel = enum_layout ctx e.espan rname in
+      let (_, rdisc, rfields, _) =
+        List.find (fun (n, _, _, _) -> n = "Some") rel.el_variants
+      in
+      let u_off = match rfields with [ (_, _, off) ] -> off | _ -> 8 in
+      let (params, body, denv) = opt_closure c in
+      let pname =
+        match params with
+        | [ p ] -> p.cpname
+        | _ ->
+            err e.espan
+              "Option.map takes a one-parameter closure in sla \
+               unit 13"
+      in
+      if ctx.closure_depth >= 64 then
+        err e.espan
+          "closure expansion nested too deeply in sla unit 13 \
+           (inline expansion limit 64)";
+      ctx.closure_depth <- ctx.closure_depth + 1;
+      let result_home = aggregate_alloc ctx rel.el_size in
+      let (l_some, l_none, l_end) = branch_on_tag () in
+      emit_label ctx l_some;
+      let env' =
+        bind_payload_field ctx denv e.espan home payload payload_off pname
+      in
+      store_value_at ctx env' e.espan result_home u_off u body;
+      emit ctx (Printf.sprintf "store %s+0, %Ld as i64" result_home rdisc);
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_none;
+      emit ctx (Printf.sprintf "store %s+0, 0 as i64" result_home);
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_end;
+      ctx.closure_depth <- ctx.closure_depth - 1;
+      (Reg result_home, Enum_ty rname)
+  | "map", _ ->
+      err e.espan "map takes exactly one argument (a closure)"
+  | "and_then", [ c ] ->
+      let rty =
+        match opt_closure_result_ty ctx env payload c with
+        | Some (Enum_ty rname) when opt_payload_ty ctx rname <> None ->
+            Enum_ty rname
+        | Some t ->
+            err e.espan
+              (Printf.sprintf
+                 "Option.and_then closure returns %s; it must \
+                  return an Option in sla unit 13"
+                 (ty_name t))
+        | None ->
+            err e.espan
+              "cannot infer the Option.and_then result type in \
+               sla unit 13"
+      in
+      let (params, body, denv) = opt_closure c in
+      let pname =
+        match params with
+        | [ p ] -> p.cpname
+        | _ ->
+            err e.espan
+              "Option.and_then takes a one-parameter closure in \
+               sla unit 13"
+      in
+      if ctx.closure_depth >= 64 then
+        err e.espan
+          "closure expansion nested too deeply in sla unit 13 \
+           (inline expansion limit 64)";
+      ctx.closure_depth <- ctx.closure_depth + 1;
+      let result_home =
+        aggregate_alloc ctx (aggregate_size ctx e.espan rty)
+      in
+      let (l_some, l_none, l_end) = branch_on_tag () in
+      emit_label ctx l_some;
+      let env' =
+        bind_payload_field ctx denv e.espan home payload payload_off pname
+      in
+      let (src, sty) = aggregate_home ctx env' body in
+      if sty <> rty then
+        err body.espan
+          (Printf.sprintf
+             "Option.and_then closure returns %s, expected %s"
+             (ty_name sty) (ty_name rty));
+      copy_aggregate ctx e.espan result_home src rty;
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_none;
+      emit ctx (Printf.sprintf "store %s+0, 0 as i64" result_home);
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_end;
+      ctx.closure_depth <- ctx.closure_depth - 1;
+      (Reg result_home, rty)
+  | "and_then", _ ->
+      err e.espan "and_then takes exactly one argument (a closure)"
+  | _ ->
+      err e.espan
+        (Printf.sprintf
+           "Option has no method '%s' in sla unit 13 (the Option \
+            method surface is is_some, is_none, unwrap, \
+            unwrap_or, unwrap_or_else, map, and and_then)"
+           mname)
+
 and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
   (* Fused [v.pop().unwrap()] (the referee's DIAG fix-4
      shape): [pop] alone is an Option value, which this
@@ -3684,6 +4104,10 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                 "Vec has no method '%s' in sla unit 8 (the Vec \
                  method surface is push and pop().unwrap())"
                 mname))
+  | Some (Enum_ty tname) when opt_payload_ty ctx tname <> None ->
+      lower_option_method ctx env e recv tname
+        (Option.get (opt_payload_ty ctx tname))
+        mname args
   | Some (Struct_ty tname) | Some (Enum_ty tname) ->
       (match Hashtbl.find_opt ctx.methods (tname, mname) with
        | None ->
@@ -4825,6 +5249,7 @@ and make_result_slot ctx span result_ty string_buf_size =
         "a branch producing a closure is not in the sla \
          unit 12 subset (closures cannot be stored or \
          returned)"
+  | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and result_operand = function
   | `Scalar (r, t) -> (Reg r, Prim t)
@@ -5199,10 +5624,13 @@ and bind_payload_field ctx env span home fty off bname =
       err span
         "closure payload fields are not in the sla unit 12 \
          subset (closures cannot be stored)"
+  | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and bind_match_arm ctx env home el (arm : match_arm) =
   match arm.pat.pdesc with
   | PWildcard -> env
+  | PSome _ | PNone ->
+      err arm.pat.pspan "internal: Option pattern was not monomorphized"
   | PEnum (_, pv, bindings) ->
       let (_, _, vfields, vtuple) =
         List.find (fun (n, _, _, _) -> n = pv) el.el_variants
@@ -5280,6 +5708,9 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
   List.iter
     (fun (arm : match_arm) ->
        match arm.pat.pdesc with
+       | PSome _ | PNone ->
+           err arm.pat.pspan
+             "internal: Option pattern was not monomorphized"
        | PWildcard ->
            if !wildcard_unguarded then
              err arm.pat.pspan "unreachable match arm after an unguarded _ arm";
@@ -5387,6 +5818,9 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
        let l_body = fresh_label ctx "MATCH_ARM" in
        let l_next = fresh_label ctx "MATCH_NEXT" in
        (match arm.pat.pdesc with
+        | PSome _ | PNone ->
+            err arm.pat.pspan
+              "internal: Option pattern was not monomorphized"
         | PWildcard ->
             emit_terminator ctx (Printf.sprintf "jmp %s" l_body)
         | PEnum (_, pv, _) ->
@@ -5714,6 +6148,7 @@ and free_scalar_captures (env : env) (params : closure_param list)
                match arm.pat.pdesc with
                | PEnum (_, _, bs) -> bs
                | PWildcard -> []
+               | PSome _ | PNone -> []
              in
              let bound' = bindings @ bound in
              (match arm.guard with
@@ -5789,6 +6224,7 @@ and collect_carried env (b : block) : string list =
                match arm.pat.pdesc with
                | PEnum (_, _, bs) -> bs
                | PWildcard -> []
+               | PSome _ | PNone -> []
              in
              let locals' = bindings @ locals in
              (match arm.guard with
@@ -6068,6 +6504,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
         | _ -> (opnd, ty)
       in
       (match ty with
+       | Ty_var _ | Generic_ty _ -> err s.sspan "internal: generic type was not monomorphized"
        | Closure_ty _ ->
            err s.sspan
              "a closure value in sla unit 12 may only be \
@@ -6430,7 +6867,8 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                        (Printf.sprintf
                           "cannot assign to closure binding \
                            '%s' in sla unit 12"
-                          name)))
+                          name)
+                 | Ty_var _ | Generic_ty _ -> err s.sspan "internal: generic type was not monomorphized"))
        | Field _ | Index _ ->
            let rec rooted (p : expr) =
              match p.edesc with
@@ -6569,7 +7007,8 @@ and lower_stmt ctx env (s : stmt) : env * bool =
        | Some _, Closure_ty _ ->
            err s.sspan
              "closure return values are not in the sla unit \
-              12 subset (closures cannot be returned)");
+              12 subset (closures cannot be returned)"
+       | Some _, (Ty_var _ | Generic_ty _) -> err s.sspan "internal: generic type was not monomorphized");
       (env, true)
   | Expr_stmt e ->
       let (_opnd, _ty) = lower_expr ctx env ~expected:None e in
@@ -6701,7 +7140,8 @@ let lower_func ctx (f : func_decl) =
    | Closure_ty _ ->
        err f.fspan
          "closure return values are not in the sla unit 12 \
-          subset (closures cannot be returned)");
+          subset (closures cannot be returned)"
+   | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized");
   List.iter
     (fun (p : param) ->
        (match p.pty with
@@ -6715,7 +7155,8 @@ let lower_func ctx (f : func_decl) =
         | Closure_ty _ ->
             err f.fspan
               "closure parameters are not in the sla unit 12 \
-               subset (closures cannot be passed)");
+               subset (closures cannot be passed)"
+        | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized");
        if p.pborrow then
          match p.pty with
          | Prim Sa_types.Ptr | Array_ty _ | Struct_ty _ | Enum_ty _
@@ -6787,7 +7228,8 @@ let lower_func ctx (f : func_decl) =
                   err f.fspan
                     "closure parameters are not in the sla \
                      unit 12 subset (closures cannot be \
-                     passed)")
+                     passed)"
+              | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized")
            f.params)
   in
   if f.is_extern then begin
@@ -6841,7 +7283,8 @@ let lower_func ctx (f : func_decl) =
                "extern fn string parameters are not in the sla \
                 unit 7 subset (the ptr+len pair has no extern \
                 surface)"
-         | Prim _ -> ())
+         | Prim _ -> ()
+         | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized")
       f.params;
     Buffer.add_string ctx.out
       (Printf.sprintf "@extern %s(%s) -> %s\n\n" f.fname param_text
@@ -7042,6 +7485,7 @@ let resolved_imports =
     "sa_std/core/option.sa" ]
 
 let lower_program (prog : program) : string =
+  let prog = Sla_mono.monomorphize prog in
   let (structs, enums) = build_layouts prog in
   let sigs = Hashtbl.create 16 in
   let methods = Hashtbl.create 16 in

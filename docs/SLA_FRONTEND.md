@@ -648,8 +648,78 @@ constructs or unresolved imports, 0 test-fail.
   values, scalar borrow parameters, `&` parameters — 19
   fail-loud demos remain.
 
+## Unit 13 — generics and `Option` (muse 61256)
+
+- Subset (muse 61262): generic functions, generic structs,
+  and the generic `Option<T>` core surface. `Result<T, E>`
+  stays out (a later unit): `Result` types, `Ok`/`Err`
+  constructors, and `Ok`/`Err` patterns still reject
+  loudly, naming the later unit.
+- Monomorphization (`lib/sla/sla_mono.ml`, run before
+  lowering): `Option<T>` becomes a synthetic enum
+  `__sla_opt_<payload>` with variants `None` = 0 and
+  `Some(T)` = 1 (the SA stdlib tag order); `Some(v)` /
+  `None` / `Option::Some(v)` / `Option::None` and
+  `Some`/`None` patterns rewrite to that enum's literals
+  and patterns. Generic structs and generic functions
+  instantiate per type-argument tuple (`Box__i64`,
+  `id__i64`); explicit `id<int>(5)` uses the written
+  arguments, bare `id(7)` infers them by unifying
+  parameter types against argument types (unsuffixed
+  integer literals infer as `i32`, matching lowering).
+  `None`/`Some` arguments to generic calls are deferred
+  until sibling arguments bind the variables they
+  mention. Uninstantiated generic templates still get an
+  identity-substitution validation pass, so undefined
+  variables and undeclared types inside them reject
+  loudly instead of being silently dropped. A user
+  `struct Option<T>` (the referee's generics test shape)
+  shadows the builtin: `Option<T>` then parses as that
+  struct's instantiation, and `Some`/`None` constructors
+  reject loudly. Payloads that the existing layout rules
+  exclude (`Vec`, `f64`, map/set, closure fields) keep
+  their loud layout errors.
+- `Option` methods (lowered against the synthetic enum,
+  mirroring the SA stdlib `OPTION_*` macros):
+  `is_some`/`is_none` compare the tag; `unwrap` panics
+  17 on `None` (the referee's `OPTION_UNWRAP` panic);
+  `unwrap_or` evaluates its default eagerly (the macro
+  binds it first); `unwrap_or_else` expands its closure
+  only on the `None` edge; `map`/`and_then` expand their
+  closure only on the `Some` edge with the payload bound
+  to the parameter. Any other `Option` method (`expect`,
+  `copied`, `unwrap_or_default`, ...) rejects loudly and
+  lists the supported surface.
+- `None` without an expected type rejects loudly
+  (annotate the binding); `Some(v)` without one infers
+  the payload from `v`. Generic enums, generic
+  impls/methods, generic extern fns, optional chaining
+  (`?.`, `??`), and type arguments on non-generic names
+  reject loudly.
+- Tests: `test/test_sla.ml` unit-13 section (50 cases:
+  Option match/predicates/unwrap family with struct,
+  string, bool and nested payloads, match guards and
+  void arms, `map`/`and_then`/`unwrap_or_else`, the
+  referee's direct Option tests, `unwrap`-on-`None`
+  panic 17, generic fns explicit/inferred/recursive/
+  nested, generic structs incl. `Option` fields and a
+  user `struct Option<T>`, and the negative probes);
+  referee differential (`sla-differential-unit13.py`):
+  the 5 target demos (15, 104, 190, 221, 274) join Arm A
+  stdout-asserted, referee `test_unit_option_direct`,
+  `test_unit_option_methods`, and `test_unit_generics`
+  run verbatim in Arm E; `test_unit_option_match` stays
+  out of Arm E because its `Result` half imports
+  `result.sa` (the Option guard/void-arm shapes are
+  pinned by unit-13 `test_sla` cases instead).
+- Still loudly rejected: `Result` values (2 demos),
+  unsuffixed literals that overflow `i32` (5), string
+  switch patterns (2), string comparison, const arrays,
+  string arrays, `|=` and chained assignment (5
+  singletons), first-class closure values, scalar borrow
+  parameters, `&` parameters.
+
 ## Next units (planned)
 
-13. String ordering/switch; generics and generic
-    `Option`/`Result` values.
-14. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.
+14. `Result<T, E>` core surface; string ordering/switch.
+15. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.

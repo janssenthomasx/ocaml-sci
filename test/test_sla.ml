@@ -1215,9 +1215,9 @@ let test_unit6 () =
   expect_sla_error "reject tuple payload arity"
     "enum E { V(i32, i32) } fn main() -> i32 { let e = E::V(1); return 0; }"
     "payload value(s)";
-  expect_sla_error "reject generic struct"
-    "struct Box<T> { v: T } fn main() -> i32 { return 0; }"
-    "generic structs";
+  expect_sla_error "reject generic struct undeclared type var"
+    "struct Box<T> { v: U } fn main() -> i32 { return 0; }"
+    "not declared";
   expect_sla_error "reject tuple struct"
     "struct S(i32, i32) fn main() -> i32 { return 0; }"
     "tuple structs";
@@ -1260,9 +1260,9 @@ let test_unit6 () =
   expect_sla_error "reject array of structs"
     "struct P { x: i32 } fn main() -> i32 { let a = [P { x: 1 }]; return 0; }"
     "arrays of 'P'";
-  expect_sla_error "reject Option constructor"
-    "fn main() -> i32 { let o = Some(5); return 0; }"
-    "Option/Result constructors";
+  expect_sla_error "reject Result constructor"
+    "fn main() -> i32 { let r = Ok(5); return 0; }"
+    "Result constructors";
   expect_sla_error "reject float field"
     "struct P { x: f64 } fn main() -> i32 { return 0; }"
     "fields of type 'f64'";
@@ -2623,6 +2623,299 @@ let test_unit12 () =
      return f + 1; }"
     "used as a value"
 
+(* ------------------------------------------------------------------ *)
+(* Unit 13: generic fn/struct + Option (monomorphized)                *)
+(* ------------------------------------------------------------------ *)
+
+let test_unit13 () =
+  expect_run_stdout "option match some none"
+    "fn opt_or(opt: Option<int>, fallback: int) -> int { \
+     let r = match opt { Some(v) => { v + 1 }, \
+     None => { fallback }, }; return r; } \
+     fn main() -> i32 { let a: Option<int> = Option::Some(41); \
+     println(\"{}\", opt_or(a, -1)); \
+     let b: Option<int> = Option::None; \
+     println(\"{}\", opt_or(b, -1)); return 0; }"
+    0 "42\n-1\n";
+  expect_run_stdout "option predicates inferred"
+    "fn main() -> i32 { let o = Some(5); \
+     let n: Option<int> = None; \
+     println(\"{},{}\", if o.is_some() { 1 } else { 0 }, \
+     if n.is_none() { 1 } else { 0 }); return 0; }"
+    0 "1,1\n";
+  expect_run_stdout "option unwrap and unwrap_or"
+    "fn main() -> i32 { let s: Option<i32> = Some(7); \
+     let n: Option<i32> = None; \
+     println(\"{},{},{}\", s.unwrap(), s.unwrap_or(9), \
+     n.unwrap_or(9)); return 0; }"
+    0 "7,7,9\n";
+  expect_run_stdout "option none call forms"
+    "fn main() -> i32 { let a: Option<i32> = None(); \
+     let b: Option<i32> = Option::None(); \
+     println(\"{},{}\", a.unwrap_or(3), b.unwrap_or(4)); \
+     return 0; }"
+    0 "3,4\n";
+  expect_run_stdout "option match guard"
+    "fn main() -> i32 { let a: Option<i32> = Option::Some(42); \
+     let r = match a { Some(v) if v > 100 => { v }, \
+     Some(v) => { v + 1 }, None => { -1 }, }; \
+     println(\"{}\", r); return 0; }"
+    0 "43\n";
+  expect_run_stdout "option match void arms"
+    "fn main() -> i32 { let a: Option<i32> = Option::Some(1); \
+     match a { Some(v) => { println(\"{}\", v); }, \
+     None => { println(\"none\"); }, }; return 0; }"
+    0 "1\n";
+  expect_run_stdout "option struct payload"
+    "struct Payload { value: i32 } \
+     fn main() -> i32 { \
+     let s: Option<Payload> = Some(Payload { value: 11 }); \
+     let n: Option<Payload> = None; \
+     println(\"{},{}\", s.unwrap().value, \
+     if n.is_none() { 1 } else { 0 }); return 0; }"
+    0 "11,1\n";
+  expect_run_stdout "option string payload"
+    "fn main() -> i32 { let s: Option<string> = Some(\"hi\"); \
+     let n: Option<string> = None; \
+     println(\"{},{}\", s.unwrap(), n.unwrap_or(\"bye\")); \
+     return 0; }"
+    0 "hi,bye\n";
+  expect_run_stdout "option bool payload"
+    "fn main() -> i32 { let s: Option<bool> = Some(true); \
+     println(\"{}\", if s.unwrap() { 1 } else { 0 }); \
+     return 0; }"
+    0 "1\n";
+  expect_run_stdout "option return value"
+    "fn find(x: i32) -> Option<i32> { \
+     if x > 0 { return Some(x * 2); } return None; } \
+     fn main() -> i32 { \
+     println(\"{},{}\", find(21).unwrap_or(-1), \
+     find(-1).unwrap_or(-1)); return 0; }"
+    0 "42,-1\n";
+  expect_run_stdout "option nested"
+    "fn main() -> i32 { \
+     let o: Option<Option<int>> = Some(Some(7)); \
+     let r = match o { Some(inner) => { inner.unwrap_or(-2) }, \
+     None => { -1 }, }; \
+     println(\"{}\", r); return 0; }"
+    0 "7\n";
+  expect_run_stdout "option in struct field"
+    "struct Wrap { o: Option<int> } \
+     fn main() -> i32 { let w = Wrap { o: Some(5) }; \
+     println(\"{}\", w.o.unwrap_or(-1)); return 0; }"
+    0 "5\n";
+  expect_run_stdout "option reassignment"
+    "fn main() -> i32 { let o: Option<int> = Some(1); \
+     o = None; println(\"{}\", o.unwrap_or(9)); return 0; }"
+    0 "9\n";
+  expect_run_stdout "option map and_then unwrap_or_else"
+    "fn main() -> i32 { let s: Option<i32> = Some(4); \
+     let m: Option<i32> = s.map(|value: i32| value + 3); \
+     let c: Option<i32> = s.and_then(|value: i32| Some(value + 6)); \
+     let n: Option<i32> = None; \
+     let skipped: Option<i32> = n.and_then(|value: i32| Some(value + 1)); \
+     println(\"{},{},{},{}\", m.unwrap(), c.unwrap(), \
+     if skipped.is_none() { 1 } else { 0 }, \
+     n.unwrap_or_else(|| 9)); return 0; }"
+    0 "7,10,1,9\n";
+  expect_run_stdout "option map none stays none"
+    "fn main() -> i32 { let n: Option<i32> = None; \
+     let m = n.map(|value: i32| value + 3); \
+     println(\"{}\", if m.is_none() { 1 } else { 0 }); \
+     return 0; }"
+    0 "1\n";
+  expect_test_panic "option unwrap none panics 17"
+    "fn main() -> i32 { return 0; } \
+     @test \"unwrap none\"() { let n: Option<i32> = None; \
+     if n.unwrap() != 0 { panic(1); }; };"
+    17;
+  expect_tests_pass "option referee direct tests"
+    "@test \"direct\"() { let some: Option<i32> = Some(7); \
+     let none: Option<i32> = None; \
+     if !some.is_some() { panic(31201); }; \
+     if some.is_none() { panic(31202); }; \
+     if none.is_some() { panic(31203); }; \
+     if !none.is_none() { panic(31204); }; \
+     if some.unwrap() != 7 { panic(31205); }; \
+     if some.unwrap_or(9) != 7 { panic(31206); }; \
+     if none.unwrap_or(9) != 9 { panic(31207); }; }; \
+     @test \"assoc\"() { let a: Option<i32> = Option::Some(42); \
+     let b: Option<i32> = Option::None; \
+     let c: Option<i32> = None; \
+     if a.unwrap() != 42 { panic(31211); }; \
+     if !b.is_none() { panic(31212); }; \
+     if !c.is_none() { panic(31213); }; \
+     if b.unwrap_or(5) != 5 { panic(31214); }; };"
+    2;
+  expect_run_stdout "generic fn explicit"
+    "fn id<T>(x: T) -> T { return x; } \
+     fn main() -> i32 { \
+     println(\"{},{},{}\", id<int>(5), id<bool>(true), id<int>(7)); \
+     return 0; }"
+    0 "5,true,7\n";
+  expect_run_stdout "generic fn inferred"
+    "fn id<T>(x: T) -> T { return x; } \
+     fn main() -> i32 { \
+     println(\"{},{}\", id(7), if id(true) { 1 } else { 0 }); \
+     return 0; }"
+    0 "7,1\n";
+  expect_run_stdout "generic fn two params"
+    "fn first<T, U>(a: T, b: U) -> T { return a; } \
+     fn main() -> i32 { \
+     println(\"{},{}\", first(3, true), first<int, bool>(9, false)); \
+     return 0; }"
+    0 "3,9\n";
+  expect_run_stdout "generic fn option param"
+    "fn unwrap_or<T>(o: Option<T>, d: T) -> T { \
+     let r = match o { Some(v) => { v }, None => { d }, }; \
+     return r; } \
+     fn main() -> i32 { \
+     println(\"{},{}\", unwrap_or(Some(5), 9), \
+     unwrap_or(None, 9)); return 0; }"
+    0 "5,9\n";
+  expect_run_stdout "generic fn option return"
+    "fn some_of<T>(x: T) -> Option<T> { return Some(x); } \
+     fn main() -> i32 { \
+     println(\"{}\", some_of(41).unwrap_or(-1) + 1); return 0; }"
+    0 "42\n";
+  expect_run_stdout "generic fn recursion"
+    "fn count<T>(x: T, n: i32) -> i32 { \
+     if n <= 0 { return 0; } return count(x, n - 1) + 1; } \
+     fn main() -> i32 { println(\"{}\", count(true, 5)); \
+     return 0; }"
+    0 "5\n";
+  expect_run_stdout "generic fn nested generic call"
+    "fn id<T>(x: T) -> T { return x; } \
+     fn wrap<T>(x: T) -> T { return id(x); } \
+     fn main() -> i32 { println(\"{}\", wrap(42)); return 0; }"
+    0 "42\n";
+  expect_run_stdout "generic fn string"
+    "fn id<T>(x: T) -> T { return x; } \
+     fn main() -> i32 { println(\"{}\", id<string>(\"hi\")); \
+     return 0; }"
+    0 "hi\n";
+  expect_run_stdout "generic struct box"
+    "struct Box<T> { v: T } \
+     fn main() -> i32 { let a = Box<int> { v: 5 }; \
+     let b = Box<bool> { v: true }; \
+     println(\"{},{}\", a.v, if b.v { 1 } else { 0 }); \
+     return 0; }"
+    0 "5,1\n";
+  expect_run_stdout "generic struct field write"
+    "struct Box<T> { v: T } \
+     fn main() -> i32 { let a = Box<int> { v: 5 }; \
+     a.v = 6; println(\"{}\", a.v); return 0; }"
+    0 "6\n";
+  expect_run_stdout "generic struct two params"
+    "struct Pair<T, U> { a: T, b: U } \
+     fn main() -> i32 { let p = Pair<int, bool> { a: 3, b: true }; \
+     println(\"{},{}\", p.a, if p.b { 1 } else { 0 }); \
+     return 0; }"
+    0 "3,1\n";
+  expect_run_stdout "generic struct option field"
+    "struct Holder<T> { v: Option<T> } \
+     fn main() -> i32 { let h = Holder<int> { v: Some(3) }; \
+     println(\"{}\", h.v.unwrap_or(-1)); return 0; }"
+    0 "3\n";
+  expect_run_stdout "generic fn generic struct param"
+    "struct Box<T> { v: T } \
+     fn get<T>(b: Box<T>) -> T { return b.v; } \
+     fn main() -> i32 { \
+     println(\"{}\", get(Box<int> { v: 42 })); return 0; }"
+    0 "42\n";
+  expect_run_stdout "user generic struct named Option"
+    "struct Option<T> { has_value: bool, value: T } \
+     fn some_int(v: int) -> Option<int> { \
+     let opt = Option<int> { has_value: true, value: v }; \
+     return opt; } \
+     fn none_int() -> Option<int> { \
+     let opt = Option<int> { has_value: false, value: 0 }; \
+     return opt; } \
+     fn unwrap_or(opt: Option<int>, fallback: int) -> int { \
+     if opt.has_value { let v = opt.value; return v; } \
+     else { return fallback; }; } \
+     fn main() -> i32 { \
+     println(\"{},{}\", unwrap_or(some_int(42), 0), \
+     unwrap_or(none_int(), 99)); return 0; }"
+    0 "42,99\n";
+  expect_sla_error "reject Result type"
+    "fn main() -> i32 { let r: Result<i32, i32> = Result::Ok(1); \
+     return 0; }"
+    "Result<T, E> values are not in the sla unit 13 subset";
+  expect_sla_error "reject Ok constructor"
+    "fn main() -> i32 { let r = Ok(1); return 0; }"
+    "Result constructors";
+  expect_sla_error "reject None without annotation"
+    "fn main() -> i32 { let n = None; return 0; }"
+    "cannot infer the payload type of None";
+  expect_sla_error "reject Some arity"
+    "fn main() -> i32 { let o = Some(1, 2); return 0; }"
+    "Some takes exactly one argument";
+  expect_sla_error "reject Option bogus constructor"
+    "fn main() -> i32 { let o: Option<int> = Option::Bogus(1); \
+     return 0; }"
+    "Option has no constructor";
+  expect_sla_error "reject generic fn targ arity"
+    "fn id<T>(x: T) -> T { return x; } \
+     fn main() -> i32 { return id<int, bool>(5); }"
+    "takes 1 type argument";
+  expect_sla_error "reject generic fn uninferred targ"
+    "fn zero<T>() -> i32 { return 0; } \
+     fn main() -> i32 { return zero(); }"
+    "cannot infer type argument";
+  expect_sla_error "reject generic struct without targs"
+    "struct Box<T> { v: T } \
+     fn main() -> i32 { let a = Box { v: 5 }; return a.v; }"
+    "needs type arguments";
+  expect_sla_error "reject plain struct with targs"
+    "struct P { v: i32 } \
+     fn main() -> i32 { let a: P<int> = P { v: 5 }; return a.v; }"
+    "is not generic";
+  expect_sla_error "reject Option unknown method"
+    "fn main() -> i32 { let o: Option<int> = Some(1); \
+     return o.expect(\"x\"); }"
+    "Option has no method";
+  expect_sla_error "reject map non-closure"
+    "fn main() -> i32 { let o: Option<int> = Some(1); \
+     let m = o.map(3); return 0; }"
+    "must be a closure literal";
+  expect_sla_error "reject and_then non-option result"
+    "fn main() -> i32 { let o: Option<int> = Some(1); \
+     let m = o.and_then(|v: int| v + 1); return 0; }"
+    "must return an Option";
+  expect_sla_error "reject generic enum"
+    "enum E<T> { A(T), B } fn main() -> i32 { return 0; }"
+    "generic enums";
+  expect_sla_error "reject generic impl"
+    "struct Box<T> { v: T } \
+     impl Box<T> { fn get(self) -> i32 { return 0; } } \
+     fn main() -> i32 { return 0; }"
+    "generic impls";
+  expect_sla_error "reject uninstantiated generic fn undefined var"
+    "fn f<T>(x: T) -> T { return y; } \
+     fn main() -> i32 { return 0; }"
+    "undefined variable 'y'";
+  expect_sla_error "reject Option vec payload"
+    "fn main() -> i32 { let o: Option<Vec<i32>> = None; \
+     return 0; }"
+    "Vec fields";
+  expect_sla_error "reject Some pattern on enum"
+    "enum E { A(i32), B } \
+     fn main() -> i32 { let e = E::A(1); \
+     let r = match e { Some(v) => { v }, _ => { 0 }, }; \
+     return r; }"
+    "Option pattern on a scrutinee";
+  expect_sla_error "reject duplicate type parameter"
+    "fn f<T, T>(x: T) -> T { return x; } \
+     fn main() -> i32 { return 0; }"
+    "duplicate type parameter";
+  expect_sla_error "reject generic call aggregate mismatch"
+    "struct Box<T> { v: T } \
+     fn id<T>(x: T) -> T { return x; } \
+     fn main() -> i32 { \
+     let b = id<Box<int>>(5); return b.v; }"
+    "struct/enum value"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -2640,5 +2933,6 @@ let () =
       test_unit10 ();
       test_unit11 ();
       test_unit12 ();
+      test_unit13 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1

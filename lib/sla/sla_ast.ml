@@ -56,6 +56,15 @@ type ty =
          through a plain [let] alias), never passed, returned
          or stored; the type exists so static typing and the
          loud rejections can name it. *)
+  | Ty_var of string
+      (* type variable (unit 13): only inside a generic
+         function/struct template; monomorphization
+         substitutes it away before lowering *)
+  | Generic_ty of string * ty list
+      (* generic type application [Name<args>] (unit 13):
+         a declared generic struct, or the builtin
+         [Option<T>]; monomorphization resolves it to a
+         concrete struct/enum type before lowering *)
 
 type binop =
   | Add | Sub | Mul | Div | Rem
@@ -115,6 +124,23 @@ and expr_desc =
   | Apply of expr * expr list
       (* call of a closure literal (unit 12):
          [(|x: int| x * 2)(21)] *)
+  | Generic_call of string * ty list * expr list
+      (* generic function call with explicit type arguments
+         (unit 13): [id<int>(5)]; monomorphization resolves
+         it to a plain [Call] of the instantiation *)
+  | Generic_struct_lit of string * ty list * (string * expr) list
+      * expr option
+      (* generic struct literal (unit 13):
+         [Box<int> { v: 5 }]; monomorphization resolves it
+         to a plain [Struct_lit] of the instantiation *)
+  | Some_ctor of expr
+      (* [Some(v)] / [Option::Some(v)] (unit 13);
+         monomorphization resolves it to an [Enum_lit] of
+         the payload's [Option] instantiation *)
+  | None_ctor
+      (* [None] / [None()] / [Option::None] /
+         [Option::None()] (unit 13); the payload type comes
+         from the expected type at monomorphization *)
 
 and closure_param = { cpname : string; cpty : ty option }
 
@@ -132,6 +158,13 @@ and pattern_desc =
          written order (["x"] for struct payloads, positional
          for tuple payloads; ["_"] skips a binding) *)
   | PWildcard
+  | PSome of string list
+      (* [Some(v)] / [Option::Some(v)] pattern (unit 13);
+         monomorphization rewrites it to [PEnum] of the
+         scrutinee's [Option] instantiation *)
+  | PNone
+      (* [None] / [Option::None] pattern (unit 13);
+         monomorphization rewrites it to [PEnum] *)
 
 and switch_case = { spat : switch_pat; sbody : block }
 
@@ -172,6 +205,9 @@ type param = { pname : string; pty : ty; pborrow : bool }
 
 type func_decl = {
   fname : string;
+  ftparams : string list;
+      (* generic type parameters (unit 13); empty for plain
+         functions and for monomorphized instantiations *)
   params : param list;
   ret_ty : ty;
   body : block;
@@ -187,6 +223,9 @@ type test_decl = {
 
 type struct_decl = {
   sname : string;
+  stparams : string list;
+      (* generic type parameters (unit 13); empty for plain
+         structs and for monomorphized instantiations *)
   sfields : (string * ty) list;
   sspan : Sla_error.span;
 }
@@ -230,3 +269,30 @@ type decl =
   | Const of const_decl
 
 type program = { decls : decl list }
+
+(* Monomorphization name mangling (unit 13), shared by the
+   monomorphizer (which creates instantiations) and the
+   lowering (which recognises [Option] instantiations by
+   name).  The mangled names are internal: they never appear
+   in source-level diagnostics except through [ty_name]
+   rewrites in the lowering. *)
+let rec ty_mangle = function
+  | Prim t -> Sa_types.prim_type_name t
+  | Array_ty (elem, n) ->
+      Printf.sprintf "arr_%s_%d" (Sa_types.prim_type_name elem) n
+  | Struct_ty name -> name
+  | Enum_ty name -> name
+  | Vec_ty elem -> "vec_" ^ ty_mangle elem
+  | Map_ty _ -> "map"
+  | Set_ty _ -> "set"
+  | Closure_ty _ -> "closure"
+  | Ty_var name -> name
+  | Generic_ty (name, args) ->
+      name ^ "__" ^ String.concat "_" (List.map ty_mangle args)
+
+let opt_enum_name payload = "__sla_opt_" ^ ty_mangle payload
+
+let is_opt_enum_name name =
+  let prefix = "__sla_opt_" in
+  String.length name > String.length prefix
+  && String.sub name 0 (String.length prefix) = prefix
