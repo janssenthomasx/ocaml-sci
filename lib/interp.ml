@@ -8466,6 +8466,9 @@ type tls_cert = {
   tc_san_dns : string list;
   tc_san_ip : string list;
   tc_is_ca : bool;
+  tc_path_len : int option;
+  tc_eku : string list option;
+  tc_ext_bad : bool;
 }
 
 let der_children_of_content content =
@@ -8505,6 +8508,11 @@ let tls_parse_cert der =
                            let san_dns = ref [] in
                            let san_ip = ref [] in
                            let is_ca = ref false in
+                           let path_len = ref None in
+                           let eku = ref None in
+                           let ext_bad = ref false in
+                           let seen_bc = ref false in
+                           let seen_eku = ref false in
                            List.iter
                              (fun e ->
                                 if e.de_tag = 0xA3 then
@@ -8551,6 +8559,8 @@ let tls_parse_cert der =
                                                         else if oid.de_content
                                                                 = "\x55\x1d\x13"
                                                         then begin
+                                                          if !seen_bc then ext_bad := true;
+                                                          seen_bc := true;
                                                           match
                                                             der_top
                                                               v.de_content
@@ -8561,14 +8571,37 @@ let tls_parse_cert der =
                                                                 der_children
                                                                   seq
                                                               with
-                                                              | Some (b :: _)
-                                                                when b.de_tag
-                                                                     = 0x01 ->
-                                                                  is_ca :=
-                                                                    b.de_content
-                                                                    <> "\000"
-                                                              | _ -> ())
-                                                          | None -> ()
+                                                              | Some kids ->
+                                                                  List.iter
+                                                                    (fun k ->
+                                                                       if k.de_tag = 0x01 then
+                                                                         is_ca := k.de_content <> "\000"
+                                                                       else if k.de_tag = 0x02 then begin
+                                                                         let c = k.de_content in
+                                                                         if c = "" || Char.code c.[0] >= 0x80 || String.length c > 4 then ext_bad := true
+                                                                         else begin
+                                                                           let v = ref 0 in
+                                                                           String.iter (fun ch -> v := (!v lsl 8) lor Char.code ch) c;
+                                                                           path_len := Some !v
+                                                                         end
+                                                                       end else ext_bad := true)
+                                                                    kids
+                                                              | None -> ext_bad := true)
+                                                          | None -> ext_bad := true
+                                                        end
+                                                        else if oid.de_content
+                                                                = "\x55\x1d\x25"
+                                                        then begin
+                                                          if !seen_eku then ext_bad := true;
+                                                          seen_eku := true;
+                                                          match der_top v.de_content 0x30 with
+                                                          | Some seq -> (
+                                                              match der_children seq with
+                                                              | Some ((_ :: _) as oids)
+                                                                when List.for_all (fun o -> o.de_tag = 0x06) oids ->
+                                                                  eku := Some (List.map (fun o -> o.de_content) oids)
+                                                              | _ -> ext_bad := true)
+                                                          | None -> ext_bad := true
                                                         end)
                                                | _ -> ())
                                             ext_list
@@ -8593,7 +8626,10 @@ let tls_parse_cert der =
                                tc_not_after = not_after;
                                tc_san_dns = List.rev !san_dns;
                                tc_san_ip = List.rev !san_ip;
-                               tc_is_ca = !is_ca }
+                               tc_is_ca = !is_ca;
+                               tc_path_len = !path_len;
+                               tc_eku = !eku;
+                               tc_ext_bad = !ext_bad }
                        | _ -> None)
                    | _ -> None)
                | _ -> None)
@@ -8936,10 +8972,25 @@ let tls_verify_chain ~anchors ~verify_ss ~host certs =
              ignore the extra cross cert.  Validity is checked for
              certs on the built path (and the anchor), not for
              unused presented certs. *)
+          let eku_ok c =
+            (not c.tc_ext_bad)
+            && (match c.tc_eku with
+                | None -> true
+                | Some oids ->
+                    List.mem "\x55\x1d\x25\x00" oids
+                    || List.mem "\x2b\x06\x01\x05\x05\x07\x03\x01" oids)
+          in
+          let ca_ok c below =
+            eku_ok c && c.tc_is_ca
+            && (match c.tc_path_len with None -> true | Some n -> n >= below)
+          in
+          if not (eku_ok leaf) then false
+          else
           let rec build depth visited cert =
             if depth > 10 || not (valid cert) then false
             else if
               List.exists (fun a -> a.tc_der = cert.tc_der) anchors
+              && (depth = 0 || ca_ok cert (depth - 1))
             then true
             else if
               verify_ss && cert = leaf
@@ -8951,6 +9002,7 @@ let tls_verify_chain ~anchors ~verify_ss ~host certs =
               List.exists
                 (fun anchor ->
                    anchor.tc_subject = cert.tc_issuer
+                   && ca_ok anchor depth
                    && valid anchor
                    && tls_verify_sig anchor.tc_spki cert.tc_sig_alg
                         cert.tc_sig_params cert.tc_tbs cert.tc_sig)
@@ -8959,7 +9011,8 @@ let tls_verify_chain ~anchors ~verify_ss ~host certs =
             else
               List.exists
                 (fun issuer ->
-                   issuer.tc_der <> cert.tc_der
+                   ca_ok issuer depth
+                   && issuer.tc_der <> cert.tc_der
                    && not (List.mem issuer.tc_der visited)
                    && cert.tc_issuer = issuer.tc_subject
                    && tls_verify_sig issuer.tc_spki cert.tc_sig_alg

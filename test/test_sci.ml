@@ -13469,7 +13469,7 @@ L_BAD:
 |}
 
 let test_tls_client_gen ?(extra = []) ?(run_asm = true) ?(p384_chain = false)
-    ?(cross_chain = false) name suite =
+    ?(cross_chain = false) ?(bad_eku = false) ?(bad_ca = false) name suite =
   let dir = Filename.temp_file "tlsmock" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
@@ -13537,6 +13537,41 @@ let test_tls_client_gen ?(extra = []) ?(run_asm = true) ?(p384_chain = false)
              other_key other root_key root_csr cross root_csr other
              other_key cross cross cross cert)
       end
+    end else if bad_eku then
+      Sys.command
+        (Printf.sprintf
+           "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+            -nodes -subj /CN=localhost -addext \
+            subjectAltName=DNS:localhost,IP:127.0.0.1 \
+            -addext extendedKeyUsage=clientAuth 2>/dev/null"
+           key cert)
+    else if bad_ca then begin
+      let root = Filename.concat dir "root.pem" in
+      let root_key = Filename.concat dir "root.key" in
+      let inter = Filename.concat dir "inter.pem" in
+      let inter_key = Filename.concat dir "inter.key" in
+      let inter_csr = Filename.concat dir "inter.csr" in
+      let leaf_csr = Filename.concat dir "leaf.csr" in
+      ca := root;
+      Sys.command
+        (Printf.sprintf
+           "openssl req -x509 -newkey rsa:2048 -nodes -keyout %s -out %s \
+            -days 2 -subj /CN=BadRoot \
+            -addext basicConstraints=critical,CA:TRUE,pathlen:1 2>/dev/null && \
+            openssl req -newkey rsa:2048 -nodes -keyout %s -out %s \
+            -subj /CN=BadInter 2>/dev/null && \
+            printf 'basicConstraints=critical,CA:FALSE\\n' > %s.ext && \
+            openssl x509 -req -in %s -CA %s -CAkey %s -CAcreateserial \
+            -days 2 -out %s -extfile %s.ext 2>/dev/null && \
+            openssl req -newkey rsa:2048 -nodes -keyout %s -out %s \
+            -subj /CN=localhost 2>/dev/null && \
+            printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\\nextendedKeyUsage=serverAuth\\n' > %s.ext && \
+            openssl x509 -req -in %s -CA %s -CAkey %s -CAcreateserial \
+            -days 2 -out %s -extfile %s.ext 2>/dev/null && \
+            cat %s >> %s"
+           root_key root inter_key inter_csr inter inter_csr root root_key
+           inter inter key leaf_csr cert leaf_csr inter inter_key cert cert
+           inter cert)
     end else
       Sys.command
         (Printf.sprintf
@@ -13636,6 +13671,16 @@ let test_tls_client_gen ?(extra = []) ?(run_asm = true) ?(p384_chain = false)
       Buffer.contents buf
     in
     let template =
+      if bad_eku || bad_ca then
+        replace_all
+          (replace_all
+             (replace_all tls_client_src_template
+                "r = call @sa_std_tls_client_connect_config(&HOST, 9, PORT_PLACEHOLDER, cfg, &slot)\n    c = call @chk(r, 0)"
+                "r = call @sa_std_tls_client_connect_config(&HOST, 9, PORT_PLACEHOLDER, cfg, &slot)\n    c = call @chk(r, -100)")
+             "    h = load slot+0 as i64\n    r = call @sa_std_tls_client_write(h, &MSG, 9, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_std_tls_client_read(h, &buf, 256, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    n = load slot+0 as i64\n    c = call @chk(n, 14)\n    cnt = add cnt, c\n    !c\n    !n\n    call @sa_print_bytes(&buf, 14)\n    r = call @sa_std_tls_client_close(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !h\n"
+             "")
+          "done = eq cnt, 9" "done = eq cnt, 5"
+      else
       match suite with
       | None -> tls_client_src_template
       | Some _ ->
@@ -13651,7 +13696,8 @@ let test_tls_client_gen ?(extra = []) ?(run_asm = true) ?(p384_chain = false)
                         "sa_print_bytes(&buf, 10)"
     in
     let expected =
-      match suite with
+      if bad_eku || bad_ca then "ok\n"
+      else match suite with
       | None -> "echo:hello-tlsok\n"
       | Some _ -> "slt-olleh\nok\n"
     in
@@ -13793,6 +13839,12 @@ let test_tls_client_p384_chain () =
 let test_tls_client_cross_chain () =
   test_tls_client_gen ~p384_chain:true ~cross_chain:true
     "tls client cross chain" None
+
+let test_tls_client_bad_eku () =
+  test_tls_client_gen ~bad_eku:true "tls client bad eku" None
+
+let test_tls_client_bad_ca () =
+  test_tls_client_gen ~bad_ca:true "tls client bad ca" None
 
 let test_tls_client_1302 () =
   test_tls_client_gen "tls client 1302" (Some "TLS_AES_256_GCM_SHA384")
@@ -15766,6 +15818,7 @@ let test_tls_mtls () =
     && gen (Printf.sprintf "openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout %s -out %s -nodes -subj /CN=client1" leafkey leafcsr) = 0
     && gen (Printf.sprintf "openssl x509 -req -in %s -CA %s -CAkey %s -CAcreateserial -out %s -days 2" leafcsr ca384cert ca384key leafcert) = 0
     && gen (Printf.sprintf "cat %s %s > %s" leafcert ca384cert leafchain) = 0
+    && gen (Printf.sprintf "printf 'extendedKeyUsage=serverAuth\\n' > %s/badeku.ext && openssl x509 -req -in %s -CA %s -CAkey %s -CAcreateserial -out %s/badeku.pem -days 2 -extfile %s/badeku.ext && cat %s/badeku.pem %s > %s/badekuchain.pem" dir leafcsr ca384cert ca384key dir dir dir ca384cert dir) = 0
   in
   if not ok_gen then report "tls mtls asm" false "openssl cert gen failed"
   else begin
@@ -15851,7 +15904,9 @@ let test_tls_mtls () =
     run_case "pin384" true 0 c384cert c384key c384cert;
     run_case "pin384" false 0 c384cert c384key c384cert;
     run_case "ca384" true 0 leafchain leafkey ca384cert;
-    run_case "ca384" false 0 leafchain leafkey ca384cert
+    run_case "ca384" false 0 leafchain leafkey ca384cert;
+    run_case "badeku" true (-100) (Filename.concat dir "badekuchain.pem") leafkey ca384cert;
+    run_case "badeku" false (-100) (Filename.concat dir "badekuchain.pem") leafkey ca384cert
   end
 
 let tls_shaped_src_template = {|
@@ -23231,6 +23286,8 @@ let () =
   test_tls_client_p384_chain ();
   test_dns_asm ();
   test_tls_client_cross_chain ();
+  test_tls_client_bad_eku ();
+  test_tls_client_bad_ca ();
   test_tls_client_1302 ();
   test_chacha_vectors ();
   test_tls_client_1303 ();

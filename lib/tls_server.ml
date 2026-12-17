@@ -1886,6 +1886,10 @@ type cert = {
   cert_san_dns : string list;
   cert_san_ip : string list; (* raw address bytes *)
   cert_common_name : string;
+  cert_is_ca : bool;
+  cert_path_len : int option;
+  cert_eku : int list list option;
+  cert_ext_bad : bool;
 }
 
 let utf8_of_codepoint buf cp =
@@ -2092,6 +2096,12 @@ let parse_cert (der_bytes : string) : cert option =
                              && spki_bits.d_content.[0] = '\000' ->
                           let san_dns = ref [] in
                           let san_ip = ref [] in
+                          let is_ca = ref false in
+                          let path_len = ref None in
+                          let eku = ref None in
+                          let ext_bad = ref false in
+                          let seen_bc = ref false in
+                          let seen_eku = ref false in
                           List.iter
                             (fun e ->
                                if e.d_tag = 0xa3 then
@@ -2104,17 +2114,45 @@ let parse_cert (der_bytes : string) : cert option =
                                               match
                                                 der_children ext.d_content
                                               with
-                                              | Some (oid_el :: vals)
-                                                when oid_decode
-                                                       oid_el.d_content
-                                                     = Some [ 2; 5; 29; 17 ] ->
+                                              | Some (oid_el :: vals) ->
                                                   (match
                                                      List.find_opt
                                                        (fun v ->
                                                           v.d_tag = 0x04)
                                                        vals
                                                    with
-                                                   | Some v -> (
+                                                   | Some v
+                                                     when oid_decode oid_el.d_content = Some [2;5;29;19] -> (
+                                                       if !seen_bc then ext_bad := true;
+                                                       seen_bc := true;
+                                                       match der_top v.d_content 0x30 with
+                                                       | Some seq -> (
+                                                           match der_children seq.d_content with
+                                                           | Some kids ->
+                                                               List.iter (fun k ->
+                                                                 if k.d_tag = 0x01 then is_ca := k.d_content <> "\000"
+                                                                 else if k.d_tag = 0x02 then begin
+                                                                   let c = k.d_content in
+                                                                   if c = "" || Char.code c.[0] >= 0x80 || String.length c > 4 then ext_bad := true
+                                                                   else begin let vv = ref 0 in String.iter (fun ch -> vv := (!vv lsl 8) lor Char.code ch) c; path_len := Some !vv end
+                                                                 end else ext_bad := true) kids
+                                                           | None -> ext_bad := true)
+                                                       | None -> ext_bad := true)
+                                                   | Some v
+                                                     when oid_decode oid_el.d_content = Some [2;5;29;37] -> (
+                                                       if !seen_eku then ext_bad := true;
+                                                       seen_eku := true;
+                                                       match der_top v.d_content 0x30 with
+                                                       | Some seq -> (
+                                                           match der_children seq.d_content with
+                                                           | Some ((_ :: _) as oids) ->
+                                                               let dec = List.map (fun o -> if o.d_tag = 0x06 then oid_decode o.d_content else None) oids in
+                                                               if List.exists (fun d -> d = None) dec then ext_bad := true
+                                                               else eku := Some (List.map Option.get dec)
+                                                           | _ -> ext_bad := true)
+                                                       | None -> ext_bad := true)
+                                                   | Some v
+                                                     when oid_decode oid_el.d_content = Some [2;5;29;17] -> (
                                                        match
                                                          der_top v.d_content
                                                            0x30
@@ -2149,6 +2187,7 @@ let parse_cert (der_bytes : string) : cert option =
                                                                  names
                                                            | None -> ())
                                                        | None -> ())
+                                                   | Some _ -> ()
                                                    | None -> ())
                                               | _ -> ())
                                            ext_list
@@ -2179,7 +2218,11 @@ let parse_cert (der_bytes : string) : cert option =
                               cert_san_dns = List.rev !san_dns;
                               cert_san_ip = List.rev !san_ip;
                               cert_common_name =
-                                common_name_of_name subject.d_full }
+                                common_name_of_name subject.d_full;
+                              cert_is_ca = !is_ca;
+                              cert_path_len = !path_len;
+                              cert_eku = !eku;
+                              cert_ext_bad = !ext_bad }
                       | _ -> None)
                   | _ -> None)
               | _ -> None)
@@ -3252,10 +3295,22 @@ let verify_client_chain anchors ders =
     if validity_code <> 0 then validity_code
     else begin
       (* path building: issuer among anchors or presented certs *)
+      let eku_ok c =
+        (not c.cert_ext_bad)
+        && (match c.cert_eku with
+            | None -> true
+            | Some oids -> List.mem [2;5;29;37;0] oids || List.mem [1;3;6;1;5;5;7;3;2] oids)
+      in
+      let ca_code c below =
+        if not (eku_ok c) then 26
+        else if not c.cert_is_ca then 79
+        else match c.cert_path_len with Some n when n < below -> 25 | _ -> 0
+      in
       let rec build cert presented depth =
         if depth > 10 then 20
         else if
           List.exists (fun a -> a.cert_der = cert.cert_der) anchors
+          && (depth = 0 || ca_code cert (depth - 1) = 0)
         then 0
         else begin
           let anchor_issuers =
@@ -3271,7 +3326,9 @@ let verify_client_chain anchors ders =
               presented
           in
           let try_issuer issuer is_anchor =
-            match public_key_of_cert issuer with
+            let cc = ca_code issuer depth in
+            if cc <> 0 then Some cc
+            else match public_key_of_cert issuer with
             | None -> Some 21
             | Some pub ->
                 if
@@ -3305,7 +3362,7 @@ let verify_client_chain anchors ders =
       in
       match certs with
       | [] -> 21
-      | leaf :: rest -> build leaf rest 0
+      | leaf :: rest -> if eku_ok leaf then build leaf rest 0 else 26
     end
   end
 
