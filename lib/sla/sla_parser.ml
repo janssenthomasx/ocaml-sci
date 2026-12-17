@@ -319,9 +319,12 @@ and parse_unary st =
       advance st;
       { edesc = Unary (Not, parse_unary st); espan = sp }
   | Sla_lexer.Symbol Sla_lexer.Caret ->
-      (* [^x] is the SLA move prefix; scalar unit 1 treats it as a
-         loud unsupported form rather than a bitwise not. *)
-      unsupported st "move expressions (^x)"
+      (* [^place] borrow argument (unit 11).  Parsing accepts
+         it in prefix position; lowering only supports it as
+         a call argument against a [^] parameter and rejects
+         every other position loudly. *)
+      advance st;
+      { edesc = Borrow (parse_postfix st); espan = sp }
   | Sla_lexer.Symbol Sla_lexer.Ampersand ->
       unsupported st "borrow expressions (&x)"
   | _ -> parse_postfix st
@@ -933,16 +936,19 @@ let parse_param_list st =
    | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
    | _ ->
        let rec loop () =
-         (match kind st with
-          | Sla_lexer.Symbol Sla_lexer.Ampersand ->
-              unsupported st "borrow parameters (&name)"
-          | Sla_lexer.Symbol Sla_lexer.Caret ->
-              unsupported st "move parameters (^name)"
-          | _ -> ());
+         let pborrow =
+           match kind st with
+           | Sla_lexer.Symbol Sla_lexer.Ampersand ->
+               unsupported st "borrow parameters (&name)"
+           | Sla_lexer.Symbol Sla_lexer.Caret ->
+               advance st;
+               true
+           | _ -> false
+         in
          let pname = expect_ident st "a parameter name" in
          expect_sym st Sla_lexer.Colon "':'";
          let pty = parse_ty st in
-         params := { pname; pty } :: !params;
+         params := { pname; pty; pborrow } :: !params;
          if accept_sym st Sla_lexer.Comma then
            (match kind st with
             | Sla_lexer.Symbol Sla_lexer.R_paren -> ()

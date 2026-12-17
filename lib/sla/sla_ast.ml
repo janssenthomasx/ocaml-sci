@@ -95,6 +95,9 @@ and expr_desc =
   | Cast of expr * ty
       (* [e as T] numeric cast (unit 8; the referee corpus
          casts [len(...)] results and indices) *)
+  | Borrow of expr
+      (* [^place] borrow argument (unit 11); only supported
+         in call-argument position against a [^] parameter *)
 
 and match_arm = {
   pat : pattern;
@@ -142,7 +145,11 @@ and stmt_desc =
 
 and block = { stmts : stmt list; tail : expr option }
 
-type param = { pname : string; pty : ty }
+type param = { pname : string; pty : ty; pborrow : bool }
+(* [pborrow] marks a [^name] borrow parameter (unit 11): the
+   callee receives the caller's home pointer without the
+   entry copy plain aggregate/Vec parameters make, so writes
+   through it are caller-visible. *)
 
 type func_decl = {
   fname : string;

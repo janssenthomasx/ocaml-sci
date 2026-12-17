@@ -525,8 +525,53 @@ constructs or unresolved imports, 0 test-fail.
   arrays, `|=` and chained assignment (5 singletons) —
   35 fail-loud demos remain.
 
+## Unit 11 — borrow parameters and array returns (muse 61062)
+
+- Borrow parameters `^name: T` for arrays, structs, enums,
+  `Vec`, and strings.  A borrow parameter receives the
+  caller's home pointer without the entry copy plain
+  aggregate/Vec parameters make (unit 6/8 value semantics),
+  so writes through it are caller-visible — the shape the
+  referee corpus uses for in-place sorts (`fn sort5(^a:
+  [int; 5])`, demos 16/36/38/60/65/70/98, cf. referee
+  `tests/test_unit_arrays.sla` `fill_zero`).  Plain array
+  parameters were already caller-visible references
+  (demo 127); borrow parameters extend the same aliasing
+  to aggregates and Vec.
+- Call sites pass `^place` (a variable or field path); a
+  borrow parameter of the current function may be passed
+  onward plainly (already borrow-typed, referee
+  `type_checker.zig` call-arg rules).  A `^` argument
+  against a plain parameter is a referee `TypeMismatch`
+  and is rejected loudly here; a plain local against a
+  borrow parameter must be written `^place`.  Borrow
+  parameters of scalar types, `&name` parameters, `&self`/
+  `^self` receivers, extern borrow parameters, and borrow
+  expressions outside call-argument position stay loudly
+  rejected.  Borrow-conflict and use-after-move checking
+  is not modelled (the subset accepts some programs the
+  referee checker rejects on borrow discipline alone).
+- Array return values: `fn f() -> [T; N]` copies out
+  through a caller-allocated out-home, the same channel
+  aggregate and Vec returns use; `return a` where `a` is a
+  borrow parameter copies the (already caller-visible)
+  contents out, so the result binding does not alias the
+  caller's array.  Array-returning calls lower to their
+  out-home everywhere an array value is read (indexing,
+  arguments, bindings).  An array-returning `main` and
+  extern array returns stay loudly rejected.
+- Tests: `test/test_sla.ml` unit-11 section (29 cases:
+  caller-visible borrow writes for arrays/structs/Vec,
+  plain-parameter copy contrasts, borrow onward passing,
+  field places, array-return forms, and the borrow
+  mismatch negatives); referee differential
+  (`sla-differential-unit11.py`): the 7 borrow demos join
+  Arm A stdout-asserted, referee `test_unit_enum_match`
+  flips to passing in Arm E, the unit-7 `neg_array_return`
+  probe retires.
+
 ## Next units (planned)
 
-11. Move/borrow parameters (`^name`); closures; string
-    ordering/switch.
-12. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.
+12. Closures; string ordering/switch; generics and generic
+    `Option`/`Result` values.
+13. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.

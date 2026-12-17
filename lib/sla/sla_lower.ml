@@ -140,6 +140,9 @@ type ctx = {
   mutable need_fmt_f64 : bool;
   (* innermost first: (break label, continue label) *)
   mutable loops : (string * string) list;
+  (* borrow ([^]) parameter names of the function currently
+     being lowered (unit 11); cleared at each function entry *)
+  borrow_params : (string, unit) Hashtbl.t;
 }
 
 let emit ctx line =
@@ -212,6 +215,8 @@ let is_aggregate_ty = function
   | _ -> false
 
 let is_vec_ty = function Vec_ty _ -> true | _ -> false
+
+let is_array_ty = function Array_ty _ -> true | _ -> false
 
 let is_coll_ty = function Map_ty _ | Set_ty _ -> true | _ -> false
 
@@ -1199,6 +1204,7 @@ let rec static_ty ctx env (e : expr) : ty option =
             | None -> static_ty ctx env b))
   | Unary (Not, _) -> Some (Prim Sa_types.I1)
   | Unary (_, e') -> static_ty ctx env e'
+  | Borrow e' -> static_ty ctx env e'
   | If_expr (_, then_b, else_b) ->
       (match then_b.tail with
        | Some t -> static_ty ctx env t
@@ -1422,6 +1428,12 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
       lower_assoc_call ctx env ~expected e tname mname args
   | Match_expr (scrut, arms) -> lower_match ctx env ~expected e scrut arms
   | Switch_expr (scrut, cases) -> lower_switch ctx env e scrut cases
+  | Borrow _ ->
+      (* Call arguments against [^] parameters are intercepted
+         in [lower_arg] before reaching generic lowering. *)
+      err e.espan
+        "borrow expressions (^x) are only supported as call \
+         arguments against borrow parameters in sla unit 11"
   | Cast (inner, ty) ->
       (match ty with
        | Prim pt ->
@@ -1707,14 +1719,23 @@ and lower_array_value ctx env (e : expr) : string * Sa_types.prim_type * int =
            err e.espan
              "this match expression does not produce an array in \
               sla unit 7")
+  | Call _ | Method_call _ | Assoc_call _ ->
+      (* Array return values (unit 11): the call lowered into
+         a caller out-home whose register is the array home. *)
+      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      (match ty with
+       | Array_ty (elem, n) -> (operand_text opnd, elem, n)
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "this call produces %s, not an array" (ty_name ty)))
   | Index _ ->
       err e.espan "nested arrays are not in the sla unit 7 subset"
   | _ ->
       err e.espan
-        "only array variables, array fields, array literals and \
-         array-valued if/match expressions can be indexed or \
-         passed as arrays in sla unit 7 (array return values \
-         are a later unit)"
+        "only array variables, array fields, array literals, \
+         array-valued if/match expressions and array-returning \
+         calls can be indexed or passed as arrays in sla unit 11"
 
 (* Bounds-checked element address: emits the [ult] check and
    branches to [l_hit] (in bounds, element pointer in the
@@ -3113,6 +3134,36 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
    string argument travels as a (ptr, len) pair of SA
    arguments; everything else is a single argument. *)
 and lower_arg ctx env (p : param) arg : string list =
+  (* Borrow arguments (unit 11): a [^] parameter takes a
+     [^place] argument, or a borrow parameter of the current
+     function passed onward (already borrow-typed, as in the
+     referee checker); a [^] argument against a plain
+     parameter is a referee TypeMismatch, mirrored here as a
+     loud error. *)
+  let arg =
+    match (p.pborrow, arg.edesc) with
+    | true, Borrow inner -> inner
+    | true, Ident name when Hashtbl.mem ctx.borrow_params name -> arg
+    | true, _ ->
+        err arg.espan
+          (Printf.sprintf
+             "argument for borrow parameter '%s' must be a \
+              borrow argument (^place) in sla unit 11" p.pname)
+    | false, Borrow _ ->
+        err arg.espan
+          (Printf.sprintf
+             "borrow argument passed to plain parameter '%s' \
+              (the referee rejects capability arguments to \
+              plain parameters)" p.pname)
+    | false, _ -> arg
+  in
+  (if p.pborrow then
+     match arg.edesc with
+     | Ident _ | Field _ -> ()
+     | _ ->
+         err arg.espan
+           "borrow argument must be a place (a variable or \
+            field path) in sla unit 11");
   match p.pty with
   | Array_ty (elem, n) ->
       let (home, aelem, an) = lower_array_value ctx env arg in
@@ -3181,6 +3232,7 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
     | Struct_ty _ | Enum_ty _ ->
         Some (aggregate_alloc ctx (aggregate_size ctx e.espan f.ret_ty))
     | Vec_ty _ -> Some (vec_home_alloc ctx)
+    | Array_ty (elem, n) -> Some (array_home ctx elem n)
     | Prim Sa_types.Ptr ->
         (* String returns travel through a caller-allocated
            (ptr, len) pair home passed first, like aggregate
@@ -3205,7 +3257,7 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
   | Prim Sa_types.Void ->
       emit ctx call_text;
       (Imm "0", Prim Sa_types.Void)
-  | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
+  | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _ ->
       emit ctx call_text;
       (Reg (Option.get out_home), f.ret_ty)
   | Prim Sa_types.Ptr ->
@@ -6034,9 +6086,26 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            let opnd = coerce ctx s.sspan opnd ty (Prim ret) in
            let wrapped = wrap ctx s.sspan opnd ret in
            emit_terminator ctx (Printf.sprintf "return %s" (operand_text wrapped))
-       | Some _, Array_ty _ ->
-           err s.sspan
-             "array return values are not in the sla unit 7 subset"
+       | Some e, Array_ty (elem, n) ->
+           (* Array returns copy out through the caller out-home,
+              like aggregate returns (unit 11). *)
+           let out =
+             match ctx.cur_out with
+             | Some o -> o
+             | None ->
+                 err s.sspan
+                   "internal: array return without an \
+                    out-parameter home"
+           in
+           let (src, selem, sn) = lower_array_value ctx env e in
+           if selem <> elem || sn <> n then
+             err s.sspan
+               (Printf.sprintf
+                  "return value has type %s, expected %s"
+                  (ty_name (Array_ty (selem, sn)))
+                  (ty_name (Array_ty (elem, n))));
+           array_copy ctx s.sspan out src elem n;
+           emit_terminator ctx "return"
        | Some _, (Map_ty _ | Set_ty _) ->
            err s.sspan
              "map/set return values are not in the sla unit 10               subset (generic return annotations are outside               the subset)");
@@ -6162,9 +6231,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
 let lower_func ctx (f : func_decl) =
   (match f.ret_ty with
    | Prim t -> check_lowerable_ty f.fspan t
-   | Array_ty _ ->
-       err f.fspan
-         "array return values are not in the sla unit 7 subset"
+   | Array_ty (elem, _) -> check_array_elem f.fspan elem
    | Struct_ty _ | Enum_ty _ -> ()
    | Vec_ty elem -> vec_check_elem ctx f.fspan elem
    | Map_ty _ | Set_ty _ ->
@@ -6172,14 +6239,25 @@ let lower_func ctx (f : func_decl) =
          "map/set return values are not in the sla unit 10 subset");
   List.iter
     (fun (p : param) ->
-       match p.pty with
-       | Prim t -> check_lowerable_ty f.fspan t
-       | Array_ty (elem, _) -> check_array_elem f.fspan elem
-       | Struct_ty _ | Enum_ty _ -> ()
-       | Vec_ty elem -> vec_check_elem ctx f.fspan elem
-       | Map_ty _ | Set_ty _ ->
-           err f.fspan
-             "map/set parameters are not in the sla unit 10 subset")
+       (match p.pty with
+        | Prim t -> check_lowerable_ty f.fspan t
+        | Array_ty (elem, _) -> check_array_elem f.fspan elem
+        | Struct_ty _ | Enum_ty _ -> ()
+        | Vec_ty elem -> vec_check_elem ctx f.fspan elem
+        | Map_ty _ | Set_ty _ ->
+            err f.fspan
+              "map/set parameters are not in the sla unit 10 subset");
+       if p.pborrow then
+         match p.pty with
+         | Prim Sa_types.Ptr | Array_ty _ | Struct_ty _ | Enum_ty _
+         | Vec_ty _ -> ()
+         | _ ->
+             err f.fspan
+               (Printf.sprintf
+                  "borrow parameters of type %s are not in the \
+                   sla unit 11 subset (borrow parameters cover \
+                   arrays, structs, enums, Vec and strings)"
+                  (ty_name p.pty)))
     f.params;
   (if f.fname = "main" && f.ret_ty = Prim Sa_types.Ptr then
      err f.fspan
@@ -6193,9 +6271,21 @@ let lower_func ctx (f : func_decl) =
      err f.fspan
        "main must return an integer in sla unit 9 \
         (a float-returning main is outside the subset)");
+  (if f.fname = "main" && is_array_ty f.ret_ty then
+     err f.fspan
+       "main must return an integer in sla unit 11 \
+        (an array-returning main is outside the subset)");
   ctx.cur_ret <- f.ret_ty;
   ctx.cur_fname <- f.fname;
-  let agg_ret = is_aggregate_ty f.ret_ty || is_vec_ty f.ret_ty in
+  Hashtbl.clear ctx.borrow_params;
+  List.iter
+    (fun (p : param) ->
+       if p.pborrow then Hashtbl.replace ctx.borrow_params p.pname ())
+    f.params;
+  let agg_ret =
+    is_aggregate_ty f.ret_ty || is_vec_ty f.ret_ty
+    || is_array_ty f.ret_ty
+  in
   let str_ret = f.ret_ty = Prim Sa_types.Ptr in
   ctx.cur_out <-
     (if agg_ret then Some "__sla_out"
@@ -6228,6 +6318,10 @@ let lower_func ctx (f : func_decl) =
   in
   if f.is_extern then begin
     (match f.ret_ty with
+     | Array_ty _ ->
+         err f.fspan
+           "extern fn array return values are not in the sla \
+            unit 11 subset"
      | Struct_ty _ | Enum_ty _ ->
          err f.fspan
            "extern fn struct/enum return values are not in the \
@@ -6243,6 +6337,10 @@ let lower_func ctx (f : func_decl) =
      | _ -> ());
     List.iter
       (fun (p : param) ->
+         if p.pborrow then
+           err f.fspan
+             "extern fn borrow parameters are not in the sla \
+              unit 11 subset";
          match p.pty with
          | Array_ty _ ->
              err f.fspan
@@ -6277,24 +6375,32 @@ let lower_func ctx (f : func_decl) =
     (* Aggregate parameters arrive as caller home pointers and
        copy into fresh local homes at entry (value semantics,
        referee demo 182); array parameters stay caller-visible
-       references (demo 127). *)
+       references (demo 127).  Borrow ([^]) parameters (unit
+       11) skip the entry copy and bind the caller's home
+       directly, so writes through them are caller-visible. *)
     let env =
       List.map
         (fun (p : param) ->
            match p.pty with
            | Struct_ty _ | Enum_ty _ ->
-               let home =
-                 aggregate_alloc ctx (aggregate_size ctx f.fspan p.pty)
-               in
-               copy_aggregate ctx f.fspan home p.pname p.pty;
-               (p.pname, (home, p.pty, true))
+               if p.pborrow then (p.pname, (p.pname, p.pty, true))
+               else begin
+                 let home =
+                   aggregate_alloc ctx (aggregate_size ctx f.fspan p.pty)
+                 in
+                 copy_aggregate ctx f.fspan home p.pname p.pty;
+                 (p.pname, (home, p.pty, true))
+               end
            | Vec_ty elem ->
-               (* Vec parameters copy at entry (value
-                  semantics, like aggregates): the callee's
-                  pushes never reach the caller's Vec. *)
-               let home = vec_home_alloc ctx in
-               vec_copy_into ctx f.fspan home p.pname elem;
-               (p.pname, (home, p.pty, true))
+               if p.pborrow then (p.pname, (p.pname, p.pty, true))
+               else begin
+                 (* Vec parameters copy at entry (value
+                    semantics, like aggregates): the callee's
+                    pushes never reach the caller's Vec. *)
+                 let home = vec_home_alloc ctx in
+                 vec_copy_into ctx f.fspan home p.pname elem;
+                 (p.pname, (home, p.pty, true))
+               end
            | Prim Sa_types.Ptr ->
                (* String parameter: the borrowed ptr plus its
                   hidden length parameter.  The bytes belong to
@@ -6307,9 +6413,30 @@ let lower_func ctx (f : func_decl) =
            | _ -> (p.pname, (p.pname, p.pty, false)))
         f.params
     in
-    let (env', diverged) = lower_stmts ctx env f.body.stmts in
+    (* A trailing match/switch/if statement whose arms
+       produce values is the function's return value in the
+       referee (tests/test_unit_enum_match.sla pick_value);
+       treat it as the block tail.  A trailing statement
+       that diverges on its own (all arms return) keeps the
+       statement path. *)
+    let (body_stmts, body_tail) =
+      match f.body.tail with
+      | Some _ -> (f.body.stmts, f.body.tail)
+      | None ->
+          (match List.rev f.body.stmts with
+           | ({ sdesc = Expr_stmt e; _ } as last) :: rest
+             when f.ret_ty <> Prim Sa_types.Void
+                  && (match e.edesc with
+                      | Match_expr _ | Switch_expr _ | If_expr _ ->
+                          true
+                      | _ -> false)
+                  && not (stmt_diverges ctx env last) ->
+               (List.rev rest, Some e)
+           | _ -> (f.body.stmts, None))
+    in
+    let (env', diverged) = lower_stmts ctx env body_stmts in
     if not diverged then begin
-      match (f.body.tail, f.ret_ty) with
+      match (body_tail, f.ret_ty) with
       | Some t, (Struct_ty _ | Enum_ty _ as ret) ->
           let out =
             match ctx.cur_out with
@@ -6356,6 +6483,24 @@ let lower_func ctx (f : func_decl) =
                  "function tail has type %s, expected %s"
                  (ty_name (Vec_ty selem)) (ty_name (Vec_ty elem)));
           vec_copy_into ctx t.espan out src elem;
+          emit_terminator ctx "return"
+      | Some t, Array_ty (elem, n) ->
+          let out =
+            match ctx.cur_out with
+            | Some o -> o
+            | None ->
+                err t.espan
+                  "internal: array return without an \
+                   out-parameter home"
+          in
+          let (src, selem, sn) = lower_array_value ctx env' t in
+          if selem <> elem || sn <> n then
+            err t.espan
+              (Printf.sprintf
+                 "function tail has type %s, expected %s"
+                 (ty_name (Array_ty (selem, sn)))
+                 (ty_name (Array_ty (elem, n))));
+          array_copy ctx t.espan out src elem n;
           emit_terminator ctx "return"
       | Some t, Prim ret when ret <> Sa_types.Void ->
           let (opnd, ty) = lower_expr ctx env' ~expected:(Some (Prim ret)) t in
@@ -6459,7 +6604,7 @@ let lower_program (prog : program) : string =
                     fname = mangled;
                     params =
                       (if has_self then
-                         { pname = "self"; pty = self_ty } :: m.params
+                         { pname = "self"; pty = self_ty; pborrow = false } :: m.params
                        else m.params) }
                 in
                 Hashtbl.add sigs mangled full;
@@ -6495,7 +6640,8 @@ let lower_program (prog : program) : string =
       need_print_extern = false; need_str_eq_helper = false;
       need_print_i64 = false; need_print_u64 = false;
       need_print_bool = false; need_str_build = false;
-      need_fmt_f64 = false; loops = [] }
+      need_fmt_f64 = false; loops = [];
+      borrow_params = Hashtbl.create 8 }
   in
   build_consts ctx prog;
   List.iter

@@ -769,9 +769,10 @@ let test_unit5 () =
   expect_sla_error "reject len of int"
     "fn main() -> i32 { return len(5); }"
     "len(...) takes an array, a Vec, a map, a set, or a string";
-  expect_sla_error "reject array return"
-    "fn f() -> [int; 2] { return [1, 2]; } fn main() -> i32 { return 0; }"
-    "array return values";
+  expect_run_stdout "array return value"
+    "fn f() -> [int; 2] { return [1, 2]; } \
+     fn main() -> i32 { let a = f(); println(\"{}\", a[0] + a[1]); return 0; }"
+    0 "3\n";
   expect_sla_error "reject empty array no annotation"
     "fn main() -> i32 { let a = []; return 0; }"
     "empty array literal";
@@ -2288,6 +2289,191 @@ let test_unit10 () =
      m.insert(\"a\", 1); return m.len; }"
     "no field"
 
+(* ------------------------------------------------------------------ *)
+(* Unit 11: borrow parameters (^name) and array return values         *)
+(* ------------------------------------------------------------------ *)
+
+let test_unit11 () =
+  expect_run_stdout "borrow array sort return (16)"
+    "fn sort5(^a: [int; 5]) -> [int; 5] { \
+     for i in 1..5 { let k = a[i]; let j = i - 1; \
+     while j >= 0 && a[j] > k { a[j + 1] = a[j]; j = j - 1; } \
+     a[j + 1] = k; } return a; } \
+     fn main() -> i32 { let a = [5, 2, 4, 1, 3]; \
+     let s = sort5(^a); \
+     println(\"{},{},{},{},{},{}\", s[0], s[1], s[2], s[3], s[4], a[0]); \
+     return 0; }"
+    0 "1,2,3,4,5,1\n";
+  expect_run_stdout "borrow array prefix (36)"
+    "fn prefix(^a: [int; 3]) -> [int; 3] { let t = 0; \
+     for i in 0..3 { t = t + a[i]; a[i] = t; } return a; } \
+     fn main() -> i32 { let a = [2, 4, 6]; let p = prefix(^a); \
+     println(\"{},{},{}\", p[0], p[1], p[2]); return 0; }"
+    0 "2,6,12\n";
+  expect_run_stdout "borrow return is a copy out"
+    "fn bump(^a: [int; 2]) -> [int; 2] { a[0] = a[0] + 1; return a; } \
+     fn main() -> i32 { let a = [10, 20]; let s = bump(^a); \
+     s[0] = 99; \
+     println(\"{},{},{}\", a[0], s[0], s[1]); return 0; }"
+    0 "11,99,20\n";
+  expect_run_stdout "plain param forwards borrow (38)"
+    "fn sort5(^a: [int; 5]) -> [int; 5] { \
+     for i in 1..5 { let k = a[i]; let j = i - 1; \
+     while j >= 0 && a[j] > k { a[j + 1] = a[j]; j = j - 1; } \
+     a[j + 1] = k; } return a; } \
+     fn median_of5(a: [int; 5]) -> int { let s = sort5(^a); \
+     return s[2]; } \
+     fn main() -> i32 { let a = [7, 1, 5, 3, 9]; \
+     println(\"{}\", median_of5(a)); return 0; }"
+    0 "5\n";
+  expect_run_stdout "borrow param passed onward"
+    "fn set_first(^a: [int; 2], v: int) -> i32 { a[0] = v; return 0; } \
+     fn relay(^a: [int; 2]) -> i32 { set_first(a, 7); \
+     return set_first(^a, 8); } \
+     fn main() -> i32 { let a = [1, 2]; relay(^a); \
+     println(\"{},{}\", a[0], a[1]); return 0; }"
+    0 "8,2\n";
+  expect_run_stdout "array return from local"
+    "fn make() -> [int; 3] { let a = [4, 5, 6]; return a; } \
+     fn main() -> i32 { let s = make(); \
+     println(\"{},{}\", s[0] + s[2], len(s)); return 0; }"
+    0 "10,3\n";
+  expect_run_stdout "array return tail form"
+    "fn make() -> [int; 2] { [3, 4] } \
+     fn main() -> i32 { let s = make(); \
+     println(\"{}\", s[0] * s[1]); return 0; }"
+    0 "12\n";
+  expect_run_stdout "array return call indexed"
+    "fn make() -> [int; 2] { return [8, 9]; } \
+     fn main() -> i32 { println(\"{}\", make()[1]); return 0; }"
+    0 "9\n";
+  expect_run_stdout "borrow struct field write visible"
+    "struct P { x: i32, y: i32 } \
+     fn shift(^p: P, d: i32) -> i32 { p.x = p.x + d; return p.x; } \
+     fn main() -> i32 { let p = P { x: 1, y: 2 }; \
+     let r = shift(^p, 10); \
+     println(\"{},{},{}\", r, p.x, p.y); return 0; }"
+    0 "11,11,2\n";
+  expect_run_stdout "plain struct param still copies (182)"
+    "struct P { x: i32, y: i32 } \
+     fn shift(p: P, d: i32) -> i32 { p.x = p.x + d; return p.x; } \
+     fn main() -> i32 { let p = P { x: 1, y: 2 }; \
+     let r = shift(p, 10); \
+     println(\"{},{}\", r, p.x); return 0; }"
+    0 "11,1\n";
+  expect_run_stdout "borrow enum match (enum_match)"
+    "enum Message { Quit, Move { x: int, y: int } } \
+     fn process_msg(^msg: Message) -> int { \
+     match msg { Message::Quit => { return 0; }, \
+     Message::Move { x, y } => { return x + y; }, }; } \
+     fn main() -> i32 { let msg = Message::Move { x: 10, y: 20 }; \
+     let q = Message::Quit; \
+     println(\"{},{}\", process_msg(^msg), process_msg(^q)); \
+     return 0; }"
+    0 "30,0\n";
+  expect_run_stdout "borrow vec push visible"
+    "fn add_one(^v: Vec<i32>) -> i32 { v.push(9); return len(v); } \
+     fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(1); \
+     let n = add_one(^v); \
+     println(\"{},{},{}\", n, len(v), v[1]); return 0; }"
+    0 "2,2,9\n";
+  expect_run_stdout "plain vec param still copies"
+    "fn add_one(v: Vec<i32>) -> i32 { v.push(9); return len(v); } \
+     fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(1); \
+     let n = add_one(v); \
+     println(\"{},{}\", n, len(v)); return 0; }"
+    0 "2,1\n";
+  expect_run_stdout "borrow string param"
+    "fn shout(^s: string) -> i32 { \
+     if str_eq(s, \"hi\") { return 1; }; return 0; } \
+     fn main() -> i32 { let s = \"hi\"; \
+     println(\"{}\", shout(^s)); return 0; }"
+    0 "1\n";
+  expect_run_stdout "borrow field place"
+    "struct B { arr: [int; 2] } \
+     fn zero_first(^a: [int; 2]) -> i32 { a[0] = 0; return 0; } \
+     fn main() -> i32 { let b = B { arr: [5, 6] }; \
+     zero_first(^b.arr); \
+     println(\"{},{}\", b.arr[0], b.arr[1]); return 0; }"
+    0 "0,6\n";
+  expect_run_stdout "borrow whole-array assign visible"
+    "fn reset(^a: [int; 2]) -> i32 { a = [7, 8]; return 0; } \
+     fn main() -> i32 { let a = [1, 2]; reset(^a); \
+     println(\"{},{}\", a[0], a[1]); return 0; }"
+    0 "7,8\n";
+  expect_run_stdout "borrow return chained through let"
+    "fn sort3(^a: [int; 3]) -> [int; 3] { \
+     for i in 1..3 { let k = a[i]; let j = i - 1; \
+     while j >= 0 && a[j] > k { a[j + 1] = a[j]; j = j - 1; } \
+     a[j + 1] = k; } return a; } \
+     fn main() -> i32 { let a = [3, 1, 2]; let s = sort3(^a); \
+     let t = sort3(^s); \
+     println(\"{},{},{}\", t[0], t[1], t[2]); return 0; }"
+    0 "1,2,3\n";
+  expect_run_stdout "trailing match statement is the return value"
+    "enum Pick { Have { x: i32 }, Lack } \
+     fn pick_value(^e: Pick) -> i32 { \
+     match e { Pick::Have { x } => { 7 }, \
+     Pick::Lack => { -1 }, }; } \
+     fn main() -> i32 { let a = Pick::Have { x: 7 }; \
+     let b = Pick::Lack; \
+     println(\"{},{}\", pick_value(^a), pick_value(^b)); \
+     return 0; }"
+    0 "7,-1\n";
+  expect_run_stdout "trailing match statement with locals"
+    "enum E { A, B } \
+     fn f(x: i32) -> i32 { let e = E::B; \
+     match e { E::A => { x + 1 }, E::B => { x + 2 }, }; } \
+     fn main() -> i32 { println(\"{}\", f(40)); return 0; }"
+    0 "42\n";
+  expect_sla_error "reject plain arg to borrow param"
+    "fn f(^a: [int; 2]) -> i32 { return a[0]; } \
+     fn main() -> i32 { let a = [1, 2]; return f(a); }"
+    "must be a borrow argument";
+  expect_sla_error "reject borrow arg to plain param"
+    "fn f(a: [int; 2]) -> i32 { return a[0]; } \
+     fn main() -> i32 { let a = [1, 2]; return f(^a); }"
+    "borrow argument passed to plain parameter";
+  expect_sla_error "reject borrow literal arg"
+    "fn f(^a: [int; 2]) -> i32 { return a[0]; } \
+     fn main() -> i32 { return f(^[1, 2]); }"
+    "must be a place";
+  expect_sla_error "reject borrow index arg"
+    "fn f(^a: [int; 2]) -> i32 { return a[0]; } \
+     fn main() -> i32 { let a = [1, 2]; return f(^a[0]); }"
+    "must be a place";
+  expect_sla_error "reject borrow scalar param"
+    "fn f(^x: i32) -> i32 { return x; } \
+     fn main() -> i32 { let x = 1; return f(^x); }"
+    "borrow parameters of type";
+  expect_sla_error "reject borrow expr outside call arg"
+    "fn main() -> i32 { let a = [1, 2]; let b = ^a; return b[0]; }"
+    "only supported as call arguments";
+  expect_sla_error "reject borrow call result arg"
+    "fn make() -> [int; 2] { return [1, 2]; } \
+     fn f(^a: [int; 2]) -> i32 { return a[0]; } \
+     fn main() -> i32 { return f(^make()); }"
+    "must be a place";
+  expect_sla_error "reject array return length mismatch"
+    "fn make() -> [int; 3] { return [1, 2]; } \
+     fn main() -> i32 { return 0; }"
+    "return value has type";
+  expect_sla_error "reject borrow arg type mismatch"
+    "fn f(^a: [int; 3]) -> i32 { return a[0]; } \
+     fn main() -> i32 { let a = [1, 2]; return f(^a); }"
+    "expected";
+  expect_sla_error "reject extern borrow param"
+    "extern fn ext(^a: [int; 2]) -> i32; \
+     fn main() -> i32 { return 0; }"
+    "extern fn borrow parameters";
+  expect_sla_error "reject array-returning main"
+    "fn main() -> [int; 2] { return [1, 2]; }"
+    "array-returning main";
+  expect_sla_error "reject amp param still"
+    "fn f(&a: [int; 2]) -> i32 { return a[0]; } \
+     fn main() -> i32 { return 0; }"
+    "borrow parameters (&name)"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -2303,5 +2489,6 @@ let () =
       test_unit8 ();
       test_unit9 ();
       test_unit10 ();
+      test_unit11 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1
