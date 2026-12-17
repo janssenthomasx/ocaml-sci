@@ -19,7 +19,14 @@
      [id<int>(5)] calls take their type arguments as
      written, plain [id(7)] calls infer them by unifying
      the parameter types against the argument types.
-   - [Result<T, E>] stays loudly rejected (a later unit).
+   - [Result<T, E>] becomes a synthetic enum instantiation
+     ([__sla_res_<T>__<E>] with variants [Ok(T)] = 0 and
+     [Err(E)] = 1, mirroring the SA stdlib tag order);
+     [Ok(v)] / [Err(v)] constructors and [Ok(v)] / [Err(v)]
+     match patterns become plain enum literals/patterns of
+     that instantiation.  [Result] method calls stay as
+     method calls and are lowered by the [Result] method
+     surface in the lowering (unit 14).
 
    Generic templates are also rewritten once under the
    identity substitution as a validation pass, so an
@@ -50,11 +57,13 @@ type ctx = {
   inst_structs : (string, struct_decl) Hashtbl.t;
   inst_info : (string, string * ty list) Hashtbl.t;
   opt_enums : (string, enum_decl) Hashtbl.t;
+  res_enums : (string, enum_decl) Hashtbl.t;
   inst_fns : (string, func_decl) Hashtbl.t;
   fn_queue : (string * ty list * Sla_error.span) Queue.t;
   fn_started : (string, unit) Hashtbl.t;
   struct_in_progress : (string, unit) Hashtbl.t;
   user_option : bool;
+  user_result : bool;
   validate : bool;
   mutable cur_ret : ty;
 }
@@ -89,6 +98,32 @@ let register_opt ctx payload =
   end;
   m
 
+let res_payloads_of ctx = function
+  | Enum_ty m when is_res_enum_name m ->
+      (match Hashtbl.find_opt ctx.inst_info m with
+       | Some ("Result", [ t; e ]) -> Some (t, e)
+       | _ -> None)
+  | _ -> None
+
+let register_res ctx ok_ty err_ty =
+  let m = res_enum_name ok_ty err_ty in
+  if not (Hashtbl.mem ctx.res_enums m) then begin
+    let ed =
+      { ename = m;
+        evariants =
+          [ { vname = "Ok"; vfields = [ ("0", ok_ty) ];
+              vtuple = true; vdisc = None;
+              vspan = Sla_error.dummy_span };
+            { vname = "Err"; vfields = [ ("0", err_ty) ];
+              vtuple = true; vdisc = None;
+              vspan = Sla_error.dummy_span } ];
+        espan = Sla_error.dummy_span }
+    in
+    Hashtbl.add ctx.res_enums m ed;
+    Hashtbl.replace ctx.inst_info m ("Result", [ ok_ty; err_ty ])
+  end;
+  m
+
 let rec resolve_ty ctx subst span ty =
   match ty with
   | Ty_var n ->
@@ -102,11 +137,20 @@ let rec resolve_ty ctx subst span ty =
                   "type variable '%s' is not bound in this scope \
                    in sla unit 13"
                   n))
-  | Generic_ty ("Result", _) ->
-      err span
-        "Result<T, E> values are not in the sla unit 13 subset \
-         (Option and generic fn/struct land first; Result is a \
-         later unit)"
+  | Generic_ty ("Result", args) ->
+      (match args with
+       | [ t; e ] ->
+           let ok_ty = resolve_ty ctx subst span t in
+           let err_ty = resolve_ty ctx subst span e in
+           if ctx.user_result then
+             Struct_ty
+               (instantiate_struct ctx span "Result" [ ok_ty; err_ty ])
+           else Enum_ty (register_res ctx ok_ty err_ty)
+       | _ ->
+           err span
+             (Printf.sprintf
+                "Result takes exactly two type arguments, got %d"
+                (List.length args)))
   | Generic_ty ("Option", args) ->
       (match args with
        | [ t ] ->
@@ -209,7 +253,10 @@ let enum_variants_of ctx name =
   | None ->
       (match Hashtbl.find_opt ctx.opt_enums name with
        | Some ed -> Some ed.evariants
-       | None -> None)
+       | None ->
+           (match Hashtbl.find_opt ctx.res_enums name with
+            | Some ed -> Some ed.evariants
+            | None -> None))
 
 let is_int_lit = function
   | { edesc = Int_lit _; _ } -> true
@@ -255,6 +302,7 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
            else Some (Enum_ty (register_opt ctx p))
        | None -> None)
   | None_ctor -> None
+  | Ok_ctor _ | Err_ctor _ -> None
   | Struct_lit (name, _, _) -> Some (Struct_ty name)
   | Generic_struct_lit (name, targs, _, _) ->
       let targs' = List.map (resolve_ty ctx subst e.espan) targs in
@@ -401,6 +449,22 @@ and arm_env ctx _subst env sty (arm : match_arm) : env =
       (match opt_payload_of ctx sty' with
        | Some p when b <> "_" -> (b, p) :: env
        | _ -> env)
+  | POk [ b ], Some sty' ->
+      (match res_payloads_of ctx sty' with
+       | Some (t, _) when b <> "_" -> (b, t) :: env
+       | _ -> env)
+  | PErr [ b ], Some sty' ->
+      (match res_payloads_of ctx sty' with
+       | Some (_, e) when b <> "_" -> (b, e) :: env
+       | _ -> env)
+  | PEnum ("Result", "Ok", [ b ]), Some sty' ->
+      (match res_payloads_of ctx sty' with
+       | Some (t, _) when b <> "_" -> (b, t) :: env
+       | _ -> env)
+  | PEnum ("Result", "Err", [ b ]), Some sty' ->
+      (match res_payloads_of ctx sty' with
+       | Some (_, e) when b <> "_" -> (b, e) :: env
+       | _ -> env)
   | PEnum (pe, pv, bindings), Some (Enum_ty ename) when pe = ename ->
       (match enum_variants_of ctx ename with
        | Some variants ->
@@ -436,6 +500,13 @@ and infer_method_ty ctx subst env _e recv mname args =
   let rty = infer_ty ctx subst env recv in
   match rty with
   | Some ty ->
+      (match res_payloads_of ctx ty with
+       | Some (ok_ty, _) ->
+           (match mname with
+            | "is_ok" | "is_err" -> Some (Prim Sa_types.I1)
+            | "unwrap" | "unwrap_or" -> Some ok_ty
+            | _ -> None)
+       | None ->
       (match opt_payload_of ctx ty with
        | Some payload ->
            (match mname with
@@ -473,7 +544,7 @@ and infer_method_ty ctx subst env _e recv mname args =
                  | "insert" | "contains" -> Some (Prim Sa_types.I1)
                  | "len" -> Some (Prim Sa_types.I32)
                  | _ -> None)
-            | _ -> None))
+            | _ -> None)))
   | None ->
       (match (recv.edesc, mname) with
        | Method_call (vrecv, "pop", []), "unwrap" ->
@@ -580,6 +651,32 @@ and infer_generic_targs ctx subst env (e : expr) name args : ty list =
          | Some_ctor v, Generic_ty ("Option", _) ->
              (match infer_ty ctx subst env v with
               | Some vt -> Some (Enum_ty (register_opt ctx vt))
+              | None -> None)
+         | Ok_ctor v, Generic_ty ("Result", [ _; e ]) ->
+             (match infer_ty ctx subst env v with
+              | Some vt ->
+                  let e' =
+                    match e with
+                    | Ty_var n ->
+                        (match List.assoc_opt n !subst_ref with
+                         | Some bound -> bound
+                         | None -> e)
+                    | _ -> e
+                  in
+                  Some (Enum_ty (register_res ctx vt e'))
+              | None -> None)
+         | Err_ctor v, Generic_ty ("Result", [ t; _ ]) ->
+             (match infer_ty ctx subst env v with
+              | Some vt ->
+                  let t' =
+                    match t with
+                    | Ty_var n ->
+                        (match List.assoc_opt n !subst_ref with
+                         | Some bound -> bound
+                         | None -> t)
+                    | _ -> t
+                  in
+                  Some (Enum_ty (register_res ctx t' vt))
               | None -> None)
          | _ -> None
        in
@@ -761,6 +858,37 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       in
       let m = register_opt ctx payload in
       mk (Enum_lit (m, "None", []))
+  | Ok_ctor v | Err_ctor v ->
+      let is_ok = match e.edesc with Ok_ctor _ -> true | _ -> false in
+      let cname = if is_ok then "Ok" else "Err" in
+      if ctx.user_result then
+        err e.espan
+          "Ok/Err constructors need the builtin Result \
+           surface; this program declares its own type Result \
+           in sla unit 14 (construct it with a struct literal)";
+      let (ok_ty, err_ty) =
+        match expected with
+        | Some t ->
+            (match res_payloads_of ctx t with
+             | Some pair -> pair
+             | None ->
+                 err e.espan
+                   (Printf.sprintf
+                      "%s(...) used where %s was expected (a \
+                       Result value was expected)"
+                      cname (ty_name_of t)))
+        | None ->
+            err e.espan
+              (Printf.sprintf
+                 "cannot infer the %s type of %s(...) in sla \
+                  unit 14 (annotate the binding, e.g. \
+                  let r: Result<int, int> = %s(v);)"
+                 (if is_ok then "error" else "ok") cname cname)
+      in
+      let payload = if is_ok then ok_ty else err_ty in
+      let m = register_res ctx ok_ty err_ty in
+      let v' = rewrite_expr ctx subst env ~expected:(Some payload) v in
+      mk (Enum_lit (m, cname, [ ("0", v') ]))
   | Call (name, args) ->
       (match List.assoc_opt name env with
        | Some (Closure_ty _) ->
@@ -1040,6 +1168,19 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
   let rty = infer_ty ctx subst env recv' in
   match rty with
   | Some ty ->
+      (match res_payloads_of ctx ty with
+       | Some (ok_ty, _) ->
+           let args' =
+             match (mname, args) with
+             | "unwrap_or", [ d ] ->
+                 [ rewrite_expr ctx subst env ~expected:(Some ok_ty) d ]
+             | _ ->
+                 List.map
+                   (rewrite_expr ctx subst env ~expected:None)
+                   args
+           in
+           mk (Method_call (recv', mname, args'))
+       | None ->
       (match opt_payload_of ctx ty with
        | Some payload ->
            let args' =
@@ -1078,7 +1219,7 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
              | _ ->
                  List.map (rewrite_expr ctx subst env ~expected:None) args
            in
-           mk (Method_call (recv', mname, args')))
+           mk (Method_call (recv', mname, args'))))
   | None ->
       mk
         (Method_call
@@ -1183,8 +1324,66 @@ and rewrite_arm ctx subst env sty expected (arm : match_arm) : match_arm =
            sla unit 13 (bind the scrutinee with a type \
            annotation first)"
   in
+  let res_mangled () =
+    match sty with
+    | Some t ->
+        (match res_payloads_of ctx t with
+         | Some _ -> (match t with Enum_ty m -> m | _ -> assert false)
+         | None ->
+             err arm.pat.pspan
+               (Printf.sprintf
+                  "Result pattern on a scrutinee of type %s in \
+                   sla unit 14 (the scrutinee must be a Result \
+                   value)"
+                  (ty_name_of t)))
+    | None ->
+        err arm.pat.pspan
+          "cannot infer the scrutinee type of this match in \
+           sla unit 14 (bind the scrutinee with a type \
+           annotation first)"
+  in
   let (pat', env') =
     match arm.pat.pdesc with
+    | POk bindings | PEnum ("Result", "Ok", bindings) ->
+        let m = res_mangled () in
+        let payload =
+          match sty with
+          | Some t -> fst (Option.get (res_payloads_of ctx t))
+          | None -> assert false
+        in
+        (match bindings with
+         | [ b ] ->
+             ( { arm.pat with pdesc = PEnum (m, "Ok", bindings) },
+               if b = "_" then env else (b, payload) :: env )
+         | _ ->
+             err arm.pat.pspan
+               (Printf.sprintf
+                  "pattern for variant 'Ok' binds %d payload \
+                   value(s) but the variant has 1 (use _ to skip)"
+                  (List.length bindings)))
+    | PErr bindings | PEnum ("Result", "Err", bindings) ->
+        let m = res_mangled () in
+        let payload =
+          match sty with
+          | Some t -> snd (Option.get (res_payloads_of ctx t))
+          | None -> assert false
+        in
+        (match bindings with
+         | [ b ] ->
+             ( { arm.pat with pdesc = PEnum (m, "Err", bindings) },
+               if b = "_" then env else (b, payload) :: env )
+         | _ ->
+             err arm.pat.pspan
+               (Printf.sprintf
+                  "pattern for variant 'Err' binds %d payload \
+                   value(s) but the variant has 1 (use _ to skip)"
+                  (List.length bindings)))
+    | PEnum ("Result", v, _) ->
+        err arm.pat.pspan
+          (Printf.sprintf
+             "Result has no variant '%s' in sla unit 14 (the \
+              variants are Ok and Err)"
+             v)
     | PSome bindings | PEnum ("Option", "Some", bindings) ->
         let m = opt_mangled () in
         let payload =
@@ -1211,10 +1410,6 @@ and rewrite_arm ctx subst env sty expected (arm : match_arm) : match_arm =
              "Option has no variant '%s' in sla unit 13 (the \
               variants are Some and None)"
              v)
-    | PEnum ("Result", _, _) ->
-        err arm.pat.pspan
-          "Result patterns are not in the sla unit 13 subset \
-           (Result is a later unit)"
     | PEnum _ | PWildcard ->
         (arm.pat, arm_env ctx subst env sty arm)
   in
@@ -1340,6 +1535,15 @@ let make_ctx (prog : program) ~validate =
          | _ -> false)
       prog.decls
   in
+  let user_result =
+    List.exists
+      (fun d ->
+         match d with
+         | Struct sd -> sd.sname = "Result"
+         | Enum ed -> ed.ename = "Result"
+         | _ -> false)
+      prog.decls
+  in
   let ctx =
     { gstructs = Hashtbl.create 8; gfns = Hashtbl.create 8;
       plain_structs = Hashtbl.create 16;
@@ -1348,10 +1552,12 @@ let make_ctx (prog : program) ~validate =
       const_tys = Hashtbl.create 8;
       inst_structs = Hashtbl.create 8;
       inst_info = Hashtbl.create 8; opt_enums = Hashtbl.create 8;
+      res_enums = Hashtbl.create 8;
       inst_fns = Hashtbl.create 8; fn_queue = Queue.create ();
       fn_started = Hashtbl.create 8;
       struct_in_progress = Hashtbl.create 8;
-      user_option; validate; cur_ret = Prim Sa_types.Void }
+      user_option; user_result; validate;
+      cur_ret = Prim Sa_types.Void }
   in
   (* Collect templates first so plain declarations can
      instantiate them. *)
@@ -1529,10 +1735,14 @@ let monomorphize (prog : program) : program =
   let opt_decls =
     Hashtbl.fold (fun _ ed acc -> Enum ed :: acc) ctx.opt_enums []
   in
+  let res_decls =
+    Hashtbl.fold (fun _ ed acc -> Enum ed :: acc) ctx.res_enums []
+  in
   let inst_struct_decls =
     Hashtbl.fold (fun _ sd acc -> Struct sd :: acc) ctx.inst_structs []
   in
   let inst_fn_decls =
     Hashtbl.fold (fun _ f acc -> Func f :: acc) ctx.inst_fns []
   in
-  { decls = opt_decls @ inst_struct_decls @ decls' @ inst_fn_decls }
+  { decls =
+      opt_decls @ res_decls @ inst_struct_decls @ decls' @ inst_fn_decls }

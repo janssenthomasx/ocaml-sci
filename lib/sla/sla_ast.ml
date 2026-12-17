@@ -141,6 +141,14 @@ and expr_desc =
       (* [None] / [None()] / [Option::None] /
          [Option::None()] (unit 13); the payload type comes
          from the expected type at monomorphization *)
+  | Ok_ctor of expr
+      (* [Ok(v)] / [Result::Ok(v)] (unit 14);
+         monomorphization resolves it to an [Enum_lit] of
+         the expected type's [Result] instantiation *)
+  | Err_ctor of expr
+      (* [Err(v)] / [Result::Err(v)] (unit 14);
+         monomorphization resolves it to an [Enum_lit] of
+         the expected type's [Result] instantiation *)
 
 and closure_param = { cpname : string; cpty : ty option }
 
@@ -164,6 +172,13 @@ and pattern_desc =
          scrutinee's [Option] instantiation *)
   | PNone
       (* [None] / [Option::None] pattern (unit 13);
+         monomorphization rewrites it to [PEnum] *)
+  | POk of string list
+      (* [Ok(v)] / [Result::Ok(v)] pattern (unit 14);
+         monomorphization rewrites it to [PEnum] of the
+         scrutinee's [Result] instantiation *)
+  | PErr of string list
+      (* [Err(v)] / [Result::Err(v)] pattern (unit 14);
          monomorphization rewrites it to [PEnum] *)
 
 and switch_case = { spat : switch_pat; sbody : block }
@@ -294,5 +309,13 @@ let opt_enum_name payload = "__sla_opt_" ^ ty_mangle payload
 
 let is_opt_enum_name name =
   let prefix = "__sla_opt_" in
+  String.length name > String.length prefix
+  && String.sub name 0 (String.length prefix) = prefix
+
+let res_enum_name ok_ty err_ty =
+  "__sla_res_" ^ ty_mangle ok_ty ^ "__" ^ ty_mangle err_ty
+
+let is_res_enum_name name =
+  let prefix = "__sla_res_" in
   String.length name > String.length prefix
   && String.sub name 0 (String.length prefix) = prefix

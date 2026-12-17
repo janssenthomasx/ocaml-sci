@@ -1254,6 +1254,26 @@ and opt_payload_ty ctx tname : ty option =
          | _ -> None)
     | None -> None
 
+(* [Result] instantiation payloads (unit 14): the synthetic
+   enum's [Ok] and [Err] variants each carry one tuple
+   field. *)
+and res_payloads_ty ctx tname : (ty * ty) option =
+  if not (is_res_enum_name tname) then None
+  else
+    match Hashtbl.find_opt ctx.enums tname with
+    | Some el ->
+        let field_of vname =
+          match
+            List.find_opt (fun (n, _, _, _) -> n = vname) el.el_variants
+          with
+          | Some (_, _, [ (_, fty, _) ], _) -> Some fty
+          | _ -> None
+        in
+        (match (field_of "Ok", field_of "Err") with
+         | Some t, Some e -> Some (t, e)
+         | _ -> None)
+    | None -> None
+
 (* Result type of a one-parameter closure applied to an
    [Option] payload (unit 13 [map]/[and_then]). *)
 and opt_closure_result_ty ctx env payload (c : expr) : ty option =
@@ -1385,6 +1405,12 @@ and static_ty ctx env (e : expr) : ty option =
             | _ -> None)
        | _ ->
       (match static_ty ctx env recv with
+       | Some (Enum_ty tname) when res_payloads_ty ctx tname <> None ->
+           let (ok_ty, _) = Option.get (res_payloads_ty ctx tname) in
+           (match mname with
+            | "is_ok" | "is_err" -> Some (Prim Sa_types.I1)
+            | "unwrap" | "unwrap_or" -> Some ok_ty
+            | _ -> None)
        | Some (Enum_ty tname) when opt_payload_ty ctx tname <> None ->
            let payload = Option.get (opt_payload_ty ctx tname) in
            (match mname with
@@ -1448,7 +1474,8 @@ and static_ty ctx env (e : expr) : ty option =
       first_tail arms
   | Switch_expr _ -> Some (Prim Sa_types.Void)
   | Cast (_, ty) -> Some ty
-  | Generic_call _ | Generic_struct_lit _ | Some_ctor _ | None_ctor ->
+  | Generic_call _ | Generic_struct_lit _ | Some_ctor _ | None_ctor
+  | Ok_ctor _ | Err_ctor _ ->
       None
 
 (* The primitive type an integer literal should take: its suffix,
@@ -1596,7 +1623,8 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
       err e.espan
         "borrow expressions (^x) are only supported as call \
          arguments against borrow parameters in sla unit 11"
-  | Generic_call _ | Generic_struct_lit _ | Some_ctor _ | None_ctor ->
+  | Generic_call _ | Generic_struct_lit _ | Some_ctor _ | None_ctor
+  | Ok_ctor _ | Err_ctor _ ->
       err e.espan "internal: generic construct was not monomorphized"
   | Cast (inner, ty) ->
       (match ty with
@@ -3972,6 +4000,175 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
             unwrap_or, unwrap_or_else, map, and and_then)"
            mname)
 
+(* [Result] method surface (unit 14), mirroring the SA
+   stdlib [RESULT_*] macros and the referee codegen:
+   [is_ok]/[is_err] compare the tag ([Ok] = 0), [unwrap]
+   panics 17 on [Err] (the referee's RESULT_UNWRAP panic),
+   and [unwrap_or] evaluates its default eagerly (the macro
+   binds it first). *)
+and lower_result_method ctx env (e : expr) recv tname (ok_ty, _err_ty)
+    mname args : operand * ty =
+  let (home, _ty) = aggregate_home ctx env recv in
+  let el = enum_layout ctx e.espan tname in
+  let (_, ok_disc, ok_fields, _) =
+    List.find (fun (n, _, _, _) -> n = "Ok") el.el_variants
+  in
+  let (_, err_disc, _, _) =
+    List.find (fun (n, _, _, _) -> n = "Err") el.el_variants
+  in
+  let ok_off =
+    match ok_fields with [ (_, _, off) ] -> off | _ -> 8
+  in
+  let bind_default d =
+    match ok_ty with
+    | Prim Sa_types.Ptr ->
+        let (text, len_text) = string_operand ctx env d in
+        Hashtbl.replace ctx.str_lens text len_text;
+        ("__sla_res_default", (text, ok_ty, false)) :: env
+    | Prim _ ->
+        let (opnd, ty) = lower_expr ctx env ~expected:(Some ok_ty) d in
+        let opnd = coerce ctx d.espan opnd ty ok_ty in
+        ("__sla_res_default", (operand_text opnd, ok_ty, false)) :: env
+    | Struct_ty _ | Enum_ty _ ->
+        let (h, ty) = aggregate_home ctx env d in
+        if ty <> ok_ty then
+          err d.espan
+            (Printf.sprintf
+               "unwrap_or default has type %s, expected %s"
+               (ty_name ty) (ty_name ok_ty));
+        ("__sla_res_default", (h, ok_ty, true)) :: env
+    | Array_ty (elem, n) ->
+        let (h, selem, sn) = lower_array_value ctx env d in
+        if selem <> elem || sn <> n then
+          err d.espan
+            (Printf.sprintf
+               "unwrap_or default has type %s, expected %s"
+               (ty_name (Array_ty (selem, sn))) (ty_name ok_ty));
+        ("__sla_res_default", (h, ok_ty, true)) :: env
+    | _ ->
+        err d.espan
+          (Printf.sprintf
+             "Result ok payloads of type %s are not in the sla \
+              unit 14 subset"
+             (ty_name ok_ty))
+  in
+  let payload_tail name =
+    { stmts = []; tail = Some { edesc = Ident name; espan = e.espan } }
+  in
+  let branch_on_tag () =
+    let tag = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag home);
+    let c = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = eq %s, %Ld" c tag ok_disc);
+    let l_ok = fresh_label ctx "RES_OK" in
+    let l_err = fresh_label ctx "RES_ERR" in
+    let l_end = fresh_label ctx "RES_END" in
+    emit_terminator ctx
+      (Printf.sprintf "br %s -> %s, %s" c l_ok l_err);
+    (l_ok, l_err, l_end)
+  in
+  match (mname, args) with
+  | "is_ok", [] ->
+      let tag = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag home);
+      let c = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = eq %s, %Ld" c tag ok_disc);
+      (Reg c, Prim Sa_types.I1)
+  | "is_err", [] ->
+      let tag = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag home);
+      let c = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = eq %s, %Ld" c tag err_disc);
+      (Reg c, Prim Sa_types.I1)
+  | "is_ok", _ | "is_err", _ ->
+      err e.espan (Printf.sprintf "%s takes no arguments" mname)
+  | "unwrap", [] ->
+      (match ok_ty with
+       | Prim Sa_types.Ptr ->
+           let pair = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = stack_alloc 16" pair);
+           let (l_ok, l_err, l_end) = branch_on_tag () in
+           emit_label ctx l_ok;
+           copy_bytes ctx pair (addr_of ctx home ok_off) 16;
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_err;
+           emit_terminator ctx "panic(17)";
+           emit_label ctx l_end;
+           let p = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p pair);
+           let l = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+8 as u64" l pair);
+           Hashtbl.replace ctx.str_lens p l;
+           Hashtbl.replace ctx.str_durable p false;
+           (Reg p, Prim Sa_types.Ptr)
+       | _ ->
+           let result = make_result_slot ctx e.espan ok_ty 1 in
+           let (l_ok, l_err, l_end) = branch_on_tag () in
+           emit_label ctx l_ok;
+           let env' =
+             bind_payload_field ctx env e.espan home ok_ty ok_off
+               "__sla_res_payload"
+           in
+           lower_block_into ctx env' (payload_tail "__sla_res_payload")
+             result;
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_err;
+           emit_terminator ctx "panic(17)";
+           emit_label ctx l_end;
+           result_operand result)
+  | "unwrap", _ -> err e.espan "unwrap takes no arguments"
+  | "unwrap_or", [ d ] ->
+      let env_d = bind_default d in
+      (match ok_ty with
+       | Prim Sa_types.Ptr ->
+           let pair = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = stack_alloc 16" pair);
+           let (l_ok, l_err, l_end) = branch_on_tag () in
+           emit_label ctx l_ok;
+           copy_bytes ctx pair (addr_of ctx home ok_off) 16;
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_err;
+           let (text, len_text) =
+             string_operand ctx env_d
+               { edesc = Ident "__sla_res_default"; espan = e.espan }
+           in
+           emit ctx (Printf.sprintf "store %s+0, %s as ptr" pair text);
+           emit ctx (Printf.sprintf "store %s+8, %s as u64" pair len_text);
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_end;
+           let p = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p pair);
+           let l = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+8 as u64" l pair);
+           Hashtbl.replace ctx.str_lens p l;
+           Hashtbl.replace ctx.str_durable p false;
+           (Reg p, Prim Sa_types.Ptr)
+       | _ ->
+           let result = make_result_slot ctx e.espan ok_ty 1 in
+           let (l_ok, l_err, l_end) = branch_on_tag () in
+           emit_label ctx l_ok;
+           let env' =
+             bind_payload_field ctx env e.espan home ok_ty ok_off
+               "__sla_res_payload"
+           in
+           lower_block_into ctx env' (payload_tail "__sla_res_payload")
+             result;
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_err;
+           lower_block_into ctx env_d (payload_tail "__sla_res_default")
+             result;
+           emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_end;
+           result_operand result)
+  | "unwrap_or", _ -> err e.espan "unwrap_or takes exactly one argument"
+  | _ ->
+      err e.espan
+        (Printf.sprintf
+           "Result has no method '%s' in sla unit 14 (the Result \
+            method surface is is_ok, is_err, unwrap, and \
+            unwrap_or)"
+           mname)
+
 and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
   (* Fused [v.pop().unwrap()] (the referee's DIAG fix-4
      shape): [pop] alone is an Option value, which this
@@ -4104,6 +4301,10 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                 "Vec has no method '%s' in sla unit 8 (the Vec \
                  method surface is push and pop().unwrap())"
                 mname))
+  | Some (Enum_ty tname) when res_payloads_ty ctx tname <> None ->
+      lower_result_method ctx env e recv tname
+        (Option.get (res_payloads_ty ctx tname))
+        mname args
   | Some (Enum_ty tname) when opt_payload_ty ctx tname <> None ->
       lower_option_method ctx env e recv tname
         (Option.get (opt_payload_ty ctx tname))
@@ -5629,8 +5830,8 @@ and bind_payload_field ctx env span home fty off bname =
 and bind_match_arm ctx env home el (arm : match_arm) =
   match arm.pat.pdesc with
   | PWildcard -> env
-  | PSome _ | PNone ->
-      err arm.pat.pspan "internal: Option pattern was not monomorphized"
+  | PSome _ | PNone | POk _ | PErr _ ->
+      err arm.pat.pspan "internal: Option/Result pattern was not monomorphized"
   | PEnum (_, pv, bindings) ->
       let (_, _, vfields, vtuple) =
         List.find (fun (n, _, _, _) -> n = pv) el.el_variants
@@ -5708,9 +5909,9 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
   List.iter
     (fun (arm : match_arm) ->
        match arm.pat.pdesc with
-       | PSome _ | PNone ->
+       | PSome _ | PNone | POk _ | PErr _ ->
            err arm.pat.pspan
-             "internal: Option pattern was not monomorphized"
+             "internal: Option/Result pattern was not monomorphized"
        | PWildcard ->
            if !wildcard_unguarded then
              err arm.pat.pspan "unreachable match arm after an unguarded _ arm";
@@ -5818,9 +6019,9 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
        let l_body = fresh_label ctx "MATCH_ARM" in
        let l_next = fresh_label ctx "MATCH_NEXT" in
        (match arm.pat.pdesc with
-        | PSome _ | PNone ->
+        | PSome _ | PNone | POk _ | PErr _ ->
             err arm.pat.pspan
-              "internal: Option pattern was not monomorphized"
+              "internal: Option/Result pattern was not monomorphized"
         | PWildcard ->
             emit_terminator ctx (Printf.sprintf "jmp %s" l_body)
         | PEnum (_, pv, _) ->
@@ -6148,7 +6349,7 @@ and free_scalar_captures (env : env) (params : closure_param list)
                match arm.pat.pdesc with
                | PEnum (_, _, bs) -> bs
                | PWildcard -> []
-               | PSome _ | PNone -> []
+               | PSome _ | PNone | POk _ | PErr _ -> []
              in
              let bound' = bindings @ bound in
              (match arm.guard with
@@ -6224,7 +6425,7 @@ and collect_carried env (b : block) : string list =
                match arm.pat.pdesc with
                | PEnum (_, _, bs) -> bs
                | PWildcard -> []
-               | PSome _ | PNone -> []
+               | PSome _ | PNone | POk _ | PErr _ -> []
              in
              let locals' = bindings @ locals in
              (match arm.guard with
@@ -7482,7 +7683,7 @@ let resolved_imports =
     "sa_std/string_format.sa"; "sa_std/core/slice.sa";
     "sa_std/vec.sa"; "sa_std/hashmap.sa"; "sa_std/btree_map.sa";
     "sa_std/hashset.sa"; "sa_std/btree_set.sa";
-    "sa_std/core/option.sa" ]
+    "sa_std/core/option.sa"; "sa_std/core/result.sa" ]
 
 let lower_program (prog : program) : string =
   let prog = Sla_mono.monomorphize prog in

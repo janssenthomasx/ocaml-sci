@@ -561,6 +561,36 @@ and parse_primary st =
                       (the constructors are Option::Some(v) and \
                       Option::None)"
                      member))
+       | Sla_lexer.Symbol Sla_lexer.Double_colon when name = "Result" ->
+           (* [Result::Ok(v)] / [Result::Err(v)] (unit 14) *)
+           advance st;
+           advance st;
+           let member = expect_ident st "a Result constructor name" in
+           (match member with
+            | "Ok" | "Err" ->
+                expect_sym st Sla_lexer.L_paren
+                  (Printf.sprintf "'(' after Result::%s" member);
+                let args = parse_args st in
+                expect_sym st Sla_lexer.R_paren "')'";
+                (match args with
+                 | [ v ] ->
+                     { edesc =
+                         (if member = "Ok" then Ok_ctor v
+                          else Err_ctor v);
+                       espan = sp }
+                 | _ ->
+                     err st
+                       (Printf.sprintf
+                          "Result::%s takes exactly one argument, \
+                           got %d"
+                          member (List.length args)))
+            | _ ->
+                err st
+                  (Printf.sprintf
+                     "Result has no constructor '%s' in sla unit 14 \
+                      (the constructors are Result::Ok(v) and \
+                      Result::Err(v))"
+                     member))
        | Sla_lexer.Symbol Sla_lexer.Double_colon ->
            (* [E::V] enum literal or [T::m(...)] associated call *)
            advance st;
@@ -646,17 +676,32 @@ and parse_primary st =
            { edesc = None_ctor; espan = sp }
        | Sla_lexer.Symbol Sla_lexer.L_paren
          when List.mem name [ "Ok"; "Err" ] ->
-           unsupported st
-             (Printf.sprintf
-                "Result constructors (%s(...); Result values are a \
-                 later unit)"
-                name)
+           advance st;
+           advance st;
+           let args = parse_args st in
+           expect_sym st Sla_lexer.R_paren "')'";
+           (match args with
+            | [ v ] ->
+                { edesc =
+                    (if name = "Ok" then Ok_ctor v else Err_ctor v);
+                  espan = sp }
+            | _ ->
+                err st
+                  (Printf.sprintf
+                     "%s takes exactly one argument, got %d" name
+                     (List.length args)))
        | _ when name = "None" ->
            advance st; { edesc = None_ctor; espan = sp }
        | _ when name = "Some" ->
            err st
              "Some needs a payload argument in sla unit 13 \
               (write Some(v))"
+       | _ when List.mem name [ "Ok"; "Err" ] ->
+           err st
+             (Printf.sprintf
+                "%s needs a payload argument in sla unit 14 \
+                 (write %s(v))"
+                name name)
        | _ -> advance st; { edesc = Ident name; espan = sp })
   | Sla_lexer.Symbol Sla_lexer.L_paren ->
       advance st;
@@ -901,18 +946,37 @@ and parse_pattern st =
                   expect_sym st Sla_lexer.R_paren "')' after None("
               | _ -> ());
              { pdesc = PNone; pspan = sp }
-           end else if List.mem name [ "Ok"; "Err" ] then
-             unsupported st
-               (Printf.sprintf
-                  "Result patterns (%s; Result values are a later \
-                   unit)"
-                  name)
+           end else if List.mem name [ "Ok"; "Err" ] then begin
+             (* [Ok(v)] / [Err(v)] (unit 14) *)
+             match kind st with
+             | Sla_lexer.Symbol Sla_lexer.L_paren ->
+                 advance st;
+                 let rec go acc =
+                   match kind st with
+                   | Sla_lexer.Symbol Sla_lexer.R_paren ->
+                       advance st; List.rev acc
+                   | _ ->
+                       let b = expect_ident st "a payload binding name" in
+                       ignore (accept_sym st Sla_lexer.Comma);
+                       go (b :: acc)
+                 in
+                 { pdesc =
+                     (if name = "Ok" then POk (go []) else PErr (go []));
+                   pspan = sp }
+             | _ ->
+                 err st
+                   (Printf.sprintf
+                      "%s pattern needs a payload binding in sla \
+                       unit 14 (write %s(v) or %s(_))"
+                      name name name)
+           end
            else
              err st
                (Printf.sprintf
-                  "match pattern '%s' is not in the sla unit 13 \
+                  "match pattern '%s' is not in the sla unit 14 \
                    subset (patterns are Enum::Variant, Some(v), \
-                   None, with optional payload bindings, or _)"
+                   None, Ok(v), Err(v), with optional payload \
+                   bindings, or _)"
                   name))
   | _ ->
       err st

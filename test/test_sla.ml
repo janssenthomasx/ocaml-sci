@@ -1262,7 +1262,7 @@ let test_unit6 () =
     "arrays of 'P'";
   expect_sla_error "reject Result constructor"
     "fn main() -> i32 { let r = Ok(5); return 0; }"
-    "Result constructors";
+    "cannot infer the error type";
   expect_sla_error "reject float field"
     "struct P { x: f64 } fn main() -> i32 { return 0; }"
     "fields of type 'f64'";
@@ -2839,12 +2839,12 @@ let test_unit13 () =
      unwrap_or(none_int(), 99)); return 0; }"
     0 "42,99\n";
   expect_sla_error "reject Result type"
-    "fn main() -> i32 { let r: Result<i32, i32> = Result::Ok(1); \
+    "fn main() -> i32 { let r: Result<i32, i32> = Some(1); \
      return 0; }"
-    "Result<T, E> values are not in the sla unit 13 subset";
+    "Option value was expected";
   expect_sla_error "reject Ok constructor"
     "fn main() -> i32 { let r = Ok(1); return 0; }"
-    "Result constructors";
+    "cannot infer the error type";
   expect_sla_error "reject None without annotation"
     "fn main() -> i32 { let n = None; return 0; }"
     "cannot infer the payload type of None";
@@ -2916,6 +2916,114 @@ let test_unit13 () =
      let b = id<Box<int>>(5); return b.v; }"
     "struct/enum value"
 
+(* Unit 14: Result (monomorphized)                                     *)
+(* ------------------------------------------------------------------ *)
+
+let test_unit14 () =
+  expect_run_stdout "result basic 192"
+    "fn div(a: i32, b: i32) -> Result<int, int> { \
+     if b == 0 { return Err(0 - 1); }; \
+     return Ok(a / b); } \
+     fn main() -> i32 { let v = 0; \
+     if div(7, 2).is_ok() { v = div(7, 2).unwrap(); }; \
+     let e = div(7, 0).is_ok(); \
+     println(\"{},{}\", v, e); return 0; }"
+    0 "3,false\n";
+  expect_run_stdout "result or 267"
+    "fn div(a: i32, b: i32) -> Result<int, int> { \
+     if b == 0 { return Err(0 - 1); }; \
+     return Ok(a / b); } \
+     fn main() -> i32 { \
+     println(\"{},{},{}\", div(7, 2).unwrap_or(9), \
+     div(7, 0).unwrap_or(9), \
+     if div(7, 0).is_err() { 1 } else { 0 }); return 0; }"
+    0 "3,9,1\n";
+  expect_tests_pass "result referee direct tests"
+    "@test \"direct\"() { let ok: Result<i32, i32> = Ok(11); \
+     let err: Result<i32, i32> = Err(5); \
+     if !ok.is_ok() { panic(31301); }; \
+     if ok.is_err() { panic(31302); }; \
+     if err.is_ok() { panic(31303); }; \
+     if !err.is_err() { panic(31304); }; \
+     if ok.unwrap() != 11 { panic(31305); }; \
+     if ok.unwrap_or(3) != 11 { panic(31306); }; \
+     if err.unwrap_or(3) != 3 { panic(31307); }; };"
+    1;
+  expect_run_stdout "result match ok err"
+    "fn classify(r: Result<int, int>) -> int { \
+     let v = match r { Ok(x) => { x + 1 }, \
+     Err(e) => { 0 - e }, }; return v; } \
+     fn main() -> i32 { \
+     println(\"{},{}\", classify(Ok(41)), classify(Err(7))); \
+     return 0; }"
+    0 "42,-7\n";
+  expect_run_stdout "result assoc constructors"
+    "fn main() -> i32 { let a: Result<i32, i32> = Result::Ok(42); \
+     let b: Result<i32, i32> = Result::Err(3); \
+     println(\"{},{}\", a.unwrap(), b.unwrap_or(5)); \
+     return 0; }"
+    0 "42,5\n";
+  expect_run_stdout "result match assoc patterns"
+    "fn main() -> i32 { let a: Result<i32, i32> = Err(9); \
+     let r = match a { Result::Ok(v) => { v }, \
+     Result::Err(e) => { e * 2 }, }; \
+     println(\"{}\", r); return 0; }"
+    0 "18\n";
+  expect_run_stdout "result struct payload"
+    "struct Payload { value: i32 } \
+     fn main() -> i32 { \
+     let s: Result<Payload, i32> = Ok(Payload { value: 11 }); \
+     let e: Result<Payload, i32> = Err(2); \
+     println(\"{},{}\", s.unwrap().value, \
+     if e.is_err() { 1 } else { 0 }); return 0; }"
+    0 "11,1\n";
+  expect_run_stdout "result string payload"
+    "fn main() -> i32 { let s: Result<string, i32> = Ok(\"hi\"); \
+     let e: Result<string, i32> = Err(1); \
+     println(\"{},{}\", s.unwrap(), e.unwrap_or(\"bye\")); \
+     return 0; }"
+    0 "hi,bye\n";
+  expect_run_stdout "result reassignment"
+    "fn main() -> i32 { let r: Result<int, int> = Ok(1); \
+     r = Err(4); println(\"{}\", r.unwrap_or(9)); return 0; }"
+    0 "9\n";
+  expect_run_stdout "result in struct field"
+    "struct Wrap { r: Result<int, int> } \
+     fn main() -> i32 { let w = Wrap { r: Ok(5) }; \
+     println(\"{}\", w.r.unwrap_or(-1)); return 0; }"
+    0 "5\n";
+  expect_run_stdout "result nested in option"
+    "fn main() -> i32 { \
+     let o: Option<Result<int, int>> = Some(Err(6)); \
+     let r = match o { Some(inner) => { inner.unwrap_or(-2) }, \
+     None => { -1 }, }; \
+     println(\"{}\", r); return 0; }"
+    0 "-2\n";
+  expect_test_panic "result unwrap err panics 17"
+    "fn main() -> i32 { return 0; } \
+     @test \"unwrap err\"() { let e: Result<i32, i32> = Err(3); \
+     if e.unwrap() != 0 { panic(1); }; };"
+    17;
+  expect_sla_error "reject unannotated Ok"
+    "fn main() -> i32 { let r = Ok(1); return r.unwrap(); }"
+    "cannot infer the error type";
+  expect_sla_error "reject Ok where int expected"
+    "fn main() -> i32 { let x: i32 = Ok(1); return x; }"
+    "a Result value was expected";
+  expect_sla_error "reject Result map method"
+    "fn main() -> i32 { let r: Result<i32, i32> = Ok(1); \
+     let m = r.map(|v: i32| v + 1); return m.unwrap(); }"
+    "Result has no method";
+  expect_sla_error "reject Result arity"
+    "fn main() -> i32 { let r: Result<int> = Ok(1); return 0; }"
+    "exactly two type arguments";
+  expect_sla_error "reject Ok pattern on enum"
+    "enum E { A(i32), B } \
+     fn main() -> i32 { let e = E::A(1); \
+     let r = match e { Ok(v) => { v }, _ => { 0 }, }; \
+     return r; }"
+    "Result pattern on a scrutinee"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -2934,5 +3042,6 @@ let () =
       test_unit11 ();
       test_unit12 ();
       test_unit13 ();
+      test_unit14 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1
