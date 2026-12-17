@@ -9314,8 +9314,9 @@ let tls13_handshake fd cfg =
          10 groups, 11 ec_point_formats, 35 session_ticket,
          16 ALPN, 5 status_request, 13 sigalgs, 18 SCT,
          51 key_share (11ec hybrid + x25519), 45 psk
-         modes, 43 supported_versions.  Versions offer 1.3 only
-         (native client limitation; Bun also offers 1.2). *)
+         modes, 43 supported_versions.  Versions offer 1.3+1.2
+         like Bun/BoringSSL for byte fidelity; a server selecting
+         1.2 fails honestly (native client is 1.3-only). *)
       sni_ext
       ^ ext 23 ""
       ^ ext 65281 "\x00"
@@ -9328,7 +9329,7 @@ let tls13_handshake fd cfg =
       ^ ext 18 ""
       ^ key_share_ext
       ^ ext 45 "\x01\x01"
-      ^ ext 43 "\x02\x03\x04"
+      ^ ext 43 "\x04\x03\x04\x03\x03"
     else
       sni_ext
       ^ alpn_ext

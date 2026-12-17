@@ -177,8 +177,9 @@ cookie 回显 + message_hash 合成 transcript，openssl
 ASM shaped suites 映射 1303 不再丢弃）。
 P-384/P-521/x448/ffdhe selected_group 双路诚实 -1。
 - sigalgs 0403,0804,0401,0503,0805,0501,0806,0601,0807,0603,0201
-- ALPN http/1.1 only；supported_versions 只 offer 0304
-  （Bun 还 offer 0303，JA3/JA4 不受影响）
+- ALPN http/1.1 only；supported_versions offer 0304,0303 与 Bun
+  一致（JA3/JA4 不受影响；服务端选 1.2 时诚实失败，native
+  client 只做 1.3）
 - JA3 无 SNI 5260242a2eb12c71995767c24569bff5；带 SNI
   1523504b38f0fae0d881d4b6554aac1b；JA4 带 SNI
   t13d1713h1_5b57614c22b0_7f527383e249（e2e 双路全文断言）
