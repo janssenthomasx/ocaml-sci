@@ -15602,7 +15602,7 @@ L_BAD:
     return 1
 |}
 
-let test_dtls_server cipher =
+let test_dtls_server ?(keygen = "rsa:2048") cipher =
   let dir = Filename.temp_file "dtlssrv" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
@@ -15611,10 +15611,10 @@ let test_dtls_server cipher =
   let gen =
     Sys.command
       (Printf.sprintf
-         "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+         "openssl req -x509 -newkey %s -keyout %s -out %s -days 2 \
           -nodes -subj /CN=localhost -addext \
           subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
-         key cert)
+         keygen key cert)
   in
   if gen <> 0 then
     report ("dtls server interp " ^ cipher) false "openssl cert gen failed"
@@ -15700,7 +15700,7 @@ let test_dtls_server cipher =
 
 (* DTLS B2 ASM e2e: native binary server + openssl dtls1_2 client,
    stateless cookie + flight + epoch-1 AEAD, verified chain + echo. *)
-let test_dtls_server_asm cipher =
+let test_dtls_server_asm ?(keygen = "rsa:2048") cipher =
   let dir = Filename.temp_file "dtlsasm" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
@@ -15709,10 +15709,10 @@ let test_dtls_server_asm cipher =
   let gen =
     Sys.command
       (Printf.sprintf
-         "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+         "openssl req -x509 -newkey %s -keyout %s -out %s -days 2 \
           -nodes -subj /CN=localhost -addext \
           subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
-         key cert)
+         keygen key cert)
   in
   if gen <> 0 then
     report ("dtls server asm " ^ cipher) false "openssl cert gen failed"
@@ -21982,6 +21982,11 @@ let () =
   test_dtls_server "ECDHE-RSA-AES256-GCM-SHA384";
   test_dtls_server_asm "";
   test_dtls_server_asm "ECDHE-RSA-AES256-GCM-SHA384";
+  (* EC P-384 cert: SKE sigalg 0503, interp + ASM (.Lq_sign) *)
+  test_dtls_server ~keygen:"ec -pkeyopt ec_paramgen_curve:P-384"
+    "ECDHE-ECDSA-AES256-GCM-SHA384";
+  test_dtls_server_asm ~keygen:"ec -pkeyopt ec_paramgen_curve:P-384"
+    "ECDHE-ECDSA-AES256-GCM-SHA384";
   test_types ();
   test_boundary ();
   test_canonicalize_root ();

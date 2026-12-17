@@ -1851,9 +1851,10 @@ let builtin_externs =
    client flight verification, epoch-1 AEAD app data. Mirrors the
    interp session in lib/dtls.ml: ECDHE P-256 + AES-128-GCM-SHA256
    / AES-256-GCM-SHA384 (PRF hash per RFC 5288),
-   RSA (0401) / ECDSA P-256 (0403) SKE signatures, stateless
-   HelloVerifyRequest cookie, retransmitted-flight tolerance.
-   EC384/Ed25519 certs fail accept with -5 in ASM for now. *)
+   RSA (0401) / ECDSA P-256 (0403) / ECDSA P-384 (0503, .Lq_sign)
+   SKE signatures, stateless HelloVerifyRequest cookie,
+   retransmitted-flight tolerance.
+   Ed25519 certs fail accept with -5 in ASM for now. *)
 let emit_dtls_server_asm e =
   let l s = e s in
   let f fmt = Printf.ksprintf e fmt in
@@ -2911,6 +2912,8 @@ let emit_dtls_server_asm e =
   l "    je .Ldtac_rsa";
   l "    cmp rax, 3";
   l "    je .Ldtac_ec";
+  l "    cmp rax, 4";
+  l "    je .Ldtac_ec384";
   l "    jmp .Ldtac_fail";
   l ".Ldtac_rsa:";
   l "    mov qword ptr [rbp+592], 0xc02f";
@@ -2921,6 +2924,11 @@ let emit_dtls_server_asm e =
   l "    mov qword ptr [rbp+592], 0xc02b";
   l "    mov qword ptr [rbp+600], 0xc02c";
   f "    mov qword ptr [rbp+%d], 0x0403" w_sigalg;
+  l "    jmp .Ldtac_cipher";
+  l ".Ldtac_ec384:";
+  l "    mov qword ptr [rbp+592], 0xc02b";
+  l "    mov qword ptr [rbp+600], 0xc02c";
+  f "    mov qword ptr [rbp+%d], 0x0503" w_sigalg;
   l ".Ldtac_cipher:";
   (* scan ciphers preferring AES-128/SHA256 suite (interp parity);
      AES-256 suites select SHA384 PRF below *)
@@ -3228,7 +3236,9 @@ let emit_dtls_server_asm e =
   f "    mov rax, [rbp+%d]" w_ctx;
   l "    cmp qword ptr [rax+72], 1";
   l "    je .Ldtac_sign_rsa";
-  (* ECDSA sign *)
+  l "    cmp qword ptr [rax+72], 4";
+  l "    je .Ldtac_sign_ec384";
+  (* ECDSA P-256 sign *)
   f "    lea rdi, [rbp+%d]" sc_tmp;
   l "    xor esi, esi";
   l "    mov edx, 32";
@@ -3266,6 +3276,53 @@ let emit_dtls_server_asm e =
   l "    mov [rbx+1], al";
   l "    lea rdi, [rbx+2]";
   f "    lea rsi, [rbp+%d]" (sc_tmp + 128);
+  l "    mov rdx, [rbp+592]";
+  l "    call .Lt_memcpy";
+  l "    mov rax, [rbp+592]";
+  l "    add rax, 2";
+  l "    mov [rbp+600], rax";
+  l "    jmp .Ldtac_ske_body";
+  (* ECDSA P-384 sign: .Lq_sign hashes SHA384 (0503), DER r/s 48B *)
+  l ".Ldtac_sign_ec384:";
+  f "    lea rdi, [rbp+%d]" sc_tmp;
+  l "    xor esi, esi";
+  l "    mov edx, 48";
+  l "    call .Lt_memset";
+  f "    mov rax, [rbp+%d]" w_ctx;
+  l "    mov rcx, [rax+280]";
+  l "    cmp rcx, 48";
+  l "    ja .Ldtac_fail";
+  l "    test rcx, rcx";
+  l "    jz .Ldtac_fail";
+  f "    lea rdi, [rbp+%d]" (sc_tmp + 48);
+  l "    sub rdi, rcx";
+  l "    mov rsi, [rax+272]";
+  l "    mov rdx, rcx";
+  l "    call .Lt_memcpy";
+  f "    lea rdi, [rbp+%d]" sc_tmp;
+  f "    lea rsi, [rbp+%d]" sc_sign;
+  l "    mov edx, 133";
+  f "    lea rcx, [rbp+%d]" (sc_tmp + 64);
+  l "    call .Lq_sign";
+  l "    test eax, eax";
+  l "    jnz .Ldtac_fail";
+  f "    lea rdi, [rbp+%d]" (sc_tmp + 192);
+  f "    lea rsi, [rbp+%d]" (sc_tmp + 64);
+  l "    mov edx, 48";
+  l "    call .Lsw_der_int_n";
+  l "    mov [rbp+592], rax";
+  f "    lea rdi, [rbp+%d]" (sc_tmp + 192);
+  l "    add rdi, rax";
+  f "    lea rsi, [rbp+%d]" (sc_tmp + 112);
+  l "    mov edx, 48";
+  l "    call .Lsw_der_int_n";
+  l "    add [rbp+592], rax";
+  f "    lea rbx, [rbp+%d]" sc_sig;
+  l "    mov byte ptr [rbx], 0x30";
+  l "    mov rax, [rbp+592]";
+  l "    mov [rbx+1], al";
+  l "    lea rdi, [rbx+2]";
+  f "    lea rsi, [rbp+%d]" (sc_tmp + 192);
   l "    mov rdx, [rbp+592]";
   l "    call .Lt_memcpy";
   l "    mov rax, [rbp+592]";

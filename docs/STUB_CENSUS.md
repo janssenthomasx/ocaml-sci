@@ -143,8 +143,9 @@ ServerHello/Cert/SKE/SHD flight, epoch-1 AEAD Finished 验/发,
 openssl s_client -dtls1_2 验证链+echo 双路 e2e)。AES-256 套件
 已补 SHA384 PRF + transcript hash 双路 (d742563, RFC 5288,
 openssl ECDHE-RSA-AES256-GCM-SHA384 e2e)。
-ASM partial: RSA/EC P-256 证书签名 (EC P-384/Ed25519/RSA-PSS
-accept -5; interp 支持 EC P-384); handshake 分片不重组 (interp
+ASM 证书签名: RSA/EC P-256/EC P-384 (0503, .Lq_sign 复用,
+openssl ECDHE-ECDSA-AES256-GCM-SHA384 双路 e2e); Ed25519/RSA-PSS
+accept -5。ASM partial: handshake 分片不重组 (interp
 有重组); 明文缓冲 16384 上限。
 
 - sa_std_dtls_buffer_data (sa_std/net/dtls.sai)
