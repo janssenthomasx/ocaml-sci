@@ -2,7 +2,7 @@
 
 真值源: sci Zig 版。逐函数照抄语义/错误码/边界, 不重新设计。
 本机可选库实测 (ldconfig): 有 libssl.so.3 / libcrypto.so.3 / libssh.so.4 / libcrypt.so.1;
-无 libssh2 / libtree-sitter / ngtcp2 / nghttp3 / libsecret。
+无 libssh2。2026-12-17 用户批准装库: libngtcp2.so.9 / libngtcp2_crypto_gnutls.so.2 / libnghttp3.so.3 / libtree-sitter.so.0 / libsecret-1.so.0 / libgnutls.so.30 已装。缺库时 caps reason 点名缺库与 apt 包名。
 sci 语义: dlopen 库在则真实现, 不在则 supported=0 + 构造器 UNSUPPORTED。
 ASM 静态 syscall-only 不能 dlopen, 同等语义靠原生实现; interp 可 dlopen (C stub) 或原生。
 
@@ -27,7 +27,7 @@ keyring interp 已真实现 (C stub dlopen libsecret-1.so.0, 假库夹具
 19 项校验, 本机无 libsecret 时 available=0/unsupported=8 与 sci
 一致); ASM 保持 probe, 登记 partial (见下)。
 quic/http3 为 sci 真协议机 (ngtcp2+gnutls+nghttp3, 本机三库缺席,
-装库决策前保持诚实 probe, 不造假库不翻 supported)。
+QI0 loader 已落地: 四库独立 dlopen+61 符号全有全无, caps 真实+缺库 apt 提示, supported 待 QI1 闭环翻)。
 
 - sa_std_ssh_auth_keyfile (sa_std/crypto/ssh.sai)
 - sa_std_ssh_auth_password (sa_std/crypto/ssh.sai)
@@ -242,7 +242,7 @@ S3c peer_cert_chain_json ASM 已真: session 存呈现链, 渲染 subject/issuer
 
 家族总面 139: 双路全真 72 (ssh26+tls_server18+tls_shaped15+dtls11+bcrypt2);
 interp 真/ASM probe 38 (tree_sitter34+keyring4);
-双路 probe 29 (quic18+http3 11, 未批准装包保持诚实 probe)。
+双路 probe 29 (quic18+http3 11, 库已装, QI0 loader 落地, QI1/QI2 协议机待)。
 interp probe 剩余 29; ASM probe 剩余 67。
 计数口径: probe 按家族计 (supported=0 且无有效会话句柄可创建;
 家族内 JSON/buffer/available 子面功能性不单独扣减)。复核 grep:

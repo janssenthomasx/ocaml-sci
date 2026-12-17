@@ -5397,7 +5397,7 @@ L_E:\n\
     !v\n\
     h = load slot+0 as u64\n\
     v = call @sa_std_quic_buffer_len(h)\n\
-    c = call @chk(v, 237)\n\
+    c = call @chk(v, 248)\n\
     cnt = add cnt, c\n\
     !c\n\
     !v\n\
@@ -6350,7 +6350,7 @@ let test_interp () =
   expect_run "tui core interp" tui_src 0 "ok\n";
   expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
   expect_run "peer helpers interp" peer_src 0 "ok\n";
-  expect_run "probe surface interp" probe_src 0 "ok\n";
+  expect_run "probe surface interp" (str_replace_all probe_src "c = call @chk(v, 248)" "c = call @chk(v, 187)") 0 "ok\n";
   Unix.putenv "SA_KEYRING_LIB" "/nonexistent-bear-libsecret.so";
   expect_run "bcrypt keyring bulk interp" small_src 0 "ok\n";
   Unix.putenv "SA_KEYRING_LIB" "";
@@ -24102,6 +24102,24 @@ let test_tui_pty () =
          (Filename.quote sapath))
   else report "tui pty interp" false "main.exe not found"
 
+
+let test_quic_loader () =
+  Unix.putenv "SA_QUIC_LIB_DIR" "";
+  let p = Quic.probe () in
+  report "quic loader libs present"
+    (p.Quic.ngtcp2 && p.Quic.nghttp3 && p.Quic.gnutls)
+    p.Quic.reason;
+  Unix.putenv "SA_QUIC_LIB_DIR" "/nonexistent-bear-quic";
+  let p = Quic.probe () in
+  report "quic loader missing lib hint"
+    ((not p.Quic.ngtcp2) && (not p.Quic.nghttp3) && (not p.Quic.gnutls)
+     && String.length p.Quic.reason > 20)
+    p.Quic.reason;
+  Unix.putenv "SA_QUIC_LIB_DIR" "";
+  let p = Quic.probe () in
+  report "quic loader reload present" p.Quic.ngtcp2 p.Quic.reason
+
+
 let () =
   test_tui_pty ();
   test_shaped_profile ();
@@ -24187,5 +24205,6 @@ let () =
   test_f4_bump_recycling ();
   test_cons_heap ();
   test_stdlib_exits ();
+  test_quic_loader ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1
