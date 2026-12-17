@@ -17851,6 +17851,203 @@ let test_json_buffer_writer_recycling () =
    with e ->
      report "json buffer writer recycling asm" false (Printexc.to_string e))
 
+
+(* json scanner/stream bump migration: block, scanner 1MiB input
+   buffer, decoded string slices and discarded number nodes are
+   core-allocator blocks; stream/scanner free really release them
+   (scanner owns its input, stream borrows it), the previous
+   decoded slice is released on the next token, partial-string
+   parse failure frees its decode buffer, double free returns 2.
+   ASM churn is 1000 x 1MiB scanner buffers, far past the arena
+   if they are not recycled. *)
+let test_json_scanner_stream_recycling () =
+  let src n =
+    prelude
+    ^ "@const DOC = utf8:\"{\\\"a\\\":[123,\\\"bear\\\"]}\"\n\
+       @const PART1 = utf8:\"\\\"abc\"\n\
+       @const PART2 = utf8:\"def\\\"\"\n\
+       @extern sa_json_stream_new(&bytes: ptr, len: u64) -> u64\n\
+       @extern sa_json_stream_next(s: u64) -> u32\n\
+       @extern sa_json_stream_get_slice_len(s: u64) -> u64\n\
+       @extern sa_json_stream_free(s: u64) -> i32\n\
+       @extern sa_json_scanner_new(&out: ptr) -> i32\n\
+       @extern sa_json_scanner_feed(sc: u64, &bytes: ptr, len: u64) -> i32\n\
+       @extern sa_json_scanner_end_input(sc: u64) -> i32\n\
+       @extern sa_json_scanner_next(sc: u64, &tok: ptr) -> i32\n\
+       @extern sa_json_scanner_free(sc: u64) -> i32\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \032\032\032\032slot = stack_alloc 8\n\
+       \032\032\032\032outslot = alloc 8\n\
+       \032\032\032\032tokslot = alloc 24\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_H:\n\
+       \032\032\032\032i = load slot+0 as u64\n"
+    ^ Printf.sprintf "       done = uge i, %d\n" n
+    ^ "       br done -> L_M, L_B\n\
+       L_B:\n\
+       \032\032\032\032s = call @sa_json_stream_new(&DOC, 18)\n\
+       \032\032\032\032t1 = call @sa_json_stream_next(s)\n\
+       \032\032\032\032t2 = call @sa_json_stream_next(s)\n\
+       \032\032\032\032sl1 = call @sa_json_stream_get_slice_len(s)\n\
+       \032\032\032\032t3 = call @sa_json_stream_next(s)\n\
+       \032\032\032\032t4 = call @sa_json_stream_next(s)\n\
+       \032\032\032\032t5 = call @sa_json_stream_next(s)\n\
+       \032\032\032\032sl2 = call @sa_json_stream_get_slice_len(s)\n\
+       \032\032\032\032t6 = call @sa_json_stream_next(s)\n\
+       \032\032\032\032t7 = call @sa_json_stream_next(s)\n\
+       \032\032\032\032t8 = call @sa_json_stream_next(s)\n\
+       \032\032\032\032f = call @sa_json_stream_free(s)\n\
+       \032\032\032\032r = call @sa_json_scanner_new(&outslot)\n\
+       \032\032\032\032sc = load outslot+0 as u64\n\
+       \032\032\032\032r2 = call @sa_json_scanner_feed(sc, &DOC, 18)\n\
+       \032\032\032\032r3 = call @sa_json_scanner_end_input(sc)\n\
+       \032\032\032\032n1 = call @sa_json_scanner_next(sc, &tokslot)\n\
+       \032\032\032\032k1 = load tokslot+0 as u32\n\
+       \032\032\032\032n2 = call @sa_json_scanner_next(sc, &tokslot)\n\
+       \032\032\032\032k2 = load tokslot+0 as u32\n\
+       \032\032\032\032n3 = call @sa_json_scanner_next(sc, &tokslot)\n\
+       \032\032\032\032k3 = load tokslot+0 as u32\n\
+       \032\032\032\032n4 = call @sa_json_scanner_next(sc, &tokslot)\n\
+       \032\032\032\032k4 = load tokslot+0 as u32\n\
+       \032\032\032\032n5 = call @sa_json_scanner_next(sc, &tokslot)\n\
+       \032\032\032\032k5 = load tokslot+0 as u32\n\
+       \032\032\032\032kl = load tokslot+16 as u64\n\
+       \032\032\032\032n6 = call @sa_json_scanner_next(sc, &tokslot)\n\
+       \032\032\032\032k6 = load tokslot+0 as u32\n\
+       \032\032\032\032n7 = call @sa_json_scanner_next(sc, &tokslot)\n\
+       \032\032\032\032k7 = load tokslot+0 as u32\n\
+       \032\032\032\032n8 = call @sa_json_scanner_next(sc, &tokslot)\n\
+       \032\032\032\032k8 = load tokslot+0 as u32\n\
+       \032\032\032\032f2 = call @sa_json_scanner_free(sc)\n\
+       \032\032\032\032ts1 = add t1, t2\n\
+       \032\032\032\032ts2 = add ts1, t3\n\
+       \032\032\032\032ts3 = add ts2, t4\n\
+       \032\032\032\032ts4 = add ts3, t5\n\
+       \032\032\032\032ts5 = add ts4, t6\n\
+       \032\032\032\032ts6 = add ts5, t7\n\
+       \032\032\032\032tsum = add ts6, t8\n\
+       \032\032\032\032ks1 = add k1, k2\n\
+       \032\032\032\032ks2 = add ks1, k3\n\
+       \032\032\032\032ks3 = add ks2, k4\n\
+       \032\032\032\032ks4 = add ks3, k5\n\
+       \032\032\032\032ks5 = add ks4, k6\n\
+       \032\032\032\032ks6 = add ks5, k7\n\
+       \032\032\032\032ksum = add ks6, k8\n\
+       \032\032\032\032ss1 = add r, r2\n\
+       \032\032\032\032ss2 = add ss1, r3\n\
+       \032\032\032\032ss3 = add ss2, n1\n\
+       \032\032\032\032ss4 = add ss3, n2\n\
+       \032\032\032\032ss5 = add ss4, n3\n\
+       \032\032\032\032ss6 = add ss5, n4\n\
+       \032\032\032\032ss7 = add ss6, n5\n\
+       \032\032\032\032ss8 = add ss7, n6\n\
+       \032\032\032\032ss9 = add ss8, n7\n\
+       \032\032\032\032ss10 = add ss9, n8\n\
+       \032\032\032\032ss11 = add ss10, f\n\
+       \032\032\032\032ssum = add ss11, f2\n\
+       \032\032\032\032slsum = add sl1, sl2\n\
+       \032\032\032\032ok1 = eq tsum, 46\n\
+       \032\032\032\032ok2 = eq ksum, 46\n\
+       \032\032\032\032ok3 = eq ssum, 0\n\
+       \032\032\032\032ok4 = eq slsum, 5\n\
+       \032\032\032\032ok5 = eq kl, 4\n\
+       \032\032\032\032all1 = and ok1, ok2\n\
+       \032\032\032\032all2 = and ok3, ok4\n\
+       \032\032\032\032all3 = and all1, all2\n\
+       \032\032\032\032all = and all3, ok5\n\
+       \032\032\032\032br all -> L_OK1, L_ERR\n\
+       L_OK1:\n\
+       \032\032\032\032i2 = add i, 1\n\
+       \032\032\032\032store slot+0, i2 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_M:\n\
+       \032\032\032\032ds = call @sa_json_stream_new(&DOC, 18)\n\
+       \032\032\032\032df = call @sa_json_stream_free(ds)\n\
+       \032\032\032\032df2 = call @sa_json_stream_free(ds)\n\
+       \032\032\032\032df3 = call @sa_json_stream_free(0)\n\
+       \032\032\032\032pr = call @sa_json_scanner_new(&outslot)\n\
+       \032\032\032\032psc = load outslot+0 as u64\n\
+       \032\032\032\032pf1 = call @sa_json_scanner_feed(psc, &PART1, 4)\n\
+       \032\032\032\032pn1 = call @sa_json_scanner_next(psc, &tokslot)\n\
+       \032\032\032\032pf2 = call @sa_json_scanner_feed(psc, &PART2, 4)\n\
+       \032\032\032\032pe = call @sa_json_scanner_end_input(psc)\n\
+       \032\032\032\032pn2 = call @sa_json_scanner_next(psc, &tokslot)\n\
+       \032\032\032\032pk = load tokslot+0 as u32\n\
+       \032\032\032\032pl = load tokslot+16 as u64\n\
+       \032\032\032\032pf3 = call @sa_json_scanner_free(psc)\n\
+       \032\032\032\032pf4 = call @sa_json_scanner_free(psc)\n\
+       \032\032\032\032pf5 = call @sa_json_scanner_free(0)\n\
+       \032\032\032\032c1 = eq df, 0\n\
+       \032\032\032\032c2 = eq df2, 2\n\
+       \032\032\032\032c3 = eq df3, 2\n\
+       \032\032\032\032c4 = eq pr, 0\n\
+       \032\032\032\032c5 = eq pf1, 0\n\
+       \032\032\032\032c6 = eq pn1, 9\n\
+       \032\032\032\032c7 = eq pf2, 0\n\
+       \032\032\032\032c8 = eq pe, 0\n\
+       \032\032\032\032c9 = eq pn2, 0\n\
+       \032\032\032\032c10 = eq pk, 9\n\
+       \032\032\032\032c11 = eq pl, 6\n\
+       \032\032\032\032c12 = eq pf3, 0\n\
+       \032\032\032\032c13 = eq pf4, 2\n\
+       \032\032\032\032c14 = eq pf5, 2\n\
+       \032\032\032\032d1 = and c1, c2\n\
+       \032\032\032\032d2 = and c3, c4\n\
+       \032\032\032\032d3 = and c5, c6\n\
+       \032\032\032\032d4 = and c7, c8\n\
+       \032\032\032\032d5 = and c9, c10\n\
+       \032\032\032\032d6 = and c11, c12\n\
+       \032\032\032\032d7 = and c13, c14\n\
+       \032\032\032\032d8 = and d1, d2\n\
+       \032\032\032\032d9 = and d3, d4\n\
+       \032\032\032\032d10 = and d5, d6\n\
+       \032\032\032\032d11 = and d8, d9\n\
+       \032\032\032\032d12 = and d10, d7\n\
+       \032\032\032\032dall = and d11, d12\n\
+       \032\032\032\032br dall -> L_OK, L_ERR\n\
+       L_OK:\n\
+       \032\032\032\032call @sa_print_bytes(&OK_MSG, 3)\n\
+       \032\032\032\032return 0\n\
+       L_ERR:\n\
+       \032\032\032\032call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \032\032\032\032return 1\n"
+  in
+  expect_run "json scanner stream recycling interp" (src 100) 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" (src 1000) in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "jsonssasm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "j.s" in
+     let opath = Filename.concat dir "j.o" in
+     let bpath = Filename.concat dir "j" in
+     let outpath = Filename.concat dir "out" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s"
+            opath spath bpath opath bpath outpath)
+     in
+     let out =
+       try
+         let ic = open_in outpath in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "json scanner stream recycling asm" (build = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" build out)
+   with e ->
+     report "json scanner stream recycling asm" false (Printexc.to_string e))
+
 (* Allocator hardening probes (audit 60658): meta state table +
    safe-linking + whole-class zeroing.  ASM-only: the interp block
    model has no freelist to poison and frees whole blocks. *)
@@ -28557,6 +28754,7 @@ let () =
   test_pf_buffer_recycling ();
   test_net_addr_list_recycling ();
   test_json_buffer_writer_recycling ();
+  test_json_scanner_stream_recycling ();
   test_heap_meta_hardening ();
   test_cons_heap ();
   test_arena_alloc ();
