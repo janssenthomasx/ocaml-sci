@@ -13697,6 +13697,94 @@ let test_tls_client_gen ?(extra = []) ?(run_asm = true) ?(p384_chain = false)
     (match ic with Some ic -> (try close_in ic with _ -> ()) | None -> ())
   end
 
+(* ASM DNS resolver: /etc/hosts name plus SA_DNS_NAMESERVER override
+   failure path.  A fake UDP DNS server cannot reply on loopback in
+   this sandbox (egress firewall EPERM), so the response-parse path
+   is verified manually against the system resolver; here we pin
+   hosts lookup, env override parsing, and bounded failure. *)
+let test_dns_asm () =
+  let src host =
+    Printf.sprintf
+      {|
+@const HOST = utf8:"%s"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_net_to_socket_addr_first(&host: ptr, host_len: u64, port: u32, &out_handle: ptr) -> i32
+@extern sa_net_addr_host(addr: u64) -> &ptr
+@extern sa_net_addr_host_len(addr: u64) -> u64
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    slot = alloc 8
+    r = call @sa_std_net_to_socket_addr_first(&HOST, %d, 80, &slot)
+    c = eq r, 0
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    h = load slot+0 as i64
+    hp = call @sa_net_addr_host(h)
+    hl = call @sa_net_addr_host_len(h)
+    call @sa_print_bytes(&hp, hl)
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_N:
+    !c
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+      host (String.length host)
+  in
+  let dir = Filename.temp_file "dnsasm" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let build host =
+    let m = Compile.load_source ~filename:"<dns-asm>" (src host) in
+    ignore (Compile.verify m);
+    let spath = Filename.concat dir "dns.s" in
+    let opath = Filename.concat dir "dns.o" in
+    let bpath = Filename.concat dir "dns.bin" in
+    let oc = open_out spath in
+    output_string oc (Emit_asm.emit_asm m);
+    close_out oc;
+    if
+      Sys.command
+        (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+      <> 0
+    then None
+    else Some bpath
+  in
+  let run_env bpath env =
+    let (rd, wr) = Unix.pipe () in
+    let pid =
+      Unix.create_process_env bpath [| bpath |] env Unix.stdin wr Unix.stderr
+    in
+    Unix.close wr;
+    let ic = Unix.in_channel_of_descr rd in
+    let buf = Buffer.create 64 in
+    (try while true do Buffer.add_channel buf ic 128 done
+     with End_of_file -> ());
+    close_in ic;
+    let _, status = Unix.waitpid [] pid in
+    let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+    (code, Buffer.contents buf)
+  in
+  (match build "localhost" with
+   | None -> report "dns asm hosts" false "as/ld failed"
+   | Some bpath ->
+       let code, out = run_env bpath (Unix.environment ()) in
+       report "dns asm hosts" (code = 0 && out = "127.0.0.1ok\n")
+         (Printf.sprintf "code=%d out=[%s]" code out));
+  (match build "example.test" with
+   | None -> report "dns asm env fail" false "as/ld failed"
+   | Some bpath ->
+       let env =
+         Array.append (Unix.environment ())
+           [| "SA_DNS_NAMESERVER=127.0.0.1:1" |]
+       in
+       let code, out = run_env bpath env in
+       report "dns asm env fail" (code = 1 && out = "err\n")
+         (Printf.sprintf "code=%d out=[%s]" code out))
+
 let test_tls_client () = test_tls_client_gen "tls client" None
 
 let test_tls_client_p384_chain () =
@@ -22745,6 +22833,7 @@ let () =
   test_http_retry ();
   test_tls_client ();
   test_tls_client_p384_chain ();
+  test_dns_asm ();
   test_tls_client_cross_chain ();
   test_tls_client_1302 ();
   test_chacha_vectors ();
