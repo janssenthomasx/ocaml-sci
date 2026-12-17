@@ -13670,9 +13670,8 @@ let test_chacha_vectors () =
      && String.length empty_tag = 16)
     (hex tag)
 
-(* interp-only until the ASM 1303/HRR unit lands *)
 let test_tls_client_1303 () =
-  test_tls_client_gen ~run_asm:false "tls client 1303"
+  test_tls_client_gen "tls client 1303"
     (Some "TLS_CHACHA20_POLY1305_SHA256")
 
 let wss_mock_py = {|#!/usr/bin/env python3

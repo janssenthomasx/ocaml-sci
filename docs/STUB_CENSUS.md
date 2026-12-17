@@ -268,8 +268,8 @@ ASM http retry 已对齐 (wrapper+once 分流, 双路 mock 计数一致)。dtls 
   tls_shaped ASM: 已真实现 (profile JSON 解析/preset/ALPN/groups/sigalgs
   塑形 hello + hello 捕获 + JA3/JA3-string/JA4 汇编 + negotiated/peer
   chain/session_blob=-1, supported=1); tls_client/shaped ASM 已支持
-  0x1301+0x1302 (ASM 默认双广告); interp 已 1301+1302+1303
-  三广告可协商 + HRR 重试 (P-256/cookie), ASM 1303/HRR 待跟进;
+  1301+1302+1303 三广告可协商双路; interp HRR 重试
+  (P-256/cookie) 已合入, ASM HRR 待跟进;
   已知差异: key_share 仅 x25519, TLS<=1.2 ciphers 名不校验不广告,
   cert 对/session/grease 回 -1, ca_file 预检读首 64KiB
 

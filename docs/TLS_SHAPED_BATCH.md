@@ -163,7 +163,7 @@ uSockets BoringSSL 默认 ClientHello。双路（interp+ASM）同语义：
   c030,cca9,cca8,c009,c013,c00a,c014,009c,009d,002f,0035
   （TLS1.2 只广告；1303 interp 已可协商（lib/chacha.ml
   ChaCha20-Poly1305 核 + record 分发，openssl 限定套件 e2e），
-  ASM 1303 待跟进单元）
+  ASM 1303 已合入（原生 ChaCha20-Poly1305 核，openssl 限定套件双路 e2e））
 - 扩展序：SNI?,23,65281,10,11,35,16,5,13,18,51,45,43
 - groups 11ec,001d,0017,0018；key_share 双路双 share
   （11ec hybrid 1216B = ML-KEM-768 ek 1184 + 独立 x25519 32，
