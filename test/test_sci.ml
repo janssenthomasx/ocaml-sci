@@ -16783,6 +16783,225 @@ let test_dtls_server_asm ?(keygen = "rsa:2048") ?(sigalg = "") ?(label = "") cip
        report ("dtls server asm " ^ cipher) false (Printexc.to_string e))
   end
 
+(* DTLS ASM epoch0 fragment reassembly: python UDP MITM splits
+   ClientHello (both cookie rounds) and ClientKeyExchange into
+   out-of-order duplicated fragments; openssl still drives crypto. *)
+let test_dtls_server_asm_frag () =
+  let dir = Filename.temp_file "dtlsfrag" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let cert = Filename.concat dir "cert.pem" in
+  let key = Filename.concat dir "key.pem" in
+  let gen =
+    Sys.command
+      (Printf.sprintf
+         "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+          -nodes -subj /CN=localhost -addext \
+          subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
+         key cert)
+  in
+  if gen <> 0 then report "dtls server asm frag" false "cert gen failed"
+  else begin
+    let probe = Unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in
+    Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+    let port =
+      match Unix.getsockname probe with
+      | Unix.ADDR_INET (_, p) -> p
+      | _ -> 0
+    in
+    Unix.close probe;
+    let replace_all s pat rep =
+      let buf = Buffer.create (String.length s) in
+      let plen = String.length pat in
+      let rec go i =
+        if i < String.length s then begin
+          if i + plen <= String.length s && String.sub s i plen = pat
+          then begin Buffer.add_string buf rep; go (i + plen) end
+          else begin Buffer.add_char buf s.[i]; go (i + 1) end
+        end
+      in
+      go 0;
+      Buffer.contents buf
+    in
+    let src =
+      replace_all
+        (replace_all
+           (replace_all
+              (replace_all
+                 (replace_all dtls_server_src_template "CERTPATH_PLACEHOLDER"
+                    cert)
+                 "CERTPATHLEN_PLACEHOLDER" (string_of_int (String.length cert)))
+              "KEYPATH_PLACEHOLDER" key)
+           "KEYPATHLEN_PLACEHOLDER" (string_of_int (String.length key)))
+        "PORT_PLACEHOLDER" (string_of_int port)
+    in
+    let driver_py = Filename.concat dir "driver.py" in
+    let oc = open_out driver_py in
+    output_string oc
+      (Printf.sprintf
+         {|
+import socket, subprocess, sys, threading, time
+server = ('127.0.0.1', %d)
+cert = %S
+frag_ch = [0]
+seq_ctr = [1000]
+client_addr = [None]
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(('127.0.0.1', 0))
+proxy_port = sock.getsockname()[1]
+stop = [False]
+def u24(b, o):
+    return (b[o] << 16) | (b[o+1] << 8) | b[o+2]
+def put24(v):
+    return bytes([(v >> 16) & 255, (v >> 8) & 255, v & 255])
+def fragment_record(rec):
+    # returns list of datagrams to send to server
+    if len(rec) < 13 or rec[0] != 22 or rec[3] != 0 or rec[4] != 0:
+        return [rec]
+    frag = rec[13:]
+    out = []
+    pos = 0
+    while pos + 12 <= len(frag):
+        typ = frag[pos]
+        total = u24(frag, pos + 1)
+        mseq = frag[pos+4:pos+6]
+        foff = u24(frag, pos + 6)
+        flen = u24(frag, pos + 9)
+        body = frag[pos+12:pos+12+flen]
+        if typ in (1, 16) and foff == 0 and flen == total and total > 50:
+            if typ == 1:
+                frag_ch[0] += 1
+                cuts = [0, 37, 101, total]
+            else:
+                cuts = [0, 20, 46, total]
+            parts = []
+            for i in range(3):
+                off, end = cuts[i], cuts[i+1]
+                hs = bytes([typ]) + put24(total) + mseq + put24(off) + put24(end - off) + body[off:end]
+                seq_ctr[0] += 1
+                seq = seq_ctr[0]
+                hdr = bytes([22, rec[1], rec[2], 0, 0,
+                             (seq >> 40) & 255, (seq >> 32) & 255,
+                             (seq >> 24) & 255, (seq >> 16) & 255,
+                             (seq >> 8) & 255, seq & 255,
+                             (len(hs) >> 8) & 255, len(hs) & 255])
+                parts.append(hdr + hs)
+            out.extend([parts[1], parts[0], parts[0], parts[2]])
+        else:
+            hs = frag[pos:pos+12+flen]
+            hdr = rec[:11] + bytes([(len(hs) >> 8) & 255, len(hs) & 255])
+            out.append(hdr + hs)
+        pos += 12 + flen
+    return out if out else [rec]
+back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+back.connect(server)
+to_client = [None]
+def proxy_back():
+    back.settimeout(0.5)
+    while not stop[0]:
+        try:
+            data = back.recv(65536)
+        except socket.timeout:
+            continue
+        except OSError:
+            continue
+        if client_addr[0] is not None:
+            try:
+                sock.send(data)
+            except OSError:
+                pass
+def proxy():
+    sock.settimeout(0.5)
+    while not stop[0]:
+        try:
+            data, addr = sock.recvfrom(65536)
+        except socket.timeout:
+            continue
+        except OSError:
+            return
+        if client_addr[0] is None:
+            client_addr[0] = addr
+            sock.connect(addr)
+        pos = 0
+        while pos + 13 <= len(data):
+            rlen = (data[pos+11] << 8) | data[pos+12]
+            rec = data[pos:pos+13+rlen]
+            for d in fragment_record(rec):
+                back.send(d)
+            pos += 13 + rlen
+        if pos == 0:
+            back.send(data)
+t = threading.Thread(target=proxy, daemon=True)
+t.start()
+threading.Thread(target=proxy_back, daemon=True).start()
+cmd = ['openssl', 's_client', '-dtls1_2', '-connect',
+       '127.0.0.1:%%d' %% proxy_port, '-CAfile', cert,
+       '-verify_hostname', 'localhost', '-verify_return_error', '-brief']
+p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+time.sleep(1.5)
+p.stdin.write(b'hello-dtls')
+p.stdin.flush()
+time.sleep(2.0)
+p.stdin.close()
+try:
+    out = p.stdout.read()
+    p.wait(timeout=10)
+except Exception as e:
+    p.kill(); print('client error', e); sys.exit(1)
+stop[0] = True
+print(out.decode('utf-8', 'replace'))
+print('frag_ch', frag_ch[0])
+sys.exit(0 if b'hello-dtls' in out and b'Verification: OK' in out
+         and frag_ch[0] >= 2 else 1)
+|}
+         port cert);
+    close_out oc;
+    (try
+       let m = Compile.load_source ~filename:"<dtls-asm-frag>" src in
+       ignore (Compile.verify m);
+       let spath = Filename.concat dir "srv.s" in
+       let opath = Filename.concat dir "srv.o" in
+       let bpath = Filename.concat dir "srv.bin" in
+       let oc = open_out spath in
+       output_string oc (Emit_asm.emit_asm m);
+       close_out oc;
+       let build =
+         Sys.command
+           (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+              opath)
+       in
+       if build <> 0 then report "dtls server asm frag" false "as/ld failed"
+       else begin
+         let outpath = Filename.concat dir "srv.out" in
+         let outfd =
+           Unix.openfile outpath [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
+             0o644
+         in
+         let spid =
+           Unix.create_process bpath [| bpath |] Unix.stdin outfd Unix.stderr
+         in
+         Unix.close outfd;
+         Unix.sleepf 0.5;
+         let cpid =
+           Unix.create_process "python3" [| "python3"; driver_py |]
+             Unix.stdin Unix.stdout Unix.stderr
+         in
+         let (_, cstatus) = Unix.waitpid [] cpid in
+         let (_, sstatus) = Unix.waitpid [] spid in
+         let ic = open_in outpath in
+         let out =
+           try really_input_string ic (in_channel_length ic) with _ -> ""
+         in
+         close_in ic;
+         report "dtls server asm frag"
+           (sstatus = Unix.WEXITED 0 && out = "ok\n"
+            && cstatus = Unix.WEXITED 0)
+           (Printf.sprintf "server out=[%s] client failed" out)
+       end
+     with e -> report "dtls server asm frag" false (Printexc.to_string e))
+  end
+
 let test_dtls_core () =
   let hex s =
     let b = Buffer.create (String.length s * 2) in
@@ -22972,6 +23191,7 @@ let () =
   test_dtls_server "";
   test_dtls_server "ECDHE-RSA-AES256-GCM-SHA384";
   test_dtls_server_asm "";
+  test_dtls_server_asm_frag ();
   test_dtls_server_asm "ECDHE-RSA-AES256-GCM-SHA384";
   (* EC P-384 cert: SKE sigalg 0503, interp + ASM (.Lq_sign) *)
   test_dtls_server ~keygen:"ec -pkeyopt ec_paramgen_curve:P-384"

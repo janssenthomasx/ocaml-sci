@@ -146,8 +146,8 @@ openssl ECDHE-RSA-AES256-GCM-SHA384 e2e)。
 证书签名双路: RSA (0401/0501/0601 回退) / RSA-PSS
 (0809/080a/080b) / EC P-256 (0403) / EC P-384 (0503) /
 Ed25519 (0807), openssl s_client -dtls1_2 限定 cipher/sigalgs
-双路 e2e。ASM partial: handshake 分片不重组 (interp
-有重组); 明文缓冲 16384 上限。
+双路 e2e。ASM epoch0 handshake 分片重组已真 (CH/CKE 双槽 seen 重组,
+乱序/重复片 MITM 代理 e2e); 明文缓冲 16384 上限。
 
 - sa_std_dtls_buffer_data (sa_std/net/dtls.sai)
 - sa_std_dtls_buffer_free (sa_std/net/dtls.sai)

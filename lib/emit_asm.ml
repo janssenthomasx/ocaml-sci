@@ -1872,8 +1872,11 @@ let emit_dtls_server_asm e =
   let w_sig_off = 544 and w_sig_len = 552 and w_grp_off = 560 in
   let w_hash_len = 624 in
   let w_grp_len = 568 and w_ch_ok = 576 and w_sess = 584 in
-  let w_recv = 1024 and w_ch = 17408 and w_trans = 21504 in
-  let w_flight = 54272 and w_scratch = 87040 and w_final = 102400 in
+  let w_recv = 1024 and w_ch = 17408 and w_seen_ch = 21504 in
+  let w_seen_cke = 25600 and w_trans = 26112 and w_flight = 58880 in
+  let w_scratch = 91648 and w_final = 107008 in
+  (* fragment reassembly state: +0 active +8 seq +16 total +24 count *)
+  let w_frag_ch = 672 and w_frag_cke = 704 in
   let sc_sign = w_scratch and sc_sig = w_scratch + 256 in
   let sc_ske = w_scratch + 1280 and sc_cert = w_scratch + 3328 in
   let sc_tmp = w_scratch + 11520 in
@@ -2514,6 +2517,117 @@ let emit_dtls_server_asm e =
   l "    pop r12";
   l "    pop rbx";
   l "    ret";
+  (* .Ldt_frag_add: rdi=body rsi=seen rdx=state rcx=hs r8=cap
+     -> eax 1 complete / 0 incomplete-or-bad / -1 total over cap.
+     Identity is (msg_seq,total); bad fragment leaves slot intact. *)
+  l ".Ldt_frag_add:";
+  l "    push rbx";
+  l "    push r12";
+  l "    push r13";
+  l "    push r14";
+  l "    push r15";
+  l "    sub rsp, 72";
+  l "    mov [rsp], rdi";
+  l "    mov [rsp+8], rsi";
+  l "    mov [rsp+16], rdx";
+  l "    mov [rsp+24], rcx";
+  l "    mov [rsp+32], r8";
+  l "    movzx eax, byte ptr [rcx+1]";
+  l "    shl eax, 16";
+  l "    movzx edx, byte ptr [rcx+2]";
+  l "    shl edx, 8";
+  l "    or eax, edx";
+  l "    movzx edx, byte ptr [rcx+3]";
+  l "    or eax, edx";
+  l "    mov [rsp+40], rax";
+  l "    cmp rax, r8";
+  l "    ja .Ldtfa_over";
+  l "    movzx eax, byte ptr [rcx+4]";
+  l "    shl eax, 8";
+  l "    movzx edx, byte ptr [rcx+5]";
+  l "    or eax, edx";
+  l "    mov [rsp+48], rax";
+  l "    movzx eax, byte ptr [rcx+6]";
+  l "    shl eax, 16";
+  l "    movzx edx, byte ptr [rcx+7]";
+  l "    shl edx, 8";
+  l "    or eax, edx";
+  l "    movzx edx, byte ptr [rcx+8]";
+  l "    or eax, edx";
+  l "    mov [rsp+56], rax";
+  l "    movzx eax, byte ptr [rcx+9]";
+  l "    shl eax, 16";
+  l "    movzx edx, byte ptr [rcx+10]";
+  l "    shl edx, 8";
+  l "    or eax, edx";
+  l "    movzx edx, byte ptr [rcx+11]";
+  l "    or eax, edx";
+  l "    mov [rsp+64], rax";
+  l "    add rax, [rsp+56]";
+  l "    cmp rax, [rsp+40]";
+  l "    ja .Ldtfa_bad";
+  l "    mov rdx, [rsp+16]";
+  l "    cmp qword ptr [rdx], 0";
+  l "    je .Ldtfa_reset";
+  l "    mov rax, [rsp+48]";
+  l "    cmp rax, [rdx+8]";
+  l "    jne .Ldtfa_reset";
+  l "    mov rax, [rsp+40]";
+  l "    cmp rax, [rdx+16]";
+  l "    je .Ldtfa_copy";
+  l ".Ldtfa_reset:";
+  l "    mov rdi, [rsp+8]";
+  l "    xor esi, esi";
+  l "    mov rdx, [rsp+32]";
+  l "    call .Lt_memset";
+  l "    mov rdx, [rsp+16]";
+  l "    mov qword ptr [rdx], 1";
+  l "    mov rax, [rsp+48]";
+  l "    mov [rdx+8], rax";
+  l "    mov rax, [rsp+40]";
+  l "    mov [rdx+16], rax";
+  l "    mov qword ptr [rdx+24], 0";
+  l ".Ldtfa_copy:";
+  l "    xor ecx, ecx";
+  l ".Ldtfa_loop:";
+  l "    cmp rcx, [rsp+64]";
+  l "    jae .Ldtfa_done";
+  l "    mov rax, [rsp+56]";
+  l "    add rax, rcx";
+  l "    mov rdx, [rsp+24]";
+  l "    movzx edx, byte ptr [rdx+rcx+12]";
+  l "    mov rsi, [rsp]";
+  l "    mov [rsi+rax], dl";
+  l "    mov rsi, [rsp+8]";
+  l "    cmp byte ptr [rsi+rax], 0";
+  l "    jne .Ldtfa_next";
+  l "    mov byte ptr [rsi+rax], 1";
+  l "    mov rdx, [rsp+16]";
+  l "    inc qword ptr [rdx+24]";
+  l ".Ldtfa_next:";
+  l "    inc rcx";
+  l "    jmp .Ldtfa_loop";
+  l ".Ldtfa_done:";
+  l "    mov rdx, [rsp+16]";
+  l "    mov rax, [rdx+24]";
+  l "    cmp rax, [rsp+40]";
+  l "    jae .Ldtfa_complete";
+  l ".Ldtfa_bad:";
+  l "    xor eax, eax";
+  l "    jmp .Ldtfa_out";
+  l ".Ldtfa_complete:";
+  l "    mov eax, 1";
+  l "    jmp .Ldtfa_out";
+  l ".Ldtfa_over:";
+  l "    mov rax, -1";
+  l ".Ldtfa_out:";
+  l "    add rsp, 72";
+  l "    pop r15";
+  l "    pop r14";
+  l "    pop r13";
+  l "    pop r12";
+  l "    pop rbx";
+  l "    ret";
   (* ---- accept ---- *)
   l "sa_std_dtls_server_accept:";
   l "    test rdx, rdx";
@@ -2533,7 +2647,7 @@ let emit_dtls_server_asm e =
   l "    push r13";
   l "    push r14";
   l "    push r15";
-  l "    sub rsp, 104448";
+  l "    sub rsp, 109056";
   l "    mov rbp, rsp";
   f "    mov [rbp+%d], rdi" w_ctx;
   f "    mov [rbp+%d], rdx" w_out;
@@ -2549,6 +2663,10 @@ let emit_dtls_server_asm e =
   f "    lea rdi, [rbp+%d]" w_seq0;
   l "    xor esi, esi";
   l "    mov edx, 600";
+  l "    call .Lt_memset";
+  f "    lea rdi, [rbp+%d]" w_frag_ch;
+  l "    xor esi, esi";
+  l "    mov edx, 64";
   l "    call .Lt_memset";
   f "    lea rdi, [rbp+%d]" w_secret;
   l "    mov esi, 32";
@@ -2613,21 +2731,7 @@ let emit_dtls_server_asm e =
   l "    lea rbx, [rbx+r13+13]";
   l "    cmp byte ptr [rbx], 1";
   l "    jne .Ldtac_p1_hs_next";
-  (* total len / frag checks: unfragmented only *)
-  l "    movzx eax, byte ptr [rbx+1]";
-  l "    shl eax, 16";
-  l "    movzx ecx, byte ptr [rbx+2]";
-  l "    shl ecx, 8";
-  l "    or eax, ecx";
-  l "    movzx ecx, byte ptr [rbx+3]";
-  l "    or eax, ecx";
-  l "    mov [rbp+600], rax";
-  l "    cmp rax, 4096";
-  l "    ja .Ldtac_fail";
-  l "    movzx eax, byte ptr [rbx+6]";
-  l "    or al, [rbx+7]";
-  l "    or al, [rbx+8]";
-  l "    jnz .Ldtac_p1_hs_next";
+  (* fragment reassembly (epoch0 CH, any fragmentation) *)
   l "    movzx eax, byte ptr [rbx+9]";
   l "    shl eax, 16";
   l "    movzx ecx, byte ptr [rbx+10]";
@@ -2635,18 +2739,21 @@ let emit_dtls_server_asm e =
   l "    or eax, ecx";
   l "    movzx ecx, byte ptr [rbx+11]";
   l "    or eax, ecx";
-  l "    cmp rax, [rbp+600]";
-  l "    jne .Ldtac_p1_hs_next";
   l "    lea rcx, [r13+12]";
   l "    add rcx, rax";
   l "    cmp rcx, [rbp+592]";
   l "    ja .Ldtac_p1_next";
-  (* copy CH body *)
-  f "    mov [rbp+%d], rax" w_ch_len;
   f "    lea rdi, [rbp+%d]" w_ch;
-  l "    lea rsi, [rbx+12]";
-  l "    mov rdx, rax";
-  l "    call .Lt_memcpy";
+  f "    lea rsi, [rbp+%d]" w_seen_ch;
+  f "    lea rdx, [rbp+%d]" w_frag_ch;
+  l "    mov rcx, rbx";
+  l "    mov r8, 4096";
+  l "    call .Ldt_frag_add";
+  l "    test eax, eax";
+  l "    js .Ldtac_fail";
+  l "    jz .Ldtac_p1_hs_next";
+  f "    mov rax, [rbp+%d]" (w_frag_ch + 16);
+  f "    mov [rbp+%d], rax" w_ch_len;
   l "    jmp .Ldtac_parse_ch";
   l ".Ldtac_p1_hs_next:";
   l "    movzx eax, byte ptr [rbx+9]";
@@ -3586,7 +3693,10 @@ let emit_dtls_server_asm e =
   f "    mov qword ptr [rbp+%d], 0" w_attempts;
   l ".Ldtac_p3:";
   f "    cmp qword ptr [rbp+%d], 0" w_fin_len;
+  l "    je .Ldtac_p3_wait";
+  f "    cmp qword ptr [rbp+%d], 0" w_cke_len;
   l "    jne .Ldtac_derive";
+  l ".Ldtac_p3_wait:";
   f "    inc qword ptr [rbp+%d]" w_attempts;
   f "    cmp qword ptr [rbp+%d], 60" w_attempts;
   l "    ja .Ldtac_fail";
@@ -3674,7 +3784,16 @@ let emit_dtls_server_asm e =
   l "    je .Ldtac_p3_cke";
   l "    cmp byte ptr [rbx], 1";
   l "    jne .Ldtac_p3_msg_next";
-  (* retransmitted CH: resend flight *)
+  f "    lea rdi, [rbp+%d]" w_ch;
+  f "    lea rsi, [rbp+%d]" w_seen_ch;
+  f "    lea rdx, [rbp+%d]" w_frag_ch;
+  l "    mov rcx, rbx";
+  l "    mov r8, 4096";
+  l "    call .Ldt_frag_add";
+  l "    test eax, eax";
+  l "    js .Ldtac_fail";
+  l "    jz .Ldtac_p3_msg_next";
+  (* retransmitted CH complete: resend flight *)
   l "    mov rdi, rbp";
   f "    lea rsi, [rbp+%d]" w_flight;
   f "    mov rdx, [rbp+%d]" w_flen;
@@ -3683,14 +3802,17 @@ let emit_dtls_server_asm e =
   l "    jnz .Ldtac_fail";
   l "    jmp .Ldtac_p3_msg_next";
   l ".Ldtac_p3_cke:";
-  l "    cmp qword ptr [rbp+608], 256";
-  l "    ja .Ldtac_fail";
-  l "    mov rax, [rbp+608]";
-  f "    mov [rbp+%d], rax" w_cke_len;
   f "    lea rdi, [rbp+%d]" (sc_tmp + 256);
-  l "    lea rsi, [rbx+12]";
-  l "    mov rdx, [rbp+608]";
-  l "    call .Lt_memcpy";
+  f "    lea rsi, [rbp+%d]" w_seen_cke;
+  f "    lea rdx, [rbp+%d]" w_frag_cke;
+  l "    mov rcx, rbx";
+  l "    mov r8, 256";
+  l "    call .Ldt_frag_add";
+  l "    test eax, eax";
+  l "    js .Ldtac_fail";
+  l "    jz .Ldtac_p3_msg_next";
+  f "    mov rax, [rbp+%d]" (w_frag_cke + 16);
+  f "    mov [rbp+%d], rax" w_cke_len;
   l ".Ldtac_p3_msg_next:";
   l "    mov rax, [rbp+608]";
   l "    lea r13, [r13+rax+12]";
@@ -4068,7 +4190,7 @@ let emit_dtls_server_asm e =
   l ".Ldtac_fail:";
   l "    mov rax, -5";
   l ".Ldtac_out:";
-  l "    lea rsp, [rbp+104448]";
+  l "    lea rsp, [rbp+109056]";
   l "    pop r15";
   l "    pop r14";
   l "    pop r13";
