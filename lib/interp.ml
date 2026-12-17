@@ -158,6 +158,7 @@ external pty_winsize_set : Unix.file_descr -> int -> int -> int
   = "sa_pty_winsize_set"
 external pty_poll_events : Unix.file_descr -> int -> int = "sa_pty_poll"
 external ifaddrs_json : unit -> string = "sa_ifaddrs_json"
+external if_nametoindex_c : string -> int = "sa_if_nametoindex"
 
 (* sa_keyring: dlopen libsecret via keyring_stubs.c, mirroring sci
    sa_crypto_keyring.zig.  ASM keeps the probe surface (no dlopen in
@@ -10160,6 +10161,56 @@ let format_ipv6_bytes bytes16 =
     end
   end
 
+(* sci addressHostText: 8 uncompressed hex groups + %scope *)
+let format_ipv6_expanded bytes16 =
+  let seg i =
+    (Char.code bytes16.[2 * i + 1] lsl 8) lor Char.code bytes16.[2 * i]
+  in
+  String.concat ":" (List.init 8 (fun i -> Printf.sprintf "%x" (seg i)))
+
+let net_addr_host_text na =
+  if na.na_v6 then
+    format_ipv6_expanded na.na_ip
+    ^ (if na.na_scope <> 0L then "%" ^ Int64.to_string na.na_scope else "")
+  else
+    let b = na.na_ip in
+    string_of_int (Char.code b.[0]) ^ "." ^ string_of_int (Char.code b.[1])
+    ^ "." ^ string_of_int (Char.code b.[2]) ^ "."
+    ^ string_of_int (Char.code b.[3])
+
+(* sci parseIp6FreebsdParts zone: empty reject; decimal u32
+   (leading zeros ok, overflow reject) else if_nametoindex. *)
+let parse_scope_zone zone =
+  let n = String.length zone in
+  if n = 0 then None
+  else if String.for_all (fun c -> c >= '0' && c <= '9') zone then begin
+    let v = ref 0L and ok = ref true in
+    String.iter
+      (fun c ->
+         v := Int64.add (Int64.mul !v 10L) (Int64.of_int (Char.code c - 48));
+         if !v > 4294967295L then ok := false)
+      zone;
+    if !ok then Some !v else None
+  end
+  else if n >= 16 || String.contains zone '\000' then None
+  else begin
+    let idx = if_nametoindex_c zone in
+    if idx > 0 then Some (Int64.of_int idx) else None
+  end
+
+let parse_ipv6_scoped text =
+  match String.index_opt text '%' with
+  | None ->
+      (match parse_ipv6_ascii text with
+       | Some b16 -> Some (b16, 0L)
+       | None -> None)
+  | Some si ->
+      let ip_text = String.sub text 0 si in
+      let zone = String.sub text (si + 1) (String.length text - si - 1) in
+      (match (parse_ipv6_ascii ip_text, parse_scope_zone zone) with
+       | Some b16, Some scope -> Some (b16, scope)
+       | _ -> None)
+
 let parse_port_ascii s =
   let n = String.length s in
   (* sci parsePortAscii: any width, saturate past 65535 *)
@@ -10221,6 +10272,12 @@ let net_resolve host port =
         { na_ip = bytes4; na_port = port; na_v6 = false; na_scope = 0L;
           na_host = host; na_sa = None }
   | None ->
+  match parse_ipv6_scoped host with
+  | Some (bytes16, scope) ->
+      Some
+        { na_ip = bytes16; na_port = port; na_v6 = true; na_scope = scope;
+          na_host = host; na_sa = None }
+  | None ->
   match via_getaddrinfo () with
   | Some a -> Some a
   | None ->
@@ -10247,8 +10304,11 @@ let net_addr_unix = function
       in
       Unix.ADDR_INET (Unix.inet_addr_of_string ip, na_port)
   | { na_v6 = true; na_sa = Some sa; _ } -> sa
-  | { na_v6 = true; na_ip; na_port; _ } ->
-      let text = format_ipv6_bytes na_ip in
+  | { na_v6 = true; na_ip; na_port; na_scope; _ } ->
+      let text =
+        format_ipv6_bytes na_ip
+        ^ (if na_scope <> 0L then "%" ^ Int64.to_string na_scope else "")
+      in
       let infos = Unix.getaddrinfo text (string_of_int na_port) [] in
       (match infos with
        | ai :: _ -> ai.Unix.ai_addr
@@ -21881,12 +21941,12 @@ and call_builtin it name args =
   | "sa_net_addr_host" ->
       let ah = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.net_addrs ah with
-       | Some na -> intern_text it na.na_host
+       | Some na -> intern_text it (net_addr_host_text na)
        | None -> null_ptr)
   | "sa_net_addr_host_len" ->
       let ah = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.net_addrs ah with
-       | Some na -> VInt (Int64.of_int (String.length na.na_host))
+       | Some na -> VInt (Int64.of_int (String.length (net_addr_host_text na)))
        | None -> VInt 0L)
   | "sa_net_addr_port" ->
       let ah = Int64.to_int (to_int64 (need 0)) in
@@ -21919,8 +21979,7 @@ and call_builtin it name args =
        | Some na ->
            let text =
              if na.na_v6 then
-               "[" ^ format_ipv6_bytes na.na_ip
-               ^ (if na.na_scope <> 0L then "%" ^ Int64.to_string na.na_scope else "")
+               "[" ^ net_addr_host_text na
                ^ "]:" ^ string_of_int na.na_port
              else
                let b = na.na_ip in
@@ -22174,8 +22233,8 @@ and call_builtin it name args =
       mem_copy_in it outv (String.make 16 '\000');
       (try
          let text = bytes_of_ptr it (need 0) tlen in
-         (match parse_ipv6_ascii text with
-          | Some b16 ->
+         (match parse_ipv6_scoped text with
+          | Some (b16, _scope) ->
               mem_copy_in it outv b16;
               VInt 1L
           | None -> VInt 0L)
@@ -22225,21 +22284,10 @@ and call_builtin it name args =
                  let port_str =
                    String.sub text (close + 2) (String.length text - close - 2)
                  in
-                 let (ip_text, scope) =
-                   match String.index_opt ip_text_full '%' with
-                   | Some si ->
-                       let sc_str =
-                         String.sub ip_text_full (si + 1)
-                           (String.length ip_text_full - si - 1)
-                       in
-                       (String.sub ip_text_full 0 si,
-                        (try Int64.of_string sc_str with _ -> 0L))
-                   | None -> (ip_text_full, 0L)
-                 in
-                 if ip_text = "" then fail0
+                 if ip_text_full = "" then fail0
                  else
-                   (match (parse_ipv6_ascii ip_text, parse_port_ascii port_str) with
-                    | Some b16, Some port ->
+                   (match (parse_ipv6_scoped ip_text_full, parse_port_ascii port_str) with
+                    | Some (b16, scope), Some port ->
                         let bytes =
                           b16
                           ^ String.init 2 (fun i ->

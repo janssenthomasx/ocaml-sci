@@ -185,3 +185,12 @@ CAMLprim value sa_ifaddrs_json(value unit)
   freeifaddrs(list);
   CAMLreturn(caml_copy_string(buf));
 }
+
+/* if_nametoindex for IPv6 scope zones; 0 = no such interface. */
+#include <net/if.h>
+#include <caml/memory.h>
+CAMLprim value sa_if_nametoindex(value name) {
+  CAMLparam1(name);
+  unsigned idx = if_nametoindex(String_val(name));
+  CAMLreturn(Val_int((int)idx));
+}
