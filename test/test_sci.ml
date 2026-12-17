@@ -15317,6 +15317,116 @@ L_BAD:
     return 1
 |}
 
+let test_mlkem () =
+  let hex s =
+    String.concat ""
+      (List.init (String.length s)
+         (fun i -> Printf.sprintf "%02x" (Char.code s.[i])))
+  in
+  let ek, dk =
+    Mlkem.keygen ~d:(String.make 32 '\x01') ~z:(String.make 32 '\x02')
+  in
+  let ss, ct = Mlkem.encaps ~ek ~m:(String.make 32 '\x03') in
+  let bad = Bytes.of_string ct in
+  Bytes.set bad 0 (Char.chr (Char.code ct.[0] lxor 1));
+  check "mlkem768 vectors + roundtrip"
+    (hex (Mlkem.sha3_256 "")
+     = "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+     && hex (Mlkem.shake128 "" 32)
+        = "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26"
+     && String.length ek = 1184 && String.length dk = 2400
+     && String.length ct = 1088
+     && hex (Mlkem.sha3_256 ek)
+        = "605a1583f2f42c2622d4bb3714033272ba2528b8257fe30aeca1f7d2d88d4d8b"
+     && hex ss
+        = "f39b95557ee52af1954cd59f19febcb39f127e4abefc6f90546e7b8139ce94ba"
+     && Mlkem.decaps ~dk ~ct = ss
+     && Mlkem.decaps ~dk ~ct:(Bytes.to_string bad) <> ss);
+  (* bun (BoringSSL) server interop: forces the 0x11ec hybrid path
+     when bun is on PATH; python/OpenSSL 3.0 mock above cannot. *)
+  if Sys.command "command -v bun >/dev/null 2>&1" <> 0 then
+    report "tls shaped bun mlkem interp" true "bun absent, skipped"
+  else begin
+    let dir = Filename.temp_file "bunmlkem" "" in
+    Sys.remove dir;
+    Unix.mkdir dir 0o755;
+    let cert = Filename.concat dir "cert.pem" in
+    let key = Filename.concat dir "key.pem" in
+    let gen =
+      Sys.command
+        (Printf.sprintf
+           "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+            -nodes -subj /CN=localhost -addext \
+            subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
+           key cert)
+    in
+    if gen <> 0 then report "tls shaped bun mlkem interp" false "cert gen"
+    else begin
+      let script = Filename.concat dir "srv.ts" in
+      let oc = open_out script in
+      output_string oc
+        "import { readFileSync } from \"fs\";\n\
+         const cert = readFileSync(process.argv[2]);\n\
+         const key = readFileSync(process.argv[3]);\n\
+         const srv = Bun.listen({hostname:\"127.0.0.1\", port:0,\n\
+         tls:{cert, key, alpnProtocols:[\"http/1.1\"]},\n\
+         socket:{ data(s,d){ s.write(\"echo:\"+d.toString()); } }});\n\
+         console.log(srv.port);\n";
+      close_out oc;
+      let (rd, wr) = Unix.pipe () in
+      let pid =
+        Unix.create_process "bun" [| "bun"; script; cert; key |]
+          Unix.stdin wr Unix.stderr
+      in
+      Unix.close wr;
+      let ic = Unix.in_channel_of_descr rd in
+      let port = (try input_line ic with _ -> "0") in
+      let profile =
+        Printf.sprintf "{\"preset\":\"bun\",\"ca_file\":%S}" cert
+      in
+      let esc =
+        String.concat "\\\"" (String.split_on_char '"' profile)
+      in
+      let src =
+        Printf.sprintf
+          "@const HOST = utf8:\"localhost\"\n\
+           @const PROFILE = utf8:\"%s\"\n\
+           @const MSG = utf8:\"hello-shaped\"\n\
+           @const OK_MSG = utf8:\"ok\\n\"\n\
+           @extern sa_std_tls_shaped_connect(&h: ptr, hl: u64, port: u32, \
+           &p: ptr, pl: u64, &out: ptr) -> i32\n\
+           @extern sa_std_tls_shaped_write(h: u64, &b: ptr, len: u64, \
+           &out: ptr) -> i32\n\
+           @extern sa_std_tls_shaped_read(h: u64, &b: ptr, cap: u64, \
+           &out: ptr) -> i32\n\
+           @extern sa_std_tls_shaped_close(h: u64) -> i32\n\
+           @extern sa_print_bytes(&m: ptr, len: u64) -> void\n\
+           @ffi_wrapper main() -> i32:\n\
+           L_ENTRY:\n\
+           \    slot = alloc 8\n\
+           \    buf = alloc 256\n\
+           \    r = call @sa_std_tls_shaped_connect(&HOST, 9, %s, &PROFILE, \
+           %d, &slot)\n\
+           \    h = load slot+0 as i64\n\
+           \    r2 = call @sa_std_tls_shaped_write(h, &MSG, 12, &slot)\n\
+           \    r3 = call @sa_std_tls_shaped_read(h, &buf, 256, &slot)\n\
+           \    n = load slot+0 as i64\n\
+           \    call @sa_print_bytes(&buf, n)\n\
+           \    call @sa_print_bytes(&OK_MSG, 3)\n\
+           \    return r\n"
+          esc port (String.length profile)
+      in
+      (try expect_run "tls shaped bun mlkem interp" src 0
+             "echo:hello-shapedok\n"
+       with e ->
+         report "tls shaped bun mlkem interp" false (Printexc.to_string e));
+      (try Unix.kill pid Sys.sigkill with _ -> ());
+      (try ignore (Unix.waitpid [] pid) with _ -> ());
+      (try close_in ic with _ -> ())
+    end
+  end
+
+
 let test_tls_shaped () =
   let dir = Filename.temp_file "tlsshaped" "" in
   Sys.remove dir;
@@ -22067,6 +22177,7 @@ let () =
   test_tls_server_sigalg ();
   test_dtls_ctx ();
   test_tls_mtls ();
+  test_mlkem ();
   test_tls_shaped ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1

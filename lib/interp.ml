@@ -9087,6 +9087,20 @@ let tls13_handshake fd cfg =
   let server_name = cfg.tcc_server_name in
   let priv = Bytes.to_string (rsa_random_bytes 32) in
   let pub = x25519 priv ("\x09" ^ String.make 31 '\000') in
+  (* X25519MLKEM768 hybrid (0x11ec): independent X25519 ephemeral
+     inside the hybrid share, ML-KEM-768 keypair from fresh seeds. *)
+  let hybrid =
+    if List.mem 0x11ec cfg.tcc_groups then begin
+      let hpriv = Bytes.to_string (rsa_random_bytes 32) in
+      let hpub = x25519 hpriv ("\x09" ^ String.make 31 '\000') in
+      let ek, dk =
+        Mlkem.keygen
+          ~d:(Bytes.to_string (rsa_random_bytes 32))
+          ~z:(Bytes.to_string (rsa_random_bytes 32))
+      in
+      Some (hpriv, hpub, ek, dk)
+    end else None
+  in
   let random = Bytes.to_string (rsa_random_bytes 32) in
   let session_id = Bytes.to_string (rsa_random_bytes 32) in
   let u16 v =
@@ -9127,13 +9141,37 @@ let tls13_handshake fd cfg =
       (u16 (2 * List.length cfg.tcc_sigalgs)
        ^ String.concat "" (List.map u16 cfg.tcc_sigalgs))
   in
-  let key_share_ext = ext 51 (u16 (4 + 32) ^ u16 0x001d ^ u16 32 ^ pub) in
+  let key_share_ext =
+    let entries =
+      let seen = ref [] in
+      List.filter_map
+        (fun g ->
+          if List.mem g !seen then None
+          else begin
+            seen := g :: !seen;
+            if g = 0x11ec then
+              match hybrid with
+              | Some (_, hpub, ek, _) ->
+                  Some (u16 0x11ec ^ u16 (1184 + 32) ^ ek ^ hpub)
+              | None -> None
+            else if g = 0x001d then
+              Some (u16 0x001d ^ u16 32 ^ pub)
+            else None
+          end)
+        groups
+    in
+    let entries =
+      if entries = [] then [ u16 0x001d ^ u16 32 ^ pub ] else entries
+    in
+    let body = String.concat "" entries in
+    ext 51 (u16 (String.length body) ^ body)
+  in
   let extensions =
     if cfg.tcc_bun then
       (* BoringSSL order (lion 58925): SNI, 23 EMS, 65281 reneg,
          10 groups, 11 ec_point_formats, 35 session_ticket,
          16 ALPN, 5 status_request, 13 sigalgs, 18 SCT,
-         51 key_share (x25519 only until MLKEM unit), 45 psk
+         51 key_share (11ec hybrid + x25519), 45 psk
          modes, 43 supported_versions.  Versions offer 1.3 only
          (native client limitation; Bun also offers 1.2). *)
       sni_ext
@@ -9234,18 +9272,38 @@ let tls13_handshake fd cfg =
     if typ = 43 then begin
       if len = 2 && data = "\x03\x04" then saw_version := true
     end else if typ = 51 then begin
-      if len = 36
-         && (Char.code data.[0] lsl 8 lor Char.code data.[1]) = 0x001d
-      then server_pub := Some (String.sub data 4 32)
+      if len < 4 then tls_fail (-5);
+      let group = Char.code data.[0] lsl 8 lor Char.code data.[1] in
+      let klen = Char.code data.[2] lsl 8 lor Char.code data.[3] in
+      if klen <> len - 4 then tls_fail (-5);
+      if group = 0x001d && klen = 32 then
+        server_pub := Some (group, String.sub data 4 32)
+      else if group = 0x11ec && klen = 1088 + 32 && hybrid <> None then
+        server_pub := Some (group, String.sub data 4 klen)
+      else tls_fail (-5)
     end;
     pos := !pos + 4 + len
   done;
   if not !saw_version then tls_fail (-1);
-  let server_pub =
-    match !server_pub with Some p -> p | None -> tls_fail (-5)
+  let shared =
+    match !server_pub with
+    | Some (0x001d, server_pub) ->
+        let s = x25519 priv server_pub in
+        if s = String.make 32 '\000' then tls_fail (-5);
+        s
+    | Some (0x11ec, payload) -> begin
+        match hybrid with
+        | Some (hpriv, _, _, dk) ->
+            let ct = String.sub payload 0 1088 in
+            let server_x = String.sub payload 1088 32 in
+            let xs = x25519 hpriv server_x in
+            if xs = String.make 32 '\000' then tls_fail (-5);
+            (* draft-ietf-tls-ecdhe-mlkem: MLKEM secret first *)
+            Mlkem.decaps ~dk ~ct ^ xs
+        | None -> tls_fail (-5)
+    end
+    | _ -> tls_fail (-5)
   in
-  let shared = x25519 priv server_pub in
-  if shared = String.make 32 '\000' then tls_fail (-5);
   let transcript = ref [ sh; hello ] in
   let th () = hash (String.concat "" (List.rev !transcript)) in
   let early_secret =
@@ -9586,7 +9644,7 @@ let tls_shaped_cfg host profile : tls_client_cfg =
      (sci sa_tls_shaped_profile.zig semantics); mapping layer below
      applies Effective to the native TLS1.3 client.  Known JA3
      differences vs sci/OpenSSL: CHACHA20 suite and TLS<=1.2 ciphers
-     are not advertised, key_share is x25519 only, IP SNI not sent. *)
+     are not advertised except bun preset, IP SNI not sent. *)
   let eff =
     match Shaped_profile.resolve profile with
     | Shaped_profile.Resolved e -> e
