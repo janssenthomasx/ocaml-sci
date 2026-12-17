@@ -14111,9 +14111,9 @@ and call_builtin it name args =
         VInt 0L
       end
   | "sa_std_http2_supported" ->
-      (* native h2c client is implemented (interp+ASM); sci reports the
-         dlopen libnghttp2 availability, null out -> ERR_INVALID_ARGUMENT=1 *)
-      if to_int64 (need 0) = 0L then VInt 1L
+      (* native h2c client is implemented (interp+ASM); sci
+         SA_STD_ERR_INVALID_ARGUMENT = -22 on null out *)
+      if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
         mem_store it (need 0) U32 (VInt 1L);
         VInt 0L
@@ -14773,8 +14773,7 @@ and call_builtin it name args =
     "sa_std_tls_client_status_json" |
     "sa_std_http2_constants_json" | "sa_std_http2_get_default_settings_json" |
     "sa_std_http2_sensitive_headers" | "sa_std_ws_client_status_json" ->
-      if to_int64 (need 0) = 0L
-      then VInt (if name = "sa_std_http2_status_json" then 1L else -22L)
+      if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
         mem_store it (need 0) U64 (VInt 0L);
         let (fam, text) =
@@ -17243,6 +17242,11 @@ and call_builtin it name args =
             end
           end
         in
+        (* sci order: out null/clear, url null -> -22, url parse fail
+           -> error-JSON handle, method null -> GET, body null -> "",
+           dial fail -> error-JSON handle, settings validated last *)
+        if to_int64 (need 0) = 0L then VInt (-22L)
+        else
         try
           let url = str_arg 0 1 in
           let method_ =
@@ -17251,9 +17255,6 @@ and call_builtin it name args =
           let body =
             if to_int64 (need 4) = 0L then "" else str_arg 4 5
           in
-          match packed_settings () with
-          | None -> VInt (-22L)
-          | Some settings_payload ->
               (match parse_url url with
                | None ->
                    VInt (Int64.of_int (register "{\"error\":\"url\"}"))
@@ -17283,6 +17284,9 @@ and call_builtin it name args =
                         let cleanup () =
                           try Unix.close fd with _ -> ()
                         in
+                        (match packed_settings () with
+                         | None -> cleanup (); VInt (-22L)
+                         | Some settings_payload ->
                         (try
                            let frame ftype flags sid payload =
                              let n = String.length payload in
@@ -17501,16 +17505,24 @@ and call_builtin it name args =
                            end
                          with _ ->
                            cleanup ();
-                           VInt (-22L))))
+                           VInt (-22L)))))
         with _ -> VInt (-22L)
       end
   | "sa_std_http2_get_packed_settings" ->
-      if to_int64 (need 2) = 0L then VInt 1L
+      if to_int64 (need 2) = 0L then VInt (-22L)
       else begin
         mem_store it (need 2) U64 (VInt 0L);
-        let jlen = Int64.to_int (to_int64 (need 1)) in
-        let json = if jlen <= 0 then "" else bytes_of_ptr it (need 0) jlen in
-        (match json_parse_document json with
+        let jlen64 = to_int64 (need 1) in
+        let jlen = Int64.to_int jlen64 in
+        (* sci: out null -> -22, clear out, settings ptr null -> ""
+           (parse then fails), len is u64 *)
+        let json =
+          if jlen64 < 0L then "\000" (* unparseable: -22 *)
+          else if to_int64 (need 0) = 0L || jlen = 0 then ""
+          else bytes_of_ptr it (need 0) jlen
+        in
+        (try
+           match json_parse_document json with
          | Some v when v.jk = 7 ->
              let obj = !(v.jo) in
              let out = Buffer.create 64 in
@@ -17579,7 +17591,7 @@ and call_builtin it name args =
              in
              boolean "enablePush" 2;
              boolean "enableConnectProtocol" 8;
-             if !bad then VInt 1L
+             if !bad then VInt (-22L)
              else begin
                let h = !(it.fs_next) in
                incr it.fs_next;
@@ -17588,14 +17600,18 @@ and call_builtin it name args =
                mem_store it (need 2) U64 (VInt (Int64.of_int h));
                VInt 0L
              end
-         | _ -> VInt 1L)
+         | _ -> VInt (-22L)
+         with _ -> VInt (-22L))
       end
   | "sa_std_http2_get_unpacked_settings_json" ->
-      if to_int64 (need 2) = 0L then VInt 1L
+      if to_int64 (need 2) = 0L then VInt (-22L)
       else begin
         mem_store it (need 2) U64 (VInt 0L);
-        let blen = Int64.to_int (to_int64 (need 1)) in
-        if blen < 0 || blen mod 6 <> 0 then VInt 1L
+        let blen64 = to_int64 (need 1) in
+        let blen = Int64.to_int blen64 in
+        (* sci: buf null -> -22 even at len 0 *)
+        if to_int64 (need 0) = 0L || blen64 < 0L || blen mod 6 <> 0
+        then VInt (-22L)
         else begin
           let buf = if blen = 0 then "" else bytes_of_ptr it (need 0) blen in
           let fields = ref [] in
@@ -17642,16 +17658,22 @@ and call_builtin it name args =
         end
       end
   | "sa_std_http2_perform_server_handshake" ->
-      if to_int64 (need 4) = 0L || to_int64 (need 5) = 0L then VInt 1L
+      (* sci order: out_bytes null -> -22; clear it; out_json null
+         -> -22; clear it; input null/short/preface -> -22 *)
+      if to_int64 (need 4) = 0L then VInt (-22L)
       else begin
         mem_store it (need 4) U64 (VInt 0L);
+        if to_int64 (need 5) = 0L then VInt (-22L)
+        else begin
         mem_store it (need 5) U64 (VInt 0L);
-        let ilen = Int64.to_int (to_int64 (need 1)) in
+        let ilen64 = to_int64 (need 1) in
+        let ilen = Int64.to_int ilen64 in
         let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" in
-        if ilen < String.length preface + 9 then VInt 1L
+        if to_int64 (need 0) = 0L || ilen64 < 0L
+           || ilen < String.length preface + 9 then VInt (-22L)
         else begin
           let input = bytes_of_ptr it (need 0) ilen in
-          if String.sub input 0 (String.length preface) <> preface then VInt 1L
+          if String.sub input 0 (String.length preface) <> preface then VInt (-22L)
           else begin
             let fs = String.length preface in
             let flen =
@@ -17667,7 +17689,7 @@ and call_builtin it name args =
             in
             if ftype <> 4 || sid <> 0 || flags land 1 <> 0
                || flen mod 6 <> 0 || fs + 9 + flen > ilen
-            then VInt 1L
+            then VInt (-22L)
             else begin
               let client_settings = String.sub input (fs + 9) flen in
               (* unpack client settings via a scratch buffer handle *)
@@ -17707,8 +17729,13 @@ and call_builtin it name args =
                 "{" ^ String.concat "," fields ^ "}"
               in
               let client_json = unpack client_settings in
-              let slen = Int64.to_int (to_int64 (need 3)) in
-              let sjson = if slen <= 0 then "" else bytes_of_ptr it (need 2) slen in
+              let slen64 = to_int64 (need 3) in
+              let slen = Int64.to_int slen64 in
+              let sjson =
+                if slen64 < 0L then "\000" (* unparseable: -22 *)
+                else if to_int64 (need 2) = 0L || slen = 0 then ""
+                else bytes_of_ptr it (need 2) slen
+              in
               (match json_parse_document sjson with
                | Some v when v.jk = 7 ->
                    let obj = !(v.jo) in
@@ -17778,7 +17805,7 @@ and call_builtin it name args =
                    in
                    boolean "enablePush" 2;
                    boolean "enableConnectProtocol" 8;
-                   if !bad then VInt 1L
+                   if !bad then VInt (-22L)
                    else begin
                      let server_settings = Buffer.contents out in
                      let frame flags payload =
@@ -17812,11 +17839,13 @@ and call_builtin it name args =
                      mem_store it (need 5) U64 (VInt (Int64.of_int jh));
                      VInt 0L
                    end
-               | _ -> VInt 1L)
+               | _ -> VInt (-22L))
             end
           end
         end
       end
+        end
+
   | "sa_std_ws_client_supported" ->
       if to_int64 (need 0) = 0L then VInt (-22L)
       else begin
