@@ -1029,14 +1029,15 @@ and parse_switch st =
               SInt (lexeme, true)
           | Enum_lit (e, v, []) -> SEnum (e, v)
           | Bool_lit b -> SBool b
+          | String_lit s -> SStr s
           | Ident "default" -> SDefault
           | Ident name -> SConst (name, false)
           | Unary (Neg, { edesc = Ident name; _ }) -> SConst (name, true)
           | _ ->
               err st
                 "switch patterns must be integer literals, \
-                 const names, Enum::Variant, or default in sla \
-                 unit 8"
+                 string literals, const names, Enum::Variant, \
+                 or default in sla unit 15"
         in
         ignore psp;
         expect_sym st Sla_lexer.Fat_arrow "'=>' after switch pattern";

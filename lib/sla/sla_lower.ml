@@ -6068,11 +6068,104 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
   if all_diverge then ctx.diverged <- true else emit_label ctx l_end;
   result_operand result
 
+and lower_switch_string ctx env (e : expr) (scrut : expr) cases
+    scrut_is_string : operand * ty =
+  (* String switch (unit 15): the scrutinee's (ptr, len) is
+     taken once and each string-literal arm dispatches through
+     [__sla_str_eq].  Only literal and bound-variable
+     scrutinees are in the subset (the referee surface);
+     computed scrutinees stay loudly rejected. *)
+  if not scrut_is_string then
+    err scrut.espan
+      "string switch pattern against a non-string scrutinee; \
+       string switch patterns need a string scrutinee";
+  List.iter
+    (fun c ->
+       match c.spat with
+       | SStr _ | SDefault -> ()
+       | _ ->
+           err e.espan
+             "non-string switch pattern against a string \
+              scrutinee; string switch patterns are string \
+              literals or default")
+    cases;
+  let defaults =
+    List.filter (fun c -> c.spat = SDefault) cases
+  in
+  (match defaults with
+   | [] ->
+       err e.espan
+         "switch without a default arm is not in the sla unit 7 \
+          subset (the referee grammar requires default)"
+   | [ _ ] -> ()
+   | _ -> err e.espan "switch has more than one default arm");
+  let (sptr, slen) =
+    match scrut.edesc with
+    | String_lit _ | Ident _ -> string_operand ctx env scrut
+    | _ ->
+        err scrut.espan
+          "switch scrutinee must be a string literal or a \
+           string variable for a string switch in sla unit 15"
+  in
+  let seen = ref [] in
+  List.iter
+    (fun c ->
+       match c.spat with
+       | SStr s ->
+           if List.mem s !seen then
+             err e.espan
+               (Printf.sprintf
+                  "duplicate switch pattern for string %S" s);
+           seen := s :: !seen
+       | _ -> ())
+    cases;
+  ctx.need_str_eq_helper <- true;
+  let l_end = fresh_label ctx "SWITCH_END" in
+  List.iter
+    (fun c ->
+       match c.spat with
+       | SStr s ->
+           let l_body = fresh_label ctx "SWITCH_CASE" in
+           let l_next = fresh_label ctx "SWITCH_NEXT" in
+           let cmp = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = call @__sla_str_eq(%s, %s, %s, %s)"
+                cmp (borrow_text sptr) slen
+                (borrow_text (string_const ctx s))
+                (string_of_int (String.length s)));
+           emit_terminator ctx
+             (Printf.sprintf "br %s -> %s, %s" cmp l_body l_next);
+           emit_label ctx l_body;
+           lower_block_into ctx env c.sbody `Void;
+           if not (block_diverges ctx env c.sbody) then
+             emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+           emit_label ctx l_next
+       | _ -> ())
+    cases;
+  let default_case = List.find (fun c -> c.spat = SDefault) cases in
+  lower_block_into ctx env default_case.sbody `Void;
+  if switch_diverges ctx env cases then ctx.diverged <- true
+  else emit_label ctx l_end;
+  (Imm "0", Prim Sa_types.Void)
+
 and lower_switch ctx env (e : expr) scrut cases : operand * ty =
   let carried =
     List.concat_map (fun c -> collect_carried env c.sbody) cases
   in
   let env = pin_env env carried in
+  let has_str_pat =
+    List.exists
+      (fun c -> match c.spat with SStr _ -> true | _ -> false)
+      cases
+  in
+  let scrut_is_string =
+    match static_ty ctx env scrut with
+    | Some (Prim Sa_types.Ptr) -> true
+    | _ -> false
+  in
+  if has_str_pat || scrut_is_string then
+    lower_switch_string ctx env e scrut cases scrut_is_string
+  else begin
   (* Scrutinee: an enum (dispatch on its tag) or an integer. *)
   let (disc_text, disc_ty, enum_name) =
     match static_ty ctx env scrut with
@@ -6127,6 +6220,10 @@ and lower_switch ctx env (e : expr) scrut cases : operand * ty =
   let seen = ref [] in
   let case_value (c : switch_case) : string =
     match c.spat with
+    | SStr _ ->
+        err e.espan
+          "string switch pattern against a non-string \
+           scrutinee"
     | SDefault -> "default"
     | SBool b ->
         (match enum_name with
@@ -6288,6 +6385,7 @@ and lower_switch ctx env (e : expr) scrut cases : operand * ty =
   if switch_diverges ctx env cases then ctx.diverged <- true
   else emit_label ctx l_end;
   (Imm "0", Prim Sa_types.Void)
+  end
 
 (* Names assigned inside [b] that resolve to bindings in [env]
    (not shadowed by a [let] inside [b]): the loop-carried set.

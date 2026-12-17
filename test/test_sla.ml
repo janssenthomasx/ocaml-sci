@@ -1153,6 +1153,30 @@ let test_unit6 () =
        switch c { -1 => { r = 7; }, default => { r = 1; }, }; return r; } \
      fn main() -> i32 { return f(-1) * 10 + f(3); }"
     71;
+  (* String switch (unit 15: 126/180). *)
+  expect_run "switch string literal scrutinee"
+    "fn main() -> i32 { let r = 0; \
+       switch \"a\" { \"a\" => { r = 10; }, \"b\" => { r = 20; }, \
+         default => { r = 30; }, }; return r; }"
+    10;
+  expect_run "switch string bound scrutinee"
+    "fn classify(s: ptr) -> i32 { let r = 0; \
+       switch s { \"a\" => { r = 1; }, \"bb\" => { r = 2; }, \
+         default => { r = 3; }, }; return r; } \
+     fn main() -> i32 { return classify(\"bb\") * 10 + classify(\"zz\"); }"
+    23;
+  expect_sla_error "reject switch duplicate string pattern"
+    "fn main() -> i32 { switch \"a\" { \"a\" => { return 1; }, \
+       \"a\" => { return 2; }, default => {}, }; return 0; }"
+    "duplicate switch pattern";
+  expect_sla_error "reject string pattern on int scrutinee"
+    "fn main() -> i32 { let x = 1; \
+       switch x { \"a\" => { return 1; }, default => {}, }; return 0; }"
+    "non-string scrutinee";
+  expect_sla_error "reject int pattern on string scrutinee"
+    "fn main() -> i32 { switch \"a\" { 1 => { return 1; }, \
+       default => {}, }; return 0; }"
+    "string scrutinee";
   expect_tests_pass "struct @test shape 11"
     "struct Pt { x: i32, y: i32 } \
      fn pt_sum(p: Pt) -> i32 { return p.x + p.y; } \

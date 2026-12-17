@@ -192,6 +192,8 @@ and switch_pat =
          whether a unary minus preceded it *)
   | SBool of bool
       (* [true]/[false] literal arm for bool scrutinees *)
+  | SStr of string
+      (* string literal arm for string scrutinees (unit 15) *)
   | SDefault
 
 and stmt = { sdesc : stmt_desc; sspan : Sla_error.span }
