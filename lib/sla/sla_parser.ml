@@ -4,7 +4,7 @@
    returns, [let]/[return] statements, expression-oriented blocks
    with an optional tail expression, and Rust-like operator
    precedence.  Constructs outside the subset fail with a named
-   "not in sla unit 1 subset" error at the offending token. *)
+   "not in sla unit 2 subset" error at the offending token. *)
 
 open Sla_ast
 
@@ -51,7 +51,7 @@ let expect_ident st what =
            (Sla_lexer.describe (cur st)))
 
 let unsupported st what =
-  err st (what ^ " is not in the sla unit 1 subset")
+  err st (what ^ " is not in the sla unit 2 subset")
 
 (* Decode a raw string lexeme (quotes included).  Only the escapes
    the unit-1 surface needs; anything else is a loud error. *)
@@ -91,7 +91,7 @@ let ty_of_name st name =
   | _ ->
       err st
         (Printf.sprintf
-           "type '%s' is not in the sla unit 1 subset (integer/bool/void only)"
+           "type '%s' is not in the sla unit 2 subset (integer/bool/void types; string/ptr only as string literal values)"
            name)
 
 let parse_ty st =
@@ -456,7 +456,7 @@ let parse_decl st =
        | Sla_lexer.Ident other ->
            err st
              (Printf.sprintf
-                "@%s declarations are not in the sla unit 1 subset" other)
+                "@%s declarations are not in the sla unit 2 subset" other)
        | _ ->
            err st
              (Printf.sprintf "expected a declaration after '@', found %s"
@@ -472,7 +472,7 @@ let parse_decl st =
   | Sla_lexer.Keyword kw ->
       err st
         (Printf.sprintf
-           "'%s' declarations are not in the sla unit 1 subset" kw)
+           "'%s' declarations are not in the sla unit 2 subset" kw)
   | Sla_lexer.Invalid ->
       err st (Printf.sprintf "invalid character '%s'" (cur st).Sla_lexer.lexeme)
   | _ ->

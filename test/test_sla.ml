@@ -62,6 +62,22 @@ let expect_run name src expected_code =
       report name false (Printf.sprintf "panic %d %s" c m)
   | Interp.Runtime_error m -> report name false ("runtime: " ^ m)
 
+let expect_run_stdout name src expected_code expected_out =
+  try
+    let (code, out) = Sla_frontend.run_main src in
+    report name (code = expected_code && out = expected_out)
+      (Printf.sprintf "exit code %d (expected %d), stdout %S (expected %S)"
+         code expected_code out expected_out)
+  with
+  | Sla_error.Error (span, msg) ->
+      report name false
+        (Sla_error.format ~filename:"<test>" (span, msg))
+  | Trap.Trap_exn r ->
+      report name false ("SA referee trap " ^ Trap.name r.Trap.trap)
+  | Interp.Panic_exn (c, m) ->
+      report name false (Printf.sprintf "panic %d %s" c m)
+  | Interp.Runtime_error m -> report name false ("runtime: " ^ m)
+
 let expect_tests_pass name src expected_count =
   try
     let m = Sla_frontend.compile_and_verify src in
@@ -227,19 +243,67 @@ let test_frontend () =
     "extern fn sa_abs(n: i64) -> i64;\n\
      fn main() -> i32 { return 3; }"
     3;
+  expect_run_stdout "println hello world"
+    "fn main() -> i32 { println(\"hello world\"); return 0; }"
+    0 "hello world\n";
+  expect_run_stdout "println string variable"
+    "fn main() -> i32 { let s = \"bound\"; println(s); return 0; }"
+    0 "bound\n";
+  expect_run_stdout "println escapes"
+    "fn main() -> i32 { println(\"a\\tb\"); return 0; }"
+    0 "a\tb\n";
+  expect_run "str_eq equal literals"
+    "fn main() -> i32 { if str_eq(\"ab\", \"ab\") { return 1; }; return 0; }"
+    1;
+  expect_run "str_eq unequal content"
+    "fn main() -> i32 { if str_eq(\"ab\", \"ac\") { return 1; }; return 0; }"
+    0;
+  expect_run "str_eq unequal length"
+    "fn main() -> i32 { if str_eq(\"ab\", \"abc\") { return 1; }; return 0; }"
+    0;
+  expect_run "str_eq let-bound variables"
+    "fn main() -> i32 { let a = \"same\"; let b = \"same\"; if str_eq(a, b) { return 7; }; return 0; }"
+    7;
+  expect_run "str_eq empty strings"
+    "fn main() -> i32 { if str_eq(\"\", \"\") { return 3; }; return 0; }"
+    3;
+  expect_tests_pass "hello @test str_eq passes"
+    "fn main() -> i32 { println(\"hello world\"); return 0; }\n\
+     @test \"basic 01 hello world\"() {\n\
+    \    if !str_eq(\"hello world\", \"hello world\") { panic(101); };\n\
+     }\n"
+    1;
   expect_sla_error "reject struct decl"
-    "struct Point { x: i32 }" "not in the sla unit 1 subset";
+    "struct Point { x: i32 }" "not in the sla unit 2 subset";
   expect_sla_error "reject while loop"
     "fn main() -> i32 { while true { }; return 0; }"
-    "not in the sla unit 1 subset";
-  expect_sla_error "reject string value"
-    "fn main() -> i32 { let s = \"hi\"; return 0; }"
-    "not in the sla unit 1 subset";
+    "not in the sla unit 2 subset";
   expect_sla_error "reject float value"
     "fn main() -> i32 { let x = 1.5; return 0; }"
-    "not in the sla unit 1 subset";
+    "not in the sla unit 2 subset";
+  expect_sla_error "reject println non-string"
+    "fn main() -> i32 { println(42); return 0; }"
+    "string";
+  expect_sla_error "reject println two args"
+    "fn main() -> i32 { println(\"a\", \"b\"); return 0; }"
+    "exactly one";
+  expect_sla_error "reject str_eq non-string"
+    "fn main() -> i32 { if str_eq(\"a\", 1) { return 1; }; return 0; }"
+    "string";
+  expect_sla_error "reject string concat"
+    "fn main() -> i32 { let s = \"a\" + \"b\"; return 0; }"
+    "arithmetic";
+  expect_sla_error "reject string equality operator"
+    "fn main() -> i32 { if \"a\" == \"a\" { return 1; }; return 0; }"
+    "str_eq";
+  expect_sla_error "reject string parameter"
+    "fn f(s: string) -> i32 { return 0; } fn main() -> i32 { return 0; }"
+    "not in the sla unit 2 subset";
+  expect_sla_error "reject string return"
+    "fn f() -> string { return \"x\"; } fn main() -> i32 { return 0; }"
+    "not in the sla unit 2 subset";
   expect_sla_error "reject undefined call"
-    "fn main() -> i32 { println(\"x\"); return 0; }"
+    "fn main() -> i32 { nosuchfn(1); return 0; }"
     "undefined function";
   expect_sla_error "reject missing return"
     "fn main() -> i32 { let x = 1; }" "without returning";
@@ -249,7 +313,7 @@ let test_frontend () =
     "fn main() -> i32 { let x: i32 = true; return x; }" "annotated";
   expect_sla_error "reject borrow param"
     "fn f(&x: i32) -> i32 { return x; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 1 subset"
+    "not in the sla unit 2 subset"
 
 (* ------------------------------------------------------------------ *)
 (* Differential driver modes                                          *)
@@ -268,11 +332,14 @@ let run_file path =
     let failures = ref 0 in
     (match Syntax.find_sig m "main" with
      | Some _ ->
+         let out = Buffer.create 256 in
          let code =
            Interp.run_module m ~argv:[ path ] ~gas_limit:None
-             ~stdout:(fun _ -> ()) ~stderr:(fun _ -> ())
+             ~stdout:(Buffer.add_string out) ~stderr:(fun _ -> ())
          in
-         Printf.printf "main exit %d\n%!" code
+         Printf.printf "main exit %d\n%!" code;
+         Printf.printf "stdout: %s\n%!"
+           (String.escaped (Buffer.contents out))
      | None -> Printf.printf "no main\n%!");
     List.iter
       (fun (s : Syntax.func_sig) ->

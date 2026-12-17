@@ -51,11 +51,44 @@ values come from the referee corpus (`demos/basic` 02 arith,
 edges, and loud-rejection cases.  Every lowered program in the
 suite passes the ocaml-sci Referee before it runs.
 
+## Unit 2 (this commit)
+
+String literals, `println`, `str_eq` — scoped to what the referee
+`demos/basic/01_hello` needs (muse 59933):
+
+- String literals lower to `@const SLA_STR_n = utf8:"..."` blobs
+  (deduplicated by content; escapes `\" \\ \n \t \r`, other control
+  bytes as `\xNN`).  A string value is a literal or a let-bound
+  literal, so its byte length is always compile-time known.
+- `println(s)` is a name-special builtin (like `panic`): it lowers
+  to the SA print surface `@extern sa_print_bytes(&msg: ptr,
+  len: u64) -> void`, one call for a literal (content + `\n` in a
+  single const), two calls for a let-bound variable.  Non-string
+  arguments and wrong arity are loud errors.
+- `str_eq(a, b)` is a name-special builtin (the referee lowering
+  likewise intercepts `str_eq`): it lowers to a generated
+  `@__sla_str_eq` SA helper that compares lengths, then bytes via
+  `ptr_add`/`load ... as u8`.  `==` on strings stays rejected with
+  a pointer to `str_eq`.
+- Still loudly rejected: string concatenation, indexing, string
+  parameters, string returns, strings in `if` expressions,
+  format-style `println("{}", x)`.  `@import` lines remain records;
+  the builtins are recognised by name, import resolution is a
+  later unit.
+
+Verification: `test/test_sla.ml` gains stdout-checked `println`
+runs, `str_eq` equal/unequal/length/let-bound/empty cases, the
+01_hello `@test` shape, and negative probes.  The referee
+differential (16/16) flips `01_hello` from expected loud rejection
+to a full pass (main exit 0, stdout `hello world`, `@test` ok) and
+keeps the unit-1 02/03/07 stripped-println arm as the regression
+arm, unchanged in caliber.
+
 ## Next units (planned)
 
-2. Loops (`while`, `for .. in` over ranges) with `break`/`continue`.
-3. Strings as values (`sa_std` print path) and `@import`
-   resolution against `.sai`/`.sal` contracts.
-4. Structs/enums and field access; arrays/`Vec` surface.
-5. Float arithmetic; casts (`as`).
-6. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.
+3. Loops (`while`, `for .. in` over ranges) with `break`/`continue`.
+4. `@import` resolution against `.sai`/`.sal` contracts; format
+   `println` and the wider `sa_std` print surface.
+5. Structs/enums and field access; arrays/`Vec` surface.
+6. Float arithmetic; casts (`as`).
+7. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.

@@ -1,8 +1,14 @@
-(* SLA -> SA text lowering for the unit-1 subset.
+(* SLA -> SA text lowering for the unit-2 subset.
 
    The emitted SA is deliberately plain: scalar registers only, one
    instruction per line, explicit labels, [trunc] wraps for sub-64
-   bit integer widths.  The result is fed through the existing
+   bit integer widths.  Unit 2 adds string literals (lowered to
+   [@const utf8] blobs), the [println] builtin (lowered to the
+   [sa_print_bytes] extern surface) and the [str_eq] builtin
+   (lowered to a byte-compare helper).  String values exist only as
+   literals or let-bound literals with compile-time-known length;
+   string parameters, string returns, concatenation and indexing
+   stay loudly rejected.  The result is fed through the existing
    ocaml-sci Flattener + Referee, so every lowered program is
    verified by the same checker that verifies hand-written SA. *)
 
@@ -20,6 +26,13 @@ type ctx = {
   mutable cur_ret : ty;
   mutable cur_fname : string;
   mutable diverged : bool;
+  (* string literal content -> const name (without [&]) *)
+  consts : (string, string) Hashtbl.t;
+  mutable const_order : string list;
+  (* ptr operand text ([&SLA_STR_n]) -> (byte length, content) *)
+  str_info : (string, int * string) Hashtbl.t;
+  mutable need_print_extern : bool;
+  mutable need_str_eq_helper : bool;
 }
 
 let emit ctx line =
@@ -63,8 +76,41 @@ let check_lowerable_ty span ty =
   if not (is_integer_ty ty || ty = Sa_types.I1 || ty = Sa_types.Void) then
     err span
       (Printf.sprintf
-         "type '%s' is not in the sla unit 1 subset (integer/bool/void only)"
+         "type '%s' is not in the sla unit 2 subset (integer/bool/void \
+          parameters and returns; strings only as literals or let-bound \
+          values)"
          (ty_name ty))
+
+(* Register (or reuse) an [@const utf8] blob for [content] and
+   return its ptr operand text ([&SLA_STR_n]). *)
+let string_const ctx content =
+  match Hashtbl.find_opt ctx.consts content with
+  | Some name -> "&" ^ name
+  | None ->
+      let name =
+        Printf.sprintf "SLA_STR_%d" (Hashtbl.length ctx.consts + 1)
+      in
+      Hashtbl.add ctx.consts content name;
+      ctx.const_order <- name :: ctx.const_order;
+      Hashtbl.replace ctx.str_info ("&" ^ name)
+        (String.length content, content);
+      "&" ^ name
+
+let escape_utf8 content =
+  let b = Buffer.create (String.length content + 8) in
+  String.iter
+    (fun c ->
+       match c with
+       | '"' -> Buffer.add_string b "\\\""
+       | '\\' -> Buffer.add_string b "\\\\"
+       | '\n' -> Buffer.add_string b "\\n"
+       | '\t' -> Buffer.add_string b "\\t"
+       | '\r' -> Buffer.add_string b "\\r"
+       | c when Char.code c < 0x20 || Char.code c = 0x7f ->
+           Buffer.add_string b (Printf.sprintf "\\x%02x" (Char.code c))
+       | c -> Buffer.add_char b c)
+    content;
+  Buffer.contents b
 
 (* Parse an integer lexeme into (rendered immediate text, fits) for
    [ty].  [neg] folds a unary minus into the literal so that
@@ -230,6 +276,8 @@ let rec static_ty ctx env (e : expr) : ty option =
       (match List.assoc_opt name env with
        | Some (_, ty) -> Some ty
        | None -> None)
+  | Call ("str_eq", _) -> Some Sa_types.I1
+  | Call ("println", _) -> Some Sa_types.Void
   | Call (name, _) ->
       (match Hashtbl.find_opt ctx.sigs name with
        | Some f -> Some f.ret_ty
@@ -268,13 +316,12 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
         err e.espan "integer literal used where a non-integer was expected";
       (int_operand e.espan lexeme suf ty ~neg:false, ty)
   | Float_lit _ ->
-      err e.espan "float literals are not in the sla unit 1 subset"
-  | String_lit _ ->
-      err e.espan "string literals are not in the sla unit 1 subset"
+      err e.espan "float literals are not in the sla unit 2 subset"
+  | String_lit s -> (Imm (string_const ctx s), Sa_types.Ptr)
   | Bool_lit b -> (Imm (if b then "1" else "0"), Sa_types.I1)
   | Ident name ->
       let (reg, ty) = lookup_env e.espan env name in
-      (Reg reg, ty)
+      if ty = Sa_types.Ptr then (Imm reg, ty) else (Reg reg, ty)
   | Call (name, args) -> lower_call ctx env e name args
   | Binary (op, a, b) -> lower_binary ctx env ~expected e op a b
   | Unary (Neg, inner) ->
@@ -313,8 +360,67 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
   | If_expr (cond, then_b, else_b) ->
       lower_if ctx env ~expected e cond then_b else_b
 
+(* Resolve a string-typed expression to (ptr operand text, byte
+   length).  Unit 2 strings are literals or let-bound literals, so
+   the length is always compile-time known; anything else is a loud
+   error. *)
+and string_operand ctx env (e : expr) : string * int =
+  match e.edesc with
+  | String_lit s -> (string_const ctx s, String.length s)
+  | Ident name ->
+      let (reg, ty) = lookup_env e.espan env name in
+      if ty <> Sa_types.Ptr then
+        err e.espan
+          (Printf.sprintf
+             "expected a string, but '%s' has type %s" name (ty_name ty));
+      (match Hashtbl.find_opt ctx.str_info reg with
+       | Some (len, _content) -> (reg, len)
+       | None ->
+           err e.espan
+             (Printf.sprintf
+                "string variable '%s' has no known literal length in sla \
+                 unit 2" name))
+  | _ ->
+      err e.espan
+        "expected a string literal or string variable in sla unit 2 \
+         (string concatenation and computed strings are not in the subset)"
+
 and lower_call ctx env (e : expr) name args =
-  if name = "panic" then begin
+  if name = "println" then begin
+    (match args with
+     | [ arg ] ->
+         ctx.need_print_extern <- true;
+         (match arg.edesc with
+          | String_lit s ->
+              let text = string_const ctx (s ^ "\n") in
+              emit ctx
+                (Printf.sprintf "call @sa_print_bytes(%s, %d)" text
+                   (String.length s + 1))
+          | _ ->
+              let (text, len) = string_operand ctx env arg in
+              emit ctx
+                (Printf.sprintf "call @sa_print_bytes(%s, %d)" text len);
+              let nl = string_const ctx "\n" in
+              emit ctx (Printf.sprintf "call @sa_print_bytes(%s, 1)" nl));
+         (Imm "0", Sa_types.Void)
+     | _ ->
+         err e.espan
+           "println takes exactly one string argument in sla unit 2")
+  end else if name = "str_eq" then begin
+    (match args with
+     | [ a; b ] ->
+         ctx.need_str_eq_helper <- true;
+         let (ta, la) = string_operand ctx env a in
+         let (tb, lb) = string_operand ctx env b in
+         let r = fresh_reg ctx in
+         emit ctx
+           (Printf.sprintf "%s = call @__sla_str_eq(%s, %d, %s, %d)" r ta
+              la tb lb);
+         (Reg r, Sa_types.I1)
+     | _ ->
+         err e.espan
+           "str_eq takes exactly two string arguments in sla unit 2")
+  end else if name = "panic" then begin
     (match args with
      | [ code ] ->
          let (opnd, _ty) =
@@ -322,13 +428,13 @@ and lower_call ctx env (e : expr) name args =
          in
          emit_terminator ctx (Printf.sprintf "panic(%s)" (operand_text opnd));
          (Imm "0", Sa_types.I32)
-     | _ -> err e.espan "panic takes exactly one argument in sla unit 1")
+     | _ -> err e.espan "panic takes exactly one argument in sla unit 2")
   end else begin
     match Hashtbl.find_opt ctx.sigs name with
     | None ->
         err e.espan
           (Printf.sprintf
-             "call to undefined function '%s' (imports are not resolved in sla unit 1)"
+             "call to undefined function '%s' (imports are not resolved in sla unit 2)"
              name)
     | Some f ->
         if List.length args <> List.length f.params then
@@ -374,7 +480,9 @@ and lower_binary ctx env ~expected (e : expr) op a b =
         | None, None -> Sa_types.I32
       in
       if not (is_integer_ty ty || ty = Sa_types.I1) then
-        err e.espan "comparison operands must be integers or bools";
+        err e.espan
+          "comparison operands must be integers or bools (compare strings \
+           with str_eq)";
       let (oa, ta) = lower_expr ctx env ~expected:(Some ty) a in
       let (ob, tb) = lower_expr ctx env ~expected:(Some ty) b in
       if ta <> ty || tb <> ty then
@@ -474,6 +582,9 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
          | Some t -> t
          | None -> Sa_types.Void)
   in
+  if result_ty = Sa_types.Ptr then
+    err e.espan
+      "string values in if expressions are not in the sla unit 2 subset";
   let result =
     if result_ty = Sa_types.Void then None
     else begin
@@ -575,23 +686,35 @@ and lower_stmt ctx env (s : stmt) : env * bool =
        | _ -> ());
       if ty = Sa_types.Void then
         err s.sspan "cannot bind a void value";
-      ctx.reg_counter <- ctx.reg_counter + 1;
-      let reg = Printf.sprintf "%s_%d" name ctx.reg_counter in
-      (match opnd with
-       | Imm txt -> emit ctx (Printf.sprintf "%s = %s as %s" reg txt (ty_name ty))
-       | Reg r ->
-           if r <> reg then emit ctx (Printf.sprintf "%s = %s" reg r));
-      ((name, (reg, ty)) :: env, false)
+      if ty = Sa_types.Ptr then begin
+        (* String binding: the env reg is the [&SLA_STR_n] operand
+           text itself; no SA instruction materialises it. *)
+        let (text, _len) = string_operand ctx env value in
+        ((name, (text, ty)) :: env, false)
+      end else begin
+        ctx.reg_counter <- ctx.reg_counter + 1;
+        let reg = Printf.sprintf "%s_%d" name ctx.reg_counter in
+        (match opnd with
+         | Imm txt -> emit ctx (Printf.sprintf "%s = %s as %s" reg txt (ty_name ty))
+         | Reg r ->
+             if r <> reg then emit ctx (Printf.sprintf "%s = %s" reg r));
+        ((name, (reg, ty)) :: env, false)
+      end
   | Assign (name, value) ->
       let (_old_reg, ty) = lookup_env s.sspan env name in
       let (opnd, vty) = lower_expr ctx env ~expected:(Some ty) value in
       if vty <> ty then err s.sspan "assignment type mismatch";
-      ctx.reg_counter <- ctx.reg_counter + 1;
-      let reg = Printf.sprintf "%s_%d" name ctx.reg_counter in
-      (match opnd with
-       | Imm txt -> emit ctx (Printf.sprintf "%s = %s as %s" reg txt (ty_name ty))
-       | Reg r -> if r <> reg then emit ctx (Printf.sprintf "%s = %s" reg r));
-      ((name, (reg, ty)) :: env, false)
+      if ty = Sa_types.Ptr then begin
+        let (text, _len) = string_operand ctx env value in
+        ((name, (text, ty)) :: env, false)
+      end else begin
+        ctx.reg_counter <- ctx.reg_counter + 1;
+        let reg = Printf.sprintf "%s_%d" name ctx.reg_counter in
+        (match opnd with
+         | Imm txt -> emit ctx (Printf.sprintf "%s = %s as %s" reg txt (ty_name ty))
+         | Reg r -> if r <> reg then emit ctx (Printf.sprintf "%s = %s" reg r));
+        ((name, (reg, ty)) :: env, false)
+      end
   | Return value ->
       (match (value, ctx.cur_ret) with
        | None, Sa_types.Void -> emit_terminator ctx "return"
@@ -704,10 +827,11 @@ let lower_program (prog : program) : string =
     prog.decls;
   let ctx =
     { sigs; out = Buffer.create 4096; reg_counter = 0; label_counter = 0;
-      cur_ret = Sa_types.Void; cur_fname = ""; diverged = false }
+      cur_ret = Sa_types.Void; cur_fname = ""; diverged = false;
+      consts = Hashtbl.create 16; const_order = [];
+      str_info = Hashtbl.create 16;
+      need_print_extern = false; need_str_eq_helper = false }
   in
-  Buffer.add_string ctx.out
-    "// generated by ocaml-sci sla frontend unit 1 (sla -> sa)\n";
   List.iter
     (fun d ->
        match d with
@@ -715,4 +839,46 @@ let lower_program (prog : program) : string =
        | Test t -> lower_test ctx t
        | Import _ -> ())
     prog.decls;
-  Buffer.contents ctx.out
+  let head = Buffer.create 1024 in
+  Buffer.add_string head
+    "// generated by ocaml-sci sla frontend unit 2 (sla -> sa)\n";
+  if ctx.need_print_extern then
+    Buffer.add_string head
+      "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n\n";
+  List.iter
+    (fun name ->
+       let content =
+         Hashtbl.fold
+           (fun c n acc -> if n = name then c else acc)
+           ctx.consts ""
+       in
+       Buffer.add_string head
+         (Printf.sprintf "@const %s = utf8:\"%s\"\n" name
+            (escape_utf8 content)))
+    (List.rev ctx.const_order);
+  if ctx.const_order <> [] then Buffer.add_char head '\n';
+  if ctx.need_str_eq_helper then
+    Buffer.add_string head
+      "@__sla_str_eq(&a: ptr, alen: u64, &b: ptr, blen: u64) -> i32:\n\
+       L_ENTRY:\n\
+      \    i = 0 as u64\n\
+      \    len_ne = ne alen, blen\n\
+      \    br len_ne -> L_SEQ_NO, L_SEQ_HEAD\n\
+       L_SEQ_HEAD:\n\
+      \    done = eq i, alen\n\
+      \    br done -> L_SEQ_YES, L_SEQ_BODY\n\
+       L_SEQ_BODY:\n\
+      \    pa = ptr_add a, i\n\
+      \    ba = load pa+0 as u8\n\
+      \    !pa\n\
+      \    pb = ptr_add b, i\n\
+      \    bb = load pb+0 as u8\n\
+      \    !pb\n\
+      \    diff = ne ba, bb\n\
+      \    i = add i, 1\n\
+      \    br diff -> L_SEQ_NO, L_SEQ_HEAD\n\
+       L_SEQ_YES:\n\
+      \    return 1\n\
+       L_SEQ_NO:\n\
+      \    return 0\n\n";
+  Buffer.contents head ^ Buffer.contents ctx.out
