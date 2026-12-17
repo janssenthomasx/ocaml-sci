@@ -21786,6 +21786,137 @@ L_OK:
       (Printf.sprintf "asm=%b interp=%b" asm_ok interp_ok)
   end
 
+(* SSH handshake deadline: slow-drip peer (1 byte / 300ms, never a
+   full version line) must be cut at SA_SSH_HANDSHAKE_MS=800 on
+   both interp and ASM servers, well under the 20s socket timeout. *)
+let test_ssh_deadline () =
+  if not (Sys.file_exists "/usr/bin/ssh-keygen") then begin
+    incr skipped;
+    Printf.printf "skip ssh deadline (no ssh-keygen)\n%!"
+  end
+  else begin
+    let dir = Filename.temp_file "sshdeadline" "" in
+    Sys.remove dir;
+    Unix.mkdir dir 0o700;
+    let hostkey = Filename.concat dir "hostkey" in
+    ignore
+      (Sys.command
+         (Printf.sprintf "ssh-keygen -t ed25519 -N '' -f %s -q" hostkey));
+    let free_port () =
+      let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      Unix.bind probe
+        (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", 0));
+      let port =
+        match Unix.getsockname probe with
+        | Unix.ADDR_INET (_, p) -> p
+        | _ -> 0
+      in
+      Unix.close probe;
+      port
+    in
+    let server_src port =
+      Printf.sprintf
+        {|@const HOST = utf8:"127.0.0.1"
+@const HK = utf8:"%s"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_ssh_server_listen(&bind_addr: ptr, bind_addr_len: u64, port: u32, &hostkey_path: ptr, hostkey_path_len: u64, &out_bind: ptr) -> i32
+@extern sa_std_ssh_server_accept(bind: ptr, &out_session: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    slot = alloc 128
+    r = call @sa_std_ssh_server_listen(&HOST, 9, %d, &HK, %d, &slot)
+    c = eq r, 0
+    br c -> L_L1, L_BAD
+L_L1:
+    !c
+    bind = load slot+0 as i64
+    r = call @sa_std_ssh_server_accept(bind, &slot)
+    c = eq r, 0
+    br c -> L_BAD, L_OK
+L_OK:
+    !c
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+        hostkey port (String.length hostkey)
+    in
+    let drip port =
+      let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      Unix.connect fd
+        (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+      let t0 = Unix.gettimeofday () in
+      (try
+         for _ = 1 to 20 do
+           ignore (Unix.write fd (Bytes.of_string "S") 0 1);
+           Unix.sleepf 0.3
+         done
+       with Unix.Unix_error _ -> ());
+      (try Unix.close fd with Unix.Unix_error _ -> ());
+      Unix.gettimeofday () -. t0
+    in
+    Unix.putenv "SA_SSH_HANDSHAKE_MS" "800";
+    (* interp server *)
+    let port1 = free_port () in
+    let interp_ok =
+      flush_all ();
+      match Unix.fork () with
+      | 0 ->
+          ignore (Unix.alarm 15);
+          let code, out =
+            try run_str (server_src port1) with _ -> (1, "")
+          in
+          Unix._exit (if code = 0 && out = "ok\n" then 0 else 1)
+      | pid ->
+          Unix.sleepf 0.5;
+          let elapsed = drip port1 in
+          let _, status = Unix.waitpid [] pid in
+          status = Unix.WEXITED 0 && elapsed < 8.0
+    in
+    (* ASM server *)
+    let port2 = free_port () in
+    let asm_ok =
+      let spath = Filename.concat dir "dlsrv.s" in
+      let opath = Filename.concat dir "dlsrv.o" in
+      let bpath = Filename.concat dir "dlsrv.bin" in
+      try
+        let m =
+          Compile.load_source ~filename:"<ssh-deadline>"
+            (server_src port2)
+        in
+        ignore (Compile.verify m);
+        let oc = open_out spath in
+        output_string oc (Emit_asm.emit_asm m);
+        close_out oc;
+        if
+          Sys.command
+            (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+               opath)
+          <> 0
+        then false
+        else begin
+          flush_all ();
+          match Unix.fork () with
+          | 0 ->
+              ignore (Unix.alarm 15);
+              Unix.execv bpath [| bpath |]
+          | pid ->
+              Unix.sleepf 0.5;
+              let elapsed = drip port2 in
+              let _, status = Unix.waitpid [] pid in
+              status = Unix.WEXITED 0 && elapsed < 8.0
+        end
+      with _ -> false
+    in
+    Unix.putenv "SA_SSH_HANDSHAKE_MS" "60000";
+    report "ssh handshake deadline drip" (interp_ok && asm_ok)
+      (Printf.sprintf "interp=%b asm=%b" interp_ok asm_ok)
+  end
+
 let test_ssh_fallback () =
   let module T = Ssh_transport in
   let module C = Ssh_core in
@@ -26830,6 +26961,7 @@ let () =
   test_ssh_s4c ();
   test_ssh_fallback ();
   test_ssh_flood ();
+  test_ssh_deadline ();
   test_dtls_core ();
   test_dtls_server "";
   test_dtls_server "ECDHE-RSA-AES256-GCM-SHA384";

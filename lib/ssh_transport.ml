@@ -134,7 +134,48 @@ type session = {
   mutable userauth_started : bool; (* service request sent (client) *)
   mutable closed : bool;
   mutable junk_count : int; (* swallowed ignore/debug/ext-info budget *)
+  base_timeout : float;
+  mutable deadline : float option;
+    (* absolute handshake deadline (Unix.gettimeofday clock);
+       client clears at NEWKEYS, server at auth success
+       (LoginGraceTime).  Env SA_SSH_HANDSHAKE_MS, default
+       60000, 0 disables. *)
 }
+
+let handshake_deadline () : float option =
+  let ms =
+    match Sys.getenv_opt "SA_SSH_HANDSHAKE_MS" with
+    | None -> 60000
+    | Some v -> (try int_of_string v with _ -> 60000)
+  in
+  if ms <= 0 then None
+  else Some (Unix.gettimeofday () +. (float_of_int ms /. 1000.0))
+
+let clear_deadline (s : session) : unit =
+  s.deadline <- None;
+  (try
+     Unix.setsockopt_float s.fd Unix.SO_RCVTIMEO s.base_timeout;
+     Unix.setsockopt_float s.fd Unix.SO_SNDTIMEO s.base_timeout
+   with Unix.Unix_error _ -> ())
+
+(* Shrink socket timeouts to the remaining handshake budget so a
+   slow-drip peer cannot hold the handshake past the deadline;
+   each read/write re-arms. *)
+let arm_deadline (s : session) : unit C.res =
+  match s.deadline with
+  | None -> C.ok ()
+  | Some dl ->
+      let remaining = dl -. Unix.gettimeofday () in
+      if remaining <= 0.0 then
+        C.err (C.Net "ssh handshake deadline exceeded")
+      else begin
+        let t = min s.base_timeout remaining in
+        (try
+           Unix.setsockopt_float s.fd Unix.SO_RCVTIMEO t;
+           Unix.setsockopt_float s.fd Unix.SO_SNDTIMEO t
+         with Unix.Unix_error _ -> ());
+        C.ok ()
+      end
 
 let io_error (s : session) (what : string) (e : exn) : C.error =
   let msg = what ^ ": " ^ Printexc.to_string e in
@@ -157,7 +198,8 @@ let make_session (prims : prims) (role : role) (fd : Unix.file_descr)
     send_seq = 0; recv_seq = 0; established = false; peer_version = "";
     host_key_blob = None; session_id = None; negotiated = None;
     next_channel_id = 0; userauth_started = false;
-    closed = false; junk_count = 0 }
+    closed = false; junk_count = 0; base_timeout = timeout;
+    deadline = handshake_deadline () }
 
 let write_all (s : session) (data : string) : unit C.res =
   let b = Bytes.of_string data in
@@ -165,6 +207,7 @@ let write_all (s : session) (data : string) : unit C.res =
   let rec go off =
     if off >= len then C.ok ()
     else
+      let* () = arm_deadline s in
       match Unix.write s.fd b off (len - off) with
       | 0 -> C.err (io_error s "write" End_of_file)
       | n -> go (off + n)
@@ -176,6 +219,7 @@ let write_all (s : session) (data : string) : unit C.res =
 let read_more (s : session) : unit C.res =
   let buf = Bytes.create 16384 in
   let rec go () =
+    let* () = arm_deadline s in
     match Unix.read s.fd buf 0 (Bytes.length buf) with
     | 0 -> C.err (io_error s "read" End_of_file)
     | n ->
@@ -559,6 +603,7 @@ let do_kex (s : session) ~(host_seed : string option) ?kexinit_override ()
             Gcm { key = recv_key; iv = recv_iv; counter = 0L };
           s.session_id <- Some h;
           s.established <- true;
+          if s.role = Client then clear_deadline s;
           C.ok ()
         end
   end
@@ -715,6 +760,7 @@ let server_auth_password (s : session)
                     send_packet s
                       (build msg_userauth_success (fun _ -> ()))
                   in
+                  clear_deadline s;
                   C.ok user
                 else
                   let* () =
@@ -1310,6 +1356,7 @@ let server_auth (s : session)
                         send_packet s
                           (build msg_userauth_success (fun _ -> ()))
                       in
+                      clear_deadline s;
                       C.ok user
                     else
                       let* left = fail attempts_left in
@@ -1357,6 +1404,7 @@ let server_auth (s : session)
                         send_packet s
                           (build msg_userauth_success (fun _ -> ()))
                       in
+                      clear_deadline s;
                       C.ok user
                     else
                       let* left = fail attempts_left in
@@ -2310,6 +2358,7 @@ let server_auth_accept (ss : server_session) : unit C.res =
             (build msg_userauth_success (fun _ -> ()))
         in
         ss.ss_authed <- true;
+        clear_deadline ss.ss_sess;
         C.ok ()
 
 let server_auth_deny (ss : server_session) : unit C.res =

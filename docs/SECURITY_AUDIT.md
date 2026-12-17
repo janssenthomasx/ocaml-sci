@@ -182,3 +182,16 @@ local-file imports, no pkg/plugin/LLVM/WASM trust surface).
   same Release provenance (block + overlay removal). Internal
   raw-bump helper families (ssh/net/tls/json descriptors) still
   leak per call; migrating them to the core allocator is unit 2.
+- SSH handshake deadline: absolute deadline dual route, env
+  SA_SSH_HANDSHAKE_MS default 60000 (0 disables). Interp session
+  deadline re-arms SO_RCVTIMEO/SNDTIMEO to remaining budget on
+  every read/write; ASM session+1728 monotonic-ms deadline armed
+  in read_more/send_packet. Client clears at NEWKEYS, server at
+  auth success (LoginGraceTime). Slow-drip test (1B/300ms,
+  800ms budget) cuts both interp and ASM servers. Remaining:
+  inbound channel window enforcement, F4 bump recycling unit 2.
+- U6b http3 dynamic: ASM nghttp3 machine (9 faces) via dlopen,
+  supported/caps flip when four libs present; dynamic probe
+  census 0, static probe 67, default static byte-identical.
+  Interp stream_read out=null now -22 without consuming (raw +
+  http3), matching sci/ASM.
