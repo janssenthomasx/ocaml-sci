@@ -1,26 +1,21 @@
 (* SLA abstract syntax for the ocaml-sci SLA frontend.
 
-   Unit 6 scope (see docs/SLA_FRONTEND.md): everything from
-   unit 5 (integer/bool functions, [let]/assignment/[return],
+   Unit 7 scope (see docs/SLA_FRONTEND.md): everything from
+   unit 6 (integer/bool functions, [let]/assignment/[return],
    [if]/[else] as statement and expression including string
    values, [while]/[for] loops with [break]/[continue], calls,
    [panic], string literals with [println] (including [{}]
-   format placeholders and [format(...)] as [println]'s
-   argument), [str_eq], fixed arrays [[T; N]] over integer/bool
-   elements, resolved [@import] declarations, [@test]
-   declarations and [extern fn] declarations) plus structs and
-   enums: named-field [struct] declarations, struct literals
-   (including the [..base] update form), field reads and
-   writes, [impl] method/associated-function declarations and
-   calls, [enum] declarations with unit, tuple-payload and
-   struct-payload variants and explicit discriminants on
-   fieldless variants, enum construction, [match] with
-   variant patterns, payload bindings and guards, and
-   [switch] over integers and enums with a [default] arm.
+   format placeholders), [str_eq], fixed arrays [[T; N]] over
+   integer/bool elements, resolved [@import] declarations,
+   [@test] declarations, [extern fn] declarations, structs
+   and enums with [impl] methods, [match] and [switch]) plus
+   computed strings: [format(...)] as a value, template
+   literals (desugared to [format] by the parser), string
+   [+]-concatenation, and string parameters/returns.
    Everything else in the referee grammar (generics, traits,
-   tuples, unions, do-while, computed strings, ...) parses
-   only where noted and is rejected loudly by the parser or
-   the lowering, never silently dropped. *)
+   tuples, unions, do-while, ...) parses only where noted and
+   is rejected loudly by the parser or the lowering, never
+   silently dropped. *)
 
 type ty =
   | Prim of Sa_types.prim_type

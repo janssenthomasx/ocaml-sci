@@ -177,8 +177,14 @@ let next_template st =
       | Some _ -> advance st; scan ()
     in
     scan ();
-    if st.i >= st.len then make st Invalid start
-    else make st (Template_string (String.sub st.src start (st.i - start))) start
+    if st.i >= st.len then begin
+      (* Unterminated template: one Invalid token, then leave
+         template mode so the next token is Eof (otherwise
+         [tokenize] would spin on Invalid forever). *)
+      st.in_template <- false;
+      make st Invalid start
+    end else
+      make st (Template_string (String.sub st.src start (st.i - start))) start
   end
 
 let scan_number st start =

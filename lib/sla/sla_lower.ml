@@ -1,4 +1,4 @@
-(* SLA -> SA text lowering for the unit-6 subset.
+(* SLA -> SA text lowering for the unit-7 subset.
 
    The emitted SA is deliberately plain: scalar registers only, one
    instruction per line, explicit labels, [trunc] wraps for sub-64
@@ -31,11 +31,18 @@
    functions taking the receiver home as first argument, and
    [match]/[switch] dispatch on the discriminant (or the
    integer scrutinee) with payload bindings copied out of the
-   scrutinee home.  String values exist only as literals,
-   let-bound literals, string-valued [if]/[match] results, or
-   string fields; string parameters, string returns,
-   concatenation, indexing and computed strings stay loudly
-   rejected.  The result is fed through the existing ocaml-sci
+   scrutinee home.  Unit 7 adds computed strings:
+   [format(...)] as a value, template literals (desugared to
+   [format] by the parser, as in the referee), [+]-concatenation
+   of two strings, string parameters (a borrowed ptr plus a
+   hidden length parameter) and string returns (through a
+   caller-allocated (ptr, len) pair home).  A computed string
+   is built in a [stack_alloc] buffer sized by its runtime
+   length; bytes that must outlive the frame (stored into an
+   aggregate field, returned) are copied to a heap [alloc]
+   unless already durable ([&const] blobs, string parameters).
+   String indexing stays loudly rejected.  The result is fed
+   through the existing ocaml-sci
    Flattener + Referee, so every lowered program is verified by
    the same checker that verifies hand-written SA. *)
 
@@ -45,7 +52,7 @@ type operand = Reg of string | Imm of string
 
 let operand_text = function Reg r -> r | Imm s -> s
 
-(* Aggregate layouts (unit 6).  A struct layout lists its fields
+(* Aggregate layouts (unit 7).  A struct layout lists its fields
    with byte offsets; an enum layout lists its variants with
    effective discriminants and payload field offsets (payloads
    start at offset 8, after the [i64] tag). *)
@@ -87,11 +94,22 @@ type ctx = {
   (* string ptr operand text -> maximum byte length (buffer size
      for string-valued [if] expressions) *)
   str_maxlen : (string, int) Hashtbl.t;
+  (* string ptr operand text -> whether the pointed-to bytes
+     outlive the current frame ([&const] blobs, string
+     parameters, heap copies).  Frame-local buffers (computed
+     strings, [if]/[match] copy buffers, field loads) are not
+     durable: storing one into an aggregate field or returning
+     it first copies the bytes to a heap [alloc]. *)
+  str_durable : (string, bool) Hashtbl.t;
   mutable need_print_extern : bool;
   mutable need_str_eq_helper : bool;
   mutable need_print_i64 : bool;
   mutable need_print_u64 : bool;
   mutable need_print_bool : bool;
+  (* computed-string buffer helpers ([__sla_copy_bytes],
+     [__sla_u64_len]/[__sla_i64_len],
+     [__sla_write_u64]/[__sla_write_i64]/[__sla_write_bool]) *)
+  mutable need_str_build : bool;
   (* innermost first: (break label, continue label) *)
   mutable loops : (string * string) list;
 }
@@ -158,12 +176,15 @@ let display_fname name =
   else name
 
 let check_lowerable_ty span ty =
-  if not (is_integer_ty ty || ty = Sa_types.I1 || ty = Sa_types.Void) then
+  if
+    not
+      (is_integer_ty ty || ty = Sa_types.I1 || ty = Sa_types.Void
+       || ty = Sa_types.Ptr)
+  then
     err span
       (Printf.sprintf
-         "type '%s' is not in the sla unit 6 subset (integer/bool/void \
-          parameters and returns; strings only as literals or let-bound \
-          values)"
+         "type '%s' is not in the sla unit 7 subset (integer/bool/void/\
+          string parameters and returns)"
          (prim_name ty))
 
 (* Array element types in this subset: integers and bool.  Float
@@ -172,7 +193,7 @@ let check_array_elem span elem =
   if not (is_integer_ty elem || elem = Sa_types.I1) then
     err span
       (Printf.sprintf
-         "arrays of '%s' are not in the sla unit 6 subset (integer/bool \
+         "arrays of '%s' are not in the sla unit 7 subset (integer/bool \
           elements only)"
          (prim_name elem))
 
@@ -183,7 +204,7 @@ let elem_stride elem =
   | Sa_types.I32 | Sa_types.U32 -> 4
   | _ -> 8
 
-(* ---- aggregate layouts (unit 6) ----
+(* ---- aggregate layouts (unit 7) ----
 
    Field sizes: integer/bool fields take their width, a string
    ([ptr]) field takes 16 bytes (pointer + length, the pair
@@ -213,7 +234,7 @@ let scalar_size_align span ty : int * int =
       else
         err span
           (Printf.sprintf
-             "fields of type '%s' are not in the sla unit 6 subset \
+             "fields of type '%s' are not in the sla unit 7 subset \
               (integer/bool/string fields, fixed arrays, and \
               declared struct/enum types)"
              (prim_name t))
@@ -276,7 +297,7 @@ let build_layouts (prog : program) :
           err span
             (Printf.sprintf
                "struct '%s' contains itself by value; recursive \
-                aggregates have no finite layout in sla unit 6"
+                aggregates have no finite layout in sla unit 7"
                name);
         (match Hashtbl.find_opt sdecls name with
          | None -> err span (Printf.sprintf "struct '%s' is not declared" name)
@@ -297,7 +318,7 @@ let build_layouts (prog : program) :
                err sd.sspan
                  (Printf.sprintf
                     "struct '%s' layout is %d bytes, over the sla \
-                     unit 6 cap of %d"
+                     unit 7 cap of %d"
                     name !off max_aggregate_size);
              let sl = { sl_fields = laid; sl_size = !off } in
              Hashtbl.add structs name sl;
@@ -310,7 +331,7 @@ let build_layouts (prog : program) :
           err span
             (Printf.sprintf
                "enum '%s' contains itself by value; recursive \
-                aggregates have no finite layout in sla unit 6"
+                aggregates have no finite layout in sla unit 7"
                name);
         (match Hashtbl.find_opt edecls name with
          | None -> err span (Printf.sprintf "enum '%s' is not declared" name)
@@ -390,7 +411,7 @@ let build_layouts (prog : program) :
                err ed.espan
                  (Printf.sprintf
                     "enum '%s' layout is %d bytes, over the sla \
-                     unit 6 cap of %d"
+                     unit 7 cap of %d"
                     name size max_aggregate_size);
              let el = { el_variants = variants; el_size = size } in
              Hashtbl.add enums name el;
@@ -431,6 +452,7 @@ let string_const ctx content =
       Hashtbl.replace ctx.str_lens ("&" ^ name)
         (string_of_int (String.length content));
       Hashtbl.replace ctx.str_maxlen ("&" ^ name) (String.length content);
+      Hashtbl.replace ctx.str_durable ("&" ^ name) true;
       "&" ^ name
 
 (* Call-argument text for a string ptr operand at a [&ptr]
@@ -800,7 +822,7 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
         err e.espan "integer literal used where a non-integer was expected";
       (int_operand e.espan lexeme suf ty ~neg:false, Prim ty)
   | Float_lit _ ->
-      err e.espan "float literals are not in the sla unit 6 subset"
+      err e.espan "float literals are not in the sla unit 7 subset"
   | String_lit s -> (Imm (string_const ctx s), Prim Sa_types.Ptr)
   | Bool_lit b -> (Imm (if b then "1" else "0"), Prim Sa_types.I1)
   | Ident name ->
@@ -885,7 +907,7 @@ and string_operand ctx env (e : expr) : string * string =
            err e.espan
              (Printf.sprintf
                 "string variable '%s' has no known literal length in sla \
-                 unit 6" name))
+                 unit 7" name))
   | If_expr _ | Match_expr _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:(Some (Prim Sa_types.Ptr)) e in
       if ty <> Prim Sa_types.Ptr then
@@ -907,17 +929,38 @@ and string_operand ctx env (e : expr) : string * string =
        | _ ->
            err e.espan
              "expected a string field (a struct field of type \
-              ptr/string) in sla unit 6")
-  | Call ("format", _) ->
-      err e.espan
-        "format(...) as a value is not in the sla unit 6 subset \
-         (computed strings are a later unit; use format(...) directly \
-         as println's argument)"
+              ptr/string) in sla unit 7")
+  | Call _ | Method_call _ | Assoc_call _ | Binary (Add, _, _) ->
+      (* Computed strings ([format(...)], templates desugared to
+         [format], [+]-concatenation) and string-returning calls
+         lower to a ptr register whose length is registered in
+         [str_lens]. *)
+      (match static_ty ctx env e with
+       | Some (Prim Sa_types.Ptr) ->
+           let (opnd, ty) =
+             lower_expr ctx env ~expected:(Some (Prim Sa_types.Ptr)) e
+           in
+           if ty <> Prim Sa_types.Ptr then
+             err e.espan "expected a string value";
+           let text = operand_text opnd in
+           (match Hashtbl.find_opt ctx.str_lens text with
+            | Some len_text -> (text, len_text)
+            | None -> err e.espan "computed string lost its length")
+       | Some _ ->
+           err e.espan
+             "expected a string literal, string variable, string \
+              field or computed string in sla unit 7"
+       | None ->
+           (* Surface the lowering's own error (undefined
+              function, non-string arithmetic, ...). *)
+           let (_opnd, _ty) = lower_expr ctx env ~expected:None e in
+           err e.espan
+             "expected a string literal, string variable, string \
+              field or computed string in sla unit 7")
   | _ ->
       err e.espan
-        "expected a string literal, string variable or string \
-         field in sla unit 6 (string concatenation and \
-         computed strings are not in the subset)"
+        "expected a string literal, string variable, string \
+         field or computed string in sla unit 7"
 
 (* ---- fixed arrays (unit 5) ----
 
@@ -983,7 +1026,7 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
        | [] ->
            err e.espan
              "cannot infer the element type of an empty array literal \
-              in sla unit 6 (annotate it, e.g. let a: [int; 0] = [];)"
+              in sla unit 7 (annotate it, e.g. let a: [int; 0] = [];)"
        | first :: _ ->
            (match static_ty ctx env first with
             | Some (Prim elem) ->
@@ -991,11 +1034,11 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
                 elem
             | Some (Array_ty _) ->
                 err e.espan
-                  "nested arrays are not in the sla unit 6 subset"
+                  "nested arrays are not in the sla unit 7 subset"
             | Some ty ->
                 err e.espan
                   (Printf.sprintf
-                     "arrays of '%s' are not in the sla unit 6 \
+                     "arrays of '%s' are not in the sla unit 7 \
                       subset (integer/bool elements only)"
                      (ty_name ty))
             | None ->
@@ -1003,11 +1046,11 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
                  | Int_lit _ -> Sa_types.I64
                  | Array_lit _ | Array_repeat _ ->
                      err e.espan
-                       "nested arrays are not in the sla unit 6 subset"
+                       "nested arrays are not in the sla unit 7 subset"
                  | _ ->
                      err e.espan
                        "cannot infer the array element type in sla \
-                        unit 6 (annotate the binding)")))
+                        unit 7 (annotate the binding)")))
 
 and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
   let elem = array_lit_elem ctx env ~expected e elems in
@@ -1053,7 +1096,7 @@ and lower_array_value ctx env (e : expr) : string * Sa_types.prim_type * int =
        | Array_ty (elem, n) -> (operand_text opnd, elem, n)
        | _ ->
            err e.espan
-             "this if expression does not produce an array in sla unit 6")
+             "this if expression does not produce an array in sla unit 7")
   | Field _ ->
       (match static_ty ctx env e with
        | Some (Array_ty (elem, n)) ->
@@ -1063,7 +1106,7 @@ and lower_array_value ctx env (e : expr) : string * Sa_types.prim_type * int =
            err e.espan
              "only array variables, array fields, array literals \
               and array-valued if/match expressions can be \
-              indexed or passed as arrays in sla unit 6")
+              indexed or passed as arrays in sla unit 7")
   | Match_expr _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:None e in
       (match ty with
@@ -1071,14 +1114,14 @@ and lower_array_value ctx env (e : expr) : string * Sa_types.prim_type * int =
        | _ ->
            err e.espan
              "this match expression does not produce an array in \
-              sla unit 6")
+              sla unit 7")
   | Index _ ->
-      err e.espan "nested arrays are not in the sla unit 6 subset"
+      err e.espan "nested arrays are not in the sla unit 7 subset"
   | _ ->
       err e.espan
         "only array variables, array fields, array literals and \
          array-valued if/match expressions can be indexed or \
-         passed as arrays in sla unit 6 (array return values \
+         passed as arrays in sla unit 7 (array return values \
          are a later unit)"
 
 (* Bounds-checked element address: emits the [ult] check and
@@ -1128,7 +1171,7 @@ and lower_index_read ctx env (e : expr) target idx : operand * ty =
   emit_label ctx l_end;
   (Reg result, Prim elem)
 
-(* ---- structs and enums (unit 6) ----
+(* ---- structs and enums (unit 7) ----
 
    A struct/enum value is a [stack_alloc] home pointer, like an
    array home.  Fields sit at layout offsets; an enum keeps
@@ -1219,7 +1262,7 @@ and aggregate_home ctx env (e : expr) : string * ty =
            err e.espan
              (Printf.sprintf
                 "field access on a value of type %s; only structs \
-                 have fields in sla unit 6"
+                 have fields in sla unit 7"
                 (ty_name bty)))
   | Struct_lit _ | Enum_lit _ | Call _ | Method_call _
   | Assoc_call _ | If_expr _ | Match_expr _ ->
@@ -1233,7 +1276,7 @@ and aggregate_home ctx env (e : expr) : string * ty =
   | _ ->
       err e.espan
         "expected a struct/enum value (a variable, literal, \
-         field path, call, or value branch) in sla unit 6"
+         field path, call, or value branch) in sla unit 7"
 
 (* Store [value] into memory at [home + off] as field type
    [fty]: scalars coerce and store at their width, strings
@@ -1243,6 +1286,20 @@ and store_value_at ctx env span home off fty (value : expr) =
   match fty with
   | Prim Sa_types.Ptr ->
       let (text, len_text) = string_operand ctx env value in
+      (* A frame-local buffer stored into an aggregate would
+         dangle if the aggregate escapes (returned, or stored
+         into a longer-lived home): copy non-durable bytes to a
+         heap [alloc] first. *)
+      let text =
+        if Hashtbl.find_opt ctx.str_durable text = Some true then text
+        else begin
+          let hb = fresh_reg ctx in
+          emit ctx (Printf.sprintf "%s = alloc %s" hb len_text);
+          copy_string_into ctx hb (text, len_text);
+          Hashtbl.replace ctx.str_durable hb true;
+          hb
+        end
+      in
       let a = addr_of ctx home off in
       emit ctx (Printf.sprintf "store %s+0, %s as ptr" a text);
       emit ctx (Printf.sprintf "store %s+8, %s as u64" a len_text)
@@ -1396,18 +1453,20 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
       err e.espan
         (Printf.sprintf
            "field access on a value of type %s; only structs have \
-            fields in sla unit 6"
+            fields in sla unit 7"
            (ty_name ty))
   | None ->
       let (_home, bty) = aggregate_home ctx env base in
       err e.espan
         (Printf.sprintf
            "field access on a value of type %s; only structs have \
-            fields in sla unit 6"
+            fields in sla unit 7"
            (ty_name bty))
 
-(* Lower one call argument against its parameter type. *)
-and lower_arg ctx env (p : param) arg =
+(* Lower one call argument against its parameter type.  A
+   string argument travels as a (ptr, len) pair of SA
+   arguments; everything else is a single argument. *)
+and lower_arg ctx env (p : param) arg : string list =
   match p.pty with
   | Array_ty (elem, n) ->
       let (home, aelem, an) = lower_array_value ctx env arg in
@@ -1416,7 +1475,7 @@ and lower_arg ctx env (p : param) arg =
           (Printf.sprintf
              "argument for '%s' has type %s, expected %s" p.pname
              (ty_name (Array_ty (aelem, an))) (ty_name p.pty));
-      home
+      [ home ]
   | Struct_ty _ | Enum_ty _ ->
       let (home, ty) = aggregate_home ctx env arg in
       if ty <> p.pty then
@@ -1424,19 +1483,22 @@ and lower_arg ctx env (p : param) arg =
           (Printf.sprintf
              "argument for '%s' has type %s, expected %s" p.pname
              (ty_name ty) (ty_name p.pty));
-      home
+      [ home ]
+  | Prim Sa_types.Ptr ->
+      let (t, l) = string_operand ctx env arg in
+      [ borrow_text t; l ]
   | Prim _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:(Some p.pty) arg in
       if ty <> p.pty then
         (match (ty, p.pty) with
          | Prim _, Prim _ ->
-             operand_text (coerce ctx arg.espan opnd ty p.pty)
+             [ operand_text (coerce ctx arg.espan opnd ty p.pty) ]
          | _ ->
              err arg.espan
                (Printf.sprintf
                   "argument for '%s' has type %s, expected %s"
                   p.pname (ty_name ty) (ty_name p.pty)))
-      else operand_text opnd
+      else [ operand_text opnd ]
 
 (* Shared call lowering for plain functions, methods and
    associated functions.  [f.params] excludes the receiver;
@@ -1461,9 +1523,18 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
     match f.ret_ty with
     | Struct_ty _ | Enum_ty _ ->
         Some (aggregate_alloc ctx (aggregate_size ctx e.espan f.ret_ty))
+    | Prim Sa_types.Ptr ->
+        (* String returns travel through a caller-allocated
+           (ptr, len) pair home passed first, like aggregate
+           out-homes. *)
+        let pair = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = stack_alloc 16" pair);
+        Some pair
     | _ -> None
   in
-  let arg_texts = List.map2 (lower_arg ctx env) call_params args in
+  let arg_texts =
+    List.concat (List.map2 (lower_arg ctx env) call_params args)
+  in
   let all_texts =
     (match out_home with Some h -> [ h ] | None -> [])
     @ (match receiver with Some h -> [ h ] | None -> [])
@@ -1479,6 +1550,15 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
   | Struct_ty _ | Enum_ty _ ->
       emit ctx call_text;
       (Reg (Option.get out_home), f.ret_ty)
+  | Prim Sa_types.Ptr ->
+      emit ctx call_text;
+      let pair = Option.get out_home in
+      let p = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p pair);
+      let l = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" l pair);
+      Hashtbl.replace ctx.str_lens p l;
+      (Reg p, Prim Sa_types.Ptr)
   | _ ->
       let r = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = %s" r call_text);
@@ -1491,7 +1571,7 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
        | None ->
            err e.espan
              (Printf.sprintf
-                "type '%s' has no method '%s' in sla unit 6" tname mname)
+                "type '%s' has no method '%s' in sla unit 7" tname mname)
        | Some (_, false) ->
            err e.espan
              (Printf.sprintf
@@ -1505,14 +1585,14 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
       err e.espan
         (Printf.sprintf
            "method call on a value of type %s; methods exist only \
-            on struct/enum types in sla unit 6"
+            on struct/enum types in sla unit 7"
            (ty_name ty))
   | None ->
       let (_home, rty) = aggregate_home ctx env recv in
       err e.espan
         (Printf.sprintf
            "method call on a value of type %s; methods exist only \
-            on struct/enum types in sla unit 6"
+            on struct/enum types in sla unit 7"
            (ty_name rty))
 
 and lower_assoc_call ctx env (e : expr) tname mname args : operand * ty =
@@ -1528,7 +1608,7 @@ and lower_assoc_call ctx env (e : expr) tname mname args : operand * ty =
           (Printf.sprintf
              "'%s::%s' cannot be resolved: type '%s' is not \
               declared in this program (module and std \
-              associated functions are outside sla unit 6)"
+              associated functions are outside sla unit 7)"
              tname mname tname)
   | Some (_, true) ->
       err e.espan
@@ -1568,7 +1648,7 @@ and parse_format span (fmt : string) =
             if !j < n then
               err span
                 (Printf.sprintf
-                   "format placeholder '%s' is not in the sla unit 6 \
+                   "format placeholder '%s' is not in the sla unit 7 \
                     subset (only {} placeholders)"
                    (String.sub fmt i (!j - i + 1)))
             else
@@ -1591,6 +1671,234 @@ and parse_format span (fmt : string) =
   flush ();
   List.rev !pieces
 
+(* Lower one format argument to a classified value: strings by
+   (ptr, len), bools, and integers split by signedness.  Shared
+   by format [println] and computed strings ([format(...)] as a
+   value, templates, concatenation).  Floats and aggregates are
+   loud errors, as in the unit-4 print surface. *)
+and lower_fmt_arg ctx env (a : expr) =
+  match static_ty ctx env a with
+  | Some (Prim Sa_types.Ptr) ->
+      let (t, l) = string_operand ctx env a in
+      `Str (t, l)
+  | Some (Array_ty _) ->
+      err a.espan
+        "arrays cannot be formatted with {} in sla unit 7 \
+         (format elements or len(a))"
+  | _ ->
+      let (opnd, ty) = lower_expr ctx env ~expected:None a in
+      (match ty with
+       | Prim Sa_types.I1 -> `Bool opnd
+       | Prim t when is_integer_ty t ->
+           if is_signed_ty t then `I64 (opnd, t) else `U64 (opnd, t)
+       | Prim Sa_types.F64 ->
+           err a.espan
+             "float values in format strings are not in the sla \
+              unit 7 subset"
+       | _ ->
+           err a.espan
+             (Printf.sprintf
+                "a value of type %s cannot be formatted with {} in \
+                 sla unit 7"
+                (ty_name ty)))
+
+(* Static maximum byte length of one format argument, for
+   sizing [if]/[match] copy buffers around computed strings.
+   Integer literals and arithmetic over them carry no static
+   type, so they are recognised structurally. *)
+and fmt_arg_maxlen ctx env (a : expr) : int option =
+  let rec int_expr (e : expr) =
+    match static_ty ctx env e with
+    | Some (Prim t) -> is_integer_ty t
+    | _ ->
+        (match e.edesc with
+         | Int_lit _ -> true
+         | Unary (Neg, x) -> int_expr x
+         | Binary (op, x, y) ->
+             (match op with
+              | Add | Sub | Mul | Div | Rem | Bit_and | Bit_or | Bit_xor
+              | Shl | Shr -> int_expr x || int_expr y
+              | _ -> false)
+         | _ -> false)
+  in
+  match static_ty ctx env a with
+  | Some (Prim Sa_types.Ptr) -> string_static_maxlen ctx env a
+  | Some (Prim Sa_types.I1) -> Some 5
+  | _ -> if int_expr a then Some 20 else None
+
+(* Build a computed string from text/argument pieces into a
+   fresh [stack_alloc] buffer: the total length is computed at
+   run time first (text lengths are immediate; integer decimal
+   lengths come from the [__sla_*_len] helpers; string lengths
+   are the operands' own), the buffer is allocated at exactly
+   that size, then filled left to right.  Arguments arrive
+   already lowered (referee evaluation order).  The result is a
+   frame-local buffer: [str_lens] records its runtime length,
+   [str_maxlen] its static maximum when computable. *)
+and lower_computed_pieces ctx span pieces maxlen =
+  ctx.need_str_build <- true;
+  let acc = fresh_reg ctx in
+  let text_total =
+    List.fold_left
+      (fun n p -> match p with `Text s -> n + String.length s | `Arg _ -> n)
+      0 pieces
+  in
+  emit ctx (Printf.sprintf "%s = %d as u64" acc text_total);
+  (* Slot updates go through [add] self-ops: an [Op] rebinds
+     ephemerally, while a plain register [Assign] would make
+     the slot a live non-ephemeral register whose next update
+     traps RegisterRedefinition. *)
+  let add_len len_text =
+    emit ctx (Printf.sprintf "%s = add %s, %s" acc acc len_text)
+  in
+  let i64_value opnd t =
+    if t = Sa_types.I64 then opnd
+    else begin
+      let r = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = sext %s as i64" r (operand_text opnd));
+      Reg r
+    end
+  in
+  let u64_value opnd t =
+    if t = Sa_types.U64 then opnd
+    else begin
+      let r = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = zext %s as u64" r (operand_text opnd));
+      Reg r
+    end
+  in
+  List.iter
+    (fun p ->
+       match p with
+       | `Text _ -> ()
+       | `Arg (`Str (_t, l)) -> add_len l
+       | `Arg (`Bool opnd) ->
+           let b64 = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = zext %s as u64" b64 (operand_text opnd));
+           let bl = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = sub 5, %s" bl b64);
+           add_len bl
+       | `Arg (`I64 (opnd, t)) ->
+           let v = i64_value opnd t in
+           let n = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = call @__sla_i64_len(%s)" n
+                (operand_text v));
+           add_len n
+       | `Arg (`U64 (opnd, t)) ->
+           let v = u64_value opnd t in
+           let n = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = call @__sla_u64_len(%s)" n
+                (operand_text v));
+           add_len n)
+    pieces;
+  let buf = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = stack_alloc %s" buf acc);
+  let off = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = 0 as u64" off);
+  let advance len_text =
+    emit ctx (Printf.sprintf "%s = add %s, %s" off off len_text)
+  in
+  (* A call result cannot redefine an existing slot register
+     (the referee traps RegisterRedefinition), so write-helper
+     results land in a fresh register and move into the slot
+     through an [add] self-op. *)
+  let advance_call call_text =
+    let next = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = %s" next call_text);
+    emit ctx (Printf.sprintf "%s = add %s, 0" off next)
+  in
+  List.iter
+    (fun p ->
+       match p with
+       | `Text s ->
+           let dst = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = ptr_add %s, %s" dst buf off);
+           String.iteri
+             (fun i c ->
+                emit ctx
+                  (Printf.sprintf "store %s+%d, %d as u8" dst i
+                     (Char.code c)))
+             s;
+           advance (string_of_int (String.length s))
+       | `Arg (`Str (t, l)) ->
+           let dst = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = ptr_add %s, %s" dst buf off);
+           emit ctx
+             (Printf.sprintf "call @__sla_copy_bytes(%s, %s, %s)" dst
+                (borrow_text t) l);
+           advance l
+       | `Arg (`Bool opnd) ->
+           advance_call
+             (Printf.sprintf "call @__sla_write_bool(%s, %s, %s)" buf off
+                (operand_text opnd))
+       | `Arg (`I64 (opnd, t)) ->
+           let v = i64_value opnd t in
+           advance_call
+             (Printf.sprintf "call @__sla_write_i64(%s, %s, %s)" buf off
+                (operand_text v))
+       | `Arg (`U64 (opnd, t)) ->
+           let v = u64_value opnd t in
+           advance_call
+             (Printf.sprintf "call @__sla_write_u64(%s, %s, %s)" buf off
+                (operand_text v)))
+    pieces;
+  ignore span;
+  Hashtbl.replace ctx.str_lens buf acc;
+  (match maxlen with
+   | Some m -> Hashtbl.replace ctx.str_maxlen buf m
+   | None -> ());
+  (Reg buf, Prim Sa_types.Ptr)
+
+(* [format(fmt, args...)] as a value: parse the format string,
+   lower the arguments first, then build the computed string. *)
+and lower_format_value ctx env (e : expr) (fmt : string) (args : expr list) =
+  let pieces = parse_format e.espan fmt in
+  let holes =
+    List.fold_left
+      (fun acc p -> match p with `Hole -> acc + 1 | `Text _ -> acc)
+      0 pieces
+  in
+  if holes <> List.length args then
+    err e.espan
+      (Printf.sprintf
+         "format string has %d {} placeholder(s) but %d argument(s) \
+          were given"
+         holes (List.length args));
+  let lowered = List.map (lower_fmt_arg ctx env) args in
+  let maxlen =
+    let text_total =
+      List.fold_left
+        (fun n p ->
+           match p with `Text s -> n + String.length s | `Hole -> n)
+        0 pieces
+    in
+    let arg_maxima = List.map (fmt_arg_maxlen ctx env) args in
+    if List.exists (fun m -> m = None) arg_maxima then None
+    else
+      Some
+        (List.fold_left
+           (fun n m -> n + Option.value m ~default:0)
+           text_total arg_maxima)
+  in
+  let queue = ref lowered in
+  let pieces =
+    List.map
+      (fun p ->
+         match p with
+         | `Text s -> `Text s
+         | `Hole ->
+             (match !queue with
+              | a :: rest ->
+                  queue := rest;
+                  `Arg a
+              | [] -> err e.espan "internal: format argument queue underflow"))
+      pieces
+  in
+  lower_computed_pieces ctx e.espan pieces maxlen
+
 (* Lower one format [println] body (without the trailing newline):
    arguments are evaluated first (referee order), then the pieces
    are printed left to right.  Integer arguments print in decimal
@@ -1610,41 +1918,18 @@ and lower_format_print ctx env span (fmt : string) (args : expr list) =
           were given"
          holes (List.length args));
   ctx.need_print_extern <- true;
-  let lower_fmt_arg (a : expr) =
-    match static_ty ctx env a with
-    | Some (Prim Sa_types.Ptr) ->
-        let (t, l) = string_operand ctx env a in
-        `Str (t, l)
-    | Some (Array_ty _) ->
-        err a.espan
-          "arrays cannot be printed with {} in sla unit 6 \
-           (print elements or len(a))"
-    | _ ->
-        let (opnd, ty) = lower_expr ctx env ~expected:None a in
-        (match ty with
-         | Prim Sa_types.I1 ->
-             ctx.need_print_bool <- true;
-             `Bool opnd
-         | Prim t when is_integer_ty t ->
-             if is_signed_ty t then begin
-               ctx.need_print_i64 <- true;
-               `I64 (opnd, t)
-             end else begin
-               ctx.need_print_u64 <- true;
-               `U64 (opnd, t)
-             end
-         | Prim Sa_types.F64 ->
-             err a.espan
-               "float values in format println are not in the sla \
-                unit 6 subset"
-         | _ ->
-             err a.espan
-               (Printf.sprintf
-                  "a value of type %s cannot be printed with {} in \
-                   sla unit 6"
-                  (ty_name ty)))
+  let lowered =
+    List.map
+      (fun a ->
+         let r = lower_fmt_arg ctx env a in
+         (match r with
+          | `Bool _ -> ctx.need_print_bool <- true
+          | `I64 _ -> ctx.need_print_i64 <- true
+          | `U64 _ -> ctx.need_print_u64 <- true
+          | `Str _ -> ());
+         r)
+      args
   in
-  let lowered = List.map lower_fmt_arg args in
   let queue = ref lowered in
   let next_arg () =
     match !queue with
@@ -1707,7 +1992,7 @@ and lower_call ctx env ~expected (e : expr) name args =
     in
     (match args with
      | [] ->
-         err e.espan "println takes at least one argument in sla unit 6"
+         err e.espan "println takes at least one argument in sla unit 7"
      | [ { edesc = Call ("format", fargs); _ } ] ->
          (match fargs with
           | { edesc = String_lit fmt; _ } :: rest ->
@@ -1716,7 +2001,7 @@ and lower_call ctx env ~expected (e : expr) name args =
           | _ ->
               err e.espan
                 "format(...) takes a string literal format as its \
-                 first argument in sla unit 6");
+                 first argument in sla unit 7");
          (Imm "0", Prim Sa_types.Void)
      | [ arg ] ->
          ctx.need_print_extern <- true;
@@ -1739,13 +2024,16 @@ and lower_call ctx env ~expected (e : expr) name args =
           | _ ->
               err fmt_arg.espan
                 "println format string must be a string literal in \
-                 sla unit 6");
+                 sla unit 7");
          (Imm "0", Prim Sa_types.Void))
   end else if name = "format" then begin
-    err e.espan
-      "format(...) as a value is not in the sla unit 6 subset \
-       (computed strings are a later unit; use format(...) directly \
-       as println's argument)"
+    match args with
+    | { edesc = String_lit fmt; _ } :: rest ->
+        lower_format_value ctx env e fmt rest
+    | _ ->
+        err e.espan
+          "format(...) takes a string literal format as its \
+           first argument in sla unit 7"
   end else if name = "str_eq" then begin
     (match args with
      | [ a; b ] ->
@@ -1759,7 +2047,7 @@ and lower_call ctx env ~expected (e : expr) name args =
          (Reg r, Prim Sa_types.I1)
      | _ ->
          err e.espan
-           "str_eq takes exactly two string arguments in sla unit 6")
+           "str_eq takes exactly two string arguments in sla unit 7")
   end else if name = "len" then begin
     (match args with
      | [ a ] ->
@@ -1782,8 +2070,8 @@ and lower_call ctx env ~expected (e : expr) name args =
                 (wrap ctx e.espan (Reg len_text) ty, Prim ty)
           | _ ->
               err a.espan
-                "len(...) takes an array or a string in sla unit 6")
-     | _ -> err e.espan "len takes exactly one argument in sla unit 6")
+                "len(...) takes an array or a string in sla unit 7")
+     | _ -> err e.espan "len takes exactly one argument in sla unit 7")
   end else if name = "panic" then begin
     (match args with
      | [ code ] ->
@@ -1798,14 +2086,14 @@ and lower_call ctx env ~expected (e : expr) name args =
                    "panic code must be an integer, got %s" (ty_name ty)));
          emit_terminator ctx (Printf.sprintf "panic(%s)" (operand_text opnd));
          (Imm "0", Prim Sa_types.I32)
-     | _ -> err e.espan "panic takes exactly one argument in sla unit 6")
+     | _ -> err e.espan "panic takes exactly one argument in sla unit 7")
   end else begin
     match Hashtbl.find_opt ctx.sigs name with
     | None ->
         err e.espan
           (Printf.sprintf
              "call to undefined function '%s' (not defined in this \
-              program; sla unit 6 resolves imports sa_std/fmt.sai, \
+              program; sla unit 7 resolves imports sa_std/fmt.sai, \
               sa_std/io/print.sai, sa_std/string.sa)"
              name)
     | Some f -> lower_user_call ctx env e f args None
@@ -1838,13 +2126,41 @@ and lower_binary ctx env ~expected (e : expr) op a b =
           err x.espan
             (Printf.sprintf
                "struct '%s' values cannot be used in binary \
-                operations in sla unit 6"
+                operations in sla unit 7"
                sname)
       | _ -> ()
     in
     agg_check a;
     agg_check b
   end;
+  (* String concatenation: [+] over two strings builds a
+     computed string (the referee's [str_concat] surface).
+     One string operand with a non-string other is a loud
+     error, not arithmetic. *)
+  let concat =
+    if op = Add then
+      match (static_ty ctx env a, static_ty ctx env b) with
+      | Some (Prim Sa_types.Ptr), Some (Prim Sa_types.Ptr) -> true
+      | Some (Prim Sa_types.Ptr), _ | _, Some (Prim Sa_types.Ptr) ->
+          err e.espan
+            "string concatenation needs two strings (the other \
+             operand is not a string)"
+      | _ -> false
+    else false
+  in
+  if concat then begin
+    let (ta, la) = string_operand ctx env a in
+    let (tb, lb) = string_operand ctx env b in
+    let maxlen =
+      match
+        (string_static_maxlen ctx env a, string_static_maxlen ctx env b)
+      with
+      | Some x, Some y -> Some (x + y)
+      | _ -> None
+    in
+    lower_computed_pieces ctx e.espan
+      [ `Arg (`Str (ta, la)); `Arg (`Str (tb, lb)) ] maxlen
+  end else
   match op with
   | And | Or -> lower_logical ctx env e op a b
   | Eq | Ne
@@ -2031,6 +2347,35 @@ and string_static_maxlen ctx env (e : expr) : int option =
           (List.fold_left
              (fun acc m -> max acc (Option.value m ~default:0))
              0 maxima)
+  | Call ("format", { edesc = String_lit fmt; _ } :: args) ->
+      let pieces = parse_format e.espan fmt in
+      let holes =
+        List.fold_left
+          (fun acc p -> match p with `Hole -> acc + 1 | `Text _ -> acc)
+          0 pieces
+      in
+      if holes <> List.length args then None
+      else begin
+        let text_total =
+          List.fold_left
+            (fun n p ->
+               match p with `Text s -> n + String.length s | `Hole -> n)
+            0 pieces
+        in
+        let arg_maxima = List.map (fmt_arg_maxlen ctx env) args in
+        if List.exists (fun m -> m = None) arg_maxima then None
+        else
+          Some
+            (List.fold_left
+               (fun n m -> n + Option.value m ~default:0)
+               text_total arg_maxima)
+      end
+  | Binary (Add, a, b) ->
+      (match
+         (string_static_maxlen ctx env a, string_static_maxlen ctx env b)
+       with
+       | Some x, Some y -> Some (x + y)
+       | _ -> None)
   | _ -> None
 
 (* Copy the string [(text, len_text)] into buffer [buf]: unrolled
@@ -2066,9 +2411,15 @@ and copy_string_into ctx buf (text, len_text) =
       emit ctx (Printf.sprintf "%s = ptr_add %s, %s" p1 src i_slot);
       let b = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = load %s+0 as u8" b p1);
+      (* Release the interior pointers before the back edge: a
+         [ptr_add] on a heap base is not ephemeral, so a still
+         live interior register would trap RegisterRedefinition
+         on the next iteration. *)
+      emit ctx (Printf.sprintf "!%s" p1);
       let p2 = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = ptr_add %s, %s" p2 buf i_slot);
       emit ctx (Printf.sprintf "store %s+0, %s as u8" p2 b);
+      emit ctx (Printf.sprintf "!%s" p2);
       let nxt = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = add %s, 1" nxt i_slot);
       emit ctx (Printf.sprintf "%s = %s" i_slot nxt);
@@ -2174,11 +2525,11 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
               | None ->
                   err e.espan
                     "string-valued if branches must be string literals \
-                     or string variables in sla unit 6")
+                     or string variables in sla unit 7")
          | _ ->
              err e.espan
                "string-valued if branches must be string literals or \
-                string variables in sla unit 6")
+                string variables in sla unit 7")
     | _ -> 1
   in
   let result = make_result_slot ctx e.espan result_ty string_buf_size in
@@ -2564,7 +2915,7 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
         if List.exists (fun m -> m = None) maxima then
           err e.espan
             "string-valued match arms must end with string \
-             literals or string variables in sla unit 6";
+             literals or string variables in sla unit 7";
         List.fold_left
           (fun acc m -> max acc (Option.value m ~default:1))
           1 maxima
@@ -2669,7 +3020,7 @@ and lower_switch ctx env (e : expr) scrut cases : operand * ty =
   (match defaults with
    | [] ->
        err e.espan
-         "switch without a default arm is not in the sla unit 6 \
+         "switch without a default arm is not in the sla unit 7 \
           subset (the referee grammar requires default)"
    | [ _ ] -> ()
    | _ -> err e.espan "switch has more than one default arm");
@@ -2924,14 +3275,14 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
            err e.espan
              (Printf.sprintf
                 "field assignment on a value of type %s; only \
-                 structs have fields in sla unit 6"
+                 structs have fields in sla unit 7"
                 (ty_name ty))
        | None ->
            let (_home, bty) = aggregate_home ctx env base in
            err e.espan
              (Printf.sprintf
                 "field assignment on a value of type %s; only \
-                 structs have fields in sla unit 6"
+                 structs have fields in sla unit 7"
                 (ty_name bty)))
   | Index (target, idx) ->
       let (home, elem, n) = lower_array_value ctx env target in
@@ -2940,7 +3291,7 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
   | _ ->
       err e.espan
         "assignment target must be a variable, a field path, or \
-         an array index in sla unit 6"
+         an array index in sla unit 7"
 
 and lower_stmts ctx env stmts =
   let rec go env = function
@@ -2950,6 +3301,35 @@ and lower_stmts ctx env stmts =
         if diverged then (env', true) else go env' rest
   in
   go env stmts
+
+(* Return a string value through the caller-allocated (ptr,
+   len) pair home ([__sla_str_out]).  Durable bytes ([&const]
+   blobs, string parameters, heap copies) pass by pointer;
+   frame-local buffers (computed strings, [if]/[match] copy
+   buffers, field loads) are copied to a heap [alloc] first so
+   the returned pointer outlives this frame. *)
+and lower_string_return ctx env (e : expr) =
+  let out =
+    match ctx.cur_out with
+    | Some o -> o
+    | None ->
+        err e.espan
+          "internal: string return without an out-parameter home"
+  in
+  let (text, len_text) = string_operand ctx env e in
+  let text =
+    if Hashtbl.find_opt ctx.str_durable text = Some true then text
+    else begin
+      let hb = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = alloc %s" hb len_text);
+      copy_string_into ctx hb (text, len_text);
+      Hashtbl.replace ctx.str_durable hb true;
+      hb
+    end
+  in
+  emit ctx (Printf.sprintf "store %s+0, %s as ptr" out text);
+  emit ctx (Printf.sprintf "store %s+8, %s as u64" out len_text);
+  emit_terminator ctx "return"
 
 and lower_stmt ctx env (s : stmt) : env * bool =
   match s.sdesc with
@@ -2976,16 +3356,21 @@ and lower_stmt ctx env (s : stmt) : env * bool =
        | Prim Sa_types.Void -> err s.sspan "cannot bind a void value"
        | Prim Sa_types.Ptr ->
            (* String binding: the env reg is the string ptr operand
-              text itself (a [&SLA_STR_n] const or an if-expression
-              ptr register); no SA instruction materialises it.
-              An if-expression value was already lowered above, so
-              reuse its operand instead of lowering it twice. *)
+              text itself (a [&SLA_STR_n] const, an if-expression
+              ptr register, or a computed-string buffer); no SA
+              instruction materialises it.  The value was already
+              lowered above: when that lowering registered a
+              length for the operand (literals, variables, fields,
+              if/match buffers, computed strings, string calls),
+              reuse the operand instead of lowering the value a
+              second time (which would re-evaluate its arguments). *)
            let text =
-             match value.edesc with
-             | If_expr _ -> operand_text opnd
-             | _ ->
-                 let (text, _len) = string_operand ctx env value in
-                 text
+             let t = operand_text opnd in
+             if Hashtbl.mem ctx.str_lens t then t
+             else begin
+               let (text, _len) = string_operand ctx env value in
+               text
+             end
            in
            ((name, (text, ty, false)) :: env, false)
        | Array_ty (elem, n) ->
@@ -3076,7 +3461,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                      err s.sspan
                        (Printf.sprintf
                           "compound assignment to '%s' of type %s is \
-                           not in the sla unit 6 subset (compound \
+                           not in the sla unit 7 subset (compound \
                            assignment needs an integer variable, \
                            field, or array element)"
                           name (ty_name ty)))
@@ -3152,7 +3537,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                      if ctx.loops <> [] then
                        err s.sspan
                          "assignment to a string variable inside a \
-                          loop is not in the sla unit 6 subset";
+                          loop is not in the sla unit 7 subset";
                      let (text, _len) = string_operand ctx env value in
                      ((name, (text, ty, false)) :: env, false)
                  | Prim t ->
@@ -3199,7 +3584,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
              err s.sspan
                "assignment target must be rooted at a variable \
                 (fields of temporaries such as call results \
-                cannot be assigned) in sla unit 6";
+                cannot be assigned) in sla unit 7";
            let (addr, fty, miss) = resolve_place ctx env place in
            (match compound with
             | None ->
@@ -3235,7 +3620,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                      err s.sspan
                        (Printf.sprintf
                           "compound assignment to a place of type \
-                           %s is not in the sla unit 6 subset \
+                           %s is not in the sla unit 7 subset \
                            (compound assignment needs an integer \
                            field or array element)"
                           (ty_name fty))));
@@ -3253,7 +3638,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
        | _ ->
            err s.sspan
              "assignment target must be a variable, a field path, \
-              or an array index in sla unit 6")
+              or an array index in sla unit 7")
   | Return value ->
       (match (value, ctx.cur_ret) with
        | None, Prim Sa_types.Void -> emit_terminator ctx "return"
@@ -3276,6 +3661,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                   (ty_name sty) (ty_name ret));
            copy_aggregate ctx s.sspan out src ret;
            emit_terminator ctx "return"
+       | Some e, Prim Sa_types.Ptr -> lower_string_return ctx env e
        | Some e, Prim ret ->
            let (opnd, ty) = lower_expr ctx env ~expected:(Some (Prim ret)) e in
            let opnd = coerce ctx s.sspan opnd ty (Prim ret) in
@@ -3283,7 +3669,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            emit_terminator ctx (Printf.sprintf "return %s" (operand_text wrapped))
        | Some _, Array_ty _ ->
            err s.sspan
-             "array return values are not in the sla unit 6 subset");
+             "array return values are not in the sla unit 7 subset");
       (env, true)
   | Expr_stmt e ->
       let (_opnd, _ty) = lower_expr ctx env ~expected:None e in
@@ -3408,7 +3794,7 @@ let lower_func ctx (f : func_decl) =
    | Prim t -> check_lowerable_ty f.fspan t
    | Array_ty _ ->
        err f.fspan
-         "array return values are not in the sla unit 6 subset"
+         "array return values are not in the sla unit 7 subset"
    | Struct_ty _ | Enum_ty _ -> ());
   List.iter
     (fun (p : param) ->
@@ -3417,24 +3803,38 @@ let lower_func ctx (f : func_decl) =
        | Array_ty (elem, _) -> check_array_elem f.fspan elem
        | Struct_ty _ | Enum_ty _ -> ())
     f.params;
+  (if f.fname = "main" && f.ret_ty = Prim Sa_types.Ptr then
+     err f.fspan
+       "main must return an integer in sla unit 7 \
+        (a string-returning main is outside the subset)");
   ctx.cur_ret <- f.ret_ty;
   ctx.cur_fname <- f.fname;
   let agg_ret = is_aggregate_ty f.ret_ty in
-  ctx.cur_out <- (if agg_ret then Some "__sla_out" else None);
+  let str_ret = f.ret_ty = Prim Sa_types.Ptr in
+  ctx.cur_out <-
+    (if agg_ret then Some "__sla_out"
+     else if str_ret then Some "__sla_str_out"
+     else None);
   let sa_ret_name =
     match f.ret_ty with
+    | Prim Sa_types.Ptr -> "void"
     | Prim t -> prim_name t
     | _ -> "void"
   in
   let param_text =
     String.concat ", "
-      ((if agg_ret then [ "__sla_out: ptr" ] else [])
-       @ List.map
+      ((if agg_ret then [ "__sla_out: ptr" ]
+        else if str_ret then [ "__sla_str_out: ptr" ]
+        else [])
+       @ List.concat_map
            (fun (p : param) ->
               match p.pty with
-              | Prim t -> Printf.sprintf "%s: %s" p.pname (prim_name t)
+              | Prim Sa_types.Ptr ->
+                  [ Printf.sprintf "&%s: ptr" p.pname;
+                    Printf.sprintf "%s__sla_len: u64" p.pname ]
+              | Prim t -> [ Printf.sprintf "%s: %s" p.pname (prim_name t) ]
               | Array_ty _ | Struct_ty _ | Enum_ty _ ->
-                  Printf.sprintf "%s: ptr" p.pname)
+                  [ Printf.sprintf "%s: ptr" p.pname ])
            f.params)
   in
   if f.is_extern then begin
@@ -3442,7 +3842,11 @@ let lower_func ctx (f : func_decl) =
      | Struct_ty _ | Enum_ty _ ->
          err f.fspan
            "extern fn struct/enum return values are not in the \
-            sla unit 6 subset"
+            sla unit 7 subset"
+     | Prim Sa_types.Ptr ->
+         err f.fspan
+           "extern fn string return values are not in the sla \
+            unit 7 subset (the ptr+len pair has no extern surface)"
      | _ -> ());
     List.iter
       (fun (p : param) ->
@@ -3450,11 +3854,16 @@ let lower_func ctx (f : func_decl) =
          | Array_ty _ ->
              err f.fspan
                "extern fn array parameters are not in the sla \
-                unit 6 subset"
+                unit 7 subset"
          | Struct_ty _ | Enum_ty _ ->
              err f.fspan
                "extern fn struct/enum parameters are not in the \
-                sla unit 6 subset"
+                sla unit 7 subset"
+         | Prim Sa_types.Ptr ->
+             err f.fspan
+               "extern fn string parameters are not in the sla \
+                unit 7 subset (the ptr+len pair has no extern \
+                surface)"
          | Prim _ -> ())
       f.params;
     Buffer.add_string ctx.out
@@ -3478,6 +3887,15 @@ let lower_func ctx (f : func_decl) =
                in
                copy_aggregate ctx f.fspan home p.pname p.pty;
                (p.pname, (home, p.pty, true))
+           | Prim Sa_types.Ptr ->
+               (* String parameter: the borrowed ptr plus its
+                  hidden length parameter.  The bytes belong to
+                  the caller and outlive this frame, so the
+                  pointer is durable (returnable as-is). *)
+               Hashtbl.replace ctx.str_lens p.pname
+                 (p.pname ^ "__sla_len");
+               Hashtbl.replace ctx.str_durable p.pname true;
+               (p.pname, (p.pname, p.pty, false))
            | _ -> (p.pname, (p.pname, p.pty, false)))
         f.params
     in
@@ -3501,6 +3919,7 @@ let lower_func ctx (f : func_decl) =
                  (ty_name sty) (ty_name ret));
           copy_aggregate ctx t.espan out src ret;
           emit_terminator ctx "return"
+      | Some t, Prim Sa_types.Ptr -> lower_string_return ctx env' t
       | Some t, Prim ret when ret <> Sa_types.Void ->
           let (opnd, ty) = lower_expr ctx env' ~expected:(Some (Prim ret)) t in
           let opnd = coerce ctx t.espan opnd ty (Prim ret) in
@@ -3546,13 +3965,18 @@ let lower_test ctx (t : test_decl) =
   if not diverged then emit_terminator ctx "return";
   Buffer.add_char ctx.out '\n'
 
-(* Referee stdlib import surfaces the unit-5 subset implements:
-   [fmt.sai] (format surface), [io/print.sai] (println surface)
-   and [string.sa] (string surface; the subset's string builtins
-   are [str_eq] and string [println]).  Any other [@import] path
+(* Referee stdlib import surfaces the subset implements:
+   [fmt.sai] and [string_format.sa] (the [format] surface, as
+   [println] argument and as a computed-string value),
+   [io/print.sai] (println surface), [string.sa] (string
+   surface; the subset's string builtins are [str_eq] and
+   string [println]) and [core/slice.sa] (the [len] surface
+   over strings and arrays).  Symbols beyond the subset still
+   reject loudly at their use site.  Any other [@import] path
    is unresolved and rejected loudly, naming the path. *)
 let resolved_imports =
-  [ "sa_std/fmt.sai"; "sa_std/io/print.sai"; "sa_std/string.sa" ]
+  [ "sa_std/fmt.sai"; "sa_std/io/print.sai"; "sa_std/string.sa";
+    "sa_std/string_format.sa"; "sa_std/core/slice.sa" ]
 
 let lower_program (prog : program) : string =
   let (structs, enums) = build_layouts prog in
@@ -3611,7 +4035,7 @@ let lower_program (prog : program) : string =
            if not (List.mem path resolved_imports) then
              err span
                (Printf.sprintf
-                  "import \"%s\" is not resolved in sla unit 6 \
+                  "import \"%s\" is not resolved in sla unit 7 \
                    (resolved imports: %s); symbols from unresolved \
                    imports are outside the subset"
                   path (String.concat ", " resolved_imports))
@@ -3626,9 +4050,10 @@ let lower_program (prog : program) : string =
       str_info = Hashtbl.create 16;
     str_lens = Hashtbl.create 16;
     str_maxlen = Hashtbl.create 16;
+    str_durable = Hashtbl.create 16;
       need_print_extern = false; need_str_eq_helper = false;
       need_print_i64 = false; need_print_u64 = false;
-      need_print_bool = false; loops = [] }
+      need_print_bool = false; need_str_build = false; loops = [] }
   in
   List.iter
     (fun d ->
@@ -3656,14 +4081,17 @@ let lower_program (prog : program) : string =
     if ctx.need_print_i64 then string_const ctx "-" else ""
   in
   let true_const =
-    if ctx.need_print_bool then string_const ctx "true" else ""
+    if ctx.need_print_bool || ctx.need_str_build then string_const ctx "true"
+    else ""
   in
   let false_const =
-    if ctx.need_print_bool then string_const ctx "false" else ""
+    if ctx.need_print_bool || ctx.need_str_build then
+      string_const ctx "false"
+    else ""
   in
   let head = Buffer.create 1024 in
   Buffer.add_string head
-    "// generated by ocaml-sci sla frontend unit 6 (sla -> sa)\n";
+    "// generated by ocaml-sci sla frontend unit 7 (sla -> sa)\n";
   if ctx.need_print_extern then
     Buffer.add_string head
       "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n\n";
@@ -3775,5 +4203,97 @@ let lower_program (prog : program) : string =
           L_PB_F:\n\
          \    call @sa_print_bytes(%s, 5)\n\
          \    return\n\n"
+         true_const false_const);
+  if ctx.need_str_build then
+    Buffer.add_string head
+      (Printf.sprintf
+         "@__sla_copy_bytes(dst: ptr, &src: ptr, len: u64) -> void:\n\
+          L_ENTRY:\n\
+         \    i = 0 as u64\n\
+         \    jmp L_CB_COND\n\
+          L_CB_COND:\n\
+         \    done = eq i, len\n\
+         \    br done -> L_CB_END, L_CB_BODY\n\
+          L_CB_BODY:\n\
+         \    ps = ptr_add src, i\n\
+         \    b = load ps+0 as u8\n\
+         \    !ps\n\
+         \    pd = ptr_add dst, i\n\
+         \    store pd+0, b as u8\n\
+         \    !pd\n\
+         \    i = add i, 1\n\
+         \    jmp L_CB_COND\n\
+          L_CB_END:\n\
+         \    return\n\n\
+          @__sla_u64_len(v: u64) -> u64:\n\
+          L_ENTRY:\n\
+         \    q = udiv v, 10\n\
+         \    more = ne q, 0\n\
+         \    br more -> L_UL_REC, L_UL_ONE\n\
+          L_UL_REC:\n\
+         \    n = call @__sla_u64_len(q)\n\
+         \    n2 = add n, 1\n\
+         \    return n2\n\
+          L_UL_ONE:\n\
+         \    return 1\n\n\
+          @__sla_i64_len(v: i64) -> u64:\n\
+          L_ENTRY:\n\
+         \    neg = slt v, 0\n\
+         \    br neg -> L_IL_NEG, L_IL_MAG\n\
+          L_IL_NEG:\n\
+         \    v = neg v\n\
+         \    m = v as u64\n\
+         \    n = call @__sla_u64_len(m)\n\
+         \    n2 = add n, 1\n\
+         \    return n2\n\
+          L_IL_MAG:\n\
+         \    m = v as u64\n\
+         \    n = call @__sla_u64_len(m)\n\
+         \    return n\n\n\
+          @__sla_write_u64(dst: ptr, off: u64, v: u64) -> u64:\n\
+          L_ENTRY:\n\
+         \    q = udiv v, 10\n\
+         \    r = urem v, 10\n\
+         \    more = ne q, 0\n\
+         \    br more -> L_WU_REC, L_WU_EMIT\n\
+          L_WU_REC:\n\
+         \    o2 = call @__sla_write_u64(dst, off, q)\n\
+         \    off = add o2, 0\n\
+         \    jmp L_WU_EMIT\n\
+          L_WU_EMIT:\n\
+         \    p = ptr_add dst, off\n\
+         \    d = add r, 48\n\
+         \    store p+0, d as u8\n\
+         \    !p\n\
+         \    o3 = add off, 1\n\
+         \    return o3\n\n\
+          @__sla_write_i64(dst: ptr, off: u64, v: i64) -> u64:\n\
+          L_ENTRY:\n\
+         \    neg = slt v, 0\n\
+         \    br neg -> L_WI_NEG, L_WI_MAG\n\
+          L_WI_NEG:\n\
+         \    p = ptr_add dst, off\n\
+         \    store p+0, 45 as u8\n\
+         \    !p\n\
+         \    off = add off, 1\n\
+         \    v = neg v\n\
+         \    jmp L_WI_MAG\n\
+          L_WI_MAG:\n\
+         \    m = v as u64\n\
+         \    o2 = call @__sla_write_u64(dst, off, m)\n\
+         \    return o2\n\n\
+          @__sla_write_bool(dst: ptr, off: u64, v: i1) -> u64:\n\
+          L_ENTRY:\n\
+         \    br v -> L_WB_T, L_WB_F\n\
+          L_WB_T:\n\
+         \    p = ptr_add dst, off\n\
+         \    call @__sla_copy_bytes(p, %s, 4)\n\
+         \    o2 = add off, 4\n\
+         \    return o2\n\
+          L_WB_F:\n\
+         \    p = ptr_add dst, off\n\
+         \    call @__sla_copy_bytes(p, %s, 5)\n\
+         \    o2 = add off, 5\n\
+         \    return o2\n\n"
          true_const false_const);
   Buffer.contents head ^ Buffer.contents ctx.out

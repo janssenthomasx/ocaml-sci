@@ -280,10 +280,66 @@ constructs or unresolved imports, 0 test-fail.
   cases verbatim (498 checks); full-corpus scan 429/925 pass
   (unit 5: 396), 0 test-failures.
 
+## Unit 7 — computed strings (muse 60498)
+
+- `format(fmt, args...)` is a value: it builds a computed
+  string in a `stack_alloc` buffer sized by the runtime
+  length (text pieces immediate, integer decimal lengths from
+  generated `__sla_i64_len`/`__sla_u64_len` helpers, string
+  lengths from the operands), then fills it left to right
+  (`__sla_write_i64`/`__sla_write_u64`/`__sla_write_bool`/
+  `__sla_copy_bytes`). Arguments evaluate first, in referee
+  order. The format string must still be a literal; `{}` holes
+  over int/bool/string arguments; floats, arrays and
+  aggregates in holes stay loudly rejected. `println(format(...))`
+  keeps the direct print path.
+- Template literals desugar to `format(...)` in the parser,
+  mirroring the referee: `` `sum=${x + y}` `` becomes
+  `format("sum={}", x + y)`; `\${` and `` \` `` resolve in the
+  parser, other escapes follow string rules, literal braces
+  are doubled for the synthesized format string, and a
+  template without interpolation degrades to a plain string
+  literal. Nested templates work through the same path.
+- `+` over two strings concatenates (the referee `str_concat`
+  surface); string+non-string is a loud error.
+- String parameters (`string`, `String` and `ptr` spellings):
+  a borrowed ptr plus a hidden `u64` length parameter.
+  String returns travel through a caller-allocated
+  (ptr, len) pair home passed first, like aggregate
+  out-homes, so `len(get())`, `str_eq(get(), ...)` and
+  `return format(...)` all work (148/69/175).
+- Ownership: a computed string is a frame-local buffer
+  (ptr + runtime length slot, the same shape as `if`/`match`
+  string values). Bytes that must outlive the frame — stored
+  into an aggregate field or returned — are copied to a heap
+  `alloc` first, unless already durable (`@const` literals,
+  string parameters, earlier heap copies). Let-binding
+  aliases the buffer, matching literal behaviour.
+  `if`/`match` branches ending in computed strings size their
+  copy buffer from the static maximum (text + 20 per integer
+  hole + 5 per bool + string-argument maxima); a branch whose
+  maximum is not statically computable (e.g. a format over a
+  string parameter, or a string-returning call) stays loudly
+  rejected in branch position.
+- Imports: `sa_std/string_format.sa` and `sa_std/core/slice.sa`
+  resolve (the format and `len` surfaces); unsupported symbols
+  still reject at their use sites.
+- Still loudly rejected: string indexing, float format
+  arguments, computed strings as `switch`/`match`
+  scrutinees, extern string parameters/returns (the ptr+len
+  pair has no extern surface), string-returning `main`,
+  string assignment inside loops (pre-existing subset rule).
+- Tests: `test/test_sla.ml` unit-7 section (50 cases);
+  referee differential (`sla-differential-unit7.py`): 57 core
+  basic demos + 2 rosetta demos stdout-asserted, 374 wide,
+  lexer arm, negative probes, referee `tests/` cases
+  (500 checks); full-corpus scan 431/925 pass (unit 6: 429),
+  0 test-failures. `94_nested_tpl`, `148_call_len`,
+  `69_serializer` and `175_thiserror_macro_derive` flip to
+  full passes.
+
 ## Next units (planned)
 
-7. Computed strings: `format(...)` as a value + template
-   literals (runtime buffers, ownership); then `94_nested_tpl`.
 8. `Vec` surface (resolves `sa_std/vec.sa`); top-level `const`.
 9. Float arithmetic; casts (`as`).
 10. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.

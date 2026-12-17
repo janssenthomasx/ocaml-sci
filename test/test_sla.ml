@@ -1,4 +1,4 @@
-(* ocaml-sci SLA frontend tests (units 1-6).
+(* ocaml-sci SLA frontend tests (units 1-7).
 
    Pure stdlib harness in the same style as test_sci.ml.  Coverage:
    lexer parity with the referee lexer tests (numeric separators,
@@ -387,7 +387,7 @@ let test_frontend () =
     "for range bounds must be integers";
   expect_sla_error "reject float value"
     "fn main() -> i32 { let x = 1.5; return 0; }"
-    "not in the sla unit 6 subset";
+    "not in the sla unit 7 subset";
   expect_sla_error "reject println non-string"
     "fn main() -> i32 { println(42); return 0; }"
     "string";
@@ -397,18 +397,11 @@ let test_frontend () =
   expect_sla_error "reject str_eq non-string"
     "fn main() -> i32 { if str_eq(\"a\", 1) { return 1; }; return 0; }"
     "string";
-  expect_sla_error "reject string concat"
-    "fn main() -> i32 { let s = \"a\" + \"b\"; return 0; }"
-    "arithmetic";
+  (* String concatenation, parameters and returns are unit-7
+     positives (see test_unit7). *)
   expect_sla_error "reject string equality operator"
     "fn main() -> i32 { if \"a\" == \"a\" { return 1; }; return 0; }"
     "str_eq";
-  expect_sla_error "reject string parameter"
-    "fn f(s: string) -> i32 { return 0; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 6 subset";
-  expect_sla_error "reject string return"
-    "fn f() -> string { return \"x\"; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 6 subset";
   expect_sla_error "reject undefined call"
     "fn main() -> i32 { nosuchfn(1); return 0; }"
     "undefined function";
@@ -420,7 +413,7 @@ let test_frontend () =
     "fn main() -> i32 { let x: i32 = true; return x; }" "annotated";
   expect_sla_error "reject borrow param"
     "fn f(&x: i32) -> i32 { return x; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 6 subset"
+    "not in the sla unit 7 subset"
 
 (* ------------------------------------------------------------------ *)
 (* Unit 4: @import resolution and format println                      *)
@@ -541,13 +534,9 @@ let test_unit4 () =
     "unmatched";
   expect_sla_error "reject float format arg"
     "fn main() -> i32 { println(\"{}\", 1.5); return 0; }"
-    "not in the sla unit 6 subset";
-  expect_sla_error "reject format as value"
-    "fn main() -> i32 { if str_eq(format(\"{}\", 1), \"1\") { return 1; }; return 0; }"
-    "format(...) as a value";
-  expect_sla_error "reject format let bound"
-    "fn main() -> i32 { let s = format(\"{}\", 1); println(s); return 0; }"
-    "format(...) as a value";
+    "not in the sla unit 7 subset";
+  (* [format(...)] as a value is a unit-7 positive (see
+     test_unit7). *)
   expect_sla_error "reject nonliteral format string"
     "fn main() -> i32 { let f = \"{}\"; println(f, 1); return 0; }"
     "string literal";
@@ -798,7 +787,7 @@ let test_unit5 () =
     "rooted at a variable";
   expect_sla_error "reject array format arg"
     "fn main() -> i32 { let a = [1, 2]; println(\"{}\", a); return 0; }"
-    "arrays cannot be printed";
+    "arrays cannot be formatted";
   expect_sla_error "reject array param length mismatch"
     "fn f(v: [int; 3]) -> int { return v[0]; } \
      fn main() -> i32 { let a = [1, 2]; return f(a); }"
@@ -1284,6 +1273,242 @@ let test_unit6 () =
     "@import \"sa_std/io/print.sai\" fn main() -> i32 { let v = Vec::new(); return 0; }"
     "cannot be resolved"
 
+(* ------------------------------------------------------------------ *)
+(* Unit 7: computed strings (format values, templates, concat,      *)
+(* string parameters and returns)                                     *)
+(* ------------------------------------------------------------------ *)
+
+let test_unit7 () =
+  (* format(...) as a value. *)
+  expect_run_stdout "format let bound print"
+    "fn main() -> i32 { let s = format(\"n={}\", 42); println(s); return 0; }"
+    0 "n=42\n";
+  expect_run "format str_eq"
+    "fn main() -> i32 { if str_eq(format(\"{}{}\", \"a\", 1), \"a1\") { return 1; }; return 0; }"
+    1;
+  expect_run "format len"
+    "fn main() -> i32 { return len(format(\"x={}\", 123)); }"
+    5;
+  expect_run_stdout "format bool arg"
+    "fn main() -> i32 { println(format(\"b={} {}\", true, false)); return 0; }"
+    0 "b=true false\n";
+  expect_run "format negative and i64 min"
+    "fn main() -> i32 { let m: i64 = 0 - 9223372036854775807 - 1; \
+       if !str_eq(format(\"{}\", 0 - 42), \"-42\") { return 1; }; \
+       if !str_eq(format(\"{}\", m), \"-9223372036854775808\") { return 2; }; \
+       return 0; }"
+    0;
+  expect_run "format u64 max"
+    "fn main() -> i32 { let u: u64 = 18446744073709551615; \
+       if str_eq(format(\"{}\", u), \"18446744073709551615\") { return 1; }; \
+       return 0; }"
+    1;
+  expect_run_stdout "format nested computed arg"
+    "fn main() -> i32 { println(format(\"[{}]\", format(\"{}\", 7))); return 0; }"
+    0 "[7]\n";
+  expect_run "format empty and brace escapes"
+    "fn main() -> i32 { if len(format(\"\")) != 0 { return 1; }; \
+       if !str_eq(format(\"{{}}\"), \"{}\") { return 2; }; return 0; }"
+    0;
+  expect_run_stdout "format arg evaluation order"
+    "fn f() -> i32 { println(\"f\"); return 1; } \
+     fn g() -> i32 { println(\"g\"); return 2; } \
+     fn main() -> i32 { println(format(\"{}{}\", f(), g())); return 0; }"
+    0 "f\ng\n12\n";
+  expect_run_stdout "format value in println hole"
+    "fn main() -> i32 { println(\"<{}>\", format(\"v{}\", 3)); return 0; }"
+    0 "<v3>\n";
+  (* Template literals (94_nested_tpl shapes). *)
+  expect_run_stdout "template basic 94"
+    "fn main() -> i32 { let x = 3; let y = 4; \
+       let s = `sum=${x + y} prod=${x * y}`; println(\"{}\", s); \
+       println(format(\"sum={}, prod={}\", x + y, x * y)); return 0; }"
+    0 "sum=7 prod=12\nsum=7, prod=12\n";
+  expect_run "template no interp braces literal"
+    "fn main() -> i32 { let s = `plain {text}`; \
+       if str_eq(s, \"plain {text}\") { return 1; }; return 0; }"
+    1;
+  expect_run "template escapes"
+    "fn main() -> i32 { let a = `x\\${y}z`; \
+       if !str_eq(a, \"x${y}z\") { return 1; }; \
+       let b = `p\\`q`; if !str_eq(b, \"p`q\") { return 2; }; \
+       let c = `l\\nr`; if len(c) != 3 { return 3; }; return 0; }"
+    0;
+  expect_run_stdout "template nested"
+    "fn main() -> i32 { let x = 3; println(`outer ${`inner ${x}`}`); return 0; }"
+    0 "outer inner 3\n";
+  expect_run_stdout "template mixed interps"
+    "fn main() -> i32 { let s = \"mid\"; println(`[${s}:${true}:${0 - 5}]`); return 0; }"
+    0 "[mid:true:-5]\n";
+  expect_tests_pass "template test shape 94"
+    "@test \"t94\"() { let x = 3; let y = 4; \
+       let s = `sum=${x + y} prod=${x * y}`; \
+       if !str_eq(s, \"sum=7 prod=12\") { panic(9401); }; \
+       if !str_eq(format(\"sum={}, prod={}\", x + y, x * y), \"sum=7, prod=12\") { panic(9402); }; }"
+    1;
+  (* Concatenation. *)
+  expect_run_stdout "concat literals and vars"
+    "fn main() -> i32 { let a = \"ab\"; let s = a + \"cd\" + \"ef\"; \
+       println(s); return len(s); }"
+    6 "abcdef\n";
+  expect_run "concat computed and empty"
+    "fn main() -> i32 { let s = format(\"{}\", 1) + \"x\" + \"\"; \
+       if str_eq(s, \"1x\") { return 1; }; return 0; }"
+    1;
+  (* String parameters. *)
+  expect_run_stdout "string param greet"
+    "fn greet(name: string) -> i32 { println(\"hi {}\", name); return len(name); } \
+     fn main() -> i32 { return greet(\"bob\"); }"
+    3 "hi bob\n";
+  expect_run "string param computed arg"
+    "fn show(s: string) -> i32 { return len(s); } \
+     fn main() -> i32 { return show(format(\"q{}\", 8)); }"
+    2;
+  expect_run_stdout "string param ptr annotation 175"
+    "fn config_error_message(path: ptr) -> String { \
+       return format(\"invalid config: {}\", path); } \
+     fn main() -> i32 { let err = config_error_message(\"oops\"); \
+       println(\"{}\", err); return 0; }"
+    0 "invalid config: oops\n";
+  (* String returns. *)
+  expect_run "string return literal 148"
+    "fn get() -> ptr { return \"hi\"; } \
+     fn main() -> i32 { if len(get()) != 2 { return 1; }; \
+       if !str_eq(get(), \"hi\") { return 2; }; return 0; }"
+    0;
+  expect_run_stdout "string return computed 69"
+    "fn serializer_json() -> String { \
+       let json = format(\"{{\\\"id\\\":{}}}\", 7); return json; } \
+     fn main() -> i32 { let json = serializer_json(); \
+       println(\"{}\", json); return 0; }"
+    0 "{\"id\":7}\n";
+  expect_run "string return param passthrough"
+    "fn id(s: string) -> string { return s; } \
+     fn main() -> i32 { if str_eq(id(\"zz\"), \"zz\") { return 1; }; return 0; }"
+    1;
+  expect_run "string return branches"
+    "fn pick(c: bool) -> string { \
+       if c { return format(\"y{}\", 1); }; return \"no\"; } \
+     fn main() -> i32 { if !str_eq(pick(true), \"y1\") { return 1; }; \
+       if !str_eq(pick(false), \"no\") { return 2; }; return 0; }"
+    0;
+  expect_run "string return tail expr"
+    "fn f() -> string { format(\"t{}\", 9) } \
+     fn main() -> i32 { if str_eq(f(), \"t9\") { return 1; }; return 0; }"
+    1;
+  expect_run_stdout "string call result in format hole"
+    "fn get() -> string { return format(\"g{}\", 4); } \
+     fn main() -> i32 { println(\"<{}>\", get()); return 0; }"
+    0 "<g4>\n";
+  (* Computed strings in aggregates, branches and loops. *)
+  expect_run_stdout "struct string field computed"
+    "struct S { msg: string } \
+     fn main() -> i32 { let s = S { msg: format(\"m{}\", 5) }; \
+       println(s.msg); return 0; }"
+    0 "m5\n";
+  expect_run "struct returned with computed field"
+    "struct S { msg: string } \
+     fn mk() -> S { return S { msg: format(\"v{}\", 3) }; } \
+     fn main() -> i32 { if str_eq(mk().msg, \"v3\") { return 1; }; return 0; }"
+    1;
+  expect_run_stdout "if expr computed branch"
+    "fn main() -> i32 { let c = true; \
+       let s = if c { format(\"a{}\", 1) } else { \"bb\" }; println(s); \
+       let t = if !c { format(\"a{}\", 1) } else { \"bb\" }; println(t); \
+       return 0; }"
+    0 "a1\nbb\n";
+  expect_run_stdout "match computed arm"
+    "enum E { A, B } \
+     fn main() -> i32 { let e = E::B; \
+       let s = match e { E::A => { format(\"a{}\", 1) }, E::B => { \"b\" } }; \
+       println(s); return 0; }"
+    0 "b\n";
+  expect_run_stdout "computed string in loop"
+    "fn main() -> i32 { let i = 0; \
+       while i < 3 { let s = format(\"i={}\", i); println(s); i += 1; } \
+       return 0; }"
+    0 "i=0\ni=1\ni=2\n";
+  expect_run_stdout "computed string aliasing"
+    "fn main() -> i32 { let a = format(\"x{}\", 1); let b = a; \
+       println(a); println(b); \
+       if str_eq(a, b) { return 1; }; return 0; }"
+    1 "x1\nx1\n";
+  expect_run_stdout "impl assoc string return"
+    "struct G { n: i32 } \
+     impl G { fn mk() -> string { return format(\"g{}\", 1); } } \
+     fn main() -> i32 { println(G::mk()); return 0; }"
+    0 "g1\n";
+  expect_run_stdout "impl method string param return"
+    "struct G { n: i32 } \
+     impl G { fn greet(self, who: string) -> string { \
+       return format(\"hi {}\", who); } } \
+     fn main() -> i32 { let g = G { n: 0 }; println(g.greet(\"al\")); \
+       return 0; }"
+    0 "hi al\n";
+  (* Negatives: outside the computed-string subset, loudly. *)
+  expect_sla_error "reject format nonliteral fmt as value"
+    "fn main() -> i32 { let f = \"{}\"; let s = format(f, 1); return 0; }"
+    "string literal";
+  expect_sla_error "reject format hole mismatch as value"
+    "fn main() -> i32 { let s = format(\"{} {}\", 1); return 0; }"
+    "placeholder";
+  expect_sla_error "reject format no args"
+    "fn main() -> i32 { let s = format(); return 0; }"
+    "string literal";
+  expect_sla_error "reject format float arg as value"
+    "fn main() -> i32 { let s = format(\"{}\", 1.5); return 0; }"
+    "float";
+  expect_sla_error "reject template float interp"
+    "fn main() -> i32 { let s = `x=${1.5}`; return 0; }"
+    "float";
+  expect_sla_error "reject template array interp"
+    "fn main() -> i32 { let a = [1, 2]; let s = `x=${a}`; return 0; }"
+    "arrays cannot be formatted";
+  expect_sla_error "reject format array arg as value"
+    "fn main() -> i32 { let a = [1, 2]; let s = format(\"{}\", a); return 0; }"
+    "arrays cannot be formatted";
+  expect_sla_error "reject format struct arg"
+    "struct P { x: i32 } fn main() -> i32 { let p = P { x: 1 }; \
+     let s = format(\"{}\", p); return 0; }"
+    "cannot be formatted";
+  expect_sla_error "reject concat string int"
+    "fn main() -> i32 { let s = \"a\" + 1; return 0; }"
+    "concatenation needs two strings";
+  expect_sla_error "reject concat int string"
+    "fn main() -> i32 { let s = 1 + \"a\"; return 0; }"
+    "concatenation needs two strings";
+  expect_sla_error "reject computed in arithmetic"
+    "fn main() -> i32 { let x = format(\"{}\", 1) * 2; return 0; }"
+    "arithmetic";
+  expect_sla_error "reject computed switch scrutinee"
+    "fn main() -> i32 { switch format(\"{}\", 1) { default => { return 1; } } return 0; }"
+    "switch scrutinee";
+  expect_sla_error "reject computed match scrutinee"
+    "fn main() -> i32 { let x = match format(\"{}\", 1) { _ => { 1 } }; return x; }"
+    "match scrutinee";
+  expect_sla_error "reject extern string param"
+    "extern fn f(s: string) -> i32; fn main() -> i32 { return 0; }"
+    "extern fn string parameters";
+  expect_sla_error "reject extern string return"
+    "extern fn f() -> string; fn main() -> i32 { return 0; }"
+    "extern fn string return";
+  expect_sla_error "reject main string return"
+    "fn main() -> string { return \"x\"; }"
+    "main must return an integer";
+  expect_sla_error "reject string index"
+    "fn main() -> i32 { let s = \"abc\"; return s[0]; }"
+    "array";
+  expect_sla_error "reject computed assign in loop"
+    "fn main() -> i32 { let s = \"a\"; let i = 0; \
+       while i < 1 { s = format(\"{}\", i); i += 1; } return 0; }"
+    "inside a loop";
+  expect_sla_error "reject unterminated template"
+    "fn main() -> i32 { let s = `abc; return 0; }"
+    "unterminated template";
+  expect_sla_error "reject template bad escape"
+    "fn main() -> i32 { let s = `a\\qb`; return 0; }"
+    "unsupported template escape"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -1295,5 +1520,6 @@ let () =
       test_unit4 ();
       test_unit5 ();
       test_unit6 ();
+      test_unit7 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1

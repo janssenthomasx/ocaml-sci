@@ -11,7 +11,7 @@
    collects the program's struct/enum names so struct literals
    and named types parse unambiguously (the referee parser
    keeps the same registry).  Constructs outside the subset
-   fail with a named "not in sla unit 6 subset" error at the
+   fail with a named "not in sla unit 7 subset" error at the
    offending token. *)
 
 open Sla_ast
@@ -68,7 +68,7 @@ let expect_ident st what =
            (Sla_lexer.describe (cur st)))
 
 let unsupported st what =
-  err st (what ^ " is not in the sla unit 6 subset")
+  err st (what ^ " is not in the sla unit 7 subset")
 
 (* Decode a raw string lexeme (quotes included).  Only the escapes
    the unit-1 surface needs; anything else is a loud error. *)
@@ -105,7 +105,7 @@ let prim_of_name = function
   | "f32" -> Some Sa_types.F32 | "f64" | "float" -> Some Sa_types.F64
   | "bool" -> Some Sa_types.I1
   | "void" -> Some Sa_types.Void
-  | "ptr" | "string" -> Some Sa_types.Ptr
+  | "ptr" | "string" | "String" -> Some Sa_types.Ptr
   | _ -> None
 
 let ty_of_name st name =
@@ -114,7 +114,7 @@ let ty_of_name st name =
   | None ->
       err st
         (Printf.sprintf
-           "type '%s' is not in the sla unit 6 subset (integer/bool/void types; string/ptr only as string literal values)"
+           "type '%s' is not in the sla unit 7 subset (integer/bool/void types; string/ptr only as string literal values)"
            name)
 
 (* Array length: a plain decimal literal (underscores allowed).
@@ -132,7 +132,7 @@ let parse_array_len st =
        | _ ->
            err st
              (Printf.sprintf
-                "array length '%s' is not in the sla unit 6 subset \
+                "array length '%s' is not in the sla unit 7 subset \
                  (decimal length 0..8192)"
                 lexeme))
   | _ ->
@@ -158,7 +158,7 @@ let parse_ty st =
                   err st
                     (Printf.sprintf
                        "type '%s' is not declared in this program \
-                        (sla unit 6 types are integer/bool/void, \
+                        (sla unit 7 types are integer/bool/void, \
                         fixed arrays, and declared struct/enum \
                         types)"
                        name)))
@@ -338,7 +338,7 @@ and parse_postfix st =
          | _ ->
              err st
                "call target must be a function name, a method, or \
-                a Type::name associated function in sla unit 6")
+                a Type::name associated function in sla unit 7")
     | _ -> e
   in
   loop (parse_primary st)
@@ -372,7 +372,7 @@ and parse_field_inits st ~allow_update =
         if not allow_update then
           err st
             "struct update (..base) is only allowed in struct \
-             literals in sla unit 6";
+             literals in sla unit 7";
         advance st;
         update := Some (parse_expr st);
         ignore (accept_sym st Sla_lexer.Comma);
@@ -503,12 +503,107 @@ and parse_primary st =
   | Sla_lexer.Keyword "if" -> parse_if st
   | Sla_lexer.Keyword "match" -> parse_match st
   | Sla_lexer.Keyword "switch" -> parse_switch st
+  | Sla_lexer.Template_start -> parse_template st
   | Sla_lexer.Invalid ->
       err st (Printf.sprintf "invalid character '%s'" (cur st).Sla_lexer.lexeme)
   | _ ->
       err st
         (Printf.sprintf "expected an expression, found %s"
            (Sla_lexer.describe (cur st)))
+
+(* Template literal: desugared to [format(...)] at parse time,
+   mirroring the referee parser.  Text chunks decode the
+   template-only escapes [\${] and [\`] plus the regular string
+   escapes; [{]/[}] are doubled for the synthesized format
+   string.  A template without interpolation degrades to a
+   plain string literal. *)
+and parse_template st =
+  let sp = span st in
+  advance st;
+  let fmt = Buffer.create 32 in
+  let plain = Buffer.create 32 in
+  let args = ref [] in
+  let add_text raw =
+    let n = String.length raw in
+    let rec go i =
+      if i < n then begin
+        match raw.[i] with
+        | '\\' ->
+            if i + 1 >= n then begin
+              Buffer.add_char fmt '\\';
+              Buffer.add_char plain '\\';
+              go (i + 1)
+            end else if raw.[i + 1] = '$' && i + 2 < n && raw.[i + 2] = '{'
+            then begin
+              Buffer.add_string fmt "${";
+              Buffer.add_string plain "${";
+              go (i + 3)
+            end else begin
+              let c =
+                match raw.[i + 1] with
+                | '`' -> '`'
+                | 'n' -> '\n'
+                | 't' -> '\t'
+                | 'r' -> '\r'
+                | '0' -> '\000'
+                | '\\' -> '\\'
+                | '"' -> '"'
+                | '\'' -> '\''
+                | c ->
+                    err st
+                      (Printf.sprintf "unsupported template escape '\\%c'" c)
+              in
+              (match c with
+               | '{' -> Buffer.add_string fmt "{{"
+               | '}' -> Buffer.add_string fmt "}}"
+               | _ -> Buffer.add_char fmt c);
+              Buffer.add_char plain c;
+              go (i + 2)
+            end
+        | '{' ->
+            Buffer.add_string fmt "{{";
+            Buffer.add_char plain '{';
+            go (i + 1)
+        | '}' ->
+            Buffer.add_string fmt "}}";
+            Buffer.add_char plain '}';
+            go (i + 1)
+        | c ->
+            Buffer.add_char fmt c;
+            Buffer.add_char plain c;
+            go (i + 1)
+      end
+    in
+    go 0
+  in
+  let rec loop () =
+    match kind st with
+    | Sla_lexer.Template_string raw ->
+        advance st;
+        add_text raw;
+        loop ()
+    | Sla_lexer.Template_interp ->
+        advance st;
+        let e = parse_expr st in
+        expect_sym st Sla_lexer.R_brace "'}' after template interpolation";
+        Buffer.add_string fmt "{}";
+        args := e :: !args;
+        loop ()
+    | Sla_lexer.Template_end -> advance st
+    | Sla_lexer.Invalid -> err st "unterminated template literal"
+    | _ ->
+        err st
+          (Printf.sprintf "expected template text, found %s"
+             (Sla_lexer.describe (cur st)))
+  in
+  loop ();
+  match List.rev !args with
+  | [] -> { edesc = String_lit (Buffer.contents plain); espan = sp }
+  | args ->
+      let fmt_expr =
+        { edesc = String_lit (Buffer.contents fmt); espan = sp }
+      in
+      { edesc = Call ("format", fmt_expr :: args); espan = sp }
 
 and parse_if st =
   let sp = span st in
@@ -581,7 +676,7 @@ and parse_pattern st =
            else
              err st
                (Printf.sprintf
-                  "match pattern '%s' is not in the sla unit 6 \
+                  "match pattern '%s' is not in the sla unit 7 \
                    subset (patterns are Enum::Variant with \
                    optional payload bindings, or _)"
                   name))
@@ -639,7 +734,7 @@ and parse_switch st =
           | _ ->
               err st
                 "switch patterns must be integer literals, \
-                 Enum::Variant, or default in sla unit 6"
+                 Enum::Variant, or default in sla unit 7"
         in
         ignore psp;
         expect_sym st Sla_lexer.Fat_arrow "'=>' after switch pattern";
@@ -648,7 +743,7 @@ and parse_switch st =
           | Sla_lexer.Symbol Sla_lexer.L_brace -> parse_block st
           | _ ->
               err st
-                "switch case bodies must be blocks in sla unit 6"
+                "switch case bodies must be blocks in sla unit 7"
         in
         cases := { spat; sbody = body } :: !cases;
         ignore (accept_sym st Sla_lexer.Comma);
@@ -714,7 +809,7 @@ and parse_block st =
               | _ ->
                   err st
                     "assignment target must be a variable, a field \
-                     path, or an array index in sla unit 6")
+                     path, or an array index in sla unit 7")
          | None ->
              if accept_sym st Sla_lexer.Semicolon then begin
                stmts := { sdesc = Expr_stmt e; sspan = e.espan } :: !stmts;
@@ -890,7 +985,7 @@ let parse_discriminant st =
         err st
           (Printf.sprintf
              "hexadecimal enum discriminant '%s' is not in the \
-              sla unit 6 subset (decimal discriminants)"
+              sla unit 7 subset (decimal discriminants)"
              lexeme);
       let digits = Buffer.create n in
       let rec go i =
@@ -1080,7 +1175,7 @@ let parse_decl st =
        | Sla_lexer.Ident other ->
            err st
              (Printf.sprintf
-                "@%s declarations are not in the sla unit 6 subset" other)
+                "@%s declarations are not in the sla unit 7 subset" other)
        | _ ->
            err st
              (Printf.sprintf "expected a declaration after '@', found %s"
@@ -1111,7 +1206,7 @@ let parse_decl st =
   | Sla_lexer.Keyword kw ->
       err st
         (Printf.sprintf
-           "'%s' declarations are not in the sla unit 6 subset" kw)
+           "'%s' declarations are not in the sla unit 7 subset" kw)
   | Sla_lexer.Invalid ->
       err st (Printf.sprintf "invalid character '%s'" (cur st).Sla_lexer.lexeme)
   | _ ->
