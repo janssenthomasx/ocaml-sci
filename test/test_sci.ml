@@ -17619,6 +17619,131 @@ let test_pf_buffer_recycling () =
    grow/reserve release old blocks, writer result survives
    writer_free.  DOM tree nodes remain owned by handles (child
    handles outlive root free, interp semantics) -- not recycled yet. *)
+
+(* net addr/list bump migration: addr/list/clone via core allocator,
+   addr_free/list_free really release (list_free frees inner addr),
+   clone survives list_free, double list_free is a no-op 0.  ASM
+   churn exceeds the 256MiB arena if blocks are not recycled. *)
+let test_net_addr_list_recycling () =
+  let src n =
+    prelude
+    ^ "@const H1 = utf8:\"127.0.0.1\"\n\
+       @extern sa_std_net_to_socket_addr_list(&host: ptr, host_len: u64, port: u32, &out_handle: ptr) -> i32\n\
+       @extern sa_std_net_addr_list_next(list: u64, &out_ok: ptr, &out_addr: ptr) -> i32\n\
+       @extern sa_std_net_addr_list_free(list: u64) -> i32\n\
+       @extern sa_net_addr_free(addr: u64) -> i32\n\
+       @extern sa_net_addr_port(addr: u64) -> u32\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \032\032\032\032slot = stack_alloc 8\n\
+       \032\032\032\032lslot = alloc 8\n\
+       \032\032\032\032okslot = alloc 8\n\
+       \032\032\032\032aslot = alloc 8\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_H:\n\
+       \032\032\032\032i = load slot+0 as u64\n"
+    ^ Printf.sprintf "       done = uge i, %d\n" n
+    ^ "       br done -> L_M, L_B\n\
+       L_B:\n\
+       \032\032\032\032r = call @sa_std_net_to_socket_addr_list(&H1, 9, 80, &lslot)\n\
+       \032\032\032\032lst = load lslot+0 as u64\n\
+       \032\032\032\032r2 = call @sa_std_net_addr_list_next(lst, &okslot, &aslot)\n\
+       \032\032\032\032okv = load okslot+0 as u64\n\
+       \032\032\032\032addr = load aslot+0 as u64\n\
+       \032\032\032\032f = call @sa_std_net_addr_list_free(lst)\n\
+       \032\032\032\032port = call @sa_net_addr_port(addr)\n\
+       \032\032\032\032f2 = call @sa_net_addr_free(addr)\n\
+       \032\032\032\032bad = add r, r2\n\
+       \032\032\032\032bad2 = add f, f2\n\
+       \032\032\032\032ok1 = eq okv, 1\n\
+       \032\032\032\032ok2 = eq port, 80\n\
+       \032\032\032\032ok3 = eq bad, 0\n\
+       \032\032\032\032ok4 = eq bad2, 0\n\
+       \032\032\032\032all1 = and ok1, ok2\n\
+       \032\032\032\032all2 = and ok3, ok4\n\
+       \032\032\032\032all = and all1, all2\n\
+       \032\032\032\032br all -> L_OK1, L_ERR\n\
+       L_OK1:\n\
+       \032\032\032\032i2 = add i, 1\n\
+       \032\032\032\032store slot+0, i2 as u64\n\
+       \032\032\032\032!all\n\
+       \032\032\032\032!all1\n\
+       \032\032\032\032!all2\n\
+       \032\032\032\032!ok1\n\
+       \032\032\032\032!ok2\n\
+       \032\032\032\032!ok3\n\
+       \032\032\032\032!ok4\n\
+       \032\032\032\032!bad\n\
+       \032\032\032\032!bad2\n\
+       \032\032\032\032!f2\n\
+       \032\032\032\032!port\n\
+       \032\032\032\032!f\n\
+       \032\032\032\032!addr\n\
+       \032\032\032\032!okv\n\
+       \032\032\032\032!r2\n\
+       \032\032\032\032!lst\n\
+       \032\032\032\032!r\n\
+       \032\032\032\032!i2\n\
+       \032\032\032\032!i\n\
+       \032\032\032\032!done\n\
+       \032\032\032\032jmp L_H\n\
+       L_M:\n\
+       \032\032\032\032!i\n\
+       \032\032\032\032!done\n\
+       \032\032\032\032r = call @sa_std_net_to_socket_addr_list(&H1, 9, 80, &lslot)\n\
+       \032\032\032\032lst = load lslot+0 as u64\n\
+       \032\032\032\032f = call @sa_std_net_addr_list_free(lst)\n\
+       \032\032\032\032f2 = call @sa_std_net_addr_list_free(lst)\n\
+       \032\032\032\032f3 = call @sa_std_net_addr_list_free(12345)\n\
+       \032\032\032\032c1 = eq r, 0\n\
+       \032\032\032\032c2 = eq f, 0\n\
+       \032\032\032\032c3 = eq f2, 0\n\
+       \032\032\032\032c4 = eq f3, 0\n\
+       \032\032\032\032c5 = and c1, c2\n\
+       \032\032\032\032c6 = and c3, c4\n\
+       \032\032\032\032c7 = and c5, c6\n\
+       \032\032\032\032br c7 -> L_OK, L_ERR\n\
+       L_OK:\n\
+       \032\032\032\032call @sa_print_bytes(&OK_MSG, 3)\n\
+       \032\032\032\032return 0\n\
+       L_ERR:\n\
+       \032\032\032\032call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \032\032\032\032return 1\n"
+  in
+  expect_run "net addr list recycling interp" (src 1000) 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" (src 600000) in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "netasm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "net.s" in
+     let opath = Filename.concat dir "net.o" in
+     let bpath = Filename.concat dir "net" in
+     let outpath = Filename.concat dir "out" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s"
+            opath spath bpath opath bpath outpath)
+     in
+     let out =
+       try
+         let ic = open_in outpath in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "net addr list recycling asm" (build = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" build out)
+   with e -> report "net addr list recycling asm" false (Printexc.to_string e))
+
 let test_json_buffer_writer_recycling () =
   let src n =
     prelude
@@ -28430,6 +28555,7 @@ let () =
   test_tls_shaped_mtls ();
   test_f4_bump_recycling ();
   test_pf_buffer_recycling ();
+  test_net_addr_list_recycling ();
   test_json_buffer_writer_recycling ();
   test_heap_meta_hardening ();
   test_cons_heap ();
