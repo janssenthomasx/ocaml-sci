@@ -207,3 +207,15 @@ local-file imports, no pkg/plugin/LLVM/WASM trust surface).
   frees session + inbuf/send/recv/hostkey/sftp/channel buffers,
   channel inbuf grow frees the old block. Other raw-bump helper
   families (net/tls/json descriptors) remain for later slices.
+- SSH strict-KEX (Terrapin): dual route advertises
+  kex-strict-c/s-v00@openssh.com; peer-strict initial kex rejects
+  ignore/debug/unimplemented/ext-info before NEWKEYS (including
+  junk before KEXINIT, interp), guessed-packet type checked,
+  NEWKEYS length checked (interp), send/recv seq reset at
+  NEWKEYS. Raw-client injection test dual route + non-strict
+  control. 535 passed.
+- M1 DNS TC/TCP: four ASM resolver clones retry truncated UDP
+  answers over TCP to the same nameserver (2s sock timeouts,
+  length-prefixed query/response, id/QR revalidated, response
+  cap 2048 into the existing parse buffer). Fake UDP+TCP server
+  tc case in dns validate. Remaining: recv-window loop.

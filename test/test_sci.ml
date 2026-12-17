@@ -14037,6 +14037,38 @@ mode=sys.argv[1]
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
 s.bind(('127.0.0.1',0))
 port=s.getsockname()[1]
+if mode=='tc':
+    import threading
+    t=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+    t.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+    t.bind(('127.0.0.1',port)); t.listen(4); t.settimeout(15)
+    def serve_tcp():
+        for _ in range(4):
+            try:
+                c,_=t.accept()
+            except Exception:
+                break
+            c.settimeout(15)
+            try:
+                hdr=b''
+                while len(hdr)<2:
+                    d=c.recv(2-len(hdr))
+                    if not d: raise Exception('eof')
+                    hdr+=d
+                ln=struct.unpack('>H',hdr)[0]
+                q=b''
+                while len(q)<ln:
+                    d=c.recv(ln-len(q))
+                    if not d: raise Exception('eof')
+                    q+=d
+                question=q[12:]
+                ans=rr(b'\xc0\x0c',1,socket.inet_aton('1.2.3.4'))
+                resp=q[:2]+struct.pack('>HHHHH',0x8180,1,1,0,0)+question+ans
+                c.sendall(struct.pack('>H',len(resp))+resp)
+            except Exception:
+                pass
+            c.close()
+    threading.Thread(target=serve_tcp,daemon=True).start()
 print(port,flush=True)
 s.settimeout(15)
 def name(n):
@@ -14070,7 +14102,10 @@ for _ in range(6):
         an=2
         ans=(rr(name('evil.test'),1,socket.inet_aton('6.6.6.6'))
              +rr(b'\xc0\x0c',1,socket.inet_aton('1.2.3.4')))
-    resp=q[:2]+struct.pack('>HHHHH',0x8180,qd,an,0,0)+ques+ans
+    if mode=='tc':
+        resp=q[:2]+struct.pack('>HHHHH',0x8380,1,0,0,0)+question
+    else:
+        resp=q[:2]+struct.pack('>HHHHH',0x8180,qd,an,0,0)+ques+ans
     # sandbox seccomp blocks unconnected UDP sendto; connected send works.
     # Rebind per query so retry attempts from new source ports are heard.
     s.connect(addr)
@@ -14174,6 +14209,7 @@ L_N:
         ("badqtype", 1, "err\n");
         ("qd0", 1, "err\n");
         ("badowner", 1, "err\n");
+        ("tc", 0, "1.2.3.4ok\n");
       ]
     in
     let fails =
