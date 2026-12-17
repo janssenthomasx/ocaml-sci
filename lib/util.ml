@@ -1,5 +1,54 @@
 (* Small string/list helpers shared by the pipeline stages. *)
 
+(* Tail-recursive list traversals for whole-file-scale lists.
+   OCaml 4.14 Stdlib List.map/mapi/filter/filter_map/concat_map/map2
+   and (@) recurse once per element, so a ~180k-line .sa overflows
+   the default 8MiB stack in the flattener (komodo report 60702).
+   These preserve element order and left-to-right evaluation. *)
+let map f xs = List.rev (List.rev_map f xs)
+
+let mapi f xs =
+  let rec go i acc = function
+    | [] -> List.rev acc
+    | x :: r -> go (i + 1) (f i x :: acc) r
+  in
+  go 0 [] xs
+
+let filter p xs =
+  let rec go acc = function
+    | [] -> List.rev acc
+    | x :: r -> go (if p x then x :: acc else acc) r
+  in
+  go [] xs
+
+let filter_map f xs =
+  let rec go acc = function
+    | [] -> List.rev acc
+    | x :: r ->
+        (match f x with Some y -> go (y :: acc) r | None -> go acc r)
+  in
+  go [] xs
+
+let concat_map f xs =
+  let rec go acc = function
+    | [] -> List.rev acc
+    | x :: r -> go (List.rev_append (f x) acc) r
+  in
+  go [] xs
+
+let map2 f xs ys =
+  let rec go acc xs ys =
+    match (xs, ys) with
+    | [], [] -> List.rev acc
+    | x :: xr, y :: yr -> go (f x y :: acc) xr yr
+    | _ -> invalid_arg "Util.map2"
+  in
+  go [] xs ys
+
+let append xs ys = List.rev_append (List.rev xs) ys
+
+let concat xss = concat_map (fun xs -> xs) xss
+
 let starts_with s prefix =
   let n = String.length prefix in
   String.length s >= n && String.sub s 0 n = prefix
@@ -118,8 +167,11 @@ let drop n xs =
   go n xs
 
 let take n xs =
-  let rec go n xs = if n <= 0 then [] else match xs with [] -> [] | x :: r -> x :: go (n - 1) r in
-  go n xs
+  let rec go n acc xs =
+    if n <= 0 then List.rev acc
+    else match xs with [] -> List.rev acc | x :: r -> go (n - 1) (x :: acc) r
+  in
+  go n [] xs
 
 let is_ident_start c =
   (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c = '_'

@@ -68,7 +68,7 @@ let read_file_lines path =
   in
   close_in ic;
   let raw_lines = Util.split_on_char '\n' content in
-  List.mapi
+  Util.mapi
     (fun i s ->
        let s =
          let n = String.length s in
@@ -104,7 +104,7 @@ let dirname path =
 let env_list name =
   match Sys.getenv_opt name with
   | None -> []
-  | Some v -> List.filter (fun s -> s <> "") (Util.split_on_char ':' v)
+  | Some v -> Util.filter (fun s -> s <> "") (Util.split_on_char ':' v)
 
 let resolve_import ~from_file ~extra_paths path =
   (* Mirrors sci pkg/resolver.zig resolveRelativeImport: try
@@ -149,10 +149,10 @@ let resolve_import ~from_file ~extra_paths path =
     else None
   in
   let attempts =
-    List.concat_map
+    Util.concat_map
       (fun base -> match find_with_stripping base path with Some c -> [ c ] | None -> [])
       bases
-    @ List.concat_map
+    @ Util.concat_map
         (fun b ->
            let p1 =
              match find_with_stripping b path with Some c -> [ c ] | None -> []
@@ -170,7 +170,7 @@ let resolve_import ~from_file ~extra_paths path =
     @ (* last resort: one-level sibling search under each std root's
          parent (plugin layout: sa_plugin_deno imports the bare
          "sa_http_client.sai" shipped by sa_plugin_http_client) *)
-    List.concat_map
+    Util.concat_map
       (fun base ->
          let parent = dirname base in
          let try_dir d =
@@ -180,7 +180,7 @@ let resolve_import ~from_file ~extra_paths path =
          let subs =
            try
              Array.to_list (Sys.readdir parent)
-             |> List.concat_map
+             |> Util.concat_map
                   (fun name ->
                      let d = Filename.concat parent name in
                      if Sys.is_directory d then try_dir d else [])
@@ -248,7 +248,7 @@ let rec collect_file ctx ~sidecar path =
     Hashtbl.replace ctx.visiting canon true;
     let sidecar_lines =
       if not sidecar && Util.ends_with path ".sa" then
-        List.concat_map
+        Util.concat_map
           (fun ext ->
              let sib = stem_of canon ^ ext in
              if Sys.file_exists sib then collect_file ctx ~sidecar:true sib
@@ -258,7 +258,7 @@ let rec collect_file ctx ~sidecar path =
     in
     let raw = read_file_lines canon in
     let lines =
-      List.concat_map
+      Util.concat_map
         (fun ln ->
            if is_import_line ln.text then begin
              let p = parse_import_path ln.text ~file:ln.file ~lineno:ln.lineno in
@@ -270,7 +270,7 @@ let rec collect_file ctx ~sidecar path =
     in
     Hashtbl.remove ctx.visiting canon;
     Hashtbl.replace ctx.seen canon true;
-    sidecar_lines @ lines
+    Util.append sidecar_lines lines
   end
 
 (* ---------------- forbidden syntax ---------------- *)
@@ -408,7 +408,7 @@ let collect_macros ctx lines =
            trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
              ~msg:"[MACRO] requires a name" ();
        | name :: params ->
-           let params = List.map strip_macro_param params in
+           let params = Util.map strip_macro_param params in
            let body = ref [] in
            let closed = ref false in
            incr i;
@@ -826,7 +826,7 @@ let parse_call_args ctx args_text ~file ~lineno =
   let args_text = String.trim args_text in
   if args_text = "" then []
   else
-    List.map
+    Util.map
       (fun raw ->
          let raw = String.trim raw in
          let mut_borrow = starts_word raw "&mut" in
@@ -1146,7 +1146,7 @@ let parse_store_like ctx rhs ~kind ~file ~lineno =
 
 let classify_assignment ctx ln lhs rhs =
   let file = ln.file and lineno = ln.lineno in
-  let lhs_names = List.map String.trim (Util.split_on_char ',' lhs) in
+  let lhs_names = Util.map String.trim (Util.split_on_char ',' lhs) in
   let rhs = String.trim rhs in
   let first_word =
     match Util.split_ws rhs with w :: _ -> w | [] -> ""
@@ -1356,7 +1356,7 @@ let classify_assignment ctx ln lhs rhs =
         String.sub r 1 (String.length r - 2)
       else r
     in
-    let operands = List.map String.trim (Util.split_top_level inner ',') in
+    let operands = Util.map String.trim (Util.split_top_level inner ',') in
     append_inst ctx ln (Va_op { what = "va_arg"; operands }) ln.text
   end
   else
@@ -1368,7 +1368,7 @@ let classify_assignment ctx ln lhs rhs =
          let arg_text = String.concat " " toks1 in
          let arg_toks =
            if String.trim arg_text = "" then []
-           else List.map String.trim (Util.split_top_level arg_text ',')
+           else Util.map String.trim (Util.split_top_level arg_text ',')
          in
          let target_ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
          let get idx =
@@ -1464,7 +1464,7 @@ let classify_direct ctx ln t =
         if not (Util.starts_with arrow_rest ">") then
           trap_at Trap.Forbidden_syntax ~file ~lineno ~msg:"br_null requires 'reg -> L_NULL, L_NOTNULL'" ();
         let labels_text = String.trim (String.sub arrow_rest 1 (String.length arrow_rest - 1)) in
-        let labels = List.map String.trim (Util.split_top_level labels_text ',') in
+        let labels = Util.map String.trim (Util.split_top_level labels_text ',') in
         (match labels with
          | [ a; b ] ->
              append_inst ctx ln
@@ -1485,7 +1485,7 @@ let classify_direct ctx ln t =
         if not (Util.starts_with arrow_rest ">") then
           trap_at Trap.Forbidden_syntax ~file ~lineno ~msg:"br requires 'cond -> L1, L2'" ();
         let labels_text = String.trim (String.sub arrow_rest 1 (String.length arrow_rest - 1)) in
-        let labels = List.map String.trim (Util.split_top_level labels_text ',') in
+        let labels = Util.map String.trim (Util.split_top_level labels_text ',') in
         (match labels with
          | [ a; b ] ->
              append_inst ctx ln
@@ -1532,7 +1532,7 @@ let classify_direct ctx ln t =
         String.sub rest 1 (String.length rest - 2)
       else rest
     in
-    let parts = List.map String.trim (Util.split_top_level inner ',') in
+    let parts = Util.map String.trim (Util.split_top_level inner ',') in
     let panic_code tok =
       match value_of_text ctx tok ~file ~lineno with
       | (Reg _ | Const_ref _ | Imm _ | Imm_u _) as v -> v
@@ -1579,7 +1579,7 @@ let classify_direct ctx ln t =
   end
   else if first_word = "transfer" then begin
     let rest = rest_of "transfer" in
-    let parts = List.map String.trim (Util.split_top_level rest ',') in
+    let parts = Util.map String.trim (Util.split_top_level rest ',') in
     (match parts with
      | [ c; v ] -> append_inst ctx ln (Transfer { container = c; value_reg = v }) ln.text
      | _ ->
@@ -1588,7 +1588,7 @@ let classify_direct ctx ln t =
   end
   else if first_word = "memcpy" || first_word = "memmove" then begin
     let rest = rest_of first_word in
-    let parts = List.map String.trim (Util.split_top_level rest ',') in
+    let parts = Util.map String.trim (Util.split_top_level rest ',') in
     (match parts with
      | [ d; s; n ] ->
          let body =
@@ -1604,7 +1604,7 @@ let classify_direct ctx ln t =
   end
   else if first_word = "memset" then begin
     let rest = rest_of "memset" in
-    let parts = List.map String.trim (Util.split_top_level rest ',') in
+    let parts = Util.map String.trim (Util.split_top_level rest ',') in
     (match parts with
      | [ d; v; n ] ->
          append_inst ctx ln
@@ -1615,7 +1615,7 @@ let classify_direct ctx ln t =
   end
   else if first_word = "wipe" then begin
     let rest = rest_of "wipe" in
-    let parts = List.map String.trim (Util.split_top_level rest ',') in
+    let parts = Util.map String.trim (Util.split_top_level rest ',') in
     (match parts with
      | [ pv; nv ] ->
          append_inst ctx ln
@@ -1635,7 +1635,7 @@ let classify_direct ctx ln t =
         String.sub rest 1 (String.length rest - 2)
       else rest
     in
-    let operands = List.map String.trim (Util.split_top_level inner ',') in
+    let operands = Util.map String.trim (Util.split_top_level inner ',') in
     append_inst ctx ln (Va_op { what = first_word; operands }) ln.text
   end
   else if t = "early_return" then
@@ -1780,7 +1780,7 @@ let rec classify_line ctx ln =
               String.sub lit (open_brace + 1) (close_brace - open_brace - 1)
             in
             let slots =
-              List.filter_map
+              Util.filter_map
                 (fun part ->
                    let part = String.trim part in
                    if part = "" then None
@@ -2008,7 +2008,7 @@ let subst_params_map text map =
   let names_sorted =
     List.sort
       (fun a b -> compare (String.length b) (String.length a))
-      (List.map fst map)
+      (Util.map fst map)
   in
   subst_params_sorted text map names_sorted
 
@@ -2040,7 +2040,7 @@ let raw_lhs_names t =
   else
     match String.index_opt t '=' with
     | Some i ->
-        List.map String.trim
+        Util.map String.trim
           (Util.split_on_char ',' (String.sub t 0 i))
     | None -> []
 
@@ -2070,7 +2070,7 @@ let hygiene_rename ctx ?(exclude = []) body_lines =
     body_lines;
   if Hashtbl.length rename_map = 0 then body_lines
   else
-    List.map
+    Util.map
       (fun raw ->
          let n = String.length raw in
          let b = Buffer.create n in
@@ -2251,35 +2251,35 @@ let rec emit_lines ctx ~depth lines =
                ~msg:"[REP n] expansion exceeds 10000000 expanded-line budget" ();
            for iter = 0 to count - 1 do
              let subst_lines =
-               List.map
+               Util.map
                  (fun bl ->
                     { bl with text = subst_params_map bl.text [ ("i", string_of_int iter) ] })
                  body
              in
              let renamed =
-               List.map
+               Util.map
                  (fun bl -> { bl with text = bl.text })
                  subst_lines
              in
              let renamed_texts =
                hygiene_rename ctx
                  ~exclude:
-                   (List.concat_map
+                   (Util.concat_map
                       (fun bl ->
                          let t = String.trim (Util.strip_comment bl.text) in
                          let lhs_list = raw_lhs_names t
                          in
-                         List.filter_map
+                         Util.filter_map
                            (fun nm ->
                               if Util.contains nm "%" then
                                 Some (subst_params_map nm [ ("i", string_of_int iter) ])
                               else None)
                            lhs_list)
                       renamed)
-                 (List.map (fun bl -> bl.text) renamed)
+                 (Util.map (fun bl -> bl.text) renamed)
              in
              let renamed_lines =
-               List.map2 (fun bl tx -> { bl with text = tx }) subst_lines renamed_texts
+               Util.map2 (fun bl tx -> { bl with text = tx }) subst_lines renamed_texts
              in
              emit_lines ctx ~depth:(depth + 1) renamed_lines
            done;
@@ -2338,7 +2338,7 @@ let rec emit_lines ctx ~depth lines =
            in
            let args =
              if arg_text = "" then []
-             else List.map String.trim (Util.split_top_level arg_text ',')
+             else Util.map String.trim (Util.split_top_level arg_text ',')
            in
            ignore arg_toks;
            let effective_name = if name = "CFG!" then "CFG" else name in
@@ -2589,10 +2589,10 @@ let rec emit_lines ctx ~depth lines =
                     mac.mparams
                 in
                 let subst_texts =
-                  List.map (fun b -> subst_params_sorted b bindings sorted_names) mac.mbody
+                  Util.map (fun b -> subst_params_sorted b bindings sorted_names) mac.mbody
                 in
                 let exclude =
-                  List.filter_map
+                  Util.filter_map
                     (fun (_p, v) ->
                        let v = String.trim v in
                        if Util.is_ident v then Some v else None)
@@ -2601,12 +2601,12 @@ let rec emit_lines ctx ~depth lines =
                   (* names constructed from %parameters (e.g.
                      [async_result_%id_%field]) are caller-visible
                      exports by design and must not be renamed *)
-                  List.concat_map
+                  Util.concat_map
                     (fun raw ->
                        let t = String.trim (Util.strip_comment raw) in
                        let lhs_list = raw_lhs_names t
                        in
-                       List.filter_map
+                       Util.filter_map
                          (fun nm ->
                             if Util.contains nm "%" then
                               Some (subst_params_map nm bindings)
@@ -2616,7 +2616,7 @@ let rec emit_lines ctx ~depth lines =
                 in
                 let renamed = hygiene_rename ctx ~exclude subst_texts in
                 let new_lines =
-                  List.map (fun tx -> { ln with text = tx }) renamed
+                  Util.map (fun tx -> { ln with text = tx }) renamed
                 in
                 emit_lines ctx ~depth:(depth + 1) new_lines;
                 incr i) end);
@@ -2685,7 +2685,7 @@ let parse_file ?(extra_paths = []) path =
 let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
   let raw_lines = Util.split_on_char '\n' source in
   let lines =
-    List.mapi
+    Util.mapi
       (fun i s ->
          let s =
            let n = String.length s in
@@ -2704,7 +2704,7 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
   let expanded =
-    List.concat_map
+    Util.concat_map
       (fun ln ->
          if is_import_line ln.text then begin
            let p = parse_import_path ln.text ~file:ln.file ~lineno:ln.lineno in

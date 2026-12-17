@@ -508,7 +508,7 @@ let do_call st fctx inst ~dst ~func ~args =
     | None when Util.starts_with func "sys_" ->
         { fid = -1; fname = func; fkind = External;
           params =
-            List.map
+            Util.map
               (fun a ->
                  { pname = "arg"; pty = I64; pcap = a.acap; pnominal = None })
               args;
@@ -1242,7 +1242,7 @@ let verify_func module_ fsig =
   let nregs = Array.length reg_names in
   let const_index = Hashtbl.create 16 in
   let const_names =
-    Array.of_list (List.map (fun c -> c.cname) module_.consts)
+    Array.of_list (Util.map (fun c -> c.cname) module_.consts)
   in
   Array.iteri (fun i n -> Hashtbl.replace const_index n i) const_names;
   let released_anywhere = Array.make nregs false in
@@ -1419,7 +1419,7 @@ let verify_func module_ fsig =
     let start = block_starts.(b) and stop = block_end b in
     let succ_blocks =
       (if stop > start then
-         List.map
+         Util.map
            (fun lname -> block_of_idx (Hashtbl.find labels lname))
            (successors fctx (stop - 1))
        else [])
@@ -1572,7 +1572,7 @@ let verify_func module_ fsig =
            else []
          in
          let succs =
-           List.map
+           Util.map
              (fun lname ->
                 let target_idx = Hashtbl.find labels lname in
                 (block_of_idx target_idx, target_idx, lname))
