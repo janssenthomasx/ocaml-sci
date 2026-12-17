@@ -272,7 +272,8 @@ ASM http retry 已对齐 (wrapper+once 分流, 双路 mock 计数一致)。dtls 
   1301+1302+1303 三广告可协商双路; HRR 重试
   (P-256/cookie) 双路已合入;
   已知差异: key_share 仅 x25519, TLS<=1.2 ciphers 名不校验不广告,
-  cert 对/session/grease 回 -1, ca_file 预检读首 64KiB
+  cert 对双路已真 (CertificateRequest 响应: 有证书发 Certificate+CV,
+  无证书/无合适 sigalg 发空 Certificate, 坏文件 -5); session/grease 回 -1
 
 ## 批次计划
 

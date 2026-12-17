@@ -9187,6 +9187,7 @@ type tls_client_cfg = {
   tcc_sigalgs : int list;
   tcc_groups : int list;
   tcc_bun : bool;
+  tcc_client_cert : Tls_server.ctx option;
   tcc_hello_ciphers : int list;
     (* cipher_suites field as advertised; bun lists all 17 BoringSSL
        ciphers while only the TLS 1.3 suites can be negotiated. *)
@@ -9558,6 +9559,7 @@ let tls13_handshake fd cfg =
   let certs_der = ref [] in
   let negotiated_alpn = ref "" in
   let cert_verify = ref None in
+  let cert_request = ref None in
   let server_finished = ref None in
   let th_before_cert_verify = ref "" in
   let process_handshake_messages () =
@@ -9625,6 +9627,46 @@ let tls13_handshake fd cfg =
               q := !q + 4 + el
             done
           end
+        end else if typ = 13 then begin
+          (* CertificateRequest: context vec8 + extensions vec16;
+             collect signature_algorithms (13) offered *)
+          if len < 3 then tls_fail (-5);
+          let ctx_len = Char.code body.[0] in
+          if 1 + ctx_len + 2 > len then tls_fail (-5);
+          let context = String.sub body 1 ctx_len in
+          let elen =
+            (Char.code body.[1 + ctx_len] lsl 8)
+            lor Char.code body.[2 + ctx_len]
+          in
+          if 3 + ctx_len + elen > len then tls_fail (-5);
+          let sigalgs = ref [] in
+          let q = ref (3 + ctx_len) in
+          let eend = 3 + ctx_len + elen in
+          while !q + 4 <= eend do
+            let etyp =
+              (Char.code body.[!q] lsl 8) lor Char.code body.[!q + 1]
+            in
+            let el =
+              (Char.code body.[!q + 2] lsl 8) lor Char.code body.[!q + 3]
+            in
+            if !q + 4 + el > eend then tls_fail (-5);
+            if etyp = 13 then begin
+              if el < 2 then tls_fail (-5);
+              let slen =
+                (Char.code body.[!q + 4] lsl 8)
+                lor Char.code body.[!q + 5]
+              in
+              if 2 + slen > el || slen mod 2 <> 0 then tls_fail (-5);
+              for i = 0 to slen / 2 - 1 do
+                sigalgs :=
+                  ((Char.code body.[!q + 6 + 2 * i] lsl 8)
+                   lor Char.code body.[!q + 7 + 2 * i])
+                  :: !sigalgs
+              done
+            end;
+            q := !q + 4 + el
+          done;
+          cert_request := Some (context, List.rev !sigalgs)
         end else if typ = 15 then begin
           th_before_cert_verify := th ();
           if len < 4 then tls_fail (-5);
@@ -9748,11 +9790,52 @@ let tls13_handshake fd cfg =
   let s_ap_secret =
     tls_expand_label2 hash block master_secret "s ap traffic" th_full hlen
   in
-  (* send client Finished under handshake write keys *)
+  (* client flight: Certificate (+ CertificateVerify) when the
+     server sent CertificateRequest, then Finished.  Empty
+     Certificate when no client cert is configured or no offered
+     sigalg fits the key.  App secrets above already used
+     th_full = CH..server Finished; Finished covers the client
+     Certificate/CV messages too. *)
+  let client_flight =
+    match !cert_request with
+    | None -> ""
+    | Some (context, offered) ->
+        let cert_msg, cv_msg =
+          match cfg.tcc_client_cert with
+          | Some ctx -> (
+              match Tls_server.negotiate_sigalg ctx offered with
+              | Some sigalg ->
+                  let cert_msg =
+                    Tls_server.build_client_certificate ~context
+                      (Tls_server.ctx_chain_ders ctx)
+                  in
+                  let th_cv =
+                    hash
+                      (String.concat ""
+                         (List.rev (cert_msg :: !transcript)))
+                  in
+                  (match
+                     Tls_server.build_client_certificate_verify ctx
+                       ~sigalg ~transcript_hash:th_cv
+                       ~rng:Tls_server.random_bytes
+                   with
+                   | Ok cv -> (cert_msg, cv)
+                   | Error _ -> tls_fail (-5))
+              | None ->
+                  (Tls_server.build_client_certificate ~context [], ""))
+          | None ->
+              (Tls_server.build_client_certificate ~context [], "")
+        in
+        transcript := cv_msg :: cert_msg :: !transcript;
+        cert_msg ^ cv_msg
+  in
+  let th_client_fin = th () in
   let c_finished_key =
     tls_expand_label2 hash block c_hs_secret "finished" "" hlen
   in
-  let c_verify_data = tls_hmac hash block c_finished_key th_full in
+  let c_verify_data =
+    tls_hmac hash block c_finished_key th_client_fin
+  in
   let c_finished_msg =
     "\x14"
     ^ String.make 1 (Char.chr (String.length c_verify_data lsr 16))
@@ -9760,7 +9843,8 @@ let tls13_handshake fd cfg =
     ^ c_verify_data
   in
   tls_write_all fd
-    (tls_encrypt_record suite hs_key_w hs_iv_w 0L 22 c_finished_msg);
+    (tls_encrypt_record suite hs_key_w hs_iv_w 0L 22
+       (client_flight ^ c_finished_msg));
   { t_fd = fd;
     t_dead = false;
     t_plain = "";
@@ -9871,6 +9955,7 @@ let tls_effective_cfg host (cfg : tls_cfg option) : tls_client_cfg =
     tcc_sigalgs = tls_default_sigalgs;
     tcc_groups = tls_default_groups;
     tcc_bun = false;
+    tcc_client_cert = None;
     tcc_hello_ciphers = tls_default_suites }
 
 
@@ -9887,9 +9972,23 @@ let tls_shaped_cfg host profile : tls_client_cfg =
     | Shaped_profile.Resolved e -> e
     | Shaped_profile.Failed code -> tls_fail code
   in
-  (match (eff.e_cert_file, eff.e_key_file) with
-   | Some _, Some _ -> tls_fail (-1) (* client cert: honest unsupported *)
-   | _ -> ());
+  let client_cert =
+    match (eff.e_cert_file, eff.e_key_file) with
+    | None, None -> None
+    | Some cert_path, Some key_path ->
+        let read path =
+          match tls_read_file path with
+          | Some data -> data
+          | None -> tls_fail (-5)
+        in
+        (match
+           Tls_server.create_memory ~cert_pem:(read cert_path)
+             ~key_pem:(read key_path)
+         with
+         | Ok ctx -> Some ctx
+         | Error _ -> tls_fail (-5))
+    | _ -> tls_fail (-22) (* pairing validated by descriptor *)
+  in
   (match eff.e_session_der with
    | Some _ -> tls_fail (-1) (* session resumption unsupported *)
    | None -> ());
@@ -10014,6 +10113,7 @@ let tls_shaped_cfg host profile : tls_client_cfg =
     tcc_sigalgs = sigalgs;
     tcc_groups = groups;
     tcc_bun = eff.e_bun;
+    tcc_client_cert = client_cert;
     tcc_hello_ciphers =
       (if eff.e_bun && eff.e_ciphersuites = Some Shaped_profile.tls13_suites
        then

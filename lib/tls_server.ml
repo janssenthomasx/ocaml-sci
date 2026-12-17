@@ -3153,17 +3153,32 @@ let sign_with_key key sigalg content rng =
   | Ed_key (seed, _), 0x0807 -> Some (ed_sign seed content)
   | _ -> None
 
-let build_certificate_verify ctx ~sigalg ~transcript_hash ~rng =
+let build_certificate_verify_gen ~client ctx ~sigalg ~transcript_hash ~rng =
   if not ctx.ctx_key_matches then Error status_io
   else begin
     let content =
-      certificate_verify_content ~client:false ~transcript_hash
+      certificate_verify_content ~client ~transcript_hash
     in
     match sign_with_key ctx.ctx_key sigalg content rng with
     | None -> Error status_io
     | Some signature ->
         Ok (handshake_msg 15 (put_u16 sigalg ^ vec16 signature))
   end
+
+let build_certificate_verify ctx ~sigalg ~transcript_hash ~rng =
+  build_certificate_verify_gen ~client:false ctx ~sigalg ~transcript_hash
+    ~rng
+
+let build_client_certificate_verify ctx ~sigalg ~transcript_hash ~rng =
+  build_certificate_verify_gen ~client:true ctx ~sigalg ~transcript_hash
+    ~rng
+
+let build_client_certificate ~context chain =
+  let entries =
+    String.concat ""
+      (List.map (fun der -> vec24 der ^ vec16 "") chain)
+  in
+  handshake_msg 11 (vec8 context ^ vec24 entries)
 
 let build_finished verify_data = handshake_msg 20 verify_data
 

@@ -16637,6 +16637,153 @@ let test_tls_shaped () =
     (try close_in ic with _ -> ())
   end
 
+
+let test_tls_shaped_mtls () =
+  let dir =
+    let b = Filename.temp_file "tlsshapedmtls" "" in
+    (try Sys.remove b with _ -> ());
+    Unix.mkdir b 0o755;
+    b
+  in
+  let cert = Filename.concat dir "cert.pem" in
+  let key = Filename.concat dir "key.pem" in
+  let ccert = Filename.concat dir "ccert.pem" in
+  let ckey = Filename.concat dir "ckey.pem" in
+  let gen =
+    Sys.command
+      (Printf.sprintf
+         "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+          -nodes -subj /CN=localhost -addext \
+          subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null && \
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+          -keyout %s -out %s -days 2 -nodes -subj /CN=shaped-client \
+          2>/dev/null"
+         key cert ckey ccert)
+  in
+  if gen <> 0 then report "tls shaped mtls" false "openssl cert gen failed"
+  else begin
+    let script = Filename.concat dir "mock.py" in
+    let oc = open_out script in
+    output_string oc
+      "import socket, ssl, sys\n\
+       ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n\
+       ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n\
+       ctx.load_cert_chain(sys.argv[1], sys.argv[2])\n\
+       ctx.load_verify_locations(cafile=sys.argv[3])\n\
+       ctx.verify_mode = ssl.CERT_OPTIONAL\n\
+       ctx.set_alpn_protocols(['http/1.1'])\n\
+       srv = socket.socket()\n\
+       srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+       srv.bind(('127.0.0.1', 0))\n\
+       srv.listen(5)\n\
+       print(srv.getsockname()[1], flush=True)\n\
+       for _ in range(4):\n\
+       \032\032\032\032conn, _ = srv.accept()\n\
+       \032\032\032\032try:\n\
+       \032\032\032\032\032\032\032\032ss = ctx.wrap_socket(conn, server_side=True)\n\
+       \032\032\032\032except Exception:\n\
+       \032\032\032\032\032\032\032\032conn.close(); continue\n\
+       \032\032\032\032data = ss.recv(4096)\n\
+       \032\032\032\032tag = b':cert' if ss.getpeercert() else b':nocert'\n\
+       \032\032\032\032ss.sendall(b'echo:' + data + tag)\n\
+       \032\032\032\032ss.close()\n";
+    close_out oc;
+    let (rd, wr) = Unix.pipe () in
+    let pid =
+      Unix.create_process "python3"
+        [| "python3"; script; cert; key; ccert |]
+        Unix.stdin wr Unix.stderr
+    in
+    Unix.close wr;
+    let ic = Unix.in_channel_of_descr rd in
+    let port = (try input_line ic with _ -> "0") in
+    let replace_all s pat rep =
+      let buf = Buffer.create (String.length s) in
+      let plen = String.length pat in
+      let rec go i =
+        if i < String.length s then begin
+          if i + plen <= String.length s && String.sub s i plen = pat
+          then begin Buffer.add_string buf rep; go (i + plen) end
+          else begin Buffer.add_char buf s.[i]; go (i + 1) end
+        end
+      in
+      go 0; Buffer.contents buf
+    in
+    let cases =
+      [ ("tls shaped mtls cert",
+         Printf.sprintf
+           "{\"preset\":\"chrome\",\"alpn\":[\"http/1.1\"],\"ca_file\":%S,\
+            \"cert_file\":%S,\"key_file\":%S}"
+           cert ccert ckey,
+         "echo:hello-shaped:certok\n");
+        ("tls shaped mtls empty cert",
+         Printf.sprintf
+           "{\"preset\":\"chrome\",\"alpn\":[\"http/1.1\"],\"ca_file\":%S}"
+           cert,
+         "echo:hello-shaped:nocertok\n") ]
+    in
+    List.iter
+      (fun (name, profile, want) ->
+        let src =
+          replace_all
+            (replace_all
+               (replace_all tls_shaped_src_template "PROFILE_PLACEHOLDER"
+                  (String.concat "\\\"" (String.split_on_char '"' profile)))
+               "PROFILELEN_PLACEHOLDER"
+               (string_of_int (String.length profile)))
+            "PORT_PLACEHOLDER" port
+        in
+        let src = replace_all src "c = call @chk(bl, 90)" "c = call @chk(bl, bl)" in
+        let src =
+          replace_all src "c = call @chk(n, 17)"
+            (Printf.sprintf "c = call @chk(n, %d)"
+               (String.length want - 3))
+        in
+        (try expect_run (name ^ " interp") src 0 want
+         with e -> report (name ^ " interp") false (Printexc.to_string e));
+        (try
+           let m = Compile.load_source ~filename:"<test>" src in
+           ignore (Compile.verify m);
+           let spath = Filename.concat dir "shaped.s" in
+           let opath = Filename.concat dir "shaped.o" in
+           let bpath = Filename.concat dir "shaped" in
+           let oc = open_out spath in
+           output_string oc (Emit_asm.emit_asm m);
+           close_out oc;
+           let build =
+             Sys.command
+               (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath
+                  bpath opath)
+           in
+           if build <> 0 then report (name ^ " asm") false "as/ld failed"
+           else begin
+             let (rd2, wr2) = Unix.pipe () in
+             let pid2 =
+               Unix.create_process bpath [| bpath |] Unix.stdin wr2
+                 Unix.stderr
+             in
+             Unix.close wr2;
+             let ic2 = Unix.in_channel_of_descr rd2 in
+             let out =
+               let buf = Buffer.create 64 in
+               (try
+                  while true do Buffer.add_channel buf ic2 64 done
+                with End_of_file -> ());
+               Buffer.contents buf
+             in
+             let (_, status) = Unix.waitpid [] pid2 in
+             (try close_in ic2 with _ -> ());
+             let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+             report (name ^ " asm") (code = 0 && out = want)
+               (Printf.sprintf "code=%d out=[%s]" code out)
+           end
+         with e -> report (name ^ " asm") false (Printexc.to_string e)))
+      cases;
+    (try Unix.kill pid Sys.sigkill with _ -> ());
+    (try ignore (Unix.waitpid [] pid) with _ -> ());
+    (try close_in ic with _ -> ())
+  end
+
 (* issue7 #20: source-file size cap (SA_MAX_SOURCE_BYTES). *)
 let test_source_cap () =
   let dir =
@@ -21993,8 +22140,8 @@ let test_shaped_profile () =
       ("shaped connect bad session pre-dial",
        "{\"session\":\"!!!not-base64!!!\"}", -22);
       ("shaped connect whitespace profile", " ", -22);
-      ("shaped connect cert pair unsupported",
-       "{\"cert_file\":\"a\",\"key_file\":\"b\"}", -1);
+      ("shaped connect cert pair missing files",
+       "{\"cert_file\":\"a\",\"key_file\":\"b\"}", -5);
       ("shaped connect valid session unsupported",
        "{\"session\":\"aGVsbG8=\"}", -1);
       ("shaped connect max_version 1.2 unsupported",
@@ -23646,5 +23793,6 @@ let () =
   test_tls_mtls ();
   test_mlkem ();
   test_tls_shaped ();
+  test_tls_shaped_mtls ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1

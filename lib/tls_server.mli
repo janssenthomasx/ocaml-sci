@@ -229,6 +229,19 @@ val build_certificate_verify :
     salt / ECDSA nonce from [rng]). [Error -5] if sigalg does not
     fit the key or key does not match the certificate. *)
 
+val build_client_certificate_verify :
+  ctx ->
+  sigalg:int ->
+  transcript_hash:string ->
+  rng:(int -> string) ->
+  (string, int) result
+(** As [build_certificate_verify] but client CertificateVerify
+    content, for shaped client-certificate response. *)
+
+val build_client_certificate : context:string -> string list -> string
+(** Certificate message echoing the CertificateRequest [context];
+    empty chain is the empty-Certificate response. *)
+
 val finished_verify_data :
   cipher:int -> traffic_secret:string -> transcript_hash:string -> string
 

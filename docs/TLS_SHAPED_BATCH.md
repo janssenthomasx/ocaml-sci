@@ -184,3 +184,17 @@ P-384/P-521/x448/ffdhe selected_group 双路诚实 -1。
   t13d1713h1_5b57614c22b0_7f527383e249（e2e 双路全文断言）
 - 显式覆盖 ciphersuites 后回落映射 suites（17 广告消失）；
   覆盖 ciphers 对 bun hello 无效（硬编码广告表）
+
+
+## client cert 对双路
+
+cert_file+key_file 不再 -1: interp 经 Tls_server.create_memory
+加载 (链+key match, 坏文件 -5), ASM 经 .Lsv_read_file+.Lsv_create
+flags=3。握手 flight 解析 CertificateRequest (context+sigalgs),
+Finished 前发 Certificate (回显 context) + CertificateVerify
+(client content, 按 key kind 与 offered 交集选 sigalg:
+RSA 0804/5/6、PSS 0809/a/b、EC256 0403、EC384 0503、Ed 0807);
+无证书或无合适 sigalg 发空 Certificate。app secrets 仍以
+CH..server Finished 为准, client Finished 覆盖 cert/CV。
+python ssl CERT_OPTIONAL 双路 e2e: EC P-256 client cert 被识别,
+空证书被接受为 nocert。
