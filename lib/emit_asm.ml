@@ -83505,8 +83505,10 @@ end;
     e "sa_std_quic_endpoint_create:";
     e "    jmp .Lpf_ctor_rdi"
     end;
+    if not dynamic then begin
     e "sa_std_http3_session_create:";
-    e "    jmp .Lpf_ctor_rdi";
+    e "    jmp .Lpf_ctor_rdi"
+    end;
     (* dtls B1: ctx create/free real (reuse .Lsv_create flags=0:
        leaf only, no key-match check, pem_error=-5, like interp
        create_files); magic rewritten to dtls namespace so tls/dtls
@@ -83635,8 +83637,10 @@ end;
     e "sa_std_quic_conn_close:";
     e "    jmp .Lpf_destroy"
     end;
+    if not dynamic then begin
     e "sa_std_http3_session_destroy:";
-    e "    jmp .Lpf_destroy";
+    e "    jmp .Lpf_destroy"
+    end;
     if not dynamic then begin
     e "sa_std_quic_server_accept:";
     e "    test rsi, rsi";
@@ -83656,10 +83660,12 @@ end;
     e "sa_std_quic_conn_handshake_completed:";
     e "    jmp .Lpf_bad22"
     end;
+    if not dynamic then begin
     e "sa_std_http3_request_field:";
     e "    jmp .Lpf_bad22";
     e "sa_std_http3_submit_response:";
-    e "    jmp .Lpf_bad22";
+    e "    jmp .Lpf_bad22"
+    end;
     if not dynamic then begin
     e "sa_std_quic_conn_poll:";
     e "    test rdi, rdi";
@@ -83702,6 +83708,7 @@ end;
     e ".Lpf_sr_ret:";
     e "    ret"
     end;
+    if not dynamic then begin
     e "sa_std_http3_stream_read:";
     e "    call .Lpf_stream_read_common";
     e "    jmp .Lpf_bad22";
@@ -83726,7 +83733,8 @@ end;
     e "    test rdx, rdx";
     e "    jz .Lpf_bad22";
     e "    mov dword ptr [rdx], 0";
-    e "    jmp .Lpf_bad22";
+    e "    jmp .Lpf_bad22"
+    end;
   if List.exists (fun n -> declared n && not (defined n))
        [ "sa_std_tls_client_add_ca_file"; "sa_std_tls_client_buffer_data"; "sa_std_tls_client_buffer_free"; "sa_std_tls_client_buffer_len"; "sa_std_tls_client_close"; "sa_std_tls_shaped_connect"; "sa_std_tls_shaped_start_tls"; "sa_std_tls_shaped_read"; "sa_std_tls_shaped_write"; "sa_std_tls_shaped_close"; "sa_std_tls_shaped_negotiated_json"; "sa_std_tls_shaped_peer_cert_chain_json"; "sa_std_tls_shaped_hello_ja3"; "sa_std_tls_shaped_hello_ja3_string"; "sa_std_tls_shaped_hello_ja4"; "sa_std_tls_shaped_session_blob"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config"; "sa_std_tls_client_read"; "sa_std_tls_client_start_tls"; "sa_std_tls_client_status_json"; "sa_std_tls_client_write"; "sa_std_tls_server_accept"; "sa_std_tls_shaped_connect"; "sa_std_tls_shaped_start_tls"; "sa_std_tls_shaped_read"; "sa_std_tls_shaped_write"; "sa_std_tls_shaped_close"; "sa_std_tls_shaped_negotiated_json"; "sa_std_tls_shaped_peer_cert_chain_json"; "sa_std_tls_shaped_hello_ja3"; "sa_std_tls_shaped_hello_ja3_string"; "sa_std_tls_shaped_hello_ja4"; "sa_std_tls_shaped_session_blob"; "sa_std_tls_server_close"; "sa_std_tls_server_ctx_create"; "sa_std_tls_server_ctx_create_memory"; "sa_std_tls_server_ctx_free"; "sa_std_tls_server_ctx_require_client_cert"; "sa_std_tls_server_ctx_set_alpn"; "sa_std_tls_server_ctx_set_version_bounds"; "sa_std_tls_server_negotiated_json"; "sa_std_tls_server_peer_cert_chain_json"; "sa_std_tls_server_read"; "sa_std_tls_server_session_verify_result"; "sa_std_tls_server_write"; "sa_std_tls_shaped_buffer_data"; "sa_std_tls_shaped_buffer_free"; "sa_std_tls_shaped_buffer_len"; "sa_std_tls_shaped_close"; "sa_std_tls_shaped_hello_ja3"; "sa_std_tls_shaped_hello_ja3_string"; "sa_std_tls_shaped_hello_ja4"; "sa_std_tls_shaped_negotiated_json"; "sa_std_tls_shaped_peer_cert_chain_json"; "sa_std_tls_shaped_read"; "sa_std_tls_shaped_session_blob"; "sa_std_tls_shaped_start_tls"; "sa_std_tls_shaped_write"; "sa_std_dtls_server_ctx_create"; "sa_std_dtls_server_ctx_free"; "sa_std_dtls_server_accept"; "sa_std_dtls_server_read"; "sa_std_dtls_server_write"; "sa_std_dtls_server_close"; "sa_std_quic_endpoint_create"; "sa_std_quic_endpoint_destroy"; "sa_std_quic_client_connect"; "sa_std_quic_server_listen"; "sa_std_quic_server_poll"; "sa_std_quic_server_accept"; "sa_std_quic_conn_poll"; "sa_std_quic_conn_handshake_completed"; "sa_std_quic_conn_close"; "sa_std_quic_stream_open"; "sa_std_quic_stream_write"; "sa_std_quic_stream_read"; "sa_std_http3_session_create"; "sa_std_http3_session_bind"; "sa_std_http3_session_destroy"; "sa_std_http3_submit_request"; "sa_std_http3_server_next_request"; "sa_std_http3_request_field"; "sa_std_http3_submit_response"; "sa_std_http3_response_status"; "sa_std_http3_stream_read"; "sa_std_quic_supported"; "sa_std_http3_supported"; "sa_std_quic_capabilities_json"; "sa_std_quic_constants_json"; "sa_std_http3_constants_json"; "sa_std_quic_buffer_data"; "sa_std_quic_buffer_len"; "sa_std_quic_buffer_free"; "sa_std_dtls_supported"; "sa_std_dtls_status_json"; "sa_std_dtls_buffer_data"; "sa_std_dtls_buffer_len"; "sa_std_dtls_buffer_free"; "sa_std_tls_server_supported"; "sa_std_tls_server_status_json"; "sa_std_tls_server_buffer_data"; "sa_std_tls_server_buffer_len"; "sa_std_tls_server_buffer_free"; "sa_std_http2_supported"; "sa_std_http2_status_json"; "sa_std_http2_constants_json"; "sa_std_http2_get_default_settings_json"; "sa_std_http2_sensitive_headers"; "sa_std_http2_nghttp2_version_json"; "sa_std_http2_buffer_data"; "sa_std_http2_buffer_len"; "sa_std_http2_buffer_free"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_std_http2_get_packed_settings"; "sa_std_http2_get_unpacked_settings_json"; "sa_std_http2_perform_server_handshake"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_ws_client_status_json"; "sa_std_ws_client_buffer_data"; "sa_std_ws_client_buffer_len"; "sa_std_ws_client_buffer_free"; "sa_std_ws_client_supported"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_netx_init"; "sa_netx_listen"; "sa_netx_recv_ticket"; "sa_netx_push_outbound"; "sa_netx_broadcast"; "sa_netx_close_slot"; "sa_netx_shutdown"; "sa_std_ws_client_add_ca_file"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_netx_init"; "sa_netx_listen"; "sa_netx_recv_ticket"; "sa_netx_push_outbound"; "sa_netx_broadcast"; "sa_netx_close_slot"; "sa_netx_shutdown"; "sa_std_ssh_supported"; "sa_std_ssh_buffer_data"; "sa_std_ssh_buffer_len"; "sa_std_ssh_buffer_free"; "sa_std_ssh_client_connect"; "sa_std_ssh_hostkey_fingerprint"; "sa_std_ssh_auth_password"; "sa_std_ssh_auth_keyfile"; "sa_std_ssh_exec"; "sa_std_ssh_sftp_read"; "sa_std_ssh_sftp_write"; "sa_std_ssh_sftp_stat"; "sa_std_ssh_session_close"; "sa_std_ssh_server_listen"; "sa_std_ssh_server_bind_close"; "sa_std_ssh_server_accept"; "sa_std_ssh_server_auth_next"; "sa_std_ssh_server_auth_accept"; "sa_std_ssh_server_auth_deny"; "sa_std_ssh_server_channel_accept"; "sa_std_ssh_server_channel_exec"; "sa_std_ssh_channel_write"; "sa_std_ssh_channel_read"; "sa_std_ssh_channel_send_exit"; "sa_std_ssh_channel_close"; "sa_std_ssh_server_session_close"; "sa_ts_available"; "sa_ts_parser_new"; "sa_ts_parser_free"; "sa_ts_parser_set_language"; "sa_ts_parse"; "sa_ts_tree_free"; "sa_ts_tree_root"; "sa_ts_tree_sexp"; "sa_ts_node_free"; "sa_ts_node_type"; "sa_ts_node_text"; "sa_ts_node_byte_range"; "sa_ts_node_child_count"; "sa_ts_node_named_child_count"; "sa_ts_node_child"; "sa_ts_node_child_by_field"; "sa_ts_node_parent"; "sa_ts_node_is_named"; "sa_ts_node_is_missing"; "sa_ts_node_has_error"; "sa_ts_node_start_point"; "sa_ts_node_end_point"; "sa_ts_query_new"; "sa_ts_query_free"; "sa_ts_query_pattern_count"; "sa_ts_query_capture_count"; "sa_ts_query_capture_name"; "sa_ts_query_cursor_new"; "sa_ts_query_cursor_free"; "sa_ts_query_exec"; "sa_ts_query_next_match"; "sa_ts_query_match_capture"; "sa_ts_tree_edit"; "sa_ts_parse_incremental"; "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded"; "sa_http_server"; "_v2"; "sa_http_server_websocket"; "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving"; "sa_http_server_serve_threaded"; "sa_http_server"; "_v2"; "sa_http_server_websocket"; "sa_std_ssh_client_connect"; "sa_std_ws_client_connect"; "sa_std_ws_client_send_text"; "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping"; "sa_std_ws_client_recv"; "sa_std_ws_client_close"; "sa_std_ws_client_add_ca_file"; "sa_http_client_websocket_connect"; "sa_http_websocket_read"; "sa_http_websocket_write"; "sa_http_websocket_free"; "sa_http_client_websocket_connect_v2"; "sa_http_client_websocket_connect_unix_v2"; "sa_http_client_req_websocket_connect_v2"; "sa_http_client_req_websocket_connect_unix_v2"; "sa_http_websocket_poll_v2"; "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2"; "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2"; "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read"; "sa_http_server_websocket_write"; "sa_http_server_websocket_free"; "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2"; "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2"; "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2"; "sa_std_tls_shaped_connect"; "sa_std_tls_shaped_start_tls"; "sa_std_tls_shaped_read"; "sa_std_tls_shaped_write"; "sa_std_tls_shaped_close"; "sa_std_tls_shaped_negotiated_json"; "sa_std_tls_shaped_peer_cert_chain_json"; "sa_std_tls_shaped_hello_ja3"; "sa_std_tls_shaped_hello_ja3_string"; "sa_std_tls_shaped_hello_ja4"; "sa_std_tls_shaped_session_blob"; "sa_std_tls_client_connect"; "sa_std_tls_client_connect_config";
          "sa_std_tls_client_start_tls"; "sa_std_tls_client_read";
@@ -129347,7 +129355,7 @@ let emit_asm ?(link = Static) m =
   e "    .globl sa_heap";
   e "sa_heap: .skip SA_HEAP_BYTES";
   if dynamic then e "sa_kr_state: .skip 64";
-  if dynamic then e "sa_quic_state: .skip 1712";
+  if dynamic then e "sa_quic_state: .skip 1736";
   if dynamic then e "sa_quic_syms: .skip 488";
   if dynamic then e "sa_ts_state: .skip 384";
   e "sa_pg_conns: .skip 4096";

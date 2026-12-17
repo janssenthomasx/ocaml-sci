@@ -31,8 +31,11 @@ ngtcp2_crypto_gnutls+gnutls+nghttp3, raw stream echo 与 HTTP/3
 GET loopback 双闭环, supported=1; 缺库 supported=0/构造器 -1,
 caps reason 点名缺库+apt 包名)。ASM dynamic U5 loader 已真
 (四库独立 dlopen、61 符号全有全无、SA_QUIC_LIB_DIR 权威目录、
-caps 真布尔+首缺库 apt 提示; 协议机 U6 未落地前 supported=0/
-protocolMachine=false), ASM static 保持 probe。
+caps 真布尔+首缺库 apt 提示); ASM dynamic U6a raw QUIC +
+U6b HTTP/3 协议机已真 (lib/quic_h3_asm.ml, session/bind/
+submit/next/field/response/status/read loopback, supported 与
+protocolMachine 随四库齐翻 true, 缺库 supported=0+caps apt 提示),
+ASM static 保持 probe。tree_sitter ASM dynamic U4a/U4b 34 面已真。
 
 - sa_std_ssh_auth_keyfile (sa_std/crypto/ssh.sai)
 - sa_std_ssh_auth_password (sa_std/crypto/ssh.sai)
@@ -247,12 +250,14 @@ S3c peer_cert_chain_json ASM 已真: session 存呈现链, 渲染 subject/issuer
 - sa_keyring_remove (sa_std/crypto/crypto.sai)
 - sa_keyring_set (sa_std/crypto/crypto.sai)
 
-## 合计 (2026-12-17 刷新, QI1/QI2)
+## 合计 (2026-12-17 刷新, U6b)
 
-家族总面 139: 双路全真 72 (ssh26+tls_server18+tls_shaped15+dtls11+bcrypt2);
-interp 真/ASM probe 67 (tree_sitter34+keyring4+quic18+http3 11);
+家族总面 139: 双路全真 139 (ssh26+tls_server18+tls_shaped15+dtls11+
+bcrypt2+tree_sitter34+keyring4+quic18+http3 11; ts/keyring/quic/http3
+的 ASM 真实现走 --link=dynamic dlopen, 缺库 probe+caps apt 提示);
 双路 probe 0。
-interp probe 剩余 0; ASM probe 剩余 67。
+interp probe 剩余 0; ASM dynamic probe 剩余 0; ASM static probe 67
+(tree_sitter34+keyring4+quic18+http3 11, 静态无 dlopen 照 sci 缺库语义)。
 计数口径: probe 按家族计 (supported=0 且无有效会话句柄可创建;
 家族内 JSON/buffer/available 子面功能性不单独扣减)。复核 grep:
 census 清单 grep -c '^- sa' =139; ASM 标签 grep -oE '"sa_ts_[a-z0-9_]+:"'
@@ -271,12 +276,10 @@ ASM http retry 已对齐 (wrapper+once 分流, 双路 mock 计数一致)。dtls 
 - wss ASM: 已真实现 (a9a04b2, ws over ASM TLS transport, test_wss_client interp+ASM 双跑); 旧登记已过期
 - http2 server session: 仅 perform_server_handshake, 无 server 请求处理; 照抄源 src/runtime/sa_http2.zig
 - va_* / native escape 非空: 双路响亮报错 (sci 同为边界)
-- quic/http3 (29): interp dlopen ngtcp2/gnutls/nghttp3 真实现
-  (QI1 raw + QI2 HTTP/3 loopback); ASM probe (supported=0),
-  ASM dlopen/动态链接路径评估中
-- keyring (4): interp dlopen libsecret 真实现 (SA_KEYRING_LIB 仅测试
-  夹具注入, 默认 libsecret-1.so.0); ASM probe (available=0, 操作
-  unsupported=8), 照抄源 src/runtime/sa_crypto_keyring.zig
+- quic/http3 (29): interp + ASM dynamic dlopen ngtcp2/gnutls/nghttp3
+  真实现 (QI1/QI2 + U6a/U6b loopback); ASM static probe
+- keyring (4): interp + ASM dynamic dlopen libsecret 真实现;
+  ASM static probe (available=0, 操作 unsupported=8)
 - tls_server ASM: S1+S2+S3 mTLS+S3c peer 渲染已真 (见上节 partial 登记)。
   tls_shaped ASM: 已真实现 (profile JSON 解析/preset/ALPN/groups/sigalgs
   塑形 hello + hello 捕获 + JA3/JA3-string/JA4 汇编 + negotiated/peer
@@ -294,8 +297,7 @@ ASM http retry 已对齐 (wrapper+once 分流, 双路 mock 计数一致)。dtls 
 3. ~~tls_server 原生 TLS1.3 interp+ASM~~ 已完成
 4. ~~tls_shaped 原生 interp+ASM~~ 已完成
 5. ~~ASM http retry~~ 已完成; ~~dtls ASM 原生 1.2~~ 已完成 (B1 ctx + B2 cookie/flight/accept/read/write/close);
-   tree_sitter/keyring ASM probe (dlopen 语义, ASM 无 dlopen);
-   quic/http3 待装包批准
+   tree_sitter/keyring/quic/http3 ASM dynamic dlopen 已完成 (U2-U6b)
 
 ## ocaml-sci 扩展 (非 sci 对照口径)
 
