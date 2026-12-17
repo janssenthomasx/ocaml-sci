@@ -41,10 +41,12 @@ ABI unit.
 - `sa_net_tcp_connect` returns an opaque handle, not an fd.
   `sa_fd_read/write/close` are raw-fd single syscalls returning
   byte counts, -1 plus `sa_last_errno`.
-- `sa_std_tls_shaped_start_tls` fd/handle semantics differ between
-  interp (accepts net handle) and ASM (treats arg as raw fd).
-  Pre-connect / proxy-tunnel use is blocked on bear unifying this;
-  direct connect via shaped_connect avoids it.
+- `sa_std_tls_shaped_start_tls` / `sa_std_tls_client_start_tls`
+  take a raw fd only (sci `Fd(i32)`), ownership transfers on both
+  success and failure, interp and ASM identical.  Pre-connect /
+  proxy-tunnel path: `sa_std_net_tcp_connect_timeout` ->
+  `sa_std_fd_into_raw(stream, &fd)` -> `start_tls(fd, ...)`.
+  Do not pass the stream handle directly.
 - ASM heap is a static 256MiB arena shared by size-class and raw
   bump allocation; exhaustion prints a diagnostic and exits 235
   (40 for realloc).  Each TLS connection raw-allocates roughly
@@ -57,6 +59,8 @@ ABI unit.
 - fn-size guard: over 2000 flattened instructions warns, over
   5000 errors, cannot be disabled.  Split HTTP build/parse/JSON
   into small functions.
-- Interp dial timeout is fixed 15s; profile has no timeout key.
+- TLS handshake/read/write timeout is 15s on both routes
+  (interp and ASM setsockopt); profile has no timeout key yet.
+  TCP connect timeout is yours via `connect_timeout` pre-connect.
 - No session resumption, no GREASE (`grease:true` -> -1), HRR
   only via P-256 share + cookie.

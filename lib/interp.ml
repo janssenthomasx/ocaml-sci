@@ -15002,15 +15002,13 @@ and call_builtin it name args =
              let cfg = tls_shaped_cfg host profile in
              let fd =
                if name = "sa_std_tls_shaped_start_tls" then begin
+                 (* unified start_tls ABI (sci Fd(i32)): raw fd
+                    only, ownership transfers; net stream handles
+                    must go through sa_std_fd_into_raw first.
+                    Same as client_start_tls and ASM. *)
                  let raw = Int64.to_int (to_int64 (need 0)) in
                  if raw < 0 then tls_fail (-22);
-                 let fd =
-                   match Hashtbl.find_opt it.net_streams raw with
-                   | Some stream_fd ->
-                       Hashtbl.remove it.net_streams raw;
-                       stream_fd
-                   | None -> Obj.magic raw
-                 in
+                 let fd : Unix.file_descr = Obj.magic raw in
                  (try
                     Unix.setsockopt_float fd Unix.SO_RCVTIMEO 15.0;
                     Unix.setsockopt_float fd Unix.SO_SNDTIMEO 15.0

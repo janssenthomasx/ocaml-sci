@@ -16706,6 +16706,197 @@ let test_tls_shaped () =
   end
 
 
+let test_tls_start_tls () =
+  (* unified start_tls: raw fd only (sci Fd(i32)); canonical path
+     connect_timeout -> fd_into_raw -> shaped_start_tls, dual route *)
+  let dir = Filename.temp_file "tlsstarttls" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let cert = Filename.concat dir "cert.pem" in
+  let key = Filename.concat dir "key.pem" in
+  let gen =
+    Sys.command
+      (Printf.sprintf
+         "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+          -nodes -subj /CN=localhost -addext \
+          subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
+         key cert)
+  in
+  if gen <> 0 then report "tls start_tls interp" false "openssl cert gen failed"
+  else begin
+    let script = Filename.concat dir "mock.py" in
+    let oc = open_out script in
+    output_string oc
+      "import socket, ssl, sys\n\
+       ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n\
+       ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n\
+       ctx.load_cert_chain(sys.argv[1], sys.argv[2])\n\
+       ctx.set_alpn_protocols(['http/1.1'])\n\
+       srv = socket.socket()\n\
+       srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+       srv.bind(('127.0.0.1', 0))\n\
+       srv.listen(5)\n\
+       print(srv.getsockname()[1], flush=True)\n\
+       for _ in range(2):\n\032\032\032\032\
+           conn, _ = srv.accept()\n\032\032\032\032\
+           ss = ctx.wrap_socket(conn, server_side=True)\n\032\032\032\032\
+           data = ss.recv(4096)\n\032\032\032\032\
+           ss.sendall(b'echo:' + data)\n\
+           ss.close()\n";
+    close_out oc;
+    let (rd, wr) = Unix.pipe () in
+    let pid =
+      Unix.create_process "python3"
+        [| "python3"; script; cert; key |]
+        Unix.stdin wr Unix.stderr
+    in
+    Unix.close wr;
+    let ic = Unix.in_channel_of_descr rd in
+    let port = (try input_line ic with _ -> "0") in
+    let profile =
+      Printf.sprintf "{\"preset\":\"bun\",\"ca_file\":%S}" cert
+    in
+    let esc =
+      String.concat "\\\"" (String.split_on_char '"' profile)
+    in
+    let src =
+      Printf.sprintf
+        {|
+@const HOST = utf8:"localhost"
+@const IP = utf8:"127.0.0.1"
+@const PROFILE = utf8:"%s"
+@const MSG = utf8:"hello-starttls"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_net_tcp_connect_timeout(&host: ptr, host_len: u64, port: u32, timeout_ns: u64, &out_handle: ptr) -> i32
+@extern sa_std_fd_into_raw(handle: u64, &out_fd: ptr) -> i32
+@extern sa_std_tls_shaped_start_tls(fd: i32, &host: ptr, host_len: u64, &profile: ptr, profile_len: u64, &out_handle: ptr) -> i32
+@extern sa_std_tls_client_start_tls(fd: i32, &host: ptr, host_len: u64, config: u64, &out_handle: ptr) -> i32
+@extern sa_std_tls_shaped_write(handle: u64, &buf: ptr, len: u64, &out_written: ptr) -> i32
+@extern sa_std_tls_shaped_read(handle: u64, &buf: ptr, cap: u64, &out_read: ptr) -> i32
+@extern sa_std_tls_shaped_close(handle: u64) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 8
+    buf = alloc 256
+    r = call @sa_std_tls_shaped_start_tls(-1, &HOST, 9, &PROFILE, %d, &slot)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_tls_client_start_tls(-1, &HOST, 9, 0, &slot)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_net_tcp_connect_timeout(&IP, 9, %s, 5000000000, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    stream = load slot+0 as i64
+    r = call @sa_std_fd_into_raw(stream, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !stream
+    fd = load slot+0 as i64
+    r = call @sa_std_tls_shaped_start_tls(fd, &HOST, 9, &PROFILE, %d, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !fd
+    h = load slot+0 as i64
+    r = call @sa_std_tls_shaped_write(h, &MSG, 14, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_tls_shaped_read(h, &buf, 256, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    n = load slot+0 as i64
+    c = call @chk(n, 19)
+    cnt = add cnt, c
+    !c
+    call @sa_print_bytes(&buf, n)
+    !n
+    r = call @sa_std_tls_shaped_close(h)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !h
+    !slot
+    !buf
+    done = eq cnt, 9
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+        esc (String.length profile) port (String.length profile)
+    in
+    (try expect_run "tls start_tls interp" src 0 "echo:hello-starttlsok\n"
+     with e -> report "tls start_tls interp" false (Printexc.to_string e));
+    (try
+       let m = Compile.load_source ~filename:"<test>" src in
+       ignore (Compile.verify m);
+       let spath = Filename.concat dir "starttls.s" in
+       let opath = Filename.concat dir "starttls.o" in
+       let bpath = Filename.concat dir "starttls" in
+       let oc = open_out spath in
+       output_string oc (Emit_asm.emit_asm m);
+       close_out oc;
+       let build =
+         Sys.command
+           (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+              opath)
+       in
+       if build <> 0 then report "tls start_tls asm" false "as/ld failed"
+       else begin
+         let (rd2, wr2) = Unix.pipe () in
+         let pid2 =
+           Unix.create_process bpath [| bpath |] Unix.stdin wr2 Unix.stderr
+         in
+         Unix.close wr2;
+         let ic2 = Unix.in_channel_of_descr rd2 in
+         let out =
+           let buf = Buffer.create 64 in
+           (try
+              while true do
+                Buffer.add_channel buf ic2 64
+              done
+            with End_of_file -> ());
+           Buffer.contents buf
+         in
+         let (_, status) = Unix.waitpid [] pid2 in
+         (try close_in ic2 with _ -> ());
+         let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+         report "tls start_tls asm"
+           (code = 0 && out = "echo:hello-starttlsok\n")
+           (Printf.sprintf "code=%d out=[%s]" code out)
+       end
+     with e -> report "tls start_tls asm" false (Printexc.to_string e));
+    (try Unix.kill pid Sys.sigkill with _ -> ());
+    (try ignore (Unix.waitpid [] pid) with _ -> ());
+    (try close_in ic with _ -> ())
+  end
+
 let test_tls_shaped_mtls () =
   let dir =
     let b = Filename.temp_file "tlsshapedmtls" "" in
@@ -27444,6 +27635,7 @@ let () =
   test_tls_mtls ();
   test_mlkem ();
   test_tls_shaped ();
+  test_tls_start_tls ();
   test_tls_shaped_mtls ();
   test_f4_bump_recycling ();
   test_heap_meta_hardening ();
