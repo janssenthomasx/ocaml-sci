@@ -17641,7 +17641,30 @@ let test_interp_alloc_cap () =
         \    !n\n\
         \    call @sa_print_bytes(&ERR_MSG, 4)\n\
         \    return 1\n")
-    0 "ok\n"
+    0 "ok\n";
+  Unix.putenv "SA_INTERP_MAX_BYTES" "8192";
+  expect_run "interp total cap panic 107"
+    (prog
+       "@ffi_wrapper main() -> i32:\n\
+        L_ENTRY:\n\
+        \    a = alloc 6000\n\
+        \    b = alloc 6000\n\
+        \    !a\n\
+        \    !b\n\
+        \    return 0\n")
+    235 "";
+  expect_run "interp total cap release frees budget"
+    (prog
+       "@ffi_wrapper main() -> i32:\n\
+        L_ENTRY:\n\
+        \    a = alloc 6000\n\
+        \    !a\n\
+        \    b = alloc 6000\n\
+        \    !b\n\
+        \    call @sa_print_bytes(&OK_MSG, 3)\n\
+        \    return 0\n")
+    0 "ok\n";
+  Unix.putenv "SA_INTERP_MAX_BYTES" "268435456"
 
 let test_arena_alloc () =
   let src =

@@ -389,6 +389,7 @@ type ssh_client = {
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
+  live_block_bytes : int ref;
   overlay : ((int * int64), tvalue) Hashtbl.t;
   const_ids : (string, int) Hashtbl.t;
   fmt_buffers : (int, string) Hashtbl.t;
@@ -498,12 +499,42 @@ type interp = {
   depth : int ref;
 }
 
+
+(* Interp total live-block cap, mirroring the ASM 256MiB arena.
+   SA_INTERP_MAX_BYTES overrides (minimum 4096).  Every block
+   insertion/replacement/removal goes through block_put/block_remove
+   so live_block_bytes stays exact; exceeding the cap traps 107
+   instead of growing host memory without bound. *)
+let interp_max_bytes () =
+  match Sys.getenv_opt "SA_INTERP_MAX_BYTES" with
+  | Some v -> (try max 4096 (int_of_string v) with _ -> 268435456)
+  | None -> 268435456
+
+let block_put it id bytes =
+  let old =
+    match Hashtbl.find_opt it.blocks id with
+    | Some b -> Bytes.length b
+    | None -> 0
+  in
+  let total = !(it.live_block_bytes) - old + Bytes.length bytes in
+  if total > interp_max_bytes () then
+    raise (Panic_exn (107, "interp memory limit exceeded"));
+  it.live_block_bytes := total;
+  Hashtbl.replace it.blocks id bytes
+
+let block_remove it id =
+  (match Hashtbl.find_opt it.blocks id with
+   | Some b -> it.live_block_bytes := !(it.live_block_bytes) - Bytes.length b
+   | None -> ());
+  Hashtbl.remove it.blocks id
+
 let null_ptr = VPtr (0, 0L)
 
 let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
   let it =
     { m;
       blocks = Hashtbl.create 32;
+      live_block_bytes = ref 0;
       overlay = Hashtbl.create 32;
       const_ids = Hashtbl.create 16;
       fmt_buffers = Hashtbl.create 8;
@@ -619,7 +650,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
        incr it.next_block;
        if c.ckind = VTable then begin
          let nslots = List.length c.vtable_slots in
-         Hashtbl.replace it.blocks id (Bytes.make (8 * nslots) '\000');
+         block_put it id (Bytes.make (8 * nslots) '\000');
          List.iteri
            (fun idx (_slot, fname) ->
               Hashtbl.replace it.overlay (id, Int64.of_int (8 * idx)) (VFn fname))
@@ -637,7 +668,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
                out
            | None -> bytes
          in
-         Hashtbl.replace it.blocks id bytes
+         block_put it id bytes
        end;
        Hashtbl.replace it.const_ids c.cname id)
     m.consts;
@@ -795,7 +826,7 @@ let check_bounds it (b, off) width =
   if need > Bytes.length bytes then begin
     let grown = Bytes.make need '\000' in
     Bytes.blit bytes 0 grown 0 (Bytes.length bytes);
-    Hashtbl.replace it.blocks b grown;
+    block_put it b grown;
     grown
   end
   else bytes
@@ -897,7 +928,7 @@ let intern_text it s =
   | None ->
       let id = !(it.next_block) in
       incr it.next_block;
-      Hashtbl.replace it.blocks id (Bytes.of_string s);
+      block_put it id (Bytes.of_string s);
       let v = VPtr (id, 0L) in
       Hashtbl.replace it.text_cache s v;
       v
@@ -13162,7 +13193,7 @@ and exec_body it fsig args =
            raise (Panic_exn (107, "allocation size out of range"));
          let id = !(it.next_block) in
          incr it.next_block;
-         Hashtbl.replace it.blocks id (Bytes.make (Int64.to_int n64) '\000');
+         block_put it id (Bytes.make (Int64.to_int n64) '\000');
          set_reg frame dst (VPtr (id, 0L));
          set_ty dst Ptr;
          incr pc
@@ -13276,7 +13307,7 @@ and exec_body it fsig args =
          if Hashtbl.mem alloc_roots r then begin
            match Hashtbl.find_opt frame r with
            | Some (VPtr (b, 0L)) when b > 0 ->
-               Hashtbl.remove it.blocks b;
+               block_remove it b;
                let exact = ref [] in
                Hashtbl.iter
                  (fun k _ -> if fst k = b then exact := k :: !exact)
@@ -17707,7 +17738,7 @@ and call_builtin it name args =
             let out = need 1 in
             let pid = !(it.next_block) in
             incr it.next_block;
-            Hashtbl.replace it.blocks pid (Bytes.of_string payload);
+            block_put it pid (Bytes.of_string payload);
             let store off ty v =
               match out with
               | VPtr (b, o) ->
@@ -18905,13 +18936,13 @@ and call_builtin it name args =
                let (name, kind, _ino) = List.nth entries i in
                let str_id = !(it.next_block) in
                incr it.next_block;
-               Hashtbl.replace it.blocks str_id (Bytes.make 16 '\000');
+               block_put it str_id (Bytes.make 16 '\000');
                mem_store it (VPtr (str_id, 0L)) Ptr (intern_text it name);
                mem_store it (VPtr (str_id, 8L)) U64
                  (VInt (Int64.of_int (String.length name)));
                let rec_id = !(it.next_block) in
                incr it.next_block;
-               Hashtbl.replace it.blocks rec_id (Bytes.make 24 '\000');
+               block_put it rec_id (Bytes.make 24 '\000');
                mem_store it (VPtr (rec_id, 0L)) Ptr (VPtr (str_id, 0L));
                mem_store it (VPtr (rec_id, 8L)) U64
                  (VInt (if kind = 2 then 1L else 0L));
@@ -19022,15 +19053,15 @@ and call_builtin it name args =
       begin
         let id = !(it.next_block) in
         incr it.next_block;
-        Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+        block_put it id (Bytes.make nsize '\000');
         VPtr (id, 0L)
       end
   | "free" ->
       (match need 0 with
-       | VPtr (b, _) when b > 0 -> Hashtbl.remove it.blocks b
+       | VPtr (b, _) when b > 0 -> block_remove it b
        | VInt n ->
            let b = Int64.to_int (Int64.shift_right_logical n 40) in
-           if b > 0 then Hashtbl.remove it.blocks b
+           if b > 0 then block_remove it b
        | _ -> ());
       VVoid
   | "realloc" ->
@@ -19043,17 +19074,17 @@ and call_builtin it name args =
               | Some old ->
                   let nb = Bytes.make nsize '\000' in
                   Bytes.blit old 0 nb 0 (min (Bytes.length old) nsize);
-                  Hashtbl.replace it.blocks b nb;
+                  block_put it b nb;
                   VPtr (b, 0L)
               | None ->
                   let id = !(it.next_block) in
                   incr it.next_block;
-                  Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+                  block_put it id (Bytes.make nsize '\000');
                   VPtr (id, 0L))
          | _ ->
              let id = !(it.next_block) in
              incr it.next_block;
-             Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+             block_put it id (Bytes.make nsize '\000');
              VPtr (id, 0L))
       end
   | "mmap" ->
@@ -19065,21 +19096,21 @@ and call_builtin it name args =
         begin
         let id = !(it.next_block) in
         incr it.next_block;
-        Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+        block_put it id (Bytes.make nsize '\000');
         VPtr (id, 0L)
       end
   | "munmap" ->
       (match decode_ptr it (need 0) with
-       | Some (b, _) -> Hashtbl.remove it.blocks b
+       | Some (b, _) -> block_remove it b
        | None -> ());
       VInt 0L
   | "mprotect" -> VInt 0L
   | "sa_mem_free" ->
       (match need 0 with
-       | VPtr (b, _) when b > 0 -> Hashtbl.remove it.blocks b
+       | VPtr (b, _) when b > 0 -> block_remove it b
        | VInt n ->
            let b = Int64.to_int (Int64.shift_right_logical n 40) in
-           if b > 0 then Hashtbl.remove it.blocks b
+           if b > 0 then block_remove it b
        | _ -> ());
       VVoid
   | "sa_mem_realloc" ->
@@ -19092,17 +19123,17 @@ and call_builtin it name args =
               | Some old ->
                   let nb = Bytes.make nsize '\000' in
                   Bytes.blit old 0 nb 0 (min (Bytes.length old) nsize);
-                  Hashtbl.replace it.blocks b nb;
+                  block_put it b nb;
                   p
               | None ->
                   let id = !(it.next_block) in
                   incr it.next_block;
-                  Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+                  block_put it id (Bytes.make nsize '\000');
                   VPtr (id, 0L))
          | _ ->
              let id = !(it.next_block) in
              incr it.next_block;
-             Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
+             block_put it id (Bytes.make nsize '\000');
              VPtr (id, 0L))
       end
   | "memcpy" | "memmove" ->
@@ -19245,12 +19276,12 @@ and call_builtin it name args =
   | "dlopen" ->
       let id = !(it.next_block) in
       incr it.next_block;
-      Hashtbl.replace it.blocks id (Bytes.make 8 '\000');
+      block_put it id (Bytes.make 8 '\000');
       VPtr (id, 0L)
   | "dlsym" ->
       let id = !(it.next_block) in
       incr it.next_block;
-      Hashtbl.replace it.blocks id (Bytes.make 8 '\000');
+      block_put it id (Bytes.make 8 '\000');
       VPtr (id, 0L)
   | "dlclose" -> VInt 0L
   | "npm_totalmem" ->
@@ -20030,7 +20061,7 @@ and call_builtin it name args =
          let data = Buffer.contents buf in
          let id = !(it.next_block) in
          incr it.next_block;
-         Hashtbl.replace it.blocks id
+         block_put it id
            (Bytes.of_string (if data = "" then "\000" else data));
          mem_store it (need 2) U64 (VInt (Int64.of_int (String.length data)));
          VPtr (id, 0L)
@@ -24660,7 +24691,7 @@ and call_builtin it name args =
        | None ->
            let id = !(it.next_block) in
            incr it.next_block;
-           Hashtbl.replace it.blocks id (Bytes.create 8);
+           block_put it id (Bytes.create 8);
            let v = VPtr (id, 0L) in
            Hashtbl.replace it.tl_cells key v;
            v)
@@ -25575,10 +25606,10 @@ and call_builtin it name args =
       in
       let data_id = !(it.next_block) in
       incr it.next_block;
-      Hashtbl.replace it.blocks data_id (Bytes.make rsv '\000');
+      block_put it data_id (Bytes.make rsv '\000');
       let gv_id = !(it.next_block) in
       incr it.next_block;
-      Hashtbl.replace it.blocks gv_id (Bytes.make 32 '\000');
+      block_put it gv_id (Bytes.make 32 '\000');
       let gvv = VPtr (gv_id, 0L) in
       mem_store it gvv Ptr (VPtr (data_id, 0L));
       mem_store it (ptr_add gvv 8) U64 (VInt 0L);
@@ -25644,9 +25675,9 @@ and call_builtin it name args =
        | Some (gid, _) ->
            let base = mem_load it gv Ptr in
            (match decode_ptr it base with
-            | Some (bid, _) -> Hashtbl.remove it.blocks bid
+            | Some (bid, _) -> block_remove it bid
             | None -> ());
-           Hashtbl.remove it.blocks gid
+           block_remove it gid
        | None -> ());
       VVoid
   | "pthread_spawn_detached" ->
@@ -26592,7 +26623,7 @@ and call_builtin it name args =
       (* the store outcome is discarded, as in the sci hook *)
       let scratch_id = !(it.next_block) in
       incr it.next_block;
-      Hashtbl.replace it.blocks scratch_id (Bytes.make 8 '\000');
+      block_put it scratch_id (Bytes.make 8 '\000');
       ck_jar_store_at it (need 0) (need 1) (need 2) (need 3) (need 4)
         (Int64.of_float (Unix.time ())) (VPtr (scratch_id, 0L))
   | "sa_yaml_parse" | "sa_yaml_parse_at" ->
