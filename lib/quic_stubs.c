@@ -1456,9 +1456,10 @@ CAMLprim value sa_quic_stream_write_c(value vh, value vsid, value vdata,
   if (Int_val(vfin) != 0) s->send_fin = 1;
   CAMLreturn(pair_i64_int((int64_t)n, 0));
 }
-CAMLprim value sa_quic_stream_read_c(value vh, value vsid, value vcap)
+CAMLprim value sa_quic_stream_read_c(value vh, value vsid, value vcap,
+                                     value vout)
 {
-  CAMLparam3(vh, vsid, vcap);
+  CAMLparam4(vh, vsid, vcap, vout);
   struct quic_conn *qc = conn_of(Int64_val(vh));
   if (!qc) CAMLreturn(triple_str_int_int(NULL, 0, 0, E_INVAL));
   struct raw_stream *s = raw_get(qc, Int64_val(vsid));
@@ -1467,6 +1468,10 @@ CAMLprim value sa_quic_stream_read_c(value vh, value vsid, value vcap)
   if (cap < 0) CAMLreturn(triple_str_int_int(NULL, 0, 0, E_INVAL));
   size_t avail = s->recv.len - s->recv_off;
   size_t n = avail < (size_t)cap ? avail : (size_t)cap;
+  if (!Int_val(vout) && n > 0) {
+    int fin = (s->recv_fin && s->recv_off + n >= s->recv.len) ? 1 : 0;
+    CAMLreturn(triple_str_int_int(NULL, 0, fin, E_INVAL));
+  }
   const unsigned char *p = n ? s->recv.p + s->recv_off : NULL;
   /* copy out before mutating offsets (triple allocates) */
   unsigned char *copy = n ? malloc(n) : NULL;
@@ -1655,9 +1660,10 @@ CAMLprim value sa_http3_response_status_c(value vs, value vsid)
   if (!st || st->status == 0) CAMLreturn(pair_i64_int(0, E_AGAIN));
   CAMLreturn(pair_i64_int(st->status, 0));
 }
-CAMLprim value sa_http3_stream_read_c(value vs, value vsid, value vcap)
+CAMLprim value sa_http3_stream_read_c(value vs, value vsid, value vcap,
+                                      value vout)
 {
-  CAMLparam3(vs, vsid, vcap);
+  CAMLparam4(vs, vsid, vcap, vout);
   struct h3_session *ss = sess_of(Int64_val(vs));
   if (!ss) CAMLreturn(triple_str_int_int(NULL, 0, 0, E_INVAL));
   struct h3_stream *st = h3_get(ss, Int64_val(vsid));
@@ -1666,6 +1672,10 @@ CAMLprim value sa_http3_stream_read_c(value vs, value vsid, value vcap)
   if (cap < 0) CAMLreturn(triple_str_int_int(NULL, 0, 0, E_INVAL));
   size_t avail = st->body.len - st->body_off;
   size_t n = avail < (size_t)cap ? avail : (size_t)cap;
+  if (!Int_val(vout) && n > 0) {
+    int fin = (st->body_fin && st->body_off + n >= st->body.len) ? 1 : 0;
+    CAMLreturn(triple_str_int_int(NULL, 0, fin, E_INVAL));
+  }
   unsigned char *copy = n ? malloc(n) : NULL;
   if (n && !copy) CAMLreturn(triple_str_int_int(NULL, 0, 0, E_NOMEM));
   if (n) memcpy(copy, st->body.p + st->body_off, n);

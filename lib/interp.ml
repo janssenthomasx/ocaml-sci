@@ -14790,20 +14790,18 @@ and call_builtin it name args =
             if name = "sa_std_quic_stream_read"
             then
               Quic.stream_read_c (to_int64 (need 0)) (to_int64 (need 1)) cap
+                (if to_int64 (need 2) <> 0L then 1 else 0)
             else
               Quic.h3_stream_read_c (to_int64 (need 0)) (to_int64 (need 1))
-                cap
+                cap (if to_int64 (need 2) <> 0L then 1 else 0)
           in
           if data <> "" then begin
-            if to_int64 (need 2) = 0L then VInt (-22L)
-            else begin
-              write_bytes it (need 2) data;
-              mem_store it (need 4) U64
-                (VInt (Int64.of_int (String.length data)));
-              if to_int64 (need 5) <> 0L then
-                mem_store it (need 5) U32 (VInt (Int64.of_int fin));
-              VInt (Int64.of_int code)
-            end
+            write_bytes it (need 2) data;
+            mem_store it (need 4) U64
+              (VInt (Int64.of_int (String.length data)));
+            if to_int64 (need 5) <> 0L then
+              mem_store it (need 5) U32 (VInt (Int64.of_int fin));
+            VInt (Int64.of_int code)
           end
           else begin
             if to_int64 (need 5) <> 0L then

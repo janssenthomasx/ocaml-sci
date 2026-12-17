@@ -20,7 +20,7 @@ external conn_close_c : int64 -> int = "sa_quic_conn_close_c"
 external stream_open_c : int64 -> int64 * int = "sa_quic_stream_open_c"
 external stream_write_c : int64 -> int64 -> string -> int -> int64 * int
   = "sa_quic_stream_write_c"
-external stream_read_c : int64 -> int64 -> int64 -> string * int * int
+external stream_read_c : int64 -> int64 -> int64 -> int -> string * int * int
   = "sa_quic_stream_read_c"
 external h3_create_c : unit -> int64 * int = "sa_http3_session_create_c"
 external h3_bind_c : int64 -> int64 -> int = "sa_http3_session_bind_c"
@@ -36,7 +36,7 @@ external h3_submit_response_c : int64 -> int64 -> int -> string -> int
   = "sa_http3_submit_response_c"
 external h3_response_status_c : int64 -> int64 -> int64 * int
   = "sa_http3_response_status_c"
-external h3_stream_read_c : int64 -> int64 -> int64 -> string * int * int
+external h3_stream_read_c : int64 -> int64 -> int64 -> int -> string * int * int
   = "sa_http3_stream_read_c"
 
 type probe = {

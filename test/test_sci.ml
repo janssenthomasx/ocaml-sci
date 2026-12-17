@@ -25118,7 +25118,7 @@ let test_quic_loopback () =
             pump ();
             let (data, fin, code) =
               if !server <> 0L
-              then Quic.stream_read_c !server sid 64L
+              then Quic.stream_read_c !server sid 64L 1
               else ("", 0, -11)
             in
             if code = 0 then begin
@@ -25134,12 +25134,16 @@ let test_quic_loopback () =
           if ok_read then Quic.stream_write_c !server sid "pong-quic" 1
           else (0L, -5)
         in
-        let back = ref "" and back_fin = ref 0 in
+        let back = ref "" and back_fin = ref 0 and null_code = ref 0 in
         let rec wait_back n =
           if n <= 0 then false
           else begin
             pump ();
-            let (data, fin, code) = Quic.stream_read_c conn sid 64L in
+            (* out=null with data present: -22, no consume; the
+               normal read below must still see the full body *)
+            let (nd, _, nc) = Quic.stream_read_c conn sid 64L 0 in
+            if nc = -22 && nd = "" then null_code := -22;
+            let (data, fin, code) = Quic.stream_read_c conn sid 64L 1 in
             if code = 0 then begin
               back := !back ^ data;
               back_fin := fin;
@@ -25151,7 +25155,8 @@ let test_quic_loopback () =
         let ok_back = c6 = 0 && wait_back 300 in
         report "quic loopback"
           (c1 = 0 && c2 = 0 && c3 = 0 && ok_hs && ok_read && ok_back
-           && !got = "ping-quic" && !back = "pong-quic")
+           && !got = "ping-quic" && !back = "pong-quic"
+           && !null_code = -22)
           (Printf.sprintf "codes %d %d %d %d %d %d hs=%b got=%S back=%S"
              c1 c2 c3 c4 c5 c6 ok_hs !got !back);
         ignore (Quic.conn_close_c conn);
@@ -25240,12 +25245,14 @@ let test_http3_loopback () =
           end
         in
         let ok_status = c_resp = 0 && wait_status 300 in
-        let body = ref "" and body_fin = ref 0 in
+        let body = ref "" and body_fin = ref 0 and null_code = ref 0 in
         let rec wait_body n =
           if n <= 0 then false
           else begin
             pump ();
-            let (data, fin, code) = Quic.h3_stream_read_c csess sid 64L in
+            let (nd, _, nc) = Quic.h3_stream_read_c csess sid 64L 0 in
+            if nc = -22 && nd = "" then null_code := -22;
+            let (data, fin, code) = Quic.h3_stream_read_c csess sid 64L 1 in
             if code = 0 then begin
               body := !body ^ data;
               body_fin := fin;
@@ -25259,7 +25266,8 @@ let test_http3_loopback () =
           (c_listen = 0 && c_conn = 0 && ok_hs && c_bind1 = 0
            && c_bind2 = 0 && ok_req && c_path = 0 && path_v = "/hello"
            && c_method = 0 && method_v = "GET" && ok_status
-           && !status = 200L && ok_body && !body = "hello-h3")
+           && !status = 200L && ok_body && !body = "hello-h3"
+           && !null_code = -22)
           (Printf.sprintf
              "listen=%d conn=%d hs=%b bind=%d/%d req=%b path=%S method=%S               status=%Ld body=%S"
              c_listen c_conn ok_hs c_bind1 c_bind2 ok_req path_v method_v

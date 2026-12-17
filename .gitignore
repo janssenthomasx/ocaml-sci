@@ -10,3 +10,4 @@
 *.ll
 *.sab
 !test/fixtures/*.sab
+bear_sysfile_test.txt
