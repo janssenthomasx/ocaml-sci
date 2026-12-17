@@ -274,7 +274,7 @@ let test_frontend () =
      }\n"
     1;
   expect_sla_error "reject struct decl"
-    "struct Point { x: i32 }" "not in the sla unit 3 subset";
+    "struct Point { x: i32 }" "not in the sla unit 4 subset";
   expect_run "while true break"
     "fn main() -> i32 { while true { break; }; return 0; }" 0;
   expect_run "while sum 04"
@@ -387,13 +387,13 @@ let test_frontend () =
     "for range bounds must be integers";
   expect_sla_error "reject float value"
     "fn main() -> i32 { let x = 1.5; return 0; }"
-    "not in the sla unit 3 subset";
+    "not in the sla unit 4 subset";
   expect_sla_error "reject println non-string"
     "fn main() -> i32 { println(42); return 0; }"
     "string";
-  expect_sla_error "reject println two args"
+  expect_sla_error "reject println arg without placeholder"
     "fn main() -> i32 { println(\"a\", \"b\"); return 0; }"
-    "exactly one";
+    "placeholder";
   expect_sla_error "reject str_eq non-string"
     "fn main() -> i32 { if str_eq(\"a\", 1) { return 1; }; return 0; }"
     "string";
@@ -405,10 +405,10 @@ let test_frontend () =
     "str_eq";
   expect_sla_error "reject string parameter"
     "fn f(s: string) -> i32 { return 0; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 3 subset";
+    "not in the sla unit 4 subset";
   expect_sla_error "reject string return"
     "fn f() -> string { return \"x\"; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 3 subset";
+    "not in the sla unit 4 subset";
   expect_sla_error "reject undefined call"
     "fn main() -> i32 { nosuchfn(1); return 0; }"
     "undefined function";
@@ -420,7 +420,177 @@ let test_frontend () =
     "fn main() -> i32 { let x: i32 = true; return x; }" "annotated";
   expect_sla_error "reject borrow param"
     "fn f(&x: i32) -> i32 { return x; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 3 subset"
+    "not in the sla unit 4 subset"
+
+(* ------------------------------------------------------------------ *)
+(* Unit 4: @import resolution and format println                      *)
+(* ------------------------------------------------------------------ *)
+
+let test_unit4 () =
+  expect_run_stdout "fmt println int"
+    "fn main() -> i32 { println(\"{}\", 2 + 3 * 4); return 0; }"
+    0 "14\n";
+  expect_run_stdout "fmt println negative int"
+    "fn main() -> i32 { println(\"{}\", -(2 + 3)); return 0; }"
+    0 "-5\n";
+  expect_run_stdout "fmt println zero"
+    "fn main() -> i32 { println(\"{}\", 0); return 0; }"
+    0 "0\n";
+  expect_run_stdout "fmt println i32 min"
+    "fn main() -> i32 { let x: i32 = -2147483648; println(\"{}\", x); return 0; }"
+    0 "-2147483648\n";
+  expect_run_stdout "fmt println i64 min"
+    "fn main() -> i32 { let x: i64 = -9223372036854775808; println(\"{}\", x); return 0; }"
+    0 "-9223372036854775808\n";
+  expect_run_stdout "fmt println u32 big"
+    "fn main() -> i32 { let x: u32 = 4000000000; println(\"{}\", x); return 0; }"
+    0 "4000000000\n";
+  expect_run_stdout "fmt println u64 max"
+    "fn main() -> i32 { let x: u64 = 18446744073709551615; println(\"{}\", x); return 0; }"
+    0 "18446744073709551615\n";
+  expect_run_stdout "fmt println bool true false"
+    "fn main() -> i32 { println(\"{}\", 5 > 3); println(\"{}\", 5 == 3); return 0; }"
+    0 "true\nfalse\n";
+  expect_run_stdout "fmt println string arg"
+    "fn main() -> i32 { let s = \"hello\"; println(\"{} world\", s); return 0; }"
+    0 "hello world\n";
+  expect_run_stdout "fmt println mixed text"
+    "fn main() -> i32 { println(\"hi {}, n={}!\", \"sa\", 3); return 0; }"
+    0 "hi sa, n=3!\n";
+  expect_run_stdout "fmt println multi args"
+    "fn main() -> i32 { println(\"{},{},{}\", 1, 2, 3); return 0; }"
+    0 "1,2,3\n";
+  expect_run_stdout "fmt println call args"
+    "fn sq(x: i32) -> i32 { return x * x; } \
+     fn main() -> i32 { println(\"{}\", sq(9)); return 0; }"
+    0 "81\n";
+  expect_run_stdout "fmt println escapes"
+    "fn main() -> i32 { println(\"{}{{}}\", 7); return 0; }"
+    0 "7{}\n";
+  expect_run_stdout "fmt println via format call"
+    "fn main() -> i32 { let x = 3; let y = 4; \
+     println(format(\"sum={}, prod={}\", x + y, x * y)); return 0; }"
+    0 "sum=7, prod=12\n";
+  expect_run_stdout "fmt println loop accum"
+    "fn main() -> i32 { let t = 0; let i = 0; \
+     while i < 10 { t = t + i; i = i + 1; } println(\"{}\", t); return 0; }"
+    0 "45\n";
+  expect_run_stdout "import fmt print resolved"
+    "@import \"sa_std/io/print.sai\"\n@import \"sa_std/fmt.sai\"\n\
+     fn main() -> i32 { println(\"{}\", 42); return 0; }"
+    0 "42\n";
+  expect_run_stdout "import string resolved"
+    "@import \"sa_std/string.sa\"\n\
+     fn main() -> i32 { let s = \"x\"; println(\"{}\", s); return 0; }"
+    0 "x\n";
+  expect_run_stdout "import duplicate resolved"
+    "@import \"sa_std/fmt.sai\"\n@import \"sa_std/fmt.sai\"\n\
+     fn main() -> i32 { println(\"{}\", 1); return 0; }"
+    0 "1\n";
+  expect_run_stdout "ptr annotated string"
+    "fn main() -> i32 { let a: ptr = \"hello\"; \
+     if !str_eq(a, \"hello\") { return 1; }; println(\"{}\", a); return 0; }"
+    0 "hello\n";
+  expect_tests_pass "10 strings @test form passes"
+    "@import \"sa_std/io/print.sai\"\n@import \"sa_std/fmt.sai\"\n\
+     @import \"sa_std/string.sa\"\n\
+     fn main() -> i32 { return 0; }\n\
+     @test \"basic 10 strings format eq\"() {\n\
+    \    let s = \"hello\";\n\
+    \    if !str_eq(s, \"hello\") { panic(1001); };\n\
+    \    if str_eq(s, \"world\") { panic(1002); };\n\
+    \    println(\"{}\", s);\n\
+    \    println(\"{} world\", s);\n\
+    \    let name = \"sa\";\n\
+    \    let n = 3;\n\
+    \    println(\"hi {}, n={}!\", name, n);\n\
+    \    let a: ptr = \"hello\";\n\
+    \    if !str_eq(a, \"hello\") { panic(1003); };\n\
+    \    println(\"{}\", a);\n\
+     }\n"
+    1;
+  expect_sla_error "reject unresolved vec import"
+    "@import \"sa_std/vec.sa\"\nfn main() -> i32 { return 0; }"
+    "not resolved";
+  expect_sla_error "reject unknown import path"
+    "@import \"sa_std/nope.sai\"\nfn main() -> i32 { return 0; }"
+    "not resolved";
+  expect_sla_error "reject import names path"
+    "@import \"sa_std/hashmap.sa\"\nfn main() -> i32 { return 0; }"
+    "sa_std/hashmap.sa";
+  expect_sla_error "reject format too few args"
+    "fn main() -> i32 { println(\"{},{}\", 1); return 0; }"
+    "placeholder";
+  expect_sla_error "reject format too many args"
+    "fn main() -> i32 { println(\"{}\", 1, 2); return 0; }"
+    "placeholder";
+  expect_sla_error "reject format placeholder no args"
+    "fn main() -> i32 { println(\"{}\"); return 0; }"
+    "placeholder";
+  expect_sla_error "reject debug placeholder"
+    "fn main() -> i32 { println(\"{:?}\", 1); return 0; }"
+    "placeholder";
+  expect_sla_error "reject positional placeholder"
+    "fn main() -> i32 { println(\"{0}\", 1); return 0; }"
+    "placeholder";
+  expect_sla_error "reject unterminated brace"
+    "fn main() -> i32 { println(\"{\", 1); return 0; }"
+    "unterminated";
+  expect_sla_error "reject unmatched close brace"
+    "fn main() -> i32 { println(\"}\"); return 0; }"
+    "unmatched";
+  expect_sla_error "reject float format arg"
+    "fn main() -> i32 { println(\"{}\", 1.5); return 0; }"
+    "not in the sla unit 4 subset";
+  expect_sla_error "reject format as value"
+    "fn main() -> i32 { if str_eq(format(\"{}\", 1), \"1\") { return 1; }; return 0; }"
+    "format(...) as a value";
+  expect_sla_error "reject format let bound"
+    "fn main() -> i32 { let s = format(\"{}\", 1); println(s); return 0; }"
+    "format(...) as a value";
+  expect_sla_error "reject nonliteral format string"
+    "fn main() -> i32 { let f = \"{}\"; println(f, 1); return 0; }"
+    "string literal";
+  expect_sla_error "reject println no args"
+    "fn main() -> i32 { println(); return 0; }"
+    "at least one";
+  (* Regression (found by unit-4 full-source scan, demos 429/432):
+     assignments to outer variables inside if branches / blocks
+     must write through; two loop-carried slots initialised from
+     the same source must not alias. *)
+  expect_run "if branch assign writes through"
+    "fn f(n: i32) -> i32 { let m = n; \
+     if m % 2 == 0 { m = m / 2; } else { m = 3 * m + 1; }; return m; } \
+     fn main() -> i32 { return f(7); }"
+    22;
+  expect_run "if no-else assign writes through"
+    "fn main() -> i32 { let x = 1; if x == 1 { x = 41; }; return x + 1; }"
+    42;
+  expect_run "block assign writes through"
+    "fn main() -> i32 { let x = 1; { x = 9; } return x; }"
+    9;
+  expect_run "nested if assign writes through"
+    "fn main() -> i32 { let x = 0; \
+     if x == 0 { if x == 0 { x = 5; }; }; return x; }"
+    5;
+  expect_run_stdout "collatz peak 429 form"
+    "fn collatz_peak(n: i32) -> i32 { let m = n; let peak = n; \
+     while m != 1 { if m % 2 == 0 { m = m / 2; } else { m = 3 * m + 1; }; \
+     if m > peak { peak = m; }; } return peak; } \
+     fn main() -> i32 { println(\"{},{}\", collatz_peak(7), collatz_peak(27)); return 0; }"
+    0 "52,9232\n";
+  expect_run_stdout "collatz peak recursive 432 form"
+    "fn peak_rec_trace(n: i32, peak: i32) -> i32 { \
+     if n == 1 { return peak; }; let m = n; \
+     if m % 2 == 0 { m = m / 2; } else { m = 3 * m + 1; }; \
+     if m > peak { peak = m; }; return peak_rec_trace(m, peak); } \
+     fn main() -> i32 { println(\"{}\", peak_rec_trace(27, 27)); return 0; }"
+    0 "9232\n";
+  expect_run "two carried slots same source"
+    "fn f(n: i32) -> i32 { let m = n; let p = n; \
+     while m != 1 { m = m - 1; p = p + 1; } return p; } \
+     fn main() -> i32 { return f(7); }"
+    13
 
 (* ------------------------------------------------------------------ *)
 (* Differential driver modes                                          *)
@@ -480,6 +650,13 @@ let run_file path =
       Printf.eprintf "SA referee trap %s\n%!" (Trap.name r.Trap.trap);
       exit 2
 
+let dump_sa path =
+  let src = read_file path in
+  try print_string (Sla_frontend.compile_to_sa src)
+  with Sla_error.Error (span, msg) ->
+    Printf.eprintf "%s\n%!" (Sla_error.format ~filename:path (span, msg));
+    exit 2
+
 let lex_file path =
   let src = read_file path in
   List.iter
@@ -490,8 +667,10 @@ let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
   | _ :: "--lex-file" :: path :: _ -> lex_file path
+  | _ :: "--dump-sa" :: path :: _ -> dump_sa path
   | _ ->
       test_lexer ();
       test_frontend ();
+      test_unit4 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1

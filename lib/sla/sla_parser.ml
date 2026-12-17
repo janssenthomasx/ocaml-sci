@@ -1,10 +1,10 @@
-(* SLA parser for the unit-3 subset (see Sla_ast).  Grammar shapes
+(* SLA parser for the unit-4 subset (see Sla_ast).  Grammar shapes
    follow the referee parser (sa_plugin_sla src/parser.zig):
    [fn] declarations with [name: type] parameters and [-> type]
    returns, [let]/[return] statements, [while]/[for] loops,
    expression-oriented blocks with an optional tail expression,
    and Rust-like operator precedence.  Constructs outside the
-   subset fail with a named "not in sla unit 3 subset" error at
+   subset fail with a named "not in sla unit 4 subset" error at
    the offending token. *)
 
 open Sla_ast
@@ -52,7 +52,7 @@ let expect_ident st what =
            (Sla_lexer.describe (cur st)))
 
 let unsupported st what =
-  err st (what ^ " is not in the sla unit 3 subset")
+  err st (what ^ " is not in the sla unit 4 subset")
 
 (* Decode a raw string lexeme (quotes included).  Only the escapes
    the unit-1 surface needs; anything else is a loud error. *)
@@ -92,7 +92,7 @@ let ty_of_name st name =
   | _ ->
       err st
         (Printf.sprintf
-           "type '%s' is not in the sla unit 3 subset (integer/bool/void types; string/ptr only as string literal values)"
+           "type '%s' is not in the sla unit 4 subset (integer/bool/void types; string/ptr only as string literal values)"
            name)
 
 let parse_ty st =
@@ -486,7 +486,7 @@ let parse_decl st =
             | Sla_lexer.String_lit raw ->
                 advance st;
                 ignore (accept_sym st Sla_lexer.Semicolon);
-                Import (decode_string st raw)
+                Import (decode_string st raw, sp)
             | _ -> err st "expected a string path after @import")
        | Sla_lexer.Ident "test" ->
            advance st;
@@ -502,7 +502,7 @@ let parse_decl st =
        | Sla_lexer.Ident other ->
            err st
              (Printf.sprintf
-                "@%s declarations are not in the sla unit 3 subset" other)
+                "@%s declarations are not in the sla unit 4 subset" other)
        | _ ->
            err st
              (Printf.sprintf "expected a declaration after '@', found %s"
@@ -518,7 +518,7 @@ let parse_decl st =
   | Sla_lexer.Keyword kw ->
       err st
         (Printf.sprintf
-           "'%s' declarations are not in the sla unit 3 subset" kw)
+           "'%s' declarations are not in the sla unit 4 subset" kw)
   | Sla_lexer.Invalid ->
       err st (Printf.sprintf "invalid character '%s'" (cur st).Sla_lexer.lexeme)
   | _ ->

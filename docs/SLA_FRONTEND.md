@@ -127,10 +127,66 @@ string assignment in a loop, float range bounds).  The referee
 differential extends the stripped-println arm to the loop demos
 04/05/32/147/202/48/146/161 with their `@test` bodies verbatim.
 
+## Unit 4 (this commit)
+
+`@import` resolution + format `println` (muse 60080):
+
+- `@import` paths resolve against the referee stdlib surfaces
+  the subset implements: `sa_std/fmt.sai` (format surface),
+  `sa_std/io/print.sai` (println surface) and `sa_std/string.sa`
+  (string surface — the subset's string builtins are `str_eq`
+  and string `println`).  Any other path is a loud error naming
+  the path and listing the resolved set; resolution happens
+  before any function lowering.  `println`/`format` stay
+  name-special builtins with no import gating, matching the
+  referee corpus (`14_bool_logic` prints with no imports).
+- Format `println`: `println("fmt", args...)` where the format
+  is a string literal.  Placeholders are exactly `{}` (the only
+  shape in the referee basic corpus: 2530 occurrences), with
+  `{{`/`}}` literal-brace escapes; any other placeholder shape
+  (`{:?}`, `{0}`, a lone `{`/`}`) and any placeholder/argument
+  count mismatch is a loud error.  Arguments are evaluated
+  first (referee order), then printed left to right: signed
+  integers in decimal (sign-extended to i64, generated
+  `@__sla_print_i64` digit recursion — i64 min prints correctly
+  via unsigned magnitude), unsigned integers via
+  `@__sla_print_u64`, bools as `true`/`false`, strings as their
+  bytes.  Float arguments are loudly rejected.
+- `println(format("fmt", args...))` lowers identically.
+  `format(...)` as a value (let-bound, `str_eq` argument, ...)
+  is loudly rejected: computed strings need runtime buffers
+  and ownership tracking, a later unit.  Template literals
+  likewise stay rejected (referee `94_nested_tpl` needs both).
+- Two lowering defects found by the unit-4 full-source corpus
+  scan and fixed here: (1) assignments to outer variables
+  inside `if` branches or bare blocks were silently dropped
+  (branch environments are discarded at the join); branch/block
+  entry now pins outer-assigned variables so assignments write
+  through to the shared slot, as loop bodies already did.
+  (2) Two loop-carried slots initialised from the same source
+  register aliased one SA object and trapped UseAfterMove at
+  the back-edge merge (demos 429/432); register copies now go
+  through a value-preserving op (`add`/`eq`) so every slot
+  owns a fresh object.
+
+Verification: `test/test_sla.ml` gains format-println stdout
+cases (signed/unsigned edges incl. i32/i64 min and u64 max,
+bools, strings, mixed text, escapes, `format(...)` in
+`println`), import-resolution cases, the `10_strings` `@test`
+shape, negative probes (unresolved/unknown imports, placeholder
+mismatches and shapes, `format(...)` as a value, non-literal
+format, float argument), and regression cases for the two
+lowering fixes.  The referee differential moves to full
+sources: 139 of 925 basic demos pass end-to-end (main exit 0,
+all `@test` ok), 17 of them with stdout asserted against
+referee-pinned values; 345 fail loudly on out-of-subset
+constructs and 441 on unresolved imports (`vec.sa` et al.).
+
 ## Next units (planned)
 
-4. `@import` resolution against `.sai`/`.sal` contracts; format
-   `println` and the wider `sa_std` print surface.
-5. Structs/enums and field access; arrays/`Vec` surface.
-6. Float arithmetic; casts (`as`).
-7. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.
+5. Computed strings: `format(...)` as a value + template
+   literals (runtime buffers, ownership); then `94_nested_tpl`.
+6. Structs/enums and field access; arrays/`Vec` surface
+   (resolves `sa_std/vec.sa`).
+7. Float arithmetic; casts (`as`).
+8. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.

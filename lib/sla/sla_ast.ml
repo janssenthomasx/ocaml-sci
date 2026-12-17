@@ -1,14 +1,15 @@
 (* SLA abstract syntax for the ocaml-sci SLA frontend.
 
-   Unit 3 scope (see docs/SLA_FRONTEND.md): integer/bool functions,
+   Unit 4 scope (see docs/SLA_FRONTEND.md): integer/bool functions,
    [let]/assignment/[return], [if]/[else] as statement and
    expression, [while]/[for] loops with [break]/[continue], calls,
-   [panic], string literals with [println]/[str_eq], [@import]
-   records, [@test] declarations and [extern fn] declarations.
-   Everything else in the referee grammar (structs, enums, traits,
-   generics, do-while, strings-as-values, ...) parses only where
-   noted and is rejected loudly by the parser or the lowering,
-   never silently dropped. *)
+   [panic], string literals with [println] (including [{}] format
+   placeholders and [format(...)] as [println]'s argument) and
+   [str_eq], resolved [@import] declarations, [@test] declarations
+   and [extern fn] declarations.  Everything else in the referee
+   grammar (structs, enums, traits, generics, do-while,
+   strings-as-values, ...) parses only where noted and is rejected
+   loudly by the parser or the lowering, never silently dropped. *)
 
 type ty = Sa_types.prim_type
 
@@ -71,6 +72,6 @@ type test_decl = {
 type decl =
   | Func of func_decl
   | Test of test_decl
-  | Import of string
+  | Import of string * Sla_error.span
 
 type program = { decls : decl list }
