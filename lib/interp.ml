@@ -20433,14 +20433,25 @@ and call_builtin it name args =
                 | None -> rest1
               in
               let default_port = if scheme = "https" || scheme = "wss" then 443 else 80 in
+              (* sci: std.fmt.parseInt(u16, s, 10) -- optional leading
+                 '+', underscores ignored, at least one digit,
+                 overflow invalid (check per digit, never wrap). *)
               let parse_port s =
-                if s = "" then None
-                else
-                  let v = ref 0 and ok = ref true in
-                  String.iter (fun ch ->
-                    if ch < '0' || ch > '9' then ok := false
-                    else v := !v * 10 + (Char.code ch - 48)) s;
-                  if !ok && !v <= 65535 then Some !v else None
+                let n = String.length s in
+                let i = ref (if n > 0 && s.[0] = '+' then 1 else 0) in
+                let v = ref 0 and digits = ref 0 and ok = ref true in
+                while !ok && !i < n do
+                  let ch = s.[!i] in
+                  if ch = '_' then incr i
+                  else if ch < '0' || ch > '9' then ok := false
+                  else begin
+                    incr digits;
+                    v := !v * 10 + (Char.code ch - 48);
+                    if !v > 65535 then ok := false;
+                    incr i
+                  end
+                done;
+                if !ok && !digits > 0 then Some !v else None
               in
               let (host, port, valid) =
                 if String.length rest2 > 0 && rest2.[0] = '[' then
@@ -20448,12 +20459,15 @@ and call_builtin it name args =
                   | Some ci ->
                       let h = String.sub rest2 1 (ci - 1) in
                       let after = String.sub rest2 (ci + 1) (String.length rest2 - ci - 1) in
+                      (* sci parseUrlParts: junk after ']' that does
+                         not start with ':' is ignored; ':' starts a
+                         port span that must parse (empty invalid). *)
                       if after = "" then (h, default_port, true)
-                      else if String.length after > 1 && after.[0] = ':' then
+                      else if after.[0] = ':' then
                         (match parse_port (String.sub after 1 (String.length after - 1)) with
                          | Some p -> (h, p, true)
                          | None -> (h, default_port, false))
-                      else (h, default_port, false)
+                      else (h, default_port, true)
                   | None -> ("", default_port, false)
                 else
                   match String.rindex_opt rest2 ':' with
@@ -20465,32 +20479,49 @@ and call_builtin it name args =
               in
               if not valid || host = "" then VInt 1L
               else begin
+                (* sci copyOut: out_len cleared first (stays 0 on
+                   truncation), null out skips copy but still reports
+                   length, cap is u64 (negative i64 bits = huge). *)
                 let copy_out src out_idx cap_idx len_idx =
-                  match (arg out_idx, arg len_idx) with
-                  | Some outv, Some lenv ->
-                      let cap = Int64.to_int (to_int64 (need cap_idx)) in
-                      if (match decode_ptr it outv with Some _ -> String.length src > cap | None -> false)
-                      then false
-                      else begin
-                        (match decode_ptr it outv with
-                         | Some _ -> mem_copy_in it outv src
-                         | None -> ());
-                        mem_store it lenv U64 (VInt (Int64.of_int (String.length src)));
-                        true
-                      end
-                  | Some _, None -> true
-                  | None, Some lenv ->
-                      mem_store it lenv U64 (VInt (Int64.of_int (String.length src)));
-                      true
-                  | None, None -> true
+                  (* null is VPtr(0,0)/VInt 0, not a missing arg:
+                     each out/len is independently omittable. *)
+                  let present = function
+                    | Some v -> not (is_null v) && decode_ptr it v <> None
+                    | None -> false
+                  in
+                  let lenv = arg len_idx in
+                  (match lenv with
+                   | Some lv when present lenv ->
+                       mem_store it lv U64 (VInt 0L)
+                   | _ -> ());
+                  let truncated =
+                    match arg out_idx with
+                    | Some outv when present (arg out_idx) ->
+                        let cap = to_int64 (need cap_idx) in
+                        if cap >= 0L
+                           && Int64.of_int (String.length src) > cap
+                        then true
+                        else begin mem_copy_in it outv src; false end
+                    | _ -> false
+                  in
+                  if truncated then false
+                  else begin
+                    (match lenv with
+                     | Some lv when present lenv ->
+                         mem_store it lv U64
+                           (VInt (Int64.of_int (String.length src)))
+                     | _ -> ());
+                    true
+                  end
                 in
                 if not (copy_out scheme 2 3 4) then VInt 9L
                 else if not (copy_out host 5 6 7) then VInt 9L
                 else if not (copy_out path 8 9 10) then VInt 9L
                 else begin
                   (match arg 11 with
-                   | Some pv -> mem_store it pv U32 (VInt (Int64.of_int port))
-                   | None -> ());
+                   | Some pv when not (is_null pv) ->
+                       mem_store it pv U32 (VInt (Int64.of_int port))
+                   | _ -> ());
                   VInt 0L
                 end
               end
