@@ -706,6 +706,11 @@ let rec is_null = function
   | VFn _ -> false
   | VFallible (_, v) -> is_null v
 
+let std_last_error_state = ref 0L
+let finish_std code =
+  std_last_error_state := code;
+  VInt code
+
 let block_bytes it (b, _) =
   match Hashtbl.find_opt it.blocks b with
   | Some bytes -> bytes
@@ -21942,43 +21947,47 @@ and call_builtin it name args =
       let ah = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.net_addrs ah with
        | Some na -> intern_text it (net_addr_host_text na)
-       | None -> null_ptr)
+       | None -> std_last_error_state := 2L; null_ptr)
   | "sa_net_addr_host_len" ->
       let ah = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.net_addrs ah with
        | Some na -> VInt (Int64.of_int (String.length (net_addr_host_text na)))
-       | None -> VInt 0L)
+       | None -> std_last_error_state := 2L; VInt 0L)
   | "sa_net_addr_port" ->
       let ah = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.net_addrs ah with
        | Some na -> VInt (Int64.of_int na.na_port)
-       | None -> VInt 0L)
+       | None -> std_last_error_state := 2L; VInt 0L)
   | "sa_net_addr_family" ->
       let ah = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.net_addrs ah with
        | Some na -> VInt (Int64.of_int (if na.na_v6 then 10 else 2))
-       | None -> VInt 0L)
+       | None -> std_last_error_state := 2L; VInt 0L)
   | "sa_net_addr_scope_id" ->
       let ah = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.net_addrs ah with
        | Some na -> VInt (if na.na_v6 then na.na_scope else 0L)
-       | None -> VInt 0L)
+       | None -> std_last_error_state := 2L; VInt 0L)
   | "sa_net_addr_free" ->
       let ah = Int64.to_int (to_int64 (need 0)) in
       if Hashtbl.mem it.net_addrs ah then begin
         Hashtbl.remove it.net_addrs ah;
+        std_last_error_state := 0L;
         VFallible (0L, VInt 0L)
       end
-      else VFallible (2L, VInt 0L)
+      else begin
+        std_last_error_state := 2L;
+        VFallible (2L, VInt 0L)
+      end
   | "sa_std_net_addr_format" ->
-      if is_null (need 3) then VInt 1L else begin
+      if is_null (need 3) then finish_std 1L else begin
         mem_store it (need 3) U64 (VInt 0L);
-        if is_null (need 1) && to_int64 (need 2) <> 0L then VInt 1L else begin
+        if is_null (need 1) && to_int64 (need 2) <> 0L then finish_std 1L else begin
       let ah = Int64.to_int (to_int64 (need 0)) in
       let cap = Int64.to_int (to_int64 (need 2)) in
       mem_store it (need 3) U64 (VInt 0L);
       (match Hashtbl.find_opt it.net_addrs ah with
-       | None -> VInt 2L
+       | None -> finish_std 2L
        | Some na ->
            let text =
              if na.na_v6 then
@@ -21990,11 +21999,11 @@ and call_builtin it name args =
                ^ "." ^ string_of_int (Char.code b.[2]) ^ "."
                ^ string_of_int (Char.code b.[3]) ^ ":" ^ string_of_int na.na_port
            in
-           if String.length text > cap then VInt 9L
+           if String.length text > cap then finish_std 9L
            else begin
              mem_copy_in it (need 1) text;
              mem_store it (need 3) U64 (VInt (Int64.of_int (String.length text)));
-             VInt 0L
+             finish_std 0L
            end)
         end
       end
@@ -24327,10 +24336,10 @@ and call_builtin it name args =
   | "sa_std_net_addr_reverse_lookup" ->
       let ah = Int64.to_int (to_int64 (need 0)) in
       let cap = Int64.to_int (to_int64 (need 2)) in
-      if to_int64 (need 3) = 0L then VInt 1L
+      if is_null (need 3) then finish_std 1L
       else
         (match Hashtbl.find_opt it.net_addrs ah with
-         | None -> VInt 2L
+         | None -> finish_std 2L
          | Some na ->
              let iptext =
                if na.na_v6 then format_ipv6_bytes na.na_ip
@@ -24344,12 +24353,12 @@ and call_builtin it name args =
                 let name = he.Unix.h_name in
                 mem_store it (need 3) U64
                   (VInt (Int64.of_int (String.length name)));
-                if String.length name > cap then VInt 9L
+                if String.length name > cap then finish_std 9L
                 else begin
                   mem_copy_in it (need 1) name;
-                  VInt 0L
+                  finish_std 0L
                 end
-              with _ -> VInt 6L))
+              with _ -> finish_std 6L))
   | "sa_std_net_udp_peek_from" ->
       let sh = Int64.to_int (to_int64 (need 0)) in
       let cap = Int64.to_int (to_int64 (need 2)) in
@@ -24695,7 +24704,7 @@ and call_builtin it name args =
         mem_store it (need 2) U64 (VInt (Int64.of_int (String.length name)));
         VInt 0L
       end
-  | "sa_std_last_error" -> VInt 0L
+  | "sa_std_last_error" -> VInt !std_last_error_state
   | "sa_mem_copy" | "sa_mem_copy_nonoverlapping" ->
       let dstv = need 0 in
       let srcv = need 1 in
@@ -24847,26 +24856,26 @@ and call_builtin it name args =
   | "sa_time_sleep_ns" ->
       let ns = to_int64 (need 0) in
       sleep_ns_total (Int64.to_float ns /. 1000000000.0);
-      VInt 0L
+      finish_std 0L
   | "sa_time_sleep_ms" ->
       let ms = Int64.to_float (to_int64 (need 0)) in
       sleep_ns_total (ms /. 1000.0);
-      VInt 0L
+      finish_std 0L
   | "sa_time_iso_from_unix_ms" ->
       fmt_new it (iso_from_ms_string (to_int64 (need 0)))
   | "sa_time_parse_iso" ->
-      if is_null (need 2) then VInt 1L else begin
+      if is_null (need 2) then finish_std 1L else begin
         mem_store it (need 2) I64 (VInt 0L);
-        if is_null (need 0) && to_int64 (need 1) <> 0L then VInt 1L else begin
+        if is_null (need 0) && to_int64 (need 1) <> 0L then finish_std 1L else begin
       let plen = Int64.to_int (to_int64 (need 1)) in
       let text = bytes_of_ptr it (need 0) plen in
       (match parse_iso_ms text with
        | Some ms ->
            mem_store it (need 2) I64 (VInt ms);
-           VInt 0L
+           finish_std 0L
        | None ->
            mem_store it (need 2) I64 (VInt 0L);
-           VInt 1L)
+           finish_std 1L)
         end
       end
   | "sa_time_get_full_year" ->
@@ -24901,7 +24910,7 @@ and call_builtin it name args =
   | "sa_time_format_utc" ->
       fmt_new it (time_format_utc (to_int64 (need 0)) (to_int64 (need 1)))
   | "sa_time_utc_now" ->
-      if is_null (need 0) then VInt 1L else begin
+      if is_null (need 0) then finish_std 1L else begin
       let now_ms = Int64.of_float (floor (Unix.gettimeofday () *. 1000.0)) in
       let now_ns = Int64.of_float (Unix.gettimeofday () *. 1000000000.0) in
       let (y, mo, d, h, mi, sec, milli, _days) = civil_parts now_ms in
@@ -24915,7 +24924,7 @@ and call_builtin it name args =
       mem_store it (ptr_add outp 21) U8 (VInt mi);
       mem_store it (ptr_add outp 22) U8 (VInt sec);
       mem_store it (ptr_add outp 24) U16 (VInt milli);
-      VInt 0L
+      finish_std 0L
       end
   | "sa_time_buffer_data" ->
       let h = Int64.to_int (to_int64 (need 0)) in
@@ -24931,9 +24940,9 @@ and call_builtin it name args =
       let h = Int64.to_int (to_int64 (need 0)) in
       if Hashtbl.mem it.fmt_buffers h then begin
         Hashtbl.remove it.fmt_buffers h;
-        VInt 0L
+        finish_std 0L
       end
-      else VInt 2L
+      else finish_std 2L
   | "sa_env_get" ->
       let klen = Int64.to_int (to_int64 (need 1)) in
       let key = bytes_of_ptr it (need 0) klen in

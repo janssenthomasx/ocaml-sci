@@ -4760,10 +4760,32 @@ let emit_builtins m buf =
     e "    movq xmm0, rax";
     e "    ret"
   end;
+  if ((declared "sa_time_buffer_data" && not (defined "sa_time_buffer_data")) ||
+      (declared "sa_time_buffer_len" && not (defined "sa_time_buffer_len")) ||
+      (declared "sa_time_buffer_free" && not (defined "sa_time_buffer_free")))
+  then begin
+    e ".Ltime_buf_valid:";
+    e "    mov rax, rdi";
+    e "    lea rcx, [rip + sa_heap]";
+    e "    sub rax, rcx";
+    e "    cmp rax, 16777192";
+    e "    ja .Ltbv_bad";
+    e "    and eax, 15";
+    e "    cmp eax, 8";
+    e "    jne .Ltbv_bad";
+    e "    cmp dword ptr [rdi+8], 1179992660";
+    e "    jne .Ltbv_bad";
+    e "    xor eax, eax";
+    e "    ret";
+    e ".Ltbv_bad:";
+    e "    mov eax, 1";
+    e "    ret";
+  end;
   if declared "sa_time_buffer_data" && not (defined "sa_time_buffer_data") then begin
     e "sa_time_buffer_data:";
-    e "    test rdi, rdi";
-    e "    jz .Ltime_bdata_null";
+    e "    call .Ltime_buf_valid";
+    e "    test eax, eax";
+    e "    jnz .Ltime_bdata_null";
     e "    lea rax, [rdi+16]";
     e "    ret";
     e ".Ltime_bdata_null:";
@@ -4772,8 +4794,9 @@ let emit_builtins m buf =
   end;
   if declared "sa_time_buffer_len" && not (defined "sa_time_buffer_len") then begin
     e "sa_time_buffer_len:";
-    e "    test rdi, rdi";
-    e "    jz .Ltime_blen_zero";
+    e "    call .Ltime_buf_valid";
+    e "    test eax, eax";
+    e "    jnz .Ltime_blen_zero";
     e "    mov rax, [rdi]";
     e "    ret";
     e ".Ltime_blen_zero:";
@@ -4782,11 +4805,15 @@ let emit_builtins m buf =
   end;
   if declared "sa_time_buffer_free" && not (defined "sa_time_buffer_free") then begin
     e "sa_time_buffer_free:";
-    e "    test rdi, rdi";
-    e "    jnz .Ltime_bfree_ok";
+    e "    call .Ltime_buf_valid";
+    e "    test eax, eax";
+    e "    jz .Ltime_bfree_ok";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 2";
     e "    mov eax, 2";
     e "    ret";
     e ".Ltime_bfree_ok:";
+    e "    mov qword ptr [rdi+8], 0";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 0";
     e "    xor eax, eax";
     e "    ret"
   end;
@@ -15119,10 +15146,12 @@ let emit_builtins m buf =
       e "    test rax, rax";
       e "    js .Ltime_sleep_err";
       e "    add rsp, 32";
+      e "    mov qword ptr [rip + sa_std_last_error_state], 0";
       e "    xor eax, eax";
       e "    ret";
       e ".Ltime_sleep_err:";
       e "    add rsp, 32";
+      e "    mov qword ptr [rip + sa_std_last_error_state], 6";
       e "    mov eax, 6";
       e "    ret";
       e "sa_time_sleep_ms:";
@@ -15133,6 +15162,7 @@ let emit_builtins m buf =
       e "    mov rdi, rax";
       e "    jmp sa_time_sleep_ns";
       e ".Ltime_sleep_inv:";
+      e "    mov qword ptr [rip + sa_std_last_error_state], 1";
       e "    mov eax, 1";
       e "    ret";
   end;
@@ -15351,6 +15381,7 @@ let emit_builtins m buf =
       e "    mov rcx, r15";
       e "    sub rcx, r14";
       e "    mov [rax], rcx";
+      e "    mov qword ptr [rax+8], 1179992660";
       e "    add rsp, 80";
       e "    pop r15";
       e "    pop r14";
@@ -15549,6 +15580,7 @@ let emit_builtins m buf =
       e "    mov rcx, r15";
       e "    sub rcx, r14";
       e "    mov [rax], rcx";
+      e "    mov qword ptr [rax+8], 1179992660";
       e "    add rsp, 96";
       e "    pop r15";
       e "    pop r14";
@@ -15563,6 +15595,7 @@ let emit_builtins m buf =
       e "    jz .Ltime_fmt_zero";
       e "    lea rax, [rax+8]";
       e "    mov qword ptr [rax], 0";
+      e "    mov qword ptr [rax+8], 1179992660";
       e "    add rsp, 96";
       e "    pop r15";
       e "    pop r14";
@@ -15736,6 +15769,7 @@ let emit_builtins m buf =
       e "sa_time_parse_iso:";
       e "    test rdx, rdx";
       e "    jnz .Ltime_pi_go";
+      e "    mov qword ptr [rip + sa_std_last_error_state], 1";
       e "    mov eax, 1";
       e "    ret";
       e ".Ltime_pi_go:";
@@ -16125,6 +16159,7 @@ let emit_builtins m buf =
       e "    imul rcx, rcx, 60000";
       e "    sub rax, rcx";
       e "    mov [r14], rax";
+      e "    mov qword ptr [rip + sa_std_last_error_state], 0";
       e "    xor eax, eax";
       e "    add rsp, 96";
       e "    pop r15";
@@ -16134,6 +16169,7 @@ let emit_builtins m buf =
       e "    pop rbx";
       e "    ret";
       e ".Ltime_pi_bad:";
+      e "    mov qword ptr [rip + sa_std_last_error_state], 1";
       e "    mov eax, 1";
       e "    add rsp, 96";
       e "    pop r15";
@@ -16147,6 +16183,7 @@ let emit_builtins m buf =
       e "sa_time_utc_now:";
       e "    test rdi, rdi";
       e "    jnz .Ltime_un_go";
+      e "    mov qword ptr [rip + sa_std_last_error_state], 1";
       e "    mov eax, 1";
       e "    ret";
       e ".Ltime_un_go:";
@@ -16195,6 +16232,7 @@ let emit_builtins m buf =
       e "    mov [r12+22], al";
       e "    mov rax, [rsp+48]";
       e "    mov [r12+24], ax";
+      e "    mov qword ptr [rip + sa_std_last_error_state], 0";
       e "    xor eax, eax";
       e "    add rsp, 96";
       e "    pop r15";
@@ -38205,7 +38243,7 @@ e ".Lmp_fin_fail1:";
   end;
   if declared "sa_std_last_error" && not (defined "sa_std_last_error") then begin
     e "sa_std_last_error:";
-    e "    xor eax, eax";
+    e "    mov eax, [rip + sa_std_last_error_state]";
     e "    ret"
   end;
   if List.exists (fun fs -> (Util.starts_with fs.fname "sa_net_" ||
@@ -38223,6 +38261,21 @@ e ".Lmp_fin_fail1:";
   then begin
     e ".Lnet_hosts_path:";
     e "    .ascii \"/etc/hosts\\0\"";
+    e ".Lsa_net_addr_valid:";
+    e "    mov rax, rdi";
+    e "    lea rcx, [rip + sa_heap]";
+    e "    sub rax, rcx";
+    e "    cmp rax, 16776960";
+    e "    ja .Lnav_bad";
+    e "    test eax, 15";
+    e "    jnz .Lnav_bad";
+    e "    cmp dword ptr [rdi+40], 1380204878";
+    e "    jne .Lnav_bad";
+    e "    xor eax, eax";
+    e "    ret";
+    e ".Lnav_bad:";
+    e "    mov eax, 1";
+    e "    ret";
     (* .Lsa_net_new_addr: rdi=fam rsi=port rdx=ipsrc rcx=scope r8=host r9=hlen -> rax=block|0 *)
     e ".Lsa_net_new_addr:";
     e "    sub rsp, 160";
@@ -38243,6 +38296,7 @@ e ".Lmp_fin_fail1:";
     e "    mov [rax+8], rcx";
     e "    mov rcx, [rsp+24]";
     e "    mov [rax+16], rcx";
+    e "    mov qword ptr [rax+40], 1380204878";
     e "    cmp qword ptr [rsp], 10";
     e "    jne .Lnna_iplen4";
     e "    mov ecx, 16";
@@ -38548,21 +38602,24 @@ e ".Lmp_fin_fail1:";
   end;
   if declared "sa_net_addr_host" && not (defined "sa_net_addr_host") then begin
     e "sa_net_addr_host:";
-    e "    test rdi, rdi";
-    e "    jz .Lnah_zero";
+    e "    call .Lsa_net_addr_valid";
+    e "    test eax, eax";
+    e "    jnz .Lnah_zero";
     e "    lea rax, [rdi+64]";
     e "    ret";
     e ".Lnah_zero:";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 2";
     e "    xor eax, eax";
     e "    ret"
   end;
   if declared "sa_net_addr_host_len" && not (defined "sa_net_addr_host_len") then begin
     e "sa_net_addr_host_len:";
-    e "    test rdi, rdi";
-    e "    jz .Lnahlen_zero";
+    e "    call .Lsa_net_addr_valid";
+    e "    test eax, eax";
+    e "    jnz .Lnahlen_zero";
     e "    xor eax, eax";
     e ".Lnahlen_loop:";
-    e "    cmp eax, 256";
+    e "    cmp eax, 192";
     e "    jae .Lnahlen_done";
     e "    cmp byte ptr [rdi+rax+64], 0";
     e "    je .Lnahlen_done";
@@ -38571,49 +38628,63 @@ e ".Lmp_fin_fail1:";
     e ".Lnahlen_done:";
     e "    ret";
     e ".Lnahlen_zero:";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 2";
     e "    xor eax, eax";
     e "    ret"
   end;
   if declared "sa_net_addr_port" && not (defined "sa_net_addr_port") then begin
     e "sa_net_addr_port:";
-    e "    test rdi, rdi";
-    e "    jz .Lnap_zero";
+    e "    call .Lsa_net_addr_valid";
+    e "    test eax, eax";
+    e "    jnz .Lnap_zero";
     e "    mov eax, [rdi+8]";
     e "    ret";
     e ".Lnap_zero:";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 2";
     e "    xor eax, eax";
     e "    ret"
   end;
   if declared "sa_net_addr_family" && not (defined "sa_net_addr_family") then begin
     e "sa_net_addr_family:";
-    e "    test rdi, rdi";
-    e "    jz .Lnaf_zero";
+    e "    call .Lsa_net_addr_valid";
+    e "    test eax, eax";
+    e "    jnz .Lnaf_zero";
     e "    mov eax, [rdi]";
     e "    ret";
     e ".Lnaf_zero:";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 2";
     e "    xor eax, eax";
     e "    ret"
   end;
   if declared "sa_net_addr_scope_id" && not (defined "sa_net_addr_scope_id") then begin
     e "sa_net_addr_scope_id:";
-    e "    test rdi, rdi";
-    e "    jz .Lnasc_zero";
+    e "    call .Lsa_net_addr_valid";
+    e "    test eax, eax";
+    e "    jnz .Lnasc_zero";
     e "    cmp qword ptr [rdi], 10";
-    e "    jne .Lnasc_zero";
+    e "    jne .Lnasc_v4zero";
     e "    mov rax, [rdi+16]";
     e "    ret";
+    e ".Lnasc_v4zero:";
+    e "    xor eax, eax";
+    e "    ret";
     e ".Lnasc_zero:";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 2";
     e "    xor eax, eax";
     e "    ret"
   end;
   if declared "sa_net_addr_free" && not (defined "sa_net_addr_free") then begin
     e "sa_net_addr_free:";
-    e "    test rdi, rdi";
-    e "    jz .Lnafree_bad";
+    e "    call .Lsa_net_addr_valid";
+    e "    test eax, eax";
+    e "    jnz .Lnafree_bad";
+    e "    mov qword ptr [rdi+40], 0";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 0";
     e "    xor eax, eax";
     e "    xor edx, edx";
     e "    ret";
     e ".Lnafree_bad:";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 2";
     e "    mov eax, 2";
     e "    xor edx, edx";
     e "    ret"
@@ -38622,6 +38693,7 @@ e ".Lmp_fin_fail1:";
     e "sa_std_net_addr_format:";
     e "    test rcx, rcx";
     e "    jnz .Lnaf_entry";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 1";
     e "    mov eax, 1";
     e "    ret";
     e ".Lnaf_entry:";
@@ -38636,12 +38708,16 @@ e ".Lmp_fin_fail1:";
     e "    jne .Lnaf_outok";
     e "    cmp qword ptr [rsp+16], 0";
     e "    je .Lnaf_outok";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 1";
     e "    mov eax, 1";
     e "    add rsp, 320";
     e "    ret";
     e ".Lnaf_outok:";
-    e "    test rdi, rdi";
-    e "    jz .Lnaf_bad";
+    e "    mov rdi, [rsp]";
+    e "    call .Lsa_net_addr_valid";
+    e "    test eax, eax";
+    e "    jnz .Lnaf_bad";
+    e "    mov rdi, [rsp]";
     e "    lea rax, [rsp+64]";
     e "    mov [rsp+32], rax";
     e "    cmp qword ptr [rdi], 10";
@@ -38715,14 +38791,17 @@ e ".Lmp_fin_fail1:";
     e "    mov rcx, [rsp+24]";
     e "    mov rax, [rsp+48]";
     e "    mov [rcx], rax";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 0";
     e "    xor eax, eax";
     e "    add rsp, 320";
     e "    ret";
     e ".Lnaf_bad:";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 2";
     e "    mov eax, 2";
     e "    add rsp, 320";
     e "    ret";
     e ".Lnaf_trunc:";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 9";
     e "    mov eax, 9";
     e "    add rsp, 320";
     e "    ret"
@@ -38889,6 +38968,12 @@ e ".Lmp_fin_fail1:";
   end;
   if declared "sa_std_net_addr_reverse_lookup" && not (defined "sa_std_net_addr_reverse_lookup") then begin
     e "sa_std_net_addr_reverse_lookup:";
+    e "    test rcx, rcx";
+    e "    jnz .Lnrev_entry";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 1";
+    e "    mov eax, 1";
+    e "    ret";
+    e ".Lnrev_entry:";
     e "    sub rsp, 280";
     e "    mov [rsp], rdi";
     e "    mov [rsp+8], rsi";
@@ -38896,8 +38981,11 @@ e ".Lmp_fin_fail1:";
     e "    mov [rsp+24], rcx";
     e "    mov rax, rcx";
     e "    mov qword ptr [rax], 0";
-    e "    test rdi, rdi";
-    e "    jz .Lnrev_bad";
+    e "    mov rdi, [rsp]";
+    e "    call .Lsa_net_addr_valid";
+    e "    test eax, eax";
+    e "    jnz .Lnrev_bad";
+    e "    mov rdi, [rsp]";
     e "    xor ecx, ecx";
     e ".Lnrev_len:";
     e "    cmp byte ptr [rdi+rcx+64], 0";
@@ -38916,14 +39004,17 @@ e ".Lmp_fin_fail1:";
     e "    mov rcx, [rsp+24]";
     e "    mov rax, [rsp+32]";
     e "    mov [rcx], rax";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 0";
     e "    xor eax, eax";
     e "    add rsp, 280";
     e "    ret";
     e ".Lnrev_bad:";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 2";
     e "    mov eax, 2";
     e "    add rsp, 280";
     e "    ret";
     e ".Lnrev_trunc:";
+    e "    mov qword ptr [rip + sa_std_last_error_state], 9";
     e "    mov eax, 9";
     e "    add rsp, 280";
     e "    ret"
@@ -118452,6 +118543,7 @@ let emit_asm m =
   e "    .globl sa_argv";
   e "sa_argv: .quad 0";
   e "sa_heap_cursor: .quad 0";
+  e "sa_std_last_error_state: .quad 0";
   e "sa_cb_head: .quad 0";
   e "sa_thread_entry: .quad 0";
   e "sa_thread_arg: .quad 0";
