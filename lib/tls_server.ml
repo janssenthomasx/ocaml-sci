@@ -2533,6 +2533,44 @@ let verify_x509_signature (pub : public_key) (sig_alg : int list)
       ed_verify pub_bytes msg sig_bytes
   | _ -> false
 
+(* Verify an ECDSA signature against a raw SubjectPublicKeyInfo DER
+   (P-256 or P-384).  hash_code: 0=SHA-256, 1=SHA-384, 2=SHA-512.
+   Used by the interp TLS client chain/CV verification, which
+   previously only handled P-256 and so rejected chains anchored at
+   P-384 roots (e.g. GTS Root R4). *)
+let ecdsa_verify_spki ~spki ~hash_code msg sig_der =
+  match der_top spki 0x30 with
+  | None -> false
+  | Some outer -> (
+      match der_children outer.d_content with
+      | Some [ alg_seq; bits ] -> (
+          match der_children alg_seq.d_content with
+          | Some (oid_el :: params)
+            when oid_el.d_tag = 0x06 && bits.d_tag = 0x03
+                 && String.length bits.d_content > 0
+                 && bits.d_content.[0] = '\000' -> (
+              match oid_decode oid_el.d_content with
+              | Some oid when oid = oid_ec_public_key -> (
+                  let curve =
+                    match params with
+                    | p :: _ when p.d_tag = 0x06 -> (
+                        match oid_decode p.d_content with
+                        | Some coid -> curve_of_oid coid
+                        | None -> None)
+                    | _ -> None
+                  in
+                  match curve with
+                  | Some curve ->
+                      let point =
+                        String.sub bits.d_content 1
+                          (String.length bits.d_content - 1)
+                      in
+                      ecdsa_verify curve point hash_code msg sig_der
+                  | None -> false)
+              | _ -> false)
+          | _ -> false)
+      | _ -> false)
+
 (* ---- server context ---- *)
 
 type ctx = {

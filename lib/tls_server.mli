@@ -366,6 +366,12 @@ val ecdhe_p256_shared : priv:string -> string -> string option
 (** X coordinate of the shared point; [None] on an invalid peer
     point or scalar. *)
 
+val ecdsa_verify_spki :
+  spki:string -> hash_code:int -> string -> string -> bool
+(** Verify an ECDSA signature (DER) against a raw
+    SubjectPublicKeyInfo DER, P-256 or P-384.  [hash_code]:
+    0=SHA-256, 1=SHA-384, 2=SHA-512. *)
+
 val ed_public_key : string -> string
 val ed_sign : string -> string -> string
 val ed_verify : string -> string -> string -> bool

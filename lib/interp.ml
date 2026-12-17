@@ -8824,26 +8824,19 @@ let tls_verify_sig spki alg_oid alg_params msg sig_bytes =
       end
       else if alg_oid = "\x2a\x86\x48\xce\x3d\x04\x03\x02"
               || alg_oid = "\x2a\x86\x48\xce\x3d\x04\x03\x03"
+              || alg_oid = "\x2a\x86\x48\xce\x3d\x04\x03\x04"
       then begin
-        (* ecdsa-with-SHA256/384, P-256 key only *)
-        if key_oid <> oid_ec_public_key
-           || key_params <> "\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
-           || String.length key_bits <> 65 || key_bits.[0] <> '\x04'
-        then false
-        else
-          match ecdsa_der_to_raw sig_bytes with
-          | None -> false
-          | Some raw ->
-              let digest =
-                if alg_oid = "\x2a\x86\x48\xce\x3d\x04\x03\x02" then
-                  sha256_digest msg
-                else String.sub (sha384_digest msg) 0 32
-              in
-              (match
-                 p256_ecdsa_verify (String.sub key_bits 1 64) digest raw
-               with
-               | Some ok -> ok
-               | None -> false)
+        (* ecdsa-with-SHA256/384/512, P-256 or P-384 key.  The
+           generic verifier lives in Tls_server; P-384 roots such
+           as GTS Root R4 need it (previously P-256 only, so such
+           chains always failed verification). *)
+        ignore (key_oid, key_params, key_bits);
+        let hash_code =
+          if alg_oid = "\x2a\x86\x48\xce\x3d\x04\x03\x02" then 0
+          else if alg_oid = "\x2a\x86\x48\xce\x3d\x04\x03\x03" then 1
+          else 2
+        in
+        Tls_server.ecdsa_verify_spki ~spki ~hash_code msg sig_bytes
       end
       else if alg_oid = oid_ed25519 then
         if key_oid <> oid_ed25519 || String.length key_bits <> 32 then false
@@ -8917,7 +8910,7 @@ let tls_verify_chain ~anchors ~verify_ss ~host certs =
   match certs with
   | [] -> false
   | leaf :: _ ->
-      if not (List.for_all valid certs) then false
+      if not (valid leaf) then false
       else begin
         let host_ok =
           match tls_ip_bytes host with
@@ -8933,29 +8926,48 @@ let tls_verify_chain ~anchors ~verify_ss ~host certs =
         in
         if not host_ok then false
         else begin
-          (* walk up: each cert signed by next; last signed by anchor
-             (or itself when verify_ss and self-signed) *)
-          let rec walk = function
-            | [ last ] ->
-                if verify_ss && last.tc_subject = last.tc_issuer then
-                  tls_verify_sig last.tc_spki last.tc_sig_alg
-                    last.tc_sig_params last.tc_tbs last.tc_sig
-                else
-                  List.exists
-                    (fun anchor ->
-                       anchor.tc_subject = last.tc_issuer
-                       && valid anchor
-                       && tls_verify_sig anchor.tc_spki last.tc_sig_alg
-                            last.tc_sig_params last.tc_tbs last.tc_sig)
-                    anchors
-            | cert :: (issuer :: _ as rest) ->
-                cert.tc_issuer = issuer.tc_subject
-                && tls_verify_sig issuer.tc_spki cert.tc_sig_alg
-                     cert.tc_sig_params cert.tc_tbs cert.tc_sig
-                && walk rest
-            | [] -> false
+          (* Path building (mirrors ASM .Lsx_build): at each cert try
+             terminating at a trust anchor first, then recurse into
+             any other presented cert that issued it.  A linear walk
+             fails cross-signed roots: e.g. opencode.ai presents
+             leaf -> WE1 -> GTS Root R4 cross-signed by GlobalSign,
+             while the trust store holds the self-signed GTS Root R4,
+             so the path must terminate at WE1 via that anchor and
+             ignore the extra cross cert.  Validity is checked for
+             certs on the built path (and the anchor), not for
+             unused presented certs. *)
+          let rec build depth visited cert =
+            if depth > 10 || not (valid cert) then false
+            else if
+              List.exists (fun a -> a.tc_der = cert.tc_der) anchors
+            then true
+            else if
+              verify_ss && cert = leaf
+              && cert.tc_subject = cert.tc_issuer
+              && tls_verify_sig cert.tc_spki cert.tc_sig_alg
+                   cert.tc_sig_params cert.tc_tbs cert.tc_sig
+            then true
+            else if
+              List.exists
+                (fun anchor ->
+                   anchor.tc_subject = cert.tc_issuer
+                   && valid anchor
+                   && tls_verify_sig anchor.tc_spki cert.tc_sig_alg
+                        cert.tc_sig_params cert.tc_tbs cert.tc_sig)
+                anchors
+            then true
+            else
+              List.exists
+                (fun issuer ->
+                   issuer.tc_der <> cert.tc_der
+                   && not (List.mem issuer.tc_der visited)
+                   && cert.tc_issuer = issuer.tc_subject
+                   && tls_verify_sig issuer.tc_spki cert.tc_sig_alg
+                        cert.tc_sig_params cert.tc_tbs cert.tc_sig
+                   && build (depth + 1) (cert.tc_der :: visited) issuer)
+                certs
           in
-          walk certs
+          build 0 [] leaf
         end
       end
 
@@ -9128,7 +9140,7 @@ type tls_client_cfg = {
 }
 
 let tls_default_suites = [ 0x1301; 0x1302; 0x1303 ]
-let tls_default_sigalgs = [ 0x0403; 0x0804; 0x0401; 0x0807; 0x0808 ]
+let tls_default_sigalgs = [ 0x0403; 0x0503; 0x0804; 0x0401; 0x0807; 0x0808 ]
 let tls_default_groups = [ 0x001d ]
 
 let tls13_handshake fd cfg =
@@ -9621,6 +9633,9 @@ let tls13_handshake fd cfg =
            if alg = 0x0403 then
              tls_verify_sig leaf.tc_spki
                "\x2a\x86\x48\xce\x3d\x04\x03\x02" "" content sig_bytes
+           else if alg = 0x0503 then
+             tls_verify_sig leaf.tc_spki
+               "\x2a\x86\x48\xce\x3d\x04\x03\x03" "" content sig_bytes
            else if alg = 0x0804 then
              tls_rsa_verify leaf.tc_spki sig_bytes
                (sha256_digest content) 0 true

@@ -13468,19 +13468,82 @@ L_BAD:
     return 1
 |}
 
-let test_tls_client_gen ?(extra = []) ?(run_asm = true) name suite =
+let test_tls_client_gen ?(extra = []) ?(run_asm = true) ?(p384_chain = false)
+    ?(cross_chain = false) name suite =
   let dir = Filename.temp_file "tlsmock" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
   let cert = Filename.concat dir "cert.pem" in
   let key = Filename.concat dir "key.pem" in
+  let ca = ref cert in
   let gen =
-    Sys.command
-      (Printf.sprintf
-         "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
-          -nodes -subj /CN=localhost -addext \
-          subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
-         key cert)
+    if p384_chain then begin
+      (* GTS shape: P-384 root -> P-256 intermediate (ecdsa-SHA384)
+         -> P-384 leaf (CV 0x0503).  Regression: interp chain
+         verification used to be P-256-only and rejected this. *)
+      let root = Filename.concat dir "root.pem" in
+      let root_key = Filename.concat dir "root.key" in
+      let inter = Filename.concat dir "inter.pem" in
+      let inter_key = Filename.concat dir "inter.key" in
+      let inter_csr = Filename.concat dir "inter.csr" in
+      let leaf_csr = Filename.concat dir "leaf.csr" in
+      ca := root;
+      Sys.command
+        (Printf.sprintf
+           "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
+            -nodes -keyout %s -out %s -days 3650 -subj /CN=TestRootR4 \
+            -addext basicConstraints=critical,CA:TRUE,pathlen:1 \
+            -addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null && \
+            openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -nodes -keyout %s -out %s -subj /CN=TestWE1 2>/dev/null && \
+            printf 'basicConstraints=critical,CA:TRUE,pathlen:0\\nkeyUsage=critical,keyCertSign,cRLSign\\n' > %s.ext && \
+            openssl x509 -req -in %s -CA %s -CAkey %s -CAcreateserial \
+            -sha384 -days 1825 -out %s -extfile %s.ext 2>/dev/null && \
+            openssl req -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
+            -nodes -keyout %s -out %s -subj /CN=localhost 2>/dev/null && \
+            printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\\n' > %s.ext && \
+            openssl x509 -req -in %s -CA %s -CAkey %s -CAcreateserial \
+            -sha256 -days 730 -out %s -extfile %s.ext 2>/dev/null && \
+            cat %s >> %s"
+           root_key root inter_key inter_csr inter inter_csr root root_key
+           inter inter key leaf_csr cert leaf_csr inter inter_key cert cert
+           inter cert)
+      |> fun rc ->
+      if rc <> 0 || not cross_chain then rc
+      else begin
+        (* Cross-signed root (opencode.ai/GTS shape): server also
+           presents the root subject+key re-signed by an unrelated
+           CA, while the trust anchor is the self-signed root.
+           Path building must terminate at the intermediate via the
+           anchor and ignore the extra cross cert; a linear walk
+           to the last presented cert fails. *)
+        let other = Filename.concat dir "other.pem" in
+        let other_key = Filename.concat dir "other.key" in
+        let root_csr = Filename.concat dir "root.csr" in
+        let cross = Filename.concat dir "cross.pem" in
+        Sys.command
+          (Printf.sprintf
+             "openssl req -x509 -newkey rsa:2048 -nodes -keyout %s \
+              -out %s -days 3650 -subj /CN=OtherRootCA \
+              -addext basicConstraints=critical,CA:TRUE \
+              -addext keyUsage=critical,keyCertSign,cRLSign \
+              2>/dev/null && \
+              openssl req -new -key %s -out %s -subj /CN=TestRootR4 \
+              2>/dev/null && \
+              printf 'basicConstraints=critical,CA:TRUE,pathlen:1\\nkeyUsage=critical,keyCertSign,cRLSign\\n' > %s.ext && \
+              openssl x509 -req -in %s -CA %s -CAkey %s -CAcreateserial \
+              -sha256 -days 1825 -out %s -extfile %s.ext 2>/dev/null && \
+              cat %s >> %s"
+             other_key other root_key root_csr cross root_csr other
+             other_key cross cross cross cert)
+      end
+    end else
+      Sys.command
+        (Printf.sprintf
+           "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+            -nodes -subj /CN=localhost -addext \
+            subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
+           key cert)
   in
   if gen <> 0 then report (name ^ " interp") false "openssl cert gen failed"
   else begin
@@ -13595,9 +13658,9 @@ let test_tls_client_gen ?(extra = []) ?(run_asm = true) name suite =
     let src =
       replace_all
         (replace_all
-           (replace_all template "CAPATH_PLACEHOLDER" cert)
+           (replace_all template "CAPATH_PLACEHOLDER" !ca)
            "CAPATHLEN_PLACEHOLDER"
-           (string_of_int (String.length cert)))
+           (string_of_int (String.length !ca)))
         "PORT_PLACEHOLDER" port
     in
     (try expect_run (name ^ " interp") src 0 expected
@@ -13635,6 +13698,13 @@ let test_tls_client_gen ?(extra = []) ?(run_asm = true) name suite =
   end
 
 let test_tls_client () = test_tls_client_gen "tls client" None
+
+let test_tls_client_p384_chain () =
+  test_tls_client_gen ~p384_chain:true "tls client p384 chain" None
+
+let test_tls_client_cross_chain () =
+  test_tls_client_gen ~p384_chain:true ~cross_chain:true
+    "tls client cross chain" None
 
 let test_tls_client_1302 () =
   test_tls_client_gen "tls client 1302" (Some "TLS_AES_256_GCM_SHA384")
@@ -22674,6 +22744,8 @@ let () =
   test_http2_client ();
   test_http_retry ();
   test_tls_client ();
+  test_tls_client_p384_chain ();
+  test_tls_client_cross_chain ();
   test_tls_client_1302 ();
   test_chacha_vectors ();
   test_tls_client_1303 ();
