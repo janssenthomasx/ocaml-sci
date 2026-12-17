@@ -14561,6 +14561,7 @@ let test_tls_server_asm () =
   in
   run_one "rsa" "rsa:2048";
   run_one "ec256" "ec -pkeyopt ec_paramgen_curve:P-256";
+  run_one "ec384" "ec -pkeyopt ec_paramgen_curve:P-384";
   run_one "ed25519" "ed25519"
 
 (* ASM tls_server 1302 e2e: openssl s_client offering only
