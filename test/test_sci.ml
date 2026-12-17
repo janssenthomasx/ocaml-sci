@@ -6204,6 +6204,9 @@ let timep2_src =
 let trunc_src =
   prog "@extern sa_net_ipv4_format_ascii(&addr: ptr, &out: ptr, out_cap: u64, &out_len: ptr) -> i32\n@extern sa_net_socket_addr_v6_format_ascii(&addr: ptr, &out: ptr, out_cap: u64, &out_len: ptr) -> i32\n@chk(v: i64, want: i64) -> i64:\nL_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\nL_Y:\n    !ok\n    return 1\nL_N:\n    !ok\n    return 0\n@chkb(&p: ptr, idx: i64, want: i64) -> i64:\nL_E:\n    q = ptr_add p, idx\n    v = load q+0 as u8\n    !q\n    !idx\n    !p\n    c = call @chk(v, want)\n    !v\n    !want\n    return c\n@main() -> i32:\nL_E:\n    cnt = 0 as i64\n    addr = alloc 32\n    buf = alloc 64\n    olen = alloc 8\n    store addr+0, 127 as u8\n    store addr+1, 0 as u8\n    store addr+2, 0 as u8\n    store addr+3, 1 as u8\n    store buf+0, 88 as u8\n    store buf+1, 88 as u8\n    store buf+2, 88 as u8\n    store buf+3, 88 as u8\n    store olen+0, 99 as i64\n    r = call @sa_net_ipv4_format_ascii(&addr, &buf, 3, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    iv = load olen+0 as i64\n    c = call @chk(iv, 0)\n    cnt = add cnt, c\n    !c\n    !iv\n    c = call @chkb(&buf, 0, 49)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&buf, 1, 50)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&buf, 2, 55)\n    cnt = add cnt, c\n    !c\n    c = call @chkb(&buf, 3, 88)\n    cnt = add cnt, c\n    !c\n    big = 0 as i64\n    big = sub big, 1\n    r = call @sa_net_ipv4_format_ascii(&addr, &buf, big, &olen)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    !r\n    !big\n    iv = load olen+0 as i64\n    c = call @chk(iv, 9)\n    cnt = add cnt, c\n    !c\n    !iv\n    r = call @sa_net_socket_addr_v6_format_ascii(&addr, &buf, 4, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    c = call @chkb(&buf, 0, 91)\n    cnt = add cnt, c\n    !c\n    !addr\n    !buf\n    !olen\n    ok = eq cnt, 10\n    !cnt\n    br ok -> L_Y, L_N\nL_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
 
+let gate_src =
+  prog "@extern sa_net_udp_join_multicast_v4(handle: u64) -> i32\n@main() -> i32:\nL_E:\n    r = call @sa_net_udp_join_multicast_v4(0)\n    !r\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n"
+
 let test_interp () =
   expect_run "hello print"
     (prog "@main() -> i32:\nL_E:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n")
@@ -6330,6 +6333,7 @@ let test_interp () =
   expect_run "bogus handle/last_error interp" bogus_src 0 "ok\n";
   expect_run "time sleep/format interp" timep2_src 0 "ok\n";
   expect_run "ip format trunc interp" trunc_src 0 "ok\n";
+  expect_run "asm gating multicast interp" gate_src 0 "ok\n";
   expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
   expect_run "peer helpers interp" peer_src 0 "ok\n";
   expect_run "probe surface interp" probe_src 0 "ok\n";
@@ -11649,6 +11653,7 @@ let test_asm_e2e () =
         ("bogus", bogus_src, 0, "ok\n");
         ("timep2", timep2_src, 0, "ok\n");
         ("iptrunc", trunc_src, 0, "ok\n");
+        ("gate", gate_src, 0, "ok\n");
         ("tls", tls_src, 0, "ok\n");
         ("peer", peer_src, 0, "ok\n");
         ("probe", probe_src, 0, "ok\n");

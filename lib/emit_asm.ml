@@ -41285,15 +41285,7 @@ e ".Lmp_fin_fail1:";
          "sa_net_udp_send"; "sa_net_udp_recv"; "sa_net_udp_peek";
          "sa_net_udp_send_to"; "sa_net_udp_recv_from";
          "sa_net_udp_peek_from"; "sa_net_udp_close";
-         "sa_net_udp_local_addr";
-         "sa_std_net_udp_join_multicast_v4";
-         "sa_std_net_udp_leave_multicast_v4";
-         "sa_std_net_udp_join_multicast_v6";
-         "sa_std_net_udp_leave_multicast_v6";
-         "sa_net_udp_join_multicast_v4";
-         "sa_net_udp_leave_multicast_v4";
-         "sa_net_udp_join_multicast_v6";
-         "sa_net_udp_leave_multicast_v6" ]
+         "sa_net_udp_local_addr" ]
   then begin
     (* .Lsa_net_udp_bind_impl: rdi=host rsi=hlen rdx=port -> rax=blk|0 rdx=err *)
     e ".Lsa_net_udp_bind_impl:";
