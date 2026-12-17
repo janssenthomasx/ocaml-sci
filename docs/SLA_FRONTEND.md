@@ -466,8 +466,67 @@ constructs or unresolved imports, 0 test-fail.
   unsuffixed literals that overflow the expected integer
   width (128/168/171/177/198).
 
+## Unit 10 — maps and sets (muse 60934)
+
+- The std collection imports resolve: `sa_std/hashmap.sa`,
+  `sa_std/btree_map.sa`, `sa_std/hashset.sa`,
+  `sa_std/btree_set.sa`, and `sa_std/core/option.sa` (the
+  `copied`/`unwrap_or*` chain surface).  Four concrete
+  collection types land, without generics: `HashMap<K,
+  i32>`, `BTreeMap<K, i32>`, `HashSet<K>`, `BTreeSet<K>`
+  with `K` either `str` or `i32` (hash collections only;
+  B-tree `i32` keys reject loudly at key-type resolution,
+  mirroring the referee's #30/#16 gates).  Map values are
+  `i32` only.  The key type is inferred from the first
+  `insert`/`get`/`contains_key`/`contains` use (generic
+  annotations stay rejected); a later use with the other
+  key type rejects loudly.
+- Surface: `HashMap::new()` / `BTreeMap::new()` /
+  `HashSet::new()` / `BTreeSet::new()`, `insert` (maps
+  overwrite in place; sets deduplicate and return whether
+  the element was newly inserted, per referee
+  `test_unit_sets`), the fused
+  `get(k).copied().unwrap_or_default()` / `.unwrap_or(v)`
+  chains (a missing key is `None`, never a trap — referee
+  `MAP_TRY_GET`), `contains_key`, `contains`, `clear`,
+  and both `len(m)` and `m.len()` (referee
+  `test_unit_p0_hashmap_len`).  Bare `get`/`copied` values
+  reject loudly (the generic `Option` surface is not
+  modelled), as do `remove`, `keys`/`values`, iteration,
+  indexing, equality, formatting, string values, and
+  map/set parameters, returns, and fields (generic
+  annotations are outside the subset).
+- Representation: the Vec home shape (24-byte
+  `stack_alloc` home over a heap entry buffer, growth
+  max(4, 2*cap)) with entries in insertion order found by
+  linear scan — no iteration surface is exposed, so hash
+  vs B-tree ordering is unobservable.  String keys are
+  copied into fresh heap allocations on insert (a stored
+  key never aliases the caller's buffer) and compared
+  through `__sla_str_eq`.  Value semantics at every
+  binding boundary (deep copy with re-copied string keys);
+  `m = HashMap::new()` is the clear-by-rebind shape.
+- Tests: `test/test_sla.ml` unit-10 section (47 cases,
+  including growth loops, computed-string keys, copy
+  semantics, and the B-tree integer-key gates); referee
+  differential (`sla-differential-unit10.py`): the 10
+  collection demos (101, 102, 105, 191, 217, 222, 266,
+  268, 269, 273) join Arm A stdout-asserted, referee
+  `tests/` map/set cases run verbatim in Arm E (get
+  chains, map clear, tailcall get-copied, sets smoke
+  pass; keys/remove/generic-Option cases stay loud);
+  full-corpus scan 890/925 pass (unit 9: 880, +10 exactly
+  the collection targets), 0 test-failures, 0 regressions.
+- Still loudly rejected: move/borrow parameters
+  (`^name`, 7 demos), closures (6), generics and generic
+  `Option`/`Result` values (7), unsuffixed literals that
+  overflow `i32` (5), array returns (3), string switch
+  patterns (2), string comparison, const arrays, string
+  arrays, `|=` and chained assignment (5 singletons) —
+  35 fail-loud demos remain.
+
 ## Next units (planned)
 
-10. String ordering/switch; move/borrow parameters
-    (`^name`).
-11. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.
+11. Move/borrow parameters (`^name`); closures; string
+    ordering/switch.
+12. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.

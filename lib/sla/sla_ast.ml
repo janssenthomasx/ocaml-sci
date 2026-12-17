@@ -17,6 +17,15 @@
    is rejected loudly by the parser or the lowering, never
    silently dropped. *)
 
+(* Collection flavour (unit 10): the referee's hash and
+   B-tree std collections share one concrete surface in this
+   subset. *)
+type coll_kind = Hash | Btree
+
+(* Collection key type (unit 10): string keys or [i32] keys.
+   Map values are always [i32] in this subset. *)
+type coll_key = Str_key | I32_key
+
 type ty =
   | Prim of Sa_types.prim_type
   | Array_ty of Sa_types.prim_type * int
@@ -30,6 +39,16 @@ type ty =
       (* growable vector [Vec<T>]; [T] is an integer/bool
          primitive, a declared struct/enum, or another [Vec]
          (unit 8) *)
+  | Map_ty of coll_kind * coll_key option ref
+      (* [HashMap<K, i32>] / [BTreeMap<K, i32>] (unit 10).  The
+         key type is inferred from the first [insert]/[get]/
+         [contains_key] use, so it starts unresolved ([None])
+         at [HashMap::new()]; B-tree [i32] keys are rejected
+         loudly at resolution (referee gap #30). *)
+  | Set_ty of coll_kind * coll_key option ref
+      (* [HashSet<K>] / [BTreeSet<K>] (unit 10); B-tree [i32]
+         keys are rejected loudly at resolution (referee
+         gap #16). *)
 
 type binop =
   | Add | Sub | Mul | Div | Rem

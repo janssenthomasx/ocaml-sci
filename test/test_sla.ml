@@ -504,14 +504,14 @@ let test_unit4 () =
      }\n"
     1;
   expect_sla_error "reject unresolved hashmap import"
-    "@import \"sa_std/hashmap.sa\"\nfn main() -> i32 { return 0; }"
+    "@import \"sa_std/deque.sa\"\nfn main() -> i32 { return 0; }"
     "not resolved";
   expect_sla_error "reject unknown import path"
     "@import \"sa_std/nope.sai\"\nfn main() -> i32 { return 0; }"
     "not resolved";
   expect_sla_error "reject import names path"
-    "@import \"sa_std/hashmap.sa\"\nfn main() -> i32 { return 0; }"
-    "sa_std/hashmap.sa";
+    "@import \"sa_std/deque.sa\"\nfn main() -> i32 { return 0; }"
+    "sa_std/deque.sa";
   expect_sla_error "reject format too few args"
     "fn main() -> i32 { println(\"{},{}\", 1); return 0; }"
     "placeholder";
@@ -768,7 +768,7 @@ let test_unit5 () =
     "not an array";
   expect_sla_error "reject len of int"
     "fn main() -> i32 { return len(5); }"
-    "len(...) takes an array, a Vec, or a string";
+    "len(...) takes an array, a Vec, a map, a set, or a string";
   expect_sla_error "reject array return"
     "fn f() -> [int; 2] { return [1, 2]; } fn main() -> i32 { return 0; }"
     "array return values";
@@ -2026,6 +2026,268 @@ let test_unit9 () =
     "fn main() -> i32 { let b = !1.5; return 0; }"
     "unary '!'"
 
+(* ------------------------------------------------------------------ *)
+(* Unit 10: maps and sets (HashMap/BTreeMap/HashSet/BTreeSet)         *)
+(* ------------------------------------------------------------------ *)
+
+let test_unit10 () =
+  expect_run_stdout "hashmap str getset (101)"
+    "@import \"sa_std/hashmap.sa\" @import \"sa_std/core/option.sa\" \
+     fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); m.insert(\"b\", 2); \
+     let ga = m.get(\"a\").copied().unwrap_or_default(); \
+     let gb = m.get(\"b\").copied().unwrap_or_default(); \
+     let gc = m.get(\"c\").copied().unwrap_or_default(); \
+     println(\"{},{},{}\", ga + gb, gc, len(m)); return 0; }"
+    0 "3,0,2\n";
+  expect_run_stdout "hashmap overwrite (102)"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); m.insert(\"b\", 2); \
+     let cur = m.get(\"a\").copied().unwrap_or_default(); \
+     m.insert(\"a\", cur + 10); \
+     println(\"{},{},{}\", m.get(\"a\").copied().unwrap_or_default(), \
+     m.get(\"b\").copied().unwrap_or_default(), len(m)); return 0; }"
+    0 "11,2,2\n";
+  expect_run_stdout "hashmap insert reads map"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); \
+     m.insert(\"a\", m.get(\"a\").copied().unwrap_or_default() + 10); \
+     println(\"{}\", m.get(\"a\").copied().unwrap_or_default()); \
+     return 0; }"
+    0 "11\n";
+  expect_run_stdout "hashmap int keys (217)"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(1, 10); m.insert(2, 20); \
+     let cur = m.get(1).copied().unwrap_or_default(); \
+     m.insert(1, cur + 5); \
+     println(\"{},{},{}\", m.get(1).copied().unwrap_or_default(), \
+     len(m), m.get(9).copied().unwrap_or_default()); return 0; }"
+    0 "15,2,0\n";
+  expect_run_stdout "btreemap str (191/222)"
+    "fn main() -> i32 { let m = BTreeMap::new(); \
+     m.insert(\"a\", 1); m.insert(\"b\", 2); \
+     m.insert(\"a\", m.get(\"a\").copied().unwrap_or_default() + 10); \
+     println(\"{},{},{}\", m.get(\"a\").copied().unwrap_or_default(), \
+     len(m), m.get(\"z\").copied().unwrap_or_default()); return 0; }"
+    0 "11,2,0\n";
+  expect_run_stdout "unwrap_or hit miss (266)"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); \
+     println(\"{},{}\", m.get(\"a\").copied().unwrap_or(7), \
+     m.get(\"z\").copied().unwrap_or(7)); return 0; }"
+    0 "1,7\n";
+  expect_run_stdout "map clear and reinsert (105)"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); m.clear(); \
+     let n0 = len(m); m.insert(\"b\", 3); \
+     println(\"{},{},{}\", n0, len(m), \
+     m.get(\"b\").copied().unwrap_or_default()); return 0; }"
+    0 "0,1,3\n";
+  expect_run_stdout "map contains_key"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); \
+     println(\"{},{}\", if m.contains_key(\"a\") { 1 } else { 0 }, \
+     if m.contains_key(\"z\") { 1 } else { 0 }); return 0; }"
+    0 "1,0\n";
+  expect_run_stdout "hashset int dedup (268)"
+    "fn main() -> i32 { let s = HashSet::new(); \
+     s.insert(1); s.insert(2); s.insert(2); \
+     println(\"{},{},{}\", if s.contains(1) { 1 } else { 0 }, \
+     if s.contains(9) { 1 } else { 0 }, len(s)); return 0; }"
+    0 "1,0,2\n";
+  expect_run_stdout "hashset str (273)"
+    "fn main() -> i32 { let s = HashSet::new(); \
+     s.insert(\"a\"); s.insert(\"b\"); s.insert(\"a\"); \
+     println(\"{},{}\", if s.contains(\"b\") { 1 } else { 0 }, \
+     len(s)); return 0; }"
+    0 "1,2\n";
+  expect_run_stdout "btreeset str (269)"
+    "fn main() -> i32 { let s = BTreeSet::new(); \
+     s.insert(\"b\"); s.insert(\"a\"); s.insert(\"a\"); \
+     println(\"{},{},{}\", if s.contains(\"a\") { 1 } else { 0 }, \
+     if s.contains(\"z\") { 1 } else { 0 }, len(s)); return 0; }"
+    0 "1,0,2\n";
+  expect_run_stdout "set clear and reinsert"
+    "fn main() -> i32 { let s = HashSet::new(); \
+     s.insert(1); s.clear(); s.insert(2); \
+     println(\"{},{}\", if s.contains(1) { 1 } else { 0 }, \
+     len(s)); return 0; }"
+    0 "0,1\n";
+  expect_run_stdout "get on empty map infers key"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     let z = m.get(\"x\").copied().unwrap_or(42); \
+     m.insert(\"x\", 5); \
+     println(\"{},{}\", z, m.get(\"x\").copied().unwrap_or_default()); \
+     return 0; }"
+    0 "42,5\n";
+  expect_run_stdout "computed string key copied"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     let k = format(\"a{}\", 1); m.insert(k, 5); \
+     m.insert(\"a\" + \"b\", 6); \
+     println(\"{},{}\", m.get(\"a1\").copied().unwrap_or_default(), \
+     m.get(\"ab\").copied().unwrap_or_default()); return 0; }"
+    0 "5,6\n";
+  expect_run_stdout "map growth int keys loop"
+    "fn main() -> i32 { let m = HashMap::new(); let i = 0; \
+     while i < 20 { m.insert(i, i * 2); i = i + 1; }; \
+     let t: i32 = 0; let j = 0; \
+     while j < 20 { t = t + m.get(j).copied().unwrap_or_default(); \
+     j = j + 1; }; \
+     println(\"{},{}\", t, len(m)); return 0; }"
+    0 "380,20\n";
+  expect_run_stdout "map growth str keys loop"
+    "fn main() -> i32 { let m = HashMap::new(); let i = 0; \
+     while i < 10 { m.insert(format(\"k{}\", i), i); i = i + 1; }; \
+     println(\"{},{},{}\", m.get(\"k0\").copied().unwrap_or_default(), \
+     m.get(\"k9\").copied().unwrap_or_default(), len(m)); return 0; }"
+    0 "0,9,10\n";
+  expect_run_stdout "map value semantics copy"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); let m2 = m; m2.insert(\"a\", 99); \
+     m2.insert(\"b\", 2); \
+     println(\"{},{},{}\", m.get(\"a\").copied().unwrap_or_default(), \
+     len(m), len(m2)); return 0; }"
+    0 "1,1,2\n";
+  expect_run_stdout "map assign copy and rebind"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); let m2 = HashMap::new(); \
+     m2.insert(\"z\", 9); m2 = m; m2.insert(\"a\", 7); \
+     let n1 = len(m2); m2 = HashMap::new(); \
+     println(\"{},{},{}\", n1, len(m2), \
+     m.get(\"a\").copied().unwrap_or_default()); return 0; }"
+    0 "1,0,1\n";
+  expect_run_stdout "map if branch value"
+    "fn pick(c: bool) -> i32 { let a = HashMap::new(); \
+     a.insert(\"x\", 1); let b = HashMap::new(); b.insert(\"x\", 2); \
+     let m = if c { a } else { b }; \
+     return m.get(\"x\").copied().unwrap_or_default(); } \
+     fn main() -> i32 { println(\"{},{}\", pick(true), pick(false)); \
+     return 0; }"
+    0 "1,2\n";
+  expect_run_stdout "map len as int cast"
+    "fn probe() -> int { let m = HashMap::new(); \
+     m.insert(\"a\", 1); m.clear(); return len(m) as int; } \
+     fn main() -> i32 { println(\"{}\", probe()); return 0; }"
+    0 "0\n";
+  expect_run_stdout "map negative values"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", -5); m.insert(\"a\", -7); \
+     println(\"{}\", m.get(\"a\").copied().unwrap_or_default()); \
+     return 0; }"
+    0 "-7\n";
+  expect_run_stdout "set growth loop"
+    "fn main() -> i32 { let s = HashSet::new(); let i = 0; \
+     while i < 15 { s.insert(i % 5); i = i + 1; }; \
+     println(\"{}\", len(s)); return 0; }"
+    0 "5\n";
+  expect_run_stdout "set insert returns inserted"
+    "fn main() -> i32 { let s = HashSet::new(); \
+     let a = s.insert(1); let b = s.insert(1); \
+     println(\"{},{}\", a, b); return 0; }"
+    0 "true,false\n";
+  expect_run_stdout "map len method"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); m.insert(\"a\", 2); m.insert(\"b\", 3); \
+     println(\"{},{}\", m.len(), len(m)); return 0; }"
+    0 "2,2\n";
+  expect_run_stdout "set len method"
+    "fn main() -> i32 { let s = BTreeSet::new(); \
+     s.insert(\"a\"); s.insert(\"a\"); \
+     println(\"{}\", s.len()); return 0; }"
+    0 "1\n";
+  (* Negatives: outside the unit-10 subset, loudly. *)
+  expect_sla_error "reject btreemap int key"
+    "fn main() -> i32 { let m = BTreeMap::new(); m.insert(1, 2); \
+     return 0; }"
+    "B-tree integer keys";
+  expect_sla_error "reject btreeset int key"
+    "fn main() -> i32 { let s = BTreeSet::new(); s.insert(1); \
+     return 0; }"
+    "B-tree integer keys";
+  expect_sla_error "reject mixed keys"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); m.insert(2, 3); return 0; }"
+    "already fixed";
+  expect_sla_error "reject get key mismatch"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); \
+     let x = m.get(1).copied().unwrap_or_default(); return x; }"
+    "already fixed";
+  expect_sla_error "reject float key"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(1.5, 2); return 0; }"
+    "str or i32";
+  expect_sla_error "reject bool key"
+    "fn main() -> i32 { let s = HashSet::new(); s.insert(true); \
+     return 0; }"
+    "str or i32";
+  expect_sla_error "reject i64 value"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     let x: i64 = 5; m.insert(\"a\", x); return 0; }"
+    "map values are i32";
+  expect_sla_error "reject bare get"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); let x = m.get(\"a\"); return 0; }"
+    "Option";
+  expect_sla_error "reject get unwrap"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); \
+     let x = m.get(\"a\").copied().unwrap(); return x; }"
+    "Option";
+  expect_sla_error "reject get copied bare"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); let x = m.get(\"a\").copied(); return 0; }"
+    "must end in";
+  expect_sla_error "reject map index"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); return m[\"a\"]; }"
+    "indexing a map";
+  expect_sla_error "reject map equality"
+    "fn main() -> i32 { let a = HashMap::new(); \
+     a.insert(\"x\", 1); let b = HashMap::new(); \
+     b.insert(\"x\", 1); if a == b { return 1; }; return 0; }"
+    "binary operators on map/set";
+  expect_sla_error "reject map arithmetic"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); let x = m + 1; return 0; }"
+    "binary operators on map/set";
+  expect_sla_error "reject map remove"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); m.remove(\"a\"); return 0; }"
+    "no method 'remove'";
+  expect_sla_error "reject map contains"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); \
+     if m.contains(\"a\") { return 1; }; return 0; }"
+    "no method 'contains'";
+  expect_sla_error "reject set get"
+    "fn main() -> i32 { let s = HashSet::new(); s.insert(1); \
+     let x = s.get(1).copied().unwrap_or_default(); return x; }"
+    "needs a map receiver";
+  expect_sla_error "reject map insert arg count"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\"); return 0; }"
+    "takes a key and a value";
+  expect_sla_error "reject set insert arg count"
+    "fn main() -> i32 { let s = HashSet::new(); \
+     s.insert(1, 2); return 0; }"
+    "exactly one argument";
+  expect_sla_error "reject hashmap assoc"
+    "fn main() -> i32 { let m = HashMap::with_capacity(4); \
+     return 0; }"
+    "no associated function";
+  expect_sla_error "reject hashmap new args"
+    "fn main() -> i32 { let m = HashMap::new(4); return 0; }"
+    "takes no arguments";
+  expect_sla_error "reject copy uninferred map"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     let m2 = m; return 0; }"
+    "not yet inferred";
+  expect_sla_error "reject map field access"
+    "fn main() -> i32 { let m = HashMap::new(); \
+     m.insert(\"a\", 1); return m.len; }"
+    "no field"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -2040,5 +2302,6 @@ let () =
       test_unit7 ();
       test_unit8 ();
       test_unit9 ();
+      test_unit10 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1
