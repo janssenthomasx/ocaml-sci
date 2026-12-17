@@ -1,10 +1,10 @@
-(* SLA parser for the unit-4 subset (see Sla_ast).  Grammar shapes
+(* SLA parser for the unit-5 subset (see Sla_ast).  Grammar shapes
    follow the referee parser (sa_plugin_sla src/parser.zig):
    [fn] declarations with [name: type] parameters and [-> type]
    returns, [let]/[return] statements, [while]/[for] loops,
    expression-oriented blocks with an optional tail expression,
    and Rust-like operator precedence.  Constructs outside the
-   subset fail with a named "not in sla unit 4 subset" error at
+   subset fail with a named "not in sla unit 5 subset" error at
    the offending token. *)
 
 open Sla_ast
@@ -52,7 +52,7 @@ let expect_ident st what =
            (Sla_lexer.describe (cur st)))
 
 let unsupported st what =
-  err st (what ^ " is not in the sla unit 4 subset")
+  err st (what ^ " is not in the sla unit 5 subset")
 
 (* Decode a raw string lexeme (quotes included).  Only the escapes
    the unit-1 surface needs; anything else is a loud error. *)
@@ -92,12 +92,51 @@ let ty_of_name st name =
   | _ ->
       err st
         (Printf.sprintf
-           "type '%s' is not in the sla unit 4 subset (integer/bool/void types; string/ptr only as string literal values)"
+           "type '%s' is not in the sla unit 5 subset (integer/bool/void types; string/ptr only as string literal values)"
            name)
+
+(* Array length: a plain decimal literal (underscores allowed).
+   The cap keeps whole-array copy unrolling bounded; referee
+   fixed arrays in the corpus are far below it. *)
+let parse_array_len st =
+  match kind st with
+  | Sla_lexer.Int_lit lexeme ->
+      advance st;
+      let clean =
+        String.concat "" (String.split_on_char '_' lexeme)
+      in
+      (match int_of_string_opt clean with
+       | Some n when n >= 0 && n <= 8192 -> n
+       | _ ->
+           err st
+             (Printf.sprintf
+                "array length '%s' is not in the sla unit 5 subset \
+                 (decimal length 0..8192)"
+                lexeme))
+  | _ ->
+      err st
+        (Printf.sprintf "expected an array length, found %s"
+           (Sla_lexer.describe (cur st)))
 
 let parse_ty st =
   match kind st with
-  | Sla_lexer.Ident name -> advance st; ty_of_name st name
+  | Sla_lexer.Ident name -> advance st; Prim (ty_of_name st name)
+  | Sla_lexer.Symbol Sla_lexer.L_bracket ->
+      advance st;
+      let elem =
+        match kind st with
+        | Sla_lexer.Ident name -> advance st; ty_of_name st name
+        | Sla_lexer.Symbol Sla_lexer.L_bracket ->
+            unsupported st "nested array types ([[T; N]; M])"
+        | _ ->
+            err st
+              (Printf.sprintf "expected an array element type, found %s"
+                 (Sla_lexer.describe (cur st)))
+      in
+      expect_sym st Sla_lexer.Semicolon "';' in array type";
+      let n = parse_array_len st in
+      expect_sym st Sla_lexer.R_bracket "']' after array type";
+      Array_ty (elem, n)
   | Sla_lexer.Symbol Sla_lexer.Ampersand ->
       unsupported st "borrow types (&T)"
   | _ ->
@@ -144,7 +183,24 @@ let int_suffix_ty st lexeme =
         err st (Printf.sprintf "invalid integer literal '%s'" lexeme);
       None
 
-let rec parse_expr st = parse_binary st 0
+(* Ternary [c ? a : b] desugars to an if-expression (referee
+   demo 185_nested_ternary); right-associative, lowest
+   precedence. *)
+let rec parse_expr st =
+  let cond = parse_binary st 0 in
+  match kind st with
+  | Sla_lexer.Symbol Sla_lexer.Question_mark ->
+      let sp = span st in
+      advance st;
+      let then_e = parse_expr st in
+      expect_sym st Sla_lexer.Colon "':' in ternary expression";
+      let else_e = parse_expr st in
+      { edesc =
+          If_expr
+            (cond, { stmts = []; tail = Some then_e },
+             Some { stmts = []; tail = Some else_e });
+        espan = sp }
+  | _ -> cond
 
 and binop_of st =
   match kind st with
@@ -205,17 +261,32 @@ and parse_unary st =
 
 and parse_postfix st =
   let e = parse_primary st in
-  match (e.edesc, kind st) with
-  | Ident name, Sla_lexer.Symbol Sla_lexer.L_paren ->
-      advance st;
-      let args = parse_args st in
-      expect_sym st Sla_lexer.R_paren "')'";
-      { edesc = Call (name, args); espan = e.espan }
-  | _, Sla_lexer.Symbol Sla_lexer.Dot ->
-      unsupported st "field/method access"
-  | _, Sla_lexer.Symbol Sla_lexer.L_bracket ->
-      unsupported st "indexing"
-  | _ -> e
+  let e =
+    match (e.edesc, kind st) with
+    | Ident name, Sla_lexer.Symbol Sla_lexer.L_paren ->
+        advance st;
+        let args = parse_args st in
+        expect_sym st Sla_lexer.R_paren "')'";
+        { edesc = Call (name, args); espan = e.espan }
+    | _ -> e
+  in
+  let rec indices e =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.L_bracket ->
+        let sp = span st in
+        advance st;
+        let idx = parse_expr st in
+        (match kind st with
+         | Sla_lexer.Symbol Sla_lexer.Range ->
+             unsupported st "slice expressions (a[lo..hi])"
+         | _ -> ());
+        expect_sym st Sla_lexer.R_bracket "']' after index";
+        indices { edesc = Index (e, idx); espan = sp }
+    | Sla_lexer.Symbol Sla_lexer.Dot ->
+        unsupported st "field/method access"
+    | _ -> e
+  in
+  indices e
 
 and parse_args st =
   match kind st with
@@ -257,6 +328,32 @@ and parse_primary st =
       let e = parse_expr st in
       expect_sym st Sla_lexer.R_paren "')'";
       e
+  | Sla_lexer.Symbol Sla_lexer.L_bracket ->
+      advance st;
+      (match kind st with
+       | Sla_lexer.Symbol Sla_lexer.R_bracket ->
+           advance st;
+           { edesc = Array_lit []; espan = sp }
+       | _ ->
+           let first = parse_expr st in
+           (match kind st with
+            | Sla_lexer.Symbol Sla_lexer.Semicolon ->
+                advance st;
+                let n = parse_array_len st in
+                expect_sym st Sla_lexer.R_bracket "']' after repeat array";
+                { edesc = Array_repeat (first, n); espan = sp }
+            | _ ->
+                let rec rest acc =
+                  if accept_sym st Sla_lexer.Comma then
+                    (match kind st with
+                     | Sla_lexer.Symbol Sla_lexer.R_bracket ->
+                         List.rev acc
+                     | _ -> rest (parse_expr st :: acc))
+                  else List.rev acc
+                in
+                let elems = rest [ first ] in
+                expect_sym st Sla_lexer.R_bracket "']' after array literal";
+                { edesc = Array_lit elems; espan = sp }))
   | Sla_lexer.Keyword "if" -> parse_if st
   | Sla_lexer.Invalid ->
       err st (Printf.sprintf "invalid character '%s'" (cur st).Sla_lexer.lexeme)
@@ -317,6 +414,50 @@ and parse_block st =
     | _ ->
         (* assignment or expression statement / tail *)
         (match (kind st, st.toks.(min (st.pos + 1) (Array.length st.toks - 1)).Sla_lexer.kind) with
+         | Sla_lexer.Ident _, Sla_lexer.Symbol Sla_lexer.L_bracket ->
+             let e = parse_expr st in
+             (match kind st with
+              | Sla_lexer.Symbol s
+                when s = Sla_lexer.Equal || s = Sla_lexer.Plus_equal
+                     || s = Sla_lexer.Minus_equal
+                     || s = Sla_lexer.Asterisk_equal
+                     || s = Sla_lexer.Slash_equal
+                     || s = Sla_lexer.Percent_equal ->
+                  (match e.edesc with
+                   | Index (target, idx) ->
+                       advance st;
+                       let value = parse_expr st in
+                       expect_sym st Sla_lexer.Semicolon "';'";
+                       let op =
+                         match s with
+                         | Sla_lexer.Equal -> None
+                         | Sla_lexer.Plus_equal -> Some Add
+                         | Sla_lexer.Minus_equal -> Some Sub
+                         | Sla_lexer.Asterisk_equal -> Some Mul
+                         | Sla_lexer.Slash_equal -> Some Div
+                         | _ -> Some Rem
+                       in
+                       stmts :=
+                         { sdesc = Index_assign (target, idx, op, value);
+                           sspan = e.espan } :: !stmts;
+                       loop ()
+                   | _ ->
+                       err st
+                         "assignment target must be a variable or an \
+                          array index in sla unit 5")
+              | _ ->
+                  if accept_sym st Sla_lexer.Semicolon then begin
+                    stmts := { sdesc = Expr_stmt e; sspan = e.espan } :: !stmts;
+                    loop ()
+                  end else
+                    (match kind st with
+                     | Sla_lexer.Symbol Sla_lexer.R_brace ->
+                         tail := Some e; advance st
+                     | _ ->
+                         err st
+                           (Printf.sprintf
+                              "expected ';' or '}', found %s"
+                              (Sla_lexer.describe (cur st)))))
          | Sla_lexer.Ident name, Sla_lexer.Symbol s
            when s = Sla_lexer.Equal || s = Sla_lexer.Plus_equal
                 || s = Sla_lexer.Minus_equal || s = Sla_lexer.Asterisk_equal
@@ -463,7 +604,7 @@ let parse_func st ~is_extern =
    | _ -> ());
   let params = parse_params st in
   let ret_ty =
-    if accept_sym st Sla_lexer.Arrow then parse_ty st else Sa_types.Void
+    if accept_sym st Sla_lexer.Arrow then parse_ty st else Prim Sa_types.Void
   in
   if is_extern then begin
     expect_sym st Sla_lexer.Semicolon "';' after extern fn declaration";
@@ -502,7 +643,7 @@ let parse_decl st =
        | Sla_lexer.Ident other ->
            err st
              (Printf.sprintf
-                "@%s declarations are not in the sla unit 4 subset" other)
+                "@%s declarations are not in the sla unit 5 subset" other)
        | _ ->
            err st
              (Printf.sprintf "expected a declaration after '@', found %s"
@@ -518,7 +659,7 @@ let parse_decl st =
   | Sla_lexer.Keyword kw ->
       err st
         (Printf.sprintf
-           "'%s' declarations are not in the sla unit 4 subset" kw)
+           "'%s' declarations are not in the sla unit 5 subset" kw)
   | Sla_lexer.Invalid ->
       err st (Printf.sprintf "invalid character '%s'" (cur st).Sla_lexer.lexeme)
   | _ ->

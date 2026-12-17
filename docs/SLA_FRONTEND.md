@@ -182,11 +182,61 @@ all `@test` ok), 17 of them with stdout asserted against
 referee-pinned values; 345 fail loudly on out-of-subset
 constructs and 441 on unresolved imports (`vec.sa` et al.).
 
+## Unit 5 (this commit)
+
+If-expression values + fixed arrays (muse 60277):
+
+- `if`/`else` as a value now also covers string results:
+  `let s = if c { "yes" } else { "no" };` copies the chosen
+  branch's bytes into a pre-allocated `stack_alloc` buffer with
+  a runtime length slot (a borrowed `&const` pointer in a slot
+  would trip the SA capability merge; an owned buffer merges
+  cleanly).  String `if` values work in `let`/assignment,
+  `println` (plain and format), `str_eq` and `len`.  The
+  ternary form `c ? a : b` desugars to the same if-expression
+  (referee demo 185).  Integer-width coercion follows the
+  referee checker: binary operands promote to the wider width
+  (signed wins ties), and assignment/return/argument/element
+  positions convert integer-to-integer; bool is never coerced.
+- Fixed arrays `[T; N]` over integer/bool elements: literals
+  `[3, 1, 4, 1, 5]` (integer literals infer `int`/i64, the
+  referee's inference), repeat literals `[v; N]`, annotated
+  bindings, index read/write (including compound `a[i] += v`),
+  `len(a)`, and `[T; N]` parameters.  An array value is a
+  `stack_alloc` home; elements sit at `home + i * stride` with
+  the element's own width as stride — so `[i32; N]` behaves as
+  the referee corpus asserts (the referee's own stride defect,
+  POTENTIAL_ISSUES #1, is referee-side).  Semantics pinned by
+  the corpus: array parameters are caller-visible mutable
+  references (127_arr_swap: callee writes are seen by the
+  caller; SA `ptr` parameter to the caller's home); whole-array
+  `let`/assignment copies element-wise (value semantics for
+  locals); dynamic out-of-bounds reads yield 0 (137_oob_zero)
+  and out-of-bounds writes panic with code 87 (the referee
+  index-assign path's code), both via an `ult` bounds check;
+  array `==`/`!=` is home-pointer identity (167_arr_identity).
+  `len` also accepts strings (compile-time or slot length).
+- Still loudly rejected: nested arrays, float/string elements,
+  array return values, slices `a[lo..hi]`, indexing non-arrays
+  (including strings), arrays in `{}`, `for` over arrays, and
+  empty literals without an annotation.
+
+Verification: `test/test_sla.ml` gains the 06/08 corpus shapes,
+string-if and ternary cases, array semantics cases (runtime
+index loops, OOB read-zero / write-panic-87, parameter
+mutation, copy independence, identity, i8/i32 wrap and
+sign-extension, repeat/empty/if-valued arrays) and negative
+probes.  The referee differential: 396 of 925 basic demos pass
+end-to-end (unit 4: 139), 29 of them with stdout asserted
+against referee-pinned values (06/08/17/28/123/124/127/131/
+137/150/167/185 join arm A); 529 fail loudly on out-of-subset
+constructs or unresolved imports, 0 test-fail.
+
 ## Next units (planned)
 
-5. Computed strings: `format(...)` as a value + template
+6. Computed strings: `format(...)` as a value + template
    literals (runtime buffers, ownership); then `94_nested_tpl`.
-6. Structs/enums and field access; arrays/`Vec` surface
-   (resolves `sa_std/vec.sa`).
-7. Float arithmetic; casts (`as`).
-8. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.
+7. Structs/enums and field access; `Vec` surface
+   (resolves `sa_std/vec.sa`); top-level `const`.
+8. Float arithmetic; casts (`as`).
+9. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.

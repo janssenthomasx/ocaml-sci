@@ -274,7 +274,7 @@ let test_frontend () =
      }\n"
     1;
   expect_sla_error "reject struct decl"
-    "struct Point { x: i32 }" "not in the sla unit 4 subset";
+    "struct Point { x: i32 }" "not in the sla unit 5 subset";
   expect_run "while true break"
     "fn main() -> i32 { while true { break; }; return 0; }" 0;
   expect_run "while sum 04"
@@ -387,7 +387,7 @@ let test_frontend () =
     "for range bounds must be integers";
   expect_sla_error "reject float value"
     "fn main() -> i32 { let x = 1.5; return 0; }"
-    "not in the sla unit 4 subset";
+    "not in the sla unit 5 subset";
   expect_sla_error "reject println non-string"
     "fn main() -> i32 { println(42); return 0; }"
     "string";
@@ -405,10 +405,10 @@ let test_frontend () =
     "str_eq";
   expect_sla_error "reject string parameter"
     "fn f(s: string) -> i32 { return 0; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 4 subset";
+    "not in the sla unit 5 subset";
   expect_sla_error "reject string return"
     "fn f() -> string { return \"x\"; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 4 subset";
+    "not in the sla unit 5 subset";
   expect_sla_error "reject undefined call"
     "fn main() -> i32 { nosuchfn(1); return 0; }"
     "undefined function";
@@ -420,7 +420,7 @@ let test_frontend () =
     "fn main() -> i32 { let x: i32 = true; return x; }" "annotated";
   expect_sla_error "reject borrow param"
     "fn f(&x: i32) -> i32 { return x; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 4 subset"
+    "not in the sla unit 5 subset"
 
 (* ------------------------------------------------------------------ *)
 (* Unit 4: @import resolution and format println                      *)
@@ -541,7 +541,7 @@ let test_unit4 () =
     "unmatched";
   expect_sla_error "reject float format arg"
     "fn main() -> i32 { println(\"{}\", 1.5); return 0; }"
-    "not in the sla unit 4 subset";
+    "not in the sla unit 5 subset";
   expect_sla_error "reject format as value"
     "fn main() -> i32 { if str_eq(format(\"{}\", 1), \"1\") { return 1; }; return 0; }"
     "format(...) as a value";
@@ -591,6 +591,240 @@ let test_unit4 () =
      while m != 1 { m = m - 1; p = p + 1; } return p; } \
      fn main() -> i32 { return f(7); }"
     13
+
+
+let expect_test_panic name src expected_code =
+  try
+    let m = Sla_frontend.compile_and_verify src in
+    let tests =
+      List.filter
+        (fun (s : Syntax.func_sig) -> s.Syntax.fkind = Sa_types.Test_func)
+        m.Syntax.sigs
+    in
+    (match tests with
+     | [ t ] ->
+         (try
+            ignore
+              (Interp.call_named m t.Syntax.fname []
+                 ~stdout:(fun _ -> ()) ~stderr:(fun _ -> ())
+                 ~gas_limit:None);
+            report name false "test passed, expected a panic"
+          with Interp.Panic_exn (c, _) ->
+            report name (c = expected_code)
+              (Printf.sprintf "panic %d, expected %d" c expected_code))
+     | _ -> report name false "expected exactly one @test")
+  with
+  | Sla_error.Error (span, msg) ->
+      report name false (Sla_error.format ~filename:"<test>" (span, msg))
+  | Trap.Trap_exn r ->
+      report name false ("SA referee trap " ^ Trap.name r.Trap.trap)
+
+(* ------------------------------------------------------------------ *)
+(* Unit 5: if-expression values (incl. strings) + fixed arrays       *)
+(* ------------------------------------------------------------------ *)
+
+let ternary_src =
+  "fn pick(c: i32) -> i32 { return if c > 10 { 100 } else { 200 }; }\n\
+   fn pick_chain(c: i32) -> i32 {\n\
+  \    return if c > 10 { 100 } else if c > 0 { 200 } else { 300 };\n\
+   }\n\
+   fn main() -> i32 {\n\
+  \    println(\"{}\", pick(7)); println(\"{}\", pick(42));\n\
+  \    println(\"{}\", pick_chain(-1)); return 0;\n\
+   }\n\
+   @test \"basic 06 ternary as if expr\"() {\n\
+  \    if pick(7) != 200 { panic(601); };\n\
+  \    if pick(42) != 100 { panic(602); };\n\
+  \    if pick_chain(42) != 100 { panic(603); };\n\
+  \    if pick_chain(5) != 200 { panic(604); };\n\
+  \    if pick_chain(-1) != 300 { panic(605); };\n\
+   }\n"
+
+let arrays_src =
+  "fn array_sum(values: [int; 5]) -> int {\n\
+  \    return values[0] + values[1] + values[2] + values[3] + values[4];\n\
+   }\n\
+   fn main() -> i32 {\n\
+  \    let a = [3, 1, 4, 1, 5];\n\
+  \    println(\"{}\", len(a)); println(\"{}\", a[0] + a[4]);\n\
+  \    a[1] = 9; println(\"{}\", a[1]); return 0;\n\
+   }\n\
+   @test \"basic 08 fixed array\"() {\n\
+  \    let a = [3, 1, 4, 1, 5];\n\
+  \    if len(a) != 5 { panic(801); };\n\
+  \    if a[0] + a[4] != 8 { panic(802); };\n\
+  \    a[1] = 9; if a[1] != 9 { panic(803); };\n\
+  \    if array_sum(a) != 3 + 9 + 4 + 1 + 5 { panic(804); };\n\
+   }\n"
+
+let test_unit5 () =
+  (* 06: if expressions as values *)
+  expect_run_stdout "06 ternary main stdout" ternary_src 0 "200\n100\n300\n";
+  expect_tests_pass "06 ternary @test passes" ternary_src 1;
+  expect_run "if expr let bound"
+    "fn main() -> i32 { let x = if 3 > 2 { 10 } else { 20 }; return x; }" 10;
+  expect_run "if expr in arithmetic"
+    "fn main() -> i32 { return (if 1 > 2 { 10 } else { 20 }) + 1; }" 21;
+  expect_run "if expr nested chain let"
+    "fn f(c: i32) -> i32 { let r = if c > 10 { 1 } else if c > 0 { 2 } else { 3 }; return r; } \
+     fn main() -> i32 { return f(0) * 10 + f(5); }" 32;
+  expect_run "if expr bool value"
+    "fn main() -> i32 { let b = if 2 > 1 { true } else { false }; if b { return 7; }; return 1; }" 7;
+  expect_run "if expr branch stmts"
+    "fn main() -> i32 { let x = 0; let r = if x == 0 { x = 5; x + 1 } else { 0 }; return r * 10 + x; }" 65;
+  (* 06: string-valued if expressions *)
+  expect_run_stdout "string if expr println"
+    "fn main() -> i32 { let s = if 1 > 0 { \"yes\" } else { \"no\" }; println(s); return 0; }"
+    0 "yes\n";
+  expect_run_stdout "string if expr else branch"
+    "fn main() -> i32 { let s = if 1 > 2 { \"yes\" } else { \"no\" }; println(s); return 0; }"
+    0 "no\n";
+  expect_run "string if expr str_eq"
+    "fn main() -> i32 { let s = if 3 > 2 { \"abc\" } else { \"de\" }; if str_eq(s, \"abc\") { return 5; }; return 1; }" 5;
+  expect_run_stdout "string if expr format arg"
+    "fn main() -> i32 { println(\"{}!\", if 0 > 1 { \"a\" } else { \"b\" }); return 0; }"
+    0 "b!\n";
+  expect_run_stdout "string if expr chained"
+    "fn pick(c: i32) -> i32 { let s = if c > 10 { \"big\" } else if c > 0 { \"mid\" } else { \"small\" }; println(s); return 0; } \
+     fn main() -> i32 { return pick(5) + pick(-1); }"
+    0 "mid\nsmall\n";
+  expect_run "string if expr len"
+    "fn main() -> i32 { let s = if 1 > 0 { \"abcd\" } else { \"xy\" }; return len(s); }" 4;
+  expect_sla_error "reject if expr no else value"
+    "fn main() -> i32 { let x = if true { 1 }; return x; }"
+    "if expression without else";
+  expect_sla_error "reject if expr branch type mismatch"
+    "fn main() -> i32 { let x: i32 = if true { 1 } else { true }; return x; }"
+    "type mismatch";
+  expect_sla_error "reject string if branch int"
+    "fn main() -> i32 { let s = if true { \"a\" } else { 3 }; println(s); return 0; }"
+    "string";
+  (* 08: fixed arrays *)
+  expect_run_stdout "08 arrays main stdout" arrays_src 0 "5\n8\n9\n";
+  expect_tests_pass "08 arrays @test passes" arrays_src 1;
+  expect_run "array runtime index loop sum"
+    "fn main() -> i32 { let a = [5, 10, 15, 20]; let s = 0; let i = 0; \
+     while i < len(a) { s = s + a[i]; i = i + 1; } return s; }" 50;
+  expect_run "array index write runtime"
+    "fn main() -> i32 { let a = [0, 0, 0]; let i = 0; \
+     while i < 3 { a[i] = i * 10; i = i + 1; } return a[0] + a[1] + a[2]; }" 30;
+  expect_run "array compound index assign"
+    "fn main() -> i32 { let a: [i32; 3] = [1, 2, 3]; a[0] += 5; let k = 2; a[k] += 10; return a[0] * 100 + a[2]; }" 613;
+  expect_run "array oob read zero"
+    "fn get(a: [i32; 2], i: i32) -> i32 { return a[i]; } \
+     fn main() -> i32 { let a: [i32; 2] = [7, 8]; return get(a, 1) * 10 + get(a, 9) + get(a, -1); }" 80;
+  expect_test_panic "array oob write panics 87"
+    "@test \"oob write\"() { let a = [1, 2]; let i = 5; a[i] = 9; }\n\
+     fn main() -> i32 { return 0; }"
+    87;
+  expect_run "array param mutation caller visible"
+    "fn do_swap(a: [i32; 2]) -> i32 { let t = a[0]; a[0] = a[1]; a[1] = t; return 0; } \
+     fn main() -> i32 { let a: [i32; 2] = [1, 2]; do_swap(a); return a[0] * 10 + a[1]; }" 21;
+  expect_run "array let copy independent"
+    "fn main() -> i32 { let a = [1, 2, 3]; let b = a; b[0] = 99; return a[0] * 100 + b[0]; }" 199;
+  expect_run "array whole assign copies"
+    "fn main() -> i32 { let a = [1, 2]; let b = [9, 9]; b = a; a[0] = 7; return b[0] * 10 + a[0]; }" 17;
+  expect_run "array identity eq"
+    "fn main() -> i32 { let a: [i32; 1] = [1]; let b: [i32; 1] = [1]; \
+     let r = 0; if a == b { r = r + 1; }; if a == a { r = r + 10; }; \
+     if a != b { r = r + 100; }; return r; }" 110;
+  expect_run "array bool elements"
+    "fn main() -> i32 { let bs = [true, false]; let r = 0; \
+     if bs[0] { r = r + 1; }; if bs[1] { r = r + 10; }; return r + len(bs); }" 3;
+  expect_run "array i32 wrap store"
+    "fn main() -> i32 { let a: [i32; 1] = [2147483647]; a[0] += 1; return a[0]; }"
+    (-2147483648);
+  expect_run "array i8 sign extend load"
+    "fn main() -> i32 { let a: [i8; 2] = [100, 100]; a[0] = a[0] + a[1]; return a[0]; }"
+    (-56);
+  expect_run "array literal arg"
+    "fn sum3(v: [int; 3]) -> int { return v[0] + v[1] + v[2]; } \
+     fn main() -> i32 { return sum3([10, 20, 12]); }" 42;
+  expect_run "array repeat literal"
+    "fn main() -> i32 { let a = [7; 3]; a[1] = 1; return a[0] + a[1] + a[2] + len(a); }" 18;
+  expect_run "array empty annotated"
+    "fn main() -> i32 { let a: [int; 0] = []; return len(a) + 5; }" 5;
+  expect_run "array if expr value"
+    "fn main() -> i32 { let a = if 1 > 0 { [1, 2] } else { [9, 9] }; return a[0] * 10 + a[1]; }" 12;
+  expect_run "array in loop body reset"
+    "fn main() -> i32 { let s = 0; let i = 0; \
+     while i < 3 { let a = [i, i * 2]; s = s + a[0] + a[1]; i = i + 1; } return s; }" 9;
+  expect_run "array len in bounds check form"
+    "fn in_bounds(n: i32, i: i32) -> bool { return 0 <= i && i < n; } \
+     fn main() -> i32 { let a = [10, 20, 30]; let n = len(a); \
+     let r = 0; if in_bounds(n, 1) { r = r + 1; }; if in_bounds(n, 3) { r = r + 10; }; return r; }" 1;
+  expect_run_stdout "array elements format println"
+    "fn main() -> i32 { let a: [i32; 3] = [0, 0, 0]; a[0] = 10; a[1] = 20; a[2] = 30; \
+     println(\"{},{}\", a[0] + a[1] + a[2], len(a)); return 0; }"
+    0 "60,3\n";
+  expect_sla_error "reject nested array type"
+    "fn main() -> i32 { let a: [[int; 2]; 2] = [[1, 2], [3, 4]]; return 0; }"
+    "nested array";
+  expect_sla_error "reject nested array literal"
+    "fn main() -> i32 { let a = [[1, 2], [3, 4]]; return 0; }"
+    "nested arrays";
+  expect_sla_error "reject float array"
+    "fn main() -> i32 { let a: [f64; 2] = [1.5, 2.5]; return 0; }"
+    "arrays of";
+  expect_sla_error "reject string array"
+    "fn main() -> i32 { let a = [\"x\", \"y\"]; return 0; }"
+    "arrays of";
+  expect_sla_error "reject index non-array"
+    "fn main() -> i32 { let x = 5; return x[0]; }"
+    "not an array";
+  expect_sla_error "reject string index"
+    "fn main() -> i32 { let s = \"hi\"; return s[0]; }"
+    "not an array";
+  expect_sla_error "reject len of int"
+    "fn main() -> i32 { return len(5); }"
+    "len(...) takes an array or a string";
+  expect_sla_error "reject array return"
+    "fn f() -> [int; 2] { return [1, 2]; } fn main() -> i32 { return 0; }"
+    "array return values";
+  expect_sla_error "reject empty array no annotation"
+    "fn main() -> i32 { let a = []; return 0; }"
+    "empty array literal";
+  expect_sla_error "reject array count mismatch"
+    "fn main() -> i32 { let a: [int; 3] = [1, 2]; return 0; }"
+    "array literal has 2";
+  expect_sla_error "reject array elem mismatch"
+    "fn main() -> i32 { let a = [1, true]; return 0; }"
+    "array element has type";
+  expect_sla_error "reject slice expr"
+    "fn main() -> i32 { let a = [1, 2, 3]; let b = a[0..2]; return 0; }"
+    "slice expressions";
+  expect_sla_error "reject index assign literal"
+    "fn main() -> i32 { [1, 2][0] = 9; return 0; }"
+    "expected ';'";
+  expect_sla_error "reject array format arg"
+    "fn main() -> i32 { let a = [1, 2]; println(\"{}\", a); return 0; }"
+    "arrays cannot be printed";
+  expect_sla_error "reject array param length mismatch"
+    "fn f(v: [int; 3]) -> int { return v[0]; } \
+     fn main() -> i32 { let a = [1, 2]; return f(a); }"
+    "expected [i64; 3]";
+  expect_run "ternary nested grade"
+    "fn grade(s: i32) -> i32 { return s >= 90 ? 1 : (s >= 60 ? 2 : 3); } \
+     fn main() -> i32 { return grade(95) * 100 + grade(70) * 10 + grade(30); }" 123;
+  expect_run_stdout "ternary string value"
+    "fn main() -> i32 { println(1 > 0 ? \"y\" : \"n\"); return 0; }" 0 "y\n";
+  expect_run_stdout "string if expr nested branch copy"
+    "fn main() -> i32 { let s = if 1 > 0 { if 2 > 1 { \"deep\" } else { \"x\" } } else { \"y\" }; println(s); return 0; }"
+    0 "deep\n";
+  expect_run_stdout "string if expr assign"
+    "fn main() -> i32 { let s = \"a\"; s = if 1 > 2 { \"b\" } else { \"c\" }; println(s); return 0; }"
+    0 "c\n";
+  expect_run "array i32 param stride five"
+    "fn sum5(v: [i32; 5]) -> i32 { return v[0] + v[1] + v[2] + v[3] + v[4]; } \
+     fn main() -> i32 { let a: [i32; 5] = [10, 20, 30, 40, 50]; return sum5(a); }" 150;
+  expect_run "array if expr call arg"
+    "fn sum2(v: [int; 2]) -> int { return v[0] + v[1]; } \
+     fn main() -> i32 { return sum2(if 1 > 0 { [30, 12] } else { [1, 1] }); }" 42;
+  expect_run "array index expr index"
+    "fn main() -> i32 { let a = [10, 20, 30]; let i = 1; return a[i + 1] + a[a[0] / 10]; }" 50;
+  expect_sla_error "reject array arithmetic"
+    "fn main() -> i32 { let a = [1, 2]; let b = [3, 4]; return a + b; }"
+    "arithmetic operands must be integers"
 
 (* ------------------------------------------------------------------ *)
 (* Differential driver modes                                          *)
@@ -672,5 +906,6 @@ let () =
       test_lexer ();
       test_frontend ();
       test_unit4 ();
+      test_unit5 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1
