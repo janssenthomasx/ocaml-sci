@@ -9,11 +9,9 @@
    0/1/3/5/6/8/9 in sci order.  Missing library yields
    available=0 / ERR_UNSUPPORTED 8, never an ld.so failure. *)
 
-let emit_keyring_dynamic e =
-  let lines =
-    [
-      "# ---- U2 loader core + U3 keyring (dynamic dlopen) ----";
-      ".Lsa_dl_streq:";
+let emit_dl_streq e =
+  List.iter e
+    [ ".Lsa_dl_streq:";
       "    xor ecx, ecx";
       ".Lsa_dl_streq_loop:";
       "    mov al, [rdi+rcx]";
@@ -28,7 +26,12 @@ let emit_keyring_dynamic e =
       "    ret";
       ".Lsa_dl_streq_no:";
       "    xor eax, eax";
-      "    ret";
+      "    ret" ]
+
+let emit_keyring_dynamic e =
+  let lines =
+    [
+      "# ---- U2 loader core + U3 keyring (dynamic dlopen) ----";
       (* .Lkr_dup: rdi=ptr rsi=len -> rax=malloc cstr or 0 (cap 1MiB) *)
       ".Lkr_dup:";
       "    cmp rsi, 1048576";
@@ -503,3 +506,428 @@ let emit_keyring_dynamic e =
     ]
   in
   List.iter e lines
+
+(* U5 QUIC loader for --link=dynamic ASM output.  Mirrors the
+   interpreter loader in lib/quic_stubs.c (QI0): four libraries are
+   dlopened independently, all 61 symbols are all-or-nothing per
+   library, SA_QUIC_LIB_DIR when set and non-empty is authoritative,
+   and the first missing library/symbol is named in the caps reason
+   with its apt package.  This unit is loader-only: the ASM protocol
+   machine is U6, so supported stays 0 and protocolMachine stays
+   false even when every library loads; caps booleans are real.
+   State (sa_quic_state, .bss): +0 handles[4] +32 probed[4]
+   +64 ready_all +72 env_copy +80 reason_len, reason at +128
+   (512B), caps text at +640 (1024B).  Symbol pointers land in
+   sa_quic_syms[61] for the U6 machine. *)
+
+let quic_libs =
+  [ ("libngtcp2.so.9", "libngtcp2-9",
+     [ "ngtcp2_accept"; "ngtcp2_conn_client_new_versioned"; "ngtcp2_conn_del";
+       "ngtcp2_conn_extend_max_offset"; "ngtcp2_conn_extend_max_stream_offset";
+       "ngtcp2_conn_get_expiry"; "ngtcp2_conn_handle_expiry";
+       "ngtcp2_conn_open_bidi_stream"; "ngtcp2_conn_open_uni_stream";
+       "ngtcp2_conn_read_pkt_versioned"; "ngtcp2_conn_server_new_versioned";
+       "ngtcp2_conn_set_tls_native_handle"; "ngtcp2_conn_shutdown_stream";
+       "ngtcp2_conn_shutdown_stream_read";
+       "ngtcp2_conn_write_connection_close_versioned";
+       "ngtcp2_conn_writev_stream_versioned";
+       "ngtcp2_settings_default_versioned";
+       "ngtcp2_transport_params_default_versioned" ]);
+    ("libngtcp2_crypto_gnutls.so.2", "libngtcp2-crypto-gnutls2",
+     [ "ngtcp2_crypto_client_initial_cb"; "ngtcp2_crypto_decrypt_cb";
+       "ngtcp2_crypto_delete_crypto_aead_ctx_cb";
+       "ngtcp2_crypto_delete_crypto_cipher_ctx_cb"; "ngtcp2_crypto_encrypt_cb";
+       "ngtcp2_crypto_get_path_challenge_data_cb";
+       "ngtcp2_crypto_gnutls_configure_client_session";
+       "ngtcp2_crypto_gnutls_configure_server_session";
+       "ngtcp2_crypto_hp_mask_cb"; "ngtcp2_crypto_recv_client_initial_cb";
+       "ngtcp2_crypto_recv_crypto_data_cb"; "ngtcp2_crypto_recv_retry_cb";
+       "ngtcp2_crypto_update_key_cb"; "ngtcp2_crypto_version_negotiation_cb" ]);
+    ("libgnutls.so.30", "libgnutls30t64",
+     [ "gnutls_alpn_set_protocols"; "gnutls_certificate_allocate_credentials";
+       "gnutls_certificate_free_credentials";
+       "gnutls_certificate_set_x509_key_file";
+       "gnutls_certificate_set_x509_system_trust";
+       "gnutls_certificate_set_x509_trust_file"; "gnutls_credentials_set";
+       "gnutls_deinit"; "gnutls_init"; "gnutls_priority_set_direct";
+       "gnutls_server_name_set"; "gnutls_session_set_ptr";
+       "gnutls_session_set_verify_cert" ]);
+    ("libnghttp3.so.3", "libnghttp3-3",
+     [ "nghttp3_conn_add_ack_offset"; "nghttp3_conn_add_write_offset";
+       "nghttp3_conn_bind_control_stream"; "nghttp3_conn_bind_qpack_streams";
+       "nghttp3_conn_block_stream"; "nghttp3_conn_client_new_versioned";
+       "nghttp3_conn_close_stream"; "nghttp3_conn_del";
+       "nghttp3_conn_read_stream"; "nghttp3_conn_resume_stream";
+       "nghttp3_conn_server_new_versioned"; "nghttp3_conn_set_stream_user_data";
+       "nghttp3_conn_submit_request"; "nghttp3_conn_submit_response";
+       "nghttp3_conn_writev_stream"; "nghttp3_rcbuf_get_buf" ]) ]
+
+let emit_quic_dynamic e =
+  let esc s = String.escaped s in
+  List.iter e
+    [ "# ---- U5 quic loader (dynamic dlopen, loader-only) ----";
+      (* .Lqdyn_append: rdi=dst_base rsi=len_ptr rdx=cstr rcx=cap
+         appends cstr at dst+len, updates len, NUL-terminates *)
+      ".Lqdyn_append:";
+      "    mov rax, [rsi]";
+      "    xor r8d, r8d";
+      ".Lqdyn_append_loop:";
+      "    mov r9b, [rdx+r8]";
+      "    test r9b, r9b";
+      "    jz .Lqdyn_append_done";
+      "    lea r10, [rax+1]";
+      "    cmp r10, rcx";
+      "    jae .Lqdyn_append_done";
+      "    mov [rdi+rax], r9b";
+      "    inc rax";
+      "    inc r8";
+      "    jmp .Lqdyn_append_loop";
+      ".Lqdyn_append_done:";
+      "    mov byte ptr [rdi+rax], 0";
+      "    mov [rsi], rax";
+      "    ret";
+      (* .Lqdyn_reason: rdi=cstr, append to reason if room *)
+      ".Lqdyn_reason:";
+      "    lea rax, [rip + sa_quic_state]";
+      "    lea rsi, [rax+80]";
+      "    lea rax, [rax+128]";
+      "    mov rdx, rdi";
+      "    mov rdi, rax";
+      "    mov ecx, 512";
+      "    jmp .Lqdyn_append";
+      (* .Lqdyn_ensure -> eax ready_all 0/1
+         frame: 5 pushes + sub 1040 (rsp%16=0 at calls);
+         path at [rsp..1023], [rsp+1024]=env [rsp+1032]=lib idx *)
+      ".Lqdyn_ensure:";
+      "    push rbx";
+      "    push r12";
+      "    push r13";
+      "    push r14";
+      "    push r15";
+      "    sub rsp, 1040";
+      "    lea rdi, [rip + .Lqdyn_env_name]";
+      "    call getenv@PLT";
+      "    test rax, rax";
+      "    jnz .Lqdyn_env_have";
+      "    lea rax, [rip + .Lqdyn_empty]";
+      ".Lqdyn_env_have:";
+      "    mov [rsp+1024], rax";
+      "    lea r12, [rip + sa_quic_state]";
+      "    mov rdi, [r12+72]";
+      "    test rdi, rdi";
+      "    jz .Lqdyn_reload";
+      "    mov rsi, rax";
+      "    call .Lsa_dl_streq";
+      "    test eax, eax";
+      "    jz .Lqdyn_reload";
+      "    mov rax, [r12+64]";
+      "    jmp .Lqdyn_out";
+      ".Lqdyn_reload:";
+      "    mov rdi, [r12+72]";
+      "    test rdi, rdi";
+      "    jz .Lqdyn_env_cleared";
+      "    call free@PLT";
+      ".Lqdyn_env_cleared:";
+      "    mov qword ptr [r12+72], 0";
+      (* copy env key (cap 900; longer keys never match a real dir) *)
+      "    mov rbx, [rsp+1024]";
+      "    xor ecx, ecx";
+      ".Lqdyn_env_len:";
+      "    cmp byte ptr [rbx+rcx], 0";
+      "    je .Lqdyn_env_dup";
+      "    inc rcx";
+      "    cmp rcx, 900";
+      "    jb .Lqdyn_env_len";
+      ".Lqdyn_env_dup:";
+      "    mov r13, rcx";
+      "    lea rdi, [rcx+1]";
+      "    call malloc@PLT";
+      "    test rax, rax";
+      "    jz .Lqdyn_env_nocopy";
+      "    mov [r12+72], rax";
+      "    mov rdi, rax";
+      "    mov rsi, rbx";
+      "    mov rcx, r13";
+      "    cld";
+      "    rep movsb";
+      "    mov byte ptr [rdi], 0";
+      ".Lqdyn_env_nocopy:";
+      (* clear previous probe *)
+      "    xor r13d, r13d";
+      ".Lqdyn_clear_loop:";
+      "    cmp r13, 4";
+      "    jae .Lqdyn_cleared";
+      "    mov rdi, [r12+r13*8]";
+      "    test rdi, rdi";
+      "    jz .Lqdyn_clear_next";
+      "    call dlclose@PLT";
+      ".Lqdyn_clear_next:";
+      "    mov qword ptr [r12+r13*8], 0";
+      "    mov qword ptr [r12+32+r13*8], 0";
+      "    inc r13";
+      "    jmp .Lqdyn_clear_loop";
+      ".Lqdyn_cleared:";
+      "    mov qword ptr [r12+64], 0";
+      "    mov qword ptr [r12+80], 0";
+      "    mov byte ptr [r12+128], 0";
+      "    lea rdi, [rip + sa_quic_syms]";
+      "    xor eax, eax";
+      "    mov ecx, 61";
+      "    cld";
+      "    rep stosq";
+      "    mov qword ptr [rsp+1032], 0";
+      ".Lqdyn_lib_loop:";
+      "    mov r13, [rsp+1032]";
+      "    cmp r13, 4";
+      "    jae .Lqdyn_finish";
+      "    lea rax, [rip + .Lqdyn_lib_table]";
+      "    shl r13, 5";
+      "    lea r14, [rax+r13]";
+      "    mov r13, [rsp+1032]";
+      (* build target path *)
+      "    mov rbx, [rsp+1024]";
+      "    cmp byte ptr [rbx], 0";
+      "    je .Lqdyn_target_soname";
+      "    lea rdi, [rsp]";
+      "    xor ecx, ecx";
+      ".Lqdyn_path_env:";
+      "    mov al, [rbx+rcx]";
+      "    test al, al";
+      "    jz .Lqdyn_path_slash";
+      "    cmp rcx, 990";
+      "    jae .Lqdyn_lib_missing";
+      "    mov [rsp+rcx], al";
+      "    inc rcx";
+      "    jmp .Lqdyn_path_env";
+      ".Lqdyn_path_slash:";
+      "    mov byte ptr [rsp+rcx], 47";
+      "    inc rcx";
+      "    mov rsi, [r14]";
+      "    xor edx, edx";
+      ".Lqdyn_path_soname:";
+      "    mov al, [rsi+rdx]";
+      "    mov [rsp+rcx], al";
+      "    test al, al";
+      "    jz .Lqdyn_target_path";
+      "    inc rcx";
+      "    inc rdx";
+      "    cmp rcx, 1020";
+      "    jb .Lqdyn_path_soname";
+      "    jmp .Lqdyn_lib_missing";
+      ".Lqdyn_target_path:";
+      "    lea rdi, [rsp]";
+      "    jmp .Lqdyn_dlopen";
+      ".Lqdyn_target_soname:";
+      "    mov rdi, [r14]";
+      ".Lqdyn_dlopen:";
+      "    mov esi, 2";
+      "    call dlopen@PLT";
+      "    test rax, rax";
+      "    jz .Lqdyn_lib_missing";
+      "    mov r15, rax";
+      (* resolve symbols [r14+16]=first idx [r14+24]=count *)
+      "    mov rbx, [r14+16]";
+      "    mov rcx, [r14+24]";
+      "    lea rcx, [rbx+rcx]";
+      ".Lqdyn_sym_loop:";
+      "    cmp rbx, rcx";
+      "    jae .Lqdyn_lib_ok";
+      "    push rcx";
+      "    sub rsp, 8";
+      "    lea rax, [rip + .Lqdyn_sym_table]";
+      "    mov rsi, [rax+rbx*8]";
+      "    mov rdi, r15";
+      "    call dlsym@PLT";
+      "    add rsp, 8";
+      "    pop rcx";
+      "    lea rdx, [rip + sa_quic_syms]";
+      "    mov [rdx+rbx*8], rax";
+      "    test rax, rax";
+      "    jz .Lqdyn_sym_missing";
+      "    inc rbx";
+      "    jmp .Lqdyn_sym_loop";
+      ".Lqdyn_sym_missing:";
+      "    cmp qword ptr [r12+80], 0";
+      "    jne .Lqdyn_sym_bad_close";
+      "    mov rdi, [r14]";
+      "    call .Lqdyn_reason";
+      "    lea rdi, [rip + .Lqdyn_reason_midsym]";
+      "    call .Lqdyn_reason";
+      "    lea rax, [rip + .Lqdyn_sym_table]";
+      "    mov rdi, [rax+rbx*8]";
+      "    call .Lqdyn_reason";
+      "    lea rdi, [rip + .Lqdyn_reason_apt]";
+      "    call .Lqdyn_reason";
+      "    mov rdi, [r14+8]";
+      "    call .Lqdyn_reason";
+      "    lea rdi, [rip + .Lqdyn_reason_rparen]";
+      "    call .Lqdyn_reason";
+      ".Lqdyn_sym_bad_close:";
+      "    mov rdi, r15";
+      "    call dlclose@PLT";
+      "    mov rbx, [r14+16]";
+      "    mov rcx, [r14+24]";
+      "    lea rcx, [rbx+rcx]";
+      "    lea rdx, [rip + sa_quic_syms]";
+      ".Lqdyn_sym_clear:";
+      "    cmp rbx, rcx";
+      "    jae .Lqdyn_lib_next";
+      "    mov qword ptr [rdx+rbx*8], 0";
+      "    inc rbx";
+      "    jmp .Lqdyn_sym_clear";
+      ".Lqdyn_lib_ok:";
+      "    mov rax, [rsp+1032]";
+      "    mov [r12+rax*8], r15";
+      "    mov qword ptr [r12+32+rax*8], 1";
+      "    jmp .Lqdyn_lib_next";
+      ".Lqdyn_lib_missing:";
+      "    cmp qword ptr [r12+80], 0";
+      "    jne .Lqdyn_lib_next";
+      "    lea rdi, [rip + .Lqdyn_reason_missing]";
+      "    call .Lqdyn_reason";
+      "    mov rdi, [r14]";
+      "    call .Lqdyn_reason";
+      "    lea rdi, [rip + .Lqdyn_reason_apt]";
+      "    call .Lqdyn_reason";
+      "    mov rdi, [r14+8]";
+      "    call .Lqdyn_reason";
+      "    lea rdi, [rip + .Lqdyn_reason_rparen]";
+      "    call .Lqdyn_reason";
+      ".Lqdyn_lib_next:";
+      "    inc qword ptr [rsp+1032]";
+      "    jmp .Lqdyn_lib_loop";
+      ".Lqdyn_finish:";
+      "    mov rax, [r12+32]";
+      "    and rax, [r12+40]";
+      "    and rax, [r12+48]";
+      "    and rax, [r12+56]";
+      "    mov [r12+64], rax";
+      "    test rax, rax";
+      "    jz .Lqdyn_done";
+      "    mov qword ptr [r12+80], 0";
+      "    mov byte ptr [r12+128], 0";
+      "    lea rdi, [rip + .Lqdyn_reason_ready]";
+      "    call .Lqdyn_reason";
+      ".Lqdyn_done:";
+      "    mov rax, [r12+64]";
+      ".Lqdyn_out:";
+      "    add rsp, 1040";
+      "    pop r15";
+      "    pop r14";
+      "    pop r13";
+      "    pop r12";
+      "    pop rbx";
+      "    ret";
+      (* supported stays 0 until the U6 protocol machine lands *)
+      "sa_std_quic_supported:";
+      "sa_std_http3_supported:";
+      "    test rdi, rdi";
+      "    jz .Lqdyn_bad22";
+      "    push rbx";
+      "    mov rbx, rdi";
+      "    call .Lqdyn_ensure";
+      "    mov dword ptr [rbx], 0";
+      "    xor eax, eax";
+      "    pop rbx";
+      "    ret";
+      ".Lqdyn_bad22:";
+      "    mov rax, -22";
+      "    ret";
+      (* caps: build JSON into state+640, hand to .Lpf_make_json *)
+      "sa_std_quic_capabilities_json:";
+      "    test rdi, rdi";
+      "    jz .Lqdyn_bad22";
+      "    push rbx";
+      "    push r12";
+      "    push r13";
+      "    sub rsp, 16";
+      "    mov rbx, rdi";
+      "    call .Lqdyn_ensure";
+      "    lea r12, [rip + sa_quic_state]";
+      "    mov qword ptr [rsp], 0";
+      "    lea r13, [r12+640]";
+      "    mov byte ptr [r13], 0";
+      "    lea rdx, [rip + .Lqdyn_caps_head]";
+      "    call .Lqdyn_caps_append";
+      "    mov rax, [r12+32]";
+      "    and rax, [r12+40]";
+      "    call .Lqdyn_caps_bool";
+      "    lea rdx, [rip + .Lqdyn_caps_nghttp3]";
+      "    call .Lqdyn_caps_append";
+      "    mov rax, [r12+56]";
+      "    call .Lqdyn_caps_bool";
+      "    lea rdx, [rip + .Lqdyn_caps_gnutls]";
+      "    call .Lqdyn_caps_append";
+      "    mov rax, [r12+48]";
+      "    call .Lqdyn_caps_bool";
+      "    lea rdx, [rip + .Lqdyn_caps_tail]";
+      "    call .Lqdyn_caps_append";
+      "    lea rdx, [r12+128]";
+      "    call .Lqdyn_caps_append";
+      "    lea rdx, [rip + .Lqdyn_caps_end]";
+      "    call .Lqdyn_caps_append";
+      "    mov rdi, rbx";
+      "    mov esi, 1128879441";
+      "    mov rdx, r13";
+      "    mov rcx, [rsp]";
+      "    add rsp, 16";
+      "    pop r13";
+      "    pop r12";
+      "    pop rbx";
+      "    jmp .Lpf_make_json";
+      (* caps append: rdx=cstr, uses r13=dst, [rsp+8]=len in caller
+         frame (return addr at [rsp]) *)
+      ".Lqdyn_caps_append:";
+      "    mov rdi, r13";
+      "    lea rsi, [rsp+8]";
+      "    mov ecx, 1024";
+      "    jmp .Lqdyn_append";
+      ".Lqdyn_caps_bool:";
+      "    test rax, rax";
+      "    jz .Lqdyn_caps_false";
+      "    lea rdx, [rip + .Lqdyn_true]";
+      "    jmp .Lqdyn_caps_append";
+      ".Lqdyn_caps_false:";
+      "    lea rdx, [rip + .Lqdyn_false]";
+      "    jmp .Lqdyn_caps_append";
+      ".Lqdyn_env_name: .asciz \"SA_QUIC_LIB_DIR\"";
+      ".Lqdyn_empty: .asciz \"\"";
+      ".Lqdyn_reason_missing: .asciz \"missing \"";
+      ".Lqdyn_reason_midsym: .asciz \" missing symbol \"";
+      ".Lqdyn_reason_apt: .asciz \" (apt install \"";
+      ".Lqdyn_reason_rparen: .asciz \")\"";
+      ".Lqdyn_reason_ready: .asciz \"ngtcp2 + GnuTLS crypto backend + nghttp3 are available; ASM protocol machine pending\"";
+      ".Lqdyn_caps_head: .asciz \"{\\\"module\\\":\\\"quic\\\",\\\"supported\\\":false,\\\"ngtcp2\\\":\"";
+      ".Lqdyn_caps_nghttp3: .asciz \",\\\"nghttp3\\\":\"";
+      ".Lqdyn_caps_gnutls: .asciz \",\\\"gnutls\\\":\"";
+      ".Lqdyn_caps_tail: .asciz \",\\\"openssl\\\":false,\\\"alpn\\\":[\\\"h3\\\"],\\\"protocolMachine\\\":false,\\\"reason\\\":\\\"\"";
+      ".Lqdyn_caps_end: .asciz \"\\\"}\"";
+      ".Lqdyn_true: .asciz \"true\"";
+      ".Lqdyn_false: .asciz \"false\"" ];
+  (* string + pointer tables *)
+  let sym_index = ref 0 in
+  List.iteri
+    (fun li (soname, apt, syms) ->
+      e (Printf.sprintf ".Lqdyn_lib%d_name: .asciz \"%s\"" li (esc soname));
+      e (Printf.sprintf ".Lqdyn_lib%d_apt: .asciz \"%s\"" li (esc apt));
+      List.iter
+        (fun s ->
+          e (Printf.sprintf ".Lqdyn_sym%d: .asciz \"%s\"" !sym_index (esc s));
+          incr sym_index)
+        syms)
+    quic_libs;
+  e "    .section .data.rel.ro";
+  e "    .p2align 3";
+  e ".Lqdyn_lib_table:";
+  let first = ref 0 in
+  List.iteri
+    (fun li (_, _, syms) ->
+      e (Printf.sprintf "    .quad .Lqdyn_lib%d_name, .Lqdyn_lib%d_apt, %d, %d"
+           li li !first (List.length syms));
+      first := !first + List.length syms)
+    quic_libs;
+  e ".Lqdyn_sym_table:";
+  for i = 0 to !sym_index - 1 do
+    e (Printf.sprintf "    .quad .Lqdyn_sym%d" i)
+  done;
+  e "    .text"

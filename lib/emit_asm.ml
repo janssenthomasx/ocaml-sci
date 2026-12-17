@@ -83442,10 +83442,12 @@ end;
     e ".Lpf_bad22:";
     e "    mov rax, -22";
     e "    ret";
+    if not dynamic then begin
     e "sa_std_quic_supported:";
     e "    jmp .Lpf_supported";
     e "sa_std_http3_supported:";
-    e "    jmp .Lpf_supported";
+    e "    jmp .Lpf_supported"
+    end;
     e "sa_std_dtls_supported:";
     e "    test rdi, rdi";
     e "    jz .Lpf_bad22";
@@ -108453,11 +108455,13 @@ end;
     e "sa_ts_tree_edit:";
     e "    jmp .Lts_handle";
     e "    # JSON makers";
+    if not dynamic then begin
     e "sa_std_quic_capabilities_json:";
     e "    mov esi, 1128879441";
     e "    lea rdx, [rip + .Lpf_quic_caps]";
     e "    mov ecx, 248";
-    e "    jmp .Lpf_make_json";
+    e "    jmp .Lpf_make_json"
+    end;
     e "sa_std_quic_constants_json:";
     e "    mov esi, 1128879441";
     e "    lea rdx, [rip + .Lpf_quic_consts]";
@@ -119632,8 +119636,19 @@ end;
   if dynamic
      && List.exists (fun n -> declared n && not (defined n))
           [ "sa_keyring_available"; "sa_keyring_set"; "sa_keyring_get";
+            "sa_keyring_remove"; "sa_std_quic_supported";
+            "sa_std_http3_supported"; "sa_std_quic_capabilities_json" ]
+  then Dyn_loader_asm.emit_dl_streq e;
+  if dynamic
+     && List.exists (fun n -> declared n && not (defined n))
+          [ "sa_keyring_available"; "sa_keyring_set"; "sa_keyring_get";
             "sa_keyring_remove" ]
   then Dyn_loader_asm.emit_keyring_dynamic e;
+  if dynamic
+     && List.exists (fun n -> declared n && not (defined n))
+          [ "sa_std_quic_supported"; "sa_std_http3_supported";
+            "sa_std_quic_capabilities_json" ]
+  then Dyn_loader_asm.emit_quic_dynamic e;
   if List.exists (fun n -> declared n && not (defined n))
        [ "sa_bcrypt_hash"; "sa_bcrypt_verify"; "sa_std_ssh_auth_keyfile"; "sa_keyring_available";
          "sa_keyring_set"; "sa_keyring_get"; "sa_keyring_remove" ]
@@ -129249,6 +129264,8 @@ let emit_asm ?(link = Static) m =
   e "    .globl sa_heap";
   e "sa_heap: .skip SA_HEAP_BYTES";
   if dynamic then e "sa_kr_state: .skip 64";
+  if dynamic then e "sa_quic_state: .skip 1664";
+  if dynamic then e "sa_quic_syms: .skip 488";
   e "sa_pg_conns: .skip 4096";
   e "sa_pg_fields: .skip 10240";
   e "sa_pg_cells: .skip 131072";

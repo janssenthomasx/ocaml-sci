@@ -24586,6 +24586,116 @@ let test_dynamic_link () =
     (Printf.sprintf "rc=%d out=[%s]" rc out)
 
 
+(* U5 quic loader: dynamic ASM dlopens the four libraries
+   independently (61 symbols all-or-nothing per library), caps
+   booleans are real, the first missing library is named with its
+   apt package, and supported/protocolMachine stay false until the
+   U6 protocol machine.  Static output keeps the probe caps. *)
+let test_quic_dynamic_loader () =
+  let src =
+    "@extern sa_std_quic_supported(&out: ptr) -> i32\n" ^
+    "@extern sa_std_quic_capabilities_json(&out: ptr) -> i32\n" ^
+    "@extern sa_std_quic_buffer_data(h: u64) -> ptr\n" ^
+    "@extern sa_std_quic_buffer_len(h: u64) -> u64\n" ^
+    "@extern sa_std_quic_buffer_free(h: u64) -> i32\n" ^
+    "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n" ^
+    "@const NL = utf8:\"\\n\"\n" ^
+    "@main() -> i32:\nL_E:\n" ^
+    "    slot = stack_alloc 8\n" ^
+    "    v = call @sa_std_quic_supported(&slot)\n    !v\n" ^
+    "    s = load slot+0 as u32\n" ^
+    "    v = call @sa_std_quic_capabilities_json(&slot)\n    !v\n" ^
+    "    h = load slot+0 as u64\n" ^
+    "    p = call @sa_std_quic_buffer_data(h)\n" ^
+    "    n = call @sa_std_quic_buffer_len(h)\n" ^
+    "    call @sa_print_bytes(&p, n)\n" ^
+    "    call @sa_print_bytes(&NL, 1)\n    !p\n    !n\n" ^
+    "    v = call @sa_std_quic_buffer_free(h)\n    !v\n    !h\n    !slot\n" ^
+    "    return s\n"
+  in
+  let m = Compile.load_source ~filename:"<qdyn>" src in
+  ignore (Compile.verify m);
+  let static_asm = Emit_asm.emit_asm m in
+  check "quic dyn static probe caps"
+    (Util.contains static_asm "ASM probe: install libngtcp2-9");
+  check "quic dyn static no loader state"
+    (not (Util.contains static_asm "sa_quic_state"));
+  let dyn = Emit_asm.emit_asm ~link:Emit_asm.Dynamic m in
+  check "quic dyn loader emitted" (Util.contains dyn "sa_quic_state");
+  let dir = Filename.temp_file "qdyn" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o700;
+  let spath = Filename.concat dir "prog.s" in
+  let oc = open_out spath in
+  output_string oc dyn;
+  close_out oc;
+  let partial = Filename.concat dir "partial" in
+  Unix.mkdir partial 0o700;
+  let ngtcp2 = "/lib/x86_64-linux-gnu/libngtcp2.so.9" in
+  if Sys.file_exists ngtcp2 then
+    Unix.symlink ngtcp2 (Filename.concat partial "libngtcp2.so.9");
+  let run env out =
+    Sys.command
+      (Printf.sprintf
+         "as -o %s %s && ld -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -o %s %s -lc && %s %s > %s"
+         (Filename.quote (Filename.concat dir "prog.o"))
+         (Filename.quote spath)
+         (Filename.quote (Filename.concat dir "prog"))
+         (Filename.quote (Filename.concat dir "prog.o"))
+         env
+         (Filename.quote (Filename.concat dir "prog"))
+         (Filename.quote (Filename.concat dir out)))
+  in
+  let read_out out =
+    try
+      let ic = open_in (Filename.concat dir out) in
+      let b = really_input_string ic (in_channel_length ic) in
+      close_in ic; b
+    with _ -> ""
+  in
+  let rc = run "SA_QUIC_LIB_DIR=/nonexistent-bear-quic" "missing.out" in
+  let missing = read_out "missing.out" in
+  report "quic dyn missing library apt hint"
+    (rc = 0
+     && Util.contains missing "\"ngtcp2\":false"
+     && Util.contains missing
+          "missing libngtcp2.so.9 (apt install libngtcp2-9)")
+    (Printf.sprintf "rc=%d out=[%s]" rc missing);
+  if Sys.file_exists ngtcp2 then begin
+    let rc =
+      run (Printf.sprintf "SA_QUIC_LIB_DIR=%s" (Filename.quote partial))
+        "partial.out"
+    in
+    let partial_out = read_out "partial.out" in
+    report "quic dyn partial dir names next missing"
+      (rc = 0
+       && Util.contains partial_out "\"ngtcp2\":false"
+       && Util.contains partial_out
+            "missing libngtcp2_crypto_gnutls.so.2 (apt install libngtcp2-crypto-gnutls2)")
+      (Printf.sprintf "rc=%d out=[%s]" rc partial_out)
+  end;
+  (* Libraries are installed on this machine (user-approved); when
+     they are not, the missing-library report above is the contract
+     and this leg checks the honest false caps instead. *)
+  let rc = run "SA_QUIC_LIB_DIR=" "present.out" in
+  let present = read_out "present.out" in
+  let libs_present =
+    Sys.file_exists ngtcp2
+    && Sys.file_exists "/lib/x86_64-linux-gnu/libnghttp3.so.3"
+  in
+  report "quic dyn caps real booleans, supported pending U6"
+    (rc = 0
+     && Util.contains present "\"supported\":false"
+     && Util.contains present "\"protocolMachine\":false"
+     && (if libs_present
+         then Util.contains present "\"ngtcp2\":true"
+              && Util.contains present "\"nghttp3\":true"
+              && Util.contains present "\"gnutls\":true"
+              && Util.contains present "ASM protocol machine pending"
+         else Util.contains present "missing lib"))
+    (Printf.sprintf "rc=%d out=[%s]" rc present)
+
+
 let () =
   test_tui_pty ();
   test_shaped_profile ();
@@ -24676,5 +24786,6 @@ let () =
   test_quic_loopback ();
   test_http3_loopback ();
   test_dynamic_link ();
+  test_quic_dynamic_loader ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1

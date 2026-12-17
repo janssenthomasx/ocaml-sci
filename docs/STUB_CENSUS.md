@@ -29,7 +29,10 @@ keyring interp 已真实现 (C stub dlopen libsecret-1.so.0, 假库夹具
 quic/http3 interp 已真 (QI1/QI2: quic_stubs.c dlopen ngtcp2+
 ngtcp2_crypto_gnutls+gnutls+nghttp3, raw stream echo 与 HTTP/3
 GET loopback 双闭环, supported=1; 缺库 supported=0/构造器 -1,
-caps reason 点名缺库+apt 包名)。ASM 仍 probe, 登记 partial。
+caps reason 点名缺库+apt 包名)。ASM dynamic U5 loader 已真
+(四库独立 dlopen、61 符号全有全无、SA_QUIC_LIB_DIR 权威目录、
+caps 真布尔+首缺库 apt 提示; 协议机 U6 未落地前 supported=0/
+protocolMachine=false), ASM static 保持 probe。
 
 - sa_std_ssh_auth_keyfile (sa_std/crypto/ssh.sai)
 - sa_std_ssh_auth_password (sa_std/crypto/ssh.sai)
