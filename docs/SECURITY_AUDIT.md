@@ -170,3 +170,15 @@ local-file imports, no pkg/plugin/LLVM/WASM trust surface).
   client, interp server + ASM client). Remaining: absolute handshake
   deadline, inbound channel window enforcement, F4 bump recycling.
 - Full suite: 467 passed, 0 failed.
+- F4 bump recycling unit 1: ASM core allocator (16B header
+  [class|magic][req], pow2 size-class free lists 32B..4MiB,
+  spinlock, validated free: heap range/alignment/magic/state,
+  double and non-heap free are no-ops, alloc size cap prevents
+  cursor wraparound, reused blocks zeroed). Wired into heap Alloc,
+  malloc/free/sa_mem_free/realloc (realloc frees old block).
+  Release frees only when provenance is conservative: register
+  defined exactly once by heap Alloc and not a param; borrow,
+  scalar, stack and assign results stay no-op. Interp mirrors the
+  same Release provenance (block + overlay removal). Internal
+  raw-bump helper families (ssh/net/tls/json descriptors) still
+  leak per call; migrating them to the core allocator is unit 2.

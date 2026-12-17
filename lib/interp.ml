@@ -13062,6 +13062,37 @@ and exec_body it fsig args =
       (match v with VFallible _ -> v | _ -> VFallible (0L, v))
     else v
   in
+  (* F4 Release provenance, mirrors ASM: defined once by heap Alloc *)
+  let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+  begin
+    let defs : (string, int) Hashtbl.t = Hashtbl.create 32 in
+    let bump_def r =
+      Hashtbl.replace defs r
+        ((match Hashtbl.find_opt defs r with Some n -> n | None -> 0) + 1)
+    in
+    List.iter (fun prm -> bump_def prm.pname) fsig.params;
+    for i = lo to hi - 1 do
+      match m.insts.(i).body with
+      | Alloc { dst; _ } | Load { dst; _ } | Atomic_load { dst; _ }
+      | Atomic_rmw { dst; _ } | Borrow { dst; _ } | Assign { dst; _ }
+      | Op { dst; _ } | Ptr_add { dst; _ } | Try_op { dst; _ }
+      | Raw_cast { dst; _ } | Assume_safe { dst; _ }
+      | Assume_borrow { dst; _ } | Rdtsc dst -> bump_def dst
+      | Cmpxchg { dst; ok; _ } ->
+          bump_def dst;
+          (match ok with Some o -> bump_def o | None -> ())
+      | Call { dst = Some d; _ } | Call_indirect { dst = Some d; _ } ->
+          bump_def d
+      | _ -> ()
+    done;
+    for i = lo to hi - 1 do
+      match m.insts.(i).body with
+      | Alloc { dst; stack = false; _ }
+        when Hashtbl.find_opt defs dst = Some 1 ->
+          Hashtbl.replace alloc_roots dst ()
+      | _ -> ()
+    done
+  end;
   let pc = ref lo in
   let finished = ref None in
   let trace = Sys.getenv_opt "SA_TRACE" <> None in
@@ -13187,7 +13218,19 @@ and exec_body it fsig args =
          set_ty dst (if Hashtbl.mem it.const_ids src then Ptr else ty_of_reg src);
          incr pc
      | Move_inst _ -> incr pc
-     | Release _ -> incr pc
+     | Release r ->
+         if Hashtbl.mem alloc_roots r then begin
+           match Hashtbl.find_opt frame r with
+           | Some (VPtr (b, 0L)) when b > 0 ->
+               Hashtbl.remove it.blocks b;
+               let exact = ref [] in
+               Hashtbl.iter
+                 (fun k _ -> if fst k = b then exact := k :: !exact)
+                 it.overlay;
+               List.iter (Hashtbl.remove it.overlay) !exact
+           | _ -> ()
+         end;
+         incr pc
      | Assign { dst; src } ->
          set_reg frame dst (eval_value it frame src);
          set_ty dst (value_ty src);

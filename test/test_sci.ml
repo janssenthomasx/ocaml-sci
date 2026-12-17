@@ -16784,6 +16784,134 @@ let test_tls_shaped_mtls () =
     (try close_in ic with _ -> ())
   end
 
+
+let test_f4_bump_recycling () =
+  let src =
+    prelude
+    ^ "@extern malloc(n: u64) -> ptr\n\
+       @extern free(p: ptr) -> void\n\
+       @extern realloc(p: ptr, n: u64) -> ptr\n\
+       @chk(v: i64, want: i64) -> i64:\n\
+       L_ENTRY:\n\
+       \032\032\032\032c = eq v, want\n\
+       \032\032\032\032br c -> L_Y, L_N\n\
+       L_Y:\n\
+       \032\032\032\032!c\n\
+       \032\032\032\032return 1\n\
+       L_N:\n\
+       \032\032\032\032!c\n\
+       \032\032\032\032return 0\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \032\032\032\032slot = stack_alloc 16\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032store slot+8, 0 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_H:\n\
+       \032\032\032\032i = load slot+0 as u64\n\
+       \032\032\032\032done = uge i, 1000\n\
+       \032\032\032\032br done -> L_M, L_B\n\
+       L_B:\n\
+       \032\032\032\032p = alloc 65536\n\
+       \032\032\032\032z = load p+0 as u64\n\
+       \032\032\032\032c = call @chk(z, 0)\n\
+       \032\032\032\032cnt = load slot+8 as u64\n\
+       \032\032\032\032cnt2 = add cnt, c\n\
+       \032\032\032\032store slot+8, cnt2 as u64\n\
+       \032\032\032\032store p+0, i as u64\n\
+       \032\032\032\032v = load p+0 as u64\n\
+       \032\032\032\032c2 = call @chk(v, i)\n\
+       \032\032\032\032cnt3 = load slot+8 as u64\n\
+       \032\032\032\032cnt4 = add cnt3, c2\n\
+       \032\032\032\032store slot+8, cnt4 as u64\n\
+       \032\032\032\032!p\n\
+       \032\032\032\032i2 = add i, 1\n\
+       \032\032\032\032store slot+0, i2 as u64\n\
+       \032\032\032\032!i2\n\
+       \032\032\032\032!v\n\
+       \032\032\032\032!z\n\
+       \032\032\032\032!c\n\
+       \032\032\032\032!c2\n\
+       \032\032\032\032!cnt\n\
+       \032\032\032\032!cnt2\n\
+       \032\032\032\032!cnt3\n\
+       \032\032\032\032!cnt4\n\
+       \032\032\032\032!i\n\
+       \032\032\032\032!done\n\
+       \032\032\032\032jmp L_H\n\
+       L_M:\n\
+       \032\032\032\032!i\n\
+       \032\032\032\032!done\n\
+       \032\032\032\032q = call @malloc(4096)\n\
+       \032\032\032\032store q+0, 12345 as u64\n\
+       \032\032\032\032q2 = call @realloc(q, 8192)\n\
+       \032\032\032\032w = load q2+0 as u64\n\
+       \032\032\032\032c3 = call @chk(w, 12345)\n\
+       \032\032\032\032call @free(q2)\n\
+       \032\032\032\032call @free(q2)\n\
+       \032\032\032\032z2 = 0\n\
+       \032\032\032\032call @free(z2)\n\
+       \032\032\032\032cnt5 = load slot+8 as u64\n\
+       \032\032\032\032cnt6 = add cnt5, c3\n\
+       \032\032\032\032ok = eq cnt6, 2001\n\
+       \032\032\032\032!w\n\
+       \032\032\032\032!z2\n\
+       \032\032\032\032!c3\n\
+       \032\032\032\032!cnt5\n\
+       \032\032\032\032!cnt6\n\
+       \032\032\032\032br ok -> L_OK, L_ERR\n\
+       L_OK:\n\
+       \032\032\032\032!ok\n\
+       \032\032\032\032call @sa_print_bytes(&OK_MSG, 3)\n\
+       \032\032\032\032return 0\n\
+       L_ERR:\n\
+       \032\032\032\032!ok\n\
+       \032\032\032\032call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \032\032\032\032return 1\n"
+  in
+  expect_run "f4 bump recycling interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "f4asm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "f4.s" in
+     let opath = Filename.concat dir "f4.o" in
+     let bpath = Filename.concat dir "f4" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+            opath)
+     in
+     if build <> 0 then report "f4 bump recycling asm" false "as/ld failed"
+     else begin
+       let (rd, wr) = Unix.pipe () in
+       let pid =
+         Unix.create_process bpath [| bpath |] Unix.stdin wr Unix.stderr
+       in
+       Unix.close wr;
+       let ic = Unix.in_channel_of_descr rd in
+       let out =
+         let buf = Buffer.create 64 in
+         (try while true do Buffer.add_channel buf ic 64 done
+          with End_of_file -> ());
+         Buffer.contents buf
+       in
+       let (_, status) = Unix.waitpid [] pid in
+       (try close_in ic with _ -> ());
+       let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+       report "f4 bump recycling asm" (code = 0 && out = "ok\n")
+         (Printf.sprintf "code=%d out=[%s]" code out)
+     end
+   with e -> report "f4 bump recycling asm" false (Printexc.to_string e))
+
 (* issue7 #20: source-file size cap (SA_MAX_SOURCE_BYTES). *)
 let test_source_cap () =
   let dir =
@@ -23794,5 +23922,6 @@ let () =
   test_mlkem ();
   test_tls_shaped ();
   test_tls_shaped_mtls ();
+  test_f4_bump_recycling ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1

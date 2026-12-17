@@ -649,6 +649,39 @@ let emit_function m fsig texts =
         set_ty dst Ptr
     | _ -> ()
   done;
+  (* F4 Release provenance: reg defined exactly once, by heap Alloc,
+     and not a param -> Release frees; borrow/scalar/stack/assign
+     results stay no-op (leak but safe). *)
+  let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+  begin
+    let defs : (string, int) Hashtbl.t = Hashtbl.create 32 in
+    let bump_def r =
+      Hashtbl.replace defs r
+        ((match Hashtbl.find_opt defs r with Some n -> n | None -> 0) + 1)
+    in
+    List.iter (fun prm -> bump_def prm.pname) fsig.params;
+    for i = lo to hi - 1 do
+      match m.insts.(i).body with
+      | Alloc { dst; _ } | Load { dst; _ } | Atomic_load { dst; _ }
+      | Atomic_rmw { dst; _ } | Borrow { dst; _ } | Assign { dst; _ }
+      | Op { dst; _ } | Ptr_add { dst; _ } | Try_op { dst; _ }
+      | Raw_cast { dst; _ } | Assume_safe { dst; _ }
+      | Assume_borrow { dst; _ } | Rdtsc dst -> bump_def dst
+      | Cmpxchg { dst; ok; _ } ->
+          bump_def dst;
+          (match ok with Some o -> bump_def o | None -> ())
+      | Call { dst = Some d; _ } | Call_indirect { dst = Some d; _ } ->
+          bump_def d
+      | _ -> ()
+    done;
+    for i = lo to hi - 1 do
+      match m.insts.(i).body with
+      | Alloc { dst; stack = false; _ }
+        when Hashtbl.find_opt defs dst = Some 1 ->
+          Hashtbl.replace alloc_roots dst ()
+      | _ -> ()
+    done
+  end;
   let buf = Buffer.create 4096 in
   let ctx =
     { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0 }
@@ -672,22 +705,12 @@ let emit_function m fsig texts =
     let inst = m.insts.(i) in
     (match inst.body with
      | Alloc { dst; size; stack = false } ->
-         (* heap layout: [size:8][payload] -- header lets the
-            sa_mem_realloc builtin recover the old block size *)
-         load_op ctx "r8" size;
-         emit ctx "    mov rcx, [rip + sa_heap_cursor]";
-         emit ctx "    mov rdx, rcx";
-         emit ctx "    add rdx, r8";
-         emit ctx "    add rdx, 23";
-         emit ctx "    and rdx, -16";
+         (* F4 core allocator: 16B header, [ptr-8]=req size *)
+         load_op ctx "rdi" size;
+         emit ctx "    call .Lsa_heap_alloc";
+         emit ctx "    test rax, rax";
          let l_fail = fresh_label ctx "alloc_fail" in
-         emit ctx "    cmp rdx, 16777216";
-         emit ctx (Printf.sprintf "    ja %s" l_fail);
-         emit ctx "    mov [rip + sa_heap_cursor], rdx";
-         emit ctx "    lea rax, [rip + sa_heap]";
-         emit ctx "    add rax, rcx";
-         emit ctx "    mov [rax], r8";
-         emit ctx "    add rax, 8";
+         emit ctx (Printf.sprintf "    jz %s" l_fail);
          store_op ctx "rax" dst;
          let l_done = fresh_label ctx "alloc_done" in
          emit ctx (Printf.sprintf "    jmp %s" l_done);
@@ -796,7 +819,12 @@ let emit_function m fsig texts =
            load_op ctx "rax" (Reg src);
            store_op ctx "rax" dst
          end
-     | Move_inst _ | Release _ -> ()
+     | Move_inst _ -> ()
+     | Release r ->
+         if Hashtbl.mem alloc_roots r then begin
+           load_op ctx "rdi" (Reg r);
+           emit ctx "    call .Lsa_heap_free"
+         end
      | Assign { dst; src } ->
          load_op ctx "rax" src;
          store_op ctx "rax" dst
@@ -4549,6 +4577,142 @@ let emit_builtins m buf =
   let has_main = List.exists (fun s -> s.fname = "main" && has_body s) m.sigs in
   let b = buf in
   let e s = Buffer.add_string b s; Buffer.add_char b '\n' in
+  e "# ---- F4 core heap allocator: 16B header [class|magic<<32][req] ----";
+  e "# .Lsa_heap_alloc: rdi=size -> rax=payload/0, zeroed, 16-aligned";
+  e "# .Lsa_heap_free: rdi=ptr, validated, double/non-heap free is no-op";
+  e ".Lsa_heap_lock_acq:";
+  e ".Lsa_heap_lock_try:";
+  e "    xor eax, eax";
+  e "    mov ecx, 1";
+  e "    lock cmpxchg [rip + sa_heap_lock], rcx";
+  e "    je .Lsa_heap_lock_done";
+  e "    pause";
+  e "    jmp .Lsa_heap_lock_try";
+  e ".Lsa_heap_lock_done:";
+  e "    ret";
+  e ".Lsa_heap_unlock:";
+  e "    mov qword ptr [rip + sa_heap_lock], 0";
+  e "    ret";
+  e ".Lsa_heap_alloc:";
+  e "    push rbx";
+  e "    push r12";
+  e "    push r13";
+  e "    mov rbx, rdi";
+  e "    cmp rbx, 16777216";
+  e "    ja .Lsa_ha_fail0";
+  e "    cmp rbx, 32";
+  e "    ja .Lsa_ha_class";
+  e "    mov r12, 32";
+  e "    xor r13d, r13d";
+  e "    jmp .Lsa_ha_locked";
+  e ".Lsa_ha_class:";
+  e "    lea rax, [rbx-1]";
+  e "    bsr rcx, rax";
+  e "    inc rcx";
+  e "    mov r12, 1";
+  e "    shl r12, cl";
+  e "    lea r13, [rcx-5]";
+  e ".Lsa_ha_locked:";
+  e "    call .Lsa_heap_lock_acq";
+  e "    cmp r12, 4194304";
+  e "    ja .Lsa_ha_bump";
+  e "    lea rax, [rip + sa_heap_freelist]";
+  e "    mov rax, [rax+r13*8]";
+  e "    test rax, rax";
+  e "    jz .Lsa_ha_bump";
+  e "    mov rcx, [rax]";
+  e "    lea rdx, [rip + sa_heap_freelist]";
+  e "    mov [rdx+r13*8], rcx";
+  e "    jmp .Lsa_ha_have";
+  e ".Lsa_ha_bump:";
+  e "    mov rcx, [rip + sa_heap_cursor]";
+  e "    lea rdx, [rcx+16]";
+  e "    add rdx, r12";
+  e "    cmp rdx, 16777216";
+  e "    ja .Lsa_ha_fail";
+  e "    mov [rip + sa_heap_cursor], rdx";
+  e "    lea rax, [rip + sa_heap]";
+  e "    lea rax, [rax+rcx+16]";
+  e ".Lsa_ha_have:";
+  e "    mov rcx, r12";
+  e "    mov rdx, 0xA110C00100000000";
+  e "    or rcx, rdx";
+  e "    mov [rax-16], rcx";
+  e "    mov [rax-8], rbx";
+  e "    mov rdi, rax";
+  e "    mov rdx, rbx";
+  e "    mov rbx, rax";
+  e "    xor eax, eax";
+  e "    mov rcx, rdx";
+  e "    cld";
+  e "    rep stosb";
+  e "    call .Lsa_heap_unlock";
+  e "    mov rax, rbx";
+  e "    pop r13";
+  e "    pop r12";
+  e "    pop rbx";
+  e "    ret";
+  e ".Lsa_ha_fail:";
+  e "    call .Lsa_heap_unlock";
+  e ".Lsa_ha_fail0:";
+  e "    xor eax, eax";
+  e "    pop r13";
+  e "    pop r12";
+  e "    pop rbx";
+  e "    ret";
+  e ".Lsa_heap_free:";
+  e "    test rdi, rdi";
+  e "    jz .Lsa_hf_ret";
+  e "    push rbx";
+  e "    mov rbx, rdi";
+  e "    call .Lsa_heap_lock_acq";
+  e "    lea rax, [rip + sa_heap]";
+  e "    lea rcx, [rax+16]";
+  e "    cmp rbx, rcx";
+  e "    jb .Lsa_hf_done";
+  e "    mov rcx, [rip + sa_heap_cursor]";
+  e "    add rcx, rax";
+  e "    cmp rbx, rcx";
+  e "    jae .Lsa_hf_done";
+  e "    test rbx, 15";
+  e "    jnz .Lsa_hf_done";
+  e "    mov rax, [rbx-16]";
+  e "    mov rcx, rax";
+  e "    shr rcx, 32";
+  e "    cmp ecx, 0xA110C001";
+  e "    jne .Lsa_hf_done";
+  e "    mov ecx, eax";
+  e "    cmp rcx, 32";
+  e "    jb .Lsa_hf_done";
+  e "    cmp rcx, 16777216";
+  e "    ja .Lsa_hf_done";
+  e "    lea rdx, [rcx-1]";
+  e "    test rdx, rcx";
+  e "    jnz .Lsa_hf_done";
+  e "    cmp [rbx-8], rcx";
+  e "    ja .Lsa_hf_done";
+  e "    lea rdx, [rbx+rcx]";
+  e "    lea rax, [rip + sa_heap]";
+  e "    add rax, 16777216";
+  e "    cmp rdx, rax";
+  e "    ja .Lsa_hf_done";
+  e "    mov rax, rcx";
+  e "    mov rdx, 0xFEEE000100000000";
+  e "    or rax, rdx";
+  e "    mov [rbx-16], rax";
+  e "    cmp rcx, 4194304";
+  e "    ja .Lsa_hf_done";
+  e "    bsr rax, rcx";
+  e "    sub rax, 5";
+  e "    lea rdx, [rip + sa_heap_freelist]";
+  e "    mov rcx, [rdx+rax*8]";
+  e "    mov [rbx], rcx";
+  e "    mov [rdx+rax*8], rbx";
+  e ".Lsa_hf_done:";
+  e "    call .Lsa_heap_unlock";
+  e "    pop rbx";
+  e ".Lsa_hf_ret:";
+  e "    ret";
   if has_main then begin
     e "    .globl _start";
     e "_start:";
@@ -4625,7 +4789,7 @@ let emit_builtins m buf =
   end;
   if declared "sa_mem_free" && not (defined "sa_mem_free") then begin
     e "sa_mem_free:";
-    e "    ret"
+    e "    jmp .Lsa_heap_free"
   end;
   if declared "sa_mem_realloc" && not (defined "sa_mem_realloc") then begin
     e "sa_mem_realloc:";
@@ -4644,18 +4808,18 @@ let emit_builtins m buf =
     e "    xor r8d, r8d";
     e ".Lsa_realloc_go:";
     e "    mov r9, rsi";
-    e "    mov rcx, [rip + sa_heap_cursor]";
-    e "    mov rdx, rcx";
-    e "    add rdx, r9";
-    e "    add rdx, 23";
-    e "    and rdx, -16";
-    e "    cmp rdx, 16777216";
-    e "    ja .Lsa_realloc_fail";
-    e "    mov [rip + sa_heap_cursor], rdx";
-    e "    lea rax, [rip + sa_heap]";
-    e "    add rax, rcx";
-    e "    mov [rax], r9";
-    e "    lea r10, [rax+8]";
+    e "    push rdi";
+    e "    push r8";
+    e "    push r9";
+    e "    mov rdi, rsi";
+    e "    call .Lsa_heap_alloc";
+    e "    pop r9";
+    e "    pop r8";
+    e "    pop rdi";
+    e "    test rax, rax";
+    e "    jz .Lsa_realloc_fail";
+    e "    mov r10, rax";
+    e "    mov r11, rdi";
     e "    test r8, r8";
     e "    jz .Lsa_realloc_done";
     e "    cmp r8, r9";
@@ -4666,7 +4830,10 @@ let emit_builtins m buf =
     e "    cld";
     e "    rep movsb";
     e ".Lsa_realloc_done:";
-    e "    mov rax, r10";
+    e "    push r10";
+    e "    mov rdi, r11";
+    e "    call .Lsa_heap_free";
+    e "    pop rax";
     e "    ret";
     e ".Lsa_realloc_fail:";
     e "    mov edi, 40";
@@ -4763,27 +4930,11 @@ let emit_builtins m buf =
   end;
   if declared "malloc" && not (defined "malloc") then begin
     e "malloc:";
-    e "    mov r8, rdi";
-    e "    mov rcx, [rip + sa_heap_cursor]";
-    e "    mov rdx, rcx";
-    e "    add rdx, r8";
-    e "    add rdx, 23";
-    e "    and rdx, -16";
-    e "    cmp rdx, 16777216";
-    e "    ja .Lmalloc_fail";
-    e "    mov [rip + sa_heap_cursor], rdx";
-    e "    lea rax, [rip + sa_heap]";
-    e "    add rax, rcx";
-    e "    mov [rax], r8";
-    e "    add rax, 8";
-    e "    ret";
-    e ".Lmalloc_fail:";
-    e "    xor eax, eax";
-    e "    ret"
+    e "    jmp .Lsa_heap_alloc"
   end;
   if declared "free" && not (defined "free") then begin
     e "free:";
-    e "    ret"
+    e "    jmp .Lsa_heap_free"
   end;
   if declared "realloc" && not (defined "realloc") then begin
     e "realloc:";
@@ -128871,6 +129022,8 @@ let emit_asm m =
   e "    .globl sa_argv";
   e "sa_argv: .quad 0";
   e "sa_heap_cursor: .quad 0";
+  e "sa_heap_lock: .quad 0";
+  e "sa_heap_freelist: .skip 144";
   e "sa_std_last_error_state: .quad 0";
   e "sa_cb_head: .quad 0";
   e "sa_thread_entry: .quad 0";
@@ -128910,6 +129063,7 @@ let emit_asm m =
   e "sa_f64_2m53:";
   e (Printf.sprintf "    .quad %Ld" (Int64.bits_of_float (1.0 /. 9007199254740992.0)));
   e "    .section .bss";
+  e "    .p2align 4";
   e "    .globl sa_heap";
   e "sa_heap: .skip 16777216";
   e "sa_pg_conns: .skip 4096";
