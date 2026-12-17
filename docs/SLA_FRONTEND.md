@@ -404,8 +404,70 @@ constructs or unresolved imports, 0 test-fail.
   returns, const arrays, unsuffixed literals that overflow
   the expected integer width (128/168/171/177/198).
 
+## Unit 9 — float surface (muse 60839)
+
+- `f64` joins the scalar surface end to end: literals
+  (including exponent forms), annotated/inferred locals,
+  assignment and compound assignment, parameters and
+  returns, `if`/ternary value merge, and fixed-array
+  elements (stride 8; out-of-bounds reads yield `0.0`).
+  `f32` stays loudly rejected (the SA float ops are f64;
+  no corpus demand).
+- Arithmetic: `+ - * /` lower to `fadd/fsub/fmul/fdiv`;
+  unary minus to `fneg` (literal negation folds). Division
+  by zero follows IEEE (`1.0/0.0` is `inf`, `0.0/0.0` is
+  NaN), matching the referee. Remainder, bit operations,
+  and shifts on floats reject loudly. Mixed int/float
+  arithmetic and comparisons reject loudly (the referee's
+  typesEqual keeps int and float apart; an explicit cast
+  is required), as do integer literals in float positions
+  and vice versa.
+- Comparisons: `== != < <= > >=` lower to `fcmp_*` with
+  IEEE semantics (NaN compares unequal to everything,
+  itself included).
+- Casts: int→f64 via `sitofp`/`uitofp` (by source
+  signedness); f64→int via `fptosi` to i64 then `trunc`
+  (the interpreter's fptosi masks without sign extension,
+  while `trunc` sign-extends signed targets in both
+  backends, so narrow signed results keep their sign).
+  Float→bool and bool→float casts reject loudly.
+- Consts: `const PI: f64 = 3.14159;` — float const
+  expressions fold literals and `+ - * /` over earlier
+  float consts in host double arithmetic (IEEE-identical
+  to the runtime ops), plus numeric casts both ways;
+  bool consts fold float comparisons. Mixed int/float
+  const arithmetic rejects loudly.
+- Formatting: `{}` accepts f64 in `println`, `format(...)`
+  values, and templates, rendered through the runtime's
+  `sa_fmt_f64_shortest_into` extern — the same shortest
+  round-trip surface the referee codegen emits
+  (`@sa_fmt_f64_shortest`), so `4.5` prints `4.5`, `10.0`
+  prints `10.0`, `0.1+0.2` prints `0.30000000000000004`,
+  and inf/NaN print `inf`/`-inf`/`nan`.
+- Copies route through `fmul 1.0` (exact, preserves -0.0);
+  float slots initialise with `0.0` so both backends type
+  them f64.
+- Tests: `test/test_sla.ml` unit-9 section (49 cases,
+  including NaN/inf/precision boundaries and the
+  fptosi-sign pin); referee differential
+  (`sla-differential-unit9.py`): 90 core basic demos + 2
+  rosetta demos stdout-asserted (the 13 float demos 90,
+  100, 108, 109, 110, 125, 130, 133, 188, 194, 205, 216,
+  239 join Arm A; 110 pins the bare-f64 print `4,4.5`),
+  790 wide, lexer arm, negative probes (984 checks);
+  full-corpus scan 880/925 pass (unit 8: 867, +13 exactly
+  the float targets), 0 test-failures, 0 regressions.
+- Still loudly rejected: `f32`, `Vec<f64>`, float
+  struct/enum fields, float switch/match scrutinees,
+  float methods, float remainder/bitops, string
+  ordering/switch, move/borrow parameters (`^name`),
+  closures, generics, `Option`/`Result` values, map/
+  btree/hash imports, array returns, const arrays,
+  unsuffixed literals that overflow the expected integer
+  width (128/168/171/177/198).
+
 ## Next units (planned)
 
-9. Float arithmetic; string ordering/switch; move/borrow
-   parameters (`^name`).
-10. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.
+10. String ordering/switch; move/borrow parameters
+    (`^name`).
+11. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.

@@ -385,9 +385,10 @@ let test_frontend () =
   expect_sla_error "reject for float bounds"
     "fn main() -> i32 { for i in 0.0..3 { } return 0; }"
     "for range bounds must be integers";
-  expect_sla_error "reject float value"
-    "fn main() -> i32 { let x = 1.5; return 0; }"
-    "not in the sla unit 7 subset";
+  expect_run "float value (unit 9)"
+    "fn main() -> i32 { let x = 1.5; if x == 1.5 { return 7; }; \
+     return 0; }"
+    7;
   expect_sla_error "reject println non-string"
     "fn main() -> i32 { println(42); return 0; }"
     "string";
@@ -532,9 +533,9 @@ let test_unit4 () =
   expect_sla_error "reject unmatched close brace"
     "fn main() -> i32 { println(\"}\"); return 0; }"
     "unmatched";
-  expect_sla_error "reject float format arg"
+  expect_run_stdout "float format arg (unit 9)"
     "fn main() -> i32 { println(\"{}\", 1.5); return 0; }"
-    "not in the sla unit 7 subset";
+    0 "1.5\n";
   (* [format(...)] as a value is a unit-7 positive (see
      test_unit7). *)
   expect_sla_error "reject nonliteral format string"
@@ -752,9 +753,10 @@ let test_unit5 () =
   expect_sla_error "reject nested array literal"
     "fn main() -> i32 { let a = [[1, 2], [3, 4]]; return 0; }"
     "nested arrays";
-  expect_sla_error "reject float array"
-    "fn main() -> i32 { let a: [f64; 2] = [1.5, 2.5]; return 0; }"
-    "arrays of";
+  expect_run "float array (unit 9)"
+    "fn main() -> i32 { let a: [f64; 2] = [1.5, 2.5]; \
+     if a[0] + a[1] == 4.0 { return 4; }; return 0; }"
+    4;
   expect_sla_error "reject string array"
     "fn main() -> i32 { let a = [\"x\", \"y\"]; return 0; }"
     "arrays of";
@@ -1455,12 +1457,13 @@ let test_unit7 () =
   expect_sla_error "reject format no args"
     "fn main() -> i32 { let s = format(); return 0; }"
     "string literal";
-  expect_sla_error "reject format float arg as value"
-    "fn main() -> i32 { let s = format(\"{}\", 1.5); return 0; }"
-    "float";
-  expect_sla_error "reject template float interp"
-    "fn main() -> i32 { let s = `x=${1.5}`; return 0; }"
-    "float";
+  expect_run_stdout "format float arg as value (unit 9)"
+    "fn main() -> i32 { let s = format(\"{}\", 1.5); println(s); \
+     return 0; }"
+    0 "1.5\n";
+  expect_run_stdout "template float interp (unit 9)"
+    "fn main() -> i32 { let s = `x=${1.5}`; println(s); return 0; }"
+    0 "x=1.5\n";
   expect_sla_error "reject template array interp"
     "fn main() -> i32 { let a = [1, 2]; let s = `x=${a}`; return 0; }"
     "arrays cannot be formatted";
@@ -1813,9 +1816,10 @@ let test_unit8 () =
     "const K: i32 = 3; const K: i32 = 4; \
      fn main() -> i32 { return 0; }"
     "duplicate const";
-  expect_sla_error "reject const float"
-    "const P: f64 = 3.5; fn main() -> i32 { return 0; }"
-    "float consts";
+  expect_run "const float (unit 9)"
+    "const P: f64 = 3.5; fn main() -> i32 { if P > 3.0 { return 3; }; \
+     return 0; }"
+    3;
   expect_sla_error "reject const forward reference"
     "const A: i32 = B + 1; const B: i32 = 2; \
      fn main() -> i32 { return 0; }"
@@ -1832,6 +1836,196 @@ let test_unit8 () =
        println(\"{}\", v); return 0; }"
     "cannot be formatted"
 
+(* ------------------------------------------------------------------ *)
+(* Unit 9: float surface (f64)                                        *)
+(* ------------------------------------------------------------------ *)
+
+let test_unit9 () =
+  expect_run_stdout "float arith and cmp"
+    "fn main() -> i32 { let a = 7.5; let b = 2.5; \
+     println(\"{},{},{},{}\", a + b == 10.0, a - b > 4.9, \
+     a * b == 18.75, a / b == 3.0); return 0; }"
+    0 "true,true,true,true\n";
+  expect_run_stdout "float comparisons all"
+    "fn main() -> i32 { let x = 1.5; \
+     println(\"{},{},{},{},{},{}\", x == 1.5, x != 1.5, x < 2.0, \
+     x <= 1.5, x > 1.0, x >= 1.5); return 0; }"
+    0 "true,false,true,true,true,true\n";
+  expect_run "float neg"
+    "fn main() -> i32 { let x: f64 = 1.5; let y = -x; \
+     if y == -1.5 && 1.0 + -x == -0.5 { return 11; }; return 0; }"
+    11;
+  expect_run "float neg zero sign"
+    "fn main() -> i32 { let z = -0.0; \
+     if z == 0.0 && 1.0 / z < 0.0 { return 5; }; return 0; }"
+    5;
+  expect_run "float casts"
+    "fn main() -> i32 { let f = 7.9; let g = -7.9; \
+     if (f as i32) == 7 && (g as i32) == -7 && (3 as f64) == 3.0 \
+     && (1.5 as i32) == 1 { return 9; }; return 0; }"
+    9;
+  expect_run "float cast unsigned source"
+    "fn main() -> i32 { let u: u64 = 18446744073709551615; \
+     if (u as f64) > 1.0e19 { return 6; }; return 0; }"
+    6;
+  expect_run "float param return ternary"
+    "fn pick(c: f64) -> f64 { return c >= 0.0 ? c : 0.0; } \
+     fn main() -> i32 { if pick(2.5) == 2.5 && pick(-1.0) == 0.0 \
+     { return 2; }; return 0; }"
+    2;
+  expect_run "float while counter"
+    "fn main() -> i32 { let n = 0; let i: f64 = 0.0; \
+     while i < 3.5 { i = i + 0.5; n = n + 1; } return n; }"
+    7;
+  expect_run "float if expr value"
+    "fn main() -> i32 { let x = if 2.5 > 2.0 { 1.5 } else { 0.5 }; \
+     if x == 1.5 { return 15; }; return 0; }"
+    15;
+  expect_run "float exponent literal"
+    "fn main() -> i32 { if 1.5e3 == 1500.0 && 2.5e-1 == 0.25 \
+     { return 25; }; return 0; }"
+    25;
+  expect_run "float ieee division"
+    "fn main() -> i32 { let inf = 1.0 / 0.0; let nan = 0.0 / 0.0; \
+     if inf > 1.0e308 && nan != nan && !(nan < 1.0) \
+     { return 8; }; return 0; }"
+    8;
+  expect_run "float precision"
+    "fn main() -> i32 { if 0.1 + 0.2 != 0.3 { return 3; }; return 0; }"
+    3;
+  expect_run "float sitofp rounding"
+    "fn main() -> i32 { let n: i64 = 9007199254740993; \
+     if (n as f64) == 9007199254740992.0 { return 1; }; return 0; }"
+    1;
+  expect_run "float array ops"
+    "fn main() -> i32 { let a = [1.5, -2.5, 1.5, 4.0]; \
+     a[1] = 2.5; a[0] += 0.5; \
+     if len(a) == 4 && a[0] + a[1] + a[2] + a[3] == 10.0 \
+     && a[9] == 0.0 { return 10; }; return 0; }"
+    10;
+  expect_run "float array param"
+    "fn fsum(a: [f64; 3]) -> f64 { return a[0] + a[1] + a[2]; } \
+     fn main() -> i32 { let a = [1.5, 2.5, 3.0]; \
+     if fsum(a) == 7.0 { return 7; }; return 0; }"
+    7;
+  expect_run "float compound assign"
+    "fn main() -> i32 { let x = 1.5; x += 2.0; x *= 2.0; x -= 1.0; \
+     x /= 2.0; if x == 3.0 { return 3; }; return 0; }"
+    3;
+  expect_run "float const arith"
+    "const PI: f64 = 3.14159; const TAU: f64 = PI * 2.0; \
+     const THREE: f64 = 3 as f64; const BIG: bool = PI > 3.0; \
+     fn main() -> i32 { if TAU > 6.28 && TAU < 6.29 && THREE == 3.0 \
+     && BIG { return 6; }; return 0; }"
+    6;
+  expect_run "float const cast back"
+    "const X: f64 = (7.9 as i32) as f64; \
+     fn main() -> i32 { if X == 7.0 { return 7; }; return 0; }"
+    7;
+  expect_run_stdout "float print shortest"
+    "fn main() -> i32 { println(\"{},{},{},{}\", 4.5, 10.0, 0.1 + 0.2, \
+     -0.0); return 0; }"
+    0 "4.5,10.0,0.30000000000000004,-0.0\n";
+  expect_run_stdout "float print exponent forms"
+    "fn main() -> i32 { println(\"{},{},{}\", 1.0e20, 1.5e-5, \
+     123456789.0); return 0; }"
+    0 "1e+20,1.5e-05,123456789.0\n";
+  expect_run_stdout "float print inf nan"
+    "fn main() -> i32 { println(\"{},{},{}\", 1.0 / 0.0, -1.0 / 0.0, \
+     0.0 / 0.0); return 0; }"
+    0 "inf,-inf,nan\n";
+  expect_run_stdout "float format as value"
+    "fn main() -> i32 { let s = format(\"x={} y={}\", 2.5, 1.0 / 3.0); \
+     println(s); return 0; }"
+    0 "x=2.5 y=0.3333333333333333\n";
+  expect_tests_pass "float @test surface"
+    "fn avg(a: f64, b: f64) -> f64 { return (a + b) / 2.0; } \
+     @test \"avg\"() { if avg(1.0, 2.0) != 1.5 { panic(1); }; } \
+     @test \"cmp\"() { if !(2.5 > 2.0) { panic(2); }; } \
+     fn main() -> i32 { return 0; }"
+    2;
+  (* negatives *)
+  expect_sla_error "reject mixed int float arith"
+    "fn main() -> i32 { let x = 1 + 2.5; return 0; }"
+    "integer literal";
+  expect_sla_error "reject mixed var arith"
+    "fn main() -> i32 { let n = 1; let x = n + 2.5; return 0; }"
+    "type mismatch";
+  expect_sla_error "reject float remainder"
+    "fn main() -> i32 { let x = 5.5 % 2.0; return 0; }"
+    "remainder";
+  expect_sla_error "reject float bitand"
+    "fn main() -> i32 { let x = 1.5 & 2.5; return 0; }"
+    "bitwise";
+  expect_sla_error "reject float shift"
+    "fn main() -> i32 { let x = 1.5 << 1; return 0; }"
+    "shifts";
+  expect_sla_error "reject float to bool cast"
+    "fn main() -> i32 { let b = 1.5 as bool; return 0; }"
+    "cannot cast";
+  expect_sla_error "reject bool to float cast"
+    "fn main() -> i32 { let x = true as f64; return 0; }"
+    "cannot cast";
+  expect_sla_error "reject vec float"
+    "fn f(v: Vec<f64>) -> i32 { return 0; } \
+     fn main() -> i32 { return 0; }"
+    "Vec<f64>";
+  expect_sla_error "reject float struct field"
+    "struct P { x: f64 } fn main() -> i32 { return 0; }"
+    "fields of type";
+  expect_sla_error "reject float switch"
+    "fn main() -> i32 { let x = 1.5; \
+     switch x { 1 => { return 1; }, default => { return 0; } } }"
+    "switch scrutinee";
+  expect_sla_error "reject float match"
+    "fn main() -> i32 { let x = 1.5; return match x { _ => { 1 }, }; }"
+    "match scrutinee";
+  expect_sla_error "reject f32 param"
+    "fn f(x: f32) -> i32 { return 0; } fn main() -> i32 { return 0; }"
+    "not in the sla unit 9 subset";
+  expect_sla_error "reject f32 annotation"
+    "fn main() -> i32 { let x: f32 = 1.5; return 0; }"
+    "f32 is not in the sla unit 9 subset";
+  expect_sla_error "reject int literal to f64"
+    "fn main() -> i32 { let x: f64 = 1; return 0; }"
+    "integer literal";
+  expect_sla_error "reject float literal to int"
+    "fn main() -> i32 { let x: i32 = 1.5; return 0; }"
+    "float literal";
+  expect_sla_error "reject float condition"
+    "fn main() -> i32 { if 1.5 { return 1; }; return 0; }"
+    "float literal used where i1";
+  expect_sla_error "reject float logical"
+    "fn main() -> i32 { if 1.5 && true { return 1; }; return 0; }"
+    "float literal used where i1";
+  expect_sla_error "reject float const mixed"
+    "const X: f64 = 1.5 + 1; fn main() -> i32 { return 0; }"
+    "integer literal";
+  expect_sla_error "reject float const int literal"
+    "const X: f64 = 3; fn main() -> i32 { return 0; }"
+    "integer literal";
+  expect_sla_error "reject float array mixed elem"
+    "fn main() -> i32 { let a = [1.5, 2]; return 0; }"
+    "integer literal";
+  expect_sla_error "reject len float"
+    "fn main() -> i32 { return len(1.5); }"
+    "len(...) takes";
+  expect_sla_error "reject float method"
+    "fn main() -> i32 { let x = 1.5; return x.abs() as i32; }"
+    "methods exist only";
+  expect_sla_error "reject string float concat"
+    "fn main() -> i32 { let s = \"a\" + 1.5; return 0; }"
+    "concatenation";
+  expect_sla_error "reject float main return"
+    "fn main() -> f64 { return 1.5; }"
+    "main must return an integer";
+  expect_sla_error "reject neg bool"
+    "fn main() -> i32 { let x = -true; return 0; }"
+    "unary '-' requires";
+  expect_sla_error "reject float not"
+    "fn main() -> i32 { let b = !1.5; return 0; }"
+    "unary '!'"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -1845,5 +2039,6 @@ let () =
       test_unit6 ();
       test_unit7 ();
       test_unit8 ();
+      test_unit9 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1

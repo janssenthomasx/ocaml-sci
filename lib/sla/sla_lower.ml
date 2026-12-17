@@ -52,6 +52,22 @@ type operand = Reg of string | Imm of string
 
 let operand_text = function Reg r -> r | Imm s -> s
 
+(* Render an f64 value as SA immediate text.  The SA operand
+   parser tries integer patterns first, so the text must always
+   carry a [.] or an exponent; [%.17g] round-trips through
+   [float_of_string] exactly. *)
+let float_text f =
+  let s = Printf.sprintf "%.17g" f in
+  if
+    String.contains s '.' || String.contains s 'e' || String.contains s 'n'
+  then s
+  else s ^ ".0"
+
+(* Zero immediate text for a scalar slot initialisation: a
+   float slot must initialise with a float literal so both the
+   interpreter and the ASM backend type it f64. *)
+let zero_text = function Sa_types.F64 -> "0.0" | _ -> "0"
+
 (* Aggregate layouts (unit 7).  A struct layout lists its fields
    with byte offsets; an enum layout lists its variants with
    effective discriminants and payload field offsets (payloads
@@ -73,7 +89,7 @@ type enum_layout = {
    literal value. *)
 type const_value = {
   cv_ty : ty;
-  cv_val : [ `Int of int64 | `Bool of bool | `Str of string ];
+  cv_val : [ `Int of int64 | `Bool of bool | `Str of string | `Float of float ];
 }
 
 type ctx = {
@@ -119,6 +135,9 @@ type ctx = {
      [__sla_u64_len]/[__sla_i64_len],
      [__sla_write_u64]/[__sla_write_i64]/[__sla_write_bool]) *)
   mutable need_str_build : bool;
+  (* float formatting through the sci runtime's
+     [sa_fmt_f64_shortest_into] extern (unit 9) *)
+  mutable need_fmt_f64 : bool;
   (* innermost first: (break label, continue label) *)
   mutable loops : (string * string) list;
 }
@@ -158,6 +177,12 @@ let is_signed_ty = function
   | Sa_types.I8 | Sa_types.I16 | Sa_types.I32 | Sa_types.I64 -> true
   | _ -> false
 
+(* Unit 9 float surface: [f64] only.  The SA float ops operate
+   on f64 values (f32 would need trunc/ext plumbing at every
+   operation and has no corpus demand), so [f32] stays loudly
+   rejected everywhere. *)
+let is_float_ty = function Sa_types.F64 -> true | _ -> false
+
 let prim_name = Sa_types.prim_type_name
 
 let rec ty_name = function
@@ -190,23 +215,24 @@ let display_fname name =
 let check_lowerable_ty span ty =
   if
     not
-      (is_integer_ty ty || ty = Sa_types.I1 || ty = Sa_types.Void
-       || ty = Sa_types.Ptr)
+      (is_integer_ty ty || is_float_ty ty || ty = Sa_types.I1
+       || ty = Sa_types.Void || ty = Sa_types.Ptr)
   then
     err span
       (Printf.sprintf
-         "type '%s' is not in the sla unit 7 subset (integer/bool/void/\
-          string parameters and returns)"
+         "type '%s' is not in the sla unit 9 subset (integer/bool/float/\
+          void/string parameters and returns)"
          (prim_name ty))
 
-(* Array element types in this subset: integers and bool.  Float
-   and string elements stay loudly rejected. *)
+(* Array element types in this subset: integers, bool, and f64.
+   String elements stay loudly rejected. *)
 let check_array_elem span elem =
-  if not (is_integer_ty elem || elem = Sa_types.I1) then
+  if not (is_integer_ty elem || is_float_ty elem || elem = Sa_types.I1)
+  then
     err span
       (Printf.sprintf
-         "arrays of '%s' are not in the sla unit 7 subset (integer/bool \
-          elements only)"
+         "arrays of '%s' are not in the sla unit 9 subset (integer/bool/\
+          float elements only)"
          (prim_name elem))
 
 let elem_stride elem =
@@ -246,9 +272,10 @@ let scalar_size_align span ty : int * int =
       else
         err span
           (Printf.sprintf
-             "fields of type '%s' are not in the sla unit 7 subset \
+             "fields of type '%s' are not in the sla unit 9 subset \
               (integer/bool/string fields, fixed arrays, and \
-              declared struct/enum types)"
+              declared struct/enum types; float fields are a \
+              later unit)"
              (prim_name t))
   | Array_ty (elem, n) ->
       check_array_elem span elem;
@@ -626,8 +653,11 @@ let int_operand span lexeme suffix_ty ty ~neg =
    and wrap to the declared width (the same wrap runtime
    arithmetic gets from [trunc]); bool consts fold comparisons
    and logicals; string consts fold literals and [+].  A const
-   may reference earlier consts only.  Float consts stay
-   loudly rejected until the float unit. *)
+   may reference earlier consts only.  Float consts (unit 9)
+   fold literals and [+ - * /] over earlier float consts in
+   host [float] arithmetic, which is IEEE double exactly as
+   the runtime [fadd] family computes; mixed int/float const
+   arithmetic rejects loudly, mirroring expression typing. *)
 
 let const_bits_of_lexeme span lexeme suffix_ty =
   (* Range-check through [int_operand] at [i64] (magnitude
@@ -717,11 +747,13 @@ let rec eval_const_int ctx ty (e : expr) : int64 =
   | Unary (Neg, inner) -> w (Int64.neg (eval_const_int ctx ty inner))
   | Unary (Bit_not, inner) -> w (Int64.lognot (eval_const_int ctx ty inner))
   | Cast (inner, Prim pt) when is_integer_ty pt ->
-      w (eval_const_int ctx pt inner)
+      if const_expr_is_float ctx inner then
+        w (Int64.of_float (eval_const_float ctx inner))
+      else w (eval_const_int ctx pt inner)
   | Cast (_, _) ->
       err e.espan
-        "only integer casts are allowed in const expressions \
-         in sla unit 8"
+        "only numeric casts are allowed in const expressions \
+         in sla unit 9"
   | Binary (op, a, b) ->
       let x = eval_const_int ctx ty a in
       let y = eval_const_int ctx ty b in
@@ -753,12 +785,103 @@ let rec eval_const_int ctx ty (e : expr) : int64 =
               expression in sla unit 8")
   | Float_lit _ ->
       err e.espan
-        "float consts are not in the sla unit 8 subset (floats \
-         arrive in a later unit)"
+        "float literal in an integer const expression (declare \
+         the const f64, or cast explicitly)"
   | _ ->
       err e.espan
         "const expressions in sla unit 8 are integer/bool/string \
          literals, earlier consts, and arithmetic over them"
+
+and eval_const_float ctx (e : expr) : float =
+  match e.edesc with
+  | Float_lit f -> f
+  | Ident name ->
+      (match (const_lookup ctx e.espan name).cv_val with
+       | `Float f -> f
+       | _ ->
+           err e.espan
+             (Printf.sprintf "const '%s' is not a float const" name))
+  | Unary (Neg, inner) -> -.eval_const_float ctx inner
+  | Cast (inner, Prim pt) when is_float_ty pt ->
+      if const_expr_is_float ctx inner then eval_const_float ctx inner
+      else begin
+        (* Integer const cast to f64 ([3 as f64]): convert by
+           the source signedness (an int const reference keeps
+           its declared signedness; a bare integer expression
+           converts signed, as [sitofp] on a generic integer
+           literal does). *)
+        let (v, signed) =
+          match inner.edesc with
+          | Ident name ->
+              let cv = const_lookup ctx inner.espan name in
+              (match cv.cv_val with
+               | `Int v ->
+                   (v,
+                    match cv.cv_ty with
+                    | Prim t -> is_signed_ty t
+                    | _ -> true)
+               | _ ->
+                   err inner.espan
+                     (Printf.sprintf
+                        "const '%s' is not an integer const" name))
+          | _ -> (eval_const_int ctx Sa_types.I64 inner, true)
+        in
+        if signed || v >= 0L then Int64.to_float v
+        else 18446744073709551616.0 +. Int64.to_float v
+      end
+  | Cast (_inner, Prim pt) when is_integer_ty pt ->
+      (* A float const cast through an integer type and back
+         ([(7.9 as i32) as f64] reaches here only via the
+         outer f64 arm's integer path); a bare integer cast
+         in float position is a type error. *)
+      err e.espan
+        (Printf.sprintf
+           "integer cast to %s in a float const expression \
+            (cast the result to f64 explicitly)"
+           (prim_name pt))
+  | Cast (_, _) ->
+      err e.espan
+        "only numeric casts are allowed in float const \
+         expressions in sla unit 9"
+  | Binary (op, a, b) ->
+      let x = eval_const_float ctx a in
+      let y = eval_const_float ctx b in
+      (match op with
+       | Add -> x +. y
+       | Sub -> x -. y
+       | Mul -> x *. y
+       | Div -> x /. y
+       | _ ->
+           err e.espan
+             "this operator is not allowed in a float const \
+              expression in sla unit 9 (only + - * /)")
+  | Int_lit _ ->
+      err e.espan
+        "integer literal in a float const expression (write a \
+         float literal or an explicit cast)"
+  | _ ->
+      err e.espan
+        "float const expressions in sla unit 9 are float \
+         literals, earlier float consts, and + - * / over them"
+
+(* Whether a const expression is float-typed by shape (for
+   bool const comparisons, which fold either integer or float
+   comparisons). *)
+and const_expr_is_float ctx (e : expr) : bool =
+  match e.edesc with
+  | Float_lit _ -> true
+  | Ident name ->
+      (match Hashtbl.find_opt ctx.const_values name with
+       | Some { cv_val = `Float _; _ } -> true
+       | _ -> false)
+  | Unary (Neg, inner) -> const_expr_is_float ctx inner
+  | Cast (_, Prim pt) -> is_float_ty pt
+  | Binary (op, a, b) ->
+      (match op with
+       | Add | Sub | Mul | Div ->
+           const_expr_is_float ctx a || const_expr_is_float ctx b
+       | _ -> false)
+  | _ -> false
 
 and eval_const_bool ctx (e : expr) : bool =
   match e.edesc with
@@ -773,19 +896,35 @@ and eval_const_bool ctx (e : expr) : bool =
   | Binary (And, a, b) -> eval_const_bool ctx a && eval_const_bool ctx b
   | Binary (Or, a, b) -> eval_const_bool ctx a || eval_const_bool ctx b
   | Binary (op, a, b) ->
-      let x = eval_const_int ctx Sa_types.I64 a in
-      let y = eval_const_int ctx Sa_types.I64 b in
-      (match op with
-       | Eq -> x = y
-       | Ne -> x <> y
-       | Lt -> Int64.compare x y < 0
-       | Le -> Int64.compare x y <= 0
-       | Gt -> Int64.compare x y > 0
-       | Ge -> Int64.compare x y >= 0
-       | _ ->
-           err e.espan
-             "this operator is not allowed in a bool const \
-              expression in sla unit 8")
+      if const_expr_is_float ctx a || const_expr_is_float ctx b then begin
+        let x = eval_const_float ctx a in
+        let y = eval_const_float ctx b in
+        match op with
+        | Eq -> x = y
+        | Ne -> x <> y
+        | Lt -> x < y
+        | Le -> x <= y
+        | Gt -> x > y
+        | Ge -> x >= y
+        | _ ->
+            err e.espan
+              "this operator is not allowed in a bool const \
+               expression in sla unit 8"
+      end else begin
+        let x = eval_const_int ctx Sa_types.I64 a in
+        let y = eval_const_int ctx Sa_types.I64 b in
+        match op with
+        | Eq -> x = y
+        | Ne -> x <> y
+        | Lt -> Int64.compare x y < 0
+        | Le -> Int64.compare x y <= 0
+        | Gt -> Int64.compare x y > 0
+        | Ge -> Int64.compare x y >= 0
+        | _ ->
+            err e.espan
+              "this operator is not allowed in a bool const \
+               expression in sla unit 8"
+      end
   | _ ->
       err e.espan
         "bool const expressions in sla unit 8 are literals, \
@@ -828,12 +967,15 @@ let build_consts ctx (prog : program) =
              | Prim Sa_types.Ptr ->
                  { cv_ty = cd.cty;
                    cv_val = `Str (eval_const_str ctx cd.cvalue) }
+             | Prim t when is_float_ty t ->
+                 { cv_ty = cd.cty;
+                   cv_val = `Float (eval_const_float ctx cd.cvalue) }
              | Prim t ->
                  err cd.cspan
                    (Printf.sprintf
                       "consts of type '%s' are not in the sla \
-                       unit 8 subset (integer/bool/string consts; \
-                       float consts arrive in a later unit)"
+                       unit 9 subset (integer/bool/string/float \
+                       consts)"
                       (prim_name t))
              | _ ->
                  err cd.cspan
@@ -873,6 +1015,7 @@ let const_operand ctx _span _name (cv : const_value) : operand * ty =
       (Imm rendered, cv.cv_ty)
   | `Bool b -> (Imm (if b then "1" else "0"), Prim Sa_types.I1)
   | `Str s -> (Imm (string_const ctx s), Prim Sa_types.Ptr)
+  | `Float f -> (Imm (float_text f), Prim Sa_types.F64)
 
 let wrap ctx span operand ty =
   match ty with
@@ -884,6 +1027,7 @@ let wrap ctx span operand ty =
            (prim_name ty));
       Reg r
   | Sa_types.I64 | Sa_types.U64 | Sa_types.I1 -> operand
+  | Sa_types.F64 -> operand
   | _ ->
       err span
         (Printf.sprintf "cannot wrap a value of type '%s'" (prim_name ty))
@@ -911,6 +1055,11 @@ let copy_operand ctx span operand ty =
       let t = fresh_reg ctx in
       (match ty with
        | Sa_types.I1 -> emit ctx (Printf.sprintf "%s = eq %s, 1" t r)
+       | Sa_types.F64 ->
+           (* [fmul] by 1.0 is exact for every finite value and
+              preserves -0.0/inf signs, unlike an integer [add]
+              on the bit pattern. *)
+           emit ctx (Printf.sprintf "%s = fmul %s, 1.0" t r)
        | _ -> emit ctx (Printf.sprintf "%s = add %s, 0" t r));
       wrap ctx span (Reg t) ty
 
@@ -918,10 +1067,32 @@ let copy_operand ctx span operand ty =
    referee checker coerces integer widths in assignment, return,
    argument and binary positions; bool is never coerced).
    Narrowing truncates; widening sign- or zero-extends by the
-   source signedness. *)
+   source signedness.  Float conversions (unit 9) go through
+   [sitofp]/[uitofp] (by source signedness) and [fptosi]
+   (truncation toward zero, the referee's [as] cast semantics);
+   they are reached only from explicit casts, never from
+   [coerce] (the referee's typesEqual keeps int and float
+   apart). *)
 let convert ctx span (opnd : operand) from_ty to_ty =
   if from_ty = to_ty then opnd
-  else if is_integer_ty from_ty && is_integer_ty to_ty then begin
+  else if is_integer_ty from_ty && is_float_ty to_ty then begin
+    let r = fresh_reg ctx in
+    emit ctx
+      (Printf.sprintf "%s = %s %s as f64" r
+         (if is_signed_ty from_ty then "sitofp" else "uitofp")
+         (operand_text opnd));
+    Reg r
+  end else if is_float_ty from_ty && is_integer_ty to_ty then begin
+    (* [fptosi] to i64 first, then [wrap]: the interpreter's
+       fptosi masks to the target width without sign
+       extension, while [trunc] sign-extends signed targets
+       in both backends, so narrow signed results keep their
+       sign. *)
+    let r = fresh_reg ctx in
+    emit ctx
+      (Printf.sprintf "%s = fptosi %s as i64" r (operand_text opnd));
+    wrap ctx span (Reg r) to_ty
+  end else if is_integer_ty from_ty && is_integer_ty to_ty then begin
     let wf = Sa_types.prim_type_bits from_ty in
     let wt = Sa_types.prim_type_bits to_ty in
     if wt < wf then wrap ctx span opnd to_ty
@@ -1105,10 +1276,23 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
       let ty = int_lit_prim expected suf in
       check_lowerable_ty e.espan ty;
       if not (is_integer_ty ty) then
-        err e.espan "integer literal used where a non-integer was expected";
+        err e.espan
+          "integer literal used where a non-integer was expected \
+           (write a float literal or an explicit cast)";
       (int_operand e.espan lexeme suf ty ~neg:false, Prim ty)
-  | Float_lit _ ->
-      err e.espan "float literals are not in the sla unit 7 subset"
+  | Float_lit f ->
+      (match expected with
+       | Some (Prim Sa_types.F32) ->
+           err e.espan
+             "f32 is not in the sla unit 9 subset (floats are f64)"
+       | Some (Prim t) when not (is_float_ty t) ->
+           err e.espan
+             (Printf.sprintf
+                "float literal used where %s was expected (write an \
+                 explicit cast)"
+                (prim_name t))
+       | _ -> ());
+      (Imm (float_text f), Prim Sa_types.F64)
   | String_lit s -> (Imm (string_const ctx s), Prim Sa_types.Ptr)
   | Bool_lit b -> (Imm (if b then "1" else "0"), Prim Sa_types.I1)
   | Ident name ->
@@ -1132,20 +1316,34 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
   | Unary (Neg, inner) ->
       (match inner.edesc with
        | Int_lit (lexeme, suf) ->
+           (* A float expectation (from an enclosing cast) does
+              not retype the literal: [-5 as f64] negates as an
+              integer, then the cast converts. *)
+           let expected =
+             match expected with
+             | Some (Prim t) when is_float_ty t -> None
+             | other -> other
+           in
            let ty = int_lit_prim expected suf in
            if not (is_signed_ty ty) then
              err e.espan "unary '-' on an unsigned literal";
            (int_operand e.espan lexeme suf ty ~neg:true, Prim ty)
+       | Float_lit f -> (Imm (float_text (-.f)), Prim Sa_types.F64)
        | _ ->
            let (opnd, ty) = lower_expr ctx env ~expected inner in
-           let ty =
-             match ty with
-             | Prim t when is_integer_ty t -> t
-             | _ -> err e.espan "unary '-' requires an integer operand"
-           in
-           let r = fresh_reg ctx in
-           emit ctx (Printf.sprintf "%s = neg %s" r (operand_text opnd));
-           (wrap ctx e.espan (Reg r) ty, Prim ty))
+           (match ty with
+            | Prim t when is_integer_ty t ->
+                let r = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = neg %s" r (operand_text opnd));
+                (wrap ctx e.espan (Reg r) t, Prim t)
+            | Prim t when is_float_ty t ->
+                let r = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = fneg %s" r (operand_text opnd));
+                (Reg r, Prim t)
+            | _ ->
+                err e.espan
+                  "unary '-' requires an integer or float operand"))
   | Unary (Not, inner) ->
       let (opnd, ty) = lower_expr ctx env ~expected:None inner in
       (match ty with
@@ -1181,9 +1379,25 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
       (match ty with
        | Prim pt ->
            check_lowerable_ty e.espan pt;
-           let (opnd, ity) = lower_expr ctx env ~expected:(Some ty) inner in
+           (* A float-typed operand lowers without the target as
+              its expectation, so [1.5 as i32] reaches the
+              conversion instead of tripping the literal
+              expectation check. *)
+           let inner_expected =
+             match static_ty ctx env inner with
+             | Some (Prim t) when is_float_ty t -> None
+             | _ when is_float_ty pt -> None
+             | _ -> Some ty
+           in
+           let (opnd, ity) =
+             lower_expr ctx env ~expected:inner_expected inner
+           in
            (match ity with
             | Prim pf when is_integer_ty pf && is_integer_ty pt ->
+                (convert ctx e.espan opnd pf pt, Prim pt)
+            | Prim pf when is_integer_ty pf && is_float_ty pt ->
+                (convert ctx e.espan opnd pf pt, Prim pt)
+            | Prim pf when is_float_ty pf && is_integer_ty pt ->
                 (convert ctx e.espan opnd pf pt, Prim pt)
             | Prim pf when pf = Sa_types.I1 && is_integer_ty pt ->
                 (wrap ctx e.espan opnd pt, Prim pt)
@@ -1196,14 +1410,14 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
             | _ ->
                 err e.espan
                   (Printf.sprintf
-                     "cannot cast %s to %s in sla unit 8 (numeric \
-                      casts between integer/bool types)"
+                     "cannot cast %s to %s in sla unit 9 (numeric \
+                      casts between integer/bool/float types)"
                      (ty_name ity) (ty_name ty)))
        | _ ->
            err e.espan
              (Printf.sprintf
-                "casts to %s are not in the sla unit 8 subset \
-                 (numeric casts between integer/bool types)"
+                "casts to %s are not in the sla unit 9 subset \
+                 (numeric casts between integer/bool/float types)"
                 (ty_name ty)))
 
 (* Resolve a string-typed expression to (ptr operand text, length
@@ -1490,7 +1704,9 @@ and lower_index_read ctx env (e : expr) target idx : operand * ty =
   | _ ->
       let (home, elem, n) = lower_array_value ctx env target in
       let result = fresh_reg ctx in
-      emit ctx (Printf.sprintf "%s = 0 as %s" result (prim_name elem));
+      emit ctx
+        (Printf.sprintf "%s = %s as %s" result (zero_text elem)
+           (prim_name elem));
       let (ptr, l_miss) = index_addr ctx env e home elem n idx in
       let v = fresh_reg ctx in
       emit ctx
@@ -1535,8 +1751,9 @@ and vec_check_elem ctx span elem =
   | Prim t ->
       err span
         (Printf.sprintf
-           "Vec<%s> is not in the sla unit 8 subset (integer/\
-            bool, struct/enum, and nested Vec elements)"
+           "Vec<%s> is not in the sla unit 9 subset (integer/\
+            bool, struct/enum, and nested Vec elements; float \
+            elements are a later unit)"
            (prim_name t))
   | Struct_ty name -> ignore (struct_layout ctx span name)
   | Enum_ty name -> ignore (enum_layout ctx span name)
@@ -2583,10 +2800,12 @@ and parse_format span (fmt : string) =
   List.rev !pieces
 
 (* Lower one format argument to a classified value: strings by
-   (ptr, len), bools, and integers split by signedness.  Shared
-   by format [println] and computed strings ([format(...)] as a
-   value, templates, concatenation).  Floats and aggregates are
-   loud errors, as in the unit-4 print surface. *)
+   (ptr, len), bools, integers split by signedness, and f64
+   (unit 9, rendered through the runtime's shortest-form
+   formatter, the referee codegen's [sa_fmt_f64_shortest]
+   surface).  Shared by format [println] and computed strings
+   ([format(...)] as a value, templates, concatenation).
+   Aggregates are loud errors. *)
 and lower_fmt_arg ctx env (a : expr) =
   match static_ty ctx env a with
   | Some (Prim Sa_types.Ptr) ->
@@ -2602,15 +2821,14 @@ and lower_fmt_arg ctx env (a : expr) =
        | Prim Sa_types.I1 -> `Bool opnd
        | Prim t when is_integer_ty t ->
            if is_signed_ty t then `I64 (opnd, t) else `U64 (opnd, t)
-       | Prim Sa_types.F64 ->
-           err a.espan
-             "float values in format strings are not in the sla \
-              unit 7 subset"
+       | Prim t when is_float_ty t ->
+           ctx.need_fmt_f64 <- true;
+           `F64 opnd
        | _ ->
            err a.espan
              (Printf.sprintf
                 "a value of type %s cannot be formatted with {} in \
-                 sla unit 7"
+                 sla unit 9"
                 (ty_name ty)))
 
 (* Static maximum byte length of one format argument, for
@@ -2635,6 +2853,9 @@ and fmt_arg_maxlen ctx env (a : expr) : int option =
   match static_ty ctx env a with
   | Some (Prim Sa_types.Ptr) -> string_static_maxlen ctx env a
   | Some (Prim Sa_types.I1) -> Some 5
+  (* Shortest f64 text is at most 24 bytes
+     ([-1.7976931348623157e+308]); 32 leaves margin. *)
+  | Some (Prim t) when is_float_ty t -> Some 32
   | _ -> if int_expr a then Some 20 else None
 
 (* Build a computed string from text/argument pieces into a
@@ -2648,6 +2869,29 @@ and fmt_arg_maxlen ctx env (a : expr) : int option =
    [str_maxlen] its static maximum when computable. *)
 and lower_computed_pieces ctx span pieces maxlen =
   ctx.need_str_build <- true;
+  (* Float pieces are rendered into a scratch buffer up front
+     (the runtime shortest formatter writes bytes + length),
+     so both the length pass and the write pass consume the
+     same rendered bytes. *)
+  let pieces =
+    List.map
+      (fun p ->
+         match p with
+         | `Arg (`F64 opnd) ->
+             let scratch = fresh_reg ctx in
+             emit ctx (Printf.sprintf "%s = stack_alloc 64" scratch);
+             let lenslot = fresh_reg ctx in
+             emit ctx (Printf.sprintf "%s = stack_alloc 8" lenslot);
+             emit ctx
+               (Printf.sprintf
+                  "call @sa_fmt_f64_shortest_into(%s, %s, 64, %s)"
+                  (operand_text opnd) scratch lenslot);
+             let lenr = fresh_reg ctx in
+             emit ctx (Printf.sprintf "%s = load %s+0 as u64" lenr lenslot);
+             `Arg (`F64buf (scratch, lenr))
+         | other -> other)
+      pieces
+  in
   let acc = fresh_reg ctx in
   let text_total =
     List.fold_left
@@ -2703,7 +2947,9 @@ and lower_computed_pieces ctx span pieces maxlen =
            emit ctx
              (Printf.sprintf "%s = call @__sla_u64_len(%s)" n
                 (operand_text v));
-           add_len n)
+           add_len n
+       | `Arg (`F64buf (_scratch, lenr)) -> add_len lenr
+       | `Arg (`F64 _) -> err span "internal: unrendered float piece")
     pieces;
   let buf = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = stack_alloc %s" buf acc);
@@ -2754,7 +3000,15 @@ and lower_computed_pieces ctx span pieces maxlen =
            let v = u64_value opnd t in
            advance_call
              (Printf.sprintf "call @__sla_write_u64(%s, %s, %s)" buf off
-                (operand_text v)))
+                (operand_text v))
+       | `Arg (`F64buf (scratch, lenr)) ->
+           let dst = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = ptr_add %s, %s" dst buf off);
+           emit ctx
+             (Printf.sprintf "call @__sla_copy_bytes(%s, %s, %s)" dst
+                (borrow_text scratch) lenr);
+           advance lenr
+       | `Arg (`F64 _) -> err span "internal: unrendered float piece")
     pieces;
   ignore span;
   Hashtbl.replace ctx.str_lens buf acc;
@@ -2837,6 +3091,8 @@ and lower_format_print ctx env span (fmt : string) (args : expr list) =
           | `Bool _ -> ctx.need_print_bool <- true
           | `I64 _ -> ctx.need_print_i64 <- true
           | `U64 _ -> ctx.need_print_u64 <- true
+          | `F64 _ -> ()
+          | `F64buf _ -> ()
           | `Str _ -> ());
          r)
       args
@@ -2892,7 +3148,23 @@ and lower_format_print ctx env span (fmt : string) (args : expr list) =
                 in
                 emit ctx
                   (Printf.sprintf "call @__sla_print_u64(%s)"
-                     (operand_text v))))
+                     (operand_text v))
+            | `F64 opnd ->
+                let scratch = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = stack_alloc 64" scratch);
+                let lenslot = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = stack_alloc 8" lenslot);
+                emit ctx
+                  (Printf.sprintf
+                     "call @sa_fmt_f64_shortest_into(%s, %s, 64, %s)"
+                     (operand_text opnd) scratch lenslot);
+                let lenr = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+0 as u64" lenr lenslot);
+                emit ctx
+                  (Printf.sprintf "call @sa_print_bytes(%s, %s)"
+                     (borrow_text scratch) lenr)
+            | `F64buf _ -> err span "internal: rendered float piece"))
     pieces
 
 and lower_call ctx env ~expected (e : expr) name args =
@@ -3131,53 +3403,129 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
       (Reg r, Prim Sa_types.I1)
   | Eq | Ne | Lt | Le | Gt | Ge ->
       let prim_of = function Some (Prim t) -> Some t | _ -> None in
-      let ty =
+      let float_cmp =
         match (prim_of (static_ty ctx env a), prim_of (static_ty ctx env b)) with
-        | Some t, _ -> t
-        | None, Some t -> t
-        | None, None -> Sa_types.I32
+        | Some t, _ when is_float_ty t -> true
+        | _, Some t when is_float_ty t -> true
+        | _ -> false
       in
-      if not (is_integer_ty ty || ty = Sa_types.I1) then
-        err e.espan
-          "comparison operands must be integers or bools (compare strings \
-           with str_eq)";
-      let (oa, ta) = lower_expr ctx env ~expected:(Some (Prim ty)) a in
-      let (ob, tb) = lower_expr ctx env ~expected:(Some (Prim ty)) b in
-      let (oa, ob, ty) =
-        match (ta, tb) with
-        | Prim pa, Prim pb
-          when (is_integer_ty pa || pa = Sa_types.I1)
-               && (is_integer_ty pb || pb = Sa_types.I1) ->
-            if pa = Sa_types.I1 || pb = Sa_types.I1 then begin
-              if pa <> pb then
-                err e.espan "comparison operand type mismatch";
-              (oa, ob, pa)
-            end else begin
-              let common = promote_ty pa pb in
-              (convert ctx a.espan oa pa common,
-               convert ctx b.espan ob pb common, common)
-            end
-        | _ -> err e.espan "comparison operand type mismatch"
-      in
-      let sa_op =
-        match (op, is_signed_ty ty) with
-        | Eq, _ -> "eq" | Ne, _ -> "ne"
-        | Lt, true -> "slt" | Lt, false -> "ult"
-        | Le, true -> "sle" | Le, false -> "ule"
-        | Gt, true -> "sgt" | Gt, false -> "ugt"
-        | Ge, true -> "sge" | Ge, false -> "uge"
-        | _ -> "eq"
-      in
-      let r = fresh_reg ctx in
-      emit ctx
-        (Printf.sprintf "%s = %s %s, %s" r sa_op (operand_text oa)
-           (operand_text ob));
-      (Reg r, Prim Sa_types.I1)
+      if float_cmp then begin
+        (* Float comparisons: both operands must be f64 (the
+           referee's typesEqual keeps int and float apart);
+           [fcmp_*] carries IEEE semantics, so NaN compares
+           unequal to everything, itself included. *)
+        let (oa, ta) =
+          lower_expr ctx env ~expected:(Some (Prim Sa_types.F64)) a
+        in
+        let (ob, tb) =
+          lower_expr ctx env ~expected:(Some (Prim Sa_types.F64)) b
+        in
+        (match (ta, tb) with
+         | Prim pa, Prim pb when is_float_ty pa && is_float_ty pb -> ()
+         | _ ->
+             err e.espan
+               "comparison operand type mismatch (float comparisons \
+                need two f64 operands; cast explicitly)");
+        let sa_op =
+          match op with
+          | Eq -> "fcmp_eq" | Ne -> "fcmp_ne" | Lt -> "fcmp_lt"
+          | Le -> "fcmp_le" | Gt -> "fcmp_gt" | _ -> "fcmp_ge"
+        in
+        let r = fresh_reg ctx in
+        emit ctx
+          (Printf.sprintf "%s = %s %s, %s" r sa_op (operand_text oa)
+             (operand_text ob));
+        (Reg r, Prim Sa_types.I1)
+      end else begin
+        let ty =
+          match (prim_of (static_ty ctx env a), prim_of (static_ty ctx env b)) with
+          | Some t, _ -> t
+          | None, Some t -> t
+          | None, None -> Sa_types.I32
+        in
+        if not (is_integer_ty ty || ty = Sa_types.I1) then
+          err e.espan
+            "comparison operands must be integers, bools, or floats \
+             (compare strings with str_eq)";
+        let (oa, ta) = lower_expr ctx env ~expected:(Some (Prim ty)) a in
+        let (ob, tb) = lower_expr ctx env ~expected:(Some (Prim ty)) b in
+        let (oa, ob, ty) =
+          match (ta, tb) with
+          | Prim pa, Prim pb
+            when (is_integer_ty pa || pa = Sa_types.I1)
+                 && (is_integer_ty pb || pb = Sa_types.I1) ->
+              if pa = Sa_types.I1 || pb = Sa_types.I1 then begin
+                if pa <> pb then
+                  err e.espan "comparison operand type mismatch";
+                (oa, ob, pa)
+              end else begin
+                let common = promote_ty pa pb in
+                (convert ctx a.espan oa pa common,
+                 convert ctx b.espan ob pb common, common)
+              end
+          | _ -> err e.espan "comparison operand type mismatch"
+        in
+        let sa_op =
+          match (op, is_signed_ty ty) with
+          | Eq, _ -> "eq" | Ne, _ -> "ne"
+          | Lt, true -> "slt" | Lt, false -> "ult"
+          | Le, true -> "sle" | Le, false -> "ule"
+          | Gt, true -> "sgt" | Gt, false -> "ugt"
+          | Ge, true -> "sge" | Ge, false -> "uge"
+          | _ -> "eq"
+        in
+        let r = fresh_reg ctx in
+        emit ctx
+          (Printf.sprintf "%s = %s %s, %s" r sa_op (operand_text oa)
+             (operand_text ob));
+        (Reg r, Prim Sa_types.I1)
+      end
   | Add | Sub | Mul | Div | Rem | Bit_and | Bit_or | Bit_xor | Shl | Shr ->
       let prim_of = function Some (Prim t) -> Some t | _ -> None in
+      let float_op =
+        match (prim_of (static_ty ctx env a), prim_of (static_ty ctx env b)) with
+        | Some t, _ when is_float_ty t -> true
+        | _, Some t when is_float_ty t -> true
+        | _ -> false
+      in
+      if float_op then begin
+        (* Float arithmetic: [+ - * /] only, both operands f64.
+           Remainder, bit operations, and shifts have no float
+           form; mixed int/float operands are rejected (the
+           referee's typesEqual keeps them apart, so an explicit
+           cast is required).  Division by zero follows IEEE
+           through [fdiv], as in the referee. *)
+        let sa_op =
+          match op with
+          | Add -> "fadd" | Sub -> "fsub" | Mul -> "fmul" | Div -> "fdiv"
+          | Rem ->
+              err e.espan
+                "float remainder (%) is not in the sla unit 9 subset"
+          | Bit_and | Bit_or | Bit_xor ->
+              err e.espan "bitwise operations need integer operands"
+          | _ -> err e.espan "shifts need integer operands"
+        in
+        let (oa, ta) =
+          lower_expr ctx env ~expected:(Some (Prim Sa_types.F64)) a
+        in
+        let (ob, tb) =
+          lower_expr ctx env ~expected:(Some (Prim Sa_types.F64)) b
+        in
+        (match (ta, tb) with
+         | Prim pa, Prim pb when is_float_ty pa && is_float_ty pb -> ()
+         | _ ->
+             err e.espan
+               "arithmetic operand type mismatch (float arithmetic \
+                needs two f64 operands; cast explicitly)");
+        let r = fresh_reg ctx in
+        emit ctx
+          (Printf.sprintf "%s = %s %s, %s" r sa_op (operand_text oa)
+             (operand_text ob));
+        (Reg r, Prim Sa_types.F64)
+      end else begin
       let ty =
         match (expected, prim_of (static_ty ctx env a), prim_of (static_ty ctx env b)) with
-        | Some (Prim t), _, _ -> t
+        | Some (Prim t), _, _ when is_integer_ty t -> t
         | _, Some t, _ -> t
         | _, None, Some t -> t
         | _, None, None -> Sa_types.I32
@@ -3221,6 +3569,7 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
         (Printf.sprintf "%s = %s %s, %s" r sa_op (operand_text oa)
            (operand_text ob));
       (wrap ctx e.espan (Reg r) ty, Prim ty)
+      end
 
 and lower_logical ctx env (e : expr) op a b =
   let result = fresh_reg ctx in
@@ -3390,7 +3739,8 @@ and make_result_slot ctx span result_ty string_buf_size =
       `Str (buf, len_slot)
   | Prim t ->
       let r = fresh_reg ctx in
-      emit ctx (Printf.sprintf "%s = 0 as %s" r (prim_name t));
+      emit ctx
+        (Printf.sprintf "%s = %s as %s" r (zero_text t) (prim_name t));
       `Scalar (r, t)
   | Array_ty (elem, n) ->
       check_array_elem span elem;
@@ -4559,7 +4909,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            (match compound with
             | Some op ->
                 (match ty with
-                 | Prim t when is_integer_ty t ->
+                 | Prim t when is_integer_ty t || is_float_ty t ->
                      let bin =
                        { edesc =
                            Binary
@@ -4603,9 +4953,9 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                      err s.sspan
                        (Printf.sprintf
                           "compound assignment to '%s' of type %s is \
-                           not in the sla unit 7 subset (compound \
-                           assignment needs an integer variable, \
-                           field, or array element)"
+                           not in the sla unit 9 subset (compound \
+                           assignment needs an integer or float \
+                           variable, field, or array element)"
                           name (ty_name ty)))
             | None ->
                 (match ty with
@@ -4765,7 +5115,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                 store_value_at ctx env s.sspan addr 0 fty value
             | Some op ->
                 (match fty with
-                 | Prim t when is_integer_ty t ->
+                 | Prim t when is_integer_ty t || is_float_ty t ->
                      let old_v = fresh_reg ctx in
                      emit ctx
                        (Printf.sprintf "%s = load %s+0 as %s" old_v addr
@@ -4794,9 +5144,9 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                      err s.sspan
                        (Printf.sprintf
                           "compound assignment to a place of type \
-                           %s is not in the sla unit 7 subset \
+                           %s is not in the sla unit 9 subset \
                            (compound assignment needs an integer \
-                           field or array element)"
+                           or float field or array element)"
                           (ty_name fty))));
            (match miss with
             | Some l_miss ->
@@ -5004,6 +5354,10 @@ let lower_func ctx (f : func_decl) =
      err f.fspan
        "main must return an integer in sla unit 8 \
         (a Vec-returning main is outside the subset)");
+  (if f.fname = "main" && f.ret_ty = Prim Sa_types.F64 then
+     err f.fspan
+       "main must return an integer in sla unit 9 \
+        (a float-returning main is outside the subset)");
   ctx.cur_ret <- f.ret_ty;
   ctx.cur_fname <- f.fname;
   let agg_ret = is_aggregate_ty f.ret_ty || is_vec_ty f.ret_ty in
@@ -5296,7 +5650,8 @@ let lower_program (prog : program) : string =
     str_durable = Hashtbl.create 16;
       need_print_extern = false; need_str_eq_helper = false;
       need_print_i64 = false; need_print_u64 = false;
-      need_print_bool = false; need_str_build = false; loops = [] }
+      need_print_bool = false; need_str_build = false;
+      need_fmt_f64 = false; loops = [] }
   in
   build_consts ctx prog;
   List.iter
@@ -5339,6 +5694,10 @@ let lower_program (prog : program) : string =
   if ctx.need_print_extern then
     Buffer.add_string head
       "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n\n";
+  if ctx.need_fmt_f64 then
+    Buffer.add_string head
+      "@extern sa_fmt_f64_shortest_into(v: f64, out: ptr, cap: u64, \
+       len: ptr) -> i32\n\n";
   List.iter
     (fun name ->
        let content =
