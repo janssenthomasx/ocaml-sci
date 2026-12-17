@@ -18048,6 +18048,151 @@ let test_json_scanner_stream_recycling () =
    with e ->
      report "json scanner stream recycling asm" false (Printexc.to_string e))
 
+(* json DOM core allocator migration: nodes/strings/keys/entries/
+   children arrays are refcounted core-heap blocks (node+56 =
+   parent slot + live handles); sa_json_free releases the whole
+   tree, a child handle survives freeing the parent (and vice
+   versa), object set replace / remove release the old child,
+   parse failure frees the partial tree and key buffers, double
+   free returns 2.  The asm loop count exhausts the 256 MiB heap
+   many times over if any of those paths leak. *)
+let test_json_dom_recycling () =
+  let src n =
+    prelude
+    ^ "@const DOC = utf8:\"{\\\"a\\\":[123,\\\"bear\\\",true,null,{\\\"x\\\":\\\"y\\\",\\\"n\\\":42}],\\\"b\\\":\\\"hello\\\",\\\"c\\\":3}\"\n\
+       @const BAD1 = utf8:\"{\\\"a\\\":[1,2,}\"\n\
+       @const BAD2 = utf8:\"{\\\"a\\\":1}xyz\"\n\
+       @const BAD3 = utf8:\"{\\\"a\\\":\\\"unterminated}\"\n\
+       @const K_A = utf8:\"a\"\n\
+       @const K_B = utf8:\"b\"\n\
+       @const K_N = utf8:\"n\"\n\
+       @const K_X = utf8:\"x\"\n\
+       @const V_W = utf8:\"world!\"\n\
+       @extern sa_json_parse(&bytes: ptr, len: u64) -> u64\n\
+       @extern sa_json_kind(node: u64) -> u32\n\
+       @extern sa_json_object_get(node: u64, &key: ptr, key_len: u64, &out: ptr) -> i32\n\
+       @extern sa_json_array_get(node: u64, idx: u64, &out: ptr) -> i32\n\
+       @extern sa_json_object_get_i64(node: u64, &key: ptr, key_len: u64, &out: ptr) -> i32\n\
+       @extern sa_json_object_set_string(node: u64, &key: ptr, key_len: u64, &data: ptr, len: u64) -> i32\n\
+       @extern sa_json_object_set_i64(node: u64, &key: ptr, key_len: u64, value: i64) -> i32\n\
+       @extern sa_json_object_remove(node: u64, &key: ptr, key_len: u64) -> i32\n\
+       @extern sa_json_array_push_i64(node: u64, value: i64) -> i32\n\
+       @extern sa_json_array_push_node(node: u64, child: u64) -> i32\n\
+       @extern sa_json_free(node: u64) -> i32\n\
+       @extern sa_json_stringify(node: u64, &out: ptr) -> i32\n\
+       @extern sa_json_buffer_len(buffer: u64) -> u64\n\
+       @extern sa_json_buffer_free(buffer: u64) -> i32\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \032\032\032\032slot = stack_alloc 8\n\
+       \032\032\032\032outslot = alloc 8\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_H:\n\
+       \032\032\032\032i = load slot+0 as u64\n"
+    ^ Printf.sprintf "       done = uge i, %d\n" n
+    ^ "       br done -> L_M, L_B\n\
+       L_B:\n\
+       \032\032\032\032root = call @sa_json_parse(&DOC, 63)\n\
+       \032\032\032\032g1 = call @sa_json_object_get(root, &K_A, 1, &outslot)\n\
+       \032\032\032\032arr = load outslot+0 as u64\n\
+       \032\032\032\032g2 = call @sa_json_array_get(arr, 4, &outslot)\n\
+       \032\032\032\032inner = load outslot+0 as u64\n\
+       \032\032\032\032s1 = call @sa_json_object_set_i64(inner, &K_N, 1, 43)\n\
+       \032\032\032\032s2 = call @sa_json_object_remove(inner, &K_X, 1)\n\
+       \032\032\032\032s3 = call @sa_json_object_set_string(root, &K_B, 1, &V_W, 6)\n\
+       \032\032\032\032p1 = call @sa_json_array_push_node(arr, inner)\n\
+       \032\032\032\032p2 = call @sa_json_array_push_i64(arr, 9)\n\
+       \032\032\032\032sy = call @sa_json_stringify(root, &outslot)\n\
+       \032\032\032\032buf = load outslot+0 as u64\n\
+       \032\032\032\032bl = call @sa_json_buffer_len(buf)\n\
+       \032\032\032\032bf = call @sa_json_buffer_free(buf)\n\
+       \032\032\032\032fr = call @sa_json_free(root)\n\
+       \032\032\032\032ki = call @sa_json_kind(inner)\n\
+       \032\032\032\032ka = call @sa_json_kind(arr)\n\
+       \032\032\032\032g3 = call @sa_json_object_get_i64(inner, &K_N, 1, &outslot)\n\
+       \032\032\032\032nv = load outslot+0 as u64\n\
+       \032\032\032\032fi = call @sa_json_free(inner)\n\
+       \032\032\032\032fa = call @sa_json_free(arr)\n\
+       \032\032\032\032fd = call @sa_json_free(arr)\n\
+       \032\032\032\032bad1 = call @sa_json_parse(&BAD1, 11)\n\
+       \032\032\032\032bad2 = call @sa_json_parse(&BAD2, 10)\n\
+       \032\032\032\032bad3 = call @sa_json_parse(&BAD3, 19)\n\
+       \032\032\032\032sum1 = add g1, g2\n\
+       \032\032\032\032sum2 = add sum1, s1\n\
+       \032\032\032\032sum3 = add sum2, s2\n\
+       \032\032\032\032sum4 = add sum3, s3\n\
+       \032\032\032\032sum5 = add sum4, p1\n\
+       \032\032\032\032sum6 = add sum5, p2\n\
+       \032\032\032\032sum7 = add sum6, sy\n\
+       \032\032\032\032sum8 = add sum7, bf\n\
+       \032\032\032\032sum9 = add sum8, fr\n\
+       \032\032\032\032sum10 = add sum9, g3\n\
+       \032\032\032\032sum11 = add sum10, fi\n\
+       \032\032\032\032sum12 = add sum11, fa\n\
+       \032\032\032\032ok1 = eq sum12, 0\n\
+       \032\032\032\032ok2 = eq bl, 67\n\
+       \032\032\032\032ok3 = eq ki, 7\n\
+       \032\032\032\032ok4 = eq ka, 6\n\
+       \032\032\032\032ok5 = eq nv, 43\n\
+       \032\032\032\032ok6 = eq fd, 2\n\
+       \032\032\032\032bads = add bad1, bad2\n\
+       \032\032\032\032bads2 = add bads, bad3\n\
+       \032\032\032\032ok7 = eq bads2, 0\n\
+       \032\032\032\032rootnz = ne root, 0\n\
+       \032\032\032\032a1 = and ok1, ok2\n\
+       \032\032\032\032a2 = and ok3, ok4\n\
+       \032\032\032\032a3 = and ok5, ok6\n\
+       \032\032\032\032a4 = and ok7, rootnz\n\
+       \032\032\032\032a5 = and a1, a2\n\
+       \032\032\032\032a6 = and a3, a4\n\
+       \032\032\032\032all = and a5, a6\n\
+       \032\032\032\032br all -> L_OK1, L_ERR\n\
+       L_OK1:\n\
+       \032\032\032\032i2 = add i, 1\n\
+       \032\032\032\032store slot+0, i2 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_M:\n\
+       \032\032\032\032call @sa_print_bytes(&OK_MSG, 3)\n\
+       \032\032\032\032return 0\n\
+       L_ERR:\n\
+       \032\032\032\032call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \032\032\032\032return 1\n"
+  in
+  expect_run "json DOM recycling interp" (src 200) 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" (src 200000) in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "jsondomasm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "j.s" in
+     let opath = Filename.concat dir "j.o" in
+     let bpath = Filename.concat dir "j" in
+     let outpath = Filename.concat dir "out" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s"
+            opath spath bpath opath bpath outpath)
+     in
+     let out =
+       try
+         let ic = open_in outpath in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "json DOM recycling asm" (build = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" build out)
+   with e ->
+     report "json DOM recycling asm" false (Printexc.to_string e))
+
 (* Allocator hardening probes (audit 60658): meta state table +
    safe-linking + whole-class zeroing.  ASM-only: the interp block
    model has no freelist to poison and frees whole blocks. *)
@@ -28755,6 +28900,7 @@ let () =
   test_net_addr_list_recycling ();
   test_json_buffer_writer_recycling ();
   test_json_scanner_stream_recycling ();
+  test_json_dom_recycling ();
   test_heap_meta_hardening ();
   test_cons_heap ();
   test_arena_alloc ();
