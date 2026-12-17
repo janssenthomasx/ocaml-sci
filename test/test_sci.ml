@@ -17010,6 +17010,160 @@ L_BAD:
     (try close_in ic with _ -> ())
   end
 
+let test_tls_shaped_timeout () =
+  (* profile timeout_ms extension: silent server + 300ms must fail
+     -5 fast on both routes; illegal values -22 before dialing *)
+  let dir = Filename.temp_file "tlstimeout" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let script = Filename.concat dir "silent.py" in
+  let oc = open_out script in
+  output_string oc
+    "import socket, time\n\
+     srv = socket.socket()\n\
+     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+     srv.bind(('127.0.0.1', 0))\n\
+     srv.listen(5)\n\
+     print(srv.getsockname()[1], flush=True)\n\
+     conns = []\n\
+     for _ in range(2):\n\032\032\032\032\
+         conn, _ = srv.accept()\n\032\032\032\032\
+         conns.append(conn)\n\
+     time.sleep(30)\n";
+  close_out oc;
+  let (rd, wr) = Unix.pipe () in
+  let pid =
+    Unix.create_process "python3" [| "python3"; script |] Unix.stdin wr
+      Unix.stderr
+  in
+  Unix.close wr;
+  let ic = Unix.in_channel_of_descr rd in
+  let port = (try input_line ic with _ -> "0") in
+  let prof_ok = "{\"preset\":\"bun\",\"insecure_skip_verify\":true,\"timeout_ms\":300}" in
+  let prof_neg = "{\"timeout_ms\":-1}" in
+  let prof_big = "{\"timeout_ms\":600001}" in
+  let prof_str = "{\"timeout_ms\":\"300\"}" in
+  let prof_frac = "{\"timeout_ms\":1.5}" in
+  let esc p =
+    String.concat "\\\"" (String.split_on_char '"' p)
+  in
+  let src =
+    Printf.sprintf
+      {|
+@const IP = utf8:"127.0.0.1"
+@const P_OK = utf8:"%s"
+@const P_NEG = utf8:"%s"
+@const P_BIG = utf8:"%s"
+@const P_STR = utf8:"%s"
+@const P_FRAC = utf8:"%s"
+@const OK_MSG = utf8:"ok\n"
+@const ERR_MSG = utf8:"err\n"
+@extern sa_std_tls_shaped_connect(&host: ptr, host_len: u64, port: u32, &profile: ptr, profile_len: u64, &out_handle: ptr) -> i32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    c = eq v, want
+    br c -> L_Y, L_N
+L_Y:
+    !c
+    return 1
+L_N:
+    !c
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cnt = 0
+    slot = alloc 8
+    r = call @sa_std_tls_shaped_connect(&IP, 9, %s, &P_OK, %d, &slot)
+    c = call @chk(r, -5)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_tls_shaped_connect(&IP, 9, %s, &P_NEG, %d, &slot)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_tls_shaped_connect(&IP, 9, %s, &P_BIG, %d, &slot)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_tls_shaped_connect(&IP, 9, %s, &P_STR, %d, &slot)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    r = call @sa_std_tls_shaped_connect(&IP, 9, %s, &P_FRAC, %d, &slot)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !slot
+    done = eq cnt, 5
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+      (esc prof_ok) (esc prof_neg) (esc prof_big) (esc prof_str)
+      (esc prof_frac) port (String.length prof_ok) port
+      (String.length prof_neg) port (String.length prof_big) port
+      (String.length prof_str) port (String.length prof_frac)
+  in
+  let t0 = Unix.gettimeofday () in
+  (try expect_run "tls shaped timeout interp" src 0 "ok\n"
+   with e ->
+     report "tls shaped timeout interp" false (Printexc.to_string e));
+  let dt = Unix.gettimeofday () -. t0 in
+  report "tls shaped timeout interp fast" (dt < 5.0)
+    (Printf.sprintf "elapsed=%.2fs" dt);
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let spath = Filename.concat dir "timeout.s" in
+     let opath = Filename.concat dir "timeout.o" in
+     let bpath = Filename.concat dir "timeout" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+            opath)
+     in
+     if build <> 0 then report "tls shaped timeout asm" false "as/ld failed"
+     else begin
+       let t1 = Unix.gettimeofday () in
+       let (rd2, wr2) = Unix.pipe () in
+       let pid2 =
+         Unix.create_process bpath [| bpath |] Unix.stdin wr2 Unix.stderr
+       in
+       Unix.close wr2;
+       let ic2 = Unix.in_channel_of_descr rd2 in
+       let out =
+         let buf = Buffer.create 64 in
+         (try
+            while true do
+              Buffer.add_channel buf ic2 64
+            done
+          with End_of_file -> ());
+         Buffer.contents buf
+       in
+       let (_, status) = Unix.waitpid [] pid2 in
+       (try close_in ic2 with _ -> ());
+       let dt2 = Unix.gettimeofday () -. t1 in
+       let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+       report "tls shaped timeout asm"
+         (code = 0 && out = "ok\n" && dt2 < 5.0)
+         (Printf.sprintf "code=%d out=[%s] elapsed=%.2fs" code out dt2)
+     end
+   with e -> report "tls shaped timeout asm" false (Printexc.to_string e));
+  (try Unix.kill pid Sys.sigkill with _ -> ());
+  (try ignore (Unix.waitpid [] pid) with _ -> ());
+  (try close_in ic with _ -> ())
+
 let test_tls_shaped_mtls () =
   let dir =
     let b = Filename.temp_file "tlsshapedmtls" "" in
@@ -27749,6 +27903,7 @@ let () =
   test_mlkem ();
   test_tls_shaped ();
   test_tls_start_tls ();
+  test_tls_shaped_timeout ();
   test_tls_shaped_mtls ();
   test_f4_bump_recycling ();
   test_heap_meta_hardening ();

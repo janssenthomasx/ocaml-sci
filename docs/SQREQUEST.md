@@ -64,8 +64,12 @@ advertise CT.
 - fn-size guard: over 2000 flattened instructions warns, over
   5000 errors, cannot be disabled.  Split HTTP build/parse/JSON
   into small functions.
-- TLS handshake/read/write timeout is 15s on both routes
-  (interp and ASM setsockopt); profile has no timeout key yet.
-  TCP connect timeout is yours via `connect_timeout` pre-connect.
+- TLS handshake/read/write timeout defaults to 15s on both
+  routes (interp and ASM setsockopt).  Profile extension key
+  `timeout_ms` (integer milliseconds, 0 or absent = 15000,
+  valid 0..600000; negative, over-range, string or fractional
+  values fail -22 before dialing) overrides it for shaped
+  connect/start_tls.  TCP connect timeout is still yours via
+  `connect_timeout` pre-connect.
 - No session resumption, no GREASE (`grease:true` -> -1), HRR
   only via P-256 share + cookie.

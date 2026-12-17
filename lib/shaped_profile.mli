@@ -81,6 +81,11 @@ type profile = {
           [sa_std_tls_shaped_session_blob]. *)
   grease : bool;
       (** Default [false]; [true] resolves to {!status_unsupported}. *)
+  timeout_ms : int option;
+      (** ocaml-sci extension (not in sci, like preset ["bun"]):
+      socket timeout in milliseconds for handshake and
+      read/write.  [None] or [0] = default 15000; valid range
+      0..600000, integer JSON number only. *)
 }
 
 type descriptor = profile
@@ -109,6 +114,8 @@ type effective = {
   e_bun : bool;
   (** True only from preset ["bun"]; connect layer uses it for the
       17-cipher hello list and BoringSSL extension order. *)
+  e_timeout_ms : int;
+  (** Resolved socket timeout in milliseconds (15000 default). *)
 }
 
 type resolve_result = Resolved of effective | Failed of int
@@ -120,7 +127,7 @@ val default_effective : effective
     and [{"preset":"default"}] all resolve to. *)
 
 val known_keys : string list
-(** The 17 accepted JSON keys, in sci [Profile] field order.
+(** The 18 accepted JSON keys, in sci [Profile] field order.
     Any other key is rejected with {!status_invalid}. *)
 
 val tls13_suites : string

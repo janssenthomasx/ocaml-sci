@@ -26,6 +26,10 @@ type profile = {
   insecure_skip_verify : bool;
   session : string option;
   grease : bool;
+  timeout_ms : int option;
+    (* ocaml-sci extension beyond sci (like preset bun): socket
+       timeout for handshake + read/write in milliseconds;
+       None or 0 = default 15000, valid range 0..600000. *)
 }
 
 type descriptor = profile
@@ -49,6 +53,9 @@ type effective = {
   e_bun : bool;
     (* ocaml-sci extension beyond sci: preset [bun] (Bun fetch /
        BoringSSL ClientHello shape, muse 58914 / lion 58925). *)
+  e_timeout_ms : int;
+    (* Resolved socket timeout: 15000 unless timeout_ms given
+       and non-zero. *)
 }
 
 type resolve_result = Resolved of effective | Failed of int
@@ -58,7 +65,8 @@ let empty_profile =
     groups = None; sigalgs = None; min_version = None;
     max_version = None; ca_file = None; ca_pem = None; sni = None;
     verify_host = None; cert_file = None; key_file = None;
-    insecure_skip_verify = false; session = None; grease = false }
+    insecure_skip_verify = false; session = None; grease = false;
+    timeout_ms = None }
 
 let default_effective =
   { e_alpn = []; e_ciphersuites = None; e_ciphers = None;
@@ -66,13 +74,13 @@ let default_effective =
     e_max_version = None; e_ca_file = None; e_ca_pem = None;
     e_sni = None; e_verify_host = None; e_cert_file = None;
     e_key_file = None; e_insecure_skip_verify = false;
-    e_session_der = None; e_bun = false }
+    e_session_der = None; e_bun = false; e_timeout_ms = 15000 }
 
 let known_keys =
   [ "preset"; "alpn"; "ciphersuites"; "ciphers"; "groups"; "sigalgs";
     "min_version"; "max_version"; "ca_file"; "ca_pem"; "sni";
     "verify_host"; "cert_file"; "key_file"; "insecure_skip_verify";
-    "session"; "grease" ]
+    "session"; "grease"; "timeout_ms" ]
 
 (* ---- presets: verbatim from sa_tls_shaped_profile.zig ---- *)
 
@@ -490,6 +498,29 @@ let parse_profile (doc : string) : (profile, int) result =
               bad := true;
               None
         in
+        let timeout_ms =
+          match get "timeout_ms" with
+          | None | Some JNull -> None
+          | Some (JNum text) ->
+              (* integer milliseconds only: no sign, fraction or
+                 exponent; range 0..600000 (0 = default) *)
+              let digits =
+                String.length text > 0
+                && (let ok = ref true in
+                    String.iter
+                      (fun c -> if c < '0' || c > '9' then ok := false)
+                      text;
+                    !ok)
+              in
+              (match if digits then int_of_string_opt text else None with
+               | Some v when v <= 600000 -> Some v
+               | _ ->
+                   bad := true;
+                   None)
+          | Some (JBool _ | JStr _ | JArr _ | JObj _) ->
+              bad := true;
+              None
+        in
         let p =
           { preset = str_opt "preset";
             alpn;
@@ -507,7 +538,7 @@ let parse_profile (doc : string) : (profile, int) result =
             key_file = str_opt "key_file";
             insecure_skip_verify = bool_req "insecure_skip_verify";
             session = str_opt "session";
-            grease = bool_req "grease" }
+            grease = bool_req "grease"; timeout_ms }
         in
         if !bad then Error status_invalid else Ok p
       end
@@ -669,7 +700,12 @@ let effective_of_profile (p : profile) : resolve_result =
               Failed status_invalid
             else begin
               let eff =
-                { eff with e_insecure_skip_verify = p.insecure_skip_verify }
+                { eff with
+                  e_insecure_skip_verify = p.insecure_skip_verify;
+                  e_timeout_ms =
+                    (match p.timeout_ms with
+                     | Some v when v > 0 -> v
+                     | _ -> eff.e_timeout_ms) }
               in
               match p.session with
               | None -> Resolved eff

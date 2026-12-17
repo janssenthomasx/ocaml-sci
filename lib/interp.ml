@@ -9228,6 +9228,9 @@ type tls_client_cfg = {
   tcc_hello_ciphers : int list;
     (* cipher_suites field as advertised; bun lists all 17 BoringSSL
        ciphers while only the TLS 1.3 suites can be negotiated. *)
+  tcc_timeout_ms : int;
+    (* socket timeout for handshake + read/write; shaped profile
+       timeout_ms extension, 15000 default everywhere else *)
 }
 
 let tls_default_suites = [ 0x1301; 0x1302; 0x1303 ]
@@ -10003,7 +10006,8 @@ let tls_effective_cfg host (cfg : tls_cfg option) : tls_client_cfg =
     tcc_groups = tls_default_groups;
     tcc_bun = false;
     tcc_client_cert = None;
-    tcc_hello_ciphers = tls_default_suites }
+    tcc_hello_ciphers = tls_default_suites;
+    tcc_timeout_ms = 15000 }
 
 
 (* ---- tls_shaped profile ---- *)
@@ -10167,9 +10171,10 @@ let tls_shaped_cfg host profile : tls_client_cfg =
          [ 0x1301; 0x1302; 0x1303; 0xc02b; 0xc02f; 0xc02c; 0xc030;
            0xcca9; 0xcca8; 0xc009; 0xc013; 0xc00a; 0xc014; 0x009c;
            0x009d; 0x002f; 0x0035 ]
-       else suites) }
+       else suites);
+    tcc_timeout_ms = eff.e_timeout_ms }
 
-let tls_dial host port =
+let tls_dial ?(timeout_ms = 15000) host port =
   let addr =
     try
       let entry = Unix.gethostbyname host in
@@ -10179,8 +10184,10 @@ let tls_dial host port =
   in
   let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   (try
-     Unix.setsockopt_float fd Unix.SO_RCVTIMEO 15.0;
-     Unix.setsockopt_float fd Unix.SO_SNDTIMEO 15.0;
+     Unix.setsockopt_float fd Unix.SO_RCVTIMEO
+       (float_of_int timeout_ms /. 1000.0);
+     Unix.setsockopt_float fd Unix.SO_SNDTIMEO
+       (float_of_int timeout_ms /. 1000.0);
      Unix.connect fd (Unix.ADDR_INET (addr, port))
    with
    | Tls_fail _ as e ->
@@ -15010,14 +15017,16 @@ and call_builtin it name args =
                  if raw < 0 then tls_fail (-22);
                  let fd : Unix.file_descr = Obj.magic raw in
                  (try
-                    Unix.setsockopt_float fd Unix.SO_RCVTIMEO 15.0;
-                    Unix.setsockopt_float fd Unix.SO_SNDTIMEO 15.0
+                    Unix.setsockopt_float fd Unix.SO_RCVTIMEO
+                      (float_of_int cfg.tcc_timeout_ms /. 1000.0);
+                    Unix.setsockopt_float fd Unix.SO_SNDTIMEO
+                      (float_of_int cfg.tcc_timeout_ms /. 1000.0)
                   with _ -> tls_fail (-22));
                  fd
                end else begin
                  let port = Int64.to_int (to_int64 (need 2)) in
                  if port <= 0 || port > 65535 then tls_fail (-22);
-                 tls_dial host port
+                 tls_dial ~timeout_ms:cfg.tcc_timeout_ms host port
                end
              in
              (try
