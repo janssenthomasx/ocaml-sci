@@ -131,7 +131,7 @@ grease -1, cert 对与合法 session 诚实 -1, max_version<1.3 -1,
 min>max -22, ca_pem 无证书 -22, ca_file 无证书/缺失 -5,
 ALPN wire 总长校验, profile null+len0 = default, 纯空白 -22。
 preset 展开逐字对 sci (chrome/firefox/safari/go, go 无 ALPN)。
-已知 JA3 差异: CHACHA20 与 TLS<=1.2 ciphers 不广告,
+已知 JA3 差异: TLS<=1.2 ciphers 不广告 (1303 已广告可协商),
 key_share 仅 x25519 (groups 缺 x25519 时 hello 追加),
 IP SNI 不发。
 
@@ -161,8 +161,9 @@ uSockets BoringSSL 默认 ClientHello。双路（interp+ASM）同语义：
 
 - ciphers 17 项 wire 序全广告：1301,1302,1303,c02b,c02f,c02c,
   c030,cca9,cca8,c009,c013,c00a,c014,009c,009d,002f,0035
-  （仅 1301/1302 可协商；1303/TLS1.2 只广告，偏好 CHACHA 的
-  服务端选中 1303 时握手失败——指纹优先取舍）
+  （TLS1.2 只广告；1303 interp 已可协商（lib/chacha.ml
+  ChaCha20-Poly1305 核 + record 分发，openssl 限定套件 e2e），
+  ASM 1303 待跟进单元）
 - 扩展序：SNI?,23,65281,10,11,35,16,5,13,18,51,45,43
 - groups 11ec,001d,0017,0018；key_share 双路双 share
   （11ec hybrid 1216B = ML-KEM-768 ek 1184 + 独立 x25519 32，
@@ -170,7 +171,11 @@ uSockets BoringSSL 默认 ClientHello。双路（interp+ASM）同语义：
   ASM emit_asm.ml 原生 ML-KEM-768 核（Keccak/SHAKE/NTT/K-PKE/
   FO 解封装，含 section 7 ek 模数/dk 哈希检查双路）；
   secret = MLKEM ss || x25519 ss；bun/BoringSSL 服务端双路
-  对测 echo 通，SH 选 11ec 1120B）。双路尚不支持 HRR 重试。
+  对测 echo 通，SH 选 11ec 1120B）。HRR：interp 已支持重试（selected_group P-256 share 生成 +
+cookie 回显 + message_hash 合成 transcript，openssl
+-groups secp256r1 -ciphersuites CHACHA 强制对测通）；
+ASM HRR 待跟进。P-384/P-521/x448/ffdhe selected_group
+interp 诚实 -1。
 - sigalgs 0403,0804,0401,0503,0805,0501,0806,0601,0807,0603,0201
 - ALPN http/1.1 only；supported_versions 只 offer 0304
   （Bun 还 offer 0303，JA3/JA4 不受影响）

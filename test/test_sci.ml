@@ -13468,7 +13468,7 @@ L_BAD:
     return 1
 |}
 
-let test_tls_client_gen name suite =
+let test_tls_client_gen ?(extra = []) ?(run_asm = true) name suite =
   let dir = Filename.temp_file "tlsmock" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
@@ -13510,9 +13510,11 @@ let test_tls_client_gen name suite =
           in
           let pid =
             Unix.create_process "openssl"
-              [| "openssl"; "s_server"; "-accept"; "127.0.0.1:0"; "-cert";
-                 cert; "-key"; key; "-tls1_3"; "-ciphersuites"; su; "-rev";
-                 "-naccept"; "6" |]
+              (Array.append
+                 [| "openssl"; "s_server"; "-accept"; "127.0.0.1:0";
+                    "-cert"; cert; "-key"; key; "-tls1_3"; "-ciphersuites";
+                    su; "-rev"; "-naccept"; "6" |]
+                 (Array.of_list extra))
               Unix.stdin fd fd
           in
           Unix.close fd;
@@ -13600,7 +13602,8 @@ let test_tls_client_gen name suite =
     in
     (try expect_run (name ^ " interp") src 0 expected
      with e -> report (name ^ " interp") false (Printexc.to_string e));
-    (try
+    (if run_asm then
+     try
        let m = Compile.load_source ~filename:"<tls-asm>" src in
        ignore (Compile.verify m);
        let spath = Filename.concat dir "tls.s" in
@@ -13635,6 +13638,42 @@ let test_tls_client () = test_tls_client_gen "tls client" None
 
 let test_tls_client_1302 () =
   test_tls_client_gen "tls client 1302" (Some "TLS_AES_256_GCM_SHA384")
+
+let test_chacha_vectors () =
+  let of_hex s =
+    String.init (String.length s / 2) (fun i ->
+        Char.chr (int_of_string ("0x" ^ String.sub s (2 * i) 2)))
+  in
+  let hex s =
+    String.concat ""
+      (List.init (String.length s)
+         (fun i -> Printf.sprintf "%02x" (Char.code s.[i])))
+  in
+  let key =
+    of_hex "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+  in
+  let nonce = of_hex "070000004041424344454647" in
+  let aad = of_hex "50515253c0c1c2c3c4c5c6c7" in
+  let pt =
+    "Ladies and Gentlemen of the class of '99: If I could offer you only \
+     one tip for the future, sunscreen would be it."
+  in
+  let ct, tag = Chacha.aead_encrypt ~key ~nonce ~aad pt in
+  let pt2, tag2 = Chacha.aead_decrypt ~key ~nonce ~aad ct in
+  let empty_ct, empty_tag =
+    Chacha.aead_encrypt ~key ~nonce ~aad:"" ""
+  in
+  report "chacha20poly1305 rfc8439"
+    (hex tag = "1ae10b594f09e26a7e902ecbd0600691"
+     && String.sub (hex ct) 0 32 = "d31a8d34648e60db7b86afbc53ef7ec2"
+     && pt2 = pt && tag2 = tag && empty_ct = ""
+     && String.length empty_tag = 16)
+    (hex tag)
+
+(* interp-only until the ASM 1303/HRR unit lands *)
+let test_tls_client_1303 () =
+  test_tls_client_gen ~run_asm:false "tls client 1303"
+    (Some "TLS_CHACHA20_POLY1305_SHA256")
 
 let wss_mock_py = {|#!/usr/bin/env python3
 import socket, ssl, sys, hashlib, base64, struct
@@ -15589,6 +15628,115 @@ L_BAD:
     call @sa_print_bytes(&ERR_MSG, 4)
     return 1
 |}
+
+let test_tls_hrr_interp () =
+  (* shaped chrome advertises P-256 without a share; openssl
+     restricted to secp256r1 + chacha must HRR, then negotiate
+     1303 over the P-256 share from ClientHello2 *)
+  let dir = Filename.temp_file "tlshrr" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let cert = Filename.concat dir "cert.pem" in
+  let key = Filename.concat dir "key.pem" in
+  let gen =
+    Sys.command
+      (Printf.sprintf
+         "openssl req -x509 -newkey rsa:2048 -keyout %s -out %s -days 2 \
+          -nodes -subj /CN=localhost -addext \
+          subjectAltName=DNS:localhost,IP:127.0.0.1 2>/dev/null"
+         key cert)
+  in
+  if gen <> 0 then report "tls hrr interp" false "openssl cert gen failed"
+  else begin
+    let log = Filename.concat dir "s_server.log" in
+    let fd =
+      Unix.openfile log [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o644
+    in
+    let pid =
+      Unix.create_process "openssl"
+        [| "openssl"; "s_server"; "-accept"; "127.0.0.1:0"; "-cert"; cert;
+           "-key"; key; "-tls1_3"; "-ciphersuites";
+           "TLS_CHACHA20_POLY1305_SHA256"; "-groups"; "secp256r1"; "-rev";
+           "-naccept"; "4" |]
+        Unix.stdin fd fd
+    in
+    Unix.close fd;
+    let rec wait_port n =
+      let content =
+        try
+          let ic = open_in log in
+          let b = Buffer.create 256 in
+          (try Buffer.add_channel b ic 4096 with End_of_file -> ());
+          close_in ic;
+          Buffer.contents b
+        with _ -> ""
+      in
+      let marker = "ACCEPT 127.0.0.1:" in
+      let rec find i =
+        if i + String.length marker > String.length content then None
+        else if String.sub content i (String.length marker) = marker
+        then Some (i + String.length marker)
+        else find (i + 1)
+      in
+      match find 0 with
+      | Some i ->
+          let j = ref i in
+          while
+            !j < String.length content
+            && content.[!j] >= '0' && content.[!j] <= '9'
+          do
+            incr j
+          done;
+          String.sub content i (!j - i)
+      | None ->
+          if n <= 0 then "0"
+          else begin
+            Unix.sleepf 0.1;
+            wait_port (n - 1)
+          end
+    in
+    let port = wait_port 50 in
+    let replace_all s pat rep =
+      let buf = Buffer.create (String.length s) in
+      let plen = String.length pat in
+      let rec go i =
+        if i < String.length s then begin
+          if i + plen <= String.length s && String.sub s i plen = pat
+          then begin
+            Buffer.add_string buf rep;
+            go (i + plen)
+          end else begin
+            Buffer.add_char buf s.[i];
+            go (i + 1)
+          end
+        end
+      in
+      go 0;
+      Buffer.contents buf
+    in
+    let profile =
+      Printf.sprintf "{\"preset\":\"chrome\",\"ca_file\":%S}" cert
+    in
+    let src =
+      tls_shaped_src_template
+      |> fun t ->
+      replace_all t "PROFILE_PLACEHOLDER"
+        (String.concat "\\\"" (String.split_on_char '"' profile))
+      |> fun t ->
+      replace_all t "PROFILELEN_PLACEHOLDER"
+        (string_of_int (String.length profile))
+      |> fun t -> replace_all t "PORT_PLACEHOLDER" port
+      |> fun t ->
+      replace_all t "hello-shaped\"" "hello-shaped\\n\""
+      |> fun t -> replace_all t "&MSG, 12" "&MSG, 13"
+      |> fun t -> replace_all t "chk(n, 17)" "chk(n, 13)"
+      |> fun t -> replace_all t "chk(bl, 90)" "chk(1, 1)"
+    in
+    (try expect_run "tls hrr interp" src 0 "depahs-olleh\nok\n"
+     with e -> report "tls hrr interp" false (Printexc.to_string e));
+    (try Unix.kill pid Sys.sigkill with _ -> ());
+    (try ignore (Unix.waitpid [] pid) with _ -> ())
+  end
 
 let test_mlkem () =
   let hex s =
@@ -22494,6 +22642,9 @@ let () =
   test_http_retry ();
   test_tls_client ();
   test_tls_client_1302 ();
+  test_chacha_vectors ();
+  test_tls_client_1303 ();
+  test_tls_hrr_interp ();
   test_wss_client ();
   test_tls_server ();
   test_tls_server_asm ();

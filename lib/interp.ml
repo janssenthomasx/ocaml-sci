@@ -9035,13 +9035,15 @@ let tls_nonce iv seq =
   done;
   Bytes.to_string b
 
-let tls_decrypt_record key iv seq hdr payload =
+let tls_decrypt_record suite key iv seq hdr payload =
   let plen = String.length payload in
   if plen < 17 then tls_fail (-5);
   let ct = String.sub payload 0 (plen - 16) in
   let tag = String.sub payload (plen - 16) 16 in
   let pt, want_tag =
-    aes_gcm_crypt key (tls_nonce iv seq) hdr ct false
+    if suite = 0x1303 then
+      Chacha.aead_decrypt ~key ~nonce:(tls_nonce iv seq) ~aad:hdr ct
+    else aes_gcm_crypt key (tls_nonce iv seq) hdr ct false
   in
   if want_tag <> tag then tls_fail (-5);
   (* strip zero padding, last nonzero byte is inner content type *)
@@ -9052,7 +9054,7 @@ let tls_decrypt_record key iv seq hdr payload =
   if !i < 0 then tls_fail (-5);
   (Char.code pt.[!i], String.sub pt 0 !i)
 
-let tls_encrypt_record key iv seq content_type plaintext =
+let tls_encrypt_record suite key iv seq content_type plaintext =
   let inner = plaintext ^ String.make 1 (Char.chr content_type) in
   let total = String.length inner + 16 in
   let hdr =
@@ -9060,8 +9062,54 @@ let tls_encrypt_record key iv seq content_type plaintext =
     ^ String.make 1 (Char.chr (total lsr 8))
     ^ String.make 1 (Char.chr (total land 0xff))
   in
-  let ct, tag = aes_gcm_crypt key (tls_nonce iv seq) hdr inner true in
+  let ct, tag =
+    if suite = 0x1303 then
+      Chacha.aead_encrypt ~key ~nonce:(tls_nonce iv seq) ~aad:hdr inner
+    else aes_gcm_crypt key (tls_nonce iv seq) hdr inner true
+  in
   hdr ^ ct ^ tag
+
+(* P-256 ECDH for HelloRetryRequest key_share generation. *)
+let p256_affine (x, y, z) =
+  if p256_is_zero z then None
+  else begin
+    let p_minus_2 =
+      fst
+        (p256_sub_raw p256_p
+           (p256_of_hex
+              "0000000000000000000000000000000000000000000000000000000000000002"))
+    in
+    let zinv = p256_powmod_m p256_p z p_minus_2 in
+    let zinv2 = p256_mulmod zinv zinv in
+    Some
+      ( p256_to_be (p256_mulmod x zinv2),
+        p256_to_be (p256_mulmod y (p256_mulmod zinv2 zinv)) )
+  end
+
+let p256_ecdh_keygen () =
+  let rec gen () =
+    let d = Bytes.to_string (rsa_random_bytes 32) in
+    let dv = p256_of_be d 0 in
+    if p256_is_zero dv || p256_cmp dv p256_n >= 0 then gen () else d
+  in
+  let d = gen () in
+  match
+    p256_affine (p256_mul_pt (p256_of_be d 0) (p256_gx, p256_gy, p256_one))
+  with
+  | Some (x, y) -> (d, "\x04" ^ x ^ y)
+  | None -> tls_fail (-5)
+
+let p256_ecdh_shared priv server_point =
+  match p256_point_xy server_point with
+  | None -> tls_fail (-5)
+  | Some xy ->
+      let qx = p256_of_be xy 0 in
+      let qy = p256_of_be xy 32 in
+      (match
+         p256_affine (p256_mul_pt (p256_of_be priv 0) (qx, qy, p256_one))
+       with
+       | Some (x, _) -> x
+       | None -> tls_fail (-5))
 
 type tls_client_cfg = {
   tcc_server_name : string;
@@ -9076,10 +9124,10 @@ type tls_client_cfg = {
   tcc_bun : bool;
   tcc_hello_ciphers : int list;
     (* cipher_suites field as advertised; bun lists all 17 BoringSSL
-       ciphers while only 1301/1302 can be negotiated. *)
+       ciphers while only the TLS 1.3 suites can be negotiated. *)
 }
 
-let tls_default_suites = [ 0x1301; 0x1302 ]
+let tls_default_suites = [ 0x1301; 0x1302; 0x1303 ]
 let tls_default_sigalgs = [ 0x0403; 0x0804; 0x0401; 0x0807; 0x0808 ]
 let tls_default_groups = [ 0x001d ]
 
@@ -9166,8 +9214,8 @@ let tls13_handshake fd cfg =
     let body = String.concat "" entries in
     ext 51 (u16 (String.length body) ^ body)
   in
-  let extensions =
-    if cfg.tcc_bun then
+  let extensions_of key_share_ext cookie_ext =
+    (if cfg.tcc_bun then
       (* BoringSSL order (lion 58925): SNI, 23 EMS, 65281 reneg,
          10 groups, 11 ec_point_formats, 35 session_ticket,
          16 ALPN, 5 status_request, 13 sigalgs, 18 SCT,
@@ -9194,26 +9242,32 @@ let tls13_handshake fd cfg =
       ^ groups_ext
       ^ sigalgs_ext
       ^ key_share_ext
-      ^ ext 45 "\x01\x01" (* psk_key_exchange_modes: psk_dhe_ke *)
+      ^ ext 45 "\x01\x01" (* psk_key_exchange_modes: psk_dhe_ke *))
+    ^ cookie_ext
   in
-  let hello_body =
+  let hello_of extensions =
+    let hello_body =
     "\x03\x03" ^ random
     ^ String.make 1 (Char.chr (String.length session_id))
     ^ session_id
     ^ u16 (2 * List.length cfg.tcc_hello_ciphers)
     ^ String.concat "" (List.map u16 cfg.tcc_hello_ciphers)
     ^ "\x01\x00"
-    ^ u16 (String.length extensions)
-    ^ extensions
-  in
-  let hello =
+      ^ u16 (String.length extensions)
+      ^ extensions
+    in
     "\x01"
     ^ String.make 1 (Char.chr (String.length hello_body lsr 16))
     ^ u16 (String.length hello_body)
     ^ hello_body
   in
-  tls_write_all fd
-    ("\x16\x03\x01" ^ u16 (String.length hello) ^ hello);
+  let hello1 = hello_of (extensions_of key_share_ext "") in
+  let hello = ref hello1 in
+  let send_hello () =
+    tls_write_all fd
+      ("\x16\x03\x01" ^ u16 (String.length !hello) ^ !hello)
+  in
+  send_hello ();
   (* read ServerHello (skip CCS / alerts) *)
   let rec read_hello () =
     let typ, _hdr, payload = tls_read_record fd in
@@ -9222,21 +9276,113 @@ let tls13_handshake fd cfg =
     else if typ <> 22 then tls_fail (-5)
     else payload
   in
-  let sh = read_hello () in
-  if String.length sh < 4 || sh.[0] <> '\x02' then tls_fail (-5);
-  let sh_len =
-    (Char.code sh.[1] lsl 16) lor (Char.code sh.[2] lsl 8)
-    lor Char.code sh.[3]
-  in
-  if String.length sh < 4 + sh_len then tls_fail (-5);
-  let sh_body = String.sub sh 4 sh_len in
-  (* HRR random check *)
   let hrr_random =
     "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91"
     ^ "\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
   in
-  if String.length sh_body < 38 then tls_fail (-5);
-  if String.sub sh_body 2 32 = hrr_random then tls_fail (-1);
+  let sh_body_of sh =
+    if String.length sh < 4 || sh.[0] <> '\x02' then tls_fail (-5);
+    let sh_len =
+      (Char.code sh.[1] lsl 16) lor (Char.code sh.[2] lsl 8)
+      lor Char.code sh.[3]
+    in
+    if String.length sh < 4 + sh_len then tls_fail (-5);
+    let body = String.sub sh 4 sh_len in
+    if String.length body < 38 then tls_fail (-5);
+    body
+  in
+  let is_hrr body = String.sub body 2 32 = hrr_random in
+  (* chronological transcript prefix when HRR happened:
+     [message_hash synthetic; HRR; ClientHello2] *)
+  let transcript_prefix = ref [] in
+  let hrr_ec_priv = ref None in
+  let sh = ref (read_hello ()) in
+  if is_hrr (sh_body_of !sh) then begin
+    let body = sh_body_of !sh in
+    let pos = ref 34 in
+    let sid_len = Char.code body.[!pos] in
+    pos := !pos + 1 + sid_len;
+    if !pos + 3 > String.length body then tls_fail (-5);
+    let hrr_suite =
+      (Char.code body.[!pos] lsl 8) lor Char.code body.[!pos + 1]
+    in
+    pos := !pos + 3;
+    if not (List.mem hrr_suite cfg.tcc_hello_ciphers) then tls_fail (-5);
+    let hrr_hash, hrr_hlen =
+      if hrr_suite = 0x1301 || hrr_suite = 0x1303 then (sha256_digest, 32)
+      else if hrr_suite = 0x1302 then (sha384_digest, 48)
+      else tls_fail (-1)
+    in
+    if !pos + 2 > String.length body then tls_fail (-5);
+    let ext_len =
+      (Char.code body.[!pos] lsl 8) lor Char.code body.[!pos + 1]
+    in
+    pos := !pos + 2;
+    let ext_end = min (String.length body) (!pos + ext_len) in
+    let selected_group = ref None in
+    let cookie = ref None in
+    while !pos + 4 <= ext_end do
+      let typ =
+        (Char.code body.[!pos] lsl 8) lor Char.code body.[!pos + 1]
+      in
+      let len =
+        (Char.code body.[!pos + 2] lsl 8)
+        lor Char.code body.[!pos + 3]
+      in
+      if !pos + 4 + len > ext_end then tls_fail (-5);
+      let data = String.sub body (!pos + 4) len in
+      if typ = 51 then begin
+        if len <> 2 then tls_fail (-5);
+        selected_group :=
+          Some ((Char.code data.[0] lsl 8) lor Char.code data.[1])
+      end else if typ = 44 then cookie := Some data;
+      pos := !pos + 4 + len
+    done;
+    let entry =
+      match !selected_group with
+      | None ->
+          (* cookie-only HRR: resend original shares plus cookie *)
+          if !cookie = None then tls_fail (-5);
+          None
+      | Some group ->
+          if not (List.mem group groups) then tls_fail (-5);
+          Some
+            (if group = 0x001d then u16 group ^ u16 32 ^ pub
+      else if group = 0x11ec then begin
+        match hybrid with
+        | Some (_, hpub, ek, _) ->
+            u16 group ^ u16 (1184 + 32) ^ ek ^ hpub
+        | None -> tls_fail (-1)
+      end else if group = 0x0017 then begin
+        let d, point = p256_ecdh_keygen () in
+        hrr_ec_priv := Some (group, d);
+        u16 group ^ u16 65 ^ point
+      end else tls_fail (-1))
+          (* P-384/P-521/x448/ffdhe HRR shares not generated *)
+    in
+    let ks2 =
+      match entry with
+      | Some e -> ext 51 (u16 (String.length e) ^ e)
+      | None -> key_share_ext
+    in
+    let cookie_ext =
+      match !cookie with Some c -> ext 44 c | None -> ""
+    in
+    let hello2 = hello_of (extensions_of ks2 cookie_ext) in
+    let synthetic =
+      "\xfe"
+      ^ String.make 1 (Char.chr (hrr_hlen lsr 16))
+      ^ u16 hrr_hlen
+      ^ hrr_hash !hello
+    in
+    transcript_prefix := [ synthetic; !sh; hello2 ];
+    hello := hello2;
+    send_hello ();
+    sh := read_hello ();
+    if is_hrr (sh_body_of !sh) then tls_fail (-5)
+  end;
+  let sh = !sh in
+  let sh_body = sh_body_of sh in
   let pos = ref 34 in
   let sid_len = Char.code sh_body.[!pos] in
   pos := !pos + 1 + sid_len;
@@ -9246,9 +9392,11 @@ let tls13_handshake fd cfg =
   in
   pos := !pos + 3;
   (* compression byte skipped *)
+  if not (List.mem suite cfg.tcc_hello_ciphers) then tls_fail (-5);
   let hash, hlen, key_len, block =
     if suite = 0x1301 then (sha256_digest, 32, 16, 64)
     else if suite = 0x1302 then (sha384_digest, 48, 32, 128)
+    else if suite = 0x1303 then (sha256_digest, 32, 32, 64)
     else tls_fail (-1)
   in
   if !pos + 2 > String.length sh_body then tls_fail (-5);
@@ -9280,6 +9428,8 @@ let tls13_handshake fd cfg =
         server_pub := Some (group, String.sub data 4 32)
       else if group = 0x11ec && klen = 1088 + 32 && hybrid <> None then
         server_pub := Some (group, String.sub data 4 klen)
+      else if group = 0x0017 && klen = 65 && !hrr_ec_priv <> None then
+        server_pub := Some (group, String.sub data 4 klen)
       else tls_fail (-5)
     end;
     pos := !pos + 4 + len
@@ -9302,9 +9452,18 @@ let tls13_handshake fd cfg =
             Mlkem.decaps ~dk ~ct ^ xs
         | None -> tls_fail (-5)
     end
+    | Some (0x0017, server_point) -> begin
+        match !hrr_ec_priv with
+        | Some (0x0017, d) -> p256_ecdh_shared d server_point
+        | _ -> tls_fail (-5)
+    end
     | _ -> tls_fail (-5)
   in
-  let transcript = ref [ sh; hello ] in
+  let transcript =
+    ref
+      (if !transcript_prefix = [] then [ sh; !hello ]
+       else List.rev (!transcript_prefix @ [ sh ]))
+  in
   let th () = hash (String.concat "" (List.rev !transcript)) in
   let early_secret =
     tls_hkdf_extract hash block hlen "" (String.make hlen '\000')
@@ -9430,7 +9589,7 @@ let tls13_handshake fd cfg =
       else if typ <> 23 then tls_fail (-5)
       else begin
         let inner_type, plain =
-          tls_decrypt_record hs_key_r hs_iv_r !seq_r hdr payload
+          tls_decrypt_record suite hs_key_r hs_iv_r !seq_r hdr payload
         in
         seq_r := Int64.add !seq_r 1L;
         if inner_type = 21 then tls_fail (-5)
@@ -9523,7 +9682,7 @@ let tls13_handshake fd cfg =
     ^ c_verify_data
   in
   tls_write_all fd
-    (tls_encrypt_record hs_key_w hs_iv_w 0L 22 c_finished_msg);
+    (tls_encrypt_record suite hs_key_w hs_iv_w 0L 22 c_finished_msg);
   { t_fd = fd;
     t_dead = false;
     t_plain = "";
@@ -9533,7 +9692,7 @@ let tls13_handshake fd cfg =
     t_iv_r = iv_of s_ap_secret;
     t_key_w = key_of c_ap_secret;
     t_iv_w = iv_of c_ap_secret;
-    t_hello = hello;
+    t_hello = hello1; (* JA3/JA4 from first ClientHello *)
     t_alpn = !negotiated_alpn;
     t_suite = suite;
     t_certs_der = !certs_der }
@@ -9552,7 +9711,7 @@ let tls_conn_read conn cap =
       else if typ <> 23 then tls_fail (-5)
       else begin
         let inner_type, plain =
-          tls_decrypt_record conn.t_key_r conn.t_iv_r conn.t_seq_r hdr
+          tls_decrypt_record conn.t_suite conn.t_key_r conn.t_iv_r conn.t_seq_r hdr
             payload
         in
         conn.t_seq_r <- Int64.add conn.t_seq_r 1L;
@@ -9578,7 +9737,7 @@ let tls_conn_write conn data =
     if off < String.length data then begin
       let chunk = min 16384 (String.length data - off) in
       tls_write_all conn.t_fd
-        (tls_encrypt_record conn.t_key_w conn.t_iv_w conn.t_seq_w 23
+        (tls_encrypt_record conn.t_suite conn.t_key_w conn.t_iv_w conn.t_seq_w 23
            (String.sub data off chunk));
       conn.t_seq_w <- Int64.add conn.t_seq_w 1L;
       go (off + chunk)
@@ -9681,7 +9840,7 @@ let tls_shaped_cfg host profile : tls_client_cfg =
   let suite_of_name = function
     | "TLS_AES_128_GCM_SHA256" -> Some 0x1301
     | "TLS_AES_256_GCM_SHA384" -> Some 0x1302
-    | "TLS_CHACHA20_POLY1305_SHA256" -> None (* not implemented: dropped *)
+    | "TLS_CHACHA20_POLY1305_SHA256" -> Some 0x1303
     | _ -> tls_fail (-22)
   in
   let suites =
@@ -9883,7 +10042,7 @@ let ws_connect_handle it url headers unix_path =
                      (try
                         if not conn.t_dead then
                           tls_write_all conn.t_fd
-                            (tls_encrypt_record conn.t_key_w conn.t_iv_w
+                            (tls_encrypt_record conn.t_suite conn.t_key_w conn.t_iv_w
                                conn.t_seq_w 21 "\x01\x00")
                       with _ -> ());
                      try Unix.close conn.t_fd with _ -> ());
@@ -14680,7 +14839,7 @@ and call_builtin it name args =
              (try
                 if not conn.t_dead then
                   tls_write_all conn.t_fd
-                    (tls_encrypt_record conn.t_key_w conn.t_iv_w
+                    (tls_encrypt_record conn.t_suite conn.t_key_w conn.t_iv_w
                        conn.t_seq_w 21 "\x01\x00")
               with _ -> ());
              (try Unix.close conn.t_fd with _ -> ());
@@ -14810,6 +14969,8 @@ and call_builtin it name args =
                      "{\"version\":\"TLSv1.3\",\"cipher\":\"%s\",\"alpn\":\"%s\",\"session_reused\":false}"
                      (if conn.t_suite = 0x1302 then
                         "TLS_AES_256_GCM_SHA384"
+                      else if conn.t_suite = 0x1303 then
+                        "TLS_CHACHA20_POLY1305_SHA256"
                       else "TLS_AES_128_GCM_SHA256")
                      conn.t_alpn
                  else
