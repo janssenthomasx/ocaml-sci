@@ -218,4 +218,14 @@ local-file imports, no pkg/plugin/LLVM/WASM trust surface).
   answers over TCP to the same nameserver (2s sock timeouts,
   length-prefixed query/response, id/QR revalidated, response
   cap 2048 into the existing parse buffer). Fake UDP+TCP server
-  tc case in dns validate. Remaining: recv-window loop.
+  tc case in dns validate.
+- M1 DNS recv-window + 6144: four ASM resolver clones keep the UDP
+  socket open for a 2s absolute deadline window, discarding up to 64
+  junk packets (short/wrong-id/QR0/opcode/QDCOUNT/question-echo
+  mismatch) without consuming an attempt; TC/NXDOMAIN only after
+  question validation. Response cap 2048 -> 6144 (UDP recv and TCP,
+  reusing the dead resolv.conf stack region rsp+624..6767);
+  MSG_TRUNC oversize datagrams fall back to TCP. Interp unchanged
+  (getaddrinfo already has window semantics). Fake-server modes
+  wrongid/badqgood/bigudp/bigtcp in dns validate. Bad-question
+  cases now wait out the window (standard resolver semantics).

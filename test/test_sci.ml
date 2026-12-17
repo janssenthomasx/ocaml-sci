@@ -14037,7 +14037,7 @@ mode=sys.argv[1]
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
 s.bind(('127.0.0.1',0))
 port=s.getsockname()[1]
-if mode=='tc':
+if mode in ('tc','bigtcp'):
     import threading
     t=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
     t.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
@@ -14063,7 +14063,11 @@ if mode=='tc':
                     q+=d
                 question=q[12:]
                 ans=rr(b'\xc0\x0c',1,socket.inet_aton('1.2.3.4'))
-                resp=q[:2]+struct.pack('>HHHHH',0x8180,1,1,0,0)+question+ans
+                if mode=='bigtcp':
+                    big=rr(name('pad.test'),16,b'x'*4000)
+                    resp=q[:2]+struct.pack('>HHHHH',0x8180,1,2,0,0)+question+big+ans
+                else:
+                    resp=q[:2]+struct.pack('>HHHHH',0x8180,1,1,0,0)+question+ans
                 c.sendall(struct.pack('>H',len(resp))+resp)
             except Exception:
                 pass
@@ -14075,7 +14079,9 @@ def name(n):
     return b''.join(bytes([len(x)])+x.encode() for x in n.split('.'))+b'\x00'
 def rr(owner,typ,rdata):
     return owner+struct.pack('>HHIH',typ,1,60,len(rdata))+rdata
+qcount=0
 for _ in range(6):
+    qcount+=1
     try:
         q,addr=s.recvfrom(2048)
     except Exception:
@@ -14102,13 +14108,26 @@ for _ in range(6):
         an=2
         ans=(rr(name('evil.test'),1,socket.inet_aton('6.6.6.6'))
              +rr(b'\xc0\x0c',1,socket.inet_aton('1.2.3.4')))
-    if mode=='tc':
+    if mode in ('tc','bigtcp'):
         resp=q[:2]+struct.pack('>HHHHH',0x8380,1,0,0,0)+question
+    elif mode=='bigudp':
+        big=rr(name('pad.test'),16,b'x'*4000)
+        resp=q[:2]+struct.pack('>HHHHH',0x8180,1,2,0,0)+question+big+ans
     else:
         resp=q[:2]+struct.pack('>HHHHH',0x8180,qd,an,0,0)+ques+ans
+    junk=None
+    if mode=='wrongid' and qcount==1:
+        junk=bytes([resp[0]^255])+resp[1:]
+        resp=q[:2]+struct.pack('>HHHHH',0x8180,1,1,0,0)+question+rr(b'\xc0\x0c',1,socket.inet_aton('1.2.3.4' if qcount==1 else '5.6.7.8'))
+    elif mode=='badqgood' and qcount==1:
+        junk=q[:2]+struct.pack('>HHHHH',0x8383,1,0,0,0)+name('other.test')+question[-4:]
+        resp=q[:2]+struct.pack('>HHHHH',0x8180,1,1,0,0)+question+ans
     # sandbox seccomp blocks unconnected UDP sendto; connected send works.
     # Rebind per query so retry attempts from new source ports are heard.
     s.connect(addr)
+    if junk is not None:
+        s.send(junk)
+        import time; time.sleep(0.1)
     s.send(resp)
     s.close()
     s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
@@ -14210,6 +14229,10 @@ L_N:
         ("qd0", 1, "err\n");
         ("badowner", 1, "err\n");
         ("tc", 0, "1.2.3.4ok\n");
+        ("wrongid", 0, "1.2.3.4ok\n");
+        ("badqgood", 0, "1.2.3.4ok\n");
+        ("bigudp", 0, "1.2.3.4ok\n");
+        ("bigtcp", 0, "1.2.3.4ok\n");
       ]
     in
     let fails =
