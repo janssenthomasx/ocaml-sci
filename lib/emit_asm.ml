@@ -12300,34 +12300,16 @@ let emit_builtins ~link m buf =
          e "    ret"
        end)
     [ "npm_iseq"; "npm_ns_iseq" ];
-  (* shared bump allocator for handle fakes *)
-  if List.exists (fun n -> declared n && not (defined n))
-       [ "ee_new"; "os_user_info"; "hash_new"; "hash_digest" ]
-  then begin
-    e ".Lsa_bump_alloc:";
-    e "    mov r8, rsi";
-    e "    mov rcx, [rip + sa_heap_cursor]";
-    e "    mov rdx, rcx";
-    e "    add rdx, r8";
-    e "    add rdx, 23";
-    e "    and rdx, -16";
-    e "    cmp rdx, SA_HEAP_BYTES";
-    e "    ja .Lsa_bump_fail";
-    e "    mov [rip + sa_heap_cursor], rdx";
-    e "    lea rax, [rip + sa_heap]";
-    e "    add rax, rcx";
-    e "    mov [rax], r8";
-    e "    add rax, 8";
-    e "    ret";
-    e ".Lsa_bump_fail:";
-    e "    xor eax, eax";
-    e "    ret"
-  end;
+  (* handle fakes (ee/os/hash) allocate via the core allocator so
+     sa_mem_free really releases them; no bump helper remains. *)
   if declared "ee_new" && not (defined "ee_new") then begin
     e "ee_new:";
-    e "    mov esi, 16";
-    e "    call .Lsa_bump_alloc";
+    e "    mov edi, 16";
+    e "    call .Lsa_heap_alloc";
+    e "    test rax, rax";
+    e "    jz .Lee_new_done";
     e "    mov qword ptr [rax+8], 0";
+    e ".Lee_new_done:";
     e "    ret"
   end;
   if declared "ee_max_listeners" && not (defined "ee_max_listeners") then begin e "ee_max_listeners:"; e "    mov eax, 10"; e "    ret" end;
@@ -12388,12 +12370,15 @@ let emit_builtins ~link m buf =
   if declared "sa_js_value_release" && not (defined "sa_js_value_release") then begin e "sa_js_value_release:"; e "    xor eax, eax"; e "    ret" end;
   if declared "os_user_info" && not (defined "os_user_info") then begin
     e "os_user_info:";
-    e "    mov esi, 72";
-    e "    call .Lsa_bump_alloc";
+    e "    mov edi, 72";
+    e "    call .Lsa_heap_alloc";
+    e "    test rax, rax";
+    e "    jz .Los_user_info_done";
     e "    mov qword ptr [rax], 4";
     e "    lea r10, [rip + sa_username_str]";
     e "    mov ecx, [r10]";
     e "    mov [rax+16], ecx";
+    e ".Los_user_info_done:";
     e "    ret";
     e "sa_username_str:";
     e "    .ascii \"user\""
@@ -12419,8 +12404,8 @@ let emit_builtins ~link m buf =
   end;
   if declared "hash_new" && not (defined "hash_new") then begin
     e "hash_new:";
-    e "    mov esi, 1024";
-    e "    jmp .Lsa_bump_alloc"
+    e "    mov edi, 1024";
+    e "    jmp .Lsa_heap_alloc"
   end;
   if declared "hash_update" && not (defined "hash_update") then begin
     e "hash_update:";
@@ -12429,9 +12414,12 @@ let emit_builtins ~link m buf =
   end;
   if declared "hash_digest" && not (defined "hash_digest") then begin
     e "hash_digest:";
-    e "    mov esi, 40";
-    e "    call .Lsa_bump_alloc";
+    e "    mov edi, 40";
+    e "    call .Lsa_heap_alloc";
+    e "    test rax, rax";
+    e "    jz .Lhash_digest_done";
     e "    mov qword ptr [rax], 32";
+    e ".Lhash_digest_done:";
     e "    ret"
   end;
   if declared "buf_length" && not (defined "buf_length") then begin

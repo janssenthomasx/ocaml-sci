@@ -18193,6 +18193,110 @@ let test_json_dom_recycling () =
    with e ->
      report "json DOM recycling asm" false (Printexc.to_string e))
 
+(* handle fakes bump migration: ee_new/os_user_info/hash_new/
+   hash_digest via core allocator, sa_mem_free really releases
+   (double/bogus free is a no-op).  ASM churn exceeds the 256MiB
+   arena if blocks are not recycled. *)
+let test_handle_fakes_recycling () =
+  let src n =
+    prelude
+    ^ "@const ALG = utf8:\"sha256\"\n\
+       @extern ee_new() -> u64\n\
+       @extern ee_max_listeners(self: u64) -> i32\n\
+       @extern os_user_info() -> u64\n\
+       @extern ui_username(self: u64, buf: ptr, cap: u64, &len_ptr: ptr) -> i32\n\
+       @extern hash_new(&alg: ptr, alg_len: u64) -> u64\n\
+       @extern hash_digest(self: u64) -> u64\n\
+       @extern buf_length(self: u64) -> i32\n\
+       @extern sa_mem_free(p: u64) -> void\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \032\032\032\032slot = stack_alloc 8\n\
+       \032\032\032\032buf = alloc 64\n\
+       \032\032\032\032lenslot = alloc 8\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_H:\n\
+       \032\032\032\032i = load slot+0 as u64\n"
+    ^ Printf.sprintf "       done = uge i, %d\n" n
+    ^ "       br done -> L_M, L_B\n\
+       L_B:\n\
+       \032\032\032\032ee = call @ee_new()\n\
+       \032\032\032\032mx = call @ee_max_listeners(ee)\n\
+       \032\032\032\032ui = call @os_user_info()\n\
+       \032\032\032\032ur = call @ui_username(ui, buf, 64, &lenslot)\n\
+       \032\032\032\032ulen = load lenslot+0 as u64\n\
+       \032\032\032\032hs = call @hash_new(&ALG, 6)\n\
+       \032\032\032\032dg = call @hash_digest(hs)\n\
+       \032\032\032\032bl = call @buf_length(dg)\n\
+       \032\032\032\032call @sa_mem_free(ee)\n\
+       \032\032\032\032call @sa_mem_free(ui)\n\
+       \032\032\032\032call @sa_mem_free(hs)\n\
+       \032\032\032\032call @sa_mem_free(dg)\n\
+       \032\032\032\032call @sa_mem_free(dg)\n\
+       \032\032\032\032call @sa_mem_free(12345)\n\
+       \032\032\032\032ok1 = ne ee, 0\n\
+       \032\032\032\032ok2 = eq mx, 10\n\
+       \032\032\032\032ok3 = ne ui, 0\n\
+       \032\032\032\032ok4 = eq ur, 0\n\
+       \032\032\032\032ok5 = ugt ulen, 0\n\
+       \032\032\032\032ok6 = ule ulen, 64\n\
+       \032\032\032\032ok7 = ne hs, 0\n\
+       \032\032\032\032ok8 = ne dg, 0\n\
+       \032\032\032\032ok9 = eq bl, 32\n\
+       \032\032\032\032a1 = and ok1, ok2\n\
+       \032\032\032\032a2 = and ok3, ok4\n\
+       \032\032\032\032a3 = and ok5, ok6\n\
+       \032\032\032\032a4 = and ok7, ok8\n\
+       \032\032\032\032a5 = and a1, a2\n\
+       \032\032\032\032a6 = and a3, a4\n\
+       \032\032\032\032a7 = and a5, a6\n\
+       \032\032\032\032all = and a7, ok9\n\
+       \032\032\032\032br all -> L_OK1, L_ERR\n\
+       L_OK1:\n\
+       \032\032\032\032i2 = add i, 1\n\
+       \032\032\032\032store slot+0, i2 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_M:\n\
+       \032\032\032\032call @sa_print_bytes(&OK_MSG, 3)\n\
+       \032\032\032\032return 0\n\
+       L_ERR:\n\
+       \032\032\032\032call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \032\032\032\032return 1\n"
+  in
+  expect_run "handle fakes recycling interp" (src 200) 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" (src 300000) in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "hfasm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "h.s" in
+     let opath = Filename.concat dir "h.o" in
+     let bpath = Filename.concat dir "h" in
+     let outpath = Filename.concat dir "out" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s"
+            opath spath bpath opath bpath outpath)
+     in
+     let out =
+       try
+         let ic = open_in outpath in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "handle fakes recycling asm" (build = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" build out)
+   with e -> report "handle fakes recycling asm" false (Printexc.to_string e))
+
 (* Allocator hardening probes (audit 60658): meta state table +
    safe-linking + whole-class zeroing.  ASM-only: the interp block
    model has no freelist to poison and frees whole blocks. *)
@@ -28901,6 +29005,7 @@ let () =
   test_json_buffer_writer_recycling ();
   test_json_scanner_stream_recycling ();
   test_json_dom_recycling ();
+  test_handle_fakes_recycling ();
   test_heap_meta_hardening ();
   test_cons_heap ();
   test_arena_alloc ();
