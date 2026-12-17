@@ -4,7 +4,7 @@
 本机可选库实测 (ldconfig): 有 libssl.so.3 / libcrypto.so.3 / libssh.so.4 / libcrypt.so.1;
 无 libssh2。2026-12-17 用户批准装库: libngtcp2.so.9 / libngtcp2_crypto_gnutls.so.2 / libnghttp3.so.3 / libtree-sitter.so.0 / libsecret-1.so.0 / libgnutls.so.30 已装。缺库时 caps reason 点名缺库与 apt 包名。
 sci 语义: dlopen 库在则真实现, 不在则 supported=0 + 构造器 UNSUPPORTED。
-ASM 静态 syscall-only 不能 dlopen, 同等语义靠原生实现; interp 可 dlopen (C stub) 或原生。
+ASM 静态 syscall-only 不能 dlopen, 同等语义靠原生实现; interp 可 dlopen (C stub) 或原生。2026-12-17 用户批准 A 路线: opt-in --link=dynamic 时 ASM 经 __libc_start_main 入口 dlopen 可选库 (默认静态字节不变), 缺库保持 probe/caps/apt 提示。
 
 ## ssh (26) — 照抄源 src/runtime/sa_ssh.zig + sa_ssh_server.zig (dlopen libssh2 client / libssh server)
 
@@ -25,7 +25,7 @@ ASM S2 keyfile 未加密+exec、S2b 加密钥 (bcrypt_pbkdf+aes256-ctr, 错密/�
 interp probe 剩余 0 (quic18/http3 11 已真, QI1/QI2)。
 keyring interp 已真实现 (C stub dlopen libsecret-1.so.0, 假库夹具
 19 项校验, 本机无 libsecret 时 available=0/unsupported=8 与 sci
-一致); ASM 保持 probe, 登记 partial (见下)。
+一致); ASM dynamic 已真 (U2 loader+U3 keyring dlopen libsecret, 假库夹具同源 23 项校验, 缺库 available=0/8), ASM static 保持 probe。
 quic/http3 interp 已真 (QI1/QI2: quic_stubs.c dlopen ngtcp2+
 ngtcp2_crypto_gnutls+gnutls+nghttp3, raw stream echo 与 HTTP/3
 GET loopback 双闭环, supported=1; 缺库 supported=0/构造器 -1,

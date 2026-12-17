@@ -119629,6 +119629,11 @@ end;
     e ".Le_sqrt_exp: .quad 0xfffffffffffffffe, 0xffffffffffffffff, 0xffffffffffffffff, 0xfffffffffffffff";
     e ".Le_base: .quad 0xc9562d608f25d51a, 0x692cc7609525a7b2, 0xc0a4e231fdd6dc5c, 0x216936d3cd6e53fe, 0x6666666666666658, 0x6666666666666666, 0x6666666666666666, 0x6666666666666666, 1, 0, 0, 0, 0x6dde8ab3a5b7dda3, 0x20f09f80775152f5, 0x66ea4e8e64abe37d, 0x67875f0fd78b7665";
   end;
+  if dynamic
+     && List.exists (fun n -> declared n && not (defined n))
+          [ "sa_keyring_available"; "sa_keyring_set"; "sa_keyring_get";
+            "sa_keyring_remove" ]
+  then Dyn_loader_asm.emit_keyring_dynamic e;
   if List.exists (fun n -> declared n && not (defined n))
        [ "sa_bcrypt_hash"; "sa_bcrypt_verify"; "sa_std_ssh_auth_keyfile"; "sa_keyring_available";
          "sa_keyring_set"; "sa_keyring_get"; "sa_keyring_remove" ]
@@ -120401,6 +120406,7 @@ end;
     e ".long 0x77afa1c5, 0x20756060, 0x85cbfe4e, 0x8ae88dd8, 0x7aaaf9b0, 0x4cf9aa7e, 0x1948c25c, 0x2fb8a8c";
     e ".long 0x1c36ae4, 0xd6ebe1f9, 0x90d4f869, 0xa65cdea0, 0x3f09252d, 0xc208e69f, 0xb74e6132, 0xce77e25b";
     e ".long 0x578fdfe3, 0x3ac372e6";
+    if not dynamic then begin
     e "sa_keyring_available:";
     e "    xor eax, eax";
     e "    ret";
@@ -120439,6 +120445,7 @@ end;
     e ".Lkrr_bad:";
     e "    mov eax, 1";
     e "    ret"
+    end
   end;
   if declared "sa_fs_dir_entries_bulk" && not (defined "sa_fs_dir_entries_bulk") then begin
     e "# ---- sa_fs_dir_entries_bulk: boxed 24B records ----";
@@ -129241,6 +129248,7 @@ let emit_asm ?(link = Static) m =
   e "    .p2align 4";
   e "    .globl sa_heap";
   e "sa_heap: .skip SA_HEAP_BYTES";
+  if dynamic then e "sa_kr_state: .skip 64";
   e "sa_pg_conns: .skip 4096";
   e "sa_pg_fields: .skip 10240";
   e "sa_pg_cells: .skip 131072";

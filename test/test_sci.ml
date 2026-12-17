@@ -22550,6 +22550,37 @@ let test_keyring () =
     in
     Unix.putenv "SA_KEYRING_LIB" so_path;
     expect_run "keyring interp dlopen fake libsecret" src 0 "ok\n";
+    (* U3: same source as dynamic ASM against the fake fixture;
+       static ASM keeps the probe (small_src e2e). *)
+    let m = Compile.load_source ~filename:"<kr-dyn>" src in
+    ignore (Compile.verify m);
+    let spath = Filename.concat dir "kr.s" in
+    let oc = open_out spath in
+    output_string oc (Emit_asm.emit_asm ~link:Emit_asm.Dynamic m);
+    close_out oc;
+    let cmd =
+      Printf.sprintf
+        "as -o %s %s && ld -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -o %s %s -lc && SA_KEYRING_LIB=%s %s > %s && SA_KEYRING_LIB=/nonexistent-bear-libsecret.so %s > %s; test $? -ne 0"
+        (Filename.quote (Filename.concat dir "kr.o")) (Filename.quote spath)
+        (Filename.quote (Filename.concat dir "kr"))
+        (Filename.quote (Filename.concat dir "kr.o"))
+        (Filename.quote so_path)
+        (Filename.quote (Filename.concat dir "kr"))
+        (Filename.quote (Filename.concat dir "kr.out"))
+        (Filename.quote (Filename.concat dir "kr"))
+        (Filename.quote (Filename.concat dir "kr-missing.out"))
+    in
+    let rc = Sys.command cmd in
+    let out =
+      try
+        let ic = open_in (Filename.concat dir "kr.out") in
+        let b = really_input_string ic (in_channel_length ic) in
+        close_in ic; b
+      with _ -> ""
+    in
+    report "keyring dynamic asm dlopen fake libsecret"
+      (rc = 0 && out = "ok\n")
+      (Printf.sprintf "rc=%d out=[%s]" rc out);
     Unix.putenv "SA_KEYRING_LIB" "/nonexistent-bear-libsecret.so";
     (* Path change reloads: absent library (real one may be installed). *)
     expect_run "keyring interp absent after fixture"
