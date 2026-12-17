@@ -763,6 +763,15 @@ let max_block_bytes () =
   | Some v -> (try max 4096 (int_of_string v) with _ -> 0x40000000)
   | None -> 0x40000000
 
+(* Single-block allocation cap, checked on the raw i64 size before any
+   Int64.to_int truncation: a size like 2^63+16 must trap 107, not
+   wrap to a small positive int and allocate.  Matches the Alloc
+   instruction cap (1GiB). *)
+let alloc_size_checked code n64 =
+  if Int64.compare n64 0L < 0 || Int64.compare n64 0x40000000L > 0 then
+    raise (Panic_exn (code, "allocation size out of range"));
+  Int64.to_int n64
+
 let check_bounds it (b, off) width =
   (* sci's interpreter runs on host allocations without bounds
      checks; overflow within a live block grows it zero-filled so
@@ -19002,9 +19011,8 @@ and call_builtin it name args =
       Hashtbl.remove it.fmt_buffers h;
       VInt 0L
   | "malloc" ->
-      let nsize = Int64.to_int (to_int64 (need 0)) in
-      if nsize < 0 then raise (Panic_exn (107, "malloc size negative"))
-      else begin
+      let nsize = alloc_size_checked 107 (to_int64 (need 0)) in
+      begin
         let id = !(it.next_block) in
         incr it.next_block;
         Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
@@ -19020,9 +19028,8 @@ and call_builtin it name args =
       VVoid
   | "realloc" ->
       let p = need 0 in
-      let nsize = Int64.to_int (to_int64 (need 1)) in
-      if nsize < 0 then raise (Panic_exn (1704, "realloc size negative"))
-      else
+      let nsize = alloc_size_checked 1704 (to_int64 (need 1)) in
+      begin
         (match decode_ptr it p with
          | Some (b, 0L) ->
              (match Hashtbl.find_opt it.blocks b with
@@ -19041,10 +19048,14 @@ and call_builtin it name args =
              incr it.next_block;
              Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
              VPtr (id, 0L))
+      end
   | "mmap" ->
-      let nsize = Int64.to_int (to_int64 (need 1)) in
-      if nsize < 0 then null_ptr
-      else begin
+      let n64 = to_int64 (need 1) in
+      if Int64.compare n64 0L < 0 || Int64.compare n64 0x40000000L > 0
+      then null_ptr
+      else
+        let nsize = Int64.to_int n64 in
+        begin
         let id = !(it.next_block) in
         incr it.next_block;
         Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
@@ -19066,9 +19077,8 @@ and call_builtin it name args =
       VVoid
   | "sa_mem_realloc" ->
       let p = need 0 in
-      let nsize = Int64.to_int (to_int64 (need 1)) in
-      if nsize < 0 then raise (Panic_exn (1704, "realloc size negative"))
-      else
+      let nsize = alloc_size_checked 1704 (to_int64 (need 1)) in
+      begin
         (match p with
          | VPtr (b, 0L) when b > 0 ->
              (match Hashtbl.find_opt it.blocks b with
@@ -19087,6 +19097,7 @@ and call_builtin it name args =
              incr it.next_block;
              Hashtbl.replace it.blocks id (Bytes.make nsize '\000');
              VPtr (id, 0L))
+      end
   | "memcpy" | "memmove" ->
       let dv = need 0 in
       let sv = need 1 in

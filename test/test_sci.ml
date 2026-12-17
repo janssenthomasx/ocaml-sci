@@ -17149,6 +17149,42 @@ let test_heap_meta_hardening () =
 (* arena_alloc (komodo 59991): ownership transfers at birth, referee
    never demands release, !p never recycles, derived pointers outlive
    the root.  Dual route. *)
+
+let test_interp_alloc_cap () =
+  let mk call =
+    prog
+      ("@extern malloc(n: u64) -> ptr\n\
+        @extern realloc(p: ptr, n: u64) -> ptr\n\
+        @ffi_wrapper main() -> i32:\n\
+        L_ENTRY:\n\
+        \    " ^ call ^ "\n\
+        \    call @sa_print_bytes(&OK_MSG, 3)\n\
+        \    return 0\n")
+  in
+  (* run_module maps Panic_exn c to exit 128 + (c land 0x7f) *)
+  expect_run "interp malloc huge panic 107" (mk "p = call @malloc(1073741825)") 235 "";
+  expect_run "interp malloc wrap panic 107" (mk "p = call @malloc(9223372036854775807)") 235 "";
+  expect_run "interp realloc huge panic 1704"
+    (mk "p = alloc 16\n    q = call @realloc(p, 1073741825)") 168 "";
+  expect_run "interp mmap huge null"
+    (prog
+       "@extern mmap(a: ptr, n: u64, p: i64, f: i64, fd: i64, o: i64) -> ptr\n\
+        @ffi_wrapper main() -> i32:\n\
+        L_ENTRY:\n\
+        \    z = 0\n\
+        \    p = call @mmap(z, 1073741825, 3, 34, -1, 0)\n\
+        \    n = eq p, 0\n\
+        \    br n -> L_OK, L_BAD\n\
+        L_OK:\n\
+        \    !n\n\
+        \    call @sa_print_bytes(&OK_MSG, 3)\n\
+        \    return 0\n\
+        L_BAD:\n\
+        \    !n\n\
+        \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+        \    return 1\n")
+    0 "ok\n"
+
 let test_arena_alloc () =
   let src =
     prog
@@ -27413,6 +27449,7 @@ let () =
   test_heap_meta_hardening ();
   test_cons_heap ();
   test_arena_alloc ();
+  test_interp_alloc_cap ();
   test_stdlib_exits ();
   test_quic_loader ();
   test_quic_loopback ();
