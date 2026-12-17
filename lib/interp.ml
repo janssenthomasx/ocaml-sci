@@ -9934,15 +9934,16 @@ let parse_ipv4_ascii s =
   | [ a; b; c; d ] ->
       let parse_part p =
         let n = String.length p in
-        if n = 0 || n > 3 then None
-        else if n > 1 && p.[0] = '0' then None
+        (* sci parseIpv4Ascii: leading zeros / any width allowed,
+           per-digit >255 early saturation prevents wrap *)
+        if n = 0 then None
         else begin
           let v = ref 0 in
           let ok = ref true in
           String.iter
             (fun ch ->
                if ch < '0' || ch > '9' then ok := false
-               else v := !v * 10 + (Char.code ch - 48))
+               else v := min 256 (!v * 10 + (Char.code ch - 48)))
             p;
           if !ok && !v <= 255 then Some !v else None
         end
@@ -10010,13 +10011,13 @@ let rec parse_ipv6_ascii s =
     in
     let right_str = String.sub s (dbl + 2) (n - dbl - 2) in
     let right = if right_str = "" then [] else String.split_on_char ':' right_str in
-    let expand_side side =
+    let expand_side allow_v4 side =
       (* last part may be ipv4 dotted *)
       match side with
       | [] -> Some []
       | _ ->
           let last = List.nth side (List.length side - 1) in
-          if String.contains last '.' then begin
+          if allow_v4 && String.contains last '.' then begin
             match parse_ipv4_ascii last with
             | None -> None
             | Some ip4 ->
@@ -10037,7 +10038,7 @@ let rec parse_ipv6_ascii s =
           end
           else hex_groups_of_parts side
     in
-    (match (expand_side left, expand_side right) with
+    (match (expand_side false left, expand_side true right) with
      | Some lg, Some rg ->
          let total = List.length lg + List.length rg in
          if total > 7 then None
@@ -10128,17 +10129,8 @@ let format_ipv6_bytes bytes16 =
     (Char.code bytes16.[2 * i + 1] lsl 8) lor Char.code bytes16.[2 * i]
   in
   let segs = List.init 8 seg in
-  (* ipv4-mapped ::ffff:a.b.c.d *)
-  let is_mapped =
-    List.nth segs 0 = 0 && List.nth segs 1 = 0 && List.nth segs 2 = 0 &&
-    List.nth segs 3 = 0 && List.nth segs 4 = 0 && List.nth segs 5 = 0xFFFF
-  in
-  if is_mapped then
-    "::ffff:" ^ string_of_int (Char.code bytes16.[13]) ^ "."
-    ^ string_of_int (Char.code bytes16.[12]) ^ "."
-    ^ string_of_int (Char.code bytes16.[15]) ^ "."
-    ^ string_of_int (Char.code bytes16.[14])
-  else begin
+  (* sci formatIpv6Segments: no ipv4-mapped special case *)
+  begin
     (* longest run of >=2 zero segments (first) *)
     let best_start = ref (-1) and best_len = ref 0 in
     let cur_start = ref (-1) and cur_len = ref 0 in
@@ -10170,13 +10162,14 @@ let format_ipv6_bytes bytes16 =
 
 let parse_port_ascii s =
   let n = String.length s in
-  if n = 0 || n > 5 then None
+  (* sci parsePortAscii: any width, saturate past 65535 *)
+  if n = 0 then None
   else begin
     let v = ref 0 and ok = ref true in
     String.iter
       (fun ch ->
          if ch < '0' || ch > '9' then ok := false
-         else v := !v * 10 + (Char.code ch - 48))
+         else v := min 65536 (!v * 10 + (Char.code ch - 48)))
       s;
     if !ok && !v <= 65535 then Some !v else None
   end
