@@ -738,8 +738,7 @@ let emit_function ~link m fsig texts =
          emit ctx (Printf.sprintf "    jmp %s" l_done);
          emit ctx (Printf.sprintf "%s:" l_fail);
          emit ctx "    mov edi, 235";
-         emit ctx "    mov eax, 60";
-         emit ctx "    syscall";
+         emit ctx "    call .Lsa_oom_die";
          emit ctx (Printf.sprintf "%s:" l_done)
      | Alloc { dst; size; stack = true; arena = _ } ->
          (match size with
@@ -4620,6 +4619,30 @@ let emit_builtins ~link m buf =
   e ".Lsa_heap_unlock:";
   e "    mov qword ptr [rip + sa_heap_lock], 0";
   e "    ret";
+  (* Arena exhaustion must not die silently (komodo relay 60217:
+     Array.make 50000000 0 exited 235 with no diagnostic).  Every
+     fatal allocation path funnels here: write the reason to
+     stderr, then exit with the caller's code in edi (235 for a
+     plain alloc/arena_alloc, 40 for realloc).  Never returns. *)
+  e "# .Lsa_oom_die: edi=exit code -> stderr diagnostic, exit(edi)";
+  e ".Lsa_oom_die:";
+  e "    mov r8d, edi";
+  e "    lea rsi, [rip + .Lsa_oom_msg]";
+  begin
+    let msg =
+      "fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed\n"
+    in
+    e (Printf.sprintf "    mov edx, %d" (String.length msg));
+    e "    mov edi, 2";
+    e "    mov eax, 1";
+    e "    syscall";
+    e "    mov edi, r8d";
+    e "    mov eax, 60";
+    e "    syscall";
+    e "    ud2";
+    e ".Lsa_oom_msg:";
+    e (Printf.sprintf "    .ascii \"%s\"" (escape_ascii msg))
+  end;
   e ".Lsa_heap_alloc:";
   e "    push rbx";
   e "    push r12";
@@ -4905,8 +4928,7 @@ let emit_builtins ~link m buf =
     e "    ret";
     e ".Lsa_realloc_fail:";
     e "    mov edi, 40";
-    e "    mov eax, 60";
-    e "    syscall";
+    e "    call .Lsa_oom_die";
     e "    ud2"
   end;
   if not dynamic && declared "memcpy" && not (defined "memcpy") then begin

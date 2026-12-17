@@ -40,7 +40,9 @@ let usage =
   \  sab-disasm <file.sab>                     deferred (SAB phase 3)\n\
   \  version | help\n\
   \n\
-  global: --json  (structured diagnostics)\n"
+  global: --json  (structured diagnostics)\n\
+  \        --fn-size-warn N   warn above N instructions/function (default 2000)\n\
+  \        --fn-size-error N  reject above N instructions/function (default 5000)\n"
 
 let json_mode = ref false
 
@@ -420,28 +422,52 @@ let run argv =
            prerr_string usage;
            2)
 
+(* Fn-size guard flags (sci policy: warn 2000 / error 5000 by
+   default).  Thresholds must be positive integers with warn <
+   error; 0 does not disable the guard and is rejected loudly,
+   as are missing or non-numeric values. *)
 let strip_fn_size_flag argv =
+  let set flag v =
+    match int_of_string_opt v with
+    | Some n when n > 0 ->
+        if flag = "--fn-size-warn" then Compile.set_fn_size_warn n
+        else Compile.set_fn_size_limit n
+    | _ ->
+        invalid_arg
+          (Printf.sprintf
+             "%s expects a positive integer threshold (got '%s'); the fn-size guard cannot be disabled"
+             flag v)
+  in
   let rec go acc = function
     | [] -> List.rev acc
-    | "--fn-size-error" :: v :: rest ->
-        (match int_of_string_opt v with
-         | Some n when n >= 0 -> Compile.set_fn_size_limit n
-         | _ -> ());
+    | ("--fn-size-warn" | "--fn-size-error") as flag :: v :: rest ->
+        set flag v;
         go acc rest
-    | a :: rest when Util.starts_with a "--fn-size-error=" ->
-        let v = String.sub a 16 (String.length a - 16) in
-        (match int_of_string_opt v with
-         | Some n when n >= 0 -> Compile.set_fn_size_limit n
-         | _ -> ());
+    | [ ("--fn-size-warn" | "--fn-size-error") as flag ] ->
+        invalid_arg (flag ^ " expects a positive integer threshold")
+    | a :: rest
+      when Util.starts_with a "--fn-size-warn="
+           || Util.starts_with a "--fn-size-error=" ->
+        let eq = String.index a '=' in
+        set (String.sub a 0 eq)
+          (String.sub a (eq + 1) (String.length a - eq - 1));
         go acc rest
     | a :: rest -> go (a :: acc) rest
   in
-  go [] argv
+  let argv = go [] argv in
+  if Compile.fn_size_warn () >= Compile.fn_size_limit () then
+    invalid_arg
+      (Printf.sprintf
+         "fn-size thresholds must satisfy warn < error (got warn=%d error=%d)"
+         (Compile.fn_size_warn ()) (Compile.fn_size_limit ()));
+  argv
 
 let () =
-  let argv = strip_fn_size_flag (List.tl (Array.to_list Sys.argv)) in
   let code =
-    try run argv with
+    try run (strip_fn_size_flag (List.tl (Array.to_list Sys.argv))) with
+    | Invalid_argument msg ->
+        Printf.eprintf "error: %s\n%!" msg;
+        2
     | Trap.Trap_exn r ->
         print_trap r;
         1

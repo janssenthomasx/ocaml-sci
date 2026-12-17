@@ -1641,14 +1641,20 @@ let precheck_calls module_ =
        | _ -> ())
     module_.insts
 
-(* Default fn-size guard: 1_000_000 instructions per function.
-   The old 10_000 default (upstream sci) rejects legitimate large
-   generated mains, e.g. vendored-stdlib sweep mains at ~15k
-   instructions (komodo 60120).  Verify scales near-linearly at
-   120k instructions, so the guard now only catches runaway
-   expansion.  A limit <= 0 disables the guard entirely
-   (--fn-size-error 0); an explicit positive limit still traps. *)
-let default_fn_size_limit = 1_000_000
+(* Fn-size guard, calibrated to the sci policy restated by the user
+   (komodo relay 60217): warn above 2_000 flattened instructions in
+   one function, reject above 5_000.  The point is deliberate: a
+   single function must not grow too long and has to be split, so
+   there is no disable switch -- a threshold of 0 (or negative) is
+   invalid, not "off".  Frontends are expected to outline/split
+   generated code under the warn tier (ocaml-sa sweep max is 1704).
+   The earlier 1_000_000 default with --fn-size-error 0 disabling
+   is withdrawn. *)
+let default_fn_size_warn = 2_000
+
+let default_fn_size_limit = 5_000
+
+let fn_size_warn = ref default_fn_size_warn
 
 let fn_size_limit = ref default_fn_size_limit
 
@@ -1664,19 +1670,25 @@ let verify module_ =
     (fun fsig ->
        if has_body fsig then begin
          let (lo, hi) = func_range module_ fsig in
-         (match !fn_size_limit > 0 && hi - lo > !fn_size_limit with
-          | true ->
-              let inst = module_.insts.(lo) in
-              Trap.raise_report
-                (Trap.make Trap.Fn_size_limit_exceeded
-                   ~message:
-                     (Printf.sprintf "function '%s' has %d instructions (limit %d)"
-                        fsig.fname (hi - lo) !fn_size_limit)
-                   ~file:inst.origin_file ~line:inst.expanded_line
-                   ~source_line:inst.source_line
-                   ?func:(Some (write_header fsig))
-                   ~hint:"split the function, raise --fn-size-error N, or disable with --fn-size-error 0" ())
-          | false -> ());
+         let size = hi - lo in
+         if size > !fn_size_limit then begin
+           let inst = module_.insts.(lo) in
+           Trap.raise_report
+             (Trap.make Trap.Fn_size_limit_exceeded
+                ~message:
+                  (Printf.sprintf
+                     "fn-size-guard: error: function '%s' has %d instructions (limit %d; effective thresholds warn=%d/error=%d)"
+                     fsig.fname size !fn_size_limit !fn_size_warn
+                     !fn_size_limit)
+                ~file:inst.origin_file ~line:inst.expanded_line
+                ~source_line:inst.source_line
+                ?func:(Some (write_header fsig))
+                ~hint:"split the function into smaller units, or replace mechanical repetition with a loop or a shared helper" ())
+         end
+         else if size > !fn_size_warn then
+           Printf.eprintf
+             "fn-size-guard: warning: function '%s' has %d instructions (limit %d; effective thresholds warn=%d/error=%d); split the function into smaller units\n%!"
+             fsig.fname size !fn_size_warn !fn_size_warn !fn_size_limit;
          total := !total + verify_func module_ fsig
        end)
     module_.sigs;

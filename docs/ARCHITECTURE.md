@@ -37,7 +37,7 @@ sci 源码基本一致，但数值表（枚举、错误码、命令清单、stdl
 | `src/common/capability.zig` | `lib/capability.ml` | u16 掩码 12 位 + 20 行真值表数据驱动 |
 | `src/common/trap.zig` | `lib/trap.ml` | 63 陷阱名/码/解释文本 + TrapReport JSON |
 | `src/flattener/`（行分类/#def/宏/导入） | `lib/flattener.ml` | 导入展开（含 .sai/.sal 侧车）、禁用语法扫描、[MACRO]/EXPAND/[REP]/[IF]、#def 求值与折叠、@target 物化（native）、逐行分类 |
-| `src/referee/` + `src/verifier/`(~29k 行) | `lib/referee.ml` | 基本块数据流：入边掩码合并（Phi）+ 线性转移；ephemeral 标量、借用升级、气闸舱、transfer、原子序、fn-size 守卫(默认 1000000，--fn-size-error 0 可取消)、调用形状预检 |
+| `src/referee/` + `src/verifier/`(~29k 行) | `lib/referee.ml` | 基本块数据流：入边掩码合并（Phi）+ 线性转移；ephemeral 标量、借用升级、气闸舱、transfer、原子序、fn-size 守卫(sci 口径：2000 警告/5000 报错，不可取消，--fn-size-warn/--fn-size-error 可调阈值)、调用形状预检 |
 | `src/interp/` | `lib/interp.ml` | (block,offset) 内存 + overlay 值槽；别名算子按 lhs 跟踪类型分派；sa_fmt/sa_math/memcpy 家族/pthread(同步)/npm/handle 罐头内置 |
 | `src/emit_x86/`（asm 后端）+ `src/cli/build_asm_link.zig` | `lib/emit_asm.ml` | 当前唯一产品后端：Intel 语法自包含汇编，栈槽寄存器模型、256MiB 堆（SA_HEAP_BYTES 单点定义，size-class 核心分配器 + raw bump）、fallible 约定 eax=status/rdx=value |
 | `src/emit_js|emit_llvm_llvmc|emit_wasm|emit_c/` | `lib/emit_js.ml` 等桩 | deferred，响亮报错（ASM-only 方向） |

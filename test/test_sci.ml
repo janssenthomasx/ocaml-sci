@@ -25043,6 +25043,84 @@ let test_quic_dynamic_loader () =
     (Printf.sprintf "rc=%d out=[%s]" rc present)
 
 
+(* Fn-size guard sci policy (komodo relay 60217): warn >2000,
+   error >5000, no disable switch.  Arena exhaustion must print a
+   diagnostic to stderr instead of silently exiting 235. *)
+let test_fn_size_and_oom () =
+  check_int "fn-size default warn 2000" 2000 Compile.default_fn_size_warn;
+  check_int "fn-size default error 5000" 5000 Compile.default_fn_size_limit;
+  check "fn-size warn 0 rejected"
+    (try Compile.set_fn_size_warn 0; false
+     with Invalid_argument _ -> true);
+  check "fn-size error 0 rejected (no disable)"
+    (try Compile.set_fn_size_limit 0; false
+     with Invalid_argument _ -> true);
+  let chain n =
+    let b = Buffer.create (n * 20) in
+    Buffer.add_string b
+      "@main() -> i32:\nL_ENTRY:\n    x = 0 as i64\n";
+    for _ = 1 to n do
+      Buffer.add_string b "    x = add x, 1\n"
+    done;
+    Buffer.add_string b "    !x\n    return 0\n";
+    Buffer.contents b
+  in
+  expect_ok "fn-size warn band verifies (2100 chain)" (chain 2100);
+  expect_trap "fn-size error band rejected (5100 chain)" (chain 5100)
+    Trap.Fn_size_limit_exceeded;
+  (try
+     let src =
+       prog
+         "@main() -> i32:\n\
+          L_ENTRY:\n\
+          \    p = arena_alloc 536870912\n\
+          \    store p+0, 1 as u64\n\
+          \    !p\n\
+          \    return 0\n"
+     in
+     let m = Compile.load_source ~filename:"<oom>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     check "oom diagnostic emitted" (Util.contains asm ".Lsa_oom_die");
+     let dir =
+       let b = Filename.temp_file "oomasm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "oom.s" in
+     let opath = Filename.concat dir "oom.o" in
+     let bpath = Filename.concat dir "oom" in
+     let oc = open_out spath in
+     output_string oc asm;
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+     in
+     if build <> 0 then report "arena oom asm" false "as/ld failed"
+     else begin
+       let errpath = Filename.concat dir "err.txt" in
+       let codepath = Filename.concat dir "code.txt" in
+       ignore
+         (Sys.command
+            (Printf.sprintf "%s 2> %s; echo $? > %s"
+               (Filename.quote bpath) (Filename.quote errpath)
+               (Filename.quote codepath)));
+       let read_all p =
+         let ic = open_in p in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       in
+       let err = read_all errpath in
+       let code = String.trim (read_all codepath) in
+       report "arena oom asm diagnostic + exit 235"
+         (code = "235" && Util.contains err "out of memory"
+          && Util.contains err "arena exhausted")
+         (Printf.sprintf "code=%s err=[%s]" code err)
+     end
+   with e -> report "arena oom asm" false (Printexc.to_string e))
+
 let () =
   test_tui_pty ();
   test_shaped_profile ();
@@ -25134,5 +25212,6 @@ let () =
   test_http3_loopback ();
   test_dynamic_link ();
   test_quic_dynamic_loader ();
+  test_fn_size_and_oom ();
   Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed !skipped;
   if !failed > 0 then exit 1
