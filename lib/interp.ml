@@ -6576,17 +6576,24 @@ let http_retry_after_secs hdrs =
 let http_do_request req =
   if http_parse_url req.hr_url = None then http_do_request_once req
   else
+    (* Non-idempotent methods (POST=2, PATCH=6, CONNECT=9) are only
+       retried on 429/503, where the server explicitly signals the
+       request was not processed; other 5xx and transport errors may
+       have applied side effects and must not replay.  Idempotent
+       methods keep the full sci retry policy. *)
+    let idempotent = not (List.mem req.hr_method [ 2; 6; 9 ]) in
     let rec attempt n =
       match (try Ok (http_do_request_once req) with e -> Error e) with
       | Error e ->
-          if n < 5 then begin
+          if idempotent && n < 5 then begin
             Unix.sleepf (float_of_int (1 lsl min n 4));
             attempt (n + 1)
           end else raise e
       | Ok resp ->
           let retryable =
-            resp.hrp_status = 429
-            || (resp.hrp_status >= 500 && resp.hrp_status < 600)
+            resp.hrp_status = 429 || resp.hrp_status = 503
+            || (idempotent && resp.hrp_status >= 500
+                && resp.hrp_status < 600)
           in
           if retryable && n < 5 then begin
             let wait =

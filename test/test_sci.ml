@@ -13331,7 +13331,7 @@ def respond(c, status, body, extra=b''):
     c.sendall(b'HTTP/1.1 ' + status + b'\r\nContent-Length: ' +
               str(len(body)).encode() + b'\r\nConnection: close\r\n' +
               extra + b'\r\n' + body)
-for _ in range(5):
+for _ in range(6):
     c, _ = srv.accept(); c.settimeout(10)
     data = b''
     while b'\r\n\r\n' not in data:
@@ -13357,6 +13357,11 @@ for _ in range(5):
         respond(c, b'404 Not Found', b'nope')
     elif path == '/sse' and counts[path] == 1:
         respond(c, b'503 Service Unavailable', b'no')
+    elif path == '/sse500' and counts[path] == 1:
+        respond(c, b'500 Internal Server Error', b'no')
+    elif path == '/sse500':
+        body = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+        respond(c, b'200 OK', body, b'Content-Type: text/event-stream\r\n')
     elif path == '/sse':
         body = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
         respond(c, b'200 OK', body, b'Content-Type: text/event-stream\r\n')
@@ -13367,6 +13372,7 @@ let http_retry_src_template = {|
 @const FLAKY = utf8:"FLAKY_URL"
 @const MISSING = utf8:"MISSING_URL"
 @const SSE = utf8:"SSE_URL"
+@const SSE500 = utf8:"SSE500_URL"
 @const BODY = utf8:"{}"
 @const KEY = utf8:"secret"
 @extern sa_http_fetch_bytes(&url: ptr, url_len: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32
@@ -13396,6 +13402,8 @@ L_ENTRY:
     call @sa_print_bytes(&tp, tl)
     !tl
     !tp
+    r2 = call @sa_http_client_sse_turn(&SSE500, SSE500_LEN, &BODY, 2, &KEY, 6, 1, &tslot, &tlslot, &cslot, &clslot)
+    !r2
     !cslot
     !clslot
     !tslot
@@ -13426,6 +13434,7 @@ let test_http_retry () =
   let flaky = base ^ "/flaky" in
   let missing = base ^ "/missing" in
   let sse = base ^ "/sse" in
+  let sse500 = base ^ "/sse500" in
   let replace_all s pat rep =
     let buf = Buffer.create (String.length s) in
     let plen = String.length pat in
@@ -13442,9 +13451,11 @@ let test_http_retry () =
     http_retry_src_template
     |> (fun s -> replace_all s "FLAKY_URL" flaky)
     |> (fun s -> replace_all s "MISSING_URL" missing)
+    |> (fun s -> replace_all s "SSE500_URL" sse500)
     |> (fun s -> replace_all s "SSE_URL" sse)
     |> (fun s -> replace_all s "FLAKY_LEN" (string_of_int (String.length flaky)))
     |> (fun s -> replace_all s "MISSING_LEN" (string_of_int (String.length missing)))
+    |> (fun s -> replace_all s "SSE500_LEN" (string_of_int (String.length sse500)))
     |> (fun s -> replace_all s "SSE_LEN" (string_of_int (String.length sse)))
   in
   (try expect_run "http retry interp" src 0 "retry-oknopehi\nhi"
@@ -13458,7 +13469,7 @@ let test_http_retry () =
       close_in ic2; Buffer.contents b
     with _ -> ""
   in
-  report "http retry counts" (got = "/flaky=2\n/missing=1\n/sse=2\n")
+  report "http retry counts" (got = "/flaky=2\n/missing=1\n/sse=2\n/sse500=1\n")
     (Printf.sprintf "counts=[%s]" got);
   (* ASM twin: same source through emit_asm + as/ld against a fresh
      mock; retry wrapper must produce identical counts/output *)
@@ -13476,13 +13487,16 @@ let test_http_retry () =
      let flaky2 = base2 ^ "/flaky" in
      let missing2 = base2 ^ "/missing" in
      let sse2 = base2 ^ "/sse" in
+     let sse5002 = base2 ^ "/sse500" in
      let src2 =
        http_retry_src_template
        |> (fun s -> replace_all s "FLAKY_URL" flaky2)
        |> (fun s -> replace_all s "MISSING_URL" missing2)
+       |> (fun s -> replace_all s "SSE500_URL" sse5002)
        |> (fun s -> replace_all s "SSE_URL" sse2)
        |> (fun s -> replace_all s "FLAKY_LEN" (string_of_int (String.length flaky2)))
        |> (fun s -> replace_all s "MISSING_LEN" (string_of_int (String.length missing2)))
+       |> (fun s -> replace_all s "SSE500_LEN" (string_of_int (String.length sse5002)))
        |> (fun s -> replace_all s "SSE_LEN" (string_of_int (String.length sse2)))
      in
      let m = Compile.load_source ~filename:"<asm-retry>" src2 in
@@ -13518,7 +13532,7 @@ let test_http_retry () =
          with _ -> ""
        in
        report "http retry asm counts"
-         (got2 = "/flaky=2\n/missing=1\n/sse=2\n")
+         (got2 = "/flaky=2\n/missing=1\n/sse=2\n/sse500=1\n")
          (Printf.sprintf "counts=[%s]" got2)
      end;
      (try Unix.kill pid2 Sys.sigkill with _ -> ());

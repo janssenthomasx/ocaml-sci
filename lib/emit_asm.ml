@@ -21481,7 +21481,7 @@ let emit_builtins ~link m buf =
       e "    push rbx";
       e "    push r12";
       e "    push r13";
-      e "    sub rsp, 48";
+      e "    sub rsp, 64";
       e "    mov qword ptr [rsp], rdi";
       e "    mov qword ptr [rsp+8], rsi";
       e "    mov qword ptr [rsp+16], 0";
@@ -21495,6 +21495,8 @@ let emit_builtins ~link m buf =
       e "    add rdx, rcx";
       e "    cmp qword ptr [rdx+56], 0";
       e "    je .Lh_retry_once";
+      e "    mov rax, qword ptr [rdx]";
+      e "    mov qword ptr [rsp+48], rax";
       e "    mov rax, qword ptr [rdx+8]";
       e "    test rax, rax";
       e "    jz .Lh_retry_once";
@@ -21525,10 +21527,18 @@ let emit_builtins ~link m buf =
       e "    mov rax, qword ptr [rdx]";
       e "    cmp rax, 429";
       e "    je .Lh_retry_status";
+      e "    cmp rax, 503";
+      e "    je .Lh_retry_status";
       e "    cmp rax, 500";
       e "    jb .Lh_retry_done";
       e "    cmp rax, 600";
       e "    jae .Lh_retry_done";
+      e "    cmp qword ptr [rsp+48], 2";
+      e "    je .Lh_retry_done";
+      e "    cmp qword ptr [rsp+48], 6";
+      e "    je .Lh_retry_done";
+      e "    cmp qword ptr [rsp+48], 9";
+      e "    je .Lh_retry_done";
       e ".Lh_retry_status:";
       e "    cmp qword ptr [rsp+16], 5";
       e "    jae .Lh_retry_done";
@@ -21548,6 +21558,12 @@ let emit_builtins ~link m buf =
       e "    mov rax, rbx";
       e "    jmp .Lh_retry_wait";
       e ".Lh_retry_transport:";
+      e "    cmp qword ptr [rsp+48], 2";
+      e "    je .Lh_retry_fail";
+      e "    cmp qword ptr [rsp+48], 6";
+      e "    je .Lh_retry_fail";
+      e "    cmp qword ptr [rsp+48], 9";
+      e "    je .Lh_retry_fail";
       e "    cmp qword ptr [rsp+16], 5";
       e "    jae .Lh_retry_fail";
       e "    mov rcx, qword ptr [rsp+16]";
@@ -21575,7 +21591,7 @@ let emit_builtins ~link m buf =
       e ".Lh_retry_fail:";
       e "    mov eax, 2";
       e ".Lh_retry_out:";
-      e "    add rsp, 48";
+      e "    add rsp, 64";
       e "    pop r13";
       e "    pop r12";
       e "    pop rbx";
@@ -21583,7 +21599,7 @@ let emit_builtins ~link m buf =
       e ".Lh_retry_once:";
       e "    mov rdi, qword ptr [rsp]";
       e "    mov rsi, qword ptr [rsp+8]";
-      e "    add rsp, 48";
+      e "    add rsp, 64";
       e "    pop r13";
       e "    pop r12";
       e "    pop rbx";
