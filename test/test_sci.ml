@@ -17488,6 +17488,108 @@ let test_f4_bump_recycling () =
      end
    with e -> report "f4 bump recycling asm" false (Printexc.to_string e))
 
+
+(* pf buffer family (quic/dtls/tls/http2/ws/ssh JSON buffers):
+   descriptor + data move from raw bump to the core allocator and
+   buffer_free really releases both blocks.  ASM churn exceeds the
+   256MiB arena if freed buffers are not recycled. *)
+let test_pf_buffer_recycling () =
+  let src n =
+    prelude
+    ^ "@extern sa_std_tls_client_status_json(&out: ptr) -> i32\n\
+       @extern sa_std_tls_client_buffer_len(h: u64) -> u64\n\
+       @extern sa_std_tls_client_buffer_free(h: u64) -> i32\n\
+       @extern sa_std_ssh_buffer_free(h: u64) -> i32\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \032\032\032\032slot = stack_alloc 8
+       \032\032\032\032outslot = alloc 8\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032store slot+8, 0 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_H:\n\
+       \032\032\032\032i = load slot+0 as u64\n"
+    ^ Printf.sprintf "       done = uge i, %d\n" n
+    ^ "       br done -> L_M, L_B\n\
+       L_B:\n\
+       \032\032\032\032r = call @sa_std_tls_client_status_json(&outslot)\n\
+       \032\032\032\032h = load outslot+0 as u64\n\
+       \032\032\032\032l = call @sa_std_tls_client_buffer_len(h)\n\
+       \032\032\032\032f = call @sa_std_tls_client_buffer_free(h)\n\
+       \032\032\032\032bad = add r, f\n\
+       \032\032\032\032ok1 = eq l, 90\n\
+       \032\032\032\032ok2 = eq bad, 0\n\
+       \032\032\032\032both = and ok1, ok2\n\
+       \032\032\032\032br both -> L_OK1, L_ERR\n\
+       L_OK1:\n\
+       \032\032\032\032i2 = add i, 1\n\
+       \032\032\032\032store slot+0, i2 as u64\n\
+       \032\032\032\032!both\n\
+       \032\032\032\032!ok1\n\
+       \032\032\032\032!ok2\n\
+       \032\032\032\032!bad\n\
+       \032\032\032\032!f\n\
+       \032\032\032\032!l\n\
+       \032\032\032\032!h\n\
+       \032\032\032\032!r\n\
+       \032\032\032\032!i2\n\
+       \032\032\032\032!i\n\
+       \032\032\032\032!done\n\
+       \032\032\032\032jmp L_H\n\
+       L_M:\n\
+       \032\032\032\032!i\n\
+       \032\032\032\032!done\n\
+       \032\032\032\032r = call @sa_std_tls_client_status_json(&outslot)\n\
+       \032\032\032\032h = load outslot+0 as u64\n\
+       \032\032\032\032f = call @sa_std_tls_client_buffer_free(h)\n\
+       \032\032\032\032f2 = call @sa_std_tls_client_buffer_free(h)\n\
+       \032\032\032\032sf = call @sa_std_ssh_buffer_free(0)\n\
+       \032\032\032\032c1 = eq f, 0\n\
+       \032\032\032\032c2 = eq f2, -22\n\
+       \032\032\032\032c3 = eq sf, 2\n\
+       \032\032\032\032c4 = and c1, c2\n\
+       \032\032\032\032c5 = and c4, c3\n\
+       \032\032\032\032br c5 -> L_OK, L_ERR\n\
+       L_OK:\n\
+       \032\032\032\032call @sa_print_bytes(&OK_MSG, 3)\n\
+       \032\032\032\032return 0\n\
+       L_ERR:\n\
+       \032\032\032\032call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \032\032\032\032return 1\n"
+  in
+  expect_run "pf buffer recycling interp" (src 1000) 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" (src 1500000) in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "pfasm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "pf.s" in
+     let opath = Filename.concat dir "pf.o" in
+     let bpath = Filename.concat dir "pf" in
+     let outpath = Filename.concat dir "out" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s"
+            opath spath bpath opath bpath outpath)
+     in
+     let out =
+       try
+         let ic = open_in outpath in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "pf buffer recycling asm" (build = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" build out)
+   with e -> report "pf buffer recycling asm" false (Printexc.to_string e))
+
 (* Allocator hardening probes (audit 60658): meta state table +
    safe-linking + whole-class zeroing.  ASM-only: the interp block
    model has no freelist to poison and frees whole blocks. *)
@@ -28191,6 +28293,7 @@ let () =
   test_tls_shaped_timeout ();
   test_tls_shaped_mtls ();
   test_f4_bump_recycling ();
+  test_pf_buffer_recycling ();
   test_heap_meta_hardening ();
   test_cons_heap ();
   test_arena_alloc ();
