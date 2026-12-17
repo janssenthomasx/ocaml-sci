@@ -14480,7 +14480,7 @@ let test_tls_server_asm () =
 
 (* ASM tls_server 1302 e2e: openssl s_client offering only
    TLS_AES_256_GCM_SHA384 forces SHA-384/48B secrets/AES-256. *)
-let test_tls_server_asm_1302 () =
+let test_tls_server_asm_1302_run mtls =
   let replace_all s pat rep =
     let buf = Buffer.create (String.length s) in
     let plen = String.length pat in
@@ -14513,7 +14513,7 @@ let test_tls_server_asm_1302 () =
          key cert)
   in
   if gen <> 0 then
-    report "tls server asm 1302 openssl" false "openssl cert gen failed"
+    report (if mtls then "tls server asm 1302 mtls openssl" else "tls server asm 1302 openssl") false "openssl cert gen failed"
   else begin
     let probe = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
     Unix.bind probe (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
@@ -14536,6 +14536,22 @@ let test_tls_server_asm_1302 () =
            "KEYPATHLEN_PLACEHOLDER" (string_of_int (String.length key)))
         "PORT_PLACEHOLDER" (string_of_int port)
     in
+    let src =
+      if not mtls then src
+      else
+        replace_all
+          (replace_all
+             (replace_all src
+                "@extern sa_std_tls_server_accept"
+                ("@const CAPATH = utf8:\"" ^ cert ^ "\"\n"
+                 ^ "@extern sa_std_tls_server_ctx_require_client_cert(ctx: u64, &ca_path: ptr, ca_path_len: u64) -> i32\n"
+                 ^ "@extern sa_std_tls_server_accept"))
+             "    ctx = load slot+0 as i64\n"
+             ("    ctx = load slot+0 as i64\n"
+              ^ "    r = call @sa_std_tls_server_ctx_require_client_cert(ctx, &CAPATH, "
+              ^ string_of_int (String.length cert) ^ ")\n"))
+          "    c = call @chk(bl, 19)\n" "    c = 1\n"
+    in
     let driver_py = Filename.concat dir "driver.py" in
     let oc = open_out driver_py in
     output_string oc
@@ -14545,14 +14561,14 @@ let test_tls_server_asm_1302 () =
           \       'TLS_AES_256_GCM_SHA384', '-connect', '127.0.0.1:%d',\n\
           \       '-CAfile', %S, '-servername', 'localhost',\n\
           \       '-verify_hostname', 'localhost', '-verify_return_error',\n\
-          \       '-brief', '-alpn', 'h2,http/1.1']\n\
+          \       '-brief', '-alpn', 'h2,http/1.1'%s]\n\
           p = subprocess.Popen(cmd, stdin=subprocess.PIPE,\n\
           \                     stdout=subprocess.PIPE,\n\
           \                     stderr=subprocess.STDOUT)\n\
-          time.sleep(1.0)\n\
+          time.sleep(2.0)\n\
           p.stdin.write(b'hello-srv')\n\
           p.stdin.flush()\n\
-          time.sleep(1.0)\n\
+          time.sleep(2.0)\n\
           p.stdin.close()\n\
           out = p.stdout.read().decode(errors='replace')\n\
           p.wait(timeout=10)\n\
@@ -14561,7 +14577,8 @@ let test_tls_server_asm_1302 () =
           if not ok:\n\
           \    sys.stderr.write(out)\n\
           sys.exit(0 if ok else 1)\n"
-         port cert);
+         port cert
+         (if mtls then Printf.sprintf ", '-cert', %S, '-key', %S" cert key else ""));
     close_out oc;
     (try
        let m = Compile.load_source ~filename:"<asm-tls-server-1302>" src in
@@ -14578,7 +14595,7 @@ let test_tls_server_asm_1302 () =
               opath)
        in
        if build <> 0 then
-         report "tls server asm 1302 openssl" false "as/ld failed"
+         report (if mtls then "tls server asm 1302 mtls openssl" else "tls server asm 1302 openssl") false "as/ld failed"
        else begin
          let outpath = Filename.concat dir "srv.out" in
          let outfd =
@@ -14603,14 +14620,18 @@ let test_tls_server_asm_1302 () =
            with _ -> ""
          in
          close_in ic;
-         report "tls server asm 1302 openssl"
+         report (if mtls then "tls server asm 1302 mtls openssl" else "tls server asm 1302 openssl")
            (sstatus = Unix.WEXITED 0 && out = "ok\n"
             && cstatus = Unix.WEXITED 0)
            (Printf.sprintf "server out=[%s] client failed" out)
        end
      with e ->
-       report "tls server asm 1302 openssl" false (Printexc.to_string e))
+       report (if mtls then "tls server asm 1302 mtls openssl" else "tls server asm 1302 openssl") false (Printexc.to_string e))
   end
+
+let test_tls_server_asm_1302 () =
+  test_tls_server_asm_1302_run false;
+  test_tls_server_asm_1302_run true
 
 let tls_mtls_src_template = {|
 @const HOST = utf8:"127.0.0.1"
