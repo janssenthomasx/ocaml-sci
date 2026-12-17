@@ -171,11 +171,11 @@ uSockets BoringSSL 默认 ClientHello。双路（interp+ASM）同语义：
   ASM emit_asm.ml 原生 ML-KEM-768 核（Keccak/SHAKE/NTT/K-PKE/
   FO 解封装，含 section 7 ek 模数/dk 哈希检查双路）；
   secret = MLKEM ss || x25519 ss；bun/BoringSSL 服务端双路
-  对测 echo 通，SH 选 11ec 1120B）。HRR：interp 已支持重试（selected_group P-256 share 生成 +
+  对测 echo 通，SH 选 11ec 1120B）。HRR：双路已支持重试（selected_group P-256 share 生成 +
 cookie 回显 + message_hash 合成 transcript，openssl
--groups secp256r1 -ciphersuites CHACHA 强制对测通）；
-ASM HRR 待跟进。P-384/P-521/x448/ffdhe selected_group
-interp 诚实 -1。
+-groups secp256r1 -ciphersuites CHACHA 强制对测双路通；
+ASM shaped suites 映射 1303 不再丢弃）。
+P-384/P-521/x448/ffdhe selected_group 双路诚实 -1。
 - sigalgs 0403,0804,0401,0503,0805,0501,0806,0601,0807,0603,0201
 - ALPN http/1.1 only；supported_versions 只 offer 0304
   （Bun 还 offer 0303，JA3/JA4 不受影响）

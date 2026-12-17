@@ -15628,7 +15628,7 @@ L_BAD:
     return 1
 |}
 
-let test_tls_hrr_interp () =
+let test_tls_hrr () =
   (* shaped chrome advertises P-256 without a share; openssl
      restricted to secp256r1 + chacha must HRR, then negotiate
      1303 over the P-256 share from ClientHello2 *)
@@ -15733,6 +15733,33 @@ let test_tls_hrr_interp () =
     in
     (try expect_run "tls hrr interp" src 0 "depahs-olleh\nok\n"
      with e -> report "tls hrr interp" false (Printexc.to_string e));
+    (try
+       let m = Compile.load_source ~filename:"<hrr-asm>" src in
+       ignore (Compile.verify m);
+       let spath = Filename.concat dir "hrr.s" in
+       let opath = Filename.concat dir "hrr.o" in
+       let bpath = Filename.concat dir "hrr.bin" in
+       let oc = open_out spath in
+       output_string oc (Emit_asm.emit_asm m);
+       close_out oc;
+       let build =
+         Sys.command
+           (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+              opath)
+       in
+       if build <> 0 then report "tls hrr asm" false "as/ld failed"
+       else begin
+         let ic2 = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+         let buf = Buffer.create 64 in
+         (try while true do Buffer.add_channel buf ic2 128 done
+          with End_of_file -> ());
+         let status = Unix.close_process_in ic2 in
+         let code = match status with Unix.WEXITED c -> c | _ -> -1 in
+         report "tls hrr asm"
+           (code = 0 && Buffer.contents buf = "depahs-olleh\nok\n")
+           (Printf.sprintf "code=%d out=[%s]" code (Buffer.contents buf))
+       end
+     with e -> report "tls hrr asm" false (Printexc.to_string e));
     (try Unix.kill pid Sys.sigkill with _ -> ());
     (try ignore (Unix.waitpid [] pid) with _ -> ())
   end
@@ -22643,7 +22670,7 @@ let () =
   test_tls_client_1302 ();
   test_chacha_vectors ();
   test_tls_client_1303 ();
-  test_tls_hrr_interp ();
+  test_tls_hrr ();
   test_wss_client ();
   test_tls_server ();
   test_tls_server_asm ();
