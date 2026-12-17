@@ -108219,6 +108219,7 @@ end;
     e "    jnz .Lssh_handle";
     e "    xor eax, eax";
     e "    ret";
+    if not dynamic then begin
     e "sa_ts_available:";
     e "    xor eax, eax";
     e "    ret";
@@ -108454,6 +108455,7 @@ end;
     e "    jmp .Lts_handle";
     e "sa_ts_tree_edit:";
     e "    jmp .Lts_handle";
+    end;
     e "    # JSON makers";
     if not dynamic then begin
     e "sa_std_quic_capabilities_json:";
@@ -119637,7 +119639,22 @@ end;
      && List.exists (fun n -> declared n && not (defined n))
           [ "sa_keyring_available"; "sa_keyring_set"; "sa_keyring_get";
             "sa_keyring_remove"; "sa_std_quic_supported";
-            "sa_std_http3_supported"; "sa_std_quic_capabilities_json" ]
+            "sa_std_http3_supported"; "sa_std_quic_capabilities_json";
+            "sa_ts_available"; "sa_ts_parser_new"; "sa_ts_parser_free";
+            "sa_ts_parser_set_language"; "sa_ts_parse"; "sa_ts_tree_free";
+            "sa_ts_tree_root"; "sa_ts_tree_sexp"; "sa_ts_node_free";
+            "sa_ts_node_type"; "sa_ts_node_text"; "sa_ts_node_byte_range";
+            "sa_ts_node_child_count"; "sa_ts_node_named_child_count";
+            "sa_ts_node_child"; "sa_ts_node_child_by_field";
+            "sa_ts_node_parent"; "sa_ts_node_is_named";
+            "sa_ts_node_is_missing"; "sa_ts_node_has_error";
+            "sa_ts_node_start_point"; "sa_ts_node_end_point";
+            "sa_ts_query_new"; "sa_ts_query_free";
+            "sa_ts_query_pattern_count"; "sa_ts_query_capture_count";
+            "sa_ts_query_capture_name"; "sa_ts_query_cursor_new";
+            "sa_ts_query_cursor_free"; "sa_ts_query_exec";
+            "sa_ts_query_next_match"; "sa_ts_query_match_capture";
+            "sa_ts_tree_edit"; "sa_ts_parse_incremental" ]
   then Dyn_loader_asm.emit_dl_streq e;
   if dynamic
      && List.exists (fun n -> declared n && not (defined n))
@@ -119649,6 +119666,24 @@ end;
           [ "sa_std_quic_supported"; "sa_std_http3_supported";
             "sa_std_quic_capabilities_json" ]
   then Dyn_loader_asm.emit_quic_dynamic e;
+  if dynamic
+     && List.exists (fun n -> declared n && not (defined n))
+          [ "sa_ts_available"; "sa_ts_parser_new"; "sa_ts_parser_free";
+            "sa_ts_parser_set_language"; "sa_ts_parse"; "sa_ts_tree_free";
+            "sa_ts_tree_root"; "sa_ts_tree_sexp"; "sa_ts_node_free";
+            "sa_ts_node_type"; "sa_ts_node_text"; "sa_ts_node_byte_range";
+            "sa_ts_node_child_count"; "sa_ts_node_named_child_count";
+            "sa_ts_node_child"; "sa_ts_node_child_by_field";
+            "sa_ts_node_parent"; "sa_ts_node_is_named";
+            "sa_ts_node_is_missing"; "sa_ts_node_has_error";
+            "sa_ts_node_start_point"; "sa_ts_node_end_point";
+            "sa_ts_query_new"; "sa_ts_query_free";
+            "sa_ts_query_pattern_count"; "sa_ts_query_capture_count";
+            "sa_ts_query_capture_name"; "sa_ts_query_cursor_new";
+            "sa_ts_query_cursor_free"; "sa_ts_query_exec";
+            "sa_ts_query_next_match"; "sa_ts_query_match_capture";
+            "sa_ts_tree_edit"; "sa_ts_parse_incremental" ]
+  then Dyn_loader_asm.emit_ts_dynamic e;
   if List.exists (fun n -> declared n && not (defined n))
        [ "sa_bcrypt_hash"; "sa_bcrypt_verify"; "sa_std_ssh_auth_keyfile"; "sa_keyring_available";
          "sa_keyring_set"; "sa_keyring_get"; "sa_keyring_remove" ]
@@ -129266,6 +129301,7 @@ let emit_asm ?(link = Static) m =
   if dynamic then e "sa_kr_state: .skip 64";
   if dynamic then e "sa_quic_state: .skip 1664";
   if dynamic then e "sa_quic_syms: .skip 488";
+  if dynamic then e "sa_ts_state: .skip 384";
   e "sa_pg_conns: .skip 4096";
   e "sa_pg_fields: .skip 10240";
   e "sa_pg_cells: .skip 131072";

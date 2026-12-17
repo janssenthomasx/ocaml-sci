@@ -24144,6 +24144,353 @@ L_N:
     return 1
 |}) 0
       "ok\n";
+    (* U4a: same batch-A surface as dynamic ASM against the fake
+       fixture; missing dir keeps probe semantics; a core missing
+       ts_tree_edit reports available=0 (33 symbols all-or-nothing).
+       Static ASM keeps the probe and carries no loader state. *)
+    let ts_dyn_src = {|@extern sa_ts_available() -> u32
+@extern sa_ts_parser_new(&out: ptr) -> i32
+@extern sa_ts_parser_free(h: u64) -> i32
+@extern sa_ts_parser_set_language(h: u64, &name: ptr, n: u64) -> i32
+@extern sa_ts_parse(h: u64, &src: ptr, n: u64, &out: ptr) -> i32
+@extern sa_ts_tree_free(h: u64) -> i32
+@extern sa_ts_tree_root(h: u64, &out: ptr) -> i32
+@extern sa_ts_tree_sexp(h: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_ts_node_free(h: u64) -> i32
+@extern sa_ts_node_type(h: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_ts_node_text(h: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32
+@extern sa_ts_node_byte_range(h: u64, &a: ptr, &b: ptr) -> i32
+@extern sa_ts_node_child_count(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_named_child_count(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_child(h: u64, i: u32, named: u32, &out: ptr) -> i32
+@extern sa_ts_node_child_by_field(h: u64, &f: ptr, n: u64, &out: ptr) -> i32
+@extern sa_ts_node_parent(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_is_named(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_is_missing(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_has_error(h: u64, &out: ptr) -> i32
+@extern sa_ts_node_start_point(h: u64, &a: ptr, &b: ptr) -> i32
+@extern sa_ts_node_end_point(h: u64, &a: ptr, &b: ptr) -> i32
+@const LANG = utf8:"typescript"
+@const COBOL = utf8:"cobol"
+@const OLD = utf8:"oldabi"
+@const BAD = utf8:"bad-name!"
+@const SRC = utf8:"function add(a) { return a; }"
+@const FIELD = utf8:"name"
+@const NOFIELD = utf8:"zzz"
+@chk(v: i64, want: i64) -> i64:
+L_E:
+    ok = eq v, want
+    !v
+    !want
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 1
+L_N:
+    !ok
+    return 0
+@main() -> i32:
+L_E:
+    cnt = 0 as i64
+    buf = stack_alloc 256
+    slot = stack_alloc 8
+    slot2 = stack_alloc 8
+    v = call @sa_ts_available()
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_new(&slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    p = load slot+0 as i64
+    v = call @sa_ts_parse(p, &SRC, 29, &slot)
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_set_language(p, &LANG, 10)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_set_language(p, &COBOL, 5)
+    c = call @chk(v, 3)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_set_language(p, &OLD, 6)
+    c = call @chk(v, 8)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_set_language(p, &BAD, 9)
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_set_language(0, &LANG, 10)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parse(p, &SRC, 29, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    t = load slot+0 as i64
+    v = call @sa_ts_tree_root(t, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    root = load slot+0 as i64
+    v = call @sa_ts_node_type(root, &buf, 256, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 7)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load buf+0 as u8
+    c = call @chk(v, 112)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_named_child_count(root, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_child(root, 0, 1, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    fn = load slot+0 as i64
+    v = call @sa_ts_node_child_by_field(fn, &FIELD, 4, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    idn = load slot+0 as i64
+    v = call @sa_ts_node_text(idn, &buf, 256, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 3)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_byte_range(idn, &slot, &slot2)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 9)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as u32
+    c = call @chk(v, 12)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_child_by_field(fn, &NOFIELD, 3, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_parent(idn, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    par = load slot+0 as i64
+    v = call @sa_ts_node_parent(root, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_is_named(idn, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 1)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_has_error(root, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot+0 as u32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_start_point(idn, &slot, &slot2)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as u32
+    c = call @chk(v, 9)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_end_point(idn, &slot, &slot2)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load slot2+0 as u32
+    c = call @chk(v, 12)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_tree_sexp(t, &buf, 256, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load buf+0 as u8
+    c = call @chk(v, 40)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_child_count(root, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_is_missing(idn, &slot)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_free(idn)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_type(idn, &buf, 256, &slot)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_tree_free(t)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_node_type(root, &buf, 256, &slot)
+    c = call @chk(v, 2)
+    cnt = add cnt, c
+    !c
+    !v
+    v = call @sa_ts_parser_free(p)
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    !par
+    !fn
+    !root
+    !t
+    !p
+    !buf
+    !slot
+    !slot2
+    done = eq cnt, 44
+    !cnt
+    br done -> L_OK, L_BAD
+L_OK:
+    !done
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    !done
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|} in
+    let m = Compile.load_source ~filename:"<ts-dyn>" (prog ts_dyn_src) in
+    ignore (Compile.verify m);
+    check "ts dyn static no loader state"
+      (not (Util.contains (Emit_asm.emit_asm m) "sa_ts_state"));
+    let spath = Filename.concat dir "ts.s" in
+    let oc = open_out spath in
+    output_string oc (Emit_asm.emit_asm ~link:Emit_asm.Dynamic m);
+    close_out oc;
+    let omit = Filename.concat dir "omit" in
+    Unix.mkdir omit 0o755;
+    let omit_built =
+      Sys.command
+        (Printf.sprintf
+           "cc -shared -fPIC -DFAKE_OMIT_TREE_EDIT -o %s/libtree-sitter.so %s 2>/dev/null"
+           omit c_path)
+      = 0
+    in
+    let ts_run env out =
+      Sys.command
+        (Printf.sprintf
+           "as -o %s %s && ld -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -o %s %s -lc && SA_TREE_SITTER_DIR=%s %s > %s"
+           (Filename.quote (Filename.concat dir "ts.o"))
+           (Filename.quote spath)
+           (Filename.quote (Filename.concat dir "ts"))
+           (Filename.quote (Filename.concat dir "ts.o"))
+           env
+           (Filename.quote (Filename.concat dir "ts"))
+           (Filename.quote (Filename.concat dir out)))
+    in
+    let ts_read out =
+      try
+        let ic = open_in (Filename.concat dir out) in
+        let b = really_input_string ic (in_channel_length ic) in
+        close_in ic; b
+      with _ -> ""
+    in
+    let rc = ts_run (Filename.quote dir) "ts.out" in
+    report "tree-sitter dynamic asm batch A fake lib"
+      (rc = 0 && ts_read "ts.out" = "ok\n")
+      (Printf.sprintf "rc=%d out=[%s]" rc (ts_read "ts.out"));
+    let rc = ts_run "/nonexistent-bear-ts" "ts-missing.out" in
+    report "tree-sitter dynamic asm missing dir probe"
+      (rc <> 0 && ts_read "ts-missing.out" = "err\n")
+      (Printf.sprintf "rc=%d out=[%s]" rc (ts_read "ts-missing.out"));
+    if omit_built then begin
+      let rc = ts_run (Filename.quote omit) "ts-omit.out" in
+      report "tree-sitter dynamic asm omit symbol unavailable"
+        (rc <> 0 && ts_read "ts-omit.out" = "err\n")
+        (Printf.sprintf "rc=%d out=[%s]" rc (ts_read "ts-omit.out"))
+    end;
     Unix.putenv "SA_TREE_SITTER_DIR" "/nonexistent-bear-ts";
     expect_run "tree-sitter interp absent after fixture"
       (prog
