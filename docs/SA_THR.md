@@ -51,3 +51,25 @@ S1 note: the TCB page is intentionally not unmapped on join/detach
 so a second claim reads the claim word and returns -EINVAL instead
 of dereferencing freed memory; cost is one page per created thread.
 A registry that reclaims TCB pages is a later unit.
+
+## S2 (landed)
+
+- sa_thr_mutex_init(m) / sa_thr_cond_init(c) -> i32: zero 32B block
+  (zeroed block is already initialized). Null -> -EINVAL.
+- sa_thr_mutex_lock(m) -> i32: futex three-state, blocks.
+  Non-recursive; self-relock deadlocks (try_lock is the probe).
+- sa_thr_mutex_try_lock(m) -> i32: 0 or -EBUSY (-16).
+- sa_thr_mutex_unlock(m) -> i32: wakes one waiter. Unlock by
+  non-owner is undefined (caller wrapper checks owner).
+- sa_thr_mutex_owner(m) -> u64: holder tid, 0 when free.
+- sa_thr_cond_wait(c, m, timeout_ms: i64) -> i32: atomically
+  releases m and waits; reacquires m before returning, including on
+  timeout (-ETIMEDOUT -110). timeout_ms -1 waits forever, 0 returns
+  -ETIMEDOUT after release/reacquire. Spurious wakeups allowed;
+  loop on predicate. Caller must hold m (wrapper checks owner).
+- sa_thr_cond_signal(c) / sa_thr_cond_broadcast(c) -> i32: wake
+  one / all; need not hold m.
+- Mutex/cond work in dynamic mode too (futex + gettid, no FS).
+  Interp synchronous model: lock of held mutex returns -EBUSY
+  instead of blocking; cond_wait unlocks, returns -ETIMEDOUT for
+  finite timeout (0 spurious for infinite), relocks.

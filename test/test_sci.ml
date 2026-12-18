@@ -29694,6 +29694,193 @@ let test_thr_s1 () =
    with e -> report "sa_thr s1 asm" false (Printexc.to_string e))
 
 
+let test_thr_s2 () =
+  let externs =
+    "@extern sa_thr_create(*entry: ptr, arg: u64, stack_bytes: u64, &out: ptr) -> i32\n\
+     @extern sa_thr_join(handle: u64, &out: ptr) -> i32\n\
+     @extern sa_thr_self_id() -> u64\n\
+     @extern sa_thr_mutex_init(&m: ptr) -> i32\n\
+     @extern sa_thr_mutex_lock(&m: ptr) -> i32\n\
+     @extern sa_thr_mutex_try_lock(&m: ptr) -> i32\n\
+     @extern sa_thr_mutex_unlock(&m: ptr) -> i32\n\
+     @extern sa_thr_mutex_owner(&m: ptr) -> u64\n\
+     @extern sa_thr_cond_init(&c: ptr) -> i32\n\
+     @extern sa_thr_cond_wait(&c: ptr, &m: ptr, timeout_ms: i64) -> i32\n\
+     @extern sa_thr_cond_signal(&c: ptr) -> i32\n\
+     @extern sa_thr_cond_broadcast(&c: ptr) -> i32\n"
+  in
+  let spawn =
+    "     @ffi_wrapper spawn_thr(&blk: ptr, &slot: ptr, stack: u64) -> i32:\nL_E:\n\
+    \    vt = &WORKER_VT\n\
+    \    fn = load vt+0 as ptr\n\
+    \    safe = assume_safe fn\n\
+    \    c = call @sa_thr_create(*safe, blk, stack, &slot)\n\
+    \    !safe\n    !fn\n    !vt\n    !blk\n    !slot\n    !stack\n\
+    \    return c\n"
+  in
+  let src = prelude ^ externs ^
+    "     @const WORKER_VT = vtable { call = @worker }\n\
+     @worker(&blk: ptr) -> u64:\nL_E:\n\
+    \    mtx = ptr_add blk, 32\n\
+    \    cnd = ptr_add blk, 64\n\
+    \    i = 0 as i64\n\
+     L_LOOP:\n\
+    \    r = call @sa_thr_mutex_lock(&mtx)\n    !r\n\
+    \    v = load blk+0 as u64\n\
+    \    v = add v, 1\n\
+    \    store blk+0, v as u64\n    !v\n\
+    \    r = call @sa_thr_mutex_unlock(&mtx)\n    !r\n\
+    \    i = add i, 1\n\
+    \    more = lt i, 10000\n\
+    \    br more -> L_LOOP, L_DONE\n\
+     L_DONE:\n\
+    \    !more\n    !i\n\
+    \    r = call @sa_thr_mutex_lock(&mtx)\n    !r\n\
+    \    w = call @sa_thr_cond_wait(&cnd, &mtx, 50)\n\
+    \    store blk+96, w as i64\n    !w\n\
+    \    r = call @sa_thr_mutex_unlock(&mtx)\n    !r\n\
+    \    !mtx\n    !cnd\n    !blk\n\
+    \    return 7\n" ^ spawn ^
+    "     @main() -> i32:\nL_E:\n\
+    \    blk = alloc 128\n\
+    \    store blk+0, 0 as u64\n\
+    \    mtx = ptr_add blk, 32\n\
+    \    cnd = ptr_add blk, 64\n\
+    \    r1 = call @sa_thr_mutex_init(&mtx)\n\
+    \    r2 = call @sa_thr_cond_init(&cnd)\n\
+    \    r3 = call @sa_thr_mutex_lock(&mtx)\n\
+    \    try1 = call @sa_thr_mutex_try_lock(&mtx)\n\
+    \    own1 = call @sa_thr_mutex_owner(&mtx)\n\
+    \    mtid = call @sa_thr_self_id()\n\
+    \    own_ok = eq own1, mtid\n\
+    \    r4 = call @sa_thr_mutex_unlock(&mtx)\n\
+    \    own0 = call @sa_thr_mutex_owner(&mtx)\n\
+    \    slot1 = alloc 8\n    slot2 = alloc 8\n\
+    \    res1 = alloc 8\n    res2 = alloc 8\n\
+    \    c1 = call @spawn_thr(&blk, &slot1, 0)\n\
+    \    c2 = call @spawn_thr(&blk, &slot2, 0)\n\
+    \    h1 = load slot1+0 as u64\n\
+    \    h2 = load slot2+0 as u64\n\
+    \    j1 = call @sa_thr_join(h1, &res1)\n\
+    \    j2 = call @sa_thr_join(h2, &res2)\n\
+    \    sig = call @sa_thr_cond_signal(&cnd)\n\
+    \    bcast = call @sa_thr_cond_broadcast(&cnd)\n\
+    \    cnt = load blk+0 as u64\n\
+    \    wres = load blk+96 as i64\n\
+    \    v1 = load res1+0 as u64\n\
+    \    v2 = load res2+0 as u64\n\
+    \    t = add r1, r2\n\
+    \    t = add t, r3\n\
+    \    t = sub t, try1\n\
+    \    t = add t, own_ok\n\
+    \    t = add t, r4\n\
+    \    t = add t, own0\n\
+    \    t = add t, c1\n\
+    \    t = add t, c2\n\
+    \    t = add t, j1\n\
+    \    t = add t, j2\n\
+    \    t = add t, sig\n\
+    \    t = add t, bcast\n\
+    \    t = add t, cnt\n\
+    \    t = sub t, wres\n\
+    \    t = add t, v1\n\
+    \    t = add t, v2\n\
+    \    good = eq t, 20141\n\
+    \    !r1\n    !r2\n    !r3\n    !try1\n    !own1\n    !mtid\n    !own_ok\n    !r4\n\
+    \    !own0\n    !c1\n    !c2\n    !h1\n    !h2\n    !j1\n    !j2\n    !sig\n    !bcast\n\
+    \    !cnt\n    !wres\n    !v1\n    !v2\n    !t\n    !mtx\n    !cnd\n    !blk\n\
+    \    !slot1\n    !slot2\n    !res1\n    !res2\n\
+    \    br good -> L_Y, L_N\n\
+     L_Y:\n    !good\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !good\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "sa_thr s2 mutex cond interp" src 0 "ok\n";
+  let asm_run name src =
+    try
+      let m = Compile.load_source ~filename:"<test>" src in
+      ignore (Compile.verify m);
+      let asm = Emit_asm.emit_asm m in
+      let dir =
+        let base = Filename.temp_file "ocaml_sci_thr2_" "" in
+        (try Sys.remove base with _ -> ());
+        Unix.mkdir base 0o755; base
+      in
+      let spath = Filename.concat dir "thr.s" in
+      let opath = Filename.concat dir "thr.o" in
+      let bpath = Filename.concat dir "thr" in
+      let oc = open_out spath in output_string oc asm; close_out oc;
+      let code = Sys.command
+        (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+           opath spath bpath opath bpath bpath) in
+      let out =
+        try let ic = open_in (bpath ^ ".out") in
+          let s = really_input_string ic (in_channel_length ic) in
+          close_in ic; s
+        with _ -> ""
+      in
+      report name (code = 0 && out = "ok\n")
+        (Printf.sprintf "code=%d out=[%s]" code out)
+    with e -> report name false (Printexc.to_string e)
+  in
+  asm_run "sa_thr s2 mutex cond asm" src;
+  let pingpong = prelude ^ externs ^
+    "     @const WORKER_VT = vtable { call = @worker }\n\
+     @worker(&blk: ptr) -> u64:\nL_E:\n\
+    \    mtx = ptr_add blk, 32\n\
+    \    cnd = ptr_add blk, 64\n\
+    \    r = call @sa_thr_mutex_lock(&mtx)\n    !r\n\
+     L_WAIT:\n\
+    \    pred = load blk+0 as u64\n\
+    \    ready = eq pred, 1\n\
+    \    br ready -> L_GO, L_SLEEP\n\
+     L_SLEEP:\n\
+    \    !ready\n    !pred\n\
+    \    w = call @sa_thr_cond_wait(&cnd, &mtx, -1)\n    !w\n\
+    \    jmp L_WAIT\n\
+     L_GO:\n\
+    \    !ready\n    !pred\n\
+    \    store blk+0, 2 as u64\n\
+    \    r = call @sa_thr_cond_signal(&cnd)\n    !r\n\
+    \    r = call @sa_thr_mutex_unlock(&mtx)\n    !r\n\
+    \    !mtx\n    !cnd\n    !blk\n\
+    \    return 9\n" ^ spawn ^
+    "     @main() -> i32:\nL_E:\n\
+    \    blk = alloc 128\n\
+    \    store blk+0, 0 as u64\n\
+    \    mtx = ptr_add blk, 32\n\
+    \    cnd = ptr_add blk, 64\n\
+    \    r = call @sa_thr_mutex_init(&mtx)\n    !r\n\
+    \    r = call @sa_thr_cond_init(&cnd)\n    !r\n\
+    \    slot = alloc 8\n    res = alloc 8\n\
+    \    c = call @spawn_thr(&blk, &slot, 0)\n    !c\n\
+    \    h = load slot+0 as u64\n\
+    \    r = call @sa_thr_mutex_lock(&mtx)\n    !r\n\
+    \    store blk+0, 1 as u64\n\
+    \    r = call @sa_thr_cond_signal(&cnd)\n    !r\n\
+    \    r = call @sa_thr_mutex_unlock(&mtx)\n    !r\n\
+    \    r = call @sa_thr_mutex_lock(&mtx)\n    !r\n\
+     L_WAIT:\n\
+    \    pred = load blk+0 as u64\n\
+    \    done = eq pred, 2\n\
+    \    br done -> L_GO, L_SLEEP\n\
+     L_SLEEP:\n\
+    \    !done\n    !pred\n\
+    \    w = call @sa_thr_cond_wait(&cnd, &mtx, -1)\n    !w\n\
+    \    jmp L_WAIT\n\
+     L_GO:\n\
+    \    !done\n    !pred\n\
+    \    r = call @sa_thr_mutex_unlock(&mtx)\n    !r\n\
+    \    j = call @sa_thr_join(h, &res)\n    !j\n\
+    \    v = load res+0 as u64\n\
+    \    good = eq v, 9\n\
+    \    !v\n    !h\n    !mtx\n    !cnd\n    !blk\n    !slot\n    !res\n\
+    \    br good -> L_Y, L_N\n\
+     L_Y:\n    !good\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !good\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  asm_run "sa_thr s2 cond pingpong asm" pingpong
+
+
 let () =
   test_tui_pty ();
   test_shaped_profile ();
@@ -29753,6 +29940,7 @@ let () =
   test_asm_e2e ();
   test_atomic_lowering ();
   test_thr_s1 ();
+  test_thr_s2 ();
   test_sigpipe_asm ();
   test_pg ();
   test_mysql ();

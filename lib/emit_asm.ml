@@ -1081,6 +1081,10 @@ let builtin_externs =
     "sa_thr_create"; "sa_thr_join"; "sa_thr_detach"; "sa_thr_exit";
     "sa_thr_self_id"; "sa_thr_yield"; "sa_thr_tls_get"; "sa_thr_tls_set";
     "sa_thr_after_fork_child";
+    "sa_thr_mutex_init"; "sa_thr_mutex_lock"; "sa_thr_mutex_try_lock";
+    "sa_thr_mutex_unlock"; "sa_thr_mutex_owner";
+    "sa_thr_cond_init"; "sa_thr_cond_wait"; "sa_thr_cond_signal";
+    "sa_thr_cond_broadcast";
     "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
     "sa_thread_into_pthread_t"; "sa_thread_raw_pthread_join";
     "sa_task_spawn"; "sa_task_join"; "sa_task_yield"; "sa_task_sleep_ms";
@@ -4630,7 +4634,11 @@ let emit_builtins ~link m buf =
     List.exists declared
       [ "sa_thr_create"; "sa_thr_join"; "sa_thr_detach"; "sa_thr_exit";
         "sa_thr_self_id"; "sa_thr_yield"; "sa_thr_tls_get"; "sa_thr_tls_set";
-        "sa_thr_after_fork_child" ]
+        "sa_thr_after_fork_child";
+        "sa_thr_mutex_init"; "sa_thr_mutex_lock"; "sa_thr_mutex_try_lock";
+        "sa_thr_mutex_unlock"; "sa_thr_mutex_owner";
+        "sa_thr_cond_init"; "sa_thr_cond_wait"; "sa_thr_cond_signal";
+        "sa_thr_cond_broadcast" ]
   in
   let b = buf in
   let e s = Buffer.add_string b s; Buffer.add_char b '\n' in
@@ -12883,6 +12891,231 @@ let emit_builtins ~link m buf =
       e "    xor eax, eax";
       e "    ret"
     end
+    end
+  end;
+  (* ---- sa_thr S2 mutex/cond: 32B caller blocks, zero-init.
+     mutex state+0 futex int 0/1/2, owner+8 tid.  cond seq+0 futex
+     int.  Works in dynamic too (gettid syscall, no FS). ---- *)
+  if thr_mode then begin
+    e ".Lsa_thr_mutex_lock_inner:";
+    e "    push rbx";
+    e "    mov rbx, rdi";
+    e "    xor eax, eax";
+    e "    mov ecx, 1";
+    e "    lock cmpxchg [rbx], ecx";
+    e "    je .Lthr_mlock_owned";
+    e "    cmp eax, 2";
+    e "    je .Lthr_mlock_wait";
+    e "    mov eax, 2";
+    e "    xchg [rbx], eax";
+    e "    test eax, eax";
+    e "    jz .Lthr_mlock_owned";
+    e ".Lthr_mlock_wait:";
+    e "    mov rdi, rbx";
+    e "    xor esi, esi";
+    e "    mov edx, 2";
+    e "    xor r10d, r10d";
+    e "    mov eax, 202";
+    e "    syscall";
+    e "    mov eax, 2";
+    e "    xchg [rbx], eax";
+    e "    test eax, eax";
+    e "    jnz .Lthr_mlock_wait";
+    e ".Lthr_mlock_owned:";
+    e "    mov eax, 186";
+    e "    syscall";
+    e "    mov [rbx+8], rax";
+    e "    xor eax, eax";
+    e "    pop rbx";
+    e "    ret";
+    e ".Lsa_thr_mutex_unlock_inner:";
+    e "    mov qword ptr [rdi+8], 0";
+    e "    xor eax, eax";
+    e "    xchg [rdi], eax";
+    e "    cmp eax, 2";
+    e "    jne .Lthr_munlock_done";
+    e "    mov esi, 1";
+    e "    mov edx, 1";
+    e "    xor r10d, r10d";
+    e "    mov eax, 202";
+    e "    syscall";
+    e ".Lthr_munlock_done:";
+    e "    xor eax, eax";
+    e "    ret";
+    if declared "sa_thr_mutex_init" && not (defined "sa_thr_mutex_init") then begin
+      e "sa_thr_mutex_init:";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_minval";
+      e "    mov qword ptr [rdi], 0";
+      e "    mov qword ptr [rdi+8], 0";
+      e "    mov qword ptr [rdi+16], 0";
+      e "    mov qword ptr [rdi+24], 0";
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Lthr_minval:";
+      e "    mov rax, -22";
+      e "    ret"
+    end;
+    if declared "sa_thr_cond_init" && not (defined "sa_thr_cond_init") then begin
+      e "sa_thr_cond_init:";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_cinval";
+      e "    mov qword ptr [rdi], 0";
+      e "    mov qword ptr [rdi+8], 0";
+      e "    mov qword ptr [rdi+16], 0";
+      e "    mov qword ptr [rdi+24], 0";
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Lthr_cinval:";
+      e "    mov rax, -22";
+      e "    ret"
+    end;
+    if declared "sa_thr_mutex_lock" && not (defined "sa_thr_mutex_lock") then begin
+      e "sa_thr_mutex_lock:";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_mlock_inval";
+      e "    jmp .Lsa_thr_mutex_lock_inner";
+      e ".Lthr_mlock_inval:";
+      e "    mov rax, -22";
+      e "    ret"
+    end;
+    if declared "sa_thr_mutex_try_lock" && not (defined "sa_thr_mutex_try_lock") then begin
+      e "sa_thr_mutex_try_lock:";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_mtry_inval";
+      e "    push rbx";
+      e "    mov rbx, rdi";
+      e "    xor eax, eax";
+      e "    mov ecx, 1";
+      e "    lock cmpxchg [rbx], ecx";
+      e "    jne .Lthr_mtry_busy";
+      e "    mov eax, 186";
+      e "    syscall";
+      e "    mov [rbx+8], rax";
+      e "    xor eax, eax";
+      e "    pop rbx";
+      e "    ret";
+      e ".Lthr_mtry_busy:";
+      e "    mov rax, -16";
+      e "    pop rbx";
+      e "    ret";
+      e ".Lthr_mtry_inval:";
+      e "    mov rax, -22";
+      e "    ret"
+    end;
+    if declared "sa_thr_mutex_unlock" && not (defined "sa_thr_mutex_unlock") then begin
+      e "sa_thr_mutex_unlock:";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_munlock_inval";
+      e "    jmp .Lsa_thr_mutex_unlock_inner";
+      e ".Lthr_munlock_inval:";
+      e "    mov rax, -22";
+      e "    ret"
+    end;
+    if declared "sa_thr_mutex_owner" && not (defined "sa_thr_mutex_owner") then begin
+      e "sa_thr_mutex_owner:";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_mowner_zero";
+      e "    cmp dword ptr [rdi], 0";
+      e "    je .Lthr_mowner_zero";
+      e "    mov rax, [rdi+8]";
+      e "    ret";
+      e ".Lthr_mowner_zero:";
+      e "    xor eax, eax";
+      e "    ret"
+    end;
+    if declared "sa_thr_cond_wait" && not (defined "sa_thr_cond_wait") then begin
+      e "sa_thr_cond_wait:";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_cwait_inval";
+      e "    test rsi, rsi";
+      e "    jz .Lthr_cwait_inval";
+      e "    push rbx";
+      e "    push r12";
+      e "    push r13";
+      e "    mov rbx, rdi";
+      e "    mov r12, rsi";
+      e "    mov r13, rdx";
+      e "    mov r8d, [rbx]";
+      e "    mov rdi, r12";
+      e "    call .Lsa_thr_mutex_unlock_inner";
+      e "    cmp r13, 0";
+      e "    jl .Lthr_cwait_forever";
+      e "    je .Lthr_cwait_timeout";
+      e "    sub rsp, 16";
+      e "    mov rax, r13";
+      e "    xor edx, edx";
+      e "    mov rcx, 1000";
+      e "    div rcx";
+      e "    mov [rsp], rax";
+      e "    imul rdx, rdx, 1000000";
+      e "    mov [rsp+8], rdx";
+      e "    mov rdi, rbx";
+      e "    xor esi, esi";
+      e "    mov edx, r8d";
+      e "    mov r10, rsp";
+      e "    mov eax, 202";
+      e "    syscall";
+      e "    add rsp, 16";
+      e "    cmp rax, -110";
+      e "    je .Lthr_cwait_timeout";
+      e "    jmp .Lthr_cwait_relock_ok";
+      e ".Lthr_cwait_forever:";
+      e "    mov rdi, rbx";
+      e "    xor esi, esi";
+      e "    mov edx, r8d";
+      e "    xor r10d, r10d";
+      e "    mov eax, 202";
+      e "    syscall";
+      e ".Lthr_cwait_relock_ok:";
+      e "    mov rdi, r12";
+      e "    call .Lsa_thr_mutex_lock_inner";
+      e "    xor eax, eax";
+      e "    jmp .Lthr_cwait_ret";
+      e ".Lthr_cwait_timeout:";
+      e "    mov rdi, r12";
+      e "    call .Lsa_thr_mutex_lock_inner";
+      e "    mov rax, -110";
+      e ".Lthr_cwait_ret:";
+      e "    pop r13";
+      e "    pop r12";
+      e "    pop rbx";
+      e "    ret";
+      e ".Lthr_cwait_inval:";
+      e "    mov rax, -22";
+      e "    ret"
+    end;
+    if declared "sa_thr_cond_signal" && not (defined "sa_thr_cond_signal") then begin
+      e "sa_thr_cond_signal:";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_csig_inval";
+      e "    lock inc dword ptr [rdi]";
+      e "    mov esi, 1";
+      e "    mov edx, 1";
+      e "    xor r10d, r10d";
+      e "    mov eax, 202";
+      e "    syscall";
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Lthr_csig_inval:";
+      e "    mov rax, -22";
+      e "    ret"
+    end;
+    if declared "sa_thr_cond_broadcast" && not (defined "sa_thr_cond_broadcast") then begin
+      e "sa_thr_cond_broadcast:";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_cbcast_inval";
+      e "    lock inc dword ptr [rdi]";
+      e "    mov esi, 1";
+      e "    mov edx, 2147483647";
+      e "    xor r10d, r10d";
+      e "    mov eax, 202";
+      e "    syscall";
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Lthr_cbcast_inval:";
+      e "    mov rax, -22";
+      e "    ret"
     end
   end;
   if declared "sa_thread_current_id" && not (defined "sa_thread_current_id") then begin

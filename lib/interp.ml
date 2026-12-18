@@ -19315,6 +19315,64 @@ and call_builtin it name args =
       thr_tls_state := 0L; last_errno_state := 0L;
       thr_current_tid := Unix.getpid ();
       VInt 0L
+  | "sa_thr_mutex_init" | "sa_thr_cond_init" ->
+      (try
+         mem_store it (need 0) I64 (VInt 0L);
+         mem_store it (match need 0 with VPtr (b, o) -> VPtr (b, Int64.add o 8L) | v -> v) I64 (VInt 0L);
+         VInt 0L
+       with _ -> VInt (-22L))
+  | "sa_thr_mutex_lock" ->
+      let state = to_int64 (mem_load it (need 0) I64) in
+      if state <> 0L then VInt (-16L)
+      else begin
+        mem_store it (need 0) I64 (VInt 1L);
+        (match need 0 with
+         | VPtr (b, o) -> mem_store it (VPtr (b, Int64.add o 8L)) I64
+                            (VInt (Int64.of_int !thr_current_tid))
+         | _ -> ());
+        VInt 0L
+      end
+  | "sa_thr_mutex_try_lock" ->
+      let state = to_int64 (mem_load it (need 0) I64) in
+      if state <> 0L then VInt (-16L)
+      else begin
+        mem_store it (need 0) I64 (VInt 1L);
+        (match need 0 with
+         | VPtr (b, o) -> mem_store it (VPtr (b, Int64.add o 8L)) I64
+                            (VInt (Int64.of_int !thr_current_tid))
+         | _ -> ());
+        VInt 0L
+      end
+  | "sa_thr_mutex_unlock" ->
+      mem_store it (need 0) I64 (VInt 0L);
+      (match need 0 with
+       | VPtr (b, o) -> mem_store it (VPtr (b, Int64.add o 8L)) I64 (VInt 0L)
+       | _ -> ());
+      VInt 0L
+  | "sa_thr_mutex_owner" ->
+      let state = to_int64 (mem_load it (need 0) I64) in
+      if state = 0L then VInt 0L
+      else (match need 0 with
+            | VPtr (b, o) -> mem_load it (VPtr (b, Int64.add o 8L)) I64
+            | _ -> VInt 0L)
+  | "sa_thr_cond_wait" ->
+      (* synchronous model: unlock, report timeout (or spurious wake
+         for infinite wait), relock; predicate loop is caller's *)
+      let timeout = to_int64 (need 2) in
+      mem_store it (need 1) I64 (VInt 0L);
+      (match need 1 with
+       | VPtr (b, o) -> mem_store it (VPtr (b, Int64.add o 8L)) I64 (VInt 0L)
+       | _ -> ());
+      mem_store it (need 1) I64 (VInt 1L);
+      (match need 1 with
+       | VPtr (b, o) -> mem_store it (VPtr (b, Int64.add o 8L)) I64
+                          (VInt (Int64.of_int !thr_current_tid))
+       | _ -> ());
+      if timeout >= 0L then VInt (-110L) else VInt 0L
+  | "sa_thr_cond_signal" | "sa_thr_cond_broadcast" ->
+      let seq = to_int64 (mem_load it (need 0) I64) in
+      mem_store it (need 0) I64 (VInt (Int64.add seq 1L));
+      VInt 0L
   | "pthread_drop" -> VVoid
   | "fd_open" -> VInt 3L
   | "fd_read" -> VInt 3L
