@@ -1981,6 +1981,42 @@ let exists_names f raw =
   in
   scan 0
 
+(* Tuple tables as raw strings, one tuple per line, space
+   separated fields (names [a-z0-9_], non-negative ints, bool
+   0/1, extra [a-z]: no field needs escaping).  The four tables
+   below held 110 tuples as cons/tuple cells, ~349 RELATIVE
+   relocations.  Malformed rows raise instead of silently
+   dropping a symbol. *)
+let tuple_raw_siii raw =
+  List.map
+    (fun line ->
+       match String.split_on_char ' ' line with
+       | [nm; a; b; c] ->
+           (nm, int_of_string a, int_of_string b, int_of_string c)
+       | _ -> invalid_arg "tuple_raw_siii")
+    (String.split_on_char '\n' raw)
+
+let tuple_raw_si raw =
+  List.map
+    (fun line ->
+       match String.split_on_char ' ' line with
+       | [nm; a] -> (nm, int_of_string a)
+       | _ -> invalid_arg "tuple_raw_si")
+    (String.split_on_char '\n' raw)
+
+let tuple_raw_siis raw =
+  List.map
+    (fun line ->
+       match String.split_on_char ' ' line with
+       | [nm; a; b; c] ->
+           (nm, int_of_string a,
+            (match b with
+             | "0" -> false | "1" -> true
+             | _ -> invalid_arg "tuple_raw_siis"),
+            c)
+       | _ -> invalid_arg "tuple_raw_siis")
+    (String.split_on_char '\n' raw)
+
 (* DTLS 1.2 server ASM (B2): cookie exchange, server flight,
    client flight verification, epoch-1 AEAD app data. Mirrors the
    interp session in lib/dtls.ml: ECDHE P-256 + AES-128-GCM-SHA256
@@ -40180,43 +40216,43 @@ sa_fs_read_file_view|}
               e "    ret"
           | _ -> ())
        end)
-    [ ("sa_fs_metadata_is_file", 0, 32768, 0);
-      ("sa_fs_metadata_is_directory", 0, 16384, 0);
-      ("sa_fs_metadata_is_symlink", 0, 40960, 0);
-      ("sa_fs_metadata_is_block_device", 0, 24576, 0);
-      ("sa_fs_metadata_is_char_device", 0, 8192, 0);
-      ("sa_fs_metadata_is_fifo", 0, 4096, 0);
-      ("sa_fs_metadata_is_socket", 0, 49152, 0);
-      ("sa_fs_metadata_len", 1, 48, 0);
-      ("sa_fs_metadata_st_size", 1, 48, 0);
-      ("sa_fs_metadata_mode", 3, 0, 0);
-      ("sa_fs_metadata_st_mode", 3, 0, 0);
-      ("sa_fs_metadata_uid", 2, 28, 0);
-      ("sa_fs_metadata_st_uid", 2, 28, 0);
-      ("sa_fs_metadata_gid", 2, 32, 0);
-      ("sa_fs_metadata_st_gid", 2, 32, 0);
-      ("sa_fs_metadata_ino", 1, 8, 0);
-      ("sa_fs_metadata_st_ino", 1, 8, 0);
-      ("sa_fs_metadata_dev", 1, 0, 0);
-      ("sa_fs_metadata_st_dev", 1, 0, 0);
-      ("sa_fs_metadata_nlink", 1, 16, 0);
-      ("sa_fs_metadata_st_nlink", 1, 16, 0);
-      ("sa_fs_metadata_rdev", 4, 0, 0);
-      ("sa_fs_metadata_st_rdev", 4, 0, 0);
-      ("sa_fs_metadata_blksize", 1, 56, 0);
-      ("sa_fs_metadata_st_blksize", 1, 56, 0);
-      ("sa_fs_metadata_blocks", 1, 64, 0);
-      ("sa_fs_metadata_st_blocks", 1, 64, 0);
-      ("sa_fs_metadata_modified_ms", 5, 88, 96);
-      ("sa_fs_metadata_created_ms", 5, 104, 112);
-      ("sa_fs_metadata_accessed_ms", 5, 72, 80);
-      ("sa_fs_metadata_changed_ms", 5, 104, 112);
-      ("sa_fs_metadata_st_atime", 1, 72, 0);
-      ("sa_fs_metadata_st_atime_nsec", 1, 80, 0);
-      ("sa_fs_metadata_st_mtime", 1, 88, 0);
-      ("sa_fs_metadata_st_mtime_nsec", 1, 96, 0);
-      ("sa_fs_metadata_st_ctime", 1, 104, 0);
-      ("sa_fs_metadata_st_ctime_nsec", 1, 112, 0) ];
+    (tuple_raw_siii {|sa_fs_metadata_is_file 0 32768 0
+sa_fs_metadata_is_directory 0 16384 0
+sa_fs_metadata_is_symlink 0 40960 0
+sa_fs_metadata_is_block_device 0 24576 0
+sa_fs_metadata_is_char_device 0 8192 0
+sa_fs_metadata_is_fifo 0 4096 0
+sa_fs_metadata_is_socket 0 49152 0
+sa_fs_metadata_len 1 48 0
+sa_fs_metadata_st_size 1 48 0
+sa_fs_metadata_mode 3 0 0
+sa_fs_metadata_st_mode 3 0 0
+sa_fs_metadata_uid 2 28 0
+sa_fs_metadata_st_uid 2 28 0
+sa_fs_metadata_gid 2 32 0
+sa_fs_metadata_st_gid 2 32 0
+sa_fs_metadata_ino 1 8 0
+sa_fs_metadata_st_ino 1 8 0
+sa_fs_metadata_dev 1 0 0
+sa_fs_metadata_st_dev 1 0 0
+sa_fs_metadata_nlink 1 16 0
+sa_fs_metadata_st_nlink 1 16 0
+sa_fs_metadata_rdev 4 0 0
+sa_fs_metadata_st_rdev 4 0 0
+sa_fs_metadata_blksize 1 56 0
+sa_fs_metadata_st_blksize 1 56 0
+sa_fs_metadata_blocks 1 64 0
+sa_fs_metadata_st_blocks 1 64 0
+sa_fs_metadata_modified_ms 5 88 96
+sa_fs_metadata_created_ms 5 104 112
+sa_fs_metadata_accessed_ms 5 72 80
+sa_fs_metadata_changed_ms 5 104 112
+sa_fs_metadata_st_atime 1 72 0
+sa_fs_metadata_st_atime_nsec 1 80 0
+sa_fs_metadata_st_mtime 1 88 0
+sa_fs_metadata_st_mtime_nsec 1 96 0
+sa_fs_metadata_st_ctime 1 104 0
+sa_fs_metadata_st_ctime_nsec 1 112 0|});
   if List.exists (fun n -> declared n && not (defined n))
        [ "sa_fs_metadata_json"; "sa_std_fs_metadata_json";
          "sa_fs_read_dir_json"; "sa_std_fs_read_dir_json";
@@ -47125,32 +47161,32 @@ sa_std_net_tcp_stream_send_file|}
          e "    add rsp, 40";
          e "    ret"
        end)
-    [ ("sa_std_net_tcp_stream_set_nodelay", 8, 6, 1);
-      ("sa_net_tcp_stream_set_nodelay", 8, 6, 1);
-      ("sa_std_net_tcp_stream_set_ttl", 16, 0, 2);
-      ("sa_net_tcp_stream_set_ttl", 16, 0, 2);
-      ("sa_std_net_tcp_stream_set_recv_buffer_size", 24, 1, 8);
-      ("sa_std_net_tcp_stream_set_send_buffer_size", 32, 1, 7);
-      ("sa_std_net_tcp_stream_set_quickack", 56, 6, 12);
-      ("sa_std_net_tcp_stream_set_deferaccept", 64, 6, 26);
-      ("sa_std_net_tcp_stream_set_keepalive", 72, 1, 9);
-      ("sa_std_net_tcp_listener_set_ttl", 16, 0, 2);
-      ("sa_std_net_tcp_listener_set_reuseaddr", 120, 1, 2);
-      ("sa_std_net_tcp_listener_set_reuseport", 128, 1, 15);
-      ("sa_std_net_tcp_listener_set_only_v6", 136, 41, 26);
-      ("sa_std_net_udp_set_broadcast", 8, 1, 6);
-      ("sa_net_udp_set_broadcast", 8, 1, 6);
-      ("sa_std_net_udp_set_ttl", 16, 0, 2);
-      ("sa_net_udp_set_ttl", 16, 0, 2);
-      ("sa_std_net_udp_set_recv_buffer_size", 24, 1, 8);
-      ("sa_std_net_udp_set_send_buffer_size", 32, 1, 7);
-      ("sa_std_net_udp_set_multicast_loop_v4", 120, 0, 34);
-      ("sa_net_udp_set_multicast_loop_v4", 120, 0, 34);
-      ("sa_std_net_udp_set_multicast_ttl_v4", 128, 0, 33);
-      ("sa_net_udp_set_multicast_ttl_v4", 128, 0, 33);
-      ("sa_std_net_udp_set_multicast_loop_v6", 136, 41, 35);
-      ("sa_std_net_udp_set_multicast_hops_v6", 144, 41, 36);
-      ("sa_std_net_udp_set_only_v6", 152, 41, 26) ];
+    (tuple_raw_siii {|sa_std_net_tcp_stream_set_nodelay 8 6 1
+sa_net_tcp_stream_set_nodelay 8 6 1
+sa_std_net_tcp_stream_set_ttl 16 0 2
+sa_net_tcp_stream_set_ttl 16 0 2
+sa_std_net_tcp_stream_set_recv_buffer_size 24 1 8
+sa_std_net_tcp_stream_set_send_buffer_size 32 1 7
+sa_std_net_tcp_stream_set_quickack 56 6 12
+sa_std_net_tcp_stream_set_deferaccept 64 6 26
+sa_std_net_tcp_stream_set_keepalive 72 1 9
+sa_std_net_tcp_listener_set_ttl 16 0 2
+sa_std_net_tcp_listener_set_reuseaddr 120 1 2
+sa_std_net_tcp_listener_set_reuseport 128 1 15
+sa_std_net_tcp_listener_set_only_v6 136 41 26
+sa_std_net_udp_set_broadcast 8 1 6
+sa_net_udp_set_broadcast 8 1 6
+sa_std_net_udp_set_ttl 16 0 2
+sa_net_udp_set_ttl 16 0 2
+sa_std_net_udp_set_recv_buffer_size 24 1 8
+sa_std_net_udp_set_send_buffer_size 32 1 7
+sa_std_net_udp_set_multicast_loop_v4 120 0 34
+sa_net_udp_set_multicast_loop_v4 120 0 34
+sa_std_net_udp_set_multicast_ttl_v4 128 0 33
+sa_net_udp_set_multicast_ttl_v4 128 0 33
+sa_std_net_udp_set_multicast_loop_v6 136 41 35
+sa_std_net_udp_set_multicast_hops_v6 144 41 36
+sa_std_net_udp_set_only_v6 152 41 26|});
   List.iter
     (fun (nm, off) ->
        if declared nm && not (defined nm) then begin
@@ -47173,30 +47209,30 @@ sa_std_net_tcp_stream_send_file|}
     add rsp, 24|};
          e "    ret"
        end)
-    [ ("sa_std_net_tcp_stream_read_timeout", 104);
-      ("sa_net_tcp_stream_read_timeout", 104);
-      ("sa_std_net_tcp_stream_write_timeout", 112);
-      ("sa_net_tcp_stream_write_timeout", 112);
-      ("sa_std_net_tcp_stream_nodelay", 8);
-      ("sa_std_net_tcp_stream_ttl", 16);
-      ("sa_std_net_tcp_stream_recv_buffer_size", 24);
-      ("sa_std_net_tcp_stream_send_buffer_size", 32);
-      ("sa_std_net_tcp_stream_quickack", 56);
-      ("sa_std_net_tcp_stream_deferaccept", 64);
-      ("sa_std_net_tcp_stream_keepalive", 72);
-      ("sa_std_net_tcp_listener_ttl", 16);
-      ("sa_std_net_tcp_listener_only_v6", 136);
-      ("sa_std_net_udp_read_timeout", 104);
-      ("sa_std_net_udp_write_timeout", 112);
-      ("sa_std_net_udp_broadcast", 8);
-      ("sa_std_net_udp_ttl", 16);
-      ("sa_std_net_udp_recv_buffer_size", 24);
-      ("sa_std_net_udp_send_buffer_size", 32);
-      ("sa_std_net_udp_multicast_loop_v4", 120);
-      ("sa_std_net_udp_multicast_ttl_v4", 128);
-      ("sa_std_net_udp_multicast_loop_v6", 136);
-      ("sa_std_net_udp_multicast_hops_v6", 144);
-      ("sa_std_net_udp_only_v6", 152) ];
+    (tuple_raw_si {|sa_std_net_tcp_stream_read_timeout 104
+sa_net_tcp_stream_read_timeout 104
+sa_std_net_tcp_stream_write_timeout 112
+sa_net_tcp_stream_write_timeout 112
+sa_std_net_tcp_stream_nodelay 8
+sa_std_net_tcp_stream_ttl 16
+sa_std_net_tcp_stream_recv_buffer_size 24
+sa_std_net_tcp_stream_send_buffer_size 32
+sa_std_net_tcp_stream_quickack 56
+sa_std_net_tcp_stream_deferaccept 64
+sa_std_net_tcp_stream_keepalive 72
+sa_std_net_tcp_listener_ttl 16
+sa_std_net_tcp_listener_only_v6 136
+sa_std_net_udp_read_timeout 104
+sa_std_net_udp_write_timeout 112
+sa_std_net_udp_broadcast 8
+sa_std_net_udp_ttl 16
+sa_std_net_udp_recv_buffer_size 24
+sa_std_net_udp_send_buffer_size 32
+sa_std_net_udp_multicast_loop_v4 120
+sa_std_net_udp_multicast_ttl_v4 128
+sa_std_net_udp_multicast_loop_v6 136
+sa_std_net_udp_multicast_hops_v6 144
+sa_std_net_udp_only_v6 152|});
   if declared "sa_std_net_udp_set_multicast_if_v4" && not (defined "sa_std_net_udp_set_multicast_if_v4") then begin
     e {|sa_std_net_udp_set_multicast_if_v4:
     sub rsp, 40
@@ -74369,29 +74405,29 @@ sa_std_process_into_pidfd sa_std_process_abort|}
          e "    add rsp, 512";
          e "    ret"
        end)
-    [ ("sa_std_process_run", 0, false, "plain");
-      ("sa_std_process_spawn", 1, false, "plain");
-      ("sa_std_process_run_cwd", 0, true, "plain");
-      ("sa_std_process_spawn_cwd", 1, true, "plain");
-      ("sa_std_process_spawn_stream", 3, false, "plain");
-      ("sa_std_process_spawn_stream_cwd", 3, true, "plain");
-      ("sa_std_process_spawn_bidi", 4, false, "plain");
-      ("sa_std_process_spawn_bidi_cwd", 4, true, "plain");
-      ("sa_std_process_run_command_ext", 0, false, "ext");
-      ("sa_std_process_spawn_command_ext", 1, false, "ext");
-      ("sa_std_process_spawn_stream_command_ext", 3, false, "ext");
-      ("sa_std_process_run_command_ext_pidfd", 0, false, "pidfd");
-      ("sa_std_process_spawn_command_ext_pidfd", 1, false, "pidfd");
-      ("sa_std_process_spawn_stream_command_ext_pidfd", 3, false, "pidfd");
-      ("sa_std_process_run_command_ext_uid_gid", 0, false, "uidgid");
-      ("sa_std_process_spawn_command_ext_uid_gid", 1, false, "uidgid");
-      ("sa_std_process_spawn_stream_command_ext_uid_gid", 3, false, "uidgid");
-      ("sa_std_process_run_command_ext_groups", 0, false, "groups");
-      ("sa_std_process_spawn_command_ext_groups", 1, false, "groups");
-      ("sa_std_process_spawn_stream_command_ext_groups", 3, false, "groups");
-      ("sa_std_process_run_command_ext_chroot", 0, false, "chroot");
-      ("sa_std_process_spawn_command_ext_chroot", 1, false, "chroot");
-      ("sa_std_process_spawn_stream_command_ext_chroot", 3, false, "chroot") ];
+    (tuple_raw_siis {|sa_std_process_run 0 0 plain
+sa_std_process_spawn 1 0 plain
+sa_std_process_run_cwd 0 1 plain
+sa_std_process_spawn_cwd 1 1 plain
+sa_std_process_spawn_stream 3 0 plain
+sa_std_process_spawn_stream_cwd 3 1 plain
+sa_std_process_spawn_bidi 4 0 plain
+sa_std_process_spawn_bidi_cwd 4 1 plain
+sa_std_process_run_command_ext 0 0 ext
+sa_std_process_spawn_command_ext 1 0 ext
+sa_std_process_spawn_stream_command_ext 3 0 ext
+sa_std_process_run_command_ext_pidfd 0 0 pidfd
+sa_std_process_spawn_command_ext_pidfd 1 0 pidfd
+sa_std_process_spawn_stream_command_ext_pidfd 3 0 pidfd
+sa_std_process_run_command_ext_uid_gid 0 0 uidgid
+sa_std_process_spawn_command_ext_uid_gid 1 0 uidgid
+sa_std_process_spawn_stream_command_ext_uid_gid 3 0 uidgid
+sa_std_process_run_command_ext_groups 0 0 groups
+sa_std_process_spawn_command_ext_groups 1 0 groups
+sa_std_process_spawn_stream_command_ext_groups 3 0 groups
+sa_std_process_run_command_ext_chroot 0 0 chroot
+sa_std_process_spawn_command_ext_chroot 1 0 chroot
+sa_std_process_spawn_stream_command_ext_chroot 3 0 chroot|});
   if exists_names (fun n -> declared n && not (defined n)) {|sa_std_process_wait sa_std_process_wait_raw sa_std_process_try_wait
 sa_std_process_try_wait_raw sa_std_process_kill
 sa_std_process_send_signal sa_std_process_send_process_group_signal
