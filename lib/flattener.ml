@@ -617,16 +617,39 @@ let collect_defs ctx lines =
   List.rev !out
 
 let fold_defs ctx text =
+  (* compile perf: no #defs (the common ococ unit) returns the line
+     untouched; with defs, the buffer is created lazily on the first
+     actual replacement and the unchanged prefix is copied once, so
+     lines mentioning no def name allocate nothing.  Output is
+     byte-identical to the eager version, including the separator
+     char copied after each token. *)
+  if Hashtbl.length ctx.defs = 0 then text
+  else begin
   let n = String.length text in
-  let b = Buffer.create n in
+  let b = ref None in
+  let buf () =
+    match !b with
+    | Some buf -> buf
+    | None ->
+        let buf = Buffer.create n in
+        b := Some buf;
+        buf
+  in
   let in_q = ref false and esc = ref false in
   let i = ref 0 in
   while !i < n do
     let c = text.[!i] in
-    if !esc then begin Buffer.add_char b c; esc := false; incr i end
-    else if c = '\\' && !in_q then begin Buffer.add_char b c; esc := true; incr i end
+    if !esc then begin
+      (match !b with Some buf -> Buffer.add_char buf c | None -> ());
+      esc := false; incr i
+    end
+    else if c = '\\' && !in_q then begin
+      (match !b with Some buf -> Buffer.add_char buf c | None -> ());
+      esc := true; incr i
+    end
     else if c = '"' then begin
-      Buffer.add_char b c; in_q := not !in_q; incr i
+      (match !b with Some buf -> Buffer.add_char buf c | None -> ());
+      in_q := not !in_q; incr i
     end
     else if not !in_q && Util.is_ident_start c then begin
       let start = !i in
@@ -637,15 +660,28 @@ let fold_defs ctx text =
       while !endpos > start && text.[!endpos - 1] = '.' do decr endpos done;
       let tok = String.sub text start (!endpos - start) in
       (match Hashtbl.find_opt ctx.defs tok with
-       | Some v -> Buffer.add_string b (Int64.to_string v)
-       | None -> Buffer.add_string b tok);
-      Buffer.add_char b (if !endpos < n then text.[!endpos] else ' ');
+       | Some v ->
+           let buf = buf () in
+           if Buffer.length buf = 0 && start > 0 then
+             Buffer.add_substring buf text 0 start;
+           Buffer.add_string buf (Int64.to_string v);
+           Buffer.add_char buf (if !endpos < n then text.[!endpos] else ' ')
+       | None ->
+           (match !b with
+            | Some buf ->
+                Buffer.add_string buf tok;
+                Buffer.add_char buf (if !endpos < n then text.[!endpos] else ' ')
+            | None -> ()));
       i := !endpos + 1;
       if !endpos >= n then i := n
     end
-    else begin Buffer.add_char b c; incr i end
+    else begin
+      (match !b with Some buf -> Buffer.add_char buf c | None -> ());
+      incr i
+    end
   done;
-  Buffer.contents b
+  match !b with Some buf -> Buffer.contents buf | None -> text
+  end
 
 (* ---------------- value / operand parsing ---------------- *)
 
@@ -1686,7 +1722,7 @@ let rec classify_line ctx ln =
   let raw = Util.strip_comment ln.text in
   let t = String.trim raw in
   if t = "" then ()
-  else if Util.starts_with t "#loc" then begin
+  else if t.[0] = '#' && Util.starts_with t "#loc" then begin
     let rest = String.trim (String.sub t 4 (String.length t - 4)) in
     (* form: "file":line:col *)
     let rec find_colon i in_q esc =
@@ -1718,7 +1754,7 @@ let rec classify_line ctx ln =
               trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
                 ~msg:"#loc requires \"file\":line:col" ()));
   end
-  else if starts_word t "@const" then begin
+  else if t.[0] = '@' && starts_word t "@const" then begin
     let rest = String.trim (String.sub t 6 (String.length t - 6)) in
     match Util.split_once_outside_quotes rest '=' with
     | _, None ->
@@ -1937,9 +1973,9 @@ let rec classify_line ctx ln =
         end;
         ctx.expanded_counter <- ctx.expanded_counter + 1
   end
-  else if starts_word t "#def" then
+  else if t.[0] = '#' && starts_word t "#def" then
     register_def ctx ln t
-  else if header_kind_of_prefix t <> None then begin
+  else if t.[0] = '@' && header_kind_of_prefix t <> None then begin
     (* entry is the index the next instruction will occupy *)
     let next_idx = ctx.inst_count in
     let fsig = parse_header ctx ln ~entry:next_idx in
