@@ -152,3 +152,30 @@ CAMLprim value sa_unix_dup_min_c(value fd, value minfd)
   if (rc < 0) return Val_int(-errno);
   return Val_int(rc);
 }
+
+/* spawn close_fds: close every fd >= 3 except keep (the xerr
+ * pipe write end, which is CLOEXEC).  close_range(2) with a
+ * loop fallback for old kernels.  Child-side only, best effort. */
+#include <limits.h>
+#include <sys/syscall.h>
+CAMLprim value sa_unix_close_fds_c(value keep)
+{
+  int k = Int_val(keep);
+#ifdef SYS_close_range
+  int ok = 1;
+  if (k > 3 && syscall(SYS_close_range, 3u, (unsigned)(k - 1), 0u) < 0)
+    ok = 0;
+  if (syscall(SYS_close_range,
+              (unsigned)(k + 1 < 3 ? 3 : k + 1), ~0u, 0u) < 0)
+    ok = 0;
+  if (ok) return Val_unit;
+#endif
+  {
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    long fd;
+    if (maxfd < 0 || maxfd > 1048576) maxfd = 1048576;
+    for (fd = 3; fd < maxfd; fd++)
+      if (fd != k) close((int)fd);
+  }
+  return Val_unit;
+}

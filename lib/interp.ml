@@ -168,6 +168,7 @@ external signal_pending_c : unit -> int64 = "sa_signal_pending_c"
 external signal_clear_c : unit -> unit = "sa_signal_clear_c"
 external alarm_c : int -> int = "sa_alarm_c"
 external unix_dup_min_c : int -> int -> int = "sa_unix_dup_min_c"
+external unix_close_fds_c : int -> unit = "sa_unix_close_fds_c"
 external ioctl_buf_c : int -> int -> bytes -> int = "sa_ioctl_buf_c"
 external ioctl_int_c : int -> int -> int -> int = "sa_ioctl_int_c"
 external ifaddrs_json : unit -> string = "sa_ifaddrs_json"
@@ -19408,8 +19409,9 @@ and call_builtin it name args =
          envp_len, cfg) -> pid or -errno.  cfg null inherits
          stdio/cwd; cfg 64B: stdin/stdout/stderr i32 at 0/4/8
          (-1 inherit, -2 /dev/null, -3 close, >=0 dup2 source),
-         flags u32 at 12 (1 setsid, 2 keep SIGPIPE disposition;
-         default resets SIGPIPE like spawn), cwd ptr at 16,
+         flags u32 at 12 (1 setsid, 2 keep SIGPIPE disposition,
+         4 close_fds, 8 PATH search; default resets SIGPIPE
+         like spawn), cwd ptr at 16,
          cwd_len u64 at 24, pgid i32 at 32 (0 none, -1 own pid,
          >0 group).  Exec/setup failure returns -errno via an
          xerr pipe and the child is reaped; no zombie, no handle. *)
@@ -19444,7 +19446,8 @@ and call_builtin it name args =
       let pgid = if has_cfg then Int64.to_int (cfg_off 32 I32) else 0 in
       let bad_stdio = Array.exists (fun f -> f < -3) stdio in
       if path = "" || argv_len <= 0 || bad_stdio
-         || flags land (lnot 3) <> 0
+         || flags land (lnot 15) <> 0
+         || (flags land 8 <> 0 && String.length path > 1024)
          || (flags land 1 <> 0 && pgid <> 0)
          || (has_cfg && cfg_off 16 Ptr = 0L && cfg_off 24 U64 <> 0L)
          || (match cwd with Some "" -> true | _ -> false)
@@ -19454,6 +19457,30 @@ and call_builtin it name args =
         let envp =
           if to_int64 (need 4) = 0L then Array.to_list (Unix.environment ())
           else proc_parse_argv it (need 4) envp_len
+        in
+        let candidates =
+          if flags land 8 = 0 || String.contains path '/' then [path]
+          else begin
+            let path_env =
+              let rec find = function
+                | [] -> None
+                | e :: rest ->
+                    if String.length e >= 5 && String.sub e 0 5 = "PATH="
+                    then Some (String.sub e 5 (String.length e - 5))
+                    else find rest
+              in find envp
+            in
+            let dirs =
+              String.split_on_char ':'
+                (match path_env with Some v -> v | None -> "/bin:/usr/bin")
+            in
+            List.filter_map
+              (fun d ->
+                 if String.length d > 4000 then None
+                 else Some (if d = "" then "./" ^ path
+                            else d ^ "/" ^ path))
+              dirs
+          end
         in
         let total =
           List.fold_left (fun a x -> a + String.length x + 1)
@@ -19487,6 +19514,20 @@ and call_builtin it name args =
                     (match cwd with Some c -> Unix.chdir c | None -> ());
                     let targets =
                       [| Unix.stdin; Unix.stdout; Unix.stderr |] in
+                    (* pre-dup all sources >= 10 first so 0/1 swaps
+                       read the original fds *)
+                    let temps =
+                      Array.map
+                        (fun src ->
+                           if src >= 0 then begin
+                             let tmp = unix_dup_min_c src 10 in
+                             if tmp < 0 then
+                               raise (Unix.Unix_error
+                                        (Unix.EBADF, "spawn", ""));
+                             tmp
+                           end else -1)
+                        stdio
+                    in
                     Array.iteri
                       (fun i src ->
                          if src = -3 then Unix.close targets.(i)
@@ -19498,18 +19539,35 @@ and call_builtin it name args =
                            Unix.dup2 fd targets.(i);
                            if (Obj.magic fd : int) > 2 then Unix.close fd
                          end else if src >= 0 then begin
-                           let tmp = unix_dup_min_c src 10 in
-                           if tmp < 0 then
-                             raise (Unix.Unix_error
-                                      (Unix.EBADF, "spawn", ""));
-                           Unix.dup2 (Obj.magic tmp) targets.(i);
-                           Unix.close (Obj.magic tmp)
+                           Unix.dup2 (Obj.magic temps.(i)) targets.(i);
+                           Unix.close (Obj.magic temps.(i))
                          end)
                       stdio;
+                    if flags land 4 <> 0 then
+                      unix_close_fds_c (Obj.magic xerr_w);
                     if flags land 2 = 0 then
                       Sys.set_signal Sys.sigpipe Sys.Signal_default;
-                    Unix.execve path (Array.of_list argv)
-                      (Array.of_list envp)
+                    let best = ref None in
+                    let rec try_exec = function
+                      | [] ->
+                          raise (Unix.Unix_error
+                                   ((match !best with
+                                     | Some c -> c | None -> Unix.ENOENT),
+                                    "spawn", ""))
+                      | cand :: rest ->
+                          (try Unix.execve cand (Array.of_list argv)
+                                 (Array.of_list envp)
+                           with Unix.Unix_error (code, _, _) ->
+                             let prio = function
+                               | Unix.EACCES -> 3 | Unix.ENOEXEC -> 2
+                               | _ -> 0 in
+                             (match !best with
+                              | Some b when prio b >= prio code -> ()
+                              | _ when prio code > 0 -> best := Some code
+                              | _ -> ());
+                             try_exec rest)
+                    in
+                    try_exec candidates
                   with Unix.Unix_error (code, _, _) ->
                     (try
                        let buf = Bytes.create 4 in

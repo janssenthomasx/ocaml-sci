@@ -47,7 +47,7 @@ parent's wait.
 - sa_unix_spawn(path, path_len, argv, argv_len, envp, envp_len,
   cfg) -> i32: child pid > 0 or -errno. Same argv/envp vector
   shape and 1MiB staging cap (-E2BIG) as sa_unix_execve; no PATH
-  search; envp null inherits, non-null len 0 is empty. Unlike
+  envp null inherits, non-null len 0 is empty. Unlike
   execve, SIGPIPE is reset to SIG_DFL in the child by default
   (spawn/create_process semantics).
 - cfg null inherits stdio and cwd. cfg is 64 bytes: stdin/
@@ -57,7 +57,18 @@ parent's wait.
   2 = keep SIGPIPE disposition; other bits -EINVAL), cwd ptr
   at 16 + cwd_len u64 at 24 (null/0 inherits), pgid i32 at 32
   (0 none, -1 own pid as new group, > 0 join group; setsid and
-  pgid together is -EINVAL).
+  pgid together is -EINVAL). flags bit 4 = close_fds: after
+  stdio setup the child closes every fd >= 3 (close_range,
+  loop fallback); the internal error pipe is CLOEXEC and is
+  the only survivor until exec. flags bit 8 = PATH search
+  (execvpe-style): only when path contains no slash; PATH is
+  taken from envp (inherited env when envp is null), unset
+  PATH defaults to /bin:/usr/bin, an empty element means the
+  current directory, elements over 4000 bytes are skipped,
+  path_len over 1024 is -EINVAL. Candidates are tried in
+  order; final errno prefers EACCES, then ENOEXEC, then
+  ENOENT. No /bin/sh fallback on ENOEXEC (frontend does
+  that where wanted). A slash in path always execs directly.
 - Setup/exec failure (bad stdio fd, chdir, setsid/setpgid,
   execve) is reported synchronously: spawn returns -errno
   (also in sa_last_errno) and the child is reaped, so a failed

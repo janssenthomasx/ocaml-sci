@@ -29982,6 +29982,10 @@ let test_unix_spawn () =
      @const NOPEP = utf8:\"/nonexistent/sa-nope\"\n\
      @const OUTP = utf8:\"bear_spawn_out.txt\"\n\
      @const ROOTP = utf8:\"/\"\n\
+     @const TRUEN = utf8:\"true\"\n\
+     @const PATHENV = utf8:\"PATH=/nonexistent:/bin\"\n\
+     @const PATHBAD = utf8:\"PATH=/nonexistent\"\n\
+     @const FDSCRIPT = utf8:\"for d in /proc/self/fd/*; do echo $d; done\"\n\
      @chk(v: i64, want: i64) -> i64:\n\
      L_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\n\
      L_Y:\n    !ok\n    return 1\n\
@@ -30036,14 +30040,111 @@ let test_unix_spawn () =
     \    store cfg+4, 9999 as i32\n    store cfg+32, 0 as i32\n\
     \    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &cfg)\n\
     \    c = call @chk(pid, -9)\n    cnt = add cnt, c\n    !c\n    !pid\n\
-    \    store cfg+4, -1 as i32\n    store cfg+12, 4 as u32\n\
+    \    store cfg+4, -1 as i32\n    store cfg+12, 16 as u32\n\
     \    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &cfg)\n\
     \    c = call @chk(pid, -22)\n    cnt = add cnt, c\n    !c\n    !pid\n\
     \    store cfg+12, 1 as u32\n    store cfg+32, 5 as i32\n\
     \    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &cfg)\n\
     \    c = call @chk(pid, -22)\n    cnt = add cnt, c\n    !c\n    !pid\n\
+    \    store cfg+0, -1 as i32
+    store cfg+4, -1 as i32
+    store cfg+8, -1 as i32
+    store cfg+12, 8 as u32
+    store cfg+16, 0 as u64
+    store cfg+24, 0 as u64
+    store cfg+32, 0 as i32
+    store argv+0, &TRUEN as ptr
+    store argv+8, 4 as u64
+    store envp+0, &PATHENV as ptr
+    store envp+8, 22 as u64
+    pid = call @sa_unix_spawn(&TRUEN, 4, &argv, 1, &envp, 1, &cfg)
+    pos = sgt pid, 0
+    c = call @chk(pos, 1)
+    cnt = add cnt, c
+    !c
+    !pos
+    w = call @sa_unix_waitpid(pid, &st, 0)
+    c = call @chk(w, pid)
+    cnt = add cnt, c
+    !c
+    !w
+    !pid
+    v = load st+0 as i32
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    store envp+0, &PATHBAD as ptr
+    store envp+8, 17 as u64
+    pid = call @sa_unix_spawn(&TRUEN, 4, &argv, 1, &envp, 1, &cfg)
+    c = call @chk(pid, -2)
+    cnt = add cnt, c
+    !c
+    !pid
+    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &envp, 1, &cfg)
+    pos = sgt pid, 0
+    c = call @chk(pos, 1)
+    cnt = add cnt, c
+    !c
+    !pos
+    w = call @sa_unix_waitpid(pid, &st, 0)
+    !w
+    !pid
+    r = call @sa_std_fs_open_write(&OUTP, 18, 1, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    h = load slot+0 as u64
+    r = call @sa_std_fd_as_raw(h, &slot)
+    !r
+    !h
+    fd = load slot+0 as i32
+    store cfg+0, -2 as i32
+    store cfg+4, fd as i32
+    store cfg+8, -2 as i32
+    store cfg+12, 4 as u32
+    store argv+0, &SHP as ptr
+    store argv+8, 7 as u64
+    store argv+16, &DASHC as ptr
+    store argv+24, 2 as u64
+    store argv+32, &FDSCRIPT as ptr
+    store argv+40, 42 as u64
+    pid = call @sa_unix_spawn(&SHP, 7, &argv, 3, &np, 0, &cfg)
+    pos = sgt pid, 0
+    c = call @chk(pos, 1)
+    cnt = add cnt, c
+    !c
+    !pos
+    w = call @sa_unix_waitpid(pid, &st, 0)
+    c = call @chk(w, pid)
+    cnt = add cnt, c
+    !c
+    !w
+    !pid
+    r = call @sa_fd_close(fd)
+    !r
+    !fd
+    r = call @sa_std_fs_open_read(&OUTP, 18, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    h = load slot+0 as u64
+    r = call @sa_std_fd_as_raw(h, &slot)
+    !r
+    !h
+    fd = load slot+0 as i32
+    n = call @sa_fd_read(fd, &buf, 64)
+    c = call @chk(n, 64)
+    cnt = add cnt, c
+    !c
+    !n
+    r = call @sa_fd_close(fd)
+    !r
+    !fd
     \    !np\n    !argv\n    !envp\n    !cfg\n    !slot\n    !buf\n    !st\n\
-    \    ok = eq cnt, 19\n    !cnt\n    br ok -> L_Y, L_N\n\
+    \    ok = eq cnt, 29\n    !cnt\n    br ok -> L_Y, L_N\n\
      L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
      L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
   in
