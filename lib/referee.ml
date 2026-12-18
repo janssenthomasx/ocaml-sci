@@ -1762,12 +1762,14 @@ let verify module_ =
   stat_clones := 0; stat_joins := 0; stat_blocks := 0;
   stat_join_fast := 0; stat_join_merge_rows := 0; stat_join_changed := 0;
   tm_clone := 0.0; tm_join := 0.0; tm_process := 0.0;
-  let t0 =
-    if Sys.getenv_opt "SA_PROFILE" <> None then Unix.gettimeofday () else 0.0
-  in
+  let profile = Sys.getenv_opt "SA_PROFILE" <> None in
+  let t_pre = if profile then Unix.gettimeofday () else 0.0 in
   precheck_calls module_;
-  if Sys.getenv_opt "SA_PROFILE" <> None then
-    Printf.eprintf "[profile] precheck %.3fs\n%!" (Unix.gettimeofday () -. t0);
+  (* verify-body clock starts after precheck: the old single t0
+     counted precheck in both segments, inflating verify-body *)
+  let t0 = if profile then Unix.gettimeofday () else 0.0 in
+  if profile then
+    Printf.eprintf "[profile] precheck %.3fs\n%!" (t0 -. t_pre);
   let total = ref 0 in
   (* const name -> index, built once per module: rebuilding it in
      every verify_func made const-heavy chunks O(functions*consts).
@@ -1802,7 +1804,7 @@ let verify module_ =
          total := !total + verify_func module_ const_index fsig
        end)
     module_.sigs;
-  if Sys.getenv_opt "SA_PROFILE" <> None then
+  if profile then
     Printf.eprintf "[profile] verify-body total %.3fs clones=%d joins=%d join_fast=%d join_merge_rows=%d join_changed=%d blocks=%d clone=%.2fs join=%.2fs process=%.2fs\n%!"
       (Unix.gettimeofday () -. t0) !stat_clones !stat_joins !stat_join_fast
       !stat_join_merge_rows !stat_join_changed !stat_blocks

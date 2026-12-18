@@ -50,7 +50,7 @@ let trap_at (t : Trap.t) ~file ~lineno ~msg ?hint ?reg () =
     (Trap.make t ~message:msg ~file ~line:lineno ~source_line:lineno
        ?register:reg ?hint ())
 
-let read_file_lines path =
+let read_file_content path =
   let ic =
     try open_in_bin path with
     | Sys_error _ ->
@@ -68,10 +68,15 @@ let read_file_lines path =
              ~hint:"split the file or raise SA_MAX_SOURCE_BYTES" ())
   in
   close_in ic;
-  (* single index scan (compile perf): split_on_char + mapi built
-     two whole-file lists and copied every line twice *)
+  content
+
+(* Visit each line of [content] in order, including the final
+   segment after a trailing newline (possibly empty), with CRLF
+   stripped.  Shared by read_file_lines and collect_file_into so
+   collect can push/expand lines during the scan instead of
+   building a raw list and traversing it again. *)
+let iter_content_lines content f =
   let n = String.length content in
-  let acc = ref [] in
   let start = ref 0 in
   let lineno = ref 1 in
   for i = 0 to n - 1 do
@@ -80,9 +85,7 @@ let read_file_lines path =
       let len =
         if len > 0 && content.[i - 1] = '\r' then len - 1 else len
       in
-      acc :=
-        { text = String.sub content !start len; file = path; lineno = !lineno }
-        :: !acc;
+      f (String.sub content !start len) !lineno;
       incr lineno;
       start := i + 1
     end
@@ -91,9 +94,14 @@ let read_file_lines path =
   let len =
     if len > 0 && content.[n - 1] = '\r' then len - 1 else len
   in
-  List.rev
-    ({ text = String.sub content !start len; file = path; lineno = !lineno }
-     :: !acc)
+  f (String.sub content !start len) !lineno
+
+let read_file_lines path =
+  let content = read_file_content path in
+  let acc = ref [] in
+  iter_content_lines content
+    (fun text lineno -> acc := { text; file = path; lineno } :: !acc);
+  List.rev !acc
 
 (* Lexical path normalization: make absolute against cwd and fold
    "." / ".." components without touching the filesystem. *)
@@ -262,7 +270,7 @@ let is_import_line text =
   && text.[!i + 6] = 't'
 
 let parse_import_path text ~file ~lineno =
-  let t = String.trim (Util.strip_comment text) in
+  let t = Util.strip_comment_trim text in
   let rest = String.trim (String.sub t 7 (String.length t - 7)) in
   if rest = "" || rest.[0] <> '"' then
     trap_at Trap.Forbidden_syntax ~file ~lineno
@@ -316,7 +324,13 @@ let line_buf_push buf ln =
   buf.arr.(buf.len) <- ln;
   buf.len <- buf.len + 1
 
-let line_buf_to_list buf = Array.to_list (Array.sub buf.arr 0 buf.len)
+let line_buf_to_list buf =
+  (* cons from the tail: Array.sub copied the whole buffer first *)
+  let acc = ref [] in
+  for i = buf.len - 1 downto 0 do
+    acc := buf.arr.(i) :: !acc
+  done;
+  !acc
 
 let rec collect_file_into ctx buf ~sidecar path =
   let canon = normalize_path path in
@@ -335,18 +349,19 @@ let rec collect_file_into ctx buf ~sidecar path =
            if Sys.file_exists sib then
              collect_file_into ctx buf ~sidecar:true sib)
         [ ".sai"; ".sal" ];
-    let raw = read_file_lines canon in
-    List.iter
-      (fun ln ->
-         if is_import_line ln.text then begin
-           let p = parse_import_path ln.text ~file:ln.file ~lineno:ln.lineno in
+    (* fused scan: lines are pushed / imports expanded during the
+       content scan, no raw list is built and re-traversed *)
+    let content = read_file_content canon in
+    iter_content_lines content
+      (fun text lineno ->
+         if is_import_line text then begin
+           let p = parse_import_path text ~file:canon ~lineno in
            let resolved =
              resolve_import ~from_file:canon ~extra_paths:ctx.extra_paths p
            in
            collect_file_into ctx buf ~sidecar:false resolved
          end
-         else line_buf_push buf ln)
-      raw;
+         else line_buf_push buf { text; file = canon; lineno });
     Hashtbl.remove ctx.visiting canon;
     Hashtbl.replace ctx.seen canon true
   end
@@ -1644,35 +1659,44 @@ let classify_assignment ctx ln lhs rhs =
            end
          in
          let target_ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
-         let get idx =
-           if idx < List.length arg_toks then
-             Some (value_of_text ctx (List.nth arg_toks idx) ~file ~lineno)
-           else None
-         in
+         (* match operands directly: get idx re-ran List.length and
+            List.nth per operand.  Present operands are still parsed
+            left-to-right before any arity trap, as before. *)
+         let v tok = value_of_text ctx tok ~file ~lineno in
          if op_is_unary op then
-           (match get 0 with
-            | Some a ->
-                append_inst ctx ln (Op { dst; op; a; b = None; c = None; target_ty }) ln.text
-            | None ->
+           (match arg_toks with
+            | a :: _ ->
+                append_inst ctx ln (Op { dst; op; a = v a; b = None; c = None; target_ty }) ln.text
+            | [] ->
                 trap_at Trap.Forbidden_syntax ~file ~lineno
                   ~msg:(Printf.sprintf "unary op '%s' needs an operand" first_word) ())
          else if op_is_ternary op then
-           (match (get 0, get 1, get 2) with
-            | Some a, Some b, Some c ->
+           (match arg_toks with
+            | a :: b :: c :: _ ->
+                let a = v a in let b = v b in let c = v c in
                 append_inst ctx ln (Op { dst; op; a; b = Some b; c = Some c; target_ty }) ln.text
-            | _ ->
+            | a :: b :: [] ->
+                ignore (v a); ignore (v b);
+                trap_at Trap.Forbidden_syntax ~file ~lineno
+                  ~msg:(Printf.sprintf "op '%s' needs three operands" first_word) ()
+            | a :: [] ->
+                ignore (v a);
+                trap_at Trap.Forbidden_syntax ~file ~lineno
+                  ~msg:(Printf.sprintf "op '%s' needs three operands" first_word) ()
+            | [] ->
                 trap_at Trap.Forbidden_syntax ~file ~lineno
                   ~msg:(Printf.sprintf "op '%s' needs three operands" first_word) ())
          else
-           (match (get 0, get 1) with
-            | Some a, Some b ->
+           (match arg_toks with
+            | a :: b :: _ ->
+                let a = v a in let b = v b in
                 append_inst ctx ln (Op { dst; op; a; b = Some b; c = None; target_ty }) ln.text
-            | Some a, None ->
+            | [ a ] ->
                 (* unary-looking use of a binary op name: treat as assign-like op with zero *)
                 append_inst ctx ln
-                  (Op { dst; op; a; b = Some (Imm 0L); c = None; target_ty })
+                  (Op { dst; op; a = v a; b = Some (Imm 0L); c = None; target_ty })
                   ln.text
-            | _ ->
+            | [] ->
                 trap_at Trap.Forbidden_syntax ~file ~lineno
                   ~msg:(Printf.sprintf "op '%s' needs operands" first_word) ())
      | _ ->
@@ -1923,8 +1947,7 @@ let classify_direct ctx ln t =
       ~hint:"see docs/llm_cheat_sheet.md for the SA line forms" ()
 
 let rec classify_line ctx ln =
-  let raw = Util.strip_comment ln.text in
-  let t = String.trim raw in
+  let t = Util.strip_comment_trim ln.text in
   if t = "" then ()
   else if t.[0] = '#' && Util.starts_with t "#loc" then begin
     let rest = String.trim (String.sub t 4 (String.length t - 4)) in
@@ -2378,7 +2401,7 @@ let hygiene_rename ctx ?(exclude = []) body_lines =
   in
   List.iter
     (fun raw ->
-       let t = String.trim (Util.strip_comment raw) in
+       let t = Util.strip_comment_trim raw in
        if is_label_line t then add_def (String.sub t 0 (String.length t - 1))
        else
          (match find_assignment t with
@@ -2441,7 +2464,7 @@ let find_block_end arr start opener closer =
   let i = ref (start + 1) in
   let found = ref None in
   while !i < Array.length arr && !found = None do
-    let t = String.trim (Util.strip_comment arr.(!i).text) in
+    let t = Util.strip_comment_trim arr.(!i).text in
     if starts_word t opener then incr depth
     else if t = closer then begin
       decr depth;
@@ -2598,7 +2621,7 @@ let rec emit_lines ctx ~depth lines =
        which does its own strip+trim (compile perf) *)
     let c0 = first_non_ws ln.text in
     let t =
-      if c0 = '[' || c0 = 'E' then String.trim (Util.strip_comment ln.text)
+      if c0 = '[' || c0 = 'E' then Util.strip_comment_trim ln.text
       else ""
     in
     if starts_word t "[REP" then begin
@@ -2637,7 +2660,7 @@ let rec emit_lines ctx ~depth lines =
            let exclude_templates =
              Util.concat_map
                (fun bl ->
-                  let t = String.trim (Util.strip_comment bl.text) in
+                  let t = Util.strip_comment_trim bl.text in
                   raw_lhs_names t)
                body
            in
@@ -2679,7 +2702,7 @@ let rec emit_lines ctx ~depth lines =
       let else_pos = ref None and end_pos = ref None in
       let d = ref 1 and j = ref (!i + 1) in
       while !j < n && !end_pos = None do
-        let bt = String.trim (Util.strip_comment arr.(!j).text) in
+        let bt = Util.strip_comment_trim arr.(!j).text in
         if starts_word bt "[IF" then incr d
         else if bt = "[END_IF]" then begin
           decr d;
@@ -2998,7 +3021,7 @@ let rec emit_lines ctx ~depth lines =
                      exports by design and must not be renamed *)
                   Util.concat_map
                     (fun raw ->
-                       let t = String.trim (Util.strip_comment raw) in
+                       let t = Util.strip_comment_trim raw in
                        let lhs_list = raw_lhs_names t
                        in
                        Util.filter_map

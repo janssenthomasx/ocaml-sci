@@ -183,6 +183,31 @@ let strip_comment line =
   in
   go 0
 
+(* Fused trim(strip_comment line): one quote-aware scan finds the
+   comment cut, trim bounds are taken inside it, and a single
+   substring is copied (none when the line needs neither).  The
+   two-step form scanned the line twice and copied it twice on
+   commented/indented lines, which is most of a generated unit. *)
+let strip_comment_trim line =
+  let n = String.length line in
+  let in_q = ref false and esc = ref false in
+  let cut = ref n in
+  let i = ref 0 in
+  while !i < n && !cut = n do
+    let c = line.[!i] in
+    if !esc then esc := false
+    else if c = '\\' && !in_q then esc := true
+    else if c = '"' then in_q := not !in_q
+    else if not !in_q && c = '/' && !i + 1 < n && line.[!i + 1] = '/' then
+      cut := !i;
+    incr i
+  done;
+  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012' in
+  let a = ref 0 and b = ref !cut in
+  while !a < !b && is_ws line.[!a] do incr a done;
+  while !b > !a && is_ws line.[!b - 1] do decr b done;
+  if !a = 0 && !b = n then line else String.sub line !a (!b - !a)
+
 let trim = String.trim
 
 (* String.trim allocates a fresh copy even when nothing is
