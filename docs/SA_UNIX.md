@@ -183,5 +183,14 @@ does not clear the slot. Names follow komodo 62841 item 8.
   Unlike sa_fs_metadata (lstat, perm-only mode, rdev 0),
   mode here is the full st_mode. path_len over 4095 is
   -ENAMETOOLONG, empty path -ENOENT, null out -EFAULT.
+- sa_access(&path, path_len, mode) -> i32: faccessat(AT_FDCWD,
+  path, mode, 0); mode is F_OK 0 / X_OK 1 / W_OK 2 / R_OK 4
+  bits, invalid bits -EINVAL from the kernel. Real uid/gid
+  (no AT_EACCESS), matching Unix.access.
+- sa_chmod(&path, path_len, mode) -> i32: fchmodat(AT_FDCWD,
+  path, mode, 0), follows links. sa_fchmod(fd, mode) -> i32:
+  fchmod. Mode is the permission/special bits; the kernel
+  masks the rest. Path rules as sa_stat (over 4095
+  -ENAMETOOLONG, empty -ENOENT, null -EFAULT).
 - sa_fs_mkfifo ASM now issues mknod S_IFIFO|mode (was
   syscall 80 chdir, a silent wrong success).

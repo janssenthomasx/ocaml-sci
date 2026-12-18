@@ -1281,6 +1281,7 @@ let builtin_externs =
     "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
     "sa_unix_getsid"; "sa_unix_exit"; "sa_unix_lockf";
     "sa_pipe"; "sa_dup2"; "sa_fcntl"; "sa_umask"; "sa_stat"; "sa_lstat"; "sa_fstat";
+    "sa_access"; "sa_chmod"; "sa_fchmod";
     "sa_signal_watch"; "sa_signal_pending"; "sa_signal_ignore";
     "sa_signal_default"; "sa_alarm"; "sa_ioctl";
     "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
@@ -12519,6 +12520,7 @@ let emit_builtins ~link m buf =
       "sa_unix_getsid"; "sa_unix_exit"; "sa_unix_lockf";
       "sa_pipe"; "sa_dup2"; "sa_fcntl"; "sa_umask";
       "sa_stat"; "sa_lstat"; "sa_fstat";
+      "sa_access"; "sa_chmod"; "sa_fchmod";
       "sa_signal_watch";
       "sa_signal_pending"; "sa_signal_ignore"; "sa_signal_default";
       "sa_alarm"; "sa_ioctl" ]
@@ -13239,6 +13241,64 @@ let emit_builtins ~link m buf =
       e "    jz .Lunix_efault";
       e "    movsxd rdi, edi";
       e "    mov eax, 5";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    xor eax, eax";
+      e "    ret"
+    end;
+    if (declared "sa_access" && not (defined "sa_access"))
+       || (declared "sa_chmod" && not (defined "sa_chmod")) then begin
+      (* shared: rdi path rsi len edx mode, syscall num in r8d;
+         faccessat/fchmodat(AT_FDCWD, path, mode, 0) *)
+      e ".Lsa_access_common:";
+      e "    cmp rsi, 4095";
+      e "    ja .Lunix_enametoolong";
+      e "    test rsi, rsi";
+      e "    jle .Lunix_enoent";
+      e "    test rdi, rdi";
+      e "    jz .Lunix_efault";
+      e "    sub rsp, 4224";
+      e "    mov [rsp], rdx";
+      e "    mov [rsp+8], r8";
+      e "    lea rcx, [rsp+128]";
+      e "    xor r9d, r9d";
+      e ".Lsa_access_copy:";
+      e "    cmp r9, rsi";
+      e "    jae .Lsa_access_nul";
+      e "    mov al, [rdi+r9]";
+      e "    mov [rcx+r9], al";
+      e "    inc r9";
+      e "    jmp .Lsa_access_copy";
+      e ".Lsa_access_nul:";
+      e "    mov byte ptr [rcx+r9], 0";
+      e "    mov rdi, -100";
+      e "    lea rsi, [rsp+128]";
+      e "    mov rdx, [rsp]";
+      e "    xor r10d, r10d";
+      e "    mov rax, [rsp+8]";
+      e "    syscall";
+      e "    add rsp, 4224";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    xor eax, eax";
+      e "    ret";
+      if declared "sa_access" && not (defined "sa_access") then begin
+        e "sa_access:";
+        e "    mov r8d, 269";
+        e "    jmp .Lsa_access_common"
+      end;
+      if declared "sa_chmod" && not (defined "sa_chmod") then begin
+        e "sa_chmod:";
+        e "    mov r8d, 268";
+        e "    jmp .Lsa_access_common"
+      end
+    end;
+    if declared "sa_fchmod" && not (defined "sa_fchmod") then begin
+      e "sa_fchmod:";
+      e "    movsxd rdi, edi";
+      e "    movsxd rsi, esi";
+      e "    mov eax, 91";
       e "    syscall";
       e "    cmp rax, 0";
       e "    jl .Lunix_err";

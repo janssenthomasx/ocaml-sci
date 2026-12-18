@@ -30189,6 +30189,9 @@ let test_unix_fdstat () =
      @extern sa_stat(&path: ptr, path_len: u64, &out: ptr) -> i32\n\
      @extern sa_lstat(&path: ptr, path_len: u64, &out: ptr) -> i32\n\
      @extern sa_fstat(fd: i32, &out: ptr) -> i32\n\
+     @extern sa_access(&path: ptr, path_len: u64, mode: i32) -> i32\n\
+     @extern sa_chmod(&path: ptr, path_len: u64, mode: i32) -> i32\n\
+     @extern sa_fchmod(fd: i32, mode: i32) -> i32\n\
      @extern sa_fd_read(fd: i32, &buf: ptr, cap: i64) -> i64\n\
      @extern sa_fd_write(fd: i32, &buf: ptr, len: i64) -> i64\n\
      @extern sa_fd_close(fd: i32) -> i64\n\
@@ -30292,9 +30295,38 @@ let test_unix_fdstat () =
     \    mode = load stb2+24 as u32\n    kind = and mode, 61440\n    !mode\n\
     \    c = call @chk(kind, 4096)\n    cnt = add cnt, c\n    !c\n    !kind\n\
     \    r = call @sa_fs_remove_file(&FIFOP, 16)\n    !r\n\
+    \    r = call @sa_access(&FP, 15, 0)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_access(&FP, 15, 4)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_access(&FP, 15, 1)\n\
+    \    c = call @chk(r, -13)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_access(&NOPE, 20, 0)\n\
+    \    c = call @chk(r, -2)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_access(&FP, 15, 8)\n\
+    \    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_chmod(&FP, 15, 384)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_stat(&FP, 15, &stb2)\n    !r\n\
+    \    mode = load stb2+24 as u32\n    perm = and mode, 511\n    !mode\n\
+    \    c = call @chk(perm, 384)\n    cnt = add cnt, c\n    !c\n    !perm\n\
+    \    r = call @sa_chmod(&NOPE, 20, 384)\n\
+    \    c = call @chk(r, -2)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_fchmod(9999, 384)\n\
+    \    c = call @chk(r, -9)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_std_fs_open_read(&FP, 15, &slot)\n    !r\n\
+    \    h = load slot+0 as u64\n\
+    \    r = call @sa_std_fd_as_raw(h, &slot)\n    !r\n    !h\n\
+    \    fd = load slot+0 as i32\n\
+    \    r = call @sa_fchmod(fd, 420)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_fd_close(fd)\n    !r\n    !fd\n\
+    \    r = call @sa_stat(&FP, 15, &stb2)\n    !r\n\
+    \    mode = load stb2+24 as u32\n    perm = and mode, 511\n    !mode\n\
+    \    c = call @chk(perm, 420)\n    cnt = add cnt, c\n    !c\n    !perm\n\
     \    r = call @sa_fs_remove_file(&FP, 15)\n    !r\n\
     \    !np\n    !fds\n    !buf\n    !stb\n    !stb2\n    !slot\n\
-    \    ok = eq cnt, 34\n    !cnt\n    br ok -> L_Y, L_N\n\
+    \    ok = eq cnt, 45\n    !cnt\n    br ok -> L_Y, L_N\n\
      L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
      L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
   in

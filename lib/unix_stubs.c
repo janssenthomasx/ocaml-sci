@@ -221,6 +221,24 @@ CAMLprim value sa_stat_c(value path, value follow, value out)
   memcpy(Bytes_val(out), &st, sizeof st < 144 ? sizeof st : 144);
   return Val_int(0);
 }
+CAMLprim value sa_access_c(value path, value mode)
+{
+  if (faccessat(AT_FDCWD, String_val(path), Int_val(mode), 0) < 0)
+    return Val_int(-errno);
+  return Val_int(0);
+}
+CAMLprim value sa_chmod_c(value path, value mode)
+{
+  if (fchmodat(AT_FDCWD, String_val(path), (mode_t)Int_val(mode), 0) < 0)
+    return Val_int(-errno);
+  return Val_int(0);
+}
+CAMLprim value sa_fchmod_c(value fd, value mode)
+{
+  if (fchmod(Int_val(fd), (mode_t)Int_val(mode)) < 0)
+    return Val_int(-errno);
+  return Val_int(0);
+}
 CAMLprim value sa_fstat_c(value fd, value out)
 {
   struct stat st;

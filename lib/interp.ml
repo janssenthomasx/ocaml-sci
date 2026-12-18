@@ -174,6 +174,9 @@ external dup2_c : int -> int -> int -> int = "sa_dup2_c"
 external fcntl_c : int -> int -> int -> int = "sa_fcntl_c"
 external stat_c : string -> int -> bytes -> int = "sa_stat_c"
 external fstat_c : int -> bytes -> int = "sa_fstat_c"
+external access_c : string -> int -> int = "sa_access_c"
+external chmod_c : string -> int -> int = "sa_chmod_c"
+external fchmod_c : int -> int -> int = "sa_fchmod_c"
 external ioctl_buf_c : int -> int -> bytes -> int = "sa_ioctl_buf_c"
 external ioctl_int_c : int -> int -> int -> int = "sa_ioctl_int_c"
 external ifaddrs_json : unit -> string = "sa_ifaddrs_json"
@@ -19790,6 +19793,23 @@ and call_builtin it name args =
           r
         end
       in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_access" | "sa_chmod" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let ret =
+        if plen > 4095 then -36
+        else if plen <= 0 then -2
+        else if to_int64 (need 0) = 0L then -14
+        else (if name = "sa_access" then access_c else chmod_c)
+               (bytes_of_ptr it (need 0) plen)
+               (Int64.to_int (to_int64 (need 2)))
+      in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_fchmod" ->
+      let ret = fchmod_c (Int64.to_int (to_int64 (need 0)))
+                  (Int64.to_int (to_int64 (need 1))) in
       if ret < 0 then last_errno_state := Int64.of_int (-ret);
       VInt (Int64.of_int ret)
   | "sa_thr_mutex_init" | "sa_thr_cond_init" ->

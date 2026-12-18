@@ -1409,3 +1409,6 @@ sa_umask	no-sai				1
 sa_stat	no-sai				1
 sa_lstat	no-sai				1
 sa_fstat	no-sai				1
+sa_access	no-sai				1
+sa_chmod	no-sai				1
+sa_fchmod	no-sai				1
