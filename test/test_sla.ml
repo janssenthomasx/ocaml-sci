@@ -699,9 +699,8 @@ let test_unit5 () =
     0 "mid\nsmall\n";
   expect_run "string if expr len"
     "fn main() -> i32 { let s = if 1 > 0 { \"abcd\" } else { \"xy\" }; return len(s); }" 4;
-  expect_sla_error "reject if expr no else value"
-    "fn main() -> i32 { let x = if true { 1 }; return x; }"
-    "if expression without else";
+  expect_run "if expr no else value (unit 21 S3a)"
+    "fn main() -> i32 { let x = if true { 1 }; return x; }" 1;
   expect_sla_error "reject if expr branch type mismatch"
     "fn main() -> i32 { let x: i32 = if true { 1 } else { true }; return x; }"
     "type mismatch";
@@ -2697,9 +2696,8 @@ let test_unit11 () =
     "fn f(^x: i32) -> i32 { return x; } \
      fn main() -> i32 { let x = 1; let r = f(^x); return x + r; }"
     "moved";
-  expect_sla_error "reject borrow expr outside call arg"
-    "fn main() -> i32 { let a = [1, 2]; let b = ^a; return b[0]; }"
-    "only supported as call arguments";
+  expect_run "borrow expr outside call arg (unit 21 S3a)"
+    "fn main() -> i32 { let a = [1, 2]; let b = ^a; return b[0]; }" 1;
   expect_sla_error "reject borrow call result arg"
     "fn make() -> [int; 2] { return [1, 2]; } \
      fn f(^a: [int; 2]) -> i32 { return a[0]; } \

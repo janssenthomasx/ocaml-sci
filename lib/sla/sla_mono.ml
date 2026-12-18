@@ -203,6 +203,7 @@ let rec resolve_ty ctx subst span ty =
       else ty
   | Vec_ty t -> Vec_ty (resolve_ty ctx subst span t)
   | Box_ty t -> Box_ty (resolve_ty ctx subst span t)
+  | Refcell_ty t -> Refcell_ty (resolve_ty ctx subst span t)
   | Slice_ty t -> Slice_ty (resolve_ty ctx subst span t)
   | Ref_ty t -> Ref_ty (resolve_ty ctx subst span t)
   | Iter_ty t -> Iter_ty (resolve_ty ctx subst span t)
@@ -327,6 +328,7 @@ let rec ov_ty_tag = function
       Printf.sprintf "u%d%s" (String.length name) name
   | Vec_ty elem -> "u3Vec_" ^ ov_ty_tag elem
   | Box_ty elem -> "u3Box_" ^ ov_ty_tag elem
+  | Refcell_ty elem -> "u7RefCell_" ^ ov_ty_tag elem
   | Slice_ty elem -> "s_" ^ ov_ty_tag elem
   | Ref_ty elem -> "r_" ^ ov_ty_tag elem
   | Iter_ty elem -> "u4Iter_" ^ ov_ty_tag elem
@@ -384,6 +386,7 @@ let rec ov_ty_name = function
   | Enum_ty n -> n
   | Vec_ty t -> Printf.sprintf "Vec<%s>" (ov_ty_name t)
   | Box_ty t -> Printf.sprintf "Box<%s>" (ov_ty_name t)
+  | Refcell_ty t -> Printf.sprintf "RefCell<%s>" (ov_ty_name t)
   | Iter_ty t -> Printf.sprintf "Iter<%s>" (ov_ty_name t)
   | Slice_ty t -> Printf.sprintf "&[%s]" (ov_ty_name t)
   | Ref_ty t -> Printf.sprintf "&%s" (ov_ty_name t)
@@ -561,6 +564,18 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
                    | None -> None)
               | "into_raw", [ _ ] -> Some (Prim Sa_types.U64)
               | _ -> None)
+           else if
+             tname = "RefCell"
+             && not (Hashtbl.mem ctx.gstructs "RefCell")
+             && not (Hashtbl.mem ctx.plain_structs "RefCell")
+             && not (Hashtbl.mem ctx.plain_enums "RefCell")
+           then
+             (match (mname, args) with
+              | "new", [ v ] ->
+                  (match infer_ty ctx subst env v with
+                   | Some elem -> Some (Refcell_ty elem)
+                   | None -> None)
+              | _ -> None)
            else None)
   | Binary (op, a, b) ->
       (match op with
@@ -576,6 +591,25 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
   | Unary (Not, _) -> Some (Prim Sa_types.I1)
   | Unary (_, e') -> infer_ty ctx subst env e'
   | Borrow e' -> infer_ty ctx subst env e'
+  | Deref e' ->
+      (match infer_ty ctx subst env e' with
+       | Some (Box_ty elem) | Some (Refcell_ty elem)
+       | Some (Ref_ty elem) -> Some elem
+       | Some Raw_ptr -> None
+       | t -> t)
+  | Try e' ->
+      (* The payload type is not recoverable from the
+         monomorphized enum name alone; instantiation
+         inference falls back to the expected type. *)
+      (match infer_ty ctx subst env e' with
+       | Some ty ->
+           (match opt_payload_of ctx ty with
+            | Some payload -> Some payload
+            | None ->
+                (match res_payloads_of ctx ty with
+                 | Some (ok_ty, _) -> Some ok_ty
+                 | None -> None))
+       | None -> None)
   | Ref e' ->
       (match infer_ty ctx subst env e' with
        | Some t -> Some (Ref_ty t)
@@ -1086,6 +1120,15 @@ and unify ctx span fname subst_ref pat aty (a : expr) =
                 "argument to generic function '%s' has type %s, \
                  expected a Vec"
                 fname (ty_name_of aty)))
+  | Refcell_ty p ->
+      (match aty with
+       | Refcell_ty at -> unify ctx span fname subst_ref p at a
+       | _ ->
+           err span
+             (Printf.sprintf
+                "argument to generic function '%s' has type %s, \
+                 expected a RefCell"
+                fname (ty_name_of aty)))
   | Box_ty p ->
       (match aty with
        | Box_ty at -> unify ctx span fname subst_ref p at a
@@ -1127,6 +1170,7 @@ and ty_name_of = function
   | Enum_ty n -> n
   | Vec_ty t -> Printf.sprintf "Vec<%s>" (ty_name_of t)
   | Box_ty t -> Printf.sprintf "Box<%s>" (ty_name_of t)
+  | Refcell_ty t -> Printf.sprintf "RefCell<%s>" (ty_name_of t)
   | Slice_ty t -> Printf.sprintf "&[%s]" (ty_name_of t)
   | Ref_ty t -> Printf.sprintf "&%s" (ty_name_of t)
   | Iter_ty t -> Printf.sprintf "Iter<%s>" (ty_name_of t)
@@ -1570,6 +1614,10 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       mk (Unary (op, rewrite_expr ctx subst env ~expected:None e'))
   | Borrow e' ->
       mk (Borrow (rewrite_expr ctx subst env ~expected:None e'))
+  | Deref e' ->
+      mk (Deref (rewrite_expr ctx subst env ~expected:None e'))
+  | Try e' ->
+      mk (Try (rewrite_expr ctx subst env ~expected:None e'))
   | Ref e' ->
       mk (Ref (rewrite_expr ctx subst env ~expected:None e'))
   | Cast (e', ty) ->
@@ -2594,6 +2642,25 @@ let monomorphize (prog : program) : program =
                     cvalue =
                       rewrite_expr ctx [] [] ~expected:(Some cty)
                         c.cvalue })
+         | Macro m ->
+             (* User macros (unit 21 S3a) pass through with
+                their declared parameter types resolved; the
+                body is deliberately not rewritten here: it is
+                expanded at lowering time in the caller's
+                environment, and an unreferenced macro body
+                must not fail this pass. *)
+             Some
+               (Macro
+                  { m with
+                    mparams =
+                      List.map
+                        (fun p ->
+                           { p with
+                             mpty =
+                               Option.map
+                                 (resolve_ty ctx [] p.mpspan)
+                                 p.mpty })
+                        m.mparams })
          | Import _ -> Some d)
       prog.decls
   in

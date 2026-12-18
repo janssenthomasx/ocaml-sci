@@ -29,6 +29,12 @@ type state = {
      a fieldless variant must not swallow a following [{]
      (e.g. an [if] block after [e == E::A]). *)
   variant_kinds : (string * string * [ `Unit | `Struct | `Tuple ]) list;
+  (* macro names declared so far in this file (unit 21 S3a);
+     a second declaration of one name is a Redeclaration.
+     Cross-file duplicates (imports splice several files into
+     one program) are caught again when the lowering builds
+     its macro registry. *)
+  mutable macro_names : string list;
 }
 
 let cur st = st.toks.(st.pos)
@@ -189,6 +195,22 @@ and parse_ty_primary ?(sugar_ok = true) st =
            err st
              "bare 'Box' without an element type is not in the \
               sla unit 21 subset (write Box<T>)")
+  | Sla_lexer.Ident "RefCell"
+    when not (List.mem "RefCell" st.struct_names) ->
+      (* Builtin [RefCell<T>] (unit 21 S3a L5); a user-declared
+         generic struct named [RefCell] keeps the
+         generic-struct route below. *)
+      advance st;
+      (match kind st with
+       | Sla_lexer.Symbol Sla_lexer.Less_than ->
+           advance st;
+           let elem = parse_ty ~sugar_ok st in
+           expect_gt st "RefCell element type";
+           Refcell_ty elem
+       | _ ->
+           err st
+             "bare 'RefCell' without an element type is not in \
+              the sla unit 21 subset (write RefCell<T>)")
   | Sla_lexer.Ident "Vec" ->
       advance st;
       (match kind st with
@@ -412,15 +434,24 @@ and parse_unary st =
       (* [^place] borrow argument (unit 11).  Parsing accepts
          it in prefix position; lowering only supports it as
          a call argument against a [^] parameter and rejects
-         every other position loudly. *)
+         every other position loudly.  The operand is a unary
+         expression so [^*p] and [*^p] nest (unit 21 S3a L5). *)
       advance st;
-      { edesc = Borrow (parse_postfix st); espan = sp }
+      { edesc = Borrow (parse_unary st); espan = sp }
   | Sla_lexer.Symbol Sla_lexer.Ampersand ->
       (* [&place] borrow argument (unit 21 slice S2); lowering
          only supports it as a call argument against an [&]
-         parameter or an extern out-parameter. *)
+         parameter or an extern out-parameter.  The operand
+         is a unary expression so [&*p] / [&**b] nest
+         (unit 21 S3a L5). *)
       advance st;
-      { edesc = Ref (parse_postfix st); espan = sp }
+      { edesc = Ref (parse_unary st); espan = sp }
+  | Sla_lexer.Symbol Sla_lexer.Asterisk ->
+      (* [*e] dereference (unit 21 S3a L5): binds tighter
+         than every binary operator and looser than postfix,
+         so [*a.b] is [*(a.b)] and [**x] nests. *)
+      advance st;
+      { edesc = Deref (parse_unary st); espan = sp }
   | _ -> parse_postfix st
 
 and parse_postfix st =
@@ -430,9 +461,15 @@ and parse_postfix st =
         let sp = span st in
         advance st;
         (match kind st with
-         | Sla_lexer.Int_lit _ ->
-             unsupported st "tuple field access (.0/.1)"
-         | _ -> ());
+         | Sla_lexer.Int_lit lexeme ->
+             (* Tuple field access [.N] (unit 21 S3a): the
+                index form of the tuple-as-array desugar. *)
+             advance st;
+             let idx =
+               { edesc = Int_lit (lexeme, None); espan = sp }
+             in
+             loop { edesc = Index (e, idx); espan = sp }
+         | _ ->
         let field = expect_ident st "a field or method name" in
         (match kind st with
          | Sla_lexer.Symbol Sla_lexer.L_paren ->
@@ -440,7 +477,7 @@ and parse_postfix st =
              let args = parse_args st in
              expect_sym st Sla_lexer.R_paren "')'";
              loop { edesc = Method_call (e, field, args); espan = sp }
-         | _ -> loop { edesc = Field (e, field); espan = sp })
+         | _ -> loop { edesc = Field (e, field); espan = sp }))
     | Sla_lexer.Symbol Sla_lexer.L_bracket ->
         let sp = span st in
         advance st;
@@ -482,6 +519,33 @@ and parse_postfix st =
         advance st;
         let ty = parse_ty st in
         loop { edesc = Cast (e, ty); espan = sp }
+    | Sla_lexer.Symbol Sla_lexer.Question_mark ->
+        (* [e?] try propagation vs the ternary [c ? a : b]
+           (unit 21 S3a L5), mirroring the referee parser:
+           speculatively parse a ternary then-branch; when a
+           [:] follows, the [?] is the ternary's and is left
+           for [parse_expr] (which owns the loosest
+           precedence); otherwise the [?] is the postfix try
+           operator and postfix chaining continues. *)
+        let sp = span st in
+        let saved_pos = st.pos in
+        let saved_toks = Array.copy st.toks in
+        let ternary_ok =
+          try
+            advance st;
+            let _ = parse_expr st in
+            (match kind st with
+             | Sla_lexer.Symbol Sla_lexer.Colon -> true
+             | _ -> false)
+          with Sla_error.Error _ -> false
+        in
+        st.pos <- saved_pos;
+        Array.blit saved_toks 0 st.toks 0 (Array.length saved_toks);
+        if ternary_ok then e
+        else begin
+          advance st;
+          loop { edesc = Try e; espan = sp }
+        end
     | _ -> e
   in
   loop (parse_primary st)
@@ -768,10 +832,26 @@ and parse_primary st =
       let e = parse_expr st in
       (match kind st with
        | Sla_lexer.Symbol Sla_lexer.Comma ->
-           unsupported st "tuple expressions"
-       | _ -> ());
-      expect_sym st Sla_lexer.R_paren "')'";
-      e
+           (* Tuple expression (unit 21 S3a): desugared to a
+              fixed array literal, with [.N] access desugared
+              to indexing below.  The subset has no tuple
+              type, so only homogeneous tuples lower (a
+              heterogeneous tuple fails the array element
+              check loudly); tuple type annotations stay
+              rejected by [parse_ty]. *)
+           let rec rest acc =
+             if accept_sym st Sla_lexer.Comma then
+               (match kind st with
+                | Sla_lexer.Symbol Sla_lexer.R_paren -> List.rev acc
+                | _ -> rest (parse_expr st :: acc))
+             else List.rev acc
+           in
+           let elems = rest [ e ] in
+           expect_sym st Sla_lexer.R_paren "')' after tuple expression";
+           { edesc = Array_lit elems; espan = sp }
+       | _ ->
+           expect_sym st Sla_lexer.R_paren "')'";
+           e)
   | Sla_lexer.Symbol Sla_lexer.L_bracket ->
       advance st;
       (match kind st with
@@ -1178,7 +1258,7 @@ and parse_block st =
         (match assign_op_of (kind st) with
          | Some op ->
              (match e.edesc with
-              | Ident _ | Index _ | Field _ ->
+              | Ident _ | Index _ | Field _ | Deref _ ->
                   advance st;
                   let value = parse_expr st in
                   (match op with
@@ -1197,7 +1277,7 @@ and parse_block st =
                        let value = ref value in
                        while kind st = Sla_lexer.Symbol Sla_lexer.Equal do
                          (match (!value).edesc with
-                          | Ident _ | Index _ | Field _ -> ()
+                          | Ident _ | Index _ | Field _ | Deref _ -> ()
                           | _ ->
                               err st
                                 "assignment target must be a variable, \
@@ -1793,6 +1873,55 @@ let parse_overload_decl st sp =
   ignore (accept_sym st Sla_lexer.Semicolon);
   [ Impl { itype; imethods = List.rev !methods; ispan = sp } ]
 
+(* User macro declaration (unit 21 S3a): [macro name(p, q: T)
+   { body }].  A parameter is a bare name or [name: type]
+   (the referee J-3 surface); a repeated macro name or a
+   repeated parameter name is a Redeclaration.  The body is
+   an ordinary block; it is not checked here (an unreferenced
+   macro body is never lowered). *)
+let parse_macro_decl st =
+  let sp = span st in
+  expect_kw st "macro";
+  let mname = expect_ident st "a macro name" in
+  if List.mem mname st.macro_names then
+    err st
+      (Printf.sprintf
+         "Redeclaration: macro `%s` is already defined in sla \
+          unit 21 (a macro name may be declared only once)"
+         mname);
+  st.macro_names <- mname :: st.macro_names;
+  expect_sym st Sla_lexer.L_paren "'(' after macro name";
+  let params = ref [] in
+  (match kind st with
+   | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
+   | _ ->
+       let rec loop () =
+         let psp = span st in
+         let mpname = expect_ident st "a macro parameter name" in
+         if List.exists (fun p -> p.mpname = mpname) !params then
+           err st
+             (Printf.sprintf
+                "Redeclaration: duplicate parameter `%s` in \
+                 macro `%s` in sla unit 21 (each macro \
+                 parameter name may be declared only once)"
+                mpname mname);
+         let mpty =
+           if accept_sym st Sla_lexer.Colon then
+             Some (parse_ty ~sugar_ok:false st)
+           else None
+         in
+         params := { mpname; mpty; mpspan = psp } :: !params;
+         if accept_sym st Sla_lexer.Comma then
+           (match kind st with
+            | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
+            | _ -> loop ())
+       in
+       loop ());
+  expect_sym st Sla_lexer.R_paren "')' after macro parameters";
+  let mbody = parse_block st in
+  ignore (accept_sym st Sla_lexer.Semicolon);
+  Macro { mname; mparams = List.rev !params; mbody; mspan = sp }
+
 let parse_decl st : decl list =
   let sp = span st in
   match kind st with
@@ -1861,6 +1990,7 @@ let parse_decl st : decl list =
        | Sla_lexer.Keyword "enum" ->  [parse_enum_decl st]
        | Sla_lexer.Keyword "impl" ->  [parse_impl_decl st]
        | Sla_lexer.Keyword "const" ->  [parse_const_decl st]
+       | Sla_lexer.Keyword "macro" ->  [parse_macro_decl st]
        | _ ->
            err st
              (Printf.sprintf
@@ -1877,6 +2007,15 @@ let parse_decl st : decl list =
   | Sla_lexer.Keyword "enum" ->  [parse_enum_decl st]
   | Sla_lexer.Keyword "impl" ->  [parse_impl_decl st]
   | Sla_lexer.Keyword "const" ->  [parse_const_decl st]
+  | Sla_lexer.Keyword "macro" ->  [parse_macro_decl st]
+  | Sla_lexer.Keyword "inline" ->
+      (* [inline macro] never parses as a macro declaration:
+         the referee rejects the [inline] prefix on a macro
+         outright (InlineMacroNotAllowed). *)
+      err st
+        "InlineMacroNotAllowed: 'inline' declarations are not \
+         allowed in sla unit 21 (a macro declaration takes no \
+         'inline' prefix; write plain 'macro')"
   | Sla_lexer.Keyword "union" -> unsupported st "union declarations"
   | Sla_lexer.Keyword kw ->
       err st
@@ -2017,7 +2156,8 @@ let parse_program ?seed toks =
       enum_names = seed_enums @ own_enums;
       generic_fn_names = seed_generic_fns @ own_generic_fns;
       tparams = [];
-      variant_kinds = seed_variants @ own_variants }
+      variant_kinds = seed_variants @ own_variants;
+      macro_names = [] }
   in
   let decls = ref [] in
   while kind st <> Sla_lexer.Eof do

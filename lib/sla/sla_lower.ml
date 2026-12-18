@@ -188,6 +188,36 @@ type ctx = {
   (* unit 21 slice S2: [&] (pref) parameter names of the
      function currently being lowered; cleared at each entry *)
   ref_params : (string, unit) Hashtbl.t;
+  (* unit 21 S3a (muse 65086): per-parameter may-write summary
+     keyed by (function name, parameter index): true when the
+     callee may write through that borrow parameter, directly
+     or by forwarding it to a may-write parameter.  Computed
+     once by [ensure_may_write]; proto/extern parameters count
+     as may-write. *)
+  may_write : (string * int, bool) Hashtbl.t;
+  mutable may_write_ready : bool;
+  (* unit 21 S3a (muse 65086): local borrows currently in
+     scope as (variable, resolved origin place, group id),
+     innermost first.  A plain [let] alias of a borrow shares
+     its group; a reborrow ([&x.f] rooted at a borrow) starts
+     a new group exempt from conflicting with its parent.
+     Saved/restored at every [lower_stmts] block boundary, so
+     a borrow's scope is its lexical block (the referee's
+     B2 control rejects a direct write after an unused
+     borrow, so liveness is lexical, not last-use). *)
+  mutable active_borrows : (string * string * int) list;
+  mutable borrow_group_counter : int;
+  (* per-block written-through maps (borrow variable -> the
+     block writes through it, directly or via a may-write
+     call), innermost first; computed by
+     [compute_borrow_writes] at block entry. *)
+  mutable borrow_write_stack : (string, bool) Hashtbl.t list;
+  (* unit 21 S3a L5: all parameter names of the function
+     currently being lowered; parameters arrive as untracked
+     ptr registers (or shallow home copies), so the owned
+     release pass never frees through them.  Cleared at each
+     function entry. *)
+  fn_params : (string, unit) Hashtbl.t;
   (* unit 21 slice S2: register -> pointee type for pref
      parameters whose SA register is a pointer to the caller's
      slot (scalar, string and slice pref parameters; aggregate,
@@ -237,6 +267,13 @@ type ctx = {
   (* type name -> type, for every generated deep-copy helper *)
   copy_helpers : (string, ty) Hashtbl.t;
   mutable copy_helper_order : string list;
+  (* user macros (unit 21 S3a): name -> declaration, expanded
+     inline at each call site by [lower_macro_call] *)
+  macros : (string, macro_decl) Hashtbl.t;
+  (* macro expansion nesting depth (recursion guard) and the
+     fresh-name counter for hygienic renaming *)
+  mutable macro_depth : int;
+  mutable macro_counter : int;
 }
 
 let emit ctx line =
@@ -299,6 +336,7 @@ let rec ty_name = function
   | Enum_ty name -> name
   | Vec_ty elem -> Printf.sprintf "Vec<%s>" (ty_name elem)
   | Box_ty elem -> Printf.sprintf "Box<%s>" (ty_name elem)
+  | Refcell_ty elem -> Printf.sprintf "RefCell<%s>" (ty_name elem)
   | Slice_ty elem -> Printf.sprintf "&[%s]" (ty_name elem)
   | Ref_ty elem -> Printf.sprintf "&%s" (ty_name elem)
   | Iter_ty elem -> Printf.sprintf "Iter<%s>" (ty_name elem)
@@ -331,10 +369,15 @@ let is_slice_ty = function Slice_ty _ -> true | _ -> false
    (the canonical [BOX_NEW] stores [as u64]), [f64] bits, and
    raw pointers.  String (pair) and aggregate payloads stay
    loud rejections until a later slice models their slots. *)
-let box_check_elem span elem =
+let rec box_check_elem span elem =
   match elem with
   | Prim t when is_integer_ty t || t = Sa_types.I1 || t = Sa_types.F64 -> ()
   | Raw_ptr -> ()
+  | Box_ty inner ->
+      (* unit 21 S3a L5: [Box<Box<T>>] stores the inner
+         alloc base in the 8-byte slot, like a raw ptr. *)
+      box_check_elem span inner
+  | Refcell_ty _ -> ()
   | Prim Sa_types.Ptr ->
       err span
         "Box<string> is not in the sla unit 21 subset (string \
@@ -389,10 +432,10 @@ let check_slice_elem_with span ~declared elem =
       if not (declared name) then
         err span (Printf.sprintf "type '%s' is not declared" name)
   | Vec_ty _ -> ()
-  | Box_ty _ ->
+  | Box_ty _ | Refcell_ty _ ->
       err span
-        "slices of Box are not in the sla unit 21 subset \
-         (Box elements are a later slice)"
+        "slices of Box/RefCell are not in the sla unit 21 subset \
+         (Box/RefCell elements are a later slice)"
   | Slice_ty _ ->
       err span
         "slices of slices are not in the sla unit 21 subset \
@@ -479,10 +522,10 @@ let check_array_elem_ty span elem =
   | Struct_ty _ | Enum_ty _ -> ()
   | Array_ty _ ->
       err span "nested arrays are not in the sla unit 7 subset"
-  | Box_ty _ ->
+  | Box_ty _ | Refcell_ty _ ->
       err span
-        "arrays of Box are not in the sla unit 21 subset \
-         (Box elements in a fixed array are a later slice)"
+        "arrays of Box/RefCell are not in the sla unit 21 subset \
+         (Box/RefCell elements in a fixed array are a later slice)"
   | Vec_ty _ ->
       err span
         "arrays of Vec are not in the sla unit 21 subset (Vec          elements in a fixed array are a later slice)"
@@ -637,10 +680,10 @@ let build_layouts (prog : program) :
         if not (Hashtbl.mem edecls name) then
           err span (Printf.sprintf "enum '%s' is not declared" name)
     | Vec_ty inner -> check_vec_field_elem span inner
-    | Box_ty _ ->
+    | Box_ty _ | Refcell_ty _ ->
         err span
-          "Vec of Box is not in the sla unit 21 subset (Box \
-           elements are a later slice)"
+          "Vec of Box/RefCell is not in the sla unit 21 subset \
+           (Box/RefCell elements are a later slice)"
     | Array_ty _ ->
         err span "Vec of fixed arrays is not in the sla unit 8 subset"
     | Map_ty _ | Set_ty _ ->
@@ -692,6 +735,10 @@ let build_layouts (prog : program) :
            slot; the payload needs validity, not a layout
            (it lives in the heap block). *)
         box_check_elem span elem;
+        (8, 8)
+    | Refcell_ty _elem ->
+        (* unit 21 S3a L5: a RefCell field is the 8-byte
+           alloc-base slot, like Box. *)
         (8, 8)
     | Map_ty _ | Set_ty _ -> scalar_size_align span ty
     | Closure_ty _ ->
@@ -1721,6 +1768,7 @@ let convert ctx span (opnd : operand) from_ty to_ty =
    already match. *)
 let coerce ctx span (opnd : operand) from_ty to_ty =
   match (from_ty, to_ty) with
+  | _ when from_ty = to_ty -> opnd
   | Raw_ptr, Raw_ptr -> opnd
   | Prim pf, Prim pt ->
       if pf = pt then opnd
@@ -1831,6 +1879,39 @@ let moved_merge ctx pre arms =
    rather than a silent untracked move.  Scalar field reads
    copy and never move. *)
 
+(* Leading-output name rule for user macros (unit 21 S3a L4,
+   J-4): exactly the referee's imported-SA-macro rule
+   (plugin_imported_macros.isLeadingOutputMacroParam) — a
+   parameter name starting with [out], or one of the listed
+   names.  The leading-output count is the length of the
+   leading run of such parameters. *)
+let macro_is_leading_output_name (name : string) : bool =
+  (String.length name >= 3 && String.sub name 0 3 = "out")
+  || List.mem name
+       [ "nonnull_ptr"; "type_id"; "any_ref"; "cursor"; "take";
+         "repeat" ]
+
+let macro_leading_output_count (m : macro_decl) : int =
+  let rec go n = function
+    | p :: rest when macro_is_leading_output_name p.mpname ->
+        go (n + 1) rest
+    | _ -> n
+  in
+  go 0 m.mparams
+
+(* J-4 call offset: a full-arity call is the statement form
+   (offset 0); a call with one argument fewer than the
+   parameter count is the expression form (offset 1) only
+   when the macro has exactly one leading output.  Anything
+   else is an arity error, including a one-short call whose
+   first parameter fails the name rule. *)
+let macro_call_offset (m : macro_decl) (argc : int) : int option =
+  let n = List.length m.mparams in
+  if argc = n then Some 0
+  else if argc + 1 = n && macro_leading_output_count m = 1 then
+    Some 1
+  else None
+
 let rec place_of_expr (e : expr) : string option =
   match e.edesc with
   | Ident name -> Some name
@@ -1856,6 +1937,7 @@ and ty_is_owned ctx span visiting ty =
   match ty with
   | Vec_ty _ -> true
   | Box_ty _ -> true (* unit 21 S2a2: a Box owns its alloc block *)
+  | Refcell_ty _ -> true (* unit 21 S3a L5: a RefCell owns its alloc block *)
   | Prim Sa_types.Ptr -> true
   | Struct_ty name ->
       if List.mem name visiting then false
@@ -2008,7 +2090,7 @@ and consume_literal_fill_ident ctx env (value : expr) how =
       | Some (_, ((Struct_ty _ | Enum_ty _) as ty), _)
         when ty_is_owned ctx value.espan [] ty ->
           mark_place_moved ctx env value.espan name how
-      | Some (_, Box_ty _, _) ->
+      | Some (_, (Box_ty _ | Refcell_ty _), _) ->
           (* unit 21 S2a2: a Box filled into a literal moves
              (its alloc base now lives in the field slot; a
              later read of the binding would alias the block). *)
@@ -2297,9 +2379,20 @@ and static_ty ctx env (e : expr) : ty option =
                  | _ -> None)
             | None -> None)
        | _ ->
-           (match Hashtbl.find_opt ctx.sigs name with
-            | Some f -> Some f.ret_ty
-            | None -> None))
+           (match Hashtbl.find_opt ctx.macros name with
+            | Some m ->
+                (* J-4 expression form: the declared type of
+                   the single leading output. *)
+                (match macro_call_offset m (List.length args) with
+                 | Some 1 ->
+                     (match m.mparams with
+                      | p :: _ -> p.mpty
+                      | [] -> None)
+                 | _ -> Some (Prim Sa_types.Void))
+            | None ->
+                (match Hashtbl.find_opt ctx.sigs name with
+                 | Some f -> Some f.ret_ty
+                 | None -> None)))
   | Closure (params, body) ->
       Some (closure_static_ty ctx env params None body)
   | Apply (callee, args) ->
@@ -2319,6 +2412,32 @@ and static_ty ctx env (e : expr) : ty option =
   | Unary (Not, _) -> Some (Prim Sa_types.I1)
   | Unary (_, e') -> static_ty ctx env e'
   | Borrow e' -> static_ty ctx env e'
+  | Deref e' ->
+      (match static_ty ctx env e' with
+       | Some (Box_ty elem) | Some (Refcell_ty elem)
+       | Some (Ref_ty elem) -> Some elem
+       | Some Raw_ptr -> None
+       | t -> t)
+  | Try e' ->
+      (match static_ty ctx env e' with
+       | Some (Enum_ty tname) when opt_payload_ty ctx tname <> None ->
+           opt_payload_ty ctx tname
+       | Some (Enum_ty tname) when res_payloads_ty ctx tname <> None ->
+           let (ok_ty, _) = Option.get (res_payloads_ty ctx tname) in
+           Some ok_ty
+       | Some (Struct_ty sname) ->
+           (match Hashtbl.find_opt ctx.structs sname with
+            | Some sl ->
+                (match
+                   ( List.find_opt
+                       (fun (n, _, _) -> n = "is_err") sl.sl_fields,
+                     List.find_opt
+                       (fun (n, _, _) -> n = "value") sl.sl_fields )
+                 with
+                 | Some _, Some (_, fty, _) -> Some fty
+                 | _ -> None)
+            | None -> None)
+       | _ -> None)
   | Ref e' ->
       (match static_ty ctx env e' with
        | Some t -> Some (Ref_ty t)
@@ -2373,7 +2492,7 @@ and static_ty ctx env (e : expr) : ty option =
   | Enum_lit (name, _, _) -> Some (Enum_ty name)
   | Field (base, fname) ->
       (match static_ty ctx env base with
-       | Some (Struct_ty sname) ->
+       | Some (Ref_ty (Struct_ty sname)) | Some (Struct_ty sname) ->
            (match Hashtbl.find_opt ctx.structs sname with
             | Some sl ->
                 (match
@@ -2434,6 +2553,10 @@ and static_ty ctx env (e : expr) : ty option =
             | Some (f, _) -> Some f.ret_ty
             | None when mname = "clone" -> Some (Enum_ty tname)
             | None -> None)
+       | Some (Refcell_ty elem) ->
+           (match mname with
+            | "borrow" | "borrow_mut" -> Some (Ref_ty elem)
+            | _ -> None)
        | Some (Vec_ty elem) ->
            (match mname with
             | "push" -> Some (Prim Sa_types.Void)
@@ -2508,6 +2631,17 @@ and static_ty ctx env (e : expr) : ty option =
                         | None -> None))
               | "into_raw", [ _ ] -> Some (Prim Sa_types.U64)
               | _ -> None)
+           else if
+             tname = "RefCell"
+             && not (Hashtbl.mem ctx.structs "RefCell")
+             && not (Hashtbl.mem ctx.enums "RefCell")
+           then
+             (match (mname, args) with
+              | "new", [ v ] ->
+                  (match static_ty ctx env v with
+                   | Some elem -> Some (Refcell_ty elem)
+                   | None -> None)
+              | _ -> None)
            else None)
   | Match_expr (_, arms) ->
       let rec first_tail = function
@@ -2563,7 +2697,1803 @@ let int_lit_tail_prim (e : expr) =
       int_lit_prim None lexeme suf ~neg:true
   | _ -> Sa_types.I32
 
-let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
+(* ---- user macro expansion (unit 21 S3a) ----
+
+   A macro call expands inline at the call site: parameters
+   are classified from the body, the body is substituted and
+   hygienically renamed, and the result lowers as an ordinary
+   block in the caller's environment, so block-exit retire of
+   aggregate locals, loop break/continue binding, and early
+   return through [match]/try inherit the existing lowering.
+
+   A parameter is a PLACE parameter when the body assigns to
+   it (or through a field/index rooted at it), forwards it
+   as a plain argument to a nested macro call, takes its
+   address ([&]/[^] rooted at it), or calls a method on it:
+   the caller's place (variable, field, or index chain) is
+   substituted, so writes go through the caller's slot.  Any
+   other parameter is a VALUE parameter: the argument is
+   evaluated once into a fresh temp at the call site and the
+   temp is substituted, so a side-effecting argument runs
+   exactly once however often the body reads the parameter.
+
+   Hygiene: every binder in the body ([let], [for] variable,
+   match payload bindings, closure parameters) is renamed to
+   a fresh name per expansion, so a macro-local [temp] never
+   captures or is captured by a caller's [temp].  Free names
+   in the body (neither parameters nor body locals) resolve
+   in the caller's environment, matching the referee's
+   textual macro semantics. *)
+
+type macro_param_class = Macro_place | Macro_value
+
+let macro_root_ident (e : expr) : string option =
+  let rec go (x : expr) =
+    match x.edesc with
+    | Ident n -> Some n
+    | Field (b, _) -> go b
+    | Index (t, _) -> go t
+    | Deref inner -> go inner
+    | _ -> None
+  in
+  go e
+
+let macro_pattern_bindings (pat : pattern) : string list =
+  match pat.pdesc with
+  | PEnum (_, _, bs) -> bs
+  | PSome bs | POk bs | PErr bs -> bs
+  | PWildcard | PNone -> []
+
+let macro_classify_params (is_macro : string -> bool) (m : macro_decl)
+    : (string * macro_param_class) list =
+  let place = Hashtbl.create 8 in
+  let params = List.map (fun p -> p.mpname) m.mparams in
+  let mark_place shadowed name =
+    if List.mem name params && not (List.mem name shadowed) then
+      Hashtbl.replace place name ()
+  in
+  let rec walk_block shadowed (b : block) =
+    let shadowed = List.fold_left walk_stmt shadowed b.stmts in
+    (match b.tail with Some e -> walk_expr shadowed e | None -> ())
+  and walk_stmt shadowed (s : stmt) =
+    match s.sdesc with
+    | Let (n, _, v) -> walk_expr shadowed v; n :: shadowed
+    | Place_assign (p, _, v) ->
+        (match macro_root_ident p with
+         | Some n -> mark_place shadowed n
+         | None -> ());
+        walk_expr shadowed p;
+        walk_expr shadowed v;
+        shadowed
+    | Return (Some e) -> walk_expr shadowed e; shadowed
+    | Return None | Break | Continue -> shadowed
+    | Expr_stmt e -> walk_expr shadowed e; shadowed
+    | Block_stmt b -> walk_block shadowed b; shadowed
+    | While (c, b) ->
+        walk_expr shadowed c; walk_block shadowed b; shadowed
+    | For (n, lo, hi, b) ->
+        walk_expr shadowed lo;
+        walk_expr shadowed hi;
+        walk_block (n :: shadowed) b;
+        shadowed
+  and walk_expr shadowed (e : expr) =
+    match e.edesc with
+    | Borrow inner | Ref inner ->
+        (match macro_root_ident inner with
+         | Some n -> mark_place shadowed n
+         | None -> ());
+        walk_expr shadowed inner
+    | Deref inner | Try inner ->
+        (* A deref or try reads through the argument's own
+           storage (a Box payload, an Option home), so the
+           parameter substitutes the caller's place rather
+           than a copied temp (unit 21 S3a L5). *)
+        (match macro_root_ident inner with
+         | Some n -> mark_place shadowed n
+         | None -> ());
+        walk_expr shadowed inner
+    | Call (name, args) ->
+        if is_macro name then
+          List.iter
+            (fun a ->
+               match a.edesc with
+               | Ident n -> mark_place shadowed n
+               | _ -> ())
+            args;
+        List.iter (walk_expr shadowed) args
+    | Method_call (recv, _, args) ->
+        (* A method receiver is a place: mutating methods
+           (Vec push and kin) write through the receiver
+           home, so aliasing the caller's place is the
+           referee's register-aliasing semantics. *)
+        (match macro_root_ident recv with
+         | Some n -> mark_place shadowed n
+         | None -> ());
+        walk_expr shadowed recv;
+        List.iter (walk_expr shadowed) args
+    | If_expr (c, t, el) ->
+        walk_expr shadowed c;
+        walk_block shadowed t;
+        (match el with Some b -> walk_block shadowed b | None -> ())
+    | Match_expr (scrut, arms) ->
+        walk_expr shadowed scrut;
+        List.iter
+          (fun (arm : match_arm) ->
+             let shadowed' = macro_pattern_bindings arm.pat @ shadowed in
+             (match arm.guard with
+              | Some g -> walk_expr shadowed' g
+              | None -> ());
+             walk_block shadowed' arm.body)
+          arms
+    | Switch_expr (scrut, cases) ->
+        walk_expr shadowed scrut;
+        List.iter (fun c -> walk_block shadowed c.sbody) cases
+    | Binary (_, a, b) -> walk_expr shadowed a; walk_expr shadowed b
+    | Unary (_, e') -> walk_expr shadowed e'
+    | Cast (e', _) -> walk_expr shadowed e'
+    | Field (b, _) -> walk_expr shadowed b
+    | Index (t, i) -> walk_expr shadowed t; walk_expr shadowed i
+    | Array_lit elems -> List.iter (walk_expr shadowed) elems
+    | Array_repeat (v, _) -> walk_expr shadowed v
+    | Struct_lit (_, fields, update) ->
+        List.iter (fun (_, v) -> walk_expr shadowed v) fields;
+        (match update with Some b -> walk_expr shadowed b | None -> ())
+    | Enum_lit (_, _, fields) ->
+        List.iter (fun (_, v) -> walk_expr shadowed v) fields
+    | Assoc_call (_, _, args) -> List.iter (walk_expr shadowed) args
+    | Closure (ps, body) ->
+        walk_expr (List.map (fun p -> p.cpname) ps @ shadowed) body
+    | Apply (callee, args) ->
+        walk_expr shadowed callee;
+        List.iter (walk_expr shadowed) args
+    | Generic_call (_, _, args) -> List.iter (walk_expr shadowed) args
+    | Generic_struct_lit (_, _, fields, update) ->
+        List.iter (fun (_, v) -> walk_expr shadowed v) fields;
+        (match update with Some b -> walk_expr shadowed b | None -> ())
+    | Some_ctor v | Ok_ctor v | Err_ctor v -> walk_expr shadowed v
+    | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _ | Ident _
+    | None_ctor -> ()
+  in
+  walk_block [] m.mbody;
+  List.map
+    (fun p ->
+       ( p.mpname,
+         if Hashtbl.mem place p.mpname then Macro_place
+         else Macro_value ))
+    m.mparams
+
+(* Conditional-consume analysis (unit 21 S3a L5): a macro
+   parameter consumed on some but not all paths through the
+   body rejects with MacroConditionalConsume; consumption on
+   every path (both if branches, a match's every arm, before
+   every return) is legal.  Per parameter the analysis tracks
+   [cmay] (consumed on some path), [cmust] (consumed on every
+   fallthrough path) and [cexit] (consumed on every return /
+   try-error exit path).  A consume event is a move ([^p],
+   the [Borrow] node), a try on the parameter, a match
+   scrutinee rooted at the parameter, or forwarding the
+   parameter to a nested macro whose corresponding parameter
+   is itself consumed (propagated by fixpoint over the macro
+   registry, so conditional forwarding to an always-consuming
+   macro also rejects). *)
+type macro_consume_state = { cmay : bool; cmust : bool; cexit : bool }
+
+let macro_consume_classes (macros : (string, macro_decl) Hashtbl.t) =
+  let table = Hashtbl.create 8 in
+  Hashtbl.iter
+    (fun name m ->
+       Hashtbl.replace table name
+         ( true,
+           List.map
+             (fun p ->
+                (p.mpname, { cmay = false; cmust = false; cexit = true }))
+             m.mparams ))
+    macros;
+  let analyze (m : macro_decl) =
+    let params = List.map (fun p -> p.mpname) m.mparams in
+    let fresh_state () =
+      let st = Hashtbl.create 8 in
+      List.iter
+        (fun p ->
+           Hashtbl.replace st p { cmay = false; cmust = false; cexit = true })
+        params;
+      st
+    in
+    let copy st = Hashtbl.copy st in
+    let get st p =
+      match Hashtbl.find_opt st p with
+      | Some s -> s
+      | None -> { cmay = false; cmust = false; cexit = true }
+    in
+    let is_param shadowed p =
+      List.mem p params && not (List.mem p shadowed)
+    in
+    let consume st p =
+      let s = get st p in
+      Hashtbl.replace st p { s with cmay = true; cmust = true }
+    in
+    let merge_branches branches =
+      (* branches: (state * falls) list, at least one *)
+      let st = fresh_state () in
+      let falls = List.exists snd branches in
+      List.iter
+        (fun p ->
+           let ss = List.map (fun (s, _) -> get s p) branches in
+           let falling =
+             List.filter_map
+               (fun (s, f) -> if f then Some (get s p) else None)
+               branches
+           in
+           let must_pool = if falling = [] then ss else falling in
+           Hashtbl.replace st p
+             { cmay = List.exists (fun s -> s.cmay) ss;
+               cmust = List.for_all (fun s -> s.cmust) must_pool;
+               cexit = List.for_all (fun s -> s.cexit) ss })
+        params;
+      (st, falls)
+    in
+    let rec walk_block breaks shadowed st (b : block) =
+      let (st, falls, shadowed) =
+        List.fold_left
+          (fun (st, falls, shadowed) s ->
+             if not falls then (st, falls, shadowed)
+             else walk_stmt breaks shadowed st s)
+          (st, true, shadowed) b.stmts
+      in
+      if not falls then (st, false)
+      else
+        match b.tail with
+        | Some e -> walk_expr breaks shadowed st e
+        | None -> (st, true)
+    and walk_stmt breaks shadowed st (s : stmt) =
+      match s.sdesc with
+      | Let (n, _, v) ->
+          let (st, falls) = walk_expr breaks shadowed st v in
+          (st, falls, n :: shadowed)
+      | Place_assign (p, _, v) ->
+          let (st, falls) = walk_expr breaks shadowed st p in
+          if not falls then (st, false, shadowed)
+          else
+            let (st, falls) = walk_expr breaks shadowed st v in
+            (st, falls, shadowed)
+      | Return e_opt ->
+          let (st, _) =
+            match e_opt with
+            | Some e -> walk_expr breaks shadowed st e
+            | None -> (st, true)
+          in
+          List.iter
+            (fun p ->
+               let s = get st p in
+               Hashtbl.replace st p { s with cexit = s.cexit && s.cmust })
+            params;
+          (st, false, shadowed)
+      | Break ->
+          (match breaks with
+           | Some r -> r := copy st :: !r
+           | None -> ());
+          (st, false, shadowed)
+      | Continue -> (st, false, shadowed)
+      | Expr_stmt e ->
+          let (st, falls) = walk_expr breaks shadowed st e in
+          (st, falls, shadowed)
+      | Block_stmt b ->
+          let (st, falls) = walk_block breaks shadowed st b in
+          (st, falls, shadowed)
+      | While (c, b) ->
+          let (st, falls) = walk_expr breaks shadowed st c in
+          if not falls then (st, false, shadowed)
+          else
+            let brks = ref [] in
+            let (bst, _) = walk_block (Some brks) shadowed (copy st) b in
+            List.iter
+              (fun p ->
+                 let s = get st p in
+                 let bs = get bst p in
+                 let bmay =
+                   bs.cmay
+                   || List.exists (fun b2 -> (get b2 p).cmay) !brks
+                 in
+                 Hashtbl.replace st p
+                   { s with cmay = s.cmay || bmay;
+                            cexit = s.cexit && bs.cexit })
+              params;
+            (st, true, shadowed)
+      | For (n, lo, hi, b) ->
+          let (st, falls) = walk_expr breaks shadowed st lo in
+          if not falls then (st, false, shadowed)
+          else
+            let (st, falls) = walk_expr breaks shadowed st hi in
+            if not falls then (st, false, shadowed)
+            else
+              let brks = ref [] in
+              let (bst, _) =
+                walk_block (Some brks) (n :: shadowed) (copy st) b
+              in
+              List.iter
+                (fun p ->
+                   let s = get st p in
+                   let bs = get bst p in
+                   let bmay =
+                     bs.cmay
+                     || List.exists (fun b2 -> (get b2 p).cmay) !brks
+                   in
+                   Hashtbl.replace st p
+                     { s with cmay = s.cmay || bmay;
+                              cexit = s.cexit && bs.cexit })
+                params;
+              (st, true, shadowed)
+    and walk_expr breaks shadowed st (e : expr) =
+      let seq st falls f = if falls then f st else (st, false) in
+      match e.edesc with
+      | Borrow inner ->
+          let (st, falls) = walk_expr breaks shadowed st inner in
+          (match macro_root_ident inner with
+           | Some p when is_param shadowed p -> consume st p
+           | _ -> ());
+          (st, falls)
+      | Try inner ->
+          let (st, falls) = walk_expr breaks shadowed st inner in
+          (match macro_root_ident inner with
+           | Some p when is_param shadowed p -> consume st p
+           | _ -> ());
+          (* The error edge returns from the enclosing
+             function: a parameter not yet consumed on every
+             path leaves unconsumed on that edge. *)
+          List.iter
+            (fun p ->
+               let s = get st p in
+               if not s.cmust then
+                 Hashtbl.replace st p { s with cexit = false })
+            params;
+          (st, falls)
+      | Call ("panic", args) ->
+          let (st, _) =
+            List.fold_left
+              (fun (st, falls) a -> seq st falls (fun st -> walk_expr breaks shadowed st a))
+              (st, true) args
+          in
+          (st, false)
+      | Call (name, args) ->
+          let (st, falls) =
+            List.fold_left
+              (fun (st, falls) a -> seq st falls (fun st -> walk_expr breaks shadowed st a))
+              (st, true) args
+          in
+          if not falls then (st, false)
+          else
+            (match Hashtbl.find_opt macros name with
+             | None -> (st, true)
+             | Some inner ->
+                 let offset =
+                   match macro_call_offset inner (List.length args) with
+                   | Some o -> o
+                   | None -> 0
+                 in
+                 let iparams =
+                   match offset with
+                   | 0 -> inner.mparams
+                   | _ -> (match inner.mparams with _ :: r -> r | [] -> [])
+                 in
+                 let (ifalls, istates) =
+                   match Hashtbl.find_opt table name with
+                   | Some v -> v
+                   | None -> (true, [])
+                 in
+                 List.iter2
+                   (fun arg (ip : macro_param) ->
+                      match macro_root_ident arg with
+                      | Some p when is_param shadowed p ->
+                          (match List.assoc_opt ip.mpname istates with
+                           | Some cs ->
+                               let s = get st p in
+                               Hashtbl.replace st p
+                                 { cmay = s.cmay || cs.cmay;
+                                   cmust = s.cmust || cs.cmust;
+                                   cexit = s.cexit && cs.cexit }
+                           | None -> ())
+                      | _ -> ())
+                   args iparams;
+                 (st, ifalls))
+      | If_expr (c, t, el) ->
+          let (st, falls) = walk_expr breaks shadowed st c in
+          if not falls then (st, false)
+          else
+            let then_r = walk_block breaks shadowed (copy st) t in
+            let else_r =
+              match el with
+              | Some b -> walk_block breaks shadowed (copy st) b
+              | None -> (copy st, true)
+            in
+            merge_branches [ then_r; else_r ]
+      | Match_expr (scrut, arms) ->
+          let (st, falls) = walk_expr breaks shadowed st scrut in
+          if not falls then (st, false)
+          else begin
+            (match macro_root_ident scrut with
+             | Some p when is_param shadowed p -> consume st p
+             | _ -> ());
+            let arm_rs =
+              List.map
+                (fun (arm : match_arm) ->
+                   let shadowed' =
+                     macro_pattern_bindings arm.pat @ shadowed
+                   in
+                   let ast = copy st in
+                   let (ast, afalls) =
+                     match arm.guard with
+                     | Some g -> walk_expr breaks shadowed' ast g
+                     | None -> (ast, true)
+                   in
+                   if not afalls then (ast, false)
+                   else walk_block breaks shadowed' ast arm.body)
+                arms
+            in
+            match arm_rs with
+            | [] -> (st, true)
+            | _ -> merge_branches arm_rs
+          end
+      | Switch_expr (scrut, cases) ->
+          let (st, falls) = walk_expr breaks shadowed st scrut in
+          if not falls then (st, false)
+          else
+            let case_rs =
+              List.map
+                (fun c -> walk_block breaks shadowed (copy st) c.sbody)
+                cases
+            in
+            (match case_rs with
+             | [] -> (st, true)
+             | _ -> merge_branches case_rs)
+      | Binary ((And | Or), a, b) ->
+          let (st, falls) = walk_expr breaks shadowed st a in
+          if not falls then (st, false)
+          else
+            let (bst, _) = walk_expr breaks shadowed (copy st) b in
+            List.iter
+              (fun p ->
+                 let s = get st p in
+                 let bs = get bst p in
+                 Hashtbl.replace st p
+                   { s with cmay = s.cmay || bs.cmay;
+                            cexit = s.cexit && bs.cexit })
+              params;
+            (st, true)
+      | Binary (_, a, b) ->
+          let (st, falls) = walk_expr breaks shadowed st a in
+          seq st falls (fun st -> walk_expr breaks shadowed st b)
+      | Unary (_, e') | Cast (e', _) | Ref e' | Deref e' ->
+          walk_expr breaks shadowed st e'
+      | Field (b, _) -> walk_expr breaks shadowed st b
+      | Index (t, i) ->
+          let (st, falls) = walk_expr breaks shadowed st t in
+          seq st falls (fun st -> walk_expr breaks shadowed st i)
+      | Method_call (recv, _, args) ->
+          let (st, falls) = walk_expr breaks shadowed st recv in
+          List.fold_left
+            (fun (st, falls) a -> seq st falls (fun st -> walk_expr breaks shadowed st a))
+            (st, falls) args
+      | Assoc_call (_, _, args) | Generic_call (_, _, args) ->
+          List.fold_left
+            (fun (st, falls) a -> seq st falls (fun st -> walk_expr breaks shadowed st a))
+            (st, true) args
+      | Apply (callee, args) ->
+          let (st, falls) = walk_expr breaks shadowed st callee in
+          List.fold_left
+            (fun (st, falls) a -> seq st falls (fun st -> walk_expr breaks shadowed st a))
+            (st, falls) args
+      | Array_lit elems ->
+          List.fold_left
+            (fun (st, falls) a -> seq st falls (fun st -> walk_expr breaks shadowed st a))
+            (st, true) elems
+      | Array_repeat (v, _) -> walk_expr breaks shadowed st v
+      | Struct_lit (_, fields, update) ->
+          let (st, falls) =
+            List.fold_left
+              (fun (st, falls) (_, v) -> seq st falls (fun st -> walk_expr breaks shadowed st v))
+              (st, true) fields
+          in
+          (match update with
+           | Some b -> seq st falls (fun st -> walk_expr breaks shadowed st b)
+           | None -> (st, falls))
+      | Generic_struct_lit (_, _, fields, update) ->
+          let (st, falls) =
+            List.fold_left
+              (fun (st, falls) (_, v) -> seq st falls (fun st -> walk_expr breaks shadowed st v))
+              (st, true) fields
+          in
+          (match update with
+           | Some b -> seq st falls (fun st -> walk_expr breaks shadowed st b)
+           | None -> (st, falls))
+      | Enum_lit (_, _, fields) ->
+          List.fold_left
+            (fun (st, falls) (_, v) -> seq st falls (fun st -> walk_expr breaks shadowed st v))
+            (st, true) fields
+      | Some_ctor v | Ok_ctor v | Err_ctor v ->
+          walk_expr breaks shadowed st v
+      | Closure (ps, body) ->
+          let (bst, _) =
+            walk_expr breaks
+              (List.map (fun p -> p.cpname) ps @ shadowed)
+              (copy st) body
+          in
+          List.iter
+            (fun p ->
+               let s = get st p in
+               let bs = get bst p in
+               Hashtbl.replace st p
+                 { s with cmay = s.cmay || bs.cmay;
+                          cexit = s.cexit && bs.cexit })
+            params;
+          (st, true)
+      | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _ | Ident _
+      | None_ctor -> (st, true)
+    in
+    let (st, falls) = walk_block None [] (fresh_state ()) m.mbody in
+    ( falls,
+      List.map (fun p -> (p.mpname, get st p.mpname)) m.mparams )
+  in
+  let rec fixpoint rounds =
+    let changed = ref false in
+    Hashtbl.iter
+      (fun name m ->
+         let v = analyze m in
+         if Hashtbl.find_opt table name <> Some v then begin
+           changed := true;
+           Hashtbl.replace table name v
+         end)
+      macros;
+    if !changed && rounds > 0 then fixpoint (rounds - 1)
+  in
+  fixpoint 64;
+  table
+
+type macro_subst =
+  | Macro_subst_place of expr
+  | Macro_subst_ident of string
+
+(* Substitute parameters and rename body locals.  [subst]
+   maps each parameter name to the caller's place (place
+   parameters) or the fresh temp name (value parameters);
+   [fresh] mints a hygienic name for one body binder.  The
+   walk is scope-aware: a [let] shadows parameters and outer
+   locals for the rest of its block, exactly as the lowering
+   scopes it, and a second [let] of one name in a single
+   block is the same redeclaration the lowering rejects. *)
+let macro_expand_body (fresh : string -> string) (m : macro_decl)
+    (subst : (string * macro_subst) list) : block =
+  let rec subst_block env (b : block) : block =
+    let declared = ref [] in
+    let rec go env acc = function
+      | [] -> (env, List.rev acc)
+      | s :: rest ->
+          let (env', s') = subst_stmt env declared s in
+          go env' (s' :: acc) rest
+    in
+    let (env', stmts) = go env [] b.stmts in
+    { stmts; tail = Option.map (subst_expr env') b.tail }
+  and subst_stmt env declared (s : stmt)
+      : (string * macro_subst) list * stmt =
+    let mk sdesc = { sdesc; sspan = s.sspan } in
+    match s.sdesc with
+    | Let (n, ann, v) ->
+        if List.mem n !declared then
+          err s.sspan
+            (Printf.sprintf
+               "redeclaration of '%s' in the same scope in \
+                sla unit 18 (a second let of the same name in \
+                one block is rejected; shadow it in a nested \
+                block or rename one binding)"
+               n);
+        declared := n :: !declared;
+        let v' = subst_expr env v in
+        let n' = fresh n in
+        ((n, Macro_subst_ident n') :: env, mk (Let (n', ann, v')))
+    | Place_assign (p, op, v) ->
+        (env, mk (Place_assign (subst_expr env p, op, subst_expr env v)))
+    | Return (Some e) -> (env, mk (Return (Some (subst_expr env e))))
+    | Return None | Break | Continue -> (env, s)
+    | Expr_stmt e -> (env, mk (Expr_stmt (subst_expr env e)))
+    | Block_stmt b -> (env, mk (Block_stmt (subst_block env b)))
+    | While (c, b) ->
+        (env, mk (While (subst_expr env c, subst_block env b)))
+    | For (n, lo, hi, b) ->
+        let lo' = subst_expr env lo in
+        let hi' = subst_expr env hi in
+        let n' = fresh n in
+        ( env,
+          mk
+            (For
+               ( n', lo', hi',
+                 subst_block ((n, Macro_subst_ident n') :: env) b )) )
+  and subst_expr env (e : expr) : expr =
+    let mk edesc = { edesc; espan = e.espan } in
+    match e.edesc with
+    | Ident n ->
+        (match List.assoc_opt n env with
+         | Some (Macro_subst_place p) -> p
+         | Some (Macro_subst_ident n') -> mk (Ident n')
+         | None -> e)
+    | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _ | None_ctor ->
+        e
+    | Call (name, args) ->
+        mk (Call (name, List.map (subst_expr env) args))
+    | Binary (op, a, b) ->
+        mk (Binary (op, subst_expr env a, subst_expr env b))
+    | Unary (op, e') -> mk (Unary (op, subst_expr env e'))
+    | If_expr (c, t, el) ->
+        mk
+          (If_expr
+             ( subst_expr env c, subst_block env t,
+               Option.map (subst_block env) el ))
+    | Array_lit elems -> mk (Array_lit (List.map (subst_expr env) elems))
+    | Array_repeat (v, n) -> mk (Array_repeat (subst_expr env v, n))
+    | Index (t, i) -> mk (Index (subst_expr env t, subst_expr env i))
+    | Struct_lit (name, fields, update) ->
+        mk
+          (Struct_lit
+             ( name,
+               List.map (fun (f, v) -> (f, subst_expr env v)) fields,
+               Option.map (subst_expr env) update ))
+    | Enum_lit (en, vn, fields) ->
+        mk
+          (Enum_lit
+             ( en, vn,
+               List.map (fun (f, v) -> (f, subst_expr env v)) fields ))
+    | Field (b, f) -> mk (Field (subst_expr env b, f))
+    | Method_call (recv, mn, args) ->
+        mk
+          (Method_call
+             (subst_expr env recv, mn, List.map (subst_expr env) args))
+    | Assoc_call (tn, mn, args) ->
+        mk (Assoc_call (tn, mn, List.map (subst_expr env) args))
+    | Match_expr (scrut, arms) ->
+        mk
+          (Match_expr
+             (subst_expr env scrut, List.map (subst_arm env) arms))
+    | Switch_expr (scrut, cases) ->
+        mk
+          (Switch_expr
+             ( subst_expr env scrut,
+               List.map
+                 (fun c -> { c with sbody = subst_block env c.sbody })
+                 cases ))
+    | Cast (e', ty) -> mk (Cast (subst_expr env e', ty))
+    | Ref e' -> mk (Ref (subst_expr env e'))
+    | Borrow e' -> mk (Borrow (subst_expr env e'))
+    | Deref e' -> mk (Deref (subst_expr env e'))
+    | Try e' -> mk (Try (subst_expr env e'))
+    | Closure (ps, body) ->
+        let (env', ps') =
+          List.fold_left
+            (fun (env, acc) (p : closure_param) ->
+               let n' = fresh p.cpname in
+               ( (p.cpname, Macro_subst_ident n') :: env,
+                 { p with cpname = n' } :: acc ))
+            (env, []) ps
+        in
+        mk (Closure (List.rev ps', subst_expr env' body))
+    | Apply (callee, args) ->
+        mk (Apply (subst_expr env callee, List.map (subst_expr env) args))
+    | Generic_call (name, targs, args) ->
+        mk (Generic_call (name, targs, List.map (subst_expr env) args))
+    | Generic_struct_lit (name, targs, fields, update) ->
+        mk
+          (Generic_struct_lit
+             ( name, targs,
+               List.map (fun (f, v) -> (f, subst_expr env v)) fields,
+               Option.map (subst_expr env) update ))
+    | Some_ctor v -> mk (Some_ctor (subst_expr env v))
+    | Ok_ctor v -> mk (Ok_ctor (subst_expr env v))
+    | Err_ctor v -> mk (Err_ctor (subst_expr env v))
+  and subst_arm env (arm : match_arm) : match_arm =
+    (* Pattern bindings keep their names: a struct-payload
+       binding name is also the field selector the lowering
+       looks up, so renaming it would break the bind.  Hygiene
+       does not need the rename here: the identity entries
+       below shadow any parameter substitution inside the
+       arm, and the lowering binds the payload names in the
+       arm environment, shadowing caller locals of the same
+       name. *)
+    let env' =
+      List.fold_left
+        (fun env b ->
+           if b = "_" then env
+           else (b, Macro_subst_ident b) :: env)
+        env (macro_pattern_bindings arm.pat)
+    in
+    { arm with
+      guard = Option.map (subst_expr env') arm.guard;
+      body = subst_block env' arm.body }
+  in
+  subst_block subst m.mbody
+
+(* ---- deref / try / ref values (unit 21 S3a L5) ----
+
+   A [Box]/[RefCell] value is its alloc-base register with
+   the payload at offset +0; a [&] value is a slot pointer
+   (scalars, strings, slices) or a home pointer
+   (aggregates, Vecs, arrays, Box/RefCell payloads).  The
+   helpers below share one payload load and one
+   address-of-deref computation across [*e], [&*p] and
+   [*p = v]. *)
+
+(* Storage size of a [RefCell] payload in its alloc block
+   (unit 21 S3a L5): scalars and pointers take the 8-byte
+   word, aggregates their layout size, Vecs their 24-byte
+   home, arrays their full stride span. *)
+(* unit 21 S3a (muse 65086): per-parameter may-write summary.
+   A borrow parameter ([&]/[^], or a method [self] receiver,
+   which travels as a caller home pointer) may-write when the
+   body assigns through a place rooted at it ([*p =], [p.f =],
+   [p[i] =], or through a local borrow alias of it), or passes
+   a place rooted at it to a may-write parameter of another
+   call (transitive fixpoint, referee D8).  Proto/extern
+   callees count as may-write; unknown builtin names are
+   read-only.  Method receivers resolve through the methods
+   table by name (any same-named method whose self may-write
+   marks the receiver written). *)
+let rec mw_root_of_expr (e : expr) : string option =
+  match e.edesc with
+  | Ident n -> Some n
+  | Field (b, _) | Index (b, _) | Deref b | Ref b | Borrow b | Try b ->
+      mw_root_of_expr b
+  | _ -> None
+
+let mw_pattern_names (pat : pattern) : string list =
+  match pat.pdesc with
+  | PEnum (_, _, names) | PSome names | POk names | PErr names -> names
+  | PWildcard | PNone -> []
+
+let mw_param_is_borrow (idx : int) (p : param) : bool =
+  p.pref || p.pborrow || (idx = 0 && p.pname = "self")
+
+let mw_callee_param_writes ctx (f : func_decl) (idx : int) : bool =
+  if f.is_proto then true
+  else
+    match List.nth_opt f.params idx with
+    | Some p when mw_param_is_borrow idx p ->
+        (match Hashtbl.find_opt ctx.may_write (f.fname, idx) with
+         | Some b -> b
+         | None -> false)
+    | _ -> false
+
+let mw_scan_func ctx (target : string) (body : block) : bool =
+  let found = ref false in
+  (* local borrow aliases of [target] currently in scope *)
+  let aliases = ref [] in
+  let root_is_target shadow (e : expr) : bool =
+    match mw_root_of_expr e with
+    | Some n ->
+        (n = target && not (List.mem n shadow)) || List.mem n !aliases
+    | None -> false
+  in
+  let rec scan_expr shadow (e : expr) : unit =
+    if not !found then
+      match e.edesc with
+      | Call (name, args) | Generic_call (name, _, args) ->
+          (match Hashtbl.find_opt ctx.sigs name with
+           | Some f ->
+               List.iteri
+                 (fun i arg ->
+                    if root_is_target shadow arg
+                       && mw_callee_param_writes ctx f i
+                    then found := true)
+                 args
+           | None -> ());
+          List.iter (scan_expr shadow) args
+      | Method_call (recv, mname, args) ->
+          let cands =
+            Hashtbl.fold
+              (fun (_, m) (f, has_self) acc ->
+                 if m = mname && has_self then f :: acc else acc)
+              ctx.methods []
+          in
+          if root_is_target shadow recv
+             && (cands = []
+                 || List.exists
+                      (fun f -> mw_callee_param_writes ctx f 0)
+                      cands)
+          then found := true;
+          List.iteri
+            (fun i arg ->
+               if root_is_target shadow arg
+                  && (cands = []
+                      || List.exists
+                           (fun f -> mw_callee_param_writes ctx f (i + 1))
+                           cands)
+               then found := true)
+            args;
+          scan_expr shadow recv;
+          List.iter (scan_expr shadow) args
+      | Assoc_call (tname, mname, args) ->
+          (match Hashtbl.find_opt ctx.methods (tname, mname) with
+           | Some (f, has_self) ->
+               let off = if has_self then 1 else 0 in
+               List.iteri
+                 (fun i arg ->
+                    if root_is_target shadow arg
+                       && mw_callee_param_writes ctx f (i + off)
+                    then found := true)
+                 args
+           | None ->
+               List.iter
+                 (fun arg ->
+                    match arg.edesc with
+                    | Ref inner | Borrow inner ->
+                        if root_is_target shadow inner then found := true
+                    | _ -> ())
+                 args);
+          List.iter (scan_expr shadow) args
+      | Closure (cps, body_e) ->
+          let shadow' =
+            List.fold_left (fun s cp -> cp.cpname :: s) shadow cps
+          in
+          scan_expr shadow' body_e
+      | Apply (fn_e, args) ->
+          scan_expr shadow fn_e;
+          List.iter (scan_expr shadow) args
+      | If_expr (c, t, eopt) ->
+          scan_expr shadow c;
+          scan_block shadow t;
+          (match eopt with Some b -> scan_block shadow b | None -> ())
+      | Match_expr (scrut, arms) ->
+          scan_expr shadow scrut;
+          List.iter
+            (fun arm ->
+               let shadow' =
+                 List.fold_left
+                   (fun s n -> n :: s) shadow (mw_pattern_names arm.pat)
+               in
+               (match arm.guard with
+                | Some g -> scan_expr shadow' g
+                | None -> ());
+               scan_block shadow' arm.body)
+            arms
+      | Switch_expr (scrut, cases) ->
+          scan_expr shadow scrut;
+          List.iter (fun c -> scan_block shadow c.sbody) cases
+      | Binary (_, a, b) ->
+          scan_expr shadow a;
+          scan_expr shadow b
+      | Unary (_, a) | Cast (a, _) | Ref a | Borrow a | Deref a | Try a
+      | Some_ctor a | Ok_ctor a | Err_ctor a ->
+          scan_expr shadow a
+      | Index (a, i) ->
+          scan_expr shadow a;
+          scan_expr shadow i
+      | Field (a, _) -> scan_expr shadow a
+      | Array_lit es -> List.iter (scan_expr shadow) es
+      | Array_repeat (a, _) -> scan_expr shadow a
+      | Struct_lit (_, fields, base) ->
+          List.iter (fun (_, fe) -> scan_expr shadow fe) fields;
+          (match base with Some b -> scan_expr shadow b | None -> ())
+      | Enum_lit (_, _, fields) ->
+          List.iter (fun (_, fe) -> scan_expr shadow fe) fields
+      | Generic_struct_lit (_, _, fields, base) ->
+          List.iter (fun (_, fe) -> scan_expr shadow fe) fields;
+          (match base with Some b -> scan_expr shadow b | None -> ())
+      | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _ | Ident _
+      | None_ctor ->
+          ()
+  and scan_block shadow (b : block) : unit =
+    let saved_aliases = !aliases in
+    let shadow = ref shadow in
+    List.iter
+      (fun st ->
+         if not !found then
+           match st.sdesc with
+           | Let (name, _, v) ->
+               scan_expr !shadow v;
+               (match v.edesc with
+                | Ref inner | Borrow inner ->
+                    if root_is_target !shadow inner then
+                      aliases := name :: !aliases
+                | Ident n ->
+                    if root_is_target !shadow v then
+                      aliases := name :: !aliases
+                    else ignore n
+                | _ -> ());
+               shadow := name :: !shadow
+           | Place_assign (target_e, _, v) ->
+               if root_is_target !shadow target_e then found := true;
+               scan_expr !shadow target_e;
+               scan_expr !shadow v
+           | Return (Some v) -> scan_expr !shadow v
+           | Return None -> ()
+           | Expr_stmt e -> scan_expr !shadow e
+           | Block_stmt b -> scan_block !shadow b
+           | While (c, b) ->
+               scan_expr !shadow c;
+               scan_block !shadow b
+           | For (vname, lo, hi, b) ->
+               scan_expr !shadow lo;
+               scan_expr !shadow hi;
+               scan_block (vname :: !shadow) b
+           | Break | Continue -> ())
+      b.stmts;
+    (match b.tail with Some t -> scan_expr !shadow t | None -> ());
+    aliases := saved_aliases
+  in
+  scan_block [] body;
+  !found
+
+let ensure_may_write ctx : unit =
+  if not ctx.may_write_ready then begin
+    ctx.may_write_ready <- true;
+    let funcs = Hashtbl.fold (fun _ f acc -> f :: acc) ctx.sigs [] in
+    let changed = ref true in
+    let rounds = ref 0 in
+    while !changed && !rounds < 64 do
+      changed := false;
+      incr rounds;
+      List.iter
+        (fun f ->
+           if not f.is_proto then
+             List.iteri
+               (fun i p ->
+                  if mw_param_is_borrow i p then begin
+                    let cur =
+                      match Hashtbl.find_opt ctx.may_write (f.fname, i) with
+                      | Some b -> b
+                      | None -> false
+                    in
+                    if not cur && mw_scan_func ctx p.pname f.body then begin
+                      Hashtbl.replace ctx.may_write (f.fname, i) true;
+                      changed := true
+                    end
+                  end)
+               f.params)
+        funcs
+    done
+  end
+
+let param_may_write ctx (f : func_decl) (idx : int) : bool =
+  ensure_may_write ctx;
+  mw_callee_param_writes ctx f idx
+
+(* unit 21 S3a (muse 65086): local borrow conflict checks
+   (referee view stage 1).  A block pre-scan records which
+   names the block writes through — a place assignment rooted
+   at the name, or the name passed to a may-write parameter —
+   with alias propagation through plain [let] aliases and
+   reborrows.  Creating a borrow of a place that overlaps a
+   live borrow rejects when either borrow is written through
+   in the block; a direct write to a place overlapping a
+   live borrow rejects outright (B2: even an unused borrow
+   conflicts).  Disjoint field places never conflict. *)
+let compute_borrow_writes ctx (stmts : stmt list) (tail : expr option) :
+    (string, bool) Hashtbl.t =
+  let writes = Hashtbl.create 16 in
+  let aliases = ref [] in
+  let mark n = Hashtbl.replace writes n true in
+  let root_name (e : expr) : string option = mw_root_of_expr e in
+  let rec scan_expr shadow (e : expr) : unit =
+    match e.edesc with
+    | Call (name, args) | Generic_call (name, _, args) ->
+        (match Hashtbl.find_opt ctx.sigs name with
+         | Some f ->
+             List.iteri
+               (fun i arg ->
+                  match root_name arg with
+                  | Some n
+                    when not (List.mem n shadow)
+                         && mw_callee_param_writes ctx f i ->
+                      mark n
+                  | _ -> ())
+               args
+         | None -> ());
+        List.iter (scan_expr shadow) args
+    | Method_call (recv, mname, args) ->
+        let cands =
+          Hashtbl.fold
+            (fun (_, m) (f, has_self) acc ->
+               if m = mname && has_self then f :: acc else acc)
+            ctx.methods []
+        in
+        (match root_name recv with
+         | Some n
+           when not (List.mem n shadow)
+                && (cands = []
+                    || List.exists
+                         (fun f -> mw_callee_param_writes ctx f 0)
+                         cands) ->
+             mark n
+         | _ -> ());
+        List.iteri
+          (fun i arg ->
+             match root_name arg with
+             | Some n
+               when not (List.mem n shadow)
+                    && (cands = []
+                        || List.exists
+                             (fun f -> mw_callee_param_writes ctx f (i + 1))
+                             cands) ->
+                 mark n
+             | _ -> ())
+          args;
+        scan_expr shadow recv;
+        List.iter (scan_expr shadow) args
+    | Assoc_call (tname, mname, args) ->
+        (match Hashtbl.find_opt ctx.methods (tname, mname) with
+         | Some (f, has_self) ->
+             let off = if has_self then 1 else 0 in
+             List.iteri
+               (fun i arg ->
+                  match root_name arg with
+                  | Some n
+                    when not (List.mem n shadow)
+                         && mw_callee_param_writes ctx f (i + off) ->
+                      mark n
+                  | _ -> ())
+               args
+         | None -> ());
+        List.iter (scan_expr shadow) args
+    | Closure (cps, body_e) ->
+        let shadow' =
+          List.fold_left (fun s cp -> cp.cpname :: s) shadow cps
+        in
+        scan_expr shadow' body_e
+    | Apply (fn_e, args) ->
+        scan_expr shadow fn_e;
+        List.iter (scan_expr shadow) args
+    | If_expr (c, t, eopt) ->
+        scan_expr shadow c;
+        scan_block shadow t;
+        (match eopt with Some b -> scan_block shadow b | None -> ())
+    | Match_expr (scrut, arms) ->
+        scan_expr shadow scrut;
+        List.iter
+          (fun arm ->
+             let shadow' =
+               List.fold_left
+                 (fun s n -> n :: s) shadow (mw_pattern_names arm.pat)
+             in
+             (match arm.guard with
+              | Some g -> scan_expr shadow' g
+              | None -> ());
+             scan_block shadow' arm.body)
+          arms
+    | Switch_expr (scrut, cases) ->
+        scan_expr shadow scrut;
+        List.iter (fun c -> scan_block shadow c.sbody) cases
+    | Binary (_, a, b) ->
+        scan_expr shadow a;
+        scan_expr shadow b
+    | Unary (_, a) | Cast (a, _) | Ref a | Borrow a | Deref a | Try a
+    | Some_ctor a | Ok_ctor a | Err_ctor a ->
+        scan_expr shadow a
+    | Index (a, i) ->
+        scan_expr shadow a;
+        scan_expr shadow i
+    | Field (a, _) -> scan_expr shadow a
+    | Array_lit es -> List.iter (scan_expr shadow) es
+    | Array_repeat (a, _) -> scan_expr shadow a
+    | Struct_lit (_, fields, base) ->
+        List.iter (fun (_, fe) -> scan_expr shadow fe) fields;
+        (match base with Some b -> scan_expr shadow b | None -> ())
+    | Enum_lit (_, _, fields) ->
+        List.iter (fun (_, fe) -> scan_expr shadow fe) fields
+    | Generic_struct_lit (_, _, fields, base) ->
+        List.iter (fun (_, fe) -> scan_expr shadow fe) fields;
+        (match base with Some b -> scan_expr shadow b | None -> ())
+    | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _ | Ident _
+    | None_ctor ->
+        ()
+  and scan_block shadow (b : block) : unit =
+    List.iter (scan_stmt shadow) b.stmts;
+    (match b.tail with Some t -> scan_expr shadow t | None -> ())
+  and scan_stmt shadow (st : stmt) : unit =
+    match st.sdesc with
+    | Let (name, _, v) ->
+        scan_expr shadow v;
+        (match v.edesc with
+         | Ident src -> aliases := (name, src) :: !aliases
+         | Ref inner | Borrow inner ->
+             (match root_name inner with
+              | Some src -> aliases := (name, src) :: !aliases
+              | None -> ())
+         | _ -> ())
+    | Place_assign (target_e, _, v) ->
+        (match root_name target_e with
+         | Some n when not (List.mem n shadow) -> mark n
+         | _ -> ());
+        scan_expr shadow target_e;
+        scan_expr shadow v
+    | Return (Some v) -> scan_expr shadow v
+    | Return None -> ()
+    | Expr_stmt e -> scan_expr shadow e
+    | Block_stmt b -> scan_block shadow b
+    | While (c, b) ->
+        scan_expr shadow c;
+        scan_block shadow b
+    | For (vname, lo, hi, b) ->
+        scan_expr shadow lo;
+        scan_expr shadow hi;
+        scan_block (vname :: shadow) b
+    | Break | Continue -> ()
+  in
+  List.iter (scan_stmt []) stmts;
+  (match tail with Some t -> scan_expr [] t | None -> ());
+  (* alias propagation: writing through an alias writes the
+     borrowed place, and a write to the place is a write
+     through every alias of it *)
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    List.iter
+      (fun (a, b) ->
+         let wa = Hashtbl.mem writes a and wb = Hashtbl.mem writes b in
+         if wa && not wb then begin
+           mark b;
+           changed := true
+         end;
+         if wb && not wa then begin
+           mark a;
+           changed := true
+         end)
+      !aliases
+  done;
+  writes
+
+let borrow_written_through ctx (name : string) : bool =
+  List.exists
+    (fun m ->
+       match Hashtbl.find_opt m name with Some b -> b | None -> false)
+    ctx.borrow_write_stack
+
+let resolve_borrow_place ctx (place : string) : string =
+  let root = place_root place in
+  match
+    List.find_opt (fun (v, _, _) -> v = root) ctx.active_borrows
+  with
+  | Some (_, origin, _) ->
+      origin
+      ^ String.sub place (String.length root)
+          (String.length place - String.length root)
+  | None -> place
+
+let borrow_group_of ctx (name : string) : int option =
+  match
+    List.find_opt (fun (v, _, _) -> v = name) ctx.active_borrows
+  with
+  | Some (_, _, g) -> Some g
+  | None -> None
+
+let places_overlap a b = place_is_prefix a b || place_is_prefix b a
+
+(* A new local borrow of [origin] (already resolved through
+   any parent borrow) conflicts with a live borrow of an
+   overlapping place when either side is written through in
+   its block.  [parent_group] exempts the reborrow parent. *)
+let check_new_local_borrow ctx span (name : string) (origin : string)
+    (parent_group : int option) : unit =
+  let w_new = borrow_written_through ctx name in
+  List.iter
+    (fun (v, oplace, g) ->
+       if Some g <> parent_group && places_overlap origin oplace
+          && (w_new || borrow_written_through ctx v)
+       then
+         err span
+           (Printf.sprintf
+              "borrow conflict in sla unit 21 \
+               (error.BorrowConflict: '%s' borrows '%s' while \
+               '%s' already borrows '%s', and at least one of \
+               them is written through — overlapping borrows \
+               would alias; borrow disjoint fields or end the \
+               earlier borrow's scope first)"
+              name origin v oplace))
+    ctx.active_borrows
+
+(* A write to [place] (resolved) conflicts with every live
+   borrow of an overlapping place except the borrow group
+   the write goes through ([through_group]). *)
+let check_write_against_borrows ctx span (place : string)
+    (through_group : int option) : unit =
+  List.iter
+    (fun (v, oplace, g) ->
+       if Some g <> through_group && places_overlap place oplace then
+         err span
+           (Printf.sprintf
+              "borrow conflict in sla unit 21 \
+               (error.BorrowConflict: this write to '%s' \
+               overlaps '%s', borrowed by '%s' — writing a \
+               borrowed place directly would alias the borrow; \
+               write a disjoint field or end the borrow's \
+               scope first)"
+              place oplace v))
+    ctx.active_borrows
+
+let rec refcell_payload_size ctx span (elem : ty) : int =
+  match elem with
+  | Prim Sa_types.Ptr -> 16
+  | Prim _ | Raw_ptr | Box_ty _ | Refcell_ty _ -> 8
+  | Struct_ty _ | Enum_ty _ -> aggregate_size ctx span elem
+  | Vec_ty _ -> 24
+  | Array_ty (e, n) -> n * array_elem_stride ctx span e
+  | _ ->
+      err span
+        (Printf.sprintf
+           "RefCell<%s> is not in the sla unit 21 subset"
+           (ty_name elem))
+
+and refcell_clone ctx span (opnd : operand) (elem : ty) : string =
+  (* Clone-transfer a RefCell value: a fresh block holding a
+     byte copy of the payload, like the Box clone. *)
+  let (base, mat) = ptr_reg_of ctx opnd in
+  let nb = fresh_reg ctx in
+  emit ctx
+    (Printf.sprintf "%s = alloc %d" nb
+       (refcell_payload_size ctx span elem));
+  copy_bytes ctx nb base (refcell_payload_size ctx span elem);
+  if mat then emit ctx (Printf.sprintf "!%s" base);
+  nb
+
+and load_payload_at ctx span base off (elem : ty) : operand * ty =
+  match elem with
+  | Prim Sa_types.Ptr ->
+      let a = addr_of ctx base off in
+      let p = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p a);
+      let l = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" l a);
+      Hashtbl.replace ctx.str_lens p l;
+      Hashtbl.replace ctx.str_durable p false;
+      (Reg p, Prim Sa_types.Ptr)
+  | Prim t ->
+      let r = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = load %s+%d as %s" r base off
+           (prim_name t));
+      (Reg r, Prim t)
+  | Raw_ptr | Box_ty _ | Refcell_ty _ ->
+      let r = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+%d as ptr" r base off);
+      (Reg r, elem)
+  | Struct_ty _ | Enum_ty _ | Array_ty _ | Vec_ty _ ->
+      (* The payload home sits inline at [base + off]; the
+         result aliases it (consumers copy at binding
+         boundaries, like a field projection). *)
+      (Reg (addr_of ctx base off), elem)
+  | _ ->
+      err span
+        (Printf.sprintf
+           "dereference of a %s payload is not in the sla unit \
+            21 subset"
+           (ty_name elem))
+
+(* The address a dereference of [e] reads through, with the
+   pointee type when it is known statically ([None] for a
+   raw pointer, whose pointee comes from the use site). *)
+and deref_pointer ctx env (e : expr) : string * ty option =
+  match e.edesc with
+  | Ident name ->
+      let (reg, ty, _pinned) = lookup_env e.espan env name in
+      if Hashtbl.mem ctx.ref_slots reg then (reg, Some ty)
+      else if Hashtbl.mem ctx.ref_params name then (reg, Some ty)
+      else begin
+        let (opnd, ty) = lower_expr ctx env ~expected:None e in
+        pointer_of_value ctx e.espan opnd ty
+      end
+  | Deref inner ->
+      let (addr, pointee) = deref_pointer ctx env inner in
+      (match pointee with
+       | Some (Box_ty elem) | Some (Refcell_ty elem)
+       | Some (Ref_ty elem) ->
+           let r = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+0 as ptr" r addr);
+           (r, Some elem)
+       | Some Raw_ptr ->
+           let r = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+0 as ptr" r addr);
+           (r, None)
+       | Some ty ->
+           err e.espan
+             (Printf.sprintf
+                "cannot dereference a value of type %s in sla \
+                 unit 21 (deref needs a & borrow, a raw ptr, \
+                 or a Box/RefCell)"
+                (ty_name ty))
+       | None ->
+           err e.espan
+             "cannot dereference through a raw pointer twice \
+              in sla unit 21 (the pointee type is unknown)")
+  | Borrow inner ->
+      let (opnd, ty) = lower_borrow_move ctx env e inner in
+      pointer_of_value ctx e.espan opnd ty
+  | Ref place -> 
+      let (addr, pointee) = ref_value_addr ctx env place in
+      (addr, Some pointee)
+  | _ ->
+      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      pointer_of_value ctx e.espan opnd ty
+
+and pointer_of_value ctx span (opnd : operand) (ty : ty)
+    : string * ty option =
+  match ty with
+  | Box_ty elem | Refcell_ty elem | Ref_ty elem ->
+      let (base, _mat) = ptr_reg_of ctx opnd in
+      (base, Some elem)
+  | Raw_ptr ->
+      let (base, _mat) = ptr_reg_of ctx opnd in
+      (base, None)
+  | _ ->
+      err span
+        (Printf.sprintf
+           "cannot dereference a value of type %s in sla unit \
+            21 (deref needs a & borrow, a raw ptr, or a \
+            Box/RefCell)"
+           (ty_name ty))
+
+(* Lower [^inner] as the referee move expression: the value
+   of [inner], with its place consumed exactly once.  Call
+   arguments against [^] parameters are intercepted in
+   [lower_arg] before reaching here. *)
+and lower_borrow_move ctx env (e : expr) (inner : expr)
+    : operand * ty =
+  let (opnd, ty) = lower_expr ctx env ~expected:None inner in
+  (match place_of_expr inner with
+   | Some place ->
+       mark_place_moved ctx env e.espan place
+         "by the move (^) expression"
+   | None -> ());
+  (opnd, ty)
+
+(* The address of a place taken as a [&] value, with the
+   pointee type: the [ref_place_addr] computation without a
+   parameter to check against.  Scalar/string/slice places
+   pass a caller slot seeded with the current value, with a
+   write-back registered for the next call drain, exactly
+   like a [&] argument. *)
+and ref_value_addr ctx env (place : expr) : string * ty =
+  (match place_of_expr place with
+   | Some p -> check_place_read ctx place.espan p
+   | None -> ());
+  match place.edesc with
+  | Ident name ->
+      let (reg, ty, _pinned) = lookup_env place.espan env name in
+      (* A [&] parameter's reg already is the address a [&]
+         value needs (see [ref_place_addr]); do not wrap it
+         in a second slot (unit 21 S3a fix2). *)
+      if reg = name && Hashtbl.mem ctx.ref_params name then (reg, ty)
+      else
+      (match Hashtbl.find_opt ctx.ref_slots reg with
+       | Some _ -> (reg, ty)
+       | None ->
+           (match ty with
+            | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _ ->
+                (reg, ty)
+            | Box_ty _ | Refcell_ty _ ->
+                let slot = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = stack_alloc 8" slot);
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as ptr" slot reg);
+                ctx.pending_writebacks <-
+                  (fun () ->
+                     let v = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+0 as ptr" v slot);
+                     if v <> reg then
+                       emit ctx (Printf.sprintf "%s = %s" reg v))
+                  :: ctx.pending_writebacks;
+                (slot, ty)
+            | Slice_ty _ ->
+                let (ptr, len, _e) = slice_pair ctx env place in
+                let slot = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = stack_alloc 16" slot);
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as ptr" slot ptr);
+                emit ctx
+                  (Printf.sprintf "store %s+8, %s as u64" slot len);
+                ctx.pending_writebacks <-
+                  (fun () ->
+                     let (p2, l2) = slice_pair_load ctx slot in
+                     Hashtbl.replace ctx.pair_writeback reg (p2, l2))
+                  :: ctx.pending_writebacks;
+                (slot, ty)
+            | Prim Sa_types.Ptr ->
+                let (ptr, len) = string_operand ctx env place in
+                let slot = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = stack_alloc 16" slot);
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as ptr" slot ptr);
+                emit ctx
+                  (Printf.sprintf "store %s+8, %s as u64" slot len);
+                ctx.pending_writebacks <-
+                  (fun () ->
+                     let (p2, l2) = slice_pair_load ctx slot in
+                     Hashtbl.replace ctx.pair_writeback reg (p2, l2))
+                  :: ctx.pending_writebacks;
+                (slot, ty)
+            | Prim t ->
+                let slot = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = stack_alloc 8" slot);
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as %s" slot reg
+                     (prim_name t));
+                ctx.pending_writebacks <-
+                  (fun () ->
+                     let v = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+0 as %s" v slot
+                          (prim_name t));
+                     let cv = copy_operand ctx place.espan (Reg v) t in
+                     match cv with
+                     | Imm txt ->
+                         emit ctx
+                           (Printf.sprintf "%s = %s as %s" reg txt
+                              (prim_name t))
+                     | Reg r ->
+                         if r <> reg then
+                           emit ctx (Printf.sprintf "%s = %s" reg r))
+                  :: ctx.pending_writebacks;
+                (slot, ty)
+            | Raw_ptr ->
+                let slot = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = stack_alloc 8" slot);
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as ptr" slot reg);
+                ctx.pending_writebacks <-
+                  (fun () ->
+                     let v = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+0 as ptr" v slot);
+                     if v <> reg then
+                       emit ctx (Printf.sprintf "%s = %s" reg v))
+                  :: ctx.pending_writebacks;
+                (slot, ty)
+            | _ ->
+                err place.espan
+                  (Printf.sprintf
+                     "ref values of type %s are not in the sla \
+                      unit 21 subset"
+                     (ty_name ty))))
+  | Field _ | Index _ ->
+      let (addr, fty, miss) = resolve_place ctx env place in
+      (match miss with
+       | Some m -> ctx.pending_miss <- m :: ctx.pending_miss
+       | None -> ());
+      (addr, fty)
+  | Deref inner ->
+      (match deref_pointer ctx env inner with
+       | (addr, Some pointee) -> (addr, pointee)
+       | (_, None) ->
+           err place.espan
+             "cannot take the address of a raw-pointer \
+              dereference in sla unit 21 (the pointee type \
+              is unknown)")
+  | _ ->
+      err place.espan
+        "ref argument must be a place (a variable, field \
+         path, index, or dereference) in sla unit 21"
+
+and lower_deref ctx env ~expected (e : expr) (inner : expr)
+    : operand * ty =
+  match inner.edesc with
+  | Ident name ->
+      let (reg, _ty, _pinned) = lookup_env inner.espan env name in
+      if Hashtbl.mem ctx.ref_slots reg || Hashtbl.mem ctx.ref_params name
+      then
+        (* A [&] binding already reads through its slot/home. *)
+        lower_expr ctx env ~expected inner
+      else begin
+        let (addr, pointee) = deref_pointer ctx env inner in
+        let elem =
+          match pointee with
+          | Some t -> t
+          | None ->
+              (match expected with
+               | Some t -> t
+               | None ->
+                   err e.espan
+                     "cannot infer the pointee type of a raw \
+                      pointer dereference in sla unit 21 \
+                      (annotate the binding)")
+        in
+        load_payload_at ctx e.espan addr 0 elem
+      end
+  | Ref place ->
+      (* [*&place] is the place's own value. *)
+      lower_expr ctx env ~expected place
+  | _ ->
+      let (addr, pointee) = deref_pointer ctx env inner in
+      let elem =
+        match pointee with
+        | Some t -> t
+        | None ->
+            (match expected with
+             | Some t -> t
+             | None ->
+                 err e.espan
+                   "cannot infer the pointee type of a raw \
+                    pointer dereference in sla unit 21 \
+                    (annotate the binding)")
+      in
+      let result = load_payload_at ctx e.espan addr 0 elem in
+      (* [*^box] consumes the Box: the payload value escapes
+         as the result, so only the shell block is released
+         (unit 21 S3a L5). *)
+      (match (inner.edesc, static_ty ctx env inner) with
+       | Borrow _, Some (Box_ty _ | Refcell_ty _)
+         when addr <> ""
+              && not (String.contains addr '+')
+              && not (String.contains addr ' ') ->
+           emit ctx (Printf.sprintf "!%s" addr)
+       | _ -> ());
+      result
+
+(* Owned-pointer release (unit 21 S3a L5): SA has no implicit
+   drops, so a Box/RefCell block whose binding dies (block
+   exit, return, try error edge, assignment overwrite) must be
+   released with [!] or the referee leak checker traps.  A
+   binding whose place was moved, a [&] borrow, and a binding
+   whose value escapes as the block/return result are exempt. *)
+(* Deep release of the owned value stored at [addr]: a
+   Box/RefCell slot's block is freed after its payload's own
+   owned fields (a [Box<Box<T>>] frees the inner block too);
+   struct/array values release field/element-wise.  Enum
+   payloads are tag-dependent and stay unreleased here, as
+   before. *)
+and release_at ctx addr ty =
+  match ty with
+  | Box_ty elem | Refcell_ty elem ->
+      let base = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" base addr);
+      release_at ctx base elem;
+      emit ctx (Printf.sprintf "!%s" base)
+  | Struct_ty name ->
+      let sl = struct_layout ctx Sla_error.dummy_span name in
+      List.iter
+        (fun (_, fty, off) ->
+           release_at ctx (addr_of ctx addr off) fty)
+        sl.sl_fields
+  | Array_ty (elem, n) ->
+      List.iter
+        (fun i ->
+           release_at ctx
+             (addr_of ctx addr
+                (i * array_elem_stride ctx Sla_error.dummy_span elem))
+             elem)
+        (List.init n Fun.id)
+  | _ -> ()
+
+(* Release a Box/RefCell binding whose register is the block
+   base itself (payload at [base+0]). *)
+and release_box_base ctx base elem =
+  release_at ctx base elem;
+  emit ctx (Printf.sprintf "!%s" base)
+
+and release_owned_locals ctx env ~except =
+  let seen = ref [] in
+  List.iter
+    (fun (name, (reg, ty, _pinned)) ->
+       if List.mem name !seen then ()
+       else begin
+         seen := name :: !seen;
+         if List.mem name except then ()
+         else if reg = "" then ()
+         else if Hashtbl.mem ctx.place_moved name then ()
+         else if Hashtbl.mem ctx.ref_slots reg then ()
+         else if Hashtbl.mem ctx.ref_params name then ()
+         else if Hashtbl.mem ctx.fn_params name then ()
+         else
+           match ty with
+           | Box_ty elem | Refcell_ty elem ->
+               release_box_base ctx reg elem
+           | Struct_ty _ | Array_ty _ -> release_at ctx reg ty
+           | _ -> ()
+       end)
+    env
+
+and expr_root_name (e : expr) : string list =
+  match e.edesc with
+  | Ident n -> [ n ]
+  | Borrow inner | Deref inner | Try inner -> expr_root_name inner
+  | Field (b, _) -> expr_root_name b
+  | _ -> []
+
+(* Function-exit release (unit 21 S3a L5): the function body
+   is lowered with [lower_stmts] directly, so the block-exit
+   release in [lower_block_into] never runs for top-level
+   locals; every [return] edge must release them itself.
+   A return value that carries ownership out (a Box/RefCell
+   base, an aggregate/Vec/array copied into the out-home,
+   a raw pointer into a local) exempts its root place; a
+   scalar return is a copy, so every owned local dies. *)
+and release_for_return ctx env (e_opt : expr option) =
+  let except =
+    match (ctx.cur_ret, e_opt) with
+    | ( ( Box_ty _ | Refcell_ty _ | Struct_ty _ | Enum_ty _
+        | Vec_ty _ | Array_ty _ | Raw_ptr ),
+        Some e ) ->
+        expr_root_name e
+    | _ -> []
+  in
+  release_owned_locals ctx env ~except
+
+(* Assignment-overwrite release (unit 21 S3a L5): storing a
+   new owned value over a live Box/RefCell binding (or over
+   the owned fields of a struct/array binding) abandons the
+   old block unless it is released first.  A binding whose
+   place (or a field place under it) was already moved, a
+   parameter binding (untracked ptr / shallow home copy),
+   and a [&] slot are exempt: their old block is not this
+   frame's to free. *)
+and place_or_field_moved ctx name =
+  Hashtbl.fold
+    (fun place _ acc ->
+       acc || place = name
+       || (String.length place > String.length name
+           && String.sub place 0 (String.length name + 1) = name ^ "."))
+    ctx.place_moved false
+
+and release_overwritten ctx name old_reg ty =
+  if old_reg = "" then ()
+  else if place_or_field_moved ctx name then ()
+  else if Hashtbl.mem ctx.ref_slots old_reg then ()
+  else if Hashtbl.mem ctx.fn_params name then ()
+  else if Hashtbl.mem ctx.ref_params name then ()
+  else
+    match ty with
+    | Box_ty elem | Refcell_ty elem ->
+        release_box_base ctx old_reg elem
+    | Struct_ty _ | Array_ty _ -> release_at ctx old_reg ty
+    | _ -> ()
+
+(* [e?] try propagation: on the error edge, write the
+   error/None form of the enclosing function's return type
+   to the out-home and return; on the ok edge, yield the
+   payload.  No scoped cleanup is emitted on the error
+   edge, matching this subset's plain [return] (Box locals
+   are not explicitly released at function exit here). *)
+and lower_try ctx env (e : expr) (inner : expr) : operand * ty =
+  let (home, ity) = aggregate_home ctx env inner in
+  let out_home () =
+    match ctx.cur_out with
+    | Some o -> o
+    | None ->
+        err e.espan
+          "try (?) used in a function whose return type is \
+           not an aggregate in sla unit 21 (the error edge \
+           returns from the enclosing function)"
+  in
+  let emit_return () =
+    release_owned_locals ctx env ~except:[];
+    emit_terminator ctx "return"
+  in
+  match ity with
+  | Enum_ty tname when opt_payload_ty ctx tname <> None ->
+      let payload = Option.get (opt_payload_ty ctx tname) in
+      let el = enum_layout ctx e.espan tname in
+      let (_, some_disc, some_fields, _) =
+        List.find (fun (n, _, _, _) -> n = "Some") el.el_variants
+      in
+      let payload_off =
+        match some_fields with [ (_, _, off) ] -> off | _ -> 8
+      in
+      (match ctx.cur_ret with
+       | Enum_ty rname when opt_payload_ty ctx rname = Some payload ->
+           ()
+       | ret ->
+           err e.espan
+             (Printf.sprintf
+                "try (?) on %s in a function returning %s in \
+                 sla unit 21 (the None edge must return an \
+                 Option of the same payload)"
+                (ty_name ity) (ty_name ret)));
+      let tag = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag home);
+      let c = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = eq %s, %Ld" c tag some_disc);
+      let l_ok = fresh_label ctx "TRY_OK" in
+      let l_err = fresh_label ctx "TRY_ERR" in
+      emit_terminator ctx (Printf.sprintf "br %s -> %s, %s" c l_ok l_err);
+      emit_label ctx l_err;
+      let out = out_home () in
+      let rel = enum_layout ctx e.espan (match ctx.cur_ret with Enum_ty n -> n | _ -> tname) in
+      let (_, none_disc, _, _) =
+        List.find (fun (n, _, _, _) -> n = "None") rel.el_variants
+      in
+      emit ctx (Printf.sprintf "store %s+0, %Ld as i64" out none_disc);
+      emit_return ();
+      emit_label ctx l_ok;
+      load_payload_at ctx e.espan home payload_off payload
+  | Enum_ty tname when res_payloads_ty ctx tname <> None ->
+      let (_ok_ty, err_ty) = Option.get (res_payloads_ty ctx tname) in
+      let el = enum_layout ctx e.espan tname in
+      let (_, ok_disc, ok_fields, _) =
+        List.find (fun (n, _, _, _) -> n = "Ok") el.el_variants
+      in
+      let (_, _, err_fields, _) =
+        List.find (fun (n, _, _, _) -> n = "Err") el.el_variants
+      in
+      let ok_off = match ok_fields with [ (_, _, off) ] -> off | _ -> 8 in
+      let err_off =
+        match err_fields with [ (_, _, off) ] -> off | _ -> 8
+      in
+      let rname =
+        match ctx.cur_ret with
+        | Enum_ty rname
+          when (match res_payloads_ty ctx rname with
+                | Some (_, e2) -> e2 = err_ty
+                | None -> false) ->
+            rname
+        | ret ->
+            err e.espan
+              (Printf.sprintf
+                 "try (?) on %s in a function returning %s in \
+                  sla unit 21 (the Err edge must return a \
+                  Result with the same error type)"
+                 (ty_name ity) (ty_name ret))
+      in
+      let tag = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag home);
+      let c = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = eq %s, %Ld" c tag ok_disc);
+      let l_ok = fresh_label ctx "TRY_OK" in
+      let l_err = fresh_label ctx "TRY_ERR" in
+      emit_terminator ctx (Printf.sprintf "br %s -> %s, %s" c l_ok l_err);
+      emit_label ctx l_err;
+      let env' =
+        bind_payload_field ctx env e.espan home err_ty err_off
+          "__sla_try_err"
+      in
+      let err_expr =
+        { edesc =
+            Enum_lit
+              ( rname, "Err",
+                [ ( "0",
+                    { edesc = Ident "__sla_try_err"; espan = e.espan } )
+                ] );
+          espan = e.espan }
+      in
+      let (src, _sty) = aggregate_home ctx env' err_expr in
+      copy_aggregate ctx e.espan (out_home ()) src (Enum_ty rname);
+      emit_return ();
+      emit_label ctx l_ok;
+      load_payload_at ctx e.espan home ok_off _ok_ty
+  | Struct_ty sname ->
+      let sl = struct_layout ctx e.espan sname in
+      (match
+         ( List.find_opt (fun (n, _, _) -> n = "is_err") sl.sl_fields,
+           List.find_opt (fun (n, _, _) -> n = "value") sl.sl_fields )
+       with
+       | Some (_, Prim Sa_types.I1, is_err_off), Some (_, vty, value_off) ->
+           if ctx.cur_ret <> ity then
+             err e.espan
+               (Printf.sprintf
+                  "try (?) on %s in a function returning %s in \
+                   sla unit 21 (the error edge returns the \
+                   try-result itself)"
+                  (ty_name ity) (ty_name ctx.cur_ret));
+           let is_err = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = load %s+%d as i1" is_err home
+                is_err_off);
+           let l_ok = fresh_label ctx "TRY_OK" in
+           let l_err = fresh_label ctx "TRY_ERR" in
+           emit_terminator ctx
+             (Printf.sprintf "br %s -> %s, %s" is_err l_err l_ok);
+           emit_label ctx l_err;
+           copy_aggregate ctx e.espan (out_home ()) home ity;
+           emit_return ();
+           emit_label ctx l_ok;
+           load_payload_at ctx e.espan home value_off vty
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "try (?) on struct '%s' in sla unit 21 (a \
+                 custom try-result needs is_err: bool and \
+                 value fields)"
+                sname))
+  | _ ->
+      err e.espan
+        (Printf.sprintf
+           "try (?) requires an Option, Result, or custom \
+            try-result operand in sla unit 21, got %s"
+           (ty_name ity))
+
+and lower_expr ctx env ~expected (e : expr) : operand * ty =
   match e.edesc with
   | Int_lit (lexeme, suf) ->
       let ty = int_lit_prim expected lexeme suf ~neg:false in
@@ -2601,6 +4531,12 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
                      (prim_name t));
                 (Reg r, ty)
             | Some Raw_ptr ->
+                let r = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = load %s+0 as ptr" r reg);
+                (Reg r, ty)
+            | Some (Box_ty _) | Some (Refcell_ty _) ->
+                (* A [&Box]/[&RefCell] binding reads its alloc
+                   base through the caller's slot. *)
                 let r = fresh_reg ctx in
                 emit ctx (Printf.sprintf "%s = load %s+0 as ptr" r reg);
                 (Reg r, ty)
@@ -2738,19 +4674,21 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
       err e.espan
         "a move closure (^|x| ...) in sla unit 12 may only \
          appear as a let binding or be called directly"
-  | Borrow _ ->
-      (* Call arguments against [^] parameters are intercepted
-         in [lower_arg] before reaching generic lowering. *)
-      err e.espan
-        "borrow expressions (^x) are only supported as call \
-         arguments against borrow parameters in sla unit 11"
-  | Ref _ ->
-      (* Call arguments against [&] parameters (and extern
-         out-parameters) are intercepted in [lower_arg]
-         before reaching generic lowering. *)
-      err e.espan
-        "ref expressions (&x) are only supported as call \
-         arguments against & parameters in sla unit 21"
+  | Borrow inner ->
+      (* The referee move expression (unit 21 S3a L5): call
+         arguments against [^] parameters are intercepted in
+         [lower_arg]; every other position moves the place
+         exactly once and yields the value. *)
+      lower_borrow_move ctx env e inner
+  | Deref inner -> lower_deref ctx env ~expected e inner
+  | Try inner -> lower_try ctx env e inner
+  | Ref place ->
+      (* A [&place] value (unit 21 S3a L5): call arguments
+         against [&] parameters are intercepted in
+         [lower_arg]; as a value it is the place's slot/home
+         pointer at type [&pointee]. *)
+      let (addr, pointee) = ref_value_addr ctx env place in
+      (Reg addr, Ref_ty pointee)
   | Generic_call _ | Generic_struct_lit _ | Some_ctor _ | None_ctor
   | Ok_ctor _ | Err_ctor _ ->
       err e.espan "internal: generic construct was not monomorphized"
@@ -3974,6 +5912,7 @@ and lower_slice_return ctx env (e : expr) elem =
   let ptr = slice_heap_copy ctx e.espan ptr len elem in
   emit ctx (Printf.sprintf "store %s+0, %s as ptr" out ptr);
   emit ctx (Printf.sprintf "store %s+8, %s as u64" out len);
+  release_for_return ctx env (Some e);
   emit_terminator ctx "return"
 
 (* Drain pref-argument write-backs and index miss labels
@@ -4016,6 +5955,13 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
           (Printf.sprintf
              "argument for '%s' has type &%s, expected &%s" p.pname
              (ty_name ty) (ty_name p.pty));
+      (* A [&] parameter passed onward already travels as the
+         address the callee expects (slot pointer or home);
+         forward it unchanged instead of wrapping it in a
+         second slot (unit 21 S3a fix2: [&RefCell] parameters
+         are not in [ref_slots], so they double-wrapped). *)
+      if reg = name && Hashtbl.mem ctx.ref_params name then reg
+      else
       (match Hashtbl.find_opt ctx.ref_slots reg with
        | Some _ -> reg
        | None ->
@@ -4073,7 +6019,7 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
                            emit ctx (Printf.sprintf "%s = %s" reg r))
                   :: ctx.pending_writebacks;
                 slot
-            | Raw_ptr ->
+            | Raw_ptr | Box_ty _ | Refcell_ty _ ->
                 let slot = fresh_reg ctx in
                 emit ctx (Printf.sprintf "%s = stack_alloc 8" slot);
                 emit ctx
@@ -4104,10 +6050,59 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
        | Some m -> ctx.pending_miss <- m :: ctx.pending_miss
        | None -> ());
       addr
+  | Deref _ ->
+      (* [&*p] / [&**b] (unit 21 S3a L5): the address is the
+         pointee storage itself; callee writes land there
+         directly, so no slot or write-back is needed. *)
+      let (addr, fty, _miss) = resolve_place ctx env inner in
+      if fty = p.pty then addr
+      else
+        (match (fty, p.pty) with
+         | Prim pf, Prim pt
+           when is_integer_ty pf && is_integer_ty pt ->
+             (* Integer pointee width mismatch through a
+                dereference (unit 21 S3a L5): the referee
+                infers the pointee storage at the wider use
+                type (an unannotated literal binding taken by
+                address and read through [&i64]); mirror it
+                with a widened slot seeded from the place and
+                written back truncated after the call. *)
+             let cur = fresh_reg ctx in
+             emit ctx
+               (Printf.sprintf "%s = load %s+0 as %s" cur addr
+                  (prim_name pf));
+             let wide =
+               coerce ctx inner.espan (Reg cur) (Prim pf) (Prim pt)
+             in
+             let slot = fresh_reg ctx in
+             emit ctx (Printf.sprintf "%s = stack_alloc 8" slot);
+             emit ctx
+               (Printf.sprintf "store %s+0, %s as %s" slot
+                  (operand_text wide) (prim_name pt));
+             ctx.pending_writebacks <-
+               (fun () ->
+                  let v = fresh_reg ctx in
+                  emit ctx
+                    (Printf.sprintf "%s = load %s+0 as %s" v slot
+                       (prim_name pt));
+                  let back =
+                    coerce ctx inner.espan (Reg v) (Prim pt)
+                      (Prim pf)
+                  in
+                  emit ctx
+                    (Printf.sprintf "store %s+0, %s as %s" addr
+                       (operand_text back) (prim_name pf)))
+               :: ctx.pending_writebacks;
+             slot
+         | _ ->
+             err inner.espan
+               (Printf.sprintf
+                  "argument for '%s' has type &%s, expected &%s"
+                  p.pname (ty_name fty) (ty_name p.pty)))
   | _ ->
       err inner.espan
         "ref argument must be a place (a variable, field path, \
-         or index) in sla unit 21"
+         index, or dereference) in sla unit 21"
 
 (* A bare fallible ([T!]) value may not be dropped: the
    referee rejects a fallible result discarded without
@@ -4175,10 +6170,10 @@ and vec_check_elem ctx span elem =
         "Vec of iterators is not in the sla unit 20 subset \
          (iterators cannot be stored)"
   | Slice_ty inner -> check_slice_elem ctx span inner
-  | Box_ty _ ->
+  | Box_ty _ | Refcell_ty _ ->
       err span
-        "Vec of Box is not in the sla unit 21 subset (Box \
-         elements are a later slice)"
+        "Vec of Box/RefCell is not in the sla unit 21 subset \
+         (Box/RefCell elements are a later slice)"
   | Ref_ty _ ->
       err span
         "Vec of references is not in the sla unit 21 subset \
@@ -4205,7 +6200,7 @@ and vec_elem_stride ctx span elem =
   | Closure_ty _ -> err span "internal: vec stride of a closure element"
   | Iter_ty _ -> err span "internal: vec stride of an iterator element"
   | Slice_ty _ -> 16 (* unit 21 slice S2: ptr+len pair slot *)
-  | Box_ty _ -> err span "internal: vec stride of a Box element"
+  | Box_ty _ | Refcell_ty _ -> err span "internal: vec stride of a Box/RefCell element"
   | Ref_ty _ -> err span "internal: vec stride of a reference element"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
@@ -4271,7 +6266,7 @@ and vec_copy_elem ctx span dst src elem =
       let lv = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv src);
       emit ctx (Printf.sprintf "store %s+8, %s as u64" dst lv)
-  | Box_ty _ -> err span "internal: vec copy of a Box element"
+  | Box_ty _ | Refcell_ty _ -> err span "internal: vec copy of a Box/RefCell element"
   | Ref_ty _ -> err span "internal: vec copy of a reference element"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
@@ -5191,10 +7186,10 @@ and lower_vec_index_read ctx env (e : expr) target idx elem
       err e.espan
         "Vec of iterators is not in the sla unit 20 subset \
          (iterators cannot be stored)"
-  | Box_ty _ ->
+  | Box_ty _ | Refcell_ty _ ->
       err e.espan
-        "Vec of Box is not in the sla unit 21 subset (Box \
-         elements are a later slice)"
+        "Vec of Box/RefCell is not in the sla unit 21 subset \
+         (Box/RefCell elements are a later slice)"
   | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
 
 (* [v.push(x)]: the argument is materialised first (it may
@@ -5322,10 +7317,10 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
         err arg.espan
           "Vec of iterators is not in the sla unit 20 subset \
            (iterators cannot be stored)"
-    | Box_ty _ ->
+    | Box_ty _ | Refcell_ty _ ->
         err arg.espan
-          "Vec of Box is not in the sla unit 21 subset (Box \
-           elements are a later slice)"
+          "Vec of Box/RefCell is not in the sla unit 21 subset \
+           (Box/RefCell elements are a later slice)"
     | Ty_var _ | Generic_ty _ -> err arg.espan "internal: generic type was not monomorphized"
   in
   (* Grow if full: new capacity is max(4, 2*cap). *)
@@ -5412,10 +7407,10 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
         err e.espan
           "Vec of iterators is not in the sla unit 20 subset \
            (iterators cannot be stored)"
-    | Box_ty _ ->
+    | Box_ty _ | Refcell_ty _ ->
         err e.espan
-          "Vec of Box is not in the sla unit 21 subset (Box \
-           elements are a later slice)"
+          "Vec of Box/RefCell is not in the sla unit 21 subset \
+           (Box/RefCell elements are a later slice)"
     | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
   in
   let result_slot =
@@ -5543,10 +7538,10 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
         err e.espan
           "Vec of iterators is not in the sla unit 20 subset \
            (iterators cannot be stored)"
-    | Box_ty _ ->
+    | Box_ty _ | Refcell_ty _ ->
         err e.espan
-          "Vec of Box is not in the sla unit 21 subset (Box \
-           elements are a later slice)"
+          "Vec of Box/RefCell is not in the sla unit 21 subset \
+           (Box/RefCell elements are a later slice)"
     | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
   in
   let result_slot =
@@ -6259,10 +8254,10 @@ and vec_elem_eq ctx span a_addr b_addr elem : string =
       let lb = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = load %s+8 as u64" lb b_addr);
       slice_content_eq ctx span (pa, la) (pb, lb) inner
-  | Box_ty _ ->
+  | Box_ty _ | Refcell_ty _ ->
       err span
-        "Vec of Box is not in the sla unit 21 subset (Box \
-         elements are a later slice)"
+        "Vec of Box/RefCell is not in the sla unit 21 subset \
+         (Box/RefCell elements are a later slice)"
   | Ref_ty _ ->
       err span
         "Vec of references is not in the sla unit 21 subset \
@@ -6549,10 +8544,14 @@ and aggregate_home ctx env (e : expr) : string * ty =
                  have fields in sla unit 7"
                 (ty_name bty)))
   | Struct_lit _ | Enum_lit _ | Call _ | Method_call _
-  | Assoc_call _ | If_expr _ | Match_expr _ ->
+  | Assoc_call _ | If_expr _ | Match_expr _ | Deref _ | Try _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:None e in
       (match ty with
        | Struct_ty _ | Enum_ty _ -> (operand_text opnd, ty)
+       | Ref_ty ((Struct_ty _ | Enum_ty _) as elem) ->
+           (* A [&] aggregate value (a RefCell borrow) homes
+              at its payload pointer. *)
+           (operand_text opnd, elem)
        | _ ->
            err e.espan
              (Printf.sprintf
@@ -6664,6 +8663,17 @@ and store_value_at ctx env span home off fty (value : expr) =
          8-byte slot; the field fill consumes the source
          place below (owned-place tracking). *)
       box_check_elem span elem;
+      let (opnd, vty) = lower_expr ctx env ~expected:(Some fty) value in
+      if vty <> fty then
+        err span
+          (Printf.sprintf "value has type %s, expected %s"
+             (ty_name vty) (ty_name fty));
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as ptr" home off
+           (operand_text opnd))
+  | Refcell_ty _elem ->
+      (* RefCell field: store the alloc-base register in the
+         8-byte slot, like Box. *)
       let (opnd, vty) = lower_expr ctx env ~expected:(Some fty) value in
       if vty <> fty then
         err span
@@ -6835,8 +8845,8 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
                 emit ctx
                   (Printf.sprintf "%s = load %s+%d as ptr" r home off);
                 (Reg r, Raw_ptr)
-            | Box_ty _ ->
-                (* Box field: load the stored alloc base. *)
+            | Box_ty _ | Refcell_ty _ ->
+                (* Box/RefCell field: load the stored alloc base. *)
                 let r = fresh_reg ctx in
                 emit ctx
                   (Printf.sprintf "%s = load %s+%d as ptr" r home off);
@@ -7013,6 +9023,18 @@ and lower_arg ctx env (p : param) arg : string list =
         if mat then emit ctx (Printf.sprintf "!%s" base);
         [ nb ]
       end
+  | Refcell_ty elem ->
+      (* RefCell parameter (unit 21 S3a L5): the alloc base
+         travels as one ptr argument, clone-transferred like
+         Box; a [^] borrow argument passes the base itself. *)
+      let (opnd, ty) = lower_expr ctx env ~expected:(Some p.pty) arg in
+      if ty <> p.pty then
+        err arg.espan
+          (Printf.sprintf
+             "argument for '%s' has type %s, expected %s" p.pname
+             (ty_name ty) (ty_name p.pty));
+      if p.pborrow then [ operand_text opnd ]
+      else [ refcell_clone ctx arg.espan opnd elem ]
   | Map_ty _ | Set_ty _ ->
       err arg.espan
         "map/set parameters are not in the sla unit 10 subset          (generic parameter annotations are outside the subset)"
@@ -7170,6 +9192,65 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
          else None)
       (List.combine call_params fixed_args)
   in
+  (* Borrow conflict (unit 21 S3a, muse 65086; referee view
+     stage 1): one call may not borrow two overlapping places
+     (same place, or one a prefix of the other) when the
+     callee writes through at least one of the two borrow
+     parameters — the writes would alias.  Disjoint field
+     places and overlapping read-only borrows stay legal
+     (test_unit_view_types_stage1).  Parameter write behaviour
+     comes from the transitive may-write summary (D8). *)
+  let borrowed_args =
+    List.filter_map
+      (fun (i, (p, arg)) ->
+         if p.pref || p.pborrow then
+           let inner =
+             match arg.edesc with
+             | Ref inner | Borrow inner -> inner
+             | _ -> arg
+           in
+           match place_of_expr inner with
+           | Some place ->
+               Some
+                 ( i + (match receiver with Some _ -> 1 | None -> 0),
+                   p, place, arg.espan )
+           | None -> None
+         else None)
+      (List.mapi (fun i x -> (i, x)) (List.combine call_params fixed_args))
+  in
+  List.iter
+    (fun (i, pi, place_i, _) ->
+       List.iter
+         (fun (j, pj, place_j, span_j) ->
+            if i < j
+               && (place_is_prefix place_i place_j
+                   || place_is_prefix place_j place_i)
+               && (param_may_write ctx f i || param_may_write ctx f j)
+            then
+              err span_j
+                (Printf.sprintf
+                   "borrow conflict in sla unit 21 \
+                    (error.BorrowConflict: this call borrows '%s' \
+                    for parameter '%s' and '%s' for parameter \
+                    '%s', and '%s' writes through at least one of \
+                    them — overlapping borrows in one call would \
+                    alias; borrow disjoint fields or split the \
+                    call)"
+                   place_i pi.pname place_j pj.pname
+                   (display_fname f.fname)))
+         borrowed_args)
+    borrowed_args;
+  (* unit 21 S3a: a borrow argument the callee writes
+     through also conflicts with a live local borrow of an
+     overlapping place (the call's write would alias it),
+     unless the argument itself goes through that borrow *)
+  List.iter
+    (fun (i, _p, place, span) ->
+       if param_may_write ctx f i then
+         check_write_against_borrows ctx span
+           (resolve_borrow_place ctx place)
+           (borrow_group_of ctx (place_root place)))
+    borrowed_args;
   List.iter
     (fun (p, arg) ->
        if (not p.pref) && not p.pborrow then
@@ -8318,6 +10399,15 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                  receiver; call it as %s::%s(...)"
                 tname mname tname mname)
        | Some (f, true) ->
+           (* unit 21 S3a: a method that writes through self
+              may not run on a place a live local borrow
+              overlaps, unless it runs through that borrow *)
+           (match place_of_expr recv with
+            | Some p when param_may_write ctx f 0 ->
+                check_write_against_borrows ctx e.espan
+                  (resolve_borrow_place ctx p)
+                  (borrow_group_of ctx (place_root p))
+            | _ -> ());
            let (home, _rty) =
              match recv.edesc with
              | Index (target, _) ->
@@ -8327,6 +10417,59 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
              | _ -> aggregate_home ctx env recv
            in
            lower_user_call ctx env e f args (Some home))
+  | Some (Refcell_ty elem) ->
+      (* RefCell borrow surface (unit 21 S3a L5): [borrow] and
+         [borrow_mut] both yield the payload address as a [&]
+         value; the cell block holds the payload inline at
+         offset 0.  A [&RefCell] receiver arrives as a slot
+         holding the block base, an owned receiver as the base
+         itself. *)
+      (match mname with
+       | "borrow" | "borrow_mut" ->
+           if args <> [] then
+             err e.espan
+               (Printf.sprintf "%s takes no arguments" mname);
+           let base =
+             match recv.edesc with
+             | Ident name ->
+                 let (reg, _ty, _pinned) =
+                   lookup_env recv.espan env name
+                 in
+                 (* A [&RefCell] parameter's env reg is its
+                   parameter name; a [&] binding of a RefCell
+                   is registered in [ref_slots] by reg.  The
+                   [reg = name] guard keeps a same-named
+                   owned local from being mistaken for the
+                   parameter (unit 21 S3a fix2). *)
+                if Hashtbl.mem ctx.ref_slots reg
+                    || (reg = name
+                        && Hashtbl.mem ctx.ref_params name)
+                 then begin
+                   let r = fresh_reg ctx in
+                   emit ctx
+                     (Printf.sprintf "%s = load %s+0 as ptr" r reg);
+                   r
+                 end
+                 else begin
+                   let (opnd, _ty) =
+                     lower_expr ctx env ~expected:None recv
+                   in
+                   fst (ptr_reg_of ctx opnd)
+                 end
+             | _ ->
+                 let (opnd, _ty) =
+                   lower_expr ctx env ~expected:None recv
+                 in
+                 fst (ptr_reg_of ctx opnd)
+           in
+           (Reg base, Ref_ty elem)
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "RefCell has no method '%s' in sla unit 21 \
+                 (the RefCell method surface is borrow and \
+                 borrow_mut)"
+                mname))
   | Some ty ->
       err e.espan
         (Printf.sprintf
@@ -8463,7 +10606,9 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
                   emit ctx
                     (Printf.sprintf "store %s+0, %s as f64" b
                        (operand_text opnd))
-              | Raw_ptr ->
+              | Raw_ptr | Box_ty _ | Refcell_ty _ ->
+                  (* Pointer payloads (nested Box/RefCell, unit
+                     21 S3a L5) store their base pointer. *)
                   emit ctx
                     (Printf.sprintf "store %s+0, %s as ptr" b
                        (operand_text opnd))
@@ -8502,6 +10647,55 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
              "Box has no associated function '%s' in sla unit 21 \
               (Box::new and Box::into_raw are the modelled \
               surface)"
+             mname)
+  end else
+  if
+    tname = "RefCell"
+    && not (Hashtbl.mem ctx.structs "RefCell")
+    && not (Hashtbl.mem ctx.enums "RefCell")
+  then begin
+    (* Builtin [RefCell] (unit 21 S3a L5): [new] allocates the
+       payload block and stores the value inline at offset 0;
+       [borrow]/[borrow_mut] are methods yielding the payload
+       address. *)
+    match mname with
+    | "new" ->
+        (match args with
+         | [ v ] ->
+             let elem =
+               match expected with
+               | Some (Refcell_ty elem) -> elem
+               | Some ty ->
+                   err e.espan
+                     (Printf.sprintf
+                        "RefCell::new() used where %s was expected"
+                        (ty_name ty))
+               | None ->
+                   (match static_ty ctx env v with
+                    | Some elem -> elem
+                    | None ->
+                        err e.espan
+                          "cannot infer the RefCell element \
+                           type of RefCell::new() in sla unit \
+                           21 (annotate the binding)")
+             in
+             ignore (refcell_payload_size ctx e.espan elem);
+             let b = fresh_reg ctx in
+             emit ctx
+               (Printf.sprintf "%s = alloc %d" b
+                  (refcell_payload_size ctx e.espan elem));
+             store_value_at ctx env v.espan b 0 elem v;
+             consume_place_expr ctx env v
+               "by the RefCell::new argument"
+               ~record_loop_ident:false;
+             (Reg b, Refcell_ty elem)
+         | _ ->
+             err e.espan "RefCell::new() takes exactly one argument")
+    | _ ->
+        err e.espan
+          (Printf.sprintf
+             "RefCell has no associated function '%s' in sla \
+              unit 21 (RefCell::new is the modelled surface)"
              mname)
   end else
   match Hashtbl.find_opt ctx.methods (tname, mname) with
@@ -9032,6 +11226,9 @@ and lower_call ctx env ~expected (e : expr) name args =
                 "internal: closure binding '%s' has no literal"
                 name))
   | _ ->
+  (match Hashtbl.find_opt ctx.macros name with
+   | Some m -> lower_macro_call ctx env ~expected e m args
+   | None ->
   if name = "__slice_view" then begin
     (* The slice-view intrinsic (unit 21 slice S2): the
        expected element type, when known, pins the two-
@@ -9359,8 +11556,215 @@ and lower_call ctx env ~expected (e : expr) name args =
               sa_std/io/print.sai, sa_std/string.sa)"
              name)
     | Some f -> lower_user_call ctx env e f args None
-  end
+  end)
 
+(* Expand one user macro call (unit 21 S3a): classify the
+   parameters, evaluate value arguments once into fresh
+   temps, substitute place arguments and hygienically rename
+   body locals, then lower the expansion as one block in the
+   caller's environment.  A full-arity call is the statement
+   form and yields no value.  The J-4 expression form (one
+   argument fewer, exactly one leading output) binds the
+   output parameter to a fresh temp slot declared before the
+   expansion and yields the temp at the output's declared
+   type; an untyped leading output rejects with
+   MacroExpressionOutputUntyped, and a one-short call whose
+   first parameter fails the name rule is an arity error.
+   [break]/[continue] in the body bind to loops inside the
+   body, so the caller's loop stack is cleared for the
+   expansion and restored after it. *)
+and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
+  let offset =
+    match macro_call_offset m (List.length args) with
+    | Some o -> o
+    | None ->
+        err e.espan
+          (Printf.sprintf "macro '%s' expects %d argument(s), got %d"
+             m.mname (List.length m.mparams) (List.length args))
+  in
+  let expr_output =
+    if offset = 0 then begin
+      (match expected with
+       | Some t when t <> Prim Sa_types.Void ->
+           err e.espan
+             (Printf.sprintf
+                "macro '%s' called in expression position in sla \
+                 unit 21 (a full-arity macro call yields no \
+                 value; omit the leading output argument for \
+                 the expression form)"
+                m.mname)
+       | _ -> ());
+      None
+    end
+    else
+      match m.mparams with
+      | [] -> None
+      | first :: _ ->
+          (match first.mpty with
+           | None ->
+               err e.espan
+                 (Printf.sprintf
+                    "MacroExpressionOutputUntyped: macro `%s` is \
+                     used as an expression, so its leading \
+                     output parameter `%s` must declare a type \
+                     (J-3 typed macro parameters)"
+                    m.mname first.mpname)
+           | Some declared -> Some (first, declared))
+  in
+  if ctx.macro_depth >= 64 then
+    err e.espan
+      (Printf.sprintf
+         "macro expansion nested too deeply at '%s' in sla \
+          unit 21 (a recursive macro?)"
+         m.mname);
+  (* MacroConditionalConsume (unit 21 S3a L5): a parameter
+     consumed on only some paths through the body leaves the
+     caller's place in an unknown state at the join, so the
+     expansion rejects; consumption on every path is legal.
+     The omitted leading output binds a fresh temp, so it is
+     exempt from the check in the expression form. *)
+  let consume_table = macro_consume_classes ctx.macros in
+  (match Hashtbl.find_opt consume_table m.mname with
+   | Some (falls, states) ->
+       List.iter
+         (fun (pname, cs) ->
+            let is_omitted_output =
+              offset <> 0
+              && (match m.mparams with
+                  | first :: _ -> first.mpname = pname
+                  | [] -> false)
+            in
+            if
+              (not is_omitted_output) && cs.cmay
+              && not (cs.cexit && ((not falls) || cs.cmust))
+            then
+              err e.espan
+                (Printf.sprintf
+                   "MacroConditionalConsume: macro `%s` consumes \
+                    parameter `%s` on only some paths through \
+                    its body in sla unit 21 (a macro parameter \
+                    must be consumed on every path or on none)"
+                   m.mname pname))
+         states
+   | None -> ());
+  let classes =
+    macro_classify_params (fun n -> Hashtbl.mem ctx.macros n) m
+  in
+  let fresh name =
+    ctx.macro_counter <- ctx.macro_counter + 1;
+    Printf.sprintf "__sla_macro%d_%s" ctx.macro_counter name
+  in
+  let temp_lets = ref [] in
+  let subst =
+    List.map2
+      (fun (p : macro_param) arg ->
+         match List.assoc p.mpname classes with
+         | Macro_place ->
+             let place =
+               match arg.edesc with
+               | Borrow inner | Ref inner -> inner
+               | Ident _ | Field _ | Index _ -> arg
+               | _ ->
+                   err arg.espan
+                     (Printf.sprintf
+                        "macro '%s' parameter '%s' is assigned \
+                         or forwarded in the macro body and \
+                         needs a place argument (a variable, \
+                         field, or index) in sla unit 21"
+                        m.mname p.mpname)
+             in
+             (match p.mpty with
+              | Some declared ->
+                  (match static_ty ctx env place with
+                   | Some actual when actual <> declared ->
+                       err arg.espan
+                         (Printf.sprintf
+                            "TypeMismatch: macro '%s' \
+                             parameter '%s' declared %s but \
+                             the argument has type %s"
+                            m.mname p.mpname (ty_name declared)
+                            (ty_name actual))
+                   | _ -> ())
+              | None -> ());
+             (p.mpname, Macro_subst_place place)
+         | Macro_value ->
+             let tmp = fresh p.mpname in
+             temp_lets :=
+               { sdesc = Let (tmp, p.mpty, arg); sspan = arg.espan }
+               :: !temp_lets;
+             (p.mpname, Macro_subst_ident tmp))
+      (match offset with
+       | 0 -> m.mparams
+       | _ -> (match m.mparams with _ :: rest -> rest | [] -> []))
+      args
+  in
+  (* J-4: the omitted leading output binds to a fresh temp
+     slot.  The temp is declared (with a scalar default the
+     body's first store overwrites) before the expansion
+     block so it stays readable after the block lowers; a
+     non-scalar declared output is a later slice and rejects
+     loudly here. *)
+  let (output_tmp, subst) =
+    match expr_output with
+    | None -> (None, subst)
+    | Some (first, declared) ->
+        let default_expr =
+          let mk edesc = { edesc; espan = e.espan } in
+          match declared with
+          | Prim Sa_types.I1 -> mk (Bool_lit false)
+          | Prim (Sa_types.F32 | Sa_types.F64) -> mk (Float_lit 0.0)
+          | Prim p when is_integer_ty p -> mk (Int_lit ("0", Some p))
+          | _ ->
+              err e.espan
+                (Printf.sprintf
+                   "macro '%s' leading output '%s' has type %s: \
+                    the expression form for a non-scalar output \
+                    is not in this sla unit 21 slice (use the \
+                    full-arity statement form)"
+                   m.mname first.mpname (ty_name declared))
+        in
+        let tmp = fresh first.mpname in
+        ( Some (tmp, declared, default_expr),
+          ( first.mpname,
+            Macro_subst_place { edesc = Ident tmp; espan = e.espan } )
+          :: subst )
+  in
+  let body = macro_expand_body fresh m subst in
+  let expansion =
+    { sdesc =
+        Block_stmt
+          { stmts = List.rev !temp_lets @ body.stmts; tail = body.tail };
+      sspan = e.espan }
+  in
+  let saved_loops = ctx.loops in
+  ctx.loops <- [];
+  ctx.macro_depth <- ctx.macro_depth + 1;
+  let env =
+    match output_tmp with
+    | None -> env
+    | Some (tmp, declared, default_expr) ->
+        let (env', _) =
+          lower_stmt ctx env
+            { sdesc = Let (tmp, Some declared, default_expr);
+              sspan = e.espan }
+        in
+        env'
+  in
+  (try ignore (lower_stmt ctx env expansion)
+   with exn ->
+     ctx.loops <- saved_loops;
+     ctx.macro_depth <- ctx.macro_depth - 1;
+     raise exn);
+  ctx.loops <- saved_loops;
+  ctx.macro_depth <- ctx.macro_depth - 1;
+  (match output_tmp with
+   | None -> (Imm "0", Prim Sa_types.Void)
+   | Some (tmp, declared, _) ->
+       let (opnd, _ty) =
+         lower_expr ctx env ~expected:(Some declared)
+           { edesc = Ident tmp; espan = e.espan }
+       in
+       (opnd, declared))
 
 and lower_binary ctx env ~expected (e : expr) op a b =
   (* Maps and sets have no binary operators in this subset
@@ -9942,10 +12346,11 @@ and make_result_slot ctx span result_ty string_buf_size =
       emit ctx (Printf.sprintf "%s = stack_alloc 16" home);
       Hashtbl.replace ctx.slice_homes home ();
       `Slice (home, elem)
-  | Box_ty _ ->
+  | Box_ty _ | Refcell_ty _ ->
       err span
-        "a branch producing a Box is not in the sla unit 21 \
-         subset (Box branch results are a later slice)"
+        "a branch producing a Box/RefCell is not in the sla \
+         unit 21 subset (Box/RefCell branch results are a \
+         later slice)"
   | Ref_ty _ ->
       err span
         "a branch producing a reference is not in the sla \
@@ -10098,7 +12503,15 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
        emit_terminator ctx
          (Printf.sprintf "br %s -> %s, %s" (operand_text cc) l_then l_else)
    | None ->
-       if result_ty <> Prim Sa_types.Void then
+       (* A literal-true condition is the [unsafe { ... }]
+          block desugar (unit 21 S3a L5): the else edge is
+          unreachable, so the then value is the value. *)
+       let cond_is_true =
+         match e.edesc with
+         | If_expr ({ edesc = Bool_lit true; _ }, _, _) -> true
+         | _ -> false
+       in
+       if result_ty <> Prim Sa_types.Void && not cond_is_true then
          err e.espan "if expression without else used as a value";
        emit_terminator ctx
          (Printf.sprintf "br %s -> %s, %s" (operand_text cc) l_then l_end));
@@ -10145,6 +12558,11 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
   result_operand result
 
 and lower_block_into ctx env (b : block) result =
+  (* unit 21 S3a: the block's written-through map covers the
+     tail expression too, so a borrow written through only in
+     the tail still counts at its creation check *)
+  ctx.borrow_write_stack <-
+    compute_borrow_writes ctx b.stmts b.tail :: ctx.borrow_write_stack;
   let (env', _ret) = lower_stmts ctx env b.stmts in
   let need_tail () =
     (* Branch yields no value: acceptable only when the branch
@@ -10155,7 +12573,7 @@ and lower_block_into ctx env (b : block) result =
       err Sla_error.dummy_span
         "branch used as a value must end with a tail expression or return"
   in
-  match (b.tail, result) with
+  (match (b.tail, result) with
   | Some t, `Scalar (r, rt) ->
       let (opnd, ty) = lower_expr ctx env' ~expected:(Some (Prim rt)) t in
       let opnd = coerce ctx t.espan opnd ty (Prim rt) in
@@ -10229,7 +12647,31 @@ and lower_block_into ctx env (b : block) result =
       let (_opnd, _ty) = lower_expr ctx env' ~expected:None t in
       ()
   | None, `Void -> ()
-  | None, _ -> need_tail ()
+  | None, _ -> need_tail ());
+  (* Block-exit release of owned locals declared in this block
+     (unit 21 S3a L5); a diverging block already released on
+     its return edge. *)
+  if not ctx.diverged then begin
+    let rec added e =
+      if e == env then []
+      else match e with x :: r -> x :: added r | [] -> []
+    in
+    (* Only a tail whose value is copied into an owned result
+       home (aggregate/Vec/array/collection) carries ownership
+       out of the block, so only then is its root place exempt
+       from the block-exit release.  A scalar/string/slice tail
+       is a copy (e.g. [*b] reads through a Box without moving
+       it), so the root local still dies here; exempting it
+       leaked the block (unit 21 S3a L5 MemoryLeak). *)
+    let except =
+      match (b.tail, result) with
+      | Some t, (`Agg _ | `Vec _ | `Array _ | `Coll _) ->
+          expr_root_name t
+      | _ -> []
+    in
+    release_owned_locals ctx (added env') ~except
+  end;
+  ctx.borrow_write_stack <- List.tl ctx.borrow_write_stack
 
 (* A block diverges when control never falls through to whatever
    follows it: a [return]/[panic]/[break]/[continue], an [if]
@@ -10268,7 +12710,25 @@ and stmt_diverges ctx env (s : stmt) =
 
 (* Environment extension with a match arm's payload bindings
    (types only; registers are dummies) for static analyses. *)
+and normalize_opt_pat ename (pat : pattern) : pattern =
+  (* Option/Result patterns inside macro bodies reach lowering
+     unmonomorphized (unit 21 S3a L5): rewrite them against the
+     scrutinee's concrete enum, exactly as the mono pass does
+     for ordinary bodies. *)
+  match pat.pdesc with
+  | PSome bs -> { pat with pdesc = PEnum (ename, "Some", bs) }
+  | PNone -> { pat with pdesc = PEnum (ename, "None", []) }
+  | POk bs -> { pat with pdesc = PEnum (ename, "Ok", bs) }
+  | PErr bs -> { pat with pdesc = PEnum (ename, "Err", bs) }
+  | PEnum _ | PWildcard -> pat
+
 and match_arm_static_env ctx env scrut_ty (arm : match_arm) =
+  let arm =
+    match scrut_ty with
+    | Some (Enum_ty ename) ->
+        { arm with pat = normalize_opt_pat ename arm.pat }
+    | _ -> arm
+  in
   match (arm.pat.pdesc, scrut_ty) with
   | PEnum (_, pv, bindings), Some (Enum_ty ename) ->
       (match Hashtbl.find_opt ctx.enums ename with
@@ -10385,6 +12845,13 @@ and bind_payload_field ctx env span home fty off bname =
       emit ctx
         (Printf.sprintf "%s = load %s+%d as ptr" r home off);
       (bname, (r, fty, true)) :: env
+  | Refcell_ty _elem ->
+      (* RefCell payload: load the stored alloc base, like
+         Box. *)
+      let r = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = load %s+%d as ptr" r home off);
+      (bname, (r, fty, true)) :: env
   | Slice_ty _ ->
       (* Slice payload: load the stored (ptr, len) pair;
          stored views are durable by construction. *)
@@ -10481,6 +12948,12 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
              (ty_name sty))
   in
   let el = enum_layout ctx e.espan ename in
+  let arms =
+    List.map
+      (fun (arm : match_arm) ->
+         { arm with pat = normalize_opt_pat ename arm.pat })
+      arms
+  in
   (* Validate arms: pattern enum, variant existence,
      reachability (an unguarded arm covers its variant; a
      guarded arm does not), and exhaustiveness. *)
@@ -11067,7 +13540,8 @@ and free_scalar_captures (env : env) (params : closure_param list)
                match arm.pat.pdesc with
                | PEnum (_, _, bs) -> bs
                | PWildcard -> []
-               | PSome _ | PNone | POk _ | PErr _ -> []
+               | PSome bs | POk bs | PErr bs -> bs
+               | PNone -> []
              in
              let bound' = bindings @ bound in
              (match arm.guard with
@@ -11143,7 +13617,8 @@ and collect_carried env (b : block) : string list =
                match arm.pat.pdesc with
                | PEnum (_, _, bs) -> bs
                | PWildcard -> []
-               | PSome _ | PNone | POk _ | PErr _ -> []
+               | PSome bs | POk bs | PErr bs -> bs
+               | PNone -> []
              in
              let locals' = bindings @ locals in
              (match arm.guard with
@@ -11272,13 +13747,14 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
                name)
     | Index (t, _) -> check_root t
     | Field (b, _) -> check_root b
+    | Deref inner -> check_root inner
     | _ -> ()
   in
   check_root e;
   match e.edesc with
   | Field (base, fname) ->
       (match static_ty ctx env base with
-       | Some (Struct_ty sname) ->
+       | Some (Ref_ty (Struct_ty sname)) | Some (Struct_ty sname) ->
            let sl = struct_layout ctx e.espan sname in
            (match
               List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields
@@ -11370,12 +13846,37 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
            let (home, elem, n) = lower_array_value ctx env target in
            let (ptr, l_miss) = index_addr ctx env e home elem n idx in
            (ptr, elem, Some l_miss))
+  | Deref inner ->
+      (* Assignment/address through a dereference (unit 21
+         S3a L5): the pointee address from [deref_pointer]. *)
+      (match deref_pointer ctx env inner with
+       | (addr, Some pointee) -> (addr, pointee, None)
+       | (_, None) ->
+           err e.espan
+             "assignment through a raw pointer dereference is \
+              not in the sla unit 21 subset (the pointee type \
+              is unknown)")
   | _ ->
       err e.espan
-        "assignment target must be a variable, a field path, or \
-         an array index in sla unit 7"
+        "assignment target must be a variable, a field path, \
+         an array index, or a dereference in sla unit 21"
 
 and lower_stmts ctx env stmts =
+  (* unit 21 S3a: local borrows are scoped to this block and
+     the block's written-through map is live while it lowers *)
+  let saved_borrows = ctx.active_borrows in
+  ctx.borrow_write_stack <-
+    compute_borrow_writes ctx stmts None :: ctx.borrow_write_stack;
+  let finish result =
+    ctx.borrow_write_stack <- List.tl ctx.borrow_write_stack;
+    ctx.active_borrows <- saved_borrows;
+    result
+  in
+  finish
+    (let () = () in
+     lower_stmts_body ctx env stmts)
+
+and lower_stmts_body ctx env stmts =
   (* Redeclaration (unit 18): each [lower_stmts] call lowers one
      lexical block, so a second [let] of a name already declared
      by an earlier statement of this same block rejects loudly.
@@ -11434,6 +13935,7 @@ and lower_string_return ctx env (e : expr) =
   in
   emit ctx (Printf.sprintf "store %s+0, %s as ptr" out text);
   emit ctx (Printf.sprintf "store %s+8, %s as u64" out len_text);
+  release_for_return ctx env (Some e);
   emit_terminator ctx "return"
 
 and lower_stmt ctx env (s : stmt) : env * bool =
@@ -11479,6 +13981,35 @@ and lower_stmt ctx env (s : stmt) : env * bool =
        | _ -> err s.sspan "internal: closure binding shape")
   | Let (name, ann, value) ->
       let (opnd, ty) = lower_expr ctx env ~expected:ann value in
+      (* unit 21 S3a (muse 65086): register a local borrow
+         ([&place] binding, a RefCell borrow handle, or a
+         plain alias of a borrow) and reject it when it
+         overlaps a live borrow with a write on either side *)
+      let register_new_borrow (place_expr : expr) =
+        match place_of_expr place_expr with
+        | Some place ->
+            let parent_group = borrow_group_of ctx (place_root place) in
+            let origin = resolve_borrow_place ctx place in
+            check_new_local_borrow ctx s.sspan name origin parent_group;
+            ctx.borrow_group_counter <- ctx.borrow_group_counter + 1;
+            ctx.active_borrows <-
+              (name, origin, ctx.borrow_group_counter)
+              :: ctx.active_borrows
+        | None -> ()
+      in
+      (match value.edesc with
+       | Ref inner -> register_new_borrow inner
+       | Method_call (recv, ("borrow" | "borrow_mut"), []) -> (
+           match ty with
+           | Ref_ty _ -> register_new_borrow recv
+           | _ -> ())
+       | Ident src -> (
+           match borrow_group_of ctx src with
+           | Some g ->
+               let origin = resolve_borrow_place ctx src in
+               ctx.active_borrows <- (name, origin, g) :: ctx.active_borrows
+           | None -> ())
+       | _ -> ());
       (* unit 19: a let-binding extraction copies (clone on
          extract), so the source place stays live; storing uses
          inside the value (field fills) already consumed their
@@ -11616,6 +14147,21 @@ and lower_stmt ctx env (s : stmt) : env * bool =
              | _ -> operand_text opnd
            in
            ((name, (reg, ty, true)) :: env, false)
+       | Refcell_ty elem ->
+           (* RefCell binding (unit 21 S3a L5): like Box, the
+              env reg is the alloc base; a plain let from a
+              RefCell binding moves it, a field extract
+              clones the payload block. *)
+           let reg =
+             match value.edesc with
+             | Ident src ->
+                 mark_place_moved ctx env s.sspan src
+                   (Printf.sprintf "by the let-binding of '%s'" name);
+                 operand_text opnd
+             | Field _ -> refcell_clone ctx s.sspan opnd elem
+             | _ -> operand_text opnd
+           in
+           ((name, (reg, ty, true)) :: env, false)
        | Iter_ty _elem ->
            (match value.edesc with
             | Method_call _ | Call _ | If_expr _ | Match_expr _ ->
@@ -11651,10 +14197,22 @@ and lower_stmt ctx env (s : stmt) : env * bool =
              end
            in
            ((name, (text, ty, false)) :: env, false)
-       | Ref_ty _ ->
-           err s.sspan
-             "cannot bind a reference value in sla unit 21 \
-              (references cannot be stored)"
+       | Ref_ty elem ->
+           (* Reference binding (unit 21 S3a L5): the binding
+              aliases the pointee storage exactly like a [&]
+              parameter — scalar/string/slice/Box/RefCell
+              pointees read and write through the slot
+              ([ref_slots]), aggregate/Vec/array pointees
+              bind the home directly.  The alias is
+              non-owning: the pointee's owner keeps it. *)
+           let reg = operand_text opnd in
+           Hashtbl.replace ctx.ref_params name ();
+           (match elem with
+            | Prim _ | Raw_ptr | Slice_ty _ | Box_ty _
+            | Refcell_ty _ ->
+                Hashtbl.replace ctx.ref_slots reg elem
+            | _ -> ());
+           ((name, (reg, elem, true)) :: env, false)
        | Map_ty _ | Set_ty _ ->
            (match value.edesc with
             | Assoc_call _ | Call _ | Method_call _ | If_expr _
@@ -11684,6 +14242,33 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                 if r <> reg then emit ctx (Printf.sprintf "%s = %s" reg r));
            ((name, (reg, ty, false)) :: env, false))
   | Place_assign (place, compound, value) ->
+      (* unit 21 S3a (muse 65086): a write to a place that
+         overlaps a live local borrow rejects, unless the
+         write goes through that borrow itself.  Reassigning
+         a borrow binding from a fresh [&place] ends the old
+         borrow and registers the new one. *)
+      (match (place.edesc, value.edesc) with
+       | Ident name, Ref inner
+         when borrow_group_of ctx name <> None && compound = None ->
+           ctx.active_borrows <-
+             List.filter (fun (v, _, _) -> v <> name) ctx.active_borrows;
+           (match place_of_expr inner with
+            | Some p ->
+                let parent_group = borrow_group_of ctx (place_root p) in
+                let origin = resolve_borrow_place ctx p in
+                check_new_local_borrow ctx s.sspan name origin parent_group;
+                ctx.borrow_group_counter <- ctx.borrow_group_counter + 1;
+                ctx.active_borrows <-
+                  (name, origin, ctx.borrow_group_counter)
+                  :: ctx.active_borrows
+            | None -> ())
+       | _ -> (
+           match place_of_expr place with
+           | Some p ->
+               let through = borrow_group_of ctx (place_root p) in
+               check_write_against_borrows ctx s.sspan
+                 (resolve_borrow_place ctx p) through
+           | None -> ()));
       (match place.edesc with
        | Ident name ->
            (match List.assoc_opt name env with
@@ -11778,6 +14363,20 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                           (env, false)
                       | Raw_ptr ->
                           let opnd = lower_raw_ptr_arg ctx env value in
+                          emit ctx
+                            (Printf.sprintf "store %s+0, %s as ptr"
+                               old_reg (operand_text opnd));
+                          (env, false)
+                      | Box_ty _ | Refcell_ty _ ->
+                          let (opnd, vty) =
+                            lower_expr ctx env ~expected:(Some ty) value
+                          in
+                          if vty <> ty then
+                            err s.sspan
+                              (Printf.sprintf
+                                 "assignment to '%s' has type %s, \
+                                  expected %s"
+                                 name (ty_name vty) (ty_name ty));
                           emit ctx
                             (Printf.sprintf "store %s+0, %s as ptr"
                                old_reg (operand_text opnd));
@@ -11967,6 +14566,8 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                             "assignment to '%s' has type %s, \
                              expected %s"
                             name (ty_name sty) (ty_name ty));
+                     if src <> old_reg then
+                       release_overwritten ctx name old_reg ty;
                      copy_aggregate ctx s.sspan old_reg src ty;
                      (env, false)
                  | Vec_ty elem ->
@@ -12103,6 +14704,36 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                            nb
                        | _ -> operand_text opnd
                      in
+                     if text <> old_reg then
+                       release_overwritten ctx name old_reg ty;
+                     if pinned then begin
+                       if text <> old_reg then
+                         emit ctx
+                           (Printf.sprintf "%s = %s" old_reg text);
+                       (env, false)
+                     end else
+                       ((name, (text, ty, false)) :: env, false)
+                 | Refcell_ty elem ->
+                     (* Whole-RefCell assignment rebinds the
+                        alloc base, like Box; an Ident/Field
+                        source clones the payload block. *)
+                     let (opnd, vty) =
+                       lower_expr ctx env ~expected:(Some ty) value
+                     in
+                     if vty <> ty then
+                       err s.sspan
+                         (Printf.sprintf
+                            "assignment to '%s' has type %s, \
+                             expected %s"
+                            name (ty_name vty) (ty_name ty));
+                     let text =
+                       match value.edesc with
+                       | Ident _ | Field _ ->
+                           refcell_clone ctx s.sspan opnd elem
+                       | _ -> operand_text opnd
+                     in
+                     if text <> old_reg then
+                       release_overwritten ctx name old_reg ty;
                      if pinned then begin
                        if text <> old_reg then
                          emit ctx
@@ -12224,12 +14855,13 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                 clear_place ctx name
             | Some _ -> ());
            assign_result
-       | Field _ | Index _ ->
+       | Field _ | Index _ | Deref _ ->
            let rec rooted (p : expr) =
              match p.edesc with
              | Ident _ -> true
              | Field (b, _) -> rooted b
              | Index (t, _) -> rooted t
+             | Deref _ -> true
              | _ -> false
            in
            if not (rooted place) then
@@ -12240,6 +14872,14 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            let (addr, fty, miss) = resolve_place ctx env place in
            (match compound with
             | None ->
+                (match (place_of_expr place, expr_root_name place) with
+                 | Some target, [ root ]
+                   when place_of_expr value <> Some target
+                        && not (Hashtbl.mem ctx.place_moved target)
+                        && not (Hashtbl.mem ctx.fn_params root)
+                        && not (Hashtbl.mem ctx.ref_params root) ->
+                     release_at ctx addr fty
+                 | _ -> ());
                 store_value_at ctx env s.sspan addr 0 fty value
             | Some op ->
                 (match fty with
@@ -12297,7 +14937,9 @@ and lower_stmt ctx env (s : stmt) : env * bool =
   | Return value ->
       ctx.in_return <- true;
       (match (value, ctx.cur_ret) with
-       | None, Prim Sa_types.Void -> emit_terminator ctx "return"
+       | None, Prim Sa_types.Void ->
+           release_for_return ctx env None;
+           emit_terminator ctx "return"
        | None, _ -> err s.sspan "return without a value in a non-void function"
        | Some _, Prim Sa_types.Void -> err s.sspan "return with a value in a void function"
        | Some e, (Struct_ty _ | Enum_ty _ as ret) ->
@@ -12316,6 +14958,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                   "return value has type %s, expected %s"
                   (ty_name sty) (ty_name ret));
            copy_aggregate ctx s.sspan out src ret;
+           release_for_return ctx env (Some e);
            emit_terminator ctx "return"
        | Some e, Prim Sa_types.Ptr ->
            lower_string_return ctx env e;
@@ -12341,9 +14984,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                   "return value has type %s, expected %s"
                   (ty_name (Vec_ty selem)) (ty_name (Vec_ty elem)));
            vec_copy_into ctx s.sspan out src elem;
+           release_for_return ctx env (Some e);
            emit_terminator ctx "return"
        | Some e, Raw_ptr ->
            let opnd = raw_ptr_return_operand ctx env e in
+           release_for_return ctx env (Some e);
            emit_terminator ctx
              (Printf.sprintf "return %s" (operand_text opnd))
        | Some e, Box_ty elem ->
@@ -12358,12 +15003,14 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                (Printf.sprintf
                   "return value has type %s, expected %s"
                   (ty_name ty) (ty_name (Box_ty elem)));
+           release_for_return ctx env (Some e);
            emit_terminator ctx
              (Printf.sprintf "return %s" (operand_text opnd))
        | Some e, Prim ret ->
            let (opnd, ty) = lower_expr ctx env ~expected:(Some (Prim ret)) e in
            let opnd = coerce ctx s.sspan opnd ty (Prim ret) in
            let wrapped = wrap ctx s.sspan opnd ret in
+           release_for_return ctx env (Some e);
            emit_terminator ctx (Printf.sprintf "return %s" (operand_text wrapped))
        | Some e, Array_ty (elem, n) ->
            (* Array returns copy out through the caller out-home,
@@ -12384,6 +15031,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                   (ty_name (Array_ty (selem, sn)))
                   (ty_name (Array_ty (elem, n))));
            array_copy ctx s.sspan out src elem n;
+           release_for_return ctx env (Some e);
            emit_terminator ctx "return"
        | Some _, (Map_ty _ | Set_ty _) ->
            err s.sspan
@@ -12401,6 +15049,20 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            err s.sspan
              "reference return values are not in the sla unit \
               21 subset (references cannot be returned)"
+       | Some e, Refcell_ty elem ->
+           (* RefCell return: the cell base returns as a ptr
+              register, like Box (unit 21 S3a L5). *)
+           let (opnd, ty) =
+             lower_expr ctx env ~expected:(Some (Refcell_ty elem)) e
+           in
+           if ty <> Refcell_ty elem then
+             err s.sspan
+               (Printf.sprintf
+                  "return value has type %s, expected %s"
+                  (ty_name ty) (ty_name (Refcell_ty elem)));
+           release_for_return ctx env (Some e);
+           emit_terminator ctx
+             (Printf.sprintf "return %s" (operand_text opnd))
        | Some _, (Ty_var _ | Generic_ty _) -> err s.sspan "internal: generic type was not monomorphized");
       (match value with
        | Some e ->
@@ -12414,7 +15076,10 @@ and lower_stmt ctx env (s : stmt) : env * bool =
       (* A discarded fallible result is a loud error (unit
          21): the error status may not be dropped silently. *)
       check_fallible_not_discarded ctx e.espan ty;
-      (env, stmt_diverges ctx env s)
+      (* [ctx.diverged] covers a macro expansion whose body
+         returns or breaks (unit 21 S3a), which the static
+         [stmt_diverges] walk cannot see through the call. *)
+      (env, stmt_diverges ctx env s || ctx.diverged)
   | Block_stmt b ->
       (* Same write-through rule as [if] branches: assignments to
          outer bindings inside the block must reach the outer
@@ -12580,6 +15245,7 @@ let lower_func ctx (f : func_decl) =
           subset (iterators cannot be returned)"
    | Slice_ty elem -> check_slice_elem ctx f.fspan elem
    | Box_ty elem -> box_check_elem f.fspan elem
+   | Refcell_ty elem -> ignore (refcell_payload_size ctx f.fspan elem)
    | Ref_ty _ ->
        err f.fspan
          "reference return values are not in the sla unit 21 \
@@ -12595,6 +15261,7 @@ let lower_func ctx (f : func_decl) =
         | Struct_ty _ | Enum_ty _ -> ()
         | Vec_ty elem -> vec_check_elem ctx f.fspan elem
         | Box_ty elem -> box_check_elem f.fspan elem
+        | Refcell_ty elem -> ignore (refcell_payload_size ctx f.fspan elem)
         | Slice_ty elem -> check_slice_elem ctx f.fspan elem
         | Ref_ty _ -> err f.fspan "internal: ref type was not normalised"
         | Map_ty _ | Set_ty _ ->
@@ -12612,7 +15279,7 @@ let lower_func ctx (f : func_decl) =
        if p.pborrow then
          match p.pty with
          | Prim _ | Raw_ptr | Array_ty _ | Struct_ty _ | Enum_ty _
-         | Vec_ty _ | Box_ty _ -> ()
+         | Vec_ty _ | Box_ty _ | Refcell_ty _ -> ()
          | _ ->
              err f.fspan
                (Printf.sprintf
@@ -12645,6 +15312,10 @@ let lower_func ctx (f : func_decl) =
        if p.pborrow then Hashtbl.replace ctx.borrow_params p.pname ())
     f.params;
   Hashtbl.clear ctx.ref_params;
+  Hashtbl.clear ctx.fn_params;
+  List.iter
+    (fun (p : param) -> Hashtbl.replace ctx.fn_params p.pname ())
+    f.params;
   Hashtbl.clear ctx.ref_slots;
   Hashtbl.clear ctx.pair_writeback;
   ctx.pending_writebacks <- [];
@@ -12723,6 +15394,7 @@ let lower_func ctx (f : func_decl) =
               | Prim t -> [ Printf.sprintf "%s: %s" p.pname (prim_name t) ]
               | Raw_ptr -> [ Printf.sprintf "%s: ptr" p.pname ]
               | Box_ty _ -> [ Printf.sprintf "%s: ptr" p.pname ]
+              | Refcell_ty _ -> [ Printf.sprintf "%s: ptr" p.pname ]
               | Array_ty _ | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
                   [ Printf.sprintf "%s: ptr" p.pname ]
               | Map_ty _ | Set_ty _ ->
@@ -12841,6 +15513,10 @@ let lower_func ctx (f : func_decl) =
          | Box_ty _ ->
              err f.fspan
                "extern fn Box parameters are not in the sla \
+                unit 21 subset"
+         | Refcell_ty _ ->
+             err f.fspan
+               "extern fn RefCell parameters are not in the sla \
                 unit 21 subset"
          | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized")
       f.params;
@@ -12975,6 +15651,7 @@ let lower_func ctx (f : func_decl) =
                  "function tail has type %s, expected %s"
                  (ty_name sty) (ty_name ret));
           copy_aggregate ctx t.espan out src ret;
+          release_for_return ctx env' (Some t);
           emit_terminator ctx "return"
       | Some t, Prim Sa_types.Ptr -> lower_string_return ctx env' t
       | Some t, _
@@ -13005,6 +15682,7 @@ let lower_func ctx (f : func_decl) =
                  "function tail has type %s, expected %s"
                  (ty_name (Vec_ty selem)) (ty_name (Vec_ty elem)));
           vec_copy_into ctx t.espan out src elem;
+          release_for_return ctx env' (Some t);
           emit_terminator ctx "return"
       | Some t, Array_ty (elem, n) ->
           let out =
@@ -13023,10 +15701,12 @@ let lower_func ctx (f : func_decl) =
                  (ty_name (Array_ty (selem, sn)))
                  (ty_name (Array_ty (elem, n))));
           array_copy ctx t.espan out src elem n;
+          release_for_return ctx env' (Some t);
           emit_terminator ctx "return"
       | Some t, Slice_ty elem -> lower_slice_return ctx env' t elem
       | Some t, Raw_ptr ->
           let opnd = raw_ptr_return_operand ctx env' t in
+          release_for_return ctx env' (Some t);
           emit_terminator ctx
             (Printf.sprintf "return %s" (operand_text opnd))
       | Some t, Box_ty elem ->
@@ -13039,17 +15719,22 @@ let lower_func ctx (f : func_decl) =
               (Printf.sprintf
                  "function tail has type %s, expected %s"
                  (ty_name ty) (ty_name (Box_ty elem)));
+          release_for_return ctx env' (Some t);
           emit_terminator ctx
             (Printf.sprintf "return %s" (operand_text opnd))
       | Some t, Prim ret when ret <> Sa_types.Void ->
           let (opnd, ty) = lower_expr ctx env' ~expected:(Some (Prim ret)) t in
           let opnd = coerce ctx t.espan opnd ty (Prim ret) in
           let wrapped = wrap ctx t.espan opnd ret in
+          release_for_return ctx env' (Some t);
           emit_terminator ctx (Printf.sprintf "return %s" (operand_text wrapped))
       | Some t, _ ->
           let (_opnd, _ty) = lower_expr ctx env' ~expected:None t in
+          release_for_return ctx env' (Some t);
           emit_terminator ctx "return"
-      | None, Prim Sa_types.Void -> emit_terminator ctx "return"
+      | None, Prim Sa_types.Void ->
+          release_for_return ctx env' None;
+          emit_terminator ctx "return"
       | None, _ ->
           err f.fspan
             (Printf.sprintf
@@ -13061,6 +15746,27 @@ let lower_func ctx (f : func_decl) =
   end
 
 let lower_test ctx (t : test_decl) =
+  (* A test body is a fresh function scope with no
+     parameters: mirror [lower_func]'s per-function resets
+     so name-keyed state (ref/borrow params and slots, move
+     state) cannot leak in from a previously lowered
+     function or test (unit 21 S3a fix2: a leaked
+     [ref_params] entry for a helper's [&RefCell] parameter
+     made a local cell's [borrow()] load its payload word
+     as a pointer). *)
+  Hashtbl.clear ctx.str_moved;
+  Hashtbl.clear ctx.place_moved;
+  ctx.in_return <- false;
+  ctx.loop_frames <- [];
+  Hashtbl.clear ctx.borrow_params;
+  Hashtbl.clear ctx.ref_params;
+  Hashtbl.clear ctx.fn_params;
+  Hashtbl.clear ctx.ref_slots;
+  Hashtbl.clear ctx.pair_writeback;
+  ctx.pending_writebacks <- [];
+  ctx.pending_miss <- [];
+  ctx.active_borrows <- [];
+  ctx.borrow_write_stack <- [];
   ctx.cur_ret <- Prim Sa_types.Void;
   ctx.cur_out <- None;
   ctx.cur_fname <- t.tname;
@@ -13084,7 +15790,10 @@ let lower_test ctx (t : test_decl) =
        let (_opnd, _ty) = lower_expr ctx env' ~expected:None e in
        ()
    | None -> ());
-  if not diverged then emit_terminator ctx "return";
+  if not diverged then begin
+    release_owned_locals ctx env' ~except:[];
+    emit_terminator ctx "return"
+  end;
   Buffer.add_char ctx.out '\n'
 
 (* Referee stdlib import surfaces the subset implements:
@@ -13106,7 +15815,8 @@ let resolved_imports =
     "sa_std/vec.sa"; "sa_std/hashmap.sa"; "sa_std/btree_map.sa";
     "sa_std/hashset.sa"; "sa_std/btree_set.sa";
     "sa_std/core/option.sa"; "sa_std/core/result.sa";
-    "sa_std/ptr.sa"; "sa_std/core/box.sa" ]
+    "sa_std/ptr.sa"; "sa_std/core/box.sa";
+    "sa_std/core/refcell.sa" ]
 
 let lower_program (prog : program) : string =
   let prog = Sla_mono.monomorphize prog in
@@ -13160,6 +15870,34 @@ let lower_program (prog : program) : string =
              im.imethods
        | _ -> ())
     prog.decls;
+  (* User macro registry (unit 21 S3a).  The parser already
+     rejects a repeated macro name inside one file; imports
+     splice several files into one program, so the registry
+     build repeats the check across files, and a macro may
+     not reuse a function name (the top-level value namespace
+     is shared, as for consts). *)
+  let macros = Hashtbl.create 8 in
+  List.iter
+    (fun d ->
+       match d with
+       | Macro m ->
+           if Hashtbl.mem macros m.mname then
+             err m.mspan
+               (Printf.sprintf
+                  "Redeclaration: macro `%s` is already defined \
+                   in sla unit 21 (a macro name may be declared \
+                   only once)"
+                  m.mname);
+           if Hashtbl.mem sigs m.mname then
+             err m.mspan
+               (Printf.sprintf
+                  "Redeclaration: macro `%s` redeclares function \
+                   `%s` in sla unit 21 (a macro and a function \
+                   may not share a name)"
+                  m.mname m.mname);
+           Hashtbl.add macros m.mname m
+       | _ -> ())
+    prog.decls;
   List.iter
     (fun d ->
        match d with
@@ -13196,6 +15934,10 @@ let lower_program (prog : program) : string =
       need_fmt_f64 = false; loops = [];
       borrow_params = Hashtbl.create 8;
       ref_params = Hashtbl.create 8;
+      may_write = Hashtbl.create 64; may_write_ready = false;
+      active_borrows = []; borrow_group_counter = 0;
+      borrow_write_stack = [];
+      fn_params = Hashtbl.create 8;
       ref_slots = Hashtbl.create 8;
       pair_writeback = Hashtbl.create 8;
       slice_homes = Hashtbl.create 8;
@@ -13205,7 +15947,8 @@ let lower_program (prog : program) : string =
       closure_depth = 0;
       copy_expanding = [];
       copy_helpers = Hashtbl.create 4;
-      copy_helper_order = [] }
+      copy_helper_order = [];
+      macros; macro_depth = 0; macro_counter = 0 }
   in
   build_consts ctx prog;
   List.iter
@@ -13221,7 +15964,7 @@ let lower_program (prog : program) : string =
                 lower_func ctx full)
              im.imethods
        | Test t -> lower_test ctx t
-       | Import _ | Struct _ | Enum _ | Const _ -> ())
+       | Import _ | Struct _ | Enum _ | Const _ | Macro _ -> ())
     prog.decls;
   (* Unit 19 fix4: emit the generated deep-copy helpers for
      recursive aggregate types.  Each body is the same byte copy

@@ -1431,9 +1431,12 @@ let parse_header ctx ln ~entry =
     | _, None ->
         trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
           ~msg:"missing '(' in function header" ();
-    | _, Some _ ->
-        let rec find i = if body.[i] = '(' then i else find (i + 1) in
-        find 0
+    | before, Some _ ->
+        (* The parameter list opens at the first '(' outside
+           quotes; a quoted @test name may itself contain
+           parentheses (referee test names do), which must not
+           be mistaken for the parameter list. *)
+        String.length before
   in
   let name_text = String.trim (String.sub body 0 open_idx) in
   if kind <> Test_func && not (Util.is_ident name_text) then

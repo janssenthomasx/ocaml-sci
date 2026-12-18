@@ -1428,6 +1428,92 @@ Residual limits (carried, not hidden):
 Evidence: `ocaml-sci-sla-59527-logs/unit21-s2a2-{verdict.txt,ledger-diff.txt,gates-*.log,gates-armf.jsonl}`,
 final gates report sent64298.
 
+Unit 21 slice S3: bear integration plus user macros (S3a).
+
+Base: `3844676` — S2 (`18716be`) rebased cleanly 28/28 onto
+bear `5ddf0245`; baseline gates on the rebased tree: build
+RC 0, `test_sla` 743/0/0, `test_sci` 621/0/0 (bear's new
+tests included), scan 925/925, Arm F F1 196 / F2 pass 212 /
+F3 pass 33. Scope (muse 64778): S3a user macros; imported
+`[MACRO]` address semantics and imported inline field args
+stay S3b.
+
+S3a — user macros, expanded at lowering time per call site:
+
+- L1 parser/AST: `macro` declarations with a registry;
+  duplicate macro names and duplicate parameter names raise
+  Redeclaration; `inline macro` stays loudly rejected.
+- L2 statement expansion: parameters assigned in the body or
+  forwarded as places substitute the caller's place
+  (identifier/field/index/deref), other parameters evaluate
+  once into a fresh temp; macro-body locals are renamed
+  fresh per expansion (hygiene); nested macro calls expand
+  recursively; `break`/`continue` bind to loops inside the
+  body. Inline expansion inherits block-exit retire of
+  aggregate locals and early-return cleanup ordering.
+- L3 typed parameters: a declared parameter type is visible
+  in the body and checked at the call site (TypeMismatch
+  naming macro, parameter and both types); untyped
+  parameters keep inference.
+- L4 leading-output expression form: when the first
+  parameter satisfies the leading-output name rule and
+  declares a type, a call in expression position may omit
+  the output argument; expansion yields a fresh temp at the
+  declared type. Name-rule failure is an arity error; an
+  untyped leading output in expression position raises
+  MacroExpressionOutputUntyped.
+- L5 move/consume: `^value` move uses move the argument
+  place exactly once (direct, forwarding, both-branch,
+  call-arg, aggregate-field and deref forms); value
+  arguments evaluate once; consuming a parameter in only
+  one branch raises MacroConditionalConsume. Prefix deref
+  (`*e`, `&*p`, `&**b` chains), borrow-let bindings and
+  `if` without `else` as a value landed as enabling fixes
+  on this path; two `test_sla` cases that pinned the old
+  loud rejections now run.
+
+Gates (htch-runtime, OCaml 4.14.1 / dune 3.14.0, tree
+3844676+dirty6, 3115+/117-; fix2 run 02:27–02:35 CST)
+
+| gate | result |
+|---|---|
+| build | RC 0 |
+| test_sla | 743 passed / 0 failed / 0 skipped, RC 0 |
+| test_sci | 621 passed / 0 failed / 0 skipped, RC 0 (baseline-identical) |
+| scan | 925/925, TESTFAIL 0, RC 0 |
+| Arm F | 1118 files RC 0; F1 reject-ok 196, F2 pass 227 / reject 532, F3 pass 33 / reject 96, TRIAGE 1, DEFERRED 33 |
+
+Arm F versus the S3 baseline: 15 verdict flips, all
+reject→pass, cand-only failures 0, reject-ok 196 stable,
+TRIAGE 1 stable (`hollow_body_sentinel`, pre-existing). The
+15 new passes: the 5 S3a macro targets
+(`typed_macro_params`, `macro_expr_output`,
+`text_user_macro_branch_cond_copy`,
+`text_user_macro_agg_local_retire`, `user_macro_direct`)
+plus 10 files unblocked by the enabling fixes
+(`d8_transitive_readonly_ok`,
+`borrowed_let_primitive_call_condition`, `deref_binop_operand`,
+`filtered_primitive_call_direct`,
+`first_type_id_stack_slot_param_direct`, `math`,
+`refcell_payload_accounting`,
+`standalone_borrow_pointer_field`, `text_extract_root_release`,
+`view_types_stage1`). All 8 F1 macro negatives stay rc=2.
+
+Residual limits (carried, not hidden):
+
+- Imported-macro address semantics
+  (`imported_macro_address_direct`) and imported inline
+  field macro arguments (`def6b_inline_field_macro_arg`)
+  are S3b, not S3a.
+- RefCell payload accounting passes through the macro
+  paths above; a modelled `refcell.sa` surface beyond that
+  is not claimed.
+
+Evidence: `ocaml-sci-sla-59527-logs/unit21-s3a-fix2-gates-{driver,build,test_sla,test_sci,scan,armf}.log`,
+`unit21-s3a-fix2-gates-{ledger-diff.txt,armf-summary.txt}`,
+probe layering `ocaml-sci-sla-59527-unit21-s3a-probe-layering-20261219.md`,
+final gates report sent65196.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at

@@ -91,6 +91,14 @@ type ty =
          The value is the alloc-base register, size 8 /
          align 8 like a raw ptr; [Box::into_raw] consumes the
          binding and yields the base as a [u64]. *)
+  | Refcell_ty of ty
+      (* interior-mutability cell [RefCell<T>] (unit 21 S3a
+         L5): like [Box], an owning single [alloc] block with
+         the payload at offset +0, sized to the payload.
+         [borrow]/[borrow_mut] yield a [&T] alias of the
+         payload home; this subset models no runtime borrow
+         flag (the referee's REFCELL_U64 borrow state and its
+         double-borrow panic are a later slice). *)
   | Generic_ty of string * ty list
       (* generic type application [Name<args>] (unit 13):
          a declared generic struct, or the builtin
@@ -152,7 +160,22 @@ and expr_desc =
          in call-argument position against a [^] parameter.
          [^] before a closure literal is the referee's move
          marker (unit 12) and is accepted on [let] closure
-         bindings. *)
+         bindings.  In value position (unit 21 S3a L5) [^e]
+         is the referee move expression: it moves [e]'s
+         place exactly once and yields the value. *)
+  | Deref of expr
+      (* [*e] dereference (unit 21 S3a L5): loads through a
+         borrow ([&] parameter / [&place] binding), a raw
+         pointer, or a smart pointer ([Box]/[RefCell]
+         payload at offset +0).  Chains ([**x]) and
+         address-of-deref ([&*p], [&**b]) are the same node
+         nested. *)
+  | Try of expr
+      (* [e?] try propagation (unit 21 S3a L5): unwraps an
+         [Option]/[Result]/custom try-result (a struct with
+         [is_err] and [value] fields), returning the
+         error/None form from the enclosing function on the
+         error edge. *)
   | Closure of closure_param list * expr
       (* closure literal [|x: int| body] / [|| body]
          (unit 12); the body is an expression, mirroring the
@@ -328,6 +351,28 @@ type const_decl = {
   cspan : Sla_error.span;
 }
 
+(* User macro declaration (unit 21 S3a): [macro name(p, q: T)
+   { body }].  Parameters are bare names or carry a declared
+   type (the referee J-3 surface); the body is a statement
+   block expanded inline at each call site by the lowering
+   (place parameters substitute the caller's place, value
+   parameters evaluate once into a fresh temp, body locals
+   are renamed fresh per expansion).  The declaration itself
+   emits no code, and an unreferenced macro body is never
+   lowered. *)
+type macro_param = {
+  mpname : string;
+  mpty : ty option;
+  mpspan : Sla_error.span;
+}
+
+type macro_decl = {
+  mname : string;
+  mparams : macro_param list;
+  mbody : block;
+  mspan : Sla_error.span;
+}
+
 type decl =
   | Func of func_decl
   | Test of test_decl
@@ -336,6 +381,7 @@ type decl =
   | Enum of enum_decl
   | Impl of impl_decl
   | Const of const_decl
+  | Macro of macro_decl
 
 type program = { decls : decl list }
 
@@ -355,6 +401,7 @@ let rec ty_mangle = function
   | Vec_ty elem -> "vec_" ^ ty_mangle elem
   | Slice_ty elem -> "slice_" ^ ty_mangle elem
   | Box_ty elem -> "box_" ^ ty_mangle elem
+  | Refcell_ty elem -> "refcell_" ^ ty_mangle elem
   | Ref_ty elem -> "ref_" ^ ty_mangle elem
   | Iter_ty elem -> "iter_" ^ ty_mangle elem
   | Map_ty _ -> "map"
