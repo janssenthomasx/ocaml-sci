@@ -342,6 +342,19 @@ let expand_function plan (caller : func_sig) =
        | Label l -> Hashtbl.replace caller_labels l ()
        | _ -> ())
     orig;
+  let caller_inl_prefixes = Hashtbl.create 16 in
+  Hashtbl.iter
+    (fun l () ->
+       let n = String.length l in
+       if n > 4 && String.sub l 0 3 = "inl" then begin
+         let j = ref 3 in
+         while !j < n && l.[!j] >= '0' && l.[!j] <= '9' do incr j done;
+         if !j > 3 && !j < n && l.[!j] = '_' then
+           match int_of_string_opt (String.sub l 3 (!j - 3)) with
+           | Some id -> Hashtbl.replace caller_inl_prefixes id ()
+           | None -> ()
+       end)
+    caller_labels;
   let out = ref [] in
   let hints = ref [] in
   let sites = ref 0 and added = ref 0 in
@@ -356,15 +369,11 @@ let expand_function plan (caller : func_sig) =
            (* unique site id whose label prefix cannot collide *)
            let rec fresh_id () =
              incr site_id;
-             let pfx = Printf.sprintf "inl%d_" !site_id in
-             let clash = ref false in
-             Hashtbl.iter
-               (fun l () ->
-                  if String.length l >= String.length pfx
-                     && String.sub l 0 (String.length pfx) = pfx
-                  then clash := true)
-               caller_labels;
-             if !clash then fresh_id () else !site_id
+             (* caller label prefixes precomputed once per caller:
+                the old scan was O(sites * caller_labels) with a
+                substring allocation per label per site *)
+             if Hashtbl.mem caller_inl_prefixes !site_id
+             then fresh_id () else !site_id
            in
            let sid = fresh_id () in
            let rn r = Printf.sprintf "inl%d\000%s\000%s" sid callee.fname r in

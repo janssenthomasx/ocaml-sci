@@ -1037,21 +1037,23 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
      when it is the register's sole Br: fusion leaves the slot
      unwritten, so a second Br on the same cond would read an
      uninitialized slot (string_of_int neg-flag bug, 2026-12-18). *)
-  let next_labels j =
-    let rec go k acc =
+  (* fallthrough label membership without allocating the label
+     list per Br/Jmp (label-dense functions paid a cons cell per
+     following label on every jump) *)
+  let next_label_mem j target =
+    let rec go k =
       if k < hi then
         match insts.(k).body with
-        | Label l -> go (k + 1) (l :: acc)
-        | _ -> acc
-      else acc
+        | Label l -> l = target || go (k + 1)
+        | _ -> false
+      else false
     in
-    go j []
+    go j
   in
   let emit_cond_jump cc then_label else_label after =
-    let fall = next_labels after in
-    if List.mem else_label fall then
+    if next_label_mem after else_label then
       emit ctx (Printf.sprintf "    j%s %s" cc (local_label ctx then_label))
-    else if List.mem then_label fall then
+    else if next_label_mem after then_label then
       emit ctx (Printf.sprintf "    j%s %s" (invert_cc cc)
                   (local_label ctx else_label))
     else begin
@@ -1252,7 +1254,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
               emit ctx "    add rax, rcx");
          store_op ctx "rax" dst
      | Jmp l ->
-         if not (List.mem l (next_labels (!i + 1))) then
+         if not (next_label_mem (!i + 1) l) then
            emit2 ctx "    jmp " ((local_label ctx l))
      | Br { cond; then_label; else_label } ->
          emit ctx (Printf.sprintf "    cmp qword ptr %s, 0" (slot_op ctx cond));
