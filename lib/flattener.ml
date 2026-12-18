@@ -315,63 +315,93 @@ let find_property_chain masked =
   go 0
 
 let check_forbidden line =
-  let raw = Util.strip_comment line.text in
-  let t = String.trim raw in
+  (* single allocation-free pass (compile perf): strings and //
+     comments are skipped like the old masked scan; error order
+     preserved: brace, then keyword, then property chain *)
+  let raw = line.text in
+  let n = String.length raw in
+  let i0 = ref 0 in
+  while !i0 < n && (raw.[!i0] = ' ' || raw.[!i0] = '\t') do incr i0 done;
   let skip =
-    t = "" || Util.starts_with t "$" || Util.starts_with t "@const"
+    !i0 >= n || raw.[!i0] = '$'
+    || (!i0 + 6 <= n && String.sub raw !i0 6 = "@const")
   in
   if skip then ()
   else begin
-    let n = String.length raw in
-    let masked = Bytes.make n ' ' in
-    let in_q = ref false and esc = ref false in
-    for i = 0 to n - 1 do
-      let c = raw.[i] in
-      if !esc then begin esc := false; Bytes.set masked i ' ' end
-      else if c = '\\' && !in_q then begin esc := true; Bytes.set masked i ' ' end
-      else if c = '"' then begin in_q := not !in_q; Bytes.set masked i ' ' end
-      else if !in_q then Bytes.set masked i ' '
-      else Bytes.set masked i c
-    done;
-    let masked = Bytes.to_string masked in
-    let bad tok _col =
+    let bad tok =
       trap_at Trap.Forbidden_syntax ~file:line.file ~lineno:line.lineno
         ~msg:(Printf.sprintf "forbidden syntax '%s' in SA text" tok)
         ~hint:"SA is flat: use labels + jmp/br and #def offsets, no blocks or keywords" ()
     in
-    let brace =
-      let rec go i =
-        if i >= n then None
-        else if masked.[i] = '{' then Some ("{", i)
-        else if masked.[i] = '}' then Some ("}", i)
-        else go (i + 1)
-      in
-      go 0
+    let brace = ref None and kw = ref None and chain = ref false in
+    let i = ref 0 in
+    let ident_end j =
+      let k = ref j in
+      while !k < n && is_ident_char raw.[!k] do incr k done;
+      !k
     in
-    match brace with
-    | Some (tok, _) -> bad tok 0
+    let word_eq a b w =
+      b - a = String.length w
+      && (let rec eq j = j >= b - a || (raw.[a + j] = w.[j] && eq (j + 1)) in
+          eq 0)
+    in
+    while !i < n do
+      let c = raw.[!i] in
+      if c = '"' then begin
+        incr i;
+        let esc = ref false in
+        while !i < n && (!esc || raw.[!i] <> '"') do
+          esc := (not !esc) && raw.[!i] = '\\';
+          incr i
+        done;
+        if !i < n then incr i
+      end
+      else if c = '/' && !i + 1 < n && raw.[!i + 1] = '/' then
+        i := n
+      else if c = '{' || c = '}' then begin
+        if !brace = None then brace := Some (String.make 1 c);
+        incr i
+      end
+      else if Util.is_ident_start c then begin
+        let j = ident_end !i in
+        if !kw = None then
+          List.iter
+            (fun w -> if !kw = None && word_eq !i j w then kw := Some w)
+            [ "if"; "else"; "while"; "for" ];
+        if j < n && raw.[j] = '.' && j + 1 < n
+           && Util.is_ident_start raw.[j + 1] then begin
+          let k = ident_end (j + 1) in
+          if k < n && raw.[k] = '.' && k + 1 < n
+             && Util.is_ident_start raw.[k + 1] then chain := true
+        end;
+        i := j
+      end
+      else incr i
+    done;
+    match !brace with
+    | Some tok -> bad tok
     | None ->
-        let kw =
-          List.find_map
-            (fun w ->
-               match find_word_masked masked w with Some _ -> Some w | None -> None)
-            [ "if"; "else"; "while"; "for" ]
-        in
-        (match kw with
-         | Some w -> bad w 0
-         | None ->
-             (match find_property_chain masked with
-              | Some _ -> bad "a.b.c" 0
-              | None -> ()))
+        (match !kw with
+         | Some w -> bad w
+         | None -> if !chain then bad "a.b.c")
   end
 
 (* ---------------- macros ---------------- *)
 
 let starts_word text word =
-  let t = String.trim text in
+  (* allocation-free: skip leading whitespace in place instead of
+     String.trim on every line (compile perf) *)
+  let len = String.length text in
+  let i = ref 0 in
+  while !i < len && (text.[!i] = ' ' || text.[!i] = '\t'
+                     || text.[!i] = '\r' || text.[!i] = '\n') do
+    incr i
+  done;
   let n = String.length word in
-  String.length t >= n && String.sub t 0 n = word &&
-  (String.length t = n || t.[n] = ' ' || t.[n] = '\t')
+  len - !i >= n
+  && (let rec eq j = j >= n || (text.[!i + j] = word.[j] && eq (j + 1)) in
+      eq 0)
+  && (len - !i = n || text.[!i + n] = ' ' || text.[!i + n] = '\t')
 
 let strip_macro_param tok =
   let tok = String.trim tok in
@@ -388,14 +418,17 @@ let strip_macro_param tok =
   String.sub tok 0 !n
 
 let collect_macros ctx lines =
+  if not (List.exists (fun ln -> starts_word ln.text "[MACRO]") lines) then
+    lines
+  else
   let out = ref [] in
   let i = ref 0 in
   let arr = Array.of_list lines in
   let n = Array.length arr in
   while !i < n do
     let ln = arr.(!i) in
-    let t = String.trim ln.text in
-    if starts_word t "[MACRO]" then begin
+    if starts_word ln.text "[MACRO]" then begin
+      let t = String.trim ln.text in
       let rest = String.trim (String.sub t 7 (String.length t - 7)) in
       let rest =
         let b = Buffer.create (String.length rest) in
@@ -2661,7 +2694,11 @@ let flatten_lines ~extra_paths root_lines =
   if profile_enabled () then
     Printf.eprintf "[profile] collect_macros %.3fs lines=%d\n%!"
       (Unix.gettimeofday () -. t0) (List.length after_macros);
+  let td0 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   let after_defs = collect_defs ctx after_macros in
+  if profile_enabled () then
+    Printf.eprintf "[profile] collect_defs %.3fs lines=%d\n%!"
+      (Unix.gettimeofday () -. td0) (List.length after_defs);
   let t1 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   emit_lines ctx ~depth:0 after_defs;
   if profile_enabled () then
@@ -2679,7 +2716,11 @@ let parse_file ?(extra_paths = []) path =
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
+  let tc0 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   let lines = collect_file ctx0 ~sidecar:false path in
+  if profile_enabled () then
+    Printf.eprintf "[profile] collect_file %.3fs lines=%d\n%!"
+      (Unix.gettimeofday () -. tc0) (List.length lines);
   flatten_lines ~extra_paths lines
 
 let parse_string ?(filename = "<string>") ?(extra_paths = []) source =

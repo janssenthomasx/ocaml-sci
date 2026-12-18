@@ -4893,26 +4893,33 @@ let emit_dtls_server_asm e =
 
 let emit_builtins ~link ~mode m buf =
   let dynamic = link = Dynamic in
+  (* name sets built once: declared/defined/called are queried
+     thousands of times by builtin gating, and linear scans over
+     sigs/insts made emit quadratic in program size (compile
+     perf, komodo 64049) *)
+  let declared_set = Hashtbl.create 1024 in
+  let defined_set = Hashtbl.create 1024 in
+  List.iter
+    (fun s ->
+       Hashtbl.replace declared_set s.fname ();
+       if has_body s then Hashtbl.replace defined_set s.fname ())
+    m.sigs;
+  let called_set = Hashtbl.create 1024 in
+  Array.iter
+    (fun inst ->
+       match inst.body with
+       | Call { func; dst = _; args = _ } ->
+           Hashtbl.replace called_set func ()
+       | _ -> ())
+    m.insts;
   let defined name =
     (* runtime mode provides every declared builtin itself; user
        bodies in the runtime module are suppressed, so they must
        not suppress the builtin implementation *)
-    mode <> Runtime
-    && List.exists (fun s -> s.fname = name && has_body s) m.sigs
+    mode <> Runtime && Hashtbl.mem defined_set name
   in
-  let declared name =
-    List.exists (fun s -> s.fname = name) m.sigs
-  in
-  let called name =
-    let found = ref false in
-    Array.iter
-      (fun inst ->
-         match inst.body with
-         | Call { func; dst = _; args = _ } -> if func = name then found := true
-         | _ -> ())
-      m.insts;
-    !found
-  in
+  let declared name = Hashtbl.mem declared_set name in
+  let called name = Hashtbl.mem called_set name in
   let has_main = List.exists (fun s -> s.fname = "main" && has_body s) m.sigs in
   let thr_mode =
     List.exists declared
@@ -134254,6 +134261,10 @@ end;
     m.sigs
 
 let emit_asm ?(link = Static) ?(mode = Whole) m =
+  let prof = Sys.getenv_opt "SA_PROFILE" <> None in
+  let pt0 = if prof then Unix.gettimeofday () else 0.0 in
+  let pt_builtins = ref pt0 in
+  let pt_funcs = ref pt0 in
   if mode = Object && link = Dynamic then
     emit_error "--object is static-only (link unit objects with one runtime object)";
   let dynamic = link = Dynamic in
@@ -134279,6 +134290,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
       e "    .section .note.GNU-stack,\"\",@progbits"
     end
   end;
+  if prof then pt_builtins := Unix.gettimeofday ();
   if mode = Object then begin
     let seen = Hashtbl.create 64 in
     List.iter
@@ -134314,6 +134326,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
            end
          end)
       m.sigs;
+  if prof then pt_funcs := Unix.gettimeofday ();
   (* float constant for uitofp *)
   if mode <> Object then e "sa_text_end:";
   e "    .section .rodata";
@@ -134633,6 +134646,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
   e "sa_yaml_prev_len: .skip 8";
   end;
   let src = Buffer.contents buf in
+  let result =
   if mode <> Runtime then src
   else begin
     (* runtime mode: every sa_* definition (builtin entry points and
@@ -134670,4 +134684,10 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
       (String.split_on_char '\n' src);
     Buffer.contents out
   end
-
+  in
+  if prof then
+    Printf.eprintf
+      "[profile] emit_builtins %.3fs emit_functions %.3fs emit_rest %.3fs out_bytes=%d\n%!"
+      (!pt_builtins -. pt0) (!pt_funcs -. !pt_builtins)
+      (Unix.gettimeofday () -. !pt_funcs) (String.length result);
+  result

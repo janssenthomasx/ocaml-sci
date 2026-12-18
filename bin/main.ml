@@ -43,9 +43,18 @@ let usage =
   \n\
   global: --json  (structured diagnostics)\n\
   \        --fn-size-warn N   warn above N instructions/function (default 2000)\n\
-  \        --fn-size-error N  reject above N instructions/function (default 5000)\n"
+  \        --fn-size-error N  reject above N instructions/function (default 5000)\n\
+  \        --timing           per-stage wall-clock on stderr (build-asm/check)\n"
 
 let json_mode = ref false
+
+(* --timing: per-stage wall-clock on stderr for build-asm/check
+   (load_parse / verify / emit_asm / write).  Implies SA_PROFILE so
+   the flattener/referee/emit sub-segments print too.  komodo relay
+   64049: compile-stage timing stats for ococ. *)
+let timing_mode = ref false
+
+let timing_now () = if !timing_mode then Unix.gettimeofday () else 0.0
 
 let print_trap r =
   if !json_mode then
@@ -151,13 +160,21 @@ let file_arg pos cmd =
 
 let do_check opts flags pos =
   let path = file_arg pos "check" in
+  let tt0 = timing_now () in
   let m = Compile.load_path path in
+  let tt1 = timing_now () in
   if List.mem "dump-ir" flags then
     Array.iteri
       (fun i inst ->
          Printf.printf "%d: %s [%s]\n%!" i inst.Syntax.raw_text inst.Syntax.origin_file)
       m.Syntax.insts;
   let gas = Compile.verify m in
+  let tt2 = timing_now () in
+  if !timing_mode then
+    Printf.eprintf
+      "[timing] check load_parse=%.3fs verify=%.3fs total=%.3fs insts=%d funcs=%d\n%!"
+      (tt1 -. tt0) (tt2 -. tt1) (tt2 -. tt0)
+      (Array.length m.Syntax.insts) (List.length m.Syntax.sigs);
   (match opt_value opts "emit-sab" with
    | Some out -> ignore (Sab.encode m); ignore out
    | None -> ());
@@ -187,7 +204,11 @@ let do_run opts pos =
 
 let do_build_asm opts flags pos =
   let path = file_arg pos "build-asm" in
-  let (m, _gas) = load_and_verify path in
+  let tt0 = timing_now () in
+  let m = Compile.load_path path in
+  let tt1 = timing_now () in
+  let _gas = Compile.verify m in
+  let tt2 = timing_now () in
   let out =
     match opt_value opts "o" with
     | Some o -> o
@@ -211,7 +232,15 @@ let do_build_asm opts flags pos =
     | (false, false) -> Emit_asm.Whole
   in
   let src = Emit_asm.emit_asm ~link ~mode m in
+  let tt3 = timing_now () in
   write_file out src;
+  let tt4 = timing_now () in
+  if !timing_mode then
+    Printf.eprintf
+      "[timing] build-asm load_parse=%.3fs verify=%.3fs emit_asm=%.3fs write=%.3fs total=%.3fs insts=%d funcs=%d out_bytes=%d\n%!"
+      (tt1 -. tt0) (tt2 -. tt1) (tt3 -. tt2) (tt4 -. tt3) (tt4 -. tt0)
+      (Array.length m.Syntax.insts) (List.length m.Syntax.sigs)
+      (String.length src);
   0
 
 let do_build_js opts pos =
@@ -405,7 +434,14 @@ let run argv =
   let argv =
     List.filter
       (fun a ->
-         if a = "--json" then begin json_mode := true; false end else true)
+         if a = "--json" then begin json_mode := true; false end
+         else if a = "--timing" then begin
+           timing_mode := true;
+           if Sys.getenv_opt "SA_PROFILE" = None then
+             Unix.putenv "SA_PROFILE" "1";
+           false
+         end
+         else true)
       argv
   in
   match argv with
