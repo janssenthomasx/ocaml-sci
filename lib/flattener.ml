@@ -711,14 +711,19 @@ let collect_defs ctx ?known lines =
           && not (List.exists (fun ln -> starts_word ln.text "#def") lines)
   then lines
   else begin
-    let out = ref [] in
+    (* accumulator instead of cons+rev double pass (compile perf);
+       starts_word skips leading whitespace in place, so only actual
+       #def lines pay for the trim copy, and register_def receives
+       the same trimmed text as before *)
+    let out = line_buf_create () in
     List.iter
       (fun ln ->
-         let t = String.trim ln.text in
-         if starts_word t "#def" then register_def ctx ln t
-         else out := ln :: !out)
+         if first_non_ws ln.text = '#'
+            && starts_word ln.text "#def" then
+           register_def ctx ln (String.trim ln.text)
+         else line_buf_push out ln)
       lines;
-    List.rev !out
+    line_buf_to_list out
   end
 
 let fold_defs ctx text =
@@ -2546,7 +2551,12 @@ let materialize_target_native ?known lines =
 let rec emit_lines ctx ~depth lines =
   let prev_depth = ctx.macro_depth in
   ctx.macro_depth <- depth;
-  ctx.expanded_lines <- ctx.expanded_lines + List.length lines;
+  (* Array.of_list first so the budget charge is Array.length
+     instead of a separate List.length pass over every expansion
+     (compile perf); trap order budget-then-depth is unchanged *)
+  let arr = Array.of_list lines in
+  let n = Array.length arr in
+  ctx.expanded_lines <- ctx.expanded_lines + n;
   if ctx.expanded_lines > 10_000_000 then
     Trap.raise_report
       (Trap.make Trap.Macro_recursion_limit
@@ -2556,8 +2566,6 @@ let rec emit_lines ctx ~depth lines =
     Trap.raise_report
       (Trap.make Trap.Macro_recursion_limit
          ~message:"macro expansion depth exceeded 256" ());
-  let arr = Array.of_list lines in
-  let n = Array.length arr in
   let i = ref 0 in
   while !i < n do
     let ln = arr.(!i) in
@@ -2591,8 +2599,8 @@ let rec emit_lines ctx ~depth lines =
            trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
              ~msg:"unterminated [REP] (missing [END_REP])" ();
        | Some stop ->
-           let body = Array.sub arr (!i + 1) (stop - !i - 1) |> Array.to_list in
-           let body_len = List.length body in
+           let body_len = stop - !i - 1 in
+           let body = Array.sub arr (!i + 1) body_len |> Array.to_list in
            if count < 0 || (body_len > 0 && count > 10_000_000 / body_len) then
              trap_at Trap.Macro_recursion_limit ~file:ln.file ~lineno:ln.lineno
                ~msg:"[REP n] expansion exceeds 10000000 expanded-line budget" ();
@@ -3024,9 +3032,13 @@ let flatten_lines ~extra_paths root_lines =
   let prof = profile_enabled () in
   let now () = if prof then Unix.gettimeofday () else 0.0 in
   let report name t_start lines =
-    if prof then
+    if prof then begin
+      (* elapsed first: argument evaluation order would otherwise
+         charge the List.length pass to the segment being reported *)
+      let elapsed = Unix.gettimeofday () -. t_start in
       Printf.eprintf "[profile] %s %.3fs lines=%d\n%!" name
-        (Unix.gettimeofday () -. t_start) (List.length lines)
+        elapsed (List.length lines)
+    end
   in
   let pre = prescan_lines root_lines in
   report "prescan" t0 root_lines;
@@ -3050,9 +3062,11 @@ let flatten_lines ~extra_paths root_lines =
   report "collect_defs" td0 after_defs;
   let t1 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   emit_lines ctx ~depth:0 after_defs;
-  if profile_enabled () then
+  if profile_enabled () then begin
+    let elapsed = Unix.gettimeofday () -. t1 in
     Printf.eprintf "[profile] emit %.3fs insts~%d\n%!"
-      (Unix.gettimeofday () -. t1) (List.length ctx.insts_rev);
+      elapsed ctx.inst_count
+  end;
   { sigs = List.rev_map (fun n -> Hashtbl.find ctx.sig_tbl n) ctx.sigs_rev;
     consts = List.rev ctx.consts_rev;
     insts = Array.of_list (List.rev ctx.insts_rev) }
@@ -3067,9 +3081,11 @@ let parse_file ?(extra_paths = []) path =
   in
   let tc0 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   let lines = collect_file ctx0 ~sidecar:false path in
-  if profile_enabled () then
+  if profile_enabled () then begin
+    let elapsed = Unix.gettimeofday () -. tc0 in
     Printf.eprintf "[profile] collect_file %.3fs lines=%d\n%!"
-      (Unix.gettimeofday () -. tc0) (List.length lines);
+      elapsed (List.length lines)
+  end;
   flatten_lines ~extra_paths lines
 
 (* Dependency closure for the build-asm content cache: every file
