@@ -245,6 +245,31 @@ let do_build_asm_one opts flags path =
     | (false, false) -> Emit_asm.Whole
   in
   let src = Emit_asm.emit_asm ~link ~mode m in
+  (* Direct .o U1 (docs/OBJECT_MODE.md): SA_OBJ_STATS=1 parses the
+     object-mode .s into the Obj_parse ADT and reports shape
+     coverage / whole-unit fallback on stderr.  Observation only:
+     the .s is still written, no cache-key or output change. *)
+  (match Sys.getenv_opt "SA_OBJ_STATS" with
+   | Some ("1" | "true") when mode = Emit_asm.Object ->
+       (match Obj_parse.shape_stats src with
+        | Ok st ->
+            let shapes =
+              Hashtbl.fold (fun k v acc -> (k, v) :: acc) st.Obj_parse.st_shapes []
+              |> List.sort (fun (_, a) (_, b) -> compare b a)
+            in
+            Printf.eprintf
+              "[obj-stats] %s lines=%d insts=%d shapes=%d fallback=none\n%!"
+              path st.Obj_parse.st_lines st.Obj_parse.st_insts
+              (List.length shapes);
+            List.iter
+              (fun (k, v) -> Printf.eprintf "[obj-stats]   %d %s\n%!" v k)
+              shapes
+        | Error fb ->
+            Printf.eprintf
+              "[obj-stats] %s fallback line=%d why=%s text=%s\n%!"
+              path fb.Obj_parse.fb_line fb.Obj_parse.fb_why
+              fb.Obj_parse.fb_text)
+   | _ -> ());
   let tt3 = timing_now () in
   write_file out src;
   let tt4 = timing_now () in
