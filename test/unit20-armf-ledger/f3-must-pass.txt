@@ -1,4 +1,4 @@
-# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-slicec6 run), htch-runtime, tree 8ff0ec6+unit20slicecdiff, test_sla.exe --run-file.
+# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-sliced run), htch-runtime, tree 735c6a7+unit20slicecddiff, test_sla.exe --run-file.
 # F3 must-pass: rc=0, no FAILED. Regression net: must stay passing.
 decl_target/pair2_plain.sla
 diag_workspace/duplicate_entry/members/app/src/main.sla
@@ -28,4 +28,5 @@ test_vec_eq_regression/06_clone_independent.sla
 test_vec_eq_regression/07_string_elements.sla
 test_vec_eq_regression/08_nested_vec.sla
 text_ownership/post.sla
+text_ownership/rail.sla
 text_ownership/value_end.sla

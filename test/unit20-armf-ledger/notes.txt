@@ -44,3 +44,12 @@
 #   clone-shallow-share-field-return-fn-tail-1010 and
 #   clone-shallow-share-field-sink-branch-1078.
 #   The Vec<string> unit-8 reject category is retired.
+# Unit20 slice D reconciliation vs slice C ledger (1118 files):
+#   F1 196/196 reject-ok; F2 pass 149->156, reject
+#   610->603; F3 pass 29->30, reject 100->99; DEFERRED
+#   33 unchanged. 8 verdict flips reject->pass, 0
+#   regressions: the 7 F2 Vec-iter cases
+#   (p1_vec_iter_count/find/max/rev/skip_take,
+#   tail_iter_chain_cleanup, vec_iter_fold_map) plus
+#   F3 text_ownership/rail. The Vec-no-method category
+#   for iter chains is retired (8->0).

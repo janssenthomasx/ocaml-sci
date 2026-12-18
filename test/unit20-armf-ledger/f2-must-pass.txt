@@ -1,4 +1,4 @@
-# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-slicec6 run), htch-runtime, tree 8ff0ec6+unit20slicecdiff, test_sla.exe --run-file.
+# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-sliced run), htch-runtime, tree 735c6a7+unit20slicecddiff, test_sla.exe --run-file.
 # F2 must-pass: rc=0, no FAILED. Regression net: must stay passing.
 test_unit_a1_ifcond_vec_reuse.sla
 test_unit_a1_structlit_vec_reuse.sla
@@ -71,6 +71,11 @@ test_unit_option_methods.sla
 test_unit_ownership_transfer_clone.sla
 test_unit_p0_builtin_panic.sla
 test_unit_p1_hashmap_len.sla
+test_unit_p1_vec_iter_count.sla
+test_unit_p1_vec_iter_find.sla
+test_unit_p1_vec_iter_max.sla
+test_unit_p1_vec_iter_rev.sla
+test_unit_p1_vec_iter_skip_take.sla
 test_unit_param_cleanup_after_main_direct.sla
 test_unit_param_vec_loop_equals_direct.sla
 test_unit_plain_call_arg_consumes_owned_binding.sla
@@ -124,6 +129,7 @@ test_unit_switch_local_scrutinee_cleanup.sla
 test_unit_switch_statement_direct.sla
 test_unit_tail_discard_cleanup.sla
 test_unit_tail_discard_move_cleanup.sla
+test_unit_tail_iter_chain_cleanup.sla
 test_unit_tailcall_btreemap_get_copied.sla
 test_unit_tailcall_hashmap_get_copied.sla
 test_unit_template_string.sla
@@ -147,5 +153,6 @@ test_unit_u64_max_literal.sla
 test_unit_unused_multi_param_return_const_direct.sla
 test_unit_value_arg_reuse.sla
 test_unit_vec_index_direct.sla
+test_unit_vec_iter_fold_map.sla
 test_unit_vec_len_direct.sla
 test_unit_vec_remove_direct.sla

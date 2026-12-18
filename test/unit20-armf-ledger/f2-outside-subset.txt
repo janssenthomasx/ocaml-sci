@@ -1,4 +1,4 @@
-# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-slicec6 run), htch-runtime, tree 8ff0ec6+unit20slicecdiff, test_sla.exe --run-file.
+# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-sliced run), htch-runtime, tree 735c6a7+unit20slicecddiff, test_sla.exe --run-file.
 # F2 outside-subset ledger: rc=2 loud reject, pinned by first-diagnostic category. Promotion to pass requires deliberate ledger move.
 test_unit_addr_of_local_home_dispatch.sla	expected a type, found 'X'
 test_unit_addr_of_local_raw_ptr_param.sla	expected a type, found 'X'
@@ -322,11 +322,6 @@ test_unit_p1_ordering_is_le_is_ge.sla	expected 'X', found 'X'
 test_unit_p1_rwlock_new.sla	expected an expression, found 'X'
 test_unit_p1_smartptr_as_ptr.sla	expected an expression, found 'X'
 test_unit_p1_vec_collect_vec.sla	expected an expression, found 'X'
-test_unit_p1_vec_iter_count.sla	Vec has no method 'X' in sla unit 8 (the Vec method surface is push, len, clone, remove and pop().unwrap())
-test_unit_p1_vec_iter_find.sla	Vec has no method 'X' in sla unit 8 (the Vec method surface is push, len, clone, remove and pop().unwrap())
-test_unit_p1_vec_iter_max.sla	Vec has no method 'X' in sla unit 8 (the Vec method surface is push, len, clone, remove and pop().unwrap())
-test_unit_p1_vec_iter_rev.sla	Vec has no method 'X' in sla unit 8 (the Vec method surface is push, len, clone, remove and pop().unwrap())
-test_unit_p1_vec_iter_skip_take.sla	Vec has no method 'X' in sla unit 8 (the Vec method surface is push, len, clone, remove and pop().unwrap())
 test_unit_panic.sla	expected a string name after @test
 test_unit_parallel_runner_arc_world_fnptr_direct.sla	expected a type, found 'X'
 test_unit_parallel_runner_child_scope_arc_direct.sla	expected a type, found 'X'
@@ -468,7 +463,6 @@ test_unit_string_branch_consume.sla	borrow expressions (&x) is not in the sla un
 test_unit_string_vec_drop_stress.sla	expected an expression, found 'X'
 test_unit_struct_update_field_ownership.sla	generic types (Box<...>) is not in the sla unit 7 subset
 test_unit_sublanguage_shader.sla	@sublanguage declarations are not in the sla unit 7 subset
-test_unit_tail_iter_chain_cleanup.sla	Vec has no method 'X' in sla unit 8 (the Vec method surface is push, len, clone, remove and pop().unwrap())
 test_unit_ternary_expr.sla	expected an expression, found 'X'
 test_unit_text_async_defer_copy_capture_retire.sla	@derive declarations are not in the sla unit 7 subset
 test_unit_text_async_join2_prefix_arg_retire.sla	'X' declarations are not in the sla unit 7 subset
@@ -549,7 +543,6 @@ test_unit_vec_field_arg_clone_direct.sla	expected a type, found 'X'
 test_unit_vec_index_assign.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_vec_index_assign_copy_struct.sla	@derive declarations are not in the sla unit 7 subset
 test_unit_vec_index_field_assign.sla	borrow types (&T) is not in the sla unit 7 subset
-test_unit_vec_iter_fold_map.sla	Vec has no method 'X' in sla unit 8 (the Vec method surface is push, len, clone, remove and pop().unwrap())
 test_unit_vec_push_call_result_struct.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_vec_push_fastpath.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
 test_unit_vec_push_pod_struct_return_direct.sla	expected a type, found 'X'

@@ -46,6 +46,11 @@ type ty =
       (* growable vector [Vec<T>]; [T] is an integer/bool
          primitive, a declared struct/enum, or another [Vec]
          (unit 8) *)
+  | Iter_ty of ty
+      (* lazy Vec iterator (unit 20 slice D): a non-owning
+         descriptor over a borrowed Vec home (source home,
+         first index, remaining count, step +1/-1); adapters
+         rewrite the descriptor, consumers emit the loop *)
   | Map_ty of coll_kind * coll_key option ref
       (* [HashMap<K, i32>] / [BTreeMap<K, i32>] (unit 10).  The
          key type is inferred from the first [insert]/[get]/
@@ -308,6 +313,7 @@ let rec ty_mangle = function
   | Struct_ty name -> name
   | Enum_ty name -> name
   | Vec_ty elem -> "vec_" ^ ty_mangle elem
+  | Iter_ty elem -> "iter_" ^ ty_mangle elem
   | Map_ty _ -> "map"
   | Set_ty _ -> "set"
   | Closure_ty _ -> "closure"

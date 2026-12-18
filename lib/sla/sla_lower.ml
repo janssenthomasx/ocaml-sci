@@ -267,6 +267,7 @@ let rec ty_name = function
   | Struct_ty name -> name
   | Enum_ty name -> name
   | Vec_ty elem -> Printf.sprintf "Vec<%s>" (ty_name elem)
+  | Iter_ty elem -> Printf.sprintf "Iter<%s>" (ty_name elem)
   | Map_ty (kind, key) ->
       Printf.sprintf "%s<%s, i32>" (coll_kind_name true kind)
         (coll_key_name !key)
@@ -462,6 +463,10 @@ let build_layouts (prog : program) :
         err span
           "Vec of closures is not in the sla unit 12 subset \
            (closures cannot be stored)"
+    | Iter_ty _ ->
+        err span
+          "Vec of iterators is not in the sla unit 20 subset \
+           (iterators cannot be stored)"
     | Ty_var _ | Generic_ty _ ->
         err span "internal: generic type was not monomorphized"
   in
@@ -482,6 +487,10 @@ let build_layouts (prog : program) :
         err span
           "closure values have no storage layout in sla unit \
            12 (closures cannot be struct/enum fields)"
+    | Iter_ty _ ->
+        err span
+          "iterator values have no storage layout in sla unit \
+           20 (iterators cannot be struct/enum fields)"
     | Ty_var _ | Generic_ty _ ->
         err span "internal: generic type was not monomorphized"
   and compute_struct visiting span name =
@@ -1428,6 +1437,7 @@ let coerce ctx span (opnd : operand) from_ty to_ty =
         err span
           (Printf.sprintf "type mismatch: %s where %s was expected"
              (prim_name pf) (prim_name pt))
+  | Iter_ty _, Iter_ty _ when from_ty = to_ty -> opnd
   | _ ->
       err span
         (Printf.sprintf "type mismatch: %s where %s was expected"
@@ -1858,6 +1868,52 @@ and opt_closure_result_ty ctx env payload (c : expr) : ty option =
        | _ -> None)
   | _ -> None
 
+(* Accumulator type of [iter().fold(init, |acc, x| body)]
+   (unit 20 slice D), mirroring the monomorphizer's
+   [fold_acc_ty]: the accumulator parameter annotation wins,
+   then an anchored [init] type ([static_ty] is [None] for an
+   unanchored integer literal, unit 16); an unanchored [init]
+   takes the element type when the body combines the
+   accumulator with the element, and otherwise the body type
+   with the accumulator read as [i32]. *)
+and iter_fold_acc_ty ctx env (init : expr) (c : expr) elem : ty option =
+  match c.edesc with
+  | Closure (params, body) ->
+      (match params with
+       | [ pa; px ] ->
+           (match pa.cpty with
+            | Some t -> Some t
+            | None ->
+                (match static_ty ctx env init with
+                 | Some _ as t -> t
+                 | None ->
+                     let env_e =
+                       (pa.cpname, ("", elem, false))
+                       :: (px.cpname, ("", elem, false)) :: env
+                     in
+                     (match static_ty ctx env_e body with
+                      | Some t when t = elem -> Some elem
+                      | _ ->
+                          let env_i =
+                            (pa.cpname, ("", Prim Sa_types.I32, false))
+                            :: (px.cpname, ("", elem, false)) :: env
+                          in
+                          (match static_ty ctx env_i body with
+                           | Some (Prim Sa_types.I1) ->
+                               (* Mirror the monomorphizer: an
+                                  unanchored integer [init]
+                                  cannot seed a bool
+                                  accumulator. *)
+                               Some (Prim Sa_types.I32)
+                           | Some _ as t -> t
+                           | None -> Some (Prim Sa_types.I32)))))
+       | _ -> None)
+  | Ident name ->
+      (match List.assoc_opt name env with
+       | Some (_, Closure_ty ([ a; _ ], _), _) -> Some a
+       | _ -> None)
+  | _ -> None
+
 and static_ty ctx env (e : expr) : ty option =
   match e.edesc with
   | Int_lit (lexeme, suf) ->
@@ -2032,6 +2088,26 @@ and static_ty ctx env (e : expr) : ty option =
             | "len" -> Some (Prim Sa_types.I32)
             | "clone" -> Some (Vec_ty elem)
             | "remove" -> Some elem
+            | "iter" -> Some (Iter_ty elem)
+            | _ -> None)
+       | Some (Iter_ty elem) ->
+           (match mname with
+            | "rev" | "skip" | "take" -> Some (Iter_ty elem)
+            | "count" -> Some (Prim Sa_types.I32)
+            | "sum" -> Some elem
+            | "find" | "max" -> Some (Enum_ty (opt_enum_name elem))
+            | "fold" ->
+                (match e.edesc with
+                 | Method_call (_, _, [ init; c ]) ->
+                     iter_fold_acc_ty ctx env init c elem
+                 | _ -> None)
+            | "map" ->
+                (match e.edesc with
+                 | Method_call (_, _, [ c ]) ->
+                     (match opt_closure_result_ty ctx env elem c with
+                      | Some u -> Some (Vec_ty u)
+                      | None -> None)
+                 | _ -> None)
             | _ -> None)
        | Some (Map_ty _) ->
            (match mname with
@@ -2855,6 +2931,10 @@ and vec_check_elem ctx span elem =
       err span
         "Vec of closures is not in the sla unit 12 subset \
          (closures cannot be stored)"
+  | Iter_ty _ ->
+      err span
+        "Vec of iterators is not in the sla unit 20 subset \
+         (iterators cannot be stored)"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_elem_stride ctx span elem =
@@ -2875,6 +2955,7 @@ and vec_elem_stride ctx span elem =
   | Array_ty _ -> err span "internal: vec stride of an array element"
   | Map_ty _ | Set_ty _ -> err span "internal: vec stride of a map/set element"
   | Closure_ty _ -> err span "internal: vec stride of a closure element"
+  | Iter_ty _ -> err span "internal: vec stride of an iterator element"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_home_alloc ctx =
@@ -2929,6 +3010,7 @@ and vec_copy_elem ctx span dst src elem =
   | Array_ty _ -> err span "internal: vec copy of an array element"
   | Map_ty _ | Set_ty _ -> err span "internal: vec copy of a map/set element"
   | Closure_ty _ -> err span "internal: vec copy of a closure element"
+  | Iter_ty _ -> err span "internal: vec copy of an iterator element"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 (* Runtime element-copy loop: copy [n] elements of [elem] from
@@ -2979,6 +3061,649 @@ and vec_copy_into ctx span dst src elem =
   emit ctx (Printf.sprintf "store %s+0, %s as ptr" dst dst_buf);
   emit ctx (Printf.sprintf "store %s+8, %s as u64" dst n);
   emit ctx (Printf.sprintf "store %s+16, %s as u64" dst n)
+
+(* Unit 20 slice D: Vec iterators.  An iterator value is a
+   [stack_alloc] descriptor home of 32 bytes: the borrowed Vec
+   home at +0, the storage index of the first remaining element
+   (in iteration order) at +8, the remaining element count at
+   +16, and the step (+1 forward, -1 reversed) at +24.
+   Adapters ([rev]/[skip]/[take]) produce a fresh descriptor;
+   consumers ([count]/[sum]) read or loop over it.  The
+   descriptor owns nothing: the source Vec binding keeps the
+   buffer, so an iterator local needs no release and can sit
+   next to owned locals at a block tail. *)
+
+and iter_desc_alloc ctx =
+  let home = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = stack_alloc 32" home);
+  home
+
+and iter_desc_store ctx desc vhome first count step =
+  emit ctx (Printf.sprintf "store %s+0, %s as ptr" desc vhome);
+  emit ctx (Printf.sprintf "store %s+8, %s as i64" desc first);
+  emit ctx (Printf.sprintf "store %s+16, %s as u64" desc count);
+  emit ctx (Printf.sprintf "store %s+24, %s as i64" desc step)
+
+and iter_desc_load ctx desc off tyname =
+  let r = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = load %s+%d as %s" r desc off tyname);
+  r
+
+and vec_iter_make ctx vhome =
+  let len = vec_load_len ctx vhome in
+  let desc = iter_desc_alloc ctx in
+  iter_desc_store ctx desc vhome "0" len "1";
+  desc
+
+and iter_desc_copy_into ctx dst src =
+  let vhome = iter_desc_load ctx src 0 "ptr" in
+  let first = iter_desc_load ctx src 8 "i64" in
+  let count = iter_desc_load ctx src 16 "u64" in
+  let step = iter_desc_load ctx src 24 "i64" in
+  iter_desc_store ctx dst vhome first count step
+
+and iter_desc_copy ctx src =
+  let desc = iter_desc_alloc ctx in
+  iter_desc_copy_into ctx desc src;
+  desc
+
+(* Lower an iterator-valued expression to its descriptor home
+   and element type. *)
+and lower_iter_value ctx env (e : expr) : string * ty =
+  let (opnd, ty) = lower_expr ctx env ~expected:None e in
+  match ty with
+  | Iter_ty elem -> (operand_text opnd, elem)
+  | _ ->
+      err e.espan
+        (Printf.sprintf
+           "iterator method on a value of type %s in sla unit 20"
+           (ty_name ty))
+
+and iter_rev ctx src =
+  let vhome = iter_desc_load ctx src 0 "ptr" in
+  let first = iter_desc_load ctx src 8 "i64" in
+  let count = iter_desc_load ctx src 16 "u64" in
+  let step = iter_desc_load ctx src 24 "i64" in
+  (* new first = first + (count-1)*step; for an empty iterator
+     this shifts by one step but the count stays 0, and a
+     second rev restores the original first *)
+  let cntm1 = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = sub %s, 1" cntm1 count);
+  let adj = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %s" adj cntm1 step);
+  let nfirst = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = add %s, %s" nfirst first adj);
+  let nstep = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = neg %s" nstep step);
+  let desc = iter_desc_alloc ctx in
+  iter_desc_store ctx desc vhome nfirst count nstep;
+  desc
+
+and iter_count_arg ctx env arg =
+  let (oarg, targ) =
+    lower_expr ctx env ~expected:(Some (Prim Sa_types.I64)) arg
+  in
+  (match targ with
+   | Prim t when is_integer_ty t -> ()
+   | _ -> err arg.espan "iterator skip/take count must be an integer");
+  let n =
+    match targ with
+    | Prim t ->
+        ensure_reg ctx (convert ctx arg.espan oarg t Sa_types.I64)
+          Sa_types.I64
+    | _ -> ensure_reg ctx oarg Sa_types.I64
+  in
+  operand_text n
+
+(* k = min(n, count), both in the u64 domain. *)
+and iter_min_count ctx span n count =
+  let k = operand_text (copy_operand ctx span (Reg n) Sa_types.U64) in
+  let lt = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ult %s, %s" lt k count);
+  let l_keep = fresh_label ctx "ITER_MIN_KEEP" in
+  let l_clamp = fresh_label ctx "ITER_MIN_CLAMP" in
+  let l_end = fresh_label ctx "ITER_MIN_END" in
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" lt l_keep l_clamp);
+  emit_label ctx l_clamp;
+  emit ctx (Printf.sprintf "%s = add %s, 0" k count);
+  emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+  emit_label ctx l_keep;
+  emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+  emit_label ctx l_end;
+  k
+
+and iter_skip ctx env (e : expr) src arg =
+  let n = iter_count_arg ctx env arg in
+  let vhome = iter_desc_load ctx src 0 "ptr" in
+  let first = iter_desc_load ctx src 8 "i64" in
+  let count = iter_desc_load ctx src 16 "u64" in
+  let step = iter_desc_load ctx src 24 "i64" in
+  let k = iter_min_count ctx e.espan n count in
+  let adj = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %s" adj k step);
+  let nfirst = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = add %s, %s" nfirst first adj);
+  let ncount = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = sub %s, %s" ncount count k);
+  let desc = iter_desc_alloc ctx in
+  iter_desc_store ctx desc vhome nfirst ncount step;
+  desc
+
+and iter_take ctx env (e : expr) src arg =
+  let n = iter_count_arg ctx env arg in
+  let vhome = iter_desc_load ctx src 0 "ptr" in
+  let first = iter_desc_load ctx src 8 "i64" in
+  let count = iter_desc_load ctx src 16 "u64" in
+  let step = iter_desc_load ctx src 24 "i64" in
+  let ncount = iter_min_count ctx e.espan n count in
+  let desc = iter_desc_alloc ctx in
+  iter_desc_store ctx desc vhome first ncount step;
+  desc
+
+and iter_count ctx (e : expr) src : operand * ty =
+  let count = iter_desc_load ctx src 16 "u64" in
+  (wrap ctx e.espan (Reg count) Sa_types.I32, Prim Sa_types.I32)
+
+and iter_sum ctx (e : expr) src elem : operand * ty =
+  let stride = vec_elem_stride ctx e.espan elem in
+  let (wide, t) =
+    match elem with
+    | Prim t when is_integer_ty t ->
+        ((if is_signed_ty t then Sa_types.I64 else Sa_types.U64), t)
+    | _ ->
+        err e.espan
+          (Printf.sprintf
+             "iterator sum needs integer elements in sla unit 20, \
+              not %s"
+             (ty_name elem))
+  in
+  let vhome = iter_desc_load ctx src 0 "ptr" in
+  let buf = vec_load_buf ctx vhome in
+  let first = iter_desc_load ctx src 8 "i64" in
+  let count = iter_desc_load ctx src 16 "u64" in
+  let step = iter_desc_load ctx src 24 "i64" in
+  (* Accumulate in the wide slot type (elements are stored as
+     canonical extended 8-byte words) and wrap once at the
+     end; modular addition makes this equal to wrapping at
+     the element width. *)
+  let acc = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = 0 as %s" acc (prim_name wide));
+  let i = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = 0 as u64" i);
+  let l_cond = fresh_label ctx "ISUM_COND" in
+  let l_body = fresh_label ctx "ISUM_BODY" in
+  let l_end = fresh_label ctx "ISUM_END" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ult %s, %s" more i count);
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" more l_body l_end);
+  emit_label ctx l_body;
+  let ioff = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %s" ioff i step);
+  let idx = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = add %s, %s" idx first ioff);
+  let off = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %d" off idx stride);
+  let addr = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ptr_add %s, %s" addr buf off);
+  let ev = fresh_reg ctx in
+  emit ctx
+    (Printf.sprintf "%s = load %s+0 as %s" ev addr (prim_name wide));
+  emit ctx (Printf.sprintf "!%s" addr);
+  emit ctx (Printf.sprintf "%s = add %s, %s" acc acc ev);
+  emit ctx (Printf.sprintf "%s = add %s, 1" i i);
+  emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
+  emit_label ctx l_end;
+  (wrap ctx e.espan (Reg acc) t, elem)
+
+and iter_closure ctx env mname (c : expr) =
+  match c.edesc with
+  | Closure (params, body) -> (params, body, env)
+  | Ident name ->
+      let (reg, ty, _pinned) = lookup_env c.espan env name in
+      (match ty with
+       | Closure_ty _ ->
+           (match Hashtbl.find_opt ctx.closure_lits reg with
+            | Some (params, body, denv) -> (params, body, denv)
+            | None ->
+                err c.espan
+                  "closure binding lost its literal in sla unit 20")
+       | _ ->
+           err c.espan
+             (Printf.sprintf
+                "iterator %s argument must be a closure literal \
+                 or closure binding in sla unit 20"
+                mname))
+  | _ ->
+      err c.espan
+        (Printf.sprintf
+           "iterator %s argument must be a closure literal or \
+            closure binding in sla unit 20"
+           mname)
+
+(* Bind an iterator closure parameter to the element at
+   [addr]: primitive elements are loaded out of their 8-byte
+   slot word and wrapped to the element width, string
+   elements load their durable ptr+len pair, and aggregate /
+   Vec elements bind to the slot address itself (a borrowed
+   view; the source Vec keeps ownership). *)
+and iter_bind_elem ctx (e : expr) addr elem pname denv =
+  match elem with
+  | Prim Sa_types.Ptr ->
+      let pv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" pv addr);
+      let lv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv addr);
+      Hashtbl.replace ctx.str_lens pv lv;
+      Hashtbl.replace ctx.str_durable pv true;
+      (pname, (pv, elem, false)) :: denv
+  | Prim t ->
+      let wide =
+        if is_signed_ty t then Sa_types.I64 else Sa_types.U64
+      in
+      let ev = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = load %s+0 as %s" ev addr
+           (prim_name wide));
+      let w = wrap ctx e.espan (Reg ev) t in
+      (pname, (operand_text w, elem, false)) :: denv
+  | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
+      (pname, (addr, elem, true)) :: denv
+  | _ ->
+      err e.espan
+        (Printf.sprintf
+           "iterator over %s elements is not in the sla \
+            unit 20 subset"
+           (ty_name elem))
+
+(* Walk the remaining elements of descriptor [src] in
+   iteration order, calling [body_fn] with the element slot
+   address and the 0-based iteration index register.  The
+   interior pointer is released before the back edge and the
+   counter updates with a self-op, as in [vec_copy_loop]. *)
+and iter_walk ctx (e : expr) src elem body_fn =
+  let stride = vec_elem_stride ctx e.espan elem in
+  let vhome = iter_desc_load ctx src 0 "ptr" in
+  let buf = vec_load_buf ctx vhome in
+  let first = iter_desc_load ctx src 8 "i64" in
+  let count = iter_desc_load ctx src 16 "u64" in
+  let step = iter_desc_load ctx src 24 "i64" in
+  let i = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = 0 as u64" i);
+  let l_cond = fresh_label ctx "ITERWALK_COND" in
+  let l_body = fresh_label ctx "ITERWALK_BODY" in
+  let l_end = fresh_label ctx "ITERWALK_END" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ult %s, %s" more i count);
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" more l_body l_end);
+  emit_label ctx l_body;
+  let ioff = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %s" ioff i step);
+  let idx = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = add %s, %s" idx first ioff);
+  let off = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %d" off idx stride);
+  let addr = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ptr_add %s, %s" addr buf off);
+  body_fn addr i;
+  emit ctx (Printf.sprintf "!%s" addr);
+  emit ctx (Printf.sprintf "%s = add %s, 1" i i);
+  emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
+  emit_label ctx l_end
+
+(* [find]: scan in iteration order, expanding the predicate
+   closure per element; the first match is stored into a
+   fresh [Option] home (tag 0 = [None] until a match). *)
+and iter_find ctx env (e : expr) src elem c : operand * ty =
+  let stride = vec_elem_stride ctx e.espan elem in
+  let rname = opt_enum_name elem in
+  let rel = enum_layout ctx e.espan rname in
+  let (_, some_disc, some_fields, _) =
+    List.find (fun (n, _, _, _) -> n = "Some") rel.el_variants
+  in
+  let payload_off =
+    match some_fields with [ (_, _, off) ] -> off | _ -> 8
+  in
+  let (params, body, denv) = iter_closure ctx env "find" c in
+  let pname =
+    match params with
+    | [ p ] ->
+        (match p.cpty with
+         | Some t when t <> elem ->
+             err e.espan
+               (Printf.sprintf
+                  "iterator find closure parameter has type %s, \
+                   expected %s"
+                  (ty_name t) (ty_name elem))
+         | _ -> ());
+        p.cpname
+    | _ ->
+        err e.espan
+          "iterator find takes a one-parameter closure in sla \
+           unit 20"
+  in
+  if ctx.closure_depth >= 64 then
+    err e.espan
+      "closure expansion nested too deeply in sla unit 20 \
+       (inline expansion limit 64)";
+  ctx.closure_depth <- ctx.closure_depth + 1;
+  let result_home = aggregate_alloc ctx rel.el_size in
+  emit ctx (Printf.sprintf "store %s+0, 0 as i64" result_home);
+  let vhome = iter_desc_load ctx src 0 "ptr" in
+  let buf = vec_load_buf ctx vhome in
+  let first = iter_desc_load ctx src 8 "i64" in
+  let count = iter_desc_load ctx src 16 "u64" in
+  let step = iter_desc_load ctx src 24 "i64" in
+  let i = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = 0 as u64" i);
+  let l_cond = fresh_label ctx "IFIND_COND" in
+  let l_body = fresh_label ctx "IFIND_BODY" in
+  let l_found = fresh_label ctx "IFIND_FOUND" in
+  let l_next = fresh_label ctx "IFIND_NEXT" in
+  let l_end = fresh_label ctx "IFIND_END" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ult %s, %s" more i count);
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" more l_body l_end);
+  emit_label ctx l_body;
+  let ioff = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %s" ioff i step);
+  let idx = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = add %s, %s" idx first ioff);
+  let off = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %d" off idx stride);
+  let addr = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ptr_add %s, %s" addr buf off);
+  let env' = iter_bind_elem ctx e addr elem pname denv in
+  let (popnd, pty) =
+    lower_expr ctx env' ~expected:(Some (Prim Sa_types.I1)) body
+  in
+  if pty <> Prim Sa_types.I1 then
+    err body.espan
+      (Printf.sprintf
+         "iterator find closure returns %s; it must return \
+          bool in sla unit 20"
+         (ty_name pty));
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" (operand_text popnd) l_found
+       l_next);
+  emit_label ctx l_found;
+  store_value_at ctx env' e.espan result_home payload_off elem
+    { edesc = Ident pname; espan = e.espan };
+  emit ctx
+    (Printf.sprintf "store %s+0, %Ld as i64" result_home some_disc);
+  emit ctx (Printf.sprintf "!%s" addr);
+  emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+  emit_label ctx l_next;
+  emit ctx (Printf.sprintf "!%s" addr);
+  emit ctx (Printf.sprintf "%s = add %s, 1" i i);
+  emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
+  emit_label ctx l_end;
+  ctx.closure_depth <- ctx.closure_depth - 1;
+  (Reg result_home, Enum_ty rname)
+
+(* [max]: scan in iteration order keeping the greatest
+   element word in an 8-byte slot (the first element seeds
+   it); the result is [Some(best)] for a non-empty iterator
+   and [None] otherwise.  Integer (and bool) elements only:
+   ordering over strings or aggregates needs an [Ord]
+   surface this subset does not model. *)
+and iter_max ctx (e : expr) src elem : operand * ty =
+  let (wide, t) =
+    match elem with
+    | Prim t when is_integer_ty t ->
+        ((if is_signed_ty t then Sa_types.I64 else Sa_types.U64), t)
+    | Prim Sa_types.I1 -> (Sa_types.U64, Sa_types.I1)
+    | _ ->
+        err e.espan
+          (Printf.sprintf
+             "iterator max needs integer elements in sla unit 20, \
+              not %s"
+             (ty_name elem))
+  in
+  let rname = opt_enum_name elem in
+  let rel = enum_layout ctx e.espan rname in
+  let (_, some_disc, some_fields, _) =
+    List.find (fun (n, _, _, _) -> n = "Some") rel.el_variants
+  in
+  let payload_off =
+    match some_fields with [ (_, _, off) ] -> off | _ -> 8
+  in
+  let result_home = aggregate_alloc ctx rel.el_size in
+  emit ctx (Printf.sprintf "store %s+0, 0 as i64" result_home);
+  let best_slot = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = stack_alloc 8" best_slot);
+  emit ctx (Printf.sprintf "store %s+0, 0 as %s" best_slot (prim_name wide));
+  iter_walk ctx e src elem (fun addr i ->
+      let ev = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = load %s+0 as %s" ev addr
+           (prim_name wide));
+      let l_set = fresh_label ctx "IMAX_SET" in
+      let l_cmp = fresh_label ctx "IMAX_CMP" in
+      let l_next = fresh_label ctx "IMAX_NEXT" in
+      let first = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = eq %s, 0" first i);
+      emit_terminator ctx
+        (Printf.sprintf "br %s -> %s, %s" first l_set l_cmp);
+      emit_label ctx l_cmp;
+      let cur = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = load %s+0 as %s" cur best_slot
+           (prim_name wide));
+      let lt = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = %s %s, %s" lt
+           (if is_signed_ty t then "slt" else "ult")
+           cur ev);
+      emit_terminator ctx
+        (Printf.sprintf "br %s -> %s, %s" lt l_set l_next);
+      emit_label ctx l_set;
+      emit ctx
+        (Printf.sprintf "store %s+0, %s as %s" best_slot ev
+           (prim_name wide));
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_next);
+      emit_label ctx l_next);
+  let count = iter_desc_load ctx src 16 "u64" in
+  let l_some = fresh_label ctx "IMAX_SOME" in
+  let l_end = fresh_label ctx "IMAX_END" in
+  let nz = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ne %s, 0" nz count);
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" nz l_some l_end);
+  emit_label ctx l_some;
+  let bv = fresh_reg ctx in
+  emit ctx
+    (Printf.sprintf "%s = load %s+0 as %s" bv best_slot
+       (prim_name wide));
+  let w = wrap ctx e.espan (Reg bv) t in
+  let env1 =
+    [ ("__sla_iter_max_best", (operand_text w, elem, false)) ]
+  in
+  store_value_at ctx env1 e.espan result_home payload_off elem
+    { edesc = Ident "__sla_iter_max_best"; espan = e.espan };
+  emit ctx
+    (Printf.sprintf "store %s+0, %Ld as i64" result_home some_disc);
+  emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+  emit_label ctx l_end;
+  (Reg result_home, Enum_ty rname)
+
+(* [fold(init, |acc, x| body)]: the accumulator lives in a
+   result slot seeded with [init]; each element rebinds the
+   accumulator parameter to the slot and lowers the closure
+   body back into it, so captures read the defining
+   environment exactly as in [find].  A string accumulator
+   keeps its ptr+len pair in a 16-byte slot, heap-copying
+   non-durable results so the pair stays valid across
+   iterations. *)
+and iter_fold ctx env (e : expr) src elem init c : operand * ty =
+  let acc_ty =
+    match iter_fold_acc_ty ctx env init c elem with
+    | Some t -> t
+    | None ->
+        err e.espan
+          "cannot infer the iterator fold accumulator type in \
+           sla unit 20"
+  in
+  let (params, body, denv) = iter_closure ctx env "fold" c in
+  let (aname, xname) =
+    match params with
+    | [ pa; px ] ->
+        (match pa.cpty with
+         | Some t when t <> acc_ty ->
+             err e.espan
+               (Printf.sprintf
+                  "iterator fold accumulator parameter has type \
+                   %s, expected %s"
+                  (ty_name t) (ty_name acc_ty))
+         | _ -> ());
+        (match px.cpty with
+         | Some t when t <> elem ->
+             err e.espan
+               (Printf.sprintf
+                  "iterator fold closure parameter has type %s, \
+                   expected %s"
+                  (ty_name t) (ty_name elem))
+         | _ -> ());
+        (pa.cpname, px.cpname)
+    | _ ->
+        err e.espan
+          "iterator fold takes a two-parameter closure in sla \
+           unit 20"
+  in
+  let env_chk =
+    (aname, ("", acc_ty, false)) :: (xname, ("", elem, false))
+    :: denv
+  in
+  (match static_ty ctx env_chk body with
+   | Some t when t <> acc_ty ->
+       err body.espan
+         (Printf.sprintf
+            "iterator fold closure returns %s; it must return \
+             the accumulator type %s in sla unit 20"
+            (ty_name t) (ty_name acc_ty))
+   | _ -> ());
+  if ctx.closure_depth >= 64 then
+    err e.espan
+      "closure expansion nested too deeply in sla unit 20 \
+       (inline expansion limit 64)";
+  ctx.closure_depth <- ctx.closure_depth + 1;
+  let result =
+    match acc_ty with
+    | Prim Sa_types.Ptr ->
+        let pair = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = stack_alloc 16" pair);
+        let store_str (text, len_text) =
+          let text =
+            if Hashtbl.find_opt ctx.str_durable text = Some true
+            then text
+            else begin
+              let hb = fresh_reg ctx in
+              emit ctx (Printf.sprintf "%s = alloc %s" hb len_text);
+              copy_string_into ctx hb (text, len_text);
+              Hashtbl.replace ctx.str_durable hb true;
+              hb
+            end
+          in
+          emit ctx (Printf.sprintf "store %s+0, %s as ptr" pair text);
+          emit ctx
+            (Printf.sprintf "store %s+8, %s as u64" pair len_text)
+        in
+        store_str (string_operand ctx env init);
+        iter_walk ctx e src elem (fun addr _i ->
+            let pv = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = load %s+0 as ptr" pv pair);
+            let lv = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv pair);
+            Hashtbl.replace ctx.str_lens pv lv;
+            Hashtbl.replace ctx.str_durable pv true;
+            let env' = iter_bind_elem ctx e addr elem xname denv in
+            let env'' = (aname, (pv, acc_ty, false)) :: env' in
+            store_str (string_operand ctx env'' body));
+        let pv = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = load %s+0 as ptr" pv pair);
+        let lv = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv pair);
+        Hashtbl.replace ctx.str_lens pv lv;
+        Hashtbl.replace ctx.str_durable pv true;
+        (Reg pv, Prim Sa_types.Ptr)
+    | Prim Sa_types.Void ->
+        err e.espan
+          "iterator fold accumulator cannot be void in sla \
+           unit 20"
+    | _ ->
+        let slot = make_result_slot ctx e.espan acc_ty 1 in
+        let acc_bind =
+          match slot with
+          | `Scalar (r, t) -> (r, Prim t, false)
+          | `Agg (home, ty) -> (home, ty, true)
+          | `Vec (home, el) -> (home, Vec_ty el, true)
+          | `Array (home, el, n) -> (home, Array_ty (el, n), true)
+          | `Coll (home, ty) -> (home, ty, true)
+          | `Str _ | `Void ->
+              err e.espan
+                "internal: fold accumulator slot has no binding"
+        in
+        lower_block_into ctx env
+          { stmts = []; tail = Some init } slot;
+        iter_walk ctx e src elem (fun addr _i ->
+            let env' = iter_bind_elem ctx e addr elem xname denv in
+            let env'' = (aname, acc_bind) :: env' in
+            lower_block_into ctx env''
+              { stmts = []; tail = Some body } slot);
+        result_operand slot
+  in
+  ctx.closure_depth <- ctx.closure_depth - 1;
+  result
+
+(* [map(|x| body)]: materialise a fresh Vec, pushing the
+   closure result for each element in iteration order.
+   [vec_push] materialises the body value before growing, so
+   captures and element reads see the pre-push state. *)
+and iter_map ctx env (e : expr) src elem c : operand * ty =
+  let u =
+    match opt_closure_result_ty ctx env elem c with
+    | Some u -> u
+    | None ->
+        err e.espan
+          "cannot infer the iterator map result type in sla \
+           unit 20"
+  in
+  vec_check_elem ctx e.espan u;
+  let (params, body, denv) = iter_closure ctx env "map" c in
+  let pname =
+    match params with
+    | [ p ] ->
+        (match p.cpty with
+         | Some t when t <> elem ->
+             err e.espan
+               (Printf.sprintf
+                  "iterator map closure parameter has type %s, \
+                   expected %s"
+                  (ty_name t) (ty_name elem))
+         | _ -> ());
+        p.cpname
+    | _ ->
+        err e.espan
+          "iterator map takes a one-parameter closure in sla \
+           unit 20"
+  in
+  if ctx.closure_depth >= 64 then
+    err e.espan
+      "closure expansion nested too deeply in sla unit 20 \
+       (inline expansion limit 64)";
+  ctx.closure_depth <- ctx.closure_depth + 1;
+  let dst = vec_home_alloc ctx in
+  iter_walk ctx e src elem (fun addr _i ->
+      let env' = iter_bind_elem ctx e addr elem pname denv in
+      ignore (vec_push ctx env' e dst u body));
+  ctx.closure_depth <- ctx.closure_depth - 1;
+  (Reg dst, Vec_ty u)
 
 (* Lower a Vec-valued expression to its home register and
    element type. *)
@@ -3172,6 +3897,10 @@ and lower_vec_index_read ctx env (e : expr) target idx elem
       err e.espan
         "Vec of closures is not in the sla unit 12 subset \
          (closures cannot be stored)"
+  | Iter_ty _ ->
+      err e.espan
+        "Vec of iterators is not in the sla unit 20 subset \
+         (iterators cannot be stored)"
   | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
 
 (* [v.push(x)]: the argument is materialised first (it may
@@ -3275,6 +4004,10 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
         err arg.espan
           "Vec of closures is not in the sla unit 12 subset \
            (closures cannot be stored)"
+    | Iter_ty _ ->
+        err arg.espan
+          "Vec of iterators is not in the sla unit 20 subset \
+           (iterators cannot be stored)"
     | Ty_var _ | Generic_ty _ -> err arg.espan "internal: generic type was not monomorphized"
   in
   (* Grow if full: new capacity is max(4, 2*cap). *)
@@ -3352,6 +4085,10 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
         err e.espan
           "Vec of closures is not in the sla unit 12 subset \
            (closures cannot be stored)"
+    | Iter_ty _ ->
+        err e.espan
+          "Vec of iterators is not in the sla unit 20 subset \
+           (iterators cannot be stored)"
     | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
   in
   let result_slot =
@@ -3455,6 +4192,10 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
         err e.espan
           "Vec of closures is not in the sla unit 12 subset \
            (closures cannot be stored)"
+    | Iter_ty _ ->
+        err e.espan
+          "Vec of iterators is not in the sla unit 20 subset \
+           (iterators cannot be stored)"
     | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
   in
   let result_slot =
@@ -4137,6 +4878,10 @@ and vec_elem_eq ctx span a_addr b_addr elem : string =
       err span
         "Vec of closures is not in the sla unit 12 subset \
          (closures cannot be stored)"
+  | Iter_ty _ ->
+      err span
+        "Vec of iterators is not in the sla unit 20 subset \
+         (iterators cannot be stored)"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_content_eq ctx span a_home b_home elem : string =
@@ -4506,6 +5251,10 @@ and store_value_at ctx env span home off fty (value : expr) =
       err span
         "closure fields are not in the sla unit 12 subset \
          (closures cannot be stored)"
+  | Iter_ty _ ->
+      err span
+        "iterator fields are not in the sla unit 20 subset \
+         (iterators cannot be stored)"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized");
   (* unit 19: storing an owned place into a field consumes it. *)
   consume_place_expr ctx env value "by the field fill"
@@ -4651,6 +5400,10 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
                 err e.espan
                   "closure fields are not in the sla unit 12 \
                    subset (closures cannot be stored)"
+            | Iter_ty _ ->
+                err e.espan
+                  "iterator fields are not in the sla unit 20 \
+                   subset (iterators cannot be stored)"
             | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"))
   | Some (Enum_ty ename) ->
       err e.espan
@@ -4744,6 +5497,10 @@ and lower_arg ctx env (p : param) arg : string list =
       err arg.espan
         "closure parameters are not in the sla unit 12 \
          subset (closures cannot be passed)"
+  | Iter_ty _ ->
+      err arg.espan
+        "iterator parameters are not in the sla unit 20 \
+         subset (iterators cannot be passed)"
   | Prim Sa_types.Ptr ->
       let (t, l) = string_operand ctx env arg in
       (* Unit 18: a by-value String argument transfers
@@ -5675,12 +6432,53 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
              "Vec.pop() returns an Option, which is not in the \
               sla unit 8 subset as a value; use \
               v.pop().unwrap()"
+       | "iter", [] ->
+           (match place_of_expr recv with
+            | Some place -> check_place_read ctx e.espan place
+            | None -> ());
+           (Reg (vec_iter_make ctx home), Iter_ty elem)
+       | "iter", _ -> err e.espan "iter takes no arguments"
        | _ ->
            err e.espan
              (Printf.sprintf
                 "Vec has no method '%s' in sla unit 8 (the Vec \
-                 method surface is push, len, clone, remove \
-                 and pop().unwrap())"
+                 method surface is push, len, clone, remove, \
+                 iter and pop().unwrap())"
+                mname))
+  | Some (Iter_ty elem) ->
+      let (desc, _elem) = lower_iter_value ctx env recv in
+      (match (mname, args) with
+       | "rev", [] -> (Reg (iter_rev ctx desc), Iter_ty elem)
+       | "rev", _ -> err e.espan "rev takes no arguments"
+       | "skip", [ arg ] ->
+           (Reg (iter_skip ctx env e desc arg), Iter_ty elem)
+       | "skip", _ -> err e.espan "skip takes exactly one argument"
+       | "take", [ arg ] ->
+           (Reg (iter_take ctx env e desc arg), Iter_ty elem)
+       | "take", _ -> err e.espan "take takes exactly one argument"
+       | "count", [] -> iter_count ctx e desc
+       | "count", _ -> err e.espan "count takes no arguments"
+       | "sum", [] -> iter_sum ctx e desc elem
+       | "sum", _ -> err e.espan "sum takes no arguments"
+       | "find", [ c ] -> iter_find ctx env e desc elem c
+       | "find", _ ->
+           err e.espan "find takes exactly one argument (a closure)"
+       | "max", [] -> iter_max ctx e desc elem
+       | "max", _ -> err e.espan "max takes no arguments"
+       | "fold", [ init; c ] -> iter_fold ctx env e desc elem init c
+       | "fold", _ ->
+           err e.espan
+             "fold takes exactly two arguments (an initial \
+              value and a closure)"
+       | "map", [ c ] -> iter_map ctx env e desc elem c
+       | "map", _ ->
+           err e.espan "map takes exactly one argument (a closure)"
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "iterator has no method '%s' in sla unit 20 \
+                 (the iterator method surface is rev, skip, \
+                 take, count, sum, find, max, fold and map)"
                 mname))
   | Some (Enum_ty tname)
     when mname = "clone"
@@ -7125,6 +7923,11 @@ and make_result_slot ctx span result_ty string_buf_size =
         "a branch producing a closure is not in the sla \
          unit 12 subset (closures cannot be stored or \
          returned)"
+  | Iter_ty _ ->
+      err span
+        "a branch producing an iterator is not in the sla \
+         unit 20 subset (iterators cannot be stored or \
+         returned)"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and result_operand = function
@@ -7534,6 +8337,10 @@ and bind_payload_field ctx env span home fty off bname =
       err span
         "closure payload fields are not in the sla unit 12 \
          subset (closures cannot be stored)"
+  | Iter_ty _ ->
+      err span
+        "iterator payload fields are not in the sla unit 20 \
+         subset (iterators cannot be stored)"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and bind_match_arm ctx env home el (arm : match_arm) =
@@ -8686,6 +9493,18 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                 let home = vec_home_alloc ctx in
                 vec_copy_into ctx s.sspan home (operand_text opnd) elem;
                 ((name, (home, ty, true)) :: env, false))
+       | Iter_ty _elem ->
+           (match value.edesc with
+            | Method_call _ | Call _ | If_expr _ | Match_expr _ ->
+                (* Fresh descriptor from iter()/an adapter: bind
+                   it directly.  The descriptor is non-owning,
+                   so the binding needs no release. *)
+                ((name, (operand_text opnd, ty, true)) :: env, false)
+            | _ ->
+                (* Copy semantics: a fresh descriptor with the
+                   source descriptor copied in. *)
+                let home = iter_desc_copy ctx (operand_text opnd) in
+                ((name, (home, ty, true)) :: env, false))
        | Map_ty _ | Set_ty _ ->
            (match value.edesc with
             | Assoc_call _ | Call _ | Method_call _ | If_expr _
@@ -9006,6 +9825,23 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                               emit ctx (Printf.sprintf "%s = %s" reg r));
                        ((name, (reg, ty, false)) :: env, false)
                      end
+                 | Iter_ty elem ->
+                     (* Whole-iterator assignment copies the
+                        descriptor into the existing home; the
+                        descriptor is non-owning, so nothing is
+                        released. *)
+                     let (src, selem) =
+                       lower_iter_value ctx env value
+                     in
+                     if selem <> elem then
+                       err s.sspan
+                         (Printf.sprintf
+                            "assignment to '%s' has type %s, \
+                             expected %s"
+                            name (ty_name (Iter_ty selem))
+                            (ty_name ty));
+                     iter_desc_copy_into ctx old_reg src;
+                     (env, false)
                  | Closure_ty _ ->
                      err s.sspan
                        (Printf.sprintf
@@ -9178,6 +10014,10 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            err s.sspan
              "closure return values are not in the sla unit \
               12 subset (closures cannot be returned)"
+       | Some _, Iter_ty _ ->
+           err s.sspan
+             "iterator return values are not in the sla unit \
+              20 subset (iterators cannot be returned)"
        | Some _, (Ty_var _ | Generic_ty _) -> err s.sspan "internal: generic type was not monomorphized");
       (match value with
        | Some e ->
@@ -9348,6 +10188,10 @@ let lower_func ctx (f : func_decl) =
        err f.fspan
          "closure return values are not in the sla unit 12 \
           subset (closures cannot be returned)"
+   | Iter_ty _ ->
+       err f.fspan
+         "iterator return values are not in the sla unit 20 \
+          subset (iterators cannot be returned)"
    | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized");
   List.iter
     (fun (p : param) ->
@@ -9364,6 +10208,10 @@ let lower_func ctx (f : func_decl) =
             err f.fspan
               "closure parameters are not in the sla unit 12 \
                subset (closures cannot be passed)"
+        | Iter_ty _ ->
+            err f.fspan
+              "iterator parameters are not in the sla unit 20 \
+               subset (iterators cannot be passed)"
         | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized");
        if p.pborrow then
          match p.pty with
@@ -9439,6 +10287,11 @@ let lower_func ctx (f : func_decl) =
                     "closure parameters are not in the sla \
                      unit 12 subset (closures cannot be \
                      passed)"
+              | Iter_ty _ ->
+                  err f.fspan
+                    "iterator parameters are not in the sla \
+                     unit 20 subset (iterators cannot be \
+                     passed)"
               | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized")
            f.params)
   in
@@ -9460,6 +10313,10 @@ let lower_func ctx (f : func_decl) =
          err f.fspan
            "extern fn string return values are not in the sla \
             unit 7 subset (the ptr+len pair has no extern surface)"
+     | Iter_ty _ ->
+         err f.fspan
+           "extern fn iterator return values are not in the \
+            sla unit 20 subset"
      | _ -> ());
     List.iter
       (fun (p : param) ->
@@ -9488,6 +10345,10 @@ let lower_func ctx (f : func_decl) =
              err f.fspan
                "extern fn closure parameters are not in the \
                 sla unit 12 subset"
+         | Iter_ty _ ->
+             err f.fspan
+               "extern fn iterator parameters are not in the \
+                sla unit 20 subset"
          | Prim Sa_types.Ptr ->
              err f.fspan
                "extern fn string parameters are not in the sla \

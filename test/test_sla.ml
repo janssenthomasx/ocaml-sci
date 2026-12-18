@@ -3685,6 +3685,136 @@ let test_unit19 () =
      if len(args.values[1]) != 0 { return 3; }; return 7; }"
     7
 
+let test_unit20 () =
+  (* unit 20 slice D: Vec iterators (referee
+     test_unit_p1_vec_iter_*, test_unit_vec_iter_fold_map,
+     text_ownership/rail). *)
+  expect_run "vec iter count sum rev skip take (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     v.push(1); v.push(2); v.push(3); v.push(4); \
+     if v.iter().count() != 4 { return 1; }; \
+     if v.iter().sum() != 10 { return 2; }; \
+     if v.iter().rev().sum() != 10 { return 3; }; \
+     if v.iter().skip(1).take(2).sum() != 5 { return 4; }; \
+     if v.iter().skip(9).count() != 0 { return 5; }; \
+     return 42; }"
+    42;
+  expect_run "vec iter find first match and miss (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     v.push(5); v.push(8); v.push(8); \
+     let f = v.iter().find(|x| x > 6); \
+     if f.is_none() { return 1; }; \
+     if f.unwrap() != 8 { return 2; }; \
+     let m = v.iter().find(|x| x > 100); \
+     if m.is_some() { return 3; }; \
+     let r = v.iter().rev().find(|x| x > 6); \
+     if r.unwrap() != 8 { return 4; }; \
+     return 42; }"
+    42;
+  expect_run "vec iter max empty single negatives (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     let e = v.iter().max(); \
+     if e.is_some() { return 1; }; \
+     v.push(-7); v.push(9); v.push(3); \
+     let mx = v.iter().max(); \
+     if mx.is_none() { return 2; }; \
+     if mx.unwrap() != 9 { return 3; }; \
+     let neg = v.iter().take(1).max(); \
+     if neg.unwrap() != -7 { return 4; }; \
+     return 42; }"
+    42;
+  expect_run "vec iter max u64 unsigned order (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<u64> = Vec::new(); \
+     v.push(18446744073709551615 as u64); v.push(3 as u64); \
+     let mx = v.iter().max(); \
+     if mx.unwrap() != 18446744073709551615 as u64 { return 1; }; \
+     return 42; }"
+    42;
+  expect_run "vec iter fold i32 product and i64 (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     v.push(2); v.push(3); v.push(4); \
+     if v.iter().fold(0, |acc, x| acc + x) != 9 { return 1; }; \
+     if v.iter().fold(1, |acc, x| acc * x) != 24 { return 2; }; \
+     let w: Vec<i64> = Vec::new(); w.push(10); w.push(20); \
+     let s = w.iter().fold(0, |acc, x| acc + x); \
+     if s != 30 { return 3; }; \
+     let e: Vec<i32> = Vec::new(); \
+     if e.iter().fold(7, |acc, x| acc + x) != 7 { return 4; }; \
+     return 42; }"
+    42;
+  expect_run "vec iter fold captures outer let (unit 20 slice D)"
+    "fn main() -> i32 { let label: string = \"Rail\"; \
+     let amounts: Vec<u64> = Vec::new(); \
+     amounts.push(2); amounts.push(7); amounts.push(11); \
+     let total = amounts.iter().fold(0 as u64, \
+       |acc, n| acc + n + len(label)); \
+     if total != 32 { return 1; }; \
+     let first = amounts.iter().find(|n| n > len(label)); \
+     if first.unwrap() != 7 { return 2; }; \
+     if !str_eq(label, \"Rail\") { return 3; }; \
+     return 42; }"
+    42;
+  expect_run "vec iter fold string accumulator (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<string> = Vec::new(); \
+     v.push(\"ab\"); v.push(\"cd\"); \
+     let s = v.iter().fold(\"\", |acc, x| acc + x); \
+     if !str_eq(s, \"abcd\") { return 1; }; \
+     return 42; }"
+    42;
+  expect_run "vec iter map materialize and empty (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     v.push(1); v.push(2); v.push(3); \
+     let mapped = v.iter().map(|x| x + 1); \
+     if mapped.len() != 3 { return 1; }; \
+     if mapped[0] != 2 { return 2; }; \
+     if mapped[2] != 4 { return 3; }; \
+     if v[0] != 1 { return 4; }; \
+     let e: Vec<i32> = Vec::new(); \
+     let em = e.iter().map(|x| x + 1); \
+     if em.len() != 0 { return 5; }; \
+     let big = v.iter().map(|x| x as i64 * 10); \
+     if big[1] != 20 { return 6; }; \
+     return 42; }"
+    42;
+  expect_run "vec iter map captures outer let (unit 20 slice D)"
+    "fn main() -> i32 { let base = 100; \
+     let v: Vec<i32> = Vec::new(); v.push(1); v.push(2); \
+     let mapped = v.iter().map(|x| x + base); \
+     if mapped[0] != 101 { return 1; }; \
+     if mapped[1] != 102 { return 2; }; \
+     return 42; }"
+    42;
+  expect_run "vec iter let bound chain (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     v.push(1); v.push(2); v.push(3); \
+     let it = v.iter().rev(); \
+     if it.sum() != 6 { return 1; }; \
+     let it2 = v.iter().skip(1); \
+     if it2.count() != 2 { return 2; }; \
+     return 42; }"
+    42;
+  expect_sla_error "reject iter fold one-param closure (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     return v.iter().fold(0, |x| x); }"
+    "two-parameter closure";
+  expect_sla_error "reject iter fold closure returns bool (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     return v.iter().fold(0, |acc, x| acc > x); }"
+    "must return";
+  expect_sla_error "reject iter map two-param closure (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     let m = v.iter().map(|x, y| x + y); return m.len(); }"
+    "one-parameter closure";
+  expect_sla_error "reject iter max string elements (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<string> = Vec::new(); \
+     let mx = v.iter().max(); \
+     if mx.is_some() { return 1; }; return 0; }"
+    "max needs integer elements";
+  expect_sla_error "reject iter unknown method (unit 20 slice D)"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     return v.iter().product(); }"
+    "has no method 'product'"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -3708,5 +3838,6 @@ let () =
       test_unit17 ();
       test_unit18 ();
       test_unit19 ();
+      test_unit20 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1

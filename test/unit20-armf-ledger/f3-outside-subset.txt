@@ -1,4 +1,4 @@
-# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-slicec6 run), htch-runtime, tree 8ff0ec6+unit20slicecdiff, test_sla.exe --run-file.
+# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-sliced run), htch-runtime, tree 735c6a7+unit20slicecddiff, test_sla.exe --run-file.
 # F3 outside-subset ledger: rc=2 loud reject, pinned by first-diagnostic category. Promotion to pass requires deliberate ledger move.
 decl_target/neg1_missing_variant.sla	expected 'X', found string literal
 decl_target/neg2_duplicate_variant.sla	expected 'X', found string literal
@@ -97,6 +97,5 @@ test_smoke2_ws_client.sla	borrow expressions (&x) is not in the sla unit 7 subse
 test_spec.sla	expected an expression, found 'X'
 text_ownership/ordered_rates.sla	expected an expression, found 'X'
 text_ownership/queue.sla	generic types (Chan<...>) is not in the sla unit 7 subset
-text_ownership/rail.sla	Vec has no method 'X' in sla unit 8 (the Vec method surface is push, len, clone, remove and pop().unwrap())
 text_ownership/shipping.sla	'X' declarations are not in the sla unit 7 subset
 void_let_regression/min_void_let.sla	cannot bind a void value

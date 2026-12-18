@@ -1188,6 +1188,49 @@ unit-8 `Vec<string>` loud reject is retired.
   ruling; Arm F 196/149/610/29/100 as above; full-corpus
   scan 925/925 pass, 0 test-failures, 0 regressions.
 
+
+Slice D of the unit-20 expansion: `Vec` iterator chains.
+`v.iter()` yields a lazy iterator value over the Vec's
+elements; adapters `rev()`, `skip(n)` and `take(n)` compose
+in any order (let-bound chains included), and the terminals
+`count()`, `find(|x| ...)`, `max()`, `fold(init, |acc, x|
+...)` and `map(|x| ...)` (materializing a new `Vec`) close
+the chain. Iteration reads elements without consuming the
+Vec, matching the referee's by-value element copies.
+
+- Typing: `count` returns `i32`; `find` and `max` return
+  `Option<elem>` (`None` on empty / no match); `max`
+  compares in the element's own integer ordering (unsigned
+  elements order unsigned, string elements reject loudly);
+  `fold`'s accumulator type comes from the init value,
+  widened through the closure body (string accumulators
+  supported); `map` materializes `Vec<closure result>`.
+  Closure arity is checked loudly: `fold` takes exactly
+  two parameters, `map`/`find` exactly one, and unknown
+  iterator methods reject by name.
+- Arm F ledger: the sliced run (1118 files) is pinned in
+  `test/unit20-armf-ledger/` — F1 referee-rejects 196/196
+  reject-ok, F2 must-pass 156 with 603 outside-subset
+  rejects, F3 must-pass 30 with 99 outside-subset
+  rejects, 33 multi-file cases deferred. Against the
+  slice-C ledger, 8 verdicts flip reject-to-pass with
+  zero regressions (the 7 F2 iter cases plus
+  `text_ownership/rail`); the Vec-no-method category for
+  iter chains drops 8 to 0. The `hollow_body_sentinel`
+  pin is unchanged.
+- Tests: `test/test_sla.ml` unit-20 slice-D cases (count /
+  rev / skip / take chains, find hit and miss, max over
+  empty / single / negatives / u64, fold product and
+  string accumulator with captures, map materialization,
+  let-bound chains, and loud rejects for fold/map closure
+  arity, string-element max and unknown methods); suite
+  713 passed / 0 failed / 0 skipped; `test_sci` 558/0/0
+  on the single rerun (the five-gate run's lone failure,
+  `asm e2e pty`, passed on rerun in the same window — a
+  pty flake, not a slice-D regression); Arm F
+  196/156/603/30/99 as above; full-corpus scan 925/925
+  pass, 0 test-failures, 0 regressions.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at

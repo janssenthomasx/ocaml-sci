@@ -191,6 +191,7 @@ let rec resolve_ty ctx subst span ty =
              name name)
       else ty
   | Vec_ty t -> Vec_ty (resolve_ty ctx subst span t)
+  | Iter_ty t -> Iter_ty (resolve_ty ctx subst span t)
   | Closure_ty (ps, r) ->
       Closure_ty
         (List.map (resolve_ty ctx subst span) ps,
@@ -585,6 +586,25 @@ and infer_method_ty ctx subst env _e recv mname args =
                  | "len" -> Some (Prim Sa_types.I32)
                  | "clone" -> Some (Vec_ty elem)
                  | "remove" -> Some elem
+                 | "iter" -> Some (Iter_ty elem)
+                 | _ -> None)
+            | Iter_ty elem ->
+                (match mname with
+                 | "rev" | "skip" | "take" -> Some (Iter_ty elem)
+                 | "count" -> Some (Prim Sa_types.I32)
+                 | "sum" -> Some elem
+                 | "find" | "max" -> Some (Enum_ty (register_opt ctx elem))
+                 | "fold" ->
+                     (match args with
+                      | [ init; c ] -> fold_acc_ty ctx subst env init c elem
+                      | _ -> None)
+                 | "map" ->
+                     (match args with
+                      | [ c ] ->
+                          (match closure_result_with ctx subst env c elem with
+                           | Some u -> Some (Vec_ty u)
+                           | None -> None)
+                      | _ -> None)
                  | _ -> None)
             | Map_ty _ ->
                 (match mname with
@@ -628,6 +648,73 @@ and closure_result_with ctx subst env (c : expr) payload : ty option =
   | Ident name ->
       (match List.assoc_opt name env with
        | Some (Closure_ty (_, ret)) -> Some ret
+       | _ -> None)
+  | _ -> None
+
+(* An integer expression with no width anchor of its own: an
+   unsuffixed literal that fits [i32], possibly negated or
+   combined with other unanchored literals.  Mirrors the
+   lowering's [static_ty] returning [None] for such
+   expressions (unit 16), so mono and lowering agree on the
+   [fold] accumulator type. *)
+and unanchored_int_expr (e : expr) : bool =
+  match e.edesc with
+  | Int_lit (lexeme, None) -> int_lit_fits_i32 lexeme
+  | Unary (_, e') -> unanchored_int_expr e'
+  | Binary (op, a, b) ->
+      (match op with
+       | Eq | Ne | Lt | Le | Gt | Ge | And | Or -> false
+       | _ -> unanchored_int_expr a && unanchored_int_expr b)
+  | _ -> false
+
+(* Accumulator type of [iter().fold(init, |acc, x| body)]
+   (unit 20 slice D): the accumulator parameter annotation
+   wins, then an anchored [init] type; an unanchored integer
+   [init] takes the element type when the body combines the
+   accumulator with the element (the referee typechecks the
+   accumulator parameter from [init] and the body together),
+   and otherwise the body type with the accumulator read as
+   [i32]. *)
+and fold_acc_ty ctx subst env (init : expr) (c : expr) elem : ty option =
+  match c.edesc with
+  | Closure (params, body) ->
+      (match params with
+       | [ pa; px ] ->
+           (match pa.cpty with
+            | Some t -> Some (resolve_ty ctx subst c.espan t)
+            | None ->
+                let init_anchored =
+                  if unanchored_int_expr init then None
+                  else infer_ty ctx subst env init
+                in
+                (match init_anchored with
+                 | Some _ as t -> t
+                 | None ->
+                     let env_e =
+                       (pa.cpname, elem) :: (px.cpname, elem) :: env
+                     in
+                     (match infer_ty ctx subst env_e body with
+                      | Some t when t = elem -> Some elem
+                      | _ ->
+                          let env_i =
+                            (pa.cpname, Prim Sa_types.I32)
+                            :: (px.cpname, elem) :: env
+                          in
+                          (match infer_ty ctx subst env_i body with
+                           | Some (Prim Sa_types.I1) ->
+                               (* An unanchored integer [init]
+                                  cannot seed a bool
+                                  accumulator; read the
+                                  accumulator as [i32] and let
+                                  the body-type check reject a
+                                  bool-returning closure. *)
+                               Some (Prim Sa_types.I32)
+                           | Some _ as t -> t
+                           | None -> Some (Prim Sa_types.I32)))))
+       | _ -> None)
+  | Ident name ->
+      (match List.assoc_opt name env with
+       | Some (Closure_ty ([ a; _ ], _)) -> Some a
        | _ -> None)
   | _ -> None
 
@@ -836,6 +923,7 @@ and ty_name_of = function
   | Struct_ty n -> n
   | Enum_ty n -> n
   | Vec_ty t -> Printf.sprintf "Vec<%s>" (ty_name_of t)
+  | Iter_ty t -> Printf.sprintf "Iter<%s>" (ty_name_of t)
   | Map_ty _ -> "HashMap<...>"
   | Set_ty _ -> "HashSet<...>"
   | Closure_ty _ -> "closure"
@@ -1258,6 +1346,35 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
        | None ->
            let args' =
              match ty with
+             | Iter_ty elem ->
+                 (match (mname, args) with
+                  | "find", [ c ] ->
+                      [ rewrite_iter_closure ctx subst env e c elem ]
+                  | "map", [ c ] ->
+                      [ rewrite_iter_map_closure ctx subst env e c elem ]
+                  | "fold", [ init; c ] ->
+                      (match c.edesc with
+                       | Closure (params, _) when List.length params <> 2 ->
+                           err e.espan
+                             "iterator fold takes a two-parameter \
+                              closure in sla unit 20"
+                       | _ -> ());
+                      let acc_ty =
+                        match fold_acc_ty ctx subst env init c elem with
+                        | Some t -> t
+                        | None ->
+                            err e.espan
+                              "cannot infer the iterator fold \
+                               accumulator type in sla unit 20"
+                      in
+                      [ rewrite_expr ctx subst env
+                          ~expected:(Some acc_ty) init;
+                        rewrite_iter_fold_closure ctx subst env e c
+                          elem acc_ty ]
+                  | _ ->
+                      List.map
+                        (rewrite_expr ctx subst env ~expected:None)
+                        args)
              | Struct_ty tname | Enum_ty tname ->
                  (match Hashtbl.find_opt ctx.methods (tname, mname) with
                   | Some (f, true)
@@ -1280,6 +1397,196 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
         (Method_call
            ( recv', mname,
              List.map (rewrite_expr ctx subst env ~expected:None) args ))
+
+and rewrite_iter_closure ctx subst env (e : expr) (c : expr) elem =
+  match c.edesc with
+  | Closure (params, body) ->
+      let params' =
+        List.map
+          (fun (p : closure_param) ->
+             { p with
+               cpty =
+                 Option.map (resolve_ty ctx subst e.espan) p.cpty })
+          params
+      in
+      (match params' with
+       | [ p ] ->
+           (match p.cpty with
+            | Some t when t <> elem ->
+                err e.espan
+                  (Printf.sprintf
+                     "iterator find closure parameter has type \
+                      %s, expected %s"
+                     (ty_name_of t) (ty_name_of elem))
+            | _ -> ());
+           let env' = (p.cpname, elem) :: env in
+           { c with
+             edesc =
+               Closure
+                 ( params',
+                   rewrite_expr ctx subst env'
+                     ~expected:(Some (Prim Sa_types.I1)) body ) }
+       | _ ->
+           err e.espan
+             "iterator find takes a one-parameter closure in \
+              sla unit 20")
+  | Ident name ->
+      check_ident ctx env c name;
+      (match List.assoc_opt name env with
+       | Some (Closure_ty _) -> c
+       | _ ->
+           err e.espan
+             "iterator find argument must be a closure literal \
+              or closure binding in sla unit 20")
+  | _ ->
+      err e.espan
+        "iterator find argument must be a closure literal or \
+         closure binding in sla unit 20"
+
+and rewrite_iter_map_closure ctx subst env (e : expr) (c : expr) elem =
+  match c.edesc with
+  | Closure (params, body) ->
+      let params' =
+        List.map
+          (fun (p : closure_param) ->
+             { p with
+               cpty =
+                 Option.map (resolve_ty ctx subst e.espan) p.cpty })
+          params
+      in
+      (match params' with
+       | [ p ] ->
+           (match p.cpty with
+            | Some t when t <> elem ->
+                err e.espan
+                  (Printf.sprintf
+                     "iterator map closure parameter has type \
+                      %s, expected %s"
+                     (ty_name_of t) (ty_name_of elem))
+            | _ -> ());
+           let env' = (p.cpname, elem) :: env in
+           let u =
+             match infer_ty ctx subst env' body with
+             | Some u -> u
+             | None ->
+                 err e.espan
+                   "cannot infer the iterator map result type \
+                    in sla unit 20"
+           in
+           { c with
+             edesc =
+               Closure
+                 ( params',
+                   rewrite_expr ctx subst env' ~expected:(Some u) body ) }
+       | _ ->
+           err e.espan
+             "iterator map takes a one-parameter closure in \
+              sla unit 20")
+  | Ident name ->
+      check_ident ctx env c name;
+      (match List.assoc_opt name env with
+       | Some (Closure_ty ([ pt ], _)) ->
+           if pt <> elem then
+             err e.espan
+               (Printf.sprintf
+                  "iterator map closure parameter has type %s, \
+                   expected %s"
+                  (ty_name_of pt) (ty_name_of elem));
+           c
+       | Some (Closure_ty _) ->
+           err e.espan
+             "iterator map takes a one-parameter closure in \
+              sla unit 20"
+       | _ ->
+           err e.espan
+             "iterator map argument must be a closure literal \
+              or closure binding in sla unit 20")
+  | _ ->
+      err e.espan
+        "iterator map argument must be a closure literal or \
+         closure binding in sla unit 20"
+
+and rewrite_iter_fold_closure ctx subst env (e : expr) (c : expr) elem
+    acc_ty =
+  match c.edesc with
+  | Closure (params, body) ->
+      let params' =
+        List.map
+          (fun (p : closure_param) ->
+             { p with
+               cpty =
+                 Option.map (resolve_ty ctx subst e.espan) p.cpty })
+          params
+      in
+      (match params' with
+       | [ pa; px ] ->
+           (match pa.cpty with
+            | Some t when t <> acc_ty ->
+                err e.espan
+                  (Printf.sprintf
+                     "iterator fold accumulator parameter has \
+                      type %s, expected %s"
+                     (ty_name_of t) (ty_name_of acc_ty))
+            | _ -> ());
+           (match px.cpty with
+            | Some t when t <> elem ->
+                err e.espan
+                  (Printf.sprintf
+                     "iterator fold closure parameter has type \
+                      %s, expected %s"
+                     (ty_name_of t) (ty_name_of elem))
+            | _ -> ());
+           let env' =
+             (pa.cpname, acc_ty) :: (px.cpname, elem) :: env
+           in
+           (match infer_ty ctx subst env' body with
+            | Some t when t <> acc_ty ->
+                err body.espan
+                  (Printf.sprintf
+                     "iterator fold closure returns %s; it must \
+                      return the accumulator type %s in sla \
+                      unit 20"
+                     (ty_name_of t) (ty_name_of acc_ty))
+            | _ -> ());
+           { c with
+             edesc =
+               Closure
+                 ( params',
+                   rewrite_expr ctx subst env'
+                     ~expected:(Some acc_ty) body ) }
+       | _ ->
+           err e.espan
+             "iterator fold takes a two-parameter closure in \
+              sla unit 20")
+  | Ident name ->
+      check_ident ctx env c name;
+      (match List.assoc_opt name env with
+       | Some (Closure_ty ([ at; pt ], _)) ->
+           if at <> acc_ty then
+             err e.espan
+               (Printf.sprintf
+                  "iterator fold accumulator parameter has \
+                   type %s, expected %s"
+                  (ty_name_of at) (ty_name_of acc_ty));
+           if pt <> elem then
+             err e.espan
+               (Printf.sprintf
+                  "iterator fold closure parameter has type %s, \
+                   expected %s"
+                  (ty_name_of pt) (ty_name_of elem));
+           c
+       | Some (Closure_ty _) ->
+           err e.espan
+             "iterator fold takes a two-parameter closure in \
+              sla unit 20"
+       | _ ->
+           err e.espan
+             "iterator fold argument must be a closure literal \
+              or closure binding in sla unit 20")
+  | _ ->
+      err e.espan
+        "iterator fold argument must be a closure literal or \
+         closure binding in sla unit 20"
 
 and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
   match c.edesc with
