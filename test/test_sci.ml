@@ -5782,6 +5782,8 @@ let pty_src =
 @extern sa_pty_resize(handle: u64, cols: u16, rows: u16) -> i32\n\
 @extern sa_pty_winsize(handle: u64, &out_cols: ptr, &out_rows: ptr) -> i32\n\
 @extern sa_pty_pid(handle: u64, &out_pid: ptr) -> i32\n\
+@extern sa_pty_master_fd(handle: u64, &out_fd: ptr) -> i32\n\
+@extern sa_fd_read(fd: i32, &buf: ptr, len: u64) -> i64\n\
 @extern sa_pty_kill(handle: u64, sig: u32) -> i32\n\
 @extern sa_pty_try_wait(handle: u64, &out_done: ptr, &out_status: ptr) -> i32\n\
 @extern sa_pty_close(^handle: u64) -> i32\n\
@@ -6017,6 +6019,18 @@ L_E:\n\
     cnt = add cnt, c\n\
     !c\n\
     !v\n\
+    v = call @sa_pty_master_fd(999999, &slot)\n\
+    c = call @chk(v, 2)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    np = 0 as ptr\n\
+    v = call @sa_pty_master_fd(999999, &np)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !np\n\
     v = call @sa_pty_kill(999999, 9)\n\
     c = call @chk(v, 2)\n\
     cnt = add cnt, c\n\
@@ -6064,6 +6078,18 @@ L_E:\n\
     cnt = add cnt, c\n\
     !c\n\
     !v\n\
+    v = call @sa_pty_master_fd(h1, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    mfd = load slot+0 as i32\n\
+    pos = sgt mfd, 2\n\
+    c = call @chk(pos, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !pos\n\
+    !mfd\n\
     v = call @read_until(h1, &buf, 512, &HELLO, 9)\n\
     c = call @chk(v, 1)\n\
     cnt = add cnt, c\n\
@@ -6256,7 +6282,7 @@ L_E:\n\
     !slot2\n\
     !argv\n\
     !buf\n\
-    ok = eq cnt, 48\n\
+    ok = eq cnt, 52\n\
     !cnt\n\
     br ok -> L_Y, L_N\n\
 L_Y:\n\
@@ -29646,6 +29672,10 @@ let test_unix_proc () =
      @extern sa_std_process_id() -> u32\n\
      @extern sa_time_sleep_ms(ms: u64) -> i32\n\
      @const TRUEP = utf8:\"/bin/true\"\n\
+     @extern sa_std_process_exec_command_ext(&argv: ptr, argv_len: u64, &cwd: ptr, cwd_len: u64, has_cwd: u32, &arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, uid: u32, has_uid: u32, gid: u32, has_gid: u32, &groups: ptr, groups_len: u64, has_groups: u32, &chroot: ptr, chroot_len: u64, has_chroot: u32) -> i32\n\
+     @const SHB = utf8:\"/bin/sh\"\n\
+     @const DASHC = utf8:\"-c\"\n\
+     @const KPIPE = utf8:\"kill -PIPE $$\"\n\
      @const NOPEP = utf8:\"/nonexistent/sa-nope\"\n\
      @chk(v: i64, want: i64) -> i64:\n\
      L_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\n\
@@ -29695,7 +29725,26 @@ let test_unix_proc () =
     \    v = load st+0 as i32\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n\
     \    pg = call @sa_unix_getpgid(0)\n    pos = sgt pg, 0\n    !pg\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n\
     \    w = call @sa_unix_waitpid(-1, &st, 4)\n    c = call @chk(w, -22)\n    cnt = add cnt, c\n    !c\n    !w\n\
-    \    !np\n    !argv\n    !st\n    ok = eq cnt, 12\n    !cnt\n    br ok -> L_Y, L_N\n\
+    \    store argv+0, &SHB as ptr\n    store argv+8, 7 as u64\n\
+    \    argv2 = alloc 48\n\
+    \    store argv2+0, &SHB as ptr\n    store argv2+8, 7 as u64\n\
+    \    store argv2+16, &DASHC as ptr\n    store argv2+24, 2 as u64\n\
+    \    store argv2+32, &KPIPE as ptr\n    store argv2+40, 13 as u64\n\
+    \    pid = call @sa_unix_fork()\n\
+    \    isc = eq pid, 0\n    br isc -> L_C6, L_P6\n\
+     L_C6:\n    !isc\n    !pid\n    !cnt\n\
+    \    r = call @sa_std_process_exec_command_ext(&argv2, 3, &np, 0, 0, &np, 0, 0, 0, 0, 0, 0, 0, 0, 0, &np, 0, 0, &np, 0, 0)\n\
+    \    good = eq r, 141\n    !r\n    !np\n    !argv\n    !argv2\n    !st\n\
+    \    br good -> L_C6Y, L_C6N\n\
+     L_C6Y:\n    !good\n    call @sa_unix_exit(46)\n    return 99\n\
+     L_C6N:\n    !good\n    call @sa_unix_exit(47)\n    return 99\n\
+     L_P6:\n    !isc\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    !w\n    !pid\n\
+    \    v = load st+0 as i32\n\
+    \    a = eq v, 13\n    b = eq v, 11776\n    good = or a, b\n\
+    \    !a\n    !b\n    !v\n\
+    \    c = call @chk(good, 1)\n    cnt = add cnt, c\n    !c\n    !good\n\
+    \    !np\n    !argv\n    !argv2\n    !st\n    ok = eq cnt, 13\n    !cnt\n    br ok -> L_Y, L_N\n\
      L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
      L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
   in

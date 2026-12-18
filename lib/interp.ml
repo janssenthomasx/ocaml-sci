@@ -11119,6 +11119,7 @@ let proc_spawn_common it ~argv ~cwd ~arg0 ~pgid ~setsid ~uid_opt ~gid_opt
              | Some a0 -> a0 :: (match argv with _ :: rest -> rest | [] -> [])
              | None -> argv
            in
+           Sys.set_signal Sys.sigpipe Sys.Signal_default;
            Unix.execvpe prog (Array.of_list child_argv) (Unix.environment ())
          with Unix.Unix_error (ecode, _, _) ->
            (try
@@ -11348,6 +11349,7 @@ let pty_spawn it file_v file_len argv_v argv_len cols rows out_v =
                        if (Obj.magic s : int) > 2 then close_quiet s;
                        (* TIOCSCTTY, arg 0: do not steal. *)
                        ignore (pty_ioctl_int Unix.stdin 0x540E 0);
+                       Sys.set_signal Sys.sigpipe Sys.Signal_default;
                        Unix.execvpe file (Array.of_list argv)
                          (Unix.environment ())
                      with _ -> ());
@@ -31555,6 +31557,17 @@ and call_builtin it name args =
         | None -> VInt 2L
         | Some pty ->
             mem_store it (need 1) I32 (VInt (Int64.of_int pty.pt_pid));
+            VInt 0L
+      end
+  | "sa_pty_master_fd" ->
+      if to_int64 (need 1) = 0L then VInt 1L
+      else begin
+        mem_store it (need 1) I32 (VInt (-1L));
+        match pty_of it (need 0) with
+        | None -> VInt 2L
+        | Some pty ->
+            mem_store it (need 1) I32
+              (VInt (Int64.of_int (Obj.magic pty.pt_master : int)));
             VInt 0L
       end
   | "sa_pty_kill" ->

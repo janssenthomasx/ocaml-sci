@@ -1734,7 +1734,7 @@ let builtin_externs =
     "sa_toml_set_string"; "sa_toml_set_datetime"; "sa_toml_set_i64"; "sa_toml_set_f64"; "sa_toml_set_bool"; "sa_toml_set_table"; "sa_toml_remove"; "sa_toml_array_push_string"; "sa_toml_array_push_datetime"; "sa_toml_array_push_i64"; "sa_toml_array_push_f64"; "sa_toml_array_push_bool"; "sa_toml_array_push_table"; "sa_toml_stringify";
     "sa_yaml_parse"; "sa_yaml_parse_at"; "sa_yaml_count_documents"; "sa_yaml_free"; "sa_yaml_last_error"; "sa_yaml_kind"; "sa_yaml_get_string"; "sa_yaml_get_i64"; "sa_yaml_get_f64"; "sa_yaml_get_bool"; "sa_yaml_array_len"; "sa_yaml_table_len"; "sa_yaml_array_get_string"; "sa_yaml_array_get_i64"; "sa_yaml_table_key_at";
     "sa_yaml_new"; "sa_yaml_set_string"; "sa_yaml_set_i64"; "sa_yaml_set_f64"; "sa_yaml_set_bool"; "sa_yaml_set_null"; "sa_yaml_set_table"; "sa_yaml_remove"; "sa_yaml_array_push_string"; "sa_yaml_array_push_i64"; "sa_yaml_array_push_f64"; "sa_yaml_array_push_bool"; "sa_yaml_array_push_null"; "sa_yaml_array_push_table"; "sa_yaml_stringify"; "sa_yaml_to_json";
-    "sa_pty_spawn"; "sa_pty_read"; "sa_pty_write"; "sa_pty_poll"; "sa_pty_resize"; "sa_pty_winsize"; "sa_pty_pid"; "sa_pty_kill"; "sa_pty_try_wait"; "sa_pty_close";
+    "sa_pty_spawn"; "sa_pty_read"; "sa_pty_write"; "sa_pty_poll"; "sa_pty_resize"; "sa_pty_winsize"; "sa_pty_pid"; "sa_pty_master_fd"; "sa_pty_kill"; "sa_pty_try_wait"; "sa_pty_close";
     "sa_md5";
     "sa_sha1";
     "sa_sha256";
@@ -70451,7 +70451,7 @@ end;
      Stack-bounded argv staging: >256 entries or >7936 bytes
      per string reports ERR_NOMEM (5) instead of heap alloc. *)
   if List.exists (fun n -> declared n && not (defined n))
-       [ "sa_pty_spawn"; "sa_pty_read"; "sa_pty_write"; "sa_pty_poll"; "sa_pty_resize"; "sa_pty_winsize"; "sa_pty_pid"; "sa_pty_kill"; "sa_pty_try_wait"; "sa_pty_close" ]
+       [ "sa_pty_spawn"; "sa_pty_read"; "sa_pty_write"; "sa_pty_poll"; "sa_pty_resize"; "sa_pty_winsize"; "sa_pty_pid"; "sa_pty_master_fd"; "sa_pty_kill"; "sa_pty_try_wait"; "sa_pty_close" ]
   then begin
     e "# ---- sa_pty layer (Linux PTY sessions) ----";
     e "# slot (32 bytes): 0 handle, 8 master fd, 16 pid, 24 pad.";
@@ -71100,6 +71100,32 @@ end;
     e "    mov eax, 1";
     e "    ret";
   end;
+  if declared "sa_pty_master_fd" && not (defined "sa_pty_master_fd") then begin
+    (* Borrowed fd: owned by the session, close via sa_pty_close
+       only.  Status codes mirror sa_pty_pid (0 ok, 1 null out,
+       2 bad handle); out is i32, zeroed first. *)
+    e "sa_pty_master_fd:";
+    e "    test rsi, rsi";
+    e "    jz .Lpty_mfd_bad1";
+    e "    mov dword ptr [rsi], -1";
+    e "    push rbx";
+    e "    mov rbx, rsi";
+    e "    call .Lpty_find";
+    e "    test rax, rax";
+    e "    jz .Lpty_mfd_bad2";
+    e "    mov rax, [rax+8]";
+    e "    mov [rbx], eax";
+    e "    xor eax, eax";
+    e "    pop rbx";
+    e "    ret";
+    e ".Lpty_mfd_bad2:";
+    e "    mov eax, 2";
+    e "    pop rbx";
+    e "    ret";
+    e ".Lpty_mfd_bad1:";
+    e "    mov eax, 1";
+    e "    ret";
+  end;
   if declared "sa_pty_kill" && not (defined "sa_pty_kill") then begin
     e "sa_pty_kill:";
     e "    push rbx";
@@ -71286,6 +71312,21 @@ end;
     e "    cmp rax, -12";
     e "    je .Lpme_5";
     e "    mov eax, 6";
+    e "    ret";
+    e ".Lpme_1:";
+    e "    mov eax, 1";
+    e "    ret";
+    e ".Lpme_2:";
+    e "    mov eax, 2";
+    e "    ret";
+    e ".Lpme_3:";
+    e "    mov eax, 3";
+    e "    ret";
+    e ".Lpme_4:";
+    e "    mov eax, 4";
+    e "    ret";
+    e ".Lpme_5:";
+    e "    mov eax, 5";
     e "    ret";
     e ".Lsa_proc_alloc_fmt:";
     e "    mov r8, r11";
@@ -72250,21 +72291,6 @@ end;
          "sa_std_process_exit_status_stopped_signal";
          "sa_std_process_exit_status_continued" ]
   then begin
-    e ".Lpme_1:";
-    e "    mov eax, 1";
-    e "    ret";
-    e ".Lpme_2:";
-    e "    mov eax, 2";
-    e "    ret";
-    e ".Lpme_3:";
-    e "    mov eax, 3";
-    e "    ret";
-    e ".Lpme_4:";
-    e "    mov eax, 4";
-    e "    ret";
-    e ".Lpme_5:";
-    e "    mov eax, 5";
-    e "    ret";
     (* .Lsa_proc_decode_code: rax=raw -> eax=code (zig statusFromWaitStatus) *)
     e ".Lsa_proc_decode_code:";
     e "    mov rcx, rax";
@@ -73189,6 +73215,7 @@ end;
     e "    cmp rax, 0";
     e "    jl .Lpe_setupfail";
     e ".Lpe_exec:";
+    emit_sigpipe_disposition 0;
     e "    mov rdi, [rsp+112]";
     e "    mov rsi, [rsp+88]";
     e "    mov rdx, [rip + sa_envp]";

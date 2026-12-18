@@ -41,3 +41,17 @@ to the parent's children and shared fds. The frontend
 after_fork_child step must forget the parent's child table; using a
 stale handle in the child can close a shared fd or steal the
 parent's wait.
+
+## PTY master fd + exec SIGPIPE
+
+- sa_pty_master_fd(handle, &out_fd) -> i32: status codes mirror
+  sa_pty_pid (0 ok, 1 null out, 2 bad handle); out_fd i32 preset
+  -1. The fd is borrowed: owned by the session, valid only while
+  the handle lives, close only via sa_pty_close (closing it
+  yourself leaves a stale registry entry that can hit a reused
+  fd number). Dup it if you need your own. No CLOEXEC: close it
+  yourself before fork+exec if the child must not inherit it.
+- sa_std_process_exec_command_ext resets SIGPIPE to SIG_DFL
+  before exec (matching Unix.execv/create_process); on exec
+  failure it returns 127 with the disposition already default.
+  Interp spawn/pty children reset likewise.

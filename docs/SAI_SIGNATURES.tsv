@@ -1393,3 +1393,4 @@ sa_unix_setpgid	no-sai				1
 sa_unix_getpgid	no-sai				1
 sa_unix_getsid	no-sai				1
 sa_unix_exit	no-sai				1
+sa_pty_master_fd	no-sai				1
