@@ -14,6 +14,7 @@ external signal_peek_c : int -> int = "sa_signal_peek_c"
 external winsize_get_c : int -> int = "sa_pty_winsize_get"
 
 let sigwinch = 28
+let winch_users = ref 0
 
 type cell = { cp : int; fg : int; bg : int; attrs : int }
 
@@ -223,7 +224,8 @@ let enter s =
          raise e);
       s.saved <- Some orig;
       s.entered <- true;
-      ignore (signal_watch_c sigwinch);
+      if !winch_users = 0 then ignore (signal_watch_c sigwinch);
+      incr winch_users;
       invalidate s;
       0
     with
@@ -234,7 +236,11 @@ let leave s =
   if not s.entered then 0
   else begin
     s.entered <- false;
-    ignore (signal_default_c sigwinch);
+    decr winch_users;
+    if !winch_users <= 0 then begin
+      winch_users := 0;
+      ignore (signal_default_c sigwinch)
+    end;
     let rc = ref 0 in
     (try write_all Unix.stdout leave_seq
      with Unix.Unix_error _ -> rc := 6);
@@ -375,7 +381,10 @@ let parse_queue s =
           | _ -> 0
         in
         if final = 't' && nth 0 0 = 8 then
-          Some { no_event with kind = 3; x = nth 2 0; y = nth 1 0 }
+          if nth 1 0 <= 0 || nth 2 0 <= 0 then Some no_event
+          else
+            Some { no_event with kind = 3;
+                   x = min max_cols (nth 2 0); y = min max_rows (nth 1 0) }
         else if code = 0 then Some no_event
         else if code < 0 then Some { no_event with kind = -code }
         else
