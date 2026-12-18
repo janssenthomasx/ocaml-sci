@@ -24,6 +24,8 @@ type plan = {
   rejects : (string, int) Hashtbl.t;
   total_sites : int ref;
   expanded_sites : int ref;
+  depth2 : bool;
+  d2_expanded : int ref;
 }
 
 type stats = { sites : int; expanded_insts : int }
@@ -40,7 +42,10 @@ let prepare m =
     counting = (match Sys.getenv_opt "SA_PROFILE" with
                   | None | Some "" -> false | Some _ -> true);
     rejects = Hashtbl.create 32; total_sites = ref 0;
-    expanded_sites = ref 0 }
+    expanded_sites = ref 0;
+    depth2 = (match Sys.getenv_opt "SA_INLINE_DEPTH2" with
+              | Some "0" -> false | _ -> true);
+    d2_expanded = ref 0 }
 
 let count_reject plan reason =
   if plan.counting then
@@ -59,8 +64,9 @@ let profile_line plan =
       |> List.sort (fun (_, a) (_, b) -> compare b a)
     in
     let b = Buffer.create 128 in
-    Printf.bprintf b "[inline] sites=%d expanded=%d"
-      !(plan.total_sites) !(plan.expanded_sites);
+    Printf.bprintf b "[inline] sites=%d expanded=%d d2=%d"
+      !(plan.total_sites) !(plan.expanded_sites)
+      !(plan.d2_expanded);
     List.iter (fun (r, n) -> Printf.bprintf b " %s=%d" r n) rows;
     Buffer.add_char b '\n';
     Buffer.contents b
@@ -288,7 +294,7 @@ let rec check_inlineable plan (s : func_sig) =
                       done;
                       not !has_call && is_inlineable plan gname
                 in
-                if ncalls > 1
+                if ncalls > 1 && not plan.depth2
                    && List.for_all
                         (fun (_, g, _) -> inner_leaf_inlineable g)
                         !calls
@@ -331,56 +337,11 @@ let expand_function plan (caller : func_sig) =
   let sites = ref 0 and added = ref 0 in
   let site_id = ref 0 in
   let push inst = out := inst :: !out in
-  Array.iter
-    (fun inst ->
-       let expanded =
-         match inst.body with
-         | Call { dst; func; args } ->
-             if plan.counting then incr plan.total_sites;
-             if !sites >= max_sites_per_caller
-                || !added >= max_added_per_caller
-             then begin
-               count_reject plan "site_budget"; None
-             end else
-               (match inlineable plan func with
-                | (Some (callee, inners, has_try), _) ->
-                    if func = caller.fname
-                       || List.mem caller.fname inners
-                    then begin
-                      count_reject plan "site_self"; None
-                    end else if List.length args
-                                <> List.length callee.params
-                    then begin
-                      count_reject plan "site_arity"; None
-                    end else if callee.return_ty = Void && dst <> None
-                    then begin
-                      count_reject plan "site_void"; None
-                    end else if callee.return_fallible && dst = None
-                    then begin
-                      count_reject plan "site_fallible_void"; None
-                    end else if has_try && not callee.return_fallible
-                                && dst <> None
-                                && (callee.return_ty = F32
-                                    || callee.return_ty = F64)
-                    then begin
-                      (* baseline Try error returns rax=status and
-                         the caller reads xmm0 residue: undefined,
-                         cannot replicate with a status write *)
-                      count_reject plan "site_try_float"; None
-                    end else begin
-                      if plan.counting then incr plan.expanded_sites;
-                      Some (dst, callee, args, has_try)
-                    end
-                | (None, reason) ->
-                    count_reject plan
-                      (match reason with
-                       | Some r -> r | None -> "unknown");
-                    None)
-         | _ -> None
-       in
-       match expanded with
-       | None -> push inst
-       | Some (dst, callee, args, has_try) ->
+  let est_cost (g : func_sig) =
+    let (glo, ghi) = func_range m g in
+    (ghi - glo) + List.length g.params + 8
+  in
+  let rec splice ~depth ~chain inst dst callee args has_try =
            incr sites;
            (* unique site id whose label prefix cannot collide *)
            let rec fresh_id () =
@@ -594,10 +555,42 @@ let expand_function plan (caller : func_sig) =
                | Alloc { dst; size; stack; arena } ->
                    Some (Alloc { dst = rn dst; size = rv size; stack; arena })
                | Call { dst; func; args } ->
-                   Some (Call { dst = Option.map rn dst; func;
-                                args = List.map
-                                  (fun (a : call_arg) ->
-                                     { a with aval = rv a.aval }) args })
+                   let renamed_args =
+                     List.map
+                       (fun (a : call_arg) ->
+                          { a with aval = rv a.aval }) args in
+                   let keep =
+                     Some (Call { dst = Option.map rn dst; func;
+                                  args = renamed_args }) in
+                   if depth >= 2 || not plan.depth2 then keep
+                   else
+                     (match inlineable plan func with
+                      | (Some (g, g_inners, g_try), _)
+                        when not (List.mem func (callee.fname :: chain))
+                             && List.for_all
+                                  (fun n ->
+                                     not (List.mem n
+                                            (callee.fname :: chain)))
+                                  g_inners
+                             && List.length args
+                                = List.length g.params
+                             && not (g.return_ty = Void && dst <> None)
+                             && not (g.return_fallible && dst = None)
+                             && not (g_try && not g.return_fallible
+                                     && dst <> None
+                                     && (g.return_ty = F32
+                                         || g.return_ty = F64))
+                             && !sites < max_sites_per_caller
+                             && !added + est_cost g
+                                <= max_added_per_caller ->
+                          if plan.counting then incr plan.d2_expanded;
+                          splice ~depth:2
+                            ~chain:(callee.fname :: chain) ci
+                            (Option.map rn dst) g renamed_args g_try;
+                          None
+                      | _ ->
+                          count_reject plan "d2_keep";
+                          keep)
                | Fence o -> Some (Fence o)
                | Rdtsc dst -> Some (Rdtsc (rn dst))
                | Panic v -> Some (Panic (rv v))
@@ -650,9 +643,84 @@ let expand_function plan (caller : func_sig) =
                              src = Reg (status_name ret_reg) } };
                   incr added
                 end
-            | _ -> ()))
+            | _ -> ())
+  in
+  Array.iter
+    (fun inst ->
+       let expanded =
+         match inst.body with
+         | Call { dst; func; args } ->
+             if plan.counting then incr plan.total_sites;
+             if !sites >= max_sites_per_caller
+                || !added >= max_added_per_caller
+             then begin
+               count_reject plan "site_budget"; None
+             end else
+               (match inlineable plan func with
+                | (Some (callee, inners, has_try), _) ->
+                    if func = caller.fname
+                       || List.mem caller.fname inners
+                    then begin
+                      count_reject plan "site_self"; None
+                    end else if List.length args
+                                <> List.length callee.params
+                    then begin
+                      count_reject plan "site_arity"; None
+                    end else if callee.return_ty = Void && dst <> None
+                    then begin
+                      count_reject plan "site_void"; None
+                    end else if callee.return_fallible && dst = None
+                    then begin
+                      count_reject plan "site_fallible_void"; None
+                    end else if has_try && not callee.return_fallible
+                                && dst <> None
+                                && (callee.return_ty = F32
+                                    || callee.return_ty = F64)
+                    then begin
+                      (* baseline Try error returns rax=status and
+                         the caller reads xmm0 residue: undefined,
+                         cannot replicate with a status write *)
+                      count_reject plan "site_try_float"; None
+                    end else if plan.depth2
+                                && List.length inners > 1
+                                && List.for_all
+                                     (fun n ->
+                                        match inlineable plan n with
+                                        | (Some (_, [], _), _) -> true
+                                        | _ -> false)
+                                     inners
+                                && (!sites + 1 + List.length inners
+                                    > max_sites_per_caller
+                                    || !added + est_cost callee
+                                       + List.fold_left
+                                           (fun acc n ->
+                                              match find_sig m n with
+                                              | Some g ->
+                                                  acc + est_cost g
+                                              | None -> acc)
+                                           0 inners
+                                       > max_added_per_caller)
+                    then begin
+                      count_reject plan "site_budget"; None
+                    end else begin
+                      if plan.counting then incr plan.expanded_sites;
+                      Some (dst, callee, args, has_try)
+                    end
+                | (None, reason) ->
+                    count_reject plan
+                      (match reason with
+                       | Some r -> r | None -> "unknown");
+                    None)
+         | _ -> None
+       in
+       match expanded with
+       | None -> push inst
+       | Some (dst, callee, args, has_try) ->
+           splice ~depth:1 ~chain:[caller.fname] inst dst callee
+             args has_try)
     orig;
   if !sites = 0 then (orig, [], { sites = 0; expanded_insts = 0 })
   else
     (Array.of_list (List.rev !out), List.rev !hints,
      { sites = !sites; expanded_insts = !added })
+

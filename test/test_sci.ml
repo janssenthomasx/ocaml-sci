@@ -30792,9 +30792,15 @@ let test_inline_single_call () =
      let plan = Inline_asm.prepare m in
      report "inline single-call whitelist"
        (Inline_asm.is_inlineable plan "wrap") "wrap not inlineable";
-     report "inline multi-call inner-leaf rejected"
-       (not (Inline_asm.is_inlineable plan "twocall"))
-       "twocall inlineable despite leaf inners";
+     report "inline depth2 twocall whitelist"
+       (Inline_asm.is_inlineable plan "twocall")
+       "twocall not inlineable with depth2";
+     Unix.putenv "SA_INLINE_DEPTH2" "0";
+     let plan_d2off = Inline_asm.prepare m in
+     let d2off = Inline_asm.is_inlineable plan_d2off "twocall" in
+     Unix.putenv "SA_INLINE_DEPTH2" "1";
+     report "inline depth2 switch" (not d2off)
+       "depth2 switch did not restore inner-leaf gate";
      report "inline multi-call extern-inner whitelist"
        (Inline_asm.is_inlineable plan "quadvoid")
        "quadvoid not inlineable";
@@ -30804,8 +30810,8 @@ let test_inline_single_call () =
      Unix.putenv "SA_INLINE_MULTI_CALL" "1";
      report "inline multi-call switch" (not moff)
        "multi switch did not disable";
-     report "inline multi-call quad inner-leaf rejected"
-       (not (Inline_asm.is_inlineable plan "quad")) "quad inlineable";
+     report "inline depth2 quad whitelist"
+       (Inline_asm.is_inlineable plan "quad") "quad not inlineable";
      report "inline multi-call five-call rejected"
        (not (Inline_asm.is_inlineable plan "fivecall"))
        "fivecall inlineable";
@@ -30816,8 +30822,8 @@ let test_inline_single_call () =
      let asm = Emit_asm.emit_asm m in
      report "inline single-call asm text"
        (not (Util.contains asm "call sa_f_wrap")
-        && Util.contains asm "call sa_f_leaf")
-       "wrap call remains or inner call lost";
+        && not (Util.contains asm "call sa_f_leaf"))
+       "wrap/leaf call remains after depth2";
      Unix.putenv "SA_INLINE_SINGLE_CALL" "0";
      let plan_off = Inline_asm.prepare m in
      let off = Inline_asm.is_inlineable plan_off "wrap" in
