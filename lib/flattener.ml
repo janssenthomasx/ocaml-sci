@@ -812,11 +812,22 @@ let rec parse_value ctx tok ~file ~lineno =
     (* strip a trailing " as TYPE" cast suffix used by typed
        literals in assign/op/call/store positions: [0 as i64] *)
     let tok =
-      let toks = Util.split_ws tok in
-      match toks with
-      | [ v; "as"; _ty ] -> v
-      | [ v; "to"; _ty ] -> v
-      | _ -> tok
+      (* single-token operands (the common case) cannot carry an
+         "as TYPE" suffix; skip the split_ws allocation *)
+      if
+        not
+          (let rec has_ws i =
+             i < String.length tok
+             && (tok.[i] = ' ' || tok.[i] = '\t' || has_ws (i + 1))
+           in
+           has_ws 0)
+      then tok
+      else
+        let toks = Util.split_ws tok in
+        match toks with
+        | [ v; "as"; _ty ] -> v
+        | [ v; "to"; _ty ] -> v
+        | _ -> tok
     in
     parse_value_atom ctx tok ~file ~lineno
   end

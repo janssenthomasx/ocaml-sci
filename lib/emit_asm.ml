@@ -924,36 +924,81 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
      excluded: ownership already transferred to the arena/GC, so
      !p on them is a machine no-op and never recycles the block. *)
   let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+  let value_used : (string, unit) Hashtbl.t = Hashtbl.create 32 in
+  let br_uses : (string, int) Hashtbl.t = Hashtbl.create 32 in
   begin
+    (* one merged prescan (compile perf): definition counts for
+       alloc_roots plus peephole value/br use sets; previously three
+       separate walks over the function body.  A Br cond counts as
+       a value use only via br_uses: fusion leaves the slot
+       unwritten, so a second Br would read an uninitialized slot
+       (string_of_int neg-flag bug, 2026-12-18). *)
     let defs : (string, int) Hashtbl.t = Hashtbl.create 32 in
     let bump_def r =
       Hashtbl.replace defs r
         ((match Hashtbl.find_opt defs r with Some n -> n | None -> 0) + 1)
     in
+    let alloc_dsts = ref [] in
+    let use r = Hashtbl.replace value_used r () in
+    let usev = function Reg r -> use r | _ -> () in
     List.iter (fun prm -> bump_def prm.pname) fsig.params;
     for i = lo to hi - 1 do
       match insts.(i).body with
-      | Alloc { dst; _ } | Load { dst; _ } | Atomic_load { dst; _ }
-      | Atomic_rmw { dst; _ } | Borrow { dst; _ } | Assign { dst; _ }
-      | Op { dst; _ } | Ptr_add { dst; _ } | Try_op { dst; _ }
-      | Raw_cast { dst; _ } | Assume_safe { dst; _ }
-      | Assume_borrow { dst; _ } | Rdtsc dst -> bump_def dst
-      | Cmpxchg { dst; ok; _ } ->
+      | Alloc { dst; size; stack; arena; _ } ->
+          bump_def dst; usev size;
+          if not stack && not arena then alloc_dsts := dst :: !alloc_dsts
+      | Load { dst; base; _ } | Atomic_load { dst; base; _ } ->
+          bump_def dst; use base
+      | Atomic_rmw { dst; base; value; _ } ->
+          bump_def dst; use base; usev value
+      | Borrow { dst; src; _ } -> bump_def dst; use src
+      | Assign { dst; src } -> bump_def dst; usev src
+      | Op { dst; a; b; c; _ } ->
+          bump_def dst; usev a; Option.iter usev b; Option.iter usev c
+      | Ptr_add { dst; base; off; _ } -> bump_def dst; use base; usev off
+      | Try_op { dst; src; _ } -> bump_def dst; use src
+      | Raw_cast { dst; src; _ } | Assume_safe { dst; src; _ }
+      | Assume_borrow { dst; src; _ } -> bump_def dst; use src
+      | Rdtsc dst -> bump_def dst
+      | Cmpxchg { dst; ok; base; expected; new_value; _ } ->
           bump_def dst;
-          (match ok with Some o -> bump_def o | None -> ())
-      | Call { dst = Some d; _ } | Call_indirect { dst = Some d; _ } ->
-          bump_def d
-      | _ -> ()
+          (match ok with Some o -> bump_def o | None -> ());
+          use base; usev expected; usev new_value
+      | Call { dst; args; _ } ->
+          (match dst with Some d -> bump_def d | None -> ());
+          List.iter (fun a -> usev a.aval) args
+      | Call_indirect { dst; fn; args; _ } ->
+          (match dst with Some d -> bump_def d | None -> ());
+          usev fn; List.iter (fun a -> usev a.aval) args
+      | Store { base; value; _ } | Atomic_store { base; value; _ } ->
+          use base; usev value
+      | Br_null { reg; _ } -> use reg
+      | Try_bare src -> use src
+      | Return (Some v) -> usev v
+      | Panic v -> usev v
+      | Panic_msg { code; msg; len; _ } ->
+          usev code; Option.iter usev msg; Option.iter usev len
+      | Transfer { container; value_reg; _ } -> use container; use value_reg
+      | Memcpy { dst; src; n; _ } | Memmove { dst; src; n; _ } ->
+          usev dst; usev src; usev n
+      | Memset { dst; val_byte; n; _ } -> usev dst; usev val_byte; usev n
+      | Va_op { operands; _ } -> List.iter use operands
+      | Br { cond; _ } ->
+          Hashtbl.replace br_uses cond
+            ((match Hashtbl.find_opt br_uses cond with
+              | Some n -> n | None -> 0) + 1)
+      | Release _ | Move_inst _ | Jmp _ | Label _ | Fence _
+      | Early_return | Return None | Native _ -> ()
     done;
-    for i = lo to hi - 1 do
-      match insts.(i).body with
-      | Alloc { dst; stack = false; arena = false; _ }
-        when Hashtbl.find_opt defs dst = Some 1 ->
-          Hashtbl.replace alloc_roots dst ()
-      | _ -> ()
-    done
+    List.iter
+      (fun dst ->
+         if Hashtbl.find_opt defs dst = Some 1 then
+           Hashtbl.replace alloc_roots dst ())
+      !alloc_dsts
   end;
-  let buf = Buffer.create 4096 in
+  let buf =
+    Buffer.create (max 4096 (min 1048576 ((hi - lo) * 40)))
+  in
   let ctx =
     { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None }
   in
@@ -978,49 +1023,6 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
      when it is the register's sole Br: fusion leaves the slot
      unwritten, so a second Br on the same cond would read an
      uninitialized slot (string_of_int neg-flag bug, 2026-12-18). *)
-  let value_used : (string, unit) Hashtbl.t = Hashtbl.create 32 in
-  let br_uses : (string, int) Hashtbl.t = Hashtbl.create 32 in
-  begin
-    let use r = Hashtbl.replace value_used r () in
-    let usev = function Reg r -> use r | _ -> () in
-    for i = lo to hi - 1 do
-      match insts.(i).body with
-      | Alloc { size; _ } -> usev size
-      | Load { base; _ } | Atomic_load { base; _ } -> use base
-      | Store { base; value; _ } | Atomic_store { base; value; _ } ->
-          use base; usev value
-      | Cmpxchg { base; expected; new_value; _ } ->
-          use base; usev expected; usev new_value
-      | Atomic_rmw { base; value; _ } -> use base; usev value
-      | Borrow { src; _ } -> use src
-      | Assign { src; _ } -> usev src
-      | Op { a; b; c; _ } -> usev a; Option.iter usev b; Option.iter usev c
-      | Ptr_add { base; off; _ } -> use base; usev off
-      | Br_null { reg; _ } -> use reg
-      | Call { args; _ } -> List.iter (fun a -> usev a.aval) args
-      | Call_indirect { fn; args; _ } ->
-          usev fn; List.iter (fun a -> usev a.aval) args
-      | Try_op { src; _ } -> use src
-      | Try_bare src -> use src
-      | Return (Some v) -> usev v
-      | Panic v -> usev v
-      | Panic_msg { code; msg; len; _ } ->
-          usev code; Option.iter usev msg; Option.iter usev len
-      | Raw_cast { src; _ } | Assume_safe { src; _ }
-      | Assume_borrow { src; _ } -> use src
-      | Transfer { container; value_reg; _ } -> use container; use value_reg
-      | Memcpy { dst; src; n; _ } | Memmove { dst; src; n; _ } ->
-          usev dst; usev src; usev n
-      | Memset { dst; val_byte; n; _ } -> usev dst; usev val_byte; usev n
-      | Va_op { operands; _ } -> List.iter use operands
-      | Br { cond; _ } ->
-          Hashtbl.replace br_uses cond
-            ((match Hashtbl.find_opt br_uses cond with
-              | Some n -> n | None -> 0) + 1)
-      | Release _ | Move_inst _ | Jmp _ | Label _ | Fence _
-      | Early_return | Return None | Rdtsc _ | Native _ -> ()
-    done
-  end;
   let next_labels j =
     let rec go k acc =
       if k < hi then
