@@ -506,9 +506,15 @@ let strip_macro_param tok =
   done;
   String.sub tok 0 !n
 
-let collect_macros ctx lines =
-  if not (List.exists (fun ln -> starts_word ln.text "[MACRO]") lines) then
-    lines
+(* [known]: prescan verdict from the caller.  Some false = definitely
+   absent, return untouched; Some true = definitely present, skip the
+   exists scan; None = unknown (e.g. @target filtering may have
+   removed the only occurrence), scan as before. *)
+let collect_macros ctx ?known lines =
+  if known = Some false then lines
+  else if known = None
+          && not (List.exists (fun ln -> starts_word ln.text "[MACRO]") lines)
+  then lines
   else
   let out = ref [] in
   let i = ref 0 in
@@ -695,11 +701,15 @@ let register_def ctx ln t =
       trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
         ~msg:"#def requires NAME = expression" ()
 
-let collect_defs ctx lines =
+let collect_defs ctx ?known lines =
   (* no #def anywhere (the ococ common case): return the list
-     untouched instead of trim+rebuild per line *)
-  if not (List.exists (fun ln -> starts_word ln.text "#def") lines) then
-    lines
+     untouched instead of trim+rebuild per line.  [known] as in
+     collect_macros; Some true may still be absent after macro-body
+     removal, the full path below handles that correctly. *)
+  if known = Some false then lines
+  else if known = None
+          && not (List.exists (fun ln -> starts_word ln.text "#def") lines)
+  then lines
   else begin
     let out = ref [] in
     List.iter
@@ -2456,8 +2466,34 @@ let target_marker_of text =
   end
   else None
 
-let materialize_target_native lines =
-  if not (List.exists (fun ln -> target_marker_of ln.text <> None) lines)
+(* One fused prescan (compile perf): materialize/collect_macros/
+   collect_defs each used to exists-scan the whole line list, three
+   full passes in the common no-target/no-macro/no-def unit.  First
+   non-whitespace char dispatch makes most lines a single char test.
+   Verdicts are exact for the list scanned; callers that then filter
+   via @target must downgrade macro/def verdicts to unknown. *)
+type prescan = { has_target : bool; has_macro : bool; has_def : bool }
+
+let prescan_lines lines =
+  let ht = ref false and hm = ref false and hd = ref false in
+  List.iter
+    (fun ln ->
+       if not (!ht && !hm && !hd) then
+         match first_non_ws ln.text with
+         | '@' | '/' ->
+             if not !ht && target_marker_of ln.text <> None then ht := true
+         | '[' ->
+             if not !hm && starts_word ln.text "[MACRO]" then hm := true
+         | '#' ->
+             if not !hd && starts_word ln.text "#def" then hd := true
+         | _ -> ())
+    lines;
+  { has_target = !ht; has_macro = !hm; has_def = !hd }
+
+let materialize_target_native ?known lines =
+  if known = Some false then lines
+  else if known = None
+          && not (List.exists (fun ln -> target_marker_of ln.text <> None) lines)
   then lines
   else begin
   let out = ref [] in
@@ -2829,9 +2865,23 @@ let rec emit_lines ctx ~depth lines =
                       ctx.include_stack <- canon :: ctx.include_stack;
                       (try
                          let inc_lines = collect_file ctx ~sidecar:false canon in
-                         let inc_lines = materialize_target_native inc_lines in
-                         let inc_lines = collect_macros ctx inc_lines in
-                         let inc_lines = collect_defs ctx inc_lines in
+                         let pre = prescan_lines inc_lines in
+                         let inc_lines =
+                           materialize_target_native
+                             ~known:pre.has_target inc_lines
+                         in
+                         let macro_known =
+                           if pre.has_target then None else Some pre.has_macro
+                         in
+                         let def_known =
+                           if pre.has_target then None else Some pre.has_def
+                         in
+                         let inc_lines =
+                           collect_macros ctx ?known:macro_known inc_lines
+                         in
+                         let inc_lines =
+                           collect_defs ctx ?known:def_known inc_lines
+                         in
                          emit_lines ctx ~depth:(depth + 1) inc_lines
                        with exn ->
                          ctx.include_stack <- List.tl ctx.include_stack;
@@ -2968,17 +3018,36 @@ let flatten_lines ~extra_paths root_lines =
       macro_serial = 0;
       sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
-  let root_lines = materialize_target_native root_lines in
+  (* Profile segments are split honestly: collect_macros used to
+     include materialize + check_forbidden.  Now prescan/materialize/
+     forbidden/collect_macros/collect_defs each report only themselves. *)
+  let prof = profile_enabled () in
+  let now () = if prof then Unix.gettimeofday () else 0.0 in
+  let report name t_start lines =
+    if prof then
+      Printf.eprintf "[profile] %s %.3fs lines=%d\n%!" name
+        (Unix.gettimeofday () -. t_start) (List.length lines)
+  in
+  let pre = prescan_lines root_lines in
+  report "prescan" t0 root_lines;
+  let tm0 = now () in
+  let root_lines =
+    materialize_target_native ~known:pre.has_target root_lines
+  in
+  report "materialize" tm0 root_lines;
+  let tf0 = now () in
   List.iter (check_forbidden) root_lines;
-  let after_macros = collect_macros ctx root_lines in
-  if profile_enabled () then
-    Printf.eprintf "[profile] collect_macros %.3fs lines=%d\n%!"
-      (Unix.gettimeofday () -. t0) (List.length after_macros);
-  let td0 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
-  let after_defs = collect_defs ctx after_macros in
-  if profile_enabled () then
-    Printf.eprintf "[profile] collect_defs %.3fs lines=%d\n%!"
-      (Unix.gettimeofday () -. td0) (List.length after_defs);
+  report "forbidden" tf0 root_lines;
+  (* @target filtering may have removed the only macro/#def, so the
+     prescan verdicts are only exact when no target block was present *)
+  let macro_known = if pre.has_target then None else Some pre.has_macro in
+  let def_known = if pre.has_target then None else Some pre.has_def in
+  let tc0 = now () in
+  let after_macros = collect_macros ctx ?known:macro_known root_lines in
+  report "collect_macros" tc0 after_macros;
+  let td0 = now () in
+  let after_defs = collect_defs ctx ?known:def_known after_macros in
+  report "collect_defs" td0 after_defs;
   let t1 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   emit_lines ctx ~depth:0 after_defs;
   if profile_enabled () then
