@@ -430,9 +430,10 @@ let test_frontend () =
     "fn main() -> i32 { let x = 1.0e; return 0; }" "expected";
   expect_sla_error "reject type mismatch"
     "fn main() -> i32 { let x: i32 = true; return x; }" "annotated";
-  expect_sla_error "reject borrow param"
-    "fn f(&x: i32) -> i32 { return x; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 7 subset"
+  expect_run "ref scalar param writeback (unit 21 S2)"
+    "fn f(&x: i32) -> i32 { x = 42; return x; } \
+     fn main() -> i32 { let x = 1; let r = f(&x); return x + r; }"
+    84
 
 (* ------------------------------------------------------------------ *)
 (* Unit 4: @import resolution and format println                      *)
@@ -2688,10 +2689,14 @@ let test_unit11 () =
     "fn f(^a: [int; 2]) -> i32 { return a[0]; } \
      fn main() -> i32 { let a = [1, 2]; return f(^a[0]); }"
     "must be a place";
-  expect_sla_error "reject borrow scalar param"
-    "fn f(^x: i32) -> i32 { return x; } \
+  expect_run "consume scalar param (unit 21 S2)"
+    "fn f(^x: i32) -> i32 { return x + 1; } \
      fn main() -> i32 { let x = 1; return f(^x); }"
-    "borrow parameters of type";
+    2;
+  expect_sla_error "reject consume scalar reuse (unit 21 S2)"
+    "fn f(^x: i32) -> i32 { return x; } \
+     fn main() -> i32 { let x = 1; let r = f(^x); return x + r; }"
+    "moved";
   expect_sla_error "reject borrow expr outside call arg"
     "fn main() -> i32 { let a = [1, 2]; let b = ^a; return b[0]; }"
     "only supported as call arguments";
@@ -2715,10 +2720,10 @@ let test_unit11 () =
   expect_sla_error "reject array-returning main"
     "fn main() -> [int; 2] { return [1, 2]; }"
     "array-returning main";
-  expect_sla_error "reject amp param still"
-    "fn f(&a: [int; 2]) -> i32 { return a[0]; } \
-     fn main() -> i32 { return 0; }"
-    "borrow parameters (&name)"
+  expect_run "ref array param (unit 21 S2)"
+    "fn f(&a: [int; 2]) -> i32 { return a[0] + a[1]; } \
+     fn main() -> i32 { let a = [1, 2]; return f(&a); }"
+    3
 
 let test_unit12 () =
   expect_run_stdout "closure scalar capture"

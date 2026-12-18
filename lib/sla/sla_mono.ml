@@ -202,6 +202,9 @@ let rec resolve_ty ctx subst span ty =
              name name)
       else ty
   | Vec_ty t -> Vec_ty (resolve_ty ctx subst span t)
+  | Box_ty t -> Box_ty (resolve_ty ctx subst span t)
+  | Slice_ty t -> Slice_ty (resolve_ty ctx subst span t)
+  | Ref_ty t -> Ref_ty (resolve_ty ctx subst span t)
   | Iter_ty t -> Iter_ty (resolve_ty ctx subst span t)
   | Closure_ty (ps, r) ->
       Closure_ty
@@ -323,6 +326,9 @@ let rec ov_ty_tag = function
   | Struct_ty name | Enum_ty name ->
       Printf.sprintf "u%d%s" (String.length name) name
   | Vec_ty elem -> "u3Vec_" ^ ov_ty_tag elem
+  | Box_ty elem -> "u3Box_" ^ ov_ty_tag elem
+  | Slice_ty elem -> "s_" ^ ov_ty_tag elem
+  | Ref_ty elem -> "r_" ^ ov_ty_tag elem
   | Iter_ty elem -> "u4Iter_" ^ ov_ty_tag elem
   | Map_ty (kind, key) ->
       let base = match kind with Hash -> "u7HashMap" | Btree -> "u8BTreeMap" in
@@ -377,7 +383,10 @@ let rec ov_ty_name = function
   | Struct_ty n -> n
   | Enum_ty n -> n
   | Vec_ty t -> Printf.sprintf "Vec<%s>" (ov_ty_name t)
+  | Box_ty t -> Printf.sprintf "Box<%s>" (ov_ty_name t)
   | Iter_ty t -> Printf.sprintf "Iter<%s>" (ov_ty_name t)
+  | Slice_ty t -> Printf.sprintf "&[%s]" (ov_ty_name t)
+  | Ref_ty t -> Printf.sprintf "&%s" (ov_ty_name t)
   | Map_ty (Hash, _) -> "HashMap<...>"
   | Map_ty (Btree, _) -> "BTreeMap<...>"
   | Set_ty (Hash, _) -> "HashSet<...>"
@@ -482,6 +491,14 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
   | Call ("va_next_f64", _) -> Some (Prim Sa_types.F64)
   | Call ("va_next_ptr", _) -> Some Raw_ptr
   | Call ("stack_alloc", _) -> Some Raw_ptr
+  | Call ("PTR_NULL", _) -> Some Raw_ptr
+  | Call ("PTR_READ_U64", _) -> Some (Prim Sa_types.U64)
+  | Call ("PTR_READ_U8", _) -> Some (Prim Sa_types.U8)
+  | Call ("PTR_BYTE_ADD", _) -> Some Raw_ptr
+  | Call ("PTR_BYTE_AT", _) -> Some (Prim Sa_types.U8)
+  | Call ("STR_PTR", _) -> Some Raw_ptr
+  | Call ("STR_LEN", _) -> Some (Prim Sa_types.U64)
+  | Call ("VEC_AS_PTR", _) -> Some Raw_ptr
   | Call (name, args) ->
       (match List.assoc_opt name env with
        | Some (Closure_ty _) -> closure_result_ty ctx subst env name args
@@ -525,10 +542,26 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
        | _ -> None)
   | Method_call (recv, mname, args) ->
       infer_method_ty ctx subst env e recv mname args
-  | Assoc_call (tname, mname, _) ->
+  | Assoc_call (tname, mname, args) ->
       (match Hashtbl.find_opt ctx.methods (tname, mname) with
        | Some (f, _) -> Some f.ret_ty
-       | None -> None)
+       | None ->
+           (* Builtin [Box] (unit 21 S2a2), only when no user
+              type named [Box] claims the name. *)
+           if
+             tname = "Box"
+             && not (Hashtbl.mem ctx.gstructs "Box")
+             && not (Hashtbl.mem ctx.plain_structs "Box")
+             && not (Hashtbl.mem ctx.plain_enums "Box")
+           then
+             (match (mname, args) with
+              | "new", [ v ] ->
+                  (match infer_ty ctx subst env v with
+                   | Some elem -> Some (Box_ty elem)
+                   | None -> None)
+              | "into_raw", [ _ ] -> Some (Prim Sa_types.U64)
+              | _ -> None)
+           else None)
   | Binary (op, a, b) ->
       (match op with
        | Eq | Ne | Lt | Le | Gt | Ge | And | Or -> Some (Prim Sa_types.I1)
@@ -543,6 +576,10 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
   | Unary (Not, _) -> Some (Prim Sa_types.I1)
   | Unary (_, e') -> infer_ty ctx subst env e'
   | Borrow e' -> infer_ty ctx subst env e'
+  | Ref e' ->
+      (match infer_ty ctx subst env e' with
+       | Some t -> Some (Ref_ty t)
+       | None -> None)
   | If_expr (_, then_b, else_b) ->
       (match block_tail_ty ctx subst env then_b with
        | Some _ as t -> t
@@ -1049,6 +1086,15 @@ and unify ctx span fname subst_ref pat aty (a : expr) =
                 "argument to generic function '%s' has type %s, \
                  expected a Vec"
                 fname (ty_name_of aty)))
+  | Box_ty p ->
+      (match aty with
+       | Box_ty at -> unify ctx span fname subst_ref p at a
+       | _ ->
+           err span
+             (Printf.sprintf
+                "argument to generic function '%s' has type %s, \
+                 expected a Box"
+                fname (ty_name_of aty)))
   | Closure_ty _ ->
       err span
         (Printf.sprintf
@@ -1080,6 +1126,9 @@ and ty_name_of = function
   | Struct_ty n -> n
   | Enum_ty n -> n
   | Vec_ty t -> Printf.sprintf "Vec<%s>" (ty_name_of t)
+  | Box_ty t -> Printf.sprintf "Box<%s>" (ty_name_of t)
+  | Slice_ty t -> Printf.sprintf "&[%s]" (ty_name_of t)
+  | Ref_ty t -> Printf.sprintf "&%s" (ty_name_of t)
   | Iter_ty t -> Printf.sprintf "Iter<%s>" (ty_name_of t)
   | Map_ty _ -> "HashMap<...>"
   | Set_ty _ -> "HashSet<...>"
@@ -1521,6 +1570,8 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       mk (Unary (op, rewrite_expr ctx subst env ~expected:None e'))
   | Borrow e' ->
       mk (Borrow (rewrite_expr ctx subst env ~expected:None e'))
+  | Ref e' ->
+      mk (Ref (rewrite_expr ctx subst env ~expected:None e'))
   | Cast (e', ty) ->
       mk
         (Cast
@@ -2457,7 +2508,7 @@ let make_ctx (prog : program) ~validate =
                     params =
                       (if has_self then
                          { pname = "self"; pty = self_ty;
-                           pborrow = false }
+                           pborrow = false; pref = false }
                          :: params
                        else params);
                     ret_ty }

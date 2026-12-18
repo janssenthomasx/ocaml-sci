@@ -155,10 +155,167 @@ let extern_decl_of_line span line =
       end
   end
 
+(* Each seeded extern needs its own span start: monomorphization
+   keys function output names by [fspan.start], so decls sharing
+   the import span would collide and rename onto one another.
+   Diagnostics still point at the import line. *)
+let distinct_spans span decls =
+  List.mapi
+    (fun i d ->
+       match d with
+       | Func f ->
+           Func
+             { f with
+               fspan =
+                 { span with
+                   Sla_error.start = span.Sla_error.start + i;
+                   stop = span.Sla_error.stop + i } }
+       | d -> d)
+    decls
+
 let expand_sai span path =
   let src = read_file path in
   String.split_on_char '\n' src
   |> List.filter_map (extern_decl_of_line span)
+  |> distinct_spans span
+
+(* Modelled [sa_std] [.sai] surfaces (unit 21 slice S2): the
+   referee corpus imports these paths but the [.sai] files live
+   in the sci stdlib tree, not beside the corpus, so resolution
+   on disk fails.  Like the surfaces the lowering already models
+   as builtins, the used extern signatures are seeded here from
+   the canonical sci [.sai] files (signatures copied verbatim;
+   only symbols the wrap modules actually call).  Seeding goes
+   through [extern_decl_of_line] so SA borrow markers map to
+   the plain pointer the SLA subset passes by value. *)
+let modelled_sai : (string * string list) list =
+  [ ( "sa_std/math.sai",
+      [ "@extern sa_math_floor(x: f64) -> f64";
+        "@extern sa_math_ceil(x: f64) -> f64";
+        "@extern sa_math_sqrt(x: f64) -> f64";
+        "@extern sa_math_sin(x: f64) -> f64";
+        "@extern sa_math_cos(x: f64) -> f64";
+        "@extern sa_math_pow(base: f64, exp: f64) -> f64";
+        "@extern sa_math_random() -> f64" ] );
+    ( "sa_std/num.sai",
+      [ "@extern sa_num_add_checked(a: i64, b: i64) -> i64";
+        "@extern sa_num_sub_checked(a: i64, b: i64) -> i64";
+        "@extern sa_num_mul_checked(a: i64, b: i64) -> i64" ] );
+    ( "sa_std/modstate.sai",
+      [ "@extern sa_modstate_get_u64(key: u64) -> u64";
+        "@extern sa_modstate_set_u64(key: u64, value: u64) -> i32" ]
+    );
+    ("sa_std/ts_host.sai", [ "@extern sa_host_is_bun() -> i32" ]);
+    ( "sa_std/io/print.sai",
+      [ "@extern sa_print_bytes(&msg: ptr, len: u64) -> void" ] );
+    (* Wrap surfaces (unit 21 slice S2): signatures mirror the
+       [sla_std/wrap] wrappers 1:1 (a [&name: T] wrapper
+       parameter is the extern's [name: &T] out-parameter, a
+       [^name] wrapper parameter is a plain extern value, and
+       a slice-returning buffer-data wrapper calls an extern
+       returning the raw buffer pointer). *)
+    ( "sa_std/fmt.sai",
+      [ "@extern sa_fmt_i64(value: i64, base: u32) -> u64";
+        "@extern sa_fmt_u64(value: u64, base: u32) -> u64";
+        "@extern sa_fmt_f64(value: f64, precision: u32) -> u64";
+        "@extern sa_fmt_bool(value: i1) -> u64";
+        "@extern sa_fmt_bytes(buf: ptr, len: u64) -> u64";
+        "@extern sa_fmt_i64_into(value: i64, base: u32, out: ptr, out_cap: u64, out_len: &u64) -> i32";
+        "@extern sa_fmt_u64_into(value: u64, base: u32, out: ptr, out_cap: u64, out_len: &u64) -> i32";
+        "@extern sa_fmt_f64_into(value: f64, precision: u32, out: ptr, out_cap: u64, out_len: &u64) -> i32";
+        "@extern sa_fmt_bool_into(value: i1, out: ptr, out_cap: u64, out_len: &u64) -> i32";
+        "@extern sa_fmt_bytes_into(buf: ptr, len: u64, out: ptr, out_cap: u64, out_len: &u64) -> i32";
+        "@extern sa_fmt_buffer_data(buffer: u64) -> ptr";
+        "@extern sa_fmt_buffer_len(buffer: u64) -> u64";
+        "@extern sa_fmt_buffer_write_to(buffer: u64, writer: u64) -> i32";
+        "@extern sa_fmt_buffer_free(buffer: u64) -> i32";
+        "@extern sa_mem_free(ptr: ptr) -> void" ] );
+    ( "sa_std/env.sai",
+      [ "@extern sa_env_get(key: ptr, key_len: u64) -> u64";
+        "@extern sa_env_has(key: ptr, key_len: u64) -> i32";
+        "@extern sa_env_set_var(key: ptr, key_len: u64, value: ptr, value_len: u64) -> i32";
+        "@extern sa_env_remove_var(key: ptr, key_len: u64) -> i32";
+        "@extern sa_env_current_dir() -> u64";
+        "@extern sa_env_set_current_dir(path: ptr, path_len: u64) -> i32";
+        "@extern sa_env_temp_dir() -> u64";
+        "@extern sa_env_current_exe() -> u64";
+        "@extern sa_env_home_dir() -> u64";
+        "@extern sa_env_args_json() -> u64";
+        "@extern sa_env_argc() -> u64";
+        "@extern sa_env_vars_json() -> u64";
+        "@extern sa_env_split_paths_json(path_list: ptr, path_list_len: u64) -> u64";
+        "@extern sa_env_join_paths_json(paths_json: ptr, paths_json_len: u64) -> u64";
+        "@extern sa_env_xdg_data_home_dir() -> u64";
+        "@extern sa_env_xdg_config_home_dir() -> u64";
+        "@extern sa_env_xdg_state_home_dir() -> u64";
+        "@extern sa_env_xdg_cache_home_dir() -> u64";
+        "@extern sa_env_xdg_data_dirs() -> u64";
+        "@extern sa_env_xdg_config_dirs() -> u64";
+        "@extern sa_env_buffer_data(buffer: u64) -> ptr";
+        "@extern sa_env_buffer_len(buffer: u64) -> u64";
+        "@extern sa_env_buffer_free(buffer: u64) -> i32" ] );
+    ( "sa_std/io.sai",
+      [ "@extern sa_io_stdin() -> u64";
+        "@extern sa_io_stdout() -> u64";
+        "@extern sa_io_stderr() -> u64";
+        "@extern sa_std_println(msg: ptr, len: u64) -> i32!";
+        "@extern sa_io_read_line(handle: u64, max_bytes: u64, out_handle: &u64) -> i32";
+        "@extern sa_io_read(handle: u64, buf: &u8, cap: u64, out_read: &u64) -> i32";
+        "@extern sa_io_read_exact(handle: u64, buf: ptr, len: u64) -> i32";
+        "@extern sa_io_write(handle: u64, buf: ptr, len: u64, out_written: &u64) -> i32";
+        "@extern sa_io_write_all(handle: u64, buf: ptr, len: u64) -> i32";
+        "@extern sa_io_flush(handle: u64) -> i32";
+        "@extern sa_io_close(handle: u64) -> i32";
+        "@extern sa_io_buffer_data(buffer: u64) -> ptr";
+        "@extern sa_io_buffer_len(buffer: u64) -> u64";
+        "@extern sa_io_buffer_free(buffer: u64) -> i32";
+        "@extern sa_print_bytes(msg: ptr, len: u64) -> void" ] );
+    ( "sa_std/text/regex.sai",
+      [ "@extern sa_regex_compile(pattern: ptr, pattern_len: u64, cflags: i32) -> u64";
+        "@extern sa_regex_match(regex: u64, text: ptr, text_len: u64) -> u64";
+        "@extern sa_regex_group_ptr(match_v: u64, group_idx: u32) -> ptr";
+        "@extern sa_regex_group_len(match_v: u64, group_idx: u32) -> u64";
+        "@extern sa_regex_group_start(match_v: u64, group_idx: u32) -> u64";
+        "@extern sa_regex_group_count(regex: u64) -> u64";
+        "@extern sa_regex_free(regex: u64) -> i32!";
+        "@extern sa_regex_match_free(match_v: u64) -> i32!";
+        "@extern sa_regex_match_all(regex: u64, text: ptr, text_len: u64) -> u64";
+        "@extern sa_regex_match_list_count(list: u64) -> u64";
+        "@extern sa_regex_match_list_at(list: u64, index: u64) -> u64";
+        "@extern sa_regex_match_list_free(list: u64) -> i32!";
+        "@extern sa_regex_replace(regex: u64, text: ptr, text_len: u64, replacement: ptr, replacement_len: u64) -> u64";
+        "@extern sa_regex_replace_all(regex: u64, text: ptr, text_len: u64, replacement: ptr, replacement_len: u64) -> u64";
+        "@extern sa_regex_buffer_data(buffer: u64) -> ptr";
+        "@extern sa_regex_buffer_len(buffer: u64) -> u64";
+        "@extern sa_regex_buffer_free(buffer: u64) -> i32!";
+        "@extern sa_regex_split(regex: u64, text: ptr, text_len: u64, limit: u64) -> u64";
+        "@extern sa_regex_split_count(list: u64) -> u64";
+        "@extern sa_regex_split_ptr(list: u64, index: u64) -> ptr";
+        "@extern sa_regex_split_len(list: u64, index: u64) -> u64";
+        "@extern sa_regex_split_free(list: u64) -> i32!" ] );
+    ( "sa_std/thread.sai",
+      [ "@extern pthread_spawn(entry: ptr, arg: ptr) -> i32";
+        "@extern pthread_spawn_detached(entry: ptr, arg: ptr) -> i32";
+        "@extern sa_pthread_join(handle: i32, out: ptr) -> i32";
+        "@extern pthread_drop(handle: i32) -> void";
+        "@extern sa_thread_current_id() -> u64";
+        "@extern sa_thread_yield_now() -> i32";
+        "@extern sa_thread_as_pthread_t(handle: i32, out_raw: &u64) -> i32";
+        "@extern sa_thread_into_pthread_t(handle: i32, out_raw: &u64) -> i32";
+        "@extern sa_thread_raw_pthread_join(raw: u64, out: ptr) -> i32" ] );
+    ( "sa_std/testing/assert.sai",
+      [ "@extern sa_assert_eq_i64(actual: i64, expected: i64, code: i32) -> void";
+        "@extern sa_assert_eq_i64_at(actual: i64, expected: i64, code: i32, file: ptr, file_len: u64, line: u32, col: u32) -> void";
+        "@extern sa_test_debug_i64(name: ptr, name_len: u64, value: i64) -> void";
+        "@extern sa_test_fallible_i32_value(value: i32) -> i32!" ] ) ]
+
+let expand_modelled_sai span path =
+  match List.assoc_opt path modelled_sai with
+  | None -> None
+  | Some lines ->
+      Some
+        (List.filter_map (extern_decl_of_line span) lines
+        |> distinct_spans span)
 
 (* [@import] paths named by a token stream, with the span of
    the [@] token for diagnostics. *)
@@ -289,7 +446,16 @@ let expand_source ~dir src : program =
             Hashtbl.add spliced key ();
             expand_sai span file
           end
-      | None -> [ Import (path, span) ]
+      | None -> (
+          match expand_modelled_sai span path with
+          | Some decls ->
+              let key = "modelled:" ^ path in
+              if Hashtbl.mem spliced key then []
+              else begin
+                Hashtbl.add spliced key ();
+                decls
+              end
+          | None -> [ Import (path, span) ])
     end
     else if has_suffix path ".sal" then begin
       match resolve ~dir path with

@@ -73,6 +73,24 @@ type ty =
       (* type variable (unit 13): only inside a generic
          function/struct template; monomorphization
          substitutes it away before lowering *)
+  | Slice_ty of ty
+      (* borrowed byte slice [&[T]] / [&[T][owner]] (unit 21
+         slice S2): a non-owning (ptr, len) pair view, produced
+         by the [__slice_view] intrinsic and returned by the
+         wrap buffer-data accessors.  The owner annotation is
+         a provenance note only in this subset. *)
+  | Ref_ty of ty
+      (* borrow type [&T] in parameter position (unit 21 slice
+         S2); parameter parsing unwraps it into a [pref]
+         parameter, so it never reaches lowering as a value
+         type. *)
+  | Box_ty of ty
+      (* heap box [Box<T>] (unit 21 S2a2): an owning single
+         [alloc] block whose payload sits at offset +0 (the
+         canonical [Box_value] slot, sa_std/core/box.sal).
+         The value is the alloc-base register, size 8 /
+         align 8 like a raw ptr; [Box::into_raw] consumes the
+         binding and yields the base as a [u64]. *)
   | Generic_ty of string * ty list
       (* generic type application [Name<args>] (unit 13):
          a declared generic struct, or the builtin
@@ -124,6 +142,11 @@ and expr_desc =
   | Cast of expr * ty
       (* [e as T] numeric cast (unit 8; the referee corpus
          casts [len(...)] results and indices) *)
+  | Ref of expr
+      (* [&place] borrow argument (unit 21 slice S2): the
+         address of a place, passed to a [&] parameter or an
+         extern out-parameter; the callee's writes through it
+         are caller-visible and the place is not consumed. *)
   | Borrow of expr
       (* [^place] borrow argument (unit 11); only supported
          in call-argument position against a [^] parameter.
@@ -227,11 +250,15 @@ and stmt_desc =
 
 and block = { stmts : stmt list; tail : expr option }
 
-type param = { pname : string; pty : ty; pborrow : bool }
+type param = { pname : string; pty : ty; pborrow : bool; pref : bool }
 (* [pborrow] marks a [^name] borrow parameter (unit 11): the
    callee receives the caller's home pointer without the
    entry copy plain aggregate/Vec parameters make, so writes
-   through it are caller-visible. *)
+   through it are caller-visible.  [pref] marks an [&name] /
+   [name: &T] borrow parameter (unit 21 slice S2): the callee
+   receives the address of the caller's place (a home for
+   aggregates, a slot pointer for scalars) and reads/writes
+   through it without consuming the place. *)
 
 type func_decl = {
   fname : string;
@@ -326,6 +353,9 @@ let rec ty_mangle = function
   | Struct_ty name -> name
   | Enum_ty name -> name
   | Vec_ty elem -> "vec_" ^ ty_mangle elem
+  | Slice_ty elem -> "slice_" ^ ty_mangle elem
+  | Box_ty elem -> "box_" ^ ty_mangle elem
+  | Ref_ty elem -> "ref_" ^ ty_mangle elem
   | Iter_ty elem -> "iter_" ^ ty_mangle elem
   | Map_ty _ -> "map"
   | Set_ty _ -> "set"

@@ -1348,6 +1348,86 @@ hollow-body sentinel — and 17 diagnostic-only changes
 925/925 pass with an identical passing set, 0
 test-failures.
 
+Unit 21 slice S2: import52 slice 2 — sla_std wrap
+surfaces, borrow/slice/fallible, Box.
+
+Base: `14ff5e1` (S1c2, muse-booked). Scope (muse 63908): the 11
+`sla_std/wrap` smoke files plus `extern_probe_mem_free`; the F1 negative
+`neg_fallible_result_discarded_wrap` must stay rejected.
+
+S2a1 — i1 and modelled .sai extern surfaces:
+
+- `i1` primitive type in the parser.
+- Modelled `.sai` extern surface table for math / num / modstate /
+  ts_host / print in `sla_import`, with seeded-span independence;
+  `resolved_imports` covers the four import paths and print-extern
+  deduplication in `sla_lower`.
+- Probes: the 5 wrap targets (math, num, modstate, ts_host, print)
+  pass; `test_sla` 742/0 at this step (reported sent63950).
+
+S2a2 — borrow, slice, fallible, Box:
+
+- Borrow/slice surface: `Slice_ty` / `Ref_ty` / `Ref` in the AST,
+  parsing for `&place`, `&name`, `name:&T`, `&[u8][owner]`, pref
+  parameters, `__slice_view` and slice indexing in mono/lower, pref
+  slot write-back.
+- Fallible surface: `T!` return materialization and bare-drop
+  rejection, covering the assert / io / env / fmt / regex / thread
+  wrap surfaces. The discarded-fallible negative stays rejected.
+- Box modelling (mirror of the Vec native modelling, semantics from
+  sci `sa_std/core/memory/raw.sa`, `Box_value=+0`): `Box_ty`,
+  `Box::new` (alloc 8, store value at +0), `Box::into_raw` (base as
+  u64, castable `(raw as ptr)`), `PTR_NULL`, `PTR_READ_U64`,
+  `sa_std/core/box.sa` in `resolved_imports`. `extern_probe_mem_free`
+  passes, including the second roundtrip after `sla_mem_free(^p)`.
+- Scalar `^` marking fix (sent64175), verified by the full
+  `test_sla` rerun 743/0/0.
+
+Arm F cand-only fixes (2, both fixed before the gates)
+
+1. `neg_fallible_sugar_param`: `T!` sugar in parameter position was
+   accepted; the parser now rejects it loudly.
+2. `test_error_view_args_copy_read_move_hazard`: borrowing a root and
+   by-value moving a Vec field of the same root in one call was
+   accepted; `lower_user_call` now raises `error.BorrowConflict` for
+   a same-root owned-field place moved by value (Copy reads exempt).
+
+Gates (htch-runtime, OCaml 4.14.1 / dune 3.14.0, tree 14ff5e1+dirty6, 2401+/65-)
+
+| gate | result |
+|---|---|
+| build | RC 0 |
+| test_sla | 743 passed / 0 failed / 0 skipped, RC 0 |
+| test_sci | 558 passed / 0 failed / 0 skipped, RC 0 (baseline-identical) |
+| scan | 925/925, TESTFAIL 0, RC 0 |
+| Arm F | 1118 files RC 0; F1 reject-ok 196, TRIAGE 1 |
+
+Arm F versus the S1c2r baseline, recomputed per relative path (the
+driver's own ledger-diff keyed on file/name/path and was unusable):
+pass 205 -> 245 (+40 reject->pass), reject 683 -> 643, reject-ok
+196 -> 196, TRIAGE 1 -> 1 (`hollow_body_sentinel`, no main,
+pre-existing), deferred 33 -> 33. Regressions pass->nonpass: 0;
+reject-ok lost: 0; 266 files keep verdict/rc with the diagnostic
+advanced to the next blocker.
+
+The 40 new passes: the 11 wrap smokes (assert, env, fmt, io, math,
+modstate, num, print, regex, thread, ts_host), `extern_probe_mem_free`,
+and 28 files previously blocked on "borrow types (&T) is not in the
+sla unit 7 subset" (borrow_vec_field_call_arg, view_args_copy_read x4,
+vec_index_assign family, text_vecindex temp-retire family, field-move
+cleanup family, and peers; full list in
+`unit21-s2a2-verdict.txt`).
+
+Residual limits (carried, not hidden):
+
+- `from_raw` / `unsafe` / `!restored` are not modelled yet.
+- Box drop is leak-style, following the Vec precedent.
+- Adding `box.sa` to `resolved_imports` changes the
+  unresolved-import diagnostic text; classified in the ledger diff.
+
+Evidence: `ocaml-sci-sla-59527-logs/unit21-s2a2-{verdict.txt,ledger-diff.txt,gates-*.log,gates-armf.jsonl}`,
+final gates report sent64298.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at

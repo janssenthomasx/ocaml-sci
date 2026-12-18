@@ -100,6 +100,7 @@ let decode_string st raw =
   Buffer.contents buf
 
 let prim_of_name = function
+  | "i1" -> Some Sa_types.I1
   | "i8" -> Some Sa_types.I8 | "i16" -> Some Sa_types.I16
   | "i32" -> Some Sa_types.I32
   | "i64" | "int" | "isize" -> Some Sa_types.I64
@@ -151,16 +152,57 @@ let expect_gt st what =
         (Printf.sprintf "expected '>' after %s, found %s" what
            (Sla_lexer.describe (cur st)))
 
-let rec parse_ty st =
+let rec parse_ty ?(sugar_ok = true) st =
+  let ty = parse_ty_primary ~sugar_ok st in
+  (* Fallible sugar [T!] (unit 21 slice S2): [Result<T, i32>].
+     The sugar exists only in return position: in parameter
+     position it would claim a calling convention the ABI
+     does not have, so it is rejected loudly there
+     (referee neg_fallible_sugar_param). *)
   match kind st with
+  | Sla_lexer.Symbol Sla_lexer.Bang ->
+      if not sugar_ok then
+        err st
+          "fallible sugar (T!) in parameter position is not in \
+           the sla unit 21 subset (the sugar exists only in \
+           return position; write Result<T, i32> for a fallible \
+           parameter)";
+      advance st;
+      Generic_ty ("Result", [ ty; Prim Sa_types.I32 ])
+  | _ -> ty
+
+and parse_ty_primary ?(sugar_ok = true) st =
+  match kind st with
+  | Sla_lexer.Ident "Box"
+    when not (List.mem "Box" st.struct_names) ->
+      (* Builtin [Box<T>] (unit 21 S2a2); a user-declared
+         generic struct named [Box] keeps the generic-struct
+         route below. *)
+      advance st;
+      (match kind st with
+       | Sla_lexer.Symbol Sla_lexer.Less_than ->
+           advance st;
+           let elem = parse_ty ~sugar_ok st in
+           expect_gt st "Box element type";
+           Box_ty elem
+       | _ ->
+           err st
+             "bare 'Box' without an element type is not in the \
+              sla unit 21 subset (write Box<T>)")
   | Sla_lexer.Ident "Vec" ->
       advance st;
       (match kind st with
        | Sla_lexer.Symbol Sla_lexer.Less_than ->
            advance st;
-           let elem = parse_ty st in
+           let elem = parse_ty ~sugar_ok st in
            expect_gt st "Vec element type";
            Vec_ty elem
+       | Sla_lexer.Symbol Sla_lexer.Bang ->
+           (* Bare [Vec!] (the fallible ABI fixture): keep a
+              placeholder element so the fallible payload gate
+              can reject it at the extern declaration with its
+              own diagnostic. *)
+           Vec_ty (Prim Sa_types.I64)
        | _ ->
            err st
              "bare 'Vec' without an element type is not in the \
@@ -180,7 +222,7 @@ let rec parse_ty st =
                     || name = "Option" || name = "Result"
                   then begin
                     advance st;
-                    let args = parse_ty_args st in
+                    let args = parse_ty_args ~sugar_ok st in
                     expect_gt st
                       (Printf.sprintf "%s type arguments" name);
                     Generic_ty (name, args)
@@ -217,7 +259,7 @@ let rec parse_ty st =
                     primitive name (including [ptr]/[string]) is
                     the primitive element type. *)
                  advance st; Prim t
-             | None -> parse_ty st)
+             | None -> parse_ty ~sugar_ok st)
         | Sla_lexer.Symbol Sla_lexer.L_bracket ->
             unsupported st "nested array types ([[T; N]; M])"
         | _ ->
@@ -230,16 +272,31 @@ let rec parse_ty st =
       expect_sym st Sla_lexer.R_bracket "']' after array type";
       Array_ty (elem, n)
   | Sla_lexer.Symbol Sla_lexer.Ampersand ->
-      unsupported st "borrow types (&T)"
+      advance st;
+      (match kind st with
+       | Sla_lexer.Symbol Sla_lexer.L_bracket ->
+           (* Slice type [&[T]] / [&[T][owner]] (unit 21 S2). *)
+           advance st;
+           let elem = parse_ty ~sugar_ok st in
+           expect_sym st Sla_lexer.R_bracket "']' after slice element type";
+           (match kind st with
+            | Sla_lexer.Symbol Sla_lexer.L_bracket ->
+                advance st;
+                ignore (expect_ident st "a slice owner name");
+                expect_sym st Sla_lexer.R_bracket
+                  "']' after slice owner"
+            | _ -> ());
+           Slice_ty elem
+       | _ -> Ref_ty (parse_ty ~sugar_ok st))
   | _ ->
       err st
         (Printf.sprintf "expected a type, found %s"
            (Sla_lexer.describe (cur st)))
 
-and parse_ty_args st =
-  let first = parse_ty st in
+and parse_ty_args ?(sugar_ok = true) st =
+  let first = parse_ty ~sugar_ok st in
   let rec rest acc =
-    if accept_sym st Sla_lexer.Comma then rest (parse_ty st :: acc)
+    if accept_sym st Sla_lexer.Comma then rest (parse_ty ~sugar_ok st :: acc)
     else List.rev acc
   in
   rest [ first ]
@@ -359,7 +416,11 @@ and parse_unary st =
       advance st;
       { edesc = Borrow (parse_postfix st); espan = sp }
   | Sla_lexer.Symbol Sla_lexer.Ampersand ->
-      unsupported st "borrow expressions (&x)"
+      (* [&place] borrow argument (unit 21 slice S2); lowering
+         only supports it as a call argument against an [&]
+         parameter or an extern out-parameter. *)
+      advance st;
+      { edesc = Ref (parse_postfix st); espan = sp }
   | _ -> parse_postfix st
 
 and parse_postfix st =
@@ -1285,14 +1346,15 @@ let parse_param_list st =
                     "the variadic marker '...' must be the last \
                      parameter")
          | _ ->
-             let pborrow =
+             let (pborrow, pref0) =
                match kind st with
                | Sla_lexer.Symbol Sla_lexer.Ampersand ->
-                   unsupported st "borrow parameters (&name)"
+                   advance st;
+                   (false, true)
                | Sla_lexer.Symbol Sla_lexer.Caret ->
                    advance st;
-                   true
-               | _ -> false
+                   (true, false)
+               | _ -> (false, false)
              in
              let pname = expect_ident st "a parameter name" in
              expect_sym st Sla_lexer.Colon "':'";
@@ -1311,8 +1373,13 @@ let parse_param_list st =
                          "the variadic marker '...' must be the \
                           last parameter")
               | _ ->
-                  let pty = parse_ty st in
-                  params := { pname; pty; pborrow } :: !params;
+                  let pty = parse_ty ~sugar_ok:false st in
+                  let (pty, pref) =
+                    match pty with
+                    | Ref_ty t -> (t, true)
+                    | t -> (t, pref0)
+                  in
+                  params := { pname; pty; pborrow; pref } :: !params;
                   if accept_sym st Sla_lexer.Comma then
                     (match kind st with
                      | Sla_lexer.Symbol Sla_lexer.R_paren -> ()

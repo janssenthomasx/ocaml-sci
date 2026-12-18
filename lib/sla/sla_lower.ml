@@ -185,6 +185,34 @@ type ctx = {
   (* borrow ([^]) parameter names of the function currently
      being lowered (unit 11); cleared at each function entry *)
   borrow_params : (string, unit) Hashtbl.t;
+  (* unit 21 slice S2: [&] (pref) parameter names of the
+     function currently being lowered; cleared at each entry *)
+  ref_params : (string, unit) Hashtbl.t;
+  (* unit 21 slice S2: register -> pointee type for pref
+     parameters whose SA register is a pointer to the caller's
+     slot (scalar, string and slice pref parameters; aggregate,
+     Vec and array pref parameters bind the caller's home
+     directly and need no entry).  Reads load through the
+     pointer, assignments store through it. *)
+  ref_slots : (string, ty) Hashtbl.t;
+  (* unit 21 slice S2: pair-pointer operand text -> (ptr, len)
+     written back by a pref call argument after the call, for
+     string/slice bindings whose env register is the pair
+     pointer text itself and cannot be rebound from inside
+     [lower_arg].  Consulted by [string_operand] and
+     [slice_pair] before the stale pair. *)
+  pair_writeback : (string, string * string) Hashtbl.t;
+  (* unit 21 slice S2: registers that are 16-byte (ptr, len)
+     pair homes rather than pair pointers (slice branch-join
+     result slots); pair consumers load through them. *)
+  slice_homes : (string, unit) Hashtbl.t;
+  (* unit 21 slice S2: pref-argument write-backs and
+     out-of-bounds miss labels registered while lowering call
+     arguments, drained by [lower_user_call] right after the
+     call instruction (write-backs on the hit path, then the
+     miss labels panic 87). *)
+  mutable pending_writebacks : (unit -> unit) list;
+  mutable pending_miss : string list;
   va_cursors : (string, string) Hashtbl.t;
       (* variadic parameter name -> cursor home register
          (unit 21 S1c2); set for the current function only *)
@@ -270,6 +298,9 @@ let rec ty_name = function
   | Struct_ty name -> name
   | Enum_ty name -> name
   | Vec_ty elem -> Printf.sprintf "Vec<%s>" (ty_name elem)
+  | Box_ty elem -> Printf.sprintf "Box<%s>" (ty_name elem)
+  | Slice_ty elem -> Printf.sprintf "&[%s]" (ty_name elem)
+  | Ref_ty elem -> Printf.sprintf "&%s" (ty_name elem)
   | Iter_ty elem -> Printf.sprintf "Iter<%s>" (ty_name elem)
   | Map_ty (kind, key) ->
       Printf.sprintf "%s<%s, i32>" (coll_kind_name true kind)
@@ -291,6 +322,99 @@ let is_aggregate_ty = function
   | _ -> false
 
 let is_vec_ty = function Vec_ty _ -> true | _ -> false
+
+let is_slice_ty = function Slice_ty _ -> true | _ -> false
+
+(* Box payload types in this subset (unit 21 S2a2): scalar
+   payloads stored in the canonical 8-byte [Box_value] slot
+   at offset +0 — integers and bool widened to the full slot
+   (the canonical [BOX_NEW] stores [as u64]), [f64] bits, and
+   raw pointers.  String (pair) and aggregate payloads stay
+   loud rejections until a later slice models their slots. *)
+let box_check_elem span elem =
+  match elem with
+  | Prim t when is_integer_ty t || t = Sa_types.I1 || t = Sa_types.F64 -> ()
+  | Raw_ptr -> ()
+  | Prim Sa_types.Ptr ->
+      err span
+        "Box<string> is not in the sla unit 21 subset (string \
+         payloads are a later slice)"
+  | Prim t ->
+      err span
+        (Printf.sprintf
+           "Box<%s> is not in the sla unit 21 subset (integer/\
+            bool/f64 and raw ptr payloads only)"
+           (prim_name t))
+  | _ ->
+      err span
+        (Printf.sprintf
+           "Box<%s> is not in the sla unit 21 subset (scalar \
+            payloads only; aggregate payloads are a later slice)"
+           (ty_name elem))
+
+(* Normalise a parameter whose type still carries the [&T]
+   borrow spelling (unit 21 slice S2): the parser unwraps it
+   into a [pref] parameter, but a generic instantiation can
+   substitute a [Ref_ty] into a parameter position after
+   parsing, so lowering normalises again at its boundaries. *)
+let norm_param (p : param) : param =
+  match p.pty with
+  | Ref_ty t -> { p with pty = t; pref = true }
+  | _ -> p
+
+(* Slice element types in this subset (unit 21 slice S2):
+   primitives (the view indexes raw memory at the element
+   width), raw pointers, and declared struct/enum/Vec
+   elements (the view aliases their slots).  Nested slices,
+   references, maps/sets, closures and iterators stay loud
+   rejections.  The [declared] check is supplied by the
+   caller (layout tables differ between [build_layouts] and
+   the lowering context). *)
+let check_slice_elem_with span ~declared elem =
+  match elem with
+  | Prim t ->
+      if
+        not
+          (is_integer_ty t || is_float_ty t || t = Sa_types.I1
+           || t = Sa_types.Ptr)
+      then
+        err span
+          (Printf.sprintf
+             "slices of '%s' are not in the sla unit 21 subset \
+              (integer/bool/float/string, raw ptr, and declared \
+              struct/enum/Vec elements only)"
+             (prim_name t))
+  | Raw_ptr -> ()
+  | Struct_ty name | Enum_ty name ->
+      if not (declared name) then
+        err span (Printf.sprintf "type '%s' is not declared" name)
+  | Vec_ty _ -> ()
+  | Box_ty _ ->
+      err span
+        "slices of Box are not in the sla unit 21 subset \
+         (Box elements are a later slice)"
+  | Slice_ty _ ->
+      err span
+        "slices of slices are not in the sla unit 21 subset \
+         (nested slice views are a later slice)"
+  | Ref_ty _ ->
+      err span
+        "slices of references are not in the sla unit 21 subset \
+         (references cannot be stored)"
+  | Array_ty _ ->
+      err span "slices of fixed arrays are not in the sla unit 21 subset"
+  | Map_ty _ | Set_ty _ ->
+      err span "slices of maps/sets are not in the sla unit 21 subset"
+  | Closure_ty _ ->
+      err span
+        "slices of closures are not in the sla unit 21 subset \
+         (closures cannot be stored)"
+  | Iter_ty _ ->
+      err span
+        "slices of iterators are not in the sla unit 21 subset \
+         (iterators cannot be stored)"
+  | Ty_var _ | Generic_ty _ ->
+      err span "internal: generic type was not monomorphized"
 
 let is_array_ty = function Array_ty _ -> true | _ -> false
 
@@ -355,6 +479,10 @@ let check_array_elem_ty span elem =
   | Struct_ty _ | Enum_ty _ -> ()
   | Array_ty _ ->
       err span "nested arrays are not in the sla unit 7 subset"
+  | Box_ty _ ->
+      err span
+        "arrays of Box are not in the sla unit 21 subset \
+         (Box elements in a fixed array are a later slice)"
   | Vec_ty _ ->
       err span
         "arrays of Vec are not in the sla unit 21 subset (Vec          elements in a fixed array are a later slice)"
@@ -369,6 +497,14 @@ let check_array_elem_ty span elem =
   | Iter_ty _ ->
       err span
         "arrays of iterators are not in the sla unit 20 subset          (iterators cannot be stored)"
+  | Slice_ty inner ->
+      (* An array of slice views: each slot is the 16-byte
+         (ptr, len) pair, like a string element. *)
+      check_slice_elem_with span ~declared:(fun _ -> true) inner
+  | Ref_ty _ ->
+      err span
+        "arrays of references are not in the sla unit 21 subset \
+         (references cannot be stored)"
   | Ty_var _ | Generic_ty _ ->
       err span "internal: generic type was not monomorphized"
 
@@ -415,6 +551,20 @@ let scalar_size_align span ty : int * int =
   | Array_ty _ ->
       err span "internal: scalar_size_align on an aggregate-element array"
   | Vec_ty _ -> (24, 8) (* unit 19: a Vec field is its 24-byte home *)
+  | Box_ty elem ->
+      (* unit 21 S2a2: a Box field is its 8-byte alloc-base
+         slot, like a raw ptr field *)
+      box_check_elem span elem;
+      (8, 8)
+  | Slice_ty elem ->
+      (* unit 21 slice S2: a slice field is the (ptr, len)
+         pair slot, like a string field *)
+      check_slice_elem_with span ~declared:(fun _ -> true) elem;
+      (16, 8)
+  | Ref_ty _ ->
+      err span
+        "reference fields are not in the sla unit 21 subset \
+         (references cannot be stored)"
   | Map_ty _ | Set_ty _ ->
       err span
         "map/set fields are not in the sla unit 10 subset (a \
@@ -487,6 +637,10 @@ let build_layouts (prog : program) :
         if not (Hashtbl.mem edecls name) then
           err span (Printf.sprintf "enum '%s' is not declared" name)
     | Vec_ty inner -> check_vec_field_elem span inner
+    | Box_ty _ ->
+        err span
+          "Vec of Box is not in the sla unit 21 subset (Box \
+           elements are a later slice)"
     | Array_ty _ ->
         err span "Vec of fixed arrays is not in the sla unit 8 subset"
     | Map_ty _ | Set_ty _ ->
@@ -499,6 +653,18 @@ let build_layouts (prog : program) :
         err span
           "Vec of iterators is not in the sla unit 20 subset \
            (iterators cannot be stored)"
+    | Slice_ty inner ->
+        (* A Vec of slice views: each slot is the 16-byte
+           (ptr, len) pair; the view's element needs only the
+           slice-element validity check. *)
+        check_slice_elem_with span
+          ~declared:(fun name ->
+             Hashtbl.mem sdecls name || Hashtbl.mem edecls name)
+          inner
+    | Ref_ty _ ->
+        err span
+          "Vec of references is not in the sla unit 21 subset \
+           (references cannot be stored)"
     | Ty_var _ | Generic_ty _ ->
         err span "internal: generic type was not monomorphized"
   in
@@ -521,6 +687,12 @@ let build_layouts (prog : program) :
     | Vec_ty elem ->
         check_vec_field_elem span elem;
         (24, 8)
+    | Box_ty elem ->
+        (* unit 21 S2a2: a Box field is the 8-byte alloc-base
+           slot; the payload needs validity, not a layout
+           (it lives in the heap block). *)
+        box_check_elem span elem;
+        (8, 8)
     | Map_ty _ | Set_ty _ -> scalar_size_align span ty
     | Closure_ty _ ->
         err span
@@ -530,6 +702,19 @@ let build_layouts (prog : program) :
         err span
           "iterator values have no storage layout in sla unit \
            20 (iterators cannot be struct/enum fields)"
+    | Slice_ty elem ->
+        (* unit 21 slice S2: a slice field is the 16-byte
+           (ptr, len) pair slot; the element needs validity,
+           not a layout (the view aliases the owner's slots). *)
+        check_slice_elem_with span
+          ~declared:(fun name ->
+             Hashtbl.mem sdecls name || Hashtbl.mem edecls name)
+          elem;
+        (16, 8)
+    | Ref_ty _ ->
+        err span
+          "reference values have no storage layout in sla unit \
+           21 (references cannot be struct/enum fields)"
     | Ty_var _ | Generic_ty _ ->
         err span "internal: generic type was not monomorphized"
   and compute_struct visiting span name =
@@ -1598,6 +1783,7 @@ let mark_string_moved ctx name reg how =
   if
     (not (Hashtbl.mem ctx.str_info reg))
     && not (Hashtbl.mem ctx.borrow_params name)
+    && not (Hashtbl.mem ctx.ref_params name)
     && not (Hashtbl.mem ctx.str_moved reg)
   then Hashtbl.replace ctx.str_moved reg (name, how)
 
@@ -1669,6 +1855,7 @@ and place_is_prefix a b =
 and ty_is_owned ctx span visiting ty =
   match ty with
   | Vec_ty _ -> true
+  | Box_ty _ -> true (* unit 21 S2a2: a Box owns its alloc block *)
   | Prim Sa_types.Ptr -> true
   | Struct_ty name ->
       if List.mem name visiting then false
@@ -1820,6 +2007,11 @@ and consume_literal_fill_ident ctx env (value : expr) how =
       match List.assoc_opt name env with
       | Some (_, ((Struct_ty _ | Enum_ty _) as ty), _)
         when ty_is_owned ctx value.espan [] ty ->
+          mark_place_moved ctx env value.espan name how
+      | Some (_, Box_ty _, _) ->
+          (* unit 21 S2a2: a Box filled into a literal moves
+             (its alloc base now lives in the field slot; a
+             later read of the binding would alias the block). *)
           mark_place_moved ctx env value.espan name how
       | _ -> ())
   | _ -> ()
@@ -2022,6 +2214,33 @@ and iter_fold_acc_ty ctx env (init : expr) (c : expr) elem : ty option =
        | _ -> None)
   | _ -> None
 
+(* Element type of an unanchored integer-literal [Box::new]
+   argument (unit 21 S2a2): the literal's own type ([i32]
+   when it fits, else [i64], unit 16), so [Box::new(424242)]
+   is a [Box<i32>] whose slot still stores the full 8-byte
+   widened value.  [None] for non-literal arguments. *)
+and box_literal_elem (e : expr) : ty option =
+  match e.edesc with
+  | Int_lit (lexeme, suf) ->
+      Some
+        (Prim
+           (match suf with
+            | Some t -> t
+            | None ->
+                if int_lit_fits lexeme suf Sa_types.I32 ~neg:false
+                then Sa_types.I32
+                else Sa_types.I64))
+  | Unary (Neg, { edesc = Int_lit (lexeme, suf); _ }) ->
+      Some
+        (Prim
+           (match suf with
+            | Some t -> t
+            | None ->
+                if int_lit_fits lexeme suf Sa_types.I32 ~neg:true
+                then Sa_types.I32
+                else Sa_types.I64))
+  | _ -> None
+
 and static_ty ctx env (e : expr) : ty option =
   match e.edesc with
   | Int_lit (lexeme, suf) ->
@@ -2048,10 +2267,19 @@ and static_ty ctx env (e : expr) : ty option =
   | Call ("println", _) -> Some (Prim Sa_types.Void)
   | Call ("format", _) -> Some (Prim Sa_types.Ptr)
   | Call ("len", _) -> Some (Prim Sa_types.I32)
+  | Call ("__slice_view", [ a ]) ->
+      (match static_ty ctx env a with
+       | Some (Vec_ty e) -> Some (Slice_ty e)
+       | Some (Array_ty (e, _)) -> Some (Slice_ty e)
+       | Some (Slice_ty e) -> Some (Slice_ty e)
+       | _ -> Some (Slice_ty (Prim Sa_types.U8)))
+  | Call ("__slice_view", _) -> Some (Slice_ty (Prim Sa_types.U8))
   | Call ("STR_PTR", _) -> Some Raw_ptr
   | Call ("STR_LEN", _) -> Some (Prim Sa_types.U64)
   | Call ("PTR_BYTE_ADD", _) -> Some Raw_ptr
+  | Call ("PTR_NULL", _) -> Some Raw_ptr
   | Call ("PTR_READ_U8", _) -> Some (Prim Sa_types.U8)
+  | Call ("PTR_READ_U64", _) -> Some (Prim Sa_types.U64)
   | Call ("PTR_BYTE_AT", _) -> Some (Prim Sa_types.U8)
   | Call ("VEC_AS_PTR", _) -> Some Raw_ptr
   | Call ("va_next_i32", _) -> Some (Prim Sa_types.I32)
@@ -2091,6 +2319,10 @@ and static_ty ctx env (e : expr) : ty option =
   | Unary (Not, _) -> Some (Prim Sa_types.I1)
   | Unary (_, e') -> static_ty ctx env e'
   | Borrow e' -> static_ty ctx env e'
+  | Ref e' ->
+      (match static_ty ctx env e' with
+       | Some t -> Some (Ref_ty t)
+       | None -> None)
   | If_expr (_, then_b, else_b) ->
       (match then_b.tail with
        | Some t -> static_ty ctx env t
@@ -2135,6 +2367,7 @@ and static_ty ctx env (e : expr) : ty option =
       (match static_ty ctx env target with
        | Some (Array_ty (elem, _)) -> Some elem
        | Some (Vec_ty elem) -> Some elem
+       | Some (Slice_ty elem) -> Some elem
        | _ -> None)
   | Struct_lit (name, _, _) -> Some (Struct_ty name)
   | Enum_lit (name, _, _) -> Some (Enum_ty name)
@@ -2209,6 +2442,11 @@ and static_ty ctx env (e : expr) : ty option =
             | "remove" -> Some elem
             | "iter" -> Some (Iter_ty elem)
             | _ -> None)
+       | Some (Slice_ty elem) ->
+           (match mname with
+            | "len" -> Some (Prim Sa_types.I32)
+            | "clone" -> Some (Slice_ty elem)
+            | _ -> None)
        | Some (Iter_ty elem) ->
            (match mname with
             | "rev" | "skip" | "take" -> Some (Iter_ty elem)
@@ -2249,10 +2487,28 @@ and static_ty ctx env (e : expr) : ty option =
                  | Some (Vec_ty elem) -> Some elem
                  | _ -> None)
             | _ -> None)))
-  | Assoc_call (tname, mname, _) ->
+  | Assoc_call (tname, mname, args) ->
       (match Hashtbl.find_opt ctx.methods (tname, mname) with
        | Some (f, _) -> Some f.ret_ty
-       | None -> None)
+       | None ->
+           (* Builtin [Box] (unit 21 S2a2), only when no user
+              type named [Box] claims the name. *)
+           if
+             tname = "Box"
+             && not (Hashtbl.mem ctx.structs "Box")
+             && not (Hashtbl.mem ctx.enums "Box")
+           then
+             (match (mname, args) with
+              | "new", [ v ] ->
+                  (match static_ty ctx env v with
+                   | Some elem -> Some (Box_ty elem)
+                   | None ->
+                       (match box_literal_elem v with
+                        | Some elem -> Some (Box_ty elem)
+                        | None -> None))
+              | "into_raw", [ _ ] -> Some (Prim Sa_types.U64)
+              | _ -> None)
+           else None)
   | Match_expr (_, arms) ->
       let rec first_tail = function
         | [] -> None
@@ -2335,6 +2591,39 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
   | Ident name ->
       (match List.assoc_opt name env with
        | Some (reg, ty, _pinned) ->
+           (match Hashtbl.find_opt ctx.ref_slots reg with
+            | Some (Prim t) when t <> Sa_types.Ptr ->
+                (* unit 21 slice S2: a scalar [&] parameter reads
+                   through the caller's slot pointer. *)
+                let r = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+0 as %s" r reg
+                     (prim_name t));
+                (Reg r, ty)
+            | Some Raw_ptr ->
+                let r = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = load %s+0 as ptr" r reg);
+                (Reg r, ty)
+            | Some (Prim Sa_types.Ptr) | Some (Slice_ty _) ->
+                (* A string/slice [&] parameter reads its (ptr,
+                   len) pair through the caller's pair slot. *)
+                let p = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p reg);
+                let l = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = load %s+8 as u64" l reg);
+                Hashtbl.replace ctx.str_lens p l;
+                Hashtbl.replace ctx.str_durable p true;
+                (Reg p, ty)
+            | _ ->
+           (match Hashtbl.find_opt ctx.pair_writeback reg with
+            | Some (p, l) when ty = Prim Sa_types.Ptr || is_slice_ty ty ->
+                (* A pref call wrote a fresh pair back into this
+                   binding's slot; the env register still names
+                   the stale pair text. *)
+                check_not_moved ctx e.espan name reg;
+                Hashtbl.replace ctx.str_lens p l;
+                (Reg p, ty)
+            | _ ->
            (match ty with
             | Closure_ty _ ->
                 err e.espan
@@ -2353,7 +2642,12 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
                    field of it) is a use after move. *)
                 check_place_read ctx e.espan name;
                 (Reg reg, ty)
-            | _ -> (Reg reg, ty))
+            | _ ->
+                (* A scalar or raw-pointer binding moved by a
+                   consuming [^] argument (unit 21 S2) is likewise
+                   dead until reassigned. *)
+                check_place_read ctx e.espan name;
+                (Reg reg, ty))))
        | None ->
            (match Hashtbl.find_opt ctx.const_values name with
             | Some cv -> const_operand ctx e.espan name cv
@@ -2450,6 +2744,13 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
       err e.espan
         "borrow expressions (^x) are only supported as call \
          arguments against borrow parameters in sla unit 11"
+  | Ref _ ->
+      (* Call arguments against [&] parameters (and extern
+         out-parameters) are intercepted in [lower_arg]
+         before reaching generic lowering. *)
+      err e.espan
+        "ref expressions (&x) are only supported as call \
+         arguments against & parameters in sla unit 21"
   | Generic_call _ | Generic_struct_lit _ | Some_ctor _ | None_ctor
   | Ok_ctor _ | Err_ctor _ ->
       err e.espan "internal: generic construct was not monomorphized"
@@ -2547,6 +2848,22 @@ and string_operand ctx env (e : expr) : string * string =
                   "expected a string, but '%s' has type %s" name
                   (ty_name ty));
            check_not_moved ctx e.espan name reg;
+           (match Hashtbl.find_opt ctx.pair_writeback reg with
+            | Some (p, l) -> (p, l)
+            | None ->
+           (match Hashtbl.find_opt ctx.ref_slots reg with
+            | Some (Prim Sa_types.Ptr) ->
+                (* unit 21 slice S2: a string [&] parameter reads
+                   its pair through the caller's pair slot; the
+                   bytes are the caller's and outlive this frame. *)
+                let p = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p reg);
+                let l = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = load %s+8 as u64" l reg);
+                Hashtbl.replace ctx.str_lens p l;
+                Hashtbl.replace ctx.str_durable p true;
+                (p, l)
+            | _ ->
            (match Hashtbl.find_opt ctx.str_lens reg with
             | Some len_text -> (reg, len_text)
             | None when ty = Raw_ptr ->
@@ -2561,7 +2878,7 @@ and string_operand ctx env (e : expr) : string * string =
                   (Printf.sprintf
                      "string variable '%s' has no known literal \
                       length in sla unit 7"
-                     name))
+                     name))))
        | None ->
            (match Hashtbl.find_opt ctx.const_values name with
             | Some { cv_val = `Str s; _ } ->
@@ -2696,6 +3013,7 @@ and array_elem_stride ctx span elem =
   | Prim t -> elem_stride t
   | Struct_ty name -> align_up (struct_layout ctx span name).sl_size 8
   | Enum_ty name -> align_up (enum_layout ctx span name).el_size 8
+  | Slice_ty _ -> 16 (* unit 21 slice S2: ptr+len pair slot *)
   | _ ->
       check_array_elem_ty span elem;
       err span "internal: array stride of a rejected element type"
@@ -2741,6 +3059,22 @@ and store_elem ctx span home elem i (opnd : operand) =
       emit ctx
         (Printf.sprintf "store %s+%d, %s as %s" home (i * elem_stride t)
            (operand_text v) (prim_name t))
+  | Slice_ty inner ->
+      (* Slice element: store the ptr+len pair; frame-local
+         viewed bytes are heap-copied first, like a string
+         element store. *)
+      let text = operand_text opnd in
+      let len_text =
+        match Hashtbl.find_opt ctx.str_lens text with
+        | Some l -> l
+        | None -> err span "slice array element value lost its length"
+      in
+      let text = slice_heap_copy ctx span text len_text inner in
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as ptr" home (i * 16) text);
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as u64" home (i * 16 + 8)
+           len_text)
   | _ -> err span "internal: store_elem on an aggregate element"
 
 and load_elem ctx home elem i =
@@ -2773,6 +3107,21 @@ and array_copy ctx span dst src elem n =
       for i = 0 to n - 1 do
         let r = load_elem ctx src elem i in
         store_elem ctx span dst elem i (Reg r)
+      done
+  | Slice_ty _ ->
+      (* Pair slots copy verbatim; stored views are durable by
+         construction (heap-copied at store time). *)
+      for i = 0 to n - 1 do
+        let p = fresh_reg ctx in
+        emit ctx
+          (Printf.sprintf "%s = load %s+%d as ptr" p src (i * 16));
+        emit ctx
+          (Printf.sprintf "store %s+%d, %s as ptr" dst (i * 16) p);
+        let l = fresh_reg ctx in
+        emit ctx
+          (Printf.sprintf "%s = load %s+%d as u64" l src (i * 16 + 8));
+        emit ctx
+          (Printf.sprintf "store %s+%d, %s as u64" dst (i * 16 + 8) l)
       done
   | Struct_ty _ | Enum_ty _ ->
       let stride = array_elem_stride ctx span elem in
@@ -2818,6 +3167,10 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
                    ([ptr]) pair-slot array form. *)
                 Prim Sa_types.Ptr
             | Some ((Struct_ty _ | Enum_ty _) as elem) -> elem
+            | Some (Slice_ty _ as elem) ->
+                check_slice_elem ctx e.espan
+                  (match elem with Slice_ty i -> i | _ -> elem);
+                elem
             | Some (Array_ty _) ->
                 err e.espan
                   "nested arrays are not in the sla unit 7 subset"
@@ -2891,6 +3244,20 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
            consume_place_expr ctx env el
              "by the array literal element fill"
              ~record_loop_ident:true
+       | Slice_ty inner ->
+           let (ptr, len, eelem) = slice_pair ctx env el in
+           if eelem <> inner then
+             err el.espan
+               (Printf.sprintf
+                  "array element has type %s, expected %s"
+                  (ty_name (Slice_ty eelem)) (ty_name elem));
+           let ptr = slice_heap_copy ctx el.espan ptr len inner in
+           emit ctx
+             (Printf.sprintf "store %s+%d, %s as ptr" home (i * 16)
+                ptr);
+           emit ctx
+             (Printf.sprintf "store %s+%d, %s as u64" home
+                (i * 16 + 8) len)
        | _ -> check_array_elem_ty el.espan elem)
     elems;
   (Reg home, Array_ty (elem, n))
@@ -3097,6 +3464,8 @@ and array_elem_ptr ctx env (e : expr) : string * ty =
 and lower_index_read ctx env (e : expr) target idx : operand * ty =
   match static_ty ctx env target with
   | Some (Vec_ty elem) -> lower_vec_index_read ctx env e target idx elem
+  | Some (Slice_ty elem) ->
+      lower_slice_index_read ctx env e target idx elem
   | Some (Map_ty _) | Some (Set_ty _) ->
       err e.espan
         "indexing a map or set is not in the sla unit 10 \
@@ -3105,6 +3474,29 @@ and lower_index_read ctx env (e : expr) target idx : operand * ty =
   | Some (Array_ty ((Struct_ty _ | Enum_ty _) as elem, _)) ->
       let (ptr, _elem) = array_elem_home ctx env e in
       (Reg ptr, elem)
+  | Some (Array_ty (Slice_ty _ as elem, _)) ->
+      (* Slice element: load the pair; an out-of-bounds read
+         yields the empty slice, the pair form of the
+         fixed-array read-zero rule. *)
+      let (home, _selem, n) = lower_array_value ctx env target in
+      let result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as ptr" result);
+      let len_result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as u64" len_result);
+      let (ptr, l_miss) = index_addr ctx env e home elem n idx in
+      let v = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v ptr);
+      emit ctx (Printf.sprintf "%s = %s" result v);
+      let lv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv ptr);
+      emit ctx (Printf.sprintf "%s = %s" len_result lv);
+      let l_end = fresh_label ctx "IDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      emit_label ctx l_end;
+      Hashtbl.replace ctx.str_lens result len_result;
+      Hashtbl.replace ctx.str_durable result true;
+      (Reg result, elem)
   | _ ->
       let (home, elem, n) = lower_array_value ctx env target in
       let elem =
@@ -3154,6 +3546,581 @@ and lower_index_read ctx env (e : expr) target idx : operand * ty =
            Hashtbl.replace ctx.str_durable result true
        | None -> ());
       (Reg result, Prim elem)
+
+(* ---- slices and refs (unit 21 slice S2) ----
+
+   A [&[T]] slice value is a non-owning (ptr, len) pair view,
+   carried exactly like a string pair: the env register is the
+   pointer operand text and [str_lens] holds the length text,
+   [str_durable] whether the viewed bytes outlive the frame.
+   The view aliases the owner's slots: indexing loads at the
+   element's natural width (unlike Vec's 8-byte slots), writes
+   land in the owner, and binding boundaries copy only the
+   pair.  Storing a view into a longer-lived home (a field, a
+   Vec/array slot, a return) heap-copies the viewed bytes
+   first when they are frame-local, like a string store.  A
+   [&T] ref parameter receives the address of the caller's
+   place: aggregates, Vecs and arrays pass their home
+   directly, scalars/strings/slices pass a caller slot whose
+   contents are written back after the call. *)
+
+and check_slice_elem ctx span elem =
+  check_slice_elem_with span
+    ~declared:(fun name ->
+       Hashtbl.mem ctx.structs name || Hashtbl.mem ctx.enums name)
+    elem;
+  match elem with
+  | Vec_ty inner -> vec_check_elem ctx span inner
+  | _ -> ()
+
+and slice_elem_stride ctx span elem =
+  check_slice_elem ctx span elem;
+  match elem with
+  | Prim t -> elem_stride t
+  | Raw_ptr -> 8
+  | Struct_ty name -> align_up (struct_layout ctx span name).sl_size 8
+  | Enum_ty name -> align_up (enum_layout ctx span name).el_size 8
+  | Vec_ty _ -> 24
+  | _ -> err span "internal: slice stride of a rejected element type"
+
+and slice_pair_load ctx home =
+  let p = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p home);
+  let l = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = load %s+8 as u64" l home);
+  Hashtbl.replace ctx.str_lens p l;
+  (p, l)
+
+(* Resolve a slice-typed expression to (ptr text, len text,
+   element type).  Strings coerce to [&[u8]], arrays and Vecs
+   view their storage; anything else must lower to a slice
+   value whose pair is registered. *)
+and slice_pair ctx env (e : expr) : string * string * ty =
+  match e.edesc with
+  | Ident name ->
+      let (reg, ty, _pinned) = lookup_env e.espan env name in
+      (match ty with
+       | Slice_ty elem ->
+           check_slice_elem ctx e.espan elem;
+           (match Hashtbl.find_opt ctx.pair_writeback reg with
+            | Some (p, l) -> (p, l, elem)
+            | None ->
+                (match Hashtbl.find_opt ctx.ref_slots reg with
+                 | Some (Slice_ty _) ->
+                     let (p, l) = slice_pair_load ctx reg in
+                     Hashtbl.replace ctx.str_durable p true;
+                     (p, l, elem)
+                 | _ ->
+                     if Hashtbl.mem ctx.slice_homes reg then begin
+                       let (p, l) = slice_pair_load ctx reg in
+                       (p, l, elem)
+                     end else
+                       (match Hashtbl.find_opt ctx.str_lens reg with
+                        | Some l -> (reg, l, elem)
+                        | None ->
+                            err e.espan
+                              (Printf.sprintf
+                                 "slice variable '%s' lost its length \
+                                  in sla unit 21"
+                                 name))))
+       | Prim Sa_types.Ptr ->
+           let (p, l) = string_operand ctx env e in
+           (p, l, Prim Sa_types.U8)
+       | Array_ty (elem, n) ->
+           check_slice_elem ctx e.espan elem;
+           Hashtbl.replace ctx.str_durable reg false;
+           (reg, string_of_int n, elem)
+       | Vec_ty elem ->
+           check_slice_elem ctx e.espan elem;
+           let (home, _e) = lower_vec_value ctx env e in
+           let buf = vec_load_buf ctx home in
+           let len = vec_load_len ctx home in
+           Hashtbl.replace ctx.str_lens buf len;
+           Hashtbl.replace ctx.str_durable buf true;
+           (buf, len, elem)
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "expected a slice value, but '%s' has type %s" name
+                (ty_name ty)))
+  | String_lit _ ->
+      let (p, l) = string_operand ctx env e in
+      (p, l, Prim Sa_types.U8)
+  | Call ("__slice_view", args) -> slice_view_pair ctx env e args None
+  | Ref _ ->
+      err e.espan
+        "ref expressions (&x) are only supported as call \
+         arguments against & parameters in sla unit 21"
+  | _ ->
+      (match static_ty ctx env e with
+       | Some (Prim Sa_types.Ptr) ->
+           let (p, l) = string_operand ctx env e in
+           (p, l, Prim Sa_types.U8)
+       | Some (Array_ty (elem, _n)) ->
+           check_slice_elem ctx e.espan elem;
+           let (home, _selem, sn) = lower_array_value ctx env e in
+           Hashtbl.replace ctx.str_durable home false;
+           (home, string_of_int sn, elem)
+       | Some (Vec_ty elem) ->
+           check_slice_elem ctx e.espan elem;
+           let (home, _e) = lower_vec_value ctx env e in
+           let buf = vec_load_buf ctx home in
+           let len = vec_load_len ctx home in
+           Hashtbl.replace ctx.str_lens buf len;
+           Hashtbl.replace ctx.str_durable buf true;
+           (buf, len, elem)
+       | _ ->
+           let (opnd, ty) = lower_expr ctx env ~expected:None e in
+           (match ty with
+            | Slice_ty elem ->
+                check_slice_elem ctx e.espan elem;
+                let text = operand_text opnd in
+                if Hashtbl.mem ctx.slice_homes text then begin
+                  let (p, l) = slice_pair_load ctx text in
+                  (p, l, elem)
+                end else
+                  (match Hashtbl.find_opt ctx.str_lens text with
+                   | Some l -> (text, l, elem)
+                   | None ->
+                       err e.espan "slice value lost its length in sla unit 21")
+            | Prim Sa_types.Ptr ->
+                let text = operand_text opnd in
+                (match Hashtbl.find_opt ctx.str_lens text with
+                 | Some l -> (text, l, Prim Sa_types.U8)
+                 | None ->
+                     err e.espan "string value lost its length in sla unit 21")
+            | _ ->
+                err e.espan
+                  (Printf.sprintf
+                     "expected a slice value, got %s" (ty_name ty))))
+
+(* The [__slice_view] intrinsic: one argument views an owner
+   (a Vec, array, string or slice), two arguments build the
+   view from a raw pointer and an element count. *)
+and slice_view_pair ctx env (e : expr) args expected_elem
+    : string * string * ty =
+  match args with
+  | [ owner ] ->
+      let (p, l, elem) = slice_pair ctx env owner in
+      (match expected_elem with
+       | Some ee when ee <> elem ->
+           err e.espan
+             (Printf.sprintf
+                "__slice_view of %s does not produce %s"
+                (ty_name (Slice_ty elem)) (ty_name (Slice_ty ee)))
+       | _ -> (p, l, elem))
+  | [ p; l ] ->
+      let elem =
+        match expected_elem with
+        | Some ee -> ee
+        | None -> Prim Sa_types.U8
+      in
+      check_slice_elem ctx e.espan elem;
+      let popnd = lower_raw_ptr_arg ctx env p in
+      let ptext = operand_text popnd in
+      let (lopnd, lty) =
+        lower_expr ctx env ~expected:(Some (Prim Sa_types.U64)) l
+      in
+      let lopnd = coerce ctx l.espan lopnd lty (Prim Sa_types.U64) in
+      let ltext = operand_text lopnd in
+      Hashtbl.replace ctx.str_lens ptext ltext;
+      Hashtbl.replace ctx.str_durable ptext false;
+      (ptext, ltext, elem)
+  | _ ->
+      err e.espan
+        "__slice_view takes an owner or a (ptr, len) pair in sla \
+         unit 21"
+
+(* A u64 register holding the length text (immediate or
+   register). *)
+and len_reg_of ctx len_text =
+  let r = fresh_reg ctx in
+  let is_digits =
+    String.length len_text > 0
+    && len_text.[0] >= '0' && len_text.[0] <= '9'
+  in
+  if is_digits then
+    emit ctx (Printf.sprintf "%s = %s as u64" r len_text)
+  else emit ctx (Printf.sprintf "%s = %s" r len_text);
+  r
+
+(* Bounds-checked slice element address, mirroring
+   [vec_index_addr]: branches to the hit body (element pointer
+   returned) or the miss label; the caller emits the miss body
+   (panic 32 for reads, 87 for writes). *)
+and slice_index_addr ctx env ptr_text len_text elem (idx : expr) =
+  let stride = slice_elem_stride ctx idx.espan elem in
+  let (oix, tix) =
+    lower_expr ctx env ~expected:(Some (Prim Sa_types.I64)) idx
+  in
+  (match tix with
+   | Prim t when is_integer_ty t -> ()
+   | _ -> err idx.espan "slice index must be an integer");
+  let ix =
+    match tix with
+    | Prim t ->
+        ensure_reg ctx (convert ctx idx.espan oix t Sa_types.I64)
+          Sa_types.I64
+    | _ -> ensure_reg ctx oix Sa_types.I64
+  in
+  let len = len_reg_of ctx len_text in
+  let inb = fresh_reg ctx in
+  emit ctx
+    (Printf.sprintf "%s = ult %s, %s" inb (operand_text ix) len);
+  let l_hit = fresh_label ctx "SIDX_HIT" in
+  let l_miss = fresh_label ctx "SIDX_MISS" in
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" inb l_hit l_miss);
+  emit_label ctx l_hit;
+  let (base, mat) =
+    ptr_reg_of ctx
+      (if String.length ptr_text > 0 && ptr_text.[0] = '&' then
+         Imm ptr_text
+       else Reg ptr_text)
+  in
+  let off = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %d" off (operand_text ix) stride);
+  let ptr = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ptr_add %s, %s" ptr base off);
+  if mat then emit ctx (Printf.sprintf "!%s" base);
+  (ptr, l_miss)
+
+and slice_elem_home ctx env (e : expr) : string * ty =
+  match e.edesc with
+  | Index (target, idx) ->
+      let (ptr_text, len_text, elem) = slice_pair ctx env target in
+      let (ptr, l_miss) =
+        slice_index_addr ctx env ptr_text len_text elem idx
+      in
+      let l_end = fresh_label ctx "SIDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      (ptr, elem)
+  | _ -> err e.espan "internal: slice element home of a non-index"
+
+and lower_slice_index_read ctx env (e : expr) target idx elem
+    : operand * ty =
+  let (ptr_text, len_text, eelem) = slice_pair ctx env target in
+  if eelem <> elem then
+    err e.espan
+      (Printf.sprintf
+         "slice index on %s where %s was expected"
+         (ty_name (Slice_ty eelem)) (ty_name (Slice_ty elem)));
+  match elem with
+  | Prim Sa_types.Ptr ->
+      let result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as ptr" result);
+      let len_result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as u64" len_result);
+      let (ptr, l_miss) =
+        slice_index_addr ctx env ptr_text len_text elem idx
+      in
+      let v = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v ptr);
+      emit ctx (Printf.sprintf "%s = %s" result v);
+      let lv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv ptr);
+      emit ctx (Printf.sprintf "%s = %s" len_result lv);
+      let l_end = fresh_label ctx "SIDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      Hashtbl.replace ctx.str_lens result len_result;
+      Hashtbl.replace ctx.str_durable result true;
+      (Reg result, Prim Sa_types.Ptr)
+  | Prim t ->
+      let result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as %s" result (prim_name t));
+      let (ptr, l_miss) =
+        slice_index_addr ctx env ptr_text len_text elem idx
+      in
+      let v = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as %s" v ptr (prim_name t));
+      let cv = copy_operand ctx e.espan (Reg v) t in
+      emit ctx (Printf.sprintf "%s = %s" result (operand_text cv));
+      let l_end = fresh_label ctx "SIDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      (* Slice index reads trap out of bounds, like Vec reads:
+         the length is a runtime value, so there is no
+         read-zero rule. *)
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      (Reg result, Prim t)
+  | Raw_ptr ->
+      let result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as ptr" result);
+      let (ptr, l_miss) =
+        slice_index_addr ctx env ptr_text len_text elem idx
+      in
+      let v = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v ptr);
+      emit ctx (Printf.sprintf "%s = %s" result v);
+      let l_end = fresh_label ctx "SIDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      (Reg result, Raw_ptr)
+  | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
+      let (ptr, _elem) = slice_elem_home ctx env e in
+      (Reg ptr, elem)
+  | _ ->
+      err e.espan
+        (Printf.sprintf
+           "indexing a slice of %s is not in the sla unit 21 \
+            subset"
+           (ty_name elem))
+
+(* Slice content equality: lengths equal and every element
+   equal, mirroring [vec_content_eq] over the viewed slots. *)
+and slice_content_eq ctx span (pa, la) (pb, lb) elem : string =
+  let stride = slice_elem_stride ctx span elem in
+  let la_r = len_reg_of ctx la in
+  let lb_r = len_reg_of ctx lb in
+  let result = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = 0 as i1" result);
+  let leneq = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = eq %s, %s" leneq la_r lb_r);
+  let l_loop = fresh_label ctx "SEQ_LOOP" in
+  let l_end = fresh_label ctx "SEQ_END" in
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" leneq l_loop l_end);
+  emit_label ctx l_loop;
+  let (ba, mata) =
+    ptr_reg_of ctx
+      (if String.length pa > 0 && pa.[0] = '&' then Imm pa else Reg pa)
+  in
+  let (bb, matb) =
+    ptr_reg_of ctx
+      (if String.length pb > 0 && pb.[0] = '&' then Imm pb else Reg pb)
+  in
+  let i = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = 0 as u64" i);
+  let ok = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = 1 as i1" ok);
+  let l_cond = fresh_label ctx "SEQ_COND" in
+  let l_body = fresh_label ctx "SEQ_BODY" in
+  let l_done = fresh_label ctx "SEQ_DONE" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ult %s, %s" more i la_r);
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" more l_body l_done);
+  emit_label ctx l_body;
+  let off = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %d" off i stride);
+  let xa = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ptr_add %s, %s" xa ba off);
+  let xb = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ptr_add %s, %s" xb bb off);
+  let feq = vec_elem_eq ctx span xa xb elem in
+  emit ctx (Printf.sprintf "!%s" xa);
+  emit ctx (Printf.sprintf "!%s" xb);
+  emit ctx (Printf.sprintf "%s = and %s, %s" ok ok feq);
+  emit ctx (Printf.sprintf "%s = add %s, 1" i i);
+  emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
+  emit_label ctx l_done;
+  emit ctx (Printf.sprintf "%s = %s" result ok);
+  if mata then emit ctx (Printf.sprintf "!%s" ba);
+  if matb then emit ctx (Printf.sprintf "!%s" bb);
+  emit_label ctx l_end;
+  result
+
+(* Heap-copy the viewed bytes when they are frame-local, so a
+   stored or returned view cannot dangle; durable views pass
+   by pointer.  Returns the (possibly fresh) pointer text. *)
+and slice_heap_copy ctx span ptr_text len_text elem =
+  if Hashtbl.find_opt ctx.str_durable ptr_text = Some true then ptr_text
+  else begin
+    let stride = slice_elem_stride ctx span elem in
+    let bytes_text =
+      if stride = 1 then len_text
+      else begin
+        let len_r = len_reg_of ctx len_text in
+        let bytes = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = mul %s, %d" bytes len_r stride);
+        bytes
+      end
+    in
+    let hb = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = alloc %s" hb bytes_text);
+    copy_string_into ctx hb (ptr_text, bytes_text);
+    Hashtbl.replace ctx.str_durable hb true;
+    Hashtbl.replace ctx.str_lens hb len_text;
+    hb
+  end
+
+(* Return a slice value through the caller-allocated (ptr,
+   len) pair home, heap-copying frame-local viewed bytes
+   first, like [lower_string_return]. *)
+and lower_slice_return ctx env (e : expr) elem =
+  let out =
+    match ctx.cur_out with
+    | Some o -> o
+    | None ->
+        err e.espan
+          "internal: slice return without an out-parameter home"
+  in
+  let (ptr, len, eelem) = slice_pair ctx env e in
+  if eelem <> elem then
+    err e.espan
+      (Printf.sprintf
+         "return value has type %s, expected %s"
+         (ty_name (Slice_ty eelem)) (ty_name (Slice_ty elem)));
+  let ptr = slice_heap_copy ctx e.espan ptr len elem in
+  emit ctx (Printf.sprintf "store %s+0, %s as ptr" out ptr);
+  emit ctx (Printf.sprintf "store %s+8, %s as u64" out len);
+  emit_terminator ctx "return"
+
+(* Drain pref-argument write-backs and index miss labels
+   registered while lowering a call's arguments: write-backs
+   run on the hit path right after the call, then each miss
+   label panics 87 (the index-assign write code). *)
+and drain_pending ctx =
+  let wbs = List.rev ctx.pending_writebacks in
+  ctx.pending_writebacks <- [];
+  List.iter (fun f -> f ()) wbs;
+  match ctx.pending_miss with
+  | [] -> ()
+  | misses ->
+      ctx.pending_miss <- [];
+      let l_end = fresh_label ctx "REFW_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      List.iter
+        (fun m ->
+           emit_label ctx m;
+           emit_terminator ctx "panic(87)")
+        misses;
+      emit_label ctx l_end
+
+(* Address of the place a [&] argument names: aggregate, Vec
+   and array places pass their home directly (callee writes
+   land in the caller's storage); scalar, string and slice
+   places pass a caller slot seeded with the current value,
+   with a write-back registered for after the call.  A place
+   that is itself a [&] parameter of the current function
+   passes its slot pointer onward unchanged. *)
+and ref_place_addr ctx env (p : param) (inner : expr) : string =
+  (match place_of_expr inner with
+   | Some place -> check_place_read ctx inner.espan place
+   | None -> ());
+  match inner.edesc with
+  | Ident name ->
+      let (reg, ty, _pinned) = lookup_env inner.espan env name in
+      if ty <> p.pty then
+        err inner.espan
+          (Printf.sprintf
+             "argument for '%s' has type &%s, expected &%s" p.pname
+             (ty_name ty) (ty_name p.pty));
+      (match Hashtbl.find_opt ctx.ref_slots reg with
+       | Some _ -> reg
+       | None ->
+           (match ty with
+            | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _ -> reg
+            | Slice_ty elem ->
+                let (ptr, len, _e) = slice_pair ctx env inner in
+                let slot = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = stack_alloc 16" slot);
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as ptr" slot ptr);
+                emit ctx
+                  (Printf.sprintf "store %s+8, %s as u64" slot len);
+                ctx.pending_writebacks <-
+                  (fun () ->
+                     let (p2, l2) = slice_pair_load ctx slot in
+                     Hashtbl.replace ctx.pair_writeback reg (p2, l2))
+                  :: ctx.pending_writebacks;
+                ignore elem;
+                slot
+            | Prim Sa_types.Ptr ->
+                let (ptr, len) = string_operand ctx env inner in
+                let slot = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = stack_alloc 16" slot);
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as ptr" slot ptr);
+                emit ctx
+                  (Printf.sprintf "store %s+8, %s as u64" slot len);
+                ctx.pending_writebacks <-
+                  (fun () ->
+                     let (p2, l2) = slice_pair_load ctx slot in
+                     Hashtbl.replace ctx.pair_writeback reg (p2, l2))
+                  :: ctx.pending_writebacks;
+                slot
+            | Prim t ->
+                let slot = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = stack_alloc 8" slot);
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as %s" slot reg
+                     (prim_name t));
+                ctx.pending_writebacks <-
+                  (fun () ->
+                     let v = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+0 as %s" v slot
+                          (prim_name t));
+                     let cv = copy_operand ctx inner.espan (Reg v) t in
+                     match cv with
+                     | Imm txt ->
+                         emit ctx
+                           (Printf.sprintf "%s = %s as %s" reg txt
+                              (prim_name t))
+                     | Reg r ->
+                         if r <> reg then
+                           emit ctx (Printf.sprintf "%s = %s" reg r))
+                  :: ctx.pending_writebacks;
+                slot
+            | Raw_ptr ->
+                let slot = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = stack_alloc 8" slot);
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as ptr" slot reg);
+                ctx.pending_writebacks <-
+                  (fun () ->
+                     let v = fresh_reg ctx in
+                     emit ctx
+                       (Printf.sprintf "%s = load %s+0 as ptr" v slot);
+                     if v <> reg then
+                       emit ctx (Printf.sprintf "%s = %s" reg v))
+                  :: ctx.pending_writebacks;
+                slot
+            | _ ->
+                err inner.espan
+                  (Printf.sprintf
+                     "ref arguments of type %s are not in the sla \
+                      unit 21 subset"
+                     (ty_name ty))))
+  | Field _ | Index _ ->
+      let (addr, fty, miss) = resolve_place ctx env inner in
+      if fty <> p.pty then
+        err inner.espan
+          (Printf.sprintf
+             "argument for '%s' has type &%s, expected &%s" p.pname
+             (ty_name fty) (ty_name p.pty));
+      (match miss with
+       | Some m -> ctx.pending_miss <- m :: ctx.pending_miss
+       | None -> ());
+      addr
+  | _ ->
+      err inner.espan
+        "ref argument must be a place (a variable, field path, \
+         or index) in sla unit 21"
+
+(* A bare fallible ([T!]) value may not be dropped: the
+   referee rejects a fallible result discarded without
+   handling, mirrored here at every discard site. *)
+and check_fallible_not_discarded ctx span ty =
+  match ty with
+  | Enum_ty name when res_payloads_ty ctx name <> None ->
+      err span
+        "fallible result discarded without handling in sla \
+         unit 21 (bind the Result and match it, or call \
+         unwrap/is_ok; a bare fallible call drops the error \
+         status)"
+  | _ -> ()
 
 (* ---- Vec (unit 8) ----
 
@@ -3207,6 +4174,15 @@ and vec_check_elem ctx span elem =
       err span
         "Vec of iterators is not in the sla unit 20 subset \
          (iterators cannot be stored)"
+  | Slice_ty inner -> check_slice_elem ctx span inner
+  | Box_ty _ ->
+      err span
+        "Vec of Box is not in the sla unit 21 subset (Box \
+         elements are a later slice)"
+  | Ref_ty _ ->
+      err span
+        "Vec of references is not in the sla unit 21 subset \
+         (references cannot be stored)"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_elem_stride ctx span elem =
@@ -3228,6 +4204,9 @@ and vec_elem_stride ctx span elem =
   | Map_ty _ | Set_ty _ -> err span "internal: vec stride of a map/set element"
   | Closure_ty _ -> err span "internal: vec stride of a closure element"
   | Iter_ty _ -> err span "internal: vec stride of an iterator element"
+  | Slice_ty _ -> 16 (* unit 21 slice S2: ptr+len pair slot *)
+  | Box_ty _ -> err span "internal: vec stride of a Box element"
+  | Ref_ty _ -> err span "internal: vec stride of a reference element"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_home_alloc ctx =
@@ -3283,6 +4262,17 @@ and vec_copy_elem ctx span dst src elem =
   | Map_ty _ | Set_ty _ -> err span "internal: vec copy of a map/set element"
   | Closure_ty _ -> err span "internal: vec copy of a closure element"
   | Iter_ty _ -> err span "internal: vec copy of an iterator element"
+  | Slice_ty _ ->
+      (* Slice element: copy the ptr+len pair; the view is
+         non-owning, so the copy shares the owner's slots. *)
+      let pv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" pv src);
+      emit ctx (Printf.sprintf "store %s+0, %s as ptr" dst pv);
+      let lv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv src);
+      emit ctx (Printf.sprintf "store %s+8, %s as u64" dst lv)
+  | Box_ty _ -> err span "internal: vec copy of a Box element"
+  | Ref_ty _ -> err span "internal: vec copy of a reference element"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 (* Runtime element-copy loop: copy [n] elements of [elem] from
@@ -3915,6 +4905,7 @@ and iter_fold ctx env (e : expr) src elem init c : operand * ty =
           | `Scalar (r, t) -> (r, Prim t, false)
           | `Agg (home, ty) -> (home, ty, true)
           | `Vec (home, el) -> (home, Vec_ty el, true)
+          | `Slice (home, el) -> (home, Slice_ty el, true)
           | `Array (home, el, n) -> (home, Array_ty (el, n), true)
           | `Coll (home, ty) -> (home, ty, true)
           | `Str _ | `Void ->
@@ -4157,6 +5148,33 @@ and lower_vec_index_read ctx env (e : expr) target idx elem
   | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
       let (ptr, _elem) = vec_elem_home ctx env e in
       (Reg ptr, elem)
+  | Slice_ty _ ->
+      (* Slice element: load the ptr+len pair into result
+         slots, mirroring the string element read. *)
+      let (home, _elem) = lower_vec_value ctx env target in
+      let result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as ptr" result);
+      let len_result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as u64" len_result);
+      let (ptr, l_miss) = vec_index_addr ctx env home elem idx in
+      let v = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v ptr);
+      emit ctx (Printf.sprintf "%s = %s" result v);
+      let lv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv ptr);
+      emit ctx (Printf.sprintf "%s = %s" len_result lv);
+      let l_end = fresh_label ctx "VIDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      Hashtbl.replace ctx.str_lens result len_result;
+      Hashtbl.replace ctx.str_durable result true;
+      (Reg result, elem)
+  | Ref_ty _ ->
+      err e.espan
+        "Vec of references is not in the sla unit 21 subset \
+         (references cannot be stored)"
   | Raw_ptr ->
       err e.espan
         "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
@@ -4173,6 +5191,10 @@ and lower_vec_index_read ctx env (e : expr) target idx elem
       err e.espan
         "Vec of iterators is not in the sla unit 20 subset \
          (iterators cannot be stored)"
+  | Box_ty _ ->
+      err e.espan
+        "Vec of Box is not in the sla unit 21 subset (Box \
+         elements are a later slice)"
   | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
 
 (* [v.push(x)]: the argument is materialised first (it may
@@ -4264,6 +5286,26 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
         let tmp = vec_home_alloc ctx in
         vec_copy_into ctx arg.espan tmp src inner;
         fun addr -> vec_copy_into ctx arg.espan addr tmp inner
+    | Slice_ty inner ->
+        (* Slice element: materialise the pair first; a
+           frame-local view is heap-copied so the stored
+           element cannot dangle, like a string element. *)
+        let (ptr, len, eelem) = slice_pair ctx env arg in
+        if eelem <> inner then
+          err arg.espan
+            (Printf.sprintf
+               "push argument has type %s, expected %s"
+               (ty_name (Slice_ty eelem)) (ty_name elem));
+        let ptr = slice_heap_copy ctx arg.espan ptr len inner in
+        fun addr ->
+          emit ctx
+            (Printf.sprintf "store %s+0, %s as ptr" addr ptr);
+          emit ctx
+            (Printf.sprintf "store %s+8, %s as u64" addr len)
+    | Ref_ty _ ->
+        err arg.espan
+          "Vec of references is not in the sla unit 21 subset \
+           (references cannot be stored)"
     | Raw_ptr ->
         err arg.espan
           "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
@@ -4280,6 +5322,10 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
         err arg.espan
           "Vec of iterators is not in the sla unit 20 subset \
            (iterators cannot be stored)"
+    | Box_ty _ ->
+        err arg.espan
+          "Vec of Box is not in the sla unit 21 subset (Box \
+           elements are a later slice)"
     | Ty_var _ | Generic_ty _ -> err arg.espan "internal: generic type was not monomorphized"
   in
   (* Grow if full: new capacity is max(4, 2*cap). *)
@@ -4345,6 +5391,11 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
     | Struct_ty _ | Enum_ty _ ->
         Some (aggregate_alloc ctx (aggregate_size ctx e.espan elem))
     | Vec_ty _ -> Some (vec_home_alloc ctx)
+    | Slice_ty _ -> None (* pair result slots below *)
+    | Ref_ty _ ->
+        err e.espan
+          "Vec of references is not in the sla unit 21 subset \
+           (references cannot be stored)"
     | Raw_ptr ->
         err e.espan
           "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
@@ -4361,6 +5412,10 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
         err e.espan
           "Vec of iterators is not in the sla unit 20 subset \
            (iterators cannot be stored)"
+    | Box_ty _ ->
+        err e.espan
+          "Vec of Box is not in the sla unit 21 subset (Box \
+           elements are a later slice)"
     | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
   in
   let result_slot =
@@ -4369,13 +5424,17 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
         let r = fresh_reg ctx in
         emit ctx (Printf.sprintf "%s = 0 as %s" r (prim_name t));
         Some r
+    | Slice_ty _ ->
+        let r = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = 0 as ptr" r);
+        Some r
     | _ -> None
   in
   (* String elements (unit 20 slice C) also carry a length
      slot beside the pointer result. *)
   let result_len_slot =
     match elem with
-    | Prim Sa_types.Ptr ->
+    | Prim Sa_types.Ptr | Slice_ty _ ->
         let r = fresh_reg ctx in
         emit ctx (Printf.sprintf "%s = 0 as u64" r);
         Some r
@@ -4408,6 +5467,16 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
        emit ctx (Printf.sprintf "%s = load %s+0 as %s" v addr (prim_name t));
        let cv = copy_operand ctx e.espan (Reg v) t in
        emit ctx (Printf.sprintf "%s = %s" slot (operand_text cv))
+   | Slice_ty _, Some slot, _ ->
+       let v = fresh_reg ctx in
+       emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v addr);
+       emit ctx (Printf.sprintf "%s = %s" slot v);
+       (match result_len_slot with
+        | Some lslot ->
+            let lv = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv addr);
+            emit ctx (Printf.sprintf "%s = %s" lslot lv)
+        | None -> ())
    | (Struct_ty _ | Enum_ty _), _, Some dst ->
        copy_aggregate ctx e.espan dst addr elem
    | Vec_ty inner, _, Some dst -> vec_copy_into ctx e.espan dst addr inner
@@ -4423,6 +5492,7 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
    | _ -> ());
   match (elem, result_slot, result_home) with
   | Prim t, Some slot, _ -> (Reg slot, Prim t)
+  | Slice_ty _, Some slot, _ -> (Reg slot, elem)
   | _, _, Some dst -> (Reg dst, elem)
   | _ -> err e.espan "internal: vec pop result shape"
 
@@ -4452,6 +5522,11 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
     | Struct_ty _ | Enum_ty _ ->
         Some (aggregate_alloc ctx (aggregate_size ctx e.espan elem))
     | Vec_ty _ -> Some (vec_home_alloc ctx)
+    | Slice_ty _ -> None (* pair result slots below *)
+    | Ref_ty _ ->
+        err e.espan
+          "Vec of references is not in the sla unit 21 subset \
+           (references cannot be stored)"
     | Raw_ptr ->
         err e.espan
           "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
@@ -4468,6 +5543,10 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
         err e.espan
           "Vec of iterators is not in the sla unit 20 subset \
            (iterators cannot be stored)"
+    | Box_ty _ ->
+        err e.espan
+          "Vec of Box is not in the sla unit 21 subset (Box \
+           elements are a later slice)"
     | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
   in
   let result_slot =
@@ -4476,11 +5555,15 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
         let r = fresh_reg ctx in
         emit ctx (Printf.sprintf "%s = 0 as %s" r (prim_name t));
         Some r
+    | Slice_ty _ ->
+        let r = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = 0 as ptr" r);
+        Some r
     | _ -> None
   in
   let result_len_slot =
     match elem with
-    | Prim Sa_types.Ptr ->
+    | Prim Sa_types.Ptr | Slice_ty _ ->
         let r = fresh_reg ctx in
         emit ctx (Printf.sprintf "%s = 0 as u64" r);
         Some r
@@ -4517,6 +5600,16 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
        emit ctx (Printf.sprintf "%s = load %s+0 as %s" v addr (prim_name t));
        let cv = copy_operand ctx e.espan (Reg v) t in
        emit ctx (Printf.sprintf "%s = %s" slot (operand_text cv))
+   | Slice_ty _, Some slot, _ ->
+       let v = fresh_reg ctx in
+       emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v addr);
+       emit ctx (Printf.sprintf "%s = %s" slot v);
+       (match result_len_slot with
+        | Some lslot ->
+            let lv = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv addr);
+            emit ctx (Printf.sprintf "%s = %s" lslot lv)
+        | None -> ())
    | (Struct_ty _ | Enum_ty _), _, Some dst ->
        copy_aggregate ctx e.espan dst addr elem
    | Vec_ty inner, _, Some dst -> vec_copy_into ctx e.espan dst addr inner
@@ -4564,6 +5657,7 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
    | _ -> ());
   match (elem, result_slot, result_home) with
   | Prim t, Some slot, _ -> (Reg slot, Prim t)
+  | Slice_ty _, Some slot, _ -> (Reg slot, elem)
   | _, _, Some dst -> (Reg dst, elem)
   | _ -> err e.espan "internal: vec remove result shape"
 
@@ -5154,6 +6248,25 @@ and vec_elem_eq ctx span a_addr b_addr elem : string =
       err span
         "Vec of iterators is not in the sla unit 20 subset \
          (iterators cannot be stored)"
+  | Slice_ty inner ->
+      (* Slice elements compare by viewed content. *)
+      let pa = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" pa a_addr);
+      let la = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" la a_addr);
+      let pb = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" pb b_addr);
+      let lb = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" lb b_addr);
+      slice_content_eq ctx span (pa, la) (pb, lb) inner
+  | Box_ty _ ->
+      err span
+        "Vec of Box is not in the sla unit 21 subset (Box \
+         elements are a later slice)"
+  | Ref_ty _ ->
+      err span
+        "Vec of references is not in the sla unit 21 subset \
+         (references cannot be stored)"
   | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_content_eq ctx span a_home b_home elem : string =
@@ -5453,6 +6566,9 @@ and aggregate_home ctx env (e : expr) : string * ty =
                  | Some (Array_ty _) ->
                      let (ptr, _elem) = array_elem_home ctx env e in
                      (ptr, elem)
+                 | Some (Slice_ty _) ->
+                     let (ptr, _elem) = slice_elem_home ctx env e in
+                     (ptr, elem)
                  | _ ->
                      let (ptr, _elem) = vec_elem_home ctx env e in
                      (ptr, elem))
@@ -5543,6 +6659,35 @@ and store_value_at ctx env span home off fty (value : expr) =
           (Printf.sprintf "value has type %s, expected %s"
              (ty_name (Vec_ty selem)) (ty_name fty));
       vec_copy_into ctx span (addr_of ctx home off) src elem
+  | Box_ty elem ->
+      (* Box field: store the alloc-base register in the
+         8-byte slot; the field fill consumes the source
+         place below (owned-place tracking). *)
+      box_check_elem span elem;
+      let (opnd, vty) = lower_expr ctx env ~expected:(Some fty) value in
+      if vty <> fty then
+        err span
+          (Printf.sprintf "value has type %s, expected %s"
+             (ty_name vty) (ty_name fty));
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as ptr" home off
+           (operand_text opnd))
+  | Slice_ty elem ->
+      (* Slice field: store the (ptr, len) pair, heap-copying
+         frame-local viewed bytes first, like a string field. *)
+      let (ptr, len, eelem) = slice_pair ctx env value in
+      if eelem <> elem then
+        err span
+          (Printf.sprintf "value has type %s, expected %s"
+             (ty_name (Slice_ty eelem)) (ty_name fty));
+      let ptr = slice_heap_copy ctx span ptr len elem in
+      let a = addr_of ctx home off in
+      emit ctx (Printf.sprintf "store %s+0, %s as ptr" a ptr);
+      emit ctx (Printf.sprintf "store %s+8, %s as u64" a len)
+  | Ref_ty _ ->
+      err span
+        "reference fields are not in the sla unit 21 subset \
+         (references cannot be stored)"
   | Map_ty _ | Set_ty _ ->
       err span
         "map/set fields are not in the sla unit 10 subset"
@@ -5690,6 +6835,24 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
                 emit ctx
                   (Printf.sprintf "%s = load %s+%d as ptr" r home off);
                 (Reg r, Raw_ptr)
+            | Box_ty _ ->
+                (* Box field: load the stored alloc base. *)
+                let r = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+%d as ptr" r home off);
+                (Reg r, fty)
+            | Slice_ty _ ->
+                (* Slice field: load the stored (ptr, len)
+                   pair; stored views are durable by
+                   construction (heap-copied at store time). *)
+                let a = addr_of ctx home off in
+                let (p, _l) = slice_pair_load ctx a in
+                Hashtbl.replace ctx.str_durable p true;
+                (Reg p, fty)
+            | Ref_ty _ ->
+                err e.espan
+                  "reference fields are not in the sla unit 21 \
+                   subset (references cannot be stored)"
             | Array_ty _ | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
                 (Reg (addr_of ctx home off), fty)
             | Map_ty _ | Set_ty _ ->
@@ -5762,9 +6925,45 @@ and lower_arg ctx env (p : param) arg : string list =
      match place_of_expr arg with
      | Some place -> check_place_read ctx arg.espan place
      | None -> ());
+  let p = norm_param p in
+  (* Ref arguments (unit 21 slice S2): a [&] parameter takes a
+     [&place] argument, or a [&] parameter of the current
+     function passed onward (its slot pointer travels
+     unchanged, via [ref_place_addr]); a [&] argument against
+     a plain parameter is a loud error, mirroring the borrow
+     rule above. *)
   let texts =
+  if p.pref then begin
+    let inner =
+      match arg.edesc with
+      | Ref inner -> inner
+      | Ident name when Hashtbl.mem ctx.ref_params name -> arg
+      | _ ->
+          err arg.espan
+            (Printf.sprintf
+               "argument for & parameter '%s' must be a ref \
+                argument (&place) in sla unit 21" p.pname)
+    in
+    [ ref_place_addr ctx env p inner ]
+  end else begin
+    (match arg.edesc with
+     | Ref _ ->
+         err arg.espan
+           (Printf.sprintf
+              "ref argument passed to plain parameter '%s' \
+               in sla unit 21" p.pname)
+     | _ -> ());
   match p.pty with
   | Ty_var _ | Generic_ty _ -> err arg.espan "internal: generic type was not monomorphized"
+  | Ref_ty _ -> err arg.espan "internal: ref type was not normalised"
+  | Slice_ty elem ->
+      let (ptr, len, eelem) = slice_pair ctx env arg in
+      if eelem <> elem then
+        err arg.espan
+          (Printf.sprintf
+             "argument for '%s' has type %s, expected %s" p.pname
+             (ty_name (Slice_ty eelem)) (ty_name p.pty));
+      [ borrow_text ptr; len ]
   | Array_ty (elem, n) ->
       let (home, aelem, an) = lower_array_value ctx env arg in
       if Array_ty (aelem, an) <> Array_ty (elem, n) then
@@ -5789,6 +6988,31 @@ and lower_arg ctx env (p : param) arg : string list =
              "argument for '%s' has type %s, expected %s" p.pname
              (ty_name (Vec_ty selem)) (ty_name p.pty));
       [ home ]
+  | Box_ty elem ->
+      (* Box parameter (unit 21 S2a2): the alloc base travels
+         as one ptr argument.  A plain by-value argument is
+         clone-transferred (fresh block, payload word copied)
+         so the source binding stays live, like a Vec
+         argument; a [^] borrow argument passes the base
+         itself. *)
+      box_check_elem arg.espan elem;
+      let (opnd, ty) = lower_expr ctx env ~expected:(Some p.pty) arg in
+      if ty <> p.pty then
+        err arg.espan
+          (Printf.sprintf
+             "argument for '%s' has type %s, expected %s" p.pname
+             (ty_name ty) (ty_name p.pty));
+      if p.pborrow then [ operand_text opnd ]
+      else begin
+        let (base, mat) = ptr_reg_of ctx opnd in
+        let nb = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = alloc 8" nb);
+        let w = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = load %s+0 as u64" w base);
+        emit ctx (Printf.sprintf "store %s+0, %s as u64" nb w);
+        if mat then emit ctx (Printf.sprintf "!%s" base);
+        [ nb ]
+      end
   | Map_ty _ | Set_ty _ ->
       err arg.espan
         "map/set parameters are not in the sla unit 10 subset          (generic parameter annotations are outside the subset)"
@@ -5821,19 +7045,52 @@ and lower_arg ctx env (p : param) arg : string list =
         (match (ty, p.pty) with
          | Prim _, Prim _ ->
              [ operand_text (coerce ctx arg.espan opnd ty p.pty) ]
+         | Raw_ptr, Prim pt when is_integer_ty pt ->
+             (* A raw pointer passed where an integer handle is
+                expected drops its capability at the same width
+                (the wrap surfaces carry buffer handles as
+                [ptr] fields over [u64] extern handles).  The
+                drop is an explicit SA cast: a capability
+                register passed as a plain value traps. *)
+             let r = fresh_reg ctx in
+             emit ctx
+               (Printf.sprintf "%s = %s as u64" r (operand_text opnd));
+             [ operand_text
+                 (coerce ctx arg.espan (Reg r) (Prim Sa_types.U64) p.pty) ]
          | _ ->
              err arg.espan
                (Printf.sprintf
                   "argument for '%s' has type %s, expected %s"
                   p.pname (ty_name ty) (ty_name p.pty)))
       else [ operand_text opnd ]
+  end
   in
-  (* unit 19: a by-value argument consumes an owned place. *)
-  if not p.pborrow then
+  (* unit 19: a by-value argument consumes an owned place;
+     borrow and ref arguments do not.  A [^] scalar or raw
+     pointer parameter is the consuming form (the wrap
+     surfaces release handles through it), so its argument
+     place is consumed like a by-value argument. *)
+  let scalar_consume =
+    match p.pty with
+    | Prim Sa_types.Ptr -> false
+    | Prim _ | Raw_ptr -> p.pborrow
+    | _ -> false
+  in
+  if (not p.pborrow || scalar_consume) && not p.pref then
     consume_place_expr ctx env arg
       (Printf.sprintf "by the by-value argument for parameter '%s'"
          p.pname)
       ~record_loop_ident:false;
+  (* A consuming [^] scalar argument moves its place outright
+     (a released handle must not be read again), where a plain
+     by-value scalar argument keeps copy semantics. *)
+  if scalar_consume then
+    (match place_of_expr arg with
+     | Some place ->
+         mark_place_moved ctx env arg.espan place
+           (Printf.sprintf
+              "by the consuming argument for parameter '%s'" p.pname)
+     | None -> ());
   texts
 
 (* Shared call lowering for plain functions, methods and
@@ -5862,16 +7119,28 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
       (Printf.sprintf "function '%s' expects %d arguments, got %d"
          (display_fname f.fname) (List.length call_params)
          (List.length args));
+  (* A fallible ([T!]) extern returns its ABI container in a
+     register (status at +0, payload at its C-aligned offset),
+     not through an out-home; the call materialises the
+     [Result<T, i32>] value from the container (unit 21). *)
+  let fallible_ext =
+    if f.is_extern then
+      match f.ret_ty with
+      | Enum_ty n -> res_payloads_ty ctx n
+      | _ -> None
+    else None
+  in
   let out_home =
-    match f.ret_ty with
-    | Struct_ty _ | Enum_ty _ ->
+    match (fallible_ext, f.ret_ty) with
+    | Some _, _ -> None
+    | None, (Struct_ty _ | Enum_ty _) ->
         Some (aggregate_alloc ctx (aggregate_size ctx e.espan f.ret_ty))
-    | Vec_ty _ -> Some (vec_home_alloc ctx)
-    | Array_ty (elem, n) -> Some (array_home ctx e.espan elem n)
-    | Prim Sa_types.Ptr ->
-        (* String returns travel through a caller-allocated
-           (ptr, len) pair home passed first, like aggregate
-           out-homes. *)
+    | None, Vec_ty _ -> Some (vec_home_alloc ctx)
+    | None, Array_ty (elem, n) -> Some (array_home ctx e.espan elem n)
+    | None, (Prim Sa_types.Ptr | Slice_ty _) ->
+        (* String and slice returns travel through a
+           caller-allocated (ptr, len) pair home passed first,
+           like aggregate out-homes. *)
         let pair = fresh_reg ctx in
         emit ctx (Printf.sprintf "%s = stack_alloc 16" pair);
         Some pair
@@ -5880,6 +7149,53 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
   let nfixed = List.length call_params in
   let fixed_args = List.filteri (fun i _ -> i < nfixed) args in
   let trailing_args = List.filteri (fun i _ -> i >= nfixed) args in
+  (* Borrow conflict (unit 21 slice S2, referee
+     test_error_view_args_copy_read_move_hazard): one call may
+     not both borrow a root (a [&]/[^] argument) and move an
+     owned field place of that root by value — the callee's
+     view would observe the moved-from field.  Copy scalar
+     reads of the borrowed root stay exempt (DEF-12); only a
+     true move (an owned field place, the places
+     [consume_place_expr] marks moved) conflicts. *)
+  let borrowed_places =
+    List.filter_map
+      (fun (p, arg) ->
+         if p.pref || p.pborrow then
+           let inner =
+             match arg.edesc with
+             | Ref inner | Borrow inner -> inner
+             | _ -> arg
+           in
+           place_of_expr inner
+         else None)
+      (List.combine call_params fixed_args)
+  in
+  List.iter
+    (fun (p, arg) ->
+       if (not p.pref) && not p.pborrow then
+         match (place_of_expr arg, static_ty ctx env arg) with
+         | Some place, Some ty
+           when (match arg.edesc with Field _ -> true | _ -> false)
+                && ty_is_owned ctx arg.espan [] ty ->
+             List.iter
+               (fun borrowed ->
+                  if
+                    place_is_prefix borrowed place
+                    || place_is_prefix place borrowed
+                  then
+                    err arg.espan
+                      (Printf.sprintf
+                         "borrow conflict in sla unit 21 \
+                          (error.BorrowConflict: this call borrows \
+                          '%s' while also passing '%s' by value, \
+                          which moves the owned field out of the \
+                          borrowed root — the callee's view would \
+                          observe the moved-from field; clone the \
+                          field first or split the call)"
+                         borrowed place))
+               borrowed_places
+         | _ -> ())
+    (List.combine call_params fixed_args);
   let arg_texts =
     List.concat (List.map2 (lower_arg ctx env) call_params fixed_args)
   in
@@ -5964,14 +7280,84 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
     Printf.sprintf "call @%s(%s)" f.fname (String.concat ", " all_texts)
   in
   match f.ret_ty with
+  | Enum_ty tname when fallible_ext <> None ->
+      let (ok_ty, _err_ty) = Option.get fallible_ext in
+      let el = enum_layout ctx e.espan tname in
+      let (_, ok_disc, ok_fields, _) =
+        List.find (fun (n, _, _, _) -> n = "Ok") el.el_variants
+      in
+      let (_, err_disc, err_fields, _) =
+        List.find (fun (n, _, _, _) -> n = "Err") el.el_variants
+      in
+      let ok_off =
+        match ok_fields with [ (_, _, off) ] -> off | _ -> 8
+      in
+      let err_off =
+        match err_fields with [ (_, _, off) ] -> off | _ -> 8
+      in
+      let home = aggregate_alloc ctx el.el_size in
+      let c = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = %s" c call_text);
+      drain_pending ctx;
+      let status = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as i32" status c);
+      let ok = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = eq %s, 0" ok status);
+      let l_ok = fresh_label ctx "FALLIBLE_OK" in
+      let l_err = fresh_label ctx "FALLIBLE_ERR" in
+      let l_end = fresh_label ctx "FALLIBLE_END" in
+      emit_terminator ctx
+        (Printf.sprintf "br %s -> %s, %s" ok l_ok l_err);
+      emit_label ctx l_ok;
+      emit ctx (Printf.sprintf "store %s+0, %Ld as i64" home ok_disc);
+      (match ok_ty with
+       | Prim t ->
+           (* The payload sits at its C-aligned offset past
+              the i32 status word (i32 at +4, wider at +8) and
+              is loaded only on the Ok arm. *)
+           let poff = if elem_stride t <= 4 then 4 else 8 in
+           let pv = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = load %s+%d as %s" pv c poff
+                (prim_name t));
+           emit ctx
+             (Printf.sprintf "store %s+%d, %s as %s" home ok_off pv
+                (prim_name t))
+       | Raw_ptr ->
+           let pv = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+8 as ptr" pv c);
+           emit ctx
+             (Printf.sprintf "store %s+%d, %s as ptr" home ok_off pv)
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "fallible extern payload of type %s is not in \
+                 the sla unit 21 subset (scalar and ptr \
+                 payloads only)"
+                (ty_name ok_ty)));
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_err;
+      emit ctx (Printf.sprintf "store %s+0, %Ld as i64" home err_disc);
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as i32" home err_off status);
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_end;
+      (* The fallible container register is a live owned
+         register once its status and payload are copied out;
+         SA has no implicit drops, so release it. *)
+      emit ctx (Printf.sprintf "!%s" c);
+      (Reg home, f.ret_ty)
   | Prim Sa_types.Void ->
       emit ctx call_text;
+      drain_pending ctx;
       (Imm "0", Prim Sa_types.Void)
   | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _ ->
       emit ctx call_text;
+      drain_pending ctx;
       (Reg (Option.get out_home), f.ret_ty)
   | Prim Sa_types.Ptr ->
       emit ctx call_text;
+      drain_pending ctx;
       let pair = Option.get out_home in
       let p = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = load %s+0 as ptr" p pair);
@@ -5979,9 +7365,17 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
       emit ctx (Printf.sprintf "%s = load %s+8 as u64" l pair);
       Hashtbl.replace ctx.str_lens p l;
       (Reg p, Prim Sa_types.Ptr)
+  | Slice_ty _ ->
+      emit ctx call_text;
+      drain_pending ctx;
+      let pair = Option.get out_home in
+      let (p, _l) = slice_pair_load ctx pair in
+      Hashtbl.replace ctx.str_durable p true;
+      (Reg p, f.ret_ty)
   | _ ->
       let r = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = %s" r call_text);
+      drain_pending ctx;
       (Reg r, f.ret_ty)
 
 (* Closure parameter annotations in this subset (unit 12):
@@ -6826,6 +8220,31 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                  method surface is push, len, clone, remove, \
                  iter and pop().unwrap())"
                 mname))
+  | Some (Slice_ty elem) ->
+      (match (mname, args) with
+       | "len", [] ->
+           let (_ptr, len, _e) = slice_pair ctx env recv in
+           let is_digits =
+             String.length len > 0 && len.[0] >= '0' && len.[0] <= '9'
+           in
+           if is_digits then
+             (int_operand e.espan len None Sa_types.I32 ~neg:false,
+              Prim Sa_types.I32)
+           else (wrap ctx e.espan (Reg len) Sa_types.I32, Prim Sa_types.I32)
+       | "len", _ -> err e.espan "len takes no arguments"
+       | "clone", [] ->
+           (* A slice clone is the same view: slices are
+              non-owning (ptr, len) pairs, so the pair copies
+              verbatim. *)
+           let (ptr, _len, _e) = slice_pair ctx env recv in
+           (Reg ptr, Slice_ty elem)
+       | "clone", _ -> err e.espan "clone takes no arguments"
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "slice has no method '%s' in sla unit 21 (the \
+                 slice method surface is len and clone)"
+                mname))
   | Some (Iter_ty elem) ->
       let (desc, _elem) = lower_iter_value ctx env recv in
       (match (mname, args) with
@@ -6976,6 +8395,114 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
           "cannot infer the Vec element type of Vec::new() in \
            sla unit 8 (annotate the binding, e.g. let v: \
            Vec<i32> = Vec::new();)"
+  end else
+  if
+    tname = "Box"
+    && not (Hashtbl.mem ctx.structs "Box")
+    && not (Hashtbl.mem ctx.enums "Box")
+  then begin
+    (* Builtin [Box] (unit 21 S2a2), mirroring the canonical
+       [BOX_NEW]/[BOX_INTO_RAW] (sa_std/core/box.sal,
+       [Box_value] at +0): [new] allocates the 8-byte block
+       and stores the payload widened to the full slot;
+       [into_raw] consumes the binding and yields the alloc
+       base as a [u64], so the later [sla_mem_free(^p)] is
+       the single release. *)
+    match mname with
+    | "new" ->
+        (match args with
+         | [ v ] ->
+             let elem =
+               match expected with
+               | Some (Box_ty elem) -> elem
+               | Some ty ->
+                   err e.espan
+                     (Printf.sprintf
+                        "Box::new() used where %s was expected"
+                        (ty_name ty))
+               | None ->
+                   (match static_ty ctx env v with
+                    | Some elem -> elem
+                    | None ->
+                        (match box_literal_elem v with
+                         | Some elem -> elem
+                         | None ->
+                             err e.espan
+                               "cannot infer the Box element \
+                                type of Box::new() in sla unit \
+                                21 (annotate the binding, e.g. \
+                                let b: Box<i32> = Box::new(v);)"))
+             in
+             box_check_elem e.espan elem;
+             let (opnd, vty) =
+               lower_expr ctx env ~expected:(Some elem) v
+             in
+             let opnd = coerce ctx v.espan opnd vty elem in
+             consume_place_expr ctx env v
+               "by the Box::new argument"
+               ~record_loop_ident:false;
+             let b = fresh_reg ctx in
+             emit ctx (Printf.sprintf "%s = alloc 8" b);
+             (match elem with
+              | Prim t when is_integer_ty t ->
+                  let wide =
+                    if is_signed_ty t then Sa_types.I64 else Sa_types.U64
+                  in
+                  let v = convert ctx v.espan opnd t wide in
+                  emit ctx
+                    (Printf.sprintf "store %s+0, %s as %s" b
+                       (operand_text v) (prim_name wide))
+              | Prim Sa_types.I1 ->
+                  let v = fresh_reg ctx in
+                  emit ctx
+                    (Printf.sprintf "%s = zext %s as u64" v
+                       (operand_text opnd));
+                  emit ctx
+                    (Printf.sprintf "store %s+0, %s as u64" b v)
+              | Prim Sa_types.F64 ->
+                  emit ctx
+                    (Printf.sprintf "store %s+0, %s as f64" b
+                       (operand_text opnd))
+              | Raw_ptr ->
+                  emit ctx
+                    (Printf.sprintf "store %s+0, %s as ptr" b
+                       (operand_text opnd))
+              | _ -> err e.espan "internal: Box store of a rejected element");
+             (Reg b, Box_ty elem)
+         | _ -> err e.espan "Box::new() takes exactly one argument")
+    | "into_raw" ->
+        (match args with
+         | [ v ] ->
+             let (opnd, vty) = lower_expr ctx env ~expected:None v in
+             (match vty with
+              | Box_ty _ -> ()
+              | _ ->
+                  err v.espan
+                    (Printf.sprintf
+                       "Box::into_raw takes a Box value, got %s"
+                       (ty_name vty)));
+             (* The binding is consumed: a later read is a
+                use after move, and the [u64] base carries the
+                ownership to its single release. *)
+             (match place_of_expr v with
+              | Some place ->
+                  mark_place_moved ctx env v.espan place
+                    "by Box::into_raw"
+              | None -> ());
+             let (base, mat) = ptr_reg_of ctx opnd in
+             let r = fresh_reg ctx in
+             emit ctx (Printf.sprintf "%s = %s as u64" r base);
+             if mat then emit ctx (Printf.sprintf "!%s" base);
+             (Reg r, Prim Sa_types.U64)
+         | _ ->
+             err e.espan "Box::into_raw() takes exactly one argument")
+    | _ ->
+        err e.espan
+          (Printf.sprintf
+             "Box has no associated function '%s' in sla unit 21 \
+              (Box::new and Box::into_raw are the modelled \
+              surface)"
+             mname)
   end else
   match Hashtbl.find_opt ctx.methods (tname, mname) with
   | None ->
@@ -7505,7 +9032,20 @@ and lower_call ctx env ~expected (e : expr) name args =
                 "internal: closure binding '%s' has no literal"
                 name))
   | _ ->
-  if name = "println" then begin
+  if name = "__slice_view" then begin
+    (* The slice-view intrinsic (unit 21 slice S2): the
+       expected element type, when known, pins the two-
+       argument (ptr, len) form. *)
+    let expected_elem =
+      match expected with
+      | Some (Slice_ty e) -> Some e
+      | _ -> None
+    in
+    let (ptr, _len, elem) =
+      slice_view_pair ctx env e args expected_elem
+    in
+    (Reg ptr, Slice_ty elem)
+  end else if name = "println" then begin
     let newline () =
       let nl = string_const ctx "\n" in
       emit ctx (Printf.sprintf "call @sa_print_bytes(%s, 1)" nl)
@@ -7634,6 +9174,26 @@ and lower_call ctx env ~expected (e : expr) name args =
          end else if mat then emit ctx (Printf.sprintf "!%s" base);
          (Reg r, Prim Sa_types.U8)
      | _ -> err e.espan "PTR_READ_U8 takes exactly one argument")
+  end else if name = "PTR_NULL" then begin
+    (match args with
+     | [] ->
+         let r = fresh_reg ctx in
+         emit ctx (Printf.sprintf "%s = 0 as ptr" r);
+         (Reg r, Raw_ptr)
+     | _ -> err e.espan "PTR_NULL takes no arguments")
+  end else if name = "PTR_READ_U64" then begin
+    (match args with
+     | [ p ] ->
+         let popnd = lower_raw_ptr_arg ctx env p in
+         let (base, mat) = ptr_reg_of ctx popnd in
+         let r = fresh_reg ctx in
+         emit ctx (Printf.sprintf "%s = load %s+0 as u64" r base);
+         if Hashtbl.mem ctx.raw_ptr_add_regs base then begin
+           emit ctx (Printf.sprintf "!%s" base);
+           Hashtbl.remove ctx.raw_ptr_add_regs base
+         end else if mat then emit ctx (Printf.sprintf "!%s" base);
+         (Reg r, Prim Sa_types.U64)
+     | _ -> err e.espan "PTR_READ_U64 takes exactly one argument")
   end else if name = "PTR_BYTE_AT" then begin
     (match args with
      | [ p; n ] ->
@@ -7677,6 +9237,15 @@ and lower_call ctx env ~expected (e : expr) name args =
               let (home, _ty) = lower_coll_value ctx env a in
               let len = vec_load_len ctx home in
               (wrap ctx e.espan (Reg len) ty, Prim ty)
+          | Some (Slice_ty _) ->
+              let (_ptr, len, _e) = slice_pair ctx env a in
+              let is_digits =
+                String.length len > 0 && len.[0] >= '0'
+                && len.[0] <= '9'
+              in
+              if is_digits then
+                (int_operand e.espan len None ty ~neg:false, Prim ty)
+              else (wrap ctx e.espan (Reg len) ty, Prim ty)
           | Some Raw_ptr ->
               (* len on a raw ptr: a known string length wins,
                  otherwise a NUL scan (referee DEF-2 caliber),
@@ -8364,6 +9933,23 @@ and make_result_slot ctx span result_ty string_buf_size =
       `Agg (aggregate_alloc ctx (aggregate_size ctx span result_ty),
             result_ty)
   | Vec_ty elem -> `Vec (vec_home_alloc ctx, elem)
+  | Slice_ty elem ->
+      (* A slice branch result lives in a 16-byte (ptr, len)
+         pair home; branches store their pair into it and
+         pair consumers load through it ([slice_homes]). *)
+      check_slice_elem ctx span elem;
+      let home = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = stack_alloc 16" home);
+      Hashtbl.replace ctx.slice_homes home ();
+      `Slice (home, elem)
+  | Box_ty _ ->
+      err span
+        "a branch producing a Box is not in the sla unit 21 \
+         subset (Box branch results are a later slice)"
+  | Ref_ty _ ->
+      err span
+        "a branch producing a reference is not in the sla \
+         unit 21 subset (references cannot be stored)"
   | Map_ty _ | Set_ty _ -> `Coll (vec_home_alloc ctx, result_ty)
   | Closure_ty _ ->
       err span
@@ -8383,6 +9969,7 @@ and result_operand = function
   | `Array (home, elem, n) -> (Reg home, Array_ty (elem, n))
   | `Agg (home, ty) -> (Reg home, ty)
   | `Vec (home, elem) -> (Reg home, Vec_ty elem)
+  | `Slice (home, elem) -> (Reg home, Slice_ty elem)
   | `Coll (home, ty) -> (Reg home, ty)
   | `Void -> (Imm "0", Prim Sa_types.Void)
 
@@ -8602,6 +10189,18 @@ and lower_block_into ctx env (b : block) result =
              "branch tail has type %s, expected %s"
              (ty_name (Vec_ty selem)) (ty_name (Vec_ty elem)));
       vec_copy_into ctx t.espan home src elem
+  | Some t, `Slice (home, elem) ->
+      let (ptr, len, eelem) = slice_pair ctx env' t in
+      if eelem <> elem then
+        err t.espan
+          (Printf.sprintf
+             "branch tail has type %s, expected %s"
+             (ty_name (Slice_ty eelem)) (ty_name (Slice_ty elem)));
+      (* The pair home outlives the branch, so frame-local
+         viewed bytes heap-copy first, like a field store. *)
+      let ptr = slice_heap_copy ctx t.espan ptr len elem in
+      emit ctx (Printf.sprintf "store %s+0, %s as ptr" home ptr);
+      emit ctx (Printf.sprintf "store %s+8, %s as u64" home len)
   | Some t, `Coll (home, cty) ->
       let (src, sty) = lower_coll_value ctx env' t in
       (match (cty, sty) with
@@ -8778,6 +10377,24 @@ and bind_payload_field ctx env span home fty off bname =
       let dst = vec_home_alloc ctx in
       vec_copy_into ctx span dst (addr_of ctx home off) elem;
       (bname, (dst, fty, true)) :: env
+  | Box_ty elem ->
+      (* Box payload: load the stored alloc base; the match
+         consumes the scrutinee, so the binding owns it. *)
+      box_check_elem span elem;
+      let r = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = load %s+%d as ptr" r home off);
+      (bname, (r, fty, true)) :: env
+  | Slice_ty _ ->
+      (* Slice payload: load the stored (ptr, len) pair;
+         stored views are durable by construction. *)
+      let (p, _l) = slice_pair_load ctx (addr_of ctx home off) in
+      Hashtbl.replace ctx.str_durable p true;
+      (bname, (p, fty, false)) :: env
+  | Ref_ty _ ->
+      err span
+        "reference payload fields are not in the sla unit 21 \
+         subset (references cannot be stored)"
   | Map_ty _ | Set_ty _ ->
       err span "map/set payload fields are not in the sla unit 10 subset"
   | Closure_ty _ ->
@@ -9700,6 +11317,15 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
                             index_addr ctx env e home elem n idx
                           in
                           (addr_of ctx ptr off, fty, Some l_miss)
+                      | Some (Slice_ty elem) ->
+                          let (ptr_text, len_text, _e) =
+                            slice_pair ctx env target
+                          in
+                          let (ptr, l_miss) =
+                            slice_index_addr ctx env ptr_text len_text
+                              elem idx
+                          in
+                          (addr_of ctx ptr off, fty, Some l_miss)
                       | _ ->
                           let (home, _) = aggregate_home ctx env base in
                           (addr_of ctx home off, fty, None))
@@ -9730,6 +11356,15 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
        | Some (Vec_ty elem) ->
            let (home, _e) = lower_vec_value ctx env target in
            let (ptr, l_miss) = vec_index_addr ctx env home elem idx in
+           (ptr, elem, Some l_miss)
+       | Some (Slice_ty elem) ->
+           (* A slice element write bounds-checks as a write
+              (miss panics 87 via the caller's miss handling),
+              like a Vec element write. *)
+           let (ptr_text, len_text, _e) = slice_pair ctx env target in
+           let (ptr, l_miss) =
+             slice_index_addr ctx env ptr_text len_text elem idx
+           in
            (ptr, elem, Some l_miss)
        | _ ->
            let (home, elem, n) = lower_array_value ctx env target in
@@ -9953,6 +11588,34 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                 let home = vec_home_alloc ctx in
                 vec_copy_into ctx s.sspan home (operand_text opnd) elem;
                 ((name, (home, ty, true)) :: env, false))
+       | Box_ty elem ->
+           (* Box binding (unit 21 S2a2): the env reg is the
+              alloc base itself.  A fresh [Box::new] / call
+              result binds directly; a plain let from a Box
+              binding moves it (no copy can alias the block). *)
+           box_check_elem s.sspan elem;
+           let reg =
+             match value.edesc with
+             | Ident src ->
+                 mark_place_moved ctx env s.sspan src
+                   (Printf.sprintf "by the let-binding of '%s'" name);
+                 operand_text opnd
+             | Field _ ->
+                 (* Clone on extract (unit 19): the field place
+                    stays live, so the binding takes a fresh
+                    block holding a copy of the payload word. *)
+                 let (base, mat) = ptr_reg_of ctx opnd in
+                 let nb = fresh_reg ctx in
+                 emit ctx (Printf.sprintf "%s = alloc 8" nb);
+                 let w = fresh_reg ctx in
+                 emit ctx
+                   (Printf.sprintf "%s = load %s+0 as u64" w base);
+                 emit ctx (Printf.sprintf "store %s+0, %s as u64" nb w);
+                 if mat then emit ctx (Printf.sprintf "!%s" base);
+                 nb
+             | _ -> operand_text opnd
+           in
+           ((name, (reg, ty, true)) :: env, false)
        | Iter_ty _elem ->
            (match value.edesc with
             | Method_call _ | Call _ | If_expr _ | Match_expr _ ->
@@ -9965,6 +11628,33 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                    source descriptor copied in. *)
                 let home = iter_desc_copy ctx (operand_text opnd) in
                 ((name, (home, ty, true)) :: env, false))
+       | Slice_ty elem ->
+           (* Slice binding: the env reg is the view's ptr
+              text with its length registered, like a string
+              binding; the view is non-owning, so no move
+              tracking and no copy.  A branch-result pair home
+              loads through to its ptr first. *)
+           let text = operand_text opnd in
+           let text =
+             if Hashtbl.mem ctx.slice_homes text then begin
+               let (p, _l) = slice_pair_load ctx text in
+               p
+             end else if Hashtbl.mem ctx.str_lens text then text
+             else begin
+               let (ptr, _len, eelem) = slice_pair ctx env value in
+               if eelem <> elem then
+                 err s.sspan
+                   (Printf.sprintf
+                      "let '%s' value has type %s, expected %s" name
+                      (ty_name (Slice_ty eelem)) (ty_name ty));
+               ptr
+             end
+           in
+           ((name, (text, ty, false)) :: env, false)
+       | Ref_ty _ ->
+           err s.sspan
+             "cannot bind a reference value in sla unit 21 \
+              (references cannot be stored)"
        | Map_ty _ | Set_ty _ ->
            (match value.edesc with
             | Assoc_call _ | Call _ | Method_call _ | If_expr _
@@ -10016,6 +11706,100 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                      name)
             | _ -> ());
            let assign_result =
+           (match Hashtbl.find_opt ctx.ref_slots old_reg with
+            | Some _slot_ty ->
+                (* Assignment to a [&] parameter writes through
+                   the caller's slot (unit 21 slice S2), so the
+                   caller observes the new value. *)
+                (match compound with
+                 | Some op ->
+                     (match ty with
+                      | Prim t when is_integer_ty t || is_float_ty t ->
+                          let bin =
+                            { edesc =
+                                Binary
+                                  (op,
+                                   { edesc = Ident name; espan = s.sspan },
+                                   value);
+                              espan = s.sspan }
+                          in
+                          let (opnd, vty) =
+                            lower_expr ctx env ~expected:(Some ty) bin
+                          in
+                          let opnd = coerce ctx s.sspan opnd vty ty in
+                          let v = wrap ctx s.sspan opnd t in
+                          emit ctx
+                            (Printf.sprintf "store %s+0, %s as %s" old_reg
+                               (operand_text v) (prim_name t));
+                          (env, false)
+                      | _ ->
+                          err s.sspan
+                            (Printf.sprintf
+                               "compound assignment to '%s' of type \
+                                %s is not in the sla unit 21 subset"
+                               name (ty_name ty)))
+                 | None ->
+                     (match ty with
+                      | Prim Sa_types.Ptr ->
+                          let (text, len_text) =
+                            string_operand ctx env value
+                          in
+                          let text =
+                            slice_heap_copy ctx s.sspan text len_text
+                              (Prim Sa_types.U8)
+                          in
+                          emit ctx
+                            (Printf.sprintf "store %s+0, %s as ptr"
+                               old_reg text);
+                          emit ctx
+                            (Printf.sprintf "store %s+8, %s as u64"
+                               old_reg len_text);
+                          (env, false)
+                      | Slice_ty elem ->
+                          let (ptr, len, eelem) =
+                            slice_pair ctx env value
+                          in
+                          if eelem <> elem then
+                            err s.sspan
+                              (Printf.sprintf
+                                 "assignment to '%s' has type %s, \
+                                  expected %s"
+                                 name (ty_name (Slice_ty eelem))
+                                 (ty_name ty));
+                          let ptr =
+                            slice_heap_copy ctx s.sspan ptr len elem
+                          in
+                          emit ctx
+                            (Printf.sprintf "store %s+0, %s as ptr"
+                               old_reg ptr);
+                          emit ctx
+                            (Printf.sprintf "store %s+8, %s as u64"
+                               old_reg len);
+                          (env, false)
+                      | Raw_ptr ->
+                          let opnd = lower_raw_ptr_arg ctx env value in
+                          emit ctx
+                            (Printf.sprintf "store %s+0, %s as ptr"
+                               old_reg (operand_text opnd));
+                          (env, false)
+                      | Prim t ->
+                          let (opnd, vty) =
+                            lower_expr ctx env ~expected:(Some ty) value
+                          in
+                          let opnd = coerce ctx s.sspan opnd vty ty in
+                          let v = wrap ctx s.sspan opnd t in
+                          emit ctx
+                            (Printf.sprintf "store %s+0, %s as %s"
+                               old_reg (operand_text v) (prim_name t));
+                          (env, false)
+                      | _ ->
+                          err s.sspan
+                            (Printf.sprintf
+                               "assignment to & parameter '%s' of \
+                                type %s is not in the sla unit 21 \
+                                subset"
+                               name (ty_name ty))))
+            | None ->
            (match compound with
             | Some op ->
                 (match ty with
@@ -10281,6 +12065,51 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                           loop is not in the sla unit 7 subset";
                      let (text, _len) = string_operand ctx env value in
                      ((name, (text, ty, false)) :: env, false)
+                 | Box_ty elem ->
+                     (* Whole-Box assignment rebinds the alloc
+                        base (the old block is abandoned, like a
+                        Vec rebind abandons its buffer); a pinned
+                        binding writes the new base through its
+                        slot.  The assignment reinitialises the
+                        binding below, so a moved Box can be
+                        rebound. *)
+                     box_check_elem s.sspan elem;
+                     let (opnd, vty) =
+                       lower_expr ctx env ~expected:(Some ty) value
+                     in
+                     if vty <> ty then
+                       err s.sspan
+                         (Printf.sprintf
+                            "assignment to '%s' has type %s, \
+                             expected %s"
+                            name (ty_name vty) (ty_name ty));
+                     let text =
+                       match value.edesc with
+                       | Ident _ | Field _ ->
+                           (* Clone on assignment, like a Vec
+                              deep-copy assignment: the source
+                              place stays live. *)
+                           let (base, mat) = ptr_reg_of ctx opnd in
+                           let nb = fresh_reg ctx in
+                           emit ctx (Printf.sprintf "%s = alloc 8" nb);
+                           let w = fresh_reg ctx in
+                           emit ctx
+                             (Printf.sprintf
+                                "%s = load %s+0 as u64" w base);
+                           emit ctx
+                             (Printf.sprintf
+                                "store %s+0, %s as u64" nb w);
+                           if mat then emit ctx (Printf.sprintf "!%s" base);
+                           nb
+                       | _ -> operand_text opnd
+                     in
+                     if pinned then begin
+                       if text <> old_reg then
+                         emit ctx
+                           (Printf.sprintf "%s = %s" old_reg text);
+                       (env, false)
+                     end else
+                       ((name, (text, ty, false)) :: env, false)
                  | Raw_ptr ->
                      let opnd =
                        match static_ty ctx env value with
@@ -10352,13 +12181,38 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                             (ty_name ty));
                      iter_desc_copy_into ctx old_reg src;
                      (env, false)
+                 | Slice_ty elem ->
+                     (* Whole-slice assignment rebinds the view
+                        pair, like a string assignment; the
+                        same loop restriction applies (the env
+                        pair text cannot change across a back
+                        edge). *)
+                     if ctx.loops <> [] then
+                       err s.sspan
+                         "assignment to a slice variable inside a \
+                          loop is not in the sla unit 21 subset";
+                     let (ptr, _len, eelem) = slice_pair ctx env value in
+                     if eelem <> elem then
+                       err s.sspan
+                         (Printf.sprintf
+                            "assignment to '%s' has type %s, \
+                             expected %s"
+                            name (ty_name (Slice_ty eelem)) (ty_name ty));
+                     ((name, (ptr, ty, false)) :: env, false)
+                 | Ref_ty _ ->
+                     err s.sspan
+                       (Printf.sprintf
+                          "cannot assign to reference binding \
+                           '%s' in sla unit 21 (references cannot \
+                           be stored)"
+                          name)
                  | Closure_ty _ ->
                      err s.sspan
                        (Printf.sprintf
                           "cannot assign to closure binding \
                            '%s' in sla unit 12"
                           name)
-                 | Ty_var _ | Generic_ty _ -> err s.sspan "internal: generic type was not monomorphized"))
+                 | Ty_var _ | Generic_ty _ -> err s.sspan "internal: generic type was not monomorphized")))
            in
            (* unit 19: the right-hand side consumes an owned
               place; the assignment then reinitialises the
@@ -10492,6 +12346,20 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            let opnd = raw_ptr_return_operand ctx env e in
            emit_terminator ctx
              (Printf.sprintf "return %s" (operand_text opnd))
+       | Some e, Box_ty elem ->
+           (* Box return: the alloc base returns as a ptr
+              register; ownership transfers to the caller. *)
+           box_check_elem s.sspan elem;
+           let (opnd, ty) =
+             lower_expr ctx env ~expected:(Some (Box_ty elem)) e
+           in
+           if ty <> Box_ty elem then
+             err s.sspan
+               (Printf.sprintf
+                  "return value has type %s, expected %s"
+                  (ty_name ty) (ty_name (Box_ty elem)));
+           emit_terminator ctx
+             (Printf.sprintf "return %s" (operand_text opnd))
        | Some e, Prim ret ->
            let (opnd, ty) = lower_expr ctx env ~expected:(Some (Prim ret)) e in
            let opnd = coerce ctx s.sspan opnd ty (Prim ret) in
@@ -10528,6 +12396,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            err s.sspan
              "iterator return values are not in the sla unit \
               20 subset (iterators cannot be returned)"
+       | Some e, Slice_ty elem -> lower_slice_return ctx env e elem
+       | Some _, Ref_ty _ ->
+           err s.sspan
+             "reference return values are not in the sla unit \
+              21 subset (references cannot be returned)"
        | Some _, (Ty_var _ | Generic_ty _) -> err s.sspan "internal: generic type was not monomorphized");
       (match value with
        | Some e ->
@@ -10537,7 +12410,10 @@ and lower_stmt ctx env (s : stmt) : env * bool =
       ctx.in_return <- false;
       (env, true)
   | Expr_stmt e ->
-      let (_opnd, _ty) = lower_expr ctx env ~expected:None e in
+      let (_opnd, ty) = lower_expr ctx env ~expected:None e in
+      (* A discarded fallible result is a loud error (unit
+         21): the error status may not be dropped silently. *)
+      check_fallible_not_discarded ctx e.espan ty;
       (env, stmt_diverges ctx env s)
   | Block_stmt b ->
       (* Same write-through rule as [if] branches: assignments to
@@ -10702,15 +12578,25 @@ let lower_func ctx (f : func_decl) =
        err f.fspan
          "iterator return values are not in the sla unit 20 \
           subset (iterators cannot be returned)"
+   | Slice_ty elem -> check_slice_elem ctx f.fspan elem
+   | Box_ty elem -> box_check_elem f.fspan elem
+   | Ref_ty _ ->
+       err f.fspan
+         "reference return values are not in the sla unit 21 \
+          subset (references cannot be returned)"
    | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized");
   List.iter
-    (fun (p : param) ->
+    (fun (p0 : param) ->
+       let p = norm_param p0 in
        (match p.pty with
         | Prim t -> check_lowerable_ty f.fspan t
         | Raw_ptr -> ()
         | Array_ty (elem, _) -> check_array_elem_ty f.fspan elem
         | Struct_ty _ | Enum_ty _ -> ()
         | Vec_ty elem -> vec_check_elem ctx f.fspan elem
+        | Box_ty elem -> box_check_elem f.fspan elem
+        | Slice_ty elem -> check_slice_elem ctx f.fspan elem
+        | Ref_ty _ -> err f.fspan "internal: ref type was not normalised"
         | Map_ty _ | Set_ty _ ->
             err f.fspan
               "map/set parameters are not in the sla unit 10 subset"
@@ -10725,8 +12611,8 @@ let lower_func ctx (f : func_decl) =
         | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized");
        if p.pborrow then
          match p.pty with
-         | Prim Sa_types.Ptr | Array_ty _ | Struct_ty _ | Enum_ty _
-         | Vec_ty _ -> ()
+         | Prim _ | Raw_ptr | Array_ty _ | Struct_ty _ | Enum_ty _
+         | Vec_ty _ | Box_ty _ -> ()
          | _ ->
              err f.fspan
                (Printf.sprintf
@@ -10758,35 +12644,85 @@ let lower_func ctx (f : func_decl) =
     (fun (p : param) ->
        if p.pborrow then Hashtbl.replace ctx.borrow_params p.pname ())
     f.params;
+  Hashtbl.clear ctx.ref_params;
+  Hashtbl.clear ctx.ref_slots;
+  Hashtbl.clear ctx.pair_writeback;
+  ctx.pending_writebacks <- [];
+  ctx.pending_miss <- [];
+  List.iter
+    (fun (p0 : param) ->
+       let p = norm_param p0 in
+       if p.pref then begin
+         Hashtbl.replace ctx.ref_params p.pname ();
+         (match p.pty with
+          | Box_ty _ ->
+              err f.fspan
+                "Box & parameters are not in the sla unit 21 \
+                 subset (Box ref parameters are a later slice)"
+          | Prim _ | Raw_ptr | Slice_ty _ ->
+              Hashtbl.replace ctx.ref_slots p.pname p.pty
+          | _ -> ())
+       end)
+    f.params;
   let agg_ret =
     is_aggregate_ty f.ret_ty || is_vec_ty f.ret_ty
     || is_array_ty f.ret_ty
   in
   let str_ret = f.ret_ty = Prim Sa_types.Ptr in
+  let slice_ret = is_slice_ty f.ret_ty in
   ctx.cur_out <-
     (if agg_ret then Some "__sla_out"
-     else if str_ret then Some "__sla_str_out"
+     else if str_ret || slice_ret then Some "__sla_str_out"
      else None);
   let sa_ret_name =
     match f.ret_ty with
     | Prim Sa_types.Ptr -> "void"
     | Raw_ptr -> "ptr"
+    | Box_ty _ -> "ptr"
     | Prim t -> prim_name t
+    | Enum_ty n when f.is_extern && res_payloads_ty ctx n <> None ->
+        (* A fallible extern prototype declares its [T!]
+           container return so the SA backend applies the
+           fallible ABI. *)
+        (match Option.get (res_payloads_ty ctx n) with
+         | Prim t, _ -> prim_name t ^ "!"
+         | Raw_ptr, _ -> "ptr!"
+         | _ -> "void")
     | _ -> "void"
+  in
+  let ext_fallible =
+    f.is_extern
+    && (match f.ret_ty with
+        | Enum_ty n -> res_payloads_ty ctx n <> None
+        | _ -> false)
   in
   let param_text =
     String.concat ", "
-      ((if agg_ret then [ "__sla_out: ptr" ]
-        else if str_ret then [ "__sla_str_out: ptr" ]
+      ((if agg_ret && not ext_fallible then [ "__sla_out: ptr" ]
+        else if str_ret || slice_ret then [ "__sla_str_out: ptr" ]
         else [])
        @ List.concat_map
-           (fun (p : param) ->
+           (fun (p0 : param) ->
+              let p = norm_param p0 in
+              if p.pref then
+                (* A [&] parameter travels as one address: the
+                   caller's home for aggregates/Vecs/arrays, a
+                   caller slot pointer for scalars, strings
+                   and slices. *)
+                [ Printf.sprintf "%s: ptr" p.pname ]
+              else
               match p.pty with
               | Prim Sa_types.Ptr ->
                   [ Printf.sprintf "&%s: ptr" p.pname;
                     Printf.sprintf "%s__sla_len: u64" p.pname ]
+              | Slice_ty _ ->
+                  [ Printf.sprintf "&%s: ptr" p.pname;
+                    Printf.sprintf "%s__sla_len: u64" p.pname ]
+              | Ref_ty _ ->
+                  err f.fspan "internal: ref type was not normalised"
               | Prim t -> [ Printf.sprintf "%s: %s" p.pname (prim_name t) ]
               | Raw_ptr -> [ Printf.sprintf "%s: ptr" p.pname ]
+              | Box_ty _ -> [ Printf.sprintf "%s: ptr" p.pname ]
               | Array_ty _ | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
                   [ Printf.sprintf "%s: ptr" p.pname ]
               | Map_ty _ | Set_ty _ ->
@@ -10812,7 +12748,25 @@ let lower_func ctx (f : func_decl) =
          err f.fspan
            "extern fn array return values are not in the sla \
             unit 11 subset"
-     | Struct_ty _ | Enum_ty _ ->
+     | Struct_ty _ ->
+         err f.fspan
+           "extern fn struct/enum return values are not in the \
+            sla unit 7 subset"
+     | Enum_ty n when res_payloads_ty ctx n <> None ->
+         (match Option.get (res_payloads_ty ctx n) with
+          | Prim Sa_types.Ptr, _ ->
+              err f.fspan
+                "fallible extern string payloads are not in \
+                 the sla unit 21 subset"
+          | Prim _, _ | Raw_ptr, _ -> ()
+          | ok_ty, _ ->
+              err f.fspan
+                (Printf.sprintf
+                   "fallible extern payload of type %s is not \
+                    in the sla unit 21 subset (scalar and ptr \
+                    payloads only)"
+                   (ty_name ok_ty)))
+     | Enum_ty _ ->
          err f.fspan
            "extern fn struct/enum return values are not in the \
             sla unit 7 subset"
@@ -10828,14 +12782,31 @@ let lower_func ctx (f : func_decl) =
          err f.fspan
            "extern fn iterator return values are not in the \
             sla unit 20 subset"
+     | Box_ty _ ->
+         err f.fspan
+           "extern fn Box return values are not in the sla \
+            unit 21 subset"
      | _ -> ());
     List.iter
-      (fun (p : param) ->
+      (fun (p0 : param) ->
+         let p = norm_param p0 in
          if p.pborrow then
            err f.fspan
              "extern fn borrow parameters are not in the sla \
               unit 11 subset";
          match p.pty with
+         | Prim _ | Raw_ptr | Slice_ty _ when p.pref ->
+             (* A [&] extern parameter travels as the address
+                of the caller's slot (an out-parameter); the
+                extern surface is that one pointer. *)
+             ()
+         | Slice_ty _ ->
+             err f.fspan
+               "extern fn slice parameters are not in the sla \
+                unit 21 subset (the ptr+len pair has no extern \
+                surface)"
+         | Ref_ty _ ->
+             err f.fspan "internal: ref type was not normalised"
          | Array_ty _ ->
              err f.fspan
                "extern fn array parameters are not in the sla \
@@ -10867,6 +12838,10 @@ let lower_func ctx (f : func_decl) =
                 surface)"
          | Raw_ptr -> ()
          | Prim _ -> ()
+         | Box_ty _ ->
+             err f.fspan
+               "extern fn Box parameters are not in the sla \
+                unit 21 subset"
          | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized")
       f.params;
   end;
@@ -10886,10 +12861,11 @@ let lower_func ctx (f : func_decl) =
        directly, so writes through them are caller-visible. *)
     let env =
       List.map
-        (fun (p : param) ->
+        (fun (p0 : param) ->
+           let p = norm_param p0 in
            match p.pty with
            | Struct_ty _ | Enum_ty _ ->
-               if p.pborrow then (p.pname, (p.pname, p.pty, true))
+               if p.pborrow || p.pref then (p.pname, (p.pname, p.pty, true))
                else begin
                  let home =
                    aggregate_alloc ctx (aggregate_size ctx f.fspan p.pty)
@@ -10898,7 +12874,7 @@ let lower_func ctx (f : func_decl) =
                  (p.pname, (home, p.pty, true))
                end
            | Vec_ty elem ->
-               if p.pborrow then (p.pname, (p.pname, p.pty, true))
+               if p.pborrow || p.pref then (p.pname, (p.pname, p.pty, true))
                else begin
                  (* Vec parameters copy at entry (value
                     semantics, like aggregates): the callee's
@@ -10907,11 +12883,28 @@ let lower_func ctx (f : func_decl) =
                  vec_copy_into ctx f.fspan home p.pname elem;
                  (p.pname, (home, p.pty, true))
                end
+           | Prim Sa_types.Ptr when p.pref ->
+               (* String [&] parameter: the SA register is the
+                  caller's pair-slot pointer; reads and writes
+                  go through [ref_slots]. *)
+               (p.pname, (p.pname, p.pty, true))
            | Prim Sa_types.Ptr ->
                (* String parameter: the borrowed ptr plus its
                   hidden length parameter.  The bytes belong to
                   the caller and outlive this frame, so the
                   pointer is durable (returnable as-is). *)
+               Hashtbl.replace ctx.str_lens p.pname
+                 (p.pname ^ "__sla_len");
+               Hashtbl.replace ctx.str_durable p.pname true;
+               (p.pname, (p.pname, p.pty, false))
+           | Slice_ty _ when p.pref ->
+               (* Slice [&] parameter: pair-slot pointer, like
+                  the string [&] parameter. *)
+               (p.pname, (p.pname, p.pty, true))
+           | Slice_ty _ ->
+               (* Slice parameter: borrowed ptr plus hidden
+                  length, like a string parameter; the viewed
+                  bytes belong to the caller. *)
                Hashtbl.replace ctx.str_lens p.pname
                  (p.pname ^ "__sla_len");
                Hashtbl.replace ctx.str_durable p.pname true;
@@ -11031,8 +13024,21 @@ let lower_func ctx (f : func_decl) =
                  (ty_name (Array_ty (elem, n))));
           array_copy ctx t.espan out src elem n;
           emit_terminator ctx "return"
+      | Some t, Slice_ty elem -> lower_slice_return ctx env' t elem
       | Some t, Raw_ptr ->
           let opnd = raw_ptr_return_operand ctx env' t in
+          emit_terminator ctx
+            (Printf.sprintf "return %s" (operand_text opnd))
+      | Some t, Box_ty elem ->
+          box_check_elem t.espan elem;
+          let (opnd, ty) =
+            lower_expr ctx env' ~expected:(Some (Box_ty elem)) t
+          in
+          if ty <> Box_ty elem then
+            err t.espan
+              (Printf.sprintf
+                 "function tail has type %s, expected %s"
+                 (ty_name ty) (ty_name (Box_ty elem)));
           emit_terminator ctx
             (Printf.sprintf "return %s" (operand_text opnd))
       | Some t, Prim ret when ret <> Sa_types.Void ->
@@ -11092,11 +13098,15 @@ let lower_test ctx (t : test_decl) =
    is unresolved and rejected loudly, naming the path. *)
 let resolved_imports =
   [ "sa_std/fmt.sai"; "sa_std/io/print.sai"; "sa_std/string.sa";
+    "sa_std/math.sai"; "sa_std/num.sai"; "sa_std/modstate.sai";
+    "sa_std/ts_host.sai";
+    "sa_std/env.sai"; "sa_std/io.sai"; "sa_std/text/regex.sai";
+    "sa_std/thread.sai"; "sa_std/testing/assert.sai";
     "sa_std/string_format.sa"; "sa_std/core/slice.sa";
     "sa_std/vec.sa"; "sa_std/hashmap.sa"; "sa_std/btree_map.sa";
     "sa_std/hashset.sa"; "sa_std/btree_set.sa";
     "sa_std/core/option.sa"; "sa_std/core/result.sa";
-    "sa_std/ptr.sa" ]
+    "sa_std/ptr.sa"; "sa_std/core/box.sa" ]
 
 let lower_program (prog : program) : string =
   let prog = Sla_mono.monomorphize prog in
@@ -11140,7 +13150,8 @@ let lower_program (prog : program) : string =
                     fname = mangled;
                     params =
                       (if has_self then
-                         { pname = "self"; pty = self_ty; pborrow = false } :: m.params
+                         { pname = "self"; pty = self_ty; pborrow = false;
+                           pref = false } :: m.params
                        else m.params) }
                 in
                 Hashtbl.add sigs mangled full;
@@ -11184,6 +13195,11 @@ let lower_program (prog : program) : string =
       need_print_bool = false; need_str_build = false;
       need_fmt_f64 = false; loops = [];
       borrow_params = Hashtbl.create 8;
+      ref_params = Hashtbl.create 8;
+      ref_slots = Hashtbl.create 8;
+      pair_writeback = Hashtbl.create 8;
+      slice_homes = Hashtbl.create 8;
+      pending_writebacks = []; pending_miss = [];
       va_cursors = Hashtbl.create 4;
       closure_lits = Hashtbl.create 16;
       closure_depth = 0;
@@ -11255,7 +13271,8 @@ let lower_program (prog : program) : string =
   let head = Buffer.create 1024 in
   Buffer.add_string head
     "// generated by ocaml-sci sla frontend unit 7 (sla -> sa)\n";
-  if ctx.need_print_extern then
+  if ctx.need_print_extern && not (Hashtbl.mem ctx.sigs "sa_print_bytes")
+  then
     Buffer.add_string head
       "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n\n";
   if ctx.need_fmt_f64 then
