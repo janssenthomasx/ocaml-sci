@@ -161,6 +161,12 @@ external unix_waitpid_raw : int -> int -> int * int = "sa_unix_waitpid_raw"
 external unix_setpgid : int -> int -> int = "sa_unix_setpgid"
 external unix_getpgid : int -> int = "sa_unix_getpgid"
 external unix_getsid : int -> int = "sa_unix_getsid"
+external signal_watch_c : int -> int = "sa_signal_watch_c"
+external signal_ignore_c : int -> int = "sa_signal_ignore_c"
+external signal_default_c : int -> int = "sa_signal_default_c"
+external signal_pending_c : unit -> int64 = "sa_signal_pending_c"
+external signal_clear_c : unit -> unit = "sa_signal_clear_c"
+external alarm_c : int -> int = "sa_alarm_c"
 external ifaddrs_json : unit -> string = "sa_ifaddrs_json"
 external if_nametoindex_c : string -> int = "sa_if_nametoindex"
 external monotonic_ns_c : unit -> int64 = "sa_monotonic_ns"
@@ -19337,6 +19343,7 @@ and call_builtin it name args =
          (match Unix.fork () with
           | 0 ->
               unix_fork_child := true;
+              signal_clear_c ();
               thr_tls_state := 0L; last_errno_state := 0L;
               thr_current_tid := Unix.getpid ();
               VInt 0L
@@ -19415,6 +19422,26 @@ and call_builtin it name args =
       let code = Int64.to_int (to_int64 (need 0)) in
       if !unix_fork_child then Unix._exit code
       else raise (Exit_exn code)
+  | "sa_signal_watch" | "sa_signal_ignore" | "sa_signal_default" ->
+      let f =
+        match name with
+        | "sa_signal_watch" -> signal_watch_c
+        | "sa_signal_ignore" -> signal_ignore_c
+        | _ -> signal_default_c
+      in
+      let ret = f (Int64.to_int (to_int64 (need 0))) in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_signal_pending" -> VInt (signal_pending_c ())
+  | "sa_alarm" ->
+      let ms = to_int64 (need 0) in
+      if ms < 0L || ms > 86400000L then begin
+        last_errno_state := 22L; VInt (-22L)
+      end else begin
+        let ret = alarm_c (Int64.to_int ms) in
+        if ret < 0 then last_errno_state := Int64.of_int (-ret);
+        VInt (Int64.of_int ret)
+      end
   | "sa_thr_mutex_init" | "sa_thr_cond_init" ->
       (try
          mem_store it (need 0) I64 (VInt 0L);
@@ -31748,10 +31775,17 @@ and call_builtin it name args =
                     if timeout_ms < 0 then -1.0
                     else float_of_int timeout_ms /. 1000.0
                   in
-                  let (rready, wready, _) =
-                    try Unix.select rd wr [] timeout
-                    with Unix.Unix_error _ -> ([], [], [])
+                  let sel =
+                    try `Ok (Unix.select rd wr [] timeout)
+                    with
+                    | Unix.Unix_error (Unix.EINTR, _, _) -> `Eintr
+                    | Unix.Unix_error _ -> `Ok ([], [], [])
                   in
+                  match sel with
+                  | `Eintr ->
+                      last_errno_state := 4L;
+                      VInt 4L
+                  | `Ok (rready, wready, _) ->
                   let ready =
                     List.filter_map
                       (fun (fd, ev, data) ->

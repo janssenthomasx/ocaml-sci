@@ -29775,6 +29775,95 @@ let test_unix_proc () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "unix proc asm" false (Printexc.to_string e))
 
+
+let test_signal () =
+  let src = prelude ^
+    "@extern sa_signal_watch(sig: i32) -> i32\n\
+     @extern sa_signal_pending() -> u64\n\
+     @extern sa_signal_ignore(sig: i32) -> i32\n\
+     @extern sa_signal_default(sig: i32) -> i32\n\
+     @extern sa_alarm(ms: u64) -> i32\n\
+     @extern sa_unix_kill(pid: i32, sig: i32) -> i32\n\
+     @extern sa_unix_fork() -> i32\n\
+     @extern sa_unix_waitpid(pid: i32, &out: ptr, options: i32) -> i32\n\
+     @extern sa_unix_exit(code: i32) -> void\n\
+     @extern sa_std_process_id() -> u32\n\
+     @extern sa_term_epoll_create(flags: u32, &out_handle: ptr) -> i32\n\
+     @extern sa_term_epoll_wait(epoll: u64, &events: ptr, max_events: u64, timeout_ms: i32, &out_count: ptr) -> i32\n\
+     @extern sa_term_epoll_close(handle: u64) -> i32\n\
+     @chk(v: i64, want: i64) -> i64:\n\
+     L_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    return 1\n\
+     L_N:\n    !ok\n    return 0\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    cnt = 0 as i64\n    slot = alloc 16\n    evbuf = alloc 64\n    st = alloc 8\n\
+    \    me = call @sa_std_process_id()\n\
+    \    r = call @sa_signal_watch(10)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_signal_watch(9)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_signal_watch(65)\n    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_unix_kill(me, 10)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    p = call @sa_signal_pending()\n    c = call @chk(p, 512)\n    cnt = add cnt, c\n    !c\n    !p\n\
+    \    p = call @sa_signal_pending()\n    c = call @chk(p, 0)\n    cnt = add cnt, c\n    !c\n    !p\n\
+    \    r = call @sa_signal_ignore(15)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_unix_kill(me, 15)\n    !r\n\
+    \    p = call @sa_signal_pending()\n    c = call @chk(p, 0)\n    cnt = add cnt, c\n    !c\n    !p\n\
+    \    r = call @sa_term_epoll_create(0, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    ep = load slot+0 as u64\n\
+    \    r = call @sa_signal_watch(14)\n    !r\n\
+    \    r = call @sa_alarm(100)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_term_epoll_wait(ep, &evbuf, 4, 5000, &slot)\n\
+    \    c = call @chk(r, 4)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    p = call @sa_signal_pending()\n    c = call @chk(p, 8192)\n    cnt = add cnt, c\n    !c\n    !p\n\
+    \    r = call @sa_alarm(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_term_epoll_close(ep)\n    !r\n    !ep\n\
+    \    pid = call @sa_unix_fork()\n\
+    \    isc = eq pid, 0\n    br isc -> L_C1, L_P1\n\
+     L_C1:\n    !isc\n    !pid\n    !cnt\n    !me\n    !slot\n    !evbuf\n    !st\n\
+    \    r = call @sa_signal_default(10)\n    !r\n\
+    \    me2 = call @sa_std_process_id()\n\
+    \    r = call @sa_unix_kill(me2, 10)\n    !r\n    !me2\n\
+    \    call @sa_unix_exit(44)\n    return 99\n\
+     L_P1:\n    !isc\n    !me\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    !w\n    !pid\n\
+    \    v = load st+0 as i32\n\
+    \    a = eq v, 10\n    b = eq v, 11264\n    good = or a, b\n\
+    \    !a\n    !b\n    !v\n\
+    \    c = call @chk(good, 1)\n    cnt = add cnt, c\n    !c\n    !good\n\
+    \    r = call @sa_signal_default(10)\n    !r\n\
+    \    r = call @sa_signal_default(14)\n    !r\n\
+    \    r = call @sa_signal_default(15)\n    !r\n\
+    \    !slot\n    !evbuf\n    !st\n    ok = eq cnt, 14\n    !cnt\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "signal interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_signal_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "signal.s" in
+     let opath = Filename.concat dir "signal.o" in
+     let bpath = Filename.concat dir "signal" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "signal asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "signal asm" false (Printexc.to_string e))
+
 let test_thr_s1 () =
   let src = prelude ^
     "@extern sa_thr_create(*entry: ptr, arg: u64, stack_bytes: u64, &out: ptr) -> i32\n\
@@ -30160,6 +30249,7 @@ let () =
   test_atomic_lowering ();
   test_peephole ();
   test_unix_proc ();
+  test_signal ();
   test_thr_s1 ();
   test_thr_s2 ();
   test_sigpipe_asm ();

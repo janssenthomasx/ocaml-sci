@@ -55,3 +55,29 @@ parent's wait.
   before exec (matching Unix.execv/create_process); on exec
   failure it returns 127 with the disposition already default.
   Interp spawn/pty children reset likewise.
+
+## Signal delivery
+
+Pending-bit model: handlers only set a bit; the frontend polls
+and delivers callbacks at safe points.
+
+- sa_signal_watch(sig) -> i32: install bit-setting handler, no
+  SA_RESTART (blocking calls return EINTR). 0 or -errno.
+- sa_signal_pending() -> u64: atomically take and clear the
+  mask; bit 1 << (sig - 1).
+- sa_signal_ignore(sig) / sa_signal_default(sig) -> i32:
+  SIG_IGN / SIG_DFL, also clears the pending bit.
+- sa_alarm(ms) -> i32: setitimer(ITIMER_REAL), ms 0 disarms,
+  max 86400000. Watch SIGALRM (14) first or the default kills.
+- sig must be 1..64 except 9, 19, 32, 33 (else -EINVAL).
+  Watching synchronous signals (SEGV/BUS/FPE/ILL) is allowed
+  but dangerous in interp (breaks host stack-overflow checks).
+- sa_term_epoll_wait interrupted by a watched signal returns
+  status 4 (interrupted) and writes sa_last_errno = 4, instead
+  of a fake zero-event timeout.
+- Fork: dispositions inherited, pending mask cleared in child,
+  itimer not inherited. Exec: caught resets to SIG_DFL, ignored
+  stays, ITIMER_REAL survives. Handler is process-wide; pending
+  is global, not per-thread.
+- Interp installs real host dispositions; restore defaults
+  when done or the host keeps them.

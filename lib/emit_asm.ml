@@ -1268,6 +1268,8 @@ let builtin_externs =
     "sa_unix_fork"; "sa_unix_execve"; "sa_unix_waitpid"; "sa_unix_kill";
     "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
     "sa_unix_getsid"; "sa_unix_exit";
+    "sa_signal_watch"; "sa_signal_pending"; "sa_signal_ignore";
+    "sa_signal_default"; "sa_alarm";
     "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
     "sa_thread_into_pthread_t"; "sa_thread_raw_pthread_join";
     "sa_task_spawn"; "sa_task_join"; "sa_task_yield"; "sa_task_sleep_ms";
@@ -12500,7 +12502,9 @@ let emit_builtins ~link m buf =
   let unix_names =
     [ "sa_unix_fork"; "sa_unix_execve"; "sa_unix_waitpid"; "sa_unix_kill";
       "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
-      "sa_unix_getsid"; "sa_unix_exit" ]
+      "sa_unix_getsid"; "sa_unix_exit"; "sa_signal_watch";
+      "sa_signal_pending"; "sa_signal_ignore"; "sa_signal_default";
+      "sa_alarm" ]
   in
   if List.exists (fun n -> declared n && not (defined n)) unix_names then begin
     let errno_write reg =
@@ -12534,6 +12538,7 @@ let emit_builtins ~link m buf =
       e "    mov qword ptr [rip + sa_cb_head], 0";
       e "    mov qword ptr [rip + sa_cb_tail], 0";
       e "    mov qword ptr [rip + sa_last_errno_state], 0";
+      e "    mov qword ptr [rip + sa_signal_pending_state], 0";
       e "    mov qword ptr [rip + sa_std_last_error_state], 0";
       e "    lea rdi, [rip + sa_rand_state]";
       e "    mov esi, 8";
@@ -12625,6 +12630,137 @@ let emit_builtins ~link m buf =
       e "    mov eax, 60";
       e "    syscall";
       e "    ud2"
+    end;
+    (* sa_signal_*: pending-bit delivery, no SA_RESTART *)
+    if List.exists (fun n -> declared n && not (defined n))
+         [ "sa_signal_watch"; "sa_signal_ignore"; "sa_signal_default" ]
+    then begin
+      e ".Lsa_signal_handler:";
+      e "    push rax";
+      e "    push rcx";
+      e "    mov ecx, edi";
+      e "    dec ecx";
+      e "    mov eax, 1";
+      e "    shl rax, cl";
+      e "    lock or [rip + sa_signal_pending_state], rax";
+      e "    pop rcx";
+      e "    pop rax";
+      e "    ret";
+      e ".Lsa_signal_restorer:";
+      e "    mov eax, 15";
+      e "    syscall";
+      e "    ud2";
+      (* .Lsignal_install: edi=signum esi=mode(0 watch 1 ign 2 dfl) *)
+      e ".Lsignal_install:";
+      e "    cmp edi, 1";
+      e "    jl .Lsignal_einval";
+      e "    cmp edi, 64";
+      e "    ja .Lsignal_einval";
+      e "    cmp edi, 9";
+      e "    je .Lsignal_einval";
+      e "    cmp edi, 19";
+      e "    je .Lsignal_einval";
+      e "    cmp edi, 32";
+      e "    je .Lsignal_einval";
+      e "    cmp edi, 33";
+      e "    je .Lsignal_einval";
+      e "    push rbx";
+      e "    push r12";
+      e "    mov ebx, edi";
+      e "    mov r12d, esi";
+      e "    sub rsp, 32";
+      e "    cmp esi, 0";
+      e "    je .Lsignal_watch_act";
+      e "    mov eax, 1";
+      e "    cmp esi, 1";
+      e "    je .Lsignal_store_handler";
+      e "    xor eax, eax";
+      e ".Lsignal_store_handler:";
+      e "    mov [rsp], rax";
+      e "    mov qword ptr [rsp+8], 0";
+      e "    mov qword ptr [rsp+16], 0";
+      e "    jmp .Lsignal_mask";
+      e ".Lsignal_watch_act:";
+      e "    lea rax, [rip + .Lsa_signal_handler]";
+      e "    mov [rsp], rax";
+      e "    mov qword ptr [rsp+8], 67108864";
+      e "    lea rax, [rip + .Lsa_signal_restorer]";
+      e "    mov [rsp+16], rax";
+      e ".Lsignal_mask:";
+      e "    mov qword ptr [rsp+24], 0";
+      e "    mov edi, ebx";
+      e "    mov rsi, rsp";
+      e "    xor edx, edx";
+      e "    mov r10d, 8";
+      e "    mov eax, 13";
+      e "    syscall";
+      e "    add rsp, 32";
+      e "    cmp rax, 0";
+      e "    jl .Lsignal_err";
+      e "    cmp r12d, 0";
+      e "    je .Lsignal_ok";
+      e "    mov ecx, ebx";
+      e "    dec ecx";
+      e "    mov eax, 1";
+      e "    shl rax, cl";
+      e "    not rax";
+      e "    lock and [rip + sa_signal_pending_state], rax";
+      e ".Lsignal_ok:";
+      e "    xor eax, eax";
+      e "    pop r12";
+      e "    pop rbx";
+      e "    ret";
+      e ".Lsignal_err:";
+      e "    pop r12";
+      e "    pop rbx";
+      e "    jmp .Lunix_err";
+      e ".Lsignal_einval:";
+      e "    mov rax, -22";
+      e "    jmp .Lunix_err";
+      let install name mode =
+        if declared name && not (defined name) then begin
+          e (name ^ ":");
+          e (Printf.sprintf "    mov esi, %d" mode);
+          e "    jmp .Lsignal_install"
+        end
+      in
+      install "sa_signal_watch" 0;
+      install "sa_signal_ignore" 1;
+      install "sa_signal_default" 2
+    end;
+    if declared "sa_signal_pending" && not (defined "sa_signal_pending") then begin
+      e "sa_signal_pending:";
+      e "    xor eax, eax";
+      e "    xchg rax, [rip + sa_signal_pending_state]";
+      e "    ret"
+    end;
+    if declared "sa_alarm" && not (defined "sa_alarm") then begin
+      e "sa_alarm:";
+      e "    cmp rdi, 86400000";
+      e "    ja .Lsignal_einval2";
+      e "    sub rsp, 32";
+      e "    mov qword ptr [rsp], 0";
+      e "    mov qword ptr [rsp+8], 0";
+      e "    mov rax, rdi";
+      e "    xor edx, edx";
+      e "    mov ecx, 1000";
+      e "    div rcx";
+      e "    mov [rsp+16], rax";
+      e "    imul rdx, rdx, 1000";
+      e "    mov [rsp+24], rdx";
+      e "    xor edi, edi";
+      e "    mov rsi, rsp";
+      e "    xor edx, edx";
+      e "    mov eax, 38";
+      e "    syscall";
+      e "    add rsp, 32";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Lsignal_einval2:";
+      e "    mov rax, -22";
+      e "    jmp .Lunix_err"
     end;
     if declared "sa_unix_execve" && not (defined "sa_unix_execve") then begin
       e "sa_unix_execve:";
@@ -16537,7 +16673,7 @@ let emit_builtins ~link m buf =
     e "    mov eax, 232";
     e "    syscall";
     e "    cmp rax, -4";
-    e "    je .Lsa_term_epwait_zero";
+    e "    je .Lsa_term_epwait_eintr";
     e "    cmp rax, 0";
     e "    jl .Lsa_term_epwait_err";
     e "    mov [rsp], rax";
@@ -16565,9 +16701,13 @@ let emit_builtins ~link m buf =
     e "    add rsp, 12352";
     e "    xor eax, eax";
     e "    jmp .Lsa_term_epwait_ret";
-    e ".Lsa_term_epwait_zero:";
+    e ".Lsa_term_epwait_eintr:";
     e "    add rsp, 12352";
-    e "    xor eax, eax";
+    if thr_mode && not dynamic then
+      e "    mov qword ptr fs:[16], 4"
+    else
+      e "    mov qword ptr [rip + sa_last_errno_state], 4";
+    e "    mov eax, 4";
     e "    jmp .Lsa_term_epwait_ret";
     e ".Lsa_term_epwait_err:";
     e "    add rsp, 12352";
@@ -132534,6 +132674,7 @@ let emit_asm ?(link = Static) m =
   e "sa_heap_freelist: .skip 184";
   e "sa_std_last_error_state: .quad 0";
   e "sa_last_errno_state: .quad 0";
+  e "sa_signal_pending_state: .quad 0";
   e "sa_cb_head: .quad 0";
   e "sa_thread_entry: .quad 0";
   e "sa_thread_arg: .quad 0";

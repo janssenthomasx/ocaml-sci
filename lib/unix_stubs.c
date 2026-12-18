@@ -7,6 +7,10 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdatomic.h>
+#include <sys/time.h>
 
 #include <caml/alloc.h>
 #include <caml/memory.h>
@@ -50,4 +54,64 @@ CAMLprim value sa_unix_getsid(value pid)
   if (rc < 0)
     return Val_int(-errno);
   return Val_int((int)rc);
+}
+
+/* sa_signal_*: pending-bit delivery. Handler only sets a bit;
+ * no SA_RESTART so blocking calls return EINTR. */
+static _Atomic uint64_t sa_signal_pending_bits;
+static void sa_signal_handler(int sig)
+{
+  atomic_fetch_or_explicit(&sa_signal_pending_bits,
+                           (uint64_t)1 << (sig - 1),
+                           memory_order_relaxed);
+}
+static int sa_signal_valid(int sig)
+{
+  return sig >= 1 && sig <= 64 && sig != 9 && sig != 19
+         && sig != 32 && sig != 33;
+}
+static int sa_signal_install(int sig, int mode)
+{
+  struct sigaction act;
+  if (!sa_signal_valid(sig)) return -22;
+  act.sa_handler = mode == 0 ? sa_signal_handler
+                   : mode == 1 ? SIG_IGN : SIG_DFL;
+  sigemptyset(&act.sa_mask);
+  act.sa_flags = 0;
+  if (sigaction(sig, &act, NULL) < 0) return -errno;
+  if (mode != 0)
+    atomic_fetch_and_explicit(&sa_signal_pending_bits,
+                              ~((uint64_t)1 << (sig - 1)),
+                              memory_order_relaxed);
+  return 0;
+}
+CAMLprim value sa_signal_watch_c(value sig)
+{ return Val_int(sa_signal_install(Int_val(sig), 0)); }
+CAMLprim value sa_signal_ignore_c(value sig)
+{ return Val_int(sa_signal_install(Int_val(sig), 1)); }
+CAMLprim value sa_signal_default_c(value sig)
+{ return Val_int(sa_signal_install(Int_val(sig), 2)); }
+CAMLprim value sa_signal_pending_c(value unit)
+{
+  uint64_t bits = atomic_exchange_explicit(&sa_signal_pending_bits, 0,
+                                           memory_order_relaxed);
+  (void)unit;
+  return caml_copy_int64((int64_t)bits);
+}
+CAMLprim value sa_signal_clear_c(value unit)
+{
+  (void)unit;
+  atomic_store_explicit(&sa_signal_pending_bits, 0, memory_order_relaxed);
+  return Val_unit;
+}
+CAMLprim value sa_alarm_c(value ms)
+{
+  struct itimerval it;
+  long v = Long_val(ms);
+  if (v < 0) return Val_int(-22);
+  it.it_interval.tv_sec = 0; it.it_interval.tv_usec = 0;
+  it.it_value.tv_sec = v / 1000;
+  it.it_value.tv_usec = (v % 1000) * 1000;
+  if (setitimer(ITIMER_REAL, &it, NULL) < 0) return Val_int(-errno);
+  return Val_int(0);
 }

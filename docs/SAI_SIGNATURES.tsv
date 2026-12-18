@@ -1394,3 +1394,8 @@ sa_unix_getpgid	no-sai				1
 sa_unix_getsid	no-sai				1
 sa_unix_exit	no-sai				1
 sa_pty_master_fd	no-sai				1
+sa_signal_watch	no-sai				1
+sa_signal_pending	no-sai				1
+sa_signal_ignore	no-sai				1
+sa_signal_default	no-sai				1
+sa_alarm	no-sai				1
