@@ -1723,8 +1723,22 @@ let ensure_reg ctx operand ty =
   match operand with
   | Reg _ -> operand
   | Imm s ->
+      (* A [&SLA_STR_n] const operand must materialise through a
+         borrow temp first (unit 21 S4a): the flattener parses
+         [&<src>] as a borrow whose source must be a bare
+         register/@const name, so [&SLA_STR_1 as u64] traps
+         ForbiddenSyntax ("borrow source must be a register").
+         Borrow bare, then cast the register. *)
+      let src =
+        if String.length s > 0 && s.[0] = '&' then begin
+          let t = fresh_reg ctx in
+          emit ctx (Printf.sprintf "%s = %s" t s);
+          t
+        end
+        else s
+      in
       let r = fresh_reg ctx in
-      emit ctx (Printf.sprintf "%s = %s as %s" r s (prim_name ty));
+      emit ctx (Printf.sprintf "%s = %s as %s" r src (prim_name ty));
       Reg r
 
 (* Copy a register operand through a value-preserving op so the
@@ -4871,10 +4885,26 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
            in
            (match ity with
             | Raw_ptr when is_integer_ty pt ->
+                (* A [&SLA_STR_n] const operand (STR_PTR on a
+                   literal) must materialise through a borrow
+                   temp before the cast (unit 21 S4a): the
+                   flattener parses [&<src>] as a borrow whose
+                   source must be a bare register/@const name,
+                   so [&SLA_STR_1 as u64] traps
+                   ForbiddenSyntax. *)
+                let src =
+                  match opnd with
+                  | Imm s
+                    when String.length s > 0 && s.[0] = '&' ->
+                      let t = fresh_reg ctx in
+                      emit ctx (Printf.sprintf "%s = %s" t s);
+                      t
+                  | _ -> operand_text opnd
+                in
                 let r = fresh_reg ctx in
                 emit ctx
-                  (Printf.sprintf "%s = %s as %s" r
-                     (operand_text opnd) (prim_name pt));
+                  (Printf.sprintf "%s = %s as %s" r src
+                     (prim_name pt));
                 (Reg r, Prim pt)
             | Prim pf when is_integer_ty pf && is_integer_ty pt ->
                 (convert ctx e.espan opnd pf pt, Prim pt)

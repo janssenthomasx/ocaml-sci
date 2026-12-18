@@ -1590,6 +1590,80 @@ Evidence: `ocaml-sci-sla-59527-logs/unit21-s3b-{verdict.txt,gates-ledger-diff.tx
 probe layering `ocaml-sci-sla-59527-unit21-s3b-*-layering-20261219.md`,
 gates report sent65566.
 
+## Unit 21 S4a — modelled `.sai` path aliases and string-const borrow materialisation (this commit)
+
+On the S4 step-0 baseline (`cedcb2d`, muse 65653), the
+S4a probes first re-layered the unresolved surface: a
+synthetic `import string.sa` + `STR_LEN` probe already
+passed on the baseline, so `string.sa` needs no modelled
+entry; the 85-file first-diagnosis scan showed every
+first cause is an unresolved import (`.sai` face 68,
+`.sa` face 17; ptr/vec/slice/string.sa first-cause 0),
+with the long string path
+`sa_std/string/string/string.sai` among the largest
+clusters. S4a lands two steps in `lib/sla/sla_import.ml`
+and `lib/sla/sla_lower.ml`:
+
+- Step 1, modelled-path aliases:
+  `canonical_modelled_sai_path` maps the corpus long
+  spellings onto the modelled shim keys
+  (`sa_std/string/string/string.sai` →
+  `sa_std/string.sai`, `sa_std/io/io.sai` →
+  `sa_std/io.sai`, `sa_std/fmt/fmt.sai` →
+  `sa_std/fmt.sai`), applied both at modelled lookup and
+  in the spliced-key dedup, so a file importing both
+  spellings (directly, or through the modelled
+  `string.sa` sai-dep) splices the externs once.
+- Step 2, string-const borrow materialisation: a
+  `&SLA_STR_n` const operand (`STR_PTR` on a literal)
+  now materialises through a borrow temp before the
+  cast, in `ensure_reg` and in the Raw_ptr→integer cast
+  path. The flattener parses `&<src>` as a borrow whose
+  source must be a bare register/@const name, so
+  `&SLA_STR_1 as u64` trapped ForbiddenSyntax ("borrow
+  source must be a register"); borrow bare, then cast
+  the register.
+
+Gates (htch-runtime, OCaml 4.14.1 / dune 3.14.0, tree
+`cedcb2d`+dirty2 `sla_import.ml`/`sla_lower.ml`,
+51+/5-; gates driver to 06:33 CST 2026-12-19, baseline
+unit21-s4base on clean `cedcb2d`)
+
+| gate | result |
+|---|---|
+| build | RC 0 |
+| test_sla | 743 passed / 0 failed / 0 skipped, RC 0 |
+| test_sci | 643 passed / 1 failed / 0 skipped, RC 1 — sole FAIL `fmt bytes_into five-arg interp (runtime: store to non-pointer)`, identical signature and count in the s4base baseline, cand-only failures 0 |
+| scan | 925 P, TESTFAIL 0, RC 0; scan-passing identical to s4base |
+| Arm F | cand 1119 files pass 283 (F1 reject-ok 196, F2 pass 248 / reject 511, F3 pass 35 / reject 94, TRIAGE 2, DEFERRED 33) vs base 1118 pass 278 |
+
+Arm F versus the s4base ground: 4 corpus files
+reject→pass (`test_unit_d13_d14_str_surface`,
+`test_unit_def_sla_strview_format_len`,
+`test_unit_def_zig_str_trio_bundle`,
+`test_unit_def_zig_str_trio_parser`), plus the
+`tmp-s4a-trap/min.sla` probe file in the candidate set;
+regressions 0, TRIAGE the same 2 no-main cases. Verdict
+PASS on differential caliber; the `test_sci` red is
+baseline-identical and is reported as such, not claimed
+green.
+
+Residual limits (carried, not hidden):
+
+- The `.sai` face (68 of the 85 unresolved first
+  causes) remains the main S4 frontier; S4a covers the
+  string long-path alias cluster and the string-const
+  trap it exposed, not the whole `.sai` surface.
+- The `fmt bytes_into` `test_sci` failure pre-exists on
+  the `cedcb2d` baseline and is not an S4a regression;
+  it stays open for its owning line.
+
+Evidence: `ocaml-sci-sla-59527-logs/unit21-s4a2-{verdict.txt,gates.done,gates-ledger-diff.txt}`,
+`unit21-s4a2-gates-{build,test_sla,test_sci,scan,armf,driver}.log`,
+baseline `unit21-s4base-gates-*`, probe layering
+`ocaml-sci-sla-59527-unit21-s4a-{layering,string-probe-layering,unres-scan-layering}-20261219.md`,
+verdict report sent65724, landing release muse 65729.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at

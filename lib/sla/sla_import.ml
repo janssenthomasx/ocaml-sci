@@ -437,8 +437,24 @@ let modelled_sai : (string * string list) list =
         "@extern sa_string_from_code_point(code: i32) -> u64";
         "@extern sa_string_from_bytes(ptr: ptr, len: u64) -> u64" ] ) ]
 
+(* Import-path aliases onto modelled [.sai] surfaces (unit 21
+   slice S4a): the corpus reaches the string extern surface
+   through the canonical long path
+   [sa_std/string/string/string.sai] (via [sla_std/str.sla]),
+   while the modelled entry is keyed by the shim path
+   [sa_std/string.sai].  Canonicalizing before lookup and
+   before the spliced-key dedup keeps a file that imports
+   both spellings (directly, or through the modelled
+   [string.sa] sai-dep) from splicing the externs twice. *)
+let canonical_modelled_sai_path path =
+  match path with
+  | "sa_std/string/string/string.sai" -> "sa_std/string.sai"
+  | "sa_std/io/io.sai" -> "sa_std/io.sai"
+  | "sa_std/fmt/fmt.sai" -> "sa_std/fmt.sai"
+  | _ -> path
+
 let expand_modelled_sai span path =
-  match List.assoc_opt path modelled_sai with
+  match List.assoc_opt (canonical_modelled_sai_path path) modelled_sai with
   | None -> None
   | Some lines ->
       Some
@@ -772,7 +788,7 @@ let expand_source ~dir src : program =
       | None -> (
           match expand_modelled_sai span path with
           | Some decls ->
-              let key = "modelled:" ^ path in
+              let key = "modelled:" ^ canonical_modelled_sai_path path in
               if Hashtbl.mem spliced key then []
               else begin
                 Hashtbl.add spliced key ();
