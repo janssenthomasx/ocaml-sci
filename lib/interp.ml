@@ -157,6 +157,10 @@ external pty_winsize_get : Unix.file_descr -> int = "sa_pty_winsize_get"
 external pty_winsize_set : Unix.file_descr -> int -> int -> int
   = "sa_pty_winsize_set"
 external pty_poll_events : Unix.file_descr -> int -> int = "sa_pty_poll"
+external unix_waitpid_raw : int -> int -> int * int = "sa_unix_waitpid_raw"
+external unix_setpgid : int -> int -> int = "sa_unix_setpgid"
+external unix_getpgid : int -> int = "sa_unix_getpgid"
+external unix_getsid : int -> int = "sa_unix_getsid"
 external ifaddrs_json : unit -> string = "sa_ifaddrs_json"
 external if_nametoindex_c : string -> int = "sa_if_nametoindex"
 external monotonic_ns_c : unit -> int64 = "sa_monotonic_ns"
@@ -758,14 +762,19 @@ let thr_main_tid = Unix.getpid ()
 let thr_current_tid = ref thr_main_tid
 let thr_next_tid = ref (thr_main_tid + 100000)
 let thr_registry : (int, int64 * bool ref) Hashtbl.t = Hashtbl.create 8
+(* set in a sa_unix_fork child: exit paths must _exit instead of
+   raising Exit_exn back into the host, print goes straight to fd 1 *)
+let unix_fork_child = ref false
 let errno_of_unix_error = function
-  | Unix.EPERM -> 1 | Unix.ENOENT -> 2 | Unix.EINTR -> 4 | Unix.EIO -> 5
+  | Unix.EPERM -> 1 | Unix.ENOENT -> 2 | Unix.ESRCH -> 3
+  | Unix.EINTR -> 4 | Unix.EIO -> 5 | Unix.E2BIG -> 7 | Unix.ENOEXEC -> 8
   | Unix.EBADF -> 9 | Unix.ECHILD -> 10 | Unix.EAGAIN -> 11
   | Unix.ENOMEM -> 12 | Unix.EACCES -> 13 | Unix.EFAULT -> 14
   | Unix.EBUSY -> 16 | Unix.EEXIST -> 17 | Unix.EXDEV -> 18
   | Unix.ENODEV -> 19 | Unix.ENOTDIR -> 20 | Unix.EISDIR -> 21
   | Unix.EINVAL -> 22 | Unix.ENFILE -> 23 | Unix.EMFILE -> 24
-  | Unix.EFBIG -> 27 | Unix.ENOSPC -> 28 | Unix.ESPIPE -> 29
+  | Unix.EFBIG -> 27 | Unix.ENOSPC -> 28
+  | Unix.ESPIPE -> 29
   | Unix.EROFS -> 30 | Unix.EPIPE -> 32 | Unix.ENAMETOOLONG -> 36
   | Unix.ENOSYS -> 38 | Unix.ENOTEMPTY -> 39 | Unix.ELOOP -> 40
   | Unix.EOPNOTSUPP -> 95 | Unix.EAFNOSUPPORT -> 97
@@ -14531,10 +14540,15 @@ and call_builtin it name args =
       let ptr = need 0 in
       let len = Int64.to_int (to_int64 (need 1)) in
       let s = bytes_of_ptr it ptr len in
-      it.stdout_cb s;
+      if !unix_fork_child then begin
+        let b = Bytes.of_string s in
+        ignore (Unix.write Unix.stdout b 0 (Bytes.length b))
+      end else it.stdout_cb s;
       VVoid
   | "sys_exit" | "sa_sys_exit" ->
-      raise (Exit_exn (Int64.to_int (to_int64 (need 0))))
+      let code = Int64.to_int (to_int64 (need 0)) in
+      if !unix_fork_child then Unix._exit code
+      else raise (Exit_exn code)
   | "sa_std_println" ->
       let len = Int64.to_int (to_int64 (need 1)) in
       it.stdout_cb (bytes_of_ptr it (need 0) len ^ "\n");
@@ -19315,6 +19329,90 @@ and call_builtin it name args =
       thr_tls_state := 0L; last_errno_state := 0L;
       thr_current_tid := Unix.getpid ();
       VInt 0L
+  | "sa_unix_fork" ->
+      (try
+         flush_all ();
+         (match Unix.fork () with
+          | 0 ->
+              unix_fork_child := true;
+              thr_tls_state := 0L; last_errno_state := 0L;
+              thr_current_tid := Unix.getpid ();
+              VInt 0L
+          | pid -> VInt (Int64.of_int pid))
+       with Unix.Unix_error (code, _, _) ->
+         let e = errno_of_unix_error code in
+         last_errno_state := Int64.of_int e;
+         VInt (Int64.of_int (-e)))
+  | "sa_unix_execve" ->
+      let path = bytes_of_ptr it (need 0) (Int64.to_int (to_int64 (need 1))) in
+      let argv_len = Int64.to_int (to_int64 (need 3)) in
+      let envp_len = Int64.to_int (to_int64 (need 5)) in
+      if path = "" || argv_len <= 0 then begin
+        last_errno_state := 22L; VInt (-22L)
+      end else begin
+        let argv = proc_parse_argv it (need 2) argv_len in
+        let envp =
+          if to_int64 (need 4) = 0L then Array.to_list (Unix.environment ())
+          else proc_parse_argv it (need 4) envp_len
+        in
+        let total =
+          List.fold_left (fun a x -> a + String.length x + 1)
+            (String.length path + 1) (argv @ envp)
+        in
+        if total > 1048576 then begin
+          last_errno_state := 7L; VInt (-7L)
+        end else
+          (try
+             flush_all ();
+             Unix.execve path (Array.of_list argv) (Array.of_list envp)
+           with Unix.Unix_error (code, _, _) ->
+             let e = errno_of_unix_error code in
+             last_errno_state := Int64.of_int e;
+             VInt (Int64.of_int (-e)))
+      end
+  | "sa_unix_waitpid" ->
+      let pid = Int64.to_int (to_int64 (need 0)) in
+      let options = Int64.to_int (to_int64 (need 2)) in
+      if options land (lnot 11) <> 0 then begin
+        last_errno_state := 22L; VInt (-22L)
+      end else begin
+        let (ret, status) = unix_waitpid_raw pid options in
+        if ret < 0 then last_errno_state := Int64.of_int (-ret)
+        else if ret > 0 && to_int64 (need 1) <> 0L then
+          mem_store it (need 1) I32 (VInt (Int64.of_int status));
+        VInt (Int64.of_int ret)
+      end
+  | "sa_unix_kill" ->
+      let pid = Int64.to_int (to_int64 (need 0)) in
+      let sig_ = Int64.to_int (to_int64 (need 1)) in
+      (try Unix.kill pid sig_; VInt 0L
+       with Unix.Unix_error (code, _, _) ->
+         let e = errno_of_unix_error code in
+         last_errno_state := Int64.of_int e;
+         VInt (Int64.of_int (-e)))
+  | "sa_unix_setsid" ->
+      (try VInt (Int64.of_int (Unix.setsid ()))
+       with Unix.Unix_error (code, _, _) ->
+         let e = errno_of_unix_error code in
+         last_errno_state := Int64.of_int e;
+         VInt (Int64.of_int (-e)))
+  | "sa_unix_setpgid" ->
+      let ret = unix_setpgid (Int64.to_int (to_int64 (need 0)))
+          (Int64.to_int (to_int64 (need 1))) in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_unix_getpgid" ->
+      let ret = unix_getpgid (Int64.to_int (to_int64 (need 0))) in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_unix_getsid" ->
+      let ret = unix_getsid (Int64.to_int (to_int64 (need 0))) in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_unix_exit" ->
+      let code = Int64.to_int (to_int64 (need 0)) in
+      if !unix_fork_child then Unix._exit code
+      else raise (Exit_exn code)
   | "sa_thr_mutex_init" | "sa_thr_cond_init" ->
       (try
          mem_store it (need 0) I64 (VInt 0L);

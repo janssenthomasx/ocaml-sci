@@ -29633,6 +29633,99 @@ let test_peephole () =
        (Util.contains seg "setl") "setcc materialization missing"
    with e -> report "peephole cond-value asm" false (Printexc.to_string e))
 
+
+let test_unix_proc () =
+  let src = prelude ^
+    "@extern sa_unix_fork() -> i32\n\
+     @extern sa_unix_execve(&path: ptr, path_len: u64, &argv: ptr, argv_len: u64, &envp: ptr, envp_len: u64) -> i32\n\
+     @extern sa_unix_waitpid(pid: i32, &out: ptr, options: i32) -> i32\n\
+     @extern sa_unix_kill(pid: i32, sig: i32) -> i32\n\
+     @extern sa_unix_setsid() -> i32\n\
+     @extern sa_unix_getpgid(pid: i32) -> i32\n\
+     @extern sa_unix_exit(code: i32) -> void\n\
+     @extern sa_std_process_id() -> u32\n\
+     @extern sa_time_sleep_ms(ms: u64) -> i32\n\
+     @const TRUEP = utf8:\"/bin/true\"\n\
+     @const NOPEP = utf8:\"/nonexistent/sa-nope\"\n\
+     @chk(v: i64, want: i64) -> i64:\n\
+     L_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    return 1\n\
+     L_N:\n    !ok\n    return 0\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    cnt = 0 as i64\n    st = alloc 8\n    argv = alloc 16\n    np = 0 as ptr\n\
+    \    pid = call @sa_unix_fork()\n    isc = eq pid, 0\n    br isc -> L_C1, L_P1\n\
+     L_C1:\n    !isc\n    !pid\n    !np\n    !argv\n    !st\n    !cnt\n    call @sa_unix_exit(42)\n    return 99\n\
+     L_P1:\n    !isc\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    c = call @chk(w, pid)\n    cnt = add cnt, c\n    !c\n    !w\n\
+    \    v = load st+0 as i32\n    c = call @chk(v, 10752)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    c = call @chk(w, -10)\n    cnt = add cnt, c\n    !c\n    !w\n    !pid\n\
+    \    store argv+0, &TRUEP as ptr\n    store argv+8, 9 as u64\n\
+    \    pid = call @sa_unix_fork()\n    isc = eq pid, 0\n    br isc -> L_C2, L_P2\n\
+     L_C2:\n    !isc\n    !pid\n    !cnt\n    r = call @sa_unix_execve(&TRUEP, 9, &argv, 1, &np, 0)\n    !r\n    !np\n    !argv\n    !st\n    call @sa_unix_exit(44)\n    return 99\n\
+     L_P2:\n    !isc\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    !w\n    !pid\n\
+    \    v = load st+0 as i32\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    store argv+0, &NOPEP as ptr\n    store argv+8, 20 as u64\n\
+    \    pid = call @sa_unix_fork()\n    isc = eq pid, 0\n    br isc -> L_C3, L_P3\n\
+     L_C3:\n    !isc\n    !pid\n    !cnt\n    r = call @sa_unix_execve(&NOPEP, 20, &argv, 1, &np, 0)\n\
+    \    good = eq r, -2\n    !r\n    !np\n    !argv\n    !st\n    br good -> L_C3Y, L_C3N\n\
+     L_C3Y:\n    !good\n    call @sa_unix_exit(43)\n    return 99\n\
+     L_C3N:\n    !good\n    call @sa_unix_exit(44)\n    return 99\n\
+     L_P3:\n    !isc\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    !w\n    !pid\n\
+    \    v = load st+0 as i32\n    c = call @chk(v, 11008)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    pid = call @sa_unix_fork()\n    isc = eq pid, 0\n    br isc -> L_C4, L_P4\n\
+     L_C4:\n    !isc\n    !pid\n    !cnt\n    !np\n    !argv\n    !st\n\
+    \    r = call @sa_time_sleep_ms(5000)\n    !r\n    call @sa_unix_exit(0)\n    return 99\n\
+     L_P4:\n    !isc\n\
+    \    r = call @sa_unix_kill(pid, 0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_unix_kill(pid, 15)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    !w\n\
+    \    v = load st+0 as i32\n    c = call @chk(v, 15)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    r = call @sa_unix_kill(pid, 0)\n    c = call @chk(r, -3)\n    cnt = add cnt, c\n    !c\n    !r\n    !pid\n\
+    \    pid = call @sa_unix_fork()\n    isc = eq pid, 0\n    br isc -> L_C5, L_P5\n\
+     L_C5:\n    !isc\n    !pid\n    !cnt\n    !np\n    !argv\n    !st\n\
+    \    sid = call @sa_unix_setsid()\n    me = call @sa_std_process_id()\n\
+    \    good = eq sid, me\n    !sid\n    !me\n    br good -> L_C5Y, L_C5N\n\
+     L_C5Y:\n    !good\n    call @sa_unix_exit(0)\n    return 99\n\
+     L_C5N:\n    !good\n    call @sa_unix_exit(45)\n    return 99\n\
+     L_P5:\n    !isc\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    !w\n    !pid\n\
+    \    v = load st+0 as i32\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    pg = call @sa_unix_getpgid(0)\n    pos = sgt pg, 0\n    !pg\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n\
+    \    w = call @sa_unix_waitpid(-1, &st, 4)\n    c = call @chk(w, -22)\n    cnt = add cnt, c\n    !c\n    !w\n\
+    \    !np\n    !argv\n    !st\n    ok = eq cnt, 12\n    !cnt\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "unix proc interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_unix_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "unix.s" in
+     let opath = Filename.concat dir "unix.o" in
+     let bpath = Filename.concat dir "unix" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "unix proc asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "unix proc asm" false (Printexc.to_string e))
+
 let test_thr_s1 () =
   let src = prelude ^
     "@extern sa_thr_create(*entry: ptr, arg: u64, stack_bytes: u64, &out: ptr) -> i32\n\
@@ -30017,6 +30110,7 @@ let () =
   test_asm_e2e ();
   test_atomic_lowering ();
   test_peephole ();
+  test_unix_proc ();
   test_thr_s1 ();
   test_thr_s2 ();
   test_sigpipe_asm ();

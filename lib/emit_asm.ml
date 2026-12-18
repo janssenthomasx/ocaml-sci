@@ -1265,6 +1265,9 @@ let builtin_externs =
     "sa_thr_mutex_unlock"; "sa_thr_mutex_owner";
     "sa_thr_cond_init"; "sa_thr_cond_wait"; "sa_thr_cond_signal";
     "sa_thr_cond_broadcast";
+    "sa_unix_fork"; "sa_unix_execve"; "sa_unix_waitpid"; "sa_unix_kill";
+    "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
+    "sa_unix_getsid"; "sa_unix_exit";
     "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
     "sa_thread_into_pthread_t"; "sa_thread_raw_pthread_join";
     "sa_task_spawn"; "sa_task_join"; "sa_task_yield"; "sa_task_sleep_ms";
@@ -4818,7 +4821,7 @@ let emit_builtins ~link m buf =
         "sa_thr_mutex_init"; "sa_thr_mutex_lock"; "sa_thr_mutex_try_lock";
         "sa_thr_mutex_unlock"; "sa_thr_mutex_owner";
         "sa_thr_cond_init"; "sa_thr_cond_wait"; "sa_thr_cond_signal";
-        "sa_thr_cond_broadcast" ]
+        "sa_thr_cond_broadcast"; "sa_unix_fork" ]
   in
   let b = buf in
   let e s = Buffer.add_string b s; Buffer.add_char b '\n' in
@@ -12489,6 +12492,338 @@ let emit_builtins ~link m buf =
     e "    mov rax, -1";
     e "    ret"
   end;
+
+  (* ---- sa_unix_* process exits (komodo Unix order): negative
+     errno returns, also written to sa_last_errno slot.  fork child
+     gets the after-fork reset inline; execve does not reset
+     SIGPIPE (POSIX/Unix.execve semantics, unlike spawn). ---- *)
+  let unix_names =
+    [ "sa_unix_fork"; "sa_unix_execve"; "sa_unix_waitpid"; "sa_unix_kill";
+      "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
+      "sa_unix_getsid"; "sa_unix_exit" ]
+  in
+  if List.exists (fun n -> declared n && not (defined n)) unix_names then begin
+    let errno_write reg =
+      if thr_mode && not dynamic then
+        e (Printf.sprintf "    mov qword ptr fs:[16], %s" reg)
+      else
+        e (Printf.sprintf "    mov [rip + sa_last_errno_state], %s" reg)
+    in
+    e ".Lunix_err:";
+    e "    mov rcx, rax";
+    e "    neg rcx";
+    errno_write "rcx";
+    e "    ret";
+    if declared "sa_unix_fork" && not (defined "sa_unix_fork") then begin
+      e "sa_unix_fork:";
+      if dynamic then begin
+        e "    call fork@PLT";
+        e "    test eax, eax";
+        e "    jnz .Lunix_fork_parent"
+      end else begin
+        e "    mov eax, 57";
+        e "    syscall";
+        e "    test rax, rax";
+        e "    jnz .Lunix_fork_parent"
+      end;
+      (* child: after-fork reset *)
+      e "    mov qword ptr [rip + sa_heap_lock], 0";
+      e "    mov qword ptr [rip + sa_thread_entry], 0";
+      e "    mov qword ptr [rip + sa_thread_arg], 0";
+      e "    mov qword ptr [rip + sa_thread_tid], 0";
+      e "    mov qword ptr [rip + sa_cb_head], 0";
+      e "    mov qword ptr [rip + sa_cb_tail], 0";
+      e "    mov qword ptr [rip + sa_last_errno_state], 0";
+      e "    mov qword ptr [rip + sa_std_last_error_state], 0";
+      e "    lea rdi, [rip + sa_rand_state]";
+      e "    mov esi, 8";
+      e "    xor edx, edx";
+      e "    mov eax, 318";
+      e "    syscall";
+      if not dynamic then begin
+        e "    lea rax, [rip + sa_thr_main_tcb]";
+        e "    mov [rax+96], rax";
+        e "    mov qword ptr [rax+8], 0";
+        e "    mov qword ptr [rax+16], 0";
+        e "    mov qword ptr [rax+64], 0";
+        e "    mov rsi, rax";
+        e "    mov edi, 0x1002";
+        e "    mov eax, 158";
+        e "    syscall";
+        e "    mov eax, 186";
+        e "    syscall";
+        e "    lea rcx, [rip + sa_thr_main_tcb]";
+        e "    mov [rcx], eax";
+        e "    mov [rcx+80], rax"
+      end;
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Lunix_fork_parent:";
+      if dynamic then begin
+        e "    cmp eax, 0";
+        e "    jg .Lunix_fork_ok";
+        e "    call __errno_location@PLT";
+        e "    mov eax, [rax]";
+        e "    neg rax";
+        e "    jmp .Lunix_err";
+        e ".Lunix_fork_ok:";
+        e "    ret"
+      end else begin
+        e "    cmp rax, 0";
+        e "    jl .Lunix_err";
+        e "    ret"
+      end
+    end;
+    if declared "sa_unix_waitpid" && not (defined "sa_unix_waitpid") then begin
+      e "sa_unix_waitpid:";
+      e "    mov eax, edx";
+      e "    and eax, -12";
+      e "    jnz .Lunix_einval";
+      e "    mov r8, rsi";
+      e "    movsxd rdi, edi";
+      e "    movsxd rdx, edx";
+      e "    sub rsp, 16";
+      e "    mov rsi, rsp";
+      e "    xor r10d, r10d";
+      e "    mov eax, 61";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_wait_err";
+      e "    je .Lunix_wait_done";
+      e "    test r8, r8";
+      e "    jz .Lunix_wait_done";
+      e "    mov edx, [rsp]";
+      e "    mov [r8], edx";
+      e ".Lunix_wait_done:";
+      e "    add rsp, 16";
+      e "    ret";
+      e ".Lunix_wait_err:";
+      e "    add rsp, 16";
+      e "    jmp .Lunix_err"
+    end;
+    e ".Lunix_einval:";
+    e "    mov rax, -22";
+    e "    jmp .Lunix_err";
+    let simple name num sign_extend =
+      if declared name && not (defined name) then begin
+        e (name ^ ":");
+        List.iter e sign_extend;
+        e (Printf.sprintf "    mov eax, %d" num);
+        e "    syscall";
+        e "    cmp rax, 0";
+        e "    jl .Lunix_err";
+        e "    ret"
+      end
+    in
+    simple "sa_unix_kill" 62 [ "    movsxd rdi, edi"; "    movsxd rsi, esi" ];
+    simple "sa_unix_setsid" 112 [];
+    simple "sa_unix_setpgid" 109 [ "    movsxd rdi, edi"; "    movsxd rsi, esi" ];
+    simple "sa_unix_getpgid" 121 [ "    movsxd rdi, edi" ];
+    simple "sa_unix_getsid" 124 [ "    movsxd rdi, edi" ];
+    if declared "sa_unix_exit" && not (defined "sa_unix_exit") then begin
+      e "sa_unix_exit:";
+      e "    mov eax, 60";
+      e "    syscall";
+      e "    ud2"
+    end;
+    if declared "sa_unix_execve" && not (defined "sa_unix_execve") then begin
+      e "sa_unix_execve:";
+      e "    push rbx";
+      e "    push r12";
+      e "    push r13";
+      e "    push r14";
+      e "    push r15";
+      e "    sub rsp, 64";
+      e "    mov rbx, rdi";
+      e "    mov r12, rsi";
+      e "    mov r13, rdx";
+      e "    mov r14, rcx";
+      e "    mov r15, r8";
+      e "    mov [rsp], r9";
+      e "    test rbx, rbx";
+      e "    jz .Lunix_exec_einval";
+      e "    test r12, r12";
+      e "    jle .Lunix_exec_einval";
+      e "    test r13, r13";
+      e "    jz .Lunix_exec_einval";
+      e "    cmp r14, 1";
+      e "    jl .Lunix_exec_einval";
+      e "    cmp r14, 65536";
+      e "    ja .Lunix_exec_e2big";
+      e "    mov qword ptr [rsp+40], 0";
+      e "    test r15, r15";
+      e "    jz .Lunix_exec_total";
+      e "    mov rax, [rsp]";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_exec_einval";
+      e "    cmp rax, 65536";
+      e "    ja .Lunix_exec_e2big";
+      e "    mov [rsp+40], rax";
+      e ".Lunix_exec_total:";
+      e "    lea rax, [r14+1]";
+      e "    add rax, [rsp+40]";
+      e "    inc rax";
+      e "    shl rax, 3";
+      e "    lea rax, [rax+r12+1]";
+      e "    mov [rsp+8], rax";
+      (* sum argv then envp entry lengths *)
+      e "    mov rdi, r13";
+      e "    mov rsi, r14";
+      e "    call .Lunix_exec_sum";
+      e "    test rax, rax";
+      e "    jnz .Lunix_exec_fail";
+      e "    test r15, r15";
+      e "    jz .Lunix_exec_mmap";
+      e "    mov rdi, r15";
+      e "    mov rsi, [rsp+40]";
+      e "    call .Lunix_exec_sum";
+      e "    test rax, rax";
+      e "    jnz .Lunix_exec_fail";
+      e ".Lunix_exec_mmap:";
+      e "    mov rsi, [rsp+8]";
+      e "    add rsi, 4095";
+      e "    and rsi, -4096";
+      e "    mov [rsp+24], rsi";
+      e "    xor edi, edi";
+      e "    mov edx, 3";
+      e "    mov r10d, 34";
+      e "    mov r8, -1";
+      e "    xor r9d, r9d";
+      e "    mov eax, 9";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_exec_fail";
+      e "    mov [rsp+16], rax";
+      e "    lea rcx, [r14+1]";
+      e "    add rcx, [rsp+40]";
+      e "    inc rcx";
+      e "    lea rcx, [rax+rcx*8]";
+      e "    mov [rsp+32], rcx";
+      e "    mov [rsp+48], rcx";
+      (* copy path *)
+      e "    mov rsi, rbx";
+      e "    mov rdi, rcx";
+      e "    mov rcx, r12";
+      e "    cld";
+      e "    rep movsb";
+      e "    mov byte ptr [rdi], 0";
+      e "    inc rdi";
+      e "    mov [rsp+32], rdi";
+      (* argv pointers + strings *)
+      e "    mov rdi, r13";
+      e "    mov rsi, r14";
+      e "    mov rdx, [rsp+16]";
+      e "    call .Lunix_exec_fill";
+      e "    mov rax, [rsp+16]";
+      e "    mov qword ptr [rax+r14*8], 0";
+      e "    test r15, r15";
+      e "    jz .Lunix_exec_inherit";
+      e "    mov rdi, r15";
+      e "    mov rsi, [rsp+40]";
+      e "    lea rdx, [rax+r14*8+8]";
+      e "    call .Lunix_exec_fill";
+      e "    mov rax, [rsp+16]";
+      e "    mov rcx, [rsp+40]";
+      e "    lea rdx, [rax+r14*8+8]";
+      e "    mov qword ptr [rdx+rcx*8], 0";
+      e "    jmp .Lunix_exec_go";
+      e ".Lunix_exec_inherit:";
+      e "    mov rdx, [rip + sa_envp]";
+      e ".Lunix_exec_go:";
+      e "    mov rdi, [rsp+48]";
+      e "    mov rsi, [rsp+16]";
+      e "    mov eax, 59";
+      e "    syscall";
+      e "    mov rbx, rax";
+      e "    mov rdi, [rsp+16]";
+      e "    mov rsi, [rsp+24]";
+      e "    mov eax, 11";
+      e "    syscall";
+      e "    mov rax, rbx";
+      e "    jmp .Lunix_exec_fail";
+      e ".Lunix_exec_einval:";
+      e "    mov rax, -22";
+      e "    jmp .Lunix_exec_fail";
+      e ".Lunix_exec_e2big:";
+      e "    mov rax, -7";
+      e ".Lunix_exec_fail:";
+      e "    mov rcx, rax";
+      e "    neg rcx";
+      errno_write "rcx";
+      e "    add rsp, 64";
+      e "    pop r15";
+      e "    pop r14";
+      e "    pop r13";
+      e "    pop r12";
+      e "    pop rbx";
+      e "    ret";
+      (* sum: rdi=vec rsi=count, uses [rsp+8] total of caller frame
+         (return addr at [rsp], caller locals at [rsp+8..]);
+         returns 0 or -errno in rax *)
+      e ".Lunix_exec_sum:";
+      e "    xor ecx, ecx";
+      e ".Lunix_sum_top:";
+      e "    cmp rcx, rsi";
+      e "    jae .Lunix_sum_ok";
+      e "    lea r8, [rcx*2]";
+      e "    mov rax, [rdi+r8*8+8]";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_sum_einval";
+      e "    cmp rax, 1048576";
+      e "    ja .Lunix_sum_e2big";
+      e "    test rax, rax";
+      e "    jz .Lunix_sum_next";
+      e "    cmp qword ptr [rdi+r8*8], 0";
+      e "    je .Lunix_sum_einval";
+      e ".Lunix_sum_next:";
+      e "    inc rax";
+      e "    add [rsp+16], rax";
+      e "    cmp qword ptr [rsp+16], 1048576";
+      e "    ja .Lunix_sum_e2big";
+      e "    inc rcx";
+      e "    jmp .Lunix_sum_top";
+      e ".Lunix_sum_ok:";
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Lunix_sum_einval:";
+      e "    mov rax, -22";
+      e "    ret";
+      e ".Lunix_sum_e2big:";
+      e "    mov rax, -7";
+      e "    ret";
+      (* fill: rdi=vec rsi=count rdx=ptr array; cursor at caller
+         [rsp+32] i.e. [rsp+40] here *)
+      e ".Lunix_exec_fill:";
+      e "    xor ecx, ecx";
+      e ".Lunix_fill_top:";
+      e "    cmp rcx, rsi";
+      e "    jae .Lunix_fill_done";
+      e "    mov rax, [rsp+40]";
+      e "    mov [rdx+rcx*8], rax";
+      e "    push rcx";
+      e "    push rdx";
+      e "    push rdi";
+      e "    push rsi";
+      e "    lea r8, [rcx*2]";
+      e "    mov rsi, [rdi+r8*8]";
+      e "    mov rcx, [rdi+r8*8+8]";
+      e "    mov rdi, rax";
+      e "    cld";
+      e "    rep movsb";
+      e "    mov byte ptr [rdi], 0";
+      e "    inc rdi";
+      e "    mov [rsp+72], rdi";
+      e "    pop rsi";
+      e "    pop rdi";
+      e "    pop rdx";
+      e "    pop rcx";
+      e "    inc rcx";
+      e "    jmp .Lunix_fill_top";
+      e ".Lunix_fill_done:";
+      e "    ret"
+    end
+  end;
+
   if not dynamic && declared "signal" && not (defined "signal") then begin e "signal:"; e "    mov rax, rdi"; e "    ret" end;
   if declared "sqlite3_prepare" && not (defined "sqlite3_prepare") then begin e "sqlite3_prepare:"; e "    xor eax, eax"; e "    ret" end;
   if declared "sqlite3_step" && not (defined "sqlite3_step") then begin e "sqlite3_step:"; e "    mov eax, 1"; e "    ret" end;

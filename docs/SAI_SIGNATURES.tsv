@@ -1384,3 +1384,12 @@ sys_print	no-sai				1
 sys_read_file	no-sai				1
 sys_write_file	no-sai				1
 ui_username	no-sai				1
+sa_unix_fork	no-sai				1
+sa_unix_execve	no-sai				1
+sa_unix_waitpid	no-sai				1
+sa_unix_kill	no-sai				1
+sa_unix_setsid	no-sai				1
+sa_unix_setpgid	no-sai				1
+sa_unix_getpgid	no-sai				1
+sa_unix_getsid	no-sai				1
+sa_unix_exit	no-sai				1

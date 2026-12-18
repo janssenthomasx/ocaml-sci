@@ -5,4 +5,4 @@
  (libraries unix)
  (foreign_stubs
   (language c)
-  (names pty_stubs keyring_stubs ts_stubs quic_stubs)))
+  (names pty_stubs keyring_stubs ts_stubs quic_stubs unix_stubs)))
