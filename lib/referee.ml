@@ -1050,7 +1050,15 @@ type join_result =
 
 let join_states_go a b =
   incr stat_joins;
-  if a.rows == b.rows then Join_ok (a, false)
+  (* Fast path: field-equal rows can neither conflict nor change a
+     mask (every merge branch with ma = mb keeps ra), and the sole
+     caller discards the merged state when no mask changed, so
+     returning [a] is unobservable.  IntMap.equal allocates nothing,
+     unlike merge, which rebuilds the whole tree even when both
+     branches wrote the same masks into fresh row records. *)
+  if a.rows == b.rows ||
+     IntMap.equal (fun x y -> x == y || x = y) a.rows b.rows
+  then Join_ok (a, false)
   else begin
     let conflict = ref None in
     let mask_changed = ref false in
@@ -1113,30 +1121,37 @@ let join_states_go a b =
            | None, None -> None)
         a.rows b.rows
     in
-    let merged = clone_state a in
-    merged.rows <- rows;
-    Hashtbl.iter
-      (fun k v ->
-         let cur =
-           match Hashtbl.find_opt merged.locks k with Some n -> n | None -> 0
-         in
-         if v > cur then Hashtbl.replace merged.locks k v)
-      b.locks;
-    Hashtbl.iter
-      (fun k v ->
-         if not (Hashtbl.mem merged.children k) then
-           Hashtbl.replace merged.children k v)
-      b.children;
-    (* atomic-ordering history from either predecessor must survive
-       the join, else a later conflicting ordering is missed *)
-    Hashtbl.iter
-      (fun k v ->
-         if not (Hashtbl.mem merged.atomics k) then
-           Hashtbl.replace merged.atomics k v)
-      b.atomics;
+    (* The merged state is only kept by the caller when a mask
+       changed; on conflict or no-change it is discarded, so defer
+       the clone and the side-table merges until they are needed. *)
     (match !conflict with
      | Some (reg_id, ma, mb) -> Join_conflict (reg_id, ma, mb)
-     | None -> Join_ok (merged, !mask_changed))
+     | None when not !mask_changed -> Join_ok (a, false)
+     | None ->
+         let merged = clone_state a in
+         merged.rows <- rows;
+         Hashtbl.iter
+           (fun k v ->
+              let cur =
+                match Hashtbl.find_opt merged.locks k with
+                | Some n -> n
+                | None -> 0
+              in
+              if v > cur then Hashtbl.replace merged.locks k v)
+           b.locks;
+         Hashtbl.iter
+           (fun k v ->
+              if not (Hashtbl.mem merged.children k) then
+                Hashtbl.replace merged.children k v)
+           b.children;
+         (* atomic-ordering history from either predecessor must survive
+            the join, else a later conflicting ordering is missed *)
+         Hashtbl.iter
+           (fun k v ->
+              if not (Hashtbl.mem merged.atomics k) then
+                Hashtbl.replace merged.atomics k v)
+           b.atomics;
+         Join_ok (merged, true))
   end
 
 let join_states a b =
