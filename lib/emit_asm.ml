@@ -796,8 +796,16 @@ let collect_regs_in_inst seen regs inst =
   | Va_op { operands; _ } -> List.iter add operands
   | Fence _ | Jmp _ | Early_return | Label _ | Native _ -> ()
 
-let emit_function ~link ~mode m fsig texts =
-  let (lo, hi) = func_range m fsig in
+let emit_function ~link ~mode ~inline_plan m fsig texts =
+  let (insts, ty_hints) =
+    match inline_plan with
+    | Some plan ->
+        let (a, h, _) = Inline_asm.expand_function plan fsig in (a, h)
+    | None ->
+        let (lo, hi) = func_range m fsig in
+        (Array.sub m.insts lo (hi - lo), [])
+  in
+  let lo = 0 and hi = Array.length insts in
   let seen : (string, unit) Hashtbl.t =
     Hashtbl.create (max 64 (min 8192 (hi - lo)))
   in
@@ -810,7 +818,7 @@ let emit_function ~link ~mode m fsig texts =
       end)
     fsig.params;
   for i = lo to hi - 1 do
-    collect_regs_in_inst seen regs m.insts.(i)
+    collect_regs_in_inst seen regs insts.(i)
   done;
   let regs = List.rev !regs in
   (* pre-allocate slots: params, then every collected register, then
@@ -827,7 +835,7 @@ let emit_function ~link ~mode m fsig texts =
   in
   List.iter alloc_slot regs;
   for i = lo to hi - 1 do
-    match m.insts.(i).body with
+    match insts.(i).body with
     | Call { dst = Some d; func; _ } ->
         (match find_sig m func with
          | Some cs when cs.return_fallible -> alloc_slot (status_slot_name d)
@@ -853,8 +861,12 @@ let emit_function ~link ~mode m fsig texts =
     | Imm _ | Imm_u _ -> I64
   in
   List.iter (fun prm -> set_ty prm.pname prm.pty) fsig.params;
+  let hinted : (string, unit) Hashtbl.t = Hashtbl.create 8 in
+  List.iter
+    (fun (n, t) -> set_ty n t; Hashtbl.replace hinted n ())
+    ty_hints;
   for i = lo to hi - 1 do
-    match m.insts.(i).body with
+    match insts.(i).body with
     | Alloc { dst; _ } -> set_ty dst Ptr
     | Load { dst; ty; _ } -> set_ty dst ty
     | Atomic_load { dst; ty; _ } -> set_ty dst ty
@@ -865,7 +877,8 @@ let emit_function ~link ~mode m fsig texts =
         set_ty dst (match ty with Some t -> t | None -> U64)
     | Borrow { dst; src; _ } ->
         set_ty dst (if find_const m src <> None then Ptr else ty_of_reg src)
-    | Assign { dst; src } -> set_ty dst (value_ty_of src)
+    | Assign { dst; src } ->
+        if not (Hashtbl.mem hinted dst) then set_ty dst (value_ty_of src)
     | Op { dst; op; a; target_ty; _ } ->
         let rt =
           if op_is_float op && not (op_is_compare op) then
@@ -915,7 +928,7 @@ let emit_function ~link ~mode m fsig texts =
     in
     List.iter (fun prm -> bump_def prm.pname) fsig.params;
     for i = lo to hi - 1 do
-      match m.insts.(i).body with
+      match insts.(i).body with
       | Alloc { dst; _ } | Load { dst; _ } | Atomic_load { dst; _ }
       | Atomic_rmw { dst; _ } | Borrow { dst; _ } | Assign { dst; _ }
       | Op { dst; _ } | Ptr_add { dst; _ } | Try_op { dst; _ }
@@ -929,7 +942,7 @@ let emit_function ~link ~mode m fsig texts =
       | _ -> ()
     done;
     for i = lo to hi - 1 do
-      match m.insts.(i).body with
+      match insts.(i).body with
       | Alloc { dst; stack = false; arena = false; _ }
         when Hashtbl.find_opt defs dst = Some 1 ->
           Hashtbl.replace alloc_roots dst ()
@@ -967,7 +980,7 @@ let emit_function ~link ~mode m fsig texts =
     let use r = Hashtbl.replace value_used r () in
     let usev = function Reg r -> use r | _ -> () in
     for i = lo to hi - 1 do
-      match m.insts.(i).body with
+      match insts.(i).body with
       | Alloc { size; _ } -> usev size
       | Load { base; _ } | Atomic_load { base; _ } -> use base
       | Store { base; value; _ } | Atomic_store { base; value; _ } ->
@@ -1007,7 +1020,7 @@ let emit_function ~link ~mode m fsig texts =
   let next_labels j =
     let rec go k acc =
       if k < hi then
-        match m.insts.(k).body with
+        match insts.(k).body with
         | Label l -> go (k + 1) (l :: acc)
         | _ -> acc
       else acc
@@ -1028,7 +1041,7 @@ let emit_function ~link ~mode m fsig texts =
   in
   let i = ref lo in
   while !i < hi do
-    let inst = m.insts.(!i) in
+    let inst = insts.(!i) in
     let fused =
       match inst.body with
       | Op { dst; op; a; b = Some bv; _ }
@@ -1036,7 +1049,7 @@ let emit_function ~link ~mode m fsig texts =
              && Hashtbl.find_opt br_uses dst = Some 1 ->
           let rec scan j =
             if j < hi then
-              match m.insts.(j).body with
+              match insts.(j).body with
               | Release r when not (Hashtbl.mem alloc_roots r) -> scan (j + 1)
               | Move_inst _ -> scan (j + 1)
               | Br { cond; then_label; else_label } when cond = dst ->
@@ -134330,6 +134343,11 @@ end;
     m.sigs
 
 let emit_asm ?(link = Static) ?(mode = Whole) m =
+  let inline_plan =
+    match Sys.getenv_opt "SA_NO_INLINE" with
+    | None | Some "0" -> Some (Inline_asm.prepare m)
+    | Some _ -> None
+  in
   let prof = Sys.getenv_opt "SA_PROFILE" <> None in
   let pt0 = if prof then Unix.gettimeofday () else 0.0 in
   let pt_builtins = ref pt0 in
@@ -134382,7 +134400,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
          if has_body fsig
             && not (mode = Object && fsig.fkind = Test_func)
          then begin
-           let src = emit_function ~link ~mode m fsig texts in
+           let src = emit_function ~link ~mode ~inline_plan m fsig texts in
            Buffer.add_string buf src;
            if mode = Object && fsig.fkind <> Test_func then begin
              (* bare-name alias: extern call sites use the bare name,

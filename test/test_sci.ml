@@ -30367,6 +30367,66 @@ let test_perf_quick () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "perf quick asm" false (Printexc.to_string e))
 
+let test_inline_asm () =
+  let src = prelude ^
+    "@addmul(a: i64, b: i64) -> i64:\n\
+     L_E:\n    t = add a, b\n    u = mul t, 3\n    !t\n    !a\n    !b\n\
+     \    c = gt u, 100\n    br c -> L_BIG, L_SMALL\n\
+     L_BIG:\n    !c\n    return u\n\
+     L_SMALL:\n    !c\n    v = add u, 1\n    !u\n    return v\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    i = 0 as i64\n    sum = 0 as i64\n\
+     L_LOOP:\n\
+    \    r = call @addmul(i, 2)\n    sum = add sum, r\n    !r\n\
+    \    i = add i, 1\n    more = lt i, 10\n    br more -> L_LOOP, L_DONE\n\
+     L_DONE:\n\
+    \    !more\n    !i\n    ok = eq sum, 205\n    !sum\n\
+    \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "inline leaf interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let plan = Inline_asm.prepare m in
+     report "inline leaf whitelist" (Inline_asm.is_inlineable plan "addmul")
+       "addmul not inlineable";
+     let asm = Emit_asm.emit_asm m in
+     report "inline leaf asm text"
+       (not (Util.contains asm "call sa_f_addmul"))
+       "call to leaf remains";
+     Unix.putenv "SA_NO_INLINE" "1";
+     let asm_off = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "inline leaf SA_NO_INLINE"
+       (Util.contains asm_off "call sa_f_addmul")
+       "SA_NO_INLINE did not restore call";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_inl_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "inl.s" in
+     let opath = Filename.concat dir "inl.o" in
+     let bpath = Filename.concat dir "inl" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "inline leaf asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "inline leaf asm" false (Printexc.to_string e))
+
 let test_unix_proc () =
   let src = prelude ^
     "@extern sa_unix_fork() -> i32\n\
@@ -31924,6 +31984,7 @@ let () =
   test_atomic_lowering ();
   test_peephole ();
   test_perf_quick ();
+  test_inline_asm ();
   test_unix_proc ();
   test_bidi ();
   test_ioctl ();
