@@ -6,8 +6,9 @@
 
      sa check <file.sa> [--emit-sab <path>]   flatten + verify only
      sa run <file.sa> [args...] [--gas N]     interpret via the in-process VM
-     sa build-asm <file.sa> [-o out.s] [--link=static|dynamic]
-     x86-64 GNU as output (dynamic: opt-in libc entry + dlopen)
+     sa build-asm <file.sa> [-o out.s] [--link=static|dynamic] [--object|--runtime]
+     x86-64 GNU as output (dynamic: opt-in libc entry + dlopen;
+     --object/--runtime: separate compilation, docs/OBJECT_MODE.md)
      sa build-js <file.sa> [-o out.mjs] [--format esm|cjs]
      sa build-ll <file.sa> [-o out.ll]        LLVM IR text (scalar subset)
      sa build-wasm <file.sa> [-o out.wasm]    WebAssembly binary (subset)
@@ -28,7 +29,7 @@ let usage =
   commands:\n\
   \  check <file.sa> [--emit-sab <path>]      flatten + verify (.sa)\n\
   \  run <file.sa> [args...] [--gas N]        interpret the program\n\
-  \  build-asm <file.sa> [-o out.s] [--link=static|dynamic]\n\
+  \  build-asm <file.sa> [-o out.s] [--link=static|dynamic] [--object|--runtime]\n\
   \                                           x86-64 GNU assembler output\n\
   \  build-js <file.sa> [-o out.mjs] [--format esm|cjs]\n\
   \  build-ll <file.sa> [-o out.ll]           LLVM IR text\n\
@@ -127,6 +128,8 @@ let split_options args =
     | x :: rest when String.length x > 7 && String.sub x 0 7 = "--link=" ->
         value_opts := ("link", String.sub x 7 (String.length x - 7)) :: !value_opts;
         go rest
+    | "--object" :: rest -> flags := "object" :: !flags; go rest
+    | "--runtime" :: rest -> flags := "runtime" :: !flags; go rest
     | "--list" :: rest -> flags := "list" :: !flags; go rest
     | "--dump-ir" :: rest -> flags := "dump-ir" :: !flags; go rest
     | x :: rest -> pos := x :: !pos; go rest
@@ -182,7 +185,7 @@ let do_run opts pos =
   Interp.run_module m ~argv:(path :: prog_args) ~gas_limit ~stdout:stdout_cb
     ~stderr:stderr_cb
 
-let do_build_asm opts pos =
+let do_build_asm opts flags pos =
   let path = file_arg pos "build-asm" in
   let (m, _gas) = load_and_verify path in
   let out =
@@ -198,7 +201,16 @@ let do_build_asm opts pos =
         Printf.eprintf "error: unknown --link '%s' (static|dynamic)\n%!" other;
         exit 2
   in
-  let src = Emit_asm.emit_asm ~link m in
+  let mode =
+    match (List.mem "object" flags, List.mem "runtime" flags) with
+    | (true, true) ->
+        Printf.eprintf "error: --object and --runtime are exclusive\n%!";
+        exit 2
+    | (true, false) -> Emit_asm.Object
+    | (false, true) -> Emit_asm.Runtime
+    | (false, false) -> Emit_asm.Whole
+  in
+  let src = Emit_asm.emit_asm ~link ~mode m in
   write_file out src;
   0
 
@@ -412,7 +424,7 @@ let run argv =
       (match cmd with
        | "check" -> do_check opts flags pos
        | "run" -> do_run opts pos
-       | "build-asm" -> do_build_asm opts pos
+       | "build-asm" -> do_build_asm opts flags pos
        | "build-js" -> do_build_js opts pos
        | "build-ll" | "emit-llvm" -> do_build_ll opts pos
        | "build-wasm" -> do_build_wasm opts pos

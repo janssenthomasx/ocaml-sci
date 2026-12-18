@@ -6666,6 +6666,116 @@ L_N:\n\
    killing the program; spawn children reset SIGPIPE to SIG_DFL
    before exec (ignored dispositions survive exec, external
    programs must keep the normal disposition). *)
+(* Object/runtime separate compilation (komodo relay 63146,
+   docs/OBJECT_MODE.md): unit objects carry only their own
+   functions (bare-name alias + sa_f_ definition) and read-only
+   constants; externs and heap helpers stay undefined; one runtime
+   object provides _start, builtin globals and state.  The worker
+   entry lives in unit A while sa_task_spawn lives in the runtime,
+   which also covers the dropped text-bounds check. *)
+let test_object_mode () =
+  let contains hay needle =
+    let hn = String.length hay and nn = String.length needle in
+    let rec go i =
+      i + nn <= hn && (String.sub hay i nn = needle || go (i + 1))
+    in
+    nn = 0 || go 0
+  in
+  let unit_a =
+    "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n"
+    ^ "@extern helper(x: i64) -> i64\n"
+    ^ "@extern sa_task_spawn(*entry: ptr, arg: ptr, &out_handle: ptr) -> i32\n"
+    ^ "@const OK_MSG = utf8:\"ok\\n\"\n"
+    ^ "@const ERR_MSG = utf8:\"err\\n\"\n"
+    ^ "@const W_VT = vtable { call = @worker }\n"
+    ^ "@worker(arg: ptr) -> void:\nL_E:\n"
+    ^ "    v = load arg+0 as i64\n    v2 = add v, 42\n"
+    ^ "    store arg+0, v2 as i64\n    !v\n    !v2\n    !arg\n    return\n"
+    ^ "@ffi_wrapper main() -> i32:\nL_E:\n"
+    ^ "    r = call @helper(40)\n    ok = eq r, 42\n    !r\n"
+    ^ "    cell = alloc 8\n    store cell+0, 0 as i64\n"
+    ^ "    vt = &W_VT\n    fncell = load vt+0 as ptr\n    !vt\n"
+    ^ "    raw = *fncell\n    !fncell\n    entry = assume_safe raw\n    !raw\n"
+    ^ "    slot = alloc 8\n"
+    ^ "    st = call @sa_task_spawn(*entry, cell, &slot)\n"
+    ^ "    !entry\n    !slot\n"
+    ^ "    v = load cell+0 as i64\n    !cell\n"
+    ^ "    ok2 = eq v, 42\n    !v\n    ok3 = eq st, 0\n    !st\n"
+    ^ "    both = and ok, ok2\n    !ok\n    !ok2\n"
+    ^ "    all = and both, ok3\n    !both\n    !ok3\n"
+    ^ "    br all -> L_Y, L_N\nL_Y:\n    !all\n"
+    ^ "    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    !all\n"
+    ^ "    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  let unit_b =
+    "@helper(x: i64) -> i64:\nL_E:\n    r = add x, 2\n    !x\n    return r\n"
+  in
+  let runtime_src =
+    "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n"
+    ^ "@extern sa_task_spawn(*entry: ptr, arg: ptr, &out_handle: ptr) -> i32\n"
+  in
+  (try
+     let dir =
+       let b = Filename.temp_file "objmode" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let emit name mode src =
+       let m = Compile.load_source ~filename:"<test>" src in
+       ignore (Compile.verify m);
+       let asm = Emit_asm.emit_asm ~mode m in
+       let spath = Filename.concat dir (name ^ ".s") in
+       let oc = open_out spath in
+       output_string oc asm;
+       close_out oc;
+       (asm, spath)
+     in
+     let (a_asm, a_s) = emit "a" Emit_asm.Object unit_a in
+     let (_b_asm, b_s) = emit "b" Emit_asm.Object unit_b in
+     let (rt_asm, rt_s) = emit "rt" Emit_asm.Runtime runtime_src in
+     report "object mode unit has no prelude"
+       (not (contains a_asm "_start:")
+        && not (contains a_asm "sa_heap:")
+        && not (contains a_asm "exits 99")
+        && contains a_asm "call helper"
+        && contains a_asm "call sa_heap_alloc")
+       "object unit carries runtime material";
+     report "runtime mode exports builtin globals"
+       (contains rt_asm ".globl sa_task_spawn"
+        && contains rt_asm ".globl sa_heap_alloc"
+        && contains rt_asm "_start:")
+       "runtime missing globals";
+     let prog = Filename.concat dir "prog" in
+     let code =
+       Sys.command
+         (Printf.sprintf
+            "as -o %s/a.o %s && as -o %s/b.o %s && as -o %s/rt.o %s \
+             && ld -o %s %s/a.o %s/b.o %s/rt.o"
+            dir a_s dir b_s dir rt_s prog dir dir dir)
+     in
+     if code <> 0 then failwith "as/ld failed for object mode units";
+     let out = Filename.concat dir "out" in
+     let code =
+       Sys.command (Printf.sprintf "%s > %s" prog out)
+     in
+     let ic = open_in out in
+     let got = really_input_string ic (in_channel_length ic) in
+     close_in ic;
+     report "object mode cross-unit link and run"
+       (code = 0 && got = "ok\n")
+       (Printf.sprintf "code %d out %S" code got);
+     let code =
+       Sys.command
+         (Printf.sprintf "ld -o %s/prog2 %s/a.o %s/rt.o 2>/dev/null"
+            dir dir dir)
+     in
+     report "object mode missing unit fails at link" (code <> 0)
+       "link without helper unit unexpectedly succeeded"
+   with e ->
+     report "object mode cross-unit link and run" false
+       (Printexc.to_string e))
+
 let test_sigpipe_asm () =
   let build_bin name src =
     let m = Compile.load_source ~filename:"<test>" src in
@@ -31012,6 +31122,7 @@ let () =
   test_thr_s1 ();
   test_thr_s2 ();
   test_sigpipe_asm ();
+  test_object_mode ();
   test_pg ();
   test_mysql ();
   test_ws_frag ();

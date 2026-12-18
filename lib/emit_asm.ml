@@ -43,6 +43,21 @@ exception Emit_error of string
    (or gcc -pie -nostartfiles -o prog prog.o). *)
 type link_mode = Static | Dynamic
 
+(* Emit mode for separate compilation (komodo relay 63146,
+   docs/OBJECT_MODE.md).  [Whole] is the historical self-contained
+   program, byte-for-byte unchanged.  [Object] emits only the
+   module's own functions (plus a bare-name alias per function) and
+   read-only constants: no prelude, no _start, no exit-99 stubs, no
+   data/bss; declared externs and the heap helpers stay undefined
+   symbols for the linker.  [Runtime] emits only the builtin
+   implementations for the externs the module declares, as global
+   symbols, plus _start (calling the undefined sa_f_main) and the
+   runtime data/bss; user functions and constants are suppressed
+   and unknown externs get no stub, so a missing unit fails at
+   link time.  Link one runtime object with any number of unit
+   objects. *)
+type emit_mode = Whole | Object | Runtime
+
 let emit_error msg = raise (Emit_error msg)
 
 let sanitize s =
@@ -81,6 +96,7 @@ type fnctx = {
   mutable fallible_regs : (string, bool) Hashtbl.t;
   mutable tmp_counter : int;
   dynamic : bool;
+  object_mode : bool;
   (* slot cache: SA register whose current value is known to be in
      rax (write-through: slots always hold the value too).
      Invalidated at labels (join points) and after calls that do
@@ -659,7 +675,7 @@ let collect_regs_in_inst regs inst =
   | Va_op { operands; _ } -> List.iter add operands
   | Fence _ | Jmp _ | Early_return | Label _ | Native _ -> ()
 
-let emit_function ~link m fsig texts =
+let emit_function ~link ~mode m fsig texts =
   let (lo, hi) = func_range m fsig in
   let regs = ref [] in
   List.iter (fun p -> if not (List.mem p.pname !regs) then regs := p.pname :: !regs) fsig.params;
@@ -790,7 +806,7 @@ let emit_function ~link m fsig texts =
   end;
   let buf = Buffer.create 4096 in
   let ctx =
-    { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; rax_cache = None }
+    { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None }
   in
   let label = fn_label fsig in
   emit ctx (Printf.sprintf "    .globl %s" label);
@@ -925,7 +941,7 @@ let emit_function ~link m fsig texts =
      | Alloc { dst; size; stack = false; arena = _ } ->
          (* F4 core allocator: 16B header, [ptr-8]=req size *)
          load_op ctx "rdi" size;
-         emit ctx "    call .Lsa_heap_alloc";
+         emit ctx (if ctx.object_mode then "    call sa_heap_alloc" else "    call .Lsa_heap_alloc");
          emit ctx "    test rax, rax";
          let l_fail = fresh_label ctx "alloc_fail" in
          emit ctx (Printf.sprintf "    jz %s" l_fail);
@@ -934,7 +950,7 @@ let emit_function ~link m fsig texts =
          emit ctx (Printf.sprintf "    jmp %s" l_done);
          emit ctx (Printf.sprintf "%s:" l_fail);
          emit ctx "    mov edi, 235";
-         emit ctx "    call .Lsa_oom_die";
+         emit ctx (if ctx.object_mode then "    call sa_oom_die" else "    call .Lsa_oom_die");
          emit ctx (Printf.sprintf "%s:" l_done)
      | Alloc { dst; size; stack = true; arena = _ } ->
          (match size with
@@ -1041,7 +1057,7 @@ let emit_function ~link m fsig texts =
      | Release r ->
          if Hashtbl.mem alloc_roots r then begin
            load_op ctx "rdi" (Reg r);
-           emit ctx "    call .Lsa_heap_free";
+           emit ctx (if ctx.object_mode then "    call sa_heap_free" else "    call .Lsa_heap_free");
            ctx.rax_cache <- None
          end
      | Assign { dst; src } ->
@@ -4811,10 +4827,14 @@ let emit_dtls_server_asm e =
   l ".Ldt_digestinfo384: .byte 0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30";
   l ".Ldt_digestinfo512: .byte 0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40"
 
-let emit_builtins ~link m buf =
+let emit_builtins ~link ~mode m buf =
   let dynamic = link = Dynamic in
   let defined name =
-    List.exists (fun s -> s.fname = name && has_body s) m.sigs
+    (* runtime mode provides every declared builtin itself; user
+       bodies in the runtime module are suppressed, so they must
+       not suppress the builtin implementation *)
+    mode <> Runtime
+    && List.exists (fun s -> s.fname = name && has_body s) m.sigs
   in
   let declared name =
     List.exists (fun s -> s.fname = name) m.sigs
@@ -5098,7 +5118,7 @@ let emit_builtins ~link m buf =
   e "    pop rbx";
   e ".Lsa_hf_ret:";
   e "    ret";
-  if has_main then begin
+  if has_main || mode = Runtime then begin
     e "    .globl _start";
     e "_start:";
     if dynamic then begin
@@ -5126,7 +5146,7 @@ let emit_builtins ~link m buf =
         List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs
       in
       let main_label =
-        match main_sig with Some fs -> fn_label fs | None -> "main"
+        match main_sig with Some fs -> fn_label fs | None -> "sa_f_main"
       in
       e (Printf.sprintf "    call %s" main_label);
       (match main_sig with
@@ -5167,7 +5187,7 @@ let emit_builtins ~link m buf =
       List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs
     in
     let main_label =
-      match main_sig with Some fs -> fn_label fs | None -> "main"
+      match main_sig with Some fs -> fn_label fs | None -> "sa_f_main"
     in
     e (Printf.sprintf "    call %s" main_label);
     (match main_sig with
@@ -14858,12 +14878,20 @@ let emit_builtins ~link m buf =
     e "    mov rbx, rdx";
     e "    mov r12, rdi";
     e "    mov r13, rsi";
-    e "    lea rax, [rip + sa_text_begin]";
-    e "    cmp r12, rax";
-    e "    jb .Lsa_task_spawn_bad";
-    e "    lea rax, [rip + sa_text_end]";
-    e "    cmp r12, rax";
-    e "    jae .Lsa_task_spawn_bad";
+    (* runtime mode: entry may live in a separately compiled
+       unit outside this object's text; no bounds check
+       (komodo 63146 point 4) *)
+    if mode <> Runtime then begin
+      e "    lea rax, [rip + sa_text_begin]";
+      e "    cmp r12, rax";
+      e "    jb .Lsa_task_spawn_bad";
+      e "    lea rax, [rip + sa_text_end]";
+      e "    cmp r12, rax";
+      e "    jae .Lsa_task_spawn_bad"
+    end else begin
+      e "    test r12, r12";
+      e "    jz .Lsa_task_spawn_bad"
+    end;
     e "    mov rax, [rip + sa_task_next]";
     e "    inc rax";
     e "    mov [rip + sa_task_next], rax";
@@ -15296,12 +15324,20 @@ let emit_builtins ~link m buf =
     e "    mov rbx, r8";
     e "    mov r12, rdi";
     e "    mov r13, rsi";
-    e "    lea rax, [rip + sa_text_begin]";
-    e "    cmp r12, rax";
-    e "    jb .Lsa_sup_bad";
-    e "    lea rax, [rip + sa_text_end]";
-    e "    cmp r12, rax";
-    e "    jae .Lsa_sup_bad";
+    (* runtime mode: entry may live in a separately compiled
+       unit outside this object's text; no bounds check
+       (komodo 63146 point 4) *)
+    if mode <> Runtime then begin
+      e "    lea rax, [rip + sa_text_begin]";
+      e "    cmp r12, rax";
+      e "    jb .Lsa_sup_bad";
+      e "    lea rax, [rip + sa_text_end]";
+      e "    cmp r12, rax";
+      e "    jae .Lsa_sup_bad"
+    end else begin
+      e "    test r12, r12";
+      e "    jz .Lsa_sup_bad"
+    end;
     e "    mov rax, [rip + sa_task_next]";
     e "    inc rax";
     e "    mov [rip + sa_task_next], rax";
@@ -133647,8 +133683,9 @@ end;
   (* loud stubs for every other extern *)
   List.iter
     (fun fsig ->
-       if is_extern fsig && not (List.mem fsig.fname builtin_externs) &&
-          not (defined fsig.fname)
+       if mode <> Runtime && is_extern fsig
+          && not (List.mem fsig.fname builtin_externs)
+          && not (defined fsig.fname)
        then begin
          e (Printf.sprintf "# ocaml-sci stub for extern %s: exits 99 (link a real runtime to replace)" fsig.fname);
          e (Printf.sprintf "%s:" (sanitize fsig.fname));
@@ -133659,34 +133696,77 @@ end;
        end)
     m.sigs
 
-let emit_asm ?(link = Static) m =
+let emit_asm ?(link = Static) ?(mode = Whole) m =
+  if mode = Object && link = Dynamic then
+    emit_error "--object is static-only (link unit objects with one runtime object)";
   let dynamic = link = Dynamic in
   let buf = Buffer.create 16384 in
   let texts : (string, string) Hashtbl.t = Hashtbl.create 8 in
   let e s = Buffer.add_string buf s; Buffer.add_char buf '\n' in
   e "# generated by ocaml-sci (sa build-asm) -- do not edit";
   e "    .intel_syntax noprefix";
-  e "    .equ SA_HEAP_BYTES, 268435456";
+  if mode <> Object then e "    .equ SA_HEAP_BYTES, 268435456";
   e "    .text";
-  e "sa_text_begin:";
-  emit_builtins ~link m buf;
-  List.iter
-    (fun fsig ->
-       if has_body fsig then begin
-         let src = emit_function ~link m fsig texts in
-         Buffer.add_string buf src
-       end)
-    m.sigs;
+  if mode <> Object then begin
+    e "sa_text_begin:";
+    emit_builtins ~link ~mode m buf;
+    if mode = Runtime then begin
+      (* heap helpers as true global symbols for unit objects *)
+      e "    .text";
+      List.iter
+        (fun n ->
+           e (Printf.sprintf "    .globl %s" n);
+           e (Printf.sprintf "%s:" n);
+           e (Printf.sprintf "    jmp .L%s" n))
+        [ "sa_heap_alloc"; "sa_heap_free"; "sa_oom_die" ]
+    end
+  end;
+  if mode = Object then begin
+    let seen = Hashtbl.create 64 in
+    List.iter
+      (fun fsig ->
+         if has_body fsig && fsig.fkind <> Test_func then
+           List.iter
+             (fun lbl ->
+                if Hashtbl.mem seen lbl then
+                  emit_error
+                    (Printf.sprintf
+                       "--object: symbol %s defined twice (bare-name alias collision)"
+                       lbl);
+                Hashtbl.replace seen lbl ())
+             [ fn_label fsig; sanitize fsig.fname ])
+      m.sigs
+  end;
+  if mode <> Runtime then
+    List.iter
+      (fun fsig ->
+         if has_body fsig then begin
+           let src = emit_function ~link ~mode m fsig texts in
+           Buffer.add_string buf src;
+           if mode = Object && fsig.fkind <> Test_func then begin
+             (* bare-name alias: extern call sites use the bare name,
+                definitions are sa_f_<name> (komodo 63146 point 3);
+                the defining unit exports both *)
+             let bare = sanitize fsig.fname in
+             e (Printf.sprintf "    .globl %s" bare);
+             e (Printf.sprintf "    .type %s, @function" bare);
+             e (Printf.sprintf "    .set %s, %s" bare (fn_label fsig))
+           end
+         end)
+      m.sigs;
   (* float constant for uitofp *)
-  e "sa_text_end:";
+  if mode <> Object then e "sa_text_end:";
   e "    .section .rodata";
   e "    .p2align 3";
+  if mode <> Object then begin
   e "sa_f64_pow63:";
   e (Printf.sprintf "    .quad %Ld" (Int64.bits_of_float 9223372036854775808.0));
   e "sa_f64_absmask:";
   e "    .quad 0x7fffffffffffffff";
   e "sa_f64_ten:";
   e (Printf.sprintf "    .quad %Ld" (Int64.bits_of_float 10.0));
+  end;
+  if mode <> Runtime then begin
   Hashtbl.iter
     (fun s label ->
        e (Printf.sprintf "%s:" label);
@@ -133721,6 +133801,8 @@ let emit_asm ?(link = Static) m =
         | None ->
             e (Printf.sprintf "    .ascii \"%s\"" (escape_ascii c.cbytes)))))
     m.consts;
+  end;
+  if mode <> Object then begin
   if dynamic then begin
     e "    .section .data.rel.ro";
     e "    .globl __dso_handle";
@@ -133985,4 +134067,38 @@ let emit_asm ?(link = Static) m =
   e "sa_yaml_q_col: .skip 8";
   e "sa_yaml_prev_ptr: .skip 8";
   e "sa_yaml_prev_len: .skip 8";
-  Buffer.contents buf
+  end;
+  let src = Buffer.contents buf in
+  if mode <> Runtime then src
+  else begin
+    (* runtime mode: every sa_* definition (builtin entry points and
+       runtime state) becomes a global symbol so unit objects can
+       link against it; .L* helpers stay local to the runtime *)
+    let out = Buffer.create (String.length src + 4096) in
+    List.iter
+      (fun line ->
+         let n = String.length line in
+         let is_label =
+           n > 4 && String.sub line 0 3 = "sa_"
+           && (let rec go i =
+                 if i >= n then false
+                 else if line.[i] = ':' then i > 3
+                 else if (line.[i] >= 'A' && line.[i] <= 'Z')
+                         || (line.[i] >= 'a' && line.[i] <= 'z')
+                         || (line.[i] >= '0' && line.[i] <= '9')
+                         || line.[i] = '_' || line.[i] = '.'
+                 then go (i + 1)
+                 else false
+               in go 3)
+         in
+         if is_label then begin
+           let colon = String.index line ':' in
+           Buffer.add_string out
+             (Printf.sprintf "    .globl %s\n" (String.sub line 0 colon))
+         end;
+         Buffer.add_string out line;
+         Buffer.add_char out '\n')
+      (String.split_on_char '\n' src);
+    Buffer.contents out
+  end
+
