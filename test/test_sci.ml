@@ -6772,6 +6772,67 @@ let test_object_mode () =
      in
      report "object mode missing unit fails at link" (code <> 0)
        "link without helper unit unexpectedly succeeded"
+     ;
+     (* dynamic runtime object links the same static units *)
+     let m = Compile.load_source ~filename:"<test>" runtime_src in
+     ignore (Compile.verify m);
+     let rt_dyn_s = Filename.concat dir "rt_dyn.s" in
+     let oc = open_out rt_dyn_s in
+     output_string oc
+       (Emit_asm.emit_asm ~link:Emit_asm.Dynamic ~mode:Emit_asm.Runtime m);
+     close_out oc;
+     let prog_dyn = Filename.concat dir "prog_dyn" in
+     let code =
+       Sys.command
+         (Printf.sprintf
+            "as -o %s/rt_dyn.o %s && ld -pie \
+             --dynamic-linker /lib64/ld-linux-x86-64.so.2 \
+             -o %s %s/a.o %s/b.o %s/rt_dyn.o -lc 2>/dev/null"
+            dir rt_dyn_s prog_dyn dir dir dir)
+     in
+     let out_dyn = Filename.concat dir "out_dyn" in
+     let run_code =
+       if code = 0 then
+         Sys.command (Printf.sprintf "%s > %s" prog_dyn out_dyn)
+       else -1
+     in
+     let got_dyn =
+       if run_code = 0 then begin
+         let ic = open_in out_dyn in
+         let g = really_input_string ic (in_channel_length ic) in
+         close_in ic;
+         g
+       end else ""
+     in
+     report "object mode dynamic runtime link and run"
+       (code = 0 && run_code = 0 && got_dyn = "ok\n")
+       (Printf.sprintf "ld %d run %d out %S" code run_code got_dyn);
+     let dup_src =
+       "@foo(x: i64) -> i64:\nL_E:\n    return x\n"
+       ^ "@sa_f_foo(x: i64) -> i64:\nL_E:\n    return x\n"
+     in
+     let dup_rejected =
+       try
+         let m = Compile.load_source ~filename:"<test>" dup_src in
+         ignore (Compile.verify m);
+         ignore (Emit_asm.emit_asm ~mode:Emit_asm.Object m);
+         false
+       with Emit_asm.Emit_error _ -> true
+     in
+     report "object mode alias collision rejected" dup_rejected
+       "foo + sa_f_foo emitted without error";
+     let dyn_rejected =
+       try
+         let m = Compile.load_source ~filename:"<test>" unit_b in
+         ignore (Compile.verify m);
+         ignore
+           (Emit_asm.emit_asm ~link:Emit_asm.Dynamic
+              ~mode:Emit_asm.Object m);
+         false
+       with Emit_asm.Emit_error _ -> true
+     in
+     report "object mode dynamic rejected" dyn_rejected
+       "--object --link=dynamic emitted without error"
    with e ->
      report "object mode cross-unit link and run" false
        (Printexc.to_string e))

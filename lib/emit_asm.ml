@@ -133718,7 +133718,8 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
            e (Printf.sprintf "    .globl %s" n);
            e (Printf.sprintf "%s:" n);
            e (Printf.sprintf "    jmp .L%s" n))
-        [ "sa_heap_alloc"; "sa_heap_free"; "sa_oom_die" ]
+        [ "sa_heap_alloc"; "sa_heap_free"; "sa_oom_die" ];
+      e "    .section .note.GNU-stack,\"\",@progbits"
     end
   end;
   if mode = Object then begin
@@ -133778,7 +133779,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
        (* U0 hygiene: function-pointer tables need dynamic relocations
           in PIE mode; .rodata would force TEXTREL.  Static output
           keeps the historical .rodata placement byte-for-byte. *)
-       if dynamic && c.ckind = VTable then
+       if (dynamic || mode = Object) && c.ckind = VTable then
          e "    .section .data.rel.ro";
        e (Printf.sprintf "sa_const_%s:" (sanitize c.cname));
        (match c.ckind with
@@ -133802,6 +133803,8 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
             e (Printf.sprintf "    .ascii \"%s\"" (escape_ascii c.cbytes)))))
     m.consts;
   end;
+  if mode = Object then
+    e "    .section .note.GNU-stack,\"\",@progbits";
   if mode <> Object then begin
   if dynamic then begin
     e "    .section .data.rel.ro";
