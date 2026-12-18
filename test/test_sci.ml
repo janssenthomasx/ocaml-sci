@@ -32664,7 +32664,43 @@ let test_thr_s2 () =
      L_Y:\n    !good\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
      L_N:\n    !good\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
   in
-  asm_run "sa_thr s2 cond pingpong asm" pingpong
+  asm_run "sa_thr s2 cond pingpong asm" pingpong;
+  let nowait = prelude ^ externs ^
+    "     @extern sa_thread_current_id() -> u64\n\
+     @main() -> i32:\nL_E:\n\
+    \    blk = alloc 128\n\
+    \    mtx = ptr_add blk, 32\n\
+    \    cnd = ptr_add blk, 64\n\
+    \    r = call @sa_thr_mutex_init(&mtx)\n    !r\n\
+    \    r = call @sa_thr_cond_init(&cnd)\n    !r\n\
+    \    i = 0 as i64\n\
+     L_SIG:\n\
+    \    r = call @sa_thr_cond_signal(&cnd)\n    !r\n\
+    \    r = call @sa_thr_cond_broadcast(&cnd)\n    !r\n\
+    \    i = add i, 1\n\
+    \    more = lt i, 100000\n\
+    \    br more -> L_SIG, L_DONE\n\
+     L_DONE:\n\
+    \    !more\n    !i\n\
+    \    r = call @sa_thr_mutex_lock(&mtx)\n    !r\n\
+    \    w0 = call @sa_thr_cond_wait(&cnd, &mtx, 0)\n\
+    \    w1 = call @sa_thr_cond_wait(&cnd, &mtx, 30)\n\
+    \    r = call @sa_thr_mutex_unlock(&mtx)\n    !r\n\
+    \    waiters = load blk+72 as u64\n\
+    \    cid = call @sa_thread_current_id()\n\
+    \    sid = call @sa_thr_self_id()\n\
+    \    t = add w0, w1\n\
+    \    t = add t, waiters\n\
+    \    same = eq cid, sid\n\
+    \    t = add t, same\n\
+    \    good = eq t, -219\n\
+    \    !w0\n    !w1\n    !waiters\n    !cid\n    !sid\n    !same\n    !t\n\
+    \    !mtx\n    !cnd\n    !blk\n\
+    \    br good -> L_Y, L_N\n\
+     L_Y:\n    !good\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !good\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  asm_run "sa_thr s2 cond nowait signal asm" nowait
 
 
 let () =

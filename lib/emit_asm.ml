@@ -15037,7 +15037,10 @@ sa_username_str:
   end;
   (* ---- sa_thr S2 mutex/cond: 32B caller blocks, zero-init.
      mutex state+0 futex int 0/1/2, owner+8 tid.  cond seq+0 futex
-     int.  Works in dynamic too (gettid syscall, no FS). ---- *)
+     int, waiters+8 dword count: wait lock-inc before seq snapshot,
+     signal/broadcast lock-inc seq then skip futex WAKE when count
+     is 0 (Dekker ordering, no lost wakeup).  Works in dynamic too
+     (gettid syscall, no FS). ---- *)
   if thr_mode then begin
     e {|.Lsa_thr_mutex_lock_inner:
     push rbx
@@ -15178,6 +15181,7 @@ sa_username_str:
     mov rbx, rdi
     mov r12, rsi
     mov r13, rdx
+    lock inc dword ptr [rbx+8]
     mov r8d, [rbx]
     mov rdi, r12
     call .Lsa_thr_mutex_unlock_inner
@@ -15210,11 +15214,13 @@ sa_username_str:
     mov eax, 202
     syscall
 .Lthr_cwait_relock_ok:
+    lock dec dword ptr [rbx+8]
     mov rdi, r12
     call .Lsa_thr_mutex_lock_inner
     xor eax, eax
     jmp .Lthr_cwait_ret
 .Lthr_cwait_timeout:
+    lock dec dword ptr [rbx+8]
     mov rdi, r12
     call .Lsa_thr_mutex_lock_inner
     mov rax, -110
@@ -15232,11 +15238,14 @@ sa_username_str:
     test rdi, rdi
     jz .Lthr_csig_inval
     lock inc dword ptr [rdi]
+    cmp dword ptr [rdi+8], 0
+    je .Lthr_csig_done
     mov esi, 1
     mov edx, 1
     xor r10d, r10d
     mov eax, 202
     syscall
+.Lthr_csig_done:
     xor eax, eax
     ret
 .Lthr_csig_inval:
@@ -15248,11 +15257,14 @@ sa_username_str:
     test rdi, rdi
     jz .Lthr_cbcast_inval
     lock inc dword ptr [rdi]
+    cmp dword ptr [rdi+8], 0
+    je .Lthr_cbcast_done
     mov esi, 1
     mov edx, 2147483647
     xor r10d, r10d
     mov eax, 202
     syscall
+.Lthr_cbcast_done:
     xor eax, eax
     ret
 .Lthr_cbcast_inval:
@@ -15262,8 +15274,8 @@ sa_username_str:
   end;
   if declared "sa_thread_current_id" && not (defined "sa_thread_current_id") then begin
     e "sa_thread_current_id:";
-    e "    mov eax, 186";
-    e "    syscall";
+    if thr_mode && not dynamic then e "    mov rax, qword ptr fs:[80]"
+    else begin e "    mov eax, 186"; e "    syscall" end;
     e "    ret"
   end;
   if declared "sa_thread_yield_now" && not (defined "sa_thread_yield_now") then begin

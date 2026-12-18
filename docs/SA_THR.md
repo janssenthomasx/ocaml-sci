@@ -68,7 +68,9 @@ A registry that reclaims TCB pages is a later unit.
   -ETIMEDOUT after release/reacquire. Spurious wakeups allowed;
   loop on predicate. Caller must hold m (wrapper checks owner).
 - sa_thr_cond_signal(c) / sa_thr_cond_broadcast(c) -> i32: wake
-  one / all; need not hold m.
+  one / all; need not hold m. Cond block layout: seq+0 futex int,
+  waiters+8 dword count maintained by cond_wait; signal/broadcast
+  skip the futex WAKE syscall when no waiter is registered.
 - Mutex/cond work in dynamic mode too (futex + gettid, no FS).
   Interp synchronous model: lock of held mutex returns -EBUSY
   instead of blocking; cond_wait unlocks, returns -ETIMEDOUT for
