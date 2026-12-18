@@ -1696,19 +1696,33 @@ let precheck_calls module_ =
          ~file:inst.origin_file ~line:inst.expanded_line
          ~source_line:inst.source_line ())
   in
+  (* callee + param count cached per func name: find_sig and
+     List.length params repeated at every call site *)
+  let cache = Hashtbl.create 256 in
   Array.iter
     (fun inst ->
        match inst.body with
        | Call { func; args; _ } ->
            (if Util.starts_with func "sys_" then ()
             else
-              (match find_sig module_ func with
+              (match
+                 match Hashtbl.find_opt cache func with
+                 | Some hit -> hit
+                 | None ->
+                     let hit =
+                       match find_sig module_ func with
+                       | None -> None
+                       | Some callee ->
+                           Some (callee, List.length callee.params)
+                     in
+                     Hashtbl.replace cache func hit;
+                     hit
+               with
                | None ->
                    fail_at inst
                      (Printf.sprintf "call to unknown function '@%s'" func)
-               | Some callee ->
-                   let nargs = List.length args
-                   and nparams = List.length callee.params in
+               | Some (callee, nparams) ->
+                   let nargs = List.length args in
                    if (not callee.is_variadic) && nargs <> nparams then
                      fail_at inst
                        (Printf.sprintf

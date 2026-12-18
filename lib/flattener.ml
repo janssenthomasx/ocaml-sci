@@ -332,22 +332,26 @@ let line_buf_to_list buf =
   done;
   !acc
 
-let rec collect_file_into ctx buf ~sidecar path =
-  let canon = normalize_path path in
+(* [canon] is already normalized: resolved imports, sidecar
+   siblings and INCLUDE targets arrive canonical, and re-running
+   normalize_path (split/fold/concat) per import was pure waste.
+   [orig] keeps the caller's spelling for the cycle diagnostic and
+   the .sa sidecar gate. *)
+let rec collect_file_into_canon ctx buf ~sidecar ~orig canon =
   if Hashtbl.mem ctx.seen canon then ()
   else if Hashtbl.mem ctx.visiting canon then
     Trap.raise_report
       (Trap.make Trap.Forbidden_syntax
-         ~message:(Printf.sprintf "import cycle involving '%s'" path)
-         ~file:path ~hint:"remove the cyclic @import" ())
+         ~message:(Printf.sprintf "import cycle involving '%s'" orig)
+         ~file:orig ~hint:"remove the cyclic @import" ())
   else begin
     Hashtbl.replace ctx.visiting canon true;
-    if not sidecar && Util.ends_with path ".sa" then
+    if not sidecar && Util.ends_with orig ".sa" then
       List.iter
         (fun ext ->
            let sib = stem_of canon ^ ext in
            if Sys.file_exists sib then
-             collect_file_into ctx buf ~sidecar:true sib)
+             collect_file_into_canon ctx buf ~sidecar:true ~orig:sib sib)
         [ ".sai"; ".sal" ];
     (* fused scan: lines are pushed / imports expanded during the
        content scan, no raw list is built and re-traversed *)
@@ -359,16 +363,25 @@ let rec collect_file_into ctx buf ~sidecar path =
            let resolved =
              resolve_import ~from_file:canon ~extra_paths:ctx.extra_paths p
            in
-           collect_file_into ctx buf ~sidecar:false resolved
+           collect_file_into_canon ctx buf ~sidecar:false ~orig:resolved
+             resolved
          end
          else line_buf_push buf { text; file = canon; lineno });
     Hashtbl.remove ctx.visiting canon;
     Hashtbl.replace ctx.seen canon true
   end
 
+let collect_file_into ctx buf ~sidecar path =
+  collect_file_into_canon ctx buf ~sidecar ~orig:path (normalize_path path)
+
 let collect_file ctx ~sidecar path =
   let buf = line_buf_create () in
   collect_file_into ctx buf ~sidecar path;
+  line_buf_to_list buf
+
+let collect_file_canon ctx ~sidecar canon =
+  let buf = line_buf_create () in
+  collect_file_into_canon ctx buf ~sidecar ~orig:canon canon;
   line_buf_to_list buf
 
 (* ---------------- forbidden syntax ---------------- *)
@@ -2919,7 +2932,7 @@ let rec emit_lines ctx ~depth lines =
                           ~msg:"include cycle" ();
                       ctx.include_stack <- canon :: ctx.include_stack;
                       (try
-                         let inc_lines = collect_file ctx ~sidecar:false canon in
+                         let inc_lines = collect_file_canon ctx ~sidecar:false canon in
                          let pre = prescan_lines inc_lines in
                          let inc_lines =
                            materialize_target_native
@@ -3267,7 +3280,7 @@ let dependency_manifest ?(extra_paths = []) path =
                  in
                  if is_sa then begin
                    let before = Hashtbl.length ctx0.seen in
-                   ignore (collect_file ctx0 ~sidecar:false resolved);
+                   ignore (collect_file_canon ctx0 ~sidecar:false resolved);
                    if Hashtbl.length ctx0.seen > before then
                      worklist :=
                        Hashtbl.fold
@@ -3316,7 +3329,7 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
          let resolved =
            resolve_import ~from_file:filename ~extra_paths p
          in
-         collect_file_into ctx0 buf ~sidecar:false resolved
+         collect_file_into_canon ctx0 buf ~sidecar:false ~orig:resolved resolved
        end
        else line_buf_push buf ln)
     lines;
