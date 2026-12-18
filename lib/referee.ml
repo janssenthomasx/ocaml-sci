@@ -35,6 +35,14 @@ let tm_process = ref 0.0
 let stat_clones = ref 0
 let stat_joins = ref 0
 let stat_blocks = ref 0
+(* Join cost counters (SA_PROFILE): gate for any future join
+   pruning work.  Recon 2026-12-18: at true-chunk scale join is
+   not the bottleneck and a persistent-map rewrite would touch
+   every rows access for a few ms/chunk; only revisit if
+   merge_rows/joins and join time say otherwise on real units. *)
+let stat_join_fast = ref 0
+let stat_join_merge_rows = ref 0
+let stat_join_changed = ref 0
 
 (* flag bits *)
 let f_ephemeral = 1
@@ -1058,13 +1066,14 @@ let join_states_go a b =
      branches wrote the same masks into fresh row records. *)
   if a.rows == b.rows ||
      IntMap.equal (fun x y -> x == y || x = y) a.rows b.rows
-  then Join_ok (a, false)
+  then begin incr stat_join_fast; Join_ok (a, false) end
   else begin
     let conflict = ref None in
     let mask_changed = ref false in
     let rows =
       IntMap.merge
         (fun i rao rbo ->
+           incr stat_join_merge_rows;
            match (rao, rbo) with
            | Some ra, Some rb ->
                let ma = ra.mask and mb = rb.mask in
@@ -1128,6 +1137,7 @@ let join_states_go a b =
      | Some (reg_id, ma, mb) -> Join_conflict (reg_id, ma, mb)
      | None when not !mask_changed -> Join_ok (a, false)
      | None ->
+         incr stat_join_changed;
          let merged = clone_state a in
          merged.rows <- rows;
          Hashtbl.iter
@@ -1675,6 +1685,9 @@ let fn_size_warn = ref default_fn_size_warn
 let fn_size_limit = ref default_fn_size_limit
 
 let verify module_ =
+  stat_clones := 0; stat_joins := 0; stat_blocks := 0;
+  stat_join_fast := 0; stat_join_merge_rows := 0; stat_join_changed := 0;
+  tm_clone := 0.0; tm_join := 0.0; tm_process := 0.0;
   let t0 =
     if Sys.getenv_opt "SA_PROFILE" <> None then Unix.gettimeofday () else 0.0
   in
@@ -1716,7 +1729,8 @@ let verify module_ =
        end)
     module_.sigs;
   if Sys.getenv_opt "SA_PROFILE" <> None then
-    Printf.eprintf "[profile] verify-body total %.3fs clones=%d joins=%d blocks=%d clone=%.2fs join=%.2fs process=%.2fs\n%!"
-      (Unix.gettimeofday () -. t0) !stat_clones !stat_joins !stat_blocks
+    Printf.eprintf "[profile] verify-body total %.3fs clones=%d joins=%d join_fast=%d join_merge_rows=%d join_changed=%d blocks=%d clone=%.2fs join=%.2fs process=%.2fs\n%!"
+      (Unix.gettimeofday () -. t0) !stat_clones !stat_joins !stat_join_fast
+      !stat_join_merge_rows !stat_join_changed !stat_blocks
       !tm_clone !tm_join !tm_process;
   !total
