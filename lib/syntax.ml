@@ -332,13 +332,14 @@ type module_ = { sigs : func_sig list; consts : const_decl list; insts : instruc
    referee/emit/interp all query the same module in sequence).
    First definition wins, matching the old linear scan. *)
 let sig_index_cache :
-    (module_ * (string, func_sig) Hashtbl.t * (string, const_decl) Hashtbl.t)
+    (module_ * (string, func_sig) Hashtbl.t * (string, const_decl) Hashtbl.t
+     * int array)
     option ref =
   ref None
 
 let module_indexes m =
   match !sig_index_cache with
-  | Some (m', sigs, consts) when m' == m -> (sigs, consts)
+  | Some (m', sigs, consts, entries) when m' == m -> (sigs, consts, entries)
   | _ ->
       let sigs = Hashtbl.create 64 in
       List.iter
@@ -348,23 +349,40 @@ let module_indexes m =
       List.iter
         (fun c -> if not (Hashtbl.mem consts c.cname) then Hashtbl.add consts c.cname c)
         m.consts;
-      sig_index_cache := Some (m, sigs, consts);
-      (sigs, consts)
+      (* sorted entry points for func_range binary search: the old
+         per-call linear fold over all sigs was O(sigs) and is hit
+         per function in verify/emit and twice per inline site, so
+         chunks with a large prelude signature table paid
+         O(functions * sigs) (komodo backend profile, 64479) *)
+      let entries = Array.of_list (List.map (fun s -> s.entry) m.sigs) in
+      Array.sort compare entries;
+      sig_index_cache := Some (m, sigs, consts, entries);
+      (sigs, consts, entries)
 
-let find_sig m name = Hashtbl.find_opt (fst (module_indexes m)) name
+let find_sig m name =
+  let (sigs, _, _) = module_indexes m in
+  Hashtbl.find_opt sigs name
 
-let find_const m name = Hashtbl.find_opt (snd (module_indexes m)) name
+let find_const m name =
+  let (_, consts, _) = module_indexes m in
+  Hashtbl.find_opt consts name
 
 let func_range m s =
-  let next =
-    List.fold_left
-      (fun acc o ->
-         if o.entry > s.entry && o.entry < acc then o.entry else acc)
-      (Array.length m.insts) m.sigs
-  in
-  (* externs share the entry point with the following body; an extern
-     sig itself has an empty range *)
-  if s.fkind = External then (s.entry, s.entry) else (s.entry, next)
+  if s.fkind = External then (s.entry, s.entry)
+  else begin
+    let (_, _, entries) = module_indexes m in
+    (* first entry strictly greater than s.entry (upper bound) *)
+    let lo = ref 0 and hi = ref (Array.length entries) in
+    while !lo < !hi do
+      let mid = (!lo + !hi) / 2 in
+      if entries.(mid) <= s.entry then lo := mid + 1 else hi := mid
+    done;
+    let next =
+      if !lo < Array.length entries then min entries.(!lo) (Array.length m.insts)
+      else Array.length m.insts
+    in
+    (s.entry, next)
+  end
 
 let value_text = function
   | Reg r -> r

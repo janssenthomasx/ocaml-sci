@@ -134330,15 +134330,21 @@ end;
     e "    ret";
   end;
   Tui_asm.emit_tui_asm e ~declared ~defined;
-  (* loud stubs for every other extern *)
+  (* loud stubs for every other extern; builtin name set hashed
+     once -- the old List.mem over ~1100 builtin names per extern
+     sig made this O(externs * builtins) fixed cost per chunk
+     (komodo backend profile, 64479) *)
+  let builtin_set = Hashtbl.create 2048 in
+  List.iter (fun n -> Hashtbl.replace builtin_set n ()) builtin_externs;
   List.iter
     (fun fsig ->
        if mode <> Runtime && is_extern fsig
-          && not (List.mem fsig.fname builtin_externs)
+          && not (Hashtbl.mem builtin_set fsig.fname)
           && not (defined fsig.fname)
        then begin
-         e (Printf.sprintf "# ocaml-sci stub for extern %s: exits 99 (link a real runtime to replace)" fsig.fname);
-         e (Printf.sprintf "%s:" (sanitize fsig.fname));
+         e ("# ocaml-sci stub for extern " ^ fsig.fname
+            ^ ": exits 99 (link a real runtime to replace)");
+         e (sanitize fsig.fname ^ ":");
          e "    mov edi, 99";
          e "    mov eax, 231";
          e "    syscall";
