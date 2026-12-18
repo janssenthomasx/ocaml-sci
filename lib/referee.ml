@@ -408,17 +408,17 @@ let leak_check st fctx inst ~trap ~returned_id =
     (* IntMap.iter visits ids in ascending order, the order the old
        fold+sort produced; names are consed and reversed below *)
     IntMap.iter
-      (fun id _row ->
-      let m = mask_of st id in
+      (fun id row ->
+      let m = row.mask in
       let exempt =
         returned_id = Some id ||
-        has_flag st id f_ephemeral ||
+        row.flags land f_ephemeral <> 0 ||
         fctx.loop_locals.(id) ||
         m = 0 ||
         is_consumed_mask m ||
         m = Cap.mask_untracked ||
-        has_flag st id f_stack ||
-        has_flag st id f_arena ||
+        row.flags land f_stack <> 0 ||
+        row.flags land f_arena <> 0 ||
         (m land Cap.mask_immutable <> 0) ||
         (m land Cap.mask_interior_ptr <> 0 && root_escapes st returned_id id)
       in
@@ -689,9 +689,13 @@ let early_leak_check st fctx inst src_id =
     let roots = ref [] in
     IntSet.iter
       (fun id ->
-         if id <> src_id && has_flag st id f_alloc_root &&
-            is_live_mask (mask_of st id) && not fctx.released_anywhere.(id)
-         then roots := fctx.reg_names.(id) :: !roots)
+         if id <> src_id && not fctx.released_anywhere.(id) then
+           match row_opt st id with
+           | Some row
+             when row.flags land f_alloc_root <> 0
+                  && is_live_mask row.mask ->
+               roots := fctx.reg_names.(id) :: !roots
+           | _ -> ())
       st.roots;
     (match !roots with
      | [] -> ()
@@ -1507,65 +1511,72 @@ let verify_func module_ const_index fsig =
   (* worklist as a min-heap by block index: processing in near-topological
      order prevents join blocks from being evaluated before all forward
      predecessors have arrived (structured if/else joins) *)
-  let heap : int array ref = ref [||] in
+  (* capacity-doubling heap buffer: the old version copied the
+     whole heap array on every enqueue/dequeue, O(B^2) words per
+     function.  Sift comparisons/order are unchanged, so block
+     processing order is identical. *)
+  let heap : int array ref = ref (Array.make 16 0) in
+  let heap_size = ref 0 in
   let inqueue = Array.make nblocks false in
   let enqueue b =
     if not inqueue.(b) then begin
       inqueue.(b) <- true;
+      if !heap_size = Array.length !heap then begin
+        let h2 = Array.make (2 * Array.length !heap) 0 in
+        Array.blit !heap 0 h2 0 !heap_size;
+        heap := h2
+      end;
       let h = !heap in
-      let n = Array.length h in
-      let h =
-        if n = 0 then [| b |]
+      let n = !heap_size in
+      h.(n) <- b;
+      heap_size := n + 1;
+      let i = ref n in
+      while !i > 0 do
+        let par = (!i - 1) / 2 in
+        if h.(par) <= h.(!i) then i := -1
         else begin
-          let h2 = Array.make (n + 1) 0 in
-          Array.blit h 0 h2 0 n;
-          h2.(n) <- b;
-          let i = ref n in
-          while !i > 0 do
-            let par = (!i - 1) / 2 in
-            if h2.(par) <= h2.(!i) then i := -1
-            else begin
-              let t = h2.(par) in
-              h2.(par) <- h2.(!i);
-              h2.(!i) <- t;
-              i := par
-            end
-          done;
-          h2
+          let t = h.(par) in
+          h.(par) <- h.(!i);
+          h.(!i) <- t;
+          i := par
         end
-      in
-      heap := h
+      done
     end
   in
   let dequeue () =
     let h = !heap in
-    let n = Array.length h in
+    let n = !heap_size in
     let top = h.(0) in
-    if n = 1 then heap := [||]
-    else begin
-      let h2 = Array.make (n - 1) 0 in
-      Array.blit h 1 h2 0 (n - 1);
-      h2.(0) <- h.(n - 1);
+    heap_size := n - 1;
+    if n > 1 then begin
+      (* replicate the old copy-based dequeue array shape exactly:
+         shift left, last element to root (duplicated at the tail
+         slot).  A textbook heap removal changes block processing
+         order and flips order-dependent join/trap outcomes
+         (lockf UseAfterMove), so order is preserved verbatim;
+         the win is no allocation, memmove only. *)
+      let last = h.(n - 1) in
+      Array.blit h 1 h 0 (n - 1);
+      h.(0) <- last;
       let rec down i =
         let l = 2 * i + 1 in
         let r = l + 1 in
         let smallest = ref i in
-        if l < n - 1 && h2.(l) < h2.(!smallest) then smallest := l;
-        if r < n - 1 && h2.(r) < h2.(!smallest) then smallest := r;
+        if l < n - 1 && h.(l) < h.(!smallest) then smallest := l;
+        if r < n - 1 && h.(r) < h.(!smallest) then smallest := r;
         if !smallest <> i then begin
-          let t = h2.(i) in
-          h2.(i) <- h2.(!smallest);
-          h2.(!smallest) <- t;
+          let t = h.(i) in
+          h.(i) <- h.(!smallest);
+          h.(!smallest) <- t;
           down !smallest
         end
       in
-      down 0;
-      heap := h2
+      down 0
     end;
     top
   in
   if nblocks > 0 then enqueue 0;
-  while Array.length !heap > 0 do
+  while !heap_size > 0 do
     let b = dequeue () in
     inqueue.(b) <- false;
     incr stat_blocks;
