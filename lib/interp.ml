@@ -13278,7 +13278,15 @@ and exec_body it fsig args =
               let cur = mem_load it ptr cty in
               let operand = eval_value it frame value in
               let nv =
-                let x = to_int64 cur and y = to_int64 operand in
+                (* normalize operand to the atomic width like ASM
+                   emit_extend, so narrow min/max/and agree dual-route *)
+                let norm v =
+                  let m = Int64.logand v (width_mask cty) in
+                  match cty with
+                  | I8 -> sign_extend 8 m | I16 -> sign_extend 16 m
+                  | I32 -> sign_extend 32 m | _ -> m
+                in
+                let x = to_int64 cur and y = norm (to_int64 operand) in
                 VInt (match rmw_op with
                       | Rmw_add -> Int64.add x y
                       | Rmw_sub -> Int64.sub x y

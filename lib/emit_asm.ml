@@ -141,6 +141,26 @@ let width_suffix = function
   | I32 | U32 | F32 -> "dword ptr"
   | _ -> "qword ptr"
 
+(* atomic lowering helpers: low register name per width and
+   sign/zero extension of a width-truncated result back to 64 bits,
+   matching interp mem_load normalization *)
+let reg_low reg = function
+  | I1 | I8 | U8 -> (match reg with "rax" -> "al" | "rcx" -> "cl" | "rdx" -> "dl" | r -> r ^ "b")
+  | I16 | U16 -> (match reg with "rax" -> "ax" | "rcx" -> "cx" | "rdx" -> "dx" | r -> r ^ "w")
+  | I32 | U32 | F32 -> (match reg with "rax" -> "eax" | "rcx" -> "ecx" | "rdx" -> "edx" | r -> r ^ "d")
+  | _ -> reg
+
+let emit_extend ctx reg = function
+  | I8 -> emit ctx (Printf.sprintf "    shl %s, 56" reg);
+          emit ctx (Printf.sprintf "    sar %s, 56" reg)
+  | I1 | U8 -> emit ctx (Printf.sprintf "    and %s, 255" reg)
+  | I16 -> emit ctx (Printf.sprintf "    shl %s, 48" reg);
+           emit ctx (Printf.sprintf "    sar %s, 48" reg)
+  | U16 -> emit ctx (Printf.sprintf "    and %s, 65535" reg)
+  | I32 -> emit ctx (Printf.sprintf "    movsxd %s, %s" reg (reg_low reg I32))
+  | U32 -> emit ctx (Printf.sprintf "    mov %s, %s" (reg_low reg U32) (reg_low reg U32))
+  | _ -> ()
+
 let mem_ref addr_reg offset =
   let off = Int64.to_int offset in
   if off = 0 then Printf.sprintf "[%s]" addr_reg
@@ -764,72 +784,73 @@ let emit_function ~link m fsig texts =
      | Store { base; offset; value; ty } -> emit_store ctx base offset value ty
      | Atomic_load { dst; base; offset; ty; ordering = _ } ->
          emit_load ctx dst ty base offset
-     | Atomic_store { base; offset; value; ordering = _; ty } ->
-         emit_store ctx base offset value ty
+     | Atomic_store { base; offset; value; ordering; ty } ->
+         if ordering = Seq_cst || ordering = Acq_rel then begin
+           (* x86 seq_cst store: xchg (implicit lock) drains the store
+              buffer; plain mov is only release *)
+           let sty = match ty with Some t -> t | None -> U64 in
+           load_op ctx "rcx" value;
+           load_op ctx "rax" (Reg base);
+           emit ctx (Printf.sprintf "    xchg %s %s, %s" (width_suffix sty)
+                       (mem_ref "rax" offset) (reg_low "rcx" sty))
+         end else emit_store ctx base offset value ty
      | Cmpxchg { dst; ok; base; offset; expected; new_value; ty; _ } ->
          let cty = match ty with Some t -> t | None -> U64 in
          load_op ctx "rdi" (Reg base);
+         load_op ctx "rax" expected;
+         load_op ctx "rcx" new_value;
+         emit ctx (Printf.sprintf "    lock cmpxchg %s %s, %s" (width_suffix cty)
+                     (mem_ref "rdi" offset) (reg_low "rcx" cty));
+         (match ok with
+          | Some o ->
+              emit ctx "    sete dl";
+              emit ctx "    movzx rdx, dl";
+              store_op ctx "rdx" o
+          | None -> ());
+         emit_extend ctx "rax" cty;
+         store_op ctx "rax" dst
+     | Atomic_rmw { dst; base; offset; value; rmw_op; ty; _ } ->
+         let cty = match ty with Some t -> t | None -> U64 in
          let addr = mem_ref "rdi" offset in
-         (match cty with
-          | U32 -> emit ctx (Printf.sprintf "    mov eax, %s" addr)
-          | I32 -> emit ctx (Printf.sprintf "    movsxd rax, %s" addr)
-          | I64 | U64 | Ptr | Blob_handle ->
-              emit ctx (Printf.sprintf "    mov rax, %s" addr)
-          | _ -> emit ctx (Printf.sprintf "    movzx rax, %s %s" (width_suffix cty) addr));
-         load_op ctx "rcx" expected;
-         emit ctx "    cmp rax, rcx";
-         let l_ok = fresh_label ctx "cmpxchg_ok" in
-         let l_done = fresh_label ctx "cmpxchg_done" in
-         emit ctx (Printf.sprintf "    je %s" l_ok);
-         (match ok with
-          | Some o ->
-              emit ctx "    xor edx, edx";
-              store_op ctx "rdx" o
-          | None -> ());
-         emit ctx (Printf.sprintf "    jmp %s" l_done);
-         emit ctx (Printf.sprintf "%s:" l_ok);
-         load_op ctx "rdx" new_value;
-         (match cty with
-          | I1 | I8 | U8 -> emit ctx (Printf.sprintf "    mov %s, dl" addr)
-          | I16 | U16 -> emit ctx (Printf.sprintf "    mov %s, dx" addr)
-          | I32 | U32 -> emit ctx (Printf.sprintf "    mov %s, edx" addr)
-          | _ -> emit ctx (Printf.sprintf "    mov %s, rdx" addr));
-         (match ok with
-          | Some o ->
-              emit ctx "    mov edx, 1";
-              store_op ctx "rdx" o
-          | None -> ());
-         emit ctx (Printf.sprintf "%s:" l_done);
-         store_op ctx "rax" dst
-     | Atomic_rmw { dst; base; offset; value; rmw_op; _ } ->
          load_op ctx "rdi" (Reg base);
-         emit ctx (Printf.sprintf "    mov rax, %s" (mem_ref "rdi" offset));
          load_op ctx "rcx" value;
+         emit_extend ctx "rcx" cty;
          (match rmw_op with
-          | Rmw_add -> emit ctx "    mov rdx, rax"; emit ctx "    add rdx, rcx"
-          | Rmw_sub -> emit ctx "    mov rdx, rax"; emit ctx "    sub rdx, rcx"
-          | Rmw_and -> emit ctx "    mov rdx, rax"; emit ctx "    and rdx, rcx"
-          | Rmw_or -> emit ctx "    mov rdx, rax"; emit ctx "    or rdx, rcx"
-          | Rmw_xor -> emit ctx "    mov rdx, rax"; emit ctx "    xor rdx, rcx"
-          | Rmw_xchg -> emit ctx "    mov rdx, rcx"
-          | Rmw_min ->
-              emit ctx "    cmp rax, rcx";
-              emit ctx "    cmovl rdx, rax";
-              emit ctx "    cmovge rdx, rcx"
-          | Rmw_max ->
-              emit ctx "    cmp rax, rcx";
-              emit ctx "    cmovg rdx, rax";
-              emit ctx "    cmovle rdx, rcx"
-          | Rmw_umin ->
-              emit ctx "    cmp rax, rcx";
-              emit ctx "    cmovb rdx, rax";
-              emit ctx "    cmovae rdx, rcx"
-          | Rmw_umax ->
-              emit ctx "    cmp rax, rcx";
-              emit ctx "    cmova rdx, rax";
-              emit ctx "    cmovbe rdx, rcx");
-         emit ctx (Printf.sprintf "    mov %s, rdx" (mem_ref "rdi" offset));
-         store_op ctx "rax" dst
+          | Rmw_add | Rmw_sub ->
+              if rmw_op = Rmw_sub then emit ctx "    neg rcx";
+              emit ctx (Printf.sprintf "    lock xadd %s %s, %s" (width_suffix cty)
+                          addr (reg_low "rcx" cty));
+              emit_extend ctx "rcx" cty;
+              store_op ctx "rcx" dst
+          | Rmw_xchg ->
+              emit ctx (Printf.sprintf "    xchg %s %s, %s" (width_suffix cty)
+                          addr (reg_low "rcx" cty));
+              emit_extend ctx "rcx" cty;
+              store_op ctx "rcx" dst
+          | Rmw_and | Rmw_or | Rmw_xor | Rmw_min | Rmw_max | Rmw_umin | Rmw_umax ->
+              (match cty with
+               | I32 -> emit ctx (Printf.sprintf "    movsxd rax, dword ptr %s" addr)
+               | U32 -> emit ctx (Printf.sprintf "    mov eax, dword ptr %s" addr)
+               | I8 | I16 -> emit ctx (Printf.sprintf "    movsx rax, %s %s" (width_suffix cty) addr)
+               | I1 | U8 | U16 -> emit ctx (Printf.sprintf "    movzx rax, %s %s" (width_suffix cty) addr)
+               | _ -> emit ctx (Printf.sprintf "    mov rax, %s" addr));
+              let l_loop = fresh_label ctx "rmw_cas" in
+              emit ctx (Printf.sprintf "%s:" l_loop);
+              emit_extend ctx "rax" cty;
+              (match rmw_op with
+               | Rmw_and -> emit ctx "    mov rdx, rax"; emit ctx "    and rdx, rcx"
+               | Rmw_or -> emit ctx "    mov rdx, rax"; emit ctx "    or rdx, rcx"
+               | Rmw_xor -> emit ctx "    mov rdx, rax"; emit ctx "    xor rdx, rcx"
+               | Rmw_min -> emit ctx "    cmp rax, rcx"; emit ctx "    cmovl rdx, rax"; emit ctx "    cmovge rdx, rcx"
+               | Rmw_max -> emit ctx "    cmp rax, rcx"; emit ctx "    cmovg rdx, rax"; emit ctx "    cmovle rdx, rcx"
+               | Rmw_umin -> emit ctx "    cmp rax, rcx"; emit ctx "    cmovb rdx, rax"; emit ctx "    cmovae rdx, rcx"
+               | Rmw_umax -> emit ctx "    cmp rax, rcx"; emit ctx "    cmova rdx, rax"; emit ctx "    cmovbe rdx, rcx"
+               | _ -> ());
+              emit ctx (Printf.sprintf "    lock cmpxchg %s %s, %s" (width_suffix cty)
+                          addr (reg_low "rdx" cty));
+              emit ctx (Printf.sprintf "    jne %s" l_loop);
+              emit_extend ctx "rax" cty;
+              store_op ctx "rax" dst)
      | Fence _ -> emit ctx "    mfence"
      | Borrow { dst; src; _ } ->
          if find_const m src <> None then begin

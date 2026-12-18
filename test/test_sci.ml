@@ -29478,6 +29478,84 @@ let test_fn_size_and_oom () =
      end
    with e -> report "arena oom asm" false (Printexc.to_string e))
 
+let test_atomic_lowering () =
+  let src = prelude ^
+    "@main() -> i32:\nL_E:\n\
+    \    p = alloc 32\n\
+    \    store p+0, -5 as i8\n\
+    \    old, okv = cmpxchg p+0, -5, 7 as i8 seq_cst seq_cst\n\
+    \    old2, ok2 = cmpxchg p+0, -5, 9 as i8 seq_cst seq_cst\n\
+    \    store p+8, 5 as i32\n\
+    \    a = atomic_rmw_add p+8, 3 as i32 seq_cst\n\
+    \    v1 = atomic_load p+8 as i32 seq_cst\n\
+    \    b = atomic_rmw_sub p+8, 10 as i32 seq_cst\n\
+    \    v2 = atomic_load p+8 as i32 seq_cst\n\
+    \    store p+16, 240 as u8\n\
+    \    c = atomic_rmw_and p+16, 60 as u8 seq_cst\n\
+    \    v3 = atomic_load p+16 as u8 seq_cst\n\
+    \    store p+24, -3 as i16\n\
+    \    d = atomic_rmw_min p+24, 200 as i16 seq_cst\n\
+    \    v4 = atomic_load p+24 as i16 seq_cst\n\
+    \    e = atomic_rmw_xchg p+24, 100 as i16 seq_cst\n\
+    \    v5 = atomic_load p+24 as i16 seq_cst\n\
+    \    atomic_store p+8, 42 as i32 seq_cst\n\
+    \    fence seq_cst\n\
+    \    v6 = atomic_load p+8 as i32 seq_cst\n\
+    \    t = add old, okv\n\
+    \    t = add t, old2\n\
+    \    t = add t, ok2\n\
+    \    t = add t, a\n\
+    \    t = add t, v1\n\
+    \    t = add t, b\n\
+    \    t = add t, v2\n\
+    \    t = add t, c\n\
+    \    t = add t, v3\n\
+    \    t = add t, d\n\
+    \    t = add t, v4\n\
+    \    t = add t, e\n\
+    \    t = add t, v5\n\
+    \    t = add t, v6\n\
+    \    good = eq t, 443\n\
+    \    !old\n    !okv\n    !old2\n    !ok2\n    !a\n    !v1\n    !b\n    !v2\n\
+    \    !c\n    !v3\n    !d\n    !v4\n    !e\n    !v5\n    !v6\n    !t\n    !p\n\
+    \    br good -> L_Y, L_N\n\
+     L_Y:\n    !good\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !good\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "atomic lowering narrow interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let has sub = Util.contains asm sub in
+     report "atomic lowering lock forms asm text"
+       (has "lock cmpxchg byte ptr" && has "lock xadd dword ptr"
+        && has "lock cmpxchg word ptr" && has "xchg dword ptr"
+        && has "xchg word ptr" && has "mfence")
+       "missing lock/xchg form";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_atomic_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "atomic.s" in
+     let opath = Filename.concat dir "atomic.o" in
+     let bpath = Filename.concat dir "atomic" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "atomic lowering narrow asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "atomic lowering asm" false (Printexc.to_string e))
+
+
 let () =
   test_tui_pty ();
   test_shaped_profile ();
@@ -29535,6 +29613,7 @@ let () =
   test_interp ();
   test_layout_sab ();
   test_asm_e2e ();
+  test_atomic_lowering ();
   test_sigpipe_asm ();
   test_pg ();
   test_mysql ();
