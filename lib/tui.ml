@@ -35,6 +35,7 @@ type session = {
   mutable saved : Unix.terminal_io option;
   mutable queue : string; (* pending input bytes, parser consumes head *)
   mutable cursor : (int * int * bool) option;
+  out : Buffer.t; (* persistent render scratch, reset per frame *)
 }
 
 let create_session cols rows =
@@ -42,7 +43,8 @@ let create_session cols rows =
   { cols; rows;
     cur = Array.make n default_cell;
     prev = Array.make n invalid_cell;
-    entered = false; saved = None; queue = ""; cursor = None }
+    entered = false; saved = None; queue = ""; cursor = None;
+    out = Buffer.create 4096 }
 
 let valid_size cols rows =
   cols >= 1 && cols <= max_cols && rows >= 1 && rows <= max_rows
@@ -139,8 +141,9 @@ let add_utf8 buf cp =
 (* Diff render: only cells that differ from the previous frame are
    emitted, each with an absolute cursor move and a full SGR reset +
    attrs + truecolor fg/bg.  Commits prev := cur. *)
-let render s =
-  let buf = Buffer.create 256 in
+let render_into s ~commit =
+  let buf = s.out in
+  Buffer.reset buf;
   let any = ref false in
   (* run coalescing: skip CUP when the previous emitted cell is the
      immediate left neighbour (not at row end, where terminal wrap is
@@ -189,16 +192,13 @@ let render s =
        Buffer.add_string buf (Printf.sprintf "\027[%d;%dH" (cy + 1) (cx + 1));
        Buffer.add_string buf (if vis then "\027[?25h" else "\027[?25l")
    | None -> ());
-  s.prev <- Array.copy s.cur;
-  Buffer.contents buf
+  if commit then Array.blit s.cur 0 s.prev 0 (Array.length s.cur);
+  buf
 
-(* Peek at the diff size without committing (for truncation checks):
-   render into a scratch copy of prev. *)
-let render_peek s =
-  let saved = s.prev in
-  let out = render s in
-  s.prev <- saved;
-  out
+let render s = Buffer.contents (render_into s ~commit:true)
+
+(* Peek at the diff size without committing (for truncation checks). *)
+let render_peek s = Buffer.contents (render_into s ~commit:false)
 
 let enter_seq = "\027[?1049h\027[?1000h\027[?1006h\027[?2004h\027[?25l\027[2J\027[H"
 let leave_seq = "\027[?25h\027[?2004l\027[?1006l\027[?1000l\027[?1049l"
@@ -267,7 +267,16 @@ let leave s =
 
 let flush s =
   try
-    write_all Unix.stdout (render s);
+    let buf = render_into s ~commit:true in
+    let b = Buffer.to_bytes buf in
+    let rec loop off =
+      if off < Bytes.length b then begin
+        let n = Unix.write Unix.stdout b off (Bytes.length b - off) in
+        if n <= 0 then raise (Unix.Unix_error (Unix.EIO, "write", ""));
+        loop (off + n)
+      end
+    in
+    loop 0;
     0
   with Unix.Unix_error _ -> 6
 
