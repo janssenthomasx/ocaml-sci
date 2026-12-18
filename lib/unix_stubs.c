@@ -101,6 +101,13 @@ CAMLprim value sa_signal_pending_c(value unit)
   (void)unit;
   return caml_copy_int64((int64_t)bits);
 }
+CAMLprim value sa_signal_pending_peek_c(value unit)
+{
+  uint64_t bits = atomic_load_explicit(&sa_signal_pending_bits,
+                                       memory_order_relaxed);
+  (void)unit;
+  return caml_copy_int64((int64_t)bits);
+}
 /* Test-and-clear a single pending bit (TUI SIGWINCH); other bits
  * stay for sa_signal_pending. */
 CAMLprim value sa_signal_peek_c(value sig)

@@ -1361,7 +1361,7 @@ let builtin_externs =
     "sa_unix_getsid"; "sa_unix_exit"; "sa_unix_lockf";
     "sa_pipe"; "sa_dup2"; "sa_fcntl"; "sa_umask"; "sa_stat"; "sa_lstat"; "sa_fstat";
     "sa_access"; "sa_chmod"; "sa_fchmod";
-    "sa_signal_watch"; "sa_signal_pending"; "sa_signal_ignore";
+    "sa_signal_watch"; "sa_signal_pending"; "sa_signal_pending_peek"; "sa_signal_ignore";
     "sa_sigprocmask"; "sa_sigpending";
     "sa_signal_default"; "sa_alarm"; "sa_ioctl";
     "sa_setitimer"; "sa_getitimer";
@@ -1847,7 +1847,7 @@ let builtin_externs =
     "sa_base64url_encode";
     "sa_base64url_decode";
     "sa_b64dec_simd"; "sa_deno_btoa"; "sa_deno_atob";
-    "sa_modstate_get_u64"; "sa_modstate_set_u64";
+    "sa_modstate_get_u64"; "sa_modstate_set_u64"; "sa_modstate_slot";
     "sa_std_println"; "sa_sys_exit";
     "sa_bytes_buffer_new";
     "sa_regex_compile";
@@ -5485,43 +5485,173 @@ let emit_builtins ~link ~mode m buf =
     e "    call .Lsa_oom_die";
     e "    ud2"
   end;
-  if not dynamic && declared "memcpy" && not (defined "memcpy") then begin
-    e "memcpy:";
+  (* ---- wide copy core: 8/16/32B tiers with overlapping tail,
+     32B loop above, rep only for large memmove overlap.
+     Clobbers rax rcx r8 r9 xmm0 xmm1; returns dst in rax. ---- *)
+  if List.exists declared
+       [ "memcpy"; "memmove"; "memset"; "sa_mem_copy";
+         "sa_mem_copy_nonoverlapping"; "sa_mem_set" ] then begin
+    e ".Lwide_memcpy:";
     e "    mov rax, rdi";
-    e "    mov rcx, rdx";
-    e "    cld";
-    e "    rep movsb";
-    e "    ret"
-  end;
-  if not dynamic && declared "memmove" && not (defined "memmove") then begin
-    e "memmove:";
+    e "    cmp rdx, 32";
+    e "    jae .Lwcp_big";
+    e "    cmp rdx, 16";
+    e "    jae .Lwcp_16";
+    e "    cmp rdx, 8";
+    e "    jae .Lwcp_8";
+    e "    cmp rdx, 4";
+    e "    jae .Lwcp_4";
+    e "    test rdx, rdx";
+    e "    jz .Lwcp_done";
+    e "    movzx r8d, byte ptr [rsi]";
+    e "    movzx r9d, byte ptr [rsi+rdx-1]";
+    e "    cmp rdx, 3";
+    e "    jne .Lwcp_small_store";
+    e "    movzx ecx, byte ptr [rsi+1]";
+    e "    mov byte ptr [rdi+1], cl";
+    e ".Lwcp_small_store:";
+    e "    mov byte ptr [rdi], r8b";
+    e "    mov byte ptr [rdi+rdx-1], r9b";
+    e ".Lwcp_done:";
+    e "    ret";
+    e ".Lwcp_4:";
+    e "    mov r8d, dword ptr [rsi]";
+    e "    mov r9d, dword ptr [rsi+rdx-4]";
+    e "    mov dword ptr [rdi], r8d";
+    e "    mov dword ptr [rdi+rdx-4], r9d";
+    e "    ret";
+    e ".Lwcp_8:";
+    e "    mov r8, qword ptr [rsi]";
+    e "    mov r9, qword ptr [rsi+rdx-8]";
+    e "    mov qword ptr [rdi], r8";
+    e "    mov qword ptr [rdi+rdx-8], r9";
+    e "    ret";
+    e ".Lwcp_16:";
+    e "    movups xmm0, [rsi]";
+    e "    movups xmm1, [rsi+rdx-16]";
+    e "    movups [rdi], xmm0";
+    e "    movups [rdi+rdx-16], xmm1";
+    e "    ret";
+    e ".Lwcp_big:";
+    e "    lea r8, [rdx-32]";
+    e "    xor ecx, ecx";
+    e ".Lwcp_loop:";
+    e "    movups xmm0, [rsi+rcx]";
+    e "    movups xmm1, [rsi+rcx+16]";
+    e "    movups [rdi+rcx], xmm0";
+    e "    movups [rdi+rcx+16], xmm1";
+    e "    add rcx, 32";
+    e "    cmp rcx, r8";
+    e "    jb .Lwcp_loop";
+    e "    movups xmm0, [rsi+rdx-32]";
+    e "    movups xmm1, [rsi+rdx-16]";
+    e "    movups [rdi+rdx-32], xmm0";
+    e "    movups [rdi+rdx-16], xmm1";
+    e "    ret";
+    e ".Lwide_memset:";
+    e "    mov r9, rdi";
+    e "    movzx eax, sil";
+    e "    movabs rcx, 0x0101010101010101";
+    e "    imul rax, rcx";
+    e "    cmp rdx, 32";
+    e "    jae .Lwset_big";
+    e "    cmp rdx, 16";
+    e "    jae .Lwset_16";
+    e "    cmp rdx, 8";
+    e "    jae .Lwset_8";
+    e "    cmp rdx, 4";
+    e "    jae .Lwset_4";
+    e "    test rdx, rdx";
+    e "    jz .Lwset_done";
+    e "    mov byte ptr [rdi], al";
+    e "    cmp rdx, 3";
+    e "    jne .Lwset_tail1";
+    e "    mov byte ptr [rdi+1], al";
+    e ".Lwset_tail1:";
+    e "    mov byte ptr [rdi+rdx-1], al";
+    e ".Lwset_done:";
+    e "    mov rax, r9";
+    e "    ret";
+    e ".Lwset_4:";
+    e "    mov dword ptr [rdi], eax";
+    e "    mov dword ptr [rdi+rdx-4], eax";
+    e "    mov rax, r9";
+    e "    ret";
+    e ".Lwset_8:";
+    e "    mov qword ptr [rdi], rax";
+    e "    mov qword ptr [rdi+rdx-8], rax";
+    e "    mov rax, r9";
+    e "    ret";
+    e ".Lwset_16:";
+    e "    mov qword ptr [rdi], rax";
+    e "    mov qword ptr [rdi+8], rax";
+    e "    mov qword ptr [rdi+rdx-16], rax";
+    e "    mov qword ptr [rdi+rdx-8], rax";
+    e "    mov rax, r9";
+    e "    ret";
+    e ".Lwset_big:";
+    e "    lea r8, [rdx-32]";
+    e "    xor ecx, ecx";
+    e ".Lwset_loop:";
+    e "    mov qword ptr [rdi+rcx], rax";
+    e "    mov qword ptr [rdi+rcx+8], rax";
+    e "    mov qword ptr [rdi+rcx+16], rax";
+    e "    mov qword ptr [rdi+rcx+24], rax";
+    e "    add rcx, 32";
+    e "    cmp rcx, r8";
+    e "    jb .Lwset_loop";
+    e "    mov qword ptr [rdi+rdx-32], rax";
+    e "    mov qword ptr [rdi+rdx-24], rax";
+    e "    mov qword ptr [rdi+rdx-16], rax";
+    e "    mov qword ptr [rdi+rdx-8], rax";
+    e "    mov rax, r9";
+    e "    ret";
+    e ".Lwide_memmove:";
+    e "    cmp rdi, rsi";
+    e "    je .Lwmove_same";
+    e "    jb .Lwmove_fwd_check";
+    e "    lea r8, [rsi+rdx]";
+    e "    cmp rdi, r8";
+    e "    jae .Lwide_memcpy";
+    e "    jmp .Lwmove_overlap";
+    e ".Lwmove_fwd_check:";
+    e "    lea r8, [rdi+rdx]";
+    e "    cmp rsi, r8";
+    e "    jae .Lwide_memcpy";
+    e ".Lwmove_overlap:";
+    e "    cmp rdx, 32";
+    e "    ja .Lwmove_rep";
+    e "    jmp .Lwide_memcpy";
+    e ".Lwmove_rep:";
     e "    mov rax, rdi";
     e "    mov rcx, rdx";
     e "    cmp rdi, rsi";
-    e "    jbe .Lmemmove_fwd";
-    e "    lea r8, [rsi+rcx]";
-    e "    cmp rdi, r8";
-    e "    jae .Lmemmove_fwd";
+    e "    jb .Lwmove_rep_fwd";
     e "    std";
     e "    lea rdi, [rdi+rcx-1]";
     e "    lea rsi, [rsi+rcx-1]";
     e "    rep movsb";
     e "    cld";
     e "    ret";
-    e ".Lmemmove_fwd:";
+    e ".Lwmove_rep_fwd:";
     e "    cld";
     e "    rep movsb";
-    e "    ret"
+    e "    ret";
+    e ".Lwmove_same:";
+    e "    mov rax, rdi";
+    e "    ret";
+  end;
+  if not dynamic && declared "memcpy" && not (defined "memcpy") then begin
+    e "memcpy:";
+    e "    jmp .Lwide_memcpy"
+  end;
+  if not dynamic && declared "memmove" && not (defined "memmove") then begin
+    e "memmove:";
+    e "    jmp .Lwide_memmove"
   end;
   if not dynamic && declared "memset" && not (defined "memset") then begin
     e "memset:";
-    e "    mov r8, rdi";
-    e "    mov eax, esi";
-    e "    mov rcx, rdx";
-    e "    cld";
-    e "    rep stosb";
-    e "    mov rax, r8";
-    e "    ret"
+    e "    jmp .Lwide_memset"
   end;
   if not dynamic && declared "memcmp" && not (defined "memcmp") then begin
     e "memcmp:";
@@ -12684,7 +12814,7 @@ let emit_builtins ~link ~mode m buf =
       "sa_stat"; "sa_lstat"; "sa_fstat";
       "sa_access"; "sa_chmod"; "sa_fchmod";
       "sa_signal_watch";
-      "sa_signal_pending"; "sa_signal_ignore"; "sa_signal_default";
+      "sa_signal_pending"; "sa_signal_pending_peek"; "sa_signal_ignore"; "sa_signal_default";
       "sa_sigprocmask"; "sa_sigpending";
       "sa_alarm"; "sa_ioctl"; "sa_setitimer"; "sa_getitimer" ]
   in
@@ -12923,6 +13053,12 @@ let emit_builtins ~link ~mode m buf =
       e "sa_signal_pending:";
       e "    xor eax, eax";
       e "    xchg rax, [rip + sa_signal_pending_state]";
+      e "    ret"
+    end;
+    if declared "sa_signal_pending_peek" && not (defined "sa_signal_pending_peek") then begin
+      (* plain load, no clear: hot poll path avoids locked xchg *)
+      e "sa_signal_pending_peek:";
+      e "    mov rax, [rip + sa_signal_pending_state]";
       e "    ret"
     end;
     if declared "sa_sigprocmask" && not (defined "sa_sigprocmask") then begin
@@ -14887,8 +15023,8 @@ let emit_builtins ~link ~mode m buf =
     e "    test eax, eax";
     e "    jnz .Lthr_mlock_wait";
     e ".Lthr_mlock_owned:";
-    e "    mov eax, 186";
-    e "    syscall";
+    if not dynamic then e "    mov rax, qword ptr fs:[80]"
+    else begin e "    mov eax, 186"; e "    syscall" end;
     e "    mov [rbx+8], rax";
     e "    xor eax, eax";
     e "    pop rbx";
@@ -14954,8 +15090,8 @@ let emit_builtins ~link ~mode m buf =
       e "    mov ecx, 1";
       e "    lock cmpxchg [rbx], ecx";
       e "    jne .Lthr_mtry_busy";
-      e "    mov eax, 186";
-      e "    syscall";
+      if not dynamic then e "    mov rax, qword ptr fs:[80]"
+      else begin e "    mov eax, 186"; e "    syscall" end;
       e "    mov [rbx+8], rax";
       e "    xor eax, eax";
       e "    pop rbx";
@@ -15309,6 +15445,39 @@ let emit_builtins ~link ~mode m buf =
     e "    ret";
     e ".Lmod_set_full:";
     e "    mov eax, 5";
+    e "    ret";
+  end;
+  if declared "sa_modstate_slot" && not (defined "sa_modstate_slot") then begin
+    (* returns pointer to the value cell: stable for process life
+       (static table, append-only), new cell is 0, full (64) -> 0.
+       Caller caches the pointer and load/stores directly. *)
+    e "sa_modstate_slot:";
+    e "    lea rdx, [rip + sa_modstate_tab]";
+    e "    xor ecx, ecx";
+    e ".Lmod_slot_loop:";
+    e "    cmp rcx, [rip + sa_modstate_count]";
+    e "    jae .Lmod_slot_new";
+    e "    mov rax, rcx";
+    e "    shl rax, 4";
+    e "    cmp [rdx+rax], rdi";
+    e "    je .Lmod_slot_hit";
+    e "    inc rcx";
+    e "    jmp .Lmod_slot_loop";
+    e ".Lmod_slot_hit:";
+    e "    lea rax, [rdx+rax+8]";
+    e "    ret";
+    e ".Lmod_slot_new:";
+    e "    cmp rcx, 64";
+    e "    jae .Lmod_slot_full";
+    e "    mov rax, rcx";
+    e "    shl rax, 4";
+    e "    mov [rdx+rax], rdi";
+    e "    mov qword ptr [rdx+rax+8], 0";
+    e "    inc qword ptr [rip + sa_modstate_count]";
+    e "    lea rax, [rdx+rax+8]";
+    e "    ret";
+    e ".Lmod_slot_full:";
+    e "    xor eax, eax";
     e "    ret";
   end;
   if (declared "sa_deno_btoa" || declared "sa_deno_atob" || declared "sa_b64dec_simd") then begin
@@ -18175,25 +18344,9 @@ let emit_builtins ~link ~mode m buf =
       e "    ret";
       e "sa_mem_copy:";
       e "sa_mem_copy_nonoverlapping:";
-      e "    mov rax, rdi";
-      e "    test rdx, rdx";
-      e "    jz .Lgv_memcpy_done";
-      e "    mov rcx, rdx";
-      e "    cld";
-      e "    rep movsb";
-      e ".Lgv_memcpy_done:";
-      e "    ret";
+      e "    jmp .Lwide_memcpy";
       e "sa_mem_set:";
-      e "    mov rax, rdi";
-      e "    test rdx, rdx";
-      e "    jz .Lgv_memset_done";
-      e "    mov rcx, rdx";
-      e "    mov al, sil";
-      e "    cld";
-      e "    rep stosb";
-      e "    mov rax, rdi";
-      e ".Lgv_memset_done:";
-      e "    ret";
+      e "    jmp .Lwide_memset";
   end;
   if declared "sa_growvec_new" && not (defined "sa_growvec_new") then begin
       e "sa_growvec_new:";

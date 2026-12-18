@@ -98,6 +98,13 @@ and delivers callbacks at safe points.
   SA_RESTART (blocking calls return EINTR). 0 or -errno.
 - sa_signal_pending() -> u64: atomically take and clear the
   mask; bit 1 << (sig - 1).
+- sa_signal_pending_peek() -> u64: plain load of the mask,
+  no clear; for hot polling without a locked exchange.
+- sa_modstate_slot(key) -> ptr: pointer to the u64 value cell
+  for key (created zeroed if absent, 64 keys max, null when
+  full). The cell address is stable for the process lifetime;
+  cache it and load/store directly. get/set_u64 stay as the
+  compatible pair over the same cells.
 - sa_signal_ignore(sig) / sa_signal_default(sig) -> i32:
   SIG_IGN / SIG_DFL, also clears the pending bit.
 - sa_alarm(ms) -> i32: setitimer(ITIMER_REAL), ms 0 disarms,

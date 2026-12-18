@@ -165,6 +165,7 @@ external signal_watch_c : int -> int = "sa_signal_watch_c"
 external signal_ignore_c : int -> int = "sa_signal_ignore_c"
 external signal_default_c : int -> int = "sa_signal_default_c"
 external signal_pending_c : unit -> int64 = "sa_signal_pending_c"
+external signal_pending_peek_c : unit -> int64 = "sa_signal_pending_peek_c"
 external signal_clear_c : unit -> unit = "sa_signal_clear_c"
 external alarm_c : int -> int = "sa_alarm_c"
 external setitimer_c : int -> int64 -> int64 -> bytes -> int
@@ -456,7 +457,7 @@ type interp = {
   onces : (int, bool ref) Hashtbl.t;
   waitgroups : (int, int ref) Hashtbl.t;
   globals_u64 : (string, int64) Hashtbl.t;
-  modstate : (int64, int64) Hashtbl.t;
+  modstate : (int64, int) Hashtbl.t; (* key -> 8B cell block id *)
   globals_bytes : (string, string) Hashtbl.t;
   idmaps : (int, (int64, string) Hashtbl.t) Hashtbl.t;
   idsets : (int, (int64, unit) Hashtbl.t) Hashtbl.t;
@@ -14612,11 +14613,35 @@ and call_builtin it name args =
       VInt 0L
   | "sa_modstate_get_u64" ->
       (match Hashtbl.find_opt it.modstate (to_int64 (need 0)) with
-       | Some v -> VInt v
+       | Some id ->
+           (match Hashtbl.find_opt it.blocks id with
+            | Some b -> VInt (Bytes.get_int64_le b 0)
+            | None -> VInt 0L)
        | None -> VInt 0L)
-  | "sa_modstate_set_u64" ->
-      Hashtbl.replace it.modstate (to_int64 (need 0)) (to_int64 (need 1));
-      VInt 0L
+  | "sa_modstate_set_u64" | "sa_modstate_slot" ->
+      let key = to_int64 (need 0) in
+      let existing = Hashtbl.find_opt it.modstate key in
+      (match existing with
+       | None when Hashtbl.length it.modstate >= 64 ->
+           if name = "sa_modstate_slot" then null_ptr else VInt 5L
+       | _ ->
+           let id =
+             match existing with
+             | Some id -> id
+             | None ->
+                 let id = !(it.next_block) in
+                 incr it.next_block;
+                 block_put it id (Bytes.make 8 '\000');
+                 Hashtbl.replace it.modstate key id;
+                 id
+           in
+           if name = "sa_modstate_slot" then VPtr (id, 0L)
+           else begin
+             (match Hashtbl.find_opt it.blocks id with
+              | Some b -> Bytes.set_int64_le b 0 (to_int64 (need 1))
+              | None -> ());
+             VInt 0L
+           end)
   | "sa_deno_btoa" ->
       let len = Int64.to_int (to_int64 (need 1)) in
       fmt_new it (base64_encode (bytes_of_ptr it (need 0) len))
@@ -19689,6 +19714,7 @@ and call_builtin it name args =
       if ret < 0 then last_errno_state := Int64.of_int (-ret);
       VInt (Int64.of_int ret)
   | "sa_signal_pending" -> VInt (signal_pending_c ())
+  | "sa_signal_pending_peek" -> VInt (signal_pending_peek_c ())
   | "sa_sigprocmask" ->
       let buf = Bytes.make 8 '\000' in
       let ret = sigprocmask_c (Int64.to_int (to_int64 (need 0)))

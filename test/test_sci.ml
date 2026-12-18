@@ -30290,6 +30290,83 @@ let test_peephole () =
    with e -> report "peephole cond-value asm" false (Printexc.to_string e))
 
 
+let test_perf_quick () =
+  let src = prelude ^
+    "@extern sa_modstate_slot(key: u64) -> &ptr\n\
+     @extern sa_modstate_get_u64(key: u64) -> u64\n\
+     @extern sa_modstate_set_u64(key: u64, value: u64) -> i32\n\
+     @extern sa_signal_watch(sig: i32) -> i32\n\
+     @extern sa_signal_pending() -> u64\n\
+     @extern sa_signal_pending_peek() -> u64\n\
+     @extern sa_unix_kill(pid: i32, sig: i32) -> i32\n\
+     @extern sa_std_process_id() -> u32\n\
+     @extern memcpy(&dst: ptr, &src: ptr, n: u64) -> &ptr\n\
+     @extern memmove(&dst: ptr, &src: ptr, n: u64) -> &ptr\n\
+     @extern memset(&dst: ptr, v: i32, n: u64) -> &ptr\n\
+     @chk(v: i64, want: i64) -> i64:\n\
+     L_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    return 1\n\
+     L_N:\n    !ok\n    return 0\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    cnt = 0 as i64\n    buf = alloc 256\n    buf2 = alloc 256\n\
+    \    slot = call @sa_modstate_slot(777)\n\
+    \    v = load slot+0 as u64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    store slot+0, 42 as u64\n\
+    \    v = call @sa_modstate_get_u64(777)\n    c = call @chk(v, 42)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    slot2 = call @sa_modstate_slot(777)\n\
+    \    same = eq slot, slot2\n    c = call @chk(same, 1)\n    cnt = add cnt, c\n    !c\n    !same\n    !slot2\n\
+    \    r = call @sa_modstate_set_u64(777, 7)\n    !r\n\
+    \    v = load slot+0 as u64\n    c = call @chk(v, 7)\n    cnt = add cnt, c\n    !c\n    !v\n    !slot\n\
+    \    me = call @sa_std_process_id()\n\
+    \    r = call @sa_signal_watch(10)\n    !r\n\
+    \    r = call @sa_unix_kill(me, 10)\n    !r\n    !me\n\
+    \    p = call @sa_signal_pending_peek()\n    c = call @chk(p, 512)\n    cnt = add cnt, c\n    !c\n    !p\n\
+    \    p = call @sa_signal_pending_peek()\n    c = call @chk(p, 512)\n    cnt = add cnt, c\n    !c\n    !p\n\
+    \    p = call @sa_signal_pending()\n    c = call @chk(p, 512)\n    cnt = add cnt, c\n    !c\n    !p\n\
+    \    p = call @sa_signal_pending_peek()\n    c = call @chk(p, 0)\n    cnt = add cnt, c\n    !c\n    !p\n\
+    \    r = call @memset(&buf, 65, 100)\n    !r\n\
+    \    v = load buf+0 as u8\n    c = call @chk(v, 65)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    v = load buf+99 as u8\n    c = call @chk(v, 65)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    r = call @memcpy(&buf2, &buf, 100)\n    !r\n\
+    \    v = load buf2+50 as u8\n    c = call @chk(v, 65)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    store buf+0, 1 as u8\n    store buf+1, 2 as u8\n    store buf+2, 3 as u8\n    store buf+3, 4 as u8\n\
+    \    p2 = add buf, 1\n\
+    \    r = call @memmove(&p2, &buf, 3)\n    !r\n    !p2\n\
+    \    v = load buf+1 as u8\n    c = call @chk(v, 1)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    v = load buf+3 as u8\n    c = call @chk(v, 3)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    !buf\n    !buf2\n\
+    \    ok = eq cnt, 13\n    !cnt\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "perf quick interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_pq_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "pq.s" in
+     let opath = Filename.concat dir "pq.o" in
+     let bpath = Filename.concat dir "pq" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "perf quick asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "perf quick asm" false (Printexc.to_string e))
+
 let test_unix_proc () =
   let src = prelude ^
     "@extern sa_unix_fork() -> i32\n\
@@ -31846,6 +31923,7 @@ let () =
   test_asm_e2e ();
   test_atomic_lowering ();
   test_peephole ();
+  test_perf_quick ();
   test_unix_proc ();
   test_bidi ();
   test_ioctl ();
