@@ -1,4 +1,4 @@
-let load_path ?extra_paths path =
+let load_path ?extra_paths ?contents path =
   let extra_paths = match extra_paths with Some p -> p | None -> [] in
   if Util.ends_with path ".sab" then begin
     let ic = open_in_bin path in
@@ -6,7 +6,7 @@ let load_path ?extra_paths path =
     close_in ic;
     Sab.decode s
   end
-  else Flattener.parse_file ~extra_paths path
+  else Flattener.parse_file ~extra_paths ?contents path
 
 let load_source ?filename source =
   let filename = match filename with Some f -> f | None -> "<string>" in

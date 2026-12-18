@@ -43,6 +43,10 @@ type ctx = {
   mutable include_stack : string list;
   mutable macro_depth : int;
   mutable expanded_lines : int;
+  (* canonical path -> content already read this load (or handed
+     in from the cache manifest): collect and INCLUDE expansion
+     reuse it instead of re-reading the same file *)
+  contents : (string, string) Hashtbl.t;
 }
 
 let trap_at (t : Trap.t) ~file ~lineno ~msg ?hint ?reg () =
@@ -355,7 +359,14 @@ let rec collect_file_into_canon ctx buf ~sidecar ~orig canon =
         [ ".sai"; ".sal" ];
     (* fused scan: lines are pushed / imports expanded during the
        content scan, no raw list is built and re-traversed *)
-    let content = read_file_content canon in
+    let content =
+      match Hashtbl.find_opt ctx.contents canon with
+      | Some c -> c
+      | None ->
+          let c = read_file_content canon in
+          Hashtbl.replace ctx.contents canon c;
+          c
+    in
     iter_content_lines content
       (fun text lineno ->
          if is_import_line text then begin
@@ -2811,10 +2822,14 @@ let rec emit_lines ctx ~depth lines =
              Buffer.contents b
            in
            let read_all_file path =
+             match Hashtbl.find_opt ctx.contents (normalize_path path) with
+             | Some content -> content
+             | None ->
              try
                let ic = open_in_bin path in
                let content = Util.read_channel_capped ic path in
                close_in ic;
+               Hashtbl.replace ctx.contents (normalize_path path) content;
                content
              with Sys_error msg ->
                trap_at Trap.Import_resolution_failed ~file:ln.file ~lineno:ln.lineno
@@ -3082,7 +3097,7 @@ let rec emit_lines ctx ~depth lines =
 
 let profile_enabled () = Sys.getenv_opt "SA_PROFILE" <> None
 
-let flatten_lines ~extra_paths root_lines =
+let flatten_lines ?contents ~extra_paths root_lines =
   let t0 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   let ctx =
     { seen = Hashtbl.create 32;
@@ -3097,7 +3112,8 @@ let flatten_lines ~extra_paths root_lines =
       expanded_counter = 0;
       pending_upstream = None;
       macro_serial = 0;
-      sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
+      sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0;
+      contents = (match contents with Some c -> c | None -> Hashtbl.create 8) }
   in
   (* Profile segments are split honestly: collect_macros used to
      include materialize + check_forbidden.  Now prescan/materialize/
@@ -3144,13 +3160,14 @@ let flatten_lines ~extra_paths root_lines =
     consts = List.rev ctx.consts_rev;
     insts = Array.of_list (List.rev ctx.insts_rev) }
 
-let parse_file ?(extra_paths = []) path =
+let parse_file ?(extra_paths = []) ?contents path =
   let ctx0 =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0;
+      contents = (match contents with Some c -> c | None -> Hashtbl.create 8) }
   in
   let tc0 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   let lines = collect_file ctx0 ~sidecar:false path in
@@ -3159,7 +3176,7 @@ let parse_file ?(extra_paths = []) path =
     Printf.eprintf "[profile] collect_file %.3fs lines=%d\n%!"
       elapsed (List.length lines)
   end;
-  flatten_lines ~extra_paths lines
+  flatten_lines ~contents:ctx0.contents ~extra_paths lines
 
 (* Dependency closure for the build-asm content cache: every file
    a load of [path] would read (the file itself, @import targets
@@ -3184,7 +3201,7 @@ let dependency_manifest ?(extra_paths = []) path =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8 }
   in
   ignore (collect_file ctx0 ~sidecar:false path);
   (* INCLUDE targets: same ancestor search as macro expansion
@@ -3208,7 +3225,8 @@ let dependency_manifest ?(extra_paths = []) path =
     end
   in
   let scanned = Hashtbl.create 8 in
-  let contents = Hashtbl.create 8 in
+  (* collect already read every closure file into ctx0.contents;
+     the INCLUDE scan reuses it instead of reading each again *)
   let worklist = ref (Hashtbl.fold (fun k _ acc -> k :: acc) ctx0.seen []) in
   while !worklist <> [] do
     let file = List.hd !worklist in
@@ -3216,11 +3234,15 @@ let dependency_manifest ?(extra_paths = []) path =
     if not (Hashtbl.mem scanned file) then begin
       Hashtbl.replace scanned file true;
       let content =
-        let ic = open_in_bin file in
-        let c = Util.read_channel_capped ic file in
-        close_in ic; c
+        match Hashtbl.find_opt ctx0.contents file with
+        | Some c -> c
+        | None ->
+            let ic = open_in_bin file in
+            let c = Util.read_channel_capped ic file in
+            close_in ic;
+            Hashtbl.replace ctx0.contents file c;
+            c
       in
-      Hashtbl.replace contents file content;
       let n = String.length content in
       (* INCLUDE inside a [MACRO] body resolves relative to the
          caller file at expansion, not this file, so a static
@@ -3306,12 +3328,18 @@ let dependency_manifest ?(extra_paths = []) path =
       scan 0
     end
   done;
-  Hashtbl.fold (fun k _ acc -> k :: acc) ctx0.seen []
-  |> List.sort String.compare
-  |> List.map (fun k -> (k, Hashtbl.find_opt contents k))
+  let deps =
+    Hashtbl.fold (fun k _ acc -> k :: acc) ctx0.seen []
+    |> List.sort String.compare
+    |> List.map (fun k -> (k, Hashtbl.find_opt ctx0.contents k))
+  in
+  (* contents table rides along: a cache miss hands it to
+     parse_file so the load reuses exactly the bytes the key was
+     computed from, instead of reading the closure a third time *)
+  (deps, ctx0.contents)
 
 let dependency_closure ?(extra_paths = []) path =
-  dependency_manifest ~extra_paths path |> List.map fst
+  fst (dependency_manifest ~extra_paths path) |> List.map fst
 
 let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
   let raw_lines = Util.split_on_char '\n' source in
@@ -3332,7 +3360,7 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8 }
   in
   let buf = line_buf_create () in
   List.iter
@@ -3347,7 +3375,7 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
        else line_buf_push buf ln)
     lines;
   let expanded = line_buf_to_list buf in
-  flatten_lines ~extra_paths expanded
+  flatten_lines ~contents:ctx0.contents ~extra_paths expanded
 
 (* Shared with the SAB decoder: parse a rendered call argument list. *)
 let parse_call_args_text args_text =
@@ -3357,6 +3385,6 @@ let parse_call_args_text args_text =
       consts = Hashtbl.create 4; extra_paths = []; sigs_rev = []; sig_tbl = Hashtbl.create 64;
       consts_rev = []; const_count = 0; insts_rev = []; inst_count = 0; expanded_counter = 0;
       pending_upstream = None; macro_serial = 0; sig_counter = 0;
-      include_stack = []; macro_depth = 0; expanded_lines = 0 }
+      include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8 }
   in
   parse_call_args ctx args_text ~file:"<sab>" ~lineno:0

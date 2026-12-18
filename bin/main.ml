@@ -215,9 +215,9 @@ let do_run opts pos =
   Interp.run_module m ~argv:(path :: prog_args) ~gas_limit ~stdout:stdout_cb
     ~stderr:stderr_cb
 
-let do_build_asm_one opts flags path =
+let do_build_asm_one ?contents opts flags path =
   let tt0 = timing_now () in
-  let m = Compile.load_path path in
+  let m = Compile.load_path ?contents path in
   let tt1 = timing_now () in
   let _gas = Compile.verify m in
   let tt2 = timing_now () in
@@ -302,9 +302,12 @@ let build_fingerprint =
             st.Unix.st_size st.Unix.st_mtime st.Unix.st_ctime st.Unix.st_ino)
      with _ -> None)
 
+(* Returns (key, contents): contents is the manifest's read
+   table, handed to a miss build so parse reuses the exact
+   bytes the key digested instead of re-reading the closure. *)
 let cache_key opts flags path =
   match opt_value opts "cache-dir" with
-  | None -> None
+  | None -> (None, None)
   | Some dir ->
       (* Dependency manifest: the key digests the whole closure
          Flattener.dependency_closure resolves (@import targets and
@@ -375,23 +378,28 @@ let cache_key opts flags path =
             read; only unscanned INCLUDE_STR!/BYTES! targets are
             read here.  Dep order and digests are unchanged, so
             the key is byte-identical. *)
-         let deps = Flattener.dependency_manifest path in
+         let (deps, contents) = Flattener.dependency_manifest path in
          let parts = ref [] in
          let bypass = ref false in
          let keys = ref [] in
          List.iter
            (fun (dep, scanned) ->
               let content =
-                match scanned with Some c -> c | None -> read_file dep
+                match scanned with
+                | Some c -> c
+                | None ->
+                    let c = read_file dep in
+                    Hashtbl.replace contents dep c;
+                    c
               in
               (match env_keys content with
                | Some ks -> keys := ks @ !keys
                | None -> bypass := true);
               parts := dep :: Digest.to_hex (Digest.string content) :: !parts)
            deps;
-         if !bypass then None
+         if !bypass then (None, Some contents)
          else match Lazy.force build_fingerprint with
-         | None -> None
+         | None -> (None, Some contents)
          | Some fingerprint -> begin
            let env name =
              match Sys.getenv_opt name with Some v -> v | None -> ""
@@ -430,13 +438,14 @@ let cache_key opts flags path =
                  "envkeys=" ^ env_tag;
                  "cwd=" ^ Sys.getcwd () ]
            in
-           Some (Filename.concat dir
+           (Some (Filename.concat dir
                    (Digest.to_hex
                       (Digest.string
                          (tag ^ "\n" ^ String.concat "\n" (List.rev !parts)))
-                    ^ ".s"))
+                    ^ ".s")),
+            Some contents)
          end
-       with _ -> None)
+       with _ -> (None, None))
 
 let do_build_asm opts flags pos =
   match pos with
@@ -477,14 +486,14 @@ let do_build_asm opts flags pos =
          and threaded through: hits copy here, misses carry the
          key into build_one (fork children inherit it), so neither
          path pays the closure scan + digest a second time. *)
-      let build_one path cache =
+      let build_one path (cache, contents) =
         match cache with
         | Some key when Sys.file_exists key ->
             write_file (out_path path) (read_file key);
             incr hits;
             0
         | cache ->
-            let code = do_build_asm_one opts flags path in
+            let code = do_build_asm_one ?contents opts flags path in
             (match cache with
              | Some key when code = 0 ->
                  let out = out_path path in
@@ -506,7 +515,7 @@ let do_build_asm opts flags pos =
         List.filter_map
           (fun f ->
              let cache = cache_key opts flags f in
-             match cache with
+             match fst cache with
              | Some key when Sys.file_exists key ->
                  ignore (build_one f cache); None
              | _ -> Some (f, cache))
