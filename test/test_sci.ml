@@ -18528,6 +18528,222 @@ let test_compress_recycling () =
        (Printf.sprintf "code=%d out=[%s]" build out)
    with e -> report "compress recycling asm" false (Printexc.to_string e))
 
+(* multipart bump migration: builder descriptors (.Lmp_alloc_desc)
+   and the parsed body copy (.Lmp_alloc_raw) allocate via the core
+   allocator.  Append-grow frees the superseded descriptor,
+   builder_free frees an unfinished body (but not a finished one:
+   ownership moved to the buffer handle), buffer_free and
+   multipart_free really release, parse failure releases its copy.
+   ASM churn: three 10000-iteration phases over a 30000-byte field /
+   part body; each phase's live block is a 32KiB class, so any one
+   of append-grow, buffer_free, unfinished builder_free or
+   multipart_free failing to recycle exceeds the 256MiB arena.
+   Double buffer_free / buffer_free(0) checks are ASM-only (interp
+   returns 2 for a repeated buffer free; ASM keeps its historical
+   0/2 split with heap_free validation).  The repeated
+   multipart_free -> 2 check holds on both routes. *)
+let test_multipart_recycling () =
+  let big = String.make 30000 'A' in
+  let phead = "--Bb\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n" in
+  let pfoot = "\r\n--Bb--\r\n" in
+  let plen = String.length phead + 30000 + String.length pfoot in
+  let pbody_src =
+    "--Bb\\r\\nContent-Disposition: form-data; name=\\\"f\\\"\\r\\n\\r\\n"
+    ^ big ^ "\\r\\n--Bb--\\r\\n"
+  in
+  let src n extra =
+    prelude
+    ^ "@const BIG = utf8:\"" ^ big ^ "\"\n"
+    ^ "@const PBODY = utf8:\"" ^ pbody_src ^ "\"\n"
+    ^ "@const FNAME = utf8:\"f\"\n\
+       @const CT = utf8:\"multipart/form-data; boundary=Bb\"\n\
+       @extern sa_std_multipart_builder_new(&out: ptr) -> i32\n\
+       @extern sa_std_multipart_builder_free(h: u64) -> i32\n\
+       @extern sa_std_multipart_builder_add_field(h: u64, &name: ptr, nlen: u64, &val: ptr, vlen: u64) -> i32\n\
+       @extern sa_std_multipart_builder_finish(h: u64, &out: ptr) -> i32\n\
+       @extern sa_std_multipart_buffer_data(h: u64) -> &ptr\n\
+       @extern sa_std_multipart_buffer_len(h: u64) -> u64\n\
+       @extern sa_std_multipart_buffer_free(h: u64) -> i32\n\
+       @extern sa_std_multipart_parse(&body: ptr, body_len: u64, &ct: ptr, ct_len: u64, &out: ptr) -> i32\n\
+       @extern sa_std_multipart_free(h: u64) -> i32\n\
+       @extern sa_std_multipart_count(h: u64) -> u64\n\
+       @extern sa_std_multipart_part_body(h: u64, idx: u64, &out_ptr: ptr, &out_len: ptr) -> i32\n\
+       @firstb(&p: ptr) -> i64:\n\
+       L_E:\n\
+       \032\032\032\032b = load p+0 as u8\n\
+       \032\032\032\032return b\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \032\032\032\032slot = stack_alloc 8\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032bslot = alloc 8\n\
+       \032\032\032\032bufslot = alloc 8\n\
+       \032\032\032\032pslot = alloc 8\n\
+       \032\032\032\032olen = alloc 8\n\
+       \032\032\032\032bptr = alloc 8\n\
+       \032\032\032\032jmp L_HA\n\
+       L_HA:\n\
+       \032\032\032\032i = load slot+0 as u64\n"
+    ^ Printf.sprintf "       done = uge i, %d\n" n
+    ^ "       br done -> L_RB, L_BA\n\
+       L_BA:\n\
+       \032\032\032\032st1 = call @sa_std_multipart_builder_new(&bslot)\n\
+       \032\032\032\032b = load bslot+0 as u64\n\
+       \032\032\032\032st2 = call @sa_std_multipart_builder_add_field(b, &FNAME, 1, &BIG, 30000)\n\
+       \032\032\032\032st3 = call @sa_std_multipart_builder_finish(b, &bufslot)\n\
+       \032\032\032\032h = load bufslot+0 as u64\n\
+       \032\032\032\032bl = call @sa_std_multipart_buffer_len(h)\n\
+       \032\032\032\032bd = call @sa_std_multipart_buffer_data(h)\n\
+       \032\032\032\032b1 = call @firstb(&bd)\n\
+       \032\032\032\032!bd\n\
+       \032\032\032\032bf = call @sa_std_multipart_builder_free(b)\n\
+       \032\032\032\032bl2 = call @sa_std_multipart_buffer_len(h)\n\
+       \032\032\032\032f1 = call @sa_std_multipart_buffer_free(h)\n"
+    ^ (if extra then
+         "       f2 = call @sa_std_multipart_buffer_free(h)\n\
+          \032\032\032\032f3 = call @sa_std_multipart_buffer_free(0)\n\
+          \032\032\032\032okx1 = eq f2, 0\n\
+          \032\032\032\032okx2 = eq f3, 2\n\
+          \032\032\032\032okx = and okx1, okx2\n"
+       else "       okx = eq f1, 0\n")
+    ^ "       ok1 = eq st1, 0\n\
+       \032\032\032\032ok2 = eq st2, 0\n\
+       \032\032\032\032ok3 = eq st3, 0\n\
+       \032\032\032\032ok4 = gt bl, 30000\n\
+       \032\032\032\032ok5 = lt bl, 30200\n\
+       \032\032\032\032ok6 = eq b1, 45\n\
+       \032\032\032\032ok7 = eq bf, 0\n\
+       \032\032\032\032ok8 = eq bl2, bl\n\
+       \032\032\032\032ok9 = eq f1, 0\n\
+       \032\032\032\032a1 = and ok1, ok2\n\
+       \032\032\032\032a2 = and ok3, ok4\n\
+       \032\032\032\032a3 = and ok5, ok6\n\
+       \032\032\032\032a4 = and ok7, ok8\n\
+       \032\032\032\032a5 = and ok9, okx\n\
+       \032\032\032\032a6 = and a1, a2\n\
+       \032\032\032\032a7 = and a3, a4\n\
+       \032\032\032\032a8 = and a5, a6\n\
+       \032\032\032\032all = and a7, a8\n\
+       \032\032\032\032br all -> L_OKA, L_ERR\n\
+       L_OKA:\n\
+       \032\032\032\032i2 = add i, 1\n\
+       \032\032\032\032store slot+0, i2 as u64\n\
+       \032\032\032\032jmp L_HA\n\
+       L_RB:\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032jmp L_HB\n\
+       L_HB:\n\
+       \032\032\032\032j = load slot+0 as u64\n"
+    ^ Printf.sprintf "       doneb = uge j, %d\n" n
+    ^ "       br doneb -> L_RC, L_BB\n\
+       L_BB:\n\
+       \032\032\032\032sb1 = call @sa_std_multipart_builder_new(&bslot)\n\
+       \032\032\032\032bb = load bslot+0 as u64\n\
+       \032\032\032\032sb2 = call @sa_std_multipart_builder_add_field(bb, &FNAME, 1, &BIG, 30000)\n\
+       \032\032\032\032sb3 = call @sa_std_multipart_builder_free(bb)\n\
+       \032\032\032\032ob1 = eq sb1, 0\n\
+       \032\032\032\032ob2 = eq sb2, 0\n\
+       \032\032\032\032ob3 = eq sb3, 0\n\
+       \032\032\032\032ab1 = and ob1, ob2\n\
+       \032\032\032\032allb = and ab1, ob3\n\
+       \032\032\032\032br allb -> L_OKB, L_ERR\n\
+       L_OKB:\n\
+       \032\032\032\032j2 = add j, 1\n\
+       \032\032\032\032store slot+0, j2 as u64\n\
+       \032\032\032\032jmp L_HB\n\
+       L_RC:\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032jmp L_HC\n\
+       L_HC:\n\
+       \032\032\032\032k = load slot+0 as u64\n"
+    ^ Printf.sprintf "       donec = uge k, %d\n" n
+    ^ "       br donec -> L_M, L_BC\n\
+       L_BC:\n"
+    ^ Printf.sprintf
+        "       sc1 = call @sa_std_multipart_parse(&PBODY, %d, &CT, 32, &pslot)\n"
+        plen
+    ^ "       ph = load pslot+0 as u64\n\
+       \032\032\032\032cnt = call @sa_std_multipart_count(ph)\n\
+       \032\032\032\032sc2 = call @sa_std_multipart_part_body(ph, 0, &bptr, &olen)\n\
+       \032\032\032\032ol = load olen+0 as u64\n\
+       \032\032\032\032sc3 = call @sa_std_multipart_free(ph)\n\
+       \032\032\032\032sc4 = call @sa_std_multipart_free(ph)\n\
+       \032\032\032\032oc1 = eq sc1, 0\n\
+       \032\032\032\032oc2 = eq cnt, 1\n\
+       \032\032\032\032oc3 = eq sc2, 0\n\
+       \032\032\032\032oc4 = eq ol, 30000\n\
+       \032\032\032\032oc5 = eq sc3, 0\n\
+       \032\032\032\032oc6 = eq sc4, 2\n\
+       \032\032\032\032ac1 = and oc1, oc2\n\
+       \032\032\032\032ac2 = and oc3, oc4\n\
+       \032\032\032\032ac3 = and oc5, oc6\n\
+       \032\032\032\032ac4 = and ac1, ac2\n\
+       \032\032\032\032allc = and ac3, ac4\n\
+       \032\032\032\032br allc -> L_OKC, L_ERR\n\
+       L_OKC:\n\
+       \032\032\032\032k2 = add k, 1\n\
+       \032\032\032\032store slot+0, k2 as u64\n\
+       \032\032\032\032jmp L_HC\n\
+       L_M:\n\
+       \032\032\032\032!bslot
+\
+       \032\032\032\032!bufslot
+\
+       \032\032\032\032!pslot
+\
+       \032\032\032\032!olen
+\
+       \032\032\032\032!bptr
+\
+       \032\032\032\032call @sa_print_bytes(&OK_MSG, 3)\n\
+       \032\032\032\032return 0\n\
+       L_ERR:\n\
+       \032\032\032\032!bslot
+\
+       \032\032\032\032!bufslot
+\
+       \032\032\032\032!pslot
+\
+       \032\032\032\032!olen
+\
+       \032\032\032\032!bptr
+\
+       \032\032\032\032call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \032\032\032\032return 1\n"
+  in
+  expect_run "multipart recycling interp" (src 50 false) 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" (src 10000 true) in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "mpasm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "h.s" in
+     let opath = Filename.concat dir "h.o" in
+     let bpath = Filename.concat dir "h" in
+     let outpath = Filename.concat dir "out" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s"
+            opath spath bpath opath bpath outpath)
+     in
+     let out =
+       try
+         let ic = open_in outpath in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "multipart recycling asm" (build = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" build out)
+   with e -> report "multipart recycling asm" false (Printexc.to_string e))
+
 (* Allocator hardening probes (audit 60658): meta state table +
    safe-linking + whole-class zeroing.  ASM-only: the interp block
    model has no freelist to poison and frees whole blocks. *)
@@ -29239,6 +29455,7 @@ let () =
   test_handle_fakes_recycling ();
   test_fmt_b64_recycling ();
   test_compress_recycling ();
+  test_multipart_recycling ();
   test_heap_meta_hardening ();
   test_cons_heap ();
   test_arena_alloc ();

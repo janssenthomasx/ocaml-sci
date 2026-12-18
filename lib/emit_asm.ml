@@ -30289,35 +30289,30 @@ let emit_builtins ~link m buf =
       e ".Lmp_wo_trunc:";
       e "    mov eax, 9";
       e "    ret";
+      (* multipart bump migration: both helpers allocate via the
+         core allocator, so every block below has a true free.
+         .Lmp_alloc_raw: r8=size -> rax=payload/0 (parsed body copy,
+         released by multipart_free / parse-failure release).
+         .Lmp_alloc_desc: r8=len -> rax=descriptor/0, layout
+         [len][len][bytes] with the handle being the payload itself
+         (builder body, released on append-grow, builder_free before
+         finish, or buffer_free after finish).  Both clobber
+         caller-saved regs (heap_alloc); callers keep live state in
+         callee-saved regs / stack slots. *)
       e ".Lmp_alloc_raw:";
-      e "    mov rcx, [rip + sa_heap_cursor]";
-      e "    mov rdx, rcx";
-      e "    add rdx, r8";
-      e "    add rdx, 23";
-      e "    and rdx, -16";
-      e "    cmp rdx, SA_HEAP_BYTES";
-      e "    ja .Lmp_alloc_raw_fail";
-      e "    mov [rip + sa_heap_cursor], rdx";
-      e "    lea rax, [rip + sa_heap]";
-      e "    add rax, rcx";
-      e "    ret";
-      e ".Lmp_alloc_raw_fail:";
-      e "    xor eax, eax";
-      e "    ret";
+      e "    mov rdi, r8";
+      e "    jmp .Lsa_heap_alloc";
       e ".Lmp_alloc_desc:";
-      e "    mov rcx, [rip + sa_heap_cursor]";
-      e "    mov rdx, rcx";
-      e "    add rdx, r8";
-      e "    add rdx, 39";
-      e "    and rdx, -16";
-      e "    cmp rdx, SA_HEAP_BYTES";
+      e "    cmp r8, SA_HEAP_BYTES-16";
       e "    ja .Lmp_alloc_desc_fail";
-      e "    mov [rip + sa_heap_cursor], rdx";
-      e "    lea rax, [rip + sa_heap]";
-      e "    add rax, rcx";
+      e "    push r8";
+      e "    lea rdi, [r8+16]";
+      e "    call .Lsa_heap_alloc";
+      e "    pop r8";
+      e "    test rax, rax";
+      e "    jz .Lmp_alloc_desc_fail";
+      e "    mov [rax], r8";
       e "    mov [rax+8], r8";
-      e "    mov [rax+16], r8";
-      e "    lea rax, [rax+8]";
       e "    ret";
       e ".Lmp_alloc_desc_fail:";
       e "    xor eax, eax";
@@ -30341,6 +30336,8 @@ let emit_builtins ~link m buf =
       e ".Lmp_app_alloc:";
       e "    mov r8, r14";
       e "    add r8, r13";
+      e "    cmp r8, r14";
+      e "    jb .Lmp_app_out";
       e "    call .Lmp_alloc_desc";
       e "    test rax, rax";
       e "    jz .Lmp_app_out";
@@ -30360,6 +30357,16 @@ let emit_builtins ~link m buf =
       e "    mov rcx, r13";
       e "    cld";
       e "    rep movsb";
+      (* grow releases the superseded descriptor (was leaked per
+         append); source never aliases the old body: callers pass
+         user/static/scratch bytes, the body is builder-private
+         until finish transfers it. *)
+      e "    test r15, r15";
+      e "    jz .Lmp_app_out";
+      e "    push rax";
+      e "    mov rdi, r15";
+      e "    call .Lsa_heap_free";
+      e "    pop rax";
       e ".Lmp_app_out:";
       e "    pop r15";
       e "    pop r14";
@@ -30636,6 +30643,12 @@ let emit_builtins ~link m buf =
       e "    lea rdx, [rip + sa_mp_pcount]";
       e "    mov rax, [rsp+56]";
       e "    mov qword ptr [rdx+rax*8], 0";
+      (* clear any stale body slot so the failure release below only
+         ever frees this parse's own copy (or 0) *)
+      e "    lea rdx, [rip + sa_mp_body_ptr]";
+      e "    mov qword ptr [rdx+rax*8], 0";
+      e "    lea rdx, [rip + sa_mp_body_len]";
+      e "    mov qword ptr [rdx+rax*8], 0";
       e "    mov r8, [rsp+8]";
       e "    call .Lmp_alloc_raw";
       e "    test rax, rax";
@@ -30846,11 +30859,19 @@ let emit_builtins ~link m buf =
       e ".Lmp_parse_release:";
       e "    cmp qword ptr [rsp+464], 0";
       e "    je .Lmp_parse_cleanup";
+      e "    mov [rsp+472], rax";
       e "    mov rcx, [rsp+56]";
       e "    lea rdx, [rip + sa_mp_parsed_gen]";
       e "    mov qword ptr [rdx+rcx*8], 0";
       e "    lea rdx, [rip + sa_mp_pcount]";
       e "    mov qword ptr [rdx+rcx*8], 0";
+      e "    lea rdx, [rip + sa_mp_body_ptr]";
+      e "    mov rdi, [rdx+rcx*8]";
+      e "    mov qword ptr [rdx+rcx*8], 0";
+      e "    lea rdx, [rip + sa_mp_body_len]";
+      e "    mov qword ptr [rdx+rcx*8], 0";
+      e "    call .Lsa_heap_free";
+      e "    mov rax, [rsp+472]";
       e ".Lmp_parse_cleanup:";
       e "    add rsp, 512";
       e "    pop r15";
@@ -30885,6 +30906,14 @@ let emit_builtins ~link m buf =
       e "    mov qword ptr [rdx+rcx*8], 0";
       e "    lea rdx, [rip + sa_mp_pcount]";
       e "    mov qword ptr [rdx+rcx*8], 0";
+      (* true free of the parsed body copy; generation check above
+         makes a second free return 2 without touching the heap *)
+      e "    lea rdx, [rip + sa_mp_body_ptr]";
+      e "    mov rdi, [rdx+rcx*8]";
+      e "    mov qword ptr [rdx+rcx*8], 0";
+      e "    lea rdx, [rip + sa_mp_body_len]";
+      e "    mov qword ptr [rdx+rcx*8], 0";
+      e "    call .Lsa_heap_free";
       e "    xor eax, eax";
       e "    ret";
       e ".Lmp_free_bad:";
@@ -31315,6 +31344,20 @@ let emit_builtins ~link m buf =
       e "    cmp [rdx+rcx*8], rdi";
       e "    jne .Lmp_bfree_bad";
       e "    mov qword ptr [rdx+rcx*8], 0";
+      (* unfinished: builder still owns the body descriptor, free
+         it.  Finished: ownership moved to the finish out-handle,
+         released by buffer_free; freeing here would pull the
+         buffer from under its owner. *)
+      e "    lea rdx, [rip + sa_mp_bld_finished]";
+      e "    cmp qword ptr [rdx+rcx*8], 0";
+      e "    jne .Lmp_bfree_done";
+      e "    lea rdx, [rip + sa_mp_bld_body]";
+      e "    mov rdi, [rdx+rcx*8]";
+      e "    mov qword ptr [rdx+rcx*8], 0";
+      e "    push rcx";
+      e "    call .Lsa_heap_free";
+      e "    pop rcx";
+      e ".Lmp_bfree_done:";
       e "    lea rdx, [rip + sa_mp_bld_body]";
       e "    mov qword ptr [rdx+rcx*8], 0";
       e "    lea rdx, [rip + sa_mp_bld_finished]";
@@ -31724,7 +31767,12 @@ e ".Lmp_fin_fail1:";
   end;
   if declared "sa_std_multipart_buffer_data" && not (defined "sa_std_multipart_buffer_data") then begin e "sa_std_multipart_buffer_data:"; e "    lea rax, [rdi+16]"; e "    ret" end;
   if declared "sa_std_multipart_buffer_len" && not (defined "sa_std_multipart_buffer_len") then begin e "sa_std_multipart_buffer_len:"; e "    test rdi, rdi"; e "    jz .Lmp_blen_zero"; e "    mov rax, [rdi]"; e "    ret"; e ".Lmp_blen_zero:"; e "    xor eax, eax"; e "    ret" end;
-  if declared "sa_std_multipart_buffer_free" && not (defined "sa_std_multipart_buffer_free") then begin e "sa_std_multipart_buffer_free:"; e "    test rdi, rdi"; e "    jz .Lmp_buf_free_bad"; e "    xor eax, eax"; e "    ret"; e ".Lmp_buf_free_bad:"; e "    mov eax, 2"; e "    ret" end;
+  if declared "sa_std_multipart_buffer_free" && not (defined "sa_std_multipart_buffer_free") then begin
+    (* finish descriptors are core-allocator blocks, really
+       released here; heap_free validates, so double/bogus handles
+       are a safe no-op keeping the historical 0 (0 itself -> 2) *)
+    e "sa_std_multipart_buffer_free:"; e "    test rdi, rdi"; e "    jz .Lmp_buf_free_bad"; e "    call .Lsa_heap_free"; e "    xor eax, eax"; e "    ret"; e ".Lmp_buf_free_bad:"; e "    mov eax, 2"; e "    ret"
+  end;
   (* ---- sa_std compress (stored-block deflate; gzip/zlib/raw) ---- *)
   if declared "sa_std_compress_supported" && not (defined "sa_std_compress_supported") then begin
     e "sa_std_compress_supported:";
