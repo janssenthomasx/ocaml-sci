@@ -1,4 +1,4 @@
-# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-fix5 run), htch-runtime, tree acee66f+unit20ptrdiff, test_sla.exe --run-file.
+# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-slicec6 run), htch-runtime, tree 8ff0ec6+unit20slicecdiff, test_sla.exe --run-file.
 # F2 outside-subset ledger: rc=2 loud reject, pinned by first-diagnostic category. Promotion to pass requires deliberate ledger move.
 test_unit_addr_of_local_home_dispatch.sla	expected a type, found 'X'
 test_unit_addr_of_local_raw_ptr_param.sla	expected a type, found 'X'
@@ -349,7 +349,6 @@ test_unit_ptr_out_param.sla	opaque structs (struct S;) is not in the sla unit 7 
 test_unit_ptr_read_u64_expr.sla	destructuring let patterns is not in the sla unit 7 subset
 test_unit_ptr_typed_eq.sla	opaque structs (struct S;) is not in the sla unit 7 subset
 test_unit_ptr_value_arg_reuse.sla	expected an expression, found 'X'
-test_unit_push_preserved_element.sla	Vec<string> is not in the sla unit 8 subset (string elements need the ptr+len pair surface)
 test_unit_r1394_vec_let_alias_live.sla	generic types (GrowVec<...>) is not in the sla unit 7 subset
 test_unit_rc_drop_counts.sla	generic types (Rc<...>) is not in the sla unit 7 subset
 test_unit_rc_dyn_trait.sla	'X' declarations are not in the sla unit 7 subset

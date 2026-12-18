@@ -1,4 +1,4 @@
-# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-fix5 run), htch-runtime, tree acee66f+unit20ptrdiff, test_sla.exe --run-file.
+# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-slicec6 run), htch-runtime, tree 8ff0ec6+unit20slicecdiff, test_sla.exe --run-file.
 # F3 outside-subset ledger: rc=2 loud reject, pinned by first-diagnostic category. Promotion to pass requires deliberate ledger move.
 decl_target/neg1_missing_variant.sla	expected 'X', found string literal
 decl_target/neg2_duplicate_variant.sla	expected 'X', found string literal
@@ -19,8 +19,8 @@ test_arena_ok_safe_enum.sla	expected 'X' or 'X', found 'X'
 test_borrow_read_regression/m118-block-borrow.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_borrow_read_regression/m97-element-borrow.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_clone_fresh_array_regression/clone-shallow-share-bare-borrow-fn-tail-2011.sla	borrow expressions (&x) is not in the sla unit 7 subset
-test_clone_fresh_array_regression/clone-shallow-share-field-return-fn-tail-1010.sla	Vec<string> is not in the sla unit 8 subset (string elements need the ptr+len pair surface)
-test_clone_fresh_array_regression/clone-shallow-share-field-sink-branch-1078.sla	Vec<string> is not in the sla unit 8 subset (string elements need the ptr+len pair surface)
+test_clone_fresh_array_regression/clone-shallow-share-field-return-fn-tail-1010.sla	call to undefined function 'X' (not defined in this program; sla unit 7 resolves imports sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa)
+test_clone_fresh_array_regression/clone-shallow-share-field-sink-branch-1078.sla	call to undefined function 'X' (not defined in this program; sla unit 7 resolves imports sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa)
 test_clone_fresh_array_regression/clone-shallow-share-tuple-sink-branch-1015.sla	tuple expressions is not in the sla unit 7 subset
 test_d10_annotated_call_exempt_ok.sla	expected a string path after @import
 test_d10_call_invalidation_exempt_ok.sla	borrow types (&T) is not in the sla unit 7 subset
@@ -95,7 +95,6 @@ test_smoke2_http_client_ws.sla	borrow expressions (&x) is not in the sla unit 7 
 test_smoke2_http_server.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_smoke2_ws_client.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_spec.sla	expected an expression, found 'X'
-test_vec_eq_regression/07_string_elements.sla	Vec<string> is not in the sla unit 8 subset (string elements need the ptr+len pair surface)
 text_ownership/ordered_rates.sla	expected an expression, found 'X'
 text_ownership/queue.sla	generic types (Chan<...>) is not in the sla unit 7 subset
 text_ownership/rail.sla	Vec has no method 'X' in sla unit 8 (the Vec method surface is push, len, clone, remove and pop().unwrap())

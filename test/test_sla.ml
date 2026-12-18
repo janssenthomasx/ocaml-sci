@@ -1818,9 +1818,12 @@ let test_unit8 () =
     "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(1); \
        let x = v.pop(); return 0; }"
     "Option";
-  expect_sla_error "reject vec string elem"
-    "fn main() -> i32 { let v: Vec<string> = Vec::new(); return 0; }"
-    "Vec<string>";
+  expect_run "vec string elem accepted (unit 20 slice C)"
+    "fn main() -> i32 { let v: Vec<string> = Vec::new(); \
+     v.push(\"hello\"); v.push(\"world!\"); \
+     let r = 0; if str_eq(v[0], \"hello\") { r = 1; }; \
+     if str_eq(v[1], \"world!\") { r = r + 2; }; return r; }"
+    3;
   expect_sla_error "reject vec float elem"
     "fn main() -> i32 { let v: Vec<f64> = Vec::new(); return 0; }"
     "Vec<f64>";
@@ -3175,9 +3178,45 @@ let test_unit17 () =
     "fn main() -> i32 { let f = [\"ab\", \"cd\"]; \
      let r = 0; if str_eq(f[5], \"\") { r = 1; }; return r; }"
     1;
-  expect_sla_error "reject vec of strings still"
-    "fn main() -> i32 { let v: Vec<string> = Vec::new(); return 0; }"
-    "Vec<string>";
+  (* unit 20 slice C: Vec<string> ptr+len pair elements. *)
+  expect_run "vec string pop remove eq (unit 20 slice C)"
+    "fn main() -> i32 { let v: Vec<string> = Vec::new(); \
+     v.push(\"aa\"); v.push(\"bb\"); v.push(\"cc\"); \
+     let x: string = v.pop().unwrap(); \
+     if !str_eq(x, \"cc\") { return 2; }; \
+     let y: string = v.remove(0); \
+     if !str_eq(y, \"aa\") { return 3; }; \
+     if !str_eq(v[0], \"bb\") { return 4; }; \
+     let w: Vec<string> = Vec::new(); w.push(\"bb\"); \
+     if v == w { return 42; }; return 5; }"
+    42;
+  expect_run "vec string index write and copy isolation (unit 20 slice C)"
+    "fn main() -> i32 { let v: Vec<string> = Vec::new(); \
+     v.push(\"ab\"); v.push(\"cd\"); let w = v; w[0] = \"zz\"; \
+     let r = 0; if str_eq(v[0], \"ab\") { r = 1; }; \
+     if str_eq(w[0], \"zz\") { r = r + 2; }; \
+     if str_eq(w[1], \"cd\") { r = r + 4; }; return r; }"
+    7;
+  (* unit 20 slice C fix: a push moves an owned String
+     binding into the container; pushing the same binding
+     twice is UseAfterMove (referee
+     test_error_push_element_reuse). *)
+  expect_sla_error "reject vec string push reuse (unit 20 slice C)"
+    "fn bad(x: string) -> i32 { let v: Vec<string> = Vec::new(); \
+     v.push(x); v.push(x); return len(v) as i32; } \
+     fn main() -> i32 { return bad(format(\"ab\")); }"
+    "UseAfterMove";
+  expect_run "vec string push owned binding once (unit 20 slice C)"
+    "fn main() -> i32 { let v: Vec<string> = Vec::new(); \
+     let s = format(\"ab\"); v.push(s); \
+     if str_eq(v[0], \"ab\") { return 42; }; return 1; }"
+    42;
+  expect_run "vec string struct field (unit 20 slice C)"
+    "struct Bag { items: Vec<string> } \
+     fn main() -> i32 { let b: Bag = Bag { items: Vec::new() }; \
+     b.items.push(\"xy\"); let s: string = b.items[0]; \
+     if str_eq(s, \"xy\") { return 42; }; return 1; }"
+    42;
   (* unit 17: top-level const arrays (demo 136). *)
   expect_run "top const array cross fn"
     "const SCORES: [i32; 3] = [10, 20, 30]; \

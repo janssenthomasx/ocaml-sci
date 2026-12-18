@@ -1,4 +1,4 @@
-# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-fix5 run), htch-runtime, tree acee66f+unit20ptrdiff, test_sla.exe --run-file.
+# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-slicec6 run), htch-runtime, tree 8ff0ec6+unit20slicecdiff, test_sla.exe --run-file.
 # F2 must-pass: rc=0, no FAILED. Regression net: must stay passing.
 test_unit_a1_ifcond_vec_reuse.sla
 test_unit_a1_structlit_vec_reuse.sla
@@ -77,6 +77,7 @@ test_unit_plain_call_arg_consumes_owned_binding.sla
 test_unit_println_bare_string.sla
 test_unit_println_direct.sla
 test_unit_ptr_byte_add_read_type_sa.sla
+test_unit_push_preserved_element.sla
 test_unit_raw_ptr_return_direct.sla
 test_unit_reassign_after_release.sla
 test_unit_recursive_struct_clone.sla

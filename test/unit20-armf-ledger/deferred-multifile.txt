@@ -1,4 +1,4 @@
-# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-fix5 run), htch-runtime, tree acee66f+unit20ptrdiff, test_sla.exe --run-file.
+# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-slicec6 run), htch-runtime, tree 8ff0ec6+unit20slicecdiff, test_sla.exe --run-file.
 # DEFERRED: import_fixtures/ + diagnostics/ multi-file semantics; single-file runner unsound. Listed, not run.
 diagnostics/bigint_expr/repro.sla
 diagnostics/bigint_expr/sla_std/bigint.sla

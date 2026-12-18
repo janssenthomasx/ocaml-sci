@@ -435,10 +435,7 @@ let build_layouts (prog : program) :
   let rec check_vec_field_elem span elem =
     match elem with
     | Prim t when is_integer_ty t || t = Sa_types.I1 -> ()
-    | Prim Sa_types.Ptr ->
-        err span
-          "Vec<string> is not in the sla unit 8 subset (string \
-           elements need the ptr+len pair surface)"
+    | Prim Sa_types.Ptr -> () (* unit 20 slice C: string elements *)
     | Raw_ptr ->
         err span
           "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
@@ -2833,10 +2830,7 @@ and lower_index_read ctx env (e : expr) target idx : operand * ty =
 and vec_check_elem ctx span elem =
   match elem with
   | Prim t when is_integer_ty t || t = Sa_types.I1 -> ()
-  | Prim Sa_types.Ptr ->
-      err span
-        "Vec<string> is not in the sla unit 8 subset (string \
-         elements need the ptr+len pair surface)"
+  | Prim Sa_types.Ptr -> () (* unit 20 slice C: string elements *)
   | Raw_ptr ->
       err span
         "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
@@ -2866,6 +2860,7 @@ and vec_check_elem ctx span elem =
 and vec_elem_stride ctx span elem =
   vec_check_elem ctx span elem;
   match elem with
+  | Prim Sa_types.Ptr -> 16 (* unit 20 slice C: ptr+len pair slot *)
   | Prim _ ->
       (* Referee Vec slots are 8-byte words holding the
          sign/zero-extended element (byte-observing corpus:
@@ -2906,6 +2901,17 @@ and vec_load_cap ctx home = vec_load_field ctx home 16 "u64"
 (* Copy one element from [src] address to [dst] address. *)
 and vec_copy_elem ctx span dst src elem =
   match elem with
+  | Prim Sa_types.Ptr ->
+      (* String element: copy the ptr+len pair.  Stored
+         elements are durable by construction (consts, or
+         heap-copied at push/store time), like array string
+         elements, so the pair copy shares immutable bytes. *)
+      let pv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" pv src);
+      emit ctx (Printf.sprintf "store %s+0, %s as ptr" dst pv);
+      let lv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv src);
+      emit ctx (Printf.sprintf "store %s+8, %s as u64" dst lv)
   | Prim t ->
       (* Copy the full 8-byte slot word so the extension
          bytes travel with the element. *)
@@ -3110,6 +3116,30 @@ and vec_elem_home ctx env (e : expr) : string * ty =
 and lower_vec_index_read ctx env (e : expr) target idx elem
     : operand * ty =
   match elem with
+  | Prim Sa_types.Ptr ->
+      (* String element (unit 20 slice C): load the ptr+len
+         pair into result slots, mirroring the array string
+         read; stored elements are durable. *)
+      let (home, _elem) = lower_vec_value ctx env target in
+      let result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as ptr" result);
+      let len_result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as u64" len_result);
+      let (ptr, l_miss) = vec_index_addr ctx env home elem idx in
+      let v = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v ptr);
+      emit ctx (Printf.sprintf "%s = %s" result v);
+      let lv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv ptr);
+      emit ctx (Printf.sprintf "%s = %s" len_result lv);
+      let l_end = fresh_label ctx "VIDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      Hashtbl.replace ctx.str_lens result len_result;
+      Hashtbl.replace ctx.str_durable result true;
+      (Reg result, Prim Sa_types.Ptr)
   | Prim t ->
       let (home, _elem) = lower_vec_value ctx env target in
       let result = fresh_reg ctx in
@@ -3155,6 +3185,43 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
      the materialised value at a given address. *)
   let store_materialised : string -> unit =
     match elem with
+    | Prim Sa_types.Ptr ->
+        (* String element (unit 20 slice C): materialise the
+           ptr+len pair first; a frame-local buffer is copied
+           to the heap so the stored element is durable, like
+           a string array element store. *)
+        let (text, len_text) = string_operand ctx env arg in
+        (* Unit 20 slice C fix: a vec push moves a non-copy-like
+           element into the container, so an owned String
+           binding pushed once is moved; a second push of the
+           same binding is a referee [UseAfterMove]
+           (test_error_push_element_reuse).  [string_operand]
+           already rejected an already-moved binding above;
+           record the move here, mirroring the by-value call
+           argument accounting.  Literal const operands are
+           shared and never move ([mark_string_moved] guards
+           them), and borrow parameters are not transfers. *)
+        (match arg.edesc with
+         | Ident name ->
+             mark_string_moved ctx name text
+               "by the vec push into the container (push moves \
+                an owned String element)"
+         | _ -> ());
+        let text =
+          if Hashtbl.find_opt ctx.str_durable text = Some true then text
+          else begin
+            let hb = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = alloc %s" hb len_text);
+            copy_string_into ctx hb (text, len_text);
+            Hashtbl.replace ctx.str_durable hb true;
+            hb
+          end
+        in
+        fun addr ->
+          emit ctx
+            (Printf.sprintf "store %s+0, %s as ptr" addr text);
+          emit ctx
+            (Printf.sprintf "store %s+8, %s as u64" addr len_text)
     | Prim t ->
         let (opnd, ty) =
           lower_expr ctx env ~expected:(Some (Prim t)) arg
@@ -3295,6 +3362,16 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
         Some r
     | _ -> None
   in
+  (* String elements (unit 20 slice C) also carry a length
+     slot beside the pointer result. *)
+  let result_len_slot =
+    match elem with
+    | Prim Sa_types.Ptr ->
+        let r = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = 0 as u64" r);
+        Some r
+    | _ -> None
+  in
   emit_terminator ctx
     (Printf.sprintf "br %s -> %s, %s" empty l_none l_some);
   emit_label ctx l_some;
@@ -3307,6 +3384,16 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
   let addr = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = ptr_add %s, %s" addr buf off);
   (match (elem, result_slot, result_home) with
+   | Prim Sa_types.Ptr, Some slot, _ ->
+       let v = fresh_reg ctx in
+       emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v addr);
+       emit ctx (Printf.sprintf "%s = %s" slot v);
+       (match result_len_slot with
+        | Some lslot ->
+            let lv = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv addr);
+            emit ctx (Printf.sprintf "%s = %s" lslot lv)
+        | None -> ())
    | Prim t, Some slot, _ ->
        let v = fresh_reg ctx in
        emit ctx (Printf.sprintf "%s = load %s+0 as %s" v addr (prim_name t));
@@ -3320,6 +3407,11 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
   emit_label ctx l_none;
   emit_terminator ctx "panic(17)";
   emit_label ctx l_end;
+  (match (result_slot, result_len_slot) with
+   | Some slot, Some lslot ->
+       Hashtbl.replace ctx.str_lens slot lslot;
+       Hashtbl.replace ctx.str_durable slot true
+   | _ -> ());
   match (elem, result_slot, result_home) with
   | Prim t, Some slot, _ -> (Reg slot, Prim t)
   | _, _, Some dst -> (Reg dst, elem)
@@ -3373,6 +3465,14 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
         Some r
     | _ -> None
   in
+  let result_len_slot =
+    match elem with
+    | Prim Sa_types.Ptr ->
+        let r = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = 0 as u64" r);
+        Some r
+    | _ -> None
+  in
   let len = vec_load_len ctx home in
   let inb = fresh_reg ctx in
   emit ctx
@@ -3389,6 +3489,16 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
   let addr = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = ptr_add %s, %s" addr buf off);
   (match (elem, result_slot, result_home) with
+   | Prim Sa_types.Ptr, Some slot, _ ->
+       let v = fresh_reg ctx in
+       emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v addr);
+       emit ctx (Printf.sprintf "%s = %s" slot v);
+       (match result_len_slot with
+        | Some lslot ->
+            let lv = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv addr);
+            emit ctx (Printf.sprintf "%s = %s" lslot lv)
+        | None -> ())
    | Prim t, Some slot, _ ->
        let v = fresh_reg ctx in
        emit ctx (Printf.sprintf "%s = load %s+0 as %s" v addr (prim_name t));
@@ -3434,6 +3544,11 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
   emit_label ctx l_miss;
   emit_terminator ctx "panic(86)";
   emit_label ctx l_end;
+  (match (result_slot, result_len_slot) with
+   | Some slot, Some lslot ->
+       Hashtbl.replace ctx.str_lens slot lslot;
+       Hashtbl.replace ctx.str_durable slot true
+   | _ -> ());
   match (elem, result_slot, result_home) with
   | Prim t, Some slot, _ -> (Reg slot, Prim t)
   | _, _, Some dst -> (Reg dst, elem)
@@ -3949,6 +4064,25 @@ and lower_coll_value ctx env (e : expr) : string * ty =
    compare fieldwise over scalar fields). *)
 and vec_elem_eq ctx span a_addr b_addr elem : string =
   match elem with
+  | Prim Sa_types.Ptr ->
+      (* String elements compare by content (unit 20 slice
+         C), through the [__sla_str_eq] helper. *)
+      ctx.need_str_eq_helper <- true;
+      let x = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" x a_addr);
+      let xl = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" xl a_addr);
+      let y = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" y b_addr);
+      let yl = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" yl b_addr);
+      let r = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = call @__sla_str_eq(%s, %s, %s, %s)" r
+           (borrow_text x) xl (borrow_text y) yl);
+      let r1 = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = eq %s, 1" r1 r);
+      r1
   | Prim t ->
       let x = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = load %s+0 as %s" x a_addr (prim_name t));
@@ -3973,7 +4107,9 @@ and vec_elem_eq ctx span a_addr b_addr elem : string =
       List.iter
         (fun (fname, fty, off) ->
            match fty with
-           | Prim t when is_integer_ty t || t = Sa_types.I1 ->
+           | Prim t
+             when is_integer_ty t || t = Sa_types.I1
+                  || t = Sa_types.Ptr ->
                let aa = addr_of ctx a_addr off in
                let bb = addr_of ctx b_addr off in
                let feq = vec_elem_eq ctx span aa bb (Prim t) in

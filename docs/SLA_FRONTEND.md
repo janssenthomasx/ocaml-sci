@@ -1142,6 +1142,52 @@ elements.
   full-corpus scan 925/925 pass, 0 test-failures,
   0 regressions.
 
+Slice C of the unit-20 expansion: `Vec<string>` string
+elements. String elements use a 16-byte ptr+len pair slot:
+push materializes the pair (a frame-local buffer is copied
+to the heap so stored elements are durable, like string
+array element stores), index reads load the pair into
+durable result slots, element copies move both words, and
+the full Vec method surface (`push`, `len`, `clone`,
+`remove`, `pop().unwrap()`, `Eq`) works over string
+elements, including `Vec<string>` struct fields. The
+unit-8 `Vec<string>` loud reject is retired.
+
+- Push move accounting: a vec push moves a non-copy-like
+  element into the container, so pushing an owned String
+  binding records it moved (naming the vec push); a
+  second push of the same binding rejects with
+  `error.UseAfterMove`. Literal const operands are shared
+  and never move, and borrow parameters are not
+  transfers. This clears the candidate run's single F1
+  TRUEFAIL-rc0 (`test_error_push_element_reuse`).
+- Arm F ledger: the slicec6 run (1118 files) is pinned in
+  `test/unit20-armf-ledger/` — F1 referee-rejects 196/196
+  reject-ok, F2 must-pass 149 with 610 outside-subset
+  rejects, F3 must-pass 29 with 100 outside-subset
+  rejects, 33 multi-file cases deferred. Against the
+  slice-B ledger, 2 verdicts flip reject-to-pass with
+  zero regressions (`test_unit_push_preserved_element`,
+  the last ptr.sa-only scope file, and
+  `test_vec_eq_regression/07_string_elements`); 2 F3
+  rejects advance past the `Vec<string>` layer to the
+  undefined-function blocker. The `hollow_body_sentinel`
+  pin is unchanged.
+- Tests: `test/test_sla.ml` unit-20 slice-C cases (string
+  element push/index/pop/remove/`Eq`, index write with
+  copy isolation, struct-field `Vec<string>`, owned
+  push-once legal and push-reuse `UseAfterMove` reject);
+  suite 698 passed / 0 failed / 0 skipped; `test_sci`
+  557/1/0 with the single failure
+  (`tls server asm 1302 mtls openssl`) reproduced with
+  the identical signature on the clean c038d45 baseline
+  arm in the same window (556/2, the extra baseline
+  failure being the baseline build's missing `main.exe`
+  for `tui pty interp`) — a baseline flake, not a slice-C
+  regression, landed under muse 63297's baseline-signature
+  ruling; Arm F 196/149/610/29/100 as above; full-corpus
+  scan 925/925 pass, 0 test-failures, 0 regressions.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at

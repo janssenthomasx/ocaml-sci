@@ -23,10 +23,24 @@
 #   shallow_copy_ptr_aggregate_call_arg,
 #   std_hygiene_void_falloff, str_ptr_len_identifier_direct,
 #   str_ptr_literal_arg_sa, text_ptr_param_alias_escape).
-#   push_preserved_element stays loud-rejected at the
-#   Vec<string> unit-8 layer (next slice). Candidate
+#   push_preserved_element stayed loud-rejected at the
+#   Vec<string> unit-8 layer until slice C. Candidate
 #   regression test_unit_fixed_array_ptr_struct_direct
 #   (pass->reject on [ptr;N] element mismatch) recovered
 #   by Raw_ptr->Ptr array materialization in fix5.
 #   Import-blocked category drops 62->52: the remaining 52
 #   need import surfaces beyond sa_std/ptr.sa.
+# Unit20 slice C reconciliation vs slice B ledger (1118 files):
+#   F1 196/196 reject-ok (the candidate run's TRUEFAIL-rc0
+#   on test_error_push_element_reuse cleared by vec_push
+#   move accounting for owned String elements);
+#   F2 pass 148->149, reject 611->610; F3 pass 28->29,
+#   reject 101->100; DEFERRED 33 unchanged.
+#   2 verdict flips reject->pass, 0 regressions:
+#   test_unit_push_preserved_element (the last ptr.sa-only
+#   scope file) and test_vec_eq_regression/07_string_elements.
+#   2 F3 rejects advance past the Vec<string> layer to the
+#   next blocker (undefined-function resolution):
+#   clone-shallow-share-field-return-fn-tail-1010 and
+#   clone-shallow-share-field-sink-branch-1078.
+#   The Vec<string> unit-8 reject category is retired.
