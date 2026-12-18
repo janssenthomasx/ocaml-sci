@@ -2338,189 +2338,189 @@ let emit_dtls_server_asm e =
   let s_final = 176 and s_plain = 512 in
   let sess_magic = 1480807493 in
   (* ---- helpers ---- *)
-  l "    # .Ldt_sess_valid: rdi=sess -> eax 0 ok / 1 bad";
-  l ".Ldt_sess_valid:";
-  l "    test rdi, rdi";
-  l "    jz .Ldtsv_bad";
-  l "    lea rax, [rip + sa_heap]";
-  l "    cmp rdi, rax";
-  l "    jb .Ldtsv_bad";
-  l "    lea rcx, [rax+SA_HEAP_BYTES]";
-  l "    cmp rdi, rcx";
-  l "    jae .Ldtsv_bad";
+  l {|    # .Ldt_sess_valid: rdi=sess -> eax 0 ok / 1 bad
+.Ldt_sess_valid:
+    test rdi, rdi
+    jz .Ldtsv_bad
+    lea rax, [rip + sa_heap]
+    cmp rdi, rax
+    jb .Ldtsv_bad
+    lea rcx, [rax+SA_HEAP_BYTES]
+    cmp rdi, rcx
+    jae .Ldtsv_bad|};
   f "    cmp dword ptr [rdi], %d" sess_magic;
-  l "    jne .Ldtsv_bad";
-  l "    xor eax, eax";
-  l "    ret";
-  l ".Ldtsv_bad:";
-  l "    mov eax, 1";
-  l "    ret";
+  l {|    jne .Ldtsv_bad
+    xor eax, eax
+    ret
+.Ldtsv_bad:
+    mov eax, 1
+    ret|};
   (* append to flight (r8=0) or transcript (r8=1): rdi=ws rsi=src rdx=len *)
-  l "    # .Ldt_put: rdi=ws rsi=src rdx=len r8=0 flight/1 transcript -> eax 0/-1";
-  l ".Ldt_put:";
-  l "    push rbx";
-  l "    push r12";
-  l "    push r13";
-  l "    mov rbx, rdi";
-  l "    mov r12, rsi";
-  l "    mov r13, rdx";
+  l {|    # .Ldt_put: rdi=ws rsi=src rdx=len r8=0 flight/1 transcript -> eax 0/-1
+.Ldt_put:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx|};
   f "    lea rax, [rbx+%d]" w_flight;
   f "    lea rcx, [rbx+%d]" w_flen;
   l "    test r8, r8";
   l "    jz .Ldtp_have";
   f "    lea rax, [rbx+%d]" w_trans;
   f "    lea rcx, [rbx+%d]" w_tlen;
-  l ".Ldtp_have:";
-  l "    mov rdx, [rcx]";
-  l "    add rdx, r13";
-  l "    cmp rdx, 32768";
-  l "    ja .Ldtp_bad";
-  l "    add rax, [rcx]";
-  l "    mov [rcx], rdx";
-  l "    mov rdi, rax";
-  l "    mov rsi, r12";
-  l "    mov rdx, r13";
-  l "    call .Lt_memcpy";
-  l "    xor eax, eax";
-  l "    jmp .Ldtp_out";
-  l ".Ldtp_bad:";
-  l "    mov rax, -1";
-  l ".Ldtp_out:";
-  l "    pop r13";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|.Ldtp_have:
+    mov rdx, [rcx]
+    add rdx, r13
+    cmp rdx, 32768
+    ja .Ldtp_bad
+    add rax, [rcx]
+    mov [rcx], rdx
+    mov rdi, rax
+    mov rsi, r12
+    mov rdx, r13
+    call .Lt_memcpy
+    xor eax, eax
+    jmp .Ldtp_out
+.Ldtp_bad:
+    mov rax, -1
+.Ldtp_out:
+    pop r13
+    pop r12
+    pop rbx
+    ret|};
   (* record header to flight: rdi=ws esi=type edx=epoch rcx=seq r8=fraglen *)
-  l ".Ldt_rec_hdr:";
-  l "    push rbx";
-  l "    push r12";
-  l "    sub rsp, 24";
-  l "    mov rbx, rdi";
-  l "    mov [rsp], sil";
-  l "    mov byte ptr [rsp+1], 0xfe";
-  l "    mov byte ptr [rsp+2], 0xfd";
-  l "    mov eax, edx";
-  l "    mov [rsp+4], al";
-  l "    shr eax, 8";
-  l "    mov [rsp+3], al";
-  l "    mov rax, rcx";
-  l "    mov [rsp+10], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+9], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+8], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+7], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+6], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+5], al";
-  l "    mov rax, r8";
-  l "    mov [rsp+12], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+11], al";
-  l "    mov rdi, rbx";
-  l "    lea rsi, [rsp]";
-  l "    mov edx, 13";
-  l "    xor r8d, r8d";
-  l "    call .Ldt_put";
-  l "    add rsp, 24";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|.Ldt_rec_hdr:
+    push rbx
+    push r12
+    sub rsp, 24
+    mov rbx, rdi
+    mov [rsp], sil
+    mov byte ptr [rsp+1], 0xfe
+    mov byte ptr [rsp+2], 0xfd
+    mov eax, edx
+    mov [rsp+4], al
+    shr eax, 8
+    mov [rsp+3], al
+    mov rax, rcx
+    mov [rsp+10], al
+    shr rax, 8
+    mov [rsp+9], al
+    shr rax, 8
+    mov [rsp+8], al
+    shr rax, 8
+    mov [rsp+7], al
+    shr rax, 8
+    mov [rsp+6], al
+    shr rax, 8
+    mov [rsp+5], al
+    mov rax, r8
+    mov [rsp+12], al
+    shr rax, 8
+    mov [rsp+11], al
+    mov rdi, rbx
+    lea rsi, [rsp]
+    mov edx, 13
+    xor r8d, r8d
+    call .Ldt_put
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret|};
   (* handshake header: rdi=ws esi=type edx=msgseq rcx=bodylen r8=dest *)
-  l ".Ldt_hs_hdr:";
-  l "    push rbx";
-  l "    push r12";
-  l "    sub rsp, 24";
-  l "    mov rbx, rdi";
-  l "    mov r12, r8";
-  l "    mov [rsp], sil";
-  l "    mov rax, rcx";
-  l "    mov [rsp+3], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+2], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+1], al";
-  l "    mov eax, edx";
-  l "    mov [rsp+5], al";
-  l "    shr eax, 8";
-  l "    mov [rsp+4], al";
-  l "    mov byte ptr [rsp+6], 0";
-  l "    mov byte ptr [rsp+7], 0";
-  l "    mov byte ptr [rsp+8], 0";
-  l "    mov rax, rcx";
-  l "    mov [rsp+11], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+10], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+9], al";
-  l "    mov rdi, rbx";
-  l "    lea rsi, [rsp]";
-  l "    mov edx, 12";
-  l "    mov r8, r12";
-  l "    call .Ldt_put";
-  l "    add rsp, 24";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|.Ldt_hs_hdr:
+    push rbx
+    push r12
+    sub rsp, 24
+    mov rbx, rdi
+    mov r12, r8
+    mov [rsp], sil
+    mov rax, rcx
+    mov [rsp+3], al
+    shr rax, 8
+    mov [rsp+2], al
+    shr rax, 8
+    mov [rsp+1], al
+    mov eax, edx
+    mov [rsp+5], al
+    shr eax, 8
+    mov [rsp+4], al
+    mov byte ptr [rsp+6], 0
+    mov byte ptr [rsp+7], 0
+    mov byte ptr [rsp+8], 0
+    mov rax, rcx
+    mov [rsp+11], al
+    shr rax, 8
+    mov [rsp+10], al
+    shr rax, 8
+    mov [rsp+9], al
+    mov rdi, rbx
+    lea rsi, [rsp]
+    mov edx, 12
+    mov r8, r12
+    call .Ldt_put
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret|};
   (* send datagram: rdi=ws rsi=buf rdx=len -> eax 0/-5 (connect once) *)
-  l ".Ldt_send_ws:";
-  l "    push rbx";
-  l "    push r12";
-  l "    push r13";
-  l "    mov rbx, rdi";
-  l "    mov r12, rsi";
-  l "    mov r13, rdx";
+  l {|.Ldt_send_ws:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx|};
   f "    cmp qword ptr [rbx+%d], 0" w_connected;
   l "    jne .Ldtsw_send";
   f "    mov rdi, [rbx+%d]" w_fd;
   f "    lea rsi, [rbx+%d]" w_peer;
   f "    mov rdx, [rbx+%d]" w_peer_len;
-  l "    mov eax, 42";
-  l "    syscall";
-  l "    test rax, rax";
-  l "    js .Ldtsw_bad";
+  l {|    mov eax, 42
+    syscall
+    test rax, rax
+    js .Ldtsw_bad|};
   f "    mov qword ptr [rbx+%d], 1" w_connected;
   l ".Ldtsw_send:";
   f "    mov rdi, [rbx+%d]" w_fd;
-  l "    mov rsi, r12";
-  l "    mov rdx, r13";
-  l "    xor r10d, r10d";
-  l "    xor r8d, r8d";
-  l "    xor r9d, r9d";
-  l "    mov eax, 44";
-  l "    syscall";
-  l "    cmp rax, r13";
-  l "    jne .Ldtsw_bad";
-  l "    xor eax, eax";
-  l "    jmp .Ldtsw_out";
-  l ".Ldtsw_bad:";
-  l "    mov rax, -5";
-  l ".Ldtsw_out:";
-  l "    pop r13";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|    mov rsi, r12
+    mov rdx, r13
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, 44
+    syscall
+    cmp rax, r13
+    jne .Ldtsw_bad
+    xor eax, eax
+    jmp .Ldtsw_out
+.Ldtsw_bad:
+    mov rax, -5
+.Ldtsw_out:
+    pop r13
+    pop r12
+    pop rbx
+    ret|};
   (* recv datagram: rdi=ws esi=timeout_ms -> rax len/0 timeout/-5 *)
-  l ".Ldt_recv_ws:";
-  l "    push rbx";
-  l "    push r12";
-  l "    sub rsp, 24";
-  l "    mov rbx, rdi";
-  l "    mov r12d, esi";
+  l {|.Ldt_recv_ws:
+    push rbx
+    push r12
+    sub rsp, 24
+    mov rbx, rdi
+    mov r12d, esi|};
   f "    mov rax, [rbx+%d]" w_fd;
-  l "    mov [rsp], eax";
-  l "    mov word ptr [rsp+4], 1";
-  l "    mov word ptr [rsp+6], 0";
-  l "    lea rdi, [rsp]";
-  l "    mov esi, 1";
-  l "    mov edx, r12d";
-  l "    mov eax, 7";
-  l "    syscall";
-  l "    test rax, rax";
-  l "    jz .Ldtrw_timeout";
-  l "    js .Ldtrw_bad";
+  l {|    mov [rsp], eax
+    mov word ptr [rsp+4], 1
+    mov word ptr [rsp+6], 0
+    lea rdi, [rsp]
+    mov esi, 1
+    mov edx, r12d
+    mov eax, 7
+    syscall
+    test rax, rax
+    jz .Ldtrw_timeout
+    js .Ldtrw_bad|};
   f "    mov qword ptr [rbx+%d], 16" w_peer_len;
   f "    mov rdi, [rbx+%d]" w_fd;
   f "    lea rsi, [rbx+%d]" w_recv;
@@ -2528,583 +2528,583 @@ let emit_dtls_server_asm e =
   l "    xor r10d, r10d";
   f "    lea r8, [rbx+%d]" w_peer;
   f "    lea r9, [rbx+%d]" w_peer_len;
-  l "    mov eax, 45";
-  l "    syscall";
-  l "    test rax, rax";
-  l "    jle .Ldtrw_bad";
+  l {|    mov eax, 45
+    syscall
+    test rax, rax
+    jle .Ldtrw_bad|};
   f "    mov [rbx+%d], rax" w_recv_len;
-  l "    jmp .Ldtrw_out";
-  l ".Ldtrw_timeout:";
-  l "    xor eax, eax";
-  l "    jmp .Ldtrw_out";
-  l ".Ldtrw_bad:";
-  l "    mov rax, -5";
-  l ".Ldtrw_out:";
-  l "    add rsp, 24";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|    jmp .Ldtrw_out
+.Ldtrw_timeout:
+    xor eax, eax
+    jmp .Ldtrw_out
+.Ldtrw_bad:
+    mov rax, -5
+.Ldtrw_out:
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret|};
   (* HMAC-SHA384: rdi=key rsi=klen(<=128) rdx=msg rcx=mlen r8=out48 *)
-  l ".Ldt_hmac384:";
-  l "    push rbx";
-  l "    push r12";
-  l "    push r13";
-  l "    push r14";
-  l "    push r15";
-  l "    sub rsp, 2200";
-  l "    mov rbx, rdi";
-  l "    mov r12, rsi";
-  l "    mov r13, rdx";
-  l "    mov r14, rcx";
-  l "    mov r15, r8";
-  l "    lea rdi, [rsp]";
-  l "    xor esi, esi";
-  l "    mov edx, 128";
-  l "    call .Lt_memset";
-  l "    lea rdi, [rsp]";
-  l "    mov rsi, rbx";
-  l "    mov rdx, r12";
-  l "    call .Lt_memcpy";
-  l "    xor ecx, ecx";
-  l ".Ldt_h384_ipad:";
-  l "    cmp rcx, 128";
-  l "    jae .Ldt_h384_msg";
-  l "    xor byte ptr [rsp+rcx], 0x36";
-  l "    inc rcx";
-  l "    jmp .Ldt_h384_ipad";
-  l ".Ldt_h384_msg:";
-  l "    lea rdi, [rsp+128]";
-  l "    mov rsi, r13";
-  l "    mov rdx, r14";
-  l "    call .Lt_memcpy";
-  l "    mov edi, 1";
-  l "    lea rsi, [rsp]";
-  l "    lea rdx, [r14+128]";
-  l "    lea rcx, [rsp+1200]";
-  l "    call .Lt_digest";
-  l "    lea rdi, [rsp]";
-  l "    xor esi, esi";
-  l "    mov edx, 128";
-  l "    call .Lt_memset";
-  l "    lea rdi, [rsp]";
-  l "    mov rsi, rbx";
-  l "    mov rdx, r12";
-  l "    call .Lt_memcpy";
-  l "    xor ecx, ecx";
-  l ".Ldt_h384_opad:";
-  l "    cmp rcx, 128";
-  l "    jae .Ldt_h384_outer";
-  l "    xor byte ptr [rsp+rcx], 0x5c";
-  l "    inc rcx";
-  l "    jmp .Ldt_h384_opad";
-  l ".Ldt_h384_outer:";
-  l "    lea rdi, [rsp+128]";
-  l "    lea rsi, [rsp+1200]";
-  l "    mov edx, 48";
-  l "    call .Lt_memcpy";
-  l "    mov edi, 1";
-  l "    lea rsi, [rsp]";
-  l "    mov edx, 176";
-  l "    mov rcx, r15";
-  l "    call .Lt_digest";
-  l "    add rsp, 2200";
-  l "    pop r15";
-  l "    pop r14";
-  l "    pop r13";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|.Ldt_hmac384:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 2200
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+    lea rdi, [rsp]
+    xor esi, esi
+    mov edx, 128
+    call .Lt_memset
+    lea rdi, [rsp]
+    mov rsi, rbx
+    mov rdx, r12
+    call .Lt_memcpy
+    xor ecx, ecx
+.Ldt_h384_ipad:
+    cmp rcx, 128
+    jae .Ldt_h384_msg
+    xor byte ptr [rsp+rcx], 0x36
+    inc rcx
+    jmp .Ldt_h384_ipad
+.Ldt_h384_msg:
+    lea rdi, [rsp+128]
+    mov rsi, r13
+    mov rdx, r14
+    call .Lt_memcpy
+    mov edi, 1
+    lea rsi, [rsp]
+    lea rdx, [r14+128]
+    lea rcx, [rsp+1200]
+    call .Lt_digest
+    lea rdi, [rsp]
+    xor esi, esi
+    mov edx, 128
+    call .Lt_memset
+    lea rdi, [rsp]
+    mov rsi, rbx
+    mov rdx, r12
+    call .Lt_memcpy
+    xor ecx, ecx
+.Ldt_h384_opad:
+    cmp rcx, 128
+    jae .Ldt_h384_outer
+    xor byte ptr [rsp+rcx], 0x5c
+    inc rcx
+    jmp .Ldt_h384_opad
+.Ldt_h384_outer:
+    lea rdi, [rsp+128]
+    lea rsi, [rsp+1200]
+    mov edx, 48
+    call .Lt_memcpy
+    mov edi, 1
+    lea rsi, [rsp]
+    mov edx, 176
+    mov rcx, r15
+    call .Lt_digest
+    add rsp, 2200
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret|};
   (* HMAC dispatch: same args as .Lt_hmac plus r9=hashlen 32/48 *)
-  l ".Ldt_hmac_any:";
-  l "    cmp r9, 48";
-  l "    je .Ldt_hmac384";
-  l "    jmp .Lt_hmac";
+  l {|.Ldt_hmac_any:
+    cmp r9, 48
+    je .Ldt_hmac384
+    jmp .Lt_hmac|};
   (* PRF: rdi=secret rsi=slen rdx=seed(label||seed) rcx=seedlen
      r8=out r9=outlen r10=hashlen 32 (SHA256) / 48 (SHA384) *)
-  l ".Ldt_prf:";
-  l "    push rbx";
-  l "    push r12";
-  l "    push r13";
-  l "    push r14";
-  l "    push r15";
-  l "    sub rsp, 1024";
-  l "    mov rbx, rdi";
-  l "    mov r12, rsi";
-  l "    mov r13, rdx";
-  l "    mov r14, rcx";
-  l "    mov r15, r8";
-  l "    mov [rsp+512], r9";
-  l "    mov [rsp+536], r10";
-  l "    mov qword ptr [rsp+520], 0";
+  l {|.Ldt_prf:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 1024
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+    mov [rsp+512], r9
+    mov [rsp+536], r10
+    mov qword ptr [rsp+520], 0|};
   (* A1 = HMAC(secret, seed) at rsp *)
-  l "    mov rdi, rbx";
-  l "    mov rsi, r12";
-  l "    mov rdx, r13";
-  l "    mov rcx, r14";
-  l "    lea r8, [rsp]";
-  l "    mov r9, [rsp+536]";
-  l "    call .Ldt_hmac_any";
-  l ".Ldtprf_loop:";
-  l "    mov rax, [rsp+520]";
-  l "    cmp rax, [rsp+512]";
-  l "    jae .Ldtprf_done";
+  l {|    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    lea r8, [rsp]
+    mov r9, [rsp+536]
+    call .Ldt_hmac_any
+.Ldtprf_loop:
+    mov rax, [rsp+520]
+    cmp rax, [rsp+512]
+    jae .Ldtprf_done|};
   (* msg = A || seed at rsp+64 *)
-  l "    lea rdi, [rsp+64]";
-  l "    lea rsi, [rsp]";
-  l "    mov rdx, [rsp+536]";
-  l "    call .Lt_memcpy";
-  l "    lea rdi, [rsp+64]";
-  l "    add rdi, [rsp+536]";
-  l "    mov rsi, r13";
-  l "    mov rdx, r14";
-  l "    call .Lt_memcpy";
-  l "    mov rdi, rbx";
-  l "    mov rsi, r12";
-  l "    lea rdx, [rsp+64]";
-  l "    mov rcx, r14";
-  l "    add rcx, [rsp+536]";
-  l "    lea r8, [rsp+256]";
-  l "    mov r9, [rsp+536]";
-  l "    call .Ldt_hmac_any";
-  l "    mov rax, [rsp+512]";
-  l "    sub rax, [rsp+520]";
-  l "    cmp rax, [rsp+536]";
-  l "    jbe .Ldtprf_n";
-  l "    mov rax, [rsp+536]";
-  l ".Ldtprf_n:";
-  l "    mov [rsp+528], rax";
-  l "    mov rdi, r15";
-  l "    add rdi, [rsp+520]";
-  l "    lea rsi, [rsp+256]";
-  l "    mov rdx, rax";
-  l "    call .Lt_memcpy";
-  l "    mov rax, [rsp+528]";
-  l "    add [rsp+520], rax";
+  l {|    lea rdi, [rsp+64]
+    lea rsi, [rsp]
+    mov rdx, [rsp+536]
+    call .Lt_memcpy
+    lea rdi, [rsp+64]
+    add rdi, [rsp+536]
+    mov rsi, r13
+    mov rdx, r14
+    call .Lt_memcpy
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp+64]
+    mov rcx, r14
+    add rcx, [rsp+536]
+    lea r8, [rsp+256]
+    mov r9, [rsp+536]
+    call .Ldt_hmac_any
+    mov rax, [rsp+512]
+    sub rax, [rsp+520]
+    cmp rax, [rsp+536]
+    jbe .Ldtprf_n
+    mov rax, [rsp+536]
+.Ldtprf_n:
+    mov [rsp+528], rax
+    mov rdi, r15
+    add rdi, [rsp+520]
+    lea rsi, [rsp+256]
+    mov rdx, rax
+    call .Lt_memcpy
+    mov rax, [rsp+528]
+    add [rsp+520], rax|};
   (* A = HMAC(secret, A) *)
-  l "    mov rdi, rbx";
-  l "    mov rsi, r12";
-  l "    lea rdx, [rsp]";
-  l "    mov rcx, [rsp+536]";
-  l "    lea r8, [rsp+320]";
-  l "    mov r9, [rsp+536]";
-  l "    call .Ldt_hmac_any";
-  l "    lea rdi, [rsp]";
-  l "    lea rsi, [rsp+320]";
-  l "    mov rdx, [rsp+536]";
-  l "    call .Lt_memcpy";
-  l "    jmp .Ldtprf_loop";
-  l ".Ldtprf_done:";
-  l "    add rsp, 1024";
-  l "    pop r15";
-  l "    pop r14";
-  l "    pop r13";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp]
+    mov rcx, [rsp+536]
+    lea r8, [rsp+320]
+    mov r9, [rsp+536]
+    call .Ldt_hmac_any
+    lea rdi, [rsp]
+    lea rsi, [rsp+320]
+    mov rdx, [rsp+536]
+    call .Lt_memcpy
+    jmp .Ldtprf_loop
+.Ldtprf_done:
+    add rsp, 1024
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret|};
   (* affine: rdi=jac96 rsi=out65 -> eax 0/-1 *)
-  l ".Ldt_affine:";
-  l "    push rbx";
-  l "    push r12";
-  l "    sub rsp, 512";
-  l "    mov rbx, rdi";
-  l "    mov r12, rsi";
-  l "    mov rax, [rbx+64]";
-  l "    or rax, [rbx+72]";
-  l "    or rax, [rbx+80]";
-  l "    or rax, [rbx+88]";
-  l "    jz .Ldtaf_bad";
+  l {|.Ldt_affine:
+    push rbx
+    push r12
+    sub rsp, 512
+    mov rbx, rdi
+    mov r12, rsi
+    mov rax, [rbx+64]
+    or rax, [rbx+72]
+    or rax, [rbx+80]
+    or rax, [rbx+88]
+    jz .Ldtaf_bad|};
   (* zinv rsp, zinv2 rsp+32, zinv3 rsp+64, x rsp+96, y rsp+128 *)
-  l "    lea rdi, [rsp]";
-  l "    lea rsi, [rbx+64]";
-  l "    lea rdx, [rip+.Lp_p_m2]";
-  l "    call .Lp_powmod";
-  l "    lea rdi, [rsp+32]";
-  l "    lea rsi, [rsp]";
-  l "    lea rdx, [rsp]";
-  l "    call .Lp_mulmod";
-  l "    lea rdi, [rsp+64]";
-  l "    lea rsi, [rsp+32]";
-  l "    lea rdx, [rsp]";
-  l "    call .Lp_mulmod";
-  l "    lea rdi, [rsp+96]";
-  l "    mov rsi, rbx";
-  l "    lea rdx, [rsp+32]";
-  l "    call .Lp_mulmod";
-  l "    lea rdi, [rsp+128]";
-  l "    lea rsi, [rbx+32]";
-  l "    lea rdx, [rsp+64]";
-  l "    call .Lp_mulmod";
-  l "    mov byte ptr [r12], 4";
-  l "    lea rdi, [r12+1]";
-  l "    lea rsi, [rsp+96]";
-  l "    call .Lp_to_be";
-  l "    lea rdi, [r12+33]";
-  l "    lea rsi, [rsp+128]";
-  l "    call .Lp_to_be";
-  l "    xor eax, eax";
-  l "    jmp .Ldtaf_out";
-  l ".Ldtaf_bad:";
-  l "    mov rax, -1";
-  l ".Ldtaf_out:";
-  l "    add rsp, 512";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|    lea rdi, [rsp]
+    lea rsi, [rbx+64]
+    lea rdx, [rip+.Lp_p_m2]
+    call .Lp_powmod
+    lea rdi, [rsp+32]
+    lea rsi, [rsp]
+    lea rdx, [rsp]
+    call .Lp_mulmod
+    lea rdi, [rsp+64]
+    lea rsi, [rsp+32]
+    lea rdx, [rsp]
+    call .Lp_mulmod
+    lea rdi, [rsp+96]
+    mov rsi, rbx
+    lea rdx, [rsp+32]
+    call .Lp_mulmod
+    lea rdi, [rsp+128]
+    lea rsi, [rbx+32]
+    lea rdx, [rsp+64]
+    call .Lp_mulmod
+    mov byte ptr [r12], 4
+    lea rdi, [r12+1]
+    lea rsi, [rsp+96]
+    call .Lp_to_be
+    lea rdi, [r12+33]
+    lea rsi, [rsp+128]
+    call .Lp_to_be
+    xor eax, eax
+    jmp .Ldtaf_out
+.Ldtaf_bad:
+    mov rax, -1
+.Ldtaf_out:
+    add rsp, 512
+    pop r12
+    pop rbx
+    ret|};
   (* session send: rdi=sess rsi=buf rdx=len -> eax 0/-5 *)
-  l ".Ldt_sess_send:";
-  l "    push rbx";
-  l "    push r12";
-  l "    push r13";
-  l "    mov rbx, rdi";
-  l "    mov r12, rsi";
-  l "    mov r13, rdx";
+  l {|.Ldt_sess_send:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx|};
   f "    cmp qword ptr [rbx+%d], 0" s_connected;
   l "    jne .Ldtss_send";
   f "    mov rdi, [rbx+%d]" s_fd;
   f "    lea rsi, [rbx+%d]" s_peer;
-  l "    mov edx, 16";
-  l "    mov eax, 42";
-  l "    syscall";
-  l "    test rax, rax";
-  l "    js .Ldtss_bad";
+  l {|    mov edx, 16
+    mov eax, 42
+    syscall
+    test rax, rax
+    js .Ldtss_bad|};
   f "    mov qword ptr [rbx+%d], 1" s_connected;
   l ".Ldtss_send:";
   f "    mov rdi, [rbx+%d]" s_fd;
-  l "    mov rsi, r12";
-  l "    mov rdx, r13";
-  l "    xor r10d, r10d";
-  l "    xor r8d, r8d";
-  l "    xor r9d, r9d";
-  l "    mov eax, 44";
-  l "    syscall";
-  l "    cmp rax, r13";
-  l "    jne .Ldtss_bad";
-  l "    xor eax, eax";
-  l "    jmp .Ldtss_out";
-  l ".Ldtss_bad:";
-  l "    mov rax, -5";
-  l ".Ldtss_out:";
-  l "    pop r13";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|    mov rsi, r12
+    mov rdx, r13
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, 44
+    syscall
+    cmp rax, r13
+    jne .Ldtss_bad
+    xor eax, eax
+    jmp .Ldtss_out
+.Ldtss_bad:
+    mov rax, -5
+.Ldtss_out:
+    pop r13
+    pop r12
+    pop rbx
+    ret|};
   (* encrypt epoch1 record: rdi=sess esi=type rdx=plain rcx=len r8=out
      -> rax record len. out cap len+64. *)
-  l ".Ldt_enc_rec:";
-  l "    push rbx";
-  l "    push r12";
-  l "    push r13";
-  l "    push r14";
-  l "    push r15";
-  l "    sub rsp, 256";
-  l "    mov rbx, rdi";
-  l "    mov r12d, esi";
-  l "    mov r13, rdx";
-  l "    mov r14, rcx";
-  l "    mov r15, r8";
+  l {|.Ldt_enc_rec:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 256
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8|};
   (* header *)
-  l "    mov [r15], r12b";
-  l "    mov byte ptr [r15+1], 0xfe";
-  l "    mov byte ptr [r15+2], 0xfd";
-  l "    mov byte ptr [r15+3], 0";
-  l "    mov byte ptr [r15+4], 1";
+  l {|    mov [r15], r12b
+    mov byte ptr [r15+1], 0xfe
+    mov byte ptr [r15+2], 0xfd
+    mov byte ptr [r15+3], 0
+    mov byte ptr [r15+4], 1|};
   f "    mov rax, [rbx+%d]" s_seq_w;
   l "    mov [rsp+128], rax";
   f "    inc qword ptr [rbx+%d]" s_seq_w;
-  l "    mov [r15+10], al";
-  l "    shr rax, 8";
-  l "    mov [r15+9], al";
-  l "    shr rax, 8";
-  l "    mov [r15+8], al";
-  l "    shr rax, 8";
-  l "    mov [r15+7], al";
-  l "    shr rax, 8";
-  l "    mov [r15+6], al";
-  l "    shr rax, 8";
-  l "    mov [r15+5], al";
-  l "    lea rax, [r14+24]";
-  l "    mov [r15+12], al";
-  l "    shr rax, 8";
-  l "    mov [r15+11], al";
+  l {|    mov [r15+10], al
+    shr rax, 8
+    mov [r15+9], al
+    shr rax, 8
+    mov [r15+8], al
+    shr rax, 8
+    mov [r15+7], al
+    shr rax, 8
+    mov [r15+6], al
+    shr rax, 8
+    mov [r15+5], al
+    lea rax, [r14+24]
+    mov [r15+12], al
+    shr rax, 8
+    mov [r15+11], al|};
   (* explicit nonce = epoch||seq at out+13; nonce salt||explicit rsp+64 *)
   l "    lea rdi, [rsp+64]";
   f "    lea rsi, [rbx+%d]" s_iv_w;
-  l "    mov edx, 4";
-  l "    call .Lt_memcpy";
-  l "    lea rdi, [rsp+68]";
-  l "    lea rsi, [r15+3]";
-  l "    mov edx, 8";
-  l "    call .Lt_memcpy";
-  l "    lea rdi, [r15+13]";
-  l "    lea rsi, [r15+3]";
-  l "    mov edx, 8";
-  l "    call .Lt_memcpy";
+  l {|    mov edx, 4
+    call .Lt_memcpy
+    lea rdi, [rsp+68]
+    lea rsi, [r15+3]
+    mov edx, 8
+    call .Lt_memcpy
+    lea rdi, [r15+13]
+    lea rsi, [r15+3]
+    mov edx, 8
+    call .Lt_memcpy|};
   (* aad rsp+80: epoch||seq type fefd plainlen *)
-  l "    lea rdi, [rsp+80]";
-  l "    lea rsi, [r15+3]";
-  l "    mov edx, 8";
-  l "    call .Lt_memcpy";
-  l "    mov [rsp+88], r12b";
-  l "    mov byte ptr [rsp+89], 0xfe";
-  l "    mov byte ptr [rsp+90], 0xfd";
-  l "    mov rax, r14";
-  l "    mov [rsp+92], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+91], al";
+  l {|    lea rdi, [rsp+80]
+    lea rsi, [r15+3]
+    mov edx, 8
+    call .Lt_memcpy
+    mov [rsp+88], r12b
+    mov byte ptr [rsp+89], 0xfe
+    mov byte ptr [rsp+90], 0xfd
+    mov rax, r14
+    mov [rsp+92], al
+    shr rax, 8
+    mov [rsp+91], al|};
   (* argstruct rsp *)
   f "    lea rax, [rbx+%d]" s_key_w;
   l "    mov [rsp], rax";
   f "    mov rax, [rbx+%d]" s_key_len;
-  l "    mov [rsp+8], rax";
-  l "    lea rax, [rsp+64]";
-  l "    mov [rsp+16], rax";
-  l "    lea rax, [rsp+80]";
-  l "    mov [rsp+24], rax";
-  l "    mov qword ptr [rsp+32], 13";
-  l "    mov [rsp+40], r13";
-  l "    mov [rsp+48], r14";
-  l "    lea rax, [r15+21]";
-  l "    mov [rsp+56], rax";
-  l "    mov edi, 1";
-  l "    lea rsi, [rsp]";
-  l "    lea rdx, [rsp+96]";
-  l "    call .Laes_gcm_core";
-  l "    lea rdi, [r15+21]";
-  l "    add rdi, r14";
-  l "    lea rsi, [rsp+96]";
-  l "    mov edx, 16";
-  l "    call .Lt_memcpy";
-  l "    lea rax, [r14+37]";
-  l "    add rsp, 256";
-  l "    pop r15";
-  l "    pop r14";
-  l "    pop r13";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|    mov [rsp+8], rax
+    lea rax, [rsp+64]
+    mov [rsp+16], rax
+    lea rax, [rsp+80]
+    mov [rsp+24], rax
+    mov qword ptr [rsp+32], 13
+    mov [rsp+40], r13
+    mov [rsp+48], r14
+    lea rax, [r15+21]
+    mov [rsp+56], rax
+    mov edi, 1
+    lea rsi, [rsp]
+    lea rdx, [rsp+96]
+    call .Laes_gcm_core
+    lea rdi, [r15+21]
+    add rdi, r14
+    lea rsi, [rsp+96]
+    mov edx, 16
+    call .Lt_memcpy
+    lea rax, [r14+37]
+    add rsp, 256
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret|};
   (* decrypt epoch1 fragment: rdi=sess esi=type rdx=seq rcx=frag r8=fraglen
      r9=out -> rax plain len / -1. frag = explicit8 || ct || tag16 *)
-  l ".Ldt_dec_rec:";
-  l "    push rbx";
-  l "    push r12";
-  l "    push r13";
-  l "    push r14";
-  l "    push r15";
-  l "    sub rsp, 256";
-  l "    mov rbx, rdi";
-  l "    mov r12d, esi";
-  l "    mov [rsp+128], rdx";
-  l "    mov r13, rcx";
-  l "    mov r14, r8";
-  l "    mov r15, r9";
-  l "    cmp r14, 24";
-  l "    jb .Ldtdr_bad";
+  l {|.Ldt_dec_rec:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 256
+    mov rbx, rdi
+    mov r12d, esi
+    mov [rsp+128], rdx
+    mov r13, rcx
+    mov r14, r8
+    mov r15, r9
+    cmp r14, 24
+    jb .Ldtdr_bad|};
   (* nonce rsp+64 = iv_r || explicit *)
   l "    lea rdi, [rsp+64]";
   f "    lea rsi, [rbx+%d]" s_iv_r;
-  l "    mov edx, 4";
-  l "    call .Lt_memcpy";
-  l "    lea rdi, [rsp+68]";
-  l "    mov rsi, r13";
-  l "    mov edx, 8";
-  l "    call .Lt_memcpy";
+  l {|    mov edx, 4
+    call .Lt_memcpy
+    lea rdi, [rsp+68]
+    mov rsi, r13
+    mov edx, 8
+    call .Lt_memcpy|};
   (* aad rsp+80 *)
-  l "    mov byte ptr [rsp+80], 0";
-  l "    mov byte ptr [rsp+81], 1";
-  l "    mov rax, [rsp+128]";
-  l "    mov [rsp+87], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+86], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+85], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+84], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+83], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+82], al";
-  l "    mov [rsp+88], r12b";
-  l "    mov byte ptr [rsp+89], 0xfe";
-  l "    mov byte ptr [rsp+90], 0xfd";
-  l "    lea rax, [r14-24]";
-  l "    mov [rsp+136], rax";
-  l "    mov [rsp+92], al";
-  l "    shr rax, 8";
-  l "    mov [rsp+91], al";
+  l {|    mov byte ptr [rsp+80], 0
+    mov byte ptr [rsp+81], 1
+    mov rax, [rsp+128]
+    mov [rsp+87], al
+    shr rax, 8
+    mov [rsp+86], al
+    shr rax, 8
+    mov [rsp+85], al
+    shr rax, 8
+    mov [rsp+84], al
+    shr rax, 8
+    mov [rsp+83], al
+    shr rax, 8
+    mov [rsp+82], al
+    mov [rsp+88], r12b
+    mov byte ptr [rsp+89], 0xfe
+    mov byte ptr [rsp+90], 0xfd
+    lea rax, [r14-24]
+    mov [rsp+136], rax
+    mov [rsp+92], al
+    shr rax, 8
+    mov [rsp+91], al|};
   f "    lea rax, [rbx+%d]" s_key_r;
   l "    mov [rsp], rax";
   f "    mov rax, [rbx+%d]" s_key_len;
-  l "    mov [rsp+8], rax";
-  l "    lea rax, [rsp+64]";
-  l "    mov [rsp+16], rax";
-  l "    lea rax, [rsp+80]";
-  l "    mov [rsp+24], rax";
-  l "    mov qword ptr [rsp+32], 13";
-  l "    lea rax, [r13+8]";
-  l "    mov [rsp+40], rax";
-  l "    lea rax, [r14-8]";
-  l "    mov [rsp+48], rax";
-  l "    mov [rsp+56], r15";
-  l "    xor edi, edi";
-  l "    lea rsi, [rsp]";
-  l "    lea rdx, [rsp+96]";
-  l "    call .Laes_gcm_core";
-  l "    lea rsi, [r13+r14-16]";
-  l "    lea rdi, [rsp+96]";
-  l "    mov ecx, 16";
-  l "    cld";
-  l "    repe cmpsb";
-  l "    jne .Ldtdr_bad";
-  l "    mov rax, [rsp+136]";
-  l "    jmp .Ldtdr_out";
-  l ".Ldtdr_bad:";
-  l "    mov rax, -1";
-  l ".Ldtdr_out:";
-  l "    add rsp, 256";
-  l "    pop r15";
-  l "    pop r14";
-  l "    pop r13";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|    mov [rsp+8], rax
+    lea rax, [rsp+64]
+    mov [rsp+16], rax
+    lea rax, [rsp+80]
+    mov [rsp+24], rax
+    mov qword ptr [rsp+32], 13
+    lea rax, [r13+8]
+    mov [rsp+40], rax
+    lea rax, [r14-8]
+    mov [rsp+48], rax
+    mov [rsp+56], r15
+    xor edi, edi
+    lea rsi, [rsp]
+    lea rdx, [rsp+96]
+    call .Laes_gcm_core
+    lea rsi, [r13+r14-16]
+    lea rdi, [rsp+96]
+    mov ecx, 16
+    cld
+    repe cmpsb
+    jne .Ldtdr_bad
+    mov rax, [rsp+136]
+    jmp .Ldtdr_out
+.Ldtdr_bad:
+    mov rax, -1
+.Ldtdr_out:
+    add rsp, 256
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret|};
   (* .Ldt_frag_add: rdi=body rsi=seen rdx=state rcx=hs r8=cap
      -> eax 1 complete / 0 incomplete-or-bad / -1 total over cap.
      Identity is (msg_seq,total); bad fragment leaves slot intact. *)
-  l ".Ldt_frag_add:";
-  l "    push rbx";
-  l "    push r12";
-  l "    push r13";
-  l "    push r14";
-  l "    push r15";
-  l "    sub rsp, 72";
-  l "    mov [rsp], rdi";
-  l "    mov [rsp+8], rsi";
-  l "    mov [rsp+16], rdx";
-  l "    mov [rsp+24], rcx";
-  l "    mov [rsp+32], r8";
-  l "    movzx eax, byte ptr [rcx+1]";
-  l "    shl eax, 16";
-  l "    movzx edx, byte ptr [rcx+2]";
-  l "    shl edx, 8";
-  l "    or eax, edx";
-  l "    movzx edx, byte ptr [rcx+3]";
-  l "    or eax, edx";
-  l "    mov [rsp+40], rax";
-  l "    cmp rax, r8";
-  l "    ja .Ldtfa_over";
-  l "    movzx eax, byte ptr [rcx+4]";
-  l "    shl eax, 8";
-  l "    movzx edx, byte ptr [rcx+5]";
-  l "    or eax, edx";
-  l "    mov [rsp+48], rax";
-  l "    movzx eax, byte ptr [rcx+6]";
-  l "    shl eax, 16";
-  l "    movzx edx, byte ptr [rcx+7]";
-  l "    shl edx, 8";
-  l "    or eax, edx";
-  l "    movzx edx, byte ptr [rcx+8]";
-  l "    or eax, edx";
-  l "    mov [rsp+56], rax";
-  l "    movzx eax, byte ptr [rcx+9]";
-  l "    shl eax, 16";
-  l "    movzx edx, byte ptr [rcx+10]";
-  l "    shl edx, 8";
-  l "    or eax, edx";
-  l "    movzx edx, byte ptr [rcx+11]";
-  l "    or eax, edx";
-  l "    mov [rsp+64], rax";
-  l "    add rax, [rsp+56]";
-  l "    cmp rax, [rsp+40]";
-  l "    ja .Ldtfa_bad";
-  l "    mov rdx, [rsp+16]";
-  l "    cmp qword ptr [rdx], 0";
-  l "    je .Ldtfa_reset";
-  l "    mov rax, [rsp+48]";
-  l "    cmp rax, [rdx+8]";
-  l "    jne .Ldtfa_reset";
-  l "    mov rax, [rsp+40]";
-  l "    cmp rax, [rdx+16]";
-  l "    je .Ldtfa_copy";
-  l ".Ldtfa_reset:";
-  l "    mov rdi, [rsp+8]";
-  l "    xor esi, esi";
-  l "    mov rdx, [rsp+32]";
-  l "    call .Lt_memset";
-  l "    mov rdx, [rsp+16]";
-  l "    mov qword ptr [rdx], 1";
-  l "    mov rax, [rsp+48]";
-  l "    mov [rdx+8], rax";
-  l "    mov rax, [rsp+40]";
-  l "    mov [rdx+16], rax";
-  l "    mov qword ptr [rdx+24], 0";
-  l ".Ldtfa_copy:";
-  l "    xor ecx, ecx";
-  l ".Ldtfa_loop:";
-  l "    cmp rcx, [rsp+64]";
-  l "    jae .Ldtfa_done";
-  l "    mov rax, [rsp+56]";
-  l "    add rax, rcx";
-  l "    mov rdx, [rsp+24]";
-  l "    movzx edx, byte ptr [rdx+rcx+12]";
-  l "    mov rsi, [rsp]";
-  l "    mov [rsi+rax], dl";
-  l "    mov rsi, [rsp+8]";
-  l "    cmp byte ptr [rsi+rax], 0";
-  l "    jne .Ldtfa_next";
-  l "    mov byte ptr [rsi+rax], 1";
-  l "    mov rdx, [rsp+16]";
-  l "    inc qword ptr [rdx+24]";
-  l ".Ldtfa_next:";
-  l "    inc rcx";
-  l "    jmp .Ldtfa_loop";
-  l ".Ldtfa_done:";
-  l "    mov rdx, [rsp+16]";
-  l "    mov rax, [rdx+24]";
-  l "    cmp rax, [rsp+40]";
-  l "    jae .Ldtfa_complete";
-  l ".Ldtfa_bad:";
-  l "    xor eax, eax";
-  l "    jmp .Ldtfa_out";
-  l ".Ldtfa_complete:";
-  l "    mov eax, 1";
-  l "    jmp .Ldtfa_out";
-  l ".Ldtfa_over:";
-  l "    mov rax, -1";
-  l ".Ldtfa_out:";
-  l "    add rsp, 72";
-  l "    pop r15";
-  l "    pop r14";
-  l "    pop r13";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    ret";
+  l {|.Ldt_frag_add:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 72
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov [rsp+16], rdx
+    mov [rsp+24], rcx
+    mov [rsp+32], r8
+    movzx eax, byte ptr [rcx+1]
+    shl eax, 16
+    movzx edx, byte ptr [rcx+2]
+    shl edx, 8
+    or eax, edx
+    movzx edx, byte ptr [rcx+3]
+    or eax, edx
+    mov [rsp+40], rax
+    cmp rax, r8
+    ja .Ldtfa_over
+    movzx eax, byte ptr [rcx+4]
+    shl eax, 8
+    movzx edx, byte ptr [rcx+5]
+    or eax, edx
+    mov [rsp+48], rax
+    movzx eax, byte ptr [rcx+6]
+    shl eax, 16
+    movzx edx, byte ptr [rcx+7]
+    shl edx, 8
+    or eax, edx
+    movzx edx, byte ptr [rcx+8]
+    or eax, edx
+    mov [rsp+56], rax
+    movzx eax, byte ptr [rcx+9]
+    shl eax, 16
+    movzx edx, byte ptr [rcx+10]
+    shl edx, 8
+    or eax, edx
+    movzx edx, byte ptr [rcx+11]
+    or eax, edx
+    mov [rsp+64], rax
+    add rax, [rsp+56]
+    cmp rax, [rsp+40]
+    ja .Ldtfa_bad
+    mov rdx, [rsp+16]
+    cmp qword ptr [rdx], 0
+    je .Ldtfa_reset
+    mov rax, [rsp+48]
+    cmp rax, [rdx+8]
+    jne .Ldtfa_reset
+    mov rax, [rsp+40]
+    cmp rax, [rdx+16]
+    je .Ldtfa_copy
+.Ldtfa_reset:
+    mov rdi, [rsp+8]
+    xor esi, esi
+    mov rdx, [rsp+32]
+    call .Lt_memset
+    mov rdx, [rsp+16]
+    mov qword ptr [rdx], 1
+    mov rax, [rsp+48]
+    mov [rdx+8], rax
+    mov rax, [rsp+40]
+    mov [rdx+16], rax
+    mov qword ptr [rdx+24], 0
+.Ldtfa_copy:
+    xor ecx, ecx
+.Ldtfa_loop:
+    cmp rcx, [rsp+64]
+    jae .Ldtfa_done
+    mov rax, [rsp+56]
+    add rax, rcx
+    mov rdx, [rsp+24]
+    movzx edx, byte ptr [rdx+rcx+12]
+    mov rsi, [rsp]
+    mov [rsi+rax], dl
+    mov rsi, [rsp+8]
+    cmp byte ptr [rsi+rax], 0
+    jne .Ldtfa_next
+    mov byte ptr [rsi+rax], 1
+    mov rdx, [rsp+16]
+    inc qword ptr [rdx+24]
+.Ldtfa_next:
+    inc rcx
+    jmp .Ldtfa_loop
+.Ldtfa_done:
+    mov rdx, [rsp+16]
+    mov rax, [rdx+24]
+    cmp rax, [rsp+40]
+    jae .Ldtfa_complete
+.Ldtfa_bad:
+    xor eax, eax
+    jmp .Ldtfa_out
+.Ldtfa_complete:
+    mov eax, 1
+    jmp .Ldtfa_out
+.Ldtfa_over:
+    mov rax, -1
+.Ldtfa_out:
+    add rsp, 72
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret|};
   (* ---- accept ---- *)
-  l "sa_std_dtls_server_accept:";
-  l "    test rdx, rdx";
-  l "    jz .Lpf_bad22";
-  l "    mov qword ptr [rdx], 0";
-  l "    push rbx";
-  l "    mov rbx, rsi";
-  l "    call .Ldt_ctx_valid";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_bad22_pop";
-  l "    test rbx, rbx";
-  l "    js .Ldtac_bad22_pop";
-  l "    pop rbx";
-  l "    push rbp";
-  l "    push rbx";
-  l "    push r12";
-  l "    push r13";
-  l "    push r14";
-  l "    push r15";
-  l "    sub rsp, 109056";
-  l "    mov rbp, rsp";
+  l {|sa_std_dtls_server_accept:
+    test rdx, rdx
+    jz .Lpf_bad22
+    mov qword ptr [rdx], 0
+    push rbx
+    mov rbx, rsi
+    call .Ldt_ctx_valid
+    test eax, eax
+    jnz .Ldtac_bad22_pop
+    test rbx, rbx
+    js .Ldtac_bad22_pop
+    pop rbx
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 109056
+    mov rbp, rsp|};
   f "    mov [rbp+%d], rdi" w_ctx;
   f "    mov [rbp+%d], rdx" w_out;
-  l "    mov rdi, rsi";
-  l "    call .Lsa_net_fd";
-  l "    test rax, rax";
-  l "    js .Ldtac_bad22";
+  l {|    mov rdi, rsi
+    call .Lsa_net_fd
+    test rax, rax
+    js .Ldtac_bad22|};
   f "    mov [rbp+%d], rax" w_fd;
   f "    mov rax, [rbp+%d]" w_ctx;
   l "    cmp qword ptr [rax+136], 0";
@@ -3127,13 +3127,13 @@ let emit_dtls_server_asm e =
   l "    jne .Ldtac_flight";
   f "    inc qword ptr [rbp+%d]" w_attempts;
   f "    cmp qword ptr [rbp+%d], 60" w_attempts;
-  l "    ja .Ldtac_fail";
-  l "    mov rdi, rbp";
-  l "    mov esi, 2000";
-  l "    call .Ldt_recv_ws";
-  l "    test rax, rax";
-  l "    jz .Ldtac_p1";
-  l "    js .Ldtac_fail";
+  l {|    ja .Ldtac_fail
+    mov rdi, rbp
+    mov esi, 2000
+    call .Ldt_recv_ws
+    test rax, rax
+    jz .Ldtac_p1
+    js .Ldtac_fail|};
   (* iterate records: r12=off *)
   l "    xor r12d, r12d";
   l ".Ldtac_p1_rec:";
@@ -3142,101 +3142,101 @@ let emit_dtls_server_asm e =
   l "    cmp rcx, rax";
   l "    ja .Ldtac_p1";
   f "    lea rbx, [rbp+%d]" w_recv;
-  l "    add rbx, r12";
-  l "    cmp byte ptr [rbx+1], 0xfe";
-  l "    jne .Ldtac_p1";
-  l "    movzx eax, byte ptr [rbx+2]";
-  l "    cmp eax, 0xfd";
-  l "    je .Ldtac_p1_ver";
-  l "    cmp eax, 0xff";
-  l "    jne .Ldtac_p1";
-  l ".Ldtac_p1_ver:";
-  l "    movzx eax, byte ptr [rbx+11]";
-  l "    shl eax, 8";
-  l "    movzx ecx, byte ptr [rbx+12]";
-  l "    or eax, ecx";
-  l "    mov [rbp+592], rax";
-  l "    lea rcx, [r12+13]";
-  l "    add rcx, rax";
+  l {|    add rbx, r12
+    cmp byte ptr [rbx+1], 0xfe
+    jne .Ldtac_p1
+    movzx eax, byte ptr [rbx+2]
+    cmp eax, 0xfd
+    je .Ldtac_p1_ver
+    cmp eax, 0xff
+    jne .Ldtac_p1
+.Ldtac_p1_ver:
+    movzx eax, byte ptr [rbx+11]
+    shl eax, 8
+    movzx ecx, byte ptr [rbx+12]
+    or eax, ecx
+    mov [rbp+592], rax
+    lea rcx, [r12+13]
+    add rcx, rax|};
   f "    cmp rcx, [rbp+%d]" w_recv_len;
-  l "    ja .Ldtac_p1";
-  l "    movzx eax, byte ptr [rbx+3]";
-  l "    shl eax, 8";
-  l "    movzx ecx, byte ptr [rbx+4]";
-  l "    or eax, ecx";
-  l "    jnz .Ldtac_p1_next";
-  l "    cmp byte ptr [rbx], 21";
-  l "    je .Ldtac_fail";
-  l "    cmp byte ptr [rbx], 22";
-  l "    jne .Ldtac_p1_next";
+  l {|    ja .Ldtac_p1
+    movzx eax, byte ptr [rbx+3]
+    shl eax, 8
+    movzx ecx, byte ptr [rbx+4]
+    or eax, ecx
+    jnz .Ldtac_p1_next
+    cmp byte ptr [rbx], 21
+    je .Ldtac_fail
+    cmp byte ptr [rbx], 22
+    jne .Ldtac_p1_next|};
   (* handshake messages in fragment: r13=off in fragment *)
-  l "    xor r13d, r13d";
-  l ".Ldtac_p1_hs:";
-  l "    mov rax, [rbp+592]";
-  l "    lea rcx, [r13+12]";
-  l "    cmp rcx, rax";
-  l "    ja .Ldtac_p1_next";
-  l "    lea rbx, [rbp+1024]";
-  l "    add rbx, r12";
-  l "    lea rbx, [rbx+r13+13]";
-  l "    cmp byte ptr [rbx], 1";
-  l "    jne .Ldtac_p1_hs_next";
+  l {|    xor r13d, r13d
+.Ldtac_p1_hs:
+    mov rax, [rbp+592]
+    lea rcx, [r13+12]
+    cmp rcx, rax
+    ja .Ldtac_p1_next
+    lea rbx, [rbp+1024]
+    add rbx, r12
+    lea rbx, [rbx+r13+13]
+    cmp byte ptr [rbx], 1
+    jne .Ldtac_p1_hs_next|};
   (* fragment reassembly (epoch0 CH, any fragmentation) *)
-  l "    movzx eax, byte ptr [rbx+9]";
-  l "    shl eax, 16";
-  l "    movzx ecx, byte ptr [rbx+10]";
-  l "    shl ecx, 8";
-  l "    or eax, ecx";
-  l "    movzx ecx, byte ptr [rbx+11]";
-  l "    or eax, ecx";
-  l "    lea rcx, [r13+12]";
-  l "    add rcx, rax";
-  l "    cmp rcx, [rbp+592]";
-  l "    ja .Ldtac_p1_next";
+  l {|    movzx eax, byte ptr [rbx+9]
+    shl eax, 16
+    movzx ecx, byte ptr [rbx+10]
+    shl ecx, 8
+    or eax, ecx
+    movzx ecx, byte ptr [rbx+11]
+    or eax, ecx
+    lea rcx, [r13+12]
+    add rcx, rax
+    cmp rcx, [rbp+592]
+    ja .Ldtac_p1_next|};
   f "    lea rdi, [rbp+%d]" w_ch;
   f "    lea rsi, [rbp+%d]" w_seen_ch;
   f "    lea rdx, [rbp+%d]" w_frag_ch;
-  l "    mov rcx, rbx";
-  l "    mov r8, 4096";
-  l "    call .Ldt_frag_add";
-  l "    test eax, eax";
-  l "    js .Ldtac_fail";
-  l "    jz .Ldtac_p1_hs_next";
+  l {|    mov rcx, rbx
+    mov r8, 4096
+    call .Ldt_frag_add
+    test eax, eax
+    js .Ldtac_fail
+    jz .Ldtac_p1_hs_next|};
   f "    mov rax, [rbp+%d]" (w_frag_ch + 16);
   f "    mov [rbp+%d], rax" w_ch_len;
-  l "    jmp .Ldtac_parse_ch";
-  l ".Ldtac_p1_hs_next:";
-  l "    movzx eax, byte ptr [rbx+9]";
-  l "    shl eax, 16";
-  l "    movzx ecx, byte ptr [rbx+10]";
-  l "    shl ecx, 8";
-  l "    or eax, ecx";
-  l "    movzx ecx, byte ptr [rbx+11]";
-  l "    or eax, ecx";
-  l "    lea r13, [r13+rax+12]";
-  l "    jmp .Ldtac_p1_hs";
-  l ".Ldtac_p1_next:";
-  l "    mov rax, [rbp+592]";
-  l "    lea r12, [r12+rax+13]";
-  l "    jmp .Ldtac_p1_rec";
+  l {|    jmp .Ldtac_parse_ch
+.Ldtac_p1_hs_next:
+    movzx eax, byte ptr [rbx+9]
+    shl eax, 16
+    movzx ecx, byte ptr [rbx+10]
+    shl ecx, 8
+    or eax, ecx
+    movzx ecx, byte ptr [rbx+11]
+    or eax, ecx
+    lea r13, [r13+rax+12]
+    jmp .Ldtac_p1_hs
+.Ldtac_p1_next:
+    mov rax, [rbp+592]
+    lea r12, [r12+rax+13]
+    jmp .Ldtac_p1_rec|};
   (* parse CH in w_ch, len w_ch_len; r14=pos *)
   l ".Ldtac_parse_ch:";
   f "    cmp qword ptr [rbp+%d], 34" w_ch_len;
   l "    jb .Ldtac_fail";
   f "    lea rbx, [rbp+%d]" w_ch;
-  l "    cmp byte ptr [rbx], 0xfe";
-  l "    jne .Ldtac_fail";
-  l "    movzx eax, byte ptr [rbx+1]";
-  l "    cmp eax, 0xfd";
-  l "    je .Ldtac_ch_ver";
-  l "    cmp eax, 0xff";
-  l "    jne .Ldtac_fail";
-  l ".Ldtac_ch_ver:";
+  l {|    cmp byte ptr [rbx], 0xfe
+    jne .Ldtac_fail
+    movzx eax, byte ptr [rbx+1]
+    cmp eax, 0xfd
+    je .Ldtac_ch_ver
+    cmp eax, 0xff
+    jne .Ldtac_fail
+.Ldtac_ch_ver:|};
   f "    lea rdi, [rbp+%d]" w_crandom;
-  l "    lea rsi, [rbx+2]";
-  l "    mov edx, 32";
-  l "    call .Lt_memcpy";
-  l "    mov r14, 34";
+  l {|    lea rsi, [rbx+2]
+    mov edx, 32
+    call .Lt_memcpy
+    mov r14, 34|};
   (* session id vec8 *)
   l "    call .Ldtac_vec8";
   (* cookie vec8: record off/len *)
@@ -3257,37 +3257,37 @@ let emit_dtls_server_asm e =
   f "    mov qword ptr [rbp+%d], 0" w_grp_len;
   (* extensions optional *)
   f "    mov rax, [rbp+%d]" w_ch_len;
-  l "    lea rcx, [r14+2]";
-  l "    cmp rcx, rax";
-  l "    ja .Ldtac_cookie";
-  l "    call .Ldtac_u16_at";
-  l "    lea r15, [r14+2]";
-  l "    add r15, rax";
+  l {|    lea rcx, [r14+2]
+    cmp rcx, rax
+    ja .Ldtac_cookie
+    call .Ldtac_u16_at
+    lea r15, [r14+2]
+    add r15, rax|};
   f "    cmp r15, [rbp+%d]" w_ch_len;
   l "    jbe .Ldtac_ext";
   f "    mov r15, [rbp+%d]" w_ch_len;
-  l ".Ldtac_ext:";
-  l "    add r14, 2";
-  l ".Ldtac_ext_loop:";
-  l "    lea rax, [r14+4]";
-  l "    cmp rax, r15";
-  l "    ja .Ldtac_cookie";
-  l "    call .Ldtac_u16_at";
-  l "    mov [rbp+592], rax";
-  l "    add r14, 2";
-  l "    call .Ldtac_u16_at";
-  l "    mov [rbp+600], rax";
-  l "    add r14, 2";
-  l "    mov rax, r14";
-  l "    add rax, [rbp+600]";
-  l "    cmp rax, r15";
-  l "    ja .Ldtac_fail";
-  l "    cmp qword ptr [rbp+592], 13";
-  l "    je .Ldtac_ext_sig";
-  l "    cmp qword ptr [rbp+592], 10";
-  l "    je .Ldtac_ext_grp";
-  l "    jmp .Ldtac_ext_next";
-  l ".Ldtac_ext_sig:";
+  l {|.Ldtac_ext:
+    add r14, 2
+.Ldtac_ext_loop:
+    lea rax, [r14+4]
+    cmp rax, r15
+    ja .Ldtac_cookie
+    call .Ldtac_u16_at
+    mov [rbp+592], rax
+    add r14, 2
+    call .Ldtac_u16_at
+    mov [rbp+600], rax
+    add r14, 2
+    mov rax, r14
+    add rax, [rbp+600]
+    cmp rax, r15
+    ja .Ldtac_fail
+    cmp qword ptr [rbp+592], 13
+    je .Ldtac_ext_sig
+    cmp qword ptr [rbp+592], 10
+    je .Ldtac_ext_grp
+    jmp .Ldtac_ext_next
+.Ldtac_ext_sig:|};
   f "    mov [rbp+%d], r14" w_sig_off;
   l "    mov rax, [rbp+600]";
   f "    mov [rbp+%d], rax" w_sig_len;
@@ -3322,10 +3322,10 @@ let emit_dtls_server_asm e =
   f "    lea rsi, [rbp+%d]" w_ch;
   f "    add rsi, [rbp+%d]" w_cookie_off;
   f "    lea rdi, [rbp+%d]" (sc_tmp + 64);
-  l "    mov ecx, 32";
-  l "    cld";
-  l "    repe cmpsb";
-  l "    jne .Ldtac_hvr";
+  l {|    mov ecx, 32
+    cld
+    repe cmpsb
+    jne .Ldtac_hvr|};
   f "    mov qword ptr [rbp+%d], 1" w_ch_ok;
   l "    jmp .Ldtac_p1";
   (* HelloVerifyRequest *)
@@ -3347,57 +3347,57 @@ let emit_dtls_server_asm e =
   l "    call .Lt_hmac";
   (* record at sc_tmp+256: 22 feff epoch0 seq, hs type3 seq0, body fe fd 32 cookie *)
   f "    lea rbx, [rbp+%d]" (sc_tmp + 256);
-  l "    mov byte ptr [rbx], 22";
-  l "    mov byte ptr [rbx+1], 0xfe";
-  l "    mov byte ptr [rbx+2], 0xff";
-  l "    mov byte ptr [rbx+3], 0";
-  l "    mov byte ptr [rbx+4], 0";
+  l {|    mov byte ptr [rbx], 22
+    mov byte ptr [rbx+1], 0xfe
+    mov byte ptr [rbx+2], 0xff
+    mov byte ptr [rbx+3], 0
+    mov byte ptr [rbx+4], 0|};
   f "    mov rax, [rbp+%d]" w_seq0;
   f "    inc qword ptr [rbp+%d]" w_seq0;
-  l "    mov [rbx+10], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+9], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+8], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+7], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+6], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+5], al";
-  l "    mov byte ptr [rbx+11], 0";
-  l "    mov byte ptr [rbx+12], 47";
-  l "    mov byte ptr [rbx+13], 3";
-  l "    mov byte ptr [rbx+14], 0";
-  l "    mov byte ptr [rbx+15], 0";
-  l "    mov byte ptr [rbx+16], 35";
-  l "    mov byte ptr [rbx+17], 0";
-  l "    mov byte ptr [rbx+18], 0";
-  l "    mov byte ptr [rbx+19], 0";
-  l "    mov byte ptr [rbx+20], 0";
-  l "    mov byte ptr [rbx+21], 0";
-  l "    mov byte ptr [rbx+22], 0";
-  l "    mov byte ptr [rbx+23], 0";
-  l "    mov byte ptr [rbx+24], 35";
-  l "    mov byte ptr [rbx+25], 0xfe";
-  l "    mov byte ptr [rbx+26], 0xfd";
-  l "    mov byte ptr [rbx+27], 32";
-  l "    lea rdi, [rbx+28]";
+  l {|    mov [rbx+10], al
+    shr rax, 8
+    mov [rbx+9], al
+    shr rax, 8
+    mov [rbx+8], al
+    shr rax, 8
+    mov [rbx+7], al
+    shr rax, 8
+    mov [rbx+6], al
+    shr rax, 8
+    mov [rbx+5], al
+    mov byte ptr [rbx+11], 0
+    mov byte ptr [rbx+12], 47
+    mov byte ptr [rbx+13], 3
+    mov byte ptr [rbx+14], 0
+    mov byte ptr [rbx+15], 0
+    mov byte ptr [rbx+16], 35
+    mov byte ptr [rbx+17], 0
+    mov byte ptr [rbx+18], 0
+    mov byte ptr [rbx+19], 0
+    mov byte ptr [rbx+20], 0
+    mov byte ptr [rbx+21], 0
+    mov byte ptr [rbx+22], 0
+    mov byte ptr [rbx+23], 0
+    mov byte ptr [rbx+24], 35
+    mov byte ptr [rbx+25], 0xfe
+    mov byte ptr [rbx+26], 0xfd
+    mov byte ptr [rbx+27], 32
+    lea rdi, [rbx+28]|};
   f "    lea rsi, [rbp+%d]" (sc_tmp + 128);
   l "    mov edx, 32";
   l "    call .Lt_memcpy";
   l "    mov rdi, rbp";
   f "    lea rsi, [rbp+%d]" (sc_tmp + 256);
-  l "    mov edx, 60";
-  l "    call .Ldt_send_ws";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_fail";
-  l "    jmp .Ldtac_p1";
+  l {|    mov edx, 60
+    call .Ldt_send_ws
+    test eax, eax
+    jnz .Ldtac_fail
+    jmp .Ldtac_p1|};
   (* parse helpers: r14=pos in w_ch; fail jumps .Ldtac_fail (rbp frame) *)
-  l ".Ldtac_vec8:";
-  l "    call .Ldtac_vec8_len";
-  l "    ret";
-  l ".Ldtac_vec8_len:";
+  l {|.Ldtac_vec8:
+    call .Ldtac_vec8_len
+    ret
+.Ldtac_vec8_len:|};
   f "    cmp r14, [rbp+%d]" w_ch_len;
   l "    jae .Ldtac_fail";
   f "    lea rax, [rbp+%d]" w_ch;
@@ -3405,22 +3405,22 @@ let emit_dtls_server_asm e =
   l "    lea rcx, [r14+1]";
   l "    add rcx, rax";
   f "    cmp rcx, [rbp+%d]" w_ch_len;
-  l "    ja .Ldtac_fail";
-  l "    mov r14, rcx";
-  l "    ret";
-  l ".Ldtac_vec16_len:";
+  l {|    ja .Ldtac_fail
+    mov r14, rcx
+    ret
+.Ldtac_vec16_len:|};
   f "    mov rax, [rbp+%d]" w_ch_len;
-  l "    lea rcx, [r14+2]";
-  l "    cmp rcx, rax";
-  l "    ja .Ldtac_fail";
-  l "    call .Ldtac_u16_at";
-  l "    lea rcx, [r14+2]";
-  l "    add rcx, rax";
+  l {|    lea rcx, [r14+2]
+    cmp rcx, rax
+    ja .Ldtac_fail
+    call .Ldtac_u16_at
+    lea rcx, [r14+2]
+    add rcx, rax|};
   f "    cmp rcx, [rbp+%d]" w_ch_len;
-  l "    ja .Ldtac_fail";
-  l "    mov r14, rcx";
-  l "    ret";
-  l ".Ldtac_u16_at:";
+  l {|    ja .Ldtac_fail
+    mov r14, rcx
+    ret
+.Ldtac_u16_at:|};
   f "    lea rax, [rbp+%d]" w_ch;
   l "    movzx eax, byte ptr [rax+r14]";
   l "    shl eax, 8";
@@ -3435,77 +3435,77 @@ let emit_dtls_server_asm e =
   l "    je .Ldtac_grp_ok";
   f "    mov r14, [rbp+%d]" w_grp_off;
   f "    mov r15, [rbp+%d]" w_grp_len;
-  l "    cmp r15, 2";
-  l "    jb .Ldtac_fail";
-  l "    call .Ldtac_u16_at";
-  l "    lea rcx, [rax+2]";
-  l "    cmp rcx, r15";
-  l "    ja .Ldtac_grp_cap";
-  l "    mov r15, rcx";
-  l ".Ldtac_grp_cap:";
-  l "    add r14, 2";
-  l "    xor r12d, r12d";
-  l ".Ldtac_grp_loop:";
+  l {|    cmp r15, 2
+    jb .Ldtac_fail
+    call .Ldtac_u16_at
+    lea rcx, [rax+2]
+    cmp rcx, r15
+    ja .Ldtac_grp_cap
+    mov r15, rcx
+.Ldtac_grp_cap:
+    add r14, 2
+    xor r12d, r12d
+.Ldtac_grp_loop:|};
   f "    mov rax, [rbp+%d]" w_grp_off;
-  l "    add rax, r15";
-  l "    lea rcx, [r14+2]";
-  l "    cmp rcx, rax";
-  l "    ja .Ldtac_grp_done";
-  l "    call .Ldtac_u16_at";
-  l "    cmp eax, 0x0017";
-  l "    je .Ldtac_grp_found";
-  l "    add r14, 2";
-  l "    jmp .Ldtac_grp_loop";
-  l ".Ldtac_grp_found:";
-  l "    mov r12, 1";
-  l ".Ldtac_grp_done:";
-  l "    test r12, r12";
-  l "    jz .Ldtac_fail";
-  l ".Ldtac_grp_ok:";
+  l {|    add rax, r15
+    lea rcx, [r14+2]
+    cmp rcx, rax
+    ja .Ldtac_grp_done
+    call .Ldtac_u16_at
+    cmp eax, 0x0017
+    je .Ldtac_grp_found
+    add r14, 2
+    jmp .Ldtac_grp_loop
+.Ldtac_grp_found:
+    mov r12, 1
+.Ldtac_grp_done:
+    test r12, r12
+    jz .Ldtac_fail
+.Ldtac_grp_ok:|};
   (* cipher + sigalg by key kind; sigalg fallbacks at rbp+632/640
      (server preference base > alt1 > alt2, interp parity) *)
   l "    mov qword ptr [rbp+632], 0";
   l "    mov qword ptr [rbp+640], 0";
   f "    mov rax, [rbp+%d]" w_ctx;
-  l "    mov rax, [rax+72]";
-  l "    cmp rax, 1";
-  l "    je .Ldtac_rsa";
-  l "    cmp rax, 2";
-  l "    je .Ldtac_pss";
-  l "    cmp rax, 3";
-  l "    je .Ldtac_ec";
-  l "    cmp rax, 4";
-  l "    je .Ldtac_ec384";
-  l "    cmp rax, 5";
-  l "    je .Ldtac_ed";
-  l "    jmp .Ldtac_fail";
-  l ".Ldtac_rsa:";
-  l "    mov qword ptr [rbp+592], 0xc02f";
-  l "    mov qword ptr [rbp+600], 0xc030";
+  l {|    mov rax, [rax+72]
+    cmp rax, 1
+    je .Ldtac_rsa
+    cmp rax, 2
+    je .Ldtac_pss
+    cmp rax, 3
+    je .Ldtac_ec
+    cmp rax, 4
+    je .Ldtac_ec384
+    cmp rax, 5
+    je .Ldtac_ed
+    jmp .Ldtac_fail
+.Ldtac_rsa:
+    mov qword ptr [rbp+592], 0xc02f
+    mov qword ptr [rbp+600], 0xc030|};
   f "    mov qword ptr [rbp+%d], 0x0401" w_sigalg;
-  l "    mov qword ptr [rbp+632], 0x0501";
-  l "    mov qword ptr [rbp+640], 0x0601";
-  l "    jmp .Ldtac_cipher";
-  l ".Ldtac_pss:";
-  l "    mov qword ptr [rbp+592], 0xc02f";
-  l "    mov qword ptr [rbp+600], 0xc030";
+  l {|    mov qword ptr [rbp+632], 0x0501
+    mov qword ptr [rbp+640], 0x0601
+    jmp .Ldtac_cipher
+.Ldtac_pss:
+    mov qword ptr [rbp+592], 0xc02f
+    mov qword ptr [rbp+600], 0xc030|};
   f "    mov qword ptr [rbp+%d], 0x0809" w_sigalg;
-  l "    mov qword ptr [rbp+632], 0x080a";
-  l "    mov qword ptr [rbp+640], 0x080b";
-  l "    jmp .Ldtac_cipher";
-  l ".Ldtac_ec:";
-  l "    mov qword ptr [rbp+592], 0xc02b";
-  l "    mov qword ptr [rbp+600], 0xc02c";
+  l {|    mov qword ptr [rbp+632], 0x080a
+    mov qword ptr [rbp+640], 0x080b
+    jmp .Ldtac_cipher
+.Ldtac_ec:
+    mov qword ptr [rbp+592], 0xc02b
+    mov qword ptr [rbp+600], 0xc02c|};
   f "    mov qword ptr [rbp+%d], 0x0403" w_sigalg;
-  l "    jmp .Ldtac_cipher";
-  l ".Ldtac_ec384:";
-  l "    mov qword ptr [rbp+592], 0xc02b";
-  l "    mov qword ptr [rbp+600], 0xc02c";
+  l {|    jmp .Ldtac_cipher
+.Ldtac_ec384:
+    mov qword ptr [rbp+592], 0xc02b
+    mov qword ptr [rbp+600], 0xc02c|};
   f "    mov qword ptr [rbp+%d], 0x0503" w_sigalg;
-  l "    jmp .Ldtac_cipher";
-  l ".Ldtac_ed:";
-  l "    mov qword ptr [rbp+592], 0xc02b";
-  l "    mov qword ptr [rbp+600], 0xc02c";
+  l {|    jmp .Ldtac_cipher
+.Ldtac_ed:
+    mov qword ptr [rbp+592], 0xc02b
+    mov qword ptr [rbp+600], 0xc02c|};
   f "    mov qword ptr [rbp+%d], 0x0807" w_sigalg;
   l ".Ldtac_cipher:";
   (* scan ciphers preferring AES-128/SHA256 suite (interp parity);
@@ -3515,22 +3515,22 @@ let emit_dtls_server_asm e =
   l ".Ldtac_ciph_pass:";
   f "    mov r14, [rbp+%d]" w_ciphers_off;
   f "    mov rax, [rbp+%d]" w_ciphers_len;
-  l "    lea r15, [r14+rax]";
-  l ".Ldtac_ciph_loop:";
-  l "    lea rax, [r14+2]";
-  l "    cmp rax, r15";
-  l "    ja .Ldtac_ciph_done";
-  l "    call .Ldtac_u16_at";
-  l "    cmp qword ptr [rbp+616], 0";
-  l "    jne .Ldtac_ciph_try256";
-  l "    cmp rax, [rbp+592]";
-  l "    je .Ldtac_ciph_128";
-  l "    jmp .Ldtac_ciph_next";
-  l ".Ldtac_ciph_try256:";
-  l "    cmp rax, [rbp+600]";
-  l "    je .Ldtac_ciph_256";
-  l "    jmp .Ldtac_ciph_next";
-  l ".Ldtac_ciph_128:";
+  l {|    lea r15, [r14+rax]
+.Ldtac_ciph_loop:
+    lea rax, [r14+2]
+    cmp rax, r15
+    ja .Ldtac_ciph_done
+    call .Ldtac_u16_at
+    cmp qword ptr [rbp+616], 0
+    jne .Ldtac_ciph_try256
+    cmp rax, [rbp+592]
+    je .Ldtac_ciph_128
+    jmp .Ldtac_ciph_next
+.Ldtac_ciph_try256:
+    cmp rax, [rbp+600]
+    je .Ldtac_ciph_256
+    jmp .Ldtac_ciph_next
+.Ldtac_ciph_128:|};
   f "    cmp qword ptr [rbp+%d], 0" w_cipher;
   l "    jne .Ldtac_ciph_next";
   l "    mov rax, [rbp+592]";
@@ -3545,17 +3545,17 @@ let emit_dtls_server_asm e =
   f "    mov [rbp+%d], rax" w_cipher;
   f "    mov qword ptr [rbp+%d], 32" w_key_len;
   f "    mov qword ptr [rbp+%d], 48" w_hash_len;
-  l ".Ldtac_ciph_next:";
-  l "    add r14, 2";
-  l "    jmp .Ldtac_ciph_loop";
-  l ".Ldtac_ciph_done:";
+  l {|.Ldtac_ciph_next:
+    add r14, 2
+    jmp .Ldtac_ciph_loop
+.Ldtac_ciph_done:|};
   f "    cmp qword ptr [rbp+%d], 0" w_cipher;
-  l "    jne .Ldtac_ciph_ok";
-  l "    cmp qword ptr [rbp+616], 0";
-  l "    jne .Ldtac_fail";
-  l "    mov qword ptr [rbp+616], 1";
-  l "    jmp .Ldtac_ciph_pass";
-  l ".Ldtac_ciph_ok:";
+  l {|    jne .Ldtac_ciph_ok
+    cmp qword ptr [rbp+616], 0
+    jne .Ldtac_fail
+    mov qword ptr [rbp+616], 1
+    jmp .Ldtac_ciph_pass
+.Ldtac_ciph_ok:|};
   (* sigalgs check if present: base hit r12, alt hits rbp+648/656 *)
   l "    mov qword ptr [rbp+648], 0";
   l "    mov qword ptr [rbp+656], 0";
@@ -3563,63 +3563,63 @@ let emit_dtls_server_asm e =
   l "    je .Ldtac_sig_ok";
   f "    mov r14, [rbp+%d]" w_sig_off;
   f "    mov r15, [rbp+%d]" w_sig_len;
-  l "    cmp r15, 2";
-  l "    jb .Ldtac_fail";
-  l "    call .Ldtac_u16_at";
-  l "    lea rcx, [rax+2]";
-  l "    cmp rcx, r15";
-  l "    ja .Ldtac_sig_cap";
-  l "    mov r15, rcx";
-  l ".Ldtac_sig_cap:";
-  l "    add r14, 2";
-  l "    xor r12d, r12d";
-  l ".Ldtac_sig_loop:";
+  l {|    cmp r15, 2
+    jb .Ldtac_fail
+    call .Ldtac_u16_at
+    lea rcx, [rax+2]
+    cmp rcx, r15
+    ja .Ldtac_sig_cap
+    mov r15, rcx
+.Ldtac_sig_cap:
+    add r14, 2
+    xor r12d, r12d
+.Ldtac_sig_loop:|};
   f "    mov rax, [rbp+%d]" w_sig_off;
-  l "    add rax, r15";
-  l "    lea rcx, [r14+2]";
-  l "    cmp rcx, rax";
-  l "    ja .Ldtac_sig_done";
-  l "    call .Ldtac_u16_at";
+  l {|    add rax, r15
+    lea rcx, [r14+2]
+    cmp rcx, rax
+    ja .Ldtac_sig_done
+    call .Ldtac_u16_at|};
   f "    cmp rax, [rbp+%d]" w_sigalg;
-  l "    jne .Ldtac_sig_alt1";
-  l "    mov r12, 1";
-  l "    jmp .Ldtac_sig_next";
-  l ".Ldtac_sig_alt1:";
-  l "    cmp rax, [rbp+632]";
-  l "    jne .Ldtac_sig_alt2";
-  l "    mov qword ptr [rbp+648], 1";
-  l "    jmp .Ldtac_sig_next";
-  l ".Ldtac_sig_alt2:";
-  l "    cmp rax, [rbp+640]";
-  l "    jne .Ldtac_sig_next";
-  l "    mov qword ptr [rbp+656], 1";
-  l ".Ldtac_sig_next:";
-  l "    add r14, 2";
-  l "    jmp .Ldtac_sig_loop";
-  l ".Ldtac_sig_done:";
-  l "    test r12, r12";
-  l "    jnz .Ldtac_sig_ok";
-  l "    cmp qword ptr [rbp+648], 0";
-  l "    je .Ldtac_sig_try2";
-  l "    cmp qword ptr [rbp+632], 0";
-  l "    je .Ldtac_sig_try2";
-  l "    mov rax, [rbp+632]";
+  l {|    jne .Ldtac_sig_alt1
+    mov r12, 1
+    jmp .Ldtac_sig_next
+.Ldtac_sig_alt1:
+    cmp rax, [rbp+632]
+    jne .Ldtac_sig_alt2
+    mov qword ptr [rbp+648], 1
+    jmp .Ldtac_sig_next
+.Ldtac_sig_alt2:
+    cmp rax, [rbp+640]
+    jne .Ldtac_sig_next
+    mov qword ptr [rbp+656], 1
+.Ldtac_sig_next:
+    add r14, 2
+    jmp .Ldtac_sig_loop
+.Ldtac_sig_done:
+    test r12, r12
+    jnz .Ldtac_sig_ok
+    cmp qword ptr [rbp+648], 0
+    je .Ldtac_sig_try2
+    cmp qword ptr [rbp+632], 0
+    je .Ldtac_sig_try2
+    mov rax, [rbp+632]|};
   f "    mov [rbp+%d], rax" w_sigalg;
-  l "    jmp .Ldtac_sig_ok";
-  l ".Ldtac_sig_try2:";
-  l "    cmp qword ptr [rbp+656], 0";
-  l "    je .Ldtac_fail";
-  l "    cmp qword ptr [rbp+640], 0";
-  l "    je .Ldtac_fail";
-  l "    mov rax, [rbp+640]";
+  l {|    jmp .Ldtac_sig_ok
+.Ldtac_sig_try2:
+    cmp qword ptr [rbp+656], 0
+    je .Ldtac_fail
+    cmp qword ptr [rbp+640], 0
+    je .Ldtac_fail
+    mov rax, [rbp+640]|};
   f "    mov [rbp+%d], rax" w_sigalg;
   l ".Ldtac_sig_ok:";
   (* server random + ephemeral *)
   f "    lea rdi, [rbp+%d]" w_srandom;
-  l "    mov esi, 32";
-  l "    call .Lt_rand";
-  l "    mov qword ptr [rbp+592], 0";
-  l ".Ldtac_eph:";
+  l {|    mov esi, 32
+    call .Lt_rand
+    mov qword ptr [rbp+592], 0
+.Ldtac_eph:|};
   f "    lea rdi, [rbp+%d]" w_eph_priv;
   l "    mov esi, 32";
   l "    call .Lt_rand";
@@ -3632,16 +3632,16 @@ let emit_dtls_server_asm e =
   f "    or rax, [rbp+%d]" (sc_tmp + 24);
   l "    jz .Ldtac_eph_retry";
   f "    lea rdi, [rbp+%d]" sc_tmp;
-  l "    lea rsi, [rip+.Lp_n]";
-  l "    call .Lp_cmp";
-  l "    test rax, rax";
-  l "    js .Ldtac_eph_ok";
-  l ".Ldtac_eph_retry:";
-  l "    inc qword ptr [rbp+592]";
-  l "    cmp qword ptr [rbp+592], 100";
-  l "    ja .Ldtac_fail";
-  l "    jmp .Ldtac_eph";
-  l ".Ldtac_eph_ok:";
+  l {|    lea rsi, [rip+.Lp_n]
+    call .Lp_cmp
+    test rax, rax
+    js .Ldtac_eph_ok
+.Ldtac_eph_retry:
+    inc qword ptr [rbp+592]
+    cmp qword ptr [rbp+592], 100
+    ja .Ldtac_fail
+    jmp .Ldtac_eph
+.Ldtac_eph_ok:|};
   f "    lea rdi, [rbp+%d]" (sc_tmp + 64);
   f "    lea rsi, [rbp+%d]" sc_tmp;
   l "    lea rdx, [rip+.Lp_g]";
@@ -3656,17 +3656,17 @@ let emit_dtls_server_asm e =
   l "    mov esi, 1";
   l "    mov edx, 1";
   f "    mov rcx, [rbp+%d]" w_ch_len;
-  l "    mov r8, 1";
-  l "    call .Ldt_hs_hdr";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_fail";
-  l "    mov rdi, rbp";
+  l {|    mov r8, 1
+    call .Ldt_hs_hdr
+    test eax, eax
+    jnz .Ldtac_fail
+    mov rdi, rbp|};
   f "    lea rsi, [rbp+%d]" w_ch;
   f "    mov rdx, [rbp+%d]" w_ch_len;
-  l "    mov r8, 1";
-  l "    call .Ldt_put";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_fail";
+  l {|    mov r8, 1
+    call .Ldt_put
+    test eax, eax
+    jnz .Ldtac_fail|};
   (* SH body at sc_tmp+256, len 49 *)
   f "    lea rbx, [rbp+%d]" (sc_tmp + 256);
   l "    mov byte ptr [rbx], 0xfe";
@@ -3677,150 +3677,150 @@ let emit_dtls_server_asm e =
   l "    call .Lt_memcpy";
   l "    mov byte ptr [rbx+34], 0";
   f "    mov rax, [rbp+%d]" w_cipher;
-  l "    mov [rbx+36], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+35], al";
-  l "    mov byte ptr [rbx+37], 0";
-  l "    mov byte ptr [rbx+38], 0";
-  l "    mov byte ptr [rbx+39], 11";
-  l "    mov byte ptr [rbx+40], 0xff";
-  l "    mov byte ptr [rbx+41], 0x01";
-  l "    mov byte ptr [rbx+42], 0";
-  l "    mov byte ptr [rbx+43], 1";
-  l "    mov byte ptr [rbx+44], 0";
-  l "    mov byte ptr [rbx+45], 0";
-  l "    mov byte ptr [rbx+46], 0x0b";
-  l "    mov byte ptr [rbx+47], 0";
-  l "    mov byte ptr [rbx+48], 2";
-  l "    mov byte ptr [rbx+49], 1";
-  l "    mov byte ptr [rbx+50], 0";
+  l {|    mov [rbx+36], al
+    shr rax, 8
+    mov [rbx+35], al
+    mov byte ptr [rbx+37], 0
+    mov byte ptr [rbx+38], 0
+    mov byte ptr [rbx+39], 11
+    mov byte ptr [rbx+40], 0xff
+    mov byte ptr [rbx+41], 0x01
+    mov byte ptr [rbx+42], 0
+    mov byte ptr [rbx+43], 1
+    mov byte ptr [rbx+44], 0
+    mov byte ptr [rbx+45], 0
+    mov byte ptr [rbx+46], 0x0b
+    mov byte ptr [rbx+47], 0
+    mov byte ptr [rbx+48], 2
+    mov byte ptr [rbx+49], 1
+    mov byte ptr [rbx+50], 0|};
   (* append SH record seq1 + transcript *)
   l "    mov rdi, rbp";
   l "    mov esi, 22";
   l "    xor edx, edx";
   f "    mov rcx, [rbp+%d]" w_seq0;
   f "    inc qword ptr [rbp+%d]" w_seq0;
-  l "    mov r8, 63";
-  l "    call .Ldt_rec_hdr";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_fail";
-  l "    mov rdi, rbp";
-  l "    mov esi, 2";
-  l "    mov edx, 1";
-  l "    mov ecx, 51";
-  l "    xor r8d, r8d";
-  l "    call .Ldt_hs_hdr";
-  l "    mov rdi, rbp";
+  l {|    mov r8, 63
+    call .Ldt_rec_hdr
+    test eax, eax
+    jnz .Ldtac_fail
+    mov rdi, rbp
+    mov esi, 2
+    mov edx, 1
+    mov ecx, 51
+    xor r8d, r8d
+    call .Ldt_hs_hdr
+    mov rdi, rbp|};
   f "    lea rsi, [rbp+%d]" (sc_tmp + 256);
-  l "    mov edx, 51";
-  l "    xor r8d, r8d";
-  l "    call .Ldt_put";
-  l "    mov rdi, rbp";
-  l "    mov esi, 2";
-  l "    mov edx, 1";
-  l "    mov ecx, 51";
-  l "    mov r8, 1";
-  l "    call .Ldt_hs_hdr";
-  l "    mov rdi, rbp";
+  l {|    mov edx, 51
+    xor r8d, r8d
+    call .Ldt_put
+    mov rdi, rbp
+    mov esi, 2
+    mov edx, 1
+    mov ecx, 51
+    mov r8, 1
+    call .Ldt_hs_hdr
+    mov rdi, rbp|};
   f "    lea rsi, [rbp+%d]" (sc_tmp + 256);
   l "    mov edx, 51";
   l "    mov r8, 1";
   l "    call .Ldt_put";
   (* cert body at sc_cert: u24 total, entries u24+der (full chain) *)
   f "    mov rax, [rbp+%d]" w_ctx;
-  l "    mov r12, [rax+96]";
-  l "    cmp r12, 16";
-  l "    jbe .Ldtac_chain_n";
-  l "    mov r12, 16";
-  l ".Ldtac_chain_n:";
-  l "    test r12, r12";
-  l "    jz .Ldtac_fail";
-  l "    mov qword ptr [rbp+592], 0";
-  l "    mov qword ptr [rbp+600], 3";
-  l ".Ldtac_cert_loop:";
-  l "    mov rax, [rbp+592]";
-  l "    cmp rax, r12";
-  l "    jae .Ldtac_cert_done";
-  l "    shl rax, 4";
+  l {|    mov r12, [rax+96]
+    cmp r12, 16
+    jbe .Ldtac_chain_n
+    mov r12, 16
+.Ldtac_chain_n:
+    test r12, r12
+    jz .Ldtac_fail
+    mov qword ptr [rbp+592], 0
+    mov qword ptr [rbp+600], 3
+.Ldtac_cert_loop:
+    mov rax, [rbp+592]
+    cmp rax, r12
+    jae .Ldtac_cert_done
+    shl rax, 4|};
   f "    mov rcx, [rbp+%d]" w_ctx;
-  l "    mov rcx, [rcx+104]";
-  l "    lea rcx, [rcx+rax]";
-  l "    mov rax, [rcx]";
-  l "    mov [rbp+608], rax";
-  l "    mov rax, [rcx+8]";
-  l "    mov [rbp+616], rax";
-  l "    add rax, [rbp+600]";
-  l "    add rax, 3";
-  l "    cmp rax, 8192";
-  l "    ja .Ldtac_fail";
+  l {|    mov rcx, [rcx+104]
+    lea rcx, [rcx+rax]
+    mov rax, [rcx]
+    mov [rbp+608], rax
+    mov rax, [rcx+8]
+    mov [rbp+616], rax
+    add rax, [rbp+600]
+    add rax, 3
+    cmp rax, 8192
+    ja .Ldtac_fail|};
   f "    lea rbx, [rbp+%d]" sc_cert;
-  l "    add rbx, [rbp+600]";
-  l "    mov rax, [rbp+616]";
-  l "    mov [rbx+2], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+1], al";
-  l "    shr rax, 8";
-  l "    mov [rbx], al";
-  l "    lea rdi, [rbx+3]";
-  l "    mov rsi, [rbp+608]";
-  l "    mov rdx, [rbp+616]";
-  l "    call .Lt_memcpy";
-  l "    mov rax, [rbp+616]";
-  l "    add rax, 3";
-  l "    add [rbp+600], rax";
-  l "    inc qword ptr [rbp+592]";
-  l "    jmp .Ldtac_cert_loop";
-  l ".Ldtac_cert_done:";
+  l {|    add rbx, [rbp+600]
+    mov rax, [rbp+616]
+    mov [rbx+2], al
+    shr rax, 8
+    mov [rbx+1], al
+    shr rax, 8
+    mov [rbx], al
+    lea rdi, [rbx+3]
+    mov rsi, [rbp+608]
+    mov rdx, [rbp+616]
+    call .Lt_memcpy
+    mov rax, [rbp+616]
+    add rax, 3
+    add [rbp+600], rax
+    inc qword ptr [rbp+592]
+    jmp .Ldtac_cert_loop
+.Ldtac_cert_done:|};
   f "    lea rbx, [rbp+%d]" sc_cert;
-  l "    mov rax, [rbp+600]";
-  l "    sub rax, 3";
-  l "    mov [rbx+2], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+1], al";
-  l "    shr rax, 8";
-  l "    mov [rbx], al";
+  l {|    mov rax, [rbp+600]
+    sub rax, 3
+    mov [rbx+2], al
+    shr rax, 8
+    mov [rbx+1], al
+    shr rax, 8
+    mov [rbx], al|};
   (* append cert record seq2 *)
   l "    mov rdi, rbp";
   l "    mov esi, 22";
   l "    xor edx, edx";
   f "    mov rcx, [rbp+%d]" w_seq0;
   f "    inc qword ptr [rbp+%d]" w_seq0;
-  l "    mov r8, [rbp+600]";
-  l "    add r8, 12";
-  l "    call .Ldt_rec_hdr";
-  l "    mov rdi, rbp";
-  l "    mov esi, 11";
-  l "    mov edx, 2";
-  l "    mov rcx, [rbp+600]";
-  l "    xor r8d, r8d";
-  l "    call .Ldt_hs_hdr";
-  l "    mov rdi, rbp";
+  l {|    mov r8, [rbp+600]
+    add r8, 12
+    call .Ldt_rec_hdr
+    mov rdi, rbp
+    mov esi, 11
+    mov edx, 2
+    mov rcx, [rbp+600]
+    xor r8d, r8d
+    call .Ldt_hs_hdr
+    mov rdi, rbp|};
   f "    lea rsi, [rbp+%d]" sc_cert;
-  l "    mov rdx, [rbp+600]";
-  l "    xor r8d, r8d";
-  l "    call .Ldt_put";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_fail";
-  l "    mov rdi, rbp";
-  l "    mov esi, 11";
-  l "    mov edx, 2";
-  l "    mov rcx, [rbp+600]";
-  l "    mov r8, 1";
-  l "    call .Ldt_hs_hdr";
-  l "    mov rdi, rbp";
+  l {|    mov rdx, [rbp+600]
+    xor r8d, r8d
+    call .Ldt_put
+    test eax, eax
+    jnz .Ldtac_fail
+    mov rdi, rbp
+    mov esi, 11
+    mov edx, 2
+    mov rcx, [rbp+600]
+    mov r8, 1
+    call .Ldt_hs_hdr
+    mov rdi, rbp|};
   f "    lea rsi, [rbp+%d]" sc_cert;
-  l "    mov rdx, [rbp+600]";
-  l "    mov r8, 1";
-  l "    call .Ldt_put";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_fail";
+  l {|    mov rdx, [rbp+600]
+    mov r8, 1
+    call .Ldt_put
+    test eax, eax
+    jnz .Ldtac_fail|};
   (* SKE params at sc_ske: 03 0017 41 pub65 (69B) *)
   f "    lea rbx, [rbp+%d]" sc_ske;
-  l "    mov byte ptr [rbx], 3";
-  l "    mov byte ptr [rbx+1], 0";
-  l "    mov byte ptr [rbx+2], 0x17";
-  l "    mov byte ptr [rbx+3], 65";
-  l "    lea rdi, [rbx+4]";
+  l {|    mov byte ptr [rbx], 3
+    mov byte ptr [rbx+1], 0
+    mov byte ptr [rbx+2], 0x17
+    mov byte ptr [rbx+3], 65
+    lea rdi, [rbx+4]|};
   f "    lea rsi, [rbp+%d]" w_eph_pub;
   l "    mov edx, 65";
   l "    call .Lt_memcpy";
@@ -3838,30 +3838,30 @@ let emit_dtls_server_asm e =
   l "    mov edx, 69";
   l "    call .Lt_memcpy";
   f "    mov rax, [rbp+%d]" w_ctx;
-  l "    cmp qword ptr [rax+72], 1";
-  l "    je .Ldtac_sign_rsa";
-  l "    cmp qword ptr [rax+72], 2";
-  l "    je .Ldtac_sign_pss";
-  l "    cmp qword ptr [rax+72], 4";
-  l "    je .Ldtac_sign_ec384";
-  l "    cmp qword ptr [rax+72], 5";
-  l "    je .Ldtac_sign_ed";
+  l {|    cmp qword ptr [rax+72], 1
+    je .Ldtac_sign_rsa
+    cmp qword ptr [rax+72], 2
+    je .Ldtac_sign_pss
+    cmp qword ptr [rax+72], 4
+    je .Ldtac_sign_ec384
+    cmp qword ptr [rax+72], 5
+    je .Ldtac_sign_ed|};
   (* ECDSA P-256 sign *)
   f "    lea rdi, [rbp+%d]" sc_tmp;
   l "    xor esi, esi";
   l "    mov edx, 32";
   l "    call .Lt_memset";
   f "    mov rax, [rbp+%d]" w_ctx;
-  l "    mov rcx, [rax+280]";
-  l "    cmp rcx, 32";
-  l "    ja .Ldtac_fail";
-  l "    test rcx, rcx";
-  l "    jz .Ldtac_fail";
+  l {|    mov rcx, [rax+280]
+    cmp rcx, 32
+    ja .Ldtac_fail
+    test rcx, rcx
+    jz .Ldtac_fail|};
   f "    lea rdi, [rbp+%d]" (sc_tmp + 32);
-  l "    sub rdi, rcx";
-  l "    mov rsi, [rax+272]";
-  l "    mov rdx, rcx";
-  l "    call .Lt_memcpy";
+  l {|    sub rdi, rcx
+    mov rsi, [rax+272]
+    mov rdx, rcx
+    call .Lt_memcpy|};
   f "    lea rdi, [rbp+%d]" sc_tmp;
   f "    lea rsi, [rbp+%d]" sc_sign;
   l "    mov edx, 133";
@@ -3879,17 +3879,17 @@ let emit_dtls_server_asm e =
   l "    call .Lsw_der_int";
   l "    add [rbp+592], rax";
   f "    lea rbx, [rbp+%d]" sc_sig;
-  l "    mov byte ptr [rbx], 0x30";
-  l "    mov rax, [rbp+592]";
-  l "    mov [rbx+1], al";
-  l "    lea rdi, [rbx+2]";
+  l {|    mov byte ptr [rbx], 0x30
+    mov rax, [rbp+592]
+    mov [rbx+1], al
+    lea rdi, [rbx+2]|};
   f "    lea rsi, [rbp+%d]" (sc_tmp + 128);
-  l "    mov rdx, [rbp+592]";
-  l "    call .Lt_memcpy";
-  l "    mov rax, [rbp+592]";
-  l "    add rax, 2";
-  l "    mov [rbp+600], rax";
-  l "    jmp .Ldtac_ske_body";
+  l {|    mov rdx, [rbp+592]
+    call .Lt_memcpy
+    mov rax, [rbp+592]
+    add rax, 2
+    mov [rbp+600], rax
+    jmp .Ldtac_ske_body|};
   (* ECDSA P-384 sign: .Lq_sign hashes SHA384 (0503), DER r/s 48B *)
   l ".Ldtac_sign_ec384:";
   f "    lea rdi, [rbp+%d]" sc_tmp;
@@ -3897,16 +3897,16 @@ let emit_dtls_server_asm e =
   l "    mov edx, 48";
   l "    call .Lt_memset";
   f "    mov rax, [rbp+%d]" w_ctx;
-  l "    mov rcx, [rax+280]";
-  l "    cmp rcx, 48";
-  l "    ja .Ldtac_fail";
-  l "    test rcx, rcx";
-  l "    jz .Ldtac_fail";
+  l {|    mov rcx, [rax+280]
+    cmp rcx, 48
+    ja .Ldtac_fail
+    test rcx, rcx
+    jz .Ldtac_fail|};
   f "    lea rdi, [rbp+%d]" (sc_tmp + 48);
-  l "    sub rdi, rcx";
-  l "    mov rsi, [rax+272]";
-  l "    mov rdx, rcx";
-  l "    call .Lt_memcpy";
+  l {|    sub rdi, rcx
+    mov rsi, [rax+272]
+    mov rdx, rcx
+    call .Lt_memcpy|};
   f "    lea rdi, [rbp+%d]" sc_tmp;
   f "    lea rsi, [rbp+%d]" sc_sign;
   l "    mov edx, 133";
@@ -3926,17 +3926,17 @@ let emit_dtls_server_asm e =
   l "    call .Lsw_der_int_n";
   l "    add [rbp+592], rax";
   f "    lea rbx, [rbp+%d]" sc_sig;
-  l "    mov byte ptr [rbx], 0x30";
-  l "    mov rax, [rbp+592]";
-  l "    mov [rbx+1], al";
-  l "    lea rdi, [rbx+2]";
+  l {|    mov byte ptr [rbx], 0x30
+    mov rax, [rbp+592]
+    mov [rbx+1], al
+    lea rdi, [rbx+2]|};
   f "    lea rsi, [rbp+%d]" (sc_tmp + 192);
-  l "    mov rdx, [rbp+592]";
-  l "    call .Lt_memcpy";
-  l "    mov rax, [rbp+592]";
-  l "    add rax, 2";
-  l "    mov [rbp+600], rax";
-  l "    jmp .Ldtac_ske_body";
+  l {|    mov rdx, [rbp+592]
+    call .Lt_memcpy
+    mov rax, [rbp+592]
+    add rax, 2
+    mov [rbp+600], rax
+    jmp .Ldtac_ske_body|};
   (* Ed25519 sign: seed at ctx+240, raw 133B content, sig 64B *)
   l ".Ldtac_sign_ed:";
   f "    mov rax, [rbp+%d]" w_ctx;
@@ -3946,11 +3946,11 @@ let emit_dtls_server_asm e =
   f "    lea rsi, [rbp+%d]" sc_sign;
   l "    mov edx, 133";
   f "    lea rcx, [rbp+%d]" sc_sig;
-  l "    call sa_ed25519_sign";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_fail";
-  l "    mov qword ptr [rbp+600], 64";
-  l "    jmp .Ldtac_ske_body";
+  l {|    call sa_ed25519_sign
+    test eax, eax
+    jnz .Ldtac_fail
+    mov qword ptr [rbp+600], 64
+    jmp .Ldtac_ske_body|};
   (* RSA-PSS sign: .Lsw_rsa_pss ctx/content/len/out/hash_code *)
   l ".Ldtac_sign_pss:";
   f "    mov rdi, [rbp+%d]" w_ctx;
@@ -3959,75 +3959,75 @@ let emit_dtls_server_asm e =
   f "    lea rcx, [rbp+%d]" sc_sig;
   l "    xor r8d, r8d";
   f "    mov rax, [rbp+%d]" w_sigalg;
-  l "    cmp rax, 0x080a";
-  l "    je .Ldtac_pss_h1";
-  l "    cmp rax, 0x080b";
-  l "    jne .Ldtac_pss_call";
-  l "    mov r8d, 2";
-  l "    jmp .Ldtac_pss_call";
-  l ".Ldtac_pss_h1:";
-  l "    mov r8d, 1";
-  l ".Ldtac_pss_call:";
-  l "    call .Lsw_rsa_pss";
-  l "    cmp rax, 0";
-  l "    jle .Ldtac_fail";
-  l "    mov [rbp+600], rax";
-  l "    jmp .Ldtac_ske_body";
+  l {|    cmp rax, 0x080a
+    je .Ldtac_pss_h1
+    cmp rax, 0x080b
+    jne .Ldtac_pss_call
+    mov r8d, 2
+    jmp .Ldtac_pss_call
+.Ldtac_pss_h1:
+    mov r8d, 1
+.Ldtac_pss_call:
+    call .Lsw_rsa_pss
+    cmp rax, 0
+    jle .Ldtac_fail
+    mov [rbp+600], rax
+    jmp .Ldtac_ske_body|};
   (* RSA PKCS1 v1.5, hash by sigalg 0401/0501/0601 *)
   l ".Ldtac_sign_rsa:";
   l "    xor edi, edi";
   l "    mov qword ptr [rbp+664], 32";
   f "    mov rax, [rbp+%d]" w_sigalg;
-  l "    cmp rax, 0x0501";
-  l "    je .Ldtac_rsa_h1";
-  l "    cmp rax, 0x0601";
-  l "    jne .Ldtac_rsa_digest";
-  l "    mov edi, 2";
-  l "    mov qword ptr [rbp+664], 64";
-  l "    jmp .Ldtac_rsa_digest";
-  l ".Ldtac_rsa_h1:";
-  l "    mov edi, 1";
-  l "    mov qword ptr [rbp+664], 48";
-  l ".Ldtac_rsa_digest:";
+  l {|    cmp rax, 0x0501
+    je .Ldtac_rsa_h1
+    cmp rax, 0x0601
+    jne .Ldtac_rsa_digest
+    mov edi, 2
+    mov qword ptr [rbp+664], 64
+    jmp .Ldtac_rsa_digest
+.Ldtac_rsa_h1:
+    mov edi, 1
+    mov qword ptr [rbp+664], 48
+.Ldtac_rsa_digest:|};
   f "    lea rsi, [rbp+%d]" sc_sign;
   l "    mov edx, 133";
   f "    lea rcx, [rbp+%d]" sc_tmp;
   l "    call .Lt_digest";
   f "    mov rax, [rbp+%d]" w_ctx;
-  l "    mov r12, [rax+248]";
-  l "    cmp r12, 128";
-  l "    jb .Ldtac_fail";
-  l "    cmp r12, 512";
-  l "    ja .Ldtac_fail";
-  l "    cmp qword ptr [rax+272], 0";
-  l "    je .Ldtac_fail";
+  l {|    mov r12, [rax+248]
+    cmp r12, 128
+    jb .Ldtac_fail
+    cmp r12, 512
+    ja .Ldtac_fail
+    cmp qword ptr [rax+272], 0
+    je .Ldtac_fail|};
   (* EM at sc_tmp+64, len k; T = DigestInfo19 || digest hlen *)
   f "    lea rdi, [rbp+%d]" (sc_tmp + 64);
   l "    mov esi, 0xff";
   l "    mov rdx, r12";
   l "    call .Lt_memset";
   f "    lea rbx, [rbp+%d]" (sc_tmp + 64);
-  l "    mov byte ptr [rbx], 0";
-  l "    mov byte ptr [rbx+1], 1";
-  l "    lea rax, [r12-20]";
-  l "    sub rax, [rbp+664]";
-  l "    mov byte ptr [rbx+rax], 0";
-  l "    lea rdi, [rbx+r12-19]";
-  l "    sub rdi, [rbp+664]";
-  l "    lea rsi, [rip+.Ldt_digestinfo256]";
+  l {|    mov byte ptr [rbx], 0
+    mov byte ptr [rbx+1], 1
+    lea rax, [r12-20]
+    sub rax, [rbp+664]
+    mov byte ptr [rbx+rax], 0
+    lea rdi, [rbx+r12-19]
+    sub rdi, [rbp+664]
+    lea rsi, [rip+.Ldt_digestinfo256]|};
   f "    cmp qword ptr [rbp+%d], 0x0501" w_sigalg;
   l "    je .Ldtac_rsa_di384";
   f "    cmp qword ptr [rbp+%d], 0x0601" w_sigalg;
-  l "    jne .Ldtac_rsa_di_copy";
-  l "    lea rsi, [rip+.Ldt_digestinfo512]";
-  l "    jmp .Ldtac_rsa_di_copy";
-  l ".Ldtac_rsa_di384:";
-  l "    lea rsi, [rip+.Ldt_digestinfo384]";
-  l ".Ldtac_rsa_di_copy:";
-  l "    mov edx, 19";
-  l "    call .Lt_memcpy";
-  l "    lea rdi, [rbx+r12]";
-  l "    sub rdi, [rbp+664]";
+  l {|    jne .Ldtac_rsa_di_copy
+    lea rsi, [rip+.Ldt_digestinfo512]
+    jmp .Ldtac_rsa_di_copy
+.Ldtac_rsa_di384:
+    lea rsi, [rip+.Ldt_digestinfo384]
+.Ldtac_rsa_di_copy:
+    mov edx, 19
+    call .Lt_memcpy
+    lea rdi, [rbx+r12]
+    sub rdi, [rbp+664]|};
   f "    lea rsi, [rbp+%d]" sc_tmp;
   l "    mov rdx, [rbp+664]";
   l "    call .Lt_memcpy";
@@ -4037,17 +4037,17 @@ let emit_dtls_server_asm e =
   l "    mov [rbp+592], rax";
   f "    lea rdi, [rbp+%d]" (sc_tmp + 640);
   f "    mov rax, [rbp+%d]" w_ctx;
-  l "    mov rsi, [rax+240]";
-  l "    mov rdx, r12";
-  l "    mov rcx, [rbp+592]";
-  l "    shl rcx, 3";
-  l "    call .Lrsa_bn_from_be";
+  l {|    mov rsi, [rax+240]
+    mov rdx, r12
+    mov rcx, [rbp+592]
+    shl rcx, 3
+    call .Lrsa_bn_from_be|};
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1152);
   f "    lea rsi, [rbp+%d]" (sc_tmp + 64);
-  l "    mov rdx, r12";
-  l "    mov rcx, [rbp+592]";
-  l "    shl rcx, 3";
-  l "    call .Lrsa_bn_from_be";
+  l {|    mov rdx, r12
+    mov rcx, [rbp+592]
+    shl rcx, 3
+    call .Lrsa_bn_from_be|};
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1664);
   f "    lea rsi, [rbp+%d]" (sc_tmp + 1152);
   f "    mov rax, [rbp+%d]" w_ctx;
@@ -4058,56 +4058,56 @@ let emit_dtls_server_asm e =
   l "    call .Lrsa_bn_modexp";
   f "    lea rdi, [rbp+%d]" sc_sig;
   f "    lea rsi, [rbp+%d]" (sc_tmp + 1664);
-  l "    mov rdx, r12";
-  l "    call .Lrsa_bn_to_be";
-  l "    mov [rbp+600], r12";
-  l ".Ldtac_ske_body:";
+  l {|    mov rdx, r12
+    call .Lrsa_bn_to_be
+    mov [rbp+600], r12
+.Ldtac_ske_body:|};
   (* ske body = params69 || sigalg2 || siglen2 || sig *)
   f "    lea rbx, [rbp+%d]" sc_ske;
   f "    mov rax, [rbp+%d]" w_sigalg;
-  l "    mov [rbx+70], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+69], al";
-  l "    mov rax, [rbp+600]";
-  l "    mov [rbx+72], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+71], al";
-  l "    lea rdi, [rbx+73]";
+  l {|    mov [rbx+70], al
+    shr rax, 8
+    mov [rbx+69], al
+    mov rax, [rbp+600]
+    mov [rbx+72], al
+    shr rax, 8
+    mov [rbx+71], al
+    lea rdi, [rbx+73]|};
   f "    lea rsi, [rbp+%d]" sc_sig;
-  l "    mov rdx, [rbp+600]";
-  l "    call .Lt_memcpy";
-  l "    mov rax, [rbp+600]";
-  l "    add rax, 73";
-  l "    mov [rbp+608], rax";
+  l {|    mov rdx, [rbp+600]
+    call .Lt_memcpy
+    mov rax, [rbp+600]
+    add rax, 73
+    mov [rbp+608], rax|};
   (* append SKE seq3 *)
   l "    mov rdi, rbp";
   l "    mov esi, 22";
   l "    xor edx, edx";
   f "    mov rcx, [rbp+%d]" w_seq0;
   f "    inc qword ptr [rbp+%d]" w_seq0;
-  l "    mov r8, [rbp+608]";
-  l "    add r8, 12";
-  l "    call .Ldt_rec_hdr";
-  l "    mov rdi, rbp";
-  l "    mov esi, 12";
-  l "    mov edx, 3";
-  l "    mov rcx, [rbp+608]";
-  l "    xor r8d, r8d";
-  l "    call .Ldt_hs_hdr";
-  l "    mov rdi, rbp";
+  l {|    mov r8, [rbp+608]
+    add r8, 12
+    call .Ldt_rec_hdr
+    mov rdi, rbp
+    mov esi, 12
+    mov edx, 3
+    mov rcx, [rbp+608]
+    xor r8d, r8d
+    call .Ldt_hs_hdr
+    mov rdi, rbp|};
   f "    lea rsi, [rbp+%d]" sc_ske;
-  l "    mov rdx, [rbp+608]";
-  l "    xor r8d, r8d";
-  l "    call .Ldt_put";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_fail";
-  l "    mov rdi, rbp";
-  l "    mov esi, 12";
-  l "    mov edx, 3";
-  l "    mov rcx, [rbp+608]";
-  l "    mov r8, 1";
-  l "    call .Ldt_hs_hdr";
-  l "    mov rdi, rbp";
+  l {|    mov rdx, [rbp+608]
+    xor r8d, r8d
+    call .Ldt_put
+    test eax, eax
+    jnz .Ldtac_fail
+    mov rdi, rbp
+    mov esi, 12
+    mov edx, 3
+    mov rcx, [rbp+608]
+    mov r8, 1
+    call .Ldt_hs_hdr
+    mov rdi, rbp|};
   f "    lea rsi, [rbp+%d]" sc_ske;
   l "    mov rdx, [rbp+608]";
   l "    mov r8, 1";
@@ -4118,20 +4118,20 @@ let emit_dtls_server_asm e =
   l "    xor edx, edx";
   f "    mov rcx, [rbp+%d]" w_seq0;
   f "    inc qword ptr [rbp+%d]" w_seq0;
-  l "    mov r8, 12";
-  l "    call .Ldt_rec_hdr";
-  l "    mov rdi, rbp";
-  l "    mov esi, 14";
-  l "    mov edx, 4";
-  l "    xor ecx, ecx";
-  l "    xor r8d, r8d";
-  l "    call .Ldt_hs_hdr";
-  l "    mov rdi, rbp";
-  l "    mov esi, 14";
-  l "    mov edx, 4";
-  l "    xor ecx, ecx";
-  l "    mov r8, 1";
-  l "    call .Ldt_hs_hdr";
+  l {|    mov r8, 12
+    call .Ldt_rec_hdr
+    mov rdi, rbp
+    mov esi, 14
+    mov edx, 4
+    xor ecx, ecx
+    xor r8d, r8d
+    call .Ldt_hs_hdr
+    mov rdi, rbp
+    mov esi, 14
+    mov edx, 4
+    xor ecx, ecx
+    mov r8, 1
+    call .Ldt_hs_hdr|};
   (* send flight *)
   l "    mov rdi, rbp";
   f "    lea rsi, [rbp+%d]" w_flight;
@@ -4149,158 +4149,158 @@ let emit_dtls_server_asm e =
   l ".Ldtac_p3_wait:";
   f "    inc qword ptr [rbp+%d]" w_attempts;
   f "    cmp qword ptr [rbp+%d], 60" w_attempts;
-  l "    ja .Ldtac_fail";
-  l "    mov rdi, rbp";
-  l "    mov esi, 2000";
-  l "    call .Ldt_recv_ws";
-  l "    test rax, rax";
-  l "    jnz .Ldtac_p3_have";
-  l "    mov rdi, rbp";
+  l {|    ja .Ldtac_fail
+    mov rdi, rbp
+    mov esi, 2000
+    call .Ldt_recv_ws
+    test rax, rax
+    jnz .Ldtac_p3_have
+    mov rdi, rbp|};
   f "    lea rsi, [rbp+%d]" w_flight;
   f "    mov rdx, [rbp+%d]" w_flen;
-  l "    call .Ldt_send_ws";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_fail";
-  l "    jmp .Ldtac_p3";
-  l ".Ldtac_p3_have:";
-  l "    js .Ldtac_fail";
-  l "    xor r12d, r12d";
-  l ".Ldtac_p3_rec:";
+  l {|    call .Ldt_send_ws
+    test eax, eax
+    jnz .Ldtac_fail
+    jmp .Ldtac_p3
+.Ldtac_p3_have:
+    js .Ldtac_fail
+    xor r12d, r12d
+.Ldtac_p3_rec:|};
   f "    mov rax, [rbp+%d]" w_recv_len;
   l "    lea rcx, [r12+13]";
   l "    cmp rcx, rax";
   l "    ja .Ldtac_p3";
   f "    lea rbx, [rbp+%d]" w_recv;
-  l "    add rbx, r12";
-  l "    cmp byte ptr [rbx+1], 0xfe";
-  l "    jne .Ldtac_p3";
-  l "    movzx eax, byte ptr [rbx+11]";
-  l "    shl eax, 8";
-  l "    movzx ecx, byte ptr [rbx+12]";
-  l "    or eax, ecx";
-  l "    mov [rbp+592], rax";
-  l "    lea rcx, [r12+13]";
-  l "    add rcx, rax";
+  l {|    add rbx, r12
+    cmp byte ptr [rbx+1], 0xfe
+    jne .Ldtac_p3
+    movzx eax, byte ptr [rbx+11]
+    shl eax, 8
+    movzx ecx, byte ptr [rbx+12]
+    or eax, ecx
+    mov [rbp+592], rax
+    lea rcx, [r12+13]
+    add rcx, rax|};
   f "    cmp rcx, [rbp+%d]" w_recv_len;
   l "    ja .Ldtac_p3";
   (* epoch *)
-  l "    movzx eax, byte ptr [rbx+3]";
-  l "    shl eax, 8";
-  l "    movzx ecx, byte ptr [rbx+4]";
-  l "    or eax, ecx";
-  l "    mov [rbp+600], rax";
-  l "    cmp byte ptr [rbx], 21";
-  l "    jne .Ldtac_p3_not_alert";
-  l "    cmp qword ptr [rbp+600], 0";
-  l "    je .Ldtac_fail";
-  l "    jmp .Ldtac_p3_next";
-  l ".Ldtac_p3_not_alert:";
-  l "    cmp byte ptr [rbx], 20";
-  l "    jne .Ldtac_p3_hs";
-  l "    cmp qword ptr [rbp+600], 0";
-  l "    jne .Ldtac_p3_next";
+  l {|    movzx eax, byte ptr [rbx+3]
+    shl eax, 8
+    movzx ecx, byte ptr [rbx+4]
+    or eax, ecx
+    mov [rbp+600], rax
+    cmp byte ptr [rbx], 21
+    jne .Ldtac_p3_not_alert
+    cmp qword ptr [rbp+600], 0
+    je .Ldtac_fail
+    jmp .Ldtac_p3_next
+.Ldtac_p3_not_alert:
+    cmp byte ptr [rbx], 20
+    jne .Ldtac_p3_hs
+    cmp qword ptr [rbp+600], 0
+    jne .Ldtac_p3_next|};
   f "    mov qword ptr [rbp+%d], 1" w_ccs;
-  l "    jmp .Ldtac_p3_next";
-  l ".Ldtac_p3_hs:";
-  l "    cmp byte ptr [rbx], 22";
-  l "    jne .Ldtac_p3_next";
-  l "    cmp qword ptr [rbp+600], 1";
-  l "    je .Ldtac_p3_fin";
-  l "    cmp qword ptr [rbp+600], 0";
-  l "    jne .Ldtac_p3_next";
+  l {|    jmp .Ldtac_p3_next
+.Ldtac_p3_hs:
+    cmp byte ptr [rbx], 22
+    jne .Ldtac_p3_next
+    cmp qword ptr [rbp+600], 1
+    je .Ldtac_p3_fin
+    cmp qword ptr [rbp+600], 0
+    jne .Ldtac_p3_next|};
   (* epoch0 handshake messages *)
-  l "    xor r13d, r13d";
-  l ".Ldtac_p3_msg:";
-  l "    mov rax, [rbp+592]";
-  l "    lea rcx, [r13+12]";
-  l "    cmp rcx, rax";
-  l "    ja .Ldtac_p3_next";
+  l {|    xor r13d, r13d
+.Ldtac_p3_msg:
+    mov rax, [rbp+592]
+    lea rcx, [r13+12]
+    cmp rcx, rax
+    ja .Ldtac_p3_next|};
   f "    lea rbx, [rbp+%d]" w_recv;
-  l "    add rbx, r12";
-  l "    lea rbx, [rbx+r13+13]";
-  l "    movzx eax, byte ptr [rbx+9]";
-  l "    shl eax, 16";
-  l "    movzx ecx, byte ptr [rbx+10]";
-  l "    shl ecx, 8";
-  l "    or eax, ecx";
-  l "    movzx ecx, byte ptr [rbx+11]";
-  l "    or eax, ecx";
-  l "    mov [rbp+608], rax";
-  l "    lea rcx, [r13+12]";
-  l "    add rcx, rax";
-  l "    cmp rcx, [rbp+592]";
-  l "    ja .Ldtac_p3_next";
-  l "    cmp byte ptr [rbx], 16";
-  l "    je .Ldtac_p3_cke";
-  l "    cmp byte ptr [rbx], 1";
-  l "    jne .Ldtac_p3_msg_next";
+  l {|    add rbx, r12
+    lea rbx, [rbx+r13+13]
+    movzx eax, byte ptr [rbx+9]
+    shl eax, 16
+    movzx ecx, byte ptr [rbx+10]
+    shl ecx, 8
+    or eax, ecx
+    movzx ecx, byte ptr [rbx+11]
+    or eax, ecx
+    mov [rbp+608], rax
+    lea rcx, [r13+12]
+    add rcx, rax
+    cmp rcx, [rbp+592]
+    ja .Ldtac_p3_next
+    cmp byte ptr [rbx], 16
+    je .Ldtac_p3_cke
+    cmp byte ptr [rbx], 1
+    jne .Ldtac_p3_msg_next|};
   f "    lea rdi, [rbp+%d]" w_ch;
   f "    lea rsi, [rbp+%d]" w_seen_ch;
   f "    lea rdx, [rbp+%d]" w_frag_ch;
-  l "    mov rcx, rbx";
-  l "    mov r8, 4096";
-  l "    call .Ldt_frag_add";
-  l "    test eax, eax";
-  l "    js .Ldtac_fail";
-  l "    jz .Ldtac_p3_msg_next";
+  l {|    mov rcx, rbx
+    mov r8, 4096
+    call .Ldt_frag_add
+    test eax, eax
+    js .Ldtac_fail
+    jz .Ldtac_p3_msg_next|};
   (* retransmitted CH complete: resend flight *)
   l "    mov rdi, rbp";
   f "    lea rsi, [rbp+%d]" w_flight;
   f "    mov rdx, [rbp+%d]" w_flen;
-  l "    call .Ldt_send_ws";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_fail";
-  l "    jmp .Ldtac_p3_msg_next";
-  l ".Ldtac_p3_cke:";
+  l {|    call .Ldt_send_ws
+    test eax, eax
+    jnz .Ldtac_fail
+    jmp .Ldtac_p3_msg_next
+.Ldtac_p3_cke:|};
   f "    lea rdi, [rbp+%d]" (sc_tmp + 256);
   f "    lea rsi, [rbp+%d]" w_seen_cke;
   f "    lea rdx, [rbp+%d]" w_frag_cke;
-  l "    mov rcx, rbx";
-  l "    mov r8, 256";
-  l "    call .Ldt_frag_add";
-  l "    test eax, eax";
-  l "    js .Ldtac_fail";
-  l "    jz .Ldtac_p3_msg_next";
+  l {|    mov rcx, rbx
+    mov r8, 256
+    call .Ldt_frag_add
+    test eax, eax
+    js .Ldtac_fail
+    jz .Ldtac_p3_msg_next|};
   f "    mov rax, [rbp+%d]" (w_frag_cke + 16);
   f "    mov [rbp+%d], rax" w_cke_len;
-  l ".Ldtac_p3_msg_next:";
-  l "    mov rax, [rbp+608]";
-  l "    lea r13, [r13+rax+12]";
-  l "    jmp .Ldtac_p3_msg";
-  l ".Ldtac_p3_fin:";
-  l "    cmp qword ptr [rbp+592], 1024";
-  l "    ja .Ldtac_fail";
-  l "    mov rax, [rbp+592]";
+  l {|.Ldtac_p3_msg_next:
+    mov rax, [rbp+608]
+    lea r13, [r13+rax+12]
+    jmp .Ldtac_p3_msg
+.Ldtac_p3_fin:
+    cmp qword ptr [rbp+592], 1024
+    ja .Ldtac_fail
+    mov rax, [rbp+592]|};
   f "    mov [rbp+%d], rax" w_fin_len;
   (* seq48 *)
-  l "    xor eax, eax";
-  l "    movzx ecx, byte ptr [rbx+5]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
-  l "    movzx ecx, byte ptr [rbx+6]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
-  l "    movzx ecx, byte ptr [rbx+7]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
-  l "    movzx ecx, byte ptr [rbx+8]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
-  l "    movzx ecx, byte ptr [rbx+9]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
-  l "    movzx ecx, byte ptr [rbx+10]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
+  l {|    xor eax, eax
+    movzx ecx, byte ptr [rbx+5]
+    shl rax, 8
+    or rax, rcx
+    movzx ecx, byte ptr [rbx+6]
+    shl rax, 8
+    or rax, rcx
+    movzx ecx, byte ptr [rbx+7]
+    shl rax, 8
+    or rax, rcx
+    movzx ecx, byte ptr [rbx+8]
+    shl rax, 8
+    or rax, rcx
+    movzx ecx, byte ptr [rbx+9]
+    shl rax, 8
+    or rax, rcx
+    movzx ecx, byte ptr [rbx+10]
+    shl rax, 8
+    or rax, rcx|};
   f "    mov [rbp+%d], rax" w_fin_seq;
   f "    lea rdi, [rbp+%d]" (sc_tmp + 512);
-  l "    lea rsi, [rbx+13]";
-  l "    mov rdx, [rbp+592]";
-  l "    call .Lt_memcpy";
-  l ".Ldtac_p3_next:";
-  l "    mov rax, [rbp+592]";
-  l "    lea r12, [r12+rax+13]";
-  l "    jmp .Ldtac_p3_rec";
+  l {|    lea rsi, [rbx+13]
+    mov rdx, [rbp+592]
+    call .Lt_memcpy
+.Ldtac_p3_next:
+    mov rax, [rbp+592]
+    lea r12, [r12+rax+13]
+    jmp .Ldtac_p3_rec|};
   (* derive keys *)
   l ".Ldtac_derive:";
   f "    cmp qword ptr [rbp+%d], 0" w_ccs;
@@ -4324,15 +4324,15 @@ let emit_dtls_server_asm e =
   l "    call .Lt_memset";
   f "    mov qword ptr [rbp+%d], 1" (sc_tmp + 1088);
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1024);
-  l "    lea rsi, [rip+.Lp_p]";
-  l "    call .Lp_cmp";
-  l "    test rax, rax";
-  l "    jns .Ldtac_fail";
+  l {|    lea rsi, [rip+.Lp_p]
+    call .Lp_cmp
+    test rax, rax
+    jns .Ldtac_fail|};
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1056);
-  l "    lea rsi, [rip+.Lp_p]";
-  l "    call .Lp_cmp";
-  l "    test rax, rax";
-  l "    jns .Ldtac_fail";
+  l {|    lea rsi, [rip+.Lp_p]
+    call .Lp_cmp
+    test rax, rax
+    jns .Ldtac_fail|};
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1120);
   f "    lea rsi, [rbp+%d]" (sc_tmp + 1024);
   l "    call .Lp_rhs";
@@ -4419,15 +4419,15 @@ let emit_dtls_server_asm e =
   f "    mov r10, [rbp+%d]" w_hash_len;
   l "    call .Ldt_prf";
   (* alloc session early (decrypt helper needs it) *)
-  l "    mov r11, 16896";
-  l "    call .Lsa_net_alloc";
-  l "    test rax, rax";
-  l "    jz .Ldtac_fail";
+  l {|    mov r11, 16896
+    call .Lsa_net_alloc
+    test rax, rax
+    jz .Ldtac_fail|};
   f "    mov [rbp+%d], rax" w_sess;
-  l "    mov rdi, rax";
-  l "    xor esi, esi";
-  l "    mov edx, 16896";
-  l "    call .Lt_memset";
+  l {|    mov rdi, rax
+    xor esi, esi
+    mov edx, 16896
+    call .Lt_memset|};
   f "    mov rax, [rbp+%d]" w_sess;
   f "    mov dword ptr [rax], %d" sess_magic;
   f "    mov rcx, [rbp+%d]" w_fd;
@@ -4487,10 +4487,10 @@ let emit_dtls_server_asm e =
   f "    lea rdi, [rbp+%d]" w_trans;
   f "    mov rsi, [rbp+%d]" w_tlen;
   f "    lea rdx, [rbp+%d]" (sc_tmp + 1600);
-  l "    call .Lsa_sha256_digest";
-  l "    jmp .Ldt_thdone_cfin";
-  l ".Ldt_th384_cfin:";
-  l "    mov edi, 1";
+  l {|    call .Lsa_sha256_digest
+    jmp .Ldt_thdone_cfin
+.Ldt_th384_cfin:
+    mov edi, 1|};
   f "    lea rsi, [rbp+%d]" w_trans;
   f "    mov rdx, [rbp+%d]" w_tlen;
   f "    lea rcx, [rbp+%d]" (sc_tmp + 1600);
@@ -4515,18 +4515,18 @@ let emit_dtls_server_asm e =
   l "    call .Ldt_prf";
   f "    lea rsi, [rbp+%d]" (sc_tmp + 1548);
   f "    lea rdi, [rbp+%d]" (sc_tmp + 1632);
-  l "    mov ecx, 12";
-  l "    cld";
-  l "    repe cmpsb";
-  l "    jne .Ldtac_fail";
+  l {|    mov ecx, 12
+    cld
+    repe cmpsb
+    jne .Ldtac_fail|};
   (* transcript += client Finished seq3 *)
-  l "    mov rdi, rbp";
-  l "    mov esi, 20";
-  l "    mov edx, 3";
-  l "    mov ecx, 12";
-  l "    mov r8, 1";
-  l "    call .Ldt_hs_hdr";
-  l "    mov rdi, rbp";
+  l {|    mov rdi, rbp
+    mov esi, 20
+    mov edx, 3
+    mov ecx, 12
+    mov r8, 1
+    call .Ldt_hs_hdr
+    mov rdi, rbp|};
   f "    lea rsi, [rbp+%d]" (sc_tmp + 1548);
   l "    mov edx, 12";
   l "    mov r8, 1";
@@ -4537,10 +4537,10 @@ let emit_dtls_server_asm e =
   f "    lea rdi, [rbp+%d]" w_trans;
   f "    mov rsi, [rbp+%d]" w_tlen;
   f "    lea rdx, [rbp+%d]" (sc_tmp + 1600);
-  l "    call .Lsa_sha256_digest";
-  l "    jmp .Ldt_thdone_sfin";
-  l ".Ldt_th384_sfin:";
-  l "    mov edi, 1";
+  l {|    call .Lsa_sha256_digest
+    jmp .Ldt_thdone_sfin
+.Ldt_th384_sfin:
+    mov edi, 1|};
   f "    lea rsi, [rbp+%d]" w_trans;
   f "    mov rdx, [rbp+%d]" w_tlen;
   f "    lea rcx, [rbp+%d]" (sc_tmp + 1600);
@@ -4565,42 +4565,42 @@ let emit_dtls_server_asm e =
   l "    call .Ldt_prf";
   (* final flight at w_final: CCS + Finished record *)
   f "    lea rbx, [rbp+%d]" w_final;
-  l "    mov byte ptr [rbx], 20";
-  l "    mov byte ptr [rbx+1], 0xfe";
-  l "    mov byte ptr [rbx+2], 0xfd";
-  l "    mov byte ptr [rbx+3], 0";
-  l "    mov byte ptr [rbx+4], 0";
+  l {|    mov byte ptr [rbx], 20
+    mov byte ptr [rbx+1], 0xfe
+    mov byte ptr [rbx+2], 0xfd
+    mov byte ptr [rbx+3], 0
+    mov byte ptr [rbx+4], 0|};
   f "    mov rax, [rbp+%d]" w_seq0;
   f "    inc qword ptr [rbp+%d]" w_seq0;
-  l "    mov [rbx+10], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+9], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+8], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+7], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+6], al";
-  l "    shr rax, 8";
-  l "    mov [rbx+5], al";
-  l "    mov byte ptr [rbx+11], 0";
-  l "    mov byte ptr [rbx+12], 1";
-  l "    mov byte ptr [rbx+13], 1";
+  l {|    mov [rbx+10], al
+    shr rax, 8
+    mov [rbx+9], al
+    shr rax, 8
+    mov [rbx+8], al
+    shr rax, 8
+    mov [rbx+7], al
+    shr rax, 8
+    mov [rbx+6], al
+    shr rax, 8
+    mov [rbx+5], al
+    mov byte ptr [rbx+11], 0
+    mov byte ptr [rbx+12], 1
+    mov byte ptr [rbx+13], 1|};
   (* finished hs msg at sc_tmp+1664: type20 len12 seq5 body verify *)
   f "    lea rbx, [rbp+%d]" (sc_tmp + 1664);
-  l "    mov byte ptr [rbx], 20";
-  l "    mov byte ptr [rbx+1], 0";
-  l "    mov byte ptr [rbx+2], 0";
-  l "    mov byte ptr [rbx+3], 12";
-  l "    mov byte ptr [rbx+4], 0";
-  l "    mov byte ptr [rbx+5], 5";
-  l "    mov byte ptr [rbx+6], 0";
-  l "    mov byte ptr [rbx+7], 0";
-  l "    mov byte ptr [rbx+8], 0";
-  l "    mov byte ptr [rbx+9], 0";
-  l "    mov byte ptr [rbx+10], 0";
-  l "    mov byte ptr [rbx+11], 12";
-  l "    lea rdi, [rbx+12]";
+  l {|    mov byte ptr [rbx], 20
+    mov byte ptr [rbx+1], 0
+    mov byte ptr [rbx+2], 0
+    mov byte ptr [rbx+3], 12
+    mov byte ptr [rbx+4], 0
+    mov byte ptr [rbx+5], 5
+    mov byte ptr [rbx+6], 0
+    mov byte ptr [rbx+7], 0
+    mov byte ptr [rbx+8], 0
+    mov byte ptr [rbx+9], 0
+    mov byte ptr [rbx+10], 0
+    mov byte ptr [rbx+11], 12
+    lea rdi, [rbx+12]|};
   f "    lea rsi, [rbp+%d]" (sc_tmp + 1632);
   l "    mov edx, 12";
   l "    call .Lt_memcpy";
@@ -4625,358 +4625,358 @@ let emit_dtls_server_asm e =
   l "    call .Lt_memcpy";
   l "    mov rdi, rbp";
   f "    lea rsi, [rbp+%d]" w_final;
-  l "    mov rdx, [rbp+592]";
-  l "    call .Ldt_send_ws";
-  l "    test eax, eax";
-  l "    jnz .Ldtac_fail";
+  l {|    mov rdx, [rbp+592]
+    call .Ldt_send_ws
+    test eax, eax
+    jnz .Ldtac_fail|};
   f "    mov rax, [rbp+%d]" w_out;
   f "    mov rcx, [rbp+%d]" w_sess;
-  l "    mov [rax], rcx";
-  l "    xor eax, eax";
-  l "    jmp .Ldtac_out";
-  l ".Ldtac_bad22:";
-  l "    mov rax, -22";
-  l "    jmp .Ldtac_out";
-  l ".Ldtac_fail:";
-  l "    mov rax, -5";
-  l ".Ldtac_out:";
-  l "    lea rsp, [rbp+109056]";
-  l "    pop r15";
-  l "    pop r14";
-  l "    pop r13";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    pop rbp";
-  l "    ret";
-  l ".Ldtac_bad22_pop:";
-  l "    pop rbx";
-  l "    jmp .Lpf_bad22";
+  l {|    mov [rax], rcx
+    xor eax, eax
+    jmp .Ldtac_out
+.Ldtac_bad22:
+    mov rax, -22
+    jmp .Ldtac_out
+.Ldtac_fail:
+    mov rax, -5
+.Ldtac_out:
+    lea rsp, [rbp+109056]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+.Ldtac_bad22_pop:
+    pop rbx
+    jmp .Lpf_bad22|};
   (* ---- read ---- *)
-  l "sa_std_dtls_server_read:";
-  l "    test rcx, rcx";
-  l "    jz .Lpf_bad22";
-  l "    mov qword ptr [rcx], 0";
-  l "    push rbp";
-  l "    push rbx";
-  l "    push r12";
-  l "    push r13";
-  l "    push r14";
-  l "    push r15";
-  l "    sub rsp, 20512";
-  l "    mov rbp, rsp";
-  l "    mov [rbp], rdi";
-  l "    mov [rbp+8], rsi";
-  l "    mov [rbp+16], rdx";
-  l "    mov [rbp+24], rcx";
-  l "    call .Ldt_sess_valid";
-  l "    test eax, eax";
-  l "    jnz .Ldtrd_bad22";
-  l "    cmp qword ptr [rbp+8], 0";
-  l "    je .Ldtrd_bad22";
-  l "    cmp qword ptr [rbp+16], 0";
-  l "    jl .Ldtrd_bad22";
-  l "    je .Ldtrd_fail";
-  l "    mov rax, [rbp]";
+  l {|sa_std_dtls_server_read:
+    test rcx, rcx
+    jz .Lpf_bad22
+    mov qword ptr [rcx], 0
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 20512
+    mov rbp, rsp
+    mov [rbp], rdi
+    mov [rbp+8], rsi
+    mov [rbp+16], rdx
+    mov [rbp+24], rcx
+    call .Ldt_sess_valid
+    test eax, eax
+    jnz .Ldtrd_bad22
+    cmp qword ptr [rbp+8], 0
+    je .Ldtrd_bad22
+    cmp qword ptr [rbp+16], 0
+    jl .Ldtrd_bad22
+    je .Ldtrd_fail
+    mov rax, [rbp]|};
   f "    cmp qword ptr [rax+%d], 0" s_dead;
   l "    jne .Ldtrd_fail";
   l ".Ldtrd_have:";
   l "    mov rax, [rbp]";
   f "    mov rcx, [rax+%d]" s_plain_len;
   f "    sub rcx, [rax+%d]" s_plain_off;
-  l "    jz .Ldtrd_recv";
-  l "    cmp rcx, [rbp+16]";
-  l "    jbe .Ldtrd_n";
-  l "    mov rcx, [rbp+16]";
-  l ".Ldtrd_n:";
-  l "    mov [rbp+32], rcx";
-  l "    mov rdi, [rbp+8]";
-  l "    mov rax, [rbp]";
+  l {|    jz .Ldtrd_recv
+    cmp rcx, [rbp+16]
+    jbe .Ldtrd_n
+    mov rcx, [rbp+16]
+.Ldtrd_n:
+    mov [rbp+32], rcx
+    mov rdi, [rbp+8]
+    mov rax, [rbp]|};
   f "    lea rsi, [rax+%d]" s_plain;
   f "    add rsi, [rax+%d]" s_plain_off;
-  l "    mov rdx, rcx";
-  l "    call .Lt_memcpy";
-  l "    mov rax, [rbp]";
-  l "    mov rcx, [rbp+32]";
+  l {|    mov rdx, rcx
+    call .Lt_memcpy
+    mov rax, [rbp]
+    mov rcx, [rbp+32]|};
   f "    add [rax+%d], rcx" s_plain_off;
   f "    mov rcx, [rax+%d]" s_plain_off;
   f "    cmp rcx, [rax+%d]" s_plain_len;
   l "    jb .Ldtrd_done";
   f "    mov qword ptr [rax+%d], 0" s_plain_len;
   f "    mov qword ptr [rax+%d], 0" s_plain_off;
-  l ".Ldtrd_done:";
-  l "    mov rax, [rbp+24]";
-  l "    mov rcx, [rbp+32]";
-  l "    mov [rax], rcx";
-  l "    xor eax, eax";
-  l "    jmp .Ldtrd_out";
-  l ".Ldtrd_recv:";
-  l "    mov rax, [rbp]";
+  l {|.Ldtrd_done:
+    mov rax, [rbp+24]
+    mov rcx, [rbp+32]
+    mov [rax], rcx
+    xor eax, eax
+    jmp .Ldtrd_out
+.Ldtrd_recv:
+    mov rax, [rbp]|};
   f "    mov rdi, [rax+%d]" s_fd;
-  l "    lea rsi, [rbp+1024]";
-  l "    mov edx, 16384";
-  l "    xor r10d, r10d";
-  l "    lea r8, [rbp+512]";
-  l "    mov qword ptr [rbp+40], 16";
-  l "    lea r9, [rbp+40]";
-  l "    mov eax, 45";
-  l "    syscall";
-  l "    test rax, rax";
-  l "    jle .Ldtrd_dead";
-  l "    mov [rbp+48], rax";
+  l {|    lea rsi, [rbp+1024]
+    mov edx, 16384
+    xor r10d, r10d
+    lea r8, [rbp+512]
+    mov qword ptr [rbp+40], 16
+    lea r9, [rbp+40]
+    mov eax, 45
+    syscall
+    test rax, rax
+    jle .Ldtrd_dead
+    mov [rbp+48], rax|};
   (* peer update *)
   l "    lea rsi, [rbp+512]";
   l "    mov rax, [rbp]";
   f "    lea rdi, [rax+%d]" s_peer;
-  l "    mov ecx, 16";
-  l "    cld";
-  l "    repe cmpsb";
-  l "    je .Ldtrd_peer_same";
-  l "    mov rax, [rbp]";
+  l {|    mov ecx, 16
+    cld
+    repe cmpsb
+    je .Ldtrd_peer_same
+    mov rax, [rbp]|};
   f "    lea rdi, [rax+%d]" s_peer;
-  l "    lea rsi, [rbp+512]";
-  l "    mov edx, 16";
-  l "    call .Lt_memcpy";
-  l "    mov rax, [rbp]";
+  l {|    lea rsi, [rbp+512]
+    mov edx, 16
+    call .Lt_memcpy
+    mov rax, [rbp]|};
   f "    mov qword ptr [rax+%d], 0" s_connected;
-  l ".Ldtrd_peer_same:";
-  l "    xor r12d, r12d";
-  l ".Ldtrd_rec:";
-  l "    mov rax, [rbp+48]";
-  l "    lea rcx, [r12+13]";
-  l "    cmp rcx, rax";
-  l "    ja .Ldtrd_have";
-  l "    lea rbx, [rbp+1024]";
-  l "    add rbx, r12";
-  l "    cmp byte ptr [rbx+1], 0xfe";
-  l "    jne .Ldtrd_have";
-  l "    movzx eax, byte ptr [rbx+11]";
-  l "    shl eax, 8";
-  l "    movzx ecx, byte ptr [rbx+12]";
-  l "    or eax, ecx";
-  l "    mov [rbp+56], rax";
-  l "    lea rcx, [r12+13]";
-  l "    add rcx, rax";
-  l "    cmp rcx, [rbp+48]";
-  l "    ja .Ldtrd_have";
-  l "    movzx eax, byte ptr [rbx+3]";
-  l "    shl eax, 8";
-  l "    movzx ecx, byte ptr [rbx+4]";
-  l "    or eax, ecx";
-  l "    cmp eax, 1";
-  l "    jne .Ldtrd_next";
+  l {|.Ldtrd_peer_same:
+    xor r12d, r12d
+.Ldtrd_rec:
+    mov rax, [rbp+48]
+    lea rcx, [r12+13]
+    cmp rcx, rax
+    ja .Ldtrd_have
+    lea rbx, [rbp+1024]
+    add rbx, r12
+    cmp byte ptr [rbx+1], 0xfe
+    jne .Ldtrd_have
+    movzx eax, byte ptr [rbx+11]
+    shl eax, 8
+    movzx ecx, byte ptr [rbx+12]
+    or eax, ecx
+    mov [rbp+56], rax
+    lea rcx, [r12+13]
+    add rcx, rax
+    cmp rcx, [rbp+48]
+    ja .Ldtrd_have
+    movzx eax, byte ptr [rbx+3]
+    shl eax, 8
+    movzx ecx, byte ptr [rbx+4]
+    or eax, ecx
+    cmp eax, 1
+    jne .Ldtrd_next|};
   (* seq *)
-  l "    xor eax, eax";
-  l "    movzx ecx, byte ptr [rbx+5]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
-  l "    movzx ecx, byte ptr [rbx+6]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
-  l "    movzx ecx, byte ptr [rbx+7]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
-  l "    movzx ecx, byte ptr [rbx+8]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
-  l "    movzx ecx, byte ptr [rbx+9]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
-  l "    movzx ecx, byte ptr [rbx+10]";
-  l "    shl rax, 8";
-  l "    or rax, rcx";
-  l "    mov [rbp+64], rax";
-  l "    cmp byte ptr [rbx], 21";
-  l "    je .Ldtrd_dead";
-  l "    cmp byte ptr [rbx], 22";
-  l "    je .Ldtrd_resend";
-  l "    cmp byte ptr [rbx], 23";
-  l "    jne .Ldtrd_next";
-  l "    mov rax, [rbp]";
+  l {|    xor eax, eax
+    movzx ecx, byte ptr [rbx+5]
+    shl rax, 8
+    or rax, rcx
+    movzx ecx, byte ptr [rbx+6]
+    shl rax, 8
+    or rax, rcx
+    movzx ecx, byte ptr [rbx+7]
+    shl rax, 8
+    or rax, rcx
+    movzx ecx, byte ptr [rbx+8]
+    shl rax, 8
+    or rax, rcx
+    movzx ecx, byte ptr [rbx+9]
+    shl rax, 8
+    or rax, rcx
+    movzx ecx, byte ptr [rbx+10]
+    shl rax, 8
+    or rax, rcx
+    mov [rbp+64], rax
+    cmp byte ptr [rbx], 21
+    je .Ldtrd_dead
+    cmp byte ptr [rbx], 22
+    je .Ldtrd_resend
+    cmp byte ptr [rbx], 23
+    jne .Ldtrd_next
+    mov rax, [rbp]|};
   f "    mov rcx, [rax+%d]" s_seq_r;
   l "    cmp [rbp+64], rcx";
   l "    jbe .Ldtrd_next";
   (* plain buffer bound: session plain capacity 16384 *)
-  l "    mov rax, [rbp+56]";
-  l "    cmp rax, 24";
-  l "    jb .Ldtrd_next";
-  l "    sub rax, 24";
-  l "    mov rcx, [rbp]";
+  l {|    mov rax, [rbp+56]
+    cmp rax, 24
+    jb .Ldtrd_next
+    sub rax, 24
+    mov rcx, [rbp]|};
   f "    add rax, [rcx+%d]" s_plain_len;
   l "    cmp rax, 16384";
   l "    jbe .Ldtrd_dec";
   l "    mov rax, [rbp]";
   f "    cmp qword ptr [rax+%d], 0" s_plain_len;
-  l "    jne .Ldtrd_have";
-  l "    jmp .Ldtrd_dead";
-  l ".Ldtrd_dec:";
-  l "    mov rdi, [rbp]";
-  l "    mov esi, 23";
-  l "    mov rdx, [rbp+64]";
-  l "    lea rcx, [rbx+13]";
-  l "    mov r8, [rbp+56]";
-  l "    mov rax, [rbp]";
+  l {|    jne .Ldtrd_have
+    jmp .Ldtrd_dead
+.Ldtrd_dec:
+    mov rdi, [rbp]
+    mov esi, 23
+    mov rdx, [rbp+64]
+    lea rcx, [rbx+13]
+    mov r8, [rbp+56]
+    mov rax, [rbp]|};
   f "    lea r9, [rax+%d]" s_plain;
   f "    add r9, [rax+%d]" s_plain_len;
-  l "    call .Ldt_dec_rec";
-  l "    test rax, rax";
-  l "    js .Ldtrd_next";
-  l "    mov rcx, [rbp]";
+  l {|    call .Ldt_dec_rec
+    test rax, rax
+    js .Ldtrd_next
+    mov rcx, [rbp]|};
   f "    add [rcx+%d], rax" s_plain_len;
   l "    mov rax, [rbp+64]";
   f "    mov [rcx+%d], rax" s_seq_r;
-  l "    jmp .Ldtrd_next";
-  l ".Ldtrd_resend:";
-  l "    mov rdi, [rbp]";
-  l "    mov rax, [rbp]";
+  l {|    jmp .Ldtrd_next
+.Ldtrd_resend:
+    mov rdi, [rbp]
+    mov rax, [rbp]|};
   f "    lea rsi, [rax+%d]" s_final;
   f "    mov rdx, [rax+%d]" s_final_len;
-  l "    call .Ldt_sess_send";
-  l ".Ldtrd_next:";
-  l "    mov rax, [rbp+56]";
-  l "    lea r12, [r12+rax+13]";
-  l "    jmp .Ldtrd_rec";
-  l ".Ldtrd_dead:";
-  l "    mov rax, [rbp]";
+  l {|    call .Ldt_sess_send
+.Ldtrd_next:
+    mov rax, [rbp+56]
+    lea r12, [r12+rax+13]
+    jmp .Ldtrd_rec
+.Ldtrd_dead:
+    mov rax, [rbp]|};
   f "    mov qword ptr [rax+%d], 1" s_dead;
-  l ".Ldtrd_fail:";
-  l "    mov rax, -5";
-  l "    jmp .Ldtrd_out";
-  l ".Ldtrd_bad22:";
-  l "    mov rax, -22";
-  l ".Ldtrd_out:";
-  l "    lea rsp, [rbp+20512]";
-  l "    pop r15";
-  l "    pop r14";
-  l "    pop r13";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    pop rbp";
-  l "    ret";
+  l {|.Ldtrd_fail:
+    mov rax, -5
+    jmp .Ldtrd_out
+.Ldtrd_bad22:
+    mov rax, -22
+.Ldtrd_out:
+    lea rsp, [rbp+20512]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret|};
   (* ---- write ---- *)
-  l "sa_std_dtls_server_write:";
-  l "    test rcx, rcx";
-  l "    jz .Lpf_bad22";
-  l "    mov qword ptr [rcx], 0";
-  l "    push rbp";
-  l "    push rbx";
-  l "    push r12";
-  l "    push r13";
-  l "    push r14";
-  l "    push r15";
-  l "    sub rsp, 9472";
-  l "    mov rbp, rsp";
-  l "    mov [rbp], rdi";
-  l "    mov [rbp+8], rsi";
-  l "    mov [rbp+16], rdx";
-  l "    mov [rbp+24], rcx";
-  l "    call .Ldt_sess_valid";
-  l "    test eax, eax";
-  l "    jnz .Ldtwr_bad22";
-  l "    cmp qword ptr [rbp+8], 0";
-  l "    je .Ldtwr_bad22";
-  l "    cmp qword ptr [rbp+16], 0";
-  l "    jl .Ldtwr_bad22";
-  l "    je .Ldtwr_fail";
-  l "    mov rax, [rbp]";
+  l {|sa_std_dtls_server_write:
+    test rcx, rcx
+    jz .Lpf_bad22
+    mov qword ptr [rcx], 0
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 9472
+    mov rbp, rsp
+    mov [rbp], rdi
+    mov [rbp+8], rsi
+    mov [rbp+16], rdx
+    mov [rbp+24], rcx
+    call .Ldt_sess_valid
+    test eax, eax
+    jnz .Ldtwr_bad22
+    cmp qword ptr [rbp+8], 0
+    je .Ldtwr_bad22
+    cmp qword ptr [rbp+16], 0
+    jl .Ldtwr_bad22
+    je .Ldtwr_fail
+    mov rax, [rbp]|};
   f "    cmp qword ptr [rax+%d], 0" s_dead;
-  l "    jne .Ldtwr_fail";
-  l "    mov qword ptr [rbp+32], 0";
-  l ".Ldtwr_loop:";
-  l "    mov rax, [rbp+32]";
-  l "    cmp rax, [rbp+16]";
-  l "    jae .Ldtwr_done";
-  l "    mov rcx, [rbp+16]";
-  l "    sub rcx, rax";
-  l "    cmp rcx, 8192";
-  l "    jbe .Ldtwr_n";
-  l "    mov rcx, 8192";
-  l ".Ldtwr_n:";
-  l "    mov [rbp+40], rcx";
-  l "    mov rdi, [rbp]";
-  l "    mov esi, 23";
-  l "    mov rdx, [rbp+8]";
-  l "    add rdx, [rbp+32]";
-  l "    lea r8, [rbp+1024]";
-  l "    call .Ldt_enc_rec";
-  l "    mov rdi, [rbp]";
-  l "    lea rsi, [rbp+1024]";
-  l "    mov rdx, rax";
-  l "    call .Ldt_sess_send";
-  l "    test eax, eax";
-  l "    jnz .Ldtwr_dead";
-  l "    mov rax, [rbp+40]";
-  l "    add [rbp+32], rax";
-  l "    jmp .Ldtwr_loop";
-  l ".Ldtwr_done:";
-  l "    mov rax, [rbp+24]";
-  l "    mov rcx, [rbp+16]";
-  l "    mov [rax], rcx";
-  l "    xor eax, eax";
-  l "    jmp .Ldtwr_out";
-  l ".Ldtwr_dead:";
-  l "    mov rax, [rbp]";
+  l {|    jne .Ldtwr_fail
+    mov qword ptr [rbp+32], 0
+.Ldtwr_loop:
+    mov rax, [rbp+32]
+    cmp rax, [rbp+16]
+    jae .Ldtwr_done
+    mov rcx, [rbp+16]
+    sub rcx, rax
+    cmp rcx, 8192
+    jbe .Ldtwr_n
+    mov rcx, 8192
+.Ldtwr_n:
+    mov [rbp+40], rcx
+    mov rdi, [rbp]
+    mov esi, 23
+    mov rdx, [rbp+8]
+    add rdx, [rbp+32]
+    lea r8, [rbp+1024]
+    call .Ldt_enc_rec
+    mov rdi, [rbp]
+    lea rsi, [rbp+1024]
+    mov rdx, rax
+    call .Ldt_sess_send
+    test eax, eax
+    jnz .Ldtwr_dead
+    mov rax, [rbp+40]
+    add [rbp+32], rax
+    jmp .Ldtwr_loop
+.Ldtwr_done:
+    mov rax, [rbp+24]
+    mov rcx, [rbp+16]
+    mov [rax], rcx
+    xor eax, eax
+    jmp .Ldtwr_out
+.Ldtwr_dead:
+    mov rax, [rbp]|};
   f "    mov qword ptr [rax+%d], 1" s_dead;
-  l ".Ldtwr_fail:";
-  l "    mov rax, -5";
-  l "    jmp .Ldtwr_out";
-  l ".Ldtwr_bad22:";
-  l "    mov rax, -22";
-  l ".Ldtwr_out:";
-  l "    lea rsp, [rbp+9472]";
-  l "    pop r15";
-  l "    pop r14";
-  l "    pop r13";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    pop rbp";
-  l "    ret";
+  l {|.Ldtwr_fail:
+    mov rax, -5
+    jmp .Ldtwr_out
+.Ldtwr_bad22:
+    mov rax, -22
+.Ldtwr_out:
+    lea rsp, [rbp+9472]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret|};
   (* ---- close ---- *)
-  l "sa_std_dtls_server_close:";
-  l "    test rdi, rdi";
-  l "    jz .Lpf_ok0";
-  l "    push rbp";
-  l "    push rbx";
-  l "    push r12";
-  l "    sub rsp, 512";
-  l "    mov rbp, rsp";
-  l "    mov [rbp], rdi";
-  l "    call .Ldt_sess_valid";
-  l "    test eax, eax";
-  l "    jnz .Ldtcl_bad22";
-  l "    mov rax, [rbp]";
+  l {|sa_std_dtls_server_close:
+    test rdi, rdi
+    jz .Lpf_ok0
+    push rbp
+    push rbx
+    push r12
+    sub rsp, 512
+    mov rbp, rsp
+    mov [rbp], rdi
+    call .Ldt_sess_valid
+    test eax, eax
+    jnz .Ldtcl_bad22
+    mov rax, [rbp]|};
   f "    cmp qword ptr [rax+%d], 0" s_dead;
-  l "    jne .Ldtcl_inval";
-  l "    mov word ptr [rbp+64], 0x0001";
-  l "    mov rdi, [rbp]";
-  l "    mov esi, 21";
-  l "    lea rdx, [rbp+64]";
-  l "    mov ecx, 2";
-  l "    lea r8, [rbp+128]";
-  l "    call .Ldt_enc_rec";
-  l "    mov rdi, [rbp]";
-  l "    lea rsi, [rbp+128]";
-  l "    mov rdx, rax";
-  l "    call .Ldt_sess_send";
-  l ".Ldtcl_inval:";
-  l "    mov rax, [rbp]";
+  l {|    jne .Ldtcl_inval
+    mov word ptr [rbp+64], 0x0001
+    mov rdi, [rbp]
+    mov esi, 21
+    lea rdx, [rbp+64]
+    mov ecx, 2
+    lea r8, [rbp+128]
+    call .Ldt_enc_rec
+    mov rdi, [rbp]
+    lea rsi, [rbp+128]
+    mov rdx, rax
+    call .Ldt_sess_send
+.Ldtcl_inval:
+    mov rax, [rbp]|};
   f "    mov qword ptr [rax+%d], 1" s_dead;
-  l "    mov dword ptr [rax], 0";
-  l "    xor eax, eax";
-  l "    jmp .Ldtcl_out";
-  l ".Ldtcl_bad22:";
-  l "    mov rax, -22";
-  l ".Ldtcl_out:";
-  l "    lea rsp, [rbp+512]";
-  l "    pop r12";
-  l "    pop rbx";
-  l "    pop rbp";
-  l "    ret";
-  l ".Ldt_lbl_master: .ascii \"master secret\"";
-  l ".Ldt_lbl_keyexp: .ascii \"key expansion\"";
-  l ".Ldt_lbl_cfin: .ascii \"client finished\"";
-  l ".Ldt_lbl_sfin: .ascii \"server finished\"";
-  l ".Ldt_digestinfo256: .byte 0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20";
-  l ".Ldt_digestinfo384: .byte 0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30";
+  l {|    mov dword ptr [rax], 0
+    xor eax, eax
+    jmp .Ldtcl_out
+.Ldtcl_bad22:
+    mov rax, -22
+.Ldtcl_out:
+    lea rsp, [rbp+512]
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+.Ldt_lbl_master: .ascii "master secret"
+.Ldt_lbl_keyexp: .ascii "key expansion"
+.Ldt_lbl_cfin: .ascii "client finished"
+.Ldt_lbl_sfin: .ascii "server finished"
+.Ldt_digestinfo256: .byte 0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20
+.Ldt_digestinfo384: .byte 0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30|};
   l ".Ldt_digestinfo512: .byte 0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40"
 
 let emit_builtins ~link ~mode m buf =
@@ -5082,10 +5082,10 @@ let emit_builtins ~link ~mode m buf =
      fatal allocation path funnels here: write the reason to
      stderr, then exit with the caller's code in edi (235 for a
      plain alloc/arena_alloc, 40 for realloc).  Never returns. *)
-  e "# .Lsa_oom_die: edi=exit code -> stderr diagnostic, exit(edi)";
-  e ".Lsa_oom_die:";
-  e "    mov r8d, edi";
-  e "    lea rsi, [rip + .Lsa_oom_msg]";
+  e {|# .Lsa_oom_die: edi=exit code -> stderr diagnostic, exit(edi)
+.Lsa_oom_die:
+    mov r8d, edi
+    lea rsi, [rip + .Lsa_oom_msg]|};
   begin
     let msg =
       "fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed\n"
@@ -5369,13 +5369,13 @@ let emit_builtins ~link ~mode m buf =
       e "    pop rbp";
       e "    ret"
     end else begin
-    e "    mov rax, [rsp]";
-    e "    mov [rip + sa_argc], rax";
-    e "    lea rax, [rsp + 8]";
-    e "    mov [rip + sa_argv], rax";
-    e "    mov rcx, [rip + sa_argc]";
-    e "    lea rax, [rax+rcx*8+8]";
-    e "    mov [rip + sa_envp], rax";
+    e {|    mov rax, [rsp]
+    mov [rip + sa_argc], rax
+    lea rax, [rsp + 8]
+    mov [rip + sa_argv], rax
+    mov rcx, [rip + sa_argc]
+    lea rax, [rax+rcx*8+8]
+    mov [rip + sa_envp], rax|};
     if thr_mode then begin
       (* main-thread TCB: FS base -> sa_thr_main_tcb, self ptr at +96,
          cached tid at +80; errno/tls slots zero in BSS *)
@@ -5407,10 +5407,10 @@ let emit_builtins ~link ~mode m buf =
          (* fallible main: eax=status, rdx=payload; exit is the
             status when non-zero, else the payload (interp
             exit_code_of_result); plain eax dropped return 1 *)
-         e "    test eax, eax";
-         e "    jnz .Lsa_main_exit";
-         e "    mov eax, edx";
-         e ".Lsa_main_exit:";
+         e {|    test eax, eax
+    jnz .Lsa_main_exit
+    mov eax, edx
+.Lsa_main_exit:|};
          e "    mov edi, eax"
      | _ -> e "    mov edi, eax");
     e "    mov eax, 231";
@@ -5418,28 +5418,28 @@ let emit_builtins ~link ~mode m buf =
     end
   end;
   if declared "sa_print_bytes" && not (defined "sa_print_bytes") then begin
-    e "sa_print_bytes:";
-    e "    mov rdx, rsi";
-    e "    mov rsi, rdi";
-    e "    mov edi, 1";
-    e "    mov eax, 1";
-    e "    syscall";
+    e {|sa_print_bytes:
+    mov rdx, rsi
+    mov rsi, rdi
+    mov edi, 1
+    mov eax, 1
+    syscall|};
     e "    ret"
   end;
   if (declared "sys_print" || called "sys_print") && not (defined "sys_print") && not (declared "sa_print_bytes") then begin
-    e "sys_print:";
-    e "    mov rdx, rsi";
-    e "    mov rsi, rdi";
-    e "    mov edi, 1";
-    e "    mov eax, 1";
-    e "    syscall";
+    e {|sys_print:
+    mov rdx, rsi
+    mov rsi, rdi
+    mov edi, 1
+    mov eax, 1
+    syscall|};
     e "    ret"
   end;
   if (declared "sys_exit" || called "sys_exit") && not (defined "sys_exit") then begin
-    e "sys_exit:";
-    e "    mov edi, edi";
-    e "    mov eax, 231";
-    e "    syscall";
+    e {|sys_exit:
+    mov edi, edi
+    mov eax, 231
+    syscall|};
     e "    ud2"
   end;
   if (declared "sys_argc" || called "sys_argc") && not (defined "sys_argc") then begin
@@ -5828,10 +5828,10 @@ let emit_builtins ~link ~mode m buf =
       e "    ret"
     end
     else begin
-      e "mmap:";
-      e "    mov r10, rcx";
-      e "    mov eax, 9";
-      e "    syscall";
+      e {|mmap:
+    mov r10, rcx
+    mov eax, 9
+    syscall|};
       e "    ret"
     end
   end;
@@ -5991,10 +5991,10 @@ let emit_builtins ~link ~mode m buf =
     call .Lsa_math_exp_core
     movq xmm1, [rsp+8]|};
       List.iter e combine;
-      e "    mov rax, 0x3fe0000000000000";
-      e "    movq xmm1, rax";
-      e "    mulsd xmm0, xmm1";
-      e "    add rsp, 24";
+      e {|    mov rax, 0x3fe0000000000000
+    movq xmm1, rax
+    mulsd xmm0, xmm1
+    add rsp, 24|};
       e "    ret"
     end
   in
@@ -6032,11 +6032,11 @@ let emit_builtins ~link ~mode m buf =
     ret|}
   end;
   if declared "sa_math_expm1" && not (defined "sa_math_expm1") then begin
-    e "sa_math_expm1:";
-    e "    call .Lsa_math_exp_core";
-    e "    mov rax, 0x3ff0000000000000";
-    e "    movq xmm1, rax";
-    e "    subsd xmm0, xmm1";
+    e {|sa_math_expm1:
+    call .Lsa_math_exp_core
+    mov rax, 0x3ff0000000000000
+    movq xmm1, rax
+    subsd xmm0, xmm1|};
     e "    ret"
   end;
   math1 "sa_math_log1p"
@@ -11028,46 +11028,46 @@ let emit_builtins ~link ~mode m buf =
     e "    jmp .Ljw_end_common";
     end;
     if declared "sa_json_writer_write_bool" && not (defined "sa_json_writer_write_bool") then begin
-    e "sa_json_writer_write_bool:";
-    e "    mov rdx, rsi";
-    e "    xor esi, esi";
-    e "    xor ecx, ecx";
-    e "    jmp .Ljw_write_common";
+    e {|sa_json_writer_write_bool:
+    mov rdx, rsi
+    xor esi, esi
+    xor ecx, ecx
+    jmp .Ljw_write_common|};
     end;
     if declared "sa_json_writer_write_i64" && not (defined "sa_json_writer_write_i64") then begin
-    e "sa_json_writer_write_i64:";
-    e "    mov rdx, rsi";
-    e "    mov esi, 1";
-    e "    xor ecx, ecx";
-    e "    jmp .Ljw_write_common";
+    e {|sa_json_writer_write_i64:
+    mov rdx, rsi
+    mov esi, 1
+    xor ecx, ecx
+    jmp .Ljw_write_common|};
     end;
     if declared "sa_json_writer_write_f64" && not (defined "sa_json_writer_write_f64") then begin
-    e "sa_json_writer_write_f64:";
-    e "    mov rdx, rsi";
-    e "    mov esi, 2";
-    e "    xor ecx, ecx";
-    e "    jmp .Ljw_write_common";
+    e {|sa_json_writer_write_f64:
+    mov rdx, rsi
+    mov esi, 2
+    xor ecx, ecx
+    jmp .Ljw_write_common|};
     end;
     if declared "sa_json_writer_write_string" && not (defined "sa_json_writer_write_string") then begin
-    e "sa_json_writer_write_string:";
-    e "    mov rcx, rdx";
-    e "    mov rdx, rsi";
-    e "    mov esi, 4";
-    e "    jmp .Ljw_write_common";
+    e {|sa_json_writer_write_string:
+    mov rcx, rdx
+    mov rdx, rsi
+    mov esi, 4
+    jmp .Ljw_write_common|};
     end;
     if declared "sa_json_writer_write_null" && not (defined "sa_json_writer_write_null") then begin
-    e "sa_json_writer_write_null:";
-    e "    mov esi, 3";
-    e "    xor edx, edx";
-    e "    xor ecx, ecx";
-    e "    jmp .Ljw_write_common";
+    e {|sa_json_writer_write_null:
+    mov esi, 3
+    xor edx, edx
+    xor ecx, ecx
+    jmp .Ljw_write_common|};
     end;
     if declared "sa_json_writer_write_node" && not (defined "sa_json_writer_write_node") then begin
-    e "sa_json_writer_write_node:";
-    e "    mov rdx, rsi";
-    e "    mov esi, 5";
-    e "    xor ecx, ecx";
-    e "    jmp .Ljw_write_common";
+    e {|sa_json_writer_write_node:
+    mov rdx, rsi
+    mov esi, 5
+    xor ecx, ecx
+    jmp .Ljw_write_common|};
     end;
     if declared "sa_json_writer_object_field" && not (defined "sa_json_writer_object_field") then begin
     e {|sa_json_writer_object_field:
@@ -11106,46 +11106,46 @@ let emit_builtins ~link ~mode m buf =
     ret|};
     end;
     if declared "sa_json_writer_field_string" && not (defined "sa_json_writer_field_string") then begin
-    e "sa_json_writer_field_string:";
-    e "    mov r9, r8";
-    e "    mov r8, rcx";
-    e "    mov ecx, 4";
-    e "    jmp .Ljw_field_common";
+    e {|sa_json_writer_field_string:
+    mov r9, r8
+    mov r8, rcx
+    mov ecx, 4
+    jmp .Ljw_field_common|};
     end;
     if declared "sa_json_writer_field_bool" && not (defined "sa_json_writer_field_bool") then begin
-    e "sa_json_writer_field_bool:";
-    e "    mov r8, rcx";
-    e "    xor r9d, r9d";
-    e "    xor ecx, ecx";
-    e "    jmp .Ljw_field_common";
+    e {|sa_json_writer_field_bool:
+    mov r8, rcx
+    xor r9d, r9d
+    xor ecx, ecx
+    jmp .Ljw_field_common|};
     end;
     if declared "sa_json_writer_field_i64" && not (defined "sa_json_writer_field_i64") then begin
-    e "sa_json_writer_field_i64:";
-    e "    mov r8, rcx";
-    e "    xor r9d, r9d";
-    e "    mov ecx, 1";
-    e "    jmp .Ljw_field_common";
+    e {|sa_json_writer_field_i64:
+    mov r8, rcx
+    xor r9d, r9d
+    mov ecx, 1
+    jmp .Ljw_field_common|};
     end;
     if declared "sa_json_writer_field_f64" && not (defined "sa_json_writer_field_f64") then begin
-    e "sa_json_writer_field_f64:";
-    e "    mov r8, rcx";
-    e "    xor r9d, r9d";
-    e "    mov ecx, 2";
-    e "    jmp .Ljw_field_common";
+    e {|sa_json_writer_field_f64:
+    mov r8, rcx
+    xor r9d, r9d
+    mov ecx, 2
+    jmp .Ljw_field_common|};
     end;
     if declared "sa_json_writer_field_null" && not (defined "sa_json_writer_field_null") then begin
-    e "sa_json_writer_field_null:";
-    e "    xor r8d, r8d";
-    e "    xor r9d, r9d";
-    e "    mov ecx, 3";
-    e "    jmp .Ljw_field_common";
+    e {|sa_json_writer_field_null:
+    xor r8d, r8d
+    xor r9d, r9d
+    mov ecx, 3
+    jmp .Ljw_field_common|};
     end;
     if declared "sa_json_writer_field_node" && not (defined "sa_json_writer_field_node") then begin
-    e "sa_json_writer_field_node:";
-    e "    mov r8, rcx";
-    e "    xor r9d, r9d";
-    e "    mov ecx, 5";
-    e "    jmp .Ljw_field_common";
+    e {|sa_json_writer_field_node:
+    mov r8, rcx
+    xor r9d, r9d
+    mov ecx, 5
+    jmp .Ljw_field_common|};
     end;
     if declared "sa_json_writer_finish" && not (defined "sa_json_writer_finish") then begin
     e {|sa_json_writer_finish:
@@ -12615,12 +12615,12 @@ sa_json_scanner_free:
     (* core-allocator descriptors (fmt_finish/btoa/atob) are really
        released; heap_free validates, so double/bogus/legacy bump
        handles (e.g. random_uuid, still bump) are a safe no-op. *)
-    e "sa_fmt_buffer_free:";
-    e "    test rdi, rdi";
-    e "    jz .Lfmt_buf_free_done";
-    e "    call .Lsa_heap_free";
-    e ".Lfmt_buf_free_done:";
-    e "    xor eax, eax";
+    e {|sa_fmt_buffer_free:
+    test rdi, rdi
+    jz .Lfmt_buf_free_done
+    call .Lsa_heap_free
+.Lfmt_buf_free_done:
+    xor eax, eax|};
     e "    ret"
   end;
   (* shared core needs at least one fmt entry declared *)
@@ -12879,12 +12879,12 @@ sa_fmt_false_str:
     ret|}
   end;
   if declared "sa_fd_close" && not (defined "sa_fd_close") then begin
-    e "sa_fd_close:";
-    e "    mov eax, 3";
-    e "    syscall";
-    e "    cmp rax, 0";
-    e "    jl .Lsfd_err";
-    e "    xor eax, eax";
+    e {|sa_fd_close:
+    mov eax, 3
+    syscall
+    cmp rax, 0
+    jl .Lsfd_err
+    xor eax, eax|};
     e "    ret"
   end;
   if (declared "sa_fd_read" && not (defined "sa_fd_read"))
@@ -12893,10 +12893,10 @@ sa_fmt_false_str:
     e ".Lsfd_einval:";
     if thr_mode && not dynamic then e "    mov qword ptr fs:[16], 22"
     else e "    mov qword ptr [rip + sa_last_errno_state], 22";
-    e "    mov rax, -1";
-    e "    ret";
-    e ".Lsfd_err:";
-    e "    neg rax";
+    e {|    mov rax, -1
+    ret
+.Lsfd_err:
+    neg rax|};
     if thr_mode && not dynamic then e "    mov qword ptr fs:[16], rax"
     else e "    mov [rip + sa_last_errno_state], rax";
     e "    mov rax, -1";
@@ -13528,12 +13528,12 @@ sa_fmt_false_str:
     mov rcx, rax
     neg rcx|};
       errno_write "rcx";
-      e "    add rsp, 64";
-      e "    pop r15";
-      e "    pop r14";
-      e "    pop r13";
-      e "    pop r12";
-      e "    pop rbx";
+      e {|    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx|};
       e "    ret"
     end;
     if (declared "sa_unix_execve" && not (defined "sa_unix_execve"))
@@ -13765,10 +13765,10 @@ sa_fmt_false_str:
     ret|}
     end;
     if declared "sa_umask" && not (defined "sa_umask") then begin
-      e "sa_umask:";
-      e "    movsxd rdi, edi";
-      e "    mov eax, 95";
-      e "    syscall";
+      e {|sa_umask:
+    movsxd rdi, edi
+    mov eax, 95
+    syscall|};
       e "    ret"
     end;
     if (declared "sa_stat" && not (defined "sa_stat"))
@@ -14125,12 +14125,12 @@ sa_fmt_false_str:
     neg rax
     jmp .Lspawn_fail_pipe|}
       end else begin
-        e "    mov eax, 57";
-        e "    syscall";
-        e "    test rax, rax";
-        e "    jz .Lspawn_child";
-        e "    jl .Lspawn_fail_pipe";
-        e "    mov [rsp+64], rax";
+        e {|    mov eax, 57
+    syscall
+    test rax, rax
+    jz .Lspawn_child
+    jl .Lspawn_fail_pipe
+    mov [rsp+64], rax|};
         e "    jmp .Lspawn_parent"
       end;
       (* child: any failure writes errno i32 to xerr_w, exits 127 *)
@@ -15174,12 +15174,12 @@ sa_username_str:
     ret|}
     end;
     if declared "sa_thr_mutex_lock" && not (defined "sa_thr_mutex_lock") then begin
-      e "sa_thr_mutex_lock:";
-      e "    test rdi, rdi";
-      e "    jz .Lthr_mlock_inval";
-      e "    jmp .Lsa_thr_mutex_lock_inner";
-      e ".Lthr_mlock_inval:";
-      e "    mov rax, -22";
+      e {|sa_thr_mutex_lock:
+    test rdi, rdi
+    jz .Lthr_mlock_inval
+    jmp .Lsa_thr_mutex_lock_inner
+.Lthr_mlock_inval:
+    mov rax, -22|};
       e "    ret"
     end;
     if declared "sa_thr_mutex_try_lock" && not (defined "sa_thr_mutex_try_lock") then begin
@@ -15207,12 +15207,12 @@ sa_username_str:
     ret|}
     end;
     if declared "sa_thr_mutex_unlock" && not (defined "sa_thr_mutex_unlock") then begin
-      e "sa_thr_mutex_unlock:";
-      e "    test rdi, rdi";
-      e "    jz .Lthr_munlock_inval";
-      e "    jmp .Lsa_thr_mutex_unlock_inner";
-      e ".Lthr_munlock_inval:";
-      e "    mov rax, -22";
+      e {|sa_thr_mutex_unlock:
+    test rdi, rdi
+    jz .Lthr_munlock_inval
+    jmp .Lsa_thr_mutex_unlock_inner
+.Lthr_munlock_inval:
+    mov rax, -22|};
       e "    ret"
     end;
     if declared "sa_thr_mutex_owner" && not (defined "sa_thr_mutex_owner") then begin
@@ -15394,11 +15394,11 @@ sa_username_str:
        unit outside this object's text; no bounds check
        (komodo 63146 point 4) *)
     if mode <> Runtime then begin
-      e "    lea rax, [rip + sa_text_begin]";
-      e "    cmp r12, rax";
-      e "    jb .Lsa_task_spawn_bad";
-      e "    lea rax, [rip + sa_text_end]";
-      e "    cmp r12, rax";
+      e {|    lea rax, [rip + sa_text_begin]
+    cmp r12, rax
+    jb .Lsa_task_spawn_bad
+    lea rax, [rip + sa_text_end]
+    cmp r12, rax|};
       e "    jae .Lsa_task_spawn_bad"
     end else begin
       e "    test r12, r12";
@@ -15471,11 +15471,11 @@ sa_username_str:
     ret|}
   end;
   if declared "sa_sys_exit" && not (defined "sa_sys_exit") then begin
-    e "sa_sys_exit:";
-    e "    mov edi, edi";
-    e "    mov eax, 231";
-    e "    syscall";
-    e "    ud2";
+    e {|sa_sys_exit:
+    mov edi, edi
+    mov eax, 231
+    syscall
+    ud2|};
   end;
   if declared "sa_std_println" && not (defined "sa_std_println") then begin
     e {|sa_std_println:
@@ -15876,22 +15876,22 @@ sa_username_str:
     ret|};
   end;
   if declared "sa_task_spawn_supervised" && not (defined "sa_task_spawn_supervised") then begin
-    e "sa_task_spawn_supervised:";
-    e "    push rbx";
-    e "    push r12";
-    e "    push r13";
-    e "    mov rbx, r8";
-    e "    mov r12, rdi";
-    e "    mov r13, rsi";
+    e {|sa_task_spawn_supervised:
+    push rbx
+    push r12
+    push r13
+    mov rbx, r8
+    mov r12, rdi
+    mov r13, rsi|};
     (* runtime mode: entry may live in a separately compiled
        unit outside this object's text; no bounds check
        (komodo 63146 point 4) *)
     if mode <> Runtime then begin
-      e "    lea rax, [rip + sa_text_begin]";
-      e "    cmp r12, rax";
-      e "    jb .Lsa_sup_bad";
-      e "    lea rax, [rip + sa_text_end]";
-      e "    cmp r12, rax";
+      e {|    lea rax, [rip + sa_text_begin]
+    cmp r12, rax
+    jb .Lsa_sup_bad
+    lea rax, [rip + sa_text_end]
+    cmp r12, rax|};
       e "    jae .Lsa_sup_bad"
     end else begin
       e "    test r12, r12";
@@ -15940,16 +15940,16 @@ sa_username_str:
     ret|};
   end;
   if declared "sa_task_current" && not (defined "sa_task_current") then begin
-    e "sa_task_current:";
-    e "    mov qword ptr [rdi], 0";
-    e "    xor eax, eax";
-    e "    ret";
+    e {|sa_task_current:
+    mov qword ptr [rdi], 0
+    xor eax, eax
+    ret|};
   end;
   if declared "sa_task_live_count" && not (defined "sa_task_live_count") then begin
-    e "sa_task_live_count:";
-    e "    mov qword ptr [rdi], 0";
-    e "    xor eax, eax";
-    e "    ret";
+    e {|sa_task_live_count:
+    mov qword ptr [rdi], 0
+    xor eax, eax
+    ret|};
   end;
   if declared "sa_task_deadlock_guard_arm" && not (defined "sa_task_deadlock_guard_arm") then begin
     e "sa_task_deadlock_guard_arm:";
@@ -16386,12 +16386,12 @@ sa_username_str:
     ret|}
   end;
   if declared "sa_sync_mutex_new" && not (defined "sa_sync_mutex_new") then begin
-    e "sa_sync_mutex_new:";
-    e "    mov rax, [rip + sa_sync_next]";
-    e "    inc rax";
-    e "    mov [rip + sa_sync_next], rax";
-    e "    mov [rdi], rax";
-    e "    xor eax, eax";
+    e {|sa_sync_mutex_new:
+    mov rax, [rip + sa_sync_next]
+    inc rax
+    mov [rip + sa_sync_next], rax
+    mov [rdi], rax
+    xor eax, eax|};
     e "    ret"
   end;
   if declared "sa_sync_mutex_lock" && not (defined "sa_sync_mutex_lock") then begin
@@ -16548,12 +16548,12 @@ sa_username_str:
     ret|}
   end;
   if declared "sa_sync_waitgroup_new" && not (defined "sa_sync_waitgroup_new") then begin
-    e "sa_sync_waitgroup_new:";
-    e "    mov rax, [rip + sa_sync_next]";
-    e "    inc rax";
-    e "    mov [rip + sa_sync_next], rax";
-    e "    mov [rdi], rax";
-    e "    xor eax, eax";
+    e {|sa_sync_waitgroup_new:
+    mov rax, [rip + sa_sync_next]
+    inc rax
+    mov [rip + sa_sync_next], rax
+    mov [rdi], rax
+    xor eax, eax|};
     e "    ret"
   end;
   if declared "sa_sync_waitgroup_add" && not (defined "sa_sync_waitgroup_add") then begin
@@ -35039,12 +35039,12 @@ e ".Lmp_fin_fail1:";
     (* core-allocator descriptors (encode/decode) are really
        released; heap_free validates, so double/bogus/legacy bump
        handles are a safe no-op.  Return stays 0 as before. *)
-    e "sa_std_compress_buffer_free:";
-    e "    test rdi, rdi";
-    e "    jz .Lcomp_buf_free_done";
-    e "    call .Lsa_heap_free";
-    e ".Lcomp_buf_free_done:";
-    e "    xor eax, eax";
+    e {|sa_std_compress_buffer_free:
+    test rdi, rdi
+    jz .Lcomp_buf_free_done
+    call .Lsa_heap_free
+.Lcomp_buf_free_done:
+    xor eax, eax|};
     e "    ret"
   end;
   if declared "sa_mysql_connect" || declared "sa_pg_connect" || declared "sa_pg_bind_f64" || declared "sa_fmt_f64" || declared "sa_fmt_f64_into" ||
@@ -35109,12 +35109,12 @@ e ".Lmp_fin_fail1:";
     ret|}
   end;
   if declared "sa_fmt_f64" && not (defined "sa_fmt_f64") then begin
-    e "sa_fmt_f64:";
-    e "    sub rsp, 128";
-    e "    lea r10, [rsp+120]";
-    e "    call .Lsa_fmt_f64_core";
-    e "    call .Lsa_fmt_finish";
-    e "    add rsp, 128";
+    e {|sa_fmt_f64:
+    sub rsp, 128
+    lea r10, [rsp+120]
+    call .Lsa_fmt_f64_core
+    call .Lsa_fmt_finish
+    add rsp, 128|};
     e "    ret"
   end;
   if declared "sa_fmt_f64_into" && not (defined "sa_fmt_f64_into") then begin
@@ -35291,12 +35291,12 @@ e ".Lmp_fin_fail1:";
     ret|}
   end;
   if declared "sa_fmt_f64_shortest" && not (defined "sa_fmt_f64_shortest") then begin
-    e "sa_fmt_f64_shortest:";
-    e "    sub rsp, 176";
-    e "    lea r10, [rsp+120]";
-    e "    call .Lsa_f64_shortest_core";
-    e "    call .Lsa_fmt_finish";
-    e "    add rsp, 176";
+    e {|sa_fmt_f64_shortest:
+    sub rsp, 176
+    lea r10, [rsp+120]
+    call .Lsa_f64_shortest_core
+    call .Lsa_fmt_finish
+    add rsp, 176|};
     e "    ret"
   end;
   if declared "sa_fmt_f64_shortest_into" && not (defined "sa_fmt_f64_shortest_into") then begin
@@ -36787,13 +36787,13 @@ e ".Lmp_fin_fail1:";
     mov eax, 5
     ret|};
     (* .Lsa_fs_fd: rdi=handle -> rax=fd (handles are fd+1000000) *)
-    e ".Lsa_fs_fd:";
-    e "    mov rax, rdi";
-    e "    cmp rax, 1000000";
-    e "    jb .Lfdx_done";
-    e "    sub rax, 1000000";
-    e ".Lfdx_done:";
-    e "    ret";
+    e {|.Lsa_fs_fd:
+    mov rax, rdi
+    cmp rax, 1000000
+    jb .Lfdx_done
+    sub rax, 1000000
+.Lfdx_done:
+    ret|};
     (* .Lsa_fs_pathz: rdi=src rsi=len rdx=dst, copies + NUL, returns rax=dst *)
     e {|.Lsa_fs_pathz:
     mov rcx, rsi
@@ -40404,13 +40404,13 @@ e ".Lmp_fin_fail1:";
               e (Printf.sprintf "    mov rax, [rdi+%d]" (16 + a1));
               e "    imul rax, rax, 1000";
               e (Printf.sprintf "    mov rcx, [rdi+%d]" (16 + a2));
-              e "    mov r8, rax";
-              e "    mov rax, rcx";
-              e "    xor edx, edx";
-              e "    mov rcx, 1000000";
-              e "    div rcx";
-              e "    add rax, r8";
-              e "    ret";
+              e {|    mov r8, rax
+    mov rax, rcx
+    xor edx, edx
+    mov rcx, 1000000
+    div rcx
+    add rax, r8
+    ret|};
               e (lp ^ "zero:");
               e "    xor eax, eax";
               e "    ret"
@@ -40504,12 +40504,12 @@ e ".Lmp_fin_fail1:";
     e ".Lfs_hex_tab:";
     e "    .ascii \"0123456789abcdef\"";
     (* .Lsa_fs_puts: rdi=dst rsi=src rdx=len -> rax=new dst *)
-    e ".Lsa_fs_puts:";
-    e "    mov rcx, rdx";
-    e "    cld";
-    e "    rep movsb";
-    e "    mov rax, rdi";
-    e "    ret";
+    e {|.Lsa_fs_puts:
+    mov rcx, rdx
+    cld
+    rep movsb
+    mov rax, rdi
+    ret|};
     (* .Lsa_fs_puti: rdi=dst rsi=i64 rdx=scratch -> rax=new dst (falls into putu) *)
     e {|.Lsa_fs_puti:
     cmp rsi, 0
@@ -40634,13 +40634,13 @@ e ".Lmp_fin_fail1:";
     add rsp, 48
     ret|};
     (* .Lsa_fs_meta_json: rdi=statbuf -> rax=handle *)
-    e ".Lsa_fs_meta_json:";
-    e "    sub rsp, 8320";
-    e "    mov [rsp], rdi";
-    e "    lea rax, [rsp+128]";
-    e "    mov [rsp+8], rax";
-    e "    mov rdi, [rsp+8]";
-    e "    lea rsi, [rip + .Lfsj_created]";
+    e {|.Lsa_fs_meta_json:
+    sub rsp, 8320
+    mov [rsp], rdi
+    lea rax, [rsp+128]
+    mov [rsp+8], rax
+    mov rdi, [rsp+8]
+    lea rsi, [rip + .Lfsj_created]|};
     e (Printf.sprintf "    mov edx, %d" _l1);
     e {|    call .Lsa_fs_puts
     mov [rsp+8], rax
@@ -40673,18 +40673,18 @@ e ".Lmp_fin_fail1:";
     mov rdi, [rsp+8]
     lea rsi, [rip + .Lfsj_false]|};
     e (Printf.sprintf "    mov edx, %d" _l18);
-    e "    call .Lsa_fs_puts";
-    e "    mov [rsp+8], rax";
-    e "    jmp .Lmj_b1d";
-    e ".Lmj_b1t:";
-    e "    mov rdi, [rsp+8]";
-    e "    lea rsi, [rip + .Lfsj_true]";
+    e {|    call .Lsa_fs_puts
+    mov [rsp+8], rax
+    jmp .Lmj_b1d
+.Lmj_b1t:
+    mov rdi, [rsp+8]
+    lea rsi, [rip + .Lfsj_true]|};
     e (Printf.sprintf "    mov edx, %d" _l17);
-    e "    call .Lsa_fs_puts";
-    e "    mov [rsp+8], rax";
-    e ".Lmj_b1d:";
-    e "    mov rdi, [rsp+8]";
-    e "    lea rsi, [rip + .Lfsj_isfile]";
+    e {|    call .Lsa_fs_puts
+    mov [rsp+8], rax
+.Lmj_b1d:
+    mov rdi, [rsp+8]
+    lea rsi, [rip + .Lfsj_isfile]|};
     e (Printf.sprintf "    mov edx, %d" _l3);
     e {|    call .Lsa_fs_puts
     mov [rsp+8], rax
@@ -40696,18 +40696,18 @@ e ".Lmp_fin_fail1:";
     mov rdi, [rsp+8]
     lea rsi, [rip + .Lfsj_false]|};
     e (Printf.sprintf "    mov edx, %d" _l18);
-    e "    call .Lsa_fs_puts";
-    e "    mov [rsp+8], rax";
-    e "    jmp .Lmj_b2d";
-    e ".Lmj_b2t:";
-    e "    mov rdi, [rsp+8]";
-    e "    lea rsi, [rip + .Lfsj_true]";
+    e {|    call .Lsa_fs_puts
+    mov [rsp+8], rax
+    jmp .Lmj_b2d
+.Lmj_b2t:
+    mov rdi, [rsp+8]
+    lea rsi, [rip + .Lfsj_true]|};
     e (Printf.sprintf "    mov edx, %d" _l17);
-    e "    call .Lsa_fs_puts";
-    e "    mov [rsp+8], rax";
-    e ".Lmj_b2d:";
-    e "    mov rdi, [rsp+8]";
-    e "    lea rsi, [rip + .Lfsj_issym]";
+    e {|    call .Lsa_fs_puts
+    mov [rsp+8], rax
+.Lmj_b2d:
+    mov rdi, [rsp+8]
+    lea rsi, [rip + .Lfsj_issym]|};
     e (Printf.sprintf "    mov edx, %d" _l4);
     e {|    call .Lsa_fs_puts
     mov [rsp+8], rax
@@ -40719,18 +40719,18 @@ e ".Lmp_fin_fail1:";
     mov rdi, [rsp+8]
     lea rsi, [rip + .Lfsj_false]|};
     e (Printf.sprintf "    mov edx, %d" _l18);
-    e "    call .Lsa_fs_puts";
-    e "    mov [rsp+8], rax";
-    e "    jmp .Lmj_b3d";
-    e ".Lmj_b3t:";
-    e "    mov rdi, [rsp+8]";
-    e "    lea rsi, [rip + .Lfsj_true]";
+    e {|    call .Lsa_fs_puts
+    mov [rsp+8], rax
+    jmp .Lmj_b3d
+.Lmj_b3t:
+    mov rdi, [rsp+8]
+    lea rsi, [rip + .Lfsj_true]|};
     e (Printf.sprintf "    mov edx, %d" _l17);
-    e "    call .Lsa_fs_puts";
-    e "    mov [rsp+8], rax";
-    e ".Lmj_b3d:";
-    e "    mov rdi, [rsp+8]";
-    e "    lea rsi, [rip + .Lfsj_mod]";
+    e {|    call .Lsa_fs_puts
+    mov [rsp+8], rax
+.Lmj_b3d:
+    mov rdi, [rsp+8]
+    lea rsi, [rip + .Lfsj_mod]|};
     e (Printf.sprintf "    mov edx, %d" _l5);
     e {|    call .Lsa_fs_puts
     mov [rsp+8], rax
@@ -46462,16 +46462,16 @@ sa_std_fs_canonicalize:
          e "    call .Lsa_net_resolve";
          e "    test rax, rax";
          e (Printf.sprintf "    jz %serr6" lp);
-         e "    mov rdi, rax";
-         e "    mov rsi, [rsp+24]";
-         e "    call .Lsa_net_connect_timeout";
-         e "    test rax, rax";
+         e {|    mov rdi, rax
+    mov rsi, [rsp+24]
+    call .Lsa_net_connect_timeout
+    test rax, rax|};
          e (Printf.sprintf "    jz %serr" lp);
-         e "    mov rcx, [rsp+32]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 48";
-         e "    ret";
+         e {|    mov rcx, [rsp+32]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 48
+    ret|};
          e (lp ^ "err:");
          e "    mov rax, rdx";
          e "    add rsp, 48";
@@ -46881,17 +46881,17 @@ sa_std_fs_canonicalize:
     (fun nm ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 24";
-         e "    call .Lsa_net_fd";
-         e "    mov rdi, rax";
-         e "    mov eax, 3";
-         e "    syscall";
-         e "    cmp rax, 0";
+         e {|    sub rsp, 24
+    call .Lsa_net_fd
+    mov rdi, rax
+    mov eax, 3
+    syscall
+    cmp rax, 0|};
          e (Printf.sprintf "    jl %s" (".Lclose_" ^ nm));
-         e "    xor eax, eax";
-         e "    xor edx, edx";
-         e "    add rsp, 24";
-         e "    ret";
+         e {|    xor eax, eax
+    xor edx, edx
+    add rsp, 24
+    ret|};
          e (".Lclose_" ^ nm ^ ":");
          e "    call .Lsa_net_map_err";
          e "    xor edx, edx";
@@ -47230,16 +47230,16 @@ sa_std_fs_canonicalize:
          e "    syscall";
          e "    cmp rax, 0";
          e (Printf.sprintf "    jl %s" (".Laddr_" ^ nm));
-         e "    lea rdi, [rsp+128]";
-         e "    mov rsi, [rsp+120]";
-         e "    call .Lsa_net_sa_to_addr";
-         e "    test rax, rax";
+         e {|    lea rdi, [rsp+128]
+    mov rsi, [rsp+120]
+    call .Lsa_net_sa_to_addr
+    test rax, rax|};
          e (Printf.sprintf "    jz %s6" (".Laddr_" ^ nm));
-         e "    mov rcx, [rsp+8]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 512";
-         e "    ret";
+         e {|    mov rcx, [rsp+8]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 512
+    ret|};
          e (".Laddr_" ^ nm ^ ":");
          e "    call .Lsa_net_map_err";
          e "    add rsp, 512";
@@ -47286,21 +47286,21 @@ sa_std_fs_canonicalize:
     (fun nm ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 40";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    mov rax, rsi";
-         e "    mov qword ptr [rax], 0";
-         e "    test rdi, rdi";
+         e {|    sub rsp, 40
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov rax, rsi
+    mov qword ptr [rax], 0
+    test rdi, rdi|};
          e (Printf.sprintf "    jz %s" (".Lclone_" ^ nm));
          e "    call .Lsa_net_clone_sock";
          e "    test rax, rax";
          e (Printf.sprintf "    jz %s6" (".Lclone_" ^ nm));
-         e "    mov rcx, [rsp+8]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 40";
-         e "    ret";
+         e {|    mov rcx, [rsp+8]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 40
+    ret|};
          e (".Lclone_" ^ nm ^ ":");
          e "    mov eax, 2";
          e "    add rsp, 40";
@@ -47324,10 +47324,10 @@ sa_std_fs_canonicalize:
          e "    call .Lsa_net_new_sock";
          e "    test rax, rax";
          e (Printf.sprintf "    jz %s6" (".Lrawfd_" ^ nm));
-         e "    mov rcx, rsi";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    ret";
+         e {|    mov rcx, rsi
+    mov [rcx], rax
+    xor eax, eax
+    ret|};
          e (".Lrawfd_" ^ nm ^ ":");
          e "    mov eax, 2";
          e "    ret";
@@ -47357,11 +47357,11 @@ sa_std_fs_canonicalize:
     (fun (nm, off, lvl, opt) ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 40";
-         e "    mov [rsp], rdi";
-         e "    mov eax, esi";
-         e "    mov [rsp+16], rax";
-         e "    cmp rdi, 1100000";
+         e {|    sub rsp, 40
+    mov [rsp], rdi
+    mov eax, esi
+    mov [rsp+16], rax
+    cmp rdi, 1100000|};
          e (Printf.sprintf "    jb %s" (".Loptset_bad_" ^ nm));
          e "    cmp rdi, 34000000";
          e (Printf.sprintf "    jae %s" (".Loptset_bad_" ^ nm));
@@ -47412,22 +47412,22 @@ sa_std_fs_canonicalize:
     (fun (nm, off) ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 24";
-         e "    mov [rsp+8], rsi";
-         e "    mov [rsp], rdi";
-         e "    test rdi, rdi";
+         e {|    sub rsp, 24
+    mov [rsp+8], rsi
+    mov [rsp], rdi
+    test rdi, rdi|};
          e (Printf.sprintf "    jz %s" (".Loptget_" ^ nm));
          e (Printf.sprintf "    mov rax, [rdi+%d]" off);
-         e "    mov rcx, [rsp+8]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 24";
-         e "    ret";
+         e {|    mov rcx, [rsp+8]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 24
+    ret|};
          e (".Loptget_" ^ nm ^ ":");
-         e "    mov rcx, [rsp+8]";
-         e "    mov qword ptr [rcx], 0";
-         e "    xor eax, eax";
-         e "    add rsp, 24";
+         e {|    mov rcx, [rsp+8]
+    mov qword ptr [rcx], 0
+    xor eax, eax
+    add rsp, 24|};
          e "    ret"
        end)
     [ ("sa_std_net_tcp_stream_read_timeout", 104);
@@ -47544,10 +47544,10 @@ sa_std_fs_canonicalize:
     (fun nm ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 40";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    cmp rdi, 1100000";
+         e {|    sub rsp, 40
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    cmp rdi, 1100000|};
          e (Printf.sprintf "    jb %s" (".Loptstore_bad_" ^ nm));
          e "    cmp rdi, 34000000";
          e (Printf.sprintf "    jae %s" (".Loptstore_bad_" ^ nm));
@@ -47667,11 +47667,11 @@ sa_std_fs_canonicalize:
     (fun nm ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 24";
-         e "    mov rax, rsi";
-         e "    mov qword ptr [rax], 0";
-         e "    xor eax, eax";
-         e "    add rsp, 24";
+         e {|    sub rsp, 24
+    mov rax, rsi
+    mov qword ptr [rax], 0
+    xor eax, eax
+    add rsp, 24|};
          e "    ret"
        end)
     [ "sa_std_net_tcp_stream_take_error";
@@ -48177,13 +48177,13 @@ sa_std_fs_canonicalize:
     mov rsi, [rsp+8]
     mov rdx, [rsp+16]|};
          e (Printf.sprintf "    mov ecx, %d" flags);
-         e "    lea r8, [rsp+128]";
-         e "    lea r9, [rsp+120]";
-         e "    mov qword ptr [rsp+120], 128";
-         e "    mov r10, rcx";
-         e "    mov eax, 45";
-         e "    syscall";
-         e "    cmp rax, 0";
+         e {|    lea r8, [rsp+128]
+    lea r9, [rsp+120]
+    mov qword ptr [rsp+120], 128
+    mov r10, rcx
+    mov eax, 45
+    syscall
+    cmp rax, 0|};
          e (Printf.sprintf "    jl %s" (".Lurx_" ^ nm));
          e {|    mov [rsp+32], rax
     lea rdi, [rsp+128]
@@ -49627,23 +49627,23 @@ sa_std_net_error_code_name:
        if declared nm && not (defined nm) then begin
          let lp = ".Lwsb_" ^ nm ^ "_" in
          e (nm ^ ":");
-         e "    sub rsp, 112";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    mov [rsp+16], rdx";
-         e "    mov [rsp+24], rcx";
+         e {|    sub rsp, 112
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov [rsp+16], rdx
+    mov [rsp+24], rcx|};
          if masked_variant then begin
-           e "    mov [rsp+32], r8";
-           e "    mov [rsp+40], r9";
-           e "    mov rax, [rsp+120]";
-           e "    mov [rsp+48], rax";
-           e "    mov rax, [rsp+128]";
+           e {|    mov [rsp+32], r8
+    mov [rsp+40], r9
+    mov rax, [rsp+120]
+    mov [rsp+48], rax
+    mov rax, [rsp+128]|};
            e "    mov [rsp+56], rax"
          end else begin
-           e "    mov qword ptr [rsp+32], 0";
-           e "    mov [rsp+40], r8";
-           e "    mov [rsp+48], r9";
-           e "    mov rax, [rsp+120]";
+           e {|    mov qword ptr [rsp+32], 0
+    mov [rsp+40], r8
+    mov [rsp+48], r9
+    mov rax, [rsp+120]|};
            e "    mov [rsp+56], rax"
          end;
          e "    mov rax, [rsp+56]";
@@ -49686,10 +49686,10 @@ sa_std_net_error_code_name:
          e (Printf.sprintf "    je %s" (lp ^ "nomasklen"));
          e "    add qword ptr [rsp+64], 4";
          e (lp ^ "nomasklen:");
-         e "    mov rax, [rsp+64]";
-         e "    add rax, [rsp+24]";
-         e "    mov [rsp+72], rax";
-         e "    cmp rax, [rsp+48]";
+         e {|    mov rax, [rsp+64]
+    add rax, [rsp+24]
+    mov [rsp+72], rax
+    cmp rax, [rsp+48]|};
          e (Printf.sprintf "    ja %s" (lp ^ "trunc"));
          e {|    mov rdi, [rsp+40]
     mov rax, [rsp]
@@ -49704,11 +49704,11 @@ sa_std_net_error_code_name:
          e (Printf.sprintf "    jb %s" (lp ^ "small"));
          e "    cmp qword ptr [rsp+24], 65535";
          e (Printf.sprintf "    jbe %s" (lp ^ "mid"));
-         e "    mov rax, rcx";
-         e "    or rax, 127";
-         e "    mov [rdi], al";
-         e "    inc rdi";
-         e "    mov qword ptr [rsp+88], 7";
+         e {|    mov rax, rcx
+    or rax, 127
+    mov [rdi], al
+    inc rdi
+    mov qword ptr [rsp+88], 7|};
          e (lp ^ "bigloop:");
          e {|    mov rax, [rsp+24]
     mov rcx, [rsp+88]
@@ -49734,18 +49734,18 @@ sa_std_net_error_code_name:
     inc rdi|};
          e (Printf.sprintf "    jmp %s" (lp ^ "payload"));
          e (lp ^ "small:");
-         e "    mov rax, [rsp+24]";
-         e "    or rax, rcx";
-         e "    mov [rdi], al";
-         e "    inc rdi";
+         e {|    mov rax, [rsp+24]
+    or rax, rcx
+    mov [rdi], al
+    inc rdi|};
          e (lp ^ "payload:");
          e "    cmp qword ptr [rsp+80], 0";
          e (Printf.sprintf "    je %s" (lp ^ "copypayload"));
-         e "    mov rax, [rsp+32]";
-         e "    mov eax, [rax]";
-         e "    mov [rdi], eax";
-         e "    add rdi, 4";
-         e "    mov qword ptr [rsp+88], 0";
+         e {|    mov rax, [rsp+32]
+    mov eax, [rax]
+    mov [rdi], eax
+    add rdi, 4
+    mov qword ptr [rsp+88], 0|};
          e (lp ^ "xorloop:");
          e "    mov rax, [rsp+88]";
          e "    cmp rax, [rsp+24]";
@@ -49762,17 +49762,17 @@ sa_std_net_error_code_name:
     inc qword ptr [rsp+88]|};
          e (Printf.sprintf "    jmp %s" (lp ^ "xorloop"));
          e (lp ^ "copypayload:");
-         e "    mov rsi, [rsp+16]";
-         e "    mov rcx, [rsp+24]";
-         e "    cld";
-         e "    rep movsb";
+         e {|    mov rsi, [rsp+16]
+    mov rcx, [rsp+24]
+    cld
+    rep movsb|};
          e (lp ^ "wdone:");
-         e "    mov rcx, [rsp+56]";
-         e "    mov rax, [rsp+72]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 112";
-         e "    ret";
+         e {|    mov rcx, [rsp+56]
+    mov rax, [rsp+72]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 112
+    ret|};
          e (lp ^ "trunc:");
          e "    mov eax, 9";
          e "    add rsp, 112";
@@ -65154,11 +65154,11 @@ end;
          e "    syscall";
          e "    cmp rax, 0";
          e (Printf.sprintf "    jl %s" (".Ludpio_" ^ nm));
-         e "    mov rcx, [rsp+24]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 40";
-         e "    ret";
+         e {|    mov rcx, [rsp+24]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 40
+    ret|};
          e (".Ludpio_" ^ nm ^ ":");
          e "    call .Lsa_net_map_err";
          e "    add rsp, 40";
@@ -65171,18 +65171,18 @@ end;
     (fun nm ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 40";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    mov [rsp+16], rdx";
-         e "    call .Lsa_net_clone_sock";
-         e "    test rax, rax";
+         e {|    sub rsp, 40
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov [rsp+16], rdx
+    call .Lsa_net_clone_sock
+    test rax, rax|};
          e (Printf.sprintf "    jz %s" (".Ludpclone_" ^ nm));
-         e "    mov rcx, [rsp+8]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 40";
-         e "    ret";
+         e {|    mov rcx, [rsp+8]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 40
+    ret|};
          e (".Ludpclone_" ^ nm ^ ":");
          e "    mov eax, 6";
          e "    add rsp, 40";
@@ -65530,36 +65530,36 @@ end;
     (fun (nm, flags) ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 512";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    mov [rsp+16], rdx";
-         e "    mov [rsp+24], rcx";
-         e "    test rcx, rcx";
+         e {|    sub rsp, 512
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov [rsp+16], rdx
+    mov [rsp+24], rcx
+    test rcx, rcx|};
          e (Printf.sprintf "    jz %s" (".Lnburx_go_" ^ nm));
          e "    mov qword ptr [rcx], 0";
          e (".Lnburx_go_" ^ nm ^ ":");
-         e "    call .Lsa_net_fd";
-         e "    mov rdi, rax";
-         e "    mov rsi, [rsp+8]";
-         e "    mov rdx, [rsp+16]";
+         e {|    call .Lsa_net_fd
+    mov rdi, rax
+    mov rsi, [rsp+8]
+    mov rdx, [rsp+16]|};
          e (Printf.sprintf "    mov ecx, %d" flags);
-         e "    lea r8, [rsp+128]";
-         e "    lea r9, [rsp+120]";
-         e "    mov qword ptr [rsp+120], 128";
-         e "    mov r10, rcx";
-         e "    mov eax, 45";
-         e "    syscall";
-         e "    cmp rax, 0";
+         e {|    lea r8, [rsp+128]
+    lea r9, [rsp+120]
+    mov qword ptr [rsp+120], 128
+    mov r10, rcx
+    mov eax, 45
+    syscall
+    cmp rax, 0|};
          e (Printf.sprintf "    jl %s" (".Lnburx_" ^ nm));
          e "    mov [rsp+32], rax";
          e "    cmp qword ptr [rsp+24], 0";
          e (Printf.sprintf "    je %s" (".Lnburx_ret_" ^ nm));
-         e "    lea rdi, [rsp+128]";
-         e "    mov rsi, [rsp+120]";
-         e "    call .Lsa_net_sa_to_addr";
-         e "    mov rcx, [rsp+24]";
-         e "    mov [rcx], rax";
+         e {|    lea rdi, [rsp+128]
+    mov rsi, [rsp+120]
+    call .Lsa_net_sa_to_addr
+    mov rcx, [rsp+24]
+    mov [rcx], rax|};
          e (".Lnburx_ret_" ^ nm ^ ":");
          e "    mov rax, [rsp+32]";
          e "    add rsp, 512";
@@ -71480,13 +71480,13 @@ sa_toml_stringify:
     (fun (nm, typ, mode) ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 512";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    mov [rsp+16], rdx";
-         e "    mov rax, rdx";
-         e "    mov qword ptr [rax], 0";
-         e "    cmp qword ptr [rsp+8], 105";
+         e {|    sub rsp, 512
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov [rsp+16], rdx
+    mov rax, rdx
+    mov qword ptr [rax], 0
+    cmp qword ptr [rsp+8], 105|};
          e (Printf.sprintf "    ja %s" (".Lupath_" ^ nm));
          e {|    mov word ptr [rsp+128], 1
     mov rcx, [rsp+8]
@@ -71503,11 +71503,11 @@ sa_toml_stringify:
          else e "    call .Lsa_net_unix_connect_fd";
          e "    test rax, rax";
          e (Printf.sprintf "    jz %se" (".Lupath_" ^ nm));
-         e "    mov rcx, [rsp+16]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 512";
-         e "    ret";
+         e {|    mov rcx, [rsp+16]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 512
+    ret|};
          e (".Lupath_" ^ nm ^ "e:");
          e "    mov rax, rdx";
          e "    add rsp, 512";
@@ -71524,29 +71524,29 @@ sa_toml_stringify:
     (fun (nm, typ, mode) ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 512";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    mov rax, rsi";
-         e "    mov qword ptr [rax], 0";
-         e "    test rdi, rdi";
+         e {|    sub rsp, 512
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov rax, rsi
+    mov qword ptr [rax], 0
+    test rdi, rdi|};
          e (Printf.sprintf "    jz %sb" (".Luaddr_" ^ nm));
-         e "    mov rdi, [rsp]";
-         e "    lea rsi, [rsp+128]";
-         e "    call .Lsa_net_unix_build_sa";
-         e "    mov [rsp+16], rax";
-         e "    lea rdi, [rsp+128]";
-         e "    mov rsi, [rsp+16]";
+         e {|    mov rdi, [rsp]
+    lea rsi, [rsp+128]
+    call .Lsa_net_unix_build_sa
+    mov [rsp+16], rax
+    lea rdi, [rsp+128]
+    mov rsi, [rsp+16]|};
          e (Printf.sprintf "    mov edx, %d" typ);
          if mode = 0 then e "    call .Lsa_net_unix_bind_listen"
          else e "    call .Lsa_net_unix_connect_fd";
          e "    test rax, rax";
          e (Printf.sprintf "    jz %se" (".Luaddr_" ^ nm));
-         e "    mov rcx, [rsp+8]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 512";
-         e "    ret";
+         e {|    mov rcx, [rsp+8]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 512
+    ret|};
          e (".Luaddr_" ^ nm ^ "e:");
          e "    mov rax, rdx";
          e "    add rsp, 512";
@@ -71587,18 +71587,18 @@ sa_toml_stringify:
          e "    syscall";
          e "    cmp rax, 0";
          e (Printf.sprintf "    jl %s" (".Luacc_" ^ nm));
-         e "    mov [rsp+24], rax";
-         e "    mov rdi, rax";
-         e "    call .Lsa_net_new_sock";
-         e "    test rax, rax";
+         e {|    mov [rsp+24], rax
+    mov rdi, rax
+    call .Lsa_net_new_sock
+    test rax, rax|};
          e (Printf.sprintf "    jz %se" (".Luacc_" ^ nm));
          e "    mov rcx, [rsp+8]";
          e "    mov [rcx], rax";
          if with_addr then begin
-           e "    lea rdi, [rsp+128]";
-           e "    mov rsi, [rsp+120]";
-           e "    call .Lsa_net_unix_sa_to_addr";
-           e "    mov rcx, [rsp+16]";
+           e {|    lea rdi, [rsp+128]
+    mov rsi, [rsp+120]
+    call .Lsa_net_unix_sa_to_addr
+    mov rcx, [rsp+16]|};
            e "    mov [rcx], rax"
          end;
          e "    xor eax, eax";
@@ -71609,11 +71609,11 @@ sa_toml_stringify:
          e "    add rsp, 512";
          e "    ret";
          e (".Luacc_" ^ nm ^ "e:");
-         e "    mov rdi, [rsp+24]";
-         e "    mov eax, 3";
-         e "    syscall";
-         e "    mov eax, 6";
-         e "    add rsp, 512";
+         e {|    mov rdi, [rsp+24]
+    mov eax, 3
+    syscall
+    mov eax, 6
+    add rsp, 512|};
          e "    ret"
        end)
     [ ("sa_std_net_unix_accept", false);
@@ -71632,31 +71632,31 @@ sa_toml_stringify:
     lea r10, [rsp+16]
     mov edi, 1|};
          e (Printf.sprintf "    mov esi, %d" typ);
-         e "    xor edx, edx";
-         e "    mov eax, 53";
-         e "    syscall";
-         e "    cmp rax, 0";
+         e {|    xor edx, edx
+    mov eax, 53
+    syscall
+    cmp rax, 0|};
          e (Printf.sprintf "    jl %s" (".Lupair_" ^ nm));
          e "    cmp rax, 0";
          e (Printf.sprintf "    jl %s" (".Lupair_" ^ nm));
-         e "    mov eax, [rsp+16]";
-         e "    mov [rsp+24], rax";
-         e "    mov rdi, rax";
-         e "    call .Lsa_net_new_sock";
-         e "    test rax, rax";
+         e {|    mov eax, [rsp+16]
+    mov [rsp+24], rax
+    mov rdi, rax
+    call .Lsa_net_new_sock
+    test rax, rax|};
          e (Printf.sprintf "    jz %se" (".Lupair_" ^ nm));
-         e "    mov rcx, [rsp]";
-         e "    mov [rcx], rax";
-         e "    mov eax, [rsp+20]";
-         e "    mov rdi, rax";
-         e "    call .Lsa_net_new_sock";
-         e "    test rax, rax";
+         e {|    mov rcx, [rsp]
+    mov [rcx], rax
+    mov eax, [rsp+20]
+    mov rdi, rax
+    call .Lsa_net_new_sock
+    test rax, rax|};
          e (Printf.sprintf "    jz %se" (".Lupair_" ^ nm));
-         e "    mov rcx, [rsp+8]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 64";
-         e "    ret";
+         e {|    mov rcx, [rsp+8]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 64
+    ret|};
          e (".Lupair_" ^ nm ^ ":");
          e "    call .Lsa_net_map_err";
          e "    add rsp, 64";
@@ -71703,23 +71703,23 @@ sa_toml_stringify:
     (fun (nm, kind) ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 40";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    mov [rsp+16], rdx";
-         e "    mov rax, rdx";
-         e "    mov qword ptr [rax], 0";
+         e {|    sub rsp, 40
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov [rsp+16], rdx
+    mov rax, rdx
+    mov qword ptr [rax], 0|};
          e (Printf.sprintf "    mov edi, %d" kind);
-         e "    mov rsi, [rsp]";
-         e "    mov rdx, [rsp+8]";
-         e "    call .Lsa_net_unix_new_addr";
-         e "    test rax, rax";
+         e {|    mov rsi, [rsp]
+    mov rdx, [rsp+8]
+    call .Lsa_net_unix_new_addr
+    test rax, rax|};
          e (Printf.sprintf "    jz %s" (".Lunaddr_" ^ nm));
-         e "    mov rcx, [rsp+16]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 40";
-         e "    ret";
+         e {|    mov rcx, [rsp+16]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 40
+    ret|};
          e (".Lunaddr_" ^ nm ^ ":");
          e "    mov eax, 6";
          e "    add rsp, 40";
@@ -71767,21 +71767,21 @@ sa_toml_stringify:
     (fun nm ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 40";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    mov rax, rsi";
-         e "    mov qword ptr [rax], 0";
-         e "    test rdi, rdi";
+         e {|    sub rsp, 40
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov rax, rsi
+    mov qword ptr [rax], 0
+    test rdi, rdi|};
          e (Printf.sprintf "    jz %s" (".Luclone_" ^ nm));
          e "    call .Lsa_net_clone_sock";
          e "    test rax, rax";
          e (Printf.sprintf "    jz %se" (".Luclone_" ^ nm));
-         e "    mov rcx, [rsp+8]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 40";
-         e "    ret";
+         e {|    mov rcx, [rsp+8]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 40
+    ret|};
          e (".Luclone_" ^ nm ^ ":");
          e "    mov eax, 2";
          e "    add rsp, 40";
@@ -71806,10 +71806,10 @@ sa_toml_stringify:
          e "    call .Lsa_net_new_sock";
          e "    test rax, rax";
          e (Printf.sprintf "    jz %se" (".Luraw_" ^ nm));
-         e "    mov rcx, rsi";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    ret";
+         e {|    mov rcx, rsi
+    mov [rcx], rax
+    xor eax, eax
+    ret|};
          e (".Luraw_" ^ nm ^ ":");
          e "    mov eax, 2";
          e "    ret";
@@ -71824,17 +71824,17 @@ sa_toml_stringify:
     (fun (nm, off) ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 40";
-         e "    mov [rsp], rdi";
-         e "    mov eax, esi";
-         e "    mov [rsp+16], rax";
-         e "    test rdi, rdi";
+         e {|    sub rsp, 40
+    mov [rsp], rdi
+    mov eax, esi
+    mov [rsp+16], rax
+    test rdi, rdi|};
          e (Printf.sprintf "    jz %s" (".Lupassset_" ^ nm));
          e (Printf.sprintf "    mov qword ptr [rdi+%d], rax" off);
-         e "    mov rdi, [rsp]";
-         e "    call .Lsa_net_fd";
-         e "    mov rdi, rax";
-         e "    mov esi, 1";
+         e {|    mov rdi, [rsp]
+    call .Lsa_net_fd
+    mov rdi, rax
+    mov esi, 1|};
          e (Printf.sprintf "    mov edx, %d" (if off = 144 then 16 else 20));
          e "    mov rcx, [rsp+16]";
          e "    call .Lsa_net_sockopt_int";
@@ -71853,10 +71853,10 @@ sa_toml_stringify:
          e (nm ^ ":");
          e "    test rdi, rdi";
          e (Printf.sprintf "    jz %s" (".Lupassget_" ^ nm));
-         e "    mov rax, [rdi+144]";
-         e "    mov [rsi], rax";
-         e "    xor eax, eax";
-         e "    ret";
+         e {|    mov rax, [rdi+144]
+    mov [rsi], rax
+    xor eax, eax
+    ret|};
          e (".Lupassget_" ^ nm ^ ":");
          e "    mov qword ptr [rsi], 0";
          e "    xor eax, eax";
@@ -72109,12 +72109,12 @@ sa_toml_stringify:
     mov rsi, [rsp+8]
     mov rdx, [rsp+16]|};
          e (Printf.sprintf "    mov r10d, %d" flags);
-         e "    lea r8, [rsp+128]";
-         e "    lea r9, [rsp+120]";
-         e "    mov qword ptr [rsp+120], 128";
-         e "    mov eax, 45";
-         e "    syscall";
-         e "    cmp rax, 0";
+         e {|    lea r8, [rsp+128]
+    lea r9, [rsp+120]
+    mov qword ptr [rsp+120], 128
+    mov eax, 45
+    syscall
+    cmp rax, 0|};
          e (Printf.sprintf "    jl %s" (".Ludgrx_" ^ nm));
          e {|    mov [rsp+40], rax
     lea rdi, [rsp+128]
@@ -72215,13 +72215,13 @@ sa_toml_stringify:
          e (nm ^ ":");
          e "    cmp rdi, rsi";
          e (Printf.sprintf "    je %s" (".Lassert_ok_" ^ nm));
-         e "    mov eax, edx";
-         e "    and eax, 127";
-         e "    add eax, 128";
-         e "    mov edi, eax";
-         e "    mov eax, 231";
-         e "    syscall";
-         e "    ud2";
+         e {|    mov eax, edx
+    and eax, 127
+    add eax, 128
+    mov edi, eax
+    mov eax, 231
+    syscall
+    ud2|};
          e (".Lassert_ok_" ^ nm ^ ":");
          e "    ret"
        end)
@@ -72392,12 +72392,12 @@ sa_toml_stringify:
        shares the body with a zero cwd.  Stack slots: 184 cwd ptr,
        192 cwd_len, 200 staged cwd ptr. *)
     if declared "sa_pty_spawn" && not (defined "sa_pty_spawn") then begin
-      e "sa_pty_spawn:";
-      e "    sub rsp, 12288";
-      e "    mov rax, [rsp+12296]";
-      e "    mov [rsp+48], rax";
-      e "    mov qword ptr [rsp+184], 0";
-      e "    mov qword ptr [rsp+192], 0";
+      e {|sa_pty_spawn:
+    sub rsp, 12288
+    mov rax, [rsp+12296]
+    mov [rsp+48], rax
+    mov qword ptr [rsp+184], 0
+    mov qword ptr [rsp+192], 0|};
       e "    jmp .Lpty_sp_store"
     end;
     if declared "sa_pty_spawn_cwd" && not (defined "sa_pty_spawn_cwd") then begin
@@ -73251,10 +73251,10 @@ sa_toml_stringify:
     ret|};
     (* .Lsa_proc_new_pidfd: rdi=pid -> rax=pidfd_blk|0 (kernel pidfd_open 434) *)
     (* .Lsa_proc_pidfd_pid: rdi=pidfd fd -> rax=target pid|0 via /proc/self/fdinfo *)
-    e ".Lsa_proc_pidfd_pid:";
-    e "    sub rsp, 720";
-    e "    mov [rsp], rdi";
-    e "    lea rdi, [rsp+64]";
+    e {|.Lsa_proc_pidfd_pid:
+    sub rsp, 720
+    mov [rsp], rdi
+    lea rdi, [rsp+64]|};
     e "    mov byte ptr [rdi], 47"; e "    mov byte ptr [rdi+1], 112"; e "    mov byte ptr [rdi+2], 114"; e "    mov byte ptr [rdi+3], 111";
     e "    mov byte ptr [rdi+4], 99"; e "    mov byte ptr [rdi+5], 47"; e "    mov byte ptr [rdi+6], 115"; e "    mov byte ptr [rdi+7], 101";
     e "    mov byte ptr [rdi+8], 108"; e "    mov byte ptr [rdi+9], 102"; e "    mov byte ptr [rdi+10], 47"; e "    mov byte ptr [rdi+11], 102";
@@ -73932,11 +73932,11 @@ sa_toml_stringify:
          e "    syscall";
          e (Printf.sprintf ".Lpsc_cc%d:" off))
       [16; 40; 56];
-    e "    mov rdi, [rsp+112]";
-    e "    mov rsi, [rsp+88]";
-    e "    mov rdx, [rip + sa_envp]";
-    e "    call .Lsa_proc_execvp";
-    e ".Lpsc_cfail:";
+    e {|    mov rdi, [rsp+112]
+    mov rsi, [rsp+88]
+    mov rdx, [rip + sa_envp]
+    call .Lsa_proc_execvp
+.Lpsc_cfail:|};
     (* report errno to parent via xerr_w before exiting *)
     e {|    neg rax
     mov [rsp+120], eax
@@ -73978,13 +73978,13 @@ sa_toml_stringify:
            | _ -> 2
          in
          e (nm ^ ":");
-         e "    sub rsp, 512";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    mov [rsp+16], rdx";
-         e "    mov [rsp+24], rcx";
-         e "    mov [rsp+32], r8";
-         e "    mov [rsp+40], r9";
+         e {|    sub rsp, 512
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov [rsp+16], rdx
+    mov [rsp+24], rcx
+    mov [rsp+32], r8
+    mov [rsp+40], r9|};
          for j = 6 to nargs - 1 do
            e (Printf.sprintf "    mov rax, [rsp+%d]" (512 + 8 + (j - 6) * 8));
            e (Printf.sprintf "    mov [rsp+%d], rax" (j * 8))
@@ -74000,16 +74000,16 @@ sa_toml_stringify:
          e "    mov qword ptr [rcx+160], 0";
          (if mode = 0 || mode = 3 then e (Printf.sprintf "    mov qword ptr [rcx+160], %d" 1));
          (if mode = 4 then e (Printf.sprintf "    mov qword ptr [rcx+160], %d" 2));
-         e "    mov rax, [rsp]";
-         e "    mov [rcx], rax";
-         e "    mov rax, [rsp+8]";
-         e "    mov [rcx+8], rax";
+         e {|    mov rax, [rsp]
+    mov [rcx], rax
+    mov rax, [rsp+8]
+    mov [rcx+8], rax|};
          if extra = "plain" then begin
            if has_cwd then begin
-             e "    mov rcx, [rsp+248]";
-             e "    mov rax, [rsp+16]";
-             e "    mov [rcx+16], rax";
-             e "    mov rax, [rsp+24]";
+             e {|    mov rcx, [rsp+248]
+    mov rax, [rsp+16]
+    mov [rcx+16], rax
+    mov rax, [rsp+24]|};
              e "    mov [rcx+24], rax"
            end
          end else begin
@@ -74017,24 +74017,24 @@ sa_toml_stringify:
            e "    mov rcx, [rsp+248]";
            e "    cmp qword ptr [rsp+32], 0";
            e (Printf.sprintf "    je %s" (lp ^ "nocwd"));
-           e "    mov rax, [rsp+16]";
-           e "    mov [rcx+16], rax";
-           e "    mov rax, [rsp+24]";
-           e "    mov [rcx+24], rax";
+           e {|    mov rax, [rsp+16]
+    mov [rcx+16], rax
+    mov rax, [rsp+24]
+    mov [rcx+24], rax|};
            e (lp ^ "nocwd:");
            e "    cmp qword ptr [rsp+56], 0";
            e (Printf.sprintf "    je %s" (lp ^ "noarg0"));
-           e "    mov rax, [rsp+40]";
-           e "    mov [rcx+32], rax";
-           e "    mov rax, [rsp+48]";
-           e "    mov [rcx+40], rax";
+           e {|    mov rax, [rsp+40]
+    mov [rcx+32], rax
+    mov rax, [rsp+48]
+    mov [rcx+40], rax|};
            e (lp ^ "noarg0:");
-           e "    mov rax, [rsp+64]";
-           e "    mov [rcx+48], rax";
-           e "    mov rax, [rsp+72]";
-           e "    mov [rcx+56], rax";
-           e "    mov rax, [rsp+80]";
-           e "    mov [rcx+64], rax";
+           e {|    mov rax, [rsp+64]
+    mov [rcx+48], rax
+    mov rax, [rsp+72]
+    mov [rcx+56], rax
+    mov rax, [rsp+80]
+    mov [rcx+64], rax|};
            (match extra with
             | "pidfd" ->
                 e "    mov rax, [rsp+88]";
@@ -74049,18 +74049,18 @@ sa_toml_stringify:
     mov rax, [rsp+112]
     mov [rcx+96], rax|}
             | "groups" ->
-                e "    mov rax, [rsp+88]";
-                e "    mov [rcx+104], rax";
-                e "    mov rax, [rsp+96]";
-                e "    mov [rcx+112], rax";
-                e "    mov rax, [rsp+104]";
+                e {|    mov rax, [rsp+88]
+    mov [rcx+104], rax
+    mov rax, [rsp+96]
+    mov [rcx+112], rax
+    mov rax, [rsp+104]|};
                 e "    mov [rcx+120], rax"
             | "chroot" ->
-                e "    mov rax, [rsp+88]";
-                e "    mov [rcx+128], rax";
-                e "    mov rax, [rsp+96]";
-                e "    mov [rcx+136], rax";
-                e "    mov rax, [rsp+104]";
+                e {|    mov rax, [rsp+88]
+    mov [rcx+128], rax
+    mov rax, [rsp+96]
+    mov [rcx+136], rax
+    mov rax, [rsp+104]|};
                 e "    mov [rcx+144], rax"
             | _ -> ())
          end;
@@ -74226,11 +74226,11 @@ sa_toml_stringify:
          e "    sub rsp, 64";
          e "    mov [rsp], rdi";
          if is_try then begin
-           e "    mov [rsp+8], rsi";
-           e "    mov [rsp+16], rdx";
-           e "    mov rax, rsi";
-           e "    mov dword ptr [rax], 0";
-           e "    mov rax, rdx";
+           e {|    mov [rsp+8], rsi
+    mov [rsp+16], rdx
+    mov rax, rsi
+    mov dword ptr [rax], 0
+    mov rax, rdx|};
            e "    mov dword ptr [rax], 0"
          end else begin
            e "    mov [rsp+8], rsi";
@@ -74269,11 +74269,11 @@ sa_toml_stringify:
          e "    add rsp, 64";
          e "    ret";
          e (lp ^ "err:");
-         e "    neg rdx";
-         e "    mov rax, rdx";
-         e "    call .Lsa_proc_map_err";
-         e "    add rsp, 64";
-         e "    ret";
+         e {|    neg rdx
+    mov rax, rdx
+    call .Lsa_proc_map_err
+    add rsp, 64
+    ret|};
          e (lp ^ "bad2:");
          e "    mov eax, 2";
          e "    add rsp, 64";
@@ -74295,27 +74295,27 @@ sa_toml_stringify:
          e (Printf.sprintf "    jz %s" (lp ^ "bad2"));
          (match kind with
           | 0 -> (* kill sync *)
-              e "    mov rdi, [rdi]";
-              e "    mov esi, 9";
-              e "    mov eax, 62";
-              e "    syscall";
-              e "    cmp rax, -3";
+              e {|    mov rdi, [rdi]
+    mov esi, 9
+    mov eax, 62
+    syscall
+    cmp rax, -3|};
               e (Printf.sprintf "    je %s" (lp ^ "wait"));
               e "    cmp rax, 0";
               e (Printf.sprintf "    jl %s" (lp ^ "map"));
               e (lp ^ "wait:");
-              e "    mov rdi, [rsp]";
-              e "    xor esi, esi";
-              e "    call .Lsa_proc_wait_cached";
-              e "    xor eax, eax";
-              e "    add rsp, 48";
+              e {|    mov rdi, [rsp]
+    xor esi, esi
+    call .Lsa_proc_wait_cached
+    xor eax, eax
+    add rsp, 48|};
               e "    ret"
           | 1 -> (* send_signal *)
-              e "    mov rdi, [rdi]";
-              e "    mov rsi, [rsp+8]";
-              e "    mov eax, 62";
-              e "    syscall";
-              e "    cmp rax, 0";
+              e {|    mov rdi, [rdi]
+    mov rsi, [rsp+8]
+    mov eax, 62
+    syscall
+    cmp rax, 0|};
               e (Printf.sprintf "    jl %s" (lp ^ "map"));
               e "    xor eax, eax";
               e "    add rsp, 48";
@@ -74324,12 +74324,12 @@ sa_toml_stringify:
               e "    mov rax, [rdi+48]";
               e "    cmp rax, 0";
               e (Printf.sprintf "    jl %s" (lp ^ "bad2b"));
-              e "    neg rax";
-              e "    mov rdi, rax";
-              e "    mov rsi, [rsp+8]";
-              e "    mov eax, 62";
-              e "    syscall";
-              e "    cmp rax, 0";
+              e {|    neg rax
+    mov rdi, rax
+    mov rsi, [rsp+8]
+    mov eax, 62
+    syscall
+    cmp rax, 0|};
               e (Printf.sprintf "    jl %s" (lp ^ "map"));
               e "    xor eax, eax";
               e "    add rsp, 48";
@@ -74342,22 +74342,22 @@ sa_toml_stringify:
               e "    mov rax, [rdi+48]";
               e "    cmp rax, 0";
               e (Printf.sprintf "    jl %s" (lp ^ "bad2b"));
-              e "    neg rax";
-              e "    mov rdi, rax";
-              e "    mov esi, 9";
-              e "    mov eax, 62";
-              e "    syscall";
-              e "    cmp rax, -3";
+              e {|    neg rax
+    mov rdi, rax
+    mov esi, 9
+    mov eax, 62
+    syscall
+    cmp rax, -3|};
               e (Printf.sprintf "    je %s" (lp ^ "wait"));
               e "    cmp rax, 0";
               e (Printf.sprintf "    jl %s" (lp ^ "map"));
               e (lp ^ "wait:");
-              e "    mov rdi, [rsp]";
-              e "    xor esi, esi";
-              e "    call .Lsa_proc_wait_cached";
-              e "    xor eax, eax";
-              e "    add rsp, 48";
-              e "    ret";
+              e {|    mov rdi, [rsp]
+    xor esi, esi
+    call .Lsa_proc_wait_cached
+    xor eax, eax
+    add rsp, 48
+    ret|};
               e (lp ^ "bad2b:");
               e "    mov eax, 2";
               e "    add rsp, 48";
@@ -74403,18 +74403,18 @@ sa_toml_stringify:
          e (Printf.sprintf "    mov rax, [rdi+%d]" off);
          e "    cmp rax, -1";
          e (Printf.sprintf "    je %s" (".Lpread_" ^ nm));
-         e "    mov rdi, rax";
-         e "    mov rsi, [rsp+8]";
-         e "    mov rdx, [rsp+16]";
-         e "    mov eax, 0";
-         e "    syscall";
-         e "    cmp rax, 0";
+         e {|    mov rdi, rax
+    mov rsi, [rsp+8]
+    mov rdx, [rsp+16]
+    mov eax, 0
+    syscall
+    cmp rax, 0|};
          e (Printf.sprintf "    jl %s" (".Lpreaderr_" ^ nm));
-         e "    mov rcx, [rsp+24]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 40";
-         e "    ret";
+         e {|    mov rcx, [rsp+24]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 40
+    ret|};
          e (".Lpread_" ^ nm ^ ":");
          e "    mov eax, 2";
          e "    add rsp, 40";
@@ -74583,12 +74583,12 @@ sa_toml_stringify:
     mov rax, -1
     ret|}
           | _ -> (* continued *)
-              e "    cmp edi, 65535";
-              e "    jne .Lesco_zero";
-              e "    mov eax, 1";
-              e "    ret";
-              e ".Lesco_zero:";
-              e "    xor eax, eax";
+              e {|    cmp edi, 65535
+    jne .Lesco_zero
+    mov eax, 1
+    ret
+.Lesco_zero:
+    xor eax, eax|};
               e "    ret");
          (* ensure unique labels per function via nm suffix is implicit: only one of each kind emitted *)
          ()
@@ -74606,97 +74606,97 @@ sa_toml_stringify:
          let outo_i = if has_cwd then 5 else 3 in
          let oute_i = if has_cwd then 6 else 4 in
          e (nm ^ ":");
-         e "    sub rsp, 512";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    mov [rsp+16], rdx";
-         e "    mov [rsp+24], rcx";
-         e "    mov [rsp+32], r8";
-         e "    mov [rsp+40], r9";
+         e {|    sub rsp, 512
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov [rsp+16], rdx
+    mov [rsp+24], rcx
+    mov [rsp+32], r8
+    mov [rsp+40], r9|};
          e (Printf.sprintf "    mov rax, [rsp+%d]" (code_i * 8));
          e "    mov dword ptr [rax], 0";
          e (Printf.sprintf "    mov rax, [rsp+%d]" (outo_i * 8));
          e "    mov qword ptr [rax], 0";
          e (Printf.sprintf "    mov rax, [rsp+%d]" (oute_i * 8));
-         e "    mov qword ptr [rax], 0";
-         e "    lea rax, [rsp+128]";
-         e "    mov [rsp+48], rax";
-         e "    mov rcx, rax";
+         e {|    mov qword ptr [rax], 0
+    lea rax, [rsp+128]
+    mov [rsp+48], rax
+    mov rcx, rax|};
          List.iter (fun off -> e (Printf.sprintf "    mov qword ptr [rcx+%d], 0" off))
            [16;24;32;40;48;56;64;72;80;88;96;104;112;120;128;136;144;152];
-         e "    mov qword ptr [rcx+160], 1";
-         e "    mov rax, [rsp]";
-         e "    mov [rcx], rax";
-         e "    mov rax, [rsp+8]";
-         e "    mov [rcx+8], rax";
+         e {|    mov qword ptr [rcx+160], 1
+    mov rax, [rsp]
+    mov [rcx], rax
+    mov rax, [rsp+8]
+    mov [rcx+8], rax|};
          if has_cwd then begin
-           e "    mov rcx, [rsp+48]";
-           e "    mov rax, [rsp+16]";
-           e "    mov [rcx+16], rax";
-           e "    mov rax, [rsp+24]";
+           e {|    mov rcx, [rsp+48]
+    mov rax, [rsp+16]
+    mov [rcx+16], rax
+    mov rax, [rsp+24]|};
            e "    mov [rcx+24], rax"
          end;
          e "    mov rdi, [rsp+48]";
          e "    call .Lsa_proc_spawn_common";
          e "    test rax, rax";
          e (Printf.sprintf "    jz %s" (lp ^ "err"));
-         e "    mov [rsp+56], rax";
-         e "    mov r11, 65536";
-         e "    call .Lsa_proc_alloc_fmt";
-         e "    test rax, rax";
+         e {|    mov [rsp+56], rax
+    mov r11, 65536
+    call .Lsa_proc_alloc_fmt
+    test rax, rax|};
          e (Printf.sprintf "    jz %s" (lp ^ "err6"));
-         e "    mov [rsp+64], rax";
-         e "    mov qword ptr [rsp+72], 0";
-         e "    mov rax, [rsp+56]";
-         e "    mov rdi, [rax+24]";
+         e {|    mov [rsp+64], rax
+    mov qword ptr [rsp+72], 0
+    mov rax, [rsp+56]
+    mov rdi, [rax+24]|};
          e (lp ^ "read1:");
          e "    mov rax, [rsp+72]";
          e "    cmp rax, 65512";
          e (Printf.sprintf "    jae %s" (lp ^ "done1"));
-         e "    mov rcx, [rsp+64]";
-         e "    lea rsi, [rcx+rax+16]";
-         e "    mov rdx, 65512";
-         e "    sub rdx, rax";
-         e "    mov eax, 0";
-         e "    syscall";
-         e "    cmp rax, 0";
+         e {|    mov rcx, [rsp+64]
+    lea rsi, [rcx+rax+16]
+    mov rdx, 65512
+    sub rdx, rax
+    mov eax, 0
+    syscall
+    cmp rax, 0|};
          e (Printf.sprintf "    jle %s" (lp ^ "done1"));
          e "    add [rsp+72], rax";
          e (Printf.sprintf "    jmp %s" (lp ^ "read1"));
          e (lp ^ "done1:");
-         e "    mov rcx, [rsp+64]";
-         e "    mov rax, [rsp+72]";
-         e "    mov [rcx], rax";
-         e "    mov r11, 65536";
-         e "    call .Lsa_proc_alloc_fmt";
+         e {|    mov rcx, [rsp+64]
+    mov rax, [rsp+72]
+    mov [rcx], rax
+    mov r11, 65536
+    call .Lsa_proc_alloc_fmt|};
          e (Printf.sprintf "    test rax, rax");
          e (Printf.sprintf "    jz %s" (lp ^ "err6"));
-         e "    mov [rsp+80], rax";
-         e "    mov qword ptr [rsp+88], 0";
-         e "    mov rax, [rsp+56]";
-         e "    mov rdi, [rax+32]";
+         e {|    mov [rsp+80], rax
+    mov qword ptr [rsp+88], 0
+    mov rax, [rsp+56]
+    mov rdi, [rax+32]|};
          e (lp ^ "read2:");
          e "    mov rax, [rsp+88]";
          e "    cmp rax, 65512";
          e (Printf.sprintf "    jae %s" (lp ^ "done2"));
-         e "    mov rcx, [rsp+80]";
-         e "    lea rsi, [rcx+rax+16]";
-         e "    mov rdx, 65512";
-         e "    sub rdx, rax";
-         e "    mov eax, 0";
-         e "    syscall";
-         e "    cmp rax, 0";
+         e {|    mov rcx, [rsp+80]
+    lea rsi, [rcx+rax+16]
+    mov rdx, 65512
+    sub rdx, rax
+    mov eax, 0
+    syscall
+    cmp rax, 0|};
          e (Printf.sprintf "    jle %s" (lp ^ "done2"));
          e "    add [rsp+88], rax";
          e (Printf.sprintf "    jmp %s" (lp ^ "read2"));
          e (lp ^ "done2:");
-         e "    mov rcx, [rsp+80]";
-         e "    mov rax, [rsp+88]";
-         e "    mov [rcx], rax";
-         e "    mov rdi, [rsp+56]";
-         e "    xor esi, esi";
-         e "    call .Lsa_proc_wait_cached";
-         e "    mov [rsp+96], rax";
+         e {|    mov rcx, [rsp+80]
+    mov rax, [rsp+88]
+    mov [rcx], rax
+    mov rdi, [rsp+56]
+    xor esi, esi
+    call .Lsa_proc_wait_cached
+    mov [rsp+96], rax|};
          e (Printf.sprintf "    mov rcx, [rsp+%d]" (code_i * 8));
          e "    mov eax, [rsp+96]";
          e "    mov [rcx], eax";
@@ -74704,11 +74704,11 @@ sa_toml_stringify:
          e "    mov rax, [rsp+64]";
          e "    mov [rcx], rax";
          e (Printf.sprintf "    mov rcx, [rsp+%d]" (oute_i * 8));
-         e "    mov rax, [rsp+80]";
-         e "    mov [rcx], rax";
-         e "    xor eax, eax";
-         e "    add rsp, 512";
-         e "    ret";
+         e {|    mov rax, [rsp+80]
+    mov [rcx], rax
+    xor eax, eax
+    add rsp, 512
+    ret|};
          e (lp ^ "err:");
          e "    mov rax, rdx";
          e "    add rsp, 512";
@@ -74724,12 +74724,12 @@ sa_toml_stringify:
     (fun (nm, into) ->
        if declared nm && not (defined nm) then begin
          e (nm ^ ":");
-         e "    sub rsp, 40";
-         e "    mov [rsp], rdi";
-         e "    mov [rsp+8], rsi";
-         e "    mov rax, rsi";
-         e "    mov qword ptr [rax], 0";
-         e "    test rdi, rdi";
+         e {|    sub rsp, 40
+    mov [rsp], rdi
+    mov [rsp+8], rsi
+    mov rax, rsi
+    mov qword ptr [rax], 0
+    test rdi, rdi|};
          e (Printf.sprintf "    jz %s" (".Lpidfdget_" ^ nm));
          e "    call .Lsa_proc_pidfd_of";
          e "    test rax, rax";
@@ -74784,13 +74784,13 @@ sa_toml_stringify:
          e (Printf.sprintf "    jb %s" (".Lpfdk_use_" ^ nm));
          e "    sub rax, 1000000";
          e (".Lpfdk_use_" ^ nm ^ ":");
-         e "    mov rdi, rax";
-         e "    mov rsi, [rsp+8]";
-         e "    xor edx, edx";
-         e "    xor r10d, r10d";
-         e "    mov eax, 424";
-         e "    syscall";
-         e "    cmp rax, 0";
+         e {|    mov rdi, rax
+    mov rsi, [rsp+8]
+    xor edx, edx
+    xor r10d, r10d
+    mov eax, 424
+    syscall
+    cmp rax, 0|};
          e (Printf.sprintf "    jl %s" (".Lpfdk_map_" ^ nm));
          e "    xor eax, eax";
          e "    add rsp, 48";
@@ -74824,11 +74824,11 @@ sa_toml_stringify:
          e "    sub rsp, 512";
          e "    mov [rsp], rdi";
          if is_try then begin
-           e "    mov [rsp+8], rsi";
-           e "    mov [rsp+16], rdx";
-           e "    mov rax, rsi";
-           e "    mov dword ptr [rax], 0";
-           e "    mov rax, rdx";
+           e {|    mov [rsp+8], rsi
+    mov [rsp+16], rdx
+    mov rax, rsi
+    mov dword ptr [rax], 0
+    mov rax, rdx|};
            e "    mov dword ptr [rax], 0"
          end else begin
            e "    mov [rsp+8], rsi";
@@ -74869,11 +74869,11 @@ sa_toml_stringify:
          e (Printf.sprintf "    jb %s" (lp ^ "havekfd"));
          e "    sub rax, 1000000";
          e (lp ^ "havekfd:");
-         e "    mov [rsp+32], rax";
-         e "    mov eax, [rsp+32]";
-         e "    mov [rsp+128], eax";
-         e "    mov word ptr [rsp+132], 1";
-         e "    mov word ptr [rsp+134], 0";
+         e {|    mov [rsp+32], rax
+    mov eax, [rsp+32]
+    mov [rsp+128], eax
+    mov word ptr [rsp+132], 1
+    mov word ptr [rsp+134], 0|};
          e (lp ^ "poll:");
          e "    lea rdi, [rsp+128]";
          e "    mov esi, 1";
@@ -74895,10 +74895,10 @@ sa_toml_stringify:
          e "    mov rdi, rax";
          e "    lea rsi, [rsp+160]";
          e (Printf.sprintf "    mov edx, %d" (if is_try then 1 else 0));
-         e "    xor r10d, r10d";
-         e "    mov eax, 61";
-         e "    syscall";
-         e "    cmp rax, 0";
+         e {|    xor r10d, r10d
+    mov eax, 61
+    syscall
+    cmp rax, 0|};
          e (Printf.sprintf "    jl %s" (lp ^ "werr"));
          e "    test rax, rax";
          e (Printf.sprintf "    jz %s" (lp ^ "notready"));
@@ -74937,11 +74937,11 @@ sa_toml_stringify:
          e "    add rsp, 512";
          e "    ret";
          e (lp ^ "err:");
-         e "    neg rdx";
-         e "    mov rax, rdx";
-         e "    call .Lsa_proc_map_err";
-         e "    add rsp, 512";
-         e "    ret";
+         e {|    neg rdx
+    mov rax, rdx
+    call .Lsa_proc_map_err
+    add rsp, 512
+    ret|};
          e (lp ^ "bad2:");
          e "    mov eax, 2";
          e "    add rsp, 512";
@@ -82590,29 +82590,29 @@ sa_yaml_to_json:
     mov rax, rcx|}
             | `Scalar -> e "    mov [rax+8], r14"
             | `Bool ->
-                e "    mov rcx, r14";
-                e "    and ecx, 0xffffffff";
-                e "    cmp rcx, 0";
-                e "    setne cl";
-                e "    movzx ecx, cl";
+                e {|    mov rcx, r14
+    and ecx, 0xffffffff
+    cmp rcx, 0
+    setne cl
+    movzx ecx, cl|};
                 e "    mov [rax+8], rcx"
             | `None -> ());
-           e "    mov rcx, rax";
-           e "    mov rdi, rbx";
-           e "    mov rsi, r12";
-           e "    mov rdx, r13";
+           e {|    mov rcx, rax
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13|};
            e (Printf.sprintf "    mov r8d, %d" mode);
            e "    call .Lyw_do";
            e ("    jmp .Lyw_stub_ret_" ^ name);
            e ("    .Lyw_stub_invalid_" ^ name ^ ":");
            e "    mov eax, 1";
            e ("    .Lyw_stub_ret_" ^ name ^ ":");
-           e "    add rsp, 8";
-           e "    pop r15";
-           e "    pop r14";
-           e "    pop r13";
-           e "    pop r12";
-           e "    pop rbx";
+           e {|    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx|};
            e "    ret"
          end)
       [ ("sa_yaml_set_string", 0, 5, `Str);
@@ -89030,11 +89030,11 @@ sa_std_dtls_server_ctx_create:
     pop rbx
     ret|};
     if not dynamic then begin
-    e "sa_std_quic_client_connect:";
-    e "    mov rax, [rsp+40]";
-    e "    test rax, rax";
-    e "    jz .Lpf_bad22";
-    e "    mov qword ptr [rax], 0";
+    e {|sa_std_quic_client_connect:
+    mov rax, [rsp+40]
+    test rax, rax
+    jz .Lpf_bad22
+    mov qword ptr [rax], 0|};
     e "    jmp .Lpf_unsup"
     end;
     e {|sa_std_dtls_server_ctx_free:
@@ -89067,10 +89067,10 @@ sa_std_dtls_server_close:
     jz .Lpf_ok0
     jmp .Lpf_bad22|}
     end;
-    e ".Lpf_destroy:";
-    e "    test rdi, rdi";
-    e "    jz .Lpf_ok0";
-    e "    jmp .Lpf_bad22";
+    e {|.Lpf_destroy:
+    test rdi, rdi
+    jz .Lpf_ok0
+    jmp .Lpf_bad22|};
     if not dynamic then begin
     e "sa_std_quic_endpoint_destroy:";
     e "    jmp .Lpf_destroy";
@@ -89140,12 +89140,12 @@ sa_std_quic_stream_write:
     mov rax, -22
     ret|};
     if not dynamic then begin
-    e "sa_std_quic_stream_read:";
-    e "    call .Lpf_stream_read_common";
-    e "    test rax, rax";
-    e "    jnz .Lpf_sr_ret";
-    e "    mov rax, -11";
-    e ".Lpf_sr_ret:";
+    e {|sa_std_quic_stream_read:
+    call .Lpf_stream_read_common
+    test rax, rax
+    jnz .Lpf_sr_ret
+    mov rax, -11
+.Lpf_sr_ret:|};
     e "    ret"
     end;
     if not dynamic then begin
@@ -90357,36 +90357,36 @@ sa_std_http3_response_status:
         e "    add [rdi], rcx"
       end
     done;
-    e "    mov rax, [rdi]";
-    e "    mov rcx, rax";
-    e "    shr rcx, 26";
-    e "    and rax, 0x3ffffff";
-    e "    mov [rdi], rax";
-    e "    add [rdi+8], rcx";
+    e {|    mov rax, [rdi]
+    mov rcx, rax
+    shr rcx, 26
+    and rax, 0x3ffffff
+    mov [rdi], rax
+    add [rdi+8], rcx|};
     (* g = h + 5 - 2^130, limbs at rsp..39 *)
-    e "    mov rax, [rdi]";
-    e "    add rax, 5";
-    e "    mov rcx, rax";
-    e "    shr rcx, 26";
-    e "    and rax, 0x3ffffff";
-    e "    mov [rsp], rax";
+    e {|    mov rax, [rdi]
+    add rax, 5
+    mov rcx, rax
+    shr rcx, 26
+    and rax, 0x3ffffff
+    mov [rsp], rax|};
     for i = 1 to 3 do
       e (Printf.sprintf "    mov rax, [rdi+%d]" (8 * i));
-      e "    add rax, rcx";
-      e "    mov rcx, rax";
-      e "    shr rcx, 26";
-      e "    and rax, 0x3ffffff";
+      e {|    add rax, rcx
+    mov rcx, rax
+    shr rcx, 26
+    and rax, 0x3ffffff|};
       e (Printf.sprintf "    mov [rsp+%d], rax" (8 * i))
     done;
-    e "    mov rax, [rdi+32]";
-    e "    add rax, rcx";
-    e "    sub rax, 0x4000000";
-    e "    mov [rsp+32], rax";
+    e {|    mov rax, [rdi+32]
+    add rax, rcx
+    sub rax, 0x4000000
+    mov [rsp+32], rax|};
     (* mask = ~(g4 sar 63): all-ones iff h >= p, select g *)
-    e "    mov rcx, rax";
-    e "    sar rcx, 63";
-    e "    not rcx";
-    e "    mov [rsp+40], rcx";
+    e {|    mov rcx, rax
+    sar rcx, 63
+    not rcx
+    mov [rsp+40], rcx|};
     for i = 0 to 4 do
       e (Printf.sprintf "    mov rax, [rdi+%d]" (8 * i));
       e "    mov rdx, [rsp+40]";
@@ -90426,11 +90426,11 @@ sa_std_http3_response_status:
       e (Printf.sprintf "    mov eax, [rsp+%d]" (48 + 4 * i));
       e "    mov rsi, [rsp+88]";
       e (Printf.sprintf "    mov edx, [rsi+%d]" (16 + 4 * i));
-      e "    add rax, rdx";
-      e "    add rax, rcx";
-      e "    mov rcx, rax";
-      e "    shr rcx, 32";
-      e "    mov rdx, [rsp+96]";
+      e {|    add rax, rdx
+    add rax, rcx
+    mov rcx, rax
+    shr rcx, 32
+    mov rdx, [rsp+96]|};
       e (Printf.sprintf "    mov [rdx+%d], eax" (4 * i))
     done;
     e {|    add rsp, 104
@@ -90444,12 +90444,12 @@ sa_std_http3_response_status:
     mov r12, rdx
     mov r13d, edi|};
     (* aes_gcm_core convention: decrypt datalen includes the tag *)
-    e "    mov rax, [rbx+48]";
-    e "    test edi, edi";
-    e "    jnz .Lcc_eff_len";
-    e "    sub rax, 16";
-    e ".Lcc_eff_len:";
-    e "    mov [rsp+328], rax";
+    e {|    mov rax, [rbx+48]
+    test edi, edi
+    jnz .Lcc_eff_len
+    sub rax, 16
+.Lcc_eff_len:
+    mov [rsp+328], rax|};
     (* poly key = block(counter 0)[0..32] at rsp+32 *)
     e {|    mov rdi, [rbx]
     mov rsi, [rbx+16]
@@ -90510,11 +90510,11 @@ sa_std_http3_response_status:
       e (Printf.sprintf ".Lcc_seg_%s:" suffix);
       e "    cmp qword ptr [rsp+312], 16";
       e (Printf.sprintf "    jb .Lcc_seg_%s_tail" suffix);
-      e "    lea rdi, [rsp+128]";
-      e "    mov rsi, [rsp+304]";
-      e "    call .Lpoly_block";
-      e "    add qword ptr [rsp+304], 16";
-      e "    sub qword ptr [rsp+312], 16";
+      e {|    lea rdi, [rsp+128]
+    mov rsi, [rsp+304]
+    call .Lpoly_block
+    add qword ptr [rsp+304], 16
+    sub qword ptr [rsp+312], 16|};
       e (Printf.sprintf "    jmp .Lcc_seg_%s" suffix);
       e (Printf.sprintf ".Lcc_seg_%s_tail:" suffix);
       e "    cmp qword ptr [rsp+312], 0";
@@ -91905,10 +91905,10 @@ sa_std_http3_response_status:
       match y_out with
       | None -> ()
       | Some y ->
-          e "    lea rdi, [rbp+4736]";
-          e "    lea rsi, [r14+32]";
-          e "    lea rdx, [rbp+4672]";
-          e "    call .Lp_mulmod";
+          e {|    lea rdi, [rbp+4736]
+    lea rsi, [r14+32]
+    lea rdx, [rbp+4672]
+    call .Lp_mulmod|};
           e (Printf.sprintf "    lea rdi, %s" y);
           e "    lea rsi, [rbp+4736]";
           e "    call .Lp_to_be"
@@ -92078,17 +92078,17 @@ sa_std_http3_response_status:
     jz .Lt_cc_io5_close
     mov byte ptr [rbp+472], 4|};
     cc_affine "[rbp+576]" "[rbp+473]" (Some "[rbp+505]");
-    e "    jmp .Lt_cc_hrr_build";
-    e ".Lt_cc_hrr_mk:";
-    e "    cmp qword ptr [rbp+1960], 0";
-    e "    je .Lt_cc_unsup_close";
-    e ".Lt_cc_hrr_build:";
+    e {|    jmp .Lt_cc_hrr_build
+.Lt_cc_hrr_mk:
+    cmp qword ptr [rbp+1960], 0
+    je .Lt_cc_unsup_close
+.Lt_cc_hrr_build:|};
     (* hash(CH1) -> th slot 1560; transcript currently holds CH1 *)
-    e "    mov rdi, [rbp+232]";
-    e "    mov rsi, [rbp+240]";
-    e "    lea rdx, [rbp+1560]";
-    e "    mov r10, [rbp+1160]";
-    e "    call .Lt_thash";
+    e {|    mov rdi, [rbp+232]
+    mov rsi, [rbp+240]
+    lea rdx, [rbp+1560]
+    mov r10, [rbp+1160]
+    call .Lt_thash|};
     (* build CH2 at rbp+4096, cursor r12 *)
     e {|    lea r12, [rbp+4096]
     mov rdi, r12
@@ -92209,12 +92209,12 @@ sa_std_http3_response_status:
     sub rcx, rax
     mov [rbp+552], rcx|};
     (* hello length bytes *)
-    e "    lea rax, [rcx-4]";
-    e "    mov byte ptr [rbp+4097], 0";
-    e "    mov rcx, rax";
-    e "    shr rcx, 8";
-    e "    mov byte ptr [rbp+4098], cl";
-    e "    mov byte ptr [rbp+4099], al";
+    e {|    lea rax, [rcx-4]
+    mov byte ptr [rbp+4097], 0
+    mov rcx, rax
+    shr rcx, 8
+    mov byte ptr [rbp+4098], cl
+    mov byte ptr [rbp+4099], al|};
     (* extensions length field *)
     e {|    mov rax, [rbp+1112]
     lea rcx, [rbp+2048]
@@ -113131,10 +113131,10 @@ sa_ts_tree_edit:
     end;
     e "    # JSON makers";
     if not dynamic then begin
-    e "sa_std_quic_capabilities_json:";
-    e "    mov esi, 1128879441";
-    e "    lea rdx, [rip + .Lpf_quic_caps]";
-    e "    mov ecx, 248";
+    e {|sa_std_quic_capabilities_json:
+    mov esi, 1128879441
+    lea rdx, [rip + .Lpf_quic_caps]
+    mov ecx, 248|};
     e "    jmp .Lpf_make_json"
     end;
     e {|sa_std_quic_constants_json:
@@ -118493,11 +118493,11 @@ sa_ecdsa_p256_public_key_from_spki:
     add rsp, 1536
     ret|};
 
-    e ".Lp_mulpt:";
-    e "    sub rsp, 1024";
-    e "    mov qword ptr [rsp], rdi";
-    e "    mov qword ptr [rsp+8], rsi";
-    e "    mov qword ptr [rsp+16], rdx";
+    e {|.Lp_mulpt:
+    sub rsp, 1024
+    mov qword ptr [rsp], rdi
+    mov qword ptr [rsp+8], rsi
+    mov qword ptr [rsp+16], rdx|};
     zero_bytes 32 96;
     e {|    mov qword ptr [rsp+32], 1
     mov qword ptr [rsp+64], 1
@@ -119359,23 +119359,23 @@ sa_ecdsa_p256_public_key_from_spki:
     test rax, rax
     js .Lq_s_eok|};
     qcall ".Lq_submod_n" 80 (qsl 80) "[rip+.Lq_n]";
-    e ".Lq_s_eok:";
-    e "    lea rdi, [rsp+128]";
-    e "    lea rsi, [rsp+80]";
-    e "    call .Lq_to_be";
+    e {|.Lq_s_eok:
+    lea rdi, [rsp+128]
+    lea rsi, [rsp+80]
+    call .Lq_to_be|};
     qzero 224 48;
-    e "    lea rdi, [rsp+176]";
-    e "    mov eax, 1";
-    e "    mov ecx, 48";
-    e "    cld";
-    e "    rep stosb";
+    e {|    lea rdi, [rsp+176]
+    mov eax, 1
+    mov ecx, 48
+    cld
+    rep stosb|};
     qcopy 1024 (qsl 176) 48;
-    e "    mov byte ptr [rsp+1072], 0";
-    e "    lea rdi, [rsp+1073]";
-    e "    mov rsi, qword ptr [rsp]";
-    e "    mov ecx, 48";
-    e "    cld";
-    e "    rep movsb";
+    e {|    mov byte ptr [rsp+1072], 0
+    lea rdi, [rsp+1073]
+    mov rsi, qword ptr [rsp]
+    mov ecx, 48
+    cld
+    rep movsb|};
     qcopy 1121 (qsl 128) 48;
     e {|    lea rdi, [rsp+224]
     mov esi, 48
@@ -119392,12 +119392,12 @@ sa_ecdsa_p256_public_key_from_spki:
     mov r9d, 3
     call .Lsa_hmac_gen|};
     qcopy 1024 (qsl 176) 48;
-    e "    mov byte ptr [rsp+1072], 1";
-    e "    lea rdi, [rsp+1073]";
-    e "    mov rsi, qword ptr [rsp]";
-    e "    mov ecx, 48";
-    e "    cld";
-    e "    rep movsb";
+    e {|    mov byte ptr [rsp+1072], 1
+    lea rdi, [rsp+1073]
+    mov rsi, qword ptr [rsp]
+    mov ecx, 48
+    cld
+    rep movsb|};
     qcopy 1121 (qsl 128) 48;
     e {|    lea rdi, [rsp+224]
     mov esi, 48
@@ -119440,11 +119440,11 @@ sa_ecdsa_p256_public_key_from_spki:
     qcall ".Lq_powmod_p" 560 (qsl 416) "[rip+.Lq_p_m2]";
     qmul 560 (qsl 560) (qsl 560);
     qmul 464 (qsl 320) (qsl 560);
-    e "    lea rdi, [rsp+464]";
-    e "    lea rsi, [rip+.Lq_n]";
-    e "    call .Lq_cmp";
-    e "    test rax, rax";
-    e "    js .Lq_s_rok";
+    e {|    lea rdi, [rsp+464]
+    lea rsi, [rip+.Lq_n]
+    call .Lq_cmp
+    test rax, rax
+    js .Lq_s_rok|};
     qcall ".Lq_submod_n" 464 (qsl 464) "[rip+.Lq_n]";
     e ".Lq_s_rok:";
     qiszero 464;
@@ -119503,13 +119503,13 @@ sa_ecdsa_p256_public_key_from_spki:
     qadd 96 (qsl 96) (qsl 0);
     qsub 48 (qsl 48) (qsl 96);
     qadd 48 (qsl 48) "[rip+.Lq_b]";
-    e "    mov rdi, qword ptr [rsp+192]";
-    e "    lea rsi, [rsp+48]";
-    e "    mov ecx, 48";
-    e "    cld";
-    e "    rep movsb";
-    e "    add rsp, 256";
-    e "    ret";
+    e {|    mov rdi, qword ptr [rsp+192]
+    lea rsi, [rsp+48]
+    mov ecx, 48
+    cld
+    rep movsb
+    add rsp, 256
+    ret|};
     (* .Lq_verify_core(rdi=pub XY 96B BE, rsi=digest 48B, rdx=raw r||s 96B)
        -> eax 0 ok / 1 bad pubkey / 2 bad sig, mirrors .Lp_verify_core *)
     e {|.Lq_verify_core:
@@ -119577,10 +119577,10 @@ sa_ecdsa_p256_public_key_from_spki:
     qcall ".Lq_powmod_n" 272 (qsl 176) "[rip+.Lq_n_m2]";
     qcall ".Lq_mulmod_n" 320 (qsl 224) (qsl 272);
     qcall ".Lq_mulmod_n" 368 (qsl 128) (qsl 272);
-    e "    lea rdi, [rsp+416]";
-    e "    lea rsi, [rsp+320]";
-    e "    lea rdx, [rip+.Lq_g]";
-    e "    call .Lq_mulpt";
+    e {|    lea rdi, [rsp+416]
+    lea rsi, [rsp+320]
+    lea rdx, [rip+.Lq_g]
+    call .Lq_mulpt|};
     qcopy 560 (qsl 32) 48;
     qcopy 608 (qsl 80) 48;
     qzero 656 48;
@@ -119598,11 +119598,11 @@ sa_ecdsa_p256_public_key_from_spki:
     qcall ".Lq_powmod_p" 992 (qsl 944) "[rip+.Lq_p_m2]";
     qmul 992 (qsl 992) (qsl 992);
     qmul 1040 (qsl 848) (qsl 992);
-    e "    lea rdi, [rsp+1040]";
-    e "    lea rsi, [rip+.Lq_n]";
-    e "    call .Lq_cmp";
-    e "    test rax, rax";
-    e "    js .Lq_vc_vok";
+    e {|    lea rdi, [rsp+1040]
+    lea rsi, [rip+.Lq_n]
+    call .Lq_cmp
+    test rax, rax
+    js .Lq_vc_vok|};
     qcall ".Lq_submod_n" 1040 (qsl 1040) "[rip+.Lq_n]";
     e {|.Lq_vc_vok:
     lea rdi, [rsp+1040]
@@ -119688,10 +119688,10 @@ sa_ecdsa_p256_public_key_from_spki:
     fe_pow_n 192 (sl 128) "[rip+.Lp_n_m2]";
     fe_mul_n 224 (sl 160) (sl 192);
     fe_mul_n 256 (sl 96) (sl 192);
-    e "    lea rdi, [rsp+288]";
-    e "    lea rsi, [rsp+224]";
-    e "    lea rdx, [rip+.Lp_g]";
-    e "    call .Lp_mulpt";
+    e {|    lea rdi, [rsp+288]
+    lea rsi, [rsp+224]
+    lea rdx, [rip+.Lp_g]
+    call .Lp_mulpt|};
     copy_bytes 672 (sl 32) 32;
     copy_bytes 704 (sl 64) 32;
     zero_bytes 736 32;
@@ -119709,11 +119709,11 @@ sa_ecdsa_p256_public_key_from_spki:
     fe_pow 576 (sl 544) "[rip+.Lp_p_m2]";
     fe_mul 576 (sl 576) (sl 576);
     fe_mul 608 (sl 480) (sl 576);
-    e "    lea rdi, [rsp+608]";
-    e "    lea rsi, [rip+.Lp_n]";
-    e "    call .Lp_cmp";
-    e "    test rax, rax";
-    e "    js .Lp_vc_vok";
+    e {|    lea rdi, [rsp+608]
+    lea rsi, [rip+.Lp_n]
+    call .Lp_cmp
+    test rax, rax
+    js .Lp_vc_vok|};
     fe_sub_n 608 (sl 608) "[rip+.Lp_n]";
     e {|.Lp_vc_vok:
     lea rdi, [rsp+608]
@@ -119849,25 +119849,25 @@ sa_ecdsa_p256_public_key_from_spki:
     test rax, rax
     js .Lp_s_eok|};
     fe_sub_n 64 (sl 64) "[rip+.Lp_n]";
-    e ".Lp_s_eok:";
-    e "    lea rdi, [rsp+128]";
-    e "    lea rsi, [rsp+64]";
-    e "    call .Lp_to_be";
+    e {|.Lp_s_eok:
+    lea rdi, [rsp+128]
+    lea rsi, [rsp+64]
+    call .Lp_to_be|};
     zero_bytes 160 32;
-    e "    lea rdi, [rsp+160]";
-    e "    mov eax, 1";
-    e "    mov ecx, 32";
-    e "    cld";
-    e "    rep stosb";
+    e {|    lea rdi, [rsp+160]
+    mov eax, 1
+    mov ecx, 32
+    cld
+    rep stosb|};
     zero_bytes 192 32;
     (* K = HMAC(K, V || 00 || priv || h1) *)
     copy_bytes 512 (sl 160) 32;
-    e "    mov byte ptr [rsp+544], 0";
-    e "    lea rdi, [rsp+545]";
-    e "    mov rsi, qword ptr [rsp]";
-    e "    mov ecx, 32";
-    e "    cld";
-    e "    rep movsb";
+    e {|    mov byte ptr [rsp+544], 0
+    lea rdi, [rsp+545]
+    mov rsi, qword ptr [rsp]
+    mov ecx, 32
+    cld
+    rep movsb|};
     copy_bytes 577 (sl 128) 32;
     e {|    lea rdi, [rsp+192]
     mov esi, 32
@@ -119884,12 +119884,12 @@ sa_ecdsa_p256_public_key_from_spki:
     mov r9d, 1
     call .Lsa_hmac_gen|};
     copy_bytes 512 (sl 160) 32;
-    e "    mov byte ptr [rsp+544], 1";
-    e "    lea rdi, [rsp+545]";
-    e "    mov rsi, qword ptr [rsp]";
-    e "    mov ecx, 32";
-    e "    cld";
-    e "    rep movsb";
+    e {|    mov byte ptr [rsp+544], 1
+    lea rdi, [rsp+545]
+    mov rsi, qword ptr [rsp]
+    mov ecx, 32
+    cld
+    rep movsb|};
     copy_bytes 577 (sl 128) 32;
     e {|    lea rdi, [rsp+192]
     mov esi, 32
@@ -119932,11 +119932,11 @@ sa_ecdsa_p256_public_key_from_spki:
     fe_pow 416 (sl 320) "[rip+.Lp_p_m2]";
     fe_mul 416 (sl 416) (sl 416);
     fe_mul 352 (sl 256) (sl 416);
-    e "    lea rdi, [rsp+352]";
-    e "    lea rsi, [rip+.Lp_n]";
-    e "    call .Lp_cmp";
-    e "    test rax, rax";
-    e "    js .Lp_s_rok";
+    e {|    lea rdi, [rsp+352]
+    lea rsi, [rip+.Lp_n]
+    call .Lp_cmp
+    test rax, rax
+    js .Lp_s_rok|};
     fe_sub_n 352 (sl 352) "[rip+.Lp_n]";
     e ".Lp_s_rok:";
     is_zero 352;
@@ -134485,19 +134485,19 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
     e "    .section .note.GNU-stack,\"\",@progbits";
   if mode <> Object then begin
   if dynamic then begin
-    e "    .section .data.rel.ro";
-    e "    .globl __dso_handle";
-    e "    .hidden __dso_handle";
-    e "__dso_handle: .quad __dso_handle";
+    e {|    .section .data.rel.ro
+    .globl __dso_handle
+    .hidden __dso_handle
+__dso_handle: .quad __dso_handle|};
     e "    .section .note.GNU-stack,\"\",@progbits"
   end;
-  e "    .section .data";
-  e "    .globl sa_argc";
-  e "sa_argc: .quad 0";
-  e "    .globl sa_argv";
-  e "sa_argv: .quad 0";
-  e "sa_heap_cursor: .quad 0";
-  e "sa_heap_lock: .quad 0";
+  e {|    .section .data
+    .globl sa_argc
+sa_argc: .quad 0
+    .globl sa_argv
+sa_argv: .quad 0
+sa_heap_cursor: .quad 0
+sa_heap_lock: .quad 0|};
   e (if mode = Runtime || dynamic then "sa_heap_mt: .quad 1"
      else "sa_heap_mt: .quad 0");
   e {|sa_heap_freelist: .skip 184
@@ -134542,11 +134542,11 @@ sa_hsr_next: .quad 0
 sa_envp: .quad 0
 sa_f64_2m53:|};
   e (Printf.sprintf "    .quad %Ld" (Int64.bits_of_float (1.0 /. 9007199254740992.0)));
-  e "    .section .bss";
-  e "    .p2align 4";
-  e "    .globl sa_heap";
-  e "sa_heap: .skip SA_HEAP_BYTES";
-  e "sa_heap_meta: .skip SA_HEAP_BYTES/16";
+  e {|    .section .bss
+    .p2align 4
+    .globl sa_heap
+sa_heap: .skip SA_HEAP_BYTES
+sa_heap_meta: .skip SA_HEAP_BYTES/16|};
   if dynamic then e "sa_kr_state: .skip 64";
   if dynamic then e "sa_quic_state: .skip 1736";
   if dynamic then e "sa_quic_syms: .skip 488";
