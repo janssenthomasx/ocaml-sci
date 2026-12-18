@@ -397,37 +397,56 @@ let find_property_chain masked =
   in
   go 0
 
+(* ident char/start tables for the per-line forbidden scan: one
+   unsafe table probe instead of two nested predicate calls per
+   character (compile perf) *)
+let ident_start_tbl =
+  String.init 256 (fun i ->
+      let c = Char.chr i in
+      if Util.is_ident_start c then '\001' else '\000')
+
+let ident_char_tbl =
+  String.init 256 (fun i ->
+      let c = Char.chr i in
+      if Util.is_ident_char c then '\001' else '\000')
+
+let[@inline] is_ident_start_fast c =
+  String.unsafe_get ident_start_tbl (Char.code c) = '\001'
+
+let rec ident_end_from raw n j =
+  if j < n
+     && String.unsafe_get ident_char_tbl (Char.code raw.[j]) = '\001'
+  then ident_end_from raw n (j + 1)
+  else j
+
+let forbidden_bad line tok =
+  trap_at Trap.Forbidden_syntax ~file:line.file ~lineno:line.lineno
+    ~msg:(Printf.sprintf "forbidden syntax '%s' in SA text" tok)
+    ~hint:"SA is flat: use labels + jmp/br and #def offsets, no blocks or keywords" ()
+
 let check_forbidden line =
   (* single allocation-free pass (compile perf): strings and //
      comments are skipped like the old masked scan; error order
-     preserved: brace, then keyword, then property chain *)
+     preserved: brace, then keyword, then property chain.  A brace
+     traps on sight (it outranks everything, so the rest of the
+     line cannot change the verdict); once a keyword is found the
+     remaining idents only need skipping while still watching for
+     a brace outside strings/comments. *)
   let raw = line.text in
   let n = String.length raw in
   let i0 = ref 0 in
   while !i0 < n && (raw.[!i0] = ' ' || raw.[!i0] = '\t') do incr i0 done;
   let skip =
     !i0 >= n || raw.[!i0] = '$'
-    || (!i0 + 6 <= n && String.sub raw !i0 6 = "@const")
+    || (!i0 + 6 <= n
+        && raw.[!i0] = '@' && raw.[!i0 + 1] = 'c' && raw.[!i0 + 2] = 'o'
+        && raw.[!i0 + 3] = 'n' && raw.[!i0 + 4] = 's'
+        && raw.[!i0 + 5] = 't')
   in
   if skip then ()
   else begin
-    let bad tok =
-      trap_at Trap.Forbidden_syntax ~file:line.file ~lineno:line.lineno
-        ~msg:(Printf.sprintf "forbidden syntax '%s' in SA text" tok)
-        ~hint:"SA is flat: use labels + jmp/br and #def offsets, no blocks or keywords" ()
-    in
-    let brace = ref None and kw = ref None and chain = ref false in
+    let kw = ref None and chain = ref false in
     let i = ref 0 in
-    let ident_end j =
-      let k = ref j in
-      while !k < n && is_ident_char raw.[!k] do incr k done;
-      !k
-    in
-    let word_eq a b w =
-      b - a = String.length w
-      && (let rec eq j = j >= b - a || (raw.[a + j] = w.[j] && eq (j + 1)) in
-          eq 0)
-    in
     while !i < n do
       let c = raw.[!i] in
       if c = '"' then begin
@@ -441,38 +460,43 @@ let check_forbidden line =
       end
       else if c = '/' && !i + 1 < n && raw.[!i + 1] = '/' then
         i := n
-      else if c = '{' || c = '}' then begin
-        if !brace = None then brace := Some (String.make 1 c);
-        incr i
-      end
-      else if Util.is_ident_start c then begin
-        let j = ident_end !i in
+      else if c = '{' || c = '}' then
+        forbidden_bad line (String.make 1 c)
+      else if is_ident_start_fast c then begin
+        let a = !i in
+        let j = ident_end_from raw n a in
         if !kw = None then begin
-          (* length dispatch instead of allocating the keyword
-             list per identifier (compile perf) *)
-          match j - !i with
-          | 2 -> if word_eq !i j "if" then kw := Some "if"
-          | 3 -> if word_eq !i j "for" then kw := Some "for"
-          | 4 -> if word_eq !i j "else" then kw := Some "else"
-          | 5 -> if word_eq !i j "while" then kw := Some "while"
-          | _ -> ()
-        end;
-        if j < n && raw.[j] = '.' && j + 1 < n
-           && Util.is_ident_start raw.[j + 1] then begin
-          let k = ident_end (j + 1) in
-          if k < n && raw.[k] = '.' && k + 1 < n
-             && Util.is_ident_start raw.[k + 1] then chain := true
+          (* length + literal char dispatch, no word_eq closure *)
+          (match j - a with
+           | 2 ->
+               if raw.[a] = 'i' && raw.[a + 1] = 'f' then kw := Some "if"
+           | 3 ->
+               if raw.[a] = 'f' && raw.[a + 1] = 'o' && raw.[a + 2] = 'r'
+               then kw := Some "for"
+           | 4 ->
+               if raw.[a] = 'e' && raw.[a + 1] = 'l' && raw.[a + 2] = 's'
+                  && raw.[a + 3] = 'e'
+               then kw := Some "else"
+           | 5 ->
+               if raw.[a] = 'w' && raw.[a + 1] = 'h' && raw.[a + 2] = 'i'
+                  && raw.[a + 3] = 'l' && raw.[a + 4] = 'e'
+               then kw := Some "while"
+           | _ -> ());
+          if not !chain
+             && j < n && raw.[j] = '.' && j + 1 < n
+             && is_ident_start_fast raw.[j + 1] then begin
+            let k = ident_end_from raw n (j + 1) in
+            if k < n && raw.[k] = '.' && k + 1 < n
+               && is_ident_start_fast raw.[k + 1] then chain := true
+          end
         end;
         i := j
       end
       else incr i
     done;
-    match !brace with
-    | Some tok -> bad tok
-    | None ->
-        (match !kw with
-         | Some w -> bad w
-         | None -> if !chain then bad "a.b.c")
+    match !kw with
+    | Some w -> forbidden_bad line w
+    | None -> if !chain then forbidden_bad line "a.b.c"
   end
 
 (* ---------------- macros ---------------- *)
