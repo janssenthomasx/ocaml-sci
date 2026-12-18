@@ -136,7 +136,18 @@ let env_list name =
   | None -> []
   | Some v -> Util.filter (fun s -> s <> "") (Util.split_on_char ':' v)
 
-let resolve_import ~from_file ~extra_paths path =
+(* Success-only memo for resolve_import: batch builds resolve
+   the same imports from the same directories hundreds of
+   times, each paying env parsing, base dedup and file_exists
+   probes.  Key carries everything resolution depends on
+   (importing dir, extra_paths, SA_PATH, SA_STD_PATH, cwd).
+   Failures are not cached, so a file created later in the
+   same process still resolves; a closer shadowing file
+   appearing mid-process is the accepted stale risk, same
+   class as the contents table. *)
+let resolve_cache : (string, string) Hashtbl.t = Hashtbl.create 256
+
+let resolve_import_uncached ~from_file ~extra_paths path =
   (* Mirrors sci pkg/resolver.zig resolveRelativeImport: try
      base/import_path; on failure strip the first path segment and
      retry (this is what lets [src/helpers/index.sa] resolve from
@@ -241,6 +252,21 @@ let resolve_import ~from_file ~extra_paths path =
            ~file:from_file
            ~hint:"searched relative to the importing file (with segment stripping), SA_PATH and sa_std"
            ())
+
+let resolve_import ~from_file ~extra_paths path =
+  let key =
+    String.concat "\000"
+      (dirname from_file :: path :: Sys.getcwd ()
+       :: (match Sys.getenv_opt "SA_PATH" with Some v -> v | None -> "")
+       :: (match Sys.getenv_opt "SA_STD_PATH" with Some v -> v | None -> "")
+       :: extra_paths)
+  in
+  match Hashtbl.find_opt resolve_cache key with
+  | Some hit -> hit
+  | None ->
+      let resolved = resolve_import_uncached ~from_file ~extra_paths path in
+      Hashtbl.replace resolve_cache key resolved;
+      resolved
 
 (* First non-whitespace char, or '\000' for a blank line.  Gates the
    per-line strip_comment+trim scans below: ordinary instruction
