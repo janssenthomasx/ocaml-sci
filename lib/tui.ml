@@ -142,14 +142,25 @@ let add_utf8 buf cp =
 let render s =
   let buf = Buffer.create 256 in
   let any = ref false in
+  (* run coalescing: skip CUP when the previous emitted cell is the
+     immediate left neighbour (not at row end, where terminal wrap is
+     ambiguous), skip SGR when style is unchanged *)
+  let expect = ref (-1) in
+  let last_style = ref None in
   for y = 0 to s.rows - 1 do
     for x = 0 to s.cols - 1 do
       let i = y * s.cols + x in
       let c = s.cur.(i) in
       if c <> s.prev.(i) then begin
         any := true;
-        Buffer.add_string buf
-          (Printf.sprintf "\027[%d;%dH\027[0" (y + 1) (x + 1));
+        if !expect <> i then
+          Buffer.add_string buf
+            (Printf.sprintf "\027[%d;%dH" (y + 1) (x + 1));
+        expect := (if x + 1 < s.cols then i + 1 else -1);
+        let style = (c.fg, c.bg, c.attrs) in
+        if !last_style <> Some style then begin
+        last_style := Some style;
+        Buffer.add_string buf "\027[0";
         List.iter
           (fun (bit, code) ->
              if c.attrs land bit <> 0 then begin
@@ -166,7 +177,8 @@ let render s =
             (Printf.sprintf ";48;2;%d;%d;%d"
                ((c.bg lsr 16) land 0xFF) ((c.bg lsr 8) land 0xFF)
                (c.bg land 0xFF));
-        Buffer.add_char buf 'm';
+        Buffer.add_char buf 'm'
+        end;
         add_utf8 buf (if c.cp = 0 then 32 else c.cp)
       end
     done

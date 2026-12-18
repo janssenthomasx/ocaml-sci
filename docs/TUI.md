@@ -56,9 +56,11 @@ tui extern（只有 `sa_term_*` 原始模式/epoll），本族是 ocaml-sci
 
 ## 渲染（diff）
 
-`render` 只输出与上一帧不同的单元格（行优先），每格：
-`ESC[y+1;x+1H` + `ESC[0[;attrs][;38;2;r;g;b][;48;2;r;g;b]m` +
-UTF-8 码点；有输出时末尾追加 `ESC[0m`。无变化时长度为 0。
+`render` 只输出与上一帧不同的单元格（行优先），带 run 合并：
+与上一输出格相邻（非行尾）时省略 `ESC[y+1;x+1H` 定位，样式
+（fg/bg/attrs）未变时省略 `ESC[0[;attrs][;38;2;r;g;b][;48;2;r;g;b]m`，
+其后是 UTF-8 码点；有输出时末尾追加 `ESC[0m`。无变化时长度为 0。
+全屏真彩帧输出约从 48B/格降到约 1B/格。
 `flush` 等价于 render 后整段写 stdout（未 enter 也可 flush）。
 `set_cursor(h,x,y,visible)`（越界返回 3）后，每帧 render 末尾追加
 `ESC[y+1;x+1H` + 显示/隐藏光标序列（无 diff 时亦输出该尾巴）；
