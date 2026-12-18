@@ -19521,7 +19521,39 @@ let test_heap_meta_hardening () =
        \        c = call @chk(v, 999)\n\
        \        cnt = add cnt, c\n\
        \        call @free(rq)\n\
-       \        ok = eq cnt, 16\n\
+       \        sp = call @malloc(65)\n\
+       \        store sp+0, 111 as u64\n\
+       \        store sp+64, 222 as u64\n\
+       \        sq = call @realloc(sp, 128)\n\
+       \        e = eq sq, sp\n\
+       \        c = call @chk(e, 1)\n\
+       \        cnt = add cnt, c\n\
+       \        v = load sq+64 as u64\n\
+       \        c = call @chk(v, 222)\n\
+       \        cnt = add cnt, c\n\
+       \        v = load sq+100 as u64\n\
+       \        c = call @chk(v, 0)\n\
+       \        cnt = add cnt, c\n\
+       \        store sq+100, 777 as u64\n\
+       \        sr = call @realloc(sq, 65)\n\
+       \        e = eq sr, sq\n\
+       \        c = call @chk(e, 1)\n\
+       \        cnt = add cnt, c\n\
+       \        ss = call @realloc(sr, 128)\n\
+       \        e = eq ss, sr\n\
+       \        c = call @chk(e, 1)\n\
+       \        cnt = add cnt, c\n\
+       \        v = load ss+100 as u64\n\
+       \        c = call @chk(v, 0)\n\
+       \        cnt = add cnt, c\n\
+       \        call @free(ss)\n\
+       \        tp = call @malloc(32)\n\
+       \        tq = call @realloc(tp, 1)\n\
+       \        e = eq tq, tp\n\
+       \        c = call @chk(e, 1)\n\
+       \        cnt = add cnt, c\n\
+       \        call @free(tq)\n\
+       \        ok = eq cnt, 23\n\
        \        br ok -> L_OK, L_ERR\n\
        L_OK:\n\
        \        call @sa_print_bytes(&OK_MSG, 3)\n\
