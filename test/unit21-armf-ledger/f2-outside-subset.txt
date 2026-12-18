@@ -63,7 +63,7 @@ test_unit_blank_identifier.sla	expected a variable name, found 'X'
 test_unit_borrow_direct.sla	borrow parameters (&name) is not in the sla unit 7 subset
 test_unit_borrow_param_alias_cleanup.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_borrow_param_no_deep_drop.sla	generic impls is not in the sla unit 7 subset
-test_unit_borrow_return_views.sla	expected 'X', found 'X'
+test_unit_borrow_return_views.sla	expected 'X' to start the body of function 'X', found 'X'
 test_unit_borrow_struct_with_borrow_field_mutates_plain_field.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_borrow_temp_release_order.sla	generic types (Box<...>) is not in the sla unit 7 subset
 test_unit_borrow_vec_field_call_arg.sla	borrow types (&T) is not in the sla unit 7 subset
@@ -84,7 +84,6 @@ test_unit_closing_e_once_fn_symbol.sla	import "X" is not resolved in sla unit 7 
 test_unit_closing_e_refcell_guard_release.sla	expected an expression, found 'X'
 test_unit_closing_e_str_eq_raw_ptr.sla	type 'X' is not declared in this program (sla unit 13 types are integer/bool/void, fixed arrays, Vec<T>, Option<T>, generic struct applications, and declared st
 test_unit_closing_e_tuple_literal_context.sla	expected a type, found 'X'
-test_unit_const_fold_div_rem_overflow.sla	call to undefined function 'X' (not defined in this program; sla unit 7 resolves imports sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa)
 test_unit_d13_d14_str_surface.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_unit_d1_chained_generic_call.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_d23_vec_infer_index_field.sla	borrow expressions (&x) is not in the sla unit 7 subset
@@ -162,7 +161,6 @@ test_unit_def_lxvi_generic_self_recursion_control.sla	borrow types (&T) is not i
 test_unit_def_lxxii_cast_return.sla	expected a type, found 'X'
 test_unit_def_net_v6only_toggle.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_unit_def_ni_read_interface.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
-test_unit_def_overload_prune_key.sla	expected 'X', found string literal
 test_unit_def_r2_giant_fill.sla	struct 'X' layout is 196608 bytes, over the sla unit 7 cap of 65536
 test_unit_def_r2_giant_frame_growth.sla	generic types (Chan<...>) is not in the sla unit 7 subset
 test_unit_def_r3_nonmain_spawn_join.sla	generic types (Chan<...>) is not in the sla unit 7 subset
@@ -291,9 +289,6 @@ test_unit_nullish_assign.sla	expected 'X' or 'X', found 'X'
 test_unit_numeric_casts.sla	type 'X' is not in the sla unit 9 subset (integer/bool/float/void/string parameters and returns)
 test_unit_option_match.sla	panic code must be an integer, got ptr
 test_unit_optional_chain.sla	expected 'X', found 'X'
-test_unit_overload_add.sla	expected a declaration after 'X', found 'X'
-test_unit_overload_extern_by_type.sla	expected 'X', found string literal
-test_unit_overload_variadic_arity.sla	expected 'X', found string literal
 test_unit_p0_hashmap_len.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
 test_unit_p0_i32_using_ext.sla	'X' declarations are not in the sla unit 7 subset
 test_unit_p0_option_copied_default.sla	get(k).copied() must end in unwrap_or_default() or unwrap_or(v) in sla unit 10 (the Option surface is not modelled as a value)
@@ -329,7 +324,7 @@ test_unit_process_argv_set_via_ref.sla	borrow types (&T) is not in the sla unit 
 test_unit_protocol_json_balance_cleanup.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_ptr_add_macro_output_direct.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
 test_unit_ptr_byte_add_write_slot.sla	borrow expressions (&x) is not in the sla unit 7 subset
-test_unit_ptr_int_casts.sla	expected 'X', found string literal
+test_unit_ptr_int_casts.sla	expected a type, found 'X'
 test_unit_ptr_out_param.sla	opaque structs (struct S;) is not in the sla unit 7 subset
 test_unit_ptr_read_u64_expr.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
 test_unit_ptr_typed_eq.sla	opaque structs (struct S;) is not in the sla unit 7 subset
@@ -455,7 +450,7 @@ test_unit_text_async_defer_copy_capture_retire.sla	@derive declarations are not 
 test_unit_text_async_join2_prefix_arg_retire.sla	'X' declarations are not in the sla unit 7 subset
 test_unit_text_box_into_raw_send_slot.sla	generic types (Chan<...>) is not in the sla unit 7 subset
 test_unit_text_box_new_consumed_binding.sla	generic types (Arc<...>) is not in the sla unit 7 subset
-test_unit_text_cast_expr_call_result.sla	expected an expression, found 'X'
+test_unit_text_cast_expr_call_result.sla	duplicate function 'X'
 test_unit_text_chan_aggregate_payload_retire.sla	generic types (Chan<...>) is not in the sla unit 7 subset
 test_unit_text_ctor_cast_payload_retire.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_text_ctor_payload_binding.sla	cannot infer the error type of Ok(...) in sla unit 14 (annotate the binding, e.g. let r: Result<int, int> = Ok(v);)
@@ -485,8 +480,8 @@ test_unit_text_tuple_cast_element.sla	borrow types (&T) is not in the sla unit 7
 test_unit_text_user_macro_agg_local_retire.sla	'X' declarations are not in the sla unit 7 subset
 test_unit_text_user_macro_branch_cond_copy.sla	'X' declarations are not in the sla unit 7 subset
 test_unit_text_user_macro_eval_arg_retire.sla	borrow types (&T) is not in the sla unit 7 subset
-test_unit_text_variadic_promote_call_expr.sla	expected an expression, found 'X'
-test_unit_text_variadic_promote_temp_retire.sla	expected 'X', found string literal
+test_unit_text_variadic_promote_call_expr.sla	duplicate function 'X'
+test_unit_text_variadic_promote_temp_retire.sla	duplicate function 'X'
 test_unit_text_vecdeque_castindex_temp_retire.sla	generic types (VecDeque<...>) is not in the sla unit 7 subset
 test_unit_text_vecdeque_struct_temp_retire.sla	generic types (VecDeque<...>) is not in the sla unit 7 subset
 test_unit_text_vecindex_assign_pod_temp_retire.sla	borrow types (&T) is not in the sla unit 7 subset
@@ -520,11 +515,10 @@ test_unit_using_static_extension.sla	'X' declarations are not in the sla unit 7 
 test_unit_var_comprehensive.sla	expected an expression, found 'X'
 test_unit_var_phase1.sla	expected an expression, found 'X'
 test_unit_var_slot_value_read.sla	expected an expression, found 'X'
-test_unit_variadic_define.sla	expected 'X', found string literal
-test_unit_variadic_extern_call.sla	expected 'X', found string literal
-test_unit_variadic_fnptr.sla	expected 'X', found string literal
-test_unit_variadic_fnptr_combined.sla	expected 'X', found string literal
-test_unit_variadic_fnptr_fp.sla	expected 'X', found string literal
+test_unit_variadic_extern_call.sla	duplicate function 'X'
+test_unit_variadic_fnptr.sla	expected a type, found 'X'
+test_unit_variadic_fnptr_combined.sla	expected a type, found 'X'
+test_unit_variadic_fnptr_fp.sla	expected a type, found 'X'
 test_unit_vec_compact_slots.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
 test_unit_vec_field_arg_clone_direct.sla	expected a type, found 'X'
 test_unit_vec_index_assign.sla	borrow types (&T) is not in the sla unit 7 subset
@@ -536,14 +530,14 @@ test_unit_vec_push_pod_struct_return_direct.sla	expected a type, found 'X'
 test_unit_vecdeque_struct_elements.sla	generic types (VecDeque<...>) is not in the sla unit 7 subset
 test_unit_view_args_copy_read_borrow_expr.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_view_args_copy_read_disjoint_root.sla	borrow types (&T) is not in the sla unit 7 subset
-test_unit_view_args_copy_read_extern.sla	expected 'X', found string literal
+test_unit_view_args_copy_read_extern.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_view_args_copy_read_locals_first.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_view_args_copy_read_param_forward.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_view_types_stage1.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_vlq_writer_reader_boundaries.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_void_tail_return.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_while_byte_match_direct.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
-test_unit_wrap_assert_smoke.sla	expected 'X', found 'X'
+test_unit_wrap_assert_smoke.sla	expected 'X' to start the body of function 'X', found 'X'
 test_unit_wrap_base64_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_unit_wrap_compress_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_unit_wrap_crypto_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
@@ -559,7 +553,7 @@ test_unit_wrap_http_client_smoke.sla	borrow expressions (&x) is not in the sla u
 test_unit_wrap_http_cookie_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_unit_wrap_http_server_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_unit_wrap_identity_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
-test_unit_wrap_io_smoke.sla	expected 'X', found 'X'
+test_unit_wrap_io_smoke.sla	expected 'X' to start the body of function 'X', found 'X'
 test_unit_wrap_json_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_unit_wrap_math_smoke.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
 test_unit_wrap_modstate_smoke.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa

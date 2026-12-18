@@ -1310,6 +1310,44 @@ undefined-variable to the unresolved import behind the
 now-resolving symbol); full-corpus scan 925/925 pass,
 0 test-failures.
 
+Unit 21 slice S1c2: extern, variadic and operator
+overloads, plus FB-025. `extern "C"` blocks and
+`extern "C" fn` declarations parse, and prototypes group
+with definitions per signature into the S1c1 overload
+sets, the variadic marker riding in the member key so an
+identical-fixed fixed/variadic pair stays two distinct
+members. Variadic `...` parameters lower with
+`va_next_i32`; arity matching floors at the fixed count,
+and a too-few call is the specific no-overload diagnostic
+naming the candidates (`test_error_overload_variadic_too_few`
+stays a loud F1 reject). `@overload Type { fn +(self,
+other) }` parses and binary operators dispatch statically
+to the declared member. FB-025: constant folding is
+checked i64 arithmetic — `div`/`rem` overflow at
+`MIN / -1` abandons folding and takes the runtime path
+instead of trapping at compile time. Tests: 10
+`test/test_sla.ml` S1c2 cases (7 `expect_run`: extern
+by-type, variadic pair, variadic singleton legacy,
+variadic floor by type, variadic mixed trailing,
+overload add operator, const-fold div/rem overflow
+abandons; 3 `expect_sla_error`: variadic too-few, bare
+overload, duplicate extern proto).
+Candidate gates (htch-runtime, OCaml 4.14.1/dune 3.14.0,
+tree ca1c985+S1c2): build RC 0; rebuilt suite 742
+passed / 0 failed / 0 skipped (732 at S1c1 + the 10 S1c2
+cases); `test_sci` 558/0/0; Arm F 1118 files — F1
+196/196 reject-ok, F2 pass 169→175 / reject 590→584,
+F3 pass 30 / reject 99, DEFERRED 33; ledger-diff v3
+against S1c1 is 6 verdict flips reject→pass (the 4 S1c2
+referee targets, `test_unit_variadic_define`, and the
+FB-025 `test_unit_const_fold_div_rem_overflow`, which
+the pre-fix S1c2 run had as TRIAGE) with 0 cand-only
+failures — the only TRIAGE in both runs is the
+hollow-body sentinel — and 17 diagnostic-only changes
+(verdicts unchanged, pins updated); full-corpus scan
+925/925 pass with an identical passing set, 0
+test-failures.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at

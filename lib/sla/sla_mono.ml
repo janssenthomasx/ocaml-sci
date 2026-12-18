@@ -53,6 +53,12 @@ type ctx = {
   plain_enums : (string, enum_decl) Hashtbl.t;
   fn_sigs : (string, func_decl) Hashtbl.t;
   ov_sets : (string, func_decl list) Hashtbl.t;
+  fn_out : (int, string option) Hashtbl.t;
+      (* output name per concrete declaration (keyed by
+         [fspan.start], unit 21 S1c2): [Some key] renames an
+         overload member, [Some name] keeps a singleton, and
+         [None] drops a prototype paired with its
+         definition *)
       (* plain overload sets (unit 21 S1c1): set name -> member
          declarations with mangled member keys in [fname]; the
          members are also registered in [fn_sigs] under those
@@ -344,11 +350,12 @@ let rec ov_ty_tag = function
 let ov_param_tag (p : param) =
   ov_ty_tag p.pty ^ if p.pborrow then "b" else ""
 
-let ov_member_key name (params : param list) =
+let ov_member_key name (params : param list) is_variadic =
   name ^ "__ov_"
   ^ (match params with
      | [] -> "v"
      | _ -> String.concat "_" (List.map ov_param_tag params))
+  ^ (if is_variadic then "_va_list" else "")
 
 let contains_ov_marker name =
   let marker = "__ov_" in
@@ -387,7 +394,8 @@ let rec ov_ty_name = function
 let ov_candidate_name name (f : func_decl) =
   Printf.sprintf "%s(%s) -> %s" name
     (String.concat ", "
-       (List.map (fun (p : param) -> ov_ty_name p.pty) f.params))
+       (List.map (fun (p : param) -> ov_ty_name p.pty) f.params
+        @ (if f.is_variadic then [ "..." ] else [])))
     (ov_ty_name f.ret_ty)
 
 let ov_candidate_list name fs =
@@ -469,6 +477,11 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
   | Call ("panic", _) -> Some (Prim Sa_types.Void)
   | Call ("format", _) -> Some (Prim Sa_types.Ptr)
   | Call ("len", _) -> Some (Prim Sa_types.I32)
+  | Call ("va_next_i32", _) -> Some (Prim Sa_types.I32)
+  | Call ("va_next_i64", _) -> Some (Prim Sa_types.I64)
+  | Call ("va_next_f64", _) -> Some (Prim Sa_types.F64)
+  | Call ("va_next_ptr", _) -> Some Raw_ptr
+  | Call ("stack_alloc", _) -> Some Raw_ptr
   | Call (name, args) ->
       (match List.assoc_opt name env with
        | Some (Closure_ty _) -> closure_result_ty ctx subst env name args
@@ -1096,13 +1109,17 @@ and resolve_overload ctx subst env span name args : func_decl =
     | No_class ->
         (match aty with Some t -> t = p.pty | None -> false)
   in
-  let winners =
-    List.filter
-      (fun (f : func_decl) ->
-         List.length f.params = List.length args
-         && List.for_all2 param_matches f.params arg_info)
-      members
+  let member_matches (f : func_decl) =
+    let nfixed = List.length f.params in
+    let nargs = List.length args in
+    if f.is_variadic then
+      nargs >= nfixed
+      && List.for_all2 param_matches f.params
+           (List.filteri (fun i _ -> i < nfixed) arg_info)
+    else
+      nargs = nfixed && List.for_all2 param_matches f.params arg_info
   in
+  let winners = List.filter member_matches members in
   match winners with
   | [ f ] -> f
   | [] ->
@@ -1289,22 +1306,36 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
              mk (Call (mangled, args'))
            end else if Hashtbl.mem ctx.ov_sets name then begin
              let f = resolve_overload ctx subst env e.espan name args in
+             let nfixed = List.length f.params in
              let args' =
-               List.map2
-                 (fun (p : param) a ->
-                    rewrite_expr ctx subst env ~expected:(Some p.pty) a)
-                 f.params args
+               List.mapi
+                 (fun i a ->
+                    let expected =
+                      if i < nfixed then
+                        Some (List.nth f.params i).pty
+                      else None
+                    in
+                    rewrite_expr ctx subst env ~expected a)
+                 args
              in
              mk (Call (f.fname, args'))
            end else
              (match Hashtbl.find_opt ctx.fn_sigs name with
-              | Some f when List.length f.params = List.length args ->
+              | Some f
+                when (f.is_variadic
+                      && List.length args >= List.length f.params)
+                     || List.length f.params = List.length args ->
+                  let nfixed = List.length f.params in
                   let args' =
-                    List.map2
-                      (fun (p : param) a ->
-                         rewrite_expr ctx subst env
-                           ~expected:(Some p.pty) a)
-                      f.params args
+                    List.mapi
+                      (fun i a ->
+                         let expected =
+                           if i < nfixed then
+                             Some (List.nth f.params i).pty
+                           else None
+                         in
+                         rewrite_expr ctx subst env ~expected a)
+                      args
                   in
                   mk (Call (name, args'))
               | _ ->
@@ -1426,6 +1457,48 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
            ( rewrite_expr ctx subst env ~expected:None target,
              rewrite_expr ctx subst env ~expected:None idx ))
   | Binary (op, a, b) ->
+      (* Operator overloads (unit 21 S1c2): a binary operator
+         on a struct/enum operand with a registered [op_*]
+         method (from [@overload]) dispatches statically to
+         that method. *)
+      let op_dispatch =
+        match op with
+        | Add -> Some "op_add"
+        | Sub -> Some "op_sub"
+        | Mul -> Some "op_mul"
+        | Div -> Some "op_div"
+        | _ -> None
+      in
+      let dispatched =
+        match op_dispatch with
+        | None -> None
+        | Some opname ->
+            (match infer_ty ctx subst env a with
+             | Some ((Struct_ty tname | Enum_ty tname) as aty) ->
+                 (match Hashtbl.find_opt ctx.methods (tname, opname) with
+                  | Some (mf, true) ->
+                      let mangled =
+                        Printf.sprintf "__sla_m_%s_%s" tname opname
+                      in
+                      let a' =
+                        rewrite_expr ctx subst env ~expected:(Some aty) a
+                      in
+                      let b_expected =
+                        match mf.params with
+                        | _ :: (p : param) :: _ -> Some p.pty
+                        | _ -> None
+                      in
+                      let b' =
+                        rewrite_expr ctx subst env
+                          ~expected:b_expected b
+                      in
+                      Some (mk (Call (mangled, [ a'; b' ])))
+                  | _ -> None)
+             | _ -> None)
+      in
+      (match dispatched with
+       | Some e' -> e'
+       | None ->
       let (ea, eb) =
         match op with
         | Eq | Ne ->
@@ -1443,7 +1516,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
         (Binary
            ( op,
              rewrite_expr ctx subst env ~expected:ea a,
-             rewrite_expr ctx subst env ~expected:eb b ))
+             rewrite_expr ctx subst env ~expected:eb b )))
   | Unary (op, e') ->
       mk (Unary (op, rewrite_expr ctx subst env ~expected:None e'))
   | Borrow e' ->
@@ -2110,8 +2183,13 @@ let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
     | Some t -> ("self", t) :: env
     | None -> env
   in
+  let env =
+    match f.va_name with
+    | Some v -> (v, Raw_ptr) :: env
+    | None -> env
+  in
   let body =
-    if f.is_extern then f.body
+    if f.is_proto then f.body
     else rewrite_block ctx subst env ~expected:(Some ret_ty) f.body
   in
   ctx.cur_ret <- saved_ret;
@@ -2154,6 +2232,7 @@ let make_ctx (prog : program) ~validate =
       plain_structs = Hashtbl.create 16;
       plain_enums = Hashtbl.create 16;
       fn_sigs = Hashtbl.create 16; ov_sets = Hashtbl.create 8;
+      fn_out = Hashtbl.create 16;
       methods = Hashtbl.create 16;
       const_tys = Hashtbl.create 8;
       inst_structs = Hashtbl.create 8;
@@ -2220,16 +2299,20 @@ let make_ctx (prog : program) ~validate =
        | _ -> ())
     prog.decls;
   (* Concrete function signatures (resolved), grouped by name
-     for plain overload sets (unit 21 S1c1).  A singleton
-     keeps the legacy plain-name registration; a set registers
-     each member under its member key and records the set for
-     call resolution.  Extern declarations keep the legacy
-     path below (extern sets are S1c2). *)
+     for overload sets (unit 21 S1c1 plain sets, S1c2 extern
+     and variadic members).  Members sharing one signature
+     class (member key: fixed parameters plus the variadic
+     marker) form one class; the only multi-declaration class
+     is an extern prototype paired with its definition, whose
+     representative is the definition.  A single class keeps
+     the legacy plain-name registration; several classes form
+     an overload set whose members register under their
+     member keys. *)
   let concrete_groups : (string * func_decl list ref) list ref = ref [] in
   List.iter
     (fun d ->
        match d with
-       | Func f when f.ftparams = [] && not f.is_extern ->
+       | Func f when f.ftparams = [] ->
            if contains_ov_marker f.fname then
              err f.fspan
                (Printf.sprintf
@@ -2263,73 +2346,84 @@ let make_ctx (prog : program) ~validate =
   List.iter
     (fun (name, cell) ->
        let members = !cell in
-       (* Two members minting the same member key share one
-          parameter signature: differing only in return type
-          is a redeclaration, and so is an exact duplicate. *)
-       let seen : (string * func_decl) list ref = ref [] in
+       (* Group members into signature classes by member key,
+          preserving declaration order. *)
+       let classes : (string * func_decl list ref) list ref = ref [] in
        List.iter
          (fun (f : func_decl) ->
-            let key = ov_member_key name f.params in
-            match List.assoc_opt key !seen with
-            | Some prev ->
-                if prev.ret_ty <> f.ret_ty then
-                  err f.fspan
-                    (Printf.sprintf
-                       "Redeclaration: function `%s` is already \
-                        defined (overloads may not differ by \
-                        return type only)"
-                       name)
-                else
-                  err f.fspan
-                    (Printf.sprintf
-                       "Redeclaration: duplicate function `%s` \
-                        is already defined (identical parameters \
-                        and return type)"
-                       name)
-            | None -> seen := (key, f) :: !seen)
+            let key = ov_member_key name f.params f.is_variadic in
+            match List.assoc_opt key !classes with
+            | Some c -> c := !c @ [ f ]
+            | None -> classes := !classes @ [ (key, ref [ f ]) ])
          members;
-       match members with
-       | [ single ] -> Hashtbl.add ctx.fn_sigs name single
+       let redeclaration (f : func_decl) (prev : func_decl) =
+         if prev.ret_ty <> f.ret_ty then
+           err f.fspan
+             (Printf.sprintf
+                "Redeclaration: function `%s` is already \
+                 defined (overloads may not differ by \
+                 return type only)"
+                name)
+         else
+           err f.fspan
+             (Printf.sprintf
+                "Redeclaration: duplicate function `%s` \
+                 is already defined (identical parameters \
+                 and return type)"
+                name)
+       in
+       let reps =
+         List.map
+           (fun (key, c) ->
+              let class_members = !c in
+              let protos =
+                List.filter (fun (f : func_decl) -> f.is_proto) class_members
+              in
+              let defs =
+                List.filter
+                  (fun (f : func_decl) -> not f.is_proto)
+                  class_members
+              in
+              let rep =
+                match (protos, defs) with
+                | [], [ d ] -> d
+                | [ p ], [] -> p
+                | [ p ], [ d ] ->
+                    if p.is_extern && d.is_extern && p.ret_ty = d.ret_ty
+                    then begin
+                      Hashtbl.replace ctx.fn_out p.fspan.start None;
+                      d
+                    end else
+                      redeclaration d p
+                | _ ->
+                    let first = List.hd class_members in
+                    let second = List.nth class_members 1 in
+                    redeclaration second first
+              in
+              (key, rep))
+           !classes
+       in
+       match reps with
+       | [ (_, single) ] ->
+           Hashtbl.add ctx.fn_sigs name single;
+           Hashtbl.replace ctx.fn_out single.fspan.start (Some name)
        | _ ->
            let members' =
              List.map
-               (fun (f : func_decl) ->
-                  { f with fname = ov_member_key name f.params })
-               members
+               (fun (key, (f : func_decl)) -> { f with fname = key })
+               reps
            in
            List.iter
-             (fun (f : func_decl) -> Hashtbl.add ctx.fn_sigs f.fname f)
+             (fun (f : func_decl) ->
+                Hashtbl.add ctx.fn_sigs f.fname f;
+                Hashtbl.replace ctx.fn_out f.fspan.start (Some f.fname))
              members';
            Hashtbl.add ctx.ov_sets name members')
     !concrete_groups;
-  (* Extern function and method signatures (resolved). *)
+  (* Method signatures (resolved). *)
   List.iter
     (fun d ->
        match d with
-       | Func f when f.ftparams = [] && f.is_extern ->
-           if contains_ov_marker f.fname then
-             err f.fspan
-               (Printf.sprintf
-                  "function name `%s` uses the reserved `__ov_` \
-                   marker (reserved for overload member symbols)"
-                  f.fname);
-           if Hashtbl.mem ctx.gfns f.fname then
-             err f.fspan
-               (Printf.sprintf
-                  "generic overload conflict for '%s' in sla unit 18 \
-                   (error.GenericOverloadConflict: a generic template \
-                   does not participate in overloading; '%s' may not \
-                   name both a generic function and a concrete \
-                   function)"
-                  f.fname f.fname);
-           let params =
-             List.map
-               (fun (p : param) ->
-                  { p with pty = resolve_ty ctx [] f.fspan p.pty })
-               f.params
-           in
-           let ret_ty = resolve_ty ctx [] f.fspan f.ret_ty in
-           Hashtbl.add ctx.fn_sigs f.fname { f with params; ret_ty }
        | Impl im ->
            if Hashtbl.mem ctx.gstructs im.itype then
              err im.ispan
@@ -2402,15 +2496,17 @@ let monomorphize (prog : program) : program =
          match d with
          | Func f when f.ftparams <> [] -> None
          | Func f ->
-             let decl = rewrite_func ctx [] f in
-             (* Overload-set members are emitted under their
-                member keys so lowering sees unique names. *)
-             Some
-               (Func
-                  (if (not f.is_extern) && Hashtbl.mem ctx.ov_sets f.fname
-                   then
-                     { decl with fname = ov_member_key f.fname decl.params }
-                   else decl))
+             (match Hashtbl.find_opt ctx.fn_out f.fspan.start with
+              | Some None ->
+                  (* A prototype paired with its definition:
+                     the definition carries the class. *)
+                  None
+              | Some (Some out_name) ->
+                  let decl = rewrite_func ctx [] f in
+                  Some (Func { decl with fname = out_name })
+              | None ->
+                  let decl = rewrite_func ctx [] f in
+                  Some (Func decl))
          | Struct sd when sd.stparams <> [] -> None
          | Struct sd ->
              Some (Struct (Hashtbl.find ctx.plain_structs sd.sname))

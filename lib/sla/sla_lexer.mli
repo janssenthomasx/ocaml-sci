@@ -5,7 +5,7 @@ type symbol =
   | Equal | Equal_equal | Bang_equal | Less_equal | Greater_equal
   | Ampersand | Amp_amp | Caret | Bang | Pipe | Pipe_pipe
   | Less_less | Greater_greater | Spaceship
-  | Dot | Comma | Semicolon | Colon | Double_colon
+  | Dot | Ellipsis | Comma | Semicolon | Colon | Double_colon
   | L_paren | R_paren | L_brace | R_brace | L_bracket | R_bracket
   | Less_than | Greater_than | Arrow | Fat_arrow | Range
   | Question_mark | Question_question | Question_question_equal

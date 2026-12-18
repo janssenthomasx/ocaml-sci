@@ -12,7 +12,7 @@ type symbol =
   | Equal | Equal_equal | Bang_equal | Less_equal | Greater_equal
   | Ampersand | Amp_amp | Caret | Bang | Pipe | Pipe_pipe
   | Less_less | Greater_greater | Spaceship
-  | Dot | Comma | Semicolon | Colon | Double_colon
+  | Dot | Ellipsis | Comma | Semicolon | Colon | Double_colon
   | L_paren | R_paren | L_brace | R_brace | L_bracket | R_bracket
   | Less_than | Greater_than | Arrow | Fat_arrow | Range
   | Question_mark | Question_question | Question_question_equal
@@ -57,7 +57,7 @@ let symbol_name = function
   | Amp_amp -> "amp_amp" | Caret -> "caret" | Bang -> "bang"
   | Pipe -> "pipe" | Pipe_pipe -> "pipe_pipe" | Less_less -> "less_less"
   | Greater_greater -> "greater_greater" | Spaceship -> "spaceship"
-  | Dot -> "dot" | Comma -> "comma" | Semicolon -> "semicolon"
+  | Dot -> "dot" | Ellipsis -> "ellipsis" | Comma -> "comma" | Semicolon -> "semicolon"
   | Colon -> "colon" | Double_colon -> "double_colon"
   | L_paren -> "l_paren" | R_paren -> "r_paren" | L_brace -> "l_brace"
   | R_brace -> "r_brace" | L_bracket -> "l_bracket"
@@ -284,7 +284,11 @@ let next st =
              else if peek st = Some '=' then two Pipe_equal
              else sym Pipe
          | '!' -> if peek st = Some '=' then two Bang_equal else sym Bang
-         | '.' -> if peek st = Some '.' then two Range else sym Dot
+         | '.' ->
+             if peek st = Some '.' && peek_at st 1 = Some '.' then begin
+               advance st; two Ellipsis
+             end else if peek st = Some '.' then two Range
+             else sym Dot
          | ',' -> sym Comma
          | ';' -> sym Semicolon
          | ':' -> if peek st = Some ':' then two Double_colon else sym Colon

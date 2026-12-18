@@ -52,3 +52,36 @@
 #   test_unit_overload_add still loud rejects), S2
 #   sla_std/wrap smoke, S3 pkgjson/imported macros, S4
 #   sa_std surfaces by family.
+# Unit21 S1c2 reconciliation vs S1c1 ledger (1118 files,
+# unit21-s1c2r-gates-armf.jsonl, htch-runtime, tree
+# ca1c985+S1c2; ledger-diff v3 in
+# unit21-s1c2r-ledger-diff-v3.txt):
+#   F1 196/196 reject-ok unchanged;
+#   F2 pass 169->175, reject 590->584;
+#   F3 pass 30, reject 99 unchanged; DEFERRED 33 unchanged.
+#   6 verdict flips reject->pass, 0 regressions (cand-only
+#   failures 0; the only TRIAGE in both runs is the
+#   hollow_body_sentinel above): extern "C"/variadic
+#   overloads + @overload operator (S1c2)
+#   test_unit_overload_extern_by_type,
+#   test_unit_overload_variadic_arity,
+#   test_unit_def_overload_prune_key,
+#   test_unit_overload_add, test_unit_variadic_define;
+#   FB-025 checked const folding
+#   test_unit_const_fold_div_rem_overflow (div/rem
+#   MIN/-1 abandons to the runtime path; pre-fix S1c2 run
+#   had it TRIAGE, S1c2r flips TRIAGE->pass). Moved
+#   f2-outside -> f2-must-pass.
+#   17 diagnostic-only changes (verdict/rc unchanged):
+#   F1 test_error_overload_variadic_too_few now the
+#   specific no-overload diagnostic naming both
+#   candidates; F2 variadic/extern surface files move
+#   from parse rejects to duplicate-function / type /
+#   borrow-type rejects (pins updated); F3 decl_target
+#   trio now expected-a-type (pins updated);
+#   neg_fallible_result_discarded_wrap (F1, no pin) and
+#   borrow/wrap body-start diagnostics sharpen.
+#   Scan 925/925, passing set identical to S1c1.
+#   Remaining import52 target: S2 sla_std/wrap smoke,
+#   S3 pkgjson/imported macros, S4 sa_std surfaces by
+#   family.

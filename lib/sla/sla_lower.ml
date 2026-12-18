@@ -185,6 +185,9 @@ type ctx = {
   (* borrow ([^]) parameter names of the function currently
      being lowered (unit 11); cleared at each function entry *)
   borrow_params : (string, unit) Hashtbl.t;
+  va_cursors : (string, string) Hashtbl.t;
+      (* variadic parameter name -> cursor home register
+         (unit 21 S1c2); set for the current function only *)
   (* closure bindings (unit 12): binding register ->
      (parameters, body, definition-point environment).
      Calls inline the body over the definition environment
@@ -1094,6 +1097,75 @@ and const_expr_is_float ctx (e : expr) : bool =
        | _ -> false)
   | _ -> false
 
+(* FB-025: [stack_alloc] size constant evaluation, mirroring the
+   referee's [intConstantExprValue] (lowering_rules.zig): a
+   checked i64 fold over literals, int consts, casts and
+   [+ - * / % & | ^ << >>].  Overflow (including [MIN / -1]
+   and [MIN % -1]) and division by zero abandon the fold
+   instead of trapping; the caller falls back to the
+   referee's default size 16.  [`Runtime] means the size is
+   not a constant expression at all and keeps the runtime
+   lowering. *)
+and const_size_value ctx (e : expr)
+    : [ `Value of int64 | `Abandon | `Runtime ] =
+  let both a b f =
+    match (const_size_value ctx a, const_size_value ctx b) with
+    | `Value x, `Value y -> f x y
+    | `Runtime, _ | _, `Runtime -> `Runtime
+    | _ -> `Abandon
+  in
+  match e.edesc with
+  | Int_lit (lexeme, suf) ->
+      (try `Value (const_bits_of_lexeme e.espan lexeme suf)
+       with Sla_error.Error _ -> `Abandon)
+  | Ident name ->
+      (match Hashtbl.find_opt ctx.const_values name with
+       | Some { cv_val = `Int v; _ } -> `Value v
+       | _ -> `Runtime)
+  | Cast (inner, _) -> const_size_value ctx inner
+  | Binary (op, a, b) ->
+      (match op with
+       | Add ->
+           both a b (fun x y ->
+             let r = Int64.add x y in
+             if (x > 0L && y > 0L && r < 0L)
+                || (x < 0L && y < 0L && r > 0L)
+             then `Abandon else `Value r)
+       | Sub ->
+           both a b (fun x y ->
+             let r = Int64.sub x y in
+             if (x > 0L && y < 0L && r < 0L)
+                || (x < 0L && y > 0L && r > 0L)
+             then `Abandon else `Value r)
+       | Mul ->
+           both a b (fun x y ->
+             let r = Int64.mul x y in
+             if x <> 0L && Int64.div r x <> y then `Abandon
+             else `Value r)
+       | Div ->
+           both a b (fun x y ->
+             if y = 0L || (x = Int64.min_int && y = -1L)
+             then `Abandon else `Value (Int64.div x y))
+       | Rem ->
+           both a b (fun x y ->
+             if y = 0L || (x = Int64.min_int && y = -1L)
+             then `Abandon else `Value (Int64.rem x y))
+       | Bit_and -> both a b (fun x y -> `Value (Int64.logand x y))
+       | Bit_or -> both a b (fun x y -> `Value (Int64.logor x y))
+       | Bit_xor -> both a b (fun x y -> `Value (Int64.logxor x y))
+       | Shl ->
+           both a b (fun x y ->
+             if y >= 0L && y < 64L
+             then `Value (Int64.shift_left x (Int64.to_int y))
+             else `Abandon)
+       | Shr ->
+           both a b (fun x y ->
+             if y >= 0L && y < 64L
+             then `Value (Int64.shift_right x (Int64.to_int y))
+             else `Abandon)
+       | _ -> `Runtime)
+  | _ -> `Runtime
+
 and eval_const_bool ctx (e : expr) : bool =
   match e.edesc with
   | Bool_lit b -> b
@@ -1982,6 +2054,11 @@ and static_ty ctx env (e : expr) : ty option =
   | Call ("PTR_READ_U8", _) -> Some (Prim Sa_types.U8)
   | Call ("PTR_BYTE_AT", _) -> Some (Prim Sa_types.U8)
   | Call ("VEC_AS_PTR", _) -> Some Raw_ptr
+  | Call ("va_next_i32", _) -> Some (Prim Sa_types.I32)
+  | Call ("va_next_i64", _) -> Some (Prim Sa_types.I64)
+  | Call ("va_next_f64", _) -> Some (Prim Sa_types.F64)
+  | Call ("va_next_ptr", _) -> Some Raw_ptr
+  | Call ("stack_alloc", _) -> Some Raw_ptr
   | Call (name, args) ->
       (match List.assoc_opt name env with
        | Some (reg, Closure_ty _, _) ->
@@ -5773,7 +5850,14 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
     | Some _ -> List.tl f.params
     | None -> f.params
   in
-  if List.length args <> List.length call_params then
+  if f.is_variadic then begin
+    if List.length args < List.length call_params then
+      err e.espan
+        (Printf.sprintf
+           "function '%s' expects at least %d arguments, got %d"
+           (display_fname f.fname) (List.length call_params)
+           (List.length args))
+  end else if List.length args <> List.length call_params then
     err e.espan
       (Printf.sprintf "function '%s' expects %d arguments, got %d"
          (display_fname f.fname) (List.length call_params)
@@ -5793,13 +5877,88 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
         Some pair
     | _ -> None
   in
+  let nfixed = List.length call_params in
+  let fixed_args = List.filteri (fun i _ -> i < nfixed) args in
+  let trailing_args = List.filteri (fun i _ -> i >= nfixed) args in
   let arg_texts =
-    List.concat (List.map2 (lower_arg ctx env) call_params args)
+    List.concat (List.map2 (lower_arg ctx env) call_params fixed_args)
+  in
+  (* Variadic trailing arguments (unit 21 S1c2) travel in a
+     caller-allocated buffer of 8-byte slots passed as the
+     hidden [__sla_va] argument; the callee's [va_next_*]
+     reads advance a cursor over it.  Integer/bool values
+     store sign-extended as [i64], floats as [f64] bits,
+     raw pointers as [ptr]; anything else is rejected
+     loudly. *)
+  let va_texts =
+    if not f.is_variadic then []
+    else begin
+      let buf = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = stack_alloc %d" buf
+           (8 * max 1 (List.length trailing_args)));
+      List.iteri
+        (fun i arg ->
+           let (val_text, store_ty) =
+             match static_ty ctx env arg with
+             | Some (Prim Sa_types.F64) | Some (Prim Sa_types.F32) ->
+                 let (opnd, ty) =
+                   lower_expr ctx env
+                     ~expected:(Some (Prim Sa_types.F64)) arg
+                 in
+                 ( operand_text
+                     (coerce ctx arg.espan opnd ty (Prim Sa_types.F64)),
+                   "f64" )
+             | Some Raw_ptr ->
+                 (operand_text (lower_raw_ptr_arg ctx env arg), "ptr")
+             | Some (Prim Sa_types.Ptr) ->
+                 err arg.espan
+                   "string variadic trailing arguments are not                     in the sla unit 21 subset"
+             | Some (Prim t) when is_integer_ty t || t = Sa_types.I1 ->
+                 let (opnd, ty) =
+                   lower_expr ctx env
+                     ~expected:(Some (Prim Sa_types.I64)) arg
+                 in
+                 ( operand_text
+                     (coerce ctx arg.espan opnd ty (Prim Sa_types.I64)),
+                   "i64" )
+             | Some ty ->
+                 err arg.espan
+                   (Printf.sprintf
+                      "variadic trailing argument of type %s is                        not in the sla unit 21 subset (integer,                        float and ptr trailing arguments only)"
+                      (ty_name ty))
+             | None ->
+                 let (opnd, ty) =
+                   lower_expr ctx env
+                     ~expected:(Some (Prim Sa_types.I64)) arg
+                 in
+                 (match ty with
+                  | Prim t when is_integer_ty t || t = Sa_types.I1 ->
+                      ( operand_text
+                          (coerce ctx arg.espan opnd ty
+                             (Prim Sa_types.I64)),
+                        "i64" )
+                  | _ ->
+                      err arg.espan
+                        (Printf.sprintf
+                           "variadic trailing argument of type %s                             is not in the sla unit 21 subset"
+                           (ty_name ty)))
+           in
+           let addr = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = ptr_add %s, %d" addr buf (i * 8));
+           emit ctx
+             (Printf.sprintf "store %s+0, %s as %s" addr val_text
+                store_ty);
+           emit ctx (Printf.sprintf "!%s" addr))
+        trailing_args;
+      [ buf ]
+    end
   in
   let all_texts =
     (match out_home with Some h -> [ h ] | None -> [])
     @ (match receiver with Some h -> [ h ] | None -> [])
-    @ arg_texts
+    @ arg_texts @ va_texts
   in
   let call_text =
     Printf.sprintf "call @%s(%s)" f.fname (String.concat ", " all_texts)
@@ -7562,6 +7721,65 @@ and lower_call ctx env ~expected (e : expr) name args =
          emit_terminator ctx (Printf.sprintf "panic(%s)" (operand_text opnd));
          (Imm "0", Prim Sa_types.I32)
      | _ -> err e.espan "panic takes exactly one argument in sla unit 7")
+  end else if
+    List.mem name
+      [ "va_next_i32"; "va_next_i64"; "va_next_f64"; "va_next_ptr" ]
+  then begin
+    (match args with
+     | [ { edesc = Ident vname; _ } ] ->
+         (match Hashtbl.find_opt ctx.va_cursors vname with
+          | Some cursor ->
+              let cur = fresh_reg ctx in
+              emit ctx (Printf.sprintf "%s = load %s+0 as ptr" cur cursor);
+              let (load_ty, ret_ty) =
+                match name with
+                | "va_next_i32" -> ("i32", Prim Sa_types.I32)
+                | "va_next_i64" -> ("i64", Prim Sa_types.I64)
+                | "va_next_f64" -> ("f64", Prim Sa_types.F64)
+                | _ -> ("ptr", Raw_ptr)
+              in
+              let r = fresh_reg ctx in
+              emit ctx
+                (Printf.sprintf "%s = load %s+0 as %s" r cur load_ty);
+              let nxt = fresh_reg ctx in
+              emit ctx (Printf.sprintf "%s = ptr_add %s, 8" nxt cur);
+              emit ctx
+                (Printf.sprintf "store %s+0, %s as ptr" cursor nxt);
+              emit ctx (Printf.sprintf "!%s" nxt);
+              (Reg r, ret_ty)
+          | None ->
+              err e.espan
+                (Printf.sprintf
+                   "%s argument '%s' is not the variadic                     parameter of the enclosing function"
+                   name vname))
+     | _ ->
+         err e.espan
+           (Printf.sprintf
+              "%s takes exactly the variadic parameter as its                argument"
+              name))
+  end else if name = "stack_alloc" then begin
+    (match args with
+     | [ n ] ->
+         let r = fresh_reg ctx in
+         (match const_size_value ctx n with
+          | `Value v when Int64.compare v 0L >= 0 ->
+              emit ctx (Printf.sprintf "%s = stack_alloc %Ld" r v)
+          | `Value _ | `Abandon ->
+              (* FB-025: an abandoned constant size (checked
+                 overflow such as [MIN % -1], or division by
+                 zero) falls back to the referee's default
+                 size 16 instead of trapping. *)
+              emit ctx (Printf.sprintf "%s = stack_alloc 16" r)
+          | `Runtime ->
+              let (opnd, ty) =
+                lower_expr ctx env ~expected:(Some (Prim Sa_types.U64)) n
+              in
+              let opnd = coerce ctx n.espan opnd ty (Prim Sa_types.U64) in
+              emit ctx
+                (Printf.sprintf "%s = stack_alloc %s" r
+                   (operand_text opnd)));
+         (Reg r, Raw_ptr)
+     | _ -> err e.espan "stack_alloc takes exactly one argument")
   end else begin
     match Hashtbl.find_opt ctx.sigs name with
     | None ->
@@ -10585,7 +10803,8 @@ let lower_func ctx (f : func_decl) =
                      unit 20 subset (iterators cannot be \
                      passed)"
               | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized")
-           f.params)
+           f.params
+       @ (if f.is_variadic then [ "__sla_va: ptr" ] else []))
   in
   if f.is_extern then begin
     (match f.ret_ty with
@@ -10650,6 +10869,8 @@ let lower_func ctx (f : func_decl) =
          | Prim _ -> ()
          | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized")
       f.params;
+  end;
+  if f.is_proto then begin
     Buffer.add_string ctx.out
       (Printf.sprintf "@extern %s(%s) -> %s\n\n" f.fname param_text
          sa_ret_name)
@@ -10710,6 +10931,17 @@ let lower_func ctx (f : func_decl) =
            | _ -> (p.pname, (p.pname, p.pty, false)))
         f.params
     in
+    (* Variadic definition (unit 21 S1c2): bind the VaList
+       name to a cursor home over the hidden [__sla_va]
+       buffer; [va_next_*] advances it. *)
+    (match (f.is_variadic, f.va_name) with
+     | true, Some vname ->
+         let cursor = fresh_reg ctx in
+         emit ctx (Printf.sprintf "%s = stack_alloc 8" cursor);
+         emit ctx
+           (Printf.sprintf "store %s+0, __sla_va as ptr" cursor);
+         Hashtbl.replace ctx.va_cursors vname cursor
+     | _ -> ());
     (* A trailing match/switch/if statement whose arms
        produce values is the function's return value in the
        referee (tests/test_unit_enum_match.sla pick_value);
@@ -10818,6 +11050,7 @@ let lower_func ctx (f : func_decl) =
                "function '%s' may reach its end without returning a value"
                (display_fname f.fname))
     end;
+    Hashtbl.clear ctx.va_cursors;
     Buffer.add_char ctx.out '\n'
   end
 
@@ -10951,6 +11184,7 @@ let lower_program (prog : program) : string =
       need_print_bool = false; need_str_build = false;
       need_fmt_f64 = false; loops = [];
       borrow_params = Hashtbl.create 8;
+      va_cursors = Hashtbl.create 4;
       closure_lits = Hashtbl.create 16;
       closure_depth = 0;
       copy_expanding = [];

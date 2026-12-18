@@ -1,8 +1,8 @@
 # sla unit21 Arm F pinned ledger (muse 63543, import52 S1+S1b). Source: unit21-s1b-armf.jsonl, htch-runtime, tree a476a36+unit21s1bdiff, test_sla.exe --run-file.
 # F3 outside-subset ledger: rc=2 loud reject, pinned by first-diagnostic category. Promotion to pass requires deliberate ledger move.
-decl_target/neg1_missing_variant.sla	expected 'X', found string literal
-decl_target/neg2_duplicate_variant.sla	expected 'X', found string literal
-decl_target/pair1_conditional.sla	expected 'X', found string literal
+decl_target/neg1_missing_variant.sla	expected a type, found 'X'
+decl_target/neg2_duplicate_variant.sla	expected a type, found 'X'
+decl_target/pair1_conditional.sla	expected a type, found 'X'
 lexer_exponent/neg_1dote.sla	expected 'X', found 'X'
 lexer_exponent/neg_1dote_plus_space.sla	expected 'X', found 'X'
 lexer_exponent/neg_1eminus.sla	invalid integer literal 'X'

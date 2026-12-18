@@ -868,11 +868,112 @@ let test_unit5 () =
     "fn pick__ov_i32(x: i32) -> i32 { return 1; } \
      fn main() -> i32 { return pick__ov_i32(7); }"
     "reserved";
+  (* unit 21 slice S1c2: extern sets, variadic members,
+     operator overloads. *)
+  expect_tests_pass "overload extern by type (unit 21 S1c2)"
+    "extern \"C\" { fn ext_pick(x: i32) -> i32; \
+     fn ext_pick(x: f64) -> i32; } \
+     @no_mangle pub extern \"C\" fn ext_pick(x: i32) -> i32 \
+     { return 1; } \
+     @no_mangle pub extern \"C\" fn ext_pick(x: f64) -> i32 \
+     { return 2; } \
+     @test \"extern by type\"() { let a: i32 = 41; \
+     let b: f64 = 2.5; \
+     if unsafe { ext_pick(a) } != 1 { panic(801); }; \
+     if unsafe { ext_pick(b) } != 2 { panic(802); }; };"
+    1;
+  expect_tests_pass "overload variadic pair (unit 21 S1c2)"
+    "extern \"C\" { fn pick(x: ptr) -> i64; \
+     fn pick(x: ptr, ...) -> i64; } \
+     @no_mangle pub extern \"C\" fn pick(x: ptr) -> i64 \
+     { return 77; } \
+     extern \"C\" fn pick(x: ptr, args: ...) -> i64 \
+     { let a = va_next_i32(args); return 600 + a as i64; } \
+     @test \"pair\"() { let p = stack_alloc(8); \
+     if unsafe { pick(p, 5) } != 605 { panic(8808); }; \
+     if unsafe { pick(p, 5, 6) } != 605 { panic(8809); }; }"
+    1;
+  expect_tests_pass "variadic singleton legacy (unit 21 S1c2)"
+    "extern \"C\" { fn solo(tag: ptr, ...) -> i64; } \
+     extern \"C\" fn solo(tag: ptr, args: ...) -> i64 \
+     { let a = va_next_i32(args); let b = va_next_i32(args); \
+     return a as i64 + b as i64; } \
+     @test \"solo\"() { let p = stack_alloc(8); \
+     if unsafe { solo(p, 10, 20) } != 30 { panic(8810); }; }"
+    1;
+  expect_tests_pass "variadic floor by type (unit 21 S1c2)"
+    "extern \"C\" fn vsum2(tag: i32, args: ...) -> i64 \
+     { return 2000 + tag as i64; } \
+     fn vsum2(cell: ptr) -> i64 { return 3000; } \
+     @test \"floor\"() { let p = stack_alloc(8); \
+     let seven: i32 = 7; \
+     if unsafe { vsum2(seven) } != 2007 { panic(8803); }; \
+     if unsafe { vsum2(p) } != 3000 { panic(8804); }; \
+     if unsafe { vsum2(seven, 100, 200) } != 2007 \
+     { panic(8805); }; }"
+    1;
+  expect_tests_pass "variadic mixed trailing (unit 21 S1c2)"
+    "extern \"C\" fn va_mix(tag: i32, args: ...) -> f64 \
+     { let wide = va_next_i64(args); \
+     let frac = va_next_f64(args); \
+     let small = va_next_i32(args); \
+     return wide as f64 + frac + small as f64 + tag as f64; } \
+     @test \"mix\"() { \
+     let v = unsafe { va_mix(1, 10000000000, 0.25, -2) }; \
+     if v != 10000000000.25 - 2.0 + 1.0 { panic(7202); }; }"
+    1;
+  expect_tests_pass "overload add operator (unit 21 S1c2)"
+    "struct Vec2 { x: i32, y: i32, } \
+     @overload Vec2 { fn +(self: Vec2, other: Vec2) -> Vec2 \
+     { return Vec2 { x: self.x + other.x, \
+     y: self.y + other.y }; } } \
+     @test \"add\"() { let a = Vec2 { x: 2, y: 3 }; \
+     let b = Vec2 { x: 5, y: 7 }; let c = a + b; \
+     if c.x != 7 { panic(24100); }; \
+     if c.y != 10 { panic(24101); }; };"
+    1;
+  expect_sla_error "reject overload variadic too few (unit 21 S1c2)"
+    "fn tf(code: i32, extra: i32) -> i64 { return 0; } \
+     extern \"C\" fn tf(tag: ptr, args: ...) -> i64 \
+     { return 0; } \
+     fn main() -> i32 { let r = unsafe { tf() }; \
+     return r as i32; }"
+    "no overload of";
+  expect_sla_error "reject bare overload (unit 21 S1c2)"
+    "struct Vec2 { x: i32, y: i32, } \
+     overload Vec2 { fn +(self: Vec2, other: Vec2) -> Vec2 \
+     { return Vec2 { x: 0, y: 0 }; } } \
+     fn main() -> i32 { return 0; }"
+    "'overload' declarations are not";
+  expect_sla_error "reject duplicate extern proto (unit 21 S1c2)"
+    "extern \"C\" { fn f(x: i32) -> i32; fn f(x: i32) -> i32; } \
+     fn main() -> i32 { return 0; }"
+    "Redeclaration";
   expect_sla_error "reject overload generic mix (unit 21 S1c1)"
     "fn pick<T>(x: T) -> i32 { return 1; } \
      fn pick(x: i32) -> i32 { return 2; } \
      fn main() -> i32 { return pick(7); }"
     "GenericOverloadConflict";
+  (* FB-025 (unit 21 S1c2): stack_alloc constant sizes use a
+     checked i64 fold; MIN / -1 and MIN % -1 abandon to the
+     default size instead of trapping. *)
+  expect_tests_pass "const fold div rem overflow abandons (unit 21 S1c2)"
+    "const FB025_DIV_OK: int = 7 / 2; \
+     const FB025_MOD_OK: int = 7 % 2; \
+     fn fb025_probe_div() -> int { \
+     let temp = stack_alloc((0 - 9223372036854775807 - 1) / (0 - 1)); \
+     return 1; } \
+     fn fb025_probe_mod() -> int { \
+     let temp = stack_alloc((0 - 9223372036854775807 - 1) % (0 - 1)); \
+     return 2; } \
+     @test \"div abandons\"() { \
+     if fb025_probe_div() != 1 { panic(25021); }; } \
+     @test \"rem abandons\"() { \
+     if fb025_probe_mod() != 2 { panic(25022); }; } \
+     @test \"ordinary folds\"() { \
+     if FB025_DIV_OK != 3 { panic(25023); }; \
+     if FB025_MOD_OK != 1 { panic(25024); }; }"
+    3;
   expect_sla_error "reject index non-array"
     "fn main() -> i32 { let x = 5; return x[0]; }"
     "not an array";

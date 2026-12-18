@@ -753,6 +753,21 @@ and parse_primary st =
       let body = parse_closure_body st in
       { edesc = Closure (params, body); espan = sp }
   | Sla_lexer.Keyword "if" -> parse_if st
+  | Sla_lexer.Keyword "unsafe" ->
+      (* [unsafe { ... }] is transparent in this subset (unit
+         21 S1c2): the block's tail value is the expression's
+         value; statement sequences ride an [if true] block
+         expression. *)
+      advance st;
+      let b = parse_block st in
+      (match (b.stmts, b.tail) with
+       | [], Some e -> e
+       | [], None -> { edesc = Bool_lit true; espan = sp }
+       | _ ->
+           { edesc =
+               If_expr
+                 ( { edesc = Bool_lit true; espan = sp }, b, None );
+             espan = sp })
   | Sla_lexer.Keyword "match" -> parse_match st
   | Sla_lexer.Keyword "switch" -> parse_switch st
   | Sla_lexer.Template_start -> parse_template st
@@ -1248,38 +1263,69 @@ and parse_for st =
   { sdesc = For (name, lo, hi, body); sspan = sp }
 
 let parse_param_list st =
-  (* Parses [name: type, ...] up to (not consuming) [')']. *)
+  (* Parses [name: type, ...] up to (not consuming) [')'].
+     A trailing variadic marker (unit 21 S1c2) is either a
+     bare [...] (prototype form) or [name: ...] (definition
+     form binding the VaList name); it must come last and is
+     not part of the returned fixed parameter list. *)
   let params = ref [] in
+  let variadic = ref None in
   (match kind st with
    | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
    | _ ->
        let rec loop () =
-         let pborrow =
-           match kind st with
-           | Sla_lexer.Symbol Sla_lexer.Ampersand ->
-               unsupported st "borrow parameters (&name)"
-           | Sla_lexer.Symbol Sla_lexer.Caret ->
-               advance st;
-               true
-           | _ -> false
-         in
-         let pname = expect_ident st "a parameter name" in
-         expect_sym st Sla_lexer.Colon "':'";
-         let pty = parse_ty st in
-         params := { pname; pty; pborrow } :: !params;
-         if accept_sym st Sla_lexer.Comma then
-           (match kind st with
-            | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
-            | _ -> loop ())
+         match kind st with
+         | Sla_lexer.Symbol Sla_lexer.Ellipsis ->
+             advance st;
+             variadic := Some None;
+             (match kind st with
+              | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
+              | _ ->
+                  err st
+                    "the variadic marker '...' must be the last \
+                     parameter")
+         | _ ->
+             let pborrow =
+               match kind st with
+               | Sla_lexer.Symbol Sla_lexer.Ampersand ->
+                   unsupported st "borrow parameters (&name)"
+               | Sla_lexer.Symbol Sla_lexer.Caret ->
+                   advance st;
+                   true
+               | _ -> false
+             in
+             let pname = expect_ident st "a parameter name" in
+             expect_sym st Sla_lexer.Colon "':'";
+             (match kind st with
+              | Sla_lexer.Symbol Sla_lexer.Ellipsis ->
+                  advance st;
+                  if pborrow then
+                    err st
+                      "a variadic parameter cannot be a borrow \
+                       parameter";
+                  variadic := Some (Some pname);
+                  (match kind st with
+                   | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
+                   | _ ->
+                       err st
+                         "the variadic marker '...' must be the \
+                          last parameter")
+              | _ ->
+                  let pty = parse_ty st in
+                  params := { pname; pty; pborrow } :: !params;
+                  if accept_sym st Sla_lexer.Comma then
+                    (match kind st with
+                     | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
+                     | _ -> loop ()))
        in
        loop ());
-  List.rev !params
+  (List.rev !params, !variadic)
 
 let parse_params st =
   expect_sym st Sla_lexer.L_paren "'('";
-  let params = parse_param_list st in
+  let (params, variadic) = parse_param_list st in
   expect_sym st Sla_lexer.R_paren "')'";
-  params
+  (params, variadic)
 
 (* Generic type parameter list [<T, U>] after a declaration
    name (unit 13); empty when no [<] follows. *)
@@ -1309,21 +1355,34 @@ let parse_func st ~is_extern =
     unsupported st "generic extern functions";
   let saved_tparams = st.tparams in
   st.tparams <- ftparams;
-  let params = parse_params st in
+  let (params, variadic) = parse_params st in
+  let (is_variadic, va_name) =
+    match variadic with
+    | Some va -> (true, va)
+    | None -> (false, None)
+  in
   let ret_ty =
     if accept_sym st Sla_lexer.Arrow then parse_ty st else Prim Sa_types.Void
   in
   let result =
-    if is_extern then begin
-      expect_sym st Sla_lexer.Semicolon "';' after extern fn declaration";
-      { fname; ftparams; params; ret_ty;
-        body = { stmts = []; tail = None };
-        is_extern = true; fspan = sp }
-    end else begin
-      let body = parse_block st in
-      { fname; ftparams; params; ret_ty; body;
-        is_extern = false; fspan = sp }
-    end
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.L_brace ->
+        let body = parse_block st in
+        { fname; ftparams; params; ret_ty; body;
+          is_extern; is_proto = false; is_variadic; va_name;
+          fspan = sp }
+    | _ ->
+        if not is_extern then
+          err st
+            (Printf.sprintf
+               "expected '{' to start the body of function '%s', \
+                found %s"
+               fname (Sla_lexer.describe (cur st)));
+        expect_sym st Sla_lexer.Semicolon "';' after extern fn declaration";
+        { fname; ftparams; params; ret_ty;
+          body = { stmts = []; tail = None };
+          is_extern = true; is_proto = true; is_variadic; va_name;
+          fspan = sp }
   in
   st.tparams <- saved_tparams;
   result
@@ -1501,14 +1560,18 @@ let parse_method st =
         true
     | _ -> false
   in
-  let params = parse_param_list st in
+  let (params, variadic) = parse_param_list st in
+  (match variadic with
+   | Some _ -> unsupported st "variadic methods"
+   | None -> ());
   expect_sym st Sla_lexer.R_paren "')'";
   let ret_ty =
     if accept_sym st Sla_lexer.Arrow then parse_ty st else Prim Sa_types.Void
   in
   let body = parse_block st in
   ({ fname; ftparams = []; params; ret_ty; body;
-     is_extern = false; fspan = sp }, has_self)
+     is_extern = false; is_proto = false; is_variadic = false;
+     va_name = None; fspan = sp }, has_self)
 
 let parse_impl_decl st =
   let sp = span st in
@@ -1545,19 +1608,155 @@ let parse_const_decl st =
   expect_sym st Sla_lexer.Semicolon "';' after const declaration";
   Const { cname; cty; cvalue; cspan = sp }
 
-let parse_decl st =
+(* After [extern]: an optional ABI string (only ["C"] is in
+   this subset), then either a block of prototypes
+   ([extern "C" { fn f(...); ... }]) or a single function
+   (prototype or definition).  Returns the declarations. *)
+let parse_extern_rest st =
+  (match kind st with
+   | Sla_lexer.String_lit raw ->
+       advance st;
+       let abi = decode_string st raw in
+       if abi <> "C" then
+         unsupported st
+           (Printf.sprintf "extern \"%s\" ABI (only \"C\")" abi)
+   | _ -> ());
+  match kind st with
+  | Sla_lexer.Symbol Sla_lexer.L_brace ->
+      advance st;
+      let decls = ref [] in
+      let rec loop () =
+        match kind st with
+        | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
+        | Sla_lexer.Keyword "pub" ->
+            advance st;
+            let f = parse_func st ~is_extern:true in
+            if not f.is_proto then
+              err st
+                "definitions are not allowed inside an extern \
+                 block (prototypes only)";
+            decls := Func f :: !decls;
+            loop ()
+        | Sla_lexer.Keyword "fn" ->
+            let f = parse_func st ~is_extern:true in
+            if not f.is_proto then
+              err st
+                "definitions are not allowed inside an extern \
+                 block (prototypes only)";
+            decls := Func f :: !decls;
+            loop ()
+        | _ ->
+            err st
+              (Printf.sprintf
+                 "expected a prototype or '}' in extern block, \
+                  found %s"
+                 (Sla_lexer.describe (cur st)))
+      in
+      loop ();
+      ignore (accept_sym st Sla_lexer.Semicolon);
+      List.rev !decls
+  | _ ->
+      let f = parse_func st ~is_extern:true in
+      ignore (accept_sym st Sla_lexer.Semicolon);
+      [ Func f ]
+
+(* [@overload T { fn +(self: T, other: T) -> T { ... } }]
+   (unit 21 S1c2): operator overloads register as methods
+   named [op_add]/[op_sub]/[op_mul]/[op_div] on [T], mirroring
+   the referee parser; monomorphization rewrites binary
+   operators on [T] operands to those methods. *)
+let parse_overload_decl st sp =
+  advance st;
+  let itype = expect_ident st "an @overload target type name" in
+  expect_sym st Sla_lexer.L_brace "'{' after @overload target";
+  let methods = ref [] in
+  let rec loop () =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
+    | _ ->
+        let msp = span st in
+        expect_kw st "fn";
+        let fname =
+          match kind st with
+          | Sla_lexer.Symbol Sla_lexer.Plus -> advance st; "op_add"
+          | Sla_lexer.Symbol Sla_lexer.Minus -> advance st; "op_sub"
+          | Sla_lexer.Symbol Sla_lexer.Asterisk -> advance st; "op_mul"
+          | Sla_lexer.Symbol Sla_lexer.Slash -> advance st; "op_div"
+          | _ ->
+              err st
+                (Printf.sprintf
+                   "expected an operator (+, -, *, /) after 'fn' \
+                    in @overload, found %s"
+                   (Sla_lexer.describe (cur st)))
+        in
+        let (params, variadic) = parse_params st in
+        (match variadic with
+         | Some _ -> unsupported st "variadic operator overloads"
+         | None -> ());
+        let (params, has_self) =
+          match params with
+          | (p : param) :: rest when p.pname = "self" ->
+              if p.pty <> Struct_ty itype && p.pty <> Enum_ty itype then
+                err st
+                  (Printf.sprintf
+                     "@overload %s self parameter must have type \
+                      %s"
+                     itype itype);
+              (rest, true)
+          | _ ->
+              err st
+                "@overload methods take (self: T, ...) as their \
+                 first parameter"
+        in
+        let ret_ty =
+          if accept_sym st Sla_lexer.Arrow then parse_ty st
+          else Prim Sa_types.Void
+        in
+        let body = parse_block st in
+        methods :=
+          ({ fname; ftparams = []; params; ret_ty; body;
+             is_extern = false; is_proto = false;
+             is_variadic = false; va_name = None; fspan = msp },
+           has_self)
+          :: !methods;
+        ignore (accept_sym st Sla_lexer.Semicolon);
+        loop ()
+  in
+  loop ();
+  ignore (accept_sym st Sla_lexer.Semicolon);
+  [ Impl { itype; imethods = List.rev !methods; ispan = sp } ]
+
+let parse_decl st : decl list =
   let sp = span st in
   match kind st with
   | Sla_lexer.Symbol Sla_lexer.At ->
       advance st;
       (match kind st with
+       | Sla_lexer.Keyword "overload" -> parse_overload_decl st sp
+       | Sla_lexer.Ident "no_mangle" ->
+           advance st;
+           ignore (accept_kw st "pub");
+           (match kind st with
+            | Sla_lexer.Keyword "extern" ->
+                advance st;
+                parse_extern_rest st
+            | Sla_lexer.Keyword "fn" ->
+                let f = parse_func st ~is_extern:false in
+                ignore (accept_sym st Sla_lexer.Semicolon);
+                [ Func f ]
+            | _ ->
+                err st
+                  (Printf.sprintf
+                     "expected 'extern' or 'fn' after @no_mangle, \
+                      found %s"
+                     (Sla_lexer.describe (cur st))))
        | Sla_lexer.Ident "import" ->
            advance st;
            (match kind st with
             | Sla_lexer.String_lit raw ->
                 advance st;
                 ignore (accept_sym st Sla_lexer.Semicolon);
-                Import (decode_string st raw, sp)
+                [Import (decode_string st raw, sp)]
             | _ -> err st "expected a string path after @import")
        | Sla_lexer.Ident "test" ->
            advance st;
@@ -1569,7 +1768,7 @@ let parse_decl st =
                 expect_sym st Sla_lexer.R_paren "')'";
                 let tbody = parse_block st in
                 ignore (accept_sym st Sla_lexer.Semicolon);
-                Test { tname; tbody; tspan = sp }
+                [Test { tname; tbody; tspan = sp }]
             | _ -> err st "expected a string name after @test")
        | Sla_lexer.Ident other ->
            err st
@@ -1584,19 +1783,17 @@ let parse_decl st =
       (match kind st with
        | Sla_lexer.Keyword "extern" ->
            advance st;
-           let f = parse_func st ~is_extern:true in
-           ignore (accept_sym st Sla_lexer.Semicolon);
-           Func f
+           parse_extern_rest st
        | Sla_lexer.Keyword "fn" ->
            let f = parse_func st ~is_extern:false in
            (* The referee corpus writes [};] after some
               function declarations (rosetta demos). *)
            ignore (accept_sym st Sla_lexer.Semicolon);
-           Func f
-       | Sla_lexer.Keyword "struct" -> parse_struct_decl st
-       | Sla_lexer.Keyword "enum" -> parse_enum_decl st
-       | Sla_lexer.Keyword "impl" -> parse_impl_decl st
-       | Sla_lexer.Keyword "const" -> parse_const_decl st
+            [Func f]
+       | Sla_lexer.Keyword "struct" ->  [parse_struct_decl st]
+       | Sla_lexer.Keyword "enum" ->  [parse_enum_decl st]
+       | Sla_lexer.Keyword "impl" ->  [parse_impl_decl st]
+       | Sla_lexer.Keyword "const" ->  [parse_const_decl st]
        | _ ->
            err st
              (Printf.sprintf
@@ -1604,17 +1801,15 @@ let parse_decl st =
                 (Sla_lexer.describe (cur st))))
   | Sla_lexer.Keyword "extern" ->
       advance st;
-      let f = parse_func st ~is_extern:true in
-      ignore (accept_sym st Sla_lexer.Semicolon);
-      Func f
+      parse_extern_rest st
   | Sla_lexer.Keyword "fn" ->
       let f = parse_func st ~is_extern:false in
       ignore (accept_sym st Sla_lexer.Semicolon);
-      Func f
-  | Sla_lexer.Keyword "struct" -> parse_struct_decl st
-  | Sla_lexer.Keyword "enum" -> parse_enum_decl st
-  | Sla_lexer.Keyword "impl" -> parse_impl_decl st
-  | Sla_lexer.Keyword "const" -> parse_const_decl st
+       [Func f]
+  | Sla_lexer.Keyword "struct" ->  [parse_struct_decl st]
+  | Sla_lexer.Keyword "enum" ->  [parse_enum_decl st]
+  | Sla_lexer.Keyword "impl" ->  [parse_impl_decl st]
+  | Sla_lexer.Keyword "const" ->  [parse_const_decl st]
   | Sla_lexer.Keyword "union" -> unsupported st "union declarations"
   | Sla_lexer.Keyword kw ->
       err st
@@ -1759,7 +1954,7 @@ let parse_program ?seed toks =
   in
   let decls = ref [] in
   while kind st <> Sla_lexer.Eof do
-    decls := parse_decl st :: !decls
+    decls := List.rev_append (parse_decl st) !decls
   done;
   { decls = List.rev !decls }
 

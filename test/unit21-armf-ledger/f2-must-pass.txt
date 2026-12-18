@@ -19,6 +19,7 @@ test_unit_classb_ptr_byte_at.sla
 test_unit_closing_e_unwrap_or_copy.sla
 test_unit_closure_alias.sla
 test_unit_closures.sla
+test_unit_const_fold_div_rem_overflow.sla
 test_unit_cstr_len_text_inline.sla
 test_unit_deep_copy_clone_struct.sla
 test_unit_deep_drop_vec_elems_cap_both_spare.sla
@@ -32,6 +33,7 @@ test_unit_def2_ptr_len.sla
 test_unit_def2_string_param_literal.sla
 test_unit_def3_enum_payload_move.sla
 test_unit_def_batch1_r4_array_elem_transfer.sla
+test_unit_def_overload_prune_key.sla
 test_unit_def_r8_ctor_assoc_temp_move.sla
 test_unit_def_sab_push_local_consume_direct.sla
 test_unit_def_text_shift_wrap.sla
@@ -73,11 +75,14 @@ test_unit_nested_generic_close.sla
 test_unit_nested_value_field_call_arg_direct.sla
 test_unit_option_direct.sla
 test_unit_option_methods.sla
+test_unit_overload_add.sla
+test_unit_overload_extern_by_type.sla
 test_unit_overload_fn_by_arity.sla
 test_unit_overload_fn_by_type.sla
 test_unit_overload_imported.sla
 test_unit_overload_literal_unique.sla
 test_unit_overload_member_symbol.sla
+test_unit_overload_variadic_arity.sla
 test_unit_ownership_transfer_clone.sla
 test_unit_p0_builtin_panic.sla
 test_unit_p1_hashmap_len.sla
@@ -165,6 +170,7 @@ test_unit_toplevel_const_min_int.sla
 test_unit_u64_max_literal.sla
 test_unit_unused_multi_param_return_const_direct.sla
 test_unit_value_arg_reuse.sla
+test_unit_variadic_define.sla
 test_unit_vec_index_direct.sla
 test_unit_vec_iter_fold_map.sla
 test_unit_vec_len_direct.sla

@@ -242,6 +242,18 @@ type func_decl = {
   ret_ty : ty;
   body : block;
   is_extern : bool;
+      (* extern linkage ([extern fn] / [extern "C" ...]) *)
+  is_proto : bool;
+      (* declaration only (no body): an [extern] prototype.
+         A definition with extern linkage has [is_extern]
+         true and [is_proto] false (unit 21 S1c2) *)
+  is_variadic : bool;
+      (* trailing variadic marker (unit 21 S1c2): [params]
+         holds only the fixed parameters *)
+  va_name : string option;
+      (* the [args: ...] binding name of a variadic
+         definition; [None] for a bare [...] prototype and
+         for non-variadic functions *)
   fspan : Sla_error.span;
 }
 
