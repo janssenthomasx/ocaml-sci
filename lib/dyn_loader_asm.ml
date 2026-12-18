@@ -522,47 +522,22 @@ sa_keyring_available:
    (eps arr/len/cap, conns arr/len/cap).  Symbol pointers land
    in sa_quic_syms[61]; indices follow quic_libs order below. *)
 
-let quic_libs =
-  [ ("libngtcp2.so.9", "libngtcp2-9",
-     [ "ngtcp2_accept"; "ngtcp2_conn_client_new_versioned"; "ngtcp2_conn_del";
-       "ngtcp2_conn_extend_max_offset"; "ngtcp2_conn_extend_max_stream_offset";
-       "ngtcp2_conn_get_expiry"; "ngtcp2_conn_handle_expiry";
-       "ngtcp2_conn_open_bidi_stream"; "ngtcp2_conn_open_uni_stream";
-       "ngtcp2_conn_read_pkt_versioned"; "ngtcp2_conn_server_new_versioned";
-       "ngtcp2_conn_set_tls_native_handle"; "ngtcp2_conn_shutdown_stream";
-       "ngtcp2_conn_shutdown_stream_read";
-       "ngtcp2_conn_write_connection_close_versioned";
-       "ngtcp2_conn_writev_stream_versioned";
-       "ngtcp2_settings_default_versioned";
-       "ngtcp2_transport_params_default_versioned" ]);
-    ("libngtcp2_crypto_gnutls.so.2", "libngtcp2-crypto-gnutls2",
-     [ "ngtcp2_crypto_client_initial_cb"; "ngtcp2_crypto_decrypt_cb";
-       "ngtcp2_crypto_delete_crypto_aead_ctx_cb";
-       "ngtcp2_crypto_delete_crypto_cipher_ctx_cb"; "ngtcp2_crypto_encrypt_cb";
-       "ngtcp2_crypto_get_path_challenge_data_cb";
-       "ngtcp2_crypto_gnutls_configure_client_session";
-       "ngtcp2_crypto_gnutls_configure_server_session";
-       "ngtcp2_crypto_hp_mask_cb"; "ngtcp2_crypto_recv_client_initial_cb";
-       "ngtcp2_crypto_recv_crypto_data_cb"; "ngtcp2_crypto_recv_retry_cb";
-       "ngtcp2_crypto_update_key_cb"; "ngtcp2_crypto_version_negotiation_cb" ]);
-    ("libgnutls.so.30", "libgnutls30t64",
-     [ "gnutls_alpn_set_protocols"; "gnutls_certificate_allocate_credentials";
-       "gnutls_certificate_free_credentials";
-       "gnutls_certificate_set_x509_key_file";
-       "gnutls_certificate_set_x509_system_trust";
-       "gnutls_certificate_set_x509_trust_file"; "gnutls_credentials_set";
-       "gnutls_deinit"; "gnutls_init"; "gnutls_priority_set_direct";
-       "gnutls_server_name_set"; "gnutls_session_set_ptr";
-       "gnutls_session_set_verify_cert" ]);
-    ("libnghttp3.so.3", "libnghttp3-3",
-     [ "nghttp3_conn_add_ack_offset"; "nghttp3_conn_add_write_offset";
-       "nghttp3_conn_bind_control_stream"; "nghttp3_conn_bind_qpack_streams";
-       "nghttp3_conn_block_stream"; "nghttp3_conn_client_new_versioned";
-       "nghttp3_conn_close_stream"; "nghttp3_conn_del";
-       "nghttp3_conn_read_stream"; "nghttp3_conn_resume_stream";
-       "nghttp3_conn_server_new_versioned"; "nghttp3_conn_set_stream_user_data";
-       "nghttp3_conn_submit_request"; "nghttp3_conn_submit_response";
-       "nghttp3_conn_writev_stream"; "nghttp3_rcbuf_get_buf" ]) ]
+(* Raw table (startup relocations): one line per library,
+   soname apt sym...; parsed only when quic dynamic emission
+   runs, so hello/version never pay the cons cells. *)
+let quic_libs_raw =
+  {|libngtcp2.so.9 libngtcp2-9 ngtcp2_accept ngtcp2_conn_client_new_versioned ngtcp2_conn_del ngtcp2_conn_extend_max_offset ngtcp2_conn_extend_max_stream_offset ngtcp2_conn_get_expiry ngtcp2_conn_handle_expiry ngtcp2_conn_open_bidi_stream ngtcp2_conn_open_uni_stream ngtcp2_conn_read_pkt_versioned ngtcp2_conn_server_new_versioned ngtcp2_conn_set_tls_native_handle ngtcp2_conn_shutdown_stream ngtcp2_conn_shutdown_stream_read ngtcp2_conn_write_connection_close_versioned ngtcp2_conn_writev_stream_versioned ngtcp2_settings_default_versioned ngtcp2_transport_params_default_versioned
+libngtcp2_crypto_gnutls.so.2 libngtcp2-crypto-gnutls2 ngtcp2_crypto_client_initial_cb ngtcp2_crypto_decrypt_cb ngtcp2_crypto_delete_crypto_aead_ctx_cb ngtcp2_crypto_delete_crypto_cipher_ctx_cb ngtcp2_crypto_encrypt_cb ngtcp2_crypto_get_path_challenge_data_cb ngtcp2_crypto_gnutls_configure_client_session ngtcp2_crypto_gnutls_configure_server_session ngtcp2_crypto_hp_mask_cb ngtcp2_crypto_recv_client_initial_cb ngtcp2_crypto_recv_crypto_data_cb ngtcp2_crypto_recv_retry_cb ngtcp2_crypto_update_key_cb ngtcp2_crypto_version_negotiation_cb
+libgnutls.so.30 libgnutls30t64 gnutls_alpn_set_protocols gnutls_certificate_allocate_credentials gnutls_certificate_free_credentials gnutls_certificate_set_x509_key_file gnutls_certificate_set_x509_system_trust gnutls_certificate_set_x509_trust_file gnutls_credentials_set gnutls_deinit gnutls_init gnutls_priority_set_direct gnutls_server_name_set gnutls_session_set_ptr gnutls_session_set_verify_cert
+libnghttp3.so.3 libnghttp3-3 nghttp3_conn_add_ack_offset nghttp3_conn_add_write_offset nghttp3_conn_bind_control_stream nghttp3_conn_bind_qpack_streams nghttp3_conn_block_stream nghttp3_conn_client_new_versioned nghttp3_conn_close_stream nghttp3_conn_del nghttp3_conn_read_stream nghttp3_conn_resume_stream nghttp3_conn_server_new_versioned nghttp3_conn_set_stream_user_data nghttp3_conn_submit_request nghttp3_conn_submit_response nghttp3_conn_writev_stream nghttp3_rcbuf_get_buf|}
+
+let quic_libs () =
+  List.map
+    (fun line ->
+       match String.split_on_char ' ' line with
+       | soname :: apt :: syms -> (soname, apt, syms)
+       | _ -> ("", "", []))
+    (String.split_on_char '\n' quic_libs_raw)
 
 (* U6a raw QUIC machine: transliteration of the QI1 half of
    lib/quic_stubs.c.  Struct layouts (own, malloc'd):
@@ -3688,7 +3663,7 @@ sa_std_http3_supported:
           e (Printf.sprintf ".Lqdyn_sym%d: .asciz \"%s\"" !sym_index (esc s));
           incr sym_index)
         syms)
-    quic_libs;
+    (quic_libs ());
   e "    .section .data.rel.ro";
   e "    .p2align 3";
   e ".Lqdyn_lib_table:";
@@ -3698,7 +3673,7 @@ sa_std_http3_supported:
       e (Printf.sprintf "    .quad .Lqdyn_lib%d_name, .Lqdyn_lib%d_apt, %d, %d"
            li li !first (List.length syms));
       first := !first + List.length syms)
-    quic_libs;
+    (quic_libs ());
   e ".Lqdyn_sym_table:";
   for i = 0 to !sym_index - 1 do
     e (Printf.sprintf "    .quad .Lqdyn_sym%d" i)
@@ -3717,20 +3692,10 @@ sa_std_http3_supported:
    +32 next_handle +40 parsers +48 trees +56 nodes +64 queries
    +72 cursors +80 grammars +88 fn table 33*8 +352 tried. *)
 
-let ts_symbols =
-  [ "ts_parser_new"; "ts_parser_delete"; "ts_parser_set_language";
-    "ts_language_version"; "ts_parser_parse_string"; "ts_tree_delete";
-    "ts_tree_root_node"; "ts_node_string"; "ts_node_type";
-    "ts_node_is_null"; "ts_node_child_count";
-    "ts_node_named_child_count"; "ts_node_child"; "ts_node_named_child";
-    "ts_node_child_by_field_name"; "ts_node_start_byte";
-    "ts_node_end_byte"; "ts_node_parent"; "ts_node_is_named";
-    "ts_node_is_missing"; "ts_node_has_error"; "ts_node_start_point";
-    "ts_node_end_point"; "ts_query_new"; "ts_query_delete";
-    "ts_query_pattern_count"; "ts_query_capture_count";
-    "ts_query_capture_name_for_id"; "ts_query_cursor_new";
-    "ts_query_cursor_delete"; "ts_query_cursor_exec";
-    "ts_query_cursor_next_match"; "ts_tree_edit" ]
+let ts_symbols_raw =
+  {|ts_parser_new ts_parser_delete ts_parser_set_language ts_language_version ts_parser_parse_string ts_tree_delete ts_tree_root_node ts_node_string ts_node_type ts_node_is_null ts_node_child_count ts_node_named_child_count ts_node_child ts_node_named_child ts_node_child_by_field_name ts_node_start_byte ts_node_end_byte ts_node_parent ts_node_is_named ts_node_is_missing ts_node_has_error ts_node_start_point ts_node_end_point ts_query_new ts_query_delete ts_query_pattern_count ts_query_capture_count ts_query_capture_name_for_id ts_query_cursor_new ts_query_cursor_delete ts_query_cursor_exec ts_query_cursor_next_match ts_tree_edit|}
+
+let ts_symbols () = String.split_on_char ' ' ts_symbols_raw
 
 let emit_ts_dynamic e =
   let fn idx =
@@ -5769,10 +5734,10 @@ sa_ts_query_cursor_free:
   List.iteri
     (fun i s ->
       e (Printf.sprintf ".Ltsdyn_sym%d: .asciz \"%s\"" i (String.escaped s)))
-    ts_symbols;
+    (ts_symbols ());
   e "    .section .data.rel.ro";
   e "    .p2align 3";
   e ".Ltsdyn_sym_table:";
   List.iteri (fun i _ -> e (Printf.sprintf "    .quad .Ltsdyn_sym%d" i))
-    ts_symbols;
+    (ts_symbols ());
   e "    .text"
