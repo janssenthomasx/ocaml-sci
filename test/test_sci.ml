@@ -30809,8 +30809,8 @@ let test_inline_single_call () =
      report "inline multi-call five-call rejected"
        (not (Inline_asm.is_inlineable plan "fivecall"))
        "fivecall inlineable";
-     report "inline single-call fallible rejected"
-       (not (Inline_asm.is_inlineable plan "fallwrap")) "fallwrap inlineable";
+     report "inline try-nonfallible whitelist"
+       (Inline_asm.is_inlineable plan "fallwrap") "fallwrap not inlineable";
      report "inline single-call mismatch rejected"
        (not (Inline_asm.is_inlineable plan "mismatch")) "mismatch inlineable";
      let asm = Emit_asm.emit_asm m in
@@ -31024,6 +31024,100 @@ let test_inline_fallible () =
    with e ->
      Unix.putenv "SA_INLINE_FALLIBLE" "1";
      report "inline fallible asm" false (Printexc.to_string e))
+
+let test_inline_try_nonfallible () =
+  (* Stage1: non-fallible F containing Try inlines; on error the
+     caller dst gets the status (payload dropped), matching the
+     non-inlined ASM baseline.  Interp diverges here (dst holds
+     the fallible pair), so only the ok path runs under interp;
+     the error path is checked ASM e2e against SA_NO_INLINE. *)
+  let src =
+    "@extern sa_fs_metadata(&path: ptr, path_len: u64) -> u64!\n\
+     @const GOOD = utf8:\".\"\n\
+     @const BAD = utf8:\"/nonexistent-bear-xyz\"\n\
+     @f(&p: ptr, n: u64) -> i64:\n\
+     L_E:\n\
+         r = call @sa_fs_metadata(&p, n)\n\
+         v = ? r\n\
+         !r\n\
+         !p\n\
+         !n\n\
+         return 99\n\
+     @fv(&p: ptr, n: u64) -> void:\n\
+     L_E:\n\
+         r = call @sa_fs_metadata(&p, n)\n\
+         ? r\n\
+         !r\n\
+         !p\n\
+         !n\n\
+         return\n\
+     @main() -> i32:\n\
+     L_E:\n\
+         a = call @f(&GOOD, 1)\n\
+         b = call @f(&BAD, 21)\n\
+         call @fv(&BAD, 21)\n\
+         call @fv(&GOOD, 1)\n\
+         oka = eq a, 99\n\
+         okb = sgt b, 0\n\
+         s = add oka, okb\n\
+         !a\n\
+         !b\n\
+         !oka\n\
+         !okb\n\
+         ok = eq s, 2\n\
+         !s\n\
+         br ok -> L_Y, L_N\n\
+     L_Y:\n\
+         !ok\n\
+         return 0\n\
+     L_N:\n\
+         !ok\n\
+         return 1\n\
+     "
+  in
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let plan = Inline_asm.prepare m in
+     report "inline try-nonfallible whitelist2"
+       (Inline_asm.is_inlineable plan "f"
+        && Inline_asm.is_inlineable plan "fv")
+       "try wrapper not inlineable";
+     Unix.putenv "SA_INLINE_FALLIBLE" "0";
+     let plan_off = Inline_asm.prepare m in
+     let off = Inline_asm.is_inlineable plan_off "f" in
+     Unix.putenv "SA_INLINE_FALLIBLE" "1";
+     report "inline try-nonfallible switch" (not off)
+       "fallible switch did not disable";
+     let run_asm asm tag =
+       let dir = Filename.temp_file "sa_inline_try" "" in
+       Sys.remove dir; Unix.mkdir dir 0o755;
+       let spath = Filename.concat dir "t.s" in
+       let opath = Filename.concat dir "t.o" in
+       let bpath = Filename.concat dir "t" in
+       let oc = open_out spath in output_string oc asm; close_out oc;
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s"
+            opath spath bpath opath bpath)
+       |> fun code -> (tag, code)
+     in
+     let asm = Emit_asm.emit_asm m in
+     report "inline try-nonfallible asm text"
+       (not (Util.contains asm "call sa_f_f\n")
+        && not (Util.contains asm "call sa_f_fv"))
+       "try wrapper call remains";
+     let (_, code) = run_asm asm "inline" in
+     Unix.putenv "SA_NO_INLINE" "1";
+     let asm_off = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_INLINE" "0";
+     let (_, code_off) = run_asm asm_off "noinline" in
+     report "inline try-nonfallible asm e2e"
+       (code = 0 && code_off = 0)
+       (Printf.sprintf "code=%d code_off=%d" code code_off)
+   with e ->
+     Unix.putenv "SA_INLINE_FALLIBLE" "1";
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "inline try-nonfallible asm" false (Printexc.to_string e))
 
 let test_constprop_asm () =
   let src = prelude ^
@@ -32618,6 +32712,7 @@ let () =
   test_inline_single_call ();
   test_inline_pure_rename ();
   test_inline_fallible ();
+  test_inline_try_nonfallible ();
   test_constprop_asm ();
   test_unix_proc ();
   test_bidi ();

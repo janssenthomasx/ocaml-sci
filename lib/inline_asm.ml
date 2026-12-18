@@ -18,7 +18,7 @@ type plan = {
      SA_PROFILE callsite-weighted counter.  First-cause counts are
      an upper bound on what relaxing one gate would unlock: a
      callee blocked by two gates is counted only under the first. *)
-  verdict : (string, (func_sig * string list) option * string option)
+  verdict : (string, (func_sig * string list * bool) option * string option)
     Hashtbl.t;
   counting : bool;
   rejects : (string, int) Hashtbl.t;
@@ -82,11 +82,13 @@ let body_allowed = function
      the callee epilogue, inlining it into a caller loop would
      drift rsp monotonically *)
   | Alloc { stack = false; _ } -> true
-  (* Try_op/Try_bare only inside a fallible F, rewritten at the
-     site to set the caller dst status/payload slots and jump to
-     the site end label; spliced verbatim they would jump to the
-     caller ret label and skip the rest of the caller.  Checked
-     in check_inlineable, which knows F's fallibility. *)
+  (* Try_op/Try_bare rewritten at the site (fallible F: caller
+     dst status/payload; non-fallible F: dst=status, payload
+     dropped, matching the non-inlined ASM baseline where Try
+     jumps to F's ret label with rax=status and the caller only
+     reads rax); spliced verbatim they would jump to the caller
+     ret label and skip the rest of the caller.  Checked in
+     check_inlineable. *)
   | Try_op _ | Try_bare _ -> true
   | _ -> false
 
@@ -138,15 +140,19 @@ let rec check_inlineable plan (s : func_sig) =
     let returns = ref [] in
     let copies = ref [] in
     let try_srcs = ref [] in
+    let call_idx = ref [] in
     for i = lo to hi - 1 do
       let b = plan.m.insts.(i).body in
       (match b with Label _ -> () | _ -> incr count);
       (match b with
-       | Call { dst; func; args } -> calls := (dst, func, args) :: !calls
+       | Call { dst; func; args } ->
+           calls := (dst, func, args) :: !calls;
+           (match dst with
+            | Some d -> call_idx := (d, i) :: !call_idx | None -> ())
        | Return (Some (Reg r)) -> returns := r :: !returns
        | Assign { dst; src = Reg r } -> copies := (dst, r) :: !copies
-       | Try_op { src; _ } -> try_srcs := src :: !try_srcs
-       | Try_bare src -> try_srcs := src :: !try_srcs
+       | Try_op { src; _ } -> try_srcs := (src, i) :: !try_srcs
+       | Try_bare src -> try_srcs := (src, i) :: !try_srcs
        | _ -> ());
       if !bad = None && not (body_allowed b) then
         (match b with
@@ -160,10 +166,11 @@ let rec check_inlineable plan (s : func_sig) =
              bad := Some "return_void_mismatch"
          | _ -> ())
     done;
-    (* Try rewrite needs a fallible F (status/payload go to the
-       caller dst slots) and a src defined by an inner fallible
-       call in this body, whose status slot the rewrite loads;
-       a fallible param or copy has no status slot here. *)
+    (* Try rewrite needs a src defined by an inner fallible call
+       in this body, textually before the Try (the rewrite loads
+       the status slot, which emit only marks once the inner call
+       has been emitted); a fallible param or copy has no status
+       slot here. *)
     let fallible_dsts =
       List.fold_left
         (fun acc (dst, gname, _) ->
@@ -175,12 +182,16 @@ let rec check_inlineable plan (s : func_sig) =
     let bad =
       match !bad with
       | Some _ -> !bad
-      | None when !try_srcs <> [] && not s.return_fallible ->
-          Some "try_nonfallible"
       | None when List.exists
-                    (fun src -> not (List.mem src fallible_dsts))
+                    (fun (src, _) -> not (List.mem src fallible_dsts))
                     !try_srcs ->
           Some "try_src"
+      | None when List.exists
+                    (fun (src, ti) ->
+                       match List.assoc_opt src !call_idx with
+                       | Some ci -> ci > ti | None -> true)
+                    !try_srcs ->
+          Some "try_order"
       | None -> None
     in
     match bad with
@@ -189,7 +200,7 @@ let rec check_inlineable plan (s : func_sig) =
         if !count > max_body_insts then reject "body_gt64"
         else
           let ncalls = List.length !calls in
-          if ncalls = 0 then (Some (s, []), None)
+          if ncalls = 0 then (Some (s, [], !try_srcs <> []), None)
           else if ncalls > max_inner_calls then reject "multi_call_gt4"
           else if ncalls >= 1 && not (single_call_enabled ()) then
             reject "single_disabled"
@@ -283,7 +294,8 @@ let rec check_inlineable plan (s : func_sig) =
                         !calls
                 then reject "multi_inner_leaf"
                 else
-                  (Some (s, List.map (fun (_, g, _) -> g) !calls),
+                  (Some (s, List.map (fun (_, g, _) -> g) !calls,
+                         !try_srcs <> []),
                    None)
           end
   end
@@ -331,7 +343,7 @@ let expand_function plan (caller : func_sig) =
                count_reject plan "site_budget"; None
              end else
                (match inlineable plan func with
-                | (Some (callee, inners), _) ->
+                | (Some (callee, inners, has_try), _) ->
                     if func = caller.fname
                        || List.mem caller.fname inners
                     then begin
@@ -346,9 +358,18 @@ let expand_function plan (caller : func_sig) =
                     end else if callee.return_fallible && dst = None
                     then begin
                       count_reject plan "site_fallible_void"; None
+                    end else if has_try && not callee.return_fallible
+                                && dst <> None
+                                && (callee.return_ty = F32
+                                    || callee.return_ty = F64)
+                    then begin
+                      (* baseline Try error returns rax=status and
+                         the caller reads xmm0 residue: undefined,
+                         cannot replicate with a status write *)
+                      count_reject plan "site_try_float"; None
                     end else begin
                       if plan.counting then incr plan.expanded_sites;
-                      Some (dst, callee, args)
+                      Some (dst, callee, args, has_try)
                     end
                 | (None, reason) ->
                     count_reject plan
@@ -359,7 +380,7 @@ let expand_function plan (caller : func_sig) =
        in
        match expanded with
        | None -> push inst
-       | Some (dst, callee, args) ->
+       | Some (dst, callee, args, has_try) ->
            incr sites;
            (* unique site id whose label prefix cannot collide *)
            let rec fresh_id () =
@@ -416,12 +437,19 @@ let expand_function plan (caller : func_sig) =
            done;
            let try_id = ref 0 in
            let status_name r = r ^ "\000status" in
-           (* caller dst type hint: payload Assign would otherwise
-              infer from the inner source register *)
-           (match dst with
-            | Some d when callee.return_fallible ->
-                hints := (d, callee.return_ty) :: !hints
-            | _ -> ());
+           (* Fresh ret register for fallible F and for
+              non-fallible F containing Try: Return/Try write ret
+              (+ ret status), one copy at the end label writes the
+              caller dst.  Hinting ret (unique renamed name) gives
+              the end copy the callee return type without pinning
+              the caller dst type for the whole caller (a reused
+              dst redefined later must re-infer, as the baseline
+              Call def would). *)
+           let use_ret =
+             dst <> None && (callee.return_fallible || has_try) in
+           let ret_reg = rn "\000ret" in
+           if use_ret then
+             hints := (ret_reg, callee.return_ty) :: !hints;
            let push_assign ci dst src =
              push { ci with body = Assign { dst; src } }; incr added
            in
@@ -471,9 +499,10 @@ let expand_function plan (caller : func_sig) =
                | Return (Some v) ->
                    (match dst with
                     | Some d ->
-                        push_assign ci d (rv v);
+                        let tgt = if use_ret then ret_reg else d in
+                        push_assign ci tgt (rv v);
                         if callee.return_fallible then
-                          push_assign ci (status_name d)
+                          push_assign ci (status_name tgt)
                             (match v with
                              | Reg r when Hashtbl.mem fallible_dsts r ->
                                  Reg (status_name (rn r))
@@ -483,67 +512,75 @@ let expand_function plan (caller : func_sig) =
                | Return None ->
                    (match dst with
                     | Some d when callee.return_fallible ->
-                        push_assign ci d (Imm 0L);
-                        push_assign ci (status_name d) (Imm 0L)
+                        let tgt = if use_ret then ret_reg else d in
+                        push_assign ci tgt (Imm 0L);
+                        push_assign ci (status_name tgt) (Imm 0L)
                     | _ -> ());
                    Some (Jmp end_lab)
                | Try_op { dst = tdst; src } ->
-                   (* only in fallible F (checked); dst is Some *)
+                   incr try_id;
+                   let streg = rn (src ^ "\000trystatus") in
+                   let err_lab =
+                     fresh_lab ("tryerr" ^ string_of_int !try_id) in
+                   let ok_lab =
+                     fresh_lab ("tryok" ^ string_of_int !try_id) in
+                   push { ci with body = Load
+                            { dst = streg; base = rn src;
+                              offset = 0L; ty = I64;
+                              is_take = false } };
+                   incr added;
+                   push { ci with body = Br
+                            { cond = streg; then_label = err_lab;
+                              else_label = ok_lab } };
+                   incr added;
+                   push { ci with body = Label err_lab };
+                   incr added;
                    (match dst with
-                    | Some d ->
-                        incr try_id;
-                        let streg = rn (src ^ "\000trystatus") in
-                        let err_lab =
-                          fresh_lab ("tryerr" ^ string_of_int !try_id) in
-                        let ok_lab =
-                          fresh_lab ("tryok" ^ string_of_int !try_id) in
-                        push { ci with body = Load
-                                 { dst = streg; base = rn src;
-                                   offset = 0L; ty = I64;
-                                   is_take = false } };
-                        incr added;
-                        push { ci with body = Br
-                                 { cond = streg; then_label = err_lab;
-                                   else_label = ok_lab } };
-                        incr added;
-                        push { ci with body = Label err_lab };
-                        incr added;
-                        push_assign ci d (Reg (rn src));
-                        push_assign ci (status_name d) (Reg streg);
-                        push { ci with body = Jmp end_lab };
-                        incr added;
-                        push { ci with body = Label ok_lab };
-                        incr added;
-                        push_assign ci (rn tdst) (Reg (rn src))
+                    | Some d when callee.return_fallible ->
+                        let tgt = if use_ret then ret_reg else d in
+                        push_assign ci tgt (Reg (rn src));
+                        push_assign ci (status_name tgt) (Reg streg)
+                    | Some _ ->
+                        (* non-fallible F: baseline dst=status,
+                           payload dropped, no status slot write
+                           (writing it would mark fallible_regs) *)
+                        push_assign ci ret_reg (Reg streg)
                     | None -> ());
+                   push { ci with body = Jmp end_lab };
+                   incr added;
+                   push { ci with body = Label ok_lab };
+                   incr added;
+                   push_assign ci (rn tdst) (Reg (rn src));
                    None
                | Try_bare src ->
+                   incr try_id;
+                   let streg = rn (src ^ "\000trystatus") in
+                   let err_lab =
+                     fresh_lab ("tryerr" ^ string_of_int !try_id) in
+                   let ok_lab =
+                     fresh_lab ("tryok" ^ string_of_int !try_id) in
+                   push { ci with body = Load
+                            { dst = streg; base = rn src;
+                              offset = 0L; ty = I64;
+                              is_take = false } };
+                   incr added;
+                   push { ci with body = Br
+                            { cond = streg; then_label = err_lab;
+                              else_label = ok_lab } };
+                   incr added;
+                   push { ci with body = Label err_lab };
+                   incr added;
                    (match dst with
-                    | Some d ->
-                        incr try_id;
-                        let streg = rn (src ^ "\000trystatus") in
-                        let err_lab =
-                          fresh_lab ("tryerr" ^ string_of_int !try_id) in
-                        let ok_lab =
-                          fresh_lab ("tryok" ^ string_of_int !try_id) in
-                        push { ci with body = Load
-                                 { dst = streg; base = rn src;
-                                   offset = 0L; ty = I64;
-                                   is_take = false } };
-                        incr added;
-                        push { ci with body = Br
-                                 { cond = streg; then_label = err_lab;
-                                   else_label = ok_lab } };
-                        incr added;
-                        push { ci with body = Label err_lab };
-                        incr added;
-                        push_assign ci d (Reg (rn src));
-                        push_assign ci (status_name d) (Reg streg);
-                        push { ci with body = Jmp end_lab };
-                        incr added;
-                        push { ci with body = Label ok_lab };
-                        incr added
+                    | Some d when callee.return_fallible ->
+                        let tgt = if use_ret then ret_reg else d in
+                        push_assign ci tgt (Reg (rn src));
+                        push_assign ci (status_name tgt) (Reg streg)
+                    | Some _ -> push_assign ci ret_reg (Reg streg)
                     | None -> ());
+                   push { ci with body = Jmp end_lab };
+                   incr added;
+                   push { ci with body = Label ok_lab };
+                   incr added;
                    None
                | Raw_cast { dst; src } ->
                    Some (Raw_cast { dst = rn dst; src = rn src })
@@ -600,7 +637,20 @@ let expand_function plan (caller : func_sig) =
              | None -> ()
            done;
            push { inst with body = Label end_lab };
-           incr added)
+           incr added;
+           (match dst with
+            | Some d when use_ret ->
+                push { inst with
+                       body = Assign { dst = d; src = Reg ret_reg } };
+                incr added;
+                if callee.return_fallible then begin
+                  push { inst with
+                         body = Assign
+                           { dst = status_name d;
+                             src = Reg (status_name ret_reg) } };
+                  incr added
+                end
+            | _ -> ()))
     orig;
   if !sites = 0 then (orig, [], { sites = 0; expanded_insts = 0 })
   else
