@@ -1078,6 +1078,9 @@ let builtin_externs =
     "os_user_info"; "ui_username";
     "hash_new"; "hash_update"; "hash_digest"; "buf_length";
     "pthread_spawn"; "sa_pthread_join"; "pthread_drop"; "pthread_spawn_detached";
+    "sa_thr_create"; "sa_thr_join"; "sa_thr_detach"; "sa_thr_exit";
+    "sa_thr_self_id"; "sa_thr_yield"; "sa_thr_tls_get"; "sa_thr_tls_set";
+    "sa_thr_after_fork_child";
     "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
     "sa_thread_into_pthread_t"; "sa_thread_raw_pthread_join";
     "sa_task_spawn"; "sa_task_join"; "sa_task_yield"; "sa_task_sleep_ms";
@@ -4623,6 +4626,12 @@ let emit_builtins ~link m buf =
     !found
   in
   let has_main = List.exists (fun s -> s.fname = "main" && has_body s) m.sigs in
+  let thr_mode =
+    List.exists declared
+      [ "sa_thr_create"; "sa_thr_join"; "sa_thr_detach"; "sa_thr_exit";
+        "sa_thr_self_id"; "sa_thr_yield"; "sa_thr_tls_get"; "sa_thr_tls_set";
+        "sa_thr_after_fork_child" ]
+  in
   let b = buf in
   let e s = Buffer.add_string b s; Buffer.add_char b '\n' in
   (* SIGPIPE disposition (komodo relay 62469 item 1): the runtime
@@ -4932,6 +4941,21 @@ let emit_builtins ~link m buf =
     e "    lea rax, [rax+rcx*8+8]";
     e "    mov [rip + sa_envp], rax";
     emit_sigpipe_disposition 1;
+    if thr_mode then begin
+      (* main-thread TCB: FS base -> sa_thr_main_tcb, self ptr at +96,
+         cached tid at +80; errno/tls slots zero in BSS *)
+      e "    lea rax, [rip + sa_thr_main_tcb]";
+      e "    mov [rax+96], rax";
+      e "    mov rsi, rax";
+      e "    mov edi, 0x1002";
+      e "    mov eax, 158";
+      e "    syscall";
+      e "    mov eax, 186";
+      e "    syscall";
+      e "    lea rcx, [rip + sa_thr_main_tcb]";
+      e "    mov [rcx], eax";
+      e "    mov [rcx+80], rax"
+    end;
     let main_sig =
       List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs
     in
@@ -12229,7 +12253,8 @@ let emit_builtins ~link m buf =
      syscall, short counts are the caller's. *)
   if declared "sa_last_errno" && not (defined "sa_last_errno") then begin
     e "sa_last_errno:";
-    e "    mov eax, [rip + sa_last_errno_state]";
+    if thr_mode && not dynamic then e "    mov eax, dword ptr fs:[16]"
+    else e "    mov eax, [rip + sa_last_errno_state]";
     e "    ret"
   end;
   if declared "sa_fd_read" && not (defined "sa_fd_read") then begin
@@ -12265,12 +12290,14 @@ let emit_builtins ~link m buf =
      || (declared "sa_fd_write" && not (defined "sa_fd_write"))
      || (declared "sa_fd_close" && not (defined "sa_fd_close")) then begin
     e ".Lsfd_einval:";
-    e "    mov qword ptr [rip + sa_last_errno_state], 22";
+    if thr_mode && not dynamic then e "    mov qword ptr fs:[16], 22"
+    else e "    mov qword ptr [rip + sa_last_errno_state], 22";
     e "    mov rax, -1";
     e "    ret";
     e ".Lsfd_err:";
     e "    neg rax";
-    e "    mov [rip + sa_last_errno_state], rax";
+    if thr_mode && not dynamic then e "    mov qword ptr fs:[16], rax"
+    else e "    mov [rip + sa_last_errno_state], rax";
     e "    mov rax, -1";
     e "    ret"
   end;
@@ -12539,6 +12566,324 @@ let emit_builtins ~link m buf =
   if declared "pthread_spawn_detached" && not (defined "pthread_spawn_detached") then begin
     e "pthread_spawn_detached:";
     e "    jmp pthread_spawn"
+  end;
+  (* ---- sa_thr_* S1 (komodo relay 62292定版): clone+futex threads,
+     FS TCB (tid+0 cleartid futex, tls+8, errno+16, entry+24, arg+32,
+     result+40, map_base+48, map_size+56, claim+64, reclaim+72,
+     self_tid+80, self_ptr+96).  Mapping = guard page + stack + TCB
+     page; handle = TCB ptr.  Negative errno returns, out_handle=0 on
+     create failure, join/detach claim exactly once (-EINVAL after).
+     Dynamic mode: FS belongs to libc, create/join/detach/yield/
+     tls_set/after_fork return -ENOSYS, tls_get/self_id return 0. ---- *)
+  if thr_mode then begin
+    let thr_stub name retval =
+      if declared name && not (defined name) then begin
+        e (name ^ ":");
+        e (Printf.sprintf "    mov rax, %d" retval);
+        e "    ret"
+      end
+    in
+    if dynamic then begin
+      thr_stub "sa_thr_create" (-38);
+      thr_stub "sa_thr_join" (-38);
+      thr_stub "sa_thr_detach" (-38);
+      thr_stub "sa_thr_yield" (-38);
+      thr_stub "sa_thr_tls_set" (-38);
+      thr_stub "sa_thr_after_fork_child" (-38);
+      thr_stub "sa_thr_tls_get" 0;
+      thr_stub "sa_thr_self_id" 0;
+      if declared "sa_thr_exit" && not (defined "sa_thr_exit") then begin
+        e "sa_thr_exit:";
+        e "    mov eax, 231";
+        e "    syscall";
+        e "    ud2"
+      end
+    end else begin
+    if declared "sa_thr_create" && not (defined "sa_thr_create") then begin
+      e "sa_thr_create:";
+      e "    push rbx";
+      e "    push r12";
+      e "    push r13";
+      e "    push r14";
+      e "    push r15";
+      e "    mov r14, rdi";
+      e "    mov r15, rsi";
+      e "    mov rbx, rcx";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_create_einval";
+      e "    test rcx, rcx";
+      e "    jz .Lthr_create_einval_noout";
+      e "    mov r12, rdx";
+      e "    test r12, r12";
+      e "    jnz .Lthr_stack_sz";
+      e "    mov r12, 8388608";
+      e ".Lthr_stack_sz:";
+      e "    cmp r12, 262144";
+      e "    jae .Lthr_stack_cap";
+      e "    mov r12, 262144";
+      e ".Lthr_stack_cap:";
+      e "    cmp r12, 1073741824";
+      e "    ja .Lthr_create_einval";
+      e "    add r12, 4095";
+      e "    and r12, -4096";
+      e "    lea r13, [r12+8192]";
+      e "    xor edi, edi";
+      e "    mov rsi, r13";
+      e "    mov edx, 3";
+      e "    mov r10d, 34";
+      e "    mov r8, -1";
+      e "    xor r9d, r9d";
+      e "    mov eax, 9";
+      e "    syscall";
+      e "    test rax, rax";
+      e "    js .Lthr_create_fail";
+      e "    mov r10, rax";
+      e "    lea rax, [rax+r12+4096]";
+      e "    mov [rax+24], r14";
+      e "    mov [rax+32], r15";
+      e "    mov [rax+48], r10";
+      e "    mov [rax+56], r13";
+      e "    mov [rax+96], rax";
+      e "    mov r14, rax";
+      e "    mov rdi, r10";
+      e "    mov esi, 4096";
+      e "    xor edx, edx";
+      e "    mov eax, 10";
+      e "    syscall";
+      e "    mov edi, 0x3D0F00";
+      e "    mov rsi, r14";
+      e "    mov rdx, r14";
+      e "    mov r10, r14";
+      e "    mov r8, r14";
+      e "    mov eax, 56";
+      e "    syscall";
+      e "    test rax, rax";
+      e "    jz .Lthr_child";
+      e "    js .Lthr_create_clone_fail";
+      e "    mov [rbx], r14";
+      e "    xor eax, eax";
+      e "    jmp .Lthr_create_ret";
+      e ".Lthr_create_clone_fail:";
+      e "    mov r12, rax";
+      e "    mov rdi, [r14+48]";
+      e "    mov rsi, [r14+56]";
+      e "    mov eax, 11";
+      e "    syscall";
+      e "    mov qword ptr [rbx], 0";
+      e "    mov rax, r12";
+      e "    jmp .Lthr_create_ret";
+      e ".Lthr_create_fail:";
+      e "    mov qword ptr [rbx], 0";
+      e "    jmp .Lthr_create_ret";
+      e ".Lthr_create_einval:";
+      e "    test rbx, rbx";
+      e "    jz .Lthr_create_einval_noout";
+      e "    mov qword ptr [rbx], 0";
+      e ".Lthr_create_einval_noout:";
+      e "    mov rax, -22";
+      e ".Lthr_create_ret:";
+      e "    pop r15";
+      e "    pop r14";
+      e "    pop r13";
+      e "    pop r12";
+      e "    pop rbx";
+      e "    ret";
+      e ".Lthr_child:";
+      e "    mov rbx, r14";
+      e "    and rsp, -16";
+      e "    mov eax, 186";
+      e "    syscall";
+      e "    mov [rbx+80], rax";
+      e "    mov rdi, [rbx+32]";
+      e "    call qword ptr [rbx+24]";
+      e "    jmp .Lsa_thr_finish"
+    end;
+    (* finish: rax=result, rbx=TCB; never returns *)
+    e ".Lsa_thr_finish:";
+    e "    mov [rbx+40], rax";
+    e "    xor eax, eax";
+    e "    mov ecx, 3";
+    e "    lock cmpxchg [rbx+64], rcx";
+    e "    je .Lthr_exit_plain";
+    e "    cmp rax, 2";
+    e "    jne .Lthr_exit_plain";
+    e "    xor eax, eax";
+    e "    mov ecx, 1";
+    e "    lock cmpxchg [rbx+72], rcx";
+    e "    jne .Lthr_exit_plain";
+    e "    xor edi, edi";
+    e "    mov eax, 218";
+    e "    syscall";
+    e "    mov rdi, [rbx+48]";
+    e "    mov rsi, [rbx+56]";
+    e "    sub rsi, 4096";
+    e "    mov eax, 11";
+    e "    syscall";
+    e ".Lthr_exit_plain:";
+    e "    xor edi, edi";
+    e "    mov eax, 60";
+    e "    syscall";
+    e "    ud2";
+    if declared "sa_thr_exit" && not (defined "sa_thr_exit") then begin
+      e "sa_thr_exit:";
+      e "    mov rax, rdi";
+      e "    mov rbx, qword ptr fs:[96]";
+      e "    lea rcx, [rip + sa_thr_main_tcb]";
+      e "    cmp rbx, rcx";
+      e "    je .Lthr_exit_group";
+      e "    test rbx, rbx";
+      e "    jz .Lthr_exit_group";
+      e "    jmp .Lsa_thr_finish";
+      e ".Lthr_exit_group:";
+      e "    mov edi, eax";
+      e "    mov eax, 231";
+      e "    syscall";
+      e "    ud2"
+    end;
+    if declared "sa_thr_join" && not (defined "sa_thr_join") then begin
+      e "sa_thr_join:";
+      e "    push rbx";
+      e "    push r12";
+      e "    mov rbx, rdi";
+      e "    mov r12, rsi";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_join_einval";
+      e ".Lthr_join_claim:";
+      e "    mov rax, [rbx+64]";
+      e "    cmp rax, 1";
+      e "    je .Lthr_join_einval";
+      e "    cmp rax, 2";
+      e "    je .Lthr_join_einval";
+      e "    mov rcx, 1";
+      e "    lock cmpxchg [rbx+64], rcx";
+      e "    jne .Lthr_join_claim";
+      e ".Lthr_join_wait:";
+      e "    mov eax, [rbx]";
+      e "    test eax, eax";
+      e "    jz .Lthr_join_done";
+      e "    mov rdi, rbx";
+      e "    xor esi, esi";
+      e "    mov edx, eax";
+      e "    xor r10d, r10d";
+      e "    mov eax, 202";
+      e "    syscall";
+      e "    jmp .Lthr_join_wait";
+      e ".Lthr_join_done:";
+      e "    test r12, r12";
+      e "    jz .Lthr_join_reclaim";
+      e "    mov rax, [rbx+40]";
+      e "    mov [r12], rax";
+      e ".Lthr_join_reclaim:";
+      e "    xor eax, eax";
+      e "    mov ecx, 1";
+      e "    lock cmpxchg [rbx+72], rcx";
+      e "    jne .Lthr_join_ok";
+      e "    mov rdi, [rbx+48]";
+      e "    mov rsi, [rbx+56]";
+      e "    sub rsi, 4096";
+      e "    mov eax, 11";
+      e "    syscall";
+      e ".Lthr_join_ok:";
+      e "    xor eax, eax";
+      e "    pop r12";
+      e "    pop rbx";
+      e "    ret";
+      e ".Lthr_join_einval:";
+      e "    mov rax, -22";
+      e "    pop r12";
+      e "    pop rbx";
+      e "    ret"
+    end;
+    if declared "sa_thr_detach" && not (defined "sa_thr_detach") then begin
+      e "sa_thr_detach:";
+      e "    push rbx";
+      e "    mov rbx, rdi";
+      e "    test rdi, rdi";
+      e "    jz .Lthr_detach_einval";
+      e ".Lthr_detach_claim:";
+      e "    mov rax, [rbx+64]";
+      e "    cmp rax, 1";
+      e "    je .Lthr_detach_einval";
+      e "    cmp rax, 2";
+      e "    je .Lthr_detach_einval";
+      e "    mov rcx, 2";
+      e "    lock cmpxchg [rbx+64], rcx";
+      e "    jne .Lthr_detach_claim";
+      e "    cmp dword ptr [rbx], 0";
+      e "    jne .Lthr_detach_ok";
+      e "    xor eax, eax";
+      e "    mov ecx, 1";
+      e "    lock cmpxchg [rbx+72], rcx";
+      e "    jne .Lthr_detach_ok";
+      e "    mov rdi, [rbx+48]";
+      e "    mov rsi, [rbx+56]";
+      e "    sub rsi, 4096";
+      e "    mov eax, 11";
+      e "    syscall";
+      e ".Lthr_detach_ok:";
+      e "    xor eax, eax";
+      e "    pop rbx";
+      e "    ret";
+      e ".Lthr_detach_einval:";
+      e "    mov rax, -22";
+      e "    pop rbx";
+      e "    ret"
+    end;
+    if declared "sa_thr_self_id" && not (defined "sa_thr_self_id") then begin
+      e "sa_thr_self_id:";
+      e "    mov rax, qword ptr fs:[80]";
+      e "    ret"
+    end;
+    if declared "sa_thr_yield" && not (defined "sa_thr_yield") then begin
+      e "sa_thr_yield:";
+      e "    mov eax, 24";
+      e "    syscall";
+      e "    ret"
+    end;
+    if declared "sa_thr_tls_get" && not (defined "sa_thr_tls_get") then begin
+      e "sa_thr_tls_get:";
+      e "    mov rax, qword ptr fs:[8]";
+      e "    ret"
+    end;
+    if declared "sa_thr_tls_set" && not (defined "sa_thr_tls_set") then begin
+      e "sa_thr_tls_set:";
+      e "    mov qword ptr fs:[8], rdi";
+      e "    xor eax, eax";
+      e "    ret"
+    end;
+    if declared "sa_thr_after_fork_child" && not (defined "sa_thr_after_fork_child") then begin
+      e "sa_thr_after_fork_child:";
+      e "    mov qword ptr [rip + sa_heap_lock], 0";
+      e "    mov qword ptr [rip + sa_thread_entry], 0";
+      e "    mov qword ptr [rip + sa_thread_arg], 0";
+      e "    mov qword ptr [rip + sa_thread_tid], 0";
+      e "    mov qword ptr [rip + sa_cb_head], 0";
+      e "    mov qword ptr [rip + sa_cb_tail], 0";
+      e "    mov qword ptr [rip + sa_last_errno_state], 0";
+      e "    mov qword ptr [rip + sa_std_last_error_state], 0";
+      e "    lea rdi, [rip + sa_rand_state]";
+      e "    mov esi, 8";
+      e "    xor edx, edx";
+      e "    mov eax, 318";
+      e "    syscall";
+      e "    lea rax, [rip + sa_thr_main_tcb]";
+      e "    mov [rax+96], rax";
+      e "    mov qword ptr [rax+8], 0";
+      e "    mov qword ptr [rax+16], 0";
+      e "    mov qword ptr [rax+64], 0";
+      e "    mov rsi, rax";
+      e "    mov edi, 0x1002";
+      e "    mov eax, 158";
+      e "    syscall";
+      e "    mov eax, 186";
+      e "    syscall";
+      e "    lea rcx, [rip + sa_thr_main_tcb]";
+      e "    mov [rcx], eax";
+      e "    mov [rcx+80], rax";
+      e "    xor eax, eax";
+      e "    ret"
+    end
+    end
   end;
   if declared "sa_thread_current_id" && not (defined "sa_thread_current_id") then begin
     e "sa_thread_current_id:";
@@ -33866,7 +34211,8 @@ e ".Lmp_fin_fail1:";
     e ".Lsa_fs_map_err:";
     e "    mov rcx, rax";
     e "    neg rcx";
-    e "    mov [rip + sa_last_errno_state], rcx";
+    if thr_mode && not dynamic then e "    mov qword ptr fs:[16], rcx"
+    else e "    mov [rip + sa_last_errno_state], rcx";
     e "    cmp rax, -2";
     e "    je .Lfme_3";
     e "    cmp rax, -13";
@@ -131417,6 +131763,7 @@ let emit_asm ?(link = Static) m =
   e "sa_thread_entry: .quad 0";
   e "sa_thread_arg: .quad 0";
   e "sa_thread_tid: .quad 0";
+  e "sa_thr_main_tcb: .skip 128";
   e "sa_cb_tail: .quad 0";
   e "sa_rand_state: .quad 88172645463325252";
   e "sa_task_next: .quad 0";

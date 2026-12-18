@@ -750,6 +750,14 @@ let finish_std code =
    cannot reconstruct the original Sys_error text; this is the escape
    hatch.  0 until the first failure; successes do not clear it. *)
 let last_errno_state = ref 0L
+(* sa_thr_* interp synchronous model: create runs entry now with
+   tls/errno/tid swapped, join reports stored result exactly once *)
+exception Thr_exit of int64
+let thr_tls_state = ref 0L
+let thr_main_tid = Unix.getpid ()
+let thr_current_tid = ref thr_main_tid
+let thr_next_tid = ref (thr_main_tid + 100000)
+let thr_registry : (int, int64 * bool ref) Hashtbl.t = Hashtbl.create 8
 let errno_of_unix_error = function
   | Unix.EPERM -> 1 | Unix.ENOENT -> 2 | Unix.EINTR -> 4 | Unix.EIO -> 5
   | Unix.EBADF -> 9 | Unix.ECHILD -> 10 | Unix.EAGAIN -> 11
@@ -19251,6 +19259,61 @@ and call_builtin it name args =
          (build_asm_link.zig / JS shim); writing the result here
          corrupted caller blocks passed as out (demo 184) *)
       ignore (need 0);
+      VInt 0L
+  | "sa_thr_create" ->
+      let entry = need 0 and arg = need 1 in
+      let stack_bytes = to_int64 (need 2) and out = need 3 in
+      (match entry with
+       | VFn name when stack_bytes >= 0L && stack_bytes <= 1073741824L ->
+           let saved_tls = !thr_tls_state in
+           let saved_errno = !last_errno_state in
+           let saved_tid = !thr_current_tid in
+           incr thr_next_tid;
+           thr_current_tid := !thr_next_tid;
+           thr_tls_state := 0L;
+           last_errno_state := 0L;
+           let result =
+             try to_int64 (call_by_name it name [ arg ])
+             with Thr_exit r -> r
+           in
+           thr_tls_state := saved_tls;
+           last_errno_state := saved_errno;
+           thr_current_tid := saved_tid;
+           let h = !(it.next_handle) in
+           incr it.next_handle;
+           Hashtbl.replace thr_registry h (result, ref false);
+           mem_store it out I64 (VInt (Int64.of_int h));
+           VInt 0L
+       | _ ->
+           (try mem_store it out I64 (VInt 0L) with _ -> ());
+           VInt (-22L))
+  | "sa_thr_join" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt thr_registry h with
+       | Some (result, claimed) when not !claimed ->
+           claimed := true;
+           if to_int64 (need 1) <> 0L then
+             mem_store it (need 1) I64 (VInt result);
+           VInt 0L
+       | _ -> VInt (-22L))
+  | "sa_thr_detach" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt thr_registry h with
+       | Some (_, claimed) when not !claimed ->
+           claimed := true; VInt 0L
+       | _ -> VInt (-22L))
+  | "sa_thr_exit" ->
+      let r = to_int64 (need 0) in
+      if !thr_current_tid = thr_main_tid then
+        raise (Exit_exn (Int64.to_int r land 255))
+      else raise (Thr_exit r)
+  | "sa_thr_self_id" -> VInt (Int64.of_int !thr_current_tid)
+  | "sa_thr_yield" -> VInt 0L
+  | "sa_thr_tls_get" -> VInt !thr_tls_state
+  | "sa_thr_tls_set" -> thr_tls_state := to_int64 (need 0); VInt 0L
+  | "sa_thr_after_fork_child" ->
+      thr_tls_state := 0L; last_errno_state := 0L;
+      thr_current_tid := Unix.getpid ();
       VInt 0L
   | "pthread_drop" -> VVoid
   | "fd_open" -> VInt 3L

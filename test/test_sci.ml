@@ -29556,6 +29556,144 @@ let test_atomic_lowering () =
    with e -> report "atomic lowering asm" false (Printexc.to_string e))
 
 
+let test_thr_s1 () =
+  let src = prelude ^
+    "@extern sa_thr_create(*entry: ptr, arg: u64, stack_bytes: u64, &out: ptr) -> i32\n\
+     @extern sa_thr_join(handle: u64, &out: ptr) -> i32\n\
+     @extern sa_thr_detach(handle: u64) -> i32\n\
+     @extern sa_thr_self_id() -> u64\n\
+     @extern sa_thr_yield() -> i32\n\
+     @extern sa_thr_tls_get() -> u64\n\
+     @extern sa_thr_tls_set(v: u64) -> i32\n\
+     @extern sa_fd_close(fd: i32) -> i32\n\
+     @extern sa_last_errno() -> i32\n\
+     @const WORKER_VT = vtable { call = @worker }\n\
+     @worker(&blk: ptr) -> u64:\nL_E:\n\
+    \    r = call @sa_thr_tls_set(777)\n\
+    \    !r\n\
+    \    i = 0 as i64\n\
+     L_LOOP:\n\
+    \    old = atomic_rmw_add blk+0, 1 as u64 seq_cst\n\
+    \    !old\n\
+    \    i = add i, 1\n\
+    \    more = lt i, 10000\n\
+    \    br more -> L_LOOP, L_DONE\n\
+     L_DONE:\n\
+    \    !more\n    !i\n\
+    \    tv = call @sa_thr_tls_get()\n\
+    \    store blk+8, tv as u64\n    !tv\n\
+    \    bad = call @sa_fd_close(-1)\n    !bad\n\
+    \    en = call @sa_last_errno()\n\
+    \    store blk+16, en as u64\n    !en\n\
+    \    tid = call @sa_thr_self_id()\n\
+    \    store blk+24, tid as u64\n    !tid\n\
+    \    !blk\n\
+    \    return 42\n\
+     @ffi_wrapper spawn_thr(&blk: ptr, &slot: ptr, stack: u64) -> i32:\nL_E:\n\
+    \    vt = &WORKER_VT\n\
+    \    fn = load vt+0 as ptr\n\
+    \    safe = assume_safe fn\n\
+    \    c = call @sa_thr_create(*safe, blk, stack, &slot)\n\
+    \    !safe\n    !fn\n    !vt\n    !blk\n    !slot\n    !stack\n\
+    \    return c\n\
+     @main() -> i32:\nL_E:\n\
+    \    blk = alloc 32\n\
+    \    store blk+0, 0 as u64\n\
+    \    r = call @sa_thr_tls_set(111)\n    !r\n\
+    \    badm = call @sa_fd_close(-1)\n    !badm\n\
+    \    slot1 = alloc 8\n    slot2 = alloc 8\n    slot3 = alloc 8\n\
+    \    res1 = alloc 8\n    res2 = alloc 8\n\
+    \    c1 = call @spawn_thr(&blk, &slot1, 0)\n\
+    \    c2 = call @spawn_thr(&blk, &slot2, 65536)\n\
+    \    h1 = load slot1+0 as u64\n\
+    \    h2 = load slot2+0 as u64\n\
+    \    j1 = call @sa_thr_join(h1, &res1)\n\
+    \    j2 = call @sa_thr_join(h2, &res2)\n\
+    \    j1b = call @sa_thr_join(h1, &res1)\n\
+    \    d1b = call @sa_thr_detach(h1)\n\
+    \    c3 = call @spawn_thr(&blk, &slot3, 0)\n\
+    \    h3 = load slot3+0 as u64\n\
+    \    d3 = call @sa_thr_detach(h3)\n\
+    \    d3b = call @sa_thr_detach(h3)\n\
+    \    spins = 0 as i64\n\
+     L_WAIT:\n\
+    \    cnt = atomic_load blk+0 as u64 seq_cst\n\
+    \    done = eq cnt, 30000\n\
+    \    spins = add spins, 1\n\
+    \    over = gt spins, 10000000\n\
+    \    stop = or done, over\n\
+    \    br stop -> L_WAITED, L_YIELD\n\
+     L_YIELD:\n\
+    \    !stop\n    !over\n    !done\n    !cnt\n\
+    \    y = call @sa_thr_yield()\n    !y\n\
+    \    jmp L_WAIT\n\
+     L_WAITED:\n\
+    \    !stop\n    !over\n\
+    \    v1 = load res1+0 as u64\n\
+    \    v2 = load res2+0 as u64\n\
+    \    tls_seen = load blk+8 as u64\n\
+    \    errno_seen = load blk+16 as u64\n\
+    \    tid_seen = load blk+24 as u64\n\
+    \    main_tls = call @sa_thr_tls_get()\n\
+    \    main_errno = call @sa_last_errno()\n\
+    \    main_tid = call @sa_thr_self_id()\n\
+    \    t = add c1, c2\n\
+    \    t = add t, j1\n\
+    \    t = add t, j2\n\
+    \    t = add t, c3\n\
+    \    t = add t, d3\n\
+    \    t = sub t, j1b\n\
+    \    t = sub t, d1b\n\
+    \    t = sub t, d3b\n\
+    \    t = add t, v1\n\
+    \    t = add t, v2\n\
+    \    t = add t, cnt\n\
+    \    t = add t, tls_seen\n\
+    \    t = add t, errno_seen\n\
+    \    t = add t, main_tls\n\
+    \    t = add t, main_errno\n\
+    \    tid_ok = gt tid_seen, 0\n\
+    \    mtid_ok = gt main_tid, 0\n\
+    \    t = add t, tid_ok\n\
+    \    t = add t, mtid_ok\n\
+    \    good = eq t, 31058\n\
+    \    !c1\n    !c2\n    !j1\n    !j2\n    !j1b\n    !d1b\n    !c3\n    !d3\n    !d3b\n\
+    \    !h1\n    !h2\n    !h3\n    !v1\n    !v2\n    !cnt\n    !done\n    !spins\n\
+    \    !tls_seen\n    !errno_seen\n    !tid_seen\n    !main_tls\n    !main_errno\n\
+    \    !main_tid\n    !tid_ok\n    !mtid_ok\n    !t\n\
+    \    !blk\n    !slot1\n    !slot2\n    !slot3\n    !res1\n    !res2\n\
+    \    br good -> L_Y, L_N\n\
+     L_Y:\n    !good\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !good\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "sa_thr s1 interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_thr_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "thr.s" in
+     let opath = Filename.concat dir "thr.o" in
+     let bpath = Filename.concat dir "thr" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "sa_thr s1 asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "sa_thr s1 asm" false (Printexc.to_string e))
+
+
 let () =
   test_tui_pty ();
   test_shaped_profile ();
@@ -29614,6 +29752,7 @@ let () =
   test_layout_sab ();
   test_asm_e2e ();
   test_atomic_lowering ();
+  test_thr_s1 ();
   test_sigpipe_asm ();
   test_pg ();
   test_mysql ();
