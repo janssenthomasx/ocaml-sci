@@ -423,10 +423,16 @@ let check_forbidden line =
       end
       else if Util.is_ident_start c then begin
         let j = ident_end !i in
-        if !kw = None then
-          List.iter
-            (fun w -> if !kw = None && word_eq !i j w then kw := Some w)
-            [ "if"; "else"; "while"; "for" ];
+        if !kw = None then begin
+          (* length dispatch instead of allocating the keyword
+             list per identifier (compile perf) *)
+          match j - !i with
+          | 2 -> if word_eq !i j "if" then kw := Some "if"
+          | 3 -> if word_eq !i j "for" then kw := Some "for"
+          | 4 -> if word_eq !i j "else" then kw := Some "else"
+          | 5 -> if word_eq !i j "while" then kw := Some "while"
+          | _ -> ()
+        end;
         if j < n && raw.[j] = '.' && j + 1 < n
            && Util.is_ident_start raw.[j + 1] then begin
           let k = ident_end (j + 1) in
@@ -840,7 +846,7 @@ let is_int_pattern s =
   end
 
 let rec parse_value ctx tok ~file ~lineno =
-  let tok = String.trim tok in
+  let tok = Util.trim_fast tok in
   if tok = "" then
     trap_at Trap.Forbidden_syntax ~file ~lineno ~msg:"empty operand" ();
   if tok.[0] = '"' then Text_lit (decode_string_literal ~file ~lineno tok)
@@ -1291,13 +1297,29 @@ let parse_store_like ctx rhs ~kind ~file ~lineno =
 
 let classify_assignment ctx ln lhs rhs =
   let file = ln.file and lineno = ln.lineno in
-  let lhs_names = Util.map String.trim (Util.split_on_char ',' lhs) in
-  let rhs = String.trim rhs in
+  let lhs_names =
+    if String.contains lhs ',' then
+      Util.map Util.trim_fast (Util.split_on_char ',' lhs)
+    else [ Util.trim_fast lhs ]
+  in
+  let rhs = Util.trim_fast rhs in
   let first_word =
     Util.first_word rhs
   in
   let rest_of kw =
-    String.trim (String.sub rhs (String.length kw) (String.length rhs - String.length kw))
+    (* trimmed bounds in place: sub+trim copied the tail twice *)
+    let n = String.length rhs in
+    let a = ref (String.length kw) and b = ref n in
+    while !a < !b && (rhs.[!a] = ' ' || rhs.[!a] = '\t' || rhs.[!a] = '\r') do
+      incr a
+    done;
+    while !b > !a
+          && (rhs.[!b - 1] = ' ' || rhs.[!b - 1] = '\t' || rhs.[!b - 1] = '\r'
+              || rhs.[!b - 1] = '\n' || rhs.[!b - 1] = '\012')
+    do
+      decr b
+    done;
+    if !a = 0 && !b = n then rhs else String.sub rhs !a (!b - !a)
   in
   let one_dst () =
     match lhs_names with
@@ -1508,12 +1530,55 @@ let classify_assignment ctx ln lhs rhs =
     (match parse_op_kind first_word with
      | Some op when List.length lhs_names = 1 && first_word <> "alloc" ->
          let rest = rest_of first_word in
-         let toks0 = Util.split_ws rest in
-         let (toks1, ty_opt) = split_as_type toks0 in
-         let arg_text = String.concat " " toks1 in
-         let arg_toks =
-           if String.trim arg_text = "" then []
-           else Util.map String.trim (Util.split_top_level arg_text ',')
+         (* fast path (compile perf): no quotes, so the trailing
+            as/to TYPE suffix and comma split can be done on the
+            raw text instead of split_ws + concat + re-split,
+            which copied every operand three times.  Suffix
+            semantics match split_as_type on split_ws tokens:
+            last token is the type, second-last is as/to. *)
+         let (arg_toks, ty_opt) =
+           if String.contains rest '"' || String.contains rest '(' then begin
+             let toks0 = Util.split_ws rest in
+             let (toks1, ty_opt) = split_as_type toks0 in
+             let arg_text = String.concat " " toks1 in
+             let arg_toks =
+               if String.trim arg_text = "" then []
+               else Util.map String.trim (Util.split_top_level arg_text ',')
+             in
+             (arg_toks, ty_opt)
+           end
+           else begin
+             let n = String.length rest in
+             let is_ws c = c = ' ' || c = '\t' || c = '\r' in
+             (* bounds of last two whitespace tokens *)
+             let b2 = ref n in
+             while !b2 > 0 && is_ws rest.[!b2 - 1] do decr b2 done;
+             let a2 = ref !b2 in
+             while !a2 > 0 && not (is_ws rest.[!a2 - 1]) do decr a2 done;
+             let b1 = ref !a2 in
+             while !b1 > 0 && is_ws rest.[!b1 - 1] do decr b1 done;
+             let a1 = ref !b1 in
+             while !a1 > 0 && not (is_ws rest.[!a1 - 1]) do decr a1 done;
+             let word_is a b w =
+               b - a = String.length w
+               && (let rec eq j = j >= b - a || (rest.[a + j] = w.[j] && eq (j + 1)) in
+                   eq 0)
+             in
+             let (arg_end, ty_opt) =
+               if !a2 < !b2 && !a1 < !b1
+                  && (word_is !a1 !b1 "as" || word_is !a1 !b1 "to")
+               then (!a1, Some (String.sub rest !a2 (!b2 - !a2)))
+               else (n, None)
+             in
+             let arg_text =
+               if arg_end = n then rest else String.sub rest 0 arg_end
+             in
+             let arg_toks =
+               if Util.trim_fast arg_text = "" then []
+               else Util.map Util.trim_fast (Util.split_top_level arg_text ',')
+             in
+             (arg_toks, ty_opt)
+           end
          in
          let target_ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
          let get idx =
@@ -2103,8 +2168,21 @@ and find_assignment t =
       else if not !in_q && c = '(' then begin incr depth; go (i + 1) end
       else if not !in_q && c = ')' then begin decr depth; go (i + 1) end
       else if not !in_q && !depth = 0 && c = '=' then begin
-        let lhs = String.trim (String.sub t 0 i) in
-        let rhs = String.trim (String.sub t (i + 1) (n - i - 1)) in
+        (* trimmed bounds, one substring each instead of sub+trim *)
+        let trim_sub a b =
+          let a = ref a and b = ref b in
+          while !a < !b && (t.[!a] = ' ' || t.[!a] = '\t' || t.[!a] = '\r' || t.[!a] = '\n' || t.[!a] = '\012') do
+            incr a
+          done;
+          while !b > !a
+                && (t.[!b - 1] = ' ' || t.[!b - 1] = '\t' || t.[!b - 1] = '\r' || t.[!b - 1] = '\n' || t.[!b - 1] = '\012')
+          do
+            decr b
+          done;
+          String.sub t !a (!b - !a)
+        in
+        let lhs = trim_sub 0 i in
+        let rhs = trim_sub (i + 1) n in
         if lhs <> "" && rhs <> "" &&
            (Util.is_ident lhs ||
             (match Util.split_on_char ',' lhs with

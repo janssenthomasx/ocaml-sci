@@ -185,6 +185,14 @@ let strip_comment line =
 
 let trim = String.trim
 
+(* String.trim allocates a fresh copy even when nothing is
+   trimmed; hot parse paths pass already-trimmed tokens. *)
+let trim_fast s =
+  let n = String.length s in
+  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012' in
+  if n = 0 || (not (is_ws s.[0]) && not (is_ws s.[n - 1])) then s
+  else String.trim s
+
 let drop n xs =
   let rec go n xs = if n <= 0 then xs else match xs with [] -> [] | _ :: r -> go (n - 1) r in
   go n xs
