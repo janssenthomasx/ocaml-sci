@@ -789,7 +789,14 @@ let errno_of_unix_error = function
   | Unix.EOPNOTSUPP -> 95 | Unix.EAFNOSUPPORT -> 97
   | Unix.EADDRINUSE -> 98 | Unix.EADDRNOTAVAIL -> 99
   | Unix.ECONNRESET -> 104 | Unix.ETIMEDOUT -> 110
-  | Unix.ECONNREFUSED -> 111 | _ -> 5
+  | Unix.ECONNREFUSED -> 111 | Unix.EDEADLK -> 35
+  | Unix.ENOTSOCK -> 88
+  | Unix.EMSGSIZE -> 90 | Unix.ENOPROTOOPT -> 92
+  | Unix.EPROTONOSUPPORT -> 93
+  | Unix.ENETUNREACH -> 101 | Unix.ECONNABORTED -> 103
+  | Unix.EISCONN -> 106 | Unix.ENOTCONN -> 107
+  | Unix.ESHUTDOWN -> 108 | Unix.EHOSTUNREACH -> 113
+  | Unix.EALREADY -> 114 | Unix.EINPROGRESS -> 115 | _ -> 5
 let note_errno_exn = function
   | Unix.Unix_error (code, _, _) ->
       last_errno_state := Int64.of_int (errno_of_unix_error code)
@@ -19635,6 +19642,27 @@ and call_builtin it name args =
       in
       if ret < 0 then last_errno_state := Int64.of_int (-ret);
       VInt (Int64.of_int ret)
+  | "sa_unix_lockf" ->
+      (* cmd mirrors OCaml Unix.lock_command order:
+         0 F_ULOCK 1 F_LOCK 2 F_TLOCK 3 F_TEST 4 F_RLOCK
+         5 F_TRLOCK; POSIX record lock from current offset *)
+      let fd = Int64.to_int (to_int64 (need 0)) in
+      let cmd = Int64.to_int (to_int64 (need 1)) in
+      let len = Int64.to_int (to_int64 (need 2)) in
+      let cmds =
+        [| Unix.F_ULOCK; Unix.F_LOCK; Unix.F_TLOCK; Unix.F_TEST;
+           Unix.F_RLOCK; Unix.F_TRLOCK |]
+      in
+      if cmd < 0 || cmd > 5 then begin
+        last_errno_state := 22L; VInt (-22L)
+      end else
+        (try
+           Unix.lockf (Obj.magic fd) cmds.(cmd) len;
+           VInt 0L
+         with Unix.Unix_error (code, _, _) ->
+           let e = errno_of_unix_error code in
+           last_errno_state := Int64.of_int e;
+           VInt (Int64.of_int (-e)))
   | "sa_thr_mutex_init" | "sa_thr_cond_init" ->
       (try
          mem_store it (need 0) I64 (VInt 0L);

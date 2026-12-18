@@ -145,7 +145,8 @@ let load_op ctx reg operand =
       emit ctx (Printf.sprintf "    lea %s, [rip + %s]" reg (text_label ctx s))
 
 let store_op ctx reg dst =
-  if reg = "rax" then ctx.rax_cache <- Some dst;
+  if reg = "rax" then ctx.rax_cache <- Some dst
+  else if ctx.rax_cache = Some dst then ctx.rax_cache <- None;
   emit ctx (Printf.sprintf "    mov %s, %s" (slot_op ctx dst) reg)
 
 (* peephole helpers: imm32 folding is only sound when sign-extending
@@ -806,10 +807,14 @@ let emit_function ~link m fsig texts =
          store_op ctx "rax" p.pname
        end)
     fsig.params;
-  (* peephole: registers used as a value anywhere (Br cond and
-     Release/Move do not count) cannot have their compare
-     materialization elided by cmp+br fusion *)
+  (* peephole: registers used as a value anywhere (Release/Move do
+     not count) cannot have their compare materialization elided by
+     cmp+br fusion.  A Br cond does not count as a value use only
+     when it is the register's sole Br: fusion leaves the slot
+     unwritten, so a second Br on the same cond would read an
+     uninitialized slot (string_of_int neg-flag bug, 2026-12-18). *)
   let value_used : (string, unit) Hashtbl.t = Hashtbl.create 32 in
+  let br_uses : (string, int) Hashtbl.t = Hashtbl.create 32 in
   begin
     let use r = Hashtbl.replace value_used r () in
     let usev = function Reg r -> use r | _ -> () in
@@ -843,7 +848,11 @@ let emit_function ~link m fsig texts =
           usev dst; usev src; usev n
       | Memset { dst; val_byte; n; _ } -> usev dst; usev val_byte; usev n
       | Va_op { operands; _ } -> List.iter use operands
-      | Br _ | Release _ | Move_inst _ | Jmp _ | Label _ | Fence _
+      | Br { cond; _ } ->
+          Hashtbl.replace br_uses cond
+            ((match Hashtbl.find_opt br_uses cond with
+              | Some n -> n | None -> 0) + 1)
+      | Release _ | Move_inst _ | Jmp _ | Label _ | Fence _
       | Early_return | Return None | Rdtsc _ | Native _ -> ()
     done
   end;
@@ -1268,7 +1277,7 @@ let builtin_externs =
     "sa_unix_fork"; "sa_unix_execve"; "sa_unix_spawn"; "sa_unix_waitpid";
     "sa_unix_kill";
     "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
-    "sa_unix_getsid"; "sa_unix_exit";
+    "sa_unix_getsid"; "sa_unix_exit"; "sa_unix_lockf";
     "sa_signal_watch"; "sa_signal_pending"; "sa_signal_ignore";
     "sa_signal_default"; "sa_alarm"; "sa_ioctl";
     "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
@@ -12504,7 +12513,8 @@ let emit_builtins ~link m buf =
     [ "sa_unix_fork"; "sa_unix_execve"; "sa_unix_spawn"; "sa_unix_waitpid";
       "sa_unix_kill";
       "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
-      "sa_unix_getsid"; "sa_unix_exit"; "sa_signal_watch";
+      "sa_unix_getsid"; "sa_unix_exit"; "sa_unix_lockf";
+      "sa_signal_watch";
       "sa_signal_pending"; "sa_signal_ignore"; "sa_signal_default";
       "sa_alarm"; "sa_ioctl" ]
   in
@@ -12993,6 +13003,86 @@ let emit_builtins ~link m buf =
       e "    jmp .Lunix_fill_top";
       e ".Lunix_fill_done:";
       e "    ret"
+    end;
+    if declared "sa_unix_lockf" && not (defined "sa_unix_lockf") then begin
+      (* sa_unix_lockf(fd, cmd, len): POSIX fcntl record lock,
+         cmd in OCaml Unix.lock_command order 0 F_ULOCK 1 F_LOCK
+         2 F_TLOCK 3 F_TEST 4 F_RLOCK 5 F_TRLOCK.  Region starts
+         at current offset (SEEK_CUR), len 0 = to EOF. *)
+      e "sa_unix_lockf:";
+      e "    cmp esi, 5";
+      e "    ja .Lunix_einval";
+      e "    sub rsp, 40";
+      e "    mov [rsp+32], rdi";
+      e "    mov qword ptr [rsp], 0";
+      e "    mov qword ptr [rsp+8], 0";
+      e "    mov qword ptr [rsp+16], 0";
+      e "    mov qword ptr [rsp+24], 0";
+      e "    mov word ptr [rsp+2], 1";
+      e "    mov [rsp+16], rdx";
+      e "    cmp esi, 0";
+      e "    je .Llockf_unlck";
+      e "    cmp esi, 3";
+      e "    je .Llockf_test";
+      e "    cmp esi, 4";
+      e "    jae .Llockf_rd";
+      e "    mov word ptr [rsp], 1";
+      e "    cmp esi, 1";
+      e "    je .Llockf_wait";
+      e "    jmp .Llockf_set";
+      e ".Llockf_rd:";
+      e "    mov word ptr [rsp], 0";
+      e "    cmp esi, 4";
+      e "    je .Llockf_wait";
+      e "    jmp .Llockf_set";
+      e ".Llockf_unlck:";
+      e "    mov word ptr [rsp], 2";
+      e ".Llockf_set:";
+      e "    mov rdi, [rsp+32]";
+      e "    movsxd rdi, edi";
+      e "    mov esi, 6";
+      e "    mov rdx, rsp";
+      e "    mov eax, 72";
+      e "    syscall";
+      e "    add rsp, 40";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Llockf_wait:";
+      e "    mov rdi, [rsp+32]";
+      e "    movsxd rdi, edi";
+      e "    mov esi, 7";
+      e "    mov rdx, rsp";
+      e "    mov eax, 72";
+      e "    syscall";
+      e "    add rsp, 40";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Llockf_test:";
+      e "    mov word ptr [rsp], 1";
+      e "    mov rdi, [rsp+32]";
+      e "    movsxd rdi, edi";
+      e "    mov esi, 5";
+      e "    mov rdx, rsp";
+      e "    mov eax, 72";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Llockf_test_err";
+      e "    cmp word ptr [rsp], 2";
+      e "    je .Llockf_test_ok";
+      e "    add rsp, 40";
+      e "    mov rax, -13";
+      e "    jmp .Lunix_err";
+      e ".Llockf_test_ok:";
+      e "    add rsp, 40";
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Llockf_test_err:";
+      e "    add rsp, 40";
+      e "    jmp .Lunix_err"
     end;
     if declared "sa_unix_spawn" && not (defined "sa_unix_spawn") then begin
       (* sa_unix_spawn(path,path_len,argv,argv_len,envp,envp_len,cfg)
@@ -37400,7 +37490,8 @@ e ".Lmp_fin_fail1:";
     e ".Lfdxr_fdok:";
     e "    mov rdi, [rsp]";
     e "    mov esi, 1";
-    e "    mov eax, 73";
+    e "    xor edx, edx";
+    e "    mov eax, 72";
     e "    syscall";
     e "    cmp rax, 0";
     e "    jl .Lfdxr_bad";
@@ -40975,6 +41066,10 @@ e ".Lmp_fin_fail1:";
     e "    xor eax, eax";
     e "    ret";
     e ".Lsa_net_map_err:";
+    e "    mov rcx, rax";
+    e "    neg rcx";
+    if thr_mode && not dynamic then e "    mov qword ptr fs:[16], rcx"
+    else e "    mov [rip + sa_last_errno_state], rcx";
     e "    cmp rax, -2";
     e "    je .Lnme_3";
     e "    cmp rax, -13";

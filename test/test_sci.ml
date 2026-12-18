@@ -30038,6 +30038,107 @@ let test_unix_spawn () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "unix spawn asm" false (Printexc.to_string e))
 
+(* sa_unix_lockf + net errno slot (komodo 62841 items 6/7):
+   POSIX record lock conflict across fork; EADDRINUSE must land
+   in sa_last_errno on both routes, not just status 6. *)
+let test_unix_lockf () =
+  let src = prelude ^
+    "@extern sa_unix_lockf(fd: i32, cmd: i32, len: i64) -> i32\n\
+     @extern sa_unix_fork() -> i32\n\
+     @extern sa_unix_waitpid(pid: i32, &out: ptr, options: i32) -> i32\n\
+     @extern sa_unix_exit(code: i32) -> void\n\
+     @extern sa_std_fs_open_write(&path: ptr, path_len: u64, trunc: u32, &out: ptr) -> i32\n\
+     @extern sa_std_fd_as_raw(handle: u64, &out: ptr) -> i32\n\
+     @extern sa_std_net_tcp_listen(&host: ptr, host_len: u64, port: u32, &out_handle: ptr, &out_bound_port: ptr) -> i32\n\
+     @extern sa_last_errno() -> i32\n\
+     @const LOCKP = utf8:\"bear_lockf.txt\"\n\
+     @const HOST = utf8:\"127.0.0.1\"\n\
+     @chk(v: i64, want: i64) -> i64:\n\
+     L_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    return 1\n\
+     L_N:\n    !ok\n    return 0\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    cnt = 0 as i64\n    st = alloc 8\n    slot = alloc 8\n    slot2 = alloc 8\n\
+    \    r = call @sa_std_fs_open_write(&LOCKP, 14, 1, &slot)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    h = load slot+0 as u64\n\
+    \    r = call @sa_std_fd_as_raw(h, &slot)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    !h\n\
+    \    fd = load slot+0 as i32\n\
+    \    r = call @sa_unix_lockf(fd, 2, 0)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    pid = call @sa_unix_fork()\n\
+    \    isc = eq pid, 0\n    br isc -> L_C1, L_P1\n\
+     L_C1:\n    !isc\n    !pid\n    !cnt\n    !st\n    !slot\n    !slot2\n\
+    \    r = call @sa_unix_lockf(fd, 2, 0)\n\
+    \    a = eq r, -11\n    b = eq r, -13\n    good = or a, b\n    !a\n    !b\n    !r\n\
+    \    r = call @sa_unix_lockf(fd, 3, 0)\n\
+    \    c2 = eq r, -13\n    good = and good, c2\n    !c2\n    !r\n    !fd\n\
+    \    br good -> L_C1Y, L_C1N\n\
+     L_C1Y:\n    !good\n    call @sa_unix_exit(50)\n    return 99\n\
+     L_C1N:\n    !good\n    call @sa_unix_exit(51)\n    return 99\n\
+     L_P1:\n    !isc\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n\
+    \    c = call @chk(w, pid)\n    cnt = add cnt, c\n    !c\n    !w\n    !pid\n\
+    \    v = load st+0 as i32\n    c = call @chk(v, 12800)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    r = call @sa_unix_lockf(fd, 0, 0)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    pid = call @sa_unix_fork()\n\
+    \    isc = eq pid, 0\n    br isc -> L_C2, L_P2\n\
+     L_C2:\n    !isc\n    !pid\n    !cnt\n    !st\n    !slot\n    !slot2\n\
+    \    r = call @sa_unix_lockf(fd, 2, 0)\n\
+    \    good = eq r, 0\n    !r\n    !fd\n\
+    \    br good -> L_C2Y, L_C2N\n\
+     L_C2Y:\n    !good\n    call @sa_unix_exit(0)\n    return 99\n\
+     L_C2N:\n    !good\n    call @sa_unix_exit(52)\n    return 99\n\
+     L_P2:\n    !isc\n    !fd\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    !w\n    !pid\n\
+    \    v = load st+0 as i32\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    r = call @sa_unix_lockf(fd, 9, 0)\n\
+    \    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n    !fd\n\
+    \    r = call @sa_unix_lockf(9999, 2, 0)\n\
+    \    c = call @chk(r, -9)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_std_net_tcp_listen(&HOST, 9, 0, &slot, &slot2)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    port = load slot2+0 as i64\n\
+    \    pos = sgt port, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n\
+    \    r = call @sa_std_net_tcp_listen(&HOST, 9, port, &slot, &slot2)\n\
+    \    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n    !r\n    !port\n\
+    \    en = call @sa_last_errno()\n\
+    \    c = call @chk(en, 98)\n    cnt = add cnt, c\n    !c\n    !en\n\
+    \    !slot\n    !slot2\n    !st\n\
+    \    ok = eq cnt, 13\n    !cnt\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "unix lockf interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_lockf_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "lockf.s" in
+     let opath = Filename.concat dir "lockf.o" in
+     let bpath = Filename.concat dir "lockf" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "unix lockf asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "unix lockf asm" false (Printexc.to_string e))
+
 let test_signal () =
   let src = prelude ^
     "@extern sa_signal_watch(sig: i32) -> i32\n\
@@ -30514,6 +30615,7 @@ let () =
   test_bidi ();
   test_ioctl ();
   test_unix_spawn ();
+  test_unix_lockf ();
   test_signal ();
   test_thr_s1 ();
   test_thr_s2 ();

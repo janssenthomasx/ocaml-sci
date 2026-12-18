@@ -119,3 +119,28 @@ and delivers callbacks at safe points.
   TCFLSH 0x540B, TIOCSCTTY 0x540E. Any other request is
   -EINVAL; the whitelist is deliberate (no arbitrary kernel
   struct ioctls). Bad fd is -EBADF, non-tty -ENOTTY.
+
+## lockf + net errno
+
+- sa_unix_lockf(fd, cmd, len) -> i32: POSIX fcntl record lock
+  from the current file offset, len 0 = to EOF (negative len
+  locks backwards). cmd mirrors OCaml Unix.lock_command order:
+  0 F_ULOCK, 1 F_LOCK (blocking write), 2 F_TLOCK, 3 F_TEST
+  (0 if lockable, -EACCES if another process holds a conflicting
+  lock), 4 F_RLOCK (blocking read), 5 F_TRLOCK; other cmd is
+  -EINVAL. Returns 0 or -errno (conflict -EAGAIN/-EACCES,
+  deadlock -EDEADLK), also written to sa_last_errno. POSIX
+  semantics: locks are per-process, closing any fd for the file
+  releases them, fork children do not inherit, and the same
+  process re-locking does not block against itself (unlocking
+  once releases all). This is the lockf/record-lock family, not
+  flock(2): the two do not conflict with each other on Linux.
+- Net family failures now write the raw errno to sa_last_errno
+  on both routes (ASM map_err writes the slot before compressing
+  to status 1-6, matching fs; interp errno table covers the
+  network range), so EADDRINUSE (98) and ECONNREFUSED (111) are
+  distinguishable even though both return status 6. Hardcoded
+  handle/parse errors that never reach a syscall still do not
+  write the slot.
+- sa_std_fd_as_raw validity probe is fcntl F_GETFD; it no
+  longer takes (and leaks) a flock LOCK_SH on the fd.
