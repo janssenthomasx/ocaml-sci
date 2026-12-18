@@ -1066,6 +1066,8 @@ and parse_block st =
     | Sla_lexer.Symbol Sla_lexer.Asterisk_equal -> Some (Some Mul)
     | Sla_lexer.Symbol Sla_lexer.Slash_equal -> Some (Some Div)
     | Sla_lexer.Symbol Sla_lexer.Percent_equal -> Some (Some Rem)
+    | Sla_lexer.Symbol Sla_lexer.Pipe_equal -> Some (Some Bit_or)
+    | Sla_lexer.Symbol Sla_lexer.Ampersand_equal -> Some (Some Bit_and)
     | _ -> None
   in
   let rec loop () =
@@ -1104,10 +1106,62 @@ and parse_block st =
               | Ident _ | Index _ | Field _ ->
                   advance st;
                   let value = parse_expr st in
-                  expect_sym st Sla_lexer.Semicolon "';'";
-                  stmts :=
-                    { sdesc = Place_assign (e, op, value);
-                      sspan = e.espan } :: !stmts;
+                  (match op with
+                   | Some _ ->
+                       expect_sym st Sla_lexer.Semicolon "';'";
+                       stmts :=
+                         { sdesc = Place_assign (e, op, value);
+                           sspan = e.espan } :: !stmts
+                   | None ->
+                       (* unit 17: right-associative plain-= chains
+                          (a = b = value) desugar to a block that
+                          evaluates the value once into __chain<pos>
+                          and assigns right-to-left, mirroring the
+                          referee parser. *)
+                       let targets = ref [ e ] in
+                       let value = ref value in
+                       while kind st = Sla_lexer.Symbol Sla_lexer.Equal do
+                         (match (!value).edesc with
+                          | Ident _ | Index _ | Field _ -> ()
+                          | _ ->
+                              err st
+                                "assignment target must be a variable, \
+                                 a field path, or an array index in \
+                                 sla unit 7");
+                         targets := !value :: !targets;
+                         advance st;
+                         value := parse_expr st
+                       done;
+                       expect_sym st Sla_lexer.Semicolon "';'";
+                       (match !targets with
+                        | [ _ ] ->
+                            stmts :=
+                              { sdesc = Place_assign (e, op, !value);
+                                sspan = e.espan } :: !stmts
+                        | _ ->
+                            let tmp =
+                              Printf.sprintf "__chain%d" st.pos
+                            in
+                            let tmp_expr =
+                              { edesc = Ident tmp; espan = e.espan }
+                            in
+                            let assigns =
+                              List.map
+                                (fun t ->
+                                  { sdesc =
+                                      Place_assign (t, None, tmp_expr);
+                                    sspan = t.espan })
+                                !targets
+                            in
+                            let chain_block =
+                              { stmts =
+                                  { sdesc = Let (tmp, None, !value);
+                                    sspan = e.espan } :: assigns;
+                                tail = None }
+                            in
+                            stmts :=
+                              { sdesc = Block_stmt chain_block;
+                                sspan = e.espan } :: !stmts));
                   loop ()
               | _ ->
                   err st

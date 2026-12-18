@@ -87,9 +87,12 @@ type enum_layout = {
 (* A top-level [const] value (unit 8): integer constants keep
    their wrapped [int64] bits, bool/string constants their
    literal value. *)
+type const_scalar =
+  [ `Int of int64 | `Bool of bool | `Str of string | `Float of float ]
+
 type const_value = {
   cv_ty : ty;
-  cv_val : [ `Int of int64 | `Bool of bool | `Str of string | `Float of float ];
+  cv_val : [ const_scalar | `Arr of const_scalar list ];
 }
 
 type ctx = {
@@ -128,6 +131,7 @@ type ctx = {
   str_durable : (string, bool) Hashtbl.t;
   mutable need_print_extern : bool;
   mutable need_str_eq_helper : bool;
+  mutable need_str_cmp_helper : bool;
   mutable need_print_i64 : bool;
   mutable need_print_u64 : bool;
   mutable need_print_bool : bool;
@@ -265,15 +269,19 @@ let check_lowerable_ty span ty =
           void/string parameters and returns)"
          (prim_name ty))
 
-(* Array element types in this subset: integers, bool, and f64.
-   String elements stay loudly rejected. *)
+(* Array element types in this subset: integers, bool, f64, and
+   strings (unit 17: a string element slot holds the ptr+len
+   pair, 16 bytes, like a string field). *)
 let check_array_elem span elem =
-  if not (is_integer_ty elem || is_float_ty elem || elem = Sa_types.I1)
+  if
+    not
+      (is_integer_ty elem || is_float_ty elem || elem = Sa_types.I1
+       || elem = Sa_types.Ptr)
   then
     err span
       (Printf.sprintf
-         "arrays of '%s' are not in the sla unit 9 subset (integer/bool/\
-          float elements only)"
+         "arrays of '%s' are not in the sla unit 17 subset (integer/bool/\
+          float/string elements only)"
          (prim_name elem))
 
 let elem_stride elem =
@@ -281,6 +289,7 @@ let elem_stride elem =
   | Sa_types.I1 | Sa_types.I8 | Sa_types.U8 -> 1
   | Sa_types.I16 | Sa_types.U16 -> 2
   | Sa_types.I32 | Sa_types.U32 -> 4
+  | Sa_types.Ptr -> 16
   | _ -> 8
 
 (* ---- aggregate layouts (unit 7) ----
@@ -320,7 +329,8 @@ let scalar_size_align span ty : int * int =
              (prim_name t))
   | Array_ty (elem, n) ->
       check_array_elem span elem;
-      (n * elem_stride elem, elem_stride elem)
+      (n * elem_stride elem,
+       if elem = Sa_types.Ptr then 8 else elem_stride elem)
   | Vec_ty _ ->
       err span
         "Vec fields are not in the sla unit 8 subset (a Vec \
@@ -1046,6 +1056,68 @@ let build_consts ctx (prog : program) =
                        unit 9 subset (integer/bool/string/float \
                        consts)"
                       (prim_name t))
+             | Array_ty (elem, n) ->
+                 check_array_elem cd.cspan elem;
+                 let eval_elem (el : expr) : const_scalar =
+                   if is_integer_ty elem then
+                     `Int (eval_const_int ctx elem el)
+                   else if elem = Sa_types.I1 then
+                     `Bool (eval_const_bool ctx el)
+                   else if elem = Sa_types.Ptr then
+                     `Str (eval_const_str ctx el)
+                   else if is_float_ty elem then
+                     `Float (eval_const_float ctx el)
+                   else
+                     err el.espan
+                       (Printf.sprintf
+                          "const array elements of type '%s' are \
+                           not in the sla unit 17 subset"
+                          (prim_name elem))
+                 in
+                 let elems =
+                   match cd.cvalue.edesc with
+                   | Array_lit els ->
+                       if List.length els <> n then
+                         err cd.cvalue.espan
+                           (Printf.sprintf
+                              "const array literal has %d element(s) \
+                               but the declared type is %s"
+                              (List.length els) (ty_name cd.cty));
+                       List.map eval_elem els
+                   | Array_repeat (v, m) ->
+                       if m <> n then
+                         err cd.cvalue.espan
+                           (Printf.sprintf
+                              "const array repeat has %d element(s) \
+                               but the declared type is %s"
+                              m (ty_name cd.cty));
+                       let x = eval_elem v in
+                       List.init n (fun _ -> x)
+                   | Ident other ->
+                       (match
+                          (const_lookup ctx cd.cvalue.espan other).cv_val
+                        with
+                        | `Arr els ->
+                            if List.length els <> n then
+                              err cd.cvalue.espan
+                                (Printf.sprintf
+                                   "const '%s' has %d element(s) but \
+                                    the declared type is %s"
+                                   other (List.length els)
+                                   (ty_name cd.cty));
+                            els
+                        | _ ->
+                            err cd.cvalue.espan
+                              (Printf.sprintf
+                                 "const '%s' is not an array const"
+                                 other))
+                   | _ ->
+                       err cd.cvalue.espan
+                         "array const values in sla unit 17 are \
+                          array literals, repeats, or earlier \
+                          array consts"
+                 in
+                 { cv_ty = cd.cty; cv_val = `Arr elems }
              | _ ->
                  err cd.cspan
                    (Printf.sprintf
@@ -1085,6 +1157,72 @@ let const_operand ctx _span _name (cv : const_value) : operand * ty =
   | `Bool b -> (Imm (if b then "1" else "0"), Prim Sa_types.I1)
   | `Str s -> (Imm (string_const ctx s), Prim Sa_types.Ptr)
   | `Float f -> (Imm (float_text f), Prim Sa_types.F64)
+  | `Arr elems ->
+      (* Array const (unit 17): materialise a fresh home at
+         each use, like an array literal, so callers get
+         value semantics and the const itself stays
+         immutable (writes go to the copy, never back). *)
+      (match cv.cv_ty with
+       | Array_ty (elem, n) ->
+           let home = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = stack_alloc %d" home
+                (max 1 (n * elem_stride elem)));
+           List.iteri
+             (fun i (sc : const_scalar) ->
+                let off = i * elem_stride elem in
+                (match sc with
+                 | `Int v ->
+                     let text =
+                       if is_signed_ty elem || v >= 0L then
+                         Int64.to_string v
+                       else
+                         let buf = Buffer.create 20 in
+                         let rec go x =
+                           if x <> 0L then begin
+                             let d = Int64.unsigned_rem x 10L in
+                             go (Int64.unsigned_div x 10L);
+                             Buffer.add_char buf
+                               (Char.chr
+                                  (Char.code '0' + Int64.to_int d))
+                           end
+                         in
+                         go v;
+                         Buffer.contents buf
+                     in
+                     let text =
+                       match elem with
+                       | Sa_types.I8 | Sa_types.I16 | Sa_types.I32
+                       | Sa_types.U8 | Sa_types.U16 | Sa_types.U32 ->
+                           let r = fresh_reg ctx in
+                           emit ctx
+                             (Printf.sprintf "%s = trunc %s as %s" r
+                                text (prim_name elem));
+                           r
+                       | _ -> text
+                     in
+                     emit ctx
+                       (Printf.sprintf "store %s+%d, %s as %s" home
+                          off text (prim_name elem))
+                 | `Bool b ->
+                     emit ctx
+                       (Printf.sprintf "store %s+%d, %s as i1" home
+                          off (if b then "1" else "0"))
+                 | `Str s ->
+                     let text = string_const ctx s in
+                     emit ctx
+                       (Printf.sprintf "store %s+%d, %s as ptr" home
+                          off text);
+                     emit ctx
+                       (Printf.sprintf "store %s+%d, %d as u64" home
+                          (off + 8) (String.length s))
+                 | `Float f ->
+                     emit ctx
+                       (Printf.sprintf "store %s+%d, %s as %s" home
+                          off (float_text f) (prim_name elem))))
+             elems;
+           (Reg home, cv.cv_ty)
+       | _ -> err _span "internal: array const without array type")
 
 let wrap ctx span operand ty =
   match ty with
@@ -1777,6 +1915,19 @@ and string_operand ctx env (e : expr) : string * string =
            err e.espan
              "expected a string field (a struct field of type \
               ptr/string) in sla unit 7")
+  | Index _ ->
+      (* unit 17: a string array element read registers its
+         length in [str_lens] (see [lower_index_read]). *)
+      (match static_ty ctx env e with
+       | Some (Prim Sa_types.Ptr) ->
+           let (opnd, _ty) = lower_expr ctx env ~expected:None e in
+           let text = operand_text opnd in
+           (match Hashtbl.find_opt ctx.str_lens text with
+            | Some len_text -> (text, len_text)
+            | None -> err e.espan "string array element lost its length")
+       | _ ->
+           err e.espan
+             "expected a string array element in sla unit 17")
   | Call _ | Apply _ | Method_call _ | Assoc_call _ | Binary (Add, _, _) ->
       (* Computed strings ([format(...)], templates desugared to
          [format], [+]-concatenation) and string-returning calls
@@ -1835,16 +1986,56 @@ and array_home ctx elem n =
   home
 
 and store_elem ctx span home elem i (opnd : operand) =
-  let v = wrap ctx span opnd elem in
-  emit ctx
-    (Printf.sprintf "store %s+%d, %s as %s" home (i * elem_stride elem)
-       (operand_text v) (prim_name elem))
+  match elem with
+  | Sa_types.Ptr ->
+      (* String element: store the ptr+len pair; a frame-local
+         buffer is copied to the heap first, like a string
+         field store, so an escaping array cannot dangle. *)
+      let text = operand_text opnd in
+      let len_text =
+        match Hashtbl.find_opt ctx.str_lens text with
+        | Some l -> l
+        | None ->
+            err span "string array element value lost its length"
+      in
+      let text =
+        if Hashtbl.find_opt ctx.str_durable text = Some true then text
+        else begin
+          let hb = fresh_reg ctx in
+          emit ctx (Printf.sprintf "%s = alloc %s" hb len_text);
+          copy_string_into ctx hb (text, len_text);
+          Hashtbl.replace ctx.str_durable hb true;
+          hb
+        end
+      in
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as ptr" home
+           (i * elem_stride elem) text);
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as u64" home
+           (i * elem_stride elem + 8) len_text)
+  | _ ->
+      let v = wrap ctx span opnd elem in
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as %s" home (i * elem_stride elem)
+           (operand_text v) (prim_name elem))
 
 and load_elem ctx home elem i =
   let r = fresh_reg ctx in
   emit ctx
     (Printf.sprintf "%s = load %s+%d as %s" r home (i * elem_stride elem)
        (prim_name elem));
+  (match elem with
+   | Sa_types.Ptr ->
+       let l = fresh_reg ctx in
+       emit ctx
+         (Printf.sprintf "%s = load %s+%d as u64" l home
+            (i * elem_stride elem + 8));
+       Hashtbl.replace ctx.str_lens r l;
+       (* Stored string elements are durable by construction
+          (consts, or heap-copied at store time). *)
+       Hashtbl.replace ctx.str_durable r true
+   | _ -> ());
   r
 
 (* Copy [n] elements from [src] home to [dst] home. *)
@@ -1925,13 +2116,32 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
 and lower_array_value ctx env (e : expr) : string * Sa_types.prim_type * int =
   match e.edesc with
   | Ident name ->
-      let (reg, ty, _pinned) = lookup_env e.espan env name in
-      (match ty with
-       | Array_ty (elem, n) -> (reg, elem, n)
-       | _ ->
-           err e.espan
-             (Printf.sprintf
-                "'%s' has type %s, not an array" name (ty_name ty)))
+      (match List.assoc_opt name env with
+       | None ->
+           (match Hashtbl.find_opt ctx.const_values name with
+            | Some ({ cv_val = `Arr _; _ } as cv) ->
+                let (opnd, ty) = const_operand ctx e.espan name cv in
+                (match ty with
+                 | Array_ty (elem, n) -> (operand_text opnd, elem, n)
+                 | _ ->
+                     err e.espan
+                       "internal: array const did not materialise")
+            | Some cv ->
+                err e.espan
+                  (Printf.sprintf
+                     "'%s' has type %s, not an array" name
+                     (ty_name cv.cv_ty))
+            | None ->
+                err e.espan
+                  (Printf.sprintf "undefined variable '%s'" name))
+       | Some (reg, ty, _pinned) ->
+           (match ty with
+            | Array_ty (elem, n) -> (reg, elem, n)
+            | _ ->
+                err e.espan
+                  (Printf.sprintf
+                     "'%s' has type %s, not an array" name
+                     (ty_name ty))))
   | Array_lit _ | Array_repeat _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:None e in
       (match ty with
@@ -2023,18 +2233,41 @@ and lower_index_read ctx env (e : expr) target idx : operand * ty =
       emit ctx
         (Printf.sprintf "%s = %s as %s" result (zero_text elem)
            (prim_name elem));
+      (* String elements (unit 17) carry a length slot beside
+         the pointer result; an out-of-bounds read yields the
+         empty string (ptr 0, len 0), like the numeric 0. *)
+      let len_result =
+        match elem with
+        | Sa_types.Ptr ->
+            let lr = fresh_reg ctx in
+            emit ctx (Printf.sprintf "%s = 0 as u64" lr);
+            Some lr
+        | _ -> None
+      in
       let (ptr, l_miss) = index_addr ctx env e home elem n idx in
       let v = fresh_reg ctx in
       emit ctx
         (Printf.sprintf "%s = load %s+0 as %s" v ptr (prim_name elem));
-      let cv = copy_operand ctx e.espan (Reg v) elem in
-      emit ctx (Printf.sprintf "%s = %s" result (operand_text cv));
+      (match len_result with
+       | Some lr ->
+           emit ctx (Printf.sprintf "%s = %s" result v);
+           let lv = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv ptr);
+           emit ctx (Printf.sprintf "%s = %s" lr lv)
+       | None ->
+           let cv = copy_operand ctx e.espan (Reg v) elem in
+           emit ctx (Printf.sprintf "%s = %s" result (operand_text cv)));
       let l_end = fresh_label ctx "IDX_END" in
       emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
       emit_label ctx l_miss;
       (* Out-of-bounds read yields 0 (referee demo 137_oob_zero):
          the result slot already holds 0. *)
       emit_label ctx l_end;
+      (match len_result with
+       | Some lr ->
+           Hashtbl.replace ctx.str_lens result lr;
+           Hashtbl.replace ctx.str_durable result true
+       | None -> ());
       (Reg result, Prim elem)
 
 (* ---- Vec (unit 8) ----
@@ -5147,6 +5380,43 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
         (Printf.sprintf "%s = %s %s, %s" r
            (match op with Eq -> "eq" | _ -> "ne") ha hb);
       (Reg r, Prim Sa_types.I1)
+  | Eq | Ne
+    when (match (static_ty ctx env a, static_ty ctx env b) with
+          | Some (Prim Sa_types.Ptr), Some (Prim Sa_types.Ptr) -> true
+          | _ -> false) ->
+      (* String equality stays with [str_eq] (referee caliber);
+         only the relational operators lower natively. *)
+      err e.espan
+        "string equality uses str_eq(a, b), not == or !="
+  | Lt | Le | Gt | Ge
+    when (match (static_ty ctx env a, static_ty ctx env b) with
+          | Some (Prim Sa_types.Ptr), Some (Prim Sa_types.Ptr) -> true
+          | _ -> false) ->
+      (* String comparisons (unit 17, demo 122): lexicographic
+         byte order, a proper prefix compares smaller.  Routed
+         through [__sla_str_cmp] (-1/0/1) against zero. *)
+      ctx.need_str_cmp_helper <- true;
+      let (ta, la) = string_operand ctx env a in
+      let (tb, lb) = string_operand ctx env b in
+      let c = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = call @__sla_str_cmp(%s, %s, %s, %s)" c
+           (borrow_text ta) la (borrow_text tb) lb);
+      let sa_op =
+        match op with
+        | Eq -> "eq" | Ne -> "ne" | Lt -> "slt" | Le -> "sle"
+        | Gt -> "sgt" | _ -> "sge"
+      in
+      let r = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = %s %s, 0" r sa_op c);
+      (Reg r, Prim Sa_types.I1)
+  | Eq | Ne | Lt | Le | Gt | Ge
+    when (match (static_ty ctx env a, static_ty ctx env b) with
+          | Some (Prim Sa_types.Ptr), _ | _, Some (Prim Sa_types.Ptr) ->
+              true
+          | _ -> false) ->
+      err e.espan
+        "cannot compare a string with a non-string operand"
   | Eq | Ne | Lt | Le | Gt | Ge ->
       let prim_of = function Some (Prim t) -> Some t | _ -> None in
       let float_cmp =
@@ -5194,8 +5464,8 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
         in
         if not (is_integer_ty ty || ty = Sa_types.I1) then
           err e.espan
-            "comparison operands must be integers, bools, or floats \
-             (compare strings with str_eq)";
+            "comparison operands must be integers, bools, floats, \
+             or strings";
         let (oa, ta) = lower_expr ctx env ~expected:(Some (Prim ty)) a in
         let (ob, tb) = lower_expr ctx env ~expected:(Some (Prim ty)) b in
         let (oa, ob, ty) =
@@ -6710,6 +6980,26 @@ and body_has_continue (b : block) : bool =
    out-of-bounds miss label from index steps (the caller emits
    the panic-87 write path there). *)
 and resolve_place ctx env (e : expr) : string * ty * string option =
+  (* A place rooted at a top-level const (unit 17 array
+     consts included) is not writable: consts are immutable,
+     and materialised copies must never be written back. *)
+  let rec check_root (x : expr) =
+    match x.edesc with
+    | Ident name ->
+        if
+          List.assoc_opt name env = None
+          && Hashtbl.mem ctx.const_values name
+        then
+          err e.espan
+            (Printf.sprintf
+               "cannot assign to const '%s' (top-level consts \
+                are immutable)"
+               name)
+    | Index (t, _) -> check_root t
+    | Field (b, _) -> check_root b
+    | _ -> ()
+  in
+  check_root e;
   match e.edesc with
   | Field (base, fname) ->
       (match static_ty ctx env base with
@@ -7934,6 +8224,7 @@ let lower_program (prog : program) : string =
     str_maxlen = Hashtbl.create 16;
     str_durable = Hashtbl.create 16;
       need_print_extern = false; need_str_eq_helper = false;
+      need_str_cmp_helper = false;
       need_print_i64 = false; need_print_u64 = false;
       need_print_bool = false; need_str_build = false;
       need_fmt_f64 = false; loops = [];
@@ -8022,6 +8313,39 @@ let lower_program (prog : program) : string =
       \    return 1\n\
        L_SEQ_NO:\n\
       \    return 0\n\n";
+  if ctx.need_str_cmp_helper then
+    Buffer.add_string head
+      "@__sla_str_cmp(&a: ptr, alen: u64, &b: ptr, blen: u64) -> i32:\n\
+       L_ENTRY:\n\
+      \    i = 0 as u64\n\
+       L_SCMP_HEAD:\n\
+      \    a_done = eq i, alen\n\
+      \    br a_done -> L_SCMP_AEND, L_SCMP_BCHK\n\
+       L_SCMP_BCHK:\n\
+      \    b_done = eq i, blen\n\
+      \    br b_done -> L_SCMP_GT, L_SCMP_BODY\n\
+       L_SCMP_AEND:\n\
+      \    b_done2 = eq i, blen\n\
+      \    br b_done2 -> L_SCMP_EQ, L_SCMP_LT\n\
+       L_SCMP_BODY:\n\
+      \    pa = ptr_add a, i\n\
+      \    ba = load pa+0 as u8\n\
+      \    !pa\n\
+      \    pb = ptr_add b, i\n\
+      \    bb = load pb+0 as u8\n\
+      \    !pb\n\
+      \    lt = ult ba, bb\n\
+      \    br lt -> L_SCMP_LT, L_SCMP_GCHK\n\
+       L_SCMP_GCHK:\n\
+      \    gt = ugt ba, bb\n\
+      \    i = add i, 1\n\
+      \    br gt -> L_SCMP_GT, L_SCMP_HEAD\n\
+       L_SCMP_LT:\n\
+      \    return -1\n\
+       L_SCMP_EQ:\n\
+      \    return 0\n\
+       L_SCMP_GT:\n\
+      \    return 1\n\n";
   if ctx.need_print_u64 then
     Buffer.add_string head
       (Printf.sprintf

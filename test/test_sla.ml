@@ -757,9 +757,11 @@ let test_unit5 () =
     "fn main() -> i32 { let a: [f64; 2] = [1.5, 2.5]; \
      if a[0] + a[1] == 4.0 { return 4; }; return 0; }"
     4;
-  expect_sla_error "reject string array"
-    "fn main() -> i32 { let a = [\"x\", \"y\"]; return 0; }"
-    "arrays of";
+  (* unit 17 flipped this: string arrays are supported now. *)
+  expect_run "string array literal"
+    "fn main() -> i32 { let a = [\"x\", \"y\"]; \
+     let r = 0; if str_eq(a[1], \"y\") { r = 1; }; return r; }"
+    1;
   expect_sla_error "reject index non-array"
     "fn main() -> i32 { let x = 5; return x[0]; }"
     "not an array";
@@ -3081,6 +3083,136 @@ let test_unit16 () =
     "fn main() -> i32 { let x: i8 = 200; return 0; }"
     "does not fit in i8"
 
+let test_unit17 () =
+  expect_run "bit compound assign or and"
+    "fn main() -> i32 { let x: i32 = 10; x += 5; x -= 3; x *= 2; \
+     x /= 4; x %= 5; x |= 2; if x != 3 { panic(3106); }; \
+     x &= 1; return x; }"
+    1;
+  expect_run "bit compound assign places"
+    "fn main() -> i32 { let a = [8, 0]; a[0] |= 3; a[0] &= 9; \
+     return a[0]; }"
+    9;
+  expect_sla_error "reject float bit compound assign"
+    "fn main() -> i32 { let x: f64 = 1.5; x |= 2; return 0; }"
+    "bitwise operations need integer operands";
+  expect_sla_error "reject bool bit compound assign"
+    "fn main() -> i32 { let b = true; b |= false; return 0; }"
+    "compound assignment needs an integer or float";
+  expect_run "chain assign two targets"
+    "fn main() -> i32 { let a = 0; let b = 0; a = b = 5; \
+     return a * 10 + b; }"
+    55;
+  expect_run "chain assign three targets"
+    "fn main() -> i32 { let a = 0; let b = 0; let c = 0; \
+     a = b = c = 9; return a * 100 + b * 10 + c; }"
+    999;
+  expect_run "chain assign evaluates value once"
+    "fn main() -> i32 { let a = 0; let b = 0; a = b = b + 1; \
+     return a * 10 + b; }"
+    11;
+  expect_run "chain assign index target"
+    "fn main() -> i32 { let a = [0, 0]; let b = 0; a[0] = b = 7; \
+     return a[0] * 10 + b; }"
+    77;
+  expect_sla_error "reject chain assign non-place target"
+    "fn main() -> i32 { let a = 0; a = 5 = 3; return a; }"
+    "assignment target must be";
+  expect_sla_error "reject chain assign compound op"
+    "fn main() -> i32 { let a = 0; let b = 0; a = b += 1; return a; }"
+    "expected ';'";
+  expect_run "string array elements"
+    "fn main() -> i32 { let f = [\"ab\", \"cd\"]; \
+     let r = 0; if str_eq(f[0], \"ab\") { r = 1; }; \
+     if str_eq(f[1], \"cd\") { r = r + 10; }; \
+     return r * 10 + len(f); }"
+    112;
+  expect_run "string array element assign"
+    "fn main() -> i32 { let f = [\"ab\", \"cd\"]; f[1] = \"xyz\"; \
+     let r = 0; if str_eq(f[1], \"xyz\") { r = 1; }; \
+     if str_eq(f[0], \"ab\") { r = r + 2; }; return r; }"
+    3;
+  expect_run "string array from vars"
+    "fn main() -> i32 { let a = \"he\"; let f = [a, \"llo\"]; \
+     let r = 0; if str_eq(f[0], \"he\") { r = 1; }; \
+     if str_eq(f[1], \"llo\") { r = r + 2; }; return r; }"
+    3;
+  expect_run "string array copy"
+    "fn main() -> i32 { let f = [\"ab\", \"cd\"]; let g = f; \
+     g[0] = \"zz\"; let r = 0; \
+     if str_eq(f[0], \"ab\") { r = 1; }; \
+     if str_eq(g[0], \"zz\") { r = r + 2; }; return r; }"
+    3;
+  expect_run "string array oob read empty"
+    "fn main() -> i32 { let f = [\"ab\", \"cd\"]; \
+     let r = 0; if str_eq(f[5], \"\") { r = 1; }; return r; }"
+    1;
+  expect_sla_error "reject vec of strings still"
+    "fn main() -> i32 { let v: Vec<string> = Vec::new(); return 0; }"
+    "Vec<string>";
+  (* unit 17: top-level const arrays (demo 136). *)
+  expect_run "top const array cross fn"
+    "const SCORES: [i32; 3] = [10, 20, 30]; \
+     fn total() -> i32 { return SCORES[0] + SCORES[1] + SCORES[2] \
+     + len(SCORES); } \
+     fn main() -> i32 { return total(); }"
+    63;
+  expect_run "top const array copy mutable"
+    "const A: [i32; 2] = [7, 8]; \
+     fn main() -> i32 { let b = A; b[0] = 1; \
+     return A[0] * 100 + b[0] * 10 + b[1]; }"
+    718;
+  expect_run "top const array repeat and exprs"
+    "const K: i32 = 5; const A: [i32; 3] = [K + 1; 3]; \
+     fn main() -> i32 { return A[0] + A[2] + len(A); }"
+    15;
+  expect_run "top const string array"
+    "const W: [string; 2] = [\"ab\", \"cd\"]; \
+     fn main() -> i32 { let r = 0; \
+     if str_eq(W[1], \"cd\") { r = 1; }; return r + len(W); }"
+    3;
+  expect_sla_error "reject const array element assign"
+    "const A: [i32; 2] = [1, 2]; \
+     fn main() -> i32 { A[0] = 9; return A[0]; }"
+    "cannot assign to const";
+  expect_sla_error "reject const array length mismatch"
+    "const A: [i32; 3] = [1, 2]; fn main() -> i32 { return A[0]; }"
+    "element(s)";
+  expect_run "string relational literals"
+    "fn main() -> i32 { let r = 0; \
+     if \"ab\" < \"abc\" { r = r + 1; }; \
+     if \"abc\" > \"ab\" { r = r + 2; }; \
+     if \"x\" < \"y\" { r = r + 4; }; \
+     if \"y\" > \"x\" { r = r + 8; }; return r; }"
+    15;
+  expect_run "string relational equal and bounds"
+    "fn main() -> i32 { let r = 0; \
+     if \"ab\" < \"ab\" { r = r + 100; }; \
+     if \"ab\" <= \"ab\" { r = r + 1; }; \
+     if \"ab\" >= \"ab\" { r = r + 2; }; \
+     if \"b\" >= \"a\" { r = r + 4; }; \
+     if \"a\" <= \"b\" { r = r + 8; }; return r; }"
+    15;
+  expect_run "string relational vars"
+    "fn main() -> i32 { let s = \"mid\"; let r = 0; \
+     if s > \"abc\" { r = r + 1; }; \
+     if s < \"zzz\" { r = r + 2; }; \
+     if s <= \"mid\" { r = r + 4; }; \
+     if s >= \"mid\" { r = r + 8; }; return r; }"
+    15;
+  expect_run "string relational empty prefix"
+    "fn main() -> i32 { let r = 0; \
+     if \"\" < \"a\" { r = r + 1; }; \
+     if \"a\" > \"\" { r = r + 2; }; \
+     if \"\" <= \"\" { r = r + 4; }; return r; }"
+    7;
+  expect_sla_error "reject string relational eq operator"
+    "fn main() -> i32 { if \"ab\" == \"ab\" { return 1; }; return 0; }"
+    "str_eq";
+  expect_sla_error "reject string compare non-string"
+    "fn main() -> i32 { if \"ab\" < 3 { return 1; }; return 0; }"
+    "non-string"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -3101,5 +3233,6 @@ let () =
       test_unit13 ();
       test_unit14 ();
       test_unit16 ();
+      test_unit17 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1
