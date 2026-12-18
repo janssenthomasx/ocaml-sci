@@ -333,8 +333,12 @@ let cache_key opts flags path =
           || (c >= '0' && c <= '9') || c = '_'
         in
         let rec scan i =
-          if i + 4 <= n then
-            if String.sub content i 4 = "ENV!" then begin
+          (* Jump to the next 'E' candidate; byte-compare, no
+             per-byte substring allocation. *)
+          match String.index_from_opt content i 'E' with
+          | Some i when i + 4 <= n ->
+            if content.[i + 1] = 'N' && content.[i + 2] = 'V'
+               && content.[i + 3] = '!' then begin
               let j = ref (i + 4) in
               let skip_ws () =
                 while !j < n && (content.[!j] = ' ' || content.[!j] = '\t')
@@ -361,18 +365,25 @@ let cache_key opts flags path =
               scan (i + 4)
             end
             else scan (i + 1)
+          | _ -> ()
         in
         scan 0;
         if !ok then Some !keys else None
       in
       (try
-         let deps = Flattener.dependency_closure path in
+         (* Manifest carries the content the closure scan already
+            read; only unscanned INCLUDE_STR!/BYTES! targets are
+            read here.  Dep order and digests are unchanged, so
+            the key is byte-identical. *)
+         let deps = Flattener.dependency_manifest path in
          let parts = ref [] in
          let bypass = ref false in
          let keys = ref [] in
          List.iter
-           (fun dep ->
-              let content = read_file dep in
+           (fun (dep, scanned) ->
+              let content =
+                match scanned with Some c -> c | None -> read_file dep
+              in
               (match env_keys content with
                | Some ks -> keys := ks @ !keys
                | None -> bypass := true);
@@ -457,26 +468,26 @@ let do_build_asm opts flags pos =
        | None -> ());
       let t0 = Unix.gettimeofday () in
       let hits = ref 0 and misses = ref 0 in
-      let build_one path =
-        match cache_key opts flags path with
+      let out_path path =
+        match opt_value opts "out-dir" with
+        | Some dir -> Filename.concat dir (Filename.basename (replace_extension path ".s"))
+        | None -> replace_extension path ".s"
+      in
+      (* The key is computed exactly once per file, in the parent,
+         and threaded through: hits copy here, misses carry the
+         key into build_one (fork children inherit it), so neither
+         path pays the closure scan + digest a second time. *)
+      let build_one path cache =
+        match cache with
         | Some key when Sys.file_exists key ->
-            let out =
-              match opt_value opts "out-dir" with
-              | Some dir -> Filename.concat dir (Filename.basename (replace_extension path ".s"))
-              | None -> replace_extension path ".s"
-            in
-            write_file out (read_file key);
+            write_file (out_path path) (read_file key);
             incr hits;
             0
         | cache ->
             let code = do_build_asm_one opts flags path in
             (match cache with
              | Some key when code = 0 ->
-                 let out =
-                   match opt_value opts "out-dir" with
-                   | Some dir -> Filename.concat dir (Filename.basename (replace_extension path ".s"))
-                   | None -> replace_extension path ".s"
-                 in
+                 let out = out_path path in
                  (try
                     let tmp =
                       Printf.sprintf "%s.tmp%d" key (Unix.getpid ())
@@ -492,17 +503,20 @@ let do_build_asm opts flags pos =
          under the fork pool *)
       let total_files = List.length files in
       let files =
-        List.filter
+        List.filter_map
           (fun f ->
-             match cache_key opts flags f with
+             let cache = cache_key opts flags f in
+             match cache with
              | Some key when Sys.file_exists key ->
-                 ignore (build_one f); false
-             | _ -> true)
+                 ignore (build_one f cache); None
+             | _ -> Some (f, cache))
           files
       in
       misses := List.length files;
       if jobs <= 1 then
-        List.iter (fun f -> if build_one f <> 0 then incr failures) files
+        List.iter
+          (fun (f, cache) -> if build_one f cache <> 0 then incr failures)
+          files
       else begin
         let pending = ref files in
         let running = ref [] in
@@ -513,11 +527,11 @@ let do_build_asm opts flags pos =
         in
         while !pending <> [] || !running <> [] do
           while !pending <> [] && List.length !running < jobs do
-            let f = List.hd !pending in
+            let (f, cache) = List.hd !pending in
             pending := List.tl !pending;
             match Unix.fork () with
             | 0 ->
-                let code = (try build_one f with _ -> 1) in
+                let code = (try build_one f cache with _ -> 1) in
                 flush stdout; flush stderr;
                 Unix._exit code
             | pid -> running := pid :: !running

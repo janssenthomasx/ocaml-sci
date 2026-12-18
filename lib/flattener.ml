@@ -2947,7 +2947,12 @@ let parse_file ?(extra_paths = []) path =
    and bypass.  Resolution is recomputed on every call, so a
    newly appearing sidecar or a closer INCLUDE ancestor changes
    the closure and rekeys without negative probes in the key. *)
-let dependency_closure ?(extra_paths = []) path =
+(* Same closure, plus the content of every file the INCLUDE scan
+   already read, so cache-key computation does not re-read each
+   dependency.  INCLUDE_STR!/INCLUDE_BYTES! targets are in the
+   closure but are not scanned, so their content is None and the
+   caller reads them itself. *)
+let dependency_manifest ?(extra_paths = []) path =
   let ctx0 =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
@@ -2977,6 +2982,7 @@ let dependency_closure ?(extra_paths = []) path =
     end
   in
   let scanned = Hashtbl.create 8 in
+  let contents = Hashtbl.create 8 in
   let worklist = ref (Hashtbl.fold (fun k _ acc -> k :: acc) ctx0.seen []) in
   while !worklist <> [] do
     let file = List.hd !worklist in
@@ -2988,36 +2994,63 @@ let dependency_closure ?(extra_paths = []) path =
         let c = Util.read_channel_capped ic file in
         close_in ic; c
       in
+      Hashtbl.replace contents file content;
       let n = String.length content in
       (* INCLUDE inside a [MACRO] body resolves relative to the
          caller file at expansion, not this file, so a static
          scan cannot key it: bypass. *)
       let macro_depth = ref 0 in
+      (* Byte-compare prefix test, no substring allocation; the
+         scan jumps straight to the next '[' or 'I' candidate
+         instead of probing every byte.  Match order and advance
+         steps are exactly the old per-byte scan's. *)
+      let has_prefix i pat =
+        let m = String.length pat in
+        if i + m > n then false
+        else begin
+          let rec go j =
+            j = m || (content.[i + j] = pat.[j] && go (j + 1))
+          in
+          go 0
+        end
+      in
       let rec scan i =
-        if i + 8 <= n then begin
-          if String.sub content i 7 = "[MACRO]" then begin
-            incr macro_depth; scan (i + 7)
+        if i < n then begin
+          let next =
+            match String.index_from_opt content i '[',
+                  String.index_from_opt content i 'I' with
+            | Some a, Some b -> min a b
+            | Some a, None -> a
+            | None, Some b -> b
+            | None, None -> n
+          in
+          if next >= n then ()
+          else if content.[next] = '[' then begin
+            if has_prefix next "[MACRO]" then begin
+              incr macro_depth; scan (next + 7)
+            end
+            else if has_prefix next "[END_MACRO]" then begin
+              if !macro_depth > 0 then decr macro_depth;
+              scan (next + 11)
+            end
+            else scan (next + 1)
           end
-          else if i + 11 <= n && String.sub content i 11 = "[END_MACRO]" then begin
-            if !macro_depth > 0 then decr macro_depth;
-            scan (i + 11)
-          end
-          else if String.sub content i 8 = "INCLUDE!" then begin
+          else if has_prefix next "INCLUDE!" then begin
             if !macro_depth > 0 then
               failwith "dependency_closure: INCLUDE in macro body";
-            handle i true; scan (i + 8)
+            handle next true; scan (next + 8)
           end
-          else if i + 12 <= n && String.sub content i 12 = "INCLUDE_STR!" then begin
+          else if has_prefix next "INCLUDE_STR!" then begin
             if !macro_depth > 0 then
               failwith "dependency_closure: INCLUDE_STR in macro body";
-            handle i false; scan (i + 12)
+            handle next false; scan (next + 12)
           end
-          else if i + 14 <= n && String.sub content i 14 = "INCLUDE_BYTES!" then begin
+          else if has_prefix next "INCLUDE_BYTES!" then begin
             if !macro_depth > 0 then
               failwith "dependency_closure: INCLUDE_BYTES in macro body";
-            handle i false; scan (i + 14)
+            handle next false; scan (next + 14)
           end
-          else scan (i + 1)
+          else scan (next + 1)
         end
       and handle i is_sa =
         match String.index_from_opt content i '"' with
@@ -3049,6 +3082,10 @@ let dependency_closure ?(extra_paths = []) path =
   done;
   Hashtbl.fold (fun k _ acc -> k :: acc) ctx0.seen []
   |> List.sort String.compare
+  |> List.map (fun k -> (k, Hashtbl.find_opt contents k))
+
+let dependency_closure ?(extra_paths = []) path =
+  dependency_manifest ~extra_paths path |> List.map fst
 
 let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
   let raw_lines = Util.split_on_char '\n' source in
