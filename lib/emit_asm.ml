@@ -112,12 +112,16 @@ type fnctx = {
      Invalidated at labels (join points) and after calls that do
      not store a result; see emit_function. *)
   mutable rax_cache : string option;
+  (* precomputed "[rbp<off>]" per slot and sanitized label prefix:
+     slot/label strings are built once per function instead of per
+     instruction (compile-time hot path) *)
+  slot_strs : (string, string) Hashtbl.t;
+  label_prefix : string;
 }
 
 let fresh_label ctx hint =
   ctx.tmp_counter <- ctx.tmp_counter + 1;
-  ".L" ^ sanitize ctx.fsig.fname ^ "_" ^ hint ^ "_"
-  ^ string_of_int ctx.tmp_counter
+  ctx.label_prefix ^ hint ^ "_" ^ string_of_int ctx.tmp_counter
 
 let emit ctx s = Buffer.add_string ctx.buf s; Buffer.add_char ctx.buf '\n'
 
@@ -150,7 +154,10 @@ let slot_offset ctx name =
       emit2 ctx "    # WARNING: unallocated slot for " (name);
       0
 
-let slot_op ctx name = "[rbp" ^ string_of_int (slot_offset ctx name) ^ "]"
+let slot_op ctx name =
+  match Hashtbl.find_opt ctx.slot_strs name with
+  | Some s -> s
+  | None -> "[rbp" ^ string_of_int (slot_offset ctx name) ^ "]"
 let status_slot_name r = r ^ "\000status"
 
 let text_label ctx s =
@@ -162,11 +169,12 @@ let text_label ctx s =
       l
 
 let emit_mov_slot ctx reg name =
+  let slot = slot_op ctx name in
   Buffer.add_string ctx.buf "    mov ";
   Buffer.add_string ctx.buf reg;
-  Buffer.add_string ctx.buf ", [rbp";
-  Buffer.add_string ctx.buf (string_of_int (slot_offset ctx name));
-  Buffer.add_string ctx.buf "]\n"
+  Buffer.add_string ctx.buf ", ";
+  Buffer.add_string ctx.buf slot;
+  Buffer.add_char ctx.buf '\n'
 
 let emit_mov_imm ctx reg n =
   Buffer.add_string ctx.buf "    mov ";
@@ -210,9 +218,10 @@ let load_op ctx reg operand =
 let store_op ctx reg dst =
   if reg = "rax" then ctx.rax_cache <- Some dst
   else if ctx.rax_cache = Some dst then ctx.rax_cache <- None;
-  Buffer.add_string ctx.buf "    mov [rbp";
-  Buffer.add_string ctx.buf (string_of_int (slot_offset ctx dst));
-  Buffer.add_string ctx.buf "], ";
+  let slot = slot_op ctx dst in
+  Buffer.add_string ctx.buf "    mov ";
+  Buffer.add_string ctx.buf slot;
+  Buffer.add_string ctx.buf ", ";
   Buffer.add_string ctx.buf reg;
   Buffer.add_char ctx.buf '\n'
 
@@ -250,8 +259,7 @@ let mask_imm_of_bits bits =
 
 let needs_truncation ty bits = prim_type_bits ty < bits
 
-let local_label ctx name =
-  Printf.sprintf ".L%s_%s" (sanitize ctx.fsig.fname) (sanitize name)
+let local_label ctx name = ctx.label_prefix ^ sanitize name
 
 let ret_label ctx = local_label ctx "ret"
 
@@ -271,21 +279,44 @@ let reg_low reg = function
   | _ -> reg
 
 let emit_extend ctx reg = function
-  | I8 -> emit ctx (Printf.sprintf "    shl %s, 56" reg);
-          emit ctx (Printf.sprintf "    sar %s, 56" reg)
-  | I1 | U8 -> emit ctx (Printf.sprintf "    and %s, 255" reg)
-  | I16 -> emit ctx (Printf.sprintf "    shl %s, 48" reg);
-           emit ctx (Printf.sprintf "    sar %s, 48" reg)
-  | U16 -> emit ctx (Printf.sprintf "    and %s, 65535" reg)
-  | I32 -> emit ctx (Printf.sprintf "    movsxd %s, %s" reg (reg_low reg I32))
-  | U32 -> emit ctx (Printf.sprintf "    mov %s, %s" (reg_low reg U32) (reg_low reg U32))
+  | I8 -> emit3 ctx "    shl " reg ", 56";
+          emit3 ctx "    sar " reg ", 56"
+  | I1 | U8 -> emit3 ctx "    and " reg ", 255"
+  | I16 -> emit3 ctx "    shl " reg ", 48";
+           emit3 ctx "    sar " reg ", 48"
+  | U16 -> emit3 ctx "    and " reg ", 65535"
+  | I32 -> emit4 ctx "    movsxd " reg ", " (reg_low reg I32)
+  | U32 ->
+      let low = reg_low reg U32 in
+      emit4 ctx "    mov " low ", " low
   | _ -> ()
 
 let mem_ref addr_reg offset =
   let off = Int64.to_int offset in
-  if off = 0 then Printf.sprintf "[%s]" addr_reg
-  else if off > 0 then Printf.sprintf "[%s + %d]" addr_reg off
-  else Printf.sprintf "[%s - %d]" addr_reg (-off)
+  if off = 0 then "[" ^ addr_reg ^ "]"
+  else if off > 0 then "[" ^ addr_reg ^ " + " ^ string_of_int off ^ "]"
+  else "[" ^ addr_reg ^ " - " ^ string_of_int (-off) ^ "]"
+
+(* write "[addr + off]" fragments straight into the buffer *)
+let add_mem_ref ctx addr_reg offset =
+  let off = Int64.to_int offset in
+  Buffer.add_char ctx.buf '[';
+  Buffer.add_string ctx.buf addr_reg;
+  if off > 0 then begin
+    Buffer.add_string ctx.buf " + ";
+    Buffer.add_string ctx.buf (string_of_int off)
+  end else if off < 0 then begin
+    Buffer.add_string ctx.buf " - ";
+    Buffer.add_string ctx.buf (string_of_int (-off))
+  end;
+  Buffer.add_char ctx.buf ']'
+
+let emit_load_mem ctx mnemonic ty offset =
+  Buffer.add_string ctx.buf mnemonic;
+  Buffer.add_string ctx.buf (width_suffix ty);
+  Buffer.add_char ctx.buf ' ';
+  add_mem_ref ctx "rax" offset;
+  Buffer.add_char ctx.buf '\n'
 
 let emit_load ctx dst ty base offset =
   if Hashtbl.mem ctx.fallible_regs base && offset = 0L then begin
@@ -297,20 +328,20 @@ let emit_load ctx dst ty base offset =
   end else begin
   load_op ctx "rax" (Reg base);
   (match ty with
-   | I8 -> emit ctx (Printf.sprintf "    movsx rax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
-   | U8 | I1 -> emit ctx (Printf.sprintf "    movzx rax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
-   | I16 -> emit ctx (Printf.sprintf "    movsx rax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
-   | U16 -> emit ctx (Printf.sprintf "    movzx rax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
-   | I32 -> emit ctx (Printf.sprintf "    movsx rax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
-   | U32 -> emit ctx (Printf.sprintf "    mov eax, %s %s" (width_suffix ty) (mem_ref "rax" offset))
+   | I8 | I16 | I32 -> emit_load_mem ctx "    movsx rax, " ty offset
+   | U8 | I1 | U16 -> emit_load_mem ctx "    movzx rax, " ty offset
+   | U32 -> emit_load_mem ctx "    mov eax, " ty offset
    | F32 ->
-       emit ctx (Printf.sprintf "    movss xmm0, %s %s" (width_suffix ty) (mem_ref "rax" offset));
+       emit_load_mem ctx "    movss xmm0, " ty offset;
        emit ctx "    cvtss2sd xmm0, xmm0";
        emit ctx "    movq rax, xmm0"
    | F64 ->
-       emit ctx (Printf.sprintf "    movsd xmm0, %s %s" (width_suffix ty) (mem_ref "rax" offset));
+       emit_load_mem ctx "    movsd xmm0, " ty offset;
        emit ctx "    movq rax, xmm0"
-   | _ -> emit ctx (Printf.sprintf "    mov rax, %s" (mem_ref "rax" offset)));
+   | _ ->
+       Buffer.add_string ctx.buf "    mov rax, ";
+       add_mem_ref ctx "rax" offset;
+       Buffer.add_char ctx.buf '\n');
   store_op ctx "rax" dst
   end
 
@@ -318,21 +349,24 @@ let emit_store ctx base offset value ty =
   let sty = match ty with Some t -> t | None -> U64 in
   load_op ctx "rcx" value;
   load_op ctx "rax" (Reg base);
+  let emit_store_mem mnemonic suffix =
+    Buffer.add_string ctx.buf mnemonic;
+    add_mem_ref ctx "rax" offset;
+    Buffer.add_string ctx.buf suffix;
+    Buffer.add_char ctx.buf '\n'
+  in
   (match sty with
    | F32 ->
        emit ctx "    movq xmm0, rcx";
        emit ctx "    cvtsd2ss xmm0, xmm0";
-       emit ctx (Printf.sprintf "    movss %s, xmm0" (mem_ref "rax" offset))
+       emit_store_mem "    movss " ", xmm0"
    | F64 ->
        emit ctx "    movq xmm0, rcx";
-       emit ctx (Printf.sprintf "    movsd %s, xmm0" (mem_ref "rax" offset))
-   | I1 | I8 | U8 ->
-       emit ctx (Printf.sprintf "    mov %s, cl" (mem_ref "rax" offset))
-   | I16 | U16 ->
-       emit ctx (Printf.sprintf "    mov %s, cx" (mem_ref "rax" offset))
-   | I32 | U32 ->
-       emit ctx (Printf.sprintf "    mov %s, ecx" (mem_ref "rax" offset))
-   | _ -> emit ctx (Printf.sprintf "    mov %s, rcx" (mem_ref "rax" offset)))
+       emit_store_mem "    movsd " ", xmm0"
+   | I1 | I8 | U8 -> emit_store_mem "    mov " ", cl"
+   | I16 | U16 -> emit_store_mem "    mov " ", cx"
+   | I32 | U32 -> emit_store_mem "    mov " ", ecx"
+   | _ -> emit_store_mem "    mov " ", rcx")
 
 let emit_op ctx dst op a b c target_ty =
   let lhs_ty =
@@ -356,7 +390,7 @@ let emit_op ctx dst op a b c target_ty =
           emit2 ctx "    mov rcx, " (Int64.to_string ((mask_imm t)));
           emit ctx "    and rax, rcx"
         end
-        else emit ctx (Printf.sprintf "    and rax, %Ld" (mask_imm t))
+        else emit2 ctx "    and rax, " (Int64.to_string (mask_imm t))
     | _ -> ()
   in
   let b_required () =
@@ -382,10 +416,10 @@ let emit_op ctx dst op a b c target_ty =
   let emit_and_mask reg k =
     let mask = Int64.sub (Int64.shift_left 1L k) 1L in
     if k < 32 then
-      emit ctx (Printf.sprintf "    and %s, %Ld" reg mask)
+      emit4 ctx "    and " reg ", " (Int64.to_string mask)
     else begin
       emit2 ctx "    mov rcx, " (Int64.to_string (mask));
-      emit ctx (Printf.sprintf "    and %s, rcx" reg)
+      emit3 ctx "    and " reg ", rcx"
     end
   in
   (match op with
@@ -400,18 +434,18 @@ let emit_op ctx dst op a b c target_ty =
         | Some n when op = Op_mul ->
             (match pow2_k n with
              | Some 0 -> ()
-             | Some k -> emit ctx (Printf.sprintf "    shl rax, %d" k)
+             | Some k -> emit2 ctx "    shl rax, " (string_of_int k)
              | None ->
                  if n = 0L then emit ctx "    xor eax, eax"
                  else if n = 3L then emit ctx "    lea rax, [rax + rax*2]"
                  else if n = 5L then emit ctx "    lea rax, [rax + rax*4]"
                  else if n = 9L then emit ctx "    lea rax, [rax + rax*8]"
-                 else emit ctx (Printf.sprintf "    imul rax, rax, %Ld" n))
+                 else emit2 ctx "    imul rax, rax, " (Int64.to_string n))
         | Some n ->
-            emit ctx (Printf.sprintf "    %s rax, %Ld" mnemonic n)
+            emit4 ctx "    " mnemonic " rax, " (Int64.to_string n)
         | None ->
             load_op ctx "rcx" (b_required ());
-            emit ctx (Printf.sprintf "    %s rax, rcx" mnemonic));
+            emit3 ctx "    " mnemonic " rax, rcx");
        trunc ();
        store_op ctx "rax" dst
    | Op_sdiv | Op_div | Op_udiv | Op_srem | Op_rem | Op_urem ->
@@ -428,7 +462,7 @@ let emit_op ctx dst op a b c target_ty =
             end
             else if use_unsigned then begin
               if is_rem then emit_and_mask "rax" k
-              else emit ctx (Printf.sprintf "    shr rax, %d" k)
+              else emit2 ctx "    shr rax, " (string_of_int k)
             end
             else if is_rem then begin
               (* Truncating remainder by 2^k: low k bits, minus 2^k
@@ -451,12 +485,14 @@ let emit_op ctx dst op a b c target_ty =
               emit ctx "    mov rcx, rax";
               emit ctx "    sar rcx, 63";
               if k < 32 then
-                emit ctx (Printf.sprintf "    and rcx, %Ld"
-                            (Int64.sub (Int64.shift_left 1L k) 1L))
+                emit2 ctx "    and rcx, "
+                  (Int64.to_string
+                     (Int64.sub (Int64.shift_left 1L k) 1L))
               else begin
                 (* rcx is sign mask here; use rdx for the wide mask *)
-                emit ctx (Printf.sprintf "    mov rdx, %Ld"
-                            (Int64.sub (Int64.shift_left 1L k) 1L));
+                emit2 ctx "    mov rdx, "
+                  (Int64.to_string
+                     (Int64.sub (Int64.shift_left 1L k) 1L));
                 emit ctx "    and rcx, rdx"
               end;
               emit ctx "    add rax, rcx";
@@ -506,7 +542,7 @@ let emit_op ctx dst op a b c target_ty =
            emit2 ctx "    mov rdx, " (Int64.to_string ((mask_imm lhs_ty)));
            emit ctx "    and rax, rdx"
          end
-         else emit ctx (Printf.sprintf "    and rax, %Ld" (mask_imm lhs_ty))
+         else emit2 ctx "    and rax, " (Int64.to_string (mask_imm lhs_ty))
        end;
        let mnemonic =
          match op with
@@ -516,20 +552,21 @@ let emit_op ctx dst op a b c target_ty =
          | _ -> "sar"
        in
        (match shift_imm with
-        | Some n -> emit ctx (Printf.sprintf "    %s rax, %d" mnemonic n)
-        | None -> emit ctx (Printf.sprintf "    %s rax, cl" mnemonic));
+        | Some n ->
+            emit4 ctx "    " mnemonic " rax, " (string_of_int n)
+        | None -> emit3 ctx "    " mnemonic " rax, cl");
        trunc ();
        store_op ctx "rax" dst
    | Op_eq | Op_ne | Op_slt | Op_sle | Op_sgt | Op_sge | Op_ult | Op_ule
    | Op_ugt | Op_uge | Op_gt | Op_lt ->
        load_op ctx "rax" a;
        (match imm32_opt (b_required ()) with
-        | Some n -> emit ctx (Printf.sprintf "    cmp rax, %Ld" n)
+        | Some n -> emit2 ctx "    cmp rax, " (Int64.to_string n)
         | None ->
             load_op ctx "rcx" (b_required ());
             emit ctx "    cmp rax, rcx");
        let cc = compare_cc op unsigned_lhs in
-       emit ctx (Printf.sprintf "    set%s al" cc);
+       emit3 ctx "    set" cc " al";
        emit ctx "    movzx rax, al";
        store_op ctx "rax" dst
    | Op_fadd | Op_fsub | Op_fmul | Op_fdiv ->
@@ -542,7 +579,7 @@ let emit_op ctx dst op a b c target_ty =
          | Op_fadd -> "addsd" | Op_fsub -> "subsd"
          | Op_fmul -> "mulsd" | _ -> "divsd"
        in
-       emit ctx (Printf.sprintf "    %s xmm0, xmm1" mnemonic);
+       emit3 ctx "    " mnemonic " xmm0, xmm1";
        emit ctx "    movq rax, xmm0";
        store_op ctx "rax" dst
    | Op_fneg ->
@@ -566,7 +603,7 @@ let emit_op ctx dst op a b c target_ty =
          | Op_fcmp_lt -> "b" | Op_fcmp_le -> "be"
          | Op_fcmp_gt -> "a" | _ -> "ae"
        in
-       emit ctx (Printf.sprintf "    set%s al" cc);
+       emit3 ctx "    set" cc " al";
        emit ctx "    movzx rax, al";
        store_op ctx "rax" dst
    | Op_trunc ->
@@ -588,7 +625,7 @@ let emit_op ctx dst op a b c target_ty =
            emit2 ctx "    mov rcx, " (Int64.to_string ((mask_imm_of_bits src_bits)));
            emit ctx "    and rax, rcx"
          end
-         else emit ctx (Printf.sprintf "    and rax, %Ld" (mask_imm_of_bits src_bits))
+         else emit2 ctx "    and rax, " (Int64.to_string (mask_imm_of_bits src_bits))
        end;
        store_op ctx "rax" dst
    | Op_sext ->
@@ -624,9 +661,9 @@ let emit_op ctx dst op a b c target_ty =
        emit ctx "    movq xmm1, rax";
        emit ctx "    addsd xmm0, xmm1";
        emit2 ctx "    jmp " (l_done);
-       emit ctx (Printf.sprintf "%s:" l_ok);
+       emit2 ctx l_ok ":";
        emit ctx "    cvtsi2sd xmm0, rax";
-       emit ctx (Printf.sprintf "%s:" l_done);
+       emit2 ctx l_done ":";
        emit ctx "    movq rax, xmm0";
        store_op ctx "rax" dst
    | Op_fptrunc ->
@@ -1013,13 +1050,21 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
   let buf =
     Buffer.create (max 4096 (min 1048576 ((hi - lo) * 40)))
   in
+  let slot_strs : (string, string) Hashtbl.t =
+    Hashtbl.create (max 32 (Hashtbl.length slots))
+  in
+  Hashtbl.iter
+    (fun name off ->
+       Hashtbl.replace slot_strs name
+         ("[rbp" ^ string_of_int off ^ "]"))
+    slots;
   let ctx =
-    { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None }
+    { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; slot_strs; label_prefix = ".L" ^ sanitize fsig.fname ^ "_" }
   in
   let label = fn_label fsig in
   emit2 ctx "    .globl " (label);
-  emit ctx (Printf.sprintf "    .type %s, @function" label);
-  emit ctx (Printf.sprintf "%s:" label);
+  emit3 ctx "    .type " label ", @function";
+  emit2 ctx label ":";
   emit ctx "    push rbp";
   emit ctx "    mov rbp, rsp";
   emit2 ctx "    sub rsp, " (string_of_int (frame_size));
@@ -1027,7 +1072,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
     (fun i p ->
        if i < 6 then store_op ctx arg_regs.(i) p.pname
        else begin
-         emit ctx (Printf.sprintf "    mov rax, [rbp + %d]" (16 + (i - 6) * 8));
+         emit3 ctx "    mov rax, [rbp + " (string_of_int (16 + (i - 6) * 8)) "]";
          store_op ctx "rax" p.pname
        end)
     fsig.params;
@@ -1052,12 +1097,12 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
   in
   let emit_cond_jump cc then_label else_label after =
     if next_label_mem after else_label then
-      emit ctx (Printf.sprintf "    j%s %s" cc (local_label ctx then_label))
+      emit4 ctx "    j" cc " " (local_label ctx then_label)
     else if next_label_mem after then_label then
-      emit ctx (Printf.sprintf "    j%s %s" (invert_cc cc)
-                  (local_label ctx else_label))
+      emit4 ctx "    j" (invert_cc cc) " "
+                  (local_label ctx else_label)
     else begin
-      emit ctx (Printf.sprintf "    j%s %s" cc (local_label ctx then_label));
+      emit4 ctx "    j" cc " " (local_label ctx then_label);
       emit2 ctx "    jmp " ((local_label ctx else_label))
     end
   in
@@ -1093,7 +1138,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
                in
                load_op ctx "rax" a;
                (match imm32_opt bv with
-                | Some n -> emit ctx (Printf.sprintf "    cmp rax, %Ld" n)
+                | Some n -> emit2 ctx "    cmp rax, " (Int64.to_string n)
                 | None ->
                     load_op ctx "rcx" bv;
                     emit ctx "    cmp rax, rcx");
@@ -1115,10 +1160,10 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
          store_op ctx "rax" dst;
          let l_done = fresh_label ctx "alloc_done" in
          emit2 ctx "    jmp " (l_done);
-         emit ctx (Printf.sprintf "%s:" l_fail);
+         emit2 ctx l_fail ":";
          emit ctx "    mov edi, 235";
          emit ctx (if ctx.object_mode then "    call sa_oom_die" else "    call .Lsa_oom_die");
-         emit ctx (Printf.sprintf "%s:" l_done)
+         emit2 ctx l_done ":"
      | Alloc { dst; size; stack = true; arena = _ } ->
          (match size with
           | Imm n | Imm_u n ->
@@ -1134,7 +1179,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
               let l_nz = fresh_label ctx "stk_nz" in
               emit2 ctx "    jnz " (l_nz);
               emit ctx "    mov eax, 16";
-              emit ctx (Printf.sprintf "%s:" l_nz);
+              emit2 ctx l_nz ":";
               emit ctx "    sub rsp, rax";
               emit ctx "    mov rax, rsp";
               store_op ctx "rax" dst)
@@ -1188,13 +1233,13 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
               store_op ctx "rcx" dst
           | Rmw_and | Rmw_or | Rmw_xor | Rmw_min | Rmw_max | Rmw_umin | Rmw_umax ->
               (match cty with
-               | I32 -> emit ctx (Printf.sprintf "    movsxd rax, dword ptr %s" addr)
-               | U32 -> emit ctx (Printf.sprintf "    mov eax, dword ptr %s" addr)
-               | I8 | I16 -> emit ctx (Printf.sprintf "    movsx rax, %s %s" (width_suffix cty) addr)
-               | I1 | U8 | U16 -> emit ctx (Printf.sprintf "    movzx rax, %s %s" (width_suffix cty) addr)
-               | _ -> emit ctx (Printf.sprintf "    mov rax, %s" addr));
+               | I32 -> emit2 ctx "    movsxd rax, dword ptr " addr
+               | U32 -> emit2 ctx "    mov eax, dword ptr " addr
+               | I8 | I16 -> emit4 ctx "    movsx rax, " (width_suffix cty) " " addr
+               | I1 | U8 | U16 -> emit4 ctx "    movzx rax, " (width_suffix cty) " " addr
+               | _ -> emit2 ctx "    mov rax, " addr);
               let l_loop = fresh_label ctx "rmw_cas" in
-              emit ctx (Printf.sprintf "%s:" l_loop);
+              emit2 ctx l_loop ":";
               emit_extend ctx "rax" cty;
               (match rmw_op with
                | Rmw_and -> emit ctx "    mov rdx, rax"; emit ctx "    and rdx, rcx"
@@ -1213,7 +1258,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
      | Fence _ -> emit ctx "    mfence"
      | Borrow { dst; src; _ } ->
          if find_const m src <> None then begin
-           emit ctx (Printf.sprintf "    lea rax, [rip + sa_const_%s]" (sanitize src));
+           emit3 ctx "    lea rax, [rip + sa_const_" (sanitize src) "]";
            store_op ctx "rax" dst
          end
          else begin
@@ -1232,14 +1277,14 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
             slot directly; mark it fallible like emit_call does so
             a later Return/Load status read sees it *)
          (let n = String.length dst in
-          if n > 7 && String.sub dst (n - 7) 7 = "\000status" then
+          if n > 7 && Util.ends_with dst "\000status" then
             Hashtbl.replace ctx.fallible_regs
               (String.sub dst 0 (n - 7)) true);
          (match imm32_opt src with
           | Some n ->
               if ctx.rax_cache = Some dst then ctx.rax_cache <- None;
-              emit ctx (Printf.sprintf "    mov qword ptr %s, %Ld"
-                          (slot_op ctx dst) n)
+              emit4 ctx "    mov qword ptr " (slot_op ctx dst) ", "
+                (Int64.to_string n)
           | None ->
               load_op ctx "rax" src;
               store_op ctx "rax" dst)
@@ -1248,7 +1293,8 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
      | Ptr_add { dst; base; off } ->
          load_op ctx "rax" (Reg base);
          (match imm32_opt off with
-          | Some n -> emit ctx (Printf.sprintf "    lea rax, [rax%+Ld]" n)
+          | Some n ->
+              emit4 ctx "    lea rax, [rax" (if n >= 0L then "+" else "") (Int64.to_string n) "]"
           | None ->
               load_op ctx "rcx" off;
               emit ctx "    add rax, rcx");
@@ -1257,10 +1303,10 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
          if not (next_label_mem (!i + 1) l) then
            emit2 ctx "    jmp " ((local_label ctx l))
      | Br { cond; then_label; else_label } ->
-         emit ctx (Printf.sprintf "    cmp qword ptr %s, 0" (slot_op ctx cond));
+         emit3 ctx "    cmp qword ptr " (slot_op ctx cond) ", 0";
          emit_cond_jump "ne" then_label else_label (!i + 1)
      | Br_null { reg; null_label; notnull_label } ->
-         emit ctx (Printf.sprintf "    cmp qword ptr %s, 0" (slot_op ctx reg));
+         emit3 ctx "    cmp qword ptr " (slot_op ctx reg) ", 0";
          emit_cond_jump "e" null_label notnull_label (!i + 1)
      | Call { dst; func; args } ->
          let callee = find_sig m func in
@@ -1270,7 +1316,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
            | None -> (false, I64)
          in
          let target_label =
-           match find_sig m func with
+           match callee with
            | Some cs when has_body cs -> fn_label cs
            | _ -> sanitize func
          in
@@ -1296,23 +1342,23 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
             with dst = src itself only for the status test; the value
             slot is left untouched *)
          let l_ok = fresh_label ctx "trybare_ok" in
-         emit ctx (Printf.sprintf "    cmp qword ptr %s, 0" (slot_op ctx (status_slot_name src)));
+         emit3 ctx "    cmp qword ptr " (slot_op ctx (status_slot_name src)) ", 0";
          emit2 ctx "    je " (l_ok);
          emit2 ctx "    mov rax, " ((slot_op ctx (status_slot_name src)));
          emit2 ctx "    mov rdx, " ((slot_op ctx src));
          emit2 ctx "    jmp " ((ret_label ctx));
-         emit ctx (Printf.sprintf "%s:" l_ok)
+         emit2 ctx l_ok ":"
      | Try_op { dst; src } ->
          let l_ok = fresh_label ctx "try_ok" in
-         emit ctx (Printf.sprintf "    cmp qword ptr %s, 0" (slot_op ctx (status_slot_name src)));
+         emit3 ctx "    cmp qword ptr " (slot_op ctx (status_slot_name src)) ", 0";
          emit2 ctx "    je " (l_ok);
          emit2 ctx "    mov rax, " ((slot_op ctx (status_slot_name src)));
          emit2 ctx "    mov rdx, " ((slot_op ctx src));
          emit2 ctx "    jmp " ((ret_label ctx));
-         emit ctx (Printf.sprintf "%s:" l_ok);
+         emit2 ctx l_ok ":";
          load_op ctx "rax" (Reg src);
          store_op ctx "rax" dst
-     | Early_return -> emit ctx (Printf.sprintf "    jmp %s" (ret_label ctx))
+     | Early_return -> emit2 ctx "    jmp " (ret_label ctx)
      | Panic code ->
          load_op ctx "rax" code;
          emit ctx "    and eax, 127";
@@ -1383,10 +1429,10 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
          emit ctx "    rep movsb";
          emit ctx "    cld";
          emit2 ctx "    jmp " (l_done);
-         emit ctx (Printf.sprintf "%s:" l_fwd);
+         emit2 ctx l_fwd ":";
          emit ctx "    cld";
          emit ctx "    rep movsb";
-         emit ctx (Printf.sprintf "%s:" l_done)
+         emit2 ctx l_done ":"
      | Memset { dst; val_byte; n } ->
          load_op ctx "rdi" dst;
          load_op ctx "rax" val_byte;
@@ -1401,7 +1447,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
      | Va_op _ -> emit_error "va_* instructions are not supported by the asm emitter"
      | Label l ->
          ctx.rax_cache <- None;
-         emit ctx (Printf.sprintf "%s:" (local_label ctx l))
+         emit3 ctx (local_label ctx l) ":" ""
      | Native text ->
          (* LLVM-style inline asm escape: an empty template is a no-op;
             anything else cannot be translated to GNU as and must fail
@@ -1425,7 +1471,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
     i := !i + 1
     end
   done;
-  emit ctx (Printf.sprintf "%s:" (ret_label ctx));
+  emit2 ctx (ret_label ctx) ":";
   emit ctx "    leave";
   emit ctx "    ret";
   Buffer.contents buf
