@@ -1407,895 +1407,536 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
   emit ctx "    ret";
   Buffer.contents buf
 
-let builtin_externs =
-  [ "sa_mysql_supported"; "sa_mysql_connect"; "sa_mysql_close"; "sa_mysql_ping"; "sa_mysql_query"; "sa_mysql_prepare"; "sa_mysql_stmt_bind_null"; "sa_mysql_stmt_bind_i64"; "sa_mysql_stmt_bind_u64"; "sa_mysql_stmt_bind_f64"; "sa_mysql_stmt_bind_bytes"; "sa_mysql_stmt_param_count"; "sa_mysql_stmt_execute"; "sa_mysql_stmt_close"; "sa_mysql_errno"; "sa_mysql_sqlstate"; "sa_mysql_error_message"; "sa_mysql_server_version"; "sa_mysql_connection_id"; "sa_mysql_result_free"; "sa_mysql_result_has_result_set"; "sa_mysql_result_column_count"; "sa_mysql_result_column_name"; "sa_mysql_result_column_type"; "sa_mysql_result_row_count"; "sa_mysql_result_next"; "sa_mysql_result_value"; "sa_mysql_affected_rows"; "sa_mysql_last_insert_id"; "sa_mysql_result_warnings";
-    "sa_print_bytes"; "sys_print"; "sys_exit"; "sys_argc"; "sys_argv";
-    "sys_write_file"; "sys_read_file"; "sa_std_read";
-    "sa_pg_connect"; "sa_pg_close"; "sa_pg_server_version"; "sa_pg_txn_status"; "sa_pg_last_sqlstate"; "sa_pg_last_error"; "sa_pg_last_error_detail"; "sa_pg_exec"; "sa_pg_prepare"; "sa_pg_stmt_param_count"; "sa_pg_stmt_free"; "sa_pg_bind_null"; "sa_pg_bind_text"; "sa_pg_bind_i64"; "sa_pg_bind_f64"; "sa_pg_bind_bool"; "sa_pg_execute"; "sa_pg_result_rows"; "sa_pg_result_cols"; "sa_pg_col_name"; "sa_pg_col_type_oid"; "sa_pg_cell_is_null"; "sa_pg_cell_len"; "sa_pg_cell_copy"; "sa_pg_cell_i64"; "sa_pg_cell_f64"; "sa_pg_cell_bool"; "sa_pg_rows_affected";
-    "sa_mem_free"; "sa_mem_realloc"; "memcpy"; "memset"; "memmove";
-    "memcmp"; "strlen"; "sa_math_floor"; "sa_math_ceil"; "sa_math_sqrt";
-    "malloc"; "free"; "realloc"; "mmap"; "munmap"; "mprotect";
-    "sa_math_sin"; "sa_math_cos"; "sa_math_pow"; "sa_math_random";
-    "sa_math_tan"; "sa_math_asin"; "sa_math_acos"; "sa_math_atan";
-    "sa_math_atan2"; "sa_math_hypot"; "sa_math_sinh"; "sa_math_cosh";
-    "sa_math_tanh"; "sa_math_exp"; "sa_math_log"; "sa_math_log10";
-    "sa_math_log2"; "sa_math_expm1"; "sa_math_log1p"; "sa_math_frexp";
-    "sa_fmt_i64"; "sa_fmt_u64"; "sa_fmt_bool"; "sa_fmt_bytes";
-    "sa_fmt_buffer_data"; "sa_fmt_buffer_len"; "sa_fmt_buffer_free";
-    "sa_fmt_i64_into"; "sa_fmt_u64_into"; "sa_fmt_bool_into"; "sa_fmt_bytes_into";
-    "sa_fmt_f64"; "sa_fmt_f64_into";
-    "sa_fmt_f64_shortest"; "sa_fmt_f64_shortest_into";
-    "fd_open"; "fd_read"; "fd_close"; "signal";
-    "sa_fd_read"; "sa_fd_write"; "sa_fd_close"; "sa_last_errno";
-    "sqlite3_prepare"; "sqlite3_step"; "sqlite3_finalize";
-    "dlopen"; "dlsym"; "dlclose";
-    "npm_totalmem"; "npm_parallelism"; "npm_isabs"; "npm_ns_isabs";
-    "npm_iseq"; "npm_ns_iseq";
-    "ee_new"; "ee_max_listeners"; "ee_on"; "ee_emit";
-    "sa_js_make_callback"; "sa_js_callback_poll"; "sa_js_value_release";
-    "os_user_info"; "ui_username";
-    "hash_new"; "hash_update"; "hash_digest"; "buf_length";
-    "pthread_spawn"; "sa_pthread_join"; "pthread_drop"; "pthread_spawn_detached";
-    "sa_thr_create"; "sa_thr_join"; "sa_thr_detach"; "sa_thr_exit";
-    "sa_thr_self_id"; "sa_thr_yield"; "sa_thr_tls_get"; "sa_thr_tls_set";
-    "sa_thr_after_fork_child";
-    "sa_thr_mutex_init"; "sa_thr_mutex_lock"; "sa_thr_mutex_try_lock";
-    "sa_thr_mutex_unlock"; "sa_thr_mutex_owner";
-    "sa_thr_cond_init"; "sa_thr_cond_wait"; "sa_thr_cond_signal";
-    "sa_thr_cond_broadcast";
-    "sa_unix_fork"; "sa_unix_execve"; "sa_unix_spawn"; "sa_unix_waitpid";
-    "sa_unix_kill";
-    "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
-    "sa_unix_getsid"; "sa_unix_exit"; "sa_unix_lockf";
-    "sa_pipe"; "sa_dup2"; "sa_fcntl"; "sa_umask"; "sa_stat"; "sa_lstat"; "sa_fstat";
-    "sa_access"; "sa_chmod"; "sa_fchmod";
-    "sa_signal_watch"; "sa_signal_pending"; "sa_signal_pending_peek"; "sa_signal_ignore";
-    "sa_sigprocmask"; "sa_sigpending";
-    "sa_signal_default"; "sa_alarm"; "sa_ioctl";
-    "sa_setitimer"; "sa_getitimer";
-    "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
-    "sa_thread_into_pthread_t"; "sa_thread_raw_pthread_join";
-    "sa_task_spawn"; "sa_task_join"; "sa_task_yield"; "sa_task_sleep_ms";
-    "sa_task_sleep_ns"; "sa_task_detach"; "sa_task_current";
-    "sa_task_live_count"; "sa_task_deadlock_guard_arm";
-    "sa_task_spawn_supervised"; "sa_task_trap_info"; "sa_task_monitor";
-    "sa_task_net_wait";
-    "sa_chan_make"; "sa_chan_send"; "sa_chan_recv"; "sa_chan_select"; "sa_chan_close";
-    "sa_chan_destroy"; "sa_chan_len"; "sa_chan_cap";
-    "sa_sync_mutex_new"; "sa_sync_mutex_lock"; "sa_sync_mutex_unlock";
-    "sa_sync_mutex_try_lock";
-    "sa_sync_rwlock_new"; "sa_sync_rwlock_rlock"; "sa_sync_rwlock_runlock";
-    "sa_sync_rwlock_lock"; "sa_sync_rwlock_unlock";
-    "sa_sync_once_new"; "sa_sync_once_do"; "sa_sync_destroy";
-    "sa_sync_waitgroup_new"; "sa_sync_waitgroup_add"; "sa_sync_waitgroup_done";
-    "sa_sync_waitgroup_wait";
-    "sa_coop_take_result"; "sa_coop_finish"; "sa_coop_run_main";
-    "sa_global_u64_add"; "sa_global_u64_get"; "sa_global_u64_set";
-    "sa_global_u64_set_once"; "sa_global_bytes_set"; "sa_global_bytes_get";
-    "sa_num_add_checked"; "sa_num_sub_checked"; "sa_num_mul_checked";
-    "sa_idmap_new"; "sa_idmap_free"; "sa_idmap_set"; "sa_idmap_get"; "sa_idmap_set_u64"; "sa_idmap_get_u64"; "sa_idmap_has"; "sa_idmap_remove"; "sa_idmap_len"; "sa_idmap_clear"; "sa_idset_new"; "sa_idset_free"; "sa_idset_add"; "sa_idset_has"; "sa_idset_remove"; "sa_idset_len"; "sa_idset_clear";
-    "sa_term_raw_enter"; "sa_term_raw_leave"; "sa_term_winsize";
-    "sa_std_tui_supported"; "sa_std_tui_create"; "sa_std_tui_destroy"; "sa_std_tui_enter"; "sa_std_tui_leave"; "sa_std_tui_resize"; "sa_std_tui_size"; "sa_std_tui_clear"; "sa_std_tui_invalidate"; "sa_std_tui_set_cell"; "sa_std_tui_write_text"; "sa_std_tui_render"; "sa_std_tui_flush"; "sa_std_tui_feed"; "sa_std_tui_poll_event"; "sa_std_tui_set_cursor";
-    "sa_term_epoll_create"; "sa_term_epoll_ctl"; "sa_term_epoll_wait";
-    "sa_term_epoll_close";
-    "sa_std_compress_supported"; "sa_std_compress_encode"; "sa_std_compress_decode";
-    "sa_std_compress_buffer_data"; "sa_std_compress_buffer_len"; "sa_std_compress_buffer_free";
-    "sa_std_multipart_parse"; "sa_std_multipart_free"; "sa_std_multipart_count";
-    "sa_std_multipart_part_name"; "sa_std_multipart_part_filename";
-    "sa_std_multipart_part_content_type"; "sa_std_multipart_part_header"; "sa_std_multipart_part_body";
-    "sa_std_multipart_builder_new"; "sa_std_multipart_builder_free";
-    "sa_std_multipart_builder_add_field"; "sa_std_multipart_builder_add_file";
-    "sa_std_multipart_builder_boundary"; "sa_std_multipart_builder_content_type";
-    "sa_std_multipart_builder_finish"; "sa_std_multipart_buffer_data";
-    "sa_std_multipart_buffer_len"; "sa_std_multipart_buffer_free";
-    "sa_http_client_new"; "sa_http_client_new_with_profile";
-    "sa_http_client_new_with_proxy"; "sa_http_client_new_with_profile_proxy";
-    "sa_http_client_req_new"; "sa_http_client_req_new_joined";
-    "sa_http_client_req_add_header"; "sa_http_client_req_add_openai_auth";
-    "sa_http_client_req_send_async"; "sa_http_client_async_poll";
-    "sa_http_client_async_take_response"; "sa_http_client_async_free";
-    "sa_http_client_websocket_connect"; "sa_http_websocket_read";
-    "sa_http_client_new_v2"; "sa_http_client_req_new_v2";
-    "sa_http_client_req_add_header_v2"; "sa_http_client_req_set_body_v2";
-    "sa_http_client_req_set_timeout_v2";
-    "sa_http_client_req_set_max_response_bytes_v2";
-    "sa_http_client_req_send_v2"; "sa_http_client_req_send_async_v2";
-    "sa_http_client_async_poll_v2";
-    "sa_http_client_async_take_response_v2";
-    "sa_http_client_async_cancel_v2"; "sa_http_client_async_free_v2";
-    "sa_http_client_websocket_connect_v2"; "sa_http_websocket_poll_v2";
-    "sa_http_client_websocket_connect_unix_v2";
-    "sa_http_client_req_websocket_connect_v2";
-    "sa_http_client_req_websocket_connect_unix_v2";
-    "sa_http_client_sse_post"; "sa_http_client_sse_read";
-    "sa_http_client_sse_poll"; "sa_http_client_sse_status";
-    "sa_http_client_sse_free";
-    "sa_http_client_sse_turn"; "sa_http_client_sse_turn_ex";
-    "sa_http_client_sse_turn_free"; "sa_http_client_sse_turn_free_all";
-    "sa_http_websocket_read_v2"; "sa_http_websocket_write_v2";
-    "sa_http_websocket_close_v2"; "sa_http_websocket_free_v2";
-    "sa_http_websocket_write"; "sa_http_websocket_free";
-    "sa_http_client_req_set_body"; "sa_http_client_req_send"; "sa_http_client_resp_status";
-    "sa_http_client_resp_body_reader"; "sa_http_client_resp_read_chunk";
-    "sa_http_client_resp_body_ptr"; "sa_http_client_resp_body_len"; "sa_http_client_resp_get_header";
-    "sa_http_client_resp_header_count"; "sa_http_client_resp_header_at";
-    "sa_http_client_resp_body_slice"; "sa_http_fetch_bytes";
-    "sa_http_client_resp_free"; "sa_http_client_body_reader_free";
-    "sa_http_client_req_free"; "sa_http_client_free";
-    "sa_http_server_new"; "sa_http_server_start"; "sa_http_server_accept";
-    "sa_http_server_req_get_method"; "sa_http_server_req_get_path";
-    "sa_http_server_req_get_header"; "sa_http_server_req_get_body"; "sa_http_server_req_free";
-    "sa_http_server_resp_stream_new"; "sa_http_server_resp_new"; "sa_http_server_resp_send";
-    "sa_http_server_resp_set_content_type"; "sa_http_server_resp_free";
-    "sa_http_server_resp_stream_write"; "sa_http_server_resp_stream_flush";
-    "sa_http_server_resp_stream_end"; "sa_http_server_resp_stream_free"; "sa_http_server_free";
-    "sa_http_server_new_v2"; "sa_http_server_start_v2"; "sa_http_server_accept_v2";
-    "sa_http_server_try_ready_v2"; "sa_http_server_hist_v2"; "sa_http_server_hist_reset_v2";
-    "sa_http_server_req_free_v2"; "sa_http_server_resp_new_v2"; "sa_http_server_resp_free_v2";
-    "sa_http_server_free_v2"; "sa_http_server_req_get_target_v2"; "sa_http_server_req_get_query_v2";
-    "sa_http_server_resp_add_header_v2"; "sa_http_server_resp_send_v2";
-    "sa_http_server_resp_send_head_v2"; "sa_http_server_resp_stream_new_v2";
-    "sa_http_server_resp_stream_add_header_v2"; "sa_http_server_resp_stream_write_v2";
-    "sa_http_server_resp_stream_flush_v2"; "sa_http_server_resp_stream_end_v2";
-    "sa_http_server_resp_stream_free_v2";
-    "sa_http_server_req_peer_addr_v2"; "sa_http_server_resp_send_file_v2";
-    "sa_http_server_set_max_body_bytes"; "sa_http_server_stop_serving";
-    "sa_http_server_serve_threaded";
-    "sa_http_server_websocket_upgrade"; "sa_http_server_websocket_read";
-    "sa_http_server_websocket_write"; "sa_http_server_websocket_free";
-    "sa_http_server_websocket_upgrade_v2"; "sa_http_server_websocket_read_v2";
-    "sa_http_server_websocket_write_v2"; "sa_http_server_websocket_poll_v2";
-    "sa_http_server_websocket_close_v2"; "sa_http_server_websocket_free_v2";
-    "sa_io_stdin"; "sa_io_stdout"; "sa_io_stderr"; "sa_io_write"; "sa_io_write_all";
-    "sa_io_read"; "sa_io_read_exact"; "sa_io_read_line";
-    "sa_io_buffer_data"; "sa_io_buffer_len"; "sa_io_buffer_free";
-    "sa_io_close"; "sa_io_flush"; "sa_io_writev_all"; "sa_io_writev_pairs";
-    "sa_env_get"; "sa_env_has"; "sa_env_set_var"; "sa_env_remove_var";
-    "sa_env_current_dir"; "sa_env_set_current_dir"; "sa_env_temp_dir";
-    "sa_env_current_exe"; "sa_env_home_dir"; "sa_env_args_json"; "sa_env_argc";
-    "sa_env_vars_json"; "sa_env_split_paths_json"; "sa_env_join_paths_json";
-    "sa_env_xdg_data_home_dir"; "sa_env_xdg_config_home_dir"; "sa_env_xdg_state_home_dir";
-    "sa_env_xdg_cache_home_dir"; "sa_env_xdg_data_dirs"; "sa_env_xdg_config_dirs";
-    "sa_env_buffer_data"; "sa_env_buffer_len"; "sa_env_buffer_free";
-    "sa_time_instant_ns"; "sa_time_cpu_ns"; "sa_time_unix_s"; "sa_time_unix_ms"; "sa_time_unix_ns";
-    "sa_time_utc_now"; "sa_time_sleep_ns"; "sa_time_sleep_ms"; "sa_time_iso_from_unix_ms";
-    "sa_time_parse_iso"; "sa_time_get_full_year"; "sa_time_get_month"; "sa_time_get_date";
-    "sa_time_get_hours"; "sa_time_get_minutes"; "sa_time_get_seconds"; "sa_time_get_milliseconds";
-    "sa_time_get_day"; "sa_time_set_field"; "sa_time_format_utc";
-    "sa_time_buffer_data"; "sa_time_buffer_len"; "sa_time_buffer_free";
-    "sa_parse_float"; "sa_unicode_normalize";
-    "sa_json_parse"; "sa_json_kind"; "sa_json_object_get"; "sa_json_array_get"; "sa_json_object_key_at"; "sa_json_object_get_string"; "sa_json_object_get_bool"; "sa_json_as_bool"; "sa_json_object_get_i64"; "sa_json_as_i64"; "sa_json_object_get_f64"; "sa_json_as_f64"; "sa_json_object_set_string"; "sa_json_object_set_i64"; "sa_json_object_set_f64"; "sa_json_object_set_bool"; "sa_json_object_set_null"; "sa_json_object_set_node"; "sa_json_object_remove"; "sa_json_array_push_string"; "sa_json_array_push_i64"; "sa_json_array_push_f64"; "sa_json_array_push_bool"; "sa_json_array_push_null"; "sa_json_array_push_node"; "sa_json_string_ptr"; "sa_json_string_len"; "sa_json_value_count"; "sa_json_free"; "sa_json_stringify"; "sa_json_buffer_data"; "sa_json_buffer_len"; "sa_json_buffer_free";
-    "sa_json_writer_new"; "sa_json_writer_begin_object"; "sa_json_writer_begin_array"; "sa_json_writer_end_object"; "sa_json_writer_end_array"; "sa_json_writer_object_field"; "sa_json_writer_field_string"; "sa_json_writer_field_bool"; "sa_json_writer_field_i64"; "sa_json_writer_field_f64"; "sa_json_writer_field_null"; "sa_json_writer_field_node"; "sa_json_writer_write_bool"; "sa_json_writer_write_i64"; "sa_json_writer_write_f64"; "sa_json_writer_write_string"; "sa_json_writer_write_null"; "sa_json_writer_write_node"; "sa_json_writer_finish"; "sa_json_writer_finish_buffer"; "sa_json_writer_free"; "sa_json_scanner_new"; "sa_json_scanner_feed"; "sa_json_scanner_end_input"; "sa_json_scanner_next"; "sa_json_scanner_free"; "sa_json_stream_new"; "sa_json_stream_next"; "sa_json_stream_get_slice_ptr"; "sa_json_stream_get_slice_len"; "sa_json_stream_free";
-    "sa_mem_copy"; "sa_mem_copy_nonoverlapping"; "sa_mem_set";
-    "sa_growvec_new"; "sa_growvec_len"; "sa_growvec_reserved"; "sa_growvec_capacity";
-    "sa_growvec_is_empty"; "sa_growvec_data_ptr"; "sa_growvec_push";
-    "sa_growvec_extend_from_slice"; "sa_growvec_free";
-    "sa_str_is_ascii";
-    "sa_str_eq_ignore_ascii_case";
-    "sa_str_utf8_validate";
-    "sa_str_utf8_char_count";
-    "sa_str_utf8_char_at";
-    "sa_str_utf8_char_at_byte";
-    "sa_str_utf8_lossy_next";
-    "sa_str_utf8_char_range_at";
-    "sa_str_trim_ascii_start_index";
-    "sa_str_trim_ascii_end_len";
-    "sa_string_concat";
-    "sa_string_from_char_code";
-    "sa_string_from_code_point";
-    "sa_string_from_bytes";
-    "sa_string_index_stat";
-    "sa_string_index_of";
-    "sa_string_index_of_fold";
-    "sa_string_index_rel";
-    "sa_string_last_index_of";
-    "sa_string_last_byte";
-    "sa_string_index_byte";
-    "sa_string_starts_with";
-    "sa_string_ends_with";
-    "sa_string_to_lower_ascii";
-    "sa_string_to_upper_ascii";
-    "sa_string_repeat";
-    "sa_string_pad_start";
-    "sa_string_pad_end";
-    "sa_string_replace";
-    "sa_string_code_point_at";
-    "sa_fs_chown";
-    "sa_fs_chroot";
-    "sa_fs_copy_file";
-    "sa_fs_create_dir";
-    "sa_fs_create_dir_mode";
-    "sa_fs_dir_buffer_data";
-    "sa_fs_dir_buffer_free";
-    "sa_fs_dir_buffer_len";
-    "sa_fs_dir_entries_entry";
-    "sa_fs_dir_entries_free";
-    "sa_fs_dir_entries_len";
-    "sa_fs_dir_entry_file_name_len";
-    "sa_fs_dir_entry_file_name_ptr";
-    "sa_fs_dir_entry_free";
-    "sa_fs_dir_entry_ino";
-    "sa_fs_dir_entry_kind";
-    "sa_fs_dir_entry_name_len";
-    "sa_fs_dir_entry_name_ptr";
-    "sa_fs_fchown";
-    "sa_fs_file_close";
-    "sa_fs_file_create";
-    "sa_fs_file_flush";
-    "sa_fs_file_open";
-    "sa_fs_file_read";
-    "sa_fs_file_read_exact";
-    "sa_fs_file_seek";
-    "sa_fs_file_sync";
-    "sa_fs_file_sync_data";
-    "sa_fs_file_truncate";
-    "sa_fs_file_write";
-    "sa_fs_file_write_all";
-    "sa_fs_hard_link";
-    "sa_fs_lchown";
-    "sa_fs_make_dir";
-    "sa_fs_make_dir_mode";
-    "sa_fs_metadata";
-    "sa_fs_metadata_accessed_ms";
-    "sa_fs_metadata_blksize";
-    "sa_fs_metadata_blocks";
-    "sa_fs_metadata_changed_ms";
-    "sa_fs_metadata_created_ms";
-    "sa_fs_metadata_dev";
-    "sa_fs_metadata_free";
-    "sa_fs_metadata_gid";
-    "sa_fs_metadata_ino";
-    "sa_fs_metadata_is_block_device";
-    "sa_fs_metadata_is_char_device";
-    "sa_fs_metadata_is_directory";
-    "sa_fs_metadata_is_fifo";
-    "sa_fs_metadata_is_file";
-    "sa_fs_metadata_is_socket";
-    "sa_fs_metadata_is_symlink";
-    "sa_fs_metadata_json";
-    "sa_fs_metadata_len";
-    "sa_fs_metadata_mode";
-    "sa_fs_metadata_modified_ms";
-    "sa_fs_metadata_nlink";
-    "sa_fs_metadata_rdev";
-    "sa_fs_metadata_st_atime";
-    "sa_fs_metadata_st_atime_nsec";
-    "sa_fs_metadata_st_blksize";
-    "sa_fs_metadata_st_blocks";
-    "sa_fs_metadata_st_ctime";
-    "sa_fs_metadata_st_ctime_nsec";
-    "sa_fs_metadata_st_dev";
-    "sa_fs_metadata_st_gid";
-    "sa_fs_metadata_st_ino";
-    "sa_fs_metadata_st_mode";
-    "sa_fs_metadata_st_mtime";
-    "sa_fs_metadata_st_mtime_nsec";
-    "sa_fs_metadata_st_nlink";
-    "sa_fs_metadata_st_rdev";
-    "sa_fs_metadata_st_size";
-    "sa_fs_metadata_st_uid";
-    "sa_fs_metadata_uid";
-    "sa_fs_mkdir_p";
-    "sa_fs_mkfifo";
-    "sa_fs_read_buffer_data";
-    "sa_fs_read_buffer_free";
-    "sa_fs_read_buffer_len"; "sa_std_net_interface_addresses_json";
-    "sa_fs_read_dir_entries";
-    "sa_fs_read_dir_json";
-    "sa_fs_read_file";
-    "sa_fs_read_file_base64";
-    "sa_fs_read_file_view";
-    "sa_fs_read_to_string";
-    "sa_fs_remove_dir";
-    "sa_fs_remove_dir_all";
-    "sa_fs_remove_file";
-    "sa_fs_remove_path";
-    "sa_fs_rename";
-    "sa_fs_set_permissions";
-    "sa_fs_set_times_ms";
-    "sa_fs_symlink";
-    "sa_fs_watch_add";
-    "sa_fs_watch_close";
-    "sa_fs_watch_create";
-    "sa_fs_watch_next";
-    "sa_fs_watch_poll";
-    "sa_fs_watch_remove";
-    "sa_fs_write_file";
-    "sa_fs_write_file_base64";
-    "sa_std_fd_as_raw";
-    "sa_std_fd_close_raw";
-    "sa_std_fd_dup";
-    "sa_std_fd_dup_raw";
-    "sa_std_fd_from_raw";
-    "sa_std_fd_into_raw";
-    "sa_std_fd_is_terminal";
-    "sa_std_fs_canonicalize";
-    "sa_std_fs_dir_entries_get";
-    "sa_std_fs_exists";
-    "sa_std_fs_file_from_raw_fd";
-    "sa_std_fs_file_read";
-    "sa_std_fs_file_read_at";
-    "sa_std_fs_file_read_exact_at";
-    "sa_std_fs_file_seek";
-    "sa_std_fs_file_write";
-    "sa_std_fs_file_write_all_at";
-    "sa_std_fs_file_write_at";
-    "sa_std_fs_len";
-    "sa_std_fs_metadata";
-    "sa_std_fs_metadata_free";
-    "sa_std_fs_metadata_json";
-    "sa_std_fs_open_create_excl";
-    "sa_std_fs_open_options";
-    "sa_std_fs_open_read";
-    "sa_std_fs_open_write";
-    "sa_std_fs_read_dir_entries";
-    "sa_std_fs_read_dir_json";
-    "sa_std_fs_read_file";
-    "sa_std_fs_read_file_base64";
-    "sa_std_fs_read_link";
-    "sa_std_fs_read_to_string";
-    "sa_std_fs_remove";
-    "sa_std_fs_try_exists";
-    "sa_std_close";
-    "sa_net_ipv4_parse_ascii";
-    "sa_net_ipv6_parse_ascii";
-    "sa_net_socket_addr_v4_parse_ascii";
-    "sa_net_socket_addr_v6_parse_ascii";
-    "sa_net_ipv4_format_ascii";
-    "sa_net_ipv6_format_ascii";
-    "sa_net_socket_addr_v4_format_ascii";
-    "sa_net_socket_addr_v6_format_ascii";
-    "sa_std_net_to_socket_addr_first";
-    "sa_std_net_to_socket_addr_list";
-    "sa_std_net_addr_list_next";
-    "sa_std_net_addr_list_remaining";
-    "sa_std_net_addr_list_reset";
-    "sa_std_net_addr_list_free";
-    "sa_net_addr_host";
-    "sa_net_addr_host_len";
-    "sa_net_addr_port";
-    "sa_net_addr_family";
-    "sa_net_addr_scope_id";
-    "sa_std_net_addr_format";
-    "sa_net_addr_free";
-    "sa_std_net_hostname";
-    "sa_std_last_error";
-    "sa_std_net_addr_reverse_lookup";
-    "sa_net_tcp_connect";
-    "sa_net_tcp_listener_accept";
-    "sa_net_tcp_listener_bind";
-    "sa_net_tcp_listener_close";
-    "sa_net_tcp_listener_local_addr";
-    "sa_net_tcp_stream_close";
-    "sa_net_tcp_stream_flush";
-    "sa_net_tcp_stream_peer_addr";
-    "sa_net_tcp_stream_peek";
-    "sa_net_tcp_stream_read";
-    "sa_net_tcp_stream_read_exact";
-    "sa_net_tcp_stream_read_timeout";
-    "sa_net_tcp_stream_set_nodelay";
-    "sa_net_tcp_stream_set_nonblocking";
-    "sa_net_tcp_stream_set_read_timeout";
-    "sa_net_tcp_stream_set_ttl";
-    "sa_net_tcp_stream_set_write_timeout";
-    "sa_net_tcp_stream_shutdown";
-    "sa_net_tcp_stream_write";
-    "sa_net_tcp_stream_write_all";
-    "sa_net_tcp_stream_write_timeout";
-    "sa_net_udp_bind";
-    "sa_net_udp_close";
-    "sa_net_udp_connect";
-    "sa_net_udp_local_addr";
-    "sa_net_udp_peek";
-    "sa_net_udp_peek_from";
-    "sa_net_udp_recv";
-    "sa_net_udp_recv_from";
-    "sa_net_udp_send";
-    "sa_net_udp_send_to";
-    "sa_net_udp_set_broadcast";
-    "sa_net_udp_set_multicast_loop_v4";
-    "sa_net_udp_set_multicast_ttl_v4";
-    "sa_net_udp_set_nonblocking";
-    "sa_net_udp_set_read_timeout";
-    "sa_net_udp_set_ttl";
-    "sa_net_udp_set_write_timeout";
-    "sa_std_net_socket_getsockopt";
-    "sa_std_net_socket_getsockopt_int";
-    "sa_std_net_socket_setsockopt";
-    "sa_std_net_socket_setsockopt_int";
-    "sa_std_net_tcp_accept";
-    "sa_std_net_tcp_accept_addr";
-    "sa_std_net_tcp_connect";
-    "sa_std_net_tcp_connect_timeout";
-    "sa_std_net_tcp_connect_timeout_addr";
-    "sa_std_net_tcp_connect_timeout_all";
-    "sa_std_net_tcp_listen";
-    "sa_std_net_tcp_listener_from_raw_fd";
-    "sa_std_net_tcp_listener_local_addr";
-    "sa_std_net_tcp_listener_only_v6";
-    "sa_std_net_tcp_listener_set_nonblocking";
-    "sa_std_net_tcp_listener_set_only_v6";
-    "sa_std_net_tcp_listener_set_reuseaddr";
-    "sa_std_net_tcp_listener_set_reuseport";
-    "sa_std_net_tcp_listener_set_ttl";
-    "sa_std_net_tcp_listener_take_error";
-    "sa_std_net_tcp_listener_try_clone";
-    "sa_std_net_tcp_listener_ttl";
-    "sa_std_net_tcp_stream_deferaccept";
-    "sa_std_net_tcp_stream_from_raw_fd";
-    "sa_std_net_tcp_stream_keepalive";
-    "sa_std_net_tcp_stream_linger";
-    "sa_std_net_tcp_stream_local_addr";
-    "sa_std_net_tcp_stream_nodelay";
-    "sa_std_net_tcp_stream_peek";
-    "sa_std_net_tcp_stream_peer_addr";
-    "sa_std_net_tcp_stream_quickack";
-    "sa_std_net_tcp_stream_read";
-    "sa_std_net_tcp_stream_read_timeout";
-    "sa_std_net_tcp_stream_read_vectored";
-    "sa_std_net_tcp_stream_recv_buffer_size";
-    "sa_std_net_tcp_stream_send_buffer_size";
-    "sa_std_net_tcp_stream_send_file";
-    "sa_std_net_tcp_stream_set_deferaccept";
-    "sa_std_net_tcp_stream_set_keepalive";
-    "sa_std_net_tcp_stream_set_keepalive_params";
-    "sa_std_net_tcp_stream_set_linger";
-    "sa_std_net_tcp_stream_set_nodelay";
-    "sa_std_net_tcp_stream_set_nonblocking";
-    "sa_std_net_tcp_stream_set_quickack";
-    "sa_std_net_tcp_stream_set_read_timeout";
-    "sa_std_net_tcp_stream_set_recv_buffer_size";
-    "sa_std_net_tcp_stream_set_send_buffer_size";
-    "sa_std_net_tcp_stream_set_ttl";
-    "sa_std_net_tcp_stream_set_write_timeout";
-    "sa_std_net_tcp_stream_take_error";
-    "sa_std_net_tcp_stream_try_clone";
-    "sa_std_net_tcp_stream_ttl";
-    "sa_std_net_tcp_stream_write";
-    "sa_std_net_tcp_stream_write_timeout";
-    "sa_std_net_tcp_stream_write_vectored";
-    "sa_std_net_udp_bind";
-    "sa_std_net_udp_broadcast";
-    "sa_std_net_udp_connect";
-    "sa_std_net_udp_connect_addr";
-    "sa_std_net_udp_from_raw_fd";
-    "sa_std_net_udp_local_addr";
-    "sa_std_net_udp_multicast_hops_v6";
-    "sa_std_net_udp_multicast_loop_v4";
-    "sa_std_net_udp_multicast_loop_v6";
-    "sa_std_net_udp_multicast_ttl_v4";
-    "sa_std_net_udp_only_v6";
-    "sa_std_net_udp_peek";
-    "sa_std_net_udp_peek_from";
-    "sa_std_net_udp_peer_addr";
-    "sa_std_net_udp_read_timeout";
-    "sa_std_net_udp_recv";
-    "sa_std_net_udp_recv_buffer_size";
-    "sa_std_net_udp_recv_from";
-    "sa_std_net_udp_recv_from_vectored";
-    "sa_std_net_udp_recv_msg";
-    "sa_std_net_udp_recv_multi";
-    "sa_std_net_poll_wait";
-    "sa_std_net_raw_socket";
-    "sa_std_net_error_code_from_status";
-    "sa_std_net_error_code_from_posix_errno";
-    "sa_std_net_error_code_from_wsa_error";
-    "sa_std_net_error_code_from_native_error";
-    "sa_std_net_error_code_name";
-    "sa_std_net_error_platform";
-    "sa_std_net_sha256_hex";
-    "sa_std_net_ja4_hash12";
-    "sa_std_net_ja3_hash";
-    "sa_std_ws_accept_key";
-    "sa_std_ws_frame_parse";
-    "sa_std_ws_frame_build";
-    "sa_std_ws_frame_build_unmasked";
-    "sa_std_ws_unmask";
-    "sa_std_url_parse";
-    "sa_std_net_udp_send";
-    "sa_std_net_udp_send_buffer_size";
-    "sa_std_net_udp_send_to";
-    "sa_std_net_udp_send_to_addr";
-    "sa_std_net_udp_send_to_vectored";
-    "sa_std_net_udp_send_vectored";
-    "sa_std_net_udp_set_broadcast";
-    "sa_std_net_udp_set_multicast_hops_v6";
-    "sa_std_net_udp_set_multicast_loop_v4";
-    "sa_std_net_udp_set_multicast_loop_v6";
-    "sa_std_net_udp_set_multicast_ttl_v4";
-    "sa_std_net_udp_set_multicast_if_v4";
-    "sa_std_net_udp_multicast_if_v4";
-    "sa_std_net_udp_set_multicast_if_v6";
-    "sa_std_net_udp_multicast_if_v6";
-    "sa_host_is_bun";
-    "sa_thread_local_slot";
-    "sa_thread_local_supported";
-    "sa_crypto_random_bytes";
-    "sa_crypto_timing_safe_equal";
-    "sa_deno_random_uuid"; "sa_pem_decode";
-    "sa_cookie_parse_set_cookie"; "sa_cookie_last_error"; "sa_cookie_free"; "sa_cookie_new"; "sa_cookie_name"; "sa_cookie_value"; "sa_cookie_domain"; "sa_cookie_path"; "sa_cookie_expires"; "sa_cookie_max_age"; "sa_cookie_flags"; "sa_cookie_same_site"; "sa_cookie_is_host_only"; "sa_cookie_set_domain"; "sa_cookie_set_path"; "sa_cookie_set_expires"; "sa_cookie_set_max_age"; "sa_cookie_clear_expiry"; "sa_cookie_set_secure"; "sa_cookie_set_http_only"; "sa_cookie_set_partitioned"; "sa_cookie_set_same_site"; "sa_cookie_serialize"; "sa_cookie_serialize_pair"; "sa_cookie_is_expired"; "sa_cookie_domain_match"; "sa_cookie_path_match"; "sa_cookie_header_pair_count"; "sa_cookie_header_pair_at";
-    "sa_cookie_jar_new"; "sa_cookie_jar_free"; "sa_cookie_jar_set_policy"; "sa_cookie_jar_policy"; "sa_cookie_jar_store"; "sa_cookie_jar_header"; "sa_cookie_jar_count"; "sa_cookie_jar_at"; "sa_cookie_jar_clear"; "sa_cookie_jar_evict_expired"; "sa_cookie_jar_save"; "sa_cookie_jar_load"; "sa_cookie_jar_request_header"; "sa_cookie_jar_store_response";
-    "sa_toml_parse"; "sa_toml_free"; "sa_toml_last_error"; "sa_toml_kind"; "sa_toml_get_string"; "sa_toml_get_datetime"; "sa_toml_get_i64"; "sa_toml_get_f64"; "sa_toml_get_bool"; "sa_toml_array_len"; "sa_toml_table_len"; "sa_toml_array_get_string"; "sa_toml_array_get_i64"; "sa_toml_new"; "sa_toml_table_key_at";
-    "sa_toml_set_string"; "sa_toml_set_datetime"; "sa_toml_set_i64"; "sa_toml_set_f64"; "sa_toml_set_bool"; "sa_toml_set_table"; "sa_toml_remove"; "sa_toml_array_push_string"; "sa_toml_array_push_datetime"; "sa_toml_array_push_i64"; "sa_toml_array_push_f64"; "sa_toml_array_push_bool"; "sa_toml_array_push_table"; "sa_toml_stringify";
-    "sa_yaml_parse"; "sa_yaml_parse_at"; "sa_yaml_count_documents"; "sa_yaml_free"; "sa_yaml_last_error"; "sa_yaml_kind"; "sa_yaml_get_string"; "sa_yaml_get_i64"; "sa_yaml_get_f64"; "sa_yaml_get_bool"; "sa_yaml_array_len"; "sa_yaml_table_len"; "sa_yaml_array_get_string"; "sa_yaml_array_get_i64"; "sa_yaml_table_key_at";
-    "sa_yaml_new"; "sa_yaml_set_string"; "sa_yaml_set_i64"; "sa_yaml_set_f64"; "sa_yaml_set_bool"; "sa_yaml_set_null"; "sa_yaml_set_table"; "sa_yaml_remove"; "sa_yaml_array_push_string"; "sa_yaml_array_push_i64"; "sa_yaml_array_push_f64"; "sa_yaml_array_push_bool"; "sa_yaml_array_push_null"; "sa_yaml_array_push_table"; "sa_yaml_stringify"; "sa_yaml_to_json";
-    "sa_pty_spawn"; "sa_pty_spawn_cwd"; "sa_pty_read"; "sa_pty_write"; "sa_pty_poll"; "sa_pty_resize"; "sa_pty_winsize"; "sa_pty_pid"; "sa_pty_master_fd"; "sa_pty_kill"; "sa_pty_try_wait"; "sa_pty_close";
-    "sa_md5";
-    "sa_sha1";
-    "sa_sha256";
-    "sa_sha384";
-    "sa_sha512";
-    "sa_hmac_sha1";
-    "sa_hmac_sha256";
-    "sa_hmac_sha512";
-    "sa_hmac_sha1_hex";
-    "sa_hmac_sha256_hex";
-    "sa_pbkdf2_hmac_sha256";
-    "sa_hkdf_sha256";
-    "sa_base64url_encode";
-    "sa_base64url_decode";
-    "sa_b64dec_simd"; "sa_deno_btoa"; "sa_deno_atob";
-    "sa_modstate_get_u64"; "sa_modstate_set_u64"; "sa_modstate_slot";
-    "sa_std_println"; "sa_sys_exit";
-    "sa_bytes_buffer_new";
-    "sa_regex_compile";
-    "sa_regex_match";
-    "sa_regex_group_ptr";
-    "sa_regex_group_len";
-    "sa_regex_group_start";
-    "sa_regex_group_count";
-    "sa_regex_free";
-    "sa_regex_match_free";
-    "sa_regex_match_all";
-    "sa_regex_match_list_count";
-    "sa_regex_match_list_at";
-    "sa_regex_match_list_free";
-    "sa_regex_replace";
-    "sa_regex_replace_all";
-    "sa_regex_buffer_data";
-    "sa_regex_buffer_len";
-    "sa_regex_buffer_free";
-    "sa_regex_split";
-    "sa_regex_split_count";
-    "sa_regex_split_ptr";
-    "sa_regex_split_len";
-    "sa_regex_split_free";
-    "sa_std_tls_client_config_new";
-    "sa_std_tls_client_config_free";
-    "sa_std_tls_client_config_set_server_name";
-    "sa_std_tls_client_config_add_ca_file";
-    "sa_std_tls_client_config_add_ca_memory";
-    "sa_std_tls_client_config_set_insecure_no_verification";
-    "sa_std_tls_client_config_set_verify_self_signed";
-    "sa_std_tls_client_supported";
-    "sa_std_tls_client_peer_cert_json";
-    "sa_std_tls_shaped_supported";
-    "sa_std_tls_shaped_connect";
-    "sa_b64dec";
-    "sa_hexdec";
-    "sa_hexdec_simd";
-    "sa_mfind_u8";
-    "sa_mfind_u32";
-    "sa_esc_html";
-    "sa_std_quic_supported";
-    "sa_std_http3_supported";
-    "sa_std_quic_capabilities_json";
-    "sa_std_quic_constants_json";
-    "sa_std_http3_constants_json";
-    "sa_std_quic_buffer_data";
-    "sa_std_quic_buffer_len";
-    "sa_std_quic_buffer_free";
-    "sa_std_dtls_supported";
-    "sa_std_dtls_status_json";
-    "sa_std_dtls_buffer_data";
-    "sa_std_dtls_buffer_len";
-    "sa_std_dtls_buffer_free";
-    "sa_std_tls_client_add_ca_file";
-    "sa_std_tls_client_buffer_data";
-    "sa_std_tls_client_buffer_free";
-    "sa_std_tls_client_buffer_len";
-    "sa_std_tls_client_close";
-    "sa_std_tls_client_connect";
-    "sa_std_tls_client_connect_config";
-    "sa_std_tls_client_read";
-    "sa_std_tls_client_start_tls";
-    "sa_std_tls_client_status_json";
-    "sa_std_tls_client_write";
-    "sa_std_tls_server_accept";
-    "sa_std_tls_server_close";
-    "sa_std_tls_server_ctx_create";
-    "sa_std_tls_server_ctx_create_memory";
-    "sa_std_tls_server_ctx_free";
-    "sa_std_tls_server_ctx_require_client_cert";
-    "sa_std_tls_server_ctx_set_alpn";
-    "sa_std_tls_server_ctx_set_version_bounds";
-    "sa_std_tls_server_negotiated_json";
-    "sa_std_tls_server_peer_cert_chain_json";
-    "sa_std_tls_server_read";
-    "sa_std_tls_server_session_verify_result";
-    "sa_std_tls_server_write";
-    "sa_std_tls_shaped_buffer_data";
-    "sa_ts_available";
-    "sa_ts_parser_new";
-    "sa_ts_parser_free";
-    "sa_ts_parser_set_language";
-    "sa_ts_parse";
-    "sa_ts_tree_free";
-    "sa_ts_tree_root";
-    "sa_ts_tree_sexp";
-    "sa_ts_node_free";
-    "sa_ts_node_type";
-    "sa_ts_node_text";
-    "sa_ts_node_byte_range";
-    "sa_ts_node_child_count";
-    "sa_ts_node_named_child_count";
-    "sa_ts_node_child";
-    "sa_ts_node_child_by_field";
-    "sa_ts_node_parent";
-    "sa_ts_node_is_named";
-    "sa_ts_node_is_missing";
-    "sa_ts_node_has_error";
-    "sa_ts_node_start_point";
-    "sa_ts_node_end_point";
-    "sa_ts_query_new";
-    "sa_ts_query_free";
-    "sa_ts_query_pattern_count";
-    "sa_ts_query_capture_count";
-    "sa_ts_query_capture_name";
-    "sa_ts_query_cursor_new";
-    "sa_ts_query_cursor_free";
-    "sa_ts_query_exec";
-    "sa_ts_query_next_match";
-    "sa_ts_query_match_capture";
-    "sa_ts_tree_edit";
-    "sa_ts_parse_incremental";
-    "sa_std_ssh_supported";
-    "sa_std_ssh_buffer_data";
-    "sa_std_ssh_buffer_len";
-    "sa_std_ssh_buffer_free";
-    "sa_std_ssh_client_connect";
-    "sa_std_ssh_hostkey_fingerprint";
-    "sa_std_ssh_auth_password";
-    "sa_std_ssh_auth_keyfile";
-    "sa_std_ssh_exec";
-    "sa_std_ssh_sftp_read";
-    "sa_std_ssh_sftp_write";
-    "sa_std_ssh_sftp_stat";
-    "sa_std_ssh_session_close";
-    "sa_std_ssh_server_listen";
-    "sa_std_ssh_server_bind_close";
-    "sa_std_ssh_server_accept";
-    "sa_std_ssh_server_auth_next";
-    "sa_std_ssh_server_auth_accept";
-    "sa_std_ssh_server_auth_deny";
-    "sa_std_ssh_server_channel_accept";
-    "sa_std_ssh_server_channel_exec";
-    "sa_std_ssh_channel_write";
-    "sa_std_ssh_channel_read";
-    "sa_std_ssh_channel_send_exit";
-    "sa_std_ssh_channel_close";
-    "sa_std_ssh_server_session_close";
-    "sa_std_tls_shaped_buffer_free";
-    "sa_std_tls_shaped_buffer_len";
-    "sa_std_tls_shaped_close";
-    "sa_std_tls_shaped_hello_ja3";
-    "sa_std_tls_shaped_hello_ja3_string";
-    "sa_std_tls_shaped_hello_ja4";
-    "sa_std_tls_shaped_negotiated_json";
-    "sa_std_tls_shaped_peer_cert_chain_json";
-    "sa_std_tls_shaped_read";
-    "sa_std_tls_shaped_session_blob";
-    "sa_std_tls_shaped_start_tls";
-    "sa_std_tls_shaped_write";
-    "sa_std_dtls_server_ctx_create";
-    "sa_std_dtls_server_ctx_free";
-    "sa_std_dtls_server_accept";
-    "sa_std_dtls_server_read";
-    "sa_std_dtls_server_write";
-    "sa_std_dtls_server_close";
-    "sa_std_quic_endpoint_create";
-    "sa_std_quic_endpoint_destroy";
-    "sa_std_quic_client_connect";
-    "sa_std_quic_server_listen";
-    "sa_std_quic_server_poll";
-    "sa_std_quic_server_accept";
-    "sa_std_quic_conn_poll";
-    "sa_std_quic_conn_handshake_completed";
-    "sa_std_quic_conn_close";
-    "sa_std_quic_stream_open";
-    "sa_std_quic_stream_write";
-    "sa_std_quic_stream_read";
-    "sa_std_http3_session_create";
-    "sa_std_http3_session_bind";
-    "sa_std_http3_session_destroy";
-    "sa_std_http3_submit_request";
-    "sa_std_http3_server_next_request";
-    "sa_std_http3_request_field";
-    "sa_std_http3_submit_response";
-    "sa_std_http3_response_status";
-    "sa_std_http3_stream_read";
-    "sa_std_tls_server_supported";
-    "sa_std_tls_server_status_json";
-    "sa_std_tls_server_buffer_data";
-    "sa_std_tls_server_buffer_len";
-    "sa_std_tls_server_buffer_free";
-    "sa_std_http2_supported";
-    "sa_std_http2_status_json";
-    "sa_std_http2_constants_json";
-    "sa_std_http2_get_default_settings_json";
-    "sa_std_http2_sensitive_headers";
-    "sa_std_http2_nghttp2_version_json";
-    "sa_netx_init";
-    "sa_netx_listen";
-    "sa_netx_recv_ticket";
-    "sa_netx_push_outbound";
-    "sa_netx_broadcast";
-    "sa_netx_close_slot";
-    "sa_netx_shutdown";
-    "sa_std_http2_client_request";
-    "sa_std_http2_client_request_with_settings";
-    "sa_std_http2_get_packed_settings";
-    "sa_std_http2_get_unpacked_settings_json";
-    "sa_std_http2_perform_server_handshake";
-    "sa_std_http2_buffer_data";
-    "sa_std_http2_buffer_len";
-    "sa_std_http2_buffer_free";
-    "sa_std_ws_client_supported"; "sa_std_ws_client_connect";
-    "sa_std_ws_client_add_ca_file"; "sa_std_ws_client_send_text";
-    "sa_std_ws_client_send_binary"; "sa_std_ws_client_ping";
-    "sa_std_ws_client_recv"; "sa_std_ws_client_close";
-    "sa_std_ws_client_status_json";
-    "sa_std_ws_client_buffer_data";
-    "sa_std_ws_client_buffer_len";
-    "sa_std_ws_client_buffer_free";
-    "sa_bcrypt_hash"; "sa_bcrypt_verify"; "sa_keyring_available";
-    "sa_keyring_set"; "sa_keyring_get"; "sa_keyring_remove";
-    "sa_fs_dir_entries_bulk";
-    "sa_x509_spki"; "sa_x509_subject"; "sa_x509_subject_cn";
-    "sa_x509_public_key"; "sa_x509_validity";
-    "sa_ecdsa_signature_der_to_raw"; "sa_ecdsa_signature_raw_to_der";
-    "sa_ed25519_public_key"; "sa_ed25519_sign"; "sa_ed25519_verify";
-    "sa_mlkem768_keygen"; "sa_mlkem768_encaps"; "sa_mlkem768_decaps";
-    "sa_aes_gcm_encrypt"; "sa_aes_gcm_decrypt";
-    "sa_ed25519_public_key_from_spki"; "sa_ed25519_seed_from_pkcs8";
-    "sa_rsa_jwk_to_spki"; "sa_rsa_spki_to_jwk";
-    "sa_rsa_pkcs1_verify"; "sa_rsa_pkcs1_sign"; "sa_rsa_oaep_sha256_decrypt";
-    "sa_rsa_generate_keypair";
-    "sa_ecdsa_p256_public_key_from_spki";
-    "sa_ecdsa_p256_verify"; "sa_ecdsa_p256_verify_prehashed";
-    "sa_ecdsa_p256_sign";
-    "sa_bytes_buffer_append";
-    "sa_bytes_buffer_append_byte";
-    "sa_bytes_buffer_data";
-    "sa_bytes_buffer_len";
-    "sa_bytes_buffer_clear";
-    "sa_bytes_buffer_free";
-    "sa_fmt_buffer_write_to";
-    "sa_std_net_udp_set_nonblocking";
-    "sa_std_net_udp_set_only_v6";
-    "sa_std_net_udp_set_read_timeout";
-    "sa_std_net_udp_set_recv_buffer_size";
-    "sa_std_net_udp_set_send_buffer_size";
-    "sa_std_net_udp_set_ttl";
-    "sa_std_net_udp_set_write_timeout";
-    "sa_std_net_udp_take_error";
-    "sa_std_net_udp_try_clone";
-    "sa_std_net_udp_ttl";
-    "sa_std_net_udp_write_timeout";
-    "sa_net_udp_join_multicast_v4";
-    "sa_net_udp_join_multicast_v6";
-    "sa_net_udp_leave_multicast_v4";
-    "sa_net_udp_leave_multicast_v6";
-    "sa_std_net_udp_join_multicast_v4";
-    "sa_std_net_udp_join_multicast_v6";
-    "sa_std_net_udp_leave_multicast_v4";
-    "sa_std_net_udp_leave_multicast_v6";
-    "sa_assert_eq_i64";
-    "sa_assert_eq_i64_at";
-    "sa_net_unix_addr_abstract_len";
-    "sa_net_unix_addr_abstract_ptr";
-    "sa_net_unix_addr_free";
-    "sa_net_unix_addr_is_unnamed";
-    "sa_net_unix_addr_kind";
-    "sa_net_unix_addr_path_len";
-    "sa_net_unix_addr_path_ptr";
-    "sa_std_net_unix_accept";
-    "sa_std_net_unix_accept_addr";
-    "sa_std_net_unix_addr_from_abstract_name";
-    "sa_std_net_unix_addr_from_pathname";
-    "sa_std_net_unix_connect";
-    "sa_std_net_unix_connect_addr";
-    "sa_std_net_unix_datagram_bind";
-    "sa_std_net_unix_datagram_bind_addr";
-    "sa_std_net_unix_datagram_connect";
-    "sa_std_net_unix_datagram_connect_addr";
-    "sa_std_net_unix_datagram_from_raw_fd";
-    "sa_std_net_unix_datagram_local_addr";
-    "sa_std_net_unix_datagram_pair";
-    "sa_std_net_unix_datagram_passcred";
-    "sa_std_net_unix_datagram_peek_from";
-    "sa_std_net_unix_datagram_peer_addr";
-    "sa_std_net_unix_datagram_peer_cred";
-    "sa_std_net_unix_datagram_recv_from";
-    "sa_std_net_unix_datagram_send_to";
-    "sa_std_net_unix_datagram_send_to_addr";
-    "sa_std_net_unix_datagram_set_mark";
-    "sa_std_net_unix_datagram_set_passcred";
-    "sa_std_net_unix_datagram_shutdown";
-    "sa_std_net_unix_datagram_try_clone";
-    "sa_std_net_unix_datagram_unbound";
-    "sa_std_net_unix_listen";
-    "sa_std_net_unix_listen_addr";
-    "sa_std_net_unix_listener_from_raw_fd";
-    "sa_std_net_unix_listener_local_addr";
-    "sa_std_net_unix_listener_try_clone";
-    "sa_std_net_unix_pair";
-    "sa_std_net_unix_stream_from_raw_fd";
-    "sa_std_net_unix_stream_local_addr";
-    "sa_std_net_unix_stream_passcred";
-    "sa_std_net_unix_stream_peer_addr";
-    "sa_std_net_unix_stream_peer_cred";
-    "sa_std_net_unix_stream_set_mark";
-    "sa_std_net_unix_stream_set_passcred";
-    "sa_std_net_unix_stream_try_clone";
-    "sa_std_process_group_id";
-    "sa_std_process_id";
-    "sa_std_process_parent_id";
-    "sa_std_process_user_id";
-    "sa_test_debug_i64";
-    "sa_test_fallible_i32_value";
-    "sa_std_process_run";
-    "sa_std_process_run_command_ext";
-    "sa_std_process_run_command_ext_chroot";
-    "sa_std_process_run_command_ext_groups";
-    "sa_std_process_run_command_ext_pidfd";
-    "sa_std_process_run_command_ext_uid_gid";
-    "sa_std_process_run_cwd";
-    "sa_std_process_spawn";
-    "sa_std_process_spawn_bidi";
-    "sa_std_process_spawn_bidi_cwd";
-    "sa_std_process_spawn_command_ext";
-    "sa_std_process_spawn_command_ext_chroot";
-    "sa_std_process_spawn_command_ext_groups";
-    "sa_std_process_spawn_command_ext_pidfd";
-    "sa_std_process_spawn_command_ext_uid_gid";
-    "sa_std_process_spawn_cwd";
-    "sa_std_process_spawn_stream";
-    "sa_std_process_spawn_stream_command_ext";
-    "sa_std_process_spawn_stream_command_ext_chroot";
-    "sa_std_process_spawn_stream_command_ext_groups";
-    "sa_std_process_spawn_stream_command_ext_pidfd";
-    "sa_std_process_spawn_stream_command_ext_uid_gid";
-    "sa_std_process_spawn_stream_cwd";
-    "sa_std_pidfd_kill";
-    "sa_std_pidfd_send_signal";
-    "sa_std_pidfd_try_wait";
-    "sa_std_pidfd_try_wait_raw";
-    "sa_std_pidfd_wait";
-    "sa_std_pidfd_wait_raw";
-    "sa_std_process_abort";
-    "sa_std_process_child_id";
-    "sa_std_process_close";
-    "sa_std_process_exec_capture";
-    "sa_std_process_exec_capture_cwd";
-    "sa_std_process_exec_command_ext";
-    "sa_std_process_exit_status_code";
-    "sa_std_process_exit_status_continued";
-    "sa_std_process_exit_status_core_dumped";
-    "sa_std_process_exit_status_signal";
-    "sa_std_process_exit_status_stopped_signal";
-    "sa_std_process_into_pidfd";
-    "sa_std_process_kill";
-    "sa_std_process_kill_process_group";
-    "sa_std_process_pidfd";
-    "sa_std_process_read_stderr";
-    "sa_std_process_read_stdout";
-    "sa_std_process_send_process_group_signal";
-    "sa_std_process_send_signal";
-    "sa_std_process_try_wait";
-    "sa_std_process_try_wait_raw";
-    "sa_std_process_wait";
-    "sa_std_process_wait_raw" ]
+(* Builtin extern names as one raw string (space/newline separated,
+   names are [a-z0-9_] only) instead of a 1440-cell string list:
+   the list form cost ~2880 RELATIVE relocations and ~51KB of .data
+   in every process, including object mode and non-asm commands that
+   never consult it.  The shared set is built lazily on first use
+   and reused across units in batch/test processes; treat it as
+   read-only. *)
+let builtin_externs_raw =
+  {|sa_mysql_supported sa_mysql_connect sa_mysql_close sa_mysql_ping
+sa_mysql_query sa_mysql_prepare sa_mysql_stmt_bind_null
+sa_mysql_stmt_bind_i64 sa_mysql_stmt_bind_u64 sa_mysql_stmt_bind_f64
+sa_mysql_stmt_bind_bytes sa_mysql_stmt_param_count sa_mysql_stmt_execute
+sa_mysql_stmt_close sa_mysql_errno sa_mysql_sqlstate sa_mysql_error_message
+sa_mysql_server_version sa_mysql_connection_id sa_mysql_result_free
+sa_mysql_result_has_result_set sa_mysql_result_column_count
+sa_mysql_result_column_name sa_mysql_result_column_type
+sa_mysql_result_row_count sa_mysql_result_next sa_mysql_result_value
+sa_mysql_affected_rows sa_mysql_last_insert_id sa_mysql_result_warnings
+sa_print_bytes sys_print sys_exit sys_argc sys_argv sys_write_file
+sys_read_file sa_std_read sa_pg_connect sa_pg_close sa_pg_server_version
+sa_pg_txn_status sa_pg_last_sqlstate sa_pg_last_error
+sa_pg_last_error_detail sa_pg_exec sa_pg_prepare sa_pg_stmt_param_count
+sa_pg_stmt_free sa_pg_bind_null sa_pg_bind_text sa_pg_bind_i64
+sa_pg_bind_f64 sa_pg_bind_bool sa_pg_execute sa_pg_result_rows
+sa_pg_result_cols sa_pg_col_name sa_pg_col_type_oid sa_pg_cell_is_null
+sa_pg_cell_len sa_pg_cell_copy sa_pg_cell_i64 sa_pg_cell_f64 sa_pg_cell_bool
+sa_pg_rows_affected sa_mem_free sa_mem_realloc memcpy memset memmove memcmp
+strlen sa_math_floor sa_math_ceil sa_math_sqrt malloc free realloc mmap
+munmap mprotect sa_math_sin sa_math_cos sa_math_pow sa_math_random
+sa_math_tan sa_math_asin sa_math_acos sa_math_atan sa_math_atan2
+sa_math_hypot sa_math_sinh sa_math_cosh sa_math_tanh sa_math_exp sa_math_log
+sa_math_log10 sa_math_log2 sa_math_expm1 sa_math_log1p sa_math_frexp
+sa_fmt_i64 sa_fmt_u64 sa_fmt_bool sa_fmt_bytes sa_fmt_buffer_data
+sa_fmt_buffer_len sa_fmt_buffer_free sa_fmt_i64_into sa_fmt_u64_into
+sa_fmt_bool_into sa_fmt_bytes_into sa_fmt_f64 sa_fmt_f64_into
+sa_fmt_f64_shortest sa_fmt_f64_shortest_into fd_open fd_read fd_close signal
+sa_fd_read sa_fd_write sa_fd_close sa_last_errno sqlite3_prepare
+sqlite3_step sqlite3_finalize dlopen dlsym dlclose npm_totalmem
+npm_parallelism npm_isabs npm_ns_isabs npm_iseq npm_ns_iseq ee_new
+ee_max_listeners ee_on ee_emit sa_js_make_callback sa_js_callback_poll
+sa_js_value_release os_user_info ui_username hash_new hash_update
+hash_digest buf_length pthread_spawn sa_pthread_join pthread_drop
+pthread_spawn_detached sa_thr_create sa_thr_join sa_thr_detach sa_thr_exit
+sa_thr_self_id sa_thr_yield sa_thr_tls_get sa_thr_tls_set
+sa_thr_after_fork_child sa_thr_mutex_init sa_thr_mutex_lock
+sa_thr_mutex_try_lock sa_thr_mutex_unlock sa_thr_mutex_owner
+sa_thr_cond_init sa_thr_cond_wait sa_thr_cond_signal sa_thr_cond_broadcast
+sa_unix_fork sa_unix_execve sa_unix_spawn sa_unix_waitpid sa_unix_kill
+sa_unix_setsid sa_unix_setpgid sa_unix_getpgid sa_unix_getsid sa_unix_exit
+sa_unix_lockf sa_pipe sa_dup2 sa_fcntl sa_umask sa_stat sa_lstat sa_fstat
+sa_access sa_chmod sa_fchmod sa_signal_watch sa_signal_pending
+sa_signal_pending_peek sa_signal_ignore sa_sigprocmask sa_sigpending
+sa_signal_default sa_alarm sa_ioctl sa_setitimer sa_getitimer
+sa_thread_current_id sa_thread_yield_now sa_thread_as_pthread_t
+sa_thread_into_pthread_t sa_thread_raw_pthread_join sa_task_spawn
+sa_task_join sa_task_yield sa_task_sleep_ms sa_task_sleep_ns sa_task_detach
+sa_task_current sa_task_live_count sa_task_deadlock_guard_arm
+sa_task_spawn_supervised sa_task_trap_info sa_task_monitor sa_task_net_wait
+sa_chan_make sa_chan_send sa_chan_recv sa_chan_select sa_chan_close
+sa_chan_destroy sa_chan_len sa_chan_cap sa_sync_mutex_new sa_sync_mutex_lock
+sa_sync_mutex_unlock sa_sync_mutex_try_lock sa_sync_rwlock_new
+sa_sync_rwlock_rlock sa_sync_rwlock_runlock sa_sync_rwlock_lock
+sa_sync_rwlock_unlock sa_sync_once_new sa_sync_once_do sa_sync_destroy
+sa_sync_waitgroup_new sa_sync_waitgroup_add sa_sync_waitgroup_done
+sa_sync_waitgroup_wait sa_coop_take_result sa_coop_finish sa_coop_run_main
+sa_global_u64_add sa_global_u64_get sa_global_u64_set sa_global_u64_set_once
+sa_global_bytes_set sa_global_bytes_get sa_num_add_checked
+sa_num_sub_checked sa_num_mul_checked sa_idmap_new sa_idmap_free
+sa_idmap_set sa_idmap_get sa_idmap_set_u64 sa_idmap_get_u64 sa_idmap_has
+sa_idmap_remove sa_idmap_len sa_idmap_clear sa_idset_new sa_idset_free
+sa_idset_add sa_idset_has sa_idset_remove sa_idset_len sa_idset_clear
+sa_term_raw_enter sa_term_raw_leave sa_term_winsize sa_std_tui_supported
+sa_std_tui_create sa_std_tui_destroy sa_std_tui_enter sa_std_tui_leave
+sa_std_tui_resize sa_std_tui_size sa_std_tui_clear sa_std_tui_invalidate
+sa_std_tui_set_cell sa_std_tui_write_text sa_std_tui_render sa_std_tui_flush
+sa_std_tui_feed sa_std_tui_poll_event sa_std_tui_set_cursor
+sa_term_epoll_create sa_term_epoll_ctl sa_term_epoll_wait
+sa_term_epoll_close sa_std_compress_supported sa_std_compress_encode
+sa_std_compress_decode sa_std_compress_buffer_data
+sa_std_compress_buffer_len sa_std_compress_buffer_free
+sa_std_multipart_parse sa_std_multipart_free sa_std_multipart_count
+sa_std_multipart_part_name sa_std_multipart_part_filename
+sa_std_multipart_part_content_type sa_std_multipart_part_header
+sa_std_multipart_part_body sa_std_multipart_builder_new
+sa_std_multipart_builder_free sa_std_multipart_builder_add_field
+sa_std_multipart_builder_add_file sa_std_multipart_builder_boundary
+sa_std_multipart_builder_content_type sa_std_multipart_builder_finish
+sa_std_multipart_buffer_data sa_std_multipart_buffer_len
+sa_std_multipart_buffer_free sa_http_client_new
+sa_http_client_new_with_profile sa_http_client_new_with_proxy
+sa_http_client_new_with_profile_proxy sa_http_client_req_new
+sa_http_client_req_new_joined sa_http_client_req_add_header
+sa_http_client_req_add_openai_auth sa_http_client_req_send_async
+sa_http_client_async_poll sa_http_client_async_take_response
+sa_http_client_async_free sa_http_client_websocket_connect
+sa_http_websocket_read sa_http_client_new_v2 sa_http_client_req_new_v2
+sa_http_client_req_add_header_v2 sa_http_client_req_set_body_v2
+sa_http_client_req_set_timeout_v2
+sa_http_client_req_set_max_response_bytes_v2 sa_http_client_req_send_v2
+sa_http_client_req_send_async_v2 sa_http_client_async_poll_v2
+sa_http_client_async_take_response_v2 sa_http_client_async_cancel_v2
+sa_http_client_async_free_v2 sa_http_client_websocket_connect_v2
+sa_http_websocket_poll_v2 sa_http_client_websocket_connect_unix_v2
+sa_http_client_req_websocket_connect_v2
+sa_http_client_req_websocket_connect_unix_v2 sa_http_client_sse_post
+sa_http_client_sse_read sa_http_client_sse_poll sa_http_client_sse_status
+sa_http_client_sse_free sa_http_client_sse_turn sa_http_client_sse_turn_ex
+sa_http_client_sse_turn_free sa_http_client_sse_turn_free_all
+sa_http_websocket_read_v2 sa_http_websocket_write_v2
+sa_http_websocket_close_v2 sa_http_websocket_free_v2 sa_http_websocket_write
+sa_http_websocket_free sa_http_client_req_set_body sa_http_client_req_send
+sa_http_client_resp_status sa_http_client_resp_body_reader
+sa_http_client_resp_read_chunk sa_http_client_resp_body_ptr
+sa_http_client_resp_body_len sa_http_client_resp_get_header
+sa_http_client_resp_header_count sa_http_client_resp_header_at
+sa_http_client_resp_body_slice sa_http_fetch_bytes sa_http_client_resp_free
+sa_http_client_body_reader_free sa_http_client_req_free sa_http_client_free
+sa_http_server_new sa_http_server_start sa_http_server_accept
+sa_http_server_req_get_method sa_http_server_req_get_path
+sa_http_server_req_get_header sa_http_server_req_get_body
+sa_http_server_req_free sa_http_server_resp_stream_new
+sa_http_server_resp_new sa_http_server_resp_send
+sa_http_server_resp_set_content_type sa_http_server_resp_free
+sa_http_server_resp_stream_write sa_http_server_resp_stream_flush
+sa_http_server_resp_stream_end sa_http_server_resp_stream_free
+sa_http_server_free sa_http_server_new_v2 sa_http_server_start_v2
+sa_http_server_accept_v2 sa_http_server_try_ready_v2 sa_http_server_hist_v2
+sa_http_server_hist_reset_v2 sa_http_server_req_free_v2
+sa_http_server_resp_new_v2 sa_http_server_resp_free_v2
+sa_http_server_free_v2 sa_http_server_req_get_target_v2
+sa_http_server_req_get_query_v2 sa_http_server_resp_add_header_v2
+sa_http_server_resp_send_v2 sa_http_server_resp_send_head_v2
+sa_http_server_resp_stream_new_v2 sa_http_server_resp_stream_add_header_v2
+sa_http_server_resp_stream_write_v2 sa_http_server_resp_stream_flush_v2
+sa_http_server_resp_stream_end_v2 sa_http_server_resp_stream_free_v2
+sa_http_server_req_peer_addr_v2 sa_http_server_resp_send_file_v2
+sa_http_server_set_max_body_bytes sa_http_server_stop_serving
+sa_http_server_serve_threaded sa_http_server_websocket_upgrade
+sa_http_server_websocket_read sa_http_server_websocket_write
+sa_http_server_websocket_free sa_http_server_websocket_upgrade_v2
+sa_http_server_websocket_read_v2 sa_http_server_websocket_write_v2
+sa_http_server_websocket_poll_v2 sa_http_server_websocket_close_v2
+sa_http_server_websocket_free_v2 sa_io_stdin sa_io_stdout sa_io_stderr
+sa_io_write sa_io_write_all sa_io_read sa_io_read_exact sa_io_read_line
+sa_io_buffer_data sa_io_buffer_len sa_io_buffer_free sa_io_close sa_io_flush
+sa_io_writev_all sa_io_writev_pairs sa_env_get sa_env_has sa_env_set_var
+sa_env_remove_var sa_env_current_dir sa_env_set_current_dir sa_env_temp_dir
+sa_env_current_exe sa_env_home_dir sa_env_args_json sa_env_argc
+sa_env_vars_json sa_env_split_paths_json sa_env_join_paths_json
+sa_env_xdg_data_home_dir sa_env_xdg_config_home_dir
+sa_env_xdg_state_home_dir sa_env_xdg_cache_home_dir sa_env_xdg_data_dirs
+sa_env_xdg_config_dirs sa_env_buffer_data sa_env_buffer_len
+sa_env_buffer_free sa_time_instant_ns sa_time_cpu_ns sa_time_unix_s
+sa_time_unix_ms sa_time_unix_ns sa_time_utc_now sa_time_sleep_ns
+sa_time_sleep_ms sa_time_iso_from_unix_ms sa_time_parse_iso
+sa_time_get_full_year sa_time_get_month sa_time_get_date sa_time_get_hours
+sa_time_get_minutes sa_time_get_seconds sa_time_get_milliseconds
+sa_time_get_day sa_time_set_field sa_time_format_utc sa_time_buffer_data
+sa_time_buffer_len sa_time_buffer_free sa_parse_float sa_unicode_normalize
+sa_json_parse sa_json_kind sa_json_object_get sa_json_array_get
+sa_json_object_key_at sa_json_object_get_string sa_json_object_get_bool
+sa_json_as_bool sa_json_object_get_i64 sa_json_as_i64 sa_json_object_get_f64
+sa_json_as_f64 sa_json_object_set_string sa_json_object_set_i64
+sa_json_object_set_f64 sa_json_object_set_bool sa_json_object_set_null
+sa_json_object_set_node sa_json_object_remove sa_json_array_push_string
+sa_json_array_push_i64 sa_json_array_push_f64 sa_json_array_push_bool
+sa_json_array_push_null sa_json_array_push_node sa_json_string_ptr
+sa_json_string_len sa_json_value_count sa_json_free sa_json_stringify
+sa_json_buffer_data sa_json_buffer_len sa_json_buffer_free
+sa_json_writer_new sa_json_writer_begin_object sa_json_writer_begin_array
+sa_json_writer_end_object sa_json_writer_end_array
+sa_json_writer_object_field sa_json_writer_field_string
+sa_json_writer_field_bool sa_json_writer_field_i64 sa_json_writer_field_f64
+sa_json_writer_field_null sa_json_writer_field_node
+sa_json_writer_write_bool sa_json_writer_write_i64 sa_json_writer_write_f64
+sa_json_writer_write_string sa_json_writer_write_null
+sa_json_writer_write_node sa_json_writer_finish sa_json_writer_finish_buffer
+sa_json_writer_free sa_json_scanner_new sa_json_scanner_feed
+sa_json_scanner_end_input sa_json_scanner_next sa_json_scanner_free
+sa_json_stream_new sa_json_stream_next sa_json_stream_get_slice_ptr
+sa_json_stream_get_slice_len sa_json_stream_free sa_mem_copy
+sa_mem_copy_nonoverlapping sa_mem_set sa_growvec_new sa_growvec_len
+sa_growvec_reserved sa_growvec_capacity sa_growvec_is_empty
+sa_growvec_data_ptr sa_growvec_push sa_growvec_extend_from_slice
+sa_growvec_free sa_str_is_ascii sa_str_eq_ignore_ascii_case
+sa_str_utf8_validate sa_str_utf8_char_count sa_str_utf8_char_at
+sa_str_utf8_char_at_byte sa_str_utf8_lossy_next sa_str_utf8_char_range_at
+sa_str_trim_ascii_start_index sa_str_trim_ascii_end_len sa_string_concat
+sa_string_from_char_code sa_string_from_code_point sa_string_from_bytes
+sa_string_index_stat sa_string_index_of sa_string_index_of_fold
+sa_string_index_rel sa_string_last_index_of sa_string_last_byte
+sa_string_index_byte sa_string_starts_with sa_string_ends_with
+sa_string_to_lower_ascii sa_string_to_upper_ascii sa_string_repeat
+sa_string_pad_start sa_string_pad_end sa_string_replace
+sa_string_code_point_at sa_fs_chown sa_fs_chroot sa_fs_copy_file
+sa_fs_create_dir sa_fs_create_dir_mode sa_fs_dir_buffer_data
+sa_fs_dir_buffer_free sa_fs_dir_buffer_len sa_fs_dir_entries_entry
+sa_fs_dir_entries_free sa_fs_dir_entries_len sa_fs_dir_entry_file_name_len
+sa_fs_dir_entry_file_name_ptr sa_fs_dir_entry_free sa_fs_dir_entry_ino
+sa_fs_dir_entry_kind sa_fs_dir_entry_name_len sa_fs_dir_entry_name_ptr
+sa_fs_fchown sa_fs_file_close sa_fs_file_create sa_fs_file_flush
+sa_fs_file_open sa_fs_file_read sa_fs_file_read_exact sa_fs_file_seek
+sa_fs_file_sync sa_fs_file_sync_data sa_fs_file_truncate sa_fs_file_write
+sa_fs_file_write_all sa_fs_hard_link sa_fs_lchown sa_fs_make_dir
+sa_fs_make_dir_mode sa_fs_metadata sa_fs_metadata_accessed_ms
+sa_fs_metadata_blksize sa_fs_metadata_blocks sa_fs_metadata_changed_ms
+sa_fs_metadata_created_ms sa_fs_metadata_dev sa_fs_metadata_free
+sa_fs_metadata_gid sa_fs_metadata_ino sa_fs_metadata_is_block_device
+sa_fs_metadata_is_char_device sa_fs_metadata_is_directory
+sa_fs_metadata_is_fifo sa_fs_metadata_is_file sa_fs_metadata_is_socket
+sa_fs_metadata_is_symlink sa_fs_metadata_json sa_fs_metadata_len
+sa_fs_metadata_mode sa_fs_metadata_modified_ms sa_fs_metadata_nlink
+sa_fs_metadata_rdev sa_fs_metadata_st_atime sa_fs_metadata_st_atime_nsec
+sa_fs_metadata_st_blksize sa_fs_metadata_st_blocks sa_fs_metadata_st_ctime
+sa_fs_metadata_st_ctime_nsec sa_fs_metadata_st_dev sa_fs_metadata_st_gid
+sa_fs_metadata_st_ino sa_fs_metadata_st_mode sa_fs_metadata_st_mtime
+sa_fs_metadata_st_mtime_nsec sa_fs_metadata_st_nlink sa_fs_metadata_st_rdev
+sa_fs_metadata_st_size sa_fs_metadata_st_uid sa_fs_metadata_uid
+sa_fs_mkdir_p sa_fs_mkfifo sa_fs_read_buffer_data sa_fs_read_buffer_free
+sa_fs_read_buffer_len sa_std_net_interface_addresses_json
+sa_fs_read_dir_entries sa_fs_read_dir_json sa_fs_read_file
+sa_fs_read_file_base64 sa_fs_read_file_view sa_fs_read_to_string
+sa_fs_remove_dir sa_fs_remove_dir_all sa_fs_remove_file sa_fs_remove_path
+sa_fs_rename sa_fs_set_permissions sa_fs_set_times_ms sa_fs_symlink
+sa_fs_watch_add sa_fs_watch_close sa_fs_watch_create sa_fs_watch_next
+sa_fs_watch_poll sa_fs_watch_remove sa_fs_write_file sa_fs_write_file_base64
+sa_std_fd_as_raw sa_std_fd_close_raw sa_std_fd_dup sa_std_fd_dup_raw
+sa_std_fd_from_raw sa_std_fd_into_raw sa_std_fd_is_terminal
+sa_std_fs_canonicalize sa_std_fs_dir_entries_get sa_std_fs_exists
+sa_std_fs_file_from_raw_fd sa_std_fs_file_read sa_std_fs_file_read_at
+sa_std_fs_file_read_exact_at sa_std_fs_file_seek sa_std_fs_file_write
+sa_std_fs_file_write_all_at sa_std_fs_file_write_at sa_std_fs_len
+sa_std_fs_metadata sa_std_fs_metadata_free sa_std_fs_metadata_json
+sa_std_fs_open_create_excl sa_std_fs_open_options sa_std_fs_open_read
+sa_std_fs_open_write sa_std_fs_read_dir_entries sa_std_fs_read_dir_json
+sa_std_fs_read_file sa_std_fs_read_file_base64 sa_std_fs_read_link
+sa_std_fs_read_to_string sa_std_fs_remove sa_std_fs_try_exists sa_std_close
+sa_net_ipv4_parse_ascii sa_net_ipv6_parse_ascii
+sa_net_socket_addr_v4_parse_ascii sa_net_socket_addr_v6_parse_ascii
+sa_net_ipv4_format_ascii sa_net_ipv6_format_ascii
+sa_net_socket_addr_v4_format_ascii sa_net_socket_addr_v6_format_ascii
+sa_std_net_to_socket_addr_first sa_std_net_to_socket_addr_list
+sa_std_net_addr_list_next sa_std_net_addr_list_remaining
+sa_std_net_addr_list_reset sa_std_net_addr_list_free sa_net_addr_host
+sa_net_addr_host_len sa_net_addr_port sa_net_addr_family
+sa_net_addr_scope_id sa_std_net_addr_format sa_net_addr_free
+sa_std_net_hostname sa_std_last_error sa_std_net_addr_reverse_lookup
+sa_net_tcp_connect sa_net_tcp_listener_accept sa_net_tcp_listener_bind
+sa_net_tcp_listener_close sa_net_tcp_listener_local_addr
+sa_net_tcp_stream_close sa_net_tcp_stream_flush sa_net_tcp_stream_peer_addr
+sa_net_tcp_stream_peek sa_net_tcp_stream_read sa_net_tcp_stream_read_exact
+sa_net_tcp_stream_read_timeout sa_net_tcp_stream_set_nodelay
+sa_net_tcp_stream_set_nonblocking sa_net_tcp_stream_set_read_timeout
+sa_net_tcp_stream_set_ttl sa_net_tcp_stream_set_write_timeout
+sa_net_tcp_stream_shutdown sa_net_tcp_stream_write
+sa_net_tcp_stream_write_all sa_net_tcp_stream_write_timeout sa_net_udp_bind
+sa_net_udp_close sa_net_udp_connect sa_net_udp_local_addr sa_net_udp_peek
+sa_net_udp_peek_from sa_net_udp_recv sa_net_udp_recv_from sa_net_udp_send
+sa_net_udp_send_to sa_net_udp_set_broadcast sa_net_udp_set_multicast_loop_v4
+sa_net_udp_set_multicast_ttl_v4 sa_net_udp_set_nonblocking
+sa_net_udp_set_read_timeout sa_net_udp_set_ttl sa_net_udp_set_write_timeout
+sa_std_net_socket_getsockopt sa_std_net_socket_getsockopt_int
+sa_std_net_socket_setsockopt sa_std_net_socket_setsockopt_int
+sa_std_net_tcp_accept sa_std_net_tcp_accept_addr sa_std_net_tcp_connect
+sa_std_net_tcp_connect_timeout sa_std_net_tcp_connect_timeout_addr
+sa_std_net_tcp_connect_timeout_all sa_std_net_tcp_listen
+sa_std_net_tcp_listener_from_raw_fd sa_std_net_tcp_listener_local_addr
+sa_std_net_tcp_listener_only_v6 sa_std_net_tcp_listener_set_nonblocking
+sa_std_net_tcp_listener_set_only_v6 sa_std_net_tcp_listener_set_reuseaddr
+sa_std_net_tcp_listener_set_reuseport sa_std_net_tcp_listener_set_ttl
+sa_std_net_tcp_listener_take_error sa_std_net_tcp_listener_try_clone
+sa_std_net_tcp_listener_ttl sa_std_net_tcp_stream_deferaccept
+sa_std_net_tcp_stream_from_raw_fd sa_std_net_tcp_stream_keepalive
+sa_std_net_tcp_stream_linger sa_std_net_tcp_stream_local_addr
+sa_std_net_tcp_stream_nodelay sa_std_net_tcp_stream_peek
+sa_std_net_tcp_stream_peer_addr sa_std_net_tcp_stream_quickack
+sa_std_net_tcp_stream_read sa_std_net_tcp_stream_read_timeout
+sa_std_net_tcp_stream_read_vectored sa_std_net_tcp_stream_recv_buffer_size
+sa_std_net_tcp_stream_send_buffer_size sa_std_net_tcp_stream_send_file
+sa_std_net_tcp_stream_set_deferaccept sa_std_net_tcp_stream_set_keepalive
+sa_std_net_tcp_stream_set_keepalive_params sa_std_net_tcp_stream_set_linger
+sa_std_net_tcp_stream_set_nodelay sa_std_net_tcp_stream_set_nonblocking
+sa_std_net_tcp_stream_set_quickack sa_std_net_tcp_stream_set_read_timeout
+sa_std_net_tcp_stream_set_recv_buffer_size
+sa_std_net_tcp_stream_set_send_buffer_size sa_std_net_tcp_stream_set_ttl
+sa_std_net_tcp_stream_set_write_timeout sa_std_net_tcp_stream_take_error
+sa_std_net_tcp_stream_try_clone sa_std_net_tcp_stream_ttl
+sa_std_net_tcp_stream_write sa_std_net_tcp_stream_write_timeout
+sa_std_net_tcp_stream_write_vectored sa_std_net_udp_bind
+sa_std_net_udp_broadcast sa_std_net_udp_connect sa_std_net_udp_connect_addr
+sa_std_net_udp_from_raw_fd sa_std_net_udp_local_addr
+sa_std_net_udp_multicast_hops_v6 sa_std_net_udp_multicast_loop_v4
+sa_std_net_udp_multicast_loop_v6 sa_std_net_udp_multicast_ttl_v4
+sa_std_net_udp_only_v6 sa_std_net_udp_peek sa_std_net_udp_peek_from
+sa_std_net_udp_peer_addr sa_std_net_udp_read_timeout sa_std_net_udp_recv
+sa_std_net_udp_recv_buffer_size sa_std_net_udp_recv_from
+sa_std_net_udp_recv_from_vectored sa_std_net_udp_recv_msg
+sa_std_net_udp_recv_multi sa_std_net_poll_wait sa_std_net_raw_socket
+sa_std_net_error_code_from_status sa_std_net_error_code_from_posix_errno
+sa_std_net_error_code_from_wsa_error sa_std_net_error_code_from_native_error
+sa_std_net_error_code_name sa_std_net_error_platform sa_std_net_sha256_hex
+sa_std_net_ja4_hash12 sa_std_net_ja3_hash sa_std_ws_accept_key
+sa_std_ws_frame_parse sa_std_ws_frame_build sa_std_ws_frame_build_unmasked
+sa_std_ws_unmask sa_std_url_parse sa_std_net_udp_send
+sa_std_net_udp_send_buffer_size sa_std_net_udp_send_to
+sa_std_net_udp_send_to_addr sa_std_net_udp_send_to_vectored
+sa_std_net_udp_send_vectored sa_std_net_udp_set_broadcast
+sa_std_net_udp_set_multicast_hops_v6 sa_std_net_udp_set_multicast_loop_v4
+sa_std_net_udp_set_multicast_loop_v6 sa_std_net_udp_set_multicast_ttl_v4
+sa_std_net_udp_set_multicast_if_v4 sa_std_net_udp_multicast_if_v4
+sa_std_net_udp_set_multicast_if_v6 sa_std_net_udp_multicast_if_v6
+sa_host_is_bun sa_thread_local_slot sa_thread_local_supported
+sa_crypto_random_bytes sa_crypto_timing_safe_equal sa_deno_random_uuid
+sa_pem_decode sa_cookie_parse_set_cookie sa_cookie_last_error sa_cookie_free
+sa_cookie_new sa_cookie_name sa_cookie_value sa_cookie_domain sa_cookie_path
+sa_cookie_expires sa_cookie_max_age sa_cookie_flags sa_cookie_same_site
+sa_cookie_is_host_only sa_cookie_set_domain sa_cookie_set_path
+sa_cookie_set_expires sa_cookie_set_max_age sa_cookie_clear_expiry
+sa_cookie_set_secure sa_cookie_set_http_only sa_cookie_set_partitioned
+sa_cookie_set_same_site sa_cookie_serialize sa_cookie_serialize_pair
+sa_cookie_is_expired sa_cookie_domain_match sa_cookie_path_match
+sa_cookie_header_pair_count sa_cookie_header_pair_at sa_cookie_jar_new
+sa_cookie_jar_free sa_cookie_jar_set_policy sa_cookie_jar_policy
+sa_cookie_jar_store sa_cookie_jar_header sa_cookie_jar_count
+sa_cookie_jar_at sa_cookie_jar_clear sa_cookie_jar_evict_expired
+sa_cookie_jar_save sa_cookie_jar_load sa_cookie_jar_request_header
+sa_cookie_jar_store_response sa_toml_parse sa_toml_free sa_toml_last_error
+sa_toml_kind sa_toml_get_string sa_toml_get_datetime sa_toml_get_i64
+sa_toml_get_f64 sa_toml_get_bool sa_toml_array_len sa_toml_table_len
+sa_toml_array_get_string sa_toml_array_get_i64 sa_toml_new
+sa_toml_table_key_at sa_toml_set_string sa_toml_set_datetime sa_toml_set_i64
+sa_toml_set_f64 sa_toml_set_bool sa_toml_set_table sa_toml_remove
+sa_toml_array_push_string sa_toml_array_push_datetime sa_toml_array_push_i64
+sa_toml_array_push_f64 sa_toml_array_push_bool sa_toml_array_push_table
+sa_toml_stringify sa_yaml_parse sa_yaml_parse_at sa_yaml_count_documents
+sa_yaml_free sa_yaml_last_error sa_yaml_kind sa_yaml_get_string
+sa_yaml_get_i64 sa_yaml_get_f64 sa_yaml_get_bool sa_yaml_array_len
+sa_yaml_table_len sa_yaml_array_get_string sa_yaml_array_get_i64
+sa_yaml_table_key_at sa_yaml_new sa_yaml_set_string sa_yaml_set_i64
+sa_yaml_set_f64 sa_yaml_set_bool sa_yaml_set_null sa_yaml_set_table
+sa_yaml_remove sa_yaml_array_push_string sa_yaml_array_push_i64
+sa_yaml_array_push_f64 sa_yaml_array_push_bool sa_yaml_array_push_null
+sa_yaml_array_push_table sa_yaml_stringify sa_yaml_to_json sa_pty_spawn
+sa_pty_spawn_cwd sa_pty_read sa_pty_write sa_pty_poll sa_pty_resize
+sa_pty_winsize sa_pty_pid sa_pty_master_fd sa_pty_kill sa_pty_try_wait
+sa_pty_close sa_md5 sa_sha1 sa_sha256 sa_sha384 sa_sha512 sa_hmac_sha1
+sa_hmac_sha256 sa_hmac_sha512 sa_hmac_sha1_hex sa_hmac_sha256_hex
+sa_pbkdf2_hmac_sha256 sa_hkdf_sha256 sa_base64url_encode sa_base64url_decode
+sa_b64dec_simd sa_deno_btoa sa_deno_atob sa_modstate_get_u64
+sa_modstate_set_u64 sa_modstate_slot sa_std_println sa_sys_exit
+sa_bytes_buffer_new sa_regex_compile sa_regex_match sa_regex_group_ptr
+sa_regex_group_len sa_regex_group_start sa_regex_group_count sa_regex_free
+sa_regex_match_free sa_regex_match_all sa_regex_match_list_count
+sa_regex_match_list_at sa_regex_match_list_free sa_regex_replace
+sa_regex_replace_all sa_regex_buffer_data sa_regex_buffer_len
+sa_regex_buffer_free sa_regex_split sa_regex_split_count sa_regex_split_ptr
+sa_regex_split_len sa_regex_split_free sa_std_tls_client_config_new
+sa_std_tls_client_config_free sa_std_tls_client_config_set_server_name
+sa_std_tls_client_config_add_ca_file sa_std_tls_client_config_add_ca_memory
+sa_std_tls_client_config_set_insecure_no_verification
+sa_std_tls_client_config_set_verify_self_signed sa_std_tls_client_supported
+sa_std_tls_client_peer_cert_json sa_std_tls_shaped_supported
+sa_std_tls_shaped_connect sa_b64dec sa_hexdec sa_hexdec_simd sa_mfind_u8
+sa_mfind_u32 sa_esc_html sa_std_quic_supported sa_std_http3_supported
+sa_std_quic_capabilities_json sa_std_quic_constants_json
+sa_std_http3_constants_json sa_std_quic_buffer_data sa_std_quic_buffer_len
+sa_std_quic_buffer_free sa_std_dtls_supported sa_std_dtls_status_json
+sa_std_dtls_buffer_data sa_std_dtls_buffer_len sa_std_dtls_buffer_free
+sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
+sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len
+sa_std_tls_client_close sa_std_tls_client_connect
+sa_std_tls_client_connect_config sa_std_tls_client_read
+sa_std_tls_client_start_tls sa_std_tls_client_status_json
+sa_std_tls_client_write sa_std_tls_server_accept sa_std_tls_server_close
+sa_std_tls_server_ctx_create sa_std_tls_server_ctx_create_memory
+sa_std_tls_server_ctx_free sa_std_tls_server_ctx_require_client_cert
+sa_std_tls_server_ctx_set_alpn sa_std_tls_server_ctx_set_version_bounds
+sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
+sa_std_tls_server_read sa_std_tls_server_session_verify_result
+sa_std_tls_server_write sa_std_tls_shaped_buffer_data sa_ts_available
+sa_ts_parser_new sa_ts_parser_free sa_ts_parser_set_language sa_ts_parse
+sa_ts_tree_free sa_ts_tree_root sa_ts_tree_sexp sa_ts_node_free
+sa_ts_node_type sa_ts_node_text sa_ts_node_byte_range sa_ts_node_child_count
+sa_ts_node_named_child_count sa_ts_node_child sa_ts_node_child_by_field
+sa_ts_node_parent sa_ts_node_is_named sa_ts_node_is_missing
+sa_ts_node_has_error sa_ts_node_start_point sa_ts_node_end_point
+sa_ts_query_new sa_ts_query_free sa_ts_query_pattern_count
+sa_ts_query_capture_count sa_ts_query_capture_name sa_ts_query_cursor_new
+sa_ts_query_cursor_free sa_ts_query_exec sa_ts_query_next_match
+sa_ts_query_match_capture sa_ts_tree_edit sa_ts_parse_incremental
+sa_std_ssh_supported sa_std_ssh_buffer_data sa_std_ssh_buffer_len
+sa_std_ssh_buffer_free sa_std_ssh_client_connect
+sa_std_ssh_hostkey_fingerprint sa_std_ssh_auth_password
+sa_std_ssh_auth_keyfile sa_std_ssh_exec sa_std_ssh_sftp_read
+sa_std_ssh_sftp_write sa_std_ssh_sftp_stat sa_std_ssh_session_close
+sa_std_ssh_server_listen sa_std_ssh_server_bind_close
+sa_std_ssh_server_accept sa_std_ssh_server_auth_next
+sa_std_ssh_server_auth_accept sa_std_ssh_server_auth_deny
+sa_std_ssh_server_channel_accept sa_std_ssh_server_channel_exec
+sa_std_ssh_channel_write sa_std_ssh_channel_read
+sa_std_ssh_channel_send_exit sa_std_ssh_channel_close
+sa_std_ssh_server_session_close sa_std_tls_shaped_buffer_free
+sa_std_tls_shaped_buffer_len sa_std_tls_shaped_close
+sa_std_tls_shaped_hello_ja3 sa_std_tls_shaped_hello_ja3_string
+sa_std_tls_shaped_hello_ja4 sa_std_tls_shaped_negotiated_json
+sa_std_tls_shaped_peer_cert_chain_json sa_std_tls_shaped_read
+sa_std_tls_shaped_session_blob sa_std_tls_shaped_start_tls
+sa_std_tls_shaped_write sa_std_dtls_server_ctx_create
+sa_std_dtls_server_ctx_free sa_std_dtls_server_accept
+sa_std_dtls_server_read sa_std_dtls_server_write sa_std_dtls_server_close
+sa_std_quic_endpoint_create sa_std_quic_endpoint_destroy
+sa_std_quic_client_connect sa_std_quic_server_listen sa_std_quic_server_poll
+sa_std_quic_server_accept sa_std_quic_conn_poll
+sa_std_quic_conn_handshake_completed sa_std_quic_conn_close
+sa_std_quic_stream_open sa_std_quic_stream_write sa_std_quic_stream_read
+sa_std_http3_session_create sa_std_http3_session_bind
+sa_std_http3_session_destroy sa_std_http3_submit_request
+sa_std_http3_server_next_request sa_std_http3_request_field
+sa_std_http3_submit_response sa_std_http3_response_status
+sa_std_http3_stream_read sa_std_tls_server_supported
+sa_std_tls_server_status_json sa_std_tls_server_buffer_data
+sa_std_tls_server_buffer_len sa_std_tls_server_buffer_free
+sa_std_http2_supported sa_std_http2_status_json sa_std_http2_constants_json
+sa_std_http2_get_default_settings_json sa_std_http2_sensitive_headers
+sa_std_http2_nghttp2_version_json sa_netx_init sa_netx_listen
+sa_netx_recv_ticket sa_netx_push_outbound sa_netx_broadcast
+sa_netx_close_slot sa_netx_shutdown sa_std_http2_client_request
+sa_std_http2_client_request_with_settings sa_std_http2_get_packed_settings
+sa_std_http2_get_unpacked_settings_json
+sa_std_http2_perform_server_handshake sa_std_http2_buffer_data
+sa_std_http2_buffer_len sa_std_http2_buffer_free sa_std_ws_client_supported
+sa_std_ws_client_connect sa_std_ws_client_add_ca_file
+sa_std_ws_client_send_text sa_std_ws_client_send_binary
+sa_std_ws_client_ping sa_std_ws_client_recv sa_std_ws_client_close
+sa_std_ws_client_status_json sa_std_ws_client_buffer_data
+sa_std_ws_client_buffer_len sa_std_ws_client_buffer_free sa_bcrypt_hash
+sa_bcrypt_verify sa_keyring_available sa_keyring_set sa_keyring_get
+sa_keyring_remove sa_fs_dir_entries_bulk sa_x509_spki sa_x509_subject
+sa_x509_subject_cn sa_x509_public_key sa_x509_validity
+sa_ecdsa_signature_der_to_raw sa_ecdsa_signature_raw_to_der
+sa_ed25519_public_key sa_ed25519_sign sa_ed25519_verify sa_mlkem768_keygen
+sa_mlkem768_encaps sa_mlkem768_decaps sa_aes_gcm_encrypt sa_aes_gcm_decrypt
+sa_ed25519_public_key_from_spki sa_ed25519_seed_from_pkcs8
+sa_rsa_jwk_to_spki sa_rsa_spki_to_jwk sa_rsa_pkcs1_verify sa_rsa_pkcs1_sign
+sa_rsa_oaep_sha256_decrypt sa_rsa_generate_keypair
+sa_ecdsa_p256_public_key_from_spki sa_ecdsa_p256_verify
+sa_ecdsa_p256_verify_prehashed sa_ecdsa_p256_sign sa_bytes_buffer_append
+sa_bytes_buffer_append_byte sa_bytes_buffer_data sa_bytes_buffer_len
+sa_bytes_buffer_clear sa_bytes_buffer_free sa_fmt_buffer_write_to
+sa_std_net_udp_set_nonblocking sa_std_net_udp_set_only_v6
+sa_std_net_udp_set_read_timeout sa_std_net_udp_set_recv_buffer_size
+sa_std_net_udp_set_send_buffer_size sa_std_net_udp_set_ttl
+sa_std_net_udp_set_write_timeout sa_std_net_udp_take_error
+sa_std_net_udp_try_clone sa_std_net_udp_ttl sa_std_net_udp_write_timeout
+sa_net_udp_join_multicast_v4 sa_net_udp_join_multicast_v6
+sa_net_udp_leave_multicast_v4 sa_net_udp_leave_multicast_v6
+sa_std_net_udp_join_multicast_v4 sa_std_net_udp_join_multicast_v6
+sa_std_net_udp_leave_multicast_v4 sa_std_net_udp_leave_multicast_v6
+sa_assert_eq_i64 sa_assert_eq_i64_at sa_net_unix_addr_abstract_len
+sa_net_unix_addr_abstract_ptr sa_net_unix_addr_free
+sa_net_unix_addr_is_unnamed sa_net_unix_addr_kind sa_net_unix_addr_path_len
+sa_net_unix_addr_path_ptr sa_std_net_unix_accept sa_std_net_unix_accept_addr
+sa_std_net_unix_addr_from_abstract_name sa_std_net_unix_addr_from_pathname
+sa_std_net_unix_connect sa_std_net_unix_connect_addr
+sa_std_net_unix_datagram_bind sa_std_net_unix_datagram_bind_addr
+sa_std_net_unix_datagram_connect sa_std_net_unix_datagram_connect_addr
+sa_std_net_unix_datagram_from_raw_fd sa_std_net_unix_datagram_local_addr
+sa_std_net_unix_datagram_pair sa_std_net_unix_datagram_passcred
+sa_std_net_unix_datagram_peek_from sa_std_net_unix_datagram_peer_addr
+sa_std_net_unix_datagram_peer_cred sa_std_net_unix_datagram_recv_from
+sa_std_net_unix_datagram_send_to sa_std_net_unix_datagram_send_to_addr
+sa_std_net_unix_datagram_set_mark sa_std_net_unix_datagram_set_passcred
+sa_std_net_unix_datagram_shutdown sa_std_net_unix_datagram_try_clone
+sa_std_net_unix_datagram_unbound sa_std_net_unix_listen
+sa_std_net_unix_listen_addr sa_std_net_unix_listener_from_raw_fd
+sa_std_net_unix_listener_local_addr sa_std_net_unix_listener_try_clone
+sa_std_net_unix_pair sa_std_net_unix_stream_from_raw_fd
+sa_std_net_unix_stream_local_addr sa_std_net_unix_stream_passcred
+sa_std_net_unix_stream_peer_addr sa_std_net_unix_stream_peer_cred
+sa_std_net_unix_stream_set_mark sa_std_net_unix_stream_set_passcred
+sa_std_net_unix_stream_try_clone sa_std_process_group_id sa_std_process_id
+sa_std_process_parent_id sa_std_process_user_id sa_test_debug_i64
+sa_test_fallible_i32_value sa_std_process_run sa_std_process_run_command_ext
+sa_std_process_run_command_ext_chroot sa_std_process_run_command_ext_groups
+sa_std_process_run_command_ext_pidfd sa_std_process_run_command_ext_uid_gid
+sa_std_process_run_cwd sa_std_process_spawn sa_std_process_spawn_bidi
+sa_std_process_spawn_bidi_cwd sa_std_process_spawn_command_ext
+sa_std_process_spawn_command_ext_chroot
+sa_std_process_spawn_command_ext_groups
+sa_std_process_spawn_command_ext_pidfd
+sa_std_process_spawn_command_ext_uid_gid sa_std_process_spawn_cwd
+sa_std_process_spawn_stream sa_std_process_spawn_stream_command_ext
+sa_std_process_spawn_stream_command_ext_chroot
+sa_std_process_spawn_stream_command_ext_groups
+sa_std_process_spawn_stream_command_ext_pidfd
+sa_std_process_spawn_stream_command_ext_uid_gid
+sa_std_process_spawn_stream_cwd sa_std_pidfd_kill sa_std_pidfd_send_signal
+sa_std_pidfd_try_wait sa_std_pidfd_try_wait_raw sa_std_pidfd_wait
+sa_std_pidfd_wait_raw sa_std_process_abort sa_std_process_child_id
+sa_std_process_close sa_std_process_exec_capture
+sa_std_process_exec_capture_cwd sa_std_process_exec_command_ext
+sa_std_process_exit_status_code sa_std_process_exit_status_continued
+sa_std_process_exit_status_core_dumped sa_std_process_exit_status_signal
+sa_std_process_exit_status_stopped_signal sa_std_process_into_pidfd
+sa_std_process_kill sa_std_process_kill_process_group sa_std_process_pidfd
+sa_std_process_read_stderr sa_std_process_read_stdout
+sa_std_process_send_process_group_signal sa_std_process_send_signal
+sa_std_process_try_wait sa_std_process_try_wait_raw sa_std_process_wait
+sa_std_process_wait_raw|}
+
+let builtin_extern_set : (string, unit) Hashtbl.t Lazy.t =
+  lazy
+    (let t = Hashtbl.create 2048 in
+     let raw = builtin_externs_raw in
+     let n = String.length raw in
+     let is_sep c = c = ' ' || c = '\n' in
+     let rec scan i =
+       if i < n then
+         if is_sep raw.[i] then scan (i + 1)
+         else begin
+           let rec stop j =
+             if j < n && not (is_sep raw.[j]) then stop (j + 1) else j
+           in
+           let j = stop i in
+           Hashtbl.replace t (String.sub raw i (j - i)) ();
+           scan j
+         end
+     in
+     scan 0;
+     t)
 
 (* DTLS 1.2 server ASM (B2): cookie exchange, server flight,
    client flight verification, epoch-1 AEAD app data. Mirrors the
@@ -134343,11 +133984,11 @@ sa_mysql_result_warnings:
      once -- the old List.mem over ~1100 builtin names per extern
      sig made this O(externs * builtins) fixed cost per chunk
      (komodo backend profile, 64479) *)
-  let builtin_set = Hashtbl.create 2048 in
-  List.iter (fun n -> Hashtbl.replace builtin_set n ()) builtin_externs;
-  List.iter
-    (fun fsig ->
-       if mode <> Runtime && is_extern fsig
+  if mode <> Runtime then begin
+    let builtin_set = Lazy.force builtin_extern_set in
+    List.iter
+      (fun fsig ->
+         if is_extern fsig
           && not (Hashtbl.mem builtin_set fsig.fname)
           && not (defined fsig.fname)
        then begin
@@ -134357,9 +133998,10 @@ sa_mysql_result_warnings:
          e "    mov edi, 99";
          e "    mov eax, 231";
          e "    syscall";
-         e "    ud2"
-       end)
-    m.sigs
+           e "    ud2"
+         end)
+      m.sigs
+  end
 
 let emit_asm ?(link = Static) ?(mode = Whole) m =
   let inline_plan =
@@ -134759,8 +134401,7 @@ sa_yaml_prev_len: .skip 8|};
        runtime state) becomes a global symbol so unit objects can
        link against it; .L* helpers stay local to the runtime *)
     let out = Buffer.create (String.length src + 4096) in
-    let builtin_names = Hashtbl.create 2048 in
-    List.iter (fun n -> Hashtbl.replace builtin_names n ()) builtin_externs;
+    let builtin_names = Lazy.force builtin_extern_set in
     List.iter
       (fun line ->
          let n = String.length line in
