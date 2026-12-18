@@ -258,33 +258,64 @@ let do_build_asm_one opts flags path =
 
 (* Batch build-asm: multiple .sa units, fork pool (--jobs N,
    default 1 = serial in-process), optional content cache
-   (--cache-dir DIR): key is digest of source + link/mode/version;
-   units with @import/INCLUDE or a .sai sidecar bypass the cache
-   because their dependencies are not in the key.  Cache hit
+   (--cache-dir DIR): key digests the dependency manifest
+   (Flattener.dependency_closure: source + @import closure +
+   .sai/.sal sidecars) plus link/mode/version/env; units using
+   INCLUDE! macros bypass (read outside the closure).  Cache hit
    copies the .s and skips parse/verify/emit entirely. *)
 let cache_key opts flags path =
   match opt_value opts "cache-dir" with
   | None -> None
   | Some dir ->
-      let content = read_file path in
-      let has_dep =
-        let rec find sub i =
-          let n = String.length content and m = String.length sub in
-          i + m <= n && (String.sub content i m = sub || find sub (i + 1))
+      (* Dependency manifest: the key digests the whole closure
+         Flattener.dependency_closure resolves (@import targets and
+         .sai/.sal sidecars, same resolver as the parser), so units
+         with imports/sidecars cache too and any dependency change,
+         newly appearing sidecar, or resolution change rekeys.
+         INCLUDE!/INCLUDE_STR! files are read at macro expansion,
+         outside the closure, so their presence anywhere in the
+         closure still bypasses.  Environment that steers
+         resolution or emission is part of the tag. *)
+      let contains sub content =
+        let n = String.length content and m = String.length sub in
+        let rec find i =
+          i + m <= n && (String.sub content i m = sub || find (i + 1))
         in
-        find "@import" 0 || find "INCLUDE" 0
-        || Sys.file_exists (replace_extension path ".sai")
+        find 0
       in
-      if has_dep then None
-      else begin
-        let tag =
-          version_string ^ "|"
-          ^ (match opt_value opts "link" with Some v -> v | None -> "static")
-          ^ "|" ^ String.concat "," flags
-        in
-        Some (Filename.concat dir
-                (Digest.to_hex (Digest.string (tag ^ "\n" ^ content)) ^ ".s"))
-      end
+      (try
+         let deps = Flattener.dependency_closure path in
+         let parts = ref [] in
+         let bypass = ref false in
+         List.iter
+           (fun dep ->
+              let content = read_file dep in
+              if contains "INCLUDE" content then bypass := true;
+              parts := dep :: Digest.to_hex (Digest.string content) :: !parts)
+           deps;
+         if !bypass then None
+         else begin
+           let env name =
+             match Sys.getenv_opt name with Some v -> v | None -> ""
+           in
+           let tag =
+             String.concat "|"
+               [ version_string;
+                 (match opt_value opts "link" with
+                  | Some v -> v | None -> "static");
+                 String.concat "," flags;
+                 "noinline=" ^ env "SA_NO_INLINE";
+                 "sa_path=" ^ env "SA_PATH";
+                 "sa_std_path=" ^ env "SA_STD_PATH";
+                 "cwd=" ^ Sys.getcwd () ]
+           in
+           Some (Filename.concat dir
+                   (Digest.to_hex
+                      (Digest.string
+                         (tag ^ "\n" ^ String.concat "\n" (List.rev !parts)))
+                    ^ ".s"))
+         end
+       with _ -> None)
 
 let do_build_asm opts flags pos =
   match pos with

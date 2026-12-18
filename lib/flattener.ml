@@ -2759,6 +2759,27 @@ let parse_file ?(extra_paths = []) path =
       (Unix.gettimeofday () -. tc0) (List.length lines);
   flatten_lines ~extra_paths lines
 
+(* Dependency closure for the build-asm content cache: every file
+   collect_file would read for [path] (the file itself, @import
+   targets recursively, .sai/.sal sidecars), resolved by the same
+   resolver the parser uses so the cache key cannot diverge from
+   what a real load reads.  Sorted for a stable key.  Raises the
+   same traps as a load on cycle/unresolvable import; callers that
+   only want a cache key catch and bypass.  INCLUDE!/INCLUDE_STR!
+   files are NOT in this closure (macro expansion reads them
+   later); cache callers must bypass when present. *)
+let dependency_closure ?(extra_paths = []) path =
+  let ctx0 =
+    { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
+      defs = Hashtbl.create 8; macros = Hashtbl.create 8;
+      consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = [];
+      insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
+  in
+  ignore (collect_file ctx0 ~sidecar:false path);
+  Hashtbl.fold (fun k _ acc -> k :: acc) ctx0.seen []
+  |> List.sort String.compare
+
 let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
   let raw_lines = Util.split_on_char '\n' source in
   let lines =

@@ -24,9 +24,12 @@ sa build-asm --object --jobs 4 --cache-dir .sa-cache --out-dir units/ unit_*.sa
 sa build-asm --timing --object --jobs 4 --cache-dir .sa-cache unit_*.sa
 ```
 
-缓存键 = 源文本 + link/mode/版本 digest；含 `@import`/`INCLUDE`
-或有 `.sai` sidecar 的单元绕过缓存（依赖不在键里）。命中直接
-拷贝 `.s`，跳过 parse/verify/emit。
+缓存键 = 依赖 manifest digest：源文件 + `@import` 闭包 +
+`.sai`/`.sal` sidecar（与解析器同一 resolver 解析，依赖变化、
+sidecar 新出现、解析结果变化都会换键）+ link/mode/版本/相关
+环境（SA_NO_INLINE/SA_PATH/SA_STD_PATH/cwd）。含 `INCLUDE!`/
+`INCLUDE_STR!`/`INCLUDE_BYTES!` 的单元仍绕过（宏展开期读文件，
+不在闭包内）。命中直接拷贝 `.s`，跳过 parse/verify/emit。
 
 运行时 `.sa` 只写 `@extern` 声明（全程序用到的 builtin 并集），
 不要写函数体：运行时模式抑制用户函数与常量，并为每个声明过的
