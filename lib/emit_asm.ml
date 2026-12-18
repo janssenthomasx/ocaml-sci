@@ -884,7 +884,8 @@ let emit_function ~link m fsig texts =
     let fused =
       match inst.body with
       | Op { dst; op; a; b = Some bv; _ }
-        when is_int_compare op && not (Hashtbl.mem value_used dst) ->
+        when is_int_compare op && not (Hashtbl.mem value_used dst)
+             && Hashtbl.find_opt br_uses dst = Some 1 ->
           let rec scan j =
             if j < hi then
               match m.insts.(j).body with
@@ -1182,6 +1183,7 @@ let emit_function ~link m fsig texts =
          let l_done = fresh_label ctx "mem_done" in
          emit ctx "    cmp rdi, rsi";
          emit ctx (Printf.sprintf "    jbe %s" l_fwd);
+         ctx.rax_cache <- None;
          emit ctx "    lea rax, [rsi + rcx]";
          emit ctx "    cmp rdi, rax";
          emit ctx (Printf.sprintf "    jae %s" l_fwd);

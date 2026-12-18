@@ -29650,6 +29650,42 @@ let test_peephole () =
      L_OK:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
      L_N:\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
   in
+  (* regression: compare cond branched on twice (string_of_int
+     neg flag) must materialize; fusion eliding the slot store
+     made the second Br read garbage and negated positives *)
+  let src3 = prelude ^
+    "@main() -> i32:\nL_E:\n\
+    \    x = 9 as i64\n    neg = slt x, 0\n    br neg -> L_BAD, L_P1\n\
+     L_P1:\n    br neg -> L_BAD, L_P2\n\
+     L_P2:\n    !x\n    !neg\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_BAD:\n    !x\n    !neg\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "peephole cond-twice interp" src3 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src3 in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_peep3_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "peep3.s" in
+     let opath = Filename.concat dir "peep3.o" in
+     let bpath = Filename.concat dir "peep3" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "peephole cond-twice asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "peephole cond-twice asm" false (Printexc.to_string e));
   expect_run "peephole cond-value interp" src2 0 "ok\n";
   (try
      let m = Compile.load_source ~filename:"<test>" src2 in
