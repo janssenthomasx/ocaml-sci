@@ -30873,6 +30873,158 @@ let test_inline_pure_rename () =
      Unix.putenv "SA_PROFILE" "";
      report "inline pure-rename asm" false (Printexc.to_string e))
 
+let test_inline_fallible () =
+  let src =
+    "@extern sa_fs_metadata(&path: ptr, path_len: u64) -> u64!\n\
+     @extern sa_fs_metadata_free(metadata: u64) -> i32!\n\
+     @const GOOD = utf8:\".\"\n\
+     @const BAD = utf8:\"/nonexistent-bear-xyz\"\n\
+     @wrap(&p: ptr, n: u64) -> u64!:\n\
+     L_E:\n\
+         r = call @sa_fs_metadata(&p, n)\n\
+         v = ? r\n\
+         !r\n\
+         !p\n\
+         !n\n\
+         return v\n\
+     @pass(&p: ptr, n: u64) -> u64!:\n\
+     L_E:\n\
+         r = call @sa_fs_metadata(&p, n)\n\
+         !p\n\
+         !n\n\
+         return r\n\
+     @bare(&p: ptr, n: u64) -> u64!:\n\
+     L_E:\n\
+         r = call @sa_fs_metadata(&p, n)\n\
+         ? r\n\
+         !r\n\
+         !p\n\
+         !n\n\
+         return 99\n\
+     @outer(&p: ptr, n: u64) -> u64!:\n\
+     L_E:\n\
+         r = call @wrap(&p, n)\n\
+         v = ? r\n\
+         !r\n\
+         !p\n\
+         !n\n\
+         return v\n\
+     @main() -> i32:\n\
+     L_E:\n\
+         r1 = call @wrap(&GOOD, 1)\n\
+         v1 = ? r1\n\
+         !r1\n\
+         f1 = call @sa_fs_metadata_free(v1)\n\
+         s1 = load f1+0 as i64\n\
+         ok1 = eq s1, 0\n\
+         !f1\n\
+         !s1\n\
+         !v1\n\
+         r2 = call @wrap(&BAD, 21)\n\
+         s2 = load r2+0 as i64\n\
+         ok2 = sgt s2, 0\n\
+         !r2\n\
+         !s2\n\
+         r3 = call @pass(&BAD, 21)\n\
+         s3 = load r3+0 as i64\n\
+         ok3 = sgt s3, 0\n\
+         !r3\n\
+         !s3\n\
+         r4 = call @pass(&GOOD, 1)\n\
+         v4 = ? r4\n\
+         !r4\n\
+         f4 = call @sa_fs_metadata_free(v4)\n\
+         s4 = load f4+0 as i64\n\
+         ok4 = eq s4, 0\n\
+         !f4\n\
+         !s4\n\
+         !v4\n\
+         r5 = call @bare(&BAD, 21)\n\
+         s5 = load r5+0 as i64\n\
+         ok5 = sgt s5, 0\n\
+         !r5\n\
+         !s5\n\
+         r6 = call @bare(&GOOD, 1)\n\
+         v6 = ? r6\n\
+         !r6\n\
+         ok6 = eq v6, 99\n\
+         !v6\n\
+         r7 = call @outer(&BAD, 21)\n\
+         s7 = load r7+0 as i64\n\
+         ok7 = sgt s7, 0\n\
+         !r7\n\
+         !s7\n\
+         r8 = call @outer(&GOOD, 1)\n\
+         v8 = ? r8\n\
+         !r8\n\
+         f8 = call @sa_fs_metadata_free(v8)\n\
+         s8 = load f8+0 as i64\n\
+         ok8 = eq s8, 0\n\
+         !f8\n\
+         !s8\n\
+         !v8\n\
+         sum = add ok1, ok2\n\
+         sum = add sum, ok3\n\
+         sum = add sum, ok4\n\
+         sum = add sum, ok5\n\
+         sum = add sum, ok6\n\
+         sum = add sum, ok7\n\
+         sum = add sum, ok8\n\
+         !ok1\n\
+         !ok2\n\
+         !ok3\n\
+         !ok4\n\
+         !ok5\n\
+         !ok6\n\
+         !ok7\n\
+         !ok8\n\
+         ok = eq sum, 8\n\
+         !sum\n\
+         br ok -> L_Y, L_N\n\
+     L_Y:\n\
+         !ok\n\
+         return 0\n\
+     L_N:\n\
+         !ok\n\
+         return 1\n\
+     "
+  in
+  expect_run "inline fallible interp" src 0 "";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let plan = Inline_asm.prepare m in
+     report "inline fallible whitelist"
+       (Inline_asm.is_inlineable plan "wrap"
+        && Inline_asm.is_inlineable plan "pass"
+        && Inline_asm.is_inlineable plan "bare"
+        && Inline_asm.is_inlineable plan "outer")
+       "fallible wrapper not inlineable";
+     Unix.putenv "SA_INLINE_FALLIBLE" "0";
+     let plan_off = Inline_asm.prepare m in
+     let off = Inline_asm.is_inlineable plan_off "wrap" in
+     Unix.putenv "SA_INLINE_FALLIBLE" "1";
+     report "inline fallible switch" (not off) "switch did not disable";
+     let asm = Emit_asm.emit_asm m in
+     report "inline fallible asm text"
+       (not (Util.contains asm "call sa_f_pass")
+        && not (Util.contains asm "call sa_f_bare"))
+       "fallible call remains";
+     let dir = Filename.temp_file "sa_inline_fall" "" in
+     Sys.remove dir; Unix.mkdir dir 0o755;
+     let spath = Filename.concat dir "t.s" in
+     let opath = Filename.concat dir "t.o" in
+     let bpath = Filename.concat dir "t" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s"
+          opath spath bpath opath bpath) in
+     report "inline fallible asm e2e" (code = 0)
+       (Printf.sprintf "code=%d" code)
+   with e ->
+     Unix.putenv "SA_INLINE_FALLIBLE" "1";
+     report "inline fallible asm" false (Printexc.to_string e))
+
 let test_constprop_asm () =
   let src = prelude ^
     "@main() -> i32:\n\
@@ -32465,6 +32617,7 @@ let () =
   test_inline_asm ();
   test_inline_single_call ();
   test_inline_pure_rename ();
+  test_inline_fallible ();
   test_constprop_asm ();
   test_unix_proc ();
   test_bidi ();

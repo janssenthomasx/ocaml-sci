@@ -1226,6 +1226,13 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
            ctx.rax_cache <- None
          end
      | Assign { dst; src } ->
+         (* inlined fallible callee writes the caller dst status
+            slot directly; mark it fallible like emit_call does so
+            a later Return/Load status read sees it *)
+         (let n = String.length dst in
+          if n > 7 && String.sub dst (n - 7) 7 = "\000status" then
+            Hashtbl.replace ctx.fallible_regs
+              (String.sub dst 0 (n - 7)) true);
          (match imm32_opt src with
           | Some n ->
               if ctx.rax_cache = Some dst then ctx.rax_cache <- None;
