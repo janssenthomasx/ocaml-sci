@@ -196,6 +196,10 @@ type fctx = {
   const_index : (string, int) Hashtbl.t;
   released_anywhere : bool array;
   loop_locals : bool array;
+  (* per-instruction callee resolved by precheck_calls, indexed
+     by absolute instruction index; None for non-Call and for
+     undeclared sys_* calls (synthesized in do_call) *)
+  callees : (func_sig * int) option array;
 }
 
 let fail (fctx : fctx) inst t msg ?reg ?hint ?expected ?actual () =
@@ -554,34 +558,50 @@ let do_release st fctx inst id =
 let ordering_strength = function
   | Relaxed -> 0 | Acquire -> 1 | Release -> 2 | Acq_rel -> 3 | Seq_cst -> 4
 
-let do_call st fctx inst ~dst ~func ~args =
-  let callee = find_sig fctx.module_ func in
-  let callee =
-    match callee with
-    | Some s -> s
-    | None when Util.starts_with func "sys_" ->
-        { fid = -1; fname = func; fkind = External;
-          params =
-            Util.map
-              (fun a ->
-                 { pname = "arg"; pty = I64; pcap = a.acap; pnominal = None })
-              args;
-          return_cap = None; return_ty = I64; return_nominal = None;
-          return_fallible = false; entry = 0; is_variadic = false;
-          ignored = false; should_panic = false }
+(* Precondition: verify ran precheck_calls first, which already
+   trapped unknown callees, arity and capability-prefix
+   mismatches for every non-sys_ call in instruction order.
+   [callee_info] carries that resolution, so do_call skips the
+   repeated find_sig / List.length / cap re-check per visit
+   (blocks reprocess on join changes, so the multiplier is the
+   visit count, not 1).  Ownership handling below is unchanged,
+   including the variadic asymmetry: extra args only get
+   check_value_read, never interior/ownership transfer. *)
+let do_call st fctx inst ~dst ~func ~args ~callee_info =
+  let (callee, nparams, prechecked) =
+    match callee_info with
+    | Some (s, np) -> (s, np, true)
     | None ->
-        fail fctx inst Trap.Capability_mismatch
-          (Printf.sprintf "call to unknown function '@%s'" func)
-          ~hint:"declare it with @extern, define it, or import its .sai" ()
+        (match find_sig fctx.module_ func with
+         | Some s -> (s, List.length s.params, false)
+         | None when Util.starts_with func "sys_" ->
+             let s =
+               { fid = -1; fname = func; fkind = External;
+                 params =
+                   Util.map
+                     (fun a ->
+                        { pname = "arg"; pty = I64; pcap = a.acap;
+                          pnominal = None })
+                     args;
+                 return_cap = None; return_ty = I64;
+                 return_nominal = None; return_fallible = false;
+                 entry = 0; is_variadic = false; ignored = false;
+                 should_panic = false } in
+             (s, List.length args, false)
+         | None ->
+             fail fctx inst Trap.Capability_mismatch
+               (Printf.sprintf "call to unknown function '@%s'" func)
+               ~hint:"declare it with @extern, define it, or import its .sai" ())
   in
   let params = callee.params in
-  let nargs = List.length args and nparams = List.length params in
-  if (not callee.is_variadic) && nargs <> nparams then
+  let nargs = List.length args in
+  if (not prechecked) && (not callee.is_variadic) && nargs <> nparams then
     fail fctx inst Trap.Capability_mismatch
       (Printf.sprintf "call to '@%s' has %d arguments, signature declares %d"
          func nargs nparams) ();
   (* zip params/args in one pass: List.nth + List.length per arg
      made wide calls O(arity^2) in verify *)
+  let boundary = is_extern callee || is_ffi_wrapper callee in
   let rec go idx params args =
     match args with
     | [] -> ()
@@ -598,7 +618,7 @@ let do_call st fctx inst ~dst ~func ~args =
             | _ ->
                 arg.acap = Borrow && p.pcap = By_value && p.pty = Ptr)
          in
-         if arg.acap <> p.pcap && not const_arg_ok then
+         if (not prechecked) && arg.acap <> p.pcap && not const_arg_ok then
            fail fctx inst Trap.Capability_mismatch
              (Printf.sprintf "argument %d of '@%s': prefix '%s' does not match parameter '%s' (%s)"
                 (idx + 1) func (cap_text arg.acap) p.pname
@@ -606,7 +626,7 @@ let do_call st fctx inst ~dst ~func ~args =
              ~reg:p.pname
              ~hint:"call-site prefixes must match the signature exactly: & borrow, ^ move, * raw" ();
          (* interior pointers cannot cross the extern/ffi boundary *)
-         if arg.acap <> Borrow && (is_extern callee || is_ffi_wrapper callee) then
+         if arg.acap <> Borrow && boundary then
            (match arg.aval with
             | Reg rname ->
                 (match Hashtbl.find_opt fctx.reg_id rname with
@@ -938,6 +958,7 @@ let process_inst st fctx idx =
   | Jmp _ | Br _ | Br_null _ | Label _ -> ()
   | Call { dst; func; args } ->
       do_call st fctx inst ~dst ~func ~args
+        ~callee_info:fctx.callees.(idx)
   | Call_indirect { dst; fn; args; carried_sig = _ } ->
       check_value_read st fctx inst fn;
       List.iter
@@ -1326,7 +1347,7 @@ let collect_reg_names m fsig lo hi =
   Array.iteri (fun i n -> Hashtbl.replace ids n i) names;
   (names, ids)
 
-let verify_func module_ const_index fsig =
+let verify_func module_ const_index callees fsig =
   let (lo, hi) = func_range module_ fsig in
   let (reg_names, reg_id) = collect_reg_names module_ fsig lo hi in
   let nregs = Array.length reg_names in
@@ -1354,7 +1375,7 @@ let verify_func module_ const_index fsig =
   let loop_locals = Array.make nregs false in
   let fctx =
     { module_; sig_ = fsig; lo; hi; reg_names; reg_id; const_index;
-      released_anywhere; loop_locals }
+      released_anywhere; loop_locals; callees }
   in
   (* label table + duplicate check *)
   let labels = Hashtbl.create 16 in
@@ -1699,8 +1720,11 @@ let precheck_calls module_ =
   (* callee + param count cached per func name: find_sig and
      List.length params repeated at every call site *)
   let cache = Hashtbl.create 256 in
-  Array.iter
-    (fun inst ->
+  (* resolved callee per instruction index, handed to do_call
+     so verify-body does not redo find_sig/arity/cap per visit *)
+  let callees = Array.make (Array.length module_.insts) None in
+  Array.iteri
+    (fun idx inst ->
        match inst.body with
        | Call { func; args; _ } ->
            (if Util.starts_with func "sys_" then ()
@@ -1722,6 +1746,7 @@ let precheck_calls module_ =
                    fail_at inst
                      (Printf.sprintf "call to unknown function '@%s'" func)
                | Some (callee, nparams) ->
+                   callees.(idx) <- Some (callee, nparams);
                    let nargs = List.length args in
                    if (not callee.is_variadic) && nargs <> nparams then
                      fail_at inst
@@ -1753,7 +1778,8 @@ let precheck_calls module_ =
                    in
                    go 0 callee.params args))
        | _ -> ())
-    module_.insts
+    module_.insts;
+  callees
 
 (* Fn-size guard, calibrated to the sci policy restated by the user
    (komodo relay 60217): warn above 2_000 flattened instructions in
@@ -1778,7 +1804,7 @@ let verify module_ =
   tm_clone := 0.0; tm_join := 0.0; tm_process := 0.0;
   let profile = Sys.getenv_opt "SA_PROFILE" <> None in
   let t_pre = if profile then Unix.gettimeofday () else 0.0 in
-  precheck_calls module_;
+  let callees = precheck_calls module_ in
   (* verify-body clock starts after precheck: the old single t0
      counted precheck in both segments, inflating verify-body *)
   let t0 = if profile then Unix.gettimeofday () else 0.0 in
@@ -1815,7 +1841,7 @@ let verify module_ =
            Printf.eprintf
              "fn-size-guard: warning: function '%s' has %d instructions (limit %d; effective thresholds warn=%d/error=%d); split the function into smaller units\n%!"
              fsig.fname size !fn_size_warn !fn_size_warn !fn_size_limit;
-         total := !total + verify_func module_ const_index fsig
+         total := !total + verify_func module_ const_index callees fsig
        end)
     module_.sigs;
   if profile then
