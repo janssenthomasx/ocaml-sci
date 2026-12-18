@@ -28,6 +28,11 @@ module IntMap = Map.Make (struct
   let compare = compare
 end)
 
+module IntSet = Set.Make (struct
+  type t = int
+  let compare = compare
+end)
+
 let prof_on () = Sys.getenv_opt "SA_PROFILE" <> None
 let tm_clone = ref 0.0
 let tm_join = ref 0.0
@@ -72,6 +77,12 @@ let zero_row () =
 
 type state = {
   mutable rows : row IntMap.t;
+  (* ids whose row may carry f_alloc_root: a superset maintained by
+     bind (exact there) and unioned at joins, so early_leak_check
+     walks only alloc roots instead of every row on each '?'.
+     Candidates are re-filtered against the row flag/mask, so a
+     superset is sound; missing a flagged id would not be. *)
+  mutable roots : IntSet.t;
   locks : (int, int) Hashtbl.t;
   atomics : ((int * int64), atomic_ordering) Hashtbl.t;
   children : (int, int list) Hashtbl.t;
@@ -79,12 +90,14 @@ type state = {
 
 let new_state () =
   { rows = IntMap.empty;
+    roots = IntSet.empty;
     locks = Hashtbl.create 16;
     atomics = Hashtbl.create 16;
     children = Hashtbl.create 16 }
 
 let clone_state_go st =
   { rows = st.rows;
+    roots = st.roots;
     locks = Hashtbl.copy st.locks;
     atomics = Hashtbl.copy st.atomics;
     children = Hashtbl.copy st.children }
@@ -216,6 +229,12 @@ let bind st fctx inst id mask ?(okind = o_none) ?(oid = 0) ?(stack = false)
       okind; oid; iparent;
       fty = (match fallible_ty with Some t -> prim_type_tag t | None -> -1) }
     st.rows;
+  (* early_leak_check exempts registers released anywhere in the
+     function, so they never need to enter the candidate set *)
+  st.roots <-
+    (if alloc_root && not fctx.released_anywhere.(id)
+     then IntSet.add id st.roots
+     else IntSet.remove id st.roots);
   (if iparent >= 0 then begin
      let cur =
        match Hashtbl.find_opt st.children iparent with Some l -> l | None -> []
@@ -386,12 +405,10 @@ let root_escapes st returned_id id =
 let leak_check st fctx inst ~trap ~returned_id =
   if fctx.sig_.fkind <> Test_func then begin
     let leaked = ref [] in
-    let leak_ids =
-      List.sort compare
-        (IntMap.fold (fun k _ acc -> k :: acc) st.rows [])
-    in
-    List.iter
-      (fun id ->
+    (* IntMap.iter visits ids in ascending order, the order the old
+       fold+sort produced; names are consed and reversed below *)
+    IntMap.iter
+      (fun id _row ->
       let m = mask_of st id in
       let exempt =
         returned_id = Some id ||
@@ -408,7 +425,7 @@ let leak_check st fctx inst ~trap ~returned_id =
       if not exempt && m <> 0 && not (is_consumed_mask m) &&
          m <> Cap.mask_untracked
       then leaked := fctx.reg_names.(id) :: !leaked)
-      leak_ids;
+      st.rows;
     (match !leaked with
      | [] -> ()
      | names ->
@@ -670,12 +687,12 @@ let do_call st fctx inst ~dst ~func ~args =
 let early_leak_check st fctx inst src_id =
   if fctx.sig_.return_fallible && fctx.sig_.fkind <> Test_func then begin
     let roots = ref [] in
-    IntMap.iter
-      (fun id _row ->
+    IntSet.iter
+      (fun id ->
          if id <> src_id && has_flag st id f_alloc_root &&
             is_live_mask (mask_of st id) && not fctx.released_anywhere.(id)
          then roots := fctx.reg_names.(id) :: !roots)
-      st.rows;
+      st.roots;
     (match !roots with
      | [] -> ()
      | names ->
@@ -1146,6 +1163,7 @@ let join_states_go a b =
          incr stat_join_changed;
          let merged = clone_state a in
          merged.rows <- rows;
+         merged.roots <- IntSet.union a.roots b.roots;
          Hashtbl.iter
            (fun k v ->
               let cur =
