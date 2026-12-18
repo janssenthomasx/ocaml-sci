@@ -313,6 +313,30 @@ let emit_op ctx dst op a b c target_ty =
     | Some v -> v
     | None -> emit_error (Printf.sprintf "op '%s' missing second operand" (op_kind_name op))
   in
+  (* strength reduction helpers: constant power-of-two divisor /
+     multiplier avoids idiv/div (20-40 cycles) on hot paths.
+     Signed division keeps truncation-toward-zero semantics via
+     the bias sequence; signed remainder keeps dividend sign. *)
+  let pow2_k n =
+    if n <= 0L || Int64.logand n (Int64.sub n 1L) <> 0L then None
+    else begin
+      let k = ref 0 and v = ref n in
+      while !v > 1L do v := Int64.shift_right_logical !v 1; incr k done;
+      Some !k
+    end
+  in
+  let imm_val v =
+    match v with Imm n | Imm_u n -> Some n | _ -> None
+  in
+  let emit_and_mask reg k =
+    let mask = Int64.sub (Int64.shift_left 1L k) 1L in
+    if k < 32 then
+      emit ctx (Printf.sprintf "    and %s, %Ld" reg mask)
+    else begin
+      emit ctx (Printf.sprintf "    mov rcx, %Ld" mask);
+      emit ctx (Printf.sprintf "    and %s, rcx" reg)
+    end
+  in
   (match op with
    | Op_add | Op_sub | Op_mul | Op_and | Op_or | Op_xor ->
        load_op ctx "rax" a;
@@ -323,7 +347,15 @@ let emit_op ctx dst op a b c target_ty =
        in
        (match imm32_opt (b_required ()) with
         | Some n when op = Op_mul ->
-            emit ctx (Printf.sprintf "    imul rax, rax, %Ld" n)
+            (match pow2_k n with
+             | Some 0 -> ()
+             | Some k -> emit ctx (Printf.sprintf "    shl rax, %d" k)
+             | None ->
+                 if n = 0L then emit ctx "    xor eax, eax"
+                 else if n = 3L then emit ctx "    lea rax, [rax + rax*2]"
+                 else if n = 5L then emit ctx "    lea rax, [rax + rax*4]"
+                 else if n = 9L then emit ctx "    lea rax, [rax + rax*8]"
+                 else emit ctx (Printf.sprintf "    imul rax, rax, %Ld" n))
         | Some n ->
             emit ctx (Printf.sprintf "    %s rax, %Ld" mnemonic n)
         | None ->
@@ -332,22 +364,53 @@ let emit_op ctx dst op a b c target_ty =
        trunc ();
        store_op ctx "rax" dst
    | Op_sdiv | Op_div | Op_udiv | Op_srem | Op_rem | Op_urem ->
-       load_op ctx "rcx" (b_required ());
-       load_op ctx "rax" a;
        let use_unsigned =
          op = Op_udiv || op = Op_urem ||
          ((op = Op_div || op = Op_rem) && unsigned_lhs)
        in
-       if use_unsigned then begin
-         emit ctx "    xor edx, edx";
-         emit ctx "    div rcx"
-       end
-       else begin
-         emit ctx "    cqo";
-         emit ctx "    idiv rcx"
-       end;
-       (match op with
-        | Op_srem | Op_rem | Op_urem -> emit ctx "    mov rax, rdx" | _ -> ());
+       let is_rem = match op with Op_srem | Op_rem | Op_urem -> true | _ -> false in
+       (match Option.bind (imm_val (b_required ())) pow2_k with
+        | Some k ->
+            load_op ctx "rax" a;
+            if k = 0 then begin
+              if is_rem then emit ctx "    xor eax, eax"
+            end
+            else if use_unsigned then begin
+              if is_rem then emit_and_mask "rax" k
+              else emit ctx (Printf.sprintf "    shr rax, %d" k)
+            end
+            else if is_rem then begin
+              (* low k bits sign-extended = truncating remainder *)
+              emit ctx (Printf.sprintf "    shl rax, %d" (64 - k));
+              emit ctx (Printf.sprintf "    sar rax, %d" (64 - k))
+            end
+            else begin
+              emit ctx "    mov rcx, rax";
+              emit ctx "    sar rcx, 63";
+              if k < 32 then
+                emit ctx (Printf.sprintf "    and rcx, %Ld"
+                            (Int64.sub (Int64.shift_left 1L k) 1L))
+              else begin
+                (* rcx is sign mask here; use rdx for the wide mask *)
+                emit ctx (Printf.sprintf "    mov rdx, %Ld"
+                            (Int64.sub (Int64.shift_left 1L k) 1L));
+                emit ctx "    and rcx, rdx"
+              end;
+              emit ctx "    add rax, rcx";
+              emit ctx (Printf.sprintf "    sar rax, %d" k)
+            end
+        | None ->
+            load_op ctx "rcx" (b_required ());
+            load_op ctx "rax" a;
+            if use_unsigned then begin
+              emit ctx "    xor edx, edx";
+              emit ctx "    div rcx"
+            end
+            else begin
+              emit ctx "    cqo";
+              emit ctx "    idiv rcx"
+            end;
+            if is_rem then emit ctx "    mov rax, rdx");
        trunc ();
        store_op ctx "rax" dst
    | Op_neg ->

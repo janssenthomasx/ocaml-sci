@@ -30160,7 +30160,7 @@ let test_peephole () =
      let has sub = Util.contains seg sub in
      report "peephole cmp+br fusion asm text"
        (has "cmp rax, 1000" && has "jl .Lmain_L_LOOP"
-        && has "imul rax, rax, 3" && has "add rax, 7"
+        && has "lea rax, [rax + rax*2]" && has "add rax, 7"
         && not (has "setl") && not (has "test rax, rax"))
        "fusion/imm folding missing";
      let dir =
@@ -30229,6 +30229,57 @@ let test_peephole () =
      report "peephole cond-twice asm" (code = 0 && out = "ok\n")
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "peephole cond-twice asm" false (Printexc.to_string e));
+  (* strength reduction: pow2 div/rem/mul, signed trunc semantics *)
+  let src4 = prelude ^
+    "@main() -> i32:\nL_E:\n\
+    \    a = -9 as i64\n    q = sdiv a, 8\n    r = srem a, 8\n\
+    \    b = -8 as i64\n    q2 = sdiv b, 8\n    r2 = srem b, 8\n\
+    \    c = 100 as i64\n    u = udiv c, 4\n    v = urem c, 32\n\
+    \    m = mul q, 8\n    n = mul c, 3\n\
+    \    ok1 = eq q, -1\n    ok2 = eq r, -1\n    ok3 = eq q2, -1\n\
+    \    ok4 = eq r2, 0\n    ok5 = eq u, 25\n    ok6 = eq v, 4\n\
+    \    ok7 = eq m, -8\n    ok8 = eq n, 300\n\
+    \    s1 = and ok1, ok2\n    s2 = and ok3, ok4\n    s3 = and ok5, ok6\n\
+    \    s4 = and ok7, ok8\n    s5 = and s1, s2\n    s6 = and s3, s4\n\
+    \    ok = and s5, s6\n\
+    \    !a\n    !q\n    !r\n    !b\n    !q2\n    !r2\n    !c\n    !u\n    !v\n    !m\n    !n\n\
+    \    !ok1\n    !ok2\n    !ok3\n    !ok4\n    !ok5\n    !ok6\n    !ok7\n    !ok8\n\
+    \    !s1\n    !s2\n    !s3\n    !s4\n    !s5\n    !s6\n\
+    \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "strength pow2 interp" src4 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src4 in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let seg = main_segment asm in
+     report "strength pow2 asm text"
+       (not (Util.contains seg "idiv") && not (Util.contains seg "div rcx")
+        && Util.contains seg "sar rax, 3" && Util.contains seg "shl rax, 3")
+       "pow2 strength reduction missing";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_str_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "str.s" in
+     let opath = Filename.concat dir "str.o" in
+     let bpath = Filename.concat dir "str" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "strength pow2 asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "strength pow2 asm" false (Printexc.to_string e));
   expect_run "peephole cond-value interp" src2 0 "ok\n";
   (try
      let m = Compile.load_source ~filename:"<test>" src2 in
