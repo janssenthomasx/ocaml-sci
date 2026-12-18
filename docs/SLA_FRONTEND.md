@@ -1261,10 +1261,10 @@ reads yield the zero aggregate, index/field writes panic
   fixed-array cases: `test_unit_array_struct_field_cleanup`,
   `test_unit_def_batch1_r4_array_elem_transfer`). The
   `hollow_body_sentinel` pin is unchanged. Remaining
-  import52 work: S1c overload resolution
-  (`test_unit_overload_imported` still rejects as duplicate
-  function), S2 `sla_std/wrap` smoke, S3 pkgjson/imported
-  macros, S4 `sa_std` surfaces by family.
+  import52 work after S1c1 (below): S1c2 extern/variadic
+  overloads and S1c3 `@overload` operator sets, S2
+  `sla_std/wrap` smoke, S3 pkgjson/imported macros, S4
+  `sa_std` surfaces by family.
 - Tests: `test/test_sla.ml` unit-21 cases (aggregate array
   literals/repeats, out-of-bounds zero, index assignment,
   owned deep-copy isolation, whole-array assignment, import
@@ -1272,6 +1272,43 @@ reads yield the zero aggregate, index/field writes panic
   `test_sci` 558/0/0; Arm F 196/163/596/30/99 as above;
   full-corpus scan 925/925 pass, 0 test-failures,
   0 regressions.
+
+Unit 21 slice S1c1: plain overload sets. Same-name plain
+functions now form an overload set in mono
+(`lib/sla/sla_mono.ml` only; lowering is unchanged):
+members are grouped and mangled to member symbols
+(`name__ov_<tag>`, e.g. `pick__ov_f64`), and each call is
+resolved exact-after-inference against the argument types
+— by type, by arity, and for literals only when exactly
+one candidate fits. Imported sets resolve the same way,
+and a member symbol stays directly callable as the escape
+hatch. The referee rejects stay loud and specific:
+an ambiguous literal is `AmbiguousCall`, a call no member
+matches names the candidates, members differing by return
+type only are `Redeclaration`, a generic template mixed
+into a concrete set is `GenericOverloadConflict` (a lone
+generic still stands alone), a bare set name is
+`AmbiguousCall`, and a user function spelled with the
+reserved `__ov_` marker is rejected. Probes: 12/12
+(6 accepts: by-type, by-arity, literal-unique,
+member-symbol, imported, diag-trio; 6 rejects as above,
+all RC 2). Tests: 11 `test/test_sla.ml` S1c1 cases
+(5 `expect_run`, 6 `expect_sla_error`).
+Candidate gates (htch-runtime, OCaml 4.14.1/dune 3.14.0,
+tree 503c091+S1c1): build RC 0; rebuilt suite 732
+passed / 0 failed / 0 skipped (721 at S1b + the 11 S1c1
+cases); `test_sci` 558/0/0; Arm F 1118 files — F1
+196/196 reject-ok, F2 pass 163→169 / reject 596→590,
+F3 pass 30 / reject 99, DEFERRED 33; ledger-diff against
+S1b is 11 changes with 0 regressions: the 6 overload
+accepts flip reject→pass, and 5 rejects keep their
+verdict with sharper diagnostics (AmbiguousCall and
+no-match naming the candidates, return-only and identical
+redeclarations as `Redeclaration` with the reason, and
+`test_unit_closing_e_once_fn_symbol` moving from
+undefined-variable to the unresolved import behind the
+now-resolving symbol); full-corpus scan 925/925 pass,
+0 test-failures.
 
 ## Next units (planned)
 

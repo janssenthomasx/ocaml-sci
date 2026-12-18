@@ -42,6 +42,7 @@ test_unit_def_xviii_short_circuit_effects.sla
 test_unit_def_xviii_short_circuit_elseif.sla
 test_unit_def_xviii_short_circuit_or.sla
 test_unit_det_order_return_cleanup.sla
+test_unit_diag_trio_overloads_ok.sla
 test_unit_diag_trio_return_value.sla
 test_unit_enum_discriminants.sla
 test_unit_enum_match.sla
@@ -72,6 +73,11 @@ test_unit_nested_generic_close.sla
 test_unit_nested_value_field_call_arg_direct.sla
 test_unit_option_direct.sla
 test_unit_option_methods.sla
+test_unit_overload_fn_by_arity.sla
+test_unit_overload_fn_by_type.sla
+test_unit_overload_imported.sla
+test_unit_overload_literal_unique.sla
+test_unit_overload_member_symbol.sla
 test_unit_ownership_transfer_clone.sla
 test_unit_p0_builtin_panic.sla
 test_unit_p1_hashmap_len.sla

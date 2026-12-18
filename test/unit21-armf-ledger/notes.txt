@@ -21,3 +21,34 @@
 #   (test_unit_overload_imported et al. still duplicate-function
 #   rejects), S2 sla_std/wrap smoke, S3 pkgjson/imported macros,
 #   S4 sa_std surfaces by family.
+# Unit21 S1c1 reconciliation vs S1b ledger (1118 files,
+# unit21-s1c1-gates-armf.jsonl, htch-runtime, tree
+# 503c091+S1c1 sla_mono.ml diff):
+#   F1 196/196 reject-ok unchanged;
+#   F2 pass 163->169, reject 596->590;
+#   F3 pass 30, reject 99 unchanged; DEFERRED 33 unchanged.
+#   6 verdict flips reject->pass, 0 regressions (plain
+#   overload sets, S1c1): test_unit_diag_trio_overloads_ok,
+#   test_unit_overload_fn_by_arity,
+#   test_unit_overload_fn_by_type, test_unit_overload_imported,
+#   test_unit_overload_literal_unique,
+#   test_unit_overload_member_symbol. Moved f2-outside ->
+#   f2-must-pass.
+#   5 diagnostic-only changes (verdict/rc unchanged):
+#   F1 test_error_overload_literal_ambiguous now
+#   AmbiguousCall naming both candidates;
+#   test_error_overload_no_match now names candidates;
+#   test_error_overload_return_only and
+#   test_error_redeclaration_function now Redeclaration with
+#   the specific reason; F2
+#   test_unit_closing_e_once_fn_symbol first diagnostic moves
+#   undefined-variable -> unresolved import (pin updated;
+#   the fn symbol itself now resolves, the import behind it
+#   is the remaining reject).
+#   Remaining import52 target: S1c2 generic overloads
+#   (test_unit_overload_extern_by_type,
+#   test_unit_overload_variadic_arity,
+#   test_unit_def_overload_prune_key,
+#   test_unit_overload_add still loud rejects), S2
+#   sla_std/wrap smoke, S3 pkgjson/imported macros, S4
+#   sa_std surfaces by family.

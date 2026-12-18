@@ -805,6 +805,74 @@ let test_unit5 () =
   expect_test_panic "agg array oob write panics 87 (unit 21)"
     "@test \"agg oob write\"() { let a = [P { x: 1 }; 1]; let i = 5; a[i] = P { x: 2 }; }\nstruct P { x: i32 }\nfn main() -> i32 { return 0; }"
     87;
+  (* unit 21 slice S1c1: plain overload sets. *)
+  expect_run "overload by type (unit 21 S1c1)"
+    "fn pick(x: i32) -> i32 { return 1; } \
+     fn pick(x: f64) -> i32 { return 2; } \
+     fn pick(x: u64) -> i32 { return 3; } \
+     fn main() -> i32 { let a: i32 = 41; let b: f64 = 2.5; \
+     let c: u64 = 7; \
+     if pick(a) != 1 { return 1; }; \
+     if pick(b) != 2 { return 2; }; \
+     if pick(c) != 3 { return 3; }; return 42; }"
+    42;
+  expect_run "overload by arity (unit 21 S1c1)"
+    "fn acc(x: i32) -> i32 { return x; } \
+     fn acc(x: i32, y: i32) -> i32 { return x + y; } \
+     fn acc(x: i32, y: i32, z: i32) -> i32 { return x + y + z; } \
+     fn main() -> i32 { if acc(10) != 10 { return 1; }; \
+     if acc(10, 20) != 30 { return 2; }; \
+     if acc(10, 20, 12) != 42 { return 3; }; return 42; }"
+    42;
+  expect_run "overload literal unique (unit 21 S1c1)"
+    "fn pick(x: i32) -> i32 { return 1; } \
+     fn pick(x: f64) -> i32 { return 2; } \
+     fn main() -> i32 { if pick(7) != 1 { return 1; }; \
+     if pick(2.5) != 2 { return 2; }; return 42; }"
+    42;
+  expect_run "overload member symbol (unit 21 S1c1)"
+    "fn pick(x: i32) -> i32 { return 1; } \
+     fn pick(x: f64) -> i32 { return 2; } \
+     fn main() -> i32 { let f = pick__ov_i32; \
+     if f(7) != 1 { return 1; }; \
+     if pick__ov_f64(2.5) != 2 { return 2; }; return 42; }"
+    42;
+  expect_run "overload generic stands alone (unit 21 S1c1)"
+    "fn solo<T>(x: T) -> i32 { return 3; } \
+     fn pick(x: i32) -> i32 { return 1; } \
+     fn pick(x: u64) -> i32 { return 2; } \
+     fn main() -> i32 { let a: i32 = 7; let b: u64 = 7; \
+     return pick(a) + pick(b); }"
+    3;
+  expect_sla_error "reject overload literal ambiguous (unit 21 S1c1)"
+    "fn pick(x: i32) -> i32 { return 1; } \
+     fn pick(x: i64) -> i32 { return 2; } \
+     fn main() -> i32 { return pick(7); }"
+    "AmbiguousCall";
+  expect_sla_error "reject overload no match (unit 21 S1c1)"
+    "fn pick(x: i32) -> i32 { return 1; } \
+     fn pick(x: f64) -> i32 { return 2; } \
+     fn main() -> i32 { return pick(true); }"
+    "no overload of";
+  expect_sla_error "reject overload return only (unit 21 S1c1)"
+    "fn pick(x: i32) -> i32 { return 1; } \
+     fn pick(x: i32) -> f64 { return 2.0; } \
+     fn main() -> i32 { return pick(7); }"
+    "may not differ by return type only";
+  expect_sla_error "reject overload bare set name (unit 21 S1c1)"
+    "fn pick(x: i32) -> i32 { return 1; } \
+     fn pick(x: f64) -> i32 { return 2; } \
+     fn main() -> i32 { let f = pick; return f(7); }"
+    "AmbiguousCall";
+  expect_sla_error "reject overload reserved marker (unit 21 S1c1)"
+    "fn pick__ov_i32(x: i32) -> i32 { return 1; } \
+     fn main() -> i32 { return pick__ov_i32(7); }"
+    "reserved";
+  expect_sla_error "reject overload generic mix (unit 21 S1c1)"
+    "fn pick<T>(x: T) -> i32 { return 1; } \
+     fn pick(x: i32) -> i32 { return 2; } \
+     fn main() -> i32 { return pick(7); }"
+    "GenericOverloadConflict";
   expect_sla_error "reject index non-array"
     "fn main() -> i32 { let x = 5; return x[0]; }"
     "not an array";

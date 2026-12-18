@@ -80,7 +80,7 @@ test_unit_classb_index_borrow.sla	borrow types (&T) is not in the sla unit 7 sub
 test_unit_classb_pod_inline.sla	borrow expressions (&x) is not in the sla unit 7 subset
 test_unit_classb_push_let_literal.sla	generic types (GrowVec<...>) is not in the sla unit 7 subset
 test_unit_closing_e_fold_len.sla	method call on a value of type [ptr; 3]; methods exist only on struct/enum/Vec/map/set types in sla unit 10
-test_unit_closing_e_once_fn_symbol.sla	undefined variable 'X'
+test_unit_closing_e_once_fn_symbol.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
 test_unit_closing_e_refcell_guard_release.sla	expected an expression, found 'X'
 test_unit_closing_e_str_eq_raw_ptr.sla	type 'X' is not declared in this program (sla unit 13 types are integer/bool/void, fixed arrays, Vec<T>, Option<T>, generic struct applications, and declared st
 test_unit_closing_e_tuple_literal_context.sla	expected a type, found 'X'
@@ -211,7 +211,6 @@ test_unit_deref_binop_operand.sla	borrow types (&T) is not in the sla unit 7 sub
 test_unit_derive_component.sla	@derive declarations are not in the sla unit 7 subset
 test_unit_derive_semantics.sla	@derive declarations are not in the sla unit 7 subset
 test_unit_det_order_spawn_closures.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
-test_unit_diag_trio_overloads_ok.sla	duplicate function 'X'
 test_unit_diag_trio_param_borrows.sla	borrow types (&T) is not in the sla unit 7 subset
 test_unit_dyn_borrow_arg.sla	'X' declarations are not in the sla unit 7 subset
 test_unit_ee3_box_param_payload.sla	generic types (Box<...>) is not in the sla unit 7 subset
@@ -294,11 +293,6 @@ test_unit_option_match.sla	panic code must be an integer, got ptr
 test_unit_optional_chain.sla	expected 'X', found 'X'
 test_unit_overload_add.sla	expected a declaration after 'X', found 'X'
 test_unit_overload_extern_by_type.sla	expected 'X', found string literal
-test_unit_overload_fn_by_arity.sla	duplicate function 'X'
-test_unit_overload_fn_by_type.sla	duplicate function 'X'
-test_unit_overload_imported.sla	duplicate function 'X'
-test_unit_overload_literal_unique.sla	duplicate function 'X'
-test_unit_overload_member_symbol.sla	undefined variable 'X'
 test_unit_overload_variadic_arity.sla	expected 'X', found string literal
 test_unit_p0_hashmap_len.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
 test_unit_p0_i32_using_ext.sla	'X' declarations are not in the sla unit 7 subset
