@@ -18297,6 +18297,120 @@ let test_handle_fakes_recycling () =
        (Printf.sprintf "code=%d out=[%s]" build out)
    with e -> report "handle fakes recycling asm" false (Printexc.to_string e))
 
+(* fmt descriptor bump migration: sa_fmt_bytes (via .Lsa_fmt_finish),
+   sa_deno_btoa and sa_deno_atob allocate via the core allocator and
+   sa_fmt_buffer_free really releases (double/bogus free is a no-op).
+   ASM churn exceeds the 256MiB arena if blocks are not recycled. *)
+let test_fmt_b64_recycling () =
+  let big = String.make 3000 'A' in
+  let b64big =
+    let b = Buffer.create 4000 in
+    for _ = 1 to 1000 do Buffer.add_string b "QUJD" done;
+    Buffer.contents b
+  in
+  let src n =
+    prelude
+    ^ "@const BIG = utf8:\"" ^ big ^ "\"\n"
+    ^ "@const B64BIG = utf8:\"" ^ b64big ^ "\"\n"
+    ^ "@extern sa_fmt_bytes(&data: ptr, len: u64) -> u64\n\
+       @extern sa_deno_btoa(&data: ptr, data_len: u64) -> u64\n\
+       @extern sa_deno_atob(&data: ptr, data_len: u64) -> u64\n\
+       @extern sa_fmt_buffer_data(buffer: u64) -> &ptr\n\
+       @extern sa_fmt_buffer_len(buffer: u64) -> u64\n\
+       @extern sa_fmt_buffer_free(buffer: u64) -> i32\n\
+       @firstb(&p: ptr) -> i64:\n\
+       L_E:\n\
+       \032\032\032\032b = load p+0 as u8\n\
+       \032\032\032\032return b\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \032\032\032\032slot = stack_alloc 8\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_H:\n\
+       \032\032\032\032i = load slot+0 as u64\n"
+    ^ Printf.sprintf "       done = uge i, %d\n" n
+    ^ "       br done -> L_M, L_B\n\
+       L_B:\n\
+       \032\032\032\032h1 = call @sa_fmt_bytes(&BIG, 3000)\n\
+       \032\032\032\032n1 = call @sa_fmt_buffer_len(h1)\n\
+       \032\032\032\032p1 = call @sa_fmt_buffer_data(h1)\n\
+       \032\032\032\032b1 = call @firstb(&p1)\n\
+       \032\032\032\032h2 = call @sa_deno_btoa(&BIG, 3000)\n\
+       \032\032\032\032n2 = call @sa_fmt_buffer_len(h2)\n\
+       \032\032\032\032p2 = call @sa_fmt_buffer_data(h2)\n\
+       \032\032\032\032b2 = call @firstb(&p2)\n\
+       \032\032\032\032h3 = call @sa_deno_atob(&B64BIG, 4000)\n\
+       \032\032\032\032n3 = call @sa_fmt_buffer_len(h3)\n\
+       \032\032\032\032p3 = call @sa_fmt_buffer_data(h3)\n\
+       \032\032\032\032b3 = call @firstb(&p3)\n\
+       \032\032\032\032f1 = call @sa_fmt_buffer_free(h1)\n\
+       \032\032\032\032f2 = call @sa_fmt_buffer_free(h2)\n\
+       \032\032\032\032f3 = call @sa_fmt_buffer_free(h3)\n\
+       \032\032\032\032f4 = call @sa_fmt_buffer_free(h3)\n\
+       \032\032\032\032f5 = call @sa_fmt_buffer_free(0)\n\
+       \032\032\032\032ok1 = eq n1, 3000\n\
+       \032\032\032\032ok2 = eq b1, 65\n\
+       \032\032\032\032ok3 = eq n2, 4000\n\
+       \032\032\032\032ok4 = eq b2, 81\n\
+       \032\032\032\032ok5 = eq n3, 3000\n\
+       \032\032\032\032ok6 = eq b3, 65\n\
+       \032\032\032\032fsum = add f1, f2\n\
+       \032\032\032\032fsum2 = add fsum, f3\n\
+       \032\032\032\032fsum3 = add fsum2, f4\n\
+       \032\032\032\032fsum4 = add fsum3, f5\n\
+       \032\032\032\032ok7 = eq fsum4, 0\n\
+       \032\032\032\032a1 = and ok1, ok2\n\
+       \032\032\032\032a2 = and ok3, ok4\n\
+       \032\032\032\032a3 = and ok5, ok6\n\
+       \032\032\032\032a4 = and a1, a2\n\
+       \032\032\032\032a5 = and a3, ok7\n\
+       \032\032\032\032all = and a4, a5\n\
+       \032\032\032\032br all -> L_OK1, L_ERR\n\
+       L_OK1:\n\
+       \032\032\032\032i2 = add i, 1\n\
+       \032\032\032\032store slot+0, i2 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_M:\n\
+       \032\032\032\032call @sa_print_bytes(&OK_MSG, 3)\n\
+       \032\032\032\032return 0\n\
+       L_ERR:\n\
+       \032\032\032\032call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \032\032\032\032return 1\n"
+  in
+  expect_run "fmt b64 recycling interp" (src 200) 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" (src 30000) in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "fmtasm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "h.s" in
+     let opath = Filename.concat dir "h.o" in
+     let bpath = Filename.concat dir "h" in
+     let outpath = Filename.concat dir "out" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s"
+            opath spath bpath opath bpath outpath)
+     in
+     let out =
+       try
+         let ic = open_in outpath in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "fmt b64 recycling asm" (build = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" build out)
+   with e -> report "fmt b64 recycling asm" false (Printexc.to_string e))
+
 (* Allocator hardening probes (audit 60658): meta state table +
    safe-linking + whole-class zeroing.  ASM-only: the interp block
    model has no freelist to poison and frees whole blocks. *)
@@ -29006,6 +29120,7 @@ let () =
   test_json_scanner_stream_recycling ();
   test_json_dom_recycling ();
   test_handle_fakes_recycling ();
+  test_fmt_b64_recycling ();
   test_heap_meta_hardening ();
   test_cons_heap ();
   test_arena_alloc ();

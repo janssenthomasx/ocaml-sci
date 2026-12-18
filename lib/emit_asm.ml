@@ -11941,7 +11941,14 @@ let emit_builtins ~link m buf =
     e "    ret"
   end;
   if declared "sa_fmt_buffer_free" && not (defined "sa_fmt_buffer_free") then begin
+    (* core-allocator descriptors (fmt_finish/btoa/atob) are really
+       released; heap_free validates, so double/bogus/legacy bump
+       handles (e.g. random_uuid, still bump) are a safe no-op. *)
     e "sa_fmt_buffer_free:";
+    e "    test rdi, rdi";
+    e "    jz .Lfmt_buf_free_done";
+    e "    call .Lsa_heap_free";
+    e ".Lfmt_buf_free_done:";
     e "    xor eax, eax";
     e "    ret"
   end;
@@ -11962,27 +11969,27 @@ let emit_builtins ~link m buf =
     "hash_new"; "hash_update"; "hash_digest"; "buf_length";
     "pthread_spawn"; "sa_pthread_join"; "pthread_drop"; "sa_json_parse"; "sa_json_kind"; "sa_json_object_get"; "sa_json_array_get"; "sa_json_object_key_at"; "sa_json_object_get_string"; "sa_json_object_get_bool"; "sa_json_as_bool"; "sa_json_object_get_i64"; "sa_json_as_i64"; "sa_json_object_get_f64"; "sa_json_as_f64"; "sa_json_object_set_string"; "sa_json_object_set_i64"; "sa_json_object_set_f64"; "sa_json_object_set_bool"; "sa_json_object_set_null"; "sa_json_object_set_node"; "sa_json_object_remove"; "sa_json_array_push_string"; "sa_json_array_push_i64"; "sa_json_array_push_f64"; "sa_json_array_push_bool"; "sa_json_array_push_null"; "sa_json_array_push_node"; "sa_json_string_ptr"; "sa_json_string_len"; "sa_json_value_count"; "sa_json_free"; "sa_json_stringify"; "sa_json_buffer_data"; "sa_json_buffer_len"; "sa_json_buffer_free"; "sa_json_writer_new"; "sa_json_writer_begin_object"; "sa_json_writer_begin_array"; "sa_json_writer_end_object"; "sa_json_writer_end_array"; "sa_json_writer_object_field"; "sa_json_writer_field_string"; "sa_json_writer_field_bool"; "sa_json_writer_field_i64"; "sa_json_writer_field_f64"; "sa_json_writer_field_null"; "sa_json_writer_field_node"; "sa_json_writer_write_bool"; "sa_json_writer_write_i64"; "sa_json_writer_write_f64"; "sa_json_writer_write_string"; "sa_json_writer_write_null"; "sa_json_writer_write_node"; "sa_json_writer_finish"; "sa_json_writer_finish_buffer"; "sa_json_writer_free"; "sa_toml_parse"; "sa_toml_free"; "sa_toml_last_error"; "sa_toml_kind"; "sa_toml_get_string"; "sa_toml_get_datetime"; "sa_toml_get_i64"; "sa_toml_get_f64"; "sa_toml_get_bool"; "sa_toml_array_len"; "sa_toml_table_len"; "sa_toml_array_get_string"; "sa_toml_array_get_i64"; "sa_toml_new"; "sa_toml_table_key_at"; "sa_toml_set_string"; "sa_toml_set_datetime"; "sa_toml_set_i64"; "sa_toml_set_f64"; "sa_toml_set_bool"; "sa_toml_set_table"; "sa_toml_remove"; "sa_toml_array_push_string"; "sa_toml_array_push_datetime"; "sa_toml_array_push_i64"; "sa_toml_array_push_f64"; "sa_toml_array_push_bool"; "sa_toml_array_push_table"; "sa_toml_stringify"; "sa_yaml_stringify"; "sa_yaml_to_json"; "sa_json_writer_write_f64"; "sa_json_writer_field_f64"; "sa_json_writer_write_node"; "sa_json_writer_field_node"; "sa_http_client_sse_turn"; "sa_http_client_sse_turn_ex"; "sa_std_http2_get_packed_settings"; "sa_std_http2_client_request"; "sa_std_http2_client_request_with_settings"; "sa_std_http2_perform_server_handshake" ]
   then begin
+    (* descriptor via core allocator: handle is the payload itself
+       ([len][len][bytes]), so buffer_free/sa_mem_free release it.
+       In: r10=src, r11=len. *)
     e ".Lsa_fmt_finish:";
-    e "    mov r8, r11";
-    e "    mov rcx, [rip + sa_heap_cursor]";
-    e "    mov rdx, rcx";
-    e "    add rdx, r8";
-    e "    add rdx, 39";
-    e "    and rdx, -16";
-    e "    cmp rdx, SA_HEAP_BYTES";
+    e "    cmp r11, SA_HEAP_BYTES";
     e "    ja .Lsa_fmt_fail";
-    e "    mov [rip + sa_heap_cursor], rdx";
-    e "    lea rax, [rip + sa_heap]";
-    e "    add rax, rcx";
-    e "    mov [rax], r8";
-    e "    mov [rax+8], r8";
-    e "    mov [rax+16], r8";
-    e "    mov rcx, r8";
+    e "    push r10";
+    e "    push r11";
+    e "    lea rdi, [r11+16]";
+    e "    call .Lsa_heap_alloc";
+    e "    pop r11";
+    e "    pop r10";
+    e "    test rax, rax";
+    e "    jz .Lsa_fmt_fail";
+    e "    mov [rax], r11";
+    e "    mov [rax+8], r11";
+    e "    mov rcx, r11";
     e "    mov rsi, r10";
-    e "    lea rdi, [rax+24]";
+    e "    lea rdi, [rax+16]";
     e "    cld";
     e "    rep movsb";
-    e "    lea rax, [rax+8]";
     e "    ret";
     e ".Lsa_fmt_fail:";
     e "    xor eax, eax";
@@ -12750,21 +12757,14 @@ let emit_builtins ~link m buf =
     e "    div rcx";
     e "    shl rax, 2";
     e "    mov r13, rax";
-    e "";
-    e "    mov rcx, [rip + sa_heap_cursor]";
-    e "    mov rdx, rcx";
-    e "    add rdx, r13";
-    e "    add rdx, 39";
-    e "    and rdx, -16";
-    e "    cmp rdx, SA_HEAP_BYTES";
+    e "    cmp r12, SA_HEAP_BYTES";
     e "    ja .Lbtoa_fail";
-    e "    mov [rip + sa_heap_cursor], rdx";
-    e "    lea rax, [rip + sa_heap]";
-    e "    add rax, rcx";
+    e "    lea rdi, [r13+16]";
+    e "    call .Lsa_heap_alloc";
+    e "    test rax, rax";
+    e "    jz .Lbtoa_fail";
     e "    mov [rax], r13";
     e "    mov [rax+8], r13";
-    e "    mov [rax+16], r13";
-    e "    lea rax, [rax+8]";
     e "";
     e "    mov [rsp+24], rax";
     e "    lea r14, [rax+16]";
@@ -12916,21 +12916,14 @@ let emit_builtins ~link m buf =
     e "    cmp rax, r12";
     e "    jne .Latob_bad";
     e ".Latob_alloc:";
-    e "";
-    e "    mov rcx, [rip + sa_heap_cursor]";
-    e "    mov rdx, rcx";
-    e "    add rdx, r13";
-    e "    add rdx, 39";
-    e "    and rdx, -16";
-    e "    cmp rdx, SA_HEAP_BYTES";
+    e "    cmp r12, SA_HEAP_BYTES";
     e "    ja .Latob_bad";
-    e "    mov [rip + sa_heap_cursor], rdx";
-    e "    lea rax, [rip + sa_heap]";
-    e "    add rax, rcx";
+    e "    lea rdi, [r13+16]";
+    e "    call .Lsa_heap_alloc";
+    e "    test rax, rax";
+    e "    jz .Latob_bad";
     e "    mov [rax], r13";
     e "    mov [rax+8], r13";
-    e "    mov [rax+16], r13";
-    e "    lea rax, [rax+8]";
     e "";
     e "    mov [rsp+24], rax";
     e "    lea r14, [rax+16]";
