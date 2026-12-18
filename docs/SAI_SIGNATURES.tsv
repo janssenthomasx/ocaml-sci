@@ -1400,3 +1400,4 @@ sa_signal_ignore	no-sai				1
 sa_signal_default	no-sai				1
 sa_alarm	no-sai				1
 sa_ioctl	no-sai				1
+sa_unix_spawn	no-sai				1

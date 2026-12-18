@@ -29926,6 +29926,118 @@ let test_ioctl () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "ioctl asm" false (Printexc.to_string e))
 
+(* sa_unix_spawn (komodo 62469 item 3): stdio fds, envp, cwd,
+   setsid/pgid, exec failure -errno via xerr with child reaped. *)
+let test_unix_spawn () =
+  let src = prelude ^
+    "@extern sa_unix_spawn(&path: ptr, path_len: u64, &argv: ptr, argv_len: u64, &envp: ptr, envp_len: u64, &cfg: ptr) -> i32\n\
+     @extern sa_unix_waitpid(pid: i32, &out: ptr, options: i32) -> i32\n\
+     @extern sa_std_fs_open_write(&path: ptr, path_len: u64, trunc: u32, &out: ptr) -> i32\n\
+     @extern sa_std_fs_open_read(&path: ptr, path_len: u64, &out: ptr) -> i32\n\
+     @extern sa_std_fd_as_raw(handle: u64, &out: ptr) -> i32\n\
+     @extern sa_fd_read(fd: i32, &buf: ptr, cap: i64) -> i64\n\
+     @extern sa_fd_close(fd: i32) -> i64\n\
+     @extern sa_last_errno() -> i32\n\
+     @const TRUEP = utf8:\"/bin/true\"\n\
+     @const SHP = utf8:\"/bin/sh\"\n\
+     @const DASHC = utf8:\"-c\"\n\
+     @const SCRIPT = utf8:\"echo $SA_MARK; pwd\"\n\
+     @const MARK = utf8:\"SA_MARK=mark42\"\n\
+     @const NOPEP = utf8:\"/nonexistent/sa-nope\"\n\
+     @const OUTP = utf8:\"bear_spawn_out.txt\"\n\
+     @const ROOTP = utf8:\"/\"\n\
+     @chk(v: i64, want: i64) -> i64:\n\
+     L_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    return 1\n\
+     L_N:\n    !ok\n    return 0\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    cnt = 0 as i64\n    st = alloc 8\n    argv = alloc 48\n    envp = alloc 16\n    cfg = alloc 64\n    slot = alloc 8\n    buf = alloc 64\n    np = 0 as ptr\n\
+    \    store argv+0, &TRUEP as ptr\n    store argv+8, 9 as u64\n\
+    \    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &np)\n\
+    \    pos = sgt pid, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    c = call @chk(w, pid)\n    cnt = add cnt, c\n    !c\n    !w\n    !pid\n\
+    \    v = load st+0 as i32\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    store argv+0, &NOPEP as ptr\n    store argv+8, 20 as u64\n\
+    \    pid = call @sa_unix_spawn(&NOPEP, 20, &argv, 1, &np, 0, &np)\n\
+    \    c = call @chk(pid, -2)\n    cnt = add cnt, c\n    !c\n    !pid\n\
+    \    en = call @sa_last_errno()\n    c = call @chk(en, 2)\n    cnt = add cnt, c\n    !c\n    !en\n\
+    \    r = call @sa_std_fs_open_write(&OUTP, 18, 1, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    h = load slot+0 as u64\n\
+    \    r = call @sa_std_fd_as_raw(h, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    !h\n\
+    \    fd = load slot+0 as i32\n\
+    \    store cfg+0, -2 as i32\n    store cfg+4, fd as i32\n    store cfg+8, -2 as i32\n    store cfg+12, 0 as u32\n\
+    \    store cfg+16, &ROOTP as ptr\n    store cfg+24, 1 as u64\n    store cfg+32, 0 as i32\n\
+    \    store argv+0, &SHP as ptr\n    store argv+8, 7 as u64\n\
+    \    store argv+16, &DASHC as ptr\n    store argv+24, 2 as u64\n\
+    \    store argv+32, &SCRIPT as ptr\n    store argv+40, 18 as u64\n\
+    \    store envp+0, &MARK as ptr\n    store envp+8, 14 as u64\n\
+    \    pid = call @sa_unix_spawn(&SHP, 7, &argv, 3, &envp, 1, &cfg)\n\
+    \    pos = sgt pid, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    !w\n    !pid\n\
+    \    v = load st+0 as i32\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    r = call @sa_fd_close(fd)\n    !r\n    !fd\n\
+    \    r = call @sa_std_fs_open_read(&OUTP, 18, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    h = load slot+0 as u64\n\
+    \    r = call @sa_std_fd_as_raw(h, &slot)\n    !r\n    !h\n\
+    \    fd = load slot+0 as i32\n\
+    \    n = call @sa_fd_read(fd, &buf, 64)\n\
+    \    c = call @chk(n, 9)\n    cnt = add cnt, c\n    !c\n    !n\n\
+    \    b0 = load buf+0 as u8\n    c = call @chk(b0, 109)\n    cnt = add cnt, c\n    !c\n    !b0\n\
+    \    b6 = load buf+6 as u8\n    c = call @chk(b6, 10)\n    cnt = add cnt, c\n    !c\n    !b6\n\
+    \    b7 = load buf+7 as u8\n    c = call @chk(b7, 47)\n    cnt = add cnt, c\n    !c\n    !b7\n\
+    \    r = call @sa_fd_close(fd)\n    !r\n    !fd\n\
+    \    store cfg+0, -1 as i32\n    store cfg+4, -1 as i32\n    store cfg+8, -1 as i32\n    store cfg+12, 1 as u32\n\
+    \    store cfg+16, 0 as u64\n    store cfg+24, 0 as u64\n    store cfg+32, 0 as i32\n\
+    \    store argv+0, &TRUEP as ptr\n    store argv+8, 9 as u64\n\
+    \    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &cfg)\n\
+    \    pos = sgt pid, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    !w\n    !pid\n\
+    \    store cfg+12, 0 as u32\n    store cfg+32, -1 as i32\n\
+    \    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &cfg)\n\
+    \    pos = sgt pid, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    !w\n    !pid\n\
+    \    store cfg+4, 9999 as i32\n    store cfg+32, 0 as i32\n\
+    \    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &cfg)\n\
+    \    c = call @chk(pid, -9)\n    cnt = add cnt, c\n    !c\n    !pid\n\
+    \    store cfg+4, -1 as i32\n    store cfg+12, 4 as u32\n\
+    \    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &cfg)\n\
+    \    c = call @chk(pid, -22)\n    cnt = add cnt, c\n    !c\n    !pid\n\
+    \    store cfg+12, 1 as u32\n    store cfg+32, 5 as i32\n\
+    \    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &cfg)\n\
+    \    c = call @chk(pid, -22)\n    cnt = add cnt, c\n    !c\n    !pid\n\
+    \    !np\n    !argv\n    !envp\n    !cfg\n    !slot\n    !buf\n    !st\n\
+    \    ok = eq cnt, 19\n    !cnt\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "unix spawn interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_spawn_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "spawn.s" in
+     let opath = Filename.concat dir "spawn.o" in
+     let bpath = Filename.concat dir "spawn" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "unix spawn asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "unix spawn asm" false (Printexc.to_string e))
+
 let test_signal () =
   let src = prelude ^
     "@extern sa_signal_watch(sig: i32) -> i32\n\
@@ -30401,6 +30513,7 @@ let () =
   test_unix_proc ();
   test_bidi ();
   test_ioctl ();
+  test_unix_spawn ();
   test_signal ();
   test_thr_s1 ();
   test_thr_s2 ();

@@ -42,6 +42,28 @@ after_fork_child step must forget the parent's child table; using a
 stale handle in the child can close a shared fd or steal the
 parent's wait.
 
+## spawn with stdio/env
+
+- sa_unix_spawn(path, path_len, argv, argv_len, envp, envp_len,
+  cfg) -> i32: child pid > 0 or -errno. Same argv/envp vector
+  shape and 1MiB staging cap (-E2BIG) as sa_unix_execve; no PATH
+  search; envp null inherits, non-null len 0 is empty. Unlike
+  execve, SIGPIPE is reset to SIG_DFL in the child by default
+  (spawn/create_process semantics).
+- cfg null inherits stdio and cwd. cfg is 64 bytes: stdin/
+  stdout/stderr i32 at 0/4/8 (-1 inherit, -2 /dev/null, -3 close
+  in child, >= 0 dup2 that fd onto the slot; sources are first
+  duped to >= 10 so swaps work), flags u32 at 12 (1 = setsid,
+  2 = keep SIGPIPE disposition; other bits -EINVAL), cwd ptr
+  at 16 + cwd_len u64 at 24 (null/0 inherits), pgid i32 at 32
+  (0 none, -1 own pid as new group, > 0 join group; setsid and
+  pgid together is -EINVAL).
+- Setup/exec failure (bad stdio fd, chdir, setsid/setpgid,
+  execve) is reported synchronously: spawn returns -errno
+  (also in sa_last_errno) and the child is reaped, so a failed
+  spawn leaves no zombie and no pid to wait on. A successful
+  spawn is waited with sa_unix_waitpid(pid, ...), not handles.
+
 ## PTY master fd + exec SIGPIPE
 
 - sa_pty_master_fd(handle, &out_fd) -> i32: status codes mirror

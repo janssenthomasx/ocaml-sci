@@ -167,6 +167,7 @@ external signal_default_c : int -> int = "sa_signal_default_c"
 external signal_pending_c : unit -> int64 = "sa_signal_pending_c"
 external signal_clear_c : unit -> unit = "sa_signal_clear_c"
 external alarm_c : int -> int = "sa_alarm_c"
+external unix_dup_min_c : int -> int -> int = "sa_unix_dup_min_c"
 external ioctl_buf_c : int -> int -> bytes -> int = "sa_ioctl_buf_c"
 external ioctl_int_c : int -> int -> int -> int = "sa_ioctl_int_c"
 external ifaddrs_json : unit -> string = "sa_ifaddrs_json"
@@ -19394,6 +19395,156 @@ and call_builtin it name args =
              let e = errno_of_unix_error code in
              last_errno_state := Int64.of_int e;
              VInt (Int64.of_int (-e)))
+      end
+  | "sa_unix_spawn" ->
+      (* sa_unix_spawn(path, path_len, argv, argv_len, envp,
+         envp_len, cfg) -> pid or -errno.  cfg null inherits
+         stdio/cwd; cfg 64B: stdin/stdout/stderr i32 at 0/4/8
+         (-1 inherit, -2 /dev/null, -3 close, >=0 dup2 source),
+         flags u32 at 12 (1 setsid, 2 keep SIGPIPE disposition;
+         default resets SIGPIPE like spawn), cwd ptr at 16,
+         cwd_len u64 at 24, pgid i32 at 32 (0 none, -1 own pid,
+         >0 group).  Exec/setup failure returns -errno via an
+         xerr pipe and the child is reaped; no zombie, no handle. *)
+      let path = bytes_of_ptr it (need 0) (Int64.to_int (to_int64 (need 1))) in
+      let argv_len = Int64.to_int (to_int64 (need 3)) in
+      let envp_len = Int64.to_int (to_int64 (need 5)) in
+      let cfg_v = need 6 in
+      let cfg_off off ty =
+        match decode_ptr it cfg_v with
+        | Some (b, o) ->
+            to_int64 (mem_load it (VPtr (b, Int64.add o (Int64.of_int off))) ty)
+        | None -> 0L
+      in
+      let has_cfg = to_int64 cfg_v <> 0L in
+      let stdio =
+        if has_cfg then
+          [| Int64.to_int (cfg_off 0 I32); Int64.to_int (cfg_off 4 I32);
+             Int64.to_int (cfg_off 8 I32) |]
+        else [| -1; -1; -1 |]
+      in
+      let flags = if has_cfg then Int64.to_int (cfg_off 12 U32) else 0 in
+      let cwd =
+        if has_cfg && cfg_off 16 Ptr <> 0L then
+          Some (bytes_of_ptr it
+                  (match decode_ptr it cfg_v with
+                   | Some (b, o) ->
+                       mem_load it (VPtr (b, Int64.add o 16L)) Ptr
+                   | None -> null_ptr)
+                  (Int64.to_int (cfg_off 24 U64)))
+        else None
+      in
+      let pgid = if has_cfg then Int64.to_int (cfg_off 32 I32) else 0 in
+      let bad_stdio = Array.exists (fun f -> f < -3) stdio in
+      if path = "" || argv_len <= 0 || bad_stdio
+         || flags land (lnot 3) <> 0
+         || (flags land 1 <> 0 && pgid <> 0)
+         || (has_cfg && cfg_off 16 Ptr = 0L && cfg_off 24 U64 <> 0L)
+         || (match cwd with Some "" -> true | _ -> false)
+      then begin last_errno_state := 22L; VInt (-22L) end
+      else begin
+        let argv = proc_parse_argv it (need 2) argv_len in
+        let envp =
+          if to_int64 (need 4) = 0L then Array.to_list (Unix.environment ())
+          else proc_parse_argv it (need 4) envp_len
+        in
+        let total =
+          List.fold_left (fun a x -> a + String.length x + 1)
+            (String.length path + 1
+             + (match cwd with Some c -> String.length c + 1 | None -> 0))
+            (argv @ envp)
+        in
+        if total > 1048576 then begin
+          last_errno_state := 7L; VInt (-7L)
+        end else begin
+          let (xerr_r, xerr_w) = Unix.pipe () in
+          Unix.set_close_on_exec xerr_w;
+          Unix.set_close_on_exec xerr_r;
+          (try
+             flush_all ();
+             match Unix.fork () with
+             | 0 ->
+                 (try
+                    Unix.close xerr_r;
+                    if flags land 1 <> 0 then ignore (Unix.setsid ())
+                    else if pgid <> 0 then begin
+                      let r = unix_setpgid 0 (if pgid < 0 then 0 else pgid) in
+                      if r < 0 then
+                        raise (Unix.Unix_error
+                                 ((match -r with
+                                   | 1 -> Unix.EPERM | 3 -> Unix.ESRCH
+                                   | 13 -> Unix.EACCES
+                                   | 22 -> Unix.EINVAL | _ -> Unix.EIO),
+                                  "spawn", ""))
+                    end;
+                    (match cwd with Some c -> Unix.chdir c | None -> ());
+                    let targets =
+                      [| Unix.stdin; Unix.stdout; Unix.stderr |] in
+                    Array.iteri
+                      (fun i src ->
+                         if src = -3 then Unix.close targets.(i)
+                         else if src = -2 then begin
+                           let fd =
+                             Unix.openfile "/dev/null"
+                               [ if i = 0 then Unix.O_RDONLY
+                                 else Unix.O_WRONLY ] 0 in
+                           Unix.dup2 fd targets.(i);
+                           if (Obj.magic fd : int) > 2 then Unix.close fd
+                         end else if src >= 0 then begin
+                           let tmp = unix_dup_min_c src 10 in
+                           if tmp < 0 then
+                             raise (Unix.Unix_error
+                                      (Unix.EBADF, "spawn", ""));
+                           Unix.dup2 (Obj.magic tmp) targets.(i);
+                           Unix.close (Obj.magic tmp)
+                         end)
+                      stdio;
+                    if flags land 2 = 0 then
+                      Sys.set_signal Sys.sigpipe Sys.Signal_default;
+                    Unix.execve path (Array.of_list argv)
+                      (Array.of_list envp)
+                  with Unix.Unix_error (code, _, _) ->
+                    (try
+                       let buf = Bytes.create 4 in
+                       Bytes.set_int32_le buf 0
+                         (Int32.of_int (errno_of_unix_error code));
+                       ignore (Unix.write xerr_w buf 0 4)
+                     with _ -> ());
+                    Unix._exit 127
+                  | _ ->
+                    (try
+                       let buf = Bytes.create 4 in
+                       Bytes.set_int32_le buf 0 5l;
+                       ignore (Unix.write xerr_w buf 0 4)
+                     with _ -> ());
+                    Unix._exit 127)
+             | pid ->
+                 Unix.close xerr_w;
+                 let buf = Bytes.create 4 in
+                 let rec read_xerr got =
+                   if got >= 4 then got
+                   else
+                     try
+                       let n = Unix.read xerr_r buf got (4 - got) in
+                       if n = 0 then got else read_xerr (got + n)
+                     with Unix.Unix_error (Unix.EINTR, _, _) ->
+                       read_xerr got
+                 in
+                 let nx = read_xerr 0 in
+                 Unix.close xerr_r;
+                 if nx >= 4 then begin
+                   let e = Int32.to_int (Bytes.get_int32_le buf 0) in
+                   (try ignore (Unix.waitpid [] pid) with _ -> ());
+                   last_errno_state := Int64.of_int e;
+                   VInt (Int64.of_int (-e))
+                 end else VInt (Int64.of_int pid)
+           with Unix.Unix_error (code, _, _) ->
+             (try Unix.close xerr_r with _ -> ());
+             (try Unix.close xerr_w with _ -> ());
+             let e = errno_of_unix_error code in
+             last_errno_state := Int64.of_int e;
+             VInt (Int64.of_int (-e)))
+        end
       end
   | "sa_unix_waitpid" ->
       let pid = Int64.to_int (to_int64 (need 0)) in

@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <sys/time.h>
+#include <fcntl.h>
 
 #include <caml/alloc.h>
 #include <caml/memory.h>
@@ -138,6 +139,16 @@ CAMLprim value sa_ioctl_int_c(value fd, value request, value arg)
 {
   unsigned long req = (unsigned long)Long_val(request);
   int rc = ioctl(Int_val(fd), req, (void *)(intptr_t)Long_val(arg));
+  if (rc < 0) return Val_int(-errno);
+  return Val_int(rc);
+}
+
+/* dup fd to a fresh descriptor >= min (F_DUPFD_CLOEXEC), for
+ * spawn stdio shuffling where source may equal a target slot.
+ * Returns new fd or -errno. */
+CAMLprim value sa_unix_dup_min_c(value fd, value minfd)
+{
+  int rc = fcntl(Int_val(fd), F_DUPFD_CLOEXEC, Int_val(minfd));
   if (rc < 0) return Val_int(-errno);
   return Val_int(rc);
 }
