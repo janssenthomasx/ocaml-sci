@@ -892,6 +892,33 @@ let collect_defs ctx ?known lines =
     line_buf_to_list out
   end
 
+(* (first-char, length) gate over #def names: a token whose
+   (first, len) pair is absent cannot be a def, so fold_defs skips
+   the substring + hash lookup for it.  Cached against the defs
+   table identity + size; register_def only grows the table. *)
+let def_gate_cache : ((string, int64) Hashtbl.t * int * bytes) option ref =
+  ref None
+
+let def_gate ctx =
+  let len = Hashtbl.length ctx.defs in
+  match !def_gate_cache with
+  | Some (tbl, l, gate) when tbl == ctx.defs && l = len -> gate
+  | _ ->
+      let gate = Bytes.make (256 * 128) '\000' in
+      Hashtbl.iter
+        (fun name _ ->
+           let n = String.length name in
+           if n > 0 then
+             Bytes.set gate
+               (Char.code name.[0] * 128 + min n 127) '\001')
+        ctx.defs;
+      def_gate_cache := Some (ctx.defs, len, gate);
+      gate
+
+let def_gate_hit gate text start len =
+  len > 0
+  && Bytes.get gate (Char.code text.[start] * 128 + min len 127) = '\001'
+
 let fold_defs ctx text =
   (* compile perf: no #defs (the common ococ unit) returns the line
      untouched; with defs, the buffer is created lazily on the first
@@ -901,6 +928,7 @@ let fold_defs ctx text =
      char copied after each token. *)
   if Hashtbl.length ctx.defs = 0 then text
   else begin
+  let gate = def_gate ctx in
   let n = String.length text in
   let b = ref None in
   let buf () =
@@ -934,8 +962,13 @@ let fold_defs ctx text =
       (* trailing dot belongs to following syntax, not the token *)
       let endpos = ref !j in
       while !endpos > start && text.[!endpos - 1] = '.' do decr endpos done;
-      let tok = String.sub text start (!endpos - start) in
-      (match Hashtbl.find_opt ctx.defs tok with
+      let tok_len = !endpos - start in
+      let found =
+        if def_gate_hit gate text start tok_len then
+          Hashtbl.find_opt ctx.defs (String.sub text start tok_len)
+        else None
+      in
+      (match found with
        | Some v ->
            let buf = buf () in
            if Buffer.length buf = 0 && start > 0 then
@@ -945,7 +978,7 @@ let fold_defs ctx text =
        | None ->
            (match !b with
             | Some buf ->
-                Buffer.add_string buf tok;
+                Buffer.add_substring buf text start tok_len;
                 Buffer.add_char buf (if !endpos < n then text.[!endpos] else ' ')
             | None -> ()));
       i := !endpos + 1;
@@ -2086,6 +2119,262 @@ let classify_direct ctx ln t =
       ~msg:(Printf.sprintf "unrecognized line '%s'" t)
       ~hint:"see docs/llm_cheat_sheet.md for the SA line forms" ()
 
+(* Strict-shape slice fast path (compile perf): the common
+   [dst = op a, b], [dst = a], [!r], [^r], [?r], [return v],
+   [jmp L] and [br c -> A, B] lines parsed in place on the
+   already comment-stripped/trimmed text, allocating only the
+   strings the IR itself keeps.  Any deviation from the strict
+   shape returns false before any trap or side effect and the
+   caller falls back to the general path, so trap text/order and
+   semantics are exactly the slow path's.  A token that could be
+   a #def name (gate hit) also falls back, since fold_defs would
+   rewrite it; with no defs the gate is all-clear. *)
+let classify_fast ctx ln t =
+  let n = String.length t in
+  let gate =
+    if Hashtbl.length ctx.defs = 0 then None else Some (def_gate ctx)
+  in
+  let gate_hit a b =
+    match gate with
+    | None -> false
+    | Some g -> def_gate_hit g t a (b - a)
+  in
+  let is_ws c = c = ' ' || c = '\t' || c = '\r' in
+  let skip_ws i =
+    let j = ref i in
+    while !j < n && is_ws t.[!j] do incr j done;
+    !j
+  in
+  let ident_end i =
+    if i < n && Util.is_ident_start t.[i] then begin
+      let j = ref (i + 1) in
+      while !j < n && Util.is_ident_char t.[!j] do incr j done;
+      Some !j
+    end
+    else None
+  in
+  (* operand value at [i]: ident or integer literal; returns
+     (value, next index).  Integer overflow/bad forms fall back. *)
+  let operand i =
+    match ident_end i with
+    | Some j ->
+        if gate_hit i j then None
+        else
+          let name = String.sub t i (j - i) in
+          Some
+            ( (if Hashtbl.mem ctx.consts name then Const_ref name
+               else Reg name),
+              j )
+    | None ->
+        let j = ref i in
+        if !j < n && (t.[!j] = '-' || t.[!j] = '+') then incr j;
+        let digits = ref 0 in
+        if !j + 1 < n && t.[!j] = '0'
+           && (t.[!j + 1] = 'x' || t.[!j + 1] = 'X')
+        then begin
+          j := !j + 2;
+          while !j < n
+                && (let c = t.[!j] in
+                    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F') || c = '_')
+          do
+            if t.[!j] <> '_' then incr digits;
+            incr j
+          done
+        end
+        else
+          while !j < n
+                && ((t.[!j] >= '0' && t.[!j] <= '9') || t.[!j] = '_')
+          do
+            if t.[!j] <> '_' then incr digits;
+            incr j
+          done;
+        if !digits = 0 then None
+        else
+          match parse_int_token (String.sub t i (!j - i)) with
+          | Some v -> Some (Imm v, !j)
+          | None -> None
+  in
+  let at_end i = skip_ws i >= n in
+  let word_is a b w =
+    b - a = String.length w
+    && (let rec eq j = j >= b - a || (t.[a + j] = w.[j] && eq (j + 1)) in
+        eq 0)
+  in
+  if n = 0 then false
+  else if t.[0] = '!' || t.[0] = '^' || t.[0] = '?' then begin
+    let i = skip_ws 1 in
+    match ident_end i with
+    | Some j when at_end j && not (gate_hit i j) ->
+        let reg = String.sub t i (j - i) in
+        append_inst ctx ln
+          (if t.[0] = '!' then Release reg
+           else if t.[0] = '^' then Move_inst reg
+           else Try_bare reg)
+          ln.text;
+        true
+    | _ -> false
+  end
+  else
+    match ident_end 0 with
+    | None -> false
+    | Some w1_end ->
+        let i = skip_ws w1_end in
+        if i < n && t.[i] = '=' && not (gate_hit 0 w1_end) then begin
+          (* assignment: dst = ... *)
+          let dst = String.sub t 0 w1_end in
+          let rhs = skip_ws (i + 1) in
+          match ident_end rhs with
+          | Some op_end ->
+              let after_op = skip_ws op_end in
+              let op_name = String.sub t rhs (op_end - rhs) in
+              (match parse_op_kind op_name with
+               | Some op
+                 when after_op > op_end && after_op < n
+                      && not (gate_hit rhs op_end) ->
+                   (* operands: v (, v)* [as|to ty] *)
+                   let rec operands acc i =
+                     match operand i with
+                     | None -> None
+                     | Some (v, j) ->
+                         let j = skip_ws j in
+                         if j < n && t.[j] = ',' then
+                           operands (v :: acc) (skip_ws (j + 1))
+                         else Some (List.rev (v :: acc), j)
+                   in
+                   (match operands [] after_op with
+                    | None -> false
+                    | Some (args, j) ->
+                        let (ty_opt, ok) =
+                          if at_end j then (None, true)
+                          else
+                            match ident_end j with
+                            | Some k
+                              when (word_is j k "as" || word_is j k "to")
+                                   && skip_ws k > k ->
+                                let ty_start = skip_ws k in
+                                (match ident_end ty_start with
+                                 | Some ty_end
+                                   when at_end ty_end
+                                        && not (gate_hit ty_start ty_end) ->
+                                     ( Some
+                                         (String.sub t ty_start
+                                            (ty_end - ty_start)),
+                                       true )
+                                 | _ -> (None, false))
+                            | _ -> (None, false)
+                        in
+                        if not ok then false
+                        else
+                          let arity_ok =
+                            if op_is_unary op then List.length args = 1
+                            else if op_is_ternary op then
+                              List.length args = 3
+                            else
+                              List.length args = 1 || List.length args = 2
+                          in
+                          if not arity_ok then false
+                          else begin
+                            (* target_ty parses before operands in
+                               the slow path; operands here cannot
+                               trap, so order is unobservable *)
+                            let target_ty =
+                              Option.map
+                                (fun ty ->
+                                   parse_ty ty ~file:ln.file
+                                     ~lineno:ln.lineno)
+                                ty_opt
+                            in
+                            let (a, b, c) =
+                              match args with
+                              | [ a ] ->
+                                  if op_is_unary op then (a, None, None)
+                                  else (a, Some (Imm 0L), None)
+                              | [ a; b ] -> (a, Some b, None)
+                              | [ a; b; c ] -> (a, Some b, Some c)
+                              | _ -> assert false
+                            in
+                            append_inst ctx ln
+                              (Op { dst; op; a; b; c; target_ty })
+                              ln.text;
+                            true
+                          end)
+               | Some _ -> false
+               | None
+                 when (match op_name with
+                       | "alloc" | "arena_alloc" | "stack_alloc" | "load"
+                       | "take" | "call" | "call_indirect" | "atomic_load"
+                       | "cmpxchg" | "ptr_add" | "assume_safe"
+                       | "assume_borrow" | "rdtsc" | "va_arg" -> true
+                       | _ -> Util.starts_with op_name "atomic_rmw_") ->
+                   false
+               | None ->
+                   (* plain assign dst = ident/int *)
+                   (match operand rhs with
+                    | Some (v, j) when at_end j ->
+                        append_inst ctx ln (Assign { dst; src = v })
+                          ln.text;
+                        true
+                    | _ -> false))
+          | None ->
+              (match operand rhs with
+               | Some (v, j) when at_end j ->
+                   append_inst ctx ln (Assign { dst; src = v }) ln.text;
+                   true
+               | _ -> false)
+        end
+        else if word_is 0 w1_end "return" || word_is 0 w1_end "ret" then begin
+          if i >= n then begin
+            append_inst ctx ln (Return None) ln.text;
+            true
+          end
+          else
+            match operand i with
+            | Some (v, j) when at_end j ->
+                append_inst ctx ln (Return (Some v)) ln.text;
+                true
+            | _ -> false
+        end
+        else if word_is 0 w1_end "jmp" then begin
+          match ident_end i with
+          | Some j when at_end j && not (gate_hit i j) ->
+              append_inst ctx ln (Jmp (String.sub t i (j - i))) ln.text;
+              true
+          | _ -> false
+        end
+        else if word_is 0 w1_end "br" then begin
+          match ident_end i with
+          | Some cond_end when not (gate_hit i cond_end) ->
+              let j = skip_ws cond_end in
+              if j + 1 < n && t.[j] = '-' && t.[j + 1] = '>' then begin
+                let a_start = skip_ws (j + 2) in
+                match ident_end a_start with
+                | Some a_end when not (gate_hit a_start a_end) ->
+                    let k = skip_ws a_end in
+                    if k < n && t.[k] = ',' then begin
+                      let b_start = skip_ws (k + 1) in
+                      match ident_end b_start with
+                      | Some b_end
+                        when at_end b_end && not (gate_hit b_start b_end) ->
+                          append_inst ctx ln
+                            (Br
+                               { cond = String.sub t i (cond_end - i);
+                                 then_label =
+                                   String.sub t a_start (a_end - a_start);
+                                 else_label =
+                                   String.sub t b_start (b_end - b_start) })
+                            ln.text;
+                          true
+                      | _ -> false
+                    end
+                    else false
+                | _ -> false
+              end
+              else false
+          | _ -> false
+        end
+        else false
+
 let rec classify_line ctx ln =
   let t = Util.strip_comment_trim ln.text in
   if t = "" then ()
@@ -2374,6 +2663,7 @@ let rec classify_line ctx ln =
     let inner = String.sub t 1 (String.length t - 2) in
     append_inst ctx ln (Native (String.trim inner)) ln.text
   end
+  else if classify_fast ctx ln t then ()
   else begin
     let folded = fold_defs ctx t in
     let folded_ln = { ln with text = folded } in
