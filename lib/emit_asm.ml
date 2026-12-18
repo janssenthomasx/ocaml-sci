@@ -5143,7 +5143,9 @@ let emit_builtins ~link ~mode m buf =
       e "    mov [rip + sa_argv], rsi";
       e "    mov [rip + sa_envp], rdx";
       let main_sig =
-        List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs
+        List.find_opt
+          (fun s -> s.fname = "main" && (has_body s || mode = Runtime))
+          m.sigs
       in
       let main_label =
         match main_sig with Some fs -> fn_label fs | None -> "sa_f_main"
@@ -5184,7 +5186,9 @@ let emit_builtins ~link ~mode m buf =
       e "    mov [rcx+80], rax"
     end;
     let main_sig =
-      List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs
+      List.find_opt
+        (fun s -> s.fname = "main" && (has_body s || mode = Runtime))
+        m.sigs
     in
     let main_label =
       match main_sig with Some fs -> fn_label fs | None -> "sa_f_main"
@@ -133741,7 +133745,9 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
   if mode <> Runtime then
     List.iter
       (fun fsig ->
-         if has_body fsig then begin
+         if has_body fsig
+            && not (mode = Object && fsig.fkind = Test_func)
+         then begin
            let src = emit_function ~link ~mode m fsig texts in
            Buffer.add_string buf src;
            if mode = Object && fsig.fkind <> Test_func then begin
@@ -134078,11 +134084,13 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
        runtime state) becomes a global symbol so unit objects can
        link against it; .L* helpers stay local to the runtime *)
     let out = Buffer.create (String.length src + 4096) in
+    let builtin_names = Hashtbl.create 2048 in
+    List.iter (fun n -> Hashtbl.replace builtin_names n ()) builtin_externs;
     List.iter
       (fun line ->
          let n = String.length line in
          let is_label =
-           n > 4 && String.sub line 0 3 = "sa_"
+           n > 4
            && (let rec go i =
                  if i >= n then false
                  else if line.[i] = ':' then i > 3
@@ -134092,7 +134100,10 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
                          || line.[i] = '_' || line.[i] = '.'
                  then go (i + 1)
                  else false
-               in go 3)
+               in go 0)
+           && (String.sub line 0 3 = "sa_"
+               || Hashtbl.mem builtin_names
+                    (String.sub line 0 (String.index line ':')))
          in
          if is_label then begin
            let colon = String.index line ':' in

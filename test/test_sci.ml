@@ -6713,6 +6713,7 @@ let test_object_mode () =
   let runtime_src =
     "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n"
     ^ "@extern sa_task_spawn(*entry: ptr, arg: ptr, &out_handle: ptr) -> i32\n"
+    ^ "@extern sys_exit(code: i32) -> void\n"
   in
   (try
      let dir =
@@ -6744,6 +6745,7 @@ let test_object_mode () =
      report "runtime mode exports builtin globals"
        (contains rt_asm ".globl sa_task_spawn"
         && contains rt_asm ".globl sa_heap_alloc"
+        && contains rt_asm ".globl sys_exit"
         && contains rt_asm "_start:")
        "runtime missing globals";
      let prog = Filename.concat dir "prog" in
@@ -6832,7 +6834,17 @@ let test_object_mode () =
        with Emit_asm.Emit_error _ -> true
      in
      report "object mode dynamic rejected" dyn_rejected
-       "--object --link=dynamic emitted without error"
+       "--object --link=dynamic emitted without error";
+     let test_src =
+       "@test \"t\"() -> i32:\nL_E:\n    return 0\n"
+       ^ "@helper(x: i64) -> i64:\nL_E:\n    return x\n"
+     in
+     let m = Compile.load_source ~filename:"<test>" test_src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm ~mode:Emit_asm.Object m in
+     report "object mode suppresses test functions"
+       (not (contains asm "_sa_test_") && contains asm "sa_f_helper:")
+       "test function leaked into object"
    with e ->
      report "object mode cross-unit link and run" false
        (Printexc.to_string e))
