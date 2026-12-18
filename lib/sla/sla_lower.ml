@@ -138,6 +138,28 @@ type ctx = {
      table: literals are shared consts, and a borrow is not a
      transfer.  Cleared at every function entry. *)
   str_moved : (string, string * string) Hashtbl.t;
+  (* unit 19: field place ("h.data", "h.inner.v") -> how it was
+     moved, for owned (Vec / String / owned-aggregate) fields
+     consumed by a by-value use.  A later read of the place, of
+     a place under it, or of an ancestor place that contains it
+     is a referee [UseAfterMove]; disjoint sibling fields stay
+     usable (partial moves).  Assigning to a place reinitialises
+     it.  Cleared at every function entry. *)
+  place_moved : (string, string) Hashtbl.t;
+  (* unit 19: true while lowering a [return] value, so loop
+     consumption recorded under a return is exempt from the
+     [LoopConditionalConsume] guard. *)
+  mutable in_return : bool;
+  (* unit 19: loop frames, innermost first.  Each frame is
+     (binding name -> register at loop entry, place-or-binding
+     key -> (consumption span, how)) for by-value consumptions
+     of pre-loop bindings inside the body; a key still present
+     at the end of the body (never reinitialised) is a
+     [LoopConditionalConsume]. *)
+  mutable loop_frames :
+    ((string, string) Hashtbl.t
+     * (string, Sla_error.span * string) Hashtbl.t)
+    list;
   mutable need_print_extern : bool;
   mutable need_str_eq_helper : bool;
   mutable need_str_cmp_helper : bool;
@@ -167,6 +189,16 @@ type ctx = {
     Hashtbl.t;
   (* inline expansion depth guard (unit 12) *)
   mutable closure_depth : int;
+  (* unit 19 fix4: aggregate types whose deep copy is currently
+     being expanded inline.  Re-entering one of them (a recursive
+     type such as [items: Vec<RNode>]) would expand forever at
+     codegen time, so the inner copy becomes a call to a
+     generated [__sla_deepcopy_<Type>] helper instead, turning
+     the recursion into a run-time call. *)
+  mutable copy_expanding : string list;
+  (* type name -> type, for every generated deep-copy helper *)
+  copy_helpers : (string, ty) Hashtbl.t;
+  mutable copy_helper_order : string list;
 }
 
 let emit ctx line =
@@ -340,10 +372,7 @@ let scalar_size_align span ty : int * int =
       check_array_elem span elem;
       (n * elem_stride elem,
        if elem = Sa_types.Ptr then 8 else elem_stride elem)
-  | Vec_ty _ ->
-      err span
-        "Vec fields are not in the sla unit 8 subset (a Vec \
-         cannot be a struct/enum field yet)"
+  | Vec_ty _ -> (24, 8) (* unit 19: a Vec field is its 24-byte home *)
   | Map_ty _ | Set_ty _ ->
       err span
         "map/set fields are not in the sla unit 10 subset (a \
@@ -389,6 +418,43 @@ let build_layouts (prog : program) :
     prog.decls;
   let structs = Hashtbl.create 16 in
   let enums = Hashtbl.create 16 in
+  (* Unit 19: validate a Vec field's element type.  The field
+     itself is the 24-byte Vec home, so an aggregate element
+     needs only a declaration check, not a layout: [Vec<Self>]
+     is not by-value recursion.  Wording matches
+     [vec_check_elem]. *)
+  let rec check_vec_field_elem span elem =
+    match elem with
+    | Prim t when is_integer_ty t || t = Sa_types.I1 -> ()
+    | Prim Sa_types.Ptr ->
+        err span
+          "Vec<string> is not in the sla unit 8 subset (string \
+           elements need the ptr+len pair surface)"
+    | Prim t ->
+        err span
+          (Printf.sprintf
+             "Vec<%s> is not in the sla unit 9 subset (integer/\
+              bool, struct/enum, and nested Vec elements; float \
+              elements are a later unit)"
+             (prim_name t))
+    | Struct_ty name ->
+        if not (Hashtbl.mem sdecls name) then
+          err span (Printf.sprintf "struct '%s' is not declared" name)
+    | Enum_ty name ->
+        if not (Hashtbl.mem edecls name) then
+          err span (Printf.sprintf "enum '%s' is not declared" name)
+    | Vec_ty inner -> check_vec_field_elem span inner
+    | Array_ty _ ->
+        err span "Vec of fixed arrays is not in the sla unit 8 subset"
+    | Map_ty _ | Set_ty _ ->
+        err span "Vec of maps/sets is not in the sla unit 10 subset"
+    | Closure_ty _ ->
+        err span
+          "Vec of closures is not in the sla unit 12 subset \
+           (closures cannot be stored)"
+    | Ty_var _ | Generic_ty _ ->
+        err span "internal: generic type was not monomorphized"
+  in
   let rec size_align visiting span ty =
     match ty with
     | Prim _ | Array_ty _ -> scalar_size_align span ty
@@ -398,7 +464,9 @@ let build_layouts (prog : program) :
     | Enum_ty name ->
         let el = compute_enum visiting span name in
         (el.el_size, 8)
-    | Vec_ty _ -> scalar_size_align span ty
+    | Vec_ty elem ->
+        check_vec_field_elem span elem;
+        (24, 8)
     | Map_ty _ | Set_ty _ -> scalar_size_align span ty
     | Closure_ty _ ->
         err span
@@ -1433,11 +1501,247 @@ let moved_merge ctx pre arms =
              Hashtbl.replace ctx.str_moved reg v)
         first
 
+(* ---- Unit 19: field-place move tracking and the loop
+   consumption guard ----
+
+   A place is a variable-rooted field path rendered
+   "root.f1.f2".  An owned place (Vec, String, or an aggregate
+   containing owned fields) passed by value is consumed: a
+   later read of the place, of a place under it, or of an
+   ancestor containing it is a referee [UseAfterMove], while
+   disjoint sibling fields stay usable (partial moves,
+   DEF-SLA-FIELD-MOVE-UNTRACKED).  A field projection rooted
+   at a call result or another temporary cannot be modelled
+   as a place: consuming it by value is a loud diagnostic
+   rather than a silent untracked move.  Scalar field reads
+   copy and never move. *)
+
+let rec place_of_expr (e : expr) : string option =
+  match e.edesc with
+  | Ident name -> Some name
+  | Field (base, fname) -> (
+      match place_of_expr base with
+      | Some p -> Some (p ^ "." ^ fname)
+      | None -> None)
+  | _ -> None
+
+and place_root place =
+  match String.index_opt place '.' with
+  | Some i -> String.sub place 0 i
+  | None -> place
+
+and place_is_prefix a b =
+  (* [a] is [b] itself or an ancestor place of [b]. *)
+  a = b
+  || (String.length a < String.length b
+      && String.sub b 0 (String.length a) = a
+      && b.[String.length a] = '.')
+
+and ty_is_owned ctx span visiting ty =
+  match ty with
+  | Vec_ty _ -> true
+  | Prim Sa_types.Ptr -> true
+  | Struct_ty name ->
+      if List.mem name visiting then false
+      else
+        let sl = struct_layout ctx span name in
+        List.exists
+          (fun (_, fty, _) -> ty_is_owned ctx span (name :: visiting) fty)
+          sl.sl_fields
+  | Enum_ty name ->
+      if List.mem name visiting then false
+      else
+        let el = enum_layout ctx span name in
+        List.exists
+          (fun (_, _, fields, _) ->
+             List.exists
+               (fun (_, fty, _) ->
+                  ty_is_owned ctx span (name :: visiting) fty)
+               fields)
+          el.el_variants
+  | Array_ty (elem, _) -> ty_is_owned ctx span visiting (Prim elem)
+  | _ -> false
+
+and check_place_read ctx span place =
+  Hashtbl.iter
+    (fun moved how ->
+       if place_is_prefix moved place || place_is_prefix place moved
+       then
+         err span
+           (Printf.sprintf
+              "use of moved field '%s' in sla unit 19 \
+               (error.UseAfterMove: '%s' was moved %s; an owned \
+               field passed by value is consumed — read it \
+               before the move, clone it first, or assign a new \
+               value to the field)"
+              place moved how))
+    ctx.place_moved
+
+and check_place_nav ctx span place =
+  (* Navigation through a place (resolving a deeper field):
+     only a moved ancestor-or-self blocks it; a moved
+     descendant does not, so sibling fields stay reachable. *)
+  Hashtbl.iter
+    (fun moved how ->
+       if place_is_prefix moved place then
+         err span
+           (Printf.sprintf
+              "use of moved field '%s' in sla unit 19 \
+               (error.UseAfterMove: '%s' was moved %s; an owned \
+               field passed by value is consumed — read it \
+               before the move, clone it first, or assign a new \
+               value to the field)"
+              place moved how))
+    ctx.place_moved
+
+and loop_record_consume ctx env span key how =
+  if not ctx.in_return then
+    match ctx.loop_frames with
+    | (pre_regs, consumed) :: _ ->
+        let root = place_root key in
+        (match
+           ( Hashtbl.find_opt pre_regs root,
+             List.assoc_opt root env )
+         with
+         | Some pre_reg, Some (reg, _, _) when pre_reg = reg ->
+             if not (Hashtbl.mem consumed key) then
+               Hashtbl.replace consumed key (span, how)
+         | _ -> ())
+    | [] -> ()
+
+and clear_place ctx place =
+  let dead =
+    Hashtbl.fold
+      (fun k _ acc -> if place_is_prefix place k then k :: acc else acc)
+      ctx.place_moved []
+  in
+  List.iter (Hashtbl.remove ctx.place_moved) dead;
+  List.iter
+    (fun (_, consumed) ->
+       let dead =
+         Hashtbl.fold
+           (fun k _ acc ->
+              if place_is_prefix place k then k :: acc else acc)
+           consumed []
+       in
+       List.iter (Hashtbl.remove consumed) dead)
+    ctx.loop_frames
+
+and mark_place_moved ctx env span place how =
+  check_place_read ctx span place;
+  Hashtbl.replace ctx.place_moved place how;
+  loop_record_consume ctx env span place how
+
+(* Record a by-value consumption of [e] (call argument, let
+   binding, struct/enum fill, return value, assignment
+   right-hand side, push/insert argument) after [e] itself
+   has been lowered.  Field places of owned type are marked
+   moved; whole bindings only feed the loop guard (plain
+   bindings keep their copy semantics outside loops). *)
+and place_root_is_index (e : expr) =
+  match e.edesc with
+  | Field (base, _) -> place_root_is_index base
+  | Index _ -> true
+  | _ -> false
+
+and consume_place_expr ctx env (e : expr) how ~record_loop_ident =
+  match e.edesc with
+  | Field _ -> (
+      match static_ty ctx env e with
+      | Some ty when ty_is_owned ctx e.espan [] ty -> (
+          match place_of_expr e with
+          | Some place -> mark_place_moved ctx env e.espan place how
+          | None when place_root_is_index e -> ()
+          | None ->
+              err e.espan
+                "by-value move of a field of a temporary value \
+                 in sla unit 19 (error.UseAfterMove: this field \
+                 projection is rooted at a call result or \
+                 another temporary, so the move cannot be \
+                 tracked as a place — bind the value first, \
+                 e.g. let h = make(); then use h.<field>)")
+      | _ -> ())
+  | Ident name -> (
+      match List.assoc_opt name env with
+      | Some (_, ty, _) ->
+          if ty_is_owned ctx e.espan [] ty then begin
+            check_place_read ctx e.espan name;
+            (* A whole binding passed by value to a callee is
+               clone-transferred (the source stays live, even
+               across a loop); only storing uses (field fill,
+               push, insert, assignment) feed the loop guard
+               for plain bindings. *)
+            if record_loop_ident then
+              loop_record_consume ctx env e.espan name how
+          end
+      | None -> ())
+  | _ -> ()
+
+(* A plain read of a field place (field load, Vec home,
+   aggregate home, method receiver): reject when the place
+   was already moved. *)
+and check_field_read ctx _env (e : expr) =
+  match e.edesc with
+  | Field _ -> (
+      match place_of_expr e with
+      | Some place -> check_place_read ctx e.espan place
+      | None -> ())
+  | _ -> ()
+
+and place_snapshot ctx = Hashtbl.copy ctx.place_moved
+
+and place_restore ctx snap =
+  Hashtbl.clear ctx.place_moved;
+  Hashtbl.iter (Hashtbl.replace ctx.place_moved) snap
+
+(* Branch merge for field places: unlike String bindings, a
+   field moved on any reaching path counts as moved after the
+   join (the referee rejects a read after a branch-merge field
+   move); diverging arms drop out. *)
+and place_merge ctx pre arms =
+  let reaching =
+    List.filter_map
+      (fun (st, diverges) -> if diverges then None else Some st)
+      arms
+  in
+  place_restore ctx pre;
+  List.iter
+    (fun st -> Hashtbl.iter (Hashtbl.replace ctx.place_moved) st)
+    reaching
+
+and loop_frame_push ctx env =
+  let pre_regs = Hashtbl.create 16 in
+  List.iter
+    (fun (name, (reg, _, _)) ->
+       if not (Hashtbl.mem pre_regs name) then
+         Hashtbl.replace pre_regs name reg)
+    env;
+  ctx.loop_frames <- (pre_regs, Hashtbl.create 8) :: ctx.loop_frames
+
+and loop_frame_pop ctx =
+  match ctx.loop_frames with
+  | (_, consumed) :: rest ->
+      ctx.loop_frames <- rest;
+      Hashtbl.iter
+        (fun key (span, how) ->
+           err span
+             (Printf.sprintf
+                "consumption of '%s' inside a loop body in sla \
+                 unit 19 (error.LoopConditionalConsume: '%s' is \
+                 declared before the loop and is consumed %s on \
+                 a path that reaches the next iteration, so the \
+                 second iteration would use an already-consumed \
+                 value — consume it on a return path, or \
+                 reinitialise it before the iteration ends)"
+                key key how))
+        consumed
+  | [] -> ()
+
 (* Closure parameter types (unit 12): the annotation when
    written, else the argument's static type, else [i32]
    (the integer-literal default).  [args] is [None] when
    typing a literal outside a call. *)
-let rec closure_param_tys ctx env (params : closure_param list)
+and closure_param_tys ctx env (params : closure_param list)
     (args : expr list option) : ty list =
   List.mapi
     (fun i (p : closure_param) ->
@@ -1651,11 +1955,13 @@ and static_ty ctx env (e : expr) : ty option =
            (match mname with
             | "is_ok" | "is_err" -> Some (Prim Sa_types.I1)
             | "unwrap" | "unwrap_or" -> Some ok_ty
+            | "clone" -> Some (Enum_ty tname)
             | _ -> None)
        | Some (Enum_ty tname) when opt_payload_ty ctx tname <> None ->
            let payload = Option.get (opt_payload_ty ctx tname) in
            (match mname with
             | "is_some" | "is_none" -> Some (Prim Sa_types.I1)
+            | "clone" -> Some (Enum_ty tname)
             | "unwrap" | "unwrap_or" | "unwrap_or_else" -> Some payload
             | "map" ->
                 (match e.edesc with
@@ -1670,12 +1976,23 @@ and static_ty ctx env (e : expr) : ty option =
                      opt_closure_result_ty ctx env payload c
                  | _ -> None)
             | _ -> None)
-       | Some (Struct_ty tname) | Some (Enum_ty tname) ->
+       | Some (Struct_ty tname) ->
            (match Hashtbl.find_opt ctx.methods (tname, mname) with
             | Some (f, _) -> Some f.ret_ty
+            | None when mname = "clone" -> Some (Struct_ty tname)
             | None -> None)
-       | Some (Vec_ty _) ->
-           if mname = "push" then Some (Prim Sa_types.Void) else None
+       | Some (Enum_ty tname) ->
+           (match Hashtbl.find_opt ctx.methods (tname, mname) with
+            | Some (f, _) -> Some f.ret_ty
+            | None when mname = "clone" -> Some (Enum_ty tname)
+            | None -> None)
+       | Some (Vec_ty elem) ->
+           (match mname with
+            | "push" -> Some (Prim Sa_types.Void)
+            | "len" -> Some (Prim Sa_types.I32)
+            | "clone" -> Some (Vec_ty elem)
+            | "remove" -> Some elem
+            | _ -> None)
        | Some (Map_ty _) ->
            (match mname with
             | "insert" | "clear" -> Some (Prim Sa_types.Void)
@@ -2513,6 +2830,41 @@ and lower_vec_value ctx env ?expected (e : expr) : string * ty =
        | None ->
            err e.espan
              (Printf.sprintf "undefined variable '%s'" name))
+  | Field (base, fname) ->
+      (* unit 19: a Vec field is its own Vec home at the field
+         offset inside the base aggregate home, so push / index /
+         len mutate and read the field in place. *)
+      check_field_read ctx env e;
+      let (home, bty) = aggregate_home ctx env base in
+      (match bty with
+       | Struct_ty sname ->
+           let sl = struct_layout ctx e.espan sname in
+           (match
+              List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields
+            with
+            | Some (_, Vec_ty elem, off) -> (addr_of ctx home off, elem)
+            | Some (_, fty, _) ->
+                err e.espan
+                  (Printf.sprintf
+                     "field '%s' of struct '%s' has type %s, not a \
+                      Vec"
+                     fname sname (ty_name fty))
+            | None ->
+                err e.espan
+                  (Printf.sprintf "struct '%s' has no field '%s'"
+                     sname fname))
+       | Enum_ty ename ->
+           err e.espan
+             (Printf.sprintf
+                "enum '%s' values have no fields; use match to \
+                 inspect them"
+                ename)
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "field access on a value of type %s; only structs \
+                 have fields in sla unit 7"
+                (ty_name bty)))
   | Index _ ->
       (match static_ty ctx env e with
        | Some (Vec_ty elem) ->
@@ -2664,7 +3016,7 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
         copy_aggregate ctx arg.espan tmp src elem;
         fun addr -> copy_aggregate ctx arg.espan addr tmp elem
     | Vec_ty inner ->
-        let (src, selem) = lower_vec_value ctx env arg in
+        let (src, selem) = lower_vec_value ctx env ~expected:inner arg in
         if Vec_ty selem <> elem then
           err arg.espan
             (Printf.sprintf
@@ -2793,6 +3145,116 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
   | Prim t, Some slot, _ -> (Reg slot, Prim t)
   | _, _, Some dst -> (Reg dst, elem)
   | _ -> err e.espan "internal: vec pop result shape"
+
+(* [v.remove(i)] (unit 19): copy element [i] out, shift the
+   tail one slot forward, decrement the length; an
+   out-of-bounds index panics 86 (the referee VEC_REMOVE
+   miss branch, codegen.zig:25316-25323).  The copy-out
+   happens before the shift overwrites slot [i]. *)
+and vec_remove ctx env (e : expr) home elem idx : operand * ty =
+  let stride = vec_elem_stride ctx e.espan elem in
+  let (oix, tix) =
+    lower_expr ctx env ~expected:(Some (Prim Sa_types.I64)) idx
+  in
+  (match tix with
+   | Prim t when is_integer_ty t -> ()
+   | _ -> err idx.espan "Vec.remove index must be an integer");
+  let ix =
+    match tix with
+    | Prim t ->
+        ensure_reg ctx (convert ctx idx.espan oix t Sa_types.I64)
+          Sa_types.I64
+    | _ -> ensure_reg ctx oix Sa_types.I64
+  in
+  let result_home =
+    match elem with
+    | Prim _ -> None
+    | Struct_ty _ | Enum_ty _ ->
+        Some (aggregate_alloc ctx (aggregate_size ctx e.espan elem))
+    | Vec_ty _ -> Some (vec_home_alloc ctx)
+    | Array_ty _ ->
+        err e.espan "Vec of fixed arrays is not in the sla unit 8 subset"
+    | Map_ty _ | Set_ty _ ->
+        err e.espan "Vec of maps/sets is not in the sla unit 10 subset"
+    | Closure_ty _ ->
+        err e.espan
+          "Vec of closures is not in the sla unit 12 subset \
+           (closures cannot be stored)"
+    | Ty_var _ | Generic_ty _ -> err e.espan "internal: generic type was not monomorphized"
+  in
+  let result_slot =
+    match elem with
+    | Prim t ->
+        let r = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = 0 as %s" r (prim_name t));
+        Some r
+    | _ -> None
+  in
+  let len = vec_load_len ctx home in
+  let inb = fresh_reg ctx in
+  emit ctx
+    (Printf.sprintf "%s = ult %s, %s" inb (operand_text ix) len);
+  let l_hit = fresh_label ctx "VRM_HIT" in
+  let l_miss = fresh_label ctx "VRM_MISS" in
+  let l_end = fresh_label ctx "VRM_END" in
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" inb l_hit l_miss);
+  emit_label ctx l_hit;
+  let buf = vec_load_buf ctx home in
+  let off = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %d" off (operand_text ix) stride);
+  let addr = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ptr_add %s, %s" addr buf off);
+  (match (elem, result_slot, result_home) with
+   | Prim t, Some slot, _ ->
+       let v = fresh_reg ctx in
+       emit ctx (Printf.sprintf "%s = load %s+0 as %s" v addr (prim_name t));
+       let cv = copy_operand ctx e.espan (Reg v) t in
+       emit ctx (Printf.sprintf "%s = %s" slot (operand_text cv))
+   | (Struct_ty _ | Enum_ty _), _, Some dst ->
+       copy_aggregate ctx e.espan dst addr elem
+   | Vec_ty inner, _, Some dst -> vec_copy_into ctx e.espan dst addr inner
+   | _ -> err e.espan "internal: vec remove result shape");
+  emit ctx (Printf.sprintf "!%s" addr);
+  (* Shift the tail forward: for i in ix..len-1, elem[i] = elem[i+1]. *)
+  let i = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = %s" i (operand_text ix));
+  let l_cond = fresh_label ctx "VRM_COND" in
+  let l_body = fresh_label ctx "VRM_BODY" in
+  let l_done = fresh_label ctx "VRM_DONE" in
+  emit_label ctx l_cond;
+  let next = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = add %s, 1" next i);
+  let more = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ult %s, %s" more next len);
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" more l_body l_done);
+  emit_label ctx l_body;
+  let doff = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %d" doff i stride);
+  let dp = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ptr_add %s, %s" dp buf doff);
+  let soff = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = mul %s, %d" soff next stride);
+  let sp = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = ptr_add %s, %s" sp buf soff);
+  vec_copy_elem ctx e.espan dp sp elem;
+  emit ctx (Printf.sprintf "!%s" sp);
+  emit ctx (Printf.sprintf "!%s" dp);
+  emit ctx (Printf.sprintf "%s = add %s, 1" i i);
+  emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
+  emit_label ctx l_done;
+  let newlen = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = sub %s, 1" newlen len);
+  emit ctx (Printf.sprintf "store %s+8, %s as u64" home newlen);
+  emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+  emit_label ctx l_miss;
+  emit_terminator ctx "panic(86)";
+  emit_label ctx l_end;
+  match (elem, result_slot, result_home) with
+  | Prim t, Some slot, _ -> (Reg slot, Prim t)
+  | _, _, Some dst -> (Reg dst, elem)
+  | _ -> err e.espan "internal: vec remove result shape"
 
 (* ---- Maps and sets (unit 10) ----
 
@@ -3437,8 +3899,123 @@ and copy_bytes ctx dst src size =
   in
   go 0
 
+and deepcopy_helper_name name =
+  let b = Buffer.create (String.length name + 16) in
+  Buffer.add_string b "__sla_deepcopy_";
+  String.iter
+    (fun c ->
+       match c with
+       | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' ->
+           Buffer.add_char b c
+       | _ -> Buffer.add_char b '_')
+    name;
+  Buffer.contents b
+
 and copy_aggregate ctx span dst src ty =
-  copy_bytes ctx dst src (aggregate_size ctx span ty)
+  let name_opt =
+    match ty with
+    | Struct_ty name | Enum_ty name -> Some name
+    | _ -> None
+  in
+  match name_opt with
+  | Some name when List.mem name ctx.copy_expanding ->
+      (* Recursive type: the inline expansion would never
+         terminate, so delegate to the generated helper, whose
+         body performs this same copy with the recursion as a
+         run-time call. *)
+      if not (Hashtbl.mem ctx.copy_helpers name) then begin
+        Hashtbl.add ctx.copy_helpers name ty;
+        ctx.copy_helper_order <- ctx.copy_helper_order @ [ name ]
+      end;
+      emit ctx
+        (Printf.sprintf "call @%s(%s, %s)"
+           (deepcopy_helper_name name) dst src)
+  | Some name ->
+      ctx.copy_expanding <- name :: ctx.copy_expanding;
+      copy_bytes ctx dst src (aggregate_size ctx span ty);
+      deep_fixup ctx span dst src ty;
+      ctx.copy_expanding <-
+        (match ctx.copy_expanding with
+         | _ :: rest -> rest
+         | [] -> [])
+  | None ->
+      copy_bytes ctx dst src (aggregate_size ctx span ty);
+      deep_fixup ctx span dst src ty
+
+(* Unit 19: after the byte copy, deep-copy every Vec field
+   (fresh buffer via [vec_copy_into]) and recurse into nested
+   aggregates, so no Vec buffer is ever aliased between two
+   aggregate homes.  Scalar, string (immutable pair) and
+   fixed-array (scalar/string elements only) fields are
+   already correct as byte copies.  Enum payloads dispatch on
+   the tag: only the active variant's fields are fixed up. *)
+and deep_fixup ctx span dst src ty =
+  let fixup_fields fields =
+    List.iter
+      (fun (_, fty, off) ->
+         (* Release the interior field pointers after the fixup:
+            a deep copy inside a loop body (a Vec element copy)
+            re-executes these definitions every iteration, and a
+            still-live [ptr_add] register would trap
+            RegisterRedefinition on the back edge.  Offset 0
+            yields the base home itself, which must stay live. *)
+         let release r = if off <> 0 then emit ctx (Printf.sprintf "!%s" r) in
+         match fty with
+         | Vec_ty elem ->
+             let da = addr_of ctx dst off in
+             let sa = addr_of ctx src off in
+             vec_copy_into ctx span da sa elem;
+             release sa;
+             release da
+         | Struct_ty _ | Enum_ty _ ->
+             let da = addr_of ctx dst off in
+             let sa = addr_of ctx src off in
+             deep_fixup ctx span da sa fty;
+             release sa;
+             release da
+         | _ -> ())
+      fields
+  in
+  let needs_fixup fields =
+    List.exists
+      (fun (_, fty, _) ->
+         match fty with
+         | Vec_ty _ | Struct_ty _ | Enum_ty _ -> true
+         | _ -> false)
+      fields
+  in
+  match ty with
+  | Struct_ty name ->
+      let sl = struct_layout ctx span name in
+      if needs_fixup sl.sl_fields then fixup_fields sl.sl_fields
+  | Enum_ty name ->
+      let el = enum_layout ctx span name in
+      let active =
+        List.filter
+          (fun (_, _, fields, _) -> needs_fixup fields)
+          el.el_variants
+      in
+      (match active with
+       | [] -> ()
+       | _ ->
+           let tag = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag src);
+           let l_end = fresh_label ctx "AGGCPY_END" in
+           List.iter
+             (fun (_, disc, fields, _) ->
+                let c = fresh_reg ctx in
+                emit ctx (Printf.sprintf "%s = eq %s, %Ld" c tag disc);
+                let l_fix = fresh_label ctx "AGGCPY_FIX" in
+                let l_next = fresh_label ctx "AGGCPY_NEXT" in
+                emit_terminator ctx
+                  (Printf.sprintf "br %s -> %s, %s" c l_fix l_next);
+                emit_label ctx l_fix;
+                fixup_fields fields;
+                emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+                emit_label ctx l_next)
+             active;
+           emit_label ctx l_end)
+  | _ -> err span "internal: deep_fixup on a non-aggregate type"
 
 (* Lower an aggregate-valued expression to its home register
    and type.  Field chains yield sub-home addresses into the
@@ -3456,6 +4033,9 @@ and aggregate_home ctx env (e : expr) : string * ty =
                 "'%s' has type %s, not a struct/enum value" name
                 (ty_name ty)))
   | Field (base, fname) ->
+      (match place_of_expr e with
+       | Some place -> check_place_nav ctx e.espan place
+       | None -> ());
       let (home, bty) = aggregate_home ctx env base in
       (match bty with
        | Struct_ty sname ->
@@ -3518,7 +4098,7 @@ and aggregate_home ctx env (e : expr) : string * ty =
    store their (pointer, length) pair, arrays and aggregates
    copy in. *)
 and store_value_at ctx env span home off fty (value : expr) =
-  match fty with
+  (match fty with
   | Prim Sa_types.Ptr ->
       let (text, len_text) = string_operand ctx env value in
       (* A frame-local buffer stored into an aggregate would
@@ -3561,7 +4141,7 @@ and store_value_at ctx env span home off fty (value : expr) =
              (ty_name sty) (ty_name fty));
       copy_aggregate ctx span (addr_of ctx home off) src fty
   | Vec_ty elem ->
-      let (src, selem) = lower_vec_value ctx env value in
+      let (src, selem) = lower_vec_value ctx env ~expected:elem value in
       if Vec_ty selem <> fty then
         err span
           (Printf.sprintf "value has type %s, expected %s"
@@ -3574,7 +4154,10 @@ and store_value_at ctx env span home off fty (value : expr) =
       err span
         "closure fields are not in the sla unit 12 subset \
          (closures cannot be stored)"
-  | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized"
+  | Ty_var _ | Generic_ty _ -> err span "internal: generic type was not monomorphized");
+  (* unit 19: storing an owned place into a field consumes it. *)
+  consume_place_expr ctx env value "by the field fill"
+    ~record_loop_ident:true
 
 and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
   let sl = struct_layout ctx e.espan name in
@@ -3667,6 +4250,7 @@ and lower_enum_lit ctx env (e : expr) ename vname fields : operand * ty =
       (Reg home, Enum_ty ename)
 
 and lower_field_read ctx env (e : expr) base fname : operand * ty =
+  check_field_read ctx env e;
   match static_ty ctx env base with
   | Some (Map_ty _) | Some (Set_ty _) ->
       err e.espan
@@ -3761,6 +4345,11 @@ and lower_arg ctx env (p : param) arg : string list =
          err arg.espan
            "borrow argument must be a place (a variable or \
             field path) in sla unit 11");
+  (if p.pborrow then
+     match place_of_expr arg with
+     | Some place -> check_place_read ctx arg.espan place
+     | None -> ());
+  let texts =
   match p.pty with
   | Ty_var _ | Generic_ty _ -> err arg.espan "internal: generic type was not monomorphized"
   | Array_ty (elem, n) ->
@@ -3818,6 +4407,14 @@ and lower_arg ctx env (p : param) arg : string list =
                   "argument for '%s' has type %s, expected %s"
                   p.pname (ty_name ty) (ty_name p.pty)))
       else [ operand_text opnd ]
+  in
+  (* unit 19: a by-value argument consumes an owned place. *)
+  if not p.pborrow then
+    consume_place_expr ctx env arg
+      (Printf.sprintf "by the by-value argument for parameter '%s'"
+         p.pname)
+      ~record_loop_ident:false;
+  texts
 
 (* Shared call lowering for plain functions, methods and
    associated functions.  [f.params] excludes the receiver;
@@ -4544,6 +5141,20 @@ and lower_result_method ctx env (e : expr) recv tname (ok_ty, _err_ty)
             unwrap_or)"
            mname)
 
+(* Unit 19: builtin aggregate [clone()] — a fresh home filled
+   by [copy_aggregate], whose deep fixup gives every Vec field
+   (and Vec payload) its own buffer, so the clone is fully
+   independent of the source.  A user-defined [clone] method
+   takes precedence (the methods table is consulted first). *)
+and aggregate_clone ctx env (e : expr) recv ty : operand * ty =
+  (match place_of_expr recv with
+   | Some place -> check_place_read ctx e.espan place
+   | None -> ());
+  let (home, _rty) = aggregate_home ctx env recv in
+  let dst = aggregate_alloc ctx (aggregate_size ctx e.espan ty) in
+  copy_aggregate ctx e.espan dst home ty;
+  (Reg dst, ty)
+
 and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
   (* Fused [v.pop().unwrap()] (the referee's DIAG fix-4
      shape): [pop] alone is an Option value, which this
@@ -4610,7 +5221,14 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
   | Some (Map_ty (kind, keyref)) ->
       let (home, _ty) = lower_coll_value ctx env recv in
       (match (mname, args) with
-       | "insert", _ -> coll_insert ctx env e home true kind keyref args
+       | "insert", _ ->
+           let r = coll_insert ctx env e home true kind keyref args in
+           List.iter
+             (fun a ->
+                 consume_place_expr ctx env a "by the insert"
+                   ~record_loop_ident:true)
+             args;
+           r
        | "get", _ ->
            err e.espan
              "get(k) returns an Option, which is not in the \
@@ -4640,7 +5258,14 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
   | Some (Set_ty (kind, keyref)) ->
       let (home, _ty) = lower_coll_value ctx env recv in
       (match (mname, args) with
-       | "insert", _ -> coll_insert ctx env e home false kind keyref args
+       | "insert", _ ->
+           let r = coll_insert ctx env e home false kind keyref args in
+           List.iter
+             (fun a ->
+                 consume_place_expr ctx env a "by the insert"
+                   ~record_loop_ident:true)
+             args;
+           r
        | "contains", [ k ] ->
            coll_contains ctx env e home false kind keyref k
        | "contains", _ ->
@@ -4662,9 +5287,25 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
   | Some (Vec_ty elem) ->
       let (home, _elem) = lower_vec_value ctx env recv in
       (match (mname, args) with
-       | "push", [ arg ] -> vec_push ctx env e home elem arg
+       | "push", [ arg ] ->
+           let r = vec_push ctx env e home elem arg in
+           consume_place_expr ctx env arg "by the push"
+             ~record_loop_ident:true;
+           r
        | "push", _ ->
            err e.espan "Vec.push takes exactly one argument"
+       | "len", [] ->
+           let len = vec_load_len ctx home in
+           (wrap ctx e.espan (Reg len) Sa_types.I32, Prim Sa_types.I32)
+       | "len", _ -> err e.espan "len takes no arguments"
+       | "clone", [] ->
+           let dst = vec_home_alloc ctx in
+           vec_copy_into ctx e.espan dst home elem;
+           (Reg dst, Vec_ty elem)
+       | "clone", _ -> err e.espan "clone takes no arguments"
+       | "remove", [ arg ] -> vec_remove ctx env e home elem arg
+       | "remove", _ ->
+           err e.espan "Vec.remove takes exactly one argument"
        | "pop", _ ->
            err e.espan
              "Vec.pop() returns an Option, which is not in the \
@@ -4674,8 +5315,16 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            err e.espan
              (Printf.sprintf
                 "Vec has no method '%s' in sla unit 8 (the Vec \
-                 method surface is push and pop().unwrap())"
+                 method surface is push, len, clone, remove \
+                 and pop().unwrap())"
                 mname))
+  | Some (Enum_ty tname)
+    when mname = "clone"
+         && (res_payloads_ty ctx tname <> None
+             || opt_payload_ty ctx tname <> None) ->
+      (match args with
+       | [] -> aggregate_clone ctx env e recv (Enum_ty tname)
+       | _ -> err e.espan "clone takes no arguments")
   | Some (Enum_ty tname) when res_payloads_ty ctx tname <> None ->
       lower_result_method ctx env e recv tname
         (Option.get (res_payloads_ty ctx tname))
@@ -4686,6 +5335,16 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
         mname args
   | Some (Struct_ty tname) | Some (Enum_ty tname) ->
       (match Hashtbl.find_opt ctx.methods (tname, mname) with
+       | None when mname = "clone" ->
+           (match args with
+            | [] ->
+                let rty =
+                  match static_ty ctx env recv with
+                  | Some ty -> ty
+                  | None -> Struct_ty tname
+                in
+                aggregate_clone ctx env e recv rty
+            | _ -> err e.espan "clone takes no arguments")
        | None ->
            err e.espan
              (Printf.sprintf
@@ -6049,28 +6708,38 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
        emit_terminator ctx
          (Printf.sprintf "br %s -> %s, %s" (operand_text cc) l_then l_end));
   let moved_pre = moved_snapshot ctx in
+  let place_pre = place_snapshot ctx in
   emit_label ctx l_then;
   lower_block_into ctx env then_b result;
   let moved_then = moved_snapshot ctx in
+  let place_then = place_snapshot ctx in
   if not (block_diverges ctx env then_b) then
     emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
   (match else_b with
    | Some eb ->
        moved_restore ctx moved_pre;
+       place_restore ctx place_pre;
        emit_label ctx l_else;
        lower_block_into ctx env eb result;
        let moved_else = moved_snapshot ctx in
+       let place_else = place_snapshot ctx in
        if not (block_diverges ctx env eb) then
          emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
        moved_merge ctx moved_pre
          [ (moved_then, block_diverges ctx env then_b);
-           (moved_else, block_diverges ctx env eb) ]
+           (moved_else, block_diverges ctx env eb) ];
+       place_merge ctx place_pre
+         [ (place_then, block_diverges ctx env then_b);
+           (place_else, block_diverges ctx env eb) ]
    | None ->
        (* The skip path reaches the join with the pre state, so
           only pre-existing moves survive the merge. *)
        moved_merge ctx moved_pre
          [ (moved_then, block_diverges ctx env then_b);
-           (moved_pre, false) ]);
+           (moved_pre, false) ];
+       place_merge ctx place_pre
+         [ (place_then, block_diverges ctx env then_b);
+           (place_pre, false) ]);
   let both_diverge =
     block_diverges ctx env then_b
     && (match else_b with
@@ -6501,8 +7170,11 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
   let tag = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = load %s+0 as i64" tag home);
   let l_end = fresh_label ctx "MATCH_END" in
+  let place_pre_match = place_snapshot ctx in
+  let place_arms = ref [] in
   List.iter
     (fun (arm : match_arm) ->
+       place_restore ctx place_pre_match;
        let l_body = fresh_label ctx "MATCH_ARM" in
        let l_next = fresh_label ctx "MATCH_NEXT" in
        (match arm.pat.pdesc with
@@ -6537,10 +7209,14 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
             emit_label ctx l_go
         | None -> ());
        lower_block_into ctx env' arm.body result;
+       place_arms :=
+         (place_snapshot ctx, block_diverges ctx env' arm.body)
+         :: !place_arms;
        if not (block_diverges ctx env' arm.body) then
          emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
        emit_label ctx l_next)
     arms;
+  place_merge ctx place_pre_match !place_arms;
   (* Exhaustiveness makes the fallthrough unreachable; panic
      loudly rather than inventing a result if a tag ever
      arrives that no arm claimed. *)
@@ -6608,8 +7284,11 @@ and lower_switch_string ctx env (e : expr) (scrut : expr) cases
     cases;
   ctx.need_str_eq_helper <- true;
   let l_end = fresh_label ctx "SWITCH_END" in
+  let place_pre_switch = place_snapshot ctx in
+  let place_cases = ref [] in
   List.iter
     (fun c ->
+       place_restore ctx place_pre_switch;
        match c.spat with
        | SStr s ->
            let l_body = fresh_label ctx "SWITCH_CASE" in
@@ -6624,13 +7303,21 @@ and lower_switch_string ctx env (e : expr) (scrut : expr) cases
              (Printf.sprintf "br %s -> %s, %s" cmp l_body l_next);
            emit_label ctx l_body;
            lower_block_into ctx env c.sbody `Void;
+           place_cases :=
+             (place_snapshot ctx, block_diverges ctx env c.sbody)
+             :: !place_cases;
            if not (block_diverges ctx env c.sbody) then
              emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
            emit_label ctx l_next
        | _ -> ())
     cases;
   let default_case = List.find (fun c -> c.spat = SDefault) cases in
+  place_restore ctx place_pre_switch;
   lower_block_into ctx env default_case.sbody `Void;
+  place_cases :=
+    (place_snapshot ctx, block_diverges ctx env default_case.sbody)
+    :: !place_cases;
+  place_merge ctx place_pre_switch !place_cases;
   if switch_diverges ctx env cases then ctx.diverged <- true
   else emit_label ctx l_end;
   (Imm "0", Prim Sa_types.Void)
@@ -6850,9 +7537,12 @@ and lower_switch ctx env (e : expr) scrut cases : operand * ty =
       cases
   in
   let l_end = fresh_label ctx "SWITCH_END" in
+  let place_pre_switch = place_snapshot ctx in
+  let place_cases = ref [] in
   List.iter
     (fun (v, c) ->
        if c.spat <> SDefault then begin
+         place_restore ctx place_pre_switch;
          let l_body = fresh_label ctx "SWITCH_CASE" in
          let l_next = fresh_label ctx "SWITCH_NEXT" in
          let cmp = fresh_reg ctx in
@@ -6861,6 +7551,9 @@ and lower_switch ctx env (e : expr) scrut cases : operand * ty =
            (Printf.sprintf "br %s -> %s, %s" cmp l_body l_next);
          emit_label ctx l_body;
          lower_block_into ctx env c.sbody `Void;
+         place_cases :=
+           (place_snapshot ctx, block_diverges ctx env c.sbody)
+           :: !place_cases;
          if not (block_diverges ctx env c.sbody) then
            emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
          emit_label ctx l_next
@@ -6868,7 +7561,12 @@ and lower_switch ctx env (e : expr) scrut cases : operand * ty =
     valued_cases;
   (* The default body runs at the fallthrough. *)
   let default_case = List.find (fun c -> c.spat = SDefault) cases in
+  place_restore ctx place_pre_switch;
   lower_block_into ctx env default_case.sbody `Void;
+  place_cases :=
+    (place_snapshot ctx, block_diverges ctx env default_case.sbody)
+    :: !place_cases;
+  place_merge ctx place_pre_switch !place_cases;
   if switch_diverges ctx env cases then ctx.diverged <- true
   else emit_label ctx l_end;
   (Imm "0", Prim Sa_types.Void)
@@ -7315,6 +8013,12 @@ and lower_stmt ctx env (s : stmt) : env * bool =
        | _ -> err s.sspan "internal: closure binding shape")
   | Let (name, ann, value) ->
       let (opnd, ty) = lower_expr ctx env ~expected:ann value in
+      (* unit 19: a let-binding extraction copies (clone on
+         extract), so the source place stays live; storing uses
+         inside the value (field fills) already consumed their
+         places at the fill site. The new binding starts with a
+         clean place state. *)
+      clear_place ctx name;
       let (opnd, ty) =
         match ann with
         | Some (Prim pt) when ty <> Prim pt ->
@@ -7451,6 +8155,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                       with let instead)"
                      name)
             | _ -> ());
+           let assign_result =
            (match compound with
             | Some op ->
                 (match ty with
@@ -7705,6 +8410,17 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                            '%s' in sla unit 12"
                           name)
                  | Ty_var _ | Generic_ty _ -> err s.sspan "internal: generic type was not monomorphized"))
+           in
+           (* unit 19: the right-hand side consumes an owned
+              place; the assignment then reinitialises the
+              binding (clearing any loop consumption of it). *)
+           (match compound with
+            | None ->
+                consume_place_expr ctx env value "by the assignment"
+                  ~record_loop_ident:true;
+                clear_place ctx name
+            | Some _ -> ());
+           assign_result
        | Field _ | Index _ ->
            let rec rooted (p : expr) =
              match p.edesc with
@@ -7757,6 +8473,9 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                            (compound assignment needs an integer \
                            or float field or array element)"
                           (ty_name fty))));
+           (match (compound, place_of_expr place) with
+            | None, Some target -> clear_place ctx target
+            | _ -> ());
            (match miss with
             | Some l_miss ->
                 let l_end = fresh_label ctx "PLACEW_END" in
@@ -7773,6 +8492,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
              "assignment target must be a variable, a field path, \
               or an array index in sla unit 7")
   | Return value ->
+      ctx.in_return <- true;
       (match (value, ctx.cur_ret) with
        | None, Prim Sa_types.Void -> emit_terminator ctx "return"
        | None, _ -> err s.sspan "return without a value in a non-void function"
@@ -7852,6 +8572,12 @@ and lower_stmt ctx env (s : stmt) : env * bool =
              "closure return values are not in the sla unit \
               12 subset (closures cannot be returned)"
        | Some _, (Ty_var _ | Generic_ty _) -> err s.sspan "internal: generic type was not monomorphized");
+      (match value with
+       | Some e ->
+           consume_place_expr ctx env e "by the return"
+             ~record_loop_ident:true
+       | None -> ());
+      ctx.in_return <- false;
       (env, true)
   | Expr_stmt e ->
       let (_opnd, _ty) = lower_expr ctx env ~expected:None e in
@@ -7884,13 +8610,18 @@ and lower_stmt ctx env (s : stmt) : env * bool =
         (Printf.sprintf "br %s -> %s, %s" (operand_text cc) l_body l_end);
       emit_label ctx l_body;
       ctx.loops <- (l_end, l_cond) :: ctx.loops;
+      let place_pre_loop = place_snapshot ctx in
+      loop_frame_push ctx env';
       let (env'', _diverged) = lower_stmts ctx env' body.stmts in
-      ctx.loops <- List.tl ctx.loops;
       (match body.tail with
        | Some t ->
            let (_opnd, _ty) = lower_expr ctx env'' ~expected:None t in
            ()
        | None -> ());
+      loop_frame_pop ctx;
+      let place_body = place_snapshot ctx in
+      place_merge ctx place_pre_loop [ (place_body, false) ];
+      ctx.loops <- List.tl ctx.loops;
       if not ctx.diverged then
         emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
       emit_label ctx l_end;
@@ -7938,13 +8669,18 @@ and lower_stmt ctx env (s : stmt) : env * bool =
       emit ctx (Printf.sprintf "%s = %s" var_reg (operand_text vslot));
       let body_env = (name, (var_reg, Prim ty, true)) :: env' in
       ctx.loops <- (l_end, l_step) :: ctx.loops;
+      let place_pre_loop = place_snapshot ctx in
+      loop_frame_push ctx env';
       let (env'', _diverged) = lower_stmts ctx body_env body.stmts in
-      ctx.loops <- List.tl ctx.loops;
       (match body.tail with
        | Some t ->
            let (_opnd, _ty) = lower_expr ctx env'' ~expected:None t in
            ()
        | None -> ());
+      loop_frame_pop ctx;
+      let place_body = place_snapshot ctx in
+      place_merge ctx place_pre_loop [ (place_body, false) ];
+      ctx.loops <- List.tl ctx.loops;
       let step_reachable = (not ctx.diverged) || body_has_continue body in
       if not ctx.diverged then
         emit_terminator ctx (Printf.sprintf "jmp %s" l_step);
@@ -7974,6 +8710,10 @@ and lower_stmt ctx env (s : stmt) : env * bool =
 let lower_func ctx (f : func_decl) =
   (* Unit 18: String move state is per function. *)
   Hashtbl.clear ctx.str_moved;
+  (* Unit 19: field-place move and loop state are per function. *)
+  Hashtbl.clear ctx.place_moved;
+  ctx.in_return <- false;
+  ctx.loop_frames <- [];
   (* Redeclaration (unit 18): a parameter name may occur only
      once in one parameter list. *)
   let seen_params = Hashtbl.create 8 in
@@ -8419,6 +9159,8 @@ let lower_program (prog : program) : string =
     str_maxlen = Hashtbl.create 16;
     str_durable = Hashtbl.create 16;
     str_moved = Hashtbl.create 16;
+    place_moved = Hashtbl.create 16;
+    in_return = false; loop_frames = [];
       need_print_extern = false; need_str_eq_helper = false;
       need_str_cmp_helper = false;
       need_print_i64 = false; need_print_u64 = false;
@@ -8426,7 +9168,10 @@ let lower_program (prog : program) : string =
       need_fmt_f64 = false; loops = [];
       borrow_params = Hashtbl.create 8;
       closure_lits = Hashtbl.create 16;
-      closure_depth = 0 }
+      closure_depth = 0;
+      copy_expanding = [];
+      copy_helpers = Hashtbl.create 4;
+      copy_helper_order = [] }
   in
   build_consts ctx prog;
   List.iter
@@ -8444,6 +9189,32 @@ let lower_program (prog : program) : string =
        | Test t -> lower_test ctx t
        | Import _ | Struct _ | Enum _ | Const _ -> ())
     prog.decls;
+  (* Unit 19 fix4: emit the generated deep-copy helpers for
+     recursive aggregate types.  Each body is the same byte copy
+     plus deep fixup the inline expansion performs, with the
+     type pre-seeded on the expansion stack so its recursive
+     inner copies are calls back into the helper.  Emitting one
+     helper can register another (mutually recursive types), so
+     walk the order list by index until it stops growing. *)
+  let rec emit_copy_helpers idx =
+    if idx < List.length ctx.copy_helper_order then begin
+      let name = List.nth ctx.copy_helper_order idx in
+      let ty = Hashtbl.find ctx.copy_helpers name in
+      Buffer.add_string ctx.out
+        (Printf.sprintf "@%s(sla_cpy_dst: ptr, sla_cpy_src: ptr) -> void:\n"
+           (deepcopy_helper_name name));
+      emit_label ctx "L_ENTRY";
+      ctx.copy_expanding <- [ name ];
+      copy_bytes ctx "sla_cpy_dst" "sla_cpy_src"
+        (aggregate_size ctx Sla_error.dummy_span ty);
+      deep_fixup ctx Sla_error.dummy_span "sla_cpy_dst" "sla_cpy_src" ty;
+      ctx.copy_expanding <- [];
+      if not ctx.diverged then emit_terminator ctx "return";
+      Buffer.add_char ctx.out '\n';
+      emit_copy_helpers (idx + 1)
+    end
+  in
+  emit_copy_helpers 0;
   (* Register the constants the format-print helpers reference so
      they join the [@const] block below. *)
   let digits_const =

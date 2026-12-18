@@ -1,0 +1,18 @@
+# sla unit19 Arm F ledger notes (muse 62756)
+# Sentinel: task112_regression/hollow_body_sentinel.sla (F3, rc=1)
+#   Verdict: sentinel-fails-as-designed (unchanged from unit18).
+#   rc!=0 proves the body survived compilation. Never a
+#   differential failure. Pinned: rc==1 with FAILED marker.
+# Unit19 slice A reconciliation vs unit18 ledger (1118 files):
+#   F1 196/196 reject-ok (cand TRUEFAIL-rc0=3 cleared by field
+#   place move tracking); F2 pass 103->130, reject 656->629;
+#   F3 pass 27->28, reject 102->101; DEFERRED 33 unchanged.
+#   28 verdict flips reject->pass: 25 Vec-field F2 + 3 Vec
+#   len/clone/remove F2/F3. 39 base Vec-field-blocked files
+#   reconciled item by item: 25 pass, 4 F2 advanced to
+#   next-layer blockers (import x2, Vec::new inference x2),
+#   8 F1 reject-ok retained with precise unit19 move
+#   diagnostics, 2 F3 advanced to Vec<string> layer.
+#   8 Vec iterator cases stay loud-rejected (iter surface is
+#   outside slice A; method surface is push/len/clone/remove
+#   and pop().unwrap()).

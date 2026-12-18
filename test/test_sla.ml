@@ -78,6 +78,23 @@ let expect_run_stdout name src expected_code expected_out =
       report name false (Printf.sprintf "panic %d %s" c m)
   | Interp.Runtime_error m -> report name false ("runtime: " ^ m)
 
+let expect_panic name src expected_code =
+  try
+    let (code, _out) = Sla_frontend.run_main src in
+    (* a panic escaping main surfaces as exit code 128 + panic code *)
+    report name (code = 128 + expected_code)
+      (Printf.sprintf "exit code %d, expected panic %d" code expected_code)
+  with
+  | Interp.Panic_exn (c, m) ->
+      report name (c = expected_code)
+        (Printf.sprintf "panic %d %s, expected %d" c m expected_code)
+  | Sla_error.Error (span, msg) ->
+      report name false
+        (Sla_error.format ~filename:"<test>" (span, msg))
+  | Trap.Trap_exn r ->
+      report name false ("SA referee trap " ^ Trap.name r.Trap.trap)
+  | Interp.Runtime_error m -> report name false ("runtime: " ^ m)
+
 let expect_tests_pass name src expected_count =
   try
     let m = Sla_frontend.compile_and_verify src in
@@ -1821,9 +1838,14 @@ let test_unit8 () =
   expect_sla_error "reject vec method on int"
     "fn main() -> i32 { let x = 1; x.push(2); return 0; }"
     "methods exist only";
-  expect_sla_error "reject vec field in struct"
-    "struct S { v: Vec<i32> } fn main() -> i32 { return 0; }"
-    "Vec fields";
+  expect_run "vec field in struct (unit 19)"
+    "struct S { v: Vec<i32>, n: i32 } \
+     fn main() -> i32 { let s = S { v: Vec::new(), n: 7 }; \
+     s.v.push(10); s.v.push(20); \
+     if len(s.v) != 2 { return 1; }; \
+     if s.v[0] + s.v[1] != 30 { return 2; }; \
+     if s.n != 7 { return 3; }; return 7; }"
+    7;
   expect_sla_error "reject vec compare nonvec"
     "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
        if v == 1 { return 1; }; return 0; }"
@@ -2922,10 +2944,15 @@ let test_unit13 () =
     "fn f<T>(x: T) -> T { return y; } \
      fn main() -> i32 { return 0; }"
     "undefined variable 'y'";
-  expect_sla_error "reject Option vec payload"
+  expect_run "Option vec payload (unit 19)"
     "fn main() -> i32 { let o: Option<Vec<i32>> = None; \
-     return 0; }"
-    "Vec fields";
+     match o { Some(v) => { return 1; }, None => {} }; \
+     let v: Vec<i32> = Vec::new(); v.push(4); \
+     let o2: Option<Vec<i32>> = Some(v); \
+     match o2 { Some(w) => { if w.len() != 1 { return 2; }; \
+     if w[0] != 4 { return 3; }; }, None => { return 4; } }; \
+     return 7; }"
+    7;
   expect_sla_error "reject Some pattern on enum"
     "enum E { A(i32), B } \
      fn main() -> i32 { let e = E::A(1); \
@@ -3283,6 +3310,313 @@ let test_unit18 () =
      fn main() -> i32 { return f(format(\"abcd\"), true); }"
     "error.UseAfterMove"
 
+(* Unit 19: Vec fields, Vec len/clone/remove, aggregate clone        *)
+(* ------------------------------------------------------------------ *)
+
+let test_unit19 () =
+  expect_run "vec field copy independence"
+    "struct Bag { xs: Vec<i32>, n: i32 } \
+     fn main() -> i32 { let b = Bag { xs: Vec::new(), n: 7 }; \
+     b.xs.push(10); b.xs.push(20); b.xs.push(30); \
+     b.xs[1] = 5; \
+     if b.xs[0] + b.xs[1] + b.xs[2] != 45 { return 1; }; \
+     let c = b; c.xs.push(40); \
+     if len(b.xs) != 3 { return 2; }; \
+     if len(c.xs) != 4 { return 3; }; \
+     if c.xs[3] != 40 { return 4; }; \
+     if c.n != 7 { return 5; }; return 7; }"
+    7;
+  expect_run "vec field by-value return and nested field"
+    "struct Bag { xs: Vec<i32> } struct Wrap { bag: Bag } \
+     fn take(b: Bag) -> Vec<i32> { return b.xs; } \
+     fn main() -> i32 { let b = Bag { xs: Vec::new() }; \
+     b.xs.push(1); b.xs.push(2); \
+     let v = take(b); v.push(9); \
+     if len(b.xs) != 2 { return 1; }; \
+     if len(v) != 3 { return 2; }; \
+     let w = Wrap { bag: Bag { xs: Vec::new() } }; \
+     w.bag.xs.push(11); w.bag.xs.push(22); \
+     if w.bag.xs[0] + w.bag.xs[1] != 33 { return 3; }; return 7; }"
+    7;
+  expect_run "vec field reassign and vec of vec field"
+    "struct Nest { rows: Vec<Vec<i32>> } struct Bag { xs: Vec<i32> } \
+     fn main() -> i32 { let b = Bag { xs: Vec::new() }; \
+     b.xs.push(1); b.xs.push(2); b.xs = Vec::new(); \
+     if len(b.xs) != 0 { return 1; }; \
+     b.xs.push(9); if b.xs[0] != 9 { return 2; }; \
+     let n = Nest { rows: Vec::new() }; \
+     n.rows.push(Vec::new()); \
+     n.rows[0].push(5); n.rows[0].push(6); \
+     if n.rows[0][0] + n.rows[0][1] != 11 { return 3; }; return 7; }"
+    7;
+  expect_run "vec of struct field access"
+    "struct Bag { xs: Vec<i32>, n: i32 } \
+     fn main() -> i32 { let bs: Vec<Bag> = Vec::new(); \
+     bs.push(Bag { xs: Vec::new(), n: 2 }); \
+     bs[0].xs.push(3); bs[0].xs.push(4); \
+     if bs[0].xs[0] + bs[0].xs[1] != 7 { return 1; }; \
+     if bs[0].n != 2 { return 2; }; return 7; }"
+    7;
+  expect_run "vec len method and clone independence"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     v.push(10); v.push(20); v.push(30); \
+     if v.len() != 3 { return 1; }; \
+     if len(v) != 3 { return 2; }; \
+     let w = v.clone(); w.push(40); w[0] = 99; \
+     if v.len() != 3 { return 3; }; \
+     if v[0] != 10 { return 4; }; \
+     if w.len() != 4 { return 5; }; \
+     if v.clone().len() != 3 { return 6; }; return 7; }"
+    7;
+  expect_run "vec field len and clone"
+    "struct Bag { xs: Vec<i32> } \
+     fn main() -> i32 { let b = Bag { xs: Vec::new() }; \
+     b.xs.push(5); b.xs.push(6); \
+     if b.xs.len() != 2 { return 1; }; \
+     let c = b.xs.clone(); c.push(7); \
+     if b.xs.len() != 2 { return 2; }; \
+     if c[0] + c[1] + c[2] != 18 { return 3; }; return 7; }"
+    7;
+  expect_run "vec nested clone deep copy"
+    "fn main() -> i32 { let m: Vec<Vec<i32>> = Vec::new(); \
+     let inner: Vec<i32> = Vec::new(); \
+     inner.push(1); inner.push(2); m.push(inner); \
+     let m2 = m.clone(); m2[0].push(3); \
+     if m[0].len() != 2 { return 1; }; \
+     if m2[0].len() != 3 { return 2; }; \
+     if m2[0][2] != 3 { return 3; }; \
+     let e: Vec<i32> = Vec::new(); \
+     let e2 = e.clone(); e2.push(42); \
+     if e.len() != 0 { return 4; }; \
+     if e2[0] != 42 { return 5; }; return 7; }"
+    7;
+  expect_run "struct clone deep copy"
+    "struct Bag { xs: Vec<i32>, n: i32 } \
+     struct Outer { b: Bag, ys: Vec<i32> } \
+     fn main() -> i32 { let b = Bag { xs: Vec::new(), n: 7 }; \
+     b.xs.push(5); b.xs.push(6); \
+     let c = b.clone(); c.xs.push(9); c.xs[0] = 99; \
+     if c.n != 7 { return 1; }; \
+     if b.xs.len() != 2 { return 2; }; \
+     if b.xs[0] != 5 { return 3; }; \
+     let o = Outer { b: Bag { xs: Vec::new(), n: 1 }, ys: Vec::new() }; \
+     o.b.xs.push(11); o.ys.push(22); \
+     let o2 = o.clone(); o2.b.xs.push(12); o2.ys.push(23); \
+     if o.b.xs.len() != 1 { return 4; }; \
+     if o.ys.len() != 1 { return 5; }; \
+     if o2.b.xs.len() != 2 { return 6; }; return 7; }"
+    7;
+  expect_run "enum clone deep copy"
+    "enum Shape { Dot, List(Vec<i32>), Pair(i32, Vec<i32>) } \
+     fn main() -> i32 { let vs: Vec<i32> = Vec::new(); \
+     vs.push(3); vs.push(4); \
+     let s = Shape::List(vs); let s2 = s.clone(); \
+     match s2 { Shape::List(w) => { w.push(5); \
+     if w.len() != 3 { return 1; }; }, _ => { return 2; } }; \
+     match s { Shape::List(w) => { \
+     if w.len() != 2 { return 3; }; }, _ => { return 4; } }; \
+     let d = Shape::Dot; let d2 = d.clone(); \
+     match d2 { Shape::Dot => {}, _ => { return 5; } }; \
+     let p = Shape::Pair(8, vs); let p2 = p.clone(); \
+     match p2 { Shape::Pair(k, w) => { \
+     if k != 8 { return 6; }; w.push(6); \
+     if w.len() != 3 { return 7; }; }, _ => { return 8; } }; \
+     match p { Shape::Pair(k, w) => { \
+     if w.len() != 2 { return 9; }; }, _ => { return 10; } }; \
+     return 7; }"
+    7;
+  expect_run "user clone method wins over builtin"
+    "struct Counter { n: i32 } \
+     impl Counter { fn clone(self) -> Counter { \
+     return Counter { n: self.n + 100 }; } } \
+     fn main() -> i32 { let c = Counter { n: 5 }; \
+     let d = c.clone(); \
+     if d.n != 105 { return 1; }; \
+     if c.n != 5 { return 2; }; return 7; }"
+    7;
+  expect_run "option vec clone deep copy"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     v.push(1); v.push(2); \
+     let o: Option<Vec<i32>> = Some(v); \
+     let o2 = o.clone(); \
+     match o2 { Some(w) => { w.push(3); \
+     if w.len() != 3 { return 1; }; }, None => { return 2; } }; \
+     match o { Some(w) => { \
+     if w.len() != 2 { return 3; }; }, None => { return 4; } }; \
+     return 7; }"
+    7;
+  expect_run "vec of struct clone deep copy"
+    "struct Bag { xs: Vec<i32>, n: i32 } \
+     fn main() -> i32 { let b = Bag { xs: Vec::new(), n: 7 }; \
+     b.xs.push(5); b.xs.push(6); \
+     let e: Vec<Bag> = Vec::new(); e.push(b); \
+     let e2 = e.clone(); e2[0].xs.push(77); \
+     if e[0].xs.len() != 2 { return 1; }; \
+     if e2[0].xs.len() != 3 { return 2; }; \
+     if e2[0].n != 7 { return 3; }; return 7; }"
+    7;
+  expect_run "vec remove scalar shift"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     v.push(10); v.push(20); v.push(30); v.push(40); \
+     let r = v.remove(1); \
+     if r != 20 { return 1; }; \
+     if v.len() != 3 { return 2; }; \
+     if v[0] != 10 { return 3; }; \
+     if v[1] != 30 { return 4; }; \
+     if v[2] != 40 { return 5; }; \
+     let h = v.remove(0); \
+     if h != 10 { return 6; }; \
+     if v[0] != 30 { return 7; }; \
+     let t = v.remove(1); \
+     if t != 40 { return 8; }; \
+     if v.len() != 1 { return 9; }; return 7; }"
+    7;
+  expect_run "vec field remove"
+    "struct Bag { xs: Vec<i32> } \
+     fn main() -> i32 { let b = Bag { xs: Vec::new() }; \
+     b.xs.push(1); b.xs.push(2); b.xs.push(3); \
+     let r = b.xs.remove(2); \
+     if r != 3 { return 1; }; \
+     if b.xs.len() != 2 { return 2; }; \
+     if b.xs[1] != 2 { return 3; }; return 7; }"
+    7;
+  expect_run "vec remove aggregate and nested deep copy"
+    "struct Bag { xs: Vec<i32>, n: i32 } \
+     fn main() -> i32 { let bags: Vec<Bag> = Vec::new(); \
+     let b1 = Bag { xs: Vec::new(), n: 1 }; b1.xs.push(100); \
+     let b2 = Bag { xs: Vec::new(), n: 2 }; b2.xs.push(200); \
+     bags.push(b1); bags.push(b2); \
+     let out = bags.remove(0); \
+     if out.n != 1 { return 1; }; \
+     if out.xs[0] != 100 { return 2; }; \
+     out.xs.push(101); \
+     if bags.len() != 1 { return 3; }; \
+     if bags[0].xs[0] != 200 { return 4; }; \
+     let nest: Vec<Vec<i32>> = Vec::new(); \
+     let inner: Vec<i32> = Vec::new(); \
+     inner.push(7); inner.push(8); nest.push(inner); \
+     let inner2: Vec<i32> = Vec::new(); \
+     inner2.push(9); nest.push(inner2); \
+     let got = nest.remove(0); \
+     if got.len() != 2 { return 5; }; \
+     got.push(10); \
+     if nest[0].len() != 1 { return 6; }; \
+     if nest[0][0] != 9 { return 7; }; return 7; }"
+    7;
+  expect_panic "vec remove out of bounds panic 86"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     v.push(1); v.push(2); let r = v.remove(2); return r; }"
+    86;
+  expect_panic "vec remove negative panic 86"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     v.push(1); let r = v.remove(0 - 1); return r; }"
+    86;
+  expect_sla_error "reject vec len with argument"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     return v.len(1); }"
+    "len takes no arguments";
+  expect_sla_error "reject vec clone with argument"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     let w = v.clone(1); return 0; }"
+    "clone takes no arguments";
+  expect_sla_error "reject vec remove arg count"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     let r = v.remove(); return 0; }"
+    "Vec.remove takes exactly one argument";
+  expect_sla_error "reject vec remove non-integer index"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     let r = v.remove(true); return 0; }"
+    "Vec.remove index must be an integer";
+  expect_sla_error "reject vec unknown method"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
+     v.clear(); return 0; }"
+    "Vec has no method 'clear'";
+  expect_sla_error "reject field move use after"
+    "struct Holder { data: Vec<i32> } \
+     fn consume(v: Vec<i32>) -> u64 { return len(v); } \
+     fn main() -> i32 { let h = Holder { data: Vec::new() }; \
+     let n = consume(h.data); let m = len(h.data); \
+     if n != 0 { return 1; }; if m != 0 { return 1; }; return 0; }"
+    "UseAfterMove";
+  expect_sla_error "reject field move unmodelled place"
+    "struct Holder { data: Vec<i32> } \
+     fn make() -> Holder { return Holder { data: Vec::new() }; } \
+     fn consume(v: Vec<i32>) -> u64 { return len(v); } \
+     fn main() -> i32 { let n = consume(make().data); \
+     if n != 0 { return 1; }; return 0; }"
+    "temporary";
+  expect_sla_error "reject loop consume fill"
+    "struct LoopHolder { buf: Vec<i32>, tag: i32 } \
+     fn bad(seed: Vec<i32>) -> i32 { \
+     let keep: Vec<LoopHolder> = Vec::new(); let i = 0; \
+     while i < 2 { let h = LoopHolder { buf: seed, tag: i }; \
+     keep.push(h); i = i + 1; } \
+     return len(keep) as i32; } \
+     fn main() -> i32 { let seed: Vec<i32> = Vec::new(); \
+     return bad(seed); }"
+    "LoopConditionalConsume";
+  expect_sla_error "reject field fill move read after"
+    "struct Bag { xs: Vec<i32> } struct Hold { xs: Vec<i32> } \
+     fn main() -> i32 { let b = Bag { xs: Vec::new() }; \
+     b.xs.push(1); let h = Hold { xs: b.xs }; \
+     if len(h.xs) != 1 { return 1; }; \
+     if len(b.xs) != 1 { return 2; }; return 0; }"
+    "UseAfterMove";
+  expect_run "vec field extraction keeps parent live"
+    "struct Bag { xs: Vec<i32> } \
+     fn main() -> i32 { let b = Bag { xs: Vec::new() }; \
+     b.xs.push(5); b.xs.push(6); \
+     let p = b.xs; p.push(7); \
+     if len(p) != 3 { return 1; }; \
+     if len(b.xs) != 2 { return 2; }; \
+     if b.xs[1] != 6 { return 3; }; return 7; }"
+    7;
+  expect_run "vec param by value across loop stays live"
+    "fn eq2(left: Vec<i32>, right: Vec<i32>) -> bool { \
+     if len(left) != len(right) { return false; }; \
+     let i: i64 = 0; let cnt = len(left) as i64; \
+     while i < cnt { if left[i] != right[i] { return false; }; \
+     i = i + 1; } return true; } \
+     fn find(ids: Vec<i32>, cands: Vec<Vec<i32>>) -> i64 { \
+     let i: i64 = 0; let cnt = len(cands) as i64; \
+     while i < cnt { if eq2(cands[i], ids) { return i; }; \
+     i = i + 1; } return -1; } \
+     fn main() -> i32 { let ids: Vec<i32> = Vec::new(); \
+     ids.push(1); ids.push(2); \
+     let cands: Vec<Vec<i32>> = Vec::new(); \
+     let a: Vec<i32> = Vec::new(); a.push(9); cands.push(a); \
+     let b: Vec<i32> = Vec::new(); b.push(1); b.push(2); \
+     cands.push(b); \
+     if find(ids, cands) != 1 { return 1; }; return 7; }"
+    7;
+  expect_run "recursive vec self struct clone independence"
+    "struct Node { n: i32, items: Vec<Node> } \
+     fn observe(x: Node) -> i32 { \
+     return x.n + (len(x.items) as i32); } \
+     fn main() -> i32 { let leaf = Node { n: 100, items: Vec::new() }; \
+     let mid = Node { n: 10, items: Vec::new() }; \
+     mid.items.push(leaf); \
+     let root = Node { n: 1, items: Vec::new() }; \
+     root.items.push(mid); \
+     if observe(root) != 2 { return 1; }; \
+     root.items.push(Node { n: 50, items: Vec::new() }); \
+     if observe(root) != 3 { return 2; }; \
+     let c = root.clone(); c.items[0].items.push(leaf); \
+     if len(root.items[0].items) != 1 { return 3; }; \
+     if len(c.items[0].items) != 2 { return 4; }; \
+     if c.items[0].items[0].n != 100 { return 5; }; return 7; }"
+    7;
+  expect_run "recursive struct field assigned param"
+    "struct Cfg { kind: i32, items: Vec<Cfg> } \
+     fn bump(v: Cfg) -> Cfg { v.kind = v.kind + 1; return v; } \
+     fn main() -> i32 { let a = Cfg { kind: 5, items: Vec::new() }; \
+     a.items.push(Cfg { kind: 9, items: Vec::new() }); \
+     let r = bump(a); \
+     if r.kind != 6 { return 1; }; \
+     if r.items[0].kind != 9 { return 2; }; \
+     if a.kind != 5 { return 3; }; return 7; }"
+    7
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -3305,5 +3639,6 @@ let () =
       test_unit16 ();
       test_unit17 ();
       test_unit18 ();
+      test_unit19 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1

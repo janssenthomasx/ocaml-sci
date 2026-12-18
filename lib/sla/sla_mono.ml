@@ -551,12 +551,14 @@ and infer_method_ty ctx subst env _e recv mname args =
            (match mname with
             | "is_ok" | "is_err" -> Some (Prim Sa_types.I1)
             | "unwrap" | "unwrap_or" -> Some ok_ty
+            | "clone" -> Some ty
             | _ -> None)
        | None ->
       (match opt_payload_of ctx ty with
        | Some payload ->
            (match mname with
             | "is_some" | "is_none" -> Some (Prim Sa_types.I1)
+            | "clone" -> Some ty
             | "unwrap" | "unwrap_or" | "unwrap_or_else" -> Some payload
             | "map" ->
                 (match args with
@@ -575,9 +577,15 @@ and infer_method_ty ctx subst env _e recv mname args =
             | Struct_ty tname | Enum_ty tname ->
                 (match Hashtbl.find_opt ctx.methods (tname, mname) with
                  | Some (f, _) -> Some f.ret_ty
+                 | None when mname = "clone" -> Some ty
                  | None -> None)
-            | Vec_ty _ ->
-                if mname = "push" then Some (Prim Sa_types.Void) else None
+            | Vec_ty elem ->
+                (match mname with
+                 | "push" -> Some (Prim Sa_types.Void)
+                 | "len" -> Some (Prim Sa_types.I32)
+                 | "clone" -> Some (Vec_ty elem)
+                 | "remove" -> Some elem
+                 | _ -> None)
             | Map_ty _ ->
                 (match mname with
                  | "insert" | "clear" -> Some (Prim Sa_types.Void)

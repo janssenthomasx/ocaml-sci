@@ -1050,6 +1050,55 @@ It closes the first Arm F gap batch over the referee
   let-move) were rewritten to the referee-legal
   forms (nested-block shadowing; explicit copy).
 
+## Unit 19 — Vec fields and field-place moves (muse 62756)
+
+Slice A of the unit-19 expansion. A `Vec<T>` may now be a
+struct or enum field (layout 24/8 with element validation;
+`Vec<string>` stays rejected — string elements need the
+ptr+len pair surface). Aggregate copy is deep for Vec
+fields: struct Vec fields copy via `vec_copy_into`, nested
+aggregates recurse, and enum payloads dispatch on the tag,
+so clones are independent of the source (recursive
+self-struct clones included). The Vec method surface grows
+to `push`, `len`, `clone`, `remove` and `pop().unwrap()`;
+`remove` returns the element and panics 86 out of bounds.
+Iterator methods stay loudly rejected.
+
+- Field-place move tracking: a by-value read of an owned
+  field place moves that field. A later use of the same
+  place or an ancestor containing it rejects with
+  `error.UseAfterMove`, naming the field and the first
+  consuming site; disjoint sibling fields stay usable
+  (partial moves). Moves merge across `if` branches by
+  reaching-path union over non-diverging arms, and
+  consumption of a place inside a loop body rejects with
+  `error.LoopConditionalConsume`. A by-value field move
+  out of a temporary rejects with the bind-first repair.
+  Extraction into a named binding keeps the parent live
+  for its remaining fields.
+- Arm F ledger: the fix4 run (1118 files) is pinned in
+  `test/unit19-armf-ledger/` — F1 referee-rejects 196/196
+  reject-ok (the candidate run's 3 TRUEFAIL-rc0 cases are
+  cleared by the move tracking above), F2 must-pass 130
+  with 629 outside-subset rejects, F3 must-pass 28 with
+  101 outside-subset rejects, 33 multi-file cases deferred.
+  Against the unit-18 ledger, 28 verdicts flip
+  reject-to-pass; the 39 formerly Vec-field-blocked files
+  reconcile item by item in the ledger notes (25 pass,
+  4 advance to import / `Vec::new` inference blockers,
+  8 F1 reject-ok retained with precise move diagnostics,
+  2 advance to the `Vec<string>` layer). The
+  `hollow_body_sentinel` pin is unchanged.
+- Tests: `test/test_sla.ml` unit-19 cases (Vec fields in
+  structs and enum payloads, deep-copy independence,
+  `len`/`clone`/`remove` including panic-86 bounds,
+  field-move use-after, unmodelled-place and
+  loop-consume rejects, extraction-keeps-parent-live and
+  recursive-clone legals); suite 691 passed / 0 failed /
+  0 skipped; `test_sci` 558/0/0 unchanged; Arm F
+  196/130/629/28/101 as above; full-corpus scan 925/925
+  pass, 0 test-failures, 0 regressions.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at
