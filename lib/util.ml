@@ -166,6 +166,51 @@ let split_top_level s sep =
   done;
   List.rev (String.sub s !start (n - !start) :: !parts)
 
+(* split_top_level with each segment trimmed in the same pass:
+   bounds are tightened before the single substring copy, where
+   map String.trim over split_top_level copied every segment
+   twice.  State machine identical (negative depth, quote/escape
+   handling, final segment always emitted); only segment edges
+   are trimmed, quoted interiors untouched. *)
+let split_top_level_trimmed s sep =
+  let n = String.length s in
+  let parts = ref [] in
+  let depth = ref 0 and in_q = ref false and esc = ref false in
+  let start = ref 0 in
+  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012' in
+  let push a b =
+    let a = ref a and b = ref b in
+    while !a < !b && is_ws s.[!a] do incr a done;
+    while !b > !a && is_ws s.[!b - 1] do decr b done;
+    parts := String.sub s !a (!b - !a) :: !parts
+  in
+  for i = 0 to n - 1 do
+    let c = s.[i] in
+    if !esc then esc := false
+    else if c = '\\' && !in_q then esc := true
+    else if c = '"' then in_q := not !in_q
+    else if not !in_q then
+      (match c with
+       | '(' -> incr depth
+       | ')' -> decr depth
+       | _ when c = sep && !depth = 0 ->
+           push !start i;
+           start := i + 1
+       | _ -> ())
+  done;
+  push !start n;
+  List.rev !parts
+
+(* Trimmed substring of s[a..b) with one copy (trim (sub ...) made
+   two).  Whitespace set matches String.trim. *)
+let sub_trimmed s a b =
+  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012' in
+  let a = ref a and b = ref b in
+  while !a < !b && is_ws s.[!a] do incr a done;
+  while !b > !a && is_ws s.[!b - 1] do decr b done;
+  if !a = 0 && !b = String.length s then s
+  else String.sub s !a (!b - !a)
+
 let strip_comment line =
   (* [#def] values and string literals may contain //; scan aware of quotes. *)
   let n = String.length line in
@@ -237,6 +282,12 @@ let is_ident s =
   String.length s > 0 && is_ident_start s.[0] &&
   (let rec go i = i >= String.length s || (is_ident_char s.[i] && go (i + 1)) in
    go 1)
+
+(* is_ident over s[a..b) without copying the slice. *)
+let is_ident_range s a b =
+  b > a && is_ident_start s.[a] &&
+  (let rec go i = i >= b || (is_ident_char s.[i] && go (i + 1)) in
+   go (a + 1))
 
 (* issue7 #20: cap whole-file reads of compiler inputs so a huge .sa
    (or include/.sab) cannot OOM the compiler before any other budget

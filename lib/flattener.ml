@@ -1361,11 +1361,17 @@ let parse_header ctx ln ~entry =
 
 (* ---------------- line classification ---------------- *)
 
+(* Zero-copy: trim bounds in place, last-char ':' vetoes almost
+   every ordinary line in O(1); ident checked over the range.
+   Whitespace set matches String.trim, so untrimmed input keeps
+   the old semantics (callers still pass trimmed text). *)
 let is_label_line t =
-  let t = String.trim t in
   let n = String.length t in
-  n >= 2 && t.[n - 1] = ':' &&
-  Util.is_ident (String.sub t 0 (n - 1))
+  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012' in
+  let a = ref 0 and b = ref n in
+  while !a < !b && is_ws t.[!a] do incr a done;
+  while !b > !a && is_ws t.[!b - 1] do decr b done;
+  !b - !a >= 2 && t.[!b - 1] = ':' && Util.is_ident_range t !a (!b - 1)
 
 let parse_store_like ctx rhs ~kind ~file ~lineno =
   (* rhs after "store": BASE+OFF, VALUE [as TY] ; atomic_store handled by caller *)
@@ -1614,7 +1620,7 @@ let classify_assignment ctx ln lhs rhs =
         String.sub r 1 (String.length r - 2)
       else r
     in
-    let operands = Util.map String.trim (Util.split_top_level inner ',') in
+    let operands = Util.split_top_level_trimmed inner ',' in
     append_inst ctx ln (Va_op { what = "va_arg"; operands }) ln.text
   end
   else
@@ -1628,13 +1634,17 @@ let classify_assignment ctx ln lhs rhs =
             semantics match split_as_type on split_ws tokens:
             last token is the type, second-last is as/to. *)
          let (arg_toks, ty_opt) =
-           if String.contains rest '"' || String.contains rest '(' then begin
+           if (let rec has i =
+               i < String.length rest
+               && (rest.[i] = '"' || rest.[i] = '(' || has (i + 1))
+             in
+             has 0) then begin
              let toks0 = Util.split_ws rest in
              let (toks1, ty_opt) = split_as_type toks0 in
              let arg_text = String.concat " " toks1 in
              let arg_toks =
                if String.trim arg_text = "" then []
-               else Util.map String.trim (Util.split_top_level arg_text ',')
+               else Util.split_top_level_trimmed arg_text ','
              in
              (arg_toks, ty_opt)
            end
@@ -1666,7 +1676,7 @@ let classify_assignment ctx ln lhs rhs =
              in
              let arg_toks =
                if Util.trim_fast arg_text = "" then []
-               else Util.map Util.trim_fast (Util.split_top_level arg_text ',')
+               else Util.split_top_level_trimmed arg_text ','
              in
              (arg_toks, ty_opt)
            end
@@ -1723,16 +1733,19 @@ let classify_direct ctx ln t =
     Util.first_word t
   in
   let rest_of kw =
-    String.trim (String.sub t (String.length kw) (String.length t - String.length kw))
+    (* bounds tightened in place, single copy (sub+trim made two);
+       kw is at the head by construction, panic( relies on the
+       length offset landing on the paren *)
+    Util.sub_trimmed t (String.length kw) (String.length t)
   in
   if Util.starts_with t "!" then begin
-    let reg = String.trim (String.sub t 1 (String.length t - 1)) in
+    let reg = Util.sub_trimmed t 1 (String.length t) in
     if not (Util.is_ident reg) then
       trap_at Trap.Forbidden_syntax ~file ~lineno ~msg:"release requires a register: !reg" ();
     append_inst ctx ln (Release reg) ln.text
   end
   else if Util.starts_with t "^" then begin
-    let reg = String.trim (String.sub t 1 (String.length t - 1)) in
+    let reg = Util.sub_trimmed t 1 (String.length t) in
     if not (Util.is_ident reg) then
       trap_at Trap.Forbidden_syntax ~file ~lineno ~msg:"move requires a register: ^reg" ();
     append_inst ctx ln (Move_inst reg) ln.text
@@ -1774,7 +1787,7 @@ let classify_direct ctx ln t =
         if not (Util.starts_with arrow_rest ">") then
           trap_at Trap.Forbidden_syntax ~file ~lineno ~msg:"br_null requires 'reg -> L_NULL, L_NOTNULL'" ();
         let labels_text = String.trim (String.sub arrow_rest 1 (String.length arrow_rest - 1)) in
-        let labels = Util.map String.trim (Util.split_top_level labels_text ',') in
+        let labels = Util.split_top_level_trimmed labels_text ',' in
         (match labels with
          | [ a; b ] ->
              append_inst ctx ln
@@ -1795,7 +1808,7 @@ let classify_direct ctx ln t =
         if not (Util.starts_with arrow_rest ">") then
           trap_at Trap.Forbidden_syntax ~file ~lineno ~msg:"br requires 'cond -> L1, L2'" ();
         let labels_text = String.trim (String.sub arrow_rest 1 (String.length arrow_rest - 1)) in
-        let labels = Util.map String.trim (Util.split_top_level labels_text ',') in
+        let labels = Util.split_top_level_trimmed labels_text ',' in
         (match labels with
          | [ a; b ] ->
              append_inst ctx ln
@@ -1817,7 +1830,7 @@ let classify_direct ctx ln t =
            ln.text)
   end
   else if Util.starts_with t "?" then begin
-    let src = String.trim (String.sub t 1 (String.length t - 1)) in
+    let src = Util.sub_trimmed t 1 (String.length t) in
     if not (Util.is_ident src) then
       trap_at Trap.Forbidden_syntax ~file ~lineno ~msg:"bare ? requires a register" ();
     append_inst ctx ln (Try_bare src) ln.text
@@ -1842,7 +1855,7 @@ let classify_direct ctx ln t =
         String.sub rest 1 (String.length rest - 2)
       else rest
     in
-    let parts = Util.map String.trim (Util.split_top_level inner ',') in
+    let parts = Util.split_top_level_trimmed inner ',' in
     let panic_code tok =
       match value_of_text ctx tok ~file ~lineno with
       | (Reg _ | Const_ref _ | Imm _ | Imm_u _) as v -> v
@@ -1889,7 +1902,7 @@ let classify_direct ctx ln t =
   end
   else if first_word = "transfer" then begin
     let rest = rest_of "transfer" in
-    let parts = Util.map String.trim (Util.split_top_level rest ',') in
+    let parts = Util.split_top_level_trimmed rest ',' in
     (match parts with
      | [ c; v ] -> append_inst ctx ln (Transfer { container = c; value_reg = v }) ln.text
      | _ ->
@@ -1898,7 +1911,7 @@ let classify_direct ctx ln t =
   end
   else if first_word = "memcpy" || first_word = "memmove" then begin
     let rest = rest_of first_word in
-    let parts = Util.map String.trim (Util.split_top_level rest ',') in
+    let parts = Util.split_top_level_trimmed rest ',' in
     (match parts with
      | [ d; s; n ] ->
          let body =
@@ -1914,7 +1927,7 @@ let classify_direct ctx ln t =
   end
   else if first_word = "memset" then begin
     let rest = rest_of "memset" in
-    let parts = Util.map String.trim (Util.split_top_level rest ',') in
+    let parts = Util.split_top_level_trimmed rest ',' in
     (match parts with
      | [ d; v; n ] ->
          append_inst ctx ln
@@ -1925,7 +1938,7 @@ let classify_direct ctx ln t =
   end
   else if first_word = "wipe" then begin
     let rest = rest_of "wipe" in
-    let parts = Util.map String.trim (Util.split_top_level rest ',') in
+    let parts = Util.split_top_level_trimmed rest ',' in
     (match parts with
      | [ pv; nv ] ->
          append_inst ctx ln
@@ -1945,7 +1958,7 @@ let classify_direct ctx ln t =
         String.sub rest 1 (String.length rest - 2)
       else rest
     in
-    let operands = Util.map String.trim (Util.split_top_level inner ',') in
+    let operands = Util.split_top_level_trimmed inner ',' in
     append_inst ctx ln (Va_op { what = first_word; operands }) ln.text
   end
   else if t = "early_return" then
@@ -2756,7 +2769,7 @@ let rec emit_lines ctx ~depth lines =
            in
            let args =
              if arg_text = "" then []
-             else Util.map String.trim (Util.split_top_level arg_text ',')
+             else Util.split_top_level_trimmed arg_text ','
            in
            ignore arg_toks;
            let effective_name = if name = "CFG!" then "CFG" else name in
