@@ -323,6 +323,14 @@ let test_referee () =
       @main() -> i32:\nL_E:\n    r = call @h()\n    v = ? r\n    !r\n    !v\n    return 0\n");
   expect_ok "sys intrinsic needs no declaration"
     ("@main() -> i32:\nL_E:\n    n = call @sys_argc()\n    !n\n    return 0\n");
+  (* undeclared sys_* synthesized per call site: same name,
+     different arity/caps at different sites must all verify *)
+  expect_ok "sys synth per-site arity/caps"
+    ("@main() -> i32:\nL_E:\n    a = call @sys_foo()\n    b = alloc 8\n    c = call @sys_foo(&b, 1, *b)\n    !a\n    !c\n    !b\n    return 0\n");
+  (* declared sys_* keeps per-visit arity recheck *)
+  expect_trap "declared sys arity rechecked"
+    ("@extern sys_bar(x: i64) -> i64\n@main() -> i32:\nL_E:\n    n = call @sys_bar(1, 2)\n    !n\n    return 0\n")
+    Trap.Capability_mismatch;
   expect_ok "loop-carried alloc shell"
     ("@main() -> i32:\nL_E:\n    slot = stack_alloc 8\n    store slot+0, 0 as u64\n    jmp L_H\n\
       L_H:\n    i = load slot+0 as u64\n    done = uge i, 3\n    br done -> L_D, L_B\n\

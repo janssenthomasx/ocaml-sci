@@ -198,7 +198,7 @@ type fctx = {
   loop_locals : bool array;
   (* per-instruction callee resolved by precheck_calls, indexed
      by absolute instruction index; None for non-Call and for
-     undeclared sys_* calls (synthesized in do_call) *)
+     declared sys_* calls (rechecked in do_call per visit) *)
   callees : (func_sig * int) option array;
 }
 
@@ -567,6 +567,27 @@ let ordering_strength = function
    visit count, not 1).  Ownership handling below is unchanged,
    including the variadic asymmetry: extra args only get
    check_value_read, never interior/ownership transfer. *)
+(* Synthesized signature for an undeclared sys_* call: params
+   mirror the call-site caps exactly, so the arity/cap checks
+   in do_call can never fire for it -- which is why precheck
+   may pre-fill the callee slot (prechecked=true) without
+   changing any trap text or priority.  Per call site, never
+   cached by name: caps/arity vary between sites. *)
+let synth_sys_sig func args =
+  let s =
+    { fid = -1; fname = func; fkind = External;
+      params =
+        Util.map
+          (fun a ->
+             { pname = "arg"; pty = I64; pcap = a.acap;
+               pnominal = None })
+          args;
+      return_cap = None; return_ty = I64;
+      return_nominal = None; return_fallible = false;
+      entry = 0; is_variadic = false; ignored = false;
+      should_panic = false } in
+  (s, List.length args)
+
 let do_call st fctx inst ~dst ~func ~args ~callee_info =
   let (callee, nparams, prechecked) =
     match callee_info with
@@ -575,19 +596,8 @@ let do_call st fctx inst ~dst ~func ~args ~callee_info =
         (match find_sig fctx.module_ func with
          | Some s -> (s, List.length s.params, false)
          | None when Util.starts_with func "sys_" ->
-             let s =
-               { fid = -1; fname = func; fkind = External;
-                 params =
-                   Util.map
-                     (fun a ->
-                        { pname = "arg"; pty = I64; pcap = a.acap;
-                          pnominal = None })
-                     args;
-                 return_cap = None; return_ty = I64;
-                 return_nominal = None; return_fallible = false;
-                 entry = 0; is_variadic = false; ignored = false;
-                 should_panic = false } in
-             (s, List.length args, false)
+             let (s, np) = synth_sys_sig func args in
+             (s, np, false)
          | None ->
              fail fctx inst Trap.Capability_mismatch
                (Printf.sprintf "call to unknown function '@%s'" func)
@@ -1720,6 +1730,35 @@ let precheck_calls module_ =
   (* callee + param count cached per func name: find_sig and
      List.length params repeated at every call site *)
   let cache = Hashtbl.create 256 in
+  (* synthesized sys_* sigs shared by (name, cap pattern):
+     sigs are immutable, and retaining one fresh sig per site
+     in the callees array costs more major-GC than the
+     transient per-visit synthesis it replaces *)
+  let synth_cache = Hashtbl.create 64 in
+  let synth_cached func args =
+    let fl = String.length func in
+    let kb = Bytes.create (fl + 1 + List.length args) in
+    Bytes.blit_string func 0 kb 0 fl;
+    Bytes.set kb fl '\000';
+    let rec fill i = function
+      | [] -> ()
+      | a :: rest ->
+          Bytes.set kb i
+            (match a.acap with
+             | Borrow -> '&' | Move -> '^' | Raw -> '*'
+             | By_value -> 'v');
+          fill (i + 1) rest
+    in
+    fill (fl + 1) args;
+    let key = Bytes.unsafe_to_string kb
+    in
+    match Hashtbl.find_opt synth_cache key with
+    | Some hit -> hit
+    | None ->
+        let hit = synth_sys_sig func args in
+        Hashtbl.replace synth_cache key hit;
+        hit
+  in
   (* resolved callee per instruction index, handed to do_call
      so verify-body does not redo find_sig/arity/cap per visit *)
   let callees = Array.make (Array.length module_.insts) None in
@@ -1727,7 +1766,28 @@ let precheck_calls module_ =
     (fun idx inst ->
        match inst.body with
        | Call { func; args; _ } ->
-           (if Util.starts_with func "sys_" then ()
+           (if Util.starts_with func "sys_" then
+              (* undeclared sys_*: pre-synthesize the slot once
+                 instead of re-synthesizing per block revisit.
+                 Declared sys_* keeps None: do_call rechecks
+                 arity/cap per visit, and filling Some here
+                 would drop those traps or move them into
+                 precheck order (unreachable blocks included). *)
+              (match
+                 match Hashtbl.find_opt cache func with
+                 | Some hit -> hit
+                 | None ->
+                     let hit =
+                       match find_sig module_ func with
+                       | None -> None
+                       | Some callee ->
+                           Some (callee, List.length callee.params)
+                     in
+                     Hashtbl.replace cache func hit;
+                     hit
+               with
+               | Some _ -> ()
+               | None -> callees.(idx) <- Some (synth_cached func args))
             else
               (match
                  match Hashtbl.find_opt cache func with
