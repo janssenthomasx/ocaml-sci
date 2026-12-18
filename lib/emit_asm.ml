@@ -431,9 +431,21 @@ let emit_op ctx dst op a b c target_ty =
               else emit ctx (Printf.sprintf "    shr rax, %d" k)
             end
             else if is_rem then begin
-              (* low k bits sign-extended = truncating remainder *)
-              emit2 ctx "    shl rax, " (string_of_int ((64 - k)));
-              emit2 ctx "    sar rax, " (string_of_int ((64 - k)))
+              (* Truncating remainder by 2^k: low k bits, minus 2^k
+                 when the dividend is negative and the low bits are
+                 nonzero (sign follows dividend, |r| < 2^k).
+                 Sign-extending the low k bits is wrong: 3 mod 4
+                 would give -1, not 3. rdx = sign mask, then
+                 -(2^k) iff negative with nonzero low bits. *)
+              emit ctx "    mov rdx, rax";
+              emit ctx "    sar rdx, 63";
+              emit_and_mask "rax" k;
+              emit ctx "    lea rcx, [rax - 1]";
+              emit ctx "    sar rcx, 63";
+              emit ctx "    not rcx";
+              emit ctx "    and rdx, rcx";
+              emit2 ctx "    shl rdx, " (string_of_int k);
+              emit ctx "    add rax, rdx"
             end
             else begin
               emit ctx "    mov rcx, rax";

@@ -30346,15 +30346,41 @@ let test_peephole () =
     \    b = -8 as i64\n    q2 = sdiv b, 8\n    r2 = srem b, 8\n\
     \    c = 100 as i64\n    u = udiv c, 4\n    v = urem c, 32\n\
     \    m = mul q, 8\n    n = mul c, 3\n\
+    \    x1 = 3 as i64\n    y1 = srem x1, 2\n\
+    \    x2 = 3 as i64\n    y2 = srem x2, 4\n\
+    \    x3 = 7 as i64\n    y3 = srem x3, 4\n\
+    \    x4 = 10 as i64\n    y4 = srem x4, 4\n\
+    \    x5 = -3 as i64\n    y5 = srem x5, 4\n\
+    \    x6 = 7 as i64\n    y6 = srem x6, 8\n\
+    \    x7 = -7 as i64\n    y7 = srem x7, 8\n\
+    \    x8 = -3 as i64\n    y8 = srem x8, 4294967296\n\
+    \    x9 = 4294967297 as i64\n    y9 = srem x9, 4294967296\n\
     \    ok1 = eq q, -1\n    ok2 = eq r, -1\n    ok3 = eq q2, -1\n\
     \    ok4 = eq r2, 0\n    ok5 = eq u, 25\n    ok6 = eq v, 4\n\
     \    ok7 = eq m, -8\n    ok8 = eq n, 300\n\
+    \    ok9 = eq y1, 1\n    ok10 = eq y2, 3\n\
+    \    ok11 = eq y3, 3\n    ok12 = eq y4, 2\n\
+    \    ok13 = eq y5, -3\n    ok14 = eq y6, 7\n\
+    \    ok15 = eq y7, -7\n    ok16 = eq y8, -3\n\
+    \    ok17 = eq y9, 1\n\
     \    s1 = and ok1, ok2\n    s2 = and ok3, ok4\n    s3 = and ok5, ok6\n\
     \    s4 = and ok7, ok8\n    s5 = and s1, s2\n    s6 = and s3, s4\n\
-    \    ok = and s5, s6\n\
+    \    s7 = and s5, s6\n\
+    \    t1 = and ok9, ok10\n    t2 = and ok11, ok12\n\
+    \    t3 = and ok13, ok14\n    t4 = and ok15, ok16\n\
+    \    t5 = and t1, t2\n    t6 = and t3, t4\n\
+    \    t7 = and t5, t6\n    t8 = and t7, ok17\n\
+    \    ok = and s7, t8\n\
     \    !a\n    !q\n    !r\n    !b\n    !q2\n    !r2\n    !c\n    !u\n    !v\n    !m\n    !n\n\
     \    !ok1\n    !ok2\n    !ok3\n    !ok4\n    !ok5\n    !ok6\n    !ok7\n    !ok8\n\
     \    !s1\n    !s2\n    !s3\n    !s4\n    !s5\n    !s6\n\
+    \    !x1\n    !y1\n    !x2\n    !y2\n    !x3\n    !y3\n\
+    \    !x4\n    !y4\n    !x5\n    !y5\n    !x6\n    !y6\n\
+    \    !x7\n    !y7\n    !x8\n    !y8\n    !x9\n    !y9\n\
+    \    !ok9\n    !ok10\n    !ok11\n    !ok12\n    !ok13\n\
+    \    !ok14\n    !ok15\n    !ok16\n    !ok17\n\
+    \    !s7\n    !t1\n    !t2\n    !t3\n    !t4\n\
+    \    !t5\n    !t6\n    !t7\n    !t8\n\
     \    br ok -> L_Y, L_N\n\
      L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
      L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
