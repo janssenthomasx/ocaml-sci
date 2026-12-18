@@ -19177,6 +19177,121 @@ let test_fmt_b64_recycling () =
        (Printf.sprintf "code=%d out=[%s]" build out)
    with e -> report "fmt b64 recycling asm" false (Printexc.to_string e))
 
+(* sa_fmt_bytes_into is five-arg (buf, len, out, cap, &out_len); the
+   interp shared _into tail must not treat it as four-arg like
+   bool/f64_shortest, which misread cap as out_len and copied nothing. *)
+let test_fmt_bytes_into () =
+  let src =
+    prelude
+    ^ "@const SRC = utf8:\"hello\"\n\
+       @extern sa_fmt_bytes_into(&buf: ptr, len: u64, out: ptr, out_cap: u64, &out_len: ptr) -> i32\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+    \032\032\032\032buf = stack_alloc 16\n\
+    \032\032\032\032len_slot = stack_alloc 8\n\
+    \032\032\032\032store len_slot+0, 999 as u64\n\
+    \032\032\032\032rc = call @sa_fmt_bytes_into(&SRC, 5, buf, 16, &len_slot)\n\
+    \032\032\032\032n = load len_slot+0 as u64\n\
+    \032\032\032\032b0 = load buf+0 as u8\n\
+    \032\032\032\032b4 = load buf+4 as u8\n\
+    \032\032\032\032buf2 = stack_alloc 16\n\
+    \032\032\032\032store buf2+3, 90 as u8\n\
+    \032\032\032\032len2_slot = stack_alloc 8\n\
+    \032\032\032\032store len2_slot+0, 999 as u64\n\
+    \032\032\032\032rc2 = call @sa_fmt_bytes_into(&SRC, 5, buf2, 3, &len2_slot)\n\
+    \032\032\032\032n2 = load len2_slot+0 as u64\n\
+    \032\032\032\032c0 = load buf2+0 as u8\n\
+    \032\032\032\032c2 = load buf2+2 as u8\n\
+    \032\032\032\032c3 = load buf2+3 as u8\n\
+    \032\032\032\032ok_rc = eq rc, 0\n\
+    \032\032\032\032ok_n = eq n, 5\n\
+    \032\032\032\032ok_b0 = eq b0, 104\n\
+    \032\032\032\032ok_b4 = eq b4, 111\n\
+    \032\032\032\032ok_rc2 = eq rc2, 0\n\
+    \032\032\032\032ok_n2 = eq n2, 5\n\
+    \032\032\032\032ok_c0 = eq c0, 104\n\
+    \032\032\032\032ok_c2 = eq c2, 108\n\
+    \032\032\032\032ok_c3 = eq c3, 90\n\
+    \032\032\032\032a1 = and ok_rc, ok_n\n\
+    \032\032\032\032a2 = and ok_b0, ok_b4\n\
+    \032\032\032\032a3 = and ok_rc2, ok_n2\n\
+    \032\032\032\032a4 = and ok_c0, ok_c2\n\
+    \032\032\032\032a5 = and a1, a2\n\
+    \032\032\032\032a6 = and a3, a4\n\
+    \032\032\032\032a7 = and a5, a6\n\
+    \032\032\032\032all = and a7, ok_c3\n\
+    \032\032\032\032!rc\n\
+    \032\032\032\032!n\n\
+    \032\032\032\032!b0\n\
+    \032\032\032\032!b4\n\
+    \032\032\032\032!rc2\n\
+    \032\032\032\032!n2\n\
+    \032\032\032\032!c0\n\
+    \032\032\032\032!c2\n\
+    \032\032\032\032!c3\n\
+    \032\032\032\032!ok_rc\n\
+    \032\032\032\032!ok_n\n\
+    \032\032\032\032!ok_b0\n\
+    \032\032\032\032!ok_b4\n\
+    \032\032\032\032!ok_rc2\n\
+    \032\032\032\032!ok_n2\n\
+    \032\032\032\032!ok_c0\n\
+    \032\032\032\032!ok_c2\n\
+    \032\032\032\032!ok_c3\n\
+    \032\032\032\032!a1\n\
+    \032\032\032\032!a2\n\
+    \032\032\032\032!a3\n\
+    \032\032\032\032!a4\n\
+    \032\032\032\032!a5\n\
+    \032\032\032\032!a6\n\
+    \032\032\032\032!a7\n\
+    \032\032\032\032!buf\n\
+    \032\032\032\032!len_slot\n\
+    \032\032\032\032!buf2\n\
+    \032\032\032\032!len2_slot\n\
+    \032\032\032\032br all -> L_Y, L_N\n\
+       L_Y:\n\
+    \032\032\032\032!all\n\
+    \032\032\032\032call @sa_print_bytes(&OK_MSG, 3)\n\
+    \032\032\032\032return 0\n\
+       L_N:\n\
+    \032\032\032\032!all\n\
+    \032\032\032\032call @sa_print_bytes(&ERR_MSG, 4)\n\
+    \032\032\032\032return 1\n"
+  in
+  expect_run "fmt bytes_into five-arg interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "fmtbytes" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "h.s" in
+     let opath = Filename.concat dir "h.o" in
+     let bpath = Filename.concat dir "h" in
+     let outpath = Filename.concat dir "out" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s"
+            opath spath bpath opath bpath outpath)
+     in
+     let out =
+       try
+         let ic = open_in outpath in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "fmt bytes_into five-arg asm" (build = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" build out)
+   with e -> report "fmt bytes_into five-arg asm" false (Printexc.to_string e))
+
 (* compress descriptor bump migration: sa_std_compress_encode/decode
    allocate via the core allocator (.Lsa_comp_alloc) and
    sa_std_compress_buffer_free really releases.  ASM churn: each side
@@ -30645,14 +30760,28 @@ let test_inline_single_call () =
      L_E:\n    b = add a, 10\n    !a\n    r = call @leaf(b)\n    !b\n    return r\n\
      @twocall(a: i64) -> i64:\n\
      L_E:\n    r = call @leaf(a)\n    s = call @leaf(r)\n    !r\n    !a\n    return s\n\
-     @fallg(a: i64) -> i64!:\n\
+     @quad(a: i64) -> i64:\n\
+     L_E:\n    r1 = call @leaf(a)\n    r2 = call @leaf(r1)\n\
+     \    r3 = call @leaf(r2)\n    r4 = call @leaf(r3)\n\
+     \    !r1\n    !r2\n    !r3\n    !a\n    return r4\n\
+     @fivecall(a: i64) -> i64:\n\
+     L_E:\n    r1 = call @leaf(a)\n    r2 = call @leaf(r1)\n\
+     \    r3 = call @leaf(r2)\n    r4 = call @leaf(r3)\n\
+     \    r5 = call @leaf(r4)\n\
+     \    !r1\n    !r2\n    !r3\n    !r4\n    !a\n    return r5\n\
+          @quadvoid() -> void:\n\
+     L_E:\n    call @sa_print_bytes(&OK_MSG, 3)\n\
+     \    call @sa_print_bytes(&OK_MSG, 3)\n    return\n\
+@fallg(a: i64) -> i64!:\n\
      L_E:\n    !a\n    return 3\n\
      @fallwrap(a: i64) -> i64:\n\
      L_E:\n    r = call @fallg(a)\n    v = ? r\n    !a\n    return v\n\
      @mismatch(a: i64) -> u32:\n\
      L_E:\n    r = call @leaf(a)\n    !a\n    return r\n\
      @main() -> i32:\n\
-     L_E:\n    r = call @wrap(31)\n    ok = eq r, 42\n    !r\n    br ok -> L_Y, L_N\n\
+     L_E:\n    r = call @wrap(31)\n    q = call @quad(38)\n\
+     \    sm = add r, q\n    !r\n    !q\n    ok = eq sm, 84\n\
+     \    !sm\n    br ok -> L_Y, L_N\n\
      L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
      L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
   in
@@ -30663,8 +30792,23 @@ let test_inline_single_call () =
      let plan = Inline_asm.prepare m in
      report "inline single-call whitelist"
        (Inline_asm.is_inlineable plan "wrap") "wrap not inlineable";
-     report "inline single-call two-call rejected"
-       (not (Inline_asm.is_inlineable plan "twocall")) "twocall inlineable";
+     report "inline multi-call inner-leaf rejected"
+       (not (Inline_asm.is_inlineable plan "twocall"))
+       "twocall inlineable despite leaf inners";
+     report "inline multi-call extern-inner whitelist"
+       (Inline_asm.is_inlineable plan "quadvoid")
+       "quadvoid not inlineable";
+     Unix.putenv "SA_INLINE_MULTI_CALL" "0";
+     let plan_moff = Inline_asm.prepare m in
+     let moff = Inline_asm.is_inlineable plan_moff "quadvoid" in
+     Unix.putenv "SA_INLINE_MULTI_CALL" "1";
+     report "inline multi-call switch" (not moff)
+       "multi switch did not disable";
+     report "inline multi-call quad inner-leaf rejected"
+       (not (Inline_asm.is_inlineable plan "quad")) "quad inlineable";
+     report "inline multi-call five-call rejected"
+       (not (Inline_asm.is_inlineable plan "fivecall"))
+       "fivecall inlineable";
      report "inline single-call fallible rejected"
        (not (Inline_asm.is_inlineable plan "fallwrap")) "fallwrap inlineable";
      report "inline single-call mismatch rejected"
@@ -32373,6 +32517,7 @@ let () =
   test_json_dom_recycling ();
   test_handle_fakes_recycling ();
   test_fmt_b64_recycling ();
+  test_fmt_bytes_into ();
   test_compress_recycling ();
   test_multipart_recycling ();
   test_heap_meta_hardening ();

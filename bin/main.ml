@@ -407,6 +407,7 @@ let cache_key opts flags path =
                  "root=" ^ path;
                  "noinline=" ^ env "SA_NO_INLINE";
                  "inlsingle=" ^ env "SA_INLINE_SINGLE_CALL";
+                 "inlmulti=" ^ env "SA_INLINE_MULTI_CALL";
                  "noconstprop=" ^ env "SA_NO_CONSTPROP";
                  "sa_path=" ^ env "SA_PATH";
                  "sa_std_path=" ^ env "SA_STD_PATH";

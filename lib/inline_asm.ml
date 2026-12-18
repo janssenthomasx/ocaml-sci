@@ -12,13 +12,13 @@ open Sa_types
 
 type plan = {
   m : module_;
-  (* callee sig plus inner direct-call target when the body holds
-     exactly one Call (single-call layer); None inner = leaf.
+  (* callee sig plus inner direct-call targets when the body holds
+     up to max_inner_calls Calls (multi-call layer); [] = leaf.
      Second component is the first rejection reason, for the
      SA_PROFILE callsite-weighted counter.  First-cause counts are
      an upper bound on what relaxing one gate would unlock: a
      callee blocked by two gates is counted only under the first. *)
-  verdict : (string, (func_sig * string option) option * string option)
+  verdict : (string, (func_sig * string list) option * string option)
     Hashtbl.t;
   counting : bool;
   rejects : (string, int) Hashtbl.t;
@@ -33,6 +33,7 @@ let max_sites_per_caller = 64
 let max_added_per_caller = 1024
 let max_params = 24
 let max_inner_args = 12
+let max_inner_calls = 4
 
 let prepare m =
   { m; verdict = Hashtbl.create 64;
@@ -88,7 +89,13 @@ let single_call_enabled () =
   | Some "0" -> false
   | _ -> true
 
-(* v1 single-direct-Call layer: F may hold exactly one Call to G,
+let multi_call_enabled () =
+  match Sys.getenv_opt "SA_INLINE_MULTI_CALL" with
+  | Some "0" -> false
+  | _ -> true
+
+(* multi-direct-Call layer: F may hold up to max_inner_calls Calls
+   to G1..Gn (v1 was exactly one),
    expanded into the caller with the inner Call preserved verbatim
    (no transitive expansion).  G must have a known signature, be
    non-fallible / non-variadic / non-V128, take <=12 args (stack
@@ -100,7 +107,7 @@ let single_call_enabled () =
    V128 params are excluded on both layers: slots are 8 bytes, so
    the param Assign copy would truncate and the type hint would
    propagate V128 into alias-op masking. *)
-let check_inlineable plan (s : func_sig) =
+let rec check_inlineable plan (s : func_sig) =
   let reject r = (None, Some r) in
   if s.fkind <> Normal then reject "sig_kind"
   else if s.is_variadic then reject "variadic"
@@ -143,49 +150,106 @@ let check_inlineable plan (s : func_sig) =
     | None ->
         if !count > max_body_insts then reject "body_gt64"
         else
-          match !calls with
-          | [] -> (Some (s, None), None)
-          | [ _ ] when not (single_call_enabled ()) ->
-              reject "single_disabled"
-          | [ (dst, gname, args) ] ->
-              (match find_sig plan.m gname with
-               | None -> reject "inner_unknown"
-               | Some g ->
-                   if gname = s.fname then reject "inner_self"
-                   else if g.return_fallible then reject "inner_fallible"
-                   else if g.is_variadic then reject "inner_variadic"
-                   else if g.return_ty = V128 then reject "inner_v128_ret"
-                   else if List.exists (fun p -> p.pty = V128) g.params
-                   then reject "inner_v128_param"
-                   else if (match g.fkind with
-                            | Normal | External | Exported -> false
-                            | Ffi_wrapper | Test_func | Gpu -> true)
-                   then reject "inner_kind"
-                   else if List.length args > max_inner_args then
-                     reject "inner_args_gt"
-                   else if List.length args <> List.length g.params then
-                     reject "inner_arity"
-                   else if g.return_ty = Void && dst <> None then
-                     reject "inner_void_dst"
-                   else begin
-                     let passthrough =
-                       match dst with
-                       | None -> false
-                       | Some d ->
-                           List.mem d !returns
-                           || List.exists
-                                (fun (cd, cr) ->
-                                   cr = d && List.mem cd !returns)
-                                !copies
-                     in
-                     if passthrough && g.return_ty <> s.return_ty then
-                       reject "passthrough_ty"
-                     else (Some (s, Some gname), None)
-                   end)
-          | _ -> reject "multi_call"
+          let ncalls = List.length !calls in
+          if ncalls = 0 then (Some (s, []), None)
+          else if ncalls > max_inner_calls then reject "multi_call_gt4"
+          else if ncalls >= 1 && not (single_call_enabled ()) then
+            reject "single_disabled"
+          else if ncalls > 1 && not (multi_call_enabled ()) then
+            reject "multi_disabled"
+          else begin
+            (* validate every inner call with the single-call rules;
+               first failure wins, in body order *)
+            let rec check_all = function
+              | [] -> None
+              | (dst, gname, args) :: rest ->
+                  (match find_sig plan.m gname with
+                   | None -> Some "inner_unknown"
+                   | Some g ->
+                       if gname = s.fname then Some "inner_self"
+                       else if g.return_fallible then
+                         Some "inner_fallible"
+                       else if g.is_variadic then Some "inner_variadic"
+                       else if g.return_ty = V128 then
+                         Some "inner_v128_ret"
+                       else if List.exists
+                                 (fun p -> p.pty = V128) g.params
+                       then Some "inner_v128_param"
+                       else if (match g.fkind with
+                                | Normal | External | Exported -> false
+                                | Ffi_wrapper | Test_func | Gpu -> true)
+                       then Some "inner_kind"
+                       else if List.length args > max_inner_args then
+                         Some "inner_args_gt"
+                       else if List.length args
+                               <> List.length g.params then
+                         Some "inner_arity"
+                       else if g.return_ty = Void && dst <> None then
+                         Some "inner_void_dst"
+                       else begin
+                         let passthrough =
+                           match dst with
+                           | None -> false
+                           | Some d ->
+                               (* transitive closure: regs that flow
+                                  into a Return through Assign copies;
+                                  a two-step copy chain propagates
+                                  G's type to the caller dst just as
+                                  a direct return does *)
+                               let seen = Hashtbl.create 16 in
+                               let rec reach r =
+                                 if Hashtbl.mem seen r then false
+                                 else begin
+                                   Hashtbl.replace seen r ();
+                                   List.mem r !returns
+                                   || List.exists
+                                        (fun (cd, cr) ->
+                                           cr = r && reach cd)
+                                        !copies
+                                 end
+                               in
+                               reach d
+                         in
+                         if passthrough
+                            && g.return_ty <> s.return_ty then
+                           Some "passthrough_ty"
+                         else check_all rest
+                       end)
+            in
+            match check_all (List.rev !calls) with
+            | Some r -> reject r
+            | None ->
+                (* If every inner callee is itself leaf-inlineable,
+                   F's own expansion already splices them, so F is
+                   one cheap call; splicing F into the caller would
+                   resurrect ncalls real calls (measured: 4-leaf
+                   wrapper 0.117s -> 0.174s).  Only multi-inline
+                   when some inner call stays a real call anyway. *)
+                let inner_leaf_inlineable gname =
+                  match find_sig plan.m gname with
+                  | None -> false
+                  | Some gs ->
+                      let (glo, ghi) = func_range plan.m gs in
+                      let has_call = ref false in
+                      for i = glo to ghi - 1 do
+                        match plan.m.insts.(i).body with
+                        | Call _ -> has_call := true
+                        | _ -> ()
+                      done;
+                      not !has_call && is_inlineable plan gname
+                in
+                if ncalls > 1
+                   && List.for_all
+                        (fun (_, g, _) -> inner_leaf_inlineable g)
+                        !calls
+                then reject "multi_inner_leaf"
+                else
+                  (Some (s, List.map (fun (_, g, _) -> g) !calls),
+                   None)
+          end
   end
 
-let inlineable plan name =
+and inlineable plan name =
   match Hashtbl.find_opt plan.verdict name with
   | Some v -> v
   | None ->
@@ -197,7 +261,7 @@ let inlineable plan name =
       Hashtbl.replace plan.verdict name v;
       v
 
-let is_inlineable plan name = fst (inlineable plan name) <> None
+and is_inlineable plan name = fst (inlineable plan name) <> None
 
 let expand_function plan (caller : func_sig) =
   let m = plan.m in
@@ -228,9 +292,9 @@ let expand_function plan (caller : func_sig) =
                count_reject plan "site_budget"; None
              end else
                (match inlineable plan func with
-                | (Some (callee, inner), _) ->
+                | (Some (callee, inners), _) ->
                     if func = caller.fname
-                       || inner = Some caller.fname
+                       || List.mem caller.fname inners
                     then begin
                       count_reject plan "site_self"; None
                     end else if List.length args
