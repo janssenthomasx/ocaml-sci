@@ -81,3 +81,19 @@ and delivers callbacks at safe points.
   is global, not per-thread.
 - Interp installs real host dispositions; restore defaults
   when done or the host keeps them.
+
+## ioctl
+
+- sa_ioctl(fd, request, buf) -> i32: whitelisted terminal
+  requests only, negative errno returns. Ptr requests (buf must
+  point to >= 36 writable bytes, null gives -EFAULT): TCGETS
+  0x5401 / TCSETS 0x5402 / TCSETSW 0x5403 / TCSETSF 0x5404
+  (kernel termios, 36 bytes: iflag/oflag/cflag/lflag u32 at
+  0/4/8/12, line u8 at 16, cc[19] at 17), TIOCGWINSZ 0x5413 /
+  TIOCSWINSZ 0x5414 (rows/cols/xpixel/ypixel u16), FIONREAD
+  0x541B (int out), TIOCGPGRP 0x540F / TIOCSPGRP 0x5410 /
+  TIOCGSID 0x5429 (pid_t in/out). Int-arg requests carry the
+  value in the buf slot itself: TCSBRK 0x5409, TCXONC 0x540A,
+  TCFLSH 0x540B, TIOCSCTTY 0x540E. Any other request is
+  -EINVAL; the whitelist is deliberate (no arbitrary kernel
+  struct ioctls). Bad fd is -EBADF, non-tty -ENOTTY.

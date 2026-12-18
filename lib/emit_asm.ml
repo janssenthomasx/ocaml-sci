@@ -1269,7 +1269,7 @@ let builtin_externs =
     "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
     "sa_unix_getsid"; "sa_unix_exit";
     "sa_signal_watch"; "sa_signal_pending"; "sa_signal_ignore";
-    "sa_signal_default"; "sa_alarm";
+    "sa_signal_default"; "sa_alarm"; "sa_ioctl";
     "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
     "sa_thread_into_pthread_t"; "sa_thread_raw_pthread_join";
     "sa_task_spawn"; "sa_task_join"; "sa_task_yield"; "sa_task_sleep_ms";
@@ -12504,7 +12504,7 @@ let emit_builtins ~link m buf =
       "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
       "sa_unix_getsid"; "sa_unix_exit"; "sa_signal_watch";
       "sa_signal_pending"; "sa_signal_ignore"; "sa_signal_default";
-      "sa_alarm" ]
+      "sa_alarm"; "sa_ioctl" ]
   in
   if List.exists (fun n -> declared n && not (defined n)) unix_names then begin
     let errno_write reg =
@@ -12761,6 +12761,36 @@ let emit_builtins ~link m buf =
       e ".Lsignal_einval2:";
       e "    mov rax, -22";
       e "    jmp .Lunix_err"
+    end;
+    if declared "sa_ioctl" && not (defined "sa_ioctl") then begin
+      (* sa_ioctl(fd, request, buf): whitelisted terminal requests.
+         Ptr requests need buf != 0 (36B struct space); int-arg
+         requests carry the value in the buf slot. *)
+      e "sa_ioctl:";
+      e "    movsxd rdi, edi";
+      List.iter
+        (fun req ->
+           e (Printf.sprintf "    cmp rsi, %d" req);
+           e "    je .Lioctl_ptr")
+        [0x5401; 0x5402; 0x5403; 0x5404; 0x5413; 0x5414; 0x541B;
+         0x540F; 0x5410; 0x5429];
+      List.iter
+        (fun req ->
+           e (Printf.sprintf "    cmp rsi, %d" req);
+           e "    je .Lioctl_go")
+        [0x5409; 0x540A; 0x540B; 0x540E];
+      e "    jmp .Lunix_einval";
+      e ".Lioctl_ptr:";
+      e "    test rdx, rdx";
+      e "    jnz .Lioctl_go";
+      e "    mov rax, -14";
+      e "    jmp .Lunix_err";
+      e ".Lioctl_go:";
+      e "    mov eax, 16";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    ret"
     end;
     if declared "sa_unix_execve" && not (defined "sa_unix_execve") then begin
       e "sa_unix_execve:";

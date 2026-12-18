@@ -167,6 +167,8 @@ external signal_default_c : int -> int = "sa_signal_default_c"
 external signal_pending_c : unit -> int64 = "sa_signal_pending_c"
 external signal_clear_c : unit -> unit = "sa_signal_clear_c"
 external alarm_c : int -> int = "sa_alarm_c"
+external ioctl_buf_c : int -> int -> bytes -> int = "sa_ioctl_buf_c"
+external ioctl_int_c : int -> int -> int -> int = "sa_ioctl_int_c"
 external ifaddrs_json : unit -> string = "sa_ifaddrs_json"
 external if_nametoindex_c : string -> int = "sa_if_nametoindex"
 external monotonic_ns_c : unit -> int64 = "sa_monotonic_ns"
@@ -944,6 +946,18 @@ let bytes_of_ptr it ptr len =
   in
   let bytes = check_bounds it (b, off) len in
   Bytes.sub_string bytes (Int64.to_int off) len
+
+let bytes_to_ptr it ptr (s : bytes) len =
+  if len > 0 then begin
+    let (b, off) =
+      match decode_ptr it ptr with
+      | Some p -> p
+      | None -> raise (Runtime_error "expected pointer")
+    in
+    let bytes = check_bounds it (b, off) len in
+    clear_overlay_range it b off len;
+    Bytes.blit s 0 bytes (Int64.to_int off) len
+  end
 
 let intern_text it s =
   match Hashtbl.find_opt it.text_cache s with
@@ -19444,6 +19458,32 @@ and call_builtin it name args =
         if ret < 0 then last_errno_state := Int64.of_int (-ret);
         VInt (Int64.of_int ret)
       end
+  | "sa_ioctl" ->
+      (* whitelisted terminal requests; buf is 64B kernel struct
+         space (termios 36B / winsize 8B / int), int-arg requests
+         carry the value in the buf slot itself *)
+      let fd = Int64.to_int (to_int64 (need 0)) in
+      let req = to_int64 (need 1) in
+      let ptr_reqs = [0x5401L; 0x5402L; 0x5403L; 0x5404L; 0x5413L;
+                      0x5414L; 0x541BL; 0x540FL; 0x5410L; 0x5429L] in
+      let int_reqs = [0x5409L; 0x540AL; 0x540BL; 0x540EL] in
+      let ret =
+        if List.mem req ptr_reqs then
+          if to_int64 (need 2) = 0L then -14
+          else begin
+            let buf = Bytes.make 64 '\000' in
+            Bytes.blit_string (bytes_of_ptr it (need 2) 36) 0 buf 0 36;
+            let r = ioctl_buf_c fd (Int64.to_int req) buf in
+            if r >= 0 then bytes_to_ptr it (need 2) buf 36;
+            r
+          end
+        else if List.mem req int_reqs then
+          ioctl_int_c fd (Int64.to_int req)
+            (Int64.to_int (to_int64 (need 2)))
+        else -22
+      in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
   | "sa_thr_mutex_init" | "sa_thr_cond_init" ->
       (try
          mem_store it (need 0) I64 (VInt 0L);

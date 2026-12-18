@@ -115,3 +115,29 @@ CAMLprim value sa_alarm_c(value ms)
   if (setitimer(ITIMER_REAL, &it, NULL) < 0) return Val_int(-errno);
   return Val_int(0);
 }
+
+/* sa_ioctl: whitelisted terminal requests only.  buf is a 64-byte
+ * OCaml bytes block copied in/out by the interpreter; int-arg
+ * requests pass the value in arg instead.  Returns ioctl result
+ * or -errno. */
+#include <sys/ioctl.h>
+#include <string.h>
+CAMLprim value sa_ioctl_buf_c(value fd, value request, value buf)
+{
+  unsigned long req = (unsigned long)Long_val(request);
+  char tmp[64];
+  int rc;
+  memset(tmp, 0, sizeof tmp);
+  memcpy(tmp, Bytes_val(buf), 64);
+  rc = ioctl(Int_val(fd), req, tmp);
+  if (rc < 0) return Val_int(-errno);
+  memcpy(Bytes_val(buf), tmp, 64);
+  return Val_int(rc);
+}
+CAMLprim value sa_ioctl_int_c(value fd, value request, value arg)
+{
+  unsigned long req = (unsigned long)Long_val(request);
+  int rc = ioctl(Int_val(fd), req, (void *)(intptr_t)Long_val(arg));
+  if (rc < 0) return Val_int(-errno);
+  return Val_int(rc);
+}

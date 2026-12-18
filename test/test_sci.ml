@@ -29849,6 +29849,83 @@ let test_bidi () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "bidi asm" false (Printexc.to_string e))
 
+(* sa_ioctl (komodo 62841/62879): whitelisted terminal requests,
+   TCGETS/TCSETS kernel termios on a pty master fd. *)
+let test_ioctl () =
+  let src = prelude ^
+    "@extern sa_pty_spawn(&file: ptr, file_len: u64, &argv: ptr, argv_len: u64, cols: u16, rows: u16, &out_handle: ptr) -> i32\n\
+     @extern sa_pty_master_fd(handle: u64, &out_fd: ptr) -> i32\n\
+     @extern sa_pty_close(handle: u64) -> i32\n\
+     @extern sa_ioctl(fd: i32, request: u64, &buf: ptr) -> i32\n\
+     @const CAT = utf8:\"/bin/cat\"\n\
+     @chk(v: i64, want: i64) -> i64:\n\
+     L_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    return 1\n\
+     L_N:\n    !ok\n    return 0\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    cnt = 0 as i64\n    argv = alloc 16\n    slot = alloc 8\n    tio = alloc 64\n    np = 0 as ptr\n\
+    \    store argv+0, &CAT as ptr\n    store argv+8, 8 as u64\n\
+    \    r = call @sa_pty_spawn(&CAT, 8, &argv, 1, 111, 33, &slot)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    h = load slot+0 as u64\n\
+    \    r = call @sa_pty_master_fd(h, &slot)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    fd = load slot+0 as i32\n\
+    \    r = call @sa_ioctl(fd, 21505, &tio)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    lf = load tio+12 as u32\n    echo = and lf, 8\n\
+    \    c = call @chk(echo, 8)\n    cnt = add cnt, c\n    !c\n    !echo\n\
+    \    lf2 = sub lf, 8\n    store tio+12, lf2 as u32\n    !lf\n    !lf2\n\
+    \    r = call @sa_ioctl(fd, 21506, &tio)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_ioctl(fd, 21505, &tio)\n    !r\n\
+    \    lf = load tio+12 as u32\n    echo = and lf, 8\n\
+    \    c = call @chk(echo, 0)\n    cnt = add cnt, c\n    !c\n    !echo\n    !lf\n\
+    \    r = call @sa_ioctl(fd, 21523, &tio)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    v = load tio+0 as u16\n    c = call @chk(v, 33)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    v = load tio+2 as u16\n    c = call @chk(v, 111)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    r = call @sa_ioctl(fd, 21515, &np)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_ioctl(fd, 39321, &tio)\n\
+    \    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_ioctl(fd, 21505, &np)\n\
+    \    c = call @chk(r, -14)\n    cnt = add cnt, c\n    !c\n    !r\n    !np\n\
+    \    r = call @sa_ioctl(9999, 21505, &tio)\n\
+    \    c = call @chk(r, -9)\n    cnt = add cnt, c\n    !c\n    !r\n    !fd\n\
+    \    r = call @sa_pty_close(h)\n    !r\n    !h\n    !argv\n    !slot\n    !tio\n\
+    \    ok = eq cnt, 13\n    !cnt\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "ioctl interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_ioctl_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "ioctl.s" in
+     let opath = Filename.concat dir "ioctl.o" in
+     let bpath = Filename.concat dir "ioctl" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "ioctl asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "ioctl asm" false (Printexc.to_string e))
+
 let test_signal () =
   let src = prelude ^
     "@extern sa_signal_watch(sig: i32) -> i32\n\
@@ -30323,6 +30400,7 @@ let () =
   test_peephole ();
   test_unix_proc ();
   test_bidi ();
+  test_ioctl ();
   test_signal ();
   test_thr_s1 ();
   test_thr_s2 ();
