@@ -199,7 +199,23 @@ let resolve_import ~from_file ~extra_paths path =
            ~hint:"searched relative to the importing file (with segment stripping), SA_PATH and sa_std"
            ())
 
+(* First non-whitespace char, or '\000' for a blank line.  Gates the
+   per-line strip_comment+trim scans below: ordinary instruction
+   lines (the ococ common case) skip them entirely. *)
+let first_non_ws text =
+  let n = String.length text in
+  let i = ref 0 in
+  while !i < n
+        && (text.[!i] = ' ' || text.[!i] = '\t' || text.[!i] = '\r'
+            || text.[!i] = '\n')
+  do
+    incr i
+  done;
+  if !i < n then text.[!i] else '\000'
+
 let is_import_line text =
+  first_non_ws text = '@'
+  &&
   let t = String.trim (Util.strip_comment text) in
   Util.starts_with t "@import"
 
@@ -258,6 +274,8 @@ let rec collect_file ctx ~sidecar path =
     in
     let raw = read_file_lines canon in
     let lines =
+      if not (List.exists (fun ln -> is_import_line ln.text) raw) then raw
+      else
       Util.concat_map
         (fun ln ->
            if is_import_line ln.text then begin
@@ -607,14 +625,20 @@ let register_def ctx ln t =
         ~msg:"#def requires NAME = expression" ()
 
 let collect_defs ctx lines =
-  let out = ref [] in
-  List.iter
-    (fun ln ->
-       let t = String.trim ln.text in
-       if starts_word t "#def" then register_def ctx ln t
-       else out := ln :: !out)
-    lines;
-  List.rev !out
+  (* no #def anywhere (the ococ common case): return the list
+     untouched instead of trim+rebuild per line *)
+  if not (List.exists (fun ln -> starts_word ln.text "#def") lines) then
+    lines
+  else begin
+    let out = ref [] in
+    List.iter
+      (fun ln ->
+         let t = String.trim ln.text in
+         if starts_word t "#def" then register_def ctx ln t
+         else out := ln :: !out)
+      lines;
+    List.rev !out
+  end
 
 let fold_defs ctx text =
   (* compile perf: no #defs (the common ococ unit) returns the line
@@ -2210,6 +2234,9 @@ let eval_if_cond ctx tok ~file ~lineno =
    only the native segment is kept.  Markers may be bare lines or
    // comments. *)
 let target_marker_of text =
+  let c = first_non_ws text in
+  if c <> '@' && c <> '/' then None
+  else
   let t = String.trim text in
   let t =
     if Util.starts_with t "//" then String.trim (String.sub t 2 (String.length t - 2))
@@ -2226,6 +2253,9 @@ let target_marker_of text =
   else None
 
 let materialize_target_native lines =
+  if not (List.exists (fun ln -> target_marker_of ln.text <> None) lines)
+  then lines
+  else begin
   let out = ref [] in
   let depth = ref 0 in
   let current = ref false in
@@ -2271,6 +2301,7 @@ let materialize_target_native lines =
            ~msg:"unterminated @target-begin block" ()
      | None -> ());
   List.rev !out
+  end
 
 let rec emit_lines ctx ~depth lines =
   let prev_depth = ctx.macro_depth in
@@ -2290,7 +2321,14 @@ let rec emit_lines ctx ~depth lines =
   let i = ref 0 in
   while !i < n do
     let ln = arr.(!i) in
-    let t = String.trim (Util.strip_comment ln.text) in
+    (* only [REP/[IF/[ELSE]/... and EXPAND lines need the trimmed
+       text here; ordinary lines go straight to classify_line,
+       which does its own strip+trim (compile perf) *)
+    let c0 = first_non_ws ln.text in
+    let t =
+      if c0 = '[' || c0 = 'E' then String.trim (Util.strip_comment ln.text)
+      else ""
+    in
     if starts_word t "[REP" then begin
       let rest = String.trim (String.sub t 4 (String.length t - 4)) in
       let rest =
