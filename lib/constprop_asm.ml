@@ -194,7 +194,13 @@ let transform ~params ~return_fallible ~ty_of_reg insts =
       insts;
     let single r = Hashtbl.find_opt defs r = Some 1 in
     let consts : (string, int64) Hashtbl.t = Hashtbl.create 32 in
-    let entry_consts : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+    (* non-entry consts recorded since the last jump-target label;
+       clearing at a target removes exactly these instead of folding
+       the whole consts table (O(targets * consts) on label-dense
+       functions with many entry constants).  Single-definition
+       registers are recorded at most once, so no entry const can
+       appear here. *)
+    let non_entry : string list ref = ref [] in
     let in_entry = ref true in
     let folded = ref 0 and replaced = ref 0 and branches = ref 0 in
     let lookup = function
@@ -214,7 +220,7 @@ let transform ~params ~return_fallible ~ty_of_reg insts =
     let record dst v =
       if single dst then begin
         Hashtbl.replace consts dst v;
-        if !in_entry then Hashtbl.replace entry_consts dst ()
+        if not !in_entry then non_entry := dst :: !non_entry
       end
     in
     let out = Array.copy insts in
@@ -231,13 +237,8 @@ let transform ~params ~return_fallible ~ty_of_reg insts =
                until the first terminator; the entry label itself
                does not end it *)
             if Hashtbl.mem targets l then begin
-              let dead =
-                Hashtbl.fold
-                  (fun r _ acc ->
-                     if Hashtbl.mem entry_consts r then acc else r :: acc)
-                  consts []
-              in
-              List.iter (Hashtbl.remove consts) dead
+              List.iter (Hashtbl.remove consts) !non_entry;
+              non_entry := []
             end;
             inst.body
         | Assign { dst; src } ->
