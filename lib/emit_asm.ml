@@ -1768,7 +1768,7 @@ let builtin_externs =
     "sa_toml_set_string"; "sa_toml_set_datetime"; "sa_toml_set_i64"; "sa_toml_set_f64"; "sa_toml_set_bool"; "sa_toml_set_table"; "sa_toml_remove"; "sa_toml_array_push_string"; "sa_toml_array_push_datetime"; "sa_toml_array_push_i64"; "sa_toml_array_push_f64"; "sa_toml_array_push_bool"; "sa_toml_array_push_table"; "sa_toml_stringify";
     "sa_yaml_parse"; "sa_yaml_parse_at"; "sa_yaml_count_documents"; "sa_yaml_free"; "sa_yaml_last_error"; "sa_yaml_kind"; "sa_yaml_get_string"; "sa_yaml_get_i64"; "sa_yaml_get_f64"; "sa_yaml_get_bool"; "sa_yaml_array_len"; "sa_yaml_table_len"; "sa_yaml_array_get_string"; "sa_yaml_array_get_i64"; "sa_yaml_table_key_at";
     "sa_yaml_new"; "sa_yaml_set_string"; "sa_yaml_set_i64"; "sa_yaml_set_f64"; "sa_yaml_set_bool"; "sa_yaml_set_null"; "sa_yaml_set_table"; "sa_yaml_remove"; "sa_yaml_array_push_string"; "sa_yaml_array_push_i64"; "sa_yaml_array_push_f64"; "sa_yaml_array_push_bool"; "sa_yaml_array_push_null"; "sa_yaml_array_push_table"; "sa_yaml_stringify"; "sa_yaml_to_json";
-    "sa_pty_spawn"; "sa_pty_read"; "sa_pty_write"; "sa_pty_poll"; "sa_pty_resize"; "sa_pty_winsize"; "sa_pty_pid"; "sa_pty_master_fd"; "sa_pty_kill"; "sa_pty_try_wait"; "sa_pty_close";
+    "sa_pty_spawn"; "sa_pty_spawn_cwd"; "sa_pty_read"; "sa_pty_write"; "sa_pty_poll"; "sa_pty_resize"; "sa_pty_winsize"; "sa_pty_pid"; "sa_pty_master_fd"; "sa_pty_kill"; "sa_pty_try_wait"; "sa_pty_close";
     "sa_md5";
     "sa_sha1";
     "sa_sha256";
@@ -71832,7 +71832,7 @@ end;
      Stack-bounded argv staging: >256 entries or >7936 bytes
      per string reports ERR_NOMEM (5) instead of heap alloc. *)
   if List.exists (fun n -> declared n && not (defined n))
-       [ "sa_pty_spawn"; "sa_pty_read"; "sa_pty_write"; "sa_pty_poll"; "sa_pty_resize"; "sa_pty_winsize"; "sa_pty_pid"; "sa_pty_master_fd"; "sa_pty_kill"; "sa_pty_try_wait"; "sa_pty_close" ]
+       [ "sa_pty_spawn"; "sa_pty_spawn_cwd"; "sa_pty_read"; "sa_pty_write"; "sa_pty_poll"; "sa_pty_resize"; "sa_pty_winsize"; "sa_pty_pid"; "sa_pty_master_fd"; "sa_pty_kill"; "sa_pty_try_wait"; "sa_pty_close" ]
   then begin
     e "# ---- sa_pty layer (Linux PTY sessions) ----";
     e "# slot (32 bytes): 0 handle, 8 master fd, 16 pid, 24 pad.";
@@ -71960,11 +71960,38 @@ end;
     e "    add rsp, 2100";
     e "    ret";
   end;
-  if declared "sa_pty_spawn" && not (defined "sa_pty_spawn") then begin
-    e "sa_pty_spawn:";
-    e "    sub rsp, 12288";
-    e "    mov rax, [rsp+12296]";
-    e "    mov [rsp+48], rax";
+  if (declared "sa_pty_spawn" && not (defined "sa_pty_spawn"))
+     || (declared "sa_pty_spawn_cwd" && not (defined "sa_pty_spawn_cwd"))
+  then begin
+    (* sa_pty_spawn_cwd(file,file_len,argv,argv_len,cols,rows,
+       cwd,cwd_len,out_handle): cwd_len=0 inherits the parent cwd;
+       otherwise the child chdirs before exec and a chdir failure
+       exits 127, the same shape as an exec failure (komodo
+       63846).  The plain sa_pty_spawn entry keeps its old ABI and
+       shares the body with a zero cwd.  Stack slots: 184 cwd ptr,
+       192 cwd_len, 200 staged cwd ptr. *)
+    if declared "sa_pty_spawn" && not (defined "sa_pty_spawn") then begin
+      e "sa_pty_spawn:";
+      e "    sub rsp, 12288";
+      e "    mov rax, [rsp+12296]";
+      e "    mov [rsp+48], rax";
+      e "    mov qword ptr [rsp+184], 0";
+      e "    mov qword ptr [rsp+192], 0";
+      e "    jmp .Lpty_sp_store"
+    end;
+    if declared "sa_pty_spawn_cwd" && not (defined "sa_pty_spawn_cwd") then begin
+      e "sa_pty_spawn_cwd:";
+      e "    sub rsp, 12288";
+      e "    mov rax, [rsp+12312]";
+      e "    mov [rsp+48], rax";
+      e "    mov rax, [rsp+12296]";
+      e "    mov [rsp+184], rax";
+      e "    mov rax, [rsp+12304]";
+      e "    mov [rsp+192], rax"
+    end;
+    e ".Lpty_sp_store:";
+    e "    mov rax, [rsp+48]";
+    e "    mov qword ptr [rsp+200], 0";
     e "    mov [rsp], rdi";
     e "    mov [rsp+8], rsi";
     e "    mov [rsp+16], rdx";
@@ -71984,6 +72011,13 @@ end;
     e "    je .Lpty_sp_bad1";
     e "    cmp qword ptr [rsp+24], 0";
     e "    je .Lpty_sp_bad1";
+    e "    cmp qword ptr [rsp+192], 0";
+    e "    je .Lpty_sp_cwdok";
+    e "    cmp qword ptr [rsp+184], 0";
+    e "    je .Lpty_sp_bad1";
+    e "    cmp qword ptr [rsp+192], 7936";
+    e "    ja .Lpty_sp_nomem";
+    e ".Lpty_sp_cwdok:";
     e "    xor r8d, r8d";
     e ".Lpty_sp_vloop:";
     e "    cmp r8, [rsp+24]";
@@ -72049,6 +72083,24 @@ end;
     e "    lea rax, [rsp+8192]";
     e "    mov rcx, [rsp+24]";
     e "    mov qword ptr [rax+rcx*8], 0";
+    e "    cmp qword ptr [rsp+192], 0";
+    e "    je .Lpty_sp_cwddone";
+    e "    mov rax, [rsp+80]";
+    e "    mov [rsp+200], rax";
+    e "    add rax, [rsp+192]";
+    e "    inc rax";
+    e "    lea rcx, [rsp+8192]";
+    e "    cmp rax, rcx";
+    e "    ja .Lpty_sp_nomem";
+    e "    mov rsi, [rsp+184]";
+    e "    mov rdi, [rsp+200]";
+    e "    mov rcx, [rsp+192]";
+    e "    cld";
+    e "    rep movsb";
+    e "    mov byte ptr [rdi], 0";
+    e "    inc rdi";
+    e "    mov [rsp+80], rdi";
+    e ".Lpty_sp_cwddone:";
     e "    movabs rax, 0x6d74702f7665642f";
     e "    mov [rsp+128], rax";
     e "    mov word ptr [rsp+136], 0x0078";
@@ -72186,10 +72238,19 @@ end;
     e "    xor edx, edx";
     e "    mov eax, 16";
     e "    syscall";
+    e "    cmp qword ptr [rsp+192], 0";
+    e "    je .Lpty_sp_exec";
+    e "    mov rdi, [rsp+200]";
+    e "    mov eax, 80";
+    e "    syscall";
+    e "    cmp rax, 0";
+    e "    jl .Lpty_sp_child127";
+    e ".Lpty_sp_exec:";
     e "    mov rdi, [rsp+88]";
     e "    lea rsi, [rsp+8192]";
     e "    mov rdx, [rip + sa_envp]";
     e "    call .Lpty_execvp";
+    e ".Lpty_sp_child127:";
     e "    mov edi, 127";
     e "    mov eax, 231";
     e "    syscall";

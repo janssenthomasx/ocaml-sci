@@ -11315,12 +11315,14 @@ let proc_read_pipe it st which bufv cap outv =
 let pty_of it handle_v =
   Hashtbl.find_opt it.ptys (Int64.to_int (to_int64 handle_v))
 
-let pty_spawn it file_v file_len argv_v argv_len cols rows out_v =
+let pty_spawn it file_v file_len argv_v argv_len cols rows cwd_v cwd_len
+    out_v =
   if to_int64 out_v = 0L then VInt 1L
   else begin
     mem_store it out_v U64 (VInt 0L);
     if to_int64 file_v = 0L || file_len <= 0
        || to_int64 argv_v = 0L || argv_len <= 0
+       || (cwd_len > 0 && to_int64 cwd_v = 0L) || cwd_len < 0
     then VInt 1L
     else
       (* Validate every argv entry pointer before opening anything,
@@ -11356,6 +11358,12 @@ let pty_spawn it file_v file_len argv_v argv_len cols rows out_v =
       | Some entries ->
           (try
              let file = bytes_of_ptr it file_v file_len in
+             (* cwd_len=0 inherits; a bad cwd fails in the child
+                as exit 127, like exec failure (komodo 63846). *)
+             let cwd =
+               if cwd_len = 0 then None
+               else Some (bytes_of_ptr it cwd_v cwd_len)
+             in
              let argv =
                List.map (fun (sp, slen) -> bytes_of_ptr it sp slen) entries
              in
@@ -11394,6 +11402,9 @@ let pty_spawn it file_v file_len argv_v argv_len cols rows out_v =
                        (* TIOCSCTTY, arg 0: do not steal. *)
                        ignore (pty_ioctl_int Unix.stdin 0x540E 0);
                        Sys.set_signal Sys.sigpipe Sys.Signal_default;
+                       (match cwd with
+                        | Some d -> Unix.chdir d
+                        | None -> ());
                        Unix.execvpe file (Array.of_list argv)
                          (Unix.environment ())
                      with _ -> ());
@@ -31894,7 +31905,13 @@ and call_builtin it name args =
         (Int64.to_int (to_int64 (need 3)))
         (Int64.to_int (Int64.logand (to_int64 (need 4)) 0xFFFFL))
         (Int64.to_int (Int64.logand (to_int64 (need 5)) 0xFFFFL))
-        (need 6)
+        null_ptr 0 (need 6)
+  | "sa_pty_spawn_cwd" ->
+      pty_spawn it (need 0) (Int64.to_int (to_int64 (need 1))) (need 2)
+        (Int64.to_int (to_int64 (need 3)))
+        (Int64.to_int (Int64.logand (to_int64 (need 4)) 0xFFFFL))
+        (Int64.to_int (Int64.logand (to_int64 (need 5)) 0xFFFFL))
+        (need 6) (Int64.to_int (to_int64 (need 7))) (need 8)
   | "sa_pty_read" ->
       if to_int64 (need 3) = 0L then VInt 1L
       else begin

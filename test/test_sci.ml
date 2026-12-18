@@ -5776,6 +5776,7 @@ L_ERR:\n\
 let pty_src =
   prog
     "@extern sa_pty_spawn(&file: ptr, file_len: u64, &argv: ptr, argv_len: u64, cols: u16, rows: u16, &out_handle: ptr) -> i32\n\
+@extern sa_pty_spawn_cwd(&file: ptr, file_len: u64, &argv: ptr, argv_len: u64, cols: u16, rows: u16, &cwd: ptr, cwd_len: u64, &out_handle: ptr) -> i32\n\
 @extern sa_pty_read(handle: u64, &buf: ptr, cap: u64, &out_read: ptr) -> i32\n\
 @extern sa_pty_write(handle: u64, &buf: ptr, len: u64, &out_written: ptr) -> i32\n\
 @extern sa_pty_poll(handle: u64, timeout_ms: i32, &out_events: ptr) -> i32\n\
@@ -5794,6 +5795,9 @@ let pty_src =
 @const INPUT = utf8:\"hello\\n\"\n\
 @const HELL5 = utf8:\"hello\"\n\
 @const ECHOB = utf8:\"echo\"\n\
+@const PWD = utf8:\"/bin/pwd\"\n\
+@const TMPD = utf8:\"/tmp\"\n\
+@const BADCWD = utf8:\"/nonexistent-xyz-cwd\"\n\
 @chk(v: i64, want: i64) -> i64:\n\
 L_E:\n\
     ok = eq v, want\n\
@@ -6278,11 +6282,103 @@ L_E:\n\
     cnt = add cnt, c\n\
     !c\n\
     !v\n\
+    store argv+0, &PWD as ptr\n\
+    store argv+8, 8 as u64\n\
+    v = call @sa_pty_spawn_cwd(&PWD, 8, &argv, 1, 80, 24, &TMPD, 4, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h5 = load slot+0 as u64\n\
+    v = add h5, 0\n\
+    c = call @chk(v, 5)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @read_until(h5, &buf, 512, &TMPD, 4)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @wait_done(h5)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_close(^h5)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    store argv+0, &ECHO as ptr\n\
+    store argv+8, 9 as u64\n\
+    store argv+16, &HELLO as ptr\n\
+    store argv+24, 9 as u64\n\
+    v = call @sa_pty_spawn_cwd(&ECHO, 9, &argv, 2, 80, 24, &BADCWD, 20, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    h6 = load slot+0 as u64\n\
+    v = add h6, 0\n\
+    c = call @chk(v, 6)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @wait_done(h6)\n\
+    c = call @chk(v, 127)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_close(^h6)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    np2 = 0 as ptr\n\
+    store slot+0, 777 as u64\n\
+    v = call @sa_pty_spawn_cwd(&ECHO, 9, &argv, 2, 80, 24, &np2, 3, &slot)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = load slot+0 as i64\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_spawn_cwd(&ECHO, 9, &argv, 2, 80, 24, &np2, 0, &slot)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    !np2\n\
+    h7 = load slot+0 as u64\n\
+    v = add h7, 0\n\
+    c = call @chk(v, 7)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @read_until(h7, &buf, 512, &HELLO, 9)\n\
+    c = call @chk(v, 1)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @wait_done(h7)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_pty_close(^h7)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
     !slot\n\
     !slot2\n\
     !argv\n\
     !buf\n\
-    ok = eq cnt, 52\n\
+    ok = eq cnt, 68\n\
     !cnt\n\
     br ok -> L_Y, L_N\n\
 L_Y:\n\
