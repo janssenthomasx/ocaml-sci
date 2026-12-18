@@ -334,27 +334,33 @@ let expand_function plan (caller : func_sig) =
   let m = plan.m in
   let (lo, hi) = func_range m caller in
   let orig = Array.sub m.insts lo (hi - lo) in
-  (* caller labels, to keep renamed labels collision-free *)
-  let caller_labels = Hashtbl.create 32 in
-  Array.iter
-    (fun inst ->
-       match inst.body with
-       | Label l -> Hashtbl.replace caller_labels l ()
-       | _ -> ())
-    orig;
-  let caller_inl_prefixes = Hashtbl.create 16 in
-  Hashtbl.iter
-    (fun l () ->
-       let n = String.length l in
-       if n > 4 && String.sub l 0 3 = "inl" then begin
-         let j = ref 3 in
-         while !j < n && l.[!j] >= '0' && l.[!j] <= '9' do incr j done;
-         if !j > 3 && !j < n && l.[!j] = '_' then
-           match int_of_string_opt (String.sub l 3 (!j - 3)) with
-           | Some id -> Hashtbl.replace caller_inl_prefixes id ()
-           | None -> ()
-       end)
-    caller_labels;
+  (* caller label prefixes, to keep renamed labels collision-free.
+     Lazy: most functions expand nothing (leaf helpers are the
+     inline targets, not callers of inlineable code), and building
+     the label tables plus consing every instruction into [out]
+     only to discard it when sites = 0 was pure allocation. *)
+  let caller_inl_prefixes =
+    lazy
+      (let prefixes = Hashtbl.create 16 in
+       Array.iter
+         (fun inst ->
+            match inst.body with
+            | Label l ->
+                let n = String.length l in
+                if n > 4 && String.sub l 0 3 = "inl" then begin
+                  let j = ref 3 in
+                  while !j < n && l.[!j] >= '0' && l.[!j] <= '9' do
+                    incr j
+                  done;
+                  if !j > 3 && !j < n && l.[!j] = '_' then
+                    match int_of_string_opt (String.sub l 3 (!j - 3)) with
+                    | Some id -> Hashtbl.replace prefixes id ()
+                    | None -> ()
+                end
+            | _ -> ())
+         orig;
+       prefixes)
+  in
   let out = ref [] in
   let hints = ref [] in
   let sites = ref 0 and added = ref 0 in
@@ -372,7 +378,7 @@ let expand_function plan (caller : func_sig) =
              (* caller label prefixes precomputed once per caller:
                 the old scan was O(sites * caller_labels) with a
                 substring allocation per label per site *)
-             if Hashtbl.mem caller_inl_prefixes !site_id
+             if Hashtbl.mem (Lazy.force caller_inl_prefixes) !site_id
              then fresh_id () else !site_id
            in
            let sid = fresh_id () in
@@ -664,8 +670,9 @@ let expand_function plan (caller : func_sig) =
                 end
             | _ -> ())
   in
-  Array.iter
-    (fun inst ->
+  let started = ref false in
+  Array.iteri
+    (fun idx inst ->
        let expanded =
          match inst.body with
          | Call { dst; func; args } ->
@@ -744,8 +751,13 @@ let expand_function plan (caller : func_sig) =
          | _ -> None
        in
        match expanded with
-       | None -> push inst
+       | None -> if !started then push inst
        | Some (dst, callee, args, has_try) ->
+           if not !started then begin
+             (* first expansion: materialize the untouched prefix *)
+             for j = 0 to idx - 1 do push orig.(j) done;
+             started := true
+           end;
            splice ~depth:1 ~chain:[caller.fname] inst dst callee
              args has_try)
     orig;
