@@ -17,7 +17,16 @@ as -o unit_a.o unit_a.s
 as -o unit_b.o unit_b.s
 as -o runtime.o runtime.s
 ld -o prog unit_a.o unit_b.o runtime.o
+
+# 批量并行 + 内容缓存（编译性能，komodo 64049）：
+sa build-asm --object --jobs 4 --cache-dir .sa-cache --out-dir units/ unit_*.sa
+# --timing 给每单元分段与批量汇总（hits/misses/total）
+sa build-asm --timing --object --jobs 4 --cache-dir .sa-cache unit_*.sa
 ```
+
+缓存键 = 源文本 + link/mode/版本 digest；含 `@import`/`INCLUDE`
+或有 `.sai` sidecar 的单元绕过缓存（依赖不在键里）。命中直接
+拷贝 `.s`，跳过 parse/verify/emit。
 
 运行时 `.sa` 只写 `@extern` 声明（全程序用到的 builtin 并集），
 不要写函数体：运行时模式抑制用户函数与常量，并为每个声明过的

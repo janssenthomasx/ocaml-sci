@@ -29,7 +29,8 @@ let usage =
   commands:\n\
   \  check <file.sa> [--emit-sab <path>]      flatten + verify (.sa)\n\
   \  run <file.sa> [args...] [--gas N]        interpret the program\n\
-  \  build-asm <file.sa> [-o out.s] [--link=static|dynamic] [--object|--runtime]\n\
+  \  build-asm <file.sa>... [-o out.s] [--link=static|dynamic] [--object|--runtime]\n\
+  \        [--jobs N] [--cache-dir DIR] [--out-dir DIR]  batch parallel + cache\n\
   \                                           x86-64 GNU assembler output\n\
   \  build-js <file.sa> [-o out.mjs] [--format esm|cjs]\n\
   \  build-ll <file.sa> [-o out.ll]           LLVM IR text\n\
@@ -134,6 +135,18 @@ let split_options args =
         value_opts := ("gas", v) :: !value_opts; go rest
     | "--link" :: v :: rest ->
         value_opts := ("link", v) :: !value_opts; go rest
+    | "--jobs" :: v :: rest ->
+        value_opts := ("jobs", v) :: !value_opts; go rest
+    | x :: rest when String.length x > 7 && String.sub x 0 7 = "--jobs=" ->
+        value_opts := ("jobs", String.sub x 7 (String.length x - 7)) :: !value_opts;
+        go rest
+    | "--cache-dir" :: v :: rest ->
+        value_opts := ("cache-dir", v) :: !value_opts; go rest
+    | x :: rest when String.length x > 12 && String.sub x 0 12 = "--cache-dir=" ->
+        value_opts := ("cache-dir", String.sub x 12 (String.length x - 12)) :: !value_opts;
+        go rest
+    | "--out-dir" :: v :: rest ->
+        value_opts := ("out-dir", v) :: !value_opts; go rest
     | x :: rest when String.length x > 7 && String.sub x 0 7 = "--link=" ->
         value_opts := ("link", String.sub x 7 (String.length x - 7)) :: !value_opts;
         go rest
@@ -202,17 +215,17 @@ let do_run opts pos =
   Interp.run_module m ~argv:(path :: prog_args) ~gas_limit ~stdout:stdout_cb
     ~stderr:stderr_cb
 
-let do_build_asm opts flags pos =
-  let path = file_arg pos "build-asm" in
+let do_build_asm_one opts flags path =
   let tt0 = timing_now () in
   let m = Compile.load_path path in
   let tt1 = timing_now () in
   let _gas = Compile.verify m in
   let tt2 = timing_now () in
   let out =
-    match opt_value opts "o" with
-    | Some o -> o
-    | None -> replace_extension path ".s"
+    match (opt_value opts "o", opt_value opts "out-dir") with
+    | Some o, _ -> o
+    | None, Some dir -> Filename.concat dir (Filename.basename (replace_extension path ".s"))
+    | None, None -> replace_extension path ".s"
   in
   let link =
     match opt_value opts "link" with
@@ -242,6 +255,132 @@ let do_build_asm opts flags pos =
       (Array.length m.Syntax.insts) (List.length m.Syntax.sigs)
       (String.length src);
   0
+
+(* Batch build-asm: multiple .sa units, fork pool (--jobs N,
+   default 1 = serial in-process), optional content cache
+   (--cache-dir DIR): key is digest of source + link/mode/version;
+   units with @import/INCLUDE or a .sai sidecar bypass the cache
+   because their dependencies are not in the key.  Cache hit
+   copies the .s and skips parse/verify/emit entirely. *)
+let cache_key opts flags path =
+  match opt_value opts "cache-dir" with
+  | None -> None
+  | Some dir ->
+      let content = read_file path in
+      let has_dep =
+        let rec find sub i =
+          let n = String.length content and m = String.length sub in
+          i + m <= n && (String.sub content i m = sub || find sub (i + 1))
+        in
+        find "@import" 0 || find "INCLUDE" 0
+        || Sys.file_exists (replace_extension path ".sai")
+      in
+      if has_dep then None
+      else begin
+        let tag =
+          version_string ^ "|"
+          ^ (match opt_value opts "link" with Some v -> v | None -> "static")
+          ^ "|" ^ String.concat "," flags
+        in
+        Some (Filename.concat dir
+                (Digest.to_hex (Digest.string (tag ^ "\n" ^ content)) ^ ".s"))
+      end
+
+let do_build_asm opts flags pos =
+  match pos with
+  | [] -> ignore (file_arg pos "build-asm"); 2
+  | [ single ] when opt_value opts "jobs" = None
+                    && opt_value opts "cache-dir" = None ->
+      do_build_asm_one opts flags single
+  | files ->
+      let jobs =
+        match opt_value opts "jobs" with
+        | None -> 1
+        | Some v -> (match int_of_string_opt v with
+                     | Some n when n >= 1 -> n
+                     | _ -> Printf.eprintf "error: --jobs expects positive int\n%!"; exit 2)
+      in
+      (match opt_value opts "cache-dir" with
+       | Some dir ->
+           (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+       | None -> ());
+      (match opt_value opts "out-dir" with
+       | Some dir ->
+           (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+       | None -> ());
+      let t0 = Unix.gettimeofday () in
+      let hits = ref 0 and misses = ref 0 in
+      let build_one path =
+        match cache_key opts flags path with
+        | Some key when Sys.file_exists key ->
+            let out =
+              match opt_value opts "out-dir" with
+              | Some dir -> Filename.concat dir (Filename.basename (replace_extension path ".s"))
+              | None -> replace_extension path ".s"
+            in
+            write_file out (read_file key);
+            incr hits;
+            0
+        | cache ->
+            let code = do_build_asm_one opts flags path in
+            (match cache with
+             | Some key when code = 0 ->
+                 let out =
+                   match opt_value opts "out-dir" with
+                   | Some dir -> Filename.concat dir (Filename.basename (replace_extension path ".s"))
+                   | None -> replace_extension path ".s"
+                 in
+                 (try write_file key (read_file out) with _ -> ())
+             | _ -> ());
+            code
+      in
+      let failures = ref 0 in
+      (* cache hits resolved in parent so counters stay accurate
+         under the fork pool *)
+      let total_files = List.length files in
+      let files =
+        List.filter
+          (fun f ->
+             match cache_key opts flags f with
+             | Some key when Sys.file_exists key ->
+                 ignore (build_one f); false
+             | _ -> true)
+          files
+      in
+      misses := List.length files;
+      if jobs <= 1 then
+        List.iter (fun f -> if build_one f <> 0 then incr failures) files
+      else begin
+        let pending = ref files in
+        let running = ref [] in
+        let reap () =
+          match Unix.wait () with
+          | (_, Unix.WEXITED 0) -> ()
+          | _ -> incr failures
+        in
+        while !pending <> [] || !running <> [] do
+          while !pending <> [] && List.length !running < jobs do
+            let f = List.hd !pending in
+            pending := List.tl !pending;
+            match Unix.fork () with
+            | 0 ->
+                let code = (try build_one f with _ -> 1) in
+                flush stdout; flush stderr;
+                Unix._exit code
+            | pid -> running := pid :: !running
+          done;
+          if !running <> [] then begin
+            reap ();
+            running := List.tl !running
+          end
+        done
+      end;
+      if !timing_mode then
+        Printf.eprintf
+          "[timing] build-asm batch files=%d jobs=%d cache_hits=%d misses=%d failures=%d total=%.3fs\n%!"
+          total_files jobs !hits !misses !failures
+          (Unix.gettimeofday () -. t0);
+      if !failures > 0 then 1 else 0
 
 let do_build_js opts pos =
   let path = file_arg pos "build-js" in
