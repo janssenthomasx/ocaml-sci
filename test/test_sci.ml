@@ -30479,7 +30479,7 @@ let test_unix_fdstat () =
     \    c = call @chk(n, -1)\n    cnt = add cnt, c\n    !c\n    !n\n\
     \    en = call @sa_last_errno()\n\
     \    c = call @chk(en, 11)\n    cnt = add cnt, c\n    !c\n    !en\n\
-    \    r = call @sa_dup2(wfd, 40, 0)\n\
+    \    n = call @sa_fd_write(rfd, &ABC, 3)\n    \    c = call @chk(n, -1)\n    cnt = add cnt, c\n    !c\n    !n\n    \    en = call @sa_last_errno()\n    \    c = call @chk(en, 9)\n    cnt = add cnt, c\n    !c\n    !en\n    \    n = call @sa_fd_read(wfd, &buf, 64)\n    \    c = call @chk(n, -1)\n    cnt = add cnt, c\n    !c\n    !n\n    \    en = call @sa_last_errno()\n    \    c = call @chk(en, 9)\n    cnt = add cnt, c\n    !c\n    !en\n    \    r = call @sa_dup2(wfd, 40, 0)\n\
     \    c = call @chk(r, 40)\n    cnt = add cnt, c\n    !c\n    !r\n\
     \    r = call @sa_dup2(40, 40, 524288)\n\
     \    c = call @chk(r, 40)\n    cnt = add cnt, c\n    !c\n    !r\n\
@@ -30572,7 +30572,7 @@ let test_unix_fdstat () =
     \    c = call @chk(perm, 420)\n    cnt = add cnt, c\n    !c\n    !perm\n\
     \    r = call @sa_fs_remove_file(&FP, 15)\n    !r\n\
     \    !np\n    !fds\n    !buf\n    !stb\n    !stb2\n    !slot\n\
-    \    ok = eq cnt, 45\n    !cnt\n    br ok -> L_Y, L_N\n\
+    \    ok = eq cnt, 49\n    !cnt\n    br ok -> L_Y, L_N\n\
      L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
      L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
   in
