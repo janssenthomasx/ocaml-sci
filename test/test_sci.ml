@@ -18411,6 +18411,123 @@ let test_fmt_b64_recycling () =
        (Printf.sprintf "code=%d out=[%s]" build out)
    with e -> report "fmt b64 recycling asm" false (Printexc.to_string e))
 
+(* compress descriptor bump migration: sa_std_compress_encode/decode
+   allocate via the core allocator (.Lsa_comp_alloc) and
+   sa_std_compress_buffer_free really releases.  ASM churn: each side
+   is a 32KiB class block, 10000 iterations exceeds the 256MiB arena
+   per side if either encode or decode blocks are not recycled.
+   Double/zero free is ASM-only here (interp returns 2 for unknown
+   handles, ASM keeps its historical 0 with heap_free validation). *)
+let test_compress_recycling () =
+  let big = String.make 30000 'A' in
+  let src n extra =
+    prelude
+    ^ "@const BIG = utf8:\"" ^ big ^ "\"\n"
+    ^ "@extern sa_std_compress_encode(format: u32, &data: ptr, data_len: u64, &out_handle: ptr) -> i32\n\
+       @extern sa_std_compress_decode(format: u32, &data: ptr, data_len: u64, &out_handle: ptr) -> i32\n\
+       @extern sa_std_compress_buffer_data(buffer: u64) -> &ptr\n\
+       @extern sa_std_compress_buffer_len(buffer: u64) -> u64\n\
+       @extern sa_std_compress_buffer_free(buffer: u64) -> i32\n\
+       @firstb(&p: ptr) -> i64:\n\
+       L_E:\n\
+       \032\032\032\032b = load p+0 as u8\n\
+       \032\032\032\032return b\n\
+       @lastb(&p: ptr) -> i64:\n\
+       L_E:\n\
+       \032\032\032\032b = load p+29999 as u8\n\
+       \032\032\032\032return b\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \032\032\032\032slot = stack_alloc 8\n\
+       \032\032\032\032store slot+0, 0 as u64\n\
+       \032\032\032\032eslot = alloc 8\n\
+       \032\032\032\032dslot = alloc 8\n\
+       \032\032\032\032jmp L_H\n\
+       L_H:\n\
+       \032\032\032\032i = load slot+0 as u64\n"
+    ^ Printf.sprintf "       done = uge i, %d\n" n
+    ^ "       br done -> L_M, L_B\n\
+       L_B:\n\
+       \032\032\032\032st1 = call @sa_std_compress_encode(1, &BIG, 30000, &eslot)\n\
+       \032\032\032\032eh = load eslot+0 as u64\n\
+       \032\032\032\032el = call @sa_std_compress_buffer_len(eh)\n\
+       \032\032\032\032ep = call @sa_std_compress_buffer_data(eh)\n\
+       \032\032\032\032b1 = call @firstb(&ep)\n\
+       \032\032\032\032st2 = call @sa_std_compress_decode(1, &ep, el, &dslot)\n\
+       \032\032\032\032dh = load dslot+0 as u64\n\
+       \032\032\032\032dl = call @sa_std_compress_buffer_len(dh)\n\
+       \032\032\032\032dp = call @sa_std_compress_buffer_data(dh)\n\
+       \032\032\032\032b3 = call @firstb(&dp)\n\
+       \032\032\032\032b4 = call @lastb(&dp)\n\
+       \032\032\032\032f1 = call @sa_std_compress_buffer_free(eh)\n\
+       \032\032\032\032f2 = call @sa_std_compress_buffer_free(dh)\n"
+    ^ (if extra then
+         "       f3 = call @sa_std_compress_buffer_free(dh)\n\
+          \032\032\032\032f4 = call @sa_std_compress_buffer_free(0)\n\
+          \032\032\032\032fsum0 = add f1, f2\n\
+          \032\032\032\032fsum1 = add fsum0, f3\n\
+          \032\032\032\032fsum = add fsum1, f4\n"
+       else "       fsum = add f1, f2\n")
+    ^ "       ok1 = eq st1, 0\n\
+       \032\032\032\032ok2 = eq el, 30023\n\
+       \032\032\032\032ok3 = eq b1, 31\n\
+       \032\032\032\032ok4 = eq st2, 0\n\
+       \032\032\032\032ok5 = eq dl, 30000\n\
+       \032\032\032\032ok6 = eq b3, 65\n\
+       \032\032\032\032ok7 = eq b4, 65\n\
+       \032\032\032\032ok8 = eq fsum, 0\n\
+       \032\032\032\032a1 = and ok1, ok2\n\
+       \032\032\032\032a2 = and ok3, ok4\n\
+       \032\032\032\032a3 = and ok5, ok6\n\
+       \032\032\032\032a4 = and ok7, ok8\n\
+       \032\032\032\032a5 = and a1, a2\n\
+       \032\032\032\032a6 = and a3, a4\n\
+       \032\032\032\032all = and a5, a6\n\
+       \032\032\032\032br all -> L_OK1, L_ERR\n\
+       L_OK1:\n\
+       \032\032\032\032i2 = add i, 1\n\
+       \032\032\032\032store slot+0, i2 as u64\n\
+       \032\032\032\032jmp L_H\n\
+       L_M:\n\
+       \032\032\032\032call @sa_print_bytes(&OK_MSG, 3)\n\
+       \032\032\032\032return 0\n\
+       L_ERR:\n\
+       \032\032\032\032call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \032\032\032\032return 1\n"
+  in
+  expect_run "compress recycling interp" (src 50 false) 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" (src 10000 true) in
+     ignore (Compile.verify m);
+     let dir =
+       let b = Filename.temp_file "compasm" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "h.s" in
+     let opath = Filename.concat dir "h.o" in
+     let bpath = Filename.concat dir "h" in
+     let outpath = Filename.concat dir "out" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m);
+     close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s"
+            opath spath bpath opath bpath outpath)
+     in
+     let out =
+       try
+         let ic = open_in outpath in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "compress recycling asm" (build = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" build out)
+   with e -> report "compress recycling asm" false (Printexc.to_string e))
+
 (* Allocator hardening probes (audit 60658): meta state table +
    safe-linking + whole-class zeroing.  ASM-only: the interp block
    model has no freelist to poison and frees whole blocks. *)
@@ -29121,6 +29238,7 @@ let () =
   test_json_dom_recycling ();
   test_handle_fakes_recycling ();
   test_fmt_b64_recycling ();
+  test_compress_recycling ();
   test_heap_meta_hardening ();
   test_cons_heap ();
   test_arena_alloc ();

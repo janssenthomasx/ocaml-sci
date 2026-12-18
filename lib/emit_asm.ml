@@ -31734,20 +31734,21 @@ e ".Lmp_fin_fail1:";
   end;
   if (declared "sa_std_compress_encode" || declared "sa_std_compress_decode") &&
      not (defined "sa_std_compress_encode") && not (defined "sa_std_compress_decode") then begin
+    (* descriptor via core allocator: handle is the payload itself
+       ([len][len][bytes]), so buffer_free really releases it.
+       In: r8=len.  Clobbers caller-saved (heap_alloc); both callers
+       keep live state in callee-saved regs / stack slots. *)
     e ".Lsa_comp_alloc:";
-    e "    mov rcx, [rip + sa_heap_cursor]";
-    e "    mov rdx, rcx";
-    e "    add rdx, r8";
-    e "    add rdx, 39";
-    e "    and rdx, -16";
-    e "    cmp rdx, SA_HEAP_BYTES";
+    e "    cmp r8, SA_HEAP_BYTES";
     e "    ja .Lsa_comp_alloc_fail";
-    e "    mov [rip + sa_heap_cursor], rdx";
-    e "    lea rax, [rip + sa_heap]";
-    e "    add rax, rcx";
+    e "    push r8";
+    e "    lea rdi, [r8+16]";
+    e "    call .Lsa_heap_alloc";
+    e "    pop r8";
+    e "    test rax, rax";
+    e "    jz .Lsa_comp_alloc_fail";
+    e "    mov [rax], r8";
     e "    mov [rax+8], r8";
-    e "    mov [rax+16], r8";
-    e "    lea rax, [rax+8]";
     e "    ret";
     e ".Lsa_comp_alloc_fail:";
     e "    xor eax, eax";
@@ -32053,7 +32054,18 @@ e ".Lmp_fin_fail1:";
   end;
   if declared "sa_std_compress_buffer_data" && not (defined "sa_std_compress_buffer_data") then begin e "sa_std_compress_buffer_data:"; e "    lea rax, [rdi+16]"; e "    ret" end;
   if declared "sa_std_compress_buffer_len" && not (defined "sa_std_compress_buffer_len") then begin e "sa_std_compress_buffer_len:"; e "    test rdi, rdi"; e "    jz .Lcomp_blen_zero"; e "    mov rax, [rdi]"; e "    ret"; e ".Lcomp_blen_zero:"; e "    xor eax, eax"; e "    ret" end;
-  if declared "sa_std_compress_buffer_free" && not (defined "sa_std_compress_buffer_free") then begin e "sa_std_compress_buffer_free:"; e "    xor eax, eax"; e "    ret" end;
+  if declared "sa_std_compress_buffer_free" && not (defined "sa_std_compress_buffer_free") then begin
+    (* core-allocator descriptors (encode/decode) are really
+       released; heap_free validates, so double/bogus/legacy bump
+       handles are a safe no-op.  Return stays 0 as before. *)
+    e "sa_std_compress_buffer_free:";
+    e "    test rdi, rdi";
+    e "    jz .Lcomp_buf_free_done";
+    e "    call .Lsa_heap_free";
+    e ".Lcomp_buf_free_done:";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
   if declared "sa_mysql_connect" || declared "sa_pg_connect" || declared "sa_pg_bind_f64" || declared "sa_fmt_f64" || declared "sa_fmt_f64_into" ||
      declared "sa_fmt_f64_shortest" || declared "sa_fmt_f64_shortest_into" ||
      declared "sa_http_client_sse_turn" || declared "sa_http_client_sse_turn_ex" ||
