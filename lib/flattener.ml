@@ -67,15 +67,32 @@ let read_file_lines path =
              ~hint:"split the file or raise SA_MAX_SOURCE_BYTES" ())
   in
   close_in ic;
-  let raw_lines = Util.split_on_char '\n' content in
-  Util.mapi
-    (fun i s ->
-       let s =
-         let n = String.length s in
-         if n > 0 && s.[n - 1] = '\r' then String.sub s 0 (n - 1) else s
-       in
-       { text = s; file = path; lineno = i + 1 })
-    raw_lines
+  (* single index scan (compile perf): split_on_char + mapi built
+     two whole-file lists and copied every line twice *)
+  let n = String.length content in
+  let acc = ref [] in
+  let start = ref 0 in
+  let lineno = ref 1 in
+  for i = 0 to n - 1 do
+    if content.[i] = '\n' then begin
+      let len = i - !start in
+      let len =
+        if len > 0 && content.[i - 1] = '\r' then len - 1 else len
+      in
+      acc :=
+        { text = String.sub content !start len; file = path; lineno = !lineno }
+        :: !acc;
+      incr lineno;
+      start := i + 1
+    end
+  done;
+  let len = n - !start in
+  let len =
+    if len > 0 && content.[n - 1] = '\r' then len - 1 else len
+  in
+  List.rev
+    ({ text = String.sub content !start len; file = path; lineno = !lineno }
+     :: !acc)
 
 (* Lexical path normalization: make absolute against cwd and fold
    "." / ".." components without touching the filesystem. *)
@@ -136,62 +153,75 @@ let resolve_import ~from_file ~extra_paths path =
     in
     go initial
   in
-  let bases =
-    dirname from_file :: Sys.getcwd () ::
-    (extra_paths @ env_list "SA_PATH" @ env_list "SA_STD_PATH")
+  (* Lazy first-hit search in exactly the old attempt order
+     (compile perf): the eager form probed every base, every
+     std base and the sibling readdir scan even when the first
+     relative candidate hit, which made each @import line cost
+     ~100us on import-dense units.  Duplicate bases are skipped
+     (same probe, same answer); env lists are read once. *)
+  let sa_path = env_list "SA_PATH" in
+  let sa_std = env_list "SA_STD_PATH" in
+  let cwd = Sys.getcwd () in
+  let dedup xs =
+    let seen = Hashtbl.create 8 in
+    Util.filter
+      (fun x ->
+         if Hashtbl.mem seen x then false
+         else begin Hashtbl.replace seen x true; true end)
+      xs
   in
-  let std_bases =
-    (Sys.getcwd ()) :: env_list "SA_STD_PATH" @ extra_paths
-  in
+  let bases = dedup (dirname from_file :: cwd :: (extra_paths @ sa_path @ sa_std)) in
+  let std_bases = dedup (cwd :: sa_std @ extra_paths) in
   let stripped =
     if Util.starts_with path "sa_std/" then
       Some (String.sub path 7 (String.length path - 7))
     else None
   in
-  let attempts =
-    Util.concat_map
-      (fun base -> match find_with_stripping base path with Some c -> [ c ] | None -> [])
-      bases
-    @ Util.concat_map
-        (fun b ->
-           let p1 =
-             match find_with_stripping b path with Some c -> [ c ] | None -> []
-           in
-           let p2 =
-             match stripped with
-             | Some r ->
-                 (match find_with_stripping (Filename.concat b "sa_std") r with
-                  | Some c -> [ c ]
-                  | None -> [])
-             | None -> []
-           in
-           p1 @ p2)
-        std_bases
-    @ (* last resort: one-level sibling search under each std root's
-         parent (plugin layout: sa_plugin_deno imports the bare
-         "sa_http_client.sai" shipped by sa_plugin_http_client) *)
-    Util.concat_map
-      (fun base ->
-         let parent = dirname base in
-         let try_dir d =
-           match find_with_stripping d path with Some c -> [ c ] | None -> []
-         in
-         let direct = try_dir parent in
-         let subs =
-           try
-             Array.to_list (Sys.readdir parent)
-             |> Util.concat_map
-                  (fun name ->
-                     let d = Filename.concat parent name in
-                     if Sys.is_directory d then try_dir d else [])
-           with _ -> []
-         in
-         direct @ subs)
-      (env_list "SA_STD_PATH" @ extra_paths @ env_list "SA_PATH")
+  let rec first_in f = function
+    | [] -> None
+    | x :: r -> (match f x with Some _ as hit -> hit | None -> first_in f r)
   in
-  match attempts with
-  | c :: _ -> normalize_path c
-  | [] ->
+  let attempt =
+    match first_in (fun base -> find_with_stripping base path) bases with
+    | Some _ as hit -> hit
+    | None ->
+        (match
+           first_in
+             (fun b ->
+                match find_with_stripping b path with
+                | Some _ as hit -> hit
+                | None ->
+                    (match stripped with
+                     | Some r -> find_with_stripping (Filename.concat b "sa_std") r
+                     | None -> None))
+             std_bases
+         with
+         | Some _ as hit -> hit
+         | None ->
+             (* last resort: one-level sibling search under each
+                std root's parent (plugin layout: sa_plugin_deno
+                imports the bare "sa_http_client.sai" shipped by
+                sa_plugin_http_client) *)
+             first_in
+               (fun base ->
+                  let parent = dirname base in
+                  match find_with_stripping parent path with
+                  | Some _ as hit -> hit
+                  | None ->
+                      let names =
+                        try Array.to_list (Sys.readdir parent) with _ -> []
+                      in
+                      first_in
+                        (fun name ->
+                           let d = Filename.concat parent name in
+                           if Sys.is_directory d then find_with_stripping d path
+                           else None)
+                        names)
+               (dedup (sa_std @ extra_paths @ sa_path)))
+  in
+  match attempt with
+  | Some c -> normalize_path c
+  | None ->
       Trap.raise_report
         (Trap.make Trap.Import_resolution_failed
            ~message:(Printf.sprintf "cannot resolve import \"%s\"" path)
@@ -214,10 +244,21 @@ let first_non_ws text =
   if !i < n then text.[!i] else '\000'
 
 let is_import_line text =
-  first_non_ws text = '@'
-  &&
-  let t = String.trim (Util.strip_comment text) in
-  Util.starts_with t "@import"
+  (* allocation-free form of trim(strip_comment) prefix test:
+     a comment cannot precede the @import token on a line that
+     starts with it, so the prefix check alone is equivalent *)
+  let n = String.length text in
+  let i = ref 0 in
+  while !i < n
+        && (text.[!i] = ' ' || text.[!i] = '\t' || text.[!i] = '\r'
+            || text.[!i] = '\n')
+  do
+    incr i
+  done;
+  n - !i >= 7
+  && text.[!i] = '@' && text.[!i + 1] = 'i' && text.[!i + 2] = 'm'
+  && text.[!i + 3] = 'p' && text.[!i + 4] = 'o' && text.[!i + 5] = 'r'
+  && text.[!i + 6] = 't'
 
 let parse_import_path text ~file ~lineno =
   let t = String.trim (Util.strip_comment text) in
