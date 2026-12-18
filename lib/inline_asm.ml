@@ -17,7 +17,7 @@ type plan = {
 
 type stats = { sites : int; expanded_insts : int }
 
-let max_body_insts = 32
+let max_body_insts = 64
 let max_sites_per_caller = 64
 let max_added_per_caller = 1024
 
@@ -28,6 +28,10 @@ let body_allowed = function
   | Move_inst _ | Release _ | Jmp _ | Br _ | Br_null _ | Label _
   | Return _ | Raw_cast _ | Assume_safe _ | Assume_borrow _
   | Transfer _ -> true
+  (* heap/arena alloc only: stack_alloc sub rsp is reclaimed at
+     the callee epilogue, inlining it into a caller loop would
+     drift rsp monotonically *)
+  | Alloc { stack = false; _ } -> true
   | _ -> false
 
 let check_inlineable plan (s : func_sig) =
@@ -117,7 +121,22 @@ let expand_function plan (caller : func_sig) =
            let sid = fresh_id () in
            let rn r = Printf.sprintf "inl%d\000%s\000%s" sid callee.fname r in
            let lab l = Printf.sprintf "inl%d_%s" sid l in
-           let end_lab = lab "end" in
+           (* end label must not collide with a renamed body label
+              (body "end:" would rename to the same name) *)
+           let end_lab =
+             let (clo0, chi0) = func_range m callee in
+             let body_labels = Hashtbl.create 16 in
+             for i = clo0 to chi0 - 1 do
+               match m.insts.(i).body with
+               | Label l -> Hashtbl.replace body_labels l ()
+               | _ -> ()
+             done;
+             let rec pick k =
+               let cand = if k = 0 then "end" else "end" ^ string_of_int k in
+               if Hashtbl.mem body_labels cand then pick (k + 1) else lab cand
+             in
+             pick 0
+           in
            let rv = function Reg r -> Reg (rn r) | v -> v in
            (* params: Assign copies + type hints so reg_ty inference
               keeps the callee param type (u32 alias-op signedness) *)
@@ -179,6 +198,8 @@ let expand_function plan (caller : func_sig) =
                | Transfer { container; value_reg } ->
                    Some (Transfer { container = rn container;
                                     value_reg = rn value_reg })
+               | Alloc { dst; size; stack; arena } ->
+                   Some (Alloc { dst = rn dst; size = rv size; stack; arena })
                | _ -> None (* unreachable: whitelist checked *)
              in
              match body with
