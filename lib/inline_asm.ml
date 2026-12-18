@@ -26,16 +26,24 @@ type plan = {
   expanded_sites : int ref;
   depth2 : bool;
   d2_expanded : int ref;
+  max_body : int;
+  max_inner : int;
 }
 
 type stats = { sites : int; expanded_insts : int }
 
-let max_body_insts = 64
+let max_body_insts = 128
 let max_sites_per_caller = 64
 let max_added_per_caller = 1024
 let max_params = 24
 let max_inner_args = 12
-let max_inner_calls = 4
+let max_inner_calls = 8
+
+let env_int name default lo hi =
+  match Sys.getenv_opt name with
+  | Some v -> (match int_of_string_opt v with
+               | Some n -> max lo (min hi n) | None -> default)
+  | None -> default
 
 let prepare m =
   { m; verdict = Hashtbl.create 64;
@@ -45,7 +53,9 @@ let prepare m =
     expanded_sites = ref 0;
     depth2 = (match Sys.getenv_opt "SA_INLINE_DEPTH2" with
               | Some "0" -> false | _ -> true);
-    d2_expanded = ref 0 }
+    d2_expanded = ref 0;
+    max_body = env_int "SA_INLINE_MAX_BODY" max_body_insts 0 512;
+    max_inner = env_int "SA_INLINE_MAX_INNER_CALLS" max_inner_calls 0 32 }
 
 let count_reject plan reason =
   if plan.counting then
@@ -203,11 +213,11 @@ let rec check_inlineable plan (s : func_sig) =
     match bad with
     | Some r -> reject r
     | None ->
-        if !count > max_body_insts then reject "body_gt64"
+        if !count > plan.max_body then reject (if !count <= 128 then "body_65_128" else if !count <= 256 then "body_129_256" else "body_gt256")
         else
           let ncalls = List.length !calls in
           if ncalls = 0 then (Some (s, [], !try_srcs <> []), None)
-          else if ncalls > max_inner_calls then reject "multi_call_gt4"
+          else if ncalls > plan.max_inner then reject (if ncalls <= 8 then "multi_5_8" else if ncalls <= 16 then "multi_9_16" else "multi_gt16")
           else if ncalls >= 1 && not (single_call_enabled ()) then
             reject "single_disabled"
           else if ncalls > 1 && not (multi_call_enabled ()) then
@@ -681,6 +691,17 @@ let expand_function plan (caller : func_sig) =
                          the caller reads xmm0 residue: undefined,
                          cannot replicate with a status write *)
                       count_reject plan "site_try_float"; None
+                    end else if !added + est_cost callee
+                                  > max_added_per_caller
+                                || est_cost callee
+                                   + List.fold_left
+                                       (fun acc n ->
+                                          match find_sig m n with
+                                          | Some g -> acc + est_cost g
+                                          | None -> acc)
+                                       0 inners > 384
+                    then begin
+                      count_reject plan "site_budget"; None
                     end else if plan.depth2
                                 && List.length inners > 1
                                 && List.for_all

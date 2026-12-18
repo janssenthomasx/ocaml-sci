@@ -30812,9 +30812,14 @@ let test_inline_single_call () =
        "multi switch did not disable";
      report "inline depth2 quad whitelist"
        (Inline_asm.is_inlineable plan "quad") "quad not inlineable";
-     report "inline multi-call five-call rejected"
-       (not (Inline_asm.is_inlineable plan "fivecall"))
-       "fivecall inlineable";
+     report "inline multi-call five-call whitelist"
+       (Inline_asm.is_inlineable plan "fivecall")
+       "fivecall not inlineable at max_inner=8";
+     Unix.putenv "SA_INLINE_MAX_INNER_CALLS" "4";
+     let plan_i4 = Inline_asm.prepare m in
+     let i4 = Inline_asm.is_inlineable plan_i4 "fivecall" in
+     Unix.putenv "SA_INLINE_MAX_INNER_CALLS" "8";
+     report "inline max-inner env" (not i4) "env cap did not reject";
      report "inline try-nonfallible whitelist"
        (Inline_asm.is_inlineable plan "fallwrap") "fallwrap not inlineable";
      report "inline single-call mismatch rejected"
