@@ -73,3 +73,35 @@ builtin 发射实现。声明了非 builtin extern 也不会生成 exit-99
 - 每个 builtin 只在运行时对象里有一份实现与状态；单元对象
   声明 builtin 只产生未定义引用，不再各带私有副本。
 - 整程序模式（无开关）输出与此前逐字节一致。
+
+## 直出 .o 评估（原型设计，未实现）
+
+现版 `--object` 仍出 `.s`、仍需 `as`（komodo ococ 全量 as 累计
+约 120s）。评估结论：可行，路线 (a) 文本子集汇编器优先。
+
+- object 发射面封闭：用户函数发射仅 emit_asm.ml 前约 1282 行
+  模板，约 69 个字面助记符头、展开 cc/ALU 家族后约 90 种拼写；
+  寄存器集限 rax/rcx/rdx/rdi/rsi/r8/r9/rsp/rbp + xmm0/xmm1；
+  重定位只有 3 种：call 的 R_X86_64_PLT32（已定义函数亦然）、
+  lea 常量的 R_X86_64_PC32（节符号+偏移-4）、vtable .quad 的
+  R_X86_64_64。无 GOT/TLS/绝对 32。
+- 路线 (a)：解析现有 .s（行式 Intel 子集）→ 汇编指令 ADT →
+  两遍编码（标签 + rel8/rel32 relaxation 不动点）→ ELF 写出；
+  任一行未知形则整单元回退 `as`，永不比现状差。中间 ADT 按
+  路线 (b)（IR 直发结构化指令）的发射目标设计，编码器/ELF/
+  差分测试可复用，解析器届时退役。路线 (b) 直接改共用发射
+  路径，整程序逐字节回归风险高，暂缓。
+- 范围：仅 --object + 静态；节 .text/.rodata/.data.rel.ro/
+  .note.GNU-stack（复刻空 .data/.bss 利差分）；低频形（浮点/
+  原子/rep/cmov/setcc 等）进 v1——回退是整单元的，一行稀有
+  指令毒化整个单元。验收：语义等价差分（节/符号/重定位集合
+  + objdump -dr）+ 与 as 产出 runtime 混合链接运行；逐字节
+  一致只作诊断。目标单元回退率 <1%（as 耗时加权 <2%）。
+- 接口：布尔开关（如 --emit-obj）与 --object 组合，自动进
+  缓存键 flags 串；输出/缓存后缀参数化为 .o；回退单元不写
+  缓存（避外部 as 版本入键）；--jobs 池原样复用；--timing
+  加 assemble 段与 fallback 计数。
+- 先补数据：komodo 语料统计（单元数/.s 总量/as 耗时构成与
+  串并行/形直方图）。工具 tools/obj_corpus_stats.py 已备
+  （助记符行数+单元覆盖双口径）；examples 三例实测 18 种
+  助记符、mov 占约三分之一。
