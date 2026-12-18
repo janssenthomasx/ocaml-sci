@@ -29776,6 +29776,79 @@ let test_unix_proc () =
    with e -> report "unix proc asm" false (Printexc.to_string e))
 
 
+(* bidi stdin (muse relay 62903): child stdin must be the pipe read
+   end, parent keeps write end as out_stdin; exec failure must
+   surface as status 3 (ENOENT) on both routes, not a live handle
+   to a dead 127 child. *)
+let test_bidi () =
+  let src = prelude ^
+    "@extern sa_std_process_spawn_bidi(&argv: ptr, argv_len: u64, &out_process: ptr, &out_stdin: ptr, &out_stdout: ptr, &out_stderr: ptr) -> i32\n\
+     @extern sa_std_process_wait(handle: u64, &out_code: ptr) -> i32\n\
+     @extern sa_fs_file_write_all(file: u64, &buf: ptr, len: u64) -> i32\n\
+     @extern sa_std_fs_file_read(file: u64, &buf: ptr, cap: u64, &out_read: ptr) -> i32\n\
+     @extern sa_fs_file_close(file: u64) -> i32\n\
+     @const CATP = utf8:\"/bin/cat\"\n\
+     @const NOPEP = utf8:\"/nonexistent/sa-nope\"\n\
+     @const MSG = utf8:\"hello-bidi\\n\"\n\
+     @chk(v: i64, want: i64) -> i64:\n\
+     L_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    return 1\n\
+     L_N:\n    !ok\n    return 0\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    cnt = 0 as i64\n    argv = alloc 16\n    hp = alloc 8\n    hi = alloc 8\n    ho = alloc 8\n    he = alloc 8\n    buf = alloc 64\n    nr = alloc 8\n    st = alloc 8\n\
+    \    store argv+0, &CATP as ptr\n    store argv+8, 8 as u64\n\
+    \    r = call @sa_std_process_spawn_bidi(&argv, 1, &hp, &hi, &ho, &he)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    inh = load hi+0 as u64\n    outh = load ho+0 as u64\n    errh = load he+0 as u64\n    ph = load hp+0 as u64\n\
+    \    r = call @sa_fs_file_write_all(inh, &MSG, 11)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    !inh\n\
+    \    r = call @sa_fs_file_close(inh)\n    !r\n\
+    \    r = call @sa_std_fs_file_read(outh, &buf, 64, &nr)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    v = load nr+0 as u64\n    c = call @chk(v, 11)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    b0 = load buf+0 as u8\n    c = call @chk(b0, 104)\n    cnt = add cnt, c\n    !c\n    !b0\n\
+    \    b10 = load buf+10 as u8\n    c = call @chk(b10, 10)\n    cnt = add cnt, c\n    !c\n    !b10\n\
+    \    r = call @sa_std_fs_file_read(outh, &buf, 64, &nr)\n    !r\n\
+    \    v = load nr+0 as u64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n    !outh\n\
+    \    r = call @sa_std_process_wait(ph, &st)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n    !ph\n\
+    \    v = load st+0 as i32\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    store argv+0, &NOPEP as ptr\n    store argv+8, 20 as u64\n\
+    \    r = call @sa_std_process_spawn_bidi(&argv, 1, &hp, &hi, &ho, &he)\n\
+    \    c = call @chk(r, 3)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    !errh\n    !argv\n    !hp\n    !hi\n    !ho\n    !he\n    !buf\n    !nr\n    !st\n\
+    \    ok = eq cnt, 10\n    !cnt\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "bidi interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_bidi_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "bidi.s" in
+     let opath = Filename.concat dir "bidi.o" in
+     let bpath = Filename.concat dir "bidi" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "bidi asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "bidi asm" false (Printexc.to_string e))
+
 let test_signal () =
   let src = prelude ^
     "@extern sa_signal_watch(sig: i32) -> i32\n\
@@ -30249,6 +30322,7 @@ let () =
   test_atomic_lowering ();
   test_peephole ();
   test_unix_proc ();
+  test_bidi ();
   test_signal ();
   test_thr_s1 ();
   test_thr_s2 ();

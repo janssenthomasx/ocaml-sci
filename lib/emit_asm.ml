@@ -71936,11 +71936,7 @@ end;
     e "    mov eax, 109";
     e "    syscall";
     e ".Lpsc_pgpar_done:";
-    e "    cmp qword ptr [rsp+24], -1";
-    e "    je .Lpsc_p1";
-    e "    mov rdi, [rsp+24]";
-    e "    mov eax, 3";
-    e "    syscall";
+    (* parent keeps [rsp+24] in_w for procblk+16 (bidi stdin) *)
     e ".Lpsc_p1:";
     e "    cmp qword ptr [rsp+40], -1";
     e "    je .Lpsc_p2";
@@ -71963,9 +71959,7 @@ end;
     e "    mov rdi, [rsp+168]";
     e "    mov eax, 3";
     e "    syscall";
-    e "    mov rdi, [rsp+64]";
-    e "    mov eax, 3";
-    e "    syscall";
+    (* keep [rsp+64] xerr_r open for the exec-fail read below *)
     e "    mov qword ptr [rsp+120], 0";
     e "    mov qword ptr [rsp+128], 0";
     e ".Lpsc_xread:";
@@ -71980,6 +71974,9 @@ end;
     e "    add [rsp+128], rax";
     e "    jmp .Lpsc_xread";
     e ".Lpsc_xdone:";
+    e "    mov rdi, [rsp+64]";
+    e "    mov eax, 3";
+    e "    syscall";
     e "    cmp qword ptr [rsp+128], 0";
     e "    jne .Lpsc_execfail";
     e "    mov r11, 128";
@@ -72030,6 +72027,15 @@ end;
     e "    add rsp, 20000";
     e "    ret";
     e ".Lpsc_execfail:";
+    List.iter
+      (fun off ->
+         e (Printf.sprintf "    cmp qword ptr [rsp+%d], -1" off);
+         e (Printf.sprintf "    je .Lpsc_ef%d" off);
+         e (Printf.sprintf "    mov rdi, [rsp+%d]" off);
+         e "    mov eax, 3";
+         e "    syscall";
+         e (Printf.sprintf ".Lpsc_ef%d:" off))
+      [24; 32; 48];
     e "    mov eax, [rsp+120]";
     e "    neg rax";
     e "    mov [rsp+144], rax";
@@ -72154,9 +72160,21 @@ end;
     e "    cmp rax, 0";
     e "    jl .Lpsc_cfail";
     e ".Lpsc_c7:";
-    e "    cmp qword ptr [rsp+24], -1";
+    (* pre-close wrong ends (in_w/out_r/err_r) even when <=2, so a
+       pre-closed std fd stays closed instead of leaking a pipe end *)
+    List.iter
+      (fun off ->
+         e (Printf.sprintf "    cmp qword ptr [rsp+%d], 0" off);
+         e (Printf.sprintf "    jl .Lpsc_cw%d" off);
+         e (Printf.sprintf "    mov rdi, [rsp+%d]" off);
+         e "    mov eax, 3";
+         e "    syscall";
+         e (Printf.sprintf ".Lpsc_cw%d:" off))
+      [24; 32; 48];
+    (* stdin from in_r [rsp+16], not in_w [rsp+24] *)
+    e "    cmp qword ptr [rsp+16], -1";
     e "    je .Lpsc_c8";
-    e "    mov rdi, [rsp+24]";
+    e "    mov rdi, [rsp+16]";
     e "    xor esi, esi";
     e "    mov eax, 33";
     e "    syscall";
@@ -72181,11 +72199,29 @@ end;
     e "    cmp rax, 0";
     e "    jl .Lpsc_cfail";
     e ".Lpsc_c10:";
+    (* close dup source originals >2 so EOF propagates *)
+    List.iter
+      (fun off ->
+         e (Printf.sprintf "    cmp qword ptr [rsp+%d], 2" off);
+         e (Printf.sprintf "    jle .Lpsc_cc%d" off);
+         e (Printf.sprintf "    mov rdi, [rsp+%d]" off);
+         e "    mov eax, 3";
+         e "    syscall";
+         e (Printf.sprintf ".Lpsc_cc%d:" off))
+      [16; 40; 56];
     e "    mov rdi, [rsp+112]";
     e "    mov rsi, [rsp+88]";
     e "    mov rdx, [rip + sa_envp]";
     e "    call .Lsa_proc_execvp";
     e ".Lpsc_cfail:";
+    (* report errno to parent via xerr_w before exiting *)
+    e "    neg rax";
+    e "    mov [rsp+120], eax";
+    e "    mov rdi, [rsp+168]";
+    e "    lea rsi, [rsp+120]";
+    e "    mov edx, 4";
+    e "    mov eax, 1";
+    e "    syscall";
     e "    mov edi, 127";
     e "    mov eax, 60";
     e "    syscall";
