@@ -170,6 +170,31 @@ type ctx = {
      redefinition of a still-live ptr_add register). *)
   mutable need_cstr_len_helper : bool;
   raw_ptr_add_regs : (string, unit) Hashtbl.t;
+  (* unit 21 S3b L2b: [RAW_ALLOC] ownership.  [alloc] blocks
+     handed to a raw-ptr binding (directly, or through an
+     assigned-output macro) are owned by that binding and
+     must be released when it dies, or the referee leak
+     checker traps [MemoryLeak].  [raw_ptr_alloc_regs]
+     records fresh [RAW_ALLOC] result registers so binding
+     and assignment sites can recognise an alloc-derived
+     value; [raw_ptr_owned] records the binding names that
+     own a block.  Views ([PTR_BYTE_ADD], [VEC_AS_PTR],
+     string/buffer data pointers) never enter either set,
+     and a plain alias copy ([let q = p], macro value
+     temps) does not transfer ownership, so the block is
+     released exactly once, by its original binding.
+     Per function; cleared at each entry. *)
+  raw_ptr_alloc_regs : (string, unit) Hashtbl.t;
+  raw_ptr_owned : (string, unit) Hashtbl.t;
+  (* unit 21 S3b L3b1: modelled JSON handle registers.
+     The sai surface carries JSON node handles as owned
+     [u64] values (copyable integers), while sla user
+     functions declare node parameters [ptr]; a handle
+     register may therefore cast to a raw ptr at a ptr
+     argument position (a fresh capability per cast, the
+     integer source stays copyable), where a general
+     [u64] may not.  Per function; cleared at each entry. *)
+  handle_regs : (string, unit) Hashtbl.t;
   mutable need_print_i64 : bool;
   mutable need_print_u64 : bool;
   mutable need_print_bool : bool;
@@ -225,6 +250,13 @@ type ctx = {
      directly and need no entry).  Reads load through the
      pointer, assignments store through it. *)
   ref_slots : (string, ty) Hashtbl.t;
+  (* unit 21 S3b L4: registers bound by an unannotated,
+     unsuffixed integer-literal [let] (the slot took the
+     i32 default).  A [&i64] argument against such a slot
+     widens it at the call site (the referee infers the
+     literal slot at the wider use type); annotated or
+     suffixed slots keep the strict width check. *)
+  lit_slots : (string, unit) Hashtbl.t;
   (* unit 21 slice S2: pair-pointer operand text -> (ptr, len)
      written back by a pref call argument after the call, for
      string/slice bindings whose env register is the pair
@@ -2363,6 +2395,9 @@ and static_ty ctx env (e : expr) : ty option =
   | Call ("PTR_READ_U8", _) -> Some (Prim Sa_types.U8)
   | Call ("PTR_READ_U64", _) -> Some (Prim Sa_types.U64)
   | Call ("PTR_BYTE_AT", _) -> Some (Prim Sa_types.U8)
+  | Call ("PTR_BYTE_PUT", _) -> Some (Prim Sa_types.I32)
+  | Call ("PTR_WRITE_U64", _) -> Some (Prim Sa_types.I32)
+  | Call ("RAW_ALLOC", _) -> Some Raw_ptr
   | Call ("VEC_AS_PTR", _) -> Some Raw_ptr
   | Call ("va_next_i32", _) -> Some (Prim Sa_types.I32)
   | Call ("va_next_i64", _) -> Some (Prim Sa_types.I64)
@@ -2744,7 +2779,8 @@ let macro_pattern_bindings (pat : pattern) : string list =
   | PSome bs | POk bs | PErr bs -> bs
   | PWildcard | PNone -> []
 
-let macro_classify_params (is_macro : string -> bool) (m : macro_decl)
+let macro_classify_params (macros : (string, macro_decl) Hashtbl.t)
+    (nested_is_place : string -> string -> bool) (m : macro_decl)
     : (string * macro_param_class) list =
   let place = Hashtbl.create 8 in
   let params = List.map (fun p -> p.mpname) m.mparams in
@@ -2793,13 +2829,38 @@ let macro_classify_params (is_macro : string -> bool) (m : macro_decl)
          | None -> ());
         walk_expr shadowed inner
     | Call (name, args) ->
-        if is_macro name then
-          List.iter
-            (fun a ->
-               match a.edesc with
-               | Ident n -> mark_place shadowed n
-               | _ -> ())
-            args;
+        (match Hashtbl.find_opt macros name with
+         | Some inner ->
+             let offset =
+               match macro_call_offset inner (List.length args) with
+               | Some o -> o
+               | None -> 0
+             in
+             let iparams =
+               match offset with
+               | 0 -> inner.mparams
+               | _ -> (match inner.mparams with _ :: r -> r | [] -> [])
+             in
+             (* Forwarding needs a place only when the nested
+                parameter is itself a place parameter (unit 21
+                S3b L2): a parameter forwarded solely to value
+                positions substitutes a once-evaluated temp, so
+                literal arguments stay legal at the outer call.
+                Lengths can differ on an arity error, which
+                the nested call reports itself; pair up to
+                the shorter side. *)
+             let rec pair args iparams =
+               match (args, iparams) with
+               | a :: arest, (ip : macro_param) :: irest ->
+                   if nested_is_place name ip.mpname then
+                     (match macro_root_ident a with
+                      | Some n -> mark_place shadowed n
+                      | None -> ());
+                   pair arest irest
+               | _ -> ()
+             in
+             pair args iparams
+         | None -> ());
         List.iter (walk_expr shadowed) args
     | Method_call (recv, _, args) ->
         (* A method receiver is a place: mutating methods
@@ -2861,6 +2922,56 @@ let macro_classify_params (is_macro : string -> bool) (m : macro_decl)
          if Hashtbl.mem place p.mpname then Macro_place
          else Macro_value ))
     m.mparams
+
+(* Place classes for every macro, by fixpoint (unit 21 S3b
+   L2): a parameter is a place parameter when the body
+   assigns it, borrows or derefs through it, uses it as a
+   method receiver, or forwards it to a place parameter of
+   a nested macro.  A parameter forwarded only to value
+   parameters keeps the value class, so a literal argument
+   remains legal at the outer call.  The iteration is
+   monotone (places only accumulate), so it terminates;
+   recursive macros settle at the least fixpoint. *)
+let macro_place_classes (macros : (string, macro_decl) Hashtbl.t)
+    : (string, (string * macro_param_class) list) Hashtbl.t =
+  let sets = Hashtbl.create 16 in
+  Hashtbl.iter
+    (fun name _ -> Hashtbl.replace sets name (Hashtbl.create 8))
+    macros;
+  let nested_is_place mname pname =
+    match Hashtbl.find_opt sets mname with
+    | Some s -> Hashtbl.mem s pname
+    | None -> false
+  in
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    Hashtbl.iter
+      (fun name (m : macro_decl) ->
+         let classes = macro_classify_params macros nested_is_place m in
+         let s = Hashtbl.find sets name in
+         List.iter
+           (fun (pname, cls) ->
+              if cls = Macro_place && not (Hashtbl.mem s pname) then begin
+                Hashtbl.replace s pname ();
+                changed := true
+              end)
+           classes)
+      macros
+  done;
+  let table = Hashtbl.create 16 in
+  Hashtbl.iter
+    (fun name (m : macro_decl) ->
+       let s = Hashtbl.find sets name in
+       Hashtbl.replace table name
+         (List.map
+            (fun (p : macro_param) ->
+               ( p.mpname,
+                 if Hashtbl.mem s p.mpname then Macro_place
+                 else Macro_value ))
+            m.mparams))
+    macros;
+  table
 
 (* Conditional-consume analysis (unit 21 S3a L5): a macro
    parameter consumed on some but not all paths through the
@@ -4265,6 +4376,9 @@ and release_box_base ctx base elem =
 
 and release_owned_locals ctx env ~except =
   let seen = ref [] in
+  (* One release per register per call: shadowed or aliased
+     entries for the same register must not double-release. *)
+  let released_regs = Hashtbl.create 8 in
   List.iter
     (fun (name, (reg, ty, _pinned)) ->
        if List.mem name !seen then ()
@@ -4281,9 +4395,31 @@ and release_owned_locals ctx env ~except =
            | Box_ty elem | Refcell_ty elem ->
                release_box_base ctx reg elem
            | Struct_ty _ | Array_ty _ -> release_at ctx reg ty
+           | Raw_ptr ->
+               (* unit 21 S3b L2b: a raw-ptr binding that owns
+                  a [RAW_ALLOC] block releases it here; view
+                  bindings never enter [raw_ptr_owned]. *)
+               if Hashtbl.mem ctx.raw_ptr_owned name
+                  && not (Hashtbl.mem released_regs reg)
+               then begin
+                 Hashtbl.replace released_regs reg ();
+                 emit ctx (Printf.sprintf "!%s" reg)
+               end
            | _ -> ()
        end)
     env
+
+(* Whether [value], lowered to [opnd], carries a fresh
+   [RAW_ALLOC] block (unit 21 S3b L2b).  A plain place read
+   ([Ident]/[Field]/[Index]) is an alias copy: ownership
+   stays with the source binding, so it never counts here. *)
+and raw_ptr_alloc_derived ctx (value : expr) opnd =
+  match value.edesc with
+  | Ident _ | Field _ | Index _ -> false
+  | _ -> (
+      match opnd with
+      | Reg r -> Hashtbl.mem ctx.raw_ptr_alloc_regs r
+      | Imm _ -> false)
 
 and expr_root_name (e : expr) : string list =
   match e.edesc with
@@ -5951,10 +6087,56 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
   | Ident name ->
       let (reg, ty, _pinned) = lookup_env inner.espan env name in
       if ty <> p.pty then
-        err inner.espan
-          (Printf.sprintf
-             "argument for '%s' has type &%s, expected &%s" p.pname
-             (ty_name ty) (ty_name p.pty));
+        (match (ty, p.pty) with
+         | Prim pf, Prim pt
+           when is_integer_ty pf && is_integer_ty pt
+                && is_signed_ty pf = is_signed_ty pt
+                && elem_stride pt > elem_stride pf
+                && Hashtbl.mem ctx.lit_slots reg ->
+             (* Literal slot widening (unit 21 S3b L4): an
+                unannotated integer-literal binding took the
+                i32 default, but the referee infers the slot
+                at the wider [&] use type ([let value = 0]
+                taken by [&i64]).  Mirror the dereference
+                widening: a widened slot seeded from the
+                binding, written back truncated after the
+                call.  Annotated or suffixed slots never
+                reach here and keep the strict error. *)
+             let wide =
+               coerce ctx inner.espan (Reg reg) (Prim pf) (Prim pt)
+             in
+             let slot = fresh_reg ctx in
+             emit ctx (Printf.sprintf "%s = stack_alloc 8" slot);
+             emit ctx
+               (Printf.sprintf "store %s+0, %s as %s" slot
+                  (operand_text wide) (prim_name pt));
+             ctx.pending_writebacks <-
+               (fun () ->
+                  let v = fresh_reg ctx in
+                  emit ctx
+                    (Printf.sprintf "%s = load %s+0 as %s" v slot
+                       (prim_name pt));
+                  let back =
+                    coerce ctx inner.espan (Reg v) (Prim pt)
+                      (Prim pf)
+                  in
+                  let cv = copy_operand ctx inner.espan back pf in
+                  match cv with
+                  | Imm txt ->
+                      emit ctx
+                        (Printf.sprintf "%s = %s as %s" reg txt
+                           (prim_name pf))
+                  | Reg r ->
+                      if r <> reg then
+                        emit ctx (Printf.sprintf "%s = %s" reg r))
+               :: ctx.pending_writebacks;
+             slot
+         | _ ->
+             err inner.espan
+               (Printf.sprintf
+                  "argument for '%s' has type &%s, expected &%s"
+                  p.pname (ty_name ty) (ty_name p.pty)))
+      else
       (* A [&] parameter passed onward already travels as the
          address the callee expects (slot pointer or home);
          forward it unchanged instead of wrapping it in a
@@ -8928,9 +9110,22 @@ and lower_arg ctx env (p : param) arg : string list =
      match arg.edesc with
      | Ident _ | Field _ -> ()
      | _ ->
-         err arg.espan
-           "borrow argument must be a place (a variable or \
-            field path) in sla unit 11");
+         (* A consuming scalar/raw-ptr borrow parameter
+            travels by value (unit 21 S3b L3b1), so a
+            value move such as [^0] (the null handle) or
+            [^cell[i]] needs no caller home; aggregate
+            borrow parameters still require a place (a
+            variable or field path, not an index). *)
+         (match p.pty with
+          | Prim Sa_types.Ptr ->
+              err arg.espan
+                "borrow argument must be a place (a variable or \
+                 field path) in sla unit 11"
+          | Prim _ | Raw_ptr -> ()
+          | _ ->
+              err arg.espan
+                "borrow argument must be a place (a variable or \
+                 field path) in sla unit 11"));
   (if p.pborrow then
      match place_of_expr arg with
      | Some place -> check_place_read ctx arg.espan place
@@ -9072,11 +9267,19 @@ and lower_arg ctx env (p : param) arg : string list =
                 expected drops its capability at the same width
                 (the wrap surfaces carry buffer handles as
                 [ptr] fields over [u64] extern handles).  The
-                drop is an explicit SA cast: a capability
-                register passed as a plain value traps. *)
+                drop casts a [ptr_add] view of the source, so
+                the cast consumes only the view and the source
+                capability stays live for later uses (unit 21
+                S3b L3b1: a [ptr] node parameter feeds several
+                handle calls); a capability register passed as
+                a plain value traps, and a cast of a borrow is
+                not SA syntax. *)
+             let (base, mat) = ptr_reg_of ctx opnd in
+             let view = fresh_reg ctx in
+             emit ctx (Printf.sprintf "%s = ptr_add %s, 0" view base);
              let r = fresh_reg ctx in
-             emit ctx
-               (Printf.sprintf "%s = %s as u64" r (operand_text opnd));
+             emit ctx (Printf.sprintf "%s = %s as u64" r view);
+             if mat then emit ctx (Printf.sprintf "!%s" base);
              [ operand_text
                  (coerce ctx arg.espan (Reg r) (Prim Sa_types.U64) p.pty) ]
          | _ ->
@@ -11169,6 +11372,27 @@ and ptr_reg_of ctx (opnd : operand) : string * bool =
       (t, true)
 
 and lower_raw_ptr_arg ctx env (a : expr) : operand =
+  (* A [&] parameter (or a [&place] value) over an integer
+     pointee used as a raw byte base (unit 21 S3b L3b1):
+     the SA register already holds the slot address, which
+     is the buffer base the byte primitives address. *)
+  let ref_base =
+    match a.edesc with
+    | Ident name when Hashtbl.mem ctx.ref_params name ->
+        let (addr, pointee) = ref_value_addr ctx env a in
+        (match pointee with
+         | Prim t when is_integer_ty t -> Some (Reg addr)
+         | _ -> None)
+    | Ref place ->
+        let (addr, pointee) = ref_value_addr ctx env place in
+        (match pointee with
+         | Prim t when is_integer_ty t -> Some (Reg addr)
+         | _ -> None)
+    | _ -> None
+  in
+  match ref_base with
+  | Some opnd -> opnd
+  | None ->
   let (opnd, ty) = lower_expr ctx env ~expected:(Some Raw_ptr) a in
   match ty with
   | Raw_ptr -> opnd
@@ -11176,6 +11400,18 @@ and lower_raw_ptr_arg ctx env (a : expr) : operand =
       let (text, _len) = string_operand ctx env a in
       if String.length text > 0 && text.[0] = '&' then Imm text
       else Reg text
+  | Prim Sa_types.U64 ->
+      (* A modelled JSON node handle (unit 21 S3b L3b1)
+         casts to a fresh raw ptr capability; the u64
+         source stays copyable for later handle uses. *)
+      (match opnd with
+       | Reg r when Hashtbl.mem ctx.handle_regs r ->
+           let nr = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = %s as ptr" nr r);
+           Reg nr
+       | _ ->
+           err a.espan
+             (Printf.sprintf "expected a raw ptr, got %s" (ty_name ty)))
   | _ ->
       err a.espan
         (Printf.sprintf "expected a raw ptr, got %s" (ty_name ty))
@@ -11410,6 +11646,79 @@ and lower_call ctx env ~expected (e : expr) name args =
          if mat then emit ctx (Printf.sprintf "!%s" base);
          (Reg r, Prim Sa_types.U8)
      | _ -> err e.espan "PTR_BYTE_AT takes exactly two arguments")
+  end else if name = "PTR_BYTE_PUT" then begin
+    (* Store counterpart of [PTR_BYTE_AT] (unit 21 slice
+       S3b): the SA [SLA_BYTE_PUT] macro body is [ptr_add] +
+       [store u8] + release of the address temp; the release
+       is load-bearing at loop back-edges (the SAB phistate
+       regression), so it is emitted here exactly like
+       [PTR_BYTE_AT]'s.  Yields a dummy [i32] 0 for statement
+       position. *)
+    (match args with
+     | [ p; n; v ] ->
+         let popnd = lower_raw_ptr_arg ctx env p in
+         let (nopnd, nty) =
+           lower_expr ctx env ~expected:(Some (Prim Sa_types.U64)) n
+         in
+         let nopnd = coerce ctx n.espan nopnd nty (Prim Sa_types.U64) in
+         let (vopnd, vty) =
+           lower_expr ctx env ~expected:(Some (Prim Sa_types.U8)) v
+         in
+         let vopnd = coerce ctx v.espan vopnd vty (Prim Sa_types.U8) in
+         let vopnd = wrap ctx v.espan vopnd Sa_types.U8 in
+         let (base, mat) = ptr_reg_of ctx popnd in
+         let t = fresh_reg ctx in
+         emit ctx
+           (Printf.sprintf "%s = ptr_add %s, %s" t base
+              (operand_text nopnd));
+         emit ctx
+           (Printf.sprintf "store %s+0, %s as u8" t (operand_text vopnd));
+         emit ctx (Printf.sprintf "!%s" t);
+         if mat then emit ctx (Printf.sprintf "!%s" base);
+         let r = fresh_reg ctx in
+         emit ctx (Printf.sprintf "%s = 0" r);
+         (Reg r, Prim Sa_types.I32)
+     | _ -> err e.espan "PTR_BYTE_PUT takes exactly three arguments")
+  end else if name = "PTR_WRITE_U64" then begin
+    (* Store counterpart of [PTR_READ_U64] (unit 21 slice
+       S3b): [store u64] at the raw ptr, releasing a
+       [ptr_add] base register like the read side. *)
+    (match args with
+     | [ p; v ] ->
+         let popnd = lower_raw_ptr_arg ctx env p in
+         let (vopnd, vty) =
+           lower_expr ctx env ~expected:(Some (Prim Sa_types.U64)) v
+         in
+         let vopnd = coerce ctx v.espan vopnd vty (Prim Sa_types.U64) in
+         let (base, mat) = ptr_reg_of ctx popnd in
+         emit ctx
+           (Printf.sprintf "store %s+0, %s as u64" base
+              (operand_text vopnd));
+         if Hashtbl.mem ctx.raw_ptr_add_regs base then begin
+           emit ctx (Printf.sprintf "!%s" base);
+           Hashtbl.remove ctx.raw_ptr_add_regs base
+         end else if mat then emit ctx (Printf.sprintf "!%s" base);
+         let r = fresh_reg ctx in
+         emit ctx (Printf.sprintf "%s = 0" r);
+         (Reg r, Prim Sa_types.I32)
+     | _ -> err e.espan "PTR_WRITE_U64 takes exactly two arguments")
+  end else if name = "RAW_ALLOC" then begin
+    (* SA [alloc] over a byte count (unit 21 slice S3b): the
+       modelled [SLA_BUF_ALLOC] / assigned-ptr-new macros
+       allocate untyped blocks whose ownership passes to the
+       binding the result is stored into, like a Box base. *)
+    (match args with
+     | [ n ] ->
+         let (nopnd, nty) =
+           lower_expr ctx env ~expected:(Some (Prim Sa_types.U64)) n
+         in
+         let nopnd = coerce ctx n.espan nopnd nty (Prim Sa_types.U64) in
+         let r = fresh_reg ctx in
+         emit ctx
+           (Printf.sprintf "%s = alloc %s" r (operand_text nopnd));
+         Hashtbl.replace ctx.raw_ptr_alloc_regs r ();
+         (Reg r, Raw_ptr)
+     | _ -> err e.espan "RAW_ALLOC takes exactly one argument")
   end else if name = "VEC_AS_PTR" then begin
     (match args with
      | [ v ] ->
@@ -11648,7 +11957,13 @@ and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
          states
    | None -> ());
   let classes =
-    macro_classify_params (fun n -> Hashtbl.mem ctx.macros n) m
+    match Hashtbl.find_opt (macro_place_classes ctx.macros) m.mname with
+    | Some cs -> cs
+    | None ->
+        (* Not in the macro table: fall back to the
+           conservative classification (every nested
+           parameter counts as a place). *)
+        macro_classify_params ctx.macros (fun _ _ -> true) m
   in
   let fresh name =
     ctx.macro_counter <- ctx.macro_counter + 1;
@@ -11664,13 +11979,20 @@ and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
                match arg.edesc with
                | Borrow inner | Ref inner -> inner
                | Ident _ | Field _ | Index _ -> arg
+               | Deref _ -> arg
+               (* A dereference is a place (unit 21 S3b L4):
+                  [*boxed] / [**nested] / [*ptr] forwarded to
+                  a modelled macro's [&%value] body resolves
+                  through [ref_place_addr]'s dereference
+                  branch to the pointee storage. *)
                | _ ->
                    err arg.espan
                      (Printf.sprintf
                         "macro '%s' parameter '%s' is assigned \
                          or forwarded in the macro body and \
                          needs a place argument (a variable, \
-                         field, or index) in sla unit 21"
+                         field, index, or dereference) in sla \
+                         unit 21"
                         m.mname p.mpname)
              in
              (match p.mpty with
@@ -11689,9 +12011,45 @@ and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
              (p.mpname, Macro_subst_place place)
          | Macro_value ->
              let tmp = fresh p.mpname in
-             temp_lets :=
-               { sdesc = Let (tmp, p.mpty, arg); sspan = arg.espan }
-               :: !temp_lets;
+             (* A [&] argument over an integer pointee (a
+                [&] parameter passed onward, or a [&place]
+                value) binds the temp as a ref alias instead
+                of a value copy (unit 21 S3b L3b1): the
+                body's raw-ptr primitives address through
+                the slot, where a value copy would load the
+                pointee byte and lose the buffer base.  A
+                value parameter is never assigned in the
+                body (assignment classifies it a place), so
+                the alias only ever reads through. *)
+             let ref_alias =
+               match arg.edesc with
+               | Ident name when Hashtbl.mem ctx.ref_params name ->
+                   (match static_ty ctx env arg with
+                    | Some (Prim t) when is_integer_ty t ->
+                        Some (Prim t)
+                    | _ -> None)
+               | Ref _ ->
+                   (match static_ty ctx env arg with
+                    | Some (Ref_ty (Prim t)) when is_integer_ty t ->
+                        Some (Prim t)
+                    | _ -> None)
+               | _ -> None
+             in
+             (match ref_alias with
+              | Some pointee ->
+                  let value =
+                    match arg.edesc with
+                    | Ref _ -> arg
+                    | _ -> { edesc = Ref arg; espan = arg.espan }
+                  in
+                  temp_lets :=
+                    { sdesc = Let (tmp, Some (Ref_ty pointee), value);
+                      sspan = arg.espan }
+                    :: !temp_lets
+              | None ->
+                  temp_lets :=
+                    { sdesc = Let (tmp, p.mpty, arg); sspan = arg.espan }
+                    :: !temp_lets);
              (p.mpname, Macro_subst_ident tmp))
       (match offset with
        | 0 -> m.mparams
@@ -11702,18 +12060,29 @@ and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
      slot.  The temp is declared (with a scalar default the
      body's first store overwrites) before the expansion
      block so it stays readable after the block lowers; a
-     non-scalar declared output is a later slice and rejects
-     loudly here. *)
+     [ptr] output (string pair or raw address) binds a
+     slot registered in [ref_slots], so the body's
+     assignment writes through the slot and the final read
+     loads it back (unit 21 S3b L3a2: a plain string
+     binding rebinds instead of writing through, and the
+     expansion block's environment is discarded, so a
+     rebind would lose the body's value).  Any other
+     non-scalar declared output is a later slice and
+     rejects loudly here. *)
   let (output_tmp, subst) =
     match expr_output with
     | None -> (None, subst)
     | Some (first, declared) ->
-        let default_expr =
+        let kind =
           let mk edesc = { edesc; espan = e.espan } in
           match declared with
-          | Prim Sa_types.I1 -> mk (Bool_lit false)
-          | Prim (Sa_types.F32 | Sa_types.F64) -> mk (Float_lit 0.0)
-          | Prim p when is_integer_ty p -> mk (Int_lit ("0", Some p))
+          | Prim Sa_types.I1 -> `Let (mk (Bool_lit false))
+          | Prim (Sa_types.F32 | Sa_types.F64) ->
+              `Let (mk (Float_lit 0.0))
+          | Prim p when is_integer_ty p ->
+              `Let (mk (Int_lit ("0", Some p)))
+          | Prim Sa_types.Ptr -> `Slot 16
+          | Raw_ptr -> `Slot 8
           | _ ->
               err e.espan
                 (Printf.sprintf
@@ -11724,7 +12093,7 @@ and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
                    m.mname first.mpname (ty_name declared))
         in
         let tmp = fresh first.mpname in
-        ( Some (tmp, declared, default_expr),
+        ( Some (tmp, declared, kind),
           ( first.mpname,
             Macro_subst_place { edesc = Ident tmp; espan = e.espan } )
           :: subst )
@@ -11742,13 +12111,31 @@ and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
   let env =
     match output_tmp with
     | None -> env
-    | Some (tmp, declared, default_expr) ->
+    | Some (tmp, declared, `Let default_expr) ->
         let (env', _) =
           lower_stmt ctx env
             { sdesc = Let (tmp, Some declared, default_expr);
               sspan = e.espan }
         in
         env'
+    | Some (tmp, declared, `Slot size) ->
+        (* Seed the slot with the null/empty value the body's
+           first store overwrites, exactly like a [&]
+           parameter's caller slot: a [ptr] (string pair)
+           output gets the empty pair, a raw [ptr] output
+           the null address. *)
+        let slot = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = stack_alloc %d" slot size);
+        (match declared with
+         | Prim Sa_types.Ptr ->
+             emit ctx
+               (Printf.sprintf "store %s+0, %s as ptr" slot
+                  (string_const ctx ""));
+             emit ctx (Printf.sprintf "store %s+8, 0 as u64" slot)
+         | _ -> emit ctx (Printf.sprintf "store %s+0, 0 as ptr" slot));
+        Hashtbl.replace ctx.ref_slots slot declared;
+        clear_place ctx tmp;
+        (tmp, (slot, declared, true)) :: env
   in
   (try ignore (lower_stmt ctx env expansion)
    with exn ->
@@ -11764,6 +12151,13 @@ and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
          lower_expr ctx env ~expected:(Some declared)
            { edesc = Ident tmp; espan = e.espan }
        in
+       (* Modelled JSON node handles (unit 21 S3b L3b1):
+          record the output register so a later ptr
+          argument position may cast the handle. *)
+       (match (m.mname, opnd) with
+        | ("JSON_PARSE" | "SLA_JSON_OBJECT_GET"), Reg r ->
+            Hashtbl.replace ctx.handle_regs r ()
+        | _ -> ());
        (opnd, declared))
 
 and lower_binary ctx env ~expected (e : expr) op a b =
@@ -11901,6 +12295,32 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
         (Printf.sprintf "%s = %s %s, %s" r
            (match op with Eq -> "eq" | _ -> "ne")
            (operand_text oa) (operand_text ob));
+      (Reg r, Prim Sa_types.I1)
+  | Eq | Ne
+    when (match (static_ty ctx env a, static_ty ctx env b) with
+          | Some Raw_ptr, Some (Prim Sa_types.Ptr) ->
+              (match b.edesc with String_lit _ -> true | _ -> false)
+          | Some (Prim Sa_types.Ptr), Some Raw_ptr ->
+              (match a.edesc with String_lit _ -> true | _ -> false)
+          | _ -> false) ->
+      (* Raw ptr vs string literal (unit 21 S3b L3b2): the
+         modelled ptr surface compares a C string against a
+         literal (the empty literal is the empty check), so
+         this is a content comparison through [__sla_str_cmp]
+         with the raw ptr read as a C string, not address
+         equality and not a general string/non-string widening
+         (non-literal string operands keep the error below). *)
+      ctx.need_str_cmp_helper <- true;
+      let (ta, la) = string_operand ctx env a in
+      let (tb, lb) = string_operand ctx env b in
+      let c = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = call @__sla_str_cmp(%s, %s, %s, %s)" c
+           (borrow_text ta) la (borrow_text tb) lb);
+      let r = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = %s %s, 0" r
+           (match op with Eq -> "eq" | _ -> "ne") c);
       (Reg r, Prim Sa_types.I1)
   | Eq | Ne
     when (match (static_ty ctx env a, static_ty ctx env b) with
@@ -14229,7 +14649,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
        | Raw_ptr ->
            (* Raw ptr binding: the env reg is the ptr operand
               text itself (a const, a ptr_add result, a field
-              load); non-owning, no move tracking. *)
+              load); views are non-owning, but a binding fed
+              a fresh [RAW_ALLOC] block owns it (unit 21
+              S3b L2b) and releases it when it dies. *)
+           if raw_ptr_alloc_derived ctx value opnd then
+             Hashtbl.replace ctx.raw_ptr_owned name ();
            ((name, (operand_text opnd, ty, false)) :: env, false)
        | Prim t ->
            ctx.reg_counter <- ctx.reg_counter + 1;
@@ -14240,6 +14664,21 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                 emit ctx (Printf.sprintf "%s = %s as %s" reg txt (prim_name t))
             | Reg r ->
                 if r <> reg then emit ctx (Printf.sprintf "%s = %s" reg r));
+           (* Modelled JSON handle provenance follows the
+              copy (unit 21 S3b L3b1). *)
+           (match opnd with
+            | Reg r when Hashtbl.mem ctx.handle_regs r ->
+                Hashtbl.replace ctx.handle_regs reg ()
+            | _ -> ());
+           (* Unit 21 S3b L4: an unannotated, unsuffixed
+              integer-literal binding took the i32 default;
+              mark its slot so a wider [&] parameter can
+              widen it at the call site. *)
+           (match (ann, value.edesc) with
+            | None, Int_lit (_, None)
+            | None, Unary (Neg, { edesc = Int_lit (_, None); _ }) ->
+                Hashtbl.replace ctx.lit_slots reg ()
+            | _ -> ());
            ((name, (reg, ty, false)) :: env, false))
   | Place_assign (place, compound, value) ->
       (* unit 21 S3a (muse 65086): a write to a place that
@@ -14754,15 +15193,33 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                            else Reg text
                        | _ -> lower_raw_ptr_arg ctx env value
                      in
+                     (* unit 21 S3b L2b: overwriting a binding
+                        that owns a [RAW_ALLOC] block releases
+                        the old block first, unless the new
+                        value is derived from the binding
+                        itself (a self ptr_add keeps the block
+                        live under the new register).  A fresh
+                        alloc value makes the binding the
+                        owner; any other value ends ownership. *)
+                     let text = operand_text opnd in
+                     let self_derived =
+                       expr_root_name value = [ name ]
+                     in
+                     if (not self_derived)
+                        && Hashtbl.mem ctx.raw_ptr_owned name
+                        && text <> old_reg
+                     then emit ctx (Printf.sprintf "!%s" old_reg);
+                     if raw_ptr_alloc_derived ctx value opnd then
+                       Hashtbl.replace ctx.raw_ptr_owned name ()
+                     else if not self_derived then
+                       Hashtbl.remove ctx.raw_ptr_owned name;
                      if pinned then begin
-                       let text = operand_text opnd in
                        if text <> old_reg then
                          emit ctx
                            (Printf.sprintf "%s = %s" old_reg text);
                        (env, false)
                      end else
-                       ((name, (operand_text opnd, ty, false)) :: env,
-                        false)
+                       ((name, (text, ty, false)) :: env, false)
                  | Prim t ->
                      let (opnd, vty) =
                        lower_expr ctx env ~expected:(Some ty) value
@@ -15210,6 +15667,10 @@ let lower_func ctx (f : func_decl) =
   Hashtbl.clear ctx.str_moved;
   (* Unit 19: field-place move and loop state are per function. *)
   Hashtbl.clear ctx.place_moved;
+  (* Unit 21 S3b L2b: raw-ptr alloc ownership is per function. *)
+  Hashtbl.clear ctx.raw_ptr_alloc_regs;
+  Hashtbl.clear ctx.raw_ptr_owned;
+  Hashtbl.clear ctx.handle_regs;
   ctx.in_return <- false;
   ctx.loop_frames <- [];
   (* Redeclaration (unit 18): a parameter name may occur only
@@ -15756,6 +16217,9 @@ let lower_test ctx (t : test_decl) =
      as a pointer). *)
   Hashtbl.clear ctx.str_moved;
   Hashtbl.clear ctx.place_moved;
+  Hashtbl.clear ctx.raw_ptr_alloc_regs;
+  Hashtbl.clear ctx.raw_ptr_owned;
+  Hashtbl.clear ctx.handle_regs;
   ctx.in_return <- false;
   ctx.loop_frames <- [];
   Hashtbl.clear ctx.borrow_params;
@@ -15929,6 +16393,9 @@ let lower_program (prog : program) : string =
       need_str_cmp_helper = false;
       need_cstr_len_helper = false;
       raw_ptr_add_regs = Hashtbl.create 16;
+      raw_ptr_alloc_regs = Hashtbl.create 16;
+      handle_regs = Hashtbl.create 16;
+      raw_ptr_owned = Hashtbl.create 16;
       need_print_i64 = false; need_print_u64 = false;
       need_print_bool = false; need_str_build = false;
       need_fmt_f64 = false; loops = [];
@@ -15939,6 +16406,7 @@ let lower_program (prog : program) : string =
       borrow_write_stack = [];
       fn_params = Hashtbl.create 8;
       ref_slots = Hashtbl.create 8;
+      lit_slots = Hashtbl.create 16;
       pair_writeback = Hashtbl.create 8;
       slice_homes = Hashtbl.create 8;
       pending_writebacks = []; pending_miss = [];

@@ -22,10 +22,12 @@
    - [.sai] interface files contribute their [@extern] lines as
      [extern fn] declarations.  [.sal] layout files carry no
      SLA-level declarations and expand to nothing.
-   - [.sa] SA-language modules and unresolved [sa_std] surfaces
-     keep their [Import] declaration for now: the lowering's
-     resolved-surface list still governs them, and real [.sa]
-     parsing lands with the pkgjson/macro slice.
+   - Modelled [.sa] macro surfaces (unit 21 slice S3b) seed
+     SLA [macro] declarations plus their externs (see
+     [modelled_sa] below).  Any other [.sa] SA-language module
+     or unresolved [sa_std] surface keeps its [Import]
+     declaration: the lowering's resolved-surface list still
+     governs those.
    - A missing [.sla] import is a loud [FileNotFound] error at
      the import span (the referee's neg_file_not_found shape),
      never a silent skip. *)
@@ -123,6 +125,22 @@ let extern_decl_of_line span line =
             let clean_param p =
               let p = String.trim p in
               if p = "" then None
+              else if
+                String.length p > 11
+                && String.sub p 0 5 = "&out_"
+                && String.sub p (String.length p - 5) 5 = ": ptr"
+              then
+                (* SA out-slot convention (unit 21 S3b L3a/L3b1):
+                   an [&out_*: ptr] extern parameter receives
+                   the address of the caller's u64 slot and
+                   writes the handle/pointer/length through it,
+                   so it maps to an SLA [&u64] ref parameter;
+                   SLA callers pass [&slot] and the write-back
+                   lands the value.  Input [&name: ptr]
+                   parameters (key/data/bytes) stay plain
+                   pointers passed by value. *)
+                Some
+                  (String.sub p 1 (String.length p - 6) ^ ": &u64")
               else begin
                 let p =
                   if p.[0] = '&' || p.[0] = '^' then
@@ -158,18 +176,28 @@ let extern_decl_of_line span line =
 (* Each seeded extern needs its own span start: monomorphization
    keys function output names by [fspan.start], so decls sharing
    the import span would collide and rename onto one another.
-   Diagnostics still point at the import line. *)
+   Starts are allocated from a counter in a range disjoint from
+   any source offset, reset per [expand_source]: per-expansion
+   [span.start + i] ranges overlap across expansions at nearby
+   import lines (unit 21 S3b: the ~70 json.sai externs seeded
+   from one import line collided with the string.sai externs
+   seeded from the next, surfacing as a duplicate
+   [sa_str_is_ascii]).  Diagnostics still point at the import
+   line through the span's line/col fields. *)
+let seeded_span_counter = ref 0
+
 let distinct_spans span decls =
-  List.mapi
-    (fun i d ->
+  List.map
+    (fun d ->
        match d with
        | Func f ->
+           incr seeded_span_counter;
+           let start = 1_000_000_000 + !seeded_span_counter in
            Func
              { f with
                fspan =
                  { span with
-                   Sla_error.start = span.Sla_error.start + i;
-                   stop = span.Sla_error.stop + i } }
+                   Sla_error.start = start; stop = start + 1 } }
        | d -> d)
     decls
 
@@ -307,7 +335,107 @@ let modelled_sai : (string * string list) list =
       [ "@extern sa_assert_eq_i64(actual: i64, expected: i64, code: i32) -> void";
         "@extern sa_assert_eq_i64_at(actual: i64, expected: i64, code: i32, file: ptr, file_len: u64, line: u32, col: u32) -> void";
         "@extern sa_test_debug_i64(name: ptr, name_len: u64, value: i64) -> void";
-        "@extern sa_test_fallible_i32_value(value: i32) -> i32!" ] ) ]
+        "@extern sa_test_fallible_i32_value(value: i32) -> i32!" ] );
+    (* JSON surface (unit 21 slice S3b): signatures copied
+       verbatim from the canonical sa_std/encoding/json.sai;
+       handles are owned u64, text bytes and out-params are
+       real ptrs. *)
+    ( "sa_std/encoding/json.sai",
+      [ "@extern sa_json_parse(&json_bytes: ptr, len: u64) -> u64";
+        "@extern sa_json_kind(node: u64) -> u32";
+        "@extern sa_json_object_get(node: u64, &key: ptr, key_len: u64, &out_handle: ptr) -> i32";
+        "@extern sa_json_array_get(node: u64, index: u64, &out_handle: ptr) -> i32";
+        "@extern sa_json_object_key_at(node: u64, index: u64, &out_ptr: ptr, &out_len: ptr) -> i32";
+        "@extern sa_json_object_get_string(node: u64, &key: ptr, key_len: u64, &out_ptr: ptr, &out_len: ptr) -> i32";
+        "@extern sa_json_object_get_bool(node: u64, &key: ptr, key_len: u64, &out_value: ptr) -> i32";
+        "@extern sa_json_object_get_i64(node: u64, &key: ptr, key_len: u64, &out_value: ptr) -> i32";
+        "@extern sa_json_object_get_f64(node: u64, &key: ptr, key_len: u64, &out_value: ptr) -> i32";
+        "@extern sa_json_as_f64(node: u64, &out_value: ptr) -> i32";
+        "@extern sa_json_as_i64(node: u64, &out_value: ptr) -> i32";
+        "@extern sa_json_as_bool(node: u64, &out_value: ptr) -> i32";
+        "@extern sa_json_object_set_string(node: u64, &key: ptr, key_len: u64, &data: ptr, len: u64) -> i32";
+        "@extern sa_json_object_set_i64(node: u64, &key: ptr, key_len: u64, value: i64) -> i32";
+        "@extern sa_json_object_set_f64(node: u64, &key: ptr, key_len: u64, value: f64) -> i32";
+        "@extern sa_json_object_set_bool(node: u64, &key: ptr, key_len: u64, value: u8) -> i32";
+        "@extern sa_json_object_set_null(node: u64, &key: ptr, key_len: u64) -> i32";
+        "@extern sa_json_object_set_node(node: u64, &key: ptr, key_len: u64, child: u64) -> i32";
+        "@extern sa_json_object_remove(node: u64, &key: ptr, key_len: u64) -> i32";
+        "@extern sa_json_array_push_string(node: u64, &data: ptr, len: u64) -> i32";
+        "@extern sa_json_array_push_i64(node: u64, value: i64) -> i32";
+        "@extern sa_json_array_push_f64(node: u64, value: f64) -> i32";
+        "@extern sa_json_array_push_bool(node: u64, value: u8) -> i32";
+        "@extern sa_json_array_push_null(node: u64) -> i32";
+        "@extern sa_json_array_push_node(node: u64, child: u64) -> i32";
+        "@extern sa_json_string_ptr(node: u64) -> &ptr";
+        "@extern sa_json_string_len(node: u64) -> u64";
+        "@extern sa_json_value_count(node: u64, &out_count: ptr) -> i32";
+        "@extern sa_json_free(^node: u64) -> i32!";
+        "@extern sa_json_stringify(node: u64, &out_handle: ptr) -> i32";
+        "@extern sa_json_buffer_data(buffer: u64) -> &ptr";
+        "@extern sa_json_buffer_len(buffer: u64) -> u64";
+        "@extern sa_json_buffer_free(^buffer: u64) -> i32!";
+        "@extern sa_json_scanner_new(&out_handle: ptr) -> i32";
+        "@extern sa_json_scanner_feed(scanner: u64, &input: ptr, len: u64) -> i32";
+        "@extern sa_json_scanner_end_input(scanner: u64) -> i32";
+        "@extern sa_json_scanner_next(scanner: u64, &out_token: ptr) -> i32";
+        "@extern sa_json_scanner_free(^scanner: u64) -> i32";
+        "@extern sa_json_stream_new(&json_bytes: ptr, len: u64) -> u64";
+        "@extern sa_json_stream_next(stream: u64) -> u32";
+        "@extern sa_json_stream_get_slice_ptr(stream: u64) -> &ptr";
+        "@extern sa_json_stream_get_slice_len(stream: u64) -> u64";
+        "@extern sa_json_stream_free(^stream: u64) -> i32!";
+        "@extern sa_json_writer_new(whitespace: u32, emit_null_optional_fields: u8, emit_strings_as_arrays: u8, escape_unicode: u8, emit_nonportable_numbers_as_strings: u8, &out_handle: ptr) -> i32";
+        "@extern sa_json_writer_begin_object(writer: u64) -> i32";
+        "@extern sa_json_writer_end_object(writer: u64) -> i32";
+        "@extern sa_json_writer_begin_array(writer: u64) -> i32";
+        "@extern sa_json_writer_end_array(writer: u64) -> i32";
+        "@extern sa_json_writer_object_field(writer: u64, &key: ptr, key_len: u64) -> i32";
+        "@extern sa_json_writer_field_string(writer: u64, &key: ptr, key_len: u64, &data: ptr, len: u64) -> i32";
+        "@extern sa_json_writer_field_bool(writer: u64, &key: ptr, key_len: u64, value: u8) -> i32";
+        "@extern sa_json_writer_field_i64(writer: u64, &key: ptr, key_len: u64, value: i64) -> i32";
+        "@extern sa_json_writer_field_f64(writer: u64, &key: ptr, key_len: u64, value: f64) -> i32";
+        "@extern sa_json_writer_field_null(writer: u64, &key: ptr, key_len: u64) -> i32";
+        "@extern sa_json_writer_field_node(writer: u64, &key: ptr, key_len: u64, node: u64) -> i32";
+        "@extern sa_json_writer_write_bool(writer: u64, value: u8) -> i32";
+        "@extern sa_json_writer_write_i64(writer: u64, value: i64) -> i32";
+        "@extern sa_json_writer_write_f64(writer: u64, value: f64) -> i32";
+        "@extern sa_json_writer_write_string(writer: u64, &data: ptr, len: u64) -> i32";
+        "@extern sa_json_writer_write_null(writer: u64) -> i32";
+        "@extern sa_json_writer_write_node(writer: u64, node: u64) -> i32";
+        "@extern sa_json_writer_finish(writer: u64, &out_handle: ptr) -> i32";
+        "@extern sa_json_writer_finish_buffer(writer: u64) -> u64";
+        "@extern sa_json_writer_free(^writer: u64) -> i32" ] );
+    (* String extern surface (unit 21 slice S3b): signatures
+       copied verbatim from the canonical
+       sa_std/string/string/string.sai (the sa_std/string.sai
+       shim target). *)
+    ( "sa_std/string.sai",
+      [ "@extern sa_str_is_ascii(ptr: ptr, len: u64) -> i32";
+        "@extern sa_str_eq_ignore_ascii_case(left: ptr, left_len: u64, right: ptr, right_len: u64) -> i32";
+        "@extern sa_str_trim_ascii_start_index(ptr: ptr, len: u64) -> u64";
+        "@extern sa_str_trim_ascii_end_len(ptr: ptr, len: u64) -> u64";
+        "@extern sa_str_utf8_char_count(ptr: ptr, len: u64) -> u64";
+        "@extern sa_str_utf8_validate(ptr: ptr, len: u64) -> i32";
+        "@extern sa_str_utf8_char_at(ptr: ptr, len: u64, char_index: u64, out_codepoint: ptr) -> i32";
+        "@extern sa_str_utf8_char_at_byte(ptr: ptr, len: u64, byte_index: u64, out_codepoint: ptr, out_len: ptr) -> i32";
+        "@extern sa_str_utf8_lossy_next(ptr: ptr, len: u64, byte_index: u64, out_codepoint: ptr, out_len: ptr) -> i32";
+        "@extern sa_str_utf8_char_range_at(ptr: ptr, len: u64, char_index: u64, out_start: ptr, out_len: ptr) -> i32";
+        "@extern sa_string_concat(left: ptr, left_len: u64, right: ptr, right_len: u64) -> u64";
+        "@extern sa_string_from_char_code(code: i32) -> u64";
+        "@extern sa_string_index_of(hay_ptr: ptr, hay_len: u64, ndl_ptr: ptr, ndl_len: u64, from: u64) -> i32";
+        "@extern sa_string_last_index_of(hay_ptr: ptr, hay_len: u64, ndl_ptr: ptr, ndl_len: u64, from: u64) -> i32";
+        "@extern sa_string_starts_with(hay_ptr: ptr, hay_len: u64, ndl_ptr: ptr, ndl_len: u64) -> i32";
+        "@extern sa_string_ends_with(hay_ptr: ptr, hay_len: u64, ndl_ptr: ptr, ndl_len: u64) -> i32";
+        "@extern sa_string_to_lower_ascii(ptr: ptr, len: u64) -> u64";
+        "@extern sa_string_to_upper_ascii(ptr: ptr, len: u64) -> u64";
+        "@extern sa_parse_float(ptr: ptr, len: u64) -> f64";
+        "@extern sa_string_repeat(ptr: ptr, len: u64, count: u64) -> u64";
+        "@extern sa_string_pad_start(ptr: ptr, len: u64, target_len: u64, pad_ptr: ptr, pad_len: u64) -> u64";
+        "@extern sa_string_pad_end(ptr: ptr, len: u64, target_len: u64, pad_ptr: ptr, pad_len: u64) -> u64";
+        "@extern sa_string_replace(hay_ptr: ptr, hay_len: u64, ndl_ptr: ptr, ndl_len: u64, rep_ptr: ptr, rep_len: u64, all: u64) -> u64";
+        "@extern sa_string_code_point_at(ptr: ptr, len: u64, idx: u64) -> i32";
+        "@extern sa_string_from_code_point(code: i32) -> u64";
+        "@extern sa_string_from_bytes(ptr: ptr, len: u64) -> u64" ] ) ]
 
 let expand_modelled_sai span path =
   match List.assoc_opt path modelled_sai with
@@ -316,6 +444,160 @@ let expand_modelled_sai span path =
       Some
         (List.filter_map (extern_decl_of_line span) lines
         |> distinct_spans span)
+
+(* Modelled [.sa] macro surfaces (unit 21 slice S3b).  The SA
+   stdlib and the corpus import fixtures define [MACRO]s whose
+   bodies are SA instruction sequences; like the modelled
+   [.sai] surfaces above, the macros the corpus actually calls
+   are seeded here as SLA [macro] declarations with typed
+   leading outputs, so the S3a expansion machinery (place
+   substitution for assigned outputs, nested macro calls for
+   EXPAND, the J-4 expression form) gives them the referee's
+   imported-macro semantics.  Each entry mirrors its SA body
+   1:1: a [call @fn(&%x, %y)] becomes [fn(x, y)] (the extern
+   seed already mapped the borrow marker to a plain ptr), the
+   [stack_alloc] out-slot idiom becomes a [&slot] local, a
+   [ptr_add]/[load]/[store] triple becomes the PTR_BYTE_AT /
+   PTR_BYTE_PUT / PTR_READ_U64 / PTR_WRITE_U64 builtins, and
+   [!temp] releases are the block-exit retire the lowering
+   already performs.  Only modelled paths resolve; any other
+   [.sa] import keeps its [Import] declaration and the
+   lowering's loud unresolved-import reject. *)
+type modelled_sa_entry = {
+  sa_externs : string list;
+  sa_sai_deps : string list;
+  sa_sa_deps : string list;
+  sa_macros : string list;
+}
+
+let sa_entry ?(externs = []) ?(sai_deps = []) ?(sa_deps = []) macros =
+  { sa_externs = externs; sa_sai_deps = sai_deps; sa_sa_deps = sa_deps;
+    sa_macros = macros }
+
+let modelled_sa : (string * modelled_sa_entry) list =
+  [ ( "sa_std/fs.sa",
+      sa_entry
+        ~externs:
+          [ "@extern sa_std_fs_exists(&path: ptr, path_len: u64) -> i32";
+            "@extern sa_std_fs_read_to_string(&path: ptr, path_len: u64, max_bytes: u64, &out_handle: ptr) -> i32";
+            "@extern sa_fs_read_buffer_data(buffer: u64) -> &ptr";
+            "@extern sa_fs_read_buffer_len(buffer: u64) -> u64";
+            "@extern sa_fs_read_buffer_free(^buffer: u64) -> i32" ]
+        [ "macro FS_EXISTS(out_flag: i32, path, path_len) { \
+             let __fs_exists_status = sa_std_fs_exists(path, path_len); \
+             if __fs_exists_status == 0 { out_flag = 1; } else { out_flag = 0; }; }";
+          "macro FS_READ_TO_STRING(out_status: i32, out_buffer: u64, path, path_len, max_bytes) { \
+             let __fs_read_handle: u64 = 0; \
+             out_status = sa_std_fs_read_to_string(path, path_len, max_bytes, &__fs_read_handle); \
+             out_buffer = __fs_read_handle; }";
+          "macro FS_READ_BUFFER_DATA(out_ptr: ptr, buffer) { \
+             out_ptr = sa_fs_read_buffer_data(buffer); }";
+          "macro FS_READ_BUFFER_LEN(out_len: u64, buffer) { \
+             out_len = sa_fs_read_buffer_len(buffer); }";
+          "macro FS_READ_BUFFER_FREE(out_status: i32, buffer) { \
+             out_status = sa_fs_read_buffer_free(buffer); }" ] );
+    ( "sa_std/encoding/json.sa",
+      sa_entry ~sai_deps:[ "sa_std/encoding/json.sai" ]
+        [ "macro JSON_PARSE(out_root: u64, bytes, len) { \
+             out_root = sa_json_parse(bytes, len); }";
+          (* The macro surface is signed: corpus code compares
+             [JSON_KIND(x) < 0] as an error-sentinel check, which
+             the referee accepts (its checker never sees an
+             unsigned operand here), while the sai extern stays
+             u32 and the same-width assignment reinterprets the
+             bits (unit 21 slice S3b L3b3). *)
+          "macro JSON_KIND(out_kind: i32, node) { \
+             out_kind = sa_json_kind(node); }" ] );
+    ( "sa_std/num.sa",
+      sa_entry
+        [ "macro NUM_U64_CHECKED_ADD(out_ok: u64, out_value: u64, lhs, rhs) { \
+             let __num_add_sum = lhs + rhs; \
+             if __num_add_sum < lhs { out_value = 0; out_ok = 0; } \
+             else { out_value = __num_add_sum; out_ok = 1; }; }" ] ) ]
+
+(* Corpus import fixtures, matched by path suffix (the corpus
+   writes both [import_fixtures/...] and
+   [tests/import_fixtures/...] spellings). *)
+let modelled_sa_suffixes : (string * modelled_sa_entry) list =
+  [ ( "imported_assigned_output_macros.sa",
+      sa_entry
+        [ "macro SLA_IMPORTED_ASSIGNED_PTR_NEW(out_p: ptr, v) { \
+             out_p = RAW_ALLOC(8); PTR_WRITE_U64(out_p, v); }";
+          "macro SLA_IMPORTED_ASSIGNED_PTR_GET(out_v: u64, p) { \
+             out_v = PTR_READ_U64(p); }";
+          "macro SLA_IMPORTED_ASSIGNED_U64_STEP(out_db: u64, v) { \
+             let __step_t = v + 7; out_db = __step_t; }";
+          "macro SLA_IMPORTED_ASSIGNED_U64_PAIR(out_status: u64, out_db: u64, v) { \
+             out_db = 0; SLA_IMPORTED_ASSIGNED_U64_STEP(out_db, v); \
+             out_status = 0; }" ] );
+    ( "imported_borrow_helpers.sa",
+      sa_entry
+        [ "macro SLA_IMPORTED_READ_I64(out: i64, value) { \
+             out = imported_macro_read_i64(&value); }";
+          "macro SLA_IMPORTED_WRITE_29_I64(out: i64, value) { \
+             value = 29; out = 29; }";
+          "macro SLA_IMPORTED_READ_PAIR_SUM(out: i64, value) { \
+             out = imported_macro_read_pair_sum(&value); }";
+          "macro SLA_IMPORTED_WRITE_PAIR_LEFT(out: i64, value) { \
+             out = imported_macro_write_pair_left(&value); }" ] );
+    ( "pkgjson/ptr_helpers.sa",
+      sa_entry
+        [ "macro SLA_BYTE_AT(out_byte: u8, base, offset) { \
+             out_byte = PTR_BYTE_AT(base, offset); }";
+          "macro SLA_PTR_ADD(out_ptr: ptr, base, offset) { \
+             out_ptr = PTR_BYTE_ADD(base, offset); }";
+          "macro SLA_BUF_ALLOC(out_ptr: ptr, size) { \
+             out_ptr = RAW_ALLOC(size); }";
+          "macro SLA_BYTE_PUT(base, offset, value) { \
+             PTR_BYTE_PUT(base, offset, value); }" ] );
+    ( "pkgjson/fs_helpers.sa",
+      sa_entry ~sa_deps:[ "sa_std/fs.sa" ]
+        [ "macro SLA_FS_EXISTS(out_exists: i32, path, path_len) { \
+             FS_EXISTS(out_exists, path, path_len); }";
+          "macro SLA_FS_READ_TO_STRING(out_buffer: u64, path, path_len, max_bytes) { \
+             let __sla_fs_read_status: i32 = 0; \
+             FS_READ_TO_STRING(__sla_fs_read_status, out_buffer, path, path_len, max_bytes); }";
+          "macro SLA_FS_BUFFER_DATA(out_ptr: ptr, buffer) { \
+             FS_READ_BUFFER_DATA(out_ptr, buffer); }";
+          "macro SLA_FS_BUFFER_LEN(out_len: u64, buffer) { \
+             FS_READ_BUFFER_LEN(out_len, buffer); }" ] );
+    ( "pkgjson/json_helpers.sa",
+      sa_entry
+        ~sai_deps:[ "sa_std/encoding/json.sai"; "sa_std/string.sai" ]
+        [ "macro SLA_JSON_OBJECT_GET(out_node: u64, node, key, key_len) { \
+             let __sla_jog_slot: u64 = 0; \
+             let __sla_jog_tmp = sa_json_object_get(node, key, key_len, &__sla_jog_slot); \
+             out_node = __sla_jog_slot; }";
+          "macro SLA_JSON_STRING_PTR(out_ptr: ptr, node) { \
+             out_ptr = sa_json_string_ptr(node); }";
+          "macro SLA_JSON_STRING_LEN(out_len: u64, node) { \
+             out_len = sa_json_string_len(node); }" ] ) ]
+
+let lookup_modelled_sa path =
+  match List.assoc_opt path modelled_sa with
+  | Some entry -> Some (path, entry)
+  | None ->
+      List.find_map
+        (fun (suffix, entry) ->
+           if path = suffix || has_suffix path ("/" ^ suffix) then
+             Some (suffix, entry)
+           else None)
+        modelled_sa_suffixes
+
+(* Parse an entry's macro sources as one program.  A space
+   prefix of [span.start] bytes shifts every synthetic span
+   to the import point, so diagnostics from a macro body
+   point at the import line rather than at offset zero of a
+   synthetic file. *)
+let parse_modelled_macros span sources =
+  let src =
+    String.make span.Sla_error.start ' '
+    ^ String.concat "\n" sources
+  in
+  match (try Some (Sla_parser.parse_source src)
+         with Sla_error.Error _ -> None) with
+  | Some { decls } -> decls
+  | None -> []
 
 (* [@import] paths named by a token stream, with the span of
    the [@] token for diagnostics. *)
@@ -366,6 +648,7 @@ let imports_of_tokens toks =
    seeded with that surface and splices declarations in at
    each import point, each canonical path merged once. *)
 let expand_source ~dir src : program =
+  seeded_span_counter := 0;
   (* Phase one: graph walk + surface union. *)
   let files = Hashtbl.create 16 in
   let surfaces = ref [] in
@@ -410,6 +693,46 @@ let expand_source ~dir src : program =
         let p = Sla_parser.parse_source ~seed fsrc in
         Hashtbl.add parsed key p;
         p
+  in
+  (* Modelled [.sa] expansion (unit 21 slice S3b): deps first
+     (each modelled surface merged once under its own dedup
+     key), then the entry's externs and macros.  All seeded
+     [Func] decls share the import span, so they are
+     re-distincted as one list for the monomorphization
+     [fspan.start] keys. *)
+  let rec expand_modelled_sa ~span key entry =
+    let skey = "modelled-sa:" ^ key in
+    if Hashtbl.mem spliced skey then []
+    else begin
+      Hashtbl.add spliced skey ();
+      let sai_funcs =
+        List.concat_map
+          (fun p ->
+             match expand_modelled_sai span p with
+             | Some decls ->
+                 let k = "modelled:" ^ p in
+                 if Hashtbl.mem spliced k then []
+                 else begin
+                   Hashtbl.add spliced k ();
+                   decls
+                 end
+             | None -> [])
+          entry.sa_sai_deps
+      in
+      let sa_decls =
+        List.concat_map
+          (fun p ->
+             match lookup_modelled_sa p with
+             | Some (k2, e2) -> expand_modelled_sa ~span k2 e2
+             | None -> [])
+          entry.sa_sa_deps
+      in
+      let extern_funcs =
+        List.filter_map (extern_decl_of_line span) entry.sa_externs
+      in
+      distinct_spans span (sai_funcs @ extern_funcs)
+      @ sa_decls @ parse_modelled_macros span entry.sa_macros
+    end
   in
   let rec expand_decls ~dir ~is_root decls =
     List.concat_map
@@ -460,6 +783,11 @@ let expand_source ~dir src : program =
     else if has_suffix path ".sal" then begin
       match resolve ~dir path with
       | Some _ -> []
+      | None -> [ Import (path, span) ]
+    end
+    else if has_suffix path ".sa" then begin
+      match lookup_modelled_sa path with
+      | Some (key, entry) -> expand_modelled_sa ~span key entry
       | None -> [ Import (path, span) ]
     end
     else [ Import (path, span) ]

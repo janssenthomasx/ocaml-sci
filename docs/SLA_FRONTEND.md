@@ -1514,6 +1514,82 @@ Evidence: `ocaml-sci-sla-59527-logs/unit21-s3a-fix2-gates-{driver,build,test_sla
 probe layering `ocaml-sci-sla-59527-unit21-s3a-probe-layering-20261219.md`,
 final gates report sent65196.
 
+## Unit 21 S3b — imported modelled macros (this commit)
+
+Imported `.sa` macro surfaces now resolve through modelled
+seed declarations instead of rejecting at import. On the
+S3a base (`3f9645f`), `lib/sla/sla_import.ml` seeds the
+corpus-called SA macros (fs, json and wrap families) as SLA
+`macro` declarations with their externs, and
+`lib/sla/sla_lower.ml` carries the lowering support:
+
+- Modelled-import seeding with a per-expansion distinct-span
+  counter (base 1_000_000_000), so seeded expansions no
+  longer collide with real declaration spans.
+- Macro place classification by global fixpoint: an argument
+  forwarded to a nested macro call is a place only when the
+  nested parameter is a place; literal arguments to value
+  parameters stay values.
+- Raw-pointer place ownership: `RAW_ALLOC`-derived bindings
+  release at scope exit and on the return edge (alias copies
+  do not transfer ownership; overwrite frees the old block
+  first), closing the referee `MemoryLeak` on
+  macro-assigned raw-pointer places.
+- `&out_handle` extern parameters lower through the pointer
+  ref-argument path, including ptr pair-slots for macro
+  calls.
+- Pointer/string surface: `Raw_ptr` versus string-literal
+  equality compares contents via `__sla_str_cmp`; u64
+  handles convert to pointers and `^0` is the null literal
+  on this surface.
+- `JSON_KIND` presents a signed (i32) macro surface over
+  the u32 `sa_json_kind` extern (same-width reinterpret);
+  the unit-18 unsigned-zero guard for user code is
+  unchanged.
+- Unannotated unsuffixed integer-literal `let` slots widen
+  when addressed by an `&i64` parameter (seed widened,
+  truncate on write-back; annotated/suffixed slots still
+  reject), and macro place parameters accept `Deref`
+  (`*boxed`, `**nested`).
+
+Gates (htch-runtime, OCaml 4.14.1 / dune 3.14.0, tree
+`3f9645f`+dirty2 `sla_import.ml`/`sla_lower.ml`,
+842+/46-; gates driver 05:14–05:22 CST 2026-12-19)
+
+| gate | result |
+|---|---|
+| build | RC 0 |
+| test_sla | 743 passed / 0 failed / 0 skipped, RC 0 |
+| test_sci | 621 passed / 0 failed / 0 skipped, RC 0 |
+| scan | 925/925, TESTFAIL 0, RC 0 |
+| Arm F | 1118 files; pass 260→278, reject 628→609, reject-ok 196, deferred 33, TRIAGE 1→2 |
+
+Arm F versus the S3a-fix2 ground: 19 changes — 18
+reject→pass (the imported fs/json/macro/wrap targets plus
+`fallible_status_discard`, `checked_add_macro_output`,
+`def_sab_phistate_byte_macro_loop`, `pkgjson_codegen`,
+`ptr_add_macro_output`, `repeated_ptr_byte_at`,
+`text_ptr_param_alias_macro`) and one reject→TRIAGE,
+`test_extern_final_io.sla`, which is a documented stdin
+deviation, not a regression: the baseline masked it at
+import reject, S3b resolves the import, and the Arm F
+runner feeds no stdin; with `fin-line` fed it passes
+(RC 0). Cand-only true failures 0. The 15-case S3b probe
+went 6/15 → 15/15 across layers L1–L4.
+
+Residual limits (carried, not hidden):
+
+- `test_extern_final_io.sla` needs the batch runner's
+  stdin feeding to pass end-to-end; the Arm F runner does
+  not feed stdin.
+- Modelled surfaces cover the macros the corpus calls;
+  unmodelled `.sa` macros still reject loudly at import.
+
+Evidence: `ocaml-sci-sla-59527-logs/unit21-s3b-{verdict.txt,gates-ledger-diff.txt,gates.done}`,
+`unit21-s3b-gates-{build,test_sla,test_sci,armf,scan}.log`,
+probe layering `ocaml-sci-sla-59527-unit21-s3b-*-layering-20261219.md`,
+gates report sent65566.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at
