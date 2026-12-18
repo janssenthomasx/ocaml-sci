@@ -327,6 +327,53 @@ let parse_import_path text ~file ~lineno =
           ~msg:"unexpected text after @import path" ();
       String.sub rest 1 (i - 1)
 
+(* Sidecar existence via directory snapshot (compile perf):
+   every .sa file pays two Sys.file_exists probes (.sai/.sal),
+   and batch units re-probe the same directories hundreds of
+   times.  Hybrid threshold: the first probes in a directory
+   go direct (a one-off file in a huge directory must not pay
+   a full readdir), after that the directory is snapshotted
+   once into a name set and probes become hash lookups.
+   Stale risk is the accepted resolve-memo class: a sidecar
+   created mid-process after its directory snapshot is missed
+   until the next process.  A failed readdir disables the
+   snapshot for that directory permanently (direct probes). *)
+let sidecar_dir_sets : (string, (string, unit) Hashtbl.t option) Hashtbl.t =
+  Hashtbl.create 64
+
+let sidecar_probe_counts : (string, int) Hashtbl.t = Hashtbl.create 64
+
+let sidecar_exists sib =
+  let dir = dirname sib in
+  match Hashtbl.find_opt sidecar_dir_sets dir with
+  | Some (Some names) -> Hashtbl.mem names (Filename.basename sib)
+  | Some None -> Sys.file_exists sib
+  | None ->
+      let n =
+        match Hashtbl.find_opt sidecar_probe_counts dir with
+        | Some n -> n
+        | None -> 0
+      in
+      if n < 32 then begin
+        Hashtbl.replace sidecar_probe_counts dir (n + 1);
+        Sys.file_exists sib
+      end
+      else begin
+        let names =
+          try
+            let t = Hashtbl.create 256 in
+            Array.iter
+              (fun name -> Hashtbl.replace t name ())
+              (Sys.readdir dir);
+            Some t
+          with _ -> None
+        in
+        Hashtbl.replace sidecar_dir_sets dir names;
+        match names with
+        | Some t -> Hashtbl.mem t (Filename.basename sib)
+        | None -> Sys.file_exists sib
+      end
+
 let stem_of path =
   let n = String.length path in
   if n > 3 && String.sub path (n - 3) 3 = ".sa" then String.sub path 0 (n - 3)
@@ -380,7 +427,7 @@ let rec collect_file_into_canon ctx buf ~sidecar ~orig canon =
       List.iter
         (fun ext ->
            let sib = stem_of canon ^ ext in
-           if Sys.file_exists sib then
+           if sidecar_exists sib then
              collect_file_into_canon ctx buf ~sidecar:true ~orig:sib sib)
         [ ".sai"; ".sal" ];
     (* fused scan: lines are pushed / imports expanded during the
