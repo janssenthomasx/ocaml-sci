@@ -33,6 +33,7 @@ type ctx = {
   mutable sigs_rev : string list;
   sig_tbl : (string, func_sig) Hashtbl.t;
   mutable consts_rev : const_decl list;
+  mutable const_count : int;
   mutable insts_rev : instruction list;
   mutable inst_count : int;
   mutable expanded_counter : int;
@@ -2110,7 +2111,8 @@ let rec classify_line ctx ln =
         end
         else begin
           Hashtbl.replace ctx.consts nm decl;
-          ctx.consts_rev <- decl :: ctx.consts_rev
+          ctx.consts_rev <- decl :: ctx.consts_rev;
+          ctx.const_count <- ctx.const_count + 1
         end;
         ctx.expanded_counter <- ctx.expanded_counter + 1
   end
@@ -2217,7 +2219,13 @@ let subst_table map =
 
 let subst_params_tbl text (tbl, maxlen) =
   let n = String.length text in
-  let b = Buffer.create n in
+  (* Lazy buffer: most body lines contain no [%param] at all, and
+     a [%] that matches no parameter is copied verbatim, so when
+     nothing substitutes the input string is returned as-is with
+     zero allocation.  [seg] is the start of the pending verbatim
+     segment not yet flushed to the buffer. *)
+  let b = ref None in
+  let seg = ref 0 in
   let i = ref 0 in
   while !i < n do
     let c = text.[!i] in
@@ -2232,17 +2240,29 @@ let subst_params_tbl text (tbl, maxlen) =
       in
       (match probe maxlen with
        | Some (k, v) ->
-           Buffer.add_string b v;
-           i := !i + 1 + k
+           let buf =
+             match !b with
+             | Some buf -> buf
+             | None ->
+                 let buf = Buffer.create n in
+                 b := Some buf; buf
+           in
+           Buffer.add_substring buf text !seg (!i - !seg);
+           Buffer.add_string buf v;
+           i := !i + 1 + k;
+           seg := !i
        | None ->
            let j = ref (!i + 1) in
            while !j < n && Util.is_ident_char text.[!j] do incr j done;
-           Buffer.add_string b (String.sub text !i (!j - !i));
            i := !j)
     end
-    else begin Buffer.add_char b c; incr i end
+    else incr i
   done;
-  Buffer.contents b
+  match !b with
+  | None -> text
+  | Some buf ->
+      Buffer.add_substring buf text !seg (n - !seg);
+      Buffer.contents buf
 
 let subst_params_map text map =
   subst_params_tbl text (subst_table map)
@@ -2284,10 +2304,12 @@ let hygiene_rename ctx ?(exclude = []) body_lines =
   let suffix = Printf.sprintf "__m%d" ctx.macro_serial in
   let rename_map : (string, string) Hashtbl.t = Hashtbl.create 32 in
   let defined = Hashtbl.create 32 in
+  let exclude_set = Hashtbl.create (max 16 (List.length exclude * 2)) in
+  List.iter (fun nm -> Hashtbl.replace exclude_set nm true) exclude;
   (* names arriving via %parameter substitution are caller-visible
      registers/labels by design and must not be renamed *)
   let add_def nm =
-    if not (Hashtbl.mem defined nm) && not (List.mem nm exclude) then begin
+    if not (Hashtbl.mem defined nm) && not (Hashtbl.mem exclude_set nm) then begin
       Hashtbl.replace defined nm true;
       Hashtbl.replace rename_map nm (nm ^ suffix)
     end
@@ -2308,17 +2330,20 @@ let hygiene_rename ctx ?(exclude = []) body_lines =
     Util.map
       (fun raw ->
          let n = String.length raw in
-         let b = Buffer.create n in
+         (* Lazy buffer, same shape as subst_params_tbl: a line
+            with no renamed word is returned as-is. *)
+         let b = ref None in
+         let seg = ref 0 in
          let in_q = ref false and esc = ref false in
          let i = ref 0 in
          while !i < n do
            let c = raw.[!i] in
-           if !esc then begin Buffer.add_char b c; esc := false; incr i end
+           if !esc then begin esc := false; incr i end
            else if c = '\\' && !in_q then begin
-             Buffer.add_char b c; esc := true; incr i
+             esc := true; incr i
            end
            else if c = '"' then begin
-             Buffer.add_char b c; in_q := not !in_q; incr i
+             in_q := not !in_q; incr i
            end
            else if not !in_q && Util.is_ident_start c &&
                    (!i = 0 || not (Util.is_ident_char raw.[!i - 1])) then begin
@@ -2326,13 +2351,27 @@ let hygiene_rename ctx ?(exclude = []) body_lines =
              while !j < n && Util.is_ident_char raw.[!j] do incr j done;
              let word = String.sub raw !i (!j - !i) in
              (match Hashtbl.find_opt rename_map word with
-              | Some rep -> Buffer.add_string b rep
-              | None -> Buffer.add_string b word);
+              | Some rep ->
+                  let buf =
+                    match !b with
+                    | Some buf -> buf
+                    | None ->
+                        let buf = Buffer.create n in
+                        b := Some buf; buf
+                  in
+                  Buffer.add_substring buf raw !seg (!i - !seg);
+                  Buffer.add_string buf rep;
+                  seg := !j
+              | None -> ());
              i := !j
            end
-           else begin Buffer.add_char b c; incr i end
+           else incr i
          done;
-         Buffer.contents b)
+         match !b with
+         | None -> raw
+         | Some buf ->
+             Buffer.add_substring buf raw !seg (n - !seg);
+             Buffer.contents buf)
       body_lines
 
 let find_block_end arr start opener closer =
@@ -2498,34 +2537,37 @@ let rec emit_lines ctx ~depth lines =
            if count < 0 || (body_len > 0 && count > 10_000_000 / body_len) then
              trap_at Trap.Macro_recursion_limit ~file:ln.file ~lineno:ln.lineno
                ~msg:"[REP n] expansion exceeds 10000000 expanded-line budget" ();
+           (* Exclude templates are iteration-invariant: raw LHS
+              names are collected once from the body; per iteration
+              each is [%i]-substituted and kept iff it still
+              contains [%], exactly the old post-substitution
+              computation (substitution introduces no [=] or [,],
+              so LHS extraction commutes with it). *)
+           let exclude_templates =
+             Util.concat_map
+               (fun bl ->
+                  let t = String.trim (Util.strip_comment bl.text) in
+                  raw_lhs_names t)
+               body
+           in
            for iter = 0 to count - 1 do
+             (* One substitution table per iteration, shared by
+                every body line (was rebuilt per line). *)
+             let tbl = subst_table [ ("i", string_of_int iter) ] in
              let subst_lines =
                Util.map
-                 (fun bl ->
-                    { bl with text = subst_params_map bl.text [ ("i", string_of_int iter) ] })
+                 (fun bl -> { bl with text = subst_params_tbl bl.text tbl })
                  body
-             in
-             let renamed =
-               Util.map
-                 (fun bl -> { bl with text = bl.text })
-                 subst_lines
              in
              let renamed_texts =
                hygiene_rename ctx
                  ~exclude:
-                   (Util.concat_map
-                      (fun bl ->
-                         let t = String.trim (Util.strip_comment bl.text) in
-                         let lhs_list = raw_lhs_names t
-                         in
-                         Util.filter_map
-                           (fun nm ->
-                              if Util.contains nm "%" then
-                                Some (subst_params_map nm [ ("i", string_of_int iter) ])
-                              else None)
-                           lhs_list)
-                      renamed)
-                 (Util.map (fun bl -> bl.text) renamed)
+                   (Util.filter_map
+                      (fun nm ->
+                         let s = subst_params_tbl nm tbl in
+                         if Util.contains s "%" then Some s else None)
+                      exclude_templates)
+                 (Util.map (fun bl -> bl.text) subst_lines)
              in
              let renamed_lines =
                Util.map2 (fun bl tx -> { bl with text = tx }) subst_lines renamed_texts
@@ -2600,6 +2642,13 @@ let rec emit_lines ctx ~depth lines =
                decode_string_literal ~file:ln.file ~lineno:ln.lineno txt
              else txt
            in
+           let hex_digits = "0123456789abcdef" in
+           let add_hex_escape b c =
+             let code = Char.code c in
+             Buffer.add_string b "\\x";
+             Buffer.add_char b hex_digits.[code lsr 4];
+             Buffer.add_char b hex_digits.[code land 15]
+           in
            let escape_sa_string content =
              let b = Buffer.create (String.length content + 8) in
              String.iter
@@ -2611,18 +2660,14 @@ let rec emit_lines ctx ~depth lines =
                   | '\r' -> Buffer.add_string b "\\r"
                   | '\t' -> Buffer.add_string b "\\t"
                   | c when Char.code c < 32 || Char.code c > 126 ->
-                      Buffer.add_string b
-                        (Printf.sprintf "\\x%02x" (Char.code c))
+                      add_hex_escape b c
                   | c -> Buffer.add_char b c)
                content;
              Buffer.contents b
            in
            let hex_escape_bytes content =
              let b = Buffer.create (String.length content * 4) in
-             String.iter
-               (fun c ->
-                  Buffer.add_string b (Printf.sprintf "\\x%02x" (Char.code c)))
-               content;
+             String.iter (add_hex_escape b) content;
              Buffer.contents b
            in
            let read_all_file path =
@@ -2667,7 +2712,7 @@ let rec emit_lines ctx ~depth lines =
                       let cname =
                         Printf.sprintf "__%s_%d_%d"
                           (if name = "FILE!" then "SOURCE_FILE" else "MODULE_PATH")
-                          ln.lineno (List.length ctx.consts_rev)
+                          ln.lineno (ctx.const_count)
                       in
                       emit_synth
                         (Printf.sprintf "@const %s = utf8:\"%s\"" cname
@@ -2698,7 +2743,7 @@ let rec emit_lines ctx ~depth lines =
                        | Some value ->
                            let cname =
                              Printf.sprintf "__ENV_LIT_%d_%d" ln.lineno
-                               (List.length ctx.consts_rev)
+                               (ctx.const_count)
                            in
                            emit_synth
                              (Printf.sprintf "@const %s = hex:%s" cname
@@ -2713,7 +2758,7 @@ let rec emit_lines ctx ~depth lines =
                            else begin
                              let slice_reg =
                                Printf.sprintf "__ENV_SLICE_%d_%d" ln.lineno
-                                 (List.length ctx.consts_rev)
+                                 (ctx.const_count)
                              in
                              emit_synth
                                (Printf.sprintf "%s = stack_alloc Slice_SIZE" slice_reg);
@@ -2796,7 +2841,7 @@ let rec emit_lines ctx ~depth lines =
                       in
                       let cname =
                         Printf.sprintf "__INCLUDE_%d_%d" ln.lineno
-                          (List.length ctx.consts_rev)
+                          (ctx.const_count)
                       in
                       if name = "INCLUDE_STR!" then
                         emit_synth
@@ -2893,7 +2938,7 @@ let flatten_lines ~extra_paths root_lines =
       consts = Hashtbl.create 32;
       extra_paths;
       sigs_rev = []; sig_tbl = Hashtbl.create 64;
-      consts_rev = [];
+      consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0;
       expanded_counter = 0;
       pending_upstream = None;
@@ -2924,7 +2969,7 @@ let parse_file ?(extra_paths = []) path =
   let ctx0 =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
-      consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = [];
+      consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
@@ -2956,7 +3001,7 @@ let dependency_manifest ?(extra_paths = []) path =
   let ctx0 =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
-      consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = [];
+      consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
@@ -3104,7 +3149,7 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
   let ctx0 =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
-      consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = [];
+      consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
@@ -3129,7 +3174,7 @@ let parse_call_args_text args_text =
     { seen = Hashtbl.create 4; visiting = Hashtbl.create 4;
       defs = Hashtbl.create 4; macros = Hashtbl.create 4;
       consts = Hashtbl.create 4; extra_paths = []; sigs_rev = []; sig_tbl = Hashtbl.create 64;
-      consts_rev = []; insts_rev = []; inst_count = 0; expanded_counter = 0;
+      consts_rev = []; const_count = 0; insts_rev = []; inst_count = 0; expanded_counter = 0;
       pending_upstream = None; macro_serial = 0; sig_counter = 0;
       include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
