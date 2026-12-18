@@ -1,0 +1,103 @@
+# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-fix5 run), htch-runtime, tree acee66f+unit20ptrdiff, test_sla.exe --run-file.
+# F3 outside-subset ledger: rc=2 loud reject, pinned by first-diagnostic category. Promotion to pass requires deliberate ledger move.
+decl_target/neg1_missing_variant.sla	expected 'X', found string literal
+decl_target/neg2_duplicate_variant.sla	expected 'X', found string literal
+decl_target/pair1_conditional.sla	expected 'X', found string literal
+lexer_exponent/neg_1dote.sla	expected 'X', found 'X'
+lexer_exponent/neg_1dote_plus_space.sla	expected 'X', found 'X'
+lexer_exponent/neg_1eminus.sla	invalid integer literal 'X'
+lexer_exponent/neg_1eplus.sla	invalid integer literal 'X'
+term_main.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_arena_ok_arena_fn.sla	@arena declarations are not in the sla unit 7 subset
+test_arena_ok_borrow_pass.sla	borrow types (&T) is not in the sla unit 7 subset
+test_arena_ok_clone_out.sla	borrow types (&T) is not in the sla unit 7 subset
+test_arena_ok_design_cmd.sla	expected 'X' or 'X', found 'X'
+test_arena_ok_generic_pair.sla	expected 'X' or 'X', found 'X'
+test_arena_ok_nested_borrow.sla	expected 'X' or 'X', found 'X'
+test_arena_ok_recursive_tree.sla	expected 'X' or 'X', found 'X'
+test_arena_ok_safe_enum.sla	expected 'X' or 'X', found 'X'
+test_borrow_read_regression/m118-block-borrow.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_borrow_read_regression/m97-element-borrow.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_clone_fresh_array_regression/clone-shallow-share-bare-borrow-fn-tail-2011.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_clone_fresh_array_regression/clone-shallow-share-field-return-fn-tail-1010.sla	Vec<string> is not in the sla unit 8 subset (string elements need the ptr+len pair surface)
+test_clone_fresh_array_regression/clone-shallow-share-field-sink-branch-1078.sla	Vec<string> is not in the sla unit 8 subset (string elements need the ptr+len pair surface)
+test_clone_fresh_array_regression/clone-shallow-share-tuple-sink-branch-1015.sla	tuple expressions is not in the sla unit 7 subset
+test_d10_annotated_call_exempt_ok.sla	expected a string path after @import
+test_d10_call_invalidation_exempt_ok.sla	borrow types (&T) is not in the sla unit 7 subset
+test_d10_field_origin_arg_ok.sla	expected a string path after @import
+test_d10_reads_alias_exempt_ok.sla	borrow types (&T) is not in the sla unit 7 subset
+test_d8_transitive_readonly_ok.sla	borrow types (&T) is not in the sla unit 7 subset
+test_destructure_field_access.sla	tuple expressions is not in the sla unit 7 subset
+test_diag_def_loopvec_annotated_ok.sla	borrow types (&T) is not in the sla unit 7 subset
+test_diag_def_lvi_fn_value_borrow_ok.sla	borrow types (&T) is not in the sla unit 7 subset
+test_diag_def_vecnew_empty_ok.sla	borrow types (&T) is not in the sla unit 7 subset
+test_diag_def_vecnew_empty_reopen_ok.sla	borrow types (&T) is not in the sla unit 7 subset
+test_diag_def_vecnew_ok.sla	cannot infer the Vec element type of Vec::new() in sla unit 8 (annotate the binding, e.g. let v: Vec<i32> = Vec::new();)
+test_diag_field_move_partial_ok.sla	borrow types (&T) is not in the sla unit 7 subset
+test_diag_import_bigint_literal.sla	@derive declarations are not in the sla unit 7 subset
+test_edge_cases.sla	'X' declarations are not in the sla unit 7 subset
+test_extern_final_abort_main.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_extern_final_dtls.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_io.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_net6.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_quic.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_task.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_term.sla	borrow types (&T) is not in the sla unit 7 subset
+test_extern_final_thread.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_thread_join.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_tls1.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_tls2.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_tls3.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_views2.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_ws.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_ws2.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_ws3.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_final_ws4.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_mysql_conn.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_mysql_query.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_mysql_stmt.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_pg_conn.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_pg_exec.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_pg_stmt.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_ssh_auth.sla	expected 'X', found 'X'
+test_extern_ssh_client.sla	expected 'X', found 'X'
+test_extern_ssh_server.sla	expected 'X', found 'X'
+test_extern_tls_client.sla	expected 'X', found 'X'
+test_extern_tls_config.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_tls_shaped.sla	expected 'X', found 'X'
+test_extern_ts_incr.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_ts_node.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_ts_parser_tree.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_extern_ts_query.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_fallible_status_discard.sla	Result pattern on a scrutinee of type i32 in sla unit 14 (the scrutinee must be a Result value)
+test_min_reg3_vec_extend.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_min_reg3_vec_f64.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_min_reg3_vec_fromvec.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_min_reg3_vec_grow.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_min_reg3_vec_i32.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_min_reg3_vec_u16.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_regression_def_d4_p4.sla	borrow types (&T) is not in the sla unit 7 subset
+test_singlefield_elem_field_store.sla	slice expressions (a[lo..hi]) is not in the sla unit 7 subset
+test_smoke1_cookie.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke1_fs.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke1_identity.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke1_json.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke1_misc.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke1_multipart.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke1_net.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke1_netplain.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke1_process.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke1_task.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke1_unix.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke2_edge.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke2_http_client.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke2_http_client_ws.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke2_http_server.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_smoke2_ws_client.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_spec.sla	expected an expression, found 'X'
+test_vec_eq_regression/07_string_elements.sla	Vec<string> is not in the sla unit 8 subset (string elements need the ptr+len pair surface)
+text_ownership/ordered_rates.sla	expected an expression, found 'X'
+text_ownership/queue.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+text_ownership/rail.sla	Vec has no method 'X' in sla unit 8 (the Vec method surface is push, len, clone, remove and pop().unwrap())
+text_ownership/shipping.sla	'X' declarations are not in the sla unit 7 subset
+void_let_regression/min_void_let.sla	cannot bind a void value

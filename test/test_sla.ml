@@ -3615,6 +3615,35 @@ let test_unit19 () =
      if r.kind != 6 { return 1; }; \
      if r.items[0].kind != 9 { return 2; }; \
      if a.kind != 5 { return 3; }; return 7; }"
+    7;
+  expect_sla_error "reject deep literal live binding use after"
+    "struct Deep { xs: Vec<u8>, n: i32 } \
+     struct Wrap { inner: Deep, tag: i32 } \
+     fn bad(d: Deep) -> i32 { \
+     let w: Wrap = Wrap { inner: d, tag: 7 }; \
+     return d.n + w.tag; } \
+     fn main() -> i32 { let xs: Vec<u8> = Vec::new(); \
+     let d = Deep { xs: xs, n: 1 }; return bad(d); }"
+    "UseAfterMove";
+  expect_run "deep literal fill moves binding"
+    "struct Deep { xs: Vec<u8>, n: i32 } \
+     struct Wrap { inner: Deep, tag: i32 } \
+     fn main() -> i32 { let xs: Vec<u8> = Vec::new(); \
+     xs.push(3 as u8); let d = Deep { xs: xs, n: 40 }; \
+     let w = Wrap { inner: d, tag: 2 }; \
+     if w.inner.n + w.tag != 42 { return 1; }; \
+     if len(w.inner.xs) != 1 { return 2; }; \
+     if w.inner.xs[0] != 3 { return 3; }; return 7; }"
+    7;
+  expect_run "fixed array ptr struct direct"
+    "struct FixedArrayPtrArgs { count: i32, values: [ptr; 4] } \
+     fn with1(a0: ptr) -> FixedArrayPtrArgs { \
+     return FixedArrayPtrArgs { count: 1, \
+     values: [a0, \"\", \"\", \"\"] }; } \
+     fn main() -> i32 { let args = with1(\"hello\"); \
+     if args.count != 1 { return 1; }; \
+     if len(args.values[0]) != 5 { return 2; }; \
+     if len(args.values[1]) != 0 { return 3; }; return 7; }"
     7
 
 let () =

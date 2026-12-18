@@ -195,7 +195,7 @@ let rec resolve_ty ctx subst span ty =
       Closure_ty
         (List.map (resolve_ty ctx subst span) ps,
          resolve_ty ctx subst span r)
-  | Prim _ | Array_ty _ | Enum_ty _ | Map_ty _ | Set_ty _ -> ty
+  | Prim _ | Raw_ptr | Array_ty _ | Enum_ty _ | Map_ty _ | Set_ty _ -> ty
 
 and instantiate_struct ctx span name args =
   let mangled = mangle_args name args in
@@ -830,6 +830,7 @@ and check_compat ctx span fname bound aty (_a : expr) =
 
 and ty_name_of = function
   | Prim t -> Sa_types.prim_type_name t
+  | Raw_ptr -> "ptr"
   | Array_ty (elem, n) ->
       Printf.sprintf "[%s; %d]" (Sa_types.prim_type_name elem) n
   | Struct_ty n -> n

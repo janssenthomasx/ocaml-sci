@@ -28,6 +28,13 @@ type coll_key = Str_key | I32_key
 
 type ty =
   | Prim of Sa_types.prim_type
+  | Raw_ptr
+      (* raw pointer (unit 20 slice B): the referee [ptr] type,
+         distinct from [String]/[string] ([Prim Ptr], the
+         ptr+len pair).  A raw ptr is a single 8-byte address:
+         plain SA [ptr] parameters/returns, 8-byte fields,
+         [len] is a NUL scan, equality is address equality.
+         Non-owning and copyable. *)
   | Array_ty of Sa_types.prim_type * int
       (* fixed array: element type (integer/bool in this subset)
          and compile-time length *)
@@ -295,6 +302,7 @@ type program = { decls : decl list }
    rewrites in the lowering. *)
 let rec ty_mangle = function
   | Prim t -> Sa_types.prim_type_name t
+  | Raw_ptr -> "rawptr"
   | Array_ty (elem, n) ->
       Printf.sprintf "arr_%s_%d" (Sa_types.prim_type_name elem) n
   | Struct_ty name -> name

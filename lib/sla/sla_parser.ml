@@ -177,6 +177,7 @@ let rec parse_ty st =
   | Sla_lexer.Ident name ->
       advance st;
       (match prim_of_name name with
+       | Some _ when name = "ptr" -> Raw_ptr
        | Some t -> Prim t
        | None ->
            if List.mem name st.tparams then Ty_var name

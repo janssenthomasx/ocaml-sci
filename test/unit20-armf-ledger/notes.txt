@@ -1,0 +1,32 @@
+# sla unit20 Arm F ledger notes (muse 63008)
+# Sentinel: task112_regression/hollow_body_sentinel.sla (F3, rc=1)
+#   Verdict: sentinel-fails-as-designed (unchanged from unit19).
+#   rc!=0 proves the body survived compilation. Never a
+#   differential failure. Pinned: rc==1 with FAILED marker.
+# Unit20 slice B reconciliation vs unit19 ledger (1118 files):
+#   F1 196/196 reject-ok (candidate TRUEFAIL-rc0=1 on
+#   test_error_deep_copy_literal_live_binding cleared by
+#   struct/enum literal deep-binding move tracking);
+#   F2 pass 130->148, reject 629->611; F3 pass 28,
+#   reject 101 unchanged; DEFERRED 33 unchanged.
+#   18 verdict flips reject->pass, 0 regressions: the 9
+#   ptr.sa-only scope files that clear (classb_ptr_byte_at,
+#   deep_copy_clone_struct, def2_ptr_len,
+#   nested_value_field_call_arg_direct,
+#   ptr_byte_add_read_type_sa, raw_ptr_return_direct,
+#   sabgaps_signed_narrow_index, scatter3_field_arg_reuse,
+#   string_literal_string_binding) plus 9 ptr-adjacent
+#   files unblocked by the same surface
+#   (def2_string_param_literal, def_triage_nested_call_move,
+#   sa_assigned_ptr_aggregate_slot,
+#   shallow_copy_call_arg_direct,
+#   shallow_copy_ptr_aggregate_call_arg,
+#   std_hygiene_void_falloff, str_ptr_len_identifier_direct,
+#   str_ptr_literal_arg_sa, text_ptr_param_alias_escape).
+#   push_preserved_element stays loud-rejected at the
+#   Vec<string> unit-8 layer (next slice). Candidate
+#   regression test_unit_fixed_array_ptr_struct_direct
+#   (pass->reject on [ptr;N] element mismatch) recovered
+#   by Raw_ptr->Ptr array materialization in fix5.
+#   Import-blocked category drops 62->52: the remaining 52
+#   need import surfaces beyond sa_std/ptr.sa.

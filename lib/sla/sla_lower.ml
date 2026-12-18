@@ -163,6 +163,13 @@ type ctx = {
   mutable need_print_extern : bool;
   mutable need_str_eq_helper : bool;
   mutable need_str_cmp_helper : bool;
+  (* unit 20 slice B: [len] on a raw ptr is a NUL scan through
+     the [__sla_cstr_len] helper; [raw_ptr_add_regs] tracks
+     live [ptr_add] result registers so [PTR_READ_U8] can
+     release the one it consumes (loop back edges trap on
+     redefinition of a still-live ptr_add register). *)
+  mutable need_cstr_len_helper : bool;
+  raw_ptr_add_regs : (string, unit) Hashtbl.t;
   mutable need_print_i64 : bool;
   mutable need_print_u64 : bool;
   mutable need_print_bool : bool;
@@ -255,6 +262,7 @@ let coll_key_name = function
 
 let rec ty_name = function
   | Prim t -> prim_name t
+  | Raw_ptr -> "ptr"
   | Array_ty (elem, n) -> Printf.sprintf "[%s; %d]" (prim_name elem) n
   | Struct_ty name -> name
   | Enum_ty name -> name
@@ -368,6 +376,7 @@ let scalar_size_align span ty : int * int =
               declared struct/enum types; float fields are a \
               later unit)"
              (prim_name t))
+  | Raw_ptr -> (8, 8) (* unit 20 slice B: a raw ptr field is one address *)
   | Array_ty (elem, n) ->
       check_array_elem span elem;
       (n * elem_stride elem,
@@ -430,6 +439,10 @@ let build_layouts (prog : program) :
         err span
           "Vec<string> is not in the sla unit 8 subset (string \
            elements need the ptr+len pair surface)"
+    | Raw_ptr ->
+        err span
+          "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
+           elements are a later slice)"
     | Prim t ->
         err span
           (Printf.sprintf
@@ -457,7 +470,7 @@ let build_layouts (prog : program) :
   in
   let rec size_align visiting span ty =
     match ty with
-    | Prim _ | Array_ty _ -> scalar_size_align span ty
+    | Prim _ | Raw_ptr | Array_ty _ -> scalar_size_align span ty
     | Struct_ty name ->
         let sl = compute_struct visiting span name in
         (sl.sl_size, 8)
@@ -1409,6 +1422,7 @@ let convert ctx span (opnd : operand) from_ty to_ty =
    already match. *)
 let coerce ctx span (opnd : operand) from_ty to_ty =
   match (from_ty, to_ty) with
+  | Raw_ptr, Raw_ptr -> opnd
   | Prim pf, Prim pt ->
       if pf = pt then opnd
       else if is_integer_ty pf && is_integer_ty pt then
@@ -1677,6 +1691,24 @@ and consume_place_expr ctx env (e : expr) how ~record_loop_ident =
       | None -> ())
   | _ -> ()
 
+(* unit 20: a struct/enum literal field filled from a live
+   binding of a deep (handle-owning) aggregate type transfers
+   ownership into the literal (referee DEF-deep-copy: the
+   binding is moved, a later read is [UseAfterMove]); only
+   [.clone()] deep-copies and keeps the source live.  Field
+   places already move via [consume_place_expr]; this covers
+   the whole-binding form.  Vec/String fills keep their copy
+   materialisation and are not marked here. *)
+and consume_literal_fill_ident ctx env (value : expr) how =
+  match value.edesc with
+  | Ident name -> (
+      match List.assoc_opt name env with
+      | Some (_, ((Struct_ty _ | Enum_ty _) as ty), _)
+        when ty_is_owned ctx value.espan [] ty ->
+          mark_place_moved ctx env value.espan name how
+      | _ -> ())
+  | _ -> ()
+
 (* A plain read of a field place (field load, Vec home,
    aggregate home, method receiver): reject when the place
    was already moved. *)
@@ -1855,6 +1887,12 @@ and static_ty ctx env (e : expr) : ty option =
   | Call ("println", _) -> Some (Prim Sa_types.Void)
   | Call ("format", _) -> Some (Prim Sa_types.Ptr)
   | Call ("len", _) -> Some (Prim Sa_types.I32)
+  | Call ("STR_PTR", _) -> Some Raw_ptr
+  | Call ("STR_LEN", _) -> Some (Prim Sa_types.U64)
+  | Call ("PTR_BYTE_ADD", _) -> Some Raw_ptr
+  | Call ("PTR_READ_U8", _) -> Some (Prim Sa_types.U8)
+  | Call ("PTR_BYTE_AT", _) -> Some (Prim Sa_types.U8)
+  | Call ("VEC_AS_PTR", _) -> Some Raw_ptr
   | Call (name, args) ->
       (match List.assoc_opt name env with
        | Some (reg, Closure_ty _, _) ->
@@ -1903,6 +1941,10 @@ and static_ty ctx env (e : expr) : ty option =
        | first :: _ ->
            (match static_ty ctx env first with
             | Some (Prim elem) -> Some (Array_ty (elem, List.length elems))
+            | Some Raw_ptr ->
+                (* unit 20: a raw-ptr element infers a string
+                   ([ptr]) array, the pair-slot array form. *)
+                Some (Array_ty (Sa_types.Ptr, List.length elems))
             | None ->
                 (match first.edesc with
                  | Int_lit _ -> Some (Array_ty (Sa_types.I64, List.length elems))
@@ -1911,6 +1953,7 @@ and static_ty ctx env (e : expr) : ty option =
   | Array_repeat (v, n) ->
       (match static_ty ctx env v with
        | Some (Prim elem) -> Some (Array_ty (elem, n))
+       | Some Raw_ptr -> Some (Array_ty (Sa_types.Ptr, n))
        | None ->
            (match v.edesc with
             | Int_lit _ -> Some (Array_ty (Sa_types.I64, n))
@@ -2112,6 +2155,12 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
             | Prim Sa_types.Ptr ->
                 check_not_moved ctx e.espan name reg;
                 (Imm reg, ty)
+            | Struct_ty _ | Enum_ty _ ->
+                (* unit 20: a whole-binding aggregate read after
+                   a deep literal fill moved the binding (or a
+                   field of it) is a use after move. *)
+                check_place_read ctx e.espan name;
+                (Reg reg, ty)
             | _ -> (Reg reg, ty))
        | None ->
            (match Hashtbl.find_opt ctx.const_values name with
@@ -2215,6 +2264,30 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
       err e.espan "internal: generic construct was not monomorphized"
   | Cast (inner, ty) ->
       (match ty with
+       | Raw_ptr ->
+           let (opnd, ity) = lower_expr ctx env ~expected:None inner in
+           (match ity with
+            | Raw_ptr -> (opnd, Raw_ptr)
+            | Prim pf when is_integer_ty pf ->
+                let r = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = %s as ptr" r
+                     (operand_text opnd));
+                (Reg r, Raw_ptr)
+            | Prim Sa_types.Ptr ->
+                let (text, _l) = string_operand ctx env inner in
+                let opnd =
+                  if String.length text > 0 && text.[0] = '&' then
+                    Imm text
+                  else Reg text
+                in
+                (opnd, Raw_ptr)
+            | _ ->
+                err e.espan
+                  (Printf.sprintf
+                     "cannot cast %s to ptr in sla unit 20 \
+                      (integer or string to raw ptr casts)"
+                     (ty_name ity)))
        | Prim pt ->
            check_lowerable_ty e.espan pt;
            (* A float-typed operand lowers without the target as
@@ -2231,6 +2304,12 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
              lower_expr ctx env ~expected:inner_expected inner
            in
            (match ity with
+            | Raw_ptr when is_integer_ty pt ->
+                let r = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = %s as %s" r
+                     (operand_text opnd) (prim_name pt));
+                (Reg r, Prim pt)
             | Prim pf when is_integer_ty pf && is_integer_ty pt ->
                 (convert ctx e.espan opnd pf pt, Prim pt)
             | Prim pf when is_integer_ty pf && is_float_ty pt ->
@@ -2271,7 +2350,7 @@ and string_operand ctx env (e : expr) : string * string =
   | Ident name ->
       (match List.assoc_opt name env with
        | Some (reg, ty, _pinned) ->
-           if ty <> Prim Sa_types.Ptr then
+           if ty <> Prim Sa_types.Ptr && ty <> Raw_ptr then
              err e.espan
                (Printf.sprintf
                   "expected a string, but '%s' has type %s" name
@@ -2279,6 +2358,13 @@ and string_operand ctx env (e : expr) : string * string =
            check_not_moved ctx e.espan name reg;
            (match Hashtbl.find_opt ctx.str_lens reg with
             | Some len_text -> (reg, len_text)
+            | None when ty = Raw_ptr ->
+                (* A raw ptr read as a C string: known length
+                   wins, otherwise a NUL scan (unit 20). *)
+                let (base, mat) = ptr_reg_of ctx (Reg reg) in
+                let l = cstr_len_reg ctx base in
+                if mat then emit ctx (Printf.sprintf "!%s" base);
+                (reg, l)
             | None ->
                 err e.espan
                   (Printf.sprintf
@@ -2310,6 +2396,16 @@ and string_operand ctx env (e : expr) : string * string =
            (match Hashtbl.find_opt ctx.str_lens text with
             | Some len_text -> (text, len_text)
             | None -> err e.espan "string field lost its length")
+       | Some Raw_ptr ->
+           let (opnd, _ty) = lower_expr ctx env ~expected:None e in
+           let text = operand_text opnd in
+           (match Hashtbl.find_opt ctx.str_lens text with
+            | Some len_text -> (text, len_text)
+            | None ->
+                let (base, mat) = ptr_reg_of ctx opnd in
+                let l = cstr_len_reg ctx base in
+                if mat then emit ctx (Printf.sprintf "!%s" base);
+                (text, l))
        | _ ->
            err e.espan
              "expected a string field (a struct field of type \
@@ -2343,6 +2439,20 @@ and string_operand ctx env (e : expr) : string * string =
            (match Hashtbl.find_opt ctx.str_lens text with
             | Some len_text -> (text, len_text)
             | None -> err e.espan "computed string lost its length")
+       | Some Raw_ptr ->
+           let (opnd, ty) =
+             lower_expr ctx env ~expected:(Some Raw_ptr) e
+           in
+           if ty <> Raw_ptr then
+             err e.espan "expected a string value";
+           let text = operand_text opnd in
+           (match Hashtbl.find_opt ctx.str_lens text with
+            | Some len_text -> (text, len_text)
+            | None ->
+                let (base, mat) = ptr_reg_of ctx opnd in
+                let l = cstr_len_reg ctx base in
+                if mat then emit ctx (Printf.sprintf "!%s" base);
+                (text, l))
        | Some _ ->
            err e.espan
              "expected a string literal, string variable, string \
@@ -2355,9 +2465,21 @@ and string_operand ctx env (e : expr) : string * string =
              "expected a string literal, string variable, string \
               field or computed string in sla unit 7")
   | _ ->
-      err e.espan
-        "expected a string literal, string variable, string \
-         field or computed string in sla unit 7"
+      (match static_ty ctx env e with
+       | Some Raw_ptr ->
+           let (opnd, _ty) = lower_expr ctx env ~expected:None e in
+           let text = operand_text opnd in
+           (match Hashtbl.find_opt ctx.str_lens text with
+            | Some len_text -> (text, len_text)
+            | None ->
+                let (base, mat) = ptr_reg_of ctx opnd in
+                let l = cstr_len_reg ctx base in
+                if mat then emit ctx (Printf.sprintf "!%s" base);
+                (text, l))
+       | _ ->
+           err e.espan
+             "expected a string literal, string variable, string \
+              field or computed string in sla unit 7")
 
 (* ---- fixed arrays (unit 5) ----
 
@@ -2469,6 +2591,10 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
             | Some (Prim elem) ->
                 check_array_elem e.espan elem;
                 elem
+            | Some Raw_ptr ->
+                (* unit 20: raw-ptr elements infer the string
+                   ([ptr]) pair-slot array form. *)
+                Sa_types.Ptr
             | Some (Array_ty _) ->
                 err e.espan
                   "nested arrays are not in the sla unit 7 subset"
@@ -2501,6 +2627,21 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
          | Prim pf when is_integer_ty pf && is_integer_ty elem ->
              convert ctx el.espan opnd pf elem
          | Prim pf when pf = elem -> opnd
+         | Raw_ptr when elem = Sa_types.Ptr ->
+             (* unit 20: a raw ptr stored into a string ([ptr])
+                array slot materialises as the ptr+len pair,
+                reading the raw ptr as a C string (known length
+                wins, otherwise a NUL scan), like [string_operand]
+                on a raw ptr. *)
+             let text = operand_text opnd in
+             (match Hashtbl.find_opt ctx.str_lens text with
+              | Some _ -> ()
+              | None ->
+                  let (base, mat) = ptr_reg_of ctx opnd in
+                  let l = cstr_len_reg ctx base in
+                  if mat then emit ctx (Printf.sprintf "!%s" base);
+                  Hashtbl.replace ctx.str_lens text l);
+             opnd
          | _ ->
              err el.espan
                (Printf.sprintf
@@ -2696,6 +2837,10 @@ and vec_check_elem ctx span elem =
       err span
         "Vec<string> is not in the sla unit 8 subset (string \
          elements need the ptr+len pair surface)"
+  | Raw_ptr ->
+      err span
+        "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
+         elements are a later slice)"
   | Prim t ->
       err span
         (Printf.sprintf
@@ -2721,10 +2866,17 @@ and vec_check_elem ctx span elem =
 and vec_elem_stride ctx span elem =
   vec_check_elem ctx span elem;
   match elem with
-  | Prim t -> elem_stride t
+  | Prim _ ->
+      (* Referee Vec slots are 8-byte words holding the
+         sign/zero-extended element (byte-observing corpus:
+         PTR_BYTE_AT over a Vec<i32> buffer reads the
+         extension bytes), so every primitive element takes
+         an 8-byte slot regardless of its width. *)
+      8
   | Struct_ty name -> align_up (struct_layout ctx span name).sl_size 8
   | Enum_ty name -> align_up (enum_layout ctx span name).el_size 8
   | Vec_ty _ -> 24
+  | Raw_ptr -> err span "internal: vec stride of a raw ptr element"
   | Array_ty _ -> err span "internal: vec stride of an array element"
   | Map_ty _ | Set_ty _ -> err span "internal: vec stride of a map/set element"
   | Closure_ty _ -> err span "internal: vec stride of a closure element"
@@ -2755,13 +2907,19 @@ and vec_load_cap ctx home = vec_load_field ctx home 16 "u64"
 and vec_copy_elem ctx span dst src elem =
   match elem with
   | Prim t ->
+      (* Copy the full 8-byte slot word so the extension
+         bytes travel with the element. *)
+      let wide =
+        if is_signed_ty t then Sa_types.I64 else Sa_types.U64
+      in
       let r = fresh_reg ctx in
       emit ctx
-        (Printf.sprintf "%s = load %s+0 as %s" r src (prim_name t));
+        (Printf.sprintf "%s = load %s+0 as %s" r src (prim_name wide));
       emit ctx
-        (Printf.sprintf "store %s+0, %s as %s" dst r (prim_name t))
+        (Printf.sprintf "store %s+0, %s as %s" dst r (prim_name wide))
   | Struct_ty _ | Enum_ty _ -> copy_aggregate ctx span dst src elem
   | Vec_ty inner -> vec_copy_into ctx span dst src inner
+  | Raw_ptr -> err span "internal: vec copy of a raw ptr element"
   | Array_ty _ -> err span "internal: vec copy of an array element"
   | Map_ty _ | Set_ty _ -> err span "internal: vec copy of a map/set element"
   | Closure_ty _ -> err span "internal: vec copy of a closure element"
@@ -2972,6 +3130,10 @@ and lower_vec_index_read ctx env (e : expr) target idx elem
   | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
       let (ptr, _elem) = vec_elem_home ctx env e in
       (Reg ptr, elem)
+  | Raw_ptr ->
+      err e.espan
+        "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
+         elements are a later slice)"
   | Array_ty _ ->
       err e.espan "Vec of fixed arrays is not in the sla unit 8 subset"
   | Map_ty _ | Set_ty _ ->
@@ -2998,11 +3160,20 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
           lower_expr ctx env ~expected:(Some (Prim t)) arg
         in
         let opnd = coerce ctx arg.espan opnd ty (Prim t) in
-        let v = wrap ctx arg.espan opnd t in
+        (* Store the canonical 8-byte slot word: narrow
+           signed elements sign-extend, unsigned/bool
+           zero-extend (referee slot caliber). *)
+        let wide =
+          if is_signed_ty t then Sa_types.I64 else Sa_types.U64
+        in
+        let v =
+          if t = Sa_types.I1 then opnd
+          else convert ctx arg.espan opnd t wide
+        in
         fun addr ->
           emit ctx
             (Printf.sprintf "store %s+0, %s as %s" addr
-               (operand_text v) (prim_name t))
+               (operand_text v) (prim_name wide))
     | Struct_ty _ | Enum_ty _ ->
         let (src, sty) = aggregate_home ctx env arg in
         if sty <> elem then
@@ -3025,6 +3196,10 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
         let tmp = vec_home_alloc ctx in
         vec_copy_into ctx arg.espan tmp src inner;
         fun addr -> vec_copy_into ctx arg.espan addr tmp inner
+    | Raw_ptr ->
+        err arg.espan
+          "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
+           elements are a later slice)"
     | Array_ty _ ->
         err arg.espan "Vec of fixed arrays is not in the sla unit 8 subset"
     | Map_ty _ | Set_ty _ ->
@@ -3098,6 +3273,10 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
     | Struct_ty _ | Enum_ty _ ->
         Some (aggregate_alloc ctx (aggregate_size ctx e.espan elem))
     | Vec_ty _ -> Some (vec_home_alloc ctx)
+    | Raw_ptr ->
+        err e.espan
+          "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
+           elements are a later slice)"
     | Array_ty _ ->
         err e.espan "Vec of fixed arrays is not in the sla unit 8 subset"
     | Map_ty _ | Set_ty _ ->
@@ -3172,6 +3351,10 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
     | Struct_ty _ | Enum_ty _ ->
         Some (aggregate_alloc ctx (aggregate_size ctx e.espan elem))
     | Vec_ty _ -> Some (vec_home_alloc ctx)
+    | Raw_ptr ->
+        err e.espan
+          "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
+           elements are a later slice)"
     | Array_ty _ ->
         err e.espan "Vec of fixed arrays is not in the sla unit 8 subset"
     | Map_ty _ | Set_ty _ ->
@@ -3774,6 +3957,14 @@ and vec_elem_eq ctx span a_addr b_addr elem : string =
       let r = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = eq %s, %s" r x y);
       r
+  | Raw_ptr ->
+      let x = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" x a_addr);
+      let y = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" y b_addr);
+      let r = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = eq %s, %s" r x y);
+      r
   | Vec_ty inner -> vec_content_eq ctx span a_addr b_addr inner
   | Struct_ty sname ->
       let sl = struct_layout ctx span sname in
@@ -4024,6 +4215,10 @@ and deep_fixup ctx span dst src ty =
 and aggregate_home ctx env (e : expr) : string * ty =
   match e.edesc with
   | Ident name ->
+      (* unit 20: navigating from a binding moved whole (a
+         deep literal fill) is a use after move; a moved
+         descendant field does not block sibling navigation. *)
+      check_place_nav ctx e.espan name;
       let (reg, ty, _pinned) = lookup_env e.espan env name in
       (match ty with
        | Struct_ty _ | Enum_ty _ -> (reg, ty)
@@ -4118,6 +4313,27 @@ and store_value_at ctx env span home off fty (value : expr) =
       let a = addr_of ctx home off in
       emit ctx (Printf.sprintf "store %s+0, %s as ptr" a text);
       emit ctx (Printf.sprintf "store %s+8, %s as u64" a len_text)
+  | Raw_ptr ->
+      let text =
+        match static_ty ctx env value with
+        | Some (Prim Sa_types.Ptr) ->
+            let (text, len_text) = string_operand ctx env value in
+            (* A frame-local string buffer stored as a raw ptr
+               would dangle if the aggregate escapes: heap-copy
+               non-durable bytes first, like a string field. *)
+            if Hashtbl.find_opt ctx.str_durable text = Some true then
+              text
+            else begin
+              let hb = fresh_reg ctx in
+              emit ctx (Printf.sprintf "%s = alloc %s" hb len_text);
+              copy_string_into ctx hb (text, len_text);
+              Hashtbl.replace ctx.str_durable hb true;
+              hb
+            end
+        | _ -> operand_text (lower_raw_ptr_arg ctx env value)
+      in
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as ptr" home off text)
   | Prim t ->
       let (opnd, ty) = lower_expr ctx env ~expected:(Some fty) value in
       let opnd = coerce ctx span opnd ty fty in
@@ -4186,7 +4402,9 @@ and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
            err value.espan
              (Printf.sprintf "struct '%s' has no field '%s'" name fname)
        | Some (_, fty, off) ->
-           store_value_at ctx env value.espan home off fty value)
+           store_value_at ctx env value.espan home off fty value;
+           consume_literal_fill_ident ctx env value
+             "by the struct literal field fill")
     fields;
   (match update with
    | None ->
@@ -4237,7 +4455,9 @@ and lower_enum_lit ctx env (e : expr) ename vname fields : operand * ty =
                     "variant '%s::%s' has no payload field '%s'"
                     ename vname fname)
            | Some (_, fty, off) ->
-               store_value_at ctx env value.espan home off fty value)
+               store_value_at ctx env value.espan home off fty value;
+               consume_literal_fill_ident ctx env value
+                 "by the enum literal payload fill")
         fields;
       List.iter
         (fun (fname, _, _) ->
@@ -4281,6 +4501,11 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
                   (Printf.sprintf "%s = load %s+%d as %s" r home off
                      (prim_name t));
                 (Reg r, Prim t)
+            | Raw_ptr ->
+                let r = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+%d as ptr" r home off);
+                (Reg r, Raw_ptr)
             | Array_ty _ | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
                 (Reg (addr_of ctx home off), fty)
             | Map_ty _ | Set_ty _ ->
@@ -4395,6 +4620,9 @@ and lower_arg ctx env (p : param) arg : string list =
                 p.pname)
        | _ -> ());
       [ borrow_text t; l ]
+  | Raw_ptr ->
+      let opnd = lower_raw_ptr_arg ctx env arg in
+      [ operand_text opnd ]
   | Prim _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:(Some p.pty) arg in
       if ty <> p.pty then
@@ -5514,6 +5742,9 @@ and lower_fmt_arg ctx env (a : expr) =
   | Some (Prim Sa_types.Ptr) ->
       let (t, l) = string_operand ctx env a in
       `Str (t, l)
+  | Some Raw_ptr ->
+      let (t, l) = string_operand ctx env a in
+      `Str (t, l)
   | Some (Array_ty _) ->
       err a.espan
         "arrays cannot be formatted with {} in sla unit 7 \
@@ -5870,6 +6101,75 @@ and lower_format_print ctx env span (fmt : string) (args : expr list) =
             | `F64buf _ -> err span "internal: rendered float piece"))
     pieces
 
+(* ---- raw ptr surface (unit 20 slice B) ----
+
+   [STR_PTR] projects a string value to its raw address,
+   [STR_LEN] its length; [PTR_BYTE_ADD]/[PTR_READ_U8]/
+   [PTR_BYTE_AT] are the byte-addressing primitives over raw
+   ptrs; [VEC_AS_PTR] exposes a Vec buffer base; [len] on a
+   raw ptr is a NUL scan ([__sla_cstr_len]).  SA [ptr_add]
+   needs a register base, so a [&SLA_STR_n] const operand is
+   materialised through a borrow temp first; the temp is
+   released after the consuming op.  A [PTR_READ_U8] on a
+   [ptr_add] result releases that register (the loop
+   redefinition guard), matching the referee's ephemeral
+   ptr_add temps. *)
+
+and ptr_reg_of ctx (opnd : operand) : string * bool =
+  match opnd with
+  | Reg r -> (r, false)
+  | Imm txt ->
+      let t = fresh_reg ctx in
+      if String.length txt > 0 && txt.[0] = '&' then
+        emit ctx (Printf.sprintf "%s = %s" t txt)
+      else emit ctx (Printf.sprintf "%s = %s as ptr" t txt);
+      (t, true)
+
+and lower_raw_ptr_arg ctx env (a : expr) : operand =
+  let (opnd, ty) = lower_expr ctx env ~expected:(Some Raw_ptr) a in
+  match ty with
+  | Raw_ptr -> opnd
+  | Prim Sa_types.Ptr ->
+      let (text, _len) = string_operand ctx env a in
+      if String.length text > 0 && text.[0] = '&' then Imm text
+      else Reg text
+  | _ ->
+      err a.espan
+        (Printf.sprintf "expected a raw ptr, got %s" (ty_name ty))
+
+and cstr_len_reg ctx base =
+  ctx.need_cstr_len_helper <- true;
+  let r = fresh_reg ctx in
+  emit ctx
+    (Printf.sprintf "%s = call @__sla_cstr_len(%s)" r
+       (borrow_text base));
+  r
+
+(* A raw ptr return value: a string value returned as [ptr]
+   heap-copies its bytes when they are frame-local, so the
+   returned address never dangles (mirrors the string return
+   durability rule). *)
+and raw_ptr_return_operand ctx env (e : expr) : operand =
+  let (opnd, ty) = lower_expr ctx env ~expected:(Some Raw_ptr) e in
+  match ty with
+  | Raw_ptr -> opnd
+  | Prim Sa_types.Ptr ->
+      let (text, len_text) = string_operand ctx env e in
+      if Hashtbl.find_opt ctx.str_durable text = Some true then
+        if String.length text > 0 && text.[0] = '&' then Imm text
+        else Reg text
+      else begin
+        let hb = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = alloc %s" hb len_text);
+        copy_string_into ctx hb (text, len_text);
+        Hashtbl.replace ctx.str_durable hb true;
+        Reg hb
+      end
+  | _ ->
+      err e.espan
+        (Printf.sprintf
+           "return value has type %s, expected ptr" (ty_name ty))
+
 and lower_call ctx env ~expected (e : expr) name args =
   match List.assoc_opt name env with
   | Some (reg, Closure_ty _, _) ->
@@ -5946,6 +6246,97 @@ and lower_call ctx env ~expected (e : expr) name args =
      | _ ->
          err e.espan
            "str_eq takes exactly two string arguments in sla unit 7")
+  end else if name = "STR_PTR" then begin
+    (match args with
+     | [ a ] ->
+         let (text, _len) = string_operand ctx env a in
+         let opnd =
+           if String.length text > 0 && text.[0] = '&' then Imm text
+           else Reg text
+         in
+         (opnd, Raw_ptr)
+     | _ -> err e.espan "STR_PTR takes exactly one argument")
+  end else if name = "STR_LEN" then begin
+    (match args with
+     | [ a ] ->
+         (match static_ty ctx env a with
+          | Some Raw_ptr ->
+              let (text, len_text) = string_operand ctx env a in
+              ignore text;
+              let is_digits =
+                String.length len_text > 0
+                && len_text.[0] >= '0' && len_text.[0] <= '9'
+              in
+              if is_digits then (Imm len_text, Prim Sa_types.U64)
+              else
+                (wrap ctx e.espan (Reg len_text) Sa_types.U64,
+                 Prim Sa_types.U64)
+          | _ ->
+              let (_text, len_text) = string_operand ctx env a in
+              let is_digits =
+                String.length len_text > 0
+                && len_text.[0] >= '0' && len_text.[0] <= '9'
+              in
+              if is_digits then (Imm len_text, Prim Sa_types.U64)
+              else
+                (wrap ctx e.espan (Reg len_text) Sa_types.U64,
+                 Prim Sa_types.U64))
+     | _ -> err e.espan "STR_LEN takes exactly one argument")
+  end else if name = "PTR_BYTE_ADD" then begin
+    (match args with
+     | [ p; n ] ->
+         let popnd = lower_raw_ptr_arg ctx env p in
+         let (nopnd, nty) =
+           lower_expr ctx env ~expected:(Some (Prim Sa_types.U64)) n
+         in
+         let nopnd = coerce ctx n.espan nopnd nty (Prim Sa_types.U64) in
+         let (base, mat) = ptr_reg_of ctx popnd in
+         let r = fresh_reg ctx in
+         emit ctx
+           (Printf.sprintf "%s = ptr_add %s, %s" r base
+              (operand_text nopnd));
+         Hashtbl.replace ctx.raw_ptr_add_regs r ();
+         if mat then emit ctx (Printf.sprintf "!%s" base);
+         (Reg r, Raw_ptr)
+     | _ -> err e.espan "PTR_BYTE_ADD takes exactly two arguments")
+  end else if name = "PTR_READ_U8" then begin
+    (match args with
+     | [ p ] ->
+         let popnd = lower_raw_ptr_arg ctx env p in
+         let (base, mat) = ptr_reg_of ctx popnd in
+         let r = fresh_reg ctx in
+         emit ctx (Printf.sprintf "%s = load %s+0 as u8" r base);
+         if Hashtbl.mem ctx.raw_ptr_add_regs base then begin
+           emit ctx (Printf.sprintf "!%s" base);
+           Hashtbl.remove ctx.raw_ptr_add_regs base
+         end else if mat then emit ctx (Printf.sprintf "!%s" base);
+         (Reg r, Prim Sa_types.U8)
+     | _ -> err e.espan "PTR_READ_U8 takes exactly one argument")
+  end else if name = "PTR_BYTE_AT" then begin
+    (match args with
+     | [ p; n ] ->
+         let popnd = lower_raw_ptr_arg ctx env p in
+         let (nopnd, nty) =
+           lower_expr ctx env ~expected:(Some (Prim Sa_types.U64)) n
+         in
+         let nopnd = coerce ctx n.espan nopnd nty (Prim Sa_types.U64) in
+         let (base, mat) = ptr_reg_of ctx popnd in
+         let t = fresh_reg ctx in
+         emit ctx
+           (Printf.sprintf "%s = ptr_add %s, %s" t base
+              (operand_text nopnd));
+         let r = fresh_reg ctx in
+         emit ctx (Printf.sprintf "%s = load %s+0 as u8" r t);
+         emit ctx (Printf.sprintf "!%s" t);
+         if mat then emit ctx (Printf.sprintf "!%s" base);
+         (Reg r, Prim Sa_types.U8)
+     | _ -> err e.espan "PTR_BYTE_AT takes exactly two arguments")
+  end else if name = "VEC_AS_PTR" then begin
+    (match args with
+     | [ v ] ->
+         let (home, _elem) = lower_vec_value ctx env v in
+         (Reg (vec_load_buf ctx home), Raw_ptr)
+     | _ -> err e.espan "VEC_AS_PTR takes exactly one argument")
   end else if name = "len" then begin
     (match args with
      | [ a ] ->
@@ -5964,6 +6355,20 @@ and lower_call ctx env ~expected (e : expr) name args =
               let (home, _ty) = lower_coll_value ctx env a in
               let len = vec_load_len ctx home in
               (wrap ctx e.espan (Reg len) ty, Prim ty)
+          | Some Raw_ptr ->
+              (* len on a raw ptr: a known string length wins,
+                 otherwise a NUL scan (referee DEF-2 caliber),
+                 never a slice field.  [string_operand] carries
+                 both routes. *)
+              let (_t, len_text) = string_operand ctx env a in
+              let is_digits =
+                String.length len_text > 0
+                && len_text.[0] >= '0' && len_text.[0] <= '9'
+              in
+              if is_digits then
+                (int_operand e.espan len_text None ty ~neg:false,
+                 Prim ty)
+              else (wrap ctx e.espan (Reg len_text) ty, Prim ty)
           | Some (Prim Sa_types.Ptr) ->
               let (_t, len_text) = string_operand ctx env a in
               let is_digits =
@@ -6129,6 +6534,19 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
       emit ctx
         (Printf.sprintf "%s = %s %s, %s" r
            (match op with Eq -> "eq" | _ -> "ne") ha hb);
+      (Reg r, Prim Sa_types.I1)
+  | Eq | Ne
+    when (match (static_ty ctx env a, static_ty ctx env b) with
+          | Some Raw_ptr, Some Raw_ptr -> true
+          | _ -> false) ->
+      (* Raw ptr equality is address equality (unit 20). *)
+      let (oa, _) = lower_expr ctx env ~expected:(Some Raw_ptr) a in
+      let (ob, _) = lower_expr ctx env ~expected:(Some Raw_ptr) b in
+      let r = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = %s %s, %s" r
+           (match op with Eq -> "eq" | _ -> "ne")
+           (operand_text oa) (operand_text ob));
       (Reg r, Prim Sa_types.I1)
   | Eq | Ne
     when (match (static_ty ctx env a, static_ty ctx env b) with
@@ -6549,6 +6967,10 @@ and make_result_slot ctx span result_ty string_buf_size =
       Hashtbl.replace ctx.str_lens buf len_slot;
       Hashtbl.replace ctx.str_maxlen buf string_buf_size;
       `Str (buf, len_slot)
+  | Raw_ptr ->
+      err span
+        "a branch producing a raw ptr is not in the sla unit \
+         20 subset (raw ptr branch results are a later slice)"
   | Prim t ->
       let r = fresh_reg ctx in
       emit ctx
@@ -6953,6 +7375,11 @@ and bind_payload_field ctx env span home fty off bname =
       emit ctx
         (Printf.sprintf "%s = load %s+%d as %s" r home off (prim_name t));
       (bname, (r, Prim t, false)) :: env
+  | Raw_ptr ->
+      let r = fresh_reg ctx in
+      emit ctx
+        (Printf.sprintf "%s = load %s+%d as ptr" r home off);
+      (bname, (r, Raw_ptr, false)) :: env
   | Array_ty (elem, n) ->
       let dst = array_home ctx elem n in
       array_copy ctx span dst (addr_of ctx home off) elem n;
@@ -7335,6 +7762,7 @@ and lower_switch ctx env (e : expr) scrut cases : operand * ty =
   let scrut_is_string =
     match static_ty ctx env scrut with
     | Some (Prim Sa_types.Ptr) -> true
+    | Some Raw_ptr -> true
     | _ -> false
   in
   if has_str_pat || scrut_is_string then
@@ -8030,6 +8458,18 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                    (Printf.sprintf
                       "let '%s' annotated %s but value has type %s" name
                       (ty_name (Prim pt)) (ty_name ty)))
+        | Some Raw_ptr when ty = Prim Sa_types.Ptr ->
+            (* A string value bound to a raw ptr annotation
+               keeps its known length for later C-string
+               reads (unit 20). *)
+            let (text, len_text) = string_operand ctx env value in
+            Hashtbl.replace ctx.str_lens text len_text;
+            let opnd =
+              if String.length text > 0 && text.[0] = '&' then
+                Imm text
+              else Reg text
+            in
+            (opnd, Raw_ptr)
         | Some t when t <> ty ->
             err s.sspan
               (Printf.sprintf "let '%s' annotated %s but value has type %s"
@@ -8123,6 +8563,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                 let home = vec_home_alloc ctx in
                 coll_copy_into ctx s.sspan home (operand_text opnd) ty;
                 ((name, (home, ty, true)) :: env, false))
+       | Raw_ptr ->
+           (* Raw ptr binding: the env reg is the ptr operand
+              text itself (a const, a ptr_add result, a field
+              load); non-owning, no move tracking. *)
+           ((name, (operand_text opnd, ty, false)) :: env, false)
        | Prim t ->
            ctx.reg_counter <- ctx.reg_counter + 1;
            let reg = Printf.sprintf "%s_%d" name ctx.reg_counter in
@@ -8371,6 +8816,28 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                           loop is not in the sla unit 7 subset";
                      let (text, _len) = string_operand ctx env value in
                      ((name, (text, ty, false)) :: env, false)
+                 | Raw_ptr ->
+                     let opnd =
+                       match static_ty ctx env value with
+                       | Some (Prim Sa_types.Ptr) ->
+                           let (text, len_text) =
+                             string_operand ctx env value
+                           in
+                           Hashtbl.replace ctx.str_lens text len_text;
+                           if String.length text > 0 && text.[0] = '&'
+                           then Imm text
+                           else Reg text
+                       | _ -> lower_raw_ptr_arg ctx env value
+                     in
+                     if pinned then begin
+                       let text = operand_text opnd in
+                       if text <> old_reg then
+                         emit ctx
+                           (Printf.sprintf "%s = %s" old_reg text);
+                       (env, false)
+                     end else
+                       ((name, (operand_text opnd, ty, false)) :: env,
+                        false)
                  | Prim t ->
                      let (opnd, vty) =
                        lower_expr ctx env ~expected:(Some ty) value
@@ -8539,6 +9006,10 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                   (ty_name (Vec_ty selem)) (ty_name (Vec_ty elem)));
            vec_copy_into ctx s.sspan out src elem;
            emit_terminator ctx "return"
+       | Some e, Raw_ptr ->
+           let opnd = raw_ptr_return_operand ctx env e in
+           emit_terminator ctx
+             (Printf.sprintf "return %s" (operand_text opnd))
        | Some e, Prim ret ->
            let (opnd, ty) = lower_expr ctx env ~expected:(Some (Prim ret)) e in
            let opnd = coerce ctx s.sspan opnd ty (Prim ret) in
@@ -8730,6 +9201,7 @@ let lower_func ctx (f : func_decl) =
     f.params;
   (match f.ret_ty with
    | Prim t -> check_lowerable_ty f.fspan t
+   | Raw_ptr -> ()
    | Array_ty (elem, _) -> check_array_elem f.fspan elem
    | Struct_ty _ | Enum_ty _ -> ()
    | Vec_ty elem -> vec_check_elem ctx f.fspan elem
@@ -8745,6 +9217,7 @@ let lower_func ctx (f : func_decl) =
     (fun (p : param) ->
        (match p.pty with
         | Prim t -> check_lowerable_ty f.fspan t
+        | Raw_ptr -> ()
         | Array_ty (elem, _) -> check_array_elem f.fspan elem
         | Struct_ty _ | Enum_ty _ -> ()
         | Vec_ty elem -> vec_check_elem ctx f.fspan elem
@@ -8803,6 +9276,7 @@ let lower_func ctx (f : func_decl) =
   let sa_ret_name =
     match f.ret_ty with
     | Prim Sa_types.Ptr -> "void"
+    | Raw_ptr -> "ptr"
     | Prim t -> prim_name t
     | _ -> "void"
   in
@@ -8818,6 +9292,7 @@ let lower_func ctx (f : func_decl) =
                   [ Printf.sprintf "&%s: ptr" p.pname;
                     Printf.sprintf "%s__sla_len: u64" p.pname ]
               | Prim t -> [ Printf.sprintf "%s: %s" p.pname (prim_name t) ]
+              | Raw_ptr -> [ Printf.sprintf "%s: ptr" p.pname ]
               | Array_ty _ | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
                   [ Printf.sprintf "%s: ptr" p.pname ]
               | Map_ty _ | Set_ty _ ->
@@ -8882,6 +9357,7 @@ let lower_func ctx (f : func_decl) =
                "extern fn string parameters are not in the sla \
                 unit 7 subset (the ptr+len pair has no extern \
                 surface)"
+         | Raw_ptr -> ()
          | Prim _ -> ()
          | Ty_var _ | Generic_ty _ -> err f.fspan "internal: generic type was not monomorphized")
       f.params;
@@ -8929,6 +9405,18 @@ let lower_func ctx (f : func_decl) =
                Hashtbl.replace ctx.str_lens p.pname
                  (p.pname ^ "__sla_len");
                Hashtbl.replace ctx.str_durable p.pname true;
+               (p.pname, (p.pname, p.pty, false))
+           | Raw_ptr ->
+               (* Raw ptr parameter: a plain address with no
+                  hidden length.  Clear any string side-table
+                  entries a same-named String parameter of an
+                  earlier function registered (the tables are
+                  keyed by register name across functions), so
+                  C-string reads scan instead of reading a
+                  stale length register. *)
+               Hashtbl.remove ctx.str_lens p.pname;
+               Hashtbl.remove ctx.str_maxlen p.pname;
+               Hashtbl.remove ctx.str_info p.pname;
                (p.pname, (p.pname, p.pty, false))
            | _ -> (p.pname, (p.pname, p.pty, false)))
         f.params
@@ -9022,6 +9510,10 @@ let lower_func ctx (f : func_decl) =
                  (ty_name (Array_ty (elem, n))));
           array_copy ctx t.espan out src elem n;
           emit_terminator ctx "return"
+      | Some t, Raw_ptr ->
+          let opnd = raw_ptr_return_operand ctx env' t in
+          emit_terminator ctx
+            (Printf.sprintf "return %s" (operand_text opnd))
       | Some t, Prim ret when ret <> Sa_types.Void ->
           let (opnd, ty) = lower_expr ctx env' ~expected:(Some (Prim ret)) t in
           let opnd = coerce ctx t.espan opnd ty (Prim ret) in
@@ -9081,7 +9573,8 @@ let resolved_imports =
     "sa_std/string_format.sa"; "sa_std/core/slice.sa";
     "sa_std/vec.sa"; "sa_std/hashmap.sa"; "sa_std/btree_map.sa";
     "sa_std/hashset.sa"; "sa_std/btree_set.sa";
-    "sa_std/core/option.sa"; "sa_std/core/result.sa" ]
+    "sa_std/core/option.sa"; "sa_std/core/result.sa";
+    "sa_std/ptr.sa" ]
 
 let lower_program (prog : program) : string =
   let prog = Sla_mono.monomorphize prog in
@@ -9163,6 +9656,8 @@ let lower_program (prog : program) : string =
     in_return = false; loop_frames = [];
       need_print_extern = false; need_str_eq_helper = false;
       need_str_cmp_helper = false;
+      need_cstr_len_helper = false;
+      raw_ptr_add_regs = Hashtbl.create 16;
       need_print_i64 = false; need_print_u64 = false;
       need_print_bool = false; need_str_build = false;
       need_fmt_f64 = false; loops = [];
@@ -9280,6 +9775,22 @@ let lower_program (prog : program) : string =
       \    return 1\n\
        L_SEQ_NO:\n\
       \    return 0\n\n";
+  if ctx.need_cstr_len_helper then
+    Buffer.add_string head
+      "@__sla_cstr_len(&p: ptr) -> u64:\n\
+       L_ENTRY:\n\
+      \    i = 0 as u64\n\
+       L_CLEN_HEAD:\n\
+      \    pa = ptr_add p, i\n\
+      \    b = load pa+0 as u8\n\
+      \    !pa\n\
+      \    z = eq b, 0\n\
+      \    br z -> L_CLEN_DONE, L_CLEN_BODY\n\
+       L_CLEN_BODY:\n\
+      \    i = add i, 1\n\
+      \    jmp L_CLEN_HEAD\n\
+       L_CLEN_DONE:\n\
+      \    return i\n\n";
   if ctx.need_str_cmp_helper then
     Buffer.add_string head
       "@__sla_str_cmp(&a: ptr, alen: u64, &b: ptr, blen: u64) -> i32:\n\

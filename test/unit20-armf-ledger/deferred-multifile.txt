@@ -1,0 +1,35 @@
+# sla unit20 Arm F pinned ledger (muse 63008). Source: unit19-armf.jsonl (unit20-fix5 run), htch-runtime, tree acee66f+unit20ptrdiff, test_sla.exe --run-file.
+# DEFERRED: import_fixtures/ + diagnostics/ multi-file semantics; single-file runner unsound. Listed, not run.
+diagnostics/bigint_expr/repro.sla
+diagnostics/bigint_expr/sla_std/bigint.sla
+diagnostics/bigint_expr_unpinned/repro.sla
+diagnostics/extra_closing_brace.sla
+diagnostics/go_diag_async_callee.sla
+diagnostics/go_diag_async_select.sla
+diagnostics/go_diag_async_send.sla
+diagnostics/go_diag_borrow_payload.sla
+diagnostics/go_diag_closure_callee.sla
+diagnostics/go_diag_defer_noncall.sla
+diagnostics/go_diag_method_callee.sla
+diagnostics/go_diag_nonvoid_callee.sla
+diagnostics/go_diag_two_params.sla
+diagnostics/outer_box_into_raw_in_loop.sla
+diagnostics/outer_implicit_move_in_loop.sla
+diagnostics/refcell_outer_release_in_loop.sla
+diagnostics/user_macro_aggregate_move_use_after.sla
+diagnostics/user_macro_conditional_move.sla
+diagnostics/user_macro_deref_move_use_after.sla
+import_fixtures/nested/uses_contract.sla
+import_fixtures/output_relative/helper.sla
+import_fixtures/output_relative/main.sla
+import_fixtures/overload_fixture.sla
+import_fixtures/shapes.sla
+import_fixtures/std_nested/uses_vec.sla
+import_fixtures/transitive_types.sla
+import_fixtures/transitive_user.sla
+import_fixtures/using_ext_geo_ext.sla
+import_fixtures/using_ext_geo_types.sla
+import_fixtures/using_ext_hidden.sla
+import_fixtures/wildcard/a_types.sla
+import_fixtures/wildcard/b_funcs.sla
+import_fixtures/xlvi_chan_select_helper.sla

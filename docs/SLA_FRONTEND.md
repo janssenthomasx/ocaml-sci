@@ -1099,6 +1099,49 @@ Iterator methods stay loudly rejected.
   196/130/629/28/101 as above; full-corpus scan 925/925
   pass, 0 test-failures, 0 regressions.
 
+## Unit 20 — ptr import resolution and the Raw_ptr surface (muse 63008)
+
+Slice B of the unit-20 expansion: import resolution first.
+`sa_std/ptr.sa` now resolves, and the ptr surface it
+exposes is implemented end to end. The parser splits the
+`ptr` type from `String` into a distinct `Raw_ptr` type;
+the builtins `STR_PTR`, `STR_LEN`, `PTR_BYTE_ADD`,
+`PTR_READ_U8`, `PTR_BYTE_AT` and `VEC_AS_PTR` lower
+directly, `len(rawptr)` scans for the C-string
+terminator, `int` casts to `ptr`, and raw pointers
+compare with `Eq`. A `Raw_ptr` element materializes into
+a `[ptr; N]` array through the C-string pair, so fixed
+arrays of ptr accept both literal and inferred raw
+elements.
+
+- Deep-binding move tracking: filling a struct or enum
+  literal from an owned struct/enum binding moves that
+  binding, so a later read of the moved binding (or a
+  navigation through it) rejects with
+  `error.UseAfterMove`. This clears the candidate run's
+  single F1 TRUEFAIL-rc0
+  (`test_error_deep_copy_literal_live_binding`), which
+  the unit-19 baseline had masked behind the unresolved
+  `sa_std/ptr.sa` import.
+- Arm F ledger: the fix5 run (1118 files) is pinned in
+  `test/unit20-armf-ledger/` — F1 referee-rejects 196/196
+  reject-ok, F2 must-pass 148 with 611 outside-subset
+  rejects, F3 must-pass 28 with 101 outside-subset
+  rejects, 33 multi-file cases deferred. Against the
+  unit-19 ledger, 18 verdicts flip reject-to-pass with
+  zero regressions: 9 of the 10 ptr.sa-only scope files
+  clear (`push_preserved_element` stays at the
+  `Vec<string>` layer) plus 9 ptr-adjacent files. The
+  unresolved-import category drops from 62 to 52. The
+  `hollow_body_sentinel` pin is unchanged.
+- Tests: `test/test_sla.ml` unit-20 cases (ptr builtins,
+  `len(rawptr)`, int-to-ptr cast, raw-ptr `Eq`, ptr
+  fixed arrays, literal deep-binding move rejects);
+  suite 694 passed / 0 failed / 0 skipped; `test_sci`
+  558/0/0 unchanged; Arm F 196/148/611/28/101 as above;
+  full-corpus scan 925/925 pass, 0 test-failures,
+  0 regressions.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at
