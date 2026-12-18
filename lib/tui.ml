@@ -26,6 +26,7 @@ type session = {
   mutable entered : bool;
   mutable saved : Unix.terminal_io option;
   mutable queue : string; (* pending input bytes, parser consumes head *)
+  mutable cursor : (int * int * bool) option;
 }
 
 let create_session cols rows =
@@ -33,7 +34,7 @@ let create_session cols rows =
   { cols; rows;
     cur = Array.make n default_cell;
     prev = Array.make n invalid_cell;
-    entered = false; saved = None; queue = "" }
+    entered = false; saved = None; queue = ""; cursor = None }
 
 let valid_size cols rows =
   cols >= 1 && cols <= max_cols && rows >= 1 && rows <= max_rows
@@ -104,6 +105,10 @@ let write_text s x y text fg bg attrs =
     (0, !written)
   end
 
+let set_cursor s x y visible =
+  if x < 0 || x >= s.cols || y < 0 || y >= s.rows then 3
+  else begin s.cursor <- Some (x, y, visible); 0 end
+
 let attr_sgr = [ (1, "1"); (2, "2"); (4, "3"); (8, "4"); (16, "5");
                  (32, "7"); (64, "9") ]
 
@@ -159,6 +164,11 @@ let render s =
     done
   done;
   if !any then Buffer.add_string buf "\027[0m";
+  (match s.cursor with
+   | Some (cx, cy, vis) ->
+       Buffer.add_string buf (Printf.sprintf "\027[%d;%dH" (cy + 1) (cx + 1));
+       Buffer.add_string buf (if vis then "\027[?25h" else "\027[?25l")
+   | None -> ());
   s.prev <- Array.copy s.cur;
   Buffer.contents buf
 
@@ -170,8 +180,8 @@ let render_peek s =
   s.prev <- saved;
   out
 
-let enter_seq = "\027[?1049h\027[?1000h\027[?1006h\027[?25l\027[2J\027[H"
-let leave_seq = "\027[?25h\027[?1006l\027[?1000l\027[?1049l"
+let enter_seq = "\027[?1049h\027[?1000h\027[?1006h\027[?2004h\027[?25l\027[2J\027[H"
+let leave_seq = "\027[?25h\027[?2004l\027[?1006l\027[?1000l\027[?1049l"
 
 let write_all fd str =
   let b = Bytes.of_string str in
@@ -351,10 +361,12 @@ let parse_queue s =
                | 14 -> key_f1 + 3 | 15 -> key_f1 + 4 | 17 -> key_f1 + 5
                | 18 -> key_f1 + 6 | 19 -> key_f1 + 7 | 20 -> key_f1 + 8
                | 21 -> key_f1 + 9 | 23 -> key_f1 + 10 | 24 -> key_f1 + 11
+               | 200 -> -5 | 201 -> -6
                | _ -> 0)
           | _ -> 0
         in
         if code = 0 then Some no_event
+        else if code < 0 then Some { no_event with kind = -code }
         else
           Some (key_event code
                   (if final = 'Z' then mods lor 1 else mods))

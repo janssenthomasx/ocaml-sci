@@ -32217,7 +32217,7 @@ and call_builtin it name args =
        | None -> VInt 1L
        | Some _ ->
            (* bits: 1 raw/alt, 2 mouse, 4 truecolor, 8 diff render *)
-           mem_store it (need 0) U32 (VInt 15L);
+           mem_store it (need 0) U32 (VInt 159L);
            VInt 0L)
   | "sa_std_tui_create" ->
       (match decode_ptr it (need 2) with
@@ -32404,6 +32404,19 @@ and call_builtin it name args =
                 put 3 ev.Tui.y; put 4 ev.Tui.mods; put 5 ev.Tui.button;
                 put 6 0; put 7 0;
                 VInt (Int64.of_int rc)))
+  | "sa_std_tui_set_cursor" ->
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.tuis h with
+       | None -> VInt 2L
+       | Some s ->
+           let x = to_int64 (need 1) and y = to_int64 (need 2) in
+           if x < 0L || x >= Int64.of_int s.Tui.cols
+              || y < 0L || y >= Int64.of_int s.Tui.rows
+           then VInt 3L
+           else
+             VInt (Int64.of_int
+                     (Tui.set_cursor s (Int64.to_int x) (Int64.to_int y)
+                        (to_int64 (need 3) <> 0L))))
   | "sa_coop_take_result" ->
       mem_store it (need 0) I32 (VInt 0L);
       VInt 1L

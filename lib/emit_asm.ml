@@ -1323,7 +1323,7 @@ let builtin_externs =
     "sa_num_add_checked"; "sa_num_sub_checked"; "sa_num_mul_checked";
     "sa_idmap_new"; "sa_idmap_free"; "sa_idmap_set"; "sa_idmap_get"; "sa_idmap_set_u64"; "sa_idmap_get_u64"; "sa_idmap_has"; "sa_idmap_remove"; "sa_idmap_len"; "sa_idmap_clear"; "sa_idset_new"; "sa_idset_free"; "sa_idset_add"; "sa_idset_has"; "sa_idset_remove"; "sa_idset_len"; "sa_idset_clear";
     "sa_term_raw_enter"; "sa_term_raw_leave"; "sa_term_winsize";
-    "sa_std_tui_supported"; "sa_std_tui_create"; "sa_std_tui_destroy"; "sa_std_tui_enter"; "sa_std_tui_leave"; "sa_std_tui_resize"; "sa_std_tui_size"; "sa_std_tui_clear"; "sa_std_tui_invalidate"; "sa_std_tui_set_cell"; "sa_std_tui_write_text"; "sa_std_tui_render"; "sa_std_tui_flush"; "sa_std_tui_feed"; "sa_std_tui_poll_event";
+    "sa_std_tui_supported"; "sa_std_tui_create"; "sa_std_tui_destroy"; "sa_std_tui_enter"; "sa_std_tui_leave"; "sa_std_tui_resize"; "sa_std_tui_size"; "sa_std_tui_clear"; "sa_std_tui_invalidate"; "sa_std_tui_set_cell"; "sa_std_tui_write_text"; "sa_std_tui_render"; "sa_std_tui_flush"; "sa_std_tui_feed"; "sa_std_tui_poll_event"; "sa_std_tui_set_cursor";
     "sa_term_epoll_create"; "sa_term_epoll_ctl"; "sa_term_epoll_wait";
     "sa_term_epoll_close";
     "sa_std_compress_supported"; "sa_std_compress_encode"; "sa_std_compress_decode";
