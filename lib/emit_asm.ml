@@ -1301,6 +1301,7 @@ let builtin_externs =
     "sa_signal_watch"; "sa_signal_pending"; "sa_signal_ignore";
     "sa_sigprocmask"; "sa_sigpending";
     "sa_signal_default"; "sa_alarm"; "sa_ioctl";
+    "sa_setitimer"; "sa_getitimer";
     "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
     "sa_thread_into_pthread_t"; "sa_thread_raw_pthread_join";
     "sa_task_spawn"; "sa_task_join"; "sa_task_yield"; "sa_task_sleep_ms";
@@ -12548,7 +12549,7 @@ let emit_builtins ~link ~mode m buf =
       "sa_signal_watch";
       "sa_signal_pending"; "sa_signal_ignore"; "sa_signal_default";
       "sa_sigprocmask"; "sa_sigpending";
-      "sa_alarm"; "sa_ioctl" ]
+      "sa_alarm"; "sa_ioctl"; "sa_setitimer"; "sa_getitimer" ]
   in
   if List.exists (fun n -> declared n && not (defined n)) unix_names then begin
     let errno_write reg =
@@ -12866,6 +12867,137 @@ let emit_builtins ~link ~mode m buf =
       e ".Lsignal_einval2:";
       e "    mov rax, -22";
       e "    jmp .Lunix_err"
+    end;
+    if (declared "sa_setitimer" && not (defined "sa_setitimer"))
+       || (declared "sa_getitimer" && not (defined "sa_getitimer")) then begin
+      (* itimer exits (komodo 63514): times are i64 nanoseconds,
+         which 0=REAL 1=VIRTUAL 2=PROF, 0 success / -errno.
+         Kernel itimerval is interval timeval then value timeval;
+         sub-microsecond remainder truncates, old/current values
+         saturate at INT64_MAX ns. *)
+      e ".Litimer_store:";
+      (* rax=ns (>=0) rdi=&timeval; clobbers rax rdx r9 *)
+      e "    xor edx, edx";
+      e "    mov r9, 1000000000";
+      e "    div r9";
+      e "    mov [rdi], rax";
+      e "    mov rax, rdx";
+      e "    xor edx, edx";
+      e "    mov r9d, 1000";
+      e "    div r9";
+      e "    mov [rdi+8], rax";
+      e "    ret";
+      e ".Litimer_load:";
+      (* rdi=&timeval -> rax=ns saturated; clobbers rcx *)
+      e "    mov rax, [rdi]";
+      e "    test rax, rax";
+      e "    jl .Litimer_load_zero";
+      e "    mov rcx, 9223372036";
+      e "    cmp rax, rcx";
+      e "    ja .Litimer_load_sat";
+      e "    imul rax, rax, 1000000000";
+      e "    mov rcx, [rdi+8]";
+      e "    imul rcx, rcx, 1000";
+      e "    add rax, rcx";
+      e "    ret";
+      e ".Litimer_load_zero:";
+      e "    xor eax, eax";
+      e "    ret";
+      e ".Litimer_load_sat:";
+      e "    mov rax, 9223372036854775807";
+      e "    ret";
+      if declared "sa_setitimer" && not (defined "sa_setitimer") then begin
+        e "sa_setitimer:";
+        e "    cmp rdi, 2";
+        e "    ja .Lunix_einval";
+        e "    test rsi, rsi";
+        e "    jl .Lunix_einval";
+        e "    test rdx, rdx";
+        e "    jl .Lunix_einval";
+        e "    push rbx";
+        e "    push r12";
+        e "    push r13";
+        e "    push r14";
+        e "    mov r13, rdi";
+        e "    mov r14, rdx";
+        e "    mov rbx, rcx";
+        e "    mov r12, r8";
+        e "    sub rsp, 64";
+        e "    mov rax, rsi";
+        e "    mov rdi, rsp";
+        e "    call .Litimer_store";
+        e "    mov rax, r14";
+        e "    lea rdi, [rsp+16]";
+        e "    call .Litimer_store";
+        e "    mov rdi, r13";
+        e "    mov rsi, rsp";
+        e "    lea rdx, [rsp+32]";
+        e "    mov eax, 38";
+        e "    syscall";
+        e "    cmp rax, 0";
+        e "    jl .Litimer_set_err";
+        e "    test rbx, rbx";
+        e "    jz .Litimer_set_old_value";
+        e "    lea rdi, [rsp+32]";
+        e "    call .Litimer_load";
+        e "    mov [rbx], rax";
+        e ".Litimer_set_old_value:";
+        e "    test r12, r12";
+        e "    jz .Litimer_set_done";
+        e "    lea rdi, [rsp+48]";
+        e "    call .Litimer_load";
+        e "    mov [r12], rax";
+        e ".Litimer_set_done:";
+        e "    xor eax, eax";
+        e "    add rsp, 64";
+        e "    pop r14";
+        e "    pop r13";
+        e "    pop r12";
+        e "    pop rbx";
+        e "    ret";
+        e ".Litimer_set_err:";
+        e "    add rsp, 64";
+        e "    pop r14";
+        e "    pop r13";
+        e "    pop r12";
+        e "    pop rbx";
+        e "    jmp .Lunix_err"
+      end;
+      if declared "sa_getitimer" && not (defined "sa_getitimer") then begin
+        e "sa_getitimer:";
+        e "    cmp rdi, 2";
+        e "    ja .Lunix_einval";
+        e "    test rsi, rsi";
+        e "    jz .Lunix_efault";
+        e "    test rdx, rdx";
+        e "    jz .Lunix_efault";
+        e "    push rbx";
+        e "    push r12";
+        e "    mov rbx, rsi";
+        e "    mov r12, rdx";
+        e "    sub rsp, 32";
+        e "    mov rsi, rsp";
+        e "    mov eax, 36";
+        e "    syscall";
+        e "    cmp rax, 0";
+        e "    jl .Litimer_get_err";
+        e "    mov rdi, rsp";
+        e "    call .Litimer_load";
+        e "    mov [rbx], rax";
+        e "    lea rdi, [rsp+16]";
+        e "    call .Litimer_load";
+        e "    mov [r12], rax";
+        e "    xor eax, eax";
+        e "    add rsp, 32";
+        e "    pop r12";
+        e "    pop rbx";
+        e "    ret";
+        e ".Litimer_get_err:";
+        e "    add rsp, 32";
+        e "    pop r12";
+        e "    pop rbx";
+        e "    jmp .Lunix_err"
+      end
     end;
     if declared "sa_ioctl" && not (defined "sa_ioctl") then begin
       (* sa_ioctl(fd, request, buf): whitelisted terminal requests.

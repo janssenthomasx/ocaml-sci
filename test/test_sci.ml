@@ -30816,6 +30816,304 @@ let test_signal () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "signal asm" false (Printexc.to_string e))
 
+
+let test_itimer () =
+  let src = prelude ^ {|@extern sa_setitimer(which: i64, interval_ns: i64, value_ns: i64, &old_interval: ptr, &old_value: ptr) -> i64
+@extern sa_getitimer(which: i64, &interval: ptr, &value: ptr) -> i64
+@chk(v: i64, want: i64) -> i64:
+L_E:
+    ok = eq v, want
+    !v
+    !want
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 1
+L_N:
+    !ok
+    return 0
+@main() -> i32:
+L_E:
+    cnt = 0 as i64
+    oi = alloc 8
+    ov = alloc 8
+    gi = alloc 8
+    gv = alloc 8
+    r = call @sa_setitimer(0, 0, 0, &oi, &ov)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_getitimer(0, &gi, &gv)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load gi+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load gv+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_setitimer(0, 1500000000, 60000000000, &oi, &ov)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load oi+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load ov+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_getitimer(0, &gi, &gv)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load gi+0 as i64
+    c = call @chk(v, 1500000000)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load gv+0 as i64
+    a = gt v, 59000000000
+    b = lt v, 60010000000
+    good = and a, b
+    !a
+    !b
+    !v
+    c = call @chk(good, 1)
+    cnt = add cnt, c
+    !c
+    !good
+    r = call @sa_setitimer(0, 0, 0, &oi, &ov)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load oi+0 as i64
+    c = call @chk(v, 1500000000)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load ov+0 as i64
+    a = gt v, 59000000000
+    b = lt v, 60010000000
+    good = and a, b
+    !a
+    !b
+    !v
+    c = call @chk(good, 1)
+    cnt = add cnt, c
+    !c
+    !good
+    r = call @sa_getitimer(0, &gi, &gv)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load gi+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load gv+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_setitimer(1, 2000000000, 60000000000, &oi, &ov)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_getitimer(1, &gi, &gv)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load gi+0 as i64
+    c = call @chk(v, 2000000000)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load gv+0 as i64
+    a = gt v, 59000000000
+    b = lt v, 60010000000
+    good = and a, b
+    !a
+    !b
+    !v
+    c = call @chk(good, 1)
+    cnt = add cnt, c
+    !c
+    !good
+    r = call @sa_setitimer(1, 0, 0, &oi, &ov)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_setitimer(2, 0, 60000000000, &oi, &ov)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_getitimer(2, &gi, &gv)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load gi+0 as i64
+    c = call @chk(v, 0)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load gv+0 as i64
+    a = gt v, 59000000000
+    b = lt v, 60010000000
+    good = and a, b
+    !a
+    !b
+    !v
+    c = call @chk(good, 1)
+    cnt = add cnt, c
+    !c
+    !good
+    r = call @sa_setitimer(2, 0, 0, &oi, &ov)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_setitimer(0, 1500999, 2500000999, &oi, &ov)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_getitimer(0, &gi, &gv)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load gi+0 as i64
+    c = call @chk(v, 1500000)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load gv+0 as i64
+    a = gt v, 2400000000
+    b = lt v, 2500001000
+    good = and a, b
+    !a
+    !b
+    !v
+    c = call @chk(good, 1)
+    cnt = add cnt, c
+    !c
+    !good
+    r = call @sa_setitimer(0, 0, 0, &oi, &ov)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    v = load oi+0 as i64
+    c = call @chk(v, 1500000)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_setitimer(3, 0, 0, &oi, &ov)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_setitimer(-1, 0, 0, &oi, &ov)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_setitimer(0, -1, 0, &oi, &ov)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_setitimer(0, 0, -5, &oi, &ov)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_getitimer(3, &gi, &gv)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_getitimer(-1, &gi, &gv)
+    c = call @chk(r, -22)
+    cnt = add cnt, c
+    !c
+    !r
+    np = 0 as ptr
+    r = call @sa_getitimer(0, &np, &gv)
+    c = call @chk(r, -14)
+    cnt = add cnt, c
+    !c
+    !r
+    r = call @sa_getitimer(0, &gi, &np)
+    c = call @chk(r, -14)
+    cnt = add cnt, c
+    !c
+    !r
+    !np
+    !oi
+    !ov
+    !gi
+    !gv
+    ok = eq cnt, 40
+    !cnt
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_N:
+    !ok
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|} in
+  expect_run "itimer interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_itimer_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "itimer.s" in
+     let opath = Filename.concat dir "itimer.o" in
+     let bpath = Filename.concat dir "itimer" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "itimer asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "itimer asm" false (Printexc.to_string e))
+
 let test_thr_s1 () =
   let src = prelude ^
     "@extern sa_thr_create(*entry: ptr, arg: u64, stack_bytes: u64, &out: ptr) -> i32\n\
@@ -31207,6 +31505,7 @@ let () =
   test_unix_fdstat ();
   test_unix_lockf ();
   test_signal ();
+  test_itimer ();
   test_thr_s1 ();
   test_thr_s2 ();
   test_sigpipe_asm ();

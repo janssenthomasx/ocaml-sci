@@ -1414,3 +1414,5 @@ sa_chmod	no-sai				1
 sa_fchmod	no-sai				1
 sa_sigprocmask	no-sai				1
 sa_sigpending	no-sai				1
+sa_setitimer	no-sai				1
+sa_getitimer	no-sai				1

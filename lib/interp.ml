@@ -167,6 +167,9 @@ external signal_default_c : int -> int = "sa_signal_default_c"
 external signal_pending_c : unit -> int64 = "sa_signal_pending_c"
 external signal_clear_c : unit -> unit = "sa_signal_clear_c"
 external alarm_c : int -> int = "sa_alarm_c"
+external setitimer_c : int -> int64 -> int64 -> bytes -> int
+  = "sa_setitimer_c"
+external getitimer_c : int -> bytes -> int = "sa_getitimer_c"
 external sigprocmask_c : int -> int64 -> bytes -> int = "sa_sigprocmask_c"
 external sigpending_c : bytes -> int = "sa_sigpending_c"
 external unix_dup_min_c : int -> int -> int = "sa_unix_dup_min_c"
@@ -19704,6 +19707,42 @@ and call_builtin it name args =
         if ret < 0 then last_errno_state := Int64.of_int (-ret);
         VInt (Int64.of_int ret)
       end
+  | "sa_setitimer" ->
+      (* which, interval_ns, value_ns, &old_interval, &old_value;
+         old ptrs may be null (skipped), frontend passes non-null *)
+      let buf = Bytes.make 16 '\000' in
+      let ret =
+        if to_int64 (need 0) < 0L || to_int64 (need 0) > 2L then -22
+        else setitimer_c (Int64.to_int (to_int64 (need 0)))
+               (to_int64 (need 1)) (to_int64 (need 2)) buf in
+      if ret >= 0 then begin
+        if to_int64 (need 3) <> 0L then
+          mem_store it (need 3) I64
+            (VInt (Bytes.get_int64_le buf 0));
+        if to_int64 (need 4) <> 0L then
+          mem_store it (need 4) I64
+            (VInt (Bytes.get_int64_le buf 8))
+      end;
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_getitimer" ->
+      let ret =
+        if to_int64 (need 0) < 0L || to_int64 (need 0) > 2L then -22
+        else if to_int64 (need 1) = 0L || to_int64 (need 2) = 0L then -14
+        else begin
+          let buf = Bytes.make 16 '\000' in
+          let r = getitimer_c (Int64.to_int (to_int64 (need 0))) buf in
+          if r >= 0 then begin
+            mem_store it (need 1) I64
+              (VInt (Bytes.get_int64_le buf 0));
+            mem_store it (need 2) I64
+              (VInt (Bytes.get_int64_le buf 8))
+          end;
+          r
+        end
+      in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
   | "sa_ioctl" ->
       (* whitelisted terminal requests; buf is 64B kernel struct
          space (termios 36B / winsize 8B / int), int-arg requests

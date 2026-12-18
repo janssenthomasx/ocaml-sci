@@ -102,6 +102,18 @@ and delivers callbacks at safe points.
   SIG_IGN / SIG_DFL, also clears the pending bit.
 - sa_alarm(ms) -> i32: setitimer(ITIMER_REAL), ms 0 disarms,
   max 86400000. Watch SIGALRM (14) first or the default kills.
+- sa_setitimer(which, interval_ns, value_ns, &old_interval,
+  &old_value) -> i64 and sa_getitimer(which, &interval, &value)
+  -> i64: full itimer exits, which 0=REAL 1=VIRTUAL 2=PROF,
+  times are i64 nanoseconds (value 0 disarms, interval is the
+  repeat period), 0 success / -errno failure (also in
+  sa_last_errno). Set fills the replaced old interval/value
+  (old ptrs may be null and are then skipped; the frontend
+  always passes non-null), get fills current interval/value.
+  Negative times or which outside 0..2 give -EINVAL; null get
+  ptrs give -EFAULT. Kernel timeval resolution truncates the
+  sub-microsecond remainder; reported values saturate at
+  INT64_MAX ns.
 - sig must be 1..64 except 9, 19, 32, 33 (else -EINVAL).
   Watching synchronous signals (SEGV/BUS/FPE/ILL) is allowed
   but dangerous in interp (breaks host stack-overflow checks).

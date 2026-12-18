@@ -158,6 +158,54 @@ CAMLprim value sa_alarm_c(value ms)
   return Val_int(0);
 }
 
+
+/* sa_setitimer/sa_getitimer (komodo 63514): i64 nanoseconds,
+ * which 0=REAL 1=VIRTUAL 2=PROF; out is 16 bytes holding
+ * interval_ns then value_ns (old values for set).  Negative
+ * times or which outside 0..2 give -EINVAL; sub-microsecond
+ * remainder truncates; reported values saturate at INT64_MAX. */
+static void sa_itimer_store(struct timeval *tv, int64_t ns)
+{
+  tv->tv_sec = (time_t)(ns / 1000000000LL);
+  tv->tv_usec = (suseconds_t)((ns % 1000000000LL) / 1000LL);
+}
+static int64_t sa_itimer_load(const struct timeval *tv)
+{
+  if (tv->tv_sec < 0) return 0;
+  if (tv->tv_sec > 9223372036LL) return INT64_MAX;
+  return (int64_t)tv->tv_sec * 1000000000LL
+       + (int64_t)tv->tv_usec * 1000LL;
+}
+CAMLprim value sa_setitimer_c(value which, value interval_ns,
+                              value value_ns, value out)
+{
+  struct itimerval it, old;
+  int64_t interval = Int64_val(interval_ns);
+  int64_t val = Int64_val(value_ns);
+  int w = Int_val(which);
+  if (w < 0 || w > 2 || interval < 0 || val < 0) return Val_int(-22);
+  sa_itimer_store(&it.it_interval, interval);
+  sa_itimer_store(&it.it_value, val);
+  if (setitimer(w, &it, &old) < 0) return Val_int(-errno);
+  int64_t pair[2];
+  pair[0] = sa_itimer_load(&old.it_interval);
+  pair[1] = sa_itimer_load(&old.it_value);
+  memcpy(Bytes_val(out), pair, 16);
+  return Val_int(0);
+}
+CAMLprim value sa_getitimer_c(value which, value out)
+{
+  struct itimerval cur;
+  int w = Int_val(which);
+  if (w < 0 || w > 2) return Val_int(-22);
+  if (getitimer(w, &cur) < 0) return Val_int(-errno);
+  int64_t pair[2];
+  pair[0] = sa_itimer_load(&cur.it_interval);
+  pair[1] = sa_itimer_load(&cur.it_value);
+  memcpy(Bytes_val(out), pair, 16);
+  return Val_int(0);
+}
+
 /* sa_ioctl: whitelisted terminal requests only.  buf is a 64-byte
  * OCaml bytes block copied in/out by the interpreter; int-arg
  * requests pass the value in arg instead.  Returns ioctl result
