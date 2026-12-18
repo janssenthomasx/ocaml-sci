@@ -2760,14 +2760,17 @@ let parse_file ?(extra_paths = []) path =
   flatten_lines ~extra_paths lines
 
 (* Dependency closure for the build-asm content cache: every file
-   collect_file would read for [path] (the file itself, @import
-   targets recursively, .sai/.sal sidecars), resolved by the same
-   resolver the parser uses so the cache key cannot diverge from
+   a load of [path] would read (the file itself, @import targets
+   recursively, .sai/.sal sidecars, and INCLUDE!/INCLUDE_STR!/
+   INCLUDE_BYTES! targets), resolved by the same rules the parser
+   and macro expansion use so the cache key cannot diverge from
    what a real load reads.  Sorted for a stable key.  Raises the
-   same traps as a load on cycle/unresolvable import; callers that
-   only want a cache key catch and bypass.  INCLUDE!/INCLUDE_STR!
-   files are NOT in this closure (macro expansion reads them
-   later); cache callers must bypass when present. *)
+   same traps as a load on cycle/unresolvable import, and Failure
+   when an INCLUDE path is not a plain quoted literal (macro
+   %param substitution); callers that only want a cache key catch
+   and bypass.  Resolution is recomputed on every call, so a
+   newly appearing sidecar or a closer INCLUDE ancestor changes
+   the closure and rekeys without negative probes in the key. *)
 let dependency_closure ?(extra_paths = []) path =
   let ctx0 =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
@@ -2777,6 +2780,97 @@ let dependency_closure ?(extra_paths = []) path =
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
   ignore (collect_file ctx0 ~sidecar:false path);
+  (* INCLUDE targets: same ancestor search as macro expansion
+     (dirname of the including file, then up to 8 ancestors). *)
+  let resolve_include ~from_file raw =
+    let first =
+      if Util.starts_with raw "/" then raw
+      else Filename.concat (dirname from_file) raw
+    in
+    if Sys.file_exists first then first
+    else begin
+      let rec try_ancestors dir depth =
+        let cand = Filename.concat dir raw in
+        if Sys.file_exists cand then cand
+        else if depth <= 0 then first
+        else
+          let parent = dirname dir in
+          if parent = dir then first else try_ancestors parent (depth - 1)
+      in
+      try_ancestors (dirname from_file) 8
+    end
+  in
+  let scanned = Hashtbl.create 8 in
+  let worklist = ref (Hashtbl.fold (fun k _ acc -> k :: acc) ctx0.seen []) in
+  while !worklist <> [] do
+    let file = List.hd !worklist in
+    worklist := List.tl !worklist;
+    if not (Hashtbl.mem scanned file) then begin
+      Hashtbl.replace scanned file true;
+      let content =
+        let ic = open_in_bin file in
+        let c = Util.read_channel_capped ic file in
+        close_in ic; c
+      in
+      let n = String.length content in
+      (* INCLUDE inside a [MACRO] body resolves relative to the
+         caller file at expansion, not this file, so a static
+         scan cannot key it: bypass. *)
+      let macro_depth = ref 0 in
+      let rec scan i =
+        if i + 8 <= n then begin
+          if String.sub content i 7 = "[MACRO]" then begin
+            incr macro_depth; scan (i + 7)
+          end
+          else if i + 11 <= n && String.sub content i 11 = "[END_MACRO]" then begin
+            if !macro_depth > 0 then decr macro_depth;
+            scan (i + 11)
+          end
+          else if String.sub content i 8 = "INCLUDE!" then begin
+            if !macro_depth > 0 then
+              failwith "dependency_closure: INCLUDE in macro body";
+            handle i true; scan (i + 8)
+          end
+          else if i + 12 <= n && String.sub content i 12 = "INCLUDE_STR!" then begin
+            if !macro_depth > 0 then
+              failwith "dependency_closure: INCLUDE_STR in macro body";
+            handle i false; scan (i + 12)
+          end
+          else if i + 14 <= n && String.sub content i 14 = "INCLUDE_BYTES!" then begin
+            if !macro_depth > 0 then
+              failwith "dependency_closure: INCLUDE_BYTES in macro body";
+            handle i false; scan (i + 14)
+          end
+          else scan (i + 1)
+        end
+      and handle i is_sa =
+        match String.index_from_opt content i '"' with
+        | None -> failwith "dependency_closure: INCLUDE without quoted path"
+        | Some q ->
+            (match String.index_from_opt content (q + 1) '"' with
+             | None -> failwith "dependency_closure: unterminated INCLUDE path"
+             | Some e ->
+                 let raw = String.sub content (q + 1) (e - q - 1) in
+                 if String.contains raw '%' || String.contains raw '\\'
+                 then failwith "dependency_closure: non-literal INCLUDE path";
+                 let resolved =
+                   normalize_path (resolve_include ~from_file:file raw)
+                 in
+                 if is_sa then begin
+                   let before = Hashtbl.length ctx0.seen in
+                   ignore (collect_file ctx0 ~sidecar:false resolved);
+                   if Hashtbl.length ctx0.seen > before then
+                     worklist :=
+                       Hashtbl.fold
+                         (fun k _ acc ->
+                            if Hashtbl.mem scanned k then acc else k :: acc)
+                         ctx0.seen !worklist
+                 end
+                 else Hashtbl.replace ctx0.seen resolved true)
+      in
+      scan 0
+    end
+  done;
   Hashtbl.fold (fun k _ acc -> k :: acc) ctx0.seen []
   |> List.sort String.compare
 

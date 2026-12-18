@@ -260,8 +260,8 @@ let do_build_asm_one opts flags path =
    default 1 = serial in-process), optional content cache
    (--cache-dir DIR): key digests the dependency manifest
    (Flattener.dependency_closure: source + @import closure +
-   .sai/.sal sidecars) plus link/mode/version/env; units using
-   INCLUDE! macros bypass (read outside the closure).  Cache hit
+   .sai/.sal sidecars, INCLUDE! targets) plus link/mode/env.
+   Cache hit
    copies the .s and skips parse/verify/emit entirely. *)
 (* Backend build fingerprint: version_string is static, so a
    rebuilt backend would otherwise serve stale cache entries.
@@ -272,9 +272,10 @@ let build_fingerprint =
   lazy
     (try
        let st = Unix.stat Sys.executable_name in
-       Printf.sprintf "%s|exe=%d:%.6f:%.6f:%d" version_string
-         st.Unix.st_size st.Unix.st_mtime st.Unix.st_ctime st.Unix.st_ino
-     with _ -> version_string)
+       Some
+         (Printf.sprintf "%s|exe=%d:%.6f:%.6f:%d" version_string
+            st.Unix.st_size st.Unix.st_mtime st.Unix.st_ctime st.Unix.st_ino)
+     with _ -> None)
 
 let cache_key opts flags path =
   match opt_value opts "cache-dir" with
@@ -285,48 +286,53 @@ let cache_key opts flags path =
          .sai/.sal sidecars, same resolver as the parser), so units
          with imports/sidecars cache too and any dependency change,
          newly appearing sidecar, or resolution change rekeys.
-         INCLUDE!/INCLUDE_STR! files are read at macro expansion,
-         outside the closure, so their presence anywhere in the
-         closure still bypasses.  Environment that steers
+         INCLUDE!/INCLUDE_STR!/INCLUDE_BYTES! targets are in the
+         closure too; a non-literal INCLUDE path raises there and
+         bypasses here.  Environment that steers
          resolution or emission is part of the tag, as are the
          fn-size thresholds (a hit skips verify, so a stricter
          limit must rekey, not silently pass) and the values of
          ENV!/OPTION_ENV! keys the closure reads at expansion. *)
-      let contains sub content =
-        let n = String.length content and m = String.length sub in
-        let rec find i =
-          i + m <= n && (String.sub content i m = sub || find (i + 1))
-        in
-        find 0
-      in
       (* Extract ENV!/OPTION_ENV! keys: the first quoted string
          after each ENV! occurrence (EXPAND ENV! out, "KEY").  A key that is not a plain
          identifier (macro %param substitution, computed text)
          cannot be keyed statically, so it bypasses. *)
       let env_keys content =
+        (* Strict same-line form only: ENV! <reg>, "PLAIN_KEY".
+           Anything else (macro %param key, computed text, a stray
+           mention in a comment) bypasses rather than guessing. *)
         let n = String.length content in
         let keys = ref [] and ok = ref true in
+        let is_ident c =
+          (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+          || (c >= '0' && c <= '9') || c = '_'
+        in
         let rec scan i =
-          if i + 5 <= n then
+          if i + 4 <= n then
             if String.sub content i 4 = "ENV!" then begin
-              (match String.index_from_opt content (i + 4) '"' with
-               | None -> ok := false
-               | Some q ->
-                   (match String.index_from_opt content (q + 1) '"' with
-                    | None -> ok := false
-                    | Some e ->
-                        let key = String.sub content (q + 1) (e - q - 1) in
-                        let plain =
-                          key <> ""
-                          && String.for_all
-                               (fun c ->
-                                  (c >= 'A' && c <= 'Z')
-                                  || (c >= 'a' && c <= 'z')
-                                  || (c >= '0' && c <= '9') || c = '_')
-                               key
-                        in
-                        if plain then keys := key :: !keys
-                        else ok := false));
+              let j = ref (i + 4) in
+              let skip_ws () =
+                while !j < n && (content.[!j] = ' ' || content.[!j] = '\t')
+                do incr j done
+              in
+              skip_ws ();
+              let reg_start = !j in
+              while !j < n && is_ident content.[!j] do incr j done;
+              skip_ws ();
+              if !j = reg_start || !j >= n || content.[!j] <> ',' then
+                ok := false
+              else begin
+                incr j; skip_ws ();
+                if !j >= n || content.[!j] <> '"' then ok := false
+                else
+                  match String.index_from_opt content (!j + 1) '"' with
+                  | None -> ok := false
+                  | Some e ->
+                      let key = String.sub content (!j + 1) (e - !j - 1) in
+                      if key <> "" && String.for_all is_ident key then
+                        keys := key :: !keys
+                      else ok := false
+              end;
               scan (i + 4)
             end
             else scan (i + 1)
@@ -342,14 +348,15 @@ let cache_key opts flags path =
          List.iter
            (fun dep ->
               let content = read_file dep in
-              if contains "INCLUDE" content then bypass := true;
               (match env_keys content with
                | Some ks -> keys := ks @ !keys
                | None -> bypass := true);
               parts := dep :: Digest.to_hex (Digest.string content) :: !parts)
            deps;
          if !bypass then None
-         else begin
+         else match Lazy.force build_fingerprint with
+         | None -> None
+         | Some fingerprint -> begin
            let env name =
              match Sys.getenv_opt name with Some v -> v | None -> ""
            in
@@ -359,13 +366,14 @@ let cache_key opts flags path =
              |> List.map (fun k ->
                     k ^ "="
                     ^ (match Sys.getenv_opt k with
-                       | Some v -> "1:" ^ v
+                       | Some v ->
+                           Printf.sprintf "1:%d:%s" (String.length v) v
                        | None -> "0:"))
              |> String.concat ","
            in
            let tag =
              String.concat "|"
-               [ Lazy.force build_fingerprint;
+               [ fingerprint;
                  (match opt_value opts "link" with
                   | Some v -> v | None -> "static");
                  String.concat "," flags;
@@ -394,6 +402,12 @@ let do_build_asm opts flags pos =
                     && opt_value opts "cache-dir" = None ->
       do_build_asm_one opts flags single
   | files ->
+      (match opt_value opts "o" with
+       | Some _ ->
+           Printf.eprintf
+             "error: -o is single-file only; batch/cache mode writes <unit>.s or --out-dir\n%!";
+           exit 2
+       | None -> ());
       let jobs =
         match opt_value opts "jobs" with
         | None -> 1
@@ -431,7 +445,13 @@ let do_build_asm opts flags pos =
                    | Some dir -> Filename.concat dir (Filename.basename (replace_extension path ".s"))
                    | None -> replace_extension path ".s"
                  in
-                 (try write_file key (read_file out) with _ -> ())
+                 (try
+                    let tmp =
+                      Printf.sprintf "%s.tmp%d" key (Unix.getpid ())
+                    in
+                    write_file tmp (read_file out);
+                    Unix.rename tmp key
+                  with _ -> ())
              | _ -> ());
             code
       in
