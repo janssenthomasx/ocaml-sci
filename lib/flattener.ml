@@ -2078,26 +2078,43 @@ and find_assignment t =
 
 (* ---------------- macro expansion emission ---------------- *)
 
-let subst_params_sorted text map names_sorted =
+(* Macro parameter substitution.  Longest parameter-name prefix
+   wins: [%name_SIZE] with param [name] substitutes the prefix,
+   leaving [_SIZE].  The old form scanned every parameter name
+   (sorted by length) at each [%], quadratic in parameter count
+   for wide macros; instead build a hash table once per expansion
+   and probe prefix lengths from longest to shortest, which is
+   the same longest-match semantics for any parameter names. *)
+let subst_table map =
+  let tbl = Hashtbl.create (max 16 (List.length map * 2)) in
+  let maxlen = ref 0 in
+  List.iter
+    (fun (pname, v) ->
+       if not (Hashtbl.mem tbl pname) then Hashtbl.replace tbl pname v;
+       if String.length pname > !maxlen then
+         maxlen := String.length pname)
+    map;
+  (tbl, !maxlen)
+
+let subst_params_tbl text (tbl, maxlen) =
   let n = String.length text in
   let b = Buffer.create n in
   let i = ref 0 in
   while !i < n do
     let c = text.[!i] in
     if c = '%' && !i + 1 < n && Util.is_ident_start text.[!i + 1] then begin
-      (* longest parameter-name prefix wins: [%name_SIZE] with param
-         [name] substitutes the prefix, leaving [_SIZE] *)
-      let matched =
-        List.find_opt
-          (fun pname ->
-             let pl = String.length pname in
-             !i + 1 + pl <= n && String.sub text (!i + 1) pl = pname)
-          names_sorted
+      let rec probe k =
+        if k <= 0 then None
+        else if !i + 1 + k > n then probe (k - 1)
+        else
+          match Hashtbl.find_opt tbl (String.sub text (!i + 1) k) with
+          | Some v -> Some (k, v)
+          | None -> probe (k - 1)
       in
-      (match matched with
-       | Some pname ->
-           Buffer.add_string b (List.assoc pname map);
-           i := !i + 1 + String.length pname
+      (match probe maxlen with
+       | Some (k, v) ->
+           Buffer.add_string b v;
+           i := !i + 1 + k
        | None ->
            let j = ref (!i + 1) in
            while !j < n && Util.is_ident_char text.[!j] do incr j done;
@@ -2109,12 +2126,7 @@ let subst_params_sorted text map names_sorted =
   Buffer.contents b
 
 let subst_params_map text map =
-  let names_sorted =
-    List.sort
-      (fun a b -> compare (String.length b) (String.length a))
-      (Util.map fst map)
-  in
-  subst_params_sorted text map names_sorted
+  subst_params_tbl text (subst_table map)
 
 let replace_word text from_name to_name =
   let n = String.length text and m = String.length from_name in
@@ -2701,13 +2713,9 @@ let rec emit_lines ctx ~depth lines =
                   in
                   bind mac.mparams args []
                 in
-                let sorted_names =
-                  List.sort
-                    (fun a b -> compare (String.length b) (String.length a))
-                    mac.mparams
-                in
+                let subst_tbl = subst_table bindings in
                 let subst_texts =
-                  Util.map (fun b -> subst_params_sorted b bindings sorted_names) mac.mbody
+                  Util.map (fun b -> subst_params_tbl b subst_tbl) mac.mbody
                 in
                 let exclude =
                   Util.filter_map
