@@ -1658,6 +1658,15 @@ let make_ctx (prog : program) ~validate =
     (fun d ->
        match d with
        | Func f when f.ftparams = [] ->
+           if Hashtbl.mem ctx.gfns f.fname then
+             err f.fspan
+               (Printf.sprintf
+                  "generic overload conflict for '%s' in sla unit 18 \
+                   (error.GenericOverloadConflict: a generic template \
+                   does not participate in overloading; '%s' may not \
+                   name both a generic function and a concrete \
+                   function)"
+                  f.fname f.fname);
            let params =
              List.map
                (fun (p : param) ->

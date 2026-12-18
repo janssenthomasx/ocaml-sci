@@ -230,7 +230,8 @@ let test_frontend () =
      fn main() -> i32 { return grade(75); }"
     2;
   expect_run "compound assign and shadowing"
-    "fn main() -> i32 { let x = 10; x += 5; let x = x * 2; return x; }"
+    "fn main() -> i32 { let x = 10; x += 5; let r = 0; \
+     if x == 15 { let x = x * 2; r = x; }; return r; }"
     30;
   expect_run "shifts and bitwise"
     "fn main() -> i32 { return (1 << 5) | (12 & 10) ^ (256 >> 4); }"
@@ -1458,7 +1459,7 @@ let test_unit7 () =
        return 0; }"
     0 "i=0\ni=1\ni=2\n";
   expect_run_stdout "computed string aliasing"
-    "fn main() -> i32 { let a = format(\"x{}\", 1); let b = a; \
+    "fn main() -> i32 { let a = format(\"x{}\", 1); let b = format(\"{}\", a); \
        println(a); println(b); \
        if str_eq(a, b) { return 1; }; return 0; }"
     1 "x1\nx1\n";
@@ -3213,6 +3214,75 @@ let test_unit17 () =
     "fn main() -> i32 { if \"ab\" < 3 { return 1; }; return 0; }"
     "non-string"
 
+let test_unit18 () =
+  expect_sla_error "reject unsigned ge zero"
+    "fn f(n: u64) -> bool { return n >= 0; } fn main() -> i32 { return 0; }"
+    "unsigned zero comparison is always true";
+  expect_sla_error "reject unsigned lt zero"
+    "fn f(n: u64) -> bool { return n < 0; } fn main() -> i32 { return 0; }"
+    "unsigned zero comparison is always false";
+  expect_sla_error "reject unsigned gt zero flipped"
+    "fn f(n: u64) -> bool { return 0 > n; } fn main() -> i32 { return 0; }"
+    "unsigned zero comparison is always false";
+  expect_run "unsigned zero eq legal"
+    "fn main() -> i32 { let n: u64 = 5; let r = 0; \
+     if n == 0 { r = 1; }; if n > 0 { r = r + 2; }; return r; }"
+    2;
+  expect_sla_error "reject redeclaration same scope"
+    "fn main() -> i32 { let v = 1; let v = 2; return v; }"
+    "redeclaration of 'v' in the same scope";
+  expect_sla_error "reject duplicate parameter"
+    "fn f(v: i32, v: i32) -> i32 { return v; } fn main() -> i32 { return f(1, 2); }"
+    "duplicate parameter 'v'";
+  expect_sla_error "reject const redeclares function"
+    "fn g() -> i32 { return 1; } const g: i32 = 2; fn main() -> i32 { return g(); }"
+    "redeclares function";
+  expect_run "legal shadowing nested"
+    "fn main() -> i32 { let v = 1; let r = 0; \
+     if v == 1 { let v = 10; r = v; }; return r + v; }"
+    11;
+  expect_sla_error "reject generic overload mix"
+    "fn pick<T>(x: T) -> i32 { return 1; } \
+     fn pick(x: i32) -> i32 { return 2; } fn main() -> i32 { return pick(3); }"
+    "generic overload conflict for 'pick'";
+  expect_run "generic only legal"
+    "fn pick<T>(x: T) -> i32 { return 1; } \
+     fn main() -> i32 { if pick(7) != 1 { return 1; }; \
+     if pick<int>(9) != 1 { return 2; }; return 7; }"
+    7;
+  expect_sla_error "reject string let move use after"
+    "fn main() -> i32 { let v = format(\"hello\"); let b = v; \
+     return len(v); }"
+    "error.UseAfterMove";
+  expect_sla_error "reject string by-value arg use after"
+    "fn take(s: String) -> u64 { return len(s); } \
+     fn main() -> i32 { let v = format(\"abc\"); let a = take(v); \
+     return len(v); }"
+    "error.UseAfterMove";
+  expect_run "string borrow reads legal"
+    "fn main() -> i32 { let v = format(\"hello\"); \
+     if len(v) != 5 { return 1; }; let w = v + \"!\"; \
+     if len(w) != 6 { return 3; }; if len(v) != 5 { return 4; }; return 7; }"
+    7;
+  expect_run "string explicit copy legal"
+    "fn take(s: String) -> u64 { return len(s); } \
+     fn main() -> i32 { let v = format(\"abc\"); let c = format(\"{}\", v); \
+     if take(v) != 3 { return 1; }; if take(c) != 3 { return 2; }; return 7; }"
+    7;
+  expect_run "string branch move merge legal"
+    "fn take(s: String) -> u64 { return len(s); } \
+     fn f(s: String, c: bool) -> u64 { \
+     if c { let a = take(s); return a; } else { return take(s); }; } \
+     fn main() -> i32 { if f(format(\"abcd\"), true) != 4 { return 1; }; \
+     if f(format(\"abcd\"), false) != 4 { return 2; }; return 7; }"
+    7;
+  expect_sla_error "reject string move both branches then use"
+    "fn take(s: String) -> u64 { return len(s); } \
+     fn f(s: String, c: bool) -> u64 { \
+     if c { let a = take(s); } else { let b = take(s); }; return take(s); } \
+     fn main() -> i32 { return f(format(\"abcd\"), true); }"
+    "error.UseAfterMove"
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -3234,5 +3304,6 @@ let () =
       test_unit14 ();
       test_unit16 ();
       test_unit17 ();
+      test_unit18 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1

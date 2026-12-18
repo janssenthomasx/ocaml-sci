@@ -981,6 +981,75 @@ constructs or unresolved imports, 0 test-fail.
   assignment to consts; optional chaining (`?.`,
   `??`, `??=`); format specifiers beyond `{}`.
 
+## Unit 18 — differential expansion (muse 62514)
+
+Unit 18 is a referee-differential expansion, not a
+corpus widening: the basic corpus stays 925/925.
+It closes the first Arm F gap batch over the referee
+`tests/` corpus (1118 files).
+
+- Unsigned zero comparisons (R3a): an unsigned value
+  compared against literal zero with `< <= > >=`
+  (either operand order) rejects loudly — the result
+  is always true or always false. `== 0` / `!= 0` and
+  nonzero bounds stay legal.
+- Redeclaration (R3b): a second `let` of the same
+  name in one block, a duplicate parameter name, and
+  a top-level const sharing a function's name reject
+  loudly. Shadowing in a nested block and sibling
+  scopes stay legal.
+- Generic overload conflicts (R3c): a generic
+  template does not participate in overloading; one
+  name may not denote both a generic function and a
+  concrete function (`error.GenericOverloadConflict`),
+  whether or not the template is ever instantiated.
+  Generic-only and plain-only programs stay legal.
+- String move tracking (R3d): a `String` is owned;
+  a plain `let` binding of a String variable, a
+  by-value String argument, and `return` of a String
+  variable each move it. A later use rejects with
+  `error.UseAfterMove`, naming the variable, the
+  first consuming site, and the explicit-copy repair
+  (`format("{}", v)`). Borrow reads (`len`, `str_eq`,
+  printing, concatenation, comparison, format display
+  arguments) do not consume; literal const operands
+  and borrow parameters never enter the moved set,
+  and `Vec`/`GrowVec` keep copy semantics. Moves
+  merge across `if` branches by intersection over
+  the non-diverging arms, so a move inside one
+  returning arm does not poison the other arm.
+- Arm F ledger: the fixed-tree run (1118 files) is
+  pinned in `test/unit18-armf-ledger/` — F1
+  referee-rejects 196/196 reject-ok, F2 must-pass
+  103 with 656 outside-subset rejects pinned by
+  first-diagnostic category, F3 must-pass 27 with
+  102 outside-subset rejects, 33 multi-file cases
+  deferred (single-file runner unsound). The
+  `hollow_body_sentinel` case is pinned as
+  sentinel-fails-as-designed (rc=1 proves the body
+  survived compilation), never a differential
+  failure. `test_unit_unsigned_binary_ops` is pinned
+  reject: its `0u64 > max` constant form is rejected
+  by the referee checker itself (D5 +
+  `literalZero`), a referee self-contradiction; the
+  frontend rejects with the same caliber.
+- Tests: `test/test_sla.ml` unit-18 section (16
+  cases: unsigned-zero rejects in both orders plus
+  the legal `== 0` form, same-scope/parameter/
+  const-function redeclaration rejects plus legal
+  nested shadowing, generic-overload conflict plus
+  generic-only legal, String let-move and
+  by-value-argument `UseAfterMove` rejects,
+  borrow-read and explicit-copy legals, and the
+  branch-merge pair — one-arm move legal, both-arms
+  move then use rejected); Arm F fixed-tree rerun
+  196/103/656/27/102 as above; full-corpus scan
+  925/925 pass, 0 test-failures, 0 regressions.
+  Two pre-unit-18 tests whose programs the referee
+  rejects (same-scope re-let; use after a String
+  let-move) were rewritten to the referee-legal
+  forms (nested-block shadowing; explicit copy).
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at

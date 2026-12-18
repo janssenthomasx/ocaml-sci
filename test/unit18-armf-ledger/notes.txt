@@ -1,0 +1,12 @@
+# sla unit18 Arm F ledger notes (muse 62514)
+# Sentinel: task112_regression/hollow_body_sentinel.sla (F3, rc=1)
+#   Verdict: sentinel-fails-as-designed. The @test body panics by
+#   design; rc!=0 proves the body survived compilation (a hollowed
+#   body would pass). Never counted as a differential failure.
+#   Pinned expectation: rc==1 with FAILED marker present.
+# Referee self-contradiction: tests/test_unit_unsigned_binary_ops.sla
+#   (F2, pinned reject). The 0u64>max constant form is rejected by
+#   referee type_checker.zig D5 and lowering_rules.literalZero
+#   (int_val==0) alike; the referee unit case conflicts with its own
+#   checker. Frontend rejects with the same caliber; no code change.
+#   Pinned in f2-outside-subset.txt.

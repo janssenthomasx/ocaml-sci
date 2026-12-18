@@ -129,6 +129,15 @@ type ctx = {
      durable: storing one into an aggregate field or returning
      it first copies the bytes to a heap [alloc]. *)
   str_durable : (string, bool) Hashtbl.t;
+  (* unit 18: string ptr operand text -> (variable name, how it
+     was moved) for owned Strings already consumed by a
+     by-value use (a plain let-binding, a by-value call
+     argument, a return).  A later read of the same operand is
+     a referee [UseAfterMove].  Literal const operands
+     ([str_info] keys) and borrow parameters never enter this
+     table: literals are shared consts, and a borrow is not a
+     transfer.  Cleared at every function entry. *)
+  str_moved : (string, string * string) Hashtbl.t;
   mutable need_print_extern : bool;
   mutable need_str_eq_helper : bool;
   mutable need_str_cmp_helper : bool;
@@ -1035,6 +1044,18 @@ let build_consts ctx (prog : program) =
            if Hashtbl.mem ctx.const_values cd.cname then
              err cd.cspan
                (Printf.sprintf "duplicate const '%s'" cd.cname);
+           (* Redeclaration (unit 18): the top-level value
+              namespace is shared, so a const may not reuse a
+              function name.  [ctx.sigs] is complete before
+              [build_consts] runs, so the check is
+              declaration-order independent. *)
+           if Hashtbl.mem ctx.sigs cd.cname then
+             err cd.cspan
+               (Printf.sprintf
+                  "const '%s' redeclares function '%s' in sla \
+                   unit 18 (a top-level const and a function may \
+                   not share a name)"
+                  cd.cname cd.cname);
            let cv =
              match cd.cty with
              | Prim t when is_integer_ty t ->
@@ -1353,6 +1374,64 @@ let lookup_env span env name =
   match List.assoc_opt name env with
   | Some v -> v
   | None -> err span (Printf.sprintf "undefined variable '%s'" name)
+
+(* Unit 18 String move tracking.  An owned String (a computed
+   string, a string call result, a by-value String parameter)
+   is consumed by a by-value use: a plain let-binding from the
+   variable, a by-value call argument, or a return of the
+   variable.  Borrowing reads ([len], [str_eq], [println],
+   concatenation, comparisons, [format] display arguments) do
+   not consume.  Literal const operands are shared and never
+   move; borrow parameters are not transfers.  Vec/GrowVec
+   bindings keep their copy semantics and are not Strings. *)
+let check_not_moved ctx span name reg =
+  match Hashtbl.find_opt ctx.str_moved reg with
+  | Some (vname, how) ->
+      err span
+        (Printf.sprintf
+           "use of moved String '%s' in sla unit 18 \
+            (error.UseAfterMove: '%s' was moved %s; a String \
+            is owned and a by-value use transfers ownership \
+            — make an explicit copy (format(\"{}\", %s)) \
+            before the move, or use the new binding)"
+           name vname how vname)
+  | None -> ()
+
+let mark_string_moved ctx name reg how =
+  if
+    (not (Hashtbl.mem ctx.str_info reg))
+    && not (Hashtbl.mem ctx.borrow_params name)
+    && not (Hashtbl.mem ctx.str_moved reg)
+  then Hashtbl.replace ctx.str_moved reg (name, how)
+
+(* Branch merge for move tracking: a binding counts as moved
+   after a branch join only when every path reaching the join
+   moved it.  Snapshot before the first arm, restore for each
+   later arm, and intersect the arm states at the join; a
+   diverging arm (return/panic) does not reach the join and
+   drops out of the merge. *)
+let moved_snapshot ctx = Hashtbl.copy ctx.str_moved
+
+let moved_restore ctx snap =
+  Hashtbl.clear ctx.str_moved;
+  Hashtbl.iter (Hashtbl.replace ctx.str_moved) snap
+
+let moved_merge ctx pre arms =
+  (* [arms]: (state, diverges) per arm that was lowered. *)
+  let reaching =
+    List.filter_map
+      (fun (st, diverges) -> if diverges then None else Some st)
+      arms
+  in
+  moved_restore ctx pre;
+  match reaching with
+  | [] -> ()
+  | first :: rest ->
+      Hashtbl.iter
+        (fun reg v ->
+           if List.for_all (fun st -> Hashtbl.mem st reg) rest then
+             Hashtbl.replace ctx.str_moved reg v)
+        first
 
 (* Closure parameter types (unit 12): the annotation when
    written, else the argument's static type, else [i32]
@@ -1713,7 +1792,9 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
                       with a plain let alias (they cannot be \
                       passed, returned, or stored)"
                      name)
-            | Prim Sa_types.Ptr -> (Imm reg, ty)
+            | Prim Sa_types.Ptr ->
+                check_not_moved ctx e.espan name reg;
+                (Imm reg, ty)
             | _ -> (Reg reg, ty))
        | None ->
            (match Hashtbl.find_opt ctx.const_values name with
@@ -1878,6 +1959,7 @@ and string_operand ctx env (e : expr) : string * string =
                (Printf.sprintf
                   "expected a string, but '%s' has type %s" name
                   (ty_name ty));
+           check_not_moved ctx e.espan name reg;
            (match Hashtbl.find_opt ctx.str_lens reg with
             | Some len_text -> (reg, len_text)
             | None ->
@@ -3714,6 +3796,15 @@ and lower_arg ctx env (p : param) arg : string list =
          subset (closures cannot be passed)"
   | Prim Sa_types.Ptr ->
       let (t, l) = string_operand ctx env arg in
+      (* Unit 18: a by-value String argument transfers
+         ownership to the callee. *)
+      (match arg.edesc with
+       | Ident name ->
+           mark_string_moved ctx name t
+             (Printf.sprintf
+                "by the by-value argument for parameter '%s'"
+                p.pname)
+       | _ -> ());
       [ borrow_text t; l ]
   | Prim _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:(Some p.pty) arg in
@@ -5466,6 +5557,45 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
           err e.espan
             "comparison operands must be integers, bools, floats, \
              or strings";
+        (* Unit 18: an unsigned comparison against literal zero
+           whose result is constant ([n < 0], [n >= 0], [0 > n],
+           [0 <= n]) is rejected loudly, mirroring the referee's
+           UnsignedZeroComparison; [n <= 0], [n > 0], [0 < n] and
+           [0 >= n] stay legal because their result varies. *)
+        let is_zero_lit (x : expr) =
+          match x.edesc with
+          | Int_lit (lexeme, suf) ->
+              const_bits_of_lexeme x.espan lexeme suf = 0L
+          | _ -> false
+        in
+        let is_unsigned_prim = function
+          | Some (Prim t) -> is_integer_ty t && not (is_signed_ty t)
+          | _ -> false
+        in
+        let unsigned_cmp =
+          is_unsigned_prim (static_ty ctx env a)
+          || is_unsigned_prim (static_ty ctx env b)
+        in
+        if unsigned_cmp then begin
+          let always =
+            if is_zero_lit b then
+              (match op with Lt -> Some "false" | Ge -> Some "true"
+               | _ -> None)
+            else if is_zero_lit a then
+              (match op with Gt -> Some "false" | Le -> Some "true"
+               | _ -> None)
+            else None
+          in
+          match always with
+          | Some verdict ->
+              err e.espan
+                (Printf.sprintf
+                   "unsigned zero comparison is always %s in sla \
+                    unit 18 (an unsigned value is never negative; \
+                    compare against a nonzero bound or use == 0)"
+                   verdict)
+          | None -> ()
+        end;
         let (oa, ta) = lower_expr ctx env ~expected:(Some (Prim ty)) a in
         let (ob, tb) = lower_expr ctx env ~expected:(Some (Prim ty)) b in
         let (oa, ob, ty) =
@@ -5918,17 +6048,29 @@ and lower_if ctx env ~expected (e : expr) cond then_b else_b =
          err e.espan "if expression without else used as a value";
        emit_terminator ctx
          (Printf.sprintf "br %s -> %s, %s" (operand_text cc) l_then l_end));
+  let moved_pre = moved_snapshot ctx in
   emit_label ctx l_then;
   lower_block_into ctx env then_b result;
+  let moved_then = moved_snapshot ctx in
   if not (block_diverges ctx env then_b) then
     emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
   (match else_b with
    | Some eb ->
+       moved_restore ctx moved_pre;
        emit_label ctx l_else;
        lower_block_into ctx env eb result;
+       let moved_else = moved_snapshot ctx in
        if not (block_diverges ctx env eb) then
-         emit_terminator ctx (Printf.sprintf "jmp %s" l_end)
-   | None -> ());
+         emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+       moved_merge ctx moved_pre
+         [ (moved_then, block_diverges ctx env then_b);
+           (moved_else, block_diverges ctx env eb) ]
+   | None ->
+       (* The skip path reaches the join with the pre state, so
+          only pre-existing moves survive the merge. *)
+       moved_merge ctx moved_pre
+         [ (moved_then, block_diverges ctx env then_b);
+           (moved_pre, false) ]);
   let both_diverge =
     block_diverges ctx env then_b
     && (match else_b with
@@ -7070,13 +7212,36 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
          an array index in sla unit 7"
 
 and lower_stmts ctx env stmts =
-  let rec go env = function
+  (* Redeclaration (unit 18): each [lower_stmts] call lowers one
+     lexical block, so a second [let] of a name already declared
+     by an earlier statement of this same block rejects loudly.
+     Bindings arriving in [env] (parameters, the [for] variable,
+     match payloads, outer-block [let]s) belong to outer scopes:
+     shadowing them from this block stays legal, as the corpus
+     relies on nested-scope shadowing. *)
+  let rec go env declared = function
     | [] -> (env, false)
     | s :: rest ->
+        (match s.sdesc with
+         | Let (name, _, _) ->
+             if List.mem name declared then
+               err s.sspan
+                 (Printf.sprintf
+                    "redeclaration of '%s' in the same scope in \
+                     sla unit 18 (a second let of the same name in \
+                     one block is rejected; shadow it in a nested \
+                     block or rename one binding)"
+                    name)
+         | _ -> ());
+        let declared' =
+          match s.sdesc with
+          | Let (name, _, _) -> name :: declared
+          | _ -> declared
+        in
         let (env', diverged) = lower_stmt ctx env s in
-        if diverged then (env', true) else go env' rest
+        if diverged then (env', true) else go env' declared' rest
   in
-  go env stmts
+  go env [] stmts
 
 (* Return a string value through the caller-allocated (ptr,
    len) pair home ([__sla_str_out]).  Durable bytes ([&const]
@@ -7193,6 +7358,13 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                text
              end
            in
+           (* Unit 18: a plain let from a String variable moves
+              it (the Vec/GrowVec exemption is Vec-only). *)
+           (match value.edesc with
+            | Ident src ->
+                mark_string_moved ctx src text
+                  (Printf.sprintf "by the let-binding of '%s'" name)
+            | _ -> ());
            ((name, (text, ty, false)) :: env, false)
        | Array_ty (elem, n) ->
            (match value.edesc with
@@ -7622,7 +7794,14 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                   (ty_name sty) (ty_name ret));
            copy_aggregate ctx s.sspan out src ret;
            emit_terminator ctx "return"
-       | Some e, Prim Sa_types.Ptr -> lower_string_return ctx env e
+       | Some e, Prim Sa_types.Ptr ->
+           lower_string_return ctx env e;
+           (* Unit 18: returning a String variable moves it. *)
+           (match e.edesc with
+            | Ident name ->
+                let (reg, _, _) = lookup_env e.espan env name in
+                mark_string_moved ctx name reg "by the return"
+            | _ -> ())
        | Some e, Vec_ty elem ->
            let out =
              match ctx.cur_out with
@@ -7793,6 +7972,22 @@ and lower_stmt ctx env (s : stmt) : env * bool =
        | [] -> err s.sspan "continue outside a loop")
 
 let lower_func ctx (f : func_decl) =
+  (* Unit 18: String move state is per function. *)
+  Hashtbl.clear ctx.str_moved;
+  (* Redeclaration (unit 18): a parameter name may occur only
+     once in one parameter list. *)
+  let seen_params = Hashtbl.create 8 in
+  List.iter
+    (fun (p : param) ->
+       if Hashtbl.mem seen_params p.pname then
+         err f.fspan
+           (Printf.sprintf
+              "duplicate parameter '%s' in function '%s' in sla \
+               unit 18 (each parameter name may be declared only \
+               once)"
+              p.pname f.fname);
+       Hashtbl.add seen_params p.pname ())
+    f.params;
   (match f.ret_ty with
    | Prim t -> check_lowerable_ty f.fspan t
    | Array_ty (elem, _) -> check_array_elem f.fspan elem
@@ -8223,6 +8418,7 @@ let lower_program (prog : program) : string =
     str_lens = Hashtbl.create 16;
     str_maxlen = Hashtbl.create 16;
     str_durable = Hashtbl.create 16;
+    str_moved = Hashtbl.create 16;
       need_print_extern = false; need_str_eq_helper = false;
       need_str_cmp_helper = false;
       need_print_i64 = false; need_print_u64 = false;
