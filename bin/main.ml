@@ -513,46 +513,106 @@ let do_build_asm opts flags pos =
       (* cache hits resolved in parent so counters stay accurate
          under the fork pool *)
       let total_files = List.length files in
-      let files =
-        List.filter_map
-          (fun f ->
-             let cache = cache_key opts flags f in
-             match (let (k, _, _) = cache in k) with
-             | Some key when Sys.file_exists key ->
-                 ignore (build_one f cache); None
-             | _ -> Some (f, cache))
-          files
+      (* Snapshot retention budget (compile perf / memory): keys
+         used to be computed for every file up front, each miss
+         retaining its contents table + root_lines until built --
+         on a 327-unit cold batch that is the whole corpus held
+         in the parent (and inherited by every fork child) at
+         once, common closures duplicated per unit.  Schedule in
+         windows instead: accumulate misses until the estimated
+         retained snapshot bytes pass the budget (or the window
+         count cap), build the window, release, repeat.  Snapshot
+         semantics are byte-identical to the unbounded form --
+         nothing is dropped or re-read, so no cache-poisoning
+         window opens.  A single unit over budget gets its own
+         window.  SA_BATCH_SNAPSHOT_MB=0 means unlimited. *)
+      let snapshot_budget =
+        match Sys.getenv_opt "SA_BATCH_SNAPSHOT_MB" with
+        | Some v ->
+            (match int_of_string_opt v with
+             | Some n when n >= 0 -> n * 1024 * 1024
+             | _ -> 128 * 1024 * 1024)
+        | None -> 128 * 1024 * 1024
       in
-      misses := List.length files;
-      if jobs <= 1 then
-        List.iter
-          (fun (f, cache) -> if build_one f cache <> 0 then incr failures)
-          files
-      else begin
-        let pending = ref files in
-        let running = ref [] in
-        let reap () =
-          match Unix.wait () with
-          | (_, Unix.WEXITED 0) -> ()
-          | _ -> incr failures
+      let snapshot_bytes (contents, root_lines) =
+        let c =
+          match contents with
+          | None -> 0
+          | Some t ->
+              Hashtbl.fold
+                (fun k v acc -> acc + String.length k + String.length v + 64)
+                t 0
         in
-        while !pending <> [] || !running <> [] do
-          while !pending <> [] && List.length !running < jobs do
-            let (f, cache) = List.hd !pending in
-            pending := List.tl !pending;
-            match Unix.fork () with
-            | 0 ->
-                let code = (try build_one f cache with _ -> 1) in
-                flush stdout; flush stderr;
-                Unix._exit code
-            | pid -> running := pid :: !running
-          done;
-          if !running <> [] then begin
-            reap ();
-            running := List.tl !running
-          end
-        done
-      end;
+        let r =
+          match root_lines with
+          | None -> 0
+          | Some lines ->
+              List.fold_left
+                (fun acc ln ->
+                   acc + String.length ln.Flattener.text
+                   + String.length ln.Flattener.file + 64)
+                0 lines
+        in
+        c + r
+      in
+      let build_window window =
+        if jobs <= 1 then
+          List.iter
+            (fun (f, cache) -> if build_one f cache <> 0 then incr failures)
+            window
+        else begin
+          let pending = ref window in
+          let running = ref [] in
+          let reap () =
+            match Unix.wait () with
+            | (_, Unix.WEXITED 0) -> ()
+            | _ -> incr failures
+          in
+          while !pending <> [] || !running <> [] do
+            while !pending <> [] && List.length !running < jobs do
+              let (f, cache) = List.hd !pending in
+              pending := List.tl !pending;
+              match Unix.fork () with
+              | 0 ->
+                  let code = (try build_one f cache with _ -> 1) in
+                  flush stdout; flush stderr;
+                  Unix._exit code
+              | pid -> running := pid :: !running
+            done;
+            if !running <> [] then begin
+              reap ();
+              running := List.tl !running
+            end
+          done
+        end
+      in
+      let window_cap = max 32 (4 * jobs) in
+      let window = ref [] in
+      let window_bytes = ref 0 in
+      let flush_window () =
+        if !window <> [] then begin
+          build_window (List.rev !window);
+          window := [];
+          window_bytes := 0
+        end
+      in
+      List.iter
+        (fun f ->
+           let (key, contents, root_lines) = cache_key opts flags f in
+           match key with
+           | Some k when Sys.file_exists k ->
+               ignore (build_one f (key, contents, root_lines))
+           | _ ->
+               incr misses;
+               let bytes = snapshot_bytes (contents, root_lines) in
+               if snapshot_budget > 0 && !window <> []
+                  && (!window_bytes + bytes > snapshot_budget
+                      || List.length !window >= window_cap)
+               then flush_window ();
+               window := (f, (key, contents, root_lines)) :: !window;
+               window_bytes := !window_bytes + bytes)
+        files;
+      flush_window ();
       if !timing_mode then
         Printf.eprintf
           "[timing] build-asm batch files=%d jobs=%d cache_hits=%d misses=%d failures=%d total=%.3fs\n%!"
