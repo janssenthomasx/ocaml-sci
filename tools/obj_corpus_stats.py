@@ -14,7 +14,10 @@ import os
 import re
 import sys
 
-LABEL = re.compile(r"^[A-Za-z_.$][\w.$]*:\s*$")
+# A label may share its line with a directive or instruction
+# (e.g. "sa_argc: .quad 0"); strip label prefixes and classify
+# whatever remains, instead of counting the label as a mnemonic.
+LABEL = re.compile(r"^(?:[A-Za-z_.$][\w.$@]*|\d+):\s*")
 PREFIXES = {"lock", "rep", "repe", "repne"}
 
 
@@ -25,7 +28,12 @@ def scan(path):
     with open(path, encoding="utf-8", errors="replace") as fh:
         for raw in fh:
             line = raw.strip()
-            if not line or line.startswith("#") or LABEL.match(line):
+            while True:
+                stripped = LABEL.sub("", line, count=1)
+                if stripped == line:
+                    break
+                line = stripped
+            if not line or line.startswith("#"):
                 continue
             lines += 1
             head = line.split(None, 1)[0]
