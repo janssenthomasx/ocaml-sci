@@ -689,12 +689,19 @@ let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty =
        end
        else store_op ctx "rax" d)
 
-let collect_regs_in_value regs v =
-  match v with Reg r -> if not (List.mem r !regs) then regs := r :: !regs | _ -> ()
-
-let collect_regs_in_inst regs inst =
-  let add r = if not (List.mem r !regs) then regs := r :: !regs in
-  let addv v = collect_regs_in_value regs v in
+(* Register collection: hash set for membership, list for order.
+   The old List.mem scan was O(insts * regs) -- quadratic on the
+   large functions ococ generates.  Order (params first, then first
+   appearance) is preserved exactly, so slot offsets and therefore
+   the emitted text are byte-identical. *)
+let collect_regs_in_inst seen regs inst =
+  let add r =
+    if not (Hashtbl.mem seen r) then begin
+      Hashtbl.add seen r ();
+      regs := r :: !regs
+    end
+  in
+  let addv = function Reg r -> add r | _ -> () in
   match inst.body with
   | Alloc { dst; size; _ } -> add dst; addv size
   | Load { dst; base; _ } -> add dst; add base
@@ -740,15 +747,26 @@ let collect_regs_in_inst regs inst =
 
 let emit_function ~link ~mode m fsig texts =
   let (lo, hi) = func_range m fsig in
+  let seen : (string, unit) Hashtbl.t =
+    Hashtbl.create (max 64 (min 8192 (hi - lo)))
+  in
   let regs = ref [] in
-  List.iter (fun p -> if not (List.mem p.pname !regs) then regs := p.pname :: !regs) fsig.params;
+  List.iter
+    (fun p ->
+      if not (Hashtbl.mem seen p.pname) then begin
+        Hashtbl.add seen p.pname ();
+        regs := p.pname :: !regs
+      end)
+    fsig.params;
   for i = lo to hi - 1 do
-    collect_regs_in_inst regs m.insts.(i)
+    collect_regs_in_inst seen regs m.insts.(i)
   done;
   let regs = List.rev !regs in
   (* pre-allocate slots: params, then every collected register, then
      fallible status slots *)
-  let slots : (string, int) Hashtbl.t = Hashtbl.create 32 in
+  let slots : (string, int) Hashtbl.t =
+    Hashtbl.create (max 32 (List.length regs))
+  in
   let next_slot = ref 0 in
   let alloc_slot name =
     if not (Hashtbl.mem slots name) then begin

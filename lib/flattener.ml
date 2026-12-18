@@ -1182,7 +1182,7 @@ let classify_assignment ctx ln lhs rhs =
   let lhs_names = Util.map String.trim (Util.split_on_char ',' lhs) in
   let rhs = String.trim rhs in
   let first_word =
-    match Util.split_ws rhs with w :: _ -> w | [] -> ""
+    Util.first_word rhs
   in
   let rest_of kw =
     String.trim (String.sub rhs (String.length kw) (String.length rhs - String.length kw))
@@ -1443,7 +1443,7 @@ let classify_assignment ctx ln lhs rhs =
 let classify_direct ctx ln t =
   let file = ln.file and lineno = ln.lineno in
   let first_word =
-    match Util.split_ws t with w :: _ -> w | [] -> ""
+    Util.first_word t
   in
   let rest_of kw =
     String.trim (String.sub t (String.length kw) (String.length t - String.length kw))

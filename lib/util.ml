@@ -49,13 +49,25 @@ let append xs ys = List.rev_append (List.rev xs) ys
 
 let concat xss = concat_map (fun xs -> xs) xss
 
+(* Allocation-free prefix/suffix tests: these run per source line in
+   the flattener and per emitted symbol in the ASM backend, so the
+   old String.sub comparison allocated on every call. *)
 let starts_with s prefix =
   let n = String.length prefix in
-  String.length s >= n && String.sub s 0 n = prefix
+  if String.length s < n then false
+  else begin
+    let rec go i = i >= n || (s.[i] = prefix.[i] && go (i + 1)) in
+    go 0
+  end
 
 let ends_with s suffix =
   let n = String.length s and m = String.length suffix in
-  n >= m && String.sub s (n - m) m = suffix
+  if n < m then false
+  else begin
+    let off = n - m in
+    let rec go i = i >= m || (s.[off + i] = suffix.[i] && go (i + 1)) in
+    go 0
+  end
 
 let split_on_char sep s =
   let n = String.length s in
@@ -69,38 +81,49 @@ let split_on_char sep s =
   done;
   List.rev (String.sub s !start (n - !start) :: !parts)
 
-(* Split on runs of space/tab, dropping empty fields. *)
+(* Split on runs of space/tab/CR, dropping empty fields.
+   Index scan with one String.sub per token; the old version consed
+   every character onto a list and copied it twice per token, which
+   made this the flattener's heaviest single allocator. *)
 let split_ws s =
   let n = String.length s in
   let parts = ref [] in
-  let i = ref 0 in
-  let cur = ref [] in
-  let flush () =
-    if !cur <> [] then begin
-      let chars = List.rev !cur in
-      let len = List.length chars in
-      let buf = Bytes.create len in
-      List.iteri (fun idx c -> Bytes.set buf idx c) chars;
-      parts := Bytes.to_string buf :: !parts;
-      cur := []
+  let start = ref (-1) in
+  for i = 0 to n - 1 do
+    let c = s.[i] in
+    if c = ' ' || c = '\t' || c = '\r' then begin
+      if !start >= 0 then begin
+        parts := String.sub s !start (i - !start) :: !parts;
+        start := -1
+      end
     end
-  in
-  while !i < n do
-    let c = s.[!i] in
-    if c = ' ' || c = '\t' || c = '\r' then flush () else cur := c :: !cur;
+    else if !start < 0 then start := i
+  done;
+  if !start >= 0 then parts := String.sub s !start (n - !start) :: !parts;
+  List.rev !parts
+
+(* First whitespace-delimited word, or "" if none.  Avoids splitting
+   the whole line when only the head token is inspected. *)
+let first_word s =
+  let n = String.length s in
+  let i = ref 0 in
+  while !i < n && (s.[!i] = ' ' || s.[!i] = '\t' || s.[!i] = '\r') do
     incr i
   done;
-  flush ();
-  List.rev !parts
+  let start = !i in
+  while !i < n && s.[!i] <> ' ' && s.[!i] <> '\t' && s.[!i] <> '\r' do
+    incr i
+  done;
+  if !i = start then "" else String.sub s start (!i - start)
 
 let contains s sub =
   let n = String.length s and m = String.length sub in
-  let rec go i =
-    if i + m > n then false
-    else if String.sub s i m = sub then true
-    else go (i + 1)
-  in
-  if m = 0 then true else go 0
+  if m = 0 then true
+  else begin
+    let rec eq_at i j = j >= m || (s.[i + j] = sub.[j] && eq_at i (j + 1)) in
+    let rec go i = i + m <= n && (eq_at i 0 || go (i + 1)) in
+    go 0
+  end
 
 (* Split [s] at the first occurrence of [sep] (a single char that is
    not inside double quotes); returns (before, Some after) or (s, None). *)
