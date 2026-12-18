@@ -695,17 +695,19 @@ let emit_op ctx dst op a b c target_ty =
 let arg_regs = [| "rdi"; "rsi"; "rdx"; "rcx"; "r8"; "r9" |]
 
 let emit_push_stack_args ctx args =
-  let n = List.length args in
-  (* push stack arguments right-to-left so arg 7 lands at [rsp] *)
-  let rec go i =
-    if i >= 6 then begin
-      let a = List.nth args i in
-      load_op ctx "rax" a.aval;
-      emit ctx "    push rax";
-      go (i - 1)
-    end
-  in
-  go (n - 1)
+  (* push stack arguments right-to-left so arg 7 lands at [rsp];
+     reverse once instead of List.nth per stack arg (O(arity^2)) *)
+  let extra = List.length args - 6 in
+  if extra > 0 then begin
+    let rec go k = function
+      | a :: rest when k > 0 ->
+          load_op ctx "rax" a.aval;
+          emit ctx "    push rax";
+          go (k - 1) rest
+      | _ -> ()
+    in
+    go extra (List.rev args)
+  end
 
 let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty =
   let n = List.length args in

@@ -529,16 +529,20 @@ let do_call st fctx inst ~dst ~func ~args =
           ~hint:"declare it with @extern, define it, or import its .sai" ()
   in
   let params = callee.params in
-  if (not callee.is_variadic) && List.length args <> List.length params then
+  let nargs = List.length args and nparams = List.length params in
+  if (not callee.is_variadic) && nargs <> nparams then
     fail fctx inst Trap.Capability_mismatch
       (Printf.sprintf "call to '@%s' has %d arguments, signature declares %d"
-         func (List.length args) (List.length params)) ();
-  List.iteri
-    (fun idx arg ->
-       if idx >= List.length params then
-         check_value_read st fctx inst arg.aval
-       else begin
-         let p = List.nth params idx in
+         func nargs nparams) ();
+  (* zip params/args in one pass: List.nth + List.length per arg
+     made wide calls O(arity^2) in verify *)
+  let rec go idx params args =
+    match args with
+    | [] -> ()
+    | arg :: rest ->
+        (match params with
+         | [] -> check_value_read st fctx inst arg.aval
+         | p :: _ -> begin
          let const_arg_ok =
            (match arg.aval with
             | Const_ref _ ->
@@ -620,8 +624,10 @@ let do_call st fctx inst ~dst ~func ~args =
                         set_mask st id (Cap.mask_untracked)
                     | _ -> ())
                | _ -> ()))
-       end)
-    args;
+         end);
+        go (idx + 1) (match params with [] -> [] | _ :: t -> t) rest
+  in
+  go 0 params args;
   (match dst with
    | Some dname ->
        let did = rid fctx inst dname in
@@ -1635,35 +1641,37 @@ let precheck_calls module_ =
                    fail_at inst
                      (Printf.sprintf "call to unknown function '@%s'" func)
                | Some callee ->
-                   if (not callee.is_variadic) &&
-                      List.length args <> List.length callee.params
-                   then
+                   let nargs = List.length args
+                   and nparams = List.length callee.params in
+                   if (not callee.is_variadic) && nargs <> nparams then
                      fail_at inst
                        (Printf.sprintf
                           "call to '@%s' has %d arguments, signature declares %d"
-                          func (List.length args) (List.length callee.params));
-                   List.iteri
-                     (fun idx arg ->
-                        if idx < List.length callee.params then begin
-                          let prm = List.nth callee.params idx in
-                          let const_ok =
-                            (match arg.aval with
-                             | Const_ref _ ->
-                                 (arg.acap = Borrow || arg.acap = By_value) &&
-                                 (prm.pcap = Borrow || prm.pcap = By_value) &&
-                                 prm.pty = Ptr
-                             | _ ->
-                                 arg.acap = Borrow && prm.pcap = By_value &&
-                                 prm.pty = Ptr)
-                          in
-                          if arg.acap <> prm.pcap && not const_ok then
-                            fail_at inst
-                              (Printf.sprintf
-                                 "argument %d of '@%s': prefix '%s' does not match parameter '%s' (%s)"
-                                 (idx + 1) func (cap_text arg.acap) prm.pname
-                                 (cap_text prm.pcap))
-                        end)
-                     args))
+                          func nargs nparams);
+                   (* one-pass zip: nth+length per arg was O(arity^2) *)
+                   let rec go idx params args =
+                     match (params, args) with
+                     | prm :: prest, arg :: arest ->
+                         let const_ok =
+                           (match arg.aval with
+                            | Const_ref _ ->
+                                (arg.acap = Borrow || arg.acap = By_value) &&
+                                (prm.pcap = Borrow || prm.pcap = By_value) &&
+                                prm.pty = Ptr
+                            | _ ->
+                                arg.acap = Borrow && prm.pcap = By_value &&
+                                prm.pty = Ptr)
+                         in
+                         if arg.acap <> prm.pcap && not const_ok then
+                           fail_at inst
+                             (Printf.sprintf
+                                "argument %d of '@%s': prefix '%s' does not match parameter '%s' (%s)"
+                                (idx + 1) func (cap_text arg.acap) prm.pname
+                                (cap_text prm.pcap));
+                         go (idx + 1) prest arest
+                     | _ -> ()
+                   in
+                   go 0 callee.params args))
        | _ -> ())
     module_.insts
 
