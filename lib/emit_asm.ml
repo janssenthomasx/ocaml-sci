@@ -4604,6 +4604,29 @@ let emit_builtins ~link m buf =
   let has_main = List.exists (fun s -> s.fname = "main" && has_body s) m.sigs in
   let b = buf in
   let e s = Buffer.add_string b s; Buffer.add_char b '\n' in
+  (* SIGPIPE disposition (komodo relay 62469 item 1): the runtime
+     ignores SIGPIPE at startup so a write to a dead pipe/socket
+     returns EPIPE instead of killing the program; spawn/pty
+     children reset it to SIG_DFL before exec so external programs
+     keep their normal disposition (ignored dispositions survive
+     exec).  rt_sigaction(13, act, NULL, 8); kernel sigaction is
+     handler/flags/restorer/mask, 32 bytes, handler 1 = SIG_IGN,
+     0 = SIG_DFL.  Clobbers rax/rcx/rdi/rsi/rdx/r10/r11 only;
+     callers must not keep live state there. *)
+  let emit_sigpipe_disposition handler =
+    e "    sub rsp, 32";
+    e (Printf.sprintf "    mov qword ptr [rsp], %d" handler);
+    e "    mov qword ptr [rsp+8], 0";
+    e "    mov qword ptr [rsp+16], 0";
+    e "    mov qword ptr [rsp+24], 0";
+    e "    mov edi, 13";
+    e "    mov rsi, rsp";
+    e "    xor edx, edx";
+    e "    mov r10d, 8";
+    e "    mov eax, 13";
+    e "    syscall";
+    e "    add rsp, 32"
+  in
   e "# ---- F4 core heap allocator: 16B header [class|magic<<32][req] ----";
   e "# .Lsa_heap_alloc: rdi=size -> rax=payload/0, zeroed, 16-aligned";
   e "# .Lsa_heap_free: rdi=ptr, validated, double/non-heap free is no-op";
@@ -4860,6 +4883,7 @@ let emit_builtins ~link m buf =
       e "    mov [rip + sa_argc], rdi";
       e "    mov [rip + sa_argv], rsi";
       e "    mov [rip + sa_envp], rdx";
+      emit_sigpipe_disposition 1;
       let main_sig =
         List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs
       in
@@ -4886,6 +4910,7 @@ let emit_builtins ~link m buf =
     e "    mov rcx, [rip + sa_argc]";
     e "    lea rax, [rax+rcx*8+8]";
     e "    mov [rip + sa_envp], rax";
+    emit_sigpipe_disposition 1;
     let main_sig =
       List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs
     in
@@ -69636,6 +69661,7 @@ end;
     e "    add rsp, 12288";
     e "    ret";
     e ".Lpty_sp_child:";
+    emit_sigpipe_disposition 0;
     e "    mov rdi, [rsp+56]";
     e "    mov eax, 3";
     e "    syscall";
@@ -70749,6 +70775,7 @@ end;
     e "    add rsp, 20000";
     e "    ret";
     e ".Lpsc_child:";
+    emit_sigpipe_disposition 0;
     e "    mov rdi, [rsp+64]";
     e "    mov eax, 3";
     e "    syscall";

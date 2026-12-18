@@ -6635,6 +6635,125 @@ L_N:\n\
     call @sa_print_bytes(&ERR_MSG, 4)\n\
     return 1\n"
 
+(* SIGPIPE (komodo relay 62469 item 1): startup ignores SIGPIPE so
+   writing to a pipe with no readers returns EPIPE instead of
+   killing the program; spawn children reset SIGPIPE to SIG_DFL
+   before exec (ignored dispositions survive exec, external
+   programs must keep the normal disposition). *)
+let test_sigpipe_asm () =
+  let build_bin name src =
+    let m = Compile.load_source ~filename:"<test>" src in
+    ignore (Compile.verify m);
+    let dir =
+      let b = Filename.temp_file "sigpipe" "" in
+      (try Sys.remove b with _ -> ());
+      Unix.mkdir b 0o755;
+      b
+    in
+    let spath = Filename.concat dir (name ^ ".s") in
+    let opath = Filename.concat dir (name ^ ".o") in
+    let bpath = Filename.concat dir name in
+    let oc = open_out spath in
+    output_string oc (Emit_asm.emit_asm m);
+    close_out oc;
+    let code =
+      Sys.command
+        (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+    in
+    if code <> 0 then failwith ("as/ld failed for " ^ name);
+    bpath
+  in
+  (try
+     let bin =
+       build_bin "hello"
+         (prelude
+          ^ "@main() -> i32:\nL_E:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n")
+     in
+     let (rd, wr) = Unix.pipe () in
+     Unix.close rd;
+     (match Unix.fork () with
+      | 0 ->
+          (* the OCaml test host ignores SIGPIPE and ignored
+             dispositions survive exec; reset to default so only
+             the SA runtime startup can save the child *)
+          Sys.set_signal Sys.sigpipe Sys.Signal_default;
+          Unix.dup2 wr Unix.stdout;
+          Unix.close wr;
+          (try Unix.execv bin [| bin |] with _ -> ());
+          exit 127
+      | pid ->
+          Unix.close wr;
+          let (_, status) = Unix.waitpid [] pid in
+          report "sigpipe ignored at startup asm"
+            (status = Unix.WEXITED 0)
+            (match status with
+             | Unix.WEXITED c -> Printf.sprintf "exited %d" c
+             | Unix.WSIGNALED sg -> Printf.sprintf "signaled %d" sg
+             | Unix.WSTOPPED sg -> Printf.sprintf "stopped %d" sg))
+   with e ->
+     report "sigpipe ignored at startup asm" false (Printexc.to_string e));
+  (try
+     let src =
+       prog
+         "@extern sa_std_process_spawn(&argv: ptr, argv_len: u64, &out_handle: ptr) -> i32\n\
+@extern sa_std_process_wait(handle: u64, &out_code: ptr) -> i32\n\
+@const SHB = utf8:\"/bin/sh\"\n\
+@const DASHC = utf8:\"-c\"\n\
+@const SCRIPT = utf8:\"kill -PIPE $$\"\n\
+@ffi_wrapper main() -> i32:\n\
+L_E:\n\
+    slot = alloc 16\n\
+    slot2 = alloc 16\n\
+    argv = alloc 48\n\
+    store argv+0, &SHB as ptr\n\
+    store argv+8, 7 as u64\n\
+    store argv+16, &DASHC as ptr\n\
+    store argv+24, 2 as u64\n\
+    store argv+32, &SCRIPT as ptr\n\
+    store argv+40, 13 as u64\n\
+    v = call @sa_std_process_spawn(&argv, 3, &slot)\n\
+    ok1 = eq v, 0\n\
+    !v\n\
+    h = load slot+0 as u64\n\
+    v2 = call @sa_std_process_wait(h, &slot2)\n\
+    ok2 = eq v2, 0\n\
+    !v2\n\
+    !h\n\
+    code = load slot2+0 as i32\n\
+    ok3 = eq code, 141\n\
+    !code\n\
+    !argv\n\
+    !slot2\n\
+    !slot\n\
+    a1 = and ok1, ok2\n\
+    all = and a1, ok3\n\
+    !a1\n\
+    br all -> L_Y, L_N\n\
+L_Y:\n\
+    !all\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !all\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n"
+     in
+     let bin = build_bin "spawnpipe" src in
+     let outpath = bin ^ ".out" in
+     let code = Sys.command (Printf.sprintf "%s > %s" bin outpath) in
+     let out =
+       try
+         let ic = open_in outpath in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "sigpipe reset in spawn child asm"
+       (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     report "sigpipe reset in spawn child asm" false (Printexc.to_string e))
+
 (* ------------------------------------------------------------------ *)
 (* 6. ASM end-to-end (when as/ld are available)                       *)
 (* ------------------------------------------------------------------ *)
@@ -29416,6 +29535,7 @@ let () =
   test_interp ();
   test_layout_sab ();
   test_asm_e2e ();
+  test_sigpipe_asm ();
   test_pg ();
   test_mysql ();
   test_ws_frag ();
