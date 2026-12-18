@@ -5978,557 +5978,555 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     let canon_count = Array.length Unicode_data.uni_canon_entries / 3 in
     let compat_count = Array.length Unicode_data.uni_compat_entries / 3 in
     let compose_count = Array.length Unicode_data.uni_compose_entries / 3 in
-    List.iter e [
-      ".Luni_panic:";
-      "    mov edi, 250";
-      "    mov eax, 231";
-      "    syscall";
-      "    ud2";
+    e {|.Luni_panic:
+    mov edi, 250
+    mov eax, 231
+    syscall
+    ud2|};
       (* edi=cp -> eax=ccc; clobbers rax,rcx,rdx,r8,r9,r10 *)
-      ".Luni_ccc:";
-      "    lea r10, [rip + .Luni_ccc_tab]";
-      "    xor r8d, r8d";
-      Printf.sprintf "    mov r9d, %d" (ccc_count - 1);
-      ".Luni_ccc_loop:";
-      "    cmp r8, r9";
-      "    jg .Luni_ccc_none";
-      "    mov rcx, r8";
-      "    add rcx, r9";
-      "    shr rcx, 1";
-      "    mov edx, dword ptr [r10+rcx*8]";
-      "    cmp edx, edi";
-      "    je .Luni_ccc_found";
-      "    jb .Luni_ccc_lo";
-      "    lea r9, [rcx-1]";
-      "    jmp .Luni_ccc_loop";
-      ".Luni_ccc_lo:";
-      "    lea r8, [rcx+1]";
-      "    jmp .Luni_ccc_loop";
-      ".Luni_ccc_found:";
-      "    mov eax, dword ptr [r10+rcx*8+4]";
-      "    ret";
-      ".Luni_ccc_none:";
-      "    xor eax, eax";
-      "    ret";
+    e {|.Luni_ccc:
+    lea r10, [rip + .Luni_ccc_tab]
+    xor r8d, r8d|};
+    e (Printf.sprintf "    mov r9d, %d" (ccc_count - 1));
+    e {|.Luni_ccc_loop:
+    cmp r8, r9
+    jg .Luni_ccc_none
+    mov rcx, r8
+    add rcx, r9
+    shr rcx, 1
+    mov edx, dword ptr [r10+rcx*8]
+    cmp edx, edi
+    je .Luni_ccc_found
+    jb .Luni_ccc_lo
+    lea r9, [rcx-1]
+    jmp .Luni_ccc_loop
+.Luni_ccc_lo:
+    lea r8, [rcx+1]
+    jmp .Luni_ccc_loop
+.Luni_ccc_found:
+    mov eax, dword ptr [r10+rcx*8+4]
+    ret
+.Luni_ccc_none:
+    xor eax, eax
+    ret|};
       (* edi=cp esi=form -> rax=pool ptr or 0, edx=len *)
-      ".Luni_decomp:";
-      "    test esi, 2";
-      "    jnz .Luni_decomp_compat";
-      "    lea r10, [rip + .Luni_canon_tab]";
-      "    lea r11, [rip + .Luni_canon_pool]";
-      Printf.sprintf "    mov r9d, %d" (canon_count - 1);
-      "    jmp .Luni_decomp_go";
-      ".Luni_decomp_compat:";
-      "    lea r10, [rip + .Luni_compat_tab]";
-      "    lea r11, [rip + .Luni_compat_pool]";
-      Printf.sprintf "    mov r9d, %d" (compat_count - 1);
-      ".Luni_decomp_go:";
-      "    xor r8d, r8d";
-      ".Luni_decomp_loop:";
-      "    cmp r8, r9";
-      "    jg .Luni_decomp_none";
-      "    mov rcx, r8";
-      "    add rcx, r9";
-      "    shr rcx, 1";
-      "    lea rax, [rcx+rcx*2]";
-      "    mov edx, dword ptr [r10+rax*4]";
-      "    cmp edx, edi";
-      "    je .Luni_decomp_found";
-      "    jb .Luni_decomp_lo";
-      "    lea r9, [rcx-1]";
-      "    jmp .Luni_decomp_loop";
-      ".Luni_decomp_lo:";
-      "    lea r8, [rcx+1]";
-      "    jmp .Luni_decomp_loop";
-      ".Luni_decomp_found:";
-      "    mov edx, dword ptr [r10+rax*4+8]";
-      "    mov eax, dword ptr [r10+rax*4+4]";
-      "    lea rax, [r11+rax*4]";
-      "    ret";
-      ".Luni_decomp_none:";
-      "    xor eax, eax";
-      "    xor edx, edx";
-      "    ret";
+    e {|.Luni_decomp:
+    test esi, 2
+    jnz .Luni_decomp_compat
+    lea r10, [rip + .Luni_canon_tab]
+    lea r11, [rip + .Luni_canon_pool]|};
+    e (Printf.sprintf "    mov r9d, %d" (canon_count - 1));
+    e {|    jmp .Luni_decomp_go
+.Luni_decomp_compat:
+    lea r10, [rip + .Luni_compat_tab]
+    lea r11, [rip + .Luni_compat_pool]|};
+    e (Printf.sprintf "    mov r9d, %d" (compat_count - 1));
+    e {|.Luni_decomp_go:
+    xor r8d, r8d
+.Luni_decomp_loop:
+    cmp r8, r9
+    jg .Luni_decomp_none
+    mov rcx, r8
+    add rcx, r9
+    shr rcx, 1
+    lea rax, [rcx+rcx*2]
+    mov edx, dword ptr [r10+rax*4]
+    cmp edx, edi
+    je .Luni_decomp_found
+    jb .Luni_decomp_lo
+    lea r9, [rcx-1]
+    jmp .Luni_decomp_loop
+.Luni_decomp_lo:
+    lea r8, [rcx+1]
+    jmp .Luni_decomp_loop
+.Luni_decomp_found:
+    mov edx, dword ptr [r10+rax*4+8]
+    mov eax, dword ptr [r10+rax*4+4]
+    lea rax, [r11+rax*4]
+    ret
+.Luni_decomp_none:
+    xor eax, eax
+    xor edx, edx
+    ret|};
       (* edi=a esi=b -> eax=composite or 0 *)
-      ".Luni_compose:";
-      "    cmp edi, 0x1100";
-      "    jb .Luni_compose_tab";
-      "    cmp edi, 0x1112";
-      "    ja .Luni_compose_hangul2";
-      "    cmp esi, 0x1161";
-      "    jb .Luni_compose_tab";
-      "    cmp esi, 0x1175";
-      "    ja .Luni_compose_tab";
-      "    mov eax, edi";
-      "    sub eax, 0x1100";
-      "    imul eax, eax, 21";
-      "    mov ecx, esi";
-      "    sub ecx, 0x1161";
-      "    add eax, ecx";
-      "    imul eax, eax, 28";
-      "    add eax, 0xAC00";
-      "    ret";
-      ".Luni_compose_hangul2:";
-      "    cmp edi, 0xAC00";
-      "    jb .Luni_compose_tab";
-      "    cmp edi, 0xD7A3";
-      "    ja .Luni_compose_tab";
-      "    cmp esi, 0x11A8";
-      "    jb .Luni_compose_tab";
-      "    cmp esi, 0x11C2";
-      "    ja .Luni_compose_tab";
-      "    mov eax, edi";
-      "    sub eax, 0xAC00";
-      "    xor edx, edx";
-      "    mov ecx, 28";
-      "    div ecx";
-      "    test edx, edx";
-      "    jnz .Luni_compose_tab";
-      "    mov eax, edi";
-      "    add eax, esi";
-      "    sub eax, 0x11A7";
-      "    ret";
-      ".Luni_compose_tab:";
-      "    lea r10, [rip + .Luni_compose_tab_data]";
-      "    xor r8d, r8d";
-      Printf.sprintf "    mov r9d, %d" (compose_count - 1);
-      ".Luni_compose_loop:";
-      "    cmp r8, r9";
-      "    jg .Luni_compose_none";
-      "    mov rcx, r8";
-      "    add rcx, r9";
-      "    shr rcx, 1";
-      "    lea rax, [rcx+rcx*2]";
-      "    mov edx, dword ptr [r10+rax*4]";
-      "    cmp edx, edi";
-      "    jb .Luni_compose_lo";
-      "    ja .Luni_compose_hi";
-      "    mov edx, dword ptr [r10+rax*4+4]";
-      "    cmp edx, esi";
-      "    je .Luni_compose_found";
-      "    jb .Luni_compose_lo";
-      ".Luni_compose_hi:";
-      "    lea r9, [rcx-1]";
-      "    jmp .Luni_compose_loop";
-      ".Luni_compose_lo:";
-      "    lea r8, [rcx+1]";
-      "    jmp .Luni_compose_loop";
-      ".Luni_compose_found:";
-      "    mov eax, dword ptr [r10+rax*4+8]";
-      "    ret";
-      ".Luni_compose_none:";
-      "    xor eax, eax";
-      "    ret";
-      "sa_unicode_normalize:";
-      "    test rsi, rsi";
-      "    jnz .Luni_main";
-      "    xor eax, eax";
-      "    ret";
-      ".Luni_main:";
-      "    cmp edx, 3";
-      "    ja .Luni_panic";
-      "    cmp rsi, 200000";
-      "    ja .Luni_panic";
-      "    push rbp";
-      "    mov rbp, rsp";
-      "    push rbx";
-      "    push r12";
-      "    push r13";
-      "    push r14";
-      "    push r15";
-      "    sub rsp, 104";
+    e {|.Luni_compose:
+    cmp edi, 0x1100
+    jb .Luni_compose_tab
+    cmp edi, 0x1112
+    ja .Luni_compose_hangul2
+    cmp esi, 0x1161
+    jb .Luni_compose_tab
+    cmp esi, 0x1175
+    ja .Luni_compose_tab
+    mov eax, edi
+    sub eax, 0x1100
+    imul eax, eax, 21
+    mov ecx, esi
+    sub ecx, 0x1161
+    add eax, ecx
+    imul eax, eax, 28
+    add eax, 0xAC00
+    ret
+.Luni_compose_hangul2:
+    cmp edi, 0xAC00
+    jb .Luni_compose_tab
+    cmp edi, 0xD7A3
+    ja .Luni_compose_tab
+    cmp esi, 0x11A8
+    jb .Luni_compose_tab
+    cmp esi, 0x11C2
+    ja .Luni_compose_tab
+    mov eax, edi
+    sub eax, 0xAC00
+    xor edx, edx
+    mov ecx, 28
+    div ecx
+    test edx, edx
+    jnz .Luni_compose_tab
+    mov eax, edi
+    add eax, esi
+    sub eax, 0x11A7
+    ret
+.Luni_compose_tab:
+    lea r10, [rip + .Luni_compose_tab_data]
+    xor r8d, r8d|};
+    e (Printf.sprintf "    mov r9d, %d" (compose_count - 1));
+    e {|.Luni_compose_loop:
+    cmp r8, r9
+    jg .Luni_compose_none
+    mov rcx, r8
+    add rcx, r9
+    shr rcx, 1
+    lea rax, [rcx+rcx*2]
+    mov edx, dword ptr [r10+rax*4]
+    cmp edx, edi
+    jb .Luni_compose_lo
+    ja .Luni_compose_hi
+    mov edx, dword ptr [r10+rax*4+4]
+    cmp edx, esi
+    je .Luni_compose_found
+    jb .Luni_compose_lo
+.Luni_compose_hi:
+    lea r9, [rcx-1]
+    jmp .Luni_compose_loop
+.Luni_compose_lo:
+    lea r8, [rcx+1]
+    jmp .Luni_compose_loop
+.Luni_compose_found:
+    mov eax, dword ptr [r10+rax*4+8]
+    ret
+.Luni_compose_none:
+    xor eax, eax
+    ret
+sa_unicode_normalize:
+    test rsi, rsi
+    jnz .Luni_main
+    xor eax, eax
+    ret
+.Luni_main:
+    cmp edx, 3
+    ja .Luni_panic
+    cmp rsi, 200000
+    ja .Luni_panic
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 104|};
       (* locals: -48 text -56 len -64 form -72 out -80 cap -88 cursor
          -96 buf -104 count -112 k -120 j -128 tmp/c -136 starter
          -144 last_ccc/rlen share via -136/-144 and needed -152? rsp=rbp-144
          so keep needed in r12 after decode *)
-      "    mov [rbp-48], rdi";
-      "    mov [rbp-56], rsi";
-      "    mov [rbp-64], rdx";
-      "    mov [rbp-72], rcx";
-      "    mov [rbp-80], r8";
-      "    mov rax, [rip + sa_heap_cursor]";
-      "    mov [rbp-88], rax";
-      "    mov rcx, rsi";
-      "    imul rcx, rcx, 80";
-      "    add rcx, 256";
-      "    add rcx, rax";
-      "    cmp rcx, SA_HEAP_BYTES";
-      "    ja .Luni_panic";
-      "    mov [rip + sa_heap_cursor], rcx";
-      "    lea rbx, [rip + sa_heap]";
-      "    add rbx, rax";
-      "    mov [rbp-96], rbx";
-      "    mov qword ptr [rbp-104], 0";
-      "    mov r12, rdi";
-      "    mov r13, rsi";
-      "    xor r14d, r14d";
+    e {|    mov [rbp-48], rdi
+    mov [rbp-56], rsi
+    mov [rbp-64], rdx
+    mov [rbp-72], rcx
+    mov [rbp-80], r8
+    mov rax, [rip + sa_heap_cursor]
+    mov [rbp-88], rax
+    mov rcx, rsi
+    imul rcx, rcx, 80
+    add rcx, 256
+    add rcx, rax
+    cmp rcx, SA_HEAP_BYTES
+    ja .Luni_panic
+    mov [rip + sa_heap_cursor], rcx
+    lea rbx, [rip + sa_heap]
+    add rbx, rax
+    mov [rbp-96], rbx
+    mov qword ptr [rbp-104], 0
+    mov r12, rdi
+    mov r13, rsi
+    xor r14d, r14d|};
       (* decode + decompose loop: r14=byte idx, count=[rbp-104] *)
-      ".Luni_decode:";
-      "    cmp r14, r13";
-      "    jae .Luni_order";
-      "    movzx eax, byte ptr [r12+r14]";
-      "    cmp eax, 0x80";
-      "    jb .Luni_cp1";
-      "    cmp eax, 0xC2";
-      "    jb .Luni_panic";
-      "    cmp eax, 0xDF";
-      "    jbe .Luni_cp2";
-      "    cmp eax, 0xEF";
-      "    jbe .Luni_cp3";
-      "    cmp eax, 0xF4";
-      "    jbe .Luni_cp4";
-      "    jmp .Luni_panic";
-      ".Luni_cp1:";
-      "    mov edi, eax";
-      "    inc r14";
-      "    jmp .Luni_append_decomp";
-      ".Luni_cp2:";
-      "    lea rax, [r14+2]";
-      "    cmp rax, r13";
-      "    ja .Luni_panic";
-      "    movzx eax, byte ptr [r12+r14]";
-      "    movzx ecx, byte ptr [r12+r14+1]";
-      "    mov edx, ecx";
-      "    and edx, 0xC0";
-      "    cmp edx, 0x80";
-      "    jne .Luni_panic";
-      "    and eax, 0x1F";
-      "    shl eax, 6";
-      "    and ecx, 0x3F";
-      "    or eax, ecx";
-      "    mov edi, eax";
-      "    add r14, 2";
-      "    jmp .Luni_append_decomp";
-      ".Luni_cp3:";
-      "    lea rax, [r14+3]";
-      "    cmp rax, r13";
-      "    ja .Luni_panic";
-      "    movzx eax, byte ptr [r12+r14]";
-      "    movzx ecx, byte ptr [r12+r14+1]";
-      "    movzx edx, byte ptr [r12+r14+2]";
-      "    mov r8d, ecx";
-      "    and r8d, 0xC0";
-      "    cmp r8d, 0x80";
-      "    jne .Luni_panic";
-      "    mov r8d, edx";
-      "    and r8d, 0xC0";
-      "    cmp r8d, 0x80";
-      "    jne .Luni_panic";
-      "    cmp eax, 0xE0";
-      "    jne .Luni_cp3_ed";
-      "    cmp ecx, 0xA0";
-      "    jb .Luni_panic";
-      ".Luni_cp3_ed:";
-      "    cmp eax, 0xED";
-      "    jne .Luni_cp3_go";
-      "    cmp ecx, 0x9F";
-      "    ja .Luni_panic";
-      ".Luni_cp3_go:";
-      "    and eax, 0x0F";
-      "    shl eax, 12";
-      "    and ecx, 0x3F";
-      "    shl ecx, 6";
-      "    or eax, ecx";
-      "    and edx, 0x3F";
-      "    or eax, edx";
-      "    mov edi, eax";
-      "    add r14, 3";
-      "    jmp .Luni_append_decomp";
-      ".Luni_cp4:";
-      "    lea rax, [r14+4]";
-      "    cmp rax, r13";
-      "    ja .Luni_panic";
-      "    movzx eax, byte ptr [r12+r14]";
-      "    movzx ecx, byte ptr [r12+r14+1]";
-      "    movzx edx, byte ptr [r12+r14+2]";
-      "    movzx r8d, byte ptr [r12+r14+3]";
-      "    mov r9d, ecx";
-      "    and r9d, 0xC0";
-      "    cmp r9d, 0x80";
-      "    jne .Luni_panic";
-      "    mov r9d, edx";
-      "    and r9d, 0xC0";
-      "    cmp r9d, 0x80";
-      "    jne .Luni_panic";
-      "    mov r9d, r8d";
-      "    and r9d, 0xC0";
-      "    cmp r9d, 0x80";
-      "    jne .Luni_panic";
-      "    cmp eax, 0xF0";
-      "    jne .Luni_cp4_f4";
-      "    cmp ecx, 0x90";
-      "    jb .Luni_panic";
-      ".Luni_cp4_f4:";
-      "    cmp eax, 0xF4";
-      "    jne .Luni_cp4_go";
-      "    cmp ecx, 0x8F";
-      "    ja .Luni_panic";
-      ".Luni_cp4_go:";
-      "    and eax, 7";
-      "    shl eax, 18";
-      "    and ecx, 0x3F";
-      "    shl ecx, 12";
-      "    or eax, ecx";
-      "    and edx, 0x3F";
-      "    shl edx, 6";
-      "    or eax, edx";
-      "    and r8d, 0x3F";
-      "    or eax, r8d";
-      "    mov edi, eax";
-      "    add r14, 4";
-      ".Luni_append_decomp:";
-      "    cmp edi, 0xAC00";
-      "    jb .Luni_decomp_call";
-      "    cmp edi, 0xD7A3";
-      "    ja .Luni_decomp_call";
-      "    mov eax, edi";
-      "    sub eax, 0xAC00";
-      "    xor edx, edx";
-      "    mov ecx, 588";
-      "    div ecx";
-      "    mov r8d, eax";
-      "    add r8d, 0x1100";
-      "    mov rax, [rbp-104]";
-      "    mov dword ptr [rbx+rax*4], r8d";
-      "    inc rax";
-      "    mov [rbp-104], rax";
-      "    mov eax, edx";
-      "    xor edx, edx";
-      "    mov ecx, 28";
-      "    div ecx";
-      "    add eax, 0x1161";
-      "    mov rcx, [rbp-104]";
-      "    mov dword ptr [rbx+rcx*4], eax";
-      "    inc rcx";
-      "    mov [rbp-104], rcx";
-      "    test edx, edx";
-      "    jz .Luni_decode";
-      "    add edx, 0x11A7";
-      "    mov rax, [rbp-104]";
-      "    mov dword ptr [rbx+rax*4], edx";
-      "    inc rax";
-      "    mov [rbp-104], rax";
-      "    jmp .Luni_decode";
-      ".Luni_decomp_call:";
-      "    mov [rbp-128], rdi";
-      "    mov rsi, [rbp-64]";
-      "    call .Luni_decomp";
-      "    test rax, rax";
-      "    jz .Luni_append_one";
-      "    xor ecx, ecx";
-      ".Luni_copy_pool:";
-      "    cmp rcx, rdx";
-      "    jae .Luni_decode";
-      "    mov r8d, dword ptr [rax+rcx*4]";
-      "    mov r9, [rbp-104]";
-      "    mov dword ptr [rbx+r9*4], r8d";
-      "    inc r9";
-      "    mov [rbp-104], r9";
-      "    inc rcx";
-      "    jmp .Luni_copy_pool";
-      ".Luni_append_one:";
-      "    mov rax, [rbp-128]";
-      "    mov rcx, [rbp-104]";
-      "    mov dword ptr [rbx+rcx*4], eax";
-      "    inc rcx";
-      "    mov [rbp-104], rcx";
-      "    jmp .Luni_decode";
+    e {|.Luni_decode:
+    cmp r14, r13
+    jae .Luni_order
+    movzx eax, byte ptr [r12+r14]
+    cmp eax, 0x80
+    jb .Luni_cp1
+    cmp eax, 0xC2
+    jb .Luni_panic
+    cmp eax, 0xDF
+    jbe .Luni_cp2
+    cmp eax, 0xEF
+    jbe .Luni_cp3
+    cmp eax, 0xF4
+    jbe .Luni_cp4
+    jmp .Luni_panic
+.Luni_cp1:
+    mov edi, eax
+    inc r14
+    jmp .Luni_append_decomp
+.Luni_cp2:
+    lea rax, [r14+2]
+    cmp rax, r13
+    ja .Luni_panic
+    movzx eax, byte ptr [r12+r14]
+    movzx ecx, byte ptr [r12+r14+1]
+    mov edx, ecx
+    and edx, 0xC0
+    cmp edx, 0x80
+    jne .Luni_panic
+    and eax, 0x1F
+    shl eax, 6
+    and ecx, 0x3F
+    or eax, ecx
+    mov edi, eax
+    add r14, 2
+    jmp .Luni_append_decomp
+.Luni_cp3:
+    lea rax, [r14+3]
+    cmp rax, r13
+    ja .Luni_panic
+    movzx eax, byte ptr [r12+r14]
+    movzx ecx, byte ptr [r12+r14+1]
+    movzx edx, byte ptr [r12+r14+2]
+    mov r8d, ecx
+    and r8d, 0xC0
+    cmp r8d, 0x80
+    jne .Luni_panic
+    mov r8d, edx
+    and r8d, 0xC0
+    cmp r8d, 0x80
+    jne .Luni_panic
+    cmp eax, 0xE0
+    jne .Luni_cp3_ed
+    cmp ecx, 0xA0
+    jb .Luni_panic
+.Luni_cp3_ed:
+    cmp eax, 0xED
+    jne .Luni_cp3_go
+    cmp ecx, 0x9F
+    ja .Luni_panic
+.Luni_cp3_go:
+    and eax, 0x0F
+    shl eax, 12
+    and ecx, 0x3F
+    shl ecx, 6
+    or eax, ecx
+    and edx, 0x3F
+    or eax, edx
+    mov edi, eax
+    add r14, 3
+    jmp .Luni_append_decomp
+.Luni_cp4:
+    lea rax, [r14+4]
+    cmp rax, r13
+    ja .Luni_panic
+    movzx eax, byte ptr [r12+r14]
+    movzx ecx, byte ptr [r12+r14+1]
+    movzx edx, byte ptr [r12+r14+2]
+    movzx r8d, byte ptr [r12+r14+3]
+    mov r9d, ecx
+    and r9d, 0xC0
+    cmp r9d, 0x80
+    jne .Luni_panic
+    mov r9d, edx
+    and r9d, 0xC0
+    cmp r9d, 0x80
+    jne .Luni_panic
+    mov r9d, r8d
+    and r9d, 0xC0
+    cmp r9d, 0x80
+    jne .Luni_panic
+    cmp eax, 0xF0
+    jne .Luni_cp4_f4
+    cmp ecx, 0x90
+    jb .Luni_panic
+.Luni_cp4_f4:
+    cmp eax, 0xF4
+    jne .Luni_cp4_go
+    cmp ecx, 0x8F
+    ja .Luni_panic
+.Luni_cp4_go:
+    and eax, 7
+    shl eax, 18
+    and ecx, 0x3F
+    shl ecx, 12
+    or eax, ecx
+    and edx, 0x3F
+    shl edx, 6
+    or eax, edx
+    and r8d, 0x3F
+    or eax, r8d
+    mov edi, eax
+    add r14, 4
+.Luni_append_decomp:
+    cmp edi, 0xAC00
+    jb .Luni_decomp_call
+    cmp edi, 0xD7A3
+    ja .Luni_decomp_call
+    mov eax, edi
+    sub eax, 0xAC00
+    xor edx, edx
+    mov ecx, 588
+    div ecx
+    mov r8d, eax
+    add r8d, 0x1100
+    mov rax, [rbp-104]
+    mov dword ptr [rbx+rax*4], r8d
+    inc rax
+    mov [rbp-104], rax
+    mov eax, edx
+    xor edx, edx
+    mov ecx, 28
+    div ecx
+    add eax, 0x1161
+    mov rcx, [rbp-104]
+    mov dword ptr [rbx+rcx*4], eax
+    inc rcx
+    mov [rbp-104], rcx
+    test edx, edx
+    jz .Luni_decode
+    add edx, 0x11A7
+    mov rax, [rbp-104]
+    mov dword ptr [rbx+rax*4], edx
+    inc rax
+    mov [rbp-104], rax
+    jmp .Luni_decode
+.Luni_decomp_call:
+    mov [rbp-128], rdi
+    mov rsi, [rbp-64]
+    call .Luni_decomp
+    test rax, rax
+    jz .Luni_append_one
+    xor ecx, ecx
+.Luni_copy_pool:
+    cmp rcx, rdx
+    jae .Luni_decode
+    mov r8d, dword ptr [rax+rcx*4]
+    mov r9, [rbp-104]
+    mov dword ptr [rbx+r9*4], r8d
+    inc r9
+    mov [rbp-104], r9
+    inc rcx
+    jmp .Luni_copy_pool
+.Luni_append_one:
+    mov rax, [rbp-128]
+    mov rcx, [rbp-104]
+    mov dword ptr [rbx+rcx*4], eax
+    inc rcx
+    mov [rbp-104], rcx
+    jmp .Luni_decode|};
       (* canonical ordering *)
-      ".Luni_order:";
-      "    mov qword ptr [rbp-112], 1";
-      ".Luni_order_outer:";
-      "    mov rax, [rbp-112]";
-      "    cmp rax, [rbp-104]";
-      "    jae .Luni_compose_phase";
-      "    mov edi, dword ptr [rbx+rax*4]";
-      "    call .Luni_ccc";
-      "    mov [rbp-128], rax";
-      "    test eax, eax";
-      "    jz .Luni_order_next";
-      "    mov rax, [rbp-112]";
-      "    mov [rbp-120], rax";
-      ".Luni_order_inner:";
-      "    mov rax, [rbp-120]";
-      "    test rax, rax";
-      "    jz .Luni_order_next";
-      "    mov edi, dword ptr [rbx+rax*4-4]";
-      "    call .Luni_ccc";
-      "    test eax, eax";
-      "    jz .Luni_order_next";
-      "    cmp rax, [rbp-128]";
-      "    jbe .Luni_order_next";
-      "    mov rax, [rbp-120]";
-      "    mov ecx, dword ptr [rbx+rax*4-4]";
-      "    mov edx, dword ptr [rbx+rax*4]";
-      "    mov dword ptr [rbx+rax*4], ecx";
-      "    mov dword ptr [rbx+rax*4-4], edx";
-      "    dec rax";
-      "    mov [rbp-120], rax";
-      "    jmp .Luni_order_inner";
-      ".Luni_order_next:";
-      "    inc qword ptr [rbp-112]";
-      "    jmp .Luni_order_outer";
+    e {|.Luni_order:
+    mov qword ptr [rbp-112], 1
+.Luni_order_outer:
+    mov rax, [rbp-112]
+    cmp rax, [rbp-104]
+    jae .Luni_compose_phase
+    mov edi, dword ptr [rbx+rax*4]
+    call .Luni_ccc
+    mov [rbp-128], rax
+    test eax, eax
+    jz .Luni_order_next
+    mov rax, [rbp-112]
+    mov [rbp-120], rax
+.Luni_order_inner:
+    mov rax, [rbp-120]
+    test rax, rax
+    jz .Luni_order_next
+    mov edi, dword ptr [rbx+rax*4-4]
+    call .Luni_ccc
+    test eax, eax
+    jz .Luni_order_next
+    cmp rax, [rbp-128]
+    jbe .Luni_order_next
+    mov rax, [rbp-120]
+    mov ecx, dword ptr [rbx+rax*4-4]
+    mov edx, dword ptr [rbx+rax*4]
+    mov dword ptr [rbx+rax*4], ecx
+    mov dword ptr [rbx+rax*4-4], edx
+    dec rax
+    mov [rbp-120], rax
+    jmp .Luni_order_inner
+.Luni_order_next:
+    inc qword ptr [rbp-112]
+    jmp .Luni_order_outer|};
       (* composition for NFC/NFKC (even forms), in place *)
-      ".Luni_compose_phase:";
-      "    test qword ptr [rbp-64], 1";
-      "    jnz .Luni_measure";
-      "    mov qword ptr [rbp-112], 0";
-      "    mov qword ptr [rbp-120], 0";
-      "    mov qword ptr [rbp-136], -1";
-      "    mov qword ptr [rbp-144], 0";
-      ".Luni_comp_loop:";
-      "    mov rax, [rbp-112]";
-      "    cmp rax, [rbp-104]";
-      "    jae .Luni_comp_done";
-      "    mov edi, dword ptr [rbx+rax*4]";
-      "    mov [rbp-128], rdi";
-      "    call .Luni_ccc";
-      "    mov r15, rax";
-      "    cmp qword ptr [rbp-136], 0";
-      "    jl .Luni_comp_append";
-      "    cmp qword ptr [rbp-144], 0";
-      "    je .Luni_comp_try";
-      "    cmp [rbp-144], r15";
-      "    jae .Luni_comp_append";
-      ".Luni_comp_try:";
-      "    mov rax, [rbp-136]";
-      "    mov edi, dword ptr [rbx+rax*4]";
-      "    mov rsi, [rbp-128]";
-      "    call .Luni_compose";
-      "    test eax, eax";
-      "    jz .Luni_comp_append";
-      "    mov rcx, [rbp-136]";
-      "    mov dword ptr [rbx+rcx*4], eax";
-      "    inc qword ptr [rbp-112]";
-      "    jmp .Luni_comp_loop";
-      ".Luni_comp_append:";
-      "    test r15, r15";
-      "    jnz .Luni_comp_store";
-      "    mov rax, [rbp-120]";
-      "    mov [rbp-136], rax";
-      ".Luni_comp_store:";
-      "    mov [rbp-144], r15";
-      "    mov rax, [rbp-120]";
-      "    mov ecx, dword ptr [rbp-128]";
-      "    mov dword ptr [rbx+rax*4], ecx";
-      "    inc rax";
-      "    mov [rbp-120], rax";
-      "    inc qword ptr [rbp-112]";
-      "    jmp .Luni_comp_loop";
-      ".Luni_comp_done:";
-      "    mov rax, [rbp-120]";
-      "    mov [rbp-104], rax";
+    e {|.Luni_compose_phase:
+    test qword ptr [rbp-64], 1
+    jnz .Luni_measure
+    mov qword ptr [rbp-112], 0
+    mov qword ptr [rbp-120], 0
+    mov qword ptr [rbp-136], -1
+    mov qword ptr [rbp-144], 0
+.Luni_comp_loop:
+    mov rax, [rbp-112]
+    cmp rax, [rbp-104]
+    jae .Luni_comp_done
+    mov edi, dword ptr [rbx+rax*4]
+    mov [rbp-128], rdi
+    call .Luni_ccc
+    mov r15, rax
+    cmp qword ptr [rbp-136], 0
+    jl .Luni_comp_append
+    cmp qword ptr [rbp-144], 0
+    je .Luni_comp_try
+    cmp [rbp-144], r15
+    jae .Luni_comp_append
+.Luni_comp_try:
+    mov rax, [rbp-136]
+    mov edi, dword ptr [rbx+rax*4]
+    mov rsi, [rbp-128]
+    call .Luni_compose
+    test eax, eax
+    jz .Luni_comp_append
+    mov rcx, [rbp-136]
+    mov dword ptr [rbx+rcx*4], eax
+    inc qword ptr [rbp-112]
+    jmp .Luni_comp_loop
+.Luni_comp_append:
+    test r15, r15
+    jnz .Luni_comp_store
+    mov rax, [rbp-120]
+    mov [rbp-136], rax
+.Luni_comp_store:
+    mov [rbp-144], r15
+    mov rax, [rbp-120]
+    mov ecx, dword ptr [rbp-128]
+    mov dword ptr [rbx+rax*4], ecx
+    inc rax
+    mov [rbp-120], rax
+    inc qword ptr [rbp-112]
+    jmp .Luni_comp_loop
+.Luni_comp_done:
+    mov rax, [rbp-120]
+    mov [rbp-104], rax|};
       (* measure encoded length into r12 *)
-      ".Luni_measure:";
-      "    xor r12d, r12d";
-      "    xor r14d, r14d";
-      ".Luni_measure_loop:";
-      "    cmp r14, [rbp-104]";
-      "    jae .Luni_maybe_write";
-      "    mov eax, dword ptr [rbx+r14*4]";
-      "    cmp eax, 0x80";
-      "    jb .Luni_m1";
-      "    cmp eax, 0x800";
-      "    jb .Luni_m2";
-      "    cmp eax, 0x10000";
-      "    jb .Luni_m3";
-      "    add r12, 4";
-      "    jmp .Luni_mnext";
-      ".Luni_m1:";
-      "    inc r12";
-      "    jmp .Luni_mnext";
-      ".Luni_m2:";
-      "    add r12, 2";
-      "    jmp .Luni_mnext";
-      ".Luni_m3:";
-      "    add r12, 3";
-      ".Luni_mnext:";
-      "    inc r14";
-      "    jmp .Luni_measure_loop";
-      ".Luni_maybe_write:";
-      "    cmp [rbp-80], r12";
-      "    jb .Luni_done";
-      "    cmp qword ptr [rbp-72], 0";
-      "    je .Luni_done";
-      "    mov r13, [rbp-72]";
-      "    xor r14d, r14d";
-      "    xor r15d, r15d";
-      ".Luni_write_loop:";
-      "    cmp r14, [rbp-104]";
-      "    jae .Luni_done";
-      "    mov eax, dword ptr [rbx+r14*4]";
-      "    cmp eax, 0x80";
-      "    jb .Luni_w1";
-      "    cmp eax, 0x800";
-      "    jb .Luni_w2";
-      "    cmp eax, 0x10000";
-      "    jb .Luni_w3";
-      "    mov ecx, eax";
-      "    shr ecx, 18";
-      "    or ecx, 0xF0";
-      "    mov byte ptr [r13+r15], cl";
-      "    mov ecx, eax";
-      "    shr ecx, 12";
-      "    and ecx, 0x3F";
-      "    or ecx, 0x80";
-      "    mov byte ptr [r13+r15+1], cl";
-      "    mov ecx, eax";
-      "    shr ecx, 6";
-      "    and ecx, 0x3F";
-      "    or ecx, 0x80";
-      "    mov byte ptr [r13+r15+2], cl";
-      "    mov ecx, eax";
-      "    and ecx, 0x3F";
-      "    or ecx, 0x80";
-      "    mov byte ptr [r13+r15+3], cl";
-      "    add r15, 4";
-      "    jmp .Luni_wnext";
-      ".Luni_w1:";
-      "    mov byte ptr [r13+r15], al";
-      "    inc r15";
-      "    jmp .Luni_wnext";
-      ".Luni_w2:";
-      "    mov ecx, eax";
-      "    shr ecx, 6";
-      "    or ecx, 0xC0";
-      "    mov byte ptr [r13+r15], cl";
-      "    mov ecx, eax";
-      "    and ecx, 0x3F";
-      "    or ecx, 0x80";
-      "    mov byte ptr [r13+r15+1], cl";
-      "    add r15, 2";
-      "    jmp .Luni_wnext";
-      ".Luni_w3:";
-      "    mov ecx, eax";
-      "    shr ecx, 12";
-      "    or ecx, 0xE0";
-      "    mov byte ptr [r13+r15], cl";
-      "    mov ecx, eax";
-      "    shr ecx, 6";
-      "    and ecx, 0x3F";
-      "    or ecx, 0x80";
-      "    mov byte ptr [r13+r15+1], cl";
-      "    mov ecx, eax";
-      "    and ecx, 0x3F";
-      "    or ecx, 0x80";
-      "    mov byte ptr [r13+r15+2], cl";
-      "    add r15, 3";
-      ".Luni_wnext:";
-      "    inc r14";
-      "    jmp .Luni_write_loop";
-      ".Luni_done:";
-      "    mov rax, [rbp-88]";
-      "    mov [rip + sa_heap_cursor], rax";
-      "    mov rax, r12";
-      "    add rsp, 104";
-      "    pop r15";
-      "    pop r14";
-      "    pop r13";
-      "    pop r12";
-      "    pop rbx";
-      "    pop rbp";
-      "    ret";
-    ];
+    e {|.Luni_measure:
+    xor r12d, r12d
+    xor r14d, r14d
+.Luni_measure_loop:
+    cmp r14, [rbp-104]
+    jae .Luni_maybe_write
+    mov eax, dword ptr [rbx+r14*4]
+    cmp eax, 0x80
+    jb .Luni_m1
+    cmp eax, 0x800
+    jb .Luni_m2
+    cmp eax, 0x10000
+    jb .Luni_m3
+    add r12, 4
+    jmp .Luni_mnext
+.Luni_m1:
+    inc r12
+    jmp .Luni_mnext
+.Luni_m2:
+    add r12, 2
+    jmp .Luni_mnext
+.Luni_m3:
+    add r12, 3
+.Luni_mnext:
+    inc r14
+    jmp .Luni_measure_loop
+.Luni_maybe_write:
+    cmp [rbp-80], r12
+    jb .Luni_done
+    cmp qword ptr [rbp-72], 0
+    je .Luni_done
+    mov r13, [rbp-72]
+    xor r14d, r14d
+    xor r15d, r15d
+.Luni_write_loop:
+    cmp r14, [rbp-104]
+    jae .Luni_done
+    mov eax, dword ptr [rbx+r14*4]
+    cmp eax, 0x80
+    jb .Luni_w1
+    cmp eax, 0x800
+    jb .Luni_w2
+    cmp eax, 0x10000
+    jb .Luni_w3
+    mov ecx, eax
+    shr ecx, 18
+    or ecx, 0xF0
+    mov byte ptr [r13+r15], cl
+    mov ecx, eax
+    shr ecx, 12
+    and ecx, 0x3F
+    or ecx, 0x80
+    mov byte ptr [r13+r15+1], cl
+    mov ecx, eax
+    shr ecx, 6
+    and ecx, 0x3F
+    or ecx, 0x80
+    mov byte ptr [r13+r15+2], cl
+    mov ecx, eax
+    and ecx, 0x3F
+    or ecx, 0x80
+    mov byte ptr [r13+r15+3], cl
+    add r15, 4
+    jmp .Luni_wnext
+.Luni_w1:
+    mov byte ptr [r13+r15], al
+    inc r15
+    jmp .Luni_wnext
+.Luni_w2:
+    mov ecx, eax
+    shr ecx, 6
+    or ecx, 0xC0
+    mov byte ptr [r13+r15], cl
+    mov ecx, eax
+    and ecx, 0x3F
+    or ecx, 0x80
+    mov byte ptr [r13+r15+1], cl
+    add r15, 2
+    jmp .Luni_wnext
+.Luni_w3:
+    mov ecx, eax
+    shr ecx, 12
+    or ecx, 0xE0
+    mov byte ptr [r13+r15], cl
+    mov ecx, eax
+    shr ecx, 6
+    and ecx, 0x3F
+    or ecx, 0x80
+    mov byte ptr [r13+r15+1], cl
+    mov ecx, eax
+    and ecx, 0x3F
+    or ecx, 0x80
+    mov byte ptr [r13+r15+2], cl
+    add r15, 3
+.Luni_wnext:
+    inc r14
+    jmp .Luni_write_loop
+.Luni_done:
+    mov rax, [rbp-88]
+    mov [rip + sa_heap_cursor], rax
+    mov rax, r12
+    add rsp, 104
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret|};
     let emit_table name arr =
       e "    .section .rodata";
       e "    .p2align 2";
@@ -38704,592 +38702,590 @@ sa_fs_metadata_st_blocks sa_fs_metadata_free sa_fs_remove_dir_all|}
        netmask/broadcast/flags ioctls, IPv6 via /proc/net/if_inet6.
        JSON schema matches sa_std/net/net_info.sai; result is an
        fs-read-buffer handle ([len][pad][bytes]). *)
-    List.iter e [
-      ".Lnia_append:";
-      "    lea rax, [r13+rdx]";
-      "    cmp rax, 4000";
-      "    ja .Lnia_append_ret";
-      "    lea rdi, [r12+r13]";
-      "    mov rcx, rdx";
-      "    cld";
-      "    rep movsb";
-      "    add r13, rdx";
-      ".Lnia_append_ret:";
-      "    ret";
-      ".Lnia_cstr:";
-      "    xor edx, edx";
-      ".Lnia_cstr_len:";
-      "    cmp byte ptr [rsi+rdx], 0";
-      "    je .Lnia_append";
-      "    inc rdx";
-      "    jmp .Lnia_cstr_len";
-      ".Lnia_u64:";
-      "    sub rsp, 40";
-      "    lea rcx, [rsp+40]";
-      "    mov r8, 10";
-      "    test rax, rax";
-      "    jnz .Lnia_u64_loop";
-      "    dec rcx";
-      "    mov byte ptr [rcx], 48";
-      "    jmp .Lnia_u64_out";
-      ".Lnia_u64_loop:";
-      "    test rax, rax";
-      "    jz .Lnia_u64_out";
-      "    xor edx, edx";
-      "    div r8";
-      "    add edx, 48";
-      "    dec rcx";
-      "    mov byte ptr [rcx], dl";
-      "    jmp .Lnia_u64_loop";
-      ".Lnia_u64_out:";
-      "    lea rdx, [rsp+40]";
-      "    sub rdx, rcx";
-      "    mov rsi, rcx";
-      "    call .Lnia_append";
-      "    add rsp, 40";
-      "    ret";
-      ".Lnia_ipv4:";
-      "    push rbx";
-      "    push r14";
-      "    mov ebx, edi";
-      "    xor r14d, r14d";
-      ".Lnia_ipv4_loop:";
-      "    mov eax, ebx";
-      "    mov ecx, r14d";
-      "    shl ecx, 3";
-      "    shr eax, cl";
-      "    and eax, 0xFF";
-      "    call .Lnia_u64";
-      "    cmp r14, 3";
-      "    jae .Lnia_ipv4_done";
-      "    lea rsi, [rip + .Lnia_dot]";
-      "    call .Lnia_cstr";
-      "    inc r14";
-      "    jmp .Lnia_ipv4_loop";
-      ".Lnia_ipv4_done:";
-      "    pop r14";
-      "    pop rbx";
-      "    ret";
-      ".Lnia_hexgroup:";
-      "    sub rsp, 24";
-      "    lea rcx, [rsp+24]";
-      "    test eax, eax";
-      "    jnz .Lnia_hg_loop";
-      "    dec rcx";
-      "    mov byte ptr [rcx], 48";
-      "    jmp .Lnia_hg_out";
-      ".Lnia_hg_loop:";
-      "    test eax, eax";
-      "    jz .Lnia_hg_out";
-      "    mov edx, eax";
-      "    and edx, 0xF";
-      "    cmp edx, 10";
-      "    jb .Lnia_hg_digit";
-      "    add edx, 87";
-      "    jmp .Lnia_hg_store";
-      ".Lnia_hg_digit:";
-      "    add edx, 48";
-      ".Lnia_hg_store:";
-      "    dec rcx";
-      "    mov byte ptr [rcx], dl";
-      "    shr eax, 4";
-      "    jmp .Lnia_hg_loop";
-      ".Lnia_hg_out:";
-      "    lea rdx, [rsp+24]";
-      "    sub rdx, rcx";
-      "    mov rsi, rcx";
-      "    call .Lnia_append";
-      "    add rsp, 24";
-      "    ret";
+    e {|.Lnia_append:
+    lea rax, [r13+rdx]
+    cmp rax, 4000
+    ja .Lnia_append_ret
+    lea rdi, [r12+r13]
+    mov rcx, rdx
+    cld
+    rep movsb
+    add r13, rdx
+.Lnia_append_ret:
+    ret
+.Lnia_cstr:
+    xor edx, edx
+.Lnia_cstr_len:
+    cmp byte ptr [rsi+rdx], 0
+    je .Lnia_append
+    inc rdx
+    jmp .Lnia_cstr_len
+.Lnia_u64:
+    sub rsp, 40
+    lea rcx, [rsp+40]
+    mov r8, 10
+    test rax, rax
+    jnz .Lnia_u64_loop
+    dec rcx
+    mov byte ptr [rcx], 48
+    jmp .Lnia_u64_out
+.Lnia_u64_loop:
+    test rax, rax
+    jz .Lnia_u64_out
+    xor edx, edx
+    div r8
+    add edx, 48
+    dec rcx
+    mov byte ptr [rcx], dl
+    jmp .Lnia_u64_loop
+.Lnia_u64_out:
+    lea rdx, [rsp+40]
+    sub rdx, rcx
+    mov rsi, rcx
+    call .Lnia_append
+    add rsp, 40
+    ret
+.Lnia_ipv4:
+    push rbx
+    push r14
+    mov ebx, edi
+    xor r14d, r14d
+.Lnia_ipv4_loop:
+    mov eax, ebx
+    mov ecx, r14d
+    shl ecx, 3
+    shr eax, cl
+    and eax, 0xFF
+    call .Lnia_u64
+    cmp r14, 3
+    jae .Lnia_ipv4_done
+    lea rsi, [rip + .Lnia_dot]
+    call .Lnia_cstr
+    inc r14
+    jmp .Lnia_ipv4_loop
+.Lnia_ipv4_done:
+    pop r14
+    pop rbx
+    ret
+.Lnia_hexgroup:
+    sub rsp, 24
+    lea rcx, [rsp+24]
+    test eax, eax
+    jnz .Lnia_hg_loop
+    dec rcx
+    mov byte ptr [rcx], 48
+    jmp .Lnia_hg_out
+.Lnia_hg_loop:
+    test eax, eax
+    jz .Lnia_hg_out
+    mov edx, eax
+    and edx, 0xF
+    cmp edx, 10
+    jb .Lnia_hg_digit
+    add edx, 87
+    jmp .Lnia_hg_store
+.Lnia_hg_digit:
+    add edx, 48
+.Lnia_hg_store:
+    dec rcx
+    mov byte ptr [rcx], dl
+    shr eax, 4
+    jmp .Lnia_hg_loop
+.Lnia_hg_out:
+    lea rdx, [rsp+24]
+    sub rdx, rcx
+    mov rsi, rcx
+    call .Lnia_append
+    add rsp, 24
+    ret|};
       (* rsi = ptr to 8 host-order u16 groups *)
-      ".Lnia_ipv6:";
-      "    push rbx";
-      "    push r14";
-      "    push r15";
-      "    sub rsp, 48";
-      "    mov rbx, rsi";
-      "    mov qword ptr [rsp], -1";
-      "    mov qword ptr [rsp+8], 0";
-      "    mov qword ptr [rsp+16], -1";
-      "    mov qword ptr [rsp+24], 0";
-      "    xor r14d, r14d";
-      ".Lnia_v6_scan:";
-      "    cmp r14, 8";
-      "    jae .Lnia_v6_scan_done";
-      "    cmp word ptr [rbx+r14*2], 0";
-      "    jne .Lnia_v6_nonzero";
-      "    cmp qword ptr [rsp+16], 0";
-      "    jge .Lnia_v6_extend";
-      "    mov [rsp+16], r14";
-      "    mov qword ptr [rsp+24], 1";
-      "    jmp .Lnia_v6_scan_next";
-      ".Lnia_v6_extend:";
-      "    inc qword ptr [rsp+24]";
-      "    jmp .Lnia_v6_scan_next";
-      ".Lnia_v6_nonzero:";
-      "    mov rax, [rsp+24]";
-      "    cmp rax, [rsp+8]";
-      "    jbe .Lnia_v6_reset";
-      "    mov rax, [rsp+16]";
-      "    mov [rsp], rax";
-      "    mov rax, [rsp+24]";
-      "    mov [rsp+8], rax";
-      ".Lnia_v6_reset:";
-      "    mov qword ptr [rsp+16], -1";
-      "    mov qword ptr [rsp+24], 0";
-      ".Lnia_v6_scan_next:";
-      "    inc r14";
-      "    jmp .Lnia_v6_scan";
-      ".Lnia_v6_scan_done:";
-      "    mov rax, [rsp+24]";
-      "    cmp rax, [rsp+8]";
-      "    jbe .Lnia_v6_emit_init";
-      "    mov rax, [rsp+16]";
-      "    mov [rsp], rax";
-      "    mov rax, [rsp+24]";
-      "    mov [rsp+8], rax";
-      ".Lnia_v6_emit_init:";
-      "    xor r14d, r14d";
-      "    xor r15d, r15d";
-      ".Lnia_v6_emit:";
-      "    cmp r14, 8";
-      "    jae .Lnia_v6_done";
-      "    cmp r14, [rsp]";
-      "    jne .Lnia_v6_group";
-      "    cmp qword ptr [rsp+8], 2";
-      "    jb .Lnia_v6_group";
-      "    lea rsi, [rip + .Lnia_dcolon]";
-      "    call .Lnia_cstr";
-      "    add r14, [rsp+8]";
-      "    mov r15d, 1";
-      "    jmp .Lnia_v6_emit";
-      ".Lnia_v6_group:";
-      "    test r14, r14";
-      "    jz .Lnia_v6_no_colon";
-      "    test r15d, r15d";
-      "    jnz .Lnia_v6_no_colon";
-      "    lea rsi, [rip + .Lnia_colon]";
-      "    call .Lnia_cstr";
-      ".Lnia_v6_no_colon:";
-      "    xor r15d, r15d";
-      "    movzx eax, word ptr [rbx+r14*2]";
-      "    call .Lnia_hexgroup";
-      "    inc r14";
-      "    jmp .Lnia_v6_emit";
-      ".Lnia_v6_done:";
-      "    add rsp, 48";
-      "    pop r15";
-      "    pop r14";
-      "    pop rbx";
-      "    ret";
-      "sa_std_net_interface_addresses_json:";
-      "    test rdi, rdi";
-      "    jnz .Lnia_main";
-      "    mov eax, 1";
-      "    ret";
-      ".Lnia_main:";
-      "    push rbp";
-      "    mov rbp, rsp";
-      "    push rbx";
-      "    push r12";
-      "    push r13";
-      "    push r14";
-      "    push r15";
-      "    sub rsp, 8304";
+    e {|.Lnia_ipv6:
+    push rbx
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rsi
+    mov qword ptr [rsp], -1
+    mov qword ptr [rsp+8], 0
+    mov qword ptr [rsp+16], -1
+    mov qword ptr [rsp+24], 0
+    xor r14d, r14d
+.Lnia_v6_scan:
+    cmp r14, 8
+    jae .Lnia_v6_scan_done
+    cmp word ptr [rbx+r14*2], 0
+    jne .Lnia_v6_nonzero
+    cmp qword ptr [rsp+16], 0
+    jge .Lnia_v6_extend
+    mov [rsp+16], r14
+    mov qword ptr [rsp+24], 1
+    jmp .Lnia_v6_scan_next
+.Lnia_v6_extend:
+    inc qword ptr [rsp+24]
+    jmp .Lnia_v6_scan_next
+.Lnia_v6_nonzero:
+    mov rax, [rsp+24]
+    cmp rax, [rsp+8]
+    jbe .Lnia_v6_reset
+    mov rax, [rsp+16]
+    mov [rsp], rax
+    mov rax, [rsp+24]
+    mov [rsp+8], rax
+.Lnia_v6_reset:
+    mov qword ptr [rsp+16], -1
+    mov qword ptr [rsp+24], 0
+.Lnia_v6_scan_next:
+    inc r14
+    jmp .Lnia_v6_scan
+.Lnia_v6_scan_done:
+    mov rax, [rsp+24]
+    cmp rax, [rsp+8]
+    jbe .Lnia_v6_emit_init
+    mov rax, [rsp+16]
+    mov [rsp], rax
+    mov rax, [rsp+24]
+    mov [rsp+8], rax
+.Lnia_v6_emit_init:
+    xor r14d, r14d
+    xor r15d, r15d
+.Lnia_v6_emit:
+    cmp r14, 8
+    jae .Lnia_v6_done
+    cmp r14, [rsp]
+    jne .Lnia_v6_group
+    cmp qword ptr [rsp+8], 2
+    jb .Lnia_v6_group
+    lea rsi, [rip + .Lnia_dcolon]
+    call .Lnia_cstr
+    add r14, [rsp+8]
+    mov r15d, 1
+    jmp .Lnia_v6_emit
+.Lnia_v6_group:
+    test r14, r14
+    jz .Lnia_v6_no_colon
+    test r15d, r15d
+    jnz .Lnia_v6_no_colon
+    lea rsi, [rip + .Lnia_colon]
+    call .Lnia_cstr
+.Lnia_v6_no_colon:
+    xor r15d, r15d
+    movzx eax, word ptr [rbx+r14*2]
+    call .Lnia_hexgroup
+    inc r14
+    jmp .Lnia_v6_emit
+.Lnia_v6_done:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop rbx
+    ret
+sa_std_net_interface_addresses_json:
+    test rdi, rdi
+    jnz .Lnia_main
+    mov eax, 1
+    ret
+.Lnia_main:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8304|};
       (* locals -48 out -56 fd -64 ifconf_len -72 first -80 entry
          -88 addr -96 netmask -104 bcast -112 flags -120 prefix
          json rbp-8192, ifconf rbp-4096, inet6 rbp-2048, ifreq rbp-512,
          groups rbp-256, maskgroups rbp-240 *)
-      "    mov [rbp-48], rdi";
-      "    mov qword ptr [rdi], 0";
-      "    lea r12, [rbp-8192]";
-      "    xor r13d, r13d";
-      "    mov qword ptr [rbp-72], 1";
-      "    lea rsi, [rip + .Lnia_open]";
-      "    call .Lnia_cstr";
-      "    mov edi, 2";
-      "    mov esi, 2";
-      "    xor edx, edx";
-      "    mov eax, 41";
-      "    syscall";
-      "    cmp rax, 0";
-      "    jl .Lnia_v6_phase";
-      "    mov [rbp-56], rax";
-      "    lea rax, [rbp-4096]";
-      "    mov dword ptr [rbp-128], 2048";
-      "    mov [rbp-120], rax";
-      "    mov rdi, [rbp-56]";
-      "    mov esi, 0x8912";
-      "    lea rdx, [rbp-128]";
-      "    mov eax, 16";
-      "    syscall";
-      "    cmp rax, 0";
-      "    jl .Lnia_close_fd";
-      "    mov eax, dword ptr [rbp-128]";
-      "    mov [rbp-64], rax";
-      "    xor r14d, r14d";
-      ".Lnia_v4_loop:";
-      "    cmp r14, [rbp-64]";
-      "    jae .Lnia_close_fd";
-      "    lea rbx, [rbp-4096]";
-      "    add rbx, r14";
-      "    mov [rbp-80], rbx";
-      "    cmp word ptr [rbx+16], 2";
-      "    jne .Lnia_v4_next";
-      "    mov eax, dword ptr [rbx+20]";
-      "    mov [rbp-88], rax";
+    e {|    mov [rbp-48], rdi
+    mov qword ptr [rdi], 0
+    lea r12, [rbp-8192]
+    xor r13d, r13d
+    mov qword ptr [rbp-72], 1
+    lea rsi, [rip + .Lnia_open]
+    call .Lnia_cstr
+    mov edi, 2
+    mov esi, 2
+    xor edx, edx
+    mov eax, 41
+    syscall
+    cmp rax, 0
+    jl .Lnia_v6_phase
+    mov [rbp-56], rax
+    lea rax, [rbp-4096]
+    mov dword ptr [rbp-128], 2048
+    mov [rbp-120], rax
+    mov rdi, [rbp-56]
+    mov esi, 0x8912
+    lea rdx, [rbp-128]
+    mov eax, 16
+    syscall
+    cmp rax, 0
+    jl .Lnia_close_fd
+    mov eax, dword ptr [rbp-128]
+    mov [rbp-64], rax
+    xor r14d, r14d
+.Lnia_v4_loop:
+    cmp r14, [rbp-64]
+    jae .Lnia_close_fd
+    lea rbx, [rbp-4096]
+    add rbx, r14
+    mov [rbp-80], rbx
+    cmp word ptr [rbx+16], 2
+    jne .Lnia_v4_next
+    mov eax, dword ptr [rbx+20]
+    mov [rbp-88], rax|};
       (* ifreq scratch: copy name, ioctl netmask *)
-      "    lea rdi, [rbp-512]";
-      "    xor eax, eax";
-      "    mov ecx, 40";
-      "    cld";
-      "    rep stosb";
-      "    lea rdi, [rbp-512]";
-      "    mov rsi, rbx";
-      "    mov ecx, 16";
-      "    rep movsb";
-      "    mov rdi, [rbp-56]";
-      "    mov esi, 0x891B";
-      "    lea rdx, [rbp-512]";
-      "    mov eax, 16";
-      "    syscall";
-      "    cmp rax, 0";
-      "    jl .Lnia_mask_zero";
-      "    mov eax, dword ptr [rbp-512+20]";
-      "    mov [rbp-96], rax";
-      "    jmp .Lnia_flags";
-      ".Lnia_mask_zero:";
-      "    mov qword ptr [rbp-96], 0";
-      ".Lnia_flags:";
-      "    lea rdi, [rbp-512]";
-      "    xor eax, eax";
-      "    mov ecx, 40";
-      "    rep stosb";
-      "    lea rdi, [rbp-512]";
-      "    mov rsi, [rbp-80]";
-      "    mov ecx, 16";
-      "    rep movsb";
-      "    mov rdi, [rbp-56]";
-      "    mov esi, 0x8913";
-      "    lea rdx, [rbp-512]";
-      "    mov eax, 16";
-      "    syscall";
-      "    cmp rax, 0";
-      "    jl .Lnia_flags_zero";
-      "    movzx eax, word ptr [rbp-512+16]";
-      "    mov [rbp-112], rax";
-      "    jmp .Lnia_bcast";
-      ".Lnia_flags_zero:";
-      "    mov qword ptr [rbp-112], 0";
-      ".Lnia_bcast:";
-      "    mov qword ptr [rbp-104], 0";
-      "    test qword ptr [rbp-112], 2";
-      "    jz .Lnia_v4_emit";
-      "    lea rdi, [rbp-512]";
-      "    xor eax, eax";
-      "    mov ecx, 40";
-      "    rep stosb";
-      "    lea rdi, [rbp-512]";
-      "    mov rsi, [rbp-80]";
-      "    mov ecx, 16";
-      "    rep movsb";
-      "    mov rdi, [rbp-56]";
-      "    mov esi, 0x8919";
-      "    lea rdx, [rbp-512]";
-      "    mov eax, 16";
-      "    syscall";
-      "    cmp rax, 0";
-      "    jl .Lnia_v4_emit";
-      "    mov eax, dword ptr [rbp-512+20]";
-      "    mov [rbp-104], rax";
-      ".Lnia_v4_emit:";
-      "    cmp qword ptr [rbp-72], 0";
-      "    jne .Lnia_v4_first";
-      "    lea rsi, [rip + .Lnia_comma]";
-      "    call .Lnia_cstr";
-      ".Lnia_v4_first:";
-      "    mov qword ptr [rbp-72], 0";
-      "    lea rsi, [rip + .Lnia_name]";
-      "    call .Lnia_cstr";
-      "    mov rsi, [rbp-80]";
-      "    call .Lnia_cstr";
-      "    lea rsi, [rip + .Lnia_fam2]";
-      "    call .Lnia_cstr";
-      "    mov edi, dword ptr [rbp-88]";
-      "    call .Lnia_ipv4";
-      "    lea rsi, [rip + .Lnia_mask]";
-      "    call .Lnia_cstr";
-      "    mov edi, dword ptr [rbp-96]";
-      "    call .Lnia_ipv4";
-      "    lea rsi, [rip + .Lnia_prefix]";
-      "    call .Lnia_cstr";
-      "    mov eax, dword ptr [rbp-96]";
-      "    xor ecx, ecx";
-      ".Lnia_popcnt:";
-      "    test eax, eax";
-      "    jz .Lnia_popcnt_done";
-      "    mov edx, eax";
-      "    and edx, 1";
-      "    add rcx, rdx";
-      "    shr eax, 1";
-      "    jmp .Lnia_popcnt";
-      ".Lnia_popcnt_done:";
-      "    mov rax, rcx";
-      "    call .Lnia_u64";
-      "    lea rsi, [rip + .Lnia_s_bcast]";
-      "    call .Lnia_cstr";
-      "    test qword ptr [rbp-112], 2";
-      "    jz .Lnia_bcast_null";
-      "    cmp qword ptr [rbp-104], 0";
-      "    je .Lnia_bcast_null";
-      "    lea rsi, [rip + .Lnia_quote]";
-      "    call .Lnia_cstr";
-      "    mov edi, dword ptr [rbp-104]";
-      "    call .Lnia_ipv4";
-      "    lea rsi, [rip + .Lnia_quote]";
-      "    call .Lnia_cstr";
-      "    jmp .Lnia_v4_tail";
-      ".Lnia_bcast_null:";
-      "    lea rsi, [rip + .Lnia_null]";
-      "    call .Lnia_cstr";
-      ".Lnia_v4_tail:";
-      "    lea rsi, [rip + .Lnia_scope0]";
-      "    call .Lnia_cstr";
-      ".Lnia_v4_next:";
-      "    add r14, 40";
-      "    jmp .Lnia_v4_loop";
-      ".Lnia_close_fd:";
-      "    mov rdi, [rbp-56]";
-      "    mov eax, 3";
-      "    syscall";
+    e {|    lea rdi, [rbp-512]
+    xor eax, eax
+    mov ecx, 40
+    cld
+    rep stosb
+    lea rdi, [rbp-512]
+    mov rsi, rbx
+    mov ecx, 16
+    rep movsb
+    mov rdi, [rbp-56]
+    mov esi, 0x891B
+    lea rdx, [rbp-512]
+    mov eax, 16
+    syscall
+    cmp rax, 0
+    jl .Lnia_mask_zero
+    mov eax, dword ptr [rbp-512+20]
+    mov [rbp-96], rax
+    jmp .Lnia_flags
+.Lnia_mask_zero:
+    mov qword ptr [rbp-96], 0
+.Lnia_flags:
+    lea rdi, [rbp-512]
+    xor eax, eax
+    mov ecx, 40
+    rep stosb
+    lea rdi, [rbp-512]
+    mov rsi, [rbp-80]
+    mov ecx, 16
+    rep movsb
+    mov rdi, [rbp-56]
+    mov esi, 0x8913
+    lea rdx, [rbp-512]
+    mov eax, 16
+    syscall
+    cmp rax, 0
+    jl .Lnia_flags_zero
+    movzx eax, word ptr [rbp-512+16]
+    mov [rbp-112], rax
+    jmp .Lnia_bcast
+.Lnia_flags_zero:
+    mov qword ptr [rbp-112], 0
+.Lnia_bcast:
+    mov qword ptr [rbp-104], 0
+    test qword ptr [rbp-112], 2
+    jz .Lnia_v4_emit
+    lea rdi, [rbp-512]
+    xor eax, eax
+    mov ecx, 40
+    rep stosb
+    lea rdi, [rbp-512]
+    mov rsi, [rbp-80]
+    mov ecx, 16
+    rep movsb
+    mov rdi, [rbp-56]
+    mov esi, 0x8919
+    lea rdx, [rbp-512]
+    mov eax, 16
+    syscall
+    cmp rax, 0
+    jl .Lnia_v4_emit
+    mov eax, dword ptr [rbp-512+20]
+    mov [rbp-104], rax
+.Lnia_v4_emit:
+    cmp qword ptr [rbp-72], 0
+    jne .Lnia_v4_first
+    lea rsi, [rip + .Lnia_comma]
+    call .Lnia_cstr
+.Lnia_v4_first:
+    mov qword ptr [rbp-72], 0
+    lea rsi, [rip + .Lnia_name]
+    call .Lnia_cstr
+    mov rsi, [rbp-80]
+    call .Lnia_cstr
+    lea rsi, [rip + .Lnia_fam2]
+    call .Lnia_cstr
+    mov edi, dword ptr [rbp-88]
+    call .Lnia_ipv4
+    lea rsi, [rip + .Lnia_mask]
+    call .Lnia_cstr
+    mov edi, dword ptr [rbp-96]
+    call .Lnia_ipv4
+    lea rsi, [rip + .Lnia_prefix]
+    call .Lnia_cstr
+    mov eax, dword ptr [rbp-96]
+    xor ecx, ecx
+.Lnia_popcnt:
+    test eax, eax
+    jz .Lnia_popcnt_done
+    mov edx, eax
+    and edx, 1
+    add rcx, rdx
+    shr eax, 1
+    jmp .Lnia_popcnt
+.Lnia_popcnt_done:
+    mov rax, rcx
+    call .Lnia_u64
+    lea rsi, [rip + .Lnia_s_bcast]
+    call .Lnia_cstr
+    test qword ptr [rbp-112], 2
+    jz .Lnia_bcast_null
+    cmp qword ptr [rbp-104], 0
+    je .Lnia_bcast_null
+    lea rsi, [rip + .Lnia_quote]
+    call .Lnia_cstr
+    mov edi, dword ptr [rbp-104]
+    call .Lnia_ipv4
+    lea rsi, [rip + .Lnia_quote]
+    call .Lnia_cstr
+    jmp .Lnia_v4_tail
+.Lnia_bcast_null:
+    lea rsi, [rip + .Lnia_null]
+    call .Lnia_cstr
+.Lnia_v4_tail:
+    lea rsi, [rip + .Lnia_scope0]
+    call .Lnia_cstr
+.Lnia_v4_next:
+    add r14, 40
+    jmp .Lnia_v4_loop
+.Lnia_close_fd:
+    mov rdi, [rbp-56]
+    mov eax, 3
+    syscall|};
       (* IPv6 from /proc/net/if_inet6 *)
-      ".Lnia_v6_phase:";
-      "    lea rdi, [rip + .Lnia_proc]";
-      "    xor esi, esi";
-      "    xor edx, edx";
-      "    mov eax, 2";
-      "    syscall";
-      "    cmp rax, 0";
-      "    jl .Lnia_finish";
-      "    mov [rbp-56], rax";
-      "    mov rdi, rax";
-      "    lea rsi, [rbp-2048]";
-      "    mov edx, 1535";
-      "    mov eax, 0";
-      "    syscall";
-      "    mov r15, rax";
-      "    mov rdi, [rbp-56]";
-      "    mov eax, 3";
-      "    syscall";
-      "    cmp r15, 0";
-      "    jle .Lnia_finish";
-      "    lea rax, [rbp-2048]";
-      "    mov byte ptr [rax+r15], 0";
-      "    lea r14, [rbp-2048]";
-      ".Lnia_v6_line:";
-      "    cmp byte ptr [r14], 0";
-      "    je .Lnia_finish";
+    e {|.Lnia_v6_phase:
+    lea rdi, [rip + .Lnia_proc]
+    xor esi, esi
+    xor edx, edx
+    mov eax, 2
+    syscall
+    cmp rax, 0
+    jl .Lnia_finish
+    mov [rbp-56], rax
+    mov rdi, rax
+    lea rsi, [rbp-2048]
+    mov edx, 1535
+    mov eax, 0
+    syscall
+    mov r15, rax
+    mov rdi, [rbp-56]
+    mov eax, 3
+    syscall
+    cmp r15, 0
+    jle .Lnia_finish
+    lea rax, [rbp-2048]
+    mov byte ptr [rax+r15], 0
+    lea r14, [rbp-2048]
+.Lnia_v6_line:
+    cmp byte ptr [r14], 0
+    je .Lnia_finish|};
       (* parse 32 hex chars into 8 groups at rbp-256 *)
-      "    xor ebx, ebx";
-      ".Lnia_v6_groups:";
-      "    cmp rbx, 8";
-      "    jae .Lnia_v6_fields";
-      "    xor eax, eax";
-      "    xor ecx, ecx";
-      ".Lnia_v6_hex4:";
-      "    cmp rcx, 4";
-      "    jae .Lnia_v6_group_done";
-      "    movzx edx, byte ptr [r14]";
-      "    inc r14";
-      "    cmp edx, 57";
-      "    jbe .Lnia_v6_digit";
-      "    sub edx, 87";
-      "    jmp .Lnia_v6_acc";
-      ".Lnia_v6_digit:";
-      "    sub edx, 48";
-      ".Lnia_v6_acc:";
-      "    shl eax, 4";
-      "    or eax, edx";
-      "    inc rcx";
-      "    jmp .Lnia_v6_hex4";
-      ".Lnia_v6_group_done:";
-      "    lea rdx, [rbp-256]";
-      "    mov word ptr [rdx+rbx*2], ax";
-      "    inc rbx";
-      "    jmp .Lnia_v6_groups";
-      ".Lnia_v6_fields:";
-      "    call .Lnia_skip_space";
-      "    call .Lnia_parse_hex";
-      "    mov [rbp-88], rax";
-      "    call .Lnia_skip_space";
-      "    call .Lnia_parse_hex";
-      "    mov [rbp-96], rax";
-      "    call .Lnia_skip_space";
-      "    call .Lnia_parse_hex";
-      "    call .Lnia_skip_space";
-      "    call .Lnia_parse_hex";
-      "    call .Lnia_skip_space";
-      "    mov [rbp-80], r14";
-      ".Lnia_v6_name_end:";
-      "    movzx eax, byte ptr [r14]";
-      "    test eax, eax";
-      "    jz .Lnia_v6_entry";
-      "    cmp eax, 10";
-      "    je .Lnia_v6_entry";
-      "    cmp eax, 32";
-      "    je .Lnia_v6_entry";
-      "    inc r14";
-      "    jmp .Lnia_v6_name_end";
-      ".Lnia_v6_entry:";
-      "    mov byte ptr [r14], 0";
-      "    inc r14";
-      "    cmp qword ptr [rbp-72], 0";
-      "    jne .Lnia_v6_first";
-      "    lea rsi, [rip + .Lnia_comma]";
-      "    call .Lnia_cstr";
-      ".Lnia_v6_first:";
-      "    mov qword ptr [rbp-72], 0";
-      "    lea rsi, [rip + .Lnia_name]";
-      "    call .Lnia_cstr";
-      "    mov rsi, [rbp-80]";
-      "    call .Lnia_cstr";
-      "    lea rsi, [rip + .Lnia_fam10]";
-      "    call .Lnia_cstr";
-      "    lea rsi, [rbp-256]";
-      "    call .Lnia_ipv6";
-      "    lea rsi, [rip + .Lnia_mask]";
-      "    call .Lnia_cstr";
+    e {|    xor ebx, ebx
+.Lnia_v6_groups:
+    cmp rbx, 8
+    jae .Lnia_v6_fields
+    xor eax, eax
+    xor ecx, ecx
+.Lnia_v6_hex4:
+    cmp rcx, 4
+    jae .Lnia_v6_group_done
+    movzx edx, byte ptr [r14]
+    inc r14
+    cmp edx, 57
+    jbe .Lnia_v6_digit
+    sub edx, 87
+    jmp .Lnia_v6_acc
+.Lnia_v6_digit:
+    sub edx, 48
+.Lnia_v6_acc:
+    shl eax, 4
+    or eax, edx
+    inc rcx
+    jmp .Lnia_v6_hex4
+.Lnia_v6_group_done:
+    lea rdx, [rbp-256]
+    mov word ptr [rdx+rbx*2], ax
+    inc rbx
+    jmp .Lnia_v6_groups
+.Lnia_v6_fields:
+    call .Lnia_skip_space
+    call .Lnia_parse_hex
+    mov [rbp-88], rax
+    call .Lnia_skip_space
+    call .Lnia_parse_hex
+    mov [rbp-96], rax
+    call .Lnia_skip_space
+    call .Lnia_parse_hex
+    call .Lnia_skip_space
+    call .Lnia_parse_hex
+    call .Lnia_skip_space
+    mov [rbp-80], r14
+.Lnia_v6_name_end:
+    movzx eax, byte ptr [r14]
+    test eax, eax
+    jz .Lnia_v6_entry
+    cmp eax, 10
+    je .Lnia_v6_entry
+    cmp eax, 32
+    je .Lnia_v6_entry
+    inc r14
+    jmp .Lnia_v6_name_end
+.Lnia_v6_entry:
+    mov byte ptr [r14], 0
+    inc r14
+    cmp qword ptr [rbp-72], 0
+    jne .Lnia_v6_first
+    lea rsi, [rip + .Lnia_comma]
+    call .Lnia_cstr
+.Lnia_v6_first:
+    mov qword ptr [rbp-72], 0
+    lea rsi, [rip + .Lnia_name]
+    call .Lnia_cstr
+    mov rsi, [rbp-80]
+    call .Lnia_cstr
+    lea rsi, [rip + .Lnia_fam10]
+    call .Lnia_cstr
+    lea rsi, [rbp-256]
+    call .Lnia_ipv6
+    lea rsi, [rip + .Lnia_mask]
+    call .Lnia_cstr|};
       (* build mask groups at rbp-240 from prefix [rbp-96] *)
-      "    xor ebx, ebx";
-      ".Lnia_mask_groups:";
-      "    cmp rbx, 8";
-      "    jae .Lnia_mask_emit";
-      "    mov rax, rbx";
-      "    shl rax, 4";
-      "    mov rcx, [rbp-96]";
-      "    sub rcx, rax";
-      "    cmp rcx, 0";
-      "    jle .Lnia_mask_g0";
-      "    cmp rcx, 16";
-      "    jae .Lnia_mask_gf";
-      "    mov eax, 0xFFFF";
-      "    mov rdx, 16";
-      "    sub rdx, rcx";
-      "    mov rcx, rdx";
-      "    shl eax, cl";
-      "    and eax, 0xFFFF";
-      "    jmp .Lnia_mask_store";
-      ".Lnia_mask_g0:";
-      "    xor eax, eax";
-      "    jmp .Lnia_mask_store";
-      ".Lnia_mask_gf:";
-      "    mov eax, 0xFFFF";
-      ".Lnia_mask_store:";
-      "    lea rdx, [rbp-240]";
-      "    mov word ptr [rdx+rbx*2], ax";
-      "    inc rbx";
-      "    jmp .Lnia_mask_groups";
-      ".Lnia_mask_emit:";
-      "    lea rsi, [rbp-240]";
-      "    call .Lnia_ipv6";
-      "    lea rsi, [rip + .Lnia_prefix]";
-      "    call .Lnia_cstr";
-      "    mov rax, [rbp-96]";
-      "    call .Lnia_u64";
-      "    lea rsi, [rip + .Lnia_s_bcast]";
-      "    call .Lnia_cstr";
-      "    lea rsi, [rip + .Lnia_null]";
-      "    call .Lnia_cstr";
-      "    lea rsi, [rip + .Lnia_scope]";
-      "    call .Lnia_cstr";
-      "    movzx eax, word ptr [rbp-256]";
-      "    and eax, 0xFFC0";
-      "    cmp eax, 0xFE80";
-      "    jne .Lnia_scope_zero";
-      "    mov rax, [rbp-88]";
-      "    call .Lnia_u64";
-      "    jmp .Lnia_v6_tail";
-      ".Lnia_scope_zero:";
-      "    xor eax, eax";
-      "    call .Lnia_u64";
-      ".Lnia_v6_tail:";
-      "    lea rsi, [rip + .Lnia_close_brace]";
-      "    call .Lnia_cstr";
-      "    jmp .Lnia_v6_line";
-      ".Lnia_skip_space:";
-      "    cmp byte ptr [r14], 32";
-      "    jne .Lnia_skip_ret";
-      "    inc r14";
-      "    jmp .Lnia_skip_space";
-      ".Lnia_skip_ret:";
-      "    ret";
-      ".Lnia_parse_hex:";
-      "    xor eax, eax";
-      ".Lnia_ph_loop:";
-      "    movzx edx, byte ptr [r14]";
-      "    cmp edx, 48";
-      "    jb .Lnia_ph_done";
-      "    cmp edx, 57";
-      "    jbe .Lnia_ph_digit";
-      "    cmp edx, 97";
-      "    jb .Lnia_ph_done";
-      "    cmp edx, 102";
-      "    ja .Lnia_ph_done";
-      "    sub edx, 87";
-      "    jmp .Lnia_ph_acc";
-      ".Lnia_ph_digit:";
-      "    sub edx, 48";
-      ".Lnia_ph_acc:";
-      "    shl eax, 4";
-      "    or eax, edx";
-      "    inc r14";
-      "    jmp .Lnia_ph_loop";
-      ".Lnia_ph_done:";
-      "    ret";
-      ".Lnia_finish:";
-      "    lea rsi, [rip + .Lnia_close]";
-      "    call .Lnia_cstr";
-      "    mov r10, r12";
-      "    mov r11, r13";
-      "    call .Lsa_fs_finish";
-      "    test rax, rax";
-      "    jz .Lnia_err6";
-      "    mov rcx, [rbp-48]";
-      "    mov [rcx], rax";
-      "    xor eax, eax";
-      "    jmp .Lnia_ret";
-      ".Lnia_err6:";
-      "    mov eax, 6";
-      ".Lnia_ret:";
-      "    add rsp, 8304";
-      "    pop r15";
-      "    pop r14";
-      "    pop r13";
-      "    pop r12";
-      "    pop rbx";
-      "    pop rbp";
-      "    ret";
-      "    .section .rodata";
-      ".Lnia_open: .asciz \"[\"";
-      ".Lnia_close: .asciz \"]\"";
-      ".Lnia_comma: .asciz \",\"";
-      ".Lnia_dot: .asciz \".\"";
-      ".Lnia_colon: .asciz \":\"";
-      ".Lnia_dcolon: .asciz \"::\"";
-      ".Lnia_quote: .asciz \"\\\"\"";
-      ".Lnia_null: .asciz \"null\"";
-      ".Lnia_name: .asciz \"{\\\"name\\\":\\\"\"";
-      ".Lnia_fam2: .asciz \"\\\",\\\"family\\\":2,\\\"address\\\":\\\"\"";
-      ".Lnia_fam10: .asciz \"\\\",\\\"family\\\":10,\\\"address\\\":\\\"\"";
-      ".Lnia_mask: .asciz \"\\\",\\\"netmask\\\":\\\"\"";
-      ".Lnia_prefix: .asciz \"\\\",\\\"prefix_len\\\":\"";
-      ".Lnia_s_bcast: .asciz \",\\\"broadcast\\\":\"";
-      ".Lnia_scope0: .asciz \",\\\"scope_id\\\":0}\"";
-      ".Lnia_scope: .asciz \",\\\"scope_id\\\":\"";
-      ".Lnia_close_brace: .asciz \"}\"";
-      ".Lnia_proc: .asciz \"/proc/net/if_inet6\"";
-      "    .section .text";
-    ]
+    e {|    xor ebx, ebx
+.Lnia_mask_groups:
+    cmp rbx, 8
+    jae .Lnia_mask_emit
+    mov rax, rbx
+    shl rax, 4
+    mov rcx, [rbp-96]
+    sub rcx, rax
+    cmp rcx, 0
+    jle .Lnia_mask_g0
+    cmp rcx, 16
+    jae .Lnia_mask_gf
+    mov eax, 0xFFFF
+    mov rdx, 16
+    sub rdx, rcx
+    mov rcx, rdx
+    shl eax, cl
+    and eax, 0xFFFF
+    jmp .Lnia_mask_store
+.Lnia_mask_g0:
+    xor eax, eax
+    jmp .Lnia_mask_store
+.Lnia_mask_gf:
+    mov eax, 0xFFFF
+.Lnia_mask_store:
+    lea rdx, [rbp-240]
+    mov word ptr [rdx+rbx*2], ax
+    inc rbx
+    jmp .Lnia_mask_groups
+.Lnia_mask_emit:
+    lea rsi, [rbp-240]
+    call .Lnia_ipv6
+    lea rsi, [rip + .Lnia_prefix]
+    call .Lnia_cstr
+    mov rax, [rbp-96]
+    call .Lnia_u64
+    lea rsi, [rip + .Lnia_s_bcast]
+    call .Lnia_cstr
+    lea rsi, [rip + .Lnia_null]
+    call .Lnia_cstr
+    lea rsi, [rip + .Lnia_scope]
+    call .Lnia_cstr
+    movzx eax, word ptr [rbp-256]
+    and eax, 0xFFC0
+    cmp eax, 0xFE80
+    jne .Lnia_scope_zero
+    mov rax, [rbp-88]
+    call .Lnia_u64
+    jmp .Lnia_v6_tail
+.Lnia_scope_zero:
+    xor eax, eax
+    call .Lnia_u64
+.Lnia_v6_tail:
+    lea rsi, [rip + .Lnia_close_brace]
+    call .Lnia_cstr
+    jmp .Lnia_v6_line
+.Lnia_skip_space:
+    cmp byte ptr [r14], 32
+    jne .Lnia_skip_ret
+    inc r14
+    jmp .Lnia_skip_space
+.Lnia_skip_ret:
+    ret
+.Lnia_parse_hex:
+    xor eax, eax
+.Lnia_ph_loop:
+    movzx edx, byte ptr [r14]
+    cmp edx, 48
+    jb .Lnia_ph_done
+    cmp edx, 57
+    jbe .Lnia_ph_digit
+    cmp edx, 97
+    jb .Lnia_ph_done
+    cmp edx, 102
+    ja .Lnia_ph_done
+    sub edx, 87
+    jmp .Lnia_ph_acc
+.Lnia_ph_digit:
+    sub edx, 48
+.Lnia_ph_acc:
+    shl eax, 4
+    or eax, edx
+    inc r14
+    jmp .Lnia_ph_loop
+.Lnia_ph_done:
+    ret
+.Lnia_finish:
+    lea rsi, [rip + .Lnia_close]
+    call .Lnia_cstr
+    mov r10, r12
+    mov r11, r13
+    call .Lsa_fs_finish
+    test rax, rax
+    jz .Lnia_err6
+    mov rcx, [rbp-48]
+    mov [rcx], rax
+    xor eax, eax
+    jmp .Lnia_ret
+.Lnia_err6:
+    mov eax, 6
+.Lnia_ret:
+    add rsp, 8304
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+    .section .rodata
+.Lnia_open: .asciz "["
+.Lnia_close: .asciz "]"
+.Lnia_comma: .asciz ","
+.Lnia_dot: .asciz "."
+.Lnia_colon: .asciz ":"
+.Lnia_dcolon: .asciz "::"
+.Lnia_quote: .asciz "\""
+.Lnia_null: .asciz "null"
+.Lnia_name: .asciz "{\"name\":\""
+.Lnia_fam2: .asciz "\",\"family\":2,\"address\":\""
+.Lnia_fam10: .asciz "\",\"family\":10,\"address\":\""
+.Lnia_mask: .asciz "\",\"netmask\":\""
+.Lnia_prefix: .asciz "\",\"prefix_len\":"
+.Lnia_s_bcast: .asciz ",\"broadcast\":"
+.Lnia_scope0: .asciz ",\"scope_id\":0}"
+.Lnia_scope: .asciz ",\"scope_id\":"
+.Lnia_close_brace: .asciz "}"
+.Lnia_proc: .asciz "/proc/net/if_inet6"
+    .section .text|};
   end;
   if declared "sa_fs_dir_buffer_data" && not (defined "sa_fs_dir_buffer_data") then begin
     e {|sa_fs_dir_buffer_data:
