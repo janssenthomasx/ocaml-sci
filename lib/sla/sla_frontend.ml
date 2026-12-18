@@ -1,12 +1,17 @@
 (* SLA frontend entry points: source -> SA text, and source ->
    verified SA module through the existing ocaml-sci pipeline. *)
 
-let compile_to_sa src =
-  let prog = Sla_parser.parse_source src in
+let compile_to_sa ?filename src =
+  let prog =
+    match filename with
+    | Some f when f <> "<sla>" && f <> "<test>" ->
+        Sla_import.expand_source ~dir:(Filename.dirname f) src
+    | _ -> Sla_parser.parse_source src
+  in
   Sla_lower.lower_program prog
 
 let compile_and_verify ?(filename = "<sla>") src =
-  let sa = compile_to_sa src in
+  let sa = compile_to_sa ~filename src in
   let m = Compile.load_source ~filename sa in
   ignore (Compile.verify m);
   m

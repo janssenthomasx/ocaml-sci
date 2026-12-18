@@ -1,0 +1,32 @@
+# sla unit21 Arm F pinned ledger (muse 63543, import52 S1+S1b). Source: unit21-s1b-armf.jsonl, htch-runtime, tree a476a36+unit21s1bdiff, test_sla.exe --run-file.
+# F3 must-pass: rc=0, no FAILED. Regression net: must stay passing.
+decl_target/pair2_plain.sla
+diag_workspace/duplicate_entry/members/app/src/main.sla
+diag_workspace/invalid_format/members/app/src/main.sla
+diag_workspace/invalid_path/members/app/src/main.sla
+diag_workspace/missing_default_member/members/app/src/main.sla
+diag_workspace/missing_default_member/members/tool/src/main.sla
+diag_workspace/unknown_package/members/app/src/main.sla
+diag_workspace/unknown_package/members/tool/src/main.sla
+lexer_exponent/pos_1E10.sla
+lexer_exponent/pos_1e10.sla
+lexer_exponent/pos_1e5.sla
+lexer_exponent/pos_1e_neg3.sla
+lexer_exponent/pos_3e38.sla
+sab_std_mem_hybrid_smoke.sla
+task112_regression/empty_body_rejected.sla
+test_diag_control_ok.sla
+test_diag_struct_literal_heads_ok.sla
+test_diag_unsigned_zero_legal.sla
+test_sab_direct.sla
+test_vec_eq_regression/01_same_content.sla
+test_vec_eq_regression/02_diff_content.sla
+test_vec_eq_regression/03_empty_eq_empty.sla
+test_vec_eq_regression/04_diff_length.sla
+test_vec_eq_regression/05_vec_i32_same_shape.sla
+test_vec_eq_regression/06_clone_independent.sla
+test_vec_eq_regression/07_string_elements.sla
+test_vec_eq_regression/08_nested_vec.sla
+text_ownership/post.sla
+text_ownership/rail.sla
+text_ownership/value_end.sla

@@ -35,9 +35,10 @@ type ty =
          plain SA [ptr] parameters/returns, 8-byte fields,
          [len] is a NUL scan, equality is address equality.
          Non-owning and copyable. *)
-  | Array_ty of Sa_types.prim_type * int
-      (* fixed array: element type (integer/bool in this subset)
-         and compile-time length *)
+  | Array_ty of ty * int
+      (* fixed array: element type (integer/bool/float/string
+         primitives, or a declared struct/enum since unit 21
+         slice S1b) and compile-time length *)
   | Struct_ty of string
       (* named struct declared in this program *)
   | Enum_ty of string
@@ -309,7 +310,7 @@ let rec ty_mangle = function
   | Prim t -> Sa_types.prim_type_name t
   | Raw_ptr -> "rawptr"
   | Array_ty (elem, n) ->
-      Printf.sprintf "arr_%s_%d" (Sa_types.prim_type_name elem) n
+      Printf.sprintf "arr_%s_%d" (ty_mangle elem) n
   | Struct_ty name -> name
   | Enum_ty name -> name
   | Vec_ty elem -> "vec_" ^ ty_mangle elem

@@ -196,7 +196,8 @@ let rec resolve_ty ctx subst span ty =
       Closure_ty
         (List.map (resolve_ty ctx subst span) ps,
          resolve_ty ctx subst span r)
-  | Prim _ | Raw_ptr | Array_ty _ | Enum_ty _ | Map_ty _ | Set_ty _ -> ty
+  | Array_ty (elem, n) -> Array_ty (resolve_ty ctx subst span elem, n)
+  | Prim _ | Raw_ptr | Enum_ty _ | Map_ty _ | Set_ty _ -> ty
 
 and instantiate_struct ctx span name args =
   let mangled = mangle_args name args in
@@ -410,16 +411,15 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
        | [] -> None
        | first :: _ ->
            (match infer_ty ctx subst env first with
-            | Some (Prim elem) ->
-                Some (Array_ty (elem, List.length elems))
-            | _ -> None))
+            | Some elem -> Some (Array_ty (elem, List.length elems))
+            | None -> None))
   | Array_repeat (v, n) ->
       (match infer_ty ctx subst env v with
-       | Some (Prim elem) -> Some (Array_ty (elem, n))
-       | _ -> None)
+       | Some elem -> Some (Array_ty (elem, n))
+       | None -> None)
   | Index (target, _) ->
       (match infer_ty ctx subst env target with
-       | Some (Array_ty (elem, _)) -> Some (Prim elem)
+       | Some (Array_ty (elem, _)) -> Some elem
        | Some (Vec_ty elem) -> Some elem
        | _ -> None)
   | Closure (params, body) ->
@@ -919,7 +919,7 @@ and ty_name_of = function
   | Prim t -> Sa_types.prim_type_name t
   | Raw_ptr -> "ptr"
   | Array_ty (elem, n) ->
-      Printf.sprintf "[%s; %d]" (Sa_types.prim_type_name elem) n
+      Printf.sprintf "[%s; %d]" (ty_name_of elem) n
   | Struct_ty n -> n
   | Enum_ty n -> n
   | Vec_ty t -> Printf.sprintf "Vec<%s>" (ty_name_of t)
@@ -1236,7 +1236,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
   | Array_lit elems ->
       let elem_expected =
         match expected with
-        | Some (Array_ty (elem, _)) -> Some (Prim elem)
+        | Some (Array_ty (elem, _)) -> Some elem
         | _ -> None
       in
       mk
@@ -1247,7 +1247,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
   | Array_repeat (v, n) ->
       let elem_expected =
         match expected with
-        | Some (Array_ty (elem, _)) -> Some (Prim elem)
+        | Some (Array_ty (elem, _)) -> Some elem
         | _ -> None
       in
       mk

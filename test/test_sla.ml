@@ -780,6 +780,31 @@ let test_unit5 () =
     "fn main() -> i32 { let a = [\"x\", \"y\"]; \
      let r = 0; if str_eq(a[1], \"y\") { r = 1; }; return r; }"
     1;
+  (* unit 21 slice S1b: struct/enum-element fixed arrays. *)
+  expect_run "agg array lit index field (unit 21)"
+    "struct P { x: i32, y: i32 } fn main() -> i32 { let a = [P { x: 1, y: 2 }, P { x: 3, y: 4 }]; return a[0].x + a[1].y; }"
+    5;
+  expect_run "agg array repeat oob zero (unit 21)"
+    "struct P { x: i32, y: i32 } fn main() -> i32 { let a = [P { x: 10, y: 20 }; 3]; return a[2].y + a[9].x; }"
+    20;
+  expect_run "agg array index assign (unit 21)"
+    "struct P { x: i32, y: i32 } fn main() -> i32 { let a = [P { x: 1, y: 1 }; 2]; a[1] = P { x: 8, y: 9 }; a[0].x = 5; return a[0].x + a[1].y; }"
+    14;
+  expect_run "agg array struct field (unit 21)"
+    "struct E { tag: [u8; 8], w: i32 } struct L { items: [E; 4], len: u64 } fn main() -> i32 { let l = L { items: [E { tag: [0u8; 8], w: 5 }; 4], len: 2 }; let f = l.items[0]; return f.w + l.items[3].w; }"
+    10;
+  expect_run "agg array owned deep copy (unit 21)"
+    "struct W { vs: Vec<i32>, n: i32 } fn make() -> W { let vs: Vec<i32> = Vec::new(); vs.push(7); return W { vs: vs, n: 1 }; } fn main() -> i32 { let a = [make(); 2]; a[0] = W { vs: Vec::new(), n: 5 }; return a[0].n + a[1].vs[0]; }"
+    12;
+  expect_run "agg array method receiver (unit 21)"
+    "struct C { n: i32 } impl C { fn bump(self) -> i32 { self.n = self.n + 1; return self.n; } } fn main() -> i32 { let a = [C { n: 1 }; 2]; return a[1].bump() * 10 + a[1].n; }"
+    21;
+  expect_run "agg array param return (unit 21)"
+    "struct P { x: i32 } fn mk() -> [P; 2] { return [P { x: 3 }, P { x: 4 }]; } fn sum(a: [P; 2]) -> i32 { return a[0].x + a[1].x; } fn main() -> i32 { return sum(mk()); }"
+    7;
+  expect_test_panic "agg array oob write panics 87 (unit 21)"
+    "@test \"agg oob write\"() { let a = [P { x: 1 }; 1]; let i = 5; a[i] = P { x: 2 }; }\nstruct P { x: i32 }\nfn main() -> i32 { return 0; }"
+    87;
   expect_sla_error "reject index non-array"
     "fn main() -> i32 { let x = 5; return x[0]; }"
     "not an array";
@@ -898,7 +923,7 @@ let run_file path =
 
 let dump_sa path =
   let src = read_file path in
-  try print_string (Sla_frontend.compile_to_sa src)
+  try print_string (Sla_frontend.compile_to_sa ~filename:path src)
   with Sla_error.Error (span, msg) ->
     Printf.eprintf "%s\n%!" (Sla_error.format ~filename:path (span, msg));
     exit 2
@@ -1301,9 +1326,9 @@ let test_unit6 () =
   expect_sla_error "reject extern struct param"
     "struct P { x: i32 } extern fn f(p: P) -> i32; fn main() -> i32 { return 0; }"
     "extern fn struct/enum parameters";
-  expect_sla_error "reject array of structs"
-    "struct P { x: i32 } fn main() -> i32 { let a = [P { x: 1 }]; return 0; }"
-    "arrays of 'P'";
+  expect_sla_error "reject array of Vec (unit 21)"
+    "fn main() -> i32 { let a: [Vec<i32>; 1] = [Vec::new()]; return 0; }"
+    "arrays of Vec";
   expect_sla_error "reject Result constructor"
     "fn main() -> i32 { let r = Ok(5); return 0; }"
     "cannot infer the error type";

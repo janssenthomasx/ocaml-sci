@@ -1,0 +1,598 @@
+# sla unit21 Arm F pinned ledger (muse 63543, import52 S1+S1b). Source: unit21-s1b-armf.jsonl, htch-runtime, tree a476a36+unit21s1bdiff, test_sla.exe --run-file.
+# F2 outside-subset ledger: rc=2 loud reject, pinned by first-diagnostic category. Promotion to pass requires deliberate ledger move.
+test_unit_addr_of_local_home_dispatch.sla	expected a type, found 'X'
+test_unit_addr_of_local_raw_ptr_param.sla	expected a type, found 'X'
+test_unit_arc_atomic_spawn_barrier.sla	generic types (Arc<...>) is not in the sla unit 7 subset
+test_unit_arc_clone_two_callees.sla	generic types (Arc<...>) is not in the sla unit 7 subset
+test_unit_arc_drop_churn.sla	expected an expression, found 'X'
+test_unit_arc_drop_counts.sla	generic types (Arc<...>) is not in the sla unit 7 subset
+test_unit_arc_drop_reuse.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_array_to_slice_call.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_arrays.sla	method call on a value of type [i64; 4]; methods exist only on struct/enum/Vec/map/set types in sla unit 10
+test_unit_async_await.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_await_extract_sync_regression.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_await_loop_future.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_async_block_on_direct.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_async_defer_ready_await_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_defer_ready_branch_expr_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_defer_ready_capture_immediate_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_defer_ready_capture_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_defer_ready_copy_struct_capture_state_machine.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_async_defer_ready_local_await_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_defer_ready_multi_capture_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_defer_ready_post_bind_return_addend_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_defer_ready_post_bind_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_defer_ready_scalar_expr_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_defer_ready_task_runtime.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_async_defer_ready_two_await_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_defer_ready_two_post_bind_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_executor_runtime.sla	expected 'X' after Type::name (associated function call), found 'X'
+test_unit_async_executor_vec_runtime.sla	generic types (Task<...>) is not in the sla unit 7 subset
+test_unit_async_join2_await_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_join2_defer_ready_await_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_join2_local_await_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_join2_local_pending_await_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_join2_runtime.sla	expected 'X' after Type::name (associated function call), found 'X'
+test_unit_async_linear_three_await_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_loop_defer_ready_minim.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_loop_interleave.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_loop_repoll.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_loop_sab_repoll.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_loop_select2.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_loop_shared_state.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_async_loop_spin.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_nested_pending_resume_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_param_await_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_pending_await_state_machine.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_pending_exit_cleanup_direct.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_async_pending_task_runtime.sla	expected 'X' after Type::name (associated function call), found 'X'
+test_unit_async_poll_runtime.sla	expected 'X' after Type::name (associated function call), found 'X'
+test_unit_async_select2_runtime.sla	expected 'X' after Type::name (associated function call), found 'X'
+test_unit_async_task_runtime.sla	'X' cannot be resolved: type 'X' is not declared in this program (module and std associated functions are outside sla unit 7)
+test_unit_async_task_state_runtime.sla	expected 'X' after Type::name (associated function call), found 'X'
+test_unit_async_thread_pool.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_async_uaf_state_forget_regression.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_async_while_let_future_queue_direct.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_b2_ptr_field_take_clear.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_b3_let_closure_spawn.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_basic.sla	expected a string name after @test
+test_unit_bend2_parity_array.sla	method call on a value of type [i64; 4]; methods exist only on struct/enum/Vec/map/set types in sla unit 10
+test_unit_bend2_parity_map.sla	get(k) returns an Option, which is not in the sla unit 10 subset as a value; use m.get(k).copied().unwrap_or_default() or .unwrap_or(v)
+test_unit_bend2_parity_u32.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_blank_identifier.sla	expected a variable name, found 'X'
+test_unit_borrow_direct.sla	borrow parameters (&name) is not in the sla unit 7 subset
+test_unit_borrow_param_alias_cleanup.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_borrow_param_no_deep_drop.sla	generic impls is not in the sla unit 7 subset
+test_unit_borrow_return_views.sla	expected 'X', found 'X'
+test_unit_borrow_struct_with_borrow_field_mutates_plain_field.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_borrow_temp_release_order.sla	generic types (Box<...>) is not in the sla unit 7 subset
+test_unit_borrow_vec_field_call_arg.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_borrowed_let_primitive_call_condition.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_box_drop_array_field.sla	array length 'X' is not in the sla unit 7 subset (decimal length 0..8192)
+test_unit_box_drop_payload.sla	generic types (Arc<...>) is not in the sla unit 7 subset
+test_unit_box_drop_payload_shell.sla	array length 'X' is not in the sla unit 7 subset (decimal length 0..8192)
+test_unit_box_from_raw_direct.sla	expected a type, found 'X'
+test_unit_branch_merge_balance.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_cell_bool.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_check_hook_audit.sla	@check_hook declarations are not in the sla unit 7 subset
+test_unit_checked_add_macro_output_direct.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_classb_index_borrow.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_classb_pod_inline.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_classb_push_let_literal.sla	generic types (GrowVec<...>) is not in the sla unit 7 subset
+test_unit_closing_e_fold_len.sla	method call on a value of type [ptr; 3]; methods exist only on struct/enum/Vec/map/set types in sla unit 10
+test_unit_closing_e_once_fn_symbol.sla	undefined variable 'X'
+test_unit_closing_e_refcell_guard_release.sla	expected an expression, found 'X'
+test_unit_closing_e_str_eq_raw_ptr.sla	type 'X' is not declared in this program (sla unit 13 types are integer/bool/void, fixed arrays, Vec<T>, Option<T>, generic struct applications, and declared st
+test_unit_closing_e_tuple_literal_context.sla	expected a type, found 'X'
+test_unit_const_fold_div_rem_overflow.sla	call to undefined function 'X' (not defined in this program; sla unit 7 resolves imports sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa)
+test_unit_d13_d14_str_surface.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_d1_chained_generic_call.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_d23_vec_infer_index_field.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_decl_dns_query.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_dns_readers.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_executor.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_http_proxy_core.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_http_proxy_dial.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_http_proxy_dial_proxy.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_http_proxy_env_a.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_http_proxy_env_b.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_http_proxy_env_clean.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_http_proxy_live.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_http_proxy_tunnel.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_ip_prefix_core.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_ip_prefix_mask.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_ip_prefix_mask_full.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_jwt_stage.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_net_service.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_ni_helpers.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_sched.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_slice_pool.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_smtp_transport.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_sse_core.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_sse_finish.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_sse_http.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_sse_lines.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_sse_state.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_decl_str_from_utf8.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_deep_add_chain.sla	SA referee trap FnSizeLimitExceeded
+test_unit_deep_copy_clone_surfaces.sla	generic types (GrowVec<...>) is not in the sla unit 7 subset
+test_unit_deep_copy_record_fields.sla	expected a type, found 'X'
+test_unit_deep_drop_extend_reassign.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_deep_drop_replace_counterexamples.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_deep_drop_replace_index_elem.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_deep_drop_replace_ptr_field.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_deep_drop_replace_sweep_fields.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_deep_drop_struct_field_reassign.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_deep_drop_vec_reassign.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def10_extern_stmt_borrow.sla	generic types (Slice<...>) is not in the sla unit 7 subset
+test_unit_def2_string_as_bytes.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def4_loop_stack_rewind.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def5_borrow_extract_clone.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def6_string_rebind.sla	method call on a value of type ptr; methods exist only on struct/enum/Vec/map/set types in sla unit 10
+test_unit_def6b_inline_field_macro_arg.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def8_vec_packed_export.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def9_repeated_let_struct_move.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def9_slice_param_addressable.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def9_sse_feed.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def_acl_aggregate_payload.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_def_acl_chan_ptr_payload.sla	expected a type, found 'X'
+test_unit_def_batch1_r1_stack_alloc_transfer.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def_batch1_r5_future_operand_retire.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_def_bytes_arr.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_def_bytes_tostr.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_def_chain_ptr_field_base.sla	expected a type, found 'X'
+test_unit_def_clxx_sret_loop_merge_minim.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_def_d1_boxed_reborrow.sla	expected a type, found 'X'
+test_unit_def_db_assign_store.sla	expected a type, found 'X'
+test_unit_def_deref_assign_aggregate.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def_deref_borrow_write.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def_dropplan_vec_scalar_struct.sla	borrow parameters (&name) is not in the sla unit 7 subset
+test_unit_def_flat_select_reachability.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_def_idx_literal_keys.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_def_idx_literal_set_keys.sla	generic types (HashSet<...>) is not in the sla unit 7 subset
+test_unit_def_jwt_split_segv.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def_lii_generic_call.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def_lii_generic_call_control.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def_loop_callsite_deep_clone.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_def_lvi_fn_value_borrow_call.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def_lxix_f64_neg_copy.sla	type 'X' is not in the sla unit 9 subset (integer/bool/float/void/string parameters and returns)
+test_unit_def_lxv_vec_index_assign_aggregate_text.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_def_lxvi_generic_self_recursion.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def_lxvi_generic_self_recursion_control.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def_lxxii_cast_return.sla	expected a type, found 'X'
+test_unit_def_net_v6only_toggle.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_def_ni_read_interface.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def_overload_prune_key.sla	expected 'X', found string literal
+test_unit_def_r2_giant_fill.sla	struct 'X' layout is 196608 bytes, over the sla unit 7 cap of 65536
+test_unit_def_r2_giant_frame_growth.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_def_r3_nonmain_spawn_join.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_def_r4_select_completion_loss.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_def_r5_multiwaiter_blocking_read.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_def_r6_unbuffered_select.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_def_r8_box_new_temp_move.sla	expected an expression, found 'X'
+test_unit_def_r8_unwrap_or_box_default.sla	generic types (Box<...>) is not in the sla unit 7 subset
+test_unit_def_r8pin_slot_transfer.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def_rosetta32_vec_literal_move.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_def_sab_borrow_write_null.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_def_sab_chan_payload.sla	expected a type, found 'X'
+test_unit_def_sab_deque_multitest_leak.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def_sab_fmt_bool_i1.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_def_sab_fnptr_arg_consume_direct.sla	expected a type, found 'X'
+test_unit_def_sab_hashset_string_identity.sla	generic types (HashSet<...>) is not in the sla unit 7 subset
+test_unit_def_sab_map_fresh_call_key.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def_sab_map_string_key.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_def_sab_map_string_value.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_def_sab_phistate_byte_macro_loop.sla	borrow parameters (&name) is not in the sla unit 7 subset
+test_unit_def_sab_surface_get_shadow.sla	generic types (Arc<...>) is not in the sla unit 7 subset
+test_unit_def_sab_surface_no_shadow_control.sla	expected an expression, found 'X'
+test_unit_def_seg84_clone_boxed_vec_element.sla	cannot infer the Vec element type of Vec::new() in sla unit 8 (annotate the binding, e.g. let v: Vec<i32> = Vec::new();)
+test_unit_def_set_remove_str.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def_sla_strview_format_len.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_def_stackhome_move_drop.sla	expected a type, found 'X'
+test_unit_def_text_idx_callret_leak.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def_text_idx_callret_leak_btree.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def_text_idx_callret_leak_deque.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def_text_view_store.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def_tombstone_str_remove_read.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_def_triage_tuple_local_move.sla	expected a type, found 'X'
+test_unit_def_ws_version_text.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_def_xcvii_struct_return_field_move.sla	cannot infer the Vec element type of Vec::new() in sla unit 8 (annotate the binding, e.g. let v: Vec<i32> = Vec::new();)
+test_unit_def_xlix_a4_copy_struct_literal_arg_text.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_def_xlvi_chan_select_text.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_def_xlvii_tuple_layout.sla	expected a type, found 'X'
+test_unit_def_xlviii_select_tuple_case_moveout_text.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_def_zig_str_trio_bundle.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_def_zig_str_trio_codegen.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_def_zig_str_trio_parser.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_def_zrange_vec_handle.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_defect4_borrow_capture.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_defkb1_vec_field_index_join.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_deref_binop_operand.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_derive_component.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_derive_semantics.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_det_order_spawn_closures.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_diag_trio_overloads_ok.sla	duplicate function 'X'
+test_unit_diag_trio_param_borrows.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_dyn_borrow_arg.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_ee3_box_param_payload.sla	generic types (Box<...>) is not in the sla unit 7 subset
+test_unit_empty_void_exit_cleanup_direct.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_expand_tuple_macro.sla	@expand_tuple declarations are not in the sla unit 7 subset
+test_unit_expand_tuple_paramset.sla	@expand_tuple declarations are not in the sla unit 7 subset
+test_unit_explicit_borrow_return_direct.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_extern_probe_mem_free.sla	type 'X' is not declared in this program (sla unit 13 types are integer/bool/void, fixed arrays, Vec<T>, Option<T>, generic struct applications, and declared st
+test_unit_extern_probe_ws_unix.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_fallible_extern_payload_direct.sla	expected an expression, found 'X'
+test_unit_fallible_result_direct.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_fallible_result_wrap.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_fb003_using_stmt.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_fb010_destructure_copy.sla	tuple expressions is not in the sla unit 7 subset
+test_unit_field_assign_move_cleanup.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_filtered_primitive_call_direct.sla	expected an expression, found 'X'
+test_unit_first_type_id_stack_slot_param_direct.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_fixed_array_struct_layout_direct.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_fn_ptr_extern.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_fn_ptr_repeated_let_alias_direct.sla	expected a type, found 'X'
+test_unit_fn_ptr_thread_loop_partition_direct.sla	expected a type, found 'X'
+test_unit_fn_ptr_thread_pair_direct.sla	generic types (Arc<...>) is not in the sla unit 7 subset
+test_unit_fn_ptr_value.sla	expected a type, found 'X'
+test_unit_fn_ptr_void_direct.sla	expected a type, found 'X'
+test_unit_fnptr_inline_match_arm_guard.sla	expected a type, found 'X'
+test_unit_for_in_protocol.sla	borrow/move self receivers (&self/^self) is not in the sla unit 7 subset
+test_unit_for_in_struct_array.sla	for over collections (only integer ranges 'X') is not in the sla unit 7 subset
+test_unit_fs_write_ptr_temp_capability.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_generic_for_in_protocol.sla	generic impls is not in the sla unit 7 subset
+test_unit_go_async_interop.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_go_chan.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_go_chan_view.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_go_defer.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_go_forget_retire.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_go_monitor.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_go_select.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_go_select_tail.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_go_spawn.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_go_supervised.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_growvec_addr_stable.sla	generic types (GrowVec<...>) is not in the sla unit 7 subset
+test_unit_growvec_basic.sla	generic types (GrowVec<...>) is not in the sla unit 7 subset
+test_unit_growvec_deep_drop.sla	generic types (GrowVec<...>) is not in the sla unit 7 subset
+test_unit_hashmap_contains_insert.sla	get(k) returns an Option, which is not in the sla unit 10 subset as a value; use m.get(k).copied().unwrap_or_default() or .unwrap_or(v)
+test_unit_hashmap_xtalk_clear.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_hashmap_xtalk_drop.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_hashmap_xtalk_loop.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_hashmap_xtalk_matrix.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_hashmap_xtalk_overwrite.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_if_else_expr.sla	expected an expression, found 'X'
+test_unit_impl_static_methods.sla	type 'X' is not declared in this program (sla unit 13 types are integer/bool/void, fixed arrays, Vec<T>, Option<T>, generic struct applications, and declared st
+test_unit_imported_fs_exists_direct.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_imported_fs_read_direct.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_imported_json_direct.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_imported_json_string_direct.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_imported_json_struct_direct.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_imported_macro_address_direct.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_imported_macro_assigned_outputs.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_imported_macro_assigned_ptr_min.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_imported_macro_move_arg_free.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_index_borrow_handle_elem.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_insert_preserved_element.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_join_handle_vec_direct.sla	generic types (JoinHandle<...>) is not in the sla unit 7 subset
+test_unit_loop_float_local_copy_feedback.sla	f32 is not in the sla unit 9 subset (floats are f64)
+test_unit_lxviii_hashmap_keys.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_lxxiii_clone_ptr_cycle.sla	expected a type, found 'X'
+test_unit_macro_expr_output.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_map_keys_del_keys.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_map_keys_index.sla	call to undefined function 'X' (not defined in this program; sla unit 7 resolves imports sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa)
+test_unit_map_keys_result_vec.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_map_macro_bridge.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_map_values_content.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_map_values_result_vec.sla	call to undefined function 'X' (not defined in this program; sla unit 7 resolves imports sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa)
+test_unit_match_merge_balance.sla	switch without a default arm is not in the sla unit 7 subset (the referee grammar requires default)
+test_unit_math.sla	SA referee trap ForbiddenSyntax
+test_unit_mixed_collections_order.sla	cannot infer the Vec element type of Vec::new() in sla unit 8 (annotate the binding, e.g. let v: Vec<i32> = Vec::new();)
+test_unit_null_coalesce.sla	expected 'X', found 'X'
+test_unit_nullish_assign.sla	expected 'X' or 'X', found 'X'
+test_unit_numeric_casts.sla	type 'X' is not in the sla unit 9 subset (integer/bool/float/void/string parameters and returns)
+test_unit_option_match.sla	panic code must be an integer, got ptr
+test_unit_optional_chain.sla	expected 'X', found 'X'
+test_unit_overload_add.sla	expected a declaration after 'X', found 'X'
+test_unit_overload_extern_by_type.sla	expected 'X', found string literal
+test_unit_overload_fn_by_arity.sla	duplicate function 'X'
+test_unit_overload_fn_by_type.sla	duplicate function 'X'
+test_unit_overload_imported.sla	duplicate function 'X'
+test_unit_overload_literal_unique.sla	duplicate function 'X'
+test_unit_overload_member_symbol.sla	undefined variable 'X'
+test_unit_overload_variadic_arity.sla	expected 'X', found string literal
+test_unit_p0_hashmap_len.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_p0_i32_using_ext.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_p0_option_copied_default.sla	get(k).copied() must end in unwrap_or_default() or unwrap_or(v) in sla unit 10 (the Option surface is not modelled as a value)
+test_unit_p1_array_iter_count_find.sla	method call on a value of type [i64; 3]; methods exist only on struct/enum/Vec/map/set types in sla unit 10
+test_unit_p1_btreemap_keys.sla	BTreeMap has no method 'X' in sla unit 10 (the map method surface is insert, get(k).copied().unwrap_or_default()/unwrap_or(v), contains_key, clear, and len)
+test_unit_p1_btreemap_remove.sla	BTreeMap has no method 'X' in sla unit 10 (the map method surface is insert, get(k).copied().unwrap_or_default()/unwrap_or(v), contains_key, clear, and len)
+test_unit_p1_hashmap_contains_key.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_p1_hashmap_del.sla	HashMap has no method 'X' in sla unit 10 (the map method surface is insert, get(k).copied().unwrap_or_default()/unwrap_or(v), contains_key, clear, and len)
+test_unit_p1_hashmap_keys_values.sla	HashMap has no method 'X' in sla unit 10 (the map method surface is insert, get(k).copied().unwrap_or_default()/unwrap_or(v), contains_key, clear, and len)
+test_unit_p1_hashmap_remove.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_p1_hashset_remove.sla	HashSet has no method 'X' in sla unit 10 (the set method surface is insert, contains, clear, and len)
+test_unit_p1_hashset_union.sla	expected a field or method name, found 'X'
+test_unit_p1_mutex_helper.sla	expected an expression, found 'X'
+test_unit_p1_option_copied.sla	Option has no method 'X' in sla unit 13 (the Option method surface is is_some, is_none, unwrap, unwrap_or, unwrap_or_else, map, and and_then)
+test_unit_p1_ordering_is_le_is_ge.sla	expected 'X', found 'X'
+test_unit_p1_rwlock_new.sla	expected an expression, found 'X'
+test_unit_p1_smartptr_as_ptr.sla	expected an expression, found 'X'
+test_unit_p1_vec_collect_vec.sla	expected an expression, found 'X'
+test_unit_panic.sla	expected a string name after @test
+test_unit_parallel_runner_arc_world_fnptr_direct.sla	expected a type, found 'X'
+test_unit_parallel_runner_child_scope_arc_direct.sla	expected a type, found 'X'
+test_unit_parallel_runner_child_scope_return_direct.sla	expected a type, found 'X'
+test_unit_parallel_runner_extend_loop_dynidx_direct.sla	expected a type, found 'X'
+test_unit_parallel_runner_loop_fnptr_transfer_direct.sla	expected a type, found 'X'
+test_unit_parallel_runner_loop_order_direct.sla	expected a type, found 'X'
+test_unit_parallel_runner_min_direct.sla	expected a type, found 'X'
+test_unit_parallel_runner_multi_fnptr_lane_direct.sla	expected a type, found 'X'
+test_unit_parallel_runner_thread_arc_lane_direct.sla	expected a type, found 'X'
+test_unit_param_field_write.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_pkgjson_codegen.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_plain_struct_array_slot_return_copy.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_process_argv_set_via_ref.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_protocol_json_balance_cleanup.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_ptr_add_macro_output_direct.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_ptr_byte_add_write_slot.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_ptr_int_casts.sla	expected 'X', found string literal
+test_unit_ptr_out_param.sla	opaque structs (struct S;) is not in the sla unit 7 subset
+test_unit_ptr_read_u64_expr.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_ptr_typed_eq.sla	opaque structs (struct S;) is not in the sla unit 7 subset
+test_unit_ptr_value_arg_reuse.sla	expected an expression, found 'X'
+test_unit_r1394_vec_let_alias_live.sla	generic types (GrowVec<...>) is not in the sla unit 7 subset
+test_unit_rc_drop_counts.sla	generic types (Rc<...>) is not in the sla unit 7 subset
+test_unit_rc_dyn_trait.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_reachability_call_mutated_field.sla	array length 'X' is not in the sla unit 7 subset (decimal length 0..8192)
+test_unit_rebind_move_out.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_refcell_owner_release_direct.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_refcell_payload_accounting.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_refcell_struct_payload.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_reg1_dns_client_a.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg1_dns_client_d.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg1_dns_codec_a.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg1_exec_op_stop.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg1_icmp.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg1_ip.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg1_proxy_parse.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg1_time.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_ip_prefix_c.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_ip_prefix_to_string.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_ipv4_classify.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_ipv4_value.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_ipv6_classify.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_ipv6_value.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_jwt_b64.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_jwt_build_token.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_jwt_sign_a.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_jwt_sign_rs256.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_jwt_signing_input.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_jwt_slice_a.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_jwt_slice_b.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_jwt_slice_c1.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_net_env.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_net_sys.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2_proxy.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg2d3_copy_nested_arg.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_reg2d3_mutex_test_body.sla	expected an expression, found 'X'
+test_unit_reg3_proxy_bytes.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_proxy_io.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_proxy_parse.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_args.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_child_props.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_clear_multi.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_client.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_client_empty.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_io.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_parse.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_parse_i64.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_parsectors.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_pipeline.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_pubsub_norm.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_session.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_step.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_value.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_value_child.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_value_child_bulk.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_redis_value_full.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_rel_link.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_vec_packed_core.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg3_vec_rewind.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_num_u32.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_slot_pool.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_smtp_client_empty.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_smtp_extensions.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_smtp_pure.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_smtp_reader.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_smtp_validation.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_sse_slices.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_time_epoch.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_timer.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_url_ops.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_url_parse.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_url_query.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_url_quote.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_url_resolve.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_url_small.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_reg4_url_userinfo.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_repeat_fill_composite.sla	nested array types ([[T; N]; M]) is not in the sla unit 7 subset
+test_unit_repeated_let_branch_local_drop.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_repeated_ptr_byte_at_direct.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_result_entityitem_self_cleanup.sla	generic impls is not in the sla unit 7 subset
+test_unit_sa_aggregate_reassign_move_cleanup.sla	expected a type, found 'X'
+test_unit_sa_borrow_array_call_result_cleanup.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_sa_repeated_addressable_let_shadow.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_sab_borrow_temp_box_field_loop.sla	generic types (Box<...>) is not in the sla unit 7 subset
+test_unit_sab_enum_ctor_field_move.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_sab_index_borrow_handle_binding.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_sab_lit_format_cache.sla	SA referee trap FnSizeLimitExceeded
+test_unit_sab_macro_out_shadowed.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_sab_method_self_borrow_field.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_sab_phi_vec_pod_index_loop.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_sab_ptr_byte_add_inline_arg.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_sab_vec_push_handle_local.sla	generic types (GrowVec<...>) is not in the sla unit 7 subset
+test_unit_sabgaps_macro_callee_deps.sla	call to undefined function 'X' (not defined in this program; sla unit 7 resolves imports sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa)
+test_unit_scalar_param_cleanup_direct.sla	borrow/move self receivers (&self/^self) is not in the sla unit 7 subset
+test_unit_scatter3_alloc_clone_path.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_sched_backoff.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_self_assign_move_out.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_set_keys_result_vec.sla	call to undefined function 'X' (not defined in this program; sla unit 7 resolves imports sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa)
+test_unit_sla_import_wildcard.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_sla_import_wildcard_bare.sla	expected a string path after @import
+test_unit_slice_get_extract_clone.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_slice_iter_aggregate_records.sla	generic types (Slice<...>) is not in the sla unit 7 subset
+test_unit_smart_pointer_deref_reborrow.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_smart_pointer_struct_field_cleanup.sla	generic types (Cell<...>) is not in the sla unit 7 subset
+test_unit_spaceship_cmp.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_stack_alloc_place_value.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_standalone_borrow_pointer_field.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_std_hygiene_future_shims.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_std_hygiene_std_params.sla	generic types (HashMap<...>) is not in the sla unit 7 subset
+test_unit_std_import.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_str_eq_borrow_of_borrow.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_str_view_coerce.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_stream_completion_aggregate_phi_direct.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_string_branch_consume.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_string_vec_drop_stress.sla	expected an expression, found 'X'
+test_unit_struct_update_field_ownership.sla	generic types (Box<...>) is not in the sla unit 7 subset
+test_unit_sublanguage_shader.sla	@sublanguage declarations are not in the sla unit 7 subset
+test_unit_ternary_expr.sla	expected an expression, found 'X'
+test_unit_text_async_defer_copy_capture_retire.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_text_async_join2_prefix_arg_retire.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_text_box_into_raw_send_slot.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_text_box_new_consumed_binding.sla	generic types (Arc<...>) is not in the sla unit 7 subset
+test_unit_text_cast_expr_call_result.sla	expected an expression, found 'X'
+test_unit_text_chan_aggregate_payload_retire.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_text_ctor_cast_payload_retire.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_ctor_payload_binding.sla	cannot infer the error type of Ok(...) in sla unit 14 (annotate the binding, e.g. let r: Result<int, int> = Ok(v);)
+test_unit_text_ctor_payload_place_taint.sla	generic types (Slice<...>) is not in the sla unit 7 subset
+test_unit_text_entry_convert_plain_exit_leak.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_enum_wrap_temp_retire.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_text_expand_recv_temp_release.sla	generic types (Rc<...>) is not in the sla unit 7 subset
+test_unit_text_extract_root_release.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_field_assigned_let.sla	expected a type, found 'X'
+test_unit_text_hashmap_castkey_temp_retire.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_literal_borrow_consume.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_lookup_typed_slot_temp_retire.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_mpsc_channel_destructure_drop.sla	destructuring let patterns is not in the sla unit 7 subset
+test_unit_text_mpsc_channel_pair_projection.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_text_param_shadow.sla	expected a type, found 'X'
+test_unit_text_ptr_param_alias_macro.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_text_recv_expr_ref_retire.sla	expected a type, found 'X'
+test_unit_text_recv_expr_tuple_temp.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_text_replace_src_vecindex_temp_retire.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_select_case_let_aggregate_retire.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_text_select_send_slot_retire.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_text_select_send_step_slot_retire.sla	generic types (Chan<...>) is not in the sla unit 7 subset
+test_unit_text_struct_literal_field_temp.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_text_task_new_future_obj_retire.sla	generic types (Task<...>) is not in the sla unit 7 subset
+test_unit_text_tuple_agg_ident_element.sla	expected a type, found 'X'
+test_unit_text_tuple_cast_element.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_user_macro_agg_local_retire.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_text_user_macro_branch_cond_copy.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_text_user_macro_eval_arg_retire.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_variadic_promote_call_expr.sla	expected an expression, found 'X'
+test_unit_text_variadic_promote_temp_retire.sla	expected 'X', found string literal
+test_unit_text_vecdeque_castindex_temp_retire.sla	generic types (VecDeque<...>) is not in the sla unit 7 subset
+test_unit_text_vecdeque_struct_temp_retire.sla	generic types (VecDeque<...>) is not in the sla unit 7 subset
+test_unit_text_vecindex_assign_pod_temp_retire.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_vecindex_assign_record_temp_retire.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_vecindex_assign_temp_retire.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_text_vecindex_fieldassign_temp_retire.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_thread_closure_direct_call_merge_direct.sla	expected a type, found 'X'
+test_unit_thread_spawn_inline_clone.sla	generic types (Arc<...>) is not in the sla unit 7 subset
+test_unit_thread_spawn_no_thread_import.sla	'X' cannot be resolved: type 'X' is not declared in this program (module and std associated functions are outside sla unit 7)
+test_unit_time_sleep_fallible_direct.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_trait_static_dispatch.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_tsconfig_buffer_cleanup.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_tuples.sla	tuple expressions is not in the sla unit 7 subset
+test_unit_type_alias_flattening.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_typed_macro_params.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_unary_minus_precedence.sla	let 'X' annotated f32 but value has type f64
+test_unit_unsigned_binary_ops.sla	unsigned zero comparison is always false in sla unit 18 (an unsigned value is never negative; compare against a nonzero bound or use == 0)
+test_unit_user_macro_direct.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_ext_borrow_auto.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_ext_borrow_explicit.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_ext_cross_file.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_ext_enum.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_ext_own_struct.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_ext_plain_fn.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_ext_primitive.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_ext_priority.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_ext_pub_cross_file.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_ext_scoped.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_ext_std_vec.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_using_static_extension.sla	'X' declarations are not in the sla unit 7 subset
+test_unit_var_comprehensive.sla	expected an expression, found 'X'
+test_unit_var_phase1.sla	expected an expression, found 'X'
+test_unit_var_slot_value_read.sla	expected an expression, found 'X'
+test_unit_variadic_define.sla	expected 'X', found string literal
+test_unit_variadic_extern_call.sla	expected 'X', found string literal
+test_unit_variadic_fnptr.sla	expected 'X', found string literal
+test_unit_variadic_fnptr_combined.sla	expected 'X', found string literal
+test_unit_variadic_fnptr_fp.sla	expected 'X', found string literal
+test_unit_vec_compact_slots.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_vec_field_arg_clone_direct.sla	expected a type, found 'X'
+test_unit_vec_index_assign.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_vec_index_assign_copy_struct.sla	@derive declarations are not in the sla unit 7 subset
+test_unit_vec_index_field_assign.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_vec_push_call_result_struct.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_vec_push_fastpath.sla	FileNotFound: import "X" does not resolve to a file (searched upward)
+test_unit_vec_push_pod_struct_return_direct.sla	expected a type, found 'X'
+test_unit_vecdeque_struct_elements.sla	generic types (VecDeque<...>) is not in the sla unit 7 subset
+test_unit_view_args_copy_read_borrow_expr.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_view_args_copy_read_disjoint_root.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_view_args_copy_read_extern.sla	expected 'X', found string literal
+test_unit_view_args_copy_read_locals_first.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_view_args_copy_read_param_forward.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_view_types_stage1.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_vlq_writer_reader_boundaries.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_void_tail_return.sla	borrow types (&T) is not in the sla unit 7 subset
+test_unit_while_byte_match_direct.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_wrap_assert_smoke.sla	expected 'X', found 'X'
+test_unit_wrap_base64_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_compress_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_crypto_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_dtls_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_env_smoke.sla	borrow parameters (&name) is not in the sla unit 7 subset
+test_unit_wrap_fd_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_fmt_smoke.sla	type 'X' is not declared in this program (sla unit 13 types are integer/bool/void, fixed arrays, Vec<T>, Option<T>, generic struct applications, and declared st
+test_unit_wrap_fs_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_globals_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_growvec_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_http2_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_http_client_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_http_cookie_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_http_server_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_identity_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_io_smoke.sla	expected 'X', found 'X'
+test_unit_wrap_json_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_math_smoke.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_wrap_modstate_smoke.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_wrap_multipart_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_mysql_client_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_net_info_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_net_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_netx_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_num_smoke.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_wrap_postgres_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_print_smoke.sla	call to undefined function 'X' (not defined in this program; sla unit 7 resolves imports sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa)
+test_unit_wrap_process_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_quic_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_regex_smoke.sla	borrow parameters (&name) is not in the sla unit 7 subset
+test_unit_wrap_ssh_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_string_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_task_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_term_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_thread_local_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_thread_smoke.sla	borrow parameters (&name) is not in the sla unit 7 subset
+test_unit_wrap_time_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_tls_client_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_tls_server_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_toml_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_tree_sitter_lifecycle.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_tree_sitter_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_ts_host_smoke.sla	import "X" is not resolved in sla unit 7 (resolved imports: sa_std/fmt.sai, sa_std/io/print.sai, sa_std/string.sa, sa_std/string_format.sa, sa_std/core/slice.sa
+test_unit_wrap_ts_unicode_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_ws_client_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset
+test_unit_wrap_yaml_smoke.sla	borrow expressions (&x) is not in the sla unit 7 subset

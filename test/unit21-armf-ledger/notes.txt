@@ -1,0 +1,23 @@
+# sla unit21 Arm F ledger notes (muse 63543, import52 S1+S1b)
+# Sentinel: task112_regression/hollow_body_sentinel.sla (F3, rc=1)
+#   Verdict: sentinel-fails-as-designed (unchanged from unit20).
+#   rc!=0 proves the body survived compilation. Never a
+#   differential failure. Pinned: rc==1 with FAILED marker.
+# Unit21 S1+S1b reconciliation vs unit20 slice-D ledger (1118 files):
+#   F1 196/196 reject-ok (the 9 import-family referee rejects
+#   still reject, incl. neg_file_not_found_a/b now loud
+#   FileNotFound from the real import loader);
+#   F2 pass 156->163, reject 603->596;
+#   F3 pass 30, reject 99 unchanged; DEFERRED 33 unchanged.
+#   7 verdict flips reject->pass, 0 regressions:
+#   import loader (S1): test_unit_import_single_import_chain,
+#   test_unit_import_transitive_type_surface, test_unit_sla_import,
+#   test_unit_sla_import_nested_contract,
+#   test_unit_sla_import_sa_std_output_path;
+#   aggregate fixed arrays (S1b):
+#   test_unit_array_struct_field_cleanup,
+#   test_unit_def_batch1_r4_array_elem_transfer.
+#   Remaining import52 target: S1c overload resolution
+#   (test_unit_overload_imported et al. still duplicate-function
+#   rejects), S2 sla_std/wrap smoke, S3 pkgjson/imported macros,
+#   S4 sa_std surfaces by family.

@@ -288,7 +288,9 @@ let first_non_ws text =
 let is_import_line text =
   (* allocation-free form of trim(strip_comment) prefix test:
      a comment cannot precede the @import token on a line that
-     starts with it, so the prefix check alone is equivalent *)
+     starts with it, so the prefix check alone is equivalent.
+     Word boundary: a definition named [@imported_foo] is not an
+     import line (the referee SLA corpus defines such names). *)
   let n = String.length text in
   let i = ref 0 in
   while !i < n
@@ -301,6 +303,10 @@ let is_import_line text =
   && text.[!i] = '@' && text.[!i + 1] = 'i' && text.[!i + 2] = 'm'
   && text.[!i + 3] = 'p' && text.[!i + 4] = 'o' && text.[!i + 5] = 'r'
   && text.[!i + 6] = 't'
+  && (n - !i = 7
+      || (match text.[!i + 7] with
+          | ' ' | '\t' | '"' | '\r' | '\n' -> true
+          | _ -> false))
 
 let parse_import_path text ~file ~lineno =
   let t = Util.strip_comment_trim text in

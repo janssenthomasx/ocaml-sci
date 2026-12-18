@@ -1,4 +1,4 @@
-val compile_to_sa : string -> string
+val compile_to_sa : ?filename:string -> string -> string
 
 val compile_and_verify :
   ?filename:string -> string -> Syntax.module_

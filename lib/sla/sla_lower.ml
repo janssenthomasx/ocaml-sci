@@ -263,7 +263,7 @@ let coll_key_name = function
 let rec ty_name = function
   | Prim t -> prim_name t
   | Raw_ptr -> "ptr"
-  | Array_ty (elem, n) -> Printf.sprintf "[%s; %d]" (prim_name elem) n
+  | Array_ty (elem, n) -> Printf.sprintf "[%s; %d]" (ty_name elem) n
   | Struct_ty name -> name
   | Enum_ty name -> name
   | Vec_ty elem -> Printf.sprintf "Vec<%s>" (ty_name elem)
@@ -342,6 +342,33 @@ let elem_stride elem =
   | Sa_types.Ptr -> 16
   | _ -> 8
 
+(* Array element types since unit 21 slice S1b: the primitive
+   elements above plus declared struct/enum elements (the
+   import52 chain fixture's [[ChainEntry; 4]]).  Vec, raw-ptr,
+   nested-array and collection elements stay loud rejections. *)
+let check_array_elem_ty span elem =
+  match elem with
+  | Prim t -> check_array_elem span t
+  | Struct_ty _ | Enum_ty _ -> ()
+  | Array_ty _ ->
+      err span "nested arrays are not in the sla unit 7 subset"
+  | Vec_ty _ ->
+      err span
+        "arrays of Vec are not in the sla unit 21 subset (Vec          elements in a fixed array are a later slice)"
+  | Raw_ptr ->
+      err span
+        "arrays of raw ptr are not in the sla unit 21 subset          (raw ptr elements are a later slice)"
+  | Map_ty _ | Set_ty _ ->
+      err span "arrays of maps/sets are not in the sla unit 21 subset"
+  | Closure_ty _ ->
+      err span
+        "arrays of closures are not in the sla unit 12 subset          (closures cannot be stored)"
+  | Iter_ty _ ->
+      err span
+        "arrays of iterators are not in the sla unit 20 subset          (iterators cannot be stored)"
+  | Ty_var _ | Generic_ty _ ->
+      err span "internal: generic type was not monomorphized"
+
 (* ---- aggregate layouts (unit 7) ----
 
    Field sizes: integer/bool fields take their width, a string
@@ -378,10 +405,12 @@ let scalar_size_align span ty : int * int =
               later unit)"
              (prim_name t))
   | Raw_ptr -> (8, 8) (* unit 20 slice B: a raw ptr field is one address *)
-  | Array_ty (elem, n) ->
+  | Array_ty (Prim elem, n) ->
       check_array_elem span elem;
       (n * elem_stride elem,
        if elem = Sa_types.Ptr then 8 else elem_stride elem)
+  | Array_ty _ ->
+      err span "internal: scalar_size_align on an aggregate-element array"
   | Vec_ty _ -> (24, 8) (* unit 19: a Vec field is its 24-byte home *)
   | Map_ty _ | Set_ty _ ->
       err span
@@ -472,7 +501,14 @@ let build_layouts (prog : program) :
   in
   let rec size_align visiting span ty =
     match ty with
-    | Prim _ | Raw_ptr | Array_ty _ -> scalar_size_align span ty
+    | Array_ty (elem, n) ->
+        (match elem with
+         | Prim _ -> scalar_size_align span ty
+         | Struct_ty _ | Enum_ty _ ->
+             let (esize, ealign) = size_align visiting span elem in
+             (n * align_up esize ealign, ealign)
+         | _ -> check_array_elem_ty span elem; (0, 8))
+    | Prim _ | Raw_ptr -> scalar_size_align span ty
     | Struct_ty name ->
         let sl = compute_struct visiting span name in
         (sl.sl_size, 8)
@@ -1164,7 +1200,7 @@ let build_consts ctx (prog : program) =
                        unit 9 subset (integer/bool/string/float \
                        consts)"
                       (prim_name t))
-             | Array_ty (elem, n) ->
+             | Array_ty (Prim elem, n) ->
                  check_array_elem cd.cspan elem;
                  let eval_elem (el : expr) : const_scalar =
                    if is_integer_ty elem then
@@ -1271,7 +1307,7 @@ let const_operand ctx _span _name (cv : const_value) : operand * ty =
          value semantics and the const itself stays
          immutable (writes go to the copy, never back). *)
       (match cv.cv_ty with
-       | Array_ty (elem, n) ->
+       | Array_ty (Prim elem, n) ->
            let home = fresh_reg ctx in
            emit ctx
              (Printf.sprintf "%s = stack_alloc %d" home
@@ -1580,7 +1616,7 @@ and ty_is_owned ctx span visiting ty =
                   ty_is_owned ctx span (name :: visiting) fty)
                fields)
           el.el_variants
-  | Array_ty (elem, _) -> ty_is_owned ctx span visiting (Prim elem)
+  | Array_ty (elem, _) -> ty_is_owned ctx span visiting elem
   | _ -> false
 
 and check_place_read ctx span place =
@@ -1993,28 +2029,34 @@ and static_ty ctx env (e : expr) : ty option =
        | [] -> None
        | first :: _ ->
            (match static_ty ctx env first with
-            | Some (Prim elem) -> Some (Array_ty (elem, List.length elems))
+            | Some (Prim elem) ->
+                Some (Array_ty (Prim elem, List.length elems))
             | Some Raw_ptr ->
                 (* unit 20: a raw-ptr element infers a string
                    ([ptr]) array, the pair-slot array form. *)
-                Some (Array_ty (Sa_types.Ptr, List.length elems))
+                Some (Array_ty (Prim Sa_types.Ptr, List.length elems))
+            | Some ((Struct_ty _ | Enum_ty _) as elem) ->
+                Some (Array_ty (elem, List.length elems))
             | None ->
                 (match first.edesc with
-                 | Int_lit _ -> Some (Array_ty (Sa_types.I64, List.length elems))
+                 | Int_lit _ ->
+                     Some (Array_ty (Prim Sa_types.I64, List.length elems))
                  | _ -> None)
             | _ -> None))
   | Array_repeat (v, n) ->
       (match static_ty ctx env v with
-       | Some (Prim elem) -> Some (Array_ty (elem, n))
-       | Some Raw_ptr -> Some (Array_ty (Sa_types.Ptr, n))
+       | Some (Prim elem) -> Some (Array_ty (Prim elem, n))
+       | Some Raw_ptr -> Some (Array_ty (Prim Sa_types.Ptr, n))
+       | Some ((Struct_ty _ | Enum_ty _) as elem) ->
+           Some (Array_ty (elem, n))
        | None ->
            (match v.edesc with
-            | Int_lit _ -> Some (Array_ty (Sa_types.I64, n))
+            | Int_lit _ -> Some (Array_ty (Prim Sa_types.I64, n))
             | _ -> None)
        | _ -> None)
   | Index (target, _) ->
       (match static_ty ctx env target with
-       | Some (Array_ty (elem, _)) -> Some (Prim elem)
+       | Some (Array_ty (elem, _)) -> Some elem
        | Some (Vec_ty elem) -> Some elem
        | _ -> None)
   | Struct_lit (name, _, _) -> Some (Struct_ty name)
@@ -2242,8 +2284,7 @@ let rec lower_expr ctx env ~expected (e : expr) : operand * ty =
                 err e.espan
                   (Printf.sprintf "undefined variable '%s'" name)))
   | Array_lit elems -> lower_array_lit ctx env ~expected e elems
-  | Array_repeat (v, n) ->
-      lower_array_lit ctx env ~expected e (List.init n (fun _ -> v))
+  | Array_repeat (v, n) -> lower_array_repeat ctx env ~expected e v n
   | Index (target, idx) -> lower_index_read ctx env e target idx
   | Call (name, args) -> lower_call ctx env ~expected e name args
   | Binary (op, a, b) -> lower_binary ctx env ~expected e op a b
@@ -2573,15 +2614,25 @@ and string_operand ctx env (e : expr) : string * string =
    Array [==]/[!=] is home-pointer identity (demo
    167_arr_identity). *)
 
-and array_home ctx elem n =
+and array_elem_stride ctx span elem =
+  match elem with
+  | Prim t -> elem_stride t
+  | Struct_ty name -> align_up (struct_layout ctx span name).sl_size 8
+  | Enum_ty name -> align_up (enum_layout ctx span name).el_size 8
+  | _ ->
+      check_array_elem_ty span elem;
+      err span "internal: array stride of a rejected element type"
+
+and array_home ctx span elem n =
   let home = fresh_reg ctx in
   emit ctx
-    (Printf.sprintf "%s = stack_alloc %d" home (max 1 (n * elem_stride elem)));
+    (Printf.sprintf "%s = stack_alloc %d" home
+       (max 1 (n * array_elem_stride ctx span elem)));
   home
 
 and store_elem ctx span home elem i (opnd : operand) =
   match elem with
-  | Sa_types.Ptr ->
+  | Prim Sa_types.Ptr ->
       (* String element: store the ptr+len pair; a frame-local
          buffer is copied to the heap first, like a string
          field store, so an escaping array cannot dangle. *)
@@ -2604,27 +2655,33 @@ and store_elem ctx span home elem i (opnd : operand) =
       in
       emit ctx
         (Printf.sprintf "store %s+%d, %s as ptr" home
-           (i * elem_stride elem) text);
+           (i * elem_stride Sa_types.Ptr) text);
       emit ctx
         (Printf.sprintf "store %s+%d, %s as u64" home
-           (i * elem_stride elem + 8) len_text)
-  | _ ->
-      let v = wrap ctx span opnd elem in
+           (i * elem_stride Sa_types.Ptr + 8) len_text)
+  | Prim t ->
+      let v = wrap ctx span opnd t in
       emit ctx
-        (Printf.sprintf "store %s+%d, %s as %s" home (i * elem_stride elem)
-           (operand_text v) (prim_name elem))
+        (Printf.sprintf "store %s+%d, %s as %s" home (i * elem_stride t)
+           (operand_text v) (prim_name t))
+  | _ -> err span "internal: store_elem on an aggregate element"
 
 and load_elem ctx home elem i =
+  let t =
+    match elem with
+    | Prim t -> t
+    | _ -> err Sla_error.dummy_span "internal: load_elem on an aggregate element"
+  in
   let r = fresh_reg ctx in
   emit ctx
-    (Printf.sprintf "%s = load %s+%d as %s" r home (i * elem_stride elem)
-       (prim_name elem));
-  (match elem with
+    (Printf.sprintf "%s = load %s+%d as %s" r home (i * elem_stride t)
+       (prim_name t));
+  (match t with
    | Sa_types.Ptr ->
        let l = fresh_reg ctx in
        emit ctx
          (Printf.sprintf "%s = load %s+%d as u64" l home
-            (i * elem_stride elem + 8));
+            (i * elem_stride t + 8));
        Hashtbl.replace ctx.str_lens r l;
        (* Stored string elements are durable by construction
           (consts, or heap-copied at store time). *)
@@ -2634,10 +2691,25 @@ and load_elem ctx home elem i =
 
 (* Copy [n] elements from [src] home to [dst] home. *)
 and array_copy ctx span dst src elem n =
-  for i = 0 to n - 1 do
-    let r = load_elem ctx src elem i in
-    store_elem ctx span dst elem i (Reg r)
-  done
+  match elem with
+  | Prim _ ->
+      for i = 0 to n - 1 do
+        let r = load_elem ctx src elem i in
+        store_elem ctx span dst elem i (Reg r)
+      done
+  | Struct_ty _ | Enum_ty _ ->
+      let stride = array_elem_stride ctx span elem in
+      for i = 0 to n - 1 do
+        let off = i * stride in
+        let d = addr_of ctx dst off in
+        let s = addr_of ctx src off in
+        copy_aggregate ctx span d s elem;
+        if off <> 0 then begin
+          emit ctx (Printf.sprintf "!%s" s);
+          emit ctx (Printf.sprintf "!%s" d)
+        end
+      done
+  | _ -> check_array_elem_ty span elem
 
 (* Element type for an array literal: the expected array type
    wins; otherwise infer from the elements (integer literals
@@ -2651,7 +2723,7 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
           (Printf.sprintf
              "array literal has %d element(s) but the expected type is %s"
              (List.length elems) (ty_name (Array_ty (elem, m))));
-      check_array_elem e.espan elem;
+      check_array_elem_ty e.espan elem;
       elem
   | _ ->
       (match elems with
@@ -2661,25 +2733,27 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
               in sla unit 7 (annotate it, e.g. let a: [int; 0] = [];)"
        | first :: _ ->
            (match static_ty ctx env first with
-            | Some (Prim elem) ->
-                check_array_elem e.espan elem;
-                elem
+            | Some (Prim t) ->
+                check_array_elem e.espan t;
+                Prim t
             | Some Raw_ptr ->
                 (* unit 20: raw-ptr elements infer the string
                    ([ptr]) pair-slot array form. *)
-                Sa_types.Ptr
+                Prim Sa_types.Ptr
+            | Some ((Struct_ty _ | Enum_ty _) as elem) -> elem
             | Some (Array_ty _) ->
                 err e.espan
                   "nested arrays are not in the sla unit 7 subset"
             | Some ty ->
                 err e.espan
                   (Printf.sprintf
-                     "arrays of '%s' are not in the sla unit 7 \
-                      subset (integer/bool elements only)"
+                     "arrays of '%s' are not in the sla unit 21 \
+                      subset (integer/bool/float/string and \
+                      declared struct/enum elements only)"
                      (ty_name ty))
             | None ->
                 (match first.edesc with
-                 | Int_lit _ -> Sa_types.I64
+                 | Int_lit _ -> Prim Sa_types.I64
                  | Array_lit _ | Array_repeat _ ->
                      err e.espan
                        "nested arrays are not in the sla unit 7 subset"
@@ -2691,42 +2765,97 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
 and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
   let elem = array_lit_elem ctx env ~expected e elems in
   let n = List.length elems in
-  let home = array_home ctx elem n in
+  let home = array_home ctx e.espan elem n in
   List.iteri
     (fun i el ->
-       let (opnd, ty) = lower_expr ctx env ~expected:(Some (Prim elem)) el in
-       let opnd =
-         match ty with
-         | Prim pf when is_integer_ty pf && is_integer_ty elem ->
-             convert ctx el.espan opnd pf elem
-         | Prim pf when pf = elem -> opnd
-         | Raw_ptr when elem = Sa_types.Ptr ->
-             (* unit 20: a raw ptr stored into a string ([ptr])
-                array slot materialises as the ptr+len pair,
-                reading the raw ptr as a C string (known length
-                wins, otherwise a NUL scan), like [string_operand]
-                on a raw ptr. *)
-             let text = operand_text opnd in
-             (match Hashtbl.find_opt ctx.str_lens text with
-              | Some _ -> ()
-              | None ->
-                  let (base, mat) = ptr_reg_of ctx opnd in
-                  let l = cstr_len_reg ctx base in
-                  if mat then emit ctx (Printf.sprintf "!%s" base);
-                  Hashtbl.replace ctx.str_lens text l);
-             opnd
-         | _ ->
+       match elem with
+       | Prim p ->
+           let (opnd, ty) =
+             lower_expr ctx env ~expected:(Some (Prim p)) el
+           in
+           let opnd =
+             match ty with
+             | Prim pf when is_integer_ty pf && is_integer_ty p ->
+                 convert ctx el.espan opnd pf p
+             | Prim pf when pf = p -> opnd
+             | Raw_ptr when p = Sa_types.Ptr ->
+                 (* unit 20: a raw ptr stored into a string ([ptr])
+                    array slot materialises as the ptr+len pair,
+                    reading the raw ptr as a C string (known length
+                    wins, otherwise a NUL scan), like [string_operand]
+                    on a raw ptr. *)
+                 let text = operand_text opnd in
+                 (match Hashtbl.find_opt ctx.str_lens text with
+                  | Some _ -> ()
+                  | None ->
+                      let (base, mat) = ptr_reg_of ctx opnd in
+                      let l = cstr_len_reg ctx base in
+                      if mat then emit ctx (Printf.sprintf "!%s" base);
+                      Hashtbl.replace ctx.str_lens text l);
+                 opnd
+             | _ ->
+                 err el.espan
+                   (Printf.sprintf
+                      "array element has type %s, expected %s" (ty_name ty)
+                      (prim_name p))
+           in
+           store_elem ctx el.espan home elem i opnd
+       | Struct_ty _ | Enum_ty _ ->
+           let (src, sty) = aggregate_home ctx env el in
+           if sty <> elem then
              err el.espan
                (Printf.sprintf
-                  "array element has type %s, expected %s" (ty_name ty)
-                  (prim_name elem))
-       in
-       store_elem ctx el.espan home elem i opnd)
+                  "array element has type %s, expected %s" (ty_name sty)
+                  (ty_name elem));
+           let off = i * array_elem_stride ctx el.espan elem in
+           let d = addr_of ctx home off in
+           copy_aggregate ctx el.espan d src elem;
+           if off <> 0 then emit ctx (Printf.sprintf "!%s" d);
+           consume_place_expr ctx env el
+             "by the array literal element fill"
+             ~record_loop_ident:true
+       | _ -> check_array_elem_ty el.espan elem)
     elems;
   (Reg home, Array_ty (elem, n))
 
+(* [[v; N]]: a primitive value repeats through the literal
+   path; an aggregate value is materialised once and deep-copied
+   into every slot, so an owned element (a struct holding a
+   Vec) is never aliased between slots and a moved binding is
+   consumed once, not [N] times. *)
+and lower_array_repeat ctx env ~expected (e : expr) v n : operand * ty =
+  match static_ty ctx env v with
+  | Some ((Struct_ty _ | Enum_ty _) as elem) ->
+      (match expected with
+       | Some (Array_ty (eelem, m)) ->
+           if eelem <> elem || m <> n then
+             err e.espan
+               (Printf.sprintf
+                  "array repeat has type %s, expected %s"
+                  (ty_name (Array_ty (elem, n)))
+                  (ty_name (Array_ty (eelem, m))))
+       | _ -> ());
+      let (src, sty) = aggregate_home ctx env v in
+      if sty <> elem then
+        err v.espan
+          (Printf.sprintf
+             "array element has type %s, expected %s" (ty_name sty)
+             (ty_name elem));
+      let home = array_home ctx e.espan elem n in
+      let stride = array_elem_stride ctx e.espan elem in
+      for i = 0 to n - 1 do
+        let off = i * stride in
+        let d = addr_of ctx home off in
+        copy_aggregate ctx v.espan d src elem;
+        if off <> 0 then emit ctx (Printf.sprintf "!%s" d)
+      done;
+      consume_place_expr ctx env v "by the array repeat element fill"
+        ~record_loop_ident:true;
+      (Reg home, Array_ty (elem, n))
+  | _ -> lower_array_lit ctx env ~expected e (List.init n (fun _ -> v))
+
 (* Lower an array-valued expression to its home register. *)
-and lower_array_value ctx env (e : expr) : string * Sa_types.prim_type * int =
+and lower_array_value ctx env (e : expr) : string * ty * int =
   match e.edesc with
   | Ident name ->
       (match List.assoc_opt name env with
@@ -2827,10 +2956,66 @@ and index_addr ctx env (_e : expr) home elem n idx =
   let off = fresh_reg ctx in
   emit ctx
     (Printf.sprintf "%s = mul %s, %d" off (operand_text ix)
-       (elem_stride elem));
+       (array_elem_stride ctx idx.espan elem));
   let ptr = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = ptr_add %s, %s" ptr home off);
   (ptr, l_miss)
+
+(* Element home of an aggregate array index (value read): a
+   fresh zeroed home that the in-bounds branch copies the
+   element into, so an out-of-bounds read yields the zero
+   aggregate, the aggregate form of the fixed-array read-zero
+   rule (137_oob_zero).  The result is a copy, like every
+   aggregate value read; place writes and method receivers use
+   [array_elem_ptr] instead. *)
+and array_elem_home ctx env (e : expr) : string * ty =
+  match e.edesc with
+  | Index (target, idx) ->
+      let (home, elem, n) = lower_array_value ctx env target in
+      (match elem with
+       | Struct_ty _ | Enum_ty _ -> ()
+       | _ -> err e.espan "internal: array element home of a non-aggregate element");
+      let size = aggregate_size ctx e.espan elem in
+      let result = aggregate_alloc ctx size in
+      let rec zero_go off =
+        if off + 8 <= size then begin
+          emit ctx (Printf.sprintf "store %s+%d, 0 as u64" result off);
+          zero_go (off + 8)
+        end else if off < size then begin
+          emit ctx (Printf.sprintf "store %s+%d, 0 as u8" result off);
+          zero_go (off + 1)
+        end
+      in
+      zero_go 0;
+      let (ptr, l_miss) = index_addr ctx env e home elem n idx in
+      copy_aggregate ctx e.espan result ptr elem;
+      let l_end = fresh_label ctx "AIDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      emit_label ctx l_end;
+      (result, elem)
+  | _ -> err e.espan "internal: array element home of a non-index"
+
+(* Element address of an aggregate array index for a method
+   receiver: aliases the element slot so receiver mutation
+   lands in the array, bounds-checked with the Vec element
+   home's panic(32) on a miss (a receiver is a write-flavoured
+   use, not a read-zero value). *)
+and array_elem_ptr ctx env (e : expr) : string * ty =
+  match e.edesc with
+  | Index (target, idx) ->
+      let (home, elem, n) = lower_array_value ctx env target in
+      (match elem with
+       | Struct_ty _ | Enum_ty _ -> ()
+       | _ -> err e.espan "internal: array element ptr of a non-aggregate element");
+      let (ptr, l_miss) = index_addr ctx env e home elem n idx in
+      let l_end = fresh_label ctx "AIDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      (ptr, elem)
+  | _ -> err e.espan "internal: array element ptr of a non-index"
 
 and lower_index_read ctx env (e : expr) target idx : operand * ty =
   match static_ty ctx env target with
@@ -2840,8 +3025,18 @@ and lower_index_read ctx env (e : expr) target idx : operand * ty =
         "indexing a map or set is not in the sla unit 10 \
          subset (use m.get(k).copied().unwrap_or_default() or \
          .unwrap_or(v))"
+  | Some (Array_ty ((Struct_ty _ | Enum_ty _) as elem, _)) ->
+      let (ptr, _elem) = array_elem_home ctx env e in
+      (Reg ptr, elem)
   | _ ->
       let (home, elem, n) = lower_array_value ctx env target in
+      let elem =
+        match elem with
+        | Prim t -> t
+        | _ ->
+            err e.espan
+              "internal: aggregate array read reached the scalar path"
+      in
       let result = fresh_reg ctx in
       emit ctx
         (Printf.sprintf "%s = %s as %s" result (zero_text elem)
@@ -2857,7 +3052,7 @@ and lower_index_read ctx env (e : expr) target idx : operand * ty =
             Some lr
         | _ -> None
       in
-      let (ptr, l_miss) = index_addr ctx env e home elem n idx in
+      let (ptr, l_miss) = index_addr ctx env e home (Prim elem) n idx in
       let v = fresh_reg ctx in
       emit ctx
         (Printf.sprintf "%s = load %s+0 as %s" v ptr (prim_name elem));
@@ -5022,6 +5217,11 @@ and copy_aggregate ctx span dst src ty =
    already correct as byte copies.  Enum payloads dispatch on
    the tag: only the active variant's fields are fixed up. *)
 and deep_fixup ctx span dst src ty =
+  let rec ty_needs_fixup = function
+    | Vec_ty _ | Struct_ty _ | Enum_ty _ -> true
+    | Array_ty (elem, _) -> ty_needs_fixup elem
+    | _ -> false
+  in
   let fixup_fields fields =
     List.iter
       (fun (_, fty, off) ->
@@ -5045,16 +5245,30 @@ and deep_fixup ctx span dst src ty =
              deep_fixup ctx span da sa fty;
              release sa;
              release da
+         | Array_ty (elem, n) when ty_needs_fixup elem ->
+             (* Aggregate-element array (unit 21 S1b): the byte
+                copy already landed; fix up each element's owned
+                fields in place. *)
+             let stride = array_elem_stride ctx span elem in
+             for i = 0 to n - 1 do
+               let eoff = off + i * stride in
+               let da = addr_of ctx dst eoff in
+               let sa = addr_of ctx src eoff in
+               (match elem with
+                | Vec_ty velem -> vec_copy_into ctx span da sa velem
+                | Struct_ty _ | Enum_ty _ ->
+                    deep_fixup ctx span da sa elem
+                | _ -> ());
+               if eoff <> 0 then begin
+                 emit ctx (Printf.sprintf "!%s" sa);
+                 emit ctx (Printf.sprintf "!%s" da)
+               end
+             done
          | _ -> ())
       fields
   in
   let needs_fixup fields =
-    List.exists
-      (fun (_, fty, _) ->
-         match fty with
-         | Vec_ty _ | Struct_ty _ | Enum_ty _ -> true
-         | _ -> false)
-      fields
+    List.exists (fun (_, fty, _) -> ty_needs_fixup fty) fields
   in
   match ty with
   | Struct_ty name ->
@@ -5156,8 +5370,16 @@ and aggregate_home ctx env (e : expr) : string * ty =
   | Index _ ->
       (match static_ty ctx env e with
        | Some ((Struct_ty _ | Enum_ty _) as elem) ->
-           let (ptr, _elem) = vec_elem_home ctx env e in
-           (ptr, elem)
+           (match e.edesc with
+            | Index (target, _) ->
+                (match static_ty ctx env target with
+                 | Some (Array_ty _) ->
+                     let (ptr, _elem) = array_elem_home ctx env e in
+                     (ptr, elem)
+                 | _ ->
+                     let (ptr, _elem) = vec_elem_home ctx env e in
+                     (ptr, elem))
+            | _ -> err e.espan "internal: aggregate home of a non-index")
        | _ ->
            err e.espan
              "expected a struct/enum value (a variable, \
@@ -5468,7 +5690,7 @@ and lower_arg ctx env (p : param) arg : string list =
   | Ty_var _ | Generic_ty _ -> err arg.espan "internal: generic type was not monomorphized"
   | Array_ty (elem, n) ->
       let (home, aelem, an) = lower_array_value ctx env arg in
-      if aelem <> elem || an <> n then
+      if Array_ty (aelem, an) <> Array_ty (elem, n) then
         err arg.espan
           (Printf.sprintf
              "argument for '%s' has type %s, expected %s" p.pname
@@ -5561,7 +5783,7 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
     | Struct_ty _ | Enum_ty _ ->
         Some (aggregate_alloc ctx (aggregate_size ctx e.espan f.ret_ty))
     | Vec_ty _ -> Some (vec_home_alloc ctx)
-    | Array_ty (elem, n) -> Some (array_home ctx elem n)
+    | Array_ty (elem, n) -> Some (array_home ctx e.espan elem n)
     | Prim Sa_types.Ptr ->
         (* String returns travel through a caller-allocated
            (ptr, len) pair home passed first, like aggregate
@@ -5806,7 +6028,7 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
         ("__sla_opt_default", (h, payload, true)) :: env
     | Array_ty (elem, n) ->
         let (h, selem, sn) = lower_array_value ctx env d in
-        if selem <> elem || sn <> n then
+        if Array_ty (selem, sn) <> Array_ty (elem, n) then
           err d.espan
             (Printf.sprintf
                "unwrap_or default has type %s, expected %s"
@@ -6132,7 +6354,7 @@ and lower_result_method ctx env (e : expr) recv tname (ok_ty, _err_ty)
         ("__sla_res_default", (h, ok_ty, true)) :: env
     | Array_ty (elem, n) ->
         let (h, selem, sn) = lower_array_value ctx env d in
-        if selem <> elem || sn <> n then
+        if Array_ty (selem, sn) <> Array_ty (elem, n) then
           err d.espan
             (Printf.sprintf
                "unwrap_or default has type %s, expected %s"
@@ -6518,7 +6740,14 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                  receiver; call it as %s::%s(...)"
                 tname mname tname mname)
        | Some (f, true) ->
-           let (home, _rty) = aggregate_home ctx env recv in
+           let (home, _rty) =
+             match recv.edesc with
+             | Index (target, _) ->
+                 (match static_ty ctx env target with
+                  | Some (Array_ty _) -> array_elem_ptr ctx env recv
+                  | _ -> aggregate_home ctx env recv)
+             | _ -> aggregate_home ctx env recv
+           in
            lower_user_call ctx env e f args (Some home))
   | Some ty ->
       err e.espan
@@ -7459,7 +7688,7 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
          with equal contents false. *)
       let (ha, ea, na) = lower_array_value ctx env a in
       let (hb, eb, nb) = lower_array_value ctx env b in
-      if ea <> eb || na <> nb then
+      if Array_ty (ea, na) <> Array_ty (eb, nb) then
         err e.espan
           (Printf.sprintf
              "cannot compare %s with %s" (ty_name (Array_ty (ea, na)))
@@ -7911,8 +8140,8 @@ and make_result_slot ctx span result_ty string_buf_size =
         (Printf.sprintf "%s = %s as %s" r (zero_text t) (prim_name t));
       `Scalar (r, t)
   | Array_ty (elem, n) ->
-      check_array_elem span elem;
-      `Array (array_home ctx elem n, elem, n)
+      check_array_elem_ty span elem;
+      `Array (array_home ctx span elem n, elem, n)
   | Struct_ty _ | Enum_ty _ ->
       `Agg (aggregate_alloc ctx (aggregate_size ctx span result_ty),
             result_ty)
@@ -8133,7 +8362,7 @@ and lower_block_into ctx env (b : block) result =
       emit ctx (Printf.sprintf "%s = %s as u64" len_slot len_text)
   | Some t, `Array (home, elem, n) ->
       let (src, selem, sn) = lower_array_value ctx env' t in
-      if selem <> elem || sn <> n then
+      if Array_ty (selem, sn) <> Array_ty (elem, n) then
         err t.espan
           (Printf.sprintf
              "branch tail has type %s, expected %s"
@@ -8320,7 +8549,7 @@ and bind_payload_field ctx env span home fty off bname =
         (Printf.sprintf "%s = load %s+%d as ptr" r home off);
       (bname, (r, Raw_ptr, false)) :: env
   | Array_ty (elem, n) ->
-      let dst = array_home ctx elem n in
+      let dst = array_home ctx span elem n in
       array_copy ctx span dst (addr_of ctx home off) elem n;
       (bname, (dst, fty, true)) :: env
   | Struct_ty _ | Enum_ty _ ->
@@ -9240,6 +9469,19 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
                             vec_index_addr ctx env home elem idx
                           in
                           (addr_of ctx ptr off, fty, Some l_miss)
+                      | Some (Array_ty _) ->
+                          (* A field write through an array index
+                             bounds-checks as a write (miss panics
+                             87), so the element address comes from
+                             [index_addr] with its miss label, not
+                             the read-flavoured [array_elem_home]. *)
+                          let (home, elem, n) =
+                            lower_array_value ctx env target
+                          in
+                          let (ptr, l_miss) =
+                            index_addr ctx env e home elem n idx
+                          in
+                          (addr_of ctx ptr off, fty, Some l_miss)
                       | _ ->
                           let (home, _) = aggregate_home ctx env base in
                           (addr_of ctx home off, fty, None))
@@ -9274,7 +9516,7 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
        | _ ->
            let (home, elem, n) = lower_array_value ctx env target in
            let (ptr, l_miss) = index_addr ctx env e home elem n idx in
-           (ptr, Prim elem, Some l_miss))
+           (ptr, elem, Some l_miss))
   | _ ->
       err e.espan
         "assignment target must be a variable, a field path, or \
@@ -9462,7 +9704,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
             | _ ->
                 (* Copy semantics: a fresh home with the source
                    elements copied in. *)
-                let home = array_home ctx elem n in
+                let home = array_home ctx s.sspan elem n in
                 array_copy ctx s.sspan home (operand_text opnd) elem n;
                 ((name, (home, ty, true)) :: env, false))
        | Struct_ty _ | Enum_ty _ ->
@@ -9621,14 +9863,39 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                           ignore elem';
                           List.iteri
                             (fun i el ->
-                               let (opnd, ety) =
-                                 lower_expr ctx env
-                                   ~expected:(Some (Prim elem)) el
-                               in
-                               let opnd =
-                                 coerce ctx el.espan opnd ety (Prim elem)
-                               in
-                               store_elem ctx el.espan old_reg elem i opnd)
+                               match elem with
+                               | Prim p ->
+                                   let (opnd, ety) =
+                                     lower_expr ctx env
+                                       ~expected:(Some (Prim p)) el
+                                   in
+                                   let opnd =
+                                     coerce ctx el.espan opnd ety (Prim p)
+                                   in
+                                   store_elem ctx el.espan old_reg elem i
+                                     opnd
+                               | Struct_ty _ | Enum_ty _ ->
+                                   let (src, sty) =
+                                     aggregate_home ctx env el
+                                   in
+                                   if sty <> elem then
+                                     err el.espan
+                                       (Printf.sprintf
+                                          "array element has type %s, \
+                                           expected %s" (ty_name sty)
+                                          (ty_name elem));
+                                   let off =
+                                     i * array_elem_stride ctx el.espan
+                                           elem
+                                   in
+                                   let d = addr_of ctx old_reg off in
+                                   copy_aggregate ctx el.espan d src elem;
+                                   if off <> 0 then
+                                     emit ctx (Printf.sprintf "!%s" d);
+                                   consume_place_expr ctx env el
+                                     "by the array assignment element fill"
+                                     ~record_loop_ident:true
+                               | _ -> check_array_elem_ty el.espan elem)
                             elems;
                           (env, false)
                       | Array_repeat (v, m) ->
@@ -9638,22 +9905,47 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                                  "repeat array has %d element(s) but \
                                   '%s' has type %s"
                                  m name (ty_name ty));
-                          let (opnd, ety) =
-                            lower_expr ctx env
-                              ~expected:(Some (Prim elem)) v
-                          in
-                          let opnd =
-                            coerce ctx v.espan opnd ety (Prim elem)
-                          in
-                          for i = 0 to n - 1 do
-                            store_elem ctx v.espan old_reg elem i opnd
-                          done;
+                          (match elem with
+                           | Prim p ->
+                               let (opnd, ety) =
+                                 lower_expr ctx env
+                                   ~expected:(Some (Prim p)) v
+                               in
+                               let opnd =
+                                 coerce ctx v.espan opnd ety (Prim p)
+                               in
+                               for i = 0 to n - 1 do
+                                 store_elem ctx v.espan old_reg elem i
+                                   opnd
+                               done
+                           | Struct_ty _ | Enum_ty _ ->
+                               let (src, sty) = aggregate_home ctx env v in
+                               if sty <> elem then
+                                 err v.espan
+                                   (Printf.sprintf
+                                      "array element has type %s, \
+                                       expected %s" (ty_name sty)
+                                      (ty_name elem));
+                               let stride =
+                                 array_elem_stride ctx v.espan elem
+                               in
+                               for i = 0 to n - 1 do
+                                 let off = i * stride in
+                                 let d = addr_of ctx old_reg off in
+                                 copy_aggregate ctx v.espan d src elem;
+                                 if off <> 0 then
+                                   emit ctx (Printf.sprintf "!%s" d)
+                               done;
+                               consume_place_expr ctx env v
+                                 "by the array assignment repeat fill"
+                                 ~record_loop_ident:true
+                           | _ -> check_array_elem_ty v.espan elem);
                           (env, false)
                       | _ ->
                           let (src, selem, sn) =
                             lower_array_value ctx env value
                           in
-                          if selem <> elem || sn <> n then
+                          if Array_ty (selem, sn) <> Array_ty (elem, n) then
                             err s.sspan
                               (Printf.sprintf
                                  "assignment to '%s' has type %s, \
@@ -9999,7 +10291,7 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                     out-parameter home"
            in
            let (src, selem, sn) = lower_array_value ctx env e in
-           if selem <> elem || sn <> n then
+           if Array_ty (selem, sn) <> Array_ty (elem, n) then
              err s.sspan
                (Printf.sprintf
                   "return value has type %s, expected %s"
@@ -10178,7 +10470,7 @@ let lower_func ctx (f : func_decl) =
   (match f.ret_ty with
    | Prim t -> check_lowerable_ty f.fspan t
    | Raw_ptr -> ()
-   | Array_ty (elem, _) -> check_array_elem f.fspan elem
+   | Array_ty (elem, _) -> check_array_elem_ty f.fspan elem
    | Struct_ty _ | Enum_ty _ -> ()
    | Vec_ty elem -> vec_check_elem ctx f.fspan elem
    | Map_ty _ | Set_ty _ ->
@@ -10198,7 +10490,7 @@ let lower_func ctx (f : func_decl) =
        (match p.pty with
         | Prim t -> check_lowerable_ty f.fspan t
         | Raw_ptr -> ()
-        | Array_ty (elem, _) -> check_array_elem f.fspan elem
+        | Array_ty (elem, _) -> check_array_elem_ty f.fspan elem
         | Struct_ty _ | Enum_ty _ -> ()
         | Vec_ty elem -> vec_check_elem ctx f.fspan elem
         | Map_ty _ | Set_ty _ ->
@@ -10499,7 +10791,7 @@ let lower_func ctx (f : func_decl) =
                    out-parameter home"
           in
           let (src, selem, sn) = lower_array_value ctx env' t in
-          if selem <> elem || sn <> n then
+          if Array_ty (selem, sn) <> Array_ty (elem, n) then
             err t.espan
               (Printf.sprintf
                  "function tail has type %s, expected %s"

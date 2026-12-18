@@ -112,15 +112,6 @@ let prim_of_name = function
   | "ptr" | "string" | "String" -> Some Sa_types.Ptr
   | _ -> None
 
-let ty_of_name st name =
-  match prim_of_name name with
-  | Some t -> t
-  | None ->
-      err st
-        (Printf.sprintf
-           "type '%s' is not in the sla unit 7 subset (integer/bool/void types; string/ptr only as string literal values)"
-           name)
-
 (* Array length: a plain decimal literal (underscores allowed).
    The cap keeps whole-array copy unrolling bounded; referee
    fixed arrays in the corpus are far below it. *)
@@ -219,7 +210,14 @@ let rec parse_ty st =
       advance st;
       let elem =
         match kind st with
-        | Sla_lexer.Ident name -> advance st; ty_of_name st name
+        | Sla_lexer.Ident name ->
+            (match prim_of_name name with
+             | Some t ->
+                 (* Preserve the pre-unit-21 element reading: a
+                    primitive name (including [ptr]/[string]) is
+                    the primitive element type. *)
+                 advance st; Prim t
+             | None -> parse_ty st)
         | Sla_lexer.Symbol Sla_lexer.L_bracket ->
             unsupported st "nested array types ([[T; N]; M])"
         | _ ->
@@ -1629,11 +1627,23 @@ let parse_decl st =
         (Printf.sprintf "expected a declaration, found %s"
            (Sla_lexer.describe (cur st)))
 
-let parse_program toks =
+type type_surface =
+  string list
+  * string list
+  * string list
+  * (string * string * [ `Struct | `Tuple | `Unit ]) list
+
+(* Pre-scan for struct/enum names and enum variant payload
+   kinds (the referee parser keeps the same registry for
+   struct-literal disambiguation).  Exported so the import
+   loader can seed a file's parse with the type surface of the
+   modules it transitively imports: an imported module's bodies
+   build literals of types defined one import further down
+   (the referee's defect #1 shape), so the surface must be
+   collected across the whole import graph before any file in
+   it is parsed. *)
+let scan_type_surface toks =
   let toks = Array.of_list toks in
-  (* Pre-scan for struct/enum names and enum variant payload
-     kinds (the referee parser keeps the same registry for
-     struct-literal disambiguation). *)
   let struct_names = ref [] in
   let enum_names = ref [] in
   let generic_fn_names = ref [] in
@@ -1727,11 +1737,25 @@ let parse_program toks =
               | _ -> ())
        | _ -> ())
     toks;
+  (!struct_names, !enum_names, !generic_fn_names, !variant_kinds)
+
+let parse_program ?seed toks =
+  let toks = Array.of_list toks in
+  let (own_structs, own_enums, own_generic_fns, own_variants) =
+    scan_type_surface (Array.to_list toks)
+  in
+  let (seed_structs, seed_enums, seed_generic_fns, seed_variants) =
+    match seed with
+    | Some s -> s
+    | None -> ([], [], [], [])
+  in
   let st =
-    { toks; pos = 0; struct_names = !struct_names;
-      enum_names = !enum_names;
-      generic_fn_names = !generic_fn_names; tparams = [];
-      variant_kinds = !variant_kinds }
+    { toks; pos = 0;
+      struct_names = seed_structs @ own_structs;
+      enum_names = seed_enums @ own_enums;
+      generic_fn_names = seed_generic_fns @ own_generic_fns;
+      tparams = [];
+      variant_kinds = seed_variants @ own_variants }
   in
   let decls = ref [] in
   while kind st <> Sla_lexer.Eof do
@@ -1739,4 +1763,5 @@ let parse_program toks =
   done;
   { decls = List.rev !decls }
 
-let parse_source src = parse_program (Sla_lexer.tokenize src)
+let parse_source ?seed src =
+  parse_program ?seed (Sla_lexer.tokenize src)

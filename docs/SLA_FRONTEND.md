@@ -1231,6 +1231,48 @@ Vec, matching the referee's by-value element copies.
   196/156/603/30/99 as above; full-corpus scan 925/925
   pass, 0 test-failures, 0 regressions.
 
+Unit 21 (import52, muse 63543), slices S1+S1b: real import
+expansion and aggregate fixed arrays. `@import "path"` now
+resolves through a real loader (`lib/sla/sla_import.ml`):
+relative paths, `sla_std/` and `import_fixtures/` roots,
+transitive merging with deduplication, and loud
+`FileNotFound` rejection when a path resolves nowhere (the
+F1 `neg_file_not_found_*` referee rejects stay rejected, now
+by the loader itself). Fixed arrays generalize from
+primitive elements to any declared element type: struct/enum
+element arrays lay out by element stride and alignment,
+literals and repeats deep-copy per slot, out-of-bounds index
+reads yield the zero aggregate, index/field writes panic
+(87), method receivers alias the element slot, and
+`deep_fixup`/mono track aggregate elements.
+
+- Arm F ledger: the S1+S1b run (1118 files) is pinned in
+  `test/unit21-armf-ledger/` — F1 referee-rejects 196/196
+  reject-ok, F2 must-pass 163 with 596 outside-subset
+  rejects, F3 must-pass 30 with 99 outside-subset rejects,
+  33 multi-file cases deferred. Against the unit-20
+  slice-D ledger, 7 verdicts flip reject-to-pass with zero
+  regressions (5 import-loader cases:
+  `test_unit_import_single_import_chain`,
+  `test_unit_import_transitive_type_surface`,
+  `test_unit_sla_import`,
+  `test_unit_sla_import_nested_contract`,
+  `test_unit_sla_import_sa_std_output_path`; 2 aggregate
+  fixed-array cases: `test_unit_array_struct_field_cleanup`,
+  `test_unit_def_batch1_r4_array_elem_transfer`). The
+  `hollow_body_sentinel` pin is unchanged. Remaining
+  import52 work: S1c overload resolution
+  (`test_unit_overload_imported` still rejects as duplicate
+  function), S2 `sla_std/wrap` smoke, S3 pkgjson/imported
+  macros, S4 `sa_std` surfaces by family.
+- Tests: `test/test_sla.ml` unit-21 cases (aggregate array
+  literals/repeats, out-of-bounds zero, index assignment,
+  owned deep-copy isolation, whole-array assignment, import
+  chain probes); suite 721 passed / 0 failed / 0 skipped;
+  `test_sci` 558/0/0; Arm F 196/163/596/30/99 as above;
+  full-corpus scan 925/925 pass, 0 test-failures,
+  0 regressions.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at
