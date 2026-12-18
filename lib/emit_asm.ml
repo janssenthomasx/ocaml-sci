@@ -81,6 +81,11 @@ type fnctx = {
   mutable fallible_regs : (string, bool) Hashtbl.t;
   mutable tmp_counter : int;
   dynamic : bool;
+  (* slot cache: SA register whose current value is known to be in
+     rax (write-through: slots always hold the value too).
+     Invalidated at labels (join points) and after calls that do
+     not store a result; see emit_function. *)
+  mutable rax_cache : string option;
 }
 
 let fresh_label ctx hint =
@@ -109,6 +114,25 @@ let text_label ctx s =
       l
 
 let load_op ctx reg operand =
+  if reg = "rax" then
+    (match operand with
+     | Reg r when ctx.rax_cache = Some r -> ()
+     | Reg r ->
+         ctx.rax_cache <- Some r;
+         emit ctx (Printf.sprintf "    mov %s, %s" reg (slot_op ctx r))
+     | _ ->
+         ctx.rax_cache <- None;
+         (match operand with
+          | Const_ref n ->
+              emit ctx (Printf.sprintf "    lea %s, [rip + sa_const_%s]" reg (sanitize n))
+          | Imm n -> emit ctx (Printf.sprintf "    mov %s, %Ld" reg n)
+          | Imm_u n -> emit ctx (Printf.sprintf "    mov %s, %Ld" reg n)
+          | Float_lit f ->
+              emit ctx (Printf.sprintf "    mov %s, %Ld" reg (Int64.bits_of_float f))
+          | Text_lit t ->
+              emit ctx (Printf.sprintf "    lea %s, [rip + %s]" reg (text_label ctx t))
+          | Reg _ -> assert false))
+  else
   match operand with
   | Reg r -> emit ctx (Printf.sprintf "    mov %s, %s" reg (slot_op ctx r))
   | Const_ref n ->
@@ -120,7 +144,35 @@ let load_op ctx reg operand =
   | Text_lit s ->
       emit ctx (Printf.sprintf "    lea %s, [rip + %s]" reg (text_label ctx s))
 
-let store_op ctx reg dst = emit ctx (Printf.sprintf "    mov %s, %s" (slot_op ctx dst) reg)
+let store_op ctx reg dst =
+  if reg = "rax" then ctx.rax_cache <- Some dst;
+  emit ctx (Printf.sprintf "    mov %s, %s" (slot_op ctx dst) reg)
+
+(* peephole helpers: imm32 folding is only sound when sign-extending
+   the imm32 reproduces the full 64-bit value *)
+let imm32_opt = function
+  | Imm n | Imm_u n
+    when n >= (-2147483648L) && n <= 2147483647L -> Some n
+  | _ -> None
+
+let compare_cc op unsigned_lhs =
+  match op with
+  | Op_eq -> "e" | Op_ne -> "ne"
+  | Op_slt -> "l" | Op_sle -> "le"
+  | Op_sgt -> "g" | Op_sge -> "ge"
+  | Op_lt -> if unsigned_lhs then "b" else "l"
+  | Op_gt -> if unsigned_lhs then "a" else "g"
+  | Op_ult -> "b" | Op_ule -> "be" | Op_ugt -> "a" | _ -> "ae"
+
+let invert_cc = function
+  | "e" -> "ne" | "ne" -> "e" | "l" -> "ge" | "ge" -> "l"
+  | "le" -> "g" | "g" -> "le" | "b" -> "ae" | "ae" -> "b"
+  | "be" -> "a" | _ -> "be"
+
+let is_int_compare = function
+  | Op_eq | Op_ne | Op_slt | Op_sle | Op_sgt | Op_sge | Op_ult | Op_ule
+  | Op_ugt | Op_uge | Op_gt | Op_lt -> true
+  | _ -> false
 
 let mask_imm ty =
   Int64.sub (Int64.shift_left 1L (prim_type_bits ty)) 1L
@@ -247,13 +299,19 @@ let emit_op ctx dst op a b c target_ty =
   (match op with
    | Op_add | Op_sub | Op_mul | Op_and | Op_or | Op_xor ->
        load_op ctx "rax" a;
-       load_op ctx "rcx" (b_required ());
        let mnemonic =
          match op with
          | Op_add -> "add" | Op_sub -> "sub" | Op_mul -> "imul"
          | Op_and -> "and" | Op_or -> "or" | _ -> "xor"
        in
-       emit ctx (Printf.sprintf "    %s rax, rcx" mnemonic);
+       (match imm32_opt (b_required ()) with
+        | Some n when op = Op_mul ->
+            emit ctx (Printf.sprintf "    imul rax, rax, %Ld" n)
+        | Some n ->
+            emit ctx (Printf.sprintf "    %s rax, %Ld" mnemonic n)
+        | None ->
+            load_op ctx "rcx" (b_required ());
+            emit ctx (Printf.sprintf "    %s rax, rcx" mnemonic));
        trunc ();
        store_op ctx "rax" dst
    | Op_sdiv | Op_div | Op_udiv | Op_srem | Op_rem | Op_urem ->
@@ -286,8 +344,16 @@ let emit_op ctx dst op a b c target_ty =
        trunc ();
        store_op ctx "rax" dst
    | Op_shl | Op_lshr | Op_ashr | Op_shr ->
-       load_op ctx "rcx" (b_required ());
-       emit ctx "    and rcx, 63";
+       let shift_imm =
+         match b_required () with
+         | Imm n | Imm_u n -> Some (Int64.to_int (Int64.logand n 63L))
+         | _ -> None
+       in
+       (match shift_imm with
+        | Some _ -> ()
+        | None ->
+            load_op ctx "rcx" (b_required ());
+            emit ctx "    and rcx, 63");
        load_op ctx "rax" a;
        let logical_shift =
          op = Op_lshr || (op = Op_shr && unsigned_lhs)
@@ -306,23 +372,20 @@ let emit_op ctx dst op a b c target_ty =
          | Op_shr -> if unsigned_lhs then "shr" else "sar"
          | _ -> "sar"
        in
-       emit ctx (Printf.sprintf "    %s rax, cl" mnemonic);
+       (match shift_imm with
+        | Some n -> emit ctx (Printf.sprintf "    %s rax, %d" mnemonic n)
+        | None -> emit ctx (Printf.sprintf "    %s rax, cl" mnemonic));
        trunc ();
        store_op ctx "rax" dst
    | Op_eq | Op_ne | Op_slt | Op_sle | Op_sgt | Op_sge | Op_ult | Op_ule
    | Op_ugt | Op_uge | Op_gt | Op_lt ->
        load_op ctx "rax" a;
-       load_op ctx "rcx" (b_required ());
-       emit ctx "    cmp rax, rcx";
-       let cc =
-         match op with
-         | Op_eq -> "e" | Op_ne -> "ne"
-         | Op_slt -> "l" | Op_sle -> "le"
-         | Op_sgt -> "g" | Op_sge -> "ge"
-         | Op_lt -> if unsigned_lhs then "b" else "l"
-         | Op_gt -> if unsigned_lhs then "a" else "g"
-         | Op_ult -> "b" | Op_ule -> "be" | Op_ugt -> "a" | _ -> "ae"
-       in
+       (match imm32_opt (b_required ()) with
+        | Some n -> emit ctx (Printf.sprintf "    cmp rax, %Ld" n)
+        | None ->
+            load_op ctx "rcx" (b_required ());
+            emit ctx "    cmp rax, rcx");
+       let cc = compare_cc op unsigned_lhs in
        emit ctx (Printf.sprintf "    set%s al" cc);
        emit ctx "    movzx rax, al";
        store_op ctx "rax" dst
@@ -530,7 +593,7 @@ let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty =
   if extra > 0 || pad > 0 then
     emit ctx (Printf.sprintf "    add rsp, %d" (8 * extra + pad));
   (match dst with
-   | None -> ()
+   | None -> ctx.rax_cache <- None
    | Some d ->
        if fallible then begin
          ignore (Hashtbl.replace ctx.fallible_regs d true);
@@ -726,7 +789,7 @@ let emit_function ~link m fsig texts =
   end;
   let buf = Buffer.create 4096 in
   let ctx =
-    { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic }
+    { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; rax_cache = None }
   in
   let label = fn_label fsig in
   emit ctx (Printf.sprintf "    .globl %s" label);
@@ -743,8 +806,111 @@ let emit_function ~link m fsig texts =
          store_op ctx "rax" p.pname
        end)
     fsig.params;
-  for i = lo to hi - 1 do
-    let inst = m.insts.(i) in
+  (* peephole: registers used as a value anywhere (Br cond and
+     Release/Move do not count) cannot have their compare
+     materialization elided by cmp+br fusion *)
+  let value_used : (string, unit) Hashtbl.t = Hashtbl.create 32 in
+  begin
+    let use r = Hashtbl.replace value_used r () in
+    let usev = function Reg r -> use r | _ -> () in
+    for i = lo to hi - 1 do
+      match m.insts.(i).body with
+      | Alloc { size; _ } -> usev size
+      | Load { base; _ } | Atomic_load { base; _ } -> use base
+      | Store { base; value; _ } | Atomic_store { base; value; _ } ->
+          use base; usev value
+      | Cmpxchg { base; expected; new_value; _ } ->
+          use base; usev expected; usev new_value
+      | Atomic_rmw { base; value; _ } -> use base; usev value
+      | Borrow { src; _ } -> use src
+      | Assign { src; _ } -> usev src
+      | Op { a; b; c; _ } -> usev a; Option.iter usev b; Option.iter usev c
+      | Ptr_add { base; off; _ } -> use base; usev off
+      | Br_null { reg; _ } -> use reg
+      | Call { args; _ } -> List.iter (fun a -> usev a.aval) args
+      | Call_indirect { fn; args; _ } ->
+          usev fn; List.iter (fun a -> usev a.aval) args
+      | Try_op { src; _ } -> use src
+      | Try_bare src -> use src
+      | Return (Some v) -> usev v
+      | Panic v -> usev v
+      | Panic_msg { code; msg; len; _ } ->
+          usev code; Option.iter usev msg; Option.iter usev len
+      | Raw_cast { src; _ } | Assume_safe { src; _ }
+      | Assume_borrow { src; _ } -> use src
+      | Transfer { container; value_reg; _ } -> use container; use value_reg
+      | Memcpy { dst; src; n; _ } | Memmove { dst; src; n; _ } ->
+          usev dst; usev src; usev n
+      | Memset { dst; val_byte; n; _ } -> usev dst; usev val_byte; usev n
+      | Va_op { operands; _ } -> List.iter use operands
+      | Br _ | Release _ | Move_inst _ | Jmp _ | Label _ | Fence _
+      | Early_return | Return None | Rdtsc _ | Native _ -> ()
+    done
+  end;
+  let next_labels j =
+    let rec go k acc =
+      if k < hi then
+        match m.insts.(k).body with
+        | Label l -> go (k + 1) (l :: acc)
+        | _ -> acc
+      else acc
+    in
+    go j []
+  in
+  let emit_cond_jump cc then_label else_label after =
+    let fall = next_labels after in
+    if List.mem else_label fall then
+      emit ctx (Printf.sprintf "    j%s %s" cc (local_label ctx then_label))
+    else if List.mem then_label fall then
+      emit ctx (Printf.sprintf "    j%s %s" (invert_cc cc)
+                  (local_label ctx else_label))
+    else begin
+      emit ctx (Printf.sprintf "    j%s %s" cc (local_label ctx then_label));
+      emit ctx (Printf.sprintf "    jmp %s" (local_label ctx else_label))
+    end
+  in
+  let i = ref lo in
+  while !i < hi do
+    let inst = m.insts.(!i) in
+    let fused =
+      match inst.body with
+      | Op { dst; op; a; b = Some bv; _ }
+        when is_int_compare op && not (Hashtbl.mem value_used dst) ->
+          let rec scan j =
+            if j < hi then
+              match m.insts.(j).body with
+              | Release r when not (Hashtbl.mem alloc_roots r) -> scan (j + 1)
+              | Move_inst _ -> scan (j + 1)
+              | Br { cond; then_label; else_label } when cond = dst ->
+                  Some (j, then_label, else_label)
+              | _ -> None
+            else None
+          in
+          (match scan (!i + 1) with
+           | Some (j, then_label, else_label) ->
+               let lhs_ty =
+                 match a with
+                 | Reg r -> ty_of_reg r
+                 | Float_lit _ -> F64
+                 | Const_ref _ | Text_lit _ -> Ptr
+                 | Imm _ | Imm_u _ -> I64
+               in
+               let unsigned =
+                 match lhs_ty with U8 | U16 | U32 | U64 -> true | _ -> false
+               in
+               load_op ctx "rax" a;
+               (match imm32_opt bv with
+                | Some n -> emit ctx (Printf.sprintf "    cmp rax, %Ld" n)
+                | None ->
+                    load_op ctx "rcx" bv;
+                    emit ctx "    cmp rax, rcx");
+               emit_cond_jump (compare_cc op unsigned) then_label else_label (j + 1);
+               i := j + 1;
+               true
+           | None -> false)
+      | _ -> false
+    in
+    if not fused then begin
     (match inst.body with
      | Alloc { dst; size; stack = false; arena = _ } ->
          (* F4 core allocator: 16B header, [ptr-8]=req size *)
@@ -865,29 +1031,37 @@ let emit_function ~link m fsig texts =
      | Release r ->
          if Hashtbl.mem alloc_roots r then begin
            load_op ctx "rdi" (Reg r);
-           emit ctx "    call .Lsa_heap_free"
+           emit ctx "    call .Lsa_heap_free";
+           ctx.rax_cache <- None
          end
      | Assign { dst; src } ->
-         load_op ctx "rax" src;
-         store_op ctx "rax" dst
+         (match imm32_opt src with
+          | Some n ->
+              if ctx.rax_cache = Some dst then ctx.rax_cache <- None;
+              emit ctx (Printf.sprintf "    mov qword ptr %s, %Ld"
+                          (slot_op ctx dst) n)
+          | None ->
+              load_op ctx "rax" src;
+              store_op ctx "rax" dst)
      | Op { dst; op; a; b; c; target_ty } ->
          emit_op ctx dst op a b c target_ty
      | Ptr_add { dst; base; off } ->
          load_op ctx "rax" (Reg base);
-         load_op ctx "rcx" off;
-         emit ctx "    add rax, rcx";
+         (match imm32_opt off with
+          | Some n -> emit ctx (Printf.sprintf "    lea rax, [rax%+Ld]" n)
+          | None ->
+              load_op ctx "rcx" off;
+              emit ctx "    add rax, rcx");
          store_op ctx "rax" dst
-     | Jmp l -> emit ctx (Printf.sprintf "    jmp %s" (local_label ctx l))
+     | Jmp l ->
+         if not (List.mem l (next_labels (!i + 1))) then
+           emit ctx (Printf.sprintf "    jmp %s" (local_label ctx l))
      | Br { cond; then_label; else_label } ->
-         load_op ctx "rax" (Reg cond);
-         emit ctx "    test rax, rax";
-         emit ctx (Printf.sprintf "    jne %s" (local_label ctx then_label));
-         emit ctx (Printf.sprintf "    jmp %s" (local_label ctx else_label))
+         emit ctx (Printf.sprintf "    cmp qword ptr %s, 0" (slot_op ctx cond));
+         emit_cond_jump "ne" then_label else_label (!i + 1)
      | Br_null { reg; null_label; notnull_label } ->
-         load_op ctx "rax" (Reg reg);
-         emit ctx "    test rax, rax";
-         emit ctx (Printf.sprintf "    je %s" (local_label ctx null_label));
-         emit ctx (Printf.sprintf "    jmp %s" (local_label ctx notnull_label))
+         emit ctx (Printf.sprintf "    cmp qword ptr %s, 0" (slot_op ctx reg));
+         emit_cond_jump "e" null_label notnull_label (!i + 1)
      | Call { dst; func; args } ->
          let callee = find_sig m func in
          let (fallible, ret_ty) =
@@ -914,7 +1088,9 @@ let emit_function ~link m fsig texts =
          emit ctx "    call rax";
          if extra > 0 || pad > 0 then
            emit ctx (Printf.sprintf "    add rsp, %d" (8 * extra + pad));
-         (match dst with Some d -> store_op ctx "rax" d | None -> ())
+         (match dst with
+          | Some d -> store_op ctx "rax" d
+          | None -> ctx.rax_cache <- None)
      | Try_bare src ->
          (* status slot of a bare-? register: reuse the Try_op shape
             with dst = src itself only for the status test; the value
@@ -1022,7 +1198,9 @@ let emit_function ~link m fsig texts =
          emit ctx "    or rax, rdx";
          store_op ctx "rax" dst
      | Va_op _ -> emit_error "va_* instructions are not supported by the asm emitter"
-     | Label l -> emit ctx (Printf.sprintf "%s:" (local_label ctx l))
+     | Label l ->
+         ctx.rax_cache <- None;
+         emit ctx (Printf.sprintf "%s:" (local_label ctx l))
      | Native text ->
          (* LLVM-style inline asm escape: an empty template is a no-op;
             anything else cannot be translated to GNU as and must fail
@@ -1042,7 +1220,9 @@ let emit_function ~link m fsig texts =
            emit_error
              (Printf.sprintf
                 "native escape with non-empty inline asm is not supported by the asm backend: %s"
-                trimmed))
+                trimmed));
+    i := !i + 1
+    end
   done;
   emit ctx (Printf.sprintf "%s:" (ret_label ctx));
   emit ctx "    leave";

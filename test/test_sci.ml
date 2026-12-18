@@ -29556,6 +29556,83 @@ let test_atomic_lowering () =
    with e -> report "atomic lowering asm" false (Printexc.to_string e))
 
 
+
+let test_peephole () =
+  let main_segment asm =
+    let find sub from =
+      let n = String.length asm and m = String.length sub in
+      let rec go i =
+        if i + m > n then -1
+        else if String.sub asm i m = sub then i else go (i + 1)
+      in go from
+    in
+    let a = find "sa_f_main:" 0 in
+    let b = if a < 0 then -1 else find ".Lmain_ret:" a in
+    if a < 0 || b < 0 then "" else String.sub asm a (b - a)
+  in
+  let src = prelude ^
+    "@main() -> i32:\nL_E:\n\
+    \    i = 0 as i64\n    sum = 0 as i64\n\
+     L_LOOP:\n\
+    \    t = mul i, 3\n    t = add t, 7\n    sum = add sum, t\n    !t\n\
+    \    i = add i, 1\n    more = lt i, 1000\n    br more -> L_LOOP, L_DONE\n\
+     L_DONE:\n\
+    \    !more\n    !i\n    ok = eq sum, 1505500\n    !sum\n\
+    \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "peephole loop interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let seg = main_segment asm in
+     let has sub = Util.contains seg sub in
+     report "peephole cmp+br fusion asm text"
+       (has "cmp rax, 1000" && has "jl .Lmain_L_LOOP"
+        && has "imul rax, rax, 3" && has "add rax, 7"
+        && not (has "setl") && not (has "test rax, rax"))
+       "fusion/imm folding missing";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_peep_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "peep.s" in
+     let opath = Filename.concat dir "peep.o" in
+     let bpath = Filename.concat dir "peep" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "peephole loop asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "peephole asm" false (Printexc.to_string e));
+  (* counter-example: condition used as a value must materialize *)
+  let src2 = prelude ^
+    "@main() -> i32:\nL_E:\n\
+    \    x = 5 as i64\n    c = lt x, 10\n    d = add c, 1\n    !x\n\
+    \    br c -> L_Y, L_N\n\
+     L_Y:\n    !c\n    ok = eq d, 2\n    !d\n    br ok -> L_OK, L_N\n\
+     L_OK:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "peephole cond-value interp" src2 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src2 in
+     ignore (Compile.verify m);
+     let seg = main_segment (Emit_asm.emit_asm m) in
+     report "peephole cond-value not fused asm text"
+       (Util.contains seg "setl") "setcc materialization missing"
+   with e -> report "peephole cond-value asm" false (Printexc.to_string e))
+
 let test_thr_s1 () =
   let src = prelude ^
     "@extern sa_thr_create(*entry: ptr, arg: u64, stack_bytes: u64, &out: ptr) -> i32\n\
@@ -29939,6 +30016,7 @@ let () =
   test_layout_sab ();
   test_asm_e2e ();
   test_atomic_lowering ();
+  test_peephole ();
   test_thr_s1 ();
   test_thr_s2 ();
   test_sigpipe_asm ();
