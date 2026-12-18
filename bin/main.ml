@@ -263,6 +263,19 @@ let do_build_asm_one opts flags path =
    .sai/.sal sidecars) plus link/mode/version/env; units using
    INCLUDE! macros bypass (read outside the closure).  Cache hit
    copies the .s and skips parse/verify/emit entirely. *)
+(* Backend build fingerprint: version_string is static, so a
+   rebuilt backend would otherwise serve stale cache entries.
+   Stat identity (size/mtime/ctime/inode) of the executable is
+   enough: any rebuild or replace changes it, and it costs one
+   stat instead of digesting a ~25MB binary per invocation. *)
+let build_fingerprint =
+  lazy
+    (try
+       let st = Unix.stat Sys.executable_name in
+       Printf.sprintf "%s|exe=%d:%.6f:%.6f:%d" version_string
+         st.Unix.st_size st.Unix.st_mtime st.Unix.st_ctime st.Unix.st_ino
+     with _ -> version_string)
+
 let cache_key opts flags path =
   match opt_value opts "cache-dir" with
   | None -> None
@@ -275,7 +288,10 @@ let cache_key opts flags path =
          INCLUDE!/INCLUDE_STR! files are read at macro expansion,
          outside the closure, so their presence anywhere in the
          closure still bypasses.  Environment that steers
-         resolution or emission is part of the tag. *)
+         resolution or emission is part of the tag, as are the
+         fn-size thresholds (a hit skips verify, so a stricter
+         limit must rekey, not silently pass) and the values of
+         ENV!/OPTION_ENV! keys the closure reads at expansion. *)
       let contains sub content =
         let n = String.length content and m = String.length sub in
         let rec find i =
@@ -283,14 +299,53 @@ let cache_key opts flags path =
         in
         find 0
       in
+      (* Extract ENV!/OPTION_ENV! keys: the first quoted string
+         after each ENV! occurrence (EXPAND ENV! out, "KEY").  A key that is not a plain
+         identifier (macro %param substitution, computed text)
+         cannot be keyed statically, so it bypasses. *)
+      let env_keys content =
+        let n = String.length content in
+        let keys = ref [] and ok = ref true in
+        let rec scan i =
+          if i + 5 <= n then
+            if String.sub content i 4 = "ENV!" then begin
+              (match String.index_from_opt content (i + 4) '"' with
+               | None -> ok := false
+               | Some q ->
+                   (match String.index_from_opt content (q + 1) '"' with
+                    | None -> ok := false
+                    | Some e ->
+                        let key = String.sub content (q + 1) (e - q - 1) in
+                        let plain =
+                          key <> ""
+                          && String.for_all
+                               (fun c ->
+                                  (c >= 'A' && c <= 'Z')
+                                  || (c >= 'a' && c <= 'z')
+                                  || (c >= '0' && c <= '9') || c = '_')
+                               key
+                        in
+                        if plain then keys := key :: !keys
+                        else ok := false));
+              scan (i + 4)
+            end
+            else scan (i + 1)
+        in
+        scan 0;
+        if !ok then Some !keys else None
+      in
       (try
          let deps = Flattener.dependency_closure path in
          let parts = ref [] in
          let bypass = ref false in
+         let keys = ref [] in
          List.iter
            (fun dep ->
               let content = read_file dep in
               if contains "INCLUDE" content then bypass := true;
+              (match env_keys content with
+               | Some ks -> keys := ks @ !keys
+               | None -> bypass := true);
               parts := dep :: Digest.to_hex (Digest.string content) :: !parts)
            deps;
          if !bypass then None
@@ -298,15 +353,30 @@ let cache_key opts flags path =
            let env name =
              match Sys.getenv_opt name with Some v -> v | None -> ""
            in
+           let env_tag =
+             !keys
+             |> List.sort_uniq String.compare
+             |> List.map (fun k ->
+                    k ^ "="
+                    ^ (match Sys.getenv_opt k with
+                       | Some v -> "1:" ^ v
+                       | None -> "0:"))
+             |> String.concat ","
+           in
            let tag =
              String.concat "|"
-               [ version_string;
+               [ Lazy.force build_fingerprint;
                  (match opt_value opts "link" with
                   | Some v -> v | None -> "static");
                  String.concat "," flags;
+                 Printf.sprintf "fnsize=%d/%d" (Compile.fn_size_warn ())
+                   (Compile.fn_size_limit ());
+                 "root=" ^ path;
                  "noinline=" ^ env "SA_NO_INLINE";
                  "sa_path=" ^ env "SA_PATH";
                  "sa_std_path=" ^ env "SA_STD_PATH";
+                 "maxsrc=" ^ env "SA_MAX_SOURCE_BYTES";
+                 "envkeys=" ^ env_tag;
                  "cwd=" ^ Sys.getcwd () ]
            in
            Some (Filename.concat dir
