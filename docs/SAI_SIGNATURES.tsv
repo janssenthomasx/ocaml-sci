@@ -1402,3 +1402,10 @@ sa_alarm	no-sai				1
 sa_ioctl	no-sai				1
 sa_unix_spawn	no-sai				1
 sa_unix_lockf	no-sai				1
+sa_pipe	no-sai				1
+sa_dup2	no-sai				1
+sa_fcntl	no-sai				1
+sa_umask	no-sai				1
+sa_stat	no-sai				1
+sa_lstat	no-sai				1
+sa_fstat	no-sai				1

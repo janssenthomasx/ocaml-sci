@@ -169,6 +169,11 @@ external signal_clear_c : unit -> unit = "sa_signal_clear_c"
 external alarm_c : int -> int = "sa_alarm_c"
 external unix_dup_min_c : int -> int -> int = "sa_unix_dup_min_c"
 external unix_close_fds_c : int -> unit = "sa_unix_close_fds_c"
+external pipe_c : int -> bytes -> int = "sa_pipe_c"
+external dup2_c : int -> int -> int -> int = "sa_dup2_c"
+external fcntl_c : int -> int -> int -> int = "sa_fcntl_c"
+external stat_c : string -> int -> bytes -> int = "sa_stat_c"
+external fstat_c : int -> bytes -> int = "sa_fstat_c"
 external ioctl_buf_c : int -> int -> bytes -> int = "sa_ioctl_buf_c"
 external ioctl_int_c : int -> int -> int -> int = "sa_ioctl_int_c"
 external ifaddrs_json : unit -> string = "sa_ifaddrs_json"
@@ -19721,6 +19726,72 @@ and call_builtin it name args =
            let e = errno_of_unix_error code in
            last_errno_state := Int64.of_int e;
            VInt (Int64.of_int (-e)))
+  | "sa_pipe" ->
+      let flags = Int64.to_int (to_int64 (need 1)) in
+      let ret =
+        if to_int64 (need 0) = 0L then -14
+        else begin
+          let buf = Bytes.make 8 '\255' in
+          bytes_to_ptr it (need 0) buf 8;
+          if flags land (lnot (2048 lor 524288)) <> 0 then -22
+          else begin
+            let r = pipe_c flags buf in
+            bytes_to_ptr it (need 0) buf 8;
+            r
+          end
+        end
+      in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_dup2" ->
+      let flags = Int64.to_int (to_int64 (need 2)) in
+      let ret =
+        if flags <> 0 && flags <> 524288 then -22
+        else dup2_c (Int64.to_int (to_int64 (need 0)))
+               (Int64.to_int (to_int64 (need 1))) flags
+      in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_fcntl" ->
+      let cmd = Int64.to_int (to_int64 (need 1)) in
+      let ret =
+        if not (List.mem cmd [0; 1; 2; 3; 4; 1030]) then -22
+        else fcntl_c (Int64.to_int (to_int64 (need 0))) cmd
+               (Int64.to_int (to_int64 (need 2)))
+      in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_umask" ->
+      VInt (Int64.of_int
+              (Unix.umask (Int64.to_int (to_int64 (need 0)))))
+  | "sa_stat" | "sa_lstat" ->
+      let plen = Int64.to_int (to_int64 (need 1)) in
+      let ret =
+        if to_int64 (need 2) = 0L then -14
+        else if plen > 4095 then -36
+        else if plen <= 0 then -2
+        else begin
+          let buf = Bytes.make 144 '\000' in
+          let r = stat_c (bytes_of_ptr it (need 0) plen)
+                    (if name = "sa_stat" then 1 else 0) buf in
+          if r >= 0 then bytes_to_ptr it (need 2) buf 144;
+          r
+        end
+      in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_fstat" ->
+      let ret =
+        if to_int64 (need 1) = 0L then -14
+        else begin
+          let buf = Bytes.make 144 '\000' in
+          let r = fstat_c (Int64.to_int (to_int64 (need 0))) buf in
+          if r >= 0 then bytes_to_ptr it (need 1) buf 144;
+          r
+        end
+      in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
   | "sa_thr_mutex_init" | "sa_thr_cond_init" ->
       (try
          mem_store it (need 0) I64 (VInt 0L);

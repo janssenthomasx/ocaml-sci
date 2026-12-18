@@ -30178,6 +30178,153 @@ let test_unix_spawn () =
 (* sa_unix_lockf + net errno slot (komodo 62841 items 6/7):
    POSIX record lock conflict across fork; EADDRINUSE must land
    in sa_last_errno on both routes, not just status 6. *)
+(* descriptor basics (komodo 62841 item 8): pipe/dup2/fcntl/
+   umask/stat family + mkfifo not-chdir, dual route. *)
+let test_unix_fdstat () =
+  let src = prelude ^
+    "@extern sa_pipe(&out: ptr, flags: i32) -> i32\n\
+     @extern sa_dup2(oldfd: i32, newfd: i32, flags: i32) -> i32\n\
+     @extern sa_fcntl(fd: i32, cmd: i32, arg: i64) -> i32\n\
+     @extern sa_umask(mask: i32) -> i32\n\
+     @extern sa_stat(&path: ptr, path_len: u64, &out: ptr) -> i32\n\
+     @extern sa_lstat(&path: ptr, path_len: u64, &out: ptr) -> i32\n\
+     @extern sa_fstat(fd: i32, &out: ptr) -> i32\n\
+     @extern sa_fd_read(fd: i32, &buf: ptr, cap: i64) -> i64\n\
+     @extern sa_fd_write(fd: i32, &buf: ptr, len: i64) -> i64\n\
+     @extern sa_fd_close(fd: i32) -> i64\n\
+     @extern sa_last_errno() -> i32\n\
+     @extern sa_std_fs_open_write(&path: ptr, path_len: u64, trunc: u32, &out: ptr) -> i32\n\
+     @extern sa_std_fs_open_read(&path: ptr, path_len: u64, &out: ptr) -> i32\n\
+     @extern sa_std_fd_as_raw(handle: u64, &out: ptr) -> i32\n\
+     @extern sa_fs_mkfifo(&path: ptr, path_len: u64, mode: u32) -> i32\n\
+     @extern sa_fs_remove_file(&path: ptr, path_len: u64) -> i32\n\
+     @const ABC = utf8:\"abc\"\n\
+     @const FP = utf8:\"bear_fdstat.txt\"\n\
+     @const FIFOP = utf8:\"bear_fdstat_fifo\"\n\
+     @const NOPE = utf8:\"bear_fdstat_nope_xyz\"\n\
+     @chk(v: i64, want: i64) -> i64:\n\
+     L_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    return 1\n\
+     L_N:\n    !ok\n    return 0\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    cnt = 0 as i64\n    fds = alloc 8\n    buf = alloc 64\n    stb = alloc 144\n    stb2 = alloc 144\n    slot = alloc 8\n    np = 0 as ptr\n\
+    \    r = call @sa_pipe(&fds, 526336)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    rfd = load fds+0 as i32\n    wfd = load fds+4 as i32\n\
+    \    pos = sge rfd, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n\
+    \    ne = ne rfd, wfd\n    c = call @chk(ne, 1)\n    cnt = add cnt, c\n    !c\n    !ne\n\
+    \    r = call @sa_fcntl(rfd, 1, 0)\n\
+    \    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_fcntl(wfd, 1, 0)\n\
+    \    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_fcntl(rfd, 3, 0)\n    fl = and r, 2048\n    !r\n\
+    \    c = call @chk(fl, 2048)\n    cnt = add cnt, c\n    !c\n    !fl\n\
+    \    n = call @sa_fd_write(wfd, &ABC, 3)\n\
+    \    c = call @chk(n, 3)\n    cnt = add cnt, c\n    !c\n    !n\n\
+    \    n = call @sa_fd_read(rfd, &buf, 64)\n\
+    \    c = call @chk(n, 3)\n    cnt = add cnt, c\n    !c\n    !n\n\
+    \    b0 = load buf+0 as u8\n\
+    \    c = call @chk(b0, 97)\n    cnt = add cnt, c\n    !c\n    !b0\n\
+    \    n = call @sa_fd_read(rfd, &buf, 64)\n\
+    \    c = call @chk(n, -1)\n    cnt = add cnt, c\n    !c\n    !n\n\
+    \    en = call @sa_last_errno()\n\
+    \    c = call @chk(en, 11)\n    cnt = add cnt, c\n    !c\n    !en\n\
+    \    r = call @sa_dup2(wfd, 40, 0)\n\
+    \    c = call @chk(r, 40)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_dup2(40, 40, 524288)\n\
+    \    c = call @chk(r, 40)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_fcntl(40, 1, 0)\n\
+    \    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_fd_close(40)\n    !r\n\
+    \    r = call @sa_fcntl(rfd, 1030, 50)\n\
+    \    pos = sge r, 50\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n\
+    \    dfd = r\n\
+    \    r = call @sa_fcntl(dfd, 1, 0)\n\
+    \    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_fd_close(dfd)\n    !r\n    !dfd\n\
+    \    r = call @sa_fcntl(rfd, 999, 0)\n\
+    \    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_fcntl(9999, 1, 0)\n\
+    \    c = call @chk(r, -9)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    store fds+0, 77 as i32\n\
+    \    r = call @sa_pipe(&fds, 1)\n\
+    \    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    v = load fds+0 as i32\n\
+    \    c = call @chk(v, -1)\n    cnt = add cnt, c\n    !c\n    !v\n\
+    \    r = call @sa_fd_close(rfd)\n    !r\n    !rfd\n\
+    \    r = call @sa_fd_close(wfd)\n    !r\n    !wfd\n\
+    \    old = call @sa_umask(63)\n\
+    \    r = call @sa_umask(old)\n    !old\n\
+    \    c = call @chk(r, 63)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_std_fs_open_write(&FP, 15, 1, &slot)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    h = load slot+0 as u64\n\
+    \    r = call @sa_std_fd_as_raw(h, &slot)\n    !r\n    !h\n\
+    \    fd = load slot+0 as i32\n\
+    \    n = call @sa_fd_write(fd, &ABC, 3)\n    !n\n\
+    \    r = call @sa_fstat(fd, &stb)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    sz = load stb+48 as i64\n\
+    \    c = call @chk(sz, 3)\n    cnt = add cnt, c\n    !c\n    !sz\n\
+    \    ino = load stb+8 as i64\n\
+    \    r = call @sa_fd_close(fd)\n    !r\n    !fd\n\
+    \    r = call @sa_stat(&FP, 15, &stb2)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    ino2 = load stb2+8 as i64\n\
+    \    c = call @chk(ino2, ino)\n    cnt = add cnt, c\n    !c\n    !ino2\n    !ino\n\
+    \    mode = load stb2+24 as u32\n    kind = and mode, 61440\n    !mode\n\
+    \    c = call @chk(kind, 32768)\n    cnt = add cnt, c\n    !c\n    !kind\n\
+    \    r = call @sa_lstat(&FP, 15, &stb2)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_stat(&NOPE, 20, &stb2)\n\
+    \    c = call @chk(r, -2)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    en = call @sa_last_errno()\n\
+    \    c = call @chk(en, 2)\n    cnt = add cnt, c\n    !c\n    !en\n\
+    \    r = call @sa_fstat(9999, &stb2)\n\
+    \    c = call @chk(r, -9)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_stat(&FP, 15, &np)\n\
+    \    c = call @chk(r, -14)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_fs_remove_file(&FIFOP, 16)\n    !r\n\
+    \    r = call @sa_fs_mkfifo(&FIFOP, 16, 384)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_lstat(&FIFOP, 16, &stb2)\n    !r\n\
+    \    mode = load stb2+24 as u32\n    kind = and mode, 61440\n    !mode\n\
+    \    c = call @chk(kind, 4096)\n    cnt = add cnt, c\n    !c\n    !kind\n\
+    \    r = call @sa_fs_remove_file(&FIFOP, 16)\n    !r\n\
+    \    r = call @sa_fs_remove_file(&FP, 15)\n    !r\n\
+    \    !np\n    !fds\n    !buf\n    !stb\n    !stb2\n    !slot\n\
+    \    ok = eq cnt, 34\n    !cnt\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "unix fdstat interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_fdstat_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "fdstat.s" in
+     let opath = Filename.concat dir "fdstat.o" in
+     let bpath = Filename.concat dir "fdstat" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && cd %s && timeout 20 %s > %s.out"
+          opath spath bpath opath dir bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "unix fdstat asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "unix fdstat asm" false (Printexc.to_string e))
+
 let test_unix_lockf () =
   let src = prelude ^
     "@extern sa_unix_lockf(fd: i32, cmd: i32, len: i64) -> i32\n\
@@ -30752,6 +30899,7 @@ let () =
   test_bidi ();
   test_ioctl ();
   test_unix_spawn ();
+  test_unix_fdstat ();
   test_unix_lockf ();
   test_signal ();
   test_thr_s1 ();

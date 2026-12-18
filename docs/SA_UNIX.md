@@ -155,3 +155,33 @@ and delivers callbacks at safe points.
   write the slot.
 - sa_std_fd_as_raw validity probe is fcntl F_GETFD; it no
   longer takes (and leaks) a flock LOCK_SH on the fd.
+
+## Descriptor basics
+
+Negative errno returns, also written to sa_last_errno; success
+does not clear the slot. Names follow komodo 62841 item 8.
+
+- sa_pipe(&out_fds, flags) -> i32: pipe2, out is 2 x i32
+  [read, write], prefilled [-1, -1] on failure. flags only
+  O_NONBLOCK (2048) | O_CLOEXEC (524288), else -EINVAL;
+  null out is -EFAULT.
+- sa_dup2(oldfd, newfd, flags) -> i32: flags 0 (dup2) or
+  O_CLOEXEC (dup3); returns newfd. oldfd == newfd with
+  O_CLOEXEC validates the fd and sets FD_CLOEXEC.
+- sa_fcntl(fd, cmd, arg) -> i32: whitelist F_DUPFD 0,
+  F_GETFD 1, F_SETFD 2, F_GETFL 3, F_SETFL 4,
+  F_DUPFD_CLOEXEC 1030; other cmd -EINVAL (record locks are
+  sa_unix_lockf). Returns the fcntl result / new fd.
+- sa_umask(mask) -> i32: previous mask, never fails, does
+  not write the errno slot.
+- sa_stat(&path, path_len, &out) follows links,
+  sa_lstat does not, sa_fstat(fd, &out): out is the raw
+  144-byte x86-64 kernel struct stat (dev 0, ino 8,
+  nlink 16, mode u32 24 with type bits, uid 28, gid 32,
+  rdev 40, size 48, blksize 56, blocks 64, atime sec/nsec
+  72/80, mtime 88/96, ctime 104/112, reserved zero).
+  Unlike sa_fs_metadata (lstat, perm-only mode, rdev 0),
+  mode here is the full st_mode. path_len over 4095 is
+  -ENAMETOOLONG, empty path -ENOENT, null out -EFAULT.
+- sa_fs_mkfifo ASM now issues mknod S_IFIFO|mode (was
+  syscall 80 chdir, a silent wrong success).

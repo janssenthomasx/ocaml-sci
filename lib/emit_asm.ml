@@ -1280,6 +1280,7 @@ let builtin_externs =
     "sa_unix_kill";
     "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
     "sa_unix_getsid"; "sa_unix_exit"; "sa_unix_lockf";
+    "sa_pipe"; "sa_dup2"; "sa_fcntl"; "sa_umask"; "sa_stat"; "sa_lstat"; "sa_fstat";
     "sa_signal_watch"; "sa_signal_pending"; "sa_signal_ignore";
     "sa_signal_default"; "sa_alarm"; "sa_ioctl";
     "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
@@ -12516,6 +12517,8 @@ let emit_builtins ~link m buf =
       "sa_unix_kill";
       "sa_unix_setsid"; "sa_unix_setpgid"; "sa_unix_getpgid";
       "sa_unix_getsid"; "sa_unix_exit"; "sa_unix_lockf";
+      "sa_pipe"; "sa_dup2"; "sa_fcntl"; "sa_umask";
+      "sa_stat"; "sa_lstat"; "sa_fstat";
       "sa_signal_watch";
       "sa_signal_pending"; "sa_signal_ignore"; "sa_signal_default";
       "sa_alarm"; "sa_ioctl" ]
@@ -12622,6 +12625,15 @@ let emit_builtins ~link m buf =
     end;
     e ".Lunix_einval:";
     e "    mov rax, -22";
+    e "    jmp .Lunix_err";
+    e ".Lunix_efault:";
+    e "    mov rax, -14";
+    e "    jmp .Lunix_err";
+    e ".Lunix_enoent:";
+    e "    mov rax, -2";
+    e "    jmp .Lunix_err";
+    e ".Lunix_enametoolong:";
+    e "    mov rax, -36";
     e "    jmp .Lunix_err";
     let simple name num sign_extend =
       if declared name && not (defined name) then begin
@@ -13085,6 +13097,153 @@ let emit_builtins ~link m buf =
       e ".Llockf_test_err:";
       e "    add rsp, 40";
       e "    jmp .Lunix_err"
+    end;
+    if declared "sa_pipe" && not (defined "sa_pipe") then begin
+      e "sa_pipe:";
+      e "    test rdi, rdi";
+      e "    jz .Lunix_efault";
+      e "    mov dword ptr [rdi], -1";
+      e "    mov dword ptr [rdi+4], -1";
+      e "    mov eax, esi";
+      e "    and eax, -526337";
+      e "    jnz .Lunix_einval";
+      e "    mov eax, 293";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    xor eax, eax";
+      e "    ret"
+    end;
+    if declared "sa_dup2" && not (defined "sa_dup2") then begin
+      e "sa_dup2:";
+      e "    cmp edx, 0";
+      e "    je .Ldup2_plain";
+      e "    cmp edx, 524288";
+      e "    jne .Lunix_einval";
+      e "    cmp edi, esi";
+      e "    je .Ldup2_same";
+      e "    movsxd rdi, edi";
+      e "    movsxd rsi, esi";
+      e "    mov edx, 524288";
+      e "    mov eax, 292";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    ret";
+      e ".Ldup2_same:";
+      e "    push rbx";
+      e "    mov ebx, edi";
+      e "    movsxd rdi, edi";
+      e "    mov esi, 1";
+      e "    xor edx, edx";
+      e "    mov eax, 72";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Ldup2_same_err";
+      e "    mov rdi, rbx";
+      e "    movsxd rdi, edi";
+      e "    mov esi, 2";
+      e "    mov edx, 1";
+      e "    mov eax, 72";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Ldup2_same_err";
+      e "    mov eax, ebx";
+      e "    pop rbx";
+      e "    ret";
+      e ".Ldup2_same_err:";
+      e "    pop rbx";
+      e "    jmp .Lunix_err";
+      e ".Ldup2_plain:";
+      e "    movsxd rdi, edi";
+      e "    movsxd rsi, esi";
+      e "    mov eax, 33";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    ret"
+    end;
+    if declared "sa_fcntl" && not (defined "sa_fcntl") then begin
+      e "sa_fcntl:";
+      e "    cmp esi, 1030";
+      e "    je .Lfcntl_go";
+      e "    cmp esi, 4";
+      e "    ja .Lunix_einval";
+      e ".Lfcntl_go:";
+      e "    movsxd rdi, edi";
+      e "    movsxd rsi, esi";
+      e "    mov eax, 72";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    ret"
+    end;
+    if declared "sa_umask" && not (defined "sa_umask") then begin
+      e "sa_umask:";
+      e "    movsxd rdi, edi";
+      e "    mov eax, 95";
+      e "    syscall";
+      e "    ret"
+    end;
+    if (declared "sa_stat" && not (defined "sa_stat"))
+       || (declared "sa_lstat" && not (defined "sa_lstat")) then begin
+      (* shared: rdi path rsi len rdx out, flags in r8d set by entry *)
+      e ".Lsa_stat_common:";
+      e "    test rdx, rdx";
+      e "    jz .Lunix_efault";
+      e "    cmp rsi, 4095";
+      e "    ja .Lunix_enametoolong";
+      e "    test rsi, rsi";
+      e "    jle .Lunix_enoent";
+      e "    test rdi, rdi";
+      e "    jz .Lunix_efault";
+      e "    sub rsp, 4224";
+      e "    mov [rsp], rdx";
+      e "    mov [rsp+8], r8";
+      e "    lea rcx, [rsp+128]";
+      e "    xor r9d, r9d";
+      e ".Lsa_stat_copy:";
+      e "    cmp r9, rsi";
+      e "    jae .Lsa_stat_nul";
+      e "    mov al, [rdi+r9]";
+      e "    mov [rcx+r9], al";
+      e "    inc r9";
+      e "    jmp .Lsa_stat_copy";
+      e ".Lsa_stat_nul:";
+      e "    mov byte ptr [rcx+r9], 0";
+      e "    mov rdi, -100";
+      e "    lea rsi, [rsp+128]";
+      e "    mov rdx, [rsp]";
+      e "    mov r10, [rsp+8]";
+      e "    mov eax, 262";
+      e "    syscall";
+      e "    add rsp, 4224";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    xor eax, eax";
+      e "    ret";
+      if declared "sa_stat" && not (defined "sa_stat") then begin
+        e "sa_stat:";
+        e "    xor r8d, r8d";
+        e "    jmp .Lsa_stat_common"
+      end;
+      if declared "sa_lstat" && not (defined "sa_lstat") then begin
+        e "sa_lstat:";
+        e "    mov r8d, 256";
+        e "    jmp .Lsa_stat_common"
+      end
+    end;
+    if declared "sa_fstat" && not (defined "sa_fstat") then begin
+      e "sa_fstat:";
+      e "    test rsi, rsi";
+      e "    jz .Lunix_efault";
+      e "    movsxd rdi, edi";
+      e "    mov eax, 5";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Lunix_err";
+      e "    xor eax, eax";
+      e "    ret"
     end;
     if declared "sa_unix_spawn" && not (defined "sa_unix_spawn") then begin
       (* sa_unix_spawn(path,path_len,argv,argv_len,envp,envp_len,cfg)
@@ -37626,7 +37785,10 @@ e ".Lmp_fin_fail1:";
     e "    call .Lsa_fs_pathz";
     e "    mov rdi, rax";
     e "    mov rsi, [rsp+16]";
-    e "    mov eax, 80";
+    e "    and esi, 4095";
+    e "    or esi, 4096";
+    e "    xor edx, edx";
+    e "    mov eax, 133";
     e "    syscall";
     e "    cmp rax, 0";
     e "    jl .Lfmkfifo_map";

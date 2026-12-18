@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* sa_unix_* interpreter helpers: raw waitpid status (OCaml's
  * Unix.waitpid loses the core-dump bit and has no WCONTINUED),
  * setpgid/getpgid/getsid (no OCaml bindings).
@@ -178,4 +179,53 @@ CAMLprim value sa_unix_close_fds_c(value keep)
       if (fd != k) close((int)fd);
   }
   return Val_unit;
+}
+
+/* descriptor basics: sa_pipe/sa_dup2/sa_fcntl/sa_stat family.
+ * Negative return is -errno; stat writes the raw x86-64 kernel
+ * struct stat (144 bytes) into the caller's bytes block. */
+#include <sys/stat.h>
+CAMLprim value sa_pipe_c(value flags, value out)
+{
+  int fds[2];
+  if (pipe2(fds, Int_val(flags)) < 0) return Val_int(-errno);
+  memcpy(Bytes_val(out), fds, sizeof fds);
+  return Val_int(0);
+}
+CAMLprim value sa_dup2_c(value oldfd, value newfd, value flags)
+{
+  int o = Int_val(oldfd), n = Int_val(newfd), fl = Int_val(flags);
+  int rc;
+  if (fl == 0) rc = dup2(o, n);
+  else if (o == n) {
+    if (fcntl(o, F_GETFD) < 0) return Val_int(-errno);
+    rc = fcntl(o, F_SETFD, FD_CLOEXEC);
+    if (rc >= 0) rc = n;
+  } else rc = dup3(o, n, O_CLOEXEC);
+  if (rc < 0) return Val_int(-errno);
+  return Val_int(rc);
+}
+CAMLprim value sa_fcntl_c(value fd, value cmd, value arg)
+{
+  int rc = fcntl(Int_val(fd), Int_val(cmd), (long)Int_val(arg));
+  if (rc < 0) return Val_int(-errno);
+  return Val_int(rc);
+}
+CAMLprim value sa_stat_c(value path, value follow, value out)
+{
+  struct stat st;
+  int rc = Int_val(follow) ? stat(String_val(path), &st)
+                           : lstat(String_val(path), &st);
+  if (rc < 0) return Val_int(-errno);
+  memset(Bytes_val(out), 0, 144);
+  memcpy(Bytes_val(out), &st, sizeof st < 144 ? sizeof st : 144);
+  return Val_int(0);
+}
+CAMLprim value sa_fstat_c(value fd, value out)
+{
+  struct stat st;
+  if (fstat(Int_val(fd), &st) < 0) return Val_int(-errno);
+  memset(Bytes_val(out), 0, 144);
+  memcpy(Bytes_val(out), &st, sizeof st < 144 ? sizeof st : 144);
+  return Val_int(0);
 }
