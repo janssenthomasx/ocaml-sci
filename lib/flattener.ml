@@ -3160,7 +3160,7 @@ let flatten_lines ?contents ~extra_paths root_lines =
     consts = List.rev ctx.consts_rev;
     insts = Array.of_list (List.rev ctx.insts_rev) }
 
-let parse_file ?(extra_paths = []) ?contents path =
+let parse_file ?(extra_paths = []) ?contents ?root_lines path =
   let ctx0 =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
@@ -3170,7 +3170,18 @@ let parse_file ?(extra_paths = []) ?contents path =
       contents = (match contents with Some c -> c | None -> Hashtbl.create 8) }
   in
   let tc0 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
-  let lines = collect_file ctx0 ~sidecar:false path in
+  (* [root_lines] is the collect traversal dependency_manifest
+     already ran for the cache key: re-running it on a miss
+     re-scanned every closure file and re-resolved every import
+     for a byte-identical line list.  The snapshot is exactly
+     what collect_file here would rebuild (same ctx discipline,
+     sidecars first, imports in place); INCLUDE expansion still
+     happens later in flatten_lines with its own seen set. *)
+  let lines =
+    match root_lines with
+    | Some lines -> lines
+    | None -> collect_file ctx0 ~sidecar:false path
+  in
   if profile_enabled () then begin
     let elapsed = Unix.gettimeofday () -. tc0 in
     Printf.eprintf "[profile] collect_file %.3fs lines=%d\n%!"
@@ -3203,7 +3214,7 @@ let dependency_manifest ?(extra_paths = []) path =
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8 }
   in
-  ignore (collect_file ctx0 ~sidecar:false path);
+  let root_lines = collect_file ctx0 ~sidecar:false path in
   (* INCLUDE targets: same ancestor search as macro expansion
      (dirname of the including file, then up to 8 ancestors). *)
   let resolve_include ~from_file raw =
@@ -3335,11 +3346,14 @@ let dependency_manifest ?(extra_paths = []) path =
   in
   (* contents table rides along: a cache miss hands it to
      parse_file so the load reuses exactly the bytes the key was
-     computed from, instead of reading the closure a third time *)
-  (deps, ctx0.contents)
+     computed from, instead of reading the closure a third time.
+     root_lines rides along too: the miss then skips the collect
+     traversal entirely instead of re-scanning the closure. *)
+  (deps, ctx0.contents, root_lines)
 
 let dependency_closure ?(extra_paths = []) path =
-  fst (dependency_manifest ~extra_paths path) |> List.map fst
+  let (deps, _, _) = dependency_manifest ~extra_paths path in
+  List.map fst deps
 
 let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
   let raw_lines = Util.split_on_char '\n' source in
