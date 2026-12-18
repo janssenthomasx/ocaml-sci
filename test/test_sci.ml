@@ -6710,14 +6710,62 @@ let test_sigpipe_asm () =
       | pid ->
           Unix.close wr;
           let (_, status) = Unix.waitpid [] pid in
-          report "sigpipe ignored at startup asm"
+          report "sigpipe default at startup asm"
+            (status = Unix.WSIGNALED Sys.sigpipe)
+            (match status with
+             | Unix.WEXITED c -> Printf.sprintf "exited %d" c
+             | Unix.WSIGNALED sg -> Printf.sprintf "signaled %d" sg
+             | Unix.WSTOPPED sg -> Printf.sprintf "stopped %d" sg))
+   with e ->
+     report "sigpipe default at startup asm" false (Printexc.to_string e));
+  (try
+     let bin =
+       build_bin "hello2"
+         (prelude
+          ^ "@main() -> i32:\nL_E:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n")
+     in
+     let (rd, wr) = Unix.pipe () in
+     Unix.close rd;
+     (match Unix.fork () with
+      | 0 ->
+          (* inherited ignore (host OCaml ignores SIGPIPE) must
+             survive: runtime no longer touches disposition *)
+          Unix.dup2 wr Unix.stdout;
+          Unix.close wr;
+          (try Unix.execv bin [| bin |] with _ -> ());
+          exit 127
+      | pid ->
+          Unix.close wr;
+          let (_, status) = Unix.waitpid [] pid in
+          report "sigpipe inherited ignore asm"
             (status = Unix.WEXITED 0)
             (match status with
              | Unix.WEXITED c -> Printf.sprintf "exited %d" c
              | Unix.WSIGNALED sg -> Printf.sprintf "signaled %d" sg
              | Unix.WSTOPPED sg -> Printf.sprintf "stopped %d" sg))
    with e ->
-     report "sigpipe ignored at startup asm" false (Printexc.to_string e));
+     report "sigpipe inherited ignore asm" false (Printexc.to_string e));
+  (try
+     (* exit_group: main returns 3 while a worker spins forever;
+        syscall 60 would leave the worker and hang to timeout *)
+     let src =
+       "@extern sa_thr_create(*entry: ptr, arg: u64, stack_bytes: u64, &out: ptr) -> i32\n"
+       ^ "@extern sa_thr_yield() -> i32\n"
+       ^ "@const WORKER_VT = vtable { call = @worker }\n"
+       ^ "@worker(&blk: ptr) -> u64:\nL_E:\n    !blk\nL_SPIN:\n    y = call @sa_thr_yield()\n    !y\n    jmp L_SPIN\n"
+       ^ "@ffi_wrapper spawn_thr(&blk: ptr, &slot: ptr) -> i32:\nL_E:\n"
+       ^ "    vt = &WORKER_VT\n    fn = load vt+0 as ptr\n    safe = assume_safe fn\n"
+       ^ "    c = call @sa_thr_create(*safe, blk, 0, &slot)\n"
+       ^ "    !safe\n    !fn\n    !vt\n    !blk\n    !slot\n    return c\n"
+       ^ "@main() -> i32:\nL_E:\n    blk = alloc 8\n    slot = alloc 8\n"
+       ^ "    c = call @spawn_thr(&blk, &slot)\n    !c\n    !blk\n    !slot\n    return 3\n"
+     in
+     let bin = build_bin "exitgroup" src in
+     let code = Sys.command (Printf.sprintf "timeout 10 %s" bin) in
+     report "exit_group main return asm" (code = 3)
+       (Printf.sprintf "code=%d" code)
+   with e ->
+     report "exit_group main return asm" false (Printexc.to_string e));
   (try
      let src =
        prog
@@ -30462,6 +30510,8 @@ let test_signal () =
      @extern sa_signal_ignore(sig: i32) -> i32\n\
      @extern sa_signal_default(sig: i32) -> i32\n\
      @extern sa_alarm(ms: u64) -> i32\n\
+     @extern sa_sigprocmask(how: i32, set: u64, &old: ptr) -> i32\n\
+     @extern sa_sigpending(&out: ptr) -> i32\n\
      @extern sa_unix_kill(pid: i32, sig: i32) -> i32\n\
      @extern sa_unix_fork() -> i32\n\
      @extern sa_unix_waitpid(pid: i32, &out: ptr, options: i32) -> i32\n\
@@ -30496,6 +30546,31 @@ let test_signal () =
     \    p = call @sa_signal_pending()\n    c = call @chk(p, 8192)\n    cnt = add cnt, c\n    !c\n    !p\n\
     \    r = call @sa_alarm(0)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
     \    r = call @sa_term_epoll_close(ep)\n    !r\n    !ep\n\
+    \    np = 0 as ptr\n\
+    \    r = call @sa_sigprocmask(0, 512, &slot)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    v = load slot+0 as u64\n    bit = and v, 512\n    !v\n\
+    \    c = call @chk(bit, 0)\n    cnt = add cnt, c\n    !c\n    !bit\n\
+    \    r = call @sa_unix_kill(me, 10)\n    !r\n\
+    \    r = call @sa_sigpending(&slot)\n    !r\n\
+    \    v = load slot+0 as u64\n    bit = and v, 512\n    !v\n\
+    \    c = call @chk(bit, 512)\n    cnt = add cnt, c\n    !c\n    !bit\n\
+    \    p = call @sa_signal_pending()\n\
+    \    c = call @chk(p, 0)\n    cnt = add cnt, c\n    !c\n    !p\n\
+    \    r = call @sa_sigpending(&slot)\n    !r\n\
+    \    v = load slot+0 as u64\n    bit = and v, 512\n    !v\n\
+    \    c = call @chk(bit, 512)\n    cnt = add cnt, c\n    !c\n    !bit\n\
+    \    r = call @sa_sigprocmask(1, 512, &slot)\n\
+    \    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    v = load slot+0 as u64\n    bit = and v, 512\n    !v\n\
+    \    c = call @chk(bit, 512)\n    cnt = add cnt, c\n    !c\n    !bit\n\
+    \    p = call @sa_signal_pending()\n\
+    \    c = call @chk(p, 512)\n    cnt = add cnt, c\n    !c\n    !p\n\
+    \    r = call @sa_sigprocmask(3, 512, &slot)\n\
+    \    c = call @chk(r, -22)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    r = call @sa_sigpending(&np)\n\
+    \    c = call @chk(r, -14)\n    cnt = add cnt, c\n    !c\n    !r\n\
+    \    !np\n\
     \    pid = call @sa_unix_fork()\n\
     \    isc = eq pid, 0\n    br isc -> L_C1, L_P1\n\
      L_C1:\n    !isc\n    !pid\n    !cnt\n    !me\n    !slot\n    !evbuf\n    !st\n\
@@ -30512,7 +30587,7 @@ let test_signal () =
     \    r = call @sa_signal_default(10)\n    !r\n\
     \    r = call @sa_signal_default(14)\n    !r\n\
     \    r = call @sa_signal_default(15)\n    !r\n\
-    \    !slot\n    !evbuf\n    !st\n    ok = eq cnt, 14\n    !cnt\n    br ok -> L_Y, L_N\n\
+    \    !slot\n    !evbuf\n    !st\n    ok = eq cnt, 24\n    !cnt\n    br ok -> L_Y, L_N\n\
      L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
      L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
   in

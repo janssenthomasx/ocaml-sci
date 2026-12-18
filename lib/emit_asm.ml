@@ -1128,7 +1128,7 @@ let emit_function ~link m fsig texts =
          emit ctx "    and eax, 127";
          emit ctx "    add rax, 128";
          emit ctx "    mov edi, eax";
-         emit ctx "    mov eax, 60";
+         emit ctx "    mov eax, 231";
          emit ctx "    syscall";
          emit ctx "    ud2"
      | Panic_msg { code; msg; len } ->
@@ -1144,7 +1144,7 @@ let emit_function ~link m fsig texts =
               emit ctx "    syscall"
           | _ -> ());
          emit ctx "    mov edi, r8d";
-         emit ctx "    mov eax, 60";
+         emit ctx "    mov eax, 231";
          emit ctx "    syscall";
          emit ctx "    ud2"
      | Return v ->
@@ -1283,6 +1283,7 @@ let builtin_externs =
     "sa_pipe"; "sa_dup2"; "sa_fcntl"; "sa_umask"; "sa_stat"; "sa_lstat"; "sa_fstat";
     "sa_access"; "sa_chmod"; "sa_fchmod";
     "sa_signal_watch"; "sa_signal_pending"; "sa_signal_ignore";
+    "sa_sigprocmask"; "sa_sigpending";
     "sa_signal_default"; "sa_alarm"; "sa_ioctl";
     "sa_thread_current_id"; "sa_thread_yield_now"; "sa_thread_as_pthread_t";
     "sa_thread_into_pthread_t"; "sa_thread_raw_pthread_join";
@@ -4841,9 +4842,10 @@ let emit_builtins ~link m buf =
   in
   let b = buf in
   let e s = Buffer.add_string b s; Buffer.add_char b '\n' in
-  (* SIGPIPE disposition (komodo relay 62469 item 1): the runtime
-     ignores SIGPIPE at startup so a write to a dead pipe/socket
-     returns EPIPE instead of killing the program; spawn/pty
+  (* SIGPIPE disposition (komodo relay 63080): the runtime does
+     NOT touch SIGPIPE at startup (stock OCaml parity: default
+     disposition kills on dead-pipe write, inherited ignore stays
+     visible); spawn/pty
      children reset it to SIG_DFL before exec so external programs
      keep their normal disposition (ignored dispositions survive
      exec).  rt_sigaction(13, act, NULL, 8); kernel sigaction is
@@ -4907,7 +4909,7 @@ let emit_builtins ~link m buf =
     e "    mov eax, 1";
     e "    syscall";
     e "    mov edi, r8d";
-    e "    mov eax, 60";
+    e "    mov eax, 231";
     e "    syscall";
     e "    ud2";
     e ".Lsa_oom_msg:";
@@ -5120,7 +5122,6 @@ let emit_builtins ~link m buf =
       e "    mov [rip + sa_argc], rdi";
       e "    mov [rip + sa_argv], rsi";
       e "    mov [rip + sa_envp], rdx";
-      emit_sigpipe_disposition 1;
       let main_sig =
         List.find_opt (fun s -> s.fname = "main" && has_body s) m.sigs
       in
@@ -5147,7 +5148,6 @@ let emit_builtins ~link m buf =
     e "    mov rcx, [rip + sa_argc]";
     e "    lea rax, [rax+rcx*8+8]";
     e "    mov [rip + sa_envp], rax";
-    emit_sigpipe_disposition 1;
     if thr_mode then begin
       (* main-thread TCB: FS base -> sa_thr_main_tcb, self ptr at +96,
          cached tid at +80; errno/tls slots zero in BSS *)
@@ -5183,7 +5183,7 @@ let emit_builtins ~link m buf =
          e ".Lsa_main_exit:";
          e "    mov edi, eax"
      | _ -> e "    mov edi, eax");
-    e "    mov eax, 60";
+    e "    mov eax, 231";
     e "    syscall"
     end
   end;
@@ -5208,7 +5208,7 @@ let emit_builtins ~link m buf =
   if (declared "sys_exit" || called "sys_exit") && not (defined "sys_exit") then begin
     e "sys_exit:";
     e "    mov edi, edi";
-    e "    mov eax, 60";
+    e "    mov eax, 231";
     e "    syscall";
     e "    ud2"
   end;
@@ -5917,7 +5917,7 @@ let emit_builtins ~link m buf =
     List.iter e [
       ".Luni_panic:";
       "    mov edi, 250";
-      "    mov eax, 60";
+      "    mov eax, 231";
       "    syscall";
       "    ud2";
       (* edi=cp -> eax=ccc; clobbers rax,rcx,rdx,r8,r9,r10 *)
@@ -12523,6 +12523,7 @@ let emit_builtins ~link m buf =
       "sa_access"; "sa_chmod"; "sa_fchmod";
       "sa_signal_watch";
       "sa_signal_pending"; "sa_signal_ignore"; "sa_signal_default";
+      "sa_sigprocmask"; "sa_sigpending";
       "sa_alarm"; "sa_ioctl" ]
   in
   if List.exists (fun n -> declared n && not (defined n)) unix_names then begin
@@ -12655,7 +12656,7 @@ let emit_builtins ~link m buf =
     simple "sa_unix_getsid" 124 [ "    movsxd rdi, edi" ];
     if declared "sa_unix_exit" && not (defined "sa_unix_exit") then begin
       e "sa_unix_exit:";
-      e "    mov eax, 60";
+      e "    mov eax, 231";
       e "    syscall";
       e "    ud2"
     end;
@@ -12761,6 +12762,58 @@ let emit_builtins ~link m buf =
       e "    xor eax, eax";
       e "    xchg rax, [rip + sa_signal_pending_state]";
       e "    ret"
+    end;
+    if declared "sa_sigprocmask" && not (defined "sa_sigprocmask") then begin
+      e "sa_sigprocmask:";
+      e "    push rbx";
+      e "    mov rbx, rdx";
+      e "    sub rsp, 16";
+      e "    mov [rsp], rsi";
+      e "    movsxd rdi, edi";
+      e "    mov rsi, rsp";
+      e "    lea rdx, [rsp+8]";
+      e "    mov r10d, 8";
+      e "    mov eax, 14";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Lsigmask_err";
+      e "    test rbx, rbx";
+      e "    jz .Lsigmask_ok";
+      e "    mov rax, [rsp+8]";
+      e "    mov [rbx], rax";
+      e ".Lsigmask_ok:";
+      e "    xor eax, eax";
+      e "    add rsp, 16";
+      e "    pop rbx";
+      e "    ret";
+      e ".Lsigmask_err:";
+      e "    add rsp, 16";
+      e "    pop rbx";
+      e "    jmp .Lunix_err"
+    end;
+    if declared "sa_sigpending" && not (defined "sa_sigpending") then begin
+      e "sa_sigpending:";
+      e "    test rdi, rdi";
+      e "    jz .Lunix_efault";
+      e "    push rbx";
+      e "    mov rbx, rdi";
+      e "    sub rsp, 8";
+      e "    mov rdi, rsp";
+      e "    mov esi, 8";
+      e "    mov eax, 127";
+      e "    syscall";
+      e "    cmp rax, 0";
+      e "    jl .Lsigpend_err";
+      e "    mov rax, [rsp]";
+      e "    mov [rbx], rax";
+      e "    xor eax, eax";
+      e "    add rsp, 8";
+      e "    pop rbx";
+      e "    ret";
+      e ".Lsigpend_err:";
+      e "    add rsp, 8";
+      e "    pop rbx";
+      e "    jmp .Lunix_err"
     end;
     if declared "sa_alarm" && not (defined "sa_alarm") then begin
       e "sa_alarm:";
@@ -14866,7 +14919,7 @@ let emit_builtins ~link m buf =
   if declared "sa_sys_exit" && not (defined "sa_sys_exit") then begin
     e "sa_sys_exit:";
     e "    mov edi, edi";
-    e "    mov eax, 60";
+    e "    mov eax, 231";
     e "    syscall";
     e "    ud2";
   end;
@@ -15423,7 +15476,7 @@ let emit_builtins ~link m buf =
     e "    cmp qword ptr [rdx+rcx*8], 0";
     e "    je .Lsa_chan_send_open";
     e "    mov edi, 237";
-    e "    mov eax, 60";
+    e "    mov eax, 231";
     e "    syscall";
     e "    ud2";
     e ".Lsa_chan_send_open:";
@@ -16013,7 +16066,7 @@ let emit_builtins ~link m buf =
     e "    ret";
     e ".Lsa_num_ovf_sa_num_add_checked:";
     e "    mov edi, 169";
-    e "    mov eax, 60";
+    e "    mov eax, 231";
     e "    syscall";
     e "    ud2";
   end;
@@ -16025,7 +16078,7 @@ let emit_builtins ~link m buf =
     e "    ret";
     e ".Lsa_num_ovf_sa_num_sub_checked:";
     e "    mov edi, 169";
-    e "    mov eax, 60";
+    e "    mov eax, 231";
     e "    syscall";
     e "    ud2";
   end;
@@ -16037,7 +16090,7 @@ let emit_builtins ~link m buf =
     e "    ret";
     e ".Lsa_num_ovf_sa_num_mul_checked:";
     e "    mov edi, 169";
-    e "    mov eax, 60";
+    e "    mov eax, 231";
     e "    syscall";
     e "    ud2";
   end;
@@ -17819,12 +17872,12 @@ let emit_builtins ~link m buf =
       e "    ret";
       e ".Lgv_new_p1216:";
       e "    mov edi, 1216";
-      e "    mov eax, 60";
+      e "    mov eax, 231";
       e "    syscall";
       e "    ud2";
       e ".Lgv_new_p1217:";
       e "    mov edi, 1217";
-      e "    mov eax, 60";
+      e "    mov eax, 231";
       e "    syscall";
       e "    ud2";
   end;
@@ -17898,7 +17951,7 @@ let emit_builtins ~link m buf =
       e "    ret";
       e ".Lgv_push_full:";
       e "    mov edi, 1215";
-      e "    mov eax, 60";
+      e "    mov eax, 231";
       e "    syscall";
       e "    ud2";
   end;
@@ -17941,12 +17994,12 @@ let emit_builtins ~link m buf =
       e "    ret";
       e ".Lgv_ext_overflow:";
       e "    mov edi, 1216";
-      e "    mov eax, 60";
+      e "    mov eax, 231";
       e "    syscall";
       e "    ud2";
       e ".Lgv_ext_full:";
       e "    mov edi, 1215";
-      e "    mov eax, 60";
+      e "    mov eax, 231";
       e "    syscall";
       e "    ud2";
   end;
@@ -71532,7 +71585,7 @@ end;
          e "    and eax, 127";
          e "    add eax, 128";
          e "    mov edi, eax";
-         e "    mov eax, 60";
+         e "    mov eax, 231";
          e "    syscall";
          e "    ud2";
          e (".Lassert_ok_" ^ nm ^ ":");
@@ -73198,7 +73251,7 @@ end;
     e "    mov eax, 1";
     e "    syscall";
     e "    mov edi, 127";
-    e "    mov eax, 60";
+    e "    mov eax, 231";
     e "    syscall";
     e "    ud2"
   end;
@@ -73762,7 +73815,7 @@ end;
     e "    mov eax, 62";
     e "    syscall";
     e "    mov edi, 131";
-    e "    mov eax, 60";
+    e "    mov eax, 231";
     e "    syscall";
     e "    ud2"
   end;
@@ -133600,7 +133653,7 @@ end;
          e (Printf.sprintf "# ocaml-sci stub for extern %s: exits 99 (link a real runtime to replace)" fsig.fname);
          e (Printf.sprintf "%s:" (sanitize fsig.fname));
          e "    mov edi, 99";
-         e "    mov eax, 60";
+         e "    mov eax, 231";
          e "    syscall";
          e "    ud2"
        end)

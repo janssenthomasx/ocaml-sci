@@ -1412,3 +1412,5 @@ sa_fstat	no-sai				1
 sa_access	no-sai				1
 sa_chmod	no-sai				1
 sa_fchmod	no-sai				1
+sa_sigprocmask	no-sai				1
+sa_sigpending	no-sai				1

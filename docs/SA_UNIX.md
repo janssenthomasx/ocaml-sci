@@ -192,5 +192,19 @@ does not clear the slot. Names follow komodo 62841 item 8.
   fchmod. Mode is the permission/special bits; the kernel
   masks the rest. Path rules as sa_stat (over 4095
   -ENAMETOOLONG, empty -ENOENT, null -EFAULT).
+- sa_sigprocmask(how, set, &old) -> i32: how 0 block / 1
+  unblock / 2 setmask, set and *old are u64 masks with bit
+  (sig-1); old may be null. sa_sigpending(&out) -> i32: kernel
+  blocked-and-pending mask, not cleared by reading (unlike
+  sa_signal_pending, the delivered-handler bits). Null out is
+  -EFAULT. Masks are per-thread, inherited across fork/exec.
+- Exit paths (main return, sys_exit, sa_sys_exit,
+  sa_unix_exit, panics/fatals) use exit_group (231): a worker
+  calling exit, or main returning beside live workers, ends
+  the whole process. Thread return / sa_thr_exit still exits
+  only the thread.
+- SIGPIPE disposition is not touched at startup (stock OCaml
+  parity); spawn/pty/psc children reset it to SIG_DFL before
+  exec, execve does not.
 - sa_fs_mkfifo ASM now issues mknod S_IFIFO|mode (was
   syscall 80 chdir, a silent wrong success).

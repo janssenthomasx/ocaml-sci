@@ -167,6 +167,8 @@ external signal_default_c : int -> int = "sa_signal_default_c"
 external signal_pending_c : unit -> int64 = "sa_signal_pending_c"
 external signal_clear_c : unit -> unit = "sa_signal_clear_c"
 external alarm_c : int -> int = "sa_alarm_c"
+external sigprocmask_c : int -> int64 -> bytes -> int = "sa_sigprocmask_c"
+external sigpending_c : bytes -> int = "sa_sigpending_c"
 external unix_dup_min_c : int -> int -> int = "sa_unix_dup_min_c"
 external unix_close_fds_c : int -> unit = "sa_unix_close_fds_c"
 external pipe_c : int -> bytes -> int = "sa_pipe_c"
@@ -19673,6 +19675,26 @@ and call_builtin it name args =
       if ret < 0 then last_errno_state := Int64.of_int (-ret);
       VInt (Int64.of_int ret)
   | "sa_signal_pending" -> VInt (signal_pending_c ())
+  | "sa_sigprocmask" ->
+      let buf = Bytes.make 8 '\000' in
+      let ret = sigprocmask_c (Int64.to_int (to_int64 (need 0)))
+                  (to_int64 (need 1)) buf in
+      if ret >= 0 && to_int64 (need 2) <> 0L then
+        bytes_to_ptr it (need 2) buf 8;
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
+  | "sa_sigpending" ->
+      let ret =
+        if to_int64 (need 0) = 0L then -14
+        else begin
+          let buf = Bytes.make 8 '\000' in
+          let r = sigpending_c buf in
+          if r >= 0 then bytes_to_ptr it (need 0) buf 8;
+          r
+        end
+      in
+      if ret < 0 then last_errno_state := Int64.of_int (-ret);
+      VInt (Int64.of_int ret)
   | "sa_alarm" ->
       let ms = to_int64 (need 0) in
       if ms < 0L || ms > 86400000L then begin

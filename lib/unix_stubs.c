@@ -13,6 +13,7 @@
 #include <stdatomic.h>
 #include <sys/time.h>
 #include <fcntl.h>
+#include <string.h>
 
 #include <caml/alloc.h>
 #include <caml/memory.h>
@@ -105,6 +106,36 @@ CAMLprim value sa_signal_clear_c(value unit)
   (void)unit;
   atomic_store_explicit(&sa_signal_pending_bits, 0, memory_order_relaxed);
   return Val_unit;
+}
+CAMLprim value sa_sigprocmask_c(value how, value set, value out)
+{
+  sigset_t s, old;
+  uint64_t bits = (uint64_t)Int64_val(set);
+  int i, h;
+  sigemptyset(&s);
+  for (i = 1; i <= 64; i++)
+    if (bits & (1ULL << (i - 1))) sigaddset(&s, i);
+  h = Int_val(how);
+  if (h < 0 || h > 2) return Val_int(-22);
+  if (sigprocmask(h == 0 ? SIG_BLOCK : h == 1 ? SIG_UNBLOCK : SIG_SETMASK,
+                  &s, &old) < 0)
+    return Val_int(-errno);
+  bits = 0;
+  for (i = 1; i <= 64; i++)
+    if (sigismember(&old, i) == 1) bits |= 1ULL << (i - 1);
+  memcpy(Bytes_val(out), &bits, 8);
+  return Val_int(0);
+}
+CAMLprim value sa_sigpending_c(value out)
+{
+  sigset_t s;
+  uint64_t bits = 0;
+  int i;
+  if (sigpending(&s) < 0) return Val_int(-errno);
+  for (i = 1; i <= 64; i++)
+    if (sigismember(&s, i) == 1) bits |= 1ULL << (i - 1);
+  memcpy(Bytes_val(out), &bits, 8);
+  return Val_int(0);
 }
 CAMLprim value sa_alarm_c(value ms)
 {
