@@ -4760,14 +4760,21 @@ let emit_builtins ~link ~mode m buf =
        Hashtbl.replace declared_set s.fname ();
        if has_body s then Hashtbl.replace defined_set s.fname ())
     m.sigs;
-  let called_set = Hashtbl.create 1024 in
-  Array.iter
-    (fun inst ->
-       match inst.body with
-       | Call { func; dst = _; args = _ } ->
-           Hashtbl.replace called_set func ()
-       | _ -> ())
-    m.insts;
+  (* called_set is only consulted at 9 gating sites; build it
+     lazily so chunks whose gates resolve from declarations alone
+     skip the O(insts) scan *)
+  let called_set =
+    lazy
+      (let t = Hashtbl.create 1024 in
+       Array.iter
+         (fun inst ->
+            match inst.body with
+            | Call { func; dst = _; args = _ } ->
+                Hashtbl.replace t func ()
+            | _ -> ())
+         m.insts;
+       t)
+  in
   let defined name =
     (* runtime mode provides every declared builtin itself; user
        bodies in the runtime module are suppressed, so they must
@@ -4775,8 +4782,122 @@ let emit_builtins ~link ~mode m buf =
     mode <> Runtime && Hashtbl.mem defined_set name
   in
   let declared name = Hashtbl.mem declared_set name in
-  let called name = Hashtbl.mem called_set name in
-  let has_main = List.exists (fun s -> s.fname = "main" && has_body s) m.sigs in
+  let called name = Hashtbl.mem (Lazy.force called_set) name in
+  (* declared-but-not-defined names: the 65 exists_names gates with
+     this predicate short-circuit to false when the set is empty,
+     and probe this set directly otherwise *)
+  let need_set = Hashtbl.create 256 in
+  Hashtbl.iter
+    (fun name () ->
+       if not (defined name) then Hashtbl.replace need_set name ())
+    declared_set;
+  let exists_undef raw =
+    Hashtbl.length need_set > 0
+    && exists_names (fun n -> Hashtbl.mem need_set n) raw
+  in
+  (* one pass over sigs for every prefix gate that used to rescan
+     the whole table (34 List.exists scans, the http_server v2
+     predicate alone repeated 19 times).  Prefix strings and the
+     any-vs-undef distinction are preserved exactly. *)
+  let gate_has_main = ref false in
+  let gate_http_server_v2 = ref false in
+  let gate_term = ref false in
+  let gate_time = ref false in
+  let gate_env = ref false in
+  let gate_io = ref false in
+  let gate_multipart = ref false in
+  let gate_growvec_mem = ref false in
+  let gate_http_mega = ref false in
+  let gate_net_family_undef = ref false in
+  let gate_net_undef = ref false in
+  let gate_tls_shaped_undef = ref false in
+  let gate_ecdsa_pfx_undef = ref false in
+  List.iter
+    (fun fs ->
+       let n = fs.fname in
+       if n = "main" && has_body fs then gate_has_main := true;
+       if not !gate_http_server_v2 && Util.starts_with n "sa_http_server"
+          && (Util.ends_with n "_v2"
+              || Util.starts_with n "sa_http_server_websocket")
+       then gate_http_server_v2 := true;
+       if not !gate_term && Util.starts_with n "sa_term_" then gate_term := true;
+       if not !gate_time && Util.starts_with n "sa_time_" then gate_time := true;
+       if not !gate_env && Util.starts_with n "sa_env_" then gate_env := true;
+       if not !gate_io && Util.starts_with n "sa_io_" then gate_io := true;
+       if not !gate_multipart && Util.starts_with n "sa_std_multipart"
+       then gate_multipart := true;
+       if not !gate_growvec_mem && (Util.starts_with n "sa_growvec_" || n = "sa_mem_copy"
+          || n = "sa_mem_copy_nonoverlapping" || n = "sa_mem_set")
+       then gate_growvec_mem := true;
+       if not !gate_http_mega && (Util.starts_with n "sa_http_" || Util.starts_with n "sa_std_ssh_"
+          || Util.starts_with n "sa_netx_" || Util.starts_with n "sa_ts_"
+          || Util.starts_with n "sa_std_quic_"
+          || Util.starts_with n "sa_std_dtls_"
+          || Util.starts_with n "sa_std_http2_"
+          || Util.starts_with n "sa_std_ws_"
+          || Util.starts_with n "sa_std_tls_"
+          || Util.starts_with n "sa_std_tls_shaped_"
+          || n = "sa_std_ssh_client_connect"
+          || n = "sa_std_ws_client_connect"
+          || n = "sa_std_ws_client_recv" || n = "sa_std_ws_client_close"
+          || n = "sa_std_ws_client_send_text"
+          || n = "sa_std_http2_get_packed_settings"
+          || n = "sa_std_http2_client_request"
+          || n = "sa_std_http2_client_request_with_settings"
+          || n = "sa_std_http2_perform_server_handshake"
+          || n = "sa_std_http2_get_unpacked_settings_json"
+          || n = "sa_std_tls_client_connect"
+          || n = "sa_std_tls_client_connect_config"
+          || n = "sa_std_tls_client_start_tls"
+          || n = "sa_std_tls_client_read"
+          || n = "sa_std_tls_client_write"
+          || n = "sa_std_tls_client_close"
+          || n = "sa_std_tls_client_add_ca_file"
+          || n = "sa_std_tls_server_accept"
+          || n = "sa_std_tls_server_read"
+          || n = "sa_std_tls_server_write"
+          || n = "sa_std_tls_server_close"
+          || n = "sa_std_tls_server_negotiated_json"
+          || n = "sa_std_tls_server_session_verify_result")
+       then gate_http_mega := true;
+       if not (defined n)
+          && not (!gate_net_family_undef && !gate_net_undef
+                  && !gate_tls_shaped_undef && !gate_ecdsa_pfx_undef)
+       then begin
+         if not !gate_net_family_undef && (Util.starts_with n "sa_net_"
+            || Util.starts_with n "sa_std_net_"
+            || Util.starts_with n "sa_std_tls_server_"
+            || Util.starts_with n "sa_std_tls_shaped_"
+            || Util.starts_with n "sa_std_tls_client_"
+            || Util.starts_with n "sa_std_dtls_"
+            || Util.starts_with n "sa_std_quic_"
+            || Util.starts_with n "sa_std_http3_"
+            || Util.starts_with n "sa_std_http2_"
+            || Util.starts_with n "sa_std_ssh_"
+            || Util.starts_with n "sa_std_ws_"
+            || Util.starts_with n "sa_ts_")
+         then gate_net_family_undef := true;
+         if not !gate_net_undef && (Util.starts_with n "sa_net_"
+            || Util.starts_with n "sa_std_net_")
+         then gate_net_undef := true;
+         if not !gate_tls_shaped_undef && Util.starts_with n "sa_std_tls_shaped_"
+         then gate_tls_shaped_undef := true;
+         if not !gate_ecdsa_pfx_undef && (Util.starts_with n "sa_std_tls_"
+            || Util.starts_with n "sa_std_dtls_"
+            || Util.starts_with n "sa_std_ws_"
+            || Util.starts_with n "sa_std_ssh_"
+            || Util.starts_with n "sa_std_quic_"
+            || Util.starts_with n "sa_std_http3_"
+            || Util.starts_with n "sa_std_http2_"
+            || Util.starts_with n "sa_netx_"
+            || Util.starts_with n "sa_ts_"
+            || Util.starts_with n "sa_http_client_websocket"
+            || Util.starts_with n "sa_http_client_req_websocket"
+            || Util.starts_with n "sa_http_server")
+         then gate_ecdsa_pfx_undef := true
+       end)
+    m.sigs;
+  let has_main = !gate_has_main in
   let thr_mode =
     exists_names declared {|sa_thr_create sa_thr_join sa_thr_detach sa_thr_exit sa_thr_self_id
 sa_thr_yield sa_thr_tls_get sa_thr_tls_set sa_thr_after_fork_child
@@ -10996,7 +11117,7 @@ sa_json_writer_finish sa_json_writer_finish_buffer sa_json_writer_free|} then be
     ret|};
     end;
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_json_scanner_new sa_json_scanner_feed sa_json_scanner_end_input
+  if exists_undef {|sa_json_scanner_new sa_json_scanner_feed sa_json_scanner_end_input
 sa_json_scanner_next sa_json_scanner_free sa_json_stream_new
 sa_json_stream_next sa_json_stream_get_slice_ptr
 sa_json_stream_get_slice_len sa_json_stream_free|} then begin
@@ -12418,7 +12539,7 @@ sa_json_scanner_free:
     e "    ret"
   end;
   (* shared core needs at least one fmt entry declared *)
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_mysql_connect sa_pg_connect sa_fmt_i64 sa_fmt_u64 sa_fmt_bool
+  if exists_undef {|sa_mysql_connect sa_pg_connect sa_fmt_i64 sa_fmt_u64 sa_fmt_bool
 sa_fmt_bytes sa_fmt_i64_into sa_fmt_u64_into sa_fmt_bool_into
 sa_fmt_bytes_into sa_fmt_f64 sa_fmt_f64_into sa_fmt_f64_shortest
 sa_fmt_f64_shortest_into fd_open fd_read fd_close signal sqlite3_prepare
@@ -12739,7 +12860,7 @@ sa_signal_pending sa_signal_pending_peek sa_signal_ignore
 sa_signal_default sa_sigprocmask sa_sigpending sa_alarm sa_ioctl
 sa_setitimer sa_getitimer|}
   in
-  if exists_names (fun n -> declared n && not (defined n)) unix_names then begin
+  if exists_undef unix_names then begin
     let errno_write reg =
       if thr_mode && not dynamic then
         e (Printf.sprintf "    mov qword ptr fs:[16], %s" reg)
@@ -12874,7 +12995,7 @@ sa_setitimer sa_getitimer|}
       e "    ud2"
     end;
     (* sa_signal_*: pending-bit delivery, no SA_RESTART *)
-    if exists_names (fun n -> declared n && not (defined n)) {|sa_signal_watch sa_signal_ignore sa_signal_default|}
+    if exists_undef {|sa_signal_watch sa_signal_ignore sa_signal_default|}
     then begin
       e {|.Lsa_signal_handler:
     push rax
@@ -17787,7 +17908,7 @@ sa_username_str:
     ret|};
   end;
   (* ---- sa_term raw/winsize/epoll (ASM) ---- *)
-  if List.exists (fun fs -> Util.starts_with fs.fname "sa_term_") m.sigs then begin
+  if !gate_term then begin
     (* .Lsa_term_fd: rdi=handle -> rax=fd or -1.  1/2/3 are stdio,
        fs/net handles are fd+1000000, epoll handles are >=2000000. *)
     e {|.Lsa_term_fd:
@@ -18246,7 +18367,7 @@ sa_username_str:
     ret|}
   end;
   (* ---- sa_growvec_* + sa_mem_copy (ASM native) ---- *)
-  if List.exists (fun fs -> Util.starts_with fs.fname "sa_growvec_" || fs.fname = "sa_mem_copy" || fs.fname = "sa_mem_copy_nonoverlapping" || fs.fname = "sa_mem_set") m.sigs then begin
+  if !gate_growvec_mem then begin
       e {|.Lgv_alloc_raw:
     mov rcx, [rip + sa_heap_cursor]
     mov rdx, rcx
@@ -18456,7 +18577,7 @@ sa_growvec_free:
     ud2|};
   end;
   (* ---- sa_time_* (ASM) ---- *)
-  if List.exists (fun fs -> Util.starts_with fs.fname "sa_time_") m.sigs then begin
+  if !gate_time then begin
       e {|.Ltime_div_floor:
     mov rax, rdi
     cqo
@@ -20004,7 +20125,7 @@ sa_time_get_day:
     ret|};
   end;
   (* ---- sa_env_* (ASM) ---- *)
-  if List.exists (fun fs -> Util.starts_with fs.fname "sa_env_") m.sigs then begin
+  if !gate_env then begin
       e {|.Lenv_alloc_raw:
     mov rcx, [rip + sa_heap_cursor]
     mov rdx, rcx
@@ -21709,7 +21830,7 @@ sa_env_buffer_free:
     ret|};
   end;
   (* ---- sa_io_* (ASM) ---- *)
-  if List.exists (fun fs -> Util.starts_with fs.fname "sa_io_") m.sigs then begin
+  if !gate_io then begin
       e {|.Lio_alloc_raw:
     mov rcx, [rip + sa_heap_cursor]
     mov rdx, rcx
@@ -22157,7 +22278,7 @@ sa_io_writev_pairs:
     ret|};
   end;
   (* ---- sa_http client/server (ASM, sockets) ---- *)
-  if List.exists (fun fs -> Util.starts_with fs.fname "sa_http_" || Util.starts_with fs.fname "sa_std_ssh_" || Util.starts_with fs.fname "sa_netx_" || Util.starts_with fs.fname "sa_ts_" || Util.starts_with fs.fname "sa_std_quic_" || Util.starts_with fs.fname "sa_std_dtls_" || Util.starts_with fs.fname "sa_std_http2_" || Util.starts_with fs.fname "sa_std_ws_" || Util.starts_with fs.fname "sa_std_tls_" || Util.starts_with fs.fname "sa_std_tls_shaped_" || fs.fname = "sa_std_ssh_client_connect" || fs.fname = "sa_std_ws_client_connect" || fs.fname = "sa_std_ws_client_recv" || fs.fname = "sa_std_ws_client_close" || fs.fname = "sa_std_ws_client_send_text" || fs.fname = "sa_std_http2_get_packed_settings" || fs.fname = "sa_std_http2_client_request" || fs.fname = "sa_std_http2_client_request_with_settings" || fs.fname = "sa_std_http2_perform_server_handshake" || fs.fname = "sa_std_http2_get_unpacked_settings_json" || fs.fname = "sa_std_tls_client_connect" || fs.fname = "sa_std_tls_client_connect_config" || fs.fname = "sa_std_tls_client_start_tls" || fs.fname = "sa_std_tls_client_read" || fs.fname = "sa_std_tls_client_write" || fs.fname = "sa_std_tls_client_close" || fs.fname = "sa_std_tls_client_add_ca_file" || fs.fname = "sa_std_tls_server_accept" || fs.fname = "sa_std_tls_server_read" || fs.fname = "sa_std_tls_server_write" || fs.fname = "sa_std_tls_server_close" || fs.fname = "sa_std_tls_server_negotiated_json" || fs.fname = "sa_std_tls_server_session_verify_result") m.sigs then begin
+  if !gate_http_mega then begin
       e {|.Lh_find_sub:
     push rbx
     push r12
@@ -28018,7 +28139,7 @@ sa_h_authz:
 sa_h_xapikey:
     .byte 120,45,97,112,105,45,107,101,121|};
   end;
-  if (declared "sa_std_ws_client_connect" || declared "sa_std_ws_client_send_text" || declared "sa_std_ws_client_send_binary" || declared "sa_std_ws_client_ping" || declared "sa_std_ws_client_recv" || declared "sa_std_ws_client_close" || declared "sa_http_client_websocket_connect" || declared "sa_http_websocket_read" || declared "sa_http_websocket_write" || declared "sa_http_websocket_free" || declared "sa_http_client_websocket_connect_v2" || declared "sa_http_client_websocket_connect_unix_v2" || declared "sa_http_client_req_websocket_connect_v2" || declared "sa_http_client_req_websocket_connect_unix_v2" || declared "sa_http_websocket_poll_v2" || declared "sa_http_websocket_read_v2" || declared "sa_http_websocket_write_v2" || declared "sa_http_websocket_close_v2" || declared "sa_http_websocket_free_v2" || declared "sa_http_server_websocket_upgrade" || declared "sa_http_server_websocket_read" || declared "sa_http_server_websocket_write" || declared "sa_http_server_websocket_free" || declared "sa_http_server_websocket_upgrade_v2" || declared "sa_http_server_websocket_read_v2" || declared "sa_http_server_websocket_write_v2" || declared "sa_http_server_websocket_poll_v2" || declared "sa_http_server_websocket_close_v2" || declared "sa_http_server_websocket_free_v2" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || declared "sa_http_server_set_max_body_bytes" || declared "sa_http_server_stop_serving" || declared "sa_http_server_serve_threaded") && not (defined "sa_http_client_websocket_connect") && not (defined "sa_http_websocket_read") && not (defined "sa_http_websocket_write") && not (defined "sa_http_websocket_free") then begin
+  if (declared "sa_std_ws_client_connect" || declared "sa_std_ws_client_send_text" || declared "sa_std_ws_client_send_binary" || declared "sa_std_ws_client_ping" || declared "sa_std_ws_client_recv" || declared "sa_std_ws_client_close" || declared "sa_http_client_websocket_connect" || declared "sa_http_websocket_read" || declared "sa_http_websocket_write" || declared "sa_http_websocket_free" || declared "sa_http_client_websocket_connect_v2" || declared "sa_http_client_websocket_connect_unix_v2" || declared "sa_http_client_req_websocket_connect_v2" || declared "sa_http_client_req_websocket_connect_unix_v2" || declared "sa_http_websocket_poll_v2" || declared "sa_http_websocket_read_v2" || declared "sa_http_websocket_write_v2" || declared "sa_http_websocket_close_v2" || declared "sa_http_websocket_free_v2" || declared "sa_http_server_websocket_upgrade" || declared "sa_http_server_websocket_read" || declared "sa_http_server_websocket_write" || declared "sa_http_server_websocket_free" || declared "sa_http_server_websocket_upgrade_v2" || declared "sa_http_server_websocket_read_v2" || declared "sa_http_server_websocket_write_v2" || declared "sa_http_server_websocket_poll_v2" || declared "sa_http_server_websocket_close_v2" || declared "sa_http_server_websocket_free_v2" || !gate_http_server_v2 || declared "sa_http_server_set_max_body_bytes" || declared "sa_http_server_stop_serving" || declared "sa_http_server_serve_threaded") && not (defined "sa_http_client_websocket_connect") && not (defined "sa_http_websocket_read") && not (defined "sa_http_websocket_write") && not (defined "sa_http_websocket_free") then begin
       e {|.Lws_b64:
     push rbx
     push r12
@@ -29815,7 +29936,7 @@ sa_http_websocket_free_v2:
     pop rbx
     ret|};
   end;
-  if (declared "sa_http_server_new" || declared "sa_http_server_start" || declared "sa_http_server_free" || declared "sa_http_server_new_v2" || declared "sa_http_server_start_v2" || declared "sa_http_server_free_v2" || declared "sa_http_server_accept_v2" || declared "sa_http_server_try_ready_v2" || declared "sa_http_server_hist_reset_v2" || declared "sa_http_server_serve_threaded" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_new") && not (defined "sa_http_server_start") && not (defined "sa_http_server_free") then begin
+  if (declared "sa_http_server_new" || declared "sa_http_server_start" || declared "sa_http_server_free" || declared "sa_http_server_new_v2" || declared "sa_http_server_start_v2" || declared "sa_http_server_free_v2" || declared "sa_http_server_accept_v2" || declared "sa_http_server_try_ready_v2" || declared "sa_http_server_hist_reset_v2" || declared "sa_http_server_serve_threaded" || !gate_http_server_v2) && not (defined "sa_http_server_new") && not (defined "sa_http_server_start") && not (defined "sa_http_server_free") then begin
       e {|sa_http_server_new:
     mov rax, [rip + sa_hs_next]
     inc rax
@@ -29931,7 +30052,7 @@ sa_http_server_free:
     xor eax, eax
     ret|};
   end;
-  if (declared "sa_http_server_accept" || declared "sa_http_server_serve_threaded" || declared "sa_http_server_accept_v2" || declared "sa_http_server_try_ready_v2" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_accept") then begin
+  if (declared "sa_http_server_accept" || declared "sa_http_server_serve_threaded" || declared "sa_http_server_accept_v2" || declared "sa_http_server_try_ready_v2" || !gate_http_server_v2) && not (defined "sa_http_server_accept") then begin
       e {|sa_http_server_accept:
     push rbx
     push r12
@@ -30281,7 +30402,7 @@ sa_http_server_free:
     pop rbx
     ret|};
   end;
-  if (declared "sa_http_server_req_get_method" || declared "sa_http_server_req_get_path" || declared "sa_http_server_req_get_body" || declared "sa_http_server_req_get_header" || declared "sa_http_server_req_free" || declared "sa_http_server_req_free_v2" || declared "sa_http_server_req_get_target_v2" || declared "sa_http_server_req_get_query_v2" || declared "sa_http_server_resp_new_v2" || declared "sa_http_server_serve_threaded" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_req_get_method") && not (defined "sa_http_server_req_get_path") && not (defined "sa_http_server_req_get_body") && not (defined "sa_http_server_req_get_header") && not (defined "sa_http_server_req_free") then begin
+  if (declared "sa_http_server_req_get_method" || declared "sa_http_server_req_get_path" || declared "sa_http_server_req_get_body" || declared "sa_http_server_req_get_header" || declared "sa_http_server_req_free" || declared "sa_http_server_req_free_v2" || declared "sa_http_server_req_get_target_v2" || declared "sa_http_server_req_get_query_v2" || declared "sa_http_server_resp_new_v2" || declared "sa_http_server_serve_threaded" || !gate_http_server_v2) && not (defined "sa_http_server_req_get_method") && not (defined "sa_http_server_req_get_path") && not (defined "sa_http_server_req_get_body") && not (defined "sa_http_server_req_get_header") && not (defined "sa_http_server_req_free") then begin
       e {|sa_http_server_req_get_method:
     push rbx
     push r12
@@ -30480,7 +30601,7 @@ sa_http_server_req_free:
     xor eax, eax
     ret|};
   end;
-  if (declared "sa_http_server_resp_stream_new" || declared "sa_http_server_resp_new" || declared "sa_http_server_resp_set_content_type" || declared "sa_http_server_resp_stream_write" || declared "sa_http_server_resp_new_v2" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_stream_new_v2" || declared "sa_http_server_resp_add_header_v2" || declared "sa_http_server_resp_stream_add_header_v2" || declared "sa_http_server_resp_stream_write_v2" || declared "sa_http_server_serve_threaded" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_resp_stream_new") && not (defined "sa_http_server_resp_new") && not (defined "sa_http_server_resp_set_content_type") && not (defined "sa_http_server_resp_stream_write") then begin
+  if (declared "sa_http_server_resp_stream_new" || declared "sa_http_server_resp_new" || declared "sa_http_server_resp_set_content_type" || declared "sa_http_server_resp_stream_write" || declared "sa_http_server_resp_new_v2" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_stream_new_v2" || declared "sa_http_server_resp_add_header_v2" || declared "sa_http_server_resp_stream_add_header_v2" || declared "sa_http_server_resp_stream_write_v2" || declared "sa_http_server_serve_threaded" || !gate_http_server_v2) && not (defined "sa_http_server_resp_stream_new") && not (defined "sa_http_server_resp_new") && not (defined "sa_http_server_resp_set_content_type") && not (defined "sa_http_server_resp_stream_write") then begin
       e {|sa_http_server_resp_stream_new:
     push rbx
     push r12
@@ -30683,7 +30804,7 @@ sa_http_server_resp_stream_write:
     pop rbx
     ret|};
   end;
-  if (declared "sa_http_server_resp_stream_flush" || declared "sa_http_server_resp_stream_end" || declared "sa_http_server_resp_send" || declared "sa_http_server_resp_stream_free" || declared "sa_http_server_resp_free" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_send_v2" || declared "sa_http_server_resp_send_head_v2" || declared "sa_http_server_resp_stream_flush_v2" || declared "sa_http_server_resp_stream_end_v2" || declared "sa_http_server_resp_stream_free_v2" || declared "sa_http_server_serve_threaded" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs) && not (defined "sa_http_server_resp_stream_flush") && not (defined "sa_http_server_resp_stream_end") && not (defined "sa_http_server_resp_send") && not (defined "sa_http_server_resp_stream_free") && not (defined "sa_http_server_resp_free") then begin
+  if (declared "sa_http_server_resp_stream_flush" || declared "sa_http_server_resp_stream_end" || declared "sa_http_server_resp_send" || declared "sa_http_server_resp_stream_free" || declared "sa_http_server_resp_free" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_send_v2" || declared "sa_http_server_resp_send_head_v2" || declared "sa_http_server_resp_stream_flush_v2" || declared "sa_http_server_resp_stream_end_v2" || declared "sa_http_server_resp_stream_free_v2" || declared "sa_http_server_serve_threaded" || !gate_http_server_v2) && not (defined "sa_http_server_resp_stream_flush") && not (defined "sa_http_server_resp_stream_end") && not (defined "sa_http_server_resp_send") && not (defined "sa_http_server_resp_stream_free") && not (defined "sa_http_server_resp_free") then begin
       e {|sa_http_server_resp_stream_flush:
     push rbx
     push r12
@@ -30910,7 +31031,7 @@ sa_http_server_resp_free:
     xor eax, eax
     ret|};
   end;
-  if List.exists (fun fs -> (Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) || fs.fname = "sa_http_server_set_max_body_bytes" || fs.fname = "sa_http_server_stop_serving" || fs.fname = "sa_http_server_serve_threaded") m.sigs then begin
+  if !gate_http_server_v2 || declared "sa_http_server_set_max_body_bytes" || declared "sa_http_server_stop_serving" || declared "sa_http_server_serve_threaded" then begin
       e {|sa_http_server_new_v2:
     test rdi, rdi
     jz .Lsv2_invalid_ret
@@ -32655,7 +32776,7 @@ sa_http_server_websocket_free_v2:
     ret|};
   end;
   (* ---- sa_std multipart (ASM) ---- *)
-  if List.exists (fun fs -> Util.starts_with fs.fname "sa_std_multipart") m.sigs then begin
+  if !gate_multipart then begin
       e {|.Lmp_itoa:
     push rbx
     push r12
@@ -35195,7 +35316,7 @@ sa_toml_array_push_table sa_toml_stringify|}) || declared "sa_yaml_stringify" ||
     ret|}
   end;
   (* ---- sa_str_* / sa_string_* family (mirrors interp semantics) ---- *)
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_str_is_ascii sa_str_eq_ignore_ascii_case sa_str_utf8_validate
+  if exists_undef {|sa_str_is_ascii sa_str_eq_ignore_ascii_case sa_str_utf8_validate
 sa_str_utf8_char_count sa_str_utf8_char_at sa_str_utf8_char_at_byte
 sa_str_utf8_lossy_next sa_str_utf8_char_range_at
 sa_str_trim_ascii_start_index sa_str_trim_ascii_end_len sa_string_concat
@@ -39403,7 +39524,7 @@ sa_std_net_interface_addresses_json:
     e "    xor eax, eax";
     e "    ret"
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_fs_read_file_base64 sa_fs_read_file_base64
+  if exists_undef {|sa_std_fs_read_file_base64 sa_fs_read_file_base64
 sa_fs_write_file_base64|}
   then begin
     e {|.Lsa_fs_b64_val:
@@ -39674,7 +39795,7 @@ sa_fs_write_file_base64|}
     add rsp, 112
     ret|}
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_fs_read_file sa_std_fs_read_to_string sa_std_fs_read_file_base64
+  if exists_undef {|sa_std_fs_read_file sa_std_fs_read_to_string sa_std_fs_read_file_base64
 sa_fs_read_file sa_fs_read_to_string sa_fs_read_file_base64
 sa_fs_read_file_view|}
   then begin
@@ -40833,7 +40954,7 @@ sa_fs_metadata_st_ctime_nsec 1 112 0|});
     add rsp, 4224
     ret|}
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_fs_read_dir_entries sa_std_fs_read_dir_entries
+  if exists_undef {|sa_fs_read_dir_entries sa_std_fs_read_dir_entries
 sa_std_fs_dir_entries_get sa_fs_read_dir_json sa_std_fs_read_dir_json|}
   then begin
     (* .Lsa_fs_read_entries: rdi=pathz rsi=max rdx=errptr -> rax=handle|0 *)
@@ -41288,7 +41409,7 @@ sa_std_fs_dir_entries_get sa_fs_read_dir_json sa_std_fs_read_dir_json|}
     e "    xor eax, eax";
     e "    ret"
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_fs_read_dir_json sa_std_fs_read_dir_json|}
+  if exists_undef {|sa_fs_read_dir_json sa_std_fs_read_dir_json|}
   then begin
     (* .Lsa_fs_dir_json: rdi=pathz rsi=max rdx=errptr -> rax=handle|0 *)
     e {|.Lsa_fs_dir_json:
@@ -41724,7 +41845,7 @@ sa_std_fs_canonicalize:
     xor eax, eax
     ret|}
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_fs_make_dir sa_fs_make_dir_mode sa_fs_mkdir_p|}
+  if exists_undef {|sa_fs_make_dir sa_fs_make_dir_mode sa_fs_mkdir_p|}
   then begin
     (* .Lsa_fs_mkdir_p: rdi=pathz (mutable) esi=mode -> eax=status *)
     e {|.Lsa_fs_mkdir_p:
@@ -41959,20 +42080,8 @@ sa_std_fs_canonicalize:
     ret|}
   end;
   (* ---- ASM net family helpers ---- *)
-  if List.exists (fun fs -> (Util.starts_with fs.fname "sa_net_" ||
-                             Util.starts_with fs.fname "sa_std_net_" ||
-                             Util.starts_with fs.fname "sa_std_tls_server_" ||
-                             Util.starts_with fs.fname "sa_std_tls_shaped_" ||
-                             Util.starts_with fs.fname "sa_std_tls_client_" ||
-                             Util.starts_with fs.fname "sa_std_dtls_" ||
-                             Util.starts_with fs.fname "sa_std_quic_" ||
-                             Util.starts_with fs.fname "sa_std_http3_" ||
-                             Util.starts_with fs.fname "sa_std_http2_" ||
-                             Util.starts_with fs.fname "sa_std_ssh_" ||
-                             Util.starts_with fs.fname "sa_std_ws_" ||
-                             Util.starts_with fs.fname "sa_ts_") &&
-                            not (defined fs.fname)) m.sigs ||
-     exists_names (fun n -> declared n && not (defined n)) {|sa_netx_init sa_netx_listen sa_netx_recv_ticket
+  if !gate_net_family_undef ||
+     exists_undef {|sa_netx_init sa_netx_listen sa_netx_recv_ticket
 sa_std_http2_get_packed_settings sa_std_http2_client_request
 sa_std_http2_client_request_with_settings
 sa_std_http2_perform_server_handshake
@@ -42008,7 +42117,7 @@ sa_std_net_hostname sa_std_last_error sa_std_ws_accept_key
 sa_bytes_buffer_new sa_regex_compile sa_json_stream_new
 sa_json_scanner_new sa_std_tls_client_config_new sa_std_quic_supported
 sa_std_quic_endpoint_create sa_std_tls_client_connect
-sa_fs_dir_entries_bulk sa_std_ssh_buffer_data sa_ts_available|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || exists_names (fun n -> declared n && not (defined n)) {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
+sa_fs_dir_entries_bulk sa_std_ssh_buffer_data sa_ts_available|} || !gate_http_server_v2 || exists_undef {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
 sa_http_server_serve_threaded|}
   then begin
     e {|.Lsa_net_alloc:
@@ -42307,10 +42416,8 @@ sa_http_server_serve_threaded|}
     add rsp, 72
     ret|}
   end;
-  if List.exists (fun fs -> (Util.starts_with fs.fname "sa_net_" ||
-                             Util.starts_with fs.fname "sa_std_net_") &&
-                            not (defined fs.fname)) m.sigs ||
-     exists_names (fun n -> declared n && not (defined n)) {|sa_net_ipv6_parse_ascii sa_net_socket_addr_v6_parse_ascii
+  if !gate_net_undef ||
+     exists_undef {|sa_net_ipv6_parse_ascii sa_net_socket_addr_v6_parse_ascii
 sa_net_ipv6_format_ascii sa_net_socket_addr_v6_format_ascii
 sa_std_net_to_socket_addr_first sa_std_net_to_socket_addr_list|}
   then begin
@@ -42755,10 +42862,8 @@ sa_std_net_to_socket_addr_first sa_std_net_to_socket_addr_list|}
     add rsp, 96
     ret|};
   end;
-  if List.exists (fun fs -> (Util.starts_with fs.fname "sa_net_" ||
-                             Util.starts_with fs.fname "sa_std_net_") &&
-                            not (defined fs.fname)) m.sigs ||
-     exists_names (fun n -> declared n && not (defined n)) {|sa_net_ipv6_format_ascii sa_net_socket_addr_v6_format_ascii
+  if !gate_net_undef ||
+     exists_undef {|sa_net_ipv6_format_ascii sa_net_socket_addr_v6_format_ascii
 sa_net_ipv4_format_ascii sa_net_socket_addr_v4_format_ascii|}
   then begin
     (* .Lsa_net_fmt6_expanded: addressHostText 8 groups *)
@@ -42930,7 +43035,7 @@ sa_net_ipv4_format_ascii sa_net_socket_addr_v4_format_ascii|}
     add rsp, 192
     ret|}
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_net_socket_addr_v4_parse_ascii sa_net_socket_addr_v6_parse_ascii|}
+  if exists_undef {|sa_net_socket_addr_v4_parse_ascii sa_net_socket_addr_v6_parse_ascii|}
   then begin
     (* .Lsa_net_parse_port: rdi=text rsi=len -> rax=port or -1 *)
     e {|.Lsa_net_parse_port:
@@ -43470,10 +43575,8 @@ sa_net_ipv4_format_ascii sa_net_socket_addr_v4_format_ascii|}
     e "    mov eax, [rip + sa_std_last_error_state]";
     e "    ret"
   end;
-  if List.exists (fun fs -> (Util.starts_with fs.fname "sa_net_" ||
-                             Util.starts_with fs.fname "sa_std_net_") &&
-                            not (defined fs.fname)) m.sigs ||
-     exists_names (fun n -> declared n && not (defined n)) {|sa_std_net_to_socket_addr_first sa_std_net_to_socket_addr_list
+  if !gate_net_undef ||
+     exists_undef {|sa_std_net_to_socket_addr_first sa_std_net_to_socket_addr_list
 sa_std_net_addr_list_next sa_std_net_addr_list_remaining
 sa_std_net_addr_list_reset sa_std_net_addr_list_free sa_net_addr_host
 sa_net_addr_host_len sa_net_addr_port sa_net_addr_family
@@ -45621,7 +45724,7 @@ sa_std_net_hostname sa_std_net_addr_reverse_lookup|}
     ret|}
   end;
   (* ---- ASM net TCP/UDP helpers ---- *)
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_net_tcp_listen sa_std_net_tcp_accept sa_std_net_tcp_accept_addr
+  if exists_undef {|sa_std_net_tcp_listen sa_std_net_tcp_accept sa_std_net_tcp_accept_addr
 sa_std_net_tcp_listener_local_addr sa_std_net_tcp_connect
 sa_std_net_tcp_connect_timeout sa_std_net_tcp_connect_timeout_addr
 sa_std_net_tcp_connect_timeout_all sa_std_net_tcp_stream_read
@@ -47721,7 +47824,7 @@ sa_std_net_udp_only_v6 152|});
     ret|};
   end;
   (* ---- ASM net UDP ---- *)
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_net_udp_bind sa_net_udp_bind sa_std_net_udp_send_to
+  if exists_undef {|sa_std_net_udp_bind sa_net_udp_bind sa_std_net_udp_send_to
 sa_std_net_udp_send_to_addr sa_std_net_udp_recv_from
 sa_std_net_udp_peek_from sa_std_net_udp_recv_msg
 sa_std_net_udp_recv_multi sa_std_net_udp_set_multicast_if_v4
@@ -49920,7 +50023,7 @@ sa_std_url_parse:
     ret
 .Lurl_slash: .ascii "/"|};
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
+  if exists_undef {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
 sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len
 sa_std_tls_client_close sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -50103,9 +50206,9 @@ sa_std_tls_shaped_hello_ja3 sa_std_tls_shaped_hello_ja3_string
 sa_std_tls_shaped_hello_ja4 sa_std_tls_shaped_session_blob
 sa_std_tls_server_read sa_std_tls_server_write sa_std_tls_server_close
 sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
-sa_std_tls_server_session_verify_result|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || exists_names (fun n -> declared n && not (defined n)) {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
+sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 || exists_undef {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
 sa_http_server_serve_threaded|}
-       || declared "sa_http_server_serve_threaded" || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs
+       || declared "sa_http_server_serve_threaded" || !gate_http_server_v2
        || declared "sa_http_server_set_max_body_bytes"
        || declared "sa_http_server_stop_serving"
        || declared "sa_http_server_serve_threaded"
@@ -58725,7 +58828,7 @@ end;
     mov eax, 1
     ret|};
 end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
+  if exists_undef {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
 sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len
 sa_std_tls_client_close sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -58881,7 +58984,7 @@ sa_std_tls_shaped_hello_ja3 sa_std_tls_shaped_hello_ja3_string
 sa_std_tls_shaped_hello_ja4 sa_std_tls_shaped_session_blob
 sa_std_tls_server_read sa_std_tls_server_write sa_std_tls_server_close
 sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
-sa_std_tls_server_session_verify_result|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || exists_names (fun n -> declared n && not (defined n)) {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
+sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 || exists_undef {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
 sa_http_server_serve_threaded|}
   then begin
     e {|.Lsa_hash_alloc:
@@ -59426,7 +59529,7 @@ sa_http_server_serve_threaded|}
     xor eax, eax
     ret|};
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_hmac_sha1 sa_hmac_sha256 sa_hmac_sha512|} then begin
+  if exists_undef {|sa_hmac_sha1 sa_hmac_sha256 sa_hmac_sha512|} then begin
     e {|sa_hmac_sha1:
     xor r9d, r9d
     jmp .Lhw_hmac
@@ -59450,7 +59553,7 @@ sa_hmac_sha512:
 .Lhw_hmac_go:
     jmp .Lsa_hmac_gen|};
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_hmac_sha1_hex sa_hmac_sha256_hex|} then begin
+  if exists_undef {|sa_hmac_sha1_hex sa_hmac_sha256_hex|} then begin
     e {|sa_hmac_sha1_hex:
     sub rsp, 128
     mov qword ptr [rsp+96], 0
@@ -59774,7 +59877,7 @@ sa_hmac_sha256_hex:
     add rsp, 512
     ret|};
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_deno_random_uuid sa_pem_decode|}
+  if exists_undef {|sa_deno_random_uuid sa_pem_decode|}
   then begin
     e {|.Lsa15_alloc:
     mov r8, rdi
@@ -60189,9 +60292,8 @@ sa_pem_decode:
     ret|};
   end;
   (* ---- sa_cookie value layer (ASM, RFC 6265) ---- *)
-  if List.exists (fun fs -> Util.starts_with fs.fname "sa_std_tls_shaped_" &&
-                            not (defined fs.fname)) m.sigs ||
-     exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
+  if !gate_tls_shaped_undef ||
+     exists_undef {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
 sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len
 sa_std_tls_client_close sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -60359,7 +60461,7 @@ sa_std_tls_shaped_hello_ja3 sa_std_tls_shaped_hello_ja3_string
 sa_std_tls_shaped_hello_ja4 sa_std_tls_shaped_session_blob
 sa_std_tls_server_read sa_std_tls_server_write sa_std_tls_server_close
 sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
-sa_std_tls_server_session_verify_result|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || exists_names (fun n -> declared n && not (defined n)) {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
+sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 || exists_undef {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
 sa_http_server_serve_threaded|}
   then begin
     e {|# ---- sa_cookie value layer (RFC 6265) ----
@@ -65995,7 +66097,7 @@ end;
       "sa_net_udp_join_multicast_v6";
       "sa_net_udp_leave_multicast_v6" ];
   (* ---- sa_toml document layer (ASM, TOML v1.0) ---- *)
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_toml_parse sa_toml_free sa_toml_last_error sa_toml_kind
+  if exists_undef {|sa_toml_parse sa_toml_free sa_toml_last_error sa_toml_kind
 sa_toml_get_string sa_toml_get_datetime sa_toml_get_i64 sa_toml_get_f64
 sa_toml_get_bool sa_toml_array_len sa_toml_table_len
 sa_toml_array_get_string sa_toml_array_get_i64 sa_toml_new
@@ -71539,7 +71641,7 @@ sa_toml_stringify:
     ret|}
   end;
   (* ---- ASM net unix sockets + test assert externs ---- *)
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_net_unix_listen sa_std_net_unix_accept
+  if exists_undef {|sa_std_net_unix_listen sa_std_net_unix_accept
 sa_std_net_unix_accept_addr sa_std_net_unix_connect sa_std_net_unix_pair
 sa_std_net_unix_addr_from_abstract_name
 sa_std_net_unix_addr_from_pathname sa_std_net_unix_listen_addr
@@ -72562,7 +72664,7 @@ sa_net_unix_addr_abstract_len sa_net_unix_addr_free|}
      equivalent in ocaml-sci process spawn, so none is applied.
      Stack-bounded argv staging: >256 entries or >7936 bytes
      per string reports ERR_NOMEM (5) instead of heap alloc. *)
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_pty_spawn sa_pty_spawn_cwd sa_pty_read sa_pty_write sa_pty_poll
+  if exists_undef {|sa_pty_spawn sa_pty_spawn_cwd sa_pty_read sa_pty_write sa_pty_poll
 sa_pty_resize sa_pty_winsize sa_pty_pid sa_pty_master_fd sa_pty_kill
 sa_pty_try_wait sa_pty_close|}
   then begin
@@ -73399,7 +73501,7 @@ sa_pty_try_wait sa_pty_close|}
     ret|};
   end;
   (* ---- ASM process family ---- *)
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_process_run sa_std_process_run_cwd sa_std_process_spawn
+  if exists_undef {|sa_std_process_run sa_std_process_run_cwd sa_std_process_spawn
 sa_std_process_spawn_cwd sa_std_process_spawn_stream
 sa_std_process_spawn_stream_cwd sa_std_process_spawn_bidi
 sa_std_process_spawn_bidi_cwd sa_std_process_run_command_ext
@@ -74476,7 +74578,7 @@ sa_std_process_spawn_stream_command_ext_groups 3 0 groups
 sa_std_process_run_command_ext_chroot 0 0 chroot
 sa_std_process_spawn_command_ext_chroot 1 0 chroot
 sa_std_process_spawn_stream_command_ext_chroot 3 0 chroot|});
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_process_wait sa_std_process_wait_raw sa_std_process_try_wait
+  if exists_undef {|sa_std_process_wait sa_std_process_wait_raw sa_std_process_try_wait
 sa_std_process_try_wait_raw sa_std_process_kill
 sa_std_process_send_signal sa_std_process_send_process_group_signal
 sa_std_process_kill_process_group sa_std_process_child_id
@@ -75534,7 +75636,7 @@ sa_std_process_exec_command_ext:
     mov eax, r12d
     ret|}
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_yaml_parse sa_yaml_parse_at sa_yaml_count_documents sa_yaml_free
+  if exists_undef {|sa_yaml_parse sa_yaml_parse_at sa_yaml_count_documents sa_yaml_free
 sa_yaml_last_error sa_yaml_kind sa_yaml_get_string sa_yaml_get_i64
 sa_yaml_get_f64 sa_yaml_get_bool sa_yaml_array_len sa_yaml_table_len
 sa_yaml_array_get_string sa_yaml_array_get_i64 sa_yaml_table_key_at
@@ -81552,7 +81654,7 @@ sa_yaml_table_key_at:
     mov [r9], rdx
     xor eax, eax
     ret|};
-    if exists_names (fun n -> declared n && not (defined n)) {|sa_yaml_new sa_yaml_set_string sa_yaml_set_i64 sa_yaml_set_f64
+    if exists_undef {|sa_yaml_new sa_yaml_set_string sa_yaml_set_i64 sa_yaml_set_f64
 sa_yaml_set_bool sa_yaml_set_null sa_yaml_set_table sa_yaml_remove
 sa_yaml_array_push_string sa_yaml_array_push_i64 sa_yaml_array_push_f64
 sa_yaml_array_push_bool sa_yaml_array_push_null sa_yaml_array_push_table
@@ -82938,7 +83040,7 @@ sa_yaml_to_json:
         ("sa_yaml_array_push_table", 1, 7, `None) ];
     end;
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_regex_compile sa_regex_match sa_regex_group_ptr sa_regex_group_len
+  if exists_undef {|sa_regex_compile sa_regex_match sa_regex_group_ptr sa_regex_group_len
 sa_regex_group_start sa_regex_group_count sa_regex_free
 sa_regex_match_free sa_regex_match_all sa_regex_match_list_count
 sa_regex_match_list_at sa_regex_match_list_free sa_regex_replace
@@ -86639,7 +86741,7 @@ sa_regex_split_free:
     mov eax, 2
     ret|};
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
+  if exists_undef {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
 sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len
 sa_std_tls_client_close sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -86798,7 +86900,7 @@ sa_std_tls_shaped_hello_ja3 sa_std_tls_shaped_hello_ja3_string
 sa_std_tls_shaped_hello_ja4 sa_std_tls_shaped_session_blob
 sa_std_tls_server_read sa_std_tls_server_write sa_std_tls_server_close
 sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
-sa_std_tls_server_session_verify_result|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || exists_names (fun n -> declared n && not (defined n)) {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
+sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 || exists_undef {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
 sa_http_server_serve_threaded|} then begin
     e {|    # === TLS client config block (transcribe) ===
     # cfg 256B: [0]magic 1129532500 [8]server_name_p [16]server_name_l
@@ -87447,7 +87549,7 @@ sa_std_tls_shaped_supported:
 .Ltss_bad22:
     mov rax, -22
     ret|};
-    if exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_shaped_connect sa_std_tls_shaped_start_tls
+    if exists_undef {|sa_std_tls_shaped_connect sa_std_tls_shaped_start_tls
 sa_std_tls_shaped_read sa_std_tls_shaped_write sa_std_tls_shaped_close
 sa_std_tls_shaped_negotiated_json sa_std_tls_shaped_peer_cert_chain_json
 sa_std_tls_shaped_session_blob sa_std_tls_shaped_hello_ja3
@@ -87515,7 +87617,7 @@ sa_std_tls_shaped_connect:
     ret|};
     end;
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_hexdec sa_hexdec_simd sa_mfind_u8 sa_mfind_u32 sa_esc_html|} then begin
+  if exists_undef {|sa_hexdec sa_hexdec_simd sa_mfind_u8 sa_mfind_u32 sa_esc_html|} then begin
     e {|    # === peer compare helpers (transcribe) ===
     # .Lmf_sextet: edi=byte -> eax val or -1
 .Lmf_sextet:
@@ -87875,7 +87977,7 @@ sa_b64dec_simd:
     pop rbx
     ret|};
   end;
-  if exists_names (fun n -> (declared n || called n) && not (defined n)) {|sa_mlkem768_keygen sa_mlkem768_encaps sa_mlkem768_decaps|} || (exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
+  if exists_names (fun n -> (declared n || called n) && not (defined n)) {|sa_mlkem768_keygen sa_mlkem768_encaps sa_mlkem768_decaps|} || (exists_undef {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
 sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len
 sa_std_tls_client_close sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -88031,7 +88133,7 @@ sa_std_tls_shaped_hello_ja3 sa_std_tls_shaped_hello_ja3_string
 sa_std_tls_shaped_hello_ja4 sa_std_tls_shaped_session_blob
 sa_std_tls_server_read sa_std_tls_server_write sa_std_tls_server_close
 sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
-sa_std_tls_server_session_verify_result|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs ) then begin
+sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 ) then begin
     e {|# ---- ML-KEM-768 ASM core (FIPS 203), r15=workspace for kpke ----
 .Lmk_memcpy:
     mov rcx, rdx
@@ -89414,7 +89516,7 @@ sa_mlkem768_decaps:
     xor eax, eax
     ret|};
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
+  if exists_undef {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
 sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len
 sa_std_tls_client_close sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -89532,8 +89634,8 @@ sa_ts_query_capture_count sa_ts_query_capture_name
 sa_ts_query_cursor_new sa_ts_query_cursor_free sa_ts_query_exec
 sa_ts_query_next_match sa_ts_query_match_capture sa_ts_tree_edit
 sa_ts_parse_incremental sa_http_server_set_max_body_bytes
-sa_http_server_stop_serving sa_http_server_serve_threaded|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || exists_names (fun n -> declared n && not (defined n)) {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
-sa_http_server_serve_threaded|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs then begin
+sa_http_server_stop_serving sa_http_server_serve_threaded|} || !gate_http_server_v2 || exists_undef {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
+sa_http_server_serve_threaded|} || !gate_http_server_v2 then begin
     e {|    # === probe/JSON buffer family (transcribe) ===
     # buffer block 64B: [0]magic [8]data [16]len
     # magics: QUIC=1128879441 DTLS=1397511236 TLSV=1448299604 H2BF=1178743368 WSCL=1279480663
@@ -89791,7 +89893,7 @@ sa_std_dtls_server_ctx_create:
 .Ldtcf_bad:
     pop rbx
     jmp .Lpf_bad22|};
-    if exists_names (fun n -> declared n && not (defined n)) {|sa_std_dtls_server_accept sa_std_dtls_server_read
+    if exists_undef {|sa_std_dtls_server_accept sa_std_dtls_server_read
 sa_std_dtls_server_write sa_std_dtls_server_close|}
     then emit_dtls_server_asm e
     else begin
@@ -89914,7 +90016,7 @@ sa_std_http3_response_status:
     mov dword ptr [rdx], 0
     jmp .Lpf_bad22|}
     end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
+  if exists_undef {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
 sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len
 sa_std_tls_client_close sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -90070,7 +90172,7 @@ sa_std_tls_shaped_hello_ja3 sa_std_tls_shaped_hello_ja3_string
 sa_std_tls_shaped_hello_ja4 sa_std_tls_shaped_session_blob
 sa_std_tls_server_read sa_std_tls_server_write sa_std_tls_server_close
 sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
-sa_std_tls_server_session_verify_result|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs then begin
+sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 then begin
     e {|# ---- ASM TLS 1.3 client (x25519 + AES128-GCM-SHA256) ----
 .Lt_memcpy:
     mov rcx, rdx
@@ -98849,7 +98951,7 @@ sa_std_tls_server_ctx_set_version_bounds:
     pop r12
     pop rbx
     ret|};
-    if exists_names (fun n -> declared n && not (defined n)) {|sa_std_dtls_server_accept sa_std_dtls_server_read
+    if exists_undef {|sa_std_dtls_server_accept sa_std_dtls_server_read
 sa_std_dtls_server_write sa_std_dtls_server_close
 sa_std_tls_server_accept sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -103582,7 +103684,7 @@ sa_std_tls_server_peer_cert_chain_json:
 .Lsx_ca3: .ascii "/etc/pki/tls/cert.pem"
 .Lsw_data_skip:|};
     end;
-    if exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_shaped_connect sa_std_tls_shaped_start_tls
+    if exists_undef {|sa_std_tls_shaped_connect sa_std_tls_shaped_start_tls
 sa_std_tls_shaped_read sa_std_tls_shaped_write sa_std_tls_shaped_close
 sa_std_tls_shaped_negotiated_json sa_std_tls_shaped_peer_cert_chain_json
 sa_std_tls_shaped_session_blob sa_std_tls_shaped_hello_ja3
@@ -114091,7 +114193,7 @@ sa_std_http2_nghttp2_version_json:
     mov qword ptr [rdi], 0
     mov rax, -22
     ret|};
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_http2_client_request sa_std_http2_client_request_with_settings
+  if exists_undef {|sa_std_http2_client_request sa_std_http2_client_request_with_settings
 sa_std_http2_get_packed_settings sa_std_http2_get_unpacked_settings_json
 sa_std_http2_perform_server_handshake|} then begin
     e {|.Lh2_append_setting:
@@ -116418,7 +116520,7 @@ sa_h2_meta_mid3:
 sa_h2_meta_post:
     .ascii ",\"frames\":[\"SETTINGS\",\"SETTINGS_ACK\"]}"|};
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_netx_init sa_netx_listen sa_netx_recv_ticket sa_netx_push_outbound
+  if exists_undef {|sa_netx_init sa_netx_listen sa_netx_recv_ticket sa_netx_push_outbound
 sa_netx_broadcast sa_netx_close_slot sa_netx_shutdown|} then begin
     e {|.Lnetx_enqueue:
     push rbx
@@ -117352,7 +117454,7 @@ sa_netx_recv_ticket:
     pop r12
     pop rbx
     ret|};
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_ws_client_send_text sa_std_ws_client_send_binary
+  if exists_undef {|sa_std_ws_client_send_text sa_std_ws_client_send_binary
 sa_std_ws_client_ping sa_std_ws_client_recv sa_std_ws_client_close|} then begin
     e {|sa_std_ws_client_send_text:
     mov ecx, 1
@@ -117578,7 +117680,7 @@ sa_std_ws_client_buffer_free:
 .Lpf_h2_sensitive: .ascii "[\"authorization\",\"proxy-authorization\",\"cookie\",\"set-cookie\",\"x-api-key\",\"x-auth-token\"]"
 .Lpf_ws_status: .ascii "{\"module\":\"ws_client\",\"backend\":\"pure-zig-rfc6455\",\"supported\":true,\"wss\":true}"|};
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
+  if exists_undef {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
 sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len
 sa_std_tls_client_close sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -117724,7 +117826,7 @@ sa_std_tls_shaped_hello_ja3 sa_std_tls_shaped_hello_ja3_string
 sa_std_tls_shaped_hello_ja4 sa_std_tls_shaped_session_blob
 sa_std_tls_server_read sa_std_tls_server_write sa_std_tls_server_close
 sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
-sa_std_tls_server_session_verify_result|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || exists_names (fun n -> declared n && not (defined n)) {|sa_std_ws_client_connect sa_std_ws_client_send_text
+sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 || exists_undef {|sa_std_ws_client_connect sa_std_ws_client_send_text
 sa_std_ws_client_send_binary sa_std_ws_client_ping sa_std_ws_client_recv
 sa_std_ws_client_close sa_std_ws_client_add_ca_file
 sa_http_client_websocket_connect sa_http_websocket_read
@@ -119579,9 +119681,7 @@ sa_ecdsa_p256_public_key_from_spki:
     add rsp, 1024
     ret|};
 
-    if (declared "sa_ecdsa_p256_sign" && not (defined "sa_ecdsa_p256_sign")) || List.exists (fun fs -> not (defined fs.fname) && exists_names (fun pfx -> Util.starts_with fs.fname pfx) {|sa_std_tls_ sa_std_dtls_ sa_std_ws_ sa_std_ssh_ sa_std_quic_
-sa_std_http3_ sa_std_http2_ sa_netx_ sa_ts_ sa_http_client_websocket
-sa_http_client_req_websocket sa_http_server|}) m.sigs then begin
+    if (declared "sa_ecdsa_p256_sign" && not (defined "sa_ecdsa_p256_sign")) || !gate_ecdsa_pfx_undef then begin
     (* ---- ECDSA P-384 sign/verify: 6-limb Jacobian, a=-3 ---- *)
     let qsl n = Printf.sprintf "[rsp+%d]" n in
     let qcall routine dst a b =
@@ -120862,7 +120962,7 @@ sa_http_client_req_websocket sa_http_server|}) m.sigs then begin
     end;
 
 
-    if (declared "sa_ecdsa_p256_sign" && not (defined "sa_ecdsa_p256_sign")) || exists_names (fun n -> declared n && not (defined n)) {|sa_std_dtls_server_accept sa_std_dtls_server_read
+    if (declared "sa_ecdsa_p256_sign" && not (defined "sa_ecdsa_p256_sign")) || exists_undef {|sa_std_dtls_server_accept sa_std_dtls_server_read
 sa_std_dtls_server_write sa_std_dtls_server_close
 sa_std_tls_server_accept sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -121042,7 +121142,7 @@ sa_std_tls_server_session_verify_result|} then begin
     add rsp, 2048
     ret|};
     end;
-    if exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
+    if exists_undef {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
 sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len
 sa_std_tls_client_close sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -121196,7 +121296,7 @@ sa_std_tls_shaped_hello_ja3 sa_std_tls_shaped_hello_ja3_string
 sa_std_tls_shaped_hello_ja4 sa_std_tls_shaped_session_blob
 sa_std_tls_server_read sa_std_tls_server_write sa_std_tls_server_close
 sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
-sa_std_tls_server_session_verify_result|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || exists_names (fun n -> declared n && not (defined n)) {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
+sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 || exists_undef {|sa_http_server_set_max_body_bytes sa_http_server_stop_serving
 sa_http_server_serve_threaded|}
     then begin
     e {|# ---- AES-GCM ----
@@ -122085,7 +122185,7 @@ sa_aes_gcm_decrypt:
     .byte 225,248,152,17,105,217,142,148,155,30,135,233,206,85,40,223
     .byte 140,161,137,13,191,230,66,104,65,153,45,15,176,84,187,22|};
     end;
-    if exists_names (fun n -> declared n && not (defined n)) {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
+    if exists_undef {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
 sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len
 sa_std_tls_client_close sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -122223,7 +122323,7 @@ sa_std_tls_shaped_hello_ja3 sa_std_tls_shaped_hello_ja3_string
 sa_std_tls_shaped_hello_ja4 sa_std_tls_shaped_session_blob
 sa_std_tls_server_read sa_std_tls_server_write sa_std_tls_server_close
 sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
-sa_std_tls_server_session_verify_result|} || List.exists (fun fs -> Util.starts_with fs.fname "sa_http_server" && (Util.ends_with fs.fname "_v2" || Util.starts_with fs.fname "sa_http_server_websocket")) m.sigs || exists_names (fun n -> declared n && not (defined n)) {|sa_std_ws_client_connect sa_std_ws_client_send_text
+sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 || exists_undef {|sa_std_ws_client_connect sa_std_ws_client_send_text
 sa_std_ws_client_send_binary sa_std_ws_client_ping sa_std_ws_client_recv
 sa_std_ws_client_close sa_std_ws_client_add_ca_file
 sa_http_client_websocket_connect sa_http_websocket_read
@@ -123522,7 +123622,7 @@ sa_rsa_spki_to_jwk:
 .Lrsa_json_pre: .ascii "{\"kty\":\"RSA\",\"n\":\""
 .Lrsa_json_mid: .ascii "\",\"e\":\""|};
     end;
-    if (declared "sa_rsa_pkcs1_verify" && not (defined "sa_rsa_pkcs1_verify")) || (declared "sa_rsa_pkcs1_sign" && not (defined "sa_rsa_pkcs1_sign")) || (declared "sa_rsa_oaep_sha256_decrypt" && not (defined "sa_rsa_oaep_sha256_decrypt")) || (declared "sa_rsa_generate_keypair" && not (defined "sa_rsa_generate_keypair")) || exists_names (fun n -> declared n && not (defined n)) {|sa_std_dtls_server_accept sa_std_dtls_server_read
+    if (declared "sa_rsa_pkcs1_verify" && not (defined "sa_rsa_pkcs1_verify")) || (declared "sa_rsa_pkcs1_sign" && not (defined "sa_rsa_pkcs1_sign")) || (declared "sa_rsa_oaep_sha256_decrypt" && not (defined "sa_rsa_oaep_sha256_decrypt")) || (declared "sa_rsa_generate_keypair" && not (defined "sa_rsa_generate_keypair")) || exists_undef {|sa_std_dtls_server_accept sa_std_dtls_server_read
 sa_std_dtls_server_write sa_std_dtls_server_close
 sa_std_tls_server_accept sa_std_tls_shaped_connect
 sa_std_tls_shaped_start_tls sa_std_tls_shaped_read
@@ -125695,7 +125795,7 @@ sa_rsa_generate_keypair:
 .Le_base: .quad 0xc9562d608f25d51a, 0x692cc7609525a7b2, 0xc0a4e231fdd6dc5c, 0x216936d3cd6e53fe, 0x6666666666666658, 0x6666666666666666, 0x6666666666666666, 0x6666666666666666, 1, 0, 0, 0, 0x6dde8ab3a5b7dda3, 0x20f09f80775152f5, 0x66ea4e8e64abe37d, 0x67875f0fd78b7665|};
   end;
   if dynamic
-     && exists_names (fun n -> declared n && not (defined n)) {|sa_keyring_available sa_keyring_set sa_keyring_get sa_keyring_remove
+     && exists_undef {|sa_keyring_available sa_keyring_set sa_keyring_get sa_keyring_remove
 sa_std_quic_supported sa_std_http3_supported
 sa_std_quic_capabilities_json sa_std_quic_endpoint_create
 sa_std_quic_endpoint_destroy sa_std_quic_client_connect
@@ -125717,10 +125817,10 @@ sa_ts_query_next_match sa_ts_query_match_capture sa_ts_tree_edit
 sa_ts_parse_incremental|}
   then Dyn_loader_asm.emit_dl_streq e;
   if dynamic
-     && exists_names (fun n -> declared n && not (defined n)) {|sa_keyring_available sa_keyring_set sa_keyring_get sa_keyring_remove|}
+     && exists_undef {|sa_keyring_available sa_keyring_set sa_keyring_get sa_keyring_remove|}
   then Dyn_loader_asm.emit_keyring_dynamic e;
   if dynamic
-     && exists_names (fun n -> declared n && not (defined n)) {|sa_std_quic_supported sa_std_http3_supported
+     && exists_undef {|sa_std_quic_supported sa_std_http3_supported
 sa_std_quic_capabilities_json sa_std_quic_endpoint_create
 sa_std_quic_endpoint_destroy sa_std_quic_client_connect
 sa_std_quic_server_listen sa_std_quic_server_poll
@@ -125729,7 +125829,7 @@ sa_std_quic_conn_handshake_completed sa_std_quic_conn_close
 sa_std_quic_stream_open sa_std_quic_stream_write sa_std_quic_stream_read|}
   then Dyn_loader_asm.emit_quic_dynamic e;
   if dynamic
-     && exists_names (fun n -> declared n && not (defined n)) {|sa_ts_available sa_ts_parser_new sa_ts_parser_free
+     && exists_undef {|sa_ts_available sa_ts_parser_new sa_ts_parser_free
 sa_ts_parser_set_language sa_ts_parse sa_ts_tree_free sa_ts_tree_root
 sa_ts_tree_sexp sa_ts_node_free sa_ts_node_type sa_ts_node_text
 sa_ts_node_byte_range sa_ts_node_child_count
@@ -125742,7 +125842,7 @@ sa_ts_query_cursor_new sa_ts_query_cursor_free sa_ts_query_exec
 sa_ts_query_next_match sa_ts_query_match_capture sa_ts_tree_edit
 sa_ts_parse_incremental|}
   then Dyn_loader_asm.emit_ts_dynamic e;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_bcrypt_hash sa_bcrypt_verify sa_std_ssh_auth_keyfile
+  if exists_undef {|sa_bcrypt_hash sa_bcrypt_verify sa_std_ssh_auth_keyfile
 sa_keyring_available sa_keyring_set sa_keyring_get sa_keyring_remove|}
   then begin
     e {|# ---- bcrypt native EksBlowfish + keyring unsupported ----
@@ -126615,7 +126715,7 @@ sa_fs_dir_entries_bulk:
     xor eax, eax
     ret|}
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_pg_connect sa_pg_close sa_pg_exec sa_pg_prepare sa_pg_execute|}
+  if exists_undef {|sa_pg_connect sa_pg_close sa_pg_exec sa_pg_prepare sa_pg_execute|}
   then begin
     e {|    # === sa_pg ASM bounded wire v3 client ===
     # conn struct 1024B x4, fields 32/conn, rows 128x16, arena/msg 64K/conn
@@ -130640,7 +130740,7 @@ sa_pg_rows_affected:
     pop r12
     ret|};
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_pg_connect sa_pg_close sa_pg_exec sa_pg_prepare sa_pg_execute|}
+  if exists_undef {|sa_pg_connect sa_pg_close sa_pg_exec sa_pg_prepare sa_pg_execute|}
   then begin
     e {|    # .Lpg_stmt_of: rdi handle -> rax stmt or 0
 .Lpg_stmt_of:
@@ -131337,7 +131437,7 @@ sa_pg_execute:
     pop r12
     ret|};
   end;
-  if exists_names (fun n -> declared n && not (defined n)) {|sa_mysql_connect sa_mysql_query sa_mysql_prepare sa_mysql_stmt_execute|}
+  if exists_undef {|sa_mysql_connect sa_mysql_query sa_mysql_prepare sa_mysql_stmt_execute|}
   then begin
     e {|    # .Lmy_conn_of: rdi handle -> rax conn or 0
 .Lmy_conn_of:
@@ -135701,7 +135801,11 @@ sa_mysql_result_warnings:
      once -- the old List.mem over ~1100 builtin names per extern
      sig made this O(externs * builtins) fixed cost per chunk
      (komodo backend profile, 64479) *)
-  if mode <> Runtime then begin
+  if mode <> Runtime
+     && List.exists
+          (fun fsig -> is_extern fsig && not (defined fsig.fname))
+          m.sigs
+  then begin
     let builtin_set = Lazy.force builtin_extern_set in
     List.iter
       (fun fsig ->
