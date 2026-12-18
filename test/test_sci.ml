@@ -19770,6 +19770,74 @@ let test_interp_alloc_cap () =
     0 "ok\n";
   Unix.putenv "SA_INTERP_MAX_BYTES" "268435456"
 
+(* growvec overflow threshold must stay in OCaml int (63-bit) domain:
+   Int64.to_int (Int64.max_int / 1) truncates to -1, so elem_size=1
+   always panicked 1216 in interp (extend had the same truncation).
+   Regression: elem=1 new+push+extend works; a true overflow still
+   panics 1216 (exit 128 + (1216 land 0x7f) = 192). *)
+let test_growvec_elem1_interp () =
+  expect_run "growvec elem1 new push extend interp"
+    (prog
+       "@const SRC = utf8:\"hi\"\n\
+        @extern sa_growvec_new(elem_size: u64, max_elems: u64) -> ^ptr\n\
+        @extern sa_growvec_push(^gv: ptr, value: u64, elem_size: u64) -> ^ptr\n\
+        @extern sa_growvec_extend_from_slice(^gv: ptr, &slice: ptr, elem_size: u64) -> ^ptr\n\
+        @extern sa_growvec_len(&gv: ptr) -> u64\n\
+        @extern sa_growvec_data_ptr(&gv: ptr) -> &ptr\n\
+        @extern sa_growvec_free(^gv: ptr) -> void\n\
+        @ffi_wrapper main() -> i32:\n\
+        L_ENTRY:\n\
+            gv = call @sa_growvec_new(1, 16)\n\
+            gv2 = call @sa_growvec_push(^gv, 65, 1)\n\
+            slice = stack_alloc 16\n\
+            store slice+0, &SRC as ptr\n\
+            store slice+8, 2 as u64\n\
+            gv3 = call @sa_growvec_extend_from_slice(^gv2, &slice, 1)\n\
+            n = call @sa_growvec_len(&gv3)\n\
+            base = call @sa_growvec_data_ptr(&gv3)\n\
+            b0 = load base+0 as u8\n\
+            b1 = load base+1 as u8\n\
+            b2 = load base+2 as u8\n\
+            ok_n = eq n, 3\n\
+            ok_b0 = eq b0, 65\n\
+            ok_b1 = eq b1, 104\n\
+            ok_b2 = eq b2, 105\n\
+            a1 = and ok_n, ok_b0\n\
+            a2 = and ok_b1, ok_b2\n\
+            all = and a1, a2\n\
+            !n\n\
+            !b0\n\
+            !b1\n\
+            !b2\n\
+            !ok_n\n\
+            !ok_b0\n\
+            !ok_b1\n\
+            !ok_b2\n\
+            !a1\n\
+            !a2\n\
+            !base\n\
+            !slice\n\
+            call @sa_growvec_free(^gv3)\n\
+            br all -> L_OK, L_BAD\n\
+        L_OK:\n\
+            !all\n\
+            call @sa_print_bytes(&OK_MSG, 3)\n\
+            return 0\n\
+        L_BAD:\n\
+            !all\n\
+            call @sa_print_bytes(&ERR_MSG, 4)\n\
+            return 1\n")
+    0 "ok\n";
+  expect_run "growvec reservation overflow panic 1216"
+    (prog
+       "@extern sa_growvec_new(elem_size: u64, max_elems: u64) -> ^ptr\n\
+        @ffi_wrapper main() -> i32:\n\
+        L_ENTRY:\n\
+        \    gv = call @sa_growvec_new(8, 1152921504606846976)\n\
+        \    !gv\n\
+        \    return 0\n")
+    192 ""
+
 let test_arena_alloc () =
   let src =
     prog
@@ -32311,6 +32379,7 @@ let () =
   test_cons_heap ();
   test_arena_alloc ();
   test_interp_alloc_cap ();
+  test_growvec_elem1_interp ();
   test_stdlib_exits ();
   test_quic_loader ();
   test_quic_loopback ();

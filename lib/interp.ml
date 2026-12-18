@@ -26330,7 +26330,12 @@ and call_builtin it name args =
       let elem_size = Int64.to_int (to_int64 (need 0)) in
       let max_elems = Int64.to_int (to_int64 (need 1)) in
       let eff_max = if max_elems = 0 then 1048576 else max_elems in
-      if elem_size > 0 && eff_max > Int64.to_int (Int64.div Int64.max_int (Int64.of_int elem_size)) then
+      (* Threshold must stay in OCaml int (63-bit) domain: converting
+         Int64.max_int / 1 via Int64.to_int truncates to -1, which made
+         every elem_size=1 reservation panic 1216.  max_int / elem_size
+         is also the bound that keeps [eff_max * elem_size] below from
+         wrapping. *)
+      if elem_size > 0 && eff_max > max_int / elem_size then
         raise (Panic_exn (1216, "growvec reservation overflow"));
       let raw = eff_max * elem_size in
       let rsv =
@@ -26388,7 +26393,8 @@ and call_builtin it name args =
       if add_len <> 0 then begin
         let len = Int64.to_int (to_int64 (mem_load it (ptr_add gv 8) U64)) in
         let cap = Int64.to_int (to_int64 (mem_load it (ptr_add gv 16) U64)) in
-        if add_len < 0 || len > Int64.to_int Int64.max_int - add_len then
+        (* Same 63-bit truncation: Int64.to_int Int64.max_int = -1. *)
+        if add_len < 0 || len > max_int - add_len then
           raise (Panic_exn (1216, "growvec extend overflow"));
         let needed = len + add_len in
         if needed > cap then
