@@ -7467,6 +7467,21 @@ let test_asm_e2e () =
              !st\n\
              !c\n\
              !arr\n\
+             st = call @sa_json_object_get_bool(root, &K_N, 0, &slot)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_object_get_i64(root, &K_N, 0, &slot)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_json_object_get_f64(root, &K_N, 0, &slot)\n\
+             c = call @chk(st, 3)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
              st = call @sa_json_free(root)\n\
              c = call @chk(st, 0)\n\
              cnt = add cnt, c\n\
@@ -7474,7 +7489,7 @@ let test_asm_e2e () =
              !c\n\
              !root\n\
              !slot\n\
-             ok = eq cnt, 22\n\
+             ok = eq cnt, 25\n\
              !cnt\n\
              br ok -> L_Y, L_N\n\
          L_Y:\n\
