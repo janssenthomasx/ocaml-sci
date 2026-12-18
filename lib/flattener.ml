@@ -47,6 +47,9 @@ type ctx = {
      in from the cache manifest): collect and INCLUDE expansion
      reuse it instead of re-reading the same file *)
   contents : (string, string) Hashtbl.t;
+  (* directories whose sidecar snapshot this ctx already
+     mtime-validated (see sidecar_exists) *)
+  sidecar_validated : (string, unit) Hashtbl.t;
 }
 
 let trap_at (t : Trap.t) ~file ~lineno ~msg ?hint ?reg () =
@@ -334,45 +337,72 @@ let parse_import_path text ~file ~lineno =
    go direct (a one-off file in a huge directory must not pay
    a full readdir), after that the directory is snapshotted
    once into a name set and probes become hash lookups.
-   Stale risk is the accepted resolve-memo class: a sidecar
-   created mid-process after its directory snapshot is missed
-   until the next process.  A failed readdir disables the
-   snapshot for that directory permanently (direct probes). *)
-let sidecar_dir_sets : (string, (string, unit) Hashtbl.t option) Hashtbl.t =
+   The snapshot carries the directory mtime and is validated
+   once per ctx (one stat per directory per unit): a sidecar
+   appearing between units changes the directory mtime, the
+   snapshot is dropped, and the cache manifest rekeys as its
+   contract requires.  Within one collect a just-created
+   sidecar may still be missed -- same class as the contents
+   table.  A failed readdir disables the snapshot for that
+   directory permanently (direct probes). *)
+let sidecar_dir_sets :
+    (string, ((string, unit) Hashtbl.t * float) option) Hashtbl.t =
   Hashtbl.create 64
 
 let sidecar_probe_counts : (string, int) Hashtbl.t = Hashtbl.create 64
 
-let sidecar_exists sib =
+let dir_mtime dir =
+  try (Unix.stat dir).Unix.st_mtime with _ -> -1.0
+
+let sidecar_exists ctx sib =
   let dir = dirname sib in
-  match Hashtbl.find_opt sidecar_dir_sets dir with
-  | Some (Some names) -> Hashtbl.mem names (Filename.basename sib)
-  | Some None -> Sys.file_exists sib
+  let snapshot () =
+    match Hashtbl.find_opt sidecar_dir_sets dir with
+    | Some (Some (names, mtime)) ->
+        if Hashtbl.mem ctx.sidecar_validated dir then Some names
+        else begin
+          Hashtbl.replace ctx.sidecar_validated dir ();
+          if dir_mtime dir = mtime then Some names
+          else begin
+            Hashtbl.remove sidecar_dir_sets dir;
+            Hashtbl.remove sidecar_probe_counts dir;
+            None
+          end
+        end
+    | _ -> None
+  in
+  match snapshot () with
+  | Some names -> Hashtbl.mem names (Filename.basename sib)
   | None ->
-      let n =
-        match Hashtbl.find_opt sidecar_probe_counts dir with
-        | Some n -> n
-        | None -> 0
-      in
-      if n < 32 then begin
-        Hashtbl.replace sidecar_probe_counts dir (n + 1);
-        Sys.file_exists sib
-      end
-      else begin
-        let names =
-          try
-            let t = Hashtbl.create 256 in
-            Array.iter
-              (fun name -> Hashtbl.replace t name ())
-              (Sys.readdir dir);
-            Some t
-          with _ -> None
-        in
-        Hashtbl.replace sidecar_dir_sets dir names;
-        match names with
-        | Some t -> Hashtbl.mem t (Filename.basename sib)
-        | None -> Sys.file_exists sib
-      end
+      (match Hashtbl.find_opt sidecar_dir_sets dir with
+       | Some None -> Sys.file_exists sib
+       | _ ->
+           let n =
+             match Hashtbl.find_opt sidecar_probe_counts dir with
+             | Some n -> n
+             | None -> 0
+           in
+           if n < 32 then begin
+             Hashtbl.replace sidecar_probe_counts dir (n + 1);
+             Sys.file_exists sib
+           end
+           else begin
+             let mtime = dir_mtime dir in
+             let names =
+               try
+                 let t = Hashtbl.create 256 in
+                 Array.iter
+                   (fun name -> Hashtbl.replace t name ())
+                   (Sys.readdir dir);
+                 Some (t, mtime)
+               with _ -> None
+             in
+             Hashtbl.replace sidecar_dir_sets dir names;
+             Hashtbl.replace ctx.sidecar_validated dir ();
+             match names with
+             | Some (t, _) -> Hashtbl.mem t (Filename.basename sib)
+             | None -> Sys.file_exists sib
+           end)
 
 let stem_of path =
   let n = String.length path in
@@ -427,7 +457,7 @@ let rec collect_file_into_canon ctx buf ~sidecar ~orig canon =
       List.iter
         (fun ext ->
            let sib = stem_of canon ^ ext in
-           if sidecar_exists sib then
+           if sidecar_exists ctx sib then
              collect_file_into_canon ctx buf ~sidecar:true ~orig:sib sib)
         [ ".sai"; ".sal" ];
     (* fused scan: lines are pushed / imports expanded during the
@@ -3186,7 +3216,8 @@ let flatten_lines ?contents ~extra_paths root_lines =
       pending_upstream = None;
       macro_serial = 0;
       sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0;
-      contents = (match contents with Some c -> c | None -> Hashtbl.create 8) }
+      contents = (match contents with Some c -> c | None -> Hashtbl.create 8);
+      sidecar_validated = Hashtbl.create 4 }
   in
   (* Profile segments are split honestly: collect_macros used to
      include materialize + check_forbidden.  Now prescan/materialize/
@@ -3240,7 +3271,8 @@ let parse_file ?(extra_paths = []) ?contents ?root_lines path =
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0;
-      contents = (match contents with Some c -> c | None -> Hashtbl.create 8) }
+      contents = (match contents with Some c -> c | None -> Hashtbl.create 8);
+      sidecar_validated = Hashtbl.create 4 }
   in
   let tc0 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   (* [root_lines] is the collect traversal dependency_manifest
@@ -3285,7 +3317,7 @@ let dependency_manifest ?(extra_paths = []) path =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
   in
   let root_lines = collect_file ctx0 ~sidecar:false path in
   (* INCLUDE targets: same ancestor search as macro expansion
@@ -3447,7 +3479,7 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
   in
   let buf = line_buf_create () in
   List.iter
@@ -3472,6 +3504,6 @@ let parse_call_args_text args_text =
       consts = Hashtbl.create 4; extra_paths = []; sigs_rev = []; sig_tbl = Hashtbl.create 64;
       consts_rev = []; const_count = 0; insts_rev = []; inst_count = 0; expanded_counter = 0;
       pending_upstream = None; macro_serial = 0; sig_counter = 0;
-      include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8 }
+      include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
   in
   parse_call_args ctx args_text ~file:"<sab>" ~lineno:0
