@@ -83,24 +83,41 @@ type state = {
      Candidates are re-filtered against the row flag/mask, so a
      superset is sound; missing a flagged id would not be. *)
   mutable roots : IntSet.t;
-  locks : (int, int) Hashtbl.t;
-  atomics : ((int * int64), atomic_ordering) Hashtbl.t;
-  children : (int, int list) Hashtbl.t;
+  (* side tables are copy-on-write: clone shares them and sets
+     [shared] on both states; the first mutation through
+     [ensure_owned] copies all three.  Most blocks never touch
+     locks/atomics/children, so cloning was three empty-table
+     copies per block edge. *)
+  mutable shared : bool;
+  mutable locks : (int, int) Hashtbl.t;
+  mutable atomics : ((int * int64), atomic_ordering) Hashtbl.t;
+  mutable children : (int, int list) Hashtbl.t;
 }
 
 let new_state () =
   { rows = IntMap.empty;
     roots = IntSet.empty;
+    shared = false;
     locks = Hashtbl.create 16;
     atomics = Hashtbl.create 16;
     children = Hashtbl.create 16 }
 
+let ensure_owned st =
+  if st.shared then begin
+    st.locks <- Hashtbl.copy st.locks;
+    st.atomics <- Hashtbl.copy st.atomics;
+    st.children <- Hashtbl.copy st.children;
+    st.shared <- false
+  end
+
 let clone_state_go st =
+  st.shared <- true;
   { rows = st.rows;
     roots = st.roots;
-    locks = Hashtbl.copy st.locks;
-    atomics = Hashtbl.copy st.atomics;
-    children = Hashtbl.copy st.children }
+    shared = true;
+    locks = st.locks;
+    atomics = st.atomics;
+    children = st.children }
 
 let clone_state st =
   incr stat_clones;
@@ -266,6 +283,7 @@ let bind st fctx inst id mask ?(okind = o_none) ?(oid = 0) ?(stack = false)
      let cur =
        match Hashtbl.find_opt st.children iparent with Some l -> l | None -> []
      in
+     ensure_owned st;
      Hashtbl.replace st.children iparent (id :: cur)
    end);
   id
@@ -364,6 +382,7 @@ let unlock_view st view_id =
        match Hashtbl.find_opt st.locks parent with Some n -> n | None -> 0
      in
      let refs = max 0 (refs - 1) in
+     ensure_owned st;
      Hashtbl.replace st.locks parent refs;
      if refs = 0 &&
         mask_of st parent land Cap.mask_borrow_view = 0 &&
@@ -388,6 +407,7 @@ let unlock_view st view_id =
                        iparent = -1;
                        flags = r.flags lor f_ephemeral }))
             kids;
+          ensure_owned st;
           Hashtbl.remove st.children view_id
       | None -> ());
   set_mask st view_id (0)
@@ -528,6 +548,7 @@ let do_borrow st fctx inst dst_id src_name mut =
       in
       ignore
         (bind st fctx inst dst_id view_mask ~okind:o_reg ~oid:sid ~mut ());
+      ensure_owned st;
       Hashtbl.replace st.locks sid
         ((match Hashtbl.find_opt st.locks sid with Some n -> n | None -> 0) + 1)
     end
@@ -859,7 +880,7 @@ let process_inst st fctx idx =
              (Printf.sprintf "conflicting atomic orderings on the same address (%s vs %s)"
                 (ordering_name prev) (ordering_name ordering))
              ~reg:base ()
-       | _ -> Hashtbl.replace st.atomics key ordering);
+       | _ -> ensure_owned st; Hashtbl.replace st.atomics key ordering);
       ignore
         (bind st fctx inst (rid fctx inst dst) Cap.mask_active ~ephemeral:true ());
       ignore ty
@@ -905,6 +926,7 @@ let process_inst st fctx idx =
                    ~arena:(sflags land f_arena <> 0)
                    ~moved_in:true ~replace_alloc:true ());
               if sok = o_reg then
+                ensure_owned st;
                 Hashtbl.replace st.locks soid
                   ((match Hashtbl.find_opt st.locks soid with
                     | Some n -> n
@@ -1105,6 +1127,7 @@ let process_inst st fctx idx =
       in
       ignore
         (bind st fctx inst (rid fctx inst dst) mask ~okind:o_reg ~oid:sid ~mut ());
+      ensure_owned st;
       Hashtbl.replace st.locks sid
         ((match Hashtbl.find_opt st.locks sid with Some n -> n | None -> 0) + 1)
   | Transfer { container; value_reg } ->
@@ -1243,19 +1266,23 @@ let join_states_go a b =
                 | Some n -> n
                 | None -> 0
               in
-              if v > cur then Hashtbl.replace merged.locks k v)
+              if v > cur then begin
+                ensure_owned merged; Hashtbl.replace merged.locks k v
+              end)
            b.locks;
          Hashtbl.iter
            (fun k v ->
-              if not (Hashtbl.mem merged.children k) then
-                Hashtbl.replace merged.children k v)
+              if not (Hashtbl.mem merged.children k) then begin
+                ensure_owned merged; Hashtbl.replace merged.children k v
+              end)
            b.children;
          (* atomic-ordering history from either predecessor must survive
             the join, else a later conflicting ordering is missed *)
          Hashtbl.iter
            (fun k v ->
-              if not (Hashtbl.mem merged.atomics k) then
-                Hashtbl.replace merged.atomics k v)
+              if not (Hashtbl.mem merged.atomics k) then begin
+                ensure_owned merged; Hashtbl.replace merged.atomics k v
+              end)
            b.atomics;
          Join_ok (merged, true))
   end
