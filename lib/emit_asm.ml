@@ -914,6 +914,10 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
         set_ty dst Ptr
     | _ -> ()
   done;
+  let insts =
+    fst (Constprop_asm.transform ~params:fsig.params
+           ~return_fallible:fsig.return_fallible ~ty_of_reg insts)
+  in
   (* F4 Release provenance: reg defined exactly once, by heap Alloc,
      and not a param -> Release frees; borrow/scalar/stack/assign
      results stay no-op (leak but safe).  arena_alloc roots are

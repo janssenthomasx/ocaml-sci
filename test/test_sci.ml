@@ -30253,7 +30253,11 @@ let test_peephole () =
   (try
      let m = Compile.load_source ~filename:"<test>" src4 in
      ignore (Compile.verify m);
+     (* all-constant input: disable constprop so the strength
+        reduction emission shapes remain observable *)
+     Unix.putenv "SA_NO_CONSTPROP" "1";
      let asm = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_CONSTPROP" "0";
      let seg = main_segment asm in
      report "strength pow2 asm text"
        (not (Util.contains seg "idiv") && not (Util.contains seg "div rcx")
@@ -30284,7 +30288,9 @@ let test_peephole () =
   (try
      let m = Compile.load_source ~filename:"<test>" src2 in
      ignore (Compile.verify m);
+     Unix.putenv "SA_NO_CONSTPROP" "1";
      let seg = main_segment (Emit_asm.emit_asm m) in
+     Unix.putenv "SA_NO_CONSTPROP" "0";
      report "peephole cond-value not fused asm text"
        (Util.contains seg "setl") "setcc materialization missing"
    with e -> report "peephole cond-value asm" false (Printexc.to_string e))
@@ -30472,6 +30478,38 @@ let test_inline_single_call () =
    with e ->
      Unix.putenv "SA_INLINE_SINGLE_CALL" "1";
      report "inline single-call asm" false (Printexc.to_string e))
+
+let test_constprop_asm () =
+  let src = prelude ^
+    "@main() -> i32:\n\
+     L_E:\n    limit = 10000000 as i64\n    mask = 1023 as i64\n\
+     \    step = add 2, 3\n    i = 0 as i64\n    sum = 0 as i64\n\
+     L_LOOP:\n    x = and i, mask\n    y = mul x, step\n    !x\n\
+     \    sum = add sum, y\n    !y\n    i = add i, 1\n\
+     \    more = lt i, limit\n    br more -> L_LOOP, L_DONE\n\
+     L_DONE:\n    !more\n    !i\n    !limit\n    !mask\n    !step\n\
+     \    ok = gt sum, 0\n    !sum\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "constprop interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     report "constprop imm operands"
+       (Util.contains asm "and rax, 1023"
+        && Util.contains asm "cmp rax, 10000000")
+       "entry constants not propagated as immediates";
+     Unix.putenv "SA_NO_CONSTPROP" "1";
+     let asm_off = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     report "constprop switch"
+       (not (Util.contains asm_off "cmp rax, 10000000"))
+       "SA_NO_CONSTPROP did not restore slot load"
+   with e ->
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     report "constprop asm" false (Printexc.to_string e))
 
 let test_unix_proc () =
   let src = prelude ^
@@ -32032,6 +32070,7 @@ let () =
   test_perf_quick ();
   test_inline_asm ();
   test_inline_single_call ();
+  test_constprop_asm ();
   test_unix_proc ();
   test_bidi ();
   test_ioctl ();
