@@ -719,7 +719,276 @@ constructs or unresolved imports, 0 test-fail.
   singletons), first-class closure values, scalar borrow
   parameters, `&` parameters.
 
+## Unit 14 — `Result` via monomorphization (muse 61397)
+
+- `Result<T, E>` joins the unit-13 monomorphization: it
+  becomes a synthetic enum `__sla_res_<T>__<E>` with
+  variants `Ok(T)` = 0 and `Err(E)` = 1 (the SA stdlib tag
+  order), so `Result` values reuse the enum layout, match
+  machinery, and value semantics unchanged. A user type
+  named `Result` (struct or enum) shadows the builtin:
+  `Result<T, E>` then instantiates that type, and the
+  `Ok`/`Err` constructors reject loudly.
+- Constructors `Ok(v)` / `Err(v)` and `Result::Ok(v)` /
+  `Result::Err(v)` (exactly one argument; a payload-less
+  `Ok` is a loud error), and match patterns `Ok(v)` /
+  `Err(v)` / `Result::Ok(v)` / `Result::Err(v)` with
+  exactly one payload binding (or `_`). Construction is
+  expected-type driven, like `None`: `Ok(v)` with no
+  expected `Result` type rejects loudly, naming the side
+  that cannot be inferred ("cannot infer the error type
+  of Ok(...)"); `Ok(v)` where a non-`Result` type is
+  expected rejects likewise. `Ok`/`Err` arguments to
+  generic calls are deferred until sibling arguments bind
+  the variables they mention, as `Some`/`None` are.
+  Patterns on a non-`Result` scrutinee reject loudly.
+- Methods (lowered against the synthetic enum, mirroring
+  the SA stdlib `RESULT_*` macros): `is_ok`/`is_err`
+  compare the tag; `unwrap` panics 17 on `Err` (the
+  referee's `RESULT_UNWRAP` panic); `unwrap_or` evaluates
+  its default eagerly (the macro binds it first). Any
+  other `Result` method (`map`, `and_then`, `expect`,
+  `unwrap_err`, ...) rejects loudly and lists the
+  supported surface. Payloads follow the enum layout
+  rules: integer/bool/string/struct/enum/array payloads
+  work (string payloads travel as the ptr+len pair);
+  `Vec`, `f64`, and map/set payloads keep their loud
+  layout errors.
+- Imports: `sa_std/core/result.sa` resolves.
+- Tests: `test/test_sla.ml` unit-14 section (17 cases:
+  the 192/267 referee shapes, the referee direct tests,
+  match and associated-form constructors/patterns,
+  struct and string payloads, reassignment, a `Result`
+  struct field, `Option<Result<...>>` nesting,
+  `unwrap`-on-`Err` panic 17, and the inference/arity/
+  method/pattern negatives); referee differential
+  (`sla-differential-unit14.py`, 1102 checks): demos
+  `192_result_basic` (stdout `3,false`) and
+  `267_result_or` (stdout `3,9,1`) join Arm A
+  stdout-asserted, referee `test_unit_result_direct`
+  flips to passing in Arm E; full-corpus scan 913/925
+  pass (unit 13: 911, +2 exactly the Result targets),
+  0 test-failures, 0 regressions.
+- Still loudly rejected: unsuffixed literals that
+  overflow `i32` (5 demos), string switch patterns (2),
+  string comparison, const arrays, string arrays, `|=`
+  and chained assignment (5 singletons), `Result`
+  methods beyond `is_ok`/`is_err`/`unwrap`/`unwrap_or`,
+  first-class closure values, scalar borrow parameters,
+  `&` parameters — 12 fail-loud demos remain.
+
+## Unit 15 — string switch (muse 61565)
+
+- `switch` over strings: string-literal arms dispatch
+  through the generated `@__sla_str_eq` helper (the
+  unit-2 string equality surface), comparing the
+  scrutinee's (ptr, len) — taken once — against each
+  arm's literal in order. The scrutinee must be a
+  string literal or a bound string variable (including
+  string parameters); computed scrutinees (`format(...)`,
+  concatenation, string-returning calls) stay loudly
+  rejected.
+- The existing switch discipline carries over: exactly
+  one `default` arm is required, duplicate string arms
+  reject loudly, and loop-carried variables assigned in
+  arm bodies are pinned before dispatch. Pattern kinds
+  must match the scrutinee: a string pattern against a
+  non-string scrutinee and a non-string pattern against
+  a string scrutinee both reject loudly. String switch
+  is a statement form like integer switch, including
+  the all-arms-diverge function-tail shape.
+- Tests: `test/test_sla.ml` gains 5 string-switch cases
+  in the unit-6 section (literal scrutinee, bound
+  scrutinee through a string parameter, duplicate-arm
+  and both pattern/scrutinee mismatch negatives);
+  referee differential (`sla-differential-unit15.py`,
+  1106 checks): demos `126_str_switch` (stdout `1,0`)
+  and `180_swbind_str` (stdout `2,9`) join Arm A
+  stdout-asserted, and the unit-6 `neg_switch_string`
+  probe retires in favour of duplicate-arm and
+  mismatch probes; full-corpus scan 915/925 pass
+  (unit 14: 913, +2 exactly the string-switch targets),
+  0 test-failures, 0 regressions.
+- Still loudly rejected: unsuffixed literals that
+  overflow `i32` (5 demos), string comparison, const
+  arrays, string arrays, `|=` and chained assignment
+  (5 singletons), computed string switch scrutinees,
+  string `match` scrutinees/patterns, first-class
+  closure values, scalar borrow parameters, `&`
+  parameters — 10 fail-loud demos remain.
+
+## Unit 16 — integer literals beyond i32 (muse 61653)
+
+- Literal typing is value-aware. An unsuffixed integer
+  literal that fits `i32` stays unanchored, so existing
+  `i32` contexts keep their typing; one past `i32` range
+  anchors as `i64`, matching the referee, whose parser
+  reads literals as `i64`. A suffixed literal keeps its
+  written type, and a suffixed value past that type
+  still rejects loudly.
+- At an `i32`-expected position (annotated binding,
+  argument, return, element), a past-`i32` literal
+  widens to `i64` and is then coerced by the existing
+  integer conversion, truncating into the `i32` slot:
+  `let x: i32 = 2147483648;` binds `-2147483648`. This
+  follows the referee checker, whose `typesEqual` treats
+  integer widths as interchangeable and performs no
+  literal range check. Narrower expectations keep their
+  type, so `let x: i8 = 200;` still rejects loudly
+  ("does not fit in i8"). A magnitude past `i64` range
+  rejects as out of range, matching the referee
+  parser's `i64` parse bound (decimal magnitudes are
+  bounded by u64 max, hex by 16 digits, before the
+  `i64` fit check). Unary minus folds into the literal
+  for range purposes, so `-2147483648` stays `i32` and
+  `-2147483649` is `i64`.
+- Unanchored literal arithmetic and comparisons take
+  the `i64` literal type: `2147483647 + 1` is
+  `2147483648`, `1 << 31` is a positive 64-bit value,
+  `1 << 33` is `8589934592`. Anchored `i32` arithmetic
+  keeps its `i32` wrap. Bare literal tails of `if`/
+  `match` value slots widen to `i64` when any tail is
+  past `i32`. Monomorphization inference agrees: an
+  unsuffixed past-`i32` literal infers as `i64` for
+  generic type-argument unification.
+- Tests: `test/test_sla.ml` unit-16 section (8 cases:
+  shift/add/hex/negative past-`i32` values, the
+  `i32`-annotated truncation, and suffixed-overflow,
+  past-`i64`, and `i8`-expectation negatives); referee
+  differential (`sla-differential-unit16.py`, 1113
+  checks): the 5 target demos (128, 168, 171, 177, 198)
+  join Arm A stdout-asserted, plus an accept probe for
+  the `i32`-annotated truncation and a past-`i64`
+  negative; full-corpus scan 920/925 pass (unit 15:
+  915, +5 exactly the big-literal targets),
+  0 test-failures, 0 regressions.
+- Still loudly rejected: string comparison, const
+  arrays, string arrays, `|=` and chained assignment
+  (the 5 remaining singletons), suffixed literal
+  overflow, past-`i64` magnitudes, narrower-expectation
+  overflow, first-class closure values, scalar borrow
+  parameters, `&` parameters — 5 fail-loud demos
+  remain.
+
+## Unit 17 — the remaining five singletons (muse 61784)
+
+- Bitwise compound assignment: `|=` and `&=` join the
+  compound set (`+= -= *= /= %= |= &=`), over the
+  existing place machinery (variables, index and field
+  places). Float and bool targets reject loudly
+  (`x |= 2` on an `f64` or a bool is an error, not a
+  coercion). `^=`, `<<=` and `>>=` are not in the
+  grammar.
+- Chained assignment: plain-`=` chains are
+  right-associative and evaluate the value once into a
+  temporary, then assign right-to-left (`a = b = 5`,
+  `a[0] = b = 7`), mirroring the referee parser. Every
+  target must be a place (variable, index, or field
+  path); a non-place mid-chain target rejects loudly,
+  and compound operators cannot appear inside a chain
+  (`a = b += 1` rejects).
+- Const arrays: `const A: [T; N] = ...` over integer/
+  bool/string/`f64` elements, from an array literal, a
+  repeat literal, or an earlier array const; element
+  expressions are const expressions (earlier scalar
+  consts may be referenced, e.g. `[K + 1; 3]`), and the
+  element count must match the declared length. Each
+  use materialises a fresh home, like an array literal,
+  so consts keep value semantics: `let b = A; b[0] = 1;`
+  writes the copy, never the const. A place rooted at
+  a const (`A[0] = 9`) rejects loudly. Indexing,
+  `len(A)`, and cross-function use work as for local
+  arrays.
+- String arrays: `[string; N]` elements are 16-byte
+  ptr+len slots (stride 16), like string struct fields.
+  Storing a frame-local computed string heap-copies its
+  bytes first, so an escaping array cannot dangle;
+  stored elements are durable by construction. Element
+  reads register their length for `str_eq`/`len`/
+  format use; an out-of-bounds read yields the empty
+  string (the string form of the numeric read-0 rule),
+  and out-of-bounds writes keep the array panic-87
+  path. Whole-array copies copy the pairs, so copies
+  are independent. `Vec<string>` stays loudly
+  rejected, as do nested arrays and arrays of
+  structs/enums.
+- String relational comparison: `< <= > >=` over two
+  strings lower through a generated `@__sla_str_cmp`
+  helper returning -1/0/1 (lexicographic byte order,
+  unsigned byte comparison, a proper prefix compares
+  smaller), tested against zero. Operands are any
+  string operands (literals, variables, fields, array
+  elements, computed strings). `==`/`!=` on strings
+  stay rejected with a pointer to `str_eq`, and
+  comparing a string with a non-string rejects loudly.
+- Tests: `test/test_sla.ml` unit-17 section (28 cases:
+  `|=`/`&=` over variables and index places with
+  float/bool negatives, two/three-target chains with
+  evaluate-once and index targets plus non-place and
+  compound-in-chain negatives, string-array
+  read/write/copy/OOB cases, const-array cross-function/
+  copy/repeat/string cases with assign-to-const and
+  length-mismatch negatives, string relational
+  literal/variable/empty-prefix cases with `==` and
+  mixed-operand negatives); referee differential
+  (`sla-differential-unit17.py`, 1115 checks): the five
+  singleton demos are stdout-asserted in Arm A
+  (`122_strcmp_lit` `-1,1,0,-1,1`, `136_top_const_arr`
+  `63,20,3`, `193_str_array` `1,2`, `31_compound` `1`,
+  `56_chain_ops` `5,5`), six new negative probes join
+  Arm D and the `neg_string_array`/`neg_const_array`
+  probes retire; full-corpus scan 925/925 pass
+  (unit 16: 920, +5 exactly the singletons),
+  0 test-failures, 0 regressions — the referee basic
+  corpus is fully covered.
+- Still loudly rejected (no basic-corpus demo needs
+  these): first-class closure values (passing,
+  returning, storing, formatting, reassigning, block
+  bodies, aggregate/array/Vec/map closure results);
+  scalar borrow parameters, `&` parameters, `&self`/
+  `^self`, extern borrow parameters, borrow expressions
+  outside call-argument position (borrow-conflict
+  checking is not modelled); generic enums, generic
+  impls/methods, generic extern functions; `Option`
+  methods beyond `is_some`/`is_none`/`unwrap`/
+  `unwrap_or`/`unwrap_or_else`/`map`/`and_then`
+  (`expect`, plain-`Option` `copied`/
+  `unwrap_or_default`) and `Result` methods beyond
+  `is_ok`/`is_err`/`unwrap`/`unwrap_or`; `Vec<string>`,
+  `Vec<f64>`, `Vec` of arrays/maps, `Vec::with_capacity`,
+  `clear()` and other unlisted methods, bare `pop()`
+  Option values, enum-element `Vec` equality; map/set
+  `remove`, `keys`/`values`, iteration, indexing,
+  equality, formatting, B-tree `i32` keys, non-`i32`
+  map values, map/set parameters, returns, fields and
+  payloads, bare `get`/`copied` values; string `==`/
+  `!=` (use `str_eq`), string indexing, computed
+  string switch scrutinees, string `match`
+  scrutinees/patterns, string assignment inside
+  loops, extern string parameters/returns,
+  string-returning `main`; nested arrays, arrays of
+  structs/enums, `Vec` struct fields, recursive
+  aggregates, tuple/opaque structs, unions, trait
+  impls, enum/struct arithmetic and enum equality,
+  slices, `for` over collections, `while let`,
+  do-while, `..=` ranges, switch as a value; `f32`,
+  float remainder/bit operations/shifts, mixed
+  int/float operations and comparisons, float struct/
+  enum fields, float switch/match scrutinees, float
+  methods; suffixed literal overflow, past-`i64`
+  magnitudes, narrower-expectation overflow; struct/
+  enum/`Vec` const values, forward const references,
+  assignment to consts; optional chaining (`?.`,
+  `??`, `??=`); format specifiers beyond `{}`.
+
 ## Next units (planned)
 
-14. `Result<T, E>` core surface; string ordering/switch.
-15. Reconcile with CB's `cb-ocaml-merge` emit work once it lands.
+The referee basic corpus is fully covered (925/925 at
+unit 17), so further units widen the loudly-rejected
+surface above rather than chasing corpus demos.
+Candidates already pinned by referee `tests/` cases
+that still expect loud rejection in Arm E: map
+`remove` and B-tree `keys`, plain-`Option`
+`copied`/`unwrap_or_default`, and optional chaining.
+Reconcile with CB's `cb-ocaml-merge` emit work once it
+lands.
