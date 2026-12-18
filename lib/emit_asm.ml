@@ -135639,7 +135639,10 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
     | None | Some "0" -> Some (Inline_asm.prepare m)
     | Some _ -> None
   in
-  let prof = Sys.getenv_opt "SA_PROFILE" <> None in
+  let prof =
+    match Sys.getenv_opt "SA_PROFILE" with
+    | None | Some "" -> false | Some _ -> true
+  in
   let pt0 = if prof then Unix.gettimeofday () else 0.0 in
   let pt_builtins = ref pt0 in
   let pt_funcs = ref pt0 in
@@ -136062,9 +136065,15 @@ sa_yaml_prev_len: .skip 8|};
     Buffer.contents out
   end
   in
-  if prof then
+  if prof then begin
     Printf.eprintf
       "[profile] emit_builtins %.3fs emit_functions %.3fs emit_rest %.3fs out_bytes=%d\n%!"
       (!pt_builtins -. pt0) (!pt_funcs -. !pt_builtins)
       (Unix.gettimeofday () -. !pt_funcs) (String.length result);
+    (match inline_plan with
+     | Some plan ->
+         let line = Inline_asm.profile_line plan in
+         if line <> "" then Printf.eprintf "%s%!" line
+     | None -> ())
+  end;
   result

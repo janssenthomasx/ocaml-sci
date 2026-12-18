@@ -30615,6 +30615,52 @@ let test_inline_single_call () =
      Unix.putenv "SA_INLINE_SINGLE_CALL" "1";
      report "inline single-call asm" false (Printexc.to_string e))
 
+let test_inline_pure_rename () =
+  let src = prelude ^
+    "@work(x: i64) -> i64:\n\
+     L_E:\n    p = alloc 16\n    store p+0, x\n\
+    \    old = atomic_rmw_add p+0, 3 as i64 seq_cst\n\
+    \    fence seq_cst\n    q = alloc 16\n    memcpy q, p, 8\n\
+    \    memset q, 65, 1\n    v = load q+0 as u8\n    t = rdtsc\n\
+    \    r = add old, v\n    !old\n    !v\n    !t\n    !p\n    !q\n    !x\n\
+    \    return r\n\
+     @main() -> i32:\n\
+     L_E:\n    a = call @work(39)\n    b = call @work(39)\n\
+    \    sum = add a, b\n    !a\n    !b\n    ok = eq sum, 208\n    !sum\n\
+    \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "inline pure-rename interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_PROFILE" "1";
+     let plan = Inline_asm.prepare m in
+     report "inline pure-rename whitelist"
+       (Inline_asm.is_inlineable plan "work") "work not inlineable";
+     let main_sig =
+       List.find (fun s -> s.Syntax.fname = "main") m.Syntax.sigs in
+     ignore (Inline_asm.expand_function plan main_sig);
+     let line = Inline_asm.profile_line plan in
+     Unix.putenv "SA_PROFILE" "";
+     report "inline reject counter"
+       (Util.contains line "expanded=2"
+        && Util.contains line "sig_kind=2")
+       ("profile line: " ^ line);
+     let asm = Emit_asm.emit_asm m in
+     report "inline pure-rename asm text"
+       (not (Util.contains asm "call sa_f_work")
+        && Util.contains asm "lock xadd"
+        && Util.contains asm "mfence"
+        && Util.contains asm "rep movsb"
+        && Util.contains asm "rep stosb"
+        && Util.contains asm "rdtsc")
+       "call remains or opcode missing"
+   with e ->
+     Unix.putenv "SA_PROFILE" "";
+     report "inline pure-rename asm" false (Printexc.to_string e))
+
 let test_constprop_asm () =
   let src = prelude ^
     "@main() -> i32:\n\
@@ -32206,6 +32252,7 @@ let () =
   test_perf_quick ();
   test_inline_asm ();
   test_inline_single_call ();
+  test_inline_pure_rename ();
   test_constprop_asm ();
   test_unix_proc ();
   test_bidi ();
