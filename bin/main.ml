@@ -381,6 +381,7 @@ let cache_key opts flags path =
                    (Compile.fn_size_limit ());
                  "root=" ^ path;
                  "noinline=" ^ env "SA_NO_INLINE";
+                 "inlsingle=" ^ env "SA_INLINE_SINGLE_CALL";
                  "sa_path=" ^ env "SA_PATH";
                  "sa_std_path=" ^ env "SA_STD_PATH";
                  "maxsrc=" ^ env "SA_MAX_SOURCE_BYTES";

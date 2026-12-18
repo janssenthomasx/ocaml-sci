@@ -12,7 +12,9 @@ open Sa_types
 
 type plan = {
   m : module_;
-  verdict : (string, func_sig option) Hashtbl.t;
+  (* callee sig plus inner direct-call target when the body holds
+     exactly one Call (single-call layer); None inner = leaf *)
+  verdict : (string, (func_sig * string option) option) Hashtbl.t;
 }
 
 type stats = { sites : int; expanded_insts : int }
@@ -34,6 +36,19 @@ let body_allowed = function
   | Alloc { stack = false; _ } -> true
   | _ -> false
 
+let single_call_enabled () =
+  match Sys.getenv_opt "SA_INLINE_SINGLE_CALL" with
+  | Some "0" -> false
+  | _ -> true
+
+(* v1 single-direct-Call layer: F may hold exactly one Call to G,
+   expanded into the caller with the inner Call preserved verbatim
+   (no transitive expansion).  G must have a known signature, be
+   non-fallible / non-variadic / non-V128, take <=6 args (register
+   passing only), and not be F itself.  A Return that directly
+   returns the inner dst (or a one-step Assign copy of it) requires
+   G.return_ty = F.return_ty, because the caller dst type would
+   otherwise be inferred from G instead of F (alias-op signedness). *)
 let check_inlineable plan (s : func_sig) =
   if s.fkind <> Normal || s.is_variadic || s.ignored || s.should_panic
      || s.return_fallible || s.return_ty = V128
@@ -42,16 +57,53 @@ let check_inlineable plan (s : func_sig) =
   else begin
     let (lo, hi) = func_range plan.m s in
     let count = ref 0 and ok = ref (hi > lo) in
+    let calls = ref [] in
+    let returns = ref [] in
+    let copies = ref [] in
     for i = lo to hi - 1 do
       let b = plan.m.insts.(i).body in
       (match b with Label _ -> () | _ -> incr count);
-      if not (body_allowed b) then ok := false;
+      (match b with
+       | Call { dst; func; args } -> calls := (dst, func, args) :: !calls
+       | Return (Some (Reg r)) -> returns := r :: !returns
+       | Assign { dst; src = Reg r } -> copies := (dst, r) :: !copies
+       | _ -> ());
+      if not (body_allowed b) then
+        (match b with Call _ -> () | _ -> ok := false);
       (match b with
        | Return (Some _) when s.return_ty = Void -> ok := false
        | Return None when s.return_ty <> Void -> ok := false
        | _ -> ())
     done;
-    if !ok && !count <= max_body_insts then Some s else None
+    if not !ok || !count > max_body_insts then None
+    else
+      match !calls with
+      | [] -> Some (s, None)
+      | [ (dst, gname, args) ] when single_call_enabled () ->
+          (match find_sig plan.m gname with
+           | Some g
+             when gname <> s.fname
+                  && not g.return_fallible && not g.is_variadic
+                  && g.return_ty <> V128
+                  && (match g.fkind with
+                      | Normal | External | Exported -> true
+                      | Ffi_wrapper | Test_func | Gpu -> false)
+                  && List.length args <= 6
+                  && List.length args = List.length g.params
+                  && (g.return_ty <> Void || dst = None) ->
+               let passthrough =
+                 match dst with
+                 | None -> false
+                 | Some d ->
+                     List.mem d !returns
+                     || List.exists
+                          (fun (cd, cr) -> cr = d && List.mem cd !returns)
+                          !copies
+               in
+               if passthrough && g.return_ty <> s.return_ty then None
+               else Some (s, Some gname)
+           | _ -> None)
+      | _ -> None
   end
 
 let inlineable plan name =
@@ -93,10 +145,11 @@ let expand_function plan (caller : func_sig) =
            when !sites < max_sites_per_caller
                 && !added < max_added_per_caller ->
              (match inlineable plan func with
-              | Some callee
+              | Some (callee, inner)
                 when List.length args = List.length callee.params
                      && (callee.return_ty <> Void || dst = None)
-                     && func <> caller.fname ->
+                     && func <> caller.fname
+                     && inner <> Some caller.fname ->
                   Some (dst, callee, args)
               | _ -> None)
          | _ -> None
@@ -200,6 +253,11 @@ let expand_function plan (caller : func_sig) =
                                     value_reg = rn value_reg })
                | Alloc { dst; size; stack; arena } ->
                    Some (Alloc { dst = rn dst; size = rv size; stack; arena })
+               | Call { dst; func; args } ->
+                   Some (Call { dst = Option.map rn dst; func;
+                                args = List.map
+                                  (fun (a : call_arg) ->
+                                     { a with aval = rv a.aval }) args })
                | _ -> None (* unreachable: whitelist checked *)
              in
              match body with

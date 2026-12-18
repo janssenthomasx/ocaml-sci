@@ -30427,6 +30427,52 @@ let test_inline_asm () =
      Unix.putenv "SA_NO_INLINE" "0";
      report "inline leaf asm" false (Printexc.to_string e))
 
+let test_inline_single_call () =
+  let src = prelude ^
+    "@leaf(a: i64) -> i64:\n\
+     L_E:\n    t = add a, 1\n    !a\n    return t\n\
+     @wrap(a: i64) -> i64:\n\
+     L_E:\n    b = add a, 10\n    !a\n    r = call @leaf(b)\n    !b\n    return r\n\
+     @twocall(a: i64) -> i64:\n\
+     L_E:\n    r = call @leaf(a)\n    s = call @leaf(r)\n    !r\n    !a\n    return s\n\
+     @fallg(a: i64) -> i64!:\n\
+     L_E:\n    !a\n    return 3\n\
+     @fallwrap(a: i64) -> i64:\n\
+     L_E:\n    r = call @fallg(a)\n    v = ? r\n    !a\n    return v\n\
+     @mismatch(a: i64) -> u32:\n\
+     L_E:\n    r = call @leaf(a)\n    !a\n    return r\n\
+     @main() -> i32:\n\
+     L_E:\n    r = call @wrap(31)\n    ok = eq r, 42\n    !r\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "inline single-call interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let plan = Inline_asm.prepare m in
+     report "inline single-call whitelist"
+       (Inline_asm.is_inlineable plan "wrap") "wrap not inlineable";
+     report "inline single-call two-call rejected"
+       (not (Inline_asm.is_inlineable plan "twocall")) "twocall inlineable";
+     report "inline single-call fallible rejected"
+       (not (Inline_asm.is_inlineable plan "fallwrap")) "fallwrap inlineable";
+     report "inline single-call mismatch rejected"
+       (not (Inline_asm.is_inlineable plan "mismatch")) "mismatch inlineable";
+     let asm = Emit_asm.emit_asm m in
+     report "inline single-call asm text"
+       (not (Util.contains asm "call sa_f_wrap")
+        && Util.contains asm "call sa_f_leaf")
+       "wrap call remains or inner call lost";
+     Unix.putenv "SA_INLINE_SINGLE_CALL" "0";
+     let plan_off = Inline_asm.prepare m in
+     let off = Inline_asm.is_inlineable plan_off "wrap" in
+     Unix.putenv "SA_INLINE_SINGLE_CALL" "1";
+     report "inline single-call switch" (not off) "switch did not disable"
+   with e ->
+     Unix.putenv "SA_INLINE_SINGLE_CALL" "1";
+     report "inline single-call asm" false (Printexc.to_string e))
+
 let test_unix_proc () =
   let src = prelude ^
     "@extern sa_unix_fork() -> i32\n\
@@ -31985,6 +32031,7 @@ let () =
   test_peephole ();
   test_perf_quick ();
   test_inline_asm ();
+  test_inline_single_call ();
   test_unix_proc ();
   test_bidi ();
   test_ioctl ();
