@@ -8117,6 +8117,175 @@ let test_asm_e2e () =
              return 1\n\
          ",
          0, "{\n  \"name\": \"bear\",\n  \"n\": 42,\n  \"f\": 1.5,\n  \"arr\": [\n    1,\n    \"x\",\n    true,\n    null\n  ],\n  \"node\": {\n    \"a\": -7\n  }\n}");
+        ("chanselect",
+         prelude ^
+         "@extern sa_chan_make(capacity: u32, &out_handle: ptr) -> i32\n\
+         @extern sa_chan_send(handle: u64, *value: ptr) -> i32\n\
+         @extern sa_chan_select(*cases: ptr, *ops: ptr, *slots: ptr, count: u64, has_default: u32, timeout_ns: i64, &out_index: ptr, &out_closed: ptr) -> i32\n\
+         @extern sa_task_yield() -> i32\n\
+         @extern sa_time_instant_ns() -> u64\n\
+         @chk(v: i64, want: i64) -> i64:\n\
+         L_E:\n\
+             ok = eq v, want\n\
+             !v\n\
+             !want\n\
+             br ok -> L_Y, L_N\n\
+         L_Y:\n\
+             !ok\n\
+             return 1\n\
+         L_N:\n\
+             !ok\n\
+             return 0\n\
+         @ffi_wrapper main() -> i32:\n\
+         L_E:\n\
+             cnt = 0 as i64\n\
+             slot = alloc 8\n\
+             cases = alloc 8\n\
+             ops = alloc 8\n\
+             slots = alloc 16\n\
+             idx = alloc 8\n\
+             closed = alloc 8\n\
+             val = alloc 16\n\
+             st = call @sa_chan_make(4, &slot)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             ch = load slot+0 as u64\n\
+             store cases+0, ch as u64\n\
+             store ops+0, 0 as u32\n\
+             store closed+0, 99 as u64\n\
+             st = call @sa_chan_select(*cases, *ops, *slots, 1, 1, 16000000, &idx, &closed)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load idx+0 as i64\n\
+             c = call @chk(v, -1)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             v = load closed+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             st = call @sa_chan_select(*cases, *ops, *slots, 1, 0, 0, &idx, &closed)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load idx+0 as i64\n\
+             c = call @chk(v, -2)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             t0 = call @sa_time_instant_ns()\n\
+             st = call @sa_chan_select(*cases, *ops, *slots, 1, 0, 50000000, &idx, &closed)\n\
+             t1 = call @sa_time_instant_ns()\n\
+             el = sub t1, t0\n\
+             !t0\n\
+             !t1\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load idx+0 as i64\n\
+             c = call @chk(v, -2)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             ge1 = uge el, 40000000\n\
+             c = call @chk(ge1, 1)\n\
+             cnt = add cnt, c\n\
+             !ge1\n\
+             !c\n\
+             lt1 = lt el, 2000000000\n\
+             c = call @chk(lt1, 1)\n\
+             cnt = add cnt, c\n\
+             !lt1\n\
+             !c\n\
+             !el\n\
+             t0 = call @sa_time_instant_ns()\n\
+             st = call @sa_chan_select(*cases, *ops, *slots, 1, 0, -1, &idx, &closed)\n\
+             t1 = call @sa_time_instant_ns()\n\
+             el = sub t1, t0\n\
+             !t0\n\
+             !t1\n\
+             c = call @chk(st, 1073741824)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             ge1 = uge el, 500000\n\
+             c = call @chk(ge1, 1)\n\
+             cnt = add cnt, c\n\
+             !ge1\n\
+             !c\n\
+             !el\n\
+             store val+0, 42 as i64\n\
+             store val+8, 7 as i64\n\
+             st = call @sa_chan_send(ch, *val)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_chan_select(*cases, *ops, *slots, 1, 0, 0, &idx, &closed)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             v = load idx+0 as i64\n\
+             c = call @chk(v, 0)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             v = load slots+0 as i64\n\
+             c = call @chk(v, 42)\n\
+             cnt = add cnt, c\n\
+             !v\n\
+             !c\n\
+             t0 = call @sa_time_instant_ns()\n\
+             i = 0 as i64\n\
+         L_YL:\n\
+             st = call @sa_task_yield()\n\
+             !st\n\
+             i = add i, 1\n\
+             more = lt i, 200\n\
+             br more -> L_YL, L_YD\n\
+         L_YD:\n\
+             !more\n\
+             !i\n\
+             t1 = call @sa_time_instant_ns()\n\
+             el = sub t1, t0\n\
+             !t0\n\
+             !t1\n\
+             ge1 = uge el, 10000000\n\
+             c = call @chk(ge1, 1)\n\
+             cnt = add cnt, c\n\
+             !ge1\n\
+             !c\n\
+             !el\n\
+             !ch\n\
+             !slot\n\
+             !cases\n\
+             !ops\n\
+             !slots\n\
+             !idx\n\
+             !closed\n\
+             !val\n\
+             ok = eq cnt, 17\n\
+             !cnt\n\
+             br ok -> L_OK, L_BAD\n\
+         L_OK:\n\
+             !ok\n\
+             call @sa_print_bytes(&OK_MSG, 3)\n\
+             return 0\n\
+         L_BAD:\n\
+             !ok\n\
+             call @sa_print_bytes(&ERR_MSG, 4)\n\
+             return 1\n\
+         ",
+         0, "ok\n");
         ("syncchan",
          prelude ^
          "@extern sa_chan_make(capacity: u32, &out_handle: ptr) -> i32\n\

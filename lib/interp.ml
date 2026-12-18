@@ -31690,7 +31690,12 @@ and call_builtin it name args =
       sleep_ns_total (u64_seconds (to_int64 (need 0)));
       VInt 0L
   | "sa_task_join" -> VInt 0L
-  | "sa_task_yield" -> VInt 0L
+  | "sa_task_yield" ->
+      (* Real sleep, not a spin: a yield-retry idle loop (TUI frame
+         wait) otherwise burns a full core.  100us caps the loop at
+         10k/s with negligible wake latency. *)
+      sleep_ns_total 0.0001;
+      VInt 0L
   | "sa_task_sleep_ms" ->
       let ms = to_int64 (need 0) in
       if Int64.unsigned_compare ms 18446744073709L > 0 then VInt 1L
@@ -31767,40 +31772,76 @@ and call_builtin it name args =
       let slots = need 2 in
       let count = Int64.to_int (to_int64 (need 3)) in
       let has_default = to_int64 (need 4) <> 0L in
+      let timeout_ns = to_int64 (need 5) in
       let out_index = need 6 in
       let out_closed = need 7 in
-      let chosen = ref (-1) in
-      let i = ref 0 in
-      while !chosen < 0 && !i < count do
-        let ch = Int64.to_int (load_u64 cases (!i * 8)) in
-        let op = Int64.to_int (load_u32 ops (!i * 4)) in
-        let q = chan_of ch in
-        if op = 0 then begin
-          if not (Queue.is_empty q) then begin
-            let (v, second) = Queue.pop q in
-            mem_store it (ptr_add slots (!i * 16)) U64 (VInt v);
-            mem_store it (ptr_add slots (!i * 16 + 8)) U64 (VInt second);
-            chosen := !i
+      mem_store it out_closed U64 (VInt 0L);
+      let attempt () =
+        let chosen = ref (-1) in
+        let i = ref 0 in
+        while !chosen < 0 && !i < count do
+          let ch = Int64.to_int (load_u64 cases (!i * 8)) in
+          let op = Int64.to_int (load_u32 ops (!i * 4)) in
+          let q = chan_of ch in
+          if op = 0 then begin
+            if not (Queue.is_empty q) then begin
+              let (v, second) = Queue.pop q in
+              mem_store it (ptr_add slots (!i * 16)) U64 (VInt v);
+              mem_store it (ptr_add slots (!i * 16 + 8)) U64 (VInt second);
+              chosen := !i
+            end
           end
+          else begin
+            let v = load_u64 slots (!i * 16) in
+            let second = load_u64 slots (!i * 16 + 8) in
+            Queue.add (v, second) q;
+            chosen := !i
+          end;
+          incr i
+        done;
+        !chosen
+      in
+      (* Timeout semantics (native sci): has_default wins and returns
+         -1 at once; timeout=0 returns -2 at once; timeout>0 polls at
+         1ms until the deadline then returns -2; timeout<0 keeps the
+         BLOCKED protocol but sleeps 1ms first so a retry loop cannot
+         spin a core (TUI frame-wait止血). *)
+      let deadline =
+        if timeout_ns > 0L then Int64.add (monotonic_ns ()) timeout_ns
+        else 0L
+      in
+      let rec loop () =
+        let chosen = attempt () in
+        if chosen >= 0 then begin
+          mem_store it out_index I64 (VInt (Int64.of_int chosen));
+          VInt 0L
+        end
+        else if has_default then begin
+          mem_store it out_index I64 (VInt (-1L));
+          VInt 0L
+        end
+        else if timeout_ns = 0L then begin
+          mem_store it out_index I64 (VInt (-2L));
+          VInt 0L
+        end
+        else if timeout_ns < 0L then begin
+          sleep_ns_total 0.001;
+          VInt 1073741824L
         end
         else begin
-          let v = load_u64 slots (!i * 16) in
-          let second = load_u64 slots (!i * 16 + 8) in
-          Queue.add (v, second) q;
-          chosen := !i
-        end;
-        incr i
-      done;
-      if !chosen >= 0 then begin
-        mem_store it out_index I64 (VInt (Int64.of_int !chosen));
-        mem_store it out_closed U64 (VInt 0L);
-        VInt 0L
-      end
-      else if has_default then begin
-        mem_store it out_index I64 (VInt (-1L));
-        VInt 0L
-      end
-      else VInt 1073741824L
+          let remaining = Int64.sub deadline (monotonic_ns ()) in
+          if remaining <= 0L then begin
+            mem_store it out_index I64 (VInt (-2L));
+            VInt 0L
+          end
+          else begin
+            sleep_ns_total
+              (Int64.to_float (min remaining 1000000L) /. 1000000000.0);
+            loop ()
+          end
+        end
+      in
+      loop ()
   | "sa_sync_mutex_new" ->
       let h = !(it.next_handle) in
       incr it.next_handle;

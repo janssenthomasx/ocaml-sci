@@ -15096,7 +15096,21 @@ let emit_builtins ~link ~mode m buf =
     e "    ret"
   end;
   if declared "sa_task_join" && not (defined "sa_task_join") then begin e "sa_task_join:"; e "    xor eax, eax"; e "    ret" end;
-  if declared "sa_task_yield" && not (defined "sa_task_yield") then begin e "sa_task_yield:"; e "    xor eax, eax"; e "    ret" end;
+  if declared "sa_task_yield" && not (defined "sa_task_yield") then begin
+    (* Real 100us nanosleep, not a spin: yield-retry idle loops
+       (TUI frame wait) otherwise burn a full core. *)
+    e "sa_task_yield:";
+    e "    sub rsp, 16";
+    e "    mov qword ptr [rsp], 0";
+    e "    mov qword ptr [rsp+8], 100000";
+    e "    lea rdi, [rsp]";
+    e "    xor esi, esi";
+    e "    mov eax, 35";
+    e "    syscall";
+    e "    add rsp, 16";
+    e "    xor eax, eax";
+    e "    ret"
+  end;
   if declared "sa_task_sleep_ms" && not (defined "sa_task_sleep_ms") then begin
     e "sa_task_sleep_ms:";
     e "    mov rax, 18446744073709";
@@ -15852,12 +15866,15 @@ let emit_builtins ~link ~mode m buf =
     e "    push r13";
     e "    push r14";
     e "    push r15";
-    e "    sub rsp, 32";
-    e "    mov rax, [rsp+80]";
+    e "    sub rsp, 64";
+    e "    mov rax, [rsp+112]";
     e "    mov [rsp], rax";
-    e "    mov rax, [rsp+88]";
+    e "    mov rax, [rsp+120]";
     e "    mov [rsp+8], rax";
+    e "    mov qword ptr [rax], 0";
     e "    mov [rsp+24], r8";
+    e "    mov [rsp+32], r9";
+    e "    mov qword ptr [rsp+40], 0";
     e "    mov rbx, rdi";
     e "    mov r12, rsi";
     e "    mov r13, rdx";
@@ -15924,15 +15941,67 @@ let emit_builtins ~link ~mode m buf =
     e "    inc r15";
     e "    jmp .Lsa_select_loop";
     e ".Lsa_select_none:";
+    (* Timeout semantics: has_default -> -1 at once; timeout=0 -> -2
+       at once; timeout>0 polls 1ms to deadline -> -2; timeout<0
+       sleeps 1ms then BLOCKED (retry-loop throttle, no core spin). *)
     e "    cmp qword ptr [rsp+24], 0";
-    e "    je .Lsa_select_blocked";
+    e "    jne .Lsa_select_default";
+    e "    cmp qword ptr [rsp+32], 0";
+    e "    je .Lsa_select_timeout";
+    e "    jl .Lsa_select_throttle";
+    e "    cmp qword ptr [rsp+40], 0";
+    e "    jne .Lsa_select_deadline";
+    e "    call .Lsa_select_now";
+    e "    add rax, [rsp+32]";
+    e "    mov [rsp+40], rax";
+    e ".Lsa_select_deadline:";
+    e "    call .Lsa_select_now";
+    e "    mov rcx, [rsp+40]";
+    e "    sub rcx, rax";
+    e "    jle .Lsa_select_timeout";
+    e "    cmp rcx, 1000000";
+    e "    jbe .Lsa_select_sleep";
+    e "    mov ecx, 1000000";
+    e ".Lsa_select_sleep:";
+    e "    mov rax, rcx";
+    e "    call .Lsa_select_nanosleep";
+    e "    xor r15, r15";
+    e "    jmp .Lsa_select_loop";
+    e ".Lsa_select_throttle:";
+    e "    mov eax, 1000000";
+    e "    call .Lsa_select_nanosleep";
+    e "    mov eax, 1073741824";
+    e "    jmp .Lsa_select_ret";
+    e ".Lsa_select_default:";
     e "    mov rax, [rsp]";
     e "    mov qword ptr [rax], -1";
     e "    xor eax, eax";
     e "    jmp .Lsa_select_ret";
-    e ".Lsa_select_blocked:";
-    e "    mov eax, 1073741824";
+    e ".Lsa_select_timeout:";
+    e "    mov rax, [rsp]";
+    e "    mov qword ptr [rax], -2";
+    e "    xor eax, eax";
     e "    jmp .Lsa_select_ret";
+    e ".Lsa_select_now:";
+    e "    lea rsi, [rsp+56]";
+    e "    mov edi, 1";
+    e "    mov eax, 228";
+    e "    syscall";
+    e "    mov rax, [rsp+56]";
+    e "    imul rax, rax, 1000000000";
+    e "    add rax, [rsp+64]";
+    e "    ret";
+    e ".Lsa_select_nanosleep:";
+    e "    xor edx, edx";
+    e "    mov r10, 1000000000";
+    e "    div r10";
+    e "    mov [rsp+56], rax";
+    e "    mov [rsp+64], rdx";
+    e "    lea rdi, [rsp+56]";
+    e "    xor esi, esi";
+    e "    mov eax, 35";
+    e "    syscall";
+    e "    ret";
     e ".Lsa_select_chosen:";
     e "    mov rax, [rsp]";
     e "    mov [rax], r15";
@@ -15940,7 +16009,7 @@ let emit_builtins ~link ~mode m buf =
     e "    mov qword ptr [rax], 0";
     e "    xor eax, eax";
     e ".Lsa_select_ret:";
-    e "    add rsp, 32";
+    e "    add rsp, 64";
     e "    pop r15";
     e "    pop r14";
     e "    pop r13";
