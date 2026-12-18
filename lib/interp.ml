@@ -32217,7 +32217,7 @@ and call_builtin it name args =
        | None -> VInt 1L
        | Some _ ->
            (* bits: 1 raw/alt, 2 mouse, 4 truecolor, 8 diff render *)
-           mem_store it (need 0) U32 (VInt 159L);
+           mem_store it (need 0) U32 (VInt 191L);
            VInt 0L)
   | "sa_std_tui_create" ->
       (match decode_ptr it (need 2) with

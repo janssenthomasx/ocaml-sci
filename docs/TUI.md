@@ -38,7 +38,7 @@ tui extern（只有 `sa_term_*` 原始模式/epoll），本族是 ocaml-sci
 
 `supported` 写 u32 位标志：1 raw mode + alt screen，2 鼠标
 （SGR 1006），4 真彩，8 单元格 diff 渲染，16 bracketed paste，
-128 光标定位。双路均返回 159（32 resize 事件、64 宽字符预留）。
+32 resize 事件，128 光标定位。双路均返回 191（64 宽字符预留）。
 
 ## 会话与单元格
 
@@ -79,7 +79,8 @@ bracketed paste 2004 + 隐藏光标 + 清屏，并强制全量重绘；stdin 非
 否则按 `timeout_ms`（-1 阻塞）poll stdin。事件结构体 32 字节，
 8 个 u32：`kind, code, x, y, mods, button, 0, 0`。
 
-- kind 0：超时无事件；1：按键；2：鼠标；4：stdin EOF；
+- kind 0：超时无事件；1：按键；2：鼠标；3：resize（x=新列数、
+  y=新行数）；4：stdin EOF；
   5：bracketed paste 开始（ESC[200~）；6：paste 结束（ESC[201~），
   之间的内容仍按普通按键事件逐个报告。
 - 按键 code：可打印/控制键为码点（Tab 9、Enter 13、Esc 27、
@@ -93,5 +94,11 @@ bracketed paste 2004 + 隐藏光标 + 清屏，并强制全量重绘；stdin 非
 - 鼠标（SGR 1006 `ESC[<b;x;yM/m`）：code 1 按下、0 释放、
   2 拖动；button 0 左、1 中、2 右、64 滚轮上、65 滚轮下；
   x/y 为 0 基坐标；mods 同上。
+- resize 来源：`enter` 后装 SIGWINCH watch（覆盖原处置，`leave`
+  恢复默认），`poll_event` 在排队按键之后、等待之前检查，尺寸取
+  TIOCGWINSZ（stdin 优先、stdout 次之、会话尺寸兜底），钳制到
+  512x256；事件不自动改会话尺寸，调用方收到后调 `resize(x, y)`。
+  xterm 窗口尺寸报告 `ESC[8;rows;cols t`（feed 或终端回复）同样
+  产生 kind 3。多次 SIGWINCH 合并为一次事件。
 - `feed` 把字节注入解析队列（上限 4096，超限返回 5 且不部分
   写入），供测试与上层转发输入；不经过 fd。
