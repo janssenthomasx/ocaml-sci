@@ -294,9 +294,33 @@ let stem_of path =
   if n > 3 && String.sub path (n - 3) 3 = ".sa" then String.sub path 0 (n - 3)
   else path
 
-let rec collect_file ctx ~sidecar path =
+(* Growable line buffer (compile perf): collect_file used to return
+   a fresh list per file and concat_map/append copied the whole
+   imported subtree at every level, so a chain of N imports cost
+   O(N^2) cons copies (400-file chain, 80k lines: collect 0.80s vs
+   0.13s for a flat 366k-line file).  Pushing into one shared array
+   in the original traversal order (sidecars first, then raw lines
+   with imports expanded in place) keeps seen/visiting semantics,
+   diamond-import position, and error order identical. *)
+type line_buf = { mutable arr : line array; mutable len : int }
+
+let line_buf_create () =
+  { arr = Array.make 1024 { text = ""; file = ""; lineno = 0 }; len = 0 }
+
+let line_buf_push buf ln =
+  if buf.len = Array.length buf.arr then begin
+    let bigger = Array.make (2 * buf.len) ln in
+    Array.blit buf.arr 0 bigger 0 buf.len;
+    buf.arr <- bigger
+  end;
+  buf.arr.(buf.len) <- ln;
+  buf.len <- buf.len + 1
+
+let line_buf_to_list buf = Array.to_list (Array.sub buf.arr 0 buf.len)
+
+let rec collect_file_into ctx buf ~sidecar path =
   let canon = normalize_path path in
-  if Hashtbl.mem ctx.seen canon then []
+  if Hashtbl.mem ctx.seen canon then ()
   else if Hashtbl.mem ctx.visiting canon then
     Trap.raise_report
       (Trap.make Trap.Forbidden_syntax
@@ -304,34 +328,33 @@ let rec collect_file ctx ~sidecar path =
          ~file:path ~hint:"remove the cyclic @import" ())
   else begin
     Hashtbl.replace ctx.visiting canon true;
-    let sidecar_lines =
-      if not sidecar && Util.ends_with path ".sa" then
-        Util.concat_map
-          (fun ext ->
-             let sib = stem_of canon ^ ext in
-             if Sys.file_exists sib then collect_file ctx ~sidecar:true sib
-             else [])
-          [ ".sai"; ".sal" ]
-      else []
-    in
+    if not sidecar && Util.ends_with path ".sa" then
+      List.iter
+        (fun ext ->
+           let sib = stem_of canon ^ ext in
+           if Sys.file_exists sib then
+             collect_file_into ctx buf ~sidecar:true sib)
+        [ ".sai"; ".sal" ];
     let raw = read_file_lines canon in
-    let lines =
-      if not (List.exists (fun ln -> is_import_line ln.text) raw) then raw
-      else
-      Util.concat_map
-        (fun ln ->
-           if is_import_line ln.text then begin
-             let p = parse_import_path ln.text ~file:ln.file ~lineno:ln.lineno in
-             let resolved = resolve_import ~from_file:canon ~extra_paths:ctx.extra_paths p in
-             collect_file ctx ~sidecar:false resolved
-           end
-           else [ ln ])
-        raw
-    in
+    List.iter
+      (fun ln ->
+         if is_import_line ln.text then begin
+           let p = parse_import_path ln.text ~file:ln.file ~lineno:ln.lineno in
+           let resolved =
+             resolve_import ~from_file:canon ~extra_paths:ctx.extra_paths p
+           in
+           collect_file_into ctx buf ~sidecar:false resolved
+         end
+         else line_buf_push buf ln)
+      raw;
     Hashtbl.remove ctx.visiting canon;
-    Hashtbl.replace ctx.seen canon true;
-    Util.append sidecar_lines lines
+    Hashtbl.replace ctx.seen canon true
   end
+
+let collect_file ctx ~sidecar path =
+  let buf = line_buf_create () in
+  collect_file_into ctx buf ~sidecar path;
+  line_buf_to_list buf
 
 (* ---------------- forbidden syntax ---------------- *)
 
@@ -3153,19 +3176,19 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0 }
   in
-  let expanded =
-    Util.concat_map
-      (fun ln ->
-         if is_import_line ln.text then begin
-           let p = parse_import_path ln.text ~file:ln.file ~lineno:ln.lineno in
-           let resolved =
-             resolve_import ~from_file:filename ~extra_paths p
-           in
-           collect_file ctx0 ~sidecar:false resolved
-         end
-         else [ ln ])
-      lines
-  in
+  let buf = line_buf_create () in
+  List.iter
+    (fun ln ->
+       if is_import_line ln.text then begin
+         let p = parse_import_path ln.text ~file:ln.file ~lineno:ln.lineno in
+         let resolved =
+           resolve_import ~from_file:filename ~extra_paths p
+         in
+         collect_file_into ctx0 buf ~sidecar:false resolved
+       end
+       else line_buf_push buf ln)
+    lines;
+  let expanded = line_buf_to_list buf in
   flatten_lines ~extra_paths expanded
 
 (* Shared with the SAB decoder: parse a rendered call argument list. *)
