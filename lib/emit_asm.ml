@@ -1363,7 +1363,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      | Store { base; offset; value; ty; _ } -> emit_store ctx base offset value ty
      | Atomic_load { dst; base; offset; ty; ordering = _ } ->
          emit_load ctx dst ty base offset
-     | Atomic_store { base; offset; value; ordering; ty } ->
+     | Atomic_store { base; offset; value; ordering; ty; _ } ->
          if ordering = Seq_cst || ordering = Acq_rel then begin
            (* x86 seq_cst store: xchg (implicit lock) drains the store
               buffer; plain mov is only release *)

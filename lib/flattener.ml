@@ -1558,6 +1558,22 @@ let is_label_line t =
   while !b > !a && is_ws t.[!b - 1] do decr b done;
   !b - !a >= 2 && t.[!b - 1] = ':' && Util.is_ident_range t !a (!b - 1)
 
+(* A store value may carry the ^ move prefix: store base+off, ^reg
+   moves ownership into memory (sci design: store r+O, ^S).
+   parse_value alone would make ^reg a Text_lit and the referee
+   would never transfer ownership, reporting a spurious
+   MemoryLeak (slanginx) and emitting a text-label address. *)
+let parse_move_value ctx vtext ~file ~lineno =
+  let vtrim = String.trim vtext in
+  if Util.starts_with vtrim "^" then begin
+    let reg = String.trim (String.sub vtrim 1 (String.length vtrim - 1)) in
+    if not (Util.is_ident reg) then
+      trap_at Trap.Forbidden_syntax ~file ~lineno
+        ~msg:"store move value requires a register: ^reg" ();
+    (true, Reg reg)
+  end
+  else (false, value_of_text ctx vtext ~file ~lineno)
+
 let parse_store_like ctx rhs ~kind ~file ~lineno =
   (* rhs after "store": BASE+OFF, VALUE [as TY] ; atomic_store handled by caller *)
   ignore kind;
@@ -1573,21 +1589,7 @@ let parse_store_like ctx rhs ~kind ~file ~lineno =
   let toks = Util.split_ws rest in
   let (vtoks, ty_opt) = split_as_type toks in
   let vtext = String.concat " " vtoks in
-  (* store base+off, ^reg is an ownership move into memory
-     (sci design: store r+O, ^S); parse_value alone would make
-     ^reg a Text_lit and the referee would never transfer
-     ownership, reporting a spurious MemoryLeak (slanginx). *)
-  let vtrim = String.trim vtext in
-  let (move, value) =
-    if Util.starts_with vtrim "^" then begin
-      let reg = String.trim (String.sub vtrim 1 (String.length vtrim - 1)) in
-      if not (Util.is_ident reg) then
-        trap_at Trap.Forbidden_syntax ~file ~lineno
-          ~msg:"store move value requires a register: ^reg" ();
-      (true, Reg reg)
-    end
-    else (false, value_of_text ctx vtext ~file ~lineno)
-  in
+  let (move, value) = parse_move_value ctx vtext ~file ~lineno in
   let ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
   (base, offset, value, ty, move)
 
@@ -1966,11 +1968,13 @@ let classify_direct ctx ln t =
     let (toks1, ords) = split_ordering_suffix toks0 in
     let (vtoks, ty_opt) = split_as_type toks1 in
     let ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
-    let value = value_of_text ctx (String.concat " " vtoks) ~file ~lineno in
+    let (move, value) =
+      parse_move_value ctx (String.concat " " vtoks) ~file ~lineno
+    in
     let ordering =
       match ords with [ o ] -> (match parse_ordering o with Some x -> x | None -> Seq_cst) | _ -> Seq_cst
     in
-    append_inst ctx ln (Atomic_store { base; offset; value; ordering; ty }) ln.text
+    append_inst ctx ln (Atomic_store { base; offset; value; ordering; ty; move }) ln.text
   end
   else if first_word = "jmp" then begin
     let label = rest_of "jmp" in

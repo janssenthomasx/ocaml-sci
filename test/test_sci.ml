@@ -304,6 +304,16 @@ let test_referee () =
     ("@main() -> i32:\n    slot = alloc 64\n    tmp = stack_alloc 32\n\
       store slot+0, ^tmp\n    !slot\n    return 0\n")
     Trap.Stack_escape;
+  expect_ok "atomic store move value transfers ownership"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      atomic_store slot+0, ^tmp\n    !slot\n    return 0\n");
+  expect_ok "atomic store plain value transfers ownership"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      atomic_store slot+0, tmp\n    !slot\n    return 0\n");
+  expect_trap "atomic store move value use after move"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      atomic_store slot+0, ^tmp\n    x = load tmp+0 as i64\n    !x\n    !slot\n    return 0\n")
+    Trap.Use_after_move;
   expect_ok "param view self assign"
     ("@f(&p: ptr) -> i32:\n    p = p\n    store p+0, 1 as i64\n    !p\n    return 0\n\
       @main() -> i32:\n    b = alloc 8\n    r = call @f(&b)\n    !r\n    !b\n    return 0\n");

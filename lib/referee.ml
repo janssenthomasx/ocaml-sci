@@ -956,7 +956,7 @@ let process_inst st fctx idx =
       ignore
         (bind st fctx inst (rid fctx inst dst) Cap.mask_active
            ~ephemeral:(is_scalar ty) ())
-  | Atomic_store { base; offset; value; _ } ->
+  | Atomic_store { base; offset; value; move; _ } ->
       let bid = rid fctx inst base in
       ignore (write_check st fctx inst bid);
       (let tkey = (canon_base_id st bid, offset) in
@@ -964,7 +964,27 @@ let process_inst st fctx idx =
          ensure_owned st;
          Hashtbl.remove st.taken tkey
        end);
-      check_value_read st fctx inst value
+      check_value_read st fctx inst value;
+      (* ownership transfer mirrors Store: plain value downgrades
+         to untracked, ^reg consumes the source *)
+      (match value with
+       | Reg rname when move ->
+           if is_const_name fctx rname then
+             fail fctx inst Trap.Const_mutation
+               (Printf.sprintf "cannot move @const '%s'" rname) ~reg:rname ();
+           ignore
+             (move_check st fctx inst (rid fctx inst rname)
+                ~escape_stack:true)
+       | Reg rname ->
+           (match Hashtbl.find_opt fctx.reg_id rname with
+            | Some vid ->
+                let vr = row_or_zero st vid in
+                if vr.mask land Cap.mask_active <> 0 &&
+                   (vr.mask land Cap.mask_borrow_view = 0 ||
+                    vr.okind = o_none)
+                then set_mask st vid (Cap.mask_untracked)
+            | _ -> ())
+       | _ -> ())
   | Cmpxchg { dst; ok; base; expected; new_value; ty = _; _ } ->
       let bid = rid fctx inst base in
       ignore (write_check st fctx inst bid);

@@ -13509,7 +13509,7 @@ and exec_body it fsig args =
               set_ty dst ty
           | _ -> raise (Runtime_error "atomic_load base is not a pointer"));
          incr pc
-     | Atomic_store { base; offset; value; ordering = _; ty } ->
+     | Atomic_store { base; offset; value; ordering = _; ty; _ } ->
          let bv = eval_value it frame (Reg base) in
          (match bv with
           | VPtr (b, o) ->

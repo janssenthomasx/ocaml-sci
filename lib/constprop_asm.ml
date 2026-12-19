@@ -325,8 +325,8 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
              | None -> inst.body)
         | Store { base; offset; value; ty; move } ->
             Store { base; offset; value = subst value; ty; move }
-        | Atomic_store { base; offset; value; ordering; ty } ->
-            Atomic_store { base; offset; value = subst value; ordering; ty }
+        | Atomic_store { base; offset; value; ordering; ty; move } ->
+            Atomic_store { base; offset; value = subst value; ordering; ty; move }
         | Cmpxchg { dst; ok; base; offset; expected; new_value; ty;
                     succ_ordering; fail_ordering } ->
             Cmpxchg { dst; ok; base; offset; expected = subst expected;

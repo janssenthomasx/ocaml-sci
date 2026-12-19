@@ -220,7 +220,7 @@ type body =
   | Load of { dst : string; base : string; offset : int64; ty : prim_type; is_take : bool }
   | Store of { base : string; offset : int64; value : value; ty : prim_type option; move : bool }
   | Atomic_load of { dst : string; base : string; offset : int64; ty : prim_type; ordering : atomic_ordering }
-  | Atomic_store of { base : string; offset : int64; value : value; ordering : atomic_ordering; ty : prim_type option }
+  | Atomic_store of { base : string; offset : int64; value : value; ordering : atomic_ordering; ty : prim_type option; move : bool }
   | Cmpxchg of { dst : string; ok : string option; base : string; offset : int64;
                  expected : value; new_value : value; ty : prim_type option;
                  succ_ordering : atomic_ordering option; fail_ordering : atomic_ordering option }

@@ -709,9 +709,9 @@ let expand_function plan (caller : func_sig) =
                | Atomic_load { dst; base; offset; ty; ordering } ->
                    Some (Atomic_load { dst = rn dst; base = rn base;
                                        offset; ty; ordering })
-               | Atomic_store { base; offset; value; ordering; ty } ->
+               | Atomic_store { base; offset; value; ordering; ty; move } ->
                    Some (Atomic_store { base = rn base; offset;
-                                        value = rv value; ordering; ty })
+                                        value = rv value; ordering; ty; move })
                | Cmpxchg { dst; ok; base; offset; expected; new_value;
                            ty; succ_ordering; fail_ordering } ->
                    Some (Cmpxchg { dst = rn dst; ok = Option.map rn ok;
