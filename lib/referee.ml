@@ -271,6 +271,9 @@ let canon_base_id st bid =
   let r = row_or_zero st bid in
   if r.okind = o_reg then r.oid else bid
 
+(* same, reusing a row the caller already read for [bid] *)
+let canon_of_row bid r = if r.okind = o_reg then r.oid else bid
+
 let taken_clear_base st id =
   if Hashtbl.length st.taken > 0 then begin
     let dead =
@@ -357,7 +360,7 @@ let read_check st fctx inst id = ignore (read_check_row st fctx inst id)
 
 let is_const_origin st id = okind_of st id = o_const
 
-let write_check st fctx inst id =
+let write_check_row st fctx inst id =
   let r0 = row_or_zero st id in
   unknown_or_moved_row fctx inst id r0.mask;
   let m = r0.mask in
@@ -386,10 +389,18 @@ let write_check st fctx inst id =
   else if m land Cap.mask_locked_mut <> 0 then
     fail fctx inst Trap.Borrow_conflict
       (Printf.sprintf "register '%s' is mutably borrowed" name) ~reg:name
-      ~hint:"store through the borrow view instead" ()
+      ~hint:"store through the borrow view instead" ();
+  (* current row: the FFI-borrow branch above rewrote it *)
+  if m land Cap.mask_borrow_view <> 0
+     && m land Cap.mask_ffi_borrow <> 0 && r0.flags land f_view_mut = 0
+  then { r0 with mask = m lor Cap.mask_locked_mut;
+                 flags = r0.flags lor f_view_mut }
+  else r0
 
-let upgrade_view_to_mut st fctx inst view_id =
-  let vr = row_or_zero st view_id in
+let write_check st fctx inst id = ignore (write_check_row st fctx inst id)
+
+let upgrade_view_to_mut ?row st fctx inst view_id =
+  let vr = match row with Some r -> r | None -> row_or_zero st view_id in
   if vr.flags land f_view_mut <> 0 then ()
   else begin
     match vr.okind with
@@ -568,6 +579,13 @@ let check_value_read st fctx inst v =
   match value_id fctx v with
   | Some id -> read_check st fctx inst id
   | None -> ()
+
+(* returns (id, row) for a register value so Store/Atomic_store can
+   reuse the row read_check just fetched instead of re-finding it *)
+let check_value_read_row st fctx inst v =
+  match value_id fctx v with
+  | Some id -> Some (id, read_check_row st fctx inst id)
+  | None -> None
 
 let do_borrow st fctx inst dst_id src_name mut =
   if is_const_name fctx src_name then begin
@@ -883,8 +901,8 @@ let process_inst st fctx idx =
         fail fctx inst Trap.Const_mutation
           (Printf.sprintf "cannot take from @const '%s'" base) ~reg:base ();
       let bid = rid fctx inst base in
-      read_check st fctx inst bid;
-      let tkey = (canon_base_id st bid, offset) in
+      let br = read_check_row st fctx inst bid in
+      let tkey = (canon_of_row bid br, offset) in
       if Hashtbl.mem st.taken tkey then
         fail fctx inst Trap.Use_after_move
           (Printf.sprintf
@@ -897,7 +915,6 @@ let process_inst st fctx idx =
         Hashtbl.replace st.taken tkey ()
       end;
       let interior = ty = Ptr in
-      let br = row_or_zero st bid in
       let parent =
         if br.mask land Cap.mask_borrow_view <> 0 then bid
         else if br.iparent >= 0 then br.iparent
@@ -914,32 +931,42 @@ let process_inst st fctx idx =
            ~ephemeral:
              ((is_scalar ty && not interior) ||
               (interior && br.flags land f_ephemeral <> 0) || ty = Ptr) ())
-  | Store { base; offset; value; _ } ->
+  | Store { base; offset; value; move; _ } ->
       if is_const_name fctx base then
         fail fctx inst Trap.Const_mutation
           (Printf.sprintf "cannot store into @const '%s'" base) ~reg:base
           ~hint:"@const values are read-only" ();
       let bid = rid fctx inst base in
-      write_check st fctx inst bid;
-      (let tkey = (canon_base_id st bid, offset) in
+      let br = write_check_row st fctx inst bid in
+      (let tkey = (canon_of_row bid br, offset) in
        if Hashtbl.mem st.taken tkey then begin
          ensure_owned st;
          Hashtbl.remove st.taken tkey
        end);
-      if mask_of st bid land Cap.mask_borrow_view <> 0 &&
-         not (is_const_origin st bid)
-      then upgrade_view_to_mut st fctx inst bid;
-      check_value_read st fctx inst value;
+      if br.mask land Cap.mask_borrow_view <> 0 && br.okind <> o_const
+      then upgrade_view_to_mut ~row:br st fctx inst bid;
+      let value_row = check_value_read_row st fctx inst value in
       (match value with
-       | Reg rname ->
-           (match Hashtbl.find_opt fctx.reg_id rname with
-            | Some vid ->
-                let vr = row_or_zero st vid in
+       | Reg rname when move ->
+           (* store base+off, ^reg: ownership moves into memory;
+              src is consumed (stack_alloc src escapes -> trap) *)
+           if is_const_name fctx rname then
+             fail fctx inst Trap.Const_mutation
+               (Printf.sprintf "cannot move @const '%s'" rname) ~reg:rname ();
+           ignore
+             (move_check st fctx inst (rid fctx inst rname)
+                ~escape_stack:true)
+       | Reg _ ->
+           (match value_row with
+            | Some (vid, vr) ->
                 if vr.mask land Cap.mask_active <> 0 &&
                    (vr.mask land Cap.mask_borrow_view = 0 ||
                     vr.okind = o_none)
-                then set_mask st vid (Cap.mask_untracked)
-            | _ -> ())
+                then
+                  st.rows <-
+                    IntMap.add vid { vr with mask = Cap.mask_untracked }
+                      st.rows
+            | None -> ())
        | _ -> ())
   | Atomic_load { dst; base; ty; _ } ->
       let bid = rid fctx inst base in
@@ -947,15 +974,37 @@ let process_inst st fctx idx =
       ignore
         (bind st fctx inst (rid fctx inst dst) Cap.mask_active
            ~ephemeral:(is_scalar ty) ())
-  | Atomic_store { base; offset; value; _ } ->
+  | Atomic_store { base; offset; value; move; _ } ->
       let bid = rid fctx inst base in
-      ignore (write_check st fctx inst bid);
-      (let tkey = (canon_base_id st bid, offset) in
+      let br = write_check_row st fctx inst bid in
+      (let tkey = (canon_of_row bid br, offset) in
        if Hashtbl.mem st.taken tkey then begin
          ensure_owned st;
          Hashtbl.remove st.taken tkey
        end);
-      check_value_read st fctx inst value
+      let value_row = check_value_read_row st fctx inst value in
+      (* ownership transfer mirrors Store: plain value downgrades
+         to untracked, ^reg consumes the source *)
+      (match value with
+       | Reg rname when move ->
+           if is_const_name fctx rname then
+             fail fctx inst Trap.Const_mutation
+               (Printf.sprintf "cannot move @const '%s'" rname) ~reg:rname ();
+           ignore
+             (move_check st fctx inst (rid fctx inst rname)
+                ~escape_stack:true)
+       | Reg _ ->
+           (match value_row with
+            | Some (vid, vr) ->
+                if vr.mask land Cap.mask_active <> 0 &&
+                   (vr.mask land Cap.mask_borrow_view = 0 ||
+                    vr.okind = o_none)
+                then
+                  st.rows <-
+                    IntMap.add vid { vr with mask = Cap.mask_untracked }
+                      st.rows
+            | None -> ())
+       | _ -> ())
   | Cmpxchg { dst; ok; base; expected; new_value; ty = _; _ } ->
       let bid = rid fctx inst base in
       ignore (write_check st fctx inst bid);
@@ -1025,12 +1074,44 @@ let process_inst st fctx idx =
                    ~alloc_root:(sflags land f_alloc_root <> 0)
                    ~arena:(sflags land f_arena <> 0)
                    ~moved_in:true ~replace_alloc:true ());
-              if sok = o_reg then
+              (* View Assign is a move, not a copy: the lock count
+                 transfers with the view (no locks++), and src is
+                 consumed so a second live alias cannot store
+                 through the same borrow.  Consume only after bind
+                 succeeds, so a redefinition error leaves src live.
+                 Derived children and taken-slot keys follow the
+                 view to dst.  Self-assign is a no-op. *)
+              if did <> sid then begin
                 ensure_owned st;
-                Hashtbl.replace st.locks soid
-                  ((match Hashtbl.find_opt st.locks soid with
-                    | Some n -> n
-                    | None -> 0) + 1)
+                (match Hashtbl.find_opt st.children sid with
+                 | Some kids ->
+                     Hashtbl.remove st.children sid;
+                     let cur =
+                       match Hashtbl.find_opt st.children did with
+                       | Some l -> l | None -> [] in
+                     Hashtbl.replace st.children did (kids @ cur);
+                     List.iter
+                       (fun kid ->
+                          let kr = row_or_zero st kid in
+                          if kr.iparent = sid then
+                            update_row st kid
+                              (fun r -> { r with iparent = did }))
+                       kids
+                 | None -> ());
+                if Hashtbl.length st.taken > 0 then begin
+                  let moved =
+                    Hashtbl.fold
+                      (fun ((b, off) as k) v acc ->
+                         if b = sid then (k, off, v) :: acc else acc)
+                      st.taken [] in
+                  List.iter
+                    (fun (k, off, v) ->
+                       Hashtbl.remove st.taken k;
+                       Hashtbl.replace st.taken (did, off) v)
+                    moved
+                end;
+                set_mask st sid Cap.mask_consumed
+              end
             end
             else begin
               ignore (move_check st fctx inst sid ~escape_stack:false);

@@ -207,6 +207,19 @@ external keyring_set_c : string -> string -> string -> int
 external keyring_get_c : string -> int * string = "sa_keyring_get_c"
 external keyring_remove_c : string -> int = "sa_keyring_remove_c"
 
+(* sa_dlcodec_*: callback-free streaming brotli/zstd handles for
+   sqrequest sq_decode_dl (relay 68783); dlcodec_stubs.c dlopens
+   libbrotlidec.so.1 / libzstd.so.1 lazily.  Status codes shared
+   with ASM: 0 OK/NEED_INPUT 1 MORE_OUTPUT 2 FRAME_END
+   3 LIB_MISSING 4 DECODE_ERROR 5 TRUNCATED 6 INVALID
+   7 SYMBOL_MISSING 8 CREATE_FAILED 9 NOMEM 10 BUFFER_TOO_SMALL. *)
+external dlcodec_open_c : string -> int * int64 = "sa_dlcodec_open_c"
+external dlcodec_feed_c : int64 -> string -> int -> int * int * string * string
+  = "sa_dlcodec_feed_c"
+external dlcodec_finish_c : int64 -> int = "sa_dlcodec_finish_c"
+external dlcodec_error_c : int64 -> int * string = "sa_dlcodec_error_c"
+external dlcodec_close_c : int64 -> int = "sa_dlcodec_close_c"
+
 
 type jval = {
   mutable jk : int;
@@ -426,6 +439,10 @@ type ssh_client = {
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
+  (* mmap reserves: block id -> reserved byte length.  The dense
+     Bytes backing starts small and grows on touch (commit), so a
+     multi-GiB NORESERVE reserve does not materialise eagerly. *)
+  block_reserve : (int, int64) Hashtbl.t;
   live_block_bytes : int ref;
   overlay : ((int * int64), tvalue) Hashtbl.t;
   const_ids : (string, int) Hashtbl.t;
@@ -563,6 +580,7 @@ let block_remove it id =
   (match Hashtbl.find_opt it.blocks id with
    | Some b -> it.live_block_bytes := !(it.live_block_bytes) - Bytes.length b
    | None -> ());
+  Hashtbl.remove it.block_reserve id;
   Hashtbl.remove it.blocks id
 
 let null_ptr = VPtr (0, 0L)
@@ -571,6 +589,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
   let it =
     { m;
       blocks = Hashtbl.create 32;
+      block_reserve = Hashtbl.create 8;
       live_block_bytes = ref 0;
       overlay = Hashtbl.create 32;
       const_ids = Hashtbl.create 16;
@@ -647,7 +666,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       fs_files = Hashtbl.create 16;
       fs_metas = Hashtbl.create 16;
       fs_entries = Hashtbl.create 16;
-      fs_next = ref 1000000;
+      fs_next = ref 4000000; (* sequential opaque handles live above fd+1000000 fs handles and epoll 2000000 range *)
       net_addrs = Hashtbl.create 16;
       net_addr_lists = Hashtbl.create 16;
       net_listeners = Hashtbl.create 16;
@@ -752,6 +771,39 @@ let sign_extend bits v =
     let shift = 64 - bits in
     Int64.shift_right (Int64.shift_left v shift) shift
 
+(* Single-rounding (RNE) integer -> f32, returned in the internal
+   f64 representation.  Going via f64 double-rounds: 2^60+2^36+1
+   would land on 2^60 instead of 2^60+2^37, diverging from ASM
+   cvtsi2ss. *)
+let f32_of_u64 v =
+  if v = 0L then 0.0
+  else begin
+    let e = ref 63 in
+    while Int64.logand v (Int64.shift_left 1L !e) = 0L do decr e done;
+    if !e <= 23 then Int64.to_float v
+    else begin
+      let shift = !e - 23 in
+      let mant = ref (Int64.shift_right_logical v shift) in
+      let rem = Int64.logand v
+          (Int64.sub (Int64.shift_left 1L shift) 1L) in
+      let half = Int64.shift_left 1L (shift - 1) in
+      if rem > half || (rem = half && Int64.logand !mant 1L = 1L)
+      then mant := Int64.add !mant 1L;
+      let e = ref !e in
+      if !mant = 16777216L then begin
+        mant := Int64.shift_right_logical !mant 1; incr e
+      end;
+      let bits = Int64.logor
+          (Int64.shift_left (Int64.of_int (!e + 127)) 23)
+          (Int64.logand !mant 0x7FFFFFL) in
+      Int32.float_of_bits (Int64.to_int32 bits)
+    end
+  end
+
+let f32_of_i64 v =
+  if v >= 0L then f32_of_u64 v
+  else -. f32_of_u64 (Int64.neg v)
+
 let rec to_int64 = function
   | VInt n -> n
   | VFloat f -> Int64.bits_of_float f
@@ -763,16 +815,19 @@ let rec to_int64 = function
   | VFallible (_, v) -> to_int64 v
   | VVoid -> 0L
 
+(* Float registers/slots carry the i64 bit pattern (ASM canonical
+   representation): a VInt reaching a float operand is a boxed
+   f64 bit pattern, not an integer to convert numerically. *)
 let to_float = function
   | VFloat f -> f
-  | VInt n -> Int64.to_float n
-  | v -> Int64.to_float (to_int64 v)
+  | VInt n -> Int64.float_of_bits n
+  | v -> Int64.float_of_bits (to_int64 v)
 
 let rec is_null = function
   | VInt n -> n = 0L
   | VPtr (0, _) -> true
   | VPtr (_, o) -> Int64.equal o Int64.min_int && false (* never null by offset alone *)
-  | VFloat f -> f = 0.0
+  | VFloat f -> Int64.bits_of_float f = 0L (* -0.0 bit pattern is not null, ASM slot cmp *)
   | VVoid -> true
   | VFn _ -> false
   | VFallible (_, v) -> is_null v
@@ -833,8 +888,13 @@ let block_bytes it (b, _) =
   | Some bytes -> bytes
   | None -> raise (Panic_exn (105, "null or invalid pointer dereference"))
 
-(* Pointer values that round-tripped through u64 loads/stores come
-   back as encoded integers; decode them when the block is known. *)
+(* Pointer values that round-tripped through u64 loads/stores or
+   u64 extern slots (sa_modstate, sa_thr_tls) come back as
+   encoded integers; decode them when the block is known.  Every
+   memory base (load/store/atomic/memcpy/memset) resolves through
+   here, like ptr_add already did: generated code stores its GC
+   state pointer via sa_modstate_set_u64 and dereferences the
+   sa_modstate_get_u64 result directly (sunny 68362). *)
 let decode_ptr it = function
   | VPtr p -> Some p
   | VInt n ->
@@ -867,24 +927,47 @@ let check_bounds it (b, off) width =
      checks; overflow within a live block grows it zero-filled so
      demos with slack layouts keep their observable behaviour.
      Null/invalid blocks, negative offsets, and growth past
-     max_block_bytes trap. *)
+     max_block_bytes trap.  mmap reserve blocks instead bound by
+     their reserved length: the dense backing grows geometrically
+     on touch (commit), so reserving e.g. a 2GiB GC cap and only
+     touching the committed low region stays cheap, while a touch
+     that would materialise past the interp total cap traps 107
+     before allocating. *)
   let bytes = block_bytes it (b, off) in
+  let limit =
+    match Hashtbl.find_opt it.block_reserve b with
+    | Some reserve ->
+        Int64.max reserve (Int64.of_int (max_block_bytes ()))
+    | None -> Int64.of_int (max_block_bytes ())
+  in
   if b = 0 || Int64.compare off 0L < 0 || width < 0
-     || Int64.compare off (Int64.of_int (max_block_bytes ())) > 0
-     || Int64.compare
-          (Int64.add off (Int64.of_int width))
-          (Int64.of_int (max_block_bytes ()))
-        > 0
+     || Int64.compare off limit > 0
+     || Int64.compare (Int64.add off (Int64.of_int width)) limit > 0
   then
     raise
       (Panic_exn
          (101,
           Printf.sprintf "memory access out of bounds (block %d @ %Ld + %d)"
             b off width));
-  let need = Int64.to_int (Int64.add off (Int64.of_int width)) in
-  if need > Bytes.length bytes then begin
-    let grown = Bytes.make need '\000' in
-    Bytes.blit bytes 0 grown 0 (Bytes.length bytes);
+  let need64 = Int64.add off (Int64.of_int width) in
+  if Int64.compare need64 (Int64.of_int (Bytes.length bytes)) > 0 then begin
+    let old_len = Bytes.length bytes in
+    (* materialising up to [need64] must fit the interp total cap *)
+    if Int64.compare need64
+         (Int64.of_int
+            (interp_max_bytes () - (!(it.live_block_bytes) - old_len)))
+       > 0
+    then raise (Panic_exn (107, "interp memory limit exceeded"));
+    let need = Int64.to_int need64 in
+    let grown_len =
+      let doubled = old_len * 2 + 4096 in
+      let cap_room =
+        interp_max_bytes () - (!(it.live_block_bytes) - old_len)
+      in
+      max need (min doubled cap_room)
+    in
+    let grown = Bytes.make grown_len '\000' in
+    Bytes.blit bytes 0 grown 0 old_len;
     block_put it b grown;
     grown
   end
@@ -958,16 +1041,21 @@ let mem_store it ptr ty value =
   let width = prim_type_bytes ty in
   let bytes = check_bounds it (b, off) width in
   clear_overlay_range it b off width;
+  (* Float stores convert the value (a VInt here is a boxed f64
+     bit pattern, ASM cvtsd2ss semantics), and no VFloat overlay
+     is kept: the bytes alone are canonical, so a cross-width
+     float load reinterprets them exactly like ASM movss/movsd
+     instead of surfacing the stored double unchanged. *)
   (match value with
-   | VFloat f ->
-       if ty = F32 then
-         write_bytes_le bytes off 4 (Int64.of_int (Int32.to_int (Int32.bits_of_float f)))
-       else
-         write_bytes_le bytes off width (Int64.bits_of_float f);
-       Hashtbl.replace it.overlay (b, off) value
-   | VPtr _ | VFn _ ->
+   | VPtr _ | VFn _ when ty <> F32 && ty <> F64 ->
        write_bytes_le bytes off width (to_int64 value);
        Hashtbl.replace it.overlay (b, off) value
+   | _ when ty = F32 ->
+       write_bytes_le bytes off 4
+         (Int64.of_int (Int32.to_int (Int32.bits_of_float (to_float value))))
+   | _ when ty = F64 ->
+       write_bytes_le bytes off 8 (Int64.bits_of_float (to_float value))
+   | VFloat f -> write_bytes_le bytes off width (Int64.bits_of_float f)
    | _ -> write_bytes_le bytes off width (to_int64 value))
 
 let bytes_of_ptr it ptr len =
@@ -1003,6 +1091,68 @@ let intern_text it s =
       let v = VPtr (id, 0L) in
       Hashtbl.replace it.text_cache s v;
       v
+
+(* Env getters return a real descriptor pointer, mirroring the ASM
+   .Lenv_buf_from layout: [len][cap=0][bytes at +16].  Generated
+   code dereferences [ret] / ret+16 directly, so an opaque fmt
+   handle here is a semantic mismatch (sunny 67738). *)
+let env_descriptor it s =
+  let len = String.length s in
+  let id = !(it.next_block) in
+  incr it.next_block;
+  let bytes = Bytes.make (16 + len) '\000' in
+  write_bytes_le bytes 0L 8 (Int64.of_int len);
+  Bytes.blit_string s 0 bytes 16 len;
+  block_put it id bytes;
+  VPtr (id, 0L)
+
+(* Buffer trios (sa_fmt_buffer / sa_env_buffer families) accept both the
+   legacy opaque fmt handle and a real descriptor VPtr (including
+   one round-tripped through a u64 slot, decoded by decode_ptr),
+   matching the ASM trio: data = ptr+16, len = [ptr], free
+   releases (double/bogus free is a no-op). *)
+let descriptor_ptr it v =
+  match decode_ptr it v with
+  | Some (b, off) when b > 0 -> Some (b, off)
+  | _ -> None
+
+let buffer_data_value it v =
+  match descriptor_ptr it v with
+  | Some (b, off) -> VPtr (b, Int64.add off 16L)
+  | None ->
+      let h = Int64.to_int (to_int64 v) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> intern_text it s
+       | None -> null_ptr)
+
+let buffer_len_value it v =
+  match descriptor_ptr it v with
+  | Some (b, off) -> mem_load it (VPtr (b, off)) U64
+  | None ->
+      let h = Int64.to_int (to_int64 v) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> VInt (Int64.of_int (String.length s))
+       | None -> VInt 0L)
+
+let buffer_free_value it v =
+  match descriptor_ptr it v with
+  | Some (b, 0L) -> block_remove it b
+  | Some _ -> ()
+  | None ->
+      let h = Int64.to_int (to_int64 v) in
+      Hashtbl.remove it.fmt_buffers h
+
+let buffer_text_value it v =
+  match descriptor_ptr it v with
+  | Some (b, off) ->
+      let len =
+        Int64.to_int (to_int64 (mem_load it (VPtr (b, off)) U64))
+      in
+      if len < 0 then None
+      else Some (bytes_of_ptr it (VPtr (b, Int64.add off 16L)) len)
+  | None ->
+      let h = Int64.to_int (to_int64 v) in
+      Hashtbl.find_opt it.fmt_buffers h
 
 let eval_value it frame v =
   match v with
@@ -1127,11 +1277,30 @@ let eval_op op a b c target_ty ~lhs_ty =
   | Op_sext ->
       let bits = match target_ty with Some t -> prim_type_bits t | None -> 64 in
       VInt (sign_extend bits (iv a))
-  | Op_fptosi -> VInt (trunc target_ty (Int64.of_float (fv a)))
-  | Op_sitofp -> VFloat (Int64.to_float (iv a))
+  | Op_fptosi ->
+      let f = fv a in
+      if target_ty = Some U64 && f >= 9223372036854775808.0
+         && f < 18446744073709551616.0 then
+        (* unsigned range above i64: shift down by 2^63, set sign bit;
+           mirrors ASM sequence below *)
+        VInt (Int64.logor
+                (Int64.of_float (f -. 9223372036854775808.0))
+                Int64.min_int)
+      else VInt (trunc target_ty (Int64.of_float f))
+  | Op_sitofp ->
+      if target_ty = Some F32 then VFloat (f32_of_i64 (iv a))
+      else VFloat (Int64.to_float (iv a))
   | Op_uitofp ->
       let n = iv a in
-      if Int64.compare n 0L >= 0 then VFloat (Int64.to_float n)
+      if target_ty = Some F32 then begin
+        let round32 f = Int32.float_of_bits (Int32.bits_of_float f) in
+        if Int64.compare n 0L >= 0 then VFloat (f32_of_u64 n)
+        else
+          (* mirror ASM: cvtsi2ss of (n + 2^63), then addss 2^63 *)
+          let a = Int64.logxor n Int64.min_int in
+          VFloat (round32 (f32_of_u64 a +. 9223372036854775808.0))
+      end
+      else if Int64.compare n 0L >= 0 then VFloat (Int64.to_float n)
       else VFloat (18446744073709551616.0 +. Int64.to_float n)
   | Op_fptrunc ->
       let f = fv a in
@@ -1141,10 +1310,15 @@ let eval_op op a b c target_ty ~lhs_ty =
   | Op_fpext -> VFloat (fv a)
   | Op_bitcast ->
       (match (a, target_ty) with
-       | VFloat f, Some t when is_integer t ->
+       | _, Some t when is_integer t && is_float lhs_ty ->
+           (* fv covers boxed VInt f64 bit patterns too, as ASM does *)
+           let f = fv a in
            let bits =
              if lhs_ty = F32 then
-               Int64.of_int (Int32.to_int (Int32.bits_of_float f))
+               (* zero-extend the 32-bit pattern (ASM movd eax);
+                  sign extension made -2.0f bitcast to i64 negative *)
+               Int64.logand (Int64.of_int32 (Int32.bits_of_float f))
+                 0xFFFFFFFFL
              else Int64.bits_of_float f
            in
            let masked = mask_for_bits (prim_type_bits t) bits in
@@ -7704,8 +7878,13 @@ let fs_open_flags flags create_mode custom =
   (!fl, create_mode)
 
 let fs_alloc_file it fd path =
-  let h = !(it.fs_next) in
-  incr it.fs_next;
+  (* ASM contract: fs handles are fd + 1000000 (.Lsa_fs_fd), and
+     generated code derives the raw fd as handle - 1000000 for
+     sa_fd_read/write/close.  A sequential handle here silently
+     redirects those raw-fd calls onto stdio (sunny 68362
+     file_io sample).  Sequential opaque handles start at
+     4000000 so they cannot collide with fd-derived handles. *)
+  let h = 1000000 + (Obj.magic fd : int) in
   Hashtbl.replace it.fs_files h (fd, path);
   h
 
@@ -10656,7 +10835,17 @@ let ws_connect_handle it url headers unix_path =
   end
 
 let fs_get_file it h =
-  Hashtbl.find_opt it.fs_files (Int64.to_int h)
+  (* Accept both the handle form and the raw-fd form, mirroring
+     ASM .Lsa_fs_fd (values below 1000000 pass through as fds):
+     generated code calls sa_std_fs_file_seek with the raw fd it
+     derived from the handle. *)
+  let hi = Int64.to_int h in
+  match Hashtbl.find_opt it.fs_files hi with
+  | Some _ as r -> r
+  | None ->
+      if hi >= 0 && hi < 1000000
+      then Hashtbl.find_opt it.fs_files (hi + 1000000)
+      else None
 
 let net_fd_of_handle it h =
   let hi = Int64.to_int h in
@@ -13483,19 +13672,20 @@ and exec_body it fsig args =
                 (if offset = 0L then VInt st else if offset = 8L then v else VInt 0L);
               set_ty dst ty;
               incr pc
-          | VPtr (b, o) ->
+          | _ when decode_ptr it bv <> None ->
+              let (b, o) = Option.get (decode_ptr it bv) in
               let ptr = VPtr (b, Int64.add o offset) in
               set_reg frame dst (mem_load it ptr ty);
               if is_take then mem_store it ptr ty (VInt 0L);
               set_ty dst ty;
               incr pc
           | _ -> raise (Runtime_error "load base is not a pointer"))
-     | Store { base; offset; value; ty } ->
+     | Store { base; offset; value; ty; _ } ->
          let bv = eval_value it frame (Reg base) in
          let ptr =
-           match bv with
-           | VPtr (b, o) -> VPtr (b, Int64.add o offset)
-           | _ -> raise (Runtime_error "store base is not a pointer")
+           match decode_ptr it bv with
+           | Some (b, o) -> VPtr (b, Int64.add o offset)
+           | None -> raise (Runtime_error "store base is not a pointer")
          in
          let v = eval_value it frame value in
          let sty = match ty with Some t -> t | None -> infer_store_ty v in
@@ -13503,25 +13693,25 @@ and exec_body it fsig args =
          incr pc
      | Atomic_load { dst; base; offset; ty; ordering = _ } ->
          let bv = eval_value it frame (Reg base) in
-         (match bv with
-          | VPtr (b, o) ->
+         (match decode_ptr it bv with
+          | Some (b, o) ->
               set_reg frame dst (mem_load it (VPtr (b, Int64.add o offset)) ty);
               set_ty dst ty
-          | _ -> raise (Runtime_error "atomic_load base is not a pointer"));
+          | None -> raise (Runtime_error "atomic_load base is not a pointer"));
          incr pc
-     | Atomic_store { base; offset; value; ordering = _; ty } ->
+     | Atomic_store { base; offset; value; ordering = _; ty; _ } ->
          let bv = eval_value it frame (Reg base) in
-         (match bv with
-          | VPtr (b, o) ->
+         (match decode_ptr it bv with
+          | Some (b, o) ->
               let v = eval_value it frame value in
               let sty = match ty with Some t -> t | None -> infer_store_ty v in
               mem_store it (VPtr (b, Int64.add o offset)) sty v
-          | _ -> raise (Runtime_error "atomic_store base is not a pointer"));
+          | None -> raise (Runtime_error "atomic_store base is not a pointer"));
          incr pc
      | Cmpxchg { dst; ok; base; offset; expected; new_value; ty; _ } ->
          let bv = eval_value it frame (Reg base) in
-         (match bv with
-          | VPtr (b, o) ->
+         (match decode_ptr it bv with
+          | Some (b, o) ->
               let ptr = VPtr (b, Int64.add o offset) in
               let cty = match ty with Some t -> t | None -> U64 in
               let cur = mem_load it ptr cty in
@@ -13538,12 +13728,12 @@ and exec_body it fsig args =
                    set_reg frame o (VInt (if is_eq then 1L else 0L));
                    set_ty o I1
                | None -> ())
-          | _ -> raise (Runtime_error "cmpxchg base is not a pointer"));
+          | None -> raise (Runtime_error "cmpxchg base is not a pointer"));
          incr pc
      | Atomic_rmw { dst; base; offset; value; rmw_op; ty; _ } ->
          let bv = eval_value it frame (Reg base) in
-         (match bv with
-          | VPtr (b, o) ->
+         (match decode_ptr it bv with
+          | Some (b, o) ->
               let ptr = VPtr (b, Int64.add o offset) in
               let cty = match ty with Some t -> t | None -> U64 in
               let cur = mem_load it ptr cty in
@@ -13573,7 +13763,7 @@ and exec_body it fsig args =
               mem_store it ptr cty nv;
               set_reg frame dst cur;
               set_ty dst cty
-          | _ -> raise (Runtime_error "atomic_rmw base is not a pointer"));
+          | None -> raise (Runtime_error "atomic_rmw base is not a pointer"));
          incr pc
      | Fence _ -> incr pc
      | Borrow { dst; src; mut = _ } ->
@@ -13728,8 +13918,8 @@ and exec_body it fsig args =
          let dv = eval_value it frame dst in
          let sv = eval_value it frame src in
          let nv = Int64.to_int (to_int64 (eval_value it frame n)) in
-         (match (dv, sv) with
-          | VPtr (db, doff), VPtr (sb, soff) ->
+         (match (decode_ptr it dv, decode_ptr it sv) with
+          | Some (db, doff), Some (sb, soff) ->
               let dbytes = check_bounds it (db, doff) nv in
               let sbytes = check_bounds it (sb, soff) nv in
               let tmp = Bytes.sub sbytes (Int64.to_int soff) nv in
@@ -13751,8 +13941,8 @@ and exec_body it fsig args =
          let dv = eval_value it frame dst in
          let byte = Char.chr (Int64.to_int (to_int64 (eval_value it frame val_byte)) land 0xFF) in
          let nv = Int64.to_int (to_int64 (eval_value it frame n)) in
-         (match dv with
-          | VPtr (db, doff) ->
+         (match decode_ptr it dv with
+          | Some (db, doff) ->
               let dbytes = check_bounds it (db, doff) nv in
               for i = 0 to nv - 1 do
                 Bytes.set dbytes (Int64.to_int doff + i) byte
@@ -13921,7 +14111,7 @@ and call_builtin it name args =
       match env_lookup it key with Some v when v <> "" -> Some v | _ -> None
     in
     match from_key with
-    | Some v -> fmt_new it v
+    | Some v -> env_descriptor it v
     | None ->
         (match env_lookup it "HOME" with
          | None -> VInt 0L
@@ -13932,12 +14122,12 @@ and call_builtin it name args =
                then home ^ subdir
                else home ^ "/" ^ subdir
              in
-             fmt_new it joined)
+             env_descriptor it joined)
   in
   let env_xdg_dirs key default =
     match env_lookup it key with
-    | Some v when v <> "" -> fmt_new it v
-    | _ -> fmt_new it default
+    | Some v when v <> "" -> env_descriptor it v
+    | _ -> env_descriptor it default
   in
   (* ---- MySQL/MariaDB client (wire protocol v10) ---- *)
   let my_slice ptrv lenv =
@@ -14811,7 +15001,11 @@ and call_builtin it name args =
       (match Hashtbl.find_opt it.modstate (to_int64 (need 0)) with
        | Some id ->
            (match Hashtbl.find_opt it.blocks id with
-            | Some b -> VInt (Bytes.get_int64_le b 0)
+            | Some b ->
+                let raw = Bytes.get_int64_le b 0 in
+                (match decode_ptr it (VInt raw) with
+                 | Some (blk, off) -> VPtr (blk, off)
+                 | None -> VInt raw)
             | None -> VInt 0L)
        | None -> VInt 0L)
   | "sa_modstate_set_u64" | "sa_modstate_slot" ->
@@ -19238,6 +19432,72 @@ and call_builtin it name args =
           bytes_of_ptr it (need 0) (Int64.to_int (to_int64 (need 1)))
         in
         VInt (Int64.of_int (keyring_remove_c key))
+  | "sa_dlcodec_open" ->
+      if decode_ptr it (need 2) = None then VInt 6L
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        let kind_len = to_int64 (need 1) in
+        if kind_len < 0L || kind_len > 16L
+           || (kind_len > 0L && decode_ptr it (need 0) = None)
+        then VInt 6L
+        else
+          let kind = bytes_of_ptr it (need 0) (Int64.to_int kind_len) in
+          let (status, handle) = dlcodec_open_c kind in
+          if status = 0 then
+            mem_store it (need 2) U64 (VInt handle);
+          VInt (Int64.of_int status)
+      end
+  | "sa_dlcodec_feed" ->
+      if decode_ptr it (need 5) = None || decode_ptr it (need 6) = None
+      then VInt 6L
+      else begin
+        mem_store it (need 5) U64 (VInt 0L);
+        mem_store it (need 6) U64 (VInt 0L);
+        let in_len = to_int64 (need 2) in
+        let out_cap = to_int64 (need 4) in
+        if in_len < 0L || in_len > 67108864L
+           || out_cap <= 0L || out_cap > 16777216L
+           || decode_ptr it (need 3) = None
+           || (in_len > 0L && decode_ptr it (need 1) = None)
+        then VInt 6L
+        else
+          let input = bytes_of_ptr it (need 1) (Int64.to_int in_len) in
+          let (status, in_used, output, _err) =
+            dlcodec_feed_c (to_int64 (need 0)) input
+              (Int64.to_int out_cap)
+          in
+          mem_store it (need 5) U64 (VInt (Int64.of_int in_used));
+          mem_store it (need 6) U64
+            (VInt (Int64.of_int (String.length output)));
+          if String.length output > 0 then
+            write_bytes it (need 3) output;
+          VInt (Int64.of_int status)
+      end
+  | "sa_dlcodec_finish" ->
+      VInt (Int64.of_int (dlcodec_finish_c (to_int64 (need 0))))
+  | "sa_dlcodec_error" ->
+      if decode_ptr it (need 3) = None then VInt 6L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        let cap = to_int64 (need 2) in
+        if cap < 0L
+           || (cap > 0L && decode_ptr it (need 1) = None)
+        then VInt 6L
+        else
+          let (status, text) = dlcodec_error_c (to_int64 (need 0)) in
+          if status <> 0 then VInt (Int64.of_int status)
+          else begin
+            mem_store it (need 3) U64
+              (VInt (Int64.of_int (String.length text)));
+            let n =
+              if cap > Int64.of_int (String.length text)
+              then String.length text else Int64.to_int cap in
+            if n > 0 then write_bytes it (need 1) (String.sub text 0 n);
+            VInt (if n < String.length text then 10L else 0L)
+          end
+      end
+  | "sa_dlcodec_close" ->
+      VInt (Int64.of_int (dlcodec_close_c (to_int64 (need 0))))
   | "sa_fs_dir_entries_bulk" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       let cap = to_int64 (need 2) in
@@ -19349,19 +19609,10 @@ and call_builtin it name args =
              Bytes.blit_string text 0 bytes (Int64.to_int off) to_copy
          | None -> ());
       VInt 0L
-  | "sa_fmt_buffer_data" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      (match Hashtbl.find_opt it.fmt_buffers h with
-       | Some s -> intern_text it s
-       | None -> null_ptr)
-  | "sa_fmt_buffer_len" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      (match Hashtbl.find_opt it.fmt_buffers h with
-       | Some s -> VInt (Int64.of_int (String.length s))
-       | None -> VInt 0L)
+  | "sa_fmt_buffer_data" -> buffer_data_value it (need 0)
+  | "sa_fmt_buffer_len" -> buffer_len_value it (need 0)
   | "sa_fmt_buffer_free" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      Hashtbl.remove it.fmt_buffers h;
+      buffer_free_value it (need 0);
       VInt 0L
   | "malloc" ->
       let nsize = alloc_size_checked 107 (to_int64 (need 0)) in
@@ -19390,6 +19641,7 @@ and call_builtin it name args =
                   let nb = Bytes.make nsize '\000' in
                   Bytes.blit old 0 nb 0 (min (Bytes.length old) nsize);
                   block_put it b nb;
+                  Hashtbl.remove it.block_reserve b;
                   VPtr (b, 0L)
               | None ->
                   let id = !(it.next_block) in
@@ -19403,15 +19655,22 @@ and call_builtin it name args =
              VPtr (id, 0L))
       end
   | "mmap" ->
+      (* Reserve semantics, mirroring ASM NORESERVE mmap: a large
+         reserve (e.g. the generated GC 2GiB cap, prot=0) succeeds
+         without materialising; the dense backing starts at most
+         64KiB and grows on touch via check_bounds.  Reserves past
+         256GiB (offset encoding headroom) fail as null, the
+         interp's existing mmap-failure convention. *)
       let n64 = to_int64 (need 1) in
-      if Int64.compare n64 0L < 0 || Int64.compare n64 0x40000000L > 0
+      if Int64.compare n64 0L < 0
+         || Int64.compare n64 0x4000000000L > 0
       then null_ptr
-      else
-        let nsize = Int64.to_int n64 in
-        begin
+      else begin
         let id = !(it.next_block) in
         incr it.next_block;
-        block_put it id (Bytes.make nsize '\000');
+        let initial = min (Int64.to_int n64) 65536 in
+        block_put it id (Bytes.make initial '\000');
+        Hashtbl.replace it.block_reserve id n64;
         VPtr (id, 0L)
       end
   | "munmap" ->
@@ -19439,6 +19698,7 @@ and call_builtin it name args =
                   let nb = Bytes.make nsize '\000' in
                   Bytes.blit old 0 nb 0 (min (Bytes.length old) nsize);
                   block_put it b nb;
+                  Hashtbl.remove it.block_reserve b;
                   p
               | None ->
                   let id = !(it.next_block) in
@@ -20194,7 +20454,8 @@ and call_builtin it name args =
          with e -> note_errno_exn e; VInt (-1L))
   | "sa_fd_close" ->
       let fdnum = Int64.to_int (to_int64 (need 0)) in
-      (try Unix.close (Obj.magic fdnum); VInt 0L
+      (try Unix.close (Obj.magic fdnum);
+           Hashtbl.remove it.fs_files (1000000 + fdnum); VInt 0L
        with e -> note_errno_exn e; VInt (-1L))
   | "signal" -> VInt (to_int64 (need 0))
   | "sqlite3_prepare" -> VInt 0L
@@ -20817,6 +21078,7 @@ and call_builtin it name args =
       if fdnum < 0 then VInt 1L
       else begin
         (try Unix.close (Obj.magic fdnum) with _ -> ());
+        Hashtbl.remove it.fs_files (1000000 + fdnum);
         VInt 0L
       end
   | "sa_std_fd_is_terminal" ->
@@ -25857,9 +26119,8 @@ and call_builtin it name args =
         VInt 0L
       end else VInt 2L
   | "sa_fmt_buffer_write_to" ->
-      let bh = Int64.to_int (to_int64 (need 0)) in
       let wh = to_int64 (need 1) in
-      (match Hashtbl.find_opt it.fmt_buffers bh with
+      (match buffer_text_value it (need 0) with
        | None -> VInt 2L
        | Some data ->
            let write_all_fd fd =
@@ -26754,7 +27015,7 @@ and call_builtin it name args =
       if key = "" || String.contains key '\000' || String.contains key '='
       then VInt 0L
       else (match env_lookup it key with
-            | Some v -> fmt_new it v
+            | Some v -> env_descriptor it v
             | None -> VInt 0L)
   | "sa_env_has" ->
       let klen = Int64.to_int (to_int64 (need 1)) in
@@ -26794,7 +27055,7 @@ and call_builtin it name args =
        with _ -> ());
       VInt 0L
   | "sa_env_current_dir" ->
-      fmt_new it (try Unix.getcwd () with _ -> "")
+      env_descriptor it (try Unix.getcwd () with _ -> "")
   | "sa_env_set_current_dir" ->
       let plen = Int64.to_int (to_int64 (need 1)) in
       let path = bytes_of_ptr it (need 0) plen in
@@ -26803,7 +27064,7 @@ and call_builtin it name args =
       let pick k =
         match env_lookup it k with Some v when v <> "" -> Some v | _ -> None
       in
-      fmt_new it
+      env_descriptor it
         (match pick "TMPDIR" with
          | Some v -> v
          | None ->
@@ -26812,10 +27073,10 @@ and call_builtin it name args =
               | None ->
                   (match pick "TEMP" with Some v -> v | None -> "/tmp")))
   | "sa_env_current_exe" ->
-      fmt_new it (try Unix.readlink "/proc/self/exe" with _ -> "")
+      env_descriptor it (try Unix.readlink "/proc/self/exe" with _ -> "")
   | "sa_env_home_dir" ->
       (match env_lookup it "HOME" with
-       | Some v -> fmt_new it v
+       | Some v -> env_descriptor it v
        | None -> VInt 0L)
   | "sa_env_args_json" ->
       let raw =
@@ -26836,7 +27097,7 @@ and call_builtin it name args =
         with _ -> ""
       in
       let args = List.filter (fun x -> x <> "") (String.split_on_char '\000' raw) in
-      fmt_new it (json_string_array args)
+      env_descriptor it (json_string_array args)
   | "sa_env_argc" ->
       let raw =
         try
@@ -26881,11 +27142,11 @@ and call_builtin it name args =
              | _ -> acc)
           it.env_overrides []
       in
-      fmt_new it (json_kv_array (base @ extra))
+      env_descriptor it (json_kv_array (base @ extra))
   | "sa_env_split_paths_json" ->
       let plen = Int64.to_int (to_int64 (need 1)) in
       let input = bytes_of_ptr it (need 0) plen in
-      fmt_new it (json_string_array (split_keep_empty input ':'))
+      env_descriptor it (json_string_array (split_keep_empty input ':'))
   | "sa_env_join_paths_json" ->
       let plen = Int64.to_int (to_int64 (need 1)) in
       let input = bytes_of_ptr it (need 0) plen in
@@ -26893,7 +27154,7 @@ and call_builtin it name args =
        | None -> VInt 0L
        | Some parts ->
            if List.exists (fun x -> String.contains x '\000') parts then VInt 0L
-           else fmt_new it (String.concat ":" parts))
+           else env_descriptor it (String.concat ":" parts))
   | "sa_env_xdg_data_home_dir" ->
       env_xdg_home "XDG_DATA_HOME" ".local/share"
   | "sa_env_xdg_config_home_dir" ->
@@ -26906,19 +27167,10 @@ and call_builtin it name args =
       env_xdg_dirs "XDG_DATA_DIRS" "/usr/local/share/:/usr/share/"
   | "sa_env_xdg_config_dirs" ->
       env_xdg_dirs "XDG_CONFIG_DIRS" "/etc/xdg"
-  | "sa_env_buffer_data" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      (match Hashtbl.find_opt it.fmt_buffers h with
-       | Some s -> intern_text it s
-       | None -> null_ptr)
-  | "sa_env_buffer_len" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      (match Hashtbl.find_opt it.fmt_buffers h with
-       | Some s -> VInt (Int64.of_int (String.length s))
-       | None -> VInt 0L)
+  | "sa_env_buffer_data" -> buffer_data_value it (need 0)
+  | "sa_env_buffer_len" -> buffer_len_value it (need 0)
   | "sa_env_buffer_free" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      Hashtbl.remove it.fmt_buffers h;
+      buffer_free_value it (need 0);
       VInt 0L
   | "sa_io_stdin" -> VInt 1L
   | "sa_io_stdout" -> VInt 2L

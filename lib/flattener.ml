@@ -42,7 +42,9 @@ type ctx = {
   sig_tbl : (string, func_sig) Hashtbl.t;
   mutable consts_rev : const_decl list;
   mutable const_count : int;
-  mutable insts_rev : instruction list;
+  (* growable inst buffer: append_inst writes in place, no cons
+     cell per instruction and no rev/of_list at the end *)
+  mutable inst_buf : instruction array;
   mutable inst_count : int;
   mutable expanded_counter : int;
   mutable pending_upstream : upstream_loc option;
@@ -73,6 +75,16 @@ type ctx = {
   (* directories whose sidecar snapshot this ctx already
      mtime-validated (see sidecar_exists) *)
   sidecar_validated : (string, unit) Hashtbl.t;
+  (* per-load register/label intern (compile perf): slice-hash
+     buckets so repeated names share one string, no sub copy on hit *)
+  mutable intern_buckets : string list array;
+  mutable intern_count : int;
+  (* SA_PROFILE classify_fast hit/miss + miss head-word histogram:
+     decides which slow-path shapes are worth a fast form next.
+     Only updated when expand_prof, zero cost otherwise. *)
+  mutable fast_hit : int;
+  mutable fast_miss : int;
+  fast_miss_shapes : (string, int) Hashtbl.t;
 }
 
 let trap_at (t : Trap.t) ~file ~lineno ~msg ?hint ?reg () =
@@ -783,53 +795,82 @@ let collect_macros ctx ?known lines =
 (* ---------------- #def dictionary ---------------- *)
 
 (* Integer literal with wrapping (mod 2^64) semantics so literals
-   like 18446744073709551615 parse to their u64 bit pattern. *)
-let parse_int_token s =
-  let s = String.trim s in
-  let n = String.length s in
-  if n = 0 then None
+   like 18446744073709551615 parse to their u64 bit pattern.
+   Slice form: classify_fast calls this per immediate operand, so
+   no String.sub/trim, no refs, native-int accumulation until the
+   value nears max_int, then Int64 continuation in place.  Helpers
+   are top-level with explicit args: a capturing local recursion
+   allocates a closure per call and loses the win.  Semantics match
+   the old token parser exactly, including the quirk that a leading
+   underscore (after sign/0x) is rejected even if digits follow. *)
+let parse_int_digit hex c =
+  if c >= '0' && c <= '9' then Char.code c - Char.code '0'
+  else if hex && c >= 'a' && c <= 'f' then 10 + Char.code c - Char.code 'a'
+  else if hex && c >= 'A' && c <= 'F' then 10 + Char.code c - Char.code 'A'
+  else -1
+
+let rec parse_int_go64 s i n hex acc =
+  if i >= n then Some acc
   else begin
-    let (neg, start) =
-      if s.[0] = '-' then (true, 1) else if s.[0] = '+' then (false, 1) else (false, 0)
-    in
-    let hex =
-      start + 1 < n && s.[start] = '0' && (s.[start + 1] = 'x' || s.[start + 1] = 'X')
-    in
-    let base = if hex then 16L else 10L in
-    let i0 = if hex then start + 2 else start in
-    if i0 >= n then None
+    let c = s.[i] in
+    if c = '_' then parse_int_go64 s (i + 1) n hex acc
     else begin
-      let acc = ref 0L in
-      let ok = ref true in
-      let i = ref i0 in
-      while !i < n && !ok do
-        let c = s.[!i] in
-        if c = '_' then ()
-        else begin
-          let digit =
-            if c >= '0' && c <= '9' then Some (Char.code c - Char.code '0')
-            else if hex && c >= 'a' && c <= 'f' then Some (10 + Char.code c - Char.code 'a')
-            else if hex && c >= 'A' && c <= 'F' then Some (10 + Char.code c - Char.code 'A')
-            else None
-          in
-          (match digit with
-           | Some d ->
-               acc := Int64.add (Int64.mul !acc base) (Int64.of_int d)
-           | None -> ok := false)
-        end;
-        incr i
-      done;
-      (* require at least one digit *)
-      let has_digit =
-        let go j =
-          j < n && (let c = s.[j] in (c >= '0' && c <= '9') || (hex && ((c>='a'&&c<='f')||(c>='A'&&c<='F'))))
-        in
-        go i0
-      in
-      if !ok && has_digit then Some (if neg then Int64.neg !acc else !acc)
-      else None
+      let d = parse_int_digit hex c in
+      if d < 0 then None
+      else
+        parse_int_go64 s (i + 1) n hex
+          (Int64.add (Int64.mul acc (if hex then 16L else 10L))
+             (Int64.of_int d))
     end
   end
+
+let rec parse_int_go s i n hex limit acc =
+  if i >= n then Some (Int64.of_int acc)
+  else begin
+    let c = s.[i] in
+    if c = '_' then parse_int_go s (i + 1) n hex limit acc
+    else begin
+      let d = parse_int_digit hex c in
+      if d < 0 then None
+      else if acc > limit then
+        parse_int_go64 s i n hex (Int64.of_int acc)
+      else
+        parse_int_go s (i + 1) n hex limit
+          (acc * (if hex then 16 else 10) + d)
+    end
+  end
+
+(* Exact token in [lo, hi): no surrounding whitespace. *)
+let parse_int_slice_exact s lo hi =
+  if lo >= hi then None
+  else begin
+    let (neg, start) =
+      if s.[lo] = '-' then (true, lo + 1)
+      else if s.[lo] = '+' then (false, lo + 1)
+      else (false, lo)
+    in
+    let hex =
+      start + 1 < hi && s.[start] = '0'
+      && (s.[start + 1] = 'x' || s.[start + 1] = 'X')
+    in
+    let i0 = if hex then start + 2 else start in
+    if i0 >= hi || parse_int_digit hex s.[i0] < 0 then None
+    else begin
+      let limit = (max_int - 15) / (if hex then 16 else 10) in
+      match parse_int_go s i0 hi hex limit 0 with
+      | Some v -> Some (if neg then Int64.neg v else v)
+      | None -> None
+    end
+  end
+
+(* Trim-in-place (String.trim character set), then exact. *)
+let parse_int_slice s lo hi =
+  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012' in
+  let rec lo' i = if i < hi && is_ws s.[i] then lo' (i + 1) else i in
+  let rec hi' i = if i > lo && is_ws s.[i - 1] then hi' (i - 1) else i in
+  parse_int_slice_exact s (lo' lo) (hi' hi)
+
+let parse_int_token s = parse_int_slice s 0 (String.length s)
 
 let eval_def_expr ~file ~lineno defs s =
   let n = String.length s in
@@ -1205,6 +1246,10 @@ let parse_base_offset tok ~file ~lineno =
           ~msg:(Printf.sprintf "offset '%s' is not a constant (#def or integer expected; use ptr_add for register offsets)" offs) ()
   end
 
+let dummy_inst =
+  { body = Early_return; source_line = 0; expanded_line = 0;
+    upstream = None; origin_file = ""; raw_text = ""; from_macro = false }
+
 let append_inst ctx ln body raw =
   ctx.expanded_counter <- ctx.expanded_counter + 1;
   let inst =
@@ -1217,8 +1262,13 @@ let append_inst ctx ln body raw =
       from_macro = ctx.macro_depth > 0 }
   in
   ctx.pending_upstream <- None;
-  ctx.inst_count <- ctx.inst_count + 1;
-  ctx.insts_rev <- inst :: ctx.insts_rev
+  if ctx.inst_count = Array.length ctx.inst_buf then begin
+    let nb = Array.make (max 1024 (2 * ctx.inst_count)) inst in
+    Array.blit ctx.inst_buf 0 nb 0 ctx.inst_count;
+    ctx.inst_buf <- nb
+  end;
+  ctx.inst_buf.(ctx.inst_count) <- inst;
+  ctx.inst_count <- ctx.inst_count + 1
 
 let parse_ty tok ~file ~lineno =
   match parse_nominal_type tok with
@@ -1226,6 +1276,21 @@ let parse_ty tok ~file ~lineno =
   | Error _ ->
       trap_at Trap.Unsupported_type ~file ~lineno
         ~msg:(Printf.sprintf "unsupported type '%s'" (String.trim tok)) ()
+
+(* sci atomic.zig isAtomicValueType: integer and ptr only.  Float,
+   void, blob_handle and v128 atomics are UnsupportedType, not a
+   width-coerced integer access. *)
+let check_atomic_ty ty ~file ~lineno =
+  match ty with
+  | I1 | I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | Ptr -> ty
+  | Void | F32 | F64 | Blob_handle | V128 ->
+      trap_at Trap.Unsupported_type ~file ~lineno
+        ~msg:(Printf.sprintf
+                "atomic value type '%s' is not supported (integer or ptr only)"
+                (prim_type_name ty)) ()
+
+let parse_atomic_ty tok ~file ~lineno =
+  check_atomic_ty (parse_ty tok ~file ~lineno) ~file ~lineno
 
 (* Split trailing "as TYPE" from an operand token sequence. *)
 let split_as_type toks =
@@ -1567,6 +1632,22 @@ let is_label_line t =
   while !b > !a && is_ws t.[!b - 1] do decr b done;
   !b - !a >= 2 && t.[!b - 1] = ':' && Util.is_ident_range t !a (!b - 1)
 
+(* A store value may carry the ^ move prefix: store base+off, ^reg
+   moves ownership into memory (sci design: store r+O, ^S).
+   parse_value alone would make ^reg a Text_lit and the referee
+   would never transfer ownership, reporting a spurious
+   MemoryLeak (slanginx) and emitting a text-label address. *)
+let parse_move_value ctx vtext ~file ~lineno =
+  let vtrim = String.trim vtext in
+  if Util.starts_with vtrim "^" then begin
+    let reg = String.trim (String.sub vtrim 1 (String.length vtrim - 1)) in
+    if not (Util.is_ident reg) then
+      trap_at Trap.Forbidden_syntax ~file ~lineno
+        ~msg:"store move value requires a register: ^reg" ();
+    (true, Reg reg)
+  end
+  else (false, value_of_text ctx vtext ~file ~lineno)
+
 let parse_store_like ctx rhs ~kind ~file ~lineno =
   (* rhs after "store": BASE+OFF, VALUE [as TY] ; atomic_store handled by caller *)
   ignore kind;
@@ -1582,9 +1663,9 @@ let parse_store_like ctx rhs ~kind ~file ~lineno =
   let toks = Util.split_ws rest in
   let (vtoks, ty_opt) = split_as_type toks in
   let vtext = String.concat " " vtoks in
-  let value = value_of_text ctx vtext ~file ~lineno in
+  let (move, value) = parse_move_value ctx vtext ~file ~lineno in
   let ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
-  (base, offset, value, ty)
+  (base, offset, value, ty, move)
 
 let classify_assignment ctx ln lhs rhs =
   let file = ln.file and lineno = ln.lineno in
@@ -1668,7 +1749,7 @@ let classify_assignment ctx ln lhs rhs =
     let (toks1, ords1) = split_ordering_suffix toks0 in
     let (btoks, ty_opt) = split_as_type toks1 in
     let (base, offset) = parse_base_offset (String.concat " " btoks) ~file ~lineno in
-    let ty = match ty_opt with Some t -> parse_ty t ~file ~lineno | None -> U64 in
+    let ty = match ty_opt with Some t -> parse_atomic_ty t ~file ~lineno | None -> U64 in
     let ordering =
       match ords1 with
       | [ o ] -> (match parse_ordering o with Some x -> x | None -> Seq_cst)
@@ -1698,7 +1779,7 @@ let classify_assignment ctx ln lhs rhs =
     let ordering =
       match ords with [ o ] -> (match parse_ordering o with Some x -> x | None -> Seq_cst) | _ -> Seq_cst
     in
-    let ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
+    let ty = Option.map (fun t -> parse_atomic_ty t ~file ~lineno) ty_opt in
     append_inst ctx ln (Atomic_rmw { dst; base; offset; value; rmw_op; ordering; ty }) ln.text
   end
   else if first_word = "cmpxchg" then begin
@@ -1729,7 +1810,7 @@ let classify_assignment ctx ln lhs rhs =
       | [ a ] -> (parse_ordering a, None)
       | _ -> (None, None)
     in
-    let ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
+    let ty = Option.map (fun t -> parse_atomic_ty t ~file ~lineno) ty_opt in
     (* sci atomic.zig cmpxchgFailureAllowed, with its defaults:
        no ordering -> (seq_cst, acquire); one ordering X ->
        (X, acquire); two -> (success, failure) as written *)
@@ -1945,10 +2026,10 @@ let classify_direct ctx ln t =
     append_inst ctx ln (Move_inst reg) ln.text
   end
   else if first_word = "store" then begin
-    let (base, offset, value, ty) =
+    let (base, offset, value, ty, move) =
       parse_store_like ctx (rest_of "store") ~kind:"store" ~file ~lineno
     in
-    append_inst ctx ln (Store { base; offset; value; ty }) ln.text
+    append_inst ctx ln (Store { base; offset; value; ty; move }) ln.text
   end
   else if first_word = "atomic_store" then begin
     let rest = rest_of "atomic_store" in
@@ -1960,12 +2041,14 @@ let classify_direct ctx ln t =
     let toks0 = Util.split_ws rest2 in
     let (toks1, ords) = split_ordering_suffix toks0 in
     let (vtoks, ty_opt) = split_as_type toks1 in
-    let ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
-    let value = value_of_text ctx (String.concat " " vtoks) ~file ~lineno in
+    let ty = Option.map (fun t -> parse_atomic_ty t ~file ~lineno) ty_opt in
+    let (move, value) =
+      parse_move_value ctx (String.concat " " vtoks) ~file ~lineno
+    in
     let ordering =
       match ords with [ o ] -> (match parse_ordering o with Some x -> x | None -> Seq_cst) | _ -> Seq_cst
     in
-    append_inst ctx ln (Atomic_store { base; offset; value; ordering; ty }) ln.text
+    append_inst ctx ln (Atomic_store { base; offset; value; ordering; ty; move }) ln.text
   end
   else if first_word = "jmp" then begin
     let label = rest_of "jmp" in
@@ -2176,6 +2259,44 @@ let classify_direct ctx ln t =
    semantics are exactly the slow path's.  A token that could be
    a #def name (gate hit) also falls back, since fold_defs would
    rewrite it; with no defs the gate is all-clear. *)
+let intern_slice ctx t a b =
+  let len = b - a in
+  let h = ref 5381 in
+  for i = a to b - 1 do
+    h := (!h * 33) lxor Char.code t.[i]
+  done;
+  let buckets = ctx.intern_buckets in
+  let idx = !h land (Array.length buckets - 1) in
+  let rec find = function
+    | [] -> None
+    | x :: r ->
+        if String.length x = len
+           && (let rec eq j = j >= len || (x.[j] = t.[a + j] && eq (j + 1)) in
+               eq 0)
+        then Some x
+        else find r
+  in
+  match find buckets.(idx) with
+  | Some x -> x
+  | None ->
+      let x = String.sub t a len in
+      buckets.(idx) <- x :: buckets.(idx);
+      ctx.intern_count <- ctx.intern_count + 1;
+      if ctx.intern_count > 2 * Array.length buckets then begin
+        let bigger = Array.make (2 * Array.length buckets) [] in
+        let mask = Array.length bigger - 1 in
+        Array.iter
+          (List.iter
+             (fun y ->
+                let hh = ref 5381 in
+                String.iter (fun c -> hh := (!hh * 33) lxor Char.code c) y;
+                let j = !hh land mask in
+                bigger.(j) <- y :: bigger.(j)))
+          buckets;
+        ctx.intern_buckets <- bigger
+      end;
+      x
+
 let classify_fast ctx ln t =
   let n = String.length t in
   let gate =
@@ -2207,9 +2328,11 @@ let classify_fast ctx ln t =
     | Some j ->
         if gate_hit i j then None
         else
-          let name = String.sub t i (j - i) in
+          let name = intern_slice ctx t i j in
           Some
-            ( (if Hashtbl.mem ctx.consts name then Const_ref name
+            ( (if Hashtbl.length ctx.consts > 0
+                  && Hashtbl.mem ctx.consts name
+               then Const_ref name
                else Reg name),
               j )
     | None ->
@@ -2238,11 +2361,106 @@ let classify_fast ctx ln t =
           done;
         if !digits = 0 then None
         else
-          match parse_int_token (String.sub t i (!j - i)) with
+          match parse_int_slice_exact t i !j with
           | Some v -> Some (Imm v, !j)
           | None -> None
   in
   let at_end i = skip_ws i >= n in
+  (* base[+off|-off] at [i]: (base, offset, next).  Strict form
+     only; anything else falls back to parse_base_offset. *)
+  let base_offset i =
+    match ident_end i with
+    | None -> None
+    | Some j ->
+        if gate_hit i j then None
+        else
+          let base = intern_slice ctx t i j in
+          let k = skip_ws j in
+          if k < n && (t.[k] = '+' || t.[k] = '-') then begin
+            let sign = if t.[k] = '-' then -1L else 1L in
+            let d0 = skip_ws (k + 1) in
+            let d = ref d0 in
+            if !d + 1 < n && t.[!d] = '0'
+               && (t.[!d + 1] = 'x' || t.[!d + 1] = 'X')
+            then begin
+              d := !d + 2;
+              while !d < n
+                    && (let c = t.[!d] in
+                        (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                        || (c >= 'A' && c <= 'F') || c = '_')
+              do incr d done
+            end
+            else
+              while !d < n
+                    && ((t.[!d] >= '0' && t.[!d] <= '9') || t.[!d] = '_')
+              do incr d done;
+            if !d = d0 then None
+            else
+              match parse_int_slice_exact t d0 !d with
+              | Some v -> Some (base, Int64.mul sign v, !d)
+              | None -> None
+          end
+          else Some (base, 0L, j)
+  in
+  (* trailing [as|to ty] at [j]: (ty_name option, ok) *)
+  let ty_suffix j =
+    let j = skip_ws j in
+    if j >= n then (None, true)
+    else
+      match ident_end j with
+      | Some k
+        when (let w = String.sub t j (k - j) in w = "as" || w = "to")
+             && skip_ws k > k ->
+          let ts = skip_ws k in
+          (match ident_end ts with
+           | Some te when at_end te && not (gate_hit ts te) ->
+               (Some (intern_slice ctx t ts te), true)
+           | _ -> (None, false))
+      | _ -> (None, false)
+  in
+  (* call argument list at [i] just past '(': strict operands with
+     optional &/&mut/^/* cap prefix.  (args, next past ')') *)
+  let call_args i =
+    let rec loop acc i =
+      let i = skip_ws i in
+      if i < n && t.[i] = ')' then Some (List.rev acc, i + 1)
+      else
+        let (acap, i) =
+          if i + 4 <= n && String.sub t i 4 = "&mut"
+             && (i + 4 = n || is_ws t.[i + 4])
+          then (Borrow, skip_ws (i + 4))
+          else if i < n && t.[i] = '&' then (Borrow, skip_ws (i + 1))
+          else if i < n && t.[i] = '^' then (Move, skip_ws (i + 1))
+          else if i < n && t.[i] = '*' then (Raw, skip_ws (i + 1))
+          else (By_value, i)
+        in
+        match operand i with
+        | None -> None
+        | Some (aval, j) ->
+            let j = skip_ws j in
+            if j < n && t.[j] = ',' then
+              loop ({ acap; aval } :: acc) (j + 1)
+            else if j < n && t.[j] = ')' then
+              Some (List.rev ({ acap; aval } :: acc), j + 1)
+            else None
+    in
+    loop [] i
+  in
+  (* [@]callee(args) at [i]: (fname, args) when the whole rest of
+     the line is consumed *)
+  let callee_args i =
+    let i = if i < n && t.[i] = '@' then i + 1 else i in
+    match ident_end i with
+    | Some j when not (gate_hit i j) ->
+        let k = skip_ws j in
+        if k < n && t.[k] = '(' then
+          (match call_args (k + 1) with
+           | Some (args, e) when at_end e ->
+               Some (intern_slice ctx t i j, args)
+           | _ -> None)
+        else None
+    | _ -> None
+  in
   let word_is a b w =
     b - a = String.length w
     && (let rec eq j = j >= b - a || (t.[a + j] = w.[j] && eq (j + 1)) in
@@ -2253,7 +2471,7 @@ let classify_fast ctx ln t =
     let i = skip_ws 1 in
     match ident_end i with
     | Some j when at_end j && not (gate_hit i j) ->
-        let reg = String.sub t i (j - i) in
+        let reg = intern_slice ctx t i j in
         append_inst ctx ln
           (if t.[0] = '!' then Release reg
            else if t.[0] = '^' then Move_inst reg
@@ -2269,12 +2487,12 @@ let classify_fast ctx ln t =
         let i = skip_ws w1_end in
         if i < n && t.[i] = '=' && not (gate_hit 0 w1_end) then begin
           (* assignment: dst = ... *)
-          let dst = String.sub t 0 w1_end in
+          let dst = intern_slice ctx t 0 w1_end in
           let rhs = skip_ws (i + 1) in
           match ident_end rhs with
           | Some op_end ->
               let after_op = skip_ws op_end in
-              let op_name = String.sub t rhs (op_end - rhs) in
+              let op_name = intern_slice ctx t rhs op_end in
               (match parse_op_kind op_name with
                | Some op
                  when after_op > op_end && after_op < n
@@ -2305,8 +2523,8 @@ let classify_fast ctx ln t =
                                    when at_end ty_end
                                         && not (gate_hit ty_start ty_end) ->
                                      ( Some
-                                         (String.sub t ty_start
-                                            (ty_end - ty_start)),
+                                         (intern_slice ctx t ty_start
+                                            ty_end),
                                        true )
                                  | _ -> (None, false))
                             | _ -> (None, false)
@@ -2347,28 +2565,202 @@ let classify_fast ctx ln t =
                             true
                           end)
                | Some _ -> false
-               | None
-                 when (match op_name with
-                       | "alloc" | "arena_alloc" | "stack_alloc" | "load"
-                       | "take" | "call" | "call_indirect" | "atomic_load"
-                       | "cmpxchg" | "ptr_add" | "assume_safe"
-                       | "assume_borrow" | "rdtsc" | "va_arg" -> true
-                       | _ -> Util.starts_with op_name "atomic_rmw_") ->
-                   false
+               | None when gate_hit rhs op_end -> false
                | None ->
-                   (* plain assign dst = ident/int *)
-                   (match operand rhs with
-                    | Some (v, j) when at_end j ->
-                        append_inst ctx ln (Assign { dst; src = v })
-                          t;
-                        true
-                    | _ -> false))
+                   (* strict special forms; any deviation is false
+                      and the general path re-parses from scratch *)
+                   let arg = skip_ws op_end in
+                   (match op_name with
+                    | "alloc" | "arena_alloc" | "stack_alloc" ->
+                        (match operand arg with
+                         | Some (size, j) when at_end j ->
+                             append_inst ctx ln
+                               (Alloc
+                                  { dst; size;
+                                    stack = op_name = "stack_alloc";
+                                    arena = op_name = "arena_alloc" })
+                               t;
+                             true
+                         | _ -> false)
+                    | "load" | "take" ->
+                        (match base_offset arg with
+                         | Some (base, offset, j) ->
+                             let (ty_opt, ok) = ty_suffix j in
+                             if not ok then false
+                             else begin
+                               let ty =
+                                 match ty_opt with
+                                 | Some tn ->
+                                     parse_ty tn ~file:ln.file
+                                       ~lineno:ln.lineno
+                                 | None -> I64
+                               in
+                               append_inst ctx ln
+                                 (Load
+                                    { dst; base; offset; ty;
+                                      is_take = op_name = "take" })
+                                 t;
+                               true
+                             end
+                         | None -> false)
+                    | "ptr_add" ->
+                        (match ident_end arg with
+                         | Some j when not (gate_hit arg j) ->
+                             let k = skip_ws j in
+                             if k < n && t.[k] = ',' then
+                               (match operand (skip_ws (k + 1)) with
+                                | Some (off, e) when at_end e ->
+                                    append_inst ctx ln
+                                      (Ptr_add
+                                         { dst;
+                                           base =
+                                             intern_slice ctx t arg j;
+                                           off })
+                                      t;
+                                    true
+                                | _ -> false)
+                             else false
+                         | _ -> false)
+                    | "call" ->
+                        (match callee_args arg with
+                         | Some (func, args) ->
+                             append_inst ctx ln
+                               (Call { dst = Some dst; func; args }) t;
+                             true
+                         | None -> false)
+                    | "rdtsc" ->
+                        if at_end arg then begin
+                          append_inst ctx ln (Rdtsc dst) t;
+                          true
+                        end
+                        else false
+                    | "assume_safe" ->
+                        (match ident_end arg with
+                         | Some j
+                           when at_end j && not (gate_hit arg j) ->
+                             append_inst ctx ln
+                               (Assume_safe
+                                  { dst;
+                                    src = intern_slice ctx t arg j })
+                               t;
+                             true
+                         | _ -> false)
+                    | "call_indirect" | "atomic_load" | "cmpxchg"
+                    | "assume_borrow" | "va_arg" -> false
+                    | _ when Util.starts_with op_name "atomic_rmw_" ->
+                        false
+                    | _ ->
+                        (* plain assign dst = ident/int *)
+                        (match operand rhs with
+                         | Some (v, j) when at_end j ->
+                             append_inst ctx ln
+                               (Assign { dst; src = v }) t;
+                             true
+                         | _ -> false)))
           | None ->
-              (match operand rhs with
-               | Some (v, j) when at_end j ->
-                   append_inst ctx ln (Assign { dst; src = v }) t;
-                   true
-               | _ -> false)
+              let borrow mut j =
+                match ident_end j with
+                | Some e when at_end e && not (gate_hit j e) ->
+                    append_inst ctx ln
+                      (Borrow
+                         { dst; src = intern_slice ctx t j e; mut })
+                      t;
+                    true
+                | _ -> false
+              in
+              if rhs + 4 <= n && String.sub t rhs 4 = "&mut"
+                 && (rhs + 4 = n || is_ws t.[rhs + 4])
+              then borrow true (skip_ws (rhs + 4))
+              else if rhs < n && t.[rhs] = '&'
+                      && not (rhs + 1 < n && t.[rhs + 1] = '@')
+              then borrow false (skip_ws (rhs + 1))
+              else if rhs < n && t.[rhs] = '*' then
+                (match ident_end (skip_ws (rhs + 1)) with
+                 | Some e
+                   when at_end e
+                        && not (gate_hit (skip_ws (rhs + 1)) e) ->
+                     append_inst ctx ln
+                       (Raw_cast
+                          { dst;
+                            src =
+                              intern_slice ctx t (skip_ws (rhs + 1)) e })
+                       t;
+                     true
+                 | _ -> false)
+              else if rhs < n && t.[rhs] = '^' then
+                (match operand (skip_ws (rhs + 1)) with
+                 | Some (v, j) when at_end j ->
+                     append_inst ctx ln (Assign { dst; src = v }) t;
+                     true
+                 | _ -> false)
+              else if rhs < n && t.[rhs] = '?' then
+                (match ident_end (skip_ws (rhs + 1)) with
+                 | Some e
+                   when at_end e
+                        && not (gate_hit (skip_ws (rhs + 1)) e) ->
+                     append_inst ctx ln
+                       (Try_op
+                          { dst;
+                            src =
+                              intern_slice ctx t (skip_ws (rhs + 1)) e })
+                       t;
+                     true
+                 | _ -> false)
+              else
+                (match operand rhs with
+                 | Some (v, j) when at_end j ->
+                     append_inst ctx ln (Assign { dst; src = v }) t;
+                     true
+                 | _ -> false)
+        end
+        else if word_is 0 w1_end "store" && not (gate_hit 0 w1_end)
+        then begin
+          match base_offset i with
+          | Some (base, offset, j) ->
+              let k = skip_ws j in
+              if k < n && t.[k] = ',' then begin
+                let v0 = skip_ws (k + 1) in
+                let (move, vres) =
+                  if v0 < n && t.[v0] = '^' then
+                    ( true,
+                      match ident_end (skip_ws (v0 + 1)) with
+                      | Some e when not (gate_hit (skip_ws (v0 + 1)) e) ->
+                          Some
+                            ( Reg
+                                (intern_slice ctx t (skip_ws (v0 + 1)) e),
+                              e )
+                      | _ -> None )
+                  else (false, operand v0)
+                in
+                match vres with
+                | Some (value, e) ->
+                    let (ty_opt, ok) = ty_suffix e in
+                    if not ok then false
+                    else begin
+                      let ty =
+                        Option.map
+                          (fun tn ->
+                             parse_ty tn ~file:ln.file
+                               ~lineno:ln.lineno)
+                          ty_opt
+                      in
+                      append_inst ctx ln
+                        (Store { base; offset; value; ty; move }) t;
+                      true
+                    end
+                | None -> false
+              end
+              else false
+          | None -> false
+        end
+        else if word_is 0 w1_end "call" && not (gate_hit 0 w1_end)
+        then begin
+          match callee_args i with
+          | Some (func, args) ->
+              append_inst ctx ln
+                (Call { dst = None; func; args }) t;
+              true
+          | None -> false
         end
         else if word_is 0 w1_end "return" || word_is 0 w1_end "ret" then begin
           if i >= n then begin
@@ -2385,7 +2777,7 @@ let classify_fast ctx ln t =
         else if word_is 0 w1_end "jmp" then begin
           match ident_end i with
           | Some j when at_end j && not (gate_hit i j) ->
-              append_inst ctx ln (Jmp (String.sub t i (j - i))) t;
+              append_inst ctx ln (Jmp (intern_slice ctx t i j)) t;
               true
           | _ -> false
         end
@@ -2405,11 +2797,11 @@ let classify_fast ctx ln t =
                         when at_end b_end && not (gate_hit b_start b_end) ->
                           append_inst ctx ln
                             (Br
-                               { cond = String.sub t i (cond_end - i);
+                               { cond = intern_slice ctx t i cond_end;
                                  then_label =
-                                   String.sub t a_start (a_end - a_start);
+                                   intern_slice ctx t a_start a_end;
                                  else_label =
-                                   String.sub t b_start (b_end - b_start) })
+                                   intern_slice ctx t b_start b_end })
                             t;
                           true
                       | _ -> false
@@ -2700,7 +3092,7 @@ let rec classify_line ctx ln =
              ~msg:(Printf.sprintf "duplicate function definition '%s'" fsig.fname) ())
   end
   else if is_label_line t then begin
-    let label = String.sub t 0 (String.length t - 1) in
+    let label = intern_slice ctx t 0 (String.length t - 1) in
     append_inst ctx ln (Label label) ln.text
   end
   else if Util.starts_with t "$" then begin
@@ -2710,8 +3102,26 @@ let rec classify_line ctx ln =
     let inner = String.sub t 1 (String.length t - 2) in
     append_inst ctx ln (Native (String.trim inner)) ln.text
   end
-  else if classify_fast ctx ln t then ()
+  else if classify_fast ctx ln t then begin
+    if ctx.expand_prof then ctx.fast_hit <- ctx.fast_hit + 1
+  end
   else begin
+    if ctx.expand_prof then begin
+      ctx.fast_miss <- ctx.fast_miss + 1;
+      (* head word: rhs head for assignments, else first word *)
+      let n = String.length t in
+      let eq = try String.index t '=' with Not_found -> -1 in
+      let i = ref (if eq >= 0 then eq + 1 else 0) in
+      while !i < n && (t.[!i] = ' ' || t.[!i] = '\t') do incr i done;
+      let j = ref !i in
+      while !j < n && Util.is_ident_char t.[!j] do incr j done;
+      let head =
+        if !j > !i then String.sub t !i (!j - !i)
+        else if !i < n then String.make 1 t.[!i] else "?"
+      in
+      let c = try Hashtbl.find ctx.fast_miss_shapes head with Not_found -> 0 in
+      Hashtbl.replace ctx.fast_miss_shapes head (c + 1)
+    end;
     let folded = fold_defs ctx t in
     let folded_ln = { ln with text = folded } in
     match find_assignment folded with
@@ -3645,13 +4055,13 @@ let flatten_lines ?contents ~extra_paths root_lines =
       extra_paths;
       sigs_rev = []; sig_tbl = Hashtbl.create 64;
       consts_rev = []; const_count = 0;
-      insts_rev = []; inst_count = 0;
+      inst_buf = [||]; inst_count = 0;
       expanded_counter = 0;
       pending_upstream = None;
       macro_serial = 0;
       sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled ();
       contents = (match contents with Some c -> c | None -> Hashtbl.create 8);
-      sidecar_validated = Hashtbl.create 4 }
+      sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0; fast_hit = 0; fast_miss = 0; fast_miss_shapes = Hashtbl.create 16 }
   in
   (* Profile segments are split honestly: collect_macros used to
      include materialize + check_forbidden.  Now prescan/materialize/
@@ -3716,21 +4126,31 @@ let flatten_lines ?contents ~extra_paths root_lines =
       ctx.expand_count ctx.expand_builtin ctx.expand_distinct
       ctx.expand_body_lines ctx.expand_distinct_body_lines reuse_lines
       ctx.rep_iters ctx.rep_body_lines ctx.tm_expand_subst
-      ctx.tm_expand_hygiene sh_share (Hashtbl.length ctx.macros)
+      ctx.tm_expand_hygiene sh_share (Hashtbl.length ctx.macros);
+    let shapes =
+      Hashtbl.fold (fun k v acc -> (v, k) :: acc) ctx.fast_miss_shapes []
+      |> List.sort (fun a b -> compare b a)
+      |> List.filteri (fun i _ -> i < 12)
+      |> List.map (fun (v, k) -> Printf.sprintf "%s:%d" k v)
+      |> String.concat ","
+    in
+    Printf.eprintf "[profile] classify_fast hit=%d miss=%d miss_shapes=%s\n%!"
+      ctx.fast_hit ctx.fast_miss shapes
   end;
   { sigs = List.rev_map (fun n -> Hashtbl.find ctx.sig_tbl n) ctx.sigs_rev;
     consts = List.rev ctx.consts_rev;
-    insts = Array.of_list (List.rev ctx.insts_rev) }
+    insts = (if ctx.inst_count = Array.length ctx.inst_buf then ctx.inst_buf
+             else Array.sub ctx.inst_buf 0 ctx.inst_count) }
 
 let parse_file ?(extra_paths = []) ?contents ?root_lines path =
   let ctx0 =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
-      insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
+      inst_buf = [||]; inst_count = 0; expanded_counter = 0; pending_upstream = None;
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled ();
       contents = (match contents with Some c -> c | None -> Hashtbl.create 8);
-      sidecar_validated = Hashtbl.create 4 }
+      sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0; fast_hit = 0; fast_miss = 0; fast_miss_shapes = Hashtbl.create 16 }
   in
   let tc0 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   (* [root_lines] is the collect traversal dependency_manifest
@@ -3774,8 +4194,8 @@ let dependency_manifest ?(extra_paths = []) path =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
-      insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
+      inst_buf = [||]; inst_count = 0; expanded_counter = 0; pending_upstream = None;
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0; fast_hit = 0; fast_miss = 0; fast_miss_shapes = Hashtbl.create 16 }
   in
   let root_lines = collect_file ctx0 ~sidecar:false path in
   (* INCLUDE targets: same ancestor search as macro expansion
@@ -3936,8 +4356,8 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
     { seen = Hashtbl.create 8; visiting = Hashtbl.create 8;
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
-      insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
+      inst_buf = [||]; inst_count = 0; expanded_counter = 0; pending_upstream = None;
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0; fast_hit = 0; fast_miss = 0; fast_miss_shapes = Hashtbl.create 16 }
   in
   let buf = line_buf_create () in
   List.iter
@@ -3960,8 +4380,8 @@ let parse_call_args_text args_text =
     { seen = Hashtbl.create 4; visiting = Hashtbl.create 4;
       defs = Hashtbl.create 4; macros = Hashtbl.create 4;
       consts = Hashtbl.create 4; extra_paths = []; sigs_rev = []; sig_tbl = Hashtbl.create 64;
-      consts_rev = []; const_count = 0; insts_rev = []; inst_count = 0; expanded_counter = 0;
+      consts_rev = []; const_count = 0; inst_buf = [||]; inst_count = 0; expanded_counter = 0;
       pending_upstream = None; macro_serial = 0; sig_counter = 0;
-      include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
+      include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0; fast_hit = 0; fast_miss = 0; fast_miss_shapes = Hashtbl.create 16 }
   in
   parse_call_args ctx args_text ~file:"<sab>" ~lineno:0

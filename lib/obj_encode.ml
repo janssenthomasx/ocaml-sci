@@ -41,9 +41,21 @@ let fits_i8 v = v >= -128L && v <= 127L
 let fits_i32 v = v >= -2147483648L && v <= 2147483647L
 let fits_u32 v = v >= 0L && v <= 4294967295L
 
-let imm_bytes n v =
-  List.init n (fun i ->
-      Int64.to_int (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xffL))
+(* packed byte sequence in one int: bytes LE in low 32 bits,
+   length in bits 32+; no cons per prefix/opcode byte *)
+let pack1 b = b lor (1 lsl 32)
+let pack2 a b = a lor (b lsl 8) lor (2 lsl 32)
+let pack3 a b c = a lor (b lsl 8) lor (c lsl 16) lor (3 lsl 32)
+let append_packed p q =
+  (p land 0xffffffff)
+  lor ((q land 0xffffffff) lsl (8 * (p lsr 32)))
+  lor (((p lsr 32) + (q lsr 32)) lsl 32)
+let ( +@ ) = append_packed
+
+let add_packed buf p =
+  for i = 0 to (p lsr 32) - 1 do
+    Buffer.add_char buf (Char.chr ((p lsr (8 * i)) land 0xff))
+  done
 
 (* direct little-endian writes, no intermediate int list *)
 let add_imm buf n v =
@@ -53,16 +65,6 @@ let add_imm buf n v =
          (Int64.to_int
             (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xffL)))
   done
-
-let imm_string n v =
-  let b = Bytes.create n in
-  for i = 0 to n - 1 do
-    Bytes.set b i
-      (Char.chr
-         (Int64.to_int
-            (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xffL)))
-  done;
-  Bytes.to_string b
 
 let check_imm_width width v =
   (* value must be representable at [width] bits, signed or unsigned *)
@@ -128,7 +130,12 @@ type state = {
   mutable rm_rex_b : bool;
   mutable rm_rex_x : bool;
   mutable rm_force_rex : bool;
-  mutable rm_reloc : (int * int * string * int64) option;
+  (* pending r/m relocation, flattened scalars: off < 0 = none;
+     avoids an option+tuple allocation per rip/label mem operand *)
+  mutable rm_reloc_off : int;
+  mutable rm_reloc_ty : int;
+  mutable rm_reloc_label : string;
+  mutable rm_reloc_add : int64;
 }
 
 let section_props = function
@@ -196,19 +203,21 @@ let mem_plan_into st (m : mem) (reg_idx : int) : unit =
     reg_index r
   in
   st.rm_rex_b <- false; st.rm_rex_x <- false;
-  st.rm_force_rex <- false; st.rm_reloc <- None;
+  st.rm_force_rex <- false; st.rm_reloc_off <- -1;
   match (m.mrip_label, m.mlabel) with
   | Some label, _ ->
       if m.mbase <> None || m.mindex <> None then
         fail "rip-relative with base/index";
       put 0 (modrm 0 5); put_imm 1 4 0L; st.rm_len <- 5;
-      st.rm_reloc <- Some (1, 2, label, Int64.sub m.mdisp 4L)
+      st.rm_reloc_off <- 1; st.rm_reloc_ty <- 2;
+      st.rm_reloc_label <- label; st.rm_reloc_add <- Int64.sub m.mdisp 4L
   | None, Some label ->
       if m.mbase <> None || m.mindex <> None then
         fail "label with base/index in mem operand";
       put 0 (modrm 0 4); put 1 (sib 1 4 5); put_imm 2 4 0L;
       st.rm_len <- 6;
-      st.rm_reloc <- Some (2, 11, label, m.mdisp)
+      st.rm_reloc_off <- 2; st.rm_reloc_ty <- 11;
+      st.rm_reloc_label <- label; st.rm_reloc_add <- m.mdisp
   | None, None ->
       (match (m.mbase, m.mindex) with
        | None, None ->
@@ -255,7 +264,7 @@ let rm_plan_into st (reg_idx : int) (op : operand) : unit =
         (Char.chr (0xc0 lor ((reg_idx land 7) lsl 3) lor (i land 7)));
       st.rm_len <- 1;
       st.rm_rex_b <- i >= 8; st.rm_rex_x <- false;
-      st.rm_reloc <- None; st.rm_force_rex <- reg_needs_rex r
+      st.rm_reloc_off <- -1; st.rm_force_rex <- reg_needs_rex r
   | Mem m -> mem_plan_into st m reg_idx
   | _ -> fail "operand is not reg/mem"
 
@@ -264,7 +273,7 @@ let rm_plan_into st (reg_idx : int) (op : operand) : unit =
 let emit_rm st ~legacy ~w ~reg_idx ~opcode ~rm ~imm_n ~imm_v ~force_rex =
   rm_plan_into st reg_idx rm;
   let sec = cur_section st in
-  List.iter (fun b -> Buffer.add_char sec.sbuf (Char.chr b)) legacy;
+  add_packed sec.sbuf legacy;
   let rex_r = reg_idx >= 8 in
   if w || rex_r || st.rm_rex_x || st.rm_rex_b || force_rex
      || st.rm_force_rex
@@ -274,28 +283,33 @@ let emit_rm st ~legacy ~w ~reg_idx ~opcode ~rm ~imm_n ~imm_v ~force_rex =
          (0x40 lor (if w then 8 else 0) lor (if rex_r then 4 else 0)
           lor (if st.rm_rex_x then 2 else 0)
           lor (if st.rm_rex_b then 1 else 0)));
-  List.iter (fun b -> Buffer.add_char sec.sbuf (Char.chr b)) opcode;
+  add_packed sec.sbuf opcode;
   let plan_off = Buffer.length sec.sbuf in
   Buffer.add_subbytes sec.sbuf st.rm_scratch 0 st.rm_len;
-  (match st.rm_reloc with
-   | Some (off, ty, label, add) ->
-       reference st label;
-       st.relocs <-
-         { rsec = st.cur; roff = plan_off + off; rtype = ty;
-           rlabel = label; radd = add } :: st.relocs
-   | None -> ());
+  if st.rm_reloc_off >= 0 then begin
+    reference st st.rm_reloc_label;
+    st.relocs <-
+      { rsec = st.cur; roff = plan_off + st.rm_reloc_off;
+        rtype = st.rm_reloc_ty; rlabel = st.rm_reloc_label;
+        radd = st.rm_reloc_add } :: st.relocs
+  end;
   add_imm sec.sbuf imm_n imm_v
 
-let emit_bytes st bytes =
+let emit_packed st p =
   let sec = cur_section st in
-  List.iter (fun b -> Buffer.add_char sec.sbuf (Char.chr b)) bytes
+  add_packed sec.sbuf p
+
+let emit_packed_imm st p n v =
+  let sec = cur_section st in
+  add_packed sec.sbuf p;
+  add_imm sec.sbuf n v
 
 let emit_imm st n v =
   let sec = cur_section st in
   add_imm sec.sbuf n v
 
 (* width prefixes: 66 for 16-bit, REX.W for 64-bit *)
-let width_legacy = function 16 -> [ 0x66 ] | _ -> []
+let width_packed = function 16 -> pack1 0x66 | _ -> 0
 let width_w = function 64 -> true | _ -> false
 
 let check_mem_width m width =
@@ -309,19 +323,32 @@ let operand_width = function
 
 (* ---------- condition codes ---------- *)
 
-let cc_code = function
-  | "o" -> 0 | "no" -> 1 | "b" | "c" | "nae" -> 2 | "ae" | "nb" | "nc" -> 3
-  | "e" | "z" -> 4 | "ne" | "nz" -> 5 | "be" | "na" -> 6 | "a" | "nbe" -> 7
-  | "s" -> 8 | "ns" -> 9 | "p" | "pe" -> 10 | "np" | "po" -> 11
-  | "l" | "nge" -> 12 | "ge" | "nl" -> 13 | "le" | "ng" -> 14
-  | "g" | "nle" -> 15
-  | cc -> fail "unknown condition code %s" cc
-
-let strip_prefix p s =
-  let n = String.length p in
-  if String.length s > n && String.sub s 0 n = p then
-    Some (String.sub s n (String.length s - n))
-  else None
+(* Zero-allocation condition-code match at [off]: the j<cc>/set<cc>/
+   cmov<cc> guards in encode_inst run for every mnemonic that falls
+   through the earlier arms, and the old strip_prefix guard allocated
+   two substrings per guard per instruction.  Returns -1 for invalid.
+   Alias table: o no b/c/nae ae/nb/nc e/z ne/nz be/na a/nbe
+   s ns p/pe np/po l/nge ge/nl le/ng g/nle. *)
+let cc_code_at s off =
+  let n = String.length s - off in
+  if n = 1 then
+    match s.[off] with
+    | 'o' -> 0 | 'b' | 'c' -> 2 | 'e' | 'z' -> 4 | 'a' -> 7
+    | 's' -> 8 | 'p' -> 10 | 'l' -> 12 | 'g' -> 15
+    | _ -> -1
+  else if n = 2 then
+    match s.[off], s.[off + 1] with
+    | 'n', 'o' -> 1 | 'a', 'e' | 'n', 'b' | 'n', 'c' -> 3
+    | 'n', 'e' | 'n', 'z' -> 5 | 'b', 'e' | 'n', 'a' -> 6
+    | 'n', 's' -> 9 | 'p', 'e' -> 10 | 'n', 'p' | 'p', 'o' -> 11
+    | 'g', 'e' | 'n', 'l' -> 13 | 'l', 'e' | 'n', 'g' -> 14
+    | _ -> -1
+  else if n = 3 then
+    match s.[off], s.[off + 1], s.[off + 2] with
+    | 'n', 'a', 'e' -> 2 | 'n', 'b', 'e' -> 7
+    | 'n', 'g', 'e' -> 12 | 'n', 'l', 'e' -> 15
+    | _ -> -1
+  else -1
 
 (* ---------- instruction encoding ---------- *)
 
@@ -332,18 +359,18 @@ let alu_ext = function
 
 (* r/m, imm group 80/81/83 with /ext *)
 let emit_rm_imm st ~ext ~width ~rm ~v ~legacy_extra =
-  let legacy = legacy_extra @ width_legacy width in
+  let legacy = append_packed legacy_extra (width_packed width) in
   if width = 8 then begin
     check_imm_width 8 v;
-    emit_rm st ~legacy ~w:false ~reg_idx:ext ~opcode:[ 0x80 ] ~rm
+    emit_rm st ~legacy ~w:false ~reg_idx:ext ~opcode:(pack1 (0x80)) ~rm
       ~imm_n:1 ~imm_v:v ~force_rex:false
   end else if fits_i8 v then
     emit_rm st ~legacy ~w:(width_w width) ~reg_idx:ext
-      ~opcode:[ 0x83 ] ~rm ~imm_n:1 ~imm_v:v ~force_rex:false
+      ~opcode:(pack1 (0x83)) ~rm ~imm_n:1 ~imm_v:v ~force_rex:false
   else begin
     check_imm_width width v;
     emit_rm st ~legacy ~w:(width_w width) ~reg_idx:ext
-      ~opcode:[ 0x81 ] ~rm ~imm_n:(min 4 (width / 8)) ~imm_v:v
+      ~opcode:(pack1 (0x81)) ~rm ~imm_n:(min 4 (width / 8)) ~imm_v:v
       ~force_rex:false
   end
 
@@ -351,103 +378,103 @@ let encode_alu st mnem legacy ops =
   let ext = alu_ext mnem in
   let base = ext * 8 in
   match ops with
-  | [ Reg d; Reg s ] ->
+  | [ (Reg d as rm); Reg s ] ->
       if d.rwidth <> s.rwidth || is_xmm d then
         fail "%s reg,reg width mismatch" mnem;
-      emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
+      emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
         ~w:(width_w d.rwidth) ~reg_idx:(reg_index s)
-        ~opcode:[ base + (if d.rwidth = 8 then 0 else 1) ]
-        ~rm:(Reg d) ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex s)
-  | [ Reg d; Mem m ] ->
+        ~opcode:(pack1 (base + (if d.rwidth = 8 then 0 else 1)))
+        ~rm ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex s)
+  | [ Reg d; (Mem m as rm) ] ->
       check_mem_width m d.rwidth;
-      emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
+      emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
         ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
-        ~opcode:[ base + (if d.rwidth = 8 then 2 else 3) ]
-        ~rm:(Mem m) ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex d)
-  | [ Mem m; Reg s ] ->
+        ~opcode:(pack1 (base + (if d.rwidth = 8 then 2 else 3)))
+        ~rm ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex d)
+  | [ (Mem m as rm); Reg s ] ->
       check_mem_width m s.rwidth;
-      emit_rm st ~legacy:(legacy @ width_legacy s.rwidth)
+      emit_rm st ~legacy:(append_packed legacy (width_packed s.rwidth))
         ~w:(width_w s.rwidth) ~reg_idx:(reg_index s)
-        ~opcode:[ base + (if s.rwidth = 8 then 0 else 1) ]
-        ~rm:(Mem m) ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex s)
-  | [ Reg d; Imm v ] ->
+        ~opcode:(pack1 (base + (if s.rwidth = 8 then 0 else 1)))
+        ~rm ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex s)
+  | [ (Reg d as rm); Imm v ] ->
       if is_xmm d then fail "%s xmm,imm" mnem;
-      emit_rm_imm st ~ext ~width:d.rwidth ~rm:(Reg d) ~v
+      emit_rm_imm st ~ext ~width:d.rwidth ~rm ~v
         ~legacy_extra:legacy
-  | [ Mem m; Imm v ] ->
+  | [ (Mem m as rm); Imm v ] ->
       if m.mwidth = 0 then fail "%s mem,imm without size qualifier" mnem;
-      emit_rm_imm st ~ext ~width:m.mwidth ~rm:(Mem m) ~v
+      emit_rm_imm st ~ext ~width:m.mwidth ~rm ~v
         ~legacy_extra:legacy
   | _ -> fail "unsupported %s shape" mnem
 
 let encode_mov st mnem legacy ops =
   ignore mnem;
   match ops with
-  | [ Reg d; Reg s ] when not (is_xmm d) && not (is_xmm s) ->
+  | [ (Reg d as rm); Reg s ] when not (is_xmm d) && not (is_xmm s) ->
       if d.rwidth <> s.rwidth then fail "mov reg,reg width mismatch";
-      emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
+      emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
         ~w:(width_w d.rwidth) ~reg_idx:(reg_index s)
-        ~opcode:[ if d.rwidth = 8 then 0x88 else 0x89 ]
-        ~rm:(Reg d) ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex s)
-  | [ Reg d; Mem m ] when not (is_xmm d) ->
+        ~opcode:(pack1 (if d.rwidth = 8 then 0x88 else 0x89))
+        ~rm ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex s)
+  | [ Reg d; (Mem m as rm) ] when not (is_xmm d) ->
       check_mem_width m d.rwidth;
-      emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
+      emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
         ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
-        ~opcode:[ if d.rwidth = 8 then 0x8a else 0x8b ]
-        ~rm:(Mem m) ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex d)
-  | [ Mem m; Reg s ] when not (is_xmm s) ->
+        ~opcode:(pack1 (if d.rwidth = 8 then 0x8a else 0x8b))
+        ~rm ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex d)
+  | [ (Mem m as rm); Reg s ] when not (is_xmm s) ->
       check_mem_width m s.rwidth;
-      emit_rm st ~legacy:(legacy @ width_legacy s.rwidth)
+      emit_rm st ~legacy:(append_packed legacy (width_packed s.rwidth))
         ~w:(width_w s.rwidth) ~reg_idx:(reg_index s)
-        ~opcode:[ if s.rwidth = 8 then 0x88 else 0x89 ]
-        ~rm:(Mem m) ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex s)
-  | [ Reg d; Imm v ] when not (is_xmm d) ->
+        ~opcode:(pack1 (if s.rwidth = 8 then 0x88 else 0x89))
+        ~rm ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex s)
+  | [ (Reg d as rm); Imm v ] when not (is_xmm d) ->
       let idx = reg_index d in
       (match d.rwidth with
        | 8 ->
            check_imm_width 8 v;
-           emit_bytes st
+           emit_packed_imm st
              (legacy
-              @ (if reg_needs_rex d || idx >= 8
-                 then [ 0x40 lor (if idx >= 8 then 1 else 0) ] else [])
-              @ [ 0xb0 + (idx land 7) ] @ imm_bytes 1 v)
+              +@ (if reg_needs_rex d || idx >= 8
+                 then pack1 (0x40 lor (if idx >= 8 then 1 else 0)) else 0)
+              +@ pack1 (0xb0 + (idx land 7))) 1 v
        | 16 ->
            check_imm_width 16 v;
-           emit_bytes st
-             (legacy @ [ 0x66 ]
-              @ (if idx >= 8 then [ 0x41 ] else [])
-              @ [ 0xb8 + (idx land 7) ] @ imm_bytes 2 v)
+           emit_packed_imm st
+             (append_packed legacy (pack1 (0x66))
+              +@ (if idx >= 8 then pack1 (0x41) else 0)
+              +@ pack1 (0xb8 + (idx land 7))) 2 v
        | 32 ->
            check_imm_width 32 v;
-           emit_bytes st
+           emit_packed_imm st
              (legacy
-              @ (if idx >= 8 then [ 0x41 ] else [])
-              @ [ 0xb8 + (idx land 7) ] @ imm_bytes 4 v)
+              +@ (if idx >= 8 then pack1 (0x41) else 0)
+              +@ pack1 (0xb8 + (idx land 7))) 4 v
        | 64 ->
            if fits_i32 v then
              (* mov r64, imm32 sign-extended (as encoding) *)
-             emit_rm st ~legacy ~w:true ~reg_idx:0 ~opcode:[ 0xc7 ]
-               ~rm:(Reg d) ~imm_n:4 ~imm_v:v ~force_rex:false
+             emit_rm st ~legacy ~w:true ~reg_idx:0 ~opcode:(pack1 (0xc7))
+               ~rm ~imm_n:4 ~imm_v:v ~force_rex:false
            else if fits_u32 v then
              (* mov r32, imm32 zero-extends *)
-             emit_bytes st
+             emit_packed_imm st
                (legacy
-                @ (if idx >= 8 then [ 0x41 ] else [])
-                @ [ 0xb8 + (idx land 7) ] @ imm_bytes 4 v)
+                +@ (if idx >= 8 then pack1 (0x41) else 0)
+                +@ pack1 (0xb8 + (idx land 7))) 4 v
            else
-             emit_bytes st
-               (legacy @ [ 0x48 lor (if idx >= 8 then 1 else 0) ]
-                @ [ 0xb8 + (idx land 7) ] @ imm_bytes 8 v)
+             emit_packed_imm st
+               (append_packed legacy (pack1 (0x48 lor (if idx >= 8 then 1 else 0)))
+                +@ pack1 (0xb8 + (idx land 7))) 8 v
        | _ -> fail "mov reg width %d" d.rwidth)
-  | [ Mem m; Imm v ] ->
+  | [ (Mem m as rm); Imm v ] ->
       if m.mwidth = 0 then fail "mov mem,imm without size qualifier";
       if m.mwidth = 64 && not (fits_i32 v) then
         fail "mov qword mem, imm does not fit sign-extended 32 bits";
       check_imm_width m.mwidth v;
-      emit_rm st ~legacy:(legacy @ width_legacy m.mwidth)
+      emit_rm st ~legacy:(append_packed legacy (width_packed m.mwidth))
         ~w:(width_w m.mwidth) ~reg_idx:0
-        ~opcode:[ if m.mwidth = 8 then 0xc6 else 0xc7 ]
-        ~rm:(Mem m)
+        ~opcode:(pack1 (if m.mwidth = 8 then 0xc6 else 0xc7))
+        ~rm
         ~imm_n:(min 4 (m.mwidth / 8)) ~imm_v:v ~force_rex:false
   | [ Reg d; Label label ] when not (is_xmm d) ->
       (* mov reg, symbol: imm64/imm32 with absolute relocation *)
@@ -456,18 +483,18 @@ let encode_mov st mnem legacy ops =
       let idx = reg_index d in
       (match d.rwidth with
        | 64 ->
-           emit_bytes st
-             (legacy @ [ 0x48 lor (if idx >= 8 then 1 else 0) ]
-              @ [ 0xb8 + (idx land 7) ]);
+           emit_packed st
+             (append_packed legacy (pack1 (0x48 lor (if idx >= 8 then 1 else 0)))
+              +@ pack1 (0xb8 + (idx land 7)));
            let off = Buffer.length sec.sbuf in
            emit_imm st 8 0L;
            st.relocs <-
              { rsec = st.cur; roff = off; rtype = 1; rlabel = label;
                radd = 0L } :: st.relocs
        | 32 ->
-           emit_bytes st
-             (legacy @ (if idx >= 8 then [ 0x41 ] else [])
-              @ [ 0xb8 + (idx land 7) ]);
+           emit_packed st
+             (legacy +@ (if idx >= 8 then pack1 (0x41) else 0)
+              +@ pack1 (0xb8 + (idx land 7)));
            let off = Buffer.length sec.sbuf in
            emit_imm st 4 0L;
            st.relocs <-
@@ -480,12 +507,16 @@ let encode_branch st mnem ops =
   match ops with
   | [ Label label ] ->
       let sec = cur_section st in
-      if mnem = "call" then emit_bytes st [ 0xe8 ]
-      else if mnem = "jmp" then emit_bytes st [ 0xe9 ]
+      if mnem = "call" then emit_packed st (pack1 (0xe8))
+      else if mnem = "jmp" then emit_packed st (pack1 (0xe9))
       else begin
-        match strip_prefix "j" mnem with
-        | Some cc -> emit_bytes st [ 0x0f; 0x80 + cc_code cc ]
-        | None -> fail "unsupported branch %s" mnem
+        if String.length mnem > 1 && mnem.[0] = 'j' then begin
+          let code = cc_code_at mnem 1 in
+          if code >= 0 then emit_packed st (pack2 (0x0f) (0x80 + code))
+          else
+            fail "unknown condition code %s"
+              (String.sub mnem 1 (String.length mnem - 1))
+        end else fail "unsupported branch %s" mnem
       end;
       let off = Buffer.length sec.sbuf in
       emit_imm st 4 0L;
@@ -497,9 +528,9 @@ let encode_branch st mnem ops =
       let width = operand_width rm in
       if width <> 0 && width <> 64 then
         fail "%s indirect width %d" mnem width;
-      emit_rm st ~legacy:[] ~w:false
+      emit_rm st ~legacy:0 ~w:false
         ~reg_idx:(if mnem = "call" then 2 else 4)
-        ~opcode:[ 0xff ] ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
+        ~opcode:(pack1 (0xff)) ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
   | _ -> fail "unsupported %s shape" mnem
 
 let lockable = function
@@ -509,49 +540,49 @@ let lockable = function
   | _ -> false
 
 let string_op = function
-  | "movsb" -> Some (0xa4, []) | "movsw" -> Some (0xa5, [ 0x66 ])
-  | "movsl" -> Some (0xa5, []) | "movsq" -> Some (0xa5, [ 0x48 ])
-  | "stosb" -> Some (0xaa, []) | "stosw" -> Some (0xab, [ 0x66 ])
-  | "stosl" -> Some (0xab, []) | "stosq" -> Some (0xab, [ 0x48 ])
-  | "lodsb" -> Some (0xac, []) | "lodsw" -> Some (0xad, [ 0x66 ])
-  | "lodsl" -> Some (0xad, []) | "lodsq" -> Some (0xad, [ 0x48 ])
-  | "scasb" -> Some (0xae, []) | "scasq" -> Some (0xaf, [ 0x48 ])
-  | "cmpsb" -> Some (0xa6, []) | "cmpsq" -> Some (0xa7, [ 0x48 ])
+  | "movsb" -> Some (0xa4, 0) | "movsw" -> Some (0xa5, pack1 0x66)
+  | "movsl" -> Some (0xa5, 0) | "movsq" -> Some (0xa5, pack1 0x48)
+  | "stosb" -> Some (0xaa, 0) | "stosw" -> Some (0xab, pack1 0x66)
+  | "stosl" -> Some (0xab, 0) | "stosq" -> Some (0xab, pack1 0x48)
+  | "lodsb" -> Some (0xac, 0) | "lodsw" -> Some (0xad, pack1 0x66)
+  | "lodsl" -> Some (0xad, 0) | "lodsq" -> Some (0xad, pack1 0x48)
+  | "scasb" -> Some (0xae, 0) | "scasq" -> Some (0xaf, pack1 0x48)
+  | "cmpsb" -> Some (0xa6, 0) | "cmpsq" -> Some (0xa7, pack1 0x48)
   | _ -> None
 
 (* SSE binary xmm, r/m with mandatory prefix *)
 let sse_binary = function
-  | "addsd" -> Some (0x58, [ 0xf2 ]) | "mulsd" -> Some (0x59, [ 0xf2 ])
-  | "subsd" -> Some (0x5c, [ 0xf2 ]) | "divsd" -> Some (0x5e, [ 0xf2 ])
-  | "minsd" -> Some (0x5d, [ 0xf2 ]) | "maxsd" -> Some (0x5f, [ 0xf2 ])
-  | "addss" -> Some (0x58, [ 0xf3 ]) | "mulss" -> Some (0x59, [ 0xf3 ])
-  | "subss" -> Some (0x5c, [ 0xf3 ]) | "divss" -> Some (0x5e, [ 0xf3 ])
-  | "minss" -> Some (0x5d, [ 0xf3 ]) | "maxss" -> Some (0x5f, [ 0xf3 ])
-  | "xorps" -> Some (0x57, []) | "xorpd" -> Some (0x57, [ 0x66 ])
-  | "andps" -> Some (0x54, []) | "andpd" -> Some (0x54, [ 0x66 ])
-  | "orps" -> Some (0x56, []) | "orpd" -> Some (0x56, [ 0x66 ])
-  | "addps" -> Some (0x58, []) | "addpd" -> Some (0x58, [ 0x66 ])
-  | "mulps" -> Some (0x59, []) | "mulpd" -> Some (0x59, [ 0x66 ])
-  | "subps" -> Some (0x5c, []) | "subpd" -> Some (0x5c, [ 0x66 ])
-  | "ucomisd" -> Some (0x2e, [ 0x66 ]) | "comisd" -> Some (0x2f, [ 0x66 ])
-  | "ucomiss" -> Some (0x2e, []) | "comiss" -> Some (0x2f, [])
+  | "addsd" -> Some (0x58, pack1 0xf2) | "mulsd" -> Some (0x59, pack1 0xf2)
+  | "subsd" -> Some (0x5c, pack1 0xf2) | "divsd" -> Some (0x5e, pack1 0xf2)
+  | "minsd" -> Some (0x5d, pack1 0xf2) | "maxsd" -> Some (0x5f, pack1 0xf2)
+  | "addss" -> Some (0x58, pack1 0xf3) | "mulss" -> Some (0x59, pack1 0xf3)
+  | "subss" -> Some (0x5c, pack1 0xf3) | "divss" -> Some (0x5e, pack1 0xf3)
+  | "minss" -> Some (0x5d, pack1 0xf3) | "maxss" -> Some (0x5f, pack1 0xf3)
+  | "xorps" -> Some (0x57, 0) | "xorpd" -> Some (0x57, pack1 0x66)
+  | "andps" -> Some (0x54, 0) | "andpd" -> Some (0x54, pack1 0x66)
+  | "orps" -> Some (0x56, 0) | "orpd" -> Some (0x56, pack1 0x66)
+  | "addps" -> Some (0x58, 0) | "addpd" -> Some (0x58, pack1 0x66)
+  | "mulps" -> Some (0x59, 0) | "mulpd" -> Some (0x59, pack1 0x66)
+  | "subps" -> Some (0x5c, 0) | "subpd" -> Some (0x5c, pack1 0x66)
+  | "ucomisd" -> Some (0x2e, pack1 0x66) | "comisd" -> Some (0x2f, pack1 0x66)
+  | "ucomiss" -> Some (0x2e, 0) | "comiss" -> Some (0x2f, 0)
   | _ -> None
 
 let encode_inst st mnem prefix ops =
   let legacy =
     match prefix with
-    | None -> []
+    | None -> 0
     | Some "lock" ->
         if not (lockable mnem) then fail "lock prefix on %s" mnem;
-        [ 0xf0 ]
+        pack1 0xf0
     | Some "rep" ->
         (match string_op mnem with
-         | Some _ -> [ 0xf3 ]
+         | Some _ -> pack1 0xf3
          | None -> fail "rep prefix on %s" mnem)
     | Some ("repe" | "repne") as p ->
         (match mnem with
          | "cmpsb" | "cmpsq" | "scasb" | "scasq" ->
-             [ if p = Some "repe" then 0xf3 else 0xf2 ]
+             pack1 (if p = Some "repe" then 0xf3 else 0xf2)
          | _ -> fail "%s prefix on %s"
                   (match p with Some s -> s | None -> "") mnem)
     | Some other -> fail "unsupported prefix %s" other
@@ -564,9 +595,9 @@ let encode_inst st mnem prefix ops =
       (match ops with
        | [ Reg d; Imm v ] when d.rwidth = 64 ->
            let idx = reg_index d in
-           emit_bytes st
-             (legacy @ [ 0x48 lor (if idx >= 8 then 1 else 0) ]
-              @ [ 0xb8 + (idx land 7) ] @ imm_bytes 8 v)
+           emit_packed_imm st
+             (append_packed legacy (pack1 (0x48 lor (if idx >= 8 then 1 else 0)))
+              +@ pack1 (0xb8 + (idx land 7))) 8 v
        | [ Reg _; Label _ ] -> encode_mov st mnem legacy ops
        | _ -> fail "unsupported movabs shape")
   | _ when alu_ext mnem >= 0 -> encode_alu st mnem legacy ops
@@ -576,17 +607,17 @@ let encode_inst st mnem prefix ops =
            let width = s.rwidth in
            if is_xmm s then fail "test xmm";
            (match rm with Mem m -> check_mem_width m width | _ -> ());
-           emit_rm st ~legacy:(legacy @ width_legacy width)
+           emit_rm st ~legacy:(append_packed legacy (width_packed width))
              ~w:(width_w width) ~reg_idx:(reg_index s)
-             ~opcode:[ if width = 8 then 0x84 else 0x85 ]
+             ~opcode:(pack1 (if width = 8 then 0x84 else 0x85))
              ~rm ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex s)
        | [ (Reg _ | Mem _) as rm; Imm v ] ->
            let width = operand_width rm in
            if width = 0 then fail "test mem,imm without size qualifier";
            check_imm_width width v;
-           emit_rm st ~legacy:(legacy @ width_legacy width)
+           emit_rm st ~legacy:(append_packed legacy (width_packed width))
              ~w:(width_w width) ~reg_idx:0
-             ~opcode:[ if width = 8 then 0xf6 else 0xf7 ]
+             ~opcode:(pack1 (if width = 8 then 0xf6 else 0xf7))
              ~rm ~imm_n:(min 4 (width / 8)) ~imm_v:v
              ~force_rex:false
        | _ -> fail "unsupported test shape")
@@ -600,17 +631,17 @@ let encode_inst st mnem prefix ops =
             | Mem m -> check_mem_width m width
             | Reg d -> if d.rwidth <> width then fail "xchg width mismatch"
             | _ -> ());
-           emit_rm st ~legacy:(legacy @ width_legacy width)
+           emit_rm st ~legacy:(append_packed legacy (width_packed width))
              ~w:(width_w width) ~reg_idx:(reg_index s)
-             ~opcode:[ if width = 8 then 0x86 else 0x87 ]
+             ~opcode:(pack1 (if width = 8 then 0x86 else 0x87))
              ~rm ~imm_n:0 ~imm_v:0L ~force_rex:(reg_needs_rex s)
        | _ -> fail "unsupported xchg shape")
   | "lea" ->
       (match ops with
-       | [ Reg d; Mem m ] when not (is_xmm d) ->
-           emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
+       | [ Reg d; (Mem _ as rm) ] when not (is_xmm d) ->
+           emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
              ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
-             ~opcode:[ 0x8d ] ~rm:(Mem m) ~imm_n:0 ~imm_v:0L
+             ~opcode:(pack1 (0x8d)) ~rm ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex d)
        | _ -> fail "unsupported lea shape")
   | "movzx" | "movsx" ->
@@ -626,7 +657,7 @@ let encode_inst st mnem prefix ops =
              if d.rwidth <> 64 && d.rwidth <> 32 then
                fail "movsx dest width %d for 32-bit source" d.rwidth;
              emit_rm st ~legacy ~w:(width_w d.rwidth)
-               ~reg_idx:(reg_index d) ~opcode:[ 0x63 ] ~rm:src
+               ~reg_idx:(reg_index d) ~opcode:(pack1 (0x63)) ~rm:src
                ~imm_n:0 ~imm_v:0L ~force_rex:false
            end else begin
              if sw <> 8 && sw <> 16 then
@@ -637,9 +668,9 @@ let encode_inst st mnem prefix ops =
                | "movzx", 8 -> 0xb6 | "movzx", _ -> 0xb7
                | _, 8 -> 0xbe | _, _ -> 0xbf
              in
-             emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
+             emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
                ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
-               ~opcode:[ 0x0f; opcode ] ~rm:src ~imm_n:0 ~imm_v:0L
+               ~opcode:(pack2 (0x0f) (opcode)) ~rm:src ~imm_n:0 ~imm_v:0L
                ~force_rex:(reg_needs_rex d)
            end
        | _ -> fail "unsupported %s shape" mnem)
@@ -648,116 +679,115 @@ let encode_inst st mnem prefix ops =
        | [ Reg d; (Reg _ | Mem _) as src ]
          when (d.rwidth = 64 || d.rwidth = 32) && operand_width src = 32 ->
            emit_rm st ~legacy ~w:(width_w d.rwidth)
-             ~reg_idx:(reg_index d) ~opcode:[ 0x63 ] ~rm:src ~imm_n:0 ~imm_v:0L
+             ~reg_idx:(reg_index d) ~opcode:(pack1 (0x63)) ~rm:src ~imm_n:0 ~imm_v:0L
              ~force_rex:false
        | _ -> fail "unsupported movsxd shape")
   | "push" ->
       (match ops with
        | [ Reg r ] when r.rwidth = 64 ->
            let idx = reg_index r in
-           emit_bytes st
-             (legacy @ (if idx >= 8 then [ 0x41 ] else [])
-              @ [ 0x50 + (idx land 7) ])
+           emit_packed st
+             (legacy +@ (if idx >= 8 then pack1 (0x41) else 0)
+              +@ pack1 (0x50 + (idx land 7)))
        | [ Imm v ] ->
            if fits_i8 v then
-             emit_bytes st (legacy @ [ 0x6a ] @ imm_bytes 1 v)
+             emit_packed_imm st (append_packed legacy (pack1 (0x6a))) 1 v
            else if fits_i32 v then
-             emit_bytes st (legacy @ [ 0x68 ] @ imm_bytes 4 v)
+             emit_packed_imm st (append_packed legacy (pack1 (0x68))) 4 v
            else fail "push imm does not fit 32 bits"
-       | [ Mem m ] ->
+       | [ (Mem m as rm) ] ->
            check_mem_width m 64;
-           emit_rm st ~legacy ~w:false ~reg_idx:6 ~opcode:[ 0xff ]
-             ~rm:(Mem m) ~imm_n:0 ~imm_v:0L ~force_rex:false
+           emit_rm st ~legacy ~w:false ~reg_idx:6 ~opcode:(pack1 (0xff))
+             ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported push shape")
   | "pop" ->
       (match ops with
        | [ Reg r ] when r.rwidth = 64 ->
            let idx = reg_index r in
-           emit_bytes st
-             (legacy @ (if idx >= 8 then [ 0x41 ] else [])
-              @ [ 0x58 + (idx land 7) ])
-       | [ Mem m ] ->
+           emit_packed st
+             (legacy +@ (if idx >= 8 then pack1 (0x41) else 0)
+              +@ pack1 (0x58 + (idx land 7)))
+       | [ (Mem m as rm) ] ->
            check_mem_width m 64;
-           emit_rm st ~legacy ~w:false ~reg_idx:0 ~opcode:[ 0x8f ]
-             ~rm:(Mem m) ~imm_n:0 ~imm_v:0L ~force_rex:false
+           emit_rm st ~legacy ~w:false ~reg_idx:0 ~opcode:(pack1 (0x8f))
+             ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported pop shape")
   | "call" | "jmp" ->
-      if legacy <> [] then fail "prefix on %s" mnem;
+      if legacy <> 0 then fail "prefix on %s" mnem;
       encode_branch st mnem ops
-  | _ when (match strip_prefix "j" mnem with
-            | Some cc -> (try ignore (cc_code cc); true with _ -> false)
-            | None -> false) ->
-      if legacy <> [] then fail "prefix on %s" mnem;
+  | _ when String.length mnem > 1 && mnem.[0] = 'j'
+           && cc_code_at mnem 1 >= 0 ->
+      if legacy <> 0 then fail "prefix on %s" mnem;
       encode_branch st mnem ops
   | "ret" ->
       (match ops with
-       | [] -> emit_bytes st (legacy @ [ 0xc3 ])
+       | [] -> emit_packed st (append_packed legacy (pack1 (0xc3)))
        | [ Imm v ] ->
            check_imm_width 16 v;
-           emit_bytes st (legacy @ [ 0xc2 ] @ imm_bytes 2 v)
+           emit_packed_imm st (append_packed legacy (pack1 (0xc2))) 2 v
        | _ -> fail "unsupported ret shape")
-  | "leave" -> if ops = [] then emit_bytes st (legacy @ [ 0xc9 ])
+  | "leave" -> if ops = [] then emit_packed st (append_packed legacy (pack1 (0xc9)))
                else fail "leave with operands"
   | "nop" ->
       (match ops with
-       | [] -> emit_bytes st (legacy @ [ 0x90 ])
+       | [] -> emit_packed st (append_packed legacy (pack1 (0x90)))
        | [ (Reg _ | Mem _) as rm ] ->
            emit_rm st ~legacy ~w:false ~reg_idx:0
-             ~opcode:[ 0x0f; 0x1f ] ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
+             ~opcode:(pack2 (0x0f) (0x1f)) ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported nop shape")
   | "pause" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xf3; 0x90 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xf3) (0x90))
   | "mfence" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0x0f; 0xae; 0xf0 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack3 (0x0f) (0xae) (0xf0))
   | "sfence" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0x0f; 0xae; 0xf8 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack3 (0x0f) (0xae) (0xf8))
   | "lfence" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0x0f; 0xae; 0xe8 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack3 (0x0f) (0xae) (0xe8))
   | "rdtsc" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0x0f; 0x31 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0x0f) (0x31))
   | "syscall" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0x0f; 0x05 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0x0f) (0x05))
   | "ud2" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0x0f; 0x0b ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0x0f) (0x0b))
   | "cld" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xfc ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack1 (0xfc))
   | "std" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xfd ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack1 (0xfd))
   | "hlt" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xf4 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack1 (0xf4))
   | "int3" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xcc ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack1 (0xcc))
   | "int" ->
       (match ops with
        | [ Imm v ] -> check_imm_width 8 v;
-                      emit_bytes st ([ 0xcd ] @ imm_bytes 1 v)
+                      emit_packed_imm st (pack1 0xcd) 1 v
        | _ -> fail "unsupported int shape")
   | "cqo" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0x48; 0x99 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0x48) (0x99))
   | "cdq" | "cltd" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0x99 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack1 (0x99))
   | "cwd" | "cwtd" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0x66; 0x99 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0x66) (0x99))
   | "cltq" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0x48; 0x98 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0x48) (0x98))
   | "cbtw" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0x66; 0x98 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0x66) (0x98))
   | "shl" | "shr" | "sar" | "rol" | "ror" | "rcl" | "rcr" ->
       let ext =
         match mnem with
@@ -769,24 +799,24 @@ let encode_inst st mnem prefix ops =
            let width = operand_width rm in
            if width = 0 then fail "%s mem,imm without size qualifier" mnem;
            if v = 1L then
-             emit_rm st ~legacy:(legacy @ width_legacy width)
+             emit_rm st ~legacy:(append_packed legacy (width_packed width))
                ~w:(width_w width) ~reg_idx:ext
-               ~opcode:[ if width = 8 then 0xd0 else 0xd1 ]
+               ~opcode:(pack1 (if width = 8 then 0xd0 else 0xd1))
                ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
            else begin
              check_imm_width 8 v;
-             emit_rm st ~legacy:(legacy @ width_legacy width)
+             emit_rm st ~legacy:(append_packed legacy (width_packed width))
                ~w:(width_w width) ~reg_idx:ext
-               ~opcode:[ if width = 8 then 0xc0 else 0xc1 ]
+               ~opcode:(pack1 (if width = 8 then 0xc0 else 0xc1))
                ~rm ~imm_n:1 ~imm_v:v ~force_rex:false
            end
        | [ (Reg _ | Mem _) as rm; Reg c ] ->
            if c.rname <> "cl" then fail "%s count register is not cl" mnem;
            let width = operand_width rm in
            if width = 0 then fail "%s mem,cl without size qualifier" mnem;
-           emit_rm st ~legacy:(legacy @ width_legacy width)
+           emit_rm st ~legacy:(append_packed legacy (width_packed width))
              ~w:(width_w width) ~reg_idx:ext
-             ~opcode:[ if width = 8 then 0xd2 else 0xd3 ]
+             ~opcode:(pack1 (if width = 8 then 0xd2 else 0xd3))
              ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | "imul" ->
@@ -794,28 +824,28 @@ let encode_inst st mnem prefix ops =
        | [ (Reg _ | Mem _) as rm ] ->
            let width = operand_width rm in
            if width = 0 then fail "imul mem without size qualifier";
-           emit_rm st ~legacy:(legacy @ width_legacy width)
+           emit_rm st ~legacy:(append_packed legacy (width_packed width))
              ~w:(width_w width) ~reg_idx:5
-             ~opcode:[ if width = 8 then 0xf6 else 0xf7 ]
+             ~opcode:(pack1 (if width = 8 then 0xf6 else 0xf7))
              ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
        | [ Reg d; (Reg _ | Mem _) as src ] when not (is_xmm d) ->
            (match src with Mem m -> check_mem_width m d.rwidth | _ -> ());
-           emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
+           emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
              ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
-             ~opcode:[ 0x0f; 0xaf ] ~rm:src ~imm_n:0 ~imm_v:0L
+             ~opcode:(pack2 (0x0f) (0xaf)) ~rm:src ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex d)
        | [ Reg d; (Reg _ | Mem _) as src; Imm v ] when not (is_xmm d) ->
            (match src with Mem m -> check_mem_width m d.rwidth | _ -> ());
            if fits_i8 v then
-             emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
+             emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
                ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
-               ~opcode:[ 0x6b ] ~rm:src ~imm_n:1 ~imm_v:v
+               ~opcode:(pack1 (0x6b)) ~rm:src ~imm_n:1 ~imm_v:v
                ~force_rex:(reg_needs_rex d)
            else begin
              check_imm_width d.rwidth v;
-             emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
+             emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
                ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
-               ~opcode:[ 0x69 ] ~rm:src
+               ~opcode:(pack1 (0x69)) ~rm:src
                ~imm_n:(min 4 (d.rwidth / 8)) ~imm_v:v
                ~force_rex:(reg_needs_rex d)
            end
@@ -829,9 +859,9 @@ let encode_inst st mnem prefix ops =
        | [ (Reg _ | Mem _) as rm ] ->
            let width = operand_width rm in
            if width = 0 then fail "%s mem without size qualifier" mnem;
-           emit_rm st ~legacy:(legacy @ width_legacy width)
+           emit_rm st ~legacy:(append_packed legacy (width_packed width))
              ~w:(width_w width) ~reg_idx:ext
-             ~opcode:[ if width = 8 then 0xf6 else 0xf7 ]
+             ~opcode:(pack1 (if width = 8 then 0xf6 else 0xf7))
              ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | "inc" | "dec" ->
@@ -840,9 +870,9 @@ let encode_inst st mnem prefix ops =
        | [ (Reg _ | Mem _) as rm ] ->
            let width = operand_width rm in
            if width = 0 then fail "%s mem without size qualifier" mnem;
-           emit_rm st ~legacy:(legacy @ width_legacy width)
+           emit_rm st ~legacy:(append_packed legacy (width_packed width))
              ~w:(width_w width) ~reg_idx:ext
-             ~opcode:[ if width = 8 then 0xfe else 0xff ]
+             ~opcode:(pack1 (if width = 8 then 0xfe else 0xff))
              ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | "bt" | "bts" | "btr" | "btc" ->
@@ -856,17 +886,17 @@ let encode_inst st mnem prefix ops =
       (match ops with
        | [ (Reg _ | Mem _) as rm; Reg s ] ->
            (match rm with Mem m -> check_mem_width m s.rwidth | _ -> ());
-           emit_rm st ~legacy:(legacy @ width_legacy s.rwidth)
+           emit_rm st ~legacy:(append_packed legacy (width_packed s.rwidth))
              ~w:(width_w s.rwidth) ~reg_idx:(reg_index s)
-             ~opcode:[ 0x0f; opcode ] ~rm ~imm_n:0 ~imm_v:0L
+             ~opcode:(pack2 (0x0f) (opcode)) ~rm ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex s)
        | [ (Reg _ | Mem _) as rm; Imm v ] ->
            let width = operand_width rm in
            if width = 0 then fail "%s mem,imm without size qualifier" mnem;
            check_imm_width 8 v;
-           emit_rm st ~legacy:(legacy @ width_legacy width)
+           emit_rm st ~legacy:(append_packed legacy (width_packed width))
              ~w:(width_w width) ~reg_idx:ext
-             ~opcode:[ 0x0f; 0xba ] ~rm ~imm_n:1 ~imm_v:v
+             ~opcode:(pack2 (0x0f) (0xba)) ~rm ~imm_n:1 ~imm_v:v
              ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | "cmpxchg" | "xadd" ->
@@ -878,62 +908,58 @@ let encode_inst st mnem prefix ops =
              then (if s.rwidth = 8 then 0xb0 else 0xb1)
              else (if s.rwidth = 8 then 0xc0 else 0xc1)
            in
-           emit_rm st ~legacy:(legacy @ width_legacy s.rwidth)
+           emit_rm st ~legacy:(append_packed legacy (width_packed s.rwidth))
              ~w:(width_w s.rwidth) ~reg_idx:(reg_index s)
-             ~opcode:[ 0x0f; opcode ] ~rm ~imm_n:0 ~imm_v:0L
+             ~opcode:(pack2 (0x0f) (opcode)) ~rm ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex s)
        | _ -> fail "unsupported %s shape" mnem)
-  | _ when (match strip_prefix "set" mnem with
-            | Some cc -> (try ignore (cc_code cc); true with _ -> false)
-            | None -> false) ->
-      let cc = match strip_prefix "set" mnem with Some c -> c | None -> "" in
+  | _ when String.length mnem > 3 && mnem.[0] = 's' && mnem.[1] = 'e'
+           && mnem.[2] = 't' && cc_code_at mnem 3 >= 0 ->
       (match ops with
        | [ (Reg _ | Mem _) as rm ] ->
            let width = operand_width rm in
            if width <> 0 && width <> 8 then fail "%s width %d" mnem width;
            emit_rm st ~legacy ~w:false ~reg_idx:0
-             ~opcode:[ 0x0f; 0x90 + cc_code cc ] ~rm ~imm_n:0 ~imm_v:0L
+             ~opcode:(pack2 (0x0f) (0x90 + cc_code_at mnem 3)) ~rm ~imm_n:0 ~imm_v:0L
              ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
-  | _ when (match strip_prefix "cmov" mnem with
-            | Some cc -> (try ignore (cc_code cc); true with _ -> false)
-            | None -> false) ->
-      let cc = match strip_prefix "cmov" mnem with Some c -> c | None -> "" in
+  | _ when String.length mnem > 4 && mnem.[0] = 'c' && mnem.[1] = 'm'
+           && mnem.[2] = 'o' && mnem.[3] = 'v' && cc_code_at mnem 4 >= 0 ->
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src ] when not (is_xmm d) ->
            (match src with Mem m -> check_mem_width m d.rwidth | _ -> ());
-           emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
+           emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
              ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
-             ~opcode:[ 0x0f; 0x40 + cc_code cc ] ~rm:src ~imm_n:0 ~imm_v:0L
+             ~opcode:(pack2 (0x0f) (0x40 + cc_code_at mnem 4)) ~rm:src ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex d)
        | _ -> fail "unsupported %s shape" mnem)
   | _ when string_op mnem <> None ->
       if ops <> [] then fail "%s with operands" mnem;
       let (opcode, extra) =
-        match string_op mnem with Some x -> x | None -> (0, [])
+        match string_op mnem with Some x -> x | None -> (0, 0)
       in
       (* REX.W (0x48) must follow the rep prefix, before opcode *)
-      emit_bytes st (legacy @ extra @ [ opcode ])
+      emit_packed st (append_packed (append_packed legacy extra) (pack1 opcode))
   | "movsd" | "movss" | "movaps" | "movapd" | "movups" | "movupd"
   | "movdqa" | "movdqu" ->
       let (pfx, load_op, store_op) =
         match mnem with
-        | "movsd" -> ([ 0xf2 ], 0x10, 0x11)
-        | "movss" -> ([ 0xf3 ], 0x10, 0x11)
-        | "movaps" | "movups" -> ([], 0x28, 0x29)
-        | "movapd" | "movupd" -> ([ 0x66 ], 0x28, 0x29)
-        | "movdqa" -> ([ 0x66 ], 0x6f, 0x7f)
-        | _ -> ([ 0xf3 ], 0x6f, 0x7f)
+        | "movsd" -> (pack1 0xf2, 0x10, 0x11)
+        | "movss" -> (pack1 0xf3, 0x10, 0x11)
+        | "movaps" | "movups" -> (0, 0x28, 0x29)
+        | "movapd" | "movupd" -> (pack1 0x66, 0x28, 0x29)
+        | "movdqa" -> (pack1 0x66, 0x6f, 0x7f)
+        | _ -> (pack1 0xf3, 0x6f, 0x7f)
       in
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src ] when is_xmm d ->
-           emit_rm st ~legacy:(legacy @ pfx) ~w:false
-             ~reg_idx:(reg_index d) ~opcode:[ 0x0f; load_op ]
+           emit_rm st ~legacy:(append_packed legacy pfx) ~w:false
+             ~reg_idx:(reg_index d) ~opcode:(pack2 (0x0f) (load_op))
              ~rm:src ~imm_n:0 ~imm_v:0L ~force_rex:false
-       | [ Mem m; Reg s ] when is_xmm s ->
-           emit_rm st ~legacy:(legacy @ pfx) ~w:false
-             ~reg_idx:(reg_index s) ~opcode:[ 0x0f; store_op ]
-             ~rm:(Mem m) ~imm_n:0 ~imm_v:0L ~force_rex:false
+       | [ (Mem _ as rm); Reg s ] when is_xmm s ->
+           emit_rm st ~legacy:(append_packed legacy pfx) ~w:false
+             ~reg_idx:(reg_index s) ~opcode:(pack2 (0x0f) (store_op))
+             ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | "movq" | "movd" ->
       (match ops with
@@ -942,78 +968,78 @@ let encode_inst st mnem prefix ops =
            (match src with
             | Reg s when is_xmm s ->
                 if mnem <> "movq" then fail "movd xmm,xmm";
-                emit_rm st ~legacy:(legacy @ [ 0xf3 ]) ~w:false
-                  ~reg_idx:(reg_index d) ~opcode:[ 0x0f; 0x7e ]
+                emit_rm st ~legacy:(append_packed legacy (pack1 (0xf3))) ~w:false
+                  ~reg_idx:(reg_index d) ~opcode:(pack2 (0x0f) (0x7e))
                   ~rm:src ~imm_n:0 ~imm_v:0L ~force_rex:false
             | _ ->
                 let width = operand_width src in
                 let want = if mnem = "movq" then 64 else 32 in
                 if width <> 0 && width <> want then
                   fail "%s xmm source width %d" mnem width;
-                emit_rm st ~legacy:(legacy @ [ 0x66 ])
+                emit_rm st ~legacy:(append_packed legacy (pack1 (0x66)))
                   ~w:(mnem = "movq") ~reg_idx:(reg_index d)
-                  ~opcode:[ 0x0f; 0x6e ] ~rm:src ~imm_n:0 ~imm_v:0L
+                  ~opcode:(pack2 (0x0f) (0x6e)) ~rm:src ~imm_n:0 ~imm_v:0L
                   ~force_rex:false)
        | [ (Reg _ | Mem _) as dst; Reg s ] when is_xmm s ->
            let width = operand_width dst in
            let want = if mnem = "movq" then 64 else 32 in
            if width <> 0 && width <> want then
              fail "%s dest width %d" mnem width;
-           emit_rm st ~legacy:(legacy @ [ 0x66 ])
+           emit_rm st ~legacy:(append_packed legacy (pack1 (0x66)))
              ~w:(mnem = "movq") ~reg_idx:(reg_index s)
-             ~opcode:[ 0x0f; 0x7e ] ~rm:dst ~imm_n:0 ~imm_v:0L ~force_rex:false
+             ~opcode:(pack2 (0x0f) (0x7e)) ~rm:dst ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ when mnem = "movq" ->
            (* GAS intel movq between GP reg/mem is plain mov *)
            encode_mov st mnem legacy ops
        | _ -> fail "unsupported %s shape" mnem)
   | _ when sse_binary mnem <> None ->
       let (opcode, pfx) =
-        match sse_binary mnem with Some x -> x | None -> (0, [])
+        match sse_binary mnem with Some x -> x | None -> (0, 0)
       in
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src ] when is_xmm d ->
-           emit_rm st ~legacy:(legacy @ pfx) ~w:false
-             ~reg_idx:(reg_index d) ~opcode:[ 0x0f; opcode ]
+           emit_rm st ~legacy:(append_packed legacy pfx) ~w:false
+             ~reg_idx:(reg_index d) ~opcode:(pack2 (0x0f) (opcode))
              ~rm:src ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | "cvtsi2sd" | "cvtsi2ss" ->
-      let pfx = if mnem = "cvtsi2sd" then [ 0xf2 ] else [ 0xf3 ] in
+      let pfx = if mnem = "cvtsi2sd" then pack1 0xf2 else pack1 0xf3 in
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src ] when is_xmm d ->
            let width = operand_width src in
            if width <> 32 && width <> 64 then
              fail "%s source width %d" mnem width;
-           emit_rm st ~legacy:(legacy @ pfx) ~w:(width = 64)
-             ~reg_idx:(reg_index d) ~opcode:[ 0x0f; 0x2a ]
+           emit_rm st ~legacy:(append_packed legacy pfx) ~w:(width = 64)
+             ~reg_idx:(reg_index d) ~opcode:(pack2 (0x0f) (0x2a))
              ~rm:src ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | "cvttsd2si" | "cvtsd2si" | "cvttss2si" | "cvtss2si" ->
       let (pfx, opcode) =
         match mnem with
-        | "cvttsd2si" -> ([ 0xf2 ], 0x2c)
-        | "cvtsd2si" -> ([ 0xf2 ], 0x2d)
-        | "cvttss2si" -> ([ 0xf3 ], 0x2c)
-        | _ -> ([ 0xf3 ], 0x2d)
+        | "cvttsd2si" -> (pack1 0xf2, 0x2c)
+        | "cvtsd2si" -> (pack1 0xf2, 0x2d)
+        | "cvttss2si" -> (pack1 0xf3, 0x2c)
+        | _ -> (pack1 0xf3, 0x2d)
       in
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src ]
          when d.rwidth = 32 || d.rwidth = 64 ->
-           emit_rm st ~legacy:(legacy @ pfx) ~w:(d.rwidth = 64)
-             ~reg_idx:(reg_index d) ~opcode:[ 0x0f; opcode ]
+           emit_rm st ~legacy:(append_packed legacy pfx) ~w:(d.rwidth = 64)
+             ~reg_idx:(reg_index d) ~opcode:(pack2 (0x0f) (opcode))
              ~rm:src ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | "cvtss2sd" | "cvtsd2ss" | "sqrtsd" | "sqrtss" ->
       let (pfx, opcode) =
         match mnem with
-        | "cvtss2sd" -> ([ 0xf3 ], 0x5a)
-        | "cvtsd2ss" -> ([ 0xf2 ], 0x5a)
-        | "sqrtsd" -> ([ 0xf2 ], 0x51)
-        | _ -> ([ 0xf3 ], 0x51)
+        | "cvtss2sd" -> (pack1 0xf3, 0x5a)
+        | "cvtsd2ss" -> (pack1 0xf2, 0x5a)
+        | "sqrtsd" -> (pack1 0xf2, 0x51)
+        | _ -> (pack1 0xf3, 0x51)
       in
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src ] when is_xmm d ->
-           emit_rm st ~legacy:(legacy @ pfx) ~w:false
-             ~reg_idx:(reg_index d) ~opcode:[ 0x0f; opcode ]
+           emit_rm st ~legacy:(append_packed legacy pfx) ~w:false
+             ~reg_idx:(reg_index d) ~opcode:(pack2 (0x0f) (opcode))
              ~rm:src ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | "roundsd" | "roundss" ->
@@ -1021,70 +1047,70 @@ let encode_inst st mnem prefix ops =
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src; Imm v ] when is_xmm d ->
            check_imm_width 8 v;
-           emit_rm st ~legacy:(legacy @ [ 0x66 ]) ~w:false
-             ~reg_idx:(reg_index d) ~opcode:[ 0x0f; 0x3a; opcode ]
+           emit_rm st ~legacy:(append_packed legacy (pack1 (0x66))) ~w:false
+             ~reg_idx:(reg_index d) ~opcode:(pack3 0x0f 0x3a (opcode))
              ~rm:src ~imm_n:1 ~imm_v:v ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | "bsf" | "bsr" | "popcnt" | "lzcnt" | "tzcnt" ->
       let (pfx, opcode) =
         match mnem with
-        | "bsf" -> ([], 0xbc) | "bsr" -> ([], 0xbd)
-        | "popcnt" -> ([ 0xf3 ], 0xb8)
-        | "lzcnt" -> ([ 0xf3 ], 0xbd) | _ -> ([ 0xf3 ], 0xbc)
+        | "bsf" -> (0, 0xbc) | "bsr" -> (0, 0xbd)
+        | "popcnt" -> (pack1 0xf3, 0xb8)
+        | "lzcnt" -> (pack1 0xf3, 0xbd) | _ -> (pack1 0xf3, 0xbc)
       in
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src ] when not (is_xmm d) ->
            (match src with Mem m -> check_mem_width m d.rwidth | _ -> ());
-           emit_rm st ~legacy:(legacy @ pfx @ width_legacy d.rwidth)
+           emit_rm st ~legacy:(append_packed (append_packed legacy pfx) (width_packed d.rwidth))
              ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
-             ~opcode:[ 0x0f; opcode ] ~rm:src ~imm_n:0 ~imm_v:0L
+             ~opcode:(pack2 (0x0f) (opcode)) ~rm:src ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex d)
        | _ -> fail "unsupported %s shape" mnem)
   | "bswap" ->
       (match ops with
        | [ Reg r ] when r.rwidth = 32 || r.rwidth = 64 ->
            let idx = reg_index r in
-           emit_bytes st
+           emit_packed st
              (legacy
-              @ (if r.rwidth = 64 || idx >= 8
-                 then [ 0x40 lor (if r.rwidth = 64 then 8 else 0)
-                        lor (if idx >= 8 then 1 else 0) ]
-                 else [])
-              @ [ 0x0f; 0xc8 + (idx land 7) ])
+              +@ (if r.rwidth = 64 || idx >= 8
+                 then pack1 (0x40 lor (if r.rwidth = 64 then 8 else 0)
+                        lor (if idx >= 8 then 1 else 0))
+                 else 0)
+              +@ pack2 (0x0f) (0xc8 + (idx land 7)))
        | _ -> fail "unsupported bswap shape")
   | "fld1" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xd9; 0xe8 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xd9) (0xe8))
   | "fldl2t" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xd9; 0xe9 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xd9) (0xe9))
   | "fldl2e" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xd9; 0xea ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xd9) (0xea))
   | "fldpi" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xd9; 0xeb ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xd9) (0xeb))
   | "fldlg2" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xd9; 0xec ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xd9) (0xec))
   | "fldln2" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xd9; 0xed ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xd9) (0xed))
   | "fldz" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xd9; 0xee ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xd9) (0xee))
   | "fyl2x" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xd9; 0xf1 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xd9) (0xf1))
   | "fptan" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xd9; 0xf2 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xd9) (0xf2))
   | "fpatan" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xd9; 0xf3 ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xd9) (0xf3))
   | "fsqrt" ->
-      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
-      emit_bytes st [ 0xd9; 0xfa ]
+      if ops <> [] || legacy <> 0 then fail "%s with operands/prefix" mnem;
+      emit_packed st (pack2 (0xd9) (0xfa))
   | "fld" | "fst" | "fstp" | "fild" | "fistp" ->
       let st_idx (r : reg) =
         if r.rwidth = 80 then Char.code r.rname.[2] - Char.code '0'
@@ -1099,8 +1125,8 @@ let encode_inst st mnem prefix ops =
              | "fstp" -> (0xdd, 0xd8)
              | _ -> fail "%s st(i) unsupported" mnem
            in
-           emit_bytes st [ esc; opcode + i ]
-       | [ Mem m ] ->
+           emit_packed st (pack2 (esc) (opcode + i))
+       | [ (Mem m as rm) ] ->
            let (opcode, ext) =
              match (mnem, m.mwidth) with
              | "fld", 32 -> (0xd9, 0) | "fld", 64 -> (0xdd, 0)
@@ -1111,7 +1137,7 @@ let encode_inst st mnem prefix ops =
              | _ -> fail "%s mem width %d" mnem m.mwidth
            in
            emit_rm st ~legacy ~w:false ~reg_idx:ext
-             ~opcode:[ opcode ] ~rm:(Mem m) ~imm_n:0 ~imm_v:0L ~force_rex:false
+             ~opcode:(pack1 (opcode)) ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | "fadd" | "fmul" | "fsub" | "fdiv"
   | "faddp" | "fmulp" | "fsubp" | "fdivp" ->
@@ -1126,7 +1152,7 @@ let encode_inst st mnem prefix ops =
         else fail "%s register operand is not st(i)" mnem
       in
       (match ops with
-       | [] when pop_form -> emit_bytes st [ 0xde; base + 1 ]
+       | [] when pop_form -> emit_packed st (pack2 (0xde) (base + 1))
        | [ Reg a; Reg b ] ->
            let (ia, ib) = (st_idx a, st_idx b) in
            if pop_form then begin
@@ -1135,12 +1161,12 @@ let encode_inst st mnem prefix ops =
              let adj =
                if mnem = "fsubp" || mnem = "fdivp" then 8 else 0
              in
-             emit_bytes st [ 0xde; base + adj + ia ]
+             emit_packed st (pack2 (0xde) (base + adj + ia))
            end else begin
              if ia <> 0 then fail "%s st(i),st(j) with i<>0" mnem;
-             emit_bytes st [ 0xd8; base + ib ]
+             emit_packed st (pack2 (0xd8) (base + ib))
            end
-       | [ Mem m ] when not pop_form ->
+       | [ (Mem m as rm) ] when not pop_form ->
            let ext =
              match mnem with
              | "fadd" -> 0 | "fmul" -> 1 | "fsub" -> 4 | _ -> 6
@@ -1151,7 +1177,7 @@ let encode_inst st mnem prefix ops =
              | _ -> fail "%s mem width %d" mnem m.mwidth
            in
            emit_rm st ~legacy ~w:false ~reg_idx:ext
-             ~opcode:[ opcode ] ~rm:(Mem m) ~imm_n:0 ~imm_v:0L ~force_rex:false
+             ~opcode:(pack1 (opcode)) ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
   | _ -> fail "unsupported mnemonic %s" mnem
 
@@ -1205,7 +1231,7 @@ let encode_directive st = function
         fail ".quad in %s section" st.cur;
       let sec = cur_section st in
       sec.spresent <- true;
-      List.iter (fun b -> Buffer.add_char sec.sbuf (Char.chr b)) (imm_bytes 8 v)
+      add_imm sec.sbuf 8 v
   | D_quad_label label ->
       if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
         fail ".quad label in %s section" st.cur;
@@ -1213,7 +1239,7 @@ let encode_directive st = function
       sec.spresent <- true;
       reference st label;
       let off = Buffer.length sec.sbuf in
-      List.iter (fun b -> Buffer.add_char sec.sbuf (Char.chr b)) (imm_bytes 8 0L);
+      add_imm sec.sbuf 8 0L;
       st.relocs <-
         { rsec = st.cur; roff = off; rtype = 1; rlabel = label;
           radd = 0L } :: st.relocs
@@ -1225,7 +1251,7 @@ let encode_directive st = function
       List.iter
         (fun v ->
            check_imm_width (size * 8) v;
-           List.iter (fun b -> Buffer.add_char sec.sbuf (Char.chr b)) (imm_bytes size v))
+           add_imm sec.sbuf size v)
         vals
   | D_zero n ->
       if st.cur = ".note.GNU-stack" then fail ".zero in .note.GNU-stack";
@@ -1247,9 +1273,8 @@ let encode_directive st = function
         fail "bad .fill %d,%d" count size;
       let sec = cur_section st in
       sec.spresent <- true;
-      let bytes = imm_bytes size (Int64.of_int value) in
       for _ = 1 to count do
-        List.iter (fun b -> Buffer.add_char sec.sbuf (Char.chr b)) bytes
+        add_imm sec.sbuf size (Int64.of_int value)
       done
 
 let encode_item st = function
@@ -1272,6 +1297,7 @@ let encode_item st = function
 
 type symbol = {
   sym_name : string;
+  mutable sym_name_off : int; (* strtab offset, backfilled *)
   sym_info : int; (* bind lsl 4 lor type *)
   sym_shndx : int;
   sym_value : int64;
@@ -1286,15 +1312,31 @@ let type_code st name =
   | Some other -> fail "unsupported .type %s for %s" other name
 
 let build_elf st =
-  (* resolve aliases to (section, offset) or undefined *)
-  let rec resolve_alias seen name =
-    if List.mem name seen then fail "cyclic .set alias %s" name;
-    match Hashtbl.find_opt st.labels name with
-    | Some loc -> Some loc
+  (* resolve aliases to (section, offset) or undefined.
+     Labels/aliases are frozen once build_elf runs (only
+     referenced/sections still mutate), so resolution is a pure
+     function of the name and memoised: fixups, reloc targets
+     and mk_symbol otherwise re-walk the same chains and
+     re-hash the same names per relocation.  Only the entry
+     name is stored, after the walk completes, so a cyclic
+     chain still fails on every attempt exactly as before. *)
+  let resolve_memo = Hashtbl.create 256 in
+  let resolve_alias _seen name =
+    match Hashtbl.find_opt resolve_memo name with
+    | Some loc -> loc
     | None ->
-        (match Hashtbl.find_opt st.aliases name with
-         | Some target -> resolve_alias (name :: seen) target
-         | None -> None)
+        let rec walk seen name =
+          if List.mem name seen then fail "cyclic .set alias %s" name;
+          match Hashtbl.find_opt st.labels name with
+          | Some loc -> Some loc
+          | None ->
+              (match Hashtbl.find_opt st.aliases name with
+               | Some target -> walk (name :: seen) target
+               | None -> None)
+        in
+        let loc = walk [] name in
+        Hashtbl.replace resolve_memo name loc;
+        loc
   in
   List.iter
     (fun name ->
@@ -1317,21 +1359,15 @@ let build_elf st =
   (* materialise the always-present sections before snapshotting *)
   List.iter (fun name -> ignore (get_section st name))
     [ ".text"; ".data"; ".bss" ];
-  (* section data as mutable bytes for branch patching *)
-  let sec_bytes = Hashtbl.create 8 in
-  Hashtbl.iter
-    (fun name sec ->
-       (* Buffer.contents is a fresh string with no other
-          reference, so viewing it as bytes for branch patching
-          is safe and saves a full copy of every section *)
-       Hashtbl.replace sec_bytes name
-         (Bytes.unsafe_of_string (Buffer.contents sec.sbuf)))
-    st.sections;
-  (* branch fixups -> direct patch or relocation.  Fixup relocs
-     collected separately: iterating st.fixups (reverse emission
-     order) and consing yields emission order, roff ascending
-     per section. *)
+  (* Branch fixups -> direct patch or relocation.  Direct
+     patches are only recorded here and applied to the output
+     bytes after layout, so section payloads are copied exactly
+     once (Buffer.blit into out) instead of Buffer.contents
+     snapshot plus blit.  Fixup relocs collected separately:
+     iterating st.fixups (reverse emission order) and consing
+     yields emission order, roff ascending per section. *)
   let fixup_relocs = ref [] in
+  let patches = ref [] in
   List.iter
     (fun fx ->
        let target = resolve_alias [] fx.flabel in
@@ -1339,11 +1375,7 @@ let build_elf st =
        | Some (tsec, toff)
          when tsec = fx.fsec
               && (not fx.fplt || is_local_label fx.flabel) ->
-           let rel = toff - (fx.foff + 4) in
-           let data = Hashtbl.find sec_bytes fx.fsec in
-           List.iteri
-             (fun i b -> Bytes.set data (fx.foff + i) (Char.chr b))
-             (imm_bytes 4 (Int64.of_int rel))
+           patches := (fx.fsec, fx.foff, toff - (fx.foff + 4)) :: !patches
        | _ ->
            if is_local_label fx.flabel && target = None then
              fail "undefined local label %s" fx.flabel;
@@ -1369,16 +1401,52 @@ let build_elf st =
   in
   List.iter (fun name -> ignore (get_section st name)) content_names;
   (* decide which relocations use a section symbol; returns
-     (symbol key, addend, section-symbol section if any).  Key is
-     a symbol name or "\x00sec:<section>" for a section symbol. *)
+     (addend, section-symbol section if any, symbol-index cell).
+     Classification is a pure function of rlabel (globals and
+     aliases are frozen here), so memoise it per label:
+     repeated calls to the same extern or local otherwise redo
+     the alias walk, two membership probes and the section-key
+     concatenation per relocation.  The index cell is shared
+     per symbol key (a name, or "\x00sec:<section>" for a
+     section symbol) and backfilled once the symbol table
+     exists, so the rela write loop reads an int instead of
+     hashing the key per relocation. *)
+  let needed_section_syms = ref [] in
+  let reloc_target_memo = Hashtbl.create 256 in
+  let key_cells = Hashtbl.create 256 in
+  let cell_of_key key =
+    match Hashtbl.find_opt key_cells key with
+    | Some cell -> cell
+    | None ->
+        let cell = ref (-1) in
+        Hashtbl.replace key_cells key cell;
+        cell
+  in
   let reloc_target r =
-    match resolve_alias [] r.rlabel with
-    | Some (tsec, toff)
-      when not (Hashtbl.mem st.globals r.rlabel)
-           && not (Hashtbl.mem st.aliases r.rlabel) ->
-        ("\x00sec:" ^ tsec, Int64.add r.radd (Int64.of_int toff),
-         Some tsec)
-    | _ -> (r.rlabel, r.radd, None)
+    let (delta, sec_opt, cell) =
+      match Hashtbl.find_opt reloc_target_memo r.rlabel with
+      | Some v -> v
+      | None ->
+          let v =
+            match resolve_alias [] r.rlabel with
+            | Some (tsec, toff)
+              when not (Hashtbl.mem st.globals r.rlabel)
+                   && not (Hashtbl.mem st.aliases r.rlabel) ->
+                (* first scan of this label is the first scan that
+                   can register tsec via it, so registering here
+                   (memo miss) keeps first-seen order while the
+                   List.mem runs once per distinct label, not per
+                   relocation *)
+                if not (List.mem tsec !needed_section_syms) then
+                  needed_section_syms := tsec :: !needed_section_syms;
+                (Int64.of_int toff, Some tsec,
+                 cell_of_key ("\x00sec:" ^ tsec))
+            | _ -> (0L, None, cell_of_key r.rlabel)
+          in
+          Hashtbl.replace reloc_target_memo r.rlabel v;
+          v
+    in
+    (Int64.add r.radd delta, sec_opt, cell)
   in
   (* Relocations bucketed by section, each target resolved once
      and carried with the entry.  No sort: section buffers only
@@ -1392,56 +1460,39 @@ let build_elf st =
      the old stable-sort tie order (fixup before direct on
      equal roff, via <= in the merge) are preserved. *)
   let relocs_by_sec_tbl = Hashtbl.create 8 in
-  let needed_section_syms = ref [] in
+  let last_bucket = ref ("", (ref [], ref [], ref 0)) in
   let bucket_of rsec =
-    match Hashtbl.find_opt relocs_by_sec_tbl rsec with
-    | Some bc -> bc
-    | None ->
-        let bc = (ref [], ref [], ref 0) in
-        Hashtbl.replace relocs_by_sec_tbl rsec bc;
-        bc
+    if fst !last_bucket = rsec then snd !last_bucket
+    else begin
+      let bc =
+        match Hashtbl.find_opt relocs_by_sec_tbl rsec with
+        | Some bc -> bc
+        | None ->
+            let bc = (ref [], ref [], ref 0) in
+            Hashtbl.replace relocs_by_sec_tbl rsec bc;
+            bc
+      in
+      last_bucket := (rsec, bc);
+      bc
+    end
   in
   let scan is_fixup r =
-    let (key, add, sec_opt) = reloc_target r in
-    (match sec_opt with
-     | Some sec ->
-         if not (List.mem sec !needed_section_syms) then
-           needed_section_syms := sec :: !needed_section_syms
-     | None -> ());
+    let (add, _sec_opt, cell) = reloc_target r in
     let (fbucket, dbucket, count) = bucket_of r.rsec in
     incr count;
-    if is_fixup then fbucket := (r, key, add) :: !fbucket
-    else dbucket := (r, key, add) :: !dbucket
+    if is_fixup then fbucket := (r, cell, add) :: !fbucket
+    else dbucket := (r, cell, add) :: !dbucket
   in
   List.iter (scan true) !fixup_relocs;
   List.iter (scan false) st.relocs;
   let needed_section_syms = !needed_section_syms in
-  let merge_relocs fx dr =
-    let rec go acc fx dr =
-      match (fx, dr) with
-      | [], [] -> List.rev acc
-      | [], d :: dr -> go (d :: acc) [] dr
-      | f :: fx, [] -> go (f :: acc) fx []
-      | ((fa, _, _) as f) :: fx', ((da, _, _) as d) :: dr' ->
-          if fa.roff <= da.roff then go (f :: acc) fx' dr
-          else go (d :: acc) fx dr'
-    in
-    go [] fx dr
-  in
-  Hashtbl.iter
-    (fun _name (fbucket, dbucket, _count) ->
-       (* fbucket was consed in ascending order: reverse it;
-          dbucket was consed from reverse-emission st.relocs
-          and is already ascending.  Merged result parks in
-          dbucket. *)
-       dbucket := merge_relocs (List.rev !fbucket) !dbucket;
-       fbucket := [])
-    relocs_by_sec_tbl;
-  let relocs_by_sec name =
-    match Hashtbl.find_opt relocs_by_sec_tbl name with
-    | Some (_f, rs, _count) -> !rs
-    | None -> []
-  in
+  (* No merged intermediate list: the two bucket streams are
+     merged at rela write time, straight into the output bytes
+     (compile perf).  fbucket was consed in ascending order so
+     it is descending and is reversed at write time; dbucket
+     was consed from reverse-emission st.relocs and is already
+     ascending.  Tie order (fixup before direct on equal roff,
+     via <=) is preserved in the write loop. *)
   let reloc_count_by_sec name =
     match Hashtbl.find_opt relocs_by_sec_tbl name with
     | Some (_f, _rs, count) -> !count
@@ -1452,7 +1503,7 @@ let build_elf st =
   List.iter
     (fun name ->
        final_names := name :: !final_names;
-       if relocs_by_sec name <> [] then
+       if reloc_count_by_sec name > 0 then
          final_names := (".rela" ^ name) :: !final_names)
     content_names;
   let final_names =
@@ -1518,42 +1569,46 @@ let build_elf st =
     in
     match resolve_alias [] name with
     | Some (sec, off) ->
-        { sym_name = name; sym_info = (bind lsl 4) lor ty;
+        { sym_name = name; sym_name_off = 0; sym_info = (bind lsl 4) lor ty;
           sym_shndx = sec_index sec; sym_value = Int64.of_int off }
     | None ->
-        { sym_name = name; sym_info = (bind lsl 4) lor ty;
+        { sym_name = name; sym_name_off = 0; sym_info = (bind lsl 4) lor ty;
           sym_shndx = 0; sym_value = 0L }
   in
   let section_syms =
     List.map
       (fun sec ->
-         { sym_name = sec; sym_info = 3 (* LOCAL SECTION *);
+         { sym_name = sec; sym_name_off = 0; sym_info = 3 (* LOCAL SECTION *);
            sym_shndx = sec_index sec; sym_value = 0L })
       needed_section_syms
   in
   let n_section_syms = List.length section_syms in
   let n_symbols = 1 + n_local + n_section_syms + n_global in
   let symbols =
-    { sym_name = ""; sym_info = 0; sym_shndx = 0; sym_value = 0L }
+    { sym_name = ""; sym_name_off = 0; sym_info = 0; sym_shndx = 0; sym_value = 0L }
     :: List.map (mk_symbol 0) local_names
     @ section_syms
     @ List.map (mk_symbol 1) global_names
   in
   let first_global = 1 + n_local + n_section_syms in
-  let sym_index_tbl = Hashtbl.create 256 in
+  (* backfill the shared index cells carried by reloc entries:
+     walk symbols once probing key_cells directly (first-wins
+     via the -1 sentinel), instead of building a second
+     name->index table; then verify every cell was filled *)
   List.iteri
     (fun i s ->
        let k =
          if s.sym_info = 3 then "\x00sec:" ^ s.sym_name else s.sym_name
        in
-       if not (Hashtbl.mem sym_index_tbl k) then
-         Hashtbl.replace sym_index_tbl k i)
+       match Hashtbl.find_opt key_cells k with
+       | Some cell -> if !cell < 0 then cell := i
+       | None -> ())
     symbols;
-  let sym_index_of_key key =
-    match Hashtbl.find_opt sym_index_tbl key with
-    | Some i -> i
-    | None -> fail "internal: relocation symbol %s missing" key
-  in
+  Hashtbl.iter
+    (fun key cell ->
+       if !cell < 0 then
+         fail "internal: relocation symbol %s missing" key)
+    key_cells;
   (* string tables *)
   let build_strtab iter_names =
     let buf = Buffer.create 256 in
@@ -1572,6 +1627,7 @@ let build_elf st =
   let (strtab, str_off) =
     build_strtab (fun f -> List.iter (fun s -> f s.sym_name) symbols)
   in
+  List.iter (fun s -> s.sym_name_off <- str_off s.sym_name) symbols;
   let (shstrtab, shstr_off) =
     build_strtab (fun f -> f ""; List.iter f final_names)
   in
@@ -1597,7 +1653,7 @@ let build_elf st =
     else if name = ".strtab" then String.length strtab
     else if name = ".shstrtab" then String.length shstrtab
     else if is_rela name then 24 * reloc_count_by_sec (rela_target name)
-    else Bytes.length (Hashtbl.find sec_bytes name)
+    else Buffer.length (get_section st name).sbuf
   in
   let type_of name =
     if name = ".symtab" then 2
@@ -1618,22 +1674,32 @@ let build_elf st =
   in
   let shoff = align_up end_off 8 in
   let total = shoff + 64 * (1 + n_final) in
-  let out = Buffer.create total in
+  (* Bytes cursor over the exact total (compile perf): Buffer
+     add_char per byte plus a final contents copy allocated the
+     whole .o twice.  Zero fill makes pad free; cursor must land
+     exactly on total or we fail into the as fallback. *)
+  let out = Bytes.make total '\x00' in
+  let cur = ref 0 in
   let put n v =
-    for i = 0 to n - 1 do
-      Buffer.add_char out
-        (Char.chr
-           (Int64.to_int
-              (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xffL)))
-    done
+    (match n with
+     | 2 -> Bytes.set_int16_le out !cur (Int64.to_int v)
+     | 4 -> Bytes.set_int32_le out !cur (Int64.to_int32 v)
+     | 8 -> Bytes.set_int64_le out !cur v
+     | _ -> fail "internal: bad put width");
+    cur := !cur + n
   in
-  let pad_to align =
-    let pad = align_up (Buffer.length out) align - Buffer.length out in
-    for _ = 1 to pad do Buffer.add_char out '\x00' done
+  let add_string s =
+    let len = String.length s in
+    Bytes.blit_string s 0 out !cur len; cur := !cur + len
   in
+  let add_buffer buf =
+    let len = Buffer.length buf in
+    Buffer.blit buf 0 out !cur len; cur := !cur + len
+  in
+  let pad_to align = cur := align_up !cur align in
   (* ELF header, final values *)
-  Buffer.add_string out "\x7fELF\x02\x01\x01\x00";
-  for _ = 1 to 8 do Buffer.add_char out '\x00' done;
+  add_string "\x7fELF\x02\x01\x01\x00";
+  cur := !cur + 8;
   put 2 1L; (* ET_REL *)
   put 2 62L; (* EM_X86_64 *)
   put 4 1L;
@@ -1654,31 +1720,57 @@ let build_elf st =
        if name = ".symtab" then
          List.iter
            (fun s ->
-              put 4 (Int64.of_int (str_off s.sym_name));
-              Buffer.add_char out (Char.chr s.sym_info);
-              Buffer.add_char out '\x00'; (* visibility *)
-              put 2 (Int64.of_int s.sym_shndx);
-              put 8 s.sym_value;
-              put 8 0L)
+              (* explicit offsets, one cursor step per entry;
+                 visibility and st_size ride the zero fill *)
+              Bytes.set_int32_le out !cur (Int32.of_int s.sym_name_off);
+              Bytes.set_int32_le out (!cur + 4)
+                (Int32.of_int (s.sym_info lor (s.sym_shndx lsl 16)));
+              Bytes.set_int64_le out (!cur + 8) s.sym_value;
+              cur := !cur + 24)
            symbols
-       else if name = ".strtab" then Buffer.add_string out strtab
-       else if name = ".shstrtab" then Buffer.add_string out shstrtab
-       else if is_rela name then
-         List.iter
-           (fun (r, key, add) ->
-              let info =
-                Int64.logor
-                  (Int64.shift_left
-                     (Int64.of_int (sym_index_of_key key)) 32)
-                  (Int64.of_int r.rtype)
-              in
-              put 8 (Int64.of_int r.roff);
-              put 8 info;
-              put 8 add)
-           (relocs_by_sec (rela_target name))
+       else if name = ".strtab" then add_string strtab
+       else if name = ".shstrtab" then add_string shstrtab
+       else if is_rela name then begin
+         let write_entry (r, cell, add) =
+           (* r_offset high half rides the zero fill (roff is
+              a section offset, < 2^31); r_info split into
+              type/sym halves avoids Int64 boxing per reloc *)
+           Bytes.set_int32_le out !cur (Int32.of_int r.roff);
+           Bytes.set_int32_le out (!cur + 8) (Int32.of_int r.rtype);
+           Bytes.set_int32_le out (!cur + 12) (Int32.of_int !cell);
+           Bytes.set_int64_le out (!cur + 16) add;
+           cur := !cur + 24
+         in
+         match Hashtbl.find_opt relocs_by_sec_tbl (rela_target name) with
+         | None -> ()
+         | Some (fbucket, dbucket, _count) ->
+             let rec go fx dr =
+               match (fx, dr) with
+               | [], [] -> ()
+               | [], d :: dr -> write_entry d; go [] dr
+               | f :: fx, [] -> write_entry f; go fx []
+               | ((fa, _, _) as f) :: fx', ((da, _, _) as d) :: dr' ->
+                   if fa.roff <= da.roff then begin
+                     write_entry f; go fx' dr
+                   end else begin
+                     write_entry d; go fx dr'
+                   end
+             in
+             go (List.rev !fbucket) !dbucket
+       end
        else if type_of name <> 8 (* not NOBITS *) then
-         Buffer.add_bytes out (Hashtbl.find sec_bytes name))
+         add_buffer (get_section st name).sbuf)
     final_names;
+  (* apply recorded branch patches in place; sections that did
+     not make final_names or are NOBITS had their patch land in
+     a discarded snapshot before, so skip those here too *)
+  List.iter
+    (fun (fsec, foff, rel) ->
+       match Hashtbl.find_opt sec_offsets fsec with
+       | Some off when fst (section_props fsec) <> 8 ->
+           Bytes.set_int32_le out (off + foff) (Int32.of_int rel)
+       | _ -> ())
+    !patches;
   pad_to 8;
   let write_shdr ~name_off ~ty ~flags ~off ~size ~link ~info ~align
       ~entsize =
@@ -1720,7 +1812,8 @@ let build_elf st =
            ~link:0 ~info:0 ~align:(align_of name) ~entsize:0
        end)
     final_names;
-  Buffer.contents out
+  if !cur <> total then fail "internal: elf cursor mismatch";
+  Bytes.unsafe_to_string out
 
 (* Structured reject for fallback bucket aggregation: stage is
    parse/encode/internal, bucket is a bounded-cardinality key
@@ -1795,7 +1888,8 @@ let new_state () =
     reject_bucket = None;
     rm_scratch = Bytes.create 8; rm_len = 0;
     rm_rex_b = false; rm_rex_x = false; rm_force_rex = false;
-    rm_reloc = None }
+    rm_reloc_off = -1; rm_reloc_ty = 0; rm_reloc_label = "";
+    rm_reloc_add = 0L }
 
 let encode_reject st why =
   let bucket =

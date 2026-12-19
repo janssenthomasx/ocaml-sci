@@ -213,6 +213,21 @@ let test_parser () =
     Trap.Invalid_atomic_ordering;
   expect_ok "cmpxchg ordering seq_cst/acquire ok"
     ("@main() -> i32:\nL_ENTRY:\n    n = alloc 8\n    old, okv = cmpxchg n+0, 0, 1 seq_cst acquire\n    !old\n    !okv\n    !n\n    return 0\n");
+  (* sci atomic.zig isAtomicValueType: integer/ptr only *)
+  expect_trap "atomic_load f32 unsupported"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 8\n    v = atomic_load n+0 as f32 seq_cst\n    !v\n    !n\n    return 0\n")
+    Trap.Unsupported_type;
+  expect_trap "atomic_store f64 unsupported"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 8\n    atomic_store n+0, 0 as f64 seq_cst\n    !n\n    return 0\n")
+    Trap.Unsupported_type;
+  expect_trap "atomic_rmw f32 unsupported"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 8\n    v = atomic_rmw_add n+0, 1 as f32 seq_cst\n    !v\n    !n\n    return 0\n")
+    Trap.Unsupported_type;
+  expect_trap "cmpxchg v128 unsupported"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 16\n    old, okv = cmpxchg n+0, 0, 1 as v128 seq_cst acquire\n    !old\n    !okv\n    !n\n    return 0\n")
+    Trap.Unsupported_type;
+  expect_ok "atomic ptr and i1 ok"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 16\n    atomic_store n+0, 0 as ptr seq_cst\n    v = atomic_load n+0 as ptr seq_cst\n    atomic_store n+8, 1 as i1 seq_cst\n    !v\n    !n\n    return 0\n");
   (* variadic + nominal signatures parse *)
   expect_ok "variadic extern"
     ("@extern printf(fmt: ptr, ...) -> i32\n\
@@ -269,6 +284,54 @@ let test_referee () =
   expect_trap "double mutable borrow"
     ("@main() -> i32:\n    b = alloc 8\n    w1 = &mut b\n    w2 = &mut b\n    return 0\n")
     Trap.Double_mutable_borrow;
+  (* view Assign is a move: src cannot store after transfer *)
+  expect_trap "mut view assign alias store src"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &mut b\n    w2 = w1\n    store w2+0, 1 as i64\n    store w1+0, 2 as i64\n    !w2\n    !b\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "mut view caret assign alias"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &mut b\n    w2 = ^w1\n    x = load w1+0 as i64\n    !x\n    !w2\n    !b\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "param view assign alias"
+    ("@f(&p: ptr) -> i32:\n    q = p\n    store q+0, 1 as i64\n    store p+0, 2 as i64\n    !q\n    return 0\n\
+      @main() -> i32:\n    b = alloc 8\n    r = call @f(&b)\n    !r\n    !b\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "read view assign alias load src"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &b\n    w2 = w1\n    x = load w1+0 as i64\n    !x\n    !w2\n    !b\n    return 0\n")
+    Trap.Use_after_move;
+  expect_ok "mut view assign transfer dst only"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &mut b\n    w2 = w1\n    store w2+0, 1 as i64\n    x = load w2+0 as i64\n    !x\n    !w2\n    !b\n    return 0\n");
+  expect_ok "read view assign transfer then upgrade dst"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &b\n    w2 = w1\n    store w2+0, 1 as i64\n    !w2\n    !b\n    return 0\n");
+  (* store base+off, ^reg moves ownership into memory (slanginx) *)
+  expect_ok "store move value transfers ownership"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      store slot+0, ^tmp\n    v = load slot+0 as i64\n    !v\n    !slot\n\
+      return 0\n");
+  expect_ok "store move value with type"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      store slot+8, ^tmp as ptr\n    !slot\n    return 0\n");
+  expect_trap "store move value use after move"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      store slot+0, ^tmp\n    x = load tmp+0 as i64\n    !x\n    !slot\n\
+      return 0\n")
+    Trap.Use_after_move;
+  expect_trap "store move stack escape"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = stack_alloc 32\n\
+      store slot+0, ^tmp\n    !slot\n    return 0\n")
+    Trap.Stack_escape;
+  expect_ok "atomic store move value transfers ownership"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      atomic_store slot+0, ^tmp\n    !slot\n    return 0\n");
+  expect_ok "atomic store plain value transfers ownership"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      atomic_store slot+0, tmp\n    !slot\n    return 0\n");
+  expect_trap "atomic store move value use after move"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      atomic_store slot+0, ^tmp\n    x = load tmp+0 as i64\n    !x\n    !slot\n    return 0\n")
+    Trap.Use_after_move;
+  expect_ok "param view self assign"
+    ("@f(&p: ptr) -> i32:\n    p = p\n    store p+0, 1 as i64\n    !p\n    return 0\n\
+      @main() -> i32:\n    b = alloc 8\n    r = call @f(&b)\n    !r\n    !b\n    return 0\n");
   expect_trap "read write conflict"
     ("@main() -> i32:\n    b = alloc 8\n    w1 = &b\n    w2 = &mut b\n    return 0\n")
     Trap.Read_write_conflict;
@@ -6414,6 +6477,30 @@ L_N:\n\
     call @sa_print_bytes(&ERR_MSG, 4)\n\
     return 1\n\
 "
+
+(* relay 67702: pty argv staging must accept ordinary
+   parameter+environment payloads past the old ~7.9KB stack
+   staging: one 9000-byte argument and a 900-entry vector. *)
+let pty_big_src =
+  prog
+    ("@extern sa_pty_spawn(&file: ptr, file_len: u64, &argv: ptr, argv_len: u64, cols: u16, rows: u16, &out_handle: ptr) -> i32\n"
+     ^ "@extern sa_pty_poll(handle: u64, timeout_ms: i32, &out_events: ptr) -> i32\n"
+     ^ "@extern sa_pty_try_wait(handle: u64, &out_done: ptr, &out_status: ptr) -> i32\n"
+     ^ "@extern sa_pty_close(^handle: u64) -> i32\n"
+     ^ "@const TRUE = utf8:\"/bin/true\"\n"
+     ^ "@const BIG = utf8:\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
+     ^ "@chk(v: i64, want: i64) -> i64:\nL_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\nL_Y:\n    !ok\n    return 1\nL_N:\n    !ok\n    return 0\n"
+     ^ "@wait_done(handle: u64) -> i64:\nL_E:\n    slot = alloc 16\n    slot2 = alloc 16\n    ev = alloc 8\n    rounds = 0 as i64\n    jmp L_H\nL_H:\n    rdone = uge rounds, 600\n    br rdone -> L_TO, L_TRY\nL_TRY:\n    !rdone\n    st = call @sa_pty_try_wait(handle, &slot, &slot2)\n    !st\n    done = load slot+0 as u32\n    isd = eq done, 1\n    !done\n    br isd -> L_DONE, L_POLL\nL_POLL:\n    !isd\n    st = call @sa_pty_poll(handle, 50, &ev)\n    !st\n    rounds = add rounds, 1\n    jmp L_H\nL_DONE:\n    !isd\n    status = load slot2+0 as i32\n    !slot\n    !slot2\n    !ev\n    !rounds\n    !handle\n    return status\nL_TO:\n    !rdone\n    !slot\n    !slot2\n    !ev\n    !rounds\n    !handle\n    return -1\n"
+     ^ "@ffi_wrapper main() -> i32:\nL_E:\n    cnt = 0 as i64\n    slot = alloc 16\n    argv = alloc 14400\n"
+     ^ "    store argv+0, &TRUE as ptr\n    store argv+8, 9 as u64\n    store argv+16, &BIG as ptr\n    store argv+24, 9000 as u64\n"
+     ^ "    v = call @sa_pty_spawn(&TRUE, 9, &argv, 2, 80, 24, &slot)\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n"
+     ^ "    h = load slot+0 as u64\n    v = call @wait_done(h)\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n"
+     ^ "    v = call @sa_pty_close(^h)\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n"
+     ^ "    i = 0 as i64\n    jmp L_FH\nL_FH:\n    fdone = uge i, 900\n    br fdone -> L_FD, L_FB\nL_FB:\n    !fdone\n    off = mul i, 16\n    q = ptr_add argv, off\n    !off\n    store q+0, &TRUE as ptr\n    store q+8, 9 as u64\n    !q\n    i = add i, 1\n    jmp L_FH\nL_FD:\n    !fdone\n    !i\n"
+     ^ "    v = call @sa_pty_spawn(&TRUE, 9, &argv, 900, 80, 24, &slot)\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n"
+     ^ "    h2 = load slot+0 as u64\n    v = call @wait_done(h2)\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n"
+     ^ "    v = call @sa_pty_close(^h2)\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n"
+     ^ "    !slot\n    !argv\n    ok = eq cnt, 6\n    !cnt\n    br ok -> L_Y, L_N\nL_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n")
 
 (* url/ip/time P0: set_field minute keeps seconds; v6 scope inside brackets *)
 let iptime_src =
@@ -12672,6 +12759,7 @@ let test_asm_e2e () =
         ("small", small_src, 0, "ok\n");
         ("overlay", overlay_src, 0, "ok\n");
         ("pty", pty_src, 0, "ok\n");
+        ("ptybig", pty_big_src, 0, "ok\n");
         ("procpath", procpath_src, 0, "ok\n");
         ("sysfile", sysfile_src, 0, "ok\n");
         ]
@@ -20590,13 +20678,13 @@ let test_interp_alloc_cap () =
   expect_run "interp malloc wrap panic 107" (mk "p = call @malloc(9223372036854775807)") 235 "";
   expect_run "interp realloc huge panic 1704"
     (mk "p = alloc 16\n    q = call @realloc(p, 1073741825)") 168 "";
-  expect_run "interp mmap huge null"
+  expect_run "interp mmap over-reserve null"
     (prog
        "@extern mmap(a: ptr, n: u64, p: i64, f: i64, fd: i64, o: i64) -> ptr\n\
         @ffi_wrapper main() -> i32:\n\
         L_ENTRY:\n\
         \    z = 0\n\
-        \    p = call @mmap(z, 1073741825, 3, 34, -1, 0)\n\
+        \    p = call @mmap(z, 274877906945, 3, 34, -1, 0)\n\
         \    n = eq p, 0\n\
         \    br n -> L_OK, L_BAD\n\
         L_OK:\n\
@@ -20631,6 +20719,92 @@ let test_interp_alloc_cap () =
         \    return 0\n")
     0 "ok\n";
   Unix.putenv "SA_INTERP_MAX_BYTES" "268435456"
+
+(* interp reserve + env descriptor (sunny 67738): a 2GiB prot=0
+   NORESERVE-style mmap reserve must succeed without materialising
+   (touching the committed low 8MiB works), and sa_env_get must
+   return a real descriptor ptr ([len][cap=0][bytes at +16]), not
+   an opaque fmt handle; env/fmt buffer trios recognise it. *)
+let test_interp_reserve_env_descriptor () =
+  Unix.putenv "BEAR_INTERP_PROBE" "hello";
+  expect_run "interp mmap reserve + env descriptor"
+    (prog
+       {|@extern mmap(a: ptr, n: u64, p: i64, f: i64, fd: i64, o: i64) -> ptr
+@extern mprotect(a: ptr, n: u64, p: i64) -> i32
+@extern sa_env_get(&key: ptr, klen: u64) -> ptr
+@extern sa_env_buffer_len(buf: ptr) -> u64
+@extern sa_env_buffer_data(buf: ptr) -> &ptr
+@extern sa_env_buffer_free(buf: ptr) -> i32
+@extern sa_fmt_buffer_len(buf: ptr) -> u64
+@const KEY = utf8:"BEAR_INTERP_PROBE"
+@const MISSING = utf8:"BEAR_INTERP_MISSING_XYZ"
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    z = 0
+    p = call @mmap(z, 2147483648, 0, 16418, -1, 0)
+    isnull = eq p, 0
+    br isnull -> L_BAD, L_M1
+L_M1:
+    !isnull
+    mp = call @mprotect(p, 8388608, 3)
+    store p+0, 42 as u64
+    q = add p, 8388600
+    store q+0, 43 as u64
+    v1 = load p+0 as u64
+    v2 = load q+0 as u64
+    e = call @sa_env_get(&KEY, 17)
+    enull = eq e, 0
+    br enull -> L_BAD, L_E1
+L_E1:
+    !enull
+    elen = load e+0 as u64
+    ecap = load e+8 as u64
+    b0 = load e+16 as u8
+    b4 = load e+20 as u8
+    blen = call @sa_env_buffer_len(e)
+    bdata = call @sa_env_buffer_data(e)
+    d0 = load bdata+0 as u8
+    flen = call @sa_fmt_buffer_len(e)
+    miss = call @sa_env_get(&MISSING, 22)
+    ok1 = eq v1, 42
+    ok2 = eq v2, 43
+    ok3 = eq elen, 5
+    ok4 = eq ecap, 0
+    ok5 = eq b0, 104
+    ok6 = eq b4, 111
+    ok7 = eq blen, 5
+    ok8 = eq d0, 104
+    ok9 = eq flen, 5
+    ok10 = eq miss, 0
+    f1 = call @sa_env_buffer_free(e)
+    f2 = call @sa_env_buffer_free(e)
+    ok11 = eq f1, 0
+    ok12 = eq f2, 0
+    a1 = and ok1, ok2
+    a2 = and ok3, ok4
+    a3 = and ok5, ok6
+    a4 = and ok7, ok8
+    a5 = and ok9, ok10
+    a6 = and ok11, ok12
+    a7 = and a1, a2
+    a8 = and a3, a4
+    a9 = and a5, a6
+    a10 = and a7, a8
+    all = and a10, a9
+    br all -> L_OK, L_BAD2
+L_OK:
+    !all
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+L_BAD2:
+    !all
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|})
+    0 "ok\n"
 
 (* growvec overflow threshold must stay in OCaml int (63-bit) domain:
    Int64.to_int (Int64.max_int / 1) truncates to -1, so elem_size=1
@@ -20699,6 +20873,325 @@ let test_growvec_elem1_interp () =
         \    !gv\n\
         \    return 0\n")
     192 ""
+
+let test_float_bit_pattern () =
+  let src =
+    prog
+      "@extern sa_math_sqrt(x: f64) -> f64\n\
+       @main() -> i32:\n\
+       L_E:\n\
+       \    slot = alloc 16\n\
+       \    store slot+0, 4611686018427387904 as i64\n\
+       \    x = load slot+0 as i64\n\
+       \    y = fmul x, x\n\
+       \    c1 = fcmp_eq y, 4.0\n\
+       \    r = call @sa_math_sqrt(x)\n\
+       \    c2 = fcmp_gt r, 1.4142135\n\
+       \    c3 = fcmp_lt r, 1.4142137\n\
+       \    store slot+0, 9221120237041090560 as i64\n\
+       \    nan = load slot+0 as i64\n\
+       \    e1 = fcmp_eq nan, nan\n\
+       \    e2 = fcmp_ne nan, nan\n\
+       \    e3 = fcmp_lt nan, 1.0\n\
+       \    e4 = fcmp_le nan, 1.0\n\
+       \    e5 = fcmp_gt nan, 1.0\n\
+       \    e6 = fcmp_ge nan, 1.0\n\
+       \    s = add e1, e2\n\
+       \    s = add s, e3\n\
+       \    s = add s, e4\n\
+       \    s = add s, e5\n\
+       \    s = add s, e6\n\
+       \    c4 = eq s, 1\n\
+       \    store slot+8, x as f32\n\
+       \    fv = load slot+8 as f32\n\
+       \    c5 = fcmp_eq fv, 2.0\n\
+       \    store slot+0, 3.141592653589793 as f64\n\
+       \    fw = load slot+0 as f32\n\
+       \    c6 = fcmp_ne fw, 3.141592653589793\n\
+       \    big = add 16777216, 1\n\
+       \    sf = sitofp big as f32\n\
+       \    c7 = fcmp_eq sf, 16777216.0\n\
+       \    uf = uitofp big as f32\n\
+       \    c8 = fcmp_eq uf, 16777216.0\n\
+       \    neg = sub 0, 2\n\
+       \    nf = sitofp neg as f32\n\
+       \    bz = bitcast nf as i64\n\
+       \    c9 = eq bz, 3221225472\n\
+       \    top = sub 0, 1\n\
+       \    tu = uitofp top as f32\n\
+       \    c10 = fcmp_eq tu, 18446744073709551616.0\n\
+       \    disc = add 1152921573326323712, 1\n\
+       \    df = sitofp disc as f32\n\
+       \    dz = bitcast df as i64\n\
+       \    c11 = eq dz, 1568669697\n\
+       \    a1 = and c1, c2\n\
+       \    a2 = and c3, c4\n\
+       \    a3 = and c5, c6\n\
+       \    a4 = and a1, a2\n\
+       \    a5 = and c7, c8\n\
+       \    a6 = and c9, c10\n\
+       \    a7 = and a5, a6\n\
+       \    a8 = and a4, a7\n\
+       \    a9 = and a8, c11\n\
+       \    all = and a9, a3\n\
+       \    !slot\n\
+       \    !x\n\
+       \    !y\n\
+       \    !r\n\
+       \    !nan\n\
+       \    !c1\n\
+       \    !c2\n\
+       \    !c3\n\
+       \    !c4\n\
+       \    !e1\n\
+       \    !e2\n\
+       \    !e3\n\
+       \    !e4\n\
+       \    !e5\n\
+       \    !e6\n\
+       \    !s\n\
+       \    !a1\n\
+       \    !a2\n\
+       \    !big\n\
+       \    !sf\n\
+       \    !c7\n\
+       \    !uf\n\
+       \    !c8\n\
+       \    !neg\n\
+       \    !nf\n\
+       \    !bz\n\
+       \    !c9\n\
+       \    !top\n\
+       \    !tu\n\
+       \    !c10\n\
+       \    !a5\n\
+       \    !a6\n\
+       \    !a7\n\
+       \    !a8\n\
+       \    !disc\n\
+       \    !df\n\
+       \    !dz\n\
+       \    !c11\n\
+       \    !a9\n\
+       \    br all -> L_OK, L_BAD\n\
+       L_OK:\n\
+       \    !all\n\
+       \    call @sa_print_bytes(&OK_MSG, 3)\n\
+       \    return 0\n\
+       L_BAD:\n\
+       \    !all\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n"
+  in
+  expect_run "float bit pattern boxed interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_floatbits_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "f.s" in
+     let opath = Filename.concat dir "f.o" in
+     let bpath = Filename.concat dir "f" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "float bit pattern boxed asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "float bit pattern boxed asm" false (Printexc.to_string e))
+
+
+let test_float_negzero_fptosi_u64 () =
+  let src =
+    prog
+      "@main() -> i32:\n\
+       L_E:\n\
+       \    nz = fneg 0.0\n\
+       \    br_null nz -> L_BAD, L_NZ\n\
+       L_NZ:\n\
+       \    !nz\n\
+       \    pz = fadd 0.0, 0.0\n\
+       \    br_null pz -> L_PZ, L_BAD2\n\
+       L_BAD2:\n\
+       \    !pz\n\
+       \    return 1\n\
+       L_PZ:\n\
+       \    !pz\n\
+       \    v = fptosi 15000000000000000000.0 as u64\n\
+       \    c1 = eq v, -3446744073709551616\n\
+       \    w = fptosi 3.9 as u64\n\
+       \    c2 = eq w, 3\n\
+       \    n = fptosi -1.0 as u64\n\
+       \    c3 = eq n, -1\n\
+       \    a = and c1, c2\n\
+       \    all = and a, c3\n\
+       \    !v\n\
+       \    !w\n\
+       \    !n\n\
+       \    !c1\n\
+       \    !c2\n\
+       \    !c3\n\
+       \    !a\n\
+       \    br all -> L_OK, L_BAD3\n\
+       L_OK:\n\
+       \    !all\n\
+       \    call @sa_print_bytes(&OK_MSG, 3)\n\
+       \    return 0\n\
+       L_BAD3:\n\
+       \    !all\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n\
+       L_BAD:\n\
+       \    !nz\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n"
+  in
+  expect_run "float negzero fptosi u64 interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_floatnz_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "f.s" in
+     let opath = Filename.concat dir "f.o" in
+     let bpath = Filename.concat dir "f" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "float negzero fptosi u64 asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "float negzero fptosi u64 asm" false (Printexc.to_string e))
+
+let test_math_pow () =
+  (* C pow semantics dual route: negative base integral exponent,
+     0^0, exact large powers, NaN and signed zero/inf edges.  The
+     old ASM stub computed 2^(1/(exp*log2 base)) via reversed
+     fdivrp and fed f2xm1 out of domain, so pow(2,10) was inexact. *)
+  let src =
+    prog
+      "@extern sa_math_pow(base: f64, exp: f64) -> f64\n\
+       @main() -> i32:\n\
+       L_E:\n\
+       \    r1 = call @sa_math_pow(-2.0, 3.0)\n\
+       \    c1 = fcmp_eq r1, -8.0\n\
+       \    r2 = call @sa_math_pow(-2.0, 2.0)\n\
+       \    c2 = fcmp_eq r2, 4.0\n\
+       \    r3 = call @sa_math_pow(0.0, 0.0)\n\
+       \    c3 = fcmp_eq r3, 1.0\n\
+       \    r4 = call @sa_math_pow(2.0, 10.0)\n\
+       \    c4 = fcmp_eq r4, 1024.0\n\
+       \    r5 = call @sa_math_pow(10.0, 2.0)\n\
+       \    c5 = fcmp_eq r5, 100.0\n\
+       \    r6 = call @sa_math_pow(-2.0, 0.5)\n\
+       \    c6 = fcmp_ne r6, r6\n\
+       \    r7 = call @sa_math_pow(0.0, -1.0)\n\
+       \    b7 = bitcast r7 as i64\n\
+       \    c7 = eq b7, 9218868437227405312\n\
+       \    nz = fneg 0.0\n\
+       \    r8 = call @sa_math_pow(nz, 3.0)\n\
+       \    b8 = bitcast r8 as i64\n\
+       \    c8 = eq b8, -9223372036854775808\n\
+       \    r9 = call @sa_math_pow(-1.0, 100000000000000000000.0)\n\
+       \    c9 = fcmp_eq r9, 1.0\n\
+       \    r10 = call @sa_math_pow(4.0, 0.5)\n\
+       \    c10 = fcmp_eq r10, 2.0\n\
+       \    a1 = and c1, c2\n\
+       \    a2 = and c3, c4\n\
+       \    a3 = and c5, c6\n\
+       \    a4 = and c7, c8\n\
+       \    a5 = and c9, c10\n\
+       \    a6 = and a1, a2\n\
+       \    a7 = and a3, a4\n\
+       \    all = and a6, a7\n\
+       \    all2 = and all, a5\n\
+       \    !r1\n\
+       \    !r2\n\
+       \    !r3\n\
+       \    !r4\n\
+       \    !r5\n\
+       \    !r6\n\
+       \    !r7\n\
+       \    !b7\n\
+       \    !nz\n\
+       \    !r8\n\
+       \    !b8\n\
+       \    !r9\n\
+       \    !r10\n\
+       \    !c1\n\
+       \    !c2\n\
+       \    !c3\n\
+       \    !c4\n\
+       \    !c5\n\
+       \    !c6\n\
+       \    !c7\n\
+       \    !c8\n\
+       \    !c9\n\
+       \    !c10\n\
+       \    !a1\n\
+       \    !a2\n\
+       \    !a3\n\
+       \    !a4\n\
+       \    !a5\n\
+       \    !a6\n\
+       \    !a7\n\
+       \    !all\n\
+       \    br all2 -> L_OK, L_BAD\n\
+       L_OK:\n\
+       \    !all2\n\
+       \    call @sa_print_bytes(&OK_MSG, 3)\n\
+       \    return 0\n\
+       L_BAD:\n\
+       \    !all2\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n"
+  in
+  expect_run "math pow interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_pow_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "f.s" in
+     let opath = Filename.concat dir "f.o" in
+     let bpath = Filename.concat dir "f" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "math pow asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "math pow asm" false (Printexc.to_string e))
 
 let test_arena_alloc () =
   let src =
@@ -29556,6 +30049,112 @@ let test_http3_loopback () =
         ignore (Quic.endpoint_destroy_c cep)
 
 
+(* sa_dlcodec_* (relay 68783): callback-free streaming brotli/zstd
+   handles for sqrequest sq_decode_dl.  Interp dlopens the real
+   libraries; dynamic ASM does the same via PLT; static ASM and a
+   missing library both report LIB_MISSING (3) so the frontend can
+   fall back to its system decoder subprocess.  Vectors are
+   "hello dlcodec hello dlcodec" (27 bytes) compressed by python3
+   brotli and zstd CLI. *)
+let dlcodec_src =
+  "@const BRK = utf8:\"br\"\n" ^
+  "@const ZSK = utf8:\"zstd\"\n" ^
+  "@const GZK = utf8:\"gzip\"\n" ^
+  "@const BR = hex:\\x1b\\x1a\\x00\\xf8\\x8d\\x94\\xab\\xed\\x68\\x81\\x06\\x0e\\x39\\xd2\\xb3\\x57\\xf6\\xad\\x48\\x2a\\x1e\\xe0\\xf4\\xd4\\xbc\\x0b\n" ^
+  "@const ZS = hex:\\x28\\xb5\\x2f\\xfd\\x04\\x58\\xa5\\x00\\x00\\x70\\x68\\x65\\x6c\\x6c\\x6f\\x20\\x64\\x6c\\x63\\x6f\\x64\\x65\\x63\\x20\\x01\\x00\\x71\\x4c\\x25\\x47\\x15\\x16\\xc6\n" ^
+  "@const GARBAGE = utf8:\"garbage!!\"\n" ^
+  "@const NL = utf8:\"\\n\"\n" ^
+  "@const OK_MSG = utf8:\"ok\\n\"\n" ^
+  "@const ERR_MSG = utf8:\"err\\n\"\n" ^
+  "@extern sa_dlcodec_open(&kind: ptr, kind_len: u64, &out_handle: ptr) -> u32\n" ^
+  "@extern sa_dlcodec_feed(handle: u64, &in: ptr, in_len: u64, &out: ptr, out_cap: u64, &in_used: ptr, &out_len: ptr) -> u32\n" ^
+  "@extern sa_dlcodec_finish(handle: u64) -> u32\n" ^
+  "@extern sa_dlcodec_error(handle: u64, &out: ptr, cap: u64, &out_len: ptr) -> u32\n" ^
+  "@extern sa_dlcodec_close(handle: u64) -> u32\n" ^
+  "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n" ^
+  "@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n" ^
+  "@main() -> i32:\nL_ENTRY:\n    cnt = 0\n    slot = alloc 8\n    out = alloc 64\n    used = alloc 8\n    olen = alloc 8\n    elen = alloc 8\n    errbuf = alloc 64\n" ^
+  "    r = call @sa_dlcodec_open(&BRK, 2, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    h = load slot+0 as i64\n" ^
+  "    r = call @sa_dlcodec_feed(h, &BR, 10, &out, 64, &used, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load used+0 as i64\n    c = call @chk(v, 10)\n    cnt = add cnt, c\n    !c\n    o1 = load olen+0 as i64\n" ^
+  "    p = add &BR, 10\n    out2 = add out, o1\n    r = call @sa_dlcodec_feed(h, &p, 16, &out2, 56, &used, &olen)\n    !p\n    !out2\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load used+0 as i64\n    c = call @chk(v, 16)\n    cnt = add cnt, c\n    !c\n    v = load olen+0 as i64\n    tot = add v, o1\n    !o1\n    c = call @chk(tot, 27)\n    !tot\n    cnt = add cnt, c\n    !c\n    v = load out+0 as u8\n    c = call @chk(v, 104)\n    cnt = add cnt, c\n    !c\n    q = add out, 26\n    v = load q+0 as u8\n    !q\n    c = call @chk(v, 99)\n    cnt = add cnt, c\n    !c\n    call @sa_print_bytes(&out, 27)\n    call @sa_print_bytes(&NL, 1)\n" ^
+  "    r = call @sa_dlcodec_feed(h, &BR, 26, &out, 64, &used, &olen)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load olen+0 as i64\n    c = call @chk(v, 27)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_finish(h)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_close(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_close(h)\n    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n" ^
+  "    r = call @sa_dlcodec_open(&ZSK, 4, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    h = load slot+0 as i64\n    r = call @sa_dlcodec_feed(h, &ZS, 33, &out, 4, &used, &olen)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    v = load olen+0 as i64\n    c = call @chk(v, 4)\n    cnt = add cnt, c\n    !c\n    v = load used+0 as i64\n    rem = sub 33, v\n    p = add &ZS, v\n    r = call @sa_dlcodec_feed(h, &p, rem, &out, 64, &used, &olen)\n    !p\n    !rem\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load olen+0 as i64\n    c = call @chk(v, 23)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_finish(h)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_close(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n" ^
+  "    r = call @sa_dlcodec_open(&ZSK, 4, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    h = load slot+0 as i64\n    r = call @sa_dlcodec_feed(h, &ZS, 10, &out, 64, &used, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_finish(h)\n    c = call @chk(r, 5)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_close(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n" ^
+  "    r = call @sa_dlcodec_open(&BRK, 2, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    h = load slot+0 as i64\n    r = call @sa_dlcodec_feed(h, &GARBAGE, 9, &out, 64, &used, &olen)\n    c = call @chk(r, 4)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_error(h, &errbuf, 64, &elen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load elen+0 as i64\n    pos = sgt v, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n    r = call @sa_dlcodec_close(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n" ^
+  "    store slot+0, 777 as i64\n    r = call @sa_dlcodec_open(&GZK, 4, &slot)\n    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_feed(999999, &BR, 26, &out, 64, &used, &olen)\n    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_finish(999999)\n    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n" ^
+  "    !slot\n    !out\n    !used\n    !olen\n    !elen\n    !errbuf\n    done = eq cnt, 33\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+
+let dlcodec_missing_src =
+  "@const BRK = utf8:\"br\"\n" ^
+  "@const ZSK = utf8:\"zstd\"\n" ^
+  "@const GZK = utf8:\"gzip\"\n" ^
+  "@const OK_MSG = utf8:\"ok\\n\"\n" ^
+  "@const ERR_MSG = utf8:\"err\\n\"\n" ^
+  "@extern sa_dlcodec_open(&kind: ptr, kind_len: u64, &out_handle: ptr) -> u32\n" ^
+  "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n" ^
+  "@main() -> i32:\nL_ENTRY:\n    slot = alloc 8\n" ^
+  "    r = call @sa_dlcodec_open(&BRK, 2, &slot)\n    a = eq r, 3\n    !r\n    r = call @sa_dlcodec_open(&ZSK, 4, &slot)\n    b = eq r, 3\n    !r\n    r = call @sa_dlcodec_open(&GZK, 4, &slot)\n    d = eq r, 6\n    !r\n    !slot\n    ab = and a, b\n    !a\n    !b\n    ok = and ab, d\n    !ab\n    !d\n    br ok -> L_OK, L_BAD\nL_OK:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+
+let test_dlcodec () =
+  expect_run "dlcodec interp brotli+zstd streaming" dlcodec_src 0
+    "hello dlcodec hello dlcodec\nok\n";
+  Unix.putenv "SA_DLCODEC_BROTLI_LIB" "/nonexistent/libbrotlidec.so.1";
+  Unix.putenv "SA_DLCODEC_ZSTD_LIB" "/nonexistent/libzstd.so.1";
+  expect_run "dlcodec interp missing lib" dlcodec_missing_src 0 "ok\n";
+  Unix.putenv "SA_DLCODEC_BROTLI_LIB" "";
+  Unix.putenv "SA_DLCODEC_ZSTD_LIB" "";
+  let run_asm name src ~link ~env expected_out =
+    let m = Compile.load_source ~filename:"<dlcodec>" src in
+    ignore (Compile.verify m);
+    let asm = Emit_asm.emit_asm ~link m in
+    let dir = Filename.temp_file "dlcodec" "" in
+    Sys.remove dir;
+    Unix.mkdir dir 0o700;
+    let spath = Filename.concat dir "prog.s" in
+    let oc = open_out spath in
+    output_string oc asm;
+    close_out oc;
+    let ld prog obj =
+      match link with
+      | Emit_asm.Dynamic ->
+          Printf.sprintf
+            "ld -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -o %s %s -lc"
+            prog obj
+      | Emit_asm.Static -> Printf.sprintf "ld -o %s %s" prog obj
+    in
+    let cmd =
+      Printf.sprintf "as -o %s %s && %s && %s%s > %s"
+        (Filename.quote (Filename.concat dir "prog.o"))
+        (Filename.quote spath)
+        (ld (Filename.quote (Filename.concat dir "prog"))
+           (Filename.quote (Filename.concat dir "prog.o")))
+        env
+        (Filename.quote (Filename.concat dir "prog"))
+        (Filename.quote (Filename.concat dir "out.txt"))
+    in
+    let rc = Sys.command cmd in
+    let out =
+      try
+        let ic = open_in (Filename.concat dir "out.txt") in
+        let b = really_input_string ic (in_channel_length ic) in
+        close_in ic; b
+      with _ -> ""
+    in
+    report name (rc = 0 && out = expected_out)
+      (Printf.sprintf "rc=%d out=[%s]" rc out)
+  in
+  run_asm "dlcodec dynamic asm brotli+zstd streaming" dlcodec_src
+    ~link:Emit_asm.Dynamic ~env:""
+    "hello dlcodec hello dlcodec\nok\n";
+  run_asm "dlcodec dynamic asm missing lib" dlcodec_missing_src
+    ~link:Emit_asm.Dynamic
+    ~env:"SA_DLCODEC_BROTLI_LIB=/nonexistent/libbrotlidec.so.1 \
+          SA_DLCODEC_ZSTD_LIB=/nonexistent/libzstd.so.1 "
+    "ok\n";
+  run_asm "dlcodec static asm lib-missing signal" dlcodec_missing_src
+    ~link:Emit_asm.Static ~env:"" "ok\n"
+
+
 (* U0/U1 dynamic link: default static output unchanged, opt-in
    --link=dynamic enters via __libc_start_main, vtable in
    .data.rel.ro (no TEXTREL), dlopen/malloc resolve to libc. *)
@@ -31499,6 +32098,81 @@ let test_inline_asm () =
      Unix.putenv "SA_NO_INLINE" "0";
      report "inline leaf asm" false (Printexc.to_string e))
 
+
+(* immediate stack_alloc inlining (komodo v_argbuf, 68606):
+   frame-fixed area splices into caller, zeroed per execution;
+   dynamic and >8KiB-total stack_alloc stay rejected *)
+let test_inline_stack_alloc () =
+  let src = prelude ^
+    "@argbuf(a: i64) -> i64:\n\
+     L_E:\n    buf = stack_alloc 64\n\
+    \    z = load buf+16 as u64\n    store buf+0, a\n\
+    \    v = load buf+0 as u64\n    r = add v, z\n\
+    \    !v\n    !z\n    !buf\n    !a\n    return r\n\
+     @dynbuf(a: i64) -> i64:\n\
+     L_E:\n    n = add a, 64\n    buf = stack_alloc n\n\
+    \    store buf+0, a\n    v = load buf+0 as u64\n\
+    \    !n\n    !buf\n    !a\n    return v\n\
+     @bigbuf(a: i64) -> i64:\n\
+     L_E:\n    buf = stack_alloc 16384\n\
+    \    store buf+0, a\n    v = load buf+0 as u64\n\
+    \    !buf\n    !a\n    return v\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    i = 0 as i64\n    sum = 0 as i64\n\
+     L_LOOP:\n\
+    \    r = call @argbuf(i)\n    sum = add sum, r\n    !r\n\
+    \    i = add i, 1\n    more = lt i, 1000\n    br more -> L_LOOP, L_DONE\n\
+     L_DONE:\n\
+    \    !more\n    !i\n    d = call @dynbuf(7)\n    sum = add sum, d\n    !d\n\
+    \    b = call @bigbuf(9)\n    sum = add sum, b\n    !b\n\
+    \    ok = eq sum, 499516\n    !sum\n\
+    \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "inline stack_alloc interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let plan = Inline_asm.prepare m in
+     report "inline stack_alloc whitelist"
+       (Inline_asm.is_inlineable plan "argbuf")
+       "argbuf not inlineable";
+     report "inline stack_alloc dynamic rejected"
+       (not (Inline_asm.is_inlineable plan "dynbuf"))
+       "dynbuf inlineable";
+     report "inline stack_alloc big rejected"
+       (not (Inline_asm.is_inlineable plan "bigbuf"))
+       "bigbuf inlineable";
+     let asm = Emit_asm.emit_asm m in
+     report "inline stack_alloc asm text"
+       (not (Util.contains asm "call sa_f_argbuf")
+        && Util.contains asm "call sa_f_dynbuf")
+       "argbuf call remains or dynbuf call gone";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_inls_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "inls.s" in
+     let opath = Filename.concat dir "inls.o" in
+     let bpath = Filename.concat dir "inls" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "inline stack_alloc asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     report "inline stack_alloc asm" false (Printexc.to_string e))
+
 let test_inline_single_call () =
   let src = prelude ^
     "@leaf(a: i64) -> i64:\n\
@@ -32086,7 +32760,15 @@ let test_unix_proc () =
        with _ -> ""
      in
      report "unix proc asm" (code = 0 && out = "ok\n")
-       (Printf.sprintf "code=%d out=[%s]" code out)
+       (Printf.sprintf "code=%d out=[%s]" code out);
+     (* atfork heap cover (komodo relay 67830): sa_unix_fork must
+        acquire the heap lock before fork (no other thread mid-alloc
+        with torn metadata in the child snapshot) and the parent
+        path must release it before any return. *)
+     report "unix fork heap atfork"
+       (Util.contains asm "sa_unix_fork:\n    call .Lsa_heap_lock_acq\n"
+        && Util.contains asm ".Lunix_fork_parent:\n    call .Lsa_heap_unlock\n")
+       "sa_unix_fork missing heap lock acquire/parent unlock"
    with e -> report "unix proc asm" false (Printexc.to_string e))
 
 
@@ -32094,6 +32776,160 @@ let test_unix_proc () =
    end, parent keeps write end as out_stdin; exec failure must
    surface as status 3 (ENOENT) on both routes, not a live handle
    to a dead 127 child. *)
+(* modstate pointer round-trip + fs handle fd derivation (sunny
+   68362): generated code stores its GC state pointer via
+   sa_modstate_set_u64 and dereferences the get result directly,
+   and derives raw fds as fs_handle - 1000000 for sa_fd calls and
+   sa_std_fs_file_seek.  Both must work on interp and ASM. *)
+let test_modstate_ptr_fs () =
+  let src = prelude ^
+    "@extern mmap(addr: i64, len: u64, prot: i64, flags: i64, fd: i64, off: i64) -> i64\n\
+     @extern sa_modstate_get_u64(key: u64) -> u64\n\
+     @extern sa_modstate_set_u64(key: u64, value: u64) -> i32\n\
+     @extern sa_std_fs_open_options(&path: ptr, path_len: u64, flags: u64, perm: u64, custom: u64, &out: ptr) -> i32\n\
+     @extern sa_std_fs_file_seek(file: u64, whence: u32, offset: i64, &out_pos: ptr) -> i64\n\
+     @extern sa_fd_write(fd: i32, &buf: ptr, len: i64) -> i64\n\
+     @extern sa_fd_read(fd: i32, &buf: ptr, len: i64) -> i64\n\
+     @extern sa_fd_close(fd: i32) -> i64\n\
+     @const FPATH = utf8:\"/tmp/ocaml_sci_ptrfs_test.txt\"\n\
+     @const FMSG = utf8:\"abc\"\n\
+     @chk(v: i64, want: i64) -> i64:\n\
+     L_E:\n\
+         ok = eq v, want\n\
+         !v\n\
+         !want\n\
+         br ok -> L_Y, L_N\n\
+     L_Y:\n\
+         !ok\n\
+         return 1\n\
+     L_N:\n\
+         !ok\n\
+         return 0\n\
+     @main() -> i32:\n\
+     L_E:\n\
+         cnt = 0 as i64\n\
+         out = alloc 8\n\
+         buf = alloc 64\n\
+         p = call @mmap(0, 4096, 3, 16418, -1, 0)\n\
+         store p+0, 111 as i64\n\
+         r = call @sa_modstate_set_u64(424242, p)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         st = call @sa_modstate_get_u64(424242)\n\
+         store st+24, 77 as i64\n\
+         v = load st+24 as i64\n\
+         c = call @chk(v, 77)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !v\n\
+         !st\n\
+         v = load p+0 as i64\n\
+         c = call @chk(v, 111)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !v\n\
+         !p\n\
+         r = call @sa_std_fs_open_options(&FPATH, 29, 14, 420, 0, &out)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         h = load out+0 as u64\n\
+         fd = sub h, 1000000\n\
+         !h\n\
+         gt = sgt fd, 2\n\
+         c = call @chk(gt, 1)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !gt\n\
+         n = call @sa_fd_write(fd, &FMSG, 3)\n\
+         c = call @chk(n, 3)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !n\n\
+         r = call @sa_std_fs_file_seek(fd, 0, 0, &out)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         v = load out+0 as i64\n\
+         c = call @chk(v, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !v\n\
+         r = call @sa_fd_close(fd)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         !fd\n\
+         r = call @sa_std_fs_open_options(&FPATH, 29, 1, 420, 0, &out)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         h = load out+0 as u64\n\
+         fd = sub h, 1000000\n\
+         !h\n\
+         n = call @sa_fd_read(fd, &buf, 64)\n\
+         c = call @chk(n, 3)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !n\n\
+         b0 = load buf+0 as u8\n\
+         c = call @chk(b0, 97)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !b0\n\
+         r = call @sa_fd_close(fd)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         !fd\n\
+         !out\n\
+         !buf\n\
+         ok = eq cnt, 13\n\
+         !cnt\n\
+         br ok -> L_Y, L_N\n\
+     L_Y:\n\
+         !ok\n\
+         call @sa_print_bytes(&OK_MSG, 3)\n\
+         return 0\n\
+     L_N:\n\
+         !ok\n\
+         call @sa_print_bytes(&ERR_MSG, 4)\n\
+         return 1\n"
+  in
+  expect_run "modstate ptr fs interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_ptrfs_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "ptrfs.s" in
+     let opath = Filename.concat dir "ptrfs.o" in
+     let bpath = Filename.concat dir "ptrfs" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "modstate ptr fs asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "modstate ptr fs asm" false (Printexc.to_string e))
+
 let test_bidi () =
   let src = prelude ^
     "@extern sa_std_process_spawn_bidi(&argv: ptr, argv_len: u64, &out_process: ptr, &out_stdin: ptr, &out_stdout: ptr, &out_stderr: ptr) -> i32\n\
@@ -33568,6 +34404,7 @@ let () =
   test_peephole ();
   test_perf_quick ();
   test_inline_asm ();
+  test_inline_stack_alloc ();
   test_inline_single_call ();
   test_inline_depth2_recursive_frame ();
   test_inline_pure_rename ();
@@ -33576,6 +34413,7 @@ let () =
   test_constprop_asm ();
   test_unix_proc ();
   test_bidi ();
+  test_modstate_ptr_fs ();
   test_ioctl ();
   test_unix_spawn ();
   test_unix_fdstat ();
@@ -33636,11 +34474,16 @@ let () =
   test_cons_heap ();
   test_arena_alloc ();
   test_interp_alloc_cap ();
+  test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();
+  test_float_bit_pattern ();
+  test_float_negzero_fptosi_u64 ();
+  test_math_pow ();
   test_stdlib_exits ();
   test_quic_loader ();
   test_quic_loopback ();
   test_http3_loopback ();
+  test_dlcodec ();
   test_dynamic_link ();
   test_quic_dynamic_loader ();
   test_quic_dynamic_loopback ();

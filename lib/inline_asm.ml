@@ -41,6 +41,7 @@ type plan = {
      komodo 33/55) overflows the 8MiB stack.  Recursive callers
      get no depth-2 and a small added budget. *)
   recursive : (string, unit) Hashtbl.t;
+  stack_bytes : (string, int) Hashtbl.t;
 }
 
 type stats = { sites : int; expanded_insts : int }
@@ -142,7 +143,7 @@ let prepare m =
                   | Some "0" -> false | _ -> true);
     fallible = (match Sys.getenv_opt "SA_INLINE_FALLIBLE" with
                 | Some "0" -> false | _ -> true);
-    recursive = recursive_funcs m }
+    recursive = recursive_funcs m; stack_bytes = Hashtbl.create 64 }
 
 let count_reject plan reason =
   if plan.counting then
@@ -181,10 +182,20 @@ let body_allowed = function
   | Fence _ | Rdtsc _ | Panic _ | Panic_msg _
   | Memcpy _ | Memset _ | Memmove _
   | Atomic_load _ | Atomic_store _ | Cmpxchg _ | Atomic_rmw _ -> true
-  (* heap/arena alloc only: stack_alloc sub rsp is reclaimed at
-     the callee epilogue, inlining it into a caller loop would
-     drift rsp monotonically *)
+  (* heap/arena alloc, plus immediate stack_alloc: since 8811 an
+     immediate stack_alloc is a frame-fixed area (zeroed per
+     execution, no rsp movement), so splicing it into the caller
+     just renames the dst and the caller frame gains that area;
+     loop reuse re-zeroes exactly like a fresh callee frame.
+     Dynamic / oversized stack_alloc still subtracts rsp and is
+     reclaimed only at the epilogue, so it stays rejected.
+     Total immediate stack bytes per callee are capped in
+     check_inlineable, and recursive callers reject stack sites
+     in expand_function (area would persist per recursion level
+     instead of being transient in the callee frame). *)
   | Alloc { stack = false; _ } -> true
+  | Alloc { stack = true; size = (Imm n | Imm_u n); _ }
+    when n > 0L && n <= 1048576L -> true
   (* Try_op/Try_bare rewritten at the site (fallible F: caller
      dst status/payload; non-fallible F: dst=status, payload
      dropped, matching the non-inlined ASM baseline where Try
@@ -208,6 +219,31 @@ let body_allowed = function
    V128 params are excluded on both layers: slots are 8 bytes, so
    the param Assign copy would truncate and the type hint would
    propagate V128 into alias-op masking. *)
+let max_inline_stack_bytes = 8192
+
+(* total frame-fixed stack area a callee would add to a caller:
+   per dst the max rounded immediate size, mirroring emit's
+   stack_areas accounting *)
+let stack_bytes_of plan (s : func_sig) =
+  match Hashtbl.find_opt plan.stack_bytes s.fname with
+  | Some n -> n
+  | None ->
+  let (lo, hi) = func_range plan.m s in
+  let areas = Hashtbl.create 8 in
+  for i = lo to hi - 1 do
+    match plan.m.insts.(i).body with
+    | Alloc { dst; size = (Imm n | Imm_u n); stack = true; _ }
+      when n > 0L && n <= 1048576L ->
+        let sz = ((Int64.to_int n + 15) / 16) * 16 in
+        (match Hashtbl.find_opt areas dst with
+         | Some old when old >= sz -> ()
+         | _ -> Hashtbl.replace areas dst sz)
+    | _ -> ()
+  done;
+  let total = Hashtbl.fold (fun _ sz acc -> acc + sz) areas 0 in
+  Hashtbl.replace plan.stack_bytes s.fname total;
+  total
+
 let rec check_inlineable plan (s : func_sig) =
   let reject r = (None, Some r) in
   if s.fkind <> Normal then reject "sig_kind"
@@ -284,6 +320,8 @@ let rec check_inlineable plan (s : func_sig) =
     in
     match bad with
     | Some r -> reject r
+    | None when stack_bytes_of plan s > max_inline_stack_bytes ->
+        reject "stack_bytes_gt"
     | None ->
         if !count > plan.max_body then reject (if !count <= 128 then "body_65_128" else if !count <= 256 then "body_129_256" else "body_gt256")
         else
@@ -405,7 +443,8 @@ and is_inlineable plan name = fst (inlineable plan name) <> None
 let expand_function plan (caller : func_sig) =
   let m = plan.m in
   let (lo, hi) = func_range m caller in
-  let orig = Array.sub m.insts lo (hi - lo) in
+  (* range view into m.insts: no per-function Array.sub copy;
+     sites = 0 returns the view, expansion materialises [out] *)
   (* caller label prefixes, to keep renamed labels collision-free.
      Lazy: most functions expand nothing (leaf helpers are the
      inline targets, not callers of inlineable code), and building
@@ -414,9 +453,9 @@ let expand_function plan (caller : func_sig) =
   let caller_inl_prefixes =
     lazy
       (let prefixes = Hashtbl.create 16 in
-       Array.iter
-         (fun inst ->
-            match inst.body with
+       for i = lo to hi - 1 do
+         let inst = m.insts.(i) in
+         (match inst.body with
             | Label l ->
                 let n = String.length l in
                 if n > 4 && String.sub l 0 3 = "inl" then begin
@@ -430,7 +469,7 @@ let expand_function plan (caller : func_sig) =
                     | None -> ()
                 end
             | _ -> ())
-         orig;
+       done;
        prefixes)
   in
   let out = ref [] in
@@ -445,6 +484,7 @@ let expand_function plan (caller : func_sig) =
   let est_cost (g : func_sig) =
     let (glo, ghi) = func_range m g in
     (ghi - glo) + List.length g.params + 8
+    + stack_bytes_of plan g / 64
   in
   let rec splice ~depth ~chain inst dst callee args has_try =
            incr sites;
@@ -538,8 +578,8 @@ let expand_function plan (caller : func_sig) =
                | Load { dst; base; offset; ty; is_take } ->
                    Some (Load { dst = rn dst; base = rn base; offset; ty;
                                 is_take })
-               | Store { base; offset; value; ty } ->
-                   Some (Store { base = rn base; offset; value = rv value; ty })
+               | Store { base; offset; value; ty; move } ->
+                   Some (Store { base = rn base; offset; value = rv value; ty; move })
                | Ptr_add { dst; base; off } ->
                    Some (Ptr_add { dst = rn dst; base = rn base; off = rv off })
                | Borrow { dst; src; mut } ->
@@ -709,9 +749,9 @@ let expand_function plan (caller : func_sig) =
                | Atomic_load { dst; base; offset; ty; ordering } ->
                    Some (Atomic_load { dst = rn dst; base = rn base;
                                        offset; ty; ordering })
-               | Atomic_store { base; offset; value; ordering; ty } ->
+               | Atomic_store { base; offset; value; ordering; ty; move } ->
                    Some (Atomic_store { base = rn base; offset;
-                                        value = rv value; ordering; ty })
+                                        value = rv value; ordering; ty; move })
                | Cmpxchg { dst; ok; base; offset; expected; new_value;
                            ty; succ_ordering; fail_ordering } ->
                    Some (Cmpxchg { dst = rn dst; ok = Option.map rn ok;
@@ -747,8 +787,8 @@ let expand_function plan (caller : func_sig) =
             | _ -> ())
   in
   let started = ref false in
-  Array.iteri
-    (fun idx inst ->
+  for idx = lo to hi - 1 do
+    let inst = m.insts.(idx) in
        let expanded =
          match inst.body with
          | Call { dst; func; args } ->
@@ -764,6 +804,10 @@ let expand_function plan (caller : func_sig) =
                        || List.mem caller.fname inners
                     then begin
                       count_reject plan "site_self"; None
+                    end else if caller_recursive
+                                && stack_bytes_of plan callee > 0
+                    then begin
+                      count_reject plan "site_stack_recursive"; None
                     end else if List.length args
                                 <> List.length callee.params
                     then begin
@@ -826,19 +870,21 @@ let expand_function plan (caller : func_sig) =
                     None)
          | _ -> None
        in
-       match expanded with
+       (match expanded with
        | None -> if !started then push inst
        | Some (dst, callee, args, has_try) ->
            if not !started then begin
              (* first expansion: materialize the untouched prefix *)
-             for j = 0 to idx - 1 do push orig.(j) done;
+             for j = lo to idx - 1 do push m.insts.(j) done;
              started := true
            end;
            splice ~depth:1 ~chain:[caller.fname] inst dst callee
              args has_try)
-    orig;
-  if !sites = 0 then (orig, [], { sites = 0; expanded_insts = 0 })
+  done;
+  if !sites = 0 then
+    (m.insts, lo, hi, [], { sites = 0; expanded_insts = 0 })
   else
-    (Array.of_list (List.rev !out), List.rev !hints,
+    let a = Array.of_list (List.rev !out) in
+    (a, 0, Array.length a, List.rev !hints,
      { sites = !sites; expanded_insts = !added })
 
