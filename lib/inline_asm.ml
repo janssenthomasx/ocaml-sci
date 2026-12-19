@@ -41,6 +41,7 @@ type plan = {
      komodo 33/55) overflows the 8MiB stack.  Recursive callers
      get no depth-2 and a small added budget. *)
   recursive : (string, unit) Hashtbl.t;
+  stack_bytes : (string, int) Hashtbl.t;
 }
 
 type stats = { sites : int; expanded_insts : int }
@@ -142,7 +143,7 @@ let prepare m =
                   | Some "0" -> false | _ -> true);
     fallible = (match Sys.getenv_opt "SA_INLINE_FALLIBLE" with
                 | Some "0" -> false | _ -> true);
-    recursive = recursive_funcs m }
+    recursive = recursive_funcs m; stack_bytes = Hashtbl.create 64 }
 
 let count_reject plan reason =
   if plan.counting then
@@ -181,10 +182,20 @@ let body_allowed = function
   | Fence _ | Rdtsc _ | Panic _ | Panic_msg _
   | Memcpy _ | Memset _ | Memmove _
   | Atomic_load _ | Atomic_store _ | Cmpxchg _ | Atomic_rmw _ -> true
-  (* heap/arena alloc only: stack_alloc sub rsp is reclaimed at
-     the callee epilogue, inlining it into a caller loop would
-     drift rsp monotonically *)
+  (* heap/arena alloc, plus immediate stack_alloc: since 8811 an
+     immediate stack_alloc is a frame-fixed area (zeroed per
+     execution, no rsp movement), so splicing it into the caller
+     just renames the dst and the caller frame gains that area;
+     loop reuse re-zeroes exactly like a fresh callee frame.
+     Dynamic / oversized stack_alloc still subtracts rsp and is
+     reclaimed only at the epilogue, so it stays rejected.
+     Total immediate stack bytes per callee are capped in
+     check_inlineable, and recursive callers reject stack sites
+     in expand_function (area would persist per recursion level
+     instead of being transient in the callee frame). *)
   | Alloc { stack = false; _ } -> true
+  | Alloc { stack = true; size = (Imm n | Imm_u n); _ }
+    when n > 0L && n <= 1048576L -> true
   (* Try_op/Try_bare rewritten at the site (fallible F: caller
      dst status/payload; non-fallible F: dst=status, payload
      dropped, matching the non-inlined ASM baseline where Try
@@ -208,6 +219,31 @@ let body_allowed = function
    V128 params are excluded on both layers: slots are 8 bytes, so
    the param Assign copy would truncate and the type hint would
    propagate V128 into alias-op masking. *)
+let max_inline_stack_bytes = 8192
+
+(* total frame-fixed stack area a callee would add to a caller:
+   per dst the max rounded immediate size, mirroring emit's
+   stack_areas accounting *)
+let stack_bytes_of plan (s : func_sig) =
+  match Hashtbl.find_opt plan.stack_bytes s.fname with
+  | Some n -> n
+  | None ->
+  let (lo, hi) = func_range plan.m s in
+  let areas = Hashtbl.create 8 in
+  for i = lo to hi - 1 do
+    match plan.m.insts.(i).body with
+    | Alloc { dst; size = (Imm n | Imm_u n); stack = true; _ }
+      when n > 0L && n <= 1048576L ->
+        let sz = ((Int64.to_int n + 15) / 16) * 16 in
+        (match Hashtbl.find_opt areas dst with
+         | Some old when old >= sz -> ()
+         | _ -> Hashtbl.replace areas dst sz)
+    | _ -> ()
+  done;
+  let total = Hashtbl.fold (fun _ sz acc -> acc + sz) areas 0 in
+  Hashtbl.replace plan.stack_bytes s.fname total;
+  total
+
 let rec check_inlineable plan (s : func_sig) =
   let reject r = (None, Some r) in
   if s.fkind <> Normal then reject "sig_kind"
@@ -284,6 +320,8 @@ let rec check_inlineable plan (s : func_sig) =
     in
     match bad with
     | Some r -> reject r
+    | None when stack_bytes_of plan s > max_inline_stack_bytes ->
+        reject "stack_bytes_gt"
     | None ->
         if !count > plan.max_body then reject (if !count <= 128 then "body_65_128" else if !count <= 256 then "body_129_256" else "body_gt256")
         else
@@ -446,6 +484,7 @@ let expand_function plan (caller : func_sig) =
   let est_cost (g : func_sig) =
     let (glo, ghi) = func_range m g in
     (ghi - glo) + List.length g.params + 8
+    + stack_bytes_of plan g / 64
   in
   let rec splice ~depth ~chain inst dst callee args has_try =
            incr sites;
@@ -765,6 +804,10 @@ let expand_function plan (caller : func_sig) =
                        || List.mem caller.fname inners
                     then begin
                       count_reject plan "site_self"; None
+                    end else if caller_recursive
+                                && stack_bytes_of plan callee > 0
+                    then begin
+                      count_reject plan "site_stack_recursive"; None
                     end else if List.length args
                                 <> List.length callee.params
                     then begin

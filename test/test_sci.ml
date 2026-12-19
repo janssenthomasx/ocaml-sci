@@ -31794,6 +31794,81 @@ let test_inline_asm () =
      Unix.putenv "SA_NO_INLINE" "0";
      report "inline leaf asm" false (Printexc.to_string e))
 
+
+(* immediate stack_alloc inlining (komodo v_argbuf, 68606):
+   frame-fixed area splices into caller, zeroed per execution;
+   dynamic and >8KiB-total stack_alloc stay rejected *)
+let test_inline_stack_alloc () =
+  let src = prelude ^
+    "@argbuf(a: i64) -> i64:\n\
+     L_E:\n    buf = stack_alloc 64\n\
+    \    z = load buf+16 as u64\n    store buf+0, a\n\
+    \    v = load buf+0 as u64\n    r = add v, z\n\
+    \    !v\n    !z\n    !buf\n    !a\n    return r\n\
+     @dynbuf(a: i64) -> i64:\n\
+     L_E:\n    n = add a, 64\n    buf = stack_alloc n\n\
+    \    store buf+0, a\n    v = load buf+0 as u64\n\
+    \    !n\n    !buf\n    !a\n    return v\n\
+     @bigbuf(a: i64) -> i64:\n\
+     L_E:\n    buf = stack_alloc 16384\n\
+    \    store buf+0, a\n    v = load buf+0 as u64\n\
+    \    !buf\n    !a\n    return v\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    i = 0 as i64\n    sum = 0 as i64\n\
+     L_LOOP:\n\
+    \    r = call @argbuf(i)\n    sum = add sum, r\n    !r\n\
+    \    i = add i, 1\n    more = lt i, 1000\n    br more -> L_LOOP, L_DONE\n\
+     L_DONE:\n\
+    \    !more\n    !i\n    d = call @dynbuf(7)\n    sum = add sum, d\n    !d\n\
+    \    b = call @bigbuf(9)\n    sum = add sum, b\n    !b\n\
+    \    ok = eq sum, 499516\n    !sum\n\
+    \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "inline stack_alloc interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let plan = Inline_asm.prepare m in
+     report "inline stack_alloc whitelist"
+       (Inline_asm.is_inlineable plan "argbuf")
+       "argbuf not inlineable";
+     report "inline stack_alloc dynamic rejected"
+       (not (Inline_asm.is_inlineable plan "dynbuf"))
+       "dynbuf inlineable";
+     report "inline stack_alloc big rejected"
+       (not (Inline_asm.is_inlineable plan "bigbuf"))
+       "bigbuf inlineable";
+     let asm = Emit_asm.emit_asm m in
+     report "inline stack_alloc asm text"
+       (not (Util.contains asm "call sa_f_argbuf")
+        && Util.contains asm "call sa_f_dynbuf")
+       "argbuf call remains or dynbuf call gone";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_inls_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "inls.s" in
+     let opath = Filename.concat dir "inls.o" in
+     let bpath = Filename.concat dir "inls" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "inline stack_alloc asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     report "inline stack_alloc asm" false (Printexc.to_string e))
+
 let test_inline_single_call () =
   let src = prelude ^
     "@leaf(a: i64) -> i64:\n\
@@ -34025,6 +34100,7 @@ let () =
   test_peephole ();
   test_perf_quick ();
   test_inline_asm ();
+  test_inline_stack_alloc ();
   test_inline_single_call ();
   test_inline_depth2_recursive_frame ();
   test_inline_pure_rename ();
