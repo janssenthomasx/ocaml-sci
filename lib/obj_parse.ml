@@ -16,7 +16,8 @@
    boundaries, [rbp+0] needing disp8=0 and [rsp] needing SIB are
    encoder concerns; normalising here would lose them). *)
 
-type reg = { rname : string; rwidth : int (* bits; 128 = xmm *) }
+type reg = { rname : string; rwidth : int (* bits; 128 = xmm *);
+             rindex : int (* architectural index 0..15; st(i) = i *) }
 
 type mem = {
   mwidth : int; (* operand size bits from ptr qualifier, 0 = none *)
@@ -67,7 +68,10 @@ let fallback line text why = raise (Fallback { fb_line = line; fb_text = text; f
 let reg_table : (string, reg) Hashtbl.t =
   let t = Hashtbl.create 96 in
   let add width names =
-    List.iter (fun n -> Hashtbl.replace t n { rname = n; rwidth = width }) names
+    (* each width list is in architectural index order *)
+    List.iteri
+      (fun i n -> Hashtbl.replace t n { rname = n; rwidth = width; rindex = i })
+      names
   in
   add 64 [ "rax"; "rcx"; "rdx"; "rbx"; "rsp"; "rbp"; "rsi"; "rdi";
            "r8"; "r9"; "r10"; "r11"; "r12"; "r13"; "r14"; "r15" ];
@@ -268,7 +272,8 @@ let parse_operand ~line ~text s =
     fallback line text "ptr qualifier on non-mem operand"
   else if String.length s = 5 && String.sub s 0 3 = "st("
           && s.[3] >= '0' && s.[3] <= '7' && s.[4] = ')' then
-    Reg { rname = "st" ^ String.make 1 s.[3]; rwidth = 80 }
+    Reg { rname = "st" ^ String.make 1 s.[3]; rwidth = 80;
+          rindex = Char.code s.[3] - Char.code '0' }
   else
     match find_reg s with
     | Some r -> Reg r
@@ -775,7 +780,8 @@ let parse_operand_slice src lo0 hi0 : operand =
   else if hi - lo = 5 && src.[lo] = 's' && src.[lo + 1] = 't'
           && src.[lo + 2] = '(' && src.[lo + 3] >= '0'
           && src.[lo + 3] <= '7' && src.[lo + 4] = ')' then
-    Reg { rname = "st" ^ String.make 1 src.[lo + 3]; rwidth = 80 }
+    Reg { rname = "st" ^ String.make 1 src.[lo + 3]; rwidth = 80;
+          rindex = Char.code src.[lo + 3] - Char.code '0' }
   else
     match slice_table_find reg_slice_table src lo hi with
     | Some r -> Reg r
