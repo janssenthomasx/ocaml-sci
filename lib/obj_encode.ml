@@ -604,18 +604,31 @@ let encode_inst st mnem prefix ops =
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src ] when not (is_xmm d) ->
            let sw = operand_width src in
-           if sw <> 8 && sw <> 16 then
-             fail "%s source width %d" mnem sw;
-           if d.rwidth <= sw then fail "%s dest not wider than source" mnem;
-           let opcode =
-             match (mnem, sw) with
-             | "movzx", 8 -> 0xb6 | "movzx", _ -> 0xb7
-             | _, 8 -> 0xbe | _, _ -> 0xbf
-           in
-           emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
-             ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
-             ~opcode:[ 0x0f; opcode ] ~rm:src ~imm_n:0 ~imm_v:0L
-             ~force_rex:(reg_needs_rex d)
+           (* movsx with a 32-bit source is the movsxd encoding
+              (63 /r, REX.W iff dest is 64-bit); GNU as accepts
+              both spellings, e.g. the Unix stat runtime block
+              movsx rax, dword ptr [rax+24].  movzx 32-bit is
+              rejected by as, so it still falls back. *)
+           if mnem = "movsx" && sw = 32 then begin
+             if d.rwidth <> 64 && d.rwidth <> 32 then
+               fail "movsx dest width %d for 32-bit source" d.rwidth;
+             emit_rm st ~legacy ~w:(width_w d.rwidth)
+               ~reg_idx:(reg_index d) ~opcode:[ 0x63 ] ~rm:src
+               ~imm_n:0 ~imm_v:0L ~force_rex:false
+           end else begin
+             if sw <> 8 && sw <> 16 then
+               fail "%s source width %d" mnem sw;
+             if d.rwidth <= sw then fail "%s dest not wider than source" mnem;
+             let opcode =
+               match (mnem, sw) with
+               | "movzx", 8 -> 0xb6 | "movzx", _ -> 0xb7
+               | _, 8 -> 0xbe | _, _ -> 0xbf
+             in
+             emit_rm st ~legacy:(legacy @ width_legacy d.rwidth)
+               ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
+               ~opcode:[ 0x0f; opcode ] ~rm:src ~imm_n:0 ~imm_v:0L
+               ~force_rex:(reg_needs_rex d)
+           end
        | _ -> fail "unsupported %s shape" mnem)
   | "movsxd" ->
       (match ops with

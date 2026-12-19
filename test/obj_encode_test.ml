@@ -121,6 +121,37 @@ let () =
   check "long unknown mnemonic bucket bounded"
     (bucket (hdr ^ "    vaddpdxxxxxxxxxxxxxxxxxxxxxxxxxxxx ymm0\n")
      = "parse/unknown_mnemonic/other");
+  (* movsx 32-bit source = movsxd encoding (komodo relay 66621:
+     Unix stat runtime block); movzx 32-bit and unsized movsx
+     are rejected by as and must fall back *)
+  let contains hay needle =
+    let hl = String.length hay and nl = String.length needle in
+    let rec go i = i + nl <= hl && (String.sub hay i nl = needle || go (i + 1)) in
+    go 0
+  in
+  let encoded_bytes src =
+    match Obj_encode.encode_string src with Ok b -> b | Error _ -> ""
+  in
+  check "movsx r64, dword ptr encodes as movsxd"
+    (contains
+       (encoded_bytes (hdr ^ "    movsx rax, dword ptr [rax+24]\n    ret\n"))
+       "\x48\x63\x40\x18");
+  check "movsx r32, dword ptr encodes as movsxd"
+    (contains
+       (encoded_bytes (hdr ^ "    movsx eax, dword ptr [rax+24]\n    ret\n"))
+       "\x63\x40\x18");
+  check "movsx r8, dword ptr [r9+24] rex bits"
+    (contains
+       (encoded_bytes (hdr ^ "    movsx r8, dword ptr [r9+24]\n    ret\n"))
+       "\x4d\x63\x41\x18");
+  check "movsx r64, r32 encodes as movsxd"
+    (contains
+       (encoded_bytes (hdr ^ "    movsx rax, eax\n    ret\n"))
+       "\x48\x63\xc0");
+  check "movzx 32-bit source falls back"
+    (not (encodes (hdr ^ "    movzx rax, dword ptr [rax+24]\n    ret\n")));
+  check "movsx unsized mem falls back"
+    (not (encodes (hdr ^ "    movsx rax, [rax+24]\n    ret\n")));
   check "scale overflow falls back not crash"
     (not (encodes (hdr ^ "    mov rax, [rbx + rcx*99999999999999999999] # x\n    ret\n")));
   if !failures > 0 then begin
