@@ -175,8 +175,9 @@ let def_of_body = function
    folded Op operands, Br/Br_null folded to Jmp), so a caller
    that counted uses on the pre-transform body can decrement
    instead of rescanning the transformed body. *)
-let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets insts =
-  if not (enabled ()) then
+let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
+    ?(enabled = enabled ()) insts =
+  if not enabled then
     (insts, { folded = 0; replaced = 0; branches = 0 }, [], [])
   else begin
     let n = Array.length insts in

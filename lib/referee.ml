@@ -33,7 +33,11 @@ module IntSet = Set.Make (struct
   let compare = compare
 end)
 
-let prof_on () = Sys.getenv_opt "SA_PROFILE" <> None
+(* SA_PROFILE read once per verify (below), not per clone/join/
+   block: getenv in those hot paths cost a libc env scan each.
+   Toggling between verify calls still takes effect. *)
+let prof_cached = ref false
+let prof_on () = !prof_cached
 let tm_clone = ref 0.0
 let tm_join = ref 0.0
 let tm_process = ref 0.0
@@ -48,7 +52,10 @@ let stat_blocks = ref 0
 let stat_join_fast = ref 0
 let stat_join_merge_rows = ref 0
 let stat_join_changed = ref 0
-(* rows whose merged mask differs from the a-side mask (absent=0):
+(* rows that triggered mask_changed during join (not strictly
+   merged-mask <> a-side: the locked<-active branch keeps the
+   a-side row yet must re-enqueue to merge side tables, so it
+   counts; flags-only / mb=0 / ephemeral-flag rows do not):
    the dirty set a future join-pruning pass would have to touch,
    vs join_merge_rows rows merely visited (SA_PROFILE gate) *)
 let stat_join_diff_rows = ref 0

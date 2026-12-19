@@ -855,7 +855,7 @@ let collect_regs_in_inst add inst =
   | Va_op { operands; _ } -> List.iter add operands
   | Fence _ | Jmp _ | Early_return | Label _ | Native _ -> ()
 
-let emit_function ~link ~mode ~inline_plan m fsig texts buf =
+let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
   let (insts, ty_hints) =
     match inline_plan with
     | Some plan ->
@@ -1106,7 +1106,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
   let (insts, _cp_stats, removed_uses, removed_br_uses) =
     Constprop_asm.transform ~params:fsig.params
       ~return_fallible:fsig.return_fallible ~ty_of_reg
-      ~defs ~targets:jump_targets insts
+      ~defs ~targets:jump_targets ~enabled:constprop insts
   in
   (* F4 Release provenance: reg defined exactly once, by heap Alloc,
      and not a param -> Release frees; borrow/scalar/stack/assign
@@ -136016,6 +136016,10 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
     match Sys.getenv_opt "SA_PROFILE" with
     | None | Some "" -> false | Some _ -> true
   in
+  (* SA_NO_CONSTPROP read once per module, not per function
+     (komodo ships with it set: the per-function getenv was the
+     whole constprop cost there) *)
+  let constprop = Constprop_asm.enabled () in
   let pt0 = if prof then Unix.gettimeofday () else 0.0 in
   let pt_builtins = ref pt0 in
   let pt_funcs = ref pt0 in
@@ -136077,7 +136081,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
          if has_body fsig
             && not (mode = Object && fsig.fkind = Test_func)
          then begin
-           emit_function ~link ~mode ~inline_plan m fsig texts buf;
+           emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf;
            if mode = Object && fsig.fkind <> Test_func then begin
              (* bare-name alias: extern call sites use the bare name,
                 definitions are sa_f_<name> (komodo 63146 point 3);
