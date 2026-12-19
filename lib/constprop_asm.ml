@@ -168,7 +168,7 @@ let def_of_body = function
   | Call { dst = Some d; _ } | Call_indirect { dst = Some d; _ } -> [ d ]
   | _ -> []
 
-(* [defs]/[targets] may be supplied by the caller when its own
+(* [single]/[targets] may be supplied by the caller when its own
    prescan already computed them (emit_function fuses the walks);
    they are only read here.  The result also lists value uses and
    Br-cond uses this pass removed (Reg operand replaced by Imm,
@@ -178,15 +178,15 @@ let def_of_body = function
 (* [insts] is a range view [lo, hi): unchanged returns the view
    as-is; first changed body materialises Array.sub of the range
    (never writes the shared module array) and returns it 0-based. *)
-let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
+let transform ~params ~return_fallible ~ty_of_reg ?single ?targets
     ?(enabled = enabled ()) insts lo hi =
   if not enabled then
     (insts, lo, hi, { folded = 0; replaced = 0; branches = 0 }, [], [])
   else begin
     let n = hi - lo in
-    let (defs, targets) =
-      match (defs, targets) with
-      | Some d, Some t -> (d, t)
+    let (single, targets) =
+      match (single, targets) with
+      | Some f, Some t -> (f, t)
       | _ ->
           let defs : (string, int ref) Hashtbl.t = Hashtbl.create 32 in
           let bump r =
@@ -209,10 +209,10 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
                    Hashtbl.replace targets notnull_label ()
                | _ -> ())
           done;
-          (defs, targets)
-    in
-    let single r =
-      match Hashtbl.find_opt defs r with Some c -> !c = 1 | None -> false
+          ( (fun r ->
+               match Hashtbl.find_opt defs r with
+               | Some c -> !c = 1 | None -> false),
+            targets )
     in
     let removed_uses : string list ref = ref [] in
     let removed_br_uses : string list ref = ref [] in

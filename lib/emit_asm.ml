@@ -97,10 +97,26 @@ let escape_ascii s =
     s;
   Buffer.contents b
 
+(* One fused per-register record (compile perf): slot string,
+   inferred type, definition / value-use / Br-cond counts and the
+   inline type-hint flag used to live in five parallel hash tables
+   (slot_strs, reg_ty, defs, value_uses, br_uses, hinted), each
+   prescan occurrence paying a probe per table.  [slot] is the
+   empty string until the register is collected (type hints create
+   the record before the body without occupying a slot). *)
+type reg_info = {
+  mutable slot : string;
+  mutable ty : prim_type;
+  mutable defs : int;
+  mutable uses : int;
+  mutable br_uses : int;
+  mutable hinted : bool;
+}
+
 type fnctx = {
   buf : Buffer.t;
   fsig : func_sig;
-  reg_ty : (string, prim_type) Hashtbl.t;
+  reg_info : (string, reg_info) Hashtbl.t;
   texts : (string, string) Hashtbl.t;
   mutable fallible_regs : (string, bool) Hashtbl.t;
   mutable tmp_counter : int;
@@ -114,7 +130,6 @@ type fnctx = {
   (* precomputed "[rbp<off>]" per slot and sanitized label prefix:
      slot/label strings are built once per function instead of per
      instruction (compile-time hot path) *)
-  slot_strs : (string, string) Hashtbl.t;
   label_prefix : string;
   ret_label_str : string;
   (* digit scratch for add_int: filled and copied into buf
@@ -241,9 +256,9 @@ let emit_imm_sfx ctx prefix n suffix =
   Buffer.add_char ctx.buf '\n'
 
 let slot_op ctx name =
-  match Hashtbl.find_opt ctx.slot_strs name with
-  | Some s -> s
-  | None ->
+  match Hashtbl.find_opt ctx.reg_info name with
+  | Some info when info.slot <> "" -> info.slot
+  | _ ->
       (* should not happen after the collection pass *)
       emit2 ctx "    # WARNING: unallocated slot for " (name);
       "[rbp0]"
@@ -467,7 +482,8 @@ let emit_op ctx dst op a b c target_ty =
   let lhs_ty =
     match a with
     | Reg r ->
-        (match Hashtbl.find_opt ctx.reg_ty r with Some t -> t | None -> I64)
+        (match Hashtbl.find_opt ctx.reg_info r with
+         | Some info -> info.ty | None -> I64)
     | Float_lit _ -> F64
     | Const_ref _ | Text_lit _ -> Ptr
     | Imm _ | Imm_u _ -> I64
@@ -1026,21 +1042,29 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      fallible status candidates, and reg_ty inference in original
      instruction order.  Status slots are allocated after the pass,
      in candidate order, so they still follow every ordinary
-     register.  slot_strs doubles as the seen set; the old seen /
+     register.  reg_info doubles as the seen set; the old seen /
      regs / slots tables and two extra walks are gone. *)
-  let slot_strs : (string, string) Hashtbl.t =
+  let reg_info : (string, reg_info) Hashtbl.t =
     Hashtbl.create (max 64 (min 8192 n_insts))
+  in
+  let info_of name =
+    match Hashtbl.find_opt reg_info name with
+    | Some info -> info
+    | None ->
+        let info =
+          { slot = ""; ty = I64; defs = 0; uses = 0; br_uses = 0;
+            hinted = false }
+        in
+        Hashtbl.replace reg_info name info;
+        info
   in
   let next_slot = ref 0 in
   let alloc_slot name =
-    if not (Hashtbl.mem slot_strs name) then begin
+    let info = info_of name in
+    if info.slot = "" then begin
       next_slot := !next_slot + 8;
-      Hashtbl.replace slot_strs name
-        ("[rbp" ^ string_of_int (- !next_slot) ^ "]")
+      info.slot <- "[rbp" ^ string_of_int (- !next_slot) ^ "]"
     end
-  in
-  let reg_ty : (string, prim_type) Hashtbl.t =
-    Hashtbl.create (max 32 (min 8192 (n_insts / 4)))
   in
   (* lazy: most functions have no fallible call *)
   let fallible_payload : (string, prim_type) Hashtbl.t option ref = ref None in
@@ -1049,9 +1073,10 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     | Some t -> t
     | None -> let t = Hashtbl.create 8 in fallible_payload := Some t; t
   in
-  let set_ty n t = Hashtbl.replace reg_ty n t in
+  let set_ty n t = (info_of n).ty <- t in
   let ty_of_reg n =
-    match Hashtbl.find_opt reg_ty n with Some t -> t | None -> I64
+    match Hashtbl.find_opt reg_info n with
+    | Some info -> info.ty | None -> I64
   in
   let value_ty_of = function
     | Reg r -> ty_of_reg r
@@ -1063,26 +1088,17 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      alloc candidates and jump targets are collected in the same
      fused prescan (compile perf): previously a second walk after
      constprop plus constprop's own defs/targets walk.  Counts are
-     int ref cells (one hash lookup per bump).  Uses are counted
+     fields of the fused reg_info record.  Uses are counted
      on the pre-constprop body; constprop reports the uses it
      removed and they are decremented below, so the peephole
      sets are exactly the post-constprop ones.  A Br cond counts
      only via br_uses: cmp+br fusion leaves the slot unwritten,
      so a second Br would read an uninitialized slot
      (string_of_int neg-flag bug, 2026-12-18). *)
-  let defs : (string, int ref) Hashtbl.t =
-    Hashtbl.create (max 32 (min 8192 n_insts)) in
-  let value_uses : (string, int ref) Hashtbl.t =
-    Hashtbl.create (max 32 (min 8192 n_insts)) in
-  let br_uses : (string, int ref) Hashtbl.t = Hashtbl.create 32 in
-  let bump tbl r =
-    match Hashtbl.find_opt tbl r with
-    | Some c -> incr c
-    | None -> Hashtbl.replace tbl r (ref 1)
-  in
-  let bump_def r = bump defs r in
-  let use r = bump value_uses r in
+  let bump_def r = let i = info_of r in i.defs <- i.defs + 1 in
+  let use r = let i = info_of r in i.uses <- i.uses + 1 in
   let usev = function Reg r -> use r | _ -> () in
+  let bump_br r = let i = info_of r in i.br_uses <- i.br_uses + 1 in
   let alloc_dsts = ref [] in
   (* 8811: immediate stack_alloc areas are frame-fixed slots,
      reused every execution (loop iterations included) and
@@ -1104,15 +1120,11 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     (fun prm -> alloc_slot prm.pname; set_ty prm.pname prm.pty;
        bump_def prm.pname)
     fsig.params;
-  (* lazy: only inline-expanded callers carry type hints *)
-  let hinted : (string, unit) Hashtbl.t option =
-    match ty_hints with
-    | [] -> None
-    | _ ->
-        let t = Hashtbl.create 8 in
-        List.iter (fun (n, ty) -> set_ty n ty; Hashtbl.replace t n ()) ty_hints;
-        Some t
-  in
+  (* only inline-expanded callers carry type hints; the record is
+     created without a slot, collection allocates it in body order *)
+  List.iter
+    (fun (n, ty) -> let i = info_of n in i.ty <- ty; i.hinted <- true)
+    ty_hints;
   let status_cands = ref [] in
   (* Per-function callee/const caches (compile perf): prescan type
      inference and the emit loop each resolved every call site
@@ -1234,7 +1246,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      | Memset { dst; val_byte; n; _ } -> usev dst; usev val_byte; usev n
      | Va_op { operands; _ } -> List.iter use operands
      | Br { cond; then_label; else_label } ->
-         bump br_uses cond;
+         bump_br cond;
          mark_target then_label;
          mark_target else_label
      | Jmp l -> mark_target l
@@ -1252,8 +1264,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     | Borrow { dst; src; _ } ->
         set_ty dst (if const_label_opt src <> None then Ptr else ty_of_reg src)
     | Assign { dst; src } ->
-        if (match hinted with
-            | None -> true | Some t -> not (Hashtbl.mem t dst))
+        if not (info_of dst).hinted
         then set_ty dst (value_ty_of src)
     | Op { dst; op; a; target_ty; _ } ->
         let rt =
@@ -1313,7 +1324,10 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
   let (insts, lo, hi, _cp_stats, removed_uses, removed_br_uses) =
     Constprop_asm.transform ~params:fsig.params
       ~return_fallible:fsig.return_fallible ~ty_of_reg
-      ~defs ~targets:jump_targets ~enabled:constprop insts lo hi
+      ~single:(fun r ->
+        match Hashtbl.find_opt reg_info r with
+        | Some i -> i.defs = 1 | None -> false)
+      ~targets:jump_targets ~enabled:constprop insts lo hi
   in
   (* F4 Release provenance: reg defined exactly once, by heap Alloc,
      and not a param -> Release frees; borrow/scalar/stack/assign
@@ -1327,13 +1341,16 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      Constprop preserves Alloc/Load/Store shapes and never
      substitutes a pointer register, so the post-constprop body
      is the right input here. *)
-  let decr tbl r =
-    match Hashtbl.find_opt tbl r with
-    | Some c -> decr c
-    | None -> ()
-  in
-  List.iter (decr value_uses) removed_uses;
-  List.iter (decr br_uses) removed_br_uses;
+  List.iter
+    (fun r ->
+       match Hashtbl.find_opt reg_info r with
+       | Some i -> i.uses <- i.uses - 1 | None -> ())
+    removed_uses;
+  List.iter
+    (fun r ->
+       match Hashtbl.find_opt reg_info r with
+       | Some i -> i.br_uses <- i.br_uses - 1 | None -> ())
+    removed_br_uses;
   (* lazy: functions without heap alloc never build the set *)
   let is_alloc_root =
     match !alloc_dsts with
@@ -1342,20 +1359,21 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
         let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
         List.iter
           (fun dst ->
-             match Hashtbl.find_opt defs dst with
-             | Some c when !c = 1 -> Hashtbl.replace alloc_roots dst ()
+             match Hashtbl.find_opt reg_info dst with
+             | Some i when i.defs = 1 ->
+                 Hashtbl.replace alloc_roots dst ()
              | _ -> ())
           dsts;
         Release_prov.extend
           ~single:(fun r ->
-            match Hashtbl.find_opt defs r with
-            | Some c -> !c = 1
+            match Hashtbl.find_opt reg_info r with
+            | Some i -> i.defs = 1
             | None -> false)
           ~roots:alloc_roots insts lo hi;
         (fun r -> Hashtbl.mem alloc_roots r)
   in
   let ctx =
-    { buf; fsig; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; slot_strs; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
+    { buf; fsig; reg_info; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
   in
   (* same value as fn_label fsig, reusing the sanitized name
      already computed for label_prefix *)
@@ -1422,10 +1440,9 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
       match inst.body with
       | Op { dst; op; a; b = Some bv; _ }
         when is_int_compare op
-             && (match Hashtbl.find_opt value_uses dst with
-                 | Some c -> !c = 0 | None -> true)
-             && (match Hashtbl.find_opt br_uses dst with
-                 | Some c -> !c = 1 | None -> false) ->
+             && (match Hashtbl.find_opt reg_info dst with
+                 | Some i -> i.uses = 0 && i.br_uses = 1
+                 | None -> false) ->
           let rec scan j =
             if j < hi then
               match insts.(j).body with
