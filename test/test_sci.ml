@@ -20865,7 +20865,7 @@ let test_float_bit_pattern () =
       "@extern sa_math_sqrt(x: f64) -> f64\n\
        @main() -> i32:\n\
        L_E:\n\
-       \    slot = alloc 8\n\
+       \    slot = alloc 16\n\
        \    store slot+0, 4611686018427387904 as i64\n\
        \    x = load slot+0 as i64\n\
        \    y = fmul x, x\n\
@@ -20887,9 +20887,17 @@ let test_float_bit_pattern () =
        \    s = add s, e5\n\
        \    s = add s, e6\n\
        \    c4 = eq s, 1\n\
+       \    store slot+8, x as f32\n\
+       \    fv = load slot+8 as f32\n\
+       \    c5 = fcmp_eq fv, 2.0\n\
+       \    store slot+0, 3.141592653589793 as f64\n\
+       \    fw = load slot+0 as f32\n\
+       \    c6 = fcmp_ne fw, 3.141592653589793\n\
        \    a1 = and c1, c2\n\
        \    a2 = and c3, c4\n\
-       \    all = and a1, a2\n\
+       \    a3 = and c5, c6\n\
+       \    a4 = and a1, a2\n\
+       \    all = and a4, a3\n\
        \    !slot\n\
        \    !x\n\
        \    !y\n\

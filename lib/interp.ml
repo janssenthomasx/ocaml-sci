@@ -990,16 +990,21 @@ let mem_store it ptr ty value =
   let width = prim_type_bytes ty in
   let bytes = check_bounds it (b, off) width in
   clear_overlay_range it b off width;
+  (* Float stores convert the value (a VInt here is a boxed f64
+     bit pattern, ASM cvtsd2ss semantics), and no VFloat overlay
+     is kept: the bytes alone are canonical, so a cross-width
+     float load reinterprets them exactly like ASM movss/movsd
+     instead of surfacing the stored double unchanged. *)
   (match value with
-   | VFloat f ->
-       if ty = F32 then
-         write_bytes_le bytes off 4 (Int64.of_int (Int32.to_int (Int32.bits_of_float f)))
-       else
-         write_bytes_le bytes off width (Int64.bits_of_float f);
-       Hashtbl.replace it.overlay (b, off) value
-   | VPtr _ | VFn _ ->
+   | VPtr _ | VFn _ when ty <> F32 && ty <> F64 ->
        write_bytes_le bytes off width (to_int64 value);
        Hashtbl.replace it.overlay (b, off) value
+   | _ when ty = F32 ->
+       write_bytes_le bytes off 4
+         (Int64.of_int (Int32.to_int (Int32.bits_of_float (to_float value))))
+   | _ when ty = F64 ->
+       write_bytes_le bytes off 8 (Int64.bits_of_float (to_float value))
+   | VFloat f -> write_bytes_le bytes off width (Int64.bits_of_float f)
    | _ -> write_bytes_le bytes off width (to_int64 value))
 
 let bytes_of_ptr it ptr len =
