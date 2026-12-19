@@ -789,53 +789,82 @@ let collect_macros ctx ?known lines =
 (* ---------------- #def dictionary ---------------- *)
 
 (* Integer literal with wrapping (mod 2^64) semantics so literals
-   like 18446744073709551615 parse to their u64 bit pattern. *)
-let parse_int_token s =
-  let s = String.trim s in
-  let n = String.length s in
-  if n = 0 then None
+   like 18446744073709551615 parse to their u64 bit pattern.
+   Slice form: classify_fast calls this per immediate operand, so
+   no String.sub/trim, no refs, native-int accumulation until the
+   value nears max_int, then Int64 continuation in place.  Helpers
+   are top-level with explicit args: a capturing local recursion
+   allocates a closure per call and loses the win.  Semantics match
+   the old token parser exactly, including the quirk that a leading
+   underscore (after sign/0x) is rejected even if digits follow. *)
+let parse_int_digit hex c =
+  if c >= '0' && c <= '9' then Char.code c - Char.code '0'
+  else if hex && c >= 'a' && c <= 'f' then 10 + Char.code c - Char.code 'a'
+  else if hex && c >= 'A' && c <= 'F' then 10 + Char.code c - Char.code 'A'
+  else -1
+
+let rec parse_int_go64 s i n hex acc =
+  if i >= n then Some acc
   else begin
-    let (neg, start) =
-      if s.[0] = '-' then (true, 1) else if s.[0] = '+' then (false, 1) else (false, 0)
-    in
-    let hex =
-      start + 1 < n && s.[start] = '0' && (s.[start + 1] = 'x' || s.[start + 1] = 'X')
-    in
-    let base = if hex then 16L else 10L in
-    let i0 = if hex then start + 2 else start in
-    if i0 >= n then None
+    let c = s.[i] in
+    if c = '_' then parse_int_go64 s (i + 1) n hex acc
     else begin
-      let acc = ref 0L in
-      let ok = ref true in
-      let i = ref i0 in
-      while !i < n && !ok do
-        let c = s.[!i] in
-        if c = '_' then ()
-        else begin
-          let digit =
-            if c >= '0' && c <= '9' then Some (Char.code c - Char.code '0')
-            else if hex && c >= 'a' && c <= 'f' then Some (10 + Char.code c - Char.code 'a')
-            else if hex && c >= 'A' && c <= 'F' then Some (10 + Char.code c - Char.code 'A')
-            else None
-          in
-          (match digit with
-           | Some d ->
-               acc := Int64.add (Int64.mul !acc base) (Int64.of_int d)
-           | None -> ok := false)
-        end;
-        incr i
-      done;
-      (* require at least one digit *)
-      let has_digit =
-        let go j =
-          j < n && (let c = s.[j] in (c >= '0' && c <= '9') || (hex && ((c>='a'&&c<='f')||(c>='A'&&c<='F'))))
-        in
-        go i0
-      in
-      if !ok && has_digit then Some (if neg then Int64.neg !acc else !acc)
-      else None
+      let d = parse_int_digit hex c in
+      if d < 0 then None
+      else
+        parse_int_go64 s (i + 1) n hex
+          (Int64.add (Int64.mul acc (if hex then 16L else 10L))
+             (Int64.of_int d))
     end
   end
+
+let rec parse_int_go s i n hex limit acc =
+  if i >= n then Some (Int64.of_int acc)
+  else begin
+    let c = s.[i] in
+    if c = '_' then parse_int_go s (i + 1) n hex limit acc
+    else begin
+      let d = parse_int_digit hex c in
+      if d < 0 then None
+      else if acc > limit then
+        parse_int_go64 s i n hex (Int64.of_int acc)
+      else
+        parse_int_go s (i + 1) n hex limit
+          (acc * (if hex then 16 else 10) + d)
+    end
+  end
+
+(* Exact token in [lo, hi): no surrounding whitespace. *)
+let parse_int_slice_exact s lo hi =
+  if lo >= hi then None
+  else begin
+    let (neg, start) =
+      if s.[lo] = '-' then (true, lo + 1)
+      else if s.[lo] = '+' then (false, lo + 1)
+      else (false, lo)
+    in
+    let hex =
+      start + 1 < hi && s.[start] = '0'
+      && (s.[start + 1] = 'x' || s.[start + 1] = 'X')
+    in
+    let i0 = if hex then start + 2 else start in
+    if i0 >= hi || parse_int_digit hex s.[i0] < 0 then None
+    else begin
+      let limit = (max_int - 15) / (if hex then 16 else 10) in
+      match parse_int_go s i0 hi hex limit 0 with
+      | Some v -> Some (if neg then Int64.neg v else v)
+      | None -> None
+    end
+  end
+
+(* Trim-in-place (String.trim character set), then exact. *)
+let parse_int_slice s lo hi =
+  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012' in
+  let rec lo' i = if i < hi && is_ws s.[i] then lo' (i + 1) else i in
+  let rec hi' i = if i > lo && is_ws s.[i - 1] then hi' (i - 1) else i in
+  parse_int_slice_exact s (lo' lo) (hi' hi)
+
+let parse_int_token s = parse_int_slice s 0 (String.length s)
 
 let eval_def_expr ~file ~lineno defs s =
   let n = String.length s in
@@ -2308,7 +2337,7 @@ let classify_fast ctx ln t =
           done;
         if !digits = 0 then None
         else
-          match parse_int_token (String.sub t i (!j - i)) with
+          match parse_int_slice_exact t i !j with
           | Some v -> Some (Imm v, !j)
           | None -> None
   in
@@ -2343,7 +2372,7 @@ let classify_fast ctx ln t =
               do incr d done;
             if !d = d0 then None
             else
-              match parse_int_token (String.sub t d0 (!d - d0)) with
+              match parse_int_slice_exact t d0 !d with
               | Some v -> Some (base, Int64.mul sign v, !d)
               | None -> None
           end
