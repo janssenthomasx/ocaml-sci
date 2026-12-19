@@ -1351,8 +1351,15 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
               emit ctx "    rep stosb";
               emit ctx "    mov rax, rsp";
               store_op ctx "rax" dst)
-     | Load { dst; base; offset; ty; is_take = _ } ->
-         emit_load ctx dst ty base offset
+     | Load { dst; base; offset; ty; is_take } ->
+         emit_load ctx dst ty base offset;
+         if is_take && not (Hashtbl.mem ctx.fallible_regs base) then begin
+           (* take empties the slot: clear it so a bypassed second
+              take/load reads null instead of aliasing the owner *)
+           load_op ctx "rax" (Reg base);
+           emit ctx (Printf.sprintf "    mov %s %s, 0" (width_suffix ty)
+                       (mem_ref "rax" offset))
+         end
      | Store { base; offset; value; ty } -> emit_store ctx base offset value ty
      | Atomic_load { dst; base; offset; ty; ordering = _ } ->
          emit_load ctx dst ty base offset

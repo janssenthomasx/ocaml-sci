@@ -13474,7 +13474,7 @@ and exec_body it fsig args =
          set_reg frame dst (VPtr (id, 0L));
          set_ty dst Ptr;
          incr pc
-     | Load { dst; base; offset; ty; is_take = _ } ->
+     | Load { dst; base; offset; ty; is_take } ->
          let bv = eval_value it frame (Reg base) in
          (match bv with
           | VFallible (st, v) ->
@@ -13486,6 +13486,7 @@ and exec_body it fsig args =
           | VPtr (b, o) ->
               let ptr = VPtr (b, Int64.add o offset) in
               set_reg frame dst (mem_load it ptr ty);
+              if is_take then mem_store it ptr ty (VInt 0L);
               set_ty dst ty;
               incr pc
           | _ -> raise (Runtime_error "load base is not a pointer"))

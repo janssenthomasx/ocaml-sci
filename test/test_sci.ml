@@ -241,6 +241,22 @@ let test_referee () =
   expect_trap "double free"
     ("@main() -> i32:\n    v = alloc 8\n    !v\n    !v\n    return 0\n")
     Trap.Use_after_move;
+  expect_trap "double take same slot"
+    ("@main() -> i32:\n    box = alloc 8\n    inner = alloc 8\n    store box+0, inner as ptr\n    a = take box+0 as ptr\n    b = take box+0 as ptr\n    !a\n    !b\n    !box\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "take then load same slot"
+    ("@main() -> i32:\n    box = alloc 8\n    inner = alloc 8\n    store box+0, inner as ptr\n    a = take box+0 as ptr\n    b = load box+0 as ptr\n    !a\n    !box\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "branch take then take after join"
+    ("@main() -> i32:\nL_E:\n    box = alloc 8\n    inner = alloc 8\n    store box+0, inner as ptr\n    c = eq 1, 1\n    br c -> L_T, L_S\nL_T:\n    a = take box+0 as ptr\n    !a\n    jmp L_J\nL_S:\n    jmp L_J\nL_J:\n    !c\n    b = take box+0 as ptr\n    !b\n    !box\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "borrow alias double take"
+    ("@main() -> i32:\n    box = alloc 8\n    inner = alloc 8\n    store box+0, inner as ptr\n    w = &box\n    a = take w+0 as ptr\n    !w\n    b = take box+0 as ptr\n    !a\n    !b\n    !box\n    return 0\n")
+    Trap.Use_after_move;
+  expect_ok "take refill take"
+    ("@main() -> i32:\n    box = alloc 8\n    inner = alloc 8\n    store box+0, inner as ptr\n    a = take box+0 as ptr\n    inner2 = alloc 8\n    store box+0, inner2 as ptr\n    b = take box+0 as ptr\n    !a\n    !b\n    !box\n    return 0\n");
+  expect_ok "take different offsets"
+    ("@main() -> i32:\n    box = alloc 16\n    i1 = alloc 8\n    i2 = alloc 8\n    store box+0, i1 as ptr\n    store box+8, i2 as ptr\n    a = take box+0 as ptr\n    b = take box+8 as ptr\n    !a\n    !b\n    !box\n    return 0\n");
   expect_trap "memory leak"
     ("@main() -> i32:\n    v = alloc 8\n    return 0\n")
     Trap.Memory_leak;
