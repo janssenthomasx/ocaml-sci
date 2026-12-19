@@ -2201,7 +2201,8 @@ sa_std_ws_client_ping sa_std_ws_client_recv sa_std_ws_client_close
 sa_std_ws_client_status_json sa_std_ws_client_buffer_data
 sa_std_ws_client_buffer_len sa_std_ws_client_buffer_free sa_bcrypt_hash
 sa_bcrypt_verify sa_keyring_available sa_keyring_set sa_keyring_get
-sa_keyring_remove sa_fs_dir_entries_bulk sa_x509_spki sa_x509_subject
+sa_keyring_remove sa_dlcodec_open sa_dlcodec_feed sa_dlcodec_finish
+sa_dlcodec_error sa_dlcodec_close sa_fs_dir_entries_bulk sa_x509_spki sa_x509_subject
 sa_x509_subject_cn sa_x509_public_key sa_x509_validity
 sa_ecdsa_signature_der_to_raw sa_ecdsa_signature_raw_to_der
 sa_ed25519_public_key sa_ed25519_sign sa_ed25519_verify sa_mlkem768_keygen
@@ -127199,6 +127200,10 @@ sa_ts_query_cursor_new sa_ts_query_cursor_free sa_ts_query_exec
 sa_ts_query_next_match sa_ts_query_match_capture sa_ts_tree_edit
 sa_ts_parse_incremental|}
   then Dyn_loader_asm.emit_ts_dynamic e;
+  if dynamic && exists_undef Dlcodec_asm.names
+  then Dlcodec_asm.emit_dynamic e;
+  if (not dynamic) && exists_undef Dlcodec_asm.names
+  then Dlcodec_asm.emit_static e;
   if exists_undef {|sa_bcrypt_hash sa_bcrypt_verify sa_std_ssh_auth_keyfile
 sa_keyring_available sa_keyring_set sa_keyring_get sa_keyring_remove|}
   then begin
@@ -137393,6 +137398,7 @@ sa_heap_meta: .skip SA_HEAP_BYTES/16|};
   if dynamic then e "sa_quic_state: .skip 1736";
   if dynamic then e "sa_quic_syms: .skip 488";
   if dynamic then e "sa_ts_state: .skip 384";
+  if dynamic then e "sa_dlcodec_state: .skip 128";
   e {|sa_pg_conns: .skip 4096
 sa_pg_fields: .skip 10240
 sa_pg_cells: .skip 131072

@@ -207,6 +207,19 @@ external keyring_set_c : string -> string -> string -> int
 external keyring_get_c : string -> int * string = "sa_keyring_get_c"
 external keyring_remove_c : string -> int = "sa_keyring_remove_c"
 
+(* sa_dlcodec_*: callback-free streaming brotli/zstd handles for
+   sqrequest sq_decode_dl (relay 68783); dlcodec_stubs.c dlopens
+   libbrotlidec.so.1 / libzstd.so.1 lazily.  Status codes shared
+   with ASM: 0 OK/NEED_INPUT 1 MORE_OUTPUT 2 FRAME_END
+   3 LIB_MISSING 4 DECODE_ERROR 5 TRUNCATED 6 INVALID
+   7 SYMBOL_MISSING 8 CREATE_FAILED 9 NOMEM 10 BUFFER_TOO_SMALL. *)
+external dlcodec_open_c : string -> int * int64 = "sa_dlcodec_open_c"
+external dlcodec_feed_c : int64 -> string -> int -> int * int * string * string
+  = "sa_dlcodec_feed_c"
+external dlcodec_finish_c : int64 -> int = "sa_dlcodec_finish_c"
+external dlcodec_error_c : int64 -> int * string = "sa_dlcodec_error_c"
+external dlcodec_close_c : int64 -> int = "sa_dlcodec_close_c"
+
 
 type jval = {
   mutable jk : int;
@@ -19410,6 +19423,72 @@ and call_builtin it name args =
           bytes_of_ptr it (need 0) (Int64.to_int (to_int64 (need 1)))
         in
         VInt (Int64.of_int (keyring_remove_c key))
+  | "sa_dlcodec_open" ->
+      if decode_ptr it (need 2) = None then VInt 6L
+      else begin
+        mem_store it (need 2) U64 (VInt 0L);
+        let kind_len = to_int64 (need 1) in
+        if kind_len < 0L || kind_len > 16L
+           || (kind_len > 0L && decode_ptr it (need 0) = None)
+        then VInt 6L
+        else
+          let kind = bytes_of_ptr it (need 0) (Int64.to_int kind_len) in
+          let (status, handle) = dlcodec_open_c kind in
+          if status = 0 then
+            mem_store it (need 2) U64 (VInt handle);
+          VInt (Int64.of_int status)
+      end
+  | "sa_dlcodec_feed" ->
+      if decode_ptr it (need 5) = None || decode_ptr it (need 6) = None
+      then VInt 6L
+      else begin
+        mem_store it (need 5) U64 (VInt 0L);
+        mem_store it (need 6) U64 (VInt 0L);
+        let in_len = to_int64 (need 2) in
+        let out_cap = to_int64 (need 4) in
+        if in_len < 0L || in_len > 67108864L
+           || out_cap <= 0L || out_cap > 16777216L
+           || decode_ptr it (need 3) = None
+           || (in_len > 0L && decode_ptr it (need 1) = None)
+        then VInt 6L
+        else
+          let input = bytes_of_ptr it (need 1) (Int64.to_int in_len) in
+          let (status, in_used, output, _err) =
+            dlcodec_feed_c (to_int64 (need 0)) input
+              (Int64.to_int out_cap)
+          in
+          mem_store it (need 5) U64 (VInt (Int64.of_int in_used));
+          mem_store it (need 6) U64
+            (VInt (Int64.of_int (String.length output)));
+          if String.length output > 0 then
+            write_bytes it (need 3) output;
+          VInt (Int64.of_int status)
+      end
+  | "sa_dlcodec_finish" ->
+      VInt (Int64.of_int (dlcodec_finish_c (to_int64 (need 0))))
+  | "sa_dlcodec_error" ->
+      if decode_ptr it (need 3) = None then VInt 6L
+      else begin
+        mem_store it (need 3) U64 (VInt 0L);
+        let cap = to_int64 (need 2) in
+        if cap < 0L
+           || (cap > 0L && decode_ptr it (need 1) = None)
+        then VInt 6L
+        else
+          let (status, text) = dlcodec_error_c (to_int64 (need 0)) in
+          if status <> 0 then VInt (Int64.of_int status)
+          else begin
+            mem_store it (need 3) U64
+              (VInt (Int64.of_int (String.length text)));
+            let n =
+              if cap > Int64.of_int (String.length text)
+              then String.length text else Int64.to_int cap in
+            if n > 0 then write_bytes it (need 1) (String.sub text 0 n);
+            VInt (if n < String.length text then 10L else 0L)
+          end
+      end
+  | "sa_dlcodec_close" ->
+      VInt (Int64.of_int (dlcodec_close_c (to_int64 (need 0))))
   | "sa_fs_dir_entries_bulk" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       let cap = to_int64 (need 2) in

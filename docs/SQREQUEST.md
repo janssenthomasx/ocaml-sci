@@ -73,3 +73,45 @@ advertise CT.
   `connect_timeout` pre-connect.
 - No session resumption, no GREASE (`grease:true` -> -1), HRR
   only via P-256 share + cookie.
+
+## Content-Encoding dlcodec (br / zstd)
+
+Callback-free streaming decoder handles (relay 68783); the pump
+loop, `read_fn`/`write_fn` and their exception semantics stay in
+the frontend.  Interp and `--link=dynamic` ASM dlopen
+`libbrotlidec.so.1` / `libzstd.so.1` lazily (no DT_NEEDED);
+static ASM cannot dlopen and reports LIB_MISSING.  Test-fixture
+overrides: `SA_DLCODEC_BROTLI_LIB`, `SA_DLCODEC_ZSTD_LIB`.
+
+    sa_dlcodec_open(&kind, kind_len, &out_handle) -> u32
+    sa_dlcodec_feed(handle, &in, in_len, &out, out_cap,
+                    &in_used, &out_len) -> u32
+    sa_dlcodec_finish(handle) -> u32
+    sa_dlcodec_error(handle, &out, cap, &out_len) -> u32
+    sa_dlcodec_close(handle) -> u32
+
+`kind` is exactly `br` or `zstd`.  Status: 0 OK/NEED_INPUT,
+1 MORE_OUTPUT, 2 FRAME_END, 3 LIB_MISSING, 4 DECODE_ERROR,
+5 TRUNCATED, 6 INVALID, 7 SYMBOL_MISSING, 8 CREATE_FAILED,
+9 NOMEM, 10 BUFFER_TOO_SMALL (error text only, `out_len` = needed).
+
+Pump: feed each read chunk until `in_used` covers it and status is
+not MORE_OUTPUT (re-feed the unconsumed remainder; MORE_OUTPUT
+with everything consumed means re-feed 0 bytes to drain).  Push
+`out_len` bytes after every feed, including on DECODE_ERROR --
+bytes produced before the error are valid and not recalled.
+FRAME_END may leave `in_used < in_len` (concatenated frame follows:
+keep feeding the remainder; a 0-byte feed at a boundary returns
+FRAME_END again).  At input EOF call `finish`: FRAME_END means a
+complete stream, TRUNCATED means the frame never finished.
+`error` returns the last decode error text (zstd
+`ZSTD_getErrorName`, or `brotli decode error`).  Always `close`
+(including after errors); double close is INVALID, not a crash.
+
+Fallback rule: only LIB_MISSING from `open` may fall back to a
+system decoder subprocess.  SYMBOL_MISSING / CREATE_FAILED /
+DECODE_ERROR / TRUNCATED are hard failures -- never fall back,
+never pass compressed bytes through.  Handles are multi-instance
+and independent (loader cache is lock-protected, decode holds no
+global lock); drive one handle from one owner at a time.
+`out_cap` 1..16MiB, `in_len` 0..64MiB per feed.

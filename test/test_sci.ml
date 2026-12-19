@@ -10638,7 +10638,7 @@ let test_asm_e2e () =
              !c\n\
              !v\n\
              v = load slot2+0 as i64\n\
-             c = call @chk(v, 14)\n\
+             c = call @chk(v, 16)\n\
              cnt = add cnt, c\n\
              !c\n\
              !v\n\
@@ -29851,6 +29851,112 @@ let test_http3_loopback () =
         ignore (Quic.endpoint_destroy_c cep)
 
 
+(* sa_dlcodec_* (relay 68783): callback-free streaming brotli/zstd
+   handles for sqrequest sq_decode_dl.  Interp dlopens the real
+   libraries; dynamic ASM does the same via PLT; static ASM and a
+   missing library both report LIB_MISSING (3) so the frontend can
+   fall back to its system decoder subprocess.  Vectors are
+   "hello dlcodec hello dlcodec" (27 bytes) compressed by python3
+   brotli and zstd CLI. *)
+let dlcodec_src =
+  "@const BRK = utf8:\"br\"\n" ^
+  "@const ZSK = utf8:\"zstd\"\n" ^
+  "@const GZK = utf8:\"gzip\"\n" ^
+  "@const BR = hex:\\x1b\\x1a\\x00\\xf8\\x8d\\x94\\xab\\xed\\x68\\x81\\x06\\x0e\\x39\\xd2\\xb3\\x57\\xf6\\xad\\x48\\x2a\\x1e\\xe0\\xf4\\xd4\\xbc\\x0b\n" ^
+  "@const ZS = hex:\\x28\\xb5\\x2f\\xfd\\x04\\x58\\xa5\\x00\\x00\\x70\\x68\\x65\\x6c\\x6c\\x6f\\x20\\x64\\x6c\\x63\\x6f\\x64\\x65\\x63\\x20\\x01\\x00\\x71\\x4c\\x25\\x47\\x15\\x16\\xc6\n" ^
+  "@const GARBAGE = utf8:\"garbage!!\"\n" ^
+  "@const NL = utf8:\"\\n\"\n" ^
+  "@const OK_MSG = utf8:\"ok\\n\"\n" ^
+  "@const ERR_MSG = utf8:\"err\\n\"\n" ^
+  "@extern sa_dlcodec_open(&kind: ptr, kind_len: u64, &out_handle: ptr) -> u32\n" ^
+  "@extern sa_dlcodec_feed(handle: u64, &in: ptr, in_len: u64, &out: ptr, out_cap: u64, &in_used: ptr, &out_len: ptr) -> u32\n" ^
+  "@extern sa_dlcodec_finish(handle: u64) -> u32\n" ^
+  "@extern sa_dlcodec_error(handle: u64, &out: ptr, cap: u64, &out_len: ptr) -> u32\n" ^
+  "@extern sa_dlcodec_close(handle: u64) -> u32\n" ^
+  "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n" ^
+  "@chk(v: i64, want: i64) -> i64:\nL_ENTRY:\n    c = eq v, want\n    br c -> L_Y, L_N\nL_Y:\n    !c\n    return 1\nL_N:\n    !c\n    return 0\n" ^
+  "@main() -> i32:\nL_ENTRY:\n    cnt = 0\n    slot = alloc 8\n    out = alloc 64\n    used = alloc 8\n    olen = alloc 8\n    elen = alloc 8\n    errbuf = alloc 64\n" ^
+  "    r = call @sa_dlcodec_open(&BRK, 2, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    h = load slot+0 as i64\n" ^
+  "    r = call @sa_dlcodec_feed(h, &BR, 10, &out, 64, &used, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load used+0 as i64\n    c = call @chk(v, 10)\n    cnt = add cnt, c\n    !c\n    o1 = load olen+0 as i64\n" ^
+  "    p = add &BR, 10\n    out2 = add out, o1\n    r = call @sa_dlcodec_feed(h, &p, 16, &out2, 56, &used, &olen)\n    !p\n    !out2\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load used+0 as i64\n    c = call @chk(v, 16)\n    cnt = add cnt, c\n    !c\n    v = load olen+0 as i64\n    tot = add v, o1\n    !o1\n    c = call @chk(tot, 27)\n    !tot\n    cnt = add cnt, c\n    !c\n    v = load out+0 as u8\n    c = call @chk(v, 104)\n    cnt = add cnt, c\n    !c\n    q = add out, 26\n    v = load q+0 as u8\n    !q\n    c = call @chk(v, 99)\n    cnt = add cnt, c\n    !c\n    call @sa_print_bytes(&out, 27)\n    call @sa_print_bytes(&NL, 1)\n" ^
+  "    r = call @sa_dlcodec_feed(h, &BR, 26, &out, 64, &used, &olen)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load olen+0 as i64\n    c = call @chk(v, 27)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_finish(h)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_close(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_close(h)\n    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n" ^
+  "    r = call @sa_dlcodec_open(&ZSK, 4, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    h = load slot+0 as i64\n    r = call @sa_dlcodec_feed(h, &ZS, 33, &out, 4, &used, &olen)\n    c = call @chk(r, 1)\n    cnt = add cnt, c\n    !c\n    v = load olen+0 as i64\n    c = call @chk(v, 4)\n    cnt = add cnt, c\n    !c\n    v = load used+0 as i64\n    rem = sub 33, v\n    p = add &ZS, v\n    r = call @sa_dlcodec_feed(h, &p, rem, &out, 64, &used, &olen)\n    !p\n    !rem\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    v = load olen+0 as i64\n    c = call @chk(v, 23)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_finish(h)\n    c = call @chk(r, 2)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_close(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n" ^
+  "    r = call @sa_dlcodec_open(&ZSK, 4, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    h = load slot+0 as i64\n    r = call @sa_dlcodec_feed(h, &ZS, 10, &out, 64, &used, &olen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_finish(h)\n    c = call @chk(r, 5)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_close(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n" ^
+  "    r = call @sa_dlcodec_open(&BRK, 2, &slot)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    h = load slot+0 as i64\n    r = call @sa_dlcodec_feed(h, &GARBAGE, 9, &out, 64, &used, &olen)\n    c = call @chk(r, 4)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_error(h, &errbuf, 64, &elen)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n    v = load elen+0 as i64\n    pos = sgt v, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n    r = call @sa_dlcodec_close(h)\n    c = call @chk(r, 0)\n    cnt = add cnt, c\n    !c\n" ^
+  "    store slot+0, 777 as i64\n    r = call @sa_dlcodec_open(&GZK, 4, &slot)\n    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n    v = load slot+0 as i64\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_feed(999999, &BR, 26, &out, 64, &used, &olen)\n    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n    r = call @sa_dlcodec_finish(999999)\n    c = call @chk(r, 6)\n    cnt = add cnt, c\n    !c\n" ^
+  "    !slot\n    !out\n    !used\n    !olen\n    !elen\n    !errbuf\n    done = eq cnt, 33\n    !cnt\n    br done -> L_OK, L_BAD\nL_OK:\n    !done\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !done\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+
+let dlcodec_missing_src =
+  "@const BRK = utf8:\"br\"\n" ^
+  "@const ZSK = utf8:\"zstd\"\n" ^
+  "@const GZK = utf8:\"gzip\"\n" ^
+  "@const OK_MSG = utf8:\"ok\\n\"\n" ^
+  "@const ERR_MSG = utf8:\"err\\n\"\n" ^
+  "@extern sa_dlcodec_open(&kind: ptr, kind_len: u64, &out_handle: ptr) -> u32\n" ^
+  "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n" ^
+  "@main() -> i32:\nL_ENTRY:\n    slot = alloc 8\n" ^
+  "    r = call @sa_dlcodec_open(&BRK, 2, &slot)\n    a = eq r, 3\n    !r\n    r = call @sa_dlcodec_open(&ZSK, 4, &slot)\n    b = eq r, 3\n    !r\n    r = call @sa_dlcodec_open(&GZK, 4, &slot)\n    d = eq r, 6\n    !r\n    !slot\n    ab = and a, b\n    !a\n    !b\n    ok = and ab, d\n    !ab\n    !d\n    br ok -> L_OK, L_BAD\nL_OK:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_BAD:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+
+let test_dlcodec () =
+  expect_run "dlcodec interp brotli+zstd streaming" dlcodec_src 0
+    "hello dlcodec hello dlcodec\nok\n";
+  Unix.putenv "SA_DLCODEC_BROTLI_LIB" "/nonexistent/libbrotlidec.so.1";
+  Unix.putenv "SA_DLCODEC_ZSTD_LIB" "/nonexistent/libzstd.so.1";
+  expect_run "dlcodec interp missing lib" dlcodec_missing_src 0 "ok\n";
+  Unix.putenv "SA_DLCODEC_BROTLI_LIB" "";
+  Unix.putenv "SA_DLCODEC_ZSTD_LIB" "";
+  let run_asm name src ~link ~env expected_out =
+    let m = Compile.load_source ~filename:"<dlcodec>" src in
+    ignore (Compile.verify m);
+    let asm = Emit_asm.emit_asm ~link m in
+    let dir = Filename.temp_file "dlcodec" "" in
+    Sys.remove dir;
+    Unix.mkdir dir 0o700;
+    let spath = Filename.concat dir "prog.s" in
+    let oc = open_out spath in
+    output_string oc asm;
+    close_out oc;
+    let ld prog obj =
+      match link with
+      | Emit_asm.Dynamic ->
+          Printf.sprintf
+            "ld -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -o %s %s -lc"
+            prog obj
+      | Emit_asm.Static -> Printf.sprintf "ld -o %s %s" prog obj
+    in
+    let cmd =
+      Printf.sprintf "as -o %s %s && %s && %s%s > %s"
+        (Filename.quote (Filename.concat dir "prog.o"))
+        (Filename.quote spath)
+        (ld (Filename.quote (Filename.concat dir "prog"))
+           (Filename.quote (Filename.concat dir "prog.o")))
+        env
+        (Filename.quote (Filename.concat dir "prog"))
+        (Filename.quote (Filename.concat dir "out.txt"))
+    in
+    let rc = Sys.command cmd in
+    let out =
+      try
+        let ic = open_in (Filename.concat dir "out.txt") in
+        let b = really_input_string ic (in_channel_length ic) in
+        close_in ic; b
+      with _ -> ""
+    in
+    report name (rc = 0 && out = expected_out)
+      (Printf.sprintf "rc=%d out=[%s]" rc out)
+  in
+  run_asm "dlcodec dynamic asm brotli+zstd streaming" dlcodec_src
+    ~link:Emit_asm.Dynamic ~env:""
+    "hello dlcodec hello dlcodec\nok\n";
+  run_asm "dlcodec dynamic asm missing lib" dlcodec_missing_src
+    ~link:Emit_asm.Dynamic
+    ~env:"SA_DLCODEC_BROTLI_LIB=/nonexistent/libbrotlidec.so.1 \
+          SA_DLCODEC_ZSTD_LIB=/nonexistent/libzstd.so.1 "
+    "ok\n";
+  run_asm "dlcodec static asm lib-missing signal" dlcodec_missing_src
+    ~link:Emit_asm.Static ~env:"" "ok\n"
+
+
 (* U0/U1 dynamic link: default static output unchanged, opt-in
    --link=dynamic enters via __libc_start_main, vtable in
    .data.rel.ro (no TEXTREL), dlopen/malloc resolve to libc. *)
@@ -34177,6 +34283,7 @@ let () =
   test_quic_loader ();
   test_quic_loopback ();
   test_http3_loopback ();
+  test_dlcodec ();
   test_dynamic_link ();
   test_quic_dynamic_loader ();
   test_quic_dynamic_loopback ();
