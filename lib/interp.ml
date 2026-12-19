@@ -653,7 +653,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
       fs_files = Hashtbl.create 16;
       fs_metas = Hashtbl.create 16;
       fs_entries = Hashtbl.create 16;
-      fs_next = ref 1000000;
+      fs_next = ref 4000000; (* sequential opaque handles live above fd+1000000 fs handles and epoll 2000000 range *)
       net_addrs = Hashtbl.create 16;
       net_addr_lists = Hashtbl.create 16;
       net_listeners = Hashtbl.create 16;
@@ -875,8 +875,13 @@ let block_bytes it (b, _) =
   | Some bytes -> bytes
   | None -> raise (Panic_exn (105, "null or invalid pointer dereference"))
 
-(* Pointer values that round-tripped through u64 loads/stores come
-   back as encoded integers; decode them when the block is known. *)
+(* Pointer values that round-tripped through u64 loads/stores or
+   u64 extern slots (sa_modstate, sa_thr_tls) come back as
+   encoded integers; decode them when the block is known.  Every
+   memory base (load/store/atomic/memcpy/memset) resolves through
+   here, like ptr_add already did: generated code stores its GC
+   state pointer via sa_modstate_set_u64 and dereferences the
+   sa_modstate_get_u64 result directly (sunny 68362). *)
 let decode_ptr it = function
   | VPtr p -> Some p
   | VInt n ->
@@ -7851,8 +7856,13 @@ let fs_open_flags flags create_mode custom =
   (!fl, create_mode)
 
 let fs_alloc_file it fd path =
-  let h = !(it.fs_next) in
-  incr it.fs_next;
+  (* ASM contract: fs handles are fd + 1000000 (.Lsa_fs_fd), and
+     generated code derives the raw fd as handle - 1000000 for
+     sa_fd_read/write/close.  A sequential handle here silently
+     redirects those raw-fd calls onto stdio (sunny 68362
+     file_io sample).  Sequential opaque handles start at
+     4000000 so they cannot collide with fd-derived handles. *)
+  let h = 1000000 + (Obj.magic fd : int) in
   Hashtbl.replace it.fs_files h (fd, path);
   h
 
@@ -10803,7 +10813,17 @@ let ws_connect_handle it url headers unix_path =
   end
 
 let fs_get_file it h =
-  Hashtbl.find_opt it.fs_files (Int64.to_int h)
+  (* Accept both the handle form and the raw-fd form, mirroring
+     ASM .Lsa_fs_fd (values below 1000000 pass through as fds):
+     generated code calls sa_std_fs_file_seek with the raw fd it
+     derived from the handle. *)
+  let hi = Int64.to_int h in
+  match Hashtbl.find_opt it.fs_files hi with
+  | Some _ as r -> r
+  | None ->
+      if hi >= 0 && hi < 1000000
+      then Hashtbl.find_opt it.fs_files (hi + 1000000)
+      else None
 
 let net_fd_of_handle it h =
   let hi = Int64.to_int h in
@@ -13630,7 +13650,8 @@ and exec_body it fsig args =
                 (if offset = 0L then VInt st else if offset = 8L then v else VInt 0L);
               set_ty dst ty;
               incr pc
-          | VPtr (b, o) ->
+          | _ when decode_ptr it bv <> None ->
+              let (b, o) = Option.get (decode_ptr it bv) in
               let ptr = VPtr (b, Int64.add o offset) in
               set_reg frame dst (mem_load it ptr ty);
               if is_take then mem_store it ptr ty (VInt 0L);
@@ -13640,9 +13661,9 @@ and exec_body it fsig args =
      | Store { base; offset; value; ty; _ } ->
          let bv = eval_value it frame (Reg base) in
          let ptr =
-           match bv with
-           | VPtr (b, o) -> VPtr (b, Int64.add o offset)
-           | _ -> raise (Runtime_error "store base is not a pointer")
+           match decode_ptr it bv with
+           | Some (b, o) -> VPtr (b, Int64.add o offset)
+           | None -> raise (Runtime_error "store base is not a pointer")
          in
          let v = eval_value it frame value in
          let sty = match ty with Some t -> t | None -> infer_store_ty v in
@@ -13650,25 +13671,25 @@ and exec_body it fsig args =
          incr pc
      | Atomic_load { dst; base; offset; ty; ordering = _ } ->
          let bv = eval_value it frame (Reg base) in
-         (match bv with
-          | VPtr (b, o) ->
+         (match decode_ptr it bv with
+          | Some (b, o) ->
               set_reg frame dst (mem_load it (VPtr (b, Int64.add o offset)) ty);
               set_ty dst ty
-          | _ -> raise (Runtime_error "atomic_load base is not a pointer"));
+          | None -> raise (Runtime_error "atomic_load base is not a pointer"));
          incr pc
      | Atomic_store { base; offset; value; ordering = _; ty; _ } ->
          let bv = eval_value it frame (Reg base) in
-         (match bv with
-          | VPtr (b, o) ->
+         (match decode_ptr it bv with
+          | Some (b, o) ->
               let v = eval_value it frame value in
               let sty = match ty with Some t -> t | None -> infer_store_ty v in
               mem_store it (VPtr (b, Int64.add o offset)) sty v
-          | _ -> raise (Runtime_error "atomic_store base is not a pointer"));
+          | None -> raise (Runtime_error "atomic_store base is not a pointer"));
          incr pc
      | Cmpxchg { dst; ok; base; offset; expected; new_value; ty; _ } ->
          let bv = eval_value it frame (Reg base) in
-         (match bv with
-          | VPtr (b, o) ->
+         (match decode_ptr it bv with
+          | Some (b, o) ->
               let ptr = VPtr (b, Int64.add o offset) in
               let cty = match ty with Some t -> t | None -> U64 in
               let cur = mem_load it ptr cty in
@@ -13685,12 +13706,12 @@ and exec_body it fsig args =
                    set_reg frame o (VInt (if is_eq then 1L else 0L));
                    set_ty o I1
                | None -> ())
-          | _ -> raise (Runtime_error "cmpxchg base is not a pointer"));
+          | None -> raise (Runtime_error "cmpxchg base is not a pointer"));
          incr pc
      | Atomic_rmw { dst; base; offset; value; rmw_op; ty; _ } ->
          let bv = eval_value it frame (Reg base) in
-         (match bv with
-          | VPtr (b, o) ->
+         (match decode_ptr it bv with
+          | Some (b, o) ->
               let ptr = VPtr (b, Int64.add o offset) in
               let cty = match ty with Some t -> t | None -> U64 in
               let cur = mem_load it ptr cty in
@@ -13720,7 +13741,7 @@ and exec_body it fsig args =
               mem_store it ptr cty nv;
               set_reg frame dst cur;
               set_ty dst cty
-          | _ -> raise (Runtime_error "atomic_rmw base is not a pointer"));
+          | None -> raise (Runtime_error "atomic_rmw base is not a pointer"));
          incr pc
      | Fence _ -> incr pc
      | Borrow { dst; src; mut = _ } ->
@@ -13875,8 +13896,8 @@ and exec_body it fsig args =
          let dv = eval_value it frame dst in
          let sv = eval_value it frame src in
          let nv = Int64.to_int (to_int64 (eval_value it frame n)) in
-         (match (dv, sv) with
-          | VPtr (db, doff), VPtr (sb, soff) ->
+         (match (decode_ptr it dv, decode_ptr it sv) with
+          | Some (db, doff), Some (sb, soff) ->
               let dbytes = check_bounds it (db, doff) nv in
               let sbytes = check_bounds it (sb, soff) nv in
               let tmp = Bytes.sub sbytes (Int64.to_int soff) nv in
@@ -13898,8 +13919,8 @@ and exec_body it fsig args =
          let dv = eval_value it frame dst in
          let byte = Char.chr (Int64.to_int (to_int64 (eval_value it frame val_byte)) land 0xFF) in
          let nv = Int64.to_int (to_int64 (eval_value it frame n)) in
-         (match dv with
-          | VPtr (db, doff) ->
+         (match decode_ptr it dv with
+          | Some (db, doff) ->
               let dbytes = check_bounds it (db, doff) nv in
               for i = 0 to nv - 1 do
                 Bytes.set dbytes (Int64.to_int doff + i) byte
@@ -14958,7 +14979,11 @@ and call_builtin it name args =
       (match Hashtbl.find_opt it.modstate (to_int64 (need 0)) with
        | Some id ->
            (match Hashtbl.find_opt it.blocks id with
-            | Some b -> VInt (Bytes.get_int64_le b 0)
+            | Some b ->
+                let raw = Bytes.get_int64_le b 0 in
+                (match decode_ptr it (VInt raw) with
+                 | Some (blk, off) -> VPtr (blk, off)
+                 | None -> VInt raw)
             | None -> VInt 0L)
        | None -> VInt 0L)
   | "sa_modstate_set_u64" | "sa_modstate_slot" ->
@@ -20341,7 +20366,8 @@ and call_builtin it name args =
          with e -> note_errno_exn e; VInt (-1L))
   | "sa_fd_close" ->
       let fdnum = Int64.to_int (to_int64 (need 0)) in
-      (try Unix.close (Obj.magic fdnum); VInt 0L
+      (try Unix.close (Obj.magic fdnum);
+           Hashtbl.remove it.fs_files (1000000 + fdnum); VInt 0L
        with e -> note_errno_exn e; VInt (-1L))
   | "signal" -> VInt (to_int64 (need 0))
   | "sqlite3_prepare" -> VInt 0L
@@ -20964,6 +20990,7 @@ and call_builtin it name args =
       if fdnum < 0 then VInt 1L
       else begin
         (try Unix.close (Obj.magic fdnum) with _ -> ());
+        Hashtbl.remove it.fs_files (1000000 + fdnum);
         VInt 0L
       end
   | "sa_std_fd_is_terminal" ->

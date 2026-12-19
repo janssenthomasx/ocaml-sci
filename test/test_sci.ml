@@ -32397,6 +32397,160 @@ let test_unix_proc () =
    end, parent keeps write end as out_stdin; exec failure must
    surface as status 3 (ENOENT) on both routes, not a live handle
    to a dead 127 child. *)
+(* modstate pointer round-trip + fs handle fd derivation (sunny
+   68362): generated code stores its GC state pointer via
+   sa_modstate_set_u64 and dereferences the get result directly,
+   and derives raw fds as fs_handle - 1000000 for sa_fd calls and
+   sa_std_fs_file_seek.  Both must work on interp and ASM. *)
+let test_modstate_ptr_fs () =
+  let src = prelude ^
+    "@extern mmap(addr: i64, len: u64, prot: i64, flags: i64, fd: i64, off: i64) -> i64\n\
+     @extern sa_modstate_get_u64(key: u64) -> u64\n\
+     @extern sa_modstate_set_u64(key: u64, value: u64) -> i32\n\
+     @extern sa_std_fs_open_options(&path: ptr, path_len: u64, flags: u64, perm: u64, custom: u64, &out: ptr) -> i32\n\
+     @extern sa_std_fs_file_seek(file: u64, whence: u32, offset: i64, &out_pos: ptr) -> i64\n\
+     @extern sa_fd_write(fd: i32, &buf: ptr, len: i64) -> i64\n\
+     @extern sa_fd_read(fd: i32, &buf: ptr, len: i64) -> i64\n\
+     @extern sa_fd_close(fd: i32) -> i64\n\
+     @const FPATH = utf8:\"/tmp/ocaml_sci_ptrfs_test.txt\"\n\
+     @const FMSG = utf8:\"abc\"\n\
+     @chk(v: i64, want: i64) -> i64:\n\
+     L_E:\n\
+         ok = eq v, want\n\
+         !v\n\
+         !want\n\
+         br ok -> L_Y, L_N\n\
+     L_Y:\n\
+         !ok\n\
+         return 1\n\
+     L_N:\n\
+         !ok\n\
+         return 0\n\
+     @main() -> i32:\n\
+     L_E:\n\
+         cnt = 0 as i64\n\
+         out = alloc 8\n\
+         buf = alloc 64\n\
+         p = call @mmap(0, 4096, 3, 16418, -1, 0)\n\
+         store p+0, 111 as i64\n\
+         r = call @sa_modstate_set_u64(424242, p)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         st = call @sa_modstate_get_u64(424242)\n\
+         store st+24, 77 as i64\n\
+         v = load st+24 as i64\n\
+         c = call @chk(v, 77)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !v\n\
+         !st\n\
+         v = load p+0 as i64\n\
+         c = call @chk(v, 111)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !v\n\
+         !p\n\
+         r = call @sa_std_fs_open_options(&FPATH, 29, 14, 420, 0, &out)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         h = load out+0 as u64\n\
+         fd = sub h, 1000000\n\
+         !h\n\
+         gt = sgt fd, 2\n\
+         c = call @chk(gt, 1)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !gt\n\
+         n = call @sa_fd_write(fd, &FMSG, 3)\n\
+         c = call @chk(n, 3)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !n\n\
+         r = call @sa_std_fs_file_seek(fd, 0, 0, &out)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         v = load out+0 as i64\n\
+         c = call @chk(v, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !v\n\
+         r = call @sa_fd_close(fd)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         !fd\n\
+         r = call @sa_std_fs_open_options(&FPATH, 29, 1, 420, 0, &out)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         h = load out+0 as u64\n\
+         fd = sub h, 1000000\n\
+         !h\n\
+         n = call @sa_fd_read(fd, &buf, 64)\n\
+         c = call @chk(n, 3)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !n\n\
+         b0 = load buf+0 as u8\n\
+         c = call @chk(b0, 97)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !b0\n\
+         r = call @sa_fd_close(fd)\n\
+         c = call @chk(r, 0)\n\
+         cnt = add cnt, c\n\
+         !c\n\
+         !r\n\
+         !fd\n\
+         !out\n\
+         !buf\n\
+         ok = eq cnt, 13\n\
+         !cnt\n\
+         br ok -> L_Y, L_N\n\
+     L_Y:\n\
+         !ok\n\
+         call @sa_print_bytes(&OK_MSG, 3)\n\
+         return 0\n\
+     L_N:\n\
+         !ok\n\
+         call @sa_print_bytes(&ERR_MSG, 4)\n\
+         return 1\n"
+  in
+  expect_run "modstate ptr fs interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_ptrfs_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "ptrfs.s" in
+     let opath = Filename.concat dir "ptrfs.o" in
+     let bpath = Filename.concat dir "ptrfs" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "modstate ptr fs asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "modstate ptr fs asm" false (Printexc.to_string e))
+
 let test_bidi () =
   let src = prelude ^
     "@extern sa_std_process_spawn_bidi(&argv: ptr, argv_len: u64, &out_process: ptr, &out_stdin: ptr, &out_stdout: ptr, &out_stderr: ptr) -> i32\n\
@@ -33879,6 +34033,7 @@ let () =
   test_constprop_asm ();
   test_unix_proc ();
   test_bidi ();
+  test_modstate_ptr_fs ();
   test_ioctl ();
   test_unix_spawn ();
   test_unix_fdstat ();
