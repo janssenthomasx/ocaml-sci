@@ -4627,6 +4627,50 @@ and release_helper_name prefix name =
     name;
   Buffer.contents b
 
+(* Whether [release_at] on a value of this type emits any
+   release work at all (seg80 frontend cleanup, muse 69251):
+   a Vec element with no releasable interior needs no
+   per-element release loop, only the buffer root release.
+   Mirrors [release_at]'s own dispatch: Box/RefCell blocks
+   and Vec buffers always release, struct/array interiors
+   recurse, everything else (scalar, string, enum payload,
+   raw pointer) releases nothing.  A struct name revisited
+   on the current path counts as releasable: the recursive
+   case delegates to the generated helper, and staying
+   conservative keeps the loop. *)
+and has_releasable_interior ctx ty =
+  let rec go seen = function
+    | Box_ty _ | Refcell_ty _ | Vec_ty _ -> true
+    | Array_ty (elem, n) -> n > 0 && go seen elem
+    | Struct_ty name ->
+        if List.mem name seen then true
+        else
+          let sl = struct_layout ctx Sla_error.dummy_span name in
+          List.exists
+            (fun (_, fty, _) -> go (name :: seen) fty)
+            sl.sl_fields
+    | _ -> false
+  in
+  go [] ty
+
+(* The [release_dup_at] counterpart: Box/RefCell blocks are
+   shared with the copy and stay, so only Vec buffers (and
+   struct/array interiors holding them) count. *)
+and has_dup_releasable_interior ctx ty =
+  let rec go seen = function
+    | Vec_ty _ -> true
+    | Array_ty (elem, n) -> n > 0 && go seen elem
+    | Struct_ty name ->
+        if List.mem name seen then true
+        else
+          let sl = struct_layout ctx Sla_error.dummy_span name in
+          List.exists
+            (fun (_, fty, _) -> go (name :: seen) fty)
+            sl.sl_fields
+    | _ -> false
+  in
+  go [] ty
+
 (* Deep release of the owned value stored at [addr]: a
    Box/RefCell slot's block is freed after its payload's own
    owned fields (a [Box<Box<T>>] frees the inner block too);
@@ -4680,34 +4724,43 @@ and release_at ctx addr ty =
              elem)
         (List.init n Fun.id)
   | Vec_ty elem ->
-      let stride = vec_elem_stride ctx Sla_error.dummy_span elem in
       let buf = vec_load_buf ctx addr in
-      let len = vec_load_len ctx addr in
-      let i = fresh_reg ctx in
-      emit ctx (Printf.sprintf "%s = 0 as u64" i);
-      let l_cond = fresh_label ctx "VREL_COND" in
-      let l_body = fresh_label ctx "VREL_BODY" in
-      let l_end = fresh_label ctx "VREL_END" in
-      emit_label ctx l_cond;
-      let more = fresh_reg ctx in
-      emit ctx (Printf.sprintf "%s = ult %s, %s" more i len);
-      emit_terminator ctx
-        (Printf.sprintf "br %s -> %s, %s" more l_body l_end);
-      emit_label ctx l_body;
-      let off = fresh_reg ctx in
-      emit ctx (Printf.sprintf "%s = mul %s, %d" off i stride);
-      let slot = fresh_reg ctx in
-      emit ctx (Printf.sprintf "%s = ptr_add %s, %s" slot buf off);
-      Hashtbl.replace ctx.addr_canon slot
-        (vec_canon ctx buf ^ "+dyn");
-      release_at ctx slot elem;
-      (* Release the interior slot pointer before the back
-         edge, like [vec_copy_loop]: a [ptr_add] on a heap
-         base is not ephemeral. *)
-      emit ctx (Printf.sprintf "!%s" slot);
-      emit ctx (Printf.sprintf "%s = add %s, 1" i i);
-      emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
-      emit_label ctx l_end;
+      (* seg80 frontend cleanup (muse 69251): an element
+         with no releasable interior needs no per-element
+         loop at all; only the buffer root release below
+         remains.  When the loop is kept, the interior slot
+         pointer is settled with a move ([^slot]) instead of
+         a release: the slot is not a heap block, the
+         referee only needs the register consumed before
+         the back edge (a [ptr_add] on a heap base is not
+         ephemeral), and a move emits no release on either
+         backend. *)
+      if has_releasable_interior ctx elem then begin
+        let stride = vec_elem_stride ctx Sla_error.dummy_span elem in
+        let len = vec_load_len ctx addr in
+        let i = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = 0 as u64" i);
+        let l_cond = fresh_label ctx "VREL_COND" in
+        let l_body = fresh_label ctx "VREL_BODY" in
+        let l_end = fresh_label ctx "VREL_END" in
+        emit_label ctx l_cond;
+        let more = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = ult %s, %s" more i len);
+        emit_terminator ctx
+          (Printf.sprintf "br %s -> %s, %s" more l_body l_end);
+        emit_label ctx l_body;
+        let off = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = mul %s, %d" off i stride);
+        let slot = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = ptr_add %s, %s" slot buf off);
+        Hashtbl.replace ctx.addr_canon slot
+          (vec_canon ctx buf ^ "+dyn");
+        release_at ctx slot elem;
+        emit ctx (Printf.sprintf "^%s" slot);
+        emit ctx (Printf.sprintf "%s = add %s, 1" i i);
+        emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
+        emit_label ctx l_end
+      end;
       (* Route A: free the current buffer generation's
          alloc root; releasing the loaded [buf] alone is a
          machine no-op (F4 provenance). *)
@@ -4726,31 +4779,37 @@ and release_at ctx addr ty =
 and release_dup_at ctx addr ty =
   match ty with
   | Vec_ty elem ->
-      let stride = vec_elem_stride ctx Sla_error.dummy_span elem in
       let buf = vec_load_buf ctx addr in
-      let len = vec_load_len ctx addr in
-      let i = fresh_reg ctx in
-      emit ctx (Printf.sprintf "%s = 0 as u64" i);
-      let l_cond = fresh_label ctx "VDREL_COND" in
-      let l_body = fresh_label ctx "VDREL_BODY" in
-      let l_end = fresh_label ctx "VDREL_END" in
-      emit_label ctx l_cond;
-      let more = fresh_reg ctx in
-      emit ctx (Printf.sprintf "%s = ult %s, %s" more i len);
-      emit_terminator ctx
-        (Printf.sprintf "br %s -> %s, %s" more l_body l_end);
-      emit_label ctx l_body;
-      let off = fresh_reg ctx in
-      emit ctx (Printf.sprintf "%s = mul %s, %d" off i stride);
-      let slot = fresh_reg ctx in
-      emit ctx (Printf.sprintf "%s = ptr_add %s, %s" slot buf off);
-      Hashtbl.replace ctx.addr_canon slot
-        (vec_canon ctx buf ^ "+dyn");
-      release_dup_at ctx slot elem;
-      emit ctx (Printf.sprintf "!%s" slot);
-      emit ctx (Printf.sprintf "%s = add %s, 1" i i);
-      emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
-      emit_label ctx l_end;
+      (* Same seg80 cleanup as [release_at]: skip the loop
+         when no element interior is duplicated-owned, and
+         settle the interior slot with a move when the loop
+         is kept. *)
+      if has_dup_releasable_interior ctx elem then begin
+        let stride = vec_elem_stride ctx Sla_error.dummy_span elem in
+        let len = vec_load_len ctx addr in
+        let i = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = 0 as u64" i);
+        let l_cond = fresh_label ctx "VDREL_COND" in
+        let l_body = fresh_label ctx "VDREL_BODY" in
+        let l_end = fresh_label ctx "VDREL_END" in
+        emit_label ctx l_cond;
+        let more = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = ult %s, %s" more i len);
+        emit_terminator ctx
+          (Printf.sprintf "br %s -> %s, %s" more l_body l_end);
+        emit_label ctx l_body;
+        let off = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = mul %s, %d" off i stride);
+        let slot = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = ptr_add %s, %s" slot buf off);
+        Hashtbl.replace ctx.addr_canon slot
+          (vec_canon ctx buf ^ "+dyn");
+        release_dup_at ctx slot elem;
+        emit ctx (Printf.sprintf "^%s" slot);
+        emit ctx (Printf.sprintf "%s = add %s, 1" i i);
+        emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
+        emit_label ctx l_end
+      end;
       vec_release_current_root ctx addr buf ~except:None
   | Struct_ty name ->
       if List.mem name ctx.reldup_expanding then begin
@@ -7022,12 +7081,18 @@ and vec_copy_loop ctx span dst_buf src_buf n_reg elem =
   emit ctx (Printf.sprintf "%s = ptr_add %s, %s" dp dst_buf off);
   Hashtbl.replace ctx.addr_canon dp (vec_canon ctx dst_buf ^ "+dyn");
   vec_copy_elem ctx span dp sp elem;
-  (* Release the interior pointers before the back edge (a
-     [ptr_add] on a heap base is not ephemeral), and update
-     the counter with a self-op: a plain register assign
-     would trap RegisterRedefinition on the next iteration. *)
-  emit ctx (Printf.sprintf "!%s" sp);
-  emit ctx (Printf.sprintf "!%s" dp);
+  (* Settle the interior pointers with moves before the
+     back edge (a [ptr_add] on a heap base is not
+     ephemeral), and update the counter with a self-op: a
+     plain register assign would trap
+     RegisterRedefinition on the next iteration.  seg80
+     frontend cleanup (muse 69251): [sp]/[dp] are
+     interior slots, not heap blocks, so a move ([^sp] /
+     [^dp]) consumes the registers without emitting a
+     release on either backend, as in [release_at]'s Vec
+     branch. *)
+  emit ctx (Printf.sprintf "^%s" sp);
+  emit ctx (Printf.sprintf "^%s" dp);
   emit ctx (Printf.sprintf "%s = add %s, 1" i i);
   emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
   emit_label ctx l_end
@@ -8148,28 +8213,38 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
        shared by the byte copy and stay owned by the new
        slots), then free the old buffer through its root,
        so repeated growth leaks no generation. *)
-    let gi = fresh_reg ctx in
-    emit ctx (Printf.sprintf "%s = 0 as u64" gi);
-    let l_gcond = fresh_label ctx "VGROW_REL_COND" in
-    let l_gbody = fresh_label ctx "VGROW_REL_BODY" in
-    let l_gend = fresh_label ctx "VGROW_REL_END" in
-    emit_label ctx l_gcond;
-    let gmore = fresh_reg ctx in
-    emit ctx (Printf.sprintf "%s = ult %s, %s" gmore gi len);
-    emit_terminator ctx
-      (Printf.sprintf "br %s -> %s, %s" gmore l_gbody l_gend);
-    emit_label ctx l_gbody;
-    let goff = fresh_reg ctx in
-    emit ctx (Printf.sprintf "%s = mul %s, %d" goff gi stride);
-    let gslot = fresh_reg ctx in
-    emit ctx (Printf.sprintf "%s = ptr_add %s, %s" gslot oldbuf goff);
-    Hashtbl.replace ctx.addr_canon gslot
-      (vec_canon ctx oldbuf ^ "+dyn");
-    release_dup_at ctx gslot elem;
-    emit ctx (Printf.sprintf "!%s" gslot);
-    emit ctx (Printf.sprintf "%s = add %s, 1" gi gi);
-    emit_terminator ctx (Printf.sprintf "jmp %s" l_gcond);
-    emit_label ctx l_gend;
+    (* seg80 frontend cleanup (muse 69251): when the
+       element has no dup-releasable interior the copy
+       duplicated nothing releasable, so the per-element
+       loop is skipped and only the old buffer root
+       release below remains.  When the loop is kept, the
+       interior slot pointer is settled with a move
+       ([^gslot]) instead of a release, as in
+       [release_at]'s Vec branch. *)
+    if has_dup_releasable_interior ctx elem then begin
+      let gi = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as u64" gi);
+      let l_gcond = fresh_label ctx "VGROW_REL_COND" in
+      let l_gbody = fresh_label ctx "VGROW_REL_BODY" in
+      let l_gend = fresh_label ctx "VGROW_REL_END" in
+      emit_label ctx l_gcond;
+      let gmore = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = ult %s, %s" gmore gi len);
+      emit_terminator ctx
+        (Printf.sprintf "br %s -> %s, %s" gmore l_gbody l_gend);
+      emit_label ctx l_gbody;
+      let goff = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = mul %s, %d" goff gi stride);
+      let gslot = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = ptr_add %s, %s" gslot oldbuf goff);
+      Hashtbl.replace ctx.addr_canon gslot
+        (vec_canon ctx oldbuf ^ "+dyn");
+      release_dup_at ctx gslot elem;
+      emit ctx (Printf.sprintf "^%s" gslot);
+      emit ctx (Printf.sprintf "%s = add %s, 1" gi gi);
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_gcond);
+      emit_label ctx l_gend
+    end;
     if known then
       vec_release_current_root ctx home oldbuf ~except:(Some root)
     else emit ctx (Printf.sprintf "!%s" oldbuf);
