@@ -2211,7 +2211,7 @@ let classify_fast ctx ln t =
           (if t.[0] = '!' then Release reg
            else if t.[0] = '^' then Move_inst reg
            else Try_bare reg)
-          ln.text;
+          t;
         true
     | _ -> false
   end
@@ -2296,7 +2296,7 @@ let classify_fast ctx ln t =
                             in
                             append_inst ctx ln
                               (Op { dst; op; a; b; c; target_ty })
-                              ln.text;
+                              t;
                             true
                           end)
                | Some _ -> false
@@ -2313,32 +2313,32 @@ let classify_fast ctx ln t =
                    (match operand rhs with
                     | Some (v, j) when at_end j ->
                         append_inst ctx ln (Assign { dst; src = v })
-                          ln.text;
+                          t;
                         true
                     | _ -> false))
           | None ->
               (match operand rhs with
                | Some (v, j) when at_end j ->
-                   append_inst ctx ln (Assign { dst; src = v }) ln.text;
+                   append_inst ctx ln (Assign { dst; src = v }) t;
                    true
                | _ -> false)
         end
         else if word_is 0 w1_end "return" || word_is 0 w1_end "ret" then begin
           if i >= n then begin
-            append_inst ctx ln (Return None) ln.text;
+            append_inst ctx ln (Return None) t;
             true
           end
           else
             match operand i with
             | Some (v, j) when at_end j ->
-                append_inst ctx ln (Return (Some v)) ln.text;
+                append_inst ctx ln (Return (Some v)) t;
                 true
             | _ -> false
         end
         else if word_is 0 w1_end "jmp" then begin
           match ident_end i with
           | Some j when at_end j && not (gate_hit i j) ->
-              append_inst ctx ln (Jmp (String.sub t i (j - i))) ln.text;
+              append_inst ctx ln (Jmp (String.sub t i (j - i))) t;
               true
           | _ -> false
         end
@@ -2363,7 +2363,7 @@ let classify_fast ctx ln t =
                                    String.sub t a_start (a_end - a_start);
                                  else_label =
                                    String.sub t b_start (b_end - b_start) })
-                            ln.text;
+                            t;
                           true
                       | _ -> false
                     end
