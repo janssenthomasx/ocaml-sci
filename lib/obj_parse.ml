@@ -87,6 +87,27 @@ let reg_table : (string, reg) Hashtbl.t =
 
 let find_reg s = Hashtbl.find_opt reg_table s
 
+(* ADT scratch: interned operand values.  Reg operands and small
+   immediates repeat millions of times in a corpus unit; sharing
+   the immutable variant box removes one allocation per operand
+   occurrence.  Mem/Label operands stay per-occurrence (their
+   payload differs), as do ops lists and Inst records. *)
+let reg_operand_table : (string, operand) Hashtbl.t =
+  let t = Hashtbl.create 96 in
+  Hashtbl.iter (fun name r -> Hashtbl.replace t name (Reg r)) reg_table;
+  t
+
+let st_operands =
+  Array.init 8 (fun i ->
+      Reg { rname = "st" ^ string_of_int i; rwidth = 80; rindex = i })
+
+let imm_cache =
+  Array.init 513 (fun i -> Imm (Int64.of_int (i - 256)))
+
+let imm_operand v =
+  if v >= -256L && v <= 256L then imm_cache.(Int64.to_int v + 256)
+  else Imm v
+
 (* ---- small string helpers (allocation-light) ---- *)
 
 let trim s =
@@ -272,14 +293,13 @@ let parse_operand ~line ~text s =
     fallback line text "ptr qualifier on non-mem operand"
   else if String.length s = 5 && String.sub s 0 3 = "st("
           && s.[3] >= '0' && s.[3] <= '7' && s.[4] = ')' then
-    Reg { rname = "st" ^ String.make 1 s.[3]; rwidth = 80;
-          rindex = Char.code s.[3] - Char.code '0' }
+    st_operands.(Char.code s.[3] - Char.code '0')
   else
-    match find_reg s with
-    | Some r -> Reg r
+    match Hashtbl.find_opt reg_operand_table s with
+    | Some op -> op
     | None ->
         (match parse_imm s with
-         | Some v -> Imm v
+         | Some v -> imm_operand v
          | None ->
              if is_label s then Label s
              else fallback line text ("unknown operand: " ^ s))
@@ -618,6 +638,11 @@ let reg_slice_table =
   make_slice_table
     (Hashtbl.fold (fun name r acc -> (name, r) :: acc) reg_table [])
 
+let reg_operand_slice_table =
+  make_slice_table
+    (Hashtbl.fold (fun name op acc -> (name, op) :: acc)
+       reg_operand_table [])
+
 let mnem_slice_table =
   make_slice_table
     (Hashtbl.fold (fun name () acc -> (name, name) :: acc) known_mnem [])
@@ -792,14 +817,13 @@ let parse_operand_slice src lo0 hi0 : operand =
   else if hi - lo = 5 && src.[lo] = 's' && src.[lo + 1] = 't'
           && src.[lo + 2] = '(' && src.[lo + 3] >= '0'
           && src.[lo + 3] <= '7' && src.[lo + 4] = ')' then
-    Reg { rname = "st" ^ String.make 1 src.[lo + 3]; rwidth = 80;
-          rindex = Char.code src.[lo + 3] - Char.code '0' }
+    st_operands.(Char.code src.[lo + 3] - Char.code '0')
   else
-    match slice_table_find reg_slice_table src lo hi with
-    | Some r -> Reg r
+    match slice_table_find reg_operand_slice_table src lo hi with
+    | Some op -> op
     | None ->
         (match parse_imm_slice src lo hi with
-         | Some v -> Imm v
+         | Some v -> imm_operand v
          | None ->
              if is_ident_start src.[lo] && scan_ident src lo hi = hi
              then Label (String.sub src lo (hi - lo))
