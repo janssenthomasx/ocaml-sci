@@ -116,7 +116,27 @@ type fnctx = {
      instruction (compile-time hot path) *)
   slot_strs : (string, string) Hashtbl.t;
   label_prefix : string;
+  (* per-function finished const-label cache (compile perf,
+     lazily allocated): const_ref label strings are built once
+     per distinct name instead of re-sanitizing per use *)
+  const_labels : (string, string) Hashtbl.t option ref;
 }
+
+let const_ref_label ctx n =
+  let tbl =
+    match !(ctx.const_labels) with
+    | Some t -> t
+    | None ->
+        let t = Hashtbl.create 8 in
+        ctx.const_labels := Some t;
+        t
+  in
+  match Hashtbl.find_opt tbl n with
+  | Some l -> l
+  | None ->
+      let l = "sa_const_" ^ sanitize n in
+      Hashtbl.replace tbl n l;
+      l
 
 let fresh_label ctx hint =
   ctx.tmp_counter <- ctx.tmp_counter + 1;
@@ -194,7 +214,7 @@ let load_op ctx reg operand =
      | _ ->
          ctx.rax_cache <- None;
          (match operand with
-          | Const_ref n -> emit_lea ctx reg ("sa_const_" ^ sanitize n)
+          | Const_ref n -> emit_lea ctx reg (const_ref_label ctx n)
           | Imm n -> emit_mov_imm ctx reg n
           | Imm_u n -> emit_mov_imm ctx reg n
           | Float_lit f -> emit_mov_imm ctx reg (Int64.bits_of_float f)
@@ -203,7 +223,7 @@ let load_op ctx reg operand =
   else
   match operand with
   | Reg r -> emit_mov_slot ctx reg r
-  | Const_ref n -> emit_lea ctx reg ("sa_const_" ^ sanitize n)
+  | Const_ref n -> emit_lea ctx reg (const_ref_label ctx n)
   | Imm n -> emit_mov_imm ctx reg n
   | Imm_u n -> emit_mov_imm ctx reg n
   | Float_lit f -> emit_mov_imm ctx reg (Int64.bits_of_float f)
@@ -912,6 +932,69 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
     (fun (n, t) -> set_ty n t; Hashtbl.replace hinted n ())
     ty_hints;
   let status_cands = ref [] in
+  (* Per-function callee/const caches (compile perf): prescan type
+     inference and the emit loop each resolved every call site
+     through find_sig (module index match + hash probe) and
+     rebuilt the target label with sprintf+sanitize, and every
+     Borrow through find_const twice.  Distinct names resolve
+     once here; the table is filled after inline expansion (the
+     insts above are post-expansion) and constprop never changes
+     Call func/dst or Borrow src, so the key set stays complete
+     for the emit loop.  Only callee facts are cached: the
+     order-sensitive fallible_regs marking in emit_call and the
+     per-occurrence status_cands order below are untouched. *)
+  (* lazy table allocation: functions whose calls all inlined
+     away (or with no Borrow) never pay for the cache tables *)
+  let callee_cache
+      : (string, bool * prim_type * string) Hashtbl.t option ref =
+    ref None
+  in
+  let callee_info func =
+    let callee_cache =
+      match !callee_cache with
+      | Some t -> t
+      | None ->
+          let t = Hashtbl.create 16 in
+          callee_cache := Some t;
+          t
+    in
+    match Hashtbl.find_opt callee_cache func with
+    | Some v -> v
+    | None ->
+        let v =
+          match find_sig m func with
+          | Some cs ->
+              ( cs.return_fallible,
+                cs.return_ty,
+                if has_body cs then fn_label cs else sanitize func )
+          | None -> (false, I64, sanitize func)
+        in
+        Hashtbl.replace callee_cache func v;
+        v
+  in
+  let const_cache : (string, string option) Hashtbl.t option ref =
+    ref None
+  in
+  let const_label_opt src =
+    let const_cache =
+      match !const_cache with
+      | Some t -> t
+      | None ->
+          let t = Hashtbl.create 8 in
+          const_cache := Some t;
+          t
+    in
+    match Hashtbl.find_opt const_cache src with
+    | Some v -> v
+    | None ->
+        let v =
+          if find_const m src <> None then
+            Some ("sa_const_" ^ sanitize src)
+          else None
+        in
+        Hashtbl.replace const_cache src v;
+        v
+  in
   for i = lo to hi - 1 do
     let inst = insts.(i) in
     collect_regs_in_inst alloc_slot inst;
@@ -975,7 +1058,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
     | Atomic_rmw { dst; ty; _ } ->
         set_ty dst (match ty with Some t -> t | None -> U64)
     | Borrow { dst; src; _ } ->
-        set_ty dst (if find_const m src <> None then Ptr else ty_of_reg src)
+        set_ty dst (if const_label_opt src <> None then Ptr else ty_of_reg src)
     | Assign { dst; src } ->
         if not (Hashtbl.mem hinted dst) then set_ty dst (value_ty_of src)
     | Op { dst; op; a; target_ty; _ } ->
@@ -997,14 +1080,12 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
         set_ty dst rt
     | Ptr_add { dst; _ } -> set_ty dst Ptr
     | Call { dst = Some d; func; _ } ->
-        (match find_sig m func with
-         | Some cs ->
-             set_ty d cs.return_ty;
-             if cs.return_fallible then begin
-               Hashtbl.replace fallible_payload d cs.return_ty;
-               status_cands := d :: !status_cands
-             end
-         | None -> set_ty d I64)
+        let (fallible, ret_ty, _label) = callee_info func in
+        set_ty d ret_ty;
+        if fallible then begin
+          Hashtbl.replace fallible_payload d ret_ty;
+          status_cands := d :: !status_cands
+        end
     | Call_indirect { dst = Some d; _ } -> set_ty d I64
     | Try_op { dst; src; _ } ->
         set_ty dst
@@ -1047,7 +1128,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
        | _ -> ())
     !alloc_dsts;
   let ctx =
-    { buf; fsig; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; slot_strs; label_prefix = ".L" ^ sanitize fsig.fname ^ "_" }
+    { buf; fsig; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; slot_strs; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; const_labels = ref None }
   in
   let label = fn_label fsig in
   emit2 ctx "    .globl " (label);
@@ -1248,14 +1329,13 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
               store_op ctx "rax" dst)
      | Fence _ -> emit ctx "    mfence"
      | Borrow { dst; src; _ } ->
-         if find_const m src <> None then begin
-           emit3 ctx "    lea rax, [rip + sa_const_" (sanitize src) "]";
-           store_op ctx "rax" dst
-         end
-         else begin
-           load_op ctx "rax" (Reg src);
-           store_op ctx "rax" dst
-         end
+         (match const_label_opt src with
+          | Some lbl ->
+              emit3 ctx "    lea rax, [rip + " lbl "]";
+              store_op ctx "rax" dst
+          | None ->
+              load_op ctx "rax" (Reg src);
+              store_op ctx "rax" dst)
      | Move_inst _ -> ()
      | Release r ->
          if Hashtbl.mem alloc_roots r then begin
@@ -1300,17 +1380,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
          emit3 ctx "    cmp qword ptr " (slot_op ctx reg) ", 0";
          emit_cond_jump "e" null_label notnull_label (!i + 1)
      | Call { dst; func; args } ->
-         let callee = find_sig m func in
-         let (fallible, ret_ty) =
-           match callee with
-           | Some cs -> (cs.return_fallible, cs.return_ty)
-           | None -> (false, I64)
-         in
-         let target_label =
-           match callee with
-           | Some cs when has_body cs -> fn_label cs
-           | _ -> sanitize func
-         in
+         let (fallible, ret_ty, target_label) = callee_info func in
          emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty
      | Call_indirect { dst; fn; args; _ } ->
          let n = List.length args in
@@ -2084,8 +2154,24 @@ let exists_names_slice set raw =
    0/1, extra [a-z]: no field needs escaping).  The four tables
    below held 110 tuples as cons/tuple cells, ~349 RELATIVE
    relocations.  Malformed rows raise instead of silently
-   dropping a symbol. *)
-let tuple_raw_siii raw =
+   dropping a symbol.  Parsed tables are memoized process-wide
+   by physical identity of the raw literal (the four call sites
+   pass the same constant object every module), so batch workers
+   emitting many chunks parse the 110 rows once, not per chunk;
+   a non-identical raw string simply reparses. *)
+let tuple_memo cache raw parse =
+  match List.find_opt (fun (k, _) -> k == raw) !cache with
+  | Some (_, v) -> v
+  | None ->
+      let v = parse raw in
+      cache := (raw, v) :: !cache;
+      v
+
+let tuple_cache_siii = ref []
+let tuple_cache_si = ref []
+let tuple_cache_siis = ref []
+
+let tuple_parse_siii raw =
   List.map
     (fun line ->
        match String.split_on_char ' ' line with
@@ -2094,7 +2180,7 @@ let tuple_raw_siii raw =
        | _ -> invalid_arg "tuple_raw_siii")
     (String.split_on_char '\n' raw)
 
-let tuple_raw_si raw =
+let tuple_parse_si raw =
   List.map
     (fun line ->
        match String.split_on_char ' ' line with
@@ -2102,7 +2188,7 @@ let tuple_raw_si raw =
        | _ -> invalid_arg "tuple_raw_si")
     (String.split_on_char '\n' raw)
 
-let tuple_raw_siis raw =
+let tuple_parse_siis raw =
   List.map
     (fun line ->
        match String.split_on_char ' ' line with
@@ -2114,6 +2200,14 @@ let tuple_raw_siis raw =
             c)
        | _ -> invalid_arg "tuple_raw_siis")
     (String.split_on_char '\n' raw)
+
+let tuple_raw_siii raw =
+  tuple_memo tuple_cache_siii raw tuple_parse_siii
+
+let tuple_raw_si raw = tuple_memo tuple_cache_si raw tuple_parse_si
+
+let tuple_raw_siis raw =
+  tuple_memo tuple_cache_siis raw tuple_parse_siis
 
 (* DTLS 1.2 server ASM (B2): cookie exchange, server flight,
    client flight verification, epoch-1 AEAD app data. Mirrors the
