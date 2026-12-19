@@ -113,3 +113,28 @@ U1 已落地：`lib/obj_parse.ml` 行式解析器 + 指令 ADT + 形分类
   串并行/形直方图）。工具 tools/obj_corpus_stats.py 已备
   （助记符行数+单元覆盖双口径）；examples 三例实测 18 种
   助记符、mov 占约三分之一。
+
+## 直出 .o 落地与裁定（2026-12-19）
+
+U2 编码器/ELF 写出（lib/obj_encode.ml）与 U3 `--emit-obj`
+开关（与 `--object` 组合、静态限定、回退 `as` 且不写缓存）
+已落地推送。muse 裁定（relay 66463/66465）：运行时单元
+永久走 `as`、不进编码器（编码器只吃 --object 干净单元）；
+U2 覆盖范围按 komodo 语料 62 形收窄口径验收，超出形整单元
+回退 `as` 是设计内行为；顺序上 komodo 先接 `--object`、删
+finish_asm 文本手术并走 `as` 验等价，编码器不赶在前面，
+U2 对干净单元验证。下一刀：komodo 干净单元语料的形覆盖/
+回退率实测与编码器性能（大单单元 parse+encode 约为 `as`
+1.5 倍、批量小单元靠免进程启动约快 3 倍，见提交信息）。
+
+拒绝桶聚合（2026-12-19）：编码器拒绝结构化为
+stage/bucket/why，bucket 为有界键（encode/<shape>、
+parse/unknown_mnemonic/<mnem>、parse/unknown_directive/<dir>，
+标识符不入桶；内部异常单列 internal 桶，验收须为 0）。
+批量 --emit-obj 结束输出汇总行 attempted/direct/fallback、
+fallback_unit_rate（单元口径）与 fallback_byte_rate（.s
+字节口径，as 工作量代理）及按计数降序的 reject 桶表；
+分母只算实际尝试单元，缓存命中单列 cache_hits 不入分母。
+fork 池子进程经 pipe 回传 outcome，子进程无回传计 internal。
+--runtime --emit-obj 入口硬拒（exit 2），do_build_asm_one
+内亦断言 object-only。

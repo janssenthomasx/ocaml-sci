@@ -28,6 +28,12 @@ type plan = {
   d2_expanded : int ref;
   max_body : int;
   max_inner : int;
+  (* env switches read once in prepare (per module), not per
+     distinct callee in check_inlineable; toggling between
+     emit_asm calls still takes effect *)
+  single_call : bool;
+  multi_call : bool;
+  fallible : bool;
 }
 
 type stats = { sites : int; expanded_insts : int }
@@ -55,7 +61,13 @@ let prepare m =
               | Some "0" -> false | _ -> true);
     d2_expanded = ref 0;
     max_body = env_int "SA_INLINE_MAX_BODY" max_body_insts 0 512;
-    max_inner = env_int "SA_INLINE_MAX_INNER_CALLS" max_inner_calls 0 32 }
+    max_inner = env_int "SA_INLINE_MAX_INNER_CALLS" max_inner_calls 0 32;
+    single_call = (match Sys.getenv_opt "SA_INLINE_SINGLE_CALL" with
+                   | Some "0" -> false | _ -> true);
+    multi_call = (match Sys.getenv_opt "SA_INLINE_MULTI_CALL" with
+                  | Some "0" -> false | _ -> true);
+    fallible = (match Sys.getenv_opt "SA_INLINE_FALLIBLE" with
+                | Some "0" -> false | _ -> true) }
 
 let count_reject plan reason =
   if plan.counting then
@@ -108,21 +120,6 @@ let body_allowed = function
   | Try_op _ | Try_bare _ -> true
   | _ -> false
 
-let single_call_enabled () =
-  match Sys.getenv_opt "SA_INLINE_SINGLE_CALL" with
-  | Some "0" -> false
-  | _ -> true
-
-let multi_call_enabled () =
-  match Sys.getenv_opt "SA_INLINE_MULTI_CALL" with
-  | Some "0" -> false
-  | _ -> true
-
-let fallible_enabled () =
-  match Sys.getenv_opt "SA_INLINE_FALLIBLE" with
-  | Some "0" -> false
-  | _ -> true
-
 (* multi-direct-Call layer: F may hold up to max_inner_calls Calls
    to G1..Gn (v1 was exactly one),
    expanded into the caller with the inner Call preserved verbatim
@@ -142,7 +139,7 @@ let rec check_inlineable plan (s : func_sig) =
   else if s.is_variadic then reject "variadic"
   else if s.ignored then reject "ignored"
   else if s.should_panic then reject "should_panic"
-  else if s.return_fallible && not (fallible_enabled ()) then
+  else if s.return_fallible && not (plan.fallible) then
     reject "fallible"
   else if s.return_ty = V128 then reject "v128_ret"
   else if List.exists (fun p -> p.pty = V128) s.params then
@@ -218,9 +215,9 @@ let rec check_inlineable plan (s : func_sig) =
           let ncalls = List.length !calls in
           if ncalls = 0 then (Some (s, [], !try_srcs <> []), None)
           else if ncalls > plan.max_inner then reject (if ncalls <= 8 then "multi_5_8" else if ncalls <= 16 then "multi_9_16" else "multi_gt16")
-          else if ncalls >= 1 && not (single_call_enabled ()) then
+          else if ncalls >= 1 && not (plan.single_call) then
             reject "single_disabled"
-          else if ncalls > 1 && not (multi_call_enabled ()) then
+          else if ncalls > 1 && not (plan.multi_call) then
             reject "multi_disabled"
           else begin
             (* validate every inner call with the single-call rules;
@@ -233,7 +230,7 @@ let rec check_inlineable plan (s : func_sig) =
                    | Some g ->
                        if gname = s.fname then Some "inner_self"
                        else if g.return_fallible
-                               && not (fallible_enabled ()) then
+                               && not (plan.fallible) then
                          Some "inner_fallible"
                        else if g.is_variadic then Some "inner_variadic"
                        else if g.return_ty = V128 then

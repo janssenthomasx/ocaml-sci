@@ -21,7 +21,15 @@ open Sa_types
 
 type line = { text : string; file : string; lineno : int }
 
-type macro = { mparams : string list; mbody : string list }
+type macro = {
+  mparams : string list;
+  mbody : string list;
+  mlen : int;
+  (* lazily cached raw LHS names containing [%] (caller-visible
+     export templates): recomputing them scanned and stripped
+     every body line on every EXPAND *)
+  mutable mpct_lhs : string list option;
+}
 
 type ctx = {
   seen : (string, bool) Hashtbl.t;
@@ -43,6 +51,21 @@ type ctx = {
   mutable include_stack : string list;
   mutable macro_depth : int;
   mutable expanded_lines : int;
+  (* SA_PROFILE macro-density counters: EXPAND sites, summed
+     macro body lines, [REP] iterations; with the distinct macro
+     count they give the expansion reuse ratio that decides
+     whether a macro plan cache is worth building *)
+  mutable expand_count : int;
+  mutable expand_builtin : int;
+  mutable expand_body_lines : int;
+  mutable expand_distinct : int;
+  mutable expand_distinct_body_lines : int;
+  expand_seen : (string, unit) Hashtbl.t;
+  mutable rep_iters : int;
+  mutable rep_body_lines : int;
+  mutable tm_expand_subst : float;
+  mutable tm_expand_hygiene : float;
+  expand_prof : bool;
   (* canonical path -> content already read this load (or handed
      in from the cache manifest): collect and INCLUDE expansion
      reuse it instead of re-reading the same file *)
@@ -572,8 +595,11 @@ let forbidden_bad line tok =
     ~msg:(Printf.sprintf "forbidden syntax '%s' in SA text" tok)
     ~hint:"SA is flat: use labels + jmp/br and #def offsets, no blocks or keywords" ()
 
-let check_forbidden line =
-  (* single allocation-free pass (compile perf): strings and //
+let forbidden_token line =
+  (* pure verdict form of check_forbidden: the root prescan
+     fusion records the first candidate without trapping, since
+     @target filtering may still remove the line (compile perf).
+     single allocation-free pass: strings and //
      comments are skipped like the old masked scan; error order
      preserved: brace, then keyword, then property chain.  A brace
      traps on sight (it outranks everything, so the rest of the
@@ -591,9 +617,9 @@ let check_forbidden line =
         && raw.[!i0 + 3] = 'n' && raw.[!i0 + 4] = 's'
         && raw.[!i0 + 5] = 't')
   in
-  if skip then ()
+  if skip then None
   else begin
-    let kw = ref None and chain = ref false in
+    let kw = ref None and chain = ref false and bad = ref None in
     let i = ref 0 in
     while !i < n do
       let c = raw.[!i] in
@@ -608,8 +634,10 @@ let check_forbidden line =
       end
       else if c = '/' && !i + 1 < n && raw.[!i + 1] = '/' then
         i := n
-      else if c = '{' || c = '}' then
-        forbidden_bad line (String.make 1 c)
+      else if c = '{' || c = '}' then begin
+        bad := Some (String.make 1 c);
+        i := n
+      end
       else if is_ident_start_fast c then begin
         let a = !i in
         let j = ident_end_from raw n a in
@@ -642,10 +670,18 @@ let check_forbidden line =
       end
       else incr i
     done;
-    match !kw with
-    | Some w -> forbidden_bad line w
-    | None -> if !chain then forbidden_bad line "a.b.c"
+    match !bad with
+    | Some _ as b -> b
+    | None ->
+        (match !kw with
+         | Some _ as w -> w
+         | None -> if !chain then Some "a.b.c" else None)
   end
+
+let check_forbidden line =
+  match forbidden_token line with
+  | Some tok -> forbidden_bad line tok
+  | None -> ()
 
 (* ---------------- macros ---------------- *)
 
@@ -725,7 +761,9 @@ let collect_macros ctx ?known lines =
            if not !closed then
              trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
                ~msg:"unterminated [MACRO] (missing [END_MACRO])" ();
-           let new_mac = { mparams = params; mbody = List.rev !body } in
+           let new_mac =
+             { mparams = params; mbody = List.rev !body;
+               mlen = List.length !body; mpct_lhs = None } in
            (match Hashtbl.find_opt ctx.macros name with
             | Some old_mac
               when old_mac.mparams = new_mac.mparams &&
@@ -2788,9 +2826,6 @@ let subst_params_tbl text (tbl, maxlen) =
       Buffer.add_substring buf text !seg (n - !seg);
       Buffer.contents buf
 
-let subst_params_map text map =
-  subst_params_tbl text (subst_table map)
-
 let replace_word text from_name to_name =
   let n = String.length text and m = String.length from_name in
   let b = Buffer.create n in
@@ -2939,23 +2974,73 @@ let eval_if_cond ctx tok ~file ~lineno =
    only the native segment is kept.  Markers may be bare lines or
    // comments. *)
 let target_marker_of text =
-  let c = first_non_ws text in
-  if c <> '@' && c <> '/' then None
-  else
-  let t = String.trim text in
-  let t =
-    if Util.starts_with t "//" then String.trim (String.sub t 2 (String.length t - 2))
-    else t
-  in
-  if starts_word t "@target-begin" then Some `Begin
-  else if starts_word t "@target-end" then Some `End
-  else if starts_word t "@target" then begin
-    let rest = String.trim (String.sub t 7 (String.length t - 7)) in
-    match Util.split_ws rest with
-    | name :: _ -> Some (`Variant name)
-    | [] -> Some (`Variant "")
+  (* slice probe (compile perf): prescan calls this on every
+     [@]/[/] line and the old form trim-allocated the whole line
+     (plus a sub+trim for [//] comments) only to fail the prefix
+     test on ordinary @extern/@const lines.  In-place equivalent:
+     same first-non-ws gate, same optional [//] strip with
+     String.trim whitespace after it, same starts_word boundary
+     (end of trimmed text, space, or tab), same variant token
+     (split_ws separators are space/tab/CR only). *)
+  let n = String.length text in
+  let i = ref 0 in
+  while !i < n
+        && (text.[!i] = ' ' || text.[!i] = '\t' || text.[!i] = '\r'
+            || text.[!i] = '\n')
+  do
+    incr i
+  done;
+  if !i >= n || (text.[!i] <> '@' && text.[!i] <> '/') then None
+  else begin
+    if text.[!i] = '/' then begin
+      if !i + 1 < n && text.[!i + 1] = '/' then begin
+        i := !i + 2;
+        while !i < n
+              && (text.[!i] = ' ' || text.[!i] = '\t' || text.[!i] = '\r'
+                  || text.[!i] = '\n' || text.[!i] = '\012')
+        do
+          incr i
+        done
+      end
+    end;
+    (* trimmed end: String.trim also strips trailing whitespace,
+       so a marker followed only by whitespace is at end-of-text *)
+    let e = ref n in
+    while !e > !i
+          && (text.[!e - 1] = ' ' || text.[!e - 1] = '\t'
+              || text.[!e - 1] = '\r' || text.[!e - 1] = '\n'
+              || text.[!e - 1] = '\012')
+    do
+      decr e
+    done;
+    let a = !i in
+    let has_prefix p =
+      let m = String.length p in
+      !e - a >= m
+      && (let rec eq j = j >= m || (text.[a + j] = p.[j] && eq (j + 1)) in
+          eq 0)
+      && (!e - a = m || text.[a + m] = ' ' || text.[a + m] = '\t')
+    in
+    if has_prefix "@target-begin" then Some `Begin
+    else if has_prefix "@target-end" then Some `End
+    else if has_prefix "@target" then begin
+      let j = ref (a + 7) in
+      while !j < !e
+            && (text.[!j] = ' ' || text.[!j] = '\t' || text.[!j] = '\r'
+                || text.[!j] = '\n' || text.[!j] = '\012')
+      do
+        incr j
+      done;
+      let k = ref !j in
+      while !k < !e
+            && text.[!k] <> ' ' && text.[!k] <> '\t' && text.[!k] <> '\r'
+      do
+        incr k
+      done;
+      Some (`Variant (String.sub text !j (!k - !j)))
+    end
+    else None
   end
-  else None
 
 (* One fused prescan (compile perf): materialize/collect_macros/
    collect_defs each used to exists-scan the whole line list, three
@@ -2965,10 +3050,23 @@ let target_marker_of text =
    via @target must downgrade macro/def verdicts to unknown. *)
 type prescan = { has_target : bool; has_macro : bool; has_def : bool }
 
-let prescan_lines lines =
+(* [forbidden] (root only): also run the forbidden verdict on
+   every line in this same traversal and return the first
+   candidate instead of trapping -- @target filtering may remove
+   that line, and materialize structure errors outrank forbidden,
+   so the caller raises the candidate only when no target block
+   was present (materialize was then the identity) and otherwise
+   discards it and rescans the retained lines.  INCLUDE lines
+   must not pass [forbidden]: they were never forbidden-checked. *)
+let prescan_lines ?(forbidden = false) lines =
   let ht = ref false and hm = ref false and hd = ref false in
+  let cand = ref None in
   List.iter
     (fun ln ->
+       if forbidden && !cand = None then
+         (match forbidden_token ln with
+          | Some tok -> cand := Some (ln, tok)
+          | None -> ());
        if not (!ht && !hm && !hd) then
          match first_non_ws ln.text with
          | '@' | '/' ->
@@ -2979,7 +3077,7 @@ let prescan_lines lines =
              if not !hd && starts_word ln.text "#def" then hd := true
          | _ -> ())
     lines;
-  { has_target = !ht; has_macro = !hm; has_def = !hd }
+  ({ has_target = !ht; has_macro = !hm; has_def = !hd }, !cand)
 
 let materialize_target_native ?known lines =
   if known = Some false then lines
@@ -3103,6 +3201,10 @@ let rec emit_lines ctx ~depth lines =
                   raw_lhs_names t)
                body
            in
+           if count > 0 then begin
+             ctx.rep_iters <- ctx.rep_iters + count;
+             ctx.rep_body_lines <- ctx.rep_body_lines + count * body_len
+           end;
            for iter = 0 to count - 1 do
              (* One substitution table per iteration, shared by
                 every body line (was rebuilt per line). *)
@@ -3363,7 +3465,7 @@ let rec emit_lines ctx ~depth lines =
                       ctx.include_stack <- canon :: ctx.include_stack;
                       (try
                          let inc_lines = collect_file_canon ctx ~sidecar:false canon in
-                         let pre = prescan_lines inc_lines in
+                         let (pre, _) = prescan_lines inc_lines in
                          let inc_lines =
                            materialize_target_native
                              ~known:pre.has_target inc_lines
@@ -3428,13 +3530,29 @@ let rec emit_lines ctx ~depth lines =
                         ~msg:"INCLUDE_STR!/BYTES! requires one quoted path" ())
              | _ -> false
            in
-           if handled then incr i else begin
+           if handled then begin
+             ctx.expand_builtin <- ctx.expand_builtin + 1;
+             incr i
+           end else begin
            (match Hashtbl.find_opt ctx.macros effective_name with
             | None ->
                 trap_at Trap.Undefined_macro ~file:ln.file ~lineno:ln.lineno
                   ~msg:(Printf.sprintf "undefined macro '%s'" name)
                   ~hint:"macros are defined with [MACRO] NAME %p ... [END_MACRO]" ();
             | Some mac ->
+                ctx.expand_count <- ctx.expand_count + 1;
+                ctx.expand_body_lines <- ctx.expand_body_lines + mac.mlen;
+                if ctx.expand_prof
+                   && not (Hashtbl.mem ctx.expand_seen effective_name)
+                then begin
+                  Hashtbl.replace ctx.expand_seen effective_name ();
+                  ctx.expand_distinct <- ctx.expand_distinct + 1;
+                  ctx.expand_distinct_body_lines <-
+                    ctx.expand_distinct_body_lines + mac.mlen
+                end;
+                let tm_sub0 =
+                  if ctx.expand_prof then Unix.gettimeofday () else 0.0
+                in
                 let bindings =
                   let rec bind params args acc =
                     match (params, args) with
@@ -3462,20 +3580,37 @@ let rec emit_lines ctx ~depth lines =
                   (* names constructed from %parameters (e.g.
                      [async_result_%id_%field]) are caller-visible
                      exports by design and must not be renamed *)
-                  Util.concat_map
-                    (fun raw ->
-                       let t = Util.strip_comment_trim raw in
-                       let lhs_list = raw_lhs_names t
-                       in
-                       Util.filter_map
-                         (fun nm ->
-                            if Util.contains nm "%" then
-                              Some (subst_params_map nm bindings)
-                            else None)
-                         lhs_list)
-                    mac.mbody
+                  (let templates =
+                     match mac.mpct_lhs with
+                     | Some t -> t
+                     | None ->
+                         let t =
+                           Util.concat_map
+                             (fun raw ->
+                                let t = Util.strip_comment_trim raw in
+                                Util.filter
+                                  (fun nm -> Util.contains nm "%")
+                                  (raw_lhs_names t))
+                             mac.mbody
+                         in
+                         mac.mpct_lhs <- Some t;
+                         t
+                   in
+                   Util.map (fun nm -> subst_params_tbl nm subst_tbl) templates)
+                in
+                let tm_hyg0 =
+                  if ctx.expand_prof then begin
+                    let t = Unix.gettimeofday () in
+                    ctx.tm_expand_subst <-
+                      ctx.tm_expand_subst +. (t -. tm_sub0);
+                    t
+                  end else 0.0
                 in
                 let renamed = hygiene_rename ctx ~exclude subst_texts in
+                if ctx.expand_prof then
+                  ctx.tm_expand_hygiene <-
+                    ctx.tm_expand_hygiene
+                    +. (Unix.gettimeofday () -. tm_hyg0);
                 let new_lines =
                   Util.map (fun tx -> { ln with text = tx }) renamed
                 in
@@ -3514,7 +3649,7 @@ let flatten_lines ?contents ~extra_paths root_lines =
       expanded_counter = 0;
       pending_upstream = None;
       macro_serial = 0;
-      sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0;
+      sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled ();
       contents = (match contents with Some c -> c | None -> Hashtbl.create 8);
       sidecar_validated = Hashtbl.create 4 }
   in
@@ -3532,16 +3667,23 @@ let flatten_lines ?contents ~extra_paths root_lines =
         elapsed (List.length lines)
     end
   in
-  let pre = prescan_lines root_lines in
-  report "prescan" t0 root_lines;
+  let (pre, forbidden_cand) = prescan_lines ~forbidden:true root_lines in
+  report "prescan+forbidden" t0 root_lines;
   let tm0 = now () in
   let root_lines =
     materialize_target_native ~known:pre.has_target root_lines
   in
   report "materialize" tm0 root_lines;
   let tf0 = now () in
-  List.iter (check_forbidden) root_lines;
-  report "forbidden" tf0 root_lines;
+  if pre.has_target then begin
+    (* candidate may sit in a filtered segment: rescan retained *)
+    List.iter (check_forbidden) root_lines;
+    report "forbidden-rescan" tf0 root_lines
+  end
+  else
+    (match forbidden_cand with
+     | Some (ln, tok) -> forbidden_bad ln tok
+     | None -> ());
   (* @target filtering may have removed the only macro/#def, so the
      prescan verdicts are only exact when no target block was present *)
   let macro_known = if pre.has_target then None else Some pre.has_macro in
@@ -3557,7 +3699,24 @@ let flatten_lines ?contents ~extra_paths root_lines =
   if profile_enabled () then begin
     let elapsed = Unix.gettimeofday () -. t1 in
     Printf.eprintf "[profile] emit %.3fs insts~%d\n%!"
-      elapsed ctx.inst_count
+      elapsed ctx.inst_count;
+    let reuse_lines =
+      if ctx.expand_distinct_body_lines > 0 then
+        float_of_int ctx.expand_body_lines
+        /. float_of_int ctx.expand_distinct_body_lines
+      else 0.0
+    in
+    let sh_share =
+      if elapsed > 0.0 then
+        (ctx.tm_expand_subst +. ctx.tm_expand_hygiene) /. elapsed *. 100.0
+      else 0.0
+    in
+    Printf.eprintf
+      "[profile] expand user=%d builtin=%d distinct=%d body_lines=%d distinct_body_lines=%d reuse_lines=%.2f rep_iters=%d rep_body_lines=%d subst_exclude=%.3fs hygiene=%.3fs sh_share=%.1f%% macros_defined=%d\n%!"
+      ctx.expand_count ctx.expand_builtin ctx.expand_distinct
+      ctx.expand_body_lines ctx.expand_distinct_body_lines reuse_lines
+      ctx.rep_iters ctx.rep_body_lines ctx.tm_expand_subst
+      ctx.tm_expand_hygiene sh_share (Hashtbl.length ctx.macros)
   end;
   { sigs = List.rev_map (fun n -> Hashtbl.find ctx.sig_tbl n) ctx.sigs_rev;
     consts = List.rev ctx.consts_rev;
@@ -3569,7 +3728,7 @@ let parse_file ?(extra_paths = []) ?contents ?root_lines path =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0;
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled ();
       contents = (match contents with Some c -> c | None -> Hashtbl.create 8);
       sidecar_validated = Hashtbl.create 4 }
   in
@@ -3616,7 +3775,7 @@ let dependency_manifest ?(extra_paths = []) path =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
   in
   let root_lines = collect_file ctx0 ~sidecar:false path in
   (* INCLUDE targets: same ancestor search as macro expansion
@@ -3778,7 +3937,7 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
   in
   let buf = line_buf_create () in
   List.iter
@@ -3803,6 +3962,6 @@ let parse_call_args_text args_text =
       consts = Hashtbl.create 4; extra_paths = []; sigs_rev = []; sig_tbl = Hashtbl.create 64;
       consts_rev = []; const_count = 0; insts_rev = []; inst_count = 0; expanded_counter = 0;
       pending_upstream = None; macro_serial = 0; sig_counter = 0;
-      include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
+      include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
   in
   parse_call_args ctx args_text ~file:"<sab>" ~lineno:0

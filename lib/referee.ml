@@ -33,7 +33,11 @@ module IntSet = Set.Make (struct
   let compare = compare
 end)
 
-let prof_on () = Sys.getenv_opt "SA_PROFILE" <> None
+(* SA_PROFILE read once per verify (below), not per clone/join/
+   block: getenv in those hot paths cost a libc env scan each.
+   Toggling between verify calls still takes effect. *)
+let prof_cached = ref false
+let prof_on () = !prof_cached
 let tm_clone = ref 0.0
 let tm_join = ref 0.0
 let tm_process = ref 0.0
@@ -48,6 +52,13 @@ let stat_blocks = ref 0
 let stat_join_fast = ref 0
 let stat_join_merge_rows = ref 0
 let stat_join_changed = ref 0
+(* rows that triggered mask_changed during join (not strictly
+   merged-mask <> a-side: the locked<-active branch keeps the
+   a-side row yet must re-enqueue to merge side tables, so it
+   counts; flags-only / mb=0 / ephemeral-flag rows do not):
+   the dirty set a future join-pruning pass would have to touch,
+   vs join_merge_rows rows merely visited (SA_PROFILE gate) *)
+let stat_join_diff_rows = ref 0
 
 (* flag bits *)
 let f_ephemeral = 1
@@ -301,18 +312,21 @@ let unknown_or_moved_row fctx inst id m =
 let unknown_or_moved st fctx inst id =
   unknown_or_moved_row fctx inst id (mask_of st id)
 
-let read_check st fctx inst id =
+let read_check_row st fctx inst id =
   let r0 = row_or_zero st id in
   (if r0.flags land f_ephemeral <> 0 && is_consumed_mask r0.mask then ()
    else unknown_or_moved_row fctx inst id r0.mask);
   let m = r0.mask in
   let name = fctx.reg_names.(id) in
-  if m land Cap.mask_borrow_view <> 0 then ()
-  else if m land Cap.mask_locked_mut <> 0 && m <> Cap.mask_untracked then
-    fail fctx inst Trap.Borrow_conflict
-      (Printf.sprintf "register '%s' is mutably borrowed" name) ~reg:name
-      ~expected:Cap.mask_active ~actual:m
-      ~hint:"release the live borrow first (!view)" ()
+  (if m land Cap.mask_borrow_view <> 0 then ()
+   else if m land Cap.mask_locked_mut <> 0 && m <> Cap.mask_untracked then
+     fail fctx inst Trap.Borrow_conflict
+       (Printf.sprintf "register '%s' is mutably borrowed" name) ~reg:name
+       ~expected:Cap.mask_active ~actual:m
+       ~hint:"release the live borrow first (!view)" ());
+  r0
+
+let read_check st fctx inst id = ignore (read_check_row st fctx inst id)
 
 let is_const_origin st id = okind_of st id = o_const
 
@@ -332,7 +346,11 @@ let write_check st fctx inst id =
         ~reg:name ~hint:"@const values are read-only" ();
     (* stores through FFI borrows are the airlock's business *)
     if m land Cap.mask_ffi_borrow <> 0 && r0.flags land f_view_mut = 0 then
-      set_mask_flag st id (m lor Cap.mask_locked_mut) f_view_mut
+      st.rows <-
+        IntMap.add id
+          { r0 with mask = m lor Cap.mask_locked_mut;
+                    flags = r0.flags lor f_view_mut }
+          st.rows
   end
   else if m land Cap.mask_locked_read <> 0 && m land Cap.mask_locked_mut = 0 then
     fail fctx inst Trap.Read_write_conflict
@@ -362,37 +380,57 @@ let upgrade_view_to_mut st fctx inst view_id =
         (* parent = view_id alias: the old two-step update read the
            view mask back after writing the parent, so base the
            merged update on the parent write in that case *)
+        let pr = if parent = view_id then vr else row_or_zero st parent in
         let vmask =
-          if mask_of st parent land Cap.mask_borrow_view = 0 then begin
-            set_mask st parent (Cap.mask_locked_mut);
+          if pr.mask land Cap.mask_borrow_view = 0 then begin
+            st.rows <-
+              IntMap.add parent { pr with mask = Cap.mask_locked_mut } st.rows;
             if parent = view_id then Cap.mask_locked_mut
             else vr.mask lor Cap.mask_locked_mut
           end
           else vr.mask lor Cap.mask_locked_mut
         in
-        set_mask_flag st view_id vmask f_view_mut
+        (* parent = view alias: base on the parent write just made *)
+        let vbase = if parent = view_id then { vr with mask = vmask } else vr in
+        st.rows <-
+          IntMap.add view_id
+            { vbase with mask = vmask; flags = vbase.flags lor f_view_mut }
+            st.rows
     | _ ->
-        set_mask_flag st view_id (vr.mask lor Cap.mask_locked_mut) f_view_mut
+        st.rows <-
+          IntMap.add view_id
+            { vr with mask = vr.mask lor Cap.mask_locked_mut;
+                      flags = vr.flags lor f_view_mut }
+            st.rows
   end
 
 let unlock_view st view_id =
-  (if okind_of st view_id = o_reg then begin
-     let parent = oid_of st view_id in
+  let vr = row_or_zero st view_id in
+  (if vr.okind = o_reg then begin
+     let parent = vr.oid in
      let refs =
        match Hashtbl.find_opt st.locks parent with Some n -> n | None -> 0
      in
      let refs = max 0 (refs - 1) in
      ensure_owned st;
      Hashtbl.replace st.locks parent refs;
-     if refs = 0 &&
-        mask_of st parent land Cap.mask_borrow_view = 0 &&
-        (mask_of st parent land (Cap.mask_locked_read lor Cap.mask_locked_mut) <> 0)
-     then
-       set_mask st parent
-         ((mask_of st parent land lnot (Cap.mask_locked_read lor Cap.mask_locked_mut))
-          lor Cap.mask_active)
+     if refs = 0 then begin
+       let pr = if parent = view_id then vr else row_or_zero st parent in
+       if pr.mask land Cap.mask_borrow_view = 0 &&
+          (pr.mask land (Cap.mask_locked_read lor Cap.mask_locked_mut) <> 0)
+       then
+         st.rows <-
+           IntMap.add parent
+             { pr with
+               mask =
+                 (pr.mask
+                  land lnot (Cap.mask_locked_read lor Cap.mask_locked_mut))
+                 lor Cap.mask_active }
+             st.rows
+     end
    end);
-   if not (is_const_origin st view_id) then
+   (* okind survives the parent-mask write and kid detach above *)
+   if vr.okind <> o_const then
      (match Hashtbl.find_opt st.children view_id with
       | Some kids ->
           (* derived addresses (ptr loads / ptr_adds from the view) outlive
@@ -440,7 +478,12 @@ let move_check st fctx inst id ~escape_stack =
     fail fctx inst Trap.Stack_escape
       (Printf.sprintf "stack allocation '%s' escapes the function" name) ~reg:name
       ~hint:"stack slots die at return; heap-allocate (alloc) escaping values" ();
-  if m <> Cap.mask_untracked then set_mask st id (Cap.mask_consumed)
+  if m <> Cap.mask_untracked then
+    if m land Cap.mask_borrow_view <> 0 then
+      (* unlock_view rewrote the row; preserve its other fields *)
+      set_mask st id (Cap.mask_consumed)
+    else
+      st.rows <- IntMap.add id { r0 with mask = Cap.mask_consumed } st.rows
 
 let root_escapes st returned_id id =
   let rec walk cur depth =
@@ -537,10 +580,14 @@ let do_borrow st fctx inst dst_id src_name mut =
             (Printf.sprintf "register '%s' has live read borrows" src_name)
             ~reg:src_name ~expected:Cap.mask_active ~actual:parent_mask
             ~hint:"release the read borrows before taking a mutable borrow" ();
-        if mut then set_mask st sid (Cap.mask_locked_mut)
+        if mut then
+          st.rows <-
+            IntMap.add sid { sr with mask = Cap.mask_locked_mut } st.rows
         else if parent_mask land Cap.mask_locked_read = 0 &&
                 parent_mask <> Cap.mask_untracked
-        then set_mask st sid (Cap.mask_locked_read)
+        then
+          st.rows <-
+            IntMap.add sid { sr with mask = Cap.mask_locked_read } st.rows
       end;
       let view_mask =
         Cap.mask_active lor Cap.mask_borrow_view lor
@@ -556,7 +603,8 @@ let do_borrow st fctx inst dst_id src_name mut =
 
 let do_release st fctx inst id =
   let name = fctx.reg_names.(id) in
-  let m = mask_of st id in
+  let r0 = row_or_zero st id in
+  let m = r0.mask in
   if m = 0 then
     fail fctx inst Trap.Unknown_register
       (Printf.sprintf "unknown register '%s'" name) ~reg:name ();
@@ -574,7 +622,7 @@ let do_release st fctx inst id =
     fail fctx inst Trap.Borrow_conflict
       (Printf.sprintf "cannot release '%s' while it is borrowed" name) ~reg:name
       ~hint:"release the borrow view (!view); the owner is released separately" ()
-  else set_mask st id (Cap.mask_consumed)
+  else st.rows <- IntMap.add id { r0 with mask = Cap.mask_consumed } st.rows
 
 let ordering_strength = function
   | Relaxed -> 0 | Acquire -> 1 | Release -> 2 | Acq_rel -> 3 | Seq_cst -> 4
@@ -662,16 +710,17 @@ let do_call st fctx inst ~dst ~func ~args ~callee_info =
             | Reg rname ->
                 (match Hashtbl.find_opt fctx.reg_id rname with
                  | Some rid0 ->
-                     (if mask_of st rid0 land Cap.mask_interior_ptr <> 0 then begin
-                        let rec walk cur depth =
+                     let r0 = row_or_zero st rid0 in
+                     (if r0.mask land Cap.mask_interior_ptr <> 0 then begin
+                        let rec walk cur r depth =
                           if depth > 32 || cur < 0 then false
+                          else if r.mask land Cap.mask_borrow_view <> 0 then true
+                          else if r.okind = o_param then true
                           else
-                            let r = row_or_zero st cur in
-                            if r.mask land Cap.mask_borrow_view <> 0 then true
-                            else if r.okind = o_param then true
-                            else walk r.iparent (depth + 1)
+                            let nxt = r.iparent in
+                            walk nxt (row_or_zero st nxt) (depth + 1)
                         in
-                        if walk rid0 0 then
+                        if walk rid0 r0 0 then
                           fail fctx inst Trap.Interior_ptr_escape
                             (Printf.sprintf "interior pointer '%s' cannot cross the %s boundary"
                                rname (if is_extern callee then "extern" else "ffi_wrapper"))
@@ -682,8 +731,7 @@ let do_call st fctx inst ~dst ~func ~args ~callee_info =
          (match (arg.acap, arg.aval) with
           | Borrow, Reg rname ->
               let id = rid fctx inst rname in
-              read_check st fctx inst id;
-              let ir = row_or_zero st id in
+              let ir = read_check_row st fctx inst id in
               if ir.mask land Cap.mask_locked_mut <> 0 &&
                  ir.mask land Cap.mask_borrow_view = 0
               then
@@ -694,7 +742,9 @@ let do_call st fctx inst ~dst ~func ~args ~callee_info =
               if ir.mask land Cap.mask_borrow_view = 0 &&
                  ir.mask land Cap.mask_interior_ptr = 0 &&
                  ir.flags land f_alloc_root <> 0
-              then set_mask st id (Cap.mask_untracked)
+              then
+                st.rows <-
+                  IntMap.add id { ir with mask = Cap.mask_untracked } st.rows
           | Borrow, Const_ref _ -> ()
           | Borrow, Imm _ | Borrow, Imm_u _ -> ()
           | Borrow, _ ->
@@ -709,22 +759,23 @@ let do_call st fctx inst ~dst ~func ~args ~callee_info =
               fail fctx inst Trap.Capability_mismatch
                 (Printf.sprintf "move argument %d of '@%s' must be a register" (idx + 1) func) ();
           | Raw, Reg rname ->
-              ignore (rid fctx inst rname);
               read_check st fctx inst (rid fctx inst rname)
           | Raw, Const_ref _ -> ()
           | Raw, _ -> ()
           | By_value, v ->
-              check_value_read st fctx inst v;
               (match v with
                | Reg rname ->
                    (match Hashtbl.find_opt fctx.reg_id rname with
                     | Some id ->
-                        let ir = row_or_zero st id in
+                        let ir = read_check_row st fctx inst id in
                         if ir.mask land Cap.mask_active <> 0 &&
                            ir.mask land Cap.mask_borrow_view = 0
-                        then set_mask st id (Cap.mask_untracked)
-                    | _ -> ())
-               | _ -> ()))
+                        then
+                          st.rows <-
+                            IntMap.add id { ir with mask = Cap.mask_untracked }
+                              st.rows
+                    | None -> ())
+               | _ -> check_value_read st fctx inst v))
          end);
         go (idx + 1) (match params with [] -> [] | _ :: t -> t) rest
   in
@@ -1197,18 +1248,18 @@ let join_states_go a b =
                let ma = ra.mask and mb = rb.mask in
                if ma = mb then Some ra
                else if ma = 0 then begin
-                 if mb <> 0 then mask_changed := true;
+                 if mb <> 0 then (mask_changed := true; incr stat_join_diff_rows);
                  Some rb
                end
                else if mb = 0 then Some ra
                else if (ra.flags land f_ephemeral <> 0) ||
                        (rb.flags land f_ephemeral <> 0) then begin
                  let nm = if ma = Cap.mask_consumed then mb else ma in
-                 if nm <> ma then mask_changed := true;
+                 if nm <> ma then (mask_changed := true; incr stat_join_diff_rows);
                  Some { ra with mask = nm; flags = ra.flags lor f_ephemeral }
                end
                else if ma = Cap.mask_untracked || mb = Cap.mask_untracked then begin
-                 if Cap.mask_untracked <> ma then mask_changed := true;
+                 if Cap.mask_untracked <> ma then (mask_changed := true; incr stat_join_diff_rows);
                  Some { ra with mask = Cap.mask_untracked }
                end
                else if ma land Cap.mask_borrow_view <> 0 &&
@@ -1216,25 +1267,25 @@ let join_states_go a b =
                        ma land Cap.mask_active <> 0 &&
                        mb land Cap.mask_active <> 0 then
                  begin
-                   if (ma land mb) <> ma then mask_changed := true;
+                   if (ma land mb) <> ma then (mask_changed := true; incr stat_join_diff_rows);
                    Some { ra with mask = ma land mb }
                  end
                else if (ma land lnot Cap.mask_immutable) = Cap.mask_active &&
                        (mb land (Cap.mask_locked_read lor Cap.mask_locked_mut)) <> 0 &&
                        (mb land Cap.mask_active) = 0 then begin
-                 if mb <> ma then mask_changed := true;
+                 if mb <> ma then (mask_changed := true; incr stat_join_diff_rows);
                  Some rb
                end
                else if (mb land lnot Cap.mask_immutable) = Cap.mask_active &&
                        (ma land (Cap.mask_locked_read lor Cap.mask_locked_mut)) <> 0 &&
                        (ma land Cap.mask_active) = 0 then begin
-                 if ma <> mb then mask_changed := true;
+                 if ma <> mb then (mask_changed := true; incr stat_join_diff_rows);
                  Some ra
                end
                else if (ra.flags land f_moved <> 0) ||
                        (rb.flags land f_moved <> 0) then begin
                  let nm = if ma = Cap.mask_consumed then mb else ma in
-                 if nm <> ma then mask_changed := true;
+                 if nm <> ma then (mask_changed := true; incr stat_join_diff_rows);
                  Some { ra with mask = nm }
                end
                else begin
@@ -1243,7 +1294,7 @@ let join_states_go a b =
                end
            | Some ra, None -> Some ra
            | None, Some rb ->
-               if rb.mask <> 0 then mask_changed := true;
+               if rb.mask <> 0 then (mask_changed := true; incr stat_join_diff_rows);
                Some rb
            | None, None -> None)
         a.rows b.rows
@@ -1589,12 +1640,11 @@ let verify_func module_ const_index callees fsig =
     fsig.params;
   let in_states : state option array = Array.make nblocks None in
   if nblocks > 0 then in_states.(0) <- Some entry_state;
-  (* Predecessor counts + acyclic stability: a block whose
-     predecessors are all stable (processed exactly once) and which
-     has received all of their arrivals may be processed in place
-     on its input state without cloning. *)
+  (* Predecessor counts for the straight-line chain walk below:
+     a block with exactly one predecessor on a sole-successor
+     edge from the entry may be processed in place on its input
+     state without cloning. *)
   let pred_counts = Array.make nblocks 0 in
-  let preds : int list array = Array.make nblocks [] in
   let succs_of : int list array = Array.make nblocks [] in
   (* Rich successor cache (compile perf): (block, target idx,
      label) per edge, built once here; the worklist loop used to
@@ -1627,9 +1677,7 @@ let verify_func module_ const_index callees fsig =
     let succ_blocks = Util.map (fun (sb, _, _) -> sb) rich in
     succs_of.(b) <- succ_blocks;
     List.iter
-      (fun sb ->
-         pred_counts.(sb) <- pred_counts.(sb) + 1;
-         preds.(sb) <- b :: preds.(sb))
+      (fun sb -> pred_counts.(sb) <- pred_counts.(sb) + 1)
       succ_blocks
   done;
   (* Straight-line chains from the entry block: blocks reachable by
@@ -1637,7 +1685,7 @@ let verify_func module_ const_index callees fsig =
      one predecessor.  Their state object is uniquely owned, so
      they may be processed in place; everything else clones. *)
   let in_chain = Array.make nblocks false in
-  (if nblocks > 0 && preds.(0) = [] then begin
+  (if nblocks > 0 && pred_counts.(0) = 0 then begin
      let rec walk b =
        if not in_chain.(b) then begin
          in_chain.(b) <- true;
@@ -1650,7 +1698,6 @@ let verify_func module_ const_index callees fsig =
      in
      walk 0
    end);
-  let arrivals = Array.make nblocks 0 in
   (* worklist as a min-heap by block index: processing in near-topological
      order prevents join blocks from being evaluated before all forward
      predecessors have arrived (structured if/else joins) *)
@@ -1740,7 +1787,6 @@ let verify_func module_ const_index callees fsig =
          done;
          if prof_on () then tm_process := !tm_process +. (Unix.gettimeofday () -. tp_);
          let propagate ~move sb target_idx lname =
-           arrivals.(sb) <- arrivals.(sb) + 1;
            match in_states.(sb) with
            | None ->
                in_states.(sb) <- Some (if move then st else clone_state st);
@@ -1915,6 +1961,7 @@ let fn_size_limit = ref default_fn_size_limit
 let verify module_ =
   stat_clones := 0; stat_joins := 0; stat_blocks := 0;
   stat_join_fast := 0; stat_join_merge_rows := 0; stat_join_changed := 0;
+  stat_join_diff_rows := 0;
   tm_clone := 0.0; tm_join := 0.0; tm_process := 0.0;
   let profile = Sys.getenv_opt "SA_PROFILE" <> None in
   let t_pre = if profile then Unix.gettimeofday () else 0.0 in
@@ -1959,8 +2006,8 @@ let verify module_ =
        end)
     module_.sigs;
   if profile then
-    Printf.eprintf "[profile] verify-body total %.3fs clones=%d joins=%d join_fast=%d join_merge_rows=%d join_changed=%d blocks=%d clone=%.2fs join=%.2fs process=%.2fs\n%!"
+    Printf.eprintf "[profile] verify-body total %.3fs clones=%d joins=%d join_fast=%d join_merge_rows=%d join_changed=%d join_diff_rows=%d blocks=%d clone=%.2fs join=%.2fs process=%.2fs\n%!"
       (Unix.gettimeofday () -. t0) !stat_clones !stat_joins !stat_join_fast
-      !stat_join_merge_rows !stat_join_changed !stat_blocks
+      !stat_join_merge_rows !stat_join_changed !stat_join_diff_rows !stat_blocks
       !tm_clone !tm_join !tm_process;
   !total

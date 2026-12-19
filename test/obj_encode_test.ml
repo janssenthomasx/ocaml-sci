@@ -1,0 +1,169 @@
+(* Regression tests for the direct .o parser/encoder
+   (Obj_parse / Obj_encode).  Standalone: run
+   ./_build/default/test/obj_encode_test.exe *)
+
+let failures = ref 0
+
+let check name cond =
+  if cond then Printf.printf "ok   %s\n%!" name
+  else begin
+    incr failures;
+    Printf.printf "FAIL %s\n%!" name
+  end
+
+let ascii_bytes src =
+  match Obj_parse.parse src with
+  | Error fb -> Error fb.Obj_parse.fb_why
+  | Ok items ->
+      let rec go = function
+        | [] -> Error "no .ascii found"
+        | Obj_parse.Directive (Obj_parse.D_ascii b) :: _ -> Ok b
+        | _ :: r -> go r
+      in
+      go items
+
+let () =
+  (* strip_comment escaped-quote defect (muse relay 66463):
+     an escaped quote inside .ascii must not end the string,
+     so a following # is data, not a comment start. *)
+  check "ascii escaped quote then hash"
+    (ascii_bytes "    .ascii \"a\\\"#b\"\n" = Ok "a\"#b");
+  check "ascii escaped backslash then hash inside"
+    (ascii_bytes "    .ascii \"a\\\\#b\"\n" = Ok "a\\#b");
+  check "ascii hash only"
+    (ascii_bytes "    .ascii \"#not comment\"\n" = Ok "#not comment");
+  check "ascii then real comment"
+    (ascii_bytes "    .ascii \"x\" # comment\n" = Ok "x");
+  check "ascii trailing escaped backslash then comment"
+    (ascii_bytes "    .ascii \"a\\\\\" # comment\n" = Ok "a\\");
+  check "ascii octal escape then hash"
+    (ascii_bytes "    .ascii \"a\\012#b\"\n" = Ok "a\n#b");
+  (* whole-unit fallback: unknown shape is Error, never partial *)
+  check "unknown mnemonic falls back"
+    (match
+       Obj_encode.encode_string
+         ".intel_syntax noprefix\n.text\nh:\n    vaddpd ymm0, ymm1, ymm2\n"
+     with
+     | Error _ -> true
+     | Ok _ -> false);
+  (* minimal direct encode produces an ELF relocatable *)
+  check "minimal encode is ELF"
+    (match
+       Obj_encode.encode_string
+         (".intel_syntax noprefix\n.text\n.globl f\nf:\n"
+          ^ "    lea rax, [rip + msg]\n    ret\n"
+          ^ "    .section .rodata\nmsg:\n    .ascii \"a\\\"#b\"\n"
+          ^ "    .section .note.GNU-stack,\"\",@progbits\n")
+     with
+     | Ok bytes ->
+         String.length bytes > 64
+         && String.sub bytes 0 4 = "\x7fELF"
+     | Error _ -> false);
+  (* strict slice fast path: common shapes parse identically to
+     the generic parser (mem scale/disp, rip label, width ptr,
+     hex/negative imm, label+inst on one line, trailing comment
+     and unknown operand still take the generic path) *)
+  let encodes src =
+    match Obj_encode.encode_string src with Ok _ -> true | Error _ -> false
+  in
+  let hdr = ".intel_syntax noprefix\n.text\n.globl f\nf:\n" in
+  check "fast mem scale and disp"
+    (encodes (hdr ^ "    lea rax, [rbx + rcx*4 - 32]\n    ret\n"));
+  check "fast width ptr mem"
+    (encodes (hdr ^ "    mov qword ptr [rbp-8], rax\n"
+              ^ "    mov eax, dword ptr [rbp+16]\n    ret\n"));
+  check "fast hex and negative imm"
+    (encodes (hdr ^ "    mov rax, 0x1234\n    add rax, -7\n    ret\n"));
+  check "fast label and inst same line"
+    (encodes (hdr ^ ".Lf_loop: add rax, 1\n    jmp .Lf_loop\n"));
+  check "fast trailing comment generic path"
+    (encodes (hdr ^ "    mov rax, 1 # set one\n    ret\n"));
+  check "unknown operand falls back"
+    (not (encodes (hdr ^ "    mov rax, [rbp + ]\n    ret\n")));
+  check "bad mem term falls back"
+    (not (encodes (hdr ^ "    mov rax, [rbp * 3]\n    ret\n")));
+  (* structured reject buckets: bounded keys, internal separate *)
+  let bucket src =
+    match Obj_encode.encode_string_classified src with
+    | Ok _ -> "ok"
+    | Error rj -> rj.Obj_encode.rj_bucket
+  in
+  check "reject bucket unknown mnemonic"
+    (bucket (hdr ^ "    vaddpd ymm0, ymm1, ymm2\n")
+     = "parse/unknown_mnemonic/vaddpd");
+  check "reject bucket unknown operand drops identifier"
+    (bucket (hdr ^ "    mov rax, [rbp + ]\n")
+     = "parse/unknown_operand"
+     || bucket (hdr ^ "    mov rax, [rbp + ]\n")
+        = "parse/empty_term_in_mem_operand");
+  check "reject bucket encode shape"
+    (bucket (hdr ^ "    mov rax, xmm0\n") = "encode/mov:r64,xmm");
+  check "reject bucket duplicate label"
+    (bucket (hdr ^ "f:\n    ret\n") = "encode/duplicate_label");
+  (* streaming fusion reject precedence is source order: an early
+     encode reject beats a later parse reject, and vice versa *)
+  check "streaming early encode reject wins"
+    (bucket (hdr ^ "f:\n    vaddpd ymm0, ymm1, ymm2\n")
+     = "encode/duplicate_label");
+  check "streaming early parse reject wins"
+    (bucket (hdr ^ "    vaddpd ymm0, ymm1, ymm2\nf:\n")
+     = "parse/unknown_mnemonic/vaddpd");
+  (* silent-misencode guards: forms as rejects or treats
+     differently must fall back, never direct-encode *)
+  check "pause with operand falls back"
+    (not (encodes (hdr ^ "    pause rax\n    ret\n")));
+  check "section flags fall back"
+    (not (encodes (hdr ^ "    ret\n    .section .rodata,\"aw\",@progbits\nmsg:\n    .byte 1\n")));
+  check "bss byte falls back"
+    (not (encodes (hdr ^ "    ret\n    .section .bss\nx:\n    .byte 1\n")));
+  check "bss quad imm falls back"
+    (not (encodes (hdr ^ "    ret\n    .section .bss\nx:\n    .quad 1\n")));
+  check "byte out of range falls back"
+    (not (encodes (hdr ^ "    ret\n    .section .rodata\nmsg:\n    .byte 256\n")));
+  check "alias to undefined falls back"
+    (bucket (hdr ^ "    call g\n    ret\n    .globl g\n    .set g, ext\n")
+     = "encode/alias_undefined");
+  check "type-only symbol falls back"
+    (bucket (hdr ^ "    ret\n    .type ghost, @function\n")
+     = "encode/type_only_symbol");
+  check "long unknown mnemonic bucket bounded"
+    (bucket (hdr ^ "    vaddpdxxxxxxxxxxxxxxxxxxxxxxxxxxxx ymm0\n")
+     = "parse/unknown_mnemonic/other");
+  (* movsx 32-bit source = movsxd encoding (komodo relay 66621:
+     Unix stat runtime block); movzx 32-bit and unsized movsx
+     are rejected by as and must fall back *)
+  let contains hay needle =
+    let hl = String.length hay and nl = String.length needle in
+    let rec go i = i + nl <= hl && (String.sub hay i nl = needle || go (i + 1)) in
+    go 0
+  in
+  let encoded_bytes src =
+    match Obj_encode.encode_string src with Ok b -> b | Error _ -> ""
+  in
+  check "movsx r64, dword ptr encodes as movsxd"
+    (contains
+       (encoded_bytes (hdr ^ "    movsx rax, dword ptr [rax+24]\n    ret\n"))
+       "\x48\x63\x40\x18");
+  check "movsx r32, dword ptr encodes as movsxd"
+    (contains
+       (encoded_bytes (hdr ^ "    movsx eax, dword ptr [rax+24]\n    ret\n"))
+       "\x63\x40\x18");
+  check "movsx r8, dword ptr [r9+24] rex bits"
+    (contains
+       (encoded_bytes (hdr ^ "    movsx r8, dword ptr [r9+24]\n    ret\n"))
+       "\x4d\x63\x41\x18");
+  check "movsx r64, r32 encodes as movsxd"
+    (contains
+       (encoded_bytes (hdr ^ "    movsx rax, eax\n    ret\n"))
+       "\x48\x63\xc0");
+  check "movzx 32-bit source falls back"
+    (not (encodes (hdr ^ "    movzx rax, dword ptr [rax+24]\n    ret\n")));
+  check "movsx unsized mem falls back"
+    (not (encodes (hdr ^ "    movsx rax, [rax+24]\n    ret\n")));
+  check "scale overflow falls back not crash"
+    (not (encodes (hdr ^ "    mov rax, [rbx + rcx*99999999999999999999] # x\n    ret\n")));
+  if !failures > 0 then begin
+    Printf.printf "%d failures\n%!" !failures;
+    exit 1
+  end else
+    Printf.printf "all obj_encode tests passed\n%!"

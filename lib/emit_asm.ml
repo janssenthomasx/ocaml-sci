@@ -116,7 +116,27 @@ type fnctx = {
      instruction (compile-time hot path) *)
   slot_strs : (string, string) Hashtbl.t;
   label_prefix : string;
+  (* per-function finished const-label cache (compile perf,
+     lazily allocated): const_ref label strings are built once
+     per distinct name instead of re-sanitizing per use *)
+  const_labels : (string, string) Hashtbl.t option ref;
 }
+
+let const_ref_label ctx n =
+  let tbl =
+    match !(ctx.const_labels) with
+    | Some t -> t
+    | None ->
+        let t = Hashtbl.create 8 in
+        ctx.const_labels := Some t;
+        t
+  in
+  match Hashtbl.find_opt tbl n with
+  | Some l -> l
+  | None ->
+      let l = "sa_const_" ^ sanitize n in
+      Hashtbl.replace tbl n l;
+      l
 
 let fresh_label ctx hint =
   ctx.tmp_counter <- ctx.tmp_counter + 1;
@@ -194,7 +214,7 @@ let load_op ctx reg operand =
      | _ ->
          ctx.rax_cache <- None;
          (match operand with
-          | Const_ref n -> emit_lea ctx reg ("sa_const_" ^ sanitize n)
+          | Const_ref n -> emit_lea ctx reg (const_ref_label ctx n)
           | Imm n -> emit_mov_imm ctx reg n
           | Imm_u n -> emit_mov_imm ctx reg n
           | Float_lit f -> emit_mov_imm ctx reg (Int64.bits_of_float f)
@@ -203,7 +223,7 @@ let load_op ctx reg operand =
   else
   match operand with
   | Reg r -> emit_mov_slot ctx reg r
-  | Const_ref n -> emit_lea ctx reg ("sa_const_" ^ sanitize n)
+  | Const_ref n -> emit_lea ctx reg (const_ref_label ctx n)
   | Imm n -> emit_mov_imm ctx reg n
   | Imm_u n -> emit_mov_imm ctx reg n
   | Float_lit f -> emit_mov_imm ctx reg (Int64.bits_of_float f)
@@ -835,7 +855,7 @@ let collect_regs_in_inst add inst =
   | Va_op { operands; _ } -> List.iter add operands
   | Fence _ | Jmp _ | Early_return | Label _ | Native _ -> ()
 
-let emit_function ~link ~mode ~inline_plan m fsig texts buf =
+let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
   let (insts, ty_hints) =
     match inline_plan with
     | Some plan ->
@@ -866,7 +886,13 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
   let reg_ty : (string, prim_type) Hashtbl.t =
     Hashtbl.create (max 32 (min 8192 (hi / 4)))
   in
-  let fallible_payload : (string, prim_type) Hashtbl.t = Hashtbl.create 8 in
+  (* lazy: most functions have no fallible call *)
+  let fallible_payload : (string, prim_type) Hashtbl.t option ref = ref None in
+  let fallible_payload_tbl () =
+    match !fallible_payload with
+    | Some t -> t
+    | None -> let t = Hashtbl.create 8 in fallible_payload := Some t; t
+  in
   let set_ty n t = Hashtbl.replace reg_ty n t in
   let ty_of_reg n =
     match Hashtbl.find_opt reg_ty n with Some t -> t | None -> I64
@@ -907,11 +933,79 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
     (fun prm -> alloc_slot prm.pname; set_ty prm.pname prm.pty;
        bump_def prm.pname)
     fsig.params;
-  let hinted : (string, unit) Hashtbl.t = Hashtbl.create 8 in
-  List.iter
-    (fun (n, t) -> set_ty n t; Hashtbl.replace hinted n ())
-    ty_hints;
+  (* lazy: only inline-expanded callers carry type hints *)
+  let hinted : (string, unit) Hashtbl.t option =
+    match ty_hints with
+    | [] -> None
+    | _ ->
+        let t = Hashtbl.create 8 in
+        List.iter (fun (n, ty) -> set_ty n ty; Hashtbl.replace t n ()) ty_hints;
+        Some t
+  in
   let status_cands = ref [] in
+  (* Per-function callee/const caches (compile perf): prescan type
+     inference and the emit loop each resolved every call site
+     through find_sig (module index match + hash probe) and
+     rebuilt the target label with sprintf+sanitize, and every
+     Borrow through find_const twice.  Distinct names resolve
+     once here; the table is filled after inline expansion (the
+     insts above are post-expansion) and constprop never changes
+     Call func/dst or Borrow src, so the key set stays complete
+     for the emit loop.  Only callee facts are cached: the
+     order-sensitive fallible_regs marking in emit_call and the
+     per-occurrence status_cands order below are untouched. *)
+  (* lazy table allocation: functions whose calls all inlined
+     away (or with no Borrow) never pay for the cache tables *)
+  let callee_cache
+      : (string, bool * prim_type * string) Hashtbl.t option ref =
+    ref None
+  in
+  let callee_info func =
+    let callee_cache =
+      match !callee_cache with
+      | Some t -> t
+      | None ->
+          let t = Hashtbl.create 16 in
+          callee_cache := Some t;
+          t
+    in
+    match Hashtbl.find_opt callee_cache func with
+    | Some v -> v
+    | None ->
+        let v =
+          match find_sig m func with
+          | Some cs ->
+              ( cs.return_fallible,
+                cs.return_ty,
+                if has_body cs then fn_label cs else sanitize func )
+          | None -> (false, I64, sanitize func)
+        in
+        Hashtbl.replace callee_cache func v;
+        v
+  in
+  let const_cache : (string, string option) Hashtbl.t option ref =
+    ref None
+  in
+  let const_label_opt src =
+    let const_cache =
+      match !const_cache with
+      | Some t -> t
+      | None ->
+          let t = Hashtbl.create 8 in
+          const_cache := Some t;
+          t
+    in
+    match Hashtbl.find_opt const_cache src with
+    | Some v -> v
+    | None ->
+        let v =
+          if find_const m src <> None then
+            Some ("sa_const_" ^ sanitize src)
+          else None
+        in
+        Hashtbl.replace const_cache src v;
+        v
+  in
   for i = lo to hi - 1 do
     let inst = insts.(i) in
     collect_regs_in_inst alloc_slot inst;
@@ -975,9 +1069,11 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
     | Atomic_rmw { dst; ty; _ } ->
         set_ty dst (match ty with Some t -> t | None -> U64)
     | Borrow { dst; src; _ } ->
-        set_ty dst (if find_const m src <> None then Ptr else ty_of_reg src)
+        set_ty dst (if const_label_opt src <> None then Ptr else ty_of_reg src)
     | Assign { dst; src } ->
-        if not (Hashtbl.mem hinted dst) then set_ty dst (value_ty_of src)
+        if (match hinted with
+            | None -> true | Some t -> not (Hashtbl.mem t dst))
+        then set_ty dst (value_ty_of src)
     | Op { dst; op; a; target_ty; _ } ->
         let rt =
           if op_is_float op && not (op_is_compare op) then
@@ -997,19 +1093,19 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
         set_ty dst rt
     | Ptr_add { dst; _ } -> set_ty dst Ptr
     | Call { dst = Some d; func; _ } ->
-        (match find_sig m func with
-         | Some cs ->
-             set_ty d cs.return_ty;
-             if cs.return_fallible then begin
-               Hashtbl.replace fallible_payload d cs.return_ty;
-               status_cands := d :: !status_cands
-             end
-         | None -> set_ty d I64)
+        let (fallible, ret_ty, _label) = callee_info func in
+        set_ty d ret_ty;
+        if fallible then begin
+          Hashtbl.replace (fallible_payload_tbl ()) d ret_ty;
+          status_cands := d :: !status_cands
+        end
     | Call_indirect { dst = Some d; _ } -> set_ty d I64
     | Try_op { dst; src; _ } ->
         set_ty dst
-          (match Hashtbl.find_opt fallible_payload src with
-           | Some t -> t
+          (match !fallible_payload with
+           | Some t ->
+               (match Hashtbl.find_opt t src with
+                | Some t -> t | None -> I64)
            | None -> I64)
     | Raw_cast { dst; _ } | Assume_safe { dst; _ } | Assume_borrow { dst; _ } ->
         set_ty dst Ptr
@@ -1025,13 +1121,20 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
   let (insts, _cp_stats, removed_uses, removed_br_uses) =
     Constprop_asm.transform ~params:fsig.params
       ~return_fallible:fsig.return_fallible ~ty_of_reg
-      ~defs ~targets:jump_targets insts
+      ~defs ~targets:jump_targets ~enabled:constprop insts
   in
   (* F4 Release provenance: reg defined exactly once, by heap Alloc,
      and not a param -> Release frees; borrow/scalar/stack/assign
      results stay no-op (leak but safe).  arena_alloc roots are
      excluded: ownership already transferred to the arena/GC, so
-     !p on them is a machine no-op and never recycles the block. *)
+     !p on them is a machine no-op and never recycles the block.
+     Home-slot extension (relay 66416): a load from a non-escaping
+     home slot that only ever stores alloc roots (or 0) inherits
+     the provenance, so a Vec buffer dropped through its home
+     slot really frees; see Release_prov for the exact rules.
+     Constprop preserves Alloc/Load/Store shapes and never
+     substitutes a pointer register, so the post-constprop body
+     is the right input here. *)
   let decr tbl r =
     match Hashtbl.find_opt tbl r with
     | Some c -> decr c
@@ -1039,17 +1142,36 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
   in
   List.iter (decr value_uses) removed_uses;
   List.iter (decr br_uses) removed_br_uses;
-  let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
-  List.iter
-    (fun dst ->
-       match Hashtbl.find_opt defs dst with
-       | Some c when !c = 1 -> Hashtbl.replace alloc_roots dst ()
-       | _ -> ())
-    !alloc_dsts;
-  let ctx =
-    { buf; fsig; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; slot_strs; label_prefix = ".L" ^ sanitize fsig.fname ^ "_" }
+  (* lazy: functions without heap alloc never build the set *)
+  let is_alloc_root =
+    match !alloc_dsts with
+    | [] -> (fun _ -> false)
+    | dsts ->
+        let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+        List.iter
+          (fun dst ->
+             match Hashtbl.find_opt defs dst with
+             | Some c when !c = 1 -> Hashtbl.replace alloc_roots dst ()
+             | _ -> ())
+          dsts;
+        Release_prov.extend
+          ~single:(fun r ->
+            match Hashtbl.find_opt defs r with
+            | Some c -> !c = 1
+            | None -> false)
+          ~roots:alloc_roots insts lo hi;
+        (fun r -> Hashtbl.mem alloc_roots r)
   in
-  let label = fn_label fsig in
+  let ctx =
+    { buf; fsig; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; slot_strs; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; const_labels = ref None }
+  in
+  (* same value as fn_label fsig, reusing the sanitized name
+     already computed for label_prefix *)
+  let label =
+    if fsig.fkind = Test_func then Printf.sprintf "_sa_test_%d" fsig.fid
+    else "sa_f_" ^ String.sub ctx.label_prefix 2
+           (String.length ctx.label_prefix - 3)
+  in
   emit2 ctx "    .globl " (label);
   emit3 ctx "    .type " label ", @function";
   emit2 ctx label ":";
@@ -1108,7 +1230,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
           let rec scan j =
             if j < hi then
               match insts.(j).body with
-              | Release r when not (Hashtbl.mem alloc_roots r) -> scan (j + 1)
+              | Release r when not (is_alloc_root r) -> scan (j + 1)
               | Move_inst _ -> scan (j + 1)
               | Br { cond; then_label; else_label } when cond = dst ->
                   Some (j, then_label, else_label)
@@ -1248,17 +1370,16 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
               store_op ctx "rax" dst)
      | Fence _ -> emit ctx "    mfence"
      | Borrow { dst; src; _ } ->
-         if find_const m src <> None then begin
-           emit3 ctx "    lea rax, [rip + sa_const_" (sanitize src) "]";
-           store_op ctx "rax" dst
-         end
-         else begin
-           load_op ctx "rax" (Reg src);
-           store_op ctx "rax" dst
-         end
+         (match const_label_opt src with
+          | Some lbl ->
+              emit3 ctx "    lea rax, [rip + " lbl "]";
+              store_op ctx "rax" dst
+          | None ->
+              load_op ctx "rax" (Reg src);
+              store_op ctx "rax" dst)
      | Move_inst _ -> ()
      | Release r ->
-         if Hashtbl.mem alloc_roots r then begin
+         if is_alloc_root r then begin
            load_op ctx "rdi" (Reg r);
            emit ctx (if ctx.object_mode then "    call sa_heap_free" else "    call .Lsa_heap_free");
            ctx.rax_cache <- None
@@ -1300,17 +1421,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
          emit3 ctx "    cmp qword ptr " (slot_op ctx reg) ", 0";
          emit_cond_jump "e" null_label notnull_label (!i + 1)
      | Call { dst; func; args } ->
-         let callee = find_sig m func in
-         let (fallible, ret_ty) =
-           match callee with
-           | Some cs -> (cs.return_fallible, cs.return_ty)
-           | None -> (false, I64)
-         in
-         let target_label =
-           match callee with
-           | Some cs when has_body cs -> fn_label cs
-           | _ -> sanitize func
-         in
+         let (fallible, ret_ty, target_label) = callee_info func in
          emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty
      | Call_indirect { dst; fn; args; _ } ->
          let n = List.length args in
@@ -1591,6 +1702,7 @@ sa_http_server_resp_new sa_http_server_resp_send
 sa_http_server_resp_set_content_type sa_http_server_resp_free
 sa_http_server_resp_stream_write sa_http_server_resp_stream_flush
 sa_http_server_resp_stream_end sa_http_server_resp_stream_free
+sa_http_server_resp_stream_abort
 sa_http_server_free sa_http_server_new_v2 sa_http_server_start_v2
 sa_http_server_accept_v2 sa_http_server_try_ready_v2 sa_http_server_hist_v2
 sa_http_server_hist_reset_v2 sa_http_server_req_free_v2
@@ -1601,6 +1713,7 @@ sa_http_server_resp_send_v2 sa_http_server_resp_send_head_v2
 sa_http_server_resp_stream_new_v2 sa_http_server_resp_stream_add_header_v2
 sa_http_server_resp_stream_write_v2 sa_http_server_resp_stream_flush_v2
 sa_http_server_resp_stream_end_v2 sa_http_server_resp_stream_free_v2
+sa_http_server_resp_stream_abort_v2
 sa_http_server_req_peer_addr_v2 sa_http_server_resp_send_file_v2
 sa_http_server_set_max_body_bytes sa_http_server_stop_serving
 sa_http_server_serve_threaded sa_http_server_websocket_upgrade
@@ -2019,13 +2132,89 @@ let exists_names f raw =
   in
   scan 0
 
+(* Slice-probe name set for the emit_builtins gates (compile
+   perf): the 75 gates scan ~4887 name occurrences per module,
+   and exists_names allocated a substring plus a hash probe for
+   every one, even when the declared-but-undefined set is tiny
+   (the common small-chunk case).  A slice_set stores the member
+   names in buckets keyed by a byte hash computed over the raw
+   gate string in place, so probing a gate allocates nothing;
+   scan order and short-circuit match exists_names exactly. *)
+type slice_set = { ss_buckets : string list array; ss_mask : int }
+
+let slice_hash_at raw i len =
+  let h = ref 5381 in
+  for k = i to i + len - 1 do
+    h := (!h * 33) lxor Char.code raw.[k]
+  done;
+  !h
+
+let slice_set_create hint =
+  let rec pow2 n = if n >= hint * 2 then n else pow2 (n * 2) in
+  let n = pow2 16 in
+  { ss_buckets = Array.make n []; ss_mask = n - 1 }
+
+let slice_set_add set name =
+  let b =
+    slice_hash_at name 0 (String.length name) land set.ss_mask
+  in
+  if not (List.mem name set.ss_buckets.(b)) then
+    set.ss_buckets.(b) <- name :: set.ss_buckets.(b)
+
+let slice_set_mem_at set raw i len =
+  let b = slice_hash_at raw i len land set.ss_mask in
+  let rec go = function
+    | [] -> false
+    | name :: rest ->
+        (String.length name = len
+         &&
+         let rec eq k =
+           k >= len || (name.[k] = raw.[i + k] && eq (k + 1))
+         in
+         eq 0)
+        || go rest
+  in
+  go set.ss_buckets.(b)
+
+let exists_names_slice set raw =
+  let n = String.length raw in
+  let is_sep c = c = ' ' || c = '\n' in
+  let rec scan i =
+    if i >= n then false
+    else if is_sep raw.[i] then scan (i + 1)
+    else begin
+      let rec stop j =
+        if j < n && not (is_sep raw.[j]) then stop (j + 1) else j
+      in
+      let j = stop i in
+      slice_set_mem_at set raw i (j - i) || scan j
+    end
+  in
+  scan 0
+
 (* Tuple tables as raw strings, one tuple per line, space
    separated fields (names [a-z0-9_], non-negative ints, bool
    0/1, extra [a-z]: no field needs escaping).  The four tables
    below held 110 tuples as cons/tuple cells, ~349 RELATIVE
    relocations.  Malformed rows raise instead of silently
-   dropping a symbol. *)
-let tuple_raw_siii raw =
+   dropping a symbol.  Parsed tables are memoized process-wide
+   by physical identity of the raw literal (the four call sites
+   pass the same constant object every module), so batch workers
+   emitting many chunks parse the 110 rows once, not per chunk;
+   a non-identical raw string simply reparses. *)
+let tuple_memo cache raw parse =
+  match List.find_opt (fun (k, _) -> k == raw) !cache with
+  | Some (_, v) -> v
+  | None ->
+      let v = parse raw in
+      cache := (raw, v) :: !cache;
+      v
+
+let tuple_cache_siii = ref []
+let tuple_cache_si = ref []
+let tuple_cache_siis = ref []
+
+let tuple_parse_siii raw =
   List.map
     (fun line ->
        match String.split_on_char ' ' line with
@@ -2034,7 +2223,7 @@ let tuple_raw_siii raw =
        | _ -> invalid_arg "tuple_raw_siii")
     (String.split_on_char '\n' raw)
 
-let tuple_raw_si raw =
+let tuple_parse_si raw =
   List.map
     (fun line ->
        match String.split_on_char ' ' line with
@@ -2042,7 +2231,7 @@ let tuple_raw_si raw =
        | _ -> invalid_arg "tuple_raw_si")
     (String.split_on_char '\n' raw)
 
-let tuple_raw_siis raw =
+let tuple_parse_siis raw =
   List.map
     (fun line ->
        match String.split_on_char ' ' line with
@@ -2054,6 +2243,14 @@ let tuple_raw_siis raw =
             c)
        | _ -> invalid_arg "tuple_raw_siis")
     (String.split_on_char '\n' raw)
+
+let tuple_raw_siii raw =
+  tuple_memo tuple_cache_siii raw tuple_parse_siii
+
+let tuple_raw_si raw = tuple_memo tuple_cache_si raw tuple_parse_si
+
+let tuple_raw_siis raw =
+  tuple_memo tuple_cache_siis raw tuple_parse_siis
 
 (* DTLS 1.2 server ASM (B2): cookie exchange, server flight,
    client flight verification, epoch-1 AEAD app data. Mirrors the
@@ -4743,19 +4940,88 @@ let emit_builtins ~link ~mode m buf =
      thousands of times by builtin gating, and linear scans over
      sigs/insts made emit quadratic in program size (compile
      perf, komodo 64049) *)
-  let declared_set = Hashtbl.create 1024 in
-  let defined_set = Hashtbl.create 1024 in
+  let nsigs = List.length m.sigs in
+  let set_hint = max 16 (min 8192 nsigs) in
+  let declared_set = Hashtbl.create set_hint in
+  let defined_set = Hashtbl.create set_hint in
+  (* one pass over sigs for every prefix gate that used to rescan
+     the whole table (34 List.exists scans, the http_server v2
+     predicate alone repeated 19 times), folded into the set-build
+     pass below.  Prefix strings and the any-vs-undef distinction
+     are preserved exactly; any-gates saturate via remaining_any
+     (decr only on the false->true edge, each gate keeps its
+     not-set guard), undef gates run in the need-set iteration
+     where defined() is complete.  main/mmap/tui captures are
+     first-match, matching the find_opt/exists scans they replace
+     (find_sig is first-by-name regardless of body: an extern main
+     before a body main must not win). *)
+  let gate_has_main = ref false in
+  let gate_http_server_v2 = ref false in
+  let gate_term = ref false in
+  let gate_time = ref false in
+  let gate_env = ref false in
+  let gate_io = ref false in
+  let gate_multipart = ref false in
+  let gate_growvec_mem = ref false in
+  let gate_http_mega = ref false in
+  let remaining_any = ref 8 in
+  let gate_net_family_undef = ref false in
+  let gate_net_undef = ref false in
+  let gate_tls_shaped_undef = ref false in
+  let gate_ecdsa_pfx_undef = ref false in
+  let main_sig_ref = ref None in
+  let mmap_demo_ref = ref None in
+  let tui_needed = ref false in
   List.iter
     (fun s ->
-       Hashtbl.replace declared_set s.fname ();
-       if has_body s then Hashtbl.replace defined_set s.fname ())
+       let n = s.fname in
+       let hb = has_body s in
+       Hashtbl.replace declared_set n ();
+       if hb then Hashtbl.replace defined_set n ();
+       if n = "main" then begin
+         if hb then gate_has_main := true;
+         if !main_sig_ref = None && (hb || mode = Runtime)
+         then main_sig_ref := Some s
+       end;
+       if n = "mmap" && !mmap_demo_ref = None
+       then mmap_demo_ref := Some (List.length s.params <= 2);
+       if not !tui_needed && String.length n > 11
+          && Util.starts_with n "sa_std_tui_"
+          && n <> "sa_std_tui_supported"
+       then tui_needed := true;
+       if !remaining_any > 0 then begin
+          if not !gate_http_server_v2 && Util.starts_with n "sa_http_server"
+             && (Util.ends_with n "_v2"
+                 || Util.starts_with n "sa_http_server_websocket")
+          then (gate_http_server_v2 := true; decr remaining_any);
+          if not !gate_term && Util.starts_with n "sa_term_" then (gate_term := true; decr remaining_any);
+          if not !gate_time && Util.starts_with n "sa_time_" then (gate_time := true; decr remaining_any);
+          if not !gate_env && Util.starts_with n "sa_env_" then (gate_env := true; decr remaining_any);
+          if not !gate_io && Util.starts_with n "sa_io_" then (gate_io := true; decr remaining_any);
+          if not !gate_multipart && Util.starts_with n "sa_std_multipart"
+          then (gate_multipart := true; decr remaining_any);
+          if not !gate_growvec_mem && (Util.starts_with n "sa_growvec_" || n = "sa_mem_copy"
+             || n = "sa_mem_copy_nonoverlapping" || n = "sa_mem_set")
+          then (gate_growvec_mem := true; decr remaining_any);
+          (* exact names formerly listed here are all covered by
+             these prefixes (ssh_client/ws_client/http2_/tls_client/
+             tls_server/tls_shaped), boolean identical *)
+          if not !gate_http_mega && (Util.starts_with n "sa_http_" || Util.starts_with n "sa_std_ssh_"
+             || Util.starts_with n "sa_netx_" || Util.starts_with n "sa_ts_"
+             || Util.starts_with n "sa_std_quic_"
+             || Util.starts_with n "sa_std_dtls_"
+             || Util.starts_with n "sa_std_http2_"
+             || Util.starts_with n "sa_std_ws_"
+             || Util.starts_with n "sa_std_tls_")
+          then (gate_http_mega := true; decr remaining_any);
+       end)
     m.sigs;
   (* called_set is only consulted at 9 gating sites; build it
      lazily so chunks whose gates resolve from declarations alone
      skip the O(insts) scan *)
   let called_set =
     lazy
-      (let t = Hashtbl.create 1024 in
+      (let t = Hashtbl.create set_hint in
        Array.iter
          (fun inst ->
             match inst.body with
@@ -4773,123 +5039,64 @@ let emit_builtins ~link ~mode m buf =
   in
   let declared name = Hashtbl.mem declared_set name in
   let called name = Hashtbl.mem (Lazy.force called_set) name in
-  (* declared-but-not-defined names: the 65 exists_names gates with
-     this predicate short-circuit to false when the set is empty,
-     and probe this set directly otherwise *)
-  let need_set = Hashtbl.create 256 in
+  (* declared / declared-but-not-defined slice sets: the ~74
+     exists_undef / exists_declared gates probe these in place
+     over their raw name strings, allocating no substring per
+     gate name (compile perf).  The undef gates still
+     short-circuit to false when the need set is empty. *)
+  let declared_slice = slice_set_create (Hashtbl.length declared_set) in
+  let need_slice = slice_set_create (Hashtbl.length declared_set) in
+  let need_count = ref 0 in
   Hashtbl.iter
     (fun name () ->
-       if not (defined name) then Hashtbl.replace need_set name ())
+       slice_set_add declared_slice name;
+       if not (defined name) then begin
+         incr need_count;
+         slice_set_add need_slice name;
+         if not (!gate_net_family_undef && !gate_net_undef
+                 && !gate_tls_shaped_undef && !gate_ecdsa_pfx_undef)
+         then begin
+                  if not !gate_net_family_undef && (Util.starts_with name "sa_net_"
+                     || Util.starts_with name "sa_std_net_"
+                     || Util.starts_with name "sa_std_tls_server_"
+                     || Util.starts_with name "sa_std_tls_shaped_"
+                     || Util.starts_with name "sa_std_tls_client_"
+                     || Util.starts_with name "sa_std_dtls_"
+                     || Util.starts_with name "sa_std_quic_"
+                     || Util.starts_with name "sa_std_http3_"
+                     || Util.starts_with name "sa_std_http2_"
+                     || Util.starts_with name "sa_std_ssh_"
+                     || Util.starts_with name "sa_std_ws_"
+                     || Util.starts_with name "sa_ts_")
+                  then gate_net_family_undef := true;
+                  if not !gate_net_undef && (Util.starts_with name "sa_net_"
+                     || Util.starts_with name "sa_std_net_")
+                  then gate_net_undef := true;
+                  if not !gate_tls_shaped_undef && Util.starts_with name "sa_std_tls_shaped_"
+                  then gate_tls_shaped_undef := true;
+                  if not !gate_ecdsa_pfx_undef && (Util.starts_with name "sa_std_tls_"
+                     || Util.starts_with name "sa_std_dtls_"
+                     || Util.starts_with name "sa_std_ws_"
+                     || Util.starts_with name "sa_std_ssh_"
+                     || Util.starts_with name "sa_std_quic_"
+                     || Util.starts_with name "sa_std_http3_"
+                     || Util.starts_with name "sa_std_http2_"
+                     || Util.starts_with name "sa_netx_"
+                     || Util.starts_with name "sa_ts_"
+                     || Util.starts_with name "sa_http_client_websocket"
+                     || Util.starts_with name "sa_http_client_req_websocket"
+                     || Util.starts_with name "sa_http_server")
+                  then gate_ecdsa_pfx_undef := true
+         end
+       end)
     declared_set;
   let exists_undef raw =
-    Hashtbl.length need_set > 0
-    && exists_names (fun n -> Hashtbl.mem need_set n) raw
+    !need_count > 0 && exists_names_slice need_slice raw
   in
-  (* one pass over sigs for every prefix gate that used to rescan
-     the whole table (34 List.exists scans, the http_server v2
-     predicate alone repeated 19 times).  Prefix strings and the
-     any-vs-undef distinction are preserved exactly. *)
-  let gate_has_main = ref false in
-  let gate_http_server_v2 = ref false in
-  let gate_term = ref false in
-  let gate_time = ref false in
-  let gate_env = ref false in
-  let gate_io = ref false in
-  let gate_multipart = ref false in
-  let gate_growvec_mem = ref false in
-  let gate_http_mega = ref false in
-  let gate_net_family_undef = ref false in
-  let gate_net_undef = ref false in
-  let gate_tls_shaped_undef = ref false in
-  let gate_ecdsa_pfx_undef = ref false in
-  List.iter
-    (fun fs ->
-       let n = fs.fname in
-       if n = "main" && has_body fs then gate_has_main := true;
-       if not !gate_http_server_v2 && Util.starts_with n "sa_http_server"
-          && (Util.ends_with n "_v2"
-              || Util.starts_with n "sa_http_server_websocket")
-       then gate_http_server_v2 := true;
-       if not !gate_term && Util.starts_with n "sa_term_" then gate_term := true;
-       if not !gate_time && Util.starts_with n "sa_time_" then gate_time := true;
-       if not !gate_env && Util.starts_with n "sa_env_" then gate_env := true;
-       if not !gate_io && Util.starts_with n "sa_io_" then gate_io := true;
-       if not !gate_multipart && Util.starts_with n "sa_std_multipart"
-       then gate_multipart := true;
-       if not !gate_growvec_mem && (Util.starts_with n "sa_growvec_" || n = "sa_mem_copy"
-          || n = "sa_mem_copy_nonoverlapping" || n = "sa_mem_set")
-       then gate_growvec_mem := true;
-       if not !gate_http_mega && (Util.starts_with n "sa_http_" || Util.starts_with n "sa_std_ssh_"
-          || Util.starts_with n "sa_netx_" || Util.starts_with n "sa_ts_"
-          || Util.starts_with n "sa_std_quic_"
-          || Util.starts_with n "sa_std_dtls_"
-          || Util.starts_with n "sa_std_http2_"
-          || Util.starts_with n "sa_std_ws_"
-          || Util.starts_with n "sa_std_tls_"
-          || Util.starts_with n "sa_std_tls_shaped_"
-          || n = "sa_std_ssh_client_connect"
-          || n = "sa_std_ws_client_connect"
-          || n = "sa_std_ws_client_recv" || n = "sa_std_ws_client_close"
-          || n = "sa_std_ws_client_send_text"
-          || n = "sa_std_http2_get_packed_settings"
-          || n = "sa_std_http2_client_request"
-          || n = "sa_std_http2_client_request_with_settings"
-          || n = "sa_std_http2_perform_server_handshake"
-          || n = "sa_std_http2_get_unpacked_settings_json"
-          || n = "sa_std_tls_client_connect"
-          || n = "sa_std_tls_client_connect_config"
-          || n = "sa_std_tls_client_start_tls"
-          || n = "sa_std_tls_client_read"
-          || n = "sa_std_tls_client_write"
-          || n = "sa_std_tls_client_close"
-          || n = "sa_std_tls_client_add_ca_file"
-          || n = "sa_std_tls_server_accept"
-          || n = "sa_std_tls_server_read"
-          || n = "sa_std_tls_server_write"
-          || n = "sa_std_tls_server_close"
-          || n = "sa_std_tls_server_negotiated_json"
-          || n = "sa_std_tls_server_session_verify_result")
-       then gate_http_mega := true;
-       if not (defined n)
-          && not (!gate_net_family_undef && !gate_net_undef
-                  && !gate_tls_shaped_undef && !gate_ecdsa_pfx_undef)
-       then begin
-         if not !gate_net_family_undef && (Util.starts_with n "sa_net_"
-            || Util.starts_with n "sa_std_net_"
-            || Util.starts_with n "sa_std_tls_server_"
-            || Util.starts_with n "sa_std_tls_shaped_"
-            || Util.starts_with n "sa_std_tls_client_"
-            || Util.starts_with n "sa_std_dtls_"
-            || Util.starts_with n "sa_std_quic_"
-            || Util.starts_with n "sa_std_http3_"
-            || Util.starts_with n "sa_std_http2_"
-            || Util.starts_with n "sa_std_ssh_"
-            || Util.starts_with n "sa_std_ws_"
-            || Util.starts_with n "sa_ts_")
-         then gate_net_family_undef := true;
-         if not !gate_net_undef && (Util.starts_with n "sa_net_"
-            || Util.starts_with n "sa_std_net_")
-         then gate_net_undef := true;
-         if not !gate_tls_shaped_undef && Util.starts_with n "sa_std_tls_shaped_"
-         then gate_tls_shaped_undef := true;
-         if not !gate_ecdsa_pfx_undef && (Util.starts_with n "sa_std_tls_"
-            || Util.starts_with n "sa_std_dtls_"
-            || Util.starts_with n "sa_std_ws_"
-            || Util.starts_with n "sa_std_ssh_"
-            || Util.starts_with n "sa_std_quic_"
-            || Util.starts_with n "sa_std_http3_"
-            || Util.starts_with n "sa_std_http2_"
-            || Util.starts_with n "sa_netx_"
-            || Util.starts_with n "sa_ts_"
-            || Util.starts_with n "sa_http_client_websocket"
-            || Util.starts_with n "sa_http_client_req_websocket"
-            || Util.starts_with n "sa_http_server")
-         then gate_ecdsa_pfx_undef := true
-       end)
-    m.sigs;
+  let exists_declared raw = exists_names_slice declared_slice raw in
   let has_main = !gate_has_main in
   let thr_mode =
-    exists_names declared {|sa_thr_create sa_thr_join sa_thr_detach sa_thr_exit sa_thr_self_id
+    exists_declared {|sa_thr_create sa_thr_join sa_thr_detach sa_thr_exit sa_thr_self_id
 sa_thr_yield sa_thr_tls_get sa_thr_tls_set sa_thr_after_fork_child
 sa_thr_mutex_init sa_thr_mutex_lock sa_thr_mutex_try_lock
 sa_thr_mutex_unlock sa_thr_mutex_owner sa_thr_cond_init sa_thr_cond_wait
@@ -5224,11 +5431,7 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     mov [rip + sa_argc], rdi
     mov [rip + sa_argv], rsi
     mov [rip + sa_envp], rdx|};
-      let main_sig =
-        List.find_opt
-          (fun s -> s.fname = "main" && (has_body s || mode = Runtime))
-          m.sigs
-      in
+      let main_sig = !main_sig_ref in
       let main_label =
         match main_sig with Some fs -> fn_label fs | None -> "sa_f_main"
       in
@@ -5267,11 +5470,7 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     mov [rcx], eax
     mov [rcx+80], rax|}
     end;
-    let main_sig =
-      List.find_opt
-        (fun s -> s.fname = "main" && (has_body s || mode = Runtime))
-        m.sigs
-    in
+    let main_sig = !main_sig_ref in
     let main_label =
       match main_sig with Some fs -> fn_label fs | None -> "sa_f_main"
     in
@@ -5466,7 +5665,7 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
   (* ---- wide copy core: 8/16/32B tiers with overlapping tail,
      32B loop above, rep only for large memmove overlap.
      Clobbers rax rcx r8 r9 xmm0 xmm1; returns dst in rax. ---- *)
-  if exists_names declared {|memcpy memmove memset sa_mem_copy sa_mem_copy_nonoverlapping sa_mem_set|} then begin
+  if exists_declared {|memcpy memmove memset sa_mem_copy sa_mem_copy_nonoverlapping sa_mem_set|} then begin
     e {|.Lwide_memcpy:
     mov rax, rdi
     cmp rdx, 32
@@ -5692,9 +5891,7 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
   end;
   if not dynamic && declared "mmap" && not (defined "mmap") then begin
     let demo_form =
-      match List.find_opt (fun s -> s.fname = "mmap") m.sigs with
-      | Some fs -> List.length fs.params <= 2
-      | None -> false
+      match !mmap_demo_ref with Some b -> b | None -> false
     in
     if demo_form then begin
       e "mmap:";
@@ -5823,7 +6020,7 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     sqrtsd xmm0, xmm0
     ret|}
   end;
-  if exists_names declared {|sa_math_exp sa_math_sinh sa_math_cosh sa_math_tanh sa_math_expm1|}
+  if exists_declared {|sa_math_exp sa_math_sinh sa_math_cosh sa_math_tanh sa_math_expm1|}
   then begin
     (* e^x = 2^(x*log2 e); split exponent into int+frac for f2xm1/fscale *)
     e {|.Lsa_math_exp_core:
@@ -6752,7 +6949,7 @@ sa_unicode_normalize:
     emit_table ".Luni_compat_pool" Unicode_data.uni_compat_pool;
     emit_table ".Luni_compose_tab_data" Unicode_data.uni_compose_entries
   end;
-  if exists_names (fun n -> declared n) {|sa_std_http2_get_packed_settings sa_std_http2_client_request
+  if exists_declared {|sa_std_http2_get_packed_settings sa_std_http2_client_request
 sa_std_http2_client_request_with_settings
 sa_std_http2_perform_server_handshake sa_http_client_sse_turn
 sa_http_client_sse_turn_ex sa_json_parse sa_json_kind sa_json_object_get
@@ -9585,7 +9782,7 @@ sa_json_writer_finish_buffer sa_json_writer_free|} then begin
     ret|};
     end;
   end;
-  if exists_names (fun n -> declared n) {|sa_json_writer_new sa_json_writer_begin_object
+  if exists_declared {|sa_json_writer_new sa_json_writer_begin_object
 sa_json_writer_begin_array sa_json_writer_end_object
 sa_json_writer_end_array sa_json_writer_object_field
 sa_json_writer_field_string sa_json_writer_field_bool
@@ -24248,6 +24445,7 @@ sa_h_connclose:
 sa_h_te_chunked:
     .byte 84,114,97,110,115,102,101,114,45,69,110,99,111,100,105,110
     .byte 103,58,32,99,104,117,110,107,101,100,13,10
+sa_h_chunked: .ascii "chunked"
 sa_h_te:
     .byte 116,114,97,110,115,102,101,114,45,101,110,99,111,100,105,110
     .byte 103
@@ -24677,6 +24875,8 @@ sa_http_client_new_with_profile_proxy:
     mov [r10+rax*8], rbx
     lea r10, [rip + sa_hrq_max]
     mov qword ptr [r10+rax*8], 16777216
+    lea r10, [rip + sa_hrq_timeout]
+    mov qword ptr [r10+rax*8], 0
     mov rax, [rsp]
     mov [rax], r12
     mov [rax+8], r13
@@ -24876,6 +25076,10 @@ sa_http_client_req_free:
     mov rdi, qword ptr [rsp]
     lea rsi, [rsp+24]
     call .Lh_req_send_once
+    cmp eax, 3
+    je .Lh_retry_fail
+    cmp eax, 4
+    je .Lh_retry_fail
     test eax, eax
     jnz .Lh_retry_transport
     mov rcx, qword ptr [rsp+24]
@@ -25240,6 +25444,32 @@ sa_http_client_req_free:
     syscall
     test rax, rax
     js .Lh_send_failclose
+    mov rax, qword ptr [rsp]
+    lea rdx, [rip + sa_hrq_timeout]
+    mov rax, qword ptr [rdx+rax*8]
+    test rax, rax
+    jz .Lh_send_notimeout
+    xor edx, edx
+    mov rcx, 1000
+    div rcx
+    mov qword ptr [rsp+184], rax
+    imul rdx, rdx, 1000
+    mov qword ptr [rsp+192], rdx
+    mov rdi, qword ptr [rsp+16]
+    mov esi, 1
+    mov edx, 20
+    lea r10, [rsp+184]
+    mov r8d, 16
+    mov eax, 54
+    syscall
+    mov rdi, qword ptr [rsp+16]
+    mov esi, 1
+    mov edx, 21
+    lea r10, [rsp+184]
+    mov r8d, 16
+    mov eax, 54
+    syscall
+.Lh_send_notimeout:
     mov r8, 32768
     call .Lh_alloc_raw
     test rax, rax
@@ -25494,15 +25724,51 @@ sa_http_client_req_free:
     mov [rsp+24], rax
     mov qword ptr [rsp+32], 0
     mov qword ptr [rsp+40], -1
+    mov qword ptr [rsp+48], 0
     mov qword ptr [rsp+56], -1
     mov qword ptr [rsp+64], 0
+    mov qword ptr [rsp+176], 262144
 .Lh_recv_loop:
+    cmp qword ptr [rsp+40], -1
+    jne .Lh_recv_havehdr
+    cmp qword ptr [rsp+32], 0
+    je .Lh_recv_more
+    mov rsi, r12
+    mov rcx, [rsp+32]
+    lea rdx, [rip + sa_h_crlfcrlf]
+    mov r8, 4
+    call .Lh_find_sub
+    cmp rax, -1
+    je .Lh_recv_more
+    add rax, 4
+    mov [rsp+40], rax
+    jmp .Lh_recv_parsehdr
+.Lh_recv_more:
     mov rax, [rsp+32]
-    cmp rax, 253952
-    jae .Lh_recv_done
+    cmp rax, [rsp+176]
+    jb .Lh_recv_room
+    cmp qword ptr [rsp+176], 67108864
+    jae .Lh_send_badclose
+    mov r8, [rsp+176]
+    shl r8, 1
+    mov [rsp+200], r8
+    call .Lh_alloc_raw
+    test rax, rax
+    jz .Lh_send_failclose
+    mov rdi, rax
+    mov rsi, r12
+    mov rcx, [rsp+32]
+    mov r12, rax
+    mov [rsp+24], rax
+    cld
+    rep movsb
+    mov rax, [rsp+200]
+    mov [rsp+176], rax
+    jmp .Lh_recv_loop
+.Lh_recv_room:
     mov rdi, [rsp+16]
     lea rsi, [r12+rax]
-    mov rdx, 262144
+    mov rdx, [rsp+176]
     sub rdx, rax
     cmp rdx, 8192
     jbe .Lh_recv_go
@@ -25514,19 +25780,83 @@ sa_http_client_req_free:
     mov eax, 45
     syscall
     test rax, rax
-    jle .Lh_recv_eof
+    jz .Lh_recv_eof
+    js .Lh_recv_err
     add [rsp+32], rax
-    cmp qword ptr [rsp+40], -1
-    jne .Lh_recv_havehdr
-    mov rsi, r12
-    mov rcx, [rsp+32]
-    lea rdx, [rip + sa_h_crlfcrlf]
-    mov r8, 4
-    call .Lh_find_sub
-    cmp rax, -1
+    jmp .Lh_recv_loop
+.Lh_recv_err:
+    cmp rax, -4
     je .Lh_recv_loop
-    add rax, 4
-    mov [rsp+40], rax
+    cmp rax, -11
+    je .Lh_send_timeoutclose
+    cmp rax, -110
+    je .Lh_send_timeoutclose
+    jmp .Lh_recv_eof
+.Lh_recv_parsehdr:
+    cmp qword ptr [rsp+40], 16
+    jb .Lh_send_badclose
+    cmp dword ptr [r12], 0x50545448
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+4], 47
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+5], 49
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+6], 46
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+7], 48
+    je .Lh_status_verok
+    cmp byte ptr [r12+7], 49
+    jne .Lh_send_badclose
+.Lh_status_verok:
+    cmp byte ptr [r12+8], 32
+    jne .Lh_send_badclose
+    xor eax, eax
+    movzx ecx, byte ptr [r12+9]
+    sub ecx, 48
+    cmp ecx, 9
+    ja .Lh_send_badclose
+    imul rax, rcx, 100
+    movzx ecx, byte ptr [r12+10]
+    sub ecx, 48
+    cmp ecx, 9
+    ja .Lh_send_badclose
+    imul rcx, rcx, 10
+    add rax, rcx
+    movzx ecx, byte ptr [r12+11]
+    sub ecx, 48
+    cmp ecx, 9
+    ja .Lh_send_badclose
+    add rax, rcx
+    cmp rax, 100
+    jb .Lh_send_badclose
+    cmp rax, 599
+    ja .Lh_send_badclose
+    cmp byte ptr [r12+12], 32
+    je .Lh_status_ok
+    cmp byte ptr [r12+12], 9
+    je .Lh_status_ok
+    cmp byte ptr [r12+12], 13
+    jne .Lh_send_badclose
+.Lh_status_ok:
+    mov [rsp+48], rax
+    cmp rax, 200
+    jae .Lh_recv_cl
+    cmp rax, 101
+    je .Lh_recv_cl
+    mov rcx, [rsp+32]
+    sub rcx, [rsp+40]
+    mov [rsp+32], rcx
+    mov rsi, r12
+    add rsi, [rsp+40]
+    mov rdi, r12
+    cld
+    rep movsb
+    mov qword ptr [rsp+40], -1
+    mov qword ptr [rsp+48], 0
+    mov qword ptr [rsp+56], -1
+    mov qword ptr [rsp+64], 0
+    jmp .Lh_recv_loop
+.Lh_recv_cl:
     mov rsi, r12
     mov rcx, [rsp+40]
     sub rcx, 4
@@ -25535,6 +25865,27 @@ sa_http_client_req_free:
     call .Lh_header_value
     cmp rax, -1
     je .Lh_recv_cldone
+    xor ecx, ecx
+    xor edx, edx
+.Lh_cl_scan:
+    cmp rcx, r9
+    jae .Lh_cl_scandone
+    movzx esi, byte ptr [rax+rcx]
+    cmp esi, 32
+    je .Lh_cl_next
+    cmp esi, 9
+    je .Lh_cl_next
+    cmp esi, 48
+    jb .Lh_send_badclose
+    cmp esi, 57
+    ja .Lh_send_badclose
+    inc rdx
+.Lh_cl_next:
+    inc rcx
+    jmp .Lh_cl_scan
+.Lh_cl_scandone:
+    test rdx, rdx
+    jz .Lh_send_badclose
     mov rsi, rax
     mov rcx, r9
     call .Lh_atoi
@@ -25548,61 +25899,102 @@ sa_http_client_req_free:
     call .Lh_header_value
     cmp rax, -1
     je .Lh_recv_havehdr
-    xor ecx, ecx
-.Lh_recv_tescan:
-    cmp rcx, r9
-    jae .Lh_recv_havehdr
-    movzx edx, byte ptr [rax+rcx]
-    cmp dl, 99
+    cmp r9, 7
+    jb .Lh_send_badclose
+    lea rcx, [rax+r9-7]
+    lea rdx, [rip + sa_h_chunked]
+    xor esi, esi
+.Lh_te_cmp:
+    cmp rsi, 7
+    jae .Lh_te_cmpdone
+    movzx edi, byte ptr [rcx+rsi]
+    cmp edi, 65
+    jb .Lh_te_cmp2
+    cmp edi, 90
+    ja .Lh_te_cmp2
+    add edi, 32
+.Lh_te_cmp2:
+    cmp dil, byte ptr [rdx+rsi]
+    jne .Lh_send_badclose
+    inc rsi
+    jmp .Lh_te_cmp
+.Lh_te_cmpdone:
+    cmp r9, 7
     je .Lh_recv_ischunked
-    cmp dl, 67
+    movzx ecx, byte ptr [rax+r9-8]
+    cmp ecx, 44
     je .Lh_recv_ischunked
-    inc rcx
-    jmp .Lh_recv_tescan
+    cmp ecx, 32
+    je .Lh_recv_ischunked
+    cmp ecx, 9
+    jne .Lh_send_badclose
 .Lh_recv_ischunked:
     mov qword ptr [rsp+64], 1
 .Lh_recv_havehdr:
+    cmp qword ptr [rsp+136], 5
+    je .Lh_recv_done
+    cmp qword ptr [rsp+48], 204
+    je .Lh_recv_done
+    cmp qword ptr [rsp+48], 304
+    je .Lh_recv_done
     cmp qword ptr [rsp+64], 0
     jne .Lh_recv_checkchunked
     cmp qword ptr [rsp+56], -1
-    je .Lh_recv_loop
+    je .Lh_recv_more
     mov rax, [rsp+32]
     sub rax, [rsp+40]
     cmp rax, [rsp+56]
-    jb .Lh_recv_loop
+    jb .Lh_recv_more
     jmp .Lh_recv_done
 .Lh_recv_eof:
     cmp qword ptr [rsp+40], -1
     je .Lh_send_failclose
+    cmp qword ptr [rsp+136], 5
+    je .Lh_recv_done
+    cmp qword ptr [rsp+48], 204
+    je .Lh_recv_done
+    cmp qword ptr [rsp+48], 304
+    je .Lh_recv_done
+    cmp qword ptr [rsp+64], 0
+    jne .Lh_send_badclose
+    cmp qword ptr [rsp+56], -1
+    je .Lh_recv_done
+    mov rax, [rsp+32]
+    sub rax, [rsp+40]
+    cmp rax, [rsp+56]
+    jb .Lh_send_badclose
     jmp .Lh_recv_done
 .Lh_recv_checkchunked:
     mov r8, [rsp+40]
 .Lh_cc_loop:
     cmp r8, [rsp+32]
-    jae .Lh_recv_loop
+    jae .Lh_recv_more
     mov r10, r8
     xor r9, r9
+    xor r11, r11
 .Lh_cc_hex:
     cmp r10, [rsp+32]
-    jae .Lh_recv_loop
+    jae .Lh_recv_more
     movzx eax, byte ptr [r12+r10]
     cmp al, 13
     je .Lh_cc_sizedone
+    cmp al, 59
+    je .Lh_cc_ext
     cmp al, 48
-    jb .Lh_recv_loop
+    jb .Lh_send_badclose
     cmp al, 57
     jbe .Lh_cc_digit
     cmp al, 97
     jb .Lh_cc_upchk
     cmp al, 102
-    ja .Lh_recv_loop
+    ja .Lh_send_badclose
     sub eax, 87
     jmp .Lh_cc_acc
 .Lh_cc_upchk:
     cmp al, 65
-    jb .Lh_recv_loop
+    jb .Lh_send_badclose
     cmp al, 70
-    ja .Lh_recv_loop
+    ja .Lh_send_badclose
     sub eax, 55
     jmp .Lh_cc_acc
 .Lh_cc_digit:
@@ -25610,40 +26002,84 @@ sa_http_client_req_free:
 .Lh_cc_acc:
     imul r9, r9, 16
     add r9, rax
+    inc r11
     inc r10
     jmp .Lh_cc_hex
+.Lh_cc_ext:
+    test r11, r11
+    jz .Lh_send_badclose
+.Lh_cc_extscan:
+    cmp r10, [rsp+32]
+    jae .Lh_recv_more
+    cmp byte ptr [r12+r10], 13
+    je .Lh_cc_sizedone
+    inc r10
+    jmp .Lh_cc_extscan
 .Lh_cc_sizedone:
+    test r11, r11
+    jz .Lh_send_badclose
+    lea rax, [r10+1]
+    cmp rax, [rsp+32]
+    jae .Lh_recv_more
+    cmp byte ptr [r12+r10+1], 10
+    jne .Lh_send_badclose
     test r9, r9
-    jz .Lh_recv_done
+    jnz .Lh_cc_data
+    lea r8, [r10+2]
+.Lh_cc_trailer:
+    lea rax, [r8+1]
+    cmp rax, [rsp+32]
+    jae .Lh_recv_more
+    cmp byte ptr [r12+r8], 13
+    jne .Lh_cc_trailerscan
+    cmp byte ptr [r12+r8+1], 10
+    je .Lh_recv_done
+    jmp .Lh_send_badclose
+.Lh_cc_trailerscan:
+    cmp r8, [rsp+32]
+    jae .Lh_recv_more
+    cmp byte ptr [r12+r8], 13
+    je .Lh_cc_trailerline
+    inc r8
+    jmp .Lh_cc_trailerscan
+.Lh_cc_trailerline:
+    lea rax, [r8+1]
+    cmp rax, [rsp+32]
+    jae .Lh_recv_more
+    cmp byte ptr [r12+r8+1], 10
+    jne .Lh_send_badclose
+    lea r8, [r8+2]
+    jmp .Lh_cc_trailer
+.Lh_cc_data:
     mov rax, r10
     add rax, 4
     add rax, r9
     cmp rax, [rsp+32]
-    ja .Lh_recv_loop
+    ja .Lh_recv_more
+    lea rcx, [r10+2]
+    add rcx, r9
+    cmp byte ptr [r12+rcx], 13
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+rcx+1], 10
+    jne .Lh_send_badclose
     mov r8, rax
     jmp .Lh_cc_loop
 .Lh_recv_done:
     cmp qword ptr [rsp+40], -1
     je .Lh_send_failclose
-    xor r8, r8
-.Lh_status_scan:
-    cmp r8, [rsp+32]
-    jae .Lh_status_done
-    cmp byte ptr [r12+r8], 32
-    je .Lh_status_found
-    inc r8
-    jmp .Lh_status_scan
-.Lh_status_found:
-    lea rsi, [r12+r8]
-    inc rsi
-    mov rcx, [rsp+32]
-    sub rcx, r8
-    call .Lh_atoi
-    mov [rsp+48], rax
-.Lh_status_done:
     mov r13, [rsp+40]
     mov r14, [rsp+32]
     sub r14, r13
+    cmp qword ptr [rsp+136], 5
+    je .Lh_body_none
+    cmp qword ptr [rsp+48], 204
+    je .Lh_body_none
+    cmp qword ptr [rsp+48], 304
+    jne .Lh_body_framed
+.Lh_body_none:
+    xor r14, r14
+    jmp .Lh_body_store
+.Lh_body_framed:
     cmp qword ptr [rsp+64], 0
     je .Lh_body_cl
     mov r8, r13
@@ -25651,23 +26087,30 @@ sa_http_client_req_free:
 .Lh_dec_loop:
     mov r10, r8
     xor r9, r9
+    xor r11, r11
 .Lh_dec_hex:
+    cmp r10, [rsp+32]
+    jae .Lh_send_badclose
     movzx eax, byte ptr [r12+r10]
     cmp al, 13
     je .Lh_dec_sizedone
+    cmp al, 59
+    je .Lh_dec_ext
     cmp al, 48
-    jb .Lh_dec_fail
+    jb .Lh_send_badclose
     cmp al, 57
     jbe .Lh_dec_digit
     cmp al, 97
     jb .Lh_dec_upchk
     cmp al, 102
-    ja .Lh_dec_fail
+    ja .Lh_send_badclose
     sub eax, 87
     jmp .Lh_dec_acc
 .Lh_dec_upchk:
+    cmp al, 65
+    jb .Lh_send_badclose
     cmp al, 70
-    ja .Lh_dec_fail
+    ja .Lh_send_badclose
     sub eax, 55
     jmp .Lh_dec_acc
 .Lh_dec_digit:
@@ -25675,11 +26118,39 @@ sa_http_client_req_free:
 .Lh_dec_acc:
     imul r9, r9, 16
     add r9, rax
+    inc r11
     inc r10
     jmp .Lh_dec_hex
+.Lh_dec_ext:
+    test r11, r11
+    jz .Lh_send_badclose
+.Lh_dec_extscan:
+    cmp r10, [rsp+32]
+    jae .Lh_send_badclose
+    cmp byte ptr [r12+r10], 13
+    je .Lh_dec_sizedone
+    inc r10
+    jmp .Lh_dec_extscan
 .Lh_dec_sizedone:
+    test r11, r11
+    jz .Lh_send_badclose
+    lea rax, [r10+1]
+    cmp rax, [rsp+32]
+    jae .Lh_send_badclose
+    cmp byte ptr [r12+r10+1], 10
+    jne .Lh_send_badclose
     test r9, r9
     jz .Lh_dec_done
+    lea rax, [r10+4]
+    add rax, r9
+    cmp rax, [rsp+32]
+    ja .Lh_send_badclose
+    lea rcx, [r10+2]
+    add rcx, r9
+    cmp byte ptr [r12+rcx], 13
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+rcx+1], 10
+    jne .Lh_send_badclose
     lea rsi, [r12+r10]
     add rsi, 2
     lea rdi, [r12+r15]
@@ -25697,18 +26168,10 @@ sa_http_client_req_free:
     mov r14, r15
     sub r14, r13
     jmp .Lh_body_store
-.Lh_dec_fail:
-    mov r14, 0
-    jmp .Lh_body_store
 .Lh_body_cl:
     cmp qword ptr [rsp+56], -1
     je .Lh_body_store
-    mov rax, [rsp+56]
-    cmp rax, r14
-    jbe .Lh_body_uselen
-    mov rax, r14
-.Lh_body_uselen:
-    mov r14, rax
+    mov r14, [rsp+56]
 .Lh_body_store:
     mov rax, [rip + sa_hp_next]
     inc rax
@@ -25741,6 +26204,36 @@ sa_http_client_req_free:
     syscall
 .Lh_send_ok0:
     xor eax, eax
+    add rsp, 320
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lh_send_timeoutclose:
+    mov rdi, [rsp+16]
+    cmp rdi, 0
+    jl .Lh_send_timeout2
+    mov eax, 3
+    syscall
+.Lh_send_timeout2:
+    mov eax, 3
+    add rsp, 320
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lh_send_badclose:
+    mov rdi, [rsp+16]
+    cmp rdi, 0
+    jl .Lh_send_bad2
+    mov eax, 3
+    syscall
+.Lh_send_bad2:
+    mov eax, 4
     add rsp, 320
     pop r15
     pop r14
@@ -27796,7 +28289,12 @@ sa_st_call_post:
     jmp .Lh_as_store
 .Lh_as_noresp:
     mov qword ptr [rdx], 0
+    cmp r12d, 3
+    je .Lh_as_timeout
     mov qword ptr [rdx+8], 1
+    jmp .Lh_as_store
+.Lh_as_timeout:
+    mov qword ptr [rdx+8], 4
 .Lh_as_store:
     mov rcx, qword ptr [rsp+8]
     mov qword ptr [rcx], rax
@@ -29254,11 +29752,14 @@ sa_http_client_req_set_timeout_v2:
     mov rcx, rdi
     dec rcx
     and ecx, 31
+    mov rdx, rcx
     shl rcx, 6
     lea rax, [rip + sa_http_reqs]
     add rax, rcx
     cmp qword ptr [rax+56], 0
     je .Lh_v2_invalid
+    lea rax, [rip + sa_hrq_timeout]
+    mov qword ptr [rax+rdx*8], rsi
     xor eax, eax
     ret
 sa_http_client_req_set_max_response_bytes_v2:
@@ -29288,6 +29789,8 @@ sa_http_client_req_send_v2:
     mov rbx, rdi
     mov r12, rsi
     call .Lh_req_send_once
+    cmp eax, 3
+    je .Lh_v2s_timeout
     test eax, eax
     jnz .Lh_v2s_io
     mov rcx, rbx
@@ -29310,6 +29813,9 @@ sa_http_client_req_send_v2:
     jmp .Lh_v2s_out
 .Lh_v2s_toolarge:
     mov eax, 4
+    jmp .Lh_v2s_out
+.Lh_v2s_timeout:
+    mov eax, 3
     jmp .Lh_v2s_out
 .Lh_v2s_io:
     mov eax, 6
@@ -29393,7 +29899,13 @@ sa_http_client_async_take_response_v2:
     add rax, rcx
     cmp qword ptr [rax+8], 0
     je .Lh_v2t_invalid
+    cmp qword ptr [rax+8], 4
+    je .Lh_v2t_timeout
     mov eax, 6
+    pop rbx
+    ret
+.Lh_v2t_timeout:
+    mov eax, 3
     pop rbx
     ret
 .Lh_v2t_invalid:
@@ -30806,7 +31318,7 @@ sa_http_server_resp_stream_write:
     pop rbx
     ret|};
   end;
-  if (declared "sa_http_server_resp_stream_flush" || declared "sa_http_server_resp_stream_end" || declared "sa_http_server_resp_send" || declared "sa_http_server_resp_stream_free" || declared "sa_http_server_resp_free" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_send_v2" || declared "sa_http_server_resp_send_head_v2" || declared "sa_http_server_resp_stream_flush_v2" || declared "sa_http_server_resp_stream_end_v2" || declared "sa_http_server_resp_stream_free_v2" || declared "sa_http_server_serve_threaded" || !gate_http_server_v2) && not (defined "sa_http_server_resp_stream_flush") && not (defined "sa_http_server_resp_stream_end") && not (defined "sa_http_server_resp_send") && not (defined "sa_http_server_resp_stream_free") && not (defined "sa_http_server_resp_free") then begin
+  if (declared "sa_http_server_resp_stream_flush" || declared "sa_http_server_resp_stream_end" || declared "sa_http_server_resp_stream_abort" || declared "sa_http_server_resp_send" || declared "sa_http_server_resp_stream_free" || declared "sa_http_server_resp_free" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_send_v2" || declared "sa_http_server_resp_send_head_v2" || declared "sa_http_server_resp_stream_flush_v2" || declared "sa_http_server_resp_stream_end_v2" || declared "sa_http_server_resp_stream_abort_v2" || declared "sa_http_server_resp_stream_free_v2" || declared "sa_http_server_serve_threaded" || !gate_http_server_v2) && not (defined "sa_http_server_resp_stream_flush") && not (defined "sa_http_server_resp_stream_end") && not (defined "sa_http_server_resp_send") && not (defined "sa_http_server_resp_stream_free") && not (defined "sa_http_server_resp_free") then begin
       e {|sa_http_server_resp_stream_flush:
     push rbx
     push r12
@@ -30945,6 +31457,31 @@ sa_http_server_resp_stream_end:
     pop r13
     pop r12
     pop rbx
+    ret
+sa_http_server_resp_stream_abort:
+    mov rcx, rdi
+    dec rcx
+    and ecx, 31
+    mov rax, rcx
+    mov r10, rax
+    shl rax, 5
+    shl r10, 6
+    add rax, r10
+    lea rdx, [rip + sa_http_sresps]
+    add rdx, rax
+    cmp qword ptr [rdx+72], 0
+    je .Lh_sabort_fail
+    cmp qword ptr [rdx+40], 0
+    jne .Lh_sabort_fail
+    mov qword ptr [rdx+40], 1
+    mov qword ptr [rdx+32], 0
+    mov rdi, [rdx]
+    mov eax, 3
+    syscall
+    xor eax, eax
+    ret
+.Lh_sabort_fail:
+    mov eax, 2
     ret
 sa_http_server_resp_send:
     push rbx
@@ -31716,6 +32253,28 @@ sa_http_server_resp_stream_end_v2:
 .Lsv2_se_invalid:
     mov eax, 5
 .Lsv2_se_out:
+    pop rbx
+    ret
+sa_http_server_resp_stream_abort_v2:
+    push rbx
+    mov rbx, rdi
+    call .Lsv2_resp_slot
+    test rax, rax
+    jz .Lsv2_sa_invalid
+    cmp qword ptr [rax+40], 0
+    jne .Lsv2_sa_closed
+    mov rdi, rbx
+    call sa_http_server_resp_stream_abort
+    test eax, eax
+    jz .Lsv2_sa_out
+    mov eax, 6
+    jmp .Lsv2_sa_out
+.Lsv2_sa_closed:
+    mov eax, 2
+    jmp .Lsv2_sa_out
+.Lsv2_sa_invalid:
+    mov eax, 5
+.Lsv2_sa_out:
     pop rbx
     ret
 sa_http_server_resp_stream_free_v2:
@@ -34992,7 +35551,7 @@ e ".Lmp_fin_fail1:";
      declared "sa_fmt_f64_shortest" || declared "sa_fmt_f64_shortest_into" ||
      declared "sa_http_client_sse_turn" || declared "sa_http_client_sse_turn_ex" ||
      (declared "sa_std_http2_get_packed_settings" || declared "sa_std_http2_client_request" || declared "sa_std_http2_client_request_with_settings") || declared "sa_std_http2_perform_server_handshake" ||
-     ((exists_names (fun n -> declared n) {|sa_json_parse sa_json_kind sa_json_object_get sa_json_array_get
+     ((exists_declared {|sa_json_parse sa_json_kind sa_json_object_get sa_json_array_get
 sa_json_object_key_at sa_json_object_get_string sa_json_object_get_bool
 sa_json_as_bool sa_json_object_get_i64 sa_json_as_i64
 sa_json_object_get_f64 sa_json_as_f64 sa_json_object_set_string
@@ -35011,7 +35570,7 @@ sa_json_writer_field_null sa_json_writer_field_node
 sa_json_writer_write_bool sa_json_writer_write_i64
 sa_json_writer_write_f64 sa_json_writer_write_string
 sa_json_writer_write_null sa_json_writer_write_node
-sa_json_writer_finish sa_json_writer_finish_buffer sa_json_writer_free|}) || (exists_names (fun n -> declared n) {|sa_toml_parse sa_toml_free sa_toml_last_error sa_toml_kind
+sa_json_writer_finish sa_json_writer_finish_buffer sa_json_writer_free|}) || (exists_declared {|sa_toml_parse sa_toml_free sa_toml_last_error sa_toml_kind
 sa_toml_get_string sa_toml_get_datetime sa_toml_get_i64 sa_toml_get_f64
 sa_toml_get_bool sa_toml_array_len sa_toml_table_len
 sa_toml_array_get_string sa_toml_array_get_i64 sa_toml_new
@@ -35107,7 +35666,7 @@ sa_toml_array_push_table sa_toml_stringify|}) || declared "sa_yaml_stringify" ||
     add rsp, 128
     ret|}
   end;
-  if declared "sa_fmt_f64_shortest" || declared "sa_fmt_f64_shortest_into" || (declared "sa_std_http2_get_packed_settings" || declared "sa_std_http2_client_request" || declared "sa_std_http2_client_request_with_settings") || declared "sa_std_http2_perform_server_handshake" || declared "sa_http_client_sse_turn" || declared "sa_http_client_sse_turn_ex" || ((exists_names (fun n -> declared n) {|sa_json_parse sa_json_kind sa_json_object_get sa_json_array_get
+  if declared "sa_fmt_f64_shortest" || declared "sa_fmt_f64_shortest_into" || (declared "sa_std_http2_get_packed_settings" || declared "sa_std_http2_client_request" || declared "sa_std_http2_client_request_with_settings") || declared "sa_std_http2_perform_server_handshake" || declared "sa_http_client_sse_turn" || declared "sa_http_client_sse_turn_ex" || ((exists_declared {|sa_json_parse sa_json_kind sa_json_object_get sa_json_array_get
 sa_json_object_key_at sa_json_object_get_string sa_json_object_get_bool
 sa_json_as_bool sa_json_object_get_i64 sa_json_as_i64
 sa_json_object_get_f64 sa_json_as_f64 sa_json_object_set_string
@@ -35126,7 +35685,7 @@ sa_json_writer_field_null sa_json_writer_field_node
 sa_json_writer_write_bool sa_json_writer_write_i64
 sa_json_writer_write_f64 sa_json_writer_write_string
 sa_json_writer_write_null sa_json_writer_write_node
-sa_json_writer_finish sa_json_writer_finish_buffer sa_json_writer_free|}) || (exists_names (fun n -> declared n) {|sa_toml_parse sa_toml_free sa_toml_last_error sa_toml_kind
+sa_json_writer_finish sa_json_writer_finish_buffer sa_json_writer_free|}) || (exists_declared {|sa_toml_parse sa_toml_free sa_toml_last_error sa_toml_kind
 sa_toml_get_string sa_toml_get_datetime sa_toml_get_i64 sa_toml_get_f64
 sa_toml_get_bool sa_toml_array_len sa_toml_table_len
 sa_toml_array_get_string sa_toml_array_get_i64 sa_toml_new
@@ -135803,17 +136362,22 @@ sa_mysql_result_warnings:
      once -- the old List.mem over ~1100 builtin names per extern
      sig made this O(externs * builtins) fixed cost per chunk
      (komodo backend profile, 64479) *)
-  if mode <> Runtime
-     && List.exists
-          (fun fsig -> is_extern fsig && not (defined fsig.fname))
-          m.sigs
-  then begin
-    let builtin_set = Lazy.force builtin_extern_set in
+  if mode <> Runtime then begin
+    (* builtin set forced only at the first extern-undef candidate:
+       chunks without one skip the ~1100-name parse, as the old
+       exists pre-scan guaranteed *)
+    let builtin_set = ref None in
     List.iter
       (fun fsig ->
-         if is_extern fsig
-          && not (Hashtbl.mem builtin_set fsig.fname)
-          && not (defined fsig.fname)
+         if is_extern fsig && not (defined fsig.fname)
+          && (let bs =
+                match !builtin_set with
+                | Some bs -> bs
+                | None ->
+                    let bs = Lazy.force builtin_extern_set in
+                    builtin_set := Some bs; bs
+              in
+              not (Hashtbl.mem bs fsig.fname))
        then begin
          e ("# ocaml-sci stub for extern " ^ fsig.fname
             ^ ": exits 99 (link a real runtime to replace)");
@@ -135824,7 +136388,8 @@ sa_mysql_result_warnings:
            e "    ud2"
          end)
       m.sigs
-  end
+  end;
+  !tui_needed
 
 let emit_asm ?(link = Static) ?(mode = Whole) m =
   let inline_plan =
@@ -135836,6 +136401,10 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
     match Sys.getenv_opt "SA_PROFILE" with
     | None | Some "" -> false | Some _ -> true
   in
+  (* SA_NO_CONSTPROP read once per module, not per function
+     (komodo ships with it set: the per-function getenv was the
+     whole constprop cost there) *)
+  let constprop = Constprop_asm.enabled () in
   let pt0 = if prof then Unix.gettimeofday () else 0.0 in
   let pt_builtins = ref pt0 in
   let pt_funcs = ref pt0 in
@@ -135858,9 +136427,10 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
   e "    .intel_syntax noprefix";
   if mode <> Object then e "    .equ SA_HEAP_BYTES, 268435456";
   e "    .text";
+  let tui_needed = ref false in
   if mode <> Object then begin
     e "sa_text_begin:";
-    emit_builtins ~link ~mode m buf;
+    tui_needed := emit_builtins ~link ~mode m buf;
     if mode = Runtime then begin
       (* heap helpers as true global symbols for unit objects *)
       e "    .text";
@@ -135896,7 +136466,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
          if has_body fsig
             && not (mode = Object && fsig.fkind = Test_func)
          then begin
-           emit_function ~link ~mode ~inline_plan m fsig texts buf;
+           emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf;
            if mode = Object && fsig.fkind <> Test_func then begin
              (* bare-name alias: extern call sites use the bare name,
                 definitions are sa_f_<name> (komodo 63146 point 3);
@@ -136076,13 +136646,7 @@ sa_idset_next: .skip 8
 sa_term_sessions: .skip 1024
 sa_term_epolls: .skip 256
 sa_term_next: .skip 8|};
-  if List.exists
-       (fun fsig ->
-          let n = fsig.fname in
-          String.length n > 11 && String.sub n 0 11 = "sa_std_tui_"
-          && n <> "sa_std_tui_supported")
-       m.sigs
-  then begin
+  if !tui_needed then begin
     e "sa_tui_slots: .skip 131072";
     e "sa_tui_next: .skip 8"
   end;
@@ -136102,6 +136666,7 @@ sa_hc_proxy_ptr: .skip 256
 sa_hc_proxy_len: .skip 256
 sa_hrq_client: .skip 256
 sa_hrq_max: .skip 256
+sa_hrq_timeout: .skip 256
 sa_http_reqs: .skip 2048
 sa_http_resps: .skip 2048
 sa_h_sse_retry: .skip 8

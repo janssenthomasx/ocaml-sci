@@ -16,7 +16,8 @@
    boundaries, [rbp+0] needing disp8=0 and [rsp] needing SIB are
    encoder concerns; normalising here would lose them). *)
 
-type reg = { rname : string; rwidth : int (* bits; 128 = xmm *) }
+type reg = { rname : string; rwidth : int (* bits; 128 = xmm *);
+             rindex : int (* architectural index 0..15; st(i) = i *) }
 
 type mem = {
   mwidth : int; (* operand size bits from ptr qualifier, 0 = none *)
@@ -46,6 +47,9 @@ type directive =
   | D_quad_imm of int64
   | D_quad_label of string
   | D_fill of int * int * int (* count, size, value *)
+  | D_data of int * int64 list (* element size bytes, values (.long/.word) *)
+  | D_zero of int
+  | D_align of int (* byte alignment (.align) *)
 
 type item =
   | Label_def of string
@@ -64,7 +68,10 @@ let fallback line text why = raise (Fallback { fb_line = line; fb_text = text; f
 let reg_table : (string, reg) Hashtbl.t =
   let t = Hashtbl.create 96 in
   let add width names =
-    List.iter (fun n -> Hashtbl.replace t n { rname = n; rwidth = width }) names
+    (* each width list is in architectural index order *)
+    List.iteri
+      (fun i n -> Hashtbl.replace t n { rname = n; rwidth = width; rindex = i })
+      names
   in
   add 64 [ "rax"; "rcx"; "rdx"; "rbx"; "rsp"; "rbp"; "rsi"; "rdi";
            "r8"; "r9"; "r10"; "r11"; "r12"; "r13"; "r14"; "r15" ];
@@ -74,10 +81,32 @@ let reg_table : (string, reg) Hashtbl.t =
            "r8w"; "r9w"; "r10w"; "r11w"; "r12w"; "r13w"; "r14w"; "r15w" ];
   add 8 [ "al"; "cl"; "dl"; "bl"; "spl"; "bpl"; "sil"; "dil";
           "r8b"; "r9b"; "r10b"; "r11b"; "r12b"; "r13b"; "r14b"; "r15b" ];
-  add 128 [ "xmm0"; "xmm1"; "xmm2"; "xmm3"; "xmm4"; "xmm5"; "xmm6"; "xmm7" ];
+  add 128 [ "xmm0"; "xmm1"; "xmm2"; "xmm3"; "xmm4"; "xmm5"; "xmm6"; "xmm7";
+           "xmm8"; "xmm9"; "xmm10"; "xmm11"; "xmm12"; "xmm13"; "xmm14"; "xmm15" ];
   t
 
 let find_reg s = Hashtbl.find_opt reg_table s
+
+(* ADT scratch: interned operand values.  Reg operands and small
+   immediates repeat millions of times in a corpus unit; sharing
+   the immutable variant box removes one allocation per operand
+   occurrence.  Mem/Label operands stay per-occurrence (their
+   payload differs), as do ops lists and Inst records. *)
+let reg_operand_table : (string, operand) Hashtbl.t =
+  let t = Hashtbl.create 96 in
+  Hashtbl.iter (fun name r -> Hashtbl.replace t name (Reg r)) reg_table;
+  t
+
+let st_operands =
+  Array.init 8 (fun i ->
+      Reg { rname = "st" ^ string_of_int i; rwidth = 80; rindex = i })
+
+let imm_cache =
+  Array.init 513 (fun i -> Imm (Int64.of_int (i - 256)))
+
+let imm_operand v =
+  if v >= -256L && v <= 256L then imm_cache.(Int64.to_int v + 256)
+  else Imm v
 
 (* ---- small string helpers (allocation-light) ---- *)
 
@@ -86,11 +115,11 @@ let trim s =
   let i = ref 0 and j = ref (n - 1) in
   while !i < n && (s.[!i] = ' ' || s.[!i] = '\t' || s.[!i] = '\r') do incr i done;
   while !j >= !i && (s.[!j] = ' ' || s.[!j] = '\t' || s.[!j] = '\r') do decr j done;
-  if !j < !i then "" else String.sub s !i (!j - !i + 1)
+  if !j < !i then ""
+  else if !i = 0 && !j = n - 1 then s
+  else String.sub s !i (!j - !i + 1)
 
-let starts_with s p =
-  let n = String.length p in
-  String.length s >= n && String.sub s 0 n = p
+let starts_with s p = String.starts_with ~prefix:p s
 
 let is_ident_start c =
   (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c = '_' || c = '.'
@@ -115,8 +144,11 @@ let parse_imm s =
       (match Int64.of_string_opt digits with
        | Some v -> Some (if neg then Int64.neg v else v)
        | None -> None)
-    else if String.for_all (fun c -> c >= '0' && c <= '9')
-              (String.sub s i (n - i)) then
+    else if (let ok = ref true in
+             for k = i to n - 1 do
+               if s.[k] < '0' || s.[k] > '9' then ok := false
+             done;
+             !ok) then
       (* accumulate modulo 2^64 so -9223372036854775808 and unsigned
          bit patterns above max_int round-trip exactly *)
       let acc = ref 0L in
@@ -129,19 +161,32 @@ let parse_imm s =
 
 (* split on top-level commas (not inside [] or quotes) *)
 let split_ops s =
+  if not (String.contains s ',') then [ trim s ]
+  else
   let n = String.length s in
   let parts = ref [] in
   let depth = ref 0 and inq = ref false and start = ref 0 in
-  for i = 0 to n - 1 do
-    let c = s.[i] in
-    if !inq then (if c = '"' then inq := false)
-    else if c = '"' then inq := true
-    else if c = '[' then incr depth
-    else if c = ']' then decr depth
-    else if c = ',' && !depth = 0 then begin
-      parts := String.sub s !start (i - !start) :: !parts;
-      start := i + 1
+  let i = ref 0 in
+  while !i < n do
+    let c = s.[!i] in
+    if !inq then begin
+      (* backslash escapes the next char inside quotes: an escaped
+         quote does not end the string (muse relay 66463) *)
+      if c = '\\' then i := !i + 2
+      else begin
+        if c = '"' then inq := false;
+        incr i
+      end
     end
+    else if c = '"' then (inq := true; incr i)
+    else if c = '[' then (incr depth; incr i)
+    else if c = ']' then (decr depth; incr i)
+    else if c = ',' && !depth = 0 then begin
+      parts := String.sub s !start (!i - !start) :: !parts;
+      start := !i + 1;
+      incr i
+    end
+    else incr i
   done;
   parts := String.sub s !start (n - !start) :: !parts;
   List.rev_map trim !parts
@@ -228,15 +273,16 @@ let parse_operand ~line ~text s =
   if s = "" then fallback line text "empty operand";
   (* size qualifier: byte/word/dword/qword ptr [...] *)
   let width, rest =
-    let q = [ ("byte ptr ", 8); ("word ptr ", 16);
-              ("dword ptr ", 32); ("qword ptr ", 64) ] in
-    let rec go = function
-      | [] -> (0, s)
-      | (p, w) :: r ->
-          if starts_with s p then (w, trim (String.sub s (String.length p)
-                                              (String.length s - String.length p)))
-          else go r
-    in go q
+    let strip_q p w =
+      (w, trim (String.sub s (String.length p)
+                  (String.length s - String.length p)))
+    in
+    match s.[0] with
+    | 'b' when starts_with s "byte ptr " -> strip_q "byte ptr " 8
+    | 'w' when starts_with s "word ptr " -> strip_q "word ptr " 16
+    | 'd' when starts_with s "dword ptr " -> strip_q "dword ptr " 32
+    | 'q' when starts_with s "qword ptr " -> strip_q "qword ptr " 64
+    | _ -> (0, s)
   in
   if rest <> "" && rest.[0] = '[' then begin
     let n = String.length rest in
@@ -245,12 +291,15 @@ let parse_operand ~line ~text s =
     parse_mem ~line ~text width (String.sub rest 1 (n - 2))
   end else if width <> 0 then
     fallback line text "ptr qualifier on non-mem operand"
+  else if String.length s = 5 && String.sub s 0 3 = "st("
+          && s.[3] >= '0' && s.[3] <= '7' && s.[4] = ')' then
+    st_operands.(Char.code s.[3] - Char.code '0')
   else
-    match find_reg s with
-    | Some r -> Reg r
+    match Hashtbl.find_opt reg_operand_table s with
+    | Some op -> op
     | None ->
         (match parse_imm s with
-         | Some v -> Imm v
+         | Some v -> imm_operand v
          | None ->
              if is_label s then Label s
              else fallback line text ("unknown operand: " ^ s))
@@ -335,7 +384,17 @@ let parse_directive ~line ~text s =
         | Some i -> trim (String.sub arg 0 i)
         | None -> arg
       in
-      if sec <> "" && sec.[0] = '.'
+      (* section flags/type args are not modelled: only the
+         no-arg form and the GNU-stack note form are accepted,
+         anything else falls back rather than silently using
+         fixed section properties *)
+      let args_ok =
+        arg = sec
+        || (sec = ".note.GNU-stack"
+            && (arg = ".note.GNU-stack,\"\",@progbits"
+                || arg = ".note.GNU-stack, \"\", @progbits"))
+      in
+      if args_ok && sec <> "" && sec.[0] = '.'
          && String.for_all (fun c -> is_ident c || c = '-') sec
       then D_section sec
       else fallback line text "bad .section"
@@ -356,19 +415,40 @@ let parse_directive ~line ~text s =
   | ".ascii" -> D_ascii (decode_ascii ~line ~text arg)
   | ".byte" ->
       (match parse_imm arg with
-       | Some v -> D_byte (Int64.to_int v land 0xff)
-       | None -> fallback line text "bad .byte")
+       | Some v when v >= -128L && v <= 255L ->
+           D_byte (Int64.to_int v land 0xff)
+       | _ -> fallback line text "bad .byte")
   | ".quad" ->
       (match parse_imm arg with
        | Some v -> D_quad_imm v
        | None ->
            if is_label arg then D_quad_label arg
            else fallback line text "bad .quad")
+  | ".long" | ".int" | ".word" | ".short" | ".value" ->
+      let size = if name = ".long" || name = ".int" then 4 else 2 in
+      let vals =
+        List.map
+          (fun a ->
+             match parse_imm a with
+             | Some v -> v
+             | None -> fallback line text ("bad " ^ name))
+          (split_ops arg)
+      in
+      D_data (size, vals)
+  | ".zero" | ".space" ->
+      (match parse_imm arg with
+       | Some v when v >= 0L && v <= 16777216L -> D_zero (Int64.to_int v)
+       | _ -> fallback line text "bad .zero")
+  | ".align" ->
+      (match parse_imm arg with
+       | Some v when v >= 1L && v <= 65536L -> D_align (Int64.to_int v)
+       | _ -> fallback line text "bad .align")
   | ".fill" ->
       (match split_ops arg with
        | [ a; b; c ] ->
            (match (parse_imm a, parse_imm b, parse_imm c) with
-            | Some x, Some y, Some z ->
+            | Some x, Some y, Some z
+              when x >= 0L && x <= 16777216L && y >= 1L && y <= 8L ->
                 D_fill (Int64.to_int x, Int64.to_int y, Int64.to_int z)
             | _ -> fallback line text "bad .fill")
        | _ -> fallback line text "bad .fill")
@@ -379,19 +459,41 @@ let parse_directive ~line ~text s =
 let known_mnem =
   let t = Hashtbl.create 128 in
   List.iter (fun m -> Hashtbl.replace t m ())
-    [ "mov"; "movzx"; "movsx"; "movsxd"; "lea"; "push"; "pop";
-      "call"; "ret"; "leave"; "jmp";
-      "add"; "sub"; "imul"; "idiv"; "div"; "neg"; "not";
+    [ "mov"; "movabs"; "movzx"; "movsx"; "movsxd"; "lea"; "push"; "pop";
+      "call"; "ret"; "leave"; "jmp"; "nop"; "pause"; "hlt"; "int"; "int3";
+      "add"; "adc"; "sub"; "sbb"; "imul"; "mul"; "idiv"; "div";
+      "neg"; "not"; "inc"; "dec";
       "and"; "or"; "xor"; "shl"; "shr"; "sar";
-      "cmp"; "test"; "xchg"; "cmpxchg"; "btc";
-      "cqo"; "syscall"; "ud2"; "rdtsc"; "mfence"; "cld"; "std";
-      "movq"; "movd"; "movsd"; "movss"; "xorps";
-      "addsd"; "subsd"; "mulsd"; "divsd"; "ucomisd";
-      "cvtsi2sd"; "cvttsd2si"; "cvtss2sd"; "cvtsd2ss";
-      "movsb"; "stosb"; "movsq"; "stosq" ];
+      "rol"; "ror"; "rcl"; "rcr";
+      "cmp"; "test"; "xchg"; "cmpxchg"; "xadd";
+      "bt"; "bts"; "btr"; "btc";
+      "bsf"; "bsr"; "popcnt"; "lzcnt"; "tzcnt"; "bswap";
+      "cqo"; "cdq"; "cwd"; "cltq"; "cbtw";
+      "syscall"; "ud2"; "rdtsc"; "mfence"; "sfence"; "lfence";
+      "cld"; "std";
+      "movq"; "movd"; "movsd"; "movss"; "xorps"; "xorpd";
+      "movaps"; "movapd"; "movups"; "movupd"; "movdqa"; "movdqu";
+      "addsd"; "subsd"; "mulsd"; "divsd"; "minsd"; "maxsd";
+      "addss"; "subss"; "mulss"; "divss"; "minss"; "maxss";
+      "addps"; "addpd"; "mulps"; "mulpd"; "subps"; "subpd";
+      "andps"; "andpd"; "orps"; "orpd";
+      "ucomisd"; "comisd"; "ucomiss"; "comiss";
+      "cvtsi2sd"; "cvtsi2ss"; "cvttsd2si"; "cvtsd2si";
+      "cvttss2si"; "cvtss2si"; "cvtss2sd"; "cvtsd2ss";
+      "sqrtsd"; "sqrtss"; "roundsd"; "roundss";
+      "movsb"; "movsw"; "movsl"; "movsq";
+      "stosb"; "stosw"; "stosl"; "stosq";
+      "lodsb"; "lodsw"; "lodsl"; "lodsq";
+      "scasb"; "scasq"; "cmpsb"; "cmpsq";
+      "fld"; "fstp"; "fst"; "fild"; "fistp";
+      "fld1"; "fldz"; "fldln2"; "fldlg2"; "fldl2e"; "fldl2t"; "fldpi";
+      "fyl2x"; "fpatan"; "fptan"; "fsqrt"; "fmul"; "faddp"; "fsubp";
+      "fmulp"; "fdivp"; "fadd"; "fsub"; "fdiv" ];
   (* cc families: j<cc>, set<cc>, cmov<cc> *)
   let ccs = [ "e"; "ne"; "z"; "nz"; "l"; "le"; "g"; "ge"; "b"; "be";
-              "a"; "ae"; "s"; "ns"; "o"; "no"; "p"; "np" ] in
+              "a"; "ae"; "s"; "ns"; "o"; "no"; "p"; "np";
+              "c"; "nc"; "nae"; "nb"; "na"; "nbe"; "pe"; "po";
+              "nge"; "nl"; "ng"; "nle" ] in
   List.iter
     (fun cc ->
        List.iter (fun p -> Hashtbl.replace t (p ^ cc) ())
@@ -403,16 +505,27 @@ let known_mnem =
 
 (* Strip a trailing # comment (not inside quotes). *)
 let strip_comment s =
+  if not (String.contains s '#') then s
+  else
   let n = String.length s in
   let inq = ref false in
   let cut = ref n in
-  for i = 0 to n - 1 do
-    if !cut = n then begin
-      let c = s.[i] in
-      if !inq then (if c = '"' then inq := false)
-      else if c = '"' then inq := true
-      else if c = '#' then cut := i
+  let i = ref 0 in
+  while !i < n && !cut = n do
+    let c = s.[!i] in
+    if !inq then begin
+      (* backslash escapes the next char inside quotes: in
+         .ascii "a\"#b" the escaped quote does not end the
+         string, so the # is data, not a comment (relay 66463) *)
+      if c = '\\' then i := !i + 2
+      else begin
+        if c = '"' then inq := false;
+        incr i
+      end
     end
+    else if c = '"' then (inq := true; incr i)
+    else if c = '#' then cut := !i
+    else incr i
   done;
   if !cut = n then s else String.sub s 0 !cut
 
@@ -470,6 +583,316 @@ let parse_line ~line raw =
     end
   end
 
+(* ---- strict slice fast path ----
+   The generic line parser above allocates several substrings and
+   ref cells per line; on a large object unit that dominated the
+   direct-.o write stage (parse ~1.9s vs encode ~0.4s on an
+   818k-line unit, 156M words allocated).  This path parses a line
+   in place over the source slice, recursively with no ref cells
+   or bound tuples: mnemonic/register lookup is by slice hash
+   against interned tables (no substring), immediates and
+   displacements accumulate from the slice, and only label names
+   (which the ADT must own) are copied.  Anything outside the
+   strict shape returns [None] and the caller re-runs the generic
+   parser on that line, so error text, fallback line numbers and
+   acceptance are exactly the generic parser's; the fast path
+   must never accept a line the generic parser would reject or
+   parse differently.  Lines containing '#' or '"' (comments /
+   .ascii) always take the generic path. *)
+
+exception Bail
+
+let slice_hash src lo hi =
+  let rec go i h =
+    if i >= hi then h
+    else go (i + 1) ((h * 33) lxor Char.code src.[i])
+  in
+  go lo 5381
+
+let slice_eq src lo hi s =
+  let n = String.length s in
+  if hi - lo <> n then false
+  else begin
+    let rec go i = i >= n || (src.[lo + i] = s.[i] && go (i + 1)) in
+    go 0
+  end
+
+let make_slice_table entries =
+  let buckets = Array.make 512 [] in
+  List.iter
+    (fun (name, v) ->
+       let b = slice_hash name 0 (String.length name) land 511 in
+       buckets.(b) <- (name, v) :: buckets.(b))
+    entries;
+  buckets
+
+let slice_table_find buckets src lo hi =
+  let rec go = function
+    | [] -> None
+    | (name, v) :: rest ->
+        if slice_eq src lo hi name then Some v else go rest
+  in
+  go buckets.(slice_hash src lo hi land 511)
+
+let reg_slice_table =
+  make_slice_table
+    (Hashtbl.fold (fun name r acc -> (name, r) :: acc) reg_table [])
+
+let reg_operand_slice_table =
+  make_slice_table
+    (Hashtbl.fold (fun name op acc -> (name, op) :: acc)
+       reg_operand_table [])
+
+let mnem_slice_table =
+  make_slice_table
+    (Hashtbl.fold (fun name () acc -> (name, name) :: acc) known_mnem [])
+
+let is_ws c = c = ' ' || c = '\t' || c = '\r'
+
+let rec skip_ws_fwd src i hi =
+  if i < hi && is_ws src.[i] then skip_ws_fwd src (i + 1) hi else i
+
+let rec skip_ws_bwd src lo i =
+  if i > lo && is_ws src.[i - 1] then skip_ws_bwd src lo (i - 1) else i
+
+let parse_imm_slice src lo hi : int64 option =
+  if lo >= hi then None
+  else begin
+    let neg, i =
+      if src.[lo] = '-' then (true, lo + 1)
+      else if src.[lo] = '+' then (false, lo + 1)
+      else (false, lo)
+    in
+    if i >= hi then None
+    else if i + 1 < hi && src.[i] = '0'
+            && (src.[i + 1] = 'x' || src.[i + 1] = 'X') then begin
+      (* generic path uses Int64.of_string_opt, whose overflow
+         behaviour we do not mirror: bail on long hex *)
+      if hi - (i + 2) = 0 || hi - (i + 2) > 15 then None
+      else begin
+        let rec go k acc =
+          if k >= hi then Some acc
+          else begin
+            let c = src.[k] in
+            let d =
+              if c >= '0' && c <= '9' then Char.code c - 48
+              else if c >= 'a' && c <= 'f' then Char.code c - 87
+              else if c >= 'A' && c <= 'F' then Char.code c - 55
+              else -1
+            in
+            if d < 0 then None
+            else go (k + 1)
+                   (Int64.add (Int64.shift_left acc 4) (Int64.of_int d))
+          end
+        in
+        match go (i + 2) 0L with
+        | Some v -> Some (if neg then Int64.neg v else v)
+        | None -> None
+      end
+    end else begin
+      let rec go k acc =
+        if k >= hi then Some acc
+        else begin
+          let c = src.[k] in
+          if c < '0' || c > '9' then None
+          else go (k + 1)
+                 (Int64.add (Int64.mul acc 10L)
+                    (Int64.of_int (Char.code c - 48)))
+        end
+      in
+      match go i 0L with
+      | Some v -> Some (if neg then Int64.neg v else v)
+      | None -> None
+    end
+  end
+
+let rec scan_ident src i hi =
+  if i < hi && is_ident src.[i] then scan_ident src (i + 1) hi else i
+
+let rec scan_digits src i hi =
+  if i < hi && src.[i] >= '0' && src.[i] <= '9'
+  then scan_digits src (i + 1) hi else i
+
+let parse_mem_slice src lo hi width : operand =
+  (* inner slice (brackets stripped by caller), same term grammar
+     and acceptance as parse_mem; any deviation raises Bail *)
+  let rec skip_sp i =
+    if i < hi && (src.[i] = ' ' || src.[i] = '\t')
+    then skip_sp (i + 1) else i
+  in
+  let rec terms i sign first base index disp rip_label label =
+    if i >= hi then begin
+      (match rip_label with Some "" -> raise Bail | _ -> ());
+      Mem { mwidth = width; mbase = base; mindex = index; mdisp = disp;
+            mrip_label = rip_label; mlabel = label }
+    end else begin
+      let (i, sign) =
+        if first then (i, sign)
+        else begin
+          let i = skip_sp i in
+          if i >= hi then raise Bail;
+          match src.[i] with
+          | '+' -> (skip_sp (i + 1), 1L)
+          | '-' -> (skip_sp (i + 1), -1L)
+          | _ -> raise Bail
+        end
+      in
+      if i >= hi then raise Bail;
+      if is_ident_start src.[i] then begin
+        let name_hi = scan_ident src i hi in
+        let j = skip_sp name_hi in
+        let (scale, j) =
+          if j < hi && src.[j] = '*' then begin
+            let ds = skip_sp (j + 1) in
+            let de = scan_digits src ds hi in
+            if ds = de then raise Bail;
+            let rec v k acc =
+              if k >= de then acc
+              else v (k + 1) (acc * 10 + Char.code src.[k] - 48)
+            in
+            (v ds 0, de)
+          end else (1, j)
+        in
+        if slice_eq src i name_hi "rip" then begin
+          if scale <> 1 || sign <> 1L then raise Bail;
+          terms j sign false base index disp (Some "") label
+        end else
+          match slice_table_find reg_slice_table src i name_hi with
+          | Some r ->
+              if scale = 1 && sign = 1L && base = None then
+                terms j sign false (Some r) index disp rip_label label
+              else if index = None && sign = 1L
+                      && (scale = 1 || scale = 2 || scale = 4 || scale = 8)
+              then
+                terms j sign false base (Some (r, scale)) disp
+                  rip_label label
+              else raise Bail
+          | None ->
+              if scale <> 1 then raise Bail;
+              if sign <> 1L then raise Bail;
+              let name = String.sub src i (name_hi - i) in
+              if rip_label = Some "" then
+                terms j sign false base index disp (Some name) label
+              else if label = None then
+                terms j sign false base index disp rip_label (Some name)
+              else raise Bail
+      end else begin
+        let de = scan_digits src i hi in
+        if de = i then raise Bail;
+        match parse_imm_slice src i de with
+        | Some v ->
+            terms de sign false base index
+              (Int64.add disp (Int64.mul sign v)) rip_label label
+        | None -> raise Bail
+      end
+    end
+  in
+  let i = skip_sp lo in
+  if i < hi && src.[i] = '-' then
+    terms (skip_sp (i + 1)) (-1L) true None None 0L None None
+  else
+    terms i 1L true None None 0L None None
+
+let starts_with_slice src lo hi p =
+  let n = String.length p in
+  hi - lo >= n && slice_eq src lo (lo + n) p
+
+let parse_operand_slice src lo0 hi0 : operand =
+  let lo = skip_ws_fwd src lo0 hi0 in
+  let hi = skip_ws_bwd src lo hi0 in
+  if lo >= hi then raise Bail;
+  let width, rlo =
+    match src.[lo] with
+    | 'b' when starts_with_slice src lo hi "byte ptr " -> (8, lo + 9)
+    | 'w' when starts_with_slice src lo hi "word ptr " -> (16, lo + 9)
+    | 'd' when starts_with_slice src lo hi "dword ptr " -> (32, lo + 10)
+    | 'q' when starts_with_slice src lo hi "qword ptr " -> (64, lo + 10)
+    | _ -> (0, lo)
+  in
+  let rlo = skip_ws_fwd src rlo hi in
+  if rlo < hi && src.[rlo] = '[' then begin
+    if hi - rlo < 2 || src.[hi - 1] <> ']' then raise Bail;
+    parse_mem_slice src (rlo + 1) (hi - 1) width
+  end else if width <> 0 then raise Bail
+  else if hi - lo = 5 && src.[lo] = 's' && src.[lo + 1] = 't'
+          && src.[lo + 2] = '(' && src.[lo + 3] >= '0'
+          && src.[lo + 3] <= '7' && src.[lo + 4] = ')' then
+    st_operands.(Char.code src.[lo + 3] - Char.code '0')
+  else
+    match slice_table_find reg_operand_slice_table src lo hi with
+    | Some op -> op
+    | None ->
+        (match parse_imm_slice src lo hi with
+         | Some v -> imm_operand v
+         | None ->
+             if is_ident_start src.[lo] && scan_ident src lo hi = hi
+             then Label (String.sub src lo (hi - lo))
+             else raise Bail)
+
+let fast_parse_line src lo0 hi0 line : item list option =
+  try
+    let rec no_special k =
+      if k < hi0 then begin
+        let c = src.[k] in
+        if c = '#' || c = '"' then raise Bail;
+        no_special (k + 1)
+      end
+    in
+    no_special lo0;
+    let lo = skip_ws_fwd src lo0 hi0 in
+    let hi = skip_ws_bwd src lo hi0 in
+    if lo >= hi then Some []
+    else begin
+      let rec labels r items =
+        if r < hi && is_ident_start src.[r] then begin
+          let i = scan_ident src r hi in
+          if i < hi && src.[i] = ':' then
+            labels (skip_ws_fwd src (i + 1) hi)
+              (Label_def (String.sub src r (i - r)) :: items)
+          else (r, items)
+        end else (r, items)
+      in
+      let (r, items) = labels lo [] in
+      if r >= hi then Some (List.rev items)
+      else if src.[r] = '.' then raise Bail
+      else begin
+        let rec scan_word i =
+          if i < hi && src.[i] <> ' ' && src.[i] <> '\t'
+          then scan_word (i + 1) else i
+        in
+        let i = scan_word r in
+        let mnem =
+          match slice_table_find mnem_slice_table src r i with
+          | Some m -> m
+          | None -> raise Bail
+        in
+        let olo = skip_ws_fwd src i hi in
+        let ops =
+          if olo >= hi then []
+          else begin
+            (* split on top-level commas, parsing each operand
+               slice as its bounds are found *)
+            let rec split start k depth acc =
+              if k >= hi then
+                List.rev (parse_operand_slice src start hi :: acc)
+              else
+                match src.[k] with
+                | '[' -> split start (k + 1) (depth + 1) acc
+                | ']' -> split start (k + 1) (depth - 1) acc
+                | ',' when depth = 0 ->
+                    split (k + 1) (k + 1) depth
+                      (parse_operand_slice src start k :: acc)
+                | _ -> split start (k + 1) depth acc
+            in
+            split olo olo 0 []
+          end
+        in
+        Some (List.rev (Inst { mnem; prefix = None; ops; line } :: items))
+      end
+    end
+  with Bail -> None
+
+
 (* Streaming fold over a whole .s text: linear, no AST retained.
    Returns Error fallback for the first out-of-subset line. *)
 let parse_fold f init src =
@@ -485,9 +908,14 @@ let parse_fold f init src =
         | None -> n
       in
       incr line_no;
-      let raw = String.sub src !start (stop - !start) in
-      List.iter (fun item -> acc := f !acc item)
-        (parse_line ~line:!line_no raw);
+      let items =
+        match fast_parse_line src !start stop !line_no with
+        | Some items -> items
+        | None ->
+            parse_line ~line:!line_no
+              (String.sub src !start (stop - !start))
+      in
+      List.iter (fun item -> acc := f !acc item) items;
       if stop = n then start := n + 1 else start := stop + 1
     done;
     Ok !acc
