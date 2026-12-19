@@ -1352,18 +1352,62 @@ let build_elf st =
       preferred
   in
   List.iter (fun name -> ignore (get_section st name)) content_names;
-  (* relocations grouped by section, in offset order *)
+  (* decide which relocations use a section symbol; returns
+     (symbol key, addend, section-symbol section if any).  Key is
+     a symbol name or "\x00sec:<section>" for a section symbol. *)
+  let reloc_target r =
+    match resolve_alias [] r.rlabel with
+    | Some (tsec, toff)
+      when not (Hashtbl.mem st.globals r.rlabel)
+           && not (Hashtbl.mem st.aliases r.rlabel) ->
+        ("\x00sec:" ^ tsec, Int64.add r.radd (Int64.of_int toff),
+         Some tsec)
+    | _ -> (r.rlabel, r.radd, None)
+  in
+  (* Relocations bucketed by section in one pass, each target
+     resolved once and carried with the entry, so neither the
+     section-symbol scan nor the write pass re-resolves aliases
+     or rebuilds section keys.  Buckets are reversed back to
+     input order before the stable offset sort, preserving the
+     old filter+sort tie order exactly; needed section symbols
+     keep first-seen (cons) order over the same input scan. *)
   let relocs_by_sec_tbl = Hashtbl.create 8 in
+  let needed_section_syms = ref [] in
+  List.iter
+    (fun r ->
+       let (key, add, sec_opt) = reloc_target r in
+       (match sec_opt with
+        | Some sec ->
+            if not (List.mem sec !needed_section_syms) then
+              needed_section_syms := sec :: !needed_section_syms
+        | None -> ());
+       let (bucket, count) =
+         match Hashtbl.find_opt relocs_by_sec_tbl r.rsec with
+         | Some bc -> bc
+         | None ->
+             let bc = (ref [], ref 0) in
+             Hashtbl.replace relocs_by_sec_tbl r.rsec bc;
+             bc
+       in
+       incr count;
+       bucket := (r, key, add) :: !bucket)
+    !relocs;
+  let needed_section_syms = !needed_section_syms in
+  Hashtbl.iter
+    (fun _name (bucket, _count) ->
+       bucket :=
+         List.sort (fun (a, _, _) (b, _, _) -> compare a.roff b.roff)
+           (List.rev !bucket))
+    relocs_by_sec_tbl;
   let relocs_by_sec name =
     match Hashtbl.find_opt relocs_by_sec_tbl name with
-    | Some rs -> rs
-    | None ->
-        let rs =
-          List.filter (fun r -> r.rsec = name) !relocs
-          |> List.sort (fun a b -> compare a.roff b.roff)
-        in
-        Hashtbl.replace relocs_by_sec_tbl name rs;
-        rs
+    | Some (rs, _count) -> !rs
+    | None -> []
+  in
+  let reloc_count_by_sec name =
+    match Hashtbl.find_opt relocs_by_sec_tbl name with
+    | Some (_rs, count) -> !count
+    | None -> 0
   in
   (* final section list: content + its .rela, then symtab/strtab/shstrtab *)
   let final_names = ref [] in
@@ -1384,28 +1428,6 @@ let build_elf st =
     match Hashtbl.find_opt sec_index_tbl name with
     | Some i -> i
     | None -> fail "internal: unknown section %s" name
-  in
-  (* decide which relocations use a section symbol *)
-  let reloc_target r =
-    (* returns (symbol key, addend); key is a symbol name or
-       "\x00sec:<section>" for a section symbol *)
-    match resolve_alias [] r.rlabel with
-    | Some (tsec, toff)
-      when not (Hashtbl.mem st.globals r.rlabel)
-           && not (Hashtbl.mem st.aliases r.rlabel) ->
-        ("\x00sec:" ^ tsec, Int64.add r.radd (Int64.of_int toff))
-    | _ -> (r.rlabel, r.radd)
-  in
-  let needed_section_syms =
-    List.fold_left
-      (fun acc r ->
-         let (key, _) = reloc_target r in
-         if String.length key > 5 && String.sub key 0 5 = "\x00sec:"
-         then
-           let sec = String.sub key 5 (String.length key - 5) in
-           if List.mem sec acc then acc else sec :: acc
-         else acc)
-      [] !relocs
   in
   (* symbol table: locals first, then globals/undefined *)
   let is_global name =
@@ -1522,7 +1544,7 @@ let build_elf st =
     if name = ".symtab" then 24 * List.length symbols
     else if name = ".strtab" then String.length strtab
     else if name = ".shstrtab" then String.length shstrtab
-    else if is_rela name then 24 * List.length (relocs_by_sec (rela_target name))
+    else if is_rela name then 24 * reloc_count_by_sec (rela_target name)
     else Bytes.length (Hashtbl.find sec_bytes name)
   in
   let type_of name =
@@ -1591,8 +1613,7 @@ let build_elf st =
        else if name = ".shstrtab" then Buffer.add_string out shstrtab
        else if is_rela name then
          List.iter
-           (fun r ->
-              let (key, add) = reloc_target r in
+           (fun (r, key, add) ->
               let info =
                 Int64.logor
                   (Int64.shift_left
