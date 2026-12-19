@@ -1327,8 +1327,11 @@ let build_elf st =
        Hashtbl.replace sec_bytes name
          (Bytes.unsafe_of_string (Buffer.contents sec.sbuf)))
     st.sections;
-  (* branch fixups -> direct patch or relocation *)
-  let relocs = ref st.relocs in
+  (* branch fixups -> direct patch or relocation.  Fixup relocs
+     collected separately: iterating st.fixups (reverse emission
+     order) and consing yields emission order, roff ascending
+     per section. *)
+  let fixup_relocs = ref [] in
   List.iter
     (fun fx ->
        let target = resolve_alias [] fx.flabel in
@@ -1345,10 +1348,10 @@ let build_elf st =
            if is_local_label fx.flabel && target = None then
              fail "undefined local label %s" fx.flabel;
            reference st fx.flabel;
-           relocs :=
+           fixup_relocs :=
              { rsec = fx.fsec; roff = fx.foff;
                rtype = (if fx.fplt then 4 else 2);
-               rlabel = fx.flabel; radd = -4L } :: !relocs)
+               rlabel = fx.flabel; radd = -4L } :: !fixup_relocs)
     st.fixups;
   (* content sections in as-like order *)
   let preferred =
@@ -1377,49 +1380,71 @@ let build_elf st =
          Some tsec)
     | _ -> (r.rlabel, r.radd, None)
   in
-  (* Relocations bucketed by section in one pass, each target
-     resolved once and carried with the entry, so neither the
-     section-symbol scan nor the write pass re-resolves aliases
-     or rebuilds section keys.  Buckets are reversed back to
-     input order before the stable offset sort, preserving the
-     old filter+sort tie order exactly; needed section symbols
-     keep first-seen (cons) order over the same input scan. *)
+  (* Relocations bucketed by section, each target resolved once
+     and carried with the entry.  No sort: section buffers only
+     append, so roff is monotone per section in emission order.
+     Two ascending streams per section -- fixup relocs (emission
+     order) and direct relocs (st.relocs is reverse emission, so
+     consing into the bucket restores ascending order) -- are
+     merged linearly.  Scan order (fixup stream, then direct
+     stream in st.relocs order) is exactly the old combined
+     list order, so needed_section_syms first-seen order and
+     the old stable-sort tie order (fixup before direct on
+     equal roff, via <= in the merge) are preserved. *)
   let relocs_by_sec_tbl = Hashtbl.create 8 in
   let needed_section_syms = ref [] in
-  List.iter
-    (fun r ->
-       let (key, add, sec_opt) = reloc_target r in
-       (match sec_opt with
-        | Some sec ->
-            if not (List.mem sec !needed_section_syms) then
-              needed_section_syms := sec :: !needed_section_syms
-        | None -> ());
-       let (bucket, count) =
-         match Hashtbl.find_opt relocs_by_sec_tbl r.rsec with
-         | Some bc -> bc
-         | None ->
-             let bc = (ref [], ref 0) in
-             Hashtbl.replace relocs_by_sec_tbl r.rsec bc;
-             bc
-       in
-       incr count;
-       bucket := (r, key, add) :: !bucket)
-    !relocs;
+  let bucket_of rsec =
+    match Hashtbl.find_opt relocs_by_sec_tbl rsec with
+    | Some bc -> bc
+    | None ->
+        let bc = (ref [], ref [], ref 0) in
+        Hashtbl.replace relocs_by_sec_tbl rsec bc;
+        bc
+  in
+  let scan is_fixup r =
+    let (key, add, sec_opt) = reloc_target r in
+    (match sec_opt with
+     | Some sec ->
+         if not (List.mem sec !needed_section_syms) then
+           needed_section_syms := sec :: !needed_section_syms
+     | None -> ());
+    let (fbucket, dbucket, count) = bucket_of r.rsec in
+    incr count;
+    if is_fixup then fbucket := (r, key, add) :: !fbucket
+    else dbucket := (r, key, add) :: !dbucket
+  in
+  List.iter (scan true) !fixup_relocs;
+  List.iter (scan false) st.relocs;
   let needed_section_syms = !needed_section_syms in
+  let merge_relocs fx dr =
+    let rec go acc fx dr =
+      match (fx, dr) with
+      | [], [] -> List.rev acc
+      | [], d :: dr -> go (d :: acc) [] dr
+      | f :: fx, [] -> go (f :: acc) fx []
+      | ((fa, _, _) as f) :: fx', ((da, _, _) as d) :: dr' ->
+          if fa.roff <= da.roff then go (f :: acc) fx' dr
+          else go (d :: acc) fx dr'
+    in
+    go [] fx dr
+  in
   Hashtbl.iter
-    (fun _name (bucket, _count) ->
-       bucket :=
-         List.sort (fun (a, _, _) (b, _, _) -> compare a.roff b.roff)
-           (List.rev !bucket))
+    (fun _name (fbucket, dbucket, _count) ->
+       (* fbucket was consed in ascending order: reverse it;
+          dbucket was consed from reverse-emission st.relocs
+          and is already ascending.  Merged result parks in
+          dbucket. *)
+       dbucket := merge_relocs (List.rev !fbucket) !dbucket;
+       fbucket := [])
     relocs_by_sec_tbl;
   let relocs_by_sec name =
     match Hashtbl.find_opt relocs_by_sec_tbl name with
-    | Some (rs, _count) -> !rs
+    | Some (_f, rs, _count) -> !rs
     | None -> []
   in
   let reloc_count_by_sec name =
     match Hashtbl.find_opt relocs_by_sec_tbl name with
-    | Some (_rs, count) -> !count
+    | Some (_f, _rs, count) -> !count
     | None -> 0
   in
   (* final section list: content + its .rela, then symtab/strtab/shstrtab *)
