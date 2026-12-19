@@ -2327,7 +2327,7 @@ let classify_fast ctx ln t =
           match ident_end rhs with
           | Some op_end ->
               let after_op = skip_ws op_end in
-              let op_name = String.sub t rhs (op_end - rhs) in
+              let op_name = intern_slice ctx t rhs op_end in
               (match parse_op_kind op_name with
                | Some op
                  when after_op > op_end && after_op < n
@@ -2358,8 +2358,8 @@ let classify_fast ctx ln t =
                                    when at_end ty_end
                                         && not (gate_hit ty_start ty_end) ->
                                      ( Some
-                                         (String.sub t ty_start
-                                            (ty_end - ty_start)),
+                                         (intern_slice ctx t ty_start
+                                            ty_end),
                                        true )
                                  | _ -> (None, false))
                             | _ -> (None, false)
@@ -2458,11 +2458,11 @@ let classify_fast ctx ln t =
                         when at_end b_end && not (gate_hit b_start b_end) ->
                           append_inst ctx ln
                             (Br
-                               { cond = String.sub t i (cond_end - i);
+                               { cond = intern_slice ctx t i cond_end;
                                  then_label =
-                                   String.sub t a_start (a_end - a_start);
+                                   intern_slice ctx t a_start a_end;
                                  else_label =
-                                   String.sub t b_start (b_end - b_start) })
+                                   intern_slice ctx t b_start b_end })
                             t;
                           true
                       | _ -> false
@@ -2753,7 +2753,7 @@ let rec classify_line ctx ln =
              ~msg:(Printf.sprintf "duplicate function definition '%s'" fsig.fname) ())
   end
   else if is_label_line t then begin
-    let label = String.sub t 0 (String.length t - 1) in
+    let label = intern_slice ctx t 0 (String.length t - 1) in
     append_inst ctx ln (Label label) ln.text
   end
   else if Util.starts_with t "$" then begin
