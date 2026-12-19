@@ -48,6 +48,10 @@ let stat_blocks = ref 0
 let stat_join_fast = ref 0
 let stat_join_merge_rows = ref 0
 let stat_join_changed = ref 0
+(* rows whose merged mask differs from the a-side mask (absent=0):
+   the dirty set a future join-pruning pass would have to touch,
+   vs join_merge_rows rows merely visited (SA_PROFILE gate) *)
+let stat_join_diff_rows = ref 0
 
 (* flag bits *)
 let f_ephemeral = 1
@@ -1197,18 +1201,18 @@ let join_states_go a b =
                let ma = ra.mask and mb = rb.mask in
                if ma = mb then Some ra
                else if ma = 0 then begin
-                 if mb <> 0 then mask_changed := true;
+                 if mb <> 0 then (mask_changed := true; incr stat_join_diff_rows);
                  Some rb
                end
                else if mb = 0 then Some ra
                else if (ra.flags land f_ephemeral <> 0) ||
                        (rb.flags land f_ephemeral <> 0) then begin
                  let nm = if ma = Cap.mask_consumed then mb else ma in
-                 if nm <> ma then mask_changed := true;
+                 if nm <> ma then (mask_changed := true; incr stat_join_diff_rows);
                  Some { ra with mask = nm; flags = ra.flags lor f_ephemeral }
                end
                else if ma = Cap.mask_untracked || mb = Cap.mask_untracked then begin
-                 if Cap.mask_untracked <> ma then mask_changed := true;
+                 if Cap.mask_untracked <> ma then (mask_changed := true; incr stat_join_diff_rows);
                  Some { ra with mask = Cap.mask_untracked }
                end
                else if ma land Cap.mask_borrow_view <> 0 &&
@@ -1216,25 +1220,25 @@ let join_states_go a b =
                        ma land Cap.mask_active <> 0 &&
                        mb land Cap.mask_active <> 0 then
                  begin
-                   if (ma land mb) <> ma then mask_changed := true;
+                   if (ma land mb) <> ma then (mask_changed := true; incr stat_join_diff_rows);
                    Some { ra with mask = ma land mb }
                  end
                else if (ma land lnot Cap.mask_immutable) = Cap.mask_active &&
                        (mb land (Cap.mask_locked_read lor Cap.mask_locked_mut)) <> 0 &&
                        (mb land Cap.mask_active) = 0 then begin
-                 if mb <> ma then mask_changed := true;
+                 if mb <> ma then (mask_changed := true; incr stat_join_diff_rows);
                  Some rb
                end
                else if (mb land lnot Cap.mask_immutable) = Cap.mask_active &&
                        (ma land (Cap.mask_locked_read lor Cap.mask_locked_mut)) <> 0 &&
                        (ma land Cap.mask_active) = 0 then begin
-                 if ma <> mb then mask_changed := true;
+                 if ma <> mb then (mask_changed := true; incr stat_join_diff_rows);
                  Some ra
                end
                else if (ra.flags land f_moved <> 0) ||
                        (rb.flags land f_moved <> 0) then begin
                  let nm = if ma = Cap.mask_consumed then mb else ma in
-                 if nm <> ma then mask_changed := true;
+                 if nm <> ma then (mask_changed := true; incr stat_join_diff_rows);
                  Some { ra with mask = nm }
                end
                else begin
@@ -1243,7 +1247,7 @@ let join_states_go a b =
                end
            | Some ra, None -> Some ra
            | None, Some rb ->
-               if rb.mask <> 0 then mask_changed := true;
+               if rb.mask <> 0 then (mask_changed := true; incr stat_join_diff_rows);
                Some rb
            | None, None -> None)
         a.rows b.rows
@@ -1910,6 +1914,7 @@ let fn_size_limit = ref default_fn_size_limit
 let verify module_ =
   stat_clones := 0; stat_joins := 0; stat_blocks := 0;
   stat_join_fast := 0; stat_join_merge_rows := 0; stat_join_changed := 0;
+  stat_join_diff_rows := 0;
   tm_clone := 0.0; tm_join := 0.0; tm_process := 0.0;
   let profile = Sys.getenv_opt "SA_PROFILE" <> None in
   let t_pre = if profile then Unix.gettimeofday () else 0.0 in
@@ -1954,8 +1959,8 @@ let verify module_ =
        end)
     module_.sigs;
   if profile then
-    Printf.eprintf "[profile] verify-body total %.3fs clones=%d joins=%d join_fast=%d join_merge_rows=%d join_changed=%d blocks=%d clone=%.2fs join=%.2fs process=%.2fs\n%!"
+    Printf.eprintf "[profile] verify-body total %.3fs clones=%d joins=%d join_fast=%d join_merge_rows=%d join_changed=%d join_diff_rows=%d blocks=%d clone=%.2fs join=%.2fs process=%.2fs\n%!"
       (Unix.gettimeofday () -. t0) !stat_clones !stat_joins !stat_join_fast
-      !stat_join_merge_rows !stat_join_changed !stat_blocks
+      !stat_join_merge_rows !stat_join_changed !stat_join_diff_rows !stat_blocks
       !tm_clone !tm_join !tm_process;
   !total
