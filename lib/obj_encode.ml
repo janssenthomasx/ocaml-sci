@@ -119,6 +119,16 @@ type state = {
   mutable ref_order : string list;
   mutable reject_bucket : string option;
     (* set by encode_item for instruction rejects: encode/<shape> *)
+  (* rm_plan scratch: modrm/sib/disp bytes written in place by
+     rm_plan_into, consumed immediately by emit_rm; no per-
+     instruction string/record allocation.  Not reentrant:
+     emit_rm is the only consumer and never recurses. *)
+  rm_scratch : Bytes.t;
+  mutable rm_len : int;
+  mutable rm_rex_b : bool;
+  mutable rm_rex_x : bool;
+  mutable rm_force_rex : bool;
+  mutable rm_reloc : (int * int * string * int64) option;
 }
 
 let section_props = function
@@ -158,22 +168,25 @@ let reference st name =
 let is_local_label name =
   String.length name >= 2 && name.[0] = '.' && name.[1] = 'L'
 
-(* ---------- r/m operand plan ---------- *)
-
-type rm_plan = {
-  pbytes : string;
-  prex_b : bool;
-  prex_x : bool;
-  preloc : (int * int * string * int64) option;
-    (* offset within pbytes, type, label, addend *)
-  pforce_rex : bool;
-}
+(* ---------- r/m operand plan (scratch, direct write) ---------- *)
 
 let scale_bits = function
   | 1 -> 0 | 2 -> 1 | 4 -> 2 | 8 -> 3
   | s -> fail "bad scale %d" s
 
-let mem_plan (m : mem) (reg_idx : int) : rm_plan =
+(* Fill st.rm_scratch[0..rm_len) with modrm[/sib][/disp] and the
+   rex/reloc side fields.  Byte output identical to the old
+   rm_plan record + pbytes string version. *)
+let mem_plan_into st (m : mem) (reg_idx : int) : unit =
+  let scr = st.rm_scratch in
+  let put i b = Bytes.set scr i (Char.chr b) in
+  let put_imm i n v =
+    for k = 0 to n - 1 do
+      put (i + k)
+        (Int64.to_int
+           (Int64.logand (Int64.shift_right_logical v (8 * k)) 0xffL))
+    done
+  in
   let modrm md rm = (md lsl 6) lor ((reg_idx land 7) lsl 3) lor (rm land 7) in
   let sib scale idx base =
     (scale_bits scale lsl 6) lor ((idx land 7) lsl 3) lor (base land 7)
@@ -182,89 +195,89 @@ let mem_plan (m : mem) (reg_idx : int) : rm_plan =
     if r.rwidth <> 64 then fail "address register %s is not 64-bit" r.rname;
     reg_index r
   in
+  st.rm_rex_b <- false; st.rm_rex_x <- false;
+  st.rm_force_rex <- false; st.rm_reloc <- None;
   match (m.mrip_label, m.mlabel) with
   | Some label, _ ->
       if m.mbase <> None || m.mindex <> None then
         fail "rip-relative with base/index";
-      { pbytes = String.make 1 (Char.chr (modrm 0 5)) ^ imm_string 4 0L;
-        prex_b = false; prex_x = false; pforce_rex = false;
-        preloc = Some (1, 2, label, Int64.sub m.mdisp 4L) }
+      put 0 (modrm 0 5); put_imm 1 4 0L; st.rm_len <- 5;
+      st.rm_reloc <- Some (1, 2, label, Int64.sub m.mdisp 4L)
   | None, Some label ->
       if m.mbase <> None || m.mindex <> None then
         fail "label with base/index in mem operand";
-      { pbytes = String.init 2 (fun i -> Char.chr (if i = 0 then modrm 0 4 else sib 1 4 5)) ^ imm_string 4 0L;
-        prex_b = false; prex_x = false; pforce_rex = false;
-        preloc = Some (2, 11, label, m.mdisp) }
+      put 0 (modrm 0 4); put 1 (sib 1 4 5); put_imm 2 4 0L;
+      st.rm_len <- 6;
+      st.rm_reloc <- Some (2, 11, label, m.mdisp)
   | None, None ->
       (match (m.mbase, m.mindex) with
        | None, None ->
            if not (fits_i32 m.mdisp) then fail "absolute disp does not fit 32 bits";
-           { pbytes = String.init 2 (fun i -> Char.chr (if i = 0 then modrm 0 4 else sib 1 4 5)) ^ imm_string 4 m.mdisp;
-             prex_b = false; prex_x = false; pforce_rex = false;
-             preloc = None }
+           put 0 (modrm 0 4); put 1 (sib 1 4 5); put_imm 2 4 m.mdisp;
+           st.rm_len <- 6
        | None, Some (idx, scale) ->
            let ii = check_addr_reg idx in
            if ii = 4 then fail "rsp cannot be an index register";
            if not (fits_i32 m.mdisp) then fail "disp does not fit 32 bits";
-           { pbytes = String.init 2 (fun i -> Char.chr (if i = 0 then modrm 0 4 else sib scale ii 5)) ^ imm_string 4 m.mdisp;
-             prex_b = false; prex_x = ii >= 8; pforce_rex = false;
-             preloc = None }
+           put 0 (modrm 0 4); put 1 (sib scale ii 5); put_imm 2 4 m.mdisp;
+           st.rm_len <- 6; st.rm_rex_x <- ii >= 8
        | Some base, index ->
            let bi = check_addr_reg base in
            let disp = m.mdisp in
-           let (md, disp_bytes) =
-             if disp = 0L && (bi land 7) <> 5 then (0, "")
-             else if fits_i8 disp then (1, imm_string 1 disp)
-             else if fits_i32 disp then (2, imm_string 4 disp)
+           let (md, disp_n) =
+             if disp = 0L && (bi land 7) <> 5 then (0, 0)
+             else if fits_i8 disp then (1, 1)
+             else if fits_i32 disp then (2, 4)
              else fail "disp does not fit 32 bits"
            in
            (match index with
             | Some (idx, scale) ->
                 let ii = check_addr_reg idx in
                 if ii = 4 then fail "rsp cannot be an index register";
-                { pbytes = String.init 2 (fun i -> Char.chr (if i = 0 then modrm md 4 else sib scale ii bi)) ^ disp_bytes;
-                  prex_b = bi >= 8; prex_x = ii >= 8;
-                  pforce_rex = false; preloc = None }
+                put 0 (modrm md 4); put 1 (sib scale ii bi);
+                put_imm 2 disp_n disp; st.rm_len <- 2 + disp_n;
+                st.rm_rex_b <- bi >= 8; st.rm_rex_x <- ii >= 8
             | None ->
-                if (bi land 7) = 4 then
-                  { pbytes = String.init 2 (fun i -> Char.chr (if i = 0 then modrm md 4 else sib 1 4 bi)) ^ disp_bytes;
-                    prex_b = bi >= 8; prex_x = false;
-                    pforce_rex = false; preloc = None }
-                else
-                  { pbytes = String.make 1 (Char.chr (modrm md bi)) ^ disp_bytes;
-                    prex_b = bi >= 8; prex_x = false;
-                    pforce_rex = false; preloc = None }))
+                if (bi land 7) = 4 then begin
+                  put 0 (modrm md 4); put 1 (sib 1 4 bi);
+                  put_imm 2 disp_n disp; st.rm_len <- 2 + disp_n
+                end else begin
+                  put 0 (modrm md bi);
+                  put_imm 1 disp_n disp; st.rm_len <- 1 + disp_n
+                end;
+                st.rm_rex_b <- bi >= 8))
 
-let rm_plan (reg_idx : int) (op : operand) : rm_plan =
+let rm_plan_into st (reg_idx : int) (op : operand) : unit =
   match op with
   | Reg r ->
       let i = reg_index r in
-      { pbytes =
-          String.make 1
-            (Char.chr (0xc0 lor ((reg_idx land 7) lsl 3) lor (i land 7)));
-        prex_b = i >= 8; prex_x = false; preloc = None;
-        pforce_rex = reg_needs_rex r }
-  | Mem m -> mem_plan m reg_idx
+      Bytes.set st.rm_scratch 0
+        (Char.chr (0xc0 lor ((reg_idx land 7) lsl 3) lor (i land 7)));
+      st.rm_len <- 1;
+      st.rm_rex_b <- i >= 8; st.rm_rex_x <- false;
+      st.rm_reloc <- None; st.rm_force_rex <- reg_needs_rex r
+  | Mem m -> mem_plan_into st m reg_idx
   | _ -> fail "operand is not reg/mem"
 
 (* Emit legacy prefixes + REX + opcode + r/m plan + immediate into
    the current section, recording any relocation. *)
 let emit_rm st ~legacy ~w ~reg_idx ~opcode ~rm ~imm_n ~imm_v ~force_rex =
-  let plan = rm_plan reg_idx rm in
+  rm_plan_into st reg_idx rm;
   let sec = cur_section st in
   List.iter (fun b -> Buffer.add_char sec.sbuf (Char.chr b)) legacy;
   let rex_r = reg_idx >= 8 in
-  if w || rex_r || plan.prex_x || plan.prex_b || force_rex || plan.pforce_rex
+  if w || rex_r || st.rm_rex_x || st.rm_rex_b || force_rex
+     || st.rm_force_rex
   then
     Buffer.add_char sec.sbuf
       (Char.chr
          (0x40 lor (if w then 8 else 0) lor (if rex_r then 4 else 0)
-          lor (if plan.prex_x then 2 else 0)
-          lor (if plan.prex_b then 1 else 0)));
+          lor (if st.rm_rex_x then 2 else 0)
+          lor (if st.rm_rex_b then 1 else 0)));
   List.iter (fun b -> Buffer.add_char sec.sbuf (Char.chr b)) opcode;
   let plan_off = Buffer.length sec.sbuf in
-  Buffer.add_string sec.sbuf plan.pbytes;
-  (match plan.preloc with
+  Buffer.add_subbytes sec.sbuf st.rm_scratch 0 st.rm_len;
+  (match st.rm_reloc with
    | Some (off, ty, label, add) ->
        reference st label;
        st.relocs <-
@@ -1754,7 +1767,10 @@ let new_state () =
     aliases = Hashtbl.create 64; alias_order = [];
     relocs = []; fixups = [];
     referenced = Hashtbl.create 64; ref_order = [];
-    reject_bucket = None }
+    reject_bucket = None;
+    rm_scratch = Bytes.create 8; rm_len = 0;
+    rm_rex_b = false; rm_rex_x = false; rm_force_rex = false;
+    rm_reloc = None }
 
 let encode_reject st why =
   let bucket =
