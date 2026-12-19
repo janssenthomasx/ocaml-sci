@@ -10638,7 +10638,7 @@ let test_asm_e2e () =
              !c\n\
              !v\n\
              v = load slot2+0 as i64\n\
-             c = call @chk(v, 16)\n\
+             c = call @chk(v, 14)\n\
              cnt = add cnt, c\n\
              !c\n\
              !v\n\
