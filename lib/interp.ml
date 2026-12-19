@@ -787,6 +787,8 @@ let finish_std code =
    cannot reconstruct the original Sys_error text; this is the escape
    hatch.  0 until the first failure; successes do not clear it. *)
 let last_errno_state = ref 0L
+let term_restore_state : (int * string * Unix.terminal_io option) option ref = ref None
+let term_restore_active = ref false
 (* sa_thr_* interp synchronous model: create runs entry now with
    tls/errno/tid swapped, join reports stored result exactly once *)
 exception Thr_exit of int64
@@ -26781,6 +26783,15 @@ and call_builtin it name args =
         Hashtbl.replace it.env_overrides key None;
         VInt 0L
       end
+  | "sa_unsetenv" ->
+      let klen = Int64.to_int (to_int64 (need 1)) in
+      (try
+         let key = bytes_of_ptr it (need 0) klen in
+         if key <> "" && not (String.contains key '\000')
+            && not (String.contains key '=')
+         then Hashtbl.replace it.env_overrides key None
+       with _ -> ());
+      VInt 0L
   | "sa_env_current_dir" ->
       fmt_new it (try Unix.getcwd () with _ -> "")
   | "sa_env_set_current_dir" ->
@@ -32510,6 +32521,55 @@ and call_builtin it name args =
            Hashtbl.remove it.term_sessions h;
            (try Unix.tcsetattr fd Unix.TCSAFLUSH orig; VInt 0L
             with Unix.Unix_error _ -> VInt 6L))
+  | "sa_term_restore_install" ->
+      let len = min 255 (max 0 (Int64.to_int (to_int64 (need 1)))) in
+      let seq =
+        if len = 0 then ""
+        else (try bytes_of_ptr it (need 0) len with _ -> "")
+      in
+      let saved =
+        try Some (Unix.tcgetattr Unix.stdin) with _ -> None
+      in
+      (match saved with
+       | Some o -> term_restore_state := Some (Unix.getpid (), seq, Some o)
+       | None ->
+           (match !term_restore_state with
+            | Some (_, _, Some o) ->
+                term_restore_state := Some (Unix.getpid (), seq, Some o)
+            | _ -> term_restore_state := Some (Unix.getpid (), seq, None)));
+      let handler sig_ =
+        let signo =
+          if sig_ = Sys.sighup then 1
+          else if sig_ = Sys.sigint then 2
+          else if sig_ = Sys.sigquit then 3
+          else if sig_ = Sys.sigabrt then 6
+          else if sig_ = Sys.sigbus then 7
+          else if sig_ = Sys.sigfpe then 8
+          else if sig_ = Sys.sigsegv then 11
+          else 15
+        in
+        (match !term_restore_state with
+         | Some (owner, seq, saved)
+           when !term_restore_active && Unix.getpid () = owner ->
+             term_restore_active := false;
+             (try
+                ignore (Unix.write Unix.stdout (Bytes.of_string seq) 0
+                          (String.length seq))
+              with _ -> ());
+             (match saved with
+              | Some o ->
+                  (try Unix.tcsetattr Unix.stdin Unix.TCSANOW o with _ -> ())
+              | None -> ())
+         | _ -> ());
+        exit (128 + signo)
+      in
+      List.iter (fun sg -> Sys.set_signal sg (Sys.Signal_handle handler))
+        [Sys.sighup; Sys.sigint; Sys.sigquit; Sys.sigabrt; Sys.sigbus;
+         Sys.sigfpe; Sys.sigsegv; Sys.sigterm];
+      VInt 0L
+  | "sa_term_restore_set_active" ->
+      term_restore_active := (to_int64 (need 0) <> 0L);
+      VInt 0L
   | "sa_term_winsize" ->
       (match decode_ptr it (need 1) with
        | None -> VInt 1L

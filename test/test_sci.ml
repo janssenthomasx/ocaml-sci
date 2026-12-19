@@ -9271,6 +9271,9 @@ let test_asm_e2e () =
          @extern sa_term_epoll_ctl(epoll: u64, op: u32, target: u64, events: u32, data: u64) -> i32\n\
          @extern sa_term_epoll_wait(epoll: u64, &events: ptr, max_events: u64, timeout_ms: i32, &out_count: ptr) -> i32\n\
          @extern sa_term_epoll_close(epoll: u64) -> i32\n\
+         @extern sa_term_restore_install(&seq: ptr, seq_len: u64) -> i32\n\
+         @extern sa_term_restore_set_active(active: i64) -> i32\n\
+         @extern sa_unsetenv(&key: ptr, key_len: u64) -> i32\n\
          @chk(v: i64, want: i64) -> i64:\n\
          L_E:\n\
              ok = eq v, want\n\
@@ -9412,10 +9415,30 @@ let test_asm_e2e () =
              cnt = add cnt, c\n\
              !st\n\
              !c\n\
+             st = call @sa_term_restore_install(&slot, 0)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_restore_set_active(0)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_restore_set_active(1)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_unsetenv(&slot, 0)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
              !slot\n\
              !slot2\n\
              !evbuf\n\
-             ok = eq cnt, 22\n\
+             ok = eq cnt, 26\n\
              !cnt\n\
              br ok -> L_Y, L_N\n\
          L_Y:\n\
