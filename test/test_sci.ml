@@ -21068,6 +21068,116 @@ let test_float_negzero_fptosi_u64 () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "float negzero fptosi u64 asm" false (Printexc.to_string e))
 
+let test_math_pow () =
+  (* C pow semantics dual route: negative base integral exponent,
+     0^0, exact large powers, NaN and signed zero/inf edges.  The
+     old ASM stub computed 2^(1/(exp*log2 base)) via reversed
+     fdivrp and fed f2xm1 out of domain, so pow(2,10) was inexact. *)
+  let src =
+    prog
+      "@extern sa_math_pow(base: f64, exp: f64) -> f64\n\
+       @main() -> i32:\n\
+       L_E:\n\
+       \    r1 = call @sa_math_pow(-2.0, 3.0)\n\
+       \    c1 = fcmp_eq r1, -8.0\n\
+       \    r2 = call @sa_math_pow(-2.0, 2.0)\n\
+       \    c2 = fcmp_eq r2, 4.0\n\
+       \    r3 = call @sa_math_pow(0.0, 0.0)\n\
+       \    c3 = fcmp_eq r3, 1.0\n\
+       \    r4 = call @sa_math_pow(2.0, 10.0)\n\
+       \    c4 = fcmp_eq r4, 1024.0\n\
+       \    r5 = call @sa_math_pow(10.0, 2.0)\n\
+       \    c5 = fcmp_eq r5, 100.0\n\
+       \    r6 = call @sa_math_pow(-2.0, 0.5)\n\
+       \    c6 = fcmp_ne r6, r6\n\
+       \    r7 = call @sa_math_pow(0.0, -1.0)\n\
+       \    b7 = bitcast r7 as i64\n\
+       \    c7 = eq b7, 9218868437227405312\n\
+       \    nz = fneg 0.0\n\
+       \    r8 = call @sa_math_pow(nz, 3.0)\n\
+       \    b8 = bitcast r8 as i64\n\
+       \    c8 = eq b8, -9223372036854775808\n\
+       \    r9 = call @sa_math_pow(-1.0, 100000000000000000000.0)\n\
+       \    c9 = fcmp_eq r9, 1.0\n\
+       \    r10 = call @sa_math_pow(4.0, 0.5)\n\
+       \    c10 = fcmp_eq r10, 2.0\n\
+       \    a1 = and c1, c2\n\
+       \    a2 = and c3, c4\n\
+       \    a3 = and c5, c6\n\
+       \    a4 = and c7, c8\n\
+       \    a5 = and c9, c10\n\
+       \    a6 = and a1, a2\n\
+       \    a7 = and a3, a4\n\
+       \    all = and a6, a7\n\
+       \    all2 = and all, a5\n\
+       \    !r1\n\
+       \    !r2\n\
+       \    !r3\n\
+       \    !r4\n\
+       \    !r5\n\
+       \    !r6\n\
+       \    !r7\n\
+       \    !b7\n\
+       \    !nz\n\
+       \    !r8\n\
+       \    !b8\n\
+       \    !r9\n\
+       \    !r10\n\
+       \    !c1\n\
+       \    !c2\n\
+       \    !c3\n\
+       \    !c4\n\
+       \    !c5\n\
+       \    !c6\n\
+       \    !c7\n\
+       \    !c8\n\
+       \    !c9\n\
+       \    !c10\n\
+       \    !a1\n\
+       \    !a2\n\
+       \    !a3\n\
+       \    !a4\n\
+       \    !a5\n\
+       \    !a6\n\
+       \    !a7\n\
+       \    !all\n\
+       \    br all2 -> L_OK, L_BAD\n\
+       L_OK:\n\
+       \    !all2\n\
+       \    call @sa_print_bytes(&OK_MSG, 3)\n\
+       \    return 0\n\
+       L_BAD:\n\
+       \    !all2\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n"
+  in
+  expect_run "math pow interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_pow_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "f.s" in
+     let opath = Filename.concat dir "f.o" in
+     let bpath = Filename.concat dir "f" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "math pow asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "math pow asm" false (Printexc.to_string e))
+
 let test_arena_alloc () =
   let src =
     prog
@@ -34353,6 +34463,7 @@ let () =
   test_growvec_elem1_interp ();
   test_float_bit_pattern ();
   test_float_negzero_fptosi_u64 ();
+  test_math_pow ();
   test_stdlib_exits ();
   test_quic_loader ();
   test_quic_loopback ();

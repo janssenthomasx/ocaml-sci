@@ -6179,23 +6179,135 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     ret|}
   end;
   if declared "sa_math_pow" && not (defined "sa_math_pow") then begin
+    (* C pow semantics (sci std.math.pow, interp float power): exp=0 or
+       base=1 yields 1 even for NaN; negative base needs an integral
+       exponent (sign from parity); magnitude via 2^(exp*log2|base|)
+       with int/frac split for f2xm1/fscale.  The old form fed the
+       whole exponent to f2xm1 (valid only for |x|<=1) and fyl2x a
+       possibly negative base, so even pow(2,10) was inexact. *)
     e {|sa_math_pow:
-    sub rsp, 16
+    sub rsp, 32
     movq [rsp], rdi
     movq [rsp+8], rsi
-    fldln2
-    fld qword ptr [rsp]
-    fyl2x
+    xor r8d, r8d
+    mov rax, rsi
+    mov rcx, 0x7fffffffffffffff
+    and rax, rcx
+    jz .Lpow_one
+    mov rax, 0x3ff0000000000000
+    cmp rdi, rax
+    je .Lpow_one
+    mov rax, rsi
+    and rax, rcx
+    mov rdx, 0x7ff0000000000000
+    cmp rax, rdx
+    ja .Lpow_nan
+    mov rax, rdi
+    and rax, rcx
+    cmp rax, rdx
+    ja .Lpow_nan
+    xor r9d, r9d
+    xor r10d, r10d
+    mov rax, rsi
+    and rax, rcx
+    mov rdx, 0x43e0000000000000
+    cmp rax, rdx
+    jae .Lpow_integral
+    movq xmm1, rsi
+    cvttsd2si rax, xmm1
+    cvtsi2sd xmm2, rax
+    ucomisd xmm2, xmm1
+    jne .Lpow_sign
+    mov r10, rax
+    and r10d, 1
+.Lpow_integral:
+    mov r9d, 1
+.Lpow_sign:
+    test rdi, rdi
+    jns .Lpow_zero
+    mov rax, rdi
+    and rax, rcx
+    jz .Lpow_negzero
+    test r9d, r9d
+    jz .Lpow_nan_neg
+    mov r8d, r10d
+    jmp .Lpow_zero
+.Lpow_negzero:
+    mov r8d, r10d
+.Lpow_zero:
+    mov rax, rdi
+    and rax, rcx
+    jnz .Lpow_mag
+    test rsi, rsi
+    js .Lpow_inf
+    xorpd xmm0, xmm0
+    jmp .Lpow_apply
+.Lpow_inf:
+    mov rax, 0x7ff0000000000000
+    movq xmm0, rax
+    jmp .Lpow_apply
+.Lpow_mag:
+    mov rax, rdi
+    and rax, rcx
+    movq [rsp+16], rax
+    mov rdx, 0x3ff0000000000000
+    cmp rax, rdx
+    je .Lpow_absone
     fld qword ptr [rsp+8]
-    fmulp
-    fldln2
-    fdivrp
+    fld qword ptr [rsp+16]
+    fyl2x
+    fld st(0)
+    fstp qword ptr [rsp+24]
+    mov rax, [rsp+24]
+    and rax, rcx
+    mov rdx, 0x7ff0000000000000
+    cmp rax, rdx
+    je .Lpow_tinf
+    fld st(0)
+    frndint
+    fxch
+    fsub st(0), st(1)
     f2xm1
     fld1
     faddp
-    fstp qword ptr [rsp]
-    movq xmm0, [rsp]
-    add rsp, 16
+    fscale
+    fstp st(1)
+    fstp qword ptr [rsp+24]
+    movq xmm0, [rsp+24]
+    jmp .Lpow_apply
+.Lpow_absone:
+    mov rax, 0x3ff0000000000000
+    movq xmm0, rax
+    jmp .Lpow_apply
+.Lpow_tinf:
+    fstp st(0)
+    mov rax, [rsp+24]
+    test rax, rax
+    js .Lpow_tneginf
+    jmp .Lpow_inf
+.Lpow_tneginf:
+    xorpd xmm0, xmm0
+    jmp .Lpow_apply
+.Lpow_one:
+    mov rax, 0x3ff0000000000000
+    movq xmm0, rax
+    jmp .Lpow_done
+.Lpow_nan:
+    mov rax, 0x7ff8000000000000
+    movq xmm0, rax
+    jmp .Lpow_done
+.Lpow_nan_neg:
+    mov rax, 0xfff8000000000000
+    movq xmm0, rax
+    jmp .Lpow_done
+.Lpow_apply:
+    test r8d, r8d
+    jz .Lpow_done
+    mov rax, 0x8000000000000000
+    movq xmm1, rax
+    xorpd xmm0, xmm1
+.Lpow_done:
+    add rsp, 32
     ret|}
   end;
   (* Transcendental math family (x87).  Args arrive as f64 bits in
