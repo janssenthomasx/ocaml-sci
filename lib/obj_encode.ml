@@ -323,19 +323,32 @@ let operand_width = function
 
 (* ---------- condition codes ---------- *)
 
-let cc_code = function
-  | "o" -> 0 | "no" -> 1 | "b" | "c" | "nae" -> 2 | "ae" | "nb" | "nc" -> 3
-  | "e" | "z" -> 4 | "ne" | "nz" -> 5 | "be" | "na" -> 6 | "a" | "nbe" -> 7
-  | "s" -> 8 | "ns" -> 9 | "p" | "pe" -> 10 | "np" | "po" -> 11
-  | "l" | "nge" -> 12 | "ge" | "nl" -> 13 | "le" | "ng" -> 14
-  | "g" | "nle" -> 15
-  | cc -> fail "unknown condition code %s" cc
-
-let strip_prefix p s =
-  let n = String.length p in
-  if String.length s > n && String.sub s 0 n = p then
-    Some (String.sub s n (String.length s - n))
-  else None
+(* Zero-allocation condition-code match at [off]: the j<cc>/set<cc>/
+   cmov<cc> guards in encode_inst run for every mnemonic that falls
+   through the earlier arms, and the old strip_prefix guard allocated
+   two substrings per guard per instruction.  Returns -1 for invalid.
+   Alias table: o no b/c/nae ae/nb/nc e/z ne/nz be/na a/nbe
+   s ns p/pe np/po l/nge ge/nl le/ng g/nle. *)
+let cc_code_at s off =
+  let n = String.length s - off in
+  if n = 1 then
+    match s.[off] with
+    | 'o' -> 0 | 'b' | 'c' -> 2 | 'e' | 'z' -> 4 | 'a' -> 7
+    | 's' -> 8 | 'p' -> 10 | 'l' -> 12 | 'g' -> 15
+    | _ -> -1
+  else if n = 2 then
+    match s.[off], s.[off + 1] with
+    | 'n', 'o' -> 1 | 'a', 'e' | 'n', 'b' | 'n', 'c' -> 3
+    | 'n', 'e' | 'n', 'z' -> 5 | 'b', 'e' | 'n', 'a' -> 6
+    | 'n', 's' -> 9 | 'p', 'e' -> 10 | 'n', 'p' | 'p', 'o' -> 11
+    | 'g', 'e' | 'n', 'l' -> 13 | 'l', 'e' | 'n', 'g' -> 14
+    | _ -> -1
+  else if n = 3 then
+    match s.[off], s.[off + 1], s.[off + 2] with
+    | 'n', 'a', 'e' -> 2 | 'n', 'b', 'e' -> 7
+    | 'n', 'g', 'e' -> 12 | 'n', 'l', 'e' -> 15
+    | _ -> -1
+  else -1
 
 (* ---------- instruction encoding ---------- *)
 
@@ -497,9 +510,13 @@ let encode_branch st mnem ops =
       if mnem = "call" then emit_packed st (pack1 (0xe8))
       else if mnem = "jmp" then emit_packed st (pack1 (0xe9))
       else begin
-        match strip_prefix "j" mnem with
-        | Some cc -> emit_packed st (pack2 (0x0f) (0x80 + cc_code cc))
-        | None -> fail "unsupported branch %s" mnem
+        if String.length mnem > 1 && mnem.[0] = 'j' then begin
+          let code = cc_code_at mnem 1 in
+          if code >= 0 then emit_packed st (pack2 (0x0f) (0x80 + code))
+          else
+            fail "unknown condition code %s"
+              (String.sub mnem 1 (String.length mnem - 1))
+        end else fail "unsupported branch %s" mnem
       end;
       let off = Buffer.length sec.sbuf in
       emit_imm st 4 0L;
@@ -698,9 +715,8 @@ let encode_inst st mnem prefix ops =
   | "call" | "jmp" ->
       if legacy <> 0 then fail "prefix on %s" mnem;
       encode_branch st mnem ops
-  | _ when (match strip_prefix "j" mnem with
-            | Some cc -> (try ignore (cc_code cc); true with _ -> false)
-            | None -> false) ->
+  | _ when String.length mnem > 1 && mnem.[0] = 'j'
+           && cc_code_at mnem 1 >= 0 ->
       if legacy <> 0 then fail "prefix on %s" mnem;
       encode_branch st mnem ops
   | "ret" ->
@@ -897,28 +913,24 @@ let encode_inst st mnem prefix ops =
              ~opcode:(pack2 (0x0f) (opcode)) ~rm ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex s)
        | _ -> fail "unsupported %s shape" mnem)
-  | _ when (match strip_prefix "set" mnem with
-            | Some cc -> (try ignore (cc_code cc); true with _ -> false)
-            | None -> false) ->
-      let cc = match strip_prefix "set" mnem with Some c -> c | None -> "" in
+  | _ when String.length mnem > 3 && mnem.[0] = 's' && mnem.[1] = 'e'
+           && mnem.[2] = 't' && cc_code_at mnem 3 >= 0 ->
       (match ops with
        | [ (Reg _ | Mem _) as rm ] ->
            let width = operand_width rm in
            if width <> 0 && width <> 8 then fail "%s width %d" mnem width;
            emit_rm st ~legacy ~w:false ~reg_idx:0
-             ~opcode:(pack2 (0x0f) (0x90 + cc_code cc)) ~rm ~imm_n:0 ~imm_v:0L
+             ~opcode:(pack2 (0x0f) (0x90 + cc_code_at mnem 3)) ~rm ~imm_n:0 ~imm_v:0L
              ~force_rex:false
        | _ -> fail "unsupported %s shape" mnem)
-  | _ when (match strip_prefix "cmov" mnem with
-            | Some cc -> (try ignore (cc_code cc); true with _ -> false)
-            | None -> false) ->
-      let cc = match strip_prefix "cmov" mnem with Some c -> c | None -> "" in
+  | _ when String.length mnem > 4 && mnem.[0] = 'c' && mnem.[1] = 'm'
+           && mnem.[2] = 'o' && mnem.[3] = 'v' && cc_code_at mnem 4 >= 0 ->
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src ] when not (is_xmm d) ->
            (match src with Mem m -> check_mem_width m d.rwidth | _ -> ());
            emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
              ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
-             ~opcode:(pack2 (0x0f) (0x40 + cc_code cc)) ~rm:src ~imm_n:0 ~imm_v:0L
+             ~opcode:(pack2 (0x0f) (0x40 + cc_code_at mnem 4)) ~rm:src ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex d)
        | _ -> fail "unsupported %s shape" mnem)
   | _ when string_op mnem <> None ->

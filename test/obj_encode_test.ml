@@ -162,6 +162,24 @@ let () =
     (not (encodes (hdr ^ "    movsx rax, [rax+24]\n    ret\n")));
   check "scale overflow falls back not crash"
     (not (encodes (hdr ^ "    mov rax, [rbx + rcx*99999999999999999999] # x\n    ret\n")));
+  (* cc_code_at zero-alloc guard: every cc alias encodes in all
+     three families, invalid cc still falls back *)
+  let ccs =
+    [ "o"; "no"; "b"; "c"; "nae"; "ae"; "nb"; "nc"; "e"; "z"; "ne";
+      "nz"; "be"; "na"; "a"; "nbe"; "s"; "ns"; "p"; "pe"; "np"; "po";
+      "l"; "nge"; "ge"; "nl"; "le"; "ng"; "g"; "nle" ]
+  in
+  check "all cc aliases j/set/cmov encode"
+    (List.for_all
+       (fun cc ->
+         encodes (hdr ^ "    j" ^ cc ^ " f\n    ret\n")
+         && encodes (hdr ^ "    set" ^ cc ^ " al\n    ret\n")
+         && encodes (hdr ^ "    cmov" ^ cc ^ " rax, rcx\n    ret\n"))
+       ccs);
+  check "invalid cc falls back"
+    (not (encodes (hdr ^ "    jxx f\n    ret\n"))
+     && not (encodes (hdr ^ "    setxx al\n    ret\n"))
+     && not (encodes (hdr ^ "    cmovxx rax, rcx\n    ret\n")));
   if !failures > 0 then begin
     Printf.printf "%d failures\n%!" !failures;
     exit 1
