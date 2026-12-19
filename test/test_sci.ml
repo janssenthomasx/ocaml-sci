@@ -14653,6 +14653,191 @@ let test_http_stream_abort () =
    with e ->
      report "http stream abort asm" false (Printexc.to_string e))
 
+(* g_keepalive: second response on one downstream connection.
+   Sequential reuse dual-route: req1 HTTP/1.1 (keep-alive),
+   req2 Connection: close on the same socket. *)
+let http_keepalive_src_template = {|
+@const HOST = utf8:"127.0.0.1"
+@const BODY1 = utf8:"one"
+@const BODY2 = utf8:"two!"
+@extern sa_http_server_new_v2(&out: ptr) -> u32
+@extern sa_http_server_start_v2(server: ptr, &host: ptr, host_len: u64, port: u16) -> u32
+@extern sa_http_server_accept_v2(server: ptr, timeout_ms: u32, &out: ptr) -> u32
+@extern sa_http_server_resp_new_v2(req: ptr, status: u16, &out: ptr) -> u32
+@extern sa_http_server_resp_send_v2(resp: ptr, &body: ptr, body_len: u64, timeout_ms: u32) -> u32
+@extern sa_http_server_resp_free_v2(resp: ptr) -> u32
+@extern sa_http_server_req_free_v2(req: ptr) -> u32
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    sslot = alloc 8
+    qslot = alloc 8
+    pslot = alloc 8
+    r = call @sa_http_server_new_v2(&sslot)
+    srv = load sslot+0 as i64
+    r = call @sa_http_server_start_v2(srv, &HOST, 9, PORT_NUM)
+    r = call @sa_http_server_accept_v2(srv, 5000, &qslot)
+    req = load qslot+0 as i64
+    r = call @sa_http_server_resp_new_v2(req, 200, &pslot)
+    resp = load pslot+0 as i64
+    r = call @sa_http_server_resp_send_v2(resp, &BODY1, 3, 100)
+    r = call @sa_http_server_resp_free_v2(resp)
+    r = call @sa_http_server_req_free_v2(req)
+    r = call @sa_http_server_accept_v2(srv, 5000, &qslot)
+    req = load qslot+0 as i64
+    r = call @sa_http_server_resp_new_v2(req, 200, &pslot)
+    resp = load pslot+0 as i64
+    r = call @sa_http_server_resp_send_v2(resp, &BODY2, 4, 100)
+    r = call @sa_http_server_resp_free_v2(resp)
+    r = call @sa_http_server_req_free_v2(req)
+    !resp
+    !req
+    !srv
+    !r
+    !sslot
+    !qslot
+    !pslot
+    return 0
+|}
+
+let test_http_keepalive () =
+  let free_port () =
+    let s = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Unix.bind s (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+    let p =
+      match Unix.getsockname s with
+      | Unix.ADDR_INET (_, p) -> p | _ -> 0
+    in
+    Unix.close s; p
+  in
+  let subst port =
+    let t = http_keepalive_src_template in
+    let b = Buffer.create 1024 in
+    let rec go i =
+      if i < String.length t then begin
+        if i + 8 <= String.length t && String.sub t i 8 = "PORT_NUM"
+        then begin Buffer.add_string b (string_of_int port); go (i + 8) end
+        else begin Buffer.add_char b t.[i]; go (i + 1) end
+      end
+    in
+    go 0; Buffer.contents b
+  in
+  let client port =
+    let rec connect_try n =
+      try
+        let s = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+        Unix.connect s (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
+        s
+      with _ ->
+        if n <= 0 then raise Exit;
+        Unix.sleepf 0.05; connect_try (n - 1)
+    in
+    let s = connect_try 100 in
+    Unix.setsockopt_float s Unix.SO_RCVTIMEO 5.0;
+    let send str =
+      ignore (Unix.write s (Bytes.of_string str) 0 (String.length str))
+    in
+    let read_n n =
+      let buf = Bytes.create n in
+      let rec go off =
+        if off < n then begin
+          let k = Unix.read s buf off (n - off) in
+          if k = 0 then raise Exit;
+          go (off + k)
+        end
+      in
+      go 0; Bytes.to_string buf
+    in
+    let read_resp () =
+      let buf = Buffer.create 256 in
+      let chunk = Bytes.create 1 in
+      let rec head () =
+        let k = Unix.read s chunk 0 1 in
+        if k = 0 then raise Exit;
+        Buffer.add_subbytes buf chunk 0 k;
+        let t = Buffer.contents buf in
+        if String.length t < 4
+           || String.sub t (String.length t - 4) 4 <> "\r\n\r\n"
+        then head ()
+      in
+      head ();
+      let hdr = Buffer.contents buf in
+      let cl =
+        let low = String.lowercase_ascii hdr in
+        let key = "content-length: " in
+        let rec find i =
+          if i + String.length key > String.length low then 0
+          else if String.sub low i (String.length key) = key then
+            int_of_string
+              (String.trim
+                 (String.sub hdr (i + String.length key)
+                    (String.index_from hdr i '\r'
+                     - i - String.length key)))
+          else find (i + 1)
+        in
+        find 0
+      in
+      hdr ^ read_n cl
+    in
+    send "GET /1 HTTP/1.1\r\nHost: x\r\n\r\n";
+    let r1 = read_resp () in
+    send "GET /2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let r2 = read_resp () in
+    let eof =
+      try Unix.read s (Bytes.create 1) 0 1 = 0 with _ -> true
+    in
+    (try Unix.close s with _ -> ());
+    (r1, r2, eof)
+  in
+  let check_wire tag (r1, r2, eof) =
+    let has wire sub = Util.contains wire sub in
+    report ("http keepalive " ^ tag)
+      (has (String.lowercase_ascii r1) "connection: keep-alive"
+       && has r1 "one"
+       && has (String.lowercase_ascii r2) "connection: close"
+       && has r2 "two!" && eof)
+      (Printf.sprintf "r1=[%s] r2=[%s] eof=%b" r1 r2 eof)
+  in
+  (try
+     let port = free_port () in
+     let src = subst port in
+     (match Unix.fork () with
+      | 0 ->
+          (try ignore (run_str src) with _ -> ());
+          Unix._exit 0
+      | pid ->
+          check_wire "interp" (client port);
+          (try ignore (Unix.waitpid [] pid) with _ -> ()))
+   with e ->
+     report "http keepalive interp" false (Printexc.to_string e));
+  (try
+     let port = free_port () in
+     let src = subst port in
+     let m = Compile.load_source ~filename:"<ka-asm>" src in
+     ignore (Compile.verify m);
+     let dir = Filename.temp_file "httpka" "" in
+     Sys.remove dir; Unix.mkdir dir 0o755;
+     let spath = Filename.concat dir "a.s" in
+     let opath = Filename.concat dir "a.o" in
+     let bpath = Filename.concat dir "a.bin" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m); close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+     in
+     if build <> 0 then report "http keepalive asm" false "build fail"
+     else begin
+       let pid =
+         Unix.create_process bpath [| bpath |] Unix.stdin Unix.stdout
+           Unix.stderr
+       in
+       check_wire "asm" (client port);
+       (try ignore (Unix.waitpid [] pid) with _ -> ())
+     end
+   with e ->
+     report "http keepalive asm" false (Printexc.to_string e))
+
+
 let tls_mock_py = {|#!/usr/bin/env python3
 import socket, ssl, sys
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -33365,6 +33550,7 @@ let () =
   test_http_retry ();
   test_http_bad_upstream ();
   test_http_stream_abort ();
+  test_http_keepalive ();
   test_tls_client ();
   test_tls_client_p384_chain ();
   test_dns_asm ();
