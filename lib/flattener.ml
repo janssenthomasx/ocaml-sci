@@ -21,7 +21,15 @@ open Sa_types
 
 type line = { text : string; file : string; lineno : int }
 
-type macro = { mparams : string list; mbody : string list }
+type macro = {
+  mparams : string list;
+  mbody : string list;
+  mlen : int;
+  (* lazily cached raw LHS names containing [%] (caller-visible
+     export templates): recomputing them scanned and stripped
+     every body line on every EXPAND *)
+  mutable mpct_lhs : string list option;
+}
 
 type ctx = {
   seen : (string, bool) Hashtbl.t;
@@ -43,6 +51,21 @@ type ctx = {
   mutable include_stack : string list;
   mutable macro_depth : int;
   mutable expanded_lines : int;
+  (* SA_PROFILE macro-density counters: EXPAND sites, summed
+     macro body lines, [REP] iterations; with the distinct macro
+     count they give the expansion reuse ratio that decides
+     whether a macro plan cache is worth building *)
+  mutable expand_count : int;
+  mutable expand_builtin : int;
+  mutable expand_body_lines : int;
+  mutable expand_distinct : int;
+  mutable expand_distinct_body_lines : int;
+  expand_seen : (string, unit) Hashtbl.t;
+  mutable rep_iters : int;
+  mutable rep_body_lines : int;
+  mutable tm_expand_subst : float;
+  mutable tm_expand_hygiene : float;
+  expand_prof : bool;
   (* canonical path -> content already read this load (or handed
      in from the cache manifest): collect and INCLUDE expansion
      reuse it instead of re-reading the same file *)
@@ -719,7 +742,9 @@ let collect_macros ctx ?known lines =
            if not !closed then
              trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
                ~msg:"unterminated [MACRO] (missing [END_MACRO])" ();
-           let new_mac = { mparams = params; mbody = List.rev !body } in
+           let new_mac =
+             { mparams = params; mbody = List.rev !body;
+               mlen = List.length !body; mpct_lhs = None } in
            (match Hashtbl.find_opt ctx.macros name with
             | Some old_mac
               when old_mac.mparams = new_mac.mparams &&
@@ -2779,9 +2804,6 @@ let subst_params_tbl text (tbl, maxlen) =
       Buffer.add_substring buf text !seg (n - !seg);
       Buffer.contents buf
 
-let subst_params_map text map =
-  subst_params_tbl text (subst_table map)
-
 let replace_word text from_name to_name =
   let n = String.length text and m = String.length from_name in
   let b = Buffer.create n in
@@ -3094,6 +3116,10 @@ let rec emit_lines ctx ~depth lines =
                   raw_lhs_names t)
                body
            in
+           if count > 0 then begin
+             ctx.rep_iters <- ctx.rep_iters + count;
+             ctx.rep_body_lines <- ctx.rep_body_lines + count * body_len
+           end;
            for iter = 0 to count - 1 do
              (* One substitution table per iteration, shared by
                 every body line (was rebuilt per line). *)
@@ -3419,13 +3445,29 @@ let rec emit_lines ctx ~depth lines =
                         ~msg:"INCLUDE_STR!/BYTES! requires one quoted path" ())
              | _ -> false
            in
-           if handled then incr i else begin
+           if handled then begin
+             ctx.expand_builtin <- ctx.expand_builtin + 1;
+             incr i
+           end else begin
            (match Hashtbl.find_opt ctx.macros effective_name with
             | None ->
                 trap_at Trap.Undefined_macro ~file:ln.file ~lineno:ln.lineno
                   ~msg:(Printf.sprintf "undefined macro '%s'" name)
                   ~hint:"macros are defined with [MACRO] NAME %p ... [END_MACRO]" ();
             | Some mac ->
+                ctx.expand_count <- ctx.expand_count + 1;
+                ctx.expand_body_lines <- ctx.expand_body_lines + mac.mlen;
+                if ctx.expand_prof
+                   && not (Hashtbl.mem ctx.expand_seen effective_name)
+                then begin
+                  Hashtbl.replace ctx.expand_seen effective_name ();
+                  ctx.expand_distinct <- ctx.expand_distinct + 1;
+                  ctx.expand_distinct_body_lines <-
+                    ctx.expand_distinct_body_lines + mac.mlen
+                end;
+                let tm_sub0 =
+                  if ctx.expand_prof then Unix.gettimeofday () else 0.0
+                in
                 let bindings =
                   let rec bind params args acc =
                     match (params, args) with
@@ -3453,20 +3495,37 @@ let rec emit_lines ctx ~depth lines =
                   (* names constructed from %parameters (e.g.
                      [async_result_%id_%field]) are caller-visible
                      exports by design and must not be renamed *)
-                  Util.concat_map
-                    (fun raw ->
-                       let t = Util.strip_comment_trim raw in
-                       let lhs_list = raw_lhs_names t
-                       in
-                       Util.filter_map
-                         (fun nm ->
-                            if Util.contains nm "%" then
-                              Some (subst_params_map nm bindings)
-                            else None)
-                         lhs_list)
-                    mac.mbody
+                  (let templates =
+                     match mac.mpct_lhs with
+                     | Some t -> t
+                     | None ->
+                         let t =
+                           Util.concat_map
+                             (fun raw ->
+                                let t = Util.strip_comment_trim raw in
+                                Util.filter
+                                  (fun nm -> Util.contains nm "%")
+                                  (raw_lhs_names t))
+                             mac.mbody
+                         in
+                         mac.mpct_lhs <- Some t;
+                         t
+                   in
+                   Util.map (fun nm -> subst_params_tbl nm subst_tbl) templates)
+                in
+                let tm_hyg0 =
+                  if ctx.expand_prof then begin
+                    let t = Unix.gettimeofday () in
+                    ctx.tm_expand_subst <-
+                      ctx.tm_expand_subst +. (t -. tm_sub0);
+                    t
+                  end else 0.0
                 in
                 let renamed = hygiene_rename ctx ~exclude subst_texts in
+                if ctx.expand_prof then
+                  ctx.tm_expand_hygiene <-
+                    ctx.tm_expand_hygiene
+                    +. (Unix.gettimeofday () -. tm_hyg0);
                 let new_lines =
                   Util.map (fun tx -> { ln with text = tx }) renamed
                 in
@@ -3505,7 +3564,7 @@ let flatten_lines ?contents ~extra_paths root_lines =
       expanded_counter = 0;
       pending_upstream = None;
       macro_serial = 0;
-      sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0;
+      sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled ();
       contents = (match contents with Some c -> c | None -> Hashtbl.create 8);
       sidecar_validated = Hashtbl.create 4 }
   in
@@ -3548,7 +3607,24 @@ let flatten_lines ?contents ~extra_paths root_lines =
   if profile_enabled () then begin
     let elapsed = Unix.gettimeofday () -. t1 in
     Printf.eprintf "[profile] emit %.3fs insts~%d\n%!"
-      elapsed ctx.inst_count
+      elapsed ctx.inst_count;
+    let reuse_lines =
+      if ctx.expand_distinct_body_lines > 0 then
+        float_of_int ctx.expand_body_lines
+        /. float_of_int ctx.expand_distinct_body_lines
+      else 0.0
+    in
+    let sh_share =
+      if elapsed > 0.0 then
+        (ctx.tm_expand_subst +. ctx.tm_expand_hygiene) /. elapsed *. 100.0
+      else 0.0
+    in
+    Printf.eprintf
+      "[profile] expand user=%d builtin=%d distinct=%d body_lines=%d distinct_body_lines=%d reuse_lines=%.2f rep_iters=%d rep_body_lines=%d subst_exclude=%.3fs hygiene=%.3fs sh_share=%.1f%% macros_defined=%d\n%!"
+      ctx.expand_count ctx.expand_builtin ctx.expand_distinct
+      ctx.expand_body_lines ctx.expand_distinct_body_lines reuse_lines
+      ctx.rep_iters ctx.rep_body_lines ctx.tm_expand_subst
+      ctx.tm_expand_hygiene sh_share (Hashtbl.length ctx.macros)
   end;
   { sigs = List.rev_map (fun n -> Hashtbl.find ctx.sig_tbl n) ctx.sigs_rev;
     consts = List.rev ctx.consts_rev;
@@ -3560,7 +3636,7 @@ let parse_file ?(extra_paths = []) ?contents ?root_lines path =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0;
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled ();
       contents = (match contents with Some c -> c | None -> Hashtbl.create 8);
       sidecar_validated = Hashtbl.create 4 }
   in
@@ -3607,7 +3683,7 @@ let dependency_manifest ?(extra_paths = []) path =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
   in
   let root_lines = collect_file ctx0 ~sidecar:false path in
   (* INCLUDE targets: same ancestor search as macro expansion
@@ -3769,7 +3845,7 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
   in
   let buf = line_buf_create () in
   List.iter
@@ -3794,6 +3870,6 @@ let parse_call_args_text args_text =
       consts = Hashtbl.create 4; extra_paths = []; sigs_rev = []; sig_tbl = Hashtbl.create 64;
       consts_rev = []; const_count = 0; insts_rev = []; inst_count = 0; expanded_counter = 0;
       pending_upstream = None; macro_serial = 0; sig_counter = 0;
-      include_stack = []; macro_depth = 0; expanded_lines = 0; contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
+      include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4 }
   in
   parse_call_args ctx args_text ~file:"<sab>" ~lineno:0
