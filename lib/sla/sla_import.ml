@@ -435,7 +435,253 @@ let modelled_sai : (string * string list) list =
         "@extern sa_string_replace(hay_ptr: ptr, hay_len: u64, ndl_ptr: ptr, ndl_len: u64, rep_ptr: ptr, rep_len: u64, all: u64) -> u64";
         "@extern sa_string_code_point_at(ptr: ptr, len: u64, idx: u64) -> i32";
         "@extern sa_string_from_code_point(code: i32) -> u64";
-        "@extern sa_string_from_bytes(ptr: ptr, len: u64) -> u64" ] ) ]
+        "@extern sa_string_from_bytes(ptr: ptr, len: u64) -> u64" ] );
+    (* Process surface (unit 21 slice S4b-1 G1): signatures mirror
+       the generated [sla_std/wrap/process.sla] wrappers 1:1
+       (a [&name: T] wrapper parameter is the extern's
+       [name: &T] out-parameter); status returns stay plain
+       [i32] as in the fmt/env surfaces. *)
+    ( "sa_std/process.sai",
+      [ "@extern sa_std_process_run(argv: ptr, argv_len: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_process_run_cwd(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn(argv: ptr, argv_len: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_cwd(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_stream(argv: ptr, argv_len: u64, out_process: &u64, out_stdout: &u64, out_stderr: &u64) -> i32";
+        "@extern sa_std_process_spawn_stream_cwd(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, out_process: &u64, out_stdout: &u64, out_stderr: &u64) -> i32";
+        "@extern sa_std_process_spawn_bidi(argv: ptr, argv_len: u64, out_process: &u64, out_stdin: &u64, out_stdout: &u64, out_stderr: &u64) -> i32";
+        "@extern sa_std_process_spawn_bidi_cwd(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, out_process: &u64, out_stdin: &u64, out_stdout: &u64, out_stderr: &u64) -> i32";
+        "@extern sa_std_process_run_command_ext(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_command_ext(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_stream_command_ext(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, out_process: &u64, out_stdout: &u64, out_stderr: &u64) -> i32";
+        "@extern sa_std_process_run_command_ext_pidfd(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, create_pidfd: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_command_ext_pidfd(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, create_pidfd: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_stream_command_ext_pidfd(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, create_pidfd: u32, out_process: &u64, out_stdout: &u64, out_stderr: &u64) -> i32";
+        "@extern sa_std_process_run_command_ext_uid_gid(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, uid: u32, has_uid: u32, gid: u32, has_gid: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_command_ext_uid_gid(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, uid: u32, has_uid: u32, gid: u32, has_gid: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_stream_command_ext_uid_gid(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, uid: u32, has_uid: u32, gid: u32, has_gid: u32, out_process: &u64, out_stdout: &u64, out_stderr: &u64) -> i32";
+        "@extern sa_std_process_run_command_ext_groups(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, groups: ptr, groups_len: u64, has_groups: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_command_ext_groups(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, groups: ptr, groups_len: u64, has_groups: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_stream_command_ext_groups(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, groups: ptr, groups_len: u64, has_groups: u32, out_process: &u64, out_stdout: &u64, out_stderr: &u64) -> i32";
+        "@extern sa_std_process_run_command_ext_chroot(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, chroot: ptr, chroot_len: u64, has_chroot: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_command_ext_chroot(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, chroot: ptr, chroot_len: u64, has_chroot: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_process_spawn_stream_command_ext_chroot(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, chroot: ptr, chroot_len: u64, has_chroot: u32, out_process: &u64, out_stdout: &u64, out_stderr: &u64) -> i32";
+        "@extern sa_std_process_exec_command_ext(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, has_cwd: u32, arg0: ptr, arg0_len: u64, has_arg0: u32, process_group: i32, has_process_group: u32, setsid: u32, uid: u32, has_uid: u32, gid: u32, has_gid: u32, groups: ptr, groups_len: u64, has_groups: u32, chroot: ptr, chroot_len: u64, has_chroot: u32) -> i32";
+        "@extern sa_std_process_id() -> u32";
+        "@extern sa_std_process_parent_id() -> u32";
+        "@extern sa_std_process_user_id() -> u32";
+        "@extern sa_std_process_group_id() -> u32";
+        "@extern sa_std_process_abort() -> void";
+        "@extern sa_std_process_child_id(handle: u64, out_pid: &u64) -> i32";
+        "@extern sa_std_process_pidfd(handle: u64, out_pidfd: &u64) -> i32";
+        "@extern sa_std_process_into_pidfd(handle: u64, out_pidfd: &u64) -> i32";
+        "@extern sa_std_process_wait(handle: u64, out_code: &u64) -> i32";
+        "@extern sa_std_process_wait_raw(handle: u64, out_raw: &u64) -> i32";
+        "@extern sa_std_process_try_wait(handle: u64, out_ready: &u64, out_code: &u64) -> i32";
+        "@extern sa_std_process_try_wait_raw(handle: u64, out_ready: &u64, out_raw: &u64) -> i32";
+        "@extern sa_std_process_kill(handle: u64) -> i32";
+        "@extern sa_std_process_send_signal(handle: u64, signal: i32) -> i32";
+        "@extern sa_std_process_send_process_group_signal(handle: u64, signal: i32) -> i32";
+        "@extern sa_std_process_kill_process_group(handle: u64) -> i32";
+        "@extern sa_std_pidfd_kill(handle: u64) -> i32";
+        "@extern sa_std_pidfd_send_signal(handle: u64, signal: i32) -> i32";
+        "@extern sa_std_pidfd_wait(handle: u64, out_code: &u64) -> i32";
+        "@extern sa_std_pidfd_wait_raw(handle: u64, out_raw: &u64) -> i32";
+        "@extern sa_std_pidfd_try_wait(handle: u64, out_ready: &u64, out_code: &u64) -> i32";
+        "@extern sa_std_pidfd_try_wait_raw(handle: u64, out_ready: &u64, out_raw: &u64) -> i32";
+        "@extern sa_std_process_exit_status_code(raw: i32) -> u32";
+        "@extern sa_std_process_exit_status_signal(raw: i32) -> i32";
+        "@extern sa_std_process_exit_status_core_dumped(raw: i32) -> u8";
+        "@extern sa_std_process_exit_status_stopped_signal(raw: i32) -> i32";
+        "@extern sa_std_process_exit_status_continued(raw: i32) -> u8";
+        "@extern sa_std_process_read_stdout(handle: u64, buf: &u8, cap: u64, out_read: &u64) -> i32";
+        "@extern sa_std_process_read_stderr(handle: u64, buf: &u8, cap: u64, out_read: &u64) -> i32";
+        "@extern sa_std_process_exec_capture(argv: ptr, argv_len: u64, out_code: &u64, out_stdout: &u64, out_stderr: &u64) -> i32";
+        "@extern sa_std_process_exec_capture_cwd(argv: ptr, argv_len: u64, cwd: ptr, cwd_len: u64, out_code: &u64, out_stdout: &u64, out_stderr: &u64) -> i32";
+        "@extern sa_std_process_close(handle: u64) -> i32" ] );
+    (* Time surface (unit 21 slice S4b-1 G2): signatures mirror
+       the generated [sla_std/wrap/time.sla] wrappers 1:1, same
+       out-parameter and plain-[i32] status conventions as the
+       process surface above. *)
+    ( "sa_std/time.sai",
+      [ "@extern sa_time_instant_ns() -> u64";
+        "@extern sa_time_unix_s() -> i64";
+        "@extern sa_time_unix_ms() -> i64";
+        "@extern sa_time_unix_ns() -> i64";
+        "@extern sa_time_utc_now(out: &u64) -> i32";
+        "@extern sa_time_sleep_ns(ns: u64) -> i32";
+        "@extern sa_time_sleep_ms(ms: u64) -> i32";
+        "@extern sa_time_iso_from_unix_ms(ms: i64) -> u64";
+        "@extern sa_time_parse_iso(iso: ptr, len: u64, out_ms: &u64) -> i32";
+        "@extern sa_time_get_full_year(ms: i64) -> i64";
+        "@extern sa_time_get_month(ms: i64) -> i64";
+        "@extern sa_time_get_date(ms: i64) -> i64";
+        "@extern sa_time_get_hours(ms: i64) -> i64";
+        "@extern sa_time_get_minutes(ms: i64) -> i64";
+        "@extern sa_time_get_seconds(ms: i64) -> i64";
+        "@extern sa_time_get_milliseconds(ms: i64) -> i64";
+        "@extern sa_time_get_day(ms: i64) -> i64";
+        "@extern sa_time_set_field(ms: i64, field: u64, value: i64) -> i64";
+        "@extern sa_time_format_utc(ms: i64, fmt: u64) -> u64" ] );
+    (* Fs surface (unit 21 slice S4b-1 G3): signatures mirror
+       the generated [sla_std/wrap/fs.sla] wrappers 1:1, same
+       out-parameter and plain-[i32] status conventions as
+       the process surface above; the [Fs*Buffer!] wrappers'
+       [Ok(h)] handle payloads model as [u64!], the
+       [&[u8]] view wrappers' data externs as [ptr], and
+       direct fallible returns ([u64!]/[i32!]) carry over. *)
+    ( "sa_std/fs.sai",
+      [ "@extern sa_fs_file_open(path: ptr, path_len: u64, flags: u32) -> i32";
+        "@extern sa_fs_file_create(path: ptr, path_len: u64) -> i32";
+        "@extern sa_fs_file_close(file: u64) -> i32";
+        "@extern sa_fs_file_read(file: u64, buf: &u8, cap: u64) -> i32";
+        "@extern sa_fs_file_read_exact(file: u64, buf: ptr, len: u64) -> i32";
+        "@extern sa_fs_file_write(file: u64, buf: ptr, len: u64) -> i32";
+        "@extern sa_fs_file_write_all(file: u64, buf: ptr, len: u64) -> i32";
+        "@extern sa_fs_file_flush(file: u64) -> i32";
+        "@extern sa_fs_file_sync_data(file: u64) -> i32";
+        "@extern sa_fs_file_sync(file: u64) -> i32";
+        "@extern sa_fs_file_truncate(file: u64, new_size: u64) -> i32";
+        "@extern sa_fs_file_seek(file: u64, whence: u32, offset: i64) -> i32";
+        "@extern sa_std_fs_open_read(path: ptr, path_len: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_open_write(path: ptr, path_len: u64, truncate: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_open_options(path: ptr, path_len: u64, flags: u32, create_mode: u32, custom_flags: u32, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_open_create_excl(path: ptr, path_len: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_file_from_raw_fd(fd: i32, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_file_read(file: u64, buf: &u8, cap: u64, out_read: &u64) -> i32";
+        "@extern sa_std_fs_file_read_at(file: u64, buf: &u8, cap: u64, offset: u64, out_read: &u64) -> i32";
+        "@extern sa_std_fs_file_read_exact_at(file: u64, buf: ptr, len: u64, offset: u64) -> i32";
+        "@extern sa_std_fs_file_write(file: u64, buf: ptr, len: u64, out_written: &u64) -> i32";
+        "@extern sa_std_fs_file_write_at(file: u64, buf: ptr, len: u64, offset: u64, out_written: &u64) -> i32";
+        "@extern sa_std_fs_file_write_all_at(file: u64, buf: ptr, len: u64, offset: u64) -> i32";
+        "@extern sa_std_fs_file_seek(file: u64, whence: u32, offset: i64, out_pos: &u64) -> i32";
+        "@extern sa_std_fs_remove(path: ptr, path_len: u64) -> i32";
+        "@extern sa_std_fs_exists(path: ptr, path_len: u64) -> i32";
+        "@extern sa_std_fs_try_exists(path: ptr, path_len: u64, out_exists: &u64) -> i32";
+        "@extern sa_std_fs_len(path: ptr, path_len: u64, out_len: &u64) -> i32";
+        "@extern sa_std_fs_read_file(path: ptr, path_len: u64, max_bytes: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_read_to_string(path: ptr, path_len: u64, max_bytes: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_read_file_base64(path: ptr, path_len: u64, max_bytes: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_read_dir_json(path: ptr, path_len: u64, max_entries: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_read_dir_entries(path: ptr, path_len: u64, max_entries: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_dir_entries_get(entries: u64, index: u64, out_entry: &u64) -> i32";
+        "@extern sa_std_fs_metadata(path: ptr, path_len: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_metadata_json(path: ptr, path_len: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_fs_metadata_free(metadata: u64) -> i32";
+        "@extern sa_std_fs_canonicalize(path: ptr, path_len: u64, out_handle: &u64) -> i32";
+        "@extern sa_std_close(handle: u64) -> i32";
+        "@extern sa_fs_read_file(path: ptr, path_len: u64, max_bytes: u64) -> u64!";
+        "@extern sa_fs_read_to_string(path: ptr, path_len: u64, max_bytes: u64) -> u64!";
+        "@extern sa_fs_write_file(path: ptr, path_len: u64, buf: ptr, len: u64) -> i32";
+        "@extern sa_fs_read_buffer_data(buffer: u64) -> ptr";
+        "@extern sa_fs_read_buffer_len(buffer: u64) -> u64";
+        "@extern sa_fs_read_buffer_free(^buffer: u64) -> i32";
+        "@extern sa_fs_read_file_base64(path: ptr, path_len: u64, max_bytes: u64) -> u64!";
+        "@extern sa_fs_write_file_base64(path: ptr, path_len: u64, data_base64: ptr, data_base64_len: u64) -> i32";
+        "@extern sa_fs_read_dir_json(path: ptr, path_len: u64, max_entries: u64) -> u64!";
+        "@extern sa_fs_dir_buffer_data(buffer: u64) -> ptr";
+        "@extern sa_fs_dir_buffer_len(buffer: u64) -> u64";
+        "@extern sa_fs_dir_buffer_free(^buffer: u64) -> i32";
+        "@extern sa_fs_read_dir_entries(path: ptr, path_len: u64, max_entries: u64) -> u64!";
+        "@extern sa_fs_dir_entries_len(entries: u64) -> u64";
+        "@extern sa_fs_dir_entries_free(^entries: u64) -> i32";
+        "@extern sa_fs_dir_entry_name_ptr(entry: u64) -> ptr";
+        "@extern sa_fs_dir_entry_name_len(entry: u64) -> u64";
+        "@extern sa_fs_dir_entry_file_name_ptr(entry: u64) -> ptr";
+        "@extern sa_fs_dir_entry_file_name_len(entry: u64) -> u64";
+        "@extern sa_fs_dir_entry_kind(entry: u64) -> u32";
+        "@extern sa_fs_dir_entry_ino(entry: u64) -> u64";
+        "@extern sa_fs_dir_entry_free(^entry: u64) -> i32";
+        "@extern sa_fs_metadata(path: ptr, path_len: u64) -> u64!";
+        "@extern sa_fs_metadata_json(path: ptr, path_len: u64) -> u64!";
+        "@extern sa_fs_metadata_is_file(metadata: u64) -> u8";
+        "@extern sa_fs_metadata_is_directory(metadata: u64) -> u8";
+        "@extern sa_fs_metadata_is_symlink(metadata: u64) -> u8";
+        "@extern sa_fs_metadata_is_block_device(metadata: u64) -> u8";
+        "@extern sa_fs_metadata_is_char_device(metadata: u64) -> u8";
+        "@extern sa_fs_metadata_is_fifo(metadata: u64) -> u8";
+        "@extern sa_fs_metadata_is_socket(metadata: u64) -> u8";
+        "@extern sa_fs_metadata_modified_ms(metadata: u64) -> i64";
+        "@extern sa_fs_metadata_created_ms(metadata: u64) -> i64";
+        "@extern sa_fs_metadata_accessed_ms(metadata: u64) -> i64";
+        "@extern sa_fs_metadata_changed_ms(metadata: u64) -> i64";
+        "@extern sa_fs_metadata_len(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_mode(metadata: u64) -> u32";
+        "@extern sa_fs_metadata_uid(metadata: u64) -> u32";
+        "@extern sa_fs_metadata_gid(metadata: u64) -> u32";
+        "@extern sa_fs_metadata_ino(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_dev(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_nlink(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_rdev(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_blksize(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_blocks(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_st_dev(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_st_ino(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_st_mode(metadata: u64) -> u32";
+        "@extern sa_fs_metadata_st_nlink(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_st_uid(metadata: u64) -> u32";
+        "@extern sa_fs_metadata_st_gid(metadata: u64) -> u32";
+        "@extern sa_fs_metadata_st_rdev(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_st_size(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_st_atime(metadata: u64) -> i64";
+        "@extern sa_fs_metadata_st_atime_nsec(metadata: u64) -> i64";
+        "@extern sa_fs_metadata_st_mtime(metadata: u64) -> i64";
+        "@extern sa_fs_metadata_st_mtime_nsec(metadata: u64) -> i64";
+        "@extern sa_fs_metadata_st_ctime(metadata: u64) -> i64";
+        "@extern sa_fs_metadata_st_ctime_nsec(metadata: u64) -> i64";
+        "@extern sa_fs_metadata_st_blksize(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_st_blocks(metadata: u64) -> u64";
+        "@extern sa_fs_metadata_free(metadata: u64) -> i32!";
+        "@extern sa_fs_remove_file(path: ptr, path_len: u64) -> i32";
+        "@extern sa_fs_rename(from_path: ptr, from_len: u64, to_path: ptr, to_len: u64) -> i32";
+        "@extern sa_fs_make_dir(path: ptr, path_len: u64) -> i32";
+        "@extern sa_fs_make_dir_mode(path: ptr, path_len: u64, mode: u32) -> i32";
+        "@extern sa_fs_create_dir(path: ptr, path_len: u64) -> i32";
+        "@extern sa_fs_create_dir_mode(path: ptr, path_len: u64, mode: u32) -> i32";
+        "@extern sa_fs_mkdir_p(path: ptr, path_len: u64) -> i32";
+        "@extern sa_fs_remove_dir(path: ptr, path_len: u64) -> i32";
+        "@extern sa_fs_remove_dir_all(path: ptr, path_len: u64) -> i32";
+        "@extern sa_fs_remove_path(path: ptr, path_len: u64) -> i32";
+        "@extern sa_fs_copy_file(from_path: ptr, from_len: u64, to_path: ptr, to_len: u64) -> i32";
+        "@extern sa_fs_set_permissions(path: ptr, path_len: u64, mode: u32) -> i32";
+        "@extern sa_fs_set_times_ms(path: ptr, path_len: u64, accessed_ms: i64, modified_ms: i64) -> i32";
+        "@extern sa_fs_hard_link(from_path: ptr, from_len: u64, to_path: ptr, to_len: u64) -> i32";
+        "@extern sa_fs_symlink(target_path: ptr, target_len: u64, link_path: ptr, link_len: u64) -> i32";
+        "@extern sa_fs_chown(path: ptr, path_len: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i32";
+        "@extern sa_fs_lchown(path: ptr, path_len: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i32";
+        "@extern sa_fs_fchown(file: u64, uid: u32, gid: u32, has_uid: u32, has_gid: u32) -> i32";
+        "@extern sa_fs_chroot(path: ptr, path_len: u64) -> i32";
+        "@extern sa_fs_mkfifo(path: ptr, path_len: u64, mode: u32) -> i32";
+        "@extern sa_std_fs_read_link(path: ptr, path_len: u64, out_handle: &u64) -> i32";
+        "@extern sa_fs_watch_create(out_handle: &u64) -> i32";
+        "@extern sa_fs_watch_add(handle: u64, path: ptr, path_len: u64, mask: u32, out_wd: &u64) -> i32";
+        "@extern sa_fs_watch_remove(handle: u64, wd: i32) -> i32";
+        "@extern sa_fs_watch_poll(handle: u64, timeout_ms: i32, out_pending: &u64) -> i32";
+        "@extern sa_fs_watch_next(handle: u64, out_ready: &u64, out_wd: &u64, out_mask: &u64, out_cookie: &u64, name: &u64, name_cap: u64, out_name_len: &u64) -> i32";
+        "@extern sa_fs_watch_close(^handle: u64) -> i32" ] );
+    (* Term surface (unit 21 slice S4b-1 G4): signatures mirror
+       the generated [sla_std/wrap/term.sla] wrappers 1:1, same
+       out-parameter ([&name: T] wrapper parameter = extern
+       [name: &T], [&buf: u8] = [buf: &u8], [^handle] kept
+       verbatim) and plain-[i32] status conventions as the
+       process surface above. *)
+    ( "sa_std/term.sai",
+      [ "@extern sa_term_raw_enter(handle: u64, out_session: &u64) -> i32";
+        "@extern sa_term_raw_leave(session: u64) -> i32";
+        "@extern sa_term_winsize(handle: u64, out_size: &u64) -> i32";
+        "@extern sa_term_epoll_create(flags: u32, out_handle: &u64) -> i32";
+        "@extern sa_term_epoll_ctl(epoll: u64, op: u32, target: u64, events: u32, data: u64) -> i32";
+        "@extern sa_term_epoll_wait(epoll: u64, events: &u64, max_events: u64, timeout_ms: i32, out_count: &u64) -> i32";
+        "@extern sa_term_epoll_close(epoll: u64) -> i32";
+        "@extern sa_pty_spawn(file: ptr, file_len: u64, argv: ptr, argv_len: u64, cols: u16, rows: u16, out_handle: &u64) -> i32";
+        "@extern sa_pty_read(handle: u64, buf: &u8, cap: u64, out_read: &u64) -> i32";
+        "@extern sa_pty_write(handle: u64, buf: ptr, len: u64, out_written: &u64) -> i32";
+        "@extern sa_pty_poll(handle: u64, timeout_ms: i32, out_events: &u64) -> i32";
+        "@extern sa_pty_resize(handle: u64, cols: u16, rows: u16) -> i32";
+        "@extern sa_pty_winsize(handle: u64, out_cols: &u64, out_rows: &u64) -> i32";
+        "@extern sa_pty_pid(handle: u64, out_pid: &u64) -> i32";
+        "@extern sa_pty_kill(handle: u64, sig: u32) -> i32";
+        "@extern sa_pty_try_wait(handle: u64, out_done: &u64, out_status: &u64) -> i32";
+        "@extern sa_pty_close(^handle: u64) -> i32" ] ) ]
 
 (* Import-path aliases onto modelled [.sai] surfaces (unit 21
    slice S4a): the corpus reaches the string extern surface
@@ -492,13 +738,11 @@ let sa_entry ?(externs = []) ?(sai_deps = []) ?(sa_deps = []) macros =
 
 let modelled_sa : (string * modelled_sa_entry) list =
   [ ( "sa_std/fs.sa",
-      sa_entry
-        ~externs:
-          [ "@extern sa_std_fs_exists(&path: ptr, path_len: u64) -> i32";
-            "@extern sa_std_fs_read_to_string(&path: ptr, path_len: u64, max_bytes: u64, &out_handle: ptr) -> i32";
-            "@extern sa_fs_read_buffer_data(buffer: u64) -> &ptr";
-            "@extern sa_fs_read_buffer_len(buffer: u64) -> u64";
-            "@extern sa_fs_read_buffer_free(^buffer: u64) -> i32" ]
+      (* The macro bodies call the [fs.sai] externs; depend on
+         that surface instead of redeclaring them, so a unit
+         importing both [fs.sa] and [fs.sai] sees each extern
+         once (unit 21 S4b-1 G3). *)
+      sa_entry ~sai_deps:[ "sa_std/fs.sai" ]
         [ "macro FS_EXISTS(out_flag: i32, path, path_len) { \
              let __fs_exists_status = sa_std_fs_exists(path, path_len); \
              if __fs_exists_status == 0 { out_flag = 1; } else { out_flag = 0; }; }";
@@ -529,7 +773,26 @@ let modelled_sa : (string * modelled_sa_entry) list =
         [ "macro NUM_U64_CHECKED_ADD(out_ok: u64, out_value: u64, lhs, rhs) { \
              let __num_add_sum = lhs + rhs; \
              if __num_add_sum < lhs { out_value = 0; out_ok = 0; } \
-             else { out_value = __num_add_sum; out_ok = 1; }; }" ] ) ]
+             else { out_value = __num_add_sum; out_ok = 1; }; }" ] );
+    (* Process macro surface (unit 21 slice S4b-1 G1b): the SA
+       body stores the {pointer, length} pair of one argv entry
+       into the flattened u64 slot array at [index * 2] /
+       [index * 2 + 1] (SaProcessArgv_data layout, per the D3
+       regression test's direct-form expectation).  No canonical
+       [.sa] is on disk; the call site passes [&a.slots], and the
+       expansion's place substitution hands the body the array
+       place itself (a raw-ptr form rejects with "expected a
+       raw ptr, got [u64; 40]", probe r1; a direct indexed
+       store rejects the ptr value where u64 is expected, probe
+       r2; PTR_WRITE_U64's coercion rejects it too, r3), so
+       the body stores through indexed places with the SLA
+       [as u64] ptr reinterpret the term corpus uses for the
+       same slot shape. *)
+    ( "sa_std/process.sa",
+      sa_entry
+        [ "macro PROCESS_ARGV_SET_PTR(argv, index, p, n) { \
+             argv[index * 2] = p as u64; \
+             argv[index * 2 + 1] = n; }" ] ) ]
 
 (* Corpus import fixtures, matched by path suffix (the corpus
    writes both [import_fixtures/...] and

@@ -6316,6 +6316,84 @@ and ref_place_addr ctx env (p : param) (inner : expr) : string =
         "ref argument must be a place (a variable, field path, \
          index, or dereference) in sla unit 21"
 
+(* Address of a [&place] argument taken as a raw [ptr] value
+   (unit 21 slice S4b-1 G4): the SA extern surface takes
+   [&argv[0]] / [&argv] for its plain [ptr] parameters (the
+   referee accepts the address-of-place form, e.g.
+   [sa_pty_spawn(..., &argv[0], ...)]), where the SLA subset
+   previously rejected every [&] argument against a plain
+   parameter.  Materialise the place address the way
+   [ref_place_addr] does, without its pointee-type equality
+   demand: aggregate homes and resolved places already are
+   addresses, scalar bindings take a seeded slot with
+   write-back, and a string binding contributes its byte
+   pointer. *)
+and place_addr_as_ptr ctx env (p : param) (inner : expr) : string =
+  (match place_of_expr inner with
+   | Some place -> check_place_read ctx inner.espan place
+   | None -> ());
+  match inner.edesc with
+  | Ident name ->
+      let (reg, ty, _pinned) = lookup_env inner.espan env name in
+      (match ty with
+       | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _ -> reg
+       | Prim Sa_types.Ptr ->
+           let (ptr, _len) = string_operand ctx env inner in
+           borrow_text ptr
+       | Prim t ->
+           let slot = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = stack_alloc 8" slot);
+           emit ctx
+             (Printf.sprintf "store %s+0, %s as %s" slot reg
+                (prim_name t));
+           ctx.pending_writebacks <-
+             (fun () ->
+                let v = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+0 as %s" v slot
+                     (prim_name t));
+                let cv = copy_operand ctx inner.espan (Reg v) t in
+                match cv with
+                | Imm txt ->
+                    emit ctx
+                      (Printf.sprintf "%s = %s as %s" reg txt
+                         (prim_name t))
+                | Reg r ->
+                    if r <> reg then
+                      emit ctx (Printf.sprintf "%s = %s" reg r))
+             :: ctx.pending_writebacks;
+           slot
+       | Raw_ptr ->
+           let slot = fresh_reg ctx in
+           emit ctx (Printf.sprintf "%s = stack_alloc 8" slot);
+           emit ctx
+             (Printf.sprintf "store %s+0, %s as ptr" slot reg);
+           ctx.pending_writebacks <-
+             (fun () ->
+                let v = fresh_reg ctx in
+                emit ctx
+                  (Printf.sprintf "%s = load %s+0 as ptr" v slot);
+                if v <> reg then
+                  emit ctx (Printf.sprintf "%s = %s" reg v))
+             :: ctx.pending_writebacks;
+           slot
+       | _ ->
+           err inner.espan
+             (Printf.sprintf
+                "ref argument of type %s cannot be taken as a \
+                 ptr for parameter '%s' in sla unit 21"
+                (ty_name ty) p.pname))
+  | Field _ | Index _ | Deref _ ->
+      let (addr, _fty, miss) = resolve_place ctx env inner in
+      (match miss with
+       | Some m -> ctx.pending_miss <- m :: ctx.pending_miss
+       | None -> ());
+      addr
+  | _ ->
+      err inner.espan
+        "ref argument must be a place (a variable, field path, \
+         index, or dereference) in sla unit 21"
+
 (* A bare fallible ([T!]) value may not be dropped: the
    referee rejects a fallible result discarded without
    handling, mirrored here at every discard site. *)
@@ -9182,7 +9260,7 @@ and lower_arg ctx env (p : param) arg : string list =
     [ ref_place_addr ctx env p inner ]
   end else begin
     (match arg.edesc with
-     | Ref _ ->
+     | Ref _ when p.pty <> Raw_ptr ->
          err arg.espan
            (Printf.sprintf
               "ref argument passed to plain parameter '%s' \
@@ -9284,8 +9362,15 @@ and lower_arg ctx env (p : param) arg : string list =
        | _ -> ());
       [ borrow_text t; l ]
   | Raw_ptr ->
-      let opnd = lower_raw_ptr_arg ctx env arg in
-      [ operand_text opnd ]
+      (match arg.edesc with
+       | Ref inner ->
+           (* [&place] for a plain [ptr] parameter (unit 21
+              slice S4b-1 G4): the SA extern surface takes
+              the place address; see [place_addr_as_ptr]. *)
+           [ place_addr_as_ptr ctx env p inner ]
+       | _ ->
+           let opnd = lower_raw_ptr_arg ctx env arg in
+           [ operand_text opnd ])
   | Prim _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:(Some p.pty) arg in
       if ty <> p.pty then
@@ -11393,6 +11478,16 @@ and lower_format_print ctx env span (fmt : string) (args : expr list) =
 
 and ptr_reg_of ctx (opnd : operand) : string * bool =
   match opnd with
+  | Reg r when String.length r > 0 && r.[0] = '&' ->
+      (* A string-const borrow bound as a raw-ptr register
+         (unit 21 S4b-1 G3): [&SLA_STR_n] inline in a
+         [ptr_add]/load operand traps ForbiddenSyntax
+         ("borrow source must be a register"), so
+         materialise the borrow into a temp first, exactly
+         as the [Imm] arm below does. *)
+      let t = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = %s" t r);
+      (t, true)
   | Reg r -> (r, false)
   | Imm txt ->
       let t = fresh_reg ctx in
@@ -12174,6 +12269,16 @@ and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
      raise exn);
   ctx.loops <- saved_loops;
   ctx.macro_depth <- ctx.macro_depth - 1;
+  (* Drain write-backs and index miss labels registered while
+     lowering the expansion's arguments and body (unit 21
+     slice S4b-1 G4): a [&place] macro argument such as
+     [SLA_BYTE_AT(&chunk[0], j)] registers its bounds-check
+     miss label through [ref_value_addr], and without a drain
+     here the label stays dangling when no later call in the
+     function drains it (SA trap ForbiddenSyntax, unknown
+     label).  Mirrors the post-call drain in
+     [lower_user_call]. *)
+  drain_pending ctx;
   (match output_tmp with
    | None -> (Imm "0", Prim Sa_types.Void)
    | Some (tmp, declared, _) ->
@@ -16119,7 +16224,34 @@ let lower_func ctx (f : func_decl) =
                       | Match_expr _ | Switch_expr _ | If_expr _ ->
                           true
                       | _ -> false)
-                  && not (stmt_diverges ctx env last) ->
+                  && not
+                       (stmt_diverges ctx
+                          (* The divergence check needs the
+                             scrutinee's type, which for a
+                             let-bound scrutinee lives in the
+                             preceding statements' bindings,
+                             not the parameter env (unit 21
+                             S4b-1 G3: a let-bound fallible
+                             result matched with returning
+                             arms was promoted to a value tail
+                             and rejected as void). *)
+                          (List.fold_left
+                             (fun env (s : stmt) ->
+                                match s.sdesc with
+                                | Let (name, ann, value) ->
+                                    let ty =
+                                      match ann with
+                                      | Some t -> Some t
+                                      | None ->
+                                          static_ty ctx env value
+                                    in
+                                    (match ty with
+                                     | Some t ->
+                                         (name, ("", t, true)) :: env
+                                     | None -> env)
+                                | _ -> env)
+                             env (List.rev rest))
+                          last) ->
                (List.rev rest, Some e)
            | _ -> (f.body.stmts, None))
     in

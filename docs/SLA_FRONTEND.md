@@ -1664,6 +1664,121 @@ baseline `unit21-s4base-gates-*`, probe layering
 `ocaml-sci-sla-59527-unit21-s4a-{layering,string-probe-layering,unres-scan-layering}-20261219.md`,
 verdict report sent65724, landing release muse 65729.
 
+## Unit 21 S4b-1 — modelled process/time/fs/term surfaces and `&place` raw-ptr arguments (this commit)
+
+On the S4a head (`c9ad04c`, bear `8e046f62`), S4b-1
+widens the modelled `.sai`/`.sa` surface and the
+argument lowering the SA extern face needs, in
+`lib/sla/sla_import.ml` and `lib/sla/sla_lower.ml`
+(408+/13-):
+
+- Modelled surfaces G1–G4: process, time, fs and term
+  `.sai` signature sets mirroring the referee
+  declarations, plus the process `.sa` macro surface
+  (G1b); the fs macro bodies depend on the modelled
+  `fs.sai` externs they call.
+- `&place` as a raw `ptr` argument (G4):
+  `place_addr_as_ptr` materialises the address of a
+  `&place` argument for plain `ptr` parameters (the SA
+  surface takes `&argv[0]`-form arguments), reusing the
+  `ref_place_addr` materialisation without its
+  pointee-type equality demand — aggregate homes and
+  resolved places are already addresses, scalar and
+  raw-ptr bindings take a seeded slot with write-back,
+  a string binding contributes its byte pointer.
+  `lower_arg` routes `Ref` arguments to it only for
+  `Raw_ptr` parameters; other plain parameters still
+  reject `&` arguments loudly.
+- String-const borrow in pointer operands (G3): a
+  `&SLA_STR_n` register operand in `ptr_add`/load
+  position materialises into a temp first, the same
+  ForbiddenSyntax trap S4a fixed on the cast path.
+- Macro-expansion drain (G4): `lower_macro_call` now
+  drains pending write-backs and index miss labels
+  after lowering an expansion, mirroring
+  `lower_user_call`, so a `&place` macro argument's
+  bounds-check label cannot dangle.
+- Tail divergence check (G3): the value-tail promotion
+  check folds preceding `let` bindings into the
+  environment before asking whether the tail diverges,
+  so a let-bound fallible scrutinee matched with
+  returning arms is no longer misread as a void tail.
+
+Gates (htch-runtime, OCaml 4.14.1 / dune 3.14.0, tree
+`c9ad04c`+dirty2 `sla_import.ml`/`sla_lower.ml`,
+408+/13-; gates driver 09:26:30 CST 2026-12-19,
+baseline unit21-s4bbase4 on clean `c9ad04c`, bear
+`8e046f62`)
+
+| gate | result |
+|---|---|
+| build | RC 0 |
+| test_sla | 743 passed / 0 failed / 0 skipped, RC 0 |
+| test_sci | 645 passed / 2 failed / 0 skipped, RC 1 — FAIL set byte-identical to base4 (`tls server asm 1302 mtls openssl`, `fmt bytes_into five-arg interp`), cand-only failures 0 |
+| scan | 925 P, TESTFAIL 0, RC 0; scan-passing identical to base4 |
+| Arm F | cand 1119 files: F1 TRUEFAIL-rc0 8 / reject-ok 188, F2 pass 257 / reject 501 / TRIAGE 1, F3 pass 39 / reject 90 / TRIAGE 2, DEFERRED 33; base4: F1 reject-ok 196, F2 pass 248 / reject 511, F3 pass 35 / reject 94 / TRIAGE 2, DEFERRED 33 |
+
+Arm F versus the base4 ground: 22 changes. 13 are
+reject→pass gains (`term_main`,
+`test_extern_final_abort_main`,
+`test_extern_final_term`, `test_smoke1_json`,
+`test_unit_def_sab_fmt_bool_i1`,
+`test_unit_fs_write_ptr_temp_capability`,
+`test_unit_process_argv_set_via_ref`,
+`test_unit_std_import`,
+`test_unit_while_byte_match_direct`,
+`test_unit_wrap_fs_smoke`,
+`test_unit_wrap_process_smoke`,
+`test_unit_wrap_term_smoke`,
+`test_unit_wrap_time_smoke`).
+
+The other 9 changes are recorded as exposed gaps, not
+hidden and not candidate regressions (muse ruling
+66186, route A: land S4b-1 with the ledger as-is):
+
+- 8 `neg_borrow_*` files move reject-ok→TRUEFAIL-rc0
+  (`annotation_bad`, `escape_return`, `escape_store`,
+  `merge_origins`, `move_owner`, `newtype_copy`,
+  `unknown_call`, `use_after_free`). On base4 these
+  rejected at the unresolved `sa_std/fs.sai` import
+  wall, not at any borrow check; the candidate
+  resolves the import, and sla has no borrow-origin
+  diagnostics yet (`BorrowAnnotationInvalid` /
+  `BorrowEscape` / `BorrowUseAfterInvalidation` over
+  the `&[u8][origin]` annotation system), so the
+  negative cases compile. Removing the import wall
+  exposed a pre-existing missing check; it did not
+  remove a check that existed. These 8 are TRUEFAIL
+  in the ledger until the borrow-origin slice lands.
+- 1 `test_unit_def_dropplan_vec_scalar_struct` moves
+  reject→TRIAGE (rc 1, measured panic 8811, RSS growth
+  over bound): a `Vec` of scalar-field structs leaks
+  element boxes through shallow release, a
+  pre-existing dropplan classification gap previously
+  masked by the Result-pattern wall.
+
+Residual limits (carried, not hidden):
+
+- Borrow-origin diagnostics are the next slice
+  (S4b-2, muse 66186 priority): annotation-invalid,
+  escape, and use-after-invalidation checks over the
+  existing S2/S3a borrow machinery; the 8 TRUEFAIL
+  above are its acceptance set.
+- Dropplan deep release for aggregate elements
+  follows borrow-origin; the dropplan TRIAGE stays
+  open until then.
+- The two `test_sci` reds pre-exist on base4 and are
+  not S4b-1 regressions; they stay open for their
+  owning lines.
+
+Evidence: `ocaml-sci-sla-59527-logs/unit21-s4bcand1-gates-{driver,build,test_sla,test_sci,armf,scan}.log`,
+`unit21-s4bcand1-gates-ledger-diff.txt` (22-change
+table), `unit21-s4bcand1-gates-armf-summary.txt`,
+baseline `unit21-s4bbase4-gates-*`, borrow-origin
+recon `unit21-s4b1-borrow-origin-recon-20261219.md`,
+gates verdict sent66175, landing ruling muse 66186,
+ack sent66190.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at
