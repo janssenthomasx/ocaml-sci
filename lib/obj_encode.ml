@@ -1308,8 +1308,11 @@ let build_elf st =
   let sec_bytes = Hashtbl.create 8 in
   Hashtbl.iter
     (fun name sec ->
+       (* Buffer.contents is a fresh string with no other
+          reference, so viewing it as bytes for branch patching
+          is safe and saves a full copy of every section *)
        Hashtbl.replace sec_bytes name
-         (Bytes.of_string (Buffer.contents sec.sbuf)))
+         (Bytes.unsafe_of_string (Buffer.contents sec.sbuf)))
     st.sections;
   (* branch fixups -> direct patch or relocation *)
   let relocs = ref st.relocs in
@@ -1499,89 +1502,113 @@ let build_elf st =
     build_strtab (List.map (fun s -> s.sym_name) symbols)
   in
   let (shstrtab, shstr_off) = build_strtab ("" :: final_names) in
-  (* section payloads *)
-  let rela_payload name =
-    let buf = Buffer.create 128 in
-    List.iter
-      (fun r ->
-         let (key, add) = reloc_target r in
-         let info =
-           Int64.logor
-             (Int64.shift_left (Int64.of_int (sym_index_of_key key)) 32)
-             (Int64.of_int r.rtype)
-         in
-         List.iter (fun b -> Buffer.add_char buf (Char.chr b)) (imm_bytes 8 (Int64.of_int r.roff));
-         List.iter (fun b -> Buffer.add_char buf (Char.chr b)) (imm_bytes 8 info);
-         List.iter (fun b -> Buffer.add_char buf (Char.chr b)) (imm_bytes 8 add))
-      (relocs_by_sec name);
-    Buffer.contents buf
+  (* Single-pass layout/write: section sizes are known before any
+     payload byte is written (content lengths, 24B rela/symtab
+     entries, strtab lengths), so offsets and shoff are computed
+     first, the ELF header is written first with final values, and
+     each payload is generated straight into the output buffer.
+     No payload strings, no placeholder header patch, no final
+     body copies; output bytes are identical to the old form. *)
+  let is_rela name =
+    String.length name > 6 && String.sub name 0 6 = ".rela."
   in
-  let symtab_payload =
-    let buf = Buffer.create 256 in
-    List.iter
-      (fun s ->
-         List.iter (Buffer.add_char buf)
-           (List.map Char.chr
-              (imm_bytes 4 (Int64.of_int (str_off s.sym_name))));
-         Buffer.add_char buf (Char.chr s.sym_info);
-         Buffer.add_char buf '\x00'; (* visibility *)
-         List.iter (fun b -> Buffer.add_char buf (Char.chr b)) (imm_bytes 2 (Int64.of_int s.sym_shndx));
-         List.iter (fun b -> Buffer.add_char buf (Char.chr b)) (imm_bytes 8 s.sym_value);
-         List.iter (fun b -> Buffer.add_char buf (Char.chr b)) (imm_bytes 8 0L))
-      symbols;
-    Buffer.contents buf
-  in
-  (* layout: ELF header, payloads (aligned), section headers *)
-  let payload_of name =
-    if name = ".symtab" then symtab_payload
-    else if name = ".strtab" then strtab
-    else if name = ".shstrtab" then shstrtab
-    else if String.length name > 6 && String.sub name 0 6 = ".rela." then
-      rela_payload (String.sub name 5 (String.length name - 5))
-    else Bytes.to_string (Hashtbl.find sec_bytes name)
-  in
+  let rela_target name = String.sub name 5 (String.length name - 5) in
   let align_of name =
-    if name = ".symtab" then 8
-    else if String.length name > 6 && String.sub name 0 6 = ".rela." then 8
+    if name = ".symtab" || is_rela name then 8
     else if name = ".strtab" || name = ".shstrtab" then 1
     else (get_section st name).salign
   in
-  let out =
-    Buffer.create
-      (4096
-       + Hashtbl.fold (fun _ b acc -> acc + Bytes.length b) sec_bytes 0)
+  let size_of name =
+    if name = ".symtab" then 24 * List.length symbols
+    else if name = ".strtab" then String.length strtab
+    else if name = ".shstrtab" then String.length shstrtab
+    else if is_rela name then 24 * List.length (relocs_by_sec (rela_target name))
+    else Bytes.length (Hashtbl.find sec_bytes name)
+  in
+  let type_of name =
+    if name = ".symtab" then 2
+    else if name = ".strtab" || name = ".shstrtab" then 3
+    else if is_rela name then 4
+    else fst (section_props name)
+  in
+  let align_up len align = len + ((align - (len mod align)) mod align) in
+  let sec_offsets = Hashtbl.create 16 in
+  let end_off =
+    List.fold_left
+      (fun len name ->
+         let off = align_up len (align_of name) in
+         Hashtbl.replace sec_offsets name off;
+         if type_of name = 8 (* NOBITS *) then off
+         else off + size_of name)
+      64 final_names
+  in
+  let shoff = align_up end_off 8 in
+  let total = shoff + 64 * (1 + List.length final_names) in
+  let out = Buffer.create total in
+  let put n v =
+    for i = 0 to n - 1 do
+      Buffer.add_char out
+        (Char.chr
+           (Int64.to_int
+              (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xffL)))
+    done
   in
   let pad_to align =
-    let len = Buffer.length out in
-    let pad = (align - (len mod align)) mod align in
+    let pad = align_up (Buffer.length out) align - Buffer.length out in
     for _ = 1 to pad do Buffer.add_char out '\x00' done
   in
-  (* placeholder ELF header, patched at the end via offsets below;
-     build header separately once shoff is known *)
-  let header_len = 64 in
-  for _ = 1 to header_len do Buffer.add_char out '\x00' done;
-  let sec_offsets = Hashtbl.create 16 in
+  (* ELF header, final values *)
+  Buffer.add_string out "\x7fELF\x02\x01\x01\x00";
+  for _ = 1 to 8 do Buffer.add_char out '\x00' done;
+  put 2 1L; (* ET_REL *)
+  put 2 62L; (* EM_X86_64 *)
+  put 4 1L;
+  put 8 0L; (* entry *)
+  put 8 0L; (* phoff *)
+  put 8 (Int64.of_int shoff);
+  put 4 0L; (* flags *)
+  put 2 64L; (* ehsize *)
+  put 2 0L; (* phentsize *)
+  put 2 0L; (* phnum *)
+  put 2 64L; (* shentsize *)
+  put 2 (Int64.of_int (1 + List.length final_names));
+  put 2 (Int64.of_int (sec_index ".shstrtab"));
+  (* payloads in final_names order, generated in place *)
   List.iter
     (fun name ->
-       let (ty, _) =
-         if name = ".symtab" then (2, 0)
-         else if name = ".strtab" || name = ".shstrtab" then (3, 0)
-         else if String.length name > 6 && String.sub name 0 6 = ".rela."
-         then (4, 0)
-         else section_props name
-       in
        pad_to (align_of name);
-       Hashtbl.replace sec_offsets name (Buffer.length out);
-       if ty <> 8 (* not NOBITS *) then
-         Buffer.add_string out (payload_of name))
+       if name = ".symtab" then
+         List.iter
+           (fun s ->
+              put 4 (Int64.of_int (str_off s.sym_name));
+              Buffer.add_char out (Char.chr s.sym_info);
+              Buffer.add_char out '\x00'; (* visibility *)
+              put 2 (Int64.of_int s.sym_shndx);
+              put 8 s.sym_value;
+              put 8 0L)
+           symbols
+       else if name = ".strtab" then Buffer.add_string out strtab
+       else if name = ".shstrtab" then Buffer.add_string out shstrtab
+       else if is_rela name then
+         List.iter
+           (fun r ->
+              let (key, add) = reloc_target r in
+              let info =
+                Int64.logor
+                  (Int64.shift_left
+                     (Int64.of_int (sym_index_of_key key)) 32)
+                  (Int64.of_int r.rtype)
+              in
+              put 8 (Int64.of_int r.roff);
+              put 8 info;
+              put 8 add)
+           (relocs_by_sec (rela_target name))
+       else if type_of name <> 8 (* not NOBITS *) then
+         Buffer.add_bytes out (Hashtbl.find sec_bytes name))
     final_names;
   pad_to 8;
-  let shoff = Buffer.length out in
   let write_shdr ~name_off ~ty ~flags ~off ~size ~link ~info ~align
       ~entsize =
-    let put n v =
-      List.iter (fun b -> Buffer.add_char out (Char.chr b)) (imm_bytes n v)
-    in
     put 4 (Int64.of_int name_off);
     put 4 (Int64.of_int ty);
     put 8 (Int64.of_int flags);
@@ -1600,56 +1627,27 @@ let build_elf st =
        let off = Hashtbl.find sec_offsets name in
        if name = ".symtab" then
          write_shdr ~name_off:(shstr_off name) ~ty:2 ~flags:0 ~off
-           ~size:(String.length symtab_payload)
+           ~size:(size_of name)
            ~link:(sec_index ".strtab") ~info:first_global ~align:8
            ~entsize:24
-       else if name = ".strtab" then
+       else if name = ".strtab" || name = ".shstrtab" then
          write_shdr ~name_off:(shstr_off name) ~ty:3 ~flags:0 ~off
-           ~size:(String.length strtab) ~link:0 ~info:0 ~align:1
+           ~size:(size_of name) ~link:0 ~info:0 ~align:1
            ~entsize:0
-       else if name = ".shstrtab" then
-         write_shdr ~name_off:(shstr_off name) ~ty:3 ~flags:0 ~off
-           ~size:(String.length shstrtab) ~link:0 ~info:0 ~align:1
-           ~entsize:0
-       else if String.length name > 6 && String.sub name 0 6 = ".rela."
-       then begin
-         let target = String.sub name 5 (String.length name - 5) in
+       else if is_rela name then
          write_shdr ~name_off:(shstr_off name) ~ty:4 ~flags:0x40 ~off
-           ~size:(24 * List.length (relocs_by_sec target))
-           ~link:(sec_index ".symtab") ~info:(sec_index target)
+           ~size:(size_of name)
+           ~link:(sec_index ".symtab")
+           ~info:(sec_index (rela_target name))
            ~align:8 ~entsize:24
-       end else begin
+       else begin
          let (ty, flags) = section_props name in
          write_shdr ~name_off:(shstr_off name) ~ty ~flags ~off
-           ~size:(Bytes.length (Hashtbl.find sec_bytes name))
+           ~size:(size_of name)
            ~link:0 ~info:0 ~align:(align_of name) ~entsize:0
        end)
     final_names;
-  let body = Buffer.contents out in
-  let result = Bytes.of_string body in
-  (* ELF header *)
-  let put_bytes off bytes =
-    List.iteri (fun i b -> Bytes.set result (off + i) (Char.chr b)) bytes
-  in
-  Bytes.blit_string "\x7fELF" 0 result 0 4;
-  Bytes.set result 4 '\x02'; (* ELFCLASS64 *)
-  Bytes.set result 5 '\x01'; (* little endian *)
-  Bytes.set result 6 '\x01'; (* version *)
-  Bytes.set result 7 '\x00'; (* System V ABI *)
-  put_bytes 16 (imm_bytes 2 1L); (* ET_REL *)
-  put_bytes 18 (imm_bytes 2 62L); (* EM_X86_64 *)
-  put_bytes 20 (imm_bytes 4 1L);
-  put_bytes 24 (imm_bytes 8 0L); (* entry *)
-  put_bytes 32 (imm_bytes 8 0L); (* phoff *)
-  put_bytes 40 (imm_bytes 8 (Int64.of_int shoff));
-  put_bytes 48 (imm_bytes 4 0L); (* flags *)
-  put_bytes 52 (imm_bytes 2 64L); (* ehsize *)
-  put_bytes 54 (imm_bytes 2 0L); (* phentsize *)
-  put_bytes 56 (imm_bytes 2 0L); (* phnum *)
-  put_bytes 58 (imm_bytes 2 64L); (* shentsize *)
-  put_bytes 60 (imm_bytes 2 (Int64.of_int (1 + List.length final_names)));
-  put_bytes 62 (imm_bytes 2 (Int64.of_int (sec_index ".shstrtab")));
-  Bytes.to_string result
+  Buffer.contents out
 
 (* Structured reject for fallback bucket aggregation: stage is
    parse/encode/internal, bucket is a bounded-cardinality key

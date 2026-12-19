@@ -595,12 +595,34 @@ let do_build_asm opts flags pos =
          key into build_one (fork children inherit it), so neither
          path pays the closure scan + digest a second time. *)
       let build_one path (cache, contents, root_lines) =
-        match cache with
-        | Some key when Sys.file_exists key ->
-            write_file (out_path path) (read_file key);
+        (* Cache hit validation: our own writes are tmp+rename, but
+           a truncated or externally polluted entry must not be
+           delivered as a .o.  Direct-.o entries must look like an
+           ELF64 x86-64 relocatable; anything else is a miss and
+           gets overwritten by the rebuild below. *)
+        let hit_bytes =
+          match cache with
+          | Some key when Sys.file_exists key ->
+              let bytes = try Some (read_file key) with _ -> None in
+              (match bytes with
+               | Some b
+                 when not (emit_obj flags)
+                      || (String.length b >= 64
+                          && String.sub b 0 4 = "\x7fELF"
+                          && b.[4] = '\x02' (* ELFCLASS64 *)
+                          && b.[16] = '\x01' && b.[17] = '\x00' (* ET_REL *)
+                          && b.[18] = '\x3e' && b.[19] = '\x00'
+                          (* EM_X86_64 *)) ->
+                   Some b
+               | _ -> None)
+          | _ -> None
+        in
+        match hit_bytes with
+        | Some bytes ->
+            write_file (out_path path) bytes;
             incr hits;
             0
-        | cache ->
+        | None ->
             let (code, cacheable, reject_bucket, src_bytes) =
               do_build_asm_one ?contents ?root_lines opts flags path
             in
