@@ -32245,7 +32245,15 @@ let test_unix_proc () =
        with _ -> ""
      in
      report "unix proc asm" (code = 0 && out = "ok\n")
-       (Printf.sprintf "code=%d out=[%s]" code out)
+       (Printf.sprintf "code=%d out=[%s]" code out);
+     (* atfork heap cover (komodo relay 67830): sa_unix_fork must
+        acquire the heap lock before fork (no other thread mid-alloc
+        with torn metadata in the child snapshot) and the parent
+        path must release it before any return. *)
+     report "unix fork heap atfork"
+       (Util.contains asm "sa_unix_fork:\n    call .Lsa_heap_lock_acq\n"
+        && Util.contains asm ".Lunix_fork_parent:\n    call .Lsa_heap_unlock\n")
+       "sa_unix_fork missing heap lock acquire/parent unlock"
    with e -> report "unix proc asm" false (Printexc.to_string e))
 
 

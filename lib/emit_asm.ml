@@ -13122,7 +13122,15 @@ sa_setitimer sa_getitimer|}
     errno_write "rcx";
     e "    ret";
     if declared "sa_unix_fork" && not (defined "sa_unix_fork") then begin
+      (* atfork prepare for the backend heap (komodo relay 67830):
+         acquire the heap lock before fork so no other thread is
+         mid-alloc/free with torn heap metadata in the child's
+         snapshot.  Parent unlocks on every return path below;
+         the child's after-fork reset (sa_heap_lock := 0) is its
+         unlock.  The lock is only ever held for short alloc/free
+         critical sections, so this cannot wait on user code. *)
       e "sa_unix_fork:";
+      e "    call .Lsa_heap_lock_acq";
       if dynamic then begin
         e "    call fork@PLT";
         e "    test eax, eax";
@@ -13167,6 +13175,10 @@ sa_setitimer sa_getitimer|}
       e "    xor eax, eax";
       e "    ret";
       e ".Lunix_fork_parent:";
+      (* atfork parent: release the heap lock taken above; the
+         unlock helper clobbers no registers, so rax/eax (pid or
+         -errno) survives into the checks below. *)
+      e "    call .Lsa_heap_unlock";
       if dynamic then begin
         e {|    cmp eax, 0
     jg .Lunix_fork_ok
