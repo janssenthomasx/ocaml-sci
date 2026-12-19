@@ -618,6 +618,16 @@ let emit_op ctx dst op a b c target_ty =
          | Op_fcmp_gt -> "a" | _ -> "ae"
        in
        emit3 ctx "    set" cc " al";
+       (* ucomisd sets ZF=PF=CF=1 on NaN: ordered semantics need
+          eq/lt/le cleared and ne set when unordered (PF=1). *)
+       (match op with
+        | Op_fcmp_eq | Op_fcmp_lt | Op_fcmp_le ->
+            emit ctx "    setnp cl";
+            emit ctx "    and al, cl"
+        | Op_fcmp_ne ->
+            emit ctx "    setp cl";
+            emit ctx "    or al, cl"
+        | _ -> ());
        emit ctx "    movzx rax, al";
        store_op ctx "rax" dst
    | Op_trunc ->

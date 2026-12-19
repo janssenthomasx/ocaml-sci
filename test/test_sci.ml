@@ -20859,6 +20859,92 @@ let test_growvec_elem1_interp () =
         \    return 0\n")
     192 ""
 
+let test_float_bit_pattern () =
+  let src =
+    prog
+      "@extern sa_math_sqrt(x: f64) -> f64\n\
+       @main() -> i32:\n\
+       L_E:\n\
+       \    slot = alloc 8\n\
+       \    store slot+0, 4611686018427387904 as i64\n\
+       \    x = load slot+0 as i64\n\
+       \    y = fmul x, x\n\
+       \    c1 = fcmp_eq y, 4.0\n\
+       \    r = call @sa_math_sqrt(x)\n\
+       \    c2 = fcmp_gt r, 1.4142135\n\
+       \    c3 = fcmp_lt r, 1.4142137\n\
+       \    store slot+0, 9221120237041090560 as i64\n\
+       \    nan = load slot+0 as i64\n\
+       \    e1 = fcmp_eq nan, nan\n\
+       \    e2 = fcmp_ne nan, nan\n\
+       \    e3 = fcmp_lt nan, 1.0\n\
+       \    e4 = fcmp_le nan, 1.0\n\
+       \    e5 = fcmp_gt nan, 1.0\n\
+       \    e6 = fcmp_ge nan, 1.0\n\
+       \    s = add e1, e2\n\
+       \    s = add s, e3\n\
+       \    s = add s, e4\n\
+       \    s = add s, e5\n\
+       \    s = add s, e6\n\
+       \    c4 = eq s, 1\n\
+       \    a1 = and c1, c2\n\
+       \    a2 = and c3, c4\n\
+       \    all = and a1, a2\n\
+       \    !slot\n\
+       \    !x\n\
+       \    !y\n\
+       \    !r\n\
+       \    !nan\n\
+       \    !c1\n\
+       \    !c2\n\
+       \    !c3\n\
+       \    !c4\n\
+       \    !e1\n\
+       \    !e2\n\
+       \    !e3\n\
+       \    !e4\n\
+       \    !e5\n\
+       \    !e6\n\
+       \    !s\n\
+       \    !a1\n\
+       \    !a2\n\
+       \    br all -> L_OK, L_BAD\n\
+       L_OK:\n\
+       \    !all\n\
+       \    call @sa_print_bytes(&OK_MSG, 3)\n\
+       \    return 0\n\
+       L_BAD:\n\
+       \    !all\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n"
+  in
+  expect_run "float bit pattern boxed interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_floatbits_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "f.s" in
+     let opath = Filename.concat dir "f.o" in
+     let bpath = Filename.concat dir "f" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "float bit pattern boxed asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "float bit pattern boxed asm" false (Printexc.to_string e))
+
 let test_arena_alloc () =
   let src =
     prog
@@ -33805,6 +33891,7 @@ let () =
   test_interp_alloc_cap ();
   test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();
+  test_float_bit_pattern ();
   test_stdlib_exits ();
   test_quic_loader ();
   test_quic_loopback ();

@@ -769,10 +769,13 @@ let rec to_int64 = function
   | VFallible (_, v) -> to_int64 v
   | VVoid -> 0L
 
+(* Float registers/slots carry the i64 bit pattern (ASM canonical
+   representation): a VInt reaching a float operand is a boxed
+   f64 bit pattern, not an integer to convert numerically. *)
 let to_float = function
   | VFloat f -> f
-  | VInt n -> Int64.to_float n
-  | v -> Int64.to_float (to_int64 v)
+  | VInt n -> Int64.float_of_bits n
+  | v -> Int64.float_of_bits (to_int64 v)
 
 let rec is_null = function
   | VInt n -> n = 0L
