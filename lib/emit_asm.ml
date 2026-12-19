@@ -1044,7 +1044,15 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      never reclaimed until epilogue, so a loop stack_alloc
      drifted rsp monotonically and exhausted the stack. *)
   let stack_areas : (string, int) Hashtbl.t = Hashtbl.create 8 in
-  let jump_targets : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+  (* jump_targets is constprop-only (its sole reader is
+     Constprop_asm.transform, which returns the body untouched
+     when disabled): with SA_NO_CONSTPROP=1 -- the shipping
+     caliber -- skip the per-branch hash inserts entirely. *)
+  let jump_targets : (string, unit) Hashtbl.t =
+    Hashtbl.create (if constprop then 16 else 1) in
+  let mark_target =
+    if constprop then fun l -> Hashtbl.replace jump_targets l ()
+    else fun _ -> () in
   List.iter
     (fun prm -> alloc_slot prm.pname; set_ty prm.pname prm.pty;
        bump_def prm.pname)
@@ -1166,8 +1174,8 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
          use base; usev value
      | Br_null { reg; null_label; notnull_label } ->
          use reg;
-         Hashtbl.replace jump_targets null_label ();
-         Hashtbl.replace jump_targets notnull_label ()
+         mark_target null_label;
+         mark_target notnull_label
      | Try_bare src -> use src
      | Return (Some v) -> usev v
      | Panic v -> usev v
@@ -1180,9 +1188,9 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      | Va_op { operands; _ } -> List.iter use operands
      | Br { cond; then_label; else_label } ->
          bump br_uses cond;
-         Hashtbl.replace jump_targets then_label ();
-         Hashtbl.replace jump_targets else_label ()
-     | Jmp l -> Hashtbl.replace jump_targets l ()
+         mark_target then_label;
+         mark_target else_label
+     | Jmp l -> mark_target l
      | Release _ | Move_inst _ | Label _ | Fence _
      | Early_return | Return None | Native _ -> ());
     match inst.body with
