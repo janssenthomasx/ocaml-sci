@@ -1713,31 +1713,42 @@ let bucket_of_parse_why why =
              "parse/"
              ^ String.map (fun c -> if c = ' ' then '_' else c) why)
 
-let encode_classified (items : item list) : (string, reject) result =
-  let st =
-    { sections = Hashtbl.create 8; sec_order = []; cur = ".text";
-      cur_sec = None;
-      labels = Hashtbl.create 256; label_order = [];
-      globals = Hashtbl.create 64; types = Hashtbl.create 64;
-      aliases = Hashtbl.create 64; alias_order = [];
-      relocs = []; fixups = [];
-      referenced = Hashtbl.create 64; ref_order = [];
-      reject_bucket = None }
+let new_state () =
+  { sections = Hashtbl.create 8; sec_order = []; cur = ".text";
+    cur_sec = None;
+    labels = Hashtbl.create 256; label_order = [];
+    globals = Hashtbl.create 64; types = Hashtbl.create 64;
+    aliases = Hashtbl.create 64; alias_order = [];
+    relocs = []; fixups = [];
+    referenced = Hashtbl.create 64; ref_order = [];
+    reject_bucket = None }
+
+let encode_reject st why =
+  let bucket =
+    match st.reject_bucket with
+    | Some b -> b
+    | None -> bucket_of_encode_why why
   in
+  { rj_stage = (if bucket = "internal" then "internal" else "encode");
+    rj_bucket = bucket; rj_why = why }
+
+let finish_state st =
+  try Ok (build_elf st)
+  with
+  | Enc_fallback why -> Error (encode_reject st why)
+  | exn ->
+      Error
+        { rj_stage = "internal"; rj_bucket = "internal";
+          rj_why = "encoder internal: " ^ Printexc.to_string exn }
+
+let encode_classified (items : item list) : (string, reject) result =
+  let st = new_state () in
   try
     ignore (get_section st ".text");
     List.iter (encode_item st) items;
-    Ok (build_elf st)
+    finish_state st
   with
-  | Enc_fallback why ->
-      let bucket =
-        match st.reject_bucket with
-        | Some b -> b
-        | None -> bucket_of_encode_why why
-      in
-      Error
-        { rj_stage = (if bucket = "internal" then "internal" else "encode");
-          rj_bucket = bucket; rj_why = why }
+  | Enc_fallback why -> Error (encode_reject st why)
   | exn ->
       Error
         { rj_stage = "internal"; rj_bucket = "internal";
@@ -1749,12 +1760,35 @@ let encode (items : item list) : (string, string) result =
   | Error rj -> Error rj.rj_why
 
 let encode_string_classified (src : string) : (string, reject) result =
-  (* fallback guarantee: parse must never escape as an exception
+  (* Streaming parse->encode fusion: items are encoded as parsed,
+     so no whole-unit item list is built or retained.  Reject
+     precedence is source order: the first parse or encode reject
+     in the text wins (previously a parse reject anywhere beat an
+     earlier encode reject); build_elf rejects still come last.
+     Either way the unit falls back to as and is not cached; only
+     the reject bucket attribution follows the first failure.
+     Fallback guarantee: neither stage may escape as an exception
      (a crash would skip the as fallback and the batch summary);
-     any surprise is an internal reject, counted separately *)
-  match (try parse src with exn -> Error { Obj_parse.fb_line = 0;
-             fb_text = ""; fb_why = "internal: " ^ Printexc.to_string exn }) with
-  | Error fb ->
+     any surprise is an internal reject, counted separately. *)
+  let st = new_state () in
+  let parse_result =
+    try
+      ignore (get_section st ".text");
+      (match parse_fold (fun () item -> encode_item st item) () src with
+       | Ok () -> Ok ()
+       | Error fb -> Error (`Parse fb))
+    with
+    | Enc_fallback why -> Error (`Encode why)
+    | exn -> Error (`Internal exn)
+  in
+  match parse_result with
+  | Ok () -> finish_state st
+  | Error (`Encode why) -> Error (encode_reject st why)
+  | Error (`Internal exn) ->
+      Error
+        { rj_stage = "internal"; rj_bucket = "internal";
+          rj_why = "encoder internal: " ^ Printexc.to_string exn }
+  | Error (`Parse fb) ->
       Error
         { rj_stage =
             (if String.length fb.fb_why >= 9
@@ -1767,7 +1801,6 @@ let encode_string_classified (src : string) : (string, reject) result =
           rj_why =
             Printf.sprintf "parse fallback line %d: %s (%s)" fb.fb_line
               fb.fb_why fb.fb_text }
-  | Ok items -> encode_classified items
 
 let encode_string (src : string) : (string, string) result =
   match encode_string_classified src with

@@ -100,6 +100,14 @@ let () =
     (bucket (hdr ^ "    mov rax, xmm0\n") = "encode/mov:r64,xmm");
   check "reject bucket duplicate label"
     (bucket (hdr ^ "f:\n    ret\n") = "encode/duplicate_label");
+  (* streaming fusion reject precedence is source order: an early
+     encode reject beats a later parse reject, and vice versa *)
+  check "streaming early encode reject wins"
+    (bucket (hdr ^ "f:\n    vaddpd ymm0, ymm1, ymm2\n")
+     = "encode/duplicate_label");
+  check "streaming early parse reject wins"
+    (bucket (hdr ^ "    vaddpd ymm0, ymm1, ymm2\nf:\n")
+     = "parse/unknown_mnemonic/vaddpd");
   (* silent-misencode guards: forms as rejects or treats
      differently must fall back, never direct-encode *)
   check "pause with operand falls back"
