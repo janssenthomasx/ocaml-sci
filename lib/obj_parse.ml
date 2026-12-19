@@ -627,14 +627,23 @@ let make_slice_table entries =
     entries;
   buckets
 
-let rec slice_table_find_go src lo hi = function
-  | [] -> None
+(* Sentinel return instead of [option]: a hit used to allocate a
+   [Some] box (2 words) per mnemonic/register lookup, several per
+   instruction line.  Miss returns the caller's sentinel itself,
+   so callers test physical equality (or emptiness for strings);
+   sentinels must not occur as table values. *)
+let rec slice_table_find_go sentinel src lo hi = function
+  | [] -> sentinel
   | (name, v) :: rest ->
-      if slice_eq src lo hi name then Some v
-      else slice_table_find_go src lo hi rest
+      if slice_eq src lo hi name then v
+      else slice_table_find_go sentinel src lo hi rest
 
-let slice_table_find buckets src lo hi =
-  slice_table_find_go src lo hi buckets.(slice_hash src lo hi land 511)
+let slice_table_find sentinel buckets src lo hi =
+  slice_table_find_go sentinel src lo hi
+    buckets.(slice_hash src lo hi land 511)
+
+let no_reg = { rname = ""; rwidth = 0; rindex = -1 }
+let no_operand = Label ""
 
 let reg_slice_table =
   make_slice_table
@@ -785,8 +794,8 @@ let rec parse_mem_terms src hi width i sign first base index disp
         parse_mem_terms src hi width j sign false base index disp
           (Some "") label
       end else
-        match slice_table_find reg_slice_table src i name_hi with
-        | Some r ->
+        let r = slice_table_find no_reg reg_slice_table src i name_hi in
+        if r != no_reg then begin
             if scale = 1 && sign = 1 && base = None then
               parse_mem_terms src hi width j sign false (Some r) index
                 disp rip_label label
@@ -796,7 +805,7 @@ let rec parse_mem_terms src hi width i sign first base index disp
               parse_mem_terms src hi width j sign false base
                 (Some (r, scale)) disp rip_label label
             else raise Bail
-        | None ->
+        end else begin
             if scale <> 1 then raise Bail;
             if sign <> 1 then raise Bail;
             let name = String.sub src i (name_hi - i) in
@@ -807,6 +816,7 @@ let rec parse_mem_terms src hi width i sign first base index disp
               parse_mem_terms src hi width j sign false base index disp
                 rip_label (Some name)
             else raise Bail
+        end
     end else begin
       let de = scan_digits src i hi in
       if de = i then raise Bail;
@@ -855,15 +865,16 @@ let parse_operand_slice src lo0 hi0 : operand =
           && src.[lo + 3] <= '7' && src.[lo + 4] = ')' then
     st_operands.(Char.code src.[lo + 3] - Char.code '0')
   else
-    match slice_table_find reg_operand_slice_table src lo hi with
-    | Some op -> op
-    | None ->
-        (match parse_imm_slice src lo hi with
-         | Some v -> imm_operand v
-         | None ->
-             if is_ident_start src.[lo] && scan_ident src lo hi = hi
-             then Label (String.sub src lo (hi - lo))
-             else raise Bail)
+    let op =
+      slice_table_find no_operand reg_operand_slice_table src lo hi in
+    if op != no_operand then op
+    else
+      (match parse_imm_slice src lo hi with
+       | Some v -> imm_operand v
+       | None ->
+           if is_ident_start src.[lo] && scan_ident src lo hi = hi
+           then Label (String.sub src lo (hi - lo))
+           else raise Bail)
 
 (* Callback form: emit only after the whole line parses, so a
    Bail leaves zero side effects for the slow-path reparse.
@@ -918,11 +929,8 @@ let fast_parse_line emit src lo0 hi0 line : bool =
       else if src.[r] = '.' then raise Bail
       else begin
         let i = scan_word_go src hi r in
-        let mnem =
-          match slice_table_find mnem_slice_table src r i with
-          | Some m -> m
-          | None -> raise Bail
-        in
+        let mnem = slice_table_find "" mnem_slice_table src r i in
+        if mnem = "" then raise Bail;
         let olo = skip_ws_fwd src i hi in
         let ops =
           if olo >= hi then []
