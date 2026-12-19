@@ -431,7 +431,141 @@ let cache_key opts flags path =
         scan 0;
         if !ok then Some !keys else None
       in
+      (* Shared key finish: tag + digest of dep parts.  [parts]
+         is built dep :: digest :: ... per dep in reverse dep
+         order, exactly as the manifest path builds it, so a
+         fast-path key is byte-identical to the manifest key for
+         the same unit under the same binary. *)
+      let finish ~parts ~keys ~bypass ~contents ~root_lines =
+        if bypass then (None, contents, root_lines)
+        else match Lazy.force build_fingerprint with
+        | None -> (None, contents, root_lines)
+        | Some fingerprint -> begin
+          let env name =
+            match Sys.getenv_opt name with Some v -> v | None -> ""
+          in
+          let env_tag =
+            keys
+            |> List.sort_uniq String.compare
+            |> List.map (fun k ->
+                   k ^ "="
+                   ^ (match Sys.getenv_opt k with
+                      | Some v ->
+                          Printf.sprintf "1:%d:%s" (String.length v) v
+                      | None -> "0:"))
+            |> String.concat ","
+          in
+          let tag =
+            String.concat "|"
+              [ fingerprint;
+                (match opt_value opts "link" with
+                 | Some v -> v | None -> "static");
+                String.concat "," flags;
+                Printf.sprintf "fnsize=%d/%d" (Compile.fn_size_warn ())
+                  (Compile.fn_size_limit ());
+                "root=" ^ path;
+                "noinline=" ^ env "SA_NO_INLINE";
+                "inlsingle=" ^ env "SA_INLINE_SINGLE_CALL";
+                "inlmulti=" ^ env "SA_INLINE_MULTI_CALL";
+                "inlfall=" ^ env "SA_INLINE_FALLIBLE";
+                "inldepth2=" ^ env "SA_INLINE_DEPTH2";
+                "inlmaxbody=" ^ env "SA_INLINE_MAX_BODY";
+                "inlmaxinner=" ^ env "SA_INLINE_MAX_INNER_CALLS";
+                "noconstprop=" ^ env "SA_NO_CONSTPROP";
+                "sa_path=" ^ env "SA_PATH";
+                "sa_std_path=" ^ env "SA_STD_PATH";
+                "maxsrc=" ^ env "SA_MAX_SOURCE_BYTES";
+                "envkeys=" ^ env_tag;
+                "cwd=" ^ Sys.getcwd () ]
+          in
+          (Some (Filename.concat dir
+                   (Digest.to_hex
+                      (Digest.string
+                         (tag ^ "\n" ^ String.concat "\n" (List.rev parts)))
+                    ^ out_extension flags)),
+           contents, root_lines)
+        end
+      in
+      (* Single-file fast path (komodo 67390/67392, muse 67399):
+         a unit with no @import, no INCLUDE-family token and no
+         .sai/.sal sidecar has itself as its whole dependency
+         closure, so dependency_manifest's collect traversal
+         (line splitting + line records for the whole unit), its
+         INCLUDE scan and the retained root_lines snapshot are
+         pure overhead on every cold-cache unit -- measured as
+         the dominant cold-batch cost on import-free ococ blocks
+         (321 units: 23.2s wall without cache, 105.2s with a cold
+         cache).  Read the unit once, run three substring probes
+         plus the ENV! key scan, digest, done.  The probes are
+         conservative: a mention inside a string or comment also
+         falls back to the full manifest, never the reverse.
+         @import can only enter via a literal import line and
+         INCLUDE only via literal text (macro bodies included),
+         so under the same literal-scan assumption the manifest
+         itself makes, absence of the substrings means the
+         closure is the unit alone.  root_lines is None: a miss
+         re-collects in
+         parse_file exactly as the no-cache path does, and no
+         line-record snapshot is retained through emit.  The
+         contents snapshot is kept, so the miss still builds
+         from the exact bytes the key digested. *)
+      let fast_single_file () =
+        let canon = Flattener.normalize_path path in
+        let has_sidecar =
+          if Util.ends_with path ".sa" then
+            let stem = String.sub canon 0 (String.length canon - 3) in
+            Sys.file_exists (stem ^ ".sai")
+            || Sys.file_exists (stem ^ ".sal")
+          else false
+        in
+        if has_sidecar then None
+        else begin
+          let ic = open_in_bin path in
+          let content =
+            try
+              let c = Util.read_channel_capped ic path in
+              close_in ic; c
+            with e -> (try close_in ic with _ -> ()); raise e
+          in
+          let n = String.length content in
+          let contains pat =
+            let m = String.length pat in
+            let rec scan i =
+              match String.index_from_opt content i pat.[0] with
+              | None -> false
+              | Some j ->
+                  if j + m <= n
+                     && (let rec eq k =
+                           k = m || (content.[j + k] = pat.[k] && eq (k + 1))
+                         in eq 1)
+                  then true
+                  else scan (j + 1)
+            in
+            scan 0
+          in
+          if contains "@import" || contains "INCLUDE" then None
+          else begin
+            let contents = Hashtbl.create 1 in
+            Hashtbl.replace contents canon content;
+            (* Manifest order: parts := dep :: digest :: [] for the
+               single dep, finish revs it.  Match exactly. *)
+            let parts =
+              [ canon; Digest.to_hex (Digest.string content) ]
+            in
+            match env_keys content with
+            | None ->
+                Some (finish ~parts ~keys:[] ~bypass:true
+                        ~contents:(Some contents) ~root_lines:None)
+            | Some keys ->
+                Some (finish ~parts ~keys ~bypass:false
+                        ~contents:(Some contents) ~root_lines:None)
+          end
+        end
+      in
       (try
+         match fast_single_file () with
+         | Some result -> result
+         | None ->
          (* Manifest carries the content the closure scan already
             read; only unscanned INCLUDE_STR!/BYTES! targets are
             read here.  Dep order and digests are unchanged, so
@@ -456,54 +590,8 @@ let cache_key opts flags path =
                | None -> bypass := true);
               parts := dep :: Digest.to_hex (Digest.string content) :: !parts)
            deps;
-         if !bypass then (None, Some contents, Some root_lines)
-         else match Lazy.force build_fingerprint with
-         | None -> (None, Some contents, Some root_lines)
-         | Some fingerprint -> begin
-           let env name =
-             match Sys.getenv_opt name with Some v -> v | None -> ""
-           in
-           let env_tag =
-             !keys
-             |> List.sort_uniq String.compare
-             |> List.map (fun k ->
-                    k ^ "="
-                    ^ (match Sys.getenv_opt k with
-                       | Some v ->
-                           Printf.sprintf "1:%d:%s" (String.length v) v
-                       | None -> "0:"))
-             |> String.concat ","
-           in
-           let tag =
-             String.concat "|"
-               [ fingerprint;
-                 (match opt_value opts "link" with
-                  | Some v -> v | None -> "static");
-                 String.concat "," flags;
-                 Printf.sprintf "fnsize=%d/%d" (Compile.fn_size_warn ())
-                   (Compile.fn_size_limit ());
-                 "root=" ^ path;
-                 "noinline=" ^ env "SA_NO_INLINE";
-                 "inlsingle=" ^ env "SA_INLINE_SINGLE_CALL";
-                 "inlmulti=" ^ env "SA_INLINE_MULTI_CALL";
-                 "inlfall=" ^ env "SA_INLINE_FALLIBLE";
-                 "inldepth2=" ^ env "SA_INLINE_DEPTH2";
-                 "inlmaxbody=" ^ env "SA_INLINE_MAX_BODY";
-                 "inlmaxinner=" ^ env "SA_INLINE_MAX_INNER_CALLS";
-                 "noconstprop=" ^ env "SA_NO_CONSTPROP";
-                 "sa_path=" ^ env "SA_PATH";
-                 "sa_std_path=" ^ env "SA_STD_PATH";
-                 "maxsrc=" ^ env "SA_MAX_SOURCE_BYTES";
-                 "envkeys=" ^ env_tag;
-                 "cwd=" ^ Sys.getcwd () ]
-           in
-           (Some (Filename.concat dir
-                   (Digest.to_hex
-                      (Digest.string
-                         (tag ^ "\n" ^ String.concat "\n" (List.rev !parts)))
-                    ^ out_extension flags)),
-            Some contents, Some root_lines)
-         end
+         finish ~parts:!parts ~keys:!keys ~bypass:!bypass
+           ~contents:(Some contents) ~root_lines:(Some root_lines)
        with _ -> (None, None, None))
 
 let do_build_asm opts flags pos =
@@ -627,8 +715,23 @@ let do_build_asm opts flags pos =
               do_build_asm_one ?contents ?root_lines opts flags path
             in
             record_outcome reject_bucket src_bytes;
+            (* Fast-path units (root_lines None) re-collect on a
+               miss, so a sidecar appearing between keying and
+               build would enter the product without entering the
+               key: re-probe before storing, skip the store if
+               one showed up. *)
+            let sidecar_appeared =
+              root_lines = None && contents <> None
+              && Util.ends_with path ".sa"
+              && (let canon = Flattener.normalize_path path in
+                  let stem =
+                    String.sub canon 0 (String.length canon - 3) in
+                  Sys.file_exists (stem ^ ".sai")
+                  || Sys.file_exists (stem ^ ".sal"))
+            in
             (match cache with
-             | Some key when code = 0 && cacheable ->
+             | Some key when code = 0 && cacheable
+                             && not sidecar_appeared ->
                  let out = out_path path in
                  (try
                     let tmp =
