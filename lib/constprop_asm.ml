@@ -213,7 +213,8 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
     in
     let removed_uses : string list ref = ref [] in
     let removed_br_uses : string list ref = ref [] in
-    let consts : (string, int64) Hashtbl.t = Hashtbl.create 32 in
+    let consts : (string, int64) Hashtbl.t =
+      Hashtbl.create (max 1 (min 32 n)) in
     (* non-entry consts recorded since the last jump-target label;
        clearing at a target removes exactly these instead of folding
        the whole consts table (O(targets * consts) on label-dense
@@ -239,14 +240,22 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
            | None -> v)
       | _ -> v
     in
-    let subst_opt = Option.map subst in
+    let subst_opt = function
+      | None -> None
+      | Some v as o -> let v' = subst v in if v' == v then o else Some v'
+    in
     let record dst v =
       if single dst then begin
         Hashtbl.replace consts dst v;
         if not !in_entry then non_entry := dst :: !non_entry
       end
     in
-    let out = Array.copy insts in
+    (* Lazy output: most functions fold/replace nothing (and with
+       SA_NO_CONSTPROP shipping off this is the on-path cost), so
+       do not copy the instruction array or rebuild unchanged
+       bodies.  [out] materialises on the first changed body;
+       unchanged bodies keep the original record physically. *)
+    let out : instruction array option ref = ref None in
     for i = 0 to n - 1 do
       let inst = insts.(i) in
       (match inst.body with
@@ -269,7 +278,7 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
             (match lookup src' with
              | Some v -> record dst v
              | None -> ());
-            Assign { dst; src = src' }
+            if src' == src then inst.body else Assign { dst; src = src' }
         | Op { dst; op; a; b; c; target_ty } ->
             let lhs_ty =
               match a with Reg r -> ty_of_reg r | _ -> I64
@@ -286,8 +295,11 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
                    && not (op_is_conversion op)
                  in
                  if need_b && bv = None then
-                   Op { dst; op; a = subst a; b = subst_opt b;
-                        c = subst_opt c; target_ty }
+                   let a' = subst a in
+                   let b' = subst_opt b in
+                   let c' = subst_opt c in
+                   if a' == a && b' == b && c' == c then inst.body
+                   else Op { dst; op; a = a'; b = b'; c = c'; target_ty }
                  else
                    (match eval_op ~lhs_ty op av bv cv target_ty with
                     | Some v ->
@@ -304,11 +316,17 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
                         record dst v;
                         Assign { dst; src = Imm v }
                     | None ->
-                        Op { dst; op; a = subst a; b = subst_opt b;
-                             c = subst_opt c; target_ty })
+                        let a' = subst a in
+                        let b' = subst_opt b in
+                        let c' = subst_opt c in
+                        if a' == a && b' == b && c' == c then inst.body
+                        else Op { dst; op; a = a'; b = b'; c = c'; target_ty })
              | _ ->
-                 Op { dst; op; a = subst a; b = subst_opt b;
-                      c = subst_opt c; target_ty })
+                 let a' = subst a in
+                 let b' = subst_opt b in
+                 let c' = subst_opt c in
+                 if a' == a && b' == b && c' == c then inst.body
+                 else Op { dst; op; a = a'; b = b'; c = c'; target_ty })
         | Br { cond; then_label; else_label } ->
             (match Hashtbl.find_opt consts cond with
              | Some v ->
@@ -324,39 +342,84 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
                  Jmp (if v = 0L then null_label else notnull_label)
              | None -> inst.body)
         | Store { base; offset; value; ty; move } ->
-            Store { base; offset; value = subst value; ty; move }
+            let value' = subst value in
+            if value' == value then inst.body
+            else Store { base; offset; value = value'; ty; move }
         | Atomic_store { base; offset; value; ordering; ty; move } ->
-            Atomic_store { base; offset; value = subst value; ordering; ty; move }
+            let value' = subst value in
+            if value' == value then inst.body
+            else Atomic_store { base; offset; value = value'; ordering; ty; move }
         | Cmpxchg { dst; ok; base; offset; expected; new_value; ty;
                     succ_ordering; fail_ordering } ->
-            Cmpxchg { dst; ok; base; offset; expected = subst expected;
-                      new_value = subst new_value; ty;
-                      succ_ordering; fail_ordering }
+            let expected' = subst expected in
+            let new_value' = subst new_value in
+            if expected' == expected && new_value' == new_value then inst.body
+            else
+              Cmpxchg { dst; ok; base; offset; expected = expected';
+                        new_value = new_value'; ty;
+                        succ_ordering; fail_ordering }
         | Atomic_rmw { dst; base; offset; value; rmw_op; ordering; ty } ->
-            Atomic_rmw { dst; base; offset; value = subst value;
-                         rmw_op; ordering; ty }
+            let value' = subst value in
+            if value' == value then inst.body
+            else
+              Atomic_rmw { dst; base; offset; value = value';
+                           rmw_op; ordering; ty }
         | Ptr_add { dst; base; off } ->
-            Ptr_add { dst; base; off = subst off }
+            let off' = subst off in
+            if off' == off then inst.body
+            else Ptr_add { dst; base; off = off' }
         | Alloc { dst; size; stack; arena } ->
-            Alloc { dst; size = subst size; stack; arena }
+            let size' = subst size in
+            if size' == size then inst.body
+            else Alloc { dst; size = size'; stack; arena }
         | Call { dst; func; args } ->
-            Call { dst; func;
-                   args = List.map
-                     (fun (a : call_arg) -> { a with aval = subst a.aval })
-                     args }
+            (* scan first: rebuilding every arg record + list spine
+               for the common no-const-arg call was pure allocation.
+               subst is only called in the rebuild pass, so replaced
+               counts / removed_uses stay exactly as before. *)
+            if List.exists
+                 (fun (a : call_arg) ->
+                    match a.aval with
+                    | Reg r -> Hashtbl.mem consts r
+                    | _ -> false)
+                 args
+            then
+              Call { dst; func;
+                     args = List.map
+                       (fun (a : call_arg) ->
+                          let aval' = subst a.aval in
+                          if aval' == a.aval then a else { a with aval = aval' })
+                       args }
+            else inst.body
         | Return (Some v) when not return_fallible ->
-            Return (Some (subst v))
-        | Panic v -> Panic (subst v)
+            let v' = subst v in
+            if v' == v then inst.body else Return (Some v')
+        | Panic v ->
+            let v' = subst v in
+            if v' == v then inst.body else Panic v'
         | Memcpy { dst; src; n = nn } ->
-            Memcpy { dst; src; n = subst nn }
+            let nn' = subst nn in
+            if nn' == nn then inst.body else Memcpy { dst; src; n = nn' }
         | Memset { dst; val_byte; n = nn } ->
-            Memset { dst; val_byte = subst val_byte; n = subst nn }
+            let val_byte' = subst val_byte in
+            let nn' = subst nn in
+            if val_byte' == val_byte && nn' == nn then inst.body
+            else Memset { dst; val_byte = val_byte'; n = nn' }
         | Memmove { dst; src; n = nn } ->
-            Memmove { dst; src; n = subst nn }
+            let nn' = subst nn in
+            if nn' == nn then inst.body else Memmove { dst; src; n = nn' }
         | _ -> inst.body
       in
-      out.(i) <- { inst with body }
+      if body != inst.body then begin
+        let out =
+          match !out with
+          | Some a -> a
+          | None -> let a = Array.copy insts in out := Some a; a
+        in
+        out.(i) <- { inst with body }
+      end
     done;
-    (out, { folded = !folded; replaced = !replaced; branches = !branches },
+    ((match !out with Some a -> a | None -> insts),
+     { folded = !folded; replaced = !replaced; branches = !branches },
      !removed_uses, !removed_br_uses)
   end
