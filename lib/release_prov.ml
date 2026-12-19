@@ -103,7 +103,7 @@ let extend ~single ~roots insts lo hi =
               | Some l -> l := dst :: !l
               | None -> Hashtbl.replace slot_loads key (ref [ dst ])
             end
-        | Store { base; offset; value; ty } ->
+        | Store { base; offset; value; ty; _ } ->
             if Hashtbl.mem load_dsts base then
               Hashtbl.replace escaped base ();
             if Hashtbl.mem homes base then begin

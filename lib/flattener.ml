@@ -1573,9 +1573,23 @@ let parse_store_like ctx rhs ~kind ~file ~lineno =
   let toks = Util.split_ws rest in
   let (vtoks, ty_opt) = split_as_type toks in
   let vtext = String.concat " " vtoks in
-  let value = value_of_text ctx vtext ~file ~lineno in
+  (* store base+off, ^reg is an ownership move into memory
+     (sci design: store r+O, ^S); parse_value alone would make
+     ^reg a Text_lit and the referee would never transfer
+     ownership, reporting a spurious MemoryLeak (slanginx). *)
+  let vtrim = String.trim vtext in
+  let (move, value) =
+    if Util.starts_with vtrim "^" then begin
+      let reg = String.trim (String.sub vtrim 1 (String.length vtrim - 1)) in
+      if not (Util.is_ident reg) then
+        trap_at Trap.Forbidden_syntax ~file ~lineno
+          ~msg:"store move value requires a register: ^reg" ();
+      (true, Reg reg)
+    end
+    else (false, value_of_text ctx vtext ~file ~lineno)
+  in
   let ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
-  (base, offset, value, ty)
+  (base, offset, value, ty, move)
 
 let classify_assignment ctx ln lhs rhs =
   let file = ln.file and lineno = ln.lineno in
@@ -1936,10 +1950,10 @@ let classify_direct ctx ln t =
     append_inst ctx ln (Move_inst reg) ln.text
   end
   else if first_word = "store" then begin
-    let (base, offset, value, ty) =
+    let (base, offset, value, ty, move) =
       parse_store_like ctx (rest_of "store") ~kind:"store" ~file ~lineno
     in
-    append_inst ctx ln (Store { base; offset; value; ty }) ln.text
+    append_inst ctx ln (Store { base; offset; value; ty; move }) ln.text
   end
   else if first_word = "atomic_store" then begin
     let rest = rest_of "atomic_store" in

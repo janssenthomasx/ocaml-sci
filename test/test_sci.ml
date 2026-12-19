@@ -287,6 +287,23 @@ let test_referee () =
     ("@main() -> i32:\n    b = alloc 8\n    w1 = &mut b\n    w2 = w1\n    store w2+0, 1 as i64\n    x = load w2+0 as i64\n    !x\n    !w2\n    !b\n    return 0\n");
   expect_ok "read view assign transfer then upgrade dst"
     ("@main() -> i32:\n    b = alloc 8\n    w1 = &b\n    w2 = w1\n    store w2+0, 1 as i64\n    !w2\n    !b\n    return 0\n");
+  (* store base+off, ^reg moves ownership into memory (slanginx) *)
+  expect_ok "store move value transfers ownership"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      store slot+0, ^tmp\n    v = load slot+0 as i64\n    !v\n    !slot\n\
+      return 0\n");
+  expect_ok "store move value with type"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      store slot+8, ^tmp as ptr\n    !slot\n    return 0\n");
+  expect_trap "store move value use after move"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = alloc 32\n\
+      store slot+0, ^tmp\n    x = load tmp+0 as i64\n    !x\n    !slot\n\
+      return 0\n")
+    Trap.Use_after_move;
+  expect_trap "store move stack escape"
+    ("@main() -> i32:\n    slot = alloc 64\n    tmp = stack_alloc 32\n\
+      store slot+0, ^tmp\n    !slot\n    return 0\n")
+    Trap.Stack_escape;
   expect_ok "param view self assign"
     ("@f(&p: ptr) -> i32:\n    p = p\n    store p+0, 1 as i64\n    !p\n    return 0\n\
       @main() -> i32:\n    b = alloc 8\n    r = call @f(&b)\n    !r\n    !b\n    return 0\n");

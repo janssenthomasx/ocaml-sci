@@ -1360,7 +1360,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
            emit ctx (Printf.sprintf "    mov %s %s, 0" (width_suffix ty)
                        (mem_ref "rax" offset))
          end
-     | Store { base; offset; value; ty } -> emit_store ctx base offset value ty
+     | Store { base; offset; value; ty; _ } -> emit_store ctx base offset value ty
      | Atomic_load { dst; base; offset; ty; ordering = _ } ->
          emit_load ctx dst ty base offset
      | Atomic_store { base; offset; value; ordering; ty } ->

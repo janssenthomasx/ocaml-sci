@@ -914,7 +914,7 @@ let process_inst st fctx idx =
            ~ephemeral:
              ((is_scalar ty && not interior) ||
               (interior && br.flags land f_ephemeral <> 0) || ty = Ptr) ())
-  | Store { base; offset; value; _ } ->
+  | Store { base; offset; value; move; _ } ->
       if is_const_name fctx base then
         fail fctx inst Trap.Const_mutation
           (Printf.sprintf "cannot store into @const '%s'" base) ~reg:base
@@ -931,6 +931,15 @@ let process_inst st fctx idx =
       then upgrade_view_to_mut st fctx inst bid;
       check_value_read st fctx inst value;
       (match value with
+       | Reg rname when move ->
+           (* store base+off, ^reg: ownership moves into memory;
+              src is consumed (stack_alloc src escapes -> trap) *)
+           if is_const_name fctx rname then
+             fail fctx inst Trap.Const_mutation
+               (Printf.sprintf "cannot move @const '%s'" rname) ~reg:rname ();
+           ignore
+             (move_check st fctx inst (rid fctx inst rname)
+                ~escape_stack:true)
        | Reg rname ->
            (match Hashtbl.find_opt fctx.reg_id rname with
             | Some vid ->

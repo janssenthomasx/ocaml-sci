@@ -323,8 +323,8 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
                  removed_uses := reg :: !removed_uses;
                  Jmp (if v = 0L then null_label else notnull_label)
              | None -> inst.body)
-        | Store { base; offset; value; ty } ->
-            Store { base; offset; value = subst value; ty }
+        | Store { base; offset; value; ty; move } ->
+            Store { base; offset; value = subst value; ty; move }
         | Atomic_store { base; offset; value; ordering; ty } ->
             Atomic_store { base; offset; value = subst value; ordering; ty }
         | Cmpxchg { dst; ok; base; offset; expected; new_value; ty;

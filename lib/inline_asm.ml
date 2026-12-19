@@ -538,8 +538,8 @@ let expand_function plan (caller : func_sig) =
                | Load { dst; base; offset; ty; is_take } ->
                    Some (Load { dst = rn dst; base = rn base; offset; ty;
                                 is_take })
-               | Store { base; offset; value; ty } ->
-                   Some (Store { base = rn base; offset; value = rv value; ty })
+               | Store { base; offset; value; ty; move } ->
+                   Some (Store { base = rn base; offset; value = rv value; ty; move })
                | Ptr_add { dst; base; off } ->
                    Some (Ptr_add { dst = rn dst; base = rn base; off = rv off })
                | Borrow { dst; src; mut } ->
