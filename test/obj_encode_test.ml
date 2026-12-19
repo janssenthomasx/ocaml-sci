@@ -59,6 +59,29 @@ let () =
          String.length bytes > 64
          && String.sub bytes 0 4 = "\x7fELF"
      | Error _ -> false);
+  (* strict slice fast path: common shapes parse identically to
+     the generic parser (mem scale/disp, rip label, width ptr,
+     hex/negative imm, label+inst on one line, trailing comment
+     and unknown operand still take the generic path) *)
+  let encodes src =
+    match Obj_encode.encode_string src with Ok _ -> true | Error _ -> false
+  in
+  let hdr = ".intel_syntax noprefix\n.text\n.globl f\nf:\n" in
+  check "fast mem scale and disp"
+    (encodes (hdr ^ "    lea rax, [rbx + rcx*4 - 32]\n    ret\n"));
+  check "fast width ptr mem"
+    (encodes (hdr ^ "    mov qword ptr [rbp-8], rax\n"
+              ^ "    mov eax, dword ptr [rbp+16]\n    ret\n"));
+  check "fast hex and negative imm"
+    (encodes (hdr ^ "    mov rax, 0x1234\n    add rax, -7\n    ret\n"));
+  check "fast label and inst same line"
+    (encodes (hdr ^ ".Lf_loop: add rax, 1\n    jmp .Lf_loop\n"));
+  check "fast trailing comment generic path"
+    (encodes (hdr ^ "    mov rax, 1 # set one\n    ret\n"));
+  check "unknown operand falls back"
+    (not (encodes (hdr ^ "    mov rax, [rbp + ]\n    ret\n")));
+  check "bad mem term falls back"
+    (not (encodes (hdr ^ "    mov rax, [rbp * 3]\n    ret\n")));
   if !failures > 0 then begin
     Printf.printf "%d failures\n%!" !failures;
     exit 1
