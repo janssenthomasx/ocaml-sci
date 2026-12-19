@@ -208,6 +208,15 @@ type ctx = {
      payloads) keep the old load-and-release fallback.
      Per function; cleared at each entry. *)
   vec_roots : (string, string list) Hashtbl.t;
+  (* unit 21 d23: refined element types for unannotated
+     [Vec::new()] let-bindings, keyed by
+     [fname:start:stop] of the constructor expression.
+     Filled by the per-function inference pre-pass
+     ([vec_infer_scan]) before the body lowers, so index /
+     field reads that precede the refining push lower with
+     the refined element type directly (the referee's
+     [refreshInferredPlaceTypes] outcome). *)
+  vec_infer : (string, ty) Hashtbl.t;
   (* unit 21 S4b-3 route A: canonical address of a register
      naming a Vec home or a Vec element slot, so the copy
      site that allocated a buffer and the release site that
@@ -2748,6 +2757,26 @@ and static_ty ctx env (e : expr) : ty option =
                    | Some elem -> Some (Refcell_ty elem)
                    | None -> None)
               | _ -> None)
+           else if
+             tname = "Vec" && mname = "new" && args = []
+             && not (Hashtbl.mem ctx.structs "Vec")
+             && not (Hashtbl.mem ctx.enums "Vec")
+           then
+             (* unit 21 d23: an unannotated [Vec::new()] whose
+                element type the inference pre-pass refined
+                has that static type, so branch tails and
+                block-local bindings naming it resolve (the
+                referee's [Vec<infer>] after refinement).  An
+                unrefined [Vec::new()] stays typeless here
+                and keeps the loud unit 8 rejection at
+                lowering. *)
+             (match
+                Hashtbl.find_opt ctx.vec_infer
+                  (Printf.sprintf "%s:%d:%d" ctx.cur_fname
+                     e.espan.start e.espan.stop)
+              with
+              | Some elem -> Some (Vec_ty elem)
+              | None -> None)
            else None)
   | Match_expr (_, arms) ->
       let rec first_tail = function
@@ -11443,10 +11472,25 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
           (Printf.sprintf
              "Vec::new() used where %s was expected" (ty_name ty))
     | None ->
-        err e.espan
-          "cannot infer the Vec element type of Vec::new() in \
-           sla unit 8 (annotate the binding, e.g. let v: \
-           Vec<i32> = Vec::new();)"
+        (* unit 21 d23: an unannotated [Vec::new()] binding
+           whose element type the inference pre-pass refined
+           (a later [push], or an expected-type flow in the
+           same function) lowers at the refined type; a
+           binding that is never refined keeps the loud
+           unit 8 rejection. *)
+        (match
+           Hashtbl.find_opt ctx.vec_infer
+             (Printf.sprintf "%s:%d:%d" ctx.cur_fname e.espan.start
+                e.espan.stop)
+         with
+         | Some elem ->
+             vec_check_elem ctx e.espan elem;
+             (Reg (vec_home_alloc ctx), Vec_ty elem)
+         | None ->
+             err e.espan
+               "cannot infer the Vec element type of Vec::new() in \
+                sla unit 8 (annotate the binding, e.g. let v: \
+                Vec<i32> = Vec::new();)")
   end else
   if
     tname = "Box"
@@ -16492,6 +16536,491 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            (env, true)
        | [] -> err s.sspan "continue outside a loop")
 
+(* Unit 21 d23 (DEF-D23): Vec element inference for
+   unannotated [Vec::new()] bindings.
+
+   The referee checker binds [Vec::new()] at [Vec<infer>],
+   refines the element type at the first [push] (or an
+   expected-type flow), and re-checks the pure place
+   expressions recorded before the refinement
+   ([refreshInferredPlaceTypes]), so [v[0].len] written
+   before [v.push(x)] still compiles.  This lowering is a
+   single pass that emits stride-dependent code as it
+   walks, so the same outcome is reached by resolving
+   every refinement BEFORE the body lowers: this pre-pass
+   walks the function body flow-insensitively, records
+   each unannotated [let v = Vec::new()] binding, and
+   refines its element type from
+
+   - [v.push(arg)]: the argument's static type (a bare
+     integer literal concretizes to [i64], the referee's
+     first-push rule);
+   - an expected-type flow of the binding itself: an
+     annotated let alias, a by-value call argument against
+     a [Vec<T>] parameter, a struct/enum literal field of
+     [Vec<T>] type, a [return] / function tail against a
+     [Vec<T>] result, an assignment into a [Vec<T>] place,
+     or a [push] into a [Vec<Vec<T>>].
+
+   A borrow flow ([&v] / [^v] against a borrow parameter)
+   does NOT refine: the referee rejects a read of a
+   binding that is still [Vec<infer>] after such a borrow
+   (DEF-VECNEW-EMPTY), and only the binding's own later
+   [push] concretizes it (DEF-VECNEW-EMPTY-REOPEN).  A
+   binding with no refinement keeps the loud unit 8
+   rejection at its [Vec::new()] site.  A push whose
+   argument type conflicts with the concretized element
+   type is rejected here at the push site (the main pass
+   coerces integer arguments silently, so it cannot see
+   the conflict); other conflicting flows (call argument,
+   return) are still rejected by the main pass at their
+   own sites, as for annotated bindings. *)
+
+type vec_infer_rec = { vi_key : string; vi_elem : ty option ref }
+
+let vec_infer_key fname (span : Sla_error.span) =
+  Printf.sprintf "%s:%d:%d" fname span.start span.stop
+
+let vec_push_arg_ty ctx tenv (arg : expr) : ty option =
+  match static_ty ctx tenv arg with
+  | Some t -> Some t
+  | None ->
+      (match arg.edesc with
+       | Int_lit (_, None) -> Some (Prim Sa_types.I64)
+       | Unary (Neg, { edesc = Int_lit (_, None); _ }) ->
+           Some (Prim Sa_types.I64)
+       | _ -> None)
+
+(* Static type for the scan's type environment: like
+   [vec_push_arg_ty], a bare integer literal binding
+   anchors as [i64] so later push arguments mentioning
+   the binding resolve. *)
+let vec_scan_value_ty ctx tenv (e : expr) : ty option =
+  vec_push_arg_ty ctx tenv e
+
+(* A bare (unsuffixed) integer literal argument adapts to
+   the element type at lowering; only a typed argument
+   (suffixed literal, variable, computed value) can
+   conflict with a refined element type. *)
+let vec_arg_is_bare_int_lit (arg : expr) =
+  match arg.edesc with
+  | Int_lit (_, None) -> true
+  | Unary (Neg, { edesc = Int_lit (_, None); _ }) -> true
+  | _ -> false
+
+let rec vec_ty_has_var = function
+  | Ty_var _ | Generic_ty _ -> true
+  | Vec_ty t | Slice_ty t | Iter_ty t | Box_ty t | Refcell_ty t
+  | Ref_ty t | Array_ty (t, _) -> vec_ty_has_var t
+  | Closure_ty (ps, r) ->
+      List.exists vec_ty_has_var ps || vec_ty_has_var r
+  | _ -> false
+
+let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
+  let recs_by_key : (string, vec_infer_rec) Hashtbl.t =
+    Hashtbl.create 8
+  in
+  let refined_count () =
+    Hashtbl.fold
+      (fun _ r acc -> if !(r.vi_elem) <> None then acc + 1 else acc)
+      recs_by_key 0
+  in
+  let run_pass () =
+    let tenv : env ref =
+      ref
+        (List.map
+           (fun (p0 : param) ->
+              let p = norm_param p0 in
+              (p.pname, ("", p.pty, false)))
+           params)
+    in
+    let records : (string * vec_infer_rec) list ref = ref [] in
+    let tenv_add name ty =
+      tenv := (name, ("", ty, false)) :: List.remove_assoc name !tenv
+    in
+    let refine r elem =
+      match !(r.vi_elem) with
+      | Some _ -> ()
+      | None ->
+          r.vi_elem := Some elem;
+          List.iter
+            (fun (name, r') ->
+               if r' == r then tenv_add name (Vec_ty elem))
+            !records
+    in
+    let record_of name = List.assoc_opt name !records in
+    let rec_for_span (span : Sla_error.span) =
+      let key = vec_infer_key fname span in
+      match Hashtbl.find_opt recs_by_key key with
+      | Some r -> r
+      | None ->
+          let r = { vi_key = key; vi_elem = ref None } in
+          Hashtbl.add recs_by_key key r;
+          r
+    in
+    (* Refine the binding(s) whose value flows into a
+       [Vec<T>] expected slot: a plain identifier, a bare
+       [Vec::new()] in that slot (an if/match branch tail
+       whose sibling tail fixed the element type), the
+       tails of an if/match producing the value, or a
+       [.clone()] of one. *)
+    let rec refine_from_expected expected (e : expr) =
+      match expected with
+      | Vec_ty elem ->
+          (match e.edesc with
+           | Ident name ->
+               (match record_of name with
+                | Some r -> refine r elem
+                | None -> ())
+           | Assoc_call ("Vec", "new", []) ->
+               refine (rec_for_span e.espan) elem
+           | Method_call (recv, "clone", []) ->
+               refine_from_expected expected recv
+           | If_expr (_, then_b, else_b) ->
+               (match then_b.tail with
+                | Some t -> refine_from_expected expected t
+                | None -> ());
+               (match else_b with
+                | Some b ->
+                    (match b.tail with
+                     | Some t -> refine_from_expected expected t
+                     | None -> ())
+                | None -> ())
+           | Match_expr (_, arms) ->
+               List.iter
+                 (fun (arm : match_arm) ->
+                    match arm.body.tail with
+                    | Some t -> refine_from_expected expected t
+                    | None -> ())
+                 arms
+           | _ -> ())
+      | _ -> ()
+    in
+    (* Branch-tail unification for match/switch: the first
+       [Vec<T>] tail type refines every other tail. *)
+    let cross_refine_tails (tails : (expr option * ty option) list) =
+      match
+        List.find_map
+          (fun (_, t) ->
+             match t with Some (Vec_ty _ as v) -> Some v | _ -> None)
+          tails
+      with
+      | Some v ->
+          List.iter
+            (fun (tail, _) ->
+               match tail with
+               | Some t -> refine_from_expected v t
+               | None -> ())
+            tails
+      | None -> ()
+    in
+    let rec walk_expr (e : expr) =
+      match e.edesc with
+      | Method_call (recv, "push", [ arg ]) ->
+          (match recv.edesc with
+           | Ident name ->
+               (match record_of name with
+                | Some r ->
+                    (match vec_push_arg_ty ctx !tenv arg with
+                     | Some t ->
+                         (* The first refinement concretizes
+                            the element type; a later push of
+                            a differently-typed value is the
+                            referee's [TypeMismatch] at the
+                            push site (DEF-VECNEW).  The main
+                            pass would silently coerce an
+                            integer argument, so the conflict
+                            is rejected here; a bare integer
+                            literal adapts and never conflicts. *)
+                         (match !(r.vi_elem) with
+                          | Some elem
+                            when elem <> t
+                                 && not (vec_ty_has_var elem)
+                                 && not (vec_ty_has_var t)
+                                 && not (vec_arg_is_bare_int_lit arg) ->
+                              err arg.espan
+                                (Printf.sprintf
+                                   "type mismatch: %s where %s \
+                                    was expected"
+                                   (ty_name t) (ty_name elem))
+                          | _ -> refine r t)
+                     | None -> ())
+                | None ->
+                    (* [outer.push(inner)]: an infer binding
+                       pushed into a known [Vec<Vec<T>>]
+                       refines from the outer element. *)
+                    (match static_ty ctx !tenv recv with
+                     | Some (Vec_ty elem) ->
+                         refine_from_expected elem arg
+                     | _ -> ()))
+           | _ -> walk_expr recv);
+          walk_expr arg
+      | Method_call (recv, mname, args) ->
+          walk_expr recv;
+          (* A by-value [Vec<T>] method parameter refines an
+             infer argument binding, like a plain call. *)
+          (match static_ty ctx !tenv recv with
+           | Some (Struct_ty tname) | Some (Enum_ty tname)
+           | Some (Ref_ty (Struct_ty tname))
+           | Some (Ref_ty (Enum_ty tname)) ->
+               (match Hashtbl.find_opt ctx.methods (tname, mname) with
+                | Some (f, has_self) ->
+                    let off = if has_self then 1 else 0 in
+                    List.iteri
+                      (fun i arg ->
+                         match List.nth_opt f.params (i + off) with
+                         | Some p0 ->
+                             let p = norm_param p0 in
+                             if not (p.pborrow || p.pref) then
+                               refine_from_expected p.pty arg
+                         | None -> ())
+                      args
+                | None -> ())
+           | _ -> ());
+          List.iter walk_expr args
+      | Call (name, args) ->
+          (match Hashtbl.find_opt ctx.sigs name with
+           | Some f ->
+               List.iteri
+                 (fun i arg ->
+                    match List.nth_opt f.params i with
+                    | Some p0 ->
+                        let p = norm_param p0 in
+                        if not (p.pborrow || p.pref) then
+                          refine_from_expected p.pty arg
+                    | None -> ())
+                 args
+           | None -> ());
+          List.iter walk_expr args
+      | Struct_lit (name, fields, base) ->
+          (match Hashtbl.find_opt ctx.structs name with
+           | Some sl ->
+               List.iter
+                 (fun (fname', fexpr) ->
+                    match
+                      List.find_opt
+                        (fun (n, _, _) -> n = fname')
+                        sl.sl_fields
+                    with
+                    | Some (_, fty, _) ->
+                        refine_from_expected fty fexpr
+                    | None -> ())
+                 fields
+           | None -> ());
+          List.iter (fun (_, fexpr) -> walk_expr fexpr) fields;
+          (match base with Some b -> walk_expr b | None -> ())
+      | Enum_lit (name, vname, fields) ->
+          (match Hashtbl.find_opt ctx.enums name with
+           | Some el ->
+               (match
+                  List.find_opt
+                    (fun (n, _, _, _) -> n = vname)
+                    el.el_variants
+                with
+                | Some (_, _, vfields, _) ->
+                    List.iter
+                      (fun (fname', fexpr) ->
+                         match
+                           List.find_opt
+                             (fun (n, _, _) -> n = fname')
+                             vfields
+                         with
+                         | Some (_, fty, _) ->
+                             refine_from_expected fty fexpr
+                         | None -> ())
+                      fields
+                | None -> ())
+           | None -> ());
+          List.iter (fun (_, fexpr) -> walk_expr fexpr) fields
+      | Closure (cparams, cbody) ->
+          let saved = !tenv in
+          List.iter
+            (fun (cp : closure_param) ->
+               match cp.cpty with
+               | Some t -> tenv_add cp.cpname t
+               | None -> ())
+            cparams;
+          walk_expr cbody;
+          tenv := saved
+      | If_expr (cond, then_b, else_b) ->
+          walk_expr cond;
+          let then_ty = walk_block_ty then_b in
+          let else_ty =
+            match else_b with
+            | Some b -> walk_block_ty b
+            | None -> None
+          in
+          (* Branch tails unify: a [Vec<T>] tail on one side
+             refines an infer binding / bare [Vec::new()] on
+             the other. *)
+          (match (then_ty, else_b) with
+           | Some (Vec_ty _ as t), Some b ->
+               (match b.tail with
+                | Some tail -> refine_from_expected t tail
+                | None -> ())
+           | _ -> ());
+          (match else_ty with
+           | Some (Vec_ty _ as t) ->
+               (match then_b.tail with
+                | Some tail -> refine_from_expected t tail
+                | None -> ())
+           | _ -> ())
+      | Match_expr (scrut, arms) ->
+          walk_expr scrut;
+          let arm_tys =
+            List.map
+              (fun (arm : match_arm) ->
+                 (match arm.guard with
+                  | Some g -> walk_expr g
+                  | None -> ());
+                 (arm, walk_block_ty arm.body))
+              arms
+          in
+          cross_refine_tails
+            (List.map
+               (fun ((arm : match_arm), t) -> (arm.body.tail, t))
+               arm_tys)
+      | Switch_expr (scrut, cases) ->
+          walk_expr scrut;
+          let case_tys =
+            List.map
+              (fun (c : switch_case) -> (c, walk_block_ty c.sbody))
+              cases
+          in
+          cross_refine_tails
+            (List.map
+               (fun ((c : switch_case), t) -> (c.sbody.tail, t))
+               case_tys)
+      | Binary (_, a, b) -> walk_expr a; walk_expr b
+      | Unary (_, e') -> walk_expr e'
+      | Index (t, i) -> walk_expr t; walk_expr i
+      | Field (b, _) -> walk_expr b
+      | Cast (e', _) -> walk_expr e'
+      | Ref e' -> walk_expr e'
+      | Borrow e' -> walk_expr e'
+      | Deref e' -> walk_expr e'
+      | Try e' -> walk_expr e'
+      | Apply (callee, args) ->
+          walk_expr callee;
+          List.iter walk_expr args
+      | Array_lit elems -> List.iter walk_expr elems
+      | Array_repeat (v, _) -> walk_expr v
+      | Assoc_call (_, _, args) -> List.iter walk_expr args
+      | Generic_call (_, _, args) -> List.iter walk_expr args
+      | Generic_struct_lit (_, _, fields, base) ->
+          List.iter (fun (_, fexpr) -> walk_expr fexpr) fields;
+          (match base with Some b -> walk_expr b | None -> ())
+      | Some_ctor e' -> walk_expr e'
+      | Ok_ctor e' -> walk_expr e'
+      | Err_ctor e' -> walk_expr e'
+      | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _
+      | Ident _ | None_ctor -> ()
+    and walk_block_ty (b : block) : ty option =
+      let saved_tenv = !tenv in
+      let saved_records = !records in
+      List.iter walk_stmt b.stmts;
+      let tail_ty =
+        match b.tail with
+        | Some t ->
+            walk_expr t;
+            static_ty ctx !tenv t
+        | None -> None
+      in
+      tenv := saved_tenv;
+      records := saved_records;
+      tail_ty
+    and walk_block (b : block) = ignore (walk_block_ty b)
+    and walk_stmt (s : stmt) =
+      match s.sdesc with
+      | Let (name, ann, value) ->
+          (match (ann, value.edesc) with
+           | None, Assoc_call ("Vec", "new", []) ->
+               let r = rec_for_span value.espan in
+               records := (name, r) :: !records;
+               (match !(r.vi_elem) with
+                | Some elem -> tenv_add name (Vec_ty elem)
+                | None -> ())
+           | _ ->
+               walk_expr value;
+               (match ann with
+                | Some t -> refine_from_expected t value
+                | None ->
+                    (match value.edesc with
+                     | Ident src ->
+                         (match record_of src with
+                          | Some r ->
+                              records := (name, r) :: !records;
+                              (match !(r.vi_elem) with
+                               | Some elem ->
+                                   tenv_add name (Vec_ty elem)
+                               | None -> ())
+                          | None ->
+                              (match vec_scan_value_ty ctx !tenv value with
+                               | Some t -> tenv_add name t
+                               | None -> ()))
+                     | _ ->
+                         (match vec_scan_value_ty ctx !tenv value with
+                          | Some t -> tenv_add name t
+                          | None -> ()))));
+          (match ann with
+           | Some t -> tenv_add name t
+           | None -> ())
+      | Place_assign (place, _, value) ->
+          walk_expr value;
+          (match place.edesc with
+           | Index (t, i) -> walk_expr t; walk_expr i
+           | Field (b, _) -> walk_expr b
+           | _ -> ());
+          (match static_ty ctx !tenv place with
+           | Some t -> refine_from_expected t value
+           | None -> ())
+      | Return (Some e) ->
+          walk_expr e;
+          refine_from_expected ret_ty e
+      | Return None -> ()
+      | Expr_stmt e -> walk_expr e
+      | Block_stmt b -> walk_block b
+      | While (cond, b) ->
+          walk_expr cond;
+          walk_block b
+      | For (var, lo, hi, b) ->
+          walk_expr lo;
+          walk_expr hi;
+          let saved_tenv = !tenv in
+          let saved_records = !records in
+          tenv_add var
+            (match static_ty ctx !tenv lo with
+             | Some t -> t
+             | None -> Prim Sa_types.I64);
+          List.iter walk_stmt b.stmts;
+          (match b.tail with Some t -> walk_expr t | None -> ());
+          tenv := saved_tenv;
+          records := saved_records
+      | Break | Continue -> ()
+    in
+    List.iter walk_stmt body.stmts;
+    (match body.tail with
+     | Some t ->
+         walk_expr t;
+         refine_from_expected ret_ty t
+     | None -> ())
+  in
+  (* Iterate to a fixpoint: a refinement learned late in
+     one pass (e.g. [b.push(1)] after [a.push(b[0])])
+     feeds the static types of the next. *)
+  let rec fixpoint n =
+    let before = refined_count () in
+    run_pass ();
+    if refined_count () <> before && n < 4 then fixpoint (n + 1)
+  in
+  fixpoint 0;
+  Hashtbl.iter
+    (fun _ r ->
+       match !(r.vi_elem) with
+       | Some elem -> Hashtbl.replace ctx.vec_infer r.vi_key elem
+       | None -> ())
+    recs_by_key
+
 let lower_func ctx (f : func_decl) =
   (* Unit 18: String move state is per function. *)
   Hashtbl.clear ctx.str_moved;
@@ -16632,6 +17161,9 @@ let lower_func ctx (f : func_decl) =
         (an array-returning main is outside the subset)");
   ctx.cur_ret <- f.ret_ty;
   ctx.cur_fname <- f.fname;
+  (* unit 21 d23: resolve unannotated [Vec::new()] element
+     types before the body lowers. *)
+  vec_infer_scan ctx f.fname f.ret_ty f.params f.body;
   Hashtbl.clear ctx.borrow_params;
   List.iter
     (fun (p : param) ->
@@ -17140,6 +17672,7 @@ let lower_test ctx (t : test_decl) =
   ctx.cur_ret <- Prim Sa_types.Void;
   ctx.cur_out <- None;
   ctx.cur_fname <- t.tname;
+  vec_infer_scan ctx t.tname (Prim Sa_types.Void) [] t.tbody;
   let escaped =
     let b = Buffer.create (String.length t.tname) in
     String.iter
@@ -17303,6 +17836,7 @@ let lower_program (prog : program) : string =
       handle_regs = Hashtbl.create 16;
       raw_ptr_owned = Hashtbl.create 16;
       vec_roots = Hashtbl.create 16;
+      vec_infer = Hashtbl.create 16;
       addr_canon = Hashtbl.create 16;
       need_print_i64 = false; need_print_u64 = false;
       need_print_bool = false; need_str_build = false;
