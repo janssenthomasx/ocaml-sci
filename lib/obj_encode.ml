@@ -52,19 +52,22 @@ let append_packed p q =
   lor (((p lsr 32) + (q lsr 32)) lsl 32)
 let ( +@ ) = append_packed
 
-let add_packed buf p =
-  for i = 0 to (p lsr 32) - 1 do
-    Buffer.add_char buf (Char.chr ((p lsr (8 * i)) land 0xff))
-  done
-
-(* direct little-endian writes, no intermediate int list *)
+(* direct little-endian writes, no intermediate int list;
+   common widths go through Buffer's single-reserve LE writers
+   instead of one add_char (bounds + length update) per byte *)
 let add_imm buf n v =
-  for i = 0 to n - 1 do
-    Buffer.add_char buf
-      (Char.chr
-         (Int64.to_int
-            (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xffL)))
-  done
+  match n with
+  | 1 -> Buffer.add_int8 buf (Int64.to_int v)
+  | 2 -> Buffer.add_int16_le buf (Int64.to_int v)
+  | 4 -> Buffer.add_int32_le buf (Int64.to_int32 v)
+  | 8 -> Buffer.add_int64_le buf v
+  | _ ->
+      for i = 0 to n - 1 do
+        Buffer.add_char buf
+          (Char.chr
+             (Int64.to_int
+                (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xffL)))
+      done
 
 let check_imm_width width v =
   (* value must be representable at [width] bits, signed or unsigned *)
@@ -184,21 +187,81 @@ let scale_bits = function
   | 1 -> 0 | 2 -> 1 | 4 -> 2 | 8 -> 3
   | s -> fail "bad scale %d" s
 
-(* scratch writers: return the offset just past the last byte *)
+(* scratch writers: return the offset just past the last byte.
+   Unrolled for the lengths every call site produces (packed
+   0..4, imm 0/1/2/4/8); the generic loop stays for any other
+   length.  unsafe_set is sound here: scr is the 32-byte
+   rm_scratch and off+n is bounded by construction at every
+   call site (prefix <= rm_head, plan <= 6, imm <= 8). *)
 let scratch_put_packed scr off p =
   let n = p lsr 32 in
-  for i = 0 to n - 1 do
-    Bytes.set scr (off + i) (Char.chr ((p lsr (8 * i)) land 0xff))
-  done;
+  (match n with
+   | 0 -> ()
+   | 1 -> Bytes.unsafe_set scr off (Char.unsafe_chr (p land 0xff))
+   | 2 ->
+       Bytes.unsafe_set scr off (Char.unsafe_chr (p land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((p lsr 8) land 0xff))
+   | 3 ->
+       Bytes.unsafe_set scr off (Char.unsafe_chr (p land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((p lsr 8) land 0xff));
+       Bytes.unsafe_set scr (off + 2)
+         (Char.unsafe_chr ((p lsr 16) land 0xff))
+   | 4 ->
+       Bytes.unsafe_set scr off (Char.unsafe_chr (p land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((p lsr 8) land 0xff));
+       Bytes.unsafe_set scr (off + 2)
+         (Char.unsafe_chr ((p lsr 16) land 0xff));
+       Bytes.unsafe_set scr (off + 3)
+         (Char.unsafe_chr ((p lsr 24) land 0xff))
+   | _ ->
+       for i = 0 to n - 1 do
+         Bytes.set scr (off + i) (Char.chr ((p lsr (8 * i)) land 0xff))
+       done);
   off + n
 
 let scratch_put_imm scr off n v =
-  for k = 0 to n - 1 do
-    Bytes.set scr (off + k)
-      (Char.chr
-         (Int64.to_int
-            (Int64.logand (Int64.shift_right_logical v (8 * k)) 0xffL)))
-  done;
+  let lo = Int64.to_int v in
+  (match n with
+   | 0 -> ()
+   | 1 -> Bytes.unsafe_set scr off (Char.unsafe_chr (lo land 0xff))
+   | 2 ->
+       Bytes.unsafe_set scr off (Char.unsafe_chr (lo land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((lo lsr 8) land 0xff))
+   | 4 ->
+       Bytes.unsafe_set scr off (Char.unsafe_chr (lo land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((lo lsr 8) land 0xff));
+       Bytes.unsafe_set scr (off + 2)
+         (Char.unsafe_chr ((lo lsr 16) land 0xff));
+       Bytes.unsafe_set scr (off + 3)
+         (Char.unsafe_chr ((lo lsr 24) land 0xff))
+   | 8 ->
+       let hi = Int64.to_int (Int64.shift_right_logical v 32) in
+       Bytes.unsafe_set scr off (Char.unsafe_chr (lo land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((lo lsr 8) land 0xff));
+       Bytes.unsafe_set scr (off + 2)
+         (Char.unsafe_chr ((lo lsr 16) land 0xff));
+       Bytes.unsafe_set scr (off + 3)
+         (Char.unsafe_chr ((lo lsr 24) land 0xff));
+       Bytes.unsafe_set scr (off + 4) (Char.unsafe_chr (hi land 0xff));
+       Bytes.unsafe_set scr (off + 5)
+         (Char.unsafe_chr ((hi lsr 8) land 0xff));
+       Bytes.unsafe_set scr (off + 6)
+         (Char.unsafe_chr ((hi lsr 16) land 0xff));
+       Bytes.unsafe_set scr (off + 7)
+         (Char.unsafe_chr ((hi lsr 24) land 0xff))
+   | _ ->
+       for k = 0 to n - 1 do
+         Bytes.set scr (off + k)
+           (Char.chr
+              (Int64.to_int
+                 (Int64.logand (Int64.shift_right_logical v (8 * k)) 0xffL)))
+       done);
   off + n
 
 let modrm_byte reg_idx md rm =
