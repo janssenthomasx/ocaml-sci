@@ -20995,6 +20995,79 @@ let test_float_bit_pattern () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "float bit pattern boxed asm" false (Printexc.to_string e))
 
+
+let test_float_negzero_fptosi_u64 () =
+  let src =
+    prog
+      "@main() -> i32:\n\
+       L_E:\n\
+       \    nz = fneg 0.0\n\
+       \    br_null nz -> L_BAD, L_NZ\n\
+       L_NZ:\n\
+       \    !nz\n\
+       \    pz = fadd 0.0, 0.0\n\
+       \    br_null pz -> L_PZ, L_BAD2\n\
+       L_BAD2:\n\
+       \    !pz\n\
+       \    return 1\n\
+       L_PZ:\n\
+       \    !pz\n\
+       \    v = fptosi 15000000000000000000.0 as u64\n\
+       \    c1 = eq v, -3446744073709551616\n\
+       \    w = fptosi 3.9 as u64\n\
+       \    c2 = eq w, 3\n\
+       \    n = fptosi -1.0 as u64\n\
+       \    c3 = eq n, -1\n\
+       \    a = and c1, c2\n\
+       \    all = and a, c3\n\
+       \    !v\n\
+       \    !w\n\
+       \    !n\n\
+       \    !c1\n\
+       \    !c2\n\
+       \    !c3\n\
+       \    !a\n\
+       \    br all -> L_OK, L_BAD3\n\
+       L_OK:\n\
+       \    !all\n\
+       \    call @sa_print_bytes(&OK_MSG, 3)\n\
+       \    return 0\n\
+       L_BAD3:\n\
+       \    !all\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n\
+       L_BAD:\n\
+       \    !nz\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n"
+  in
+  expect_run "float negzero fptosi u64 interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_floatnz_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "f.s" in
+     let opath = Filename.concat dir "f.o" in
+     let bpath = Filename.concat dir "f" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "float negzero fptosi u64 asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "float negzero fptosi u64 asm" false (Printexc.to_string e))
+
 let test_arena_alloc () =
   let src =
     prog
@@ -34279,6 +34352,7 @@ let () =
   test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();
   test_float_bit_pattern ();
+  test_float_negzero_fptosi_u64 ();
   test_stdlib_exits ();
   test_quic_loader ();
   test_quic_loopback ();

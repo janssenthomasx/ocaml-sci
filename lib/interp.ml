@@ -827,7 +827,7 @@ let rec is_null = function
   | VInt n -> n = 0L
   | VPtr (0, _) -> true
   | VPtr (_, o) -> Int64.equal o Int64.min_int && false (* never null by offset alone *)
-  | VFloat f -> f = 0.0
+  | VFloat f -> Int64.bits_of_float f = 0L (* -0.0 bit pattern is not null, ASM slot cmp *)
   | VVoid -> true
   | VFn _ -> false
   | VFallible (_, v) -> is_null v
@@ -1277,7 +1277,16 @@ let eval_op op a b c target_ty ~lhs_ty =
   | Op_sext ->
       let bits = match target_ty with Some t -> prim_type_bits t | None -> 64 in
       VInt (sign_extend bits (iv a))
-  | Op_fptosi -> VInt (trunc target_ty (Int64.of_float (fv a)))
+  | Op_fptosi ->
+      let f = fv a in
+      if target_ty = Some U64 && f >= 9223372036854775808.0
+         && f < 18446744073709551616.0 then
+        (* unsigned range above i64: shift down by 2^63, set sign bit;
+           mirrors ASM sequence below *)
+        VInt (Int64.logor
+                (Int64.of_float (f -. 9223372036854775808.0))
+                Int64.min_int)
+      else VInt (trunc target_ty (Int64.of_float f))
   | Op_sitofp ->
       if target_ty = Some F32 then VFloat (f32_of_i64 (iv a))
       else VFloat (Int64.to_float (iv a))

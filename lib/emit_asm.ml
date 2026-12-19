@@ -744,7 +744,25 @@ let emit_op ctx dst op a b c target_ty =
    | Op_fptosi ->
        load_op ctx "rax" a;
        emit ctx "    movq xmm0, rax";
-       emit ctx "    cvttsd2si rax, xmm0";
+       if target_ty = Some U64 then begin
+         (* f >= 2^63 (NaN unordered falls through): subtract 2^63,
+            convert, set sign bit.  +inf stays inf -> cvtt indefinite
+            min_int, matching interp. *)
+         let l_small = fresh_id ctx in
+         let l_done = fresh_id ctx in
+         emit ctx "    mov rax, 0x43e0000000000000";
+         emit ctx "    movq xmm1, rax";
+         emit ctx "    ucomisd xmm0, xmm1";
+         emit_fresh ctx "    jb " "fptosi_small" l_small "";
+         emit ctx "    subsd xmm0, xmm1";
+         emit ctx "    cvttsd2si rax, xmm0";
+         emit ctx "    bts rax, 63";
+         emit_fresh ctx "    jmp " "fptosi_done" l_done "";
+         emit_fresh ctx "" "fptosi_small" l_small ":";
+         emit ctx "    cvttsd2si rax, xmm0";
+         emit_fresh ctx "" "fptosi_done" l_done ":"
+       end else
+         emit ctx "    cvttsd2si rax, xmm0";
        trunc ();
        store_op ctx "rax" dst
    | Op_sitofp ->
