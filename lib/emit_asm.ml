@@ -25617,7 +25617,18 @@ sa_http_client_req_free:
     mov eax, 54
     syscall
 .Lh_send_notimeout:
-    mov r8, 32768
+    mov rax, [rsp]
+    shl rax, 6
+    lea r10, [rip + sa_http_reqs]
+    add rax, r10
+    mov r8, [rax+32]
+    add r8, [rax+48]
+    add r8, [rsp+104]
+    add r8, [rsp+120]
+    mov rax, [rsp+168]
+    shl rax, 1
+    add r8, rax
+    add r8, 8192
     call .Lh_alloc_raw
     test rax, rax
     jz .Lh_send_failclose
@@ -30845,13 +30856,35 @@ sa_http_server_free:
     mov qword ptr [rsp+40], -1
     mov qword ptr [rsp+56], -1
     mov qword ptr [rsp+64], 0
+    mov qword ptr [rsp+248], 262144
 .Lh_acc_recvloop:
     mov rax, [rsp+32]
-    cmp rax, 253952
+    mov rcx, [rsp+248]
+    sub rcx, 8192
+    cmp rax, rcx
+    jb .Lh_acc_room
+    cmp qword ptr [rsp+248], 67108864
     jae .Lh_acc_recvdone
+    mov r8, [rsp+248]
+    shl r8, 1
+    mov [rsp+240], r8
+    call .Lh_alloc_raw
+    test rax, rax
+    jz .Lh_acc_failclose
+    mov rdi, rax
+    mov rsi, r12
+    mov rcx, [rsp+32]
+    mov r12, rax
+    mov [rsp+24], rax
+    cld
+    rep movsb
+    mov rax, [rsp+240]
+    mov [rsp+248], rax
+    jmp .Lh_acc_recvloop
+.Lh_acc_room:
     mov rdi, [rsp+16]
     lea rsi, [r12+rax]
-    mov rdx, 262144
+    mov rdx, [rsp+248]
     sub rdx, rax
     cmp rdx, 8192
     jbe .Lh_acc_go
