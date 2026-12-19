@@ -30,6 +30,7 @@ let usage =
   \  check <file.sa> [--emit-sab <path>]      flatten + verify (.sa)\n\
   \  run <file.sa> [args...] [--gas N]        interpret the program\n\
   \  build-asm <file.sa>... [-o out.s] [--link=static|dynamic] [--object|--runtime]\n\
+  \        [--emit-obj]  with --object: write .o directly (fallback to as)\n\
   \        [--jobs N] [--cache-dir DIR] [--out-dir DIR]  batch parallel + cache\n\
   \                                           x86-64 GNU assembler output\n\
   \  build-js <file.sa> [-o out.mjs] [--format esm|cjs]\n\
@@ -151,6 +152,7 @@ let split_options args =
         value_opts := ("link", String.sub x 7 (String.length x - 7)) :: !value_opts;
         go rest
     | "--object" :: rest -> flags := "object" :: !flags; go rest
+    | "--emit-obj" :: rest -> flags := "emit-obj" :: !flags; go rest
     | "--runtime" :: rest -> flags := "runtime" :: !flags; go rest
     | "--list" :: rest -> flags := "list" :: !flags; go rest
     | "--dump-ir" :: rest -> flags := "dump-ir" :: !flags; go rest
@@ -215,6 +217,35 @@ let do_run opts pos =
   Interp.run_module m ~argv:(path :: prog_args) ~gas_limit ~stdout:stdout_cb
     ~stderr:stderr_cb
 
+(* Direct .o (U3): --emit-obj with --object writes the ELF object
+   straight from Obj_encode; any parse/encode fallback writes a
+   temp .s and shells out to as, and that unit is not cacheable
+   (the external assembler's version is not in the cache key).
+   The flag itself rides in the flags string of the cache tag. *)
+let emit_obj flags = List.mem "emit-obj" flags
+
+let out_extension flags = if emit_obj flags then ".o" else ".s"
+
+let assemble_fallback src out why =
+  Printf.eprintf "[emit-obj] fallback to as for %s: %s\n%!" out why;
+  let (tmp, oc) = Filename.open_temp_file "sa_obj_" ".s" in
+  output_string oc src;
+  close_out oc;
+  let code =
+    try
+      match Unix.fork () with
+      | 0 ->
+          (try Unix.execvp "as" [| "as"; "-o"; out; tmp |]
+           with _ -> Unix._exit 127)
+      | pid ->
+          (match Unix.waitpid [] pid with
+           | (_, Unix.WEXITED n) -> n
+           | _ -> 1)
+    with _ -> 1
+  in
+  (try Sys.remove tmp with _ -> ());
+  code
+
 let do_build_asm_one ?contents ?root_lines opts flags path =
   let tt0 = timing_now () in
   let m = Compile.load_path ?contents ?root_lines path in
@@ -224,8 +255,10 @@ let do_build_asm_one ?contents ?root_lines opts flags path =
   let out =
     match (opt_value opts "o", opt_value opts "out-dir") with
     | Some o, _ -> o
-    | None, Some dir -> Filename.concat dir (Filename.basename (replace_extension path ".s"))
-    | None, None -> replace_extension path ".s"
+    | None, Some dir ->
+        Filename.concat dir
+          (Filename.basename (replace_extension path (out_extension flags)))
+    | None, None -> replace_extension path (out_extension flags)
   in
   let link =
     match opt_value opts "link" with
@@ -271,15 +304,31 @@ let do_build_asm_one ?contents ?root_lines opts flags path =
               fb.Obj_parse.fb_text)
    | _ -> ());
   let tt3 = timing_now () in
-  write_file out src;
+  let (code, cacheable, out_bytes, fallback) =
+    if emit_obj flags then
+      match Obj_encode.encode_string src with
+      | Ok bytes ->
+          write_file out bytes;
+          (0, true, String.length bytes, 0)
+      | Error why ->
+          let code = assemble_fallback src out why in
+          let bytes =
+            try (Unix.stat out).Unix.st_size with _ -> 0
+          in
+          (code, false, bytes, 1)
+    else begin
+      write_file out src;
+      (0, true, String.length src, 0)
+    end
+  in
   let tt4 = timing_now () in
   if !timing_mode then
     Printf.eprintf
-      "[timing] build-asm load_parse=%.3fs verify=%.3fs emit_asm=%.3fs write=%.3fs total=%.3fs insts=%d funcs=%d out_bytes=%d\n%!"
+      "[timing] build-asm load_parse=%.3fs verify=%.3fs emit_asm=%.3fs write=%.3fs total=%.3fs insts=%d funcs=%d out_bytes=%d fallback=%d\n%!"
       (tt1 -. tt0) (tt2 -. tt1) (tt3 -. tt2) (tt4 -. tt3) (tt4 -. tt0)
       (Array.length m.Syntax.insts) (List.length m.Syntax.sigs)
-      (String.length src);
-  0
+      out_bytes fallback;
+  (code, cacheable)
 
 (* Batch build-asm: multiple .sa units, fork pool (--jobs N,
    default 1 = serial in-process), optional content cache
@@ -444,17 +493,33 @@ let cache_key opts flags path =
                    (Digest.to_hex
                       (Digest.string
                          (tag ^ "\n" ^ String.concat "\n" (List.rev !parts)))
-                    ^ ".s")),
+                    ^ out_extension flags)),
             Some contents, Some root_lines)
          end
        with _ -> (None, None, None))
 
 let do_build_asm opts flags pos =
+  (if emit_obj flags then begin
+     if not (List.mem "object" flags) then begin
+       Printf.eprintf "error: --emit-obj requires --object\n%!";
+       exit 2
+     end;
+     match opt_value opts "link" with
+     | None | Some "static" -> ()
+     | Some "dynamic" ->
+         Printf.eprintf
+           "error: --emit-obj is static-only (--link=dynamic unsupported)\n%!";
+         exit 2
+     | Some other ->
+         Printf.eprintf "error: unknown --link '%s' (static|dynamic)\n%!"
+           other;
+         exit 2
+   end);
   match pos with
   | [] -> ignore (file_arg pos "build-asm"); 2
   | [ single ] when opt_value opts "jobs" = None
                     && opt_value opts "cache-dir" = None ->
-      do_build_asm_one opts flags single
+      fst (do_build_asm_one opts flags single)
   | files ->
       (match opt_value opts "o" with
        | Some _ ->
@@ -481,8 +546,11 @@ let do_build_asm opts flags pos =
       let hits = ref 0 and misses = ref 0 in
       let out_path path =
         match opt_value opts "out-dir" with
-        | Some dir -> Filename.concat dir (Filename.basename (replace_extension path ".s"))
-        | None -> replace_extension path ".s"
+        | Some dir ->
+            Filename.concat dir
+              (Filename.basename
+                 (replace_extension path (out_extension flags)))
+        | None -> replace_extension path (out_extension flags)
       in
       (* The key is computed exactly once per file, in the parent,
          and threaded through: hits copy here, misses carry the
@@ -495,9 +563,11 @@ let do_build_asm opts flags pos =
             incr hits;
             0
         | cache ->
-            let code = do_build_asm_one ?contents ?root_lines opts flags path in
+            let (code, cacheable) =
+              do_build_asm_one ?contents ?root_lines opts flags path
+            in
             (match cache with
-             | Some key when code = 0 ->
+             | Some key when code = 0 && cacheable ->
                  let out = out_path path in
                  (try
                     let tmp =
