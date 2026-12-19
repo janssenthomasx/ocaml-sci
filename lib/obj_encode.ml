@@ -1334,22 +1334,15 @@ let build_elf st =
   (* materialise the always-present sections before snapshotting *)
   List.iter (fun name -> ignore (get_section st name))
     [ ".text"; ".data"; ".bss" ];
-  (* section data as mutable bytes for branch patching *)
-  let sec_bytes = Hashtbl.create 8 in
-  Hashtbl.iter
-    (fun name sec ->
-       (* Buffer.contents is a fresh string with no other
-          reference, so viewing it as bytes for branch patching
-          is safe and saves a full copy of every section *)
-       Hashtbl.replace sec_bytes name
-         (Bytes.unsafe_of_string (Buffer.contents sec.sbuf)))
-    st.sections;
-  (* branch fixups -> direct patch or relocation.  Fixup relocs
-     collected separately: iterating st.fixups (reverse emission
-     order) and consing yields emission order, roff ascending
-     per section. *)
+  (* Branch fixups -> direct patch or relocation.  Direct
+     patches are only recorded here and applied to the output
+     bytes after layout, so section payloads are copied exactly
+     once (Buffer.blit into out) instead of Buffer.contents
+     snapshot plus blit.  Fixup relocs collected separately:
+     iterating st.fixups (reverse emission order) and consing
+     yields emission order, roff ascending per section. *)
   let fixup_relocs = ref [] in
-  let last_patch_sec = ref ("", Bytes.empty) in
+  let patches = ref [] in
   List.iter
     (fun fx ->
        let target = resolve_alias [] fx.flabel in
@@ -1357,15 +1350,7 @@ let build_elf st =
        | Some (tsec, toff)
          when tsec = fx.fsec
               && (not fx.fplt || is_local_label fx.flabel) ->
-           let rel = toff - (fx.foff + 4) in
-           let data =
-             if fst !last_patch_sec = fx.fsec then snd !last_patch_sec
-             else begin
-               let d = Hashtbl.find sec_bytes fx.fsec in
-               last_patch_sec := (fx.fsec, d); d
-             end
-           in
-           Bytes.set_int32_le data fx.foff (Int32.of_int rel)
+           patches := (fx.fsec, fx.foff, toff - (fx.foff + 4)) :: !patches
        | _ ->
            if is_local_label fx.flabel && target = None then
              fail "undefined local label %s" fx.flabel;
@@ -1661,7 +1646,7 @@ let build_elf st =
     else if name = ".strtab" then String.length strtab
     else if name = ".shstrtab" then String.length shstrtab
     else if is_rela name then 24 * reloc_count_by_sec (rela_target name)
-    else Bytes.length (Hashtbl.find sec_bytes name)
+    else Buffer.length (get_section st name).sbuf
   in
   let type_of name =
     if name = ".symtab" then 2
@@ -1700,9 +1685,9 @@ let build_elf st =
     let len = String.length s in
     Bytes.blit_string s 0 out !cur len; cur := !cur + len
   in
-  let add_bytes b =
-    let len = Bytes.length b in
-    Bytes.blit b 0 out !cur len; cur := !cur + len
+  let add_buffer buf =
+    let len = Buffer.length buf in
+    Buffer.blit buf 0 out !cur len; cur := !cur + len
   in
   let pad_to align = cur := align_up !cur align in
   (* ELF header, final values *)
@@ -1751,8 +1736,18 @@ let build_elf st =
               cur := !cur + 24)
            (relocs_by_sec (rela_target name))
        else if type_of name <> 8 (* not NOBITS *) then
-         add_bytes (Hashtbl.find sec_bytes name))
+         add_buffer (get_section st name).sbuf)
     final_names;
+  (* apply recorded branch patches in place; sections that did
+     not make final_names or are NOBITS had their patch land in
+     a discarded snapshot before, so skip those here too *)
+  List.iter
+    (fun (fsec, foff, rel) ->
+       match Hashtbl.find_opt sec_offsets fsec with
+       | Some off when fst (section_props fsec) <> 8 ->
+           Bytes.set_int32_le out (off + foff) (Int32.of_int rel)
+       | _ -> ())
+    !patches;
   pad_to 8;
   let write_shdr ~name_off ~ty ~flags ~off ~size ~link ~info ~align
       ~entsize =
