@@ -14317,6 +14317,184 @@ let test_http_retry () =
   (try ignore (Unix.waitpid [] pid) with _ -> ());
   (try close_in ic with _ -> ())
 
+
+(* Bad-upstream differential (relay 66792): garbage / truncated /
+   reset upstream must be an io error (502 class), stall must be a
+   distinct timeout (504 class), never 200-with-empty-body. *)
+let http_bad_upstream_mock_py = {|#!/usr/bin/env python3
+import socket, struct, sys, threading, time
+srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', 0)); srv.listen(16)
+print(srv.getsockname()[1], flush=True)
+def handle(c):
+    c.settimeout(10)
+    data = b''
+    while b'\r\n\r\n' not in data:
+        chunk = c.recv(4096)
+        if not chunk: break
+        data += chunk
+    path = data.split(b' ')[1].decode() if b' ' in data else '/'
+    if path == '/garbage':
+        c.sendall(b'HELLO WORLD\r\n\r\nxyz')
+    elif path == '/icy':
+        c.sendall(b'ICY 200 OK\r\nContent-Length: 5\r\n\r\nhello')
+    elif path == '/g99':
+        c.sendall(b'HTTP/1.1 99 Weird\r\nContent-Length: 5\r\n\r\nhello')
+    elif path == '/midreset':
+        c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello')
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                     struct.pack('ii', 1, 0))
+    elif path == '/midstall':
+        c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello')
+        time.sleep(3)
+    elif path == '/chunkstall':
+        c.sendall(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n')
+        time.sleep(3)
+    elif path == '/chunkok':
+        c.sendall(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n')
+    else:
+        c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello')
+    c.close()
+for _ in range(32):
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+|}
+
+let http_bad_upstream_src_template = {|
+@const BASE = utf8:"BASE_URL"
+@extern sa_http_client_new_v2(use_tls: u8, &ca: ptr, ca_len: u64, &out: ptr) -> u32
+@extern sa_http_client_req_new_v2(client: ptr, method: u8, &url: ptr, url_len: u64, &out: ptr) -> u32
+@extern sa_http_client_req_set_timeout_v2(req: ptr, timeout_ms: u32) -> u32
+@extern sa_http_client_req_send_v2(req: ptr, &out: ptr) -> u32
+@extern sa_http_client_resp_status(resp: ptr) -> u16
+@extern sa_http_client_resp_body_len(resp: ptr) -> u64
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@one(client: i64, &url: ptr, url_len: u64) -> i64:
+L_ENTRY:
+    qslot = alloc 8
+    rslot = alloc 8
+    out = alloc 8
+    r = call @sa_http_client_req_new_v2(client, 1, &url, url_len, &qslot)
+    req = load qslot+0 as i64
+    r = call @sa_http_client_req_set_timeout_v2(req, 300)
+    r = call @sa_http_client_req_send_v2(req, &rslot)
+    d = add r, 48
+    store out+0, d as u8
+    call @sa_print_bytes(&out, 1)
+    !d
+    !req
+    !r
+    !qslot
+    !rslot
+    !out
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    cslot = alloc 8
+    r = call @sa_http_client_new_v2(0, &BASE, 0, &cslot)
+    client = load cslot+0 as i64
+    u = alloc 128
+    call @one(client, &BASE, BASE_LEN)
+    !client
+    !r
+    !cslot
+    !u
+    return 0
+|}
+
+let test_http_bad_upstream () =
+  let dir = Filename.temp_file "httpbadup" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let script = Filename.concat dir "mock.py" in
+  let oc = open_out script in
+  output_string oc http_bad_upstream_mock_py;
+  close_out oc;
+  let paths =
+    [ "/garbage"; "/icy"; "/g99"; "/midreset"; "/midstall";
+      "/chunkstall"; "/ok"; "/chunkok" ]
+  in
+  let run_one tag asm =
+    let (rd, wr) = Unix.pipe () in
+    let pid =
+      Unix.create_process "python3" [| "python3"; script |]
+        Unix.stdin wr Unix.stderr
+    in
+    Unix.close wr;
+    let ic = Unix.in_channel_of_descr rd in
+    let port = (try input_line ic with _ -> "0") in
+    (* one SA program per path: BASE is the full URL *)
+    let outs =
+      List.map
+        (fun path ->
+           let url = "http://127.0.0.1:" ^ port ^ path in
+           let src =
+             http_bad_upstream_src_template
+             |> (fun s ->
+                  let buf = Buffer.create (String.length s) in
+                  let rec go i =
+                    if i < String.length s then begin
+                      if i + 8 <= String.length s
+                         && String.sub s i 8 = "BASE_URL"
+                      then begin Buffer.add_string buf url; go (i + 8) end
+                      else if i + 8 <= String.length s
+                              && String.sub s i 8 = "BASE_LEN"
+                      then begin
+                        Buffer.add_string buf
+                          (string_of_int (String.length url));
+                        go (i + 8)
+                      end
+                      else begin Buffer.add_char buf s.[i]; go (i + 1) end
+                    end
+                  in
+                  go 0; Buffer.contents buf)
+           in
+           if not asm then begin
+             let (code, out) = run_str src in
+             ignore code; out
+           end else begin
+             let m = Compile.load_source ~filename:"<badup-asm>" src in
+             ignore (Compile.verify m);
+             let spath = Filename.concat dir "badup.s" in
+             let opath = Filename.concat dir "badup.o" in
+             let bpath = Filename.concat dir "badup.bin" in
+             let oc2 = open_out spath in
+             output_string oc2 (Emit_asm.emit_asm m);
+             close_out oc2;
+             let build =
+               Sys.command
+                 (Printf.sprintf "as -o %s %s && ld -o %s %s"
+                    opath spath bpath opath)
+             in
+             if build <> 0 then "BUILDFAIL"
+             else begin
+               let ic2 =
+                 Unix.open_process_in
+                   (Printf.sprintf "timeout 10 %s 2>/dev/null" bpath)
+               in
+               let buf = Buffer.create 16 in
+               (try while true do Buffer.add_channel buf ic2 16 done
+                with End_of_file -> ());
+               ignore (Unix.close_process_in ic2);
+               Buffer.contents buf
+             end
+           end)
+        paths
+    in
+    (try Unix.kill pid Sys.sigkill with _ -> ());
+    (try ignore (Unix.waitpid [] pid) with _ -> ());
+    (try close_in ic with _ -> ());
+    let got = String.concat "" outs in
+    report ("http bad upstream " ^ tag) (got = "66663300")
+      (Printf.sprintf "codes=[%s] want [66663300]" got)
+  in
+  (try run_one "interp" false
+   with e ->
+     report "http bad upstream interp" false (Printexc.to_string e));
+  (try run_one "asm" true
+   with e ->
+     report "http bad upstream asm" false (Printexc.to_string e))
+
 let tls_mock_py = {|#!/usr/bin/env python3
 import socket, ssl, sys
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -32787,6 +32965,7 @@ let () =
   test_ws_frag ();
   test_http2_client ();
   test_http_retry ();
+  test_http_bad_upstream ();
   test_tls_client ();
   test_tls_client_p384_chain ();
   test_dns_asm ();

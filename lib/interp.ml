@@ -50,6 +50,7 @@ type http_req = {
   hr_body : string ref;
   hr_proxy : string option;
   hr_max : int ref;
+  hr_timeout_ms : int ref;
 }
 
 type http_resp = {
@@ -6336,6 +6337,9 @@ let mem_copy_in it ptr s =
       end
   | None -> ()
 
+exception Http_timeout
+exception Http_bad_upstream
+
 let http_send_all fd s =
   let len = String.length s in
   let sent = ref 0 in
@@ -6411,11 +6415,37 @@ let http_chunked_decode s start =
       | Some i -> String.sub t 0 i
       | None -> t
     in
-    let size = int_of_string ("0x" ^ size_txt) in
+    if size_txt = "" then raise Http_bad_upstream;
+    String.iter
+      (fun c ->
+         let ok =
+           (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+           || (c >= 'A' && c <= 'F')
+         in
+         if not ok then raise Http_bad_upstream)
+      size_txt;
+    let size =
+      try int_of_string ("0x" ^ size_txt)
+      with _ -> raise Http_bad_upstream
+    in
     pos := line_end + 2;
-    if size = 0 then finished := true
-    else begin
+    if size = 0 then begin
+      (* terminal chunk must be followed by trailer part ending
+         in an empty line; a bare 0-chunk then EOF is incomplete *)
+      let rec trailers p =
+        if p + 2 <= n && s.[p] = '\r' && s.[p + 1] = '\n' then
+          finished := true
+        else begin
+          let e = find_sub s "\r\n" p in
+          if e < 0 then raise End_of_file;
+          if e = p then finished := true else trailers (e + 2)
+        end
+      in
+      trailers !pos
+    end else begin
       if !pos + size + 2 > n then raise End_of_file;
+      if s.[!pos + size] <> '\r' || s.[!pos + size + 1] <> '\n'
+      then raise Http_bad_upstream;
       Buffer.add_substring buf s !pos size;
       pos := !pos + size + 2
     end
@@ -6429,7 +6459,7 @@ let http_read_body fd initial body_start clen chunked =
       try
         ignore (http_chunked_decode !acc body_start);
         true
-      with _ -> false
+      with End_of_file -> false
     end
     else String.length !acc - body_start >= clen
   in
@@ -6488,6 +6518,87 @@ let http_reason = function
   | 404 -> "Not Found"
   | 500 -> "Internal Server Error"
   | _ -> ""
+
+(* Strict upstream response head validation (bad-upstream
+   differential): garbage status lines (ICY, bare codes, 99),
+   malformed header lines, invalid/conflicting Content-Length and
+   non-chunked Transfer-Encoding are io errors (502 class at a
+   proxy), never a forwarded/200 empty response.  Stall is
+   Http_timeout (504 class), kept distinct. *)
+let http_validate_status_line line =
+  let n = String.length line in
+  let line =
+    if n > 0 && line.[n - 1] = '\r' then String.sub line 0 (n - 1)
+    else line
+  in
+  let n = String.length line in
+  if n < 12 then raise Http_bad_upstream;
+  let version = String.sub line 0 8 in
+  if version <> "HTTP/1.0" && version <> "HTTP/1.1"
+  then raise Http_bad_upstream;
+  if line.[8] <> ' ' then raise Http_bad_upstream;
+  let d i =
+    let c = line.[i] in
+    if c < '0' || c > '9' then raise Http_bad_upstream;
+    Char.code c - Char.code '0'
+  in
+  let code = d 9 * 100 + d 10 * 10 + d 11 in
+  if code < 100 || code > 599 then raise Http_bad_upstream;
+  if n > 12 && line.[12] <> ' ' && line.[12] <> '\t'
+  then raise Http_bad_upstream;
+  code
+
+let http_validate_headers hdr_text =
+  match String.split_on_char '\n' hdr_text with
+  | [] -> raise Http_bad_upstream
+  | _status :: rest ->
+      List.iter
+        (fun l0 ->
+           let line =
+             let n = String.length l0 in
+             if n > 0 && l0.[n - 1] = '\r'
+             then String.sub l0 0 (n - 1) else l0
+           in
+           if line <> "" then
+             match String.index_opt line ':' with
+             | Some ci when ci > 0 -> ()
+             | _ -> raise Http_bad_upstream)
+        rest
+
+let http_content_length hdrs =
+  let vals =
+    List.filter_map
+      (fun (k, v) ->
+         if String.lowercase_ascii k = "content-length"
+         then Some (trim_ws_t v) else None)
+      hdrs
+  in
+  match vals with
+  | [] -> None
+  | first :: rest ->
+      let parse v =
+        if v = "" then raise Http_bad_upstream;
+        String.iter
+          (fun c ->
+             if c < '0' || c > '9' then raise Http_bad_upstream)
+          v;
+        (try int_of_string v with _ -> raise Http_bad_upstream)
+      in
+      let n = parse first in
+      List.iter (fun v -> if parse v <> n then raise Http_bad_upstream) rest;
+      Some n
+
+let http_is_chunked hdrs =
+  match http_lookup_header hdrs "transfer-encoding" with
+  | None -> false
+  | Some v ->
+      let toks =
+        String.split_on_char ',' (String.lowercase_ascii v)
+        |> List.map trim_ws_t
+      in
+      (match List.rev toks with
+       | "chunked" :: _ -> true
+       | _ -> raise Http_bad_upstream)
 
 let http_do_request_once req =
   match http_parse_url req.hr_url with
@@ -6583,43 +6694,80 @@ let http_do_request_once req =
         ^ Printf.sprintf "Content-Length: %d\r\nConnection: close\r\n\r\n" (String.length body)
         ^ body
       in
+      if !(req.hr_timeout_ms) > 0 then begin
+        let secs = float_of_int !(req.hr_timeout_ms) /. 1000.0 in
+        Unix.setsockopt_float fd Unix.SO_RCVTIMEO secs;
+        Unix.setsockopt_float fd Unix.SO_SNDTIMEO secs
+      end;
       http_send_all fd req_txt;
-      let (all, body_off) = http_read_until_headers fd in
-      let hdr_text = String.sub all 0 (body_off - 4) in
-      let lines = String.split_on_char '\n' hdr_text in
-      let status_line = match lines with [] -> "" | h :: _ -> h in
-      let status =
-        match String.split_on_char ' ' status_line with
-        | _ :: code :: _ -> (try int_of_string code with _ -> 0)
-        | _ -> 0
-      in
-      let hdrs = http_header_list hdr_text in
-      let chunked =
-        match http_lookup_header hdrs "transfer-encoding" with
-        | Some v -> String.contains (String.lowercase_ascii v) 'c'
-        | None -> false
-      in
-      let clen =
-        match (chunked, http_lookup_header hdrs "content-length") with
-        | false, Some v -> (try int_of_string (trim_ws_t v) with _ -> 0)
-        | _ -> 0
-      in
-      let body =
-        if chunked || clen > 0 then http_read_body fd all body_off clen chunked
-        else begin
-          (* connection-close delimited: read to EOF *)
-          let acc = ref all in
-          let more = ref true in
-          while !more do
-            let c = http_recv_chunk fd in
-            if c = "" then more := false else acc := !acc ^ c
-          done;
-          String.sub !acc body_off (String.length !acc - body_off)
+      (* Skip interim 1xx heads (except 101); validate every head.
+         Bytes already buffered past an interim head are the start
+         of the next head, so re-scan from there before recv. *)
+      let pending = ref "" in
+      let rec read_head () =
+        let hdr_end = find_sub !pending "\r\n\r\n" 0 in
+        if hdr_end >= 0 then begin
+          let all = !pending in
+          pending := "";
+          (all, hdr_end + 4)
+        end else begin
+          let chunk = http_recv_chunk fd in
+          if chunk = "" then raise End_of_file;
+          pending := !pending ^ chunk;
+          read_head ()
         end
       in
+      let rec read_response () =
+        let (all, body_off) = read_head () in
+        let hdr_text = String.sub all 0 (body_off - 4) in
+        let lines = String.split_on_char '\n' hdr_text in
+        let status_line = match lines with [] -> "" | h :: _ -> h in
+        let status = http_validate_status_line status_line in
+        http_validate_headers hdr_text;
+        let hdrs = http_header_list hdr_text in
+        if status >= 100 && status < 200 && status <> 101 then begin
+          pending :=
+            String.sub all body_off (String.length all - body_off);
+          read_response ()
+        end else begin
+          let chunked = http_is_chunked hdrs in
+          let clen_opt = http_content_length hdrs in
+          let no_body =
+            req.hr_method = 5 (* HEAD *) || status = 204
+            || status = 304
+          in
+          let body =
+            if no_body then ""
+            else if chunked then
+              http_read_body fd all body_off 0 true
+            else
+              (match clen_opt with
+               | Some clen ->
+                   if clen = 0 then ""
+                   else http_read_body fd all body_off clen false
+               | None ->
+                   (* connection-close delimited: read to EOF *)
+                   let acc = ref all in
+                   let more = ref true in
+                   while !more do
+                     let c = http_recv_chunk fd in
+                     if c = "" then more := false else acc := !acc ^ c
+                   done;
+                   String.sub !acc body_off
+                     (String.length !acc - body_off))
+          in
+          { hrp_status = status; hrp_body = body; hrp_headers = hdrs }
+        end
+      in
+      let resp = read_response () in
       Unix.close fd;
-      { hrp_status = status; hrp_body = body; hrp_headers = hdrs }
-       with e -> (try Unix.close fd with _ -> ()); raise e)
+      resp
+       with
+       | Unix.Unix_error
+           ((Unix.EAGAIN | Unix.EWOULDBLOCK), _, _) ->
+           (try Unix.close fd with _ -> ());
+           raise Http_timeout
+       | e -> (try Unix.close fd with _ -> ()); raise e)
 
 (* sci httpRequestExec retry wrapper (sa_http_client/exec.zig): up to
    5 retries (6 attempts) on 429/5xx and transient transport errors,
@@ -6644,6 +6792,7 @@ let http_do_request req =
     let idempotent = not (List.mem req.hr_method [ 2; 6; 9 ]) in
     let rec attempt n =
       match (try Ok (http_do_request_once req) with e -> Error e) with
+      | Error Http_bad_upstream -> raise Http_bad_upstream
       | Error e ->
           if idempotent && n < 5 then begin
             Unix.sleepf (float_of_int (1 lsl min n 4));
@@ -29007,7 +29156,7 @@ and call_builtin it name args =
             hr_headers = ref []; hr_body = ref "";
             hr_proxy = Hashtbl.find_opt it.http_clients client
                        |> Option.join;
-            hr_max = ref (16 * 1024 * 1024) };
+            hr_max = ref (16 * 1024 * 1024); hr_timeout_ms = ref 0 };
         mem_store it (need 4) U64 (VInt (Int64.of_int h));
         VInt 0L
       end
@@ -29103,7 +29252,7 @@ and call_builtin it name args =
             hr_body = ref "";
             hr_proxy = Hashtbl.find_opt it.http_clients client
                        |> Option.join;
-            hr_max = ref (16 * 1024 * 1024) };
+            hr_max = ref (16 * 1024 * 1024); hr_timeout_ms = ref 0 };
         mem_store it (need 7) U64 (VInt (Int64.of_int h));
         VInt 0L
       end
@@ -29423,7 +29572,7 @@ and call_builtin it name args =
               hr_body = ref "";
               hr_proxy =
                 Hashtbl.find_opt it.http_clients client |> Option.join;
-              hr_max = ref (16 * 1024 * 1024) };
+              hr_max = ref (16 * 1024 * 1024); hr_timeout_ms = ref 0 };
           mem_store it (need 4) U64 (VInt (Int64.of_int h));
           VInt 0L
         end
@@ -29479,7 +29628,11 @@ and call_builtin it name args =
            end)
   | "sa_http_client_req_set_timeout_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
-      if Hashtbl.mem it.http_reqs h then VInt 0L else VInt 5L
+      (match Hashtbl.find_opt it.http_reqs h with
+       | None -> VInt 5L
+       | Some req ->
+           req.hr_timeout_ms := Int64.to_int (to_int64 (need 1));
+           VInt 0L)
   | "sa_http_client_req_set_max_response_bytes_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_reqs h with
@@ -29510,7 +29663,7 @@ and call_builtin it name args =
                  mem_store it (need 1) U64 (VInt (Int64.of_int rh));
                  VInt 0L
                end
-             with _ -> VInt 6L)
+             with Http_timeout -> VInt 3L | _ -> VInt 6L)
       end
   | "sa_http_client_req_send_async_v2" ->
       if to_int64 (need 1) = 0L then VInt 5L
@@ -29530,7 +29683,7 @@ and call_builtin it name args =
                   Hashtbl.replace it.http_resps rh resp;
                   Some rh
                 end
-              with _ -> None
+              with Http_timeout -> Some (-3) | _ -> None
             in
             let op = !(it.next_handle) in
             incr it.next_handle;
@@ -29555,6 +29708,7 @@ and call_builtin it name args =
         mem_store it (need 1) U64 (VInt 0L);
         let h = Int64.to_int (to_int64 (need 0)) in
         match Hashtbl.find_opt it.http_async_ops h with
+        | Some (Some (-3)) -> VInt 3L
         | Some (Some rh) ->
             Hashtbl.replace it.http_async_ops h None;
             mem_store it (need 1) U64 (VInt (Int64.of_int rh));
@@ -29678,7 +29832,7 @@ and call_builtin it name args =
           { hr_method = 2; hr_url = url;
             hr_headers = ref !headers;
             hr_body = ref body; hr_proxy = None;
-            hr_max = ref (16 * 1024 * 1024) }
+            hr_max = ref (16 * 1024 * 1024); hr_timeout_ms = ref 0 }
         in
         let status, resp_body, failed =
           try
@@ -29779,7 +29933,7 @@ and call_builtin it name args =
           let req =
             { hr_method = 2; hr_url = url; hr_headers = ref !headers;
               hr_body = ref body; hr_proxy = None;
-              hr_max = ref (16 * 1024 * 1024) }
+              hr_max = ref (16 * 1024 * 1024); hr_timeout_ms = ref 0 }
           in
           let api_mode = to_int64 (need 6) in
           (try
@@ -30450,7 +30604,7 @@ and call_builtin it name args =
                let resp =
                  http_do_request
                    { hr_method = 1; hr_url = url; hr_headers = ref [];
-                     hr_body = ref ""; hr_proxy = None; hr_max = ref (16 * 1024 * 1024) }
+                     hr_body = ref ""; hr_proxy = None; hr_max = ref (16 * 1024 * 1024); hr_timeout_ms = ref 0 }
                in
                let body = resp.hrp_body in
                mem_store it (need 4) U64

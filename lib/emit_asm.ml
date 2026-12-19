@@ -24430,6 +24430,7 @@ sa_h_connclose:
 sa_h_te_chunked:
     .byte 84,114,97,110,115,102,101,114,45,69,110,99,111,100,105,110
     .byte 103,58,32,99,104,117,110,107,101,100,13,10
+sa_h_chunked: .ascii "chunked"
 sa_h_te:
     .byte 116,114,97,110,115,102,101,114,45,101,110,99,111,100,105,110
     .byte 103
@@ -24859,6 +24860,8 @@ sa_http_client_new_with_profile_proxy:
     mov [r10+rax*8], rbx
     lea r10, [rip + sa_hrq_max]
     mov qword ptr [r10+rax*8], 16777216
+    lea r10, [rip + sa_hrq_timeout]
+    mov qword ptr [r10+rax*8], 0
     mov rax, [rsp]
     mov [rax], r12
     mov [rax+8], r13
@@ -25058,6 +25061,10 @@ sa_http_client_req_free:
     mov rdi, qword ptr [rsp]
     lea rsi, [rsp+24]
     call .Lh_req_send_once
+    cmp eax, 3
+    je .Lh_retry_fail
+    cmp eax, 4
+    je .Lh_retry_fail
     test eax, eax
     jnz .Lh_retry_transport
     mov rcx, qword ptr [rsp+24]
@@ -25422,6 +25429,32 @@ sa_http_client_req_free:
     syscall
     test rax, rax
     js .Lh_send_failclose
+    mov rax, qword ptr [rsp]
+    lea rdx, [rip + sa_hrq_timeout]
+    mov rax, qword ptr [rdx+rax*8]
+    test rax, rax
+    jz .Lh_send_notimeout
+    xor edx, edx
+    mov rcx, 1000
+    div rcx
+    mov qword ptr [rsp+184], rax
+    imul rdx, rdx, 1000
+    mov qword ptr [rsp+192], rdx
+    mov rdi, qword ptr [rsp+16]
+    mov esi, 1
+    mov edx, 20
+    lea r10, [rsp+184]
+    mov r8d, 16
+    mov eax, 54
+    syscall
+    mov rdi, qword ptr [rsp+16]
+    mov esi, 1
+    mov edx, 21
+    lea r10, [rsp+184]
+    mov r8d, 16
+    mov eax, 54
+    syscall
+.Lh_send_notimeout:
     mov r8, 32768
     call .Lh_alloc_raw
     test rax, rax
@@ -25676,15 +25709,51 @@ sa_http_client_req_free:
     mov [rsp+24], rax
     mov qword ptr [rsp+32], 0
     mov qword ptr [rsp+40], -1
+    mov qword ptr [rsp+48], 0
     mov qword ptr [rsp+56], -1
     mov qword ptr [rsp+64], 0
+    mov qword ptr [rsp+176], 262144
 .Lh_recv_loop:
+    cmp qword ptr [rsp+40], -1
+    jne .Lh_recv_havehdr
+    cmp qword ptr [rsp+32], 0
+    je .Lh_recv_more
+    mov rsi, r12
+    mov rcx, [rsp+32]
+    lea rdx, [rip + sa_h_crlfcrlf]
+    mov r8, 4
+    call .Lh_find_sub
+    cmp rax, -1
+    je .Lh_recv_more
+    add rax, 4
+    mov [rsp+40], rax
+    jmp .Lh_recv_parsehdr
+.Lh_recv_more:
     mov rax, [rsp+32]
-    cmp rax, 253952
-    jae .Lh_recv_done
+    cmp rax, [rsp+176]
+    jb .Lh_recv_room
+    cmp qword ptr [rsp+176], 67108864
+    jae .Lh_send_badclose
+    mov r8, [rsp+176]
+    shl r8, 1
+    mov [rsp+200], r8
+    call .Lh_alloc_raw
+    test rax, rax
+    jz .Lh_send_failclose
+    mov rdi, rax
+    mov rsi, r12
+    mov rcx, [rsp+32]
+    mov r12, rax
+    mov [rsp+24], rax
+    cld
+    rep movsb
+    mov rax, [rsp+200]
+    mov [rsp+176], rax
+    jmp .Lh_recv_loop
+.Lh_recv_room:
     mov rdi, [rsp+16]
     lea rsi, [r12+rax]
-    mov rdx, 262144
+    mov rdx, [rsp+176]
     sub rdx, rax
     cmp rdx, 8192
     jbe .Lh_recv_go
@@ -25696,19 +25765,83 @@ sa_http_client_req_free:
     mov eax, 45
     syscall
     test rax, rax
-    jle .Lh_recv_eof
+    jz .Lh_recv_eof
+    js .Lh_recv_err
     add [rsp+32], rax
-    cmp qword ptr [rsp+40], -1
-    jne .Lh_recv_havehdr
-    mov rsi, r12
-    mov rcx, [rsp+32]
-    lea rdx, [rip + sa_h_crlfcrlf]
-    mov r8, 4
-    call .Lh_find_sub
-    cmp rax, -1
+    jmp .Lh_recv_loop
+.Lh_recv_err:
+    cmp rax, -4
     je .Lh_recv_loop
-    add rax, 4
-    mov [rsp+40], rax
+    cmp rax, -11
+    je .Lh_send_timeoutclose
+    cmp rax, -110
+    je .Lh_send_timeoutclose
+    jmp .Lh_recv_eof
+.Lh_recv_parsehdr:
+    cmp qword ptr [rsp+40], 16
+    jb .Lh_send_badclose
+    cmp dword ptr [r12], 0x50545448
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+4], 47
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+5], 49
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+6], 46
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+7], 48
+    je .Lh_status_verok
+    cmp byte ptr [r12+7], 49
+    jne .Lh_send_badclose
+.Lh_status_verok:
+    cmp byte ptr [r12+8], 32
+    jne .Lh_send_badclose
+    xor eax, eax
+    movzx ecx, byte ptr [r12+9]
+    sub ecx, 48
+    cmp ecx, 9
+    ja .Lh_send_badclose
+    imul rax, rcx, 100
+    movzx ecx, byte ptr [r12+10]
+    sub ecx, 48
+    cmp ecx, 9
+    ja .Lh_send_badclose
+    imul rcx, rcx, 10
+    add rax, rcx
+    movzx ecx, byte ptr [r12+11]
+    sub ecx, 48
+    cmp ecx, 9
+    ja .Lh_send_badclose
+    add rax, rcx
+    cmp rax, 100
+    jb .Lh_send_badclose
+    cmp rax, 599
+    ja .Lh_send_badclose
+    cmp byte ptr [r12+12], 32
+    je .Lh_status_ok
+    cmp byte ptr [r12+12], 9
+    je .Lh_status_ok
+    cmp byte ptr [r12+12], 13
+    jne .Lh_send_badclose
+.Lh_status_ok:
+    mov [rsp+48], rax
+    cmp rax, 200
+    jae .Lh_recv_cl
+    cmp rax, 101
+    je .Lh_recv_cl
+    mov rcx, [rsp+32]
+    sub rcx, [rsp+40]
+    mov [rsp+32], rcx
+    mov rsi, r12
+    add rsi, [rsp+40]
+    mov rdi, r12
+    cld
+    rep movsb
+    mov qword ptr [rsp+40], -1
+    mov qword ptr [rsp+48], 0
+    mov qword ptr [rsp+56], -1
+    mov qword ptr [rsp+64], 0
+    jmp .Lh_recv_loop
+.Lh_recv_cl:
     mov rsi, r12
     mov rcx, [rsp+40]
     sub rcx, 4
@@ -25717,6 +25850,27 @@ sa_http_client_req_free:
     call .Lh_header_value
     cmp rax, -1
     je .Lh_recv_cldone
+    xor ecx, ecx
+    xor edx, edx
+.Lh_cl_scan:
+    cmp rcx, r9
+    jae .Lh_cl_scandone
+    movzx esi, byte ptr [rax+rcx]
+    cmp esi, 32
+    je .Lh_cl_next
+    cmp esi, 9
+    je .Lh_cl_next
+    cmp esi, 48
+    jb .Lh_send_badclose
+    cmp esi, 57
+    ja .Lh_send_badclose
+    inc rdx
+.Lh_cl_next:
+    inc rcx
+    jmp .Lh_cl_scan
+.Lh_cl_scandone:
+    test rdx, rdx
+    jz .Lh_send_badclose
     mov rsi, rax
     mov rcx, r9
     call .Lh_atoi
@@ -25730,61 +25884,102 @@ sa_http_client_req_free:
     call .Lh_header_value
     cmp rax, -1
     je .Lh_recv_havehdr
-    xor ecx, ecx
-.Lh_recv_tescan:
-    cmp rcx, r9
-    jae .Lh_recv_havehdr
-    movzx edx, byte ptr [rax+rcx]
-    cmp dl, 99
+    cmp r9, 7
+    jb .Lh_send_badclose
+    lea rcx, [rax+r9-7]
+    lea rdx, [rip + sa_h_chunked]
+    xor esi, esi
+.Lh_te_cmp:
+    cmp rsi, 7
+    jae .Lh_te_cmpdone
+    movzx edi, byte ptr [rcx+rsi]
+    cmp edi, 65
+    jb .Lh_te_cmp2
+    cmp edi, 90
+    ja .Lh_te_cmp2
+    add edi, 32
+.Lh_te_cmp2:
+    cmp dil, byte ptr [rdx+rsi]
+    jne .Lh_send_badclose
+    inc rsi
+    jmp .Lh_te_cmp
+.Lh_te_cmpdone:
+    cmp r9, 7
     je .Lh_recv_ischunked
-    cmp dl, 67
+    movzx ecx, byte ptr [rax+r9-8]
+    cmp ecx, 44
     je .Lh_recv_ischunked
-    inc rcx
-    jmp .Lh_recv_tescan
+    cmp ecx, 32
+    je .Lh_recv_ischunked
+    cmp ecx, 9
+    jne .Lh_send_badclose
 .Lh_recv_ischunked:
     mov qword ptr [rsp+64], 1
 .Lh_recv_havehdr:
+    cmp qword ptr [rsp+136], 5
+    je .Lh_recv_done
+    cmp qword ptr [rsp+48], 204
+    je .Lh_recv_done
+    cmp qword ptr [rsp+48], 304
+    je .Lh_recv_done
     cmp qword ptr [rsp+64], 0
     jne .Lh_recv_checkchunked
     cmp qword ptr [rsp+56], -1
-    je .Lh_recv_loop
+    je .Lh_recv_more
     mov rax, [rsp+32]
     sub rax, [rsp+40]
     cmp rax, [rsp+56]
-    jb .Lh_recv_loop
+    jb .Lh_recv_more
     jmp .Lh_recv_done
 .Lh_recv_eof:
     cmp qword ptr [rsp+40], -1
     je .Lh_send_failclose
+    cmp qword ptr [rsp+136], 5
+    je .Lh_recv_done
+    cmp qword ptr [rsp+48], 204
+    je .Lh_recv_done
+    cmp qword ptr [rsp+48], 304
+    je .Lh_recv_done
+    cmp qword ptr [rsp+64], 0
+    jne .Lh_send_badclose
+    cmp qword ptr [rsp+56], -1
+    je .Lh_recv_done
+    mov rax, [rsp+32]
+    sub rax, [rsp+40]
+    cmp rax, [rsp+56]
+    jb .Lh_send_badclose
     jmp .Lh_recv_done
 .Lh_recv_checkchunked:
     mov r8, [rsp+40]
 .Lh_cc_loop:
     cmp r8, [rsp+32]
-    jae .Lh_recv_loop
+    jae .Lh_recv_more
     mov r10, r8
     xor r9, r9
+    xor r11, r11
 .Lh_cc_hex:
     cmp r10, [rsp+32]
-    jae .Lh_recv_loop
+    jae .Lh_recv_more
     movzx eax, byte ptr [r12+r10]
     cmp al, 13
     je .Lh_cc_sizedone
+    cmp al, 59
+    je .Lh_cc_ext
     cmp al, 48
-    jb .Lh_recv_loop
+    jb .Lh_send_badclose
     cmp al, 57
     jbe .Lh_cc_digit
     cmp al, 97
     jb .Lh_cc_upchk
     cmp al, 102
-    ja .Lh_recv_loop
+    ja .Lh_send_badclose
     sub eax, 87
     jmp .Lh_cc_acc
 .Lh_cc_upchk:
     cmp al, 65
-    jb .Lh_recv_loop
+    jb .Lh_send_badclose
     cmp al, 70
-    ja .Lh_recv_loop
+    ja .Lh_send_badclose
     sub eax, 55
     jmp .Lh_cc_acc
 .Lh_cc_digit:
@@ -25792,40 +25987,84 @@ sa_http_client_req_free:
 .Lh_cc_acc:
     imul r9, r9, 16
     add r9, rax
+    inc r11
     inc r10
     jmp .Lh_cc_hex
+.Lh_cc_ext:
+    test r11, r11
+    jz .Lh_send_badclose
+.Lh_cc_extscan:
+    cmp r10, [rsp+32]
+    jae .Lh_recv_more
+    cmp byte ptr [r12+r10], 13
+    je .Lh_cc_sizedone
+    inc r10
+    jmp .Lh_cc_extscan
 .Lh_cc_sizedone:
+    test r11, r11
+    jz .Lh_send_badclose
+    lea rax, [r10+1]
+    cmp rax, [rsp+32]
+    jae .Lh_recv_more
+    cmp byte ptr [r12+r10+1], 10
+    jne .Lh_send_badclose
     test r9, r9
-    jz .Lh_recv_done
+    jnz .Lh_cc_data
+    lea r8, [r10+2]
+.Lh_cc_trailer:
+    lea rax, [r8+1]
+    cmp rax, [rsp+32]
+    jae .Lh_recv_more
+    cmp byte ptr [r12+r8], 13
+    jne .Lh_cc_trailerscan
+    cmp byte ptr [r12+r8+1], 10
+    je .Lh_recv_done
+    jmp .Lh_send_badclose
+.Lh_cc_trailerscan:
+    cmp r8, [rsp+32]
+    jae .Lh_recv_more
+    cmp byte ptr [r12+r8], 13
+    je .Lh_cc_trailerline
+    inc r8
+    jmp .Lh_cc_trailerscan
+.Lh_cc_trailerline:
+    lea rax, [r8+1]
+    cmp rax, [rsp+32]
+    jae .Lh_recv_more
+    cmp byte ptr [r12+r8+1], 10
+    jne .Lh_send_badclose
+    lea r8, [r8+2]
+    jmp .Lh_cc_trailer
+.Lh_cc_data:
     mov rax, r10
     add rax, 4
     add rax, r9
     cmp rax, [rsp+32]
-    ja .Lh_recv_loop
+    ja .Lh_recv_more
+    lea rcx, [r10+2]
+    add rcx, r9
+    cmp byte ptr [r12+rcx], 13
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+rcx+1], 10
+    jne .Lh_send_badclose
     mov r8, rax
     jmp .Lh_cc_loop
 .Lh_recv_done:
     cmp qword ptr [rsp+40], -1
     je .Lh_send_failclose
-    xor r8, r8
-.Lh_status_scan:
-    cmp r8, [rsp+32]
-    jae .Lh_status_done
-    cmp byte ptr [r12+r8], 32
-    je .Lh_status_found
-    inc r8
-    jmp .Lh_status_scan
-.Lh_status_found:
-    lea rsi, [r12+r8]
-    inc rsi
-    mov rcx, [rsp+32]
-    sub rcx, r8
-    call .Lh_atoi
-    mov [rsp+48], rax
-.Lh_status_done:
     mov r13, [rsp+40]
     mov r14, [rsp+32]
     sub r14, r13
+    cmp qword ptr [rsp+136], 5
+    je .Lh_body_none
+    cmp qword ptr [rsp+48], 204
+    je .Lh_body_none
+    cmp qword ptr [rsp+48], 304
+    jne .Lh_body_framed
+.Lh_body_none:
+    xor r14, r14
+    jmp .Lh_body_store
+.Lh_body_framed:
     cmp qword ptr [rsp+64], 0
     je .Lh_body_cl
     mov r8, r13
@@ -25833,23 +26072,30 @@ sa_http_client_req_free:
 .Lh_dec_loop:
     mov r10, r8
     xor r9, r9
+    xor r11, r11
 .Lh_dec_hex:
+    cmp r10, [rsp+32]
+    jae .Lh_send_badclose
     movzx eax, byte ptr [r12+r10]
     cmp al, 13
     je .Lh_dec_sizedone
+    cmp al, 59
+    je .Lh_dec_ext
     cmp al, 48
-    jb .Lh_dec_fail
+    jb .Lh_send_badclose
     cmp al, 57
     jbe .Lh_dec_digit
     cmp al, 97
     jb .Lh_dec_upchk
     cmp al, 102
-    ja .Lh_dec_fail
+    ja .Lh_send_badclose
     sub eax, 87
     jmp .Lh_dec_acc
 .Lh_dec_upchk:
+    cmp al, 65
+    jb .Lh_send_badclose
     cmp al, 70
-    ja .Lh_dec_fail
+    ja .Lh_send_badclose
     sub eax, 55
     jmp .Lh_dec_acc
 .Lh_dec_digit:
@@ -25857,11 +26103,39 @@ sa_http_client_req_free:
 .Lh_dec_acc:
     imul r9, r9, 16
     add r9, rax
+    inc r11
     inc r10
     jmp .Lh_dec_hex
+.Lh_dec_ext:
+    test r11, r11
+    jz .Lh_send_badclose
+.Lh_dec_extscan:
+    cmp r10, [rsp+32]
+    jae .Lh_send_badclose
+    cmp byte ptr [r12+r10], 13
+    je .Lh_dec_sizedone
+    inc r10
+    jmp .Lh_dec_extscan
 .Lh_dec_sizedone:
+    test r11, r11
+    jz .Lh_send_badclose
+    lea rax, [r10+1]
+    cmp rax, [rsp+32]
+    jae .Lh_send_badclose
+    cmp byte ptr [r12+r10+1], 10
+    jne .Lh_send_badclose
     test r9, r9
     jz .Lh_dec_done
+    lea rax, [r10+4]
+    add rax, r9
+    cmp rax, [rsp+32]
+    ja .Lh_send_badclose
+    lea rcx, [r10+2]
+    add rcx, r9
+    cmp byte ptr [r12+rcx], 13
+    jne .Lh_send_badclose
+    cmp byte ptr [r12+rcx+1], 10
+    jne .Lh_send_badclose
     lea rsi, [r12+r10]
     add rsi, 2
     lea rdi, [r12+r15]
@@ -25879,18 +26153,10 @@ sa_http_client_req_free:
     mov r14, r15
     sub r14, r13
     jmp .Lh_body_store
-.Lh_dec_fail:
-    mov r14, 0
-    jmp .Lh_body_store
 .Lh_body_cl:
     cmp qword ptr [rsp+56], -1
     je .Lh_body_store
-    mov rax, [rsp+56]
-    cmp rax, r14
-    jbe .Lh_body_uselen
-    mov rax, r14
-.Lh_body_uselen:
-    mov r14, rax
+    mov r14, [rsp+56]
 .Lh_body_store:
     mov rax, [rip + sa_hp_next]
     inc rax
@@ -25923,6 +26189,36 @@ sa_http_client_req_free:
     syscall
 .Lh_send_ok0:
     xor eax, eax
+    add rsp, 320
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lh_send_timeoutclose:
+    mov rdi, [rsp+16]
+    cmp rdi, 0
+    jl .Lh_send_timeout2
+    mov eax, 3
+    syscall
+.Lh_send_timeout2:
+    mov eax, 3
+    add rsp, 320
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lh_send_badclose:
+    mov rdi, [rsp+16]
+    cmp rdi, 0
+    jl .Lh_send_bad2
+    mov eax, 3
+    syscall
+.Lh_send_bad2:
+    mov eax, 4
     add rsp, 320
     pop r15
     pop r14
@@ -27978,7 +28274,12 @@ sa_st_call_post:
     jmp .Lh_as_store
 .Lh_as_noresp:
     mov qword ptr [rdx], 0
+    cmp r12d, 3
+    je .Lh_as_timeout
     mov qword ptr [rdx+8], 1
+    jmp .Lh_as_store
+.Lh_as_timeout:
+    mov qword ptr [rdx+8], 4
 .Lh_as_store:
     mov rcx, qword ptr [rsp+8]
     mov qword ptr [rcx], rax
@@ -29436,11 +29737,14 @@ sa_http_client_req_set_timeout_v2:
     mov rcx, rdi
     dec rcx
     and ecx, 31
+    mov rdx, rcx
     shl rcx, 6
     lea rax, [rip + sa_http_reqs]
     add rax, rcx
     cmp qword ptr [rax+56], 0
     je .Lh_v2_invalid
+    lea rax, [rip + sa_hrq_timeout]
+    mov qword ptr [rax+rdx*8], rsi
     xor eax, eax
     ret
 sa_http_client_req_set_max_response_bytes_v2:
@@ -29470,6 +29774,8 @@ sa_http_client_req_send_v2:
     mov rbx, rdi
     mov r12, rsi
     call .Lh_req_send_once
+    cmp eax, 3
+    je .Lh_v2s_timeout
     test eax, eax
     jnz .Lh_v2s_io
     mov rcx, rbx
@@ -29492,6 +29798,9 @@ sa_http_client_req_send_v2:
     jmp .Lh_v2s_out
 .Lh_v2s_toolarge:
     mov eax, 4
+    jmp .Lh_v2s_out
+.Lh_v2s_timeout:
+    mov eax, 3
     jmp .Lh_v2s_out
 .Lh_v2s_io:
     mov eax, 6
@@ -29575,7 +29884,13 @@ sa_http_client_async_take_response_v2:
     add rax, rcx
     cmp qword ptr [rax+8], 0
     je .Lh_v2t_invalid
+    cmp qword ptr [rax+8], 4
+    je .Lh_v2t_timeout
     mov eax, 6
+    pop rbx
+    ret
+.Lh_v2t_timeout:
+    mov eax, 3
     pop rbx
     ret
 .Lh_v2t_invalid:
@@ -136289,6 +136604,7 @@ sa_hc_proxy_ptr: .skip 256
 sa_hc_proxy_len: .skip 256
 sa_hrq_client: .skip 256
 sa_hrq_max: .skip 256
+sa_hrq_timeout: .skip 256
 sa_http_reqs: .skip 2048
 sa_http_resps: .skip 2048
 sa_h_sse_retry: .skip 8
