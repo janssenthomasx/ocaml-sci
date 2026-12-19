@@ -73834,8 +73834,11 @@ sa_net_unix_addr_abstract_len sa_net_unix_addr_free|}
      controlling terminal on 0/1/2, execvp, exit 127 on exec
      failure.  sci's saStdPolicyAllowsRun check has no
      equivalent in ocaml-sci process spawn, so none is applied.
-     Stack-bounded argv staging: >256 entries or >7936 bytes
-     per string reports ERR_NOMEM (5) instead of heap alloc. *)
+     Argv staging is an mmap sized from the actual vector (like
+     sa_unix_execve), freed by the parent after fork: up to 4096
+     entries, 1MiB per string, 4MiB total; beyond that reports
+     ERR_NOMEM (5).  A fixed ~7.9KB stack staging rejected
+     ordinary parameter+environment payloads (komodo 67702). *)
   if exists_undef {|sa_pty_spawn sa_pty_spawn_cwd sa_pty_read sa_pty_write sa_pty_poll
 sa_pty_resize sa_pty_winsize sa_pty_pid sa_pty_master_fd sa_pty_kill
 sa_pty_try_wait sa_pty_close|}
@@ -73978,8 +73981,8 @@ sa_pty_try_wait sa_pty_close|}
        192 cwd_len, 200 staged cwd ptr. *)
     if declared "sa_pty_spawn" && not (defined "sa_pty_spawn") then begin
       e {|sa_pty_spawn:
-    sub rsp, 12288
-    mov rax, [rsp+12296]
+    sub rsp, 512
+    mov rax, [rsp+520]
     mov [rsp+48], rax
     mov qword ptr [rsp+184], 0
     mov qword ptr [rsp+192], 0|};
@@ -73987,15 +73990,17 @@ sa_pty_try_wait sa_pty_close|}
     end;
     if declared "sa_pty_spawn_cwd" && not (defined "sa_pty_spawn_cwd") then begin
       e {|sa_pty_spawn_cwd:
-    sub rsp, 12288
-    mov rax, [rsp+12312]
+    sub rsp, 512
+    mov rax, [rsp+536]
     mov [rsp+48], rax
-    mov rax, [rsp+12296]
+    mov rax, [rsp+520]
     mov [rsp+184], rax
-    mov rax, [rsp+12304]
+    mov rax, [rsp+528]
     mov [rsp+192], rax|}
     end;
     e {|.Lpty_sp_store:
+    mov qword ptr [rsp+216], 0
+    mov qword ptr [rsp+224], 0
     mov rax, [rsp+48]
     mov qword ptr [rsp+200], 0
     mov [rsp], rdi
@@ -74021,9 +74026,24 @@ sa_pty_try_wait sa_pty_close|}
     je .Lpty_sp_cwdok
     cmp qword ptr [rsp+184], 0
     je .Lpty_sp_bad1
-    cmp qword ptr [rsp+192], 7936
+    cmp qword ptr [rsp+192], 1048576
     ja .Lpty_sp_nomem
 .Lpty_sp_cwdok:
+    cmp qword ptr [rsp+24], 4096
+    ja .Lpty_sp_nomem
+    cmp qword ptr [rsp+8], 1048576
+    ja .Lpty_sp_nomem
+    mov rax, [rsp+24]
+    inc rax
+    shl rax, 3
+    add rax, [rsp+8]
+    inc rax
+    cmp qword ptr [rsp+192], 0
+    je .Lpty_sp_total0
+    add rax, [rsp+192]
+    inc rax
+.Lpty_sp_total0:
+    mov [rsp+208], rax
     xor r8d, r8d
 .Lpty_sp_vloop:
     cmp r8, [rsp+24]
@@ -74033,21 +74053,42 @@ sa_pty_try_wait sa_pty_close|}
     shl rcx, 4
     cmp qword ptr [rax+rcx], 0
     je .Lpty_sp_bad1
+    mov rdx, [rax+rcx+8]
+    cmp rdx, 1048576
+    ja .Lpty_sp_nomem
+    lea rdx, [rdx+1]
+    add [rsp+208], rdx
+    cmp qword ptr [rsp+208], 4194304
+    ja .Lpty_sp_nomem
     inc r8
     jmp .Lpty_sp_vloop
 .Lpty_sp_vdone:
-    cmp qword ptr [rsp+24], 256
-    ja .Lpty_sp_nomem
-    cmp qword ptr [rsp+8], 7936
-    ja .Lpty_sp_nomem
-    lea rax, [rsp+256]
+    mov rsi, [rsp+208]
+    add rsi, 4095
+    and rsi, -4096
+    mov [rsp+224], rsi
+    xor edi, edi
+    mov edx, 3
+    mov r10d, 34
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    cmp rax, 0
+    jl .Lpty_sp_nomem
+    mov [rsp+216], rax
+    add rax, [rsp+208]
+    mov [rsp+232], rax
+    mov rax, [rsp+24]
+    inc rax
+    shl rax, 3
+    add rax, [rsp+216]
     mov [rsp+80], rax
     mov [rsp+88], rax
     mov rax, [rsp+80]
     add rax, [rsp+8]
     inc rax
-    lea rcx, [rsp+8192]
-    cmp rax, rcx
+    cmp rax, [rsp+232]
     ja .Lpty_sp_nomem
     mov rsi, [rsp]
     mov rdi, [rsp+80]
@@ -74066,14 +74107,13 @@ sa_pty_try_wait sa_pty_close|}
     shl rcx, 4
     mov rsi, [rax+rcx]
     mov rdx, [rax+rcx+8]
-    cmp rdx, 7936
+    cmp rdx, 1048576
     ja .Lpty_sp_nomem
     mov rax, [rsp+80]
     lea rcx, [rax+rdx+1]
-    lea r9, [rsp+8192]
-    cmp rcx, r9
+    cmp rcx, [rsp+232]
     ja .Lpty_sp_nomem
-    lea rax, [rsp+8192]
+    mov rax, [rsp+216]
     mov rcx, [rsp+80]
     mov [rax+r8*8], rcx
     mov rdi, rcx
@@ -74086,7 +74126,7 @@ sa_pty_try_wait sa_pty_close|}
     inc r8
     jmp .Lpty_sp_aloop
 .Lpty_sp_adone:
-    lea rax, [rsp+8192]
+    mov rax, [rsp+216]
     mov rcx, [rsp+24]
     mov qword ptr [rax+rcx*8], 0
     cmp qword ptr [rsp+192], 0
@@ -74095,8 +74135,7 @@ sa_pty_try_wait sa_pty_close|}
     mov [rsp+200], rax
     add rax, [rsp+192]
     inc rax
-    lea rcx, [rsp+8192]
-    cmp rax, rcx
+    cmp rax, [rsp+232]
     ja .Lpty_sp_nomem
     mov rsi, [rsp+184]
     mov rdi, [rsp+200]
@@ -74188,6 +74227,11 @@ sa_pty_try_wait sa_pty_close|}
     mov rdi, [rsp+64]
     mov eax, 3
     syscall
+    mov rdi, [rsp+216]
+    mov rsi, [rsp+224]
+    mov eax, 11
+    syscall
+    mov qword ptr [rsp+216], 0
     xor r8d, r8d
 .Lpty_sp_slot:
     cmp r8, 64
@@ -74212,8 +74256,7 @@ sa_pty_try_wait sa_pty_close|}
     mov rax, [rsp+48]
     mov [rax], rcx
     xor eax, eax
-    add rsp, 12288
-    ret
+    jmp .Lpty_sp_exit
 .Lpty_sp_child:|};
     emit_sigpipe_disposition 0;
     e {|    mov rdi, [rsp+56]
@@ -74253,7 +74296,7 @@ sa_pty_try_wait sa_pty_close|}
     jl .Lpty_sp_child127
 .Lpty_sp_exec:
     mov rdi, [rsp+88]
-    lea rsi, [rsp+8192]
+    mov rsi, [rsp+216]
     mov rdx, [rip + sa_envp]
     call .Lpty_execvp
 .Lpty_sp_child127:
@@ -74266,8 +74309,7 @@ sa_pty_try_wait sa_pty_close|}
     mov eax, 3
     syscall
     mov eax, 5
-    add rsp, 12288
-    ret
+    jmp .Lpty_sp_exit
 .Lpty_sp_io_close2:
     mov rdi, [rsp+64]
     mov eax, 3
@@ -74278,15 +74320,23 @@ sa_pty_try_wait sa_pty_close|}
     syscall
 .Lpty_sp_io:
     mov eax, 6
-    add rsp, 12288
-    ret
+    jmp .Lpty_sp_exit
 .Lpty_sp_nomem:
     mov eax, 5
-    add rsp, 12288
-    ret
+    jmp .Lpty_sp_exit
 .Lpty_sp_bad1:
     mov eax, 1
-    add rsp, 12288
+.Lpty_sp_exit:
+    mov [rsp+240], rax
+    cmp qword ptr [rsp+216], 0
+    je .Lpty_sp_exit_done
+    mov rdi, [rsp+216]
+    mov rsi, [rsp+224]
+    mov eax, 11
+    syscall
+.Lpty_sp_exit_done:
+    mov rax, [rsp+240]
+    add rsp, 512
     ret|};
   end;
   if declared "sa_pty_read" && not (defined "sa_pty_read") then begin
