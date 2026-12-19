@@ -1874,6 +1874,56 @@ baseline `unit21-s4bcand1-gates-*` and
 `unit21-s4bbase4-gates-*`, S4b-1 landing ruling
 muse 66186.
 
+## Unit 21 S4b-3 \u2014 Vec deep release (this commit)
+
+On the merged head (`1e6792f`, bear `26feb8c3`), S4b-3
+closes the dropplan deep-release slice opened by the
+S4b-1 Arm F TRIAGE (`test_unit_def_dropplan_vec_scalar_struct`).
+Root cause: Vec elements are inline in the buffer (no
+per-element box), but no release path had a Vec branch,
+so a Vec binding never freed its buffer at death;
+`vec_push` growth and Vec assignment also dropped the
+old buffer. The fix, in `lib/sla/sla_lower.ml` only:
+
+- `release_at` gains a Vec deep release: each element's
+  owned interior (Box/Vec fields of struct elements,
+  nested Vecs) is released element-wise, then the
+  buffer itself; the 24B home is frame storage and is
+  not freed. Scalar/String/slice elements keep the
+  existing no-release caliber.
+- `release_owned_locals` and `release_overwritten`
+  route through it, covering block exit, return, try
+  error edges and field overwrite.
+- Vec assignment releases the overwritten buffer before
+  copying (self-assignment skipped); `vec_push` growth
+  releases the old generation's already-copied Vec
+  interiors plus the old buffer, without freeing Box
+  blocks the byte copy shares with the new slots.
+
+Ownership caliber: Vec deep copies always allocate a
+fresh buffer (`vec_copy_into`/`deep_fixup`); moves,
+parameters and return/block-tail Vecs keep their
+existing exemptions. Residual limits (carried, not
+hidden): Vecs inside enum payloads are still not
+released (existing tag-dependency caliber), and
+Vec<String>/slice element heap buffers keep the
+existing no-release caliber.
+
+Five gates on htch-runtime (OCaml 4.14.1, dune 3.14.0)
+against the s4b3base baseline on the same head: build
+rc 0; test_sla 743/0; test_sci 658/1, the sole FAIL
+(fmt bytes_into) a subset of the baseline 645/2 FAIL
+set, cand-only failures 0; Arm F 1119 files with
+ledger changes 0 against baseline (the three TRIAGE
+rows, including the dropplan case's harness "no main"
+TRIAGE, are the baseline set unchanged); scan
+TESTFAIL 0.
+
+Evidence: `ocaml-sci-sla-59527-logs/unit21-s4b3clean-gates-{driver,build,test_sla,test_sci,armf,scan,ledger-diff}.*`,
+baseline `unit21-s4b3base-gates-*`,
+`unit21-s4b3-dropplan-recon-20261219.md`, verdict
+report sent 67234.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at

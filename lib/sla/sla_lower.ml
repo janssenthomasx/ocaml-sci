@@ -152,13 +152,16 @@ type ctx = {
   mutable in_return : bool;
   (* unit 19: loop frames, innermost first.  Each frame is
      (binding name -> register at loop entry, place-or-binding
-     key -> (consumption span, how)) for by-value consumptions
-     of pre-loop bindings inside the body; a key still present
-     at the end of the body (never reinitialised) is a
-     [LoopConditionalConsume]. *)
+     key -> (consumption span, how), environment at loop
+     entry) for by-value consumptions of pre-loop bindings
+     inside the body; a key still present at the end of the
+     body (never reinitialised) is a [LoopConditionalConsume].
+     The entry environment (unit 21 S4b-3) lets loop-exit
+     edges release exactly the locals the body declared. *)
   mutable loop_frames :
     ((string, string) Hashtbl.t
-     * (string, Sla_error.span * string) Hashtbl.t)
+     * (string, Sla_error.span * string) Hashtbl.t
+     * (string * (string * ty * bool)) list)
     list;
   mutable need_print_extern : bool;
   mutable need_str_eq_helper : bool;
@@ -186,6 +189,33 @@ type ctx = {
      Per function; cleared at each entry. *)
   raw_ptr_alloc_regs : (string, unit) Hashtbl.t;
   raw_ptr_owned : (string, unit) Hashtbl.t;
+  (* unit 21 S4b-3 route A: Vec buffer alloc-root tracking.
+     The machine layers free a [Release] only for a register
+     defined exactly once by a heap [Alloc] (F4 provenance),
+     so releasing a buffer pointer loaded out of a Vec home
+     is a machine no-op and the buffer leaks.  Route A keeps
+     the alloc-root register of every buffer generation a
+     home may hold: [vec_roots] maps a canonical home
+     address (see [addr_canon]) to its root registers in
+     index order, and the home's +24 word stores the index
+     of the generation currently in the home, so a release
+     site frees exactly the current root through an index
+     branch chain.  A root becomes untracked in the referee
+     once stored into the home, so releasing it on the
+     index branch is referee-legal, and the validated heap
+     free makes a stale-root release a no-op.  Homes with
+     no registered roots (parameters, call results, Box
+     payloads) keep the old load-and-release fallback.
+     Per function; cleared at each entry. *)
+  vec_roots : (string, string list) Hashtbl.t;
+  (* unit 21 S4b-3 route A: canonical address of a register
+     naming a Vec home or a Vec element slot, so the copy
+     site that allocated a buffer and the release site that
+     frees it agree on the home key even though each site
+     materialises its own [ptr_add]/load register.  Field
+     homes canonicalise to [base+off], buffer loads to
+     [B(base)], element slots to [B(base)+dyn]. *)
+  addr_canon : (string, string) Hashtbl.t;
   (* unit 21 S3b L3b1: modelled JSON handle registers.
      The sai surface carries JSON node handles as owned
      [u64] values (copyable integers), while sla user
@@ -314,6 +344,18 @@ type ctx = {
   (* type name -> type, for every generated deep-copy helper *)
   copy_helpers : (string, ty) Hashtbl.t;
   mutable copy_helper_order : string list;
+  (* unit 21 S4b-3: same expansion guard for deep release.
+     [release_at] recurses through Vec elements, so a
+     recursive type ([items: Vec<RNode>]) would expand
+     forever at codegen time; the inner release becomes a
+     call to a generated [__sla_release_<Type>] helper.
+     [release_dup_at] gets its own family. *)
+  mutable release_expanding : string list;
+  release_helpers : (string, ty) Hashtbl.t;
+  mutable release_helper_order : string list;
+  mutable reldup_expanding : string list;
+  reldup_helpers : (string, ty) Hashtbl.t;
+  mutable reldup_helper_order : string list;
   (* user macros (unit 21 S3a): name -> declaration, expanded
      inline at each call site by [lower_macro_call] *)
   macros : (string, macro_decl) Hashtbl.t;
@@ -640,7 +682,7 @@ let scalar_size_align span ty : int * int =
        if elem = Sa_types.Ptr then 8 else elem_stride elem)
   | Array_ty _ ->
       err span "internal: scalar_size_align on an aggregate-element array"
-  | Vec_ty _ -> (24, 8) (* unit 19: a Vec field is its 24-byte home *)
+  | Vec_ty _ -> (32, 8) (* unit 19: a Vec field is its home; unit 21 S4b-3 route A: 32 bytes, +24 holds the current buffer root index *)
   | Box_ty elem ->
       (* unit 21 S2a2: a Box field is its 8-byte alloc-base
          slot, like a raw ptr field *)
@@ -776,7 +818,7 @@ let build_layouts (prog : program) :
         (el.el_size, 8)
     | Vec_ty elem ->
         check_vec_field_elem span elem;
-        (24, 8)
+        (32, 8) (* unit 21 S4b-3 route A: 32-byte home, +24 root index *)
     | Box_ty elem ->
         (* unit 21 S2a2: a Box field is the 8-byte alloc-base
            slot; the payload needs validity, not a layout
@@ -2056,7 +2098,7 @@ and check_place_nav ctx span place =
 and loop_record_consume ctx env span key how =
   if not ctx.in_return then
     match ctx.loop_frames with
-    | (pre_regs, consumed) :: _ ->
+    | (pre_regs, consumed, _pre_env) :: _ ->
         let root = place_root key in
         (match
            ( Hashtbl.find_opt pre_regs root,
@@ -2076,7 +2118,7 @@ and clear_place ctx place =
   in
   List.iter (Hashtbl.remove ctx.place_moved) dead;
   List.iter
-    (fun (_, consumed) ->
+    (fun (_, consumed, _) ->
        let dead =
          Hashtbl.fold
            (fun k _ acc ->
@@ -2198,11 +2240,11 @@ and loop_frame_push ctx env =
        if not (Hashtbl.mem pre_regs name) then
          Hashtbl.replace pre_regs name reg)
     env;
-  ctx.loop_frames <- (pre_regs, Hashtbl.create 8) :: ctx.loop_frames
+  ctx.loop_frames <- (pre_regs, Hashtbl.create 8, env) :: ctx.loop_frames
 
 and loop_frame_pop ctx =
   match ctx.loop_frames with
-  | (_, consumed) :: rest ->
+  | (_, consumed, _pre_env) :: rest ->
       ctx.loop_frames <- rest;
       Hashtbl.iter
         (fun key (span, how) ->
@@ -4158,7 +4200,7 @@ let rec refcell_payload_size ctx span (elem : ty) : int =
   | Prim Sa_types.Ptr -> 16
   | Prim _ | Raw_ptr | Box_ty _ | Refcell_ty _ -> 8
   | Struct_ty _ | Enum_ty _ -> aggregate_size ctx span elem
-  | Vec_ty _ -> 24
+  | Vec_ty _ -> 32
   | Array_ty (e, n) -> n * array_elem_stride ctx span e
   | _ ->
       err span
@@ -4477,12 +4519,98 @@ and lower_deref ctx env ~expected (e : expr) (inner : expr)
    released with [!] or the referee leak checker traps.  A
    binding whose place was moved, a [&] borrow, and a binding
    whose value escapes as the block/return result are exempt. *)
+(* Unit 21 S4b-3 route A helpers: Vec buffer root tracking
+   (see the [vec_roots] field comment).  [vec_canon] is the
+   home key both the allocating site and the release site
+   compute; [vec_root_add] registers an alloc-root register
+   as a new generation of the home and returns its index
+   (the value stored at home+24 while that generation is
+   current); [vec_release_current_root] frees the current
+   generation through an index branch chain, or falls back
+   to releasing the loaded buffer pointer [buf] when the
+   home has no registered roots in this function. *)
+and vec_canon ctx r =
+  match Hashtbl.find_opt ctx.addr_canon r with
+  | Some c -> c
+  | None -> r
+
+and vec_root_add ctx home root =
+  let key = vec_canon ctx home in
+  let roots =
+    match Hashtbl.find_opt ctx.vec_roots key with
+    | Some rs -> rs
+    | None -> []
+  in
+  let rec find i = function
+    | [] -> None
+    | r :: rest -> if r = root then Some i else find (i + 1) rest
+  in
+  match find 0 roots with
+  | Some i -> i
+  | None ->
+      Hashtbl.replace ctx.vec_roots key (roots @ [ root ]);
+      List.length roots
+
+and vec_roots_of ctx home =
+  match Hashtbl.find_opt ctx.vec_roots (vec_canon ctx home) with
+  | Some rs -> rs
+  | None -> []
+
+and vec_store_root_idx ctx home idx =
+  emit ctx (Printf.sprintf "store %s+24, %d as u64" home idx)
+
+(* Free the root named by the home's +24 index, skipping
+   [except] (the root a grow just allocated, which is not
+   the generation being replaced).  With no registered
+   roots, release [buf] as before route A. *)
+and vec_release_current_root ctx home buf ~except =
+  (* Release the buffer currently in the home through a
+     fresh load used for nothing else.  F4 home-slot
+     provenance (release_prov) hands the slot's alloc-root
+     provenance to such a load when the home is a fresh
+     single-Alloc object whose +0 slot only ever stores
+     alloc roots, so this frees the current generation
+     whichever root allocated it.  The earlier index chain
+     over the root registers cannot work: grow roots are
+     allocated in sibling branches, and the referee traps
+     a release naming a register with no definition on the
+     current path (UnknownRegister), while joining the
+     branches first traps PhiStateConflict / the same
+     UnknownRegister on the not-yet-merged predecessor.
+     [buf] (a load the caller also derives pointers from)
+     never qualifies for provenance, hence the fresh load.
+     Homes whose slot does not qualify (parameters, escaped
+     homes) keep the pre-existing no-op release. *)
+  ignore (buf, except);
+  let fr = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = load %s+0 as ptr" fr home);
+  emit ctx (Printf.sprintf "!%s" fr)
+
+and release_helper_name prefix name =
+  let b = Buffer.create (String.length name + 16) in
+  Buffer.add_string b prefix;
+  String.iter
+    (fun c ->
+       match c with
+       | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' ->
+           Buffer.add_char b c
+       | _ -> Buffer.add_char b '_')
+    name;
+  Buffer.contents b
+
 (* Deep release of the owned value stored at [addr]: a
    Box/RefCell slot's block is freed after its payload's own
    owned fields (a [Box<Box<T>>] frees the inner block too);
    struct/array values release field/element-wise.  Enum
    payloads are tag-dependent and stay unreleased here, as
-   before. *)
+   before.  A Vec value (unit 21 S4b-3 dropplan deep
+   release): every live element slot releases its own owned
+   interior first (a struct element's Box/Vec fields, a
+   nested Vec's buffer), then the buffer itself is freed;
+   the 24-byte home is frame storage and needs no release.
+   Scalar, string and slice elements own nothing releasable
+   here, matching the pre-existing release policy for those
+   types everywhere else. *)
 and release_at ctx addr ty =
   match ty with
   | Box_ty elem | Refcell_ty elem ->
@@ -4491,15 +4619,136 @@ and release_at ctx addr ty =
       release_at ctx base elem;
       emit ctx (Printf.sprintf "!%s" base)
   | Struct_ty name ->
-      let sl = struct_layout ctx Sla_error.dummy_span name in
-      List.iter
-        (fun (_, fty, off) ->
-           release_at ctx (addr_of ctx addr off) fty)
-        sl.sl_fields
+      if List.mem name ctx.release_expanding then begin
+        (* Recursive type: delegate to the generated helper
+           so the recursion is a run-time call. *)
+        if not (Hashtbl.mem ctx.release_helpers name) then begin
+          Hashtbl.add ctx.release_helpers name ty;
+          ctx.release_helper_order <-
+            ctx.release_helper_order @ [ name ]
+        end;
+        emit ctx
+          (Printf.sprintf "call @%s(%s)"
+             (release_helper_name "__sla_release_" name) addr)
+      end else begin
+        ctx.release_expanding <- name :: ctx.release_expanding;
+        let sl = struct_layout ctx Sla_error.dummy_span name in
+        List.iter
+          (fun (_, fty, off) ->
+             release_at ctx (addr_of ctx addr off) fty)
+          sl.sl_fields;
+        ctx.release_expanding <-
+          (match ctx.release_expanding with
+           | _ :: rest -> rest
+           | [] -> [])
+      end
   | Array_ty (elem, n) ->
       List.iter
         (fun i ->
            release_at ctx
+             (addr_of ctx addr
+                (i * array_elem_stride ctx Sla_error.dummy_span elem))
+             elem)
+        (List.init n Fun.id)
+  | Vec_ty elem ->
+      let stride = vec_elem_stride ctx Sla_error.dummy_span elem in
+      let buf = vec_load_buf ctx addr in
+      let len = vec_load_len ctx addr in
+      let i = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as u64" i);
+      let l_cond = fresh_label ctx "VREL_COND" in
+      let l_body = fresh_label ctx "VREL_BODY" in
+      let l_end = fresh_label ctx "VREL_END" in
+      emit_label ctx l_cond;
+      let more = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = ult %s, %s" more i len);
+      emit_terminator ctx
+        (Printf.sprintf "br %s -> %s, %s" more l_body l_end);
+      emit_label ctx l_body;
+      let off = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = mul %s, %d" off i stride);
+      let slot = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = ptr_add %s, %s" slot buf off);
+      Hashtbl.replace ctx.addr_canon slot
+        (vec_canon ctx buf ^ "+dyn");
+      release_at ctx slot elem;
+      (* Release the interior slot pointer before the back
+         edge, like [vec_copy_loop]: a [ptr_add] on a heap
+         base is not ephemeral. *)
+      emit ctx (Printf.sprintf "!%s" slot);
+      emit ctx (Printf.sprintf "%s = add %s, 1" i i);
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
+      emit_label ctx l_end;
+      (* Route A: free the current buffer generation's
+         alloc root; releasing the loaded [buf] alone is a
+         machine no-op (F4 provenance). *)
+      vec_release_current_root ctx addr buf ~except:None
+  | _ -> ()
+
+(* Release only the interiors a deep copy duplicated (unit
+   21 S4b-3): [deep_fixup] gives every Vec field a fresh
+   buffer but byte-copies Box/RefCell fields, so after a
+   copy the source slot still owns its Vec buffers while its
+   Box blocks are shared with (owned by) the destination.
+   Used where a copied-from slot dies but its copy lives on
+   (Vec grow): Vec buffers release in full, struct/array
+   interiors recurse, Box/RefCell blocks and enum payloads
+   stay. *)
+and release_dup_at ctx addr ty =
+  match ty with
+  | Vec_ty elem ->
+      let stride = vec_elem_stride ctx Sla_error.dummy_span elem in
+      let buf = vec_load_buf ctx addr in
+      let len = vec_load_len ctx addr in
+      let i = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as u64" i);
+      let l_cond = fresh_label ctx "VDREL_COND" in
+      let l_body = fresh_label ctx "VDREL_BODY" in
+      let l_end = fresh_label ctx "VDREL_END" in
+      emit_label ctx l_cond;
+      let more = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = ult %s, %s" more i len);
+      emit_terminator ctx
+        (Printf.sprintf "br %s -> %s, %s" more l_body l_end);
+      emit_label ctx l_body;
+      let off = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = mul %s, %d" off i stride);
+      let slot = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = ptr_add %s, %s" slot buf off);
+      Hashtbl.replace ctx.addr_canon slot
+        (vec_canon ctx buf ^ "+dyn");
+      release_dup_at ctx slot elem;
+      emit ctx (Printf.sprintf "!%s" slot);
+      emit ctx (Printf.sprintf "%s = add %s, 1" i i);
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_cond);
+      emit_label ctx l_end;
+      vec_release_current_root ctx addr buf ~except:None
+  | Struct_ty name ->
+      if List.mem name ctx.reldup_expanding then begin
+        if not (Hashtbl.mem ctx.reldup_helpers name) then begin
+          Hashtbl.add ctx.reldup_helpers name ty;
+          ctx.reldup_helper_order <-
+            ctx.reldup_helper_order @ [ name ]
+        end;
+        emit ctx
+          (Printf.sprintf "call @%s(%s)"
+             (release_helper_name "__sla_reldup_" name) addr)
+      end else begin
+        ctx.reldup_expanding <- name :: ctx.reldup_expanding;
+        let sl = struct_layout ctx Sla_error.dummy_span name in
+        List.iter
+          (fun (_, fty, off) ->
+             release_dup_at ctx (addr_of ctx addr off) fty)
+          sl.sl_fields;
+        ctx.reldup_expanding <-
+          (match ctx.reldup_expanding with
+           | _ :: rest -> rest
+           | [] -> [])
+      end
+  | Array_ty (elem, n) ->
+      List.iter
+        (fun i ->
+           release_dup_at ctx
              (addr_of ctx addr
                 (i * array_elem_stride ctx Sla_error.dummy_span elem))
              elem)
@@ -4532,7 +4781,8 @@ and release_owned_locals ctx env ~except =
            match ty with
            | Box_ty elem | Refcell_ty elem ->
                release_box_base ctx reg elem
-           | Struct_ty _ | Array_ty _ -> release_at ctx reg ty
+           | Struct_ty _ | Array_ty _ | Vec_ty _ ->
+               release_at ctx reg ty
            | Raw_ptr ->
                (* unit 21 S3b L2b: a raw-ptr binding that owns
                   a [RAW_ALLOC] block releases it here; view
@@ -4546,6 +4796,29 @@ and release_owned_locals ctx env ~except =
            | _ -> ()
        end)
     env
+
+(* Loop-exit release (unit 21 S4b-3): loop bodies lower
+   through [lower_stmts] directly, so the block-exit release
+   in [lower_block_into] never runs for body locals; without
+   this, an owned local declared in a loop body (a Vec
+   buffer, a Box block) leaked once per iteration.  Release
+   exactly the bindings added since the innermost loop's
+   entry environment: the iteration fallthrough, [break]
+   and [continue] edges all call this before their jump.
+   Locals of nested blocks inside the body are not in the
+   added set on the fallthrough path (their own block exit
+   released them), but a [break]/[continue] inside such a
+   block sees them in its environment and releases them
+   here, where the block exit is unreachable. *)
+and release_loop_locals ctx env =
+  match ctx.loop_frames with
+  | (_, _, pre_env) :: _ ->
+      let rec added e =
+        if e == pre_env then []
+        else match e with x :: r -> x :: added r | [] -> []
+      in
+      release_owned_locals ctx (added env) ~except:[]
+  | [] -> ()
 
 (* Whether [value], lowered to [opnd], carries a fresh
    [RAW_ALLOC] block (unit 21 S3b L2b).  A plain place read
@@ -4611,7 +4884,8 @@ and release_overwritten ctx name old_reg ty =
     match ty with
     | Box_ty elem | Refcell_ty elem ->
         release_box_base ctx old_reg elem
-    | Struct_ty _ | Array_ty _ -> release_at ctx old_reg ty
+    | Struct_ty _ | Array_ty _ | Vec_ty _ ->
+        release_at ctx old_reg ty
     | _ -> ()
 
 (* [e?] try propagation: on the error edge, write the
@@ -5809,7 +6083,7 @@ and slice_elem_stride ctx span elem =
   | Raw_ptr -> 8
   | Struct_ty name -> align_up (struct_layout ctx span name).sl_size 8
   | Enum_ty name -> align_up (enum_layout ctx span name).el_size 8
-  | Vec_ty _ -> 24
+  | Vec_ty _ -> 32
   | _ -> err span "internal: slice stride of a rejected element type"
 
 and slice_pair_load ctx home =
@@ -6535,13 +6809,15 @@ and check_fallible_not_discarded ctx span ty =
 
 (* ---- Vec (unit 8) ----
 
-   A [Vec<T>] value is a [stack_alloc] home of 24 bytes:
+   A [Vec<T>] value is a [stack_alloc] home of 32 bytes:
    buffer pointer at +0, length (u64) at +8, capacity (u64)
-   at +16.  The buffer is a heap [alloc] of [cap * stride]
+   at +16, and (unit 21 S4b-3 route A) the current buffer
+   generation's alloc-root index (u64) at +24.  The buffer
+   is a heap [alloc] of [cap * stride]
    bytes; [push] grows it (doubling, minimum 4) with an
    element copy loop.  Element stride is the element width
    for scalars, the layout size aligned to 8 for
-   structs/enums, and 24 for nested [Vec]s (the element slot
+   structs/enums, and 32 for nested [Vec]s (the element slot
    is itself a Vec home).  Vecs have value semantics at every
    binding boundary, like aggregates: [let]/assignment/
    parameter/return deep-copy (fresh buffer, recursive
@@ -6609,7 +6885,7 @@ and vec_elem_stride ctx span elem =
       8
   | Struct_ty name -> align_up (struct_layout ctx span name).sl_size 8
   | Enum_ty name -> align_up (enum_layout ctx span name).el_size 8
-  | Vec_ty _ -> 24
+  | Vec_ty _ -> 32
   | Raw_ptr -> err span "internal: vec stride of a raw ptr element"
   | Array_ty _ -> err span "internal: vec stride of an array element"
   | Map_ty _ | Set_ty _ -> err span "internal: vec stride of a map/set element"
@@ -6622,12 +6898,16 @@ and vec_elem_stride ctx span elem =
 
 and vec_home_alloc ctx =
   let home = fresh_reg ctx in
-  emit ctx (Printf.sprintf "%s = stack_alloc 24" home);
+  emit ctx (Printf.sprintf "%s = stack_alloc 32" home);
   let buf = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = alloc 8" buf);
   emit ctx (Printf.sprintf "store %s+0, %s as ptr" home buf);
   emit ctx (Printf.sprintf "store %s+8, 0 as u64" home);
   emit ctx (Printf.sprintf "store %s+16, 0 as u64" home);
+  (* Route A: the initial buffer's alloc root is generation
+     0 of this home. *)
+  let idx = vec_root_add ctx home buf in
+  vec_store_root_idx ctx home idx;
   home
 
 and vec_load_field ctx home off tyname =
@@ -6637,7 +6917,10 @@ and vec_load_field ctx home off tyname =
 
 and vec_load_len ctx home = vec_load_field ctx home 8 "u64"
 
-and vec_load_buf ctx home = vec_load_field ctx home 0 "ptr"
+and vec_load_buf ctx home =
+  let r = vec_load_field ctx home 0 "ptr" in
+  Hashtbl.replace ctx.addr_canon r ("B(" ^ vec_canon ctx home ^ ")");
+  r
 
 and vec_load_cap ctx home = vec_load_field ctx home 16 "u64"
 
@@ -6705,8 +6988,10 @@ and vec_copy_loop ctx span dst_buf src_buf n_reg elem =
   emit ctx (Printf.sprintf "%s = mul %s, %d" off i stride);
   let sp = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = ptr_add %s, %s" sp src_buf off);
+  Hashtbl.replace ctx.addr_canon sp (vec_canon ctx src_buf ^ "+dyn");
   let dp = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = ptr_add %s, %s" dp dst_buf off);
+  Hashtbl.replace ctx.addr_canon dp (vec_canon ctx dst_buf ^ "+dyn");
   vec_copy_elem ctx span dp sp elem;
   (* Release the interior pointers before the back edge (a
      [ptr_add] on a heap base is not ephemeral), and update
@@ -6730,10 +7015,48 @@ and vec_copy_into ctx span dst src elem =
   emit ctx (Printf.sprintf "%s = mul %s, %d" bytes slots stride);
   let dst_buf = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = alloc %s" dst_buf bytes);
+  (* Route A: [dst_buf] is a new generation of [dst]; the
+     copy loop reads the source buffer first, then the
+     generation [dst] held before (a fresh home's initial
+     buffer, or an overwritten home's old buffer) is
+     released through its root before the new buffer is
+     stored.  A zero buffer word (a fresh element slot)
+     holds no generation and skips the release. *)
+  let idx = vec_root_add ctx dst dst_buf in
+  Hashtbl.replace ctx.addr_canon dst_buf
+    ("B(" ^ vec_canon ctx dst ^ ")");
   vec_copy_loop ctx span dst_buf src_buf n elem;
+  let oldbuf = vec_load_buf ctx dst in
+  let isnull = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = eq %s, 0" isnull oldbuf);
+  let l_rel = fresh_label ctx "VCPY_REL" in
+  let l_skip = fresh_label ctx "VCPY_SKIPREL" in
+  emit_terminator ctx
+    (Printf.sprintf "br %s -> %s, %s" isnull l_skip l_rel);
+  emit_label ctx l_rel;
+  (* Alias guard (unit 21 S4b-3): a byte-copied destination
+     home (struct/array clone, Vec element copy) still holds
+     the source buffer word, so [oldbuf] is [src_buf], owned
+     by the source home, not a dead generation of [dst];
+     releasing it would free the source buffer under its
+     owner.  Skip the release when the words match, except
+     for a self-copy ([dst] is [src]), where the old buffer
+     really is the replaced generation. *)
+  if dst <> src then begin
+    let isalias = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = eq %s, %s" isalias oldbuf src_buf);
+    let l_dorel = fresh_label ctx "VCPY_DOREL" in
+    emit_terminator ctx
+      (Printf.sprintf "br %s -> %s, %s" isalias l_skip l_dorel);
+    emit_label ctx l_dorel
+  end;
+  vec_release_current_root ctx dst oldbuf ~except:(Some dst_buf);
+  emit_terminator ctx (Printf.sprintf "jmp %s" l_skip);
+  emit_label ctx l_skip;
   emit ctx (Printf.sprintf "store %s+0, %s as ptr" dst dst_buf);
   emit ctx (Printf.sprintf "store %s+8, %s as u64" dst n);
-  emit ctx (Printf.sprintf "store %s+16, %s as u64" dst n)
+  emit ctx (Printf.sprintf "store %s+16, %s as u64" dst n);
+  vec_store_root_idx ctx dst idx
 
 (* Unit 20 slice D: Vec iterators.  An iterator value is a
    [stack_alloc] descriptor home of 32 bytes: the borrowed Vec
@@ -7492,6 +7815,7 @@ and vec_index_addr ctx env home elem (idx : expr) =
   emit ctx (Printf.sprintf "%s = mul %s, %d" off (operand_text ix) stride);
   let ptr = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = ptr_add %s, %s" ptr buf off);
+  Hashtbl.replace ctx.addr_canon ptr (vec_canon ctx buf ^ "+dyn");
   (ptr, l_miss)
 
 (* Element home of a Vec index expression (for struct/enum/Vec
@@ -7766,13 +8090,86 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
   emit_label ctx l_capdone;
   let bytes = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = mul %s, %d" bytes newcap stride);
-  let newbuf = fresh_reg ctx in
-  emit ctx (Printf.sprintf "%s = alloc %s" newbuf bytes);
+  (* Unit 21 S4b-3 route A: the grow allocates into one of
+     two root registers owned by this push site, chosen by
+     the home's current root index (+24): if the current
+     generation is this site's first root, grow into the
+     second, else into the first.  A single root would be
+     overwritten by its own next [alloc] before the
+     previous generation could be freed through it; the
+     ping-pong pair keeps the previous generation's root
+     intact until the grow releases it.  A home with no
+     registered roots yet (a Vec parameter: its +24 index
+     belongs to the caller's frame) grows into the first
+     root and keeps the old load-and-release fallback for
+     the buffer it replaces. *)
+  let known = vec_roots_of ctx home <> [] in
+  let root_a = fresh_reg ctx in
+  let idx_a = vec_root_add ctx home root_a in
+  Hashtbl.replace ctx.addr_canon root_a
+    ("B(" ^ vec_canon ctx home ^ ")");
   let oldbuf = vec_load_buf ctx home in
-  vec_copy_loop ctx e.espan newbuf oldbuf len elem;
-  emit ctx (Printf.sprintf "store %s+0, %s as ptr" home newbuf);
-  emit ctx (Printf.sprintf "store %s+16, %s as u64" home newcap);
-  emit_terminator ctx (Printf.sprintf "jmp %s" l_store);
+  let grow_into root idx =
+    emit ctx (Printf.sprintf "%s = alloc %s" root bytes);
+    vec_copy_loop ctx e.espan root oldbuf len elem;
+    (* unit 21 S4b-3: the grow copy duplicates every element
+       into [root], so the old buffer is dead here.  Release
+       exactly the interiors the copy duplicated (Vec
+       buffers, via [release_dup_at]: Box/RefCell blocks are
+       shared by the byte copy and stay owned by the new
+       slots), then free the old buffer through its root,
+       so repeated growth leaks no generation. *)
+    let gi = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = 0 as u64" gi);
+    let l_gcond = fresh_label ctx "VGROW_REL_COND" in
+    let l_gbody = fresh_label ctx "VGROW_REL_BODY" in
+    let l_gend = fresh_label ctx "VGROW_REL_END" in
+    emit_label ctx l_gcond;
+    let gmore = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = ult %s, %s" gmore gi len);
+    emit_terminator ctx
+      (Printf.sprintf "br %s -> %s, %s" gmore l_gbody l_gend);
+    emit_label ctx l_gbody;
+    let goff = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = mul %s, %d" goff gi stride);
+    let gslot = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = ptr_add %s, %s" gslot oldbuf goff);
+    Hashtbl.replace ctx.addr_canon gslot
+      (vec_canon ctx oldbuf ^ "+dyn");
+    release_dup_at ctx gslot elem;
+    emit ctx (Printf.sprintf "!%s" gslot);
+    emit ctx (Printf.sprintf "%s = add %s, 1" gi gi);
+    emit_terminator ctx (Printf.sprintf "jmp %s" l_gcond);
+    emit_label ctx l_gend;
+    if known then
+      vec_release_current_root ctx home oldbuf ~except:(Some root)
+    else emit ctx (Printf.sprintf "!%s" oldbuf);
+    emit ctx (Printf.sprintf "store %s+0, %s as ptr" home root);
+    emit ctx (Printf.sprintf "store %s+16, %s as u64" home newcap);
+    vec_store_root_idx ctx home idx;
+    emit_terminator ctx (Printf.sprintf "jmp %s" l_store)
+  in
+  let l_grow_a = fresh_label ctx "VPUSH_GROWA" in
+  let root_b = fresh_reg ctx in
+  if known then begin
+    let idx_b = vec_root_add ctx home root_b in
+    Hashtbl.replace ctx.addr_canon root_b
+      ("B(" ^ vec_canon ctx home ^ ")");
+    let l_grow_b = fresh_label ctx "VPUSH_GROWB" in
+    let p = vec_load_field ctx home 24 "u64" in
+    let use_b = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = eq %s, %d" use_b p idx_a);
+    emit_terminator ctx
+      (Printf.sprintf "br %s -> %s, %s" use_b l_grow_b l_grow_a);
+    emit_label ctx l_grow_a;
+    grow_into root_a idx_a;
+    emit_label ctx l_grow_b;
+    grow_into root_b idx_b
+  end else begin
+    emit_terminator ctx (Printf.sprintf "jmp %s" l_grow_a);
+    emit_label ctx l_grow_a;
+    grow_into root_a idx_a
+  end;
   emit_label ctx l_store;
   let buf = vec_load_buf ctx home in
   let off = fresh_reg ctx in
@@ -8748,6 +9145,8 @@ and addr_of ctx home off =
   else begin
     let r = fresh_reg ctx in
     emit ctx (Printf.sprintf "%s = ptr_add %s, %d" r home off);
+    Hashtbl.replace ctx.addr_canon r
+      (vec_canon ctx home ^ "+" ^ string_of_int off);
     r
   end
 
@@ -15397,6 +15796,11 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                         the referee's clear-by-rebind shape. *)
                      (match value.edesc with
                       | Assoc_call ("Vec", "new", []) ->
+                          (* unit 21 S4b-3: the clear-by-rebind
+                             releases the old buffer (deep)
+                             before the fresh empty home is
+                             stored. *)
+                          release_overwritten ctx name old_reg ty;
                           let buf = fresh_reg ctx in
                           emit ctx (Printf.sprintf "%s = alloc 8" buf);
                           emit ctx
@@ -15408,6 +15812,8 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                           emit ctx
                             (Printf.sprintf "store %s+16, 0 as u64"
                                old_reg);
+                          let idx = vec_root_add ctx old_reg buf in
+                          vec_store_root_idx ctx old_reg idx;
                           (env, false)
                       | _ ->
                           let (src, selem) =
@@ -15421,7 +15827,14 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                                  name
                                  (ty_name (Vec_ty selem))
                                  (ty_name ty));
-                          vec_copy_into ctx s.sspan old_reg src elem;
+                          (* unit 21 S4b-3: release the old
+                             buffer (deep) before the copy
+                             overwrites the home; a self-copy
+                             is the identity and skips both. *)
+                          if src <> old_reg then begin
+                            release_overwritten ctx name old_reg ty;
+                            vec_copy_into ctx s.sspan old_reg src elem
+                          end;
                           (env, false))
                  | Map_ty (kind, keyref) | Set_ty (kind, keyref) ->
                      (* Whole-collection assignment deep-copies
@@ -15979,6 +16392,10 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            let (_opnd, _ty) = lower_expr ctx env'' ~expected:None t in
            ()
        | None -> ());
+      (* unit 21 S4b-3: body locals die at the iteration
+         edge; release them before the back edge (a diverged
+         body already released on its return/break edge). *)
+      if not ctx.diverged then release_loop_locals ctx env'';
       loop_frame_pop ctx;
       let place_body = place_snapshot ctx in
       place_merge ctx place_pre_loop [ (place_body, false) ];
@@ -16038,6 +16455,9 @@ and lower_stmt ctx env (s : stmt) : env * bool =
            let (_opnd, _ty) = lower_expr ctx env'' ~expected:None t in
            ()
        | None -> ());
+      (* unit 21 S4b-3: release body locals at the iteration
+         edge, before the step. *)
+      if not ctx.diverged then release_loop_locals ctx env'';
       loop_frame_pop ctx;
       let place_body = place_snapshot ctx in
       place_merge ctx place_pre_loop [ (place_body, false) ];
@@ -16058,12 +16478,16 @@ and lower_stmt ctx env (s : stmt) : env * bool =
   | Break ->
       (match ctx.loops with
        | (l_break, _) :: _ ->
+           (* unit 21 S4b-3: body locals die on the break
+              edge too. *)
+           release_loop_locals ctx env;
            emit_terminator ctx (Printf.sprintf "jmp %s" l_break);
            (env, true)
        | [] -> err s.sspan "break outside a loop")
   | Continue ->
       (match ctx.loops with
        | (_, l_cont) :: _ ->
+           release_loop_locals ctx env;
            emit_terminator ctx (Printf.sprintf "jmp %s" l_cont);
            (env, true)
        | [] -> err s.sspan "continue outside a loop")
@@ -16077,6 +16501,9 @@ let lower_func ctx (f : func_decl) =
   Hashtbl.clear ctx.raw_ptr_alloc_regs;
   Hashtbl.clear ctx.raw_ptr_owned;
   Hashtbl.clear ctx.handle_regs;
+  (* Unit 21 S4b-3 route A: Vec buffer roots are per function. *)
+  Hashtbl.clear ctx.vec_roots;
+  Hashtbl.clear ctx.addr_canon;
   (* Unit 21 S4b-2: view bookkeeping is per function body. *)
   ctx.view_origins <- [];
   Hashtbl.clear ctx.view_invalidated;
@@ -16694,6 +17121,8 @@ let lower_test ctx (t : test_decl) =
   Hashtbl.clear ctx.raw_ptr_alloc_regs;
   Hashtbl.clear ctx.raw_ptr_owned;
   Hashtbl.clear ctx.handle_regs;
+  Hashtbl.clear ctx.vec_roots;
+  Hashtbl.clear ctx.addr_canon;
   ctx.view_origins <- [];
   Hashtbl.clear ctx.view_invalidated;
   ctx.cur_ret_origin <- None;
@@ -16873,6 +17302,8 @@ let lower_program (prog : program) : string =
       raw_ptr_alloc_regs = Hashtbl.create 16;
       handle_regs = Hashtbl.create 16;
       raw_ptr_owned = Hashtbl.create 16;
+      vec_roots = Hashtbl.create 16;
+      addr_canon = Hashtbl.create 16;
       need_print_i64 = false; need_print_u64 = false;
       need_print_bool = false; need_str_build = false;
       need_fmt_f64 = false; loops = [];
@@ -16895,6 +17326,12 @@ let lower_program (prog : program) : string =
       copy_expanding = [];
       copy_helpers = Hashtbl.create 4;
       copy_helper_order = [];
+      release_expanding = [];
+      release_helpers = Hashtbl.create 4;
+      release_helper_order = [];
+      reldup_expanding = [];
+      reldup_helpers = Hashtbl.create 4;
+      reldup_helper_order = [];
       macros; macro_depth = 0; macro_counter = 0 }
   in
   build_consts ctx prog;
@@ -16939,6 +17376,60 @@ let lower_program (prog : program) : string =
     end
   in
   emit_copy_helpers 0;
+  (* Unit 21 S4b-3: emit the generated deep-release helpers
+     for recursive aggregate types, mirroring the copy
+     helpers: each body is the same field-wise release the
+     inline expansion performs, with the type pre-seeded on
+     the expansion stack so recursive inner releases are
+     calls back into the helper. *)
+  let rec emit_release_helpers idx =
+    if idx < List.length ctx.release_helper_order then begin
+      let name = List.nth ctx.release_helper_order idx in
+      let ty = Hashtbl.find ctx.release_helpers name in
+      Buffer.add_string ctx.out
+        (Printf.sprintf "@%s(sla_rel_addr: ptr) -> void:\n"
+           (release_helper_name "__sla_release_" name));
+      emit_label ctx "L_ENTRY";
+      ctx.release_expanding <- [ name ];
+      (match ty with
+       | Struct_ty sname ->
+           let sl = struct_layout ctx Sla_error.dummy_span sname in
+           List.iter
+             (fun (_, fty, off) ->
+                release_at ctx (addr_of ctx "sla_rel_addr" off) fty)
+             sl.sl_fields
+       | _ -> release_at ctx "sla_rel_addr" ty);
+      ctx.release_expanding <- [];
+      if not ctx.diverged then emit_terminator ctx "return";
+      Buffer.add_char ctx.out '\n';
+      emit_release_helpers (idx + 1)
+    end
+  in
+  emit_release_helpers 0;
+  let rec emit_reldup_helpers idx =
+    if idx < List.length ctx.reldup_helper_order then begin
+      let name = List.nth ctx.reldup_helper_order idx in
+      let ty = Hashtbl.find ctx.reldup_helpers name in
+      Buffer.add_string ctx.out
+        (Printf.sprintf "@%s(sla_rel_addr: ptr) -> void:\n"
+           (release_helper_name "__sla_reldup_" name));
+      emit_label ctx "L_ENTRY";
+      ctx.reldup_expanding <- [ name ];
+      (match ty with
+       | Struct_ty sname ->
+           let sl = struct_layout ctx Sla_error.dummy_span sname in
+           List.iter
+             (fun (_, fty, off) ->
+                release_dup_at ctx (addr_of ctx "sla_rel_addr" off) fty)
+             sl.sl_fields
+       | _ -> release_dup_at ctx "sla_rel_addr" ty);
+      ctx.reldup_expanding <- [];
+      if not ctx.diverged then emit_terminator ctx "return";
+      Buffer.add_char ctx.out '\n';
+      emit_reldup_helpers (idx + 1)
+    end
+  in
+  emit_reldup_helpers 0;
   (* Register the constants the format-print helpers reference so
      they join the [@const] block below. *)
   let digits_const =
