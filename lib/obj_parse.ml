@@ -46,6 +46,9 @@ type directive =
   | D_quad_imm of int64
   | D_quad_label of string
   | D_fill of int * int * int (* count, size, value *)
+  | D_data of int * int64 list (* element size bytes, values (.long/.word) *)
+  | D_zero of int
+  | D_align of int (* byte alignment (.align) *)
 
 type item =
   | Label_def of string
@@ -74,7 +77,8 @@ let reg_table : (string, reg) Hashtbl.t =
            "r8w"; "r9w"; "r10w"; "r11w"; "r12w"; "r13w"; "r14w"; "r15w" ];
   add 8 [ "al"; "cl"; "dl"; "bl"; "spl"; "bpl"; "sil"; "dil";
           "r8b"; "r9b"; "r10b"; "r11b"; "r12b"; "r13b"; "r14b"; "r15b" ];
-  add 128 [ "xmm0"; "xmm1"; "xmm2"; "xmm3"; "xmm4"; "xmm5"; "xmm6"; "xmm7" ];
+  add 128 [ "xmm0"; "xmm1"; "xmm2"; "xmm3"; "xmm4"; "xmm5"; "xmm6"; "xmm7";
+           "xmm8"; "xmm9"; "xmm10"; "xmm11"; "xmm12"; "xmm13"; "xmm14"; "xmm15" ];
   t
 
 let find_reg s = Hashtbl.find_opt reg_table s
@@ -86,11 +90,11 @@ let trim s =
   let i = ref 0 and j = ref (n - 1) in
   while !i < n && (s.[!i] = ' ' || s.[!i] = '\t' || s.[!i] = '\r') do incr i done;
   while !j >= !i && (s.[!j] = ' ' || s.[!j] = '\t' || s.[!j] = '\r') do decr j done;
-  if !j < !i then "" else String.sub s !i (!j - !i + 1)
+  if !j < !i then ""
+  else if !i = 0 && !j = n - 1 then s
+  else String.sub s !i (!j - !i + 1)
 
-let starts_with s p =
-  let n = String.length p in
-  String.length s >= n && String.sub s 0 n = p
+let starts_with s p = String.starts_with ~prefix:p s
 
 let is_ident_start c =
   (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c = '_' || c = '.'
@@ -115,8 +119,11 @@ let parse_imm s =
       (match Int64.of_string_opt digits with
        | Some v -> Some (if neg then Int64.neg v else v)
        | None -> None)
-    else if String.for_all (fun c -> c >= '0' && c <= '9')
-              (String.sub s i (n - i)) then
+    else if (let ok = ref true in
+             for k = i to n - 1 do
+               if s.[k] < '0' || s.[k] > '9' then ok := false
+             done;
+             !ok) then
       (* accumulate modulo 2^64 so -9223372036854775808 and unsigned
          bit patterns above max_int round-trip exactly *)
       let acc = ref 0L in
@@ -129,6 +136,8 @@ let parse_imm s =
 
 (* split on top-level commas (not inside [] or quotes) *)
 let split_ops s =
+  if not (String.contains s ',') then [ trim s ]
+  else
   let n = String.length s in
   let parts = ref [] in
   let depth = ref 0 and inq = ref false and start = ref 0 in
@@ -228,15 +237,16 @@ let parse_operand ~line ~text s =
   if s = "" then fallback line text "empty operand";
   (* size qualifier: byte/word/dword/qword ptr [...] *)
   let width, rest =
-    let q = [ ("byte ptr ", 8); ("word ptr ", 16);
-              ("dword ptr ", 32); ("qword ptr ", 64) ] in
-    let rec go = function
-      | [] -> (0, s)
-      | (p, w) :: r ->
-          if starts_with s p then (w, trim (String.sub s (String.length p)
-                                              (String.length s - String.length p)))
-          else go r
-    in go q
+    let strip_q p w =
+      (w, trim (String.sub s (String.length p)
+                  (String.length s - String.length p)))
+    in
+    match s.[0] with
+    | 'b' when starts_with s "byte ptr " -> strip_q "byte ptr " 8
+    | 'w' when starts_with s "word ptr " -> strip_q "word ptr " 16
+    | 'd' when starts_with s "dword ptr " -> strip_q "dword ptr " 32
+    | 'q' when starts_with s "qword ptr " -> strip_q "qword ptr " 64
+    | _ -> (0, s)
   in
   if rest <> "" && rest.[0] = '[' then begin
     let n = String.length rest in
@@ -245,6 +255,9 @@ let parse_operand ~line ~text s =
     parse_mem ~line ~text width (String.sub rest 1 (n - 2))
   end else if width <> 0 then
     fallback line text "ptr qualifier on non-mem operand"
+  else if String.length s = 5 && String.sub s 0 3 = "st("
+          && s.[3] >= '0' && s.[3] <= '7' && s.[4] = ')' then
+    Reg { rname = "st" ^ String.make 1 s.[3]; rwidth = 80 }
   else
     match find_reg s with
     | Some r -> Reg r
@@ -364,6 +377,25 @@ let parse_directive ~line ~text s =
        | None ->
            if is_label arg then D_quad_label arg
            else fallback line text "bad .quad")
+  | ".long" | ".int" | ".word" | ".short" | ".value" ->
+      let size = if name = ".long" || name = ".int" then 4 else 2 in
+      let vals =
+        List.map
+          (fun a ->
+             match parse_imm a with
+             | Some v -> v
+             | None -> fallback line text ("bad " ^ name))
+          (split_ops arg)
+      in
+      D_data (size, vals)
+  | ".zero" | ".space" ->
+      (match parse_imm arg with
+       | Some v when v >= 0L && v <= 16777216L -> D_zero (Int64.to_int v)
+       | _ -> fallback line text "bad .zero")
+  | ".align" ->
+      (match parse_imm arg with
+       | Some v when v >= 1L && v <= 65536L -> D_align (Int64.to_int v)
+       | _ -> fallback line text "bad .align")
   | ".fill" ->
       (match split_ops arg with
        | [ a; b; c ] ->
@@ -379,19 +411,41 @@ let parse_directive ~line ~text s =
 let known_mnem =
   let t = Hashtbl.create 128 in
   List.iter (fun m -> Hashtbl.replace t m ())
-    [ "mov"; "movzx"; "movsx"; "movsxd"; "lea"; "push"; "pop";
-      "call"; "ret"; "leave"; "jmp";
-      "add"; "sub"; "imul"; "idiv"; "div"; "neg"; "not";
+    [ "mov"; "movabs"; "movzx"; "movsx"; "movsxd"; "lea"; "push"; "pop";
+      "call"; "ret"; "leave"; "jmp"; "nop"; "pause"; "hlt"; "int"; "int3";
+      "add"; "adc"; "sub"; "sbb"; "imul"; "mul"; "idiv"; "div";
+      "neg"; "not"; "inc"; "dec";
       "and"; "or"; "xor"; "shl"; "shr"; "sar";
-      "cmp"; "test"; "xchg"; "cmpxchg"; "btc";
-      "cqo"; "syscall"; "ud2"; "rdtsc"; "mfence"; "cld"; "std";
-      "movq"; "movd"; "movsd"; "movss"; "xorps";
-      "addsd"; "subsd"; "mulsd"; "divsd"; "ucomisd";
-      "cvtsi2sd"; "cvttsd2si"; "cvtss2sd"; "cvtsd2ss";
-      "movsb"; "stosb"; "movsq"; "stosq" ];
+      "rol"; "ror"; "rcl"; "rcr";
+      "cmp"; "test"; "xchg"; "cmpxchg"; "xadd";
+      "bt"; "bts"; "btr"; "btc";
+      "bsf"; "bsr"; "popcnt"; "lzcnt"; "tzcnt"; "bswap";
+      "cqo"; "cdq"; "cwd"; "cltq"; "cbtw";
+      "syscall"; "ud2"; "rdtsc"; "mfence"; "sfence"; "lfence";
+      "cld"; "std";
+      "movq"; "movd"; "movsd"; "movss"; "xorps"; "xorpd";
+      "movaps"; "movapd"; "movups"; "movupd"; "movdqa"; "movdqu";
+      "addsd"; "subsd"; "mulsd"; "divsd"; "minsd"; "maxsd";
+      "addss"; "subss"; "mulss"; "divss"; "minss"; "maxss";
+      "addps"; "addpd"; "mulps"; "mulpd"; "subps"; "subpd";
+      "andps"; "andpd"; "orps"; "orpd";
+      "ucomisd"; "comisd"; "ucomiss"; "comiss";
+      "cvtsi2sd"; "cvtsi2ss"; "cvttsd2si"; "cvtsd2si";
+      "cvttss2si"; "cvtss2si"; "cvtss2sd"; "cvtsd2ss";
+      "sqrtsd"; "sqrtss"; "roundsd"; "roundss";
+      "movsb"; "movsw"; "movsl"; "movsq";
+      "stosb"; "stosw"; "stosl"; "stosq";
+      "lodsb"; "lodsw"; "lodsl"; "lodsq";
+      "scasb"; "scasq"; "cmpsb"; "cmpsq";
+      "fld"; "fstp"; "fst"; "fild"; "fistp";
+      "fld1"; "fldz"; "fldln2"; "fldlg2"; "fldl2e"; "fldl2t"; "fldpi";
+      "fyl2x"; "fpatan"; "fptan"; "fsqrt"; "fmul"; "faddp"; "fsubp";
+      "fmulp"; "fdivp"; "fadd"; "fsub"; "fdiv" ];
   (* cc families: j<cc>, set<cc>, cmov<cc> *)
   let ccs = [ "e"; "ne"; "z"; "nz"; "l"; "le"; "g"; "ge"; "b"; "be";
-              "a"; "ae"; "s"; "ns"; "o"; "no"; "p"; "np" ] in
+              "a"; "ae"; "s"; "ns"; "o"; "no"; "p"; "np";
+              "c"; "nc"; "nae"; "nb"; "na"; "nbe"; "pe"; "po";
+              "nge"; "nl"; "ng"; "nle" ] in
   List.iter
     (fun cc ->
        List.iter (fun p -> Hashtbl.replace t (p ^ cc) ())
@@ -403,6 +457,8 @@ let known_mnem =
 
 (* Strip a trailing # comment (not inside quotes). *)
 let strip_comment s =
+  if not (String.contains s '#') then s
+  else
   let n = String.length s in
   let inq = ref false in
   let cut = ref n in
