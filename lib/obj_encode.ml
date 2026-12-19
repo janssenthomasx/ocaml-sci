@@ -351,11 +351,6 @@ let emit_packed_imm st p n v =
   let pos = scratch_put_imm st.rm_scratch pos n v in
   Buffer.add_subbytes sec.sbuf st.rm_scratch 0 pos
 
-let emit_imm st n v =
-  let sec = cur_section st in
-  let pos = scratch_put_imm st.rm_scratch 0 n v in
-  Buffer.add_subbytes sec.sbuf st.rm_scratch 0 pos
-
 (* width prefixes: 66 for 16-bit, REX.W for 64-bit *)
 let width_packed = function 16 -> pack1 0x66 | _ -> 0
 let width_w = function 64 -> true | _ -> false
@@ -531,20 +526,20 @@ let encode_mov st mnem legacy ops =
       let idx = reg_index d in
       (match d.rwidth with
        | 64 ->
-           emit_packed st
-             (append_packed legacy (pack1 (0x48 lor (if idx >= 8 then 1 else 0)))
-              +@ pack1 (0xb8 + (idx land 7)));
-           let off = Buffer.length sec.sbuf in
-           emit_imm st 8 0L;
+           let p =
+             append_packed legacy (pack1 (0x48 lor (if idx >= 8 then 1 else 0)))
+             +@ pack1 (0xb8 + (idx land 7)) in
+           let off = Buffer.length sec.sbuf + (p lsr 32) in
+           emit_packed_imm st p 8 0L;
            st.relocs <-
              { rsec = st.cur; roff = off; rtype = 1; rlabel = label;
                radd = 0L } :: st.relocs
        | 32 ->
-           emit_packed st
-             (legacy +@ (if idx >= 8 then pack1 (0x41) else 0)
-              +@ pack1 (0xb8 + (idx land 7)));
-           let off = Buffer.length sec.sbuf in
-           emit_imm st 4 0L;
+           let p =
+             legacy +@ (if idx >= 8 then pack1 (0x41) else 0)
+             +@ pack1 (0xb8 + (idx land 7)) in
+           let off = Buffer.length sec.sbuf + (p lsr 32) in
+           emit_packed_imm st p 4 0L;
            st.relocs <-
              { rsec = st.cur; roff = off; rtype = 10; rlabel = label;
                radd = 0L } :: st.relocs
@@ -555,19 +550,19 @@ let encode_branch st mnem ops =
   match ops with
   | [ Label label ] ->
       let sec = cur_section st in
-      if mnem = "call" then emit_packed st (pack1 (0xe8))
-      else if mnem = "jmp" then emit_packed st (pack1 (0xe9))
-      else begin
-        if String.length mnem > 1 && mnem.[0] = 'j' then begin
+      let p =
+        if mnem = "call" then pack1 (0xe8)
+        else if mnem = "jmp" then pack1 (0xe9)
+        else if String.length mnem > 1 && mnem.[0] = 'j' then begin
           let code = cc_code_at mnem 1 in
-          if code >= 0 then emit_packed st (pack2 (0x0f) (0x80 + code))
+          if code >= 0 then pack2 (0x0f) (0x80 + code)
           else
             fail "unknown condition code %s"
               (String.sub mnem 1 (String.length mnem - 1))
         end else fail "unsupported branch %s" mnem
-      end;
-      let off = Buffer.length sec.sbuf in
-      emit_imm st 4 0L;
+      in
+      let off = Buffer.length sec.sbuf + (p lsr 32) in
+      emit_packed_imm st p 4 0L;
       if not (is_local_label label) then reference st label;
       st.fixups <-
         { fsec = st.cur; foff = off; flabel = label;
@@ -587,34 +582,36 @@ let lockable = function
   | "xchg" -> true
   | _ -> false
 
+(* packed extra+opcode bytes; 0 = not a string op (real entries
+   are at least one byte), so guards allocate no Some/tuple *)
 let string_op = function
-  | "movsb" -> Some (0xa4, 0) | "movsw" -> Some (0xa5, pack1 0x66)
-  | "movsl" -> Some (0xa5, 0) | "movsq" -> Some (0xa5, pack1 0x48)
-  | "stosb" -> Some (0xaa, 0) | "stosw" -> Some (0xab, pack1 0x66)
-  | "stosl" -> Some (0xab, 0) | "stosq" -> Some (0xab, pack1 0x48)
-  | "lodsb" -> Some (0xac, 0) | "lodsw" -> Some (0xad, pack1 0x66)
-  | "lodsl" -> Some (0xad, 0) | "lodsq" -> Some (0xad, pack1 0x48)
-  | "scasb" -> Some (0xae, 0) | "scasq" -> Some (0xaf, pack1 0x48)
-  | "cmpsb" -> Some (0xa6, 0) | "cmpsq" -> Some (0xa7, pack1 0x48)
-  | _ -> None
+  | "movsb" -> pack1 0xa4 | "movsw" -> pack2 0x66 0xa5
+  | "movsl" -> pack1 0xa5 | "movsq" -> pack2 0x48 0xa5
+  | "stosb" -> pack1 0xaa | "stosw" -> pack2 0x66 0xab
+  | "stosl" -> pack1 0xab | "stosq" -> pack2 0x48 0xab
+  | "lodsb" -> pack1 0xac | "lodsw" -> pack2 0x66 0xad
+  | "lodsl" -> pack1 0xad | "lodsq" -> pack2 0x48 0xad
+  | "scasb" -> pack1 0xae | "scasq" -> pack2 0x48 0xaf
+  | "cmpsb" -> pack1 0xa6 | "cmpsq" -> pack2 0x48 0xa7
+  | _ -> 0
 
 (* SSE binary xmm, r/m with mandatory prefix *)
 let sse_binary = function
-  | "addsd" -> Some (0x58, pack1 0xf2) | "mulsd" -> Some (0x59, pack1 0xf2)
-  | "subsd" -> Some (0x5c, pack1 0xf2) | "divsd" -> Some (0x5e, pack1 0xf2)
-  | "minsd" -> Some (0x5d, pack1 0xf2) | "maxsd" -> Some (0x5f, pack1 0xf2)
-  | "addss" -> Some (0x58, pack1 0xf3) | "mulss" -> Some (0x59, pack1 0xf3)
-  | "subss" -> Some (0x5c, pack1 0xf3) | "divss" -> Some (0x5e, pack1 0xf3)
-  | "minss" -> Some (0x5d, pack1 0xf3) | "maxss" -> Some (0x5f, pack1 0xf3)
-  | "xorps" -> Some (0x57, 0) | "xorpd" -> Some (0x57, pack1 0x66)
-  | "andps" -> Some (0x54, 0) | "andpd" -> Some (0x54, pack1 0x66)
-  | "orps" -> Some (0x56, 0) | "orpd" -> Some (0x56, pack1 0x66)
-  | "addps" -> Some (0x58, 0) | "addpd" -> Some (0x58, pack1 0x66)
-  | "mulps" -> Some (0x59, 0) | "mulpd" -> Some (0x59, pack1 0x66)
-  | "subps" -> Some (0x5c, 0) | "subpd" -> Some (0x5c, pack1 0x66)
-  | "ucomisd" -> Some (0x2e, pack1 0x66) | "comisd" -> Some (0x2f, pack1 0x66)
-  | "ucomiss" -> Some (0x2e, 0) | "comiss" -> Some (0x2f, 0)
-  | _ -> None
+  | "addsd" -> 0x58 lor (pack1 0xf2 lsl 8) | "mulsd" -> 0x59 lor (pack1 0xf2 lsl 8)
+  | "subsd" -> 0x5c lor (pack1 0xf2 lsl 8) | "divsd" -> 0x5e lor (pack1 0xf2 lsl 8)
+  | "minsd" -> 0x5d lor (pack1 0xf2 lsl 8) | "maxsd" -> 0x5f lor (pack1 0xf2 lsl 8)
+  | "addss" -> 0x58 lor (pack1 0xf3 lsl 8) | "mulss" -> 0x59 lor (pack1 0xf3 lsl 8)
+  | "subss" -> 0x5c lor (pack1 0xf3 lsl 8) | "divss" -> 0x5e lor (pack1 0xf3 lsl 8)
+  | "minss" -> 0x5d lor (pack1 0xf3 lsl 8) | "maxss" -> 0x5f lor (pack1 0xf3 lsl 8)
+  | "xorps" -> 0x57 | "xorpd" -> 0x57 lor (pack1 0x66 lsl 8)
+  | "andps" -> 0x54 | "andpd" -> 0x54 lor (pack1 0x66 lsl 8)
+  | "orps" -> 0x56 | "orpd" -> 0x56 lor (pack1 0x66 lsl 8)
+  | "addps" -> 0x58 | "addpd" -> 0x58 lor (pack1 0x66 lsl 8)
+  | "mulps" -> 0x59 | "mulpd" -> 0x59 lor (pack1 0x66 lsl 8)
+  | "subps" -> 0x5c | "subpd" -> 0x5c lor (pack1 0x66 lsl 8)
+  | "ucomisd" -> 0x2e lor (pack1 0x66 lsl 8) | "comisd" -> 0x2f lor (pack1 0x66 lsl 8)
+  | "ucomiss" -> 0x2e | "comiss" -> 0x2f
+  | _ -> 0
 
 let encode_inst st mnem prefix ops =
   let legacy =
@@ -624,9 +621,8 @@ let encode_inst st mnem prefix ops =
         if not (lockable mnem) then fail "lock prefix on %s" mnem;
         pack1 0xf0
     | Some "rep" ->
-        (match string_op mnem with
-         | Some _ -> pack1 0xf3
-         | None -> fail "rep prefix on %s" mnem)
+        (if string_op mnem <> 0 then pack1 0xf3
+         else fail "rep prefix on %s" mnem)
     | Some ("repe" | "repne") as p ->
         (match mnem with
          | "cmpsb" | "cmpsq" | "scasb" | "scasq" ->
@@ -981,13 +977,10 @@ let encode_inst st mnem prefix ops =
              ~opcode:(pack2 (0x0f) (0x40 + cc_code_at mnem 4)) ~rm:src ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex d)
        | _ -> fail "unsupported %s shape" mnem)
-  | _ when string_op mnem <> None ->
+  | _ when string_op mnem <> 0 ->
       if ops <> [] then fail "%s with operands" mnem;
-      let (opcode, extra) =
-        match string_op mnem with Some x -> x | None -> (0, 0)
-      in
-      (* REX.W (0x48) must follow the rep prefix, before opcode *)
-      emit_packed st (append_packed (append_packed legacy extra) (pack1 opcode))
+      (* REX.W (0x48) is packed ahead of the opcode, after rep *)
+      emit_packed st (append_packed legacy (string_op mnem))
   | "movsd" | "movss" | "movaps" | "movapd" | "movups" | "movupd"
   | "movdqa" | "movdqu" ->
       let (pfx, load_op, store_op) =
@@ -1040,10 +1033,9 @@ let encode_inst st mnem prefix ops =
            (* GAS intel movq between GP reg/mem is plain mov *)
            encode_mov st mnem legacy ops
        | _ -> fail "unsupported %s shape" mnem)
-  | _ when sse_binary mnem <> None ->
-      let (opcode, pfx) =
-        match sse_binary mnem with Some x -> x | None -> (0, 0)
-      in
+  | _ when sse_binary mnem <> 0 ->
+      let v = sse_binary mnem in
+      let opcode = v land 0xff and pfx = v lsr 8 in
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src ] when is_xmm d ->
            emit_rm st ~legacy:(append_packed legacy pfx) ~w:false
