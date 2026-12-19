@@ -20905,6 +20905,10 @@ let test_float_bit_pattern () =
        \    top = sub 0, 1\n\
        \    tu = uitofp top as f32\n\
        \    c10 = fcmp_eq tu, 18446744073709551616.0\n\
+       \    disc = add 1152921573326323712, 1\n\
+       \    df = sitofp disc as f32\n\
+       \    dz = bitcast df as i64\n\
+       \    c11 = eq dz, 1568669697\n\
        \    a1 = and c1, c2\n\
        \    a2 = and c3, c4\n\
        \    a3 = and c5, c6\n\
@@ -20913,7 +20917,8 @@ let test_float_bit_pattern () =
        \    a6 = and c9, c10\n\
        \    a7 = and a5, a6\n\
        \    a8 = and a4, a7\n\
-       \    all = and a8, a3\n\
+       \    a9 = and a8, c11\n\
+       \    all = and a9, a3\n\
        \    !slot\n\
        \    !x\n\
        \    !y\n\
@@ -20948,6 +20953,11 @@ let test_float_bit_pattern () =
        \    !a6\n\
        \    !a7\n\
        \    !a8\n\
+       \    !disc\n\
+       \    !df\n\
+       \    !dz\n\
+       \    !c11\n\
+       \    !a9\n\
        \    br all -> L_OK, L_BAD\n\
        L_OK:\n\
        \    !all\n\

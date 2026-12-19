@@ -758,6 +758,39 @@ let sign_extend bits v =
     let shift = 64 - bits in
     Int64.shift_right (Int64.shift_left v shift) shift
 
+(* Single-rounding (RNE) integer -> f32, returned in the internal
+   f64 representation.  Going via f64 double-rounds: 2^60+2^36+1
+   would land on 2^60 instead of 2^60+2^37, diverging from ASM
+   cvtsi2ss. *)
+let f32_of_u64 v =
+  if v = 0L then 0.0
+  else begin
+    let e = ref 63 in
+    while Int64.logand v (Int64.shift_left 1L !e) = 0L do decr e done;
+    if !e <= 23 then Int64.to_float v
+    else begin
+      let shift = !e - 23 in
+      let mant = ref (Int64.shift_right_logical v shift) in
+      let rem = Int64.logand v
+          (Int64.sub (Int64.shift_left 1L shift) 1L) in
+      let half = Int64.shift_left 1L (shift - 1) in
+      if rem > half || (rem = half && Int64.logand !mant 1L = 1L)
+      then mant := Int64.add !mant 1L;
+      let e = ref !e in
+      if !mant = 16777216L then begin
+        mant := Int64.shift_right_logical !mant 1; incr e
+      end;
+      let bits = Int64.logor
+          (Int64.shift_left (Int64.of_int (!e + 127)) 23)
+          (Int64.logand !mant 0x7FFFFFL) in
+      Int32.float_of_bits (Int64.to_int32 bits)
+    end
+  end
+
+let f32_of_i64 v =
+  if v >= 0L then f32_of_u64 v
+  else -. f32_of_u64 (Int64.neg v)
+
 let rec to_int64 = function
   | VInt n -> n
   | VFloat f -> Int64.bits_of_float f
@@ -1228,22 +1261,17 @@ let eval_op op a b c target_ty ~lhs_ty =
       VInt (sign_extend bits (iv a))
   | Op_fptosi -> VInt (trunc target_ty (Int64.of_float (fv a)))
   | Op_sitofp ->
-      let f = Int64.to_float (iv a) in
-      (* target f32 rounds to single precision (internal rep stays
-         double); via f64 is innocuous double rounding, 53 >= 2*24+2 *)
-      if target_ty = Some F32 then
-        VFloat (Int32.float_of_bits (Int32.bits_of_float f))
-      else VFloat f
+      if target_ty = Some F32 then VFloat (f32_of_i64 (iv a))
+      else VFloat (Int64.to_float (iv a))
   | Op_uitofp ->
       let n = iv a in
       if target_ty = Some F32 then begin
         let round32 f = Int32.float_of_bits (Int32.bits_of_float f) in
-        if Int64.compare n 0L >= 0 then VFloat (round32 (Int64.to_float n))
+        if Int64.compare n 0L >= 0 then VFloat (f32_of_u64 n)
         else
           (* mirror ASM: cvtsi2ss of (n + 2^63), then addss 2^63 *)
           let a = Int64.logxor n Int64.min_int in
-          VFloat (round32 (round32 (Int64.to_float a)
-                            +. 9223372036854775808.0))
+          VFloat (round32 (f32_of_u64 a +. 9223372036854775808.0))
       end
       else if Int64.compare n 0L >= 0 then VFloat (Int64.to_float n)
       else VFloat (18446744073709551616.0 +. Int64.to_float n)
@@ -1255,7 +1283,9 @@ let eval_op op a b c target_ty ~lhs_ty =
   | Op_fpext -> VFloat (fv a)
   | Op_bitcast ->
       (match (a, target_ty) with
-       | VFloat f, Some t when is_integer t ->
+       | _, Some t when is_integer t && is_float lhs_ty ->
+           (* fv covers boxed VInt f64 bit patterns too, as ASM does *)
+           let f = fv a in
            let bits =
              if lhs_ty = F32 then
                (* zero-extend the 32-bit pattern (ASM movd eax);
