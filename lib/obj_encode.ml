@@ -130,7 +130,12 @@ type state = {
   mutable rm_rex_b : bool;
   mutable rm_rex_x : bool;
   mutable rm_force_rex : bool;
-  mutable rm_reloc : (int * int * string * int64) option;
+  (* pending r/m relocation, flattened scalars: off < 0 = none;
+     avoids an option+tuple allocation per rip/label mem operand *)
+  mutable rm_reloc_off : int;
+  mutable rm_reloc_ty : int;
+  mutable rm_reloc_label : string;
+  mutable rm_reloc_add : int64;
 }
 
 let section_props = function
@@ -198,19 +203,21 @@ let mem_plan_into st (m : mem) (reg_idx : int) : unit =
     reg_index r
   in
   st.rm_rex_b <- false; st.rm_rex_x <- false;
-  st.rm_force_rex <- false; st.rm_reloc <- None;
+  st.rm_force_rex <- false; st.rm_reloc_off <- -1;
   match (m.mrip_label, m.mlabel) with
   | Some label, _ ->
       if m.mbase <> None || m.mindex <> None then
         fail "rip-relative with base/index";
       put 0 (modrm 0 5); put_imm 1 4 0L; st.rm_len <- 5;
-      st.rm_reloc <- Some (1, 2, label, Int64.sub m.mdisp 4L)
+      st.rm_reloc_off <- 1; st.rm_reloc_ty <- 2;
+      st.rm_reloc_label <- label; st.rm_reloc_add <- Int64.sub m.mdisp 4L
   | None, Some label ->
       if m.mbase <> None || m.mindex <> None then
         fail "label with base/index in mem operand";
       put 0 (modrm 0 4); put 1 (sib 1 4 5); put_imm 2 4 0L;
       st.rm_len <- 6;
-      st.rm_reloc <- Some (2, 11, label, m.mdisp)
+      st.rm_reloc_off <- 2; st.rm_reloc_ty <- 11;
+      st.rm_reloc_label <- label; st.rm_reloc_add <- m.mdisp
   | None, None ->
       (match (m.mbase, m.mindex) with
        | None, None ->
@@ -257,7 +264,7 @@ let rm_plan_into st (reg_idx : int) (op : operand) : unit =
         (Char.chr (0xc0 lor ((reg_idx land 7) lsl 3) lor (i land 7)));
       st.rm_len <- 1;
       st.rm_rex_b <- i >= 8; st.rm_rex_x <- false;
-      st.rm_reloc <- None; st.rm_force_rex <- reg_needs_rex r
+      st.rm_reloc_off <- -1; st.rm_force_rex <- reg_needs_rex r
   | Mem m -> mem_plan_into st m reg_idx
   | _ -> fail "operand is not reg/mem"
 
@@ -279,13 +286,13 @@ let emit_rm st ~legacy ~w ~reg_idx ~opcode ~rm ~imm_n ~imm_v ~force_rex =
   add_packed sec.sbuf opcode;
   let plan_off = Buffer.length sec.sbuf in
   Buffer.add_subbytes sec.sbuf st.rm_scratch 0 st.rm_len;
-  (match st.rm_reloc with
-   | Some (off, ty, label, add) ->
-       reference st label;
-       st.relocs <-
-         { rsec = st.cur; roff = plan_off + off; rtype = ty;
-           rlabel = label; radd = add } :: st.relocs
-   | None -> ());
+  if st.rm_reloc_off >= 0 then begin
+    reference st st.rm_reloc_label;
+    st.relocs <-
+      { rsec = st.cur; roff = plan_off + st.rm_reloc_off;
+        rtype = st.rm_reloc_ty; rlabel = st.rm_reloc_label;
+        radd = st.rm_reloc_add } :: st.relocs
+  end;
   add_imm sec.sbuf imm_n imm_v
 
 let emit_packed st p =
@@ -1869,7 +1876,8 @@ let new_state () =
     reject_bucket = None;
     rm_scratch = Bytes.create 8; rm_len = 0;
     rm_rex_b = false; rm_rex_x = false; rm_force_rex = false;
-    rm_reloc = None }
+    rm_reloc_off = -1; rm_reloc_ty = 0; rm_reloc_label = "";
+    rm_reloc_add = 0L }
 
 let encode_reject st why =
   let bucket =
