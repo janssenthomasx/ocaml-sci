@@ -1385,17 +1385,28 @@ let build_elf st =
   in
   List.iter (fun name -> ignore (get_section st name)) content_names;
   (* decide which relocations use a section symbol; returns
-     (symbol key, addend, section-symbol section if any).  Key is
-     a symbol name or "\x00sec:<section>" for a section symbol. *)
-  (* Classification is a pure function of rlabel (globals and
-     aliases are frozen here), so memoise (key, addend delta,
-     section) per label: repeated calls to the same extern or
-     local otherwise redo the alias walk, two membership
-     probes and the section-key concatenation per relocation.
-     The carried key string is shared, never mutated. *)
+     (addend, section-symbol section if any, symbol-index cell).
+     Classification is a pure function of rlabel (globals and
+     aliases are frozen here), so memoise it per label:
+     repeated calls to the same extern or local otherwise redo
+     the alias walk, two membership probes and the section-key
+     concatenation per relocation.  The index cell is shared
+     per symbol key (a name, or "\x00sec:<section>" for a
+     section symbol) and backfilled once the symbol table
+     exists, so the rela write loop reads an int instead of
+     hashing the key per relocation. *)
   let reloc_target_memo = Hashtbl.create 256 in
+  let key_cells = Hashtbl.create 256 in
+  let cell_of_key key =
+    match Hashtbl.find_opt key_cells key with
+    | Some cell -> cell
+    | None ->
+        let cell = ref (-1) in
+        Hashtbl.replace key_cells key cell;
+        cell
+  in
   let reloc_target r =
-    let (key, delta, sec_opt) =
+    let (delta, sec_opt, cell) =
       match Hashtbl.find_opt reloc_target_memo r.rlabel with
       | Some v -> v
       | None ->
@@ -1404,13 +1415,14 @@ let build_elf st =
             | Some (tsec, toff)
               when not (Hashtbl.mem st.globals r.rlabel)
                    && not (Hashtbl.mem st.aliases r.rlabel) ->
-                ("\x00sec:" ^ tsec, Int64.of_int toff, Some tsec)
-            | _ -> (r.rlabel, 0L, None)
+                (Int64.of_int toff, Some tsec,
+                 cell_of_key ("\x00sec:" ^ tsec))
+            | _ -> (0L, None, cell_of_key r.rlabel)
           in
           Hashtbl.replace reloc_target_memo r.rlabel v;
           v
     in
-    (key, Int64.add r.radd delta, sec_opt)
+    (Int64.add r.radd delta, sec_opt, cell)
   in
   (* Relocations bucketed by section, each target resolved once
      and carried with the entry.  No sort: section buffers only
@@ -1434,7 +1446,7 @@ let build_elf st =
         bc
   in
   let scan is_fixup r =
-    let (key, add, sec_opt) = reloc_target r in
+    let (add, sec_opt, cell) = reloc_target r in
     (match sec_opt with
      | Some sec ->
          if not (List.mem sec !needed_section_syms) then
@@ -1442,8 +1454,8 @@ let build_elf st =
      | None -> ());
     let (fbucket, dbucket, count) = bucket_of r.rsec in
     incr count;
-    if is_fixup then fbucket := (r, key, add) :: !fbucket
-    else dbucket := (r, key, add) :: !dbucket
+    if is_fixup then fbucket := (r, cell, add) :: !fbucket
+    else dbucket := (r, cell, add) :: !dbucket
   in
   List.iter (scan true) !fixup_relocs;
   List.iter (scan false) st.relocs;
@@ -1581,11 +1593,14 @@ let build_elf st =
        if not (Hashtbl.mem sym_index_tbl k) then
          Hashtbl.replace sym_index_tbl k i)
     symbols;
-  let sym_index_of_key key =
-    match Hashtbl.find_opt sym_index_tbl key with
-    | Some i -> i
-    | None -> fail "internal: relocation symbol %s missing" key
-  in
+  (* backfill the shared index cells carried by reloc entries:
+     one hash probe per distinct key, none per relocation *)
+  Hashtbl.iter
+    (fun key cell ->
+       match Hashtbl.find_opt sym_index_tbl key with
+       | Some i -> cell := i
+       | None -> fail "internal: relocation symbol %s missing" key)
+    key_cells;
   (* string tables *)
   let build_strtab iter_names =
     let buf = Buffer.create 256 in
@@ -1697,11 +1712,10 @@ let build_elf st =
        else if name = ".shstrtab" then Buffer.add_string out shstrtab
        else if is_rela name then
          List.iter
-           (fun (r, key, add) ->
+           (fun (r, cell, add) ->
               let info =
                 Int64.logor
-                  (Int64.shift_left
-                     (Int64.of_int (sym_index_of_key key)) 32)
+                  (Int64.shift_left (Int64.of_int !cell) 32)
                   (Int64.of_int r.rtype)
               in
               put 8 (Int64.of_int r.roff);
