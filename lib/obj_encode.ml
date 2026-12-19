@@ -1286,15 +1286,31 @@ let type_code st name =
   | Some other -> fail "unsupported .type %s for %s" other name
 
 let build_elf st =
-  (* resolve aliases to (section, offset) or undefined *)
-  let rec resolve_alias seen name =
-    if List.mem name seen then fail "cyclic .set alias %s" name;
-    match Hashtbl.find_opt st.labels name with
-    | Some loc -> Some loc
+  (* resolve aliases to (section, offset) or undefined.
+     Labels/aliases are frozen once build_elf runs (only
+     referenced/sections still mutate), so resolution is a pure
+     function of the name and memoised: fixups, reloc targets
+     and mk_symbol otherwise re-walk the same chains and
+     re-hash the same names per relocation.  Only the entry
+     name is stored, after the walk completes, so a cyclic
+     chain still fails on every attempt exactly as before. *)
+  let resolve_memo = Hashtbl.create 256 in
+  let resolve_alias _seen name =
+    match Hashtbl.find_opt resolve_memo name with
+    | Some loc -> loc
     | None ->
-        (match Hashtbl.find_opt st.aliases name with
-         | Some target -> resolve_alias (name :: seen) target
-         | None -> None)
+        let rec walk seen name =
+          if List.mem name seen then fail "cyclic .set alias %s" name;
+          match Hashtbl.find_opt st.labels name with
+          | Some loc -> Some loc
+          | None ->
+              (match Hashtbl.find_opt st.aliases name with
+               | Some target -> walk (name :: seen) target
+               | None -> None)
+        in
+        let loc = walk [] name in
+        Hashtbl.replace resolve_memo name loc;
+        loc
   in
   List.iter
     (fun name ->
@@ -1371,14 +1387,30 @@ let build_elf st =
   (* decide which relocations use a section symbol; returns
      (symbol key, addend, section-symbol section if any).  Key is
      a symbol name or "\x00sec:<section>" for a section symbol. *)
+  (* Classification is a pure function of rlabel (globals and
+     aliases are frozen here), so memoise (key, addend delta,
+     section) per label: repeated calls to the same extern or
+     local otherwise redo the alias walk, two membership
+     probes and the section-key concatenation per relocation.
+     The carried key string is shared, never mutated. *)
+  let reloc_target_memo = Hashtbl.create 256 in
   let reloc_target r =
-    match resolve_alias [] r.rlabel with
-    | Some (tsec, toff)
-      when not (Hashtbl.mem st.globals r.rlabel)
-           && not (Hashtbl.mem st.aliases r.rlabel) ->
-        ("\x00sec:" ^ tsec, Int64.add r.radd (Int64.of_int toff),
-         Some tsec)
-    | _ -> (r.rlabel, r.radd, None)
+    let (key, delta, sec_opt) =
+      match Hashtbl.find_opt reloc_target_memo r.rlabel with
+      | Some v -> v
+      | None ->
+          let v =
+            match resolve_alias [] r.rlabel with
+            | Some (tsec, toff)
+              when not (Hashtbl.mem st.globals r.rlabel)
+                   && not (Hashtbl.mem st.aliases r.rlabel) ->
+                ("\x00sec:" ^ tsec, Int64.of_int toff, Some tsec)
+            | _ -> (r.rlabel, 0L, None)
+          in
+          Hashtbl.replace reloc_target_memo r.rlabel v;
+          v
+    in
+    (key, Int64.add r.radd delta, sec_opt)
   in
   (* Relocations bucketed by section, each target resolved once
      and carried with the entry.  No sort: section buffers only
