@@ -13591,6 +13591,23 @@ and exec_body it fsig args =
   let frame : (string, tvalue) Hashtbl.t = Hashtbl.create 32 in
   let frame_ty : (string, prim_type) Hashtbl.t = Hashtbl.create 32 in
   let fallible_payload : (string, prim_type) Hashtbl.t = Hashtbl.create 8 in
+  (* stack_alloc slots, keyed by dst like the ASM frame layout: one
+     fixed zeroed slot per dst per invocation, reused on every
+     execution (e.g. each loop iteration), removed on exit.  A fresh
+     block per execution retained every temporary forever (seg80:
+     ~91KB/round RSS growth in the interpreter). *)
+  let stack_blocks : (string, int) Hashtbl.t = Hashtbl.create 8 in
+  let drop_stack_blocks () =
+    Hashtbl.iter
+      (fun _ id ->
+         (match Hashtbl.find_opt it.blocks id with
+          | Some bytes ->
+              clear_overlay_range it id 0L (Bytes.length bytes)
+          | None -> ());
+         block_remove it id)
+      stack_blocks;
+    Hashtbl.clear stack_blocks
+  in
   let set_ty n t = Hashtbl.replace frame_ty n t in
   let ty_of_reg n =
     match Hashtbl.find_opt frame_ty n with Some t -> t | None -> I64
@@ -13660,19 +13677,41 @@ and exec_body it fsig args =
   let pc = ref lo in
   let finished = ref None in
   let trace = Sys.getenv_opt "SA_TRACE" <> None in
-  while !finished = None && !pc < hi do
+  (try
+     while !finished = None && !pc < hi do
     step_gas it;
     let inst = m.insts.(!pc) in
     if trace then
       Printf.eprintf "[trace] %s: %d: %s\n%!" fsig.fname !pc inst.raw_text;
     (match inst.body with
-     | Alloc { dst; size; stack = _; arena = _ } ->
+     | Alloc { dst; size; stack; arena = _ } ->
          let n64 = to_int64 (eval_value it frame size) in
          if Int64.compare n64 0L < 0 || Int64.compare n64 0x40000000L > 0 then
            raise (Panic_exn (107, "allocation size out of range"));
-         let id = !(it.next_block) in
-         incr it.next_block;
-         block_put it id (Bytes.make (Int64.to_int n64) '\000');
+         let n = Int64.to_int n64 in
+         let id =
+           match if stack then Hashtbl.find_opt stack_blocks dst else None with
+           | Some id ->
+               (match Hashtbl.find_opt it.blocks id with
+                | Some bytes when Bytes.length bytes >= n ->
+                    Bytes.fill bytes 0 (Bytes.length bytes) '\000';
+                    clear_overlay_range it id 0L (Bytes.length bytes);
+                    id
+                | Some bytes ->
+                    clear_overlay_range it id 0L (Bytes.length bytes);
+                    block_put it id (Bytes.make n '\000');
+                    id
+                | None ->
+                    (* slot was freed through an extern; start fresh *)
+                    block_put it id (Bytes.make n '\000');
+                    id)
+           | None ->
+               let id = !(it.next_block) in
+               incr it.next_block;
+               block_put it id (Bytes.make n '\000');
+               if stack then Hashtbl.replace stack_blocks dst id;
+               id
+         in
          set_reg frame dst (VPtr (id, 0L));
          set_ty dst Ptr;
          incr pc
@@ -13986,7 +14025,11 @@ and exec_body it fsig args =
          else
            raise
              (Panic_exn (102, "native escape ($) unsupported in interpreter")))
-  done;
+     done
+   with exn ->
+     drop_stack_blocks ();
+     raise exn);
+  drop_stack_blocks ();
   match !finished with
   | Some v -> v
   | None -> raise (Runtime_error "control fell off the end of a function")
