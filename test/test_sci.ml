@@ -20893,11 +20893,27 @@ let test_float_bit_pattern () =
        \    store slot+0, 3.141592653589793 as f64\n\
        \    fw = load slot+0 as f32\n\
        \    c6 = fcmp_ne fw, 3.141592653589793\n\
+       \    big = add 16777216, 1\n\
+       \    sf = sitofp big as f32\n\
+       \    c7 = fcmp_eq sf, 16777216.0\n\
+       \    uf = uitofp big as f32\n\
+       \    c8 = fcmp_eq uf, 16777216.0\n\
+       \    neg = sub 0, 2\n\
+       \    nf = sitofp neg as f32\n\
+       \    bz = bitcast nf as i64\n\
+       \    c9 = eq bz, 3221225472\n\
+       \    top = sub 0, 1\n\
+       \    tu = uitofp top as f32\n\
+       \    c10 = fcmp_eq tu, 18446744073709551616.0\n\
        \    a1 = and c1, c2\n\
        \    a2 = and c3, c4\n\
        \    a3 = and c5, c6\n\
        \    a4 = and a1, a2\n\
-       \    all = and a4, a3\n\
+       \    a5 = and c7, c8\n\
+       \    a6 = and c9, c10\n\
+       \    a7 = and a5, a6\n\
+       \    a8 = and a4, a7\n\
+       \    all = and a8, a3\n\
        \    !slot\n\
        \    !x\n\
        \    !y\n\
@@ -20916,6 +20932,22 @@ let test_float_bit_pattern () =
        \    !s\n\
        \    !a1\n\
        \    !a2\n\
+       \    !big\n\
+       \    !sf\n\
+       \    !c7\n\
+       \    !uf\n\
+       \    !c8\n\
+       \    !neg\n\
+       \    !nf\n\
+       \    !bz\n\
+       \    !c9\n\
+       \    !top\n\
+       \    !tu\n\
+       \    !c10\n\
+       \    !a5\n\
+       \    !a6\n\
+       \    !a7\n\
+       \    !a8\n\
        \    br all -> L_OK, L_BAD\n\
        L_OK:\n\
        \    !all\n\

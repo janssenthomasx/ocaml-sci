@@ -1227,10 +1227,25 @@ let eval_op op a b c target_ty ~lhs_ty =
       let bits = match target_ty with Some t -> prim_type_bits t | None -> 64 in
       VInt (sign_extend bits (iv a))
   | Op_fptosi -> VInt (trunc target_ty (Int64.of_float (fv a)))
-  | Op_sitofp -> VFloat (Int64.to_float (iv a))
+  | Op_sitofp ->
+      let f = Int64.to_float (iv a) in
+      (* target f32 rounds to single precision (internal rep stays
+         double); via f64 is innocuous double rounding, 53 >= 2*24+2 *)
+      if target_ty = Some F32 then
+        VFloat (Int32.float_of_bits (Int32.bits_of_float f))
+      else VFloat f
   | Op_uitofp ->
       let n = iv a in
-      if Int64.compare n 0L >= 0 then VFloat (Int64.to_float n)
+      if target_ty = Some F32 then begin
+        let round32 f = Int32.float_of_bits (Int32.bits_of_float f) in
+        if Int64.compare n 0L >= 0 then VFloat (round32 (Int64.to_float n))
+        else
+          (* mirror ASM: cvtsi2ss of (n + 2^63), then addss 2^63 *)
+          let a = Int64.logxor n Int64.min_int in
+          VFloat (round32 (round32 (Int64.to_float a)
+                            +. 9223372036854775808.0))
+      end
+      else if Int64.compare n 0L >= 0 then VFloat (Int64.to_float n)
       else VFloat (18446744073709551616.0 +. Int64.to_float n)
   | Op_fptrunc ->
       let f = fv a in
@@ -1243,7 +1258,10 @@ let eval_op op a b c target_ty ~lhs_ty =
        | VFloat f, Some t when is_integer t ->
            let bits =
              if lhs_ty = F32 then
-               Int64.of_int (Int32.to_int (Int32.bits_of_float f))
+               (* zero-extend the 32-bit pattern (ASM movd eax);
+                  sign extension made -2.0f bitcast to i64 negative *)
+               Int64.logand (Int64.of_int32 (Int32.bits_of_float f))
+                 0xFFFFFFFFL
              else Int64.bits_of_float f
            in
            let masked = mask_for_bits (prim_type_bits t) bits in

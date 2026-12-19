@@ -702,7 +702,12 @@ let emit_op ctx dst op a b c target_ty =
        store_op ctx "rax" dst
    | Op_sitofp ->
        load_op ctx "rax" a;
-       emit ctx "    cvtsi2sd xmm0, rax";
+       if target_ty = Some F32 then begin
+         (* direct int64 -> f32 rounding, widened to internal f64 *)
+         emit ctx "    cvtsi2ss xmm0, rax";
+         emit ctx "    cvtss2sd xmm0, xmm0"
+       end else
+         emit ctx "    cvtsi2sd xmm0, rax";
        emit ctx "    movq rax, xmm0";
        store_op ctx "rax" dst
    | Op_uitofp ->
@@ -712,14 +717,26 @@ let emit_op ctx dst op a b c target_ty =
        emit ctx "    test rax, rax";
        emit2 ctx "    jns " (l_ok);
        emit ctx "    btc rax, 63";
-       emit ctx "    cvtsi2sd xmm0, rax";
-       emit ctx "    mov rax, 0x43e0000000000000";
-       emit ctx "    movq xmm1, rax";
-       emit ctx "    addsd xmm0, xmm1";
+       if target_ty = Some F32 then begin
+         emit ctx "    cvtsi2ss xmm0, rax";
+         emit ctx "    mov eax, 0x5f000000";
+         emit ctx "    movd xmm1, eax";
+         emit ctx "    addss xmm0, xmm1"
+       end else begin
+         emit ctx "    cvtsi2sd xmm0, rax";
+         emit ctx "    mov rax, 0x43e0000000000000";
+         emit ctx "    movq xmm1, rax";
+         emit ctx "    addsd xmm0, xmm1"
+       end;
        emit2 ctx "    jmp " (l_done);
        emit2 ctx l_ok ":";
-       emit ctx "    cvtsi2sd xmm0, rax";
+       if target_ty = Some F32 then
+         emit ctx "    cvtsi2ss xmm0, rax"
+       else
+         emit ctx "    cvtsi2sd xmm0, rax";
        emit2 ctx l_done ":";
+       if target_ty = Some F32 then
+         emit ctx "    cvtss2sd xmm0, xmm0";
        emit ctx "    movq rax, xmm0";
        store_op ctx "rax" dst
    | Op_fptrunc ->
