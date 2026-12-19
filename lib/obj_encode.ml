@@ -1272,6 +1272,7 @@ let encode_item st = function
 
 type symbol = {
   sym_name : string;
+  mutable sym_name_off : int; (* strtab offset, backfilled *)
   sym_info : int; (* bind lsl 4 lor type *)
   sym_shndx : int;
   sym_value : int64;
@@ -1348,6 +1349,7 @@ let build_elf st =
      order) and consing yields emission order, roff ascending
      per section. *)
   let fixup_relocs = ref [] in
+  let last_patch_sec = ref ("", Bytes.empty) in
   List.iter
     (fun fx ->
        let target = resolve_alias [] fx.flabel in
@@ -1356,10 +1358,14 @@ let build_elf st =
          when tsec = fx.fsec
               && (not fx.fplt || is_local_label fx.flabel) ->
            let rel = toff - (fx.foff + 4) in
-           let data = Hashtbl.find sec_bytes fx.fsec in
-           List.iteri
-             (fun i b -> Bytes.set data (fx.foff + i) (Char.chr b))
-             (imm_bytes 4 (Int64.of_int rel))
+           let data =
+             if fst !last_patch_sec = fx.fsec then snd !last_patch_sec
+             else begin
+               let d = Hashtbl.find sec_bytes fx.fsec in
+               last_patch_sec := (fx.fsec, d); d
+             end
+           in
+           Bytes.set_int32_le data fx.foff (Int32.of_int rel)
        | _ ->
            if is_local_label fx.flabel && target = None then
              fail "undefined local label %s" fx.flabel;
@@ -1395,6 +1401,7 @@ let build_elf st =
      section symbol) and backfilled once the symbol table
      exists, so the rela write loop reads an int instead of
      hashing the key per relocation. *)
+  let needed_section_syms = ref [] in
   let reloc_target_memo = Hashtbl.create 256 in
   let key_cells = Hashtbl.create 256 in
   let cell_of_key key =
@@ -1415,6 +1422,13 @@ let build_elf st =
             | Some (tsec, toff)
               when not (Hashtbl.mem st.globals r.rlabel)
                    && not (Hashtbl.mem st.aliases r.rlabel) ->
+                (* first scan of this label is the first scan that
+                   can register tsec via it, so registering here
+                   (memo miss) keeps first-seen order while the
+                   List.mem runs once per distinct label, not per
+                   relocation *)
+                if not (List.mem tsec !needed_section_syms) then
+                  needed_section_syms := tsec :: !needed_section_syms;
                 (Int64.of_int toff, Some tsec,
                  cell_of_key ("\x00sec:" ^ tsec))
             | _ -> (0L, None, cell_of_key r.rlabel)
@@ -1436,22 +1450,24 @@ let build_elf st =
      the old stable-sort tie order (fixup before direct on
      equal roff, via <= in the merge) are preserved. *)
   let relocs_by_sec_tbl = Hashtbl.create 8 in
-  let needed_section_syms = ref [] in
+  let last_bucket = ref ("", (ref [], ref [], ref 0)) in
   let bucket_of rsec =
-    match Hashtbl.find_opt relocs_by_sec_tbl rsec with
-    | Some bc -> bc
-    | None ->
-        let bc = (ref [], ref [], ref 0) in
-        Hashtbl.replace relocs_by_sec_tbl rsec bc;
-        bc
+    if fst !last_bucket = rsec then snd !last_bucket
+    else begin
+      let bc =
+        match Hashtbl.find_opt relocs_by_sec_tbl rsec with
+        | Some bc -> bc
+        | None ->
+            let bc = (ref [], ref [], ref 0) in
+            Hashtbl.replace relocs_by_sec_tbl rsec bc;
+            bc
+      in
+      last_bucket := (rsec, bc);
+      bc
+    end
   in
   let scan is_fixup r =
-    let (add, sec_opt, cell) = reloc_target r in
-    (match sec_opt with
-     | Some sec ->
-         if not (List.mem sec !needed_section_syms) then
-           needed_section_syms := sec :: !needed_section_syms
-     | None -> ());
+    let (add, _sec_opt, cell) = reloc_target r in
     let (fbucket, dbucket, count) = bucket_of r.rsec in
     incr count;
     if is_fixup then fbucket := (r, cell, add) :: !fbucket
@@ -1562,23 +1578,23 @@ let build_elf st =
     in
     match resolve_alias [] name with
     | Some (sec, off) ->
-        { sym_name = name; sym_info = (bind lsl 4) lor ty;
+        { sym_name = name; sym_name_off = 0; sym_info = (bind lsl 4) lor ty;
           sym_shndx = sec_index sec; sym_value = Int64.of_int off }
     | None ->
-        { sym_name = name; sym_info = (bind lsl 4) lor ty;
+        { sym_name = name; sym_name_off = 0; sym_info = (bind lsl 4) lor ty;
           sym_shndx = 0; sym_value = 0L }
   in
   let section_syms =
     List.map
       (fun sec ->
-         { sym_name = sec; sym_info = 3 (* LOCAL SECTION *);
+         { sym_name = sec; sym_name_off = 0; sym_info = 3 (* LOCAL SECTION *);
            sym_shndx = sec_index sec; sym_value = 0L })
       needed_section_syms
   in
   let n_section_syms = List.length section_syms in
   let n_symbols = 1 + n_local + n_section_syms + n_global in
   let symbols =
-    { sym_name = ""; sym_info = 0; sym_shndx = 0; sym_value = 0L }
+    { sym_name = ""; sym_name_off = 0; sym_info = 0; sym_shndx = 0; sym_value = 0L }
     :: List.map (mk_symbol 0) local_names
     @ section_syms
     @ List.map (mk_symbol 1) global_names
@@ -1619,6 +1635,7 @@ let build_elf st =
   let (strtab, str_off) =
     build_strtab (fun f -> List.iter (fun s -> f s.sym_name) symbols)
   in
+  List.iter (fun s -> s.sym_name_off <- str_off s.sym_name) symbols;
   let (shstrtab, shstr_off) =
     build_strtab (fun f -> f ""; List.iter f final_names)
   in
@@ -1679,7 +1696,6 @@ let build_elf st =
      | _ -> fail "internal: bad put width");
     cur := !cur + n
   in
-  let add_char c = Bytes.set out !cur c; incr cur in
   let add_string s =
     let len = String.length s in
     Bytes.blit_string s 0 out !cur len; cur := !cur + len
@@ -1712,26 +1728,27 @@ let build_elf st =
        if name = ".symtab" then
          List.iter
            (fun s ->
-              put 4 (Int64.of_int (str_off s.sym_name));
-              add_char (Char.chr s.sym_info);
-              incr cur; (* visibility zero *)
-              put 2 (Int64.of_int s.sym_shndx);
-              put 8 s.sym_value;
-              put 8 0L)
+              (* explicit offsets, one cursor step per entry;
+                 visibility and st_size ride the zero fill *)
+              Bytes.set_int32_le out !cur (Int32.of_int s.sym_name_off);
+              Bytes.set_int32_le out (!cur + 4)
+                (Int32.of_int (s.sym_info lor (s.sym_shndx lsl 16)));
+              Bytes.set_int64_le out (!cur + 8) s.sym_value;
+              cur := !cur + 24)
            symbols
        else if name = ".strtab" then add_string strtab
        else if name = ".shstrtab" then add_string shstrtab
        else if is_rela name then
          List.iter
            (fun (r, cell, add) ->
-              let info =
-                Int64.logor
-                  (Int64.shift_left (Int64.of_int !cell) 32)
-                  (Int64.of_int r.rtype)
-              in
-              put 8 (Int64.of_int r.roff);
-              put 8 info;
-              put 8 add)
+              (* r_offset high half rides the zero fill (roff is
+                 a section offset, < 2^31); r_info split into
+                 type/sym halves avoids Int64 boxing per reloc *)
+              Bytes.set_int32_le out !cur (Int32.of_int r.roff);
+              Bytes.set_int32_le out (!cur + 8) (Int32.of_int r.rtype);
+              Bytes.set_int32_le out (!cur + 12) (Int32.of_int !cell);
+              Bytes.set_int64_le out (!cur + 16) add;
+              cur := !cur + 24)
            (relocs_by_sec (rela_target name))
        else if type_of name <> 8 (* not NOBITS *) then
          add_bytes (Hashtbl.find sec_bytes name))
