@@ -1689,6 +1689,7 @@ sa_http_server_resp_new sa_http_server_resp_send
 sa_http_server_resp_set_content_type sa_http_server_resp_free
 sa_http_server_resp_stream_write sa_http_server_resp_stream_flush
 sa_http_server_resp_stream_end sa_http_server_resp_stream_free
+sa_http_server_resp_stream_abort
 sa_http_server_free sa_http_server_new_v2 sa_http_server_start_v2
 sa_http_server_accept_v2 sa_http_server_try_ready_v2 sa_http_server_hist_v2
 sa_http_server_hist_reset_v2 sa_http_server_req_free_v2
@@ -1699,6 +1700,7 @@ sa_http_server_resp_send_v2 sa_http_server_resp_send_head_v2
 sa_http_server_resp_stream_new_v2 sa_http_server_resp_stream_add_header_v2
 sa_http_server_resp_stream_write_v2 sa_http_server_resp_stream_flush_v2
 sa_http_server_resp_stream_end_v2 sa_http_server_resp_stream_free_v2
+sa_http_server_resp_stream_abort_v2
 sa_http_server_req_peer_addr_v2 sa_http_server_resp_send_file_v2
 sa_http_server_set_max_body_bytes sa_http_server_stop_serving
 sa_http_server_serve_threaded sa_http_server_websocket_upgrade
@@ -31303,7 +31305,7 @@ sa_http_server_resp_stream_write:
     pop rbx
     ret|};
   end;
-  if (declared "sa_http_server_resp_stream_flush" || declared "sa_http_server_resp_stream_end" || declared "sa_http_server_resp_send" || declared "sa_http_server_resp_stream_free" || declared "sa_http_server_resp_free" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_send_v2" || declared "sa_http_server_resp_send_head_v2" || declared "sa_http_server_resp_stream_flush_v2" || declared "sa_http_server_resp_stream_end_v2" || declared "sa_http_server_resp_stream_free_v2" || declared "sa_http_server_serve_threaded" || !gate_http_server_v2) && not (defined "sa_http_server_resp_stream_flush") && not (defined "sa_http_server_resp_stream_end") && not (defined "sa_http_server_resp_send") && not (defined "sa_http_server_resp_stream_free") && not (defined "sa_http_server_resp_free") then begin
+  if (declared "sa_http_server_resp_stream_flush" || declared "sa_http_server_resp_stream_end" || declared "sa_http_server_resp_stream_abort" || declared "sa_http_server_resp_send" || declared "sa_http_server_resp_stream_free" || declared "sa_http_server_resp_free" || declared "sa_http_server_resp_free_v2" || declared "sa_http_server_resp_send_v2" || declared "sa_http_server_resp_send_head_v2" || declared "sa_http_server_resp_stream_flush_v2" || declared "sa_http_server_resp_stream_end_v2" || declared "sa_http_server_resp_stream_abort_v2" || declared "sa_http_server_resp_stream_free_v2" || declared "sa_http_server_serve_threaded" || !gate_http_server_v2) && not (defined "sa_http_server_resp_stream_flush") && not (defined "sa_http_server_resp_stream_end") && not (defined "sa_http_server_resp_send") && not (defined "sa_http_server_resp_stream_free") && not (defined "sa_http_server_resp_free") then begin
       e {|sa_http_server_resp_stream_flush:
     push rbx
     push r12
@@ -31442,6 +31444,31 @@ sa_http_server_resp_stream_end:
     pop r13
     pop r12
     pop rbx
+    ret
+sa_http_server_resp_stream_abort:
+    mov rcx, rdi
+    dec rcx
+    and ecx, 31
+    mov rax, rcx
+    mov r10, rax
+    shl rax, 5
+    shl r10, 6
+    add rax, r10
+    lea rdx, [rip + sa_http_sresps]
+    add rdx, rax
+    cmp qword ptr [rdx+72], 0
+    je .Lh_sabort_fail
+    cmp qword ptr [rdx+40], 0
+    jne .Lh_sabort_fail
+    mov qword ptr [rdx+40], 1
+    mov qword ptr [rdx+32], 0
+    mov rdi, [rdx]
+    mov eax, 3
+    syscall
+    xor eax, eax
+    ret
+.Lh_sabort_fail:
+    mov eax, 2
     ret
 sa_http_server_resp_send:
     push rbx
@@ -32213,6 +32240,28 @@ sa_http_server_resp_stream_end_v2:
 .Lsv2_se_invalid:
     mov eax, 5
 .Lsv2_se_out:
+    pop rbx
+    ret
+sa_http_server_resp_stream_abort_v2:
+    push rbx
+    mov rbx, rdi
+    call .Lsv2_resp_slot
+    test rax, rax
+    jz .Lsv2_sa_invalid
+    cmp qword ptr [rax+40], 0
+    jne .Lsv2_sa_closed
+    mov rdi, rbx
+    call sa_http_server_resp_stream_abort
+    test eax, eax
+    jz .Lsv2_sa_out
+    mov eax, 6
+    jmp .Lsv2_sa_out
+.Lsv2_sa_closed:
+    mov eax, 2
+    jmp .Lsv2_sa_out
+.Lsv2_sa_invalid:
+    mov eax, 5
+.Lsv2_sa_out:
     pop rbx
     ret
 sa_http_server_resp_stream_free_v2:

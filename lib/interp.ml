@@ -31018,6 +31018,22 @@ and call_builtin it name args =
                 VInt 0L
               with _ -> VInt 2L)
            end)
+  | "sa_http_server_resp_stream_abort" | "sa_http_server_resp_stream_abort_v2" ->
+      (* stream_abort: already-sent head/partial body, then close
+         without the terminal chunk so downstream sees truncation
+         (bad-upstream differential), never a fake-complete body. *)
+      let h = Int64.to_int (to_int64 (need 0)) in
+      (match Hashtbl.find_opt it.http_sresps h with
+       | None -> if Util.ends_with name "_v2" then VInt 5L else VInt 2L
+       | Some r ->
+           if r.hsr_ended then VInt 2L
+           else begin
+             r.hsr_ended <- true;
+             r.hsr_buf <- "";
+             (try Unix.shutdown r.hsr_fd Unix.SHUTDOWN_ALL with _ -> ());
+             (try Unix.close r.hsr_fd with _ -> ());
+             VInt 0L
+           end)
   | "sa_http_server_resp_send" | "sa_http_server_resp_send_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       (match Hashtbl.find_opt it.http_sresps h with

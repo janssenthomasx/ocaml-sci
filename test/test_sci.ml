@@ -14495,6 +14495,164 @@ let test_http_bad_upstream () =
    with e ->
      report "http bad upstream asm" false (Printexc.to_string e))
 
+
+(* stream_abort: flush partial chunked body, abort, downstream
+   must see EOF without terminal chunk. *)
+let http_stream_abort_src_template = {|
+@const HOST = utf8:"127.0.0.1"
+@const BODY = utf8:"hello"
+@extern sa_http_server_new_v2(&out: ptr) -> u32
+@extern sa_http_server_start_v2(server: ptr, &host: ptr, host_len: u64, port: u16) -> u32
+@extern sa_http_server_accept_v2(server: ptr, timeout_ms: u32, &out: ptr) -> u32
+@extern sa_http_server_resp_stream_new_v2(req: ptr, status: u16, &out: ptr) -> u32
+@extern sa_http_server_resp_stream_write_v2(resp: ptr, &body: ptr, body_len: u64, timeout_ms: u32) -> u32
+@extern sa_http_server_resp_stream_flush_v2(resp: ptr) -> u32
+@extern sa_http_server_resp_stream_abort_v2(resp: ptr) -> u32
+@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    sslot = alloc 8
+    qslot = alloc 8
+    pslot = alloc 8
+    out = alloc 8
+    r = call @sa_http_server_new_v2(&sslot)
+    srv = load sslot+0 as i64
+    r = call @sa_http_server_start_v2(srv, &HOST, 9, PORT_NUM)
+    r = call @sa_http_server_accept_v2(srv, 5000, &qslot)
+    req = load qslot+0 as i64
+    r = call @sa_http_server_resp_stream_new_v2(req, 200, &pslot)
+    resp = load pslot+0 as i64
+    r = call @sa_http_server_resp_stream_write_v2(resp, &BODY, 5, 100)
+    r = call @sa_http_server_resp_stream_flush_v2(resp)
+    r = call @sa_http_server_resp_stream_abort_v2(resp)
+    d = add r, 48
+    store out+0, d as u8
+    call @sa_print_bytes(&out, 1)
+    !d
+    !resp
+    !req
+    !srv
+    !r
+    !sslot
+    !qslot
+    !pslot
+    !out
+    return 0
+|}
+
+let test_http_stream_abort () =
+  let free_port () =
+    let s = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Unix.bind s (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+    let p =
+      match Unix.getsockname s with
+      | Unix.ADDR_INET (_, p) -> p
+      | _ -> 0
+    in
+    Unix.close s; p
+  in
+  let client port =
+    let rec connect_try n =
+      try
+        let s = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+        Unix.connect s (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
+        s
+      with _ ->
+        if n <= 0 then raise Exit;
+        Unix.sleepf 0.05; connect_try (n - 1)
+    in
+    let s = connect_try 100 in
+    Unix.setsockopt_float s Unix.SO_RCVTIMEO 5.0;
+    let req = "GET / HTTP/1.1\r\nHost: x\r\n\r\n" in
+    ignore (Unix.write s (Bytes.of_string req) 0 (String.length req));
+    let buf = Buffer.create 256 in
+    let chunk = Bytes.create 4096 in
+    (try
+       while true do
+         let n = Unix.read s chunk 0 4096 in
+         if n = 0 then raise Exit;
+         Buffer.add_subbytes buf chunk 0 n
+       done
+     with Exit | Unix.Unix_error _ -> ());
+    (try Unix.close s with _ -> ());
+    Buffer.contents buf
+  in
+  let check_wire tag wire =
+    let has sub =
+      let rec go i =
+        i + String.length sub <= String.length wire
+        && (String.sub wire i (String.length sub) = sub || go (i + 1))
+      in
+      go 0
+    in
+    report ("http stream abort " ^ tag)
+      (has "hello" && not (has "0\r\n\r\n"))
+      (Printf.sprintf "wire=[%s]" wire)
+  in
+  (* interp in a thread *)
+  (try
+     let port = free_port () in
+     let src =
+       let b = Buffer.create 1024 in
+       let t = http_stream_abort_src_template in
+       let rec go i =
+         if i < String.length t then begin
+           if i + 8 <= String.length t && String.sub t i 8 = "PORT_NUM"
+           then begin Buffer.add_string b (string_of_int port); go (i + 8) end
+           else begin Buffer.add_char b t.[i]; go (i + 1) end
+         end
+       in
+       go 0; Buffer.contents b
+     in
+     (match Unix.fork () with
+      | 0 ->
+          (try ignore (run_str src) with _ -> ());
+          Unix._exit 0
+      | pid ->
+          check_wire "interp" (client port);
+          (try ignore (Unix.waitpid [] pid) with _ -> ()))
+   with e ->
+     report "http stream abort interp" false (Printexc.to_string e));
+  (* asm binary *)
+  (try
+     let port = free_port () in
+     let src =
+       let b = Buffer.create 1024 in
+       let t = http_stream_abort_src_template in
+       let rec go i =
+         if i < String.length t then begin
+           if i + 8 <= String.length t && String.sub t i 8 = "PORT_NUM"
+           then begin Buffer.add_string b (string_of_int port); go (i + 8) end
+           else begin Buffer.add_char b t.[i]; go (i + 1) end
+         end
+       in
+       go 0; Buffer.contents b
+     in
+     let m = Compile.load_source ~filename:"<abort-asm>" src in
+     ignore (Compile.verify m);
+     let dir = Filename.temp_file "httpabort" "" in
+     Sys.remove dir; Unix.mkdir dir 0o755;
+     let spath = Filename.concat dir "a.s" in
+     let opath = Filename.concat dir "a.o" in
+     let bpath = Filename.concat dir "a.bin" in
+     let oc = open_out spath in
+     output_string oc (Emit_asm.emit_asm m); close_out oc;
+     let build =
+       Sys.command
+         (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath opath)
+     in
+     if build <> 0 then report "http stream abort asm" false "build fail"
+     else begin
+       let pid =
+         Unix.create_process bpath [| bpath |] Unix.stdin Unix.stdout
+           Unix.stderr
+       in
+       check_wire "asm" (client port);
+       (try ignore (Unix.waitpid [] pid) with _ -> ())
+     end
+   with e ->
+     report "http stream abort asm" false (Printexc.to_string e))
+
 let tls_mock_py = {|#!/usr/bin/env python3
 import socket, ssl, sys
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -32966,6 +33124,7 @@ let () =
   test_http2_client ();
   test_http_retry ();
   test_http_bad_upstream ();
+  test_http_stream_abort ();
   test_tls_client ();
   test_tls_client_p384_chain ();
   test_dns_asm ();
