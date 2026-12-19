@@ -1665,22 +1665,33 @@ let build_elf st =
   in
   let shoff = align_up end_off 8 in
   let total = shoff + 64 * (1 + n_final) in
-  let out = Buffer.create total in
+  (* Bytes cursor over the exact total (compile perf): Buffer
+     add_char per byte plus a final contents copy allocated the
+     whole .o twice.  Zero fill makes pad free; cursor must land
+     exactly on total or we fail into the as fallback. *)
+  let out = Bytes.make total '\x00' in
+  let cur = ref 0 in
   let put n v =
-    for i = 0 to n - 1 do
-      Buffer.add_char out
-        (Char.chr
-           (Int64.to_int
-              (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xffL)))
-    done
+    (match n with
+     | 2 -> Bytes.set_int16_le out !cur (Int64.to_int v)
+     | 4 -> Bytes.set_int32_le out !cur (Int64.to_int32 v)
+     | 8 -> Bytes.set_int64_le out !cur v
+     | _ -> fail "internal: bad put width");
+    cur := !cur + n
   in
-  let pad_to align =
-    let pad = align_up (Buffer.length out) align - Buffer.length out in
-    for _ = 1 to pad do Buffer.add_char out '\x00' done
+  let add_char c = Bytes.set out !cur c; incr cur in
+  let add_string s =
+    let len = String.length s in
+    Bytes.blit_string s 0 out !cur len; cur := !cur + len
   in
+  let add_bytes b =
+    let len = Bytes.length b in
+    Bytes.blit b 0 out !cur len; cur := !cur + len
+  in
+  let pad_to align = cur := align_up !cur align in
   (* ELF header, final values *)
-  Buffer.add_string out "\x7fELF\x02\x01\x01\x00";
-  for _ = 1 to 8 do Buffer.add_char out '\x00' done;
+  add_string "\x7fELF\x02\x01\x01\x00";
+  cur := !cur + 8;
   put 2 1L; (* ET_REL *)
   put 2 62L; (* EM_X86_64 *)
   put 4 1L;
@@ -1702,14 +1713,14 @@ let build_elf st =
          List.iter
            (fun s ->
               put 4 (Int64.of_int (str_off s.sym_name));
-              Buffer.add_char out (Char.chr s.sym_info);
-              Buffer.add_char out '\x00'; (* visibility *)
+              add_char (Char.chr s.sym_info);
+              incr cur; (* visibility zero *)
               put 2 (Int64.of_int s.sym_shndx);
               put 8 s.sym_value;
               put 8 0L)
            symbols
-       else if name = ".strtab" then Buffer.add_string out strtab
-       else if name = ".shstrtab" then Buffer.add_string out shstrtab
+       else if name = ".strtab" then add_string strtab
+       else if name = ".shstrtab" then add_string shstrtab
        else if is_rela name then
          List.iter
            (fun (r, cell, add) ->
@@ -1723,7 +1734,7 @@ let build_elf st =
               put 8 add)
            (relocs_by_sec (rela_target name))
        else if type_of name <> 8 (* not NOBITS *) then
-         Buffer.add_bytes out (Hashtbl.find sec_bytes name))
+         add_bytes (Hashtbl.find sec_bytes name))
     final_names;
   pad_to 8;
   let write_shdr ~name_off ~ty ~flags ~off ~size ~link ~info ~align
@@ -1766,7 +1777,8 @@ let build_elf st =
            ~link:0 ~info:0 ~align:(align_of name) ~entsize:0
        end)
     final_names;
-  Buffer.contents out
+  if !cur <> total then fail "internal: elf cursor mismatch";
+  Bytes.unsafe_to_string out
 
 (* Structured reject for fallback bucket aggregation: stage is
    parse/encode/internal, bucket is a bounded-cardinality key
