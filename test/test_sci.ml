@@ -32038,6 +32038,105 @@ let test_perf_quick () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "perf quick asm" false (Printexc.to_string e))
 
+
+(* modstate hash table (komodo 69368): 256-slot open addressing,
+   key 0 legal via occupancy bytes, collision chain, wraparound
+   probe, 64-key cap with full/miss semantics unchanged *)
+let test_modstate_hash () =
+  let chk_call expr want =
+    Printf.sprintf
+      "    v = %s\n    c = call @chk(v, %d)\n    cnt = add cnt, c\n    !c\n    !v\n"
+      expr want
+  in
+  let fill =
+    String.concat ""
+      (List.init 58 (fun i ->
+         chk_call
+           (Printf.sprintf "call @sa_modstate_set_u64(%d, %d)"
+              (10000 + i) i) 0))
+  in
+  let src = prelude ^
+    "@extern sa_modstate_slot(key: u64) -> &ptr\n\
+     @extern sa_modstate_get_u64(key: u64) -> u64\n\
+     @extern sa_modstate_set_u64(key: u64, value: u64) -> i32\n\
+     @chk(v: i64, want: i64) -> i64:\n\
+     L_E:\n    ok = eq v, want\n    !v\n    !want\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    return 1\n\
+     L_N:\n    !ok\n    return 0\n\
+     @main() -> i32:\n\
+     L_E:\n\
+    \    cnt = 0 as i64\n"
+    ^ chk_call "call @sa_modstate_get_u64(0)" 0
+    ^ chk_call "call @sa_modstate_set_u64(0, 111)" 0
+    ^ "    s0 = call @sa_modstate_slot(0)\n"
+    ^ chk_call "load s0+0 as u64" 111
+    ^ "    store s0+0, 222 as u64\n"
+    ^ chk_call "call @sa_modstate_get_u64(0)" 222
+    ^ "    s0b = call @sa_modstate_slot(0)\n\
+    \    same = eq s0, s0b\n"
+    ^ chk_call "same" 1
+    ^ "    !s0b\n"
+    ^ chk_call "call @sa_modstate_set_u64(233, 11)" 0
+    ^ chk_call "call @sa_modstate_get_u64(233)" 11
+    ^ chk_call "call @sa_modstate_set_u64(466, 22)" 0
+    ^ chk_call "call @sa_modstate_get_u64(466)" 22
+    ^ chk_call "call @sa_modstate_get_u64(0)" 222
+    ^ chk_call "call @sa_modstate_get_u64(610)" 0
+    ^ "    sa = call @sa_modstate_slot(233)\n\
+    \    sb = call @sa_modstate_slot(466)\n\
+    \    diff = ne sa, sb\n"
+    ^ chk_call "diff" 1
+    ^ "    !sa\n    !sb\n"
+    ^ chk_call "call @sa_modstate_set_u64(144, 31)" 0
+    ^ chk_call "call @sa_modstate_set_u64(377, 32)" 0
+    ^ chk_call "call @sa_modstate_set_u64(754, 33)" 0
+    ^ chk_call "call @sa_modstate_get_u64(144)" 31
+    ^ chk_call "call @sa_modstate_get_u64(377)" 32
+    ^ chk_call "call @sa_modstate_get_u64(754)" 33
+    ^ fill
+    ^ chk_call "call @sa_modstate_set_u64(20000, 1)" 5
+    ^ "    sf = call @sa_modstate_slot(20000)\n\
+    \    isn = eq sf, 0\n"
+    ^ chk_call "isn" 1
+    ^ "    !sf\n"
+    ^ chk_call "call @sa_modstate_get_u64(20000)" 0
+    ^ chk_call "call @sa_modstate_set_u64(0, 333)" 0
+    ^ chk_call "call @sa_modstate_get_u64(0)" 333
+    ^ "    s0c = call @sa_modstate_slot(0)\n\
+    \    same2 = eq s0, s0c\n"
+    ^ chk_call "same2" 1
+    ^ "    !s0c\n    !s0\n\
+    \    ok = eq cnt, 82\n    !cnt\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "modstate hash interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_mh_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "mh.s" in
+     let opath = Filename.concat dir "mh.o" in
+     let bpath = Filename.concat dir "mh" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "modstate hash asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "modstate hash asm" false (Printexc.to_string e))
+
 let test_inline_asm () =
   let src = prelude ^
     "@addmul(a: i64, b: i64) -> i64:\n\
@@ -34403,6 +34502,7 @@ let () =
   test_atomic_lowering ();
   test_peephole ();
   test_perf_quick ();
+  test_modstate_hash ();
   test_inline_asm ();
   test_inline_stack_alloc ();
   test_inline_single_call ();
