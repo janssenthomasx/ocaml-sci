@@ -405,7 +405,8 @@ and is_inlineable plan name = fst (inlineable plan name) <> None
 let expand_function plan (caller : func_sig) =
   let m = plan.m in
   let (lo, hi) = func_range m caller in
-  let orig = Array.sub m.insts lo (hi - lo) in
+  (* range view into m.insts: no per-function Array.sub copy;
+     sites = 0 returns the view, expansion materialises [out] *)
   (* caller label prefixes, to keep renamed labels collision-free.
      Lazy: most functions expand nothing (leaf helpers are the
      inline targets, not callers of inlineable code), and building
@@ -414,9 +415,9 @@ let expand_function plan (caller : func_sig) =
   let caller_inl_prefixes =
     lazy
       (let prefixes = Hashtbl.create 16 in
-       Array.iter
-         (fun inst ->
-            match inst.body with
+       for i = lo to hi - 1 do
+         let inst = m.insts.(i) in
+         (match inst.body with
             | Label l ->
                 let n = String.length l in
                 if n > 4 && String.sub l 0 3 = "inl" then begin
@@ -430,7 +431,7 @@ let expand_function plan (caller : func_sig) =
                     | None -> ()
                 end
             | _ -> ())
-         orig;
+       done;
        prefixes)
   in
   let out = ref [] in
@@ -747,8 +748,8 @@ let expand_function plan (caller : func_sig) =
             | _ -> ())
   in
   let started = ref false in
-  Array.iteri
-    (fun idx inst ->
+  for idx = lo to hi - 1 do
+    let inst = m.insts.(idx) in
        let expanded =
          match inst.body with
          | Call { dst; func; args } ->
@@ -826,19 +827,21 @@ let expand_function plan (caller : func_sig) =
                     None)
          | _ -> None
        in
-       match expanded with
+       (match expanded with
        | None -> if !started then push inst
        | Some (dst, callee, args, has_try) ->
            if not !started then begin
              (* first expansion: materialize the untouched prefix *)
-             for j = 0 to idx - 1 do push orig.(j) done;
+             for j = lo to idx - 1 do push m.insts.(j) done;
              started := true
            end;
            splice ~depth:1 ~chain:[caller.fname] inst dst callee
              args has_try)
-    orig;
-  if !sites = 0 then (orig, [], { sites = 0; expanded_insts = 0 })
+  done;
+  if !sites = 0 then
+    (m.insts, lo, hi, [], { sites = 0; expanded_insts = 0 })
   else
-    (Array.of_list (List.rev !out), List.rev !hints,
+    let a = Array.of_list (List.rev !out) in
+    (a, 0, Array.length a, List.rev !hints,
      { sites = !sites; expanded_insts = !added })
 

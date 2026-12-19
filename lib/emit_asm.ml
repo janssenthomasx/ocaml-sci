@@ -915,15 +915,18 @@ let collect_regs_in_inst add inst =
   | Fence _ | Jmp _ | Early_return | Label _ | Native _ -> ()
 
 let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
-  let (insts, ty_hints) =
+  (* range view: no per-function Array.sub copy of m.insts;
+     inline expansion / constprop materialise only on change *)
+  let (insts, lo, hi, ty_hints) =
     match inline_plan with
     | Some plan ->
-        let (a, h, _) = Inline_asm.expand_function plan fsig in (a, h)
+        let (a, lo, hi, h, _) = Inline_asm.expand_function plan fsig in
+        (a, lo, hi, h)
     | None ->
         let (lo, hi) = func_range m fsig in
-        (Array.sub m.insts lo (hi - lo), [])
+        (m.insts, lo, hi, [])
   in
-  let lo = 0 and hi = Array.length insts in
+  let n_insts = hi - lo in
   (* One fused prescan (compile perf): register collection with
      immediate slot allocation (discovery order is slot order),
      fallible status candidates, and reg_ty inference in original
@@ -932,7 +935,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      register.  slot_strs doubles as the seen set; the old seen /
      regs / slots tables and two extra walks are gone. *)
   let slot_strs : (string, string) Hashtbl.t =
-    Hashtbl.create (max 64 (min 8192 hi))
+    Hashtbl.create (max 64 (min 8192 n_insts))
   in
   let next_slot = ref 0 in
   let alloc_slot name =
@@ -943,7 +946,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     end
   in
   let reg_ty : (string, prim_type) Hashtbl.t =
-    Hashtbl.create (max 32 (min 8192 (hi / 4)))
+    Hashtbl.create (max 32 (min 8192 (n_insts / 4)))
   in
   (* lazy: most functions have no fallible call *)
   let fallible_payload : (string, prim_type) Hashtbl.t option ref = ref None in
@@ -974,9 +977,9 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      so a second Br would read an uninitialized slot
      (string_of_int neg-flag bug, 2026-12-18). *)
   let defs : (string, int ref) Hashtbl.t =
-    Hashtbl.create (max 32 (min 8192 hi)) in
+    Hashtbl.create (max 32 (min 8192 n_insts)) in
   let value_uses : (string, int ref) Hashtbl.t =
-    Hashtbl.create (max 32 (min 8192 hi)) in
+    Hashtbl.create (max 32 (min 8192 n_insts)) in
   let br_uses : (string, int ref) Hashtbl.t = Hashtbl.create 32 in
   let bump tbl r =
     match Hashtbl.find_opt tbl r with
@@ -1205,10 +1208,10 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     let raw = !next_slot in
     max 16 (((raw + 15) / 16) * 16)
   in
-  let (insts, _cp_stats, removed_uses, removed_br_uses) =
+  let (insts, lo, hi, _cp_stats, removed_uses, removed_br_uses) =
     Constprop_asm.transform ~params:fsig.params
       ~return_fallible:fsig.return_fallible ~ty_of_reg
-      ~defs ~targets:jump_targets ~enabled:constprop insts
+      ~defs ~targets:jump_targets ~enabled:constprop insts lo hi
   in
   (* F4 Release provenance: reg defined exactly once, by heap Alloc,
      and not a param -> Release frees; borrow/scalar/stack/assign

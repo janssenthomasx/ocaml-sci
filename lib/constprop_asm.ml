@@ -175,12 +175,15 @@ let def_of_body = function
    folded Op operands, Br/Br_null folded to Jmp), so a caller
    that counted uses on the pre-transform body can decrement
    instead of rescanning the transformed body. *)
+(* [insts] is a range view [lo, hi): unchanged returns the view
+   as-is; first changed body materialises Array.sub of the range
+   (never writes the shared module array) and returns it 0-based. *)
 let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
-    ?(enabled = enabled ()) insts =
+    ?(enabled = enabled ()) insts lo hi =
   if not enabled then
-    (insts, { folded = 0; replaced = 0; branches = 0 }, [], [])
+    (insts, lo, hi, { folded = 0; replaced = 0; branches = 0 }, [], [])
   else begin
-    let n = Array.length insts in
+    let n = hi - lo in
     let (defs, targets) =
       match (defs, targets) with
       | Some d, Some t -> (d, t)
@@ -193,10 +196,10 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
           in
           List.iter (fun p -> bump p.pname) params;
           let targets : (string, unit) Hashtbl.t = Hashtbl.create 16 in
-          Array.iter
-            (fun inst ->
+          for i = lo to hi - 1 do
+            let inst = insts.(i) in
                List.iter bump (def_of_body inst.body);
-               match inst.body with
+               (match inst.body with
                | Jmp l -> Hashtbl.replace targets l ()
                | Br { then_label; else_label; _ } ->
                    Hashtbl.replace targets then_label ();
@@ -205,7 +208,7 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
                    Hashtbl.replace targets null_label ();
                    Hashtbl.replace targets notnull_label ()
                | _ -> ())
-            insts;
+          done;
           (defs, targets)
     in
     let single r =
@@ -256,7 +259,7 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
        bodies.  [out] materialises on the first changed body;
        unchanged bodies keep the original record physically. *)
     let out : instruction array option ref = ref None in
-    for i = 0 to n - 1 do
+    for i = lo to hi - 1 do
       let inst = insts.(i) in
       (match inst.body with
        | Jmp _ | Br _ | Br_null _ | Return _ | Panic _ | Panic_msg _
@@ -414,12 +417,19 @@ let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets
         let out =
           match !out with
           | Some a -> a
-          | None -> let a = Array.copy insts in out := Some a; a
+          | None ->
+              let a = Array.sub insts lo n in out := Some a; a
         in
-        out.(i) <- { inst with body }
+        out.(i - lo) <- { inst with body }
       end
     done;
-    ((match !out with Some a -> a | None -> insts),
-     { folded = !folded; replaced = !replaced; branches = !branches },
-     !removed_uses, !removed_br_uses)
+    (match !out with
+     | Some a ->
+         (a, 0, n,
+          { folded = !folded; replaced = !replaced; branches = !branches },
+          !removed_uses, !removed_br_uses)
+     | None ->
+         (insts, lo, hi,
+          { folded = !folded; replaced = !replaced; branches = !branches },
+          !removed_uses, !removed_br_uses))
   end
