@@ -141,16 +141,27 @@ let split_ops s =
   let n = String.length s in
   let parts = ref [] in
   let depth = ref 0 and inq = ref false and start = ref 0 in
-  for i = 0 to n - 1 do
-    let c = s.[i] in
-    if !inq then (if c = '"' then inq := false)
-    else if c = '"' then inq := true
-    else if c = '[' then incr depth
-    else if c = ']' then decr depth
-    else if c = ',' && !depth = 0 then begin
-      parts := String.sub s !start (i - !start) :: !parts;
-      start := i + 1
+  let i = ref 0 in
+  while !i < n do
+    let c = s.[!i] in
+    if !inq then begin
+      (* backslash escapes the next char inside quotes: an escaped
+         quote does not end the string (muse relay 66463) *)
+      if c = '\\' then i := !i + 2
+      else begin
+        if c = '"' then inq := false;
+        incr i
+      end
     end
+    else if c = '"' then (inq := true; incr i)
+    else if c = '[' then (incr depth; incr i)
+    else if c = ']' then (decr depth; incr i)
+    else if c = ',' && !depth = 0 then begin
+      parts := String.sub s !start (!i - !start) :: !parts;
+      start := !i + 1;
+      incr i
+    end
+    else incr i
   done;
   parts := String.sub s !start (n - !start) :: !parts;
   List.rev_map trim !parts
@@ -462,13 +473,22 @@ let strip_comment s =
   let n = String.length s in
   let inq = ref false in
   let cut = ref n in
-  for i = 0 to n - 1 do
-    if !cut = n then begin
-      let c = s.[i] in
-      if !inq then (if c = '"' then inq := false)
-      else if c = '"' then inq := true
-      else if c = '#' then cut := i
+  let i = ref 0 in
+  while !i < n && !cut = n do
+    let c = s.[!i] in
+    if !inq then begin
+      (* backslash escapes the next char inside quotes: in
+         .ascii "a\"#b" the escaped quote does not end the
+         string, so the # is data, not a comment (relay 66463) *)
+      if c = '\\' then i := !i + 2
+      else begin
+        if c = '"' then inq := false;
+        incr i
+      end
     end
+    else if c = '"' then (inq := true; incr i)
+    else if c = '#' then cut := !i
+    else incr i
   done;
   if !cut = n then s else String.sub s 0 !cut
 

@@ -1,3 +1,9 @@
 (executable
  (name test_sci)
+ (modules test_sci)
  (libraries sci unix))
+
+(executable
+ (name obj_encode_test)
+ (modules obj_encode_test)
+ (libraries sci))
