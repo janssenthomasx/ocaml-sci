@@ -211,47 +211,48 @@ let sub_trimmed s a b =
   if !a = 0 && !b = String.length s then s
   else String.sub s !a (!b - !a)
 
-let strip_comment line =
-  (* [#def] values and string literals may contain //; scan aware of quotes. *)
-  let n = String.length line in
-  let in_q = ref false and esc = ref false in
-  let rec go i =
-    if i >= n then line
-    else
-      let c = line.[i] in
-      if !esc then begin esc := false; go (i + 1) end
-      else if c = '\\' && !in_q then begin esc := true; go (i + 1) end
-      else if c = '"' then begin in_q := not !in_q; go (i + 1) end
-      else if not !in_q && c = '/' && i + 1 < n && line.[i + 1] = '/' then
-        String.sub line 0 i
-      else go (i + 1)
-  in
-  go 0
+let util_is_ws c =
+  c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012'
 
-(* Fused trim(strip_comment line): one quote-aware scan finds the
-   comment cut, trim bounds are taken inside it, and a single
-   substring is copied (none when the line needs neither).  The
-   two-step form scanned the line twice and copied it twice on
-   commented/indented lines, which is most of a generated unit. *)
+(* Quote-aware comment cut: first // outside a string literal.
+   [#def] values and string literals may contain //. *)
+let rec strip_cut line n i in_q esc =
+  if i >= n then n
+  else
+    let c = line.[i] in
+    if esc then strip_cut line n (i + 1) in_q false
+    else if c = '\\' && in_q then strip_cut line n (i + 1) in_q true
+    else if c = '"' then strip_cut line n (i + 1) (not in_q) false
+    else if (not in_q) && c = '/' && i + 1 < n && line.[i + 1] = '/' then i
+    else strip_cut line n (i + 1) in_q false
+
+let strip_comment line =
+  let n = String.length line in
+  let cut = strip_cut line n 0 false false in
+  if cut = n then line else String.sub line 0 cut
+
+(* Fused trim(strip_comment line).  Fast probe: most generated
+   lines contain no '/' at all, and a // with no quote before it
+   is the cut; String.index_from_opt scans at C speed.  Anything
+   else (quote before //, lone '/') falls back to the exact
+   quote-aware scan, so semantics are unchanged. *)
 let strip_comment_trim line =
   let n = String.length line in
-  let in_q = ref false and esc = ref false in
-  let cut = ref n in
-  let i = ref 0 in
-  while !i < n && !cut = n do
-    let c = line.[!i] in
-    if !esc then esc := false
-    else if c = '\\' && !in_q then esc := true
-    else if c = '"' then in_q := not !in_q
-    else if not !in_q && c = '/' && !i + 1 < n && line.[!i + 1] = '/' then
-      cut := !i;
-    incr i
-  done;
-  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012' in
-  let a = ref 0 and b = ref !cut in
-  while !a < !b && is_ws line.[!a] do incr a done;
-  while !b > !a && is_ws line.[!b - 1] do decr b done;
-  if !a = 0 && !b = n then line else String.sub line !a (!b - !a)
+  let cut =
+    match String.index_from_opt line 0 '/' with
+    | None -> n
+    | Some p ->
+        if p + 1 < n && line.[p + 1] = '/' then
+          (match String.index_from_opt line 0 '"' with
+           | Some q when q < p -> strip_cut line n 0 false false
+           | _ -> p)
+        else strip_cut line n 0 false false
+  in
+  let rec lo a = if a < cut && util_is_ws line.[a] then lo (a + 1) else a in
+  let rec hi b a = if b > a && util_is_ws line.[b - 1] then hi (b - 1) a else b in
+  let a = lo 0 in
+  let b = hi cut a in
+  if a = 0 && b = n then line else String.sub line a (b - a)
 
 let trim = String.trim
 
