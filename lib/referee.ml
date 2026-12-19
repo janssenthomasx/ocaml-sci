@@ -1589,12 +1589,11 @@ let verify_func module_ const_index callees fsig =
     fsig.params;
   let in_states : state option array = Array.make nblocks None in
   if nblocks > 0 then in_states.(0) <- Some entry_state;
-  (* Predecessor counts + acyclic stability: a block whose
-     predecessors are all stable (processed exactly once) and which
-     has received all of their arrivals may be processed in place
-     on its input state without cloning. *)
+  (* Predecessor counts for the straight-line chain walk below:
+     a block with exactly one predecessor on a sole-successor
+     edge from the entry may be processed in place on its input
+     state without cloning. *)
   let pred_counts = Array.make nblocks 0 in
-  let preds : int list array = Array.make nblocks [] in
   let succs_of : int list array = Array.make nblocks [] in
   (* Rich successor cache (compile perf): (block, target idx,
      label) per edge, built once here; the worklist loop used to
@@ -1627,9 +1626,7 @@ let verify_func module_ const_index callees fsig =
     let succ_blocks = Util.map (fun (sb, _, _) -> sb) rich in
     succs_of.(b) <- succ_blocks;
     List.iter
-      (fun sb ->
-         pred_counts.(sb) <- pred_counts.(sb) + 1;
-         preds.(sb) <- b :: preds.(sb))
+      (fun sb -> pred_counts.(sb) <- pred_counts.(sb) + 1)
       succ_blocks
   done;
   (* Straight-line chains from the entry block: blocks reachable by
@@ -1637,7 +1634,7 @@ let verify_func module_ const_index callees fsig =
      one predecessor.  Their state object is uniquely owned, so
      they may be processed in place; everything else clones. *)
   let in_chain = Array.make nblocks false in
-  (if nblocks > 0 && preds.(0) = [] then begin
+  (if nblocks > 0 && pred_counts.(0) = 0 then begin
      let rec walk b =
        if not in_chain.(b) then begin
          in_chain.(b) <- true;
@@ -1650,7 +1647,6 @@ let verify_func module_ const_index callees fsig =
      in
      walk 0
    end);
-  let arrivals = Array.make nblocks 0 in
   (* worklist as a min-heap by block index: processing in near-topological
      order prevents join blocks from being evaluated before all forward
      predecessors have arrived (structured if/else joins) *)
@@ -1740,7 +1736,6 @@ let verify_func module_ const_index callees fsig =
          done;
          if prof_on () then tm_process := !tm_process +. (Unix.gettimeofday () -. tp_);
          let propagate ~move sb target_idx lname =
-           arrivals.(sb) <- arrivals.(sb) + 1;
            match in_states.(sb) with
            | None ->
                in_states.(sb) <- Some (if move then st else clone_state st);
