@@ -77,6 +77,12 @@ type ctx = {
      buckets so repeated names share one string, no sub copy on hit *)
   mutable intern_buckets : string list array;
   mutable intern_count : int;
+  (* SA_PROFILE classify_fast hit/miss + miss head-word histogram:
+     decides which slow-path shapes are worth a fast form next.
+     Only updated when expand_prof, zero cost otherwise. *)
+  mutable fast_hit : int;
+  mutable fast_miss : int;
+  fast_miss_shapes : (string, int) Hashtbl.t;
 }
 
 let trap_at (t : Trap.t) ~file ~lineno ~msg ?hint ?reg () =
@@ -3032,8 +3038,26 @@ let rec classify_line ctx ln =
     let inner = String.sub t 1 (String.length t - 2) in
     append_inst ctx ln (Native (String.trim inner)) ln.text
   end
-  else if classify_fast ctx ln t then ()
+  else if classify_fast ctx ln t then begin
+    if ctx.expand_prof then ctx.fast_hit <- ctx.fast_hit + 1
+  end
   else begin
+    if ctx.expand_prof then begin
+      ctx.fast_miss <- ctx.fast_miss + 1;
+      (* head word: rhs head for assignments, else first word *)
+      let n = String.length t in
+      let eq = try String.index t '=' with Not_found -> -1 in
+      let i = ref (if eq >= 0 then eq + 1 else 0) in
+      while !i < n && (t.[!i] = ' ' || t.[!i] = '\t') do incr i done;
+      let j = ref !i in
+      while !j < n && Util.is_ident_char t.[!j] do incr j done;
+      let head =
+        if !j > !i then String.sub t !i (!j - !i)
+        else if !i < n then String.make 1 t.[!i] else "?"
+      in
+      let c = try Hashtbl.find ctx.fast_miss_shapes head with Not_found -> 0 in
+      Hashtbl.replace ctx.fast_miss_shapes head (c + 1)
+    end;
     let folded = fold_defs ctx t in
     let folded_ln = { ln with text = folded } in
     match find_assignment folded with
@@ -3973,7 +3997,7 @@ let flatten_lines ?contents ~extra_paths root_lines =
       macro_serial = 0;
       sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled ();
       contents = (match contents with Some c -> c | None -> Hashtbl.create 8);
-      sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0 }
+      sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0; fast_hit = 0; fast_miss = 0; fast_miss_shapes = Hashtbl.create 16 }
   in
   (* Profile segments are split honestly: collect_macros used to
      include materialize + check_forbidden.  Now prescan/materialize/
@@ -4038,7 +4062,16 @@ let flatten_lines ?contents ~extra_paths root_lines =
       ctx.expand_count ctx.expand_builtin ctx.expand_distinct
       ctx.expand_body_lines ctx.expand_distinct_body_lines reuse_lines
       ctx.rep_iters ctx.rep_body_lines ctx.tm_expand_subst
-      ctx.tm_expand_hygiene sh_share (Hashtbl.length ctx.macros)
+      ctx.tm_expand_hygiene sh_share (Hashtbl.length ctx.macros);
+    let shapes =
+      Hashtbl.fold (fun k v acc -> (v, k) :: acc) ctx.fast_miss_shapes []
+      |> List.sort (fun a b -> compare b a)
+      |> List.filteri (fun i _ -> i < 12)
+      |> List.map (fun (v, k) -> Printf.sprintf "%s:%d" k v)
+      |> String.concat ","
+    in
+    Printf.eprintf "[profile] classify_fast hit=%d miss=%d miss_shapes=%s\n%!"
+      ctx.fast_hit ctx.fast_miss shapes
   end;
   { sigs = List.rev_map (fun n -> Hashtbl.find ctx.sig_tbl n) ctx.sigs_rev;
     consts = List.rev ctx.consts_rev;
@@ -4052,7 +4085,7 @@ let parse_file ?(extra_paths = []) ?contents ?root_lines path =
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
       macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled ();
       contents = (match contents with Some c -> c | None -> Hashtbl.create 8);
-      sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0 }
+      sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0; fast_hit = 0; fast_miss = 0; fast_miss_shapes = Hashtbl.create 16 }
   in
   let tc0 = if profile_enabled () then Unix.gettimeofday () else 0.0 in
   (* [root_lines] is the collect traversal dependency_manifest
@@ -4097,7 +4130,7 @@ let dependency_manifest ?(extra_paths = []) path =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0; fast_hit = 0; fast_miss = 0; fast_miss_shapes = Hashtbl.create 16 }
   in
   let root_lines = collect_file ctx0 ~sidecar:false path in
   (* INCLUDE targets: same ancestor search as macro expansion
@@ -4259,7 +4292,7 @@ let parse_string ?(filename = "<string>") ?(extra_paths = []) source =
       defs = Hashtbl.create 8; macros = Hashtbl.create 8;
       consts = Hashtbl.create 8; extra_paths; sigs_rev = []; sig_tbl = Hashtbl.create 64; consts_rev = []; const_count = 0;
       insts_rev = []; inst_count = 0; expanded_counter = 0; pending_upstream = None;
-      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0 }
+      macro_serial = 0; sig_counter = 0; include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0; fast_hit = 0; fast_miss = 0; fast_miss_shapes = Hashtbl.create 16 }
   in
   let buf = line_buf_create () in
   List.iter
@@ -4284,6 +4317,6 @@ let parse_call_args_text args_text =
       consts = Hashtbl.create 4; extra_paths = []; sigs_rev = []; sig_tbl = Hashtbl.create 64;
       consts_rev = []; const_count = 0; insts_rev = []; inst_count = 0; expanded_counter = 0;
       pending_upstream = None; macro_serial = 0; sig_counter = 0;
-      include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0 }
+      include_stack = []; macro_depth = 0; expanded_lines = 0; expand_count = 0; expand_builtin = 0; expand_body_lines = 0; expand_distinct = 0; expand_distinct_body_lines = 0; expand_seen = Hashtbl.create 8; rep_iters = 0; rep_body_lines = 0; tm_expand_subst = 0.0; tm_expand_hygiene = 0.0; expand_prof = profile_enabled (); contents = Hashtbl.create 8; sidecar_validated = Hashtbl.create 4; intern_buckets = Array.make 1024 []; intern_count = 0; fast_hit = 0; fast_miss = 0; fast_miss_shapes = Hashtbl.create 16 }
   in
   parse_call_args ctx args_text ~file:"<sab>" ~lineno:0
