@@ -227,3 +227,30 @@ does not clear the slot. Names follow komodo 62841 item 8.
   exec, execve does not.
 - sa_fs_mkfifo ASM now issues mknod S_IFIFO|mode (was
   syscall 80 chdir, a silent wrong success).
+
+## Terminal restore + unsetenv (2026-12-19, komodo 0.1.48 externals)
+
+Semantics mirror ococ `lib/term_stubs.c` / `lib/pty_stubs.c` exactly
+(komodo relay 67342, verified against 0.1.48 source):
+
+- `sa_term_restore_install(&seq: ptr, seq_len: u64) -> i32`: copies the
+  caller-supplied restore escape sequence (cap 255 bytes), records
+  owner=getpid(), saves stdin (fd 0) termios if it is a tty (failure is
+  silent; a repeat install whose tcgetattr fails keeps the old termios),
+  and installs handlers for SIGHUP/SIGINT/SIGQUIT/SIGABRT/SIGBUS/SIGFPE/
+  SIGSEGV/SIGTERM. Always returns 0, never fails. Repeat install
+  overwrites sequence/owner/termios and reinstalls. Backend for
+  `ocaml_term_restore_install : string -> unit`.
+- `sa_term_restore_set_active(active: i64) -> i32`: only sets the active
+  flag, always 0. Backend for `ocaml_term_restore_set_active : bool -> unit`.
+- Handler: only when active and getpid()==owner (fork child does not
+  restore the parent terminal): clears active, single write of the
+  sequence to stdout, tcsetattr(stdin, TCSANOW, saved). Regardless of
+  active/owner it then resets the disposition to SIG_DFL, unblocks the
+  signal and re-raises (fallback exit 128+signo), so exit status/core
+  behaviour is unchanged; inactive signals therefore die by default
+  disposition. Interp route exits 128+signo instead of re-raising.
+- `sa_unsetenv(&key: ptr, key_len: u64) -> i32`: like glibc unsetenv with
+  the result swallowed: always 0, absent name is a no-op, empty/equals
+  names are no-ops. Backend for `ocaml_unsetenv : string -> unit`.
+  (`sa_env_remove_var` keeps its 0/1 status shape.)

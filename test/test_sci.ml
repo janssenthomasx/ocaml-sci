@@ -241,6 +241,22 @@ let test_referee () =
   expect_trap "double free"
     ("@main() -> i32:\n    v = alloc 8\n    !v\n    !v\n    return 0\n")
     Trap.Use_after_move;
+  expect_trap "double take same slot"
+    ("@main() -> i32:\n    box = alloc 8\n    inner = alloc 8\n    store box+0, inner as ptr\n    a = take box+0 as ptr\n    b = take box+0 as ptr\n    !a\n    !b\n    !box\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "take then load same slot"
+    ("@main() -> i32:\n    box = alloc 8\n    inner = alloc 8\n    store box+0, inner as ptr\n    a = take box+0 as ptr\n    b = load box+0 as ptr\n    !a\n    !box\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "branch take then take after join"
+    ("@main() -> i32:\nL_E:\n    box = alloc 8\n    inner = alloc 8\n    store box+0, inner as ptr\n    c = eq 1, 1\n    br c -> L_T, L_S\nL_T:\n    a = take box+0 as ptr\n    !a\n    jmp L_J\nL_S:\n    jmp L_J\nL_J:\n    !c\n    b = take box+0 as ptr\n    !b\n    !box\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "borrow alias double take"
+    ("@main() -> i32:\n    box = alloc 8\n    inner = alloc 8\n    store box+0, inner as ptr\n    w = &box\n    a = take w+0 as ptr\n    !w\n    b = take box+0 as ptr\n    !a\n    !b\n    !box\n    return 0\n")
+    Trap.Use_after_move;
+  expect_ok "take refill take"
+    ("@main() -> i32:\n    box = alloc 8\n    inner = alloc 8\n    store box+0, inner as ptr\n    a = take box+0 as ptr\n    inner2 = alloc 8\n    store box+0, inner2 as ptr\n    b = take box+0 as ptr\n    !a\n    !b\n    !box\n    return 0\n");
+  expect_ok "take different offsets"
+    ("@main() -> i32:\n    box = alloc 16\n    i1 = alloc 8\n    i2 = alloc 8\n    store box+0, i1 as ptr\n    store box+8, i2 as ptr\n    a = take box+0 as ptr\n    b = take box+8 as ptr\n    !a\n    !b\n    !box\n    return 0\n");
   expect_trap "memory leak"
     ("@main() -> i32:\n    v = alloc 8\n    return 0\n")
     Trap.Memory_leak;
@@ -9271,6 +9287,9 @@ let test_asm_e2e () =
          @extern sa_term_epoll_ctl(epoll: u64, op: u32, target: u64, events: u32, data: u64) -> i32\n\
          @extern sa_term_epoll_wait(epoll: u64, &events: ptr, max_events: u64, timeout_ms: i32, &out_count: ptr) -> i32\n\
          @extern sa_term_epoll_close(epoll: u64) -> i32\n\
+         @extern sa_term_restore_install(&seq: ptr, seq_len: u64) -> i32\n\
+         @extern sa_term_restore_set_active(active: i64) -> i32\n\
+         @extern sa_unsetenv(&key: ptr, key_len: u64) -> i32\n\
          @chk(v: i64, want: i64) -> i64:\n\
          L_E:\n\
              ok = eq v, want\n\
@@ -9412,10 +9431,30 @@ let test_asm_e2e () =
              cnt = add cnt, c\n\
              !st\n\
              !c\n\
+             st = call @sa_term_restore_install(&slot, 0)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_restore_set_active(0)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_term_restore_set_active(1)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
+             st = call @sa_unsetenv(&slot, 0)\n\
+             c = call @chk(st, 0)\n\
+             cnt = add cnt, c\n\
+             !st\n\
+             !c\n\
              !slot\n\
              !slot2\n\
              !evbuf\n\
-             ok = eq cnt, 22\n\
+             ok = eq cnt, 26\n\
              !cnt\n\
              br ok -> L_Y, L_N\n\
          L_Y:\n\
@@ -14781,8 +14820,9 @@ let test_http_keepalive () =
       in
       hdr ^ read_n cl
     in
-    send ("POST /1 HTTP/1.1\r\nHost: x\r\nContent-Length: 307200\r\n\r\n"
-          ^ String.make 307200 'x');
+    (* AH boundary: 1MiB body crosses old 253952 accept cap *)
+    send ("POST /1 HTTP/1.1\r\nHost: x\r\nContent-Length: 1048576\r\n\r\n"
+          ^ String.make 1048576 'x');
     let r1 = read_resp () in
     send "GET /2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     let r2 = read_resp () in
