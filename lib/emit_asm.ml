@@ -142,9 +142,13 @@ let const_ref_label ctx n =
       Hashtbl.replace tbl n l;
       l
 
-let fresh_label ctx hint =
+(* fresh local label id: the label text (label_prefix ^ hint ^ "_"
+   ^ id) is written straight into buf by emit_fresh below, so no
+   label string is ever allocated.  Counter is per-function and
+   label_prefix carries the function name, preserving uniqueness. *)
+let fresh_id ctx =
   ctx.tmp_counter <- ctx.tmp_counter + 1;
-  ctx.label_prefix ^ hint ^ "_" ^ string_of_int ctx.tmp_counter
+  ctx.tmp_counter
 
 let emit ctx s = Buffer.add_string ctx.buf s; Buffer.add_char ctx.buf '\n'
 
@@ -194,6 +198,15 @@ let add_int64 ctx n =
   if n >= -4611686018427387904L && n <= 4611686018427387903L then
     add_int ctx (Int64.to_int n)
   else Buffer.add_string ctx.buf (Int64.to_string n)
+
+let emit_fresh ctx pre hint id post =
+  Buffer.add_string ctx.buf pre;
+  Buffer.add_string ctx.buf ctx.label_prefix;
+  Buffer.add_string ctx.buf hint;
+  Buffer.add_char ctx.buf '_';
+  add_int ctx id;
+  Buffer.add_string ctx.buf post;
+  Buffer.add_char ctx.buf '\n'
 
 (* imm direct-write emit: prefix fragments + decimal straight
    into buf, no Int64.to_string / string_of_int allocation *)
@@ -745,11 +758,11 @@ let emit_op ctx dst op a b c target_ty =
        emit ctx "    movq rax, xmm0";
        store_op ctx "rax" dst
    | Op_uitofp ->
-       let l_ok = fresh_label ctx "uitofp_ok" in
-       let l_done = fresh_label ctx "uitofp_done" in
+       let l_ok = fresh_id ctx in
+       let l_done = fresh_id ctx in
        load_op ctx "rax" a;
        emit ctx "    test rax, rax";
-       emit2 ctx "    jns " (l_ok);
+       emit_fresh ctx "    jns " "uitofp_ok" l_ok "";
        emit ctx "    btc rax, 63";
        if target_ty = Some F32 then begin
          emit ctx "    cvtsi2ss xmm0, rax";
@@ -762,13 +775,13 @@ let emit_op ctx dst op a b c target_ty =
          emit ctx "    movq xmm1, rax";
          emit ctx "    addsd xmm0, xmm1"
        end;
-       emit2 ctx "    jmp " (l_done);
-       emit2 ctx l_ok ":";
+       emit_fresh ctx "    jmp " "uitofp_done" l_done "";
+       emit_fresh ctx "" "uitofp_ok" l_ok ":";
        if target_ty = Some F32 then
          emit ctx "    cvtsi2ss xmm0, rax"
        else
          emit ctx "    cvtsi2sd xmm0, rax";
-       emit2 ctx l_done ":";
+       emit_fresh ctx "" "uitofp_done" l_done ":";
        if target_ty = Some F32 then
          emit ctx "    cvtss2sd xmm0, xmm0";
        emit ctx "    movq rax, xmm0";
@@ -1399,15 +1412,15 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
          load_op ctx "rdi" size;
          emit ctx (if ctx.object_mode then "    call sa_heap_alloc" else "    call .Lsa_heap_alloc");
          emit ctx "    test rax, rax";
-         let l_fail = fresh_label ctx "alloc_fail" in
-         emit2 ctx "    jz " (l_fail);
+         let l_fail = fresh_id ctx in
+         emit_fresh ctx "    jz " "alloc_fail" l_fail "";
          store_op ctx "rax" dst;
-         let l_done = fresh_label ctx "alloc_done" in
-         emit2 ctx "    jmp " (l_done);
-         emit2 ctx l_fail ":";
+         let l_done = fresh_id ctx in
+         emit_fresh ctx "    jmp " "alloc_done" l_done "";
+         emit_fresh ctx "" "alloc_fail" l_fail ":";
          emit ctx "    mov edi, 235";
          emit ctx (if ctx.object_mode then "    call sa_oom_die" else "    call .Lsa_oom_die");
-         emit2 ctx l_done ":"
+         emit_fresh ctx "" "alloc_done" l_done ":"
      | Alloc { dst; size; stack = true; arena = _ } ->
          (match Hashtbl.find_opt stack_area_off dst, size with
           | Some (off, _area_sz), (Imm n | Imm_u n)
@@ -1441,10 +1454,10 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
                    emit ctx "    add rax, 15";
                    emit ctx "    and rax, -16";
                    emit ctx "    test rax, rax";
-                   let l_nz = fresh_label ctx "stk_nz" in
-                   emit2 ctx "    jnz " (l_nz);
+                   let l_nz = fresh_id ctx in
+                   emit_fresh ctx "    jnz " "stk_nz" l_nz "";
                    emit ctx "    mov eax, 16";
-                   emit2 ctx l_nz ":";
+                   emit_fresh ctx "" "stk_nz" l_nz ":";
                    emit ctx "    sub rsp, rax";
                    emit ctx "    mov rcx, rax");
               emit ctx "    mov rdi, rsp";
@@ -1514,8 +1527,8 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
                | I8 | I16 -> emit4 ctx "    movsx rax, " (width_suffix cty) " " addr
                | I1 | U8 | U16 -> emit4 ctx "    movzx rax, " (width_suffix cty) " " addr
                | _ -> emit2 ctx "    mov rax, " addr);
-              let l_loop = fresh_label ctx "rmw_cas" in
-              emit2 ctx l_loop ":";
+              let l_loop = fresh_id ctx in
+              emit_fresh ctx "" "rmw_cas" l_loop ":";
               emit_extend ctx "rax" cty;
               (match rmw_op with
                | Rmw_and -> emit ctx "    mov rdx, rax"; emit ctx "    and rdx, rcx"
@@ -1528,7 +1541,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
                | _ -> ());
               emit ctx (Printf.sprintf "    lock cmpxchg %s %s, %s" (width_suffix cty)
                           addr (reg_low "rdx" cty));
-              emit2 ctx "    jne " (l_loop);
+              emit_fresh ctx "    jne " "rmw_cas" l_loop "";
               emit_extend ctx "rax" cty;
               store_op ctx "rax" dst)
      | Fence _ -> emit ctx "    mfence"
@@ -1614,21 +1627,21 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
          (* status slot of a bare-? register: reuse the Try_op shape
             with dst = src itself only for the status test; the value
             slot is left untouched *)
-         let l_ok = fresh_label ctx "trybare_ok" in
+         let l_ok = fresh_id ctx in
          emit3 ctx "    cmp qword ptr " (slot_op ctx (status_slot_name src)) ", 0";
-         emit2 ctx "    je " (l_ok);
+         emit_fresh ctx "    je " "trybare_ok" l_ok "";
          emit2 ctx "    mov rax, " ((slot_op ctx (status_slot_name src)));
          emit2 ctx "    mov rdx, " ((slot_op ctx src));
          emit2 ctx "    jmp " ((ret_label ctx));
-         emit2 ctx l_ok ":"
+         emit_fresh ctx "" "trybare_ok" l_ok ":"
      | Try_op { dst; src } ->
-         let l_ok = fresh_label ctx "try_ok" in
+         let l_ok = fresh_id ctx in
          emit3 ctx "    cmp qword ptr " (slot_op ctx (status_slot_name src)) ", 0";
-         emit2 ctx "    je " (l_ok);
+         emit_fresh ctx "    je " "try_ok" l_ok "";
          emit2 ctx "    mov rax, " ((slot_op ctx (status_slot_name src)));
          emit2 ctx "    mov rdx, " ((slot_op ctx src));
          emit2 ctx "    jmp " ((ret_label ctx));
-         emit2 ctx l_ok ":";
+         emit_fresh ctx "" "try_ok" l_ok ":";
          load_op ctx "rax" (Reg src);
          store_op ctx "rax" dst
      | Early_return -> emit2 ctx "    jmp " (ret_label ctx)
@@ -1688,24 +1701,24 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
          load_op ctx "rdi" dst;
          load_op ctx "rsi" src;
          load_op ctx "rcx" n;
-         let l_fwd = fresh_label ctx "mem_fwd" in
-         let l_done = fresh_label ctx "mem_done" in
+         let l_fwd = fresh_id ctx in
+         let l_done = fresh_id ctx in
          emit ctx "    cmp rdi, rsi";
-         emit2 ctx "    jbe " (l_fwd);
+         emit_fresh ctx "    jbe " "mem_fwd" l_fwd "";
          ctx.rax_cache <- None;
          emit ctx "    lea rax, [rsi + rcx]";
          emit ctx "    cmp rdi, rax";
-         emit2 ctx "    jae " (l_fwd);
+         emit_fresh ctx "    jae " "mem_fwd" l_fwd "";
          emit ctx "    std";
          emit ctx "    lea rdi, [rdi + rcx - 1]";
          emit ctx "    lea rsi, [rsi + rcx - 1]";
          emit ctx "    rep movsb";
          emit ctx "    cld";
-         emit2 ctx "    jmp " (l_done);
-         emit2 ctx l_fwd ":";
+         emit_fresh ctx "    jmp " "mem_done" l_done "";
+         emit_fresh ctx "" "mem_fwd" l_fwd ":";
          emit ctx "    cld";
          emit ctx "    rep movsb";
-         emit2 ctx l_done ":"
+         emit_fresh ctx "" "mem_done" l_done ":"
      | Memset { dst; val_byte; n } ->
          load_op ctx "rdi" dst;
          load_op ctx "rax" val_byte;
