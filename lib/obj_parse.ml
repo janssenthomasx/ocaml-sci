@@ -929,24 +929,27 @@ let fast_parse_line emit src lo0 hi0 line : bool =
 let parse_fold f init src =
   let n = String.length src in
   let acc = ref init in
-  let line_no = ref 0 in
-  let start = ref 0 in
+  (* one emit closure for the whole text, line_no/start as loop
+     parameters: no per-line closure or ref traffic *)
+  let emit item = acc := f !acc item in
   try
-    while !start <= n do
-      let stop =
-        match String.index_from_opt src !start '\n' with
-        | Some i -> i
-        | None -> n
-      in
-      incr line_no;
-      if not (fast_parse_line (fun item -> acc := f !acc item)
-                src !start stop !line_no) then
-        List.iter (fun item -> acc := f !acc item)
-          (parse_line ~line:!line_no
-             (String.sub src !start (stop - !start)));
-      if stop = n then start := n + 1 else start := stop + 1
-    done;
-    Ok !acc
+    let rec loop line_no start =
+      if start > n then Ok !acc
+      else begin
+        let stop =
+          match String.index_from_opt src start '\n' with
+          | Some i -> i
+          | None -> n
+        in
+        let line_no = line_no + 1 in
+        if not (fast_parse_line emit src start stop line_no) then
+          List.iter emit
+            (parse_line ~line:line_no
+               (String.sub src start (stop - start)));
+        loop line_no (if stop = n then n + 1 else stop + 1)
+      end
+    in
+    loop 0 0
   with Fallback fb -> Error fb
 
 (* Collecting parse for the encoder (U2). *)
