@@ -886,7 +886,13 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
   let reg_ty : (string, prim_type) Hashtbl.t =
     Hashtbl.create (max 32 (min 8192 (hi / 4)))
   in
-  let fallible_payload : (string, prim_type) Hashtbl.t = Hashtbl.create 8 in
+  (* lazy: most functions have no fallible call *)
+  let fallible_payload : (string, prim_type) Hashtbl.t option ref = ref None in
+  let fallible_payload_tbl () =
+    match !fallible_payload with
+    | Some t -> t
+    | None -> let t = Hashtbl.create 8 in fallible_payload := Some t; t
+  in
   let set_ty n t = Hashtbl.replace reg_ty n t in
   let ty_of_reg n =
     match Hashtbl.find_opt reg_ty n with Some t -> t | None -> I64
@@ -927,10 +933,15 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     (fun prm -> alloc_slot prm.pname; set_ty prm.pname prm.pty;
        bump_def prm.pname)
     fsig.params;
-  let hinted : (string, unit) Hashtbl.t = Hashtbl.create 8 in
-  List.iter
-    (fun (n, t) -> set_ty n t; Hashtbl.replace hinted n ())
-    ty_hints;
+  (* lazy: only inline-expanded callers carry type hints *)
+  let hinted : (string, unit) Hashtbl.t option =
+    match ty_hints with
+    | [] -> None
+    | _ ->
+        let t = Hashtbl.create 8 in
+        List.iter (fun (n, ty) -> set_ty n ty; Hashtbl.replace t n ()) ty_hints;
+        Some t
+  in
   let status_cands = ref [] in
   (* Per-function callee/const caches (compile perf): prescan type
      inference and the emit loop each resolved every call site
@@ -1060,7 +1071,9 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     | Borrow { dst; src; _ } ->
         set_ty dst (if const_label_opt src <> None then Ptr else ty_of_reg src)
     | Assign { dst; src } ->
-        if not (Hashtbl.mem hinted dst) then set_ty dst (value_ty_of src)
+        if (match hinted with
+            | None -> true | Some t -> not (Hashtbl.mem t dst))
+        then set_ty dst (value_ty_of src)
     | Op { dst; op; a; target_ty; _ } ->
         let rt =
           if op_is_float op && not (op_is_compare op) then
@@ -1083,14 +1096,16 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
         let (fallible, ret_ty, _label) = callee_info func in
         set_ty d ret_ty;
         if fallible then begin
-          Hashtbl.replace fallible_payload d ret_ty;
+          Hashtbl.replace (fallible_payload_tbl ()) d ret_ty;
           status_cands := d :: !status_cands
         end
     | Call_indirect { dst = Some d; _ } -> set_ty d I64
     | Try_op { dst; src; _ } ->
         set_ty dst
-          (match Hashtbl.find_opt fallible_payload src with
-           | Some t -> t
+          (match !fallible_payload with
+           | Some t ->
+               (match Hashtbl.find_opt t src with
+                | Some t -> t | None -> I64)
            | None -> I64)
     | Raw_cast { dst; _ } | Assume_safe { dst; _ } | Assume_borrow { dst; _ } ->
         set_ty dst Ptr
@@ -1120,17 +1135,30 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
   in
   List.iter (decr value_uses) removed_uses;
   List.iter (decr br_uses) removed_br_uses;
-  let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
-  List.iter
-    (fun dst ->
-       match Hashtbl.find_opt defs dst with
-       | Some c when !c = 1 -> Hashtbl.replace alloc_roots dst ()
-       | _ -> ())
-    !alloc_dsts;
+  (* lazy: functions without heap alloc never build the set *)
+  let is_alloc_root =
+    match !alloc_dsts with
+    | [] -> (fun _ -> false)
+    | dsts ->
+        let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+        List.iter
+          (fun dst ->
+             match Hashtbl.find_opt defs dst with
+             | Some c when !c = 1 -> Hashtbl.replace alloc_roots dst ()
+             | _ -> ())
+          dsts;
+        (fun r -> Hashtbl.mem alloc_roots r)
+  in
   let ctx =
     { buf; fsig; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; slot_strs; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; const_labels = ref None }
   in
-  let label = fn_label fsig in
+  (* same value as fn_label fsig, reusing the sanitized name
+     already computed for label_prefix *)
+  let label =
+    if fsig.fkind = Test_func then Printf.sprintf "_sa_test_%d" fsig.fid
+    else "sa_f_" ^ String.sub ctx.label_prefix 2
+           (String.length ctx.label_prefix - 3)
+  in
   emit2 ctx "    .globl " (label);
   emit3 ctx "    .type " label ", @function";
   emit2 ctx label ":";
@@ -1189,7 +1217,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
           let rec scan j =
             if j < hi then
               match insts.(j).body with
-              | Release r when not (Hashtbl.mem alloc_roots r) -> scan (j + 1)
+              | Release r when not (is_alloc_root r) -> scan (j + 1)
               | Move_inst _ -> scan (j + 1)
               | Br { cond; then_label; else_label } when cond = dst ->
                   Some (j, then_label, else_label)
@@ -1338,7 +1366,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
               store_op ctx "rax" dst)
      | Move_inst _ -> ()
      | Release r ->
-         if Hashtbl.mem alloc_roots r then begin
+         if is_alloc_root r then begin
            load_op ctx "rdi" (Reg r);
            emit ctx (if ctx.object_mode then "    call sa_heap_free" else "    call .Lsa_heap_free");
            ctx.rax_cache <- None
@@ -4960,36 +4988,16 @@ let emit_builtins ~link ~mode m buf =
           if not !gate_growvec_mem && (Util.starts_with n "sa_growvec_" || n = "sa_mem_copy"
              || n = "sa_mem_copy_nonoverlapping" || n = "sa_mem_set")
           then (gate_growvec_mem := true; decr remaining_any);
+          (* exact names formerly listed here are all covered by
+             these prefixes (ssh_client/ws_client/http2_/tls_client/
+             tls_server/tls_shaped), boolean identical *)
           if not !gate_http_mega && (Util.starts_with n "sa_http_" || Util.starts_with n "sa_std_ssh_"
              || Util.starts_with n "sa_netx_" || Util.starts_with n "sa_ts_"
              || Util.starts_with n "sa_std_quic_"
              || Util.starts_with n "sa_std_dtls_"
              || Util.starts_with n "sa_std_http2_"
              || Util.starts_with n "sa_std_ws_"
-             || Util.starts_with n "sa_std_tls_"
-             || Util.starts_with n "sa_std_tls_shaped_"
-             || n = "sa_std_ssh_client_connect"
-             || n = "sa_std_ws_client_connect"
-             || n = "sa_std_ws_client_recv" || n = "sa_std_ws_client_close"
-             || n = "sa_std_ws_client_send_text"
-             || n = "sa_std_http2_get_packed_settings"
-             || n = "sa_std_http2_client_request"
-             || n = "sa_std_http2_client_request_with_settings"
-             || n = "sa_std_http2_perform_server_handshake"
-             || n = "sa_std_http2_get_unpacked_settings_json"
-             || n = "sa_std_tls_client_connect"
-             || n = "sa_std_tls_client_connect_config"
-             || n = "sa_std_tls_client_start_tls"
-             || n = "sa_std_tls_client_read"
-             || n = "sa_std_tls_client_write"
-             || n = "sa_std_tls_client_close"
-             || n = "sa_std_tls_client_add_ca_file"
-             || n = "sa_std_tls_server_accept"
-             || n = "sa_std_tls_server_read"
-             || n = "sa_std_tls_server_write"
-             || n = "sa_std_tls_server_close"
-             || n = "sa_std_tls_server_negotiated_json"
-             || n = "sa_std_tls_server_session_verify_result")
+             || Util.starts_with n "sa_std_tls_")
           then (gate_http_mega := true; decr remaining_any);
        end)
     m.sigs;
