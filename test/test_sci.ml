@@ -7260,6 +7260,9 @@ let test_asm_e2e () =
          prelude ^
          "@main() -> i32:\nL_E:\n    buf = alloc 4\n    store buf+0, 65 as u8\n    store buf+1, 66 as u8\n    call @sa_print_bytes(&buf, 2)\n    !buf\n    return 0\n",
          0, "AB");
+        ("stack_alloc_loop_reuse",
+         "@main() -> i32:\nL_E:\n    slot = stack_alloc 8\n    store slot+0, 0 as u64\n    jmp L_H\nL_H:\n    i = load slot+0 as u64\n    done = uge i, 400000\n    br done -> L_D, L_B\nL_B:\n    hdr = stack_alloc 24\n    v = load hdr+0 as u64\n    bad = ne v, 0\n    br bad -> L_F, L_O\nL_O:\n    store hdr+0, 123 as u64\n    i2 = add i, 1\n    store slot+0, i2 as u64\n    !i2\n    !v\n    !bad\n    !hdr\n    !i\n    !done\n    jmp L_H\nL_D:\n    !i\n    !done\n    !slot\n    return 0\nL_F:\n    return 9\n",
+         0, "");
         ("math",
          prelude ^
          "@extern sa_math_tan(x: f64) -> f64\n\

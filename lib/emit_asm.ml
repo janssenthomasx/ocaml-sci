@@ -928,6 +928,13 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
   let use r = bump value_uses r in
   let usev = function Reg r -> use r | _ -> () in
   let alloc_dsts = ref [] in
+  (* 8811: immediate stack_alloc areas are frame-fixed slots,
+     reused every execution (loop iterations included) and
+     zeroed on each execution, matching interp fresh zeroed
+     blocks.  Previously each execution subtracted rsp and
+     never reclaimed until epilogue, so a loop stack_alloc
+     drifted rsp monotonically and exhausted the stack. *)
+  let stack_areas : (string, int) Hashtbl.t = Hashtbl.create 8 in
   let jump_targets : (string, unit) Hashtbl.t = Hashtbl.create 16 in
   List.iter
     (fun prm -> alloc_slot prm.pname; set_ty prm.pname prm.pty;
@@ -1012,6 +1019,16 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     (match inst.body with
      | Alloc { dst; size; stack; arena; _ } ->
          bump_def dst; usev size;
+         if stack then begin
+           match size with
+           | Imm n | Imm_u n
+             when n > 0L && n <= 1048576L ->
+               let sz = ((Int64.to_int n + 15) / 16) * 16 in
+               (match Hashtbl.find_opt stack_areas dst with
+                | Some old when old >= sz -> ()
+                | _ -> Hashtbl.replace stack_areas dst sz)
+           | _ -> ()
+         end;
          if not stack && not arena then alloc_dsts := dst :: !alloc_dsts
      | Load { dst; base; _ } | Atomic_load { dst; base; _ } ->
          bump_def dst; use base
@@ -1114,6 +1131,17 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
   List.iter
     (fun d -> alloc_slot (status_slot_name d))
     (List.rev !status_cands);
+  (* assign frame-fixed stack areas after register/status slots *)
+  let stack_area_off : (string, int * int) Hashtbl.t =
+    Hashtbl.create 8 in
+  if Hashtbl.length stack_areas > 0 then begin
+    next_slot := ((!next_slot + 15) / 16) * 16;
+    Hashtbl.iter
+      (fun dst sz ->
+         next_slot := !next_slot + sz;
+         Hashtbl.replace stack_area_off dst (!next_slot, sz))
+      stack_areas
+  end;
   let frame_size =
     let raw = !next_slot in
     max 16 (((raw + 15) / 16) * 16)
@@ -1278,22 +1306,49 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
          emit ctx (if ctx.object_mode then "    call sa_oom_die" else "    call .Lsa_oom_die");
          emit2 ctx l_done ":"
      | Alloc { dst; size; stack = true; arena = _ } ->
-         (match size with
-          | Imm n | Imm_u n ->
+         (match Hashtbl.find_opt stack_area_off dst, size with
+          | Some (off, _area_sz), (Imm n | Imm_u n)
+            when n > 0L && n <= 1048576L ->
               let sz = ((Int64.to_int n + 15) / 16) * 16 in
-              emit2 ctx "    sub rsp, " (string_of_int ((max (if ctx.dynamic then 16 else 8) sz)));
-              emit ctx "    mov rax, rsp";
+              emit3 ctx "    lea rax, [rbp" (string_of_int (-off)) "]";
+              if sz <= 64 then
+                for k = 0 to sz / 8 - 1 do
+                  emit3 ctx "    mov qword ptr [rax"
+                    (if k = 0 then "" else "+" ^ string_of_int (k * 8))
+                    "], 0"
+                done
+              else begin
+                emit ctx "    mov rdi, rax";
+                emit2 ctx "    mov ecx, " (string_of_int sz);
+                emit ctx "    xor eax, eax";
+                emit ctx "    rep stosb";
+                emit3 ctx "    lea rax, [rbp" (string_of_int (-off)) "]"
+              end;
               store_op ctx "rax" dst
           | _ ->
-              load_op ctx "rax" size;
-              emit ctx "    add rax, 15";
-              emit ctx "    and rax, -16";
-              emit ctx "    test rax, rax";
-              let l_nz = fresh_label ctx "stk_nz" in
-              emit2 ctx "    jnz " (l_nz);
-              emit ctx "    mov eax, 16";
-              emit2 ctx l_nz ":";
-              emit ctx "    sub rsp, rax";
+              (* dynamic / oversized: legacy rsp subtraction, now
+                 zeroed to match interp; loop use still drifts *)
+              (match size with
+               | Imm n | Imm_u n ->
+                   let sz = ((Int64.to_int n + 15) / 16) * 16 in
+                   emit2 ctx "    sub rsp, "
+                     (string_of_int (max 16 sz));
+                   emit2 ctx "    mov ecx, "
+                     (string_of_int (max 16 sz))
+               | _ ->
+                   load_op ctx "rax" size;
+                   emit ctx "    add rax, 15";
+                   emit ctx "    and rax, -16";
+                   emit ctx "    test rax, rax";
+                   let l_nz = fresh_label ctx "stk_nz" in
+                   emit2 ctx "    jnz " (l_nz);
+                   emit ctx "    mov eax, 16";
+                   emit2 ctx l_nz ":";
+                   emit ctx "    sub rsp, rax";
+                   emit ctx "    mov rcx, rax");
+              emit ctx "    mov rdi, rsp";
+              emit ctx "    xor eax, eax";
+              emit ctx "    rep stosb";
               emit ctx "    mov rax, rsp";
               store_op ctx "rax" dst)
      | Load { dst; base; offset; ty; is_take = _ } ->
