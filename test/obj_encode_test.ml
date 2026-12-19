@@ -100,6 +100,29 @@ let () =
     (bucket (hdr ^ "    mov rax, xmm0\n") = "encode/mov:r64,xmm");
   check "reject bucket duplicate label"
     (bucket (hdr ^ "f:\n    ret\n") = "encode/duplicate_label");
+  (* silent-misencode guards: forms as rejects or treats
+     differently must fall back, never direct-encode *)
+  check "pause with operand falls back"
+    (not (encodes (hdr ^ "    pause rax\n    ret\n")));
+  check "section flags fall back"
+    (not (encodes (hdr ^ "    ret\n    .section .rodata,\"aw\",@progbits\nmsg:\n    .byte 1\n")));
+  check "bss byte falls back"
+    (not (encodes (hdr ^ "    ret\n    .section .bss\nx:\n    .byte 1\n")));
+  check "bss quad imm falls back"
+    (not (encodes (hdr ^ "    ret\n    .section .bss\nx:\n    .quad 1\n")));
+  check "byte out of range falls back"
+    (not (encodes (hdr ^ "    ret\n    .section .rodata\nmsg:\n    .byte 256\n")));
+  check "alias to undefined falls back"
+    (bucket (hdr ^ "    call g\n    ret\n    .globl g\n    .set g, ext\n")
+     = "encode/alias_undefined");
+  check "type-only symbol falls back"
+    (bucket (hdr ^ "    ret\n    .type ghost, @function\n")
+     = "encode/type_only_symbol");
+  check "long unknown mnemonic bucket bounded"
+    (bucket (hdr ^ "    vaddpdxxxxxxxxxxxxxxxxxxxxxxxxxxxx ymm0\n")
+     = "parse/unknown_mnemonic/other");
+  check "scale overflow falls back not crash"
+    (not (encodes (hdr ^ "    mov rax, [rbx + rcx*99999999999999999999] # x\n    ret\n")));
   if !failures > 0 then begin
     Printf.printf "%d failures\n%!" !failures;
     exit 1

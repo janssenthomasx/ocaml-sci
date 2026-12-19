@@ -364,7 +364,17 @@ let parse_directive ~line ~text s =
         | Some i -> trim (String.sub arg 0 i)
         | None -> arg
       in
-      if sec <> "" && sec.[0] = '.'
+      (* section flags/type args are not modelled: only the
+         no-arg form and the GNU-stack note form are accepted,
+         anything else falls back rather than silently using
+         fixed section properties *)
+      let args_ok =
+        arg = sec
+        || (sec = ".note.GNU-stack"
+            && (arg = ".note.GNU-stack,\"\",@progbits"
+                || arg = ".note.GNU-stack, \"\", @progbits"))
+      in
+      if args_ok && sec <> "" && sec.[0] = '.'
          && String.for_all (fun c -> is_ident c || c = '-') sec
       then D_section sec
       else fallback line text "bad .section"
@@ -385,8 +395,9 @@ let parse_directive ~line ~text s =
   | ".ascii" -> D_ascii (decode_ascii ~line ~text arg)
   | ".byte" ->
       (match parse_imm arg with
-       | Some v -> D_byte (Int64.to_int v land 0xff)
-       | None -> fallback line text "bad .byte")
+       | Some v when v >= -128L && v <= 255L ->
+           D_byte (Int64.to_int v land 0xff)
+       | _ -> fallback line text "bad .byte")
   | ".quad" ->
       (match parse_imm arg with
        | Some v -> D_quad_imm v
@@ -416,7 +427,8 @@ let parse_directive ~line ~text s =
       (match split_ops arg with
        | [ a; b; c ] ->
            (match (parse_imm a, parse_imm b, parse_imm c) with
-            | Some x, Some y, Some z ->
+            | Some x, Some y, Some z
+              when x >= 0L && x <= 16777216L && y >= 1L && y <= 8L ->
                 D_fill (Int64.to_int x, Int64.to_int y, Int64.to_int z)
             | _ -> fallback line text "bad .fill")
        | _ -> fallback line text "bad .fill")

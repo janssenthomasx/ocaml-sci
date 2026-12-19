@@ -679,27 +679,59 @@ let encode_inst st mnem prefix ops =
            emit_rm st ~legacy ~w:false ~reg_idx:0
              ~opcode:[ 0x0f; 0x1f ] ~rm ~imm_n:0 ~imm_v:0L ~force_rex:false
        | _ -> fail "unsupported nop shape")
-  | "pause" -> emit_bytes st [ 0xf3; 0x90 ]
-  | "mfence" -> emit_bytes st [ 0x0f; 0xae; 0xf0 ]
-  | "sfence" -> emit_bytes st [ 0x0f; 0xae; 0xf8 ]
-  | "lfence" -> emit_bytes st [ 0x0f; 0xae; 0xe8 ]
-  | "rdtsc" -> emit_bytes st [ 0x0f; 0x31 ]
-  | "syscall" -> emit_bytes st [ 0x0f; 0x05 ]
-  | "ud2" -> emit_bytes st [ 0x0f; 0x0b ]
-  | "cld" -> emit_bytes st [ 0xfc ]
-  | "std" -> emit_bytes st [ 0xfd ]
-  | "hlt" -> emit_bytes st [ 0xf4 ]
-  | "int3" -> emit_bytes st [ 0xcc ]
+  | "pause" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xf3; 0x90 ]
+  | "mfence" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0x0f; 0xae; 0xf0 ]
+  | "sfence" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0x0f; 0xae; 0xf8 ]
+  | "lfence" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0x0f; 0xae; 0xe8 ]
+  | "rdtsc" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0x0f; 0x31 ]
+  | "syscall" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0x0f; 0x05 ]
+  | "ud2" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0x0f; 0x0b ]
+  | "cld" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xfc ]
+  | "std" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xfd ]
+  | "hlt" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xf4 ]
+  | "int3" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xcc ]
   | "int" ->
       (match ops with
        | [ Imm v ] -> check_imm_width 8 v;
                       emit_bytes st ([ 0xcd ] @ imm_bytes 1 v)
        | _ -> fail "unsupported int shape")
-  | "cqo" -> emit_bytes st [ 0x48; 0x99 ]
-  | "cdq" | "cltd" -> emit_bytes st [ 0x99 ]
-  | "cwd" | "cwtd" -> emit_bytes st [ 0x66; 0x99 ]
-  | "cltq" -> emit_bytes st [ 0x48; 0x98 ]
-  | "cbtw" -> emit_bytes st [ 0x66; 0x98 ]
+  | "cqo" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0x48; 0x99 ]
+  | "cdq" | "cltd" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0x99 ]
+  | "cwd" | "cwtd" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0x66; 0x99 ]
+  | "cltq" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0x48; 0x98 ]
+  | "cbtw" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0x66; 0x98 ]
   | "shl" | "shr" | "sar" | "rol" | "ror" | "rcl" | "rcr" ->
       let ext =
         match mnem with
@@ -994,17 +1026,39 @@ let encode_inst st mnem prefix ops =
                  else [])
               @ [ 0x0f; 0xc8 + (idx land 7) ])
        | _ -> fail "unsupported bswap shape")
-  | "fld1" -> emit_bytes st [ 0xd9; 0xe8 ]
-  | "fldl2t" -> emit_bytes st [ 0xd9; 0xe9 ]
-  | "fldl2e" -> emit_bytes st [ 0xd9; 0xea ]
-  | "fldpi" -> emit_bytes st [ 0xd9; 0xeb ]
-  | "fldlg2" -> emit_bytes st [ 0xd9; 0xec ]
-  | "fldln2" -> emit_bytes st [ 0xd9; 0xed ]
-  | "fldz" -> emit_bytes st [ 0xd9; 0xee ]
-  | "fyl2x" -> emit_bytes st [ 0xd9; 0xf1 ]
-  | "fptan" -> emit_bytes st [ 0xd9; 0xf2 ]
-  | "fpatan" -> emit_bytes st [ 0xd9; 0xf3 ]
-  | "fsqrt" -> emit_bytes st [ 0xd9; 0xfa ]
+  | "fld1" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xd9; 0xe8 ]
+  | "fldl2t" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xd9; 0xe9 ]
+  | "fldl2e" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xd9; 0xea ]
+  | "fldpi" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xd9; 0xeb ]
+  | "fldlg2" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xd9; 0xec ]
+  | "fldln2" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xd9; 0xed ]
+  | "fldz" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xd9; 0xee ]
+  | "fyl2x" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xd9; 0xf1 ]
+  | "fptan" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xd9; 0xf2 ]
+  | "fpatan" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xd9; 0xf3 ]
+  | "fsqrt" ->
+      if ops <> [] || legacy <> [] then fail "%s with operands/prefix" mnem;
+      emit_bytes st [ 0xd9; 0xfa ]
   | "fld" | "fst" | "fstp" | "fild" | "fistp" ->
       let st_idx (r : reg) =
         if r.rwidth = 80 then Char.code r.rname.[2] - Char.code '0'
@@ -1115,12 +1169,14 @@ let encode_directive st = function
       sec.spresent <- true;
       Buffer.add_string sec.sbuf bytes
   | D_byte v ->
-      if st.cur = ".note.GNU-stack" then fail ".byte in .note.GNU-stack";
+      if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
+        fail ".byte in %s section" st.cur;
       let sec = cur_section st in
       sec.spresent <- true;
       Buffer.add_char sec.sbuf (Char.chr (v land 0xff))
   | D_quad_imm v ->
-      if st.cur = ".note.GNU-stack" then fail ".quad in .note.GNU-stack";
+      if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
+        fail ".quad in %s section" st.cur;
       let sec = cur_section st in
       sec.spresent <- true;
       List.iter (fun b -> Buffer.add_char sec.sbuf (Char.chr b)) (imm_bytes 8 v)
@@ -1142,6 +1198,7 @@ let encode_directive st = function
       sec.spresent <- true;
       List.iter
         (fun v ->
+           check_imm_width (size * 8) v;
            List.iter (fun b -> Buffer.add_char sec.sbuf (Char.chr b)) (imm_bytes size v))
         vals
   | D_zero n ->
@@ -1158,8 +1215,9 @@ let encode_directive st = function
       let fill = if st.cur = ".text" then '\x90' else '\x00' in
       for _ = 1 to pad do Buffer.add_char sec.sbuf fill done
   | D_fill (count, size, value) ->
-      if st.cur = ".note.GNU-stack" then fail ".fill in .note.GNU-stack";
-      if count < 0 || size < 1 || size > 8 then
+      if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
+        fail ".fill in %s section" st.cur;
+      if count < 0 || count > 16777216 || size < 1 || size > 8 then
         fail "bad .fill %d,%d" count size;
       let sec = cur_section st in
       sec.spresent <- true;
@@ -1215,8 +1273,21 @@ let build_elf st =
   List.iter
     (fun name ->
        if Hashtbl.mem st.labels name then
-         fail ".set alias %s also defined as label" name)
+         fail ".set alias %s also defined as label" name;
+       (* as drops an alias to an undefined symbol and retargets
+          relocations; that is a different link semantics, so
+          fall back instead of emitting a global undefined alias *)
+       if resolve_alias [] name = None then
+         fail "alias to undefined symbol %s" name)
     st.alias_order;
+  Hashtbl.iter
+    (fun name _ ->
+       if not (Hashtbl.mem st.labels name)
+          && not (Hashtbl.mem st.aliases name)
+          && not (Hashtbl.mem st.globals name)
+          && not (Hashtbl.mem st.referenced name)
+       then fail "type-only symbol %s" name)
+    st.types;
   (* materialise the always-present sections before snapshotting *)
   List.iter (fun name -> ignore (get_section st name))
     [ ".text"; ".data"; ".bss" ];
@@ -1584,7 +1655,10 @@ let bucket_of_encode_why why =
     String.length why >= String.length p
     && String.sub why 0 (String.length p) = p
   in
-  if has_prefix "duplicate label" then "encode/duplicate_label"
+  if has_prefix "internal:" then "internal"
+  else if has_prefix "alias to undefined" then "encode/alias_undefined"
+  else if has_prefix "type-only symbol" then "encode/type_only_symbol"
+  else if has_prefix "duplicate label" then "encode/duplicate_label"
   else if has_prefix "unsupported section" then "encode/unsupported_section"
   else if has_prefix "unsupported .type" then "encode/unsupported_type"
   else if has_prefix "undefined local label" then
@@ -1600,11 +1674,25 @@ let bucket_of_parse_why why =
       Some (String.sub why n (String.length why - n))
     else None
   in
+  (* bucket keys are bounded: an arbitrary identifier token only
+     enters the bucket when short and plain, else other *)
+  let bounded tok =
+    String.length tok <= 24
+    && String.for_all
+         (fun c ->
+            (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c = '.' || c = '_' || c = '-')
+         tok
+  in
   match strip_prefix "unknown mnemonic " with
-  | Some m -> "parse/unknown_mnemonic/" ^ m
+  | Some m ->
+      if bounded m then "parse/unknown_mnemonic/" ^ m
+      else "parse/unknown_mnemonic/other"
   | None ->
       (match strip_prefix "unknown directive " with
-       | Some d -> "parse/unknown_directive/" ^ d
+       | Some d ->
+           if bounded d then "parse/unknown_directive/" ^ d
+           else "parse/unknown_directive/other"
        | None ->
            if strip_prefix "unknown operand" <> None then
              "parse/unknown_operand"
@@ -1634,7 +1722,9 @@ let encode_classified (items : item list) : (string, reject) result =
         | Some b -> b
         | None -> bucket_of_encode_why why
       in
-      Error { rj_stage = "encode"; rj_bucket = bucket; rj_why = why }
+      Error
+        { rj_stage = (if bucket = "internal" then "internal" else "encode");
+          rj_bucket = bucket; rj_why = why }
   | exn ->
       Error
         { rj_stage = "internal"; rj_bucket = "internal";
@@ -1646,11 +1736,21 @@ let encode (items : item list) : (string, string) result =
   | Error rj -> Error rj.rj_why
 
 let encode_string_classified (src : string) : (string, reject) result =
-  match parse src with
+  (* fallback guarantee: parse must never escape as an exception
+     (a crash would skip the as fallback and the batch summary);
+     any surprise is an internal reject, counted separately *)
+  match (try parse src with exn -> Error { Obj_parse.fb_line = 0;
+             fb_text = ""; fb_why = "internal: " ^ Printexc.to_string exn }) with
   | Error fb ->
       Error
-        { rj_stage = "parse";
-          rj_bucket = bucket_of_parse_why fb.fb_why;
+        { rj_stage =
+            (if String.length fb.fb_why >= 9
+                && String.sub fb.fb_why 0 9 = "internal:"
+             then "internal" else "parse");
+          rj_bucket =
+            (if String.length fb.fb_why >= 9
+                && String.sub fb.fb_why 0 9 = "internal:"
+             then "internal" else bucket_of_parse_why fb.fb_why);
           rj_why =
             Printf.sprintf "parse fallback line %d: %s (%s)" fb.fb_line
               fb.fb_why fb.fb_text }
