@@ -2296,6 +2296,101 @@ let classify_fast ctx ln t =
           | None -> None
   in
   let at_end i = skip_ws i >= n in
+  (* base[+off|-off] at [i]: (base, offset, next).  Strict form
+     only; anything else falls back to parse_base_offset. *)
+  let base_offset i =
+    match ident_end i with
+    | None -> None
+    | Some j ->
+        if gate_hit i j then None
+        else
+          let base = intern_slice ctx t i j in
+          let k = skip_ws j in
+          if k < n && (t.[k] = '+' || t.[k] = '-') then begin
+            let sign = if t.[k] = '-' then -1L else 1L in
+            let d0 = skip_ws (k + 1) in
+            let d = ref d0 in
+            if !d + 1 < n && t.[!d] = '0'
+               && (t.[!d + 1] = 'x' || t.[!d + 1] = 'X')
+            then begin
+              d := !d + 2;
+              while !d < n
+                    && (let c = t.[!d] in
+                        (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                        || (c >= 'A' && c <= 'F') || c = '_')
+              do incr d done
+            end
+            else
+              while !d < n
+                    && ((t.[!d] >= '0' && t.[!d] <= '9') || t.[!d] = '_')
+              do incr d done;
+            if !d = d0 then None
+            else
+              match parse_int_token (String.sub t d0 (!d - d0)) with
+              | Some v -> Some (base, Int64.mul sign v, !d)
+              | None -> None
+          end
+          else Some (base, 0L, j)
+  in
+  (* trailing [as|to ty] at [j]: (ty_name option, ok) *)
+  let ty_suffix j =
+    let j = skip_ws j in
+    if j >= n then (None, true)
+    else
+      match ident_end j with
+      | Some k
+        when (let w = String.sub t j (k - j) in w = "as" || w = "to")
+             && skip_ws k > k ->
+          let ts = skip_ws k in
+          (match ident_end ts with
+           | Some te when at_end te && not (gate_hit ts te) ->
+               (Some (intern_slice ctx t ts te), true)
+           | _ -> (None, false))
+      | _ -> (None, false)
+  in
+  (* call argument list at [i] just past '(': strict operands with
+     optional &/&mut/^/* cap prefix.  (args, next past ')') *)
+  let call_args i =
+    let rec loop acc i =
+      let i = skip_ws i in
+      if i < n && t.[i] = ')' then Some (List.rev acc, i + 1)
+      else
+        let (acap, i) =
+          if i + 4 <= n && String.sub t i 4 = "&mut"
+             && (i + 4 = n || is_ws t.[i + 4])
+          then (Borrow, skip_ws (i + 4))
+          else if i < n && t.[i] = '&' then (Borrow, skip_ws (i + 1))
+          else if i < n && t.[i] = '^' then (Move, skip_ws (i + 1))
+          else if i < n && t.[i] = '*' then (Raw, skip_ws (i + 1))
+          else (By_value, i)
+        in
+        match operand i with
+        | None -> None
+        | Some (aval, j) ->
+            let j = skip_ws j in
+            if j < n && t.[j] = ',' then
+              loop ({ acap; aval } :: acc) (j + 1)
+            else if j < n && t.[j] = ')' then
+              Some (List.rev ({ acap; aval } :: acc), j + 1)
+            else None
+    in
+    loop [] i
+  in
+  (* [@]callee(args) at [i]: (fname, args) when the whole rest of
+     the line is consumed *)
+  let callee_args i =
+    let i = if i < n && t.[i] = '@' then i + 1 else i in
+    match ident_end i with
+    | Some j when not (gate_hit i j) ->
+        let k = skip_ws j in
+        if k < n && t.[k] = '(' then
+          (match call_args (k + 1) with
+           | Some (args, e) when at_end e ->
+               Some (intern_slice ctx t i j, args)
+           | _ -> None)
+        else None
+    | _ -> None
+  in
   let word_is a b w =
     b - a = String.length w
     && (let rec eq j = j >= b - a || (t.[a + j] = w.[j] && eq (j + 1)) in
@@ -2400,28 +2495,202 @@ let classify_fast ctx ln t =
                             true
                           end)
                | Some _ -> false
-               | None
-                 when (match op_name with
-                       | "alloc" | "arena_alloc" | "stack_alloc" | "load"
-                       | "take" | "call" | "call_indirect" | "atomic_load"
-                       | "cmpxchg" | "ptr_add" | "assume_safe"
-                       | "assume_borrow" | "rdtsc" | "va_arg" -> true
-                       | _ -> Util.starts_with op_name "atomic_rmw_") ->
-                   false
+               | None when gate_hit rhs op_end -> false
                | None ->
-                   (* plain assign dst = ident/int *)
-                   (match operand rhs with
-                    | Some (v, j) when at_end j ->
-                        append_inst ctx ln (Assign { dst; src = v })
-                          t;
-                        true
-                    | _ -> false))
+                   (* strict special forms; any deviation is false
+                      and the general path re-parses from scratch *)
+                   let arg = skip_ws op_end in
+                   (match op_name with
+                    | "alloc" | "arena_alloc" | "stack_alloc" ->
+                        (match operand arg with
+                         | Some (size, j) when at_end j ->
+                             append_inst ctx ln
+                               (Alloc
+                                  { dst; size;
+                                    stack = op_name = "stack_alloc";
+                                    arena = op_name = "arena_alloc" })
+                               t;
+                             true
+                         | _ -> false)
+                    | "load" | "take" ->
+                        (match base_offset arg with
+                         | Some (base, offset, j) ->
+                             let (ty_opt, ok) = ty_suffix j in
+                             if not ok then false
+                             else begin
+                               let ty =
+                                 match ty_opt with
+                                 | Some tn ->
+                                     parse_ty tn ~file:ln.file
+                                       ~lineno:ln.lineno
+                                 | None -> I64
+                               in
+                               append_inst ctx ln
+                                 (Load
+                                    { dst; base; offset; ty;
+                                      is_take = op_name = "take" })
+                                 t;
+                               true
+                             end
+                         | None -> false)
+                    | "ptr_add" ->
+                        (match ident_end arg with
+                         | Some j when not (gate_hit arg j) ->
+                             let k = skip_ws j in
+                             if k < n && t.[k] = ',' then
+                               (match operand (skip_ws (k + 1)) with
+                                | Some (off, e) when at_end e ->
+                                    append_inst ctx ln
+                                      (Ptr_add
+                                         { dst;
+                                           base =
+                                             intern_slice ctx t arg j;
+                                           off })
+                                      t;
+                                    true
+                                | _ -> false)
+                             else false
+                         | _ -> false)
+                    | "call" ->
+                        (match callee_args arg with
+                         | Some (func, args) ->
+                             append_inst ctx ln
+                               (Call { dst = Some dst; func; args }) t;
+                             true
+                         | None -> false)
+                    | "rdtsc" ->
+                        if at_end arg then begin
+                          append_inst ctx ln (Rdtsc dst) t;
+                          true
+                        end
+                        else false
+                    | "assume_safe" ->
+                        (match ident_end arg with
+                         | Some j
+                           when at_end j && not (gate_hit arg j) ->
+                             append_inst ctx ln
+                               (Assume_safe
+                                  { dst;
+                                    src = intern_slice ctx t arg j })
+                               t;
+                             true
+                         | _ -> false)
+                    | "call_indirect" | "atomic_load" | "cmpxchg"
+                    | "assume_borrow" | "va_arg" -> false
+                    | _ when Util.starts_with op_name "atomic_rmw_" ->
+                        false
+                    | _ ->
+                        (* plain assign dst = ident/int *)
+                        (match operand rhs with
+                         | Some (v, j) when at_end j ->
+                             append_inst ctx ln
+                               (Assign { dst; src = v }) t;
+                             true
+                         | _ -> false)))
           | None ->
-              (match operand rhs with
-               | Some (v, j) when at_end j ->
-                   append_inst ctx ln (Assign { dst; src = v }) t;
-                   true
-               | _ -> false)
+              let borrow mut j =
+                match ident_end j with
+                | Some e when at_end e && not (gate_hit j e) ->
+                    append_inst ctx ln
+                      (Borrow
+                         { dst; src = intern_slice ctx t j e; mut })
+                      t;
+                    true
+                | _ -> false
+              in
+              if rhs + 4 <= n && String.sub t rhs 4 = "&mut"
+                 && (rhs + 4 = n || is_ws t.[rhs + 4])
+              then borrow true (skip_ws (rhs + 4))
+              else if rhs < n && t.[rhs] = '&'
+                      && not (rhs + 1 < n && t.[rhs + 1] = '@')
+              then borrow false (skip_ws (rhs + 1))
+              else if rhs < n && t.[rhs] = '*' then
+                (match ident_end (skip_ws (rhs + 1)) with
+                 | Some e
+                   when at_end e
+                        && not (gate_hit (skip_ws (rhs + 1)) e) ->
+                     append_inst ctx ln
+                       (Raw_cast
+                          { dst;
+                            src =
+                              intern_slice ctx t (skip_ws (rhs + 1)) e })
+                       t;
+                     true
+                 | _ -> false)
+              else if rhs < n && t.[rhs] = '^' then
+                (match operand (skip_ws (rhs + 1)) with
+                 | Some (v, j) when at_end j ->
+                     append_inst ctx ln (Assign { dst; src = v }) t;
+                     true
+                 | _ -> false)
+              else if rhs < n && t.[rhs] = '?' then
+                (match ident_end (skip_ws (rhs + 1)) with
+                 | Some e
+                   when at_end e
+                        && not (gate_hit (skip_ws (rhs + 1)) e) ->
+                     append_inst ctx ln
+                       (Try_op
+                          { dst;
+                            src =
+                              intern_slice ctx t (skip_ws (rhs + 1)) e })
+                       t;
+                     true
+                 | _ -> false)
+              else
+                (match operand rhs with
+                 | Some (v, j) when at_end j ->
+                     append_inst ctx ln (Assign { dst; src = v }) t;
+                     true
+                 | _ -> false)
+        end
+        else if word_is 0 w1_end "store" && not (gate_hit 0 w1_end)
+        then begin
+          match base_offset i with
+          | Some (base, offset, j) ->
+              let k = skip_ws j in
+              if k < n && t.[k] = ',' then begin
+                let v0 = skip_ws (k + 1) in
+                let (move, vres) =
+                  if v0 < n && t.[v0] = '^' then
+                    ( true,
+                      match ident_end (skip_ws (v0 + 1)) with
+                      | Some e when not (gate_hit (skip_ws (v0 + 1)) e) ->
+                          Some
+                            ( Reg
+                                (intern_slice ctx t (skip_ws (v0 + 1)) e),
+                              e )
+                      | _ -> None )
+                  else (false, operand v0)
+                in
+                match vres with
+                | Some (value, e) ->
+                    let (ty_opt, ok) = ty_suffix e in
+                    if not ok then false
+                    else begin
+                      let ty =
+                        Option.map
+                          (fun tn ->
+                             parse_ty tn ~file:ln.file
+                               ~lineno:ln.lineno)
+                          ty_opt
+                      in
+                      append_inst ctx ln
+                        (Store { base; offset; value; ty; move }) t;
+                      true
+                    end
+                | None -> false
+              end
+              else false
+          | None -> false
+        end
+        else if word_is 0 w1_end "call" && not (gate_hit 0 w1_end)
+        then begin
+          match callee_args i with
+          | Some (func, args) ->
+              append_inst ctx ln
+                (Call { dst = None; func; args }) t;
+              true
+          | None -> false
         end
         else if word_is 0 w1_end "return" || word_is 0 w1_end "ret" then begin
           if i >= n then begin
