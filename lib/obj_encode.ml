@@ -69,6 +69,58 @@ let add_imm buf n v =
                 (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xffL)))
       done
 
+(* chunked fill writes: .zero/.fill/alignment padding used to go
+   one Buffer.add_char (or one add_imm reserve check) per byte or
+   element; large .zero/.fill runs now copy from a prebuilt chunk
+   with add_substring.  Byte-identical to the per-byte loops,
+   including n <= 0 writing nothing. *)
+let zero_chunk = String.make 256 '\x00'
+let nop_chunk = String.make 256 '\x90'
+
+let add_fill_char buf fill n =
+  let chunk =
+    if fill = '\x00' then zero_chunk
+    else if fill = '\x90' then nop_chunk
+    else String.make 256 fill
+  in
+  let rec loop remaining =
+    if remaining > 0 then begin
+      let take = if remaining < 256 then remaining else 256 in
+      Buffer.add_substring buf chunk 0 take;
+      loop (remaining - take)
+    end
+  in
+  loop n
+
+let add_fill_pattern buf count size value =
+  if count <= 32 then
+    for _ = 1 to count do
+      add_imm buf size (Int64.of_int value)
+    done
+  else begin
+    let v = Int64.of_int value in
+    let repeats = max 1 (256 / size) in
+    let chunk = Bytes.create (repeats * size) in
+    for r = 0 to repeats - 1 do
+      for i = 0 to size - 1 do
+        Bytes.set chunk (r * size + i)
+          (Char.chr
+             (Int64.to_int
+                (Int64.logand (Int64.shift_right_logical v (8 * i))
+                   0xffL)))
+      done
+    done;
+    let chunk = Bytes.unsafe_to_string chunk in
+    let rec loop remaining =
+      if remaining > 0 then begin
+        let take = if remaining < repeats then remaining else repeats in
+        Buffer.add_substring buf chunk 0 (take * size);
+        loop (remaining - take)
+      end
+    in
+    loop count
+  end
+
 let check_imm_width width v =
   (* value must be representable at [width] bits, signed or unsigned *)
   let ok =
@@ -1316,7 +1368,7 @@ let encode_directive st = function
       let len = Buffer.length sec.sbuf in
       let pad = (align - (len mod align)) mod align in
       let fill = if st.cur = ".text" then '\x90' else '\x00' in
-      for _ = 1 to pad do Buffer.add_char sec.sbuf fill done
+      add_fill_char sec.sbuf fill pad
   | D_ascii bytes ->
       if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
         fail ".ascii in %s section" st.cur;
@@ -1360,7 +1412,7 @@ let encode_directive st = function
       if st.cur = ".note.GNU-stack" then fail ".zero in .note.GNU-stack";
       let sec = cur_section st in
       sec.spresent <- true;
-      for _ = 1 to n do Buffer.add_char sec.sbuf '\x00' done
+      add_fill_char sec.sbuf '\x00' n
   | D_align align ->
       let sec = cur_section st in
       sec.spresent <- true;
@@ -1368,7 +1420,7 @@ let encode_directive st = function
       let len = Buffer.length sec.sbuf in
       let pad = (align - (len mod align)) mod align in
       let fill = if st.cur = ".text" then '\x90' else '\x00' in
-      for _ = 1 to pad do Buffer.add_char sec.sbuf fill done
+      add_fill_char sec.sbuf fill pad
   | D_fill (count, size, value) ->
       if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
         fail ".fill in %s section" st.cur;
@@ -1376,9 +1428,7 @@ let encode_directive st = function
         fail "bad .fill %d,%d" count size;
       let sec = cur_section st in
       sec.spresent <- true;
-      for _ = 1 to count do
-        add_imm sec.sbuf size (Int64.of_int value)
-      done
+      add_fill_pattern sec.sbuf count size value
 
 let encode_item st = function
   | Label_def name ->
