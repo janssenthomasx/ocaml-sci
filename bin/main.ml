@@ -618,6 +618,18 @@ let do_build_asm opts flags pos =
              | _ -> ());
             code
       in
+      (* Parallel cache path: the child computes its own key
+         (dependency manifest scan + digest) instead of the parent
+         doing every unit serially before forking.  Contents and
+         root_lines stay in the child that uses them, so the
+         parent also retains no snapshot window. *)
+      let build_one_lazy path =
+        let cache = cache_key opts flags path in
+        (match cache with
+         | (Some key, _, _) when Sys.file_exists key -> ()
+         | _ -> incr misses);
+        build_one path cache
+      in
       let failures = ref 0 in
       (* cache hits resolved in parent so counters stay accurate
          under the fork pool *)
@@ -664,10 +676,16 @@ let do_build_asm opts flags pos =
         in
         c + r
       in
-      let build_window window =
+      let build_window ?(count_miss = false) window =
         if jobs <= 1 then
           List.iter
-            (fun (f, cache) -> if build_one f cache <> 0 then incr failures)
+            (fun (f, cache) ->
+               let code =
+                 match cache with
+                 | Some c -> build_one f c
+                 | None -> build_one_lazy f
+               in
+               if code <> 0 then incr failures)
             window
         else begin
           let pending = ref window in
@@ -689,7 +707,7 @@ let do_build_asm opts flags pos =
               | None -> Unix.stdin
             in
             running := List.remove_assoc pid !running;
-            if emit_obj flags then begin
+            begin
               let buf = Bytes.create 512 in
               let n =
                 try Unix.read fd buf 0 512 with _ -> 0
@@ -697,16 +715,24 @@ let do_build_asm opts flags pos =
               (try Unix.close fd with _ -> ());
               let line = Bytes.sub_string buf 0 n in
               match String.split_on_char ' ' (String.trim line) with
-              | [ "direct"; bytes ] ->
-                  record_outcome None
-                    (match int_of_string_opt bytes with
-                     | Some b -> b | None -> 0)
-              | "fallback" :: bytes :: bucket_parts ->
-                  record_outcome
-                    (Some (String.concat " " bucket_parts))
-                    (match int_of_string_opt bytes with
-                     | Some b -> b | None -> 0)
-              | _ -> record_outcome (Some "internal") 0
+              | [ "hit" ] -> incr hits
+              | "miss" :: rest ->
+                  if count_miss then incr misses;
+                  (match rest with
+                   | [ "direct"; bytes ] ->
+                       record_outcome None
+                         (match int_of_string_opt bytes with
+                          | Some b -> b | None -> 0)
+                   | "fallback" :: bytes :: bucket_parts ->
+                       record_outcome
+                         (Some (String.concat " " bucket_parts))
+                         (match int_of_string_opt bytes with
+                          | Some b -> b | None -> 0)
+                   | [ "plain" ] -> ()
+                   | _ -> record_outcome (Some "internal") 0)
+              | _ ->
+                  if count_miss then incr misses;
+                  record_outcome (Some "internal") 0
             end
           in
           while !pending <> [] || !running <> [] do
@@ -719,16 +745,25 @@ let do_build_asm opts flags pos =
               | 0 ->
                   Unix.close rd;
                   let before_fb = !fb_units in
+                  let before_hits = !hits in
                   let before_bytes = !attempted_src_bytes in
-                  let code = (try build_one f cache with _ -> 1) in
-                  if emit_obj flags then begin
+                  let code =
+                    (try
+                       match cache with
+                       | Some c -> build_one f c
+                       | None -> build_one_lazy f
+                     with _ -> 1)
+                  in
+                  begin
                     let src_bytes = !attempted_src_bytes - before_bytes in
                     let line =
-                      if !fb_units > before_fb then begin
-                        Printf.sprintf "fallback %d %s\n" src_bytes
+                      if !hits > before_hits then "hit\n"
+                      else if !fb_units > before_fb then
+                        Printf.sprintf "miss fallback %d %s\n" src_bytes
                           !last_bucket
-                      end else
-                        Printf.sprintf "direct %d\n" src_bytes
+                      else if emit_obj flags && code = 0 then
+                        Printf.sprintf "miss direct %d\n" src_bytes
+                      else "miss plain\n"
                     in
                     ignore
                       (Unix.write wr (Bytes.of_string line) 0
@@ -755,6 +790,24 @@ let do_build_asm opts flags pos =
           window_bytes := 0
         end
       in
+      (* Cold/warm split: with a mostly-empty cache the units
+         are misses and child-side keying parallelizes the
+         manifest scan; with a warm cache most units are hits,
+         where forking per hit costs more than the parent key
+         scan + copy it replaces (measured 120-unit hit batch
+         0.07s parent vs 0.19s fork-per-hit), so keep the
+         parent path there. *)
+      let cold_cache =
+        match opt_value opts "cache-dir" with
+        | Some dir ->
+            (try Array.length (Sys.readdir dir) * 2 < List.length files
+             with _ -> true)
+        | None -> false
+      in
+      if jobs > 1 && cold_cache then
+        build_window ~count_miss:true
+          (List.map (fun f -> (f, None)) files)
+      else
       List.iter
         (fun f ->
            let (key, contents, root_lines) = cache_key opts flags f in
@@ -768,7 +821,7 @@ let do_build_asm opts flags pos =
                   && (!window_bytes + bytes > snapshot_budget
                       || List.length !window >= window_cap)
                then flush_window ();
-               window := (f, (key, contents, root_lines)) :: !window;
+               window := (f, Some (key, contents, root_lines)) :: !window;
                window_bytes := !window_bytes + bytes)
         files;
       flush_window ();
