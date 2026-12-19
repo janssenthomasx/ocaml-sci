@@ -1271,6 +1271,21 @@ let parse_ty tok ~file ~lineno =
       trap_at Trap.Unsupported_type ~file ~lineno
         ~msg:(Printf.sprintf "unsupported type '%s'" (String.trim tok)) ()
 
+(* sci atomic.zig isAtomicValueType: integer and ptr only.  Float,
+   void, blob_handle and v128 atomics are UnsupportedType, not a
+   width-coerced integer access. *)
+let check_atomic_ty ty ~file ~lineno =
+  match ty with
+  | I1 | I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | Ptr -> ty
+  | Void | F32 | F64 | Blob_handle | V128 ->
+      trap_at Trap.Unsupported_type ~file ~lineno
+        ~msg:(Printf.sprintf
+                "atomic value type '%s' is not supported (integer or ptr only)"
+                (prim_type_name ty)) ()
+
+let parse_atomic_ty tok ~file ~lineno =
+  check_atomic_ty (parse_ty tok ~file ~lineno) ~file ~lineno
+
 (* Split trailing "as TYPE" from an operand token sequence. *)
 let split_as_type toks =
   let rec find_rev = function
@@ -1725,7 +1740,7 @@ let classify_assignment ctx ln lhs rhs =
     let (toks1, ords1) = split_ordering_suffix toks0 in
     let (btoks, ty_opt) = split_as_type toks1 in
     let (base, offset) = parse_base_offset (String.concat " " btoks) ~file ~lineno in
-    let ty = match ty_opt with Some t -> parse_ty t ~file ~lineno | None -> U64 in
+    let ty = match ty_opt with Some t -> parse_atomic_ty t ~file ~lineno | None -> U64 in
     let ordering =
       match ords1 with
       | [ o ] -> (match parse_ordering o with Some x -> x | None -> Seq_cst)
@@ -1755,7 +1770,7 @@ let classify_assignment ctx ln lhs rhs =
     let ordering =
       match ords with [ o ] -> (match parse_ordering o with Some x -> x | None -> Seq_cst) | _ -> Seq_cst
     in
-    let ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
+    let ty = Option.map (fun t -> parse_atomic_ty t ~file ~lineno) ty_opt in
     append_inst ctx ln (Atomic_rmw { dst; base; offset; value; rmw_op; ordering; ty }) ln.text
   end
   else if first_word = "cmpxchg" then begin
@@ -1786,7 +1801,7 @@ let classify_assignment ctx ln lhs rhs =
       | [ a ] -> (parse_ordering a, None)
       | _ -> (None, None)
     in
-    let ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
+    let ty = Option.map (fun t -> parse_atomic_ty t ~file ~lineno) ty_opt in
     (* sci atomic.zig cmpxchgFailureAllowed, with its defaults:
        no ordering -> (seq_cst, acquire); one ordering X ->
        (X, acquire); two -> (success, failure) as written *)
@@ -2017,7 +2032,7 @@ let classify_direct ctx ln t =
     let toks0 = Util.split_ws rest2 in
     let (toks1, ords) = split_ordering_suffix toks0 in
     let (vtoks, ty_opt) = split_as_type toks1 in
-    let ty = Option.map (fun t -> parse_ty t ~file ~lineno) ty_opt in
+    let ty = Option.map (fun t -> parse_atomic_ty t ~file ~lineno) ty_opt in
     let (move, value) =
       parse_move_value ctx (String.concat " " vtoks) ~file ~lineno
     in

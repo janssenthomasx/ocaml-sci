@@ -213,6 +213,21 @@ let test_parser () =
     Trap.Invalid_atomic_ordering;
   expect_ok "cmpxchg ordering seq_cst/acquire ok"
     ("@main() -> i32:\nL_ENTRY:\n    n = alloc 8\n    old, okv = cmpxchg n+0, 0, 1 seq_cst acquire\n    !old\n    !okv\n    !n\n    return 0\n");
+  (* sci atomic.zig isAtomicValueType: integer/ptr only *)
+  expect_trap "atomic_load f32 unsupported"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 8\n    v = atomic_load n+0 as f32 seq_cst\n    !v\n    !n\n    return 0\n")
+    Trap.Unsupported_type;
+  expect_trap "atomic_store f64 unsupported"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 8\n    atomic_store n+0, 0 as f64 seq_cst\n    !n\n    return 0\n")
+    Trap.Unsupported_type;
+  expect_trap "atomic_rmw f32 unsupported"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 8\n    v = atomic_rmw_add n+0, 1 as f32 seq_cst\n    !v\n    !n\n    return 0\n")
+    Trap.Unsupported_type;
+  expect_trap "cmpxchg v128 unsupported"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 16\n    old, okv = cmpxchg n+0, 0, 1 as v128 seq_cst acquire\n    !old\n    !okv\n    !n\n    return 0\n")
+    Trap.Unsupported_type;
+  expect_ok "atomic ptr and i1 ok"
+    ("@main() -> i32:\nL_ENTRY:\n    n = alloc 16\n    atomic_store n+0, 0 as ptr seq_cst\n    v = atomic_load n+0 as ptr seq_cst\n    atomic_store n+8, 1 as i1 seq_cst\n    !v\n    !n\n    return 0\n");
   (* variadic + nominal signatures parse *)
   expect_ok "variadic extern"
     ("@extern printf(fmt: ptr, ...) -> i32\n\
