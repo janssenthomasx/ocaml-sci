@@ -34,6 +34,13 @@ type plan = {
   single_call : bool;
   multi_call : bool;
   fallible : bool;
+  (* functions in a call-graph SCC (self or mutual recursion):
+     inlined registers each take a frame slot with no reuse, so
+     depth-2 expansion in a recursive caller multiplies frame
+     size per recursion level and deep recursion (5000 frames,
+     komodo 33/55) overflows the 8MiB stack.  Recursive callers
+     get no depth-2 and a small added budget. *)
+  recursive : (string, unit) Hashtbl.t;
 }
 
 type stats = { sites : int; expanded_insts : int }
@@ -51,6 +58,73 @@ let env_int name default lo hi =
                | Some n -> max lo (min hi n) | None -> default)
   | None -> default
 
+(* Kosaraju SCC over defined functions, iterative (call chains in
+   real modules are far deeper than the OCaml stack budget for a
+   recursive Tarjan).  Returns names in a nontrivial SCC or with a
+   self-edge. *)
+let recursive_funcs m =
+  let defined = Hashtbl.create 64 in
+  List.iter (fun (sg : func_sig) ->
+    if has_body sg then Hashtbl.replace defined sg.fname sg) m.sigs;
+  let edges = Hashtbl.create 64 and redges = Hashtbl.create 64 in
+  let add tbl a b =
+    let l = match Hashtbl.find_opt tbl a with Some l -> l | None -> [] in
+    Hashtbl.replace tbl a (b :: l) in
+  Hashtbl.iter (fun name sg ->
+    let (lo, hi) = func_range m sg in
+    for i = lo to hi - 1 do
+      match m.insts.(i).body with
+      | Call { func; _ } when Hashtbl.mem defined func ->
+          add edges name func; add redges func name
+      | _ -> ()
+    done) defined;
+  let visited = Hashtbl.create 64 and order = ref [] in
+  Hashtbl.iter (fun start _ ->
+    if not (Hashtbl.mem visited start) then begin
+      let stack = ref [ (start, false) ] in
+      while !stack <> [] do
+        match !stack with
+        | [] -> ()
+        | (n, expanded) :: rest ->
+            stack := rest;
+            if expanded then order := n :: !order
+            else if not (Hashtbl.mem visited n) then begin
+              Hashtbl.replace visited n ();
+              stack := (n, true) :: !stack;
+              List.iter (fun c -> stack := (c, false) :: !stack)
+                (match Hashtbl.find_opt edges n with
+                 | Some l -> l | None -> [])
+            end
+      done
+    end) defined;
+  let comp = Hashtbl.create 64 and recursive = Hashtbl.create 16 in
+  List.iter (fun start ->
+    if not (Hashtbl.mem comp start) then begin
+      let members = ref [] in
+      let stack = ref [ start ] in
+      Hashtbl.replace comp start ();
+      while !stack <> [] do
+        match !stack with
+        | [] -> ()
+        | n :: rest ->
+            stack := rest; members := n :: !members;
+            List.iter (fun c ->
+              if not (Hashtbl.mem comp c) then begin
+                Hashtbl.replace comp c (); stack := c :: !stack
+              end)
+              (match Hashtbl.find_opt redges n with
+               | Some l -> l | None -> [])
+      done;
+      match !members with
+      | [ single ] ->
+          if List.mem single
+               (match Hashtbl.find_opt edges single with
+                | Some l -> l | None -> [])
+          then Hashtbl.replace recursive single ()
+      | _ -> List.iter (fun n -> Hashtbl.replace recursive n ()) !members
+    end) !order;
+  recursive
+
 let prepare m =
   { m; verdict = Hashtbl.create 64;
     counting = (match Sys.getenv_opt "SA_PROFILE" with
@@ -67,7 +141,8 @@ let prepare m =
     multi_call = (match Sys.getenv_opt "SA_INLINE_MULTI_CALL" with
                   | Some "0" -> false | _ -> true);
     fallible = (match Sys.getenv_opt "SA_INLINE_FALLIBLE" with
-                | Some "0" -> false | _ -> true) }
+                | Some "0" -> false | _ -> true);
+    recursive = recursive_funcs m }
 
 let count_reject plan reason =
   if plan.counting then
@@ -361,6 +436,10 @@ let expand_function plan (caller : func_sig) =
   let out = ref [] in
   let hints = ref [] in
   let sites = ref 0 and added = ref 0 in
+  let caller_recursive = Hashtbl.mem plan.recursive caller.fname in
+  let added_cap =
+    if caller_recursive then 128 else max_added_per_caller in
+  let depth2_ok = plan.depth2 && not caller_recursive in
   let site_id = ref 0 in
   let push inst = out := inst :: !out in
   let est_cost (g : func_sig) =
@@ -584,7 +663,7 @@ let expand_function plan (caller : func_sig) =
                    let keep =
                      Some (Call { dst = Option.map rn dst; func;
                                   args = renamed_args }) in
-                   if depth >= 2 || not plan.depth2 then keep
+                   if depth >= 2 || not depth2_ok then keep
                    else
                      (match inlineable plan func with
                       | (Some (g, g_inners, g_try), _)
@@ -604,7 +683,7 @@ let expand_function plan (caller : func_sig) =
                                          || g.return_ty = F64))
                              && !sites < max_sites_per_caller
                              && !added + est_cost g
-                                <= max_added_per_caller ->
+                                <= added_cap ->
                           if plan.counting then incr plan.d2_expanded;
                           splice ~depth:2
                             ~chain:(callee.fname :: chain) ci
@@ -675,7 +754,7 @@ let expand_function plan (caller : func_sig) =
          | Call { dst; func; args } ->
              if plan.counting then incr plan.total_sites;
              if !sites >= max_sites_per_caller
-                || !added >= max_added_per_caller
+                || !added >= added_cap
              then begin
                count_reject plan "site_budget"; None
              end else
@@ -705,7 +784,7 @@ let expand_function plan (caller : func_sig) =
                          cannot replicate with a status write *)
                       count_reject plan "site_try_float"; None
                     end else if !added + est_cost callee
-                                  > max_added_per_caller
+                                  > added_cap
                                 || est_cost callee
                                    + List.fold_left
                                        (fun acc n ->
@@ -715,7 +794,7 @@ let expand_function plan (caller : func_sig) =
                                        0 inners > 384
                     then begin
                       count_reject plan "site_budget"; None
-                    end else if plan.depth2
+                    end else if depth2_ok
                                 && List.length inners > 1
                                 && List.for_all
                                      (fun n ->
@@ -733,7 +812,7 @@ let expand_function plan (caller : func_sig) =
                                                   acc + est_cost g
                                               | None -> acc)
                                            0 inners
-                                       > max_added_per_caller)
+                                       > added_cap)
                     then begin
                       count_reject plan "site_budget"; None
                     end else begin

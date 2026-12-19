@@ -31356,6 +31356,71 @@ let test_inline_single_call () =
      Unix.putenv "SA_INLINE_SINGLE_CALL" "1";
      report "inline single-call asm" false (Printexc.to_string e))
 
+(* depth-2 in a recursive caller multiplied frame size (each
+   inlined register its own slot, no reuse): deep frame was
+   1216B vs 80B depth2-off and overflowed the stack (komodo
+   33/55 segfault).  Recursive callers now get no depth-2 and a
+   small added budget; frame must stay near the no-inline size. *)
+let test_inline_depth2_recursive_frame () =
+  let b = Buffer.create 4096 in
+  Buffer.add_string b prelude;
+  Buffer.add_string b "@leaf(a: i64) -> i64:\nL_E:\n    x0 = add a, 1\n";
+  for i = 1 to 44 do
+    Printf.bprintf b "    x%d = add x%d, 1\n" i (i - 1)
+  done;
+  Buffer.add_string b "    !a\n";
+  for i = 0 to 43 do Printf.bprintf b "    !x%d\n" i done;
+  Buffer.add_string b
+    "    return x44\n\
+     @wrap(a: i64) -> i64:\n\
+     L_E:\n    r = call @leaf(a)\n    s = call @leaf(r)\n\
+     \    t = call @leaf(s)\n    !r\n    !s\n    !a\n    return t\n\
+     @deep(n: i64) -> i64:\n\
+     L_E:\n    z = eq n, 0\n    br z -> L_BASE, L_REC\n\
+     L_BASE:\n    !z\n    !n\n    return 1\n\
+     L_REC:\n    !z\n    m = sub n, 1\n    r2 = call @deep(m)\n\
+     \    w = call @wrap(r2)\n    !r2\n    !m\n    !n\n    return w\n\
+     @main() -> i32:\n\
+     L_E:\n    r = call @deep(500)\n    ok = sgt r, 0\n\
+     \    !r\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n";
+  let src = Buffer.contents b in
+  expect_run "inline depth2 recursive frame interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_INLINE_DEPTH2" "1";
+     let asm = Emit_asm.emit_asm m in
+     (* frame size of sa_f_deep: first sub rsp after its label *)
+     let frame =
+       let lines = String.split_on_char '\n' asm in
+       let rec go = function
+         | [] -> -1
+         | l :: rest ->
+             if Util.contains l "sa_f_deep:" then
+               let rec find = function
+                 | [] -> -1
+                 | l2 :: r2 ->
+                     if Util.contains l2 "sub rsp, " then
+                       (match String.split_on_char ',' l2 with
+                        | [ _; n ] ->
+                            (match int_of_string_opt (String.trim n) with
+                             | Some v -> v | None -> -1)
+                        | _ -> -1)
+                     else find r2
+               in find rest
+             else go rest
+       in go lines
+     in
+     report "inline depth2 recursive frame bounded"
+       (frame > 0 && frame <= 256)
+       (Printf.sprintf "deep frame=%d" frame)
+   with e ->
+     report "inline depth2 recursive frame asm" false
+       (Printexc.to_string e))
+
+
 let test_inline_pure_rename () =
   let src = prelude ^
     "@work(x: i64) -> i64:\n\
@@ -33275,6 +33340,7 @@ let () =
   test_perf_quick ();
   test_inline_asm ();
   test_inline_single_call ();
+  test_inline_depth2_recursive_frame ();
   test_inline_pure_rename ();
   test_inline_fallible ();
   test_inline_try_nonfallible ();
