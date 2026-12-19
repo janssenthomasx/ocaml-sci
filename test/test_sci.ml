@@ -14781,8 +14781,9 @@ let test_http_keepalive () =
       in
       hdr ^ read_n cl
     in
-    send ("POST /1 HTTP/1.1\r\nHost: x\r\nContent-Length: 307200\r\n\r\n"
-          ^ String.make 307200 'x');
+    (* AH boundary: 1MiB body crosses old 253952 accept cap *)
+    send ("POST /1 HTTP/1.1\r\nHost: x\r\nContent-Length: 1048576\r\n\r\n"
+          ^ String.make 1048576 'x');
     let r1 = read_resp () in
     send "GET /2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     let r2 = read_resp () in
