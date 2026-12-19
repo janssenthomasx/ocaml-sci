@@ -20663,13 +20663,13 @@ let test_interp_alloc_cap () =
   expect_run "interp malloc wrap panic 107" (mk "p = call @malloc(9223372036854775807)") 235 "";
   expect_run "interp realloc huge panic 1704"
     (mk "p = alloc 16\n    q = call @realloc(p, 1073741825)") 168 "";
-  expect_run "interp mmap huge null"
+  expect_run "interp mmap over-reserve null"
     (prog
        "@extern mmap(a: ptr, n: u64, p: i64, f: i64, fd: i64, o: i64) -> ptr\n\
         @ffi_wrapper main() -> i32:\n\
         L_ENTRY:\n\
         \    z = 0\n\
-        \    p = call @mmap(z, 1073741825, 3, 34, -1, 0)\n\
+        \    p = call @mmap(z, 274877906945, 3, 34, -1, 0)\n\
         \    n = eq p, 0\n\
         \    br n -> L_OK, L_BAD\n\
         L_OK:\n\
@@ -20704,6 +20704,92 @@ let test_interp_alloc_cap () =
         \    return 0\n")
     0 "ok\n";
   Unix.putenv "SA_INTERP_MAX_BYTES" "268435456"
+
+(* interp reserve + env descriptor (sunny 67738): a 2GiB prot=0
+   NORESERVE-style mmap reserve must succeed without materialising
+   (touching the committed low 8MiB works), and sa_env_get must
+   return a real descriptor ptr ([len][cap=0][bytes at +16]), not
+   an opaque fmt handle; env/fmt buffer trios recognise it. *)
+let test_interp_reserve_env_descriptor () =
+  Unix.putenv "BEAR_INTERP_PROBE" "hello";
+  expect_run "interp mmap reserve + env descriptor"
+    (prog
+       {|@extern mmap(a: ptr, n: u64, p: i64, f: i64, fd: i64, o: i64) -> ptr
+@extern mprotect(a: ptr, n: u64, p: i64) -> i32
+@extern sa_env_get(&key: ptr, klen: u64) -> ptr
+@extern sa_env_buffer_len(buf: ptr) -> u64
+@extern sa_env_buffer_data(buf: ptr) -> &ptr
+@extern sa_env_buffer_free(buf: ptr) -> i32
+@extern sa_fmt_buffer_len(buf: ptr) -> u64
+@const KEY = utf8:"BEAR_INTERP_PROBE"
+@const MISSING = utf8:"BEAR_INTERP_MISSING_XYZ"
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    z = 0
+    p = call @mmap(z, 2147483648, 0, 16418, -1, 0)
+    isnull = eq p, 0
+    br isnull -> L_BAD, L_M1
+L_M1:
+    !isnull
+    mp = call @mprotect(p, 8388608, 3)
+    store p+0, 42 as u64
+    q = add p, 8388600
+    store q+0, 43 as u64
+    v1 = load p+0 as u64
+    v2 = load q+0 as u64
+    e = call @sa_env_get(&KEY, 17)
+    enull = eq e, 0
+    br enull -> L_BAD, L_E1
+L_E1:
+    !enull
+    elen = load e+0 as u64
+    ecap = load e+8 as u64
+    b0 = load e+16 as u8
+    b4 = load e+20 as u8
+    blen = call @sa_env_buffer_len(e)
+    bdata = call @sa_env_buffer_data(e)
+    d0 = load bdata+0 as u8
+    flen = call @sa_fmt_buffer_len(e)
+    miss = call @sa_env_get(&MISSING, 22)
+    ok1 = eq v1, 42
+    ok2 = eq v2, 43
+    ok3 = eq elen, 5
+    ok4 = eq ecap, 0
+    ok5 = eq b0, 104
+    ok6 = eq b4, 111
+    ok7 = eq blen, 5
+    ok8 = eq d0, 104
+    ok9 = eq flen, 5
+    ok10 = eq miss, 0
+    f1 = call @sa_env_buffer_free(e)
+    f2 = call @sa_env_buffer_free(e)
+    ok11 = eq f1, 0
+    ok12 = eq f2, 0
+    a1 = and ok1, ok2
+    a2 = and ok3, ok4
+    a3 = and ok5, ok6
+    a4 = and ok7, ok8
+    a5 = and ok9, ok10
+    a6 = and ok11, ok12
+    a7 = and a1, a2
+    a8 = and a3, a4
+    a9 = and a5, a6
+    a10 = and a7, a8
+    all = and a10, a9
+    br all -> L_OK, L_BAD2
+L_OK:
+    !all
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_BAD:
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+L_BAD2:
+    !all
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|})
+    0 "ok\n"
 
 (* growvec overflow threshold must stay in OCaml int (63-bit) domain:
    Int64.to_int (Int64.max_int / 1) truncates to -1, so elem_size=1
@@ -33709,6 +33795,7 @@ let () =
   test_cons_heap ();
   test_arena_alloc ();
   test_interp_alloc_cap ();
+  test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();
   test_stdlib_exits ();
   test_quic_loader ();

@@ -426,6 +426,10 @@ type ssh_client = {
 type interp = {
   m : module_;
   blocks : (int, Bytes.t) Hashtbl.t;
+  (* mmap reserves: block id -> reserved byte length.  The dense
+     Bytes backing starts small and grows on touch (commit), so a
+     multi-GiB NORESERVE reserve does not materialise eagerly. *)
+  block_reserve : (int, int64) Hashtbl.t;
   live_block_bytes : int ref;
   overlay : ((int * int64), tvalue) Hashtbl.t;
   const_ids : (string, int) Hashtbl.t;
@@ -563,6 +567,7 @@ let block_remove it id =
   (match Hashtbl.find_opt it.blocks id with
    | Some b -> it.live_block_bytes := !(it.live_block_bytes) - Bytes.length b
    | None -> ());
+  Hashtbl.remove it.block_reserve id;
   Hashtbl.remove it.blocks id
 
 let null_ptr = VPtr (0, 0L)
@@ -571,6 +576,7 @@ let create ~argv ~gas_limit ~stdout_cb ~stderr_cb m =
   let it =
     { m;
       blocks = Hashtbl.create 32;
+      block_reserve = Hashtbl.create 8;
       live_block_bytes = ref 0;
       overlay = Hashtbl.create 32;
       const_ids = Hashtbl.create 16;
@@ -867,24 +873,47 @@ let check_bounds it (b, off) width =
      checks; overflow within a live block grows it zero-filled so
      demos with slack layouts keep their observable behaviour.
      Null/invalid blocks, negative offsets, and growth past
-     max_block_bytes trap. *)
+     max_block_bytes trap.  mmap reserve blocks instead bound by
+     their reserved length: the dense backing grows geometrically
+     on touch (commit), so reserving e.g. a 2GiB GC cap and only
+     touching the committed low region stays cheap, while a touch
+     that would materialise past the interp total cap traps 107
+     before allocating. *)
   let bytes = block_bytes it (b, off) in
+  let limit =
+    match Hashtbl.find_opt it.block_reserve b with
+    | Some reserve ->
+        Int64.max reserve (Int64.of_int (max_block_bytes ()))
+    | None -> Int64.of_int (max_block_bytes ())
+  in
   if b = 0 || Int64.compare off 0L < 0 || width < 0
-     || Int64.compare off (Int64.of_int (max_block_bytes ())) > 0
-     || Int64.compare
-          (Int64.add off (Int64.of_int width))
-          (Int64.of_int (max_block_bytes ()))
-        > 0
+     || Int64.compare off limit > 0
+     || Int64.compare (Int64.add off (Int64.of_int width)) limit > 0
   then
     raise
       (Panic_exn
          (101,
           Printf.sprintf "memory access out of bounds (block %d @ %Ld + %d)"
             b off width));
-  let need = Int64.to_int (Int64.add off (Int64.of_int width)) in
-  if need > Bytes.length bytes then begin
-    let grown = Bytes.make need '\000' in
-    Bytes.blit bytes 0 grown 0 (Bytes.length bytes);
+  let need64 = Int64.add off (Int64.of_int width) in
+  if Int64.compare need64 (Int64.of_int (Bytes.length bytes)) > 0 then begin
+    let old_len = Bytes.length bytes in
+    (* materialising up to [need64] must fit the interp total cap *)
+    if Int64.compare need64
+         (Int64.of_int
+            (interp_max_bytes () - (!(it.live_block_bytes) - old_len)))
+       > 0
+    then raise (Panic_exn (107, "interp memory limit exceeded"));
+    let need = Int64.to_int need64 in
+    let grown_len =
+      let doubled = old_len * 2 + 4096 in
+      let cap_room =
+        interp_max_bytes () - (!(it.live_block_bytes) - old_len)
+      in
+      max need (min doubled cap_room)
+    in
+    let grown = Bytes.make grown_len '\000' in
+    Bytes.blit bytes 0 grown 0 old_len;
     block_put it b grown;
     grown
   end
@@ -1003,6 +1032,68 @@ let intern_text it s =
       let v = VPtr (id, 0L) in
       Hashtbl.replace it.text_cache s v;
       v
+
+(* Env getters return a real descriptor pointer, mirroring the ASM
+   .Lenv_buf_from layout: [len][cap=0][bytes at +16].  Generated
+   code dereferences [ret] / ret+16 directly, so an opaque fmt
+   handle here is a semantic mismatch (sunny 67738). *)
+let env_descriptor it s =
+  let len = String.length s in
+  let id = !(it.next_block) in
+  incr it.next_block;
+  let bytes = Bytes.make (16 + len) '\000' in
+  write_bytes_le bytes 0L 8 (Int64.of_int len);
+  Bytes.blit_string s 0 bytes 16 len;
+  block_put it id bytes;
+  VPtr (id, 0L)
+
+(* Buffer trios (sa_fmt_buffer / sa_env_buffer families) accept both the
+   legacy opaque fmt handle and a real descriptor VPtr (including
+   one round-tripped through a u64 slot, decoded by decode_ptr),
+   matching the ASM trio: data = ptr+16, len = [ptr], free
+   releases (double/bogus free is a no-op). *)
+let descriptor_ptr it v =
+  match decode_ptr it v with
+  | Some (b, off) when b > 0 -> Some (b, off)
+  | _ -> None
+
+let buffer_data_value it v =
+  match descriptor_ptr it v with
+  | Some (b, off) -> VPtr (b, Int64.add off 16L)
+  | None ->
+      let h = Int64.to_int (to_int64 v) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> intern_text it s
+       | None -> null_ptr)
+
+let buffer_len_value it v =
+  match descriptor_ptr it v with
+  | Some (b, off) -> mem_load it (VPtr (b, off)) U64
+  | None ->
+      let h = Int64.to_int (to_int64 v) in
+      (match Hashtbl.find_opt it.fmt_buffers h with
+       | Some s -> VInt (Int64.of_int (String.length s))
+       | None -> VInt 0L)
+
+let buffer_free_value it v =
+  match descriptor_ptr it v with
+  | Some (b, 0L) -> block_remove it b
+  | Some _ -> ()
+  | None ->
+      let h = Int64.to_int (to_int64 v) in
+      Hashtbl.remove it.fmt_buffers h
+
+let buffer_text_value it v =
+  match descriptor_ptr it v with
+  | Some (b, off) ->
+      let len =
+        Int64.to_int (to_int64 (mem_load it (VPtr (b, off)) U64))
+      in
+      if len < 0 then None
+      else Some (bytes_of_ptr it (VPtr (b, Int64.add off 16L)) len)
+  | None ->
+      let h = Int64.to_int (to_int64 v) in
+      Hashtbl.find_opt it.fmt_buffers h
 
 let eval_value it frame v =
   match v with
@@ -13921,7 +14012,7 @@ and call_builtin it name args =
       match env_lookup it key with Some v when v <> "" -> Some v | _ -> None
     in
     match from_key with
-    | Some v -> fmt_new it v
+    | Some v -> env_descriptor it v
     | None ->
         (match env_lookup it "HOME" with
          | None -> VInt 0L
@@ -13932,12 +14023,12 @@ and call_builtin it name args =
                then home ^ subdir
                else home ^ "/" ^ subdir
              in
-             fmt_new it joined)
+             env_descriptor it joined)
   in
   let env_xdg_dirs key default =
     match env_lookup it key with
-    | Some v when v <> "" -> fmt_new it v
-    | _ -> fmt_new it default
+    | Some v when v <> "" -> env_descriptor it v
+    | _ -> env_descriptor it default
   in
   (* ---- MySQL/MariaDB client (wire protocol v10) ---- *)
   let my_slice ptrv lenv =
@@ -19349,19 +19440,10 @@ and call_builtin it name args =
              Bytes.blit_string text 0 bytes (Int64.to_int off) to_copy
          | None -> ());
       VInt 0L
-  | "sa_fmt_buffer_data" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      (match Hashtbl.find_opt it.fmt_buffers h with
-       | Some s -> intern_text it s
-       | None -> null_ptr)
-  | "sa_fmt_buffer_len" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      (match Hashtbl.find_opt it.fmt_buffers h with
-       | Some s -> VInt (Int64.of_int (String.length s))
-       | None -> VInt 0L)
+  | "sa_fmt_buffer_data" -> buffer_data_value it (need 0)
+  | "sa_fmt_buffer_len" -> buffer_len_value it (need 0)
   | "sa_fmt_buffer_free" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      Hashtbl.remove it.fmt_buffers h;
+      buffer_free_value it (need 0);
       VInt 0L
   | "malloc" ->
       let nsize = alloc_size_checked 107 (to_int64 (need 0)) in
@@ -19390,6 +19472,7 @@ and call_builtin it name args =
                   let nb = Bytes.make nsize '\000' in
                   Bytes.blit old 0 nb 0 (min (Bytes.length old) nsize);
                   block_put it b nb;
+                  Hashtbl.remove it.block_reserve b;
                   VPtr (b, 0L)
               | None ->
                   let id = !(it.next_block) in
@@ -19403,15 +19486,22 @@ and call_builtin it name args =
              VPtr (id, 0L))
       end
   | "mmap" ->
+      (* Reserve semantics, mirroring ASM NORESERVE mmap: a large
+         reserve (e.g. the generated GC 2GiB cap, prot=0) succeeds
+         without materialising; the dense backing starts at most
+         64KiB and grows on touch via check_bounds.  Reserves past
+         256GiB (offset encoding headroom) fail as null, the
+         interp's existing mmap-failure convention. *)
       let n64 = to_int64 (need 1) in
-      if Int64.compare n64 0L < 0 || Int64.compare n64 0x40000000L > 0
+      if Int64.compare n64 0L < 0
+         || Int64.compare n64 0x4000000000L > 0
       then null_ptr
-      else
-        let nsize = Int64.to_int n64 in
-        begin
+      else begin
         let id = !(it.next_block) in
         incr it.next_block;
-        block_put it id (Bytes.make nsize '\000');
+        let initial = min (Int64.to_int n64) 65536 in
+        block_put it id (Bytes.make initial '\000');
+        Hashtbl.replace it.block_reserve id n64;
         VPtr (id, 0L)
       end
   | "munmap" ->
@@ -19439,6 +19529,7 @@ and call_builtin it name args =
                   let nb = Bytes.make nsize '\000' in
                   Bytes.blit old 0 nb 0 (min (Bytes.length old) nsize);
                   block_put it b nb;
+                  Hashtbl.remove it.block_reserve b;
                   p
               | None ->
                   let id = !(it.next_block) in
@@ -25857,9 +25948,8 @@ and call_builtin it name args =
         VInt 0L
       end else VInt 2L
   | "sa_fmt_buffer_write_to" ->
-      let bh = Int64.to_int (to_int64 (need 0)) in
       let wh = to_int64 (need 1) in
-      (match Hashtbl.find_opt it.fmt_buffers bh with
+      (match buffer_text_value it (need 0) with
        | None -> VInt 2L
        | Some data ->
            let write_all_fd fd =
@@ -26754,7 +26844,7 @@ and call_builtin it name args =
       if key = "" || String.contains key '\000' || String.contains key '='
       then VInt 0L
       else (match env_lookup it key with
-            | Some v -> fmt_new it v
+            | Some v -> env_descriptor it v
             | None -> VInt 0L)
   | "sa_env_has" ->
       let klen = Int64.to_int (to_int64 (need 1)) in
@@ -26794,7 +26884,7 @@ and call_builtin it name args =
        with _ -> ());
       VInt 0L
   | "sa_env_current_dir" ->
-      fmt_new it (try Unix.getcwd () with _ -> "")
+      env_descriptor it (try Unix.getcwd () with _ -> "")
   | "sa_env_set_current_dir" ->
       let plen = Int64.to_int (to_int64 (need 1)) in
       let path = bytes_of_ptr it (need 0) plen in
@@ -26803,7 +26893,7 @@ and call_builtin it name args =
       let pick k =
         match env_lookup it k with Some v when v <> "" -> Some v | _ -> None
       in
-      fmt_new it
+      env_descriptor it
         (match pick "TMPDIR" with
          | Some v -> v
          | None ->
@@ -26812,10 +26902,10 @@ and call_builtin it name args =
               | None ->
                   (match pick "TEMP" with Some v -> v | None -> "/tmp")))
   | "sa_env_current_exe" ->
-      fmt_new it (try Unix.readlink "/proc/self/exe" with _ -> "")
+      env_descriptor it (try Unix.readlink "/proc/self/exe" with _ -> "")
   | "sa_env_home_dir" ->
       (match env_lookup it "HOME" with
-       | Some v -> fmt_new it v
+       | Some v -> env_descriptor it v
        | None -> VInt 0L)
   | "sa_env_args_json" ->
       let raw =
@@ -26836,7 +26926,7 @@ and call_builtin it name args =
         with _ -> ""
       in
       let args = List.filter (fun x -> x <> "") (String.split_on_char '\000' raw) in
-      fmt_new it (json_string_array args)
+      env_descriptor it (json_string_array args)
   | "sa_env_argc" ->
       let raw =
         try
@@ -26881,11 +26971,11 @@ and call_builtin it name args =
              | _ -> acc)
           it.env_overrides []
       in
-      fmt_new it (json_kv_array (base @ extra))
+      env_descriptor it (json_kv_array (base @ extra))
   | "sa_env_split_paths_json" ->
       let plen = Int64.to_int (to_int64 (need 1)) in
       let input = bytes_of_ptr it (need 0) plen in
-      fmt_new it (json_string_array (split_keep_empty input ':'))
+      env_descriptor it (json_string_array (split_keep_empty input ':'))
   | "sa_env_join_paths_json" ->
       let plen = Int64.to_int (to_int64 (need 1)) in
       let input = bytes_of_ptr it (need 0) plen in
@@ -26893,7 +26983,7 @@ and call_builtin it name args =
        | None -> VInt 0L
        | Some parts ->
            if List.exists (fun x -> String.contains x '\000') parts then VInt 0L
-           else fmt_new it (String.concat ":" parts))
+           else env_descriptor it (String.concat ":" parts))
   | "sa_env_xdg_data_home_dir" ->
       env_xdg_home "XDG_DATA_HOME" ".local/share"
   | "sa_env_xdg_config_home_dir" ->
@@ -26906,19 +26996,10 @@ and call_builtin it name args =
       env_xdg_dirs "XDG_DATA_DIRS" "/usr/local/share/:/usr/share/"
   | "sa_env_xdg_config_dirs" ->
       env_xdg_dirs "XDG_CONFIG_DIRS" "/etc/xdg"
-  | "sa_env_buffer_data" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      (match Hashtbl.find_opt it.fmt_buffers h with
-       | Some s -> intern_text it s
-       | None -> null_ptr)
-  | "sa_env_buffer_len" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      (match Hashtbl.find_opt it.fmt_buffers h with
-       | Some s -> VInt (Int64.of_int (String.length s))
-       | None -> VInt 0L)
+  | "sa_env_buffer_data" -> buffer_data_value it (need 0)
+  | "sa_env_buffer_len" -> buffer_len_value it (need 0)
   | "sa_env_buffer_free" ->
-      let h = Int64.to_int (to_int64 (need 0)) in
-      Hashtbl.remove it.fmt_buffers h;
+      buffer_free_value it (need 0);
       VInt 0L
   | "sa_io_stdin" -> VInt 1L
   | "sa_io_stdout" -> VInt 2L
