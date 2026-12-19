@@ -1596,19 +1596,35 @@ let verify_func module_ const_index callees fsig =
   let pred_counts = Array.make nblocks 0 in
   let preds : int list array = Array.make nblocks [] in
   let succs_of : int list array = Array.make nblocks [] in
+  (* Rich successor cache (compile perf): (block, target idx,
+     label) per edge, built once here; the worklist loop used to
+     recompute successors + label lookup + block_of_idx on every
+     block visit (join blocks are visited repeatedly).  Edge order
+     is identical: jump successors in successors order, then the
+     fallthrough edge. *)
+  let succs_rich : (int * int * string) list array =
+    Array.make nblocks [] in
   for b = 0 to nblocks - 1 do
     let start = block_starts.(b) and stop = block_end b in
-    let succ_blocks =
+    let rich =
       (if stop > start then
          Util.map
-           (fun lname -> block_of_idx (Hashtbl.find labels lname))
+           (fun lname ->
+              let target_idx = Hashtbl.find labels lname in
+              (block_of_idx target_idx, target_idx, lname))
            (successors fctx (stop - 1))
        else [])
       @ (if stop > start && stop < hi &&
             not (is_terminator module_.insts.(stop - 1).body)
-         then [ block_of_idx stop ]
+         then
+           let lname =
+             match module_.insts.(stop).body with Label n -> n | _ -> ""
+           in
+           [ (block_of_idx stop, stop, lname) ]
          else [])
     in
+    succs_rich.(b) <- rich;
+    let succ_blocks = Util.map (fun (sb, _, _) -> sb) rich in
     succs_of.(b) <- succ_blocks;
     List.iter
       (fun sb ->
@@ -1745,28 +1761,7 @@ let verify_func module_ const_index callees fsig =
                       enqueue sb
                     end)
          in
-         let succ_labels =
-           if stop > start then successors fctx (stop - 1) else []
-         in
-         let fallthrough =
-           if stop > start && stop < hi &&
-              not (is_terminator module_.insts.(stop - 1).body)
-           then begin
-             let lname =
-               match module_.insts.(stop).body with Label n -> n | _ -> ""
-             in
-             [ (block_of_idx stop, stop, lname) ]
-           end
-           else []
-         in
-         let succs =
-           Util.map
-             (fun lname ->
-                let target_idx = Hashtbl.find labels lname in
-                (block_of_idx target_idx, target_idx, lname))
-             succ_labels
-           @ fallthrough
-         in
+         let succs = succs_rich.(b) in
          let single = List.length succs = 1 in
          let last_idx = List.length succs - 1 in
          List.iteri
