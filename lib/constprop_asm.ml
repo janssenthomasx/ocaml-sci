@@ -168,31 +168,50 @@ let def_of_body = function
   | Call { dst = Some d; _ } | Call_indirect { dst = Some d; _ } -> [ d ]
   | _ -> []
 
-let transform ~params ~return_fallible ~ty_of_reg insts =
-  if not (enabled ()) then (insts, { folded = 0; replaced = 0; branches = 0 })
+(* [defs]/[targets] may be supplied by the caller when its own
+   prescan already computed them (emit_function fuses the walks);
+   they are only read here.  The result also lists value uses and
+   Br-cond uses this pass removed (Reg operand replaced by Imm,
+   folded Op operands, Br/Br_null folded to Jmp), so a caller
+   that counted uses on the pre-transform body can decrement
+   instead of rescanning the transformed body. *)
+let transform ~params ~return_fallible ~ty_of_reg ?defs ?targets insts =
+  if not (enabled ()) then
+    (insts, { folded = 0; replaced = 0; branches = 0 }, [], [])
   else begin
     let n = Array.length insts in
-    let defs : (string, int) Hashtbl.t = Hashtbl.create 32 in
-    let bump r =
-      Hashtbl.replace defs r
-        ((match Hashtbl.find_opt defs r with Some k -> k | None -> 0) + 1)
+    let (defs, targets) =
+      match (defs, targets) with
+      | Some d, Some t -> (d, t)
+      | _ ->
+          let defs : (string, int ref) Hashtbl.t = Hashtbl.create 32 in
+          let bump r =
+            match Hashtbl.find_opt defs r with
+            | Some c -> incr c
+            | None -> Hashtbl.replace defs r (ref 1)
+          in
+          List.iter (fun p -> bump p.pname) params;
+          let targets : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+          Array.iter
+            (fun inst ->
+               List.iter bump (def_of_body inst.body);
+               match inst.body with
+               | Jmp l -> Hashtbl.replace targets l ()
+               | Br { then_label; else_label; _ } ->
+                   Hashtbl.replace targets then_label ();
+                   Hashtbl.replace targets else_label ()
+               | Br_null { null_label; notnull_label; _ } ->
+                   Hashtbl.replace targets null_label ();
+                   Hashtbl.replace targets notnull_label ()
+               | _ -> ())
+            insts;
+          (defs, targets)
     in
-    List.iter (fun p -> bump p.pname) params;
-    let targets : (string, unit) Hashtbl.t = Hashtbl.create 16 in
-    Array.iter
-      (fun inst ->
-         List.iter bump (def_of_body inst.body);
-         match inst.body with
-         | Jmp l -> Hashtbl.replace targets l ()
-         | Br { then_label; else_label; _ } ->
-             Hashtbl.replace targets then_label ();
-             Hashtbl.replace targets else_label ()
-         | Br_null { null_label; notnull_label; _ } ->
-             Hashtbl.replace targets null_label ();
-             Hashtbl.replace targets notnull_label ()
-         | _ -> ())
-      insts;
-    let single r = Hashtbl.find_opt defs r = Some 1 in
+    let single r =
+      match Hashtbl.find_opt defs r with Some c -> !c = 1 | None -> false
+    in
+    let removed_uses : string list ref = ref [] in
+    let removed_br_uses : string list ref = ref [] in
     let consts : (string, int64) Hashtbl.t = Hashtbl.create 32 in
     (* non-entry consts recorded since the last jump-target label;
        clearing at a target removes exactly these instead of folding
@@ -212,7 +231,10 @@ let transform ~params ~return_fallible ~ty_of_reg insts =
       match v with
       | Reg r ->
           (match Hashtbl.find_opt consts r with
-           | Some k -> incr replaced; Imm k
+           | Some k ->
+               incr replaced;
+               removed_uses := r :: !removed_uses;
+               Imm k
            | None -> v)
       | _ -> v
     in
@@ -269,6 +291,15 @@ let transform ~params ~return_fallible ~ty_of_reg insts =
                    (match eval_op ~lhs_ty op av bv cv target_ty with
                     | Some v ->
                         incr folded;
+                        (match a with
+                         | Reg r -> removed_uses := r :: !removed_uses
+                         | _ -> ());
+                        (match b with
+                         | Some (Reg r) -> removed_uses := r :: !removed_uses
+                         | _ -> ());
+                        (match c with
+                         | Some (Reg r) -> removed_uses := r :: !removed_uses
+                         | _ -> ());
                         record dst v;
                         Assign { dst; src = Imm v }
                     | None ->
@@ -281,12 +312,14 @@ let transform ~params ~return_fallible ~ty_of_reg insts =
             (match Hashtbl.find_opt consts cond with
              | Some v ->
                  incr branches;
+                 removed_br_uses := cond :: !removed_br_uses;
                  Jmp (if v <> 0L then then_label else else_label)
              | None -> inst.body)
         | Br_null { reg; null_label; notnull_label } ->
             (match Hashtbl.find_opt consts reg with
              | Some v ->
                  incr branches;
+                 removed_uses := reg :: !removed_uses;
                  Jmp (if v = 0L then null_label else notnull_label)
              | None -> inst.body)
         | Store { base; offset; value; ty } ->
@@ -323,5 +356,6 @@ let transform ~params ~return_fallible ~ty_of_reg insts =
       in
       out.(i) <- { inst with body }
     done;
-    (out, { folded = !folded; replaced = !replaced; branches = !branches })
+    (out, { folded = !folded; replaced = !replaced; branches = !branches },
+     !removed_uses, !removed_br_uses)
   end

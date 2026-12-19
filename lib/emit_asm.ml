@@ -877,8 +877,35 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
     | Float_lit _ -> F64
     | Imm _ | Imm_u _ -> I64
   in
+  (* Definition counts, value-use counts, Br-cond use counts,
+     alloc candidates and jump targets are collected in the same
+     fused prescan (compile perf): previously a second walk after
+     constprop plus constprop's own defs/targets walk.  Counts are
+     int ref cells (one hash lookup per bump).  Uses are counted
+     on the pre-constprop body; constprop reports the uses it
+     removed and they are decremented below, so the peephole
+     sets are exactly the post-constprop ones.  A Br cond counts
+     only via br_uses: cmp+br fusion leaves the slot unwritten,
+     so a second Br would read an uninitialized slot
+     (string_of_int neg-flag bug, 2026-12-18). *)
+  let defs : (string, int ref) Hashtbl.t =
+    Hashtbl.create (max 32 (min 8192 hi)) in
+  let value_uses : (string, int ref) Hashtbl.t =
+    Hashtbl.create (max 32 (min 8192 hi)) in
+  let br_uses : (string, int ref) Hashtbl.t = Hashtbl.create 32 in
+  let bump tbl r =
+    match Hashtbl.find_opt tbl r with
+    | Some c -> incr c
+    | None -> Hashtbl.replace tbl r (ref 1)
+  in
+  let bump_def r = bump defs r in
+  let use r = bump value_uses r in
+  let usev = function Reg r -> use r | _ -> () in
+  let alloc_dsts = ref [] in
+  let jump_targets : (string, unit) Hashtbl.t = Hashtbl.create 16 in
   List.iter
-    (fun prm -> alloc_slot prm.pname; set_ty prm.pname prm.pty)
+    (fun prm -> alloc_slot prm.pname; set_ty prm.pname prm.pty;
+       bump_def prm.pname)
     fsig.params;
   let hinted : (string, unit) Hashtbl.t = Hashtbl.create 8 in
   List.iter
@@ -888,6 +915,56 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
   for i = lo to hi - 1 do
     let inst = insts.(i) in
     collect_regs_in_inst alloc_slot inst;
+    (match inst.body with
+     | Alloc { dst; size; stack; arena; _ } ->
+         bump_def dst; usev size;
+         if not stack && not arena then alloc_dsts := dst :: !alloc_dsts
+     | Load { dst; base; _ } | Atomic_load { dst; base; _ } ->
+         bump_def dst; use base
+     | Atomic_rmw { dst; base; value; _ } ->
+         bump_def dst; use base; usev value
+     | Borrow { dst; src; _ } -> bump_def dst; use src
+     | Assign { dst; src } -> bump_def dst; usev src
+     | Op { dst; a; b; c; _ } ->
+         bump_def dst; usev a; Option.iter usev b; Option.iter usev c
+     | Ptr_add { dst; base; off; _ } -> bump_def dst; use base; usev off
+     | Try_op { dst; src; _ } -> bump_def dst; use src
+     | Raw_cast { dst; src; _ } | Assume_safe { dst; src; _ }
+     | Assume_borrow { dst; src; _ } -> bump_def dst; use src
+     | Rdtsc dst -> bump_def dst
+     | Cmpxchg { dst; ok; base; expected; new_value; _ } ->
+         bump_def dst;
+         (match ok with Some o -> bump_def o | None -> ());
+         use base; usev expected; usev new_value
+     | Call { dst; args; _ } ->
+         (match dst with Some d -> bump_def d | None -> ());
+         List.iter (fun a -> usev a.aval) args
+     | Call_indirect { dst; fn; args; _ } ->
+         (match dst with Some d -> bump_def d | None -> ());
+         usev fn; List.iter (fun a -> usev a.aval) args
+     | Store { base; value; _ } | Atomic_store { base; value; _ } ->
+         use base; usev value
+     | Br_null { reg; null_label; notnull_label } ->
+         use reg;
+         Hashtbl.replace jump_targets null_label ();
+         Hashtbl.replace jump_targets notnull_label ()
+     | Try_bare src -> use src
+     | Return (Some v) -> usev v
+     | Panic v -> usev v
+     | Panic_msg { code; msg; len; _ } ->
+         usev code; Option.iter usev msg; Option.iter usev len
+     | Transfer { container; value_reg; _ } -> use container; use value_reg
+     | Memcpy { dst; src; n; _ } | Memmove { dst; src; n; _ } ->
+         usev dst; usev src; usev n
+     | Memset { dst; val_byte; n; _ } -> usev dst; usev val_byte; usev n
+     | Va_op { operands; _ } -> List.iter use operands
+     | Br { cond; then_label; else_label } ->
+         bump br_uses cond;
+         Hashtbl.replace jump_targets then_label ();
+         Hashtbl.replace jump_targets else_label ()
+     | Jmp l -> Hashtbl.replace jump_targets l ()
+     | Release _ | Move_inst _ | Label _ | Fence _
+     | Early_return | Return None | Native _ -> ());
     match inst.body with
     | Alloc { dst; _ } -> set_ty dst Ptr
     | Load { dst; ty; _ } -> set_ty dst ty
@@ -945,91 +1022,30 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
     let raw = !next_slot in
     max 16 (((raw + 15) / 16) * 16)
   in
-  let insts =
-    fst (Constprop_asm.transform ~params:fsig.params
-           ~return_fallible:fsig.return_fallible ~ty_of_reg insts)
+  let (insts, _cp_stats, removed_uses, removed_br_uses) =
+    Constprop_asm.transform ~params:fsig.params
+      ~return_fallible:fsig.return_fallible ~ty_of_reg
+      ~defs ~targets:jump_targets insts
   in
   (* F4 Release provenance: reg defined exactly once, by heap Alloc,
      and not a param -> Release frees; borrow/scalar/stack/assign
      results stay no-op (leak but safe).  arena_alloc roots are
      excluded: ownership already transferred to the arena/GC, so
      !p on them is a machine no-op and never recycles the block. *)
-  let nslots = Hashtbl.length slot_strs in
+  let decr tbl r =
+    match Hashtbl.find_opt tbl r with
+    | Some c -> decr c
+    | None -> ()
+  in
+  List.iter (decr value_uses) removed_uses;
+  List.iter (decr br_uses) removed_br_uses;
   let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
-  let value_used : (string, unit) Hashtbl.t =
-    Hashtbl.create (max 32 (min 8192 nslots)) in
-  let br_uses : (string, int) Hashtbl.t = Hashtbl.create 32 in
-  begin
-    (* one merged prescan (compile perf): definition counts for
-       alloc_roots plus peephole value/br use sets; previously three
-       separate walks over the function body.  A Br cond counts as
-       a value use only via br_uses: fusion leaves the slot
-       unwritten, so a second Br would read an uninitialized slot
-       (string_of_int neg-flag bug, 2026-12-18). *)
-    let defs : (string, int) Hashtbl.t =
-      Hashtbl.create (max 32 (min 8192 nslots)) in
-    let bump_def r =
-      Hashtbl.replace defs r
-        ((match Hashtbl.find_opt defs r with Some n -> n | None -> 0) + 1)
-    in
-    let alloc_dsts = ref [] in
-    let use r = Hashtbl.replace value_used r () in
-    let usev = function Reg r -> use r | _ -> () in
-    List.iter (fun prm -> bump_def prm.pname) fsig.params;
-    for i = lo to hi - 1 do
-      match insts.(i).body with
-      | Alloc { dst; size; stack; arena; _ } ->
-          bump_def dst; usev size;
-          if not stack && not arena then alloc_dsts := dst :: !alloc_dsts
-      | Load { dst; base; _ } | Atomic_load { dst; base; _ } ->
-          bump_def dst; use base
-      | Atomic_rmw { dst; base; value; _ } ->
-          bump_def dst; use base; usev value
-      | Borrow { dst; src; _ } -> bump_def dst; use src
-      | Assign { dst; src } -> bump_def dst; usev src
-      | Op { dst; a; b; c; _ } ->
-          bump_def dst; usev a; Option.iter usev b; Option.iter usev c
-      | Ptr_add { dst; base; off; _ } -> bump_def dst; use base; usev off
-      | Try_op { dst; src; _ } -> bump_def dst; use src
-      | Raw_cast { dst; src; _ } | Assume_safe { dst; src; _ }
-      | Assume_borrow { dst; src; _ } -> bump_def dst; use src
-      | Rdtsc dst -> bump_def dst
-      | Cmpxchg { dst; ok; base; expected; new_value; _ } ->
-          bump_def dst;
-          (match ok with Some o -> bump_def o | None -> ());
-          use base; usev expected; usev new_value
-      | Call { dst; args; _ } ->
-          (match dst with Some d -> bump_def d | None -> ());
-          List.iter (fun a -> usev a.aval) args
-      | Call_indirect { dst; fn; args; _ } ->
-          (match dst with Some d -> bump_def d | None -> ());
-          usev fn; List.iter (fun a -> usev a.aval) args
-      | Store { base; value; _ } | Atomic_store { base; value; _ } ->
-          use base; usev value
-      | Br_null { reg; _ } -> use reg
-      | Try_bare src -> use src
-      | Return (Some v) -> usev v
-      | Panic v -> usev v
-      | Panic_msg { code; msg; len; _ } ->
-          usev code; Option.iter usev msg; Option.iter usev len
-      | Transfer { container; value_reg; _ } -> use container; use value_reg
-      | Memcpy { dst; src; n; _ } | Memmove { dst; src; n; _ } ->
-          usev dst; usev src; usev n
-      | Memset { dst; val_byte; n; _ } -> usev dst; usev val_byte; usev n
-      | Va_op { operands; _ } -> List.iter use operands
-      | Br { cond; _ } ->
-          Hashtbl.replace br_uses cond
-            ((match Hashtbl.find_opt br_uses cond with
-              | Some n -> n | None -> 0) + 1)
-      | Release _ | Move_inst _ | Jmp _ | Label _ | Fence _
-      | Early_return | Return None | Native _ -> ()
-    done;
-    List.iter
-      (fun dst ->
-         if Hashtbl.find_opt defs dst = Some 1 then
-           Hashtbl.replace alloc_roots dst ())
-      !alloc_dsts
-  end;
+  List.iter
+    (fun dst ->
+       match Hashtbl.find_opt defs dst with
+       | Some c when !c = 1 -> Hashtbl.replace alloc_roots dst ()
+       | _ -> ())
+    !alloc_dsts;
   let ctx =
     { buf; fsig; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; slot_strs; label_prefix = ".L" ^ sanitize fsig.fname ^ "_" }
   in
@@ -1084,8 +1100,11 @@ let emit_function ~link ~mode ~inline_plan m fsig texts buf =
     let fused =
       match inst.body with
       | Op { dst; op; a; b = Some bv; _ }
-        when is_int_compare op && not (Hashtbl.mem value_used dst)
-             && Hashtbl.find_opt br_uses dst = Some 1 ->
+        when is_int_compare op
+             && (match Hashtbl.find_opt value_uses dst with
+                 | Some c -> !c = 0 | None -> true)
+             && (match Hashtbl.find_opt br_uses dst with
+                 | Some c -> !c = 1 | None -> false) ->
           let rec scan j =
             if j < hi then
               match insts.(j).body with
