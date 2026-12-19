@@ -829,19 +829,16 @@ let parse_operand_slice src lo0 hi0 : operand =
              then Label (String.sub src lo (hi - lo))
              else raise Bail)
 
-let fast_parse_line src lo0 hi0 line : item list option =
+(* Callback form: emit only after the whole line parses, so a
+   Bail leaves zero side effects for the slow-path reparse.
+   No separate # / quote prescan: a # or quote in the mnemonic
+   zone misses the mnemonic table, in the operand zone the
+   split loop bails, and label names cannot contain either. *)
+let fast_parse_line emit src lo0 hi0 line : bool =
   try
-    let rec no_special k =
-      if k < hi0 then begin
-        let c = src.[k] in
-        if c = '#' || c = '"' then raise Bail;
-        no_special (k + 1)
-      end
-    in
-    no_special lo0;
     let lo = skip_ws_fwd src lo0 hi0 in
     let hi = skip_ws_bwd src lo hi0 in
-    if lo >= hi then Some []
+    if lo >= hi then true
     else begin
       let rec labels r items =
         if r < hi && is_ident_start src.[r] then begin
@@ -853,7 +850,9 @@ let fast_parse_line src lo0 hi0 line : item list option =
         end else (r, items)
       in
       let (r, items) = labels lo [] in
-      if r >= hi then Some (List.rev items)
+      if r >= hi then begin
+        List.iter emit (List.rev items); true
+      end
       else if src.[r] = '.' then raise Bail
       else begin
         let rec scan_word i =
@@ -870,13 +869,12 @@ let fast_parse_line src lo0 hi0 line : item list option =
         let ops =
           if olo >= hi then []
           else begin
-            (* split on top-level commas, parsing each operand
-               slice as its bounds are found *)
             let rec split start k depth acc =
               if k >= hi then
                 List.rev (parse_operand_slice src start hi :: acc)
               else
                 match src.[k] with
+                | '#' | '"' -> raise Bail
                 | '[' -> split start (k + 1) (depth + 1) acc
                 | ']' -> split start (k + 1) (depth - 1) acc
                 | ',' when depth = 0 ->
@@ -887,10 +885,12 @@ let fast_parse_line src lo0 hi0 line : item list option =
             split olo olo 0 []
           end
         in
-        Some (List.rev (Inst { mnem; prefix = None; ops; line } :: items))
+        List.iter emit (List.rev items);
+        emit (Inst { mnem; prefix = None; ops; line });
+        true
       end
     end
-  with Bail -> None
+  with Bail -> false
 
 
 (* Streaming fold over a whole .s text: linear, no AST retained.
@@ -908,14 +908,11 @@ let parse_fold f init src =
         | None -> n
       in
       incr line_no;
-      let items =
-        match fast_parse_line src !start stop !line_no with
-        | Some items -> items
-        | None ->
-            parse_line ~line:!line_no
-              (String.sub src !start (stop - !start))
-      in
-      List.iter (fun item -> acc := f !acc item) items;
+      if not (fast_parse_line (fun item -> acc := f !acc item)
+                src !start stop !line_no) then
+        List.iter (fun item -> acc := f !acc item)
+          (parse_line ~line:!line_no
+             (String.sub src !start (stop - !start)));
       if stop = n then start := n + 1 else start := stop + 1
     done;
     Ok !acc
