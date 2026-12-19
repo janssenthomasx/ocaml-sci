@@ -25,6 +25,11 @@ type state = {
   (* type parameters of the generic declaration currently
      being parsed (unit 13); empty outside one *)
   mutable tparams : string list;
+  (* borrow-return origin annotation captured while parsing
+     a return type (unit 21 S4b-2): [parse_ty] records the
+     [&[T][owner]] owner here; function/method parsing
+     resets it before the return type and reads it after *)
+  mutable slice_origin : string option;
   (* (enum, variant, payload kind) from the token pre-scan;
      a fieldless variant must not swallow a following [{]
      (e.g. an [if] block after [e == E::A]). *)
@@ -304,7 +309,8 @@ and parse_ty_primary ?(sugar_ok = true) st =
            (match kind st with
             | Sla_lexer.Symbol Sla_lexer.L_bracket ->
                 advance st;
-                ignore (expect_ident st "a slice owner name");
+                st.slice_origin <-
+                  Some (expect_ident st "a slice owner name");
                 expect_sym st Sla_lexer.R_bracket
                   "']' after slice owner"
             | _ -> ());
@@ -1508,14 +1514,17 @@ let parse_func st ~is_extern =
     | Some va -> (true, va)
     | None -> (false, None)
   in
+  st.slice_origin <- None;
   let ret_ty =
     if accept_sym st Sla_lexer.Arrow then parse_ty st else Prim Sa_types.Void
   in
+  let ret_borrow_origin = st.slice_origin in
+  st.slice_origin <- None;
   let result =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.L_brace ->
         let body = parse_block st in
-        { fname; ftparams; params; ret_ty; body;
+        { fname; ftparams; params; ret_ty; ret_borrow_origin; body;
           is_extern; is_proto = false; is_variadic; va_name;
           fspan = sp }
     | _ ->
@@ -1526,7 +1535,7 @@ let parse_func st ~is_extern =
                 found %s"
                fname (Sla_lexer.describe (cur st)));
         expect_sym st Sla_lexer.Semicolon "';' after extern fn declaration";
-        { fname; ftparams; params; ret_ty;
+        { fname; ftparams; params; ret_ty; ret_borrow_origin;
           body = { stmts = []; tail = None };
           is_extern = true; is_proto = true; is_variadic; va_name;
           fspan = sp }
@@ -1712,11 +1721,14 @@ let parse_method st =
    | Some _ -> unsupported st "variadic methods"
    | None -> ());
   expect_sym st Sla_lexer.R_paren "')'";
+  st.slice_origin <- None;
   let ret_ty =
     if accept_sym st Sla_lexer.Arrow then parse_ty st else Prim Sa_types.Void
   in
+  let ret_borrow_origin = st.slice_origin in
+  st.slice_origin <- None;
   let body = parse_block st in
-  ({ fname; ftparams = []; params; ret_ty; body;
+  ({ fname; ftparams = []; params; ret_ty; ret_borrow_origin; body;
      is_extern = false; is_proto = false; is_variadic = false;
      va_name = None; fspan = sp }, has_self)
 
@@ -1855,13 +1867,17 @@ let parse_overload_decl st sp =
                 "@overload methods take (self: T, ...) as their \
                  first parameter"
         in
+        st.slice_origin <- None;
         let ret_ty =
           if accept_sym st Sla_lexer.Arrow then parse_ty st
           else Prim Sa_types.Void
         in
+        let ret_borrow_origin = st.slice_origin in
+        st.slice_origin <- None;
         let body = parse_block st in
         methods :=
-          ({ fname; ftparams = []; params; ret_ty; body;
+          ({ fname; ftparams = []; params; ret_ty; ret_borrow_origin;
+             body;
              is_extern = false; is_proto = false;
              is_variadic = false; va_name = None; fspan = msp },
            has_self)
@@ -2156,6 +2172,7 @@ let parse_program ?seed toks =
       enum_names = seed_enums @ own_enums;
       generic_fn_names = seed_generic_fns @ own_generic_fns;
       tparams = [];
+      slice_origin = None;
       variant_kinds = seed_variants @ own_variants;
       macro_names = [] }
   in

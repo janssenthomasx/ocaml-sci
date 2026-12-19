@@ -232,6 +232,21 @@ type ctx = {
      borrow, so liveness is lexical, not last-use). *)
   mutable active_borrows : (string * string * int) list;
   mutable borrow_group_counter : int;
+  (* unit 21 S4b-2 (borrow-origin diagnostics, referee
+     E_res): view bindings currently in scope as (binding,
+     origin root), innermost first; a view is a [&[u8]] value
+     produced by an origin-annotated call or the
+     [__slice_view] intrinsic, or bound from another view.
+     Saved/restored at every [lower_stmts] block boundary
+     like [active_borrows].  [view_invalidated] holds origin
+     roots killed by an owner move or a may-invalidate call;
+     it is per function body and monotone (once an origin is
+     invalidated, later views of it stay dead, matching the
+     referee's origin-level invalidation).  [cur_ret_origin]
+     is the current function's borrow-return annotation. *)
+  mutable view_origins : (string * string) list;
+  view_invalidated : (string, unit) Hashtbl.t;
+  mutable cur_ret_origin : string option;
   (* per-block written-through maps (borrow variable -> the
      block writes through it, directly or via a may-write
      call), innermost first; computed by
@@ -3987,6 +4002,115 @@ let borrow_group_of ctx (name : string) : int option =
 
 let places_overlap a b = place_is_prefix a b || place_is_prefix b a
 
+(* unit 21 S4b-2: borrow-origin view tracking (referee
+   E_res).  The root binding of a place expression, through
+   field/index projections and [&]/[^]/[*] wrappers; [None]
+   for temporaries (call results, literals). *)
+let rec place_root_of_expr (e : expr) : string option =
+  match e.edesc with
+  | Ident name -> Some name
+  | Field (base, _) -> place_root_of_expr base
+  | Index (target, _) -> place_root_of_expr target
+  | Deref inner | Ref inner | Borrow inner -> place_root_of_expr inner
+  | _ -> None
+
+(* The origin root of a view-producing expression: a view
+   binding, an origin-annotated call (the root of its
+   origin argument), or a [__slice_view] production (the
+   root of its data argument's first argument, the
+   generated wrapper shape, or of the argument itself).
+   Anything else is not a view. *)
+let view_origin_of_expr ctx (e : expr) : string option =
+  match e.edesc with
+  | Ident name -> List.assoc_opt name ctx.view_origins
+  | Call ("__slice_view", p :: _) -> (
+      match p.edesc with
+      | Call (_, a0 :: _) -> place_root_of_expr a0
+      | _ -> place_root_of_expr p)
+  | Call (name, args) -> (
+      match Hashtbl.find_opt ctx.sigs name with
+      | Some f -> (
+          match f.ret_borrow_origin with
+          | Some origin ->
+              let rec find i = function
+                | [] -> None
+                | (p : param) :: rest ->
+                    if p.pname = origin then
+                      match List.nth_opt args i with
+                      | Some arg -> place_root_of_expr arg
+                      | None -> None
+                    else find (i + 1) rest
+              in
+              find 0 f.params
+          | None -> None)
+      | None -> None)
+  | _ -> None
+
+(* A read of a view whose origin was invalidated by an
+   intervening owner move or may-invalidate call rejects
+   (referee BorrowUseAfterInvalidation). *)
+let check_view_read ctx span (name : string) : unit =
+  match List.assoc_opt name ctx.view_origins with
+  | Some origin when Hashtbl.mem ctx.view_invalidated origin ->
+      err span
+        (Printf.sprintf
+           "borrow view used after invalidation in sla unit 21 \
+            (error.BorrowUseAfterInvalidation: view '%s' borrows \
+            from '%s', which was moved, freed, or passed to a \
+            call that may invalidate it; the view may not be \
+            used after that point)"
+           name origin)
+  | _ -> ()
+
+(* Kill every live view of [root]: record the origin as
+   invalidated when a view of it is currently in scope.
+   An origin with no live view records nothing, so a view
+   created after the event starts live. *)
+let invalidate_view_origin ctx (root : string) : unit =
+  if List.exists (fun (_, origin) -> origin = root) ctx.view_origins
+  then Hashtbl.replace ctx.view_invalidated root ()
+
+(* A view may leave the function only through an
+   origin-annotated return naming the same root (referee
+   BorrowEscape). *)
+let check_return_view_escape ctx (e : expr) : unit =
+  match view_origin_of_expr ctx e with
+  | None -> ()
+  | Some origin -> (
+      match ctx.cur_ret_origin with
+      | None ->
+          err e.espan
+            (Printf.sprintf
+               "borrow view escapes in sla unit 21 \
+                (error.BorrowEscape: returning a borrow view \
+                from '%s', which has no origin annotation; v1 \
+                borrows are non-escaping and may only be \
+                returned through a '-> &[u8][param]' annotation)"
+               ctx.cur_fname)
+      | Some expected when expected <> origin ->
+          err e.espan
+            (Printf.sprintf
+               "borrow view escapes in sla unit 21 \
+                (error.BorrowEscape: the returned view borrows \
+                from '%s', but the return annotation of '%s' \
+                names '%s')"
+               origin ctx.cur_fname expected)
+      | Some _ -> ())
+
+(* A handle newtype (the E_res owner families): a struct
+   whose only field is the integer [raw] handle word.
+   Handle newtypes are move-only at a let binding (referee
+   stock checker behavior: a plain let from a non-Copy
+   binding consumes it), so the source binding is dead
+   after the move. *)
+let is_handle_newtype_ty ctx span (ty : ty) : bool =
+  match ty with
+  | Struct_ty name -> (
+      match (struct_layout ctx span name).sl_fields with
+      | [ ("raw", Prim t, _) ] -> is_integer_ty t
+      | _ -> false)
+  | _ -> false
+
 (* A new local borrow of [origin] (already resolved through
    any parent borrow) conflicts with a live borrow of an
    overlapping place when either side is written through in
@@ -4669,6 +4793,7 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
   | String_lit s -> (Imm (string_const ctx s), Prim Sa_types.Ptr)
   | Bool_lit b -> (Imm (if b then "1" else "0"), Prim Sa_types.I1)
   | Ident name ->
+      check_view_read ctx e.espan name;
       (match List.assoc_opt name env with
        | Some (reg, ty, _pinned) ->
            (match Hashtbl.find_opt ctx.ref_slots reg with
@@ -5702,6 +5827,7 @@ and slice_pair_load ctx home =
 and slice_pair ctx env (e : expr) : string * string * ty =
   match e.edesc with
   | Ident name ->
+      check_view_read ctx e.espan name;
       let (reg, ty, _pinned) = lookup_env e.espan env name in
       (match ty with
        | Slice_ty elem ->
@@ -9031,6 +9157,22 @@ and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
            err value.espan
              (Printf.sprintf "struct '%s' has no field '%s'" name fname)
        | Some (_, fty, off) ->
+           (* unit 21 S4b-2: a view stored into a struct
+              field escapes its owner's borrow region
+              (referee BorrowEscape) *)
+           (match value.edesc with
+            | Ident n -> check_view_read ctx value.espan n
+            | _ -> ());
+           (match view_origin_of_expr ctx value with
+            | Some _ ->
+                err value.espan
+                  (Printf.sprintf
+                     "borrow view escapes in sla unit 21 \
+                      (error.BorrowEscape: a borrow view may \
+                      not be stored into struct field '%s.%s' \
+                      — v1 borrows are non-escaping)"
+                     name fname)
+            | None -> ());
            store_value_at ctx env value.espan home off fty value;
            consume_literal_fill_ident ctx env value
              "by the struct literal field fill")
@@ -9214,6 +9356,20 @@ and lower_arg ctx env (p : param) arg : string list =
               plain parameters)" p.pname)
     | false, _ -> arg
   in
+  (* unit 21 S4b-2: reading a view as a call argument
+     (by value, [&view], or [^view]) is a view read; moving
+     a view into a [^] parameter escapes it (referee
+     BorrowEscape) *)
+  (match place_root_of_expr arg with
+   | Some root -> check_view_read ctx arg.espan root
+   | None -> ());
+  (if p.pborrow && view_origin_of_expr ctx arg <> None then
+     err arg.espan
+       (Printf.sprintf
+          "borrow view escapes in sla unit 21 \
+           (error.BorrowEscape: a borrow view may not be moved \
+           into parameter '%s' — v1 borrows are non-escaping)"
+          p.pname));
   (if p.pborrow then
      match arg.edesc with
      | Ident _ | Field _ -> ()
@@ -9598,6 +9754,25 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
   let arg_texts =
     List.concat (List.map2 (lower_arg ctx env) call_params fixed_args)
   in
+  (* unit 21 S4b-2: call invalidation (referee
+     noteCallInvalidation).  A completed call kills every
+     live view whose origin root it was handed, unless the
+     argument feeds the origin parameter of an
+     origin-annotated callee (the view-forwarding shape).
+     Extern frees, moves and unknown-effect calls all land
+     here: a root passed to any other call may be
+     invalidated by it, so the conservative default is
+     may-invalidate.  The referee's D8 read-only-summary
+     fallback for unannotated borrow-returning callees is
+     not modelled: reference returns are outside this
+     subset, so no passing program can reach it. *)
+  List.iter
+    (fun ((p : param), arg) ->
+       if f.ret_borrow_origin <> Some p.pname then
+         match place_root_of_expr arg with
+         | Some root -> invalidate_view_origin ctx root
+         | None -> ())
+    (List.combine call_params fixed_args);
   (* Variadic trailing arguments (unit 21 S1c2) travel in a
      caller-allocated buffer of 8-byte slots passed as the
      hidden [__sla_va] argument; the callee's [va_next_*]
@@ -9670,6 +9845,14 @@ and lower_user_call ctx env (e : expr) (f : func_decl) args receiver
       [ buf ]
     end
   in
+  (* Trailing variadic arguments invalidate like fixed
+     ones, after their own lowering (see above). *)
+  List.iter
+    (fun arg ->
+       match place_root_of_expr arg with
+       | Some root -> invalidate_view_origin ctx root
+       | None -> ())
+    trailing_args;
   let all_texts =
     (match out_home with Some h -> [ h ] | None -> [])
     @ (match receiver with Some h -> [ h ] | None -> [])
@@ -10734,7 +10917,16 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                   | _ -> aggregate_home ctx env recv)
              | _ -> aggregate_home ctx env recv
            in
-           lower_user_call ctx env e f args (Some home))
+           let result = lower_user_call ctx env e f args (Some home) in
+           (* unit 21 S4b-2: the receiver is handed to the
+              call like an argument, so it invalidates live
+              views of its root unless the method's return
+              annotation names [self] as the origin *)
+           (if f.ret_borrow_origin <> Some "self" then
+              match place_root_of_expr recv with
+              | Some root -> invalidate_view_origin ctx root
+              | None -> ());
+           result)
   | Some (Refcell_ty elem) ->
       (* RefCell borrow surface (unit 21 S3a L5): [borrow] and
          [borrow_mut] both yield the payload address as a [&]
@@ -14420,11 +14612,13 @@ and lower_stmts ctx env stmts =
   (* unit 21 S3a: local borrows are scoped to this block and
      the block's written-through map is live while it lowers *)
   let saved_borrows = ctx.active_borrows in
+  let saved_views = ctx.view_origins in
   ctx.borrow_write_stack <-
     compute_borrow_writes ctx stmts None :: ctx.borrow_write_stack;
   let finish result =
     ctx.borrow_write_stack <- List.tl ctx.borrow_write_stack;
     ctx.active_borrows <- saved_borrows;
+    ctx.view_origins <- saved_views;
     result
   in
   finish
@@ -14564,6 +14758,20 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                let origin = resolve_borrow_place ctx src in
                ctx.active_borrows <- (name, origin, g) :: ctx.active_borrows
            | None -> ())
+       | _ -> ());
+      (* unit 21 S4b-2: a binding initialized from a view
+         production (or from another view binding) is itself
+         a view of the same origin; a plain let from a
+         handle-newtype binding moves the handle (the source
+         is dead afterwards) and kills its live views *)
+      (match view_origin_of_expr ctx value with
+       | Some origin -> ctx.view_origins <- (name, origin) :: ctx.view_origins
+       | None -> ());
+      (match value.edesc with
+       | Ident src when is_handle_newtype_ty ctx s.sspan ty ->
+           mark_place_moved ctx env s.sspan src
+             (Printf.sprintf "by the let-binding of '%s'" name);
+           invalidate_view_origin ctx src
        | _ -> ());
       (* unit 19: a let-binding extraction copies (clone on
          extract), so the source place stays live; storing uses
@@ -14816,6 +15024,45 @@ and lower_stmt ctx env (s : stmt) : env * bool =
             | _ -> ());
            ((name, (reg, ty, false)) :: env, false))
   | Place_assign (place, compound, value) ->
+      (* unit 21 S4b-2: storing a view into a field or
+         element escapes it; rebinding a view binding to a
+         view of a different origin merges two origins,
+         which v1 forbids (referee BorrowEscape /
+         BorrowOriginMerge).  A plain rebind of a view
+         binding to a view of the same origin stays legal;
+         binding a fresh name to a view makes it a view. *)
+      (match compound with
+       | None -> (
+           (match value.edesc with
+            | Ident n -> check_view_read ctx value.espan n
+            | _ -> ());
+           match view_origin_of_expr ctx value with
+           | None -> ()
+           | Some vorigin -> (
+               match place.edesc with
+               | Ident name -> (
+                   match List.assoc_opt name ctx.view_origins with
+                   | Some existing when existing <> vorigin ->
+                       err s.sspan
+                         (Printf.sprintf
+                            "borrow view origins merge in sla \
+                             unit 21 (error.BorrowOriginMerge: \
+                             '%s' already holds a view of '%s' \
+                             and may not be rebound to a view \
+                             of '%s' — views of different \
+                             origins may not merge)"
+                            name existing vorigin)
+                   | Some _ -> ()
+                   | None ->
+                       ctx.view_origins <-
+                         (name, vorigin) :: ctx.view_origins)
+               | _ ->
+                   err s.sspan
+                     "borrow view escapes in sla unit 21 \
+                      (error.BorrowEscape: a borrow view may \
+                      not be stored into a field or element — \
+                      v1 borrows are non-escaping)"))
+       | Some _ -> ());
       (* unit 21 S3a (muse 65086): a write to a place that
          overlaps a live local borrow rejects, unless the
          write goes through that borrow itself.  Reassigning
@@ -15444,6 +15691,19 @@ and lower_stmt ctx env (s : stmt) : env * bool =
             | None ->
                 consume_place_expr ctx env value "by the assignment"
                   ~record_loop_ident:true;
+                (* unit 21 S4b-2: an assignment from a
+                   handle-newtype binding moves the handle
+                   like a let does (referee assignment move),
+                   killing its live views *)
+                (match value.edesc with
+                 | Ident src
+                   when src <> name
+                        && is_handle_newtype_ty ctx s.sspan ty ->
+                     mark_place_moved ctx env s.sspan src
+                       (Printf.sprintf "by the assignment to '%s'"
+                          name);
+                     invalidate_view_origin ctx src
+                 | _ -> ());
                 clear_place ctx name
             | Some _ -> ());
            assign_result
@@ -15528,6 +15788,17 @@ and lower_stmt ctx env (s : stmt) : env * bool =
               or an array index in sla unit 7")
   | Return value ->
       ctx.in_return <- true;
+      (* unit 21 S4b-2: a returned view leaves only through
+         a matching origin annotation; a read of an
+         invalidated view rejects first (referee check
+         order: the value is checked before the escape) *)
+      (match value with
+       | Some e ->
+           (match e.edesc with
+            | Ident n -> check_view_read ctx e.espan n
+            | _ -> ());
+           check_return_view_escape ctx e
+       | None -> ());
       (match (value, ctx.cur_ret) with
        | None, Prim Sa_types.Void ->
            release_for_return ctx env None;
@@ -15806,6 +16077,10 @@ let lower_func ctx (f : func_decl) =
   Hashtbl.clear ctx.raw_ptr_alloc_regs;
   Hashtbl.clear ctx.raw_ptr_owned;
   Hashtbl.clear ctx.handle_regs;
+  (* Unit 21 S4b-2: view bookkeeping is per function body. *)
+  ctx.view_origins <- [];
+  Hashtbl.clear ctx.view_invalidated;
+  ctx.cur_ret_origin <- f.ret_borrow_origin;
   ctx.in_return <- false;
   ctx.loop_frames <- [];
   (* Redeclaration (unit 18): a parameter name may occur only
@@ -15822,6 +16097,34 @@ let lower_func ctx (f : func_decl) =
               p.pname f.fname);
        Hashtbl.add seen_params p.pname ())
     f.params;
+  (* unit 21 S4b-2: borrow-return annotation contract
+     (referee validateBorrowAnnotation): the annotation
+     must name one of the function's own parameters, and
+     the return type must be the slice form [&[u8]] (the
+     bare [&ptr] form is outside this subset: reference
+     returns reject below). *)
+  (match f.ret_borrow_origin with
+   | None -> ()
+   | Some origin ->
+       if not (List.exists (fun (p : param) -> p.pname = origin) f.params)
+       then
+         err f.fspan
+           (Printf.sprintf
+              "borrow annotation invalid in sla unit 21 \
+               (error.BorrowAnnotationInvalid: '%s' annotates \
+               its borrow return with [%s], which is not one \
+               of its parameters)"
+              (display_fname f.fname) origin);
+       (match f.ret_ty with
+        | Slice_ty (Prim Sa_types.U8) -> ()
+        | _ ->
+            err f.fspan
+              (Printf.sprintf
+                 "borrow annotation invalid in sla unit 21 \
+                  (error.BorrowAnnotationInvalid: '%s' must \
+                  return &[u8][%s] in v1, not a borrow of \
+                  another type)"
+                 (display_fname f.fname) origin)));
   (match f.ret_ty with
    | Prim t -> check_lowerable_ty f.fspan t
    | Raw_ptr -> ()
@@ -16257,6 +16560,15 @@ let lower_func ctx (f : func_decl) =
     in
     let (env', diverged) = lower_stmts ctx env body_stmts in
     if not diverged then begin
+      (* unit 21 S4b-2: the tail value is a return value,
+         so the view-escape check applies to it too *)
+      (match body_tail with
+       | Some t ->
+           (match t.edesc with
+            | Ident n -> check_view_read ctx t.espan n
+            | _ -> ());
+           check_return_view_escape ctx t
+       | None -> ());
       match (body_tail, f.ret_ty) with
       | Some t, (Struct_ty _ | Enum_ty _ as ret) ->
           let out =
@@ -16382,6 +16694,9 @@ let lower_test ctx (t : test_decl) =
   Hashtbl.clear ctx.raw_ptr_alloc_regs;
   Hashtbl.clear ctx.raw_ptr_owned;
   Hashtbl.clear ctx.handle_regs;
+  ctx.view_origins <- [];
+  Hashtbl.clear ctx.view_invalidated;
+  ctx.cur_ret_origin <- None;
   ctx.in_return <- false;
   ctx.loop_frames <- [];
   Hashtbl.clear ctx.borrow_params;
@@ -16565,6 +16880,8 @@ let lower_program (prog : program) : string =
       ref_params = Hashtbl.create 8;
       may_write = Hashtbl.create 64; may_write_ready = false;
       active_borrows = []; borrow_group_counter = 0;
+      view_origins = []; view_invalidated = Hashtbl.create 8;
+      cur_ret_origin = None;
       borrow_write_stack = [];
       fn_params = Hashtbl.create 8;
       ref_slots = Hashtbl.create 8;

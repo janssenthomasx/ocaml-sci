@@ -290,6 +290,10 @@ type func_decl = {
          functions and for monomorphized instantiations *)
   params : param list;
   ret_ty : ty;
+  ret_borrow_origin : string option;
+      (* borrow-return origin annotation ([-> &[u8][owner]],
+         unit 21 S4b-2): the parameter the returned view
+         borrows from; [None] for unannotated returns *)
   body : block;
   is_extern : bool;
       (* extern linkage ([extern fn] / [extern "C" ...]) *)

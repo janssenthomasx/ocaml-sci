@@ -1779,6 +1779,101 @@ recon `unit21-s4b1-borrow-origin-recon-20261219.md`,
 gates verdict sent66175, landing ruling muse 66186,
 ack sent66190.
 
+## Unit 21 S4b-2 \u2014 borrow-origin diagnostics (this commit)
+
+On the S4b-1 head (`05d4275`, bear `8e046f62`), S4b-2
+lands the borrow-origin slice muse 66186 prioritised:
+the four referee diagnostics over the `&[u8][origin]`
+annotation system, in `lib/sla/sla_ast.ml`,
+`lib/sla/sla_parser.ml` and `lib/sla/sla_lower.ml`
+(344+/6-):
+
+- Origin capture (parser/AST): `parse_ty` records the
+  `[owner]` of a `&[T][owner]` slice type into parser
+  state; function, method and `@overload` parsing
+  reset it before the return type and store it as
+  `func_decl.ret_borrow_origin`, so a borrow-return
+  annotation survives into lowering.
+- View tracking (lowering): `view_origins` maps each
+  live view binding to its origin root (innermost
+  first), `view_invalidated` holds origins killed in
+  the current body (monotone), and `cur_ret_origin`
+  carries the current function's borrow-return
+  annotation. A view-producing expression resolves
+  through a view binding, an origin-annotated call
+  (the root of its origin argument), or a
+  `__slice_view` production.
+- `BorrowAnnotationInvalid`: a borrow return
+  annotated `[owner]` where `owner` is not one of the
+  function's parameters rejects at declaration.
+- `BorrowEscape`: returning a borrow view from a
+  function with no origin annotation, or under an
+  annotation naming a different origin, and storing
+  a borrow view into a struct field, reject; v1
+  borrows are non-escaping and may only be returned
+  under an origin-annotated signature naming the
+  same root.
+- `BorrowUseAfterInvalidation`: reading a view whose
+  origin was moved, freed, or passed to a call that
+  may invalidate it rejects; invalidation is
+  origin-level, and an origin with no live view
+  records nothing.
+- `BorrowOriginMerge`: rebinding a view to a view of
+  a different origin rejects; views of different
+  origins do not merge in one binding.
+- The `&`-parameter argument check and the unit 19
+  use-after-move check cover the remaining acceptance
+  cases (`neg_borrow_origin_not_binding` was already
+  reject-ok; `neg_borrow_newtype_copy` now rejects
+  on its moved field once the import wall is gone).
+
+Gates (htch-runtime, OCaml 4.14.1 / dune 3.14.0, tree
+`05d4275`+dirty3, 344+/6-; gates driver 09:55:54 CST
+2026-12-19, done 10:03:30 CST, baseline = S4b-1
+candidate ledger `unit21-s4bcand1`, bear `8e046f62`)
+
+| gate | result |
+|---|---|
+| build | RC 0 |
+| test_sla | 743 passed / 0 failed / 0 skipped, RC 0 |
+| test_sci | 645 passed / 2 failed / 0 skipped, RC 1 \u2014 FAIL set identical to base4 (`tls server asm 1302 mtls openssl`, `fmt bytes_into five-arg interp`), cand-only failures 0 |
+| scan | TESTFAIL 0, RC 0; scan-passing identical |
+| Arm F | 1119 files, ARMF_RC 0: F1 reject-ok 196, F2 pass 257 / reject 501 / TRIAGE 1, F3 pass 39 / reject 90 / TRIAGE 2, DEFERRED 33 |
+
+Arm F versus the S4b-1 candidate ledger: exactly 8
+changes, all the acceptance set clearing
+TRUEFAIL-rc0\u2192reject-ok (`neg_borrow_annotation_bad`,
+`neg_borrow_escape_return`, `neg_borrow_escape_store`,
+`neg_borrow_merge_origins`, `neg_borrow_move_owner`,
+`neg_borrow_newtype_copy`, `neg_borrow_unknown_call`,
+`neg_borrow_use_after_free`), each now rejecting on
+its borrow diagnostic (newtype_copy on the unit 19
+moved-field check). No other verdict, rc or
+failed-marker changes: cand-only failures 0. The
+`test_unit_def_dropplan_vec_scalar_struct` TRIAGE is
+unchanged from S4b-1 and stays open for the dropplan
+deep-release slice; the two `test_sci` reds pre-exist
+on base4.
+
+Residual limits (carried, not hidden):
+
+- Dropplan deep release for aggregate elements is
+  the next S4b slice; the dropplan TRIAGE stays
+  open until then.
+- Borrow views remain v1 non-escaping outside
+  origin-annotated returns; `d23_vec_infer` and
+  `str_view_coerce` stay semantic follow-ups.
+- The two `test_sci` reds pre-exist on base4 and
+  are not S4b-2 regressions; they stay open for
+  their owning lines.
+
+Evidence: `ocaml-sci-sla-59527-logs/unit21-s4b2cand-gates-{driver,build,test_sla,test_sci,armf,scan}.log`,
+`unit21-s4b2cand-gates-ledger-diff.txt` (8-change
+table), `unit21-s4b2cand-gates-armf-summary.txt`,
+baseline `unit21-s4bcand1-gates-*` and
+`unit21-s4bbase4-gates-*`, S4b-1 landing ruling
+muse 66186.
+
 ## Next units (planned)
 
 The referee basic corpus is fully covered (925/925 at
