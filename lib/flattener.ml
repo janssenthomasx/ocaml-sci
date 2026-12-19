@@ -2250,24 +2250,41 @@ let classify_direct ctx ln t =
    semantics are exactly the slow path's.  A token that could be
    a #def name (gate hit) also falls back, since fold_defs would
    rewrite it; with no defs the gate is all-clear. *)
+(* Top-level helpers: intern_slice runs several times per
+   classify_fast line, so no per-call ref/closure allocation. *)
+let rec intern_hash_go t i b h =
+  if i >= b then h
+  else intern_hash_go t (i + 1) b ((h * 33) lxor Char.code t.[i])
+
+let rec intern_eq_go x t a len j =
+  j >= len || (x.[j] = t.[a + j] && intern_eq_go x t a len (j + 1))
+
+let rec intern_find t a len = function
+  | [] -> None
+  | x :: r ->
+      if String.length x = len && intern_eq_go x t a len 0 then Some x
+      else intern_find t a len r
+
+let rec intern_rehash_list bigger mask = function
+  | [] -> ()
+  | y :: r ->
+      let j =
+        intern_hash_go y 0 (String.length y) 5381 land mask
+      in
+      bigger.(j) <- y :: bigger.(j);
+      intern_rehash_list bigger mask r
+
+let rec intern_rehash_go buckets bigger mask i =
+  if i < Array.length buckets then begin
+    intern_rehash_list bigger mask buckets.(i);
+    intern_rehash_go buckets bigger mask (i + 1)
+  end
+
 let intern_slice ctx t a b =
   let len = b - a in
-  let h = ref 5381 in
-  for i = a to b - 1 do
-    h := (!h * 33) lxor Char.code t.[i]
-  done;
   let buckets = ctx.intern_buckets in
-  let idx = !h land (Array.length buckets - 1) in
-  let rec find = function
-    | [] -> None
-    | x :: r ->
-        if String.length x = len
-           && (let rec eq j = j >= len || (x.[j] = t.[a + j] && eq (j + 1)) in
-               eq 0)
-        then Some x
-        else find r
-  in
-  match find buckets.(idx) with
+  let idx = intern_hash_go t a b 5381 land (Array.length buckets - 1) in
+  match intern_find t a len buckets.(idx) with
   | Some x -> x
   | None ->
       let x = String.sub t a len in
@@ -2275,15 +2292,7 @@ let intern_slice ctx t a b =
       ctx.intern_count <- ctx.intern_count + 1;
       if ctx.intern_count > 2 * Array.length buckets then begin
         let bigger = Array.make (2 * Array.length buckets) [] in
-        let mask = Array.length bigger - 1 in
-        Array.iter
-          (List.iter
-             (fun y ->
-                let hh = ref 5381 in
-                String.iter (fun c -> hh := (!hh * 33) lxor Char.code c) y;
-                let j = !hh land mask in
-                bigger.(j) <- y :: bigger.(j)))
-          buckets;
+        intern_rehash_go buckets bigger (Array.length bigger - 1) 0;
         ctx.intern_buckets <- bigger
       end;
       x
