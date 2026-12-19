@@ -2299,18 +2299,22 @@ let classify_fast ctx ln t =
     | Some g -> def_gate_hit g t a (b - a)
   in
   let is_ws c = c = ' ' || c = '\t' || c = '\r' in
-  let skip_ws i =
-    let j = ref i in
-    while !j < n && is_ws t.[!j] do incr j done;
-    !j
+  (* slice scanners: tail-recursive, no ref cell per call *)
+  let rec skip_ws i =
+    if i < n && is_ws t.[i] then skip_ws (i + 1) else i
   in
   let ident_end i =
     if i < n && Util.is_ident_start t.[i] then begin
-      let j = ref (i + 1) in
-      while !j < n && Util.is_ident_char t.[!j] do incr j done;
-      Some !j
+      let rec go j =
+        if j < n && Util.is_ident_char t.[j] then go (j + 1) else j
+      in
+      Some (go (i + 1))
     end
     else None
+  in
+  let is_mut_at i =
+    i + 4 <= n && t.[i] = '&' && t.[i + 1] = 'm' && t.[i + 2] = 'u'
+    && t.[i + 3] = 't' && (i + 4 = n || is_ws t.[i + 4])
   in
   (* operand value at [i]: ident or integer literal; returns
      (value, next index).  Integer overflow/bad forms fall back. *)
@@ -2327,33 +2331,28 @@ let classify_fast ctx ln t =
                else Reg name),
               j )
     | None ->
-        let j = ref i in
-        if !j < n && (t.[!j] = '-' || t.[!j] = '+') then incr j;
-        let digits = ref 0 in
-        if !j + 1 < n && t.[!j] = '0'
-           && (t.[!j + 1] = 'x' || t.[!j + 1] = 'X')
-        then begin
-          j := !j + 2;
-          while !j < n
-                && (let c = t.[!j] in
-                    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-                    || (c >= 'A' && c <= 'F') || c = '_')
-          do
-            if t.[!j] <> '_' then incr digits;
-            incr j
-          done
-        end
+        let i0 =
+          if i < n && (t.[i] = '-' || t.[i] = '+') then i + 1 else i
+        in
+        let hex =
+          i0 + 1 < n && t.[i0] = '0'
+          && (t.[i0 + 1] = 'x' || t.[i0 + 1] = 'X')
+        in
+        let rec scan j digits =
+          if j < n
+             && (let c = t.[j] in
+                 c = '_' || (c >= '0' && c <= '9')
+                 || (hex
+                     && ((c >= 'a' && c <= 'f')
+                         || (c >= 'A' && c <= 'F'))))
+          then scan (j + 1) (if t.[j] = '_' then digits else digits + 1)
+          else (j, digits)
+        in
+        let (j, digits) = scan (if hex then i0 + 2 else i0) 0 in
+        if digits = 0 then None
         else
-          while !j < n
-                && ((t.[!j] >= '0' && t.[!j] <= '9') || t.[!j] = '_')
-          do
-            if t.[!j] <> '_' then incr digits;
-            incr j
-          done;
-        if !digits = 0 then None
-        else
-          match parse_int_slice_exact t i !j with
-          | Some v -> Some (Imm v, !j)
+          match parse_int_slice_exact t i j with
+          | Some v -> Some (Imm v, j)
           | None -> None
   in
   let at_end i = skip_ws i >= n in
@@ -2370,25 +2369,25 @@ let classify_fast ctx ln t =
           if k < n && (t.[k] = '+' || t.[k] = '-') then begin
             let sign = if t.[k] = '-' then -1L else 1L in
             let d0 = skip_ws (k + 1) in
-            let d = ref d0 in
-            if !d + 1 < n && t.[!d] = '0'
-               && (t.[!d + 1] = 'x' || t.[!d + 1] = 'X')
-            then begin
-              d := !d + 2;
-              while !d < n
-                    && (let c = t.[!d] in
-                        (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-                        || (c >= 'A' && c <= 'F') || c = '_')
-              do incr d done
-            end
+            let hex =
+              d0 + 1 < n && t.[d0] = '0'
+              && (t.[d0 + 1] = 'x' || t.[d0 + 1] = 'X')
+            in
+            let rec scan d =
+              if d < n
+                 && (let c = t.[d] in
+                     c = '_' || (c >= '0' && c <= '9')
+                     || (hex
+                         && ((c >= 'a' && c <= 'f')
+                             || (c >= 'A' && c <= 'F'))))
+              then scan (d + 1)
+              else d
+            in
+            let d = scan (if hex then d0 + 2 else d0) in
+            if d = d0 then None
             else
-              while !d < n
-                    && ((t.[!d] >= '0' && t.[!d] <= '9') || t.[!d] = '_')
-              do incr d done;
-            if !d = d0 then None
-            else
-              match parse_int_slice_exact t d0 !d with
-              | Some v -> Some (base, Int64.mul sign v, !d)
+              match parse_int_slice_exact t d0 d with
+              | Some v -> Some (base, Int64.mul sign v, d)
               | None -> None
           end
           else Some (base, 0L, j)
@@ -2400,7 +2399,9 @@ let classify_fast ctx ln t =
     else
       match ident_end j with
       | Some k
-        when (let w = String.sub t j (k - j) in w = "as" || w = "to")
+        when k - j = 2
+             && ((t.[j] = 'a' && t.[j + 1] = 's')
+                 || (t.[j] = 't' && t.[j + 1] = 'o'))
              && skip_ws k > k ->
           let ts = skip_ws k in
           (match ident_end ts with
@@ -2417,8 +2418,7 @@ let classify_fast ctx ln t =
       if i < n && t.[i] = ')' then Some (List.rev acc, i + 1)
       else
         let (acap, i) =
-          if i + 4 <= n && String.sub t i 4 = "&mut"
-             && (i + 4 = n || is_ws t.[i + 4])
+          if is_mut_at i
           then (Borrow, skip_ws (i + 4))
           else if i < n && t.[i] = '&' then (Borrow, skip_ws (i + 1))
           else if i < n && t.[i] = '^' then (Move, skip_ws (i + 1))
@@ -2659,8 +2659,7 @@ let classify_fast ctx ln t =
                     true
                 | _ -> false
               in
-              if rhs + 4 <= n && String.sub t rhs 4 = "&mut"
-                 && (rhs + 4 = n || is_ws t.[rhs + 4])
+              if is_mut_at rhs
               then borrow true (skip_ws (rhs + 4))
               else if rhs < n && t.[rhs] = '&'
                       && not (rhs + 1 < n && t.[rhs + 1] = '@')
