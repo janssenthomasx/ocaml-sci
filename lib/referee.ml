@@ -1394,80 +1394,62 @@ let verify_func module_ const_index callees fsig =
     | Some id -> released_anywhere.(id) <- true
     | None -> ()
   in
-  for i = lo to hi - 1 do
-    match module_.insts.(i).body with
-    | Release r -> set_released r
-    | Move_inst r -> set_released r
-    | Return (Some (Reg r)) -> set_released r
-    | Assign { src = Reg r; _ } -> set_released r
-    | Transfer { value_reg; _ } -> set_released value_reg
-    | Call { args; _ } | Call_indirect { args; _ } ->
-        List.iter
-          (fun a ->
-             if a.acap = Move then
-               (match a.aval with Reg r -> set_released r | _ -> ()))
-          args
-    | _ -> ()
-  done;
   let loop_locals = Array.make nregs false in
   let fctx =
     { module_; sig_ = fsig; lo; hi; reg_names; reg_id; const_index;
       released_anywhere; loop_locals; callees }
   in
-  (* label table + duplicate check *)
+  (* One fused setup pass (compile perf): released-anywhere set,
+     label table + duplicate check, loop-region inputs, leaders,
+     and the first fallthrough/unknown-label trap candidate.
+     Trap order is preserved exactly: a duplicate label anywhere
+     traps during this pass, before the recorded fallthrough /
+     unknown candidate is raised after it (the old code completed
+     the whole label pass first); fallthrough vs unknown keeps
+     the old per-index order, fallthrough first at the same index;
+     the end-of-body terminator check still runs after both. *)
   let labels = Hashtbl.create 16 in
+  let leaders = Array.make (max 0 (hi - lo)) false in
+  if hi > lo then leaders.(0) <- true;
+  let jump_targets = ref [] in
+  let alloc_sites = ref [] in
+  let first_fallthrough : int option ref = ref None in
   for i = lo to hi - 1 do
-    match module_.insts.(i).body with
-    | Label name ->
-        if Hashtbl.mem labels name then
-          fail_at_label module_ fsig i Trap.Duplicate_label
-            (Printf.sprintf "duplicate label '%s'" name) name ();
-        Hashtbl.replace labels name i
-    | _ -> ()
-  done;
-  (* loop-local allocation regions (for the leak-check exemption) *)
-  (let regions = ref [] in
-   let max_back : (string, int) Hashtbl.t = Hashtbl.create 16 in
-   for i = lo to hi - 1 do
-     let targets =
-       match module_.insts.(i).body with
-       | Jmp l -> [ l ]
-       | Br { then_label; else_label; _ } -> [ then_label; else_label ]
-       | Br_null { null_label; notnull_label; _ } -> [ null_label; notnull_label ]
-       | _ -> []
-     in
-     List.iter
-       (fun name ->
-          match Hashtbl.find_opt labels name with
-          | Some head_idx when i > head_idx ->
-              let cur =
-                match Hashtbl.find_opt max_back name with
-                | Some mm -> max mm i
-                | None -> i
-              in
-              Hashtbl.replace max_back name cur
-          | _ -> ())
-       targets
-   done;
-   Hashtbl.iter
-     (fun name b ->
-        match Hashtbl.find_opt labels name with
-        | Some head_idx -> regions := (head_idx, b) :: !regions
-        | None -> ())
-     max_back;
-   for i = lo to hi - 1 do
-     match module_.insts.(i).body with
-     | Alloc { dst; _ } ->
-         if List.exists (fun (a, b) -> i >= a && i <= b) !regions then
-           (match Hashtbl.find_opt reg_id dst with
-            | Some id -> loop_locals.(id) <- true
-            | None -> ())
-     | _ -> ()
-   done);
-  (* fallthrough: instruction after terminator (panic-exempt) traps;
-     falling through into a label is legal *)
-  for i = lo to hi - 1 do
-    (match module_.insts.(i).body with
+    let body = module_.insts.(i).body in
+    (match body with
+     | Release r -> set_released r
+     | Move_inst r -> set_released r
+     | Return (Some (Reg r)) -> set_released r
+     | Assign { src = Reg r; _ } -> set_released r
+     | Transfer { value_reg; _ } -> set_released value_reg
+     | Call { args; _ } | Call_indirect { args; _ } ->
+         List.iter
+           (fun a ->
+              if a.acap = Move then
+                (match a.aval with Reg r -> set_released r | _ -> ()))
+           args
+     | _ -> ());
+    (match body with
+     | Label name ->
+         leaders.(i - lo) <- true;
+         if Hashtbl.mem labels name then
+           fail_at_label module_ fsig i Trap.Duplicate_label
+             (Printf.sprintf "duplicate label '%s'" name) name ();
+         Hashtbl.replace labels name i
+     | Alloc { dst; _ } -> alloc_sites := (i, dst) :: !alloc_sites
+     | Jmp l -> jump_targets := (i, l) :: !jump_targets
+     | Br { then_label; else_label; _ } ->
+         jump_targets := (i, else_label) :: (i, then_label) :: !jump_targets
+     | Br_null { null_label; notnull_label; _ } ->
+         jump_targets := (i, notnull_label) :: (i, null_label) :: !jump_targets
+     | _ -> ());
+    if is_terminator body && i + 1 < hi then leaders.(i + 1 - lo) <- true;
+    (* fallthrough candidate (panic-exempt); falling through into
+       a label is legal.  Unknown-label candidates are recorded
+       after the pass, when the label table is complete, in the
+       original jump order; merging the two candidate streams by
+       index (fallthrough first at equal index) is done below. *)
+    (match body with
      | Label _ -> ()
      | _ ->
          if i > lo && is_terminator module_.insts.(i - 1).body &&
@@ -1475,46 +1457,86 @@ let verify_func module_ const_index callees fsig =
              | Panic _ | Panic_msg _ -> false
              | _ -> true)
          then
-           fail_at_label module_ fsig i Trap.Fallthrough_forbidden
-             "instruction after terminator without an intervening label" "" ());
-    (match module_.insts.(i).body with
-     | Jmp l ->
-         if not (Hashtbl.mem labels l) then
-           fail_at_label module_ fsig i Trap.Forbidden_syntax
-             (Printf.sprintf "unknown label '%s'" l) l ()
-     | Br { then_label = a; else_label = b; cond = _ } ->
-         List.iter
-           (fun l ->
-              if not (Hashtbl.mem labels l) then
-                fail_at_label module_ fsig i Trap.Forbidden_syntax
-                  (Printf.sprintf "unknown label '%s'" l) l ())
-           [ a; b ]
-     | Br_null { null_label = a; notnull_label = b; reg = _ } ->
-         List.iter
-           (fun l ->
-              if not (Hashtbl.mem labels l) then
-                fail_at_label module_ fsig i Trap.Forbidden_syntax
-                  (Printf.sprintf "unknown label '%s'" l) l ())
-           [ a; b ]
-     | _ -> ())
+           if !first_fallthrough = None then
+             first_fallthrough := Some i)
   done;
+  (* loop-local allocation regions (leak-check exemption) via a
+     difference array over region intervals: the old per-alloc
+     List.exists over regions was O(allocs * regions) *)
+  (let max_back : (string, int) Hashtbl.t = Hashtbl.create 16 in
+   List.iter
+     (fun (i, name) ->
+        match Hashtbl.find_opt labels name with
+        | Some head_idx when i > head_idx ->
+            let cur =
+              match Hashtbl.find_opt max_back name with
+              | Some mm -> max mm i
+              | None -> i
+            in
+            Hashtbl.replace max_back name cur
+        | _ -> ())
+     !jump_targets;
+   if Hashtbl.length max_back > 0 && !alloc_sites <> [] then begin
+     let diff = Array.make (hi - lo + 1) 0 in
+     Hashtbl.iter
+       (fun name b ->
+          match Hashtbl.find_opt labels name with
+          | Some head_idx ->
+              diff.(head_idx - lo) <- diff.(head_idx - lo) + 1;
+              if b + 1 - lo < Array.length diff then
+                diff.(b + 1 - lo) <- diff.(b + 1 - lo) - 1
+          | None -> ())
+       max_back;
+     let cover = Array.make (max 0 (hi - lo)) false in
+     let depth = ref 0 in
+     for k = 0 to hi - lo - 1 do
+       depth := !depth + diff.(k);
+       cover.(k) <- !depth > 0
+     done;
+     List.iter
+       (fun (i, dst) ->
+          if cover.(i - lo) then
+            (match Hashtbl.find_opt reg_id dst with
+             | Some id -> loop_locals.(id) <- true
+             | None -> ()))
+       !alloc_sites
+   end);
+  (* unknown-label candidates in original order, merged with the
+     fallthrough candidate by index *)
+  let unknown_trap =
+    let rec go = function
+      | [] -> None
+      | (i, l) :: rest ->
+          if Hashtbl.mem labels l then go rest
+          else Some (i, l)
+    in
+    go (List.rev !jump_targets)
+  in
+  (match (!first_fallthrough, unknown_trap) with
+   | Some fi, Some (ui, ul) ->
+       if fi <= ui then
+         fail_at_label module_ fsig fi Trap.Fallthrough_forbidden
+           "instruction after terminator without an intervening label" "" ()
+       else
+         fail_at_label module_ fsig ui Trap.Forbidden_syntax
+           (Printf.sprintf "unknown label '%s'" ul) ul ()
+   | Some fi, None ->
+       fail_at_label module_ fsig fi Trap.Fallthrough_forbidden
+         "instruction after terminator without an intervening label" "" ()
+   | None, Some (ui, ul) ->
+       fail_at_label module_ fsig ui Trap.Forbidden_syntax
+         (Printf.sprintf "unknown label '%s'" ul) ul ()
+   | None, None -> ());
   if hi > lo && not (is_terminator module_.insts.(hi - 1).body) then
     fail_at_label module_ fsig (hi - 1) Trap.Fallthrough_forbidden
       "function body ends without a terminator (jmp/br/return/panic)" "" ();
-  (* basic blocks *)
-  let leaders = Hashtbl.create 16 in
-  Hashtbl.replace leaders lo ();
-  for i = lo to hi - 1 do
-    (match module_.insts.(i).body with
-     | Label _ -> Hashtbl.replace leaders i ()
-     | _ -> ());
-    if is_terminator module_.insts.(i).body && i + 1 < hi then
-      Hashtbl.replace leaders (i + 1) ()
-  done;
+  (* basic blocks from the leaders bool array: already sorted *)
   let block_starts =
     let acc = ref [] in
-    Hashtbl.iter (fun i () -> acc := i :: !acc) leaders;
-    Array.of_list (List.sort compare !acc)
+    for k = hi - lo - 1 downto 0 do
+      if leaders.(k) then acc := (lo + k) :: !acc
+    done;
+    Array.of_list !acc
   in
   let nblocks = Array.length block_starts in
   let block_end b =
