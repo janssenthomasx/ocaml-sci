@@ -1025,12 +1025,44 @@ let process_inst st fctx idx =
                    ~alloc_root:(sflags land f_alloc_root <> 0)
                    ~arena:(sflags land f_arena <> 0)
                    ~moved_in:true ~replace_alloc:true ());
-              if sok = o_reg then
+              (* View Assign is a move, not a copy: the lock count
+                 transfers with the view (no locks++), and src is
+                 consumed so a second live alias cannot store
+                 through the same borrow.  Consume only after bind
+                 succeeds, so a redefinition error leaves src live.
+                 Derived children and taken-slot keys follow the
+                 view to dst.  Self-assign is a no-op. *)
+              if did <> sid then begin
                 ensure_owned st;
-                Hashtbl.replace st.locks soid
-                  ((match Hashtbl.find_opt st.locks soid with
-                    | Some n -> n
-                    | None -> 0) + 1)
+                (match Hashtbl.find_opt st.children sid with
+                 | Some kids ->
+                     Hashtbl.remove st.children sid;
+                     let cur =
+                       match Hashtbl.find_opt st.children did with
+                       | Some l -> l | None -> [] in
+                     Hashtbl.replace st.children did (kids @ cur);
+                     List.iter
+                       (fun kid ->
+                          let kr = row_or_zero st kid in
+                          if kr.iparent = sid then
+                            update_row st kid
+                              (fun r -> { r with iparent = did }))
+                       kids
+                 | None -> ());
+                if Hashtbl.length st.taken > 0 then begin
+                  let moved =
+                    Hashtbl.fold
+                      (fun ((b, off) as k) v acc ->
+                         if b = sid then (k, off, v) :: acc else acc)
+                      st.taken [] in
+                  List.iter
+                    (fun (k, off, v) ->
+                       Hashtbl.remove st.taken k;
+                       Hashtbl.replace st.taken (did, off) v)
+                    moved
+                end;
+                set_mask st sid Cap.mask_consumed
+              end
             end
             else begin
               ignore (move_check st fctx inst sid ~escape_stack:false);

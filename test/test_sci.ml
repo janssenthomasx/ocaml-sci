@@ -269,6 +269,27 @@ let test_referee () =
   expect_trap "double mutable borrow"
     ("@main() -> i32:\n    b = alloc 8\n    w1 = &mut b\n    w2 = &mut b\n    return 0\n")
     Trap.Double_mutable_borrow;
+  (* view Assign is a move: src cannot store after transfer *)
+  expect_trap "mut view assign alias store src"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &mut b\n    w2 = w1\n    store w2+0, 1 as i64\n    store w1+0, 2 as i64\n    !w2\n    !b\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "mut view caret assign alias"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &mut b\n    w2 = ^w1\n    x = load w1+0 as i64\n    !x\n    !w2\n    !b\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "param view assign alias"
+    ("@f(&p: ptr) -> i32:\n    q = p\n    store q+0, 1 as i64\n    store p+0, 2 as i64\n    !q\n    return 0\n\
+      @main() -> i32:\n    b = alloc 8\n    r = call @f(&b)\n    !r\n    !b\n    return 0\n")
+    Trap.Use_after_move;
+  expect_trap "read view assign alias load src"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &b\n    w2 = w1\n    x = load w1+0 as i64\n    !x\n    !w2\n    !b\n    return 0\n")
+    Trap.Use_after_move;
+  expect_ok "mut view assign transfer dst only"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &mut b\n    w2 = w1\n    store w2+0, 1 as i64\n    x = load w2+0 as i64\n    !x\n    !w2\n    !b\n    return 0\n");
+  expect_ok "read view assign transfer then upgrade dst"
+    ("@main() -> i32:\n    b = alloc 8\n    w1 = &b\n    w2 = w1\n    store w2+0, 1 as i64\n    !w2\n    !b\n    return 0\n");
+  expect_ok "param view self assign"
+    ("@f(&p: ptr) -> i32:\n    p = p\n    store p+0, 1 as i64\n    !p\n    return 0\n\
+      @main() -> i32:\n    b = alloc 8\n    r = call @f(&b)\n    !r\n    !b\n    return 0\n");
   expect_trap "read write conflict"
     ("@main() -> i32:\n    b = alloc 8\n    w1 = &b\n    w2 = &mut b\n    return 0\n")
     Trap.Read_write_conflict;
