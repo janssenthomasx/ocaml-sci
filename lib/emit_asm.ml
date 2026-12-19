@@ -2019,6 +2019,66 @@ let exists_names f raw =
   in
   scan 0
 
+(* Slice-probe name set for the emit_builtins gates (compile
+   perf): the 75 gates scan ~4887 name occurrences per module,
+   and exists_names allocated a substring plus a hash probe for
+   every one, even when the declared-but-undefined set is tiny
+   (the common small-chunk case).  A slice_set stores the member
+   names in buckets keyed by a byte hash computed over the raw
+   gate string in place, so probing a gate allocates nothing;
+   scan order and short-circuit match exists_names exactly. *)
+type slice_set = { ss_buckets : string list array; ss_mask : int }
+
+let slice_hash_at raw i len =
+  let h = ref 5381 in
+  for k = i to i + len - 1 do
+    h := (!h * 33) lxor Char.code raw.[k]
+  done;
+  !h
+
+let slice_set_create hint =
+  let rec pow2 n = if n >= hint * 2 then n else pow2 (n * 2) in
+  let n = pow2 16 in
+  { ss_buckets = Array.make n []; ss_mask = n - 1 }
+
+let slice_set_add set name =
+  let b =
+    slice_hash_at name 0 (String.length name) land set.ss_mask
+  in
+  if not (List.mem name set.ss_buckets.(b)) then
+    set.ss_buckets.(b) <- name :: set.ss_buckets.(b)
+
+let slice_set_mem_at set raw i len =
+  let b = slice_hash_at raw i len land set.ss_mask in
+  let rec go = function
+    | [] -> false
+    | name :: rest ->
+        (String.length name = len
+         &&
+         let rec eq k =
+           k >= len || (name.[k] = raw.[i + k] && eq (k + 1))
+         in
+         eq 0)
+        || go rest
+  in
+  go set.ss_buckets.(b)
+
+let exists_names_slice set raw =
+  let n = String.length raw in
+  let is_sep c = c = ' ' || c = '\n' in
+  let rec scan i =
+    if i >= n then false
+    else if is_sep raw.[i] then scan (i + 1)
+    else begin
+      let rec stop j =
+        if j < n && not (is_sep raw.[j]) then stop (j + 1) else j
+      in
+      let j = stop i in
+      slice_set_mem_at set raw i (j - i) || scan j
+    end
+  in
+  scan 0
+
 (* Tuple tables as raw strings, one tuple per line, space
    separated fields (names [a-z0-9_], non-negative ints, bool
    0/1, extra [a-z]: no field needs escaping).  The four tables
@@ -4743,8 +4803,10 @@ let emit_builtins ~link ~mode m buf =
      thousands of times by builtin gating, and linear scans over
      sigs/insts made emit quadratic in program size (compile
      perf, komodo 64049) *)
-  let declared_set = Hashtbl.create 1024 in
-  let defined_set = Hashtbl.create 1024 in
+  let nsigs = List.length m.sigs in
+  let set_hint = max 16 (min 8192 nsigs) in
+  let declared_set = Hashtbl.create set_hint in
+  let defined_set = Hashtbl.create set_hint in
   List.iter
     (fun s ->
        Hashtbl.replace declared_set s.fname ();
@@ -4755,7 +4817,7 @@ let emit_builtins ~link ~mode m buf =
      skip the O(insts) scan *)
   let called_set =
     lazy
-      (let t = Hashtbl.create 1024 in
+      (let t = Hashtbl.create set_hint in
        Array.iter
          (fun inst ->
             match inst.body with
@@ -4773,18 +4835,26 @@ let emit_builtins ~link ~mode m buf =
   in
   let declared name = Hashtbl.mem declared_set name in
   let called name = Hashtbl.mem (Lazy.force called_set) name in
-  (* declared-but-not-defined names: the 65 exists_names gates with
-     this predicate short-circuit to false when the set is empty,
-     and probe this set directly otherwise *)
-  let need_set = Hashtbl.create 256 in
+  (* declared / declared-but-not-defined slice sets: the ~74
+     exists_undef / exists_declared gates probe these in place
+     over their raw name strings, allocating no substring per
+     gate name (compile perf).  The undef gates still
+     short-circuit to false when the need set is empty. *)
+  let declared_slice = slice_set_create (Hashtbl.length declared_set) in
+  let need_slice = slice_set_create (Hashtbl.length declared_set) in
+  let need_count = ref 0 in
   Hashtbl.iter
     (fun name () ->
-       if not (defined name) then Hashtbl.replace need_set name ())
+       slice_set_add declared_slice name;
+       if not (defined name) then begin
+         incr need_count;
+         slice_set_add need_slice name
+       end)
     declared_set;
   let exists_undef raw =
-    Hashtbl.length need_set > 0
-    && exists_names (fun n -> Hashtbl.mem need_set n) raw
+    !need_count > 0 && exists_names_slice need_slice raw
   in
+  let exists_declared raw = exists_names_slice declared_slice raw in
   (* one pass over sigs for every prefix gate that used to rescan
      the whole table (34 List.exists scans, the http_server v2
      predicate alone repeated 19 times).  Prefix strings and the
@@ -4889,7 +4959,7 @@ let emit_builtins ~link ~mode m buf =
     m.sigs;
   let has_main = !gate_has_main in
   let thr_mode =
-    exists_names declared {|sa_thr_create sa_thr_join sa_thr_detach sa_thr_exit sa_thr_self_id
+    exists_declared {|sa_thr_create sa_thr_join sa_thr_detach sa_thr_exit sa_thr_self_id
 sa_thr_yield sa_thr_tls_get sa_thr_tls_set sa_thr_after_fork_child
 sa_thr_mutex_init sa_thr_mutex_lock sa_thr_mutex_try_lock
 sa_thr_mutex_unlock sa_thr_mutex_owner sa_thr_cond_init sa_thr_cond_wait
@@ -5466,7 +5536,7 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
   (* ---- wide copy core: 8/16/32B tiers with overlapping tail,
      32B loop above, rep only for large memmove overlap.
      Clobbers rax rcx r8 r9 xmm0 xmm1; returns dst in rax. ---- *)
-  if exists_names declared {|memcpy memmove memset sa_mem_copy sa_mem_copy_nonoverlapping sa_mem_set|} then begin
+  if exists_declared {|memcpy memmove memset sa_mem_copy sa_mem_copy_nonoverlapping sa_mem_set|} then begin
     e {|.Lwide_memcpy:
     mov rax, rdi
     cmp rdx, 32
@@ -5823,7 +5893,7 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     sqrtsd xmm0, xmm0
     ret|}
   end;
-  if exists_names declared {|sa_math_exp sa_math_sinh sa_math_cosh sa_math_tanh sa_math_expm1|}
+  if exists_declared {|sa_math_exp sa_math_sinh sa_math_cosh sa_math_tanh sa_math_expm1|}
   then begin
     (* e^x = 2^(x*log2 e); split exponent into int+frac for f2xm1/fscale *)
     e {|.Lsa_math_exp_core:
@@ -6752,7 +6822,7 @@ sa_unicode_normalize:
     emit_table ".Luni_compat_pool" Unicode_data.uni_compat_pool;
     emit_table ".Luni_compose_tab_data" Unicode_data.uni_compose_entries
   end;
-  if exists_names (fun n -> declared n) {|sa_std_http2_get_packed_settings sa_std_http2_client_request
+  if exists_declared {|sa_std_http2_get_packed_settings sa_std_http2_client_request
 sa_std_http2_client_request_with_settings
 sa_std_http2_perform_server_handshake sa_http_client_sse_turn
 sa_http_client_sse_turn_ex sa_json_parse sa_json_kind sa_json_object_get
@@ -9585,7 +9655,7 @@ sa_json_writer_finish_buffer sa_json_writer_free|} then begin
     ret|};
     end;
   end;
-  if exists_names (fun n -> declared n) {|sa_json_writer_new sa_json_writer_begin_object
+  if exists_declared {|sa_json_writer_new sa_json_writer_begin_object
 sa_json_writer_begin_array sa_json_writer_end_object
 sa_json_writer_end_array sa_json_writer_object_field
 sa_json_writer_field_string sa_json_writer_field_bool
@@ -34992,7 +35062,7 @@ e ".Lmp_fin_fail1:";
      declared "sa_fmt_f64_shortest" || declared "sa_fmt_f64_shortest_into" ||
      declared "sa_http_client_sse_turn" || declared "sa_http_client_sse_turn_ex" ||
      (declared "sa_std_http2_get_packed_settings" || declared "sa_std_http2_client_request" || declared "sa_std_http2_client_request_with_settings") || declared "sa_std_http2_perform_server_handshake" ||
-     ((exists_names (fun n -> declared n) {|sa_json_parse sa_json_kind sa_json_object_get sa_json_array_get
+     ((exists_declared {|sa_json_parse sa_json_kind sa_json_object_get sa_json_array_get
 sa_json_object_key_at sa_json_object_get_string sa_json_object_get_bool
 sa_json_as_bool sa_json_object_get_i64 sa_json_as_i64
 sa_json_object_get_f64 sa_json_as_f64 sa_json_object_set_string
@@ -35011,7 +35081,7 @@ sa_json_writer_field_null sa_json_writer_field_node
 sa_json_writer_write_bool sa_json_writer_write_i64
 sa_json_writer_write_f64 sa_json_writer_write_string
 sa_json_writer_write_null sa_json_writer_write_node
-sa_json_writer_finish sa_json_writer_finish_buffer sa_json_writer_free|}) || (exists_names (fun n -> declared n) {|sa_toml_parse sa_toml_free sa_toml_last_error sa_toml_kind
+sa_json_writer_finish sa_json_writer_finish_buffer sa_json_writer_free|}) || (exists_declared {|sa_toml_parse sa_toml_free sa_toml_last_error sa_toml_kind
 sa_toml_get_string sa_toml_get_datetime sa_toml_get_i64 sa_toml_get_f64
 sa_toml_get_bool sa_toml_array_len sa_toml_table_len
 sa_toml_array_get_string sa_toml_array_get_i64 sa_toml_new
@@ -35107,7 +35177,7 @@ sa_toml_array_push_table sa_toml_stringify|}) || declared "sa_yaml_stringify" ||
     add rsp, 128
     ret|}
   end;
-  if declared "sa_fmt_f64_shortest" || declared "sa_fmt_f64_shortest_into" || (declared "sa_std_http2_get_packed_settings" || declared "sa_std_http2_client_request" || declared "sa_std_http2_client_request_with_settings") || declared "sa_std_http2_perform_server_handshake" || declared "sa_http_client_sse_turn" || declared "sa_http_client_sse_turn_ex" || ((exists_names (fun n -> declared n) {|sa_json_parse sa_json_kind sa_json_object_get sa_json_array_get
+  if declared "sa_fmt_f64_shortest" || declared "sa_fmt_f64_shortest_into" || (declared "sa_std_http2_get_packed_settings" || declared "sa_std_http2_client_request" || declared "sa_std_http2_client_request_with_settings") || declared "sa_std_http2_perform_server_handshake" || declared "sa_http_client_sse_turn" || declared "sa_http_client_sse_turn_ex" || ((exists_declared {|sa_json_parse sa_json_kind sa_json_object_get sa_json_array_get
 sa_json_object_key_at sa_json_object_get_string sa_json_object_get_bool
 sa_json_as_bool sa_json_object_get_i64 sa_json_as_i64
 sa_json_object_get_f64 sa_json_as_f64 sa_json_object_set_string
@@ -35126,7 +35196,7 @@ sa_json_writer_field_null sa_json_writer_field_node
 sa_json_writer_write_bool sa_json_writer_write_i64
 sa_json_writer_write_f64 sa_json_writer_write_string
 sa_json_writer_write_null sa_json_writer_write_node
-sa_json_writer_finish sa_json_writer_finish_buffer sa_json_writer_free|}) || (exists_names (fun n -> declared n) {|sa_toml_parse sa_toml_free sa_toml_last_error sa_toml_kind
+sa_json_writer_finish sa_json_writer_finish_buffer sa_json_writer_free|}) || (exists_declared {|sa_toml_parse sa_toml_free sa_toml_last_error sa_toml_kind
 sa_toml_get_string sa_toml_get_datetime sa_toml_get_i64 sa_toml_get_f64
 sa_toml_get_bool sa_toml_array_len sa_toml_table_len
 sa_toml_array_get_string sa_toml_array_get_i64 sa_toml_new
