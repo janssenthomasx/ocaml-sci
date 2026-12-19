@@ -52,19 +52,74 @@ let append_packed p q =
   lor (((p lsr 32) + (q lsr 32)) lsl 32)
 let ( +@ ) = append_packed
 
-let add_packed buf p =
-  for i = 0 to (p lsr 32) - 1 do
-    Buffer.add_char buf (Char.chr ((p lsr (8 * i)) land 0xff))
-  done
-
-(* direct little-endian writes, no intermediate int list *)
+(* direct little-endian writes, no intermediate int list;
+   common widths go through Buffer's single-reserve LE writers
+   instead of one add_char (bounds + length update) per byte *)
 let add_imm buf n v =
-  for i = 0 to n - 1 do
-    Buffer.add_char buf
-      (Char.chr
-         (Int64.to_int
-            (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xffL)))
-  done
+  match n with
+  | 1 -> Buffer.add_int8 buf (Int64.to_int v)
+  | 2 -> Buffer.add_int16_le buf (Int64.to_int v)
+  | 4 -> Buffer.add_int32_le buf (Int64.to_int32 v)
+  | 8 -> Buffer.add_int64_le buf v
+  | _ ->
+      for i = 0 to n - 1 do
+        Buffer.add_char buf
+          (Char.chr
+             (Int64.to_int
+                (Int64.logand (Int64.shift_right_logical v (8 * i)) 0xffL)))
+      done
+
+(* chunked fill writes: .zero/.fill/alignment padding used to go
+   one Buffer.add_char (or one add_imm reserve check) per byte or
+   element; large .zero/.fill runs now copy from a prebuilt chunk
+   with add_substring.  Byte-identical to the per-byte loops,
+   including n <= 0 writing nothing. *)
+let zero_chunk = String.make 256 '\x00'
+let nop_chunk = String.make 256 '\x90'
+
+let add_fill_char buf fill n =
+  let chunk =
+    if fill = '\x00' then zero_chunk
+    else if fill = '\x90' then nop_chunk
+    else String.make 256 fill
+  in
+  let rec loop remaining =
+    if remaining > 0 then begin
+      let take = if remaining < 256 then remaining else 256 in
+      Buffer.add_substring buf chunk 0 take;
+      loop (remaining - take)
+    end
+  in
+  loop n
+
+let add_fill_pattern buf count size value =
+  if count <= 32 then
+    for _ = 1 to count do
+      add_imm buf size (Int64.of_int value)
+    done
+  else begin
+    let v = Int64.of_int value in
+    let repeats = max 1 (256 / size) in
+    let chunk = Bytes.create (repeats * size) in
+    for r = 0 to repeats - 1 do
+      for i = 0 to size - 1 do
+        Bytes.set chunk (r * size + i)
+          (Char.chr
+             (Int64.to_int
+                (Int64.logand (Int64.shift_right_logical v (8 * i))
+                   0xffL)))
+      done
+    done;
+    let chunk = Bytes.unsafe_to_string chunk in
+    let rec loop remaining =
+      if remaining > 0 then begin
+        let take = if remaining < repeats then remaining else repeats in
+        Buffer.add_substring buf chunk 0 (take * size);
+        loop (remaining - take)
+      end
+    in
+    loop count
+  end
 
 let check_imm_width width v =
   (* value must be representable at [width] bits, signed or unsigned *)
@@ -121,10 +176,13 @@ type state = {
   mutable ref_order : string list;
   mutable reject_bucket : string option;
     (* set by encode_item for instruction rejects: encode/<shape> *)
-  (* rm_plan scratch: modrm/sib/disp bytes written in place by
-     rm_plan_into, consumed immediately by emit_rm; no per-
-     instruction string/record allocation.  Not reentrant:
-     emit_rm is the only consumer and never recurses. *)
+  (* whole-instruction scratch: rm_plan_into writes modrm/sib/disp
+     at rm_head, emit_rm back-fills legacy/REX/opcode into the head
+     room and appends the immediate, then copies the whole
+     instruction into the section buffer with one add_subbytes;
+     no per-instruction string/record allocation and no per-byte
+     Buffer calls.  Not reentrant: emit_rm/emit_packed are the only
+     consumers, each consumes immediately and never recurses. *)
   rm_scratch : Bytes.t;
   mutable rm_len : int;
   mutable rm_rex_b : bool;
@@ -181,40 +239,118 @@ let scale_bits = function
   | 1 -> 0 | 2 -> 1 | 4 -> 2 | 8 -> 3
   | s -> fail "bad scale %d" s
 
-(* Fill st.rm_scratch[0..rm_len) with modrm[/sib][/disp] and the
-   rex/reloc side fields.  Byte output identical to the old
-   rm_plan record + pbytes string version. *)
-let mem_plan_into st (m : mem) (reg_idx : int) : unit =
+(* scratch writers: return the offset just past the last byte.
+   Unrolled for the lengths every call site produces (packed
+   0..4, imm 0/1/2/4/8); the generic loop stays for any other
+   length.  unsafe_set is sound here: scr is the 32-byte
+   rm_scratch and off+n is bounded by construction at every
+   call site (prefix <= rm_head, plan <= 6, imm <= 8). *)
+let scratch_put_packed scr off p =
+  let n = p lsr 32 in
+  (match n with
+   | 0 -> ()
+   | 1 -> Bytes.unsafe_set scr off (Char.unsafe_chr (p land 0xff))
+   | 2 ->
+       Bytes.unsafe_set scr off (Char.unsafe_chr (p land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((p lsr 8) land 0xff))
+   | 3 ->
+       Bytes.unsafe_set scr off (Char.unsafe_chr (p land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((p lsr 8) land 0xff));
+       Bytes.unsafe_set scr (off + 2)
+         (Char.unsafe_chr ((p lsr 16) land 0xff))
+   | 4 ->
+       Bytes.unsafe_set scr off (Char.unsafe_chr (p land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((p lsr 8) land 0xff));
+       Bytes.unsafe_set scr (off + 2)
+         (Char.unsafe_chr ((p lsr 16) land 0xff));
+       Bytes.unsafe_set scr (off + 3)
+         (Char.unsafe_chr ((p lsr 24) land 0xff))
+   | _ ->
+       for i = 0 to n - 1 do
+         Bytes.set scr (off + i) (Char.chr ((p lsr (8 * i)) land 0xff))
+       done);
+  off + n
+
+let scratch_put_imm scr off n v =
+  let lo = Int64.to_int v in
+  (match n with
+   | 0 -> ()
+   | 1 -> Bytes.unsafe_set scr off (Char.unsafe_chr (lo land 0xff))
+   | 2 ->
+       Bytes.unsafe_set scr off (Char.unsafe_chr (lo land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((lo lsr 8) land 0xff))
+   | 4 ->
+       Bytes.unsafe_set scr off (Char.unsafe_chr (lo land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((lo lsr 8) land 0xff));
+       Bytes.unsafe_set scr (off + 2)
+         (Char.unsafe_chr ((lo lsr 16) land 0xff));
+       Bytes.unsafe_set scr (off + 3)
+         (Char.unsafe_chr ((lo lsr 24) land 0xff))
+   | 8 ->
+       let hi = Int64.to_int (Int64.shift_right_logical v 32) in
+       Bytes.unsafe_set scr off (Char.unsafe_chr (lo land 0xff));
+       Bytes.unsafe_set scr (off + 1)
+         (Char.unsafe_chr ((lo lsr 8) land 0xff));
+       Bytes.unsafe_set scr (off + 2)
+         (Char.unsafe_chr ((lo lsr 16) land 0xff));
+       Bytes.unsafe_set scr (off + 3)
+         (Char.unsafe_chr ((lo lsr 24) land 0xff));
+       Bytes.unsafe_set scr (off + 4) (Char.unsafe_chr (hi land 0xff));
+       Bytes.unsafe_set scr (off + 5)
+         (Char.unsafe_chr ((hi lsr 8) land 0xff));
+       Bytes.unsafe_set scr (off + 6)
+         (Char.unsafe_chr ((hi lsr 16) land 0xff));
+       Bytes.unsafe_set scr (off + 7)
+         (Char.unsafe_chr ((hi lsr 24) land 0xff))
+   | _ ->
+       for k = 0 to n - 1 do
+         Bytes.set scr (off + k)
+           (Char.chr
+              (Int64.to_int
+                 (Int64.logand (Int64.shift_right_logical v (8 * k)) 0xffL)))
+       done);
+  off + n
+
+let modrm_byte reg_idx md rm =
+  (md lsl 6) lor ((reg_idx land 7) lsl 3) lor (rm land 7)
+
+let sib_byte scale idx base =
+  (scale_bits scale lsl 6) lor ((idx land 7) lsl 3) lor (base land 7)
+
+let check_addr_reg r =
+  if r.rwidth <> 64 then fail "address register %s is not 64-bit" r.rname;
+  reg_index r
+
+(* head room reserved before the r/m plan for legacy+REX+opcode
+   (at most 3+1+3 bytes on every emit_rm call site) *)
+let rm_head = 8
+
+(* Fill st.rm_scratch[off..off+rm_len) with modrm[/sib][/disp] and
+   the rex/reloc side fields (rm_reloc_off relative to off).
+   Byte output identical to the old offset-0 plan. *)
+let mem_plan_into st off (m : mem) (reg_idx : int) : unit =
   let scr = st.rm_scratch in
-  let put i b = Bytes.set scr i (Char.chr b) in
-  let put_imm i n v =
-    for k = 0 to n - 1 do
-      put (i + k)
-        (Int64.to_int
-           (Int64.logand (Int64.shift_right_logical v (8 * k)) 0xffL))
-    done
-  in
-  let modrm md rm = (md lsl 6) lor ((reg_idx land 7) lsl 3) lor (rm land 7) in
-  let sib scale idx base =
-    (scale_bits scale lsl 6) lor ((idx land 7) lsl 3) lor (base land 7)
-  in
-  let check_addr_reg r =
-    if r.rwidth <> 64 then fail "address register %s is not 64-bit" r.rname;
-    reg_index r
-  in
   st.rm_rex_b <- false; st.rm_rex_x <- false;
   st.rm_force_rex <- false; st.rm_reloc_off <- -1;
   match (m.mrip_label, m.mlabel) with
   | Some label, _ ->
       if m.mbase <> None || m.mindex <> None then
         fail "rip-relative with base/index";
-      put 0 (modrm 0 5); put_imm 1 4 0L; st.rm_len <- 5;
+      Bytes.set scr off (Char.chr (modrm_byte reg_idx 0 5));
+      ignore (scratch_put_imm scr (off + 1) 4 0L); st.rm_len <- 5;
       st.rm_reloc_off <- 1; st.rm_reloc_ty <- 2;
       st.rm_reloc_label <- label; st.rm_reloc_add <- Int64.sub m.mdisp 4L
   | None, Some label ->
       if m.mbase <> None || m.mindex <> None then
         fail "label with base/index in mem operand";
-      put 0 (modrm 0 4); put 1 (sib 1 4 5); put_imm 2 4 0L;
+      Bytes.set scr off (Char.chr (modrm_byte reg_idx 0 4));
+      Bytes.set scr (off + 1) (Char.chr (sib_byte 1 4 5));
+      ignore (scratch_put_imm scr (off + 2) 4 0L);
       st.rm_len <- 6;
       st.rm_reloc_off <- 2; st.rm_reloc_ty <- 11;
       st.rm_reloc_label <- label; st.rm_reloc_add <- m.mdisp
@@ -222,13 +358,17 @@ let mem_plan_into st (m : mem) (reg_idx : int) : unit =
       (match (m.mbase, m.mindex) with
        | None, None ->
            if not (fits_i32 m.mdisp) then fail "absolute disp does not fit 32 bits";
-           put 0 (modrm 0 4); put 1 (sib 1 4 5); put_imm 2 4 m.mdisp;
+           Bytes.set scr off (Char.chr (modrm_byte reg_idx 0 4));
+           Bytes.set scr (off + 1) (Char.chr (sib_byte 1 4 5));
+           ignore (scratch_put_imm scr (off + 2) 4 m.mdisp);
            st.rm_len <- 6
        | None, Some (idx, scale) ->
            let ii = check_addr_reg idx in
            if ii = 4 then fail "rsp cannot be an index register";
            if not (fits_i32 m.mdisp) then fail "disp does not fit 32 bits";
-           put 0 (modrm 0 4); put 1 (sib scale ii 5); put_imm 2 4 m.mdisp;
+           Bytes.set scr off (Char.chr (modrm_byte reg_idx 0 4));
+           Bytes.set scr (off + 1) (Char.chr (sib_byte scale ii 5));
+           ignore (scratch_put_imm scr (off + 2) 4 m.mdisp);
            st.rm_len <- 6; st.rm_rex_x <- ii >= 8
        | Some base, index ->
            let bi = check_addr_reg base in
@@ -243,70 +383,88 @@ let mem_plan_into st (m : mem) (reg_idx : int) : unit =
             | Some (idx, scale) ->
                 let ii = check_addr_reg idx in
                 if ii = 4 then fail "rsp cannot be an index register";
-                put 0 (modrm md 4); put 1 (sib scale ii bi);
-                put_imm 2 disp_n disp; st.rm_len <- 2 + disp_n;
+                Bytes.set scr off (Char.chr (modrm_byte reg_idx md 4));
+                Bytes.set scr (off + 1) (Char.chr (sib_byte scale ii bi));
+                ignore (scratch_put_imm scr (off + 2) disp_n disp);
+                st.rm_len <- 2 + disp_n;
                 st.rm_rex_b <- bi >= 8; st.rm_rex_x <- ii >= 8
             | None ->
                 if (bi land 7) = 4 then begin
-                  put 0 (modrm md 4); put 1 (sib 1 4 bi);
-                  put_imm 2 disp_n disp; st.rm_len <- 2 + disp_n
+                  Bytes.set scr off (Char.chr (modrm_byte reg_idx md 4));
+                  Bytes.set scr (off + 1) (Char.chr (sib_byte 1 4 bi));
+                  ignore (scratch_put_imm scr (off + 2) disp_n disp);
+                  st.rm_len <- 2 + disp_n
                 end else begin
-                  put 0 (modrm md bi);
-                  put_imm 1 disp_n disp; st.rm_len <- 1 + disp_n
+                  Bytes.set scr off (Char.chr (modrm_byte reg_idx md bi));
+                  ignore (scratch_put_imm scr (off + 1) disp_n disp);
+                  st.rm_len <- 1 + disp_n
                 end;
                 st.rm_rex_b <- bi >= 8))
 
-let rm_plan_into st (reg_idx : int) (op : operand) : unit =
+let rm_plan_into st off (reg_idx : int) (op : operand) : unit =
   match op with
   | Reg r ->
       let i = reg_index r in
-      Bytes.set st.rm_scratch 0
+      Bytes.set st.rm_scratch off
         (Char.chr (0xc0 lor ((reg_idx land 7) lsl 3) lor (i land 7)));
       st.rm_len <- 1;
       st.rm_rex_b <- i >= 8; st.rm_rex_x <- false;
       st.rm_reloc_off <- -1; st.rm_force_rex <- reg_needs_rex r
-  | Mem m -> mem_plan_into st m reg_idx
+  | Mem m -> mem_plan_into st off m reg_idx
   | _ -> fail "operand is not reg/mem"
 
 (* Emit legacy prefixes + REX + opcode + r/m plan + immediate into
-   the current section, recording any relocation. *)
+   the current section, recording any relocation.  The whole
+   instruction is assembled in rm_scratch and copied once. *)
 let emit_rm st ~legacy ~w ~reg_idx ~opcode ~rm ~imm_n ~imm_v ~force_rex =
-  rm_plan_into st reg_idx rm;
-  let sec = cur_section st in
-  add_packed sec.sbuf legacy;
+  rm_plan_into st rm_head reg_idx rm;
   let rex_r = reg_idx >= 8 in
-  if w || rex_r || st.rm_rex_x || st.rm_rex_b || force_rex
-     || st.rm_force_rex
-  then
-    Buffer.add_char sec.sbuf
-      (Char.chr
-         (0x40 lor (if w then 8 else 0) lor (if rex_r then 4 else 0)
-          lor (if st.rm_rex_x then 2 else 0)
-          lor (if st.rm_rex_b then 1 else 0)));
-  add_packed sec.sbuf opcode;
-  let plan_off = Buffer.length sec.sbuf in
-  Buffer.add_subbytes sec.sbuf st.rm_scratch 0 st.rm_len;
+  let has_rex =
+    w || rex_r || st.rm_rex_x || st.rm_rex_b || force_rex
+    || st.rm_force_rex
+  in
+  let prefix_len =
+    (legacy lsr 32) + (if has_rex then 1 else 0) + (opcode lsr 32)
+  in
+  if prefix_len > rm_head then fail "instruction prefix exceeds scratch head";
+  let scr = st.rm_scratch in
+  let start = rm_head - prefix_len in
+  let pos = scratch_put_packed scr start legacy in
+  let pos =
+    if has_rex then begin
+      Bytes.set scr pos
+        (Char.chr
+           (0x40 lor (if w then 8 else 0) lor (if rex_r then 4 else 0)
+            lor (if st.rm_rex_x then 2 else 0)
+            lor (if st.rm_rex_b then 1 else 0)));
+      pos + 1
+    end else pos
+  in
+  let pos = scratch_put_packed scr pos opcode in
+  (* pos = rm_head here by construction of prefix_len *)
+  let total = prefix_len + st.rm_len + imm_n in
+  ignore (scratch_put_imm scr (pos + st.rm_len) imm_n imm_v);
+  let sec = cur_section st in
+  let plan_off = Buffer.length sec.sbuf + prefix_len in
+  Buffer.add_subbytes sec.sbuf scr start total;
   if st.rm_reloc_off >= 0 then begin
     reference st st.rm_reloc_label;
     st.relocs <-
       { rsec = st.cur; roff = plan_off + st.rm_reloc_off;
         rtype = st.rm_reloc_ty; rlabel = st.rm_reloc_label;
         radd = st.rm_reloc_add } :: st.relocs
-  end;
-  add_imm sec.sbuf imm_n imm_v
+  end
 
 let emit_packed st p =
   let sec = cur_section st in
-  add_packed sec.sbuf p
+  let n = scratch_put_packed st.rm_scratch 0 p in
+  Buffer.add_subbytes sec.sbuf st.rm_scratch 0 n
 
 let emit_packed_imm st p n v =
   let sec = cur_section st in
-  add_packed sec.sbuf p;
-  add_imm sec.sbuf n v
-
-let emit_imm st n v =
-  let sec = cur_section st in
-  add_imm sec.sbuf n v
+  let pos = scratch_put_packed st.rm_scratch 0 p in
+  let pos = scratch_put_imm st.rm_scratch pos n v in
+  Buffer.add_subbytes sec.sbuf st.rm_scratch 0 pos
 
 (* width prefixes: 66 for 16-bit, REX.W for 64-bit *)
 let width_packed = function 16 -> pack1 0x66 | _ -> 0
@@ -483,20 +641,20 @@ let encode_mov st mnem legacy ops =
       let idx = reg_index d in
       (match d.rwidth with
        | 64 ->
-           emit_packed st
-             (append_packed legacy (pack1 (0x48 lor (if idx >= 8 then 1 else 0)))
-              +@ pack1 (0xb8 + (idx land 7)));
-           let off = Buffer.length sec.sbuf in
-           emit_imm st 8 0L;
+           let p =
+             append_packed legacy (pack1 (0x48 lor (if idx >= 8 then 1 else 0)))
+             +@ pack1 (0xb8 + (idx land 7)) in
+           let off = Buffer.length sec.sbuf + (p lsr 32) in
+           emit_packed_imm st p 8 0L;
            st.relocs <-
              { rsec = st.cur; roff = off; rtype = 1; rlabel = label;
                radd = 0L } :: st.relocs
        | 32 ->
-           emit_packed st
-             (legacy +@ (if idx >= 8 then pack1 (0x41) else 0)
-              +@ pack1 (0xb8 + (idx land 7)));
-           let off = Buffer.length sec.sbuf in
-           emit_imm st 4 0L;
+           let p =
+             legacy +@ (if idx >= 8 then pack1 (0x41) else 0)
+             +@ pack1 (0xb8 + (idx land 7)) in
+           let off = Buffer.length sec.sbuf + (p lsr 32) in
+           emit_packed_imm st p 4 0L;
            st.relocs <-
              { rsec = st.cur; roff = off; rtype = 10; rlabel = label;
                radd = 0L } :: st.relocs
@@ -507,19 +665,19 @@ let encode_branch st mnem ops =
   match ops with
   | [ Label label ] ->
       let sec = cur_section st in
-      if mnem = "call" then emit_packed st (pack1 (0xe8))
-      else if mnem = "jmp" then emit_packed st (pack1 (0xe9))
-      else begin
-        if String.length mnem > 1 && mnem.[0] = 'j' then begin
+      let p =
+        if mnem = "call" then pack1 (0xe8)
+        else if mnem = "jmp" then pack1 (0xe9)
+        else if String.length mnem > 1 && mnem.[0] = 'j' then begin
           let code = cc_code_at mnem 1 in
-          if code >= 0 then emit_packed st (pack2 (0x0f) (0x80 + code))
+          if code >= 0 then pack2 (0x0f) (0x80 + code)
           else
             fail "unknown condition code %s"
               (String.sub mnem 1 (String.length mnem - 1))
         end else fail "unsupported branch %s" mnem
-      end;
-      let off = Buffer.length sec.sbuf in
-      emit_imm st 4 0L;
+      in
+      let off = Buffer.length sec.sbuf + (p lsr 32) in
+      emit_packed_imm st p 4 0L;
       if not (is_local_label label) then reference st label;
       st.fixups <-
         { fsec = st.cur; foff = off; flabel = label;
@@ -539,34 +697,36 @@ let lockable = function
   | "xchg" -> true
   | _ -> false
 
+(* packed extra+opcode bytes; 0 = not a string op (real entries
+   are at least one byte), so guards allocate no Some/tuple *)
 let string_op = function
-  | "movsb" -> Some (0xa4, 0) | "movsw" -> Some (0xa5, pack1 0x66)
-  | "movsl" -> Some (0xa5, 0) | "movsq" -> Some (0xa5, pack1 0x48)
-  | "stosb" -> Some (0xaa, 0) | "stosw" -> Some (0xab, pack1 0x66)
-  | "stosl" -> Some (0xab, 0) | "stosq" -> Some (0xab, pack1 0x48)
-  | "lodsb" -> Some (0xac, 0) | "lodsw" -> Some (0xad, pack1 0x66)
-  | "lodsl" -> Some (0xad, 0) | "lodsq" -> Some (0xad, pack1 0x48)
-  | "scasb" -> Some (0xae, 0) | "scasq" -> Some (0xaf, pack1 0x48)
-  | "cmpsb" -> Some (0xa6, 0) | "cmpsq" -> Some (0xa7, pack1 0x48)
-  | _ -> None
+  | "movsb" -> pack1 0xa4 | "movsw" -> pack2 0x66 0xa5
+  | "movsl" -> pack1 0xa5 | "movsq" -> pack2 0x48 0xa5
+  | "stosb" -> pack1 0xaa | "stosw" -> pack2 0x66 0xab
+  | "stosl" -> pack1 0xab | "stosq" -> pack2 0x48 0xab
+  | "lodsb" -> pack1 0xac | "lodsw" -> pack2 0x66 0xad
+  | "lodsl" -> pack1 0xad | "lodsq" -> pack2 0x48 0xad
+  | "scasb" -> pack1 0xae | "scasq" -> pack2 0x48 0xaf
+  | "cmpsb" -> pack1 0xa6 | "cmpsq" -> pack2 0x48 0xa7
+  | _ -> 0
 
 (* SSE binary xmm, r/m with mandatory prefix *)
 let sse_binary = function
-  | "addsd" -> Some (0x58, pack1 0xf2) | "mulsd" -> Some (0x59, pack1 0xf2)
-  | "subsd" -> Some (0x5c, pack1 0xf2) | "divsd" -> Some (0x5e, pack1 0xf2)
-  | "minsd" -> Some (0x5d, pack1 0xf2) | "maxsd" -> Some (0x5f, pack1 0xf2)
-  | "addss" -> Some (0x58, pack1 0xf3) | "mulss" -> Some (0x59, pack1 0xf3)
-  | "subss" -> Some (0x5c, pack1 0xf3) | "divss" -> Some (0x5e, pack1 0xf3)
-  | "minss" -> Some (0x5d, pack1 0xf3) | "maxss" -> Some (0x5f, pack1 0xf3)
-  | "xorps" -> Some (0x57, 0) | "xorpd" -> Some (0x57, pack1 0x66)
-  | "andps" -> Some (0x54, 0) | "andpd" -> Some (0x54, pack1 0x66)
-  | "orps" -> Some (0x56, 0) | "orpd" -> Some (0x56, pack1 0x66)
-  | "addps" -> Some (0x58, 0) | "addpd" -> Some (0x58, pack1 0x66)
-  | "mulps" -> Some (0x59, 0) | "mulpd" -> Some (0x59, pack1 0x66)
-  | "subps" -> Some (0x5c, 0) | "subpd" -> Some (0x5c, pack1 0x66)
-  | "ucomisd" -> Some (0x2e, pack1 0x66) | "comisd" -> Some (0x2f, pack1 0x66)
-  | "ucomiss" -> Some (0x2e, 0) | "comiss" -> Some (0x2f, 0)
-  | _ -> None
+  | "addsd" -> 0x58 lor (pack1 0xf2 lsl 8) | "mulsd" -> 0x59 lor (pack1 0xf2 lsl 8)
+  | "subsd" -> 0x5c lor (pack1 0xf2 lsl 8) | "divsd" -> 0x5e lor (pack1 0xf2 lsl 8)
+  | "minsd" -> 0x5d lor (pack1 0xf2 lsl 8) | "maxsd" -> 0x5f lor (pack1 0xf2 lsl 8)
+  | "addss" -> 0x58 lor (pack1 0xf3 lsl 8) | "mulss" -> 0x59 lor (pack1 0xf3 lsl 8)
+  | "subss" -> 0x5c lor (pack1 0xf3 lsl 8) | "divss" -> 0x5e lor (pack1 0xf3 lsl 8)
+  | "minss" -> 0x5d lor (pack1 0xf3 lsl 8) | "maxss" -> 0x5f lor (pack1 0xf3 lsl 8)
+  | "xorps" -> 0x57 | "xorpd" -> 0x57 lor (pack1 0x66 lsl 8)
+  | "andps" -> 0x54 | "andpd" -> 0x54 lor (pack1 0x66 lsl 8)
+  | "orps" -> 0x56 | "orpd" -> 0x56 lor (pack1 0x66 lsl 8)
+  | "addps" -> 0x58 | "addpd" -> 0x58 lor (pack1 0x66 lsl 8)
+  | "mulps" -> 0x59 | "mulpd" -> 0x59 lor (pack1 0x66 lsl 8)
+  | "subps" -> 0x5c | "subpd" -> 0x5c lor (pack1 0x66 lsl 8)
+  | "ucomisd" -> 0x2e lor (pack1 0x66 lsl 8) | "comisd" -> 0x2f lor (pack1 0x66 lsl 8)
+  | "ucomiss" -> 0x2e | "comiss" -> 0x2f
+  | _ -> 0
 
 let encode_inst st mnem prefix ops =
   let legacy =
@@ -576,9 +736,8 @@ let encode_inst st mnem prefix ops =
         if not (lockable mnem) then fail "lock prefix on %s" mnem;
         pack1 0xf0
     | Some "rep" ->
-        (match string_op mnem with
-         | Some _ -> pack1 0xf3
-         | None -> fail "rep prefix on %s" mnem)
+        (if string_op mnem <> 0 then pack1 0xf3
+         else fail "rep prefix on %s" mnem)
     | Some ("repe" | "repne") as p ->
         (match mnem with
          | "cmpsb" | "cmpsq" | "scasb" | "scasq" ->
@@ -933,13 +1092,10 @@ let encode_inst st mnem prefix ops =
              ~opcode:(pack2 (0x0f) (0x40 + cc_code_at mnem 4)) ~rm:src ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex d)
        | _ -> fail "unsupported %s shape" mnem)
-  | _ when string_op mnem <> None ->
+  | _ when string_op mnem <> 0 ->
       if ops <> [] then fail "%s with operands" mnem;
-      let (opcode, extra) =
-        match string_op mnem with Some x -> x | None -> (0, 0)
-      in
-      (* REX.W (0x48) must follow the rep prefix, before opcode *)
-      emit_packed st (append_packed (append_packed legacy extra) (pack1 opcode))
+      (* REX.W (0x48) is packed ahead of the opcode, after rep *)
+      emit_packed st (append_packed legacy (string_op mnem))
   | "movsd" | "movss" | "movaps" | "movapd" | "movups" | "movupd"
   | "movdqa" | "movdqu" ->
       let (pfx, load_op, store_op) =
@@ -992,10 +1148,9 @@ let encode_inst st mnem prefix ops =
            (* GAS intel movq between GP reg/mem is plain mov *)
            encode_mov st mnem legacy ops
        | _ -> fail "unsupported %s shape" mnem)
-  | _ when sse_binary mnem <> None ->
-      let (opcode, pfx) =
-        match sse_binary mnem with Some x -> x | None -> (0, 0)
-      in
+  | _ when sse_binary mnem <> 0 ->
+      let v = sse_binary mnem in
+      let opcode = v land 0xff and pfx = v lsr 8 in
       (match ops with
        | [ Reg d; (Reg _ | Mem _) as src ] when is_xmm d ->
            emit_rm st ~legacy:(append_packed legacy pfx) ~w:false
@@ -1213,7 +1368,7 @@ let encode_directive st = function
       let len = Buffer.length sec.sbuf in
       let pad = (align - (len mod align)) mod align in
       let fill = if st.cur = ".text" then '\x90' else '\x00' in
-      for _ = 1 to pad do Buffer.add_char sec.sbuf fill done
+      add_fill_char sec.sbuf fill pad
   | D_ascii bytes ->
       if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
         fail ".ascii in %s section" st.cur;
@@ -1257,7 +1412,7 @@ let encode_directive st = function
       if st.cur = ".note.GNU-stack" then fail ".zero in .note.GNU-stack";
       let sec = cur_section st in
       sec.spresent <- true;
-      for _ = 1 to n do Buffer.add_char sec.sbuf '\x00' done
+      add_fill_char sec.sbuf '\x00' n
   | D_align align ->
       let sec = cur_section st in
       sec.spresent <- true;
@@ -1265,7 +1420,7 @@ let encode_directive st = function
       let len = Buffer.length sec.sbuf in
       let pad = (align - (len mod align)) mod align in
       let fill = if st.cur = ".text" then '\x90' else '\x00' in
-      for _ = 1 to pad do Buffer.add_char sec.sbuf fill done
+      add_fill_char sec.sbuf fill pad
   | D_fill (count, size, value) ->
       if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
         fail ".fill in %s section" st.cur;
@@ -1273,9 +1428,7 @@ let encode_directive st = function
         fail "bad .fill %d,%d" count size;
       let sec = cur_section st in
       sec.spresent <- true;
-      for _ = 1 to count do
-        add_imm sec.sbuf size (Int64.of_int value)
-      done
+      add_fill_pattern sec.sbuf count size value
 
 let encode_item st = function
   | Label_def name ->
@@ -1886,7 +2039,7 @@ let new_state () =
     relocs = []; fixups = [];
     referenced = Hashtbl.create 64; ref_order = [];
     reject_bucket = None;
-    rm_scratch = Bytes.create 8; rm_len = 0;
+    rm_scratch = Bytes.create 32; rm_len = 0;
     rm_rex_b = false; rm_rex_x = false; rm_force_rex = false;
     rm_reloc_off = -1; rm_reloc_ty = 0; rm_reloc_label = "";
     rm_reloc_add = 0L }

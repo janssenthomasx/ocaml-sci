@@ -6564,6 +6564,78 @@ let test_interp () =
   expect_run "hello print"
     (prog "@main() -> i32:\nL_E:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n")
     0 "ok\n";
+  (* seg80: stack_alloc is a fixed zeroed frame slot per dst (ASM
+     semantics), not a fresh retained block per execution; a loop
+     re-executing it must see zeroes, drop stale pointer overlays,
+     and a nested call must not clobber the caller's slot. *)
+  expect_run "interp stack_alloc loop slot reuse"
+    (prog
+       "@inner(x: u64) -> u64:\nL_E:\n\
+        \    t = stack_alloc 16\n\
+        \    store t+0, x as u64\n\
+        \    v = load t+0 as u64\n\
+        \    !t\n\
+        \    !x\n\
+        \    return v\n\
+        @main() -> i32:\nL_E:\n\
+        \    slot = stack_alloc 8\n\
+        \    store slot+0, 0 as u64\n\
+        \    keep = stack_alloc 16\n\
+        \    store keep+0, 777 as u64\n\
+        \    jmp L_H\n\
+        L_H:\n\
+        \    i = load slot+0 as u64\n\
+        \    done = uge i, 200000\n\
+        \    br done -> L_D, L_B\n\
+        L_B:\n\
+        \    hdr = stack_alloc 24\n\
+        \    v = load hdr+0 as u64\n\
+        \    bad = ne v, 0\n\
+        \    br bad -> L_F, L_O\n\
+        L_O:\n\
+        \    buf = alloc 16\n\
+        \    store hdr+0, buf as ptr\n\
+        \    p = load hdr+0 as ptr\n\
+        \    store p+0, 55 as u64\n\
+        \    w = load buf+0 as u64\n\
+        \    bad2 = ne w, 55\n\
+        \    br bad2 -> L_F, L_P\n\
+        L_P:\n\
+        \    r = call @inner(i)\n\
+        \    bad3 = ne r, i\n\
+        \    br bad3 -> L_F, L_Q\n\
+        L_Q:\n\
+        \    kv = load keep+0 as u64\n\
+        \    bad4 = ne kv, 777\n\
+        \    br bad4 -> L_F, L_R\n\
+        L_R:\n\
+        \    !buf\n\
+        \    i2 = add i, 1\n\
+        \    store slot+0, i2 as u64\n\
+        \    !i2\n\
+        \    !v\n\
+        \    !bad\n\
+        \    !p\n\
+        \    !w\n\
+        \    !bad2\n\
+        \    !r\n\
+        \    !bad3\n\
+        \    !kv\n\
+        \    !bad4\n\
+        \    !hdr\n\
+        \    !i\n\
+        \    !done\n\
+        \    jmp L_H\n\
+        L_D:\n\
+        \    !i\n\
+        \    !done\n\
+        \    !slot\n\
+        \    !keep\n\
+        \    call @sa_print_bytes(&OK_MSG, 3)\n\
+        \    return 0\n\
+        L_F:\n\
+        \    return 9\n")
+    0 "ok\n";
   expect_run "fib recursion"
     (prog
        "@fib(n: i64) -> i64:\nL_E:\n    small = slt n, 2\n    br small -> L_B, L_R\n\
@@ -20874,6 +20946,57 @@ let test_growvec_elem1_interp () =
         \    return 0\n")
     192 ""
 
+(* seg80 (xiaomao/muse): pointer stores into a buffer freed via
+   sa_mem_free (not the Release instruction) must not accumulate
+   overlay entries in the interpreter.  Before the fix each round
+   leaked 256 overlay records and every later store scanned them
+   all, so wall time grew quadratically; 50 rounds stays fast
+   only when block_remove clears the block's overlay. *)
+let test_seg80_overlay_recycling () =
+  expect_run "seg80 overlay recycling interp"
+    (prog
+       "@extern sa_mem_free(p: u64) -> void\n\
+        @ffi_wrapper main() -> i32:\n\
+        L_ENTRY:\n\
+        \    round = 0\n\
+        \    jmp L_ROUND\n\
+        L_ROUND:\n\
+        \    done = eq round, 50\n\
+        \    br done -> L_DONE, L_BODY\n\
+        L_BODY:\n\
+        \    !done\n\
+        \    buf = alloc 4096\n\
+        \    i = 0\n\
+        \    jmp L_ELEM\n\
+        L_ELEM:\n\
+        \    edone = eq i, 256\n\
+        \    br edone -> L_FREE, L_STORE\n\
+        L_STORE:\n\
+        \    !edone\n\
+        \    off = mul i, 16\n\
+        \    elem = ptr_add buf, off\n\
+        \    store elem+0, buf as ptr\n\
+        \    !elem\n\
+        \    !off\n\
+        \    i2 = add i, 1\n\
+        \    !i\n\
+        \    i = i2\n\
+        \    jmp L_ELEM\n\
+        L_FREE:\n\
+        \    !edone\n\
+        \    !i\n\
+        \    call @sa_mem_free(buf)\n\
+        \    r2 = add round, 1\n\
+        \    !round\n\
+        \    round = r2\n\
+        \    jmp L_ROUND\n\
+        L_DONE:\n\
+        \    !done\n\
+        \    !round\n\
+        \    call @sa_print_bytes(&OK_MSG, 3)\n\
+        \    return 0\n")
+    0 "ok\n"
+
 let test_float_bit_pattern () =
   let src =
     prog
@@ -34576,6 +34699,7 @@ let () =
   test_interp_alloc_cap ();
   test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();
+  test_seg80_overlay_recycling ();
   test_float_bit_pattern ();
   test_float_negzero_fptosi_u64 ();
   test_math_pow ();

@@ -627,14 +627,23 @@ let make_slice_table entries =
     entries;
   buckets
 
-let rec slice_table_find_go src lo hi = function
-  | [] -> None
+(* Sentinel return instead of [option]: a hit used to allocate a
+   [Some] box (2 words) per mnemonic/register lookup, several per
+   instruction line.  Miss returns the caller's sentinel itself,
+   so callers test physical equality (or emptiness for strings);
+   sentinels must not occur as table values. *)
+let rec slice_table_find_go sentinel src lo hi = function
+  | [] -> sentinel
   | (name, v) :: rest ->
-      if slice_eq src lo hi name then Some v
-      else slice_table_find_go src lo hi rest
+      if slice_eq src lo hi name then v
+      else slice_table_find_go sentinel src lo hi rest
 
-let slice_table_find buckets src lo hi =
-  slice_table_find_go src lo hi buckets.(slice_hash src lo hi land 511)
+let slice_table_find sentinel buckets src lo hi =
+  slice_table_find_go sentinel src lo hi
+    buckets.(slice_hash src lo hi land 511)
+
+let no_reg = { rname = ""; rwidth = 0; rindex = -1 }
+let no_operand = Label ""
 
 let reg_slice_table =
   make_slice_table
@@ -658,7 +667,7 @@ let rec skip_ws_bwd src lo i =
   if i > lo && is_ws src.[i - 1] then skip_ws_bwd src lo (i - 1) else i
 
 let rec parse_hex64_go src hi k acc =
-  if k >= hi then Some acc
+  if k >= hi then acc
   else begin
     let c = src.[k] in
     let d =
@@ -667,13 +676,13 @@ let rec parse_hex64_go src hi k acc =
       else if c >= 'A' && c <= 'F' then Char.code c - 55
       else -1
     in
-    if d < 0 then None
+    if d < 0 then raise Bail
     else parse_hex64_go src hi (k + 1)
            (Int64.add (Int64.shift_left acc 4) (Int64.of_int d))
   end
 
 let rec parse_hex_go src hi k acc =
-  if k >= hi then Some (Int64.of_int acc)
+  if k >= hi then Int64.of_int acc
   else begin
     let c = src.[k] in
     let d =
@@ -682,58 +691,56 @@ let rec parse_hex_go src hi k acc =
       else if c >= 'A' && c <= 'F' then Char.code c - 55
       else -1
     in
-    if d < 0 then None
+    if d < 0 then raise Bail
     else if acc > max_int / 16 then parse_hex64_go src hi k (Int64.of_int acc)
     else parse_hex_go src hi (k + 1) (acc * 16 + d)
   end
 
 let rec parse_dec64_go src hi k acc =
-  if k >= hi then Some acc
+  if k >= hi then acc
   else begin
     let c = src.[k] in
-    if c < '0' || c > '9' then None
+    if c < '0' || c > '9' then raise Bail
     else parse_dec64_go src hi (k + 1)
            (Int64.add (Int64.mul acc 10L)
               (Int64.of_int (Char.code c - 48)))
   end
 
 let rec parse_dec_go src hi k acc =
-  if k >= hi then Some (Int64.of_int acc)
+  if k >= hi then Int64.of_int acc
   else begin
     let c = src.[k] in
-    if c < '0' || c > '9' then None
+    if c < '0' || c > '9' then raise Bail
     else if acc > (max_int - 9) / 10 then
       parse_dec64_go src hi k (Int64.of_int acc)
     else parse_dec_go src hi (k + 1) (acc * 10 + Char.code c - 48)
   end
 
-let parse_imm_slice src lo hi : int64 option =
-  if lo >= hi then None
-  else begin
-    let neg, i =
-      if src.[lo] = '-' then (true, lo + 1)
-      else if src.[lo] = '+' then (false, lo + 1)
-      else (false, lo)
-    in
-    if i >= hi then None
-    else if i + 1 < hi && src.[i] = '0'
-            && (src.[i + 1] = 'x' || src.[i + 1] = 'X') then begin
-      (* generic path uses Int64.of_string_opt, whose overflow
-         behaviour we do not mirror: bail on long hex *)
-      if hi - (i + 2) = 0 || hi - (i + 2) > 15 then None
-      else begin
-        (* native-int accumulation (no Int64 boxing per digit);
-           past max_int headroom, finish in Int64 modulo 2^64 *)
-        match parse_hex_go src hi (i + 2) 0 with
-        | Some v -> Some (if neg then Int64.neg v else v)
-        | None -> None
-      end
-    end else begin
-      match parse_dec_go src hi i 0 with
-      | Some v -> Some (if neg then Int64.neg v else v)
-      | None -> None
-    end
+(* Direct int64, [Bail] on any deviation: callers only reach
+   here for digit/sign-led slices (labels are ident-led, disjoint),
+   and both callers turned [None] into [Bail] anyway, so the
+   [Some] box per immediate was pure waste. *)
+let parse_imm_body src hi i neg =
+  if i >= hi then raise Bail
+  else if i + 1 < hi && src.[i] = '0'
+          && (src.[i + 1] = 'x' || src.[i + 1] = 'X') then begin
+    (* generic path uses Int64.of_string_opt, whose overflow
+       behaviour we do not mirror: bail on long hex *)
+    if hi - (i + 2) = 0 || hi - (i + 2) > 15 then raise Bail;
+    (* native-int accumulation (no Int64 boxing per digit);
+       past max_int headroom, finish in Int64 modulo 2^64 *)
+    let v = parse_hex_go src hi (i + 2) 0 in
+    if neg then Int64.neg v else v
+  end else begin
+    let v = parse_dec_go src hi i 0 in
+    if neg then Int64.neg v else v
   end
+
+let parse_imm_slice src lo hi : int64 =
+  if lo >= hi then raise Bail
+  else if src.[lo] = '-' then parse_imm_body src hi (lo + 1) true
+  else if src.[lo] = '+' then parse_imm_body src hi (lo + 1) false
+  else parse_imm_body src hi lo false
 
 let rec scan_ident src i hi =
   if i < hi && is_ident src.[i] then scan_ident src (i + 1) hi else i
@@ -785,8 +792,8 @@ let rec parse_mem_terms src hi width i sign first base index disp
         parse_mem_terms src hi width j sign false base index disp
           (Some "") label
       end else
-        match slice_table_find reg_slice_table src i name_hi with
-        | Some r ->
+        let r = slice_table_find no_reg reg_slice_table src i name_hi in
+        if r != no_reg then begin
             if scale = 1 && sign = 1 && base = None then
               parse_mem_terms src hi width j sign false (Some r) index
                 disp rip_label label
@@ -796,7 +803,7 @@ let rec parse_mem_terms src hi width i sign first base index disp
               parse_mem_terms src hi width j sign false base
                 (Some (r, scale)) disp rip_label label
             else raise Bail
-        | None ->
+        end else begin
             if scale <> 1 then raise Bail;
             if sign <> 1 then raise Bail;
             let name = String.sub src i (name_hi - i) in
@@ -807,15 +814,14 @@ let rec parse_mem_terms src hi width i sign first base index disp
               parse_mem_terms src hi width j sign false base index disp
                 rip_label (Some name)
             else raise Bail
+        end
     end else begin
       let de = scan_digits src i hi in
       if de = i then raise Bail;
-      match parse_imm_slice src i de with
-      | Some v ->
-          parse_mem_terms src hi width de sign false base index
-            (if sign = 1 then Int64.add disp v
-             else Int64.sub disp v) rip_label label
-      | None -> raise Bail
+      let v = parse_imm_slice src i de in
+      parse_mem_terms src hi width de sign false base index
+        (if sign = 1 then Int64.add disp v
+         else Int64.sub disp v) rip_label label
     end
   end
 
@@ -855,15 +861,12 @@ let parse_operand_slice src lo0 hi0 : operand =
           && src.[lo + 3] <= '7' && src.[lo + 4] = ')' then
     st_operands.(Char.code src.[lo + 3] - Char.code '0')
   else
-    match slice_table_find reg_operand_slice_table src lo hi with
-    | Some op -> op
-    | None ->
-        (match parse_imm_slice src lo hi with
-         | Some v -> imm_operand v
-         | None ->
-             if is_ident_start src.[lo] && scan_ident src lo hi = hi
-             then Label (String.sub src lo (hi - lo))
-             else raise Bail)
+    let op =
+      slice_table_find no_operand reg_operand_slice_table src lo hi in
+    if op != no_operand then op
+    else if is_ident_start src.[lo] && scan_ident src lo hi = hi
+    then Label (String.sub src lo (hi - lo))
+    else imm_operand (parse_imm_slice src lo hi)
 
 (* Callback form: emit only after the whole line parses, so a
    Bail leaves zero side effects for the slow-path reparse.
@@ -873,16 +876,28 @@ let parse_operand_slice src lo0 hi0 : operand =
 (* single-cons forward lists; Bail past 8 labels/ops so
    recursion depth stays bounded and the slow path (which
    is iterative) takes pathological lines *)
-let rec fast_labels_go src hi r n =
+(* Two-pass labels: pass one only scans (no tuple/cons/substring
+   per line, the common no-label line allocates nothing here);
+   pass two emits after the whole line parses, preserving the
+   zero-side-effect Bail contract.  Bail past 8 labels so the
+   slow path takes pathological lines. *)
+let rec fast_labels_end src hi r n =
   if n > 8 then raise Bail
   else if r < hi && is_ident_start src.[r] then begin
     let i = scan_ident src r hi in
     if i < hi && src.[i] = ':' then
-      let (r', rest) =
-        fast_labels_go src hi (skip_ws_fwd src (i + 1) hi) (n + 1) in
-      (r', Label_def (String.sub src r (i - r)) :: rest)
-    else (r, [])
-  end else (r, [])
+      fast_labels_end src hi (skip_ws_fwd src (i + 1) hi) (n + 1)
+    else r
+  end else r
+
+let rec fast_labels_emit emit src hi r =
+  if r < hi && is_ident_start src.[r] then begin
+    let i = scan_ident src r hi in
+    if i < hi && src.[i] = ':' then begin
+      emit (Label_def (String.sub src r (i - r)));
+      fast_labels_emit emit src hi (skip_ws_fwd src (i + 1) hi)
+    end
+  end
 
 let rec scan_word_go src hi i =
   if i < hi && src.[i] <> ' ' && src.[i] <> '\t'
@@ -901,34 +916,27 @@ let rec split_ops_slice src hi start k depth n =
         op :: split_ops_slice src hi (k + 1) (k + 1) depth (n + 1)
     | _ -> split_ops_slice src hi start (k + 1) depth n
 
-let rec emit_items emit = function
-  | [] -> ()
-  | item :: rest -> emit item; emit_items emit rest
-
 let fast_parse_line emit src lo0 hi0 line : bool =
   try
     let lo = skip_ws_fwd src lo0 hi0 in
     let hi = skip_ws_bwd src lo hi0 in
     if lo >= hi then true
     else begin
-      let (r, items) = fast_labels_go src hi lo 0 in
+      let r = fast_labels_end src hi lo 0 in
       if r >= hi then begin
-        emit_items emit items; true
+        fast_labels_emit emit src hi lo; true
       end
       else if src.[r] = '.' then raise Bail
       else begin
         let i = scan_word_go src hi r in
-        let mnem =
-          match slice_table_find mnem_slice_table src r i with
-          | Some m -> m
-          | None -> raise Bail
-        in
+        let mnem = slice_table_find "" mnem_slice_table src r i in
+        if mnem = "" then raise Bail;
         let olo = skip_ws_fwd src i hi in
         let ops =
           if olo >= hi then []
           else split_ops_slice src hi olo olo 0 0
         in
-        emit_items emit items;
+        if r > lo then fast_labels_emit emit src hi lo;
         emit (Inst { mnem; prefix = None; ops; line });
         true
       end
