@@ -31,7 +31,11 @@
      through further home slots resolve by fixpoint and
      ungrounded cycles never qualify.
    - the load result is defined exactly once and is 64-bit
-     (ptr/i64/u64).
+     (ptr/i64/u64), and does not escape: it may only be
+     released, null-tested, or used as a load base.  Storing
+     it (cons-list head into the new node), passing, returning
+     or deriving from it means another alias stays live, so
+     releasing this load would free a live block.
 
    Double release (root and loaded alias both released) is
    safe on both routes: the ASM heap free validates the block
@@ -71,14 +75,23 @@ let extend ~single ~roots insts lo hi =
         ref []
       in
       let escaped : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+      let load_dsts : (string, unit) Hashtbl.t = Hashtbl.create 16 in
       let escape r =
-        if Hashtbl.mem homes r then Hashtbl.replace escaped r ()
+        if Hashtbl.mem homes r || Hashtbl.mem load_dsts r then
+          Hashtbl.replace escaped r ()
       in
       let escape_value = function Reg r -> escape r | _ -> () in
       let escape_opt = function
         | Some v -> escape_value v
         | None -> ()
       in
+      for i = lo to hi - 1 do
+        match insts.(i).body with
+        | Load { dst; base; ty; _ }
+          when Hashtbl.mem homes base && single dst && is_ptr_width ty ->
+            Hashtbl.replace load_dsts dst ()
+        | _ -> ()
+      done;
       for i = lo to hi - 1 do
         match insts.(i).body with
         | Alloc { size; _ } -> escape_value size
@@ -91,6 +104,8 @@ let extend ~single ~roots insts lo hi =
               | None -> Hashtbl.replace slot_loads key (ref [ dst ])
             end
         | Store { base; offset; value; ty } ->
+            if Hashtbl.mem load_dsts base then
+              Hashtbl.replace escaped base ();
             if Hashtbl.mem homes base then begin
               let width =
                 match ty with
@@ -220,7 +235,10 @@ let extend ~single ~roots insts lo hi =
                Hashtbl.replace slots (base, offset) None
              else
                Hashtbl.replace slots (base, offset)
-                 (Some (!stored, !loads))
+                 (Some (!stored,
+                        List.filter
+                          (fun d -> not (Hashtbl.mem escaped d))
+                          !loads))
            end)
         slot_loads;
       (* fixpoint: a slot qualifies once every stored register
