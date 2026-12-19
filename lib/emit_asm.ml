@@ -100,7 +100,6 @@ let escape_ascii s =
 type fnctx = {
   buf : Buffer.t;
   fsig : func_sig;
-  slots : (string, int) Hashtbl.t;
   reg_ty : (string, prim_type) Hashtbl.t;
   texts : (string, string) Hashtbl.t;
   mutable fallible_regs : (string, bool) Hashtbl.t;
@@ -146,18 +145,13 @@ let emit4 ctx a b c d =
   Buffer.add_string ctx.buf d;
   Buffer.add_char ctx.buf '\n'
 
-let slot_offset ctx name =
-  match Hashtbl.find_opt ctx.slots name with
-  | Some off -> off
-  | None ->
-      (* should not happen after the collection pass *)
-      emit2 ctx "    # WARNING: unallocated slot for " (name);
-      0
-
 let slot_op ctx name =
   match Hashtbl.find_opt ctx.slot_strs name with
   | Some s -> s
-  | None -> "[rbp" ^ string_of_int (slot_offset ctx name) ^ "]"
+  | None ->
+      (* should not happen after the collection pass *)
+      emit2 ctx "    # WARNING: unallocated slot for " (name);
+      "[rbp0]"
 let status_slot_name r = r ^ "\000status"
 
 let text_label ctx s =
@@ -796,13 +790,7 @@ let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty =
    large functions ococ generates.  Order (params first, then first
    appearance) is preserved exactly, so slot offsets and therefore
    the emitted text are byte-identical. *)
-let collect_regs_in_inst seen regs inst =
-  let add r =
-    if not (Hashtbl.mem seen r) then begin
-      Hashtbl.add seen r ();
-      regs := r :: !regs
-    end
-  in
+let collect_regs_in_inst add inst =
   let addv = function Reg r -> add r | _ -> () in
   match inst.body with
   | Alloc { dst; size; _ } -> add dst; addv size
@@ -847,7 +835,7 @@ let collect_regs_in_inst seen regs inst =
   | Va_op { operands; _ } -> List.iter add operands
   | Fence _ | Jmp _ | Early_return | Label _ | Native _ -> ()
 
-let emit_function ~link ~mode ~inline_plan m fsig texts =
+let emit_function ~link ~mode ~inline_plan m fsig texts buf =
   let (insts, ty_hints) =
     match inline_plan with
     | Some plan ->
@@ -857,49 +845,27 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
         (Array.sub m.insts lo (hi - lo), [])
   in
   let lo = 0 and hi = Array.length insts in
-  let seen : (string, unit) Hashtbl.t =
-    Hashtbl.create (max 64 (min 8192 (hi - lo)))
-  in
-  let regs = ref [] in
-  List.iter
-    (fun p ->
-      if not (Hashtbl.mem seen p.pname) then begin
-        Hashtbl.add seen p.pname ();
-        regs := p.pname :: !regs
-      end)
-    fsig.params;
-  for i = lo to hi - 1 do
-    collect_regs_in_inst seen regs insts.(i)
-  done;
-  let regs = List.rev !regs in
-  (* pre-allocate slots: params, then every collected register, then
-     fallible status slots *)
-  let slots : (string, int) Hashtbl.t =
-    Hashtbl.create (max 32 (List.length regs))
+  (* One fused prescan (compile perf): register collection with
+     immediate slot allocation (discovery order is slot order),
+     fallible status candidates, and reg_ty inference in original
+     instruction order.  Status slots are allocated after the pass,
+     in candidate order, so they still follow every ordinary
+     register.  slot_strs doubles as the seen set; the old seen /
+     regs / slots tables and two extra walks are gone. *)
+  let slot_strs : (string, string) Hashtbl.t =
+    Hashtbl.create (max 64 (min 8192 hi))
   in
   let next_slot = ref 0 in
   let alloc_slot name =
-    if not (Hashtbl.mem slots name) then begin
+    if not (Hashtbl.mem slot_strs name) then begin
       next_slot := !next_slot + 8;
-      Hashtbl.replace slots name (- !next_slot)
+      Hashtbl.replace slot_strs name
+        ("[rbp" ^ string_of_int (- !next_slot) ^ "]")
     end
   in
-  List.iter alloc_slot regs;
-  for i = lo to hi - 1 do
-    match insts.(i).body with
-    | Call { dst = Some d; func; _ } ->
-        (match find_sig m func with
-         | Some cs when cs.return_fallible -> alloc_slot (status_slot_name d)
-         | _ -> ())
-    | _ -> ()
-  done;
-  let frame_size =
-    let raw = !next_slot in
-    max 16 (((raw + 15) / 16) * 16)
+  let reg_ty : (string, prim_type) Hashtbl.t =
+    Hashtbl.create (max 32 (min 8192 (hi / 4)))
   in
-  (* per-register type inference for alias-op signedness (div/rem/
-     gt/lt/shr follow the lhs type, as in sci's interpreter) *)
-  let reg_ty : (string, prim_type) Hashtbl.t = Hashtbl.create 32 in
   let fallible_payload : (string, prim_type) Hashtbl.t = Hashtbl.create 8 in
   let set_ty n t = Hashtbl.replace reg_ty n t in
   let ty_of_reg n =
@@ -911,13 +877,18 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
     | Float_lit _ -> F64
     | Imm _ | Imm_u _ -> I64
   in
-  List.iter (fun prm -> set_ty prm.pname prm.pty) fsig.params;
+  List.iter
+    (fun prm -> alloc_slot prm.pname; set_ty prm.pname prm.pty)
+    fsig.params;
   let hinted : (string, unit) Hashtbl.t = Hashtbl.create 8 in
   List.iter
     (fun (n, t) -> set_ty n t; Hashtbl.replace hinted n ())
     ty_hints;
+  let status_cands = ref [] in
   for i = lo to hi - 1 do
-    match insts.(i).body with
+    let inst = insts.(i) in
+    collect_regs_in_inst alloc_slot inst;
+    match inst.body with
     | Alloc { dst; _ } -> set_ty dst Ptr
     | Load { dst; ty; _ } -> set_ty dst ty
     | Atomic_load { dst; ty; _ } -> set_ty dst ty
@@ -952,8 +923,10 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
         (match find_sig m func with
          | Some cs ->
              set_ty d cs.return_ty;
-             if cs.return_fallible then
-               Hashtbl.replace fallible_payload d cs.return_ty
+             if cs.return_fallible then begin
+               Hashtbl.replace fallible_payload d cs.return_ty;
+               status_cands := d :: !status_cands
+             end
          | None -> set_ty d I64)
     | Call_indirect { dst = Some d; _ } -> set_ty d I64
     | Try_op { dst; src; _ } ->
@@ -965,6 +938,13 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
         set_ty dst Ptr
     | _ -> ()
   done;
+  List.iter
+    (fun d -> alloc_slot (status_slot_name d))
+    (List.rev !status_cands);
+  let frame_size =
+    let raw = !next_slot in
+    max 16 (((raw + 15) / 16) * 16)
+  in
   let insts =
     fst (Constprop_asm.transform ~params:fsig.params
            ~return_fallible:fsig.return_fallible ~ty_of_reg insts)
@@ -974,8 +954,10 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
      results stay no-op (leak but safe).  arena_alloc roots are
      excluded: ownership already transferred to the arena/GC, so
      !p on them is a machine no-op and never recycles the block. *)
+  let nslots = Hashtbl.length slot_strs in
   let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
-  let value_used : (string, unit) Hashtbl.t = Hashtbl.create 32 in
+  let value_used : (string, unit) Hashtbl.t =
+    Hashtbl.create (max 32 (min 8192 nslots)) in
   let br_uses : (string, int) Hashtbl.t = Hashtbl.create 32 in
   begin
     (* one merged prescan (compile perf): definition counts for
@@ -984,7 +966,8 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
        a value use only via br_uses: fusion leaves the slot
        unwritten, so a second Br would read an uninitialized slot
        (string_of_int neg-flag bug, 2026-12-18). *)
-    let defs : (string, int) Hashtbl.t = Hashtbl.create 32 in
+    let defs : (string, int) Hashtbl.t =
+      Hashtbl.create (max 32 (min 8192 nslots)) in
     let bump_def r =
       Hashtbl.replace defs r
         ((match Hashtbl.find_opt defs r with Some n -> n | None -> 0) + 1)
@@ -1047,19 +1030,8 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
            Hashtbl.replace alloc_roots dst ())
       !alloc_dsts
   end;
-  let buf =
-    Buffer.create (max 4096 (min 1048576 ((hi - lo) * 40)))
-  in
-  let slot_strs : (string, string) Hashtbl.t =
-    Hashtbl.create (max 32 (Hashtbl.length slots))
-  in
-  Hashtbl.iter
-    (fun name off ->
-       Hashtbl.replace slot_strs name
-         ("[rbp" ^ string_of_int off ^ "]"))
-    slots;
   let ctx =
-    { buf; fsig; slots; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; slot_strs; label_prefix = ".L" ^ sanitize fsig.fname ^ "_" }
+    { buf; fsig; reg_ty; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; slot_strs; label_prefix = ".L" ^ sanitize fsig.fname ^ "_" }
   in
   let label = fn_label fsig in
   emit2 ctx "    .globl " (label);
@@ -1473,8 +1445,7 @@ let emit_function ~link ~mode ~inline_plan m fsig texts =
   done;
   emit2 ctx (ret_label ctx) ":";
   emit ctx "    leave";
-  emit ctx "    ret";
-  Buffer.contents buf
+  emit ctx "    ret"
 
 (* Builtin extern names as one raw string (space/newline separated,
    names are [a-z0-9_] only) instead of a 1440-cell string list:
@@ -135852,7 +135823,16 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
   if mode = Object && link = Dynamic then
     emit_error "--object is static-only (link unit objects with one runtime object)";
   let dynamic = link = Dynamic in
-  let buf = Buffer.create 16384 in
+  let buf =
+    (* presize from instruction count: the old 16KiB start paid
+       repeated doubling copies on multi-MB outputs *)
+    let est =
+      match mode with
+      | Runtime -> 1048576
+      | Object | Whole -> 16384 + Array.length m.insts * 48
+    in
+    Buffer.create (max 16384 (min 33554432 est))
+  in
   let texts : (string, string) Hashtbl.t = Hashtbl.create 8 in
   let e s = Buffer.add_string buf s; Buffer.add_char buf '\n' in
   e "# generated by ocaml-sci (sa build-asm) -- do not edit";
@@ -135897,8 +135877,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
          if has_body fsig
             && not (mode = Object && fsig.fkind = Test_func)
          then begin
-           let src = emit_function ~link ~mode ~inline_plan m fsig texts in
-           Buffer.add_string buf src;
+           emit_function ~link ~mode ~inline_plan m fsig texts buf;
            if mode = Object && fsig.fkind <> Test_func then begin
              (* bare-name alias: extern call sites use the bare name,
                 definitions are sa_f_<name> (komodo 63146 point 3);
