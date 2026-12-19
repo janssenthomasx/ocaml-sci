@@ -578,7 +578,20 @@ let block_put it id bytes =
 
 let block_remove it id =
   (match Hashtbl.find_opt it.blocks id with
-   | Some b -> it.live_block_bytes := !(it.live_block_bytes) - Bytes.length b
+   | Some b ->
+       it.live_block_bytes := !(it.live_block_bytes) - Bytes.length b;
+       (* seg80: overlay entries keyed by this block are dead once
+          the block is gone (ids are never reused).  Clearing here
+          covers every release path (Release instruction, free /
+          sa_mem_free, munmap, buffer trio, growvec_free); before,
+          only the Release instruction cleared overlay, so pointer
+          stores into a buffer freed any other way accumulated
+          overlay entries without bound. *)
+       let dead = ref [] in
+       Hashtbl.iter
+         (fun k _ -> if fst k = id then dead := k :: !dead)
+         it.overlay;
+       List.iter (Hashtbl.remove it.overlay) !dead
    | None -> ());
   Hashtbl.remove it.block_reserve id;
   Hashtbl.remove it.blocks id
@@ -13781,15 +13794,15 @@ and exec_body it fsig args =
      | Move_inst _ -> incr pc
      | Release r ->
          if Hashtbl.mem alloc_roots r then begin
+           (* decode_ptr also accepts the u64-encoded form a pointer
+              takes after a slot round-trip, matching free /
+              sa_mem_free; overlay cleanup lives in block_remove. *)
            match Hashtbl.find_opt frame r with
-           | Some (VPtr (b, 0L)) when b > 0 ->
-               block_remove it b;
-               let exact = ref [] in
-               Hashtbl.iter
-                 (fun k _ -> if fst k = b then exact := k :: !exact)
-                 it.overlay;
-               List.iter (Hashtbl.remove it.overlay) !exact
-           | _ -> ()
+           | Some v ->
+               (match decode_ptr it v with
+                | Some (b, 0L) when b > 0 -> block_remove it b
+                | _ -> ())
+           | None -> ()
          end;
          incr pc
      | Assign { dst; src } ->

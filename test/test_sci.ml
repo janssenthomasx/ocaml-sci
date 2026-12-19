@@ -20874,6 +20874,57 @@ let test_growvec_elem1_interp () =
         \    return 0\n")
     192 ""
 
+(* seg80 (xiaomao/muse): pointer stores into a buffer freed via
+   sa_mem_free (not the Release instruction) must not accumulate
+   overlay entries in the interpreter.  Before the fix each round
+   leaked 256 overlay records and every later store scanned them
+   all, so wall time grew quadratically; 50 rounds stays fast
+   only when block_remove clears the block's overlay. *)
+let test_seg80_overlay_recycling () =
+  expect_run "seg80 overlay recycling interp"
+    (prog
+       "@extern sa_mem_free(p: u64) -> void\n\
+        @ffi_wrapper main() -> i32:\n\
+        L_ENTRY:\n\
+        \    round = 0\n\
+        \    jmp L_ROUND\n\
+        L_ROUND:\n\
+        \    done = eq round, 50\n\
+        \    br done -> L_DONE, L_BODY\n\
+        L_BODY:\n\
+        \    !done\n\
+        \    buf = alloc 4096\n\
+        \    i = 0\n\
+        \    jmp L_ELEM\n\
+        L_ELEM:\n\
+        \    edone = eq i, 256\n\
+        \    br edone -> L_FREE, L_STORE\n\
+        L_STORE:\n\
+        \    !edone\n\
+        \    off = mul i, 16\n\
+        \    elem = ptr_add buf, off\n\
+        \    store elem+0, buf as ptr\n\
+        \    !elem\n\
+        \    !off\n\
+        \    i2 = add i, 1\n\
+        \    !i\n\
+        \    i = i2\n\
+        \    jmp L_ELEM\n\
+        L_FREE:\n\
+        \    !edone\n\
+        \    !i\n\
+        \    call @sa_mem_free(buf)\n\
+        \    r2 = add round, 1\n\
+        \    !round\n\
+        \    round = r2\n\
+        \    jmp L_ROUND\n\
+        L_DONE:\n\
+        \    !done\n\
+        \    !round\n\
+        \    call @sa_print_bytes(&OK_MSG, 3)\n\
+        \    return 0\n")
+    0 "ok\n"
+
 let test_float_bit_pattern () =
   let src =
     prog
@@ -34576,6 +34627,7 @@ let () =
   test_interp_alloc_cap ();
   test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();
+  test_seg80_overlay_recycling ();
   test_float_bit_pattern ();
   test_float_negzero_fptosi_u64 ();
   test_math_pow ();
