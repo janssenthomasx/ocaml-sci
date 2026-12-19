@@ -82,6 +82,24 @@ let () =
     (not (encodes (hdr ^ "    mov rax, [rbp + ]\n    ret\n")));
   check "bad mem term falls back"
     (not (encodes (hdr ^ "    mov rax, [rbp * 3]\n    ret\n")));
+  (* structured reject buckets: bounded keys, internal separate *)
+  let bucket src =
+    match Obj_encode.encode_string_classified src with
+    | Ok _ -> "ok"
+    | Error rj -> rj.Obj_encode.rj_bucket
+  in
+  check "reject bucket unknown mnemonic"
+    (bucket (hdr ^ "    vaddpd ymm0, ymm1, ymm2\n")
+     = "parse/unknown_mnemonic/vaddpd");
+  check "reject bucket unknown operand drops identifier"
+    (bucket (hdr ^ "    mov rax, [rbp + ]\n")
+     = "parse/unknown_operand"
+     || bucket (hdr ^ "    mov rax, [rbp + ]\n")
+        = "parse/empty_term_in_mem_operand");
+  check "reject bucket encode shape"
+    (bucket (hdr ^ "    mov rax, xmm0\n") = "encode/mov:r64,xmm");
+  check "reject bucket duplicate label"
+    (bucket (hdr ^ "f:\n    ret\n") = "encode/duplicate_label");
   if !failures > 0 then begin
     Printf.printf "%d failures\n%!" !failures;
     exit 1

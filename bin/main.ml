@@ -304,21 +304,29 @@ let do_build_asm_one ?contents ?root_lines opts flags path =
               fb.Obj_parse.fb_text)
    | _ -> ());
   let tt3 = timing_now () in
-  let (code, cacheable, out_bytes, fallback) =
-    if emit_obj flags then
-      match Obj_encode.encode_string src with
+  let (code, cacheable, out_bytes, fallback, reject_bucket) =
+    if emit_obj flags then begin
+      (* runtime units permanently go through as (muse ruling
+         66463): direct .o is object-mode only, enforced here as
+         well as at the CLI entry so no caller can bypass it *)
+      if mode <> Emit_asm.Object then begin
+        Printf.eprintf
+          "error: --emit-obj requires --object (runtime units use as)\n%!";
+        exit 2
+      end;
+      match Obj_encode.encode_string_classified src with
       | Ok bytes ->
           write_file out bytes;
-          (0, true, String.length bytes, 0)
-      | Error why ->
-          let code = assemble_fallback src out why in
+          (0, true, String.length bytes, 0, None)
+      | Error rj ->
+          let code = assemble_fallback src out rj.Obj_encode.rj_why in
           let bytes =
             try (Unix.stat out).Unix.st_size with _ -> 0
           in
-          (code, false, bytes, 1)
-    else begin
+          (code, false, bytes, 1, Some rj.Obj_encode.rj_bucket)
+    end else begin
       write_file out src;
-      (0, true, String.length src, 0)
+      (0, true, String.length src, 0, None)
     end
   in
   let tt4 = timing_now () in
@@ -328,7 +336,7 @@ let do_build_asm_one ?contents ?root_lines opts flags path =
       (tt1 -. tt0) (tt2 -. tt1) (tt3 -. tt2) (tt4 -. tt3) (tt4 -. tt0)
       (Array.length m.Syntax.insts) (List.length m.Syntax.sigs)
       out_bytes fallback;
-  (code, cacheable)
+  (code, cacheable, reject_bucket, String.length src)
 
 (* Batch build-asm: multiple .sa units, fork pool (--jobs N,
    default 1 = serial in-process), optional content cache
@@ -500,6 +508,11 @@ let cache_key opts flags path =
 
 let do_build_asm opts flags pos =
   (if emit_obj flags then begin
+     if List.mem "runtime" flags then begin
+       Printf.eprintf
+         "error: --emit-obj is object-only (runtime units use as)\n%!";
+       exit 2
+     end;
      if not (List.mem "object" flags) then begin
        Printf.eprintf "error: --emit-obj requires --object\n%!";
        exit 2
@@ -519,7 +532,8 @@ let do_build_asm opts flags pos =
   | [] -> ignore (file_arg pos "build-asm"); 2
   | [ single ] when opt_value opts "jobs" = None
                     && opt_value opts "cache-dir" = None ->
-      fst (do_build_asm_one opts flags single)
+      let (code, _, _, _) = do_build_asm_one opts flags single in
+      code
   | files ->
       (match opt_value opts "o" with
        | Some _ ->
@@ -544,6 +558,30 @@ let do_build_asm opts flags pos =
        | None -> ());
       let t0 = Unix.gettimeofday () in
       let hits = ref 0 and misses = ref 0 in
+      (* direct-.o fallback aggregation: reject buckets by shape,
+         dual rates by unit count and by .s bytes (as work proxy).
+         Denominators count attempted units only; cache hits do
+         no encode/as work and are reported separately. *)
+      let fb_buckets : (string, int) Hashtbl.t = Hashtbl.create 16 in
+      let fb_units = ref 0 and direct_units = ref 0 in
+      let fb_src_bytes = ref 0 and attempted_src_bytes = ref 0 in
+      let last_bucket = ref "internal" in
+      let record_outcome reject_bucket src_bytes =
+        if emit_obj flags then begin
+          attempted_src_bytes := !attempted_src_bytes + src_bytes;
+          match reject_bucket with
+          | None -> incr direct_units
+          | Some bucket ->
+              last_bucket := bucket;
+              incr fb_units;
+              fb_src_bytes := !fb_src_bytes + src_bytes;
+              let prev =
+                match Hashtbl.find_opt fb_buckets bucket with
+                | Some n -> n | None -> 0
+              in
+              Hashtbl.replace fb_buckets bucket (prev + 1)
+        end
+      in
       let out_path path =
         match opt_value opts "out-dir" with
         | Some dir ->
@@ -563,9 +601,10 @@ let do_build_asm opts flags pos =
             incr hits;
             0
         | cache ->
-            let (code, cacheable) =
+            let (code, cacheable, reject_bucket, src_bytes) =
               do_build_asm_one ?contents ?root_lines opts flags path
             in
+            record_outcome reject_bucket src_bytes;
             (match cache with
              | Some key when code = 0 && cacheable ->
                  let out = out_path path in
@@ -633,26 +672,76 @@ let do_build_asm opts flags pos =
         else begin
           let pending = ref window in
           let running = ref [] in
+          (* outcome pipe per child: one short line
+             "direct <src_bytes>" or "fallback <src_bytes> <bucket>".
+             Well under the pipe buffer, so the child never blocks
+             and the parent can read after wait without deadlock;
+             a child that dies without writing is counted in the
+             internal bucket, never silently dropped. *)
           let reap () =
-            match Unix.wait () with
-            | (_, Unix.WEXITED 0) -> ()
-            | _ -> incr failures
+            let (pid, status) = Unix.wait () in
+            (match status with
+             | Unix.WEXITED 0 -> ()
+             | _ -> incr failures);
+            let fd =
+              match List.assoc_opt pid !running with
+              | Some fd -> fd
+              | None -> Unix.stdin
+            in
+            running := List.remove_assoc pid !running;
+            if emit_obj flags then begin
+              let buf = Bytes.create 512 in
+              let n =
+                try Unix.read fd buf 0 512 with _ -> 0
+              in
+              (try Unix.close fd with _ -> ());
+              let line = Bytes.sub_string buf 0 n in
+              match String.split_on_char ' ' (String.trim line) with
+              | [ "direct"; bytes ] ->
+                  record_outcome None
+                    (match int_of_string_opt bytes with
+                     | Some b -> b | None -> 0)
+              | "fallback" :: bytes :: bucket_parts ->
+                  record_outcome
+                    (Some (String.concat " " bucket_parts))
+                    (match int_of_string_opt bytes with
+                     | Some b -> b | None -> 0)
+              | _ -> record_outcome (Some "internal") 0
+            end
           in
           while !pending <> [] || !running <> [] do
             while !pending <> [] && List.length !running < jobs do
               let (f, cache) = List.hd !pending in
               pending := List.tl !pending;
+              let (rd, wr) = Unix.pipe () in
+              Unix.set_close_on_exec rd;
               match Unix.fork () with
               | 0 ->
+                  Unix.close rd;
+                  let before_fb = !fb_units in
+                  let before_bytes = !attempted_src_bytes in
                   let code = (try build_one f cache with _ -> 1) in
+                  if emit_obj flags then begin
+                    let src_bytes = !attempted_src_bytes - before_bytes in
+                    let line =
+                      if !fb_units > before_fb then begin
+                        Printf.sprintf "fallback %d %s\n" src_bytes
+                          !last_bucket
+                      end else
+                        Printf.sprintf "direct %d\n" src_bytes
+                    in
+                    ignore
+                      (Unix.write wr (Bytes.of_string line) 0
+                         (String.length line))
+                  end;
+                  Unix.close wr;
                   flush stdout; flush stderr;
                   Unix._exit code
-              | pid -> running := pid :: !running
+              | pid ->
+                  Unix.close wr;
+                  running := (pid, rd) :: !running
             done;
-            if !running <> [] then begin
-              reap ();
-              running := List.tl !running
-            end
+            if !running <> [] then reap ()
           done
         end
       in
@@ -688,6 +777,31 @@ let do_build_asm opts flags pos =
           "[timing] build-asm batch files=%d jobs=%d cache_hits=%d misses=%d failures=%d total=%.3fs\n%!"
           total_files jobs !hits !misses !failures
           (Unix.gettimeofday () -. t0);
+      if emit_obj flags && (!timing_mode || !fb_units > 0) then begin
+        let attempted = !direct_units + !fb_units in
+        let unit_rate =
+          if attempted = 0 then 0.0
+          else float_of_int !fb_units /. float_of_int attempted
+        in
+        let byte_rate =
+          if !attempted_src_bytes = 0 then 0.0
+          else
+            float_of_int !fb_src_bytes
+            /. float_of_int !attempted_src_bytes
+        in
+        Printf.eprintf
+          "[emit-obj] batch attempted=%d direct=%d fallback=%d fallback_unit_rate=%.4f fallback_src_bytes=%d attempted_src_bytes=%d fallback_byte_rate=%.4f cache_hits=%d\n%!"
+          attempted !direct_units !fb_units unit_rate !fb_src_bytes
+          !attempted_src_bytes byte_rate !hits;
+        let buckets =
+          Hashtbl.fold (fun k v acc -> (k, v) :: acc) fb_buckets []
+          |> List.sort (fun (_, a) (_, b) -> compare b a)
+        in
+        List.iter
+          (fun (bucket, n) ->
+             Printf.eprintf "[emit-obj] reject %d %s\n%!" n bucket)
+          buckets
+      end;
       if !failures > 0 then 1 else 0
 
 let do_build_js opts pos =

@@ -117,6 +117,8 @@ type state = {
   mutable fixups : fixup list;
   referenced : (string, unit) Hashtbl.t;
   mutable ref_order : string list;
+  mutable reject_bucket : string option;
+    (* set by encode_item for instruction rejects: encode/<shape> *)
 }
 
 let section_props = function
@@ -1177,6 +1179,8 @@ let encode_item st = function
   | Inst { mnem; prefix; ops; line } ->
       (try encode_inst st mnem prefix ops
        with Enc_fallback why ->
+         st.reject_bucket <-
+           Some ("encode/" ^ shape_of_inst mnem prefix ops);
          fail "line %d: %s (%s %s)" line why mnem
            (shape_of_inst mnem prefix ops))
 
@@ -1563,28 +1567,96 @@ let build_elf st =
   put_bytes 62 (imm_bytes 2 (Int64.of_int (sec_index ".shstrtab")));
   Bytes.to_string result
 
-let encode (items : item list) : (string, string) result =
+(* Structured reject for fallback bucket aggregation: stage is
+   parse/encode/internal, bucket is a bounded-cardinality key
+   (shape, mnemonic or directive -- never a label/immediate),
+   why is the human-readable detail.  Internal encoder bugs get
+   their own stage so acceptance can require that bucket to be
+   empty instead of hiding inside shape buckets. *)
+type reject = {
+  rj_stage : string;
+  rj_bucket : string;
+  rj_why : string;
+}
+
+let bucket_of_encode_why why =
+  let has_prefix p =
+    String.length why >= String.length p
+    && String.sub why 0 (String.length p) = p
+  in
+  if has_prefix "duplicate label" then "encode/duplicate_label"
+  else if has_prefix "unsupported section" then "encode/unsupported_section"
+  else if has_prefix "unsupported .type" then "encode/unsupported_type"
+  else if has_prefix "undefined local label" then
+    "encode/undefined_local_label"
+  else if has_prefix "cyclic .set" then "encode/cyclic_set_alias"
+  else if has_prefix "duplicate .set" then "encode/duplicate_set_alias"
+  else "encode/other"
+
+let bucket_of_parse_why why =
+  let strip_prefix p =
+    let n = String.length p in
+    if String.length why > n && String.sub why 0 n = p then
+      Some (String.sub why n (String.length why - n))
+    else None
+  in
+  match strip_prefix "unknown mnemonic " with
+  | Some m -> "parse/unknown_mnemonic/" ^ m
+  | None ->
+      (match strip_prefix "unknown directive " with
+       | Some d -> "parse/unknown_directive/" ^ d
+       | None ->
+           if strip_prefix "unknown operand" <> None then
+             "parse/unknown_operand"
+           else
+             "parse/"
+             ^ String.map (fun c -> if c = ' ' then '_' else c) why)
+
+let encode_classified (items : item list) : (string, reject) result =
+  let st =
+    { sections = Hashtbl.create 8; sec_order = []; cur = ".text";
+      cur_sec = None;
+      labels = Hashtbl.create 256; label_order = [];
+      globals = Hashtbl.create 64; types = Hashtbl.create 64;
+      aliases = Hashtbl.create 64; alias_order = [];
+      relocs = []; fixups = [];
+      referenced = Hashtbl.create 64; ref_order = [];
+      reject_bucket = None }
+  in
   try
-    let st =
-      { sections = Hashtbl.create 8; sec_order = []; cur = ".text";
-        cur_sec = None;
-        labels = Hashtbl.create 256; label_order = [];
-        globals = Hashtbl.create 64; types = Hashtbl.create 64;
-        aliases = Hashtbl.create 64; alias_order = [];
-        relocs = []; fixups = [];
-        referenced = Hashtbl.create 64; ref_order = [] }
-    in
     ignore (get_section st ".text");
     List.iter (encode_item st) items;
     Ok (build_elf st)
   with
-  | Enc_fallback why -> Error why
-  | exn -> Error ("encoder internal: " ^ Printexc.to_string exn)
+  | Enc_fallback why ->
+      let bucket =
+        match st.reject_bucket with
+        | Some b -> b
+        | None -> bucket_of_encode_why why
+      in
+      Error { rj_stage = "encode"; rj_bucket = bucket; rj_why = why }
+  | exn ->
+      Error
+        { rj_stage = "internal"; rj_bucket = "internal";
+          rj_why = "encoder internal: " ^ Printexc.to_string exn }
 
-let encode_string (src : string) : (string, string) result =
+let encode (items : item list) : (string, string) result =
+  match encode_classified items with
+  | Ok bytes -> Ok bytes
+  | Error rj -> Error rj.rj_why
+
+let encode_string_classified (src : string) : (string, reject) result =
   match parse src with
   | Error fb ->
       Error
-        (Printf.sprintf "parse fallback line %d: %s (%s)" fb.fb_line
-           fb.fb_why fb.fb_text)
-  | Ok items -> encode items
+        { rj_stage = "parse";
+          rj_bucket = bucket_of_parse_why fb.fb_why;
+          rj_why =
+            Printf.sprintf "parse fallback line %d: %s (%s)" fb.fb_line
+              fb.fb_why fb.fb_text }
+  | Ok items -> encode_classified items
+
+let encode_string (src : string) : (string, string) result =
+  match encode_string_classified src with
+  | Ok bytes -> Ok bytes
+  | Error rj -> Error rj.rj_why
