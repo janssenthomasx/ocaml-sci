@@ -863,37 +863,66 @@ let emit_op ctx dst op a b c target_ty =
 
 let arg_regs = [| "rdi"; "rsi"; "rdx"; "rcx"; "r8"; "r9" |]
 
-let emit_push_stack_args ctx args =
-  (* push stack arguments right-to-left so arg 7 lands at [rsp];
-     reverse once instead of List.nth per stack arg (O(arity^2)) *)
-  let extra = List.length args - 6 in
-  if extra > 0 then begin
-    let rec go k = function
-      | a :: rest when k > 0 ->
-          load_op ctx "rax" a.aval;
-          emit ctx "    push rax";
-          go (k - 1) rest
-      | _ -> ()
-    in
-    go extra (List.rev args)
-  end
+(* Single-walk call argument emission (compile perf): the old
+   shape walked args three times (two List.length, one List.iteri
+   with a fresh closure) plus a whole-list List.rev when arity
+   exceeded 6.  Pattern matching binds the register args with no
+   allocation; only the stack segment is reversed and counted in
+   one tail-recursive pass.  Emission order is exactly the legacy
+   one -- alignment pad, stack args right-to-left (arg 7 lands at
+   [rsp]), then register args a0..a5 -- so load_op side effects
+   (rax_cache hits, text-label numbering, slot warnings) fire in
+   the same sequence and output is byte-identical.  Returns the
+   post-call rsp cleanup in bytes (0 iff arity <= 6). *)
+let emit_call_args ctx args =
+  match args with
+  | [] -> 0
+  | [a0] -> load_op ctx "rdi" a0.aval; 0
+  | [a0; a1] ->
+      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval; 0
+  | [a0; a1; a2] ->
+      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval;
+      load_op ctx "rdx" a2.aval; 0
+  | [a0; a1; a2; a3] ->
+      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval;
+      load_op ctx "rdx" a2.aval; load_op ctx "rcx" a3.aval; 0
+  | [a0; a1; a2; a3; a4] ->
+      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval;
+      load_op ctx "rdx" a2.aval; load_op ctx "rcx" a3.aval;
+      load_op ctx "r8" a4.aval; 0
+  | [a0; a1; a2; a3; a4; a5] ->
+      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval;
+      load_op ctx "rdx" a2.aval; load_op ctx "rcx" a3.aval;
+      load_op ctx "r8" a4.aval; load_op ctx "r9" a5.aval; 0
+  | a0 :: a1 :: a2 :: a3 :: a4 :: a5 :: stack ->
+      let rec rev_count extra acc = function
+        | [] -> (extra, acc)
+        | a :: rest -> rev_count (extra + 1) (a :: acc) rest
+      in
+      let (extra, rev_stack) = rev_count 0 [] stack in
+      (* U0: SysV stack alignment for libc callees in dynamic
+         mode: odd stack-arg count needs an 8-byte pad below the
+         stack args.  Static output is unchanged. *)
+      let pad = if ctx.dynamic && extra mod 2 = 1 then 8 else 0 in
+      if pad > 0 then emit ctx "    sub rsp, 8";
+      let rec push = function
+        | [] -> ()
+        | a :: rest ->
+            load_op ctx "rax" a.aval;
+            emit ctx "    push rax";
+            push rest
+      in
+      push rev_stack;
+      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval;
+      load_op ctx "rdx" a2.aval; load_op ctx "rcx" a3.aval;
+      load_op ctx "r8" a4.aval; load_op ctx "r9" a5.aval;
+      8 * extra + pad
 
 let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty =
-  let n = List.length args in
-  let extra = max 0 (n - 6) in
-  (* U0: SysV stack alignment for libc callees in dynamic mode:
-     odd stack-arg count needs an 8-byte pad below the stack args.
-     Static output is unchanged. *)
-  let pad = if ctx.dynamic && extra mod 2 = 1 then 8 else 0 in
-  if pad > 0 then emit ctx "    sub rsp, 8";
-  emit_push_stack_args ctx args;
-  List.iteri
-    (fun i a ->
-       if i < 6 then load_op ctx arg_regs.(i) a.aval)
-    args;
+  let cleanup = emit_call_args ctx args in
   emit2 ctx "    call " (target_label);
-  if extra > 0 || pad > 0 then
-    emit_imm ctx "    add rsp, " (8 * extra + pad);
+  if cleanup > 0 then
+    emit_imm ctx "    add rsp, " cleanup;
   (match dst with
    | None -> ctx.rax_cache <- None
    | Some d ->
@@ -1616,18 +1645,11 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
          let (fallible, ret_ty, target_label) = callee_info func in
          emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty
      | Call_indirect { dst; fn; args; _ } ->
-         let n = List.length args in
-         let extra = max 0 (n - 6) in
-         let pad = if ctx.dynamic && extra mod 2 = 1 then 8 else 0 in
-         if pad > 0 then emit ctx "    sub rsp, 8";
-         emit_push_stack_args ctx args;
-         List.iteri
-           (fun i a -> if i < 6 then load_op ctx arg_regs.(i) a.aval)
-           args;
+         let cleanup = emit_call_args ctx args in
          load_op ctx "rax" fn;
          emit ctx "    call rax";
-         if extra > 0 || pad > 0 then
-           emit_imm ctx "    add rsp, " (8 * extra + pad);
+         if cleanup > 0 then
+           emit_imm ctx "    add rsp, " cleanup;
          (match dst with
           | Some d -> store_op ctx "rax" d
           | None -> ctx.rax_cache <- None)
