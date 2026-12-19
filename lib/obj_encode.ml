@@ -1461,32 +1461,13 @@ let build_elf st =
   List.iter (scan true) !fixup_relocs;
   List.iter (scan false) st.relocs;
   let needed_section_syms = !needed_section_syms in
-  let merge_relocs fx dr =
-    let rec go acc fx dr =
-      match (fx, dr) with
-      | [], [] -> List.rev acc
-      | [], d :: dr -> go (d :: acc) [] dr
-      | f :: fx, [] -> go (f :: acc) fx []
-      | ((fa, _, _) as f) :: fx', ((da, _, _) as d) :: dr' ->
-          if fa.roff <= da.roff then go (f :: acc) fx' dr
-          else go (d :: acc) fx dr'
-    in
-    go [] fx dr
-  in
-  Hashtbl.iter
-    (fun _name (fbucket, dbucket, _count) ->
-       (* fbucket was consed in ascending order: reverse it;
-          dbucket was consed from reverse-emission st.relocs
-          and is already ascending.  Merged result parks in
-          dbucket. *)
-       dbucket := merge_relocs (List.rev !fbucket) !dbucket;
-       fbucket := [])
-    relocs_by_sec_tbl;
-  let relocs_by_sec name =
-    match Hashtbl.find_opt relocs_by_sec_tbl name with
-    | Some (_f, rs, _count) -> !rs
-    | None -> []
-  in
+  (* No merged intermediate list: the two bucket streams are
+     merged at rela write time, straight into the output bytes
+     (compile perf).  fbucket was consed in ascending order so
+     it is descending and is reversed at write time; dbucket
+     was consed from reverse-emission st.relocs and is already
+     ascending.  Tie order (fixup before direct on equal roff,
+     via <=) is preserved in the write loop. *)
   let reloc_count_by_sec name =
     match Hashtbl.find_opt relocs_by_sec_tbl name with
     | Some (_f, _rs, count) -> !count
@@ -1497,7 +1478,7 @@ let build_elf st =
   List.iter
     (fun name ->
        final_names := name :: !final_names;
-       if relocs_by_sec name <> [] then
+       if reloc_count_by_sec name > 0 then
          final_names := (".rela" ^ name) :: !final_names)
     content_names;
   let final_names =
@@ -1585,22 +1566,23 @@ let build_elf st =
     @ List.map (mk_symbol 1) global_names
   in
   let first_global = 1 + n_local + n_section_syms in
-  let sym_index_tbl = Hashtbl.create 256 in
+  (* backfill the shared index cells carried by reloc entries:
+     walk symbols once probing key_cells directly (first-wins
+     via the -1 sentinel), instead of building a second
+     name->index table; then verify every cell was filled *)
   List.iteri
     (fun i s ->
        let k =
          if s.sym_info = 3 then "\x00sec:" ^ s.sym_name else s.sym_name
        in
-       if not (Hashtbl.mem sym_index_tbl k) then
-         Hashtbl.replace sym_index_tbl k i)
+       match Hashtbl.find_opt key_cells k with
+       | Some cell -> if !cell < 0 then cell := i
+       | None -> ())
     symbols;
-  (* backfill the shared index cells carried by reloc entries:
-     one hash probe per distinct key, none per relocation *)
   Hashtbl.iter
     (fun key cell ->
-       match Hashtbl.find_opt sym_index_tbl key with
-       | Some i -> cell := i
-       | None -> fail "internal: relocation symbol %s missing" key)
+       if !cell < 0 then
+         fail "internal: relocation symbol %s missing" key)
     key_cells;
   (* string tables *)
   let build_strtab iter_names =
@@ -1723,18 +1705,34 @@ let build_elf st =
            symbols
        else if name = ".strtab" then add_string strtab
        else if name = ".shstrtab" then add_string shstrtab
-       else if is_rela name then
-         List.iter
-           (fun (r, cell, add) ->
-              (* r_offset high half rides the zero fill (roff is
-                 a section offset, < 2^31); r_info split into
-                 type/sym halves avoids Int64 boxing per reloc *)
-              Bytes.set_int32_le out !cur (Int32.of_int r.roff);
-              Bytes.set_int32_le out (!cur + 8) (Int32.of_int r.rtype);
-              Bytes.set_int32_le out (!cur + 12) (Int32.of_int !cell);
-              Bytes.set_int64_le out (!cur + 16) add;
-              cur := !cur + 24)
-           (relocs_by_sec (rela_target name))
+       else if is_rela name then begin
+         let write_entry (r, cell, add) =
+           (* r_offset high half rides the zero fill (roff is
+              a section offset, < 2^31); r_info split into
+              type/sym halves avoids Int64 boxing per reloc *)
+           Bytes.set_int32_le out !cur (Int32.of_int r.roff);
+           Bytes.set_int32_le out (!cur + 8) (Int32.of_int r.rtype);
+           Bytes.set_int32_le out (!cur + 12) (Int32.of_int !cell);
+           Bytes.set_int64_le out (!cur + 16) add;
+           cur := !cur + 24
+         in
+         match Hashtbl.find_opt relocs_by_sec_tbl (rela_target name) with
+         | None -> ()
+         | Some (fbucket, dbucket, _count) ->
+             let rec go fx dr =
+               match (fx, dr) with
+               | [], [] -> ()
+               | [], d :: dr -> write_entry d; go [] dr
+               | f :: fx, [] -> write_entry f; go fx []
+               | ((fa, _, _) as f) :: fx', ((da, _, _) as d) :: dr' ->
+                   if fa.roff <= da.roff then begin
+                     write_entry f; go fx' dr
+                   end else begin
+                     write_entry d; go fx dr'
+                   end
+             in
+             go (List.rev !fbucket) !dbucket
+       end
        else if type_of name <> 8 (* not NOBITS *) then
          add_buffer (get_section st name).sbuf)
     final_names;
