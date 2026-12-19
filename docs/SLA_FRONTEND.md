@@ -349,8 +349,12 @@ constructs or unresolved imports, 0 test-fail.
   elements.
 - Home layout: a 24-byte triple (buffer ptr, len, cap) in a
   `stack_alloc` home, elements in a heap `alloc` buffer.
-  `Vec::new()` (element type from the expected type;
-  unannotated `Vec::new()` is a loud inference error),
+  `Vec::new()` (element type from the expected type, or
+  inferred from later `push`es and element uses in the same
+  scope — unit21 d23: an unannotated `Vec::new()` stays a
+  placeholder until a push or use pins the element type,
+  conflicting push widths are a loud type error, and a
+  never-pinned placeholder is still a loud inference error),
   `push` (grow to `max(4, 2*cap)`, element deep-copied in),
   `pop().unwrap()` (fused: empty pops trap `panic(17)`,
   mirroring the referee's `Option::unwrap` lowering; a bare
