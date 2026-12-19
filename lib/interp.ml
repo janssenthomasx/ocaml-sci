@@ -68,6 +68,8 @@ type http_server_obj = {
   mutable hs_fd : Unix.file_descr option;
   mutable hs_max_body : int64;
   mutable hs_stopped : bool;
+  (* keep-alive pool: (fd, pipelined leftover bytes) *)
+  mutable hs_pool : (Unix.file_descr * string) list;
 }
 
 type http_sreq = {
@@ -77,6 +79,10 @@ type http_sreq = {
   hsq_target : string;
   hsq_headers : (string * string) list;
   hsq_body : string;
+  mutable hsq_keep : bool;
+  mutable hsq_done : bool;
+  hsq_leftover : string;
+  hsq_srv : http_server_obj option;
 }
 
 type http_sresp = {
@@ -88,6 +94,8 @@ type http_sresp = {
   mutable hsr_ended : bool;
   mutable hsr_ct : string option;
   mutable hsr_headers : (string * string) list;
+  hsr_req : http_sreq option;
+  mutable hsr_keep : bool;
 }
 
 type fs_meta = {
@@ -6361,9 +6369,10 @@ let ws_plain_transport fd =
     wt_fd = Some fd;
     wt_pending = (fun () -> false) }
 
-let http_read_until_headers fd =
+let http_read_until_headers ?(initial = "") fd =
   let buf = Buffer.create 8192 in
-  let acc = ref "" in
+  Buffer.add_string buf initial;
+  let acc = ref initial in
   let hdr_end = ref (-1) in
   while !hdr_end < 0 do
     let chunk = http_recv_chunk fd in
@@ -6400,6 +6409,37 @@ let http_lookup_header headers name =
         if String.lowercase_ascii k = lname then Some v else go rest
   in
   go headers
+
+let http_keep_alive version headers chunked =
+  if chunked then false
+  else
+    let toks =
+      match http_lookup_header headers "connection" with
+      | Some v ->
+          List.map (fun t -> String.lowercase_ascii (trim_ws_t t))
+            (String.split_on_char ',' v)
+      | None -> []
+    in
+    if List.mem "close" toks then false
+    else if version = "HTTP/1.1" then true
+    else if version = "HTTP/1.0" then List.mem "keep-alive" toks
+    else false
+
+let http_conn_header keep =
+  if keep then "Connection: keep-alive\r\n" else "Connection: close\r\n"
+
+(* finish a framed response: keep-alive leaves fd open for
+   req_free to pool it; otherwise close now (existing programs
+   that never req_free still see EOF). *)
+let http_resp_finish r =
+  r.hsr_ended <- true;
+  (match r.hsr_req with
+   | Some q -> q.hsq_done <- true; if not r.hsr_keep then q.hsq_keep <- false
+   | None -> ());
+  if not r.hsr_keep then begin
+    (try Unix.shutdown r.hsr_fd Unix.SHUTDOWN_ALL with _ -> ());
+    (try Unix.close r.hsr_fd with _ -> ())
+  end
 
 let http_chunked_decode s start =
   let n = String.length s in
@@ -30649,7 +30689,7 @@ and call_builtin it name args =
       else begin
       let h = !(it.next_handle) in
       incr it.next_handle;
-      Hashtbl.replace it.http_servers h { hs_fd = None; hs_max_body = 2097152L; hs_stopped = false };
+      Hashtbl.replace it.http_servers h { hs_fd = None; hs_max_body = 2097152L; hs_stopped = false; hs_pool = [] };
       mem_store it (need 0) U64 (VInt (Int64.of_int h));
       VInt 0L
       end
@@ -30692,63 +30732,138 @@ and call_builtin it name args =
            (match srv.hs_fd with
             | None -> if v2 then VInt 5L else VInt 2L
             | Some lfd ->
-                let ready =
-                  if not v2 then true
+                let wait_s =
+                  if not v2 then -1.0
+                  else if name = "sa_http_server_try_ready_v2" then 0.0
+                  else float_of_int timeout_ms /. 1000.0
+                in
+                let rec attempt () =
+                  let pool_fds = List.map fst srv.hs_pool in
+                  let buffered =
+                    List.exists (fun (_, l) -> l <> "") srv.hs_pool in
+                  let ready_fds =
+                    if buffered then pool_fds
+                    else
+                      (try
+                         let (r, _, _) =
+                           Unix.select (lfd :: pool_fds) [] [] wait_s in
+                         r
+                       with _ -> [])
+                  in
+                  if ready_fds = [] then `Timeout
                   else
-                    let wait_s =
-                      if name = "sa_http_server_try_ready_v2" then 0.0
-                      else float_of_int timeout_ms /. 1000.0
+                    let pooled =
+                      List.find_opt
+                        (fun (fd, l) -> l <> "" || List.mem fd ready_fds)
+                        srv.hs_pool
                     in
                     (try
-                       let (r, _, _) = Unix.select [ lfd ] [] [] wait_s in
-                       r <> []
-                     with _ -> false)
+                       let (fd, initial) =
+                         match pooled with
+                         | Some (pfd, left) ->
+                             srv.hs_pool <-
+                               List.filter (fun (f, _) -> f != pfd)
+                                 srv.hs_pool;
+                             (pfd, left)
+                         | None ->
+                             let (afd, _) = Unix.accept lfd in
+                             (afd, "")
+                       in
+                       let (all, body_off) =
+                         http_read_until_headers ~initial fd in
+                       let hdr_text = String.sub all 0 (body_off - 4) in
+                       let lines = String.split_on_char '\n' hdr_text in
+                       let req_line =
+                         match lines with [] -> "" | x :: _ -> x in
+                       let parts =
+                         List.filter (fun x -> x <> "")
+                           (String.split_on_char ' '
+                              (trim_ws_t req_line))
+                       in
+                       let method_ =
+                         match parts with m :: _ -> m | [] -> "" in
+                       let target =
+                         match parts with _ :: t :: _ -> t | _ -> "/" in
+                       let version =
+                         match parts with
+                         | _ :: _ :: v :: _ ->
+                             let v = trim_ws_t v in
+                             if String.length v > 0
+                                && v.[String.length v - 1] = '\r'
+                             then String.sub v 0 (String.length v - 1)
+                             else v
+                         | _ -> "" in
+                       let path =
+                         match String.index_opt target '?' with
+                         | Some qi -> String.sub target 0 qi
+                         | None -> target
+                       in
+                       let hdrs = http_header_list hdr_text in
+                       let chunked =
+                         match http_lookup_header hdrs
+                                 "transfer-encoding" with
+                         | Some v ->
+                             String.contains
+                               (String.lowercase_ascii v) 'c'
+                         | None -> false
+                       in
+                       let clen =
+                         match http_lookup_header hdrs "content-length" with
+                         | Some v ->
+                             (try int_of_string (trim_ws_t v)
+                              with _ -> 0)
+                         | None -> 0
+                       in
+                       let (body, leftover) =
+                         if chunked then
+                           (http_read_body fd all body_off 0 true, "")
+                         else if clen > 0 then begin
+                           let b =
+                             http_read_body fd all body_off clen false in
+                           (* http_read_body may over-read pipelined
+                              bytes into its accumulator; recompute
+                              leftover from the initial buffer only
+                              when it already held the whole body *)
+                           let left =
+                             if String.length all >= body_off + clen
+                             then String.sub all (body_off + clen)
+                                    (String.length all - body_off - clen)
+                             else ""
+                           in
+                           (b, left)
+                         end else
+                           ("",
+                            if String.length all > body_off
+                            then String.sub all body_off
+                                   (String.length all - body_off)
+                            else "")
+                       in
+                       let keep =
+                         http_keep_alive version hdrs chunked in
+                       let rh = !(it.next_handle) in
+                       incr it.next_handle;
+                       Hashtbl.replace it.http_sreqs rh
+                         { hsq_fd = fd; hsq_method = method_;
+                           hsq_path = path; hsq_target = target;
+                           hsq_headers = hdrs; hsq_body = body;
+                           hsq_keep = keep; hsq_done = false;
+                           hsq_leftover = leftover;
+                           hsq_srv = Some srv };
+                       mem_store it out_arg U64
+                         (VInt (Int64.of_int rh));
+                       `Ok (VInt 0L)
+                     with _ ->
+                       (* dead pooled connection: reap and retry
+                          within the same accept call *)
+                       if pooled <> None then attempt ()
+                       else `Ok (if v2 then VInt 6L else VInt 2L))
                 in
-                if not ready then
-                  if name = "sa_http_server_try_ready_v2" || timeout_ms = 0
-                  then VInt 1L else VInt 3L
-                else
-                (try
-                   let (fd, _) = Unix.accept lfd in
-                   let (all, body_off) = http_read_until_headers fd in
-                   let hdr_text = String.sub all 0 (body_off - 4) in
-                   let lines = String.split_on_char '\n' hdr_text in
-                   let req_line = match lines with [] -> "" | x :: _ -> x in
-                   let parts =
-                     List.filter (fun x -> x <> "")
-                       (String.split_on_char ' ' (trim_ws_t req_line))
-                   in
-                   let method_ = match parts with m :: _ -> m | [] -> "" in
-                   let target = match parts with _ :: t :: _ -> t | _ -> "/" in
-                   let path =
-                     match String.index_opt target '?' with
-                     | Some qi -> String.sub target 0 qi
-                     | None -> target
-                   in
-                   let hdrs = http_header_list hdr_text in
-                   let chunked =
-                     match http_lookup_header hdrs "transfer-encoding" with
-                     | Some v -> String.contains (String.lowercase_ascii v) 'c'
-                     | None -> false
-                   in
-                   let clen =
-                     match http_lookup_header hdrs "content-length" with
-                     | Some v -> (try int_of_string (trim_ws_t v) with _ -> 0)
-                     | None -> 0
-                   in
-                   let body =
-                     if chunked then http_read_body fd all body_off 0 true
-                     else if clen > 0 then http_read_body fd all body_off clen false
-                     else ""
-                   in
-                   let rh = !(it.next_handle) in
-                   incr it.next_handle;
-                   Hashtbl.replace it.http_sreqs rh
-                     { hsq_fd = fd; hsq_method = method_; hsq_path = path; hsq_target = target;
-                       hsq_headers = hdrs; hsq_body = body };
-                   mem_store it out_arg U64 (VInt (Int64.of_int rh));
-                   VInt 0L
-                 with _ -> if v2 then VInt 6L else VInt 2L)))
+                (match attempt () with
+                 | `Ok v -> v
+                 | `Timeout ->
+                     if name = "sa_http_server_try_ready_v2"
+                        || timeout_ms = 0
+                     then VInt 1L else VInt 3L)))
       end
   | "sa_http_server_req_get_method" ->
       let h = Int64.to_int (to_int64 (need 0)) in
@@ -30811,9 +30926,23 @@ and call_builtin it name args =
            VInt 0L)
   | "sa_http_server_req_free" | "sa_http_server_req_free_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
-      if Hashtbl.mem it.http_sreqs h then begin
-        Hashtbl.remove it.http_sreqs h; VInt 0L
-      end else if name = "sa_http_server_req_free_v2" then VInt 5L else VInt 2L
+      (match Hashtbl.find_opt it.http_sreqs h with
+       | Some q ->
+           Hashtbl.remove it.http_sreqs h;
+           if q.hsq_done && q.hsq_keep then
+             (match q.hsq_srv with
+              | Some srv ->
+                  if List.length srv.hs_pool < 16 then
+                    srv.hs_pool <-
+                      srv.hs_pool @ [ (q.hsq_fd, q.hsq_leftover) ]
+                  else (try Unix.close q.hsq_fd with _ -> ())
+              | None -> (try Unix.close q.hsq_fd with _ -> ()))
+           else if not q.hsq_done then
+             (try Unix.close q.hsq_fd with _ -> ());
+           VInt 0L
+       | None ->
+           if name = "sa_http_server_req_free_v2" then VInt 5L
+           else VInt 2L)
   | "sa_http_server_resp_stream_new" | "sa_http_server_resp_stream_new_v2" ->
       let h = Int64.to_int (to_int64 (need 0)) in
       let status = Int64.to_int (to_int64 (need 1)) in
@@ -30830,7 +30959,7 @@ and call_builtin it name args =
            Hashtbl.replace it.http_sresps rh
              { hsr_fd = r.hsq_fd; hsr_status = status; hsr_chunked = true;
                hsr_sent = false; hsr_buf = ""; hsr_ended = false; hsr_ct = None;
-               hsr_headers = [] };
+               hsr_headers = []; hsr_req = Some r; hsr_keep = r.hsq_keep };
            mem_store it (need 2) U64 (VInt (Int64.of_int rh));
            VInt 0L)
       end
@@ -30850,7 +30979,7 @@ and call_builtin it name args =
            Hashtbl.replace it.http_sresps rh
              { hsr_fd = r.hsq_fd; hsr_status = status; hsr_chunked = false;
                hsr_sent = false; hsr_buf = ""; hsr_ended = false; hsr_ct = None;
-               hsr_headers = [] };
+               hsr_headers = []; hsr_req = Some r; hsr_keep = r.hsq_keep };
            mem_store it (need 2) U64 (VInt (Int64.of_int rh));
            VInt 0L)
       end
@@ -30915,12 +31044,11 @@ and call_builtin it name args =
                 in
                 http_send_all r.hsr_fd
                   (Printf.sprintf
-                     "HTTP/1.1 %d %s\r\n%sContent-Length: %Ld\r\nConnection: close\r\n\r\n"
-                     r.hsr_status (http_reason r.hsr_status) ct_line clen);
+                     "HTTP/1.1 %d %s\r\n%sContent-Length: %Ld\r\n%s\r\n"
+                     r.hsr_status (http_reason r.hsr_status) ct_line clen
+                     (http_conn_header r.hsr_keep));
                 r.hsr_sent <- true;
-                r.hsr_ended <- true;
-                (try Unix.shutdown r.hsr_fd Unix.SHUTDOWN_ALL with _ -> ());
-                (try Unix.close r.hsr_fd with _ -> ());
+                http_resp_finish r;
                 VInt 0L
               with _ -> VInt 6L))
   | "sa_http_server_resp_set_content_type" ->
@@ -30968,9 +31096,11 @@ and call_builtin it name args =
                   let te_line =
                     if r.hsr_chunked then "Transfer-Encoding: chunked\r\n" else ""
                   in
+                  if not r.hsr_chunked then r.hsr_keep <- false;
                   http_send_all r.hsr_fd
-                    (Printf.sprintf "HTTP/1.1 %d %s\r\n%s%sConnection: close\r\n\r\n"
-                       r.hsr_status (http_reason r.hsr_status) ct_line te_line);
+                    (Printf.sprintf "HTTP/1.1 %d %s\r\n%s%s%s\r\n"
+                       r.hsr_status (http_reason r.hsr_status) ct_line te_line
+                       (http_conn_header r.hsr_keep));
                   r.hsr_sent <- true
                 end;
                 if r.hsr_chunked && r.hsr_buf <> "" then begin
@@ -31004,8 +31134,9 @@ and call_builtin it name args =
                     else Printf.sprintf "Content-Length: %d\r\n" (String.length r.hsr_buf)
                   in
                   http_send_all r.hsr_fd
-                    (Printf.sprintf "HTTP/1.1 %d %s\r\n%s%sConnection: close\r\n\r\n"
-                       r.hsr_status (http_reason r.hsr_status) ct_line te_line);
+                    (Printf.sprintf "HTTP/1.1 %d %s\r\n%s%s%s\r\n"
+                       r.hsr_status (http_reason r.hsr_status) ct_line te_line
+                       (http_conn_header r.hsr_keep));
                   r.hsr_sent <- true
                 end;
                 if r.hsr_chunked then begin
@@ -31016,9 +31147,7 @@ and call_builtin it name args =
                 end
                 else if r.hsr_buf <> "" then
                   http_send_all r.hsr_fd r.hsr_buf;
-                r.hsr_ended <- true;
-                (try Unix.shutdown r.hsr_fd Unix.SHUTDOWN_ALL with _ -> ());
-                (try Unix.close r.hsr_fd with _ -> ());
+                http_resp_finish r;
                 VInt 0L
               with _ -> VInt 2L)
            end)
@@ -31032,10 +31161,9 @@ and call_builtin it name args =
        | Some r ->
            if r.hsr_ended then VInt 2L
            else begin
-             r.hsr_ended <- true;
              r.hsr_buf <- "";
-             (try Unix.shutdown r.hsr_fd Unix.SHUTDOWN_ALL with _ -> ());
-             (try Unix.close r.hsr_fd with _ -> ());
+             r.hsr_keep <- false;
+             http_resp_finish r;
              VInt 0L
            end)
   | "sa_http_server_resp_send" | "sa_http_server_resp_send_v2" ->
@@ -31058,12 +31186,11 @@ and call_builtin it name args =
                          r.hsr_headers)
                 in
                 http_send_all r.hsr_fd
-                  (Printf.sprintf "HTTP/1.1 %d %s\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n"
-                     r.hsr_status (http_reason r.hsr_status) ct_line (String.length body));
+                  (Printf.sprintf "HTTP/1.1 %d %s\r\n%sContent-Length: %d\r\n%s\r\n"
+                     r.hsr_status (http_reason r.hsr_status) ct_line
+                     (String.length body) (http_conn_header r.hsr_keep));
                 http_send_all r.hsr_fd body;
-                r.hsr_ended <- true;
-                (try Unix.shutdown r.hsr_fd Unix.SHUTDOWN_ALL with _ -> ());
-                (try Unix.close r.hsr_fd with _ -> ());
+                http_resp_finish r;
                 VInt 0L
               with _ -> VInt 2L)
            end)
@@ -31088,6 +31215,9 @@ and call_builtin it name args =
        | None -> if name = "sa_http_server_free_v2" then VInt 5L else VInt 2L
        | Some srv ->
            Hashtbl.remove it.http_servers h;
+           List.iter (fun (fd, _) ->
+             try Unix.close fd with _ -> ()) srv.hs_pool;
+           srv.hs_pool <- [];
            (match srv.hs_fd with
             | Some fd -> (try Unix.close fd with _ -> ()); VInt 0L
             | None -> VInt 0L))
@@ -31163,7 +31293,9 @@ and call_builtin it name args =
                      incr it.next_handle;
                      Hashtbl.replace it.http_sreqs rh
                        { hsq_fd = fd; hsq_method = method_; hsq_path = path;
-                         hsq_target = target; hsq_headers = hdrs; hsq_body = body };
+                         hsq_target = target; hsq_headers = hdrs; hsq_body = body;
+                         hsq_keep = false; hsq_done = false;
+                         hsq_leftover = ""; hsq_srv = None };
                      served := Int64.succ !served;
                      ignore (call_by_name it fname
                                [ VInt (Int64.of_int rh); need 3 ])
@@ -31227,8 +31359,9 @@ and call_builtin it name args =
                     in
                     http_send_all r.hsr_fd
                       (Printf.sprintf
-                         "HTTP/1.1 %d %s\r\n%sContent-Length: %Ld\r\nConnection: close\r\n\r\n"
-                         r.hsr_status (http_reason r.hsr_status) ct_line count);
+                         "HTTP/1.1 %d %s\r\n%sContent-Length: %Ld\r\n%s\r\n"
+                         r.hsr_status (http_reason r.hsr_status) ct_line count
+                         (http_conn_header r.hsr_keep));
                     r.hsr_sent <- true;
                     let remaining = ref count in
                     let sent = ref 0L in
@@ -31246,9 +31379,8 @@ and call_builtin it name args =
                       end
                     done;
                     mem_store it (need 5) U64 (VInt !sent);
-                    r.hsr_ended <- true;
-                    (try Unix.shutdown r.hsr_fd Unix.SHUTDOWN_ALL with _ -> ());
-                    (try Unix.close r.hsr_fd with _ -> ());
+                    if !sent <> count then r.hsr_keep <- false;
+                    http_resp_finish r;
                     if !sent <> count then VInt 6L else VInt 0L
                   with _ -> VInt 6L))
       end

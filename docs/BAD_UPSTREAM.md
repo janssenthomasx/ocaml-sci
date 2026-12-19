@@ -35,7 +35,15 @@ fake-complete one. If nothing has been flushed yet, answer
 502/504 instead of aborting. Invalid handle: v1 `2`, v2 `5`;
 already ended: `2`.
 
-Keepalive reframing (g_keepalive second response on one
-downstream connection) is not yet implemented: responses still
-carry Connection: close and accept is one request per
-connection. Tracked as the next server-side unit.
+Keepalive (g_keepalive): HTTP/1.1 defaults to keep-alive
+unless Connection: close; HTTP/1.0 only with
+Connection: keep-alive; chunked request bodies force close.
+Framed responses (resp_send, send_head, send_file full,
+chunked stream_end) carry Connection: keep-alive and leave
+the fd open; req_free pools the connection (cap 16) and the
+next accept polls pool + listener, so a second request on
+the same downstream connection gets a second response.
+Close-negotiated responses close immediately as before.
+Raw stream flush without framing and stream_abort always
+close. Interp retains pipelined leftover bytes; ASM
+sequential reuse only (pipelined over-read forces close).
