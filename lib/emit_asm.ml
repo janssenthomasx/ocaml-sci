@@ -1127,7 +1127,14 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      and not a param -> Release frees; borrow/scalar/stack/assign
      results stay no-op (leak but safe).  arena_alloc roots are
      excluded: ownership already transferred to the arena/GC, so
-     !p on them is a machine no-op and never recycles the block. *)
+     !p on them is a machine no-op and never recycles the block.
+     Home-slot extension (relay 66416): a load from a non-escaping
+     home slot that only ever stores alloc roots (or 0) inherits
+     the provenance, so a Vec buffer dropped through its home
+     slot really frees; see Release_prov for the exact rules.
+     Constprop preserves Alloc/Load/Store shapes and never
+     substitutes a pointer register, so the post-constprop body
+     is the right input here. *)
   let decr tbl r =
     match Hashtbl.find_opt tbl r with
     | Some c -> decr c
@@ -1147,6 +1154,12 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
              | Some c when !c = 1 -> Hashtbl.replace alloc_roots dst ()
              | _ -> ())
           dsts;
+        Release_prov.extend
+          ~single:(fun r ->
+            match Hashtbl.find_opt defs r with
+            | Some c -> !c = 1
+            | None -> false)
+          ~roots:alloc_roots insts lo hi;
         (fun r -> Hashtbl.mem alloc_roots r)
   in
   let ctx =

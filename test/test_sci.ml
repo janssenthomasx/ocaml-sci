@@ -18622,6 +18622,180 @@ let test_f4_bump_recycling () =
    with e -> report "f4 bump recycling asm" false (Printexc.to_string e))
 
 
+(* F4 home-slot provenance (relay 66416): a Vec buffer stored into
+   a non-escaping home slot and later loaded back must really free
+   on Release; before the extension the loaded release was a
+   no-op and the buffer leaked (panic 8811).  Churn allocates
+   6000 x 64KiB through the home slot, exceeding the 256MiB arena
+   if the loaded release does not recycle.  Negative cases: a
+   slot that also stores a borrowed alias, and a home that
+   escapes to a callee which overwrites the slot, must both keep
+   the loaded release a no-op (the still-live keep block and its
+   contents survive). *)
+let test_f4_home_slot_recycling () =
+  let asm_run name src =
+    (try
+       let m = Compile.load_source ~filename:"<test>" src in
+       ignore (Compile.verify m);
+       let dir =
+         let b = Filename.temp_file "f4home" "" in
+         (try Sys.remove b with _ -> ());
+         Unix.mkdir b 0o755;
+         b
+       in
+       let spath = Filename.concat dir "h.s" in
+       let opath = Filename.concat dir "h.o" in
+       let bpath = Filename.concat dir "h" in
+       let outpath = Filename.concat dir "out" in
+       let oc = open_out spath in
+       output_string oc (Emit_asm.emit_asm m);
+       close_out oc;
+       let build =
+         Sys.command
+           (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s"
+              opath spath bpath opath bpath outpath)
+       in
+       let out =
+         try
+           let ic = open_in outpath in
+           let s = really_input_string ic (in_channel_length ic) in
+           close_in ic; s
+         with _ -> ""
+       in
+       report name (build = 0 && out = "ok\n")
+         (Printf.sprintf "code=%d out=[%s]" build out)
+     with e -> report name false (Printexc.to_string e))
+  in
+  let churn =
+    prelude
+    ^ String.concat "\n"
+        [ "@ffi_wrapper main() -> i32:";
+          "L_ENTRY:";
+          "    slot = stack_alloc 16";
+          "    home = stack_alloc 24";
+          "    store slot+0, 0 as u64";
+          "    store slot+8, 0 as u64";
+          "    store home+0, 0 as ptr";
+          "    store home+8, 0 as u64";
+          "    jmp L_H";
+          "L_H:";
+          "    i = load slot+0 as u64";
+          "    done = uge i, 6000";
+          "    br done -> L_M, L_B";
+          "L_B:";
+          "    buf = alloc 65536";
+          "    store buf+0, i as u64";
+          "    store home+0, buf as ptr";
+          "    old = load home+0 as ptr";
+          "    v = load old+0 as u64";
+          "    ok = eq v, i";
+          "    cnt = load slot+8 as u64";
+          "    cnt2 = add cnt, ok";
+          "    store slot+8, cnt2 as u64";
+          "    !old";
+          "    i2 = add i, 1";
+          "    store slot+0, i2 as u64";
+          "    !v";
+          "    !ok";
+          "    !cnt";
+          "    !cnt2";
+          "    !i2";
+          "    !i";
+          "    !done";
+          "    jmp L_H";
+          "L_M:";
+          "    !i";
+          "    !done";
+          "    cnt5 = load slot+8 as u64";
+          "    ok2 = eq cnt5, 6000";
+          "    !cnt5";
+          "    br ok2 -> L_OK, L_ERR";
+          "L_OK:";
+          "    !ok2";
+          "    call @sa_print_bytes(&OK_MSG, 3)";
+          "    return 0";
+          "L_ERR:";
+          "    !ok2";
+          "    call @sa_print_bytes(&ERR_MSG, 4)";
+          "    return 1";
+          "" ]
+  in
+  expect_run "f4 home slot recycling interp" churn 0 "ok\n";
+  asm_run "f4 home slot recycling asm" churn;
+  let mixed =
+    prelude
+    ^ String.concat "\n"
+        [ "@ffi_wrapper main() -> i32:";
+          "L_ENTRY:";
+          "    home = stack_alloc 24";
+          "    keep = alloc 64";
+          "    store keep+0, 777 as u64";
+          "    buf = alloc 64";
+          "    store home+0, buf as ptr";
+          "    alias = &keep";
+          "    store home+0, alias as ptr";
+          "    old = load home+0 as ptr";
+          "    !old";
+          "    v = load keep+0 as u64";
+          "    ok = eq v, 777";
+          "    !v";
+          "    !alias";
+          "    !buf";
+          "    !keep";
+          "    !home";
+          "    br ok -> L_OK, L_ERR";
+          "L_OK:";
+          "    !ok";
+          "    call @sa_print_bytes(&OK_MSG, 3)";
+          "    return 0";
+          "L_ERR:";
+          "    !ok";
+          "    call @sa_print_bytes(&ERR_MSG, 4)";
+          "    return 1";
+          "" ]
+  in
+  expect_run "f4 home slot mixed store interp" mixed 0 "ok\n";
+  asm_run "f4 home slot mixed store asm" mixed;
+  let escaped =
+    prelude
+    ^ String.concat "\n"
+        [ "@poke(p: ptr, v: ptr) -> void:";
+          "L_E:";
+          "    store p+0, v as ptr";
+          "    return";
+          "@ffi_wrapper main() -> i32:";
+          "L_ENTRY:";
+          "    home = stack_alloc 24";
+          "    keep = alloc 64";
+          "    store keep+0, 777 as u64";
+          "    buf = alloc 64";
+          "    store home+0, buf as ptr";
+          "    kb = &keep";
+          "    call @poke(&home, kb)";
+          "    old = load home+0 as ptr";
+          "    !old";
+          "    v = load keep+0 as u64";
+          "    ok = eq v, 777";
+          "    !v";
+          "    !kb";
+          "    !buf";
+          "    !keep";
+          "    !home";
+          "    br ok -> L_OK, L_ERR";
+          "L_OK:";
+          "    !ok";
+          "    call @sa_print_bytes(&OK_MSG, 3)";
+          "    return 0";
+          "L_ERR:";
+          "    !ok";
+          "    call @sa_print_bytes(&ERR_MSG, 4)";
+          "    return 1";
+          "" ]
+  in
+  expect_run "f4 home slot escaped home interp" escaped 0 "ok\n";
+  asm_run "f4 home slot escaped home asm" escaped
+
+
 (* pf buffer family (quic/dtls/tls/http2/ws/ssh JSON buffers):
    descriptor + data move from raw bump to the core allocator and
    buffer_free really releases both blocks.  ASM churn exceeds the
@@ -33151,6 +33325,7 @@ let () =
   test_tls_shaped_timeout ();
   test_tls_shaped_mtls ();
   test_f4_bump_recycling ();
+  test_f4_home_slot_recycling ();
   test_pf_buffer_recycling ();
   test_net_addr_list_recycling ();
   test_json_buffer_writer_recycling ();

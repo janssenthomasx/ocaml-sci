@@ -13378,7 +13378,8 @@ and exec_body it fsig args =
       (match v with VFallible _ -> v | _ -> VFallible (0L, v))
     else v
   in
-  (* F4 Release provenance, mirrors ASM: defined once by heap Alloc *)
+  (* F4 Release provenance, mirrors ASM: defined once by heap Alloc,
+     plus the home-slot load extension (relay 66416, Release_prov) *)
   let alloc_roots : (string, unit) Hashtbl.t = Hashtbl.create 16 in
   begin
     let defs : (string, int) Hashtbl.t = Hashtbl.create 32 in
@@ -13407,7 +13408,10 @@ and exec_body it fsig args =
         when Hashtbl.find_opt defs dst = Some 1 ->
           Hashtbl.replace alloc_roots dst ()
       | _ -> ()
-    done
+    done;
+    Release_prov.extend
+      ~single:(fun r -> Hashtbl.find_opt defs r = Some 1)
+      ~roots:alloc_roots m.insts lo hi
   end;
   let pc = ref lo in
   let finished = ref None in
