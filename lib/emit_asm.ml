@@ -101657,7 +101657,7 @@ sa_std_tls_server_accept:
     je .Lsw_ac_alert40
     mov rdi, [rbp+304]
     mov rsi, [rbp+312]
-    mov edx, 30
+    mov edx, 29
     call .Lsw_find16
     test eax, eax
     jz .Lsw_ac_alert40
