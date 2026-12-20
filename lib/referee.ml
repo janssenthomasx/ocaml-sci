@@ -890,7 +890,7 @@ let early_leak_check st fctx inst src_id =
 let process_inst st fctx idx =
   let inst = fctx.module_.insts.(idx) in
   match inst.body with
-  | Alloc { dst; stack; arena; size = _ } ->
+  | Alloc { dst; stack; arena; _ } ->
       ignore
         (bind st fctx inst (rid fctx inst dst) Cap.mask_active
            ~stack ~arena
@@ -1592,7 +1592,7 @@ let collect_setup m fsig lo hi =
            if !first_fallthrough = None then
              first_fallthrough := Some i);
     match body with
-    | Alloc { dst; size; stack = _; arena = _ } -> add dst; add_value size
+    | Alloc { dst; size; _ } -> add dst; add_value size
     | Load { dst; base; _ } -> add dst; add_base base
     | Store { base; value; _ } -> add_base base; add_value value
     | Atomic_load { dst; base; _ } -> add dst; add_base base

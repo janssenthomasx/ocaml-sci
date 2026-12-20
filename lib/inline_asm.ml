@@ -693,8 +693,8 @@ let expand_function plan (caller : func_sig) =
                | Transfer { container; value_reg } ->
                    Some (Transfer { container = rn container;
                                     value_reg = rn value_reg })
-               | Alloc { dst; size; stack; arena } ->
-                   Some (Alloc { dst = rn dst; size = rv size; stack; arena })
+               | Alloc { dst; size; stack; arena; nozero } ->
+                   Some (Alloc { dst = rn dst; size = rv size; stack; arena; nozero })
                | Call { dst; func; args } ->
                    let renamed_args =
                      List.map

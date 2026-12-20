@@ -1479,10 +1479,10 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     in
     if not fused then begin
     (match inst.body with
-     | Alloc { dst; size; stack = false; arena = _ } ->
+     | Alloc { dst; size; stack = false; arena = _; nozero } ->
          (* F4 core allocator: 16B header, [ptr-8]=req size *)
          load_op ctx "rdi" size;
-         emit ctx (if ctx.object_mode then "    call sa_heap_alloc" else "    call .Lsa_heap_alloc");
+         emit ctx (if nozero then (if ctx.object_mode then "    call sa_heap_alloc_nozero" else "    call .Lsa_heap_alloc_nozero") else if ctx.object_mode then "    call sa_heap_alloc" else "    call .Lsa_heap_alloc");
          emit ctx "    test rax, rax";
          let l_fail = fresh_id ctx in
          emit_fresh ctx "    jz " "alloc_fail" l_fail "";
@@ -1493,7 +1493,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
          emit ctx "    mov edi, 235";
          emit ctx (if ctx.object_mode then "    call sa_oom_die" else "    call .Lsa_oom_die");
          emit_fresh ctx "" "alloc_done" l_done ":"
-     | Alloc { dst; size; stack = true; arena = _ } ->
+     | Alloc { dst; size; stack = true; _ } ->
          (match Hashtbl.find_opt stack_area_off dst, size with
           | Some (off, _area_sz), (Imm n | Imm_u n)
             when n > 0L && n <= 1048576L ->
@@ -5436,6 +5436,11 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     e (Printf.sprintf "    .ascii \"%s\"" (escape_ascii msg))
   end;
   e {|.Lsa_heap_alloc:
+    push 0
+    jmp .Lsa_heap_alloc_go
+.Lsa_heap_alloc_nozero:
+    push 1
+.Lsa_heap_alloc_go:
     push rbx
     push r12
     push r13
@@ -5537,6 +5542,8 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     mov qword ptr [rip + sa_heap_lock], 0
 .Lsa_ha_unlocked:
 # zero outside the lock: block is marked live and exclusive
+    cmp qword ptr [rsp+24], 0
+    jne .Lsa_ha_zero_done
     mov rdi, rbx
     xor eax, eax
     cmp r12, 256
@@ -5560,6 +5567,7 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     pop r13
     pop r12
     pop rbx
+    pop rcx
     ret
 .Lsa_ha_fail:
     cmp qword ptr [rip + sa_heap_mt], 0
@@ -5570,6 +5578,7 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     pop r13
     pop r12
     pop rbx
+    pop rcx
     ret
 .Lsa_heap_free:
     test rdi, rdi
@@ -137584,7 +137593,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
            e (Printf.sprintf "    .globl %s" n);
            e (Printf.sprintf "%s:" n);
            e (Printf.sprintf "    jmp .L%s" n))
-        [ "sa_heap_alloc"; "sa_heap_free"; "sa_oom_die" ];
+        [ "sa_heap_alloc"; "sa_heap_alloc_nozero"; "sa_heap_free"; "sa_oom_die" ];
       e "    .section .note.GNU-stack,\"\",@progbits"
     end
   end;

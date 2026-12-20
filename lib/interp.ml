@@ -13684,7 +13684,7 @@ and exec_body it fsig args =
     if trace then
       Printf.eprintf "[trace] %s: %d: %s\n%!" fsig.fname !pc inst.raw_text;
     (match inst.body with
-     | Alloc { dst; size; stack; arena = _ } ->
+     | Alloc { dst; size; stack; nozero; _ } ->
          let n64 = to_int64 (eval_value it frame size) in
          if Int64.compare n64 0L < 0 || Int64.compare n64 0x40000000L > 0 then
            raise (Panic_exn (107, "allocation size out of range"));
@@ -13708,7 +13708,10 @@ and exec_body it fsig args =
            | None ->
                let id = !(it.next_block) in
                incr it.next_block;
-               block_put it id (Bytes.make n '\000');
+               (* nozero: poison fill so a frontend that reads
+                  before storing full coverage fails loudly in
+                  interp instead of only on ASM freelist reuse *)
+               block_put it id (Bytes.make n (if nozero && not stack then '\165' else '\000'));
                if stack then Hashtbl.replace stack_blocks dst id;
                id
          in

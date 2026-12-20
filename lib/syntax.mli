@@ -98,7 +98,7 @@ val op_is_compare : op_kind -> bool
 val op_is_conversion : op_kind -> bool
 
 type body =
-  | Alloc of { dst : string; size : value; stack : bool; arena : bool }
+  | Alloc of { dst : string; size : value; stack : bool; arena : bool; nozero : bool }
   | Load of { dst : string; base : string; offset : int64; ty : prim_type; is_take : bool }
   | Store of { base : string; offset : int64; value : value; ty : prim_type option ; move : bool }
   | Atomic_load of { dst : string; base : string; offset : int64; ty : prim_type; ordering : atomic_ordering }

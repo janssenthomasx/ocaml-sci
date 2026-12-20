@@ -21394,6 +21394,57 @@ let test_arena_alloc () =
      end
    with e -> report "arena_alloc asm" false (Printexc.to_string e))
 
+
+let test_alloc_nozero () =
+  let src =
+    prog
+      "@ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \    p = alloc_nozero 64\n\
+       \    store p+0, 111 as u64\n\
+       \    store p+56, 222 as u64\n\
+       \    v = load p+0 as u64\n\
+       \    w = load p+56 as u64\n\
+       \    a = eq v, 111\n\
+       \    b = eq w, 222\n\
+       \    c = and a, b\n\
+       \    !p\n\
+       \    !v\n\
+       \    !w\n\
+       \    !a\n\
+       \    !b\n\
+       \    r = arena_alloc_nozero 32\n\
+       \    store r+0, 333 as u64\n\
+       \    u = load r+0 as u64\n\
+       \    e = eq u, 333\n\
+       \    f = and c, e\n\
+       \    !u\n\
+       \    !e\n\
+       \    !c\n\
+       \    br f -> L_OK, L_BAD\n\
+       L_OK:\n\
+       \    !f\n\
+       \    call @sa_print_bytes(&OK_MSG, 3)\n\
+       \    return 0\n\
+       L_BAD:\n\
+       \    !f\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n"
+  in
+  expect_run "alloc_nozero interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     let has sub =
+       let n = String.length asm and k = String.length sub in
+       let rec go i = i + k <= n && (String.sub asm i k = sub || go (i + 1)) in
+       go 0
+     in
+     report "alloc_nozero asm entry" (has "call .Lsa_heap_alloc_nozero")
+       "nozero entry not called"
+   with e -> report "alloc_nozero asm entry" false (Printexc.to_string e))
+
 (* stdlib-mapping backend exits (komodo 59956): raw errno, process CPU
    time, bare-fd IO.  Dual route: interp + ASM must agree. *)
 let test_stdlib_exits () =
@@ -34820,6 +34871,7 @@ let () =
   test_heap_meta_hardening ();
   test_cons_heap ();
   test_arena_alloc ();
+  test_alloc_nozero ();
   test_interp_alloc_cap ();
   test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();

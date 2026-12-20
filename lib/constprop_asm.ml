@@ -371,10 +371,10 @@ let transform ~params ~return_fallible ~ty_of_reg ?single ?targets
             let off' = subst off in
             if off' == off then inst.body
             else Ptr_add { dst; base; off = off' }
-        | Alloc { dst; size; stack; arena } ->
+        | Alloc { dst; size; stack; arena; nozero } ->
             let size' = subst size in
             if size' == size then inst.body
-            else Alloc { dst; size = size'; stack; arena }
+            else Alloc { dst; size = size'; stack; arena; nozero }
         | Call { dst; func; args } ->
             (* scan first: rebuilding every arg record + list spine
                for the common no-const-arg call was pure allocation.

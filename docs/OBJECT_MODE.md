@@ -40,7 +40,7 @@ builtin 发射实现。声明了非 builtin extern 也不会生成 exit-99
 
 1. **`--object` 只出函数和只读常量**：无前奏、无 `_start`、无
    exit-99 桩、无 `.data`/`.bss`。声明过的 extern 留未定义符号。
-   `alloc`/`arena_alloc`/释放走未定义的 `sa_heap_alloc` /
+   `alloc`/`arena_alloc`（含 `_nozero` 形，前端证明存满才可用）/释放走未定义的 `sa_heap_alloc` / `sa_heap_alloc_nozero` /
    `sa_heap_free` / `sa_oom_die`，由运行时对象提供真符号
    （不响亮拒绝，堆助手成真符号）。
 2. **运行时模式出全局符号**：builtin 实现、运行时状态
