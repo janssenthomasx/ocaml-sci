@@ -6380,6 +6380,35 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
   end;
   if not dynamic && declared "memcmp" && not (defined "memcmp") then begin
     e {|memcmp:
+    test rdx, rdx
+    jz .Lmemcmp_eq
+    cmp rdx, 8
+    jb .Lmemcmp_byte
+    lea r8, [rdx-8]
+    xor ecx, ecx
+.Lmemcmp_wide:
+    cmp rcx, r8
+    jae .Lmemcmp_tail
+    mov rax, qword ptr [rdi+rcx]
+    xor rax, qword ptr [rsi+rcx]
+    jnz .Lmemcmp_diff
+    add rcx, 8
+    jmp .Lmemcmp_wide
+.Lmemcmp_tail:
+    mov rcx, r8
+    mov rax, qword ptr [rdi+rcx]
+    xor rax, qword ptr [rsi+rcx]
+    jz .Lmemcmp_eq
+.Lmemcmp_diff:
+    bsf rax, rax
+    shr rax, 3
+    add rcx, rax
+    movzx eax, byte ptr [rdi+rcx]
+    movzx r8d, byte ptr [rsi+rcx]
+    sub eax, r8d
+    movsxd rax, eax
+    ret
+.Lmemcmp_byte:
     xor ecx, ecx
 .Lmemcmp_top:
     cmp rcx, rdx
@@ -6400,13 +6429,35 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
   end;
   if not dynamic && declared "strlen" && not (defined "strlen") then begin
     e {|strlen:
-    xor eax, eax
-.Lstrlen_top:
-    cmp byte ptr [rdi+rax], 0
+    xor ecx, ecx
+.Lstrlen_align:
+    lea rax, [rdi+rcx]
+    test eax, 7
+    jz .Lstrlen_wide
+    cmp byte ptr [rdi+rcx], 0
     je .Lstrlen_done
-    inc rax
-    jmp .Lstrlen_top
+    inc rcx
+    jmp .Lstrlen_align
+.Lstrlen_wide:
+    movabs r9, 0x0101010101010101
+    movabs r10, 0x8080808080808080
+.Lstrlen_wloop:
+    mov rax, qword ptr [rdi+rcx]
+    mov r8, rax
+    sub r8, r9
+    not rax
+    and rax, r8
+    and rax, r10
+    jnz .Lstrlen_found
+    add rcx, 8
+    jmp .Lstrlen_wloop
+.Lstrlen_found:
+    bsf rax, rax
+    shr rax, 3
+    add rax, rcx
+    ret
 .Lstrlen_done:
+    mov rax, rcx
     ret|}
   end;
   if declared "sa_math_floor" && not (defined "sa_math_floor") then begin
@@ -96835,6 +96886,28 @@ sa_std_tls_client_add_ca_file:
     pop rbx
     ret
 .Lt_memcmp:
+    test rdx, rdx
+    jz .Lt_mc_eq
+    cmp rdx, 8
+    jb .Lt_mc_byte
+    lea r8, [rdx-8]
+    xor ecx, ecx
+.Lt_mc_wide:
+    cmp rcx, r8
+    jae .Lt_mc_tail
+    mov rax, qword ptr [rdi+rcx]
+    xor rax, qword ptr [rsi+rcx]
+    jnz .Lt_mc_ne
+    add rcx, 8
+    jmp .Lt_mc_wide
+.Lt_mc_tail:
+    mov rax, qword ptr [rdi+r8]
+    xor rax, qword ptr [rsi+r8]
+    jnz .Lt_mc_ne
+.Lt_mc_eq:
+    xor eax, eax
+    ret
+.Lt_mc_byte:
     xor ecx, ecx
 .Lt_mc_loop:
     cmp rcx, rdx
@@ -96844,9 +96917,6 @@ sa_std_tls_client_add_ca_file:
     jne .Lt_mc_ne
     inc rcx
     jmp .Lt_mc_loop
-.Lt_mc_eq:
-    xor eax, eax
-    ret
 .Lt_mc_ne:
     mov eax, 1
     ret
