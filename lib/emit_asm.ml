@@ -1597,17 +1597,41 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
       let sorted =
         List.sort (fun (a, _) (b, _) -> compare b a) !cands
       in
-      let phys = [ "rbx"; "r12"; "r13"; "r14" ] in
+      (* Tier 2 leaf residency: a leaf function (no call, heap
+         alloc, release or panic -- nothing that can clobber a
+         callee-saved register or invalidate a pin) gets a fifth
+         pin in r15, which the emitter never uses as scratch.
+         The fifth candidate must clear a higher score bar so the
+         extra push/pop pair is paid only by genuinely hot regs. *)
+      let leaf = ref true in
+      for i = lo to hi - 1 do
+        match insts.(i).body with
+        | Call _ | Call_indirect _ | Panic _
+        | Panic_msg _ | Native _ -> leaf := false
+        | Release r when is_alloc_root r -> leaf := false
+        | Alloc { stack = false; _ } -> leaf := false
+        | _ -> ()
+      done;
+      let phys =
+        if !leaf then [ "rbx"; "r12"; "r13"; "r14"; "r15" ]
+        else [ "rbx"; "r12"; "r13"; "r14" ]
+      in
+      let npin = List.length phys in
       let rec take n = function
         | [] -> []
         | _ when n = 0 -> []
         | x :: rest -> x :: take (n - 1) rest
       in
+      let chosen =
+        match take npin sorted with
+        | [ a; b; c; d; (score, _) ] when score < 6 -> [ a; b; c; d ]
+        | l -> l
+      in
       List.map2
         (fun (_, name) pin ->
            (info_of name).pin <- pin;
            (name, pin))
-        (take 4 sorted) (take (min 4 (List.length sorted)) phys)
+        chosen (take (List.length chosen) phys)
     end
   in
   let ctx =
