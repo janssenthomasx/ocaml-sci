@@ -1597,9 +1597,10 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
       let sorted =
         List.sort (fun (a, _) (b, _) -> compare b a) !cands
       in
-      (* Tier 2 leaf residency: a leaf function (no call, heap
-         alloc, release or panic -- nothing that can clobber a
-         callee-saved register or invalidate a pin) gets a fifth
+      (* Tier 2 leaf residency: a leaf function (no call, release
+         or panic -- nothing that can clobber a callee-saved
+         register or invalidate a pin; heap alloc preserves all
+         pin registers, see Alloc emission) gets a fifth
          pin in r15, which the emitter never uses as scratch.
          The fifth candidate must clear a higher score bar so the
          extra push/pop pair is paid only by genuinely hot regs. *)
@@ -1609,7 +1610,6 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
         | Call _ | Call_indirect _ | Panic _
         | Panic_msg _ | Native _ -> leaf := false
         | Release r when is_alloc_root r -> leaf := false
-        | Alloc { stack = false; _ } -> leaf := false
         | _ -> ()
       done;
       let phys =
@@ -1701,7 +1701,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
   while !i < hi do
     let inst = insts.(!i) in
     (match inst.body with
-     | Call _ | Call_indirect _ | Alloc { stack = false; _ } ->
+     | Call _ | Call_indirect _ ->
          scan_reload_hint ctx insts (!i + 1) hi
      | Release r when is_alloc_root r ->
          scan_reload_hint ctx insts (!i + 1) hi
@@ -1754,11 +1754,16 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     if not fused then begin
     (match inst.body with
      | Alloc { dst; size; stack = false; arena = _; nozero } ->
+         (* Flush so GC root scanning sees current slot values,
+            but do not invalidate: sa_heap_alloc(_nozero) saves
+            rbx/r12/r13 and never writes r14/r15, so every pin
+            register survives the call and stays authoritative.
+            This kills the reload movs after every alloc in
+            alloc-heavy startup code (komodo). *)
          flush_pins ctx;
          (* F4 core allocator: 16B header, [ptr-8]=req size *)
          load_op ctx "rdi" size;
          emit ctx (if nozero then (if ctx.object_mode then "    call sa_heap_alloc_nozero" else "    call .Lsa_heap_alloc_nozero") else if ctx.object_mode then "    call sa_heap_alloc" else "    call .Lsa_heap_alloc");
-         invalidate_pins ctx;
          emit ctx "    test rax, rax";
          let l_fail = fresh_id ctx in
          emit_fresh ctx "    jz " "alloc_fail" l_fail "";

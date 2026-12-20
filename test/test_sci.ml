@@ -32331,6 +32331,65 @@ let test_peephole () =
      report "lazy pin reload asm" (code = 0 && out = "ok\n")
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "lazy pin reload asm" false (Printexc.to_string e));
+  (* pin across alloc (komodo startup): sa_heap_alloc preserves
+     every pin register, so hot vars stay pinned across allocs
+     (incl. fifth r15 pin in an alloc-only leaf helper) and must
+     keep exact values; buf round-trip checks the alloc itself *)
+  let src6b = prelude ^
+    "@helper() -> i64:\nL_E:\n\
+    \    a = 10 as i64\n    b = 20 as i64\n    c = 30 as i64\n\
+    \    d = 40 as i64\n    e = 50 as i64\n    i = 0 as i64\n\
+    \    s0 = add a, b\n    s0 = add s0, c\n    s0 = add s0, d\n\
+    \    s0 = add s0, e\n    jmp L_LOOP\n\
+     L_LOOP:\n\
+    \    buf = alloc 64\n    store buf+0, s0 as u64\n\
+    \    v = load buf+0 as u64\n\
+    \    a = add a, 1\n    b = add b, 2\n    c = add c, 3\n\
+    \    d = add d, 4\n    e = add e, 5\n\
+    \    a = sub a, 1\n    b = sub b, 2\n    c = sub c, 3\n\
+    \    d = sub d, 4\n    e = sub e, 5\n\
+    \    i = add i, 1\n    lt = slt i, 50\n    br lt -> L_LOOP, L_DONE\n\
+     L_DONE:\n\
+    \    s1 = add a, b\n    s1 = add s1, c\n    s1 = add s1, d\n\
+    \    s1 = add s1, e\n\
+    \    ok1 = eq s0, s1\n    ok2 = eq v, s0\n    ok3 = eq i, 50\n\
+    \    o1 = and ok1, ok2\n    ok = and o1, ok3\n\
+    \    !a\n    !b\n    !c\n    !d\n    !e\n    !i\n    !s0\n    !s1\n\
+    \    !v\n    !buf\n    return ok\n\
+     @main() -> i32:\nL_E:\n\
+    \    r = call @helper()\n    ok = eq r, 1\n    !r\n\
+    \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "pin across alloc interp" src6b 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src6b in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_NO_CONSTPROP" "1";
+     let asm = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_palloc_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "palloc.s" in
+     let opath = Filename.concat dir "palloc.o" in
+     let bpath = Filename.concat dir "palloc" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "pin across alloc asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "pin across alloc asm" false (Printexc.to_string e));
   (* wide memcmp/strlen (komodo startup): exact unsigned byte
      diff, n=0, tail overlap, unaligned, strlen alignment *)
   let src7 = prelude ^
