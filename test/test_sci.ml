@@ -21657,6 +21657,23 @@ let test_alloc_bump_inline () =
      report "alloc bump inline SA_NO_ALLOC_INLINE"
        (not (Util.contains asm_off "alloc_slow"))
        "SA_NO_ALLOC_INLINE did not restore call path";
+     let arena_src =
+       prog
+         "@ffi_wrapper main() -> i32:\n\
+          L_ENTRY:\n\
+          \    p = arena_alloc 32\n\
+          \    store p+0, 5 as i64\n\
+          \    v = load p+0 as i64\n\
+          \    !v\n\
+          \    return 0\n"
+     in
+     let am = Compile.load_source ~filename:"<test>" arena_src in
+     ignore (Compile.verify am);
+     let aasm = Emit_asm.emit_asm am in
+     report "alloc bump inline arena skips freelist"
+       (Util.contains aasm "alloc_slow"
+        && not (Util.contains aasm "sa_heap_freelist+"))
+       "arena bump still checks freelist";
      let dir =
        let base = Filename.temp_file "ocaml_sci_bump_" "" in
        (try Sys.remove base with _ -> ());

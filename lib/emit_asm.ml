@@ -1959,7 +1959,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts
     in
     if not fused then begin
     (match inst.body with
-     | Alloc { dst; size; stack = false; arena = _; nozero } ->
+     | Alloc { dst; size; stack = false; arena; nozero } ->
          (* Flush so GC root scanning sees current slot values,
             but do not invalidate: sa_heap_alloc(_nozero) saves
             rbx/r12/r13 and never writes r14/r15, so every pin
@@ -1996,10 +1996,17 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts
               let l_slow = fresh_id ctx in
               emit ctx "    cmp qword ptr [rip + sa_heap_mt], 0";
               emit_fresh ctx "    jne " "alloc_slow" l_slow "";
-              emit_imm_sfx ctx
-                "    cmp qword ptr [rip + sa_heap_freelist+" (idx * 8)
-                "], 0";
-              emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+              (* arena blocks are never recycled (release is a
+                 no-op on arena roots), so arena sites skip the
+                 freelist check and always bump: recyclable blocks
+                 stay available for plain alloc, and arena sites
+                 pay no churn tax *)
+              if not arena then begin
+                emit_imm_sfx ctx
+                  "    cmp qword ptr [rip + sa_heap_freelist+" (idx * 8)
+                  "], 0";
+                emit_fresh ctx "    jne " "alloc_slow" l_slow ""
+              end;
               emit ctx "    mov rcx, qword ptr [rip + sa_heap_cursor]";
               emit ctx "    add rcx, 15";
               emit ctx "    and rcx, -16";
