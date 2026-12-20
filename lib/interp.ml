@@ -15232,6 +15232,38 @@ and call_builtin it name args =
            else VInt (Int64.of_int !found)
          end
        with _ -> VInt (to_int64 (need 1)))
+  | "sa_mchr_u8" ->
+      (try
+         let len = Int64.to_int (to_int64 (need 1)) in
+         if len <= 0 || to_int64 (need 0) = 0L then VInt (Int64.of_int (max len 0))
+         else begin
+           let data = bytes_of_ptr it (need 0) len in
+           let b = Char.chr (Int64.to_int (Int64.logand (to_int64 (need 2)) 0xFFL)) in
+           let idx = ref len in
+           for i = 0 to len - 1 do
+             if !idx = len && data.[i] = b then idx := i
+           done;
+           VInt (Int64.of_int !idx)
+         end
+       with _ -> VInt (to_int64 (need 1)))
+  | "sa_mscan_u8" ->
+      (try
+         let len = Int64.to_int (to_int64 (need 1)) in
+         let slen = Int64.to_int (to_int64 (need 3)) in
+         if len <= 0 || slen <= 0 || to_int64 (need 0) = 0L || to_int64 (need 2) = 0L
+         then VInt (Int64.of_int (max len 0))
+         else begin
+           let data = bytes_of_ptr it (need 0) len in
+           let set = bytes_of_ptr it (need 2) slen in
+           let tbl = Array.make 256 false in
+           String.iter (fun c -> tbl.(Char.code c) <- true) set;
+           let idx = ref len in
+           for i = 0 to len - 1 do
+             if !idx = len && tbl.(Char.code data.[i]) then idx := i
+           done;
+           VInt (Int64.of_int !idx)
+         end
+       with _ -> VInt (to_int64 (need 1)))
   | "sa_esc_html" ->
       (try
          let ilen = Int64.to_int (to_int64 (need 1)) in

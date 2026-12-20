@@ -2472,7 +2472,7 @@ sa_std_tls_client_config_set_insecure_no_verification
 sa_std_tls_client_config_set_verify_self_signed sa_std_tls_client_supported
 sa_std_tls_client_peer_cert_json sa_std_tls_shaped_supported
 sa_std_tls_shaped_connect sa_b64dec sa_hexdec sa_hexdec_simd sa_mfind_u8
-sa_mfind_u32 sa_esc_html sa_std_quic_supported sa_std_http3_supported
+sa_mfind_u32 sa_mchr_u8 sa_mscan_u8 sa_esc_html sa_std_quic_supported sa_std_http3_supported
 sa_std_quic_capabilities_json sa_std_quic_constants_json
 sa_std_http3_constants_json sa_std_quic_buffer_data sa_std_quic_buffer_len
 sa_std_quic_buffer_free sa_std_dtls_supported sa_std_dtls_status_json
@@ -89669,7 +89669,7 @@ sa_std_tls_shaped_connect:
     ret|};
     end;
   end;
-  if exists_undef {|sa_hexdec sa_hexdec_simd sa_mfind_u8 sa_mfind_u32 sa_esc_html|} then begin
+  if exists_undef {|sa_hexdec sa_hexdec_simd sa_mfind_u8 sa_mfind_u32 sa_mchr_u8 sa_mscan_u8 sa_esc_html|} then begin
     e {|    # === peer compare helpers (transcribe) ===
     # .Lmf_sextet: edi=byte -> eax val or -1
 .Lmf_sextet:
@@ -89867,6 +89867,101 @@ sa_mfind_u32:
     mov rax, r13
 .Lmf32_done:
     add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    ret
+# sa_mchr_u8(ptr rdi, len rsi, byte rdx) -> rax idx|len (SWAR)
+sa_mchr_u8:
+    test rsi, rsi
+    jz .Lmc_miss
+    test rdi, rdi
+    jz .Lmc_miss
+    movzx edx, dl
+    mov rax, 0x0101010101010101
+    imul rdx, rax
+    xor ecx, ecx
+.Lmc_wide:
+    mov rax, rsi
+    sub rax, rcx
+    cmp rax, 8
+    jb .Lmc_tail
+    mov rax, [rdi + rcx]
+    xor rax, rdx
+    mov r8, rax
+    mov r9, 0x0101010101010101
+    sub r8, r9
+    not rax
+    and rax, r8
+    mov r9, 0x8080808080808080
+    and rax, r9
+    jnz .Lmc_tail
+    add rcx, 8
+    jmp .Lmc_wide
+.Lmc_tail:
+    cmp rcx, rsi
+    jae .Lmc_miss
+    movzx eax, byte ptr [rdi + rcx]
+    cmp al, dl
+    je .Lmc_found
+    inc rcx
+    jmp .Lmc_tail
+.Lmc_found:
+    mov rax, rcx
+    ret
+.Lmc_miss:
+    mov rax, rsi
+    ret
+    # sa_mscan_u8(ptr rdi, len rsi, set rdx, slen rcx) -> rax idx|len
+sa_mscan_u8:
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 40
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+    xor eax, eax
+    mov [rsp], rax
+    mov [rsp+8], rax
+    mov [rsp+16], rax
+    mov [rsp+24], rax
+    test r13, r13
+    jz .Lms_miss
+    test r12, r12
+    jz .Lms_miss
+    test r15, r15
+    jz .Lms_miss
+    test r14, r14
+    jz .Lms_miss
+    xor ecx, ecx
+.Lms_build:
+    cmp rcx, r15
+    jae .Lms_scan_init
+    movzx eax, byte ptr [r14 + rcx]
+    bts qword ptr [rsp], rax
+    inc rcx
+    jmp .Lms_build
+.Lms_scan_init:
+    xor ecx, ecx
+.Lms_scan:
+    cmp rcx, r13
+    jae .Lms_miss
+    movzx eax, byte ptr [r12 + rcx]
+    bt qword ptr [rsp], rax
+    jc .Lms_found
+    inc rcx
+    jmp .Lms_scan
+.Lms_found:
+    mov rax, rcx
+    jmp .Lms_done
+.Lms_miss:
+    mov rax, r13
+.Lms_done:
+    add rsp, 40
+    pop r15
     pop r14
     pop r13
     pop r12

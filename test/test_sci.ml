@@ -5412,6 +5412,8 @@ let peer_src =
 @extern sa_hexdec_simd(&in: ptr, len: u64, &out: ptr) -> u64\n\
 @extern sa_mfind_u8(&hay: ptr, hlen: u64, &ndl: ptr, nlen: u64) -> u64\n\
 @extern sa_mfind_u32(&data: ptr, cnt: u64, needle: u32) -> u64\n\
+@extern sa_mchr_u8(&in: ptr, len: u64, byte: u64) -> u64\n\
+@extern sa_mscan_u8(&in: ptr, len: u64, &set: ptr, slen: u64) -> u64\n\
 @extern sa_esc_html(&in: ptr, len: u64, &out: ptr) -> u64\n\
 @const B64 = utf8:\"aGVsbG8=\"\n\
 @const B64BAD = utf8:\"aGVs!G8=\"\n\
@@ -5421,6 +5423,8 @@ let peer_src =
 @const NDL = utf8:\"wor\"\n\
 @const NDL2 = utf8:\"xyz\"\n\
 @const HTML = utf8:\"<a&b>\"\n\
+@const SET1 = utf8:\"o!\"\n\
+@const SET2 = utf8:\"xyz\"\n\
 @chk(v: i64, want: i64) -> i64:\n\
 L_E:\n\
     ok = eq v, want\n\
@@ -5504,6 +5508,36 @@ L_E:\n\
     cnt = add cnt, c\n\
     !c\n\
     !v\n\
+    v = call @sa_mchr_u8(&HAY, 11, 119)\n\
+    c = call @chk(v, 6)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_mchr_u8(&HAY, 11, 122)\n\
+    c = call @chk(v, 11)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_mchr_u8(&HAY, 0, 104)\n\
+    c = call @chk(v, 0)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_mscan_u8(&HAY, 11, &SET1, 2)\n\
+    c = call @chk(v, 4)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_mscan_u8(&HAY, 11, &SET2, 3)\n\
+    c = call @chk(v, 11)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
+    v = call @sa_mscan_u8(&HAY, 11, &SET1, 0)\n\
+    c = call @chk(v, 11)\n\
+    cnt = add cnt, c\n\
+    !c\n\
+    !v\n\
     v = call @sa_esc_html(&HTML, 5, &buf)\n\
     c = call @chk(v, 15)\n\
     cnt = add cnt, c\n\
@@ -5518,7 +5552,7 @@ L_E:\n\
     c = call @chkb(&buf, 11, 38)\n\
     cnt = add cnt, c\n\
     !c\n\
-    ok = eq cnt, 16\n\
+    ok = eq cnt, 22\n\
     !cnt\n\
     !buf\n\
     !arr\n\
