@@ -463,26 +463,44 @@ let aes_encrypt_block expanded block =
   String.init 16 (fun i -> Char.chr s.(i))
 
 let ghash_mul x h =
-  let z = Bytes.make 16 '\000' in
-  let v = Bytes.of_string h in
-  for i = 0 to 127 do
-    if (Char.code x.[i / 8] lsr (7 - (i mod 8))) land 1 = 1 then
-      for j = 0 to 15 do
-        Bytes.set z j
-          (Char.chr (Char.code (Bytes.get z j) lxor Char.code (Bytes.get v j)))
-      done;
-    let lsb = Char.code (Bytes.get v 15) land 1 in
-    for j = 15 downto 1 do
-      Bytes.set v j
-        (Char.chr
-           ((Char.code (Bytes.get v j) lsr 1)
-            lor ((Char.code (Bytes.get v (j - 1)) land 1) lsl 7)))
+  let get64 s off =
+    let r = ref 0L in
+    for i = 0 to 7 do
+      r := Int64.logor (Int64.shift_left !r 8)
+             (Int64.of_int (Char.code s.[off + i]))
     done;
-    Bytes.set v 0 (Char.chr (Char.code (Bytes.get v 0) lsr 1));
-    if lsb = 1 then
-      Bytes.set v 0 (Char.chr (Char.code (Bytes.get v 0) lxor 0xe1))
+    !r
+  in
+  let xhi = ref (get64 x 0) and xlo = ref (get64 x 8) in
+  let vhi = ref (get64 h 0) and vlo = ref (get64 h 8) in
+  let zhi = ref 0L and zlo = ref 0L in
+  for _ = 1 to 128 do
+    if Int64.shift_right_logical !xhi 63 <> 0L then begin
+      zhi := Int64.logxor !zhi !vhi;
+      zlo := Int64.logxor !zlo !vlo
+    end;
+    xhi := Int64.logor (Int64.shift_left !xhi 1)
+             (Int64.shift_right_logical !xlo 63);
+    xlo := Int64.shift_left !xlo 1;
+    let lsb = Int64.logand !vlo 1L in
+    vlo := Int64.logor (Int64.shift_right_logical !vlo 1)
+             (Int64.shift_left !vhi 63);
+    vhi := Int64.shift_right_logical !vhi 1;
+    if lsb <> 0L then
+      vhi := Int64.logxor !vhi 0xe100000000000000L
   done;
-  Bytes.to_string z
+  let out = Bytes.make 16 '\000' in
+  let put64 off v =
+    for i = 0 to 7 do
+      Bytes.set out (off + i)
+        (Char.chr
+           (Int64.to_int
+              (Int64.logand (Int64.shift_right_logical v (8 * (7 - i))) 0xffL)))
+    done
+  in
+  put64 0 !zhi;
+  put64 8 !zlo;
+  Bytes.to_string out
 
 let ghash h aad ct =
   let y = ref (String.make 16 '\000') in

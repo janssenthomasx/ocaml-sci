@@ -123449,72 +123449,63 @@ sa_http_server_serve_threaded|}
     and eax, 255
     ret
 .Laes_gmul:
-    sub rsp, 96
-    mov qword ptr [rsp+32], rsi
-    mov qword ptr [rsp+40], rdi
-    xor eax, eax
-    mov qword ptr [rsp], rax
-    mov qword ptr [rsp+8], rax
-    lea rdi, [rsp+16]
-    mov rsi, rdx
-    mov ecx, 16
-    cld
-    rep movsb
-    mov qword ptr [rsp+48], 0
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, qword ptr [rsi]
+    bswap rbx
+    mov rbp, qword ptr [rsi+8]
+    bswap rbp
+    mov r14, qword ptr [rdx]
+    bswap r14
+    mov r15, qword ptr [rdx+8]
+    bswap r15
+    xor r12d, r12d
+    xor r13d, r13d
+    mov ecx, 128
 .Laes_gm_loop:
-    cmp qword ptr [rsp+48], 128
-    jae .Laes_gm_done
-    mov rax, qword ptr [rsp+48]
-    mov rcx, rax
-    shr rax, 3
-    mov rdx, qword ptr [rsp+32]
-    movzx eax, byte ptr [rdx+rax]
-    and ecx, 7
-    mov edx, 7
-    sub edx, ecx
-    mov ecx, edx
-    shr eax, cl
-    and eax, 1
-    jz .Laes_gm_shift
-    xor ecx, ecx
-.Laes_gm_xor:
-    cmp rcx, 16
-    jae .Laes_gm_shift
-    movzx eax, byte ptr [rsp+16+rcx]
-    xor byte ptr [rsp+rcx], al
-    inc rcx
-    jmp .Laes_gm_xor
+    mov rax, rbx
+    shr rax, 63
+    shl rbx, 1
+    mov rdx, rbp
+    shr rdx, 63
+    or rbx, rdx
+    shl rbp, 1
+    neg rax
+    mov rdx, r14
+    and rdx, rax
+    xor r12, rdx
+    mov rdx, r15
+    and rdx, rax
+    xor r13, rdx
 .Laes_gm_shift:
-    movzx eax, byte ptr [rsp+31]
+    mov rax, r15
     and eax, 1
-    mov qword ptr [rsp+56], rax
-    mov ecx, 15
-.Laes_gm_sh:
-    test rcx, rcx
-    jz .Laes_gm_sh0
-    movzx eax, byte ptr [rsp+16+rcx]
-    shr eax, 1
-    movzx edx, byte ptr [rsp+15+rcx]
-    and edx, 1
-    shl edx, 7
-    or eax, edx
-    mov byte ptr [rsp+16+rcx], al
-    dec rcx
-    jmp .Laes_gm_sh
-.Laes_gm_sh0:
-    shr byte ptr [rsp+16], 1
-    cmp qword ptr [rsp+56], 0
-    je .Laes_gm_next
-    xor byte ptr [rsp+16], 0xe1
+    mov rdx, r14
+    shl rdx, 63
+    shr r15, 1
+    or r15, rdx
+    shr r14, 1
+    neg rax
+    mov rdx, 0xe100000000000000
+    and rdx, rax
+    xor r14, rdx
 .Laes_gm_next:
-    inc qword ptr [rsp+48]
-    jmp .Laes_gm_loop
-.Laes_gm_done:
-    mov rdi, qword ptr [rsp+40]
-    lea rsi, [rsp]
-    mov ecx, 16
-    rep movsb
-    add rsp, 96
+    dec ecx
+    jnz .Laes_gm_loop
+    bswap r12
+    mov qword ptr [rdi], r12
+    bswap r13
+    mov qword ptr [rdi+8], r13
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
     ret
 .Laes_ghash:
     sub rsp, 160
