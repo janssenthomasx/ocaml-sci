@@ -468,6 +468,25 @@ let load_op ctx reg operand =
   | Float_lit f -> emit_mov_imm ctx reg (Int64.bits_of_float f)
   | Text_lit s -> emit_lea ctx reg (text_label ctx s)
 
+(* Call-argument load (komodo startup): a stale pin's slot is
+   authoritative (flush before the clobbering call refreshed it,
+   and stale pins are never dirty), so an argument can read the
+   slot straight into the argument register instead of first
+   batch-reloading every stale pin and then copying pin->arg.
+   The pin stays stale: the call about to happen invalidates
+   pins anyway, and a later non-arg read still materializes. *)
+let load_arg_op ctx reg operand =
+  match operand with
+  | Reg r
+    when pin_of ctx r <> None && Hashtbl.mem ctx.stale_pins r ->
+      if reg = "rax" then ctx.rax_cache <- Some r;
+      Buffer.add_string ctx.buf "    mov ";
+      Buffer.add_string ctx.buf reg;
+      Buffer.add_string ctx.buf ", ";
+      Buffer.add_string ctx.buf (slot_op ctx r);
+      Buffer.add_char ctx.buf '\n'
+  | _ -> load_op ctx reg operand
+
 let store_op ctx reg dst =
   if reg = "rax" then ctx.rax_cache <- Some dst
   else if ctx.rax_cache = Some dst then ctx.rax_cache <- None;
@@ -1073,23 +1092,23 @@ let arg_regs = [| "rdi"; "rsi"; "rdx"; "rcx"; "r8"; "r9" |]
 let emit_call_args ctx args =
   match args with
   | [] -> 0
-  | [a0] -> load_op ctx "rdi" a0.aval; 0
+  | [a0] -> load_arg_op ctx "rdi" a0.aval; 0
   | [a0; a1] ->
-      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval; 0
+      load_arg_op ctx "rdi" a0.aval; load_arg_op ctx "rsi" a1.aval; 0
   | [a0; a1; a2] ->
-      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval;
-      load_op ctx "rdx" a2.aval; 0
+      load_arg_op ctx "rdi" a0.aval; load_arg_op ctx "rsi" a1.aval;
+      load_arg_op ctx "rdx" a2.aval; 0
   | [a0; a1; a2; a3] ->
-      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval;
-      load_op ctx "rdx" a2.aval; load_op ctx "rcx" a3.aval; 0
+      load_arg_op ctx "rdi" a0.aval; load_arg_op ctx "rsi" a1.aval;
+      load_arg_op ctx "rdx" a2.aval; load_arg_op ctx "rcx" a3.aval; 0
   | [a0; a1; a2; a3; a4] ->
-      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval;
-      load_op ctx "rdx" a2.aval; load_op ctx "rcx" a3.aval;
-      load_op ctx "r8" a4.aval; 0
+      load_arg_op ctx "rdi" a0.aval; load_arg_op ctx "rsi" a1.aval;
+      load_arg_op ctx "rdx" a2.aval; load_arg_op ctx "rcx" a3.aval;
+      load_arg_op ctx "r8" a4.aval; 0
   | [a0; a1; a2; a3; a4; a5] ->
-      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval;
-      load_op ctx "rdx" a2.aval; load_op ctx "rcx" a3.aval;
-      load_op ctx "r8" a4.aval; load_op ctx "r9" a5.aval; 0
+      load_arg_op ctx "rdi" a0.aval; load_arg_op ctx "rsi" a1.aval;
+      load_arg_op ctx "rdx" a2.aval; load_arg_op ctx "rcx" a3.aval;
+      load_arg_op ctx "r8" a4.aval; load_arg_op ctx "r9" a5.aval; 0
   | a0 :: a1 :: a2 :: a3 :: a4 :: a5 :: stack ->
       let rec rev_count extra acc = function
         | [] -> (extra, acc)
@@ -1113,21 +1132,24 @@ let emit_call_args ctx args =
             (match a.aval with
              | Reg r ->
                  (match pin_of ctx r with
-                  | Some _ -> emit2 ctx "    push " (pin_operand ctx r)
-                  | None ->
+                  | Some _ when not (Hashtbl.mem ctx.stale_pins r) ->
+                      emit2 ctx "    push " (pin_operand ctx r)
+                  | _ ->
+                      (* stale pin: slot is authoritative, push it
+                         straight, no batch reload *)
                       emit2 ctx "    push qword ptr " (slot_op ctx r))
              | _ ->
                  (match imm32_opt a.aval with
                   | Some n -> emit_imm64 ctx "    push " n
                   | None ->
-                      load_op ctx "rax" a.aval;
+                      load_arg_op ctx "rax" a.aval;
                       emit ctx "    push rax"));
             push rest
       in
       push rev_stack;
-      load_op ctx "rdi" a0.aval; load_op ctx "rsi" a1.aval;
-      load_op ctx "rdx" a2.aval; load_op ctx "rcx" a3.aval;
-      load_op ctx "r8" a4.aval; load_op ctx "r9" a5.aval;
+      load_arg_op ctx "rdi" a0.aval; load_arg_op ctx "rsi" a1.aval;
+      load_arg_op ctx "rdx" a2.aval; load_arg_op ctx "rcx" a3.aval;
+      load_arg_op ctx "r8" a4.aval; load_arg_op ctx "r9" a5.aval;
       8 * extra + pad
 
 let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty =
@@ -2345,8 +2367,10 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts
          (match fn with
           | Reg r ->
               (match pin_of ctx r with
-               | Some _ -> emit2 ctx "    call " (pin_operand ctx r)
-               | None ->
+               | Some _ when not (Hashtbl.mem ctx.stale_pins r) ->
+                   emit2 ctx "    call " (pin_operand ctx r)
+               | _ ->
+                   (* stale pin: authoritative slot, no reload *)
                    emit2 ctx "    call qword ptr " (slot_op ctx r));
               ctx.rax_cache <- None
           | _ ->
