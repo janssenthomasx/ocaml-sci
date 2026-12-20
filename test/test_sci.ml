@@ -33608,6 +33608,91 @@ let test_peephole () =
      report "pure callee pin asm" (code = 0 && out = "ok\n")
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "pure callee pin asm" false (Printexc.to_string e));
+  (* flush elision (komodo startup): dirty pins cross alloc /
+     release / pure call / try without slot stores; impure call
+     still flushes, values exact on both branch-merge paths *)
+  let src6g = prelude ^
+    "@extern sa_modstate_get_u64(key: u64) -> u64\n\
+     @leafh(x: i64) -> i64:\nL_E:\n\
+    \    t = add x, 1\n    !x\n    return t\n\
+     @h() -> i64!:\nL_E:\n\
+    \    return 7\n\
+     @main() -> i32:\nL_E:\n\
+    \    a = 10 as i64\n    b = 20 as i64\n    c = 30 as i64\n    d = 40 as i64\n\
+    \    i = 0 as i64\n    acc = 0 as i64\n    jmp L_LOOP\n\
+     L_LOOP:\n\
+    \    a = add a, 1\n    b = add b, 2\n    c = add c, 3\n    d = add d, 4\n\
+    \    buf = alloc 32\n    store buf+0, a as u64\n\
+    \    v = load buf+0 as u64\n    !buf\n    acc = add acc, v\n    !v\n\
+    \    t = call @leafh(a)\n    acc = add acc, t\n    !t\n\
+    \    r = call @h()\n    w = ? r\n    acc = add acc, w\n    !r\n    !w\n\
+    \    a = sub a, 1\n    b = sub b, 2\n    c = sub c, 3\n    d = sub d, 4\n\
+    \    i = add i, 1\n    lt = slt i, 30\n    br lt -> L_LOOP, L_MID\n\
+     L_MID:\n\
+    \    s0 = add a, b\n    s0 = add s0, c\n    s0 = add s0, d\n\
+    \    e = eq i, 30\n    br e -> L_A, L_B\n\
+     L_A:\n    a = add a, 1000\n    jmp L_JOIN\n\
+     L_B:\n    b = add b, 2000\n\
+     L_JOIN:\n\
+    \    x = call @sa_modstate_get_u64(424251)\n    !x\n\
+    \    s1 = add a, b\n    s1 = add s1, c\n    s1 = add s1, d\n\
+    \    ok1 = eq s0, 100\n    ok2 = eq s1, 1100\n\
+    \    ok3 = eq acc, 900\n    ok4 = eq i, 30\n\
+    \    o1 = and ok1, ok2\n    o2 = and ok3, ok4\n    ok = and o1, o2\n\
+    \    !a\n    !b\n    !c\n    !d\n    !i\n    !acc\n    !s0\n    !s1\n\
+    \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "flush elide interp" src6g 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src6g in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_NO_CONSTPROP" "1";
+     Unix.putenv "SA_NO_INLINE" "1";
+     let asm = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_FLUSH_ELIDE" "1";
+     let asm_off = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_FLUSH_ELIDE" "0";
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     Unix.putenv "SA_NO_INLINE" "0";
+     let count sub str =
+       let n = ref 0 in
+       let ls = String.length sub and lt = String.length str in
+       for i = 0 to lt - ls do
+         if String.sub str i ls = sub then incr n
+       done;
+       !n
+     in
+     let flush_stores str =
+       List.fold_left (fun acc reg -> acc + count ("], " ^ reg ^ "\n") str)
+         0 [ "rbx"; "r12"; "r13"; "r14"; "r15" ]
+     in
+     report "flush elide asm text"
+       (flush_stores asm < flush_stores asm_off)
+       (Printf.sprintf "elided=%d off=%d"
+          (flush_stores asm) (flush_stores asm_off));
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_flushelide_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "flushelide.s" in
+     let opath = Filename.concat dir "flushelide.o" in
+     let bpath = Filename.concat dir "flushelide" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "flush elide asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "flush elide asm" false (Printexc.to_string e));
   (* wide memcmp/strlen (komodo startup): exact unsigned byte
      diff, n=0, tail overlap, unaligned, strlen alignment *)
   let src7 = prelude ^

@@ -127,6 +127,7 @@ type fnctx = {
   dynamic : bool;
   object_mode : bool;
   alloc_inline : bool;
+  flush_elide : bool;
   (* slot cache: SA register whose current value is known to be in
      rax (write-through: slots always hold the value too).
      Invalidated at labels (join points) and after calls that do
@@ -288,9 +289,17 @@ let pin_of ctx name =
   | _ -> None
 
 (* Register allocation tier 1: hot SA registers pinned in
-   callee-saved rbx/r12-r14, pin authoritative, slot flushed
-   before GC safepoints (call/alloc/release/return) so stack
-   scanning still sees current roots. *)
+   callee-saved rbx/r12-r14, pin authoritative.  Flush elision
+   (komodo startup): slots are flushed only before impure /
+   indirect calls, the one place a callee may clobber a pin
+   register and the slot must become authoritative for lazy
+   reload.  Alloc/release/pure-SA-call/try preserve every pin
+   register, and no GC root scanner exists in this backend
+   (manual freelist allocator), so flushing dirty pins to
+   slots nobody reads was up to 4-5 dead stores per safepoint
+   in churn loops.  If a scanning GC is ever added, safepoint
+   flushes at alloc/call must be restored first.
+   SA_NO_FLUSH_ELIDE=1 restores flush-everywhere. *)
 let flush_pins ctx =
   List.iter
     (fun (name, pin) ->
@@ -1153,7 +1162,7 @@ let emit_call_args ctx args =
       8 * extra + pad
 
 let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty ~preserve_pins =
-  flush_pins ctx;
+  if not (ctx.flush_elide && preserve_pins) then flush_pins ctx;
   let cleanup = emit_call_args ctx args in
   emit2 ctx "    call " (target_label);
   if cleanup > 0 then
@@ -1309,7 +1318,7 @@ let scan_reload_hint ctx insts lo hi =
   ctx.reload_hint <- hint
 
 
-let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callees m fsig texts buf =
+let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~pure_callees m fsig texts buf =
   (* range view: no per-function Array.sub copy of m.insts;
      inline expansion / constprop materialise only on change *)
   let (insts, lo, hi, ty_hints) =
@@ -1796,10 +1805,10 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callee
   in
   (* Dirty-union dataflow: forward may-analysis over pin dirty
      bits.  Transfer mirrors emission: a pinned dst write sets
-     its bit; safepoint flushes (call/alloc/try) clear all bits
-     then the dst write sets its own; release is treated as
-     no-flush (it only flushes for alloc roots, so keeping the
-     bits is the safe superset).  Label masks are the union over
+     its bit; flushing safepoints (impure/indirect call, and
+     alloc/try/pure call when flush elision is off) clear all
+     bits then the dst write sets its own; release and elided
+     safepoints keep the bits.  Label masks are the union over
      fallthrough and jump predecessors. *)
   let label_dirty : (string, int) Hashtbl.t = Hashtbl.create 8 in
   if pins <> [] then begin
@@ -1826,12 +1835,18 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callee
     if n > 0 then in_mask.(0) <- param_bits;
     let transfer i m =
       match insts.(i).body with
-      | Call { dst; _ } | Call_indirect { dst; _ } ->
+      | Call { dst; func; _ } ->
+          let (_, _, _, preserve) = callee_info func in
+          if flush_elide && preserve
+          then m lor (match dst with Some d -> bit_of d | None -> 0)
+          else (match dst with Some d -> bit_of d | None -> 0)
+      | Call_indirect { dst; _ } ->
           (match dst with Some d -> bit_of d | None -> 0)
       | Alloc { dst; stack; _ } ->
-          if stack then m lor bit_of dst else bit_of dst
-      | Try_op { dst; _ } -> bit_of dst
-      | Try_bare _ -> 0
+          if stack || flush_elide then m lor bit_of dst else bit_of dst
+      | Try_op { dst; _ } ->
+          if flush_elide then m lor bit_of dst else bit_of dst
+      | Try_bare _ -> if flush_elide then m else 0
       | Load { dst; _ } | Atomic_load { dst; _ }
       | Atomic_rmw { dst; _ } | Borrow { dst; _ }
       | Assign { dst; _ } | Op { dst; _ } | Ptr_add { dst; _ }
@@ -1887,7 +1902,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callee
       label_idx
   end;
   let ctx =
-    { buf; fsig; reg_info; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; alloc_inline; rax_cache = None; pins; dirty_pins = Hashtbl.create 8; stale_pins = Hashtbl.create 8; reload_hint = Hashtbl.create 4; label_dirty; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
+    { buf; fsig; reg_info; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; alloc_inline; flush_elide; rax_cache = None; pins; dirty_pins = Hashtbl.create 8; stale_pins = Hashtbl.create 8; reload_hint = Hashtbl.create 4; label_dirty; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
   in
   (* same value as fn_label fsig, reusing the sanitized name
      already computed for label_prefix *)
@@ -2004,13 +2019,11 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callee
     if not fused then begin
     (match inst.body with
      | Alloc { dst; size; stack = false; arena; nozero } ->
-         (* Flush so GC root scanning sees current slot values,
-            but do not invalidate: sa_heap_alloc(_nozero) saves
-            rbx/r12/r13 and never writes r14/r15, so every pin
-            register survives the call and stays authoritative.
-            This kills the reload movs after every alloc in
-            alloc-heavy startup code (komodo). *)
-         flush_pins ctx;
+         (* sa_heap_alloc(_nozero) saves rbx/r12/r13 and never
+            writes r14/r15, so every pin register survives and
+            stays authoritative; with flush elision the dirty
+            pins are not stored to slots nobody reads. *)
+         if not ctx.flush_elide then flush_pins ctx;
          (* Bump-inline fast path (komodo startup): fixed size
             <=64B, single-threaded (sa_heap_mt=0, the startup
             posture since the heap lock went opt-in) and an empty
@@ -2289,11 +2302,10 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callee
      | Move_inst _ -> ()
      | Release r ->
          if is_alloc_root r then begin
-           (* Flush for GC root scanning, but do not invalidate:
-              sa_heap_free saves rbx/r12 and never writes
-              r13/r14/r15, so every pin survives (komodo startup:
-              alloc/release churn no longer reloads hot regs). *)
-           flush_pins ctx;
+           (* sa_heap_free saves rbx/r12 and never writes
+              r13/r14/r15, so every pin survives; flush elision
+              skips the dead slot stores (komodo startup). *)
+           if not ctx.flush_elide then flush_pins ctx;
            load_op ctx "rdi" (Reg r);
            emit ctx (if ctx.object_mode then "    call sa_heap_free_root" else "    call .Lsa_heap_free_root");
            ctx.rax_cache <- None
@@ -2392,7 +2404,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callee
           | Some d -> store_op ctx "rax" d
           | None -> ctx.rax_cache <- None)
      | Try_bare src ->
-         merge_pins ctx;
+         if not ctx.flush_elide then merge_pins ctx;
          (* status slot of a bare-? register: reuse the Try_op shape
             with dst = src itself only for the status test; the value
             slot is left untouched *)
@@ -2404,7 +2416,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callee
          emit2 ctx "    jmp " ((ret_label ctx));
          emit_fresh ctx "" "trybare_ok" l_ok ":"
      | Try_op { dst; src } ->
-         merge_pins ctx;
+         if not ctx.flush_elide then merge_pins ctx;
          let l_ok = fresh_id ctx in
          emit3 ctx "    cmp qword ptr " (slot_op ctx (status_slot_name src)) ", 0";
          emit_fresh ctx "    je " "try_ok" l_ok "";
@@ -138776,6 +138788,11 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
     | None | Some "0" -> true
     | Some _ -> false
   in
+  let flush_elide =
+    match Sys.getenv_opt "SA_NO_FLUSH_ELIDE" with
+    | None | Some "0" -> true
+    | Some _ -> false
+  in
   let pt0 = if prof then Unix.gettimeofday () else 0.0 in
   let pt_builtins = ref pt0 in
   let pt_funcs = ref pt0 in
@@ -138909,7 +138926,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
          if has_body fsig
             && not (mode = Object && fsig.fkind = Test_func)
          then begin
-           emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callees m fsig texts buf;
+           emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~pure_callees m fsig texts buf;
            if mode = Object && fsig.fkind <> Test_func then begin
              (* bare-name alias: extern call sites use the bare name,
                 definitions are sa_f_<name> (komodo 63146 point 3);

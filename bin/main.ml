@@ -476,6 +476,7 @@ let cache_key opts flags path =
                 "noconstprop=" ^ env "SA_NO_CONSTPROP";
                 "noregalloc=" ^ env "SA_NO_REGALLOC";
                 "noallocinline=" ^ env "SA_NO_ALLOC_INLINE";
+                "noflushelide=" ^ env "SA_NO_FLUSH_ELIDE";
                 "sa_path=" ^ env "SA_PATH";
                 "sa_std_path=" ^ env "SA_STD_PATH";
                 "maxsrc=" ^ env "SA_MAX_SOURCE_BYTES";
