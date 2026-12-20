@@ -33092,6 +33092,92 @@ let test_call_slim () =
      Unix.putenv "SA_NO_INLINE" "0";
      report "call slim asm" false (Printexc.to_string e))
 
+(* inline expansion (komodo startup): Exported-with-body callees
+   inline like Normal (definition/symbol stay), and a body holding
+   call_indirect splices with the indirect call kept verbatim
+   (apply wrapper).  Kill switches restore the calls. *)
+let test_inline_exported_indirect () =
+  let src = prelude ^
+    "@const VT = vtable { call = @trip }\n\
+     @trip(&self: ptr) -> i64:\n\
+     L_E:\n    v = load self+0 as i64\n    r = mul v, 3\n\
+     \    r = add r, 1\n    !v\n    !self\n    return r\n\
+     @export exadd(a: i64, b: i64) -> i64:\n\
+     L_E:\n    t = add a, b\n    t = add t, 7\n\
+     \    !a\n    !b\n    return t\n\
+     @applyv(fn: ptr, cell: ptr) -> i64:\n\
+     L_E:\n    v = call_indirect fn(&cell)\n\
+     \    !fn\n    !cell\n    return v\n\
+     @main() -> i32:\n\
+     L_E:\n    i = 0 as i64\n    s = 0 as i64\n\
+     \    slot = alloc 16\n    store slot+8, &VT as ptr\n\
+     \    jmp L_LOOP\n\
+     L_LOOP:\n    r = call @exadd(i, 10)\n    s = add s, r\n    !r\n\
+     \    store slot+0, i as i64\n\
+     \    fnp = load slot+8 as ptr\n    fn = load fnp+0 as ptr\n\
+     \    cellp = ptr_add slot, 0\n\
+     \    v = call @applyv(fn, cellp)\n    s = add s, v\n    !v\n\
+     \    !fn\n    !fnp\n    !cellp\n\
+     \    i = add i, 1\n    lt = slt i, 1000\n\
+     \    br lt -> L_LOOP, L_DONE\n\
+     L_DONE:\n    !lt\n    ok = sgt s, 0\n\
+     \    !i\n    !s\n    !slot\n\
+     \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "inline exported/indirect interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let plan = Inline_asm.prepare m in
+     report "inline exported/indirect whitelist"
+       (Inline_asm.is_inlineable plan "exadd"
+        && Inline_asm.is_inlineable plan "applyv")
+       "exadd/applyv not inlineable";
+     Unix.putenv "SA_NO_CONSTPROP" "1";
+     let asm = Emit_asm.emit_asm m in
+     report "inline exported/indirect asm text"
+       (not (Util.contains asm "call sa_f_exadd")
+        && not (Util.contains asm "call sa_f_applyv")
+        && Util.contains asm "sa_f_exadd:")
+       "calls remain or exported definition gone";
+     Unix.putenv "SA_INLINE_EXPORTED" "0";
+     Unix.putenv "SA_INLINE_INDIRECT" "0";
+     let asm_off = Emit_asm.emit_asm m in
+     Unix.putenv "SA_INLINE_EXPORTED" "1";
+     Unix.putenv "SA_INLINE_INDIRECT" "1";
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     report "inline exported/indirect switches"
+       (Util.contains asm_off "call sa_f_exadd"
+        && Util.contains asm_off "call sa_f_applyv")
+       "kill switches did not restore calls";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_inlei_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "inlei.s" in
+     let opath = Filename.concat dir "inlei.o" in
+     let bpath = Filename.concat dir "inlei" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "inline exported/indirect asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     Unix.putenv "SA_INLINE_EXPORTED" "1";
+     Unix.putenv "SA_INLINE_INDIRECT" "1";
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     report "inline exported/indirect asm" false (Printexc.to_string e))
+
 let test_inline_asm () =
   let src = prelude ^
     "@addmul(a: i64, b: i64) -> i64:\n\
@@ -33409,7 +33495,7 @@ let test_inline_pure_rename () =
      Unix.putenv "SA_PROFILE" "";
      report "inline reject counter"
        (Util.contains line "expanded=2"
-        && Util.contains line "sig_kind=2")
+        && Util.contains line "sig_kind_external=2")
        ("profile line: " ^ line);
      let asm = Emit_asm.emit_asm m in
      report "inline pure-rename asm text"
@@ -35590,6 +35676,7 @@ let () =
   test_inline_fallible ();
   test_inline_try_nonfallible ();
   test_call_slim ();
+  test_inline_exported_indirect ();
   test_constprop_asm ();
   test_unix_proc ();
   test_bidi ();
