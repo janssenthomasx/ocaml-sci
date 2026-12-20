@@ -137,6 +137,10 @@ type fnctx = {
      current call/alloc/release: reload those immediately for
      load-latency slack, leave the rest stale *)
   mutable reload_hint : (string, unit) Hashtbl.t;
+  (* dirty-union merge: per-label bitmask (over ctx.pins order) of
+     pins that may be dirty on some incoming edge, from a forward
+     dataflow pass; labels adopt the union instead of flushing *)
+  label_dirty : (string, int) Hashtbl.t;
   (* precomputed "[rbp<off>]" per slot and sanitized label prefix:
      slot/label strings are built once per function instead of per
      instruction (compile-time hot path) *)
@@ -319,14 +323,7 @@ let invalidate_pins ctx =
     ctx.pins;
   ctx.reload_hint <- Hashtbl.create 4
 
-(* Control-flow merge point (branch/jump/label/try): flush valid
-   dirty pins and reload stale ones, so every pin is valid and
-   clean on every incoming path and the compile-time pin state
-   is path-independent at labels.  Stale pins therefore only
-   live in straight-line code between a call and the next
-   branch, where dead/overwritten pins skip their reload. *)
-let merge_pins ctx =
-  flush_pins ctx;
+let reload_stale_pins ctx =
   List.iter
     (fun (name, pin) ->
        if Hashtbl.mem ctx.stale_pins name then begin
@@ -337,6 +334,50 @@ let merge_pins ctx =
          Buffer.add_string ctx.buf (slot_op ctx name);
          Buffer.add_char ctx.buf '\n'
        end)
+    ctx.pins;
+  ctx.reload_hint <- Hashtbl.create 4
+
+(* Full merge (try): flush valid dirty pins and reload stale
+   ones.  Try reads the src slot directly on the error path, so
+   slots must be authoritative there. *)
+let merge_pins ctx =
+  flush_pins ctx;
+  reload_stale_pins ctx
+
+(* Dirty-union merge (komodo startup): a branch/jump no longer
+   flushes dirty pins to their slots on every loop iteration.
+   Stale pins still reload before the branch (both edges share
+   the state, and a stale pin must never meet a dirty-valid pin
+   at a label, where the label reload would clobber it with the
+   stale slot).  Dirty pins stay authoritative in registers;
+   slots are refreshed at the next safepoint flush (call/alloc/
+   release/try/return), which is the only place slot values are
+   observed (GC root scan, try/return slot reads of non-pinned
+   fallible regs).  At a label the compile-time dirty set adopts
+   the dataflow union over all incoming edges, so a later flush
+   covers pins dirtied on any path; flushing a pin that is clean
+   on the executed path rewrites the same value, harmless. *)
+let branch_merge_pins ctx = reload_stale_pins ctx
+
+let label_merge_pins ctx l =
+  if Hashtbl.length ctx.stale_pins > 0 then
+    (* Fallthrough stale pins: normalize fully on the fallthrough
+       path (flush first makes slot = pin, so the reload movs are
+       harmless if a jump path also executes them).  The movs sit
+       before the label, so jump paths skip them: compile-time
+       dirty state must still adopt the union mask below, never
+       the fallthrough-clean state merge_pins leaves behind. *)
+    merge_pins ctx;
+  let mask =
+    match Hashtbl.find_opt ctx.label_dirty l with
+    | Some m -> m
+    | None -> (1 lsl List.length ctx.pins) - 1
+  in
+  Hashtbl.clear ctx.dirty_pins;
+  List.iteri
+    (fun i (name, _) ->
+       if mask land (1 lsl i) <> 0 then
+         Hashtbl.replace ctx.dirty_pins name ())
     ctx.pins;
   ctx.reload_hint <- Hashtbl.create 4
 
@@ -1583,11 +1624,15 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
   let pins =
     if Sys.getenv_opt "SA_NO_REGALLOC" = Some "1" then []
     else begin
+      (* fused cmp+br dst (uses=0, br_uses=1) never writes its
+         pin on the fused path; pinning it wastes a register and
+         would make the dirty-union analysis lie about validity *)
       let cands = ref [] in
       Hashtbl.iter
         (fun name info ->
            let score = info.uses + info.br_uses + info.defs in
            if info.slot <> "" && info.defs >= 1 && score >= 4
+              && not (info.uses = 0 && info.br_uses = 1)
               && not (String.contains name '\000')
               && (match !fallible_payload with
                   | Some t -> not (Hashtbl.mem t name)
@@ -1633,8 +1678,100 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
         chosen (take (List.length chosen) phys)
     end
   in
+  (* Dirty-union dataflow: forward may-analysis over pin dirty
+     bits.  Transfer mirrors emission: a pinned dst write sets
+     its bit; safepoint flushes (call/alloc/try) clear all bits
+     then the dst write sets its own; release is treated as
+     no-flush (it only flushes for alloc roots, so keeping the
+     bits is the safe superset).  Label masks are the union over
+     fallthrough and jump predecessors. *)
+  let label_dirty : (string, int) Hashtbl.t = Hashtbl.create 8 in
+  if pins <> [] then begin
+    let pin_bit : (string, int) Hashtbl.t = Hashtbl.create 8 in
+    List.iteri
+      (fun i (name, _) -> Hashtbl.replace pin_bit name (1 lsl i)) pins;
+    let bit_of name =
+      match Hashtbl.find_opt pin_bit name with
+      | Some b -> b
+      | None -> 0
+    in
+    let label_idx : (string, int) Hashtbl.t = Hashtbl.create 16 in
+    for i = lo to hi - 1 do
+      match insts.(i).body with
+      | Label l -> Hashtbl.replace label_idx l i
+      | _ -> ()
+    done;
+    let n = hi - lo in
+    let in_mask = Array.make n 0 in
+    let param_bits =
+      List.fold_left
+        (fun acc p -> acc lor bit_of p.pname) 0 fsig.params
+    in
+    if n > 0 then in_mask.(0) <- param_bits;
+    let transfer i m =
+      match insts.(i).body with
+      | Call { dst; _ } | Call_indirect { dst; _ } ->
+          (match dst with Some d -> bit_of d | None -> 0)
+      | Alloc { dst; stack; _ } ->
+          if stack then m lor bit_of dst else bit_of dst
+      | Try_op { dst; _ } -> bit_of dst
+      | Try_bare _ -> 0
+      | Load { dst; _ } | Atomic_load { dst; _ }
+      | Atomic_rmw { dst; _ } | Borrow { dst; _ }
+      | Assign { dst; _ } | Op { dst; _ } | Ptr_add { dst; _ }
+      | Raw_cast { dst; _ } | Assume_safe { dst; _ }
+      | Assume_borrow { dst; _ } | Rdtsc dst -> m lor bit_of dst
+      | Cmpxchg { dst; ok; _ } ->
+          m lor bit_of dst
+          lor (match ok with Some o -> bit_of o | None -> 0)
+      | _ -> m
+    in
+    let in_queue = Array.make n false in
+    let enqueued = Array.make n false in
+    let queue = ref [] in
+    let push i =
+      if i >= lo && i < hi && not in_queue.(i - lo) then begin
+        in_queue.(i - lo) <- true;
+        enqueued.(i - lo) <- true;
+        queue := i :: !queue
+      end
+    in
+    if n > 0 then push lo;
+    while !queue <> [] do
+      let i = List.hd !queue in
+      queue := List.tl !queue;
+      in_queue.(i - lo) <- false;
+      let out = transfer i in_mask.(i - lo) in
+      let succ j =
+        if j >= lo && j < hi then begin
+          let merged = in_mask.(j - lo) lor out in
+          if merged <> in_mask.(j - lo) then begin
+            in_mask.(j - lo) <- merged;
+            push j
+          end
+          else if not enqueued.(j - lo) then push j
+        end
+      in
+      let succ_label l =
+        match Hashtbl.find_opt label_idx l with
+        | Some j -> succ j
+        | None -> ()
+      in
+      (match insts.(i).body with
+       | Jmp l -> succ_label l
+       | Br { then_label; else_label; _ } ->
+           succ_label then_label; succ_label else_label; succ (i + 1)
+       | Br_null { null_label; notnull_label; _ } ->
+           succ_label null_label; succ_label notnull_label; succ (i + 1)
+       | Return _ | Early_return | Panic _ | Panic_msg _ -> ()
+       | _ -> succ (i + 1))
+    done;
+    Hashtbl.iter
+      (fun l i -> Hashtbl.replace label_dirty l in_mask.(i - lo))
+      label_idx
+  end;
   let ctx =
-    { buf; fsig; reg_info; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; pins; dirty_pins = Hashtbl.create 8; stale_pins = Hashtbl.create 8; reload_hint = Hashtbl.create 4; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
+    { buf; fsig; reg_info; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; pins; dirty_pins = Hashtbl.create 8; stale_pins = Hashtbl.create 8; reload_hint = Hashtbl.create 4; label_dirty; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
   in
   (* same value as fn_label fsig, reusing the sanitized name
      already computed for label_prefix *)
@@ -1741,7 +1878,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
                      | _ ->
                          load_op ctx "rcx" bv;
                          emit ctx "    cmp rax, rcx"));
-               merge_pins ctx;
+               branch_merge_pins ctx;
                emit_cond_jump (compare_cc op unsigned) then_label else_label (j + 1);
                i := j + 1;
                true
@@ -1957,7 +2094,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
                    emit ctx "    add rax, rcx"));
          store_op ctx "rax" dst
      | Jmp l ->
-         merge_pins ctx;
+         branch_merge_pins ctx;
          if not (next_label_mem (!i + 1) l) then begin
            Buffer.add_string ctx.buf "    jmp ";
            add_local_label ctx l;
@@ -1968,14 +2105,14 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
           | Some _pin ->
               emit3 ctx "    cmp " (pin_operand ctx cond) ", 0"
           | _ -> emit3 ctx "    cmp qword ptr " (slot_op ctx cond) ", 0");
-         merge_pins ctx;
+         branch_merge_pins ctx;
          emit_cond_jump "ne" then_label else_label (!i + 1)
      | Br_null { reg; null_label; notnull_label } ->
          (match pin_of ctx reg with
           | Some _pin ->
               emit3 ctx "    cmp " (pin_operand ctx reg) ", 0"
           | _ -> emit3 ctx "    cmp qword ptr " (slot_op ctx reg) ", 0");
-         merge_pins ctx;
+         branch_merge_pins ctx;
          emit_cond_jump "e" null_label notnull_label (!i + 1)
      | Call { dst; func; args } ->
          let (fallible, ret_ty, target_label) = callee_info func in
@@ -2103,7 +2240,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      | Va_op _ -> emit_error "va_* instructions are not supported by the asm emitter"
      | Label l ->
          ctx.rax_cache <- None;
-         merge_pins ctx;
+         label_merge_pins ctx l;
          add_local_label ctx l;
          Buffer.add_string ctx.buf ":\n"
      | Native text ->
