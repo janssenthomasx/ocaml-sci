@@ -1152,13 +1152,18 @@ let emit_call_args ctx args =
       load_arg_op ctx "r8" a4.aval; load_arg_op ctx "r9" a5.aval;
       8 * extra + pad
 
-let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty =
+let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty ~preserve_pins =
   flush_pins ctx;
   let cleanup = emit_call_args ctx args in
   emit2 ctx "    call " (target_label);
   if cleanup > 0 then
     emit_imm ctx "    add rsp, " cleanup;
-  invalidate_pins ctx;
+  (* Pure SA callee exemption (komodo startup): see the
+     pure_callees closure in emit_asm.  Impure callees get no
+     exemption: a nested extern template may clobber a
+     callee-saved register the intermediate never pinned. *)
+  if preserve_pins then ctx.reload_hint <- Hashtbl.create 4
+  else invalidate_pins ctx;
   (match dst with
    | None -> ctx.rax_cache <- None
    | Some d ->
@@ -1304,7 +1309,7 @@ let scan_reload_hint ctx insts lo hi =
   ctx.reload_hint <- hint
 
 
-let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts buf =
+let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callees m fsig texts buf =
   (* range view: no per-function Array.sub copy of m.insts;
      inline expansion / constprop materialise only on change *)
   let (insts, lo, hi, ty_hints) =
@@ -1478,7 +1483,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts
   (* lazy table allocation: functions whose calls all inlined
      away (or with no Borrow) never pay for the cache tables *)
   let callee_cache
-      : (string, bool * prim_type * string) Hashtbl.t option ref =
+      : (string, bool * prim_type * string * bool) Hashtbl.t option ref =
     ref None
   in
   let callee_info func =
@@ -1498,8 +1503,9 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts
           | Some cs ->
               ( cs.return_fallible,
                 cs.return_ty,
-                if has_body cs then fn_label cs else sanitize func )
-          | None -> (false, I64, sanitize func)
+                (if has_body cs then fn_label cs else sanitize func),
+                has_body cs && Hashtbl.mem pure_callees func )
+          | None -> (false, I64, sanitize func, false)
         in
         Hashtbl.replace callee_cache func v;
         v
@@ -1637,7 +1643,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts
         set_ty dst rt
     | Ptr_add { dst; _ } -> set_ty dst Ptr
     | Call { dst = Some d; func; _ } ->
-        let (fallible, ret_ty, _label) = callee_info func in
+        let (fallible, ret_ty, _label, _preserve) = callee_info func in
         set_ty d ret_ty;
         if fallible then begin
           Hashtbl.replace (fallible_payload_tbl ()) d ret_ty;
@@ -2354,8 +2360,10 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts
          branch_merge_pins ctx;
          emit_cond_jump "e" null_label notnull_label (!i + 1)
      | Call { dst; func; args } ->
-         let (fallible, ret_ty, target_label) = callee_info func in
+         let (fallible, ret_ty, target_label, preserve_pins) =
+           callee_info func in
          emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty
+           ~preserve_pins
      | Call_indirect { dst; fn; args; _ } ->
          flush_pins ctx;
          let cleanup = emit_call_args ctx args in
@@ -138574,13 +138582,84 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
              [ fn_label fsig; sanitize fsig.fname ])
       m.sigs
   end;
+  (* Pure SA callees for the pin-preservation exemption
+     (komodo startup, route A): a defined Normal/Exported
+     callee whose transitive closure contains no clobber
+     source -- no call to external/unknown/non-Normal-Exported
+     sig, no call_indirect, no native -- preserves caller
+     pins by induction: every frame only writes pin registers
+     it push/pops itself, body emission never uses rbx/r12-r15
+     as scratch, and alloc/release templates preserve all pin
+     registers.  Panic never returns, so it is not a clobber
+     source.  Classification uses find_sig resolution (the
+     same sig the call target label comes from) and is
+     duplicate-name conservative: any sig with the name that
+     is external, non-Normal/Exported, or impure poisons the
+     name.  Inline expansion only expands calls already in
+     the original graph, so pre-expansion closure holds.
+     Cross-unit object callees resolve external here and get
+     no exemption.  One O(insts) pass plus reverse fixpoint. *)
+  let pure_callees : (string, unit) Hashtbl.t = Hashtbl.create 64 in
+  if mode <> Runtime then begin
+    let impure : (string, unit) Hashtbl.t = Hashtbl.create 64 in
+    let callers : (string, string list) Hashtbl.t =
+      Hashtbl.create 64 in
+    let candidate fsig =
+      has_body fsig
+      && (fsig.fkind = Normal || fsig.fkind = Exported)
+    in
+    List.iter
+      (fun fsig ->
+         if not (candidate fsig) then
+           Hashtbl.replace impure fsig.fname ()
+         else begin
+           let (lo, hi) = func_range m fsig in
+           for i = lo to hi - 1 do
+             match m.insts.(i).body with
+             | Call_indirect _ | Native _ ->
+                 Hashtbl.replace impure fsig.fname ()
+             | Call { func; _ } ->
+                 (match find_sig m func with
+                  | Some cs when candidate cs ->
+                      let prev =
+                        match Hashtbl.find_opt callers func with
+                        | Some l -> l | None -> []
+                      in
+                      Hashtbl.replace callers func
+                        (fsig.fname :: prev)
+                  | _ -> Hashtbl.replace impure fsig.fname ())
+             | _ -> ()
+           done
+         end)
+      m.sigs;
+    let queue = ref (Hashtbl.fold (fun n () acc -> n :: acc) impure []) in
+    while !queue <> [] do
+      let n = List.hd !queue in
+      queue := List.tl !queue;
+      match Hashtbl.find_opt callers n with
+      | None -> ()
+      | Some cs ->
+          List.iter
+            (fun c ->
+               if not (Hashtbl.mem impure c) then begin
+                 Hashtbl.replace impure c ();
+                 queue := c :: !queue
+               end)
+            cs
+    done;
+    List.iter
+      (fun fsig ->
+         if candidate fsig && not (Hashtbl.mem impure fsig.fname) then
+           Hashtbl.replace pure_callees fsig.fname ())
+      m.sigs
+  end;
   if mode <> Runtime then
     List.iter
       (fun fsig ->
          if has_body fsig
             && not (mode = Object && fsig.fkind = Test_func)
          then begin
-           emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts buf;
+           emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callees m fsig texts buf;
            if mode = Object && fsig.fkind <> Test_func then begin
              (* bare-name alias: extern call sites use the bare name,
                 definitions are sa_f_<name> (komodo 63146 point 3);
