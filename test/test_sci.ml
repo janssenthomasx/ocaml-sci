@@ -21918,6 +21918,199 @@ let test_alloc_free_slim () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "alloc free slim asm" false (Printexc.to_string e))
 
+(* wide compare (komodo startup): memcmp >=32B 32B-stride block path
+   and sa_string_starts_with/ends_with qword path must keep exact
+   semantics: first-diff unsigned byte value, diffs at block edges
+   and in the overlapping tail, unaligned bases, needle lengths
+   0/6/7/8/40/100/101, and affix offsets (bytes just outside the
+   needle window must not matter).  Dual route: interp + ASM. *)
+let test_wide_compare () =
+  let steps =
+    [ `Check ("call @memcmp(&a, &b, 32)", 0);
+      `Check ("call @memcmp(&a, &b, 33)", 0);
+      `Check ("call @memcmp(&a, &b, 64)", 0);
+      `Check ("call @memcmp(&a, &b, 100)", 0);
+      `Check ("call @memcmp(&a, &b, 31)", 0);
+      `Stmt "store b+32, 66 as u8";
+      `Check ("call @memcmp(&a, &b, 33)", -1);
+      `Check ("call @memcmp(&a, &b, 32)", 0);
+      `Stmt "store b+32, 65 as u8";
+      `Stmt "store b+63, 66 as u8";
+      `Check ("call @memcmp(&a, &b, 64)", -1);
+      `Check ("call @memcmp(&a, &b, 100)", -1);
+      `Stmt "store b+63, 65 as u8";
+      `Stmt "store b+31, 66 as u8";
+      `Check ("call @memcmp(&a, &b, 64)", -1);
+      `Stmt "store b+31, 65 as u8";
+      `Stmt "store a+40, 255 as u8";
+      `Stmt "store b+40, 0 as u8";
+      `Check ("call @memcmp(&a, &b, 100)", 255);
+      `Stmt "store a+40, 0 as u8";
+      `Stmt "store b+40, 255 as u8";
+      `Check ("call @memcmp(&a, &b, 100)", -255);
+      `Stmt "store a+40, 65 as u8";
+      `Stmt "store b+40, 65 as u8";
+      `Stmt "store b+99, 66 as u8";
+      `Check ("call @memcmp(&a, &b, 100)", -1);
+      `Stmt "store b+99, 65 as u8";
+      `Stmt "a3 = add a, 3";
+      `Stmt "b5 = add b, 5";
+      `Check ("call @memcmp(&a3, &b5, 64)", 0);
+      `Stmt "!a3";
+      `Stmt "!b5";
+      `Stmt "store b+68, 66 as u8";
+      `Stmt "a3 = add a, 3";
+      `Stmt "b5 = add b, 5";
+      `Check ("call @memcmp(&a3, &b5, 64)", -1);
+      `Stmt "!a3";
+      `Stmt "!b5";
+      `Stmt "store b+68, 65 as u8";
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 40)", 1);
+      `Stmt "store b+39, 66 as u8";
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 40)", 0);
+      `Stmt "store b+39, 65 as u8";
+      `Stmt "store b+8, 66 as u8";
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 40)", 0);
+      `Stmt "store b+8, 65 as u8";
+      `Stmt "store a+40, 66 as u8";
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 40)", 1);
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 40)", 1);
+      `Stmt "store a+40, 65 as u8";
+      `Stmt "store a+59, 66 as u8";
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 40)", 1);
+      `Stmt "store a+60, 66 as u8";
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 40)", 0);
+      `Stmt "store a+59, 65 as u8";
+      `Stmt "store a+60, 65 as u8";
+      `Stmt "store b+0, 66 as u8";
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 40)", 0);
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 40)", 0);
+      `Stmt "store b+0, 65 as u8";
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 7)", 1);
+      `Stmt "store b+6, 66 as u8";
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 7)", 0);
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 6)", 1);
+      `Stmt "store b+6, 65 as u8";
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 7)", 1);
+      `Stmt "store b+6, 66 as u8";
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 7)", 0);
+      `Stmt "store b+6, 65 as u8";
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 8)", 1);
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 8)", 1);
+      `Stmt "store b+7, 66 as u8";
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 8)", 0);
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 8)", 0);
+      `Stmt "store b+7, 65 as u8";
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 0)", 1);
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 0)", 1);
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 101)", 0);
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 101)", 0);
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 100)", 1);
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 100)", 1);
+      `Stmt "store b+99, 66 as u8";
+      `Check ("call @sa_string_starts_with(&a, 100, &b, 100)", 0);
+      `Check ("call @sa_string_ends_with(&a, 100, &b, 100)", 0);
+      `Stmt "store b+99, 65 as u8" ]
+  in
+  let nchecks =
+    List.length
+      (List.filter (function `Check _ -> true | `Stmt _ -> false) steps)
+  in
+  let body = Buffer.create 8192 in
+  List.iter
+    (function
+      | `Stmt s -> Printf.bprintf body "    %s\n" s
+      | `Check (expr, want) ->
+          Printf.bprintf body
+            "    r = %s\n    c = call @chk(r, %d)\n    cnt = add cnt, c\n    !c\n    !r\n"
+            expr want)
+    steps;
+  let src =
+    prog
+      (Printf.sprintf
+         {|@extern memcmp(&a: ptr, &b: ptr, len: u64) -> i32
+@extern sa_string_starts_with(&hay: ptr, hay_len: u64, &ndl: ptr, ndl_len: u64) -> i64
+@extern sa_string_ends_with(&hay: ptr, hay_len: u64, &ndl: ptr, ndl_len: u64) -> i64
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    ok = eq v, want
+    !v
+    !want
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 1
+L_N:
+    !ok
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    a = alloc 256
+    b = alloc 256
+    cnt = 0 as i64
+    i = 0 as i64
+    jmp L_FILL
+L_FILL:
+    p = add a, i
+    store p+0, 65 as u8
+    !p
+    q = add b, i
+    store q+0, 65 as u8
+    !q
+    i = add i, 1
+    lt = slt i, 128
+    br lt -> L_FILL, L_T1
+L_T1:
+    !lt
+%s    !a
+    !b
+    !i
+    ok = eq cnt, %d
+    !cnt
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_N:
+    !ok
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+         (Buffer.contents body) nchecks)
+  in
+  expect_run "wide compare interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     report "wide compare asm text"
+       (Util.contains asm ".Lmemcmp_32:"
+        && Util.contains asm ".Lsw_wide:"
+        && Util.contains asm ".Lew_wide:")
+       "32B memcmp / qword affix loops not emitted";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_wcmp_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "wcmp.s" in
+     let opath = Filename.concat dir "wcmp.o" in
+     let bpath = Filename.concat dir "wcmp" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "wide compare asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "wide compare asm" false (Printexc.to_string e))
+
 (* stdlib-mapping backend exits (komodo 59956): raw errno, process CPU
    time, bare-fd IO.  Dual route: interp + ASM must agree. *)
 let test_stdlib_exits () =
@@ -36119,6 +36312,7 @@ let () =
   test_heap_mt_lazy ();
   test_alloc_bump_inline ();
   test_alloc_free_slim ();
+  test_wide_compare ();
   test_interp_alloc_cap ();
   test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();

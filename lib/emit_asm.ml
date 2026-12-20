@@ -6879,11 +6879,18 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     e "    jmp .Lwide_memset"
   end;
   if not dynamic && declared "memcmp" && not (defined "memcmp") then begin
+    (* wide compare (komodo startup): >=32B takes 32B strides, four
+       qword xor-or per iteration with the first-diff locate on the
+       cold path; the overlapping final block at len-32 only ever
+       rechecks bytes already proven equal, so the exact unsigned
+       byte diff is unchanged and nothing reads past len. *)
     e {|memcmp:
     test rdx, rdx
     jz .Lmemcmp_eq
     cmp rdx, 8
     jb .Lmemcmp_byte
+    cmp rdx, 32
+    jae .Lmemcmp_32setup
     lea r8, [rdx-8]
     xor ecx, ecx
 .Lmemcmp_wide:
@@ -6899,6 +6906,58 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     mov rax, qword ptr [rdi+rcx]
     xor rax, qword ptr [rsi+rcx]
     jz .Lmemcmp_eq
+    jmp .Lmemcmp_diff
+.Lmemcmp_32setup:
+    lea r8, [rdx-32]
+    xor ecx, ecx
+.Lmemcmp_32:
+    cmp rcx, r8
+    jae .Lmemcmp_32tail
+    mov rax, qword ptr [rdi+rcx]
+    xor rax, qword ptr [rsi+rcx]
+    mov r9, qword ptr [rdi+rcx+8]
+    xor r9, qword ptr [rsi+rcx+8]
+    or rax, r9
+    mov r9, qword ptr [rdi+rcx+16]
+    xor r9, qword ptr [rsi+rcx+16]
+    or rax, r9
+    mov r9, qword ptr [rdi+rcx+24]
+    xor r9, qword ptr [rsi+rcx+24]
+    or rax, r9
+    test rax, rax
+    jnz .Lmemcmp_32diff
+    add rcx, 32
+    jmp .Lmemcmp_32
+.Lmemcmp_32tail:
+    mov rcx, r8
+    mov rax, qword ptr [rdi+rcx]
+    xor rax, qword ptr [rsi+rcx]
+    mov r9, qword ptr [rdi+rcx+8]
+    xor r9, qword ptr [rsi+rcx+8]
+    or rax, r9
+    mov r9, qword ptr [rdi+rcx+16]
+    xor r9, qword ptr [rsi+rcx+16]
+    or rax, r9
+    mov r9, qword ptr [rdi+rcx+24]
+    xor r9, qword ptr [rsi+rcx+24]
+    or rax, r9
+    test rax, rax
+    jz .Lmemcmp_eq
+.Lmemcmp_32diff:
+    mov rax, qword ptr [rdi+rcx]
+    xor rax, qword ptr [rsi+rcx]
+    jnz .Lmemcmp_diff
+    add rcx, 8
+    mov rax, qword ptr [rdi+rcx]
+    xor rax, qword ptr [rsi+rcx]
+    jnz .Lmemcmp_diff
+    add rcx, 8
+    mov rax, qword ptr [rdi+rcx]
+    xor rax, qword ptr [rsi+rcx]
+    jnz .Lmemcmp_diff
+    add rcx, 8
+    mov rax, qword ptr [rdi+rcx]
+    xor rax, qword ptr [rsi+rcx]
 .Lmemcmp_diff:
     bsf rax, rax
     shr rax, 3
@@ -38596,9 +38655,30 @@ sa_string_code_point_at|}
     ret|}
   end;
   if declared "sa_string_starts_with" && not (defined "sa_string_starts_with") then begin
+    (* wide affix compare (komodo startup): needle >=8B compares
+       qwords with an overlapping final qword at nlen-8, so no byte
+       past either buffer is read; short needles keep the byte loop *)
     e {|sa_string_starts_with:
     cmp rcx, rsi
     ja .Lsw_false
+    cmp rcx, 8
+    jb .Lsw_byte
+    lea r9, [rcx-8]
+    xor r8, r8
+.Lsw_wide:
+    cmp r8, r9
+    jae .Lsw_tail
+    mov rax, qword ptr [rdi+r8]
+    cmp rax, qword ptr [rdx+r8]
+    jne .Lsw_false
+    add r8, 8
+    jmp .Lsw_wide
+.Lsw_tail:
+    mov rax, qword ptr [rdi+r9]
+    cmp rax, qword ptr [rdx+r9]
+    jne .Lsw_false
+    jmp .Lsw_true
+.Lsw_byte:
     xor r8, r8
 .Lsw_loop:
     cmp r8, rcx
@@ -38622,13 +38702,30 @@ sa_string_code_point_at|}
     ja .Lew_false
     mov r8, rsi
     sub r8, rcx
+    lea rdi, [rdi+r8]
+    cmp rcx, 8
+    jb .Lew_byte
+    lea r9, [rcx-8]
+    xor r8, r8
+.Lew_wide:
+    cmp r8, r9
+    jae .Lew_tail
+    mov rax, qword ptr [rdi+r8]
+    cmp rax, qword ptr [rdx+r8]
+    jne .Lew_false
+    add r8, 8
+    jmp .Lew_wide
+.Lew_tail:
+    mov rax, qword ptr [rdi+r9]
+    cmp rax, qword ptr [rdx+r9]
+    jne .Lew_false
+    jmp .Lew_true
+.Lew_byte:
     xor r9, r9
 .Lew_loop:
     cmp r9, rcx
     jae .Lew_true
-    mov rax, r8
-    add rax, r9
-    movzx eax, byte ptr [rdi+rax]
+    movzx eax, byte ptr [rdi+r9]
     movzx r10d, byte ptr [rdx+r9]
     cmp eax, r10d
     jne .Lew_false
