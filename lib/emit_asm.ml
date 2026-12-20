@@ -5546,6 +5546,20 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     jne .Lsa_ha_zero_done
     mov rdi, rbx
     xor eax, eax
+    cmp r12, 64
+    ja .Lsa_ha_zero_loop
+    mov [rdi], rax
+    mov [rdi+8], rax
+    mov [rdi+16], rax
+    mov [rdi+24], rax
+    cmp r12, 32
+    je .Lsa_ha_zero_done
+    mov [rdi+32], rax
+    mov [rdi+40], rax
+    mov [rdi+48], rax
+    mov [rdi+56], rax
+    jmp .Lsa_ha_zero_done
+.Lsa_ha_zero_loop:
     cmp r12, 256
     ja .Lsa_ha_zero_rep
     mov rcx, r12
@@ -5634,14 +5648,10 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     sub rdx, rax
     shr rdx, 4
     lea rax, [rip + sa_heap_meta]
-    movzx edx, byte ptr [rax+rdx]
+    movzx r8d, byte ptr [rax+rdx]
     lea rax, [r12+1]
-    cmp rdx, rax
+    cmp r8, rax
     jne .Lsa_hf_done
-    lea rax, [rip + sa_heap]
-    mov rdx, rbx
-    sub rdx, rax
-    shr rdx, 4
     lea rax, [rip + sa_heap_meta]
     lea r8, [r12+65]
     mov byte ptr [rax+rdx], r8b
