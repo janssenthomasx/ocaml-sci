@@ -1336,7 +1336,18 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
           else if op_is_compare op then I1
           else if op_is_conversion op then
             (match target_ty with Some t -> t | None -> value_ty_of a)
-          else value_ty_of a
+          else
+            (* Arithmetic is 64-bit wide: never inherit a narrow lhs
+               type.  A u8 load shifted left holds 9 bits; tagging
+               the result u8 made a later lshr mask to 255 and drop
+               the overflow bit (komodo 71754).  Unsigned widens to
+               u64 (keeps udiv/ult/shr unsigned), else i64. *)
+            (match value_ty_of a with
+             | U8 | U16 | U32 | U64 -> U64
+             | F32 -> F32
+             | F64 -> F64
+             | Ptr -> Ptr
+             | _ -> I64)
         in
         set_ty dst rt
     | Ptr_add { dst; _ } -> set_ty dst Ptr

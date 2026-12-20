@@ -32123,6 +32123,54 @@ let test_peephole () =
      report "strength pow2 asm" (code = 0 && out = "ok\n")
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "strength pow2 asm" false (Printexc.to_string e));
+  (* narrow lhs must not tag arithmetic results narrow (komodo
+     71754): u8 load shl 1 holds 9 bits; later lshr/udiv/ult must
+     not mask to 255.  Direct lshr on the u8 itself still masks. *)
+  let src5 = prelude ^
+    "@main() -> i32:\nL_E:\n\
+    \    b = alloc 16\n    store b+0, 255 as u8\n\
+    \    v = load b+0 as u8\n    w = shl v, 1\n    r1 = lshr w, 1\n\
+    \    c1 = eq r1, 255\n    q2 = udiv w, 2\n    c2 = eq q2, 255\n\
+    \    hb = shl v, 56\n    ug = ugt hb, 0\n    c3 = eq ug, 1\n\
+    \    r3 = lshr hb, 56\n    c4 = eq r3, 255\n\
+    \    store b+8, 4294967295 as u32\n    v32 = load b+8 as u32\n\
+    \    w32 = shl v32, 1\n    r32 = lshr w32, 1\n\
+    \    c5 = eq r32, 4294967295\n    d1 = lshr v, 1\n\
+    \    c6 = eq d1, 127\n    s1 = and c1, c2\n    s2 = and c3, c4\n\
+    \    s3 = and c5, c6\n    s4 = and s1, s2\n    ok = and s4, s3\n\
+    \    !v\n    !w\n    !r1\n    !q2\n    !hb\n    !ug\n    !r3\n\
+    \    !v32\n    !w32\n    !r32\n    !d1\n    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    !b\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    !b\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "narrow widen interp" src5 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src5 in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_NO_CONSTPROP" "1";
+     let asm = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_narrow_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "narrow.s" in
+     let opath = Filename.concat dir "narrow.o" in
+     let bpath = Filename.concat dir "narrow" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "narrow widen asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "narrow widen asm" false (Printexc.to_string e));
   expect_run "peephole cond-value interp" src2 0 "ok\n";
   (try
      let m = Compile.load_source ~filename:"<test>" src2 in
