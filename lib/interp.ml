@@ -19971,7 +19971,8 @@ and call_builtin it name args =
          stdio/cwd; cfg 64B: stdin/stdout/stderr i32 at 0/4/8
          (-1 inherit, -2 /dev/null, -3 close, >=0 dup2 source),
          flags u32 at 12 (1 setsid, 2 keep SIGPIPE disposition,
-         4 close_fds, 8 PATH search; default resets SIGPIPE
+         4 close_fds, 8 PATH search, 16 exec_fail_127,
+         close i32 table at 40/48, reserved 36/56 zero; default resets SIGPIPE
          like spawn), cwd ptr at 16,
          cwd_len u64 at 24, pgid i32 at 32 (0 none, -1 own pid,
          >0 group).  Exec/setup failure returns -errno via an
@@ -20005,13 +20006,35 @@ and call_builtin it name args =
         else None
       in
       let pgid = if has_cfg then Int64.to_int (cfg_off 32 I32) else 0 in
+      let reserved_bad =
+        has_cfg && (cfg_off 36 U32 <> 0L || cfg_off 56 U64 <> 0L) in
+      let close_len =
+        if has_cfg then Int64.to_int (cfg_off 48 U64) else 0 in
+      let close_ptr_v =
+        if has_cfg then
+          (match decode_ptr it cfg_v with
+           | Some (b, o) -> mem_load it (VPtr (b, Int64.add o 40L)) Ptr
+           | None -> null_ptr)
+        else null_ptr in
+      let close_fds =
+        if close_len > 0 && close_len <= 65536
+           && to_int64 close_ptr_v <> 0L then
+          List.init close_len (fun i ->
+            match decode_ptr it close_ptr_v with
+            | Some (b, o) ->
+                Int64.to_int (to_int64 (mem_load it
+                  (VPtr (b, Int64.add o (Int64.of_int (i * 4)))) I32))
+            | None -> -1)
+        else [] in
       let bad_stdio = Array.exists (fun f -> f < -3) stdio in
       if path = "" || argv_len <= 0 || bad_stdio
-         || flags land (lnot 15) <> 0
+         || flags land (lnot 31) <> 0
+         || reserved_bad
+         || close_len < 0 || close_len > 65536
+         || (close_len > 0 && to_int64 close_ptr_v = 0L)
          || (flags land 8 <> 0 && String.length path > 1024)
          || (flags land 1 <> 0 && pgid <> 0)
          || (has_cfg && cfg_off 16 Ptr = 0L && cfg_off 24 U64 <> 0L)
-         || (match cwd with Some "" -> true | _ -> false)
       then begin last_errno_state := 22L; VInt (-22L) end
       else begin
         let argv = proc_parse_argv it (need 2) argv_len in
@@ -20044,10 +20067,10 @@ and call_builtin it name args =
           end
         in
         let total =
-          List.fold_left (fun a x -> a + String.length x + 1)
-            (String.length path + 1
-             + (match cwd with Some c -> String.length c + 1 | None -> 0))
-            (argv @ envp)
+          List.fold_left (fun a x -> a + String.length x)
+            (String.length path
+             + (match cwd with Some c -> String.length c | None -> 0))
+            (argv @ (if to_int64 (need 4) = 0L then [] else envp))
         in
         if total > 1048576 then begin
           last_errno_state := 7L; VInt (-7L)
@@ -20059,38 +20082,50 @@ and call_builtin it name args =
              flush_all ();
              match Unix.fork () with
              | 0 ->
+                 let bit16 = flags land 16 <> 0 in
+                 let prerr () =
+                   (try ignore (Unix.write Unix.stderr
+                      (Bytes.of_string "sa_unix_spawn: exec failed\n") 0 27)
+                    with _ -> ());
+                   Unix._exit 127 in
                  (try
                     Unix.close xerr_r;
-                    if flags land 1 <> 0 then ignore (Unix.setsid ())
-                    else if pgid <> 0 then begin
-                      let r = unix_setpgid 0 (if pgid < 0 then 0 else pgid) in
-                      if r < 0 then
-                        raise (Unix.Unix_error
-                                 ((match -r with
-                                   | 1 -> Unix.EPERM | 3 -> Unix.ESRCH
-                                   | 13 -> Unix.EACCES
-                                   | 22 -> Unix.EINVAL | _ -> Unix.EIO),
-                                  "spawn", ""))
-                    end;
-                    (match cwd with Some c -> Unix.chdir c | None -> ());
+                    if bit16 then Unix.close xerr_w;
                     let targets =
                       [| Unix.stdin; Unix.stdout; Unix.stderr |] in
-                    (* pre-dup all sources >= 10 first so 0/1 swaps
-                       read the original fds *)
-                    let temps =
-                      Array.map
-                        (fun src ->
-                           if src >= 0 then begin
-                             let tmp = unix_dup_min_c src 10 in
-                             if tmp < 0 then
-                               raise (Unix.Unix_error
-                                        (Unix.EBADF, "spawn", ""));
-                             tmp
-                           end else -1)
-                        stdio
-                    in
+                    let temps = Array.make 3 (-1) in
+                    let predup_failed = ref false in
                     Array.iteri
                       (fun i src ->
+                         if src >= 0 then begin
+                           let tmp = unix_dup_min_c src 10 in
+                           if tmp < 0 then predup_failed := true
+                           else temps.(i) <- tmp
+                         end)
+                      stdio;
+                    if !predup_failed then begin
+                      if not bit16 then
+                        raise (Unix.Unix_error (Unix.EBADF, "spawn", ""));
+                      (* establish child stderr first (spec section 10) *)
+                      (match stdio.(2) with
+                       | -1 -> ()
+                       | -3 -> (try Unix.close Unix.stderr with _ -> ())
+                       | -2 ->
+                           (try
+                              let fd = Unix.openfile "/dev/null"
+                                  [Unix.O_WRONLY] 0 in
+                              Unix.dup2 fd Unix.stderr;
+                              if (Obj.magic fd : int) > 2 then Unix.close fd
+                            with _ -> Unix._exit 127)
+                       | _ ->
+                           if temps.(2) < 0 then Unix._exit 127
+                           else (try Unix.dup2 (Obj.magic temps.(2)) Unix.stderr
+                                 with _ -> Unix._exit 127));
+                      prerr ()
+                    end;
+                    List.iter
+                      (fun i ->
+                         let src = stdio.(i) in
                          if src = -3 then Unix.close targets.(i)
                          else if src = -2 then begin
                            let fd =
@@ -20103,7 +20138,26 @@ and call_builtin it name args =
                            Unix.dup2 (Obj.magic temps.(i)) targets.(i);
                            Unix.close (Obj.magic temps.(i))
                          end)
-                      stdio;
+                      [2; 0; 1];
+                    List.iter
+                      (fun fd ->
+                         if fd > 2
+                            && fd <> (Obj.magic xerr_r : int)
+                            && fd <> (Obj.magic xerr_w : int) then
+                           (try Unix.close (Obj.magic fd) with _ -> ()))
+                      close_fds;
+                    if flags land 1 <> 0 then ignore (Unix.setsid ())
+                    else if pgid <> 0 then begin
+                      let r = unix_setpgid 0 (if pgid < 0 then 0 else pgid) in
+                      if r < 0 then
+                        raise (Unix.Unix_error
+                                 ((match -r with
+                                   | 1 -> Unix.EPERM | 3 -> Unix.ESRCH
+                                   | 13 -> Unix.EACCES
+                                   | 22 -> Unix.EINVAL | _ -> Unix.EIO),
+                                  "spawn", ""))
+                    end;
+                    (match cwd with Some c -> Unix.chdir c | None -> ());
                     if flags land 4 <> 0 then
                       unix_close_fds_c (Obj.magic xerr_w);
                     if flags land 2 = 0 then
@@ -20130,20 +20184,26 @@ and call_builtin it name args =
                     in
                     try_exec candidates
                   with Unix.Unix_error (code, _, _) ->
-                    (try
-                       let buf = Bytes.create 4 in
-                       Bytes.set_int32_le buf 0
-                         (Int32.of_int (errno_of_unix_error code));
-                       ignore (Unix.write xerr_w buf 0 4)
-                     with _ -> ());
-                    Unix._exit 127
+                    if bit16 then prerr ()
+                    else begin
+                      (try
+                         let buf = Bytes.create 4 in
+                         Bytes.set_int32_le buf 0
+                           (Int32.of_int (errno_of_unix_error code));
+                         ignore (Unix.write xerr_w buf 0 4)
+                       with _ -> ());
+                      Unix._exit 127
+                    end
                   | _ ->
-                    (try
-                       let buf = Bytes.create 4 in
-                       Bytes.set_int32_le buf 0 5l;
-                       ignore (Unix.write xerr_w buf 0 4)
-                     with _ -> ());
-                    Unix._exit 127)
+                    if bit16 then prerr ()
+                    else begin
+                      (try
+                         let buf = Bytes.create 4 in
+                         Bytes.set_int32_le buf 0 5l;
+                         ignore (Unix.write xerr_w buf 0 4)
+                       with _ -> ());
+                      Unix._exit 127
+                    end)
              | pid ->
                  Unix.close xerr_w;
                  let buf = Bytes.create 4 in

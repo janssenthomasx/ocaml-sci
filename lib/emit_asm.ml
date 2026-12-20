@@ -14401,7 +14401,7 @@ sa_setitimer sa_getitimer|}
          112 stdin 120 stdout 128 stderr 136 xerr_errno
          144 pipe fds (2 x i32) 152 read_got 160 env_ptr
          168 cand_buf 176 path_cursor 184 best_errno
-         192 elem_end 200 argv_ptr 208 stdio temps[3].  flags: 4 close_fds,
+         192 elem_end 200 argv_ptr 208 stdio temps[3] 232 close_ptr 240 close_len. flags: 4 close_fds,
          8 PATH search (execvpe-style, PATH from envp). *)
       e {|sa_unix_spawn:
     push rbx
@@ -14409,14 +14409,14 @@ sa_setitimer sa_getitimer|}
     push r13
     push r14
     push r15
-    sub rsp, 232
+    sub rsp, 248
     mov rbx, rdi
     mov r12, rsi
     mov r13, rdx
     mov r14, rcx
     mov r15, r8
     mov [rsp], r9
-    mov rax, [rsp+280]
+    mov rax, [rsp+296]
     mov [rsp+56], rax
     mov qword ptr [rsp+112], -1
     mov qword ptr [rsp+120], -1
@@ -14425,6 +14425,8 @@ sa_setitimer sa_getitimer|}
     mov qword ptr [rsp+80], 0
     mov qword ptr [rsp+88], 0
     mov qword ptr [rsp+96], 0
+    mov qword ptr [rsp+232], 0
+    mov qword ptr [rsp+240], 0
     test rbx, rbx
     jz .Lspawn_einval
     test r12, r12
@@ -14462,7 +14464,7 @@ sa_setitimer sa_getitimer|}
     jl .Lspawn_einval
     mov ecx, [rax+12]
     mov [rsp+72], rcx
-    test ecx, -16
+    test ecx, -32
     jnz .Lspawn_einval
     mov rcx, [rax+16]
     mov [rsp+88], rcx
@@ -14470,6 +14472,23 @@ sa_setitimer sa_getitimer|}
     mov [rsp+96], rcx
     movsxd rcx, dword ptr [rax+32]
     mov [rsp+80], rcx
+    cmp dword ptr [rax+36], 0
+    jne .Lspawn_einval
+    cmp qword ptr [rax+56], 0
+    jne .Lspawn_einval
+    mov rcx, [rax+40]
+    mov [rsp+232], rcx
+    mov rcx, [rax+48]
+    mov [rsp+240], rcx
+    cmp rcx, 0
+    jl .Lspawn_einval
+    cmp rcx, 65536
+    ja .Lspawn_einval
+    test rcx, rcx
+    jz .Lspawn_close_ok
+    cmp qword ptr [rsp+232], 0
+    je .Lspawn_einval
+.Lspawn_close_ok:
     cmp qword ptr [rsp+96], 0
     jl .Lspawn_einval
     cmp qword ptr [rsp+96], 1048576
@@ -14482,7 +14501,7 @@ sa_setitimer sa_getitimer|}
     cmp qword ptr [rsp+88], 0
     je .Lspawn_pgid_ok
     cmp qword ptr [rsp+96], 0
-    je .Lspawn_einval
+    jne .Lspawn_pgid_ok
 .Lspawn_pgid_ok:
     test qword ptr [rsp+72], 8
     jz .Lspawn_pathlen_ok
@@ -14520,7 +14539,29 @@ sa_setitimer sa_getitimer|}
     test rax, rax
     jnz .Lspawn_fail
 .Lspawn_mmap:
-    cmp qword ptr [rsp+8], 1048576
+    mov rax, r12
+    add rax, [rsp+96]
+    xor ecx, ecx
+.Lspawn_staged_argv:
+    cmp rcx, r14
+    jae .Lspawn_staged_env_init
+    lea rdx, [rcx*2]
+    add rax, [r13+rdx*8+8]
+    inc rcx
+    jmp .Lspawn_staged_argv
+.Lspawn_staged_env_init:
+    test r15, r15
+    jz .Lspawn_staged_done
+    xor ecx, ecx
+.Lspawn_staged_env:
+    cmp rcx, [rsp+40]
+    jae .Lspawn_staged_done
+    lea rdx, [rcx*2]
+    add rax, [r15+rdx*8+8]
+    inc rcx
+    jmp .Lspawn_staged_env
+.Lspawn_staged_done:
+    cmp rax, 1048576
     ja .Lspawn_e2big
     mov rsi, [rsp+8]
     add rsi, 4095
@@ -14639,6 +14680,111 @@ sa_setitimer sa_getitimer|}
     mov edi, [rsp+144]
     mov eax, 3
     syscall
+    test qword ptr [rsp+72], 16
+    jz .Lspawn_child_stdio_entry
+    mov edi, [rsp+148]
+    mov eax, 3
+    syscall
+.Lspawn_child_stdio_entry:
+.Lspawn_child_stdio:|};
+      (* pre-dup all stdio sources to >= 10 so swaps work *)
+      e {|    xor r12d, r12d
+.Lspawn_predup_top:
+    cmp r12, 3
+    jae .Lspawn_stdio_begin
+    mov qword ptr [rsp+208+r12*8], -1
+    mov rax, [rsp+112+r12*8]
+    cmp rax, 0
+    jl .Lspawn_predup_next
+    mov rdi, rax
+    mov esi, 1030
+    mov edx, 10
+    mov eax, 72
+    syscall
+    cmp rax, 0
+    jl .Lspawn_predup_err
+    mov [rsp+208+r12*8], rax
+.Lspawn_predup_next:
+    inc r12
+    jmp .Lspawn_predup_top
+.Lspawn_stdio_begin:
+    xor r12d, r12d
+.Lspawn_stdio_top:
+    cmp r12, 3
+    jae .Lspawn_child_closetable
+    mov r13, r12
+    test r12, r12
+    jnz .Lspawn_stdio_map
+    mov r13d, 2
+    jmp .Lspawn_stdio_have
+.Lspawn_stdio_map:
+    dec r13
+.Lspawn_stdio_have:
+    mov rax, [rsp+112+r13*8]
+    cmp rax, -1
+    je .Lspawn_stdio_next
+    cmp rax, -3
+    je .Lspawn_stdio_close
+    cmp rax, -2
+    je .Lspawn_stdio_null
+    mov rdi, [rsp+208+r13*8]
+    mov rsi, r13
+    mov eax, 33
+    syscall
+    cmp rax, 0
+    jl .Lspawn_child_err
+    mov eax, 3
+    syscall
+    jmp .Lspawn_stdio_next
+.Lspawn_stdio_close:
+    mov rdi, r13
+    mov eax, 3
+    syscall
+    jmp .Lspawn_stdio_next
+.Lspawn_stdio_null:
+    mov rdi, [rsp+104]
+    xor esi, esi
+    test r13, r13
+    jz .Lspawn_null_open
+    mov esi, 1
+.Lspawn_null_open:
+    xor edx, edx
+    mov eax, 2
+    syscall
+    cmp rax, 0
+    jl .Lspawn_child_err
+    cmp rax, r13
+    je .Lspawn_stdio_next
+    mov rdi, rax
+    mov rsi, r13
+    mov eax, 33
+    syscall
+    cmp rax, 0
+    jl .Lspawn_child_err
+    mov eax, 3
+    syscall
+.Lspawn_stdio_next:
+    inc r12
+    jmp .Lspawn_stdio_top
+.Lspawn_child_closetable:
+    xor r12d, r12d
+.Lspawn_ct_top:
+    cmp r12, [rsp+240]
+    jae .Lspawn_child_session
+    mov rax, [rsp+232]
+    movsxd rdi, dword ptr [rax+r12*4]
+    cmp rdi, 2
+    jle .Lspawn_ct_next
+    cmp edi, [rsp+144]
+    je .Lspawn_ct_next
+    cmp edi, [rsp+148]
+    je .Lspawn_ct_next
+    mov eax, 3
+    syscall
+.Lspawn_ct_next:
+    inc r12
+    jmp .Lspawn_ct_top
+.Lspawn_child_session:
     test qword ptr [rsp+72], 1
     jz .Lspawn_child_pgid
     mov eax, 112
@@ -14661,84 +14807,12 @@ sa_setitimer sa_getitimer|}
     jl .Lspawn_child_err
 .Lspawn_child_cwd:
     cmp qword ptr [rsp+88], 0
-    je .Lspawn_child_stdio
+    je .Lspawn_child_closefds
     mov rdi, [rsp+88]
     mov eax, 80
     syscall
     cmp rax, 0
     jl .Lspawn_child_err
-.Lspawn_child_stdio:|};
-      (* pre-dup all stdio sources to >= 10 so swaps work *)
-      e {|    xor r12d, r12d
-.Lspawn_predup_top:
-    cmp r12, 3
-    jae .Lspawn_stdio_begin
-    mov qword ptr [rsp+208+r12*8], -1
-    mov rax, [rsp+112+r12*8]
-    cmp rax, 0
-    jl .Lspawn_predup_next
-    mov rdi, rax
-    mov esi, 1030
-    mov edx, 10
-    mov eax, 72
-    syscall
-    cmp rax, 0
-    jl .Lspawn_child_err
-    mov [rsp+208+r12*8], rax
-.Lspawn_predup_next:
-    inc r12
-    jmp .Lspawn_predup_top
-.Lspawn_stdio_begin:
-    xor r12d, r12d
-.Lspawn_stdio_top:
-    cmp r12, 3
-    jae .Lspawn_child_closefds
-    mov rax, [rsp+112+r12*8]
-    cmp rax, -1
-    je .Lspawn_stdio_next
-    cmp rax, -3
-    je .Lspawn_stdio_close
-    cmp rax, -2
-    je .Lspawn_stdio_null
-    mov rdi, [rsp+208+r12*8]
-    mov rsi, r12
-    mov eax, 33
-    syscall
-    cmp rax, 0
-    jl .Lspawn_child_err
-    mov eax, 3
-    syscall
-    jmp .Lspawn_stdio_next
-.Lspawn_stdio_close:
-    mov rdi, r12
-    mov eax, 3
-    syscall
-    jmp .Lspawn_stdio_next
-.Lspawn_stdio_null:
-    mov rdi, [rsp+104]
-    xor esi, esi
-    test r12, r12
-    jz .Lspawn_null_open
-    mov esi, 1
-.Lspawn_null_open:
-    xor edx, edx
-    mov eax, 2
-    syscall
-    cmp rax, 0
-    jl .Lspawn_child_err
-    cmp rax, r12
-    je .Lspawn_stdio_next
-    mov rdi, rax
-    mov rsi, r12
-    mov eax, 33
-    syscall
-    cmp rax, 0
-    jl .Lspawn_child_err
-    mov eax, 3
-    syscall
-.Lspawn_stdio_next:
-    inc r12
-    jmp .Lspawn_stdio_top
 .Lspawn_child_closefds:
     test qword ptr [rsp+72], 4
     jz .Lspawn_child_sigpipe|};
@@ -14911,7 +14985,50 @@ sa_setitimer sa_getitimer|}
     mov rax, [rsp+184]
     neg rax
     jmp .Lspawn_child_err
+.Lspawn_predup_err:
+    test qword ptr [rsp+72], 16
+    jz .Lspawn_child_err
+    mov rax, [rsp+128]
+    cmp rax, -1
+    je .Lspawn_prerr
+    cmp rax, -3
+    je .Lspawn_stderr_close
+    cmp rax, -2
+    je .Lspawn_stderr_null
+    mov rdi, [rsp+224]
+    cmp rdi, 0
+    jl .Lspawn_exit127
+    mov esi, 2
+    mov eax, 33
+    syscall
+    cmp rax, 0
+    jl .Lspawn_exit127
+    jmp .Lspawn_prerr
+.Lspawn_stderr_close:
+    mov edi, 2
+    mov eax, 3
+    syscall
+    jmp .Lspawn_prerr
+.Lspawn_stderr_null:
+    mov rdi, [rsp+104]
+    mov esi, 1
+    xor edx, edx
+    mov eax, 2
+    syscall
+    cmp rax, 0
+    jl .Lspawn_exit127
+    cmp rax, 2
+    je .Lspawn_prerr
+    mov rdi, rax
+    mov esi, 2
+    mov eax, 33
+    syscall
+    cmp rax, 0
+    jl .Lspawn_exit127
+    jmp .Lspawn_prerr
 .Lspawn_child_err:
+    test qword ptr [rsp+72], 16
+    jnz .Lspawn_prerr
     neg rax
     mov [rsp+136], eax
     mov edi, [rsp+148]
@@ -14919,6 +15036,24 @@ sa_setitimer sa_getitimer|}
     mov edx, 4
     mov eax, 1
     syscall
+    mov edi, 127
+    mov eax, 231
+    syscall
+    ud2
+.Lspawn_prerr:
+    lea rsi, [rsp-32]
+    mov rax, 0x5f78696e755f6173
+    mov [rsi], rax
+    mov rax, 0x65203a6e77617073
+    mov [rsi+8], rax
+    mov rax, 0x6c69616620636578
+    mov [rsi+16], rax
+    mov dword ptr [rsi+24], 0x000a6465
+    mov edi, 2
+    mov edx, 27
+    mov eax, 1
+    syscall
+.Lspawn_exit127:
     mov edi, 127
     mov eax, 231
     syscall
@@ -15002,7 +15137,7 @@ sa_setitimer sa_getitimer|}
     neg rcx|};
       errno_write "rcx";
       e {|.Lspawn_ret:
-    add rsp, 232
+    add rsp, 248
     pop r15
     pop r14
     pop r13

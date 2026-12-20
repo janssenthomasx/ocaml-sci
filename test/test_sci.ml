@@ -33378,7 +33378,9 @@ let test_unix_spawn () =
     \    c = call @chk(pid, -9)\n    cnt = add cnt, c\n    !c\n    !pid\n\
     \    store cfg+4, -1 as i32\n    store cfg+12, 16 as u32\n\
     \    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &cfg)\n\
-    \    c = call @chk(pid, -22)\n    cnt = add cnt, c\n    !c\n    !pid\n\
+    \    pos = sgt pid, 0\n    c = call @chk(pos, 1)\n    cnt = add cnt, c\n    !c\n    !pos\n\
+    \    w = call @sa_unix_waitpid(pid, &st, 0)\n    !w\n    !pid\n\
+    \    v = load st+0 as i32\n    c = call @chk(v, 0)\n    cnt = add cnt, c\n    !c\n    !v\n\
     \    store cfg+12, 1 as u32\n    store cfg+32, 5 as i32\n\
     \    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &cfg)\n\
     \    c = call @chk(pid, -22)\n    cnt = add cnt, c\n    !c\n    !pid\n\
@@ -33479,8 +33481,130 @@ let test_unix_spawn () =
     r = call @sa_fd_close(fd)
     !r
     !fd
-    \    !np\n    !argv\n    !envp\n    !cfg\n    !slot\n    !buf\n    !st\n\
-    \    ok = eq cnt, 29\n    !cnt\n    br ok -> L_Y, L_N\n\
+    closelist = alloc 32
+    store cfg+0, -2 as i32
+    store cfg+4, -2 as i32
+    store cfg+12, 16 as u32
+    store cfg+16, 0 as u64
+    store cfg+24, 0 as u64
+    store cfg+32, 0 as i32
+    store cfg+36, 0 as u32
+    store cfg+40, 0 as u64
+    store cfg+48, 0 as u64
+    store cfg+56, 0 as u64
+    r = call @sa_std_fs_open_write(&OUTP, 18, 1, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    h = load slot+0 as u64
+    r = call @sa_std_fd_as_raw(h, &slot)
+    !r
+    !h
+    fd = load slot+0 as i32
+    store cfg+8, fd as i32
+    store argv+0, &NOPEP as ptr
+    store argv+8, 20 as u64
+    pid = call @sa_unix_spawn(&NOPEP, 20, &argv, 1, &np, 0, &cfg)
+    pos = sgt pid, 0
+    c = call @chk(pos, 1)
+    cnt = add cnt, c
+    !c
+    !pos
+    w = call @sa_unix_waitpid(pid, &st, 0)
+    c = call @chk(w, pid)
+    cnt = add cnt, c
+    !c
+    !w
+    !pid
+    v = load st+0 as i32
+    c = call @chk(v, 32512)
+    cnt = add cnt, c
+    !c
+    !v
+    r = call @sa_fd_close(fd)
+    !r
+    !fd
+    r = call @sa_std_fs_open_read(&OUTP, 18, &slot)
+    c = call @chk(r, 0)
+    cnt = add cnt, c
+    !c
+    !r
+    h = load slot+0 as u64
+    r = call @sa_std_fd_as_raw(h, &slot)
+    !r
+    !h
+    fd = load slot+0 as i32
+    n = call @sa_fd_read(fd, &buf, 64)
+    c = call @chk(n, 27)
+    cnt = add cnt, c
+    !c
+    !n
+    b0 = load buf+0 as u8
+    c = call @chk(b0, 115)
+    cnt = add cnt, c
+    !c
+    !b0
+    b26 = load buf+26 as u8
+    c = call @chk(b26, 10)
+    cnt = add cnt, c
+    !c
+    !b26
+    store cfg+36, 1 as u32
+    pid = call @sa_unix_spawn(&TRUEP, 9, &argv, 1, &np, 0, &cfg)
+    c = call @chk(pid, -22)
+    cnt = add cnt, c
+    !c
+    !pid
+    store cfg+36, 0 as u32
+    store cfg+8, -2 as i32
+    store cfg+12, 0 as u32
+    store closelist+0, fd as i32
+    store closelist+4, 0 as i32
+    store closelist+8, 1 as i32
+    store closelist+12, 2 as i32
+    store closelist+16, -5 as i32
+    store closelist+20, fd as i32
+    store cfg+40, closelist as ptr
+    store cfg+48, 6 as u64
+    store argv+0, &SHP as ptr
+    store argv+8, 7 as u64
+    store argv+16, &DASHC as ptr
+    store argv+24, 2 as u64
+    store argv+32, &FDSCRIPT as ptr
+    store argv+40, 42 as u64
+    r = call @sa_std_fs_open_write(&OUTP, 18, 1, &slot)
+    !r
+    h = load slot+0 as u64
+    r = call @sa_std_fd_as_raw(h, &slot)
+    !r
+    !h
+    ofd = load slot+0 as i32
+    store cfg+4, ofd as i32
+    pid = call @sa_unix_spawn(&SHP, 7, &argv, 3, &np, 0, &cfg)
+    pos = sgt pid, 0
+    c = call @chk(pos, 1)
+    cnt = add cnt, c
+    !c
+    !pos
+    w = call @sa_unix_waitpid(pid, &st, 0)
+    !w
+    !pid
+    r = call @sa_fd_close(ofd)
+    !r
+    !ofd
+    r = call @sa_fd_close(fd)
+    !r
+    !fd
+    !np
+    !argv
+    !envp
+    !cfg
+    !slot
+    !buf
+    !st
+
+    \    ok = eq cnt, 40\n    !cnt\n    br ok -> L_Y, L_N\n\
      L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
      L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
   in

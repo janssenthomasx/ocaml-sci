@@ -53,7 +53,7 @@ parent's wait.
 - cfg null inherits stdio and cwd. cfg is 64 bytes: stdin/
   stdout/stderr i32 at 0/4/8 (-1 inherit, -2 /dev/null, -3 close
   in child, >= 0 dup2 that fd onto the slot; sources are first
-  duped to >= 10 so swaps work), flags u32 at 12 (1 = setsid,
+  duped to >= 10 so swaps work), flags u32 at 12 (1 = setsid, 16 = exec_fail_127 prerr+127, close i32 table at 40/48, reserved 36/56 zero,
   2 = keep SIGPIPE disposition; other bits -EINVAL), cwd ptr
   at 16 + cwd_len u64 at 24 (null/0 inherits), pgid i32 at 32
   (0 none, -1 own pid as new group, > 0 join group; setsid and
