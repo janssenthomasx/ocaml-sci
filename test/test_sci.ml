@@ -32455,6 +32455,65 @@ let test_peephole () =
      report "dirty union merge asm" (code = 0 && out = "ok\n")
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "dirty union merge asm" false (Printexc.to_string e));
+  (* pin loop weight (komodo startup): loop-invariant x/y (raw
+     score 5, three loop uses each) must outrank straight-line
+     p/q/r (raw score 8, no loop uses) for the four pins *)
+  let src6d = prelude ^
+    "@main() -> i32:\nL_E:\n\
+    \    x = 111111 as i64\n    y = 222222 as i64\n\
+    \    p = 333333 as i64\n    q = 444444 as i64\n    r = 555555 as i64\n\
+    \    a = 0 as i64\n    b = 0 as i64\n    c = 0 as i64\n\
+    \    i = 0 as i64\n    jmp L_LOOP\n\
+     L_LOOP:\n\
+    \    a = add a, x\n    b = add b, y\n    c = add c, x\n\
+    \    a = add a, y\n    b = add b, x\n    c = add c, y\n\
+    \    i = add i, 1\n    lt = slt i, 10\n    br lt -> L_LOOP, L_DONE\n\
+     L_DONE:\n\
+    \    s = add p, q\n    s = add s, r\n    s = add s, p\n    s = add s, q\n\
+    \    s = add s, r\n    s = add s, p\n    s = add s, q\n\
+    \    t = add a, b\n    t = add t, c\n    t = add t, x\n    t = add t, y\n\
+    \    ok1 = sgt s, 0\n    ok2 = sgt t, 0\n    ok = and ok1, ok2\n\
+    \    !x\n    !y\n    !p\n    !q\n    !r\n    !a\n    !b\n    !c\n    !i\n    !s\n    !t\n\
+    \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "pin loop weight interp" src6d 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src6d in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_NO_CONSTPROP" "1";
+     let asm = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     let pinned imm =
+       List.exists
+         (fun reg -> Util.contains asm ("mov " ^ reg ^ ", " ^ imm))
+         [ "rbx"; "r12"; "r13"; "r14"; "r15" ]
+     in
+     report "pin loop weight choice"
+       (pinned "111111" && pinned "222222" && not (pinned "333333"))
+       "loop invariants x/y must pin ahead of straight-line p";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_loopw_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "loopw.s" in
+     let opath = Filename.concat dir "loopw.o" in
+     let bpath = Filename.concat dir "loopw" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "pin loop weight asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "pin loop weight asm" false (Printexc.to_string e));
   (* wide memcmp/strlen (komodo startup): exact unsigned byte
      diff, n=0, tail overlap, unaligned, strlen alignment *)
   let src7 = prelude ^

@@ -112,6 +112,9 @@ type reg_info = {
   mutable br_uses : int;
   mutable hinted : bool;
   mutable pin : string;
+  (* pin loop-weight: bonus from uses inside loop intervals,
+     rank-only (raw score still gates candidacy) *)
+  mutable loop_bonus : int;
 }
 
 type fnctx = {
@@ -1291,7 +1294,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     | None ->
         let info =
           { slot = ""; ty = I64; defs = 0; uses = 0; br_uses = 0;
-            hinted = false; pin = "" }
+            hinted = false; pin = ""; loop_bonus = 0 }
         in
         Hashtbl.replace reg_info name info;
         info
@@ -1333,10 +1336,68 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      only via br_uses: cmp+br fusion leaves the slot unwritten,
      so a second Br would read an uninitialized slot
      (string_of_int neg-flag bug, 2026-12-18). *)
+  (* Pin loop-weight (komodo startup): a use inside a loop runs
+     per iteration, so it outranks straight-line uses when pins
+     are scarce.  Loop intervals are back-edge spans [label,
+     jump]; depth 1 use bonus +7 (weight x8), depth 2+ +31
+     (x32), rank-only: raw score still gates candidacy and the
+     r15 fifth-pin bar, so cold vars cannot buy extra push/pop.
+     Defs get no bonus: loop invariants are the best pins. *)
+  let loop_bonus_at : int array =
+    let label_idx : (string, int) Hashtbl.t = Hashtbl.create 16 in
+    for i = lo to hi - 1 do
+      match insts.(i).body with
+      | Label l -> Hashtbl.replace label_idx l i
+      | _ -> ()
+    done;
+    let intervals = ref [] in
+    let add_interval i l =
+      match Hashtbl.find_opt label_idx l with
+      | Some j when j < i -> intervals := (j, i) :: !intervals
+      | _ -> ()
+    in
+    for i = lo to hi - 1 do
+      match insts.(i).body with
+      | Jmp l -> add_interval i l
+      | Br { then_label; else_label; _ } ->
+          add_interval i then_label; add_interval i else_label
+      | Br_null { null_label; notnull_label; _ } ->
+          add_interval i null_label; add_interval i notnull_label
+      | _ -> ()
+    done;
+    match !intervals with
+    | [] -> [||]
+    | ivs ->
+        let n = hi - lo in
+        let diff = Array.make (n + 1) 0 in
+        List.iter
+          (fun (j, i) ->
+             diff.(j - lo) <- diff.(j - lo) + 1;
+             if i + 1 - lo <= n then
+               diff.(i + 1 - lo) <- diff.(i + 1 - lo) - 1)
+          ivs;
+        let bonus = Array.make n 0 in
+        let depth = ref 0 in
+        for k = 0 to n - 1 do
+          depth := !depth + diff.(k);
+          bonus.(k) <-
+            (if !depth >= 2 then 31 else if !depth = 1 then 7 else 0)
+        done;
+        bonus
+  in
+  let cur_bonus = ref 0 in
   let bump_def r = let i = info_of r in i.defs <- i.defs + 1 in
-  let use r = let i = info_of r in i.uses <- i.uses + 1 in
+  let use r =
+    let i = info_of r in
+    i.uses <- i.uses + 1;
+    i.loop_bonus <- i.loop_bonus + !cur_bonus
+  in
   let usev = function Reg r -> use r | _ -> () in
-  let bump_br r = let i = info_of r in i.br_uses <- i.br_uses + 1 in
+  let bump_br r =
+    let i = info_of r in
+    i.br_uses <- i.br_uses + 1;
+    i.loop_bonus <- i.loop_bonus + !cur_bonus
+  in
   let alloc_dsts = ref [] in
   (* 8811: immediate stack_alloc areas are frame-fixed slots,
      reused every execution (loop iterations included) and
@@ -1429,6 +1490,9 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
   in
   for i = lo to hi - 1 do
     let inst = insts.(i) in
+    cur_bonus :=
+      (if Array.length loop_bonus_at = 0 then 0
+       else loop_bonus_at.(i - lo));
     collect_regs_in_inst alloc_slot inst;
     (match inst.body with
      | Alloc { dst; size; stack; arena; _ } ->
@@ -1637,10 +1701,17 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
               && (match !fallible_payload with
                   | Some t -> not (Hashtbl.mem t name)
                   | None -> true)
-           then cands := (score, name) :: !cands)
+           then
+             let rank = score + min info.loop_bonus 64 in
+             cands := (rank, score, name) :: !cands)
         reg_info;
       let sorted =
-        List.sort (fun (a, _) (b, _) -> compare b a) !cands
+        List.sort
+          (fun (ra, sa, na) (rb, sb, nb) ->
+             if ra <> rb then compare rb ra
+             else if sa <> sb then compare sb sa
+             else compare na nb)
+          !cands
       in
       (* Tier 2 leaf residency: a leaf function (no call or panic
          -- nothing that can clobber a callee-saved register or
@@ -1668,11 +1739,11 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
       in
       let chosen =
         match take npin sorted with
-        | [ a; b; c; d; (score, _) ] when score < 6 -> [ a; b; c; d ]
+        | [ a; b; c; d; (_, score, _) ] when score < 6 -> [ a; b; c; d ]
         | l -> l
       in
       List.map2
-        (fun (_, name) pin ->
+        (fun (_, _, name) pin ->
            (info_of name).pin <- pin;
            (name, pin))
         chosen (take (List.length chosen) phys)
