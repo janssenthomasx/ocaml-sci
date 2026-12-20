@@ -1987,12 +1987,75 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts
                   && n > 0L && n <= 64L ->
                let n = Int64.to_int n in
                let cls = if n <= 32 then 32 else 64 in
-               Some (n, cls, if cls = 32 then 0 else 1)
+               Some (`Fixed (n, cls, if cls = 32 then 0 else 1))
+           | Reg _
+             when ctx.alloc_inline && not ctx.dynamic ->
+               (* dynamic size: runtime check <=64 picks class
+                  32/64 in r11, size stays in r10 for the header;
+                  >64 (incl. negative-as-u64) falls to the call *)
+               Some `Dyn
            | _ -> None
          in
          let l_done = fresh_id ctx in
          (match bump with
-          | Some (n, cls, idx) ->
+          | Some `Dyn ->
+              let l_slow = fresh_id ctx in
+              let l_cls = fresh_id ctx in
+              let l_zero = fresh_id ctx in
+              load_op ctx "r10" size;
+              emit ctx "    cmp r10, 64";
+              emit_fresh ctx "    ja " "alloc_slow" l_slow "";
+              emit ctx "    cmp qword ptr [rip + sa_heap_mt], 0";
+              emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+              emit ctx "    mov r11d, 32";
+              emit ctx "    cmp r10, 32";
+              emit_fresh ctx "    jbe " "alloc_cls" l_cls "";
+              emit ctx "    mov r11d, 64";
+              emit_fresh ctx "" "alloc_cls" l_cls ":";
+              if not arena then begin
+                emit ctx "    mov rcx, r11";
+                emit ctx "    shr rcx, 5";
+                emit ctx "    lea r8, [rip + sa_heap_freelist-8]";
+                emit ctx "    cmp qword ptr [r8+rcx*8], 0";
+                emit_fresh ctx "    jne " "alloc_slow" l_slow ""
+              end;
+              emit ctx "    mov rcx, qword ptr [rip + sa_heap_cursor]";
+              emit ctx "    add rcx, 15";
+              emit ctx "    and rcx, -16";
+              emit ctx "    lea rdx, [rcx+16]";
+              emit ctx "    add rdx, r11";
+              emit ctx "    cmp rdx, 268435456";
+              emit_fresh ctx "    ja " "alloc_slow" l_slow "";
+              emit ctx "    mov qword ptr [rip + sa_heap_cursor], rdx";
+              emit ctx "    lea rax, [rip + sa_heap]";
+              emit ctx "    lea rax, [rax+rcx+16]";
+              emit ctx "    mov r8, rcx";
+              emit ctx "    shr r8, 4";
+              emit ctx "    lea r9, [rip + sa_heap_meta]";
+              emit ctx "    mov rcx, r11";
+              emit ctx "    shr rcx, 5";
+              emit ctx "    mov byte ptr [r9+r8+1], cl";
+              emit ctx "    mov rcx, 0xA110C00100000000";
+              emit ctx "    or rcx, r11";
+              emit ctx "    mov qword ptr [rax-16], rcx";
+              emit ctx "    mov qword ptr [rax-8], r10";
+              if not nozero then begin
+                emit ctx "    xor ecx, ecx";
+                for k = 0 to 3 do
+                  emit_imm_sfx ctx "    mov qword ptr [rax+" (k * 8)
+                    "], rcx"
+                done;
+                emit ctx "    cmp r11, 32";
+                emit_fresh ctx "    je " "alloc_zero" l_zero "";
+                for k = 4 to 7 do
+                  emit_imm_sfx ctx "    mov qword ptr [rax+" (k * 8)
+                    "], rcx"
+                done;
+                emit_fresh ctx "" "alloc_zero" l_zero ":"
+              end;
+              emit_fresh ctx "    jmp " "alloc_done" l_done "";
+              emit_fresh ctx "" "alloc_slow" l_slow ":"
+          | Some (`Fixed (n, cls, idx)) ->
               let l_slow = fresh_id ctx in
               emit ctx "    cmp qword ptr [rip + sa_heap_mt], 0";
               emit_fresh ctx "    jne " "alloc_slow" l_slow "";

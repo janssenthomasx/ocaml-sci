@@ -21674,6 +21674,75 @@ let test_alloc_bump_inline () =
        (Util.contains aasm "alloc_slow"
         && not (Util.contains aasm "sa_heap_freelist+"))
        "arena bump still checks freelist";
+     (* dynamic size <=64 bump-inline; >64 falls to call path *)
+     let dyn_src =
+       prog
+         "@ffi_wrapper main() -> i32:\n\
+          L_ENTRY:\n\
+          \    i = 0 as i64\n\
+          \    acc = 0 as i64\n\
+          \    jmp L_LOOP\n\
+          L_LOOP:\n\
+          \    sz = and i, 127\n\
+          \    sz = add sz, 1\n\
+          \    p = alloc sz\n\
+          \    z = load p+24 as u64\n\
+          \    acc = add acc, z\n\
+          \    !z\n\
+          \    store p+0, i as i64\n\
+          \    v = load p+0 as i64\n\
+          \    acc = add acc, v\n\
+          \    !v\n\
+          \    !p\n\
+          \    !sz\n\
+          \    i = add i, 1\n\
+          \    done = sge i, 100000\n\
+          \    br done -> L_DONE, L_LOOP\n\
+          L_DONE:\n\
+          \    !done\n\
+          \    want = 4999950000 as i64\n\
+          \    ok = eq acc, want\n\
+          \    !acc\n\
+          \    !want\n\
+          \    !i\n\
+          \    br ok -> L_Y, L_N\n\
+          L_Y:\n\
+          \    !ok\n\
+          \    call @sa_print_bytes(&OK_MSG, 3)\n\
+          \    return 0\n\
+          L_N:\n\
+          \    !ok\n\
+          \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+          \    return 1\n"
+     in
+     expect_run "alloc bump inline dyn interp" dyn_src 0 "ok\n";
+     let dm = Compile.load_source ~filename:"<test>" dyn_src in
+     ignore (Compile.verify dm);
+     let dasm = Emit_asm.emit_asm dm in
+     report "alloc bump inline dyn asm text"
+       (Util.contains dasm "cmp r10, 64"
+        && Util.contains dasm "alloc_cls")
+       "dynamic bump inline not emitted";
+     let ddir =
+       let base = Filename.temp_file "ocaml_sci_dynbump_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let dsp = Filename.concat ddir "dyn.s" in
+     let dop = Filename.concat ddir "dyn.o" in
+     let dbp = Filename.concat ddir "dyn" in
+     let oc = open_out dsp in output_string oc dasm; close_out oc;
+     let dcode = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          dop dsp dbp dop dbp dbp) in
+     let dout =
+       try let ic = open_in (dbp ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "alloc bump inline dyn asm" (dcode = 0 && dout = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" dcode dout);
      let dir =
        let base = Filename.temp_file "ocaml_sci_bump_" "" in
        (try Sys.remove base with _ -> ());
