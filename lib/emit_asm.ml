@@ -38122,6 +38122,33 @@ sa_string_code_point_at|}
     sub rcx, [rsp+24]
     cmp rax, rcx
     ja .Lio_ret_m1
+    cmp qword ptr [rsp+40], 0
+    jne .Lio_byte
+    cmp qword ptr [rsp+24], 8
+    jb .Lio_byte
+    xor r10, r10
+    mov r11, [rsp+24]
+    sub r11, 8
+.Lio_wide:
+    cmp r10, r11
+    jae .Lio_wide_tail
+    mov rcx, [rsp]
+    add rcx, [rsp+48]
+    mov rax, qword ptr [rcx+r10]
+    mov rcx, [rsp+16]
+    cmp rax, qword ptr [rcx+r10]
+    jne .Lio_nomatch
+    add r10, 8
+    jmp .Lio_wide
+.Lio_wide_tail:
+    mov rcx, [rsp]
+    add rcx, [rsp+48]
+    mov rax, qword ptr [rcx+r11]
+    mov rcx, [rsp+16]
+    cmp rax, qword ptr [rcx+r11]
+    jne .Lio_nomatch
+    jmp .Lio_match
+.Lio_byte:
     mov qword ptr [rsp+56], 0
 .Lio_cmp:
     mov r10, [rsp+56]
@@ -38169,6 +38196,25 @@ sa_string_code_point_at|}
   end;
   if declared "sa_str_is_ascii" && not (defined "sa_str_is_ascii") then begin
     e {|sa_str_is_ascii:
+    cmp rsi, 8
+    jb .Lsascii_byte
+    lea r8, [rsi-8]
+    xor ecx, ecx
+    movabs r9, 0x8080808080808080
+.Lsascii_wide:
+    cmp rcx, r8
+    jae .Lsascii_tail
+    mov rax, qword ptr [rdi+rcx]
+    test rax, r9
+    jnz .Lsascii_false
+    add rcx, 8
+    jmp .Lsascii_wide
+.Lsascii_tail:
+    mov rax, qword ptr [rdi+r8]
+    test rax, r9
+    jnz .Lsascii_false
+    jmp .Lsascii_true
+.Lsascii_byte:
     xor ecx, ecx
 .Lsascii_loop:
     cmp rcx, rsi

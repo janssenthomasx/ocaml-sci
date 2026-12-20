@@ -22111,6 +22111,146 @@ L_N:
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "wide compare asm" false (Printexc.to_string e))
 
+(* wide scan (komodo startup): sa_string_index_of non-fold needle >=8
+   compares qwords with overlapping tail; sa_str_is_ascii >=8 SWAR
+   high-bit test.  Semantics: first match index, from offset, fold
+   still byte path, needle 0/7/8/40, diffs at tail, ascii high byte
+   at edges.  Dual route: interp + ASM. *)
+let test_wide_scan () =
+  let steps =
+    [ `Check ("call @sa_string_index_of(&a, 100, &b, 40, 0)", 0);
+      `Check ("call @sa_string_index_of(&a, 100, &b, 8, 0)", 0);
+      `Check ("call @sa_string_index_of(&a, 100, &b, 7, 0)", 0);
+      `Check ("call @sa_string_index_of(&a, 100, &b, 0, 5)", 5);
+      `Stmt "store b+39, 66 as u8";
+      `Check ("call @sa_string_index_of(&a, 100, &b, 40, 0)", -1);
+      `Stmt "store a+70, 66 as u8";
+      `Check ("call @sa_string_index_of(&a, 100, &b, 40, 0)", 31);
+      `Check ("call @sa_string_index_of(&a, 100, &b, 40, 32)", -1);
+      `Stmt "store a+70, 65 as u8";
+      `Stmt "store b+39, 65 as u8";
+      `Stmt "store b+8, 66 as u8";
+      `Check ("call @sa_string_index_of(&a, 100, &b, 40, 0)", -1);
+      `Stmt "store b+8, 65 as u8";
+      `Stmt "store b+0, 97 as u8";
+      `Check ("call @sa_string_index_of(&a, 100, &b, 40, 0)", -1);
+      `Check ("call @sa_string_index_of_fold(&a, 100, &b, 40, 0)", 0);
+      `Stmt "store b+0, 65 as u8";
+      `Check ("call @sa_string_index_of(&a, 100, &b, 101, 0)", -1);
+      `Check ("call @sa_str_is_ascii(&a, 100)", 1);
+      `Check ("call @sa_str_is_ascii(&a, 8)", 1);
+      `Check ("call @sa_str_is_ascii(&a, 7)", 1);
+      `Check ("call @sa_str_is_ascii(&a, 0)", 1);
+      `Stmt "store a+99, 200 as u8";
+      `Check ("call @sa_str_is_ascii(&a, 100)", 0);
+      `Check ("call @sa_str_is_ascii(&a, 99)", 1);
+      `Stmt "store a+99, 65 as u8";
+      `Stmt "store a+8, 128 as u8";
+      `Check ("call @sa_str_is_ascii(&a, 100)", 0);
+      `Check ("call @sa_str_is_ascii(&a, 8)", 1);
+      `Stmt "store a+8, 65 as u8";
+      `Stmt "store a+0, 255 as u8";
+      `Check ("call @sa_str_is_ascii(&a, 100)", 0);
+      `Stmt "store a+0, 65 as u8" ]
+  in
+  let nchecks =
+    List.length
+      (List.filter (function `Check _ -> true | `Stmt _ -> false) steps)
+  in
+  let body = Buffer.create 8192 in
+  List.iter
+    (function
+      | `Stmt s -> Printf.bprintf body "    %s\n" s
+      | `Check (expr, want) ->
+          Printf.bprintf body
+            "    r = %s\n    c = call @chk(r, %d)\n    cnt = add cnt, c\n    !c\n    !r\n"
+            expr want)
+    steps;
+  let src =
+    prog
+      (Printf.sprintf
+         {|@extern sa_string_index_of(&hay: ptr, hay_len: u64, &ndl: ptr, ndl_len: u64, from: u64) -> i64
+@extern sa_string_index_of_fold(&hay: ptr, hay_len: u64, &ndl: ptr, ndl_len: u64, from: u64) -> i64
+@extern sa_str_is_ascii(&p: ptr, len: u64) -> i64
+@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    ok = eq v, want
+    !v
+    !want
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 1
+L_N:
+    !ok
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    a = alloc 256
+    b = alloc 256
+    cnt = 0 as i64
+    i = 0 as i64
+    jmp L_FILL
+L_FILL:
+    p = add a, i
+    store p+0, 65 as u8
+    !p
+    q = add b, i
+    store q+0, 65 as u8
+    !q
+    i = add i, 1
+    lt = slt i, 128
+    br lt -> L_FILL, L_T1
+L_T1:
+    !lt
+%s    !a
+    !b
+    !i
+    ok = eq cnt, %d
+    !cnt
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_N:
+    !ok
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+         (Buffer.contents body) nchecks)
+  in
+  expect_run "wide scan interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     report "wide scan asm text"
+       (Util.contains asm ".Lio_wide:"
+        && Util.contains asm ".Lsascii_wide:")
+       "qword index_of / SWAR is_ascii loops not emitted";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_wscan_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "wscan.s" in
+     let opath = Filename.concat dir "wscan.o" in
+     let bpath = Filename.concat dir "wscan" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "wide scan asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "wide scan asm" false (Printexc.to_string e))
+
 (* stdlib-mapping backend exits (komodo 59956): raw errno, process CPU
    time, bare-fd IO.  Dual route: interp + ASM must agree. *)
 let test_stdlib_exits () =
@@ -36313,6 +36453,7 @@ let () =
   test_alloc_bump_inline ();
   test_alloc_free_slim ();
   test_wide_compare ();
+  test_wide_scan ();
   test_interp_alloc_cap ();
   test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();
