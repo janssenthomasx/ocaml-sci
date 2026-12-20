@@ -38054,11 +38054,30 @@ sa_string_code_point_at|}
     cmp rdx, rsi
     ja .Fib_m1
     mov r8, rdx
+    mov rax, 0x0101010101010101
+    imul rcx, rax
+.Fib_wide:
+    mov rax, rsi
+    sub rax, r8
+    cmp rax, 8
+    jb .Fib_loop
+    mov rax, [rdi+r8]
+    xor rax, rcx
+    mov r9, rax
+    mov r10, 0x0101010101010101
+    sub r9, r10
+    not rax
+    and rax, r9
+    mov r10, 0x8080808080808080
+    and rax, r10
+    jnz .Fib_loop
+    add r8, 8
+    jmp .Fib_wide
 .Fib_loop:
     cmp r8, rsi
     jae .Fib_m1
     movzx eax, byte ptr [rdi+r8]
-    cmp eax, ecx
+    cmp al, cl
     je .Fib_found
     inc r8
     jmp .Fib_loop
