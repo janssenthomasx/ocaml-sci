@@ -1104,8 +1104,24 @@ let emit_call_args ctx args =
       let rec push = function
         | [] -> ()
         | a :: rest ->
-            load_op ctx "rax" a.aval;
-            emit ctx "    push rax";
+            (* stack args push straight from their home: a pin, a
+               frame slot (rbp-relative, unaffected by the pushes
+               themselves) or a sign-extended imm32 needs no rax
+               round trip (komodo startup: apply/alloc_st shapes
+               pass many stack args).  rax_cache stays valid --
+               rax is not written on these paths. *)
+            (match a.aval with
+             | Reg r ->
+                 (match pin_of ctx r with
+                  | Some _ -> emit2 ctx "    push " (pin_operand ctx r)
+                  | None ->
+                      emit2 ctx "    push qword ptr " (slot_op ctx r))
+             | _ ->
+                 (match imm32_opt a.aval with
+                  | Some n -> emit_imm64 ctx "    push " n
+                  | None ->
+                      load_op ctx "rax" a.aval;
+                      emit ctx "    push rax"));
             push rest
       in
       push rev_stack;
@@ -2321,8 +2337,21 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts
      | Call_indirect { dst; fn; args; _ } ->
          flush_pins ctx;
          let cleanup = emit_call_args ctx args in
-         load_op ctx "rax" fn;
-         emit ctx "    call rax";
+         (* apply shape (komodo startup): call straight through
+            the fn home -- pin register or frame slot -- instead
+            of a mov rax round trip.  Arg loads never write pins
+            or slots, and stack-arg pushes are rbp-relative, so
+            the operand is still valid here. *)
+         (match fn with
+          | Reg r ->
+              (match pin_of ctx r with
+               | Some _ -> emit2 ctx "    call " (pin_operand ctx r)
+               | None ->
+                   emit2 ctx "    call qword ptr " (slot_op ctx r));
+              ctx.rax_cache <- None
+          | _ ->
+              load_op ctx "rax" fn;
+              emit ctx "    call rax");
          if cleanup > 0 then
            emit_imm ctx "    add rsp, " cleanup;
          invalidate_pins ctx;
@@ -2468,7 +2497,13 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts
     end
   done;
   emit2 ctx (ret_label ctx) ":";
-  flush_pins ctx;
+  (* No epilogue pin flush (komodo startup): the frame dies at
+     leave, the caller reads only rax/rdx/xmm0, and no safepoint
+     runs between here and ret, so refreshing dirty pin slots
+     was up to four dead movs on every return.  It was also
+     path-incorrect in principle: the compile-time dirty set is
+     the fallthrough path's, while Try/Early_return jumps arrive
+     with their own pin state. *)
   emit ctx "    leave";
   List.iter (fun (_, pin) -> emit2 ctx "    pop " pin) (List.rev pins);
   if List.length pins mod 2 = 1 then emit ctx "    pop rcx";

@@ -32997,6 +32997,101 @@ let test_modstate_hash () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "modstate hash asm" false (Printexc.to_string e))
 
+(* call/apply slimming (komodo startup): stack args push straight
+   from pin/slot/imm homes, call_indirect calls through the fn
+   home, and the epilogue no longer flushes dirty pins into a
+   dying frame.  Weighted 8-arg sum pins stack-arg order; the
+   vtable loop pins indirect dispatch with hot caller vars. *)
+let test_call_slim () =
+  let src = prelude ^
+    "@const VT = vtable { call = @trip }\n\
+     @trip(&self: ptr) -> i64:\n\
+     L_E:\n    v = load self+0 as i64\n    r = mul v, 3\n\
+    \    r = add r, 1\n    !v\n    !self\n    return r\n\
+     @f8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64:\n\
+     L_E:\n    t = mul b, 2\n    t = add t, a\n\
+    \    u = mul c, 3\n    t = add t, u\n    !u\n\
+    \    u = mul d, 4\n    t = add t, u\n    !u\n\
+    \    u = mul e, 5\n    t = add t, u\n    !u\n\
+    \    u = mul f, 6\n    t = add t, u\n    !u\n\
+    \    u = mul g, 7\n    t = add t, u\n    !u\n\
+    \    u = mul h, 8\n    t = add t, u\n    !u\n\
+    \    !a\n    !b\n    !c\n    !d\n    !e\n    !f\n    !g\n    !h\n\
+    \    return t\n\
+     @main() -> i32:\n\
+     L_E:\n    a = 10 as i64\n    b = 20 as i64\n\
+    \    c = 30 as i64\n    d = 40 as i64\n    i = 0 as i64\n\
+    \    slot = alloc 16\n    store slot+8, &VT as ptr\n\
+    \    jmp L_LOOP\n\
+     L_LOOP:\n    a = add a, b\n    b = add b, c\n\
+    \    c = add c, d\n    d = add d, a\n\
+    \    a = sub a, b\n    b = sub b, c\n\
+    \    c = sub c, d\n    d = sub d, a\n\
+    \    store slot+0, i as i64\n\
+    \    fnp = load slot+8 as ptr\n    fn = load fnp+0 as ptr\n\
+    \    cellp = ptr_add slot, 0\n\
+    \    v = call_indirect fn(&cellp)\n\
+    \    w = mul i, 3\n    w = add w, 1\n\
+    \    e1 = eq v, w\n    !v\n    !w\n    !fn\n    !fnp\n    !cellp\n\
+    \    i = add i, 1\n    lt = slt i, 100\n\
+    \    br lt -> L_LOOP, L_DONE\n\
+     L_DONE:\n    !lt\n\
+    \    r = call @f8(a, b, c, d, 5, 6, 7, i)\n\
+    \    s = mul b, 2\n    s = add s, a\n\
+    \    u = mul c, 3\n    s = add s, u\n    !u\n\
+    \    u = mul d, 4\n    s = add s, u\n    !u\n\
+    \    s = add s, 25\n    s = add s, 36\n    s = add s, 49\n\
+    \    u = mul i, 8\n    s = add s, u\n    !u\n\
+    \    ok1 = eq r, s\n    ok2 = eq i, 100\n\
+    \    ok = and ok1, e1\n    ok = and ok, ok2\n\
+    \    !a\n    !b\n    !c\n    !d\n    !i\n    !r\n    !s\n    !slot\n\
+    \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "call slim interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_NO_CONSTPROP" "1";
+     Unix.putenv "SA_NO_INLINE" "1";
+     let asm = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "call slim stack arg push"
+       (Util.contains asm "push 7")
+       "stack imm arg must push from home, no rax round trip";
+     report "call slim indirect operand"
+       (Util.contains asm "call qword ptr [rbp"
+        || List.exists
+             (fun reg -> Util.contains asm ("call " ^ reg ^ "\n"))
+             [ "rbx"; "r12"; "r13"; "r14"; "r15" ])
+       "call_indirect must call through fn home";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_cslim_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "cslim.s" in
+     let opath = Filename.concat dir "cslim.o" in
+     let bpath = Filename.concat dir "cslim" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "call slim asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "call slim asm" false (Printexc.to_string e))
+
 let test_inline_asm () =
   let src = prelude ^
     "@addmul(a: i64, b: i64) -> i64:\n\
@@ -35494,6 +35589,7 @@ let () =
   test_inline_pure_rename ();
   test_inline_fallible ();
   test_inline_try_nonfallible ();
+  test_call_slim ();
   test_constprop_asm ();
   test_unix_proc ();
   test_bidi ();
