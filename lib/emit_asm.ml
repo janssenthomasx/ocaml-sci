@@ -14029,9 +14029,13 @@ sa_setitimer sa_getitimer|}
         e "    test rax, rax";
         e "    jnz .Lunix_fork_parent"
       end;
-      (* child: after-fork reset *)
-      e {|    mov qword ptr [rip + sa_heap_lock], 0
-    mov qword ptr [rip + sa_thread_entry], 0
+      (* child: after-fork reset; single-threaded again, so the
+         heap lock goes back to opt-in (dynamic keeps mt=1, libc
+         may spawn threads outside our clone sites) *)
+      e "    mov qword ptr [rip + sa_heap_lock], 0";
+      if not dynamic then
+        e "    mov qword ptr [rip + sa_heap_mt], 0";
+      e {|    mov qword ptr [rip + sa_thread_entry], 0
     mov qword ptr [rip + sa_thread_arg], 0
     mov qword ptr [rip + sa_thread_tid], 0
     mov qword ptr [rip + sa_cb_head], 0
@@ -15942,6 +15946,7 @@ sa_username_str:
   end;
   if (declared "pthread_spawn" || declared "pthread_spawn_detached") && not (defined "pthread_spawn") then begin
     e {|pthread_spawn:
+    mov qword ptr [rip + sa_heap_mt], 1
     mov [rip + sa_thread_entry], rdi
     mov [rip + sa_thread_arg], rsi
     xor edi, edi
@@ -16288,6 +16293,7 @@ sa_username_str:
     if declared "sa_thr_after_fork_child" && not (defined "sa_thr_after_fork_child") then begin
       e {|sa_thr_after_fork_child:
     mov qword ptr [rip + sa_heap_lock], 0
+    mov qword ptr [rip + sa_heap_mt], 0
     mov qword ptr [rip + sa_thread_entry], 0
     mov qword ptr [rip + sa_thread_arg], 0
     mov qword ptr [rip + sa_thread_tid], 0
@@ -138400,7 +138406,18 @@ sa_argc: .quad 0
 sa_argv: .quad 0
 sa_heap_cursor: .quad 0
 sa_heap_lock: .quad 0|};
-  e (if mode = Runtime || dynamic then "sa_heap_mt: .quad 1"
+  (* Heap lock is opt-in at first thread creation, not at startup:
+     object+runtime posture (komodo ococ) used to pay a lock
+     cmpxchg + unlock store on every alloc/free from process start
+     even while single-threaded.  Pricing 2026-12-20: 20M 32B
+     alloc/free, object+runtime mt=1 median 0.671s vs mt=0
+     0.272s (whole mode 0.295s); the delta is purely the lock.
+     Both clone sites set sa_heap_mt=1 before the child exists
+     (sa_thr_create, pthread_spawn), so no second thread can race
+     the flip; fork children reset it (single-threaded again).
+     Dynamic link keeps mt=1: libc/dlopen code may create threads
+     outside our clone sites and call back into the heap. *)
+  e (if dynamic then "sa_heap_mt: .quad 1"
      else "sa_heap_mt: .quad 0");
   e {|sa_heap_freelist: .skip 184
 sa_std_last_error_state: .quad 0

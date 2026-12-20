@@ -21541,6 +21541,53 @@ let test_alloc_nozero () =
        "nozero entry not called"
    with e -> report "alloc_nozero asm entry" false (Printexc.to_string e))
 
+(* Heap lock opt-in (komodo startup): sa_heap_mt starts 0 in whole
+   and runtime posture so single-threaded startup alloc/free skip
+   the lock cmpxchg; both clone sites flip it to 1 before the child
+   exists, fork children reset it, dynamic link keeps 1. *)
+let test_heap_mt_lazy () =
+  let src =
+    prog
+      "@extern pthread_spawn(*entry: ptr, *arg: ptr) -> i32\n\
+       @extern sa_unix_fork() -> i32\n\
+       @ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \    p = alloc 32\n\
+       \    !p\n\
+       \    return 0\n"
+  in
+  try
+    let m = Compile.load_source ~filename:"<test>" src in
+    ignore (Compile.verify m);
+    let has asm sub =
+      let n = String.length asm and k = String.length sub in
+      let rec go i = i + k <= n && (String.sub asm i k = sub || go (i + 1)) in
+      go 0
+    in
+    let whole = Emit_asm.emit_asm m in
+    let runtime = Emit_asm.emit_asm ~mode:Emit_asm.Runtime m in
+    let dynamic =
+      Emit_asm.emit_asm ~link:Emit_asm.Dynamic ~mode:Emit_asm.Runtime m
+    in
+    report "heap mt lazy whole init 0"
+      (has whole "sa_heap_mt: .quad 0"
+       && not (has whole "sa_heap_mt: .quad 1"))
+      "whole mt init not 0";
+    report "heap mt lazy runtime init 0"
+      (has runtime "sa_heap_mt: .quad 0"
+       && not (has runtime "sa_heap_mt: .quad 1"))
+      "runtime mt init not 0";
+    report "heap mt dynamic init 1"
+      (has dynamic "sa_heap_mt: .quad 1") "dynamic mt init not 1";
+    report "heap mt pthread_spawn sets 1"
+      (has whole
+         "pthread_spawn:\n    mov qword ptr [rip + sa_heap_mt], 1")
+      "pthread_spawn does not set mt";
+    report "heap mt fork child resets 0"
+      (has whole "mov qword ptr [rip + sa_heap_mt], 0")
+      "fork child does not reset mt"
+  with e -> report "heap mt lazy" false (Printexc.to_string e)
+
 (* stdlib-mapping backend exits (komodo 59956): raw errno, process CPU
    time, bare-fd IO.  Dual route: interp + ASM must agree. *)
 let test_stdlib_exits () =
@@ -35329,6 +35376,7 @@ let () =
   test_cons_heap ();
   test_arena_alloc ();
   test_alloc_nozero ();
+  test_heap_mt_lazy ();
   test_interp_alloc_cap ();
   test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();
