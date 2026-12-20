@@ -19278,7 +19278,54 @@ let test_f4_home_slot_recycling () =
           "" ]
   in
   expect_run "f4 home slot escaped home interp" escaped 0 "ok\n";
-  asm_run "f4 home slot escaped home asm" escaped
+  asm_run "f4 home slot escaped home asm" escaped;
+  (* Double-release ABA (xiaomao ai_job_outcomes, 2026-12-20):
+     the SLA deepcopy assignment drops the old home-slot value
+     unconditionally, reallocates during the copy, then drops
+     the same slot again under a guard.  Header/meta validation
+     cannot tell the second release from freeing the live block
+     that reused the address, so a multi-release alias group
+     must not free at all.  Here keep reuses buf's block after
+     the first release; if the second release freed it, churn
+     would reuse and zero it and v would not read 888. *)
+  let aba =
+    prelude
+    ^ String.concat "\n"
+        [ "@ffi_wrapper main() -> i32:";
+          "L_ENTRY:";
+          "    home = stack_alloc 24";
+          "    buf = alloc 64";
+          "    store buf+0, 777 as u64";
+          "    store home+0, buf as ptr";
+          "    store home+8, 0 as u64";
+          "    old1 = load home+0 as ptr";
+          "    !old1";
+          "    keep = alloc 64";
+          "    store keep+0, 888 as u64";
+          "    old2 = load home+0 as ptr";
+          "    !old2";
+          "    churn = alloc 64";
+          "    store churn+0, 999 as u64";
+          "    v = load keep+0 as u64";
+          "    ok = eq v, 888";
+          "    !v";
+          "    !churn";
+          "    !keep";
+          "    !buf";
+          "    !home";
+          "    br ok -> L_OK, L_ERR";
+          "L_OK:";
+          "    !ok";
+          "    call @sa_print_bytes(&OK_MSG, 3)";
+          "    return 0";
+          "L_ERR:";
+          "    !ok";
+          "    call @sa_print_bytes(&ERR_MSG, 4)";
+          "    return 1";
+          "" ]
+  in
+  expect_run "f4 double release aba interp" aba 0 "ok\n";
+  asm_run "f4 double release aba asm" aba
 
 
 (* pf buffer family (quic/dtls/tls/http2/ws/ssh JSON buffers):

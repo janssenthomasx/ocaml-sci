@@ -37,9 +37,18 @@
      or deriving from it means another alias stays live, so
      releasing this load would free a live block.
 
-   Double release (root and loaded alias both released) is
-   safe on both routes: the ASM heap free validates the block
-   header/meta and the interpreter block removal is idempotent. *)
+   Double release is NOT safe on the ASM route: header/meta
+   validation only rejects freeing a block that is still free.
+   If the block is reallocated between two releases of aliases
+   of the same allocation (the SLA deepcopy assignment shape:
+   unconditional drop of the old home-slot value, reallocating
+   copy, then a guarded drop of the same slot), the second
+   release frees the live new block (ABA).  The interpreter is
+   immune (block ids are never reused), so the routes would
+   drift.  Therefore an alias group -- an alloc root plus the
+   home-slot loads that inherit its provenance, transitively --
+   keeps provenance only when it is released at most once in
+   the function body; multi-release groups leak instead. *)
 
 open Syntax
 open Sa_types
@@ -54,6 +63,52 @@ let is_ptr_width = function Ptr | I64 | U64 -> true | _ -> false
 let extend ~single ~roots insts lo hi =
   if Hashtbl.length roots = 0 then ()
   else begin
+    (* Prune alias groups released more than once (see header):
+       [qualified] is the list of (stored, loads) home slots that
+       qualified; union stored registers with their loads, count
+       syntactic Release instructions per group, and drop every
+       member of a multi-release group from [roots].  Ungrouped
+       roots released more than once are dropped too. *)
+    let prune_multi_release qualified =
+      let parent : (string, string) Hashtbl.t = Hashtbl.create 16 in
+      let rec find r =
+        match Hashtbl.find_opt parent r with
+        | None -> r
+        | Some p ->
+            let root = find p in
+            Hashtbl.replace parent r root;
+            root
+      in
+      let union a b =
+        let ra = find a and rb = find b in
+        if ra <> rb then Hashtbl.replace parent ra rb
+      in
+      List.iter
+        (fun (stored, loads) ->
+           match stored @ loads with
+           | [] -> ()
+           | first :: rest -> List.iter (union first) rest)
+        qualified;
+      let releases : (string, int) Hashtbl.t = Hashtbl.create 16 in
+      for i = lo to hi - 1 do
+        match insts.(i).body with
+        | Release r when Hashtbl.mem roots r ->
+            let g = find r in
+            Hashtbl.replace releases g
+              ((match Hashtbl.find_opt releases g with
+                | Some n -> n | None -> 0) + 1)
+        | _ -> ()
+      done;
+      let doomed =
+        Hashtbl.fold
+          (fun r () acc ->
+             match Hashtbl.find_opt releases (find r) with
+             | Some n when n > 1 -> r :: acc
+             | _ -> acc)
+          roots []
+      in
+      List.iter (Hashtbl.remove roots) doomed
+    in
     (* candidate home bases: single-definition Alloc results *)
     let homes : (string, unit) Hashtbl.t = Hashtbl.create 16 in
     for i = lo to hi - 1 do
@@ -62,7 +117,7 @@ let extend ~single ~roots insts lo hi =
           Hashtbl.replace homes dst ()
       | _ -> ()
     done;
-    if Hashtbl.length homes = 0 then ()
+    if Hashtbl.length homes = 0 then prune_multi_release []
     else begin
       (* slot key -> load results / writes *)
       let slot_loads : (string * int64, string list ref) Hashtbl.t =
@@ -270,6 +325,13 @@ let extend ~single ~roots insts lo hi =
                    ready;
                  fixpoint rest)
       in
-      fixpoint !pending
+      fixpoint !pending;
+      (* a slot qualified iff every stored register ended up
+         provenance (its loads were then added to [roots]) *)
+      prune_multi_release
+        (List.filter
+           (fun (stored, _) ->
+              List.for_all (fun r -> Hashtbl.mem roots r) stored)
+           !pending)
     end
   end
