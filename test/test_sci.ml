@@ -21793,6 +21793,73 @@ let test_alloc_bump_inline () =
      in
      report "alloc bump inline dyn asm" (dcode = 0 && dout = "ok\n")
        (Printf.sprintf "code=%d out=[%s]" dcode dout);
+     report "alloc freelist pop inline asm text"
+       (Util.contains asm "alloc_bump"
+        && Util.contains dasm "alloc_bump")
+       "freelist pop inline not emitted";
+     (* poisoned freelist (asm only): UAF write overwrites the
+        safe-linked fd; the next pop decodes garbage into the
+        head, the alloc after must fail inline validation, fall
+        to the template, truncate and bump -- never crash *)
+     let poison_src =
+       prog
+         "@ffi_wrapper main() -> i32:\n\
+          L_ENTRY:\n\
+          \    p = alloc 32\n\
+          \    store p+0, 111 as i64\n\
+          \    !p\n\
+          \    store p+0, 305419896 as i64\n\
+          \    q = alloc 32\n\
+          \    store q+0, 222 as i64\n\
+          \    v = load q+0 as i64\n\
+          \    !q\n\
+          \    r = alloc 32\n\
+          \    z = load r+24 as u64\n\
+          \    store r+0, 333 as i64\n\
+          \    w = load r+0 as i64\n\
+          \    !r\n\
+          \    ok1 = eq v, 222\n\
+          \    ok2 = eq w, 333\n\
+          \    ok3 = eq z, 0\n\
+          \    o1 = and ok1, ok2\n\
+          \    ok = and o1, ok3\n\
+          \    !v\n\
+          \    !w\n\
+          \    !z\n\
+          \    br ok -> L_Y, L_N\n\
+          L_Y:\n\
+          \    !ok\n\
+          \    call @sa_print_bytes(&OK_MSG, 3)\n\
+          \    return 0\n\
+          L_N:\n\
+          \    !ok\n\
+          \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+          \    return 1\n"
+     in
+     (* no verify: ownership rightly rejects the UAF store;
+        this probes the allocator template defence in depth *)
+     let pm = Compile.load_source ~filename:"<test>" poison_src in
+     let pasm = Emit_asm.emit_asm pm in
+     let pdir =
+       let base = Filename.temp_file "ocaml_sci_poison_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let psp = Filename.concat pdir "poison.s" in
+     let pop = Filename.concat pdir "poison.o" in
+     let pbp = Filename.concat pdir "poison" in
+     let oc = open_out psp in output_string oc pasm; close_out oc;
+     let pcode = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          pop psp pbp pop pbp pbp) in
+     let pout =
+       try let ic = open_in (pbp ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "alloc freelist poison asm" (pcode = 0 && pout = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" pcode pout);
      let dir =
        let base = Filename.temp_file "ocaml_sci_bump_" "" in
        (try Sys.remove base with _ -> ());

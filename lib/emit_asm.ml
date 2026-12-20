@@ -2024,16 +2024,19 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
             stays authoritative; with flush elision the dirty
             pins are not stored to slots nobody reads. *)
          if not ctx.flush_elide then flush_pins ctx;
-         (* Bump-inline fast path (komodo startup): fixed size
-            <=64B, single-threaded (sa_heap_mt=0, the startup
-            posture since the heap lock went opt-in) and an empty
-            freelist for the class take the bump inline, skipping
-            the call, class computation, freelist validation and
-            register saves in sa_heap_alloc.  Anything else --
-            threaded, freelist hit, arena exhausted -- falls back
-            to the call path unchanged, so validation, reuse and
-            OOM semantics stay in one place.  Scratch regs only
-            (rax/rcx/rdx/r8/r9): pins survive exactly as they do
+         (* Alloc-inline fast path (komodo startup): fixed or
+            dynamic size <=64B, single-threaded (sa_heap_mt=0,
+            the startup posture since the heap lock went opt-in)
+            take either a validated freelist pop (plain alloc;
+            steady-state churn, where the list is never empty)
+            or the bump inline, skipping the call, class
+            computation and register saves in sa_heap_alloc.
+            Pop validation mirrors the template exactly
+            (alignment, range, end<=cursor, meta, free header);
+            any mismatch falls back to the call path with no
+            state changed, so poison truncation stays in one
+            place.  Threaded / arena-exhausted also fall back.
+            Scratch regs only: pins survive exactly as they do
             across the call.  Heap data symbols are global in
             runtime mode (sa_ prefix rule) and local in whole
             mode.  SA_NO_ALLOC_INLINE=1 restores the call path. *)
@@ -2054,11 +2057,37 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
            | _ -> None
          in
          let l_done = fresh_id ctx in
+         let zero_fixed cls =
+           if not nozero then begin
+             emit ctx "    xor ecx, ecx";
+             for k = 0 to cls / 8 - 1 do
+               emit_imm_sfx ctx "    mov qword ptr [rax+" (k * 8)
+                 "], rcx"
+             done
+           end
+         in
+         let zero_dyn () =
+           if not nozero then begin
+             let l_zero = fresh_id ctx in
+             emit ctx "    xor ecx, ecx";
+             for k = 0 to 3 do
+               emit_imm_sfx ctx "    mov qword ptr [rax+" (k * 8)
+                 "], rcx"
+             done;
+             emit ctx "    cmp r11, 32";
+             emit_fresh ctx "    je " "alloc_zero" l_zero "";
+             for k = 4 to 7 do
+               emit_imm_sfx ctx "    mov qword ptr [rax+" (k * 8)
+                 "], rcx"
+             done;
+             emit_fresh ctx "" "alloc_zero" l_zero ":"
+           end
+         in
          (match bump with
           | Some `Dyn ->
               let l_slow = fresh_id ctx in
               let l_cls = fresh_id ctx in
-              let l_zero = fresh_id ctx in
+              let l_bump = fresh_id ctx in
               load_op ctx "r10" size;
               emit ctx "    cmp r10, 64";
               emit_fresh ctx "    ja " "alloc_slow" l_slow "";
@@ -2073,8 +2102,59 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
                 emit ctx "    mov rcx, r11";
                 emit ctx "    shr rcx, 5";
                 emit ctx "    lea r8, [rip + sa_heap_freelist-8]";
-                emit ctx "    cmp qword ptr [r8+rcx*8], 0";
-                emit_fresh ctx "    jne " "alloc_slow" l_slow ""
+                emit ctx "    mov rax, qword ptr [r8+rcx*8]";
+                emit ctx "    test rax, rax";
+                emit_fresh ctx "    jz " "alloc_bump" l_bump "";
+                emit ctx "    test rax, 15";
+                emit_fresh ctx "    jnz " "alloc_slow" l_slow "";
+                emit ctx "    lea rcx, [rip + sa_heap]";
+                emit ctx "    lea rdx, [rcx+16]";
+                emit ctx "    cmp rax, rdx";
+                emit_fresh ctx "    jb " "alloc_slow" l_slow "";
+                emit ctx "    mov rdx, qword ptr [rip + sa_heap_cursor]";
+                emit ctx "    add rdx, rcx";
+                emit ctx "    lea r8, [rax+r11]";
+                emit ctx "    cmp r8, rdx";
+                emit_fresh ctx "    ja " "alloc_slow" l_slow "";
+                emit ctx "    mov r8, rax";
+                emit ctx "    sub r8, rcx";
+                emit ctx "    shr r8, 4";
+                emit ctx "    lea r9, [rip + sa_heap_meta]";
+                emit ctx "    mov rcx, r11";
+                emit ctx "    shr rcx, 5";
+                emit ctx "    add rcx, 64";
+                emit ctx "    cmp byte ptr [r9+r8], cl";
+                emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+                emit ctx "    mov r8, qword ptr [rax-16]";
+                emit ctx "    mov r9, r8";
+                emit ctx "    shr r9, 32";
+                emit ctx "    cmp r9d, 0xFEEE0001";
+                emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+                emit ctx "    cmp r8d, r11d";
+                emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+                emit ctx "    mov rcx, qword ptr [rax]";
+                emit ctx "    mov rdx, rax";
+                emit ctx "    shr rdx, 12";
+                emit ctx "    xor rcx, rdx";
+                emit ctx "    mov r8, r11";
+                emit ctx "    shr r8, 5";
+                emit ctx "    lea r9, [rip + sa_heap_freelist-8]";
+                emit ctx "    mov qword ptr [r9+r8*8], rcx";
+                emit ctx "    lea rcx, [rip + sa_heap]";
+                emit ctx "    mov r8, rax";
+                emit ctx "    sub r8, rcx";
+                emit ctx "    shr r8, 4";
+                emit ctx "    lea r9, [rip + sa_heap_meta]";
+                emit ctx "    mov rcx, r11";
+                emit ctx "    shr rcx, 5";
+                emit ctx "    mov byte ptr [r9+r8], cl";
+                emit ctx "    mov rcx, 0xA110C00100000000";
+                emit ctx "    or rcx, r11";
+                emit ctx "    mov qword ptr [rax-16], rcx";
+                emit ctx "    mov qword ptr [rax-8], r10";
+                zero_dyn ();
+                emit_fresh ctx "    jmp " "alloc_done" l_done "";
+                emit_fresh ctx "" "alloc_bump" l_bump ":"
               end;
               emit ctx "    mov rcx, qword ptr [rip + sa_heap_cursor]";
               emit ctx "    add rcx, 15";
@@ -2096,36 +2176,68 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
               emit ctx "    or rcx, r11";
               emit ctx "    mov qword ptr [rax-16], rcx";
               emit ctx "    mov qword ptr [rax-8], r10";
-              if not nozero then begin
-                emit ctx "    xor ecx, ecx";
-                for k = 0 to 3 do
-                  emit_imm_sfx ctx "    mov qword ptr [rax+" (k * 8)
-                    "], rcx"
-                done;
-                emit ctx "    cmp r11, 32";
-                emit_fresh ctx "    je " "alloc_zero" l_zero "";
-                for k = 4 to 7 do
-                  emit_imm_sfx ctx "    mov qword ptr [rax+" (k * 8)
-                    "], rcx"
-                done;
-                emit_fresh ctx "" "alloc_zero" l_zero ":"
-              end;
+              zero_dyn ();
               emit_fresh ctx "    jmp " "alloc_done" l_done "";
               emit_fresh ctx "" "alloc_slow" l_slow ":"
           | Some (`Fixed (n, cls, idx)) ->
               let l_slow = fresh_id ctx in
+              let l_bump = fresh_id ctx in
               emit ctx "    cmp qword ptr [rip + sa_heap_mt], 0";
               emit_fresh ctx "    jne " "alloc_slow" l_slow "";
               (* arena blocks are never recycled (release is a
                  no-op on arena roots), so arena sites skip the
-                 freelist check and always bump: recyclable blocks
-                 stay available for plain alloc, and arena sites
-                 pay no churn tax *)
+                 freelist and always bump: recyclable blocks stay
+                 available for plain alloc *)
               if not arena then begin
                 emit_imm_sfx ctx
-                  "    cmp qword ptr [rip + sa_heap_freelist+" (idx * 8)
-                  "], 0";
-                emit_fresh ctx "    jne " "alloc_slow" l_slow ""
+                  "    mov rax, qword ptr [rip + sa_heap_freelist+"
+                  (idx * 8) "]";
+                emit ctx "    test rax, rax";
+                emit_fresh ctx "    jz " "alloc_bump" l_bump "";
+                emit ctx "    test rax, 15";
+                emit_fresh ctx "    jnz " "alloc_slow" l_slow "";
+                emit ctx "    lea rcx, [rip + sa_heap]";
+                emit ctx "    lea rdx, [rcx+16]";
+                emit ctx "    cmp rax, rdx";
+                emit_fresh ctx "    jb " "alloc_slow" l_slow "";
+                emit ctx "    mov rdx, qword ptr [rip + sa_heap_cursor]";
+                emit ctx "    add rdx, rcx";
+                emit_imm_sfx ctx "    lea r8, [rax+" cls "]";
+                emit ctx "    cmp r8, rdx";
+                emit_fresh ctx "    ja " "alloc_slow" l_slow "";
+                emit ctx "    mov r8, rax";
+                emit ctx "    sub r8, rcx";
+                emit ctx "    shr r8, 4";
+                emit ctx "    lea r9, [rip + sa_heap_meta]";
+                emit_imm_sfx ctx "    cmp byte ptr [r9+r8], " (65 + idx) "";
+                emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+                emit ctx "    mov r8, qword ptr [rax-16]";
+                emit ctx "    mov r9, r8";
+                emit ctx "    shr r9, 32";
+                emit ctx "    cmp r9d, 0xFEEE0001";
+                emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+                emit_imm_sfx ctx "    cmp r8d, " cls "";
+                emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+                emit ctx "    mov rcx, qword ptr [rax]";
+                emit ctx "    mov rdx, rax";
+                emit ctx "    shr rdx, 12";
+                emit ctx "    xor rcx, rdx";
+                emit_imm_sfx ctx
+                  "    mov qword ptr [rip + sa_heap_freelist+" (idx * 8)
+                  "], rcx";
+                emit ctx "    lea rcx, [rip + sa_heap]";
+                emit ctx "    mov r8, rax";
+                emit ctx "    sub r8, rcx";
+                emit ctx "    shr r8, 4";
+                emit ctx "    lea r9, [rip + sa_heap_meta]";
+                emit_imm_sfx ctx "    mov byte ptr [r9+r8], " (idx + 1) "";
+                emit ctx
+                  (Printf.sprintf "    mov rcx, 0xA110C001%08x" cls);
+                emit ctx "    mov qword ptr [rax-16], rcx";
+                emit_imm_sfx ctx "    mov qword ptr [rax-8], " n "";
+                zero_fixed cls;
+                emit_fresh ctx "    jmp " "alloc_done" l_done "";
+                emit_fresh ctx "" "alloc_bump" l_bump ":"
               end;
               emit ctx "    mov rcx, qword ptr [rip + sa_heap_cursor]";
               emit ctx "    add rcx, 15";
@@ -2144,13 +2256,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
                 (Printf.sprintf "    mov rcx, 0xA110C001%08x" cls);
               emit ctx "    mov qword ptr [rax-16], rcx";
               emit_imm_sfx ctx "    mov qword ptr [rax-8], " n "";
-              if not nozero then begin
-                emit ctx "    xor ecx, ecx";
-                for k = 0 to cls / 8 - 1 do
-                  emit_imm_sfx ctx "    mov qword ptr [rax+" (k * 8)
-                    "], rcx"
-                done
-              end;
+              zero_fixed cls;
               emit_fresh ctx "    jmp " "alloc_done" l_done "";
               emit_fresh ctx "" "alloc_slow" l_slow ":"
           | None -> ());
