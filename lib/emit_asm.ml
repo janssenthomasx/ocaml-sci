@@ -126,6 +126,7 @@ type fnctx = {
   mutable tmp_counter : int;
   dynamic : bool;
   object_mode : bool;
+  alloc_inline : bool;
   (* slot cache: SA register whose current value is known to be in
      rax (write-through: slots always hold the value too).
      Invalidated at labels (join points) and after calls that do
@@ -1265,7 +1266,7 @@ let scan_reload_hint ctx insts lo hi =
   ctx.reload_hint <- hint
 
 
-let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
+let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts buf =
   (* range view: no per-function Array.sub copy of m.insts;
      inline expansion / constprop materialise only on change *)
   let (insts, lo, hi, ty_hints) =
@@ -1842,7 +1843,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
       label_idx
   end;
   let ctx =
-    { buf; fsig; reg_info; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; rax_cache = None; pins; dirty_pins = Hashtbl.create 8; stale_pins = Hashtbl.create 8; reload_hint = Hashtbl.create 4; label_dirty; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
+    { buf; fsig; reg_info; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; alloc_inline; rax_cache = None; pins; dirty_pins = Hashtbl.create 8; stale_pins = Hashtbl.create 8; reload_hint = Hashtbl.create 4; label_dirty; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
   in
   (* same value as fn_label fsig, reusing the sanitized name
      already computed for label_prefix *)
@@ -1966,19 +1967,78 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
             This kills the reload movs after every alloc in
             alloc-heavy startup code (komodo). *)
          flush_pins ctx;
+         (* Bump-inline fast path (komodo startup): fixed size
+            <=64B, single-threaded (sa_heap_mt=0, the startup
+            posture since the heap lock went opt-in) and an empty
+            freelist for the class take the bump inline, skipping
+            the call, class computation, freelist validation and
+            register saves in sa_heap_alloc.  Anything else --
+            threaded, freelist hit, arena exhausted -- falls back
+            to the call path unchanged, so validation, reuse and
+            OOM semantics stay in one place.  Scratch regs only
+            (rax/rcx/rdx/r8/r9): pins survive exactly as they do
+            across the call.  Heap data symbols are global in
+            runtime mode (sa_ prefix rule) and local in whole
+            mode.  SA_NO_ALLOC_INLINE=1 restores the call path. *)
+         let bump =
+           match size with
+           | (Imm n | Imm_u n)
+             when ctx.alloc_inline && not ctx.dynamic
+                  && n > 0L && n <= 64L ->
+               let n = Int64.to_int n in
+               let cls = if n <= 32 then 32 else 64 in
+               Some (n, cls, if cls = 32 then 0 else 1)
+           | _ -> None
+         in
+         let l_done = fresh_id ctx in
+         (match bump with
+          | Some (n, cls, idx) ->
+              let l_slow = fresh_id ctx in
+              emit ctx "    cmp qword ptr [rip + sa_heap_mt], 0";
+              emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+              emit_imm_sfx ctx
+                "    cmp qword ptr [rip + sa_heap_freelist+" (idx * 8)
+                "], 0";
+              emit_fresh ctx "    jne " "alloc_slow" l_slow "";
+              emit ctx "    mov rcx, qword ptr [rip + sa_heap_cursor]";
+              emit ctx "    add rcx, 15";
+              emit ctx "    and rcx, -16";
+              emit_imm_sfx ctx "    lea rdx, [rcx+" (16 + cls) "]";
+              emit ctx "    cmp rdx, 268435456";
+              emit_fresh ctx "    ja " "alloc_slow" l_slow "";
+              emit ctx "    mov qword ptr [rip + sa_heap_cursor], rdx";
+              emit ctx "    lea rax, [rip + sa_heap]";
+              emit ctx "    lea rax, [rax+rcx+16]";
+              emit ctx "    mov r8, rcx";
+              emit ctx "    shr r8, 4";
+              emit ctx "    lea r9, [rip + sa_heap_meta]";
+              emit_imm_sfx ctx "    mov byte ptr [r9+r8+1], " (idx + 1) "";
+              emit ctx
+                (Printf.sprintf "    mov rcx, 0xA110C001%08x" cls);
+              emit ctx "    mov qword ptr [rax-16], rcx";
+              emit_imm_sfx ctx "    mov qword ptr [rax-8], " n "";
+              if not nozero then begin
+                emit ctx "    xor ecx, ecx";
+                for k = 0 to cls / 8 - 1 do
+                  emit_imm_sfx ctx "    mov qword ptr [rax+" (k * 8)
+                    "], rcx"
+                done
+              end;
+              emit_fresh ctx "    jmp " "alloc_done" l_done "";
+              emit_fresh ctx "" "alloc_slow" l_slow ":"
+          | None -> ());
          (* F4 core allocator: 16B header, [ptr-8]=req size *)
          load_op ctx "rdi" size;
          emit ctx (if nozero then (if ctx.object_mode then "    call sa_heap_alloc_nozero" else "    call .Lsa_heap_alloc_nozero") else if ctx.object_mode then "    call sa_heap_alloc" else "    call .Lsa_heap_alloc");
          emit ctx "    test rax, rax";
          let l_fail = fresh_id ctx in
          emit_fresh ctx "    jz " "alloc_fail" l_fail "";
-         store_op ctx "rax" dst;
-         let l_done = fresh_id ctx in
          emit_fresh ctx "    jmp " "alloc_done" l_done "";
          emit_fresh ctx "" "alloc_fail" l_fail ":";
          emit ctx "    mov edi, 235";
          emit ctx (if ctx.object_mode then "    call sa_oom_die" else "    call .Lsa_oom_die");
-         emit_fresh ctx "" "alloc_done" l_done ":"
+         emit_fresh ctx "" "alloc_done" l_done ":";
+         store_op ctx "rax" dst
      | Alloc { dst; size; stack = true; _ } ->
          (match Hashtbl.find_opt stack_area_off dst, size with
           | Some (off, _area_sz), (Imm n | Imm_u n)
@@ -138267,6 +138327,11 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
      (komodo ships with it set: the per-function getenv was the
      whole constprop cost there) *)
   let constprop = Constprop_asm.enabled () in
+  let alloc_inline =
+    match Sys.getenv_opt "SA_NO_ALLOC_INLINE" with
+    | None | Some "0" -> true
+    | Some _ -> false
+  in
   let pt0 = if prof then Unix.gettimeofday () else 0.0 in
   let pt_builtins = ref pt0 in
   let pt_funcs = ref pt0 in
@@ -138328,7 +138393,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
          if has_body fsig
             && not (mode = Object && fsig.fkind = Test_func)
          then begin
-           emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf;
+           emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts buf;
            if mode = Object && fsig.fkind <> Test_func then begin
              (* bare-name alias: extern call sites use the bare name,
                 definitions are sa_f_<name> (komodo 63146 point 3);

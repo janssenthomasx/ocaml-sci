@@ -21588,6 +21588,99 @@ let test_heap_mt_lazy () =
       "fork child does not reset mt"
   with e -> report "heap mt lazy" false (Printexc.to_string e)
 
+(* Alloc bump-inline (komodo startup): fixed <=64B alloc takes the
+   bump inline when single-threaded with an empty class freelist;
+   freelist reuse, zeroing and nozero semantics unchanged.
+   SA_NO_ALLOC_INLINE=1 restores the call path. *)
+let test_alloc_bump_inline () =
+  let src =
+    prog
+      "@ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \    i = 0 as i64\n\
+       \    acc = 0 as i64\n\
+       \    jmp L_LOOP\n\
+       L_LOOP:\n\
+       \    p = alloc 32\n\
+       \    z = load p+24 as u64\n\
+       \    acc = add acc, z\n\
+       \    !z\n\
+       \    store p+0, i as i64\n\
+       \    v = load p+0 as i64\n\
+       \    acc = add acc, v\n\
+       \    !v\n\
+       \    q = alloc 64\n\
+       \    w = load q+56 as u64\n\
+       \    acc = add acc, w\n\
+       \    !w\n\
+       \    store q+0, 7 as i64\n\
+       \    !q\n\
+       \    !p\n\
+       \    r = alloc_nozero 48\n\
+       \    store r+40, 9 as i64\n\
+       \    u = load r+40 as i64\n\
+       \    acc = add acc, u\n\
+       \    !u\n\
+       \    !r\n\
+       \    i = add i, 1\n\
+       \    done = sge i, 100000\n\
+       \    br done -> L_DONE, L_LOOP\n\
+       L_DONE:\n\
+       \    !done\n\
+       \    want = 5000850000 as i64\n\
+       \    ok = eq acc, want\n\
+       \    !acc\n\
+       \    !want\n\
+       \    !i\n\
+       \    br ok -> L_Y, L_N\n\
+       L_Y:\n\
+       \    !ok\n\
+       \    call @sa_print_bytes(&OK_MSG, 3)\n\
+       \    return 0\n\
+       L_N:\n\
+       \    !ok\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n"
+  in
+  expect_run "alloc bump inline interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     report "alloc bump inline asm text"
+       (Util.contains asm "alloc_slow"
+        && Util.contains asm "cmp qword ptr [rip + sa_heap_mt], 0")
+       "bump inline not emitted";
+     Unix.putenv "SA_NO_ALLOC_INLINE" "1";
+     let asm_off = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_ALLOC_INLINE" "0";
+     report "alloc bump inline SA_NO_ALLOC_INLINE"
+       (not (Util.contains asm_off "alloc_slow"))
+       "SA_NO_ALLOC_INLINE did not restore call path";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_bump_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "bump.s" in
+     let opath = Filename.concat dir "bump.o" in
+     let bpath = Filename.concat dir "bump" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "alloc bump inline asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     Unix.putenv "SA_NO_ALLOC_INLINE" "0";
+     report "alloc bump inline asm" false (Printexc.to_string e))
+
 (* stdlib-mapping backend exits (komodo 59956): raw errno, process CPU
    time, bare-fd IO.  Dual route: interp + ASM must agree. *)
 let test_stdlib_exits () =
@@ -35377,6 +35470,7 @@ let () =
   test_arena_alloc ();
   test_alloc_nozero ();
   test_heap_mt_lazy ();
+  test_alloc_bump_inline ();
   test_interp_alloc_cap ();
   test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();
