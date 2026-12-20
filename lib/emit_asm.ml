@@ -2250,7 +2250,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline m fsig texts
               alloc/release churn no longer reloads hot regs). *)
            flush_pins ctx;
            load_op ctx "rdi" (Reg r);
-           emit ctx (if ctx.object_mode then "    call sa_heap_free" else "    call .Lsa_heap_free");
+           emit ctx (if ctx.object_mode then "    call sa_heap_free_root" else "    call .Lsa_heap_free_root");
            ctx.rax_cache <- None
          end
      | Assign { dst; src } ->
@@ -6240,6 +6240,63 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     pop r12
     pop rbx
     pop rcx
+    ret
+# .Lsa_heap_free_root: rdi=ptr from a proven alloc root (Release
+# provenance: single-def heap Alloc or home slot storing alloc
+# roots/0).  Range/alignment/pow2/req checks are already proven,
+# so only null, live magic and meta are rechecked (double free
+# stays a no-op); scratch regs only, no push/pop, pins survive.
+.Lsa_heap_free_root:
+    test rdi, rdi
+    jz .Lsa_hfr_ret
+    cmp qword ptr [rip + sa_heap_mt], 0
+    je .Lsa_hfr_lock_done
+.Lsa_hfr_lock_try:
+    xor eax, eax
+    mov ecx, 1
+    lock cmpxchg [rip + sa_heap_lock], rcx
+    je .Lsa_hfr_lock_done
+    pause
+    jmp .Lsa_hfr_lock_try
+.Lsa_hfr_lock_done:
+    mov rax, [rdi-16]
+    mov rcx, rax
+    shr rcx, 32
+    cmp ecx, 0xA110C001
+    jne .Lsa_hfr_done
+    mov ecx, eax
+    bsr rax, rcx
+    sub rax, 5
+    lea rdx, [rip + sa_heap]
+    mov r8, rdi
+    sub r8, rdx
+    shr r8, 4
+    lea rdx, [rip + sa_heap_meta]
+    lea r9, [rax+1]
+    cmp byte ptr [rdx+r8], r9b
+    jne .Lsa_hfr_done
+    lea r9, [rax+65]
+    mov byte ptr [rdx+r8], r9b
+    mov rax, rcx
+    mov rdx, 0xFEEE000100000000
+    or rax, rdx
+    mov [rdi-16], rax
+    cmp rcx, 134217728
+    ja .Lsa_hfr_done
+    bsr rax, rcx
+    sub rax, 5
+    lea rdx, [rip + sa_heap_freelist]
+    mov rcx, [rdx+rax*8]
+    mov r8, rdi
+    shr r8, 12
+    xor rcx, r8
+    mov [rdi], rcx
+    mov [rdx+rax*8], rdi
+.Lsa_hfr_done:
+    cmp qword ptr [rip + sa_heap_mt], 0
+    je .Lsa_hfr_ret
+    mov qword ptr [rip + sa_heap_lock], 0
+.Lsa_hfr_ret:
     ret
 .Lsa_heap_free:
     test rdi, rdi
@@ -138436,7 +138493,8 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
            e (Printf.sprintf "    .globl %s" n);
            e (Printf.sprintf "%s:" n);
            e (Printf.sprintf "    jmp .L%s" n))
-        [ "sa_heap_alloc"; "sa_heap_alloc_nozero"; "sa_heap_free"; "sa_oom_die" ];
+        [ "sa_heap_alloc"; "sa_heap_alloc_nozero"; "sa_heap_free";
+          "sa_heap_free_root"; "sa_oom_die" ];
       e "    .section .note.GNU-stack,\"\",@progbits"
     end
   end;

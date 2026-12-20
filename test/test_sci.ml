@@ -21651,6 +21651,9 @@ let test_alloc_bump_inline () =
        (Util.contains asm "alloc_slow"
         && Util.contains asm "cmp qword ptr [rip + sa_heap_mt], 0")
        "bump inline not emitted";
+     report "heap free root slim path"
+       (Util.contains asm "call .Lsa_heap_free_root")
+       "release does not use slim free_root";
      Unix.putenv "SA_NO_ALLOC_INLINE" "1";
      let asm_off = Emit_asm.emit_asm m in
      Unix.putenv "SA_NO_ALLOC_INLINE" "0";
