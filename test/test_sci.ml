@@ -22151,7 +22151,19 @@ let test_wide_scan () =
       `Stmt "store a+8, 65 as u8";
       `Stmt "store a+0, 255 as u8";
       `Check ("call @sa_str_is_ascii(&a, 100)", 0);
-      `Stmt "store a+0, 65 as u8" ]
+      `Stmt "store a+0, 65 as u8";
+      `Stmt "store b+0, 66 as u8";
+      `Check ("call @sa_string_index_of(&a, 100, &b, 8, 0)", -1);
+      `Stmt "store a+90, 66 as u8";
+      `Check ("call @sa_string_index_of(&a, 100, &b, 8, 0)", 90);
+      `Check ("call @sa_string_index_of(&a, 100, &b, 8, 91)", -1);
+      `Check ("call @sa_string_index_of(&a, 100, &b, 1, 0)", 90);
+      `Stmt "store a+90, 65 as u8";
+      `Stmt "store a+63, 66 as u8";
+      `Check ("call @sa_string_index_of(&a, 100, &b, 8, 0)", 63);
+      `Check ("call @sa_string_index_of(&a, 100, &b, 40, 0)", -1);
+      `Stmt "store a+63, 65 as u8";
+      `Stmt "store b+0, 65 as u8" ]
   in
   let nchecks =
     List.length
@@ -22227,6 +22239,7 @@ L_N:
      let asm = Emit_asm.emit_asm m in
      report "wide scan asm text"
        (Util.contains asm ".Lio_wide:"
+        && Util.contains asm ".Lio_skip:"
         && Util.contains asm ".Lsascii_wide:")
        "qword index_of / SWAR is_ascii loops not emitted";
      let dir =

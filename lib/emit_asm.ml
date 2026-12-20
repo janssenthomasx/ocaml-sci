@@ -38114,7 +38114,7 @@ sa_string_code_point_at|}
     ret|};
     (* .Lsa_str_indexof: in rdi=hay rsi=hlen rdx=ndl rcx=nlen r8=from r9=fold -> rax=index or -1 *)
     e {|.Lsa_str_indexof:
-    sub rsp, 64
+    sub rsp, 80
     mov [rsp], rdi
     mov [rsp+8], rsi
     mov [rsp+16], rdx
@@ -38136,14 +38136,56 @@ sa_string_code_point_at|}
     ja .Lio_ret_m1
     mov rax, [rsp+32]
     mov [rsp+48], rax
-.Lio_loop:
-    mov rax, [rsp+48]
     mov rcx, [rsp+8]
     sub rcx, [rsp+24]
-    cmp rax, rcx
+    mov [rsp+72], rcx
+    mov rcx, [rsp+16]
+    movzx eax, byte ptr [rcx]
+    mov rcx, rax
+    shl rcx, 8
+    or rax, rcx
+    mov rcx, rax
+    shl rcx, 16
+    or rax, rcx
+    mov rcx, rax
+    shl rcx, 32
+    or rax, rcx
+    mov [rsp+64], rax
+.Lio_loop:
+    mov rax, [rsp+48]
+    cmp rax, [rsp+72]
     ja .Lio_ret_m1
     cmp qword ptr [rsp+40], 0
     jne .Lio_byte
+    lea rcx, [rax+8]
+    cmp rcx, [rsp+72]
+    ja .Lio_verify
+.Lio_skip:
+    mov rcx, [rsp]
+    mov rax, qword ptr [rcx+rax]
+    xor rax, [rsp+64]
+    mov rcx, rax
+    movabs r10, 0x0101010101010101
+    sub rcx, r10
+    not rax
+    and rcx, rax
+    movabs r10, 0x8080808080808080
+    test rcx, r10
+    jnz .Lio_skip_found
+    add qword ptr [rsp+48], 8
+    mov rax, [rsp+48]
+    lea rcx, [rax+8]
+    cmp rcx, [rsp+72]
+    jbe .Lio_skip
+    cmp rax, [rsp+72]
+    ja .Lio_ret_m1
+    jmp .Lio_verify
+.Lio_skip_found:
+    and rcx, r10
+    bsf rcx, rcx
+    shr rcx, 3
+    add [rsp+48], rcx
+.Lio_verify:
     cmp qword ptr [rsp+24], 8
     jb .Lio_byte
     xor r10, r10
@@ -38202,15 +38244,15 @@ sa_string_code_point_at|}
     jmp .Lio_loop
 .Lio_match:
     mov rax, [rsp+48]
-    add rsp, 64
+    add rsp, 80
     ret
 .Lio_ret_start:
     mov rax, [rsp+32]
-    add rsp, 64
+    add rsp, 80
     ret
 .Lio_ret_m1:
     mov rax, -1
-    add rsp, 64
+    add rsp, 80
     ret
     ret|}
   end;
