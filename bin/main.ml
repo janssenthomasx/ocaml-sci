@@ -472,6 +472,7 @@ let cache_key opts flags path =
                 "inlmaxbody=" ^ env "SA_INLINE_MAX_BODY";
                 "inlmaxinner=" ^ env "SA_INLINE_MAX_INNER_CALLS";
                 "noconstprop=" ^ env "SA_NO_CONSTPROP";
+                "noregalloc=" ^ env "SA_NO_REGALLOC";
                 "sa_path=" ^ env "SA_PATH";
                 "sa_std_path=" ^ env "SA_STD_PATH";
                 "maxsrc=" ^ env "SA_MAX_SOURCE_BYTES";
