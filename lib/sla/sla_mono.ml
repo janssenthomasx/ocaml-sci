@@ -46,6 +46,14 @@ open Sla_ast
 
 let err span msg = Sla_error.error span msg
 
+(* [fn_out] key for one concrete declaration: byte extent
+   plus the declaration's original (pre-mangling) name.
+   Overload members are stored under their group name, not
+   their mangled member key, so the lookup by the original
+   declaration hits. *)
+let fn_out_key name (f : func_decl) =
+  (f.fspan.start, f.fspan.stop, name)
+
 type ctx = {
   gstructs : (string, struct_decl) Hashtbl.t;
   gfns : (string, func_decl) Hashtbl.t;
@@ -53,9 +61,13 @@ type ctx = {
   plain_enums : (string, enum_decl) Hashtbl.t;
   fn_sigs : (string, func_decl) Hashtbl.t;
   ov_sets : (string, func_decl list) Hashtbl.t;
-  fn_out : (int, string option) Hashtbl.t;
+  fn_out : (int * int * string, string option) Hashtbl.t;
       (* output name per concrete declaration (keyed by
-         [fspan.start], unit 21 S1c2): [Some key] renames an
+         [(fspan.start, fspan.stop, original name)], unit 21
+         S1c2; the composite key replaces the bare
+         [fspan.start] key, whose byte offsets collide
+         across [@import] files and made two declarations
+         share one output name): [Some key] renames an
          overload member, [Some name] keeps a singleton, and
          [None] drops a prototype paired with its
          definition *)
@@ -2490,7 +2502,8 @@ let make_ctx (prog : program) ~validate =
                 | [ p ], [ d ] ->
                     if p.is_extern && d.is_extern && p.ret_ty = d.ret_ty
                     then begin
-                      Hashtbl.replace ctx.fn_out p.fspan.start None;
+                      Hashtbl.replace ctx.fn_out
+                        (fn_out_key p.fname p) None;
                       d
                     end else
                       redeclaration d p
@@ -2505,7 +2518,8 @@ let make_ctx (prog : program) ~validate =
        match reps with
        | [ (_, single) ] ->
            Hashtbl.add ctx.fn_sigs name single;
-           Hashtbl.replace ctx.fn_out single.fspan.start (Some name)
+           Hashtbl.replace ctx.fn_out (fn_out_key name single)
+             (Some name)
        | _ ->
            let members' =
              List.map
@@ -2515,7 +2529,8 @@ let make_ctx (prog : program) ~validate =
            List.iter
              (fun (f : func_decl) ->
                 Hashtbl.add ctx.fn_sigs f.fname f;
-                Hashtbl.replace ctx.fn_out f.fspan.start (Some f.fname))
+                Hashtbl.replace ctx.fn_out (fn_out_key name f)
+                  (Some f.fname))
              members';
            Hashtbl.add ctx.ov_sets name members')
     !concrete_groups;
@@ -2595,7 +2610,9 @@ let monomorphize (prog : program) : program =
          match d with
          | Func f when f.ftparams <> [] -> None
          | Func f ->
-             (match Hashtbl.find_opt ctx.fn_out f.fspan.start with
+             (match
+                Hashtbl.find_opt ctx.fn_out (fn_out_key f.fname f)
+              with
               | Some None ->
                   (* A prototype paired with its definition:
                      the definition carries the class. *)
