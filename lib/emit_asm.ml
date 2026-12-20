@@ -2167,9 +2167,9 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callee
                 done
               else begin
                 emit ctx "    mov rdi, rax";
-                emit_imm ctx "    mov ecx, " sz;
+                emit_imm ctx "    mov ecx, " (sz / 8);
                 emit ctx "    xor eax, eax";
-                emit ctx "    rep stosb";
+                emit ctx "    rep stosq";
                 emit_imm_sfx ctx "    lea rax, [rbp" (-off) "]"
               end;
               store_op ctx "rax" dst
@@ -2194,7 +2194,8 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callee
                    emit ctx "    mov rcx, rax");
               emit ctx "    mov rdi, rsp";
               emit ctx "    xor eax, eax";
-              emit ctx "    rep stosb";
+              emit ctx "    shr rcx, 3";
+              emit ctx "    rep stosq";
               emit ctx "    mov rax, rsp";
               store_op ctx "rax" dst)
      | Load { dst; base; offset; ty; is_take } ->
@@ -2485,14 +2486,33 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~pure_callee
          emit ctx "    cld";
          emit_fresh ctx "    jmp " "mem_done" l_done "";
          emit_fresh ctx "" "mem_fwd" l_fwd ":";
+         (* wide forward copy (komodo startup): qword rep + byte
+            tail; r8 holds n, rax/pins untouched, rdi/rsi end state
+            identical to rep movsb.  Backward overlap stays byte. *)
          emit ctx "    cld";
+         emit ctx "    mov r8, rcx";
+         emit ctx "    shr rcx, 3";
+         emit ctx "    rep movsq";
+         emit ctx "    mov rcx, r8";
+         emit ctx "    and rcx, 7";
          emit ctx "    rep movsb";
          emit_fresh ctx "" "mem_done" l_done ":"
      | Memset { dst; val_byte; n } ->
          load_op ctx "rdi" dst;
          load_op ctx "rax" val_byte;
          load_op ctx "rcx" n;
+         ctx.rax_cache <- None;
+         (* wide memset: expand byte to qword pattern, rep stosq
+            + byte tail; only al of val_byte counts, as stosb. *)
          emit ctx "    cld";
+         emit ctx "    movzx eax, al";
+         emit ctx "    movabs r8, 0x0101010101010101";
+         emit ctx "    imul rax, r8";
+         emit ctx "    mov r8, rcx";
+         emit ctx "    shr rcx, 3";
+         emit ctx "    rep stosq";
+         emit ctx "    mov rcx, r8";
+         emit ctx "    and rcx, 7";
          emit ctx "    rep stosb"
      | Rdtsc dst ->
          emit ctx "    rdtsc";
@@ -90951,15 +90971,33 @@ sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
 sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 ) then begin
     e {|# ---- ML-KEM-768 ASM core (FIPS 203), r15=workspace for kpke ----
 .Lmk_memcpy:
-    mov rcx, rdx
     cld
+    mov rcx, rdx
+    shr rcx, 3
+    rep movsq
+    mov rcx, rdx
+    and rcx, 7
     rep movsb
     ret
 .Lmk_memset:
-    mov rcx, rdx
-    mov eax, esi
     cld
+    movzx eax, sil
+    mov rcx, rax
+    shl rcx, 8
+    or rax, rcx
+    mov rcx, rax
+    shl rcx, 16
+    or rax, rcx
+    mov rcx, rax
+    shl rcx, 32
+    or rax, rcx
+    mov rcx, rdx
+    shr rcx, 3
+    rep stosq
+    mov rcx, rdx
+    and rcx, 7
     rep stosb
+    mov eax, esi
     ret
 .Lmk_keccak:
     push rbx
@@ -92990,15 +93028,33 @@ sa_std_tls_server_negotiated_json sa_std_tls_server_peer_cert_chain_json
 sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 then begin
     e {|# ---- ASM TLS 1.3 client (x25519 + AES128-GCM-SHA256) ----
 .Lt_memcpy:
-    mov rcx, rdx
     cld
+    mov rcx, rdx
+    shr rcx, 3
+    rep movsq
+    mov rcx, rdx
+    and rcx, 7
     rep movsb
     ret
 .Lt_memset:
-    mov rcx, rdx
-    mov eax, esi
     cld
+    movzx eax, sil
+    mov rcx, rax
+    shl rcx, 8
+    or rax, rcx
+    mov rcx, rax
+    shl rcx, 16
+    or rax, rcx
+    mov rcx, rax
+    shl rcx, 32
+    or rax, rcx
+    mov rcx, rdx
+    shr rcx, 3
+    rep stosq
+    mov rcx, rdx
+    and rcx, 7
     rep stosb
+    mov eax, esi
     ret
 # .Lt_rand(rdi=buf, rsi=len)
 .Lt_rand:

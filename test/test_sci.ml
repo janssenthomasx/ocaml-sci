@@ -22251,6 +22251,150 @@ L_N:
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "wide scan asm" false (Printexc.to_string e))
 
+(* wide copy (komodo startup): IR memcpy/memset forward path is
+   rep movsq/stosq + byte tail.  Sizes 0/1/7/8/9/31/100, memset
+   val_byte masked to al, forward/backward overlap.  Dual route. *)
+let test_wide_copy () =
+  let src =
+    prog
+      {|@chk(v: i64, want: i64) -> i64:
+L_ENTRY:
+    ok = eq v, want
+    !v
+    !want
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 1
+L_N:
+    !ok
+    return 0
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    a = alloc 256
+    b = alloc 256
+    cnt = 0 as i64
+    i = 0 as i64
+    jmp L_FILL
+L_FILL:
+    p = add a, i
+    store p+0, 65 as u8
+    !p
+    i = add i, 1
+    lt = slt i, 128
+    br lt -> L_FILL, L_T1
+L_T1:
+    !lt
+    memset b, 321, 100
+    v = load b+0 as u8
+    c = call @chk(v, 65)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load b+99 as u8
+    c = call @chk(v, 65)
+    cnt = add cnt, c
+    !c
+    !v
+    memset b, 66, 7
+    v = load b+6 as u8
+    c = call @chk(v, 66)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load b+7 as u8
+    c = call @chk(v, 65)
+    cnt = add cnt, c
+    !c
+    !v
+    memset b, 67, 0
+    v = load b+0 as u8
+    c = call @chk(v, 66)
+    cnt = add cnt, c
+    !c
+    !v
+    store a+50, 90 as u8
+    memcpy b, a, 100
+    v = load b+50 as u8
+    c = call @chk(v, 90)
+    cnt = add cnt, c
+    !c
+    !v
+    v = load b+99 as u8
+    c = call @chk(v, 65)
+    cnt = add cnt, c
+    !c
+    !v
+    memcpy b, a, 9
+    memcpy b, a, 8
+    memcpy b, a, 1
+    memcpy b, a, 0
+    v = load b+0 as u8
+    c = call @chk(v, 65)
+    cnt = add cnt, c
+    !c
+    !v
+    store a+5, 90 as u8
+    d = add a, 10
+    memcpy d, a, 50
+    v = load a+15 as u8
+    c = call @chk(v, 90)
+    cnt = add cnt, c
+    !c
+    !v
+    !d
+    memcpy a, d, 50
+    v = load a+5 as u8
+    c = call @chk(v, 90)
+    cnt = add cnt, c
+    !c
+    !v
+    !a
+    !b
+    !i
+    ok = eq cnt, 10
+    !cnt
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+L_N:
+    !ok
+    call @sa_print_bytes(&ERR_MSG, 4)
+    return 1
+|}
+  in
+  expect_run "wide copy interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     report "wide copy asm text"
+       (Util.contains asm "rep movsq" && Util.contains asm "rep stosq")
+       "qword rep copy/set not emitted";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_wcopy_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "wcopy.s" in
+     let opath = Filename.concat dir "wcopy.o" in
+     let bpath = Filename.concat dir "wcopy" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "wide copy asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "wide copy asm" false (Printexc.to_string e))
+
 (* stdlib-mapping backend exits (komodo 59956): raw errno, process CPU
    time, bare-fd IO.  Dual route: interp + ASM must agree. *)
 let test_stdlib_exits () =
@@ -36454,6 +36598,7 @@ let () =
   test_alloc_free_slim ();
   test_wide_compare ();
   test_wide_scan ();
+  test_wide_copy ();
   test_interp_alloc_cap ();
   test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();
