@@ -5404,6 +5404,39 @@ L_N:\n\
     call @sa_print_bytes(&ERR_MSG, 4)\n\
     return 1\\n"
 
+let pinargs_src =
+  prog
+    "@f(a: i64, b: i64, c: i64, d: i64, e: i64, g: i64, h: i64, i: i64) -> i64:\n\
+L_E:\n\
+    x = add a, b\n\
+    x = add x, c\n\
+    x = add x, d\n\
+    x = add x, e\n\
+    x = add x, g\n\
+    x = add x, h\n\
+    x = add x, i\n\
+    y = add h, i\n\
+    y = add y, h\n\
+    y = add y, i\n\
+    y = add y, h\n\
+    r = add x, y\n\
+    !a\n    !b\n    !c\n    !d\n    !e\n    !g\n    !h\n    !i\n    !x\n    !y\n\
+    return r\n\
+@main() -> i32:\n\
+L_E:\n\
+    v = call @f(1, 2, 3, 4, 5, 6, 100, 1000)\n\
+    ok = eq v, 3421\n\
+    !v\n\
+    br ok -> L_Y, L_N\n\
+L_Y:\n\
+    !ok\n\
+    call @sa_print_bytes(&OK_MSG, 3)\n\
+    return 0\n\
+L_N:\n\
+    !ok\n\
+    call @sa_print_bytes(&ERR_MSG, 4)\n\
+    return 1\n"
+
 let peer_src =
   prog
     "@extern sa_b64dec(&in: ptr, len: u64, &out: ptr) -> u64\n\
@@ -6886,6 +6919,7 @@ let test_interp () =
   expect_run "tui core interp" tui_src 0 "ok\n";
   expect_run "sa_std_tls config interp" tls_src 0 "ok\n";
   expect_run "peer helpers interp" peer_src 0 "ok\n";
+  expect_run "pin stack args interp" pinargs_src 0 "ok\n";
   expect_run "probe surface interp"
     (str_replace_all
        (str_replace_all probe_src "c = call @chk(v, 248)"
@@ -12888,6 +12922,7 @@ let test_asm_e2e () =
         ("tui", tui_src, 0, "ok\n");
         ("tls", tls_src, 0, "ok\n");
         ("peer", peer_src, 0, "ok\n");
+        ("pinargs", pinargs_src, 0, "ok\n");
         ("probe", probe_src, 0, "ok\n");
         ("small", small_src, 0, "ok\n");
         ("overlay", overlay_src, 0, "ok\n");

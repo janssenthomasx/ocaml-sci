@@ -1656,7 +1656,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     (fun i p ->
        if i < 6 then store_op ctx arg_regs.(i) p.pname
        else begin
-         emit_imm_sfx ctx "    mov rax, [rbp + " (16 + (i - 6) * 8) "]";
+         emit_imm_sfx ctx "    mov rax, [rbp + " (16 + 8 * (List.length pins + (List.length pins mod 2)) + (i - 6) * 8) "]";
          store_op ctx "rax" p.pname
        end)
     fsig.params;
