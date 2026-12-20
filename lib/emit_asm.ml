@@ -1597,10 +1597,10 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
       let sorted =
         List.sort (fun (a, _) (b, _) -> compare b a) !cands
       in
-      (* Tier 2 leaf residency: a leaf function (no call, release
-         or panic -- nothing that can clobber a callee-saved
-         register or invalidate a pin; heap alloc preserves all
-         pin registers, see Alloc emission) gets a fifth
+      (* Tier 2 leaf residency: a leaf function (no call or panic
+         -- nothing that can clobber a callee-saved register or
+         invalidate a pin; heap alloc/free preserve all pin
+         registers, see Alloc/Release emission) gets a fifth
          pin in r15, which the emitter never uses as scratch.
          The fifth candidate must clear a higher score bar so the
          extra push/pop pair is paid only by genuinely hot regs. *)
@@ -1609,7 +1609,6 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
         match insts.(i).body with
         | Call _ | Call_indirect _ | Panic _
         | Panic_msg _ | Native _ -> leaf := false
-        | Release r when is_alloc_root r -> leaf := false
         | _ -> ()
       done;
       let phys =
@@ -1702,8 +1701,6 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
     let inst = insts.(!i) in
     (match inst.body with
      | Call _ | Call_indirect _ ->
-         scan_reload_hint ctx insts (!i + 1) hi
-     | Release r when is_alloc_root r ->
          scan_reload_hint ctx insts (!i + 1) hi
      | _ -> ());
     let fused =
@@ -1909,10 +1906,13 @@ let emit_function ~link ~mode ~inline_plan ~constprop m fsig texts buf =
      | Move_inst _ -> ()
      | Release r ->
          if is_alloc_root r then begin
+           (* Flush for GC root scanning, but do not invalidate:
+              sa_heap_free saves rbx/r12 and never writes
+              r13/r14/r15, so every pin survives (komodo startup:
+              alloc/release churn no longer reloads hot regs). *)
            flush_pins ctx;
            load_op ctx "rdi" (Reg r);
            emit ctx (if ctx.object_mode then "    call sa_heap_free" else "    call .Lsa_heap_free");
-           invalidate_pins ctx;
            ctx.rax_cache <- None
          end
      | Assign { dst; src } ->
