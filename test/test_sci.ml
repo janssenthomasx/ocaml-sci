@@ -21770,6 +21770,107 @@ let test_alloc_bump_inline () =
      Unix.putenv "SA_NO_ALLOC_INLINE" "0";
      report "alloc bump inline asm" false (Printexc.to_string e))
 
+(* Alloc/free slim (komodo startup): heap_alloc zeroes 128/256B
+   classes in 64B strides and >=512B classes with rep stosq;
+   heap_free_root keeps the class index in r10 instead of a second
+   bsr.  Churn 200B (class 256) and 1000B (class 1024) blocks:
+   every fresh/reused block must read back zero at head/middle/tail
+   (stale markers would show if zeroing or the freelist index broke). *)
+let test_alloc_free_slim () =
+  let src =
+    prog
+      "@ffi_wrapper main() -> i32:\n\
+       L_ENTRY:\n\
+       \    i = 0 as i64\n\
+       \    acc = 0 as i64\n\
+       \    jmp L_LOOP\n\
+       L_LOOP:\n\
+       \    p = alloc 200\n\
+       \    z = load p+0 as u64\n\
+       \    acc = add acc, z\n\
+       \    !z\n\
+       \    z = load p+64 as u64\n\
+       \    acc = add acc, z\n\
+       \    !z\n\
+       \    z = load p+128 as u64\n\
+       \    acc = add acc, z\n\
+       \    !z\n\
+       \    z = load p+192 as u64\n\
+       \    acc = add acc, z\n\
+       \    !z\n\
+       \    store p+0, i as i64\n\
+       \    store p+192, 7 as i64\n\
+       \    v = load p+192 as u64\n\
+       \    acc = add acc, v\n\
+       \    !v\n\
+       \    !p\n\
+       \    q = alloc 1000\n\
+       \    z = load q+0 as u64\n\
+       \    acc = add acc, z\n\
+       \    !z\n\
+       \    z = load q+512 as u64\n\
+       \    acc = add acc, z\n\
+       \    !z\n\
+       \    z = load q+992 as u64\n\
+       \    acc = add acc, z\n\
+       \    !z\n\
+       \    store q+992, 9 as i64\n\
+       \    !q\n\
+       \    i = add i, 1\n\
+       \    done = sge i, 20000\n\
+       \    br done -> L_DONE, L_LOOP\n\
+       L_DONE:\n\
+       \    !done\n\
+       \    want = 140000 as i64\n\
+       \    ok = eq acc, want\n\
+       \    !acc\n\
+       \    !want\n\
+       \    !i\n\
+       \    br ok -> L_Y, L_N\n\
+       L_Y:\n\
+       \    !ok\n\
+       \    call @sa_print_bytes(&OK_MSG, 3)\n\
+       \    return 0\n\
+       L_N:\n\
+       \    !ok\n\
+       \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+       \    return 1\n"
+  in
+  expect_run "alloc free slim interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     report "alloc zero64/stosq asm text"
+       (Util.contains asm ".Lsa_ha_zero64:"
+        && Util.contains asm "shr rcx, 3\n    cld\n    rep stosq")
+       "64B-stride / stosq zeroing not emitted";
+     report "heap free root single bsr asm text"
+       (Util.contains asm "mov r10, rax"
+        && Util.contains asm "mov [rdx+r10*8], rdi")
+       "free_root class index not kept in r10";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_slim_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "slim.s" in
+     let opath = Filename.concat dir "slim.o" in
+     let bpath = Filename.concat dir "slim" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "alloc free slim asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "alloc free slim asm" false (Printexc.to_string e))
+
 (* stdlib-mapping backend exits (komodo 59956): raw errno, process CPU
    time, bare-fd IO.  Dual route: interp + ASM must agree. *)
 let test_stdlib_exits () =
@@ -35970,6 +36071,7 @@ let () =
   test_alloc_nozero ();
   test_heap_mt_lazy ();
   test_alloc_bump_inline ();
+  test_alloc_free_slim ();
   test_interp_alloc_cap ();
   test_interp_reserve_env_descriptor ();
   test_growvec_elem1_interp ();

@@ -6276,20 +6276,28 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
 .Lsa_ha_zero_loop:
     cmp r12, 256
     ja .Lsa_ha_zero_rep
+# class is a power of two, so here it is exactly 128 or 256:
+# zero in 64B strides (2 or 4 iterations, was 4 or 8 at 32B)
     mov rcx, r12
-.Lsa_ha_zero32:
+.Lsa_ha_zero64:
     mov [rdi], rax
     mov [rdi+8], rax
     mov [rdi+16], rax
     mov [rdi+24], rax
-    add rdi, 32
-    sub rcx, 32
-    jnz .Lsa_ha_zero32
+    mov [rdi+32], rax
+    mov [rdi+40], rax
+    mov [rdi+48], rax
+    mov [rdi+56], rax
+    add rdi, 64
+    sub rcx, 64
+    jnz .Lsa_ha_zero64
     jmp .Lsa_ha_zero_done
 .Lsa_ha_zero_rep:
+# class >= 512 and a power of two: qword stores, count = class/8
     mov rcx, r12
+    shr rcx, 3
     cld
-    rep stosb
+    rep stosq
 .Lsa_ha_zero_done:
     mov rax, rbx
     pop r13
@@ -6334,6 +6342,9 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     mov ecx, eax
     bsr rax, rcx
     sub rax, 5
+# keep the class index in r10 (scratch; pins are callee-saved)
+# so the freelist push below needs no second bsr
+    mov r10, rax
     lea rdx, [rip + sa_heap]
     mov r8, rdi
     sub r8, rdx
@@ -6350,15 +6361,13 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
     mov [rdi-16], rax
     cmp rcx, 134217728
     ja .Lsa_hfr_done
-    bsr rax, rcx
-    sub rax, 5
     lea rdx, [rip + sa_heap_freelist]
-    mov rcx, [rdx+rax*8]
+    mov rcx, [rdx+r10*8]
     mov r8, rdi
     shr r8, 12
     xor rcx, r8
     mov [rdi], rcx
-    mov [rdx+rax*8], rdi
+    mov [rdx+r10*8], rdi
 .Lsa_hfr_done:
     cmp qword ptr [rip + sa_heap_mt], 0
     je .Lsa_hfr_ret
