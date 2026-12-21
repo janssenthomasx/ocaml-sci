@@ -273,7 +273,10 @@ let is_sla_copy_helper =
           String.length n > String.length p
           && String.sub n 0 (String.length p) = p
         in
-        pre "__sla_deepcopy_" || pre "__sla_vcopy_")
+        pre "__sla_deepcopy_" || pre "__sla_vcopy_"
+        (* phase 2/2b: shared byte-move and release helpers *)
+        || pre "__sla_move_" || pre "__sla_release_"
+        || pre "__sla_reldup_")
 
 let rec check_inlineable plan (s : func_sig) =
   let reject r = (None, Some r) in
