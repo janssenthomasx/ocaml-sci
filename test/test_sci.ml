@@ -7135,6 +7135,29 @@ let test_object_mode () =
         && contains rt_asm ".note.GNU-stack"
         && contains whole_asm ".note.GNU-stack")
        "a mode omits the GNU-stack note (executable stack)";
+     (* SA_HEAP_MB small-arena tier (binary audit 2026-12-21):
+        equ follows the env in whole and object modes (object
+        alloc-inline bounds-checks against it), bad values are
+        a loud emit error, default stays 256MiB *)
+     let heap_equ mode =
+       let m = Compile.load_source ~filename:"<test>" unit_b in
+       ignore (Compile.verify m);
+       Emit_asm.emit_asm ~mode m
+     in
+     Unix.putenv "SA_HEAP_MB" "16";
+     let small_whole = heap_equ Emit_asm.Whole in
+     let small_obj = heap_equ Emit_asm.Object in
+     Unix.putenv "SA_HEAP_MB" "bogus";
+     let bad_rejected =
+       try ignore (heap_equ Emit_asm.Whole); false
+       with Emit_asm.Emit_error _ -> true
+     in
+     Unix.putenv "SA_HEAP_MB" "256";
+     report "SA_HEAP_MB selects arena size, bad value rejected"
+       (contains small_whole ".equ SA_HEAP_BYTES, 16777216"
+        && not (contains small_obj ".equ")
+        && bad_rejected)
+       "SA_HEAP_MB equ missing or bad value accepted";
      let prog = Filename.concat dir "prog" in
      let code =
        Sys.command

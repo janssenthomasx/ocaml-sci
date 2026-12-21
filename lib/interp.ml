@@ -562,7 +562,14 @@ type interp = {
 let interp_max_bytes () =
   match Sys.getenv_opt "SA_INTERP_MAX_BYTES" with
   | Some v -> (try max 4096 (int_of_string v) with _ -> 268435456)
-  | None -> 268435456
+  | None ->
+      (* mirror the ASM build-time arena size when selected *)
+      (match Sys.getenv_opt "SA_HEAP_MB" with
+       | Some v ->
+           (match int_of_string_opt v with
+            | Some mb when mb >= 4 && mb <= 8192 -> mb * 1048576
+            | _ -> 268435456)
+       | None -> 268435456)
 
 let block_put it id bytes =
   let old =

@@ -523,6 +523,7 @@ let cache_key opts flags path =
                 "sa_path=" ^ norm_env_path "SA_PATH";
                 "sa_std_path=" ^ norm_env_path "SA_STD_PATH";
                 "maxsrc=" ^ env "SA_MAX_SOURCE_BYTES";
+                "heapmb=" ^ env "SA_HEAP_MB";
                 "envkeys=" ^ env_tag ]
           in
           (Some (Filename.concat dir
