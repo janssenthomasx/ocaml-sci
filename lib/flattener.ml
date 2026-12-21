@@ -4253,10 +4253,13 @@ let dependency_manifest ?(extra_paths = []) path =
          caller file at expansion, not this file, so a static
          scan cannot key it: bypass. *)
       let macro_depth = ref 0 in
-      (* Byte-compare prefix test, no substring allocation; the
-         scan jumps straight to the next '[' or 'I' candidate
-         instead of probing every byte.  Match order and advance
-         steps are exactly the old per-byte scan's. *)
+      (* Byte-compare prefix test, no substring allocation.
+         Candidate search is a single linear pass: pairing two
+         String.index_from_opt calls (one for '[', one for 'I')
+         rescans to the next '[' on every 'I' candidate, which
+         is quadratic on bracket-sparse generated SA (measured
+         917s cache-key time on a 20.9MB unit vs 3.4s build).
+         Match order and advance steps are unchanged. *)
       let has_prefix i pat =
         let m = String.length pat in
         if i + m > n then false
@@ -4269,14 +4272,13 @@ let dependency_manifest ?(extra_paths = []) path =
       in
       let rec scan i =
         if i < n then begin
-          let next =
-            match String.index_from_opt content i '[',
-                  String.index_from_opt content i 'I' with
-            | Some a, Some b -> min a b
-            | Some a, None -> a
-            | None, Some b -> b
-            | None, None -> n
+          let rec find_candidate j =
+            if j >= n then n
+            else match content.[j] with
+              | '[' | 'I' -> j
+              | _ -> find_candidate (j + 1)
           in
+          let next = find_candidate i in
           if next >= n then ()
           else if content.[next] = '[' then begin
             if has_prefix next "[MACRO]" then begin
