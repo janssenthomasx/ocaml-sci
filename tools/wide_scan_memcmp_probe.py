@@ -326,6 +326,126 @@ L_N:
 """, total
 
 
+
+BENCH_N = 11 * 1024 * 1024  # scan_spans input size in komodo 76967
+
+
+def bench_sa(kind, reps):
+    """11MB buffer filled with 'a'; one wide op repeated reps times.
+    kind=fill is the baseline (fill only) subtracted by the caller."""
+    if kind == "fill":
+        body = ""
+    elif kind == "index_byte_absent":
+        body = f"""    r = call @sa_string_index_byte(&a, {BENCH_N}, 0, 34)
+    acc = add acc, r
+    !r
+"""
+    elif kind == "memcmp_eq":
+        body = f"""    r = call @memcmp(&a, &b, {BENCH_N})
+    acc = add acc, r
+    !r
+"""
+    elif kind == "is_ascii":
+        body = f"""    r = call @sa_str_is_ascii(&a, {BENCH_N})
+    acc = add acc, r
+    !r
+"""
+    elif kind == "index_of_absent40":
+        body = f"""    r = call @sa_string_index_of(&a, {BENCH_N}, &b, 40, 0)
+    acc = add acc, r
+    !r
+"""
+    elif kind == "alloc64":
+        body = """    q = alloc 64
+    store q+0, 65 as u8
+    !q
+"""
+    else:
+        raise ValueError(kind)
+    return f"""@extern sa_print_bytes(&msg: ptr, len: u64) -> void
+@const OK_MSG = utf8:"ok\\n"
+@extern memcmp(&a: ptr, &b: ptr, len: u64) -> i32
+@extern memset(&p: ptr, v: i64, len: u64) -> ptr
+@extern sa_string_index_of(&hay: ptr, hay_len: u64, &ndl: ptr, ndl_len: u64, from: u64) -> i64
+@extern sa_string_index_byte(&hay: ptr, hlen: u64, from: u64, byte: u64) -> i64
+@extern sa_str_is_ascii(&p: ptr, len: u64) -> i64
+@ffi_wrapper main() -> i32:
+L_ENTRY:
+    a = alloc {BENCH_N}
+    b = alloc {BENCH_N}
+    fa = call @memset(&a, 97, {BENCH_N})
+    !fa
+    fb = call @memset(&b, 97, {BENCH_N})
+    !fb
+    acc = 0 as i64
+    store b+0, {98 if kind == "index_of_absent40" else 97} as u8
+    j = 0 as i64
+    jmp L_LOOP
+L_LOOP:
+{body}    j = add j, 1
+    lt2 = slt j, {reps}
+    br lt2 -> L_LOOP, L_DONE
+L_DONE:
+    !lt2
+    !j
+    !acc
+    !a
+    !b
+    call @sa_print_bytes(&OK_MSG, 3)
+    return 0
+"""
+
+
+def run_bench(sa_bin, workdir):
+    """Price the wide ops against scan_spans 0.405s / 11MB (~27MB/s,
+    komodo 76967) and give alloc/compare unit prices for the
+    generic-compare share of typed decode.  Median of 3, fill-only
+    baseline subtracted.  Pricing only, not a startup claim."""
+    import statistics
+    import time
+    kinds = [("fill", 1), ("index_byte_absent", 200), ("memcmp_eq", 200),
+             ("is_ascii", 200), ("index_of_absent40", 200),
+             ("alloc64", 20000000)]
+    times = {}
+    for kind, reps in kinds:
+        sa = os.path.join(workdir, f"bench_{kind}.sa")
+        asm = os.path.join(workdir, f"bench_{kind}.s")
+        obj = os.path.join(workdir, f"bench_{kind}.o")
+        exe = os.path.join(workdir, f"bench_{kind}")
+        with open(sa, "w") as f:
+            f.write(bench_sa(kind, reps))
+        for cmd in ([sa_bin, "build-asm", sa, "-o", asm],
+                    ["as", "-o", obj, asm], ["ld", "-o", exe, obj]):
+            r = run(cmd)
+            if r.returncode != 0:
+                print(r.stdout[-1000:], r.stderr[-1000:])
+                print(f"FAIL bench build {kind}")
+                return 1
+        ts = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            r = subprocess.run([exe], capture_output=True, text=True,
+                               timeout=120)
+            ts.append(time.perf_counter() - t0)
+            if r.returncode != 0 or r.stdout != "ok\n":
+                print(f"FAIL bench run {kind} rc={r.returncode} {r.stdout!r}")
+                return 1
+        times[kind] = (statistics.median(ts), reps)
+        print(f"bench {kind}: median {times[kind][0]:.3f}s reps={reps}")
+    base = times["fill"][0]
+    print(f"bench baseline fill-only: {base:.3f}s (subtracted)")
+    for kind, reps in kinds[1:]:
+        net = max(times[kind][0] - base, 1e-9)
+        if kind == "alloc64":
+            print(f"price alloc64: {net / reps * 1e9:.1f} ns/op "
+                  f"({reps} ops net {net:.3f}s)")
+        else:
+            mb = BENCH_N * reps / 1048576
+            print(f"price {kind}: {mb / net:.0f} MiB/s "
+                  f"({mb:.0f} MiB net {net:.3f}s; scan_spans ref ~27MB/s)")
+    return 0
+
+
 def run(cmd, **kw):
     print("+", " ".join(cmd), flush=True)
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
@@ -338,6 +458,8 @@ def main():
         repo, "_build/default/bin/main.exe"))
     ap.add_argument("--workdir", default=None)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--bench", action="store_true",
+                    help="also price wide ops on 11MB vs scan_spans ref")
     args = ap.parse_args()
 
     p = Probe()
@@ -386,6 +508,8 @@ def main():
     print(f"native rc={r.returncode} out={r.stdout.strip()!r}")
     if r.returncode == 0 and r.stdout == "ok\n":
         print(f"PASS wide-scan/memcmp differential: {total}/{total}")
+        if args.bench:
+            return run_bench(args.sa_bin, workdir)
         return 0
     print(f"FAIL wide-scan/memcmp differential (see {workdir})")
     return 1
