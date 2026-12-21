@@ -139093,6 +139093,12 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
             e (Printf.sprintf "    .ascii \"%s\"" (escape_ascii c.cbytes)))))
     m.consts;
   end;
+  (* GNU-stack note in every mode: whole-static used to omit it,
+     so a plain ld link produced PT_GNU_STACK RWE (executable
+     stack) for whole-mode binaries while object/runtime/dynamic
+     were RW (binary audit 2026-12-21, sqrequest exit chain).
+     RELRO/BuildID stay link-flag territory; see
+     docs/OBJECT_MODE.md exit-chain section. *)
   if mode = Object then
     e "    .section .note.GNU-stack,\"\",@progbits";
   if mode <> Object then begin
@@ -139100,9 +139106,9 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
     e {|    .section .data.rel.ro
     .globl __dso_handle
     .hidden __dso_handle
-__dso_handle: .quad __dso_handle|};
-    e "    .section .note.GNU-stack,\"\",@progbits"
+__dso_handle: .quad __dso_handle|}
   end;
+  e "    .section .note.GNU-stack,\"\",@progbits";
   e {|    .section .data
     .globl sa_argc
 sa_argc: .quad 0

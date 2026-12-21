@@ -138,3 +138,21 @@ fallback_unit_rate（单元口径）与 fallback_byte_rate（.s
 fork 池子进程经 pipe 回传 outcome，子进程无回传计 internal。
 --runtime --emit-obj 入口硬拒（exit 2），do_build_asm_one
 内亦断言 object-only。
+
+## 出口链一致性（2026-12-21 二进制审计）
+
+后端只产 .s/.o，不调 ld、不 strip；最终链接在打包脚本。
+三条路的加固分工：
+
+- GNU-stack note：object/runtime/whole（含 whole 静态）
+  发射层无条件发，plain ld 即得 PT_GNU_STACK RW。此前
+  whole 静态漏发，sqrequest 链出 RWE 可执行栈，已补。
+- RELRO/BuildID 是链接参数：打包 ld 加
+  `-z relro -z now --build-id=sha1`。object/runtime 的
+  vtable 在 .data.rel.ro，RELRO 段由此成形；whole 静态
+  vtable 在 .rodata（绝对地址、无重定位需求），本就只读。
+- PIE：whole dynamic 路现成（ld -pie + libc）；静态
+  EXEC 无 ASLR，static-pie 自重定位未做，单独立项。
+- strip 与源码路径抹除在打包/前端：符号表 strip 回收，
+  路径字符串是 SA 常量，后端改写等于改语义，前端做
+  路径映射。

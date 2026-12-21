@@ -7122,6 +7122,19 @@ let test_object_mode () =
         && contains rt_asm ".globl sys_exit"
         && contains rt_asm "_start:")
        "runtime missing globals";
+     (* exit-chain consistency (binary audit 2026-12-21): every
+        emit mode carries the GNU-stack note, whole-static
+        included; without it plain ld marks the stack RWE *)
+     let whole_asm =
+       let m = Compile.load_source ~filename:"<test>" unit_b in
+       ignore (Compile.verify m);
+       Emit_asm.emit_asm m
+     in
+     report "gnu-stack note in object/runtime/whole modes"
+       (contains a_asm ".note.GNU-stack"
+        && contains rt_asm ".note.GNU-stack"
+        && contains whole_asm ".note.GNU-stack")
+       "a mode omits the GNU-stack note (executable stack)";
      let prog = Filename.concat dir "prog" in
      let code =
        Sys.command
