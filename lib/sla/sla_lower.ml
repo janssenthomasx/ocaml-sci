@@ -7101,11 +7101,12 @@ and vec_copy_loop ctx span dst_buf src_buf n_reg elem =
    (fresh buffer; the old [dst] buffer is abandoned). *)
 and vec_copy_into ctx span dst src elem =
   emit ctx
-    (Printf.sprintf "// SLA_COPY_BEGIN Vec<%s>"
+    (Printf.sprintf "// SLA_COPY_BEGIN Vec<%s> dst=%s src=%s"
        (match elem with
         | Struct_ty n | Enum_ty n -> n
         | Vec_ty _ -> "Vec"
-        | _ -> "scalar"));
+        | _ -> "scalar")
+       dst src);
   let stride = vec_elem_stride ctx span elem in
   let n = vec_load_len ctx src in
   let src_buf = vec_load_buf ctx src in
@@ -9395,7 +9396,8 @@ and copy_aggregate ctx span dst src ty =
          [deep_fixup] sequence, so semantics are unchanged. *)
       emit_copy_call ctx name ty dst src
   | Some name ->
-      emit ctx (Printf.sprintf "// SLA_COPY_BEGIN %s" name);
+      emit ctx
+        (Printf.sprintf "// SLA_COPY_BEGIN %s dst=%s src=%s" name dst src);
       ctx.copy_expanding <- name :: ctx.copy_expanding;
       copy_bytes ctx dst src (aggregate_size ctx span ty);
       deep_fixup ctx span dst src ty;
