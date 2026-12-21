@@ -464,6 +464,29 @@ let cache_key opts flags path =
           let env name =
             match Sys.getenv_opt name with Some v -> v | None -> ""
           in
+          (* Path-spelling normalization (xiaomao per-crate batch,
+             muse 76765): the same unit reached as a relative path,
+             ./x.sa, dir/../x.sa or an absolute path must hit the
+             same cache entry.  Dependency paths in [parts] and the
+             file names embedded by FILE!/MODULE_PATH! are already
+             Flattener.normalize_path canon, so output bytes do not
+             depend on the caller's spelling; only this tag carried
+             raw spellings (root, SA_PATH/SA_STD_PATH, cwd).  Root
+             and each search-path entry (empty entries dropped,
+             matching Flattener.env_list) are normalized the same
+             way, and cwd is dropped: everything cwd could steer
+             (relative root/search entries, import resolution) is
+             already captured by the normalized root/entries and
+             the resolved dependency manifest, which is recomputed
+             on every run, so a shadowing file appearing later
+             still rekeys via the manifest. *)
+          let norm_env_path name =
+            env name
+            |> String.split_on_char ':'
+            |> List.filter (fun s -> s <> "")
+            |> List.map Flattener.normalize_path
+            |> String.concat ":"
+          in
           let env_tag =
             keys
             |> List.sort_uniq String.compare
@@ -483,7 +506,7 @@ let cache_key opts flags path =
                 String.concat "," flags;
                 Printf.sprintf "fnsize=%d/%d" (Compile.fn_size_warn ())
                   (Compile.fn_size_limit ());
-                "root=" ^ path;
+                "root=" ^ Flattener.normalize_path path;
                 "noinline=" ^ env "SA_NO_INLINE";
                 "inlsingle=" ^ env "SA_INLINE_SINGLE_CALL";
                 "inlmulti=" ^ env "SA_INLINE_MULTI_CALL";
@@ -497,11 +520,10 @@ let cache_key opts flags path =
                 "noregalloc=" ^ env "SA_NO_REGALLOC";
                 "noallocinline=" ^ env "SA_NO_ALLOC_INLINE";
                 "noflushelide=" ^ env "SA_NO_FLUSH_ELIDE";
-                "sa_path=" ^ env "SA_PATH";
-                "sa_std_path=" ^ env "SA_STD_PATH";
+                "sa_path=" ^ norm_env_path "SA_PATH";
+                "sa_std_path=" ^ norm_env_path "SA_STD_PATH";
                 "maxsrc=" ^ env "SA_MAX_SOURCE_BYTES";
-                "envkeys=" ^ env_tag;
-                "cwd=" ^ Sys.getcwd () ]
+                "envkeys=" ^ env_tag ]
           in
           (Some (Filename.concat dir
                    (Digest.to_hex
