@@ -95,6 +95,26 @@ let read_file path =
   close_in ic;
   s
 
+(* Degradable read for our own build artifacts (cache entries and the
+   just-written output being stored into the cache).  Unlike
+   read_file this applies no source cap -- SA_MAX_SOURCE_BYTES guards
+   compiler inputs, and generated .s/.o routinely exceeds it (sweep.s
+   crossed 64 MiB after inline widening) -- and never exits: any
+   failure is None, so callers treat it as a cache miss / skip the
+   store and keep compiling.  read_file's exit 1 cannot be caught by
+   a surrounding try, which is exactly how the sweep gate died. *)
+let read_artifact_opt path =
+  try
+    let ic = open_in_bin path in
+    (try
+       let s = really_input_string ic (in_channel_length ic) in
+       close_in ic;
+       Some s
+     with e ->
+       (try close_in ic with _ -> ());
+       raise e)
+  with _ -> None
+
 let load_and_verify path =
   let m = Compile.load_path path in
   let gas = Compile.verify m in
@@ -696,7 +716,7 @@ let do_build_asm opts flags pos =
         let hit_bytes =
           match cache with
           | Some key when Sys.file_exists key ->
-              let bytes = try Some (read_file key) with _ -> None in
+              let bytes = read_artifact_opt key in
               (match bytes with
                | Some b
                  when not (emit_obj flags)
@@ -742,8 +762,11 @@ let do_build_asm opts flags pos =
                     let tmp =
                       Printf.sprintf "%s.tmp%d" key (Unix.getpid ())
                     in
-                    write_file tmp (read_file out);
-                    Unix.rename tmp key
+                    (match read_artifact_opt out with
+                     | Some bytes ->
+                         write_file tmp bytes;
+                         Unix.rename tmp key
+                     | None -> ())
                   with _ -> ())
              | _ -> ());
             code
