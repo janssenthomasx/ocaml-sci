@@ -1370,12 +1370,45 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
         info
   in
   let next_slot = ref 0 in
+  (* Slot assignment deferred until after the prescan so hot
+     registers get the low slots: [rbp-8]..[rbp-128] encode as
+     disp8, deeper slots pay disp32 (+3 bytes) on every access
+     (regalloc tier, binary audit 2026-12-21: frame/text bloat).
+     Discovery order is recorded here and breaks score ties, so
+     functions with <= 16 slots keep byte-identical layout. *)
+  let slot_order : string list ref = ref [] in
   let alloc_slot name =
     let info = info_of name in
     if info.slot = "" then begin
-      next_slot := !next_slot + 8;
-      info.slot <- "[rbp" ^ string_of_int (- !next_slot) ^ "]"
+      info.slot <- "\000pending";
+      slot_order := name :: !slot_order
     end
+  in
+  let assign_slots () =
+    let names = List.rev !slot_order in
+    let names =
+      if List.length names <= 16 then names
+      else
+        let scored =
+          List.mapi
+            (fun i name ->
+               let info = info_of name in
+               (info.uses + info.br_uses + info.defs
+                + info.loop_bonus, i, name))
+            names
+        in
+        List.sort
+          (fun (sa, ia, _) (sb, ib, _) ->
+             if sa <> sb then compare sb sa else compare ia ib)
+          scored
+        |> List.map (fun (_, _, name) -> name)
+    in
+    List.iter
+      (fun name ->
+         next_slot := !next_slot + 8;
+         (info_of name).slot <-
+           "[rbp" ^ string_of_int (- !next_slot) ^ "]")
+      names
   in
   (* lazy: most functions have no fallible call *)
   let fallible_payload : (string, prim_type) Hashtbl.t option ref = ref None in
@@ -1690,6 +1723,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
   List.iter
     (fun d -> alloc_slot (status_slot_name d))
     (List.rev !status_cands);
+  assign_slots ();
   (* assign frame-fixed stack areas after register/status slots *)
   let stack_area_off : (string, int * int) Hashtbl.t =
     Hashtbl.create 8 in
