@@ -1223,11 +1223,25 @@ let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty ~preserve_pins =
    across a call (minor resize / compact swap them); within the
    sequence no call intervenes, so base/end sit in rax/rcx.
    modify never collects, never runs OCaml, never switches
-   threads, and the slow path is an ordinary SysV/SA function
-   preserving callee-saved registers, so pins are neither
-   flushed nor invalidated -- the sequence touches only
-   caller-saved rdi/rsi/rdx/rax/rcx.  SA_NO_FLUSH_ELIDE mode
-   keeps its flush-everywhere meaning around the slow call.
+   threads.  Pin contract (komodo 78058 segfault): the fast
+   path makes no call and touches only caller-saved
+   rdi/rsi/rdx/rax/rcx, so pins stay authoritative and dirty
+   -- the dirty-union dataflow transfer for this call must
+   therefore KEEP the dirty mask, exactly like a pure call.
+   (It previously cleared the mask as for an impure extern
+   call while emission flushed nothing: at the next label
+   the dirty bits were dropped, a later impure call then
+   invalidated pins without flushing them, and the reload
+   read stale slots -- garbage pointer, si_addr small.)
+   The slow path IS a real call to a possibly cross-unit
+   callee, which this unit cannot prove pin-preserving (a
+   nested extern template may clobber a callee-saved register
+   the intermediate never pinned, and a stack root scan must
+   see authoritative slots), so only there: flush dirty pins
+   to their slots before the call and reload every pin from
+   its slot after it.  Compile-time pin state is unchanged
+   across the whole sequence.  SA_NO_FLUSH_ELIDE mode keeps
+   its flush-everywhere meaning around the sequence.
    SA_NO_MODIFY_INLINE=1 restores the plain call for A/B. *)
 let emit_modify_inline ctx ~args ~slow_label =
   if not ctx.flush_elide then flush_pins ctx;
@@ -1255,9 +1269,23 @@ let emit_modify_inline ctx ~args ~slow_label =
   emit ctx "    cmp qword ptr [rdi+872], 0";
   emit_fresh ctx "    je " "modify_done" l_done "";
   emit_fresh ctx "" "modify_slow" l_slow ":";
+  (* slow path only: authoritative slots for the call, pins
+     restored after it (see pin contract above); rdi/rsi/rdx
+     argument registers are untouched by these movs *)
+  List.iter
+    (fun (name, pin) ->
+       if Hashtbl.mem ctx.dirty_pins name
+          && not (Hashtbl.mem ctx.stale_pins name) then
+         emit3 ctx "    mov " (slot_op ctx name) (", " ^ pin))
+    ctx.pins;
   emit2 ctx "    call " slow_label;
+  List.iter
+    (fun (name, pin) ->
+       emit3 ctx "    mov " pin (", " ^ slot_op ctx name))
+    ctx.pins;
   emit_fresh ctx "" "modify_done" l_done ":";
   if not ctx.flush_elide then invalidate_pins ctx;
+  ctx.reload_hint <- Hashtbl.create 4;
   ctx.rax_cache <- None
 
 (* Register collection: hash set for membership, list for order.
@@ -1939,9 +1967,18 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
     if n > 0 then in_mask.(0) <- param_bits;
     let transfer i m =
       match insts.(i).body with
-      | Call { dst; func; _ } ->
+      | Call { dst; func; args } ->
           let (_, _, _, preserve) = callee_info func in
-          if flush_elide && preserve
+          (* modify inline (komodo 78058): emission flushes
+             nothing on the fast path and flush+reloads pins
+             around the slow call, so dirty pins stay dirty
+             across it like a pure call -- clearing the mask
+             here dropped dirty bits at the next label and a
+             later invalidate reloaded stale slots *)
+          if modify_inline && func = "ocaml_modify_st"
+             && dst = None && List.length args = 3
+          then m
+          else if flush_elide && preserve
           then m lor (match dst with Some d -> bit_of d | None -> 0)
           else (match dst with Some d -> bit_of d | None -> 0)
       | Call_indirect { dst; _ } ->

@@ -36843,7 +36843,92 @@ let test_gc_modify_inline () =
      report "gc modify inline assembles" (code = 0) "as/ld failed";
      let code = Sys.command (prog ^ " > /dev/null") in
      report "gc modify inline semantics" (code = 0)
-       "slow-call count or store-first check failed"
+       "slow-call count or store-first check failed";
+     (* komodo 78058 regression: a dirty pinned pointer live
+        across an inlined modify, then a label, then an impure
+        call.  The dirty-union dataflow must keep the pin's
+        dirty bit across the modify (emission flushes nothing
+        on the fast path); clearing it dropped the bit at the
+        label, the impure call invalidated without flushing,
+        and the reload read a stale slot -- segfault in the
+        inline ococ build, noinline fine.  Slow path taken
+        here too (young into old) with pins live. *)
+     let src2 =
+       ""
+       ^ "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n"
+       ^ "@extern ocaml_modify_st(st: ptr, slot: ptr, val: u64) -> void\n"
+       ^ "\n"
+       ^ "@const OK_MSG = utf8:\"ok\\n\"\n"
+       ^ "@const ERR_MSG = utf8:\"err\\n\"\n"
+       ^ "\n"
+       ^ "@ocaml_modify_slow(st: ptr, slot: ptr, val: u64) -> void:\n"
+       ^ "L_ENTRY:\n"
+       ^ "    return\n"
+       ^ "\n"
+       ^ "@main() -> i32:\n"
+       ^ "L_ENTRY:\n"
+       ^ "    st = alloc 1024\n"
+       ^ "    nursery = alloc 256\n"
+       ^ "    old = alloc 64\n"
+       ^ "    buf = alloc 64\n"
+       ^ "    store buf+0, 777 as i64\n"
+       ^ "    store st+840, nursery as ptr\n"
+       ^ "    nend = ptr_add nursery, 256\n"
+       ^ "    store st+848, nend as ptr\n"
+       ^ "    !nend\n"
+       ^ "    store st+872, 0 as i64\n"
+       ^ "    p = buf\n"
+       ^ "    a = load p+0 as i64\n"
+       ^ "    b = load p+0 as i64\n"
+       ^ "    c = load p+0 as i64\n"
+       ^ "    d = load p+0 as i64\n"
+       ^ "    s = add a, b\n"
+       ^ "    s = add s, c\n"
+       ^ "    s = add s, d\n"
+       ^ "    !a\n"
+       ^ "    !b\n"
+       ^ "    !c\n"
+       ^ "    !d\n"
+       ^ "    young = ptr_add nursery, 32\n"
+       ^ "    call @ocaml_modify_st(st, old, young)\n"
+       ^ "L_AFTER:\n"
+       ^ "    call @sa_print_bytes(&OK_MSG, 3)\n"
+       ^ "    v = load p+0 as i64\n"
+       ^ "    ok = eq v, 777\n"
+       ^ "    !v\n"
+       ^ "    !young\n"
+       ^ "    !p\n"
+       ^ "    !s\n"
+       ^ "    !old\n"
+       ^ "    !nursery\n"
+       ^ "    !st\n"
+       ^ "    br ok -> L_OK, L_ERR\n"
+       ^ "L_OK:\n"
+       ^ "    !ok\n"
+       ^ "    return 0\n"
+       ^ "L_ERR:\n"
+       ^ "    !ok\n"
+       ^ "    call @sa_print_bytes(&ERR_MSG, 4)\n"
+       ^ "    return 1\n"
+     in
+     let m2 = Compile.load_source ~filename:"<test>" src2 in
+     ignore (Compile.verify m2);
+     let asm2 = Emit_asm.emit_asm m2 in
+     let spath2 = Filename.concat dir "modify2.s" in
+     let oc = open_out spath2 in
+     output_string oc asm2;
+     close_out oc;
+     let prog2 = Filename.concat dir "prog2" in
+     let code =
+       Sys.command
+         (Printf.sprintf "as -o %s/modify2.o %s && ld -o %s %s/modify2.o"
+            dir spath2 prog2 dir)
+     in
+     report "gc modify inline pin-dirty assembles" (code = 0)
+       "as/ld failed";
+     let code = Sys.command (prog2 ^ " > /dev/null") in
+     report "gc modify inline pin-dirty across label" (code = 0)
+       "dirty pin lost across modify+label+impure call (78058)"
    with e ->
      report "gc modify inline" false (Printexc.to_string e))
 
