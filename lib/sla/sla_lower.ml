@@ -352,6 +352,7 @@ type ctx = {
   mutable copy_expanding : string list;
   (* type name -> type, for every generated deep-copy helper *)
   copy_helpers : (string, ty) Hashtbl.t;
+  dc_heavy_cache : (string, bool) Hashtbl.t;
   mutable copy_helper_order : string list;
   (* unit 21 S4b-3: same expansion guard for deep release.
      [release_at] recurses through Vec elements, so a
@@ -9365,7 +9366,14 @@ and dc_is_heavy ctx span = function
   | Struct_ty name | Enum_ty name as ty ->
       dc_helper_enabled
       && not (List.mem name ctx.copy_expanding)
-      && dc_copy_cost ctx span [ name ] ty >= dc_helper_min_cost
+      && (match Hashtbl.find_opt ctx.dc_heavy_cache name with
+          | Some heavy -> heavy
+          | None ->
+              let heavy =
+                dc_copy_cost ctx span [ name ] ty >= dc_helper_min_cost
+              in
+              Hashtbl.add ctx.dc_heavy_cache name heavy;
+              heavy)
   | _ -> false
 
 and emit_copy_call ctx name ty dst src =
@@ -18041,6 +18049,7 @@ let lower_program (prog : program) : string =
       closure_depth = 0;
       copy_expanding = [];
       copy_helpers = Hashtbl.create 4;
+      dc_heavy_cache = Hashtbl.create 64;
       copy_helper_order = [];
       release_expanding = [];
       release_helpers = Hashtbl.create 4;
