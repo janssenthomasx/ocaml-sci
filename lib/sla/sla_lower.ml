@@ -7100,6 +7100,12 @@ and vec_copy_loop ctx span dst_buf src_buf n_reg elem =
 (* Deep-copy the Vec at [src] home into the Vec home at [dst]
    (fresh buffer; the old [dst] buffer is abandoned). *)
 and vec_copy_into ctx span dst src elem =
+  emit ctx
+    (Printf.sprintf "// SLA_COPY_BEGIN Vec<%s>"
+       (match elem with
+        | Struct_ty n | Enum_ty n -> n
+        | Vec_ty _ -> "Vec"
+        | _ -> "scalar"));
   let stride = vec_elem_stride ctx span elem in
   let n = vec_load_len ctx src in
   let src_buf = vec_load_buf ctx src in
@@ -7150,7 +7156,8 @@ and vec_copy_into ctx span dst src elem =
   emit ctx (Printf.sprintf "store %s+0, %s as ptr" dst dst_buf);
   emit ctx (Printf.sprintf "store %s+8, %s as u64" dst n);
   emit ctx (Printf.sprintf "store %s+16, %s as u64" dst n);
-  vec_store_root_idx ctx dst idx
+  vec_store_root_idx ctx dst idx;
+  emit ctx "// SLA_COPY_END"
 
 (* Unit 20 slice D: Vec iterators.  An iterator value is a
    [stack_alloc] descriptor home of 32 bytes: the borrowed Vec
@@ -9282,6 +9289,93 @@ and deepcopy_helper_name name =
     name;
   Buffer.contents b
 
+(* Deepcopy-helper pilot (Astra review 2026-12-21): heavy
+   aggregate types delegate their deep copy to the generated
+   [__sla_deepcopy_<Type>] helper (the same mechanism recursive
+   types already use) instead of expanding [copy_bytes] +
+   [deep_fixup] inline at every copy site.  The helper body is
+   emitted by [emit_copy_helpers] through the identical
+   [copy_bytes] + [deep_fixup] code path, so inline and helper
+   copies share one field-layout generator (no G83 fork).
+
+   [dc_helper_min_cost] is the estimated inline-expansion cost
+   (SA instructions) at or above which a Struct/Enum type is
+   delegated.  The estimate counts the byte copy (two
+   instructions per 8-byte word) plus the deep-fixup work:
+   a Vec field costs the [vec_copy_into] fixed sequence plus
+   its element copy, a nested aggregate its own fixup, an
+   array [n] element fixups, an enum its tag dispatch plus
+   every active variant's fixup.  Small types (a few scalar
+   words, no heap pointers) stay inline: a call would not be
+   shorter.  The threshold is tunable through the environment
+   for the pilot sweep; delegation itself is gated by
+   [SLA_DC_HELPER=1] so the marker-only measurement arm keeps
+   baseline semantics. *)
+and dc_helper_enabled =
+  match Sys.getenv_opt "SLA_DC_HELPER" with
+  | Some "1" -> true
+  | _ -> false
+
+and dc_helper_min_cost =
+  match Sys.getenv_opt "SLA_DC_HELPER_MIN_COST" with
+  | Some s -> (try int_of_string s with _ -> 200)
+  | None -> 200
+
+and dc_fixup_cost ctx span visiting ty =
+  let field_cost (_, fty, _) =
+    match fty with
+    | Vec_ty _ | Struct_ty _ | Enum_ty _ | Array_ty _ ->
+        dc_fixup_cost ctx span visiting fty
+    | _ -> 0
+  in
+  match ty with
+  | Vec_ty elem -> 55 + dc_elem_copy_cost ctx span visiting elem
+  | Struct_ty name ->
+      if List.mem name visiting then 100000
+      else
+        let sl = struct_layout ctx span name in
+        List.fold_left
+          (fun acc f -> acc + field_cost f)
+          0 sl.sl_fields
+  | Enum_ty name ->
+      if List.mem name visiting then 100000
+      else
+        let el = enum_layout ctx span name in
+        List.fold_left
+          (fun acc (_, _, fields, _) ->
+             acc + 8
+             + List.fold_left
+                 (fun a f -> a + field_cost f)
+                 0 fields)
+          0 el.el_variants
+  | Array_ty (elem, n) -> n * dc_fixup_cost ctx span visiting elem
+  | _ -> 0
+
+and dc_elem_copy_cost ctx span visiting = function
+  | Struct_ty _ | Enum_ty _ as ty -> dc_copy_cost ctx span visiting ty
+  | Vec_ty elem -> 55 + dc_elem_copy_cost ctx span visiting elem
+  | _ -> 2
+
+and dc_copy_cost ctx span visiting ty =
+  let size = aggregate_size ctx span ty in
+  (2 * ((size + 7) / 8)) + dc_fixup_cost ctx span visiting ty
+
+and dc_is_heavy ctx span = function
+  | Struct_ty name | Enum_ty name as ty ->
+      dc_helper_enabled
+      && not (List.mem name ctx.copy_expanding)
+      && dc_copy_cost ctx span [ name ] ty >= dc_helper_min_cost
+  | _ -> false
+
+and emit_copy_call ctx name ty dst src =
+  if not (Hashtbl.mem ctx.copy_helpers name) then begin
+    Hashtbl.add ctx.copy_helpers name ty;
+    ctx.copy_helper_order <- ctx.copy_helper_order @ [ name ]
+  end;
+  emit ctx
+    (Printf.sprintf "call @%s(%s, %s)"
+       (deepcopy_helper_name name) dst src)
+
 and copy_aggregate ctx span dst src ty =
   let name_opt =
     match ty with
@@ -9294,21 +9388,22 @@ and copy_aggregate ctx span dst src ty =
          terminate, so delegate to the generated helper, whose
          body performs this same copy with the recursion as a
          run-time call. *)
-      if not (Hashtbl.mem ctx.copy_helpers name) then begin
-        Hashtbl.add ctx.copy_helpers name ty;
-        ctx.copy_helper_order <- ctx.copy_helper_order @ [ name ]
-      end;
-      emit ctx
-        (Printf.sprintf "call @%s(%s, %s)"
-           (deepcopy_helper_name name) dst src)
+      emit_copy_call ctx name ty dst src
+  | Some name when dc_is_heavy ctx span ty ->
+      (* Heavy type (pilot): delegate to the shared helper;
+         the helper body runs the identical [copy_bytes] +
+         [deep_fixup] sequence, so semantics are unchanged. *)
+      emit_copy_call ctx name ty dst src
   | Some name ->
+      emit ctx (Printf.sprintf "// SLA_COPY_BEGIN %s" name);
       ctx.copy_expanding <- name :: ctx.copy_expanding;
       copy_bytes ctx dst src (aggregate_size ctx span ty);
       deep_fixup ctx span dst src ty;
       ctx.copy_expanding <-
         (match ctx.copy_expanding with
          | _ :: rest -> rest
-         | [] -> [])
+         | [] -> []);
+      emit ctx "// SLA_COPY_END"
   | None ->
       copy_bytes ctx dst src (aggregate_size ctx span ty);
       deep_fixup ctx span dst src ty
@@ -9343,10 +9438,18 @@ and deep_fixup ctx span dst src ty =
              vec_copy_into ctx span da sa elem;
              release sa;
              release da
-         | Struct_ty _ | Enum_ty _ ->
+         | Struct_ty fname | Enum_ty fname ->
              let da = addr_of ctx dst off in
              let sa = addr_of ctx src off in
-             deep_fixup ctx span da sa fty;
+             (* Pilot: a heavy nested aggregate delegates to its
+                shared helper.  The parent byte copy already
+                landed the field bytes; the helper re-copies the
+                same bytes and then fixups (the Vec alias guard
+                in [vec_copy_into] covers the re-copy), so the
+                result is identical to the inline fixup. *)
+             if dc_is_heavy ctx span fty then
+               emit_copy_call ctx fname fty da sa
+             else deep_fixup ctx span da sa fty;
              release sa;
              release da
          | Array_ty (elem, n) when ty_needs_fixup elem ->
@@ -9360,8 +9463,10 @@ and deep_fixup ctx span dst src ty =
                let sa = addr_of ctx src eoff in
                (match elem with
                 | Vec_ty velem -> vec_copy_into ctx span da sa velem
-                | Struct_ty _ | Enum_ty _ ->
-                    deep_fixup ctx span da sa elem
+                | Struct_ty ename | Enum_ty ename ->
+                    if dc_is_heavy ctx span elem then
+                      emit_copy_call ctx ename elem da sa
+                    else deep_fixup ctx span da sa elem
                 | _ -> ());
                if eoff <> 0 then begin
                  emit ctx (Printf.sprintf "!%s" sa);
