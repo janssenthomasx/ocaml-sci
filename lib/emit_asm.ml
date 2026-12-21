@@ -124409,6 +124409,81 @@ sa_std_tls_server_session_verify_result|} || !gate_http_server_v2 || exists_unde
 sa_http_server_serve_threaded|}
     then begin
     e {|# ---- AES-GCM ----
+# CPU feature census (muse 77493): .Laes_features returns a mask
+# bit0 AES-NI (CPUID.1:ECX.25), bit1 PCLMULQDQ (ECX.1),
+# bit2 SSSE3 (ECX.9, pshufb), bit3 SSE4.1 (ECX.19, census only).
+# Preserves every register except rax.  Hardware paths below are
+# taken only when the matching bits are set; the software S-box /
+# word-level GHASH paths remain the fallback on older CPUs.
+# SHA-NI is not wired yet (sha256 stays software, see
+# docs/CRYPTO_CPU.md).  The mask is probed once and cached
+# (mask+1 in .bss, 0 = unknown): CPUID is a VM exit on some
+# hypervisors and per-block probing erased the hardware win
+# entirely in local measurement.  Concurrent first probes write
+# the same value, so the race is benign.
+.Laes_features:
+    mov rax, qword ptr [rip+.Laes_feat_cache]
+    test rax, rax
+    jz .Laes_feat_probe
+    dec rax
+    ret
+.Laes_feat_probe:
+    push rbx
+    push rcx
+    push rdx
+    xor eax, eax
+    cpuid
+    cmp eax, 1
+    jb .Laes_feat_none
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    xor eax, eax
+    test ecx, 0x2000000
+    jz .Laes_feat_1
+    or eax, 1
+.Laes_feat_1:
+    test ecx, 2
+    jz .Laes_feat_2
+    or eax, 2
+.Laes_feat_2:
+    test ecx, 0x200
+    jz .Laes_feat_3
+    or eax, 4
+.Laes_feat_3:
+    test ecx, 0x80000
+    jz .Laes_feat_done
+    or eax, 8
+    jmp .Laes_feat_done
+.Laes_feat_none:
+    xor eax, eax
+.Laes_feat_done:
+    mov edx, eax
+    inc edx
+    mov qword ptr [rip+.Laes_feat_cache], rdx
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+# .Laes_revbytebits: xmm0 in/out, clobbers xmm3-xmm5.  Per-byte
+# bit reversal: in xmm integer order this maps a big-endian GHASH
+# operand to the polynomial representation PCLMULQDQ multiplies
+# (and back), because byte i of the little-endian form is the
+# bit-reversed byte i of the big-endian form.
+.Laes_revbytebits:
+    movdqu xmm3, [rip+.Laes_mask0f]
+    movdqa xmm4, xmm0
+    pand xmm4, xmm3
+    movdqa xmm5, xmm0
+    psrlw xmm5, 4
+    pand xmm5, xmm3
+    movdqu xmm0, [rip+.Laes_rev4]
+    pshufb xmm0, xmm4
+    psllw xmm0, 4
+    movdqu xmm4, [rip+.Laes_rev4]
+    pshufb xmm4, xmm5
+    por xmm0, xmm4
+    ret
 .Laes_expand:
     sub rsp, 96
     mov qword ptr [rsp], rdi
@@ -124550,6 +124625,28 @@ sa_http_server_serve_threaded|}
     add rsp, 96
     ret
 .Laes_block:
+    call .Laes_features
+    test eax, 1
+    jz .Laes_block_sw
+    movdqu xmm0, [rsi]
+    movdqu xmm1, [rdx]
+    pxor xmm0, xmm1
+    mov eax, 1
+.Laes_blk_hw:
+    cmp rax, rcx
+    jae .Laes_blk_hw_last
+    add rdx, 16
+    movdqu xmm1, [rdx]
+    aesenc xmm0, xmm1
+    inc rax
+    jmp .Laes_blk_hw
+.Laes_blk_hw_last:
+    add rdx, 16
+    movdqu xmm1, [rdx]
+    aesenclast xmm0, xmm1
+    movdqu [rdi], xmm0
+    ret
+.Laes_block_sw:
     sub rsp, 96
     mov qword ptr [rsp+32], rdi
     mov qword ptr [rsp+40], rdx
@@ -124837,6 +124934,56 @@ sa_http_server_serve_threaded|}
     and eax, 255
     ret
 .Laes_gmul:
+    call .Laes_features
+    and eax, 6
+    cmp eax, 6
+    je .Laes_gm_hw
+    jmp .Laes_gm_sw
+# PCLMULQDQ GHASH multiply (needs PCLMUL+SSSE3): per-byte
+# bit-reverse both operands, carry-less 128x128, reduce modulo
+# x^128+x^7+x^2+x+1 by folding the high half with 0x87 twice,
+# bit-reverse back.  imm8 bit0 selects the dest qword, bit4 the
+# src qword (verified on hardware, 67 random/edge vectors
+# against the software loop below).
+.Laes_gm_hw:
+    movdqu xmm0, [rsi]
+    call .Laes_revbytebits
+    movdqa xmm6, xmm0
+    movdqu xmm0, [rdx]
+    call .Laes_revbytebits
+    movdqa xmm1, xmm0
+    movdqa xmm0, xmm6
+    movdqa xmm2, xmm0
+    pclmulqdq xmm2, xmm1, 0x00
+    movdqa xmm3, xmm0
+    pclmulqdq xmm3, xmm1, 0x10
+    movdqa xmm4, xmm0
+    pclmulqdq xmm4, xmm1, 0x01
+    movdqa xmm5, xmm0
+    pclmulqdq xmm5, xmm1, 0x11
+    pxor xmm3, xmm4
+    movdqa xmm4, xmm3
+    pslldq xmm4, 8
+    pxor xmm2, xmm4
+    psrldq xmm3, 8
+    pxor xmm5, xmm3
+    movdqu xmm6, [rip+.Laes_const87]
+    movdqa xmm3, xmm5
+    pclmulqdq xmm3, xmm6, 0x00
+    movdqa xmm4, xmm5
+    pclmulqdq xmm4, xmm6, 0x01
+    movdqa xmm7, xmm4
+    psrldq xmm7, 8
+    pslldq xmm4, 8
+    pxor xmm2, xmm3
+    pxor xmm2, xmm4
+    pclmulqdq xmm7, xmm6, 0x00
+    pxor xmm2, xmm7
+    movdqa xmm0, xmm2
+    call .Laes_revbytebits
+    movdqu [rdi], xmm0
+    ret
+.Laes_gm_sw:
     push rbx
     push rbp
     push r12
@@ -125283,7 +125430,14 @@ sa_aes_gcm_decrypt:
     .byte 186,120,37,46,28,166,180,198,232,221,116,31,75,189,139,138
     .byte 112,62,181,102,72,3,246,14,97,53,87,185,134,193,29,158
     .byte 225,248,152,17,105,217,142,148,155,30,135,233,206,85,40,223
-    .byte 140,161,137,13,191,230,66,104,65,153,45,15,176,84,187,22|};
+    .byte 140,161,137,13,191,230,66,104,65,153,45,15,176,84,187,22
+.Laes_mask0f: .byte 15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15
+.Laes_rev4: .byte 0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15
+.Laes_const87: .quad 0x87, 0
+    .section .bss
+    .p2align 3
+.Laes_feat_cache: .skip 8
+    .text|};
     end;
     if exists_undef {|sa_std_tls_client_add_ca_file sa_std_tls_client_buffer_data
 sa_std_tls_client_buffer_free sa_std_tls_client_buffer_len

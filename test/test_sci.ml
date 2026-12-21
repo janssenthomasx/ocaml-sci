@@ -6796,6 +6796,22 @@ let test_interp () =
   expect_run "ed25519 sign" edsign_src 0 "ok\n";
   expect_run "mlkem768 extern" mlkem_src 0 "ok\n";
   expect_run "aes gcm" aesgcm_src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" aesgcm_src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     report "aes-ni/pclmul cpuid dispatch asm"
+       (Util.contains asm ".Laes_features:"
+        && Util.contains asm "cpuid"
+        && Util.contains asm ".Laes_feat_cache:"
+        && Util.contains asm "aesenc xmm0, xmm1"
+        && Util.contains asm "aesenclast xmm0, xmm1"
+        && Util.contains asm "pclmulqdq xmm2, xmm1, 0x00"
+        && Util.contains asm ".Laes_block_sw:"
+        && Util.contains asm ".Laes_gm_sw:")
+       "CPUID census / AES-NI / PCLMUL dispatch or software fallback missing"
+   with e ->
+     report "aes-ni/pclmul cpuid dispatch asm" false (Printexc.to_string e));
   expect_run "rsa jwk spki" rsajwk_src 0 "ok\n";
   expect_run "rsa pkcs1 verify" rsaverify_src 0 "ok\n";
   expect_run "rsa pkcs1 sign" rsasign_src 0 "ok\n";
