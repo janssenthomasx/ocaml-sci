@@ -257,6 +257,24 @@ let stack_bytes_of plan (s : func_sig) =
   Hashtbl.replace plan.stack_bytes s.fname total;
   total
 
+(* hark sla-size: the SLA frontend outlines deep copies of
+   large aggregates into shared helpers (__sla_deepcopy_<T>,
+   __sla_vcopy_<elem>) precisely to stop per-site expansion;
+   splicing them back at every call site undoes that (measured
+   on runner_routing: 3.74 MB text with no inlining vs 9.15 MB
+   with leaf inlining).  The frontend only outlines expansions
+   of >= 64 SA lines, so the call is cheap relative to the body.
+   SA_INLINE_SLA_COPY=1 restores the old behaviour. *)
+let is_sla_copy_helper =
+  let off = Sys.getenv_opt "SA_INLINE_SLA_COPY" <> None in
+  fun n ->
+    (not off)
+    && (let pre p =
+          String.length n > String.length p
+          && String.sub n 0 (String.length p) = p
+        in
+        pre "__sla_deepcopy_" || pre "__sla_vcopy_")
+
 let rec check_inlineable plan (s : func_sig) =
   let reject r = (None, Some r) in
   if (match s.fkind with
@@ -278,6 +296,7 @@ let rec check_inlineable plan (s : func_sig) =
   else if List.exists (fun p -> p.pty = V128) s.params then
     reject "v128_param"
   else if List.length s.params > max_params then reject "params_gt"
+  else if is_sla_copy_helper s.fname then reject "sla_copy_helper"
   else begin
     let (lo, hi) = func_range plan.m s in
     let count = ref 0 in

@@ -139391,6 +139391,30 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
          if has_body fsig
             && not (mode = Object && fsig.fkind = Test_func)
          then begin
+           (* hark sla-size: SLA frontend copy/release helpers
+              (__sla_deepcopy_<T>, __sla_vcopy_<elem>,
+              __sla_release_<T>, __sla_reldup_<T>) are generated
+              per unit from the same type layout, so in --object
+              mode each goes into its own COMDAT group keyed by
+              its symbol: the linker keeps one copy across units
+              instead of relying on objcopy weaken.  Whole-program
+              output is unchanged. *)
+           let comdat =
+             mode = Object && fsig.fkind <> Test_func
+             && Sys.getenv_opt "SA_NO_COMDAT_HELPERS" = None
+             && (let n = fsig.fname in
+                 let pre p =
+                   String.length n > String.length p
+                   && String.sub n 0 (String.length p) = p
+                 in
+                 pre "__sla_deepcopy_" || pre "__sla_vcopy_"
+                 || pre "__sla_release_" || pre "__sla_reldup_")
+           in
+           if comdat then begin
+             let l = fn_label fsig in
+             e (Printf.sprintf
+                  "    .pushsection .text.%s,\"axG\",@progbits,%s,comdat" l l)
+           end;
            emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~modify_inline ~pure_callees m fsig texts buf;
            if mode = Object && fsig.fkind <> Test_func then begin
              (* bare-name alias: extern call sites use the bare name,
@@ -139400,7 +139424,8 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
              e (Printf.sprintf "    .globl %s" bare);
              e (Printf.sprintf "    .type %s, @function" bare);
              e (Printf.sprintf "    .set %s, %s" bare (fn_label fsig))
-           end
+           end;
+           if comdat then e "    .popsection"
          end)
       m.sigs;
   if prof then pt_funcs := Unix.gettimeofday ();
