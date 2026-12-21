@@ -2834,6 +2834,7 @@ sa_env_xdg_data_home_dir sa_env_xdg_config_home_dir
 sa_env_xdg_state_home_dir sa_env_xdg_cache_home_dir sa_env_xdg_data_dirs
 sa_env_xdg_config_dirs sa_env_buffer_data sa_env_buffer_len
 sa_env_buffer_free sa_time_instant_ns sa_time_cpu_ns sa_time_unix_s
+sa_heap_mark sa_heap_release
 sa_time_unix_ms sa_time_unix_ns sa_time_utc_now sa_time_sleep_ns
 sa_time_sleep_ms sa_time_iso_from_unix_ms sa_time_parse_iso
 sa_time_get_full_year sa_time_get_month sa_time_get_date sa_time_get_hours
@@ -20889,6 +20890,37 @@ sa_time_gmt3:
 sa_time_comma_sp:
     .byte 44,32|};
   end;
+  (* hark sla-size phase 3: per-turn heap regions (G119).
+     sa_heap_mark() returns the bump cursor; sa_heap_release(m)
+     rewinds the cursor to [m] (ignored when m is above the
+     cursor) and empties every size-class freelist, so all
+     blocks allocated since the mark are reclaimed at once and
+     no freelist entry can point into the rewound range (the
+     freelists also hold below-mark blocks; those leak, they are
+     never double-handed).  The caller guarantees nothing
+     allocated after the mark is reachable afterwards (a turn /
+     request boundary).  Single-threaded use only: the lock is
+     not taken. *)
+  if (declared "sa_heap_mark" || declared "sa_heap_release")
+     && not (defined "sa_heap_mark") && not (defined "sa_heap_release") then
+    e {|sa_heap_mark:
+    mov rax, qword ptr [rip + sa_heap_cursor]
+    ret
+sa_heap_release:
+    mov rax, qword ptr [rip + sa_heap_cursor]
+    cmp rdi, rax
+    ja .Lsa_heap_release_done
+    mov qword ptr [rip + sa_heap_cursor], rdi
+    lea rdx, [rip + sa_heap_freelist]
+    xor eax, eax
+    mov ecx, 23
+.Lsa_heap_release_fl:
+    mov qword ptr [rdx], rax
+    add rdx, 8
+    dec ecx
+    jnz .Lsa_heap_release_fl
+.Lsa_heap_release_done:
+    ret|};
   if (declared "sa_time_instant_ns" || declared "sa_time_cpu_ns" || declared "sa_time_unix_s" || declared "sa_time_unix_ms" || declared "sa_time_unix_ns" || declared "sa_time_sleep_ns" || declared "sa_time_sleep_ms") && not (defined "sa_time_instant_ns") && not (defined "sa_time_unix_s") && not (defined "sa_time_unix_ms") && not (defined "sa_time_unix_ns") && not (defined "sa_time_sleep_ns") && not (defined "sa_time_sleep_ms") then begin
       e {|sa_time_instant_ns:
     sub rsp, 16
