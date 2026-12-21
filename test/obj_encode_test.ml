@@ -156,6 +156,25 @@ let () =
     (contains
        (encoded_bytes (hdr ^ "    movsx rax, eax\n    ret\n"))
        "\x48\x63\xc0");
+  (* r15 fifth-pin forms (muse 77632): call/push through r15 and
+     flush/reload/arg movs must direct-encode with REX.B *)
+  check "call r15 encodes"
+    (contains (encoded_bytes (hdr ^ "    call r15\n    ret\n"))
+       "\x41\xff\xd7");
+  check "push r15 encodes"
+    (contains (encoded_bytes (hdr ^ "    push r15\n    pop r15\n    ret\n"))
+       "\x41\x57\x41\x5f");
+  check "mov slot, r15 flush encodes"
+    (contains
+       (encoded_bytes (hdr ^ "    mov qword ptr [rbp-8], r15\n    ret\n"))
+       "\x4c\x89\x7d\xf8");
+  check "mov r15, slot reload encodes"
+    (contains
+       (encoded_bytes (hdr ^ "    mov r15, qword ptr [rbp-8]\n    ret\n"))
+       "\x4c\x8b\x7d\xf8");
+  check "mov rdi, r15 arg encodes"
+    (contains (encoded_bytes (hdr ^ "    mov rdi, r15\n    ret\n"))
+       "\x4c\x89\xff");
   check "movzx 32-bit source falls back"
     (not (encodes (hdr ^ "    movzx rax, dword ptr [rax+24]\n    ret\n")));
   check "movsx unsized mem falls back"

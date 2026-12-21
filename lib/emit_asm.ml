@@ -307,7 +307,7 @@ let pin_of ctx name =
   | _ -> None
 
 (* Register allocation tier 1: hot SA registers pinned in
-   callee-saved rbx/r12-r14, pin authoritative.  Flush elision
+   callee-saved rbx/r12-r15, pin authoritative.  Flush elision
    (komodo startup): slots are flushed only before impure /
    indirect calls, the one place a callee may clobber a pin
    register and the slot must become authoritative for lazy
@@ -1899,35 +1899,75 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
              else compare na nb)
           !cands
       in
-      (* Tier 2 leaf residency: a leaf function (no call or panic
-         -- nothing that can clobber a callee-saved register or
-         invalidate a pin; heap alloc/free preserve all pin
-         registers, see Alloc/Release emission) gets a fifth
-         pin in r15, which the emitter never uses as scratch.
-         The fifth candidate must clear a higher score bar so the
-         extra push/pop pair is paid only by genuinely hot regs. *)
-      let leaf = ref true in
-      for i = lo to hi - 1 do
-        match insts.(i).body with
-        | Call _ | Call_indirect _ | Panic _
-        | Panic_msg _ | Native _ -> leaf := false
-        | _ -> ()
-      done;
-      let phys =
-        if !leaf then [ "rbx"; "r12"; "r13"; "r14"; "r15" ]
-        else [ "rbx"; "r12"; "r13"; "r14" ]
-      in
-      let npin = List.length phys in
+      (* Tier 2 r15 fifth pin (muse 77632 census): r15 is
+         callee-saved and body emission never uses it as scratch
+         (alloc/release templates preserve it, memcpy/memset use
+         rax/rcx/rdi/rsi/r8), so the fifth pin is not leaf-only:
+         pure SA callees preserve it by the same induction as
+         rbx/r12-r14 (frames push/pop the pins they use), and
+         impure/indirect calls already flush dirty pins to slots
+         and invalidate for lazy reload, register-agnostically.
+         Try reads the (never pinned) fallible src slot and jumps
+         to the epilogue pop; panic never returns; non-empty
+         native is an emit error.  Bar: score >= 6 + clobber
+         sites (impure/indirect call sites, each can add a flush
+         store + reload), so leaf/pure-only functions keep the
+         old score>=6 bar and call-heavy functions must show a
+         hotter fifth candidate.  Census 2026-12-22 on two SLA
+         corpora: non-leaf fifth candidates clearing the bar
+         155/343 (unit.sa) and 206/400 (mini_live smoke.sa),
+         of which clobber-free 75/98.  The scan runs only when
+         a fifth candidate could clear the base bar (or census
+         is on), so pin-poor functions pay nothing. *)
+      let phys = [ "rbx"; "r12"; "r13"; "r14"; "r15" ] in
       let rec take n = function
         | [] -> []
         | _ when n = 0 -> []
         | x :: rest -> x :: take (n - 1) rest
       in
+      let census = Sys.getenv_opt "SA_PIN_CENSUS" = Some "1" in
+      let scan_clobbers () =
+        let leaf = ref true in
+        let clobbers = ref 0 and pure_calls = ref 0 in
+        for i = lo to hi - 1 do
+          match insts.(i).body with
+          | Call_indirect _ -> leaf := false; incr clobbers
+          | Call { func; _ } ->
+              leaf := false;
+              let (_, _, _, preserve) = callee_info func in
+              if preserve then incr pure_calls else incr clobbers
+          | Panic _ | Panic_msg _ | Native _ -> leaf := false
+          | _ -> ()
+        done;
+        (!leaf, !clobbers, !pure_calls)
+      in
+      let (leaf, clobbers, pure_calls) =
+        match sorted with
+        | _ :: _ :: _ :: _ :: (_, score5, _) :: _ when score5 >= 6 ->
+            scan_clobbers ()
+        | _ when census -> scan_clobbers ()
+        | _ -> (true, 0, 0)
+      in
       let chosen =
-        match take npin sorted with
-        | [ a; b; c; d; (_, score, _) ] when score < 6 -> [ a; b; c; d ]
+        match take 5 sorted with
+        | [ a; b; c; d; (_, score, _) ] when score < 6 + clobbers ->
+            [ a; b; c; d ]
         | l -> l
       in
+      (* SA_PIN_CENSUS=1: one TSV line per function for pin
+         residency pricing: leaf flag, candidate count, fifth
+         candidate rank/score (the r15 slot), clobber sites,
+         pure calls, inst count. *)
+      if census then begin
+        let (rank5, score5) =
+          match sorted with
+          | _ :: _ :: _ :: _ :: (r, s, _) :: _ -> (r, s)
+          | _ -> (0, 0)
+        in
+        Printf.eprintf "PINCENSUS\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n"
+          fsig.fname (if leaf then 1 else 0) (List.length sorted)
+          rank5 score5 clobbers pure_calls (hi - lo)
+      end;
       List.map2
         (fun (_, _, name) pin ->
            (info_of name).pin <- pin;

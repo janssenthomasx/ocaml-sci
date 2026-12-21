@@ -33812,6 +33812,115 @@ let test_peephole () =
      report "flush elide asm" (code = 0 && out = "ok\n")
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "flush elide asm" false (Printexc.to_string e));
+  (* r15 fifth pin non-leaf (muse 77632 census): five hot vars in
+     a non-leaf main cross pure call, impure extern, alloc/release,
+     try and call_indirect; values exact, main pins r15, and the
+     object-mode text direct-encodes (flush/reload/arg forms) *)
+  let src6h = prelude ^
+    "@extern sa_modstate_get_u64(key: u64) -> u64\n\
+     @const VT6H = vtable { call = @trip6h }\n\
+     @trip6h(&self: ptr) -> i64:\nL_E:\n\
+    \    v = load self+0 as i64\n    r = mul v, 3\n\
+    \    r = add r, 1\n    !v\n    !self\n    return r\n\
+     @leafh(x: i64) -> i64:\nL_E:\n\
+    \    t = add x, 1\n    !x\n    return t\n\
+     @h() -> i64!:\nL_E:\n\
+    \    return 7\n\
+     @main() -> i32:\nL_E:\n\
+    \    a = 10 as i64\n    b = 20 as i64\n    c = 30 as i64\n\
+    \    d = 40 as i64\n    e = 50 as i64\n    i = 0 as i64\n\
+    \    acc = 0 as i64\n    slot = alloc 16\n\
+    \    store slot+8, &VT6H as ptr\n    jmp L_LOOP\n\
+     L_LOOP:\n\
+    \    a = add a, 1\n    b = add b, 2\n    c = add c, 3\n\
+    \    d = add d, 4\n    e = add e, 5\n\
+    \    buf = alloc 32\n    store buf+0, a as u64\n\
+    \    v = load buf+0 as u64\n    !buf\n    acc = add acc, v\n    !v\n\
+    \    t = call @leafh(a)\n    acc = add acc, t\n    !t\n\
+    \    x = call @sa_modstate_get_u64(424252)\n    !x\n\
+    \    r = call @h()\n    w = ? r\n    acc = add acc, w\n    !r\n    !w\n\
+    \    store slot+0, i as i64\n\
+    \    fnp = load slot+8 as ptr\n    fn = load fnp+0 as ptr\n\
+    \    cellp = ptr_add slot, 0\n\
+    \    v2 = call_indirect fn(&cellp)\n\
+    \    acc = add acc, v2\n    !v2\n    !fn\n    !fnp\n    !cellp\n\
+    \    a = add a, 1\n    b = add b, 2\n    c = add c, 3\n\
+    \    d = add d, 4\n    e = add e, 5\n\
+    \    a = sub a, 1\n    b = sub b, 2\n    c = sub c, 3\n\
+    \    d = sub d, 4\n    e = sub e, 5\n\
+    \    a = add a, 1\n    b = add b, 2\n    c = add c, 3\n\
+    \    d = add d, 4\n    e = add e, 5\n\
+    \    a = sub a, 1\n    b = sub b, 2\n    c = sub c, 3\n\
+    \    d = sub d, 4\n    e = sub e, 5\n\
+    \    a = sub a, 1\n    b = sub b, 2\n    c = sub c, 3\n\
+    \    d = sub d, 4\n    e = sub e, 5\n\
+    \    i = add i, 1\n    lt = slt i, 30\n    br lt -> L_LOOP, L_DONE\n\
+     L_DONE:\n\
+    \    s = add a, b\n    s = add s, c\n    s = add s, d\n\
+    \    s = add s, e\n\
+    \    ok1 = eq s, 150\n    ok2 = eq i, 30\n    ok3 = eq acc, 2235\n\
+    \    o1 = and ok1, ok2\n    ok = and o1, ok3\n\
+    \    !a\n    !b\n    !c\n    !d\n    !e\n    !i\n    !acc\n    !s\n    !slot\n\
+    \    br ok -> L_Y, L_N\n\
+     L_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n\
+     L_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n"
+  in
+  expect_run "r15 nonleaf pin interp" src6h 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src6h in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_NO_CONSTPROP" "1";
+     Unix.putenv "SA_NO_INLINE" "1";
+     let asm = Emit_asm.emit_asm m in
+     let obj_asm = Emit_asm.emit_asm ~mode:Emit_asm.Object m in
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     Unix.putenv "SA_NO_INLINE" "0";
+     let main_at =
+       let needle = "sa_f_main:" in
+       let nl = String.length needle and hl = String.length asm in
+       let rec go i =
+         if i + nl > hl then -1
+         else if String.sub asm i nl = needle then i
+         else go (i + 1)
+       in
+       go 0
+     in
+     report "r15 nonleaf pin chosen"
+       (main_at >= 0
+        && Util.contains
+             (String.sub asm main_at
+                (min 4000 (String.length asm - main_at)))
+             "push r15")
+       "non-leaf main must pin the fifth hot var in r15";
+     report "r15 nonleaf object direct encode"
+       (match Obj_encode.encode_string_classified obj_asm with
+        | Ok _ -> true
+        | Error _ -> false)
+       "object text with r15 pin forms must direct-encode";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_r15pin_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "r15pin.s" in
+     let opath = Filename.concat dir "r15pin.o" in
+     let bpath = Filename.concat dir "r15pin" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "r15 nonleaf pin asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     Unix.putenv "SA_NO_CONSTPROP" "0";
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "r15 nonleaf pin asm" false (Printexc.to_string e));
   (* wide memcmp/strlen (komodo startup): exact unsigned byte
      diff, n=0, tail overlap, unaligned, strlen alignment *)
   let src7 = prelude ^
