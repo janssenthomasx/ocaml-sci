@@ -375,6 +375,50 @@ type ctx = {
   mutable macro_counter : int;
 }
 
+let mark_on = Sys.getenv_opt "SLA_COPY_MARK" <> None
+let mark_depth = ref 0
+
+(* hark sla-size phase 1: outline large deep-copy expansions into
+   shared per-type helpers.  A copy site whose inline expansion
+   reaches [copy_outline_min] SA instructions is replaced by one
+   call to [__sla_deepcopy_<T>] (struct/enum) or
+   [__sla_vcopy_<elem>] (Vec buffer copy).  The helper body is
+   produced by the very same [copy_bytes]/[deep_fixup]/
+   [vec_copy_into] generator as the inline path, so field layout
+   handling cannot drift (GAPS G83).  SLA_COPY_OUTLINE_MIN=N sets
+   the threshold; 0 disables outlining (pre-change output,
+   byte-identical). *)
+let copy_outline_min =
+  match Sys.getenv_opt "SLA_COPY_OUTLINE_MIN" with
+  | Some v -> (try int_of_string (String.trim v) with _ -> 64)
+  | None -> 64
+
+(* elem-type helper name -> element type, in registration order *)
+let vcopy_helpers : (string, ty) Hashtbl.t = Hashtbl.create 16
+let vcopy_helper_order : string list ref = ref []
+
+(* hark sla-size (rebase on 562f2a5): upstream SLA_COPY_BEGIN/END
+   comment markers are always emitted; comment lines ("    //")
+   are not counted, so the outline threshold sees the same
+   instruction count as before the markers. *)
+let count_lines_from buf start =
+  let n = ref 0 in
+  let len = Buffer.length buf in
+  let line_start = ref start in
+  for i = start to len - 1 do
+    if Buffer.nth buf i = '\n' then begin
+      let j = !line_start in
+      let is_comment =
+        j + 5 < len
+        && Buffer.nth buf j = ' ' && Buffer.nth buf (j + 4) = '/'
+        && Buffer.nth buf (j + 5) = '/'
+      in
+      if not is_comment then incr n;
+      line_start := i + 1
+    end
+  done;
+  !n
+
 let emit ctx line =
   if not ctx.diverged then begin
     Buffer.add_string ctx.out "    ";
@@ -4687,6 +4731,12 @@ and has_dup_releasable_interior ctx ty =
    types everywhere else. *)
 and release_at ctx addr ty =
   match ty with
+  | Box_ty _ | Refcell_ty _ | Struct_ty _ | Array_ty _ | Vec_ty _ ->
+      with_mark ctx "REL" (ty_name ty) (fun () -> release_at_raw ctx addr ty)
+  | _ -> ()
+
+and release_at_raw ctx addr ty =
+  match ty with
   | Box_ty elem | Refcell_ty elem ->
       let base = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = load %s+0 as ptr" base addr);
@@ -4778,6 +4828,9 @@ and release_at ctx addr ty =
    interiors recurse, Box/RefCell blocks and enum payloads
    stay. *)
 and release_dup_at ctx addr ty =
+  with_mark ctx "RELDUP" (ty_name ty) (fun () -> release_dup_at_raw ctx addr ty)
+
+and release_dup_at_raw ctx addr ty =
   match ty with
   | Vec_ty elem ->
       let buf = vec_load_buf ctx addr in
@@ -7101,6 +7154,37 @@ and vec_copy_loop ctx span dst_buf src_buf n_reg elem =
 (* Deep-copy the Vec at [src] home into the Vec home at [dst]
    (fresh buffer; the old [dst] buffer is abandoned). *)
 and vec_copy_into ctx span dst src elem =
+  with_mark ctx "VCOPY" (ty_name elem) (fun () ->
+      if copy_outline_min > 0 && dst <> src then begin
+        let hname = vcopy_helper_name elem in
+        outline_or_inline ctx
+          ~register:(fun () ->
+              if not (Hashtbl.mem vcopy_helpers hname) then begin
+                Hashtbl.add vcopy_helpers hname elem;
+                vcopy_helper_order := !vcopy_helper_order @ [ hname ]
+              end)
+          ~call:(Printf.sprintf "call @%s(%s, %s)" hname dst src)
+          (fun () -> vec_copy_into_raw ctx span dst src elem)
+      end else vec_copy_into_raw ctx span dst src elem)
+
+(* [__sla_vcopy_<elem>]: identifier-safe element type name plus a
+   short digest of the exact type text, so two element types whose
+   names sanitize alike cannot share a helper. *)
+and vcopy_helper_name elem =
+  let tn = ty_name elem in
+  let b = Buffer.create (String.length tn + 24) in
+  Buffer.add_string b "__sla_vcopy_";
+  String.iter
+    (fun c ->
+       match c with
+       | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> Buffer.add_char b c
+       | _ -> Buffer.add_char b '_')
+    tn;
+  Buffer.add_char b '_';
+  Buffer.add_string b (String.sub (Digest.to_hex (Digest.string tn)) 0 8);
+  Buffer.contents b
+
+and vec_copy_into_raw ctx span dst src elem =
   emit ctx
     (Printf.sprintf "// SLA_COPY_BEGIN Vec<%s> dst=%s src=%s"
        (match elem with
@@ -9386,6 +9470,59 @@ and emit_copy_call ctx name ty dst src =
        (deepcopy_helper_name name) dst src)
 
 and copy_aggregate ctx span dst src ty =
+  with_mark ctx "COPY" (ty_name ty) (fun () ->
+      match ty with
+      | (Struct_ty name | Enum_ty name)
+        when copy_outline_min > 0 && dst <> src
+             && not (List.mem name ctx.copy_expanding) ->
+          outline_or_inline ctx
+            ~register:(fun () ->
+                if not (Hashtbl.mem ctx.copy_helpers name) then begin
+                  Hashtbl.add ctx.copy_helpers name ty;
+                  ctx.copy_helper_order <- ctx.copy_helper_order @ [ name ]
+                end)
+            ~call:(Printf.sprintf "call @%s(%s, %s)"
+                     (deepcopy_helper_name name) dst src)
+            (fun () -> copy_aggregate_raw ctx span dst src ty)
+      | _ -> copy_aggregate_raw ctx span dst src ty)
+
+(* Emit [f]'s inline expansion; when it reaches
+   [copy_outline_min] SA lines, roll the buffer (and the Vec
+   root registrations the expansion made) back and emit [call]
+   to the shared helper instead.  Register numbering advances
+   either way, which only renames SA temporaries. *)
+and outline_or_inline ctx ~register ~call f =
+  if ctx.diverged then f ()
+  else begin
+    let len0 = Buffer.length ctx.out in
+    let roots0 = Hashtbl.copy ctx.vec_roots in
+    f ();
+    if (not ctx.diverged)
+       && count_lines_from ctx.out len0 >= copy_outline_min then begin
+      Buffer.truncate ctx.out len0;
+      Hashtbl.reset ctx.vec_roots;
+      Hashtbl.iter (fun k v -> Hashtbl.replace ctx.vec_roots k v) roots0;
+      register ();
+      emit ctx call
+    end
+  end
+
+(* hark sla-size M2: SLA_COPY_MARK=1 brackets every outermost
+   copy / release expansion with SA comment lines so the share
+   of copy glue can be counted per function and per type.
+   Comments are ignored by build-asm; default off (output
+   byte-identical). *)
+and with_mark ctx kind tname f =
+  if not mark_on then f ()
+  else if !mark_depth > 0 then begin
+    incr mark_depth; f (); decr mark_depth
+  end else begin
+    emit ctx (Printf.sprintf "// SLA_M_BEGIN %s %s" kind tname);
+    incr mark_depth; f (); decr mark_depth;
+    emit ctx (Printf.sprintf "// SLA_M_END %s" kind)
+  end
+
+and copy_aggregate_raw ctx span dst src ty =
   let name_opt =
     match ty with
     | Struct_ty name | Enum_ty name -> Some name
@@ -18100,7 +18237,32 @@ let lower_program (prog : program) : string =
       emit_copy_helpers (idx + 1)
     end
   in
-  emit_copy_helpers 0;
+  (* hark sla-size: copy helpers and vcopy helpers can register
+     each other, so alternate until neither list grows. *)
+  let rec emit_vcopy_helpers idx =
+    if idx < List.length !vcopy_helper_order then begin
+      let hname = List.nth !vcopy_helper_order idx in
+      let elem = Hashtbl.find vcopy_helpers hname in
+      Buffer.add_string ctx.out
+        (Printf.sprintf "@%s(sla_cpy_dst: ptr, sla_cpy_src: ptr) -> void:\n"
+           hname);
+      emit_label ctx "L_ENTRY";
+      ctx.copy_expanding <- [];
+      Hashtbl.clear ctx.vec_roots;
+      vec_copy_into_raw ctx Sla_error.dummy_span "sla_cpy_dst" "sla_cpy_src" elem;
+      if not ctx.diverged then emit_terminator ctx "return";
+      Buffer.add_char ctx.out '\n';
+      emit_vcopy_helpers (idx + 1)
+    end
+  in
+  let rec helpers_fix nc nv =
+    emit_copy_helpers nc;
+    let nc' = List.length ctx.copy_helper_order in
+    emit_vcopy_helpers nv;
+    let nv' = List.length !vcopy_helper_order in
+    if List.length ctx.copy_helper_order > nc' then helpers_fix nc' nv'
+  in
+  helpers_fix 0 0;
   (* Unit 21 S4b-3: emit the generated deep-release helpers
      for recursive aggregate types, mirroring the copy
      helpers: each body is the same field-wise release the
