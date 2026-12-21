@@ -139049,7 +139049,8 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
                    && String.sub n 0 (String.length p) = p
                  in
                  pre "__sla_deepcopy_" || pre "__sla_vcopy_"
-                 || pre "__sla_release_" || pre "__sla_reldup_")
+                 || pre "__sla_release_" || pre "__sla_reldup_"
+                 || pre "__sla_move_")
            in
            if comdat then begin
              let l = fn_label fsig in
