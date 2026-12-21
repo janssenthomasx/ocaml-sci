@@ -145,6 +145,7 @@ type fnctx = {
   object_mode : bool;
   alloc_inline : bool;
   flush_elide : bool;
+  modify_inline : bool;
   (* slot cache: SA register whose current value is known to be in
      rax (write-through: slots always hold the value too).
      Invalidated at labels (join points) and after calls that do
@@ -1207,6 +1208,58 @@ let emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty ~preserve_pins =
        end
        else store_op ctx "rax" d)
 
+
+(* GC write-barrier fast path (komodo 77296, generational GC):
+   call @ocaml_modify_st(st, slot, val) with no dst is inlined.
+   Contract (design 3.3/7.1, offsets frozen): store val to slot
+   FIRST and unconditionally -- no pin flush or dead-store pass
+   may drop or move it past the checks; odd or zero val is done;
+   val inside [nursery_base, nursery_end) is done iff slot is
+   also inside, else ocaml_modify_slow(st, slot, val); val
+   outside the nursery goes slow iff marking_active <> 0 (the
+   slow path owns major-range/bitmap/colour checks; the fast
+   path never reads the object header).  State words at
+   st+840/+848/+872 are read fresh on every modify, never cached
+   across a call (minor resize / compact swap them); within the
+   sequence no call intervenes, so base/end sit in rax/rcx.
+   modify never collects, never runs OCaml, never switches
+   threads, and the slow path is an ordinary SysV/SA function
+   preserving callee-saved registers, so pins are neither
+   flushed nor invalidated -- the sequence touches only
+   caller-saved rdi/rsi/rdx/rax/rcx.  SA_NO_FLUSH_ELIDE mode
+   keeps its flush-everywhere meaning around the slow call.
+   SA_NO_MODIFY_INLINE=1 restores the plain call for A/B. *)
+let emit_modify_inline ctx ~args ~slow_label =
+  if not ctx.flush_elide then flush_pins ctx;
+  ignore (emit_call_args ctx args);
+  let l_done = fresh_id ctx in
+  let l_marking = fresh_id ctx in
+  let l_slow = fresh_id ctx in
+  emit ctx "    mov [rsi], rdx";
+  emit ctx "    test rdx, 1";
+  emit_fresh ctx "    jne " "modify_done" l_done "";
+  emit ctx "    test rdx, rdx";
+  emit_fresh ctx "    je " "modify_done" l_done "";
+  emit ctx "    mov rax, [rdi+840]";
+  emit ctx "    mov rcx, [rdi+848]";
+  emit ctx "    cmp rdx, rax";
+  emit_fresh ctx "    jb " "modify_marking" l_marking "";
+  emit ctx "    cmp rdx, rcx";
+  emit_fresh ctx "    jae " "modify_marking" l_marking "";
+  emit ctx "    cmp rsi, rax";
+  emit_fresh ctx "    jb " "modify_slow" l_slow "";
+  emit ctx "    cmp rsi, rcx";
+  emit_fresh ctx "    jae " "modify_slow" l_slow "";
+  emit_fresh ctx "    jmp " "modify_done" l_done "";
+  emit_fresh ctx "" "modify_marking" l_marking ":";
+  emit ctx "    cmp qword ptr [rdi+872], 0";
+  emit_fresh ctx "    je " "modify_done" l_done "";
+  emit_fresh ctx "" "modify_slow" l_slow ":";
+  emit2 ctx "    call " slow_label;
+  emit_fresh ctx "" "modify_done" l_done ":";
+  if not ctx.flush_elide then invalidate_pins ctx;
+  ctx.rax_cache <- None
+
 (* Register collection: hash set for membership, list for order.
    The old List.mem scan was O(insts * regs) -- quadratic on the
    large functions ococ generates.  Order (params first, then first
@@ -1335,7 +1388,7 @@ let scan_reload_hint ctx insts lo hi =
   ctx.reload_hint <- hint
 
 
-let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~pure_callees m fsig texts buf =
+let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~modify_inline ~pure_callees m fsig texts buf =
   (* range view: no per-function Array.sub copy of m.insts;
      inline expansion / constprop materialise only on change *)
   let (insts, lo, hi, ty_hints) =
@@ -1953,7 +2006,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
       label_idx
   end;
   let ctx =
-    { buf; fsig; reg_info; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; alloc_inline; flush_elide; rax_cache = None; pins; dirty_pins = Hashtbl.create 8; stale_pins = Hashtbl.create 8; reload_hint = Hashtbl.create 4; label_dirty; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
+    { buf; fsig; reg_info; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; alloc_inline; flush_elide; modify_inline; rax_cache = None; pins; dirty_pins = Hashtbl.create 8; stale_pins = Hashtbl.create 8; reload_hint = Hashtbl.create 4; label_dirty; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
   in
   (* same value as fn_label fsig, reusing the sanitized name
      already computed for label_prefix *)
@@ -2538,10 +2591,18 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
          branch_merge_pins ctx;
          emit_cond_jump "e" null_label notnull_label (!i + 1)
      | Call { dst; func; args } ->
-         let (fallible, ret_ty, target_label, preserve_pins) =
-           callee_info func in
-         emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty
-           ~preserve_pins
+         if ctx.modify_inline && func = "ocaml_modify_st"
+            && dst = None && List.length args = 3 then begin
+           let (_, _, slow_label, _) =
+             callee_info "ocaml_modify_slow" in
+           emit_modify_inline ctx ~args ~slow_label
+         end
+         else begin
+           let (fallible, ret_ty, target_label, preserve_pins) =
+             callee_info func in
+           emit_call ctx ~dst ~target_label ~args ~fallible ~ret_ty
+             ~preserve_pins
+         end
      | Call_indirect { dst; fn; args; _ } ->
          flush_pins ctx;
          let cleanup = emit_call_args ctx args in
@@ -139112,6 +139173,11 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
     | None | Some "0" -> true
     | Some _ -> false
   in
+  let modify_inline =
+    match Sys.getenv_opt "SA_NO_MODIFY_INLINE" with
+    | None | Some "0" -> true
+    | Some _ -> false
+  in
   let pt0 = if prof then Unix.gettimeofday () else 0.0 in
   let pt_builtins = ref pt0 in
   let pt_funcs = ref pt0 in
@@ -139248,7 +139314,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
          if has_body fsig
             && not (mode = Object && fsig.fkind = Test_func)
          then begin
-           emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~pure_callees m fsig texts buf;
+           emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~modify_inline ~pure_callees m fsig texts buf;
            if mode = Object && fsig.fkind <> Test_func then begin
              (* bare-name alias: extern call sites use the bare name,
                 definitions are sa_f_<name> (komodo 63146 point 3);

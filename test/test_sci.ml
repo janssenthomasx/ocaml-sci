@@ -36676,6 +36676,177 @@ let test_thr_s2 () =
   asm_run "sa_thr s2 cond nowait signal asm" nowait
 
 
+
+(* GC write-barrier inline fast path (komodo 77296): call
+   @ocaml_modify_st(st, slot, val) inlines store-first + odd/zero
+   exit + nursery-range + marking checks, slow path only for
+   young-into-old and marking major writes.  The SA program
+   counts slow calls in st+0 (want exactly 2 of 8 modifies) and
+   has the slow path read back [slot] to prove the store landed
+   before the call.  SA_NO_MODIFY_INLINE=1 restores plain calls. *)
+let test_gc_modify_inline () =
+  let contains hay needle =
+    let hn = String.length hay and nn = String.length needle in
+    let rec go i =
+      i + nn <= hn && (String.sub hay i nn = needle || go (i + 1))
+    in
+    nn = 0 || go 0
+  in
+  let src =
+    ""
+    ^ "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n"
+    ^ "@extern ocaml_modify_st(st: ptr, slot: ptr, val: u64) -> void\n"
+    ^ "\n"
+    ^ "@const OK_MSG = utf8:\"ok\\n\"\n"
+    ^ "@const ERR_MSG = utf8:\"err\\n\"\n"
+    ^ "\n"
+    ^ "@ocaml_modify_slow(st: ptr, slot: ptr, val: u64) -> void:\n"
+    ^ "L_ENTRY:\n"
+    ^ "    n = load st+0 as i64\n"
+    ^ "    n = add n, 1\n"
+    ^ "    store st+0, n as i64\n"
+    ^ "    !n\n"
+    ^ "    seen = load slot+0 as i64\n"
+    ^ "    store st+16, seen as i64\n"
+    ^ "    !seen\n"
+    ^ "    return\n"
+    ^ "\n"
+    ^ "@main() -> i32:\n"
+    ^ "L_ENTRY:\n"
+    ^ "    st = alloc 1024\n"
+    ^ "    nursery = alloc 256\n"
+    ^ "    old = alloc 64\n"
+    ^ "    store st+0, 0 as i64\n"
+    ^ "    store st+16, 0 as i64\n"
+    ^ "    store st+840, nursery as ptr\n"
+    ^ "    nend = ptr_add nursery, 256\n"
+    ^ "    store st+848, nend as ptr\n"
+    ^ "    !nend\n"
+    ^ "    store st+872, 0 as i64\n"
+    ^ "    young_slot = ptr_add nursery, 16\n"
+    ^ "    young_val = ptr_add nursery, 32\n"
+    ^ "    old_val = ptr_add old, 32\n"
+    ^ "    fails = 0\n"
+    ^ "    call @ocaml_modify_st(st, old, 41)\n"
+    ^ "    v = load old+0 as i64\n"
+    ^ "    c = eq v, 41\n"
+    ^ "    !v\n"
+    ^ "    br c -> L_C1, L_F1\n"
+    ^ "L_F1:\n"
+    ^ "    fails = add fails, 1\n"
+    ^ "L_C1:\n"
+    ^ "    !c\n"
+    ^ "    call @ocaml_modify_st(st, old, 0)\n"
+    ^ "    call @ocaml_modify_st(st, young_slot, young_val)\n"
+    ^ "    n = load st+0 as i64\n"
+    ^ "    c = eq n, 0\n"
+    ^ "    !n\n"
+    ^ "    br c -> L_C2, L_F2\n"
+    ^ "L_F2:\n"
+    ^ "    fails = add fails, 1\n"
+    ^ "L_C2:\n"
+    ^ "    !c\n"
+    ^ "    call @ocaml_modify_st(st, old, young_val)\n"
+    ^ "    n = load st+0 as i64\n"
+    ^ "    c = eq n, 1\n"
+    ^ "    !n\n"
+    ^ "    br c -> L_C3, L_F3\n"
+    ^ "L_F3:\n"
+    ^ "    fails = add fails, 1\n"
+    ^ "L_C3:\n"
+    ^ "    !c\n"
+    ^ "    seen = load st+16 as i64\n"
+    ^ "    yv = load old+0 as i64\n"
+    ^ "    c = eq seen, yv\n"
+    ^ "    !seen\n"
+    ^ "    !yv\n"
+    ^ "    br c -> L_C4, L_F4\n"
+    ^ "L_F4:\n"
+    ^ "    fails = add fails, 1\n"
+    ^ "L_C4:\n"
+    ^ "    !c\n"
+    ^ "    call @ocaml_modify_st(st, old, old_val)\n"
+    ^ "    store st+872, 1 as i64\n"
+    ^ "    call @ocaml_modify_st(st, old, old_val)\n"
+    ^ "    call @ocaml_modify_st(st, old, 43)\n"
+    ^ "    call @ocaml_modify_st(st, young_slot, young_val)\n"
+    ^ "    n = load st+0 as i64\n"
+    ^ "    c = eq n, 2\n"
+    ^ "    !n\n"
+    ^ "    br c -> L_C5, L_F5\n"
+    ^ "L_F5:\n"
+    ^ "    fails = add fails, 1\n"
+    ^ "L_C5:\n"
+    ^ "    !c\n"
+    ^ "    v = load old+0 as i64\n"
+    ^ "    c = eq v, 43\n"
+    ^ "    !v\n"
+    ^ "    br c -> L_C6, L_F6\n"
+    ^ "L_F6:\n"
+    ^ "    fails = add fails, 1\n"
+    ^ "L_C6:\n"
+    ^ "    !c\n"
+    ^ "    !young_slot\n"
+    ^ "    !young_val\n"
+    ^ "    !old_val\n"
+    ^ "    !old\n"
+    ^ "    !nursery\n"
+    ^ "    !st\n"
+    ^ "    done = eq fails, 0\n"
+    ^ "    !fails\n"
+    ^ "    br done -> L_OK, L_ERR\n"
+    ^ "L_OK:\n"
+    ^ "    !done\n"
+    ^ "    call @sa_print_bytes(&OK_MSG, 3)\n"
+    ^ "    return 0\n"
+    ^ "L_ERR:\n"
+    ^ "    !done\n"
+    ^ "    call @sa_print_bytes(&ERR_MSG, 4)\n"
+    ^ "    return 1\n"
+    ^ "\n"
+  in
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     report "gc modify inline shape"
+       (contains asm "mov [rsi], rdx"
+        && contains asm "mov rax, [rdi+840]"
+        && contains asm "mov rcx, [rdi+848]"
+        && contains asm "cmp qword ptr [rdi+872], 0"
+        && contains asm "call sa_f_ocaml_modify_slow"
+        && not (contains asm "call ocaml_modify_st"))
+       "modify fast path not inlined as contracted";
+     Unix.putenv "SA_NO_MODIFY_INLINE" "1";
+     let asm_off = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_MODIFY_INLINE" "0";
+     report "gc modify inline env off"
+       (contains asm_off "call ocaml_modify_st"
+        && not (contains asm_off "mov [rsi], rdx"))
+       "SA_NO_MODIFY_INLINE=1 did not restore plain call";
+     let dir =
+       let b = Filename.temp_file "gcmodify" "" in
+       (try Sys.remove b with _ -> ());
+       Unix.mkdir b 0o755;
+       b
+     in
+     let spath = Filename.concat dir "modify.s" in
+     let oc = open_out spath in
+     output_string oc asm;
+     close_out oc;
+     let prog = Filename.concat dir "prog" in
+     let code =
+       Sys.command
+         (Printf.sprintf "as -o %s/modify.o %s && ld -o %s %s/modify.o"
+            dir spath prog dir)
+     in
+     report "gc modify inline assembles" (code = 0) "as/ld failed";
+     let code = Sys.command (prog ^ " > /dev/null") in
+     report "gc modify inline semantics" (code = 0)
+       "slow-call count or store-first check failed"
+   with e ->
+     report "gc modify inline" false (Printexc.to_string e))
+
 let () =
   test_tui_pty ();
   test_shaped_profile ();
@@ -36760,6 +36931,7 @@ let () =
   test_thr_s2 ();
   test_sigpipe_asm ();
   test_object_mode ();
+  test_gc_modify_inline ();
   test_obj_parse ();
   test_pg ();
   test_mysql ();
