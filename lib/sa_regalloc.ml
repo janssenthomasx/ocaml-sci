@@ -66,6 +66,11 @@ let xmm15_zero =
    bytes [rbp-off, rbp-off+size).  Set by Emit_asm.emit_function. *)
 let areas : (int * int) list ref = ref []
 
+(* hark sla-size r20m: shared prologue / epilogue stubs requested by
+   pushimm_pass; Emit_asm emits one COMDAT stub per key at module end *)
+let pro_stubs : (string, string list) Hashtbl.t = Hashtbl.create 8
+let epi_stubs : (string, string list) Hashtbl.t = Hashtbl.create 8
+
 (* ---------- registers ---------- *)
 
 let fam_names = [|
@@ -1661,6 +1666,150 @@ let peep_pass (a : line array) =
   Array.iteri (fun i l -> if not drop.(i) then r := l :: !r) out;
   Array.of_list (List.rev !r)
 
+(* hark sla-size r20m SA_PUSH_IMM (default on; =0 off): last textual
+   step.  [mov r32, k] with 0 <= k <= 127 and [mov r64, k] with
+   -128 <= k <= 127 become [push k; pop r64] (6A ib + 58+r: 3 bytes,
+   4 with REX for r8..r15) instead of 5/6/7 bytes.  push imm8
+   sign-extends to 64 bits, so the r32 form is limited to k >= 0, where
+   sign and zero extension agree.  Neither push nor pop touches flags.
+   The pair stores 8 bytes just below rsp and reloads them at once;
+   generated code never keeps data below rsp (no red zone: no [rsp-N]
+   operand) and never writes rsp other than push/pop/sub/add/leave, so
+   that store cannot clobber anything live. *)
+(* hark sla-size r20m SA_XCHG (default on; =0 off): mov d, s between
+   two 64-bit registers one of which is rax, with s dead after it (the
+   same backward liveness reg_pass/retarget use), becomes xchg d, s:
+   d gets s's value as before, and s only receives d's old value where
+   nothing reads s again.  2 bytes (REX.W 90+r) instead of 3; no flags. *)
+let xchg_pass (a : line array) =
+  if Sys.getenv_opt "SA_XCHG" = Some "0" then a else begin
+    let labels = label_index a in
+    let (_, _, live_out) = reg_live a labels in
+    Array.mapi
+      (fun i l ->
+         match l with
+         | Ins { op = "mov"; ops = [| d; s |]; _ } when is_full64 d && is_full64 s && d <> s ->
+             let fd = fst (Option.get (reg_of d)) and fs = fst (Option.get (reg_of s)) in
+             if (fd = 0 || fs = 0) && live_out i land bit fs = 0 then mk "xchg" [| d; s |] else l
+         | _ -> l)
+      a
+  end
+
+let pushimm_pass ?(entry = false) (a : line array) =
+  let push_imm = Sys.getenv_opt "SA_PUSH_IMM" <> Some "0" in
+  let abs32 = Sys.getenv_opt "SA_ABS32_K" <> Some "0" in
+  let ep_on = Sys.getenv_opt "SA_EPI_STUB" <> Some "0" in
+  let pr_on = entry && Sys.getenv_opt "SA_PRO_STUB" <> Some "0" in
+  let narrow = Sys.getenv_opt "SA_NARROW" <> Some "0" in
+  let is_dec k =
+    let n = String.length k in
+    let st = if n > 0 && k.[0] = '-' then 1 else 0 in
+    n > st && n - st <= 4
+    && (let ok = ref true in
+        for i = st to n - 1 do if k.[i] < '0' || k.[i] > '9' then ok := false done;
+        !ok) in
+  let is_sym c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_' in
+  let pop_len r = if String.length r >= 2 && r.[0] = 'r' && r.[1] >= '0' && r.[1] <= '9' then 2 else 1 in
+  let out = ref [] in
+  (* SA_PRO_STUB: the entry run [push rax (pad); push cs...; push rbp;
+     mov rbp, rsp] becomes [call sa_pr_<cs>]; the call stores the return
+     address where the pad push stored rax (a slot nothing reads: the
+     optimized path only reaches the frame through [rbp-N] and the
+     epilogue pops it into rcx), the stub pushes the same registers,
+     sets rbp, and returns with push [rsp+8k]; ret (call/ret stay
+     paired).  The stack, rbp and every register but the dead pad value
+     are as before. *)
+  let start =
+    if not pr_on then 0 else begin
+      let n = Array.length a in
+      let i = ref 0 in
+      while !i < n && (match a.(!i) with Lab _ | Raw _ -> true | _ -> false) do incr i done;
+      let j = ref (!i + 1) and cs = ref [] in
+      if !i < n && (match a.(!i) with Ins { op = "push"; ops = [| "rax" |]; _ } -> true | _ -> false) then begin
+        while !j < n && (match a.(!j) with
+                         | Ins { op = "push"; ops = [| ("rbx" | "r12" | "r13" | "r14" | "r15") as r |]; _ } ->
+                             cs := r :: !cs; true
+                         | _ -> false) do incr j done;
+        let cs = List.rev !cs in
+        let bytes = 1 + List.fold_left (fun s r -> s + pop_len r) 0 cs + 1 + 3 in
+        if !j + 1 < n && bytes > 5
+           && (match a.(!j), a.(!j + 1) with
+               | Ins { op = "push"; ops = [| "rbp" |]; _ }, Ins { op = "mov"; ops = [| "rbp"; "rsp" |]; _ } -> true
+               | _ -> false)
+        then begin
+          let key = String.concat "_" cs in
+          Hashtbl.replace pro_stubs key cs;
+          for k = 0 to !i - 1 do out := a.(k) :: !out done;
+          out := mk "call" [| "sa_pr_" ^ key |] :: !out;
+          !j + 2
+        end else 0
+      end else 0
+    end in
+  if start = 0 then out := [];
+  for idx = start to Array.length a - 1 do
+    let l = a.(idx) in
+    match l with
+    | Ins { op = "mov"; ops = [| r; k |]; _ }
+      when push_imm && is_dec k
+           && (match reg_of r with
+               | Some (f, 1) -> f < 14 && (let v = int_of_string k in v >= 0 && v <= 127)
+               | Some (f, 0) -> f < 14 && (let v = int_of_string k in v >= -128 && v <= 127)
+               | _ -> false) ->
+        let f = fst (Option.get (reg_of r)) in
+        out := mk "pop" [| fam_names.(f).(0) |]
+               :: mk "push" [| string_of_int (int_of_string k) |] :: !out
+    | Ins { op = "lea"; ops = [| r; m |]; _ }
+      when abs32 && is_full64 r
+           && String.length m > 12 && String.sub m 0 12 = "[rip + sa_k_"
+           && m.[String.length m - 1] = ']'
+           && String.for_all is_sym (String.sub m 7 (String.length m - 8)) ->
+        (* hark sla-size r20m SA_ABS32_K: the address of a read-only
+           constant as a 32-bit absolute immediate (R_X86_64_32, 5/6
+           bytes instead of the 7-byte rip-relative lea).  Every SLA link
+           is static non-PIE (image below 4 GiB); a PIE link would fail
+           loudly on the relocation, never run wrong. *)
+        let f = fst (Option.get (reg_of r)) in
+        out := mk "mov" [| fam_names.(f).(1); "OFFSET " ^ String.sub m 7 (String.length m - 8) |] :: !out
+    | Ins { op = "movzx"; ops = [| r; src |]; _ }
+      when narrow && is_full64 r
+           && (match reg_of src with
+               | Some (f, (2 | 3)) -> f < 14
+               | Some _ -> false
+               | None -> (String.length src > 9 && String.sub src 0 9 = "byte ptr ")
+                         || (String.length src > 9 && String.sub src 0 9 = "word ptr ")) ->
+        (* hark sla-size r20m SA_NARROW: movzx r64 -> movzx r32 (the
+           32-bit form zero-extends to 64 bits; no REX.W) *)
+        let f = fst (Option.get (reg_of r)) in
+        out := mk "movzx" [| fam_names.(f).(1); src |] :: !out
+    | Ins { op = "and"; ops = [| r; k |]; _ }
+      when narrow && is_full64 r && String.length k > 0 && String.length k <= 10
+           && String.for_all (fun c -> c >= '0' && c <= '9') k
+           && (match int_of_string_opt k with Some v -> v >= 0 && v <= 0x7FFFFFFF | None -> false) ->
+        (* SA_NARROW: and r64, k with 0 <= k < 2^31: the result is below
+           2^31 either way, so value (zero-extended) and flags (ZF, SF=0,
+           PF, CF=OF=0) are the same through the 32-bit form *)
+        let f = fst (Option.get (reg_of r)) in
+        out := mk "and" [| fam_names.(f).(1); k |] :: !out
+    | Ins { op = "ret"; ops = [||]; _ } when ep_on ->
+        (* hark sla-size r20m SA_EPI_STUB: a [leave|pop ...]+ ret tail
+           worth more than 5 bytes becomes jmp sa_ep_<seq>, a shared stub
+           holding exactly that sequence and the ret *)
+        let rec take acc = function
+          | (Ins { op = "leave"; ops = [||]; _ }) :: rest -> take ("L" :: acc) rest
+          | (Ins { op = "pop"; ops = [| r |]; _ }) :: rest when is_full64 r || r = "rbp" ->
+              take ((if r = "rbp" then "bp" else r) :: acc) rest
+          | rest -> (acc, rest) in
+        let (seq, rest) = take [] !out in
+        let bytes = 1 + List.fold_left (fun s x -> s + (if x = "L" || x = "bp" then 1 else pop_len x)) 0 seq in
+        if bytes > 5 then begin
+          let key = String.concat "_" seq in
+          Hashtbl.replace epi_stubs key seq;
+          out := mk "jmp" [| "sa_ep_" ^ key |] :: rest
+        end else out := l :: !out
+    | _ -> out := l :: !out
+  done;
+  Array.of_list (List.rev !out)
+
 let optimize (text : string) : string =
   let lines = String.split_on_char '\n' text in
   let trailing_nl = String.length text > 0 && text.[String.length text - 1] = '\n' in
@@ -1684,7 +1833,15 @@ let optimize (text : string) : string =
           ops
     | _ -> true
   in
-  if not (Array.for_all rbp_ok a) then text else
+  if not (Array.for_all rbp_ok a) then begin
+    begin
+      let a = pushimm_pass a in
+      let b = Buffer.create (String.length text) in
+      Array.iter (fun l -> Buffer.add_string b (render l); Buffer.add_char b '\n') a;
+      if not trailing_nl && Buffer.length b > 0 then Buffer.truncate b (Buffer.length b - 1);
+      Buffer.contents b
+    end
+  end else
   let a = zero_pass a in
   let a = if cs_preserve_all then dead_pass a else a in
   let cand = make_cand a in
@@ -1710,8 +1867,10 @@ let optimize (text : string) : string =
     a := peep_pass !a;
     a := frame_sort_pass !a;
     a := noframe_pass !a;
-    a := rsp_pass !a
+    a := rsp_pass !a;
+    a := xchg_pass !a
   end;
+  a := pushimm_pass ~entry:true !a;
   let b = Buffer.create (String.length text) in
   Array.iter (fun l -> Buffer.add_string b (render l); Buffer.add_char b '\n') !a;
   if not trailing_nl && Buffer.length b > 0 then Buffer.truncate b (Buffer.length b - 1);

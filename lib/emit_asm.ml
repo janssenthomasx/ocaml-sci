@@ -140302,6 +140302,35 @@ sa_memmove_rcx:
       sts
   end;
   Hashtbl.reset panic_stubs;
+  begin
+    (* hark sla-size r20m SA_PRO_STUB / SA_EPI_STUB: shared prologue and
+       epilogue stubs (Sa_regalloc.pushimm_pass), one COMDAT per key *)
+    let stub l body =
+      if mode = Object then begin
+        e (Printf.sprintf "    .pushsection .text.%s,\"axG\",@progbits,%s,comdat" l l);
+        e (Printf.sprintf "    .globl %s" l);
+        e (Printf.sprintf "    .hidden %s" l)
+      end;
+      e (l ^ ":");
+      List.iter (fun x -> e ("    " ^ x)) body;
+      if mode = Object then e "    .popsection" in
+    let sorted t = List.sort compare (Hashtbl.fold (fun k v acc -> (k, v) :: acc) t []) in
+    List.iter
+      (fun (k, cs) ->
+         stub ("sa_pr_" ^ k)
+           (List.map (fun r -> "push " ^ r) cs
+            @ [ "push rbp"; "mov rbp, rsp";
+                Printf.sprintf "push qword ptr [rsp+%d]" (8 * (List.length cs + 1)); "ret" ]))
+      (sorted Sa_regalloc.pro_stubs);
+    List.iter
+      (fun (k, seq) ->
+         stub ("sa_ep_" ^ k)
+           (List.map (fun x -> if x = "L" then "leave" else if x = "bp" then "pop rbp" else "pop " ^ x) seq
+            @ [ "ret" ]))
+      (sorted Sa_regalloc.epi_stubs);
+    Hashtbl.reset Sa_regalloc.pro_stubs;
+    Hashtbl.reset Sa_regalloc.epi_stubs
+  end;
   if prof then pt_funcs := Unix.gettimeofday ();
   (* float constant for uitofp *)
   if mode <> Object then e "sa_text_end:";
