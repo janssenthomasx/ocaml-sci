@@ -1401,6 +1401,206 @@ let rsp_pass (a : line array) =
                  | _ -> l)
               a
 
+(* hark sla-size r20m SA_FRAME_SORT (default on with SA_CS_PRESERVE; =0
+   off): frame re-layout.  Every frame reference is an exact [rbp-N]
+   (optimize bails otherwise), so the frame is a set of objects: the
+   stack areas (from emit_asm) plus the byte ranges the remaining
+   [rbp-N] accesses touch, merged where they overlap.  Objects are
+   re-placed by references per byte: the hottest within rbp-128 (disp8
+   from rbp), the next within 127 bytes above rsp (disp8 after
+   rsp_pass), cold ones in between.  Each object keeps its offset
+   modulo 16, its size and its contents; F is unchanged.  Bails on a
+   frame address it cannot bound (lea outside an area, unknown access
+   width, rsp-based operands before rsp_pass, rep string ops, raw text
+   naming rbp/rsp). *)
+let frame_sort_pass (a : line array) =
+  if Sys.getenv_opt "SA_FRAME_SORT" = Some "0" then a else
+  match frame_info a with
+  | None -> a
+  | Some (p0, pushed, pad, rets) ->
+  let np = List.length pushed + (if pad then 1 else 0) in
+  let fsz =
+    if p0 + np + 2 < Array.length a then
+      match a.(p0 + np + 2) with
+      | Ins { op = "sub"; ops = [| "rsp"; f |]; _ } -> int_of_string_opt f
+      | _ -> None
+    else None in
+  match fsz with
+  | None -> a
+  | Some f ->
+  let exception Bail in
+  try
+    let skip = Hashtbl.create 16 in
+    for k = p0 to p0 + np + 2 do Hashtbl.replace skip k () done;
+    List.iter (fun r -> for k = r - np - 1 to r do Hashtbl.replace skip k () done) rets;
+    let width op ops k =
+      let o = ops.(k) in
+      let pre p = starts p o in
+      if pre "byte ptr" then 1 else if pre "word ptr" then 2
+      else if pre "dword ptr" then 4 else if pre "qword ptr" then 8
+      else if pre "xmmword ptr" then 16
+      else if op = "lea" then 0
+      else if op = "movups" || op = "movaps" || op = "movdqu" || op = "movdqa" then 16
+      else if op = "movq" || op = "movsd" then 8
+      else if op = "movd" || op = "movss" then 4
+      else begin
+        let w = ref (-1) in
+        Array.iteri
+          (fun j o' ->
+             if j <> k && !w < 0 then
+               match reg_of (trim o') with
+               | Some (fm, sz) when fm < 14 ->
+                   w := (match sz with 0 -> 8 | 1 -> 4 | 2 -> 2 | _ -> 1)
+               | Some _ -> raise Bail
+               | None -> ())
+          ops;
+        if !w < 0 then raise Bail else !w
+      end
+    in
+    (* accesses: (line, operand, N, width) *)
+    let acc = ref [] in
+    Array.iteri
+      (fun i l ->
+         match l with
+         | Raw r ->
+             if find_sub r "rbp" <> None || find_sub r "rsp" <> None then raise Bail
+         | Ins { op; ops; _ } when not (Hashtbl.mem skip i) ->
+             if starts "rep" op || starts "stos" op || starts "movs" op && Array.length ops = 0
+             then begin
+               (* [lea X,[rbp-N] .. mov ecx,K .. rep stos/movs{b,d,q}]:
+                  every frame address in the window must have its K
+                  units inside one stack area *)
+               let unit_ = match ops with
+                 | [| x |] when String.length x >= 5 ->
+                     (match x.[String.length x - 1] with
+                      | 'q' -> 8 | 'd' -> 4 | 'w' -> 2 | 'b' -> 1 | _ -> raise Bail)
+                 | _ -> raise Bail in
+               let k = ref None and leas = ref [] in
+               for j = max 0 (i - 8) to i - 1 do
+                 match a.(j) with
+                 | Ins { op = "mov"; ops = [| ("ecx" | "rcx"); c |]; _ } -> k := int_of_string_opt c
+                 | Ins { op = "lea"; ops = [| _; o |]; _ } ->
+                     (match slot_in o with Some nn -> leas := nn :: !leas | None -> ())
+                 | Lab _ -> k := None; leas := []
+                 | _ -> ()
+               done;
+               match !k with
+               | None -> raise Bail
+               | Some kk ->
+                   List.iter
+                     (fun nn ->
+                        if not (List.exists
+                                  (fun (off, sz) -> nn <= off && nn - kk * unit_ >= off - sz)
+                                  !areas) then raise Bail)
+                     !leas
+             end;
+             Array.iteri
+               (fun k o ->
+                  if find_sub o "[rsp" <> None then raise Bail;
+                  match slot_in o with
+                  | Some nn -> acc := (i, k, nn, width op ops k) :: !acc
+                  | None -> ())
+               ops
+         | _ -> ())
+      a;
+    if !acc = [] then raise Bail;
+    (* intervals in N space: [lo, hi) = addresses rbp-hi .. rbp-lo *)
+    let ivs = ref (List.map (fun (off, sz) -> (off - sz, off, true)) !areas) in
+    List.iter
+      (fun (_, _, nn, w) ->
+         if nn > f || nn <= 0 then raise Bail;
+         if w = 0 then begin
+           (* a frame address escapes: it must lie inside an area *)
+           if not (List.exists (fun (off, sz) -> nn <= off && nn > off - sz) !areas) then raise Bail
+         end else begin
+           if nn - w < 0 then raise Bail;
+           ivs := (nn - w, nn, false) :: !ivs
+         end)
+      !acc;
+    List.iter (fun (lo, hi, _) -> if lo < 0 || hi > f then raise Bail) !ivs;
+    let sorted = List.sort compare !ivs in
+    let objs = ref [] in
+    List.iter
+      (fun (lo, hi, ar) ->
+         match !objs with
+         | (plo, phi, par) :: rest when lo < phi -> objs := (plo, max hi phi, par || ar) :: rest
+         | _ -> objs := (lo, hi, ar) :: !objs)
+      sorted;
+    let objs = Array.of_list (List.rev !objs) in
+    let no = Array.length objs in
+    let find nn w =
+      let lo = if w = 0 then nn - 1 else nn - w in
+      let r = ref (-1) in
+      Array.iteri (fun k (olo, ohi, _) -> if lo >= olo && nn <= ohi then r := k) objs;
+      if !r < 0 then raise Bail else !r in
+    let accs = List.map (fun (i, k, nn, w) -> (i, k, nn, find nn w)) !acc in
+    let cnt = Array.make no 0 in
+    List.iter (fun (_, _, _, o) -> cnt.(o) <- cnt.(o) + 1) accs;
+    let cheap nn = nn <= 128 || f - nn <= 127 in
+    let before = List.length (List.filter (fun (_, _, nn, _) -> cheap nn) accs) in
+    let size k = let (lo, hi, _) = objs.(k) in hi - lo in
+    let algn k = let (_, _, ar) = objs.(k) in if ar then 16 else 8 in
+    let ord = List.sort
+        (fun x y ->
+           let dx = float cnt.(x) /. float (max 8 (size x))
+           and dy = float cnt.(y) /. float (max 8 (size y)) in
+           if dx <> dy then compare dy dx else compare x y)
+        (List.init no (fun k -> k)) in
+    let newhi = Array.make no (-1) in
+    let modp x m = ((x mod m) + m) mod m in
+    let place_up cur k =
+      let (_, hi, _) = objs.(k) in
+      let m = algn k in
+      let h = ref (cur + size k) in
+      while modp !h m <> modp hi m do incr h done;
+      !h in
+    let place_down cur k =
+      let (_, hi, _) = objs.(k) in
+      let m = algn k in
+      let h = ref cur in
+      while modp !h m <> modp hi m do decr h done;
+      !h in
+    let top = ref 0 and bot = ref f and botused = ref 0 in
+    let mid = ref [] in
+    List.iter
+      (fun k ->
+         if !top < 128 then begin
+           let h = place_up !top k in newhi.(k) <- h; top := h
+         end else if !botused + size k <= 128 then begin
+           let h = place_down !bot k in
+           newhi.(k) <- h; bot := h - size k; botused := f - !bot
+         end else mid := k :: !mid)
+      ord;
+    List.iter
+      (fun k -> let h = place_up !top k in newhi.(k) <- h; top := h)
+      (List.rev !mid);
+    if !top > !bot then raise Bail;
+    let nn' (nn, o) = let (_, hi, _) = objs.(o) in nn - hi + newhi.(o) in
+    let after = List.length (List.filter (fun (_, _, nn, o) -> cheap (nn' (nn, o))) accs) in
+    if after <= before then raise Bail;
+    let b = Array.copy a in
+    let rw = Hashtbl.create 64 in
+    List.iter (fun (i, k, nn, o) -> Hashtbl.replace rw (i, k) (nn, nn' (nn, o))) accs;
+    Array.iteri
+      (fun i l ->
+         match l with
+         | Ins { op; ops; _ } ->
+             let ch = ref false in
+             let nops = Array.mapi
+                 (fun k o -> match Hashtbl.find_opt rw (i, k) with
+                    | Some (nn, n2) when nn <> n2 ->
+                        let p = Option.get (find_sub o "[rbp-") in
+                        let j = String.index_from o p ']' in
+                        ch := true;
+                        String.sub o 0 p ^ Printf.sprintf "[rbp-%d]" n2
+                        ^ String.sub o (j + 1) (String.length o - j - 1)
+                    | _ -> o) ops in
+             if !ch then b.(i) <- Ins { op; ops = nops; raw = None }
+         | _ -> ())
+      a;
+    b
+  with Bail -> a
+
 let peep_pass (a : line array) =
   if Sys.getenv_opt "SA_PEEP" = Some "0" then a else
   let labels = label_index a in
@@ -1480,6 +1680,7 @@ let optimize (text : string) : string =
     a := frame_pass !a;
     a := dead_pass !a;
     a := peep_pass !a;
+    a := frame_sort_pass !a;
     a := noframe_pass !a;
     a := rsp_pass !a
   end;

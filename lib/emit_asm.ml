@@ -1633,6 +1633,197 @@ let scan_reload_hint ctx insts lo hi =
   ctx.reload_hint <- hint
 
 
+(* hark sla-size r20m SA_MOVE_ELIDE (default on; =0 off): destination
+   passing for out-parameter temporaries.  In
+     t = stack_alloc N; ...writes into *t...; call __sla_move_N(d, t)
+   with t dead after the move, t becomes d itself (t = d, or
+   t = ptr_add b, k when d is that ptr_add of a base defined before
+   the alloc) and the move goes.  Only when:
+   - alloc .. move is straight-line (no label, branch, try, return);
+   - t and everything ptr_add-derived from it are single-def and not
+     mentioned outside alloc .. move;
+   - d is a Ptr parameter never redefined, or rooted at a local
+     stack_alloc defined before the alloc; nothing rooted at d's root
+     is mentioned between alloc and move (except d's own ptr_add);
+   - every pointer operand between alloc and move is t-derived or
+     rooted at another local stack_alloc (no parameter, load, call
+     result or cast pointer that could alias d);
+   - cov_analysis proves all N bytes of *t written before any read of
+     *t, so the stack_alloc zeroing (now absent) was unobservable and
+     d is fully written, as the move wrote it. *)
+let move_elide_on = Sys.getenv_opt "SA_MOVE_ELIDE" <> Some "0"
+
+let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
+  let n = hi - lo in
+  let arr = ref (Array.sub insts lo n) in
+  let changed = ref false in
+  let pnames = Hashtbl.create 8 in
+  List.iter (fun p -> Hashtbl.replace pnames p.pname p.pty) fsig.params;
+  let move_n func =
+    let pre = "__sla_move_" in
+    let lp = String.length pre in
+    if String.length func > lp && String.sub func 0 lp = pre then
+      int_of_string_opt (String.sub func lp (String.length func - lp))
+    else None in
+  let barrier b = match b with
+    | Label _ | Jmp _ | Br _ | Br_null _ | Try_op _ | Try_bare _ | Return _
+    | Early_return | Panic _ | Panic_msg _ | Native _ | Va_op _ -> true
+    | _ -> false in
+  let start = ref 0 in
+  let continue_ = ref true in
+  while !continue_ do
+    let a = !arr in
+    let n = Array.length a in
+    (* tables *)
+    let ndefs = Hashtbl.create 256 and defidx = Hashtbl.create 256 in
+    let defbody = Hashtbl.create 256 in
+    Array.iteri
+      (fun i ins ->
+         let (_, ws) = inst_reads_writes ins in
+         List.iter
+           (fun w ->
+              Hashtbl.replace ndefs w (1 + (try Hashtbl.find ndefs w with Not_found -> 0));
+              Hashtbl.replace defidx w i; Hashtbl.replace defbody w ins.body)
+           ws)
+      a;
+    let single r = (try Hashtbl.find ndefs r with Not_found -> 0) = 1 in
+    let undef r = not (Hashtbl.mem ndefs r) in
+    let rec root r depth =
+      if depth > 64 then r
+      else if single r then
+        match Hashtbl.find defbody r with
+        | Ptr_add { base; _ } -> root base (depth + 1)
+        | Assign { src = Reg s; _ } -> root s (depth + 1)
+        | _ -> r
+      else r in
+    let root r = root r 0 in
+    let is_local_alloc r =
+      single r && (match Hashtbl.find defbody r with
+          | Alloc { stack = true; size = (Imm _ | Imm_u _); _ } -> true | _ -> false) in
+    (* classify a read register: `T | `Local of root | `Int | `Other *)
+    let classify r =
+      let rt = root r in
+      if is_local_alloc rt then `Local rt
+      else if undef rt then
+        (match Hashtbl.find_opt pnames rt with
+         | Some Ptr -> `Other | Some _ -> `Int | None -> `Other)
+      else if single rt then
+        (match Hashtbl.find defbody rt with
+         | Load { ty; _ } -> if ty = Ptr then `Other else `Int
+         | Op { target_ty = Some Ptr; _ } -> `Other
+         | Op _ -> `Int
+         | _ -> `Other)
+      else `Other in
+    let found = ref None in
+    let j = ref !start in
+    while !found = None && !j < n do
+      (match a.(!j).body with
+       | Call { dst = None; func; args = [ { aval = Reg d; _ }; { aval = Reg t; _ } ] } ->
+           (match move_n func with
+            | Some nb when nb > 0 && nb <= 4096 && t <> d && is_local_alloc t
+                           && (match Hashtbl.find defbody t with
+                               | Alloc { size = (Imm s | Imm_u s); _ } -> Int64.to_int s = nb
+                               | _ -> false) ->
+                let a0 = Hashtbl.find defidx t in
+                let ok = ref (a0 < !j) in
+                for k = a0 + 1 to !j - 1 do if !ok && barrier a.(k).body then ok := false done;
+                (* replacement for the alloc *)
+                let repl =
+                  if not !ok then None
+                  else if undef d && Hashtbl.find_opt pnames d = Some Ptr then
+                    Some (Assign { dst = t; src = Reg d }, root d, -1)
+                  else if single d then begin
+                    let di = Hashtbl.find defidx d in
+                    match Hashtbl.find defbody d with
+                    | Ptr_add { base = b; off = (Imm _ | Imm_u _) as off; _ }
+                      when di > a0 && di < !j
+                           && ((single b && Hashtbl.find defidx b < a0 && is_local_alloc (root b))
+                               || (undef b && Hashtbl.find_opt pnames b = Some Ptr)) ->
+                        Some (Ptr_add { dst = t; base = b; off }, root b, di)
+                    | _ when di < a0 && is_local_alloc (root d) ->
+                        Some (Assign { dst = t; src = Reg d }, root d, -1)
+                    | _ -> None
+                  end else None in
+                (match repl with
+                 | None -> ()
+                 | Some (rbody, rootd, dskip) ->
+                     let tset = Hashtbl.create 8 in
+                     Hashtbl.replace tset t ();
+                     Array.iter
+                       (fun ins -> match ins.body with
+                          | Ptr_add { dst; base; _ } when Hashtbl.mem tset base -> Hashtbl.replace tset dst ()
+                          | Assign { dst; src = Reg s } when Hashtbl.mem tset s -> Hashtbl.replace tset dst ()
+                          | _ -> ())
+                       a;
+                     let good = ref (rootd <> t) in
+                     Hashtbl.iter (fun r () -> if not (single r) && r <> t then good := false) tset;
+                     Array.iteri
+                       (fun k ins ->
+                          if !good && (k < a0 || k > !j) then begin
+                            let (rs, ws) = inst_reads_writes ins in
+                            if List.exists (fun r -> Hashtbl.mem tset r) rs
+                               || List.exists (fun r -> Hashtbl.mem tset r) ws then good := false
+                          end)
+                       a;
+                     for k = a0 + 1 to !j - 1 do
+                       if !good && k <> dskip then begin
+                         let (rs, ws) = inst_reads_writes a.(k) in
+                         List.iter
+                           (fun r ->
+                              if not (Hashtbl.mem tset r) then
+                                match classify r with
+                                | `Int -> ()
+                                | `Local rt -> if rt = rootd then good := false
+                                | `Other -> good := false)
+                           rs;
+                         List.iter (fun w -> if root w = rootd || w = d then good := false) ws
+                       end
+                     done;
+                     if !good then begin
+                       let cov =
+                         try
+                           let labels = cov_labels a 0 n in
+                           Some (cov_analysis ~callee_mode:false ~labels a 0 n (a0 + 1) t nb 4000)
+                         with Cov_abort -> None in
+                       match cov with
+                       | Some c when not (Bytes.contains c '\000') ->
+                           (* d's own ptr_add goes too when the move was its only reader *)
+                           let dk =
+                             if dskip < 0 then -1
+                             else begin
+                               let used = ref false in
+                               Array.iteri
+                                 (fun k ins ->
+                                    if k <> !j && List.mem d (fst (inst_reads_writes ins)) then used := true)
+                                 a;
+                               if !used then -1 else dskip
+                             end in
+                           found := Some (a0, !j, dk, rbody)
+                       | _ -> ()
+                     end)
+            | _ -> ())
+       | _ -> ());
+      incr j
+    done;
+    match !found with
+    | None -> continue_ := false
+    | Some (a0, jm, dk, rbody) ->
+        changed := true;
+        let b = Array.make (n - (if dk >= 0 then 2 else 1)) a.(0) in
+        let p = ref 0 in
+        Array.iteri
+          (fun k ins ->
+             if k = jm || k = dk then ()
+             else begin
+               b.(!p) <- (if k = a0 then { ins with body = rbody } else ins);
+               incr p
+             end)
+          a;
+        arr := b;
+        start := max 0 (jm - 2)
+  done;
+  if !changed then Some (!arr, 0, Array.length !arr) else None
+
 let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~modify_inline ~pure_callees m fsig texts buf =
   (* range view: no per-function Array.sub copy of m.insts;
      inline expansion / constprop materialise only on change *)
@@ -1645,6 +1836,12 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
         let (lo, hi) = func_range m fsig in
         (m.insts, lo, hi, [])
   in
+  let (insts, lo, hi) =
+    if move_elide_on && Sys.getenv_opt "SA_REGALLOC" = Some "1" then
+      match move_elide fsig insts lo hi with
+      | Some (a, lo', hi') -> (a, lo', hi')
+      | None -> (insts, lo, hi)
+    else (insts, lo, hi) in
   let n_insts = hi - lo in
   (* One fused prescan (compile perf): register collection with
      immediate slot allocation (discovery order is slot order),
