@@ -178,6 +178,18 @@ type fnctx = {
   const_labels : (string, string) Hashtbl.t option ref;
 }
 
+(* hark sla-size r20m: SA_CONST_COMDAT (--object, default on; =0 off).
+   Every non-vtable const is emitted under a content-hash symbol
+   sa_k_<md5> in its own COMDAT group, so the link keeps one copy of
+   each distinct constant across all units.  Filled per module before
+   any function is emitted; maps the const name to that symbol. *)
+let const_alias : (string, string) Hashtbl.t = Hashtbl.create 64
+
+let const_sym n =
+  match Hashtbl.find_opt const_alias n with
+  | Some l -> l
+  | None -> "sa_const_" ^ sanitize n
+
 let const_ref_label ctx n =
   let tbl =
     match !(ctx.const_labels) with
@@ -190,7 +202,7 @@ let const_ref_label ctx n =
   match Hashtbl.find_opt tbl n with
   | Some l -> l
   | None ->
-      let l = "sa_const_" ^ sanitize n in
+      let l = const_sym n in
       Hashtbl.replace tbl n l;
       l
 
@@ -1701,7 +1713,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
     | None ->
         let v =
           if find_const m src <> None then
-            Some ("sa_const_" ^ sanitize src)
+            Some (const_sym src)
           else None
         in
         Hashtbl.replace const_cache src v;
@@ -139602,6 +139614,23 @@ sa_memmove_rcx:
      the original graph, so pre-expansion closure holds.
      Cross-unit object callees resolve external here and get
      no exemption.  One O(insts) pass plus reverse fixpoint. *)
+  Hashtbl.reset const_alias;
+  if mode = Object && Sys.getenv_opt "SA_CONST_COMDAT" <> Some "0" then
+    List.iter
+      (fun c ->
+         if c.ckind <> VTable then begin
+           let key =
+             c.cbytes ^ "\000"
+             ^ (match c.crepeat_count with
+                | Some n ->
+                    Printf.sprintf "r%d:%d" n
+                      (match c.crepeat_byte with Some b -> b | None -> 0)
+                | None -> "-")
+           in
+           Hashtbl.replace const_alias c.cname
+             ("sa_k_" ^ Digest.to_hex (Digest.string key))
+         end)
+      m.consts;
   let pure_callees : (string, unit) Hashtbl.t = Hashtbl.create 64 in
   if mode <> Runtime then begin
     let impure : (string, unit) Hashtbl.t = Hashtbl.create 64 in
@@ -139754,7 +139783,14 @@ sa_memmove_rcx:
           keeps the historical .rodata placement byte-for-byte. *)
        if (dynamic || mode = Object) && c.ckind = VTable then
          e "    .section .data.rel.ro";
-       e (Printf.sprintf "sa_const_%s:" (sanitize c.cname));
+       (match Hashtbl.find_opt const_alias c.cname with
+        | Some k ->
+            e (Printf.sprintf "    .section .rodata.%s,\"aG\",@progbits,%s,comdat" k k);
+            e (Printf.sprintf "    .globl %s" k);
+            e (Printf.sprintf "    .hidden %s" k);
+            e (Printf.sprintf "%s:" k)
+        | None ->
+       e (Printf.sprintf "sa_const_%s:" (sanitize c.cname)));
        (match c.ckind with
         | VTable ->
             List.iter

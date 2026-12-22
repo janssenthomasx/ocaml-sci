@@ -242,6 +242,20 @@ let reg_rw labels (l : line) =
           ((arg_regs land lnot (bit 0)) lor regs_of ops.(0), caller_saved, K_call)
         else (arg_regs, caller_saved, K_call)
       end
+      else if cs_preserve_all && op = "rep" && nops = 1
+              && (ops.(0) = "movsb" || ops.(0) = "movsq" || ops.(0) = "stosb" || ops.(0) = "stosq") then
+        (* string ops write only through rdi: candidate slots never
+           have their address taken, so they are untouched *)
+        let st = ops.(0) = "stosb" || ops.(0) = "stosq" in
+        (bit 5 lor bit 4 lor bit 2 lor (if st then bit 0 else 0),
+         bit 5 lor bit 4 lor bit 2, K_ok)
+      else if cs_preserve_all && (op = "movq" || op = "movd") && nops = 2
+              && not (String.contains ops.(0) '[') && not (String.contains ops.(1) '[') then begin
+        match reg_of ops.(0), reg_of ops.(1) with
+        | Some (f, (0 | 1)), None when f < 14 -> (0, bit f, K_ok)
+        | None, Some (f, (0 | 1)) when f < 14 -> (bit f, 0, K_ok)
+        | _ -> (all_regs, 0, K_unk)
+      end
       else if cs_preserve_all && op = "leave" && nops = 0 then
         (bit f_rbp, bit f_rbp lor bit f_rsp, K_ok)
       else if cs_preserve_all && (op = "push" || op = "pop") && nops = 1
