@@ -45,6 +45,9 @@ let enabled () =
    registers the function does not use, and (d) rewrites the prologue
    push / epilogue pop lists to exactly the callee-saved registers the
    body names (alignment pad push rax / pop rcx iff the count is odd). *)
+(* set per function by emit_asm (SA_RET_VOID, default on; =0 off) *)
+let ret_void = ref false
+
 let cs_preserve_all =
   match Sys.getenv_opt "SA_CS_PRESERVE" with
   | Some "0" -> false
@@ -216,6 +219,9 @@ let starts p s = String.length s >= String.length p && String.sub s 0 (String.le
 
 type kind = K_ok | K_call | K_end | K_jmp of string | K_jcc of string | K_unk | K_lab | K_raw
 
+(* SA_PANIC_STUB: [jmp sa_pk_<status>] enters a shared exit_group stub
+   that never returns and reads no register or slot of this function *)
+let is_pk_jmp op ops = op = "jmp" && Array.length ops = 1 && starts "sa_pk_" ops.(0)
 let arg_regs = bit 0 lor bit 2 lor bit 3 lor bit 4 lor bit 5 lor bit 6 lor bit 7 lor bit f_rsp
 let caller_saved = bit 0 lor bit 2 lor bit 3 lor bit 4 lor bit 5 lor bit 6 lor bit 7 lor bit 8 lor bit 9
 
@@ -266,12 +272,17 @@ let reg_rw labels (l : line) =
       end
       else if cs_preserve_all && op = "ret" && nops = 0 then
         (* caller reads rax/rdx(/xmm0); callee-saved registers the
-           epilogue did not pop must keep their value *)
-        (bit 0 lor bit 3 lor cs_fams lor bit f_rbp lor bit f_rsp, 0, K_end)
+           epilogue did not pop must keep their value.  SA_RET_VOID:
+           a Normal SA function returning void (not fallible, not
+           main) hands nothing back in rax/rdx *)
+        ((if !ret_void then 0 else bit 0 lor bit 3) lor cs_fams lor bit f_rbp lor bit f_rsp, 0, K_end)
       else if op = "syscall" then
         (bit 0 lor bit 5 lor bit 4 lor bit 3 lor bit 8 lor bit 6 lor bit 7,
          bit 0 lor bit 2 lor bit 9, K_call)
       else if op = "ret" || op = "ud2" then (all_regs, 0, K_end)
+      else if op = "jmp" && nops = 1 && starts "sa_pk_" ops.(0) then
+        (* shared panic stub (SA_PANIC_STUB): exits, reads nothing *)
+        (0, 0, K_end)
       else if op.[0] = 'j' then begin
         if nops = 1 && Hashtbl.mem labels ops.(0) then
           (0, 0, if op = "jmp" then K_jmp ops.(0) else K_jcc ops.(0))
@@ -547,7 +558,8 @@ let dse_pass cand (a : line array) =
            | Ins { op; ops; _ } ->
                let r = ref [] and w = ref [] in
                let ra =
-                 (op.[0] = 'j' && not (Array.length ops = 1 && Hashtbl.mem labels ops.(0)))
+                 (op.[0] = 'j' && not (Array.length ops = 1 && Hashtbl.mem labels ops.(0))
+                  && not (is_pk_jmp op ops))
                in
                Array.iteri
                  (fun k o ->
@@ -866,7 +878,8 @@ let promote_pass cand (a : line array) =
     (function
       | Ins { op; ops; _ } ->
           Array.iter (fun o -> mentioned := !mentioned lor regs_of o) ops;
-          if op.[0] = 'j' && not (Array.length ops = 1 && Hashtbl.mem labels ops.(0)) then
+          if op.[0] = 'j' && not (Array.length ops = 1 && Hashtbl.mem labels ops.(0))
+             && not (is_pk_jmp op ops) then
             unknown_jump := true
       | _ -> ())
     a;
@@ -1233,7 +1246,7 @@ let remat_pass cand (a : line array) =
          (fun l -> match l with
             | Ins { op; ops; _ } ->
                 not (op.[0] = 'j' && Array.length ops = 1
-                     && not (Hashtbl.mem labels ops.(0)))
+                     && not (Hashtbl.mem labels ops.(0)) && not (is_pk_jmp op ops))
             | _ -> true) a in
   if not ok_cfg then a else
   let del = Hashtbl.create 16 and rew = Hashtbl.create 64 in

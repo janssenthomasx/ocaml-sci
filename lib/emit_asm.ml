@@ -1452,6 +1452,8 @@ let inst_reads_writes inst =
    filled by a fixpoint before any function is emitted.
    SA_ZERO_ELIDE=0 keeps every zero store. *)
 let zero_elide_on = Sys.getenv_opt "SA_ZERO_ELIDE" <> Some "0"
+let panic_stub_on = Sys.getenv_opt "SA_PANIC_STUB" <> Some "0"
+let panic_stubs : (int, unit) Hashtbl.t = Hashtbl.create 8
 let out_cov : (string, Bytes.t) Hashtbl.t = Hashtbl.create 64
 exception Cov_abort
 
@@ -3107,6 +3109,14 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
          load_op ctx "rax" (Reg src);
          store_op ctx "rax" dst
      | Early_return -> emit2 ctx "    jmp " (ret_label ctx)
+     | Panic (Imm n | Imm_u n) when imm32_mov_on && panic_stub_on ->
+         (* hark sla-size r20m SA_PANIC_STUB: one shared
+            [sa_pk_<status>: mov edi, status; mov eax, 231; syscall;
+            ud2] per status (COMDAT in --object), reached by jmp *)
+         ctx.rax_cache <- None;
+         let st = (Int64.to_int (Int64.logand n 127L)) + 128 in
+         Hashtbl.replace panic_stubs st ();
+         emit ctx (Printf.sprintf "    jmp sa_pk_%d" st)
      | Panic (Imm n | Imm_u n) when imm32_mov_on ->
          (* hark sla-size (SA_IMM32_MOV=1): constant panic code
             folds to its exit status, same exit_group(status) *)
@@ -139928,6 +139938,10 @@ sa_memmove_rcx:
                   "    .pushsection .text.%s,\"ax\",@progbits" (fn_label fsig));
            let ra_start = Buffer.length buf in
            Sa_regalloc.areas := [];
+           Sa_regalloc.ret_void :=
+             Sys.getenv_opt "SA_RET_VOID" <> Some "0"
+             && fsig.fkind = Normal && fsig.return_ty = Sa_types.Void
+             && not fsig.return_fallible && fsig.fname <> "main";
            emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~modify_inline ~pure_callees m fsig texts buf;
            if regalloc then begin
              (* hark sla-size: SA_REGALLOC=1 post-emission pass *)
@@ -139947,6 +139961,25 @@ sa_memmove_rcx:
            if comdat || fsec then e "    .popsection"
          end)
       m.sigs;
+  begin
+    let sts = List.sort compare (Hashtbl.fold (fun k () acc -> k :: acc) panic_stubs []) in
+    List.iter
+      (fun st ->
+         let l = Printf.sprintf "sa_pk_%d" st in
+         if mode = Object then begin
+           e (Printf.sprintf "    .pushsection .text.%s,\"axG\",@progbits,%s,comdat" l l);
+           e (Printf.sprintf "    .globl %s" l);
+           e (Printf.sprintf "    .hidden %s" l)
+         end;
+         e (l ^ ":");
+         e (Printf.sprintf "    mov edi, %d" st);
+         e "    mov eax, 231";
+         e "    syscall";
+         e "    ud2";
+         if mode = Object then e "    .popsection")
+      sts
+  end;
+  Hashtbl.reset panic_stubs;
   if prof then pt_funcs := Unix.gettimeofday ();
   (* float constant for uitofp *)
   if mode <> Object then e "sa_text_end:";
