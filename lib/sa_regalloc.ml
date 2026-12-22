@@ -295,6 +295,19 @@ let reg_live (a : line array) labels =
 
 let zero_pass (a : line array) =
   let out = ref [] and i = ref 0 and n = Array.length a in
+  let labels = label_index a in
+  (* xmm15 is known zero from an earlier xorps in the same block when
+     only modelled instructions ran since (no call/unknown/label) *)
+  let xz = ref false in
+  let track l =
+    match l with
+    | Lab _ -> xz := false
+    | Raw _ -> ()
+    | Ins _ ->
+        (match reg_rw labels l with
+         | (_, _, (K_ok | K_jmp _ | K_jcc _)) -> ()
+         | _ -> xz := false)
+  in
   let zero_off = function
     | Ins { op = "mov"; ops = [| d; "0" |]; _ } ->
         if d = "qword ptr [rax]" then Some 0
@@ -316,7 +329,10 @@ let zero_pass (a : line array) =
          let ks = List.rev !ks in
          let cnt = List.length ks in
          if cnt >= 2 && ks = List.init cnt (fun k -> 8 * k) then begin
-           out := mk "xorps" [| "xmm15"; "xmm15" |] :: a.(!i) :: !out;
+           out := a.(!i) :: !out;
+           if not !xz || Sys.getenv_opt "SA_REGALLOC_XZ" = Some "0" then
+             out := mk "xorps" [| "xmm15"; "xmm15" |] :: !out;
+           xz := true;
            let k = ref 0 in
            while !k + 16 <= 8 * cnt do
              out := mk "movups"
@@ -327,8 +343,8 @@ let zero_pass (a : line array) =
            if !k < 8 * cnt then
              out := mk "mov" [| Printf.sprintf "qword ptr [rax+%d]" !k; "0" |] :: !out;
            i := !j
-         end else begin out := a.(!i) :: !out; incr i end
-     | l -> out := l :: !out; incr i)
+         end else begin track a.(!i); out := a.(!i) :: !out; incr i end
+     | l -> track l; out := l :: !out; incr i)
   done;
   Array.of_list (List.rev !out)
 
