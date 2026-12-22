@@ -1743,6 +1743,7 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
                                | Alloc { size = (Imm s | Imm_u s); _ } -> Int64.to_int s = nb
                                | _ -> false) ->
                 let a0 = Hashtbl.find defidx t in
+                let zfill = ref [] in
                 let ok = ref (a0 < !j) in
                 for k = a0 + 1 to !j - 1 do if !ok && barrier a.(k).body then ok := false done;
                 if not !ok then me_why "barrier";
@@ -1834,7 +1835,9 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
                             | Ptr_add { base; _ } when base = r -> true
                             | _ -> false) in
                      let dlocal_ok = Sys.getenv_opt "SA_MOVE_ELIDE_DLOCAL" <> Some "0" in
-                     for k = fw to !j - 1 do
+                     let good_head = ref true in
+                     let region lo_ hi_ good =
+                     for k = lo_ to hi_ - 1 do
                        if !good && k <> dskip then begin
                          let (rs, ws) = inst_reads_writes a.(k) in
                          List.iter
@@ -1860,7 +1863,13 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
                                 (if !good then me_why "a_dwrite"; good := false))
                            ws
                        end
-                     done;
+                     done in
+                     region fw !j good;
+                     if !good then begin
+                       let saved = Hashtbl.copy me_stats in
+                       region (a0 + 1) fw good_head;
+                       Hashtbl.reset me_stats; Hashtbl.iter (Hashtbl.replace me_stats) saved
+                     end;
                      if not !good then me_why "alias_or_d";
                      if !good then begin
                        let cov =
@@ -1868,6 +1877,29 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
                            let labels = cov_labels a 0 n in
                            Some (cov_analysis ~callee_mode:false ~labels a 0 n (a0 + 1) t nb 4000)
                          with Cov_abort -> None in
+                       (* SA_MOVE_ELIDE_ZFILL (default 4; 0 = off): up to that
+                          many 8-byte words of *t not written before a read
+                          are zeroed explicitly at the alloc point (what the
+                          stack_alloc zeroing did); then the whole alloc..move
+                          range must pass the alias check *)
+                       let zmax = match Sys.getenv_opt "SA_MOVE_ELIDE_ZFILL" with
+                         | Some v -> (match int_of_string_opt v with Some x -> x | None -> 4)
+                         | None -> 4 in
+                       let zwords c =
+                         let ws = ref [] and bad = ref false in
+                         for w = 0 to (nb + 7) / 8 - 1 do
+                           let un = ref false in
+                           for b = w * 8 to min nb (w * 8 + 8) - 1 do
+                             if Bytes.get c b = '\000' then un := true done;
+                           if !un then (if w * 8 + 8 > nb then bad := true else ws := w :: !ws)
+                         done;
+                         if !bad then None else Some (List.rev !ws) in
+                       let cov = match cov with
+                         | Some c when Bytes.contains c '\000' && zmax > 0 && !good_head ->
+                             (match zwords c with
+                              | Some ws when List.length ws <= zmax -> zfill := ws; Some (Bytes.make nb '\001')
+                              | _ -> cov)
+                         | _ -> cov in
                        match cov with
                        | Some c when not (Bytes.contains c '\000') ->
                            (* d's own ptr_add goes too when the move was its only reader *)
@@ -1881,7 +1913,7 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
                                  a;
                                if !used then -1 else dskip
                              end in
-                           me_why "ok"; found := Some (a0, !j, dk, rbody)
+                           me_why (if !zfill = [] then "ok" else "ok_zfill"); found := Some (a0, !j, dk, rbody, !zfill)
                        | _ -> me_why "cov"
                      end)
             | Some _ -> me_why "t_not_alloc"
@@ -1891,16 +1923,25 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
     done;
     match !found with
     | None -> continue_ := false
-    | Some (a0, jm, dk, rbody) ->
+    | Some (a0, jm, dk, rbody, zs) ->
         changed := true;
-        let b = Array.make (n - (if dk >= 0 then 2 else 1)) a.(0) in
+        let nz = List.length zs in
+        let b = Array.make (n - (if dk >= 0 then 2 else 1) + nz) a.(0) in
         let p = ref 0 in
         Array.iteri
           (fun k ins ->
              if k = jm || k = dk then ()
              else begin
                b.(!p) <- (if k = a0 then { ins with body = rbody } else ins);
-               incr p
+               incr p;
+               if k = a0 then
+                 List.iter
+                   (fun w ->
+                      let tv = match rbody with Assign { dst; _ } | Ptr_add { dst; _ } -> dst | _ -> assert false in
+                      b.(!p) <- { ins with body = Store { base = tv; offset = Int64.of_int (w * 8);
+                                                          value = Imm 0L; ty = Some I64; move = false } };
+                      incr p)
+                   zs
              end)
           a;
         arr := b;
