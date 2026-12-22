@@ -1,11 +1,14 @@
 (* Direct .o emission, U2: x86-64 encoder + ELF64 relocatable
    writer for the Obj_parse item ADT (docs/OBJECT_MODE.md route (a)).
 
-   Two passes in one walk: every instruction is encoded at a fixed
-   length (branches always rel32, rip-relative always disp32,
-   immediates sized by value semantics), so label offsets are known
-   as soon as they are defined; forward branch targets are patched
-   after the walk.  Relocations mirror GNU as on the object-mode
+   One walk at fixed length (branches rel32, rip-relative always
+   disp32, immediates sized by value semantics), so label offsets
+   are known as soon as they are defined; forward branch targets
+   are patched after the walk.  Before ELF layout, a relaxation
+   pass compacts .text: jmp to a .L label and jcc to a same-section
+   label shrink to rel8 when in range (call and named jmp keep
+   PLT32), alignment padding is recomputed, and label/reloc/fixup
+   offsets are remapped.  SA_NO_REL8=1 disables relaxation.  Relocations mirror GNU as on the object-mode
    surface: R_X86_64_PLT32 for call/jmp to a named label (defined
    or not), R_X86_64_PC32 for rip-relative operands (section
    symbol + label offset - 4 for local labels, symbol - 4 for
@@ -146,7 +149,7 @@ type section = {
    section symbol + addend once globals/definitions are known *)
 type reloc = {
   rsec : string;
-  roff : int;
+  mutable roff : int; (* remapped by rel8 relaxation *)
   rtype : int;
   rlabel : string;
   radd : int64;
@@ -154,9 +157,23 @@ type reloc = {
 
 type fixup = {
   fsec : string;
-  foff : int; (* offset of the rel32 field *)
+  mutable foff : int; (* offset of the rel field, remapped by relaxation *)
+  mutable fstart : int; (* instruction start offset *)
+  fkind : int; (* 0 = call, 1 = jmp, 2+cc = jcc *)
+  mutable fshort : bool; (* relaxed to rel8 *)
   flabel : string;
   fplt : bool; (* call/jmp: PLT32 unless .L-internal *)
+}
+
+(* alignment directive in a section: pad occupies
+   [astart, astart+apad), aligned point is astart+apad;
+   aseq orders it against label definitions at the same offset *)
+type align_rec = {
+  asec : string;
+  astart : int;
+  apad : int;
+  aalign : int;
+  aseq : int;
 }
 
 type state = {
@@ -172,6 +189,9 @@ type state = {
   mutable alias_order : string list;
   mutable relocs : reloc list;
   mutable fixups : fixup list;
+  mutable aligns : align_rec list;
+  label_seq : (string, int) Hashtbl.t;
+  mutable seq : int;
   referenced : (string, unit) Hashtbl.t;
   mutable ref_order : string list;
   mutable reject_bucket : string option;
@@ -665,12 +685,15 @@ let encode_branch st mnem ops =
   match ops with
   | [ Label label ] ->
       let sec = cur_section st in
+      let kind = ref 0 in
       let p =
         if mnem = "call" then pack1 (0xe8)
-        else if mnem = "jmp" then pack1 (0xe9)
+        else if mnem = "jmp" then begin kind := 1; pack1 (0xe9) end
         else if String.length mnem > 1 && mnem.[0] = 'j' then begin
           let code = cc_code_at mnem 1 in
-          if code >= 0 then pack2 (0x0f) (0x80 + code)
+          if code >= 0 then begin
+            kind := 2 + code; pack2 (0x0f) (0x80 + code)
+          end
           else
             fail "unknown condition code %s"
               (String.sub mnem 1 (String.length mnem - 1))
@@ -680,7 +703,9 @@ let encode_branch st mnem ops =
       emit_packed_imm st p 4 0L;
       if not (is_local_label label) then reference st label;
       st.fixups <-
-        { fsec = st.cur; foff = off; flabel = label;
+        { fsec = st.cur; foff = off; fstart = Buffer.length sec.sbuf
+            - (p lsr 32) - 4;
+          fkind = !kind; fshort = false; flabel = label;
           fplt = (mnem = "call" || mnem = "jmp") } :: st.fixups
   | [ (Reg _ | Mem _) as rm ] when mnem = "call" || mnem = "jmp" ->
       let width = operand_width rm in
@@ -1367,6 +1392,10 @@ let encode_directive st = function
       if align > sec.salign then sec.salign <- align;
       let len = Buffer.length sec.sbuf in
       let pad = (align - (len mod align)) mod align in
+      st.seq <- st.seq + 1;
+      st.aligns <-
+        { asec = st.cur; astart = len; apad = pad; aalign = align;
+          aseq = st.seq } :: st.aligns;
       let fill = if st.cur = ".text" then '\x90' else '\x00' in
       add_fill_char sec.sbuf fill pad
   | D_ascii bytes ->
@@ -1419,6 +1448,10 @@ let encode_directive st = function
       if align > sec.salign then sec.salign <- align;
       let len = Buffer.length sec.sbuf in
       let pad = (align - (len mod align)) mod align in
+      st.seq <- st.seq + 1;
+      st.aligns <-
+        { asec = st.cur; astart = len; apad = pad; aalign = align;
+          aseq = st.seq } :: st.aligns;
       let fill = if st.cur = ".text" then '\x90' else '\x00' in
       add_fill_char sec.sbuf fill pad
   | D_fill (count, size, value) ->
@@ -1435,6 +1468,8 @@ let encode_item st = function
       let sec = cur_section st in
       sec.spresent <- true;
       if Hashtbl.mem st.labels name then fail "duplicate label %s" name;
+      st.seq <- st.seq + 1;
+      Hashtbl.replace st.label_seq name st.seq;
       Hashtbl.replace st.labels name (st.cur, Buffer.length sec.sbuf);
       st.label_order <- name :: st.label_order
   | Directive d -> encode_directive st d
@@ -1463,6 +1498,300 @@ let type_code st name =
   | Some ("@object" | "object") -> 1
   | Some ("@notype" | "notype") -> 0
   | Some other -> fail "unsupported .type %s for %s" other name
+
+(* ---------- rel8 relaxation ---------- *)
+
+(* Shrink same-section jmp (.L only; named jmp keeps PLT32 for
+   interposition) and jcc to rel8 in .text, compacting the section
+   and recomputing alignment padding.  A branch whose interval to
+   its target contains an alignment point never shrinks: padding
+   regrowth there could push the target away, while without one,
+   shrinking other branches only moves branch and target closer
+   (forward rel8 = old disp - shrink between them; backward
+   rel8 = old disp + save + shrink between them), so decisions
+   are monotone and a bounded number of rounds captures the
+   first- and second-order wins.  Anything unexpected fails into
+   the whole-unit as fallback, never a partial encode. *)
+let relax_text st resolve_alias =
+  if Sys.getenv_opt "SA_NO_REL8" = Some "1" then ()
+  else
+    match Hashtbl.find_opt st.sections ".text" with
+    | None -> ()
+    | Some sec ->
+        let aligns =
+          Array.of_list
+            (List.filter (fun a -> a.asec = ".text") (List.rev st.aligns))
+        in
+        Array.sort
+          (fun a b ->
+             if a.astart <> b.astart then compare a.astart b.astart
+             else compare a.aseq b.aseq)
+          aligns;
+        let na = Array.length aligns in
+        (* first index with aligns.(i).astart >= x *)
+        let align_lb x =
+          let lo = ref 0 and hi = ref na in
+          while !lo < !hi do
+            let mid = (!lo + !hi) / 2 in
+            if aligns.(mid).astart < x then lo := mid + 1 else hi := mid
+          done;
+          !lo
+        in
+        let zero_align_at x =
+          let i = align_lb x in
+          let rec go i =
+            i < na && aligns.(i).astart = x
+            && (aligns.(i).apad = 0 || go (i + 1))
+          in
+          go i
+        in
+        let align_between lo hi =
+          (* an alignment pad overlapping (lo, hi), or a zero-pad
+             alignment exactly at an endpoint (inserted padding
+             would move only one side) *)
+          if zero_align_at lo || zero_align_at hi then true
+          else begin
+            (* pads are disjoint and ordered, so ends increase;
+               the first pad ending after lo is the only candidate
+               that can overlap, later pads start even later *)
+            let i = align_lb (lo + 1) in
+            let cand =
+              if i > 0 && aligns.(i - 1).astart + aligns.(i - 1).apad > lo
+              then Some aligns.(i - 1)
+              else if i < na then Some aligns.(i)
+              else None
+            in
+            match cand with
+            | Some a -> a.astart < hi && a.astart + a.apad > lo
+            | None -> false
+          end
+        in
+        let cands = ref [] in
+        List.iter
+          (fun fx ->
+             if fx.fsec = ".text" && fx.fkind >= 1
+                && (fx.fkind >= 2 || is_local_label fx.flabel)
+             then
+               match resolve_alias fx.flabel with
+               | Some (".text", target) ->
+                   let old_len = if fx.fkind = 1 then 5 else 6 in
+                   if target >= fx.fstart + old_len || target <= fx.fstart
+                   then
+                     cands :=
+                       (fx, target, old_len - 2) :: !cands
+               | _ -> ())
+          st.fixups;
+        let cands = Array.of_list !cands in
+        Array.sort (fun (a, _, _) (b, _, _) -> compare a.fstart b.fstart)
+          cands;
+        let nb = Array.length cands in
+        if nb > 0 then begin
+          let starts = Array.map (fun (fx, _, _) -> fx.fstart) cands in
+          let start_lb x =
+            let lo = ref 0 and hi = ref nb in
+            while !lo < !hi do
+              let mid = (!lo + !hi) / 2 in
+              if starts.(mid) < x then lo := mid + 1 else hi := mid
+            done;
+            !lo
+          in
+          let blocked =
+            Array.map
+              (fun (fx, target, _) ->
+                 align_between (min fx.fstart target)
+                   (max fx.fstart target))
+              cands
+          in
+          let short = Array.make nb false in
+          let prefix = Array.make (nb + 1) 0 in
+          let rec rounds left =
+            if left > 0 then begin
+              for i = 0 to nb - 1 do
+                let (_, _, save) = cands.(i) in
+                prefix.(i + 1) <-
+                  prefix.(i) + (if short.(i) then save else 0)
+              done;
+              let changed = ref false in
+              for i = 0 to nb - 1 do
+                if not short.(i) && not blocked.(i) then begin
+                  let (fx, target, save) = cands.(i) in
+                  let old_len = save + 2 in
+                  let old_disp = target - (fx.fstart + old_len) in
+                  let between =
+                    if target >= fx.fstart + old_len then
+                      prefix.(start_lb target)
+                      - prefix.(start_lb (fx.fstart + 1))
+                    else
+                      prefix.(start_lb fx.fstart)
+                      - prefix.(start_lb target)
+                  in
+                  let rel8 =
+                    if target >= fx.fstart + old_len then
+                      old_disp - between
+                    else old_disp + save + between
+                  in
+                  if rel8 >= -128 && rel8 <= 127 then begin
+                    short.(i) <- true;
+                    changed := true
+                  end
+                end
+              done;
+              if !changed then rounds (left - 1)
+            end
+          in
+          rounds 4;
+          let nshort = ref 0 in
+          Array.iter (fun b -> if b then incr nshort) short;
+          if !nshort > 0 then begin
+            for i = 0 to nb - 1 do
+              if short.(i) then (let (fx, _, _) = cands.(i) in
+                                 fx.fshort <- true)
+            done;
+            (* compaction events: shrunk branches and alignment
+               pads, in offset order (align before branch at the
+               same offset, aligns in emission order) *)
+            let events = ref [] in
+            Array.iter
+              (fun a ->
+                 events :=
+                   (a.astart, a.apad, 0, a.aalign, a.aseq) :: !events)
+              aligns;
+            for i = 0 to nb - 1 do
+              if short.(i) then begin
+                let (fx, _, save) = cands.(i) in
+                let opcode =
+                  if fx.fkind = 1 then 0xeb else 0x70 + (fx.fkind - 2)
+                in
+                events :=
+                  (fx.fstart, save + 2, 1, opcode, 0) :: !events
+              end
+            done;
+            let events = Array.of_list !events in
+            Array.sort
+              (fun (s1, _, k1, _, q1) (s2, _, k2, _, q2) ->
+                 if s1 <> s2 then compare s1 s2
+                 else if k1 <> k2 then compare k1 k2
+                 else compare q1 q2)
+              events;
+            let ne = Array.length events in
+            let old = Buffer.contents sec.sbuf in
+            let old_len = String.length old in
+            let newbuf = Buffer.create old_len in
+            let enew_start = Array.make ne 0 in
+            let enew_len = Array.make ne 0 in
+            let pos = ref 0 in
+            for i = 0 to ne - 1 do
+              let (start, len, kind, arg, _) = events.(i) in
+              if start < !pos || start + len > old_len then
+                fail "internal: rel8 event overlap";
+              Buffer.add_substring newbuf old !pos (start - !pos);
+              enew_start.(i) <- Buffer.length newbuf;
+              if kind = 1 then begin
+                Buffer.add_char newbuf (Char.chr arg);
+                Buffer.add_char newbuf '\x00';
+                enew_len.(i) <- 2
+              end else begin
+                let pad =
+                  (arg - (Buffer.length newbuf mod arg)) mod arg
+                in
+                add_fill_char newbuf '\x90' pad;
+                enew_len.(i) <- pad
+              end;
+              pos := start + len
+            done;
+            Buffer.add_substring newbuf old !pos (old_len - !pos);
+            (* offset remap: delta from events ending at or before
+               x; inside a shrunk branch the rel field lands at
+               new_start+1; a label at a zero-pad alignment point
+               sits before or after the inserted pad by seq *)
+            let edelta_prefix = Array.make (ne + 1) 0 in
+            for i = 0 to ne - 1 do
+              let (_, len, _, _, _) = events.(i) in
+              edelta_prefix.(i + 1) <-
+                edelta_prefix.(i) + (enew_len.(i) - len)
+            done;
+            let map_offset ?label_seq x =
+              (* last event with start <= x *)
+              let lo = ref 0 and hi = ref ne in
+              while !lo < !hi do
+                let mid = (!lo + !hi) / 2 in
+                let (s, _, _, _, _) = events.(mid) in
+                if s <= x then lo := mid + 1 else hi := mid
+              done;
+              let i = !lo - 1 in
+              if i >= 0 then begin
+                let (s, len, kind, _, _) = events.(i) in
+                if x > s && x < s + len then
+                  if kind = 1 then enew_start.(i) + 1
+                  else enew_start.(i) + min (x - s) enew_len.(i)
+                else if x = s && len > 0 then begin
+                  match label_seq with
+                  | None -> enew_start.(i)
+                  | Some lseq ->
+                      let adj = ref 0 in
+                      let j = ref (i - 1) in
+                      while !j >= 0
+                            && (let (s, _, _, _, _) = events.(!j) in
+                                s = x) do
+                        let (_, len, kind, _, q) = events.(!j) in
+                        if kind = 0 && len = 0 && q > lseq then
+                          adj := !adj + enew_len.(!j);
+                        decr j
+                      done;
+                      enew_start.(i) - !adj
+                end
+                else begin
+                  (* events up to i end at or before x, except a
+                     zero-pad align starting at x counts only for
+                     labels defined after it *)
+                  let r = x + edelta_prefix.(i + 1) in
+                  match label_seq with
+                  | None -> r
+                  | Some lseq ->
+                      let adj = ref 0 in
+                      let j = ref i in
+                      while !j >= 0
+                            && (let (s, _, _, _, _) = events.(!j) in
+                                s = x) do
+                        let (_, len, kind, _, q) = events.(!j) in
+                        if kind = 0 && len = 0 && q > lseq then
+                          adj := !adj + enew_len.(!j);
+                        decr j
+                      done;
+                      r - !adj
+                end
+              end else x
+            in
+            let text_labels = ref [] in
+            Hashtbl.iter
+              (fun name (lsec, off) ->
+                 if lsec = ".text" then
+                   text_labels := (name, off) :: !text_labels)
+              st.labels;
+            List.iter
+              (fun (name, off) ->
+                 let lseq =
+                   match Hashtbl.find_opt st.label_seq name with
+                   | Some q -> q | None -> max_int
+                 in
+                 Hashtbl.replace st.labels name
+                   (".text", map_offset ~label_seq:lseq off))
+              !text_labels;
+            List.iter
+              (fun r ->
+                 if r.rsec = ".text" then r.roff <- map_offset r.roff)
+              st.relocs;
+            List.iter
+              (fun fx ->
+                 if fx.fsec = ".text" then begin
+                   fx.foff <- map_offset fx.foff;
+                   fx.fstart <- map_offset fx.fstart
+                 end)
+              st.fixups;
+            Buffer.clear sec.sbuf;
+            Buffer.add_buffer sec.sbuf newbuf
+          end
+        end
 
 let build_elf st =
   (* resolve aliases to (section, offset) or undefined.
@@ -1512,6 +1841,11 @@ let build_elf st =
   (* materialise the always-present sections before snapshotting *)
   List.iter (fun name -> ignore (get_section st name))
     [ ".text"; ".data"; ".bss" ];
+  relax_text st (resolve_alias []);
+  (* relaxation remapped label offsets; memoized resolutions
+     from before it (including relax_text's own candidate scan)
+     hold pre-relax offsets and must not be reused *)
+  Hashtbl.clear resolve_memo;
   (* Branch fixups -> direct patch or relocation.  Direct
      patches are only recorded here and applied to the output
      bytes after layout, so section payloads are copied exactly
@@ -1528,7 +1862,11 @@ let build_elf st =
        | Some (tsec, toff)
          when tsec = fx.fsec
               && (not fx.fplt || is_local_label fx.flabel) ->
-           patches := (fx.fsec, fx.foff, toff - (fx.foff + 4)) :: !patches
+           let width = if fx.fshort then 1 else 4 in
+           let rel = toff - (fx.foff + width) in
+           if fx.fshort && (rel < -128 || rel > 127) then
+             fail "internal: rel8 out of range %d" rel;
+           patches := (fx.fsec, fx.foff, rel, width) :: !patches
        | _ ->
            if is_local_label fx.flabel && target = None then
              fail "undefined local label %s" fx.flabel;
@@ -1918,10 +2256,13 @@ let build_elf st =
      not make final_names or are NOBITS had their patch land in
      a discarded snapshot before, so skip those here too *)
   List.iter
-    (fun (fsec, foff, rel) ->
+    (fun (fsec, foff, rel, width) ->
        match Hashtbl.find_opt sec_offsets fsec with
        | Some off when fst (section_props fsec) <> 8 ->
-           Bytes.set_int32_le out (off + foff) (Int32.of_int rel)
+           if width = 1 then
+             Bytes.set_int8 out (off + foff) rel
+           else
+             Bytes.set_int32_le out (off + foff) (Int32.of_int rel)
        | _ -> ())
     !patches;
   pad_to 8;
@@ -2036,7 +2377,8 @@ let new_state () =
     labels = Hashtbl.create 256; label_order = [];
     globals = Hashtbl.create 64; types = Hashtbl.create 64;
     aliases = Hashtbl.create 64; alias_order = [];
-    relocs = []; fixups = [];
+    relocs = []; fixups = []; aligns = [];
+    label_seq = Hashtbl.create 256; seq = 0;
     referenced = Hashtbl.create 64; ref_order = [];
     reject_bucket = None;
     rm_scratch = Bytes.create 32; rm_len = 0;

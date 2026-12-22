@@ -199,6 +199,54 @@ let () =
     (not (encodes (hdr ^ "    jxx f\n    ret\n"))
      && not (encodes (hdr ^ "    setxx al\n    ret\n"))
      && not (encodes (hdr ^ "    cmovxx rax, rcx\n    ret\n")));
+  (* rel8 relaxation: same-section jmp .L / jcc shrink, named
+     jmp and call keep rel32/PLT32, far branches stay rel32 *)
+  check "rel8 jmp forward"
+    (contains (encoded_bytes (hdr ^ "    jmp .Lx\n    ret\n.Lx:\n    ret\n"))
+       "\xeb\x01\xc3\xc3");
+  check "rel8 jne backward"
+    (contains
+       (encoded_bytes (hdr ^ ".Lx:\n    add rax, 1\n    jne .Lx\n    ret\n"))
+       "\x48\x83\xc0\x01\x75\xfa\xc3");
+  check "rel8 je to named same-section label"
+    (contains (encoded_bytes (hdr ^ "    je g\n    ret\ng:\n    ret\n"))
+       "\x74\x01\xc3\xc3");
+  check "named jmp stays rel32 PLT"
+    (contains (encoded_bytes (hdr ^ "    jmp ext\n    ret\n"))
+       "\xe9\x00\x00\x00\x00");
+  check "call .L stays rel32"
+    (contains (encoded_bytes (hdr ^ "    call .Lx\n    ret\n.Lx:\n    ret\n"))
+       "\xe8\x01\x00\x00\x00\xc3\xc3");
+  let nops n = String.concat "" (List.init n (fun _ -> "    nop\n")) in
+  check "far je stays rel32"
+    (contains
+       (encoded_bytes (hdr ^ "    je .Lx\n" ^ nops 200 ^ ".Lx:\n    ret\n"))
+       "\x0f\x84\xc8\x00\x00\x00");
+  check "rel8 boundary forward 127 shrinks, 128 stays"
+    (contains
+       (encoded_bytes (hdr ^ "    je .Lx\n" ^ nops 127 ^ ".Lx:\n    ret\n"))
+       "\x74\x7f"
+     && contains
+          (encoded_bytes (hdr ^ "    je .Lx\n" ^ nops 128 ^ ".Lx:\n    ret\n"))
+          "\x0f\x84\x80\x00\x00\x00");
+  (* second-order: outer je is 131 bytes out at rel32 sizes, but
+     40 inner short jmps shrink the gap into rel8 range *)
+  let inner =
+    String.concat ""
+      (List.init 40 (fun i ->
+         Printf.sprintf "    jmp .Li%d\n.Li%d:\n" i i))
+  in
+  check "rel8 second-order shrink"
+    (contains
+       (encoded_bytes
+          (hdr ^ "    je .Lx\n" ^ inner ^ nops 11 ^ ".Lx:\n    ret\n"))
+       "\x74");
+  (* SA_NO_REL8=1 restores rel32 encoding *)
+  Unix.putenv "SA_NO_REL8" "1";
+  check "SA_NO_REL8 disables relaxation"
+    (contains (encoded_bytes (hdr ^ "    jmp .Lx\n    ret\n.Lx:\n    ret\n"))
+       "\xe9\x01\x00\x00\x00\xc3\xc3");
+  Unix.putenv "SA_NO_REL8" "";
   if !failures > 0 then begin
     Printf.printf "%d failures\n%!" !failures;
     exit 1
