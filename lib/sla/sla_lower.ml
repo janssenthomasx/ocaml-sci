@@ -473,6 +473,25 @@ let relelems_helper_order : string list ref = ref []
 let move_helpers : (int, unit) Hashtbl.t = Hashtbl.create 16
 let move_helper_order : int list ref = ref []
 
+(* hark sla-size phase 3 (density): Vec buffer copies whose
+   element copy is a plain word copy (scalars, string / slice
+   ptr+len pairs, and the phase-2 grow move of aggregates) are
+   one SA [memcpy] instead of an inline per-element loop:
+   - vec_push grow (both ping-pong roots);
+   - vec_copy_into of a Vec of scalars / strings / slices.
+   Provenance (lib/release_prov.ml) is unchanged: the loops
+   already derived [ptr_add] slots from both buffers, which
+   escapes them exactly as [memcpy] does, and the old buffer is
+   still released through the fresh home load.
+   SLA_MEMCPY=0 disables (byte-identical to phase 2b output). *)
+let memcpy_on =
+  match Sys.getenv_opt "SLA_MEMCPY" with
+  | Some "0" -> false
+  | _ -> true
+let memcpy_elem_ok = function
+  | Prim _ | Slice_ty _ -> true
+  | _ -> false
+
 (* elem-type helper name -> element type, in registration order *)
 let vcopy_helpers : (string, ty) Hashtbl.t = Hashtbl.create 16
 let vcopy_helper_order : string list ref = ref []
@@ -7343,6 +7362,12 @@ and vec_copy_into_raw ctx span dst src elem =
   let idx = vec_root_add ctx dst dst_buf in
   Hashtbl.replace ctx.addr_canon dst_buf
     ("B(" ^ vec_canon ctx dst ^ ")");
+  if memcpy_on && memcpy_elem_ok elem then begin
+    move_count "vcopy_memcpy";
+    let nbytes = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = mul %s, %d" nbytes n stride);
+    emit ctx (Printf.sprintf "memcpy %s, %s, %s" dst_buf src_buf nbytes)
+  end else
   vec_copy_loop ctx span dst_buf src_buf n elem;
   let oldbuf = vec_load_buf ctx dst in
   let isnull = fresh_reg ctx in
@@ -8454,6 +8479,12 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
   in
   let grow_into root idx =
     emit ctx (Printf.sprintf "%s = alloc %s" root bytes);
+    if memcpy_on && (grow_move || memcpy_elem_ok elem) then begin
+      move_count "grow_memcpy";
+      let nbytes = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = mul %s, %d" nbytes len stride);
+      emit ctx (Printf.sprintf "memcpy %s, %s, %s" root oldbuf nbytes)
+    end else
     if grow_move then begin
       (* hark sla-size phase 2: the old buffer dies with the
          grow, so its elements move (word copy of len*stride
