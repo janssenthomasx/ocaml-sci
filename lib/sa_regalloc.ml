@@ -1638,6 +1638,17 @@ let peep_pass (a : line array) =
     | Ins { op = "mov"; ops = [| r; "0" |]; _ } when low32 r <> None && flags_dead labels a i ->
         let r32 = Option.get (low32 r) in
         out.(i) <- mk "xor" [| r32; r32 |]
+    | Ins { op = "mov"; ops = [| r; k |]; _ }
+      when Sys.getenv_opt "SA_IMM32_ZX" <> Some "0" && is_full64 r && low32 r <> None
+           && String.length k > 0 && k.[0] >= '1' && k.[0] <= '9'
+           && String.for_all (fun c -> c >= '0' && c <= '9') k
+           && (match Int64.of_string_opt k with
+               | Some v -> Int64.compare v 0L > 0 && Int64.compare v 0xFFFFFFFFL <= 0
+               | None -> false) ->
+        (* hark sla-size r20m SA_IMM32_ZX: a 64-bit register load of
+           1..0xFFFFFFFF is the same value through the 32-bit form,
+           which zero-extends (5/6 bytes instead of 7 or 10) *)
+        out.(i) <- mk "mov" [| Option.get (low32 r); k |]
     | Ins { op = ("add" | "sub"); ops = [| r; "0" |]; _ } when reg_of r <> None && flags_dead labels a i ->
         drop.(i) <- true
     | Ins { op = "and"; ops = [| r; k |]; _ } when i > 0 && reg_of r <> None ->
