@@ -28,12 +28,13 @@
    candidate slots; their address is never taken.  Every instruction
    the pass does not model kills all forwarding facts and reads every
    register; unknown jump targets read every slot and register.
-   Default off; SA_REGALLOC=1 turns it on. *)
+   Default on (after the r22 equivalence runs); SA_REGALLOC=0 turns
+   it off. *)
 
 let enabled () =
   match Sys.getenv_opt "SA_REGALLOC" with
-  | Some "1" -> true
-  | _ -> false
+  | Some "0" -> false
+  | _ -> true
 
 (* stack_alloc areas of the function being emitted: (off, size) means
    bytes [rbp-off, rbp-off+size).  Set by Emit_asm.emit_function. *)
