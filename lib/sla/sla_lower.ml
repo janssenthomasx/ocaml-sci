@@ -488,6 +488,11 @@ let memcpy_on =
   match Sys.getenv_opt "SLA_MEMCPY" with
   | Some "0" -> false
   | _ -> true
+let vgrow_on =
+  match Sys.getenv_opt "SLA_VGROW" with
+  | Some "0" -> false
+  | _ -> true
+let vgrow_used = ref false
 let memcpy_elem_ok = function
   | Prim _ | Slice_ty _ -> true
   | _ -> false
@@ -8435,6 +8440,27 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
   emit_terminator ctx
     (Printf.sprintf "br %s -> %s, %s" full l_grow l_store);
   emit_label ctx l_grow;
+  let word_grow =
+    memcpy_on
+    && (memcpy_elem_ok elem
+        || (move_on
+            && (match elem with
+                | Struct_ty _ | Enum_ty _ | Vec_ty _ -> stride mod 8 = 0
+                | _ -> false)))
+  in
+  if vgrow_on && word_grow then begin
+    (* hark sla-size phase 3b: the whole word-copy grow is one
+       call to the shared [__sla_vgrow] (same capacity rule,
+       alloc, memcpy, release of the old buffer through a
+       fresh home load, stores).  The inline grow's release
+       of the old buffer is not a real free on the ASM route
+       (checked: no free call in any inline grow block), so
+       no free is lost there. *)
+    move_count "vgrow_call";
+    vgrow_used := true;
+    emit ctx (Printf.sprintf "call @__sla_vgrow(%s, %d)" home stride);
+    emit_terminator ctx (Printf.sprintf "jmp %s" l_store)
+  end else begin
   let newcap = fresh_reg ctx in
   emit ctx (Printf.sprintf "%s = 4 as u64" newcap);
   let cap0 = fresh_reg ctx in
@@ -8585,6 +8611,7 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
     emit_terminator ctx (Printf.sprintf "jmp %s" l_grow_a);
     emit_label ctx l_grow_a;
     grow_into root_a idx_a
+  end;
   end;
   emit_label ctx l_store;
   let buf = vec_load_buf ctx home in
@@ -18614,6 +18641,7 @@ let lower_program (prog : program) : string =
        emit_terminator ctx "return";
        Buffer.add_char ctx.out '\n')
     !move_helper_order;
+  if !vgrow_used then Buffer.add_string ctx.out "@__sla_vgrow(sla_vg_h: ptr, sla_vg_stride: u64) -> void:\nL_ENTRY:\n    sla_vg_len = load sla_vg_h+8 as u64\n    sla_vg_cap = load sla_vg_h+16 as u64\n    sla_vg_nc = 4 as u64\n    sla_vg_z = eq sla_vg_cap, 0\n    br sla_vg_z -> L_VG_DONE, L_VG_DBL\nL_VG_DBL:\n    sla_vg_nc = mul sla_vg_cap, 2\n    jmp L_VG_DONE\nL_VG_DONE:\n    sla_vg_bytes = mul sla_vg_nc, sla_vg_stride\n    sla_vg_nb = alloc sla_vg_bytes\n    sla_vg_old = load sla_vg_h+0 as ptr\n    sla_vg_n = mul sla_vg_len, sla_vg_stride\n    memcpy sla_vg_nb, sla_vg_old, sla_vg_n\n    sla_vg_fr = load sla_vg_h+0 as ptr\n    !sla_vg_fr\n    store sla_vg_h+0, sla_vg_nb as ptr\n    store sla_vg_h+16, sla_vg_nc as u64\n    store sla_vg_h+24, 0 as u64\n    return\n\n";
   (* Unit 21 S4b-3: emit the generated deep-release helpers
      for recursive aggregate types, mirroring the copy
      helpers: each body is the same field-wise release the
