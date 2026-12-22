@@ -493,6 +493,24 @@ let vgrow_on =
   | Some "0" -> false
   | _ -> true
 let vgrow_used = ref false
+(* hark sla-size r20m: Vec index / push outlining.  A bounds-checked
+   element address becomes one call to the shared __sla_vidx<code>
+   (code = the miss panic: 32 reads, 87 writes), and a push whose grow
+   already goes through __sla_vgrow becomes one call to __sla_vpush
+   (grow if full, return the new slot address, length + 1); the element
+   store follows the call.  The callers' miss blocks become unreachable
+   (no branch targets them) and the backend drops them.
+   SLA_VEC_OUTLINE=0 restores the inline sequences. *)
+let vec_outline_on =
+  match Sys.getenv_opt "SLA_VEC_OUTLINE" with
+  | Some "0" -> false
+  | _ -> true
+(* (code, stride) / stride pairs in first-use order; the stride is
+   baked into each helper (one fewer argument per call site) *)
+let vidx_used : (int * int, unit) Hashtbl.t = Hashtbl.create 8
+let vidx_order = ref []
+let vpush_used : (int, unit) Hashtbl.t = Hashtbl.create 8
+let vpush_order = ref []
 let memcpy_elem_ok = function
   | Prim _ | Slice_ty _ -> true
   | _ -> false
@@ -8135,7 +8153,7 @@ and lower_vec_value ctx env ?expected (e : expr) : string * ty =
    against the runtime length and branches to the hit body
    (element pointer returned) or [l_miss]; the caller emits
    the miss body (panic 32 for reads, 87 for writes). *)
-and vec_index_addr ctx env home elem (idx : expr) =
+and vec_index_addr ?(code = 32) ctx env home elem (idx : expr) =
   let stride = vec_elem_stride ctx idx.espan elem in
   let (oix, tix) =
     lower_expr ctx env ~expected:(Some (Prim Sa_types.I64)) idx
@@ -8150,6 +8168,19 @@ and vec_index_addr ctx env home elem (idx : expr) =
           Sa_types.I64
     | _ -> ensure_reg ctx oix Sa_types.I64
   in
+  if vec_outline_on then begin
+    if not (Hashtbl.mem vidx_used (code, stride)) then begin
+      Hashtbl.replace vidx_used (code, stride) ();
+      vidx_order := (code, stride) :: !vidx_order
+    end;
+    let ptr = fresh_reg ctx in
+    emit ctx
+      (Printf.sprintf "%s = call @__sla_vidx%d_%d(%s, %s)" ptr code stride home
+         (operand_text ix));
+    Hashtbl.replace ctx.addr_canon ptr
+      ("B(" ^ vec_canon ctx home ^ ")+dyn");
+    (ptr, fresh_label ctx "VIDX_MISS")
+  end else
   let len = vec_load_len ctx home in
   let inb = fresh_reg ctx in
   emit ctx
@@ -8431,6 +8462,26 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
     | Ty_var _ | Generic_ty _ -> err arg.espan "internal: generic type was not monomorphized"
   in
   (* Grow if full: new capacity is max(4, 2*cap). *)
+  let word_grow0 =
+    memcpy_on
+    && (memcpy_elem_ok elem
+        || (move_on
+            && (match elem with
+                | Struct_ty _ | Enum_ty _ | Vec_ty _ -> stride mod 8 = 0
+                | _ -> false)))
+  in
+  if vec_outline_on && vgrow_on && word_grow0 then begin
+    move_count "vpush_call";
+    vgrow_used := true;
+    if not (Hashtbl.mem vpush_used stride) then begin
+      Hashtbl.replace vpush_used stride ();
+      vpush_order := stride :: !vpush_order
+    end;
+    let addr = fresh_reg ctx in
+    emit ctx (Printf.sprintf "%s = call @__sla_vpush_%d(%s)" addr stride home);
+    store_materialised addr;
+    (Imm "0", Prim Sa_types.Void)
+  end else
   let len = vec_load_len ctx home in
   let cap = vec_load_cap ctx home in
   let full = fresh_reg ctx in
@@ -15644,7 +15695,7 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
                             lower_vec_value ctx env target
                           in
                           let (ptr, l_miss) =
-                            vec_index_addr ctx env home elem idx
+                            vec_index_addr ~code:87 ctx env home elem idx
                           in
                           (addr_of ctx ptr off, fty, Some l_miss)
                       | Some (Array_ty _) ->
@@ -15698,7 +15749,7 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
       (match static_ty ctx env target with
        | Some (Vec_ty elem) ->
            let (home, _e) = lower_vec_value ctx env target in
-           let (ptr, l_miss) = vec_index_addr ctx env home elem idx in
+           let (ptr, l_miss) = vec_index_addr ~code:87 ctx env home elem idx in
            (ptr, elem, Some l_miss)
        | Some (Slice_ty elem) ->
            (* A slice element write bounds-checks as a write
@@ -18641,6 +18692,16 @@ let lower_program (prog : program) : string =
        emit_terminator ctx "return";
        Buffer.add_char ctx.out '\n')
     !move_helper_order;
+  List.iter
+    (fun st ->
+       Buffer.add_string ctx.out
+         (Printf.sprintf "@__sla_vpush_%d(sla_vp_h: ptr) -> ptr:\nL_ENTRY:\n    sla_vp_len = load sla_vp_h+8 as u64\n    sla_vp_cap = load sla_vp_h+16 as u64\n    sla_vp_full = eq sla_vp_len, sla_vp_cap\n    br sla_vp_full -> L_VP_GROW, L_VP_STORE\nL_VP_GROW:\n    call @__sla_vgrow(sla_vp_h, %d)\n    jmp L_VP_STORE\nL_VP_STORE:\n    sla_vp_buf = load sla_vp_h+0 as ptr\n    sla_vp_off = mul sla_vp_len, %d\n    sla_vp_p = ptr_add sla_vp_buf, sla_vp_off\n    sla_vp_nl = add sla_vp_len, 1\n    store sla_vp_h+8, sla_vp_nl as u64\n    return sla_vp_p\n\n" st st st))
+    (List.rev !vpush_order);
+  List.iter
+    (fun (code, st) ->
+       Buffer.add_string ctx.out
+         (Printf.sprintf "@__sla_vidx%d_%d(sla_vi_h: ptr, sla_vi_ix: i64) -> ptr:\nL_ENTRY:\n    sla_vi_len = load sla_vi_h+8 as u64\n    sla_vi_in = ult sla_vi_ix, sla_vi_len\n    br sla_vi_in -> L_VI_HIT, L_VI_MISS\nL_VI_HIT:\n    sla_vi_buf = load sla_vi_h+0 as ptr\n    sla_vi_off = mul sla_vi_ix, %d\n    sla_vi_p = ptr_add sla_vi_buf, sla_vi_off\n    return sla_vi_p\nL_VI_MISS:\n    panic(%d)\n\n" code st st code))
+    (List.rev !vidx_order);
   if !vgrow_used then Buffer.add_string ctx.out "@__sla_vgrow(sla_vg_h: ptr, sla_vg_stride: u64) -> void:\nL_ENTRY:\n    sla_vg_len = load sla_vg_h+8 as u64\n    sla_vg_cap = load sla_vg_h+16 as u64\n    sla_vg_nc = 4 as u64\n    sla_vg_z = eq sla_vg_cap, 0\n    br sla_vg_z -> L_VG_DONE, L_VG_DBL\nL_VG_DBL:\n    sla_vg_nc = mul sla_vg_cap, 2\n    jmp L_VG_DONE\nL_VG_DONE:\n    sla_vg_bytes = mul sla_vg_nc, sla_vg_stride\n    sla_vg_nb = alloc sla_vg_bytes\n    sla_vg_old = load sla_vg_h+0 as ptr\n    sla_vg_n = mul sla_vg_len, sla_vg_stride\n    memcpy sla_vg_nb, sla_vg_old, sla_vg_n\n    sla_vg_fr = load sla_vg_h+0 as ptr\n    !sla_vg_fr\n    store sla_vg_h+0, sla_vg_nb as ptr\n    store sla_vg_h+16, sla_vg_nc as u64\n    store sla_vg_h+24, 0 as u64\n    return\n\n";
   (* Unit 21 S4b-3: emit the generated deep-release helpers
      for recursive aggregate types, mirroring the copy
