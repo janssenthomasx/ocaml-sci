@@ -1838,6 +1838,8 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
          Hashtbl.replace stack_area_off dst (!next_slot, sz))
       stack_areas
   end;
+  Sa_regalloc.areas :=
+    Hashtbl.fold (fun _ v acc -> v :: acc) stack_area_off [];
   let frame_size =
     let raw = !next_slot in
     max 16 (((raw + 15) / 16) * 16)
@@ -139445,6 +139447,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
      (komodo ships with it set: the per-function getenv was the
      whole constprop cost there) *)
   let constprop = Constprop_asm.enabled () in
+  let regalloc = Sa_regalloc.enabled () in
   let alloc_inline =
     match Sys.getenv_opt "SA_NO_ALLOC_INLINE" with
     | None | Some "0" -> true
@@ -139672,7 +139675,15 @@ sa_memmove_rcx:
            end else if fsec then
              e (Printf.sprintf
                   "    .pushsection .text.%s,\"ax\",@progbits" (fn_label fsig));
+           let ra_start = Buffer.length buf in
+           Sa_regalloc.areas := [];
            emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~modify_inline ~pure_callees m fsig texts buf;
+           if regalloc then begin
+             (* hark sla-size: SA_REGALLOC=1 post-emission pass *)
+             let txt = Buffer.sub buf ra_start (Buffer.length buf - ra_start) in
+             Buffer.truncate buf ra_start;
+             Buffer.add_string buf (Sa_regalloc.optimize txt)
+           end;
            if mode = Object && fsig.fkind <> Test_func then begin
              (* bare-name alias: extern call sites use the bare name,
                 definitions are sa_f_<name> (komodo 63146 point 3);
