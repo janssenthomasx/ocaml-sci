@@ -1117,6 +1117,172 @@ let dead_pass (a : line array) =
    epilogues), [rbp-N] equals [rsp+(F-N)] for F = the prologue's
    sub rsp, F.  An operand with N > 128 (disp32 from rbp) and F-N <= 127
    (disp8 from rsp) is two bytes shorter rsp-relative. *)
+(* hark sla-size r20m SA_REMAT (default on with SA_CS_PRESERVE; =0 off):
+   a slot whose only write is [mov [rbp-s], R] right after
+   [lea R, [rbp-A]] holds the frame-constant rbp-A wherever it is
+   read (rbp never changes in the body), so the store goes and every
+   [mov X, [rbp-s]] becomes [lea X, [rbp-A]] -- only when the
+   estimated encoding (rsp-relative disp8 after rsp_pass) is not
+   larger.  Any other reference to the slot (other width, other
+   instruction, overlapping offset, a second write) keeps it. *)
+let remat_pass cand (a : line array) =
+  if Sys.getenv_opt "SA_REMAT" = Some "0" then a else
+  let n = Array.length a in
+  let fsz =
+    let r = ref None in
+    (try for i = 0 to min (n - 1) 12 do
+         match a.(i) with
+         | Ins { op = "sub"; ops = [| "rsp"; f |]; _ } -> r := int_of_string_opt f; raise Exit
+         | _ -> () done with Exit -> ());
+    !r in
+  let enc off =
+    if off <= 128 then 4
+    else match fsz with Some f when f - off >= 0 && f - off <= 127 -> 5 | _ -> 7 in
+  let lea_exact o =
+    if starts "[rbp-" o && o.[String.length o - 1] = ']' then slot_in o else None in
+  let refs : (int, (int * int) list ref * int list ref * bool ref) Hashtbl.t = Hashtbl.create 64 in
+  let get s = match Hashtbl.find_opt refs s with
+    | Some r -> r
+    | None -> let r = (ref [], ref [], ref false) in Hashtbl.replace refs s r; r in
+  let all_offs = Hashtbl.create 64 in
+  let store_at = Array.make n (-1) and store_val = Array.make n (-1) in
+  Array.iteri
+    (fun i l -> match l with
+       | Ins { op; ops; _ } ->
+           Array.iteri
+             (fun k o ->
+                match slot_in o with
+                | None -> ()
+                | Some s ->
+                    Hashtbl.replace all_offs s ();
+                    let (st, ld, ot) = get s in
+                    if op = "mov" && Array.length ops = 2 && k = 0
+                       && slot_exact o = Some s && is_full64 ops.(1) && i > 0 then begin
+                      match a.(i - 1) with
+                      | Ins { op = "lea"; ops = [| r; src |]; _ } when r = ops.(1) ->
+                          (match lea_exact src with
+                           | Some ar when ar <> s ->
+                               st := (i, ar) :: !st; store_at.(i) <- s; store_val.(i) <- ar
+                           | _ -> ot := true)
+                      | _ -> ot := true
+                    end
+                    else if op = "mov" && Array.length ops = 2 && k = 1
+                            && slot_exact o = Some s && is_full64 ops.(0) then
+                      ld := i :: !ld
+                    else ot := true)
+             ops
+       | _ -> ())
+    a;
+  let slots =
+    Hashtbl.fold
+      (fun s (st, ld, ot) acc ->
+         if !st <> [] && !ld <> [] && not !ot && cand s
+            && not (Hashtbl.fold (fun s' () acc -> acc || (s' <> s && s' > s - 8 && s' < s + 8)) all_offs false)
+         then s :: acc else acc)
+      refs [] in
+  if slots = [] || n * List.length slots > 4_000_000 then a else
+  let labels = label_index a in
+  let kinds = Array.map (fun l -> let (_, _, k) = reg_rw labels l in k) a in
+  let ok_cfg =
+    Array.for_all
+      (fun k -> match k with
+         | K_jmp l | K_jcc l -> Hashtbl.mem labels l
+         | _ -> true) kinds
+    && Array.for_all
+         (fun l -> match l with
+            | Ins { op; ops; _ } ->
+                not (op.[0] = 'j' && Array.length ops = 1
+                     && not (Hashtbl.mem labels ops.(0)))
+            | _ -> true) a in
+  if not ok_cfg then a else
+  let del = Hashtbl.create 16 and rew = Hashtbl.create 64 in
+  let inn = Array.make n (-1) in
+  let meet x y = if x = -1 then y else if y = -1 then x else if x = y then x else -2 in
+  List.iter
+    (fun s ->
+       Array.fill inn 0 n (-1);
+       let changed = ref true in
+       while !changed do
+         changed := false;
+         for i = 0 to n - 1 do
+           let out = if store_at.(i) = s then store_val.(i) else inn.(i) in
+           List.iter
+             (fun j ->
+                let m = meet inn.(j) out in
+                if m <> inn.(j) then (inn.(j) <- m; changed := true))
+             (succs labels kinds i n)
+         done
+       done;
+       let (st, ld, _) = Hashtbl.find refs s in
+       let good = List.filter (fun li -> inn.(li) >= 0) !ld in
+       let all = List.length good = List.length !ld in
+       let delta =
+         List.fold_left (fun acc li -> acc + enc inn.(li) - enc s) 0 good
+         - (if all then List.length !st * enc s else 0) in
+       if delta < 0 then begin
+         if all then List.iter (fun (si, _) -> Hashtbl.replace del si ()) !st;
+         List.iter (fun li -> Hashtbl.replace rew li inn.(li)) good
+       end)
+    slots;
+  if Hashtbl.length rew = 0 then a else begin
+    let out = ref [] in
+    Array.iteri
+      (fun i l ->
+         if Hashtbl.mem del i then ()
+         else match Hashtbl.find_opt rew i, l with
+           | Some ar, Ins { ops; _ } ->
+               out := mk "lea" [| ops.(0); Printf.sprintf "[rbp-%d]" ar |] :: !out
+           | _ -> out := l :: !out)
+      a;
+    Array.of_list (List.rev !out)
+  end
+
+(* hark sla-size r20m SA_NOFRAME (default on with SA_CS_PRESERVE; =0 off):
+   a body that, after every other pass, names neither rbp nor rsp
+   outside its standard frame needs no frame pointer and no frame:
+   [mov rbp, rsp] and [sub rsp, F] go and each [leave] becomes
+   [pop rbp].  [push rbp] stays, so the stack alignment at every
+   call is unchanged. *)
+let noframe_pass (a : line array) =
+  if Sys.getenv_opt "SA_NOFRAME" = Some "0" then a else
+  let n = Array.length a in
+  let mov_i = ref (-1) and sub_i = ref (-1) and ok = ref true and seen_push = ref false in
+  Array.iteri
+    (fun i l -> match l with
+       | Ins { op = "push"; ops = [| "rbp" |]; _ } ->
+           if !seen_push then ok := false else seen_push := true
+       | Ins { op = "mov"; ops = [| "rbp"; "rsp" |]; _ } ->
+           if !mov_i >= 0 then ok := false else mov_i := i
+       | Ins { op = "sub"; ops = [| "rsp"; f |]; _ }
+         when !mov_i >= 0 && !sub_i < 0 && i = !mov_i + 1 && int_of_string_opt f <> None ->
+           sub_i := i
+       | Ins { op = "leave"; ops = [||]; _ } -> ()
+       | Ins { op = ("push" | "pop"); ops = [| r |]; _ } when r <> "rbp" && r <> "rsp"
+                                                         && not (String.contains r '[') -> ()
+       | Ins { op = "pop"; ops = [| "rbp" |]; _ } -> ok := false
+       | Ins { op; ops; _ } ->
+           if op = "enter" || op = "pushf" || op = "popf" || op = "pushfq" || op = "popfq"
+           || op = "push" || op = "pop"
+           || Array.exists (fun o -> regs_of o land (bit f_rbp lor bit f_rsp) <> 0) ops
+           then ok := false
+       | Raw r ->
+           let t = trim r in
+           if t <> "" && t.[0] <> '.' && t.[0] <> '#' then ok := false
+       | Lab _ -> ())
+    a;
+  if not !ok || !mov_i < 0 || not !seen_push || n = 0 then a
+  else begin
+    let out = ref [] in
+    Array.iteri
+      (fun i l ->
+         if i = !mov_i || i = !sub_i then ()
+         else match l with
+           | Ins { op = "leave"; ops = [||]; _ } -> out := mk "pop" [| "rbp" |] :: !out
+           | _ -> out := l :: !out)
+      a;
+    Array.of_list (List.rev !out)
+  end
+
 let rsp_pass (a : line array) =
   if Sys.getenv_opt "SA_RSP_FRAME" = Some "0" then a else
   match frame_info a with
@@ -1244,11 +1410,14 @@ let optimize (text : string) : string =
     a := retarget_pass !a
   done;
   if cs_preserve_all then begin
+    a := remat_pass cand !a;
     a := dse_pass cand (fwd_pass cand !a);
     a := reg_pass !a;
+    if Sys.getenv_opt "SA_REMAT" <> Some "0" then a := retarget_pass !a;
     a := frame_pass !a;
     a := dead_pass !a;
     a := peep_pass !a;
+    a := noframe_pass !a;
     a := rsp_pass !a
   end;
   let b = Buffer.create (String.length text) in
