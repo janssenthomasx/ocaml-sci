@@ -1437,6 +1437,176 @@ let inst_reads_writes inst =
    | Native _ -> ());
   (!reads, !writes)
 
+(* hark sla-size r20m SA_ZERO_ELIDE: stack_alloc zero-init elision.
+   A stack area is zeroed on every execution of its stack_alloc.  A
+   word of it need not be zeroed when, on every path from the
+   stack_alloc, the word is written before anything can observe the
+   area: a load of a byte not yet written, the pointer escaping
+   (passed anywhere but as first argument of a callee with a known
+   out-coverage, copied, offset, compared, returned), or (for a
+   callee) the function returning.  Calls that do not name the
+   pointer cannot touch the area: its address has not escaped.
+   [out_cov] holds, per function of this module whose first
+   parameter is a pointer, the bytes of *param0 that function
+   writes before observing them (same analysis, return observes);
+   filled by a fixpoint before any function is emitted.
+   SA_ZERO_ELIDE=0 keeps every zero store. *)
+let zero_elide_on = Sys.getenv_opt "SA_ZERO_ELIDE" <> Some "0"
+let out_cov : (string, Bytes.t) Hashtbl.t = Hashtbl.create 64
+exception Cov_abort
+
+let cov_store_width = function
+  | I1 | I8 | U8 -> 1 | I16 | U16 -> 2 | I32 | U32 | F32 -> 4 | _ -> 8
+
+let cov_labels insts lo hi =
+  let t = Hashtbl.create 64 in
+  for i = lo to hi - 1 do
+    match insts.(i).body with
+    | Label l -> if Hashtbl.mem t l then raise Cov_abort else Hashtbl.replace t l i
+    | _ -> ()
+  done;
+  t
+
+(* bytes [0,cap) of *p covered before any observation, on every path
+   starting at [start] with nothing covered *)
+let cov_analysis ~callee_mode ~labels insts _lo hi start p cap budget =
+  let res = Bytes.make cap '\001' in
+  let observe s =
+    for b = 0 to cap - 1 do
+      if Bytes.unsafe_get s b = '\000' then Bytes.unsafe_set res b '\000'
+    done in
+  let cover s off w =
+    let lo_b = max 0 off and hi_b = min cap (off + w) in
+    for b = lo_b to hi_b - 1 do Bytes.unsafe_set s b '\001' done in
+  let covered s off w =
+    off >= 0 && off + w <= cap &&
+    (let ok = ref true in
+     for b = off to off + w - 1 do if Bytes.unsafe_get s b = '\000' then ok := false done;
+     !ok) in
+  let is_full s = not (Bytes.contains s '\000') in
+  let entry : (string, Bytes.t) Hashtbl.t = Hashtbl.create 16 in
+  let work = Queue.create () in
+  let steps = ref 0 in
+  let merge l s =
+    match Hashtbl.find_opt labels l with
+    | None -> raise Cov_abort
+    | Some idx ->
+        (match Hashtbl.find_opt entry l with
+         | None -> Hashtbl.replace entry l (Bytes.copy s); Queue.push (idx + 1, l) work
+         | Some old ->
+             let ch = ref false in
+             for b = 0 to cap - 1 do
+               if Bytes.unsafe_get old b = '\001' && Bytes.unsafe_get s b = '\000'
+               then (Bytes.unsafe_set old b '\000'; ch := true)
+             done;
+             if !ch then Queue.push (idx + 1, l) work)
+  in
+  let is_p = function Reg r -> r = p | _ -> false in
+  let rec run i s =
+    incr steps;
+    if !steps > budget then raise Cov_abort;
+    if is_full s then ()
+    else if i >= hi then (if callee_mode then observe s)
+    else begin
+      let inst = insts.(i) in
+      let (reads, writes) = inst_reads_writes inst in
+      let mentions = List.mem p reads and defines = List.mem p writes in
+      match inst.body with
+      | Label l -> merge l s
+      | Native _ | Va_op _ -> raise Cov_abort
+      | Alloc { dst; _ } when dst = p ->
+          if callee_mode then observe s
+      | Store { base; offset; value; ty = Some t; _ }
+        when base = p && not (is_p value) ->
+          cover s (Int64.to_int offset) (cov_store_width t); run (i + 1) s
+      | Load { dst; base; offset; ty; _ } when base = p && dst <> p ->
+          if not (covered s (Int64.to_int offset) (cov_store_width ty)) then observe s;
+          run (i + 1) s
+      | Call { func; args = a0 :: rest; dst }
+        when is_p a0.aval && not (List.exists (fun a -> is_p a.aval) rest)
+             && dst <> Some p ->
+          (match Hashtbl.find_opt out_cov func with
+           | Some c ->
+               let s' = Bytes.copy s in
+               for b = 0 to min cap (Bytes.length c) - 1 do
+                 if Bytes.unsafe_get c b = '\001' then Bytes.unsafe_set s' b '\001'
+               done;
+               observe s'; run (i + 1) s'
+           | None -> observe s)
+      | Memcpy { dst = Reg d; src; n = (Imm k | Imm_u k) }
+        when d = p && not (is_p src) && k >= 0L && k <= 1048576L ->
+          cover s 0 (Int64.to_int k); run (i + 1) s
+      | Memset { dst = Reg d; val_byte; n = (Imm k | Imm_u k) }
+        when d = p && not (is_p val_byte) && k >= 0L && k <= 1048576L ->
+          cover s 0 (Int64.to_int k); run (i + 1) s
+      | Jmp l -> if mentions then observe s; merge l s
+      | Br { then_label; else_label; _ } ->
+          if mentions then observe s;
+          merge then_label s; merge else_label s
+      | Br_null { null_label; notnull_label; _ } ->
+          if mentions then observe s;
+          merge null_label s; merge notnull_label s
+      | Return _ -> if callee_mode || mentions then observe s
+      | Early_return -> if callee_mode then observe s
+      | Try_op _ | Try_bare _ ->
+          if callee_mode || mentions then observe s;
+          if defines then () else run (i + 1) s
+      | Panic _ | Panic_msg _ -> if mentions then observe s
+      | _ -> if mentions || defines then observe s else run (i + 1) s
+    end
+  in
+  run start (Bytes.make cap '\000');
+  while not (Queue.is_empty work) do
+    let (idx, l) = Queue.pop work in
+    run idx (Bytes.copy (Hashtbl.find entry l))
+  done;
+  res
+
+let compute_out_cov (m : module_) =
+  Hashtbl.reset out_cov;
+  if zero_elide_on then begin
+    let count = Hashtbl.create 256 in
+    List.iter (fun fs -> Hashtbl.replace count fs.fname
+                  (1 + (try Hashtbl.find count fs.fname with Not_found -> 0))) m.sigs;
+    let cands =
+      List.filter
+        (fun fs ->
+           has_body fs && Hashtbl.find count fs.fname = 1 && not fs.is_variadic
+           && (match fs.params with p0 :: _ -> p0.pty = Ptr | [] -> false))
+        m.sigs in
+    let changed = ref true and rounds = ref 0 in
+    while !changed && !rounds < 6 do
+      changed := false; incr rounds;
+      List.iter
+        (fun fs ->
+           let (lo, hi) = func_range m fs in
+           let p = (List.hd fs.params).pname in
+           match
+             (try
+                let labels = cov_labels m.insts lo hi in
+                Some (cov_analysis ~callee_mode:true ~labels m.insts lo hi lo p 512 20000)
+              with Cov_abort -> None)
+           with
+           | Some c when Bytes.contains c '\001' ->
+               let old = Hashtbl.find_opt out_cov fs.fname in
+               (match old with
+                | Some o when Bytes.equal o c -> ()
+                | _ ->
+                    (* monotone: rounds only grow coverage *)
+                    (match old with
+                     | Some o ->
+                         for b = 0 to 511 do
+                           if Bytes.get o b = '\001' then Bytes.set c b '\001'
+                         done
+                     | None -> ());
+                    if (match old with Some o -> not (Bytes.equal o c) | None -> true) then begin
+                      Hashtbl.replace out_cov fs.fname c; changed := true
+                    end)
+           | _ -> ())
+        cands
+    done
+  end
+
 let scan_reload_hint ctx insts lo hi =
   let hint = Hashtbl.create 4 in
   if ctx.pins <> [] then begin
@@ -2320,6 +2490,7 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
       Buffer.add_char ctx.buf '\n'
     end
   in
+  let zlabels = lazy (try Some (cov_labels insts lo hi) with Cov_abort -> None) in
   let i = ref lo in
   while !i < hi do
     let inst = insts.(!i) in
@@ -2651,9 +2822,28 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
           | Some (off, _area_sz), (Imm n | Imm_u n)
             when n > 0L && n <= 1048576L ->
               let sz = ((Int64.to_int n + 15) / 16) * 16 in
+              (* SA_ZERO_ELIDE: words written before any observation *)
+              let skip =
+                if not zero_elide_on then None
+                else match Lazy.force zlabels with
+                  | None -> None
+                  | Some labels ->
+                      (try
+                         let c = cov_analysis ~callee_mode:false ~labels insts lo hi
+                             (!i + 1) dst sz 4000 in
+                         Some (Array.init (sz / 8) (fun k ->
+                             let ok = ref true in
+                             for b = k * 8 to k * 8 + 7 do
+                               if Bytes.get c b = '\000' then ok := false done;
+                             !ok))
+                       with Cov_abort -> None) in
+              let need k = match skip with None -> true | Some a -> not a.(k) in
+              let n_need = ref 0 in
+              for k = 0 to sz / 8 - 1 do if need k then incr n_need done;
               emit_imm_sfx ctx "    lea rax, [rbp" (-off) "]";
-              if sz <= 64 then
+              if sz <= 64 || (skip <> None && !n_need <= 8) then
                 for k = 0 to sz / 8 - 1 do
+                  if need k then
                   emit3 ctx "    mov qword ptr [rax"
                     (if k = 0 then "" else "+" ^ string_of_int (k * 8))
                     "], 0"
@@ -139615,6 +139805,7 @@ sa_memmove_rcx:
      Cross-unit object callees resolve external here and get
      no exemption.  One O(insts) pass plus reverse fixpoint. *)
   Hashtbl.reset const_alias;
+  if mode <> Runtime then compute_out_cov m;
   if mode = Object && Sys.getenv_opt "SA_CONST_COMDAT" <> Some "0" then
     List.iter
       (fun c ->
