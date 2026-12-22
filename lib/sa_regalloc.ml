@@ -1546,7 +1546,6 @@ let frame_sort_pass (a : line array) =
            and dy = float cnt.(y) /. float (max 8 (size y)) in
            if dx <> dy then compare dy dx else compare x y)
         (List.init no (fun k -> k)) in
-    let newhi = Array.make no (-1) in
     let modp x m = ((x mod m) + m) mod m in
     let place_up cur k =
       let (_, hi, _) = objs.(k) in
@@ -1560,24 +1559,41 @@ let frame_sort_pass (a : line array) =
       let h = ref cur in
       while modp !h m <> modp hi m do decr h done;
       !h in
-    let top = ref 0 and bot = ref f and botused = ref 0 in
-    let mid = ref [] in
-    List.iter
-      (fun k ->
-         if !top < 128 then begin
-           let h = place_up !top k in newhi.(k) <- h; top := h
-         end else if !botused + size k <= 128 then begin
-           let h = place_down !bot k in
-           newhi.(k) <- h; bot := h - size k; botused := f - !bot
-         end else mid := k :: !mid)
-      ord;
-    List.iter
-      (fun k -> let h = place_up !top k in newhi.(k) <- h; top := h)
-      (List.rev !mid);
-    if !top > !bot then raise Bail;
+    let layout fv =
+      let newhi = Array.make no (-1) in
+      let top = ref 0 and bot = ref fv and botused = ref 0 in
+      let mid = ref [] in
+      List.iter
+        (fun k ->
+           if !top < 128 then begin
+             let h = place_up !top k in newhi.(k) <- h; top := h
+           end else if !botused + size k <= 128 then begin
+             let h = place_down !bot k in
+             newhi.(k) <- h; bot := h - size k; botused := fv - !bot
+           end else mid := k :: !mid)
+        ord;
+      List.iter
+        (fun k -> let h = place_up !top k in newhi.(k) <- h; top := h)
+        (List.rev !mid);
+      if !top > !bot || Array.exists (fun h -> h > fv) newhi then None else Some newhi in
+    (* SA_FRAME_SHRINK (default on; =0 keeps F): smallest F' = F mod 16
+       that holds the re-placed objects *)
+    let total = Array.fold_left (fun acc (lo, hi, _) -> acc + (hi - lo)) 0 objs in
+    let fv0 =
+      if Sys.getenv_opt "SA_FRAME_SHRINK" = Some "0" then f
+      else begin
+        let x = ref (max 16 total) in
+        while modp !x 16 <> modp f 16 do incr x done;
+        min !x f
+      end in
+    let rec try_fv fv =
+      if fv >= f then (match layout f with Some nh -> (f, nh) | None -> raise Bail)
+      else match layout fv with Some nh -> (fv, nh) | None -> try_fv (fv + 16) in
+    let (fv, newhi) = try_fv fv0 in
+    let cheap_v nn = nn <= 128 || fv - nn <= 127 in
     let nn' (nn, o) = let (_, hi, _) = objs.(o) in nn - hi + newhi.(o) in
-    let after = List.length (List.filter (fun (_, _, nn, o) -> cheap (nn' (nn, o))) accs) in
-    if after <= before then raise Bail;
+    let after = List.length (List.filter (fun (_, _, nn, o) -> cheap_v (nn' (nn, o))) accs) in
+    if after < before || (after = before && fv = f) then raise Bail;
     let b = Array.copy a in
     let rw = Hashtbl.create 64 in
     List.iter (fun (i, k, nn, o) -> Hashtbl.replace rw (i, k) (nn, nn' (nn, o))) accs;
@@ -1598,6 +1614,7 @@ let frame_sort_pass (a : line array) =
              if !ch then b.(i) <- Ins { op; ops = nops; raw = None }
          | _ -> ())
       a;
+    if fv <> f then b.(p0 + np + 2) <- mk "sub" [| "rsp"; string_of_int fv |];
     b
   with Bail -> a
 

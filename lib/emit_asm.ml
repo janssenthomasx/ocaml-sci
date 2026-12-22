@@ -1652,6 +1652,11 @@ let scan_reload_hint ctx insts lo hi =
      *t, so the stack_alloc zeroing (now absent) was unobservable and
      d is fully written, as the move wrote it. *)
 let move_elide_on = Sys.getenv_opt "SA_MOVE_ELIDE" <> Some "0"
+let me_dbg = Sys.getenv_opt "SA_MOVE_ELIDE_DEBUG" = Some "1"
+let me_stats : (string, int) Hashtbl.t = Hashtbl.create 8
+let me_why k = if me_dbg then Hashtbl.replace me_stats k (1 + (try Hashtbl.find me_stats k with Not_found -> 0))
+let () = if me_dbg then at_exit (fun () ->
+    Hashtbl.iter (fun k v -> Printf.eprintf "move_elide %s %d\n" k v) me_stats)
 
 let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
   let n = hi - lo in
@@ -1712,8 +1717,21 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
          | Load { ty; _ } -> if ty = Ptr then `Other else `Int
          | Op { target_ty = Some Ptr; _ } -> `Other
          | Op _ -> `Int
+         | Alloc { stack = false; _ } -> `Local rt   (* fresh heap block *)
          | _ -> `Other)
       else `Other in
+    (* constant byte offset of r from its root *)
+    let rec off_of r depth =
+      if depth > 64 then None
+      else if single r then
+        match Hashtbl.find defbody r with
+        | Ptr_add { base; off = (Imm k | Imm_u k); _ } ->
+            Option.map (fun o -> o + Int64.to_int k) (off_of base (depth + 1))
+        | Ptr_add _ -> None
+        | Assign { src = Reg s; _ } -> off_of s (depth + 1)
+        | _ -> Some 0
+      else Some 0 in
+    let off_of r = off_of r 0 in
     let found = ref None in
     let j = ref !start in
     while !found = None && !j < n do
@@ -1727,6 +1745,7 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
                 let a0 = Hashtbl.find defidx t in
                 let ok = ref (a0 < !j) in
                 for k = a0 + 1 to !j - 1 do if !ok && barrier a.(k).body then ok := false done;
+                if not !ok then me_why "barrier";
                 (* replacement for the alloc *)
                 let repl =
                   if not !ok then None
@@ -1745,7 +1764,7 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
                     | _ -> None
                   end else None in
                 (match repl with
-                 | None -> ()
+                 | None -> if !ok then me_why "d_shape"
                  | Some (rbody, rootd, dskip) ->
                      let tset = Hashtbl.create 8 in
                      Hashtbl.replace tset t ();
@@ -1765,7 +1784,57 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
                                || List.exists (fun r -> Hashtbl.mem tset r) ws then good := false
                           end)
                        a;
-                     for k = a0 + 1 to !j - 1 do
+                     if not !good then me_why "t_outside";
+                     (* before the first write through t nothing of d is
+                        written yet and every byte of d is written later,
+                        so only [first write, move) must avoid pointers
+                        that could alias d (SA_MOVE_ELIDE_FW=0: from the
+                        alloc) *)
+                     let writes_t (ins : instruction) =
+                       let ints v = match v with Reg r -> Hashtbl.mem tset r | _ -> false in
+                       match ins.body with
+                       | Store { base; _ } | Atomic_store { base; _ } | Cmpxchg { base; _ }
+                       | Atomic_rmw { base; _ } -> Hashtbl.mem tset base
+                       | Call { args = x :: _; _ } | Call_indirect { args = x :: _; _ } -> ints x.aval
+                       | Memcpy { dst; _ } | Memset { dst; _ } | Memmove { dst; _ } -> ints dst
+                       | _ -> false in
+                     let fw =
+                       if Sys.getenv_opt "SA_MOVE_ELIDE_FW" = Some "0" then a0 + 1
+                       else begin
+                         let r = ref !j in
+                         for k = !j - 1 downto a0 + 1 do if writes_t a.(k) then r := k done;
+                         !r
+                       end in
+                     (* d's byte range inside its root (rooted-at-root
+                        accesses outside it are harmless) *)
+                     let drange =
+                       match rbody with
+                       | Ptr_add { base; off = (Imm k | Imm_u k); _ } ->
+                           Option.map (fun o -> (o + Int64.to_int k, o + Int64.to_int k + nb)) (off_of base)
+                       | Assign { src = Reg s; _ } ->
+                           if undef s then None
+                           else Option.map (fun o -> (o, o + nb)) (off_of s)
+                       | _ -> None in
+                     let disjoint_access (ins : instruction) r =
+                       match drange with
+                       | None -> false
+                       | Some (dlo, dhi) ->
+                           (match ins.body with
+                            | Load { base; offset; ty; dst; _ } when base = r && dst <> r ->
+                                (match off_of r with
+                                 | Some o -> let lo = o + Int64.to_int offset in
+                                     lo + cov_store_width ty <= dlo || lo >= dhi
+                                 | None -> false)
+                            | Store { base; offset; ty = Some t; value; _ }
+                              when base = r && value <> Reg r ->
+                                (match off_of r with
+                                 | Some o -> let lo = o + Int64.to_int offset in
+                                     lo + cov_store_width t <= dlo || lo >= dhi
+                                 | None -> false)
+                            | Ptr_add { base; _ } when base = r -> true
+                            | _ -> false) in
+                     let dlocal_ok = Sys.getenv_opt "SA_MOVE_ELIDE_DLOCAL" <> Some "0" in
+                     for k = fw to !j - 1 do
                        if !good && k <> dskip then begin
                          let (rs, ws) = inst_reads_writes a.(k) in
                          List.iter
@@ -1773,12 +1842,26 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
                               if not (Hashtbl.mem tset r) then
                                 match classify r with
                                 | `Int -> ()
-                                | `Local rt -> if rt = rootd then good := false
-                                | `Other -> good := false)
+                                | `Local rt ->
+                                    if rt = rootd && not (dlocal_ok && disjoint_access a.(k) r) then
+                                      (if !good then me_why "a_dlocal"; good := false)
+                                | `Other ->
+                                    if !good then me_why (if Hashtbl.mem pnames (root r) then "a_param"
+                                                          else if single (root r) then (match Hashtbl.find defbody (root r) with
+                                                              | Load _ -> "a_load" | Call _ | Call_indirect _ -> "a_call" | _ -> "a_otherdef")
+                                                          else "a_multidef");
+                                    good := false)
                            rs;
-                         List.iter (fun w -> if root w = rootd || w = d then good := false) ws
+                         List.iter
+                           (fun w ->
+                              let addr_only = dlocal_ok && drange <> None
+                                              && (match a.(k).body with Ptr_add _ -> true | _ -> false) in
+                              if w = d || (root w = rootd && not addr_only) then
+                                (if !good then me_why "a_dwrite"; good := false))
+                           ws
                        end
                      done;
+                     if not !good then me_why "alias_or_d";
                      if !good then begin
                        let cov =
                          try
@@ -1798,9 +1881,10 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
                                  a;
                                if !used then -1 else dskip
                              end in
-                           found := Some (a0, !j, dk, rbody)
-                       | _ -> ()
+                           me_why "ok"; found := Some (a0, !j, dk, rbody)
+                       | _ -> me_why "cov"
                      end)
+            | Some _ -> me_why "t_not_alloc"
             | _ -> ())
        | _ -> ());
       incr j
