@@ -9725,7 +9725,21 @@ and addr_of ctx home off =
     r
   end
 
+(* hark sla-size r20m SLA_COPY_MEMCPY_MIN (default 32; 0 = off): a byte
+   copy of at least that many bytes is one [memcpy dst, src, size]
+   instead of size/8 load/store pairs (the backend lowers it to a
+   shared runtime copy in --object builds).  Struct copies never
+   overlap their source. *)
+and copy_memcpy_min =
+  lazy (match Sys.getenv_opt "SLA_COPY_MEMCPY_MIN" with
+        | Some s -> (match int_of_string_opt s with Some n -> n | None -> 32)
+        | None -> 32)
+
 and copy_bytes ctx dst src size =
+  let mn = Lazy.force copy_memcpy_min in
+  if mn > 0 && size >= mn then
+    emit ctx (Printf.sprintf "memcpy %s, %s, %d" dst src size)
+  else
   let rec go off =
     if off + 8 <= size then begin
       let r = fresh_reg ctx in
