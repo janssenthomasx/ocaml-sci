@@ -390,8 +390,8 @@ let mark_depth = ref 0
    byte-identical). *)
 let copy_outline_min =
   match Sys.getenv_opt "SLA_COPY_OUTLINE_MIN" with
-  | Some v -> (try int_of_string (String.trim v) with _ -> 64)
-  | None -> 64
+  | Some v -> (try int_of_string (String.trim v) with _ -> 4)
+  | None -> 4  (* hark sla-size phase 4: 64 -> 4 (SLA_COPY_OUTLINE_MIN=64 restores) *)
 
 (* hark sla-size phase 2: last-use copy -> move.  A deep copy
    whose source is provably dead right after the copy is
@@ -430,8 +430,8 @@ let () =
    six word copies already outweigh the call sequence) *)
 let move_outline_bytes =
   match Sys.getenv_opt "SLA_MOVE_OUTLINE_BYTES" with
-  | Some v -> (try int_of_string (String.trim v) with _ -> 48)
-  | None -> 48
+  | Some v -> (try int_of_string (String.trim v) with _ -> 16)
+  | None -> 16  (* hark sla-size phase 4: 48 -> 16 (SLA_MOVE_OUTLINE_BYTES=48 restores) *)
 (* home register -> allocation sequence number (aggregate
    and Vec homes); the counter orders allocations so a home
    allocated while lowering an expression is recognisable *)
