@@ -139443,11 +139443,23 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
                  || pre "__sla_release_" || pre "__sla_reldup_"
                  || pre "__sla_move_" || pre "__sla_relelems_")
            in
+           (* hark sla-size: SA_FUNCTION_SECTIONS=1 (--object) puts
+              every other function in its own .text.<label> section
+              so the final link can drop unreferenced functions with
+              ld --gc-sections (the linker keeps exactly what a
+              relocation reaches from the entry).  Default off:
+              output unchanged. *)
+           let fsec =
+             (not comdat) && mode = Object && fsig.fkind <> Test_func
+             && Sys.getenv_opt "SA_FUNCTION_SECTIONS" = Some "1"
+           in
            if comdat then begin
              let l = fn_label fsig in
              e (Printf.sprintf
                   "    .pushsection .text.%s,\"axG\",@progbits,%s,comdat" l l)
-           end;
+           end else if fsec then
+             e (Printf.sprintf
+                  "    .pushsection .text.%s,\"ax\",@progbits" (fn_label fsig));
            emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~modify_inline ~pure_callees m fsig texts buf;
            if mode = Object && fsig.fkind <> Test_func then begin
              (* bare-name alias: extern call sites use the bare name,
@@ -139458,7 +139470,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
              e (Printf.sprintf "    .type %s, @function" bare);
              e (Printf.sprintf "    .set %s, %s" bare (fn_label fsig))
            end;
-           if comdat then e "    .popsection"
+           if comdat || fsec then e "    .popsection"
          end)
       m.sigs;
   if prof then pt_funcs := Unix.gettimeofday ();
