@@ -233,7 +233,7 @@ let reg_rw labels (l : line) =
   | Ins { op; ops; _ } ->
       let nops = Array.length ops in
       if op = "xorps" && nops = 2 && ops.(0) = "xmm15" && ops.(1) = "xmm15" then (0, 0, K_ok)
-      else if op = "movups" && nops = 2 && ops.(1) = "xmm15" && String.contains ops.(0) '[' then
+      else if (op = "movups" || op = "movq") && nops = 2 && ops.(1) = "xmm15" && String.contains ops.(0) '[' then
         (regs_of ops.(0), 0, K_ok)
       else if op = "call" then begin
         if cs_preserve_all && nops = 1 && not (starts ".L" ops.(0)) then
@@ -385,7 +385,31 @@ let zero_pass (a : line array) =
          done;
          let ks = List.rev !ks in
          let cnt = List.length ks in
-         if cnt >= 2 && ks = List.init cnt (fun k -> 8 * k) then begin
+         let contiguous = ks = List.init cnt (fun k -> 8 * k) in
+         (* SA_ZERO_ELIDE leaves non-contiguous zero words: pair
+            adjacent words into movups, singles into movq (6 bytes
+            instead of 8); SA_ZERO_PAIR=0 restores the contiguous-only
+            rewrite *)
+         let sparse = not contiguous && Sys.getenv_opt "SA_ZERO_PAIR" <> Some "0"
+                      && (cnt >= 2 || (cnt = 1 && xmm15_zero))
+                      && List.for_all (fun k -> k >= 0) ks
+                      && List.sort_uniq compare ks = ks in
+         if sparse then begin
+           out := a.(!i) :: !out;
+           if not xmm15_zero && (not !xz || Sys.getenv_opt "SA_REGALLOC_XZ" = Some "0") then
+             out := mk "xorps" [| "xmm15"; "xmm15" |] :: !out;
+           xz := true;
+           let mem k = if k = 0 then "[rax]" else Printf.sprintf "[rax+%d]" k in
+           let rec go = function
+             | k :: k2 :: rest when k2 = k + 8 ->
+                 out := mk "movups" [| mem k; "xmm15" |] :: !out; go rest
+             | k :: rest ->
+                 out := mk "movq" [| "qword ptr " ^ mem k; "xmm15" |] :: !out; go rest
+             | [] -> () in
+           go ks;
+           i := !j
+         end else
+         if cnt >= 2 && contiguous then begin
            out := a.(!i) :: !out;
            if not xmm15_zero && (not !xz || Sys.getenv_opt "SA_REGALLOC_XZ" = Some "0") then
              out := mk "xorps" [| "xmm15"; "xmm15" |] :: !out;
@@ -398,7 +422,9 @@ let zero_pass (a : line array) =
              k := !k + 16
            done;
            if !k < 8 * cnt then
-             out := mk "mov" [| Printf.sprintf "qword ptr [rax+%d]" !k; "0" |] :: !out;
+             out := (if Sys.getenv_opt "SA_ZERO_PAIR" <> Some "0"
+                     then mk "movq" [| Printf.sprintf "qword ptr [rax+%d]" !k; "xmm15" |]
+                     else mk "mov" [| Printf.sprintf "qword ptr [rax+%d]" !k; "0" |]) :: !out;
            i := !j
          end else begin track a.(!i); out := a.(!i) :: !out; incr i end
      | l -> track l; out := l :: !out; incr i)
@@ -1140,12 +1166,16 @@ let remat_pass cand (a : line array) =
     else match fsz with Some f when f - off >= 0 && f - off <= 127 -> 5 | _ -> 7 in
   let lea_exact o =
     if starts "[rbp-" o && o.[String.length o - 1] = ']' then slot_in o else None in
-  let refs : (int, (int * int) list ref * int list ref * bool ref) Hashtbl.t = Hashtbl.create 64 in
+  (* per slot: lea stores (i, A), kill stores, rewritable loads,
+     other reads, bad *)
+  let refs : (int, ((int * int) list ref * int list ref * int list ref * int list ref * bool ref)) Hashtbl.t =
+    Hashtbl.create 64 in
   let get s = match Hashtbl.find_opt refs s with
     | Some r -> r
-    | None -> let r = (ref [], ref [], ref false) in Hashtbl.replace refs s r; r in
+    | None -> let r = (ref [], ref [], ref [], ref [], ref false) in Hashtbl.replace refs s r; r in
   let all_offs = Hashtbl.create 64 in
-  let store_at = Array.make n (-1) and store_val = Array.make n (-1) in
+  (* kind per line for its slot: 1 lea store, 2 kill store *)
+  let skind = Array.make n 0 and sslot = Array.make n (-1) and sval = Array.make n (-1) in
   Array.iteri
     (fun i l -> match l with
        | Ins { op; ops; _ } ->
@@ -1155,28 +1185,39 @@ let remat_pass cand (a : line array) =
                 | None -> ()
                 | Some s ->
                     Hashtbl.replace all_offs s ();
-                    let (st, ld, ot) = get s in
-                    if op = "mov" && Array.length ops = 2 && k = 0
-                       && slot_exact o = Some s && is_full64 ops.(1) && i > 0 then begin
-                      match a.(i - 1) with
-                      | Ins { op = "lea"; ops = [| r; src |]; _ } when r = ops.(1) ->
-                          (match lea_exact src with
-                           | Some ar when ar <> s ->
-                               st := (i, ar) :: !st; store_at.(i) <- s; store_val.(i) <- ar
-                           | _ -> ot := true)
-                      | _ -> ot := true
+                    let (st, kl, ld, rd, bad) = get s in
+                    let nops = Array.length ops in
+                    if op = "mov" && nops = 2 && k = 0 && slot_exact o = Some s
+                       && (is_full64 ops.(1)
+                           || (starts "qword ptr" o && int_of_string_opt ops.(1) <> None)) then begin
+                      let lea_src =
+                        if i > 0 && is_full64 ops.(1) then
+                          match a.(i - 1) with
+                          | Ins { op = "lea"; ops = [| r; src |]; _ } when r = ops.(1) ->
+                              (match lea_exact src with Some ar when ar <> s -> Some ar | _ -> None)
+                          | _ -> None
+                        else None in
+                      sslot.(i) <- s;
+                      (match lea_src with
+                       | Some ar -> st := (i, ar) :: !st; skind.(i) <- 1; sval.(i) <- ar
+                       | None -> kl := i :: !kl; skind.(i) <- 2)
                     end
-                    else if op = "mov" && Array.length ops = 2 && k = 1
-                            && slot_exact o = Some s && is_full64 ops.(0) then
+                    else if op = "mov" && nops = 2 && k = 1 && slot_exact o = Some s
+                            && is_full64 ops.(0) then
                       ld := i :: !ld
-                    else ot := true)
+                    else if k = nops - 1 && nops = 2 && (op = "cmp" || op = "test")
+                            || (op = "mov" && nops = 2 && k = 1)
+                            || (op = "push" && nops = 1) then
+                      rd := i :: !rd
+                    else if op = "cmp" && nops = 2 && k = 0 then rd := i :: !rd
+                    else bad := true)
              ops
        | _ -> ())
     a;
   let slots =
     Hashtbl.fold
-      (fun s (st, ld, ot) acc ->
-         if !st <> [] && !ld <> [] && not !ot && cand s
+      (fun s (st, _, ld, _, bad) acc ->
+         if !st <> [] && !ld <> [] && not !bad && cand s && List.length !st <= 60
             && not (Hashtbl.fold (fun s' () acc -> acc || (s' <> s && s' > s - 8 && s' < s + 8)) all_offs false)
          then s :: acc else acc)
       refs [] in
@@ -1196,35 +1237,44 @@ let remat_pass cand (a : line array) =
             | _ -> true) a in
   if not ok_cfg then a else
   let del = Hashtbl.create 16 and rew = Hashtbl.create 64 in
-  let inn = Array.make n (-1) in
+  let inv = Array.make n (-1) and inm = Array.make n 0 in
   let meet x y = if x = -1 then y else if y = -1 then x else if x = y then x else -2 in
   List.iter
     (fun s ->
-       Array.fill inn 0 n (-1);
+       let (st, _, ld, rd, _) = Hashtbl.find refs s in
+       let ids = Hashtbl.create 8 in
+       List.iteri (fun k (si, _) -> Hashtbl.replace ids si k) !st;
+       Array.fill inv 0 n (-1); Array.fill inm 0 n 0;
        let changed = ref true in
        while !changed do
          changed := false;
          for i = 0 to n - 1 do
-           let out = if store_at.(i) = s then store_val.(i) else inn.(i) in
+           let (ov, om) =
+             if sslot.(i) = s then
+               (if skind.(i) = 1 then (sval.(i), 1 lsl Hashtbl.find ids i) else (-2, 0))
+             else (inv.(i), inm.(i)) in
            List.iter
              (fun j ->
-                let m = meet inn.(j) out in
-                if m <> inn.(j) then (inn.(j) <- m; changed := true))
+                let v = meet inv.(j) ov and m = inm.(j) lor om in
+                if v <> inv.(j) || m <> inm.(j) then
+                  (inv.(j) <- v; inm.(j) <- m; changed := true))
              (succs labels kinds i n)
          done
        done;
-       let (st, ld, _) = Hashtbl.find refs s in
-       let good = List.filter (fun li -> inn.(li) >= 0) !ld in
-       let all = List.length good = List.length !ld in
+       let good = List.filter (fun li -> inv.(li) >= 0) !ld in
+       let needed =
+         List.fold_left (fun acc li -> if inv.(li) >= 0 then acc else acc lor inm.(li)) 0 !ld in
+       let needed = List.fold_left (fun acc ri -> acc lor inm.(ri)) needed !rd in
+       let dels = List.filter (fun (si, _) -> needed land (1 lsl Hashtbl.find ids si) = 0) !st in
        let delta =
-         List.fold_left (fun acc li -> acc + enc inn.(li) - enc s) 0 good
-         - (if all then List.length !st * enc s else 0) in
+         List.fold_left (fun acc li -> acc + enc inv.(li) - enc s) 0 good
+         - List.length dels * enc s in
        if delta < 0 then begin
-         if all then List.iter (fun (si, _) -> Hashtbl.replace del si ()) !st;
-         List.iter (fun li -> Hashtbl.replace rew li inn.(li)) good
+         List.iter (fun (si, _) -> Hashtbl.replace del si ()) dels;
+         List.iter (fun li -> Hashtbl.replace rew li inv.(li)) good
        end)
     slots;
-  if Hashtbl.length rew = 0 then a else begin
+  if Hashtbl.length rew = 0 && Hashtbl.length del = 0 then a else begin
     let out = ref [] in
     Array.iteri
       (fun i l ->
