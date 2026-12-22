@@ -36,6 +36,29 @@ let enabled () =
   | Some "0" -> false
   | _ -> true
 
+(* hark sla-size: SA_CS_PRESERVE (default on; =0 off) -- whole-program callee-saved
+   contract (see Emit_asm.cs_preserve_all): every call preserves
+   rbx/r12-r15.  The post pass then (a) keeps slot->register facts of
+   callee-saved families across calls, (b) models push/pop/leave/ret so
+   dead writes of callee-saved registers before the epilogue go away,
+   (c) promotes candidate slots live across calls into callee-saved
+   registers the function does not use, and (d) rewrites the prologue
+   push / epilogue pop lists to exactly the callee-saved registers the
+   body names (alignment pad push rax / pop rcx iff the count is odd). *)
+let cs_preserve_all =
+  match Sys.getenv_opt "SA_CS_PRESERVE" with
+  | Some "0" -> false
+  | _ -> true
+
+(* SA_XMM15_ZERO=1: whole-program invariant "xmm15 is always zero"
+   (_start clears it; no emitted code, runtime entry or template writes
+   xmm15 other than the zero-init xorps, which this mode drops).  Only
+   for static links: libc may clobber xmm15. *)
+let xmm15_zero =
+  match Sys.getenv_opt "SA_XMM15_ZERO" with
+  | Some "1" -> true
+  | _ -> false
+
 (* stack_alloc areas of the function being emitted: (off, size) means
    bytes [rbp-off, rbp-off+size).  Set by Emit_asm.emit_function. *)
 let areas : (int * int) list ref = ref []
@@ -196,6 +219,7 @@ type kind = K_ok | K_call | K_end | K_jmp of string | K_jcc of string | K_unk | 
 let arg_regs = bit 0 lor bit 2 lor bit 3 lor bit 4 lor bit 5 lor bit 6 lor bit 7 lor bit f_rsp
 let caller_saved = bit 0 lor bit 2 lor bit 3 lor bit 4 lor bit 5 lor bit 6 lor bit 7 lor bit 8 lor bit 9
 
+let cs_fams = bit 1 lor bit 10 lor bit 11 lor bit 12 lor bit 13
 let movs = [ "mov"; "movzx"; "movsx"; "movsxd"; "lea" ]
 let alu2 = [ "add"; "sub"; "and"; "or"; "xor"; "adc"; "sbb"; "shl"; "shr"; "sar"; "rol"; "ror" ]
 let shifts = [ "shl"; "shr"; "sar"; "rol"; "ror" ]
@@ -211,7 +235,25 @@ let reg_rw labels (l : line) =
       if op = "xorps" && nops = 2 && ops.(0) = "xmm15" && ops.(1) = "xmm15" then (0, 0, K_ok)
       else if op = "movups" && nops = 2 && ops.(1) = "xmm15" && String.contains ops.(0) '[' then
         (regs_of ops.(0), 0, K_ok)
-      else if op = "call" then (arg_regs, caller_saved, K_call)
+      else if op = "call" then begin
+        if cs_preserve_all && nops = 1 && not (starts ".L" ops.(0)) then
+          (* SysV call to an SA function or runtime entry: no rax input
+             (no varargs); an indirect target operand is read *)
+          ((arg_regs land lnot (bit 0)) lor regs_of ops.(0), caller_saved, K_call)
+        else (arg_regs, caller_saved, K_call)
+      end
+      else if cs_preserve_all && op = "leave" && nops = 0 then
+        (bit f_rbp, bit f_rbp lor bit f_rsp, K_ok)
+      else if cs_preserve_all && (op = "push" || op = "pop") && nops = 1
+              && (match reg_of ops.(0) with Some (_, 0) -> true | _ -> false) then begin
+        let (f, _) = Option.get (reg_of ops.(0)) in
+        if op = "push" then (bit f lor bit f_rsp, bit f_rsp, K_ok)
+        else (bit f_rsp, bit f lor bit f_rsp, K_ok)
+      end
+      else if cs_preserve_all && op = "ret" && nops = 0 then
+        (* caller reads rax/rdx(/xmm0); callee-saved registers the
+           epilogue did not pop must keep their value *)
+        (bit 0 lor bit 3 lor cs_fams lor bit f_rbp lor bit f_rsp, 0, K_end)
       else if op = "syscall" then
         (bit 0 lor bit 5 lor bit 4 lor bit 3 lor bit 8 lor bit 6 lor bit 7,
          bit 0 lor bit 2 lor bit 9, K_call)
@@ -331,7 +373,7 @@ let zero_pass (a : line array) =
          let cnt = List.length ks in
          if cnt >= 2 && ks = List.init cnt (fun k -> 8 * k) then begin
            out := a.(!i) :: !out;
-           if not !xz || Sys.getenv_opt "SA_REGALLOC_XZ" = Some "0" then
+           if not xmm15_zero && (not !xz || Sys.getenv_opt "SA_REGALLOC_XZ" = Some "0") then
              out := mk "xorps" [| "xmm15"; "xmm15" |] :: !out;
            xz := true;
            let k = ref 0 in
@@ -388,6 +430,7 @@ let fwd_pass cand (a : line array) =
        match l with
        | Lab _ -> Hashtbl.reset fmap
        | Raw _ -> ()
+       | Ins { op = "leave"; _ } -> Hashtbl.reset fmap
        | Ins { op; ops; _ } ->
            let handled =
              if op = "mov" && Array.length ops = 2 && is_full64 ops.(0) then
@@ -414,6 +457,12 @@ let fwd_pass cand (a : line array) =
                    (match slot_exact ops.(0) with
                     | Some s when cand s -> Hashtbl.replace fmap s (fst (Option.get (reg_of ops.(1))))
                     | _ -> ())
+             | K_call when cs_preserve_all ->
+                 (* callee-saved families survive the call; candidate
+                    slots are never written by a callee *)
+                 for f = 0 to nfam - 1 do
+                   if w land bit f <> 0 || cs_fams land bit f = 0 then kill_reg f
+                 done
              | _ -> Hashtbl.reset fmap
            end)
     a;
@@ -577,7 +626,8 @@ let reg_pass (a : line array) =
     out;
   Array.of_list (List.rev !res)
 
-let retarget_pass (a : line array) =
+let rec retarget_pass (a : line array) =
+  let a = if cs_preserve_all && Sys.getenv_opt "SA_RETARGET_FAR" <> Some "0" then far_retarget a else a in
   let labels = label_index a in
   let (_, _, live_out) = reg_live a labels in
   let n = Array.length a in
@@ -596,6 +646,52 @@ let retarget_pass (a : line array) =
   Array.iteri (fun i l -> if not drop.(i) then r := l :: !r) out;
   Array.of_list (List.rev !r)
 
+and far_retarget (a : line array) =
+  let labels = label_index a in
+  let (rw, _, live_out) = reg_live a labels in
+  let n = Array.length a in
+  let out = Array.copy a and drop = Array.make n false in
+  (* SA_CS_PRESERVE mode: non-adjacent form (own liveness; the adjacent
+     form runs afterwards on the rewritten text).  [op rA, src ; ... ; mov rB, rA]
+     where the lines between are modelled straight-line instructions
+     that neither read nor write rB and do not read rA, the def is a
+     full or 32-bit write, and rA is dead after the mov: the def writes
+     rB directly and the mov goes. *)
+  if cs_preserve_all && Sys.getenv_opt "SA_RETARGET_FAR" <> Some "0" then
+    for j = 1 to n - 1 do
+      match a.(j) with
+      | Ins { op = "mov"; ops = [| rb; ra |]; _ } when is_full64 rb && is_full64 ra && rb <> ra && not drop.(j) ->
+          let (fa, _) = Option.get (reg_of ra) and (fb, _) = Option.get (reg_of rb) in
+          if live_out j land bit fa = 0 then begin
+            let k = ref (j - 1) and found = ref (-1) and stop = ref false in
+            while not !stop && !k >= 0 && j - !k <= 10 do
+              (match out.(!k) with
+               | Ins { op; ops = [| d; src |]; _ } when List.mem op movs && not drop.(!k)
+                                                     && (match reg_of d with Some (f, (0 | 1)) -> f = fa | _ -> false) ->
+                   (* the def: src must not involve rB being written in between (rB untouched) *)
+                   ignore src; found := !k; stop := true
+               | Ins _ ->
+                   let (r, w, kd) = rw.(!k) in
+                   if kd <> K_ok || drop.(!k) || r land (bit fa lor bit fb) <> 0 || w land (bit fa lor bit fb) <> 0
+                   then stop := true
+                   else decr k
+               | Raw _ -> decr k
+               | Lab _ -> stop := true)
+            done;
+            if !found >= 0 && !found < j - 1 then
+              match out.(!found) with
+              | Ins { op; ops = [| d; src |]; _ } ->
+                  let (_, z) = Option.get (reg_of d) in
+                  out.(!found) <- mk op [| fam_names.(fb).(z); src |];
+                  drop.(j) <- true
+              | _ -> ()
+          end
+      | _ -> ()
+    done;
+  let r = ref [] in
+  Array.iteri (fun i l -> if not drop.(i) then r := l :: !r) out;
+  Array.of_list (List.rev !r)
+
 (* 6. slot promotion: a candidate slot that is never live across a
    call, a syscall or an unmodelled instruction, and whose every
    access is a modelled instruction, moves into a caller-saved
@@ -604,6 +700,109 @@ let retarget_pass (a : line array) =
    with a jump to an unknown target are left alone.  A 32-bit store
    to the slot keeps it in memory (a register write would zero the
    upper half). *)
+(* canonical frame: [label:] [push rax] (push cs)* push rbp ; mov rbp, rsp
+   ... and every ret preceded by leave (pop cs, reversed)* [pop rcx].
+   Returns (index of first prologue push or of push rbp, pushed cs
+   families in order, pad, list of ret indices). *)
+let cs_order = [ 1; 10; 11; 12; 13 ]
+let frame_info (a : line array) =
+  let n = Array.length a in
+  let is_ins i op o = i < n && (match a.(i) with
+      | Ins { op = op'; ops = [| o' |]; _ } -> op' = op && o' = o
+      | _ -> false) in
+  (* first function label *)
+  let rec find_lab i =
+    if i >= n then None
+    else match a.(i) with
+      | Lab (l, _) when not (starts ".L" l) -> Some (i + 1)
+      | _ -> find_lab (i + 1)
+  in
+  match find_lab 0 with
+  | None -> None
+  | Some p0 ->
+      let pad = is_ins p0 "push" "rax" in
+      let i = ref (if pad then p0 + 1 else p0) in
+      let pushed = ref [] in
+      let continue_ = ref true in
+      while !continue_ do
+        match (if !i < n then a.(!i) else Raw "") with
+        | Ins { op = "push"; ops = [| r |]; _ } when
+            (match reg_of r with Some (f, 0) -> cs_fams land bit f <> 0 | _ -> false) ->
+            pushed := fst (Option.get (reg_of r)) :: !pushed; incr i
+        | _ -> continue_ := false
+      done;
+      let pushed = List.rev !pushed in
+      if not (is_ins !i "push" "rbp") then None
+      else if not (i := !i + 1; !i < n && (match a.(!i) with
+          | Ins { op = "mov"; ops = [| "rbp"; "rsp" |]; _ } -> true | _ -> false)) then None
+      else if (List.length pushed mod 2 = 1) <> pad then None
+      else begin
+        let rets = ref [] and ok = ref true in
+        Array.iteri
+          (fun r l ->
+             match l with
+             | Ins { op = "ret"; _ } ->
+                 let k = ref (r - 1) in
+                 if pad then (if is_ins !k "pop" "rcx" then decr k else ok := false);
+                 List.iter
+                   (fun f -> if is_ins !k "pop" fam_names.(f).(0) then decr k else ok := false)
+                   pushed;
+                 if !k >= 0 && (match a.(!k) with Ins { op = "leave"; ops = [||]; _ } -> true | _ -> false)
+                 then rets := r :: !rets
+                 else ok := false
+             | _ -> ())
+          a;
+        if !ok && !rets <> [] then Some (p0, pushed, pad, !rets) else None
+      end
+
+(* cs families named outside the prologue pushes / epilogue pops *)
+let cs_body_use (a : line array) (p0, pushed, pad, rets) =
+  let skip = Hashtbl.create 16 in
+  let np = List.length pushed + (if pad then 1 else 0) in
+  for k = p0 to p0 + np - 1 do Hashtbl.replace skip k () done;
+  List.iter (fun r -> for k = r - np to r - 1 do Hashtbl.replace skip k () done) rets;
+  let m = ref 0 in
+  Array.iteri
+    (fun i l -> if not (Hashtbl.mem skip i) then match l with
+        | Ins { ops; _ } -> Array.iter (fun o -> m := !m lor (regs_of o land cs_fams)) ops
+        | _ -> ())
+    a;
+  !m
+
+(* rewrite pushes/pops to exactly the cs families the body names *)
+let frame_pass (a : line array) =
+  if not cs_preserve_all || Sys.getenv_opt "SA_CS_FRAME" = Some "0" then a else
+  match frame_info a with
+  | None -> a
+  | Some ((p0, pushed, pad, rets) as fi) ->
+      let used = cs_body_use a fi in
+      let keep = List.filter (fun f -> used land bit f <> 0) pushed in
+      let extra = List.filter (fun f -> used land bit f <> 0 && not (List.mem f pushed)) cs_order in
+      let regs = keep @ extra in
+      if regs = pushed then a
+      else begin
+        let npad = List.length regs mod 2 = 1 in
+        let np = List.length pushed + (if pad then 1 else 0) in
+        let pro = (if npad then [ mk "push" [| "rax" |] ] else [])
+                  @ List.map (fun f -> mk "push" [| fam_names.(f).(0) |]) regs in
+        let epi = List.map (fun f -> mk "pop" [| fam_names.(f).(0) |]) (List.rev regs)
+                  @ (if npad then [ mk "pop" [| "rcx" |] ] else []) in
+        let out = ref [] in
+        Array.iteri
+          (fun i l ->
+             if i = p0 then out := List.rev_append pro !out;
+             if List.mem (i + np) rets && i + np > i then begin
+               (* first line of an epilogue pop run *)
+               ()
+             end;
+             let in_pro = i >= p0 && i < p0 + np in
+             let in_epi = List.exists (fun r -> i >= r - np && i < r) rets in
+             if List.mem i rets then out := List.rev_append epi !out;
+             if not in_pro && not in_epi then out := l :: !out)
+          a;
+        Array.of_list (List.rev !out)
+      end
+
 let promote_ops = [ "mov"; "movzx"; "movsx"; "movsxd"; "cmp"; "test"; "add"; "sub"; "and";
                     "or"; "xor"; "adc"; "sbb"; "imul"; "neg"; "not"; "inc"; "dec";
                     "shl"; "shr"; "sar"; "rol"; "ror" ]
@@ -632,7 +831,12 @@ let promote_pass cand (a : line array) =
       | _ -> ())
     a;
   let free = List.filter (fun f -> !mentioned land bit f = 0) pool in
-  if free = [] || !unknown_jump then a
+  let free_cs =
+    if cs_preserve_all && Sys.getenv_opt "SA_CS_PROMOTE" <> Some "0"
+       && frame_info a <> None
+    then List.filter (fun f -> !mentioned land bit f = 0) cs_order
+    else [] in
+  if (free = [] && free_cs = []) || !unknown_jump then a
   else begin
     let kinds = Array.map (fun l -> let (_, _, k) = reg_rw labels l in k) a in
     (* per-slot access check + rewrite plan: slot -> ok *)
@@ -719,10 +923,13 @@ let promote_pass cand (a : line array) =
       done;
       let outs = Array.init n live_out in
       let excluded = Array.make ns false in
+      let excl_unk = Array.make ns false in
       for i = 0 to n - 1 do
         match kinds.(i) with
-        | K_call | K_unk ->
+        | K_call ->
             Bytes.iteri (fun k c -> if c <> '\000' then excluded.(k) <- true) outs.(i)
+        | K_unk ->
+            Bytes.iteri (fun k c -> if c <> '\000' then (excluded.(k) <- true; excl_unk.(k) <- true)) outs.(i)
         | _ -> ()
       done;
       (* occupancy per line for interference *)
@@ -751,6 +958,47 @@ let promote_pass cand (a : line array) =
                Hashtbl.replace on_reg f (id :: (try Hashtbl.find on_reg f with Not_found -> []))
            | None -> ())
         order;
+      (* callee-saved pool: slots live across calls (never across an
+         unmodelled instruction), kept only where the bytes saved on
+         the accesses beat the push/pop pair *)
+      if free_cs <> [] then begin
+        let order_cs =
+          List.sort (fun x y -> compare (Hashtbl.find uses y) (Hashtbl.find uses x)) slots
+          |> List.filter (fun s -> not excl_unk.(Hashtbl.find ids s) && not (Hashtbl.mem assign s))
+        in
+        let cs_assign = Hashtbl.create 8 in
+        List.iter
+          (fun s ->
+             let id = Hashtbl.find ids s in
+             let fits f =
+               let others = try Hashtbl.find on_reg f with Not_found -> [] in
+               List.for_all
+                 (fun t ->
+                    let c = ref false in
+                    for i = 0 to n - 1 do if not !c && occ i id && occ i t then c := true done;
+                    not !c)
+                 others
+             in
+             match List.find_opt fits free_cs with
+             | Some f ->
+                 Hashtbl.replace cs_assign s f;
+                 Hashtbl.replace on_reg f (id :: (try Hashtbl.find on_reg f with Not_found -> []))
+             | None -> ())
+          order_cs;
+        let gain = Hashtbl.create 8 in
+        Hashtbl.iter
+          (fun s f ->
+             let per = if s <= 128 then 1 else 4 in
+             Hashtbl.replace gain f ((try Hashtbl.find gain f with Not_found -> 0) + per * Hashtbl.find uses s))
+          cs_assign;
+        let min_gain = match Sys.getenv_opt "SA_CS_MIN_GAIN" with
+          | Some v -> (try int_of_string v with _ -> 6) | None -> 6 in
+        Hashtbl.iter
+          (fun s f ->
+             let cost = (if f = 1 then 2 else 4) + min_gain in
+             if Hashtbl.find gain f > cost then Hashtbl.replace assign s f)
+          cs_assign
+      end;
       if Hashtbl.length assign = 0 then a
       else
         Array.map
@@ -783,6 +1031,165 @@ let promote_pass cand (a : line array) =
     end
   end
 
+(* final peepholes (SA_CS_PRESERVE mode): cmp r,0 -> test r,r;
+   jmp to the next label; mov r,0 -> xor r32,r32 and add/sub r,0 deleted
+   where the flags are dead; a repeated identical and r,imm. *)
+let flag_readers = [ "adc"; "sbb"; "pushf"; "pushfq"; "lahf"; "syscall"; "rcl"; "rcr" ]
+let flag_writers = [ "cmp"; "test"; "add"; "sub"; "and"; "or"; "xor"; "neg"; "imul" ]
+let flags_dead labels (a : line array) i =
+  let n = Array.length a in
+  let rec go j steps =
+    if steps > 40 || j >= n then false
+    else match a.(j) with
+      | Lab _ | Raw _ -> go (j + 1) steps
+      | Ins { op; ops; _ } ->
+          if op = "jmp" then
+            (if Array.length ops = 1 && Hashtbl.mem labels ops.(0)
+             then go (Hashtbl.find labels ops.(0)) (steps + 1) else false)
+          else if op.[0] = 'j' || starts "set" op || starts "cmov" op || List.mem op flag_readers then false
+          else if op = "call" || op = "ret" || op = "ud2" then true
+          else if List.mem op flag_writers then true
+          else if List.mem op [ "mov"; "movzx"; "movsx"; "movsxd"; "lea"; "push"; "pop"; "leave";
+                                "xorps"; "movups"; "movq"; "movd"; "not"; "nop" ] then go (j + 1) (steps + 1)
+          else false
+  in
+  go (i + 1) 0
+
+(* unreachable code: after an unconditional jmp/ret/ud2, instructions
+   up to the next label that something references are dead (a label is
+   referenced when any instruction operand or directive names it; non-.L
+   labels always are).  Directives are kept. *)
+let dead_pass (a : line array) =
+  if Sys.getenv_opt "SA_DEAD" = Some "0" then a else
+  let refd = Hashtbl.create 64 in
+  let scan_ids str =
+    let n = String.length str in
+    let i = ref 0 in
+    while !i < n - 1 do
+      if str.[!i] = '.' && str.[!i + 1] = 'L' && (!i = 0 || not (is_ident str.[!i - 1] || str.[!i - 1] = '_')) then begin
+        let j = ref (!i + 2) in
+        while !j < n && (is_ident str.[!j] || str.[!j] = '_' || (str.[!j] >= 'A' && str.[!j] <= 'Z') || str.[!j] = '.' || str.[!j] = '$') do incr j done;
+        Hashtbl.replace refd (String.sub str !i (!j - !i)) ();
+        i := !j
+      end else incr i
+    done
+  in
+  Array.iter
+    (function
+      | Ins { ops; _ } -> Array.iter scan_ids ops
+      | Raw l -> scan_ids l
+      | Lab _ -> ())
+    a;
+  let live = ref true in
+  let out = ref [] in
+  Array.iter
+    (fun l ->
+       match l with
+       | Lab (name, _) ->
+           if (not (starts ".L" name)) || Hashtbl.mem refd name then begin
+             live := true; out := l :: !out
+           end else if !live then out := l :: !out
+       | Raw _ -> out := l :: !out
+       | Ins { op; _ } ->
+           if !live then begin
+             out := l :: !out;
+             if op = "jmp" || op = "ret" || op = "ud2" then live := false
+           end)
+    a;
+  Array.of_list (List.rev !out)
+
+(* rsp-relative frame operands: in a canonical frame whose body never
+   moves rsp (no push/pop/rsp arithmetic outside the prologue and the
+   epilogues), [rbp-N] equals [rsp+(F-N)] for F = the prologue's
+   sub rsp, F.  An operand with N > 128 (disp32 from rbp) and F-N <= 127
+   (disp8 from rsp) is two bytes shorter rsp-relative. *)
+let rsp_pass (a : line array) =
+  if Sys.getenv_opt "SA_RSP_FRAME" = Some "0" then a else
+  match frame_info a with
+  | None -> a
+  | Some (p0, pushed, pad, rets) ->
+      let np = List.length pushed + (if pad then 1 else 0) in
+      (* p0+np = push rbp, +1 mov rbp,rsp, +2 sub rsp,F *)
+      let fsz =
+        match a.(p0 + np + 2) with
+        | Ins { op = "sub"; ops = [| "rsp"; f |]; _ } -> int_of_string_opt f
+        | _ -> None
+      in
+      match fsz with
+      | None -> a
+      | Some f ->
+          let skip = Hashtbl.create 16 in
+          for k = p0 to p0 + np + 2 do Hashtbl.replace skip k () done;
+          List.iter (fun r -> for k = r - np - 1 to r do Hashtbl.replace skip k () done) rets;
+          let moves = ref false in
+          Array.iteri
+            (fun i l -> if not (Hashtbl.mem skip i) then match l with
+                | Ins { op; ops; _ } ->
+                    if op = "push" || op = "pop" || op = "leave" || op = "enter" || op = "pushf" || op = "popf"
+                       || op = "pushfq" || op = "popfq"
+                       || (Array.length ops > 0 && regs_of ops.(0) land bit f_rsp <> 0
+                           && not (String.contains ops.(0) '['))
+                    then moves := true
+                | _ -> ())
+            a;
+          if !moves then a
+          else
+            Array.mapi
+              (fun i l ->
+                 if Hashtbl.mem skip i then l else
+                 match l with
+                 | Ins { op; ops; _ } ->
+                     let ch = ref false in
+                     let nops =
+                       Array.map
+                         (fun o ->
+                            match slot_in o with
+                            | Some n when n > 128 && f - n >= 0 && f - n <= 127 ->
+                                let k = Option.get (find_sub o "[rbp-") in
+                                let j = String.index_from o k ']' in
+                                ch := true;
+                                String.sub o 0 k
+                                ^ (if f - n = 0 then "[rsp]" else Printf.sprintf "[rsp+%d]" (f - n))
+                                ^ String.sub o (j + 1) (String.length o - j - 1)
+                            | _ -> o)
+                         ops
+                     in
+                     if !ch then Ins { op; ops = nops; raw = None } else l
+                 | _ -> l)
+              a
+
+let peep_pass (a : line array) =
+  if Sys.getenv_opt "SA_PEEP" = Some "0" then a else
+  let labels = label_index a in
+  let n = Array.length a in
+  let out = Array.copy a and drop = Array.make n false in
+  let low32 r = match reg_of r with Some (f, (0 | 1)) when f < 14 -> Some fam_names.(f).(1) | _ -> None in
+  for i = 0 to n - 1 do
+    match a.(i) with
+    | Ins { op = "cmp"; ops = [| r; "0" |]; _ } when (match reg_of r with Some (f, (0 | 1)) -> f < 14 | _ -> false) ->
+        out.(i) <- mk "test" [| r; r |]
+    | Ins { op = "jmp"; ops = [| l |]; _ } when Hashtbl.mem labels l ->
+        let j = ref (i + 1) and hit = ref false in
+        while !j < n && (match a.(!j) with Lab _ | Raw _ -> true | _ -> false) do
+          (match a.(!j) with Lab (l', _) when l' = l -> hit := true | _ -> ());
+          incr j
+        done;
+        if !hit then drop.(i) <- true
+    | Ins { op = "mov"; ops = [| r; "0" |]; _ } when low32 r <> None && flags_dead labels a i ->
+        let r32 = Option.get (low32 r) in
+        out.(i) <- mk "xor" [| r32; r32 |]
+    | Ins { op = ("add" | "sub"); ops = [| r; "0" |]; _ } when reg_of r <> None && flags_dead labels a i ->
+        drop.(i) <- true
+    | Ins { op = "and"; ops = [| r; k |]; _ } when i > 0 && reg_of r <> None ->
+        (match a.(i - 1) with
+         | Ins { op = "and"; ops = [| r'; k' |]; _ } when r = r' && k = k' && not drop.(i - 1) -> drop.(i) <- true
+         | _ -> ())
+    | _ -> ()
+  done;
+  let r = ref [] in
+  Array.iteri (fun i l -> if not drop.(i) then r := l :: !r) out;
+  Array.of_list (List.rev !r)
+
 let optimize (text : string) : string =
   let lines = String.split_on_char '\n' text in
   let trailing_nl = String.length text > 0 && text.[String.length text - 1] = '\n' in
@@ -808,6 +1215,7 @@ let optimize (text : string) : string =
   in
   if not (Array.for_all rbp_ok a) then text else
   let a = zero_pass a in
+  let a = if cs_preserve_all then dead_pass a else a in
   let cand = make_cand a in
   let a = dse_pass cand (fwd_pass cand a) in
   let a = ref a in
@@ -821,6 +1229,14 @@ let optimize (text : string) : string =
     a := reg_pass !a;
     a := retarget_pass !a
   done;
+  if cs_preserve_all then begin
+    a := dse_pass cand (fwd_pass cand !a);
+    a := reg_pass !a;
+    a := frame_pass !a;
+    a := dead_pass !a;
+    a := peep_pass !a;
+    a := rsp_pass !a
+  end;
   let b = Buffer.create (String.length text) in
   Array.iter (fun l -> Buffer.add_string b (render l); Buffer.add_char b '\n') !a;
   if not trailing_nl && Buffer.length b > 0 then Buffer.truncate b (Buffer.length b - 1);

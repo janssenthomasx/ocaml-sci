@@ -462,6 +462,17 @@ let emit_mov_slot ctx reg name =
    mov rcx, n (7 bytes sign-extended imm32, 10 bytes movabs
    above 2^31).  Same register value, same flags. *)
 let imm32_mov_on = Sys.getenv_opt "SA_IMM32_MOV" = Some "1"
+(* hark sla-size (SA_CS_PRESERVE, default on): whole-program callee-saved
+   contract.  Every SA frame only writes the pin registers it
+   push/pops itself (body emission never uses rbx/r12-r15 as
+   scratch, Native with a non-empty template is an emit error),
+   and every runtime entry preserves rbx/rbp/r12-r15 (audited by
+   tools/cscheck_rt.py over runtime.s: reachable CS writes are all
+   pushed).  So every call -- cross-unit externals and
+   call_indirect included -- preserves pins, exactly like the
+   in-unit pure-callee exemption: no flush before, no reload
+   after.  Default on; SA_CS_PRESERVE=0 restores the per-unit closure. *)
+let cs_preserve_all = Sa_regalloc.cs_preserve_all
 let alloc_die_on = Sys.getenv_opt "SA_ALLOC_DIE" = Some "1"
 let memcpy_call_on = Sys.getenv_opt "SA_MEMCPY_CALL" = Some "1"
 let reg32_of = function
@@ -1666,8 +1677,9 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
               ( cs.return_fallible,
                 cs.return_ty,
                 (if has_body cs then fn_label cs else sanitize func),
-                has_body cs && Hashtbl.mem pure_callees func )
-          | None -> (false, I64, sanitize func, false)
+                cs_preserve_all
+                || (has_body cs && Hashtbl.mem pure_callees func) )
+          | None -> (false, I64, sanitize func, cs_preserve_all)
         in
         Hashtbl.replace callee_cache func v;
         v
@@ -1955,7 +1967,9 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
         let clobbers = ref 0 and pure_calls = ref 0 in
         for i = lo to hi - 1 do
           match insts.(i).body with
-          | Call_indirect _ -> leaf := false; incr clobbers
+          | Call_indirect _ ->
+              leaf := false;
+              if cs_preserve_all then incr pure_calls else incr clobbers
           | Call { func; _ } ->
               leaf := false;
               let (_, _, _, preserve) = callee_info func in
@@ -2046,7 +2060,9 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
           then m lor (match dst with Some d -> bit_of d | None -> 0)
           else (match dst with Some d -> bit_of d | None -> 0)
       | Call_indirect { dst; _ } ->
-          (match dst with Some d -> bit_of d | None -> 0)
+          if flush_elide && cs_preserve_all
+          then m lor (match dst with Some d -> bit_of d | None -> 0)
+          else (match dst with Some d -> bit_of d | None -> 0)
       | Alloc { dst; stack; _ } ->
           if stack || flush_elide then m lor bit_of dst else bit_of dst
       | Try_op { dst; _ } ->
@@ -2838,7 +2854,8 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
              ~preserve_pins
          end
      | Call_indirect { dst; fn; args; _ } ->
-         flush_pins ctx;
+         let preserve_pins = ctx.flush_elide && cs_preserve_all in
+         if not preserve_pins then flush_pins ctx;
          let cleanup = emit_call_args ctx args in
          (* apply shape (komodo startup): call straight through
             the fn home -- pin register or frame slot -- instead
@@ -2859,7 +2876,8 @@ let emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide
               emit ctx "    call rax");
          if cleanup > 0 then
            emit_imm ctx "    add rsp, " cleanup;
-         invalidate_pins ctx;
+         if preserve_pins then ctx.reload_hint <- Hashtbl.create 4
+         else invalidate_pins ctx;
          (match dst with
           | Some d -> store_op ctx "rax" d
           | None -> ctx.rax_cache <- None)
@@ -6971,6 +6989,12 @@ sa_thr_cond_signal sa_thr_cond_broadcast sa_unix_fork|}
   if has_main || mode = Runtime then begin
     e "    .globl _start";
     e "_start:";
+    (* hark sla-size SA_XMM15_ZERO=1: establish the xmm15 = 0
+       invariant before any SA code runs (static links only) *)
+    if Sa_regalloc.xmm15_zero then begin
+      if dynamic then emit_error "SA_XMM15_ZERO=1 needs a static link (libc may clobber xmm15)";
+      e "    xorps xmm15, xmm15"
+    end;
     if dynamic then begin
       (* __libc_start_main(main, argc, argv, init, fini, rtld_fini,
          stack_end): rdx on entry is rtld_fini, [rsp]=argc. *)
@@ -139656,7 +139680,14 @@ sa_memmove_rcx:
                  in
                  pre "__sla_deepcopy_" || pre "__sla_vcopy_"
                  || pre "__sla_release_" || pre "__sla_reldup_"
-                 || pre "__sla_move_" || pre "__sla_relelems_")
+                 || pre "__sla_move_" || pre "__sla_relelems_"
+                 (* hark sla-size r20m: every other generated __sla_
+                    helper (vidx/vpush/vgrow, write_/len helpers, ...)
+                    too.  They were weak duplicates: the link already
+                    bound every call to one definition, but the other
+                    units' copies stayed in .text.  SA_COMDAT_ALL_SLA=0
+                    keeps them weak. *)
+                 || (pre "__sla_" && Sys.getenv_opt "SA_COMDAT_ALL_SLA" <> Some "0"))
            in
            (* hark sla-size: SA_FUNCTION_SECTIONS=1 (--object) puts
               every other function in its own .text.<label> section
