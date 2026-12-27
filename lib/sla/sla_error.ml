@@ -15,3 +15,57 @@ let error span msg = raise (Error (span, msg))
 
 let format ~filename (span, msg) =
   Printf.sprintf "%s:%d:%d: %s" filename span.line span.col msg
+
+(* Explicit warnings for compatibility downgrades and
+   proof omissions (user direction 2026-12-27): a place
+   that accepts code by downgrading a check, omitting a
+   proof, or reading an ambiguous form one way must say so
+   with [warning: file:line:col: ...] on stderr, default
+   on, silenced by [--quiet].  Warnings are deduplicated
+   per (span, message) within one compilation and recorded
+   so a driver can count/list them.  The filename is the
+   compilation entry file (spans do not carry their module
+   file yet, the same limitation errors have). *)
+let quiet = ref false
+let current_filename = ref "<input>"
+let recorded : (span * string) list ref = ref []
+let seen : (int * int * string, unit) Hashtbl.t =
+  Hashtbl.create 64
+
+let set_quiet b = quiet := b
+let set_filename f = current_filename := f
+
+let reset_warnings () =
+  recorded := [];
+  Hashtbl.clear seen
+
+let warning_count () = List.length !recorded
+let warnings () = List.rev !recorded
+
+let warn span msg =
+  (* Collapse layout whitespace from multi-line literals. *)
+  let msg =
+    let buf = Buffer.create (String.length msg) in
+    let space = ref false in
+    String.iter
+      (fun c ->
+         if c = ' ' || c = '\n' || c = '\t' || c = '\r' then
+           space := true
+         else begin
+           if !space && Buffer.length buf > 0 then
+             Buffer.add_char buf ' ';
+           space := false;
+           Buffer.add_char buf c
+         end)
+      msg;
+    Buffer.contents buf
+  in
+  if not !quiet then begin
+    let key = (span.line, span.col, msg) in
+    if not (Hashtbl.mem seen key) then begin
+      Hashtbl.add seen key ();
+      recorded := (span, msg) :: !recorded;
+      Printf.eprintf "warning: %s:%d:%d: %s\n%!"
+        !current_filename span.line span.col msg
+    end
+  end

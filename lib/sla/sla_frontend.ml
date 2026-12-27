@@ -3,6 +3,9 @@
 
 let compile_to_sa ?filename
     ?(decl_target = Sla_decl_target.Native) src =
+  Sla_error.set_filename
+    (match filename with Some f -> f | None -> "<input>");
+  Sla_error.reset_warnings ();
   (* Target-conditional declarations reduce to this target's
      variant before anything else sees the source (referee:
      native everywhere except build-wasm).  Materializing the

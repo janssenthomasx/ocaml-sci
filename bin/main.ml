@@ -71,7 +71,9 @@ let usage =
   \         or --defcache; batch needs --out-dir, default jobs = cores<=4)\n\
   \  build [file.sla|dir|config.toml]... [-o out] [--jobs N]\n\
   \        [--cold|--defcache] [--emit exe|obj|asm|sa] [--out-dir DIR]\n\
-  \        [--dump-sa] [--keep-asm] [--strip|--debug]\n\
+  \        [--dump-sa] [--keep-asm] [--strip|--debug] [--quiet]\n\
+  \        --quiet: silence explicit downgrade/proof-omission\n\
+  \        warnings (default on, warning: file:line:col:)\n\
   \        [--framed [--framed-backend EXE]]  opt-in: pipe SA units\n\
   \                        framed (SAUNIT1, crate=derived namespace,\n\
   \                        B route) to a BEAR framed backend\n\
@@ -252,6 +254,9 @@ let split_options args =
     | x :: rest when String.length x > 7 && String.sub x 0 7 = "--emit=" ->
         value_opts := ("emit", String.sub x 7 (String.length x - 7)) :: !value_opts;
         go rest
+    | "--quiet" :: rest ->
+        Sla_error.set_quiet true;
+        flags := "quiet" :: !flags; go rest
     | "--framed" :: rest -> flags := "framed" :: !flags; go rest
     | "--keep-sa" :: rest -> flags := "keep-sa" :: !flags; go rest
     | "--dump-sa" :: rest -> flags := "dump-sa" :: !flags; go rest

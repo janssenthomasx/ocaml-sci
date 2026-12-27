@@ -460,6 +460,15 @@ type ctx = {
   mutable bt_decls : decl list;
   mutable bt_mutex_elems : ty list;
   mutable bt_mutex_hint : ty option;
+  (* slabob r7f: cross-use-site field type hints for a
+     let-bound [Mutex::new((.., Vec::new(), ..))] /
+     [[(..), (..)].map(Mutex::new)] whose tuple fields are
+     not inferable at the construction site; computed by
+     scanning the rest of the enclosing block for guard
+     assignments ([job.3 = split(..)]) and pushes, keyed by
+     tuple field index.  Set only while rewriting that
+     let's initializer. *)
+  mutable bt_mutex_field_hints : (int * ty) list;
   mutable bt_dyn_used : string list;
   (* face4 go/Chan/select *)
   fn_sigs : (string, param list * ty * bool * bool) Hashtbl.t;
@@ -747,6 +756,614 @@ type loc =
 type binding = { bname : string; bvty : vty; bloc : loc }
 
 let lookup env name = List.find_opt (fun b -> b.bname = name) env
+
+(* ---- slabob r7f: array [.map] expansion + cross-use
+   Mutex tuple field inference helpers ---- *)
+
+(* A pure copy expression may be duplicated or dropped by
+   the array-map expansion (the closure parameter used
+   zero or several times); anything else must be used
+   exactly once, so element side effects and moves happen
+   exactly once, in element order. *)
+let rec pure_copy_expr (e : expr) =
+  match e.edesc with
+  | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _
+  | Ident _ | None_ctor -> true
+  | Field (a, _) -> pure_copy_expr a
+  | Index (a, i) -> pure_copy_expr a && pure_copy_expr i
+  | Cast (a, _) | Unary (_, a) | Deref a -> pure_copy_expr a
+  | Binary (_, a, b) -> pure_copy_expr a && pure_copy_expr b
+  | _ -> false
+
+let pattern_binder_names (pat : pattern) =
+  let clean n =
+    match String.index_opt n '\x00' with
+    | Some i -> String.sub n (i + 1) (String.length n - i - 1)
+    | None -> n
+  in
+  match pat.pdesc with
+  | PEnum (_, _, names) | PSome names | POk names | PErr names
+  | PGenericEnum (_, _, _, names) ->
+      List.map clean names
+  | PWildcard | PNone -> []
+
+(* Substitute [repl] for free occurrences of [name] in a
+   closure body, respecting shadowing binders (inner
+   closure parameters, block lets after their initializer,
+   match-arm binders, for variables).  Returns the
+   rewritten expression and the number of substitutions. *)
+let subst_ident name repl (body : expr) : expr * int =
+  let uses = ref 0 in
+  let rec go shadowed (e : expr) : expr =
+    let mk edesc = { e with edesc } in
+    match e.edesc with
+    | Ident n when n = name && not shadowed ->
+        incr uses; repl
+    | Ident _ | Int_lit _ | Float_lit _ | String_lit _
+    | Bool_lit _ | None_ctor -> e
+    | Call (f, args) -> mk (Call (f, List.map (go shadowed) args))
+    | Apply (f, args) ->
+        mk (Apply (go shadowed f, List.map (go shadowed) args))
+    | Generic_call (f, targs, args) ->
+        mk (Generic_call (f, targs, List.map (go shadowed) args))
+    | Method_call (r, m, args) ->
+        mk
+          (Method_call
+             (go shadowed r, m, List.map (go shadowed) args))
+    | Assoc_call (t, m, args) ->
+        mk (Assoc_call (t, m, List.map (go shadowed) args))
+    | Binary (op, a, b) ->
+        mk (Binary (op, go shadowed a, go shadowed b))
+    | Unary (op, a) -> mk (Unary (op, go shadowed a))
+    | Cast (a, ty) -> mk (Cast (go shadowed a, ty))
+    | Ref a -> mk (Ref (go shadowed a))
+    | Ref_mut a -> mk (Ref_mut (go shadowed a))
+    | Borrow a -> mk (Borrow (go shadowed a))
+    | Deref a -> mk (Deref (go shadowed a))
+    | Try a -> mk (Try (go shadowed a))
+    | Await a -> mk (Await (go shadowed a))
+    | Some_ctor a -> mk (Some_ctor (go shadowed a))
+    | Ok_ctor a -> mk (Ok_ctor (go shadowed a))
+    | Err_ctor a -> mk (Err_ctor (go shadowed a))
+    | Array_lit es -> mk (Array_lit (List.map (go shadowed) es))
+    | Array_repeat (a, n) -> mk (Array_repeat (go shadowed a, n))
+    | Index (a, i) -> mk (Index (go shadowed a, go shadowed i))
+    | Field (a, f) -> mk (Field (go shadowed a, f))
+    | Struct_lit (n, fields, update) ->
+        mk
+          (Struct_lit
+             ( n,
+               List.map (fun (f, fe) -> (f, go shadowed fe)) fields,
+               Option.map (go shadowed) update ))
+    | Generic_struct_lit (n, targs, fields, update) ->
+        mk
+          (Generic_struct_lit
+             ( n, targs,
+               List.map (fun (f, fe) -> (f, go shadowed fe)) fields,
+               Option.map (go shadowed) update ))
+    | Enum_lit (n, v, fields) ->
+        mk
+          (Enum_lit
+             ( n, v,
+               List.map (fun (f, fe) -> (f, go shadowed fe)) fields ))
+    | Generic_enum_lit (n, targs, v, fields) ->
+        mk
+          (Generic_enum_lit
+             ( n, targs, v,
+               List.map (fun (f, fe) -> (f, go shadowed fe)) fields ))
+    | If_expr (c, t, el) ->
+        mk
+          (If_expr
+             ( go shadowed c, go_block shadowed t,
+               Option.map (go_block shadowed) el ))
+    | Match_expr (s, arms) ->
+        mk
+          (Match_expr
+             ( go shadowed s,
+               List.map
+                 (fun (arm : match_arm) ->
+                    let sh =
+                      shadowed
+                      || List.mem name (pattern_binder_names arm.pat)
+                    in
+                    { arm with
+                      guard = Option.map (go sh) arm.guard;
+                      body = go_block sh arm.body })
+                 arms ))
+    | Switch_expr (s, cases) ->
+        mk
+          (Switch_expr
+             ( go shadowed s,
+               List.map
+                 (fun c -> { c with sbody = go_block shadowed c.sbody })
+                 cases ))
+    | Closure (params, b) ->
+        let sh =
+          shadowed
+          || List.exists (fun p -> p.cpname = name) params
+        in
+        mk (Closure (params, go sh b))
+    | Opt_chain (r, ph, template) ->
+        mk (Opt_chain (go shadowed r, ph, go shadowed template))
+    | Nullish (a, b) -> mk (Nullish (go shadowed a, go shadowed b))
+    | Unsafe_expr b -> mk (Unsafe_expr (go_block shadowed b))
+    | Go_spawn (sup, call) -> mk (Go_spawn (sup, go shadowed call))
+  and go_block shadowed (b : block) : block =
+    let (stmts, sh) =
+      List.fold_left
+        (fun (acc, sh) (s : stmt) ->
+           let (s', sh') = go_stmt sh s in
+           (acc @ [ s' ], sh'))
+        ([], shadowed) b.stmts
+    in
+    { stmts; tail = Option.map (go sh) b.tail }
+  and go_stmt shadowed (s : stmt) : stmt * bool =
+    let mk sdesc = { s with sdesc } in
+    match s.sdesc with
+    | Let (n, ann, init) ->
+        ( mk (Let (n, ann, go shadowed init)),
+          shadowed || n = name )
+    | Let_const (n, ann, init) ->
+        ( mk (Let_const (n, ann, go shadowed init)),
+          shadowed || n = name )
+    | Place_assign (p, op, v) ->
+        ( mk (Place_assign (go shadowed p, op, go shadowed v)),
+          shadowed )
+    | Nullish_assign (p, v) ->
+        ( mk (Nullish_assign (go shadowed p, go shadowed v)),
+          shadowed )
+    | Return v -> (mk (Return (Option.map (go shadowed) v)), shadowed)
+    | Expr_stmt e -> (mk (Expr_stmt (go shadowed e)), shadowed)
+    | Defer e -> (mk (Defer (go shadowed e)), shadowed)
+    | Block_stmt b -> (mk (Block_stmt (go_block shadowed b)), shadowed)
+    | Arena_block b ->
+        (mk (Arena_block (go_block shadowed b)), shadowed)
+    | While (c, b) ->
+        ( mk (While (go shadowed c, go_block shadowed b)), shadowed )
+    | For (n, lo, hi, b) ->
+        ( mk
+            (For
+               ( n, go shadowed lo, go shadowed hi,
+                 go_block (shadowed || n = name) b )),
+          shadowed )
+    | For_keys (n, r, b) ->
+        ( mk
+            (For_keys
+               (n, go shadowed r, go_block (shadowed || n = name) b)),
+          shadowed )
+    | Select_stmt arms ->
+        ( mk
+            (Select_stmt
+               (List.map
+                  (fun arm ->
+                     let sh =
+                       shadowed
+                       ||
+                       match arm.skind with
+                       | Sel_recv (_, names) -> List.mem name names
+                       | _ -> false
+                     in
+                     { arm with selbody = go_block sh arm.selbody })
+                  arms)),
+          shadowed )
+    | Break | Continue | Handle_fails _ | Using_stmt _ ->
+        (s, shadowed)
+  in
+  let body' = go false body in
+  (body', !uses)
+
+(* Generic AST walk for the cross-use scan. *)
+let rec walk_expr f_expr f_stmt (e : expr) =
+  f_expr e;
+  let w = walk_expr f_expr f_stmt in
+  let wb = walk_block f_expr f_stmt in
+  match e.edesc with
+  | Call (_, args) | Apply (_, args) -> List.iter w args
+  | Generic_call (_, _, args) -> List.iter w args
+  | Method_call (r, _, args) -> w r; List.iter w args
+  | Assoc_call (_, _, args) -> List.iter w args
+  | Binary (_, a, b) -> w a; w b
+  | Unary (_, a) | Cast (a, _) | Ref a | Ref_mut a | Borrow a
+  | Deref a | Try a | Await a | Some_ctor a | Ok_ctor a
+  | Err_ctor a -> w a
+  | Array_lit es -> List.iter w es
+  | Array_repeat (a, _) -> w a
+  | Index (a, i) -> w a; w i
+  | Field (a, _) -> w a
+  | Struct_lit (_, fields, update) ->
+      List.iter (fun (_, fe) -> w fe) fields;
+      Option.iter w update
+  | Generic_struct_lit (_, _, fields, update) ->
+      List.iter (fun (_, fe) -> w fe) fields;
+      Option.iter w update
+  | Enum_lit (_, _, fields) | Generic_enum_lit (_, _, _, fields) ->
+      List.iter (fun (_, fe) -> w fe) fields
+  | If_expr (c, t, el) -> w c; wb t; Option.iter wb el
+  | Match_expr (s, arms) ->
+      w s;
+      List.iter
+        (fun (arm : match_arm) ->
+           Option.iter w arm.guard; wb arm.body)
+        arms
+  | Switch_expr (s, cases) ->
+      w s; List.iter (fun c -> wb c.sbody) cases
+  | Closure (_, b) -> w b
+  | Opt_chain (r, _, template) -> w r; w template
+  | Nullish (a, b) -> w a; w b
+  | Unsafe_expr b -> wb b
+  | Go_spawn (_, call) -> w call
+  | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _
+  | Ident _ | None_ctor -> ()
+
+and walk_block f_expr f_stmt (b : block) =
+  List.iter (walk_stmt f_expr f_stmt) b.stmts;
+  Option.iter (walk_expr f_expr f_stmt) b.tail
+
+and walk_stmt f_expr f_stmt (s : stmt) =
+  f_stmt s;
+  let w = walk_expr f_expr f_stmt in
+  let wb = walk_block f_expr f_stmt in
+  match s.sdesc with
+  | Let (_, _, e) | Let_const (_, _, e) | Expr_stmt e | Defer e ->
+      w e
+  | Place_assign (p, _, v) -> w p; w v
+  | Nullish_assign (p, v) -> w p; w v
+  | Return v -> Option.iter w v
+  | Block_stmt b | Arena_block b -> wb b
+  | While (c, b) -> w c; wb b
+  | For (_, lo, hi, b) -> w lo; w hi; wb b
+  | For_keys (_, r, b) -> w r; wb b
+  | Select_stmt arms ->
+      List.iter
+        (fun arm ->
+           (match arm.skind with
+            | Sel_recv (e, _) -> w e
+            | Sel_send (a, b) -> w a; w b
+            | Sel_default | Sel_timeout _ -> ());
+           wb arm.selbody)
+        arms
+  | Break | Continue | Handle_fails _ | Using_stmt _ -> ()
+
+(* Light type inference for cross-use hint values and
+   tuple field classification.  [None] is "not inferable
+   here" (the [VOther i64] placeholder convention); it
+   never guesses a concrete type. *)
+let rec infer_ty ctx env (e : expr) : ty option =
+  let known = function
+    | Some ty when ty <> i64_ty -> Some ty
+    | _ -> None
+  in
+  match e.edesc with
+  | Int_lit (_, Some p) -> Some (Prim p)
+  | Int_lit _ -> Some i64_ty
+  | Float_lit _ -> Some (Prim Sa_types.F64)
+  | String_lit _ -> Some (Prim Sa_types.Ptr)
+  | Bool_lit _ -> Some bool_ty
+  | Ident name -> (
+      match lookup env name with
+      | Some b -> (
+          match b.bvty with
+          | VOther ty when ty = i64_ty -> None
+          | v -> Some (ty_of_vty v))
+      | None -> None)
+  | Call (name, _) -> (
+      match Hashtbl.find_opt ctx.fns name with
+      | Some info -> (
+          match info.sync_ret with
+          | VOther ty when ty = i64_ty -> None
+          | v -> Some (ty_of_vty v))
+      | None -> None)
+  | Assoc_call ("String", "new", []) -> Some (Prim Sa_types.Ptr)
+  | Assoc_call ("Box", "new", [ a ]) ->
+      Option.map (fun t -> Box_ty t) (infer_ty ctx env a)
+  | Assoc_call (("Rc" | "Arc" as k), "new", [ a ]) ->
+      Option.map
+        (fun t -> Rc_ty ((if k = "Arc" then Arc else Rc), t))
+        (infer_ty ctx env a)
+  | Assoc_call ("Mutex", "new", [ a ]) ->
+      Option.map
+        (fun t -> Generic_ty ("Mutex", [ t ]))
+        (infer_ty ctx env a)
+  | Assoc_call _ -> None
+  | Struct_lit (name, _, _) -> Some (Struct_ty name)
+  | Enum_lit (name, _, _) -> Some (Enum_ty name)
+  | Generic_struct_lit (name, targs, _, _) ->
+      Some (Generic_ty (name, targs))
+  | Generic_enum_lit (name, targs, _, _) ->
+      Some (Generic_ty (name, targs))
+  | Cast (_, ty) -> Some ty
+  | Binary ((Eq | Ne | Lt | Le | Gt | Ge | And | Or), _, _) ->
+      Some bool_ty
+  | Binary (_, a, b) -> (
+      match known (infer_ty ctx env a) with
+      | Some _ as t -> t
+      | None -> infer_ty ctx env b)
+  | Unary (Not, _) -> Some bool_ty
+  | Unary (_, a) -> infer_ty ctx env a
+  | Ref a -> Option.map (fun t -> Ref_ty t) (infer_ty ctx env a)
+  | Ref_mut a ->
+      Option.map (fun t -> Mut_ref_ty t) (infer_ty ctx env a)
+  | Borrow a -> infer_ty ctx env a
+  | Deref a -> (
+      match infer_ty ctx env a with
+      | Some (Ref_ty t | Mut_ref_ty t | Box_ty t | Rc_ty (_, t)
+             | Refcell_ty t) -> Some t
+      | Some (Struct_ty name)
+        when String.length name > 10
+             && String.sub name 0 10 = "__BtGuard_" -> (
+          match List.assoc_opt name !mutex_elem_registry with
+          | Some elem -> Some elem
+          | None -> None)
+      | _ -> None)
+  | Some_ctor a ->
+      Option.map
+        (fun t -> Generic_ty ("Option", [ t ]))
+        (known (infer_ty ctx env a))
+  | Ok_ctor a ->
+      Option.map
+        (fun t -> Generic_ty ("Result", [ t; i64_ty ]))
+        (known (infer_ty ctx env a))
+  | Err_ctor a ->
+      Option.map
+        (fun t -> Generic_ty ("Result", [ i64_ty; t ]))
+        (known (infer_ty ctx env a))
+  | Array_lit elems -> (
+      let tys = List.map (infer_ty ctx env) elems in
+      if List.exists (fun t -> t = None) tys then None
+      else
+        let tys = List.map Option.get tys in
+        match tys with
+        | [] -> None
+        | t :: rest when List.for_all (fun u -> u = t) rest ->
+            Some (Array_ty (t, List.length tys))
+        | _ -> Some (Generic_ty ("__SlaTuple", tys)))
+  | Array_repeat (a, n) ->
+      Option.map (fun t -> Array_ty (t, n)) (infer_ty ctx env a)
+  | Index (a, i) -> (
+      match (infer_ty ctx env a, i.edesc) with
+      | Some (Vec_ty elem | Array_ty (elem, _) | Slice_ty elem), _
+        -> Some elem
+      | Some (Ref_ty t | Mut_ref_ty t), _ ->
+          (match t with
+           | Vec_ty elem | Array_ty (elem, _) | Slice_ty elem ->
+               Some elem
+           | Generic_ty ("__SlaTuple", tys) -> (
+               match i.edesc with
+               | Int_lit (lex, _) -> (
+                   match int_of_string_opt lex with
+                   | Some n -> List.nth_opt tys n
+                   | None -> None)
+               | _ -> None)
+           | _ -> None)
+      | Some (Generic_ty ("__SlaTuple", tys)), Int_lit (lex, _) -> (
+          match int_of_string_opt lex with
+          | Some n -> List.nth_opt tys n
+          | None -> None)
+      | Some (Struct_ty name), Int_lit (lex, _)
+        when List.mem_assoc name !pair_structs ->
+          List.assoc_opt lex (List.assoc name !pair_structs)
+      | _ -> None)
+  | Field (a, fname) -> (
+      match infer_ty ctx env a with
+      | Some (Generic_ty ("__SlaTuple", tys)) -> (
+          match int_of_string_opt fname with
+          | Some n -> List.nth_opt tys n
+          | None -> None)
+      | Some (Struct_ty name)
+        when List.mem_assoc name !pair_structs ->
+          List.assoc_opt fname (List.assoc name !pair_structs)
+      | Some (Struct_ty name) -> (
+          match Hashtbl.find_opt ctx.structs name with
+          | Some fields -> List.assoc_opt fname fields
+          | None -> None)
+      | Some (Array_ty (elem, _)) ->
+          if
+            String.length fname > 0
+            && String.for_all
+                 (fun c -> c >= '0' && c <= '9')
+                 fname
+          then Some elem
+          else None
+      | Some (Ref_ty t | Mut_ref_ty t | Box_ty t | Rc_ty (_, t)) ->
+          (match t with
+           | Struct_ty name -> (
+               match Hashtbl.find_opt ctx.structs name with
+               | Some fields -> List.assoc_opt fname fields
+               | None -> None)
+           | Generic_ty ("__SlaTuple", tys) -> (
+               match int_of_string_opt fname with
+               | Some n -> List.nth_opt tys n
+               | None -> None)
+           | _ -> None)
+      | _ -> None)
+  | Method_call (recv, mname, _) -> (
+      match mname with
+      | "clone" -> infer_ty ctx env recv
+      | "len" -> Some (Prim Sa_types.U64)
+      | "is_empty" | "is_ok" | "is_err" | "is_some" | "is_none" ->
+          Some bool_ty
+      | "into_inner" -> (
+          match infer_ty ctx env recv with
+          | Some (Generic_ty ("Mutex", [ elem ])) -> Some elem
+          | Some (Struct_ty name)
+            when String.length name > 10
+                 && String.sub name 0 10 = "__BtMutex_" ->
+              List.assoc_opt name !mutex_elem_registry
+          | _ -> None)
+      | "lock" | "try_lock" -> (
+          match infer_ty ctx env recv with
+          | Some (Generic_ty ("Mutex", [ elem ])) ->
+              Some (Struct_ty (guard_struct_name elem))
+          | _ -> None)
+      | "split_at_mut" -> (
+          match infer_ty ctx env recv with
+          | Some
+              ( Slice_ty elem | Vec_ty elem | Array_ty (elem, _)
+              | Mut_ref_ty (Slice_ty elem)
+              | Ref_ty (Slice_ty elem) ) ->
+              let half = Mut_ref_ty (Slice_ty elem) in
+              Some (Generic_ty ("__SlaTuple", [ half; half ]))
+          | _ -> None)
+      | "split_at" -> (
+          match infer_ty ctx env recv with
+          | Some
+              ( Slice_ty elem | Vec_ty elem | Array_ty (elem, _)
+              | Mut_ref_ty (Slice_ty elem)
+              | Ref_ty (Slice_ty elem) ) ->
+              let half = Ref_ty (Slice_ty elem) in
+              Some (Generic_ty ("__SlaTuple", [ half; half ]))
+          | _ -> None)
+      | _ -> (
+          match infer_ty ctx env recv with
+          | Some (Struct_ty tname | Enum_ty tname) -> (
+              match Hashtbl.find_opt ctx.methods (tname, mname) with
+              | Some info -> (
+                  match info.sync_ret with
+                  | VOther ty when ty = i64_ty -> None
+                  | v -> Some (ty_of_vty v))
+              | None -> None)
+          | Some (Vec_ty elem) when mname = "pop" ->
+              Some (Generic_ty ("Option", [ elem ]))
+          | Some (Generic_ty ("Option", [ elem ]))
+            when mname = "unwrap" -> Some elem
+          | Some (Generic_ty ("Result", [ ok; _ ]))
+            when mname = "unwrap" -> Some ok
+          | _ -> None))
+  | If_expr (_, t, el) -> (
+      let tail_ty b =
+        match b.tail with
+        | Some x -> infer_ty ctx env x
+        | None -> None
+      in
+      match known (tail_ty t) with
+      | Some _ as ty -> ty
+      | None -> (
+          match el with Some b -> tail_ty b | None -> None))
+  | _ -> None
+
+(* Cross-use-site hints for a let-bound Mutex construction:
+   scan the rest of the enclosing block for guards taken
+   from [name] (or [name[i]]) and for assignments / pushes
+   through those guards ([job.3 = split(..)],
+   [g.1.push(x)], [*g = v] for a direct element).  The
+   hint type comes from [infer_ty] on the assigned value;
+   conflicting hints for one field reject loudly. *)
+let mutex_field_hints ctx env name rest =
+  let guards = ref [] in
+  let is_mutex_place (e : expr) =
+    match e.edesc with
+    | Ident n -> n = name
+    | Index ({ edesc = Ident n; _ }, _) -> n = name
+    | _ -> false
+  in
+  let collect_guard (s : stmt) =
+    match s.sdesc with
+    | Let (g, _, init) | Let_const (g, _, init) -> (
+        match init.edesc with
+        | Method_call (recv, "lock", []) when is_mutex_place recv ->
+            guards := g :: !guards
+        | Ident src when List.mem src !guards ->
+            guards := g :: !guards
+        | _ -> ())
+    | _ -> ()
+  in
+  List.iter (walk_stmt (fun _ -> ()) collect_guard) rest;
+  (* Annotated locals later in the block help [infer_ty]
+     on hint values; they never shadow the outer env. *)
+  let extra_env = ref [] in
+  let collect_ann (s : stmt) =
+    match s.sdesc with
+    | Let (n, Some ty, _) | Let_const (n, Some ty, _)
+      when lookup env n = None
+           && not (List.exists (fun b -> b.bname = n) !extra_env) ->
+        extra_env :=
+          { bname = n; bvty = vty_of_ty ty; bloc = LPlain }
+          :: !extra_env
+    | _ -> ()
+  in
+  List.iter (walk_stmt (fun _ -> ()) collect_ann) rest;
+  let env = !extra_env @ env in
+  let hints = ref [] in
+  let add_hint span idx ty =
+    match List.assoc_opt idx !hints with
+    | Some old when old <> ty ->
+        err span
+          "conflicting cross-use types for a Mutex tuple \
+           field in the async subset (annotate the Mutex \
+           element type)"
+    | Some _ -> ()
+    | None -> hints := (idx, ty) :: !hints
+  in
+  let numeric_field fname =
+    if
+      String.length fname > 0
+      && String.for_all (fun c -> c >= '0' && c <= '9') fname
+    then int_of_string_opt fname
+    else None
+  in
+  (* [g.1] desugars to an index in the parser, so both
+     place shapes name a tuple field. *)
+  let guard_field (e : expr) =
+    match e.edesc with
+    | Field ({ edesc = Ident g; _ }, fname)
+      when List.mem g !guards -> numeric_field fname
+    | Index ({ edesc = Ident g; _ }, { edesc = Int_lit (lex, _); _ })
+      when List.mem g !guards -> int_of_string_opt lex
+    | _ -> None
+  in
+  let scan_expr (e : expr) =
+    match e.edesc with
+    | Method_call (recv, "push", [ x ]) -> (
+        let idx =
+          match guard_field recv with
+          | Some _ as idx -> idx
+          | None -> (
+              match recv.edesc with
+              | Deref { edesc = Ident g; _ }
+                when List.mem g !guards -> Some 0
+              | _ -> None)
+        in
+        match (idx, infer_ty ctx env x) with
+        | Some idx, Some ty -> add_hint e.espan idx (Vec_ty ty)
+        | _ -> ())
+    | _ -> ()
+  in
+  let scan_stmt (s : stmt) =
+    match s.sdesc with
+    | Place_assign (place, None, value) -> (
+        match place.edesc with
+        | Field _ | Index _ -> (
+            match (guard_field place, infer_ty ctx env value) with
+            | Some idx, Some ty -> add_hint s.sspan idx ty
+            | _ -> ())
+        | Deref { edesc = Ident g; _ }
+          when List.mem g !guards -> (
+            match infer_ty ctx env value with
+            | Some ty -> add_hint s.sspan 0 ty
+            | None -> ())
+        | _ -> ())
+    | _ -> ()
+  in
+  List.iter (walk_stmt scan_expr scan_stmt) rest;
+  !hints
+
+(* Is this initializer a Mutex construction whose tuple
+   fields may need cross-use hints? *)
+let mutex_hint_shape (e : expr) =
+  match e.edesc with
+  | Assoc_call ("Mutex", "new", [ _ ]) -> true
+  | Method_call
+      ( { edesc = Array_lit _; _ }, "map",
+        [ { edesc =
+              Closure
+                ( [ p ],
+                  { edesc =
+                      Assoc_call
+                        ("Mutex", "new", [ { edesc = Ident n; _ } ]);
+                    _ } );
+            _ } ] ) ->
+      n = p.cpname
+  | _ -> false
 
 let child_field_name = function 0 -> "child" | _ -> "child2"
 
@@ -1308,6 +1925,256 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
           in
           (pre, expr ~span (Call (name, args')), v)))
   | Method_call (recv, mname, args) -> (
+      (* slabob r7f: array [.map] expansion.  A fixed array
+         (literal, repeat, or a place/call of array type)
+         mapped with a one-parameter closure -- including a
+         constructor/associated-function value, which the
+         parser already turned into [|x| Mutex::new(x)], and
+         a plain function name ([.map(rl)]) -- expands to
+         the array literal of per-element applications, in
+         element order.  Substituting the element expression
+         for the parameter is what lets [Mutex::new] see
+         each tuple literal and infer its element type
+         (with cross-use hints for [Vec::new()] fields);
+         a parameter used zero times evaluates and drops
+         the element, several times requires a pure-copy
+         element or binds it once to a temporary (a tuple
+         literal used several times rejects loudly, as it
+         cannot be bound without a tuple type).  Option /
+         Result / iterator [.map] receivers are not arrays
+         and keep their existing paths. *)
+      let array_map =
+        match (mname, args) with
+        | "map", [ arg ] -> (
+            let closure =
+              match arg.edesc with
+              | Closure ([ p ], body) ->
+                  (match p.cpty with
+                   | Some _ ->
+                       Sla_error.warn arg.espan
+                         "array map closure parameter type                           annotation is not checked against                           the element type (proof omitted)"
+                   | None -> ());
+                  Some (p.cpname, body)
+              | Ident f when lookup env f = None ->
+                  let p =
+                    Printf.sprintf "__sla_mapfn%d"
+                      span.Sla_error.start
+                  in
+                  Some
+                    ( p,
+                      expr ~span
+                        (Call (f, [ ident ~span p ])) )
+              | _ -> None
+            in
+            match closure with
+            | None -> None
+            | Some (pname, body) -> (
+                let elems_opt =
+                  match recv.edesc with
+                  | Array_lit elems -> Some ([], env, elems)
+                  | Array_repeat (v, n) ->
+                      if n > 1 && not (pure_copy_expr v) then
+                        err span
+                          "array repeat element is not a pure \
+                           copy in the array map subset \
+                           ([v; n].map(..) would evaluate v \
+                           n times)";
+                      Some ([], env, List.init n (fun _ -> v))
+                  | _ -> (
+                      match infer_ty ctx env recv with
+                      | Some (Array_ty (elem_ty, n)) ->
+                          if n = 0 then
+                            err span
+                              "cannot infer the array map \
+                               result element type of an empty \
+                               array in the async subset";
+                          (match recv.edesc with
+                           | Ident _ | Field _ | Index _ ->
+                               Some
+                                 ( [], env,
+                                   List.init n (fun i ->
+                                       expr ~span
+                                         (Index
+                                            ( recv,
+                                              int_lit ~span i ))) )
+                           | _ ->
+                               let (pre, recv', rv) = rw recv in
+                               let tmp = fresh ctx "maparr" in
+                               Some
+                                 ( pre
+                                   @ [ stmt ~span
+                                         (Let
+                                            ( tmp,
+                                              Some
+                                                (Array_ty
+                                                   (elem_ty, n)),
+                                              recv' )) ],
+                                   { bname = tmp; bvty = rv;
+                                     bloc = LPlain }
+                                   :: env,
+                                   List.init n (fun i ->
+                                       expr ~span
+                                         (Index
+                                            ( ident ~span tmp,
+                                              int_lit ~span i ))) ))
+                      | _ -> None)
+                in
+                match elems_opt with
+                | None -> None
+                | Some (_, _, []) ->
+                    err span
+                      "cannot infer the array map result \
+                       element type of an empty array in the \
+                       async subset"
+                | Some (pre0, env', elems) ->
+                    let (pre, results, vtys) =
+                      List.fold_left
+                        (fun (pre, results, vtys) elem ->
+                           let (body', uses) =
+                             if pname = "_" then (body, 0)
+                             else subst_ident pname elem body
+                           in
+                           let (pre1, env'', body'') =
+                             if uses = 1 || pure_copy_expr elem
+                             then ([], env', body')
+                             else if uses = 0 then
+                               (* Evaluate and drop the element,
+                                  as Rust does. *)
+                               let (p, elem', _) =
+                                 rw_expr ctx mode env'
+                                   ~allow_await:false elem
+                               in
+                               ( p
+                                 @ [ stmt ~span
+                                       (Expr_stmt elem') ],
+                                 env', body' )
+                             else
+                               match elem.edesc with
+                               | Array_lit _ -> (
+                                   (* Bind the tuple once under
+                                      its tuple type so field
+                                      reads share one value. *)
+                                   let tys =
+                                     match infer_ty ctx env' elem with
+                                     | Some
+                                         (Generic_ty
+                                            ("__SlaTuple", tys)) ->
+                                         Some tys
+                                     | Some (Array_ty (t, n)) ->
+                                         Some
+                                           (List.init n
+                                              (fun _ -> t))
+                                     | _ -> None
+                                   in
+                                   match tys with
+                                   | None ->
+                                       err span
+                                         "array map closure uses \
+                                          a tuple element \
+                                          several times in the \
+                                          async subset and its \
+                                          field types are not \
+                                          inferable (bind the \
+                                          fields first)"
+                                   | Some tys ->
+                                       let (p, elem', _) =
+                                         rw_expr ctx mode env'
+                                           ~allow_await:false elem
+                                       in
+                                       let tmp =
+                                         fresh ctx "mapelem"
+                                       in
+                                       let ann =
+                                         Generic_ty
+                                           ("__SlaTuple", tys)
+                                       in
+                                       let (body'', _) =
+                                         subst_ident pname
+                                           (ident ~span tmp) body
+                                       in
+                                       ( p
+                                         @ [ stmt ~span
+                                               (Let
+                                                  ( tmp,
+                                                    Some
+                                                      (rewrite_ty
+                                                         ann),
+                                                    elem' )) ],
+                                         { bname = tmp;
+                                           bvty = vty_of_ty ann;
+                                           bloc = LPlain }
+                                         :: env',
+                                         body'' ))
+                               | _ ->
+                                   let (p, elem', ev) =
+                                     rw_expr ctx mode env'
+                                       ~allow_await:false elem
+                                   in
+                                   let tmp =
+                                     fresh ctx "mapelem"
+                                   in
+                                   let ann =
+                                     match ev with
+                                     | VOther ty when ty = i64_ty ->
+                                         None
+                                     | _ ->
+                                         Some
+                                           (rewrite_ty
+                                              (ty_of_vty ev))
+                                   in
+                                   let (body'', _) =
+                                     subst_ident pname
+                                       (ident ~span tmp) body
+                                   in
+                                   ( p
+                                     @ [ stmt ~span
+                                           (Let
+                                              (tmp, ann, elem')) ],
+                                     { bname = tmp; bvty = ev;
+                                       bloc = LPlain }
+                                     :: env',
+                                     body'' )
+                           in
+                           let (p, result, v) =
+                             rw_expr ctx mode env''
+                               ~allow_await:false body''
+                           in
+                           ( pre @ pre1 @ p,
+                             results @ [ result ], vtys @ [ v ] ))
+                        (pre0, [], []) elems
+                    in
+                    let concrete =
+                      List.filter_map
+                        (function
+                          | VOther ty when ty = i64_ty -> None
+                          | v -> Some (ty_of_vty v))
+                        vtys
+                    in
+                    let elem_ty =
+                      match concrete with
+                      | [] ->
+                          Sla_error.warn span
+                            "array map result element type                              not inferable; classified as i64                              (proof omitted)";
+                          i64_ty
+                      | t :: rest ->
+                          if List.for_all (fun u -> u = t) rest
+                          then t
+                          else
+                            err span
+                              "array map closure returns \
+                               inconsistent element types in \
+                               the async subset"
+                    in
+                    Some
+                      ( pre,
+                        expr ~span (Array_lit results),
+                        VOther
+                          (Array_ty (elem_ty, List.length elems)) )))
+        | _ -> None
+      in
+      match array_map with
+      | Some result -> result
+      | None -> (
       let (pre, recv', rv) = rw recv in
       let (pre2, args', _) = rw_list args in
       (* BT dyn dispatch: [obj.m()] on a fat pointer, an
@@ -1571,6 +2438,8 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                   "Mutex::into_inner through a reference is \
                    not in the async subset (it consumes the \
                    mutex)";
+              Sla_error.warn span
+                "Mutex::into_inner copies the payload out;                  the payload box and mutex handle are not                  reclaimed (downgrade)";
               ( pre @ pre2,
                 mutex_payload_place span elem recv',
                 vty_of_ty elem )
@@ -1605,6 +2474,35 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                 | (VOptFut elem, "unwrap") -> VFut elem
                 | (VVecFut _, "len") -> VScalar (Prim Sa_types.U64)
                 | (VVecFut _, "push") -> VScalar (Prim Sa_types.Void)
+                | ( VOther
+                      ( Slice_ty elem | Vec_ty elem
+                      | Array_ty (elem, _)
+                      | Ref_ty (Slice_ty elem)
+                      | Mut_ref_ty (Slice_ty elem) ),
+                    "split_at_mut" ) ->
+                    (* slabob r7f: classification only; the
+                       lowering of [split_at_mut] is its own
+                       loud wall.  The receiver borrow
+                       mutability is not tracked in [vty], so
+                       a shared receiver is classified as the
+                       mutable halves Rust would reject --
+                       the tuple field types are what the
+                       Mutex construction needs. *)
+                    (match rv with
+                     | VOther (Mut_ref_ty (Slice_ty _)) -> ()
+                     | _ ->
+                         Sla_error.warn span
+                           "split_at_mut receiver mutability                             is not tracked; halves classified                             as &mut [T] (proof omitted)");
+                    let half = Mut_ref_ty (Slice_ty elem) in
+                    VOther (Generic_ty ("__SlaTuple", [ half; half ]))
+                | ( VOther
+                      ( Slice_ty elem | Vec_ty elem
+                      | Array_ty (elem, _)
+                      | Ref_ty (Slice_ty elem)
+                      | Mut_ref_ty (Slice_ty elem) ),
+                    "split_at" ) ->
+                    let half = Ref_ty (Slice_ty elem) in
+                    VOther (Generic_ty ("__SlaTuple", [ half; half ]))
                 | (VOther (Vec_ty elem), "pop") ->
                     VOther (Generic_ty ("Option", [ elem ]))
                 | (VOther (Generic_ty ("Option", [ elem ])), "unwrap") ->
@@ -1724,7 +2622,7 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
               in
               ( pre @ pre2,
                 expr ~span (Method_call (recv', mname, args')),
-                v )))
+                v ))))
   | Assoc_call (tname, member, args) ->
       rw_assoc ctx mode env ~allow_await span tname member args
   | Binary ((And | Or) as op, a, b) ->
@@ -1757,15 +2655,60 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
       (pre, expr ~span (If_expr (cond', then_b', else_b')), VOther i64_ty)
   | Array_lit elems ->
       let (pre, elems', vtys) = rw_list elems in
+      (* slabob r7f: an array of tuple literals classifies
+         its element as the tuple struct type, so
+         [pairs[i].0] and a tuple field taken from
+         [sides[0]] carry the tuple type instead of a
+         nested-array placeholder.  The literal itself is
+         unchanged; lowering a nested array literal stays
+         its own loud wall. *)
+      let tuple_elem_ty =
+        let tys_of (e : expr) =
+          match e.edesc with
+          | Array_lit fields when fields <> [] -> (
+              match infer_ty ctx env e with
+              | Some (Generic_ty ("__SlaTuple", tys)) -> Some tys
+              | Some (Array_ty (t, n)) ->
+                  Some (List.init n (fun _ -> t))
+              | _ -> None)
+          | _ -> None
+        in
+        match List.map tys_of elems with
+        | Some tys :: rest
+          when List.for_all (fun t -> t = Some tys) rest ->
+            Sla_error.warn span
+              "array of tuple literals classified with a                tuple element type; a genuine nested array                would be misread (ambiguous form)";
+            Some (tuple_struct_ty (List.map rewrite_ty tys))
+        | _ -> None
+      in
       let elem_ty =
-        match vtys with v :: _ -> ty_of_vty v | [] -> i64_ty
+        match tuple_elem_ty with
+        | Some ty -> ty
+        | None -> (
+            match vtys with v :: _ -> ty_of_vty v | [] -> i64_ty)
       in
       (pre, expr ~span (Array_lit elems'),
        VOther (Array_ty (elem_ty, List.length elems)))
   | Array_repeat (v, n) ->
       let (pre, v', vv) = rw v in
+      let elem_ty =
+        match v.edesc with
+        | Array_lit fields when fields <> [] -> (
+            match infer_ty ctx env v with
+            | Some (Generic_ty ("__SlaTuple", tys)) ->
+                Sla_error.warn span
+                  "array repeat of a tuple literal                    classified with a tuple element type; a                    genuine nested array would be misread                    (ambiguous form)";
+                tuple_struct_ty (List.map rewrite_ty tys)
+            | Some (Array_ty (t, m)) ->
+                Sla_error.warn span
+                  "array repeat of a tuple literal                    classified with a tuple element type; a                    genuine nested array would be misread                    (ambiguous form)";
+                tuple_struct_ty
+                  (List.init m (fun _ -> rewrite_ty t))
+            | _ -> ty_of_vty vv)
+        | _ -> ty_of_vty vv
+      in
       (pre, expr ~span (Array_repeat (v', n)),
-       VOther (Array_ty (ty_of_vty vv, n)))
+       VOther (Array_ty (elem_ty, n)))
   | Index (a, ({ edesc = Int_lit (lexeme, _); _ } as i))
     when String.length lexeme > 0
          && String.for_all (fun c -> c >= '0' && c <= '9') lexeme -> (
@@ -1809,6 +2752,17 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
              | VVecFut elem -> VFut elem
              | VOther (Vec_ty elem) -> vty_of_ty elem
              | VOther (Array_ty (elem, _)) -> vty_of_ty elem
+             | VOther (Generic_ty ("__SlaTuple", tys)) -> (
+                 (* slabob r7f: destructuring a tuple value
+                    ([let (b1, b2) = boxes.split_at_mut(at)])
+                    binds each field type. *)
+                 match List.nth_opt tys (int_of_string lexeme) with
+                 | Some ty -> vty_of_ty ty
+                 | None -> VOther i64_ty)
+             | VOther (Slice_ty elem) -> vty_of_ty elem
+             | VOther (Ref_ty (Slice_ty elem))
+             | VOther (Mut_ref_ty (Slice_ty elem)) ->
+                 vty_of_ty elem
              | _ -> VOther i64_ty) ))
   | Index (a, i) ->
       let (pre, a', av) = rw a in
@@ -1826,6 +2780,9 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
         | VOther (Vec_ty (Struct_ty "__SlaTask")) -> VTask i64_ty
         | VOther (Vec_ty elem) -> vty_of_ty elem
         | VOther (Array_ty (elem, _)) -> vty_of_ty elem
+        | VOther (Slice_ty elem) -> vty_of_ty elem
+        | VOther (Ref_ty (Slice_ty elem))
+        | VOther (Mut_ref_ty (Slice_ty elem)) -> vty_of_ty elem
         | _ -> VOther i64_ty
       in
       (pre @ pre2, expr ~span (Index (a', i')), v)
@@ -2501,14 +3458,122 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
                    (a type-alias element is not expanded; \
                    annotate Mutex<(...)> with the tuple type)"
             | None, Array_lit elems ->
-                let (pre, elems', vtys) =
-                  List.fold_left
-                    (fun (pre, es, vs) e ->
-                       let (p, e', v) = rw e in
-                       (pre @ p, es @ [ e' ], vs @ [ v ]))
-                    ([], [], []) elems
+                (* slabob r7f: each tuple field infers from
+                   its own classification, a nested tuple
+                   literal recurses, and a field that is not
+                   inferable at the construction site
+                   ([Vec::new()], [None], an unknown-typed
+                   value) takes its type from a cross-use
+                   hint ([job.3 = split(..)] in the rest of
+                   the block) or rejects loudly naming the
+                   field. *)
+                let rec rw_field idx (e : expr) =
+                  let hint =
+                    match idx with
+                    | Some i ->
+                        List.assoc_opt i ctx.bt_mutex_field_hints
+                    | None -> None
+                  in
+                  let field_err what =
+                    err e.espan
+                      (Printf.sprintf
+                         "cannot infer the Mutex tuple field \
+                          %s type in the async subset (%s; \
+                          annotate the binding, e.g. let m: \
+                          Mutex<(i64, Vec<i64>)> = \
+                          Mutex::new((0, Vec::new())); a \
+                          later guard assignment \
+                          [g.%s = value] or push also fixes \
+                          the type)"
+                         (match idx with
+                          | Some i -> string_of_int i
+                          | None -> "nested")
+                         what
+                         (match idx with
+                          | Some i -> string_of_int i
+                          | None -> "N"))
+                  in
+                  match e.edesc with
+                  | Array_lit fields when fields <> [] ->
+                      Sla_error.warn e.espan
+                        "nested tuple/array literal in a                          Mutex element read as a tuple                          (ambiguous form)";
+                      let (pre, fields', tys) =
+                        List.fold_left
+                          (fun (pre, es, tys) fe ->
+                             let (p, fe', ty) =
+                               rw_field None fe
+                             in
+                             (pre @ p, es @ [ fe' ], tys @ [ ty ]))
+                          ([], [], []) fields
+                      in
+                      let tys' = List.map rewrite_ty tys in
+                      ignore (tuple_struct_ty tys');
+                      ( pre,
+                        expr ~span
+                          (Struct_lit
+                             ( tuple_struct_name tys',
+                               List.mapi
+                                 (fun i fe ->
+                                    (string_of_int i, fe))
+                                 fields',
+                               None )),
+                        Generic_ty ("__SlaTuple", tys) )
+                  | Assoc_call ("Vec", ("new" | "with_capacity"), _)
+                  | None_ctor -> (
+                      match hint with
+                      | Some ty ->
+                          Sla_error.warn e.espan
+                            "Mutex tuple field type inferred                              from a later guard assignment/push                              (cross-use inference; other array                              elements assumed the same type)";
+                          let (pre, e', _) = rw e in
+                          (pre, e', ty)
+                      | None ->
+                          field_err
+                            "an empty Vec/None carries no \
+                             element type")
+                  | Some_ctor _ | Ok_ctor _ | Err_ctor _
+                    when infer_ty ctx env e = None -> (
+                      match hint with
+                      | Some ty ->
+                          let (pre, e', _) = rw e in
+                          (pre, e', ty)
+                      | None ->
+                          field_err
+                            "the constructor payload type is \
+                             not inferable")
+                  | _ ->
+                      let (pre, e', v) = rw e in
+                      let ty =
+                        match v with
+                        | VScalar ty -> ty
+                        | VOther ty when ty <> i64_ty -> ty
+                        | VMutex elem ->
+                            Generic_ty ("Mutex", [ elem ])
+                        | VChan elem -> Generic_ty ("Chan", [ elem ])
+                        | VDyn t -> Struct_ty ("__BtDyn_" ^ t)
+                        | _ -> (
+                            match infer_ty ctx env e with
+                            | Some ty when ty <> i64_ty -> ty
+                            | _ -> (
+                                match hint with
+                                | Some ty -> ty
+                                | None ->
+                                    field_err
+                                      "the field value type is \
+                                       not inferable; \
+                                       future/task/guard \
+                                       elements are not \
+                                       modelled"))
+                      in
+                      (pre, e', ty)
                 in
-                let tys = List.map elem_ty_of_vty vtys in
+                let (pre, elems', tys) =
+                  List.fold_left
+                    (fun (pre, es, tys) (i, e) ->
+                       let (p, e', ty) = rw_field (Some i) e in
+                       (pre @ p, es @ [ e' ], tys @ [ ty ]))
+                    ([], [], [])
+                    (List.mapi (fun i e -> (i, e)) elems)
+                in
                 let tys' = List.map rewrite_ty tys in
                 ignore (tuple_struct_ty tys');
                 ( pre,
@@ -2523,16 +3588,39 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
             | Some hint, _ ->
                 let (pre, a', _) = rw a in
                 (pre, a', hint)
-            | None, Assoc_call ("Vec", "new", []) ->
-                err span
-                  "cannot infer the Mutex element type of \
-                   Mutex::new(Vec::new()) in the async subset \
-                   (annotate the binding, e.g. \
-                   let m: Mutex<Vec<i64>> = \
-                   Mutex::new(Vec::new());)"
+            | None, Assoc_call ("Vec", ("new" | "with_capacity"), _)
+            | None, None_ctor -> (
+                (* slabob r7f: a direct empty-Vec element
+                   takes a cross-use hint ([*g = value] /
+                   [g.push(x)] through a guard) when the
+                   binding is let-bound; otherwise the r7e
+                   loud boundary stands. *)
+                match
+                  List.assoc_opt 0 ctx.bt_mutex_field_hints
+                with
+                | Some ty ->
+                    Sla_error.warn span
+                      "Mutex element type inferred from a                        later guard assignment/push (cross-use                        inference)";
+                    let (pre, a', _) = rw a in
+                    (pre, a', ty)
+                | None ->
+                    err span
+                      "cannot infer the Mutex element type of \
+                       Mutex::new(Vec::new()) in the async \
+                       subset (annotate the binding, e.g. \
+                       let m: Mutex<Vec<i64>> = \
+                       Mutex::new(Vec::new());)")
             | None, _ ->
                 let (pre, a', av) = rw a in
-                (pre, a', elem_ty_of_vty av)
+                let elem =
+                  match av with
+                  | VOther ty when ty = i64_ty -> (
+                      match infer_ty ctx env a with
+                      | Some ty when ty <> i64_ty -> ty
+                      | _ -> elem_ty_of_vty av)
+                  | _ -> elem_ty_of_vty av
+                in
+                (pre, a', elem)
           in
           (match elem with
            | Ty_var _ | Closure_ty _ ->
@@ -3409,12 +4497,18 @@ and rw_stmts_plain ctx mode env stmts : stmt list * binding list =
                | None ->
                    let rec find_mutex = function
                      | Generic_ty ("Mutex", [ elem ]) -> Some elem
-                     | Rc_ty (_, t) | Box_ty t | Vec_ty t | Ref_ty t ->
+                     | Rc_ty (_, t) | Box_ty t | Vec_ty t | Ref_ty t
+                     | Mut_ref_ty t | Slice_ty t | Array_ty (t, _) ->
                          find_mutex t
+                     | Generic_ty (_, args) ->
+                         List.find_map find_mutex args
                      | _ -> None
                    in
                    let saved_hint = ctx.bt_mutex_hint in
                    let saved_chan_hint = ctx.chan_hint in
+                   let saved_field_hints =
+                     ctx.bt_mutex_field_hints
+                   in
                    (match ann with
                     | Some ty ->
                         ctx.bt_mutex_hint <- find_mutex ty;
@@ -3423,9 +4517,18 @@ and rw_stmts_plain ctx mode env stmts : stmt list * binding list =
                              ctx.chan_hint <- Some elem
                          | _ -> ())
                     | None -> ());
+                   (* slabob r7f: cross-use-site field hints
+                      from the rest of this block for a
+                      let-bound Mutex tuple construction
+                      ([let jobs = [(..), (..)].map(Mutex::new)]
+                      with [job.3 = split(..)] later). *)
+                   if mutex_hint_shape init then
+                     ctx.bt_mutex_field_hints <-
+                       mutex_field_hints ctx env name rest;
                    let r = rw_expr ctx mode env ~allow_await init in
                    ctx.bt_mutex_hint <- saved_hint;
                    ctx.chan_hint <- saved_chan_hint;
+                   ctx.bt_mutex_field_hints <- saved_field_hints;
                    r
              in
              let bvty =
@@ -3924,6 +5027,10 @@ and rw_field ctx mode env ~allow_await span a fname =
         match List.assoc_opt fname (List.assoc tname !pair_structs) with
         | Some ty -> vty_of_ty ty
         | None -> VOther i64_ty)
+    | (VOther (Array_ty (elem, _)), fname)
+      when String.length fname > 0
+           && String.for_all (fun c -> c >= '0' && c <= '9') fname ->
+        vty_of_ty elem
     | (VPair, ("left" | "right")) -> VScalar i64_ty
     | (VEither, ("side" | "value")) -> VScalar i64_ty
     | (VOther (Struct_ty tname), _) -> (
@@ -5193,6 +6300,11 @@ let uses_async_surface (prog : program) =
           _ ) ->
         true
     | Call (_, args) | Apply (_, args) -> List.exists expr_uses args
+    | Method_call (_, "map", [ { edesc = Closure _; _ } ]) ->
+        (* slabob r7f: array [.map] expansion lives in this
+           transform; Option/Result/iterator maps pass
+           through unchanged. *)
+        true
     | Method_call (r, _, args) ->
         expr_uses r || List.exists expr_uses args
     | Assoc_call (_, _, args) -> List.exists expr_uses args
@@ -5886,7 +6998,8 @@ let transform_program (prog : program) : program =
         structs = Hashtbl.create 16; fresh = 0;
         traits = Hashtbl.create 8; dyn_tags = Hashtbl.create 16;
         dyn_tag_counter = Hashtbl.create 8; bt_decls = [];
-        bt_mutex_elems = []; bt_mutex_hint = None; bt_dyn_used = [];
+        bt_mutex_elems = []; bt_mutex_hint = None;
+        bt_mutex_field_hints = []; bt_dyn_used = [];
         fn_sigs = Hashtbl.create 16; chan_payloads = [];
         chan_hint = None; go_chan_used = false }
     in

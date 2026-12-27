@@ -10234,6 +10234,93 @@ let test_slabob_rattle () =
      fn main() -> i32 { let m = Mutex::new((42, 0)); \
        return take(&m) as i32; }"
     "into_inner through a reference";
+  (* slabob r7f: array [.map] with a constructor value
+     (bob render.rt:496 [[(b1, from, sides[0], Vec::new()),
+     (..)].map(Mutex::new)]).  The map expands to per-element
+     applications, so [Mutex::new] sees each tuple literal;
+     a [Vec::new()] field takes its element type from a
+     later guard assignment/push in the same block
+     (cross-use-site inference) or rejects loudly. *)
+  expect_run "slabob array map mutex scalar exit42"
+    "fn main() -> i32 { \
+       let jobs = [40, 2].map(Mutex::new); \
+       { let g = jobs[0].lock(); if *g != 40 { return 1; } } \
+       let vals = jobs.map(|job| job.into_inner()); \
+       return vals[0] as i32 + vals[1] as i32; }"
+    42;
+  expect_run "slabob array map mutex tuple crossuse exit42"
+    "struct Node { v: i64 } \
+     fn make() -> Vec<Node> { \
+       let v: Vec<Node> = Vec::new(); \
+       v.push(Node { v: 21 }); return v; } \
+     fn main() -> i32 { \
+       let jobs = [(20, Vec::new()), (22, Vec::new())] \
+         .map(Mutex::new); \
+       { let g = jobs[0].lock(); g.1 = make(); \
+         if g.1[0].v != 21 { return 1; } } \
+       { let g = jobs[1].lock(); g.1 = make(); \
+         if g.1[0].v != 21 { return 2; } } \
+       let sides = jobs.map(|job| job.into_inner().0); \
+       return sides[0] as i32 + sides[1] as i32; }"
+    42;
+  expect_run "slabob array map mutex push hint exit42"
+    "fn main() -> i32 { \
+       let jobs = [(0, Vec::new()), (0, Vec::new())] \
+         .map(Mutex::new); \
+       { let g = jobs[0].lock(); g.1.push(40); } \
+       { let g = jobs[1].lock(); g.1.push(2); } \
+       let vals = jobs.map(|job| job.into_inner().1[0]); \
+       return vals[0] as i32 + vals[1] as i32; }"
+    42;
+  expect_run "slabob mutex direct crossuse exit42"
+    "struct Node { v: i64 } \
+     fn make() -> Vec<Node> { \
+       let v: Vec<Node> = Vec::new(); \
+       v.push(Node { v: 42 }); return v; } \
+     fn main() -> i32 { \
+       let m = Mutex::new(Vec::new()); \
+       { let g = m.lock(); *g = make(); } \
+       return m.into_inner()[0].v as i32; }"
+    42;
+  expect_run "slabob array map ident and fn name exit42"
+    "fn inc(x: i64) -> i64 { return x + 1; } \
+     fn main() -> i32 { \
+       let t: [i64; 3] = [39, 1, 1]; \
+       let a = t.map(|x| x + 0); \
+       let b = [0, 0].map(inc); \
+       return a[0] as i32 + a[1] as i32 + a[2] as i32 \
+         + b[0] as i32; }"
+    42;
+  expect_run "slabob array map tuple multiuse exit42"
+    "fn main() -> i32 { \
+       let a = [(40, 0), (2, 0)].map(|t| t.0 + t.1); \
+       return a[0] as i32 + a[1] as i32; }"
+    42;
+  expect_sla_error "slabob array map mutex field uninferrable rejected"
+    "fn main() -> i32 { \
+       let jobs = [(40, Vec::new()), (2, Vec::new())] \
+         .map(Mutex::new); \
+       return 0; }"
+    "cannot infer the Mutex tuple field 1 type";
+  expect_sla_error "slabob array map empty rejected"
+    "fn main() -> i32 { let a = [].map(|x| x + 1); return 0; }"
+    "cannot infer the array map result element type";
+  expect_sla_error "slabob mutex conflicting crossuse rejected"
+    "struct Node { v: i64 } \
+     fn make() -> Vec<Node> { \
+       let v: Vec<Node> = Vec::new(); return v; } \
+     fn main() -> i32 { \
+       let jobs = [(0, Vec::new()), (0, Vec::new())] \
+         .map(Mutex::new); \
+       { let g = jobs[0].lock(); g.1 = make(); } \
+       { let g = jobs[1].lock(); g.1.push(2); } \
+       return 0; }"
+    "conflicting cross-use types";
+  expect_sla_error "slabob array repeat map impure rejected"
+    "fn f() -> i64 { return 40; } \
+     fn main() -> i32 { \
+       let a = [f(); 2].map(|x| x + 1); return 0; }"
+    "array repeat element is not a pure copy";
   expect_sla_error "slabob const assert fails loudly"
     "@rattle_compat; \
      pub const fn pack(s: &str) -> u128 { \
