@@ -150,15 +150,15 @@ let dyn_trait_of = function
       String.sub name 8 (String.length name - 8)
   | _ -> ""
 
-let mutex_struct_name elem =
-  match elem with
-  | Prim p -> "__BtMutex_" ^ Sa_types.prim_type_name p
-  | _ -> "__BtMutex_other"
-
-let guard_struct_name elem =
-  match elem with
-  | Prim p -> "__BtGuard_" ^ Sa_types.prim_type_name p
-  | _ -> "__BtGuard_other"
+(* slabob r7e: Mutex<T>/guard struct names mangle the
+   (rewritten) element type, so distinct non-scalar elements
+   (tuple/Vec/String/Result/struct payloads) never share the
+   old "__BtMutex_other" shape.  The registry lets
+   [vty_of_ty] recover the element from a generated struct
+   name; it is reset per program transform with
+   [pair_structs].  The naming functions themselves live in
+   the [rewrite_ty] recursion group below. *)
+let mutex_elem_registry : (string * ty) list ref = ref []
 
 (* face4: generated pair structs for tuple types
    [(A, B)] (fields ["0"]/["1"]); registered by
@@ -196,7 +196,32 @@ let arr_struct_ty elem n =
     (Printf.sprintf "__SlaArr%d_%s" n (ty_mangle elem))
     (List.init n (fun i -> (string_of_int i, elem)))
 
-let rec rewrite_ty = function
+let rec mutex_struct_name elem =
+  let elem = rewrite_ty elem in
+  let name =
+    match elem with
+    | Prim p -> "__BtMutex_" ^ Sa_types.prim_type_name p
+    | ty -> "__BtMutex_" ^ ty_mangle ty
+  in
+  if not (List.mem_assoc name !mutex_elem_registry) then
+    mutex_elem_registry := (name, elem) :: !mutex_elem_registry;
+  name
+
+and mutex_payload_name elem =
+  "__BtMutexPayload_" ^ ty_mangle (rewrite_ty elem)
+
+and guard_struct_name elem =
+  let elem = rewrite_ty elem in
+  let name =
+    match elem with
+    | Prim p -> "__BtGuard_" ^ Sa_types.prim_type_name p
+    | ty -> "__BtGuard_" ^ ty_mangle ty
+  in
+  if not (List.mem_assoc name !mutex_elem_registry) then
+    mutex_elem_registry := (name, elem) :: !mutex_elem_registry;
+  name
+
+and rewrite_ty = function
   | Generic_ty ("Chan", [ _elem ]) -> Prim Sa_types.U64
   | Generic_ty ("__SlaTuple", tys) ->
       tuple_struct_ty (List.map rewrite_ty tys)
@@ -259,6 +284,11 @@ type vty =
   | VDyn of string (* BT: dyn Trait fat pointer *)
   | VMutex of ty (* BT: Mutex<elem> *)
   | VGuard of ty (* BT: Mutex guard *)
+  | VTryGuard of ty (* slabob r7e: Result<guard, _> of try_lock *)
+  | VMutexRef of ty
+      (* slabob r7e: [&Mutex<T>] parameter (the parser splits
+         the reference into [pref], so the binding records it;
+         [into_inner] through it rejects loudly) *)
   | VJoin (* BT: thread JoinHandle *)
   | VChan of ty (* face4: Chan<payload> handle *)
   | VChanRecv of ty (* face4: (payload, closed) pair *)
@@ -289,20 +319,26 @@ let vty_of_ty = function
     when String.length name > 10
          && String.sub name 0 10 = "__BtMutex_" ->
       VMutex
-        (match String.sub name 10 (String.length name - 10) with
-         | "i32" -> Prim Sa_types.I32
-         | "u64" -> Prim Sa_types.U64
-         | "u32" -> Prim Sa_types.U32
-         | _ -> i64_ty)
+        (match List.assoc_opt name !mutex_elem_registry with
+         | Some elem -> elem
+         | None -> (
+             match String.sub name 10 (String.length name - 10) with
+             | "i32" -> Prim Sa_types.I32
+             | "u64" -> Prim Sa_types.U64
+             | "u32" -> Prim Sa_types.U32
+             | _ -> i64_ty))
   | Struct_ty name
     when String.length name > 10
          && String.sub name 0 10 = "__BtGuard_" ->
       VGuard
-        (match String.sub name 10 (String.length name - 10) with
-         | "i32" -> Prim Sa_types.I32
-         | "u64" -> Prim Sa_types.U64
-         | "u32" -> Prim Sa_types.U32
-         | _ -> i64_ty)
+        (match List.assoc_opt name !mutex_elem_registry with
+         | Some elem -> elem
+         | None -> (
+             match String.sub name 10 (String.length name - 10) with
+             | "i32" -> Prim Sa_types.I32
+             | "u64" -> Prim Sa_types.U64
+             | "u32" -> Prim Sa_types.U32
+             | _ -> i64_ty))
   | Prim _ as ty -> VScalar ty
   | ty -> VOther ty
 
@@ -319,13 +355,36 @@ let ty_of_vty = function
   | VPinned _ | VBoxFut _ -> fut_struct_ty
   | VDyn t -> Struct_ty ("__BtDyn_" ^ t)
   | VMutex elem -> Struct_ty (mutex_struct_name elem)
+  | VMutexRef elem -> Ref_ty (Struct_ty (mutex_struct_name elem))
   | VGuard elem -> Struct_ty (guard_struct_name elem)
+  | VTryGuard elem ->
+      Generic_ty
+        ("Result", [ Struct_ty (guard_struct_name elem); i64_ty ])
   | VJoin -> i64_ty
   | VChan _ -> Prim Sa_types.U64
   | VChanRecv elem ->
       Struct_ty ("__SlaChanRecv_" ^ ty_mangle (rewrite_ty elem))
   | VGoHandle -> Prim Sa_types.U64
   | VOther ty -> ty
+
+(* slabob r7e payload place: the element rides in a
+   generated holder struct behind [Rc::into_raw] in the
+   [data] word (Box<T> aggregate payloads are a later
+   lowering slice, Rc<holder> is modelled), so every guard
+   access is the [v] field of the dereferenced holder.
+   Each access re-reads the [data] word, so the Rc cast
+   consumes only that copy. *)
+let mutex_payload_place span elem base =
+  expr ~span
+    (Field
+       ( expr ~span
+           (Deref
+              (expr ~span
+                 (Cast
+                    ( expr ~span (Field (base, "data")),
+                      Rc_ty (Rc, Struct_ty (mutex_payload_name elem))
+                    )))),
+         "v" ))
 
 (* Cast an i64 slot/value to [ty] (bool is 0/1 in slots). *)
 let of_i64 span ty e =
@@ -680,6 +739,10 @@ type loc =
   | LStruct of (string * int * ty) list
       (* struct local with scalar fields in slots *)
   | LPlain (* sync context: a plain local *)
+  | LGuardAlias
+      (* slabob r7e: [let g2 = g] guard alias; the original
+         binding owns the unlock, so an alias (the if-let
+         Ok extraction binder chain) never double-unlocks *)
 
 type binding = { bname : string; bvty : vty; bloc : loc }
 
@@ -691,7 +754,7 @@ let child_field_name = function 0 -> "child" | _ -> "child2"
    through the state struct [st]. *)
 let read_binding span b =
   match b.bloc with
-  | LPlain -> ident ~span b.bname
+  | LPlain | LGuardAlias -> ident ~span b.bname
   | LSlot i ->
       let ty =
         match b.bvty with
@@ -1281,6 +1344,32 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                    :: args' )),
             vty_of_ty ret )
       | _ -> (
+          (* slabob r7e receiver normalisation: [&Mutex<T>]
+             locks like [Mutex<T>] (field access goes through
+             the reference), and a guard method call is a
+             method call on the payload place
+             [the dereferenced payload box], so [guard.at_mut(i)] /
+             [guard.push(x)] / [guard.is_err()] resolve on T.
+             [guard.unwrap()] stays the Rust-style identity. *)
+          let (recv', rv, mutex_ref) =
+            match (rv, mname) with
+            | VGuard _, "unwrap" -> (recv', rv, false)
+            | VGuard elem, _ ->
+                ( mutex_payload_place span elem recv',
+                  vty_of_ty elem, false )
+            | VMutexRef elem, _ -> (recv', VMutex elem, true)
+            | VOther (Ref_ty (Generic_ty ("Mutex", [ elem ]))), _
+            | VOther (Mut_ref_ty (Generic_ty ("Mutex", [ elem ]))), _ ->
+                (recv', VMutex elem, true)
+            | VOther (Ref_ty (Struct_ty name)), _
+            | VOther (Mut_ref_ty (Struct_ty name)), _
+              when String.length name > 10
+                   && String.sub name 0 10 = "__BtMutex_" -> (
+                match vty_of_ty (Struct_ty name) with
+                | VMutex elem -> (recv', VMutex elem, true)
+                | _ -> (recv', rv, false))
+            | _ -> (recv', rv, false)
+          in
           match (rv, mname) with
           | (VChan elem, "send") -> (
               match args' with
@@ -1368,8 +1457,15 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
           | (VMutex elem, "lock") ->
               (* BT: lock + guard value; unlock is emitted at
                  the guard binding's block exit / return. *)
-              if not (List.mem elem ctx.bt_mutex_elems) then
-                  ctx.bt_mutex_elems <- elem :: ctx.bt_mutex_elems;
+              if args' <> [] then
+                err span "Mutex::lock takes no arguments";
+              if
+                not
+                  (List.exists
+                     (fun e ->
+                        mutex_struct_name e = mutex_struct_name elem)
+                     ctx.bt_mutex_elems)
+              then ctx.bt_mutex_elems <- elem :: ctx.bt_mutex_elems;
               let gname = fresh ctx "guard" in
               let pre3 =
                 [ stmt ~span
@@ -1395,6 +1491,106 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                                    (Field (recv', "handle")) ] )))) ]
               in
               (pre @ pre2 @ pre3, ident ~span gname, VGuard elem)
+          | (VMutex elem, "try_lock") ->
+              (* slabob r7e: [try_lock] is a real non-blocking
+                 acquire; the result is [Ok(guard)] exactly when
+                 the runtime reports acquisition, [Err(0)]
+                 otherwise.  The guard unlocks at its binding's
+                 block exit like a [lock] guard. *)
+              if args' <> [] then
+                err span "Mutex::try_lock takes no arguments";
+              if
+                not
+                  (List.exists
+                     (fun e ->
+                        mutex_struct_name e = mutex_struct_name elem)
+                     ctx.bt_mutex_elems)
+              then ctx.bt_mutex_elems <- elem :: ctx.bt_mutex_elems;
+              let acq = fresh ctx "tryacq" in
+              let rname = fresh ctx "tryres" in
+              let guard_lit =
+                expr ~span
+                  (Struct_lit
+                     ( guard_struct_name elem,
+                       [ ( "handle",
+                           expr ~span (Field (recv', "handle")) );
+                         ( "data",
+                           expr ~span (Field (recv', "data")) ) ],
+                       None ))
+              in
+              let pre3 =
+                [ stmt ~span (Let (acq, Some i64_ty, int_lit ~span 0));
+                  stmt ~span
+                    (Expr_stmt
+                       (expr ~span
+                          (Call
+                             ( "sa_sync_mutex_try_lock",
+                               [ expr ~span
+                                   (Field (recv', "handle"));
+                                 expr ~span (Ref (ident ~span acq)) ]
+                             ))));
+                  stmt ~span
+                    (Let
+                       ( rname,
+                         Some
+                           (Generic_ty
+                              ( "Result",
+                                [ Struct_ty (guard_struct_name elem);
+                                  i64_ty ] )),
+                         expr ~span
+                           (If_expr
+                              ( expr ~span
+                                  (Binary
+                                     ( Ne, ident ~span acq,
+                                       int_lit ~span 0 )),
+                                { stmts = [];
+                                  tail =
+                                    Some
+                                      (expr ~span
+                                         (Ok_ctor guard_lit)) },
+                                Some
+                                  { stmts = [];
+                                    tail =
+                                      Some
+                                        (expr ~span
+                                           (Err_ctor
+                                              (int_lit ~span 0)))
+                                  } )) )) ]
+              in
+              (pre @ pre2 @ pre3, ident ~span rname, VTryGuard elem)
+          | (VMutex elem, "into_inner") ->
+              (* Consume the mutex and copy the payload out of
+                 its box (the box/handle are not reclaimed, the
+                 same boundary as Mutex drop).  Through a
+                 reference this would alias a live mutex, so it
+                 rejects loudly. *)
+              if args' <> [] then
+                err span "Mutex::into_inner takes no arguments";
+              if mutex_ref then
+                err span
+                  "Mutex::into_inner through a reference is \
+                   not in the async subset (it consumes the \
+                   mutex)";
+              ( pre @ pre2,
+                mutex_payload_place span elem recv',
+                vty_of_ty elem )
+          | (VMutex _, _) ->
+              err span
+                (Printf.sprintf
+                   "Mutex has no method '%s' in the async \
+                    subset (lock/try_lock/into_inner)"
+                   mname)
+          | (VTryGuard _, ("is_ok" | "is_err")) ->
+              ( pre @ pre2,
+                expr ~span (Method_call (recv', mname, args')),
+                VScalar bool_ty )
+          | (VTryGuard _, _) ->
+              err span
+                (Printf.sprintf
+                   "try_lock result has no method '%s' in the \
+                    async subset (match/if-let Ok(guard), \
+                    is_ok/is_err)"
+                   mname)
           | (VGuard elem, "unwrap") -> (pre @ pre2, recv', VGuard elem)
           | (VJoin, "join") ->
               ( pre @ pre2,
@@ -1575,6 +1771,21 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
          && String.for_all (fun c -> c >= '0' && c <= '9') lexeme -> (
       let (pre, a', av) = rw a in
       match av with
+      | VGuard elem ->
+          (* [guard.0] desugared to an index: payload field. *)
+          let place =
+            mutex_payload_place span elem a'
+          in
+          let v =
+            match elem with
+            | Generic_ty ("__SlaTuple", tys) -> (
+                match List.nth_opt tys (int_of_string lexeme) with
+                | Some ty -> vty_of_ty ty
+                | None -> VOther i64_ty)
+            | Vec_ty e | Array_ty (e, _) -> vty_of_ty e
+            | _ -> VOther i64_ty
+          in
+          (pre, expr ~span (Field (place, lexeme)), v)
       | VChanRecv elem ->
           ( pre,
             expr ~span (Field (a', lexeme)),
@@ -1602,6 +1813,13 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
   | Index (a, i) ->
       let (pre, a', av) = rw a in
       let (pre2, i', _) = rw i in
+      let (a', av) =
+        match av with
+        | VGuard elem ->
+            ( mutex_payload_place span elem a',
+              vty_of_ty elem )
+        | _ -> (a', av)
+      in
       let v =
         match av with
         | VVecFut elem -> VFut elem
@@ -1654,6 +1872,7 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
       let binder_vty =
         match sv with
         | VOptFut elem -> VFut elem
+        | VTryGuard elem -> VGuard elem
         | VOther (Generic_ty ("Option", [ elem ])) -> vty_of_ty elem
         | _ -> VOther i64_ty
       in
@@ -1662,7 +1881,7 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
           (fun (arm : match_arm) ->
              let env' =
                match arm.pat.pdesc with
-               | PSome [ name ] when name <> "_" ->
+               | (PSome [ name ] | POk [ name ]) when name <> "_" ->
                    { bname = name; bvty = binder_vty; bloc = LPlain }
                    :: env
                | _ -> env
@@ -1679,7 +1898,23 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                body = rw_block ctx mode env' arm.body })
           arms
       in
-      (pre, expr ~span (Match_expr (scrut', arms')), VOther i64_ty)
+      let result_vty =
+        (* [match try_lock_result { Ok(g) => g, _ => .. }] is
+           the if-let extraction shape: the match value is the
+           guard itself. *)
+        match sv with
+        | VTryGuard elem
+          when List.exists
+                 (fun (arm : match_arm) ->
+                    match (arm.pat.pdesc, arm.body.tail) with
+                    | POk [ name ], Some { edesc = Ident n; _ } ->
+                        name = n
+                    | _ -> false)
+                 arms ->
+            VGuard elem
+        | _ -> VOther i64_ty
+      in
+      (pre, expr ~span (Match_expr (scrut', arms')), result_vty)
   | Switch_expr (scrut, cases) ->
       let (pre, scrut', _) = rw_noawait scrut in
       let cases' =
@@ -1726,12 +1961,7 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
       | VBoxFut elem -> (pre, a', VFut elem)
       | VGuard elem ->
           ( pre,
-            expr ~span
-              (Deref
-                 (expr ~span
-                    (Cast
-                       ( expr ~span (Field (a', "data")),
-                         Box_ty elem )))),
+            mutex_payload_place span elem a',
             vty_of_ty elem )
       | VOther (Rc_ty (_, elem)) when is_dyn_struct elem ->
           let t = dyn_trait_of elem in
@@ -1819,15 +2049,18 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
              (name, List.map rewrite_ty targs, variant, fields')),
         VOther (Enum_ty name) )
   | Some_ctor a ->
-      let (pre, a', _) = rw a in
-      (pre, expr ~span (Some_ctor a'), VOther i64_ty)
+      let (pre, a', av) = rw a in
+      ( pre, expr ~span (Some_ctor a'),
+        VOther (Generic_ty ("Option", [ ty_of_vty av ])) )
   | None_ctor -> ([], e, VOther i64_ty)
   | Ok_ctor a ->
-      let (pre, a', _) = rw a in
-      (pre, expr ~span (Ok_ctor a'), VOther i64_ty)
+      let (pre, a', av) = rw a in
+      ( pre, expr ~span (Ok_ctor a'),
+        VOther (Generic_ty ("Result", [ ty_of_vty av; i64_ty ])) )
   | Err_ctor a ->
-      let (pre, a', _) = rw a in
-      (pre, expr ~span (Err_ctor a'), VOther i64_ty)
+      let (pre, a', av) = rw a in
+      ( pre, expr ~span (Err_ctor a'),
+        VOther (Generic_ty ("Result", [ i64_ty; ty_of_vty av ])) )
   | Opt_chain (recv, ph, template) ->
       (* Template runs only on the Some edge: await inside it
          cannot hoist out, so rewrite it await-free (loud). *)
@@ -2203,21 +2436,117 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
                        (Cast (cap', Prim Sa_types.U64)) ] )),
             VChan elem )
       | _ -> err span "Chan::new takes one capacity argument")
+  | ("String", "new") -> (
+      match args with
+      | [] ->
+          ( [],
+            expr ~span (Assoc_call ("String", "new", [])),
+            VScalar (Prim Sa_types.Ptr) )
+      | _ -> err span "String::new takes no arguments")
   | ("Mutex", "new") -> (
       match args with
       | [ a ] ->
-          let (pre, a', av) = rw a in
-          let elem =
-            match (ctx.bt_mutex_hint, av) with
-            | Some hint, VScalar _ -> hint
-            | _, VScalar ty -> ty
+          (* slabob r7e: Mutex<T> for non-scalar T.  The
+             payload rides in a generated holder behind
+             [Rc::into_raw] in the [data] word, so
+             tuple/Vec/String/Result/
+             struct elements need only element-type modelling:
+             the annotation hint wins, a tuple literal infers
+             a tuple element from its fields, other values
+             infer from their classification.  Uninferrable
+             or unmodelled elements reject loudly instead of
+             silently boxing them as an i64 word. *)
+          let elem_ty_of_vty = function
+            | VScalar ty -> ty
+            | VOther ty when ty <> i64_ty -> ty
+            | VMutex e -> Generic_ty ("Mutex", [ e ])
+            | VChan e -> Generic_ty ("Chan", [ e ])
+            | VDyn t -> Struct_ty ("__BtDyn_" ^ t)
             | _ ->
                 err span
-                  "Mutex element is not scalar in the async \
-                   subset"
+                  "cannot infer the Mutex element type in the \
+                   async subset (annotate the binding, e.g. \
+                   let m: Mutex<Vec<i64>> = Mutex::new(v); \
+                   future/task/guard elements are not modelled)"
           in
-          if not (List.mem elem ctx.bt_mutex_elems) then
-            ctx.bt_mutex_elems <- elem :: ctx.bt_mutex_elems;
+          let (pre, a', elem) =
+            match (ctx.bt_mutex_hint, a.edesc) with
+            | Some (Generic_ty ("__SlaTuple", tys)), Array_lit elems
+              when List.length elems = List.length tys ->
+                let (pre, elems', _) =
+                  List.fold_left
+                    (fun (pre, es, vs) e ->
+                       let (p, e', v) = rw e in
+                       (pre @ p, es @ [ e' ], vs @ [ v ]))
+                    ([], [], []) elems
+                in
+                let tys' = List.map rewrite_ty tys in
+                ignore (tuple_struct_ty tys');
+                ( pre,
+                  expr ~span
+                    (Struct_lit
+                       ( tuple_struct_name tys',
+                         List.mapi
+                           (fun i e -> (string_of_int i, e))
+                           elems',
+                         None )),
+                  Generic_ty ("__SlaTuple", tys) )
+            | Some (Array_ty _ as hint), Array_lit _ ->
+                let (pre, a', _) = rw a in
+                (pre, a', hint)
+            | Some _, Array_lit _ ->
+                err span
+                  "Mutex::new tuple literal element type is \
+                   not a tuple type in the async subset \
+                   (a type-alias element is not expanded; \
+                   annotate Mutex<(...)> with the tuple type)"
+            | None, Array_lit elems ->
+                let (pre, elems', vtys) =
+                  List.fold_left
+                    (fun (pre, es, vs) e ->
+                       let (p, e', v) = rw e in
+                       (pre @ p, es @ [ e' ], vs @ [ v ]))
+                    ([], [], []) elems
+                in
+                let tys = List.map elem_ty_of_vty vtys in
+                let tys' = List.map rewrite_ty tys in
+                ignore (tuple_struct_ty tys');
+                ( pre,
+                  expr ~span
+                    (Struct_lit
+                       ( tuple_struct_name tys',
+                         List.mapi
+                           (fun i e -> (string_of_int i, e))
+                           elems',
+                         None )),
+                  Generic_ty ("__SlaTuple", tys) )
+            | Some hint, _ ->
+                let (pre, a', _) = rw a in
+                (pre, a', hint)
+            | None, Assoc_call ("Vec", "new", []) ->
+                err span
+                  "cannot infer the Mutex element type of \
+                   Mutex::new(Vec::new()) in the async subset \
+                   (annotate the binding, e.g. \
+                   let m: Mutex<Vec<i64>> = \
+                   Mutex::new(Vec::new());)"
+            | None, _ ->
+                let (pre, a', av) = rw a in
+                (pre, a', elem_ty_of_vty av)
+          in
+          (match elem with
+           | Ty_var _ | Closure_ty _ ->
+               err span
+                 "Mutex element type is not modelled in the \
+                  async subset (generic/closure element)"
+           | _ -> ());
+          if
+            not
+              (List.exists
+                 (fun e ->
+                    mutex_struct_name e = mutex_struct_name elem)
+                 ctx.bt_mutex_elems)
+          then ctx.bt_mutex_elems <- elem :: ctx.bt_mutex_elems;
           let hname = fresh ctx "mutexh" in
           let pre =
             pre
@@ -2239,10 +2568,17 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
                          (Cast
                             ( expr ~span
                                 (Assoc_call
-                                   ( "Box", "into_raw",
+                                   ( "Rc", "into_raw",
                                      [ expr ~span
                                          (Assoc_call
-                                            ("Box", "new", [ a' ])) ] )),
+                                            ( "Rc", "new",
+                                              [ expr ~span
+                                                  (Struct_lit
+                                                     ( mutex_payload_name
+                                                         elem,
+                                                       [ ("v", a') ],
+                                                       None )) ] ))
+                                     ] )),
                               i64_ty )) ) ],
                    None )),
             VMutex elem )
@@ -2929,6 +3265,7 @@ and rw_block ctx mode env (b : block) : block =
         List.filter
           (fun b ->
              (match b.bvty with VGuard _ -> true | _ -> false)
+             && b.bloc = LPlain
              && not
                   (List.exists
                      (fun o -> o.bname = b.bname && o.bvty = b.bvty)
@@ -2948,8 +3285,23 @@ and rw_block ctx mode env (b : block) : block =
       in
       (match b.tail with
        | Some t ->
-           let (pre, t', _) = rw_expr ctx mode env' ~allow_await:true t in
+           let (pre, t', tv) =
+             rw_expr ctx mode env' ~allow_await:true t
+           in
            if unlocks = [] then { stmts = stmts @ pre; tail = Some t' }
+           else if
+             (* A void tail (an [if] without [else] as the
+                block tail, a void call) cannot be materialised
+                into a binding; run it as a statement, then
+                unlock.  This is the guard-block shape
+                [{ let g = m.lock(); if c { return; } }]. *)
+             (match t'.edesc with
+              | If_expr (_, _, None) -> true
+              | _ -> tv = VScalar (Prim Sa_types.Void))
+           then
+             { stmts =
+                 stmts @ pre @ [ stmt (Expr_stmt t') ] @ unlocks;
+               tail = None }
            else
              let tname = fresh ctx "tail" in
              { stmts =
@@ -3085,6 +3437,16 @@ and rw_stmts_plain ctx mode env stmts : stmt list * binding list =
                    VOther (Rc_ty (Rc, elem))
                | Some ty -> vty_of_ty ty
                | None -> iv
+             in
+             (* [let g2 = g] aliases a guard: [g] keeps the
+                unlock duty (see [LGuardAlias]). *)
+             let guard_alias =
+               match (bvty, init.edesc) with
+               | VGuard _, Ident src -> (
+                   match lookup env src with
+                   | Some { bvty = VGuard _; _ } -> true
+                   | _ -> false)
+               | _ -> false
              in
              (match mode with
               | Async ast -> (
@@ -3270,14 +3632,23 @@ and rw_stmts_plain ctx mode env stmts : stmt list * binding list =
                          compiler, which only reaches here for
                          await-free regions). *)
                       let ann' = Option.map rewrite_ty ann in
-                      let b = { bname = name; bvty; bloc = LPlain } in
+                      let b =
+                        { bname = name; bvty;
+                          bloc =
+                            (if guard_alias then LGuardAlias
+                             else LPlain) }
+                      in
                       go (b :: env)
                         (stmt ~span (Let (name, ann', init'))
                          :: List.rev_append pre acc)
                         rest)
               | Sync ->
                   let ann' = Option.map rewrite_ty ann in
-                  let b = { bname = name; bvty; bloc = LPlain } in
+                  let b =
+                    { bname = name; bvty;
+                      bloc =
+                        (if guard_alias then LGuardAlias else LPlain) }
+                  in
                   go (b :: env)
                     (stmt ~span (Let (name, ann', init'))
                      :: List.rev_append pre acc)
@@ -3305,13 +3676,7 @@ and rw_stmts_plain ctx mode env stmts : stmt list * binding list =
              (match guard_place with
               | Some (gname, elem) ->
                   let place' =
-                    expr ~span
-                      (Deref
-                         (expr ~span
-                            (Cast
-                               ( expr ~span
-                                     (Field (ident ~span gname, "data")),
-                                 Box_ty elem ))))
+                    mutex_payload_place span elem (ident ~span gname)
                   in
                   go env
                     (stmt ~span (Place_assign (place', op, value'))
@@ -3416,7 +3781,10 @@ and rw_stmts_plain ctx mode env stmts : stmt list * binding list =
                | Sync ->
                    List.filter
                      (fun b ->
-                        match b.bvty with VGuard _ -> true | _ -> false)
+                        (match b.bvty with
+                         | VGuard _ -> true
+                         | _ -> false)
+                        && b.bloc = LPlain)
                      env
                | Async _ -> []
              in
@@ -3530,8 +3898,23 @@ and rw_stmts_plain ctx mode env stmts : stmt list * binding list =
 
 and rw_field ctx mode env ~allow_await span a fname =
   let (pre, a', av) = rw_expr ctx mode env ~allow_await a in
+  (* slabob r7e: [guard.0] / [guard.field] is the payload
+     place: field of the dereferenced payload box. *)
+  let (a', av) =
+    match av with
+    | VGuard elem ->
+        ( mutex_payload_place span elem a',
+          vty_of_ty elem )
+    | _ -> (a', av)
+  in
   let v =
     match (av, fname) with
+    | (VOther (Generic_ty ("__SlaTuple", tys)), fname)
+      when String.length fname > 0
+           && String.for_all (fun c -> c >= '0' && c <= '9') fname -> (
+        match List.nth_opt tys (int_of_string fname) with
+        | Some ty -> vty_of_ty ty
+        | None -> VOther i64_ty)
     | (VChanRecv elem, "0") -> vty_of_ty elem
     | (VChanRecv _, "1") -> VScalar bool_ty
     | (VOther (Struct_ty tname), fname)
@@ -5494,6 +5877,7 @@ fn __sla_monitor_worker(h: u64, ch: u64) {
 
 let transform_program (prog : program) : program =
   pair_structs := [];
+  mutex_elem_registry := [];
   let prog = bt_generic_async prog in
   if not (uses_async_surface prog) then prog
   else begin
@@ -5575,15 +5959,21 @@ let transform_program (prog : program) : program =
     (* BT: mutex/dyn surfaces referenced only in types. *)
     let rec scan_ty = function
       | Generic_ty ("Mutex", [ elem ]) ->
-          if not (List.mem elem ctx.bt_mutex_elems) then
-            ctx.bt_mutex_elems <- elem :: ctx.bt_mutex_elems
+          if
+            not
+              (List.exists
+                 (fun e ->
+                    mutex_struct_name e = mutex_struct_name elem)
+                 ctx.bt_mutex_elems)
+          then ctx.bt_mutex_elems <- elem :: ctx.bt_mutex_elems;
+          scan_ty elem
       | Struct_ty name when is_dyn_struct (Struct_ty name) ->
           let t = dyn_trait_of (Struct_ty name) in
           if not (List.mem t ctx.bt_dyn_used) then
             ctx.bt_dyn_used <- t :: ctx.bt_dyn_used
       | Vec_ty t | Array_ty (t, _) | Box_ty t | Rc_ty (_, t)
-      | Refcell_ty t | Slice_ty t | Ref_ty t | Future_ty t
-      | Task_ty t | Iter_ty t ->
+      | Refcell_ty t | Slice_ty t | Ref_ty t | Mut_ref_ty t
+      | Future_ty t | Task_ty t | Iter_ty t ->
           scan_ty t
       | Generic_ty (_, args) -> List.iter scan_ty args
       | Closure_ty (ps, r) -> List.iter scan_ty ps; scan_ty r
@@ -5636,7 +6026,14 @@ let transform_program (prog : program) : program =
     let sync_env_of_params params =
       List.map
         (fun (p : param) ->
-           { bname = p.pname; bvty = vty_of_ty p.pty; bloc = LPlain })
+           { bname = p.pname;
+             bvty =
+               (match p.pty with
+                | Generic_ty ("Mutex", [ elem ])
+                  when p.pref || p.pborrow ->
+                    VMutexRef elem
+                | _ -> vty_of_ty p.pty);
+             bloc = LPlain })
         params
     in
     let rewrite_params params =
@@ -5833,7 +6230,12 @@ let transform_program (prog : program) : program =
              mk_extern "sa_sync_mutex_lock"
                [ mk_param "handle" i64_ty ] (Prim Sa_types.I32);
              mk_extern "sa_sync_mutex_unlock"
-               [ mk_param "handle" i64_ty ] (Prim Sa_types.I32) ])
+               [ mk_param "handle" i64_ty ] (Prim Sa_types.I32);
+             mk_extern "sa_sync_mutex_try_lock"
+               [ mk_param "handle" i64_ty;
+                 { pname = "out"; pty = i64_ty; pborrow = false;
+                   pref = true; pmut = false } ]
+               (Prim Sa_types.I32) ])
     in
     (* BT generated dyn fat-pointer structs + dispatch fns. *)
     let bt_dyn_decls =
@@ -6015,8 +6417,13 @@ let transform_program (prog : program) : program =
         ctx.bt_dyn_used
     in
     let bt_mutex_decls =
+      let seen = Hashtbl.create 16 in
       List.concat_map
         (fun elem ->
+           if Hashtbl.mem seen (mutex_struct_name elem) then []
+           else begin
+             Hashtbl.add seen (mutex_struct_name elem) ();
+             (fun elem ->
            [ Struct
                { sname = mutex_struct_name elem; stparams = []; sopaque = false;
                  sfields = [ ("handle", i64_ty); ("data", i64_ty) ];
@@ -6024,7 +6431,14 @@ let transform_program (prog : program) : program =
              Struct
                { sname = guard_struct_name elem; stparams = []; sopaque = false;
                  sfields = [ ("handle", i64_ty); ("data", i64_ty) ];
+                 sspan = dummy };
+             Struct
+               { sname = mutex_payload_name elem; stparams = [];
+                 sopaque = false;
+                 sfields = [ ("v", rewrite_ty elem) ];
                  sspan = dummy } ])
+               elem
+           end)
         ctx.bt_mutex_elems
     in
     let go_chan_externs =

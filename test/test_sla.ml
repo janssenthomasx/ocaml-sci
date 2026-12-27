@@ -10153,6 +10153,87 @@ let test_slabob_rattle () =
        let d = 0.0f64; \
        if a && d == 0.0 { total + f(0) - 1 } else { 0 } }"
     42;
+  (* slabob r7e: Mutex<T> non-scalar elements (bob cli
+     Film tuple / render Rows).  The payload rides in a
+     generated holder behind Rc::into_raw; guard field,
+     index and method access resolve on the payload place,
+     try_lock is a real non-blocking acquire returning
+     Ok(guard)/Err, into_inner copies the payload out.
+     Uninferrable elements and unknown Mutex methods reject
+     loudly. *)
+  expect_run "slabob mutex tuple element exit42"
+    "fn main() -> i32 { \
+       let m = Mutex::new((0, 41)); \
+       { let g = m.lock(); if g.0 != 0 { return 1; } \
+         g.1 = g.1 + 1; } \
+       let t = m.into_inner(); return t.1 as i32; }"
+    42;
+  expect_run "slabob mutex vec element exit42"
+    "fn main() -> i32 { \
+       let m: Mutex<Vec<i64>> = Mutex::new(Vec::new()); \
+       { let g = m.lock(); g.push(42); } \
+       let v = m.into_inner(); return v[0] as i32; }"
+    42;
+  expect_run "slabob mutex string element exit42"
+    "fn main() -> i32 { \
+       let m = Mutex::new(\"hi\"); \
+       { let g = m.lock(); if g.len() != 2 { return 1; } } \
+       return (m.into_inner().len() + 40) as i32; }"
+    42;
+  expect_run "slabob mutex result tuple element exit42"
+    "fn main() -> i32 { \
+       let m: Mutex<(i64, Result<String, i64>)> = \
+         Mutex::new((0, Ok(\"hi\"))); \
+       { let g = m.lock(); if g.1.is_err() { return 1; } \
+         g.0 = 42; } \
+       return m.into_inner().0 as i32; }"
+    42;
+  expect_run "slabob mutex try_lock ref tuple exit42"
+    "fn bump(film: &Mutex<(u64, Result<String, i64>)>) -> i32 { \
+       if let Ok(g) = film.try_lock() { \
+         if g.1.is_err() { return 1; } \
+         g.0 = g.0 + 42; return g.0 as i32; } \
+       return 2; } \
+     fn main() -> i32 { \
+       let film: Mutex<(u64, Result<String, i64>)> = \
+         Mutex::new((0, Ok(\"hi\"))); \
+       let r = bump(&film); \
+       if r != 42 { return r; } \
+       return film.into_inner().0 as i32; }"
+    42;
+  expect_run "slabob mutex try_lock contended exit42"
+    "fn main() -> i32 { \
+       let m = Mutex::new((40, 2)); \
+       { let g = m.lock(); \
+         if m.try_lock().is_ok() { return 1; } \
+         g.0 = g.0 + g.1; } \
+       if let Ok(g) = m.try_lock() { return g.0 as i32; } \
+       return 2; }"
+    42;
+  expect_run "slabob mutex vec of vec element exit42"
+    "fn main() -> i32 { \
+       let rows: Vec<Vec<i64>> = Vec::new(); \
+       let a: Vec<i64> = Vec::new(); a.push(40); rows.push(a); \
+       let b: Vec<i64> = Vec::new(); b.push(2); rows.push(b); \
+       let m = Mutex::new(rows); \
+       { let g = m.lock(); if g.len() != 2 { return 1; } } \
+       let out = m.into_inner(); \
+       return (out[0][0] + out[1][0]) as i32; }"
+    42;
+  expect_sla_error "slabob mutex uninferrable element rejected"
+    "fn main() -> i32 { let m = Mutex::new(Vec::new()); \
+       return 0; }"
+    "cannot infer the Mutex element type";
+  expect_sla_error "slabob mutex unknown method rejected"
+    "fn main() -> i32 { let m = Mutex::new((1, 2)); \
+       let x = m.get_mut(); return 0; }"
+    "Mutex has no method 'get_mut'";
+  expect_sla_error "slabob mutex into_inner through ref rejected"
+    "fn take(m: &Mutex<(i64, i64)>) -> i64 { \
+       return m.into_inner().0; } \
+     fn main() -> i32 { let m = Mutex::new((42, 0)); \
+       return take(&m) as i32; }"
+    "into_inner through a reference";
   expect_sla_error "slabob const assert fails loudly"
     "@rattle_compat; \
      pub const fn pack(s: &str) -> u128 { \
