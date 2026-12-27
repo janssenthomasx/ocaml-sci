@@ -174,6 +174,11 @@ let is_lifetime_name name =
 let accept_lifetime st =
   match kind st with
   | Sla_lexer.Ident name when is_lifetime_name name ->
+      Sla_error.warn (span st)
+        (Printf.sprintf
+           "lifetime %s is dropped; borrow lifetimes are \
+            not modelled (proof omitted)"
+           name);
       advance st; true
   | _ -> false
 
@@ -945,6 +950,26 @@ and parse_ty_primary ?(sugar_ok = true) st =
             err st
               "MaybeNan<T> is only modelled for T = f64/f32 in \
                the slabob subset"
+      end else if
+        st.rattle_compat && List.length path > 1
+        && (name = "Rc" || name = "Arc" || name = "Weak"
+            || name = "Box" || name = "RefCell" || name = "Cell")
+        && not (Hashtbl.mem st.struct_names name)
+      then begin
+        (* slabob r7 merge: qualified builtin handle types
+           ([std::rc::Rc<T>], [std::sync::Arc<T>], bob
+           lang.rt) read as the same builtin as the bare
+           spelling; the path head is not a module type. *)
+        expect_sym st Sla_lexer.Less_than
+          ("'<' after " ^ name);
+        let elem = parse_ty ~sugar_ok st in
+        expect_gt st (name ^ " element type");
+        match name with
+        | "Rc" -> Rc_ty (Rc, elem)
+        | "Arc" -> Rc_ty (Arc, elem)
+        | "Weak" -> Rc_ty (Weak, elem)
+        | "Box" -> Box_ty elem
+        | _ -> Refcell_ty elem
       end else if name = "Vec" || name = "VecDeque" then begin
         expect_sym st Sla_lexer.Less_than "'<' after Vec";
         let elem = parse_ty ~sugar_ok st in
@@ -5426,7 +5451,12 @@ let parse_func ?(fcaps = None) ?(ffails = None) ?(is_pub = false) ?(fno_mangle =
   st.slice_origin <- None;
   let rec skip_contracts () =
     match kind st with
-    | Sla_lexer.Ident ("ensures" | "requires") ->
+    | Sla_lexer.Ident (("ensures" | "requires") as clause) ->
+        Sla_error.warn (span st)
+          (Printf.sprintf
+             "%s contract clause is skipped; proofs are not \
+              checked (proof omitted)"
+             clause);
         advance st;
         expect_sym st Sla_lexer.L_brace "'{' after contract clause";
         let depth = ref 1 in
@@ -5833,8 +5863,13 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
      { ... }] clauses (math.rt Put::put) are skipped;
      proofs are out of scope for this frontend. *)
   (match kind st with
-   | Sla_lexer.Ident ("ensures" | "requires")
-   | Sla_lexer.Keyword ("ensures" | "requires") ->
+   | Sla_lexer.Ident (("ensures" | "requires") as clause)
+   | Sla_lexer.Keyword (("ensures" | "requires") as clause) ->
+       Sla_error.warn (span st)
+         (Printf.sprintf
+            "%s contract clause is skipped; proofs are not \
+             checked (proof omitted)"
+            clause);
        advance st;
        expect_sym st Sla_lexer.L_brace "'{' after ensures/requires";
        let depth = ref 1 in
@@ -5901,6 +5936,9 @@ let accept_assoc_item st =
     (* slabob R6: proof-only [ghost] items (math.rt Put
        trait) are skipped to their semicolon; proofs are
        out of scope for this frontend. *)
+    Sla_error.warn (span st)
+      "ghost item is skipped; proofs are not checked \
+       (proof omitted)";
     advance st;
     let name = expect_ident st "a ghost item name" in
     let depth = ref 0 in
@@ -7009,6 +7047,9 @@ let rec parse_mod_decl st prefix : decl list =
       when peek1 () = Sla_lexer.Ident "static" ->
         skip_to_semi "static"; loop ()
     | Sla_lexer.Ident "ghost" ->
+        Sla_error.warn (span st)
+          "ghost block is skipped; proofs are not checked \
+           (proof omitted)";
         advance st;
         expect_sym st Sla_lexer.L_brace "'{' after ghost";
         let depth = ref 1 in
@@ -7756,6 +7797,9 @@ let rec parse_decl st : decl list =
       skip ();
       parse_decl st
   | Sla_lexer.Ident "ghost" ->
+      Sla_error.warn (span st)
+        "ghost block is skipped; proofs are not checked \
+         (proof omitted)";
       advance st;
       expect_sym st Sla_lexer.L_brace "'{' after ghost";
       let depth = ref 1 in

@@ -10529,7 +10529,64 @@ let test_slabob_rattle () =
      impl<'a> Xml<'a> { fn len(&self) -> i64 { self.0.len() as i64 } } \
      fn main() -> i32 { let x = Xml(\"hello\"); let y = x; \
        return (y.len() + x.clone().len() + 32) as i32; }"
-    42
+    42;
+  (* slabob r7 merge: lifetime-only generic application
+     [Place<'a>] in a field (bob read.rt Model::links)
+     resolves to the plain struct regardless of
+     declaration order, and every downgrade/proof-omission
+     site warns explicitly (lifetime drop, ensures/ghost
+     skip, eprintln stdout, SIMD scalar fallback). *)
+  expect_run "slabob r7merge lifetime generic field exit42"
+    "@rattle_compat; struct Model<'a> { \
+       links: Vec<(usize, Place<'a>)> } \
+     #[derive(Clone, Copy)] \
+     struct Place<'a> { file: &'a str, id: i64 } \
+     fn main() -> i32 { let p: Place<'static> = \
+       Place { file: \"x\", id: 40 }; \
+       let m = Model { links: Vec::new() }; \
+       m.links.push((1, p)); \
+       return (m.links[0].1.id + 2) as i32; }"
+    42;
+  let warns_of src =
+    ignore (Sla_frontend.compile_to_sa src);
+    List.map snd (Sla_error.warnings ())
+  in
+  let has_warn src needle =
+    List.exists
+      (fun msg ->
+         let rec contains i =
+           i + String.length needle <= String.length msg
+           && (String.sub msg i (String.length needle) = needle
+               || contains (i + 1))
+         in
+         contains 0)
+      (warns_of src)
+  in
+  check "slabob r7merge lifetime drop warns"
+    (has_warn
+       "@rattle_compat; struct P<'a> { s: &'a str } \
+        fn main() -> i32 { return 42; }"
+       "lifetime 'a is dropped");
+  check "slabob r7merge ensures ghost warn"
+    (has_warn
+       "@rattle_compat; ghost { fn lemma() {} } \
+        fn f(x: i64) -> i64 ensures { x > 0 } { return x; } \
+        fn main() -> i32 { return f(42) as i32; }"
+       "ensures contract clause is skipped"
+     && has_warn
+          "@rattle_compat; ghost { fn lemma() {} } \
+           fn main() -> i32 { return 42; }"
+          "ghost block is skipped");
+  check "slabob r7merge eprintln simd warn"
+    (has_warn
+       "@rattle_compat; fn main() -> i32 { \
+          eprintln!(\"hi\"); return 42; }"
+       "eprintln writes to stdout"
+     && has_warn
+          "@rattle_compat; use std::simd::f64x4; \
+           fn main() -> i32 { let v = f64x4::splat(1.0); \
+             return v.to_array()[0] as i32; }"
+          "scalar fallback")
 
 
 

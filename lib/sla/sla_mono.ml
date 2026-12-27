@@ -72,6 +72,16 @@ type ctx = {
          collected before any [resolve_ty] so by-value use
          is rejected regardless of declaration order *)
   plain_enums : (string, enum_decl) Hashtbl.t;
+  plain_struct_names : (string, unit) Hashtbl.t;
+  plain_enum_names : (string, unit) Hashtbl.t;
+      (* slabob r7 merge: every plain (non-generic, incl.
+         lifetime-only) struct/enum name, collected before
+         any field resolution so a lifetime-only application
+         [Place<'a>] -- parsed as [Generic_ty (name, [])]
+         because lifetime arguments are dropped -- resolves
+         to the plain type regardless of declaration order;
+         [plain_structs]/[plain_enums] alone are populated
+         in declaration order during field resolution *)
   fn_sigs : (string, func_decl) Hashtbl.t;
   ov_sets : (string, func_decl list) Hashtbl.t;
   fn_out : (int * int * string, string option) Hashtbl.t;
@@ -736,8 +746,26 @@ let rec resolve_ty ctx subst span ty =
         let args' = List.map (resolve_ty ctx subst span) args in
         Enum_ty (instantiate_enum ctx span name args')
       end else if
+        args = []
+        && (Hashtbl.mem ctx.plain_structs name
+            || Hashtbl.mem ctx.plain_struct_names name)
+      then
+        (* slabob r7 merge: lifetime-only application
+           [Place<'a>] (lifetime arguments dropped by the
+           parser, leaving an empty argument list) is the
+           plain struct type; the lifetime itself was
+           warned about at parse time. *)
+        Struct_ty name
+      else if
+        args = []
+        && (Hashtbl.mem ctx.plain_enums name
+            || Hashtbl.mem ctx.plain_enum_names name)
+      then Enum_ty name
+      else if
         Hashtbl.mem ctx.plain_structs name
         || Hashtbl.mem ctx.plain_enums name
+        || Hashtbl.mem ctx.plain_struct_names name
+        || Hashtbl.mem ctx.plain_enum_names name
       then
         err span
           (Printf.sprintf
@@ -5845,6 +5873,8 @@ let make_ctx (prog : program) ~validate =
       plain_structs = Hashtbl.create ty_cap;
       opaque_structs = Hashtbl.create 8;
       plain_enums = Hashtbl.create ty_cap;
+      plain_struct_names = Hashtbl.create ty_cap;
+      plain_enum_names = Hashtbl.create ty_cap;
       fn_sigs = Hashtbl.create fn_cap; ov_sets = Hashtbl.create 8;
       fn_out = Hashtbl.create fn_cap;
       methods = Hashtbl.create fn_cap;
@@ -5932,6 +5962,15 @@ let make_ctx (prog : program) ~validate =
        match d with
        | Struct sd when sd.sopaque ->
            Hashtbl.replace ctx.opaque_structs sd.sname ()
+       | _ -> ())
+    prog.decls;
+  List.iter
+    (fun d ->
+       match d with
+       | Struct sd when sd.stparams = [] && not sd.sopaque ->
+           Hashtbl.replace ctx.plain_struct_names sd.sname ()
+       | Enum ed when ed.etparams = [] ->
+           Hashtbl.replace ctx.plain_enum_names ed.ename ()
        | _ -> ())
     prog.decls;
   (* Collect templates first so plain declarations can

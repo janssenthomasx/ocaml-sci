@@ -21229,6 +21229,12 @@ and lower_call ctx env ~expected (e : expr) name args =
     (* slabob R5-C print family: [print]/[eprint] omit the
        newline; [eprintln]/[eprint] write to stdout for now
        (no stderr extern on the SA runtime surface). *)
+    if name = "eprintln" || name = "eprint" then
+      Sla_error.warn e.espan
+        (Printf.sprintf
+           "%s writes to stdout, not stderr (downgrade: no \
+            stderr extern on the SA runtime surface)"
+           name);
     let newline () =
       if name = "println" || name = "eprintln" then begin
         let nl = string_const ctx "\n" in
@@ -22846,6 +22852,12 @@ and simd_load_lanes ctx env (e : expr) name elem lanes =
       end else r)
 
 and simd_make ctx span name elem lanes lane_texts =
+  Sla_error.warn span
+    (Printf.sprintf
+       "SIMD %s value is lowered as per-lane scalar \
+        operations (scalar fallback: no vector instruction; \
+        f32 lanes compute in f64 and round on store)"
+       name);
   simd_ensure_layout ctx span name elem lanes;
   let stride = elem_stride elem in
   let home = fresh_reg ctx in
