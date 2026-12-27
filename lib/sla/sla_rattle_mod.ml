@@ -1472,6 +1472,9 @@ let expand ~dir ~filename src : program option =
         files;
       List.iter
         (fun mf ->
+          (* slabob r7 merge: parse-time downgrade warnings
+             name the module file they occur in *)
+          Sla_error.set_filename (mf : mfile).file;
           let toks =
             compat_toks @ mf.ancestor_macros @ L.tokenize mf.src
           in
@@ -1486,6 +1489,7 @@ let expand ~dir ~filename src : program option =
           in
           mf.prog <- Some prog)
         files;
+      Sla_error.set_filename root_file;
       let tables = Hashtbl.create 32 in
       let module_paths = Hashtbl.create 32 in
       let enum_variants = Hashtbl.create 32 in

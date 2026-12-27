@@ -23,13 +23,16 @@ let format ~filename (span, msg) =
    with [warning: file:line:col: ...] on stderr, default
    on, silenced by [--quiet].  Warnings are deduplicated
    per (span, message) within one compilation and recorded
-   so a driver can count/list them.  The filename is the
-   compilation entry file (spans do not carry their module
-   file yet, the same limitation errors have). *)
+   so a driver can count/list them.  The filename is set
+   per module file while parsing (Sla_rattle_mod), so
+   parse-time warnings name their real file; spans do not
+   carry their module file, so post-parse (async/lower)
+   warnings still name the entry file with a module-local
+   line, the same limitation errors have. *)
 let quiet = ref false
 let current_filename = ref "<input>"
 let recorded : (span * string) list ref = ref []
-let seen : (int * int * string, unit) Hashtbl.t =
+let seen : (string * int * int * string, unit) Hashtbl.t =
   Hashtbl.create 64
 
 let set_quiet b = quiet := b
@@ -61,7 +64,7 @@ let warn span msg =
     Buffer.contents buf
   in
   if not !quiet then begin
-    let key = (span.line, span.col, msg) in
+    let key = (!current_filename, span.line, span.col, msg) in
     if not (Hashtbl.mem seen key) then begin
       Hashtbl.add seen key ();
       recorded := (span, msg) :: !recorded;
