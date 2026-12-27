@@ -927,52 +927,116 @@ let rec ty_name = function
 
 (* Slabob P0-E borrow-origin proof (see the trait rewrite
    below): [&T]/[&[T]]/[&str] returns must provably borrow
-   the receiver or a borrow parameter. *)
-let rec place_borrows names (e : expr) =
+   the receiver or a borrow parameter.  A diverging arm
+   ([None => out_of_range()]) never produces the returned
+   value, but divergence must be PROVEN from the callee
+   body, not guessed from its name: whole-program module
+   loading mangles bob's [at::out_of_range] to
+   [at__out_of_range], which the old exact-name whitelist
+   missed (slabob r7a, at.rt:35 Span::span wall), while a
+   user function merely NAMED [out_of_range] that returns
+   normally must not pass.  [never_call] below therefore
+   proves never-returning from bodies (panic-like builtin
+   calls, calls to proven-never functions, if/match with
+   every arm never; recursion cut by [seen], a preceding
+   [return]/[break]/[continue] defeats the proof).  Only a
+   callee with no declaration in the program keeps the
+   builtin-name whitelist ([panic!] and friends are
+   modelled builtins, not user functions). *)
+let never_call (funcs : func_decl list) : string -> bool =
+  let by_name = Hashtbl.create (max 16 (List.length funcs)) in
+  List.iter (fun (f : func_decl) -> Hashtbl.replace by_name f.fname f) funcs;
+  let rec fn_never seen name =
+    (not (List.mem name seen))
+    &&
+    match Hashtbl.find_opt by_name name with
+    | None ->
+        List.mem name
+          [ "panic"; "__sla_panic"; "out_of_range"; "unreachable";
+            "todo"; "unimplemented" ]
+    | Some f -> (not f.is_proto) && never_block (name :: seen) f.body
+  and never_expr seen (e : expr) =
+    match e.edesc with
+    | Call (name, _) -> fn_never seen name
+    | If_expr (_, t, Some el) ->
+        never_block seen t && never_block seen el
+    | Match_expr (_, arms) ->
+        arms <> []
+        && List.for_all
+             (fun (arm : match_arm) -> never_block seen arm.body)
+             arms
+    | _ -> false
+  and never_block seen (b : block) =
+    let rec scan = function
+      | [] -> (
+          match b.tail with
+          | Some e -> never_expr seen e
+          | None -> false)
+      | (s : stmt) :: rest ->
+          let diverges =
+            match s.sdesc with
+            | Expr_stmt e -> never_expr seen e
+            | Block_stmt blk | Arena_block blk -> never_block seen blk
+            | Let (_, _, v) | Let_const (_, _, v) -> never_expr seen v
+            | Place_assign (_, _, v) -> never_expr seen v
+            | _ -> false
+          in
+          if diverges then true
+          else
+            match s.sdesc with
+            | Return _ | Break | Continue -> false
+            | _ -> scan rest
+    in
+    scan b.stmts
+  in
+  fun name -> fn_never [] name
+
+let rec place_borrows never names (e : expr) =
   match e.edesc with
   | Ident n -> List.mem n names
-  | Field (b, _) | Index (b, _) -> place_borrows names b
-  | Deref b -> expr_borrows names b
+  | Field (b, _) | Index (b, _) -> place_borrows never names b
+  | Deref b -> expr_borrows never names b
   | _ -> false
-and expr_borrows names (e : expr) =
+and expr_borrows never names (e : expr) =
   match e.edesc with
   | Ident n -> List.mem n names
-  | Ref p | Ref_mut p -> place_borrows names p
-  | Field _ | Index _ -> place_borrows names e
-  | Deref b -> expr_borrows names b
-  | Cast (b, _) -> expr_borrows names b
-  | Call (("panic" | "__sla_panic" | "out_of_range" | "unreachable"
-          | "todo" | "unimplemented"), _) ->
-      (* a diverging arm never produces the returned value *)
+  | Ref p | Ref_mut p -> place_borrows never names p
+  | Field _ | Index _ -> place_borrows never names e
+  | Deref b -> expr_borrows never names b
+  | Cast (b, _) -> expr_borrows never names b
+  | Call (name, _) when never name ->
+      (* a proven-diverging arm never produces the value *)
       true
   | Call ("__str_slice", recv :: _) ->
-      place_borrows names recv || expr_borrows names recv
+      place_borrows never names recv || expr_borrows never names recv
   | Method_call (recv, _, _) ->
-      place_borrows names recv || expr_borrows names recv
+      place_borrows never names recv || expr_borrows never names recv
   | Assoc_call (_, _, recv :: _) ->
-      place_borrows names recv || expr_borrows names recv
+      place_borrows never names recv || expr_borrows never names recv
   | If_expr (_, t, el) ->
-      block_borrows names t
+      block_borrows never names t
       && (match el with
-          | Some b -> block_borrows names b
+          | Some b -> block_borrows never names b
           | None -> false)
   | Match_expr (_, arms) ->
       arms <> []
-      && List.for_all (fun (arm : match_arm) -> block_borrows names arm.body) arms
+      && List.for_all
+           (fun (arm : match_arm) -> block_borrows never names arm.body)
+           arms
   | _ -> false
-and block_borrows names (b : block) =
+and block_borrows never names (b : block) =
   let names =
     List.fold_left
       (fun names (s : stmt) ->
          match s.sdesc with
          | Let (n, _, v) | Let_const (n, _, v)
-           when expr_borrows names v || place_borrows names v ->
+           when expr_borrows never names v || place_borrows never names v ->
              n :: names
          | _ -> names)
       names b.stmts
   in
   match b.tail with
-  | Some t -> expr_borrows names t
+  | Some t -> expr_borrows never names t
   | None ->
       (* a block that only returns/breaks via statements:
          every [return] in it is checked separately *)
@@ -980,7 +1044,7 @@ and block_borrows names (b : block) =
         (fun (s : stmt) ->
            match s.sdesc with Return _ -> true | _ -> false)
         b.stmts
-let check_borrow_return (m : func_decl) has_self =
+let check_borrow_return never (m : func_decl) has_self =
   let names =
     List.fold_left
       (fun acc (p : param) ->
@@ -1012,7 +1076,7 @@ let check_borrow_return (m : func_decl) has_self =
     | Match_expr (_, arms) ->
         List.iter (fun (arm : match_arm) -> check_block names arm.body) arms
     | _ ->
-        if not (expr_borrows names e) then
+        if not (expr_borrows never names e) then
           err e.espan
             (Printf.sprintf
                "reference return in '%s' does not provably \
@@ -1027,7 +1091,7 @@ let check_borrow_return (m : func_decl) has_self =
         (fun names (s : stmt) ->
            match s.sdesc with
            | Let (n, _, v) | Let_const (n, _, v)
-             when expr_borrows names v || place_borrows names v ->
+             when expr_borrows never names v || place_borrows never names v ->
                n :: names
            | Return (Some e) ->
                check_expr names e;
@@ -28011,7 +28075,11 @@ let lower_func_body ctx (f : func_decl) =
             && String.length f.fname > 9
             && String.sub f.fname (String.length f.fname - 9) 9
                = "_dispatch")
-       then check_borrow_return f No_self
+       then
+         check_borrow_return
+           (never_call
+              (Hashtbl.fold (fun _ g acc -> g :: acc) ctx.sigs []))
+           f No_self
    | Mut_ref_ty _ ->
        err f.fspan
          "&mut return values are frozen (the unified &mut \
@@ -29789,6 +29857,15 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
     | Ref_ty _ | Slice_ty _ -> true
     | _ -> false
   in
+  (* slabob r7a: proven-never callees for the borrow-origin
+     proof, from the program's free functions under their
+     (possibly module-mangled) names. *)
+  let never =
+    never_call
+      (List.filter_map
+         (function Func f -> Some f | _ -> None)
+         prog.decls)
+  in
   let rec ty_tag = function
     | Prim Sa_types.F64 -> "f64"
     | Prim Sa_types.F32 -> "f32"
@@ -30003,7 +30080,7 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                                 parameter-only and never escapes \
                                 the call)"
                          | Ref_ty _ | Slice_ty _ ->
-                             check_borrow_return m has_self
+                             check_borrow_return never m has_self
                          | _ -> ());
                         methods := (m, has_self) :: !methods
                       end else if builtin <> None then begin
@@ -30011,7 +30088,7 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                            template free function *)
                         let shape = Option.get builtin in
                         if is_ref_ret m.ret_ty then
-                          check_borrow_return m has_self;
+                          check_borrow_return never m has_self;
                         let self_param =
                           match has_self with
                           | No_self -> []
@@ -30142,9 +30219,9 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                                    escapes the call)"
                                   trait mname)
                          | Ref_ty _ | Slice_ty _ ->
-                             check_borrow_return m has_self
+                             check_borrow_return never m has_self
                          | Prim Sa_types.Ptr when declared ->
-                             check_borrow_return m has_self
+                             check_borrow_return never m has_self
                          | _ -> ());
                         (* slabob R5-D: [impl<T> Trait for
                            Wrap<T>] over a generic target keeps

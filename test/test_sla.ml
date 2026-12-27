@@ -9333,6 +9333,59 @@ let test_slabob_rattle () =
      v.push(1); v.push(2); v.push(3); let s = v.span(0, 3); \
      v[0] = 40; return (s[0] + s[1]) as i32; }"
     42;
+  (* slabob r7a: bob at.rt Span::span -- the None arm calls
+     the module-mangled never function [at__out_of_range];
+     divergence is proven from its body, not its name, and
+     the returned slice is a true borrow (aliasing). *)
+  expect_run "slabob span mangled never oor alias exit42"
+    "@rattle_compat; \
+     pub trait Span<T> { fn span(&self, lo: usize, hi: usize) -> &[T]; } \
+     fn at__out_of_range() -> ! { panic!(\"index out of range\") } \
+     impl<T> Span<T> for Vec<T> { \
+       fn span(&self, lo: usize, hi: usize) -> &[T] { \
+         match self.get(lo..hi) { Some(x) => x, \
+           None => at__out_of_range() } } } \
+     fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
+     v.push(1); v.push(2); let s = v.span(0, 2); \
+     v[0] = 40; return (s[0] + s[1]) as i32; }"
+    42;
+  expect_run "slabob at mangled never chain exit42"
+    "@rattle_compat; \
+     pub trait At<T> { fn at(&self, i: usize) -> &T; } \
+     fn at__out_of_range() -> ! { panic!(\"index out of range\") } \
+     fn at__die() -> ! { at__out_of_range() } \
+     impl<T> At<T> for Vec<T> { \
+       fn at(&self, i: usize) -> &T { \
+         match self.get(i) { Some(x) => x, \
+           None => at__die() } } } \
+     fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
+     v.push(40); v.push(2); \
+     return (*v.at(0) + *v.at(1)) as i32; }"
+    42;
+  expect_sla_error "slabob fake out_of_range return rejected"
+    "@rattle_compat; \
+     pub trait Span<T> { fn span(&self, lo: usize, hi: usize) -> &[T]; } \
+     fn out_of_range(x: &[i64]) -> &[i64] { return x; } \
+     impl<T> Span<T> for Vec<T> { \
+       fn span(&self, lo: usize, hi: usize) -> &[T] { \
+         let local: [i64; 1] = [9]; \
+         match self.get(lo..hi) { Some(x) => x, \
+           None => out_of_range(&local) } } } \
+     fn main() -> i32 { return 0; }"
+    "does not provably borrow";
+  expect_sla_error "slabob span_mut bob shape frozen"
+    "@rattle_compat; \
+     pub trait SpanMut<T> { \
+       fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [T]; } \
+     fn at__out_of_range() -> ! { panic!(\"index out of range\") } \
+     impl<T> SpanMut<T> for Vec<T> { \
+       fn span_mut(&mut self, lo: usize, hi: usize) -> &mut [T] { \
+         match self.get_mut(lo..hi) { Some(x) => x, \
+           None => at__out_of_range() } } } \
+     fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
+     v.push(1); let s = v.span_mut(0, 1); s[0] = 42; \
+     return v[0] as i32; }"
+    "&mut return values are frozen";
   expect_sla_error "slabob generic trait impl undeclared rejected"
     "struct Bag { xs: [i32; 3] } \
      impl At<i32> for Bag { \
