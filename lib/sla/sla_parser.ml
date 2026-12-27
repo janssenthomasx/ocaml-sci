@@ -2928,12 +2928,6 @@ and desugar_ext_match sp scrut arms fallback =
                             a non-matching arm") } } ] );
       espan = sp }
   in
-  let len_expr value =
-    { edesc = Method_call (value, "len", []); espan = sp }
-  in
-  let int_expr i =
-    { edesc = Int_lit (string_of_int i, None); espan = sp }
-  in
   let rec cond_of pat value =
     (* [None] = always matches *)
     match pat with
