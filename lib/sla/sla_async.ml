@@ -4879,6 +4879,8 @@ let uses_async_surface (prog : program) =
           || List.exists
                (fun (m, _) ->
                   m.is_async || block_uses m.body
+                  || ty_uses m.ret_ty
+                  || List.exists (fun p -> ty_uses p.pty) m.params
                   || (String.length m.fname > 9
                       && String.sub m.fname 0 9 = "__bt_dyn_"))
                im.imethods

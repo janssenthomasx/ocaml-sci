@@ -29396,7 +29396,31 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                          | Prim Sa_types.Ptr when declared ->
                              check_borrow_return m has_self
                          | _ -> ());
-                        if m.ftparams <> [] then
+                        (* slabob R5-D: [impl<T> Trait for
+                           Wrap<T>] over a generic target keeps
+                           its impl parameters; mono expands it
+                           per instantiation.  A generic trait
+                           impl on a concrete target stays the
+                           recorded loud blocker. *)
+                        let generic_target =
+                          List.exists
+                            (fun t ->
+                               let rec mentions = function
+                                 | Ty_var _ -> true
+                                 | Vec_ty t | Slice_ty t
+                                 | Ref_ty t | Mut_ref_ty t
+                                 | Box_ty t | Refcell_ty t
+                                 | Rc_ty (_, t) -> mentions t
+                                 | Array_ty (t, _) -> mentions t
+                                 | Generic_ty (_, args) ->
+                                     List.exists mentions args
+                                 | _ -> false
+                               in
+                               mentions t)
+                            im.itype_args
+                        in
+                        if m.ftparams <> [] && not generic_target
+                        then
                           err m.fspan
                             (Printf.sprintf
                                "generic trait impl '%s' with impl \
@@ -29413,7 +29437,12 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                           else mname
                         in
                         methods :=
-                          ({ m with fname; ftparams = [] }, has_self)
+                          ( { m with
+                              fname;
+                              ftparams =
+                                (if generic_target then m.ftparams
+                                 else []) },
+                            has_self )
                           :: !methods
                       end
                       end)

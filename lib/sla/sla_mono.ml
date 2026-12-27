@@ -99,6 +99,19 @@ type ctx = {
          instantiation by [derive_instantiation] /
          [derive_enum_instantiation] *)
   inst_impls : impl_decl list ref;
+  gen_impl_templates : (string, impl_decl list) Hashtbl.t;
+      (* slabob R5-D: [impl<T> Wrap<T>] / [impl<T> Trait for
+         Wrap<T>] templates keyed by generic type name;
+         expanded per instantiation like derive templates *)
+  pending_gen_impls :
+    (string * ty * (string * ty) list * impl_decl) list ref;
+      (* concrete generic-impl instantiations awaiting body
+         rewrite (mangled name, self type, substitution,
+         template), drained by [monomorphize] *)
+  none_anns : (string * ty) list ref;
+      (* slabob R5-D: [let mut x = None] payload types
+         inferred from later assignments in the block,
+         scoped by [rewrite_block] *)
       (* synthesized derive impls for generic struct/enum
          instantiations, newest first *)
   inst_info : (string, string * ty list) Hashtbl.t;
@@ -667,6 +680,8 @@ and instantiate_struct ctx span name args =
     Hashtbl.add ctx.inst_structs mangled decl;
     Hashtbl.replace ctx.inst_info mangled (name, args);
     derive_instantiation ctx template.sspan name mangled fields;
+    gen_impl_instantiation ctx span name mangled args
+      (Struct_ty mangled);
     mangled
   end
 
@@ -713,8 +728,76 @@ and instantiate_enum ctx span name args =
         espan = template.espan };
     derive_enum_instantiation ctx template.espan name mangled
       variants;
+    gen_impl_instantiation ctx span name mangled args
+      (Enum_ty mangled);
     mangled
   end
+
+(* slabob R5-D: expand [impl<T> Wrap<T>] (inherent or trait)
+   templates over one instantiation: register resolved
+   method signatures now (call sites rewrite against them)
+   and queue concrete bodies for [monomorphize] to rewrite
+   once [rewrite_func] is available.  A template whose
+   target arguments do not match this instantiation (a
+   specialization like [impl Wrap<i64>] spelled with the
+   impl parameter elsewhere) is skipped. *)
+and gen_impl_instantiation ctx span name mangled args self_ty =
+  match Hashtbl.find_opt ctx.gen_impl_templates name with
+  | None -> ()
+  | Some templates ->
+      let concrete =
+        not (List.exists ty_mentions_ty_var args)
+      in
+      List.iter
+        (fun (im : impl_decl) ->
+           if List.length im.itype_args = List.length args then
+             let subst = ref [] in
+             let matches = ref true in
+             List.iter2
+               (fun targ arg ->
+                  match targ with
+                  | Ty_var n ->
+                      (match List.assoc_opt n !subst with
+                       | Some prev when prev <> arg ->
+                           matches := false
+                       | Some _ -> ()
+                       | None -> subst := (n, arg) :: !subst)
+                  | _ ->
+                      if resolve_ty ctx [] span targ <> arg then
+                        matches := false)
+               im.itype_args args;
+             if !matches then begin
+               List.iter
+                 (fun ((m : func_decl), has_self) ->
+                    let params =
+                      List.map
+                        (fun (pp : param) ->
+                           { pp with
+                             pty =
+                               resolve_ty ctx !subst m.fspan
+                                 pp.pty })
+                        m.params
+                    in
+                    let ret_ty =
+                      resolve_ty ctx !subst m.fspan m.ret_ty
+                    in
+                    let full =
+                      { m with
+                        ftparams = [];
+                        params =
+                          with_self_param has_self self_ty
+                            params;
+                        ret_ty }
+                    in
+                    Hashtbl.replace ctx.methods
+                      (mangled, m.fname) (full, has_self))
+                 im.imethods;
+               if concrete && im.imethods <> [] then
+                 ctx.pending_gen_impls :=
+                   (mangled, self_ty, !subst, im)
+                   :: !(ctx.pending_gen_impls)
+             end)
+        templates
 
 (* Generic associated call [Box<int>::default()] (unit 21
    S4d): the parser carries the type arguments encoded in the
@@ -4180,6 +4263,91 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
      restored away at the block boundary, mirroring the
      referee scope chain. *)
   let saved_scopes = !(ctx.using_scopes) in
+  (* slabob R5-D: [let mut x = None] payload inference from
+     later assignments in this block (nested blocks and
+     match/if arms included): [x = Some(v)], [x = <Option
+     expr>], and the [renew(&mut x, Some(v))] call shape.
+     The inferred annotation is scoped to this block via
+     [ctx.none_anns]; an uninferable [None] keeps the loud
+     annotate-the-binding error. *)
+  let saved_none_anns = !(ctx.none_anns) in
+  let has_none_let =
+    List.exists
+      (fun (s : stmt) ->
+         match s.sdesc with
+         | Let (_, None, { edesc = None_ctor; _ }) -> true
+         | _ -> false)
+      b.stmts
+  in
+  if has_none_let then begin
+    let found = ref [] in
+    let record name payload =
+      if not (List.mem_assoc name !found) then
+        found :=
+          (name, Enum_ty (register_opt ctx payload)) :: !found
+    in
+    let payload_of_value (v : expr) =
+      match v.edesc with
+      | Some_ctor { edesc = Int_lit _; _ } ->
+          (* an unsuffixed integer literal payload widens to
+             the [i64] the assignment site would infer *)
+          Some (Prim Sa_types.I64)
+      | Some_ctor inner -> infer_ty ctx subst env inner
+      | _ -> (
+          match infer_ty ctx subst env v with
+          | Some t -> opt_payload_of ctx t
+          | None -> None)
+    in
+    let rec scan_block (blk : block) =
+      List.iter scan_stmt blk.stmts;
+      Option.iter scan_expr blk.tail
+    and scan_stmt (s : stmt) =
+      match s.sdesc with
+      | Place_assign ({ edesc = Ident name; _ }, None, v) -> (
+          match payload_of_value v with
+          | Some payload -> record name payload
+          | None -> scan_expr v)
+      | Expr_stmt e -> scan_expr e
+      | Block_stmt blk | Arena_block blk -> scan_block blk
+      | While (_, blk) | For (_, _, _, blk)
+      | For_keys (_, _, blk) ->
+          scan_block blk
+      | Let (_, _, v) | Let_const (_, _, v) -> scan_expr v
+      | Return (Some e) -> scan_expr e
+      | Place_assign (_, _, v) -> scan_expr v
+      | Nullish_assign (_, v) -> scan_expr v
+      | _ -> ()
+    and scan_expr (e : expr) =
+      match e.edesc with
+      | Call (_, args) | Method_call (_, _, args)
+      | Assoc_call (_, _, args) ->
+          List.iter
+            (fun (a : expr) ->
+               match a.edesc with
+               | Ref_mut { edesc = Ident name; _ }
+               | Ref { edesc = Ident name; _ } ->
+                   List.iter
+                     (fun (other : expr) ->
+                        if other != a then
+                          match payload_of_value other with
+                          | Some payload -> record name payload
+                          | None -> ())
+                     args
+               | _ -> ())
+            args;
+          List.iter scan_expr args
+      | If_expr (c, t, el) ->
+          scan_expr c;
+          scan_block t;
+          Option.iter scan_block el
+      | Match_expr (_, arms) ->
+          List.iter (fun (arm : match_arm) -> scan_block arm.body) arms
+      | Unsafe_expr blk -> scan_block blk
+      | _ -> ()
+    in
+    scan_block b;
+    ctx.none_anns := !found @ saved_none_anns
+  end;
   let (stmts', env') =
     List.fold_left
       (fun (acc, env) s ->
@@ -4191,12 +4359,18 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
     Option.map (rewrite_expr ctx subst env' ~expected) b.tail
   in
   ctx.using_scopes := saved_scopes;
+  ctx.none_anns := saved_none_anns;
   { stmts = List.rev stmts'; tail }
 
 and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
   let mk sdesc = { sdesc; sspan = s.sspan } in
   match s.sdesc with
   | (Let (name, ann, value) | Let_const (name, ann, value)) as orig ->
+      let ann =
+        match (ann, value.edesc) with
+        | None, None_ctor -> List.assoc_opt name !(ctx.none_anns)
+        | _ -> ann
+      in
       let ann' = Option.map (resolve_ty ctx subst s.sspan) ann in
       let value' = rewrite_expr ctx subst env ~expected:ann' value in
       let ty =
@@ -4483,6 +4657,16 @@ let impl_target ctx (im : impl_decl) : string * ty =
               struct/enum declared in this program"
              im.itype)
 
+(* slabob R5-D: a generic impl template ([impl<T> Wrap<T>],
+   [impl<T> Trait for Wrap<T>]) over a declared generic
+   struct/enum; expanded per instantiation, never resolved
+   as a concrete impl. *)
+let is_gen_impl_template ctx (im : impl_decl) =
+  im.itype_args <> []
+  && (Hashtbl.mem ctx.gstructs im.itype
+      || Hashtbl.mem ctx.genums im.itype)
+  && List.exists ty_mentions_ty_var im.itype_args
+
 let make_ctx (prog : program) ~validate =
   let user_option =
     List.exists
@@ -4528,6 +4712,9 @@ let make_ctx (prog : program) ~validate =
       inst_enums = Hashtbl.create 8;
       derive_templates = Hashtbl.create 4;
       inst_impls = ref [];
+      gen_impl_templates = Hashtbl.create 4;
+      pending_gen_impls = ref [];
+      none_anns = ref [];
       inst_info = Hashtbl.create 8; opt_enums = Hashtbl.create 8;
       res_enums = Hashtbl.create 8;
       inst_fns = Hashtbl.create 8; fn_queue = Queue.create ();
@@ -4649,7 +4836,16 @@ let make_ctx (prog : program) ~validate =
            if derives <> []
               && List.length derives = List.length im.imethods
            then
-             Hashtbl.replace ctx.derive_templates im.itype derives
+             Hashtbl.replace ctx.derive_templates im.itype derives;
+           if is_gen_impl_template ctx im then
+             Hashtbl.replace ctx.gen_impl_templates im.itype
+               (im
+                :: (match
+                      Hashtbl.find_opt ctx.gen_impl_templates
+                        im.itype
+                    with
+                    | Some rest -> rest
+                    | None -> []))
        | _ -> ())
     prog.decls;
   (* Resolve plain struct/enum field types. *)
@@ -4891,7 +5087,12 @@ let make_ctx (prog : program) ~validate =
     (fun d ->
        match d with
        | Impl im ->
-           if Hashtbl.mem ctx.derive_templates im.itype then
+           if is_gen_impl_template ctx im then
+             (* slabob R5-D generic impl template: expanded
+                per instantiation by
+                [gen_impl_instantiation]. *)
+             ()
+           else if Hashtbl.mem ctx.derive_templates im.itype then
              (* @derive marker impl: expanded per instantiation
                 by [derive_instantiation], no methods here. *)
              ()
@@ -5021,6 +5222,11 @@ let monomorphize (prog : program) : program =
              (* @derive marker impl: the per-instantiation
                 impls in [ctx.inst_impls] replace it. *)
              None
+         | Impl im when is_gen_impl_template ctx im ->
+             (* slabob R5-D generic impl template: the
+                per-instantiation impls drained below replace
+                it. *)
+             None
          | Impl im ->
              let (target_name, self_ty) = impl_target ctx im in
              let methods =
@@ -5076,6 +5282,35 @@ let monomorphize (prog : program) : program =
       prog.decls
   in
   process_fn_queue ctx;
+  (* slabob R5-D: rewrite queued generic-impl bodies;
+     rewriting one may instantiate further generic types
+     and queue more, so drain to a fixpoint (the fn queue
+     likewise). *)
+  let rec drain_gen_impls () =
+    match !(ctx.pending_gen_impls) with
+    | [] -> ()
+    | pending ->
+        ctx.pending_gen_impls := [];
+        List.iter
+          (fun (mangled, self_ty, subst, (im : impl_decl)) ->
+             let methods =
+               List.map
+                 (fun ((m : func_decl), has_self) ->
+                    ( (if has_self <> No_self then
+                         rewrite_func ctx subst ~self_ty m
+                       else rewrite_func ctx subst m),
+                      has_self ))
+                 im.imethods
+             in
+             ctx.inst_impls :=
+               { itype = mangled; itype_args = [];
+                 imethods = methods; ispan = im.ispan }
+               :: !(ctx.inst_impls))
+          (List.rev pending);
+        process_fn_queue ctx;
+        drain_gen_impls ()
+  in
+  drain_gen_impls ();
   let opt_decls =
     Hashtbl.fold (fun _ ed acc -> Enum ed :: acc) ctx.opt_enums []
   in

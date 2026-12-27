@@ -9716,6 +9716,45 @@ let test_slabob_rattle () =
        + s[0] as i64 + s[1] as i64; } \
      fn main() -> i32 { return (f(DATA) + DATA[1] as i64 \
        - 5) as i32; }"
+    42;
+  (* slabob R5-D batch2: destructuring parameters, let-else
+     with block-tail return, None payload inference from
+     later assignments, generic inherent/trait impls. *)
+  expect_run "slabob param destructure let-else exit42"
+    "@rattle_compat; fn f([a, b, c]: [i64; 3]) -> i64 { \
+       return a + b + c; } \
+     fn g(x: Option<i64>) -> i64 { \
+       let Some(v) = x else { return 2 }; return v; } \
+     struct P { n: i64 } \
+     impl P { fn add(&self, (a, b): (i64, i64)) -> i64 { \
+       return self.n + a + b; } } \
+     fn main() -> i32 { let p = P { n: 36 }; \
+     return (f([30, 1, 1]) + g(Some(4)) + g(None) \
+       + p.add((1, 1)) - 34) as i32; }"
+    42;
+  expect_run "slabob none inference exit42"
+    "@rattle_compat; \
+     fn renew(slot: &mut Option<i64>, v: Option<i64>) { \
+       *slot = v; } \
+     fn main() -> i32 { let mut a = None; let mut b = None; \
+     if true { a = Some(40); } renew(&mut b, Some(2)); \
+     let x = match a { Some(v) => v, None => 0 }; \
+     let y = match b { Some(v) => v, None => 0 }; \
+     return (x + y) as i32; }"
+    42;
+  expect_run "slabob generic impl trait enum exit42"
+    "@rattle_compat; trait Get<T> { fn get(&self) -> T; } \
+     struct Wrap<T> { v: T } \
+     impl<T> Get<T> for Wrap<T> { \
+       fn get(&self) -> T { return self.v; } } \
+     impl<T> Wrap<T> { fn twice(&self) -> T { \
+       return self.v; } } \
+     enum E<T> { A(T), B } \
+     impl<T> E<T> { fn val(&self) -> i64 { \
+       match self { E::A(_) => 2, E::B => 0 } } } \
+     fn main() -> i32 { let w = Wrap<i64> { v: 40 }; \
+     let e = E<i64>::A(1); \
+     return (w.get() + e.val()) as i32; }"
     42
 
 

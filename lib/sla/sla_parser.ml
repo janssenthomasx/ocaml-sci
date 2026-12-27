@@ -4177,10 +4177,13 @@ and parse_return st =
   expect_kw st "return";
   let value =
     match kind st with
-    | Sla_lexer.Symbol Sla_lexer.Semicolon -> None
+    | Sla_lexer.Symbol
+        (Sla_lexer.Semicolon | Sla_lexer.R_brace) -> None
     | _ -> Some (parse_expr st)
   in
-  expect_sym st Sla_lexer.Semicolon "';'";
+  (* slabob R5-D: [{ return 2 }] block-tail return, the
+     let-else else-block shape. *)
+  expect_semi_or_brace st;
   { sdesc = Return value; sspan = sp }
 
 and parse_while st =
@@ -4390,6 +4393,7 @@ let parse_param_list st =
      not part of the returned fixed parameter list. *)
   let params = ref [] in
   let variadic = ref None in
+  let prologue = ref [] in
   (match kind st with
    | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
    | _ ->
@@ -4419,7 +4423,22 @@ let parse_param_list st =
                parameters are mutable by default, so [mut] is
                accepted and dropped. *)
             ignore (accept_kw st "mut");
-            let pname = expect_ident st "a parameter name" in
+            let psp = span st in
+            let (pname, binder) =
+              match kind st with
+              | Sla_lexer.Symbol
+                  (Sla_lexer.L_bracket | Sla_lexer.L_paren) ->
+                  (* slabob R5-D: destructuring parameter
+                     ([[up, tip, yaw]: [Real; 3]], anim.rt
+                     stand); a synthetic parameter carries
+                     the value and the body prologue binds
+                     the pattern names. *)
+                  let binder = parse_binder st in
+                  ( Printf.sprintf "__pat_param%d" st.pos,
+                    Some binder )
+              | _ ->
+                  (expect_ident st "a parameter name", None)
+            in
              expect_sym st Sla_lexer.Colon "':'";
              (match kind st with
               | Sla_lexer.Symbol Sla_lexer.Ellipsis ->
@@ -4444,19 +4463,27 @@ let parse_param_list st =
                     | t -> (t, pref0)
                   in
                   params := { pname; pty; pborrow; pref } :: !params;
+                  (match binder with
+                   | Some binder ->
+                       prologue :=
+                         !prologue
+                         @ destructure_stmts psp
+                             ~immutable:st.rattle_compat binder
+                             { edesc = Ident pname; espan = psp }
+                   | None -> ());
                   if accept_sym st Sla_lexer.Comma then
                     (match kind st with
                      | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
                      | _ -> loop ()))
        in
        loop ());
-  (List.rev !params, !variadic)
+  (List.rev !params, !variadic, !prologue)
 
 let parse_params st =
   expect_sym st Sla_lexer.L_paren "'('";
-  let (params, variadic) = parse_param_list st in
+  let (params, variadic, prologue) = parse_param_list st in
   expect_sym st Sla_lexer.R_paren "')'";
-  (params, variadic)
+  (params, variadic, prologue)
 
 (* Generic type parameter list [<T, U>] after a declaration
    name (unit 13); empty when no [<] follows. *)
@@ -4507,7 +4534,7 @@ let parse_func ?(fcaps = None) ?(ffails = None) ?(is_pub = false) ?(fno_mangle =
     unsupported st "generic extern functions";
   let saved_tparams = st.tparams in
   st.tparams <- ftparams;
-  let (params, variadic) = parse_params st in
+  let (params, variadic, prologue) = parse_params st in
   let (is_variadic, va_name) =
     match variadic with
     | Some va -> (true, va)
@@ -4544,6 +4571,9 @@ let parse_func ?(fcaps = None) ?(ffails = None) ?(is_pub = false) ?(fno_mangle =
         st.in_async <- is_async;
         let body = parse_block st in
         st.in_async <- saved_async;
+        let body =
+          { body with stmts = prologue @ body.stmts }
+        in
         { fname; ftparams; params; ret_ty; ret_borrow_origin; body;
           fpub = is_pub;
           is_extern; is_proto = false; fno_mangle; is_variadic; va_name; fcaps; ffails;
@@ -4905,7 +4935,7 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
         Self_copy
     | _ -> No_self
   in
-  let (params, variadic) = parse_param_list st in
+  let (params, variadic, prologue) = parse_param_list st in
   (match variadic with
    | Some _ -> unsupported st "variadic methods"
    | None -> ());
@@ -4926,6 +4956,7 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
     then { stmts = []; tail = None }
     else parse_block st
   in
+  let body = { body with stmts = prologue @ body.stmts } in
   st.in_async <- saved_async;
   ({ fname; ftparams = []; params; ret_ty; ret_borrow_origin; body;
      fpub;
@@ -5506,7 +5537,7 @@ let parse_overload_decl st sp =
                     in @overload, found %s"
                    (Sla_lexer.describe (cur st)))
         in
-        let (params, variadic) = parse_params st in
+        let (params, variadic, prologue) = parse_params st in
         (match variadic with
          | Some _ -> unsupported st "variadic operator overloads"
          | None -> ());
@@ -5536,6 +5567,9 @@ let parse_overload_decl st sp =
         let ret_borrow_origin = st.slice_origin in
         st.slice_origin <- None;
         let body = parse_block st in
+        let body =
+          { body with stmts = prologue @ body.stmts }
+        in
         methods :=
           ({ fname; ftparams = []; params; ret_ty; ret_borrow_origin;
              body; fpub = false;
