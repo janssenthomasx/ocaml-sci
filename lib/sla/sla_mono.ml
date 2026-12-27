@@ -1750,14 +1750,23 @@ and arm_env ctx _subst env sty (arm : match_arm) : env =
                 else
                   List.fold_left
                     (fun env b ->
-                       match List.assoc_opt b v.vfields with
-                       | Some fty -> (b, fty) :: env
-                       | None ->
-                           err arm.pat.pspan
-                             (Printf.sprintf
-                                "variant '%s' has no payload \
-                                 field '%s' to bind"
-                                pv b))
+                       (* [_] skips a field, exactly as in the
+                          tuple branch above and in lowering;
+                          the extended-pattern extraction mints
+                          [field; _] / [_; field] patterns, so
+                          rejecting [_] here broke every
+                          struct-variant arm of an extended
+                          match. *)
+                       if b = "_" then env
+                       else
+                         match List.assoc_opt b v.vfields with
+                         | Some fty -> (b, fty) :: env
+                         | None ->
+                             err arm.pat.pspan
+                               (Printf.sprintf
+                                  "variant '%s' has no payload \
+                                   field '%s' to bind"
+                                  pv b))
                     env bindings
             | None -> env)
        | None -> env)

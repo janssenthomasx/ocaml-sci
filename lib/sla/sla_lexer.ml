@@ -137,6 +137,14 @@ type state = {
   mutable tmpl_sp : int;
   mutable tok_line : int;
   mutable tok_col : int;
+  (* [@import] token-path context: 0 normal, 1 saw [@],
+     2 saw [@import] (a token path may start), 3 inside a
+     token path.  In state 3 a [/*] is the glob path
+     segment ([@import sa_std/*.sla;]), not a block comment
+     opener; the R5-C nested block comments otherwise
+     swallow the rest of the file and the loader only ever
+     sees the truncated [sa_std] prefix. *)
+  mutable import_path : int;
 }
 
 let is_digit c = c >= '0' && c <= '9'
@@ -196,11 +204,14 @@ let skip_ws_and_comments st =
             if j < len && src.[j] <> '\n' then comment (j + 1) else j
           in
           loop (comment i) line line_start
-      | '/' when i + 1 < len && src.[i + 1] = '*' ->
+      | '/' when i + 1 < len && src.[i + 1] = '*'
+                 && st.import_path <> 3 ->
           (* slabob R5-C: nested block comments (bob match
              arms carry [/* all */] labels); an unterminated
              comment runs to EOF and the parser then reports
-             the missing construct *)
+             the missing construct.  Inside an [@import]
+             token path the [/*] is a glob segment instead
+             (see [import_path] in the lexer state). *)
           let rec comment j depth line line_start =
             if j >= len then (j, line, line_start)
             else if src.[j] = '\n' then
@@ -397,7 +408,7 @@ let scan_char_literal src len i =
           (i + 4)
     else None
 
-let next st =
+let next_raw st =
   if st.in_template then next_template st
   else begin
     skip_ws_and_comments st;
@@ -579,11 +590,35 @@ let next st =
     end
   end
 
+(* Advance the [@import] token-path context (see the state
+   field): [@] then [import] arms it, path tokens
+   (identifier / [*] / [/] / [.] / [..] / [-] / [::], the
+   parser's collect set) keep it, anything else (the quoted
+   path, the closing [;], a following declaration) disarms
+   it. *)
+let next st =
+  let tok = next_raw st in
+  let is_path_token =
+    match tok.kind with
+    | Ident _ -> true
+    | Symbol (Asterisk | Slash | Dot | Range | Minus | Double_colon) ->
+        true
+    | _ -> false
+  in
+  st.import_path <-
+    (match (st.import_path, tok.kind) with
+     | _, Symbol At -> 1
+     | 1, Ident "import" -> 2
+     | (2 | 3), _ when is_path_token -> 3
+     | _ -> 0);
+  tok
+
 let tokenize src =
   let st =
     { src; len = String.length src; i = 0; line = 1; line_start = 0;
       in_template = false; interp_depth = 0;
-      tmpl_stack = Array.make 8 0; tmpl_sp = 0; tok_line = 1; tok_col = 1 }
+      tmpl_stack = Array.make 8 0; tmpl_sp = 0; tok_line = 1; tok_col = 1;
+      import_path = 0 }
   in
   let rec go acc =
     let tok = next st in

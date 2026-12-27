@@ -2843,6 +2843,13 @@ and parse_ext_pat_atom st =
 
 and ext_pat_is_plain = function
   | XEnum _ -> true
+  (* A bare [_] arm is the plain wildcard, not an extended
+     binder: an all-plain match (enum arms plus [_], or [_]
+     alone) keeps the [Match_expr] surface so lowering still
+     rejects a non-enum / computed scrutinee and checks
+     exhaustiveness.  Mixed with a literal/binder/tuple arm
+     the match stays extended and [_] binds nothing there. *)
+  | XBind "_" -> true
   | _ -> false
 
 (* Desugar a match/if-let with at least one extended arm to
@@ -3578,6 +3585,9 @@ and parse_match st =
         (fun (pat, guard, body) ->
            match pat with
            | XEnum pat -> { pat; guard; body }
+           | XBind "_" ->
+               { pat = { pdesc = PWildcard; pspan = sp };
+                 guard; body }
            | XOr _ ->
                (* or of plain enum patterns: split into arms,
                   guard duplicated per alt *)

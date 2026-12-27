@@ -1998,7 +1998,7 @@ let test_unit6 () =
     42;
   expect_sla_error "reject trait impl"
     "struct C { n: i32 } impl Show for C { } fn main() -> i32 { return 0; }"
-    "trait impls";
+    "needs a declared generic trait";
   expect_sla_error "reject unknown method"
     "struct C { n: i32 } fn main() -> i32 { let c = C { n: 1 }; return c.nope(); }"
     "has no method 'nope'";
@@ -5064,6 +5064,15 @@ let test_s4d () =
        println(\"{:?}\", a); \
        return 6; }"
     6 "B(3, hi)\nC { x: yo, ok: true }\nA\n3 hi\nyo true\nB(3, hi)\n";
+  (* Extended match (binder arm) over a struct variant: the
+     extraction patterns bind [x; _] / [_; ok], and [_] must
+     skip the field in mono arm_env too. *)
+  expect_run "s4d struct variant ext match binder arm"
+    "enum E { A, C { x: i32, ok: bool } } \
+     fn main() -> i32 { let c = E::C { x: 40, ok: true }; \
+       return match c { E::C { x, ok } => { if ok { x + 2 } else { 0 } }, \
+                        other => { 0 } }; }"
+    42;
   expect_run_stdout "s4d generic enum two params nested"
     "@derive(Debug, PartialEq, Hash, Default) \
      enum Pair2<T, U> { Both(T, U), One { v: T }, None2 } \
