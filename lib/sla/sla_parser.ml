@@ -1005,13 +1005,13 @@ and parse_ty_primary ?(sugar_ok = true) st =
                     && name.[0] >= 'A' && name.[0] <= 'Z'
                   then Struct_ty qname
                   else if
-                    (* slabob R5-C: SIMD lane types ([f64x4],
-                       [f32x8], ...) parse as opaque struct
-                       types so declarations/annotations/
-                       casts advance; lane semantics are NOT
-                       modelled (no lane mapping), so
-                       arithmetic on them fails loudly
-                       downstream naming the type.  R6:
+                    (* slabob R5-C/R7-C: SIMD lane types
+                       ([f64x4], [f32x8], ...) parse as struct
+                       types; in rattle mode the lane struct
+                       is injected at [parse_program] exit and
+                       the lowering emits per-lane scalar SA.
+                       Non-standard lane shapes stay opaque
+                       and reject loudly downstream.  R6:
                        [u128]/[i128] are the (lo, hi) pair
                        struct injected at [parse_program]
                        exit in rattle mode, with const-eval
@@ -1135,7 +1135,13 @@ and parse_ty_primary ?(sugar_ok = true) st =
                   "']' after slice owner"
             | _ -> ());
            Slice_ty elem)
-       | Sla_lexer.Ident ("str" | "String" | "string") ->
+       | Sla_lexer.Ident "String" ->
+           (* slabob R7-C: [&String] is a borrow of the owned
+              string place (parameter pref / pair slot), unlike
+              [&str] which is the pair value itself. *)
+           advance st;
+           Ref_ty (Prim Sa_types.Ptr)
+       | Sla_lexer.Ident ("str" | "string") ->
            (* slabob P0-E: [&str] is the string (ptr, len) pair
               value itself in this frontend, like a [string]
               parameter/return; the borrow is read-only by
@@ -6075,9 +6081,11 @@ let parse_impl_decl st =
              done;
              ( (if mut then "__SlabobBuiltin_RefMut"
                 else "__SlabobBuiltin_Ref"),
-               [ (match prim_of_name !name with
-                  | Some t -> Prim t
-                  | None -> Struct_ty !name) ] )
+               [ (if !name = "String" then Struct_ty "String"
+                  else
+                    match prim_of_name !name with
+                    | Some t -> Prim t
+                    | None -> Struct_ty !name) ] )
          | _ ->
              err st
                (Printf.sprintf
@@ -9725,9 +9733,50 @@ let rec parse_program ?seed ?const_seed ?(seed_complete = false) toks =
           pair_struct "u128" :: decls
         else decls
       in
-      if st.saw_i128 && not (has_struct "i128") then
-        pair_struct "i128" :: decls
-      else decls
+      let decls =
+        if st.saw_i128 && not (has_struct "i128") then
+          pair_struct "i128" :: decls
+        else decls
+      in
+      (* Slabob R7-C: SIMD lane structs.  Token scan covers
+         annotation, [use] and associated-call positions
+         ([f64x4::splat]); each lane type gets a lane struct
+         plus its mask struct for [simd_lt]/[select]. *)
+      let simd_names =
+        let seen = ref [] in
+        Array.iter
+          (fun tok ->
+             match tok.Sla_lexer.kind with
+             | Sla_lexer.Ident name
+               when simd_lane_ty name <> None
+                    && not (List.mem name !seen) ->
+                 seen := name :: !seen
+             | _ -> ())
+          st.toks;
+        !seen
+      in
+      List.fold_left
+        (fun decls name ->
+           match simd_lane_ty name with
+           | None -> decls
+           | Some (elem, lanes) ->
+               let lane_struct sname field_ty =
+                 Struct
+                   { sname; stparams = [];
+                     sfields =
+                       List.init lanes (fun i ->
+                           ("l" ^ string_of_int i, Prim field_ty));
+                     sopaque = false;
+                     sspan = Sla_error.dummy_span }
+               in
+               let decls =
+                 if has_struct name then decls
+                 else lane_struct name elem :: decls
+               in
+               let mask = simd_mask_name name in
+               if has_struct mask then decls
+               else lane_struct mask Sa_types.U8 :: decls)
+        decls simd_names
     end else decls
   in
   let prog = { decls } in

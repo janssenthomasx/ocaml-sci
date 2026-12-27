@@ -278,6 +278,24 @@ let u128_compare (alo, ahi) (blo, bhi) =
   let c = Int64.unsigned_compare ahi bhi in
   if c <> 0 then c else Int64.unsigned_compare alo blo
 
+let u128_divmod a b =
+  (* unsigned long division; caller handles a zero divisor *)
+  let q = ref (0L, 0L) and r = ref (0L, 0L) in
+  for i = 127 downto 0 do
+    let bit =
+      if i >= 64 then
+        Int64.logand (Int64.shift_right_logical (snd a) (i - 64)) 1L
+      else Int64.logand (Int64.shift_right_logical (fst a) i) 1L
+    in
+    let (rlo, rhi) = u128_shl !r 1 in
+    r := (Int64.logor rlo bit, rhi);
+    if u128_compare !r b >= 0 then begin
+      r := u128_sub !r b;
+      q := u128_add !q (u128_shl (1L, 0L) i)
+    end
+  done;
+  (!q, !r)
+
 let leading_zeros64 v =
   let rec go i =
     if i >= 64 then 64
@@ -555,7 +573,10 @@ and eval_binary env ~home locals (e : expr) op a b : value =
       | Gt -> VBool (u128_compare x y > 0)
       | Ge -> VBool (u128_compare x y >= 0)
       | Div | Rem ->
-          not_const "u128 division/remainder in const evaluation is not modelled"
+          if y = (0L, 0L) then hard e.espan "const division by zero";
+          let (q, r) = u128_divmod x y in
+          let (lo, hi) = if op = Div then q else r in
+          VU128 (lo, hi)
       | And | Or -> not_const "logical operator on u128 in const evaluation")
   | _ ->
       let x = as_int a.espan va and y = as_int b.espan vb in
@@ -637,13 +658,16 @@ and eval_method env ~home locals (e : expr) recv mname args : value =
   | "is_empty", VStr s -> VBool (s = "")
   | "is_empty", VArr a -> VBool (Array.length a = 0)
   | "clone", _ | "copy", _ -> rv
-  | ("wrapping_add" | "wrapping_sub" | "wrapping_mul"), _ -> (
+  | ( "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+    | "wrapping_div" | "wrapping_rem" ), _ -> (
       match argv () with
       | [ arg ] ->
           let op =
             match mname with
             | "wrapping_add" -> Add
             | "wrapping_sub" -> Sub
+            | "wrapping_div" -> Div
+            | "wrapping_rem" -> Rem
             | _ -> Mul
           in
           (match (rv, arg) with
@@ -653,6 +677,11 @@ and eval_method env ~home locals (e : expr) recv mname args : value =
                  match op with
                  | Add -> u128_add x y
                  | Sub -> u128_sub x y
+                 | Div | Rem ->
+                     if y = (0L, 0L) then
+                       hard e.espan "const division by zero";
+                     let (q, r) = u128_divmod x y in
+                     if op = Div then q else r
                  | _ -> u128_mul x y
                in
                VU128 (lo, hi)
@@ -662,6 +691,14 @@ and eval_method env ~home locals (e : expr) recv mname args : value =
                  (match op with
                   | Add -> Int64.add x y
                   | Sub -> Int64.sub x y
+                  | Div ->
+                      if y = 0L then
+                        hard e.espan "const division by zero";
+                      Int64.div x y
+                  | Rem ->
+                      if y = 0L then
+                        hard e.espan "const division by zero";
+                      Int64.rem x y
                   | _ -> Int64.mul x y))
       | _ -> not_const "const %s arity" mname)
   | "wrapping_neg", _ -> (

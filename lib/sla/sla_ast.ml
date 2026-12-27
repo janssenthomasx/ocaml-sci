@@ -1002,3 +1002,67 @@ let is_res_enum_name name =
   let prefix = "__sla_res_" in
   String.length name > String.length prefix
   && String.sub name 0 (String.length prefix) = prefix
+
+(* Slabob R7-C: SIMD lane types ([f64x4], [f32x8], [u8x32],
+   [u32x8], ...) lower scalar-wise in the SLA frontend: the
+   parser injects a lane struct (like the u128 pair struct)
+   and the lowering emits per-lane SA.  The SA backend is
+   untouched.  Only standard lane shapes are modelled;
+   other [x] names stay opaque and reject loudly downstream. *)
+let simd_lane_ty (name : string) : (Sa_types.prim_type * int) option =
+  let n = String.length name in
+  match String.index_opt name 'x' with
+  | None -> None
+  | Some x ->
+      if x < 2 || x + 1 >= n then None
+      else begin
+        let elem_name = String.sub name 0 x in
+        let lanes_s = String.sub name (x + 1) (n - x - 1) in
+        let digits s =
+          String.length s > 0
+          && String.for_all (fun c -> c >= '0' && c <= '9') s
+        in
+        if not (digits lanes_s) then None
+        else
+          let elem =
+            match elem_name with
+            | "f32" -> Some Sa_types.F32
+            | "f64" -> Some Sa_types.F64
+            | "i8" -> Some Sa_types.I8
+            | "i16" -> Some Sa_types.I16
+            | "i32" -> Some Sa_types.I32
+            | "i64" -> Some Sa_types.I64
+            | "u8" -> Some Sa_types.U8
+            | "u16" -> Some Sa_types.U16
+            | "u32" -> Some Sa_types.U32
+            | "u64" -> Some Sa_types.U64
+            | _ -> None
+          in
+          match elem with
+          | None -> None
+          | Some elem ->
+              let lanes = int_of_string lanes_s in
+              let bits = Sa_types.prim_type_bits elem * lanes in
+              if
+                List.mem lanes [ 1; 2; 4; 8; 16; 32; 64 ]
+                && bits >= 8 && bits <= 512
+              then Some (elem, lanes)
+              else None
+      end
+
+let simd_mask_name name = "__sla_mask_" ^ name
+
+let simd_of_mask_name name =
+  let prefix = "__sla_mask_" in
+  let lp = String.length prefix in
+  if String.length name > lp && String.sub name 0 lp = prefix then
+    let base = String.sub name lp (String.length name - lp) in
+    match simd_lane_ty base with
+    | Some _ -> Some base
+    | None -> None
+  else None
+
+let is_builtin_lane_ty_name name =
+  name = "u128" || name = "i128"
+  || simd_lane_ty name <> None
+  || simd_of_mask_name name <> None
