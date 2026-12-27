@@ -1,0 +1,56 @@
+@is_even(n: i64) -> i64:
+L_E:
+    z = eq n, 0
+    br z -> L_BASE, L_REC
+L_BASE:
+    !z
+    !n
+    return 1
+L_REC:
+    !z
+    m = sub n, 1
+    a = call @is_odd(m)
+    b = call @is_odd(m)
+    !m
+    !n
+    ok = and a, b
+    !a
+    !b
+    return ok
+@is_odd(n: i64) -> i64:
+L_E:
+    z = eq n, 0
+    br z -> L_BASE, L_REC
+L_BASE:
+    !z
+    !n
+    return 0
+L_REC:
+    !z
+    m = sub n, 1
+    a = call @is_even(m)
+    b = call @is_even(m)
+    !m
+    !n
+    ok = and a, b
+    !a
+    !b
+    return ok
+@main() -> i32:
+L_E:
+    x = call @is_even(4)
+    y = call @is_odd(4)
+    ok = eq x, 1
+    ok2 = eq y, 0
+    both = and ok, ok2
+    !x
+    !y
+    !ok
+    !ok2
+    br both -> L_Y, L_N
+L_Y:
+    !both
+    return 0
+L_N:
+    !both
+    return 1

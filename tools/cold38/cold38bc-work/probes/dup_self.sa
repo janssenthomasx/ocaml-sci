@@ -1,0 +1,37 @@
+@count(n: i64) -> i64:
+L_E:
+    z = eq n, 0
+    br z -> L_BASE, L_REC
+L_BASE:
+    !z
+    !n
+    return 0
+L_REC:
+    !z
+    m = sub n, 1
+    a = call @count(m)
+    b = call @count(m)
+    !m
+    !n
+    s = add a, b
+    !a
+    !b
+    r = add s, 1
+    !s
+    return r
+@main() -> i32:
+L_E:
+    x = call @count(3)
+    y = call @count(3)
+    s = add x, y
+    !x
+    !y
+    ok = eq s, 14
+    !s
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 0
+L_N:
+    !ok
+    return 1

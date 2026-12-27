@@ -1,0 +1,51 @@
+@leaf(a: i64) -> i64:
+L_E:
+    t = add a, 1
+    !a
+    return t
+@mid(a: i64) -> i64:
+L_E:
+    x = call @leaf(a)
+    y = call @leaf(a)
+    z = call @leaf(a)
+    !a
+    s = add x, y
+    !x
+    !y
+    r = add s, z
+    !s
+    !z
+    return r
+@top(a: i64) -> i64:
+L_E:
+    x = call @mid(a)
+    y = call @mid(a)
+    p = call @leaf(a)
+    q = call @leaf(a)
+    !a
+    s = add x, y
+    !x
+    !y
+    t = add p, q
+    !p
+    !q
+    r = add s, t
+    !s
+    !t
+    return r
+@main() -> i32:
+L_E:
+    x = call @top(1)
+    y = call @top(1)
+    s = add x, y
+    !x
+    !y
+    ok = eq s, 32
+    !s
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 0
+L_N:
+    !ok
+    return 1

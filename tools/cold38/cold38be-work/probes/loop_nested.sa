@@ -1,0 +1,51 @@
+@grid(n: i64) -> i64:
+L_E:
+    acc = add n, 0
+    i = add n, 0
+    jmp L_OUTER
+L_OUTER:
+    c = eq i, 0
+    br c -> L_DONE, L_INNER0
+L_INNER0:
+    !c
+    j = add n, 0
+    jmp L_INNER
+L_INNER:
+    d = eq j, 0
+    br d -> L_NEXT, L_BODY
+L_BODY:
+    !d
+    acc2 = add acc, 1
+    !acc
+    j2 = sub j, 1
+    !j
+    acc = add acc2, 0
+    !acc2
+    j = add j2, 0
+    !j2
+    jmp L_INNER
+L_NEXT:
+    !d
+    !j
+    i2 = sub i, 1
+    !i
+    i = add i2, 0
+    !i2
+    jmp L_OUTER
+L_DONE:
+    !c
+    !i
+    !n
+    return acc
+@main() -> i32:
+L_E:
+    x = call @grid(3)
+    ok = eq x, 12
+    !x
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 0
+L_N:
+    !ok
+    return 1

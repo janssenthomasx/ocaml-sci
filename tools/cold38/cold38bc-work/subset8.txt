@@ -1,0 +1,8 @@
+/home/hatch/workspace/goals/goal/hidden_files/framed-clean-20261226/sla/crates/push_crypto/src/push_crypto.sla
+/home/hatch/workspace/goals/goal/hidden_files/framed-clean-20261226/sla/crates/ai_tool_stream/src/ai_tool_stream.sla
+/home/hatch/workspace/goals/goal/hidden_files/framed-clean-20261226/sla/crates/server_sse/src/server_sse.sla
+/home/hatch/workspace/goals/goal/hidden_files/framed-clean-20261226/sla/crates/session_asset/src/session_asset.sla
+/home/hatch/workspace/goals/goal/hidden_files/framed-clean-20261226/sla/crates/system_prompt/src/system_prompt.sla
+/home/hatch/workspace/goals/goal/hidden_files/framed-clean-20261226/sla/crates/turn/src/turn.sla
+/home/hatch/workspace/goals/goal/hidden_files/framed-clean-20261226/sla/crates/tool_patch/src/tool_patch.sla
+/home/hatch/workspace/goals/goal/hidden_files/framed-clean-20261226/sla/crates/worktree_wire/src/worktree_wire.sla

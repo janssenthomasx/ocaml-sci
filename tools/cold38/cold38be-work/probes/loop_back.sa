@@ -1,0 +1,36 @@
+@sumto(n: i64) -> i64:
+L_E:
+    acc = add n, 0
+    i = add n, 0
+    jmp L_HEAD
+L_HEAD:
+    c = eq i, 0
+    br c -> L_DONE, L_BODY
+L_BODY:
+    !c
+    acc2 = add acc, i
+    !acc
+    i2 = sub i, 1
+    !i
+    acc = add acc2, 0
+    !acc2
+    i = add i2, 0
+    !i2
+    jmp L_HEAD
+L_DONE:
+    !c
+    !i
+    !n
+    return acc
+@main() -> i32:
+L_E:
+    x = call @sumto(4)
+    ok = eq x, 14
+    !x
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 0
+L_N:
+    !ok
+    return 1

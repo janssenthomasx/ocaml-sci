@@ -1,0 +1,73 @@
+@fa(n: i64) -> i64:
+L_E:
+    z = eq n, 0
+    br z -> L_BASE, L_REC
+L_BASE:
+    !z
+    !n
+    return 1
+L_REC:
+    !z
+    m = sub n, 1
+    a = call @fb(m)
+    b = call @fb(m)
+    !m
+    !n
+    s = add a, b
+    !a
+    !b
+    return s
+@fb(n: i64) -> i64:
+L_E:
+    z = eq n, 0
+    br z -> L_BASE, L_REC
+L_BASE:
+    !z
+    !n
+    return 1
+L_REC:
+    !z
+    m = sub n, 1
+    a = call @fc(m)
+    b = call @fc(m)
+    !m
+    !n
+    s = add a, b
+    !a
+    !b
+    return s
+@fc(n: i64) -> i64:
+L_E:
+    z = eq n, 0
+    br z -> L_BASE, L_REC
+L_BASE:
+    !z
+    !n
+    return 1
+L_REC:
+    !z
+    m = sub n, 1
+    a = call @fa(m)
+    b = call @fa(m)
+    !m
+    !n
+    s = add a, b
+    !a
+    !b
+    return s
+@main() -> i32:
+L_E:
+    x = call @fa(2)
+    y = call @fa(2)
+    s = add x, y
+    !x
+    !y
+    ok = sgt s, 0
+    !s
+    br ok -> L_Y, L_N
+L_Y:
+    !ok
+    return 0
+L_N:
+    !ok
+    return 1
