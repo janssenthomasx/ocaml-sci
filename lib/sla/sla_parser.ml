@@ -2767,8 +2767,52 @@ let parse_contract_attrs st =
   (!fcaps, !ffails)
 
 
+
+(* slabob: Rattle attributes before an impl/trait method
+   (#[inline(always)] inside the exact_f64! expansion, #[cold]
+   and friends).  Same known-name discipline as declaration
+   attributes: markers accepted, unknown names loud. *)
+let parse_method_attrs st =
+  let rec loop () =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.Hash ->
+        advance st;
+        ignore (accept_sym st Sla_lexer.Bang);
+        expect_sym st Sla_lexer.L_bracket "'[' after '#'";
+        let aname =
+          match kind st with
+          | Sla_lexer.Ident n | Sla_lexer.Keyword n -> advance st; n
+          | _ -> err st "expected an attribute name after '#['"
+        in
+        (match aname with
+         | "inline" | "cold" | "unconfined" | "total" | "allow" ->
+             if accept_sym st Sla_lexer.L_paren then begin
+               let depth = ref 1 in
+               while !depth > 0 do
+                 (match kind st with
+                  | Sla_lexer.Eof ->
+                      err st "unterminated attribute arguments"
+                  | Sla_lexer.Symbol Sla_lexer.L_paren -> incr depth
+                  | Sla_lexer.Symbol Sla_lexer.R_paren -> decr depth
+                  | _ -> ());
+                 advance st
+               done
+             end;
+             expect_sym st Sla_lexer.R_bracket "']' after attribute";
+             loop ()
+         | other ->
+             err st
+               (Printf.sprintf
+                  "unknown attribute #[%s] is not in the sla subset \
+                   (known: inline/cold/unconfined/total/derive/allow)"
+                  other))
+    | _ -> ()
+  in
+  loop ()
+
 let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
   let sp = span st in
+  parse_method_attrs st;
   (* cap unit2: impl methods may carry @capability/@fails,
      same spelling as free functions; lowering charges the
      caller through lower_user_call like a direct call. *)
@@ -3841,6 +3885,11 @@ let parse_inline_rest ?(is_pub = false) st : decl list =
 let rec parse_decl st : decl list =
   let sp = span st in
   match kind st with
+  | Sla_lexer.Symbol Sla_lexer.Semicolon ->
+      (* slabob: empty item, e.g. the [;] after an item-position
+         macro invocation [exact_f64!(u8, u16);] once expanded *)
+      advance st;
+      if kind st = Sla_lexer.Eof then [] else parse_decl st
   | Sla_lexer.Symbol Sla_lexer.Hash ->
       (* slabob Rattle attributes #[...] (2026-12-27): known
          markers are accepted and recorded by name; semantics:
@@ -4572,6 +4621,812 @@ let desugar_defers (prog : program) : program =
   { decls = List.map process_decl prog.decls }
 
 
+
+(* slabob P0-A (2026-12-27): Rattle/Rust [macro_rules!] minimal
+   token-level compatibility plus [panic!] mapping, run in
+   [parse_program] before the type-surface scan so expanded
+   [impl]s are seen by every later pass.  Bob source stays
+   zero-change: definitions are removed from the token stream,
+   invocations (item, statement or expression position alike)
+   splice the transcriber tokens, captured fragments keep their
+   own spans and copied transcriber tokens take the invocation
+   span.  Supported subset (all 16 bob definitions fit):
+   fragments [expr]/[ty]/[ident]/[literal]/[tt], literal-token
+   matching, groups, repetitions [$(...)<sep>?*] / [+] / [?]
+   (nested included, [?] matcher-only as in Rust), several arms
+   tried in order, nested macro invocations in arguments/body
+   rescanned (depth cap 64).  Anything else is a loud error
+   naming the macro: unknown macro, unsupported fragment
+   ([pat]/[path]/[stmt]/...), [$crate]/[$$], transcriber
+   variable at the wrong repetition depth, invocation matching
+   no arm.  Deliberate leniencies vs Rust (superset only, bob
+   does not rely on rejecting these): a trailing separator
+   after the last repetition iteration is accepted, and a
+   later definition shadows an earlier one.  Known subset
+   limits: [expr]/[ty] capture stops at the first top-level
+   comma/semicolon (or the following literal matcher token),
+   so a top-level comma inside [::<A, B>] turbofish in a
+   captured fragment splits early; no hygiene (transcriber
+   locals are ordinary names).  [panic!("msg")] maps to the
+   existing [panic("msg")] builtin (print + panic(101)
+   terminator, diverging), [panic!()] to [panic("panic")],
+   [panic!(code)] to [panic(code)]; format-argument
+   [panic!("...", x)] is loud.  Programs without [name!]
+   take a no-allocation fast path and are byte-identical, so
+   no cache-epoch bump (only previously-rejected syntax is
+   newly accepted). *)
+
+type mr_quant = Mr_star | Mr_plus | Mr_quest
+
+type mr_elem =
+  | Mr_lit of Sla_lexer.token
+  | Mr_var of string * string option (* fragment in matcher *)
+  | Mr_group of Sla_lexer.token * mr_elem list (* open token *)
+  | Mr_rep of mr_elem list * Sla_lexer.token option * mr_quant
+
+type mr_binding =
+  | Mr_single of Sla_lexer.token list
+  | Mr_list of mr_binding list
+
+type mr_arm = { mr_matcher : mr_elem list; mr_body : mr_elem list }
+
+let mr_err span msg = Sla_error.error span msg
+
+let mr_is_open = function
+  | Sla_lexer.Symbol
+      (Sla_lexer.L_paren | Sla_lexer.L_brace | Sla_lexer.L_bracket) ->
+      true
+  | _ -> false
+
+let mr_is_close = function
+  | Sla_lexer.Symbol
+      (Sla_lexer.R_paren | Sla_lexer.R_brace | Sla_lexer.R_bracket) ->
+      true
+  | _ -> false
+
+let mr_close_kind = function
+  | Sla_lexer.Symbol Sla_lexer.L_paren ->
+      Sla_lexer.Symbol Sla_lexer.R_paren
+  | Sla_lexer.Symbol Sla_lexer.L_brace ->
+      Sla_lexer.Symbol Sla_lexer.R_brace
+  | _ -> Sla_lexer.Symbol Sla_lexer.R_bracket
+
+let mr_close_lexeme = function
+  | Sla_lexer.Symbol Sla_lexer.L_paren -> ")"
+  | Sla_lexer.Symbol Sla_lexer.L_brace -> "}"
+  | _ -> "]"
+
+let mr_tok_eq (a : Sla_lexer.token) (b : Sla_lexer.token) =
+  a.Sla_lexer.kind = b.Sla_lexer.kind
+
+let mr_make kind lexeme span : Sla_lexer.token =
+  { Sla_lexer.kind; lexeme; span }
+
+(* Split a balanced group: [toks] starts with an open delimiter;
+   returns (inner tokens, tokens after the matching close). *)
+let mr_split_group toks =
+  match toks with
+  | open_tok :: rest when mr_is_open open_tok.Sla_lexer.kind ->
+      let rec go stack acc = function
+        | [] -> None
+        | t :: rest when mr_is_open t.Sla_lexer.kind ->
+            go (mr_close_kind t.Sla_lexer.kind :: stack) (t :: acc) rest
+        | t :: rest when mr_is_close t.Sla_lexer.kind ->
+            (match stack with
+             | [ expected ] when t.Sla_lexer.kind = expected ->
+                 Some (List.rev acc, rest)
+             | expected :: stack' when t.Sla_lexer.kind = expected ->
+                 go stack' (t :: acc) rest
+             | _ -> None)
+        | t :: rest -> go stack (t :: acc) rest
+      in
+      go [ mr_close_kind open_tok.Sla_lexer.kind ] [] rest
+  | _ -> None
+
+let mr_vars elems =
+  let rec collect acc = function
+    | [] -> acc
+    | Mr_var (name, _) :: rest ->
+        collect (if List.mem name acc then acc else name :: acc) rest
+    | Mr_group (_, inner) :: rest -> collect (collect acc inner) rest
+    | Mr_rep (inner, _, _) :: rest -> collect (collect acc inner) rest
+    | Mr_lit _ :: rest -> collect acc rest
+  in
+  List.rev (collect [] elems)
+
+let mr_quant_of (t : Sla_lexer.token) =
+  match t.Sla_lexer.kind with
+  | Sla_lexer.Symbol Sla_lexer.Asterisk -> Some Mr_star
+  | Sla_lexer.Symbol Sla_lexer.Plus -> Some Mr_plus
+  | Sla_lexer.Symbol Sla_lexer.Question_mark -> Some Mr_quest
+  | _ -> None
+
+let rec mr_parse_elems ~matcher ~mname span toks =
+  match toks with
+  | [] -> []
+  | t :: rest when t.Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Dollar ->
+      (match rest with
+       | t2 :: _ when mr_is_open t2.Sla_lexer.kind ->
+           (match mr_split_group rest with
+            | None ->
+                mr_err span
+                  (Printf.sprintf
+                     "macro_rules! %s: unbalanced $(...) repetition"
+                     mname)
+            | Some (inner, after) ->
+                let inner_elems =
+                  mr_parse_elems ~matcher ~mname span inner
+                in
+                if inner_elems = [] then
+                  mr_err span
+                    (Printf.sprintf
+                       "macro_rules! %s: empty $(...) repetition"
+                       mname);
+                (match after with
+                 | q :: after' ->
+                     (match mr_quant_of q with
+                      | Some quant ->
+                          Mr_rep (inner_elems, None, quant)
+                          :: mr_parse_elems ~matcher ~mname span after'
+                      | None ->
+                          (match after' with
+                           | q2 :: after'' ->
+                               (match mr_quant_of q2 with
+                                | Some quant ->
+                                    Mr_rep (inner_elems, Some q, quant)
+                                    :: mr_parse_elems ~matcher ~mname
+                                         span after''
+                                | None ->
+                                    mr_err span
+                                      (Printf.sprintf
+                                         "macro_rules! %s: $(...) \
+                                          repetition must be followed \
+                                          by *, + or ? (optionally \
+                                          after one separator token)"
+                                         mname))
+                           | [] ->
+                               mr_err span
+                                 (Printf.sprintf
+                                    "macro_rules! %s: $(...) \
+                                     repetition must be followed by \
+                                     *, + or ?"
+                                    mname)))
+                 | [] ->
+                     mr_err span
+                       (Printf.sprintf
+                          "macro_rules! %s: $(...) repetition must \
+                           be followed by *, + or ?"
+                          mname)))
+       | { Sla_lexer.kind = Sla_lexer.Ident name; _ }
+         :: { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Colon; _ }
+         :: { Sla_lexer.kind = Sla_lexer.Ident frag; _ } :: rest2 ->
+           if not matcher then
+             mr_err span
+               (Printf.sprintf
+                  "macro_rules! %s: fragment specifier $%s:%s in the \
+                   transcriber is not in the slabob subset (write \
+                   $%s)"
+                  mname name frag name)
+           else if
+             not
+               (List.mem frag [ "expr"; "ty"; "ident"; "literal"; "tt" ])
+           then
+             mr_err span
+               (Printf.sprintf
+                  "macro_rules! %s: fragment $%s:%s is not in the \
+                   slabob subset (supported: expr, ty, ident, \
+                   literal, tt)"
+                  mname name frag)
+           else
+             Mr_var (name, Some frag)
+             :: mr_parse_elems ~matcher ~mname span rest2
+       | { Sla_lexer.kind = Sla_lexer.Ident name; _ } :: rest2 ->
+           if matcher then
+             mr_err span
+               (Printf.sprintf
+                  "macro_rules! %s: macro variable $%s in the \
+                   matcher needs a fragment specifier (write \
+                   $%s:expr, $%s:ty, $%s:ident, $%s:literal or \
+                   $%s:tt)"
+                  mname name name name name name name)
+           else
+             Mr_var (name, None)
+             :: mr_parse_elems ~matcher ~mname span rest2
+       | _ ->
+           mr_err span
+             (Printf.sprintf
+                "macro_rules! %s: unsupported $ form is not in the \
+                 slabob subset (only $name:fragment, $name and \
+                 $(...) repetitions; $crate and $$ are unsupported)"
+                mname))
+  | t :: _ when mr_is_open t.Sla_lexer.kind ->
+      (match mr_split_group toks with
+       | Some (inner, after) ->
+           Mr_group (t, mr_parse_elems ~matcher ~mname span inner)
+           :: mr_parse_elems ~matcher ~mname span after
+       | None ->
+           mr_err span
+             (Printf.sprintf
+                "macro_rules! %s: unbalanced delimiters" mname))
+  | t :: _ when mr_is_close t.Sla_lexer.kind ->
+      mr_err span
+        (Printf.sprintf
+           "macro_rules! %s: unbalanced closing delimiter" mname)
+  | t :: rest -> Mr_lit t :: mr_parse_elems ~matcher ~mname span rest
+
+let mr_validate_arm ~mname span matcher body =
+  let mvars = mr_vars matcher in
+  let rec dup = function
+    | [] -> ()
+    | v :: rest ->
+        (* [mr_vars] dedups, so recount occurrences in the tree *)
+        let rec count = function
+          | [] -> 0
+          | Mr_var (n, _) :: r -> (if n = v then 1 else 0) + count r
+          | Mr_group (_, inner) :: r -> count inner + count r
+          | Mr_rep (inner, _, _) :: r -> count inner + count r
+          | Mr_lit _ :: r -> count r
+        in
+        if count matcher > 1 then
+          mr_err span
+            (Printf.sprintf
+               "macro_rules! %s: macro variable $%s is bound more \
+                than once in one matcher arm"
+               mname v);
+        dup rest
+  in
+  dup mvars;
+  List.iter
+    (fun v ->
+       if not (List.mem v mvars) then
+         mr_err span
+           (Printf.sprintf
+              "macro_rules! %s: transcriber uses $%s, which the \
+               matcher does not bind"
+              mname v))
+    (mr_vars body);
+  let rec no_quest = function
+    | [] -> ()
+    | Mr_rep (_, _, Mr_quest) :: _ ->
+        mr_err span
+          (Printf.sprintf
+             "macro_rules! %s: $(...)? in the transcriber is not \
+              in the slabob subset (Rust allows ? in the matcher \
+              only)"
+             mname)
+    | Mr_rep (inner, _, _) :: rest -> no_quest inner; no_quest rest
+    | Mr_group (_, inner) :: rest -> no_quest inner; no_quest rest
+    | _ :: rest -> no_quest rest
+  in
+  no_quest body
+
+let mr_parse_arms ~mname span toks =
+  if toks = [] then
+    mr_err span
+      (Printf.sprintf "macro_rules! %s: no matcher arms" mname);
+  let rec go toks acc =
+    match toks with
+    | [] -> List.rev acc
+    | t :: _ when mr_is_open t.Sla_lexer.kind ->
+        (match mr_split_group toks with
+         | None ->
+             mr_err span
+               (Printf.sprintf
+                  "macro_rules! %s: unbalanced matcher delimiters"
+                  mname)
+         | Some (matcher_toks, after) ->
+             (match after with
+              | { Sla_lexer.kind =
+                    Sla_lexer.Symbol Sla_lexer.Fat_arrow; _ }
+                :: body_toks
+                when (match body_toks with
+                      | b :: _ -> mr_is_open b.Sla_lexer.kind
+                      | [] -> false) ->
+                  (match mr_split_group body_toks with
+                   | None ->
+                       mr_err span
+                         (Printf.sprintf
+                            "macro_rules! %s: unbalanced \
+                             transcriber delimiters"
+                            mname)
+                   | Some (body_inner, after_body) ->
+                       let matcher =
+                         mr_parse_elems ~matcher:true ~mname span
+                           matcher_toks
+                       in
+                       let body =
+                         mr_parse_elems ~matcher:false ~mname span
+                           body_inner
+                       in
+                       mr_validate_arm ~mname span matcher body;
+                       let after_body =
+                         match after_body with
+                         | { Sla_lexer.kind =
+                               Sla_lexer.Symbol Sla_lexer.Semicolon;
+                             _ }
+                           :: r ->
+                             r
+                         | r -> r
+                       in
+                       go after_body
+                         ({ mr_matcher = matcher; mr_body = body }
+                          :: acc))
+              | _ ->
+                  mr_err span
+                    (Printf.sprintf
+                       "macro_rules! %s: expected (matcher) => \
+                        {body} arm"
+                       mname)))
+    | t :: _ ->
+        mr_err t.Sla_lexer.span
+          (Printf.sprintf
+             "macro_rules! %s: expected (matcher) => {body} arm, \
+              found %s"
+             mname (Sla_lexer.describe t))
+  in
+  go toks []
+
+let mr_append_bindings env inner_vars sub =
+  List.fold_left
+    (fun env v ->
+       let sub_val =
+         match List.assoc_opt v sub with
+         | Some b -> b
+         | None -> Mr_list []
+       in
+       let new_val =
+         match List.assoc_opt v env with
+         | Some (Mr_list l) -> Mr_list (l @ [ sub_val ])
+         | _ -> Mr_list [ sub_val ]
+       in
+       (v, new_val) :: List.remove_assoc v env)
+    env inner_vars
+
+let mr_split_at n toks =
+  let rec go n acc = function
+    | rest when n = 0 -> (List.rev acc, rest)
+    | t :: rest -> go (n - 1) (t :: acc) rest
+    | [] -> (List.rev acc, [])
+  in
+  go n [] toks
+
+(* Balanced-prefix lengths of [toks] (delimiter depth returns to
+   zero), ascending; stops before an unmatched close. *)
+let mr_balanced_lengths toks =
+  let rec go depth idx acc = function
+    | [] -> List.rev acc
+    | t :: rest ->
+        let depth' =
+          if mr_is_open t.Sla_lexer.kind then depth + 1
+          else if mr_is_close t.Sla_lexer.kind then depth - 1
+          else depth
+        in
+        if depth' < 0 then List.rev acc
+        else
+          go depth' (idx + 1)
+            (if depth' = 0 then (idx + 1) :: acc else acc)
+            rest
+  in
+  go 0 0 [] toks
+
+(* Preferred [expr]/[ty] capture length: up to the following
+   literal matcher token at depth zero, else the first top-level
+   comma/semicolon, else the whole remaining input. *)
+let mr_preferred_len next_elem toks =
+  let stop_kind =
+    match next_elem with
+    | Some (Mr_lit t) -> Some t.Sla_lexer.kind
+    | _ -> None
+  in
+  let rec go depth idx = function
+    | [] -> idx
+    | t :: rest ->
+        if depth = 0 && idx > 0 then
+          match stop_kind with
+          | Some k when t.Sla_lexer.kind = k -> idx
+          | None
+            when t.Sla_lexer.kind
+                 = Sla_lexer.Symbol Sla_lexer.Comma
+                 || t.Sla_lexer.kind
+                    = Sla_lexer.Symbol Sla_lexer.Semicolon ->
+              idx
+          | _ -> step depth idx t rest
+        else step depth idx t rest
+  and step depth idx t rest =
+    let depth' =
+      if mr_is_open t.Sla_lexer.kind then depth + 1
+      else if mr_is_close t.Sla_lexer.kind then depth - 1
+      else depth
+    in
+    if depth' < 0 then idx else go depth' (idx + 1) rest
+  in
+  go 0 0 toks
+
+let rec mr_match_elems elems toks env k =
+  match elems with
+  | [] -> k env toks
+  | Mr_lit t :: rest ->
+      (match toks with
+       | t2 :: rest2 when mr_tok_eq t t2 ->
+           mr_match_elems rest rest2 env k
+       | _ -> None)
+  | Mr_group (open_tok, inner) :: rest ->
+      (match toks with
+       | t2 :: _ when mr_tok_eq open_tok t2 ->
+           (match mr_split_group toks with
+            | Some (inner_toks, after) ->
+                mr_match_elems inner inner_toks env (fun env' rem ->
+                    if rem = [] then mr_match_elems rest after env' k
+                    else None)
+            | None -> None)
+       | _ -> None)
+  | Mr_var (name, Some frag) :: rest ->
+      let capture captured after =
+        mr_match_elems rest after ((name, Mr_single captured) :: env) k
+      in
+      (match frag with
+       | "ident" ->
+           (match toks with
+            | t :: after
+              when (match t.Sla_lexer.kind with
+                    | Sla_lexer.Ident _ | Sla_lexer.Keyword _ -> true
+                    | _ -> false) ->
+                capture [ t ] after
+            | _ -> None)
+       | "literal" ->
+           (match toks with
+            | t :: after
+              when (match t.Sla_lexer.kind with
+                    | Sla_lexer.Int_lit _ | Sla_lexer.Float_lit _
+                    | Sla_lexer.String_lit _ ->
+                        true
+                    | _ -> false) ->
+                capture [ t ] after
+            | _ -> None)
+       | "tt" ->
+           (match toks with
+            | t :: _ when mr_is_open t.Sla_lexer.kind ->
+                (match mr_split_group toks with
+                 | Some (_, after) ->
+                     let captured, _ =
+                       mr_split_at
+                         (List.length toks - List.length after)
+                         toks
+                     in
+                     capture captured after
+                 | None -> None)
+            | t :: after
+              when (not (mr_is_close t.Sla_lexer.kind))
+                   && t.Sla_lexer.kind <> Sla_lexer.Eof ->
+                capture [ t ] after
+            | _ -> None)
+       | _ ->
+           (* expr / ty *)
+           let lengths = mr_balanced_lengths toks in
+           let preferred =
+             mr_preferred_len
+               (match rest with e :: _ -> Some e | [] -> None)
+               toks
+           in
+           let ordered =
+             (if preferred > 0 && List.mem preferred lengths then
+                [ preferred ]
+              else [])
+             @ List.filter (fun n -> n <> preferred) lengths
+           in
+           let rec try_lengths = function
+             | [] -> None
+             | n :: ns ->
+                 let captured, after = mr_split_at n toks in
+                 (match capture captured after with
+                  | Some _ as hit -> hit
+                  | None -> try_lengths ns)
+           in
+           try_lengths ordered)
+  | Mr_var (_, None) :: _ -> None
+  | Mr_rep (inner, sep, quant) :: rest ->
+      let inner_vars = mr_vars inner in
+      let rec rep count toks env =
+        let end_rep () =
+          if quant = Mr_plus && count = 0 then None
+          else mr_match_elems rest toks env k
+        in
+        let more () =
+          if quant = Mr_quest && count >= 1 then None
+          else
+            mr_match_elems inner toks [] (fun sub rem ->
+                if List.length rem = List.length toks then None
+                else
+                  let env' = mr_append_bindings env inner_vars sub in
+                  match sep with
+                  | None -> rep (count + 1) rem env'
+                  | Some s ->
+                      (match rem with
+                       | t :: rem' when mr_tok_eq s t ->
+                           rep (count + 1) rem' env'
+                       | _ -> mr_match_elems rest rem env' k))
+        in
+        match more () with Some _ as hit -> hit | None -> end_rep ()
+      in
+      rep 0 toks env
+
+let mr_descend binding indices =
+  let rec go binding = function
+    | [] -> Some binding
+    | i :: rest ->
+        (match binding with
+         | Mr_list l when i < List.length l ->
+             go (List.nth l i) rest
+         | _ -> None)
+  in
+  go binding indices
+
+let rec mr_expand_elems ~mname span elems env indices =
+  List.concat_map
+    (function
+      | Mr_lit t -> [ { t with Sla_lexer.span } ]
+      | Mr_group (open_tok, inner) ->
+          mr_make open_tok.Sla_lexer.kind open_tok.Sla_lexer.lexeme
+            span
+          :: mr_expand_elems ~mname span inner env indices
+          @ [ mr_make
+                (mr_close_kind open_tok.Sla_lexer.kind)
+                (mr_close_lexeme open_tok.Sla_lexer.kind)
+                span ]
+      | Mr_var (name, _) ->
+          (match List.assoc_opt name env with
+           | Some (Mr_single toks) ->
+               (* a depth-0 capture used inside a repetition
+                  driven by another variable (put!'s $out) is
+                  spliced unchanged each iteration, as in Rust *)
+               toks
+           | Some binding ->
+               (match mr_descend binding indices with
+                | Some (Mr_single toks) -> toks
+                | _ ->
+                    mr_err span
+                      (Printf.sprintf
+                         "macro_rules! %s: variable $%s is used at \
+                          the wrong repetition depth in the \
+                          transcriber"
+                         mname name))
+           | None ->
+               mr_err span
+                 (Printf.sprintf
+                    "macro_rules! %s: variable $%s has no captured \
+                     value at this repetition depth"
+                    mname name))
+      | Mr_rep (body, sep, quant) ->
+          let candidates =
+            List.filter_map
+              (fun v ->
+                 match List.assoc_opt v env with
+                 | Some binding ->
+                     (match mr_descend binding indices with
+                      | Some (Mr_list l) -> Some (List.length l)
+                      | _ -> None)
+                 | None -> Some 0)
+              (mr_vars body)
+          in
+          let count =
+            match candidates with
+            | [] ->
+                mr_err span
+                  (Printf.sprintf
+                     "macro_rules! %s: repetition in the \
+                      transcriber has no macro variable to drive \
+                      it"
+                     mname)
+            | c :: cs ->
+                if List.exists (fun n -> n <> c) cs then
+                  mr_err span
+                    (Printf.sprintf
+                       "macro_rules! %s: repetition variables have \
+                        mismatched capture counts in the \
+                        transcriber"
+                       mname);
+                c
+          in
+          if quant = Mr_plus && count = 0 then
+            mr_err span
+              (Printf.sprintf
+                 "macro_rules! %s: $(...)+ repetition expanded \
+                  zero times"
+                 mname);
+          let rec iterations i =
+            if i >= count then []
+            else
+              let here =
+                mr_expand_elems ~mname span body env (indices @ [ i ])
+              in
+              if i + 1 >= count then here
+              else
+                here
+                @ (match sep with
+                   | Some s ->
+                       [ mr_make s.Sla_lexer.kind s.Sla_lexer.lexeme
+                           span ]
+                   | None -> [])
+                @ iterations (i + 1)
+          in
+          iterations 0)
+    elems
+
+let mr_expand_invocation ~mname span arms inner_toks =
+  let rec try_arms = function
+    | [] ->
+        mr_err span
+          (Printf.sprintf
+             "macro invocation %s! does not match any arm of \
+              macro_rules! %s in the slabob subset (fragments \
+              expr/ty/ident/literal/tt, repetitions $(...)*, \
+              $(...)+ and matcher $(...)?)"
+             mname mname)
+    | arm :: rest ->
+        (match
+           mr_match_elems arm.mr_matcher inner_toks []
+             (fun env rem -> if rem = [] then Some env else None)
+         with
+         | Some env ->
+             let expanded =
+               mr_expand_elems ~mname span arm.mr_body env []
+             in
+             (* An expansion that is one brace block (the
+                [{{ ... }}] expression-macro shape: cat!/words!/
+                put!/free!/w!/t!/m!/k!) becomes [(if true { ... })]
+                so it parses in every expression position
+                (return, argument, closure body, postfix receiver)
+                without adding a block-expression AST node or
+                granting [unsafe] scope.  Statement position sees
+                an expression statement; the block tail is the
+                value, exactly the [Unsafe_expr] lowering shape. *)
+             (match expanded with
+              | { Sla_lexer.kind =
+                    Sla_lexer.Symbol Sla_lexer.L_brace; _ } :: _
+                when (match mr_split_group expanded with
+                      | Some (_, []) -> true
+                      | _ -> false) ->
+                  mr_make (Sla_lexer.Symbol Sla_lexer.L_paren) "(" span
+                  :: mr_make (Sla_lexer.Keyword "if") "if" span
+                  :: mr_make (Sla_lexer.Ident "true") "true" span
+                  :: expanded
+                  @ [ mr_make (Sla_lexer.Symbol Sla_lexer.R_paren) ")"
+                        span ]
+              | _ -> expanded)
+         | None -> try_arms rest)
+  in
+  try_arms arms
+
+let mr_panic_expand span inner =
+  let inner =
+    (* one trailing comma: panic!("msg",) *)
+    match List.rev inner with
+    | { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Comma; _ } :: r
+      when r <> [] ->
+        List.rev r
+    | _ -> inner
+  in
+  let rec has_top_comma depth = function
+    | [] -> false
+    | t :: rest ->
+        if
+          depth = 0
+          && t.Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Comma
+        then true
+        else
+          let depth' =
+            if mr_is_open t.Sla_lexer.kind then depth + 1
+            else if mr_is_close t.Sla_lexer.kind then depth - 1
+            else depth
+          in
+          has_top_comma depth' rest
+  in
+  if has_top_comma 0 inner then
+    mr_err span
+      "panic! with format arguments is not in the slabob subset \
+       (only panic!(), panic!(\"msg\") and panic!(code))";
+  let contents =
+    if inner = [] then
+      [ mr_make (Sla_lexer.String_lit "\"panic\"") "\"panic\"" span ]
+    else inner
+  in
+  mr_make (Sla_lexer.Ident "panic") "panic" span
+  :: mr_make (Sla_lexer.Symbol Sla_lexer.L_paren) "(" span
+  :: contents
+  @ [ mr_make (Sla_lexer.Symbol Sla_lexer.R_paren) ")" span ]
+
+let mr_expand_tokens toks =
+  let rec has_trigger = function
+    | { Sla_lexer.kind = Sla_lexer.Ident _; _ }
+      :: { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Bang; _ }
+      :: _ ->
+        true
+    | _ :: rest -> has_trigger rest
+    | [] -> false
+  in
+  if not (has_trigger toks) then toks
+  else
+    let table : (string, mr_arm list) Hashtbl.t = Hashtbl.create 16 in
+    let rec scan depth toks acc_rev =
+      match toks with
+      | [] -> List.rev acc_rev
+      | { Sla_lexer.kind = Sla_lexer.Ident "macro_rules"; _ } as t1
+        :: { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Bang; _ }
+        :: { Sla_lexer.kind = Sla_lexer.Ident mname; _ } :: rest ->
+          (match rest with
+           | open_tok :: _ when mr_is_open open_tok.Sla_lexer.kind ->
+               (match mr_split_group rest with
+                | Some (inner, after) ->
+                    let arms =
+                      mr_parse_arms ~mname t1.Sla_lexer.span inner
+                    in
+                    Hashtbl.replace table mname arms;
+                    scan depth after acc_rev
+                | None ->
+                    mr_err t1.Sla_lexer.span
+                      (Printf.sprintf
+                         "macro_rules! %s: unbalanced definition \
+                          delimiters"
+                         mname))
+           | _ ->
+               mr_err t1.Sla_lexer.span
+                 (Printf.sprintf
+                    "expected { (matcher) => {body}; ... } after \
+                     macro_rules! %s"
+                    mname))
+      | { Sla_lexer.kind = Sla_lexer.Ident mname; _ } as t1
+        :: { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Bang; _ }
+        :: rest ->
+          (match rest with
+           | open_tok :: _
+             when mr_is_open open_tok.Sla_lexer.kind
+                  && (Hashtbl.mem table mname || mname = "panic"
+                      || open_tok.Sla_lexer.kind
+                         <> Sla_lexer.Symbol Sla_lexer.L_brace) ->
+               (* An unknown [name!{...}] is left alone: it is the
+                  fallible-sugar return type [fn f() -> T! { ... }]
+                  shape, which the parser owns.  Unknown
+                  [name!(...)] / [name![...]] is a loud macro
+                  error below. *)
+               (match mr_split_group rest with
+                | Some (inner, after) ->
+                    if depth >= 64 then
+                      mr_err t1.Sla_lexer.span
+                        (Printf.sprintf
+                           "macro_rules! %s: expansion depth limit \
+                            (64) exceeded; recursive macro?"
+                           mname);
+                    let expanded =
+                      match Hashtbl.find_opt table mname with
+                      | Some arms ->
+                          mr_expand_invocation ~mname
+                            t1.Sla_lexer.span arms inner
+                      | None when mname = "panic" ->
+                          mr_panic_expand t1.Sla_lexer.span inner
+                      | None ->
+                          mr_err t1.Sla_lexer.span
+                            (Printf.sprintf
+                               "unknown macro %s!: no macro_rules! \
+                                %s is defined before this use in \
+                                this file, and it is not a slabob \
+                                builtin (panic!)"
+                               mname mname)
+                    in
+                    let expanded = scan (depth + 1) expanded [] in
+                    scan depth after
+                      (List.rev_append expanded acc_rev)
+                | None ->
+                    mr_err t1.Sla_lexer.span
+                      (Printf.sprintf
+                         "macro invocation %s!: unbalanced \
+                          delimiters"
+                         mname))
+           | _ -> scan depth (List.tl toks) (t1 :: acc_rev))
+      | t :: rest -> scan depth rest (t :: acc_rev)
+    in
+    scan 0 toks []
+
+
 (* AX: [seed_complete] is the caller's proof that the
    text's own type surface is empty (no [struct]/[enum]
    declaration and no generic [fn] header anywhere in it,
@@ -4581,7 +5436,7 @@ let desugar_defers (prog : program) : program =
    defcache seed path passes it, under its keyword-count
    guards; every other caller keeps the full scan. *)
 let parse_program ?seed ?(seed_complete = false) toks =
-  let toks = Array.of_list toks in
+  let toks = Array.of_list (mr_expand_tokens toks) in
   let (own_structs, own_enums, own_generic_fns, own_variants) =
     if seed_complete then ([], [], [], [])
     else scan_type_surface_array toks

@@ -9143,7 +9143,80 @@ let test_slabob_rattle () =
     42;
   expect_sla_error "slabob unknown attribute rejected"
     "#[frobnicate] fn main() -> i32 { return 42; }"
-    "unknown attribute #[frobnicate]"
+    "unknown attribute #[frobnicate]";
+  (* slabob P0-A: panic! + macro_rules! minimal compatibility.
+     Differential smoke vs the Rattle oracle (unproved build,
+     main -> u8): expr/ident/tt/literal/ty repetitions and the
+     nested-tt checked shape all exit 42 there; panic! needs
+     the std prelude there, so its oracle arm is the bob
+     source shape itself (conv.rt too_big). *)
+  expect_panic "slabob panic! msg never fn panic101"
+    "@rattle_compat; fn too_big() -> ! { panic!(\"number out of range\") } \
+     fn main() -> i32 { too_big(); return 0; }"
+    101;
+  expect_run "slabob panic! stmt and expr positions exit42"
+    "@rattle_compat; fn f(x: i32) -> i32 { \
+       if x < 0 { panic!(\"negative\"); } \
+       if x == 0 { return panic!(); } return x; } \
+     fn main() -> i32 { return f(42); }"
+    42;
+  expect_sla_error "slabob panic! format args rejected"
+    "fn main() -> i32 { panic!(\"x {}\", 1); return 0; }"
+    "panic! with format arguments is not in the slabob subset";
+  expect_run "slabob macro_rules expr ident tt literal reps exit42"
+    "@rattle_compat; \
+     macro_rules! add_all { ($($piece:expr),* $(,)?) => {{ \
+       let mut out = 0; $( out = out + $piece; )* out }}; } \
+     macro_rules! op { ($name:ident, $op:tt) => { \
+       fn $name(a: i32, b: i32) -> i32 { a $op b } }; } \
+     op!(add2, +); \
+     macro_rules! lit { ($v:literal) => { $v }; } \
+     macro_rules! sum_idents { ($($x:ident),+) => {{ \
+       let mut out = 0; $( out = out + $x; )+ out }}; } \
+     fn main() -> i32 { let a = 1; let b = 1; \
+       return add_all!(add2(38, 2), sum_idents!(a, b), lit!(0),); }"
+    42;
+  expect_run "slabob macro_rules ty rep trait impl exit42"
+    "@rattle_compat; trait Val { fn val(self) -> i32; } \
+     struct A { v: i32 } struct B { v: i32 } \
+     macro_rules! vals { ($($T:ty),*) => {$( \
+       impl Val for $T { #[inline(always)] \
+         fn val(self) -> i32 { return self.v; } } )*}; } \
+     vals!(A, B); \
+     fn main() -> i32 { let a = A { v: 40 }; let b = B { v: 2 }; \
+       return a.val() + b.val(); }"
+    42;
+  expect_run "slabob macro_rules nested tt checked shape exit42"
+    "@rattle_compat; trait Marker { fn mark(self) -> i32; } \
+     struct A { v: i32 } struct B { v: i32 } \
+     macro_rules! checked { \
+       ($($Ty:ty, [$($g:tt)*]);*) => {$( \
+         impl Marker for $Ty { \
+           fn mark(self) -> i32 { return 21; } } )*}; } \
+     checked! { A, [T]; B, [T, U] } \
+     fn main() -> i32 { let a = A { v: 0 }; let b = B { v: 0 }; \
+       return a.mark() + b.mark(); }"
+    42;
+  expect_run "slabob macro_rules first expr and multi-arm exit42"
+    "@rattle_compat; \
+     macro_rules! put { ($out:expr, $($piece:expr),* $(,)?) => {{ \
+       $( $out = $out + $piece; )* }}; } \
+     macro_rules! choose { (one) => { 1 }; (two) => { 2 }; \
+       ($v:expr) => { $v }; } \
+     fn main() -> i32 { let mut s = 38; put!(s, 1, 1); \
+       return s + choose!(two); }"
+    42;
+  expect_sla_error "slabob unknown macro rejected"
+    "fn main() -> i32 { return w!(\"x\"); }"
+    "unknown macro w!";
+  expect_sla_error "slabob macro fragment pat rejected"
+    "macro_rules! m { ($p:pat) => { 1 }; } \
+     fn main() -> i32 { return m!(x); }"
+    "fragment $p:pat is not in the slabob subset";
+  expect_sla_error "slabob macro invocation no arm rejected"
+    "macro_rules! m { ($v:literal) => { $v }; } \
+     fn main() -> i32 { return m!(x + 1); }"
+    "does not match any arm"
 
 
 let () =
