@@ -9682,7 +9682,41 @@ let test_slabob_rattle () =
   expect_sla_error "slabob simd type parse then loud"
     "@rattle_compat; fn f(x: f64x4) -> i64 { return 42; } \
      fn main() -> i32 { return 42; }"
-    "struct 'f64x4' is not declared"
+    "struct 'f64x4' is not declared";
+  (* slabob R5-D batch1: block-tail assignment, enum payload
+     extended patterns (op @ range, literal, nested @),
+     slice rest patterns, const &[u8] byte string. *)
+  expect_run "slabob assign block tail exit42"
+    "@rattle_compat; fn main() -> i32 { let mut lo = 0; \
+     let mut hi = 10; let mut i = 0; \
+     while i < 3 { if i < 2 { lo = lo + 1 } \
+       else { hi = hi - 1 } i = i + 1; } \
+     return (lo + hi + 31) as i32; }"
+    42;
+  expect_run "slabob enum payload at-range lit nested exit42"
+    "@rattle_compat; enum E { Bin(i64, i64), Num(i64) } \
+     fn f(e: E) -> i64 { match e { E::Bin(1, x) => x, \
+       E::Bin(op @ 2..=5, x) => op + x, E::Num(n) => n, \
+       _ => 0 } } \
+     fn main() -> i32 { let v = Some(E::Num(2)); \
+     let a = match v { Some(x @ E::Num(n)) => n, _ => 0 }; \
+     return (f(E::Bin(3, 37)) + a) as i32; }"
+    42;
+  expect_run "slabob slice rest pattern exit42"
+    "@rattle_compat; fn f(s: &[i64]) -> i64 { \
+       match s { [a, .., b] => a + b, _ => 0 } } \
+     fn g(s: &[i64]) -> i64 { match s { [.., b] => b, \
+       _ => 0 } } \
+     fn main() -> i32 { let v = [38, 9, 2]; \
+     return (f(&v) + g(&v)) as i32; }"
+    42;
+  expect_run "slabob const byte slice exit42"
+    "@rattle_compat; const DATA: &[u8] = b\"\\x28\\x02\\x00\"; \
+     fn f(s: &[u8]) -> i64 { return s.len() as i64 \
+       + s[0] as i64 + s[1] as i64; } \
+     fn main() -> i32 { return (f(DATA) + DATA[1] as i64 \
+       - 5) as i32; }"
+    42
 
 
 

@@ -101,6 +101,18 @@ let accept_sym st sym =
   | Sla_lexer.Symbol s when s = sym -> advance st; true
   | _ -> false
 
+(* slabob R5-D: an assignment statement may end a block
+   without a semicolon ([if c { lo = mid } else { hi = mid }],
+   anim.rt); the [}] is left for [parse_block]'s loop. *)
+let expect_semi_or_brace st =
+  match kind st with
+  | Sla_lexer.Symbol Sla_lexer.Semicolon -> advance st
+  | Sla_lexer.Symbol Sla_lexer.R_brace -> ()
+  | _ ->
+      err st
+        (Printf.sprintf "expected ';' or '}', found %s"
+           (Sla_lexer.describe (cur st)))
+
 let accept_kw st kw =
   match kind st with
   | Sla_lexer.Keyword k when k = kw -> advance st; true
@@ -1333,6 +1345,15 @@ type ext_pat =
   | XErr of ext_pat
   | XRange of expr * expr * bool (* lo, hi, inclusive *)
   | XOr of ext_pat list
+  (* slabob R5-D: [Enum::Variant(pat, ...)] with extended
+     payload patterns ([Expr::Bin(op @ OP_EQ..=OP_GE, x, y, _)],
+     [Some(x @ Value::Str(_))]); the [pattern] carries fresh
+     payload binders, inner patterns test/bind against the
+     extracted payloads. *)
+  | XVariant of pattern * ext_pat list
+  (* slabob R5-D: slice/array rest pattern [[a, .., b]]:
+     prefix and suffix patterns, middle ignored. *)
+  | XArray_rest of ext_pat list * ext_pat list
 
 let rec parse_expr st =
   let cond = parse_nullish st in
@@ -2581,20 +2602,28 @@ and parse_ext_pat_atom st =
             | pats -> XTuple pats))
   | Sla_lexer.Symbol Sla_lexer.L_bracket ->
       advance st;
-      let rec loop acc =
+      let rec loop acc rest =
         match kind st with
         | Sla_lexer.Symbol Sla_lexer.R_bracket ->
-            advance st; List.rev acc
+            advance st;
+            (match rest with
+             | None -> XArray (List.rev acc)
+             | Some prefix -> XArray_rest (prefix, List.rev acc))
         | Sla_lexer.Symbol Sla_lexer.Range ->
-            err st
-              "slice rest patterns ([a, .., b]) are not in the \
-               slabob subset yet"
+            (match rest with
+             | Some _ ->
+                 err st
+                   "a slice pattern has at most one [..] rest"
+             | None ->
+                 advance st;
+                 ignore (accept_sym st Sla_lexer.Comma);
+                 loop [] (Some (List.rev acc)))
         | _ ->
             let p = parse_ext_pat st in
             ignore (accept_sym st Sla_lexer.Comma);
-            loop (p :: acc)
+            loop (p :: acc) rest
       in
-      XArray (loop [])
+      loop [] None
   | Sla_lexer.Keyword "mut" ->
       advance st;
       (match parse_ext_pat_atom st with
@@ -2654,7 +2683,94 @@ and parse_ext_pat_atom st =
               | XBind binder ->
                   XEnum { pdesc = PSome [ binder ]; pspan = sp }
               | _ -> XSome inner)
-           end else XEnum (parse_pattern st)
+           end else begin
+             (* slabob R5-D: [Enum::Variant(pat, ...)] /
+                [Enum::Variant { f: pat, g }] with extended
+                payload patterns; all-binder payloads keep
+                the plain enum pattern surface.  A path with
+                no payload parens/braces is the existing
+                pattern surface (unit variant / const path). *)
+             let save = st.pos in
+             advance st;
+             let segs = ref [ name ] in
+             while accept_sym st Sla_lexer.Double_colon do
+               segs := expect_ident st "a variant name" :: !segs
+             done;
+             let segs = List.rev !segs in
+             let (ename, variant) =
+               match List.rev segs with
+               | v :: rest ->
+                   (String.concat "::" (List.rev rest), v)
+               | [] -> assert false
+             in
+             let finish inners =
+               if
+                 List.for_all
+                   (function XBind _ -> true | _ -> false)
+                   inners
+               then
+                 XEnum
+                   { pdesc =
+                       PEnum
+                         ( ename, variant,
+                           List.map
+                             (function
+                               | XBind b -> b | _ -> "_")
+                             inners );
+                     pspan = sp }
+               else
+                 let binders =
+                   List.mapi
+                     (fun i _ ->
+                        Printf.sprintf "__patv%d_%d" save i)
+                     inners
+                 in
+                 XVariant
+                   ( { pdesc = PEnum (ename, variant, binders);
+                       pspan = sp },
+                     inners )
+             in
+             match kind st with
+             | Sla_lexer.Symbol Sla_lexer.L_paren ->
+                 advance st;
+                 let rec go acc =
+                   match kind st with
+                   | Sla_lexer.Symbol Sla_lexer.R_paren ->
+                       advance st; List.rev acc
+                   | _ ->
+                       let p = parse_ext_pat st in
+                       ignore (accept_sym st Sla_lexer.Comma);
+                       go (p :: acc)
+                 in
+                 finish (go [])
+             | Sla_lexer.Symbol Sla_lexer.L_brace ->
+                 advance st;
+                 let rec go acc =
+                   match kind st with
+                   | Sla_lexer.Symbol Sla_lexer.R_brace ->
+                       advance st; List.rev acc
+                   | Sla_lexer.Symbol Sla_lexer.Range ->
+                       err st
+                         "struct-variant pattern [..] rest is \
+                          not in the slabob subset yet (name \
+                          every field)"
+                   | _ ->
+                       let _field =
+                         expect_ident st "a variant field name"
+                       in
+                       let p =
+                         if accept_sym st Sla_lexer.Colon then
+                           parse_ext_pat st
+                         else XBind _field
+                       in
+                       ignore (accept_sym st Sla_lexer.Comma);
+                       go (p :: acc)
+                 in
+                 finish (go [])
+             | _ ->
+                 st.pos <- save;
+                 XEnum (parse_pattern st)
+           end
        | Sla_lexer.Symbol Sla_lexer.Less_than
          when Hashtbl.mem st.enum_names name ->
            XEnum (parse_pattern st)
@@ -2741,6 +2857,37 @@ and desugar_ext_match sp scrut arms fallback =
                   { stmts = []; tail = Some (bool_lit false) } } ] );
       espan = sp }
   in
+  (* Extract payload [i] of a variant pattern as an
+     expression (match with only that binder kept); used by
+     [XVariant] conditions and bindings. *)
+  let extract_expr pat bs i value =
+    let only =
+      List.mapi (fun j b -> if j = i then b else "_") bs
+    in
+    { edesc =
+        Match_expr
+          ( value,
+            [ { pat = pat_with_binders pat only; guard = None;
+                body =
+                  { stmts = [];
+                    tail = Some (ident (List.nth bs i)) } };
+              { pat = { pdesc = PWildcard; pspan = sp };
+                guard = None;
+                body =
+                  { stmts = [];
+                    tail =
+                      Some
+                        (panic_expr
+                           "match pattern binding extracted on \
+                            a non-matching arm") } } ] );
+      espan = sp }
+  in
+  let len_expr value =
+    { edesc = Method_call (value, "len", []); espan = sp }
+  in
+  let int_expr i =
+    { edesc = Int_lit (string_of_int i, None); espan = sp }
+  in
   let rec cond_of pat value =
     (* [None] = always matches *)
     match pat with
@@ -2790,6 +2937,44 @@ and desugar_ext_match sp scrut arms fallback =
     | XOk inner -> ctor_cond "Ok" inner value
     | XErr inner -> ctor_cond "Err" inner value
     | XEnum pat -> Some (match_bool value pat)
+    | XVariant (pat, inners) ->
+        let bs = pat_binders pat in
+        let conds =
+          match_bool value pat
+          :: List.filter_map
+               (fun (i, inner) ->
+                  cond_of inner (extract_expr pat bs i value))
+               (List.mapi (fun i p -> (i, p)) inners)
+        in
+        Some
+          (match conds with
+           | c :: rest -> List.fold_left (bin And) c rest
+           | [] -> bool_lit true)
+    | XArray_rest (prefix, suffix) ->
+        let total = List.length prefix + List.length suffix in
+        let len_cond = bin Ge (len_expr value) (int_expr total) in
+        let pre_conds =
+          List.filter_map
+            (fun (i, p) -> cond_of p (index_of value i))
+            (List.mapi (fun i p -> (i, p)) prefix)
+        in
+        let suf_conds =
+          List.filter_map
+            (fun (i, p) ->
+               let idx =
+                 { edesc =
+                     Binary
+                       ( Sub, len_expr value,
+                         int_expr (List.length suffix - i) );
+                   espan = sp }
+               in
+               cond_of p
+                 { edesc = Index (value, idx); espan = sp })
+            (List.mapi (fun i p -> (i, p)) suffix)
+        in
+        Some
+          (List.fold_left (bin And) len_cond
+             (pre_conds @ suf_conds))
     | XOr alts ->
         let conds =
           List.map
@@ -2842,6 +3027,35 @@ and desugar_ext_match sp scrut arms fallback =
           (List.mapi
              (fun i p -> bind_stmts_of p (index_of value i))
              pats)
+    | XArray_rest (prefix, suffix) ->
+        List.concat
+          (List.mapi
+             (fun i p -> bind_stmts_of p (index_of value i))
+             prefix)
+        @ List.concat
+            (List.mapi
+               (fun i p ->
+                  let idx =
+                    { edesc =
+                        Binary
+                          ( Sub, len_expr value,
+                            int_expr (List.length suffix - i) );
+                      espan = sp }
+                  in
+                  bind_stmts_of p
+                    { edesc = Index (value, idx); espan = sp })
+               suffix)
+    | XVariant (pat, inners) ->
+        let bs = pat_binders pat in
+        List.concat
+          (List.mapi
+             (fun i inner ->
+                match inner with
+                | XBind "_" | XLit _ | XRange _ -> []
+                | _ ->
+                    bind_stmts_of inner
+                      (extract_expr pat bs i value))
+             inners)
     | XSome inner -> ctor_bind "Some" inner value
     | XOk inner -> ctor_bind "Ok" inner value
     | XErr inner -> ctor_bind "Err" inner value
@@ -3588,7 +3802,7 @@ and parse_block st =
               | Ident _ | Index _ | Field _ | Deref _ ->
                   advance st;
                   let value = parse_expr st in
-                  expect_sym st Sla_lexer.Semicolon "';'";
+                  expect_semi_or_brace st;
                   stmts :=
                     { sdesc = Nullish_assign (e, value);
                       sspan = e.espan } :: !stmts;
@@ -3607,7 +3821,7 @@ and parse_block st =
                   let value = parse_expr st in
                   (match op with
                    | Some _ ->
-                       expect_sym st Sla_lexer.Semicolon "';'";
+                       expect_semi_or_brace st;
                        stmts :=
                          { sdesc = Place_assign (e, op, value);
                            sspan = e.espan } :: !stmts
@@ -3631,7 +3845,7 @@ and parse_block st =
                          advance st;
                          value := parse_expr st
                        done;
-                       expect_sym st Sla_lexer.Semicolon "';'";
+                       expect_semi_or_brace st;
                        (match !targets with
                         | [ _ ] ->
                             stmts :=
@@ -3666,7 +3880,7 @@ and parse_block st =
                   (* slabob R5-C tuple/array assignment *)
                   advance st;
                   let value = parse_expr st in
-                  expect_sym st Sla_lexer.Semicolon "';'";
+                  expect_semi_or_brace st;
                   stmts :=
                     List.rev_append
                       (tuple_assign_stmts e.espan targets value)

@@ -2313,6 +2313,59 @@ let build_consts ctx (prog : program) =
                           array consts"
                  in
                  { cv_ty = cd.cty; cv_val = `Arr elems }
+             | Slice_ty (Prim elem) when is_integer_ty elem ->
+                 (* slabob R5-D: [const DATA: &[u8] = b"..."]
+                    (packed.rt) and [&[1, 2]] / [[1, 2]] slice
+                    consts materialise as array consts; each
+                    use gets a fresh home like an array const,
+                    and array-to-slice call coercion applies
+                    at [&[u8]] parameters. *)
+                 let elems =
+                   match cd.cvalue.edesc with
+                   | String_lit bytes when elem = Sa_types.U8 ->
+                       List.init (String.length bytes)
+                         (fun i ->
+                            `Int
+                              (Int64.of_int
+                                 (Char.code bytes.[i])))
+                   | Array_lit els ->
+                       List.map
+                         (fun el ->
+                            `Int (eval_const_int ctx elem el))
+                         els
+                   | Ref inner ->
+                       (match inner.edesc with
+                        | Array_lit els ->
+                            List.map
+                              (fun el ->
+                                 `Int
+                                   (eval_const_int ctx elem el))
+                              els
+                        | _ ->
+                            err cd.cvalue.espan
+                              "slice const values in the slabob \
+                               subset are byte strings or \
+                               [&]array literals")
+                   | Ident other ->
+                       (match
+                          (const_lookup ctx cd.cvalue.espan
+                             other).cv_val
+                        with
+                        | `Arr els -> els
+                        | _ ->
+                            err cd.cvalue.espan
+                              ("const '" ^ other
+                               ^ "' is not an array/slice const"))
+                   | _ ->
+                       err cd.cvalue.espan
+                         "slice const values in the slabob \
+                          subset are byte strings, array \
+                          literals, or earlier array/slice \
+                          consts"
+                 in
+                 { cv_ty =
+                     Array_ty (Prim elem, List.length elems);
+                   cv_val = `Arr elems }
              | _ ->
                  err cd.cspan
                    (Printf.sprintf
@@ -8770,6 +8823,19 @@ and vec_slice_pair ctx home elem : string * string * ty =
 
 and slice_pair ctx env (e : expr) : string * string * ty =
   match e.edesc with
+  | Ident name
+    when List.assoc_opt name env = None
+         && (match Hashtbl.find_opt ctx.const_values name with
+             | Some { cv_val = `Arr _; cv_ty = Array_ty _ } ->
+                 true
+             | _ -> false) ->
+      (* slabob R5-D: a slice/array const ([const DATA:
+         &[u8] = b"..."]) passed where [&[T]] is expected
+         materialises its fresh home and views it. *)
+      let (home, elem, n) = lower_array_value ctx env e in
+      check_slice_elem ctx e.espan elem;
+      Hashtbl.replace ctx.str_durable home false;
+      (home, string_of_int n, elem)
   | Ident name ->
       check_view_read ctx e.espan name;
       let (reg, ty, _pinned) = lookup_env e.espan env name in
