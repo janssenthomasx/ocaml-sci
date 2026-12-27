@@ -4773,7 +4773,7 @@ let () =
                     is_variadic = false; va_name = None;
                     fcaps = None; ffails = None; is_async = false;
                     fspan = Sla_error.dummy_span },
-                  true ) ];
+                  Sla_ast.Self_copy ) ];
             ispan = Sla_error.dummy_span } ];
       decls67 "@test \"t1\"() { } fn a() -> i32 { return 1; }" ]
   in
