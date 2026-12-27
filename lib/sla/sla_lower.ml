@@ -1737,21 +1737,43 @@ let int_lit_bits lexeme suffix_ty =
         go suffixes
   in
   let digits = strip_suffix clean in
-  let is_hex =
-    String.length digits > 2 && digits.[0] = '0'
-    && (digits.[1] = 'x' || digits.[1] = 'X')
+  (* slabob R5-C: [0b]/[0o] radix literals beside [0x]/decimal *)
+  let radix =
+    if String.length digits > 2 && digits.[0] = '0' then
+      match digits.[1] with
+      | 'x' | 'X' -> 16
+      | 'o' | 'O' -> 8
+      | 'b' | 'B' -> 2
+      | _ -> 10
+    else 10
+  in
+  let body =
+    if radix <> 10 then
+      String.sub digits 2 (String.length digits - 2)
+    else digits
+  in
+  let digit_val c =
+    if c >= '0' && c <= '9' then Char.code c - Char.code '0'
+    else if c >= 'a' && c <= 'f' then Char.code c - Char.code 'a' + 10
+    else if c >= 'A' && c <= 'F' then Char.code c - Char.code 'A' + 10
+    else -1
   in
   let magnitude_ok =
-    if is_hex then begin
-      let hexpart = String.sub digits 2 (String.length digits - 2) in
+    if radix <> 10 then begin
       let trimmed =
         let rec drop i =
-          if i < String.length hexpart && hexpart.[i] = '0' then drop (i + 1)
-          else String.sub hexpart i (String.length hexpart - i)
+          if i < String.length body && body.[i] = '0' then drop (i + 1)
+          else String.sub body i (String.length body - i)
         in
         drop 0
       in
-      String.length trimmed <= 16
+      let max_digits =
+        match radix with 16 -> 16 | 8 -> 22 | _ -> 64
+      in
+      String.length trimmed <= max_digits
+      && (String.length trimmed < max_digits
+          || radix <> 8
+          || trimmed.[0] = '1')
     end else begin
       let trimmed =
         let rec drop i =
@@ -1766,30 +1788,17 @@ let int_lit_bits lexeme suffix_ty =
     end
   in
   let bits =
-    if is_hex then begin
-      let acc = ref 0L in
-      String.iter
-        (fun c ->
-           let d =
-             if c >= '0' && c <= '9' then Char.code c - Char.code '0'
-             else if c >= 'a' && c <= 'f' then Char.code c - Char.code 'a' + 10
-             else if c >= 'A' && c <= 'F' then Char.code c - Char.code 'A' + 10
-             else -1
-           in
-           if d >= 0 then
-             acc := Int64.add (Int64.mul !acc 16L) (Int64.of_int d))
-        (String.sub digits 2 (String.length digits - 2));
-      !acc
-    end else begin
-      let acc = ref 0L in
-      String.iter
-        (fun c ->
-           if c >= '0' && c <= '9' then
-             acc := Int64.add (Int64.mul !acc 10L)
-                      (Int64.of_int (Char.code c - Char.code '0')))
-        digits;
-      !acc
-    end
+    let acc = ref 0L in
+    String.iter
+      (fun c ->
+         let d = digit_val c in
+         if d >= 0 && d < radix then
+           acc :=
+             Int64.add
+               (Int64.mul !acc (Int64.of_int radix))
+               (Int64.of_int d))
+      body;
+    !acc
   in
   (bits, magnitude_ok)
 
@@ -1861,56 +1870,9 @@ let int_operand span lexeme suffix_ty ty ~neg =
 
 let const_bits_of_lexeme span lexeme suffix_ty =
   (* Range-check through [int_operand] at [i64] (magnitude
-     bound), then recompute the modulo-2^64 bits. *)
+     bound), then take the modulo-2^64 bits. *)
   ignore (int_operand span lexeme suffix_ty Sa_types.I64 ~neg:false);
-  let clean =
-    let b = Buffer.create (String.length lexeme) in
-    String.iter (fun c -> if c <> '_' then Buffer.add_char b c) lexeme;
-    Buffer.contents b
-  in
-  let digits =
-    match suffix_ty with
-    | None -> clean
-    | Some _ ->
-        let suffixes = [ "isize"; "usize"; "i16"; "i32"; "i64"; "u16";
-                         "u32"; "u64"; "i8"; "u8" ] in
-        let rec go = function
-          | [] -> clean
-          | suf :: rest ->
-              let m = String.length suf and n = String.length clean in
-              if n > m && String.sub clean (n - m) m = suf then
-                String.sub clean 0 (n - m)
-              else go rest
-        in
-        go suffixes
-  in
-  if
-    String.length digits > 2 && digits.[0] = '0'
-    && (digits.[1] = 'x' || digits.[1] = 'X')
-  then begin
-    let acc = ref 0L in
-    String.iter
-      (fun c ->
-         let d =
-           if c >= '0' && c <= '9' then Char.code c - Char.code '0'
-           else if c >= 'a' && c <= 'f' then Char.code c - Char.code 'a' + 10
-           else if c >= 'A' && c <= 'F' then Char.code c - Char.code 'A' + 10
-           else -1
-         in
-         if d >= 0 then
-           acc := Int64.add (Int64.mul !acc 16L) (Int64.of_int d))
-      (String.sub digits 2 (String.length digits - 2));
-    !acc
-  end else begin
-    let acc = ref 0L in
-    String.iter
-      (fun c ->
-         if c >= '0' && c <= '9' then
-           acc := Int64.add (Int64.mul !acc 10L)
-                    (Int64.of_int (Char.code c - Char.code '0')))
-      digits;
-    !acc
-  end
+  fst (int_lit_bits lexeme suffix_ty)
 
 let wrap_bits bits ty =
   let width = Sa_types.prim_type_bits ty in
@@ -3340,7 +3302,8 @@ and static_ty ctx env (e : expr) : ty option =
             | Some cv -> Some cv.cv_ty
             | None -> None))
   | Call ("str_eq", _) -> Some (Prim Sa_types.I1)
-  | Call ("println", _) -> Some (Prim Sa_types.Void)
+  | Call (("println" | "print" | "eprintln" | "eprint"), _) ->
+      Some (Prim Sa_types.Void)
   | Call ("format", _) -> Some (Prim Sa_types.Ptr)
   | Call ("len", _) -> Some (Prim Sa_types.I32)
   | Call (("__slice_view" | "VEC_AS_SLICE"), [ a ]) ->
@@ -3504,7 +3467,19 @@ and static_ty ctx env (e : expr) : ty option =
                    let ty =
                      match ann with
                      | Some t -> Some t
-                     | None -> static_ty ctx env value
+                     | None ->
+                         (match static_ty ctx env value with
+                          | Some _ as t -> t
+                          | None ->
+                              (* slabob R5-C: an unanchored int
+                                 literal let (the synthetic match
+                                 scrutinee) still names a type
+                                 for the block tail *)
+                              (match value.edesc with
+                               | Int_lit _
+                               | Unary (Neg, { edesc = Int_lit _; _ }) ->
+                                   Some (Prim Sa_types.I64)
+                               | _ -> None))
                    in
                    (match ty with
                     | Some t -> (name, ("", t, true)) :: env
@@ -3513,7 +3488,15 @@ and static_ty ctx env (e : expr) : ty option =
             env b.stmts
         in
         match b.tail with
-        | Some t -> static_ty ctx env t
+        | Some t ->
+            (match static_ty ctx env t with
+             | Some _ as ty -> ty
+             | None ->
+                 (match t.edesc with
+                  | Int_lit _
+                  | Unary (Neg, { edesc = Int_lit _; _ }) ->
+                      Some (Prim Sa_types.I64)
+                  | _ -> None))
         | None -> None
       in
       (match block_ty then_b with
@@ -20503,14 +20486,22 @@ and lower_call ctx env ~expected (e : expr) name args =
     | _ ->
         err e.espan
           ((name) ^ " takes a collection and one argument")
-  end else if name = "println" then begin
+  end else if
+    name = "println" || name = "print" || name = "eprintln"
+    || name = "eprint"
+  then begin
+    (* slabob R5-C print family: [print]/[eprint] omit the
+       newline; [eprintln]/[eprint] write to stdout for now
+       (no stderr extern on the SA runtime surface). *)
     let newline () =
-      let nl = string_const ctx "\n" in
-      emit ctx ("call @sa_print_bytes(" ^ (nl) ^ ", 1)")
+      if name = "println" || name = "eprintln" then begin
+        let nl = string_const ctx "\n" in
+        emit ctx ("call @sa_print_bytes(" ^ (nl) ^ ", 1)")
+      end
     in
     (match args with
      | [] ->
-         err e.espan "println takes at least one argument in sla unit 7"
+         err e.espan (name ^ " takes at least one argument in sla unit 7")
      | [ { edesc = Call ("format", fargs); _ } ] ->
          (match fargs with
           | { edesc = String_lit fmt; _ } :: rest ->
@@ -20540,8 +20531,8 @@ and lower_call ctx env ~expected (e : expr) name args =
               newline ()
           | _ ->
               err fmt_arg.espan
-                "println format string must be a string literal in \
-                 sla unit 7");
+                (name
+                 ^ " format string must be a string literal in sla unit 7"));
          (Imm "0", Prim Sa_types.Void))
   end else if name = "format" then begin
     match args with

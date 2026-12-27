@@ -12,6 +12,7 @@ type symbol =
   | Equal | Equal_equal | Bang_equal | Less_equal | Greater_equal
   | Ampersand | Amp_amp | Caret | Bang | Pipe | Pipe_pipe
   | Less_less | Greater_greater | Spaceship
+  | Caret_equal | Less_less_equal | Greater_greater_equal
   | Dot | Ellipsis | Comma | Semicolon | Colon | Double_colon
   | L_paren | R_paren | L_brace | R_brace | L_bracket | R_bracket
   | Less_than | Greater_than | Arrow | Fat_arrow | Range
@@ -50,6 +51,8 @@ let symbol_name = function
   | Amp_amp -> "amp_amp" | Caret -> "caret" | Bang -> "bang"
   | Pipe -> "pipe" | Pipe_pipe -> "pipe_pipe" | Less_less -> "less_less"
   | Greater_greater -> "greater_greater" | Spaceship -> "spaceship"
+  | Caret_equal -> "caret_equal" | Less_less_equal -> "less_less_equal"
+  | Greater_greater_equal -> "greater_greater_equal"
   | Dot -> "dot" | Ellipsis -> "ellipsis" | Comma -> "comma" | Semicolon -> "semicolon"
   | Colon -> "colon" | Double_colon -> "double_colon"
   | L_paren -> "l_paren" | R_paren -> "r_paren" | L_brace -> "l_brace"
@@ -111,6 +114,8 @@ let symbol_lexeme = function
   | Ampersand -> "&" | Amp_amp -> "&&" | Caret -> "^" | Bang -> "!"
   | Pipe -> "|" | Pipe_pipe -> "||"
   | Less_less -> "<<" | Greater_greater -> ">>" | Spaceship -> "<=>"
+  | Caret_equal -> "^=" | Less_less_equal -> "<<="
+  | Greater_greater_equal -> ">>="
   | Dot -> "." | Ellipsis -> "..." | Comma -> "," | Semicolon -> ";"
   | Colon -> ":" | Double_colon -> "::"
   | L_paren -> "(" | R_paren -> ")" | L_brace -> "{" | R_brace -> "}"
@@ -191,6 +196,27 @@ let skip_ws_and_comments st =
             if j < len && src.[j] <> '\n' then comment (j + 1) else j
           in
           loop (comment i) line line_start
+      | '/' when i + 1 < len && src.[i + 1] = '*' ->
+          (* slabob R5-C: nested block comments (bob match
+             arms carry [/* all */] labels); an unterminated
+             comment runs to EOF and the parser then reports
+             the missing construct *)
+          let rec comment j depth line line_start =
+            if j >= len then (j, line, line_start)
+            else if src.[j] = '\n' then
+              comment (j + 1) depth (line + 1) (j + 1)
+            else if
+              j + 1 < len && src.[j] = '/' && src.[j + 1] = '*'
+            then comment (j + 2) (depth + 1) line line_start
+            else if
+              j + 1 < len && src.[j] = '*' && src.[j + 1] = '/'
+            then
+              if depth = 1 then (j + 2, line, line_start)
+              else comment (j + 2) (depth - 1) line line_start
+            else comment (j + 1) depth line line_start
+          in
+          let (j, line, line_start) = comment (i + 2) 1 line line_start in
+          loop j line line_start
       | _ -> (i, line, line_start)
   in
   let (i, line, line_start) = loop st.i st.line st.line_start in
@@ -443,7 +469,7 @@ let next st =
            if peek_code st = Char.code '=' then two Ampersand_equal
            else if peek_code st = Char.code '&' then two Amp_amp
            else sym Ampersand
-       | '^' -> sym Caret
+       | '^' -> if peek_code st = Char.code '=' then two Caret_equal else sym Caret
        | '|' ->
            if peek_code st = Char.code '|' then two Pipe_pipe
            else if peek_code st = Char.code '=' then two Pipe_equal
@@ -471,13 +497,17 @@ let next st =
        | '[' -> sym L_bracket
        | ']' -> sym R_bracket
        | '<' ->
-           if peek_code st = Char.code '<' then two Less_less
+           if peek_code st = Char.code '<' && peek_at_code st 1 = Char.code '=' then begin
+             advance st; two Less_less_equal
+           end else if peek_code st = Char.code '<' then two Less_less
            else if peek_code st = Char.code '=' && peek_at_code st 1 = Char.code '>' then begin
              advance st; two Spaceship
            end else if peek_code st = Char.code '=' then two Less_equal
            else sym Less_than
        | '>' ->
-           if peek_code st = Char.code '>' then two Greater_greater
+           if peek_code st = Char.code '>' && peek_at_code st 1 = Char.code '=' then begin
+             advance st; two Greater_greater_equal
+           end else if peek_code st = Char.code '>' then two Greater_greater
            else if peek_code st = Char.code '=' then two Greater_equal
            else sym Greater_than
        | '"' ->
@@ -533,7 +563,7 @@ let next st =
                | _ -> advance st; scan_str ()
              in
              scan_str ();
-             if st.i > stop + 2 && st.src.[st.i - 1] = '"' then
+             if st.i >= stop + 2 && st.src.[st.i - 1] = '"' then
                let text = String.sub src (stop) (st.i - stop) in
                make_lexeme st (String_lit text) text start
              else make st Invalid start
