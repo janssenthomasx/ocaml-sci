@@ -4944,7 +4944,8 @@ and parse_while st =
          the [Some(name)] pattern is in the subset. *)
       advance st;
       if
-        (let tok i =
+        st.rattle_compat
+        && (let tok i =
            st.toks.(min (st.pos + i) (Array.length st.toks - 1))
              .Sla_lexer.kind
          in
@@ -5377,7 +5378,8 @@ let parse_tparams st =
               ignore (parse_ty_args st);
               expect_gt st "bound type arguments"
             end;
-            if accept_sym st Sla_lexer.Plus then bound ()
+            if st.rattle_compat && accept_sym st Sla_lexer.Plus
+            then bound ()
           in
           bound ()
         end;
