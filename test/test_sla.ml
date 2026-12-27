@@ -9713,10 +9713,13 @@ let test_slabob_rattle () =
        return f(x); } \
      fn main() -> i32 { return 42; }"
     "closure parameters are not in the sla unit 12 subset";
-  expect_sla_error "slabob u128 parse then loud, no truncation"
-    "@rattle_compat; fn f(x: u128) -> i64 { return 42; } \
-     fn main() -> i32 { return 42; }"
-    "struct 'u128' is not declared";
+  (* slabob R6: u128 is the pair struct now, not a loud
+     undeclared type (see the const-eval cases below) *)
+  expect_run "slabob u128 param pair struct exit42"
+    "@rattle_compat; fn f(x: u128) -> i64 { \
+       return (x & 255u128) as i64; } \
+     fn main() -> i32 { return f(42u128) as i32; }"
+    42;
   expect_run "slabob block comment radix return-arm empty bytes"
     "@rattle_compat; fn f(x: i64) -> i64 {      return match x { /* one */ 1 => 0o52, _ => return 0 }; }      fn main() -> i32 { /* outer /* inner */ still */      let s = b\"\"; return (f(1) + 0b0) as i32; }"
     42;
@@ -9819,7 +9822,125 @@ let test_slabob_rattle () =
      let b = [1; KEPT]; \
      return (s.hz.0 + s.sag.x.0 + s.sag.y.0) as i32 \
        + (o.w.v + o.n + a[0] + b[0] - 3) as i32; }"
-    42
+    42;
+  (* slabob R6 const-eval wall: const tuple field as array
+     length, const fn calls in const context, const-generic
+     [first<const N>], u128 pack/message shapes (bob t!/w!/m!).
+     Differential probes c1-c11 in r6-probes; Rattle oracle
+     limits recorded in the round report. *)
+  expect_run "slabob const tuple field array len exit42"
+    "@rattle_compat; \
+     const S: ([u8; 4], usize) = ([40, 1, 1, 0], 3); \
+     fn main() -> i32 { let b: [u8; S.1] = \
+       [S.0[0], S.0[1], S.0[2]]; \
+       return (b[0] + b[1] + b[2]) as i32; }"
+    42;
+  expect_run "slabob const fn squeeze first tight exit42"
+    "@rattle_compat; \
+     const PAIRS: &[u8; 4] = b\"abxy\"; \
+     pub const fn squeeze(s: &str) -> ([u8; 256], usize) { \
+       let b = s.as_bytes(); \
+       assert!(b.len() <= 256); \
+       let (mut a, mut n, mut seen) = \
+         ([0u8; 256], 0, [false; 256]); \
+       while n < b.len() && n < 256 { \
+         a[n] = b[n]; seen[b[n] as usize] = true; n += 1; } \
+       let mut k = 0; \
+       while k < 2 { \
+         let (x, y) = (PAIRS[k * 2], PAIRS[k * 2 + 1]); \
+         if seen[x as usize] && seen[y as usize] { \
+           let mut i = 0; \
+           while i < 255 && i + 1 < n \
+             && !(a[i] == x && a[i + 1] == y) { i += 1; } \
+           let mut to = i; \
+           while i < n && i < 256 && to < 256 { \
+             a[to] = a[i]; \
+             if a[i] == x && i < 255 && i + 1 < n \
+               && a[i + 1] == y { \
+               a[to] = 128 + k as u8; i += 1; } \
+             i += 1; to += 1; } \
+           n = to; } \
+         k += 1; } \
+       (a, n) } \
+     pub const fn first<const N: usize>(a: &[u8; 256]) \
+       -> [u8; N] { \
+       let mut out = [0u8; N]; let mut i = 0; \
+       while i < N && i < 256 { out[i] = a[i]; i += 1; } \
+       out } \
+     struct Tight(pub &'static [u8]); \
+     macro_rules! t { ($text:literal) => {{ \
+       const S: ([u8; 256], usize) = squeeze($text); \
+       const B: [u8; S.1] = first(&S.0); Tight(&B) }}; } \
+     fn main() -> i32 { let tight = t!(\"ab\"); \
+       return (tight.0.len() as i32 - 1 \
+         + tight.0[0] as i32 - 128 + 42); }"
+    42;
+  expect_run "slabob const fn pack word u128 exit42"
+    "@rattle_compat; \
+     struct Word(pub u128); \
+     pub const fn pack(s: &str) -> u128 { \
+       let b = s.as_bytes(); \
+       assert!(b.len() <= 16); \
+       let (mut v, mut i) = (0u128, 0); \
+       while i < b.len() && i < 16 { \
+         assert!(b[i] != 0 && b[i] < 128); \
+         v |= (b[i] as u128) << (i * 8); i += 1; } \
+       v } \
+     impl Word { \
+       fn len(self) -> usize { \
+         16 - (self.0.leading_zeros() >> 3) as usize } \
+       fn byte(self, i: usize) -> u8 { \
+         (self.0 >> ((i & 15) * 8) as u32 & 255) as u8 } } \
+     macro_rules! w { ($text:literal) => {{ \
+       const W: u128 = pack($text); Word(W) }}; } \
+     fn main() -> i32 { let word = w!(\"*+\"); \
+       return (word.byte(0) as i32 - 42 \
+         + word.byte(1) as i32 - 43 \
+         + word.len() as i32 - 2 + 42); }"
+    42;
+  expect_run "slabob const fn message packed exit42"
+    "@rattle_compat; \
+     const ALL: &str = \"xxhello\"; \
+     pub const fn message(s: &str) -> u32 { \
+       let (all, s) = (ALL.as_bytes(), s.as_bytes()); \
+       let (mut i, mut k) = (0, 0); \
+       while k < s.len() { \
+         if all[i + k] == s[k] { k += 1; } \
+         else { (i, k) = (i + 1, 0); } } \
+       i as u32 | (k as u32) << 16 } \
+     struct Packed(pub u32); \
+     macro_rules! m { ($text:literal) => {{ \
+       const P: u32 = message($text); Packed(P) }}; } \
+     fn main() -> i32 { let packed = m!(\"hello\"); \
+       return ((packed.0 & 65535) as i32 - 2 \
+         + (packed.0 >> 16) as i32 - 5 + 42); }"
+    42;
+  expect_run "slabob u128 runtime ops exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let a: u128 = 0xffff_ffff_ffff_ffffu128; \
+       let b = a + 1u128; let c = b >> 64; \
+       let d = c.wrapping_mul(41u128).wrapping_sub(1u128); \
+       let e = d & 255u128 | 0u128; \
+       let f = if e > 1u128 && e == 40u128 { 40u128 } \
+         else { 0u128 }; \
+       let g = f.leading_zeros(); \
+       let h = (1u128 << 127).trailing_zeros(); \
+       return (f as i32 + (g - 120) as i32 \
+         + (h - 127) as i32); }"
+    42;
+  expect_run "slabob const struct rl exit42"
+    "@rattle_compat; struct Real(pub f64); \
+     pub const fn rl(x: f64) -> Real { Real(x) } \
+     const EPS: Real = rl(40.0); \
+     fn main() -> i32 { return (EPS.0 + rl(2.0).0) as i32; }"
+    42;
+  expect_sla_error "slabob const assert fails loudly"
+    "@rattle_compat; \
+     pub const fn pack(s: &str) -> u128 { \
+       assert!(s.as_bytes().len() <= 2); 0u128 } \
+     fn main() -> i32 { const W: u128 = pack(\"toolong\"); \
+       return (W & 255u128) as i32; }"
+    "const evaluation panicked"
 
 
 

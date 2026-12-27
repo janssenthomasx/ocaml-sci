@@ -1388,13 +1388,25 @@ let expand ~dir ~filename src : program option =
           (fun t -> t.L.kind <> L.Eof)
           (L.tokenize "@rattle_compat;")
       in
+      (* Slabob R6 const-eval seed: every module's top-level
+         [const fn]/[const] declarations, registered under
+         their module path so a [t!]/[w!]/[m!] expansion in
+         any module can evaluate [crate::text::squeeze] /
+         [pack] / [message] (and [read::key]) at parse time,
+         before the defining module itself is parsed. *)
+      let const_seed = Sla_const_eval.create_env () in
+      List.iter
+        (fun mf ->
+           Sla_parser.register_const_items ~seed ~path:mf.path
+             const_seed (L.tokenize mf.src))
+        files;
       List.iter
         (fun mf ->
           let toks =
             compat_toks @ mf.ancestor_macros @ L.tokenize mf.src
           in
           let prog =
-            try Sla_parser.parse_program ~seed toks
+            try Sla_parser.parse_program ~seed ~const_seed toks
             with Sla_error.Error (span, msg) ->
               Sla_error.error span
                 (Printf.sprintf "in module %s (%s): %s"
