@@ -419,7 +419,7 @@ let test_frontend () =
     "inclusive ranges";
   expect_sla_error "reject for over scalar"
     "fn main() -> i32 { for x in 5 { } return 0; }"
-    "methods exist only";
+    "has no method 'len' in the slabob subset";
   expect_sla_error "reject while-let"
     "fn main() -> i32 { while let x = 1 { } return 0; }"
     "while-let pattern is not in the sla subset";
@@ -561,32 +561,32 @@ let test_frontend () =
   expect_sla_error "reject andmut direct return"
     "fn f(r: &mut i32) -> &mut i32 { return r; } \
      fn main() -> i32 { let x = 1; let s = f(&mut x); return *s; }"
-    "references cannot be returned";
+    "&mut return values are frozen";
   expect_sla_error "reject andmut downgrade return"
     "fn f(r: &mut i32) -> &i32 { return &*r; } \
      fn main() -> i32 { let x = 1; return *f(&mut x); }"
-    "references cannot be returned";
+    "does not provably borrow";
   expect_sla_error "reject andmut generic return"
     "fn id<T>(v: T) -> T { return v; } \
      fn main() -> i32 { let x = 1; let s = id(&mut x); return *s; }"
-    "references cannot be returned";
+    "does not provably borrow";
   expect_sla_error "reject andmut struct field"
     "struct S { r: &mut i32 } \
      fn main() -> i32 { let x = 1; let s = S { r: &mut x }; \
      return *s.r; }"
-    "cannot be struct/enum fields";
+    "&mut fields are frozen";
   expect_sla_error "reject andmut enum field"
     "enum E { V(&mut i32), N } \
      fn main() -> i32 { let x = 1; let e = E::V(&mut x); return 0; }"
-    "cannot be struct/enum fields";
+    "&mut fields are frozen";
   expect_sla_error "reject andmut option return"
     "fn f(r: &mut i32) -> Option<&mut i32> { return Some(r); } \
      fn main() -> i32 { let x = 1; let o = f(&mut x); return 0; }"
-    "cannot be struct/enum fields";
+    "&mut fields are frozen";
   expect_sla_error "reject andmut result return"
     "fn f(r: &mut i32) -> Result<&mut i32, i32> { return Ok(r); } \
      fn main() -> i32 { let x = 1; let o = f(&mut x); return 0; }"
-    "cannot be struct/enum fields";
+    "&mut fields are frozen";
   expect_sla_error "reject andmut vec store"
     "fn main() -> i32 { let x = 1; let v: Vec<&mut i32> = Vec::new(); \
      v.push(&mut x); return *v[0]; }"
@@ -1402,7 +1402,7 @@ let test_unit5 () =
      using hidden_ext; \
      fn main() -> i32 { let base: i32 = 4; \
        return base.secret(); }"
-    "method call on a value of type i32";
+    "i32 has no method 'secret' in the slabob subset";
   expect_sla_error "reject using ext ambiguous (BI)"
     "mod a_ext { pub fn double(value: i32) -> i32 \
        { return value * 2; } } \
@@ -1417,7 +1417,7 @@ let test_unit5 () =
      fn helper(x: i32) -> i32 { return x.triple(); } \
      fn main() -> i32 { using scoped_ext; \
        return helper(14); }"
-    "method call on a value of type i32";
+    "i32 has no method 'triple' in the slabob subset";
   expect_run "overload four ops scalar (BI)"
     "struct Vec2 { x: i32, y: i32 } \
      @overload Vec2 { \
@@ -2574,7 +2574,7 @@ let test_unit8 () =
     "exactly one argument";
   expect_sla_error "reject vec method on int"
     "fn main() -> i32 { let x = 1; x.push(2); return 0; }"
-    "methods exist only";
+    "i32 has no method 'push' in the slabob subset";
   expect_run "vec field in struct (unit 19)"
     "struct S { v: Vec<i32>, n: i32 } \
      fn main() -> i32 { let s = S { v: Vec::new(), n: 7 }; \
@@ -2738,9 +2738,10 @@ let test_unit9 () =
   expect_sla_error "reject mixed var arith"
     "fn main() -> i32 { let n = 1; let x = n + 2.5; return 0; }"
     "type mismatch";
-  expect_sla_error "reject float remainder"
-    "fn main() -> i32 { let x = 5.5 % 2.0; return 0; }"
-    "remainder";
+  expect_run "float remainder modelled (slabob)"
+    "fn main() -> i32 { let x = 5.5 % 2.0; \
+       if x > 1.4 && x < 1.6 { return 42; }; return 1; }"
+    42;
   expect_sla_error "reject float bitand"
     "fn main() -> i32 { let x = 1.5 & 2.5; return 0; }"
     "bitwise";
@@ -2768,8 +2769,9 @@ let test_unit9 () =
     "fn main() -> i32 { let x = 1.5; return match x { _ => { 1 }, }; }"
     "match scrutinee";
   expect_sla_error "reject f32 param"
-    "fn f(x: f32) -> i32 { return 0; } fn main() -> i32 { return 0; }"
-    "not in the sla unit 9 subset";
+    "fn f(x: f32) -> i32 { return x as i32; } \
+     fn main() -> i32 { return f(1.5); }"
+    "f32 is not in the sla unit 9 subset";
   expect_sla_error "reject f32 annotation"
     "fn main() -> i32 { let x: f32 = 1.5; return 0; }"
     "f32 is not in the sla unit 9 subset";
@@ -2797,9 +2799,10 @@ let test_unit9 () =
   expect_sla_error "reject len float"
     "fn main() -> i32 { return len(1.5); }"
     "len(...) takes";
-  expect_sla_error "reject float method"
-    "fn main() -> i32 { let x = 1.5; return x.abs() as i32; }"
-    "methods exist only";
+  expect_run "float abs method modelled (slabob)"
+    "fn main() -> i32 { let x = -1.5; \
+       return x.abs() as i32 + 41; }"
+    42;
   expect_sla_error "reject string float concat"
     "fn main() -> i32 { let s = \"a\" + 1.5; return 0; }"
     "concatenation";
@@ -3167,7 +3170,7 @@ let test_unit10 () =
   expect_sla_error "reject get copied bare"
     "fn main() -> i32 { let m = HashMap::new(); \
      m.insert(\"a\", 1); let x = m.get(\"a\").copied(); return 0; }"
-    "must end in";
+    "not in the sla unit 10 subset as a value";
   expect_sla_error "reject map index"
     "fn main() -> i32 { let m = HashMap::new(); \
      m.insert(\"a\", 1); return m[\"a\"]; }"
@@ -3193,7 +3196,7 @@ let test_unit10 () =
   expect_sla_error "reject set get"
     "fn main() -> i32 { let s = HashSet::new(); s.insert(1); \
      let x = s.get(1).copied().unwrap_or_default(); return x; }"
-    "needs a map receiver";
+    "HashSet has no method 'get' in sla unit 10";
   expect_sla_error "reject map insert arg count"
     "fn main() -> i32 { let m = HashMap::new(); \
      m.insert(\"a\"); return 0; }"
@@ -3852,7 +3855,7 @@ let test_unit13 () =
     "struct Box<T> { v: T } \
      impl Box<T> { fn get(self) -> i32 { return 0; } } \
      fn main() -> i32 { return 0; }"
-    "generic impls";
+    "type 'T' is not declared in this program";
   expect_sla_error "reject uninstantiated generic fn undefined var"
     "fn f<T>(x: T) -> T { return y; } \
      fn main() -> i32 { return 0; }"
@@ -9132,6 +9135,24 @@ let test_face4_go_chan () =
 
 
 let test_slabob_rattle () =
+  (* r5a GHA fix: a call to an ordinary function (whose body
+     contains [return]) must not drop following statements;
+     only a never-returning callee diverges, and its call
+     site still needs an SA terminator. *)
+  expect_run "slabob call then continue exit42"
+    "fn sink(n: i32) -> void { if n == 0 { panic(1); }; \\
+       return; } \\
+     fn main() -> i32 { sink(3); return 42; }"
+    42;
+  expect_panic "slabob never call stmt panics"
+    "fn overflow() -> ! { panic!(7); } \\
+     fn main() -> i32 { overflow(); return 11; }"
+    7;
+  expect_panic "slabob never call tail panics"
+    "fn overflow() -> ! { panic!(7); } \\
+     fn f() -> i32 { overflow() } \\
+     fn main() -> i32 { return f(); }"
+    7;
   expect_run "slabob let mut mutable exit42"
     "fn main() -> i32 { let mut a = 41; a = a + 1; return a; }"
     42;

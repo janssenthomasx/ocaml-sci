@@ -26,7 +26,7 @@
 
 let version = "0.1.0"
 
-let cache_epoch = 32 (* bear sync 2a82854 (2026-12-27): SA wasm/C backends, DCE (whole-mode default full), cap contract, sdiv wrap, tick/word-copy/bool-tag/exn widen change emitted output; epoch 31 was cold32 vcopy pre-decide (2026-12-26): vec_copy_into pre-decides to the registered __sla_vcopy helper instead of expand-and-rollback (cold31 audit site 3, cold30 method), changing emitted SA shape (temporary numbering); epoch 30 was framed B route (2026-12-26): sla build --framed opt-in client (crate field = derived namespace) + --emit obj in-process crate mangling aligning build-sla --object; epoch 29 was zig-copy face4 async/go/Chan/select
+let cache_epoch = 33 (* slabob r5a GHA fix (2026-12-27): never-return analysis (call to a returning function no longer drops following statements), &mut downgrade-return rejection, using-ext primitive chain inference change emitted SA / accept-reject surface; epoch 32 was bear sync 2a82854 (2026-12-27): SA wasm/C backends, DCE (whole-mode default full), cap contract, sdiv wrap, tick/word-copy/bool-tag/exn widen change emitted output; epoch 31 was cold32 vcopy pre-decide (2026-12-26): vec_copy_into pre-decides to the registered __sla_vcopy helper instead of expand-and-rollback (cold31 audit site 3, cold30 method), changing emitted SA shape (temporary numbering); epoch 30 was framed B route (2026-12-26): sla build --framed opt-in client (crate field = derived namespace) + --emit obj in-process crate mangling aligning build-sla --object; epoch 29 was zig-copy face4 async/go/Chan/select
    (2026-12-26): go/supervised spawn, blocking Chan<T>,
    select, tuple types/destructuring and the frontend
    go/Chan runtime change accept/reject surface and

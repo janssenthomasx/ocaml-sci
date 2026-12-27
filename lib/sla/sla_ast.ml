@@ -450,7 +450,17 @@ and select_kind =
 
 and block = { stmts : stmt list; tail : expr option }
 
-type param = { pname : string; pty : ty; pborrow : bool; pref : bool }
+type param = {
+  pname : string;
+  pty : ty;
+  pborrow : bool;
+  pref : bool;
+  pmut : bool;
+      (* [name: &mut T] parameter (slabob P0-C): [pref] with
+         a mutable borrow; kept distinct from [&T] so the
+         frozen &mut rule can reject downgrade returns
+         ([fn f(r: &mut i32) -> &i32 { &*r }]) *)
+}
 (* [pborrow] marks a [^name] borrow parameter (unit 11): the
    callee receives the caller's home pointer without the
    entry copy plain aggregate/Vec parameters make, so writes
@@ -473,12 +483,12 @@ let self_param kind ty =
   match kind with
   | No_self -> None
   | Self_copy ->
-      Some { pname = "self"; pty = ty; pborrow = false; pref = false }
+      Some { pname = "self"; pty = ty; pborrow = false; pref = false; pmut = false }
   | Self_ref ->
-      Some { pname = "self"; pty = Ref_ty ty; pborrow = false; pref = true }
+      Some { pname = "self"; pty = Ref_ty ty; pborrow = false; pref = true; pmut = false }
   | Self_mut ->
       Some
-        { pname = "self"; pty = Mut_ref_ty ty; pborrow = false; pref = true }
+        { pname = "self"; pty = Mut_ref_ty ty; pborrow = false; pref = true; pmut = true }
 
 let with_self_param kind ty params =
   match self_param kind ty with

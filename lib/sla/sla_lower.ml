@@ -981,7 +981,17 @@ let check_borrow_return (m : func_decl) has_self =
     List.fold_left
       (fun acc (p : param) ->
          match p.pty with
-         | Ref_ty _ | Mut_ref_ty _ | Slice_ty _ | Prim Sa_types.Ptr
+         | Mut_ref_ty _ when p.pname <> "self" -> acc
+         | _ when p.pmut && p.pname <> "self" ->
+             (* &mut parameter-only (frozen rule): a downgrade
+                return ([fn f(r: &mut i32) -> &i32 { &*r }])
+                still lets the &mut escape the call, so it is
+                not a provable borrow origin.  A [&mut self]
+                receiver stays an origin (P0-E modelled method
+                surface; the lowered method carries it as a
+                [self] parameter). *)
+             acc
+         | Ref_ty _ | Slice_ty _ | Prim Sa_types.Ptr
            when p.pref || p.pname = "self" ->
              p.pname :: acc
          | _ -> if p.pref then p.pname :: acc else acc)
@@ -1082,7 +1092,7 @@ let rec box_check_elem span elem =
    parsing, so lowering normalises again at its boundaries. *)
 let norm_param (p : param) : param =
   match p.pty with
-  | Ref_ty t | Mut_ref_ty t -> { p with pty = t; pref = true }
+  | Ref_ty t | Mut_ref_ty t -> { p with pty = t; pref = true; pmut = false }
   | _ -> p
 
 (* Slice element types in this subset (unit 21 slice S2):
@@ -22442,6 +22452,57 @@ and lower_block_into ctx env (b : block) result =
 and block_diverges ctx env (b : block) =
   block_diverges_seen ctx env [] b
 
+(* A call diverges only when the callee never returns to its
+   caller ([fn overflow() -> ! { panic!(..) }], slabob P0-D).
+   That is NOT [block_diverges]: a body containing [return]
+   diverges from fallthrough yet returns normally, so treating
+   it as never-returning dropped every statement after a call
+   to an ordinary function (GHA r5a: void/borrow/async reds).
+   Conservative never analysis: panic-like calls, calls to
+   never-returning functions (recursion cut by [seen]),
+   if/else with both branches never, and blocks whose first
+   non-fallthrough statement is never (a preceding [return]
+   means the function may return first).  Match/switch/loops
+   are may-return here; missing a never callee only emits
+   unreachable code after the call, never drops live code. *)
+and fn_never_returns ctx seen name =
+  (not (List.mem name seen))
+  && (match Hashtbl.find_opt ctx.sigs name with
+      | Some f -> never_block ctx (name :: seen) f.body
+      | None -> false)
+
+and never_expr ctx seen (e : expr) =
+  match e.edesc with
+  | Call
+      ( ("panic" | "out_of_range" | "unreachable" | "todo"
+        | "unimplemented"),
+        _ ) -> true
+  | Call (name, _) -> fn_never_returns ctx seen name
+  | If_expr (_, t, Some el) ->
+      never_block ctx seen t && never_block ctx seen el
+  | _ -> false
+
+and never_stmt ctx seen (s : stmt) =
+  match s.sdesc with
+  | Expr_stmt e -> never_expr ctx seen e
+  | Block_stmt b | Arena_block b -> never_block ctx seen b
+  | _ -> false
+
+and never_block ctx seen (b : block) =
+  let rec scan = function
+    | [] ->
+        (match b.tail with
+         | Some e -> never_expr ctx seen e
+         | None -> false)
+    | s :: rest ->
+        if never_stmt ctx seen s then true
+        else
+          (match s.sdesc with
+           | Return _ | Break | Continue -> false
+           | _ -> scan rest)
+  in
+  scan b.stmts
+
 and block_diverges_seen ctx env seen (b : block) =
   List.exists (stmt_diverges_seen ctx env seen) b.stmts
   || (match b.tail with
@@ -22450,15 +22511,7 @@ and block_diverges_seen ctx env seen (b : block) =
           && block_diverges_seen ctx env seen el
       | Some { edesc = Call ("panic", _); _ } -> true
       | Some { edesc = Call (name, _); _ } ->
-          (* Slabob P0-D: a call to a function whose body
-             diverges ([fn overflow() -> ! { panic!(..) }])
-             diverges; recursion is cut by [seen]. *)
-          (not (List.mem name seen))
-          && (match Hashtbl.find_opt ctx.sigs name with
-              | Some f ->
-                  block_diverges_seen ctx env (name :: seen)
-                    f.body
-              | None -> false)
+          fn_never_returns ctx seen name
       | Some { edesc = Match_expr (scrut, arms); _ } ->
           match_diverges ctx env scrut arms
       | Some { edesc = Switch_expr (_, cases); _ } ->
@@ -22481,15 +22534,7 @@ and stmt_diverges_seen ctx env seen (s : stmt) =
            ( ("panic" | "out_of_range" | "unreachable" | "todo"
              | "unimplemented"),
              _ ) -> true
-       | Call (name, _) ->
-           (* Slabob P0-D: a call to a function whose body
-              diverges; recursion is cut by [seen]. *)
-           (not (List.mem name seen))
-           && (match Hashtbl.find_opt ctx.sigs name with
-               | Some f ->
-                   block_diverges_seen ctx env (name :: seen)
-                     f.body
-               | None -> false)
+       | Call (name, _) -> fn_never_returns ctx seen name
        | Match_expr (scrut, arms) -> match_diverges ctx env scrut arms
        | Switch_expr (_, cases) -> switch_diverges ctx env cases
        | _ -> false)
@@ -26275,6 +26320,13 @@ and lower_stmt ctx env (s : stmt) : env * bool =
       (* A discarded fallible result is a loud error (unit
          21): the error status may not be dropped silently. *)
       check_fallible_not_discarded ctx e.espan ty;
+      (* A never-returning call statement ([overflow();])
+         leaves the SA block without a terminator (a [call]
+         is not one); close it with an unreachable panic so
+         the referee does not trap FallthroughForbidden and
+         following statements are dropped as dead code. *)
+      if never_expr ctx [] e && not ctx.diverged then
+        emit_terminator ctx "panic(32)";
       (* [ctx.diverged] covers a macro expansion whose body
          returns or breaks (unit 21 S3a), which the static
          [stmt_diverges] walk cannot see through the call. *)
@@ -27742,8 +27794,11 @@ let lower_func_body ctx (f : func_decl) =
              return value. *)
           let (_opnd, _ty) = lower_expr ctx env' ~expected:None t in
           if not ctx.diverged then
-            err f.fspan
-              ("function '" ^ ((display_fname f.fname)) ^ "' may reach its end without returning a value")
+            if never_expr ctx [] t then
+              emit_terminator ctx "panic(32)"
+            else
+              err f.fspan
+                ("function '" ^ ((display_fname f.fname)) ^ "' may reach its end without returning a value")
       | Some t, Vec_ty elem ->
           let out =
             match ctx.cur_out with
@@ -29210,29 +29265,29 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                           | No_self -> []
                           | Self_copy ->
                               [ { pname = "self"; pty = self_ty;
-                                  pref = false; pborrow = false } ]
+                                  pref = false; pmut = false; pborrow = false } ]
                           | Self_ref -> (
                               match self_ty with
                               | Vec_ty _ ->
                                   [ { pname = "self";
                                       pty = Ref_ty self_ty;
-                                      pref = true; pborrow = false } ]
+                                      pref = true; pmut = false; pborrow = false } ]
                               | Slice_ty _ | Prim Sa_types.Ptr ->
                                   [ { pname = "self"; pty = self_ty;
-                                      pref = false; pborrow = false } ]
+                                      pref = false; pmut = false; pborrow = false } ]
                               | t ->
                                   [ { pname = "self";
-                                      pty = Ref_ty t; pref = true;
+                                      pty = Ref_ty t; pref = true; pmut = false;
                                       pborrow = false } ])
                           | Self_mut -> (
                               match self_ty with
                               | Vec_ty _ ->
                                   [ { pname = "self";
                                       pty = Mut_ref_ty self_ty;
-                                      pref = true; pborrow = false } ]
+                                      pref = true; pmut = true; pborrow = false } ]
                               | Slice_ty _ ->
                                   [ { pname = "self"; pty = self_ty;
-                                      pref = false; pborrow = false } ]
+                                      pref = false; pmut = false; pborrow = false } ]
                               | Prim Sa_types.Ptr ->
                                   err m.fspan
                                     "&mut self on a &str impl target \
@@ -29240,7 +29295,7 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                                      (slabob P0-E recorded blocker)"
                               | t ->
                                   [ { pname = "self";
-                                      pty = Mut_ref_ty t; pref = true;
+                                      pty = Mut_ref_ty t; pref = true; pmut = true;
                                       pborrow = false } ])
                         in
                         let ftparams =
@@ -29308,7 +29363,7 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                           | No_self -> []
                           | _ ->
                               [ { pname = "self";
-                                  pty = Prim prim; pref = false;
+                                  pty = Prim prim; pref = false; pmut = false;
                                   pborrow = false } ]
                         in
                         extra_decls :=

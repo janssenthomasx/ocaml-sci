@@ -2355,7 +2355,7 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
               { fname = entry; ftparams = [];
                 params =
                   [ { pname = "__bt_arg"; pty = i64_ty;
-                      pborrow = false; pref = false } ];
+                      pborrow = false; pref = false; pmut = false } ];
                 ret_ty = i64_ty; ret_borrow_origin = None;
                 body =
                   { stmts = entry_stmts;
@@ -2428,9 +2428,9 @@ and rw_go_spawn ctx mode env span supervised call =
   let (params, _ret, is_async, is_extern) =
     if name = "__sla_monitor_worker" then
       ( [ { pname = "h"; pty = Prim Sa_types.U64;
-            pborrow = false; pref = false };
+            pborrow = false; pref = false; pmut = false };
           { pname = "ch"; pty = Prim Sa_types.U64;
-            pborrow = false; pref = false } ],
+            pborrow = false; pref = false; pmut = false } ],
         Prim Sa_types.Void, false, false )
     else
       match Hashtbl.find_opt ctx.fn_sigs name with
@@ -2533,7 +2533,7 @@ and rw_go_spawn ctx mode env span supervised call =
       { fname = entry; ftparams = [];
         params =
           [ { pname = "__go_arg"; pty = i64_ty; pborrow = false;
-              pref = false } ];
+              pref = false; pmut = false } ];
         ret_ty = i64_ty; ret_borrow_origin = None;
         body = { stmts = entry_stmts; tail = Some (int_lit ~span 0) };
         is_extern = false; is_proto = false; is_variadic = false;
@@ -4259,7 +4259,7 @@ let segment_decl ast seg =
     ftparams = [];
     params =
       [ { pname = "st"; pty = fut_struct_ty; pborrow = true;
-          pref = false } ];
+          pref = false; pmut = false } ];
     ret_ty = bool_ty;
     ret_borrow_origin = None;
     body = { stmts; tail };
@@ -4424,9 +4424,9 @@ let transform_async_body ctx ~kind_id ~seg_prefix ~params ~ret_ty
 
 (* ---- runtime declarations ---- *)
 
-let mk_param pname pty = { pname; pty; pborrow = false; pref = false }
+let mk_param pname pty = { pname; pty; pborrow = false; pref = false; pmut = false }
 let mk_borrow_param pname pty =
-  { pname; pty; pborrow = true; pref = false }
+  { pname; pty; pborrow = true; pref = false; pmut = false }
 
 let mk_fn fname params ret_ty stmts tail =
   { fname; ftparams = []; params; ret_ty; ret_borrow_origin = None;
@@ -5826,7 +5826,7 @@ let transform_program (prog : program) : program =
          else
            [ mk_extern "sa_sync_mutex_new"
                [ { pname = "out"; pty = i64_ty; pborrow = false;
-                   pref = true } ]
+                   pref = true; pmut = false } ]
                (Prim Sa_types.I32);
              mk_extern "sa_sync_mutex_lock"
                [ mk_param "handle" i64_ty ] (Prim Sa_types.I32);
@@ -6035,7 +6035,7 @@ let transform_program (prog : program) : program =
          else
            [ mk_extern "sa_sync_mutex_new"
                [ { pname = "out"; pty = i64_ty; pborrow = false;
-                   pref = true } ]
+                   pref = true; pmut = false } ]
                (Prim Sa_types.I32);
              mk_extern "sa_sync_mutex_lock"
                [ mk_param "handle" i64_ty ] (Prim Sa_types.I32);

@@ -3297,13 +3297,14 @@ let parse_param_list st =
                           last parameter")
               | _ ->
                   let pty = parse_ty ~sugar_ok:false st in
-                  let (pty, pref) =
+                  let (pty, pref, pmut) =
                     match pty with
-                    | Ref_ty t -> (t, true)
-                    | Mut_ref_ty t -> (t, true)
-                    | t -> (t, pref0)
+                    | Ref_ty t -> (t, true, false)
+                    | Mut_ref_ty t -> (t, true, true)
+                    | t -> (t, pref0, false)
                   in
-                  params := { pname; pty; pborrow; pref } :: !params;
+                  params :=
+                    { pname; pty; pborrow; pref; pmut } :: !params;
                   if accept_sym st Sla_lexer.Comma then
                     (match kind st with
                      | Sla_lexer.Symbol Sla_lexer.R_paren -> ()
@@ -4513,7 +4514,7 @@ let derive_marker_impl sp tparams type_name default_tail names =
     methods :=
       marker "__derive_eq"
         [ { pname = "other"; pty = self_ty;
-            pborrow = false; pref = false } ]
+            pborrow = false; pref = false; pmut = false } ]
         (Prim Sa_types.I1) (expr (Bool_lit true)) Self_copy
       :: !methods;
   if List.mem "Debug" names then
@@ -4534,7 +4535,7 @@ let derive_marker_impl sp tparams type_name default_tail names =
     methods :=
       marker "__derive_partialord"
         [ { pname = "other"; pty = self_ty;
-            pborrow = false; pref = false } ]
+            pborrow = false; pref = false; pmut = false } ]
         (Prim Sa_types.I1) (expr (Bool_lit true)) Self_copy
       :: !methods;
   if List.mem "Copy" names then
@@ -4707,12 +4708,20 @@ let parse_derive_decl st =
    guard in lower_program) and may not generate the nodes. *)
 
 (* [mod name { ... }] (BI using static extension, mirroring
-   the referee parseModuleDeclInto): a module holds only
-   functions (and nested modules); each function registers
+   the referee parseModuleDeclInto): each function registers
    under the mangled symbol [prefix__name] with its [pub]
    flag recorded, so [using prefix;] can resolve extension
-   calls to it.  Type aliases inside a module are the one
-   referee member form this subset does not model. *)
+   calls to it.  Slabob R5-B: a module may hold every
+   declaration kind (bob's [pub mod cold] traits/impls,
+   [mod heat] functions with [use] lines, structs/enums/
+   consts in inline modules); declaration names mangle
+   under the module prefix exactly like functions, and
+   [use]/[type] alias/[static] lines are recorded-skipped
+   (the whole-program module resolver reads them from the
+   token stream).  References inside the module body keep
+   their written names; Sla_rattle_mod resolves them
+   against the module scope in whole-program builds, and
+   in single-module feed they resolve flat as before. *)
 let rec parse_mod_decl st prefix : decl list =
   expect_kw st "mod";
   let name = expect_ident st "a module name" in

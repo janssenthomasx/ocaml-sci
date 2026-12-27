@@ -1847,7 +1847,22 @@ and infer_method_ty ctx subst env e recv mname args =
                    inherent surface). *)
                 (match slabob_prim_user_method ctx t mname with
                  | Some (f, _) -> Some f.ret_ty
-                 | None -> slabob_prim_method_ret ctx t mname)
+                 | None -> (
+                     match slabob_prim_method_ret ctx t mname with
+                     | Some _ as hit -> hit
+                     | None ->
+                         (* [using] extension on a primitive
+                            receiver (BI chain:
+                            [base.add_bonus(5).double()]); without
+                            this the chained receiver type is
+                            unknown and the outer extension never
+                            resolves. *)
+                         (match
+                            resolve_using_ext ctx subst env e.espan
+                              recv mname args
+                          with
+                          | Some (_, f) -> Some f.ret_ty
+                          | None -> None)))
             | _ ->
                 (match
                    resolve_using_ext ctx subst env e.espan recv mname

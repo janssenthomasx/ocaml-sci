@@ -168,7 +168,7 @@ let mk_method _g fname params ret_ty body has_self =
       fspan = _g.span },
     has_self )
 
-let param pname pty = { pname; pty; pborrow = false; pref = false }
+let param pname pty = { pname; pty; pborrow = false; pref = false; pmut = false }
 
 let if_stmt g cond body_stmts =
   stmt g
