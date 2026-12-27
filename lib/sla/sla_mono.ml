@@ -88,7 +88,7 @@ type ctx = {
          declarations with mangled member keys in [fname]; the
          members are also registered in [fn_sigs] under those
          keys, and the plain name itself is not in [fn_sigs] *)
-  methods : (string * string, func_decl * bool) Hashtbl.t;
+  methods : (string * string, func_decl * self_kind) Hashtbl.t;
   const_tys : (string, ty) Hashtbl.t;
   inst_structs : (string, struct_decl) Hashtbl.t;
   inst_enums : (string, enum_decl) Hashtbl.t;
@@ -294,13 +294,9 @@ let derive_instantiation ctx span name mangled fields =
       List.iter
         (fun ((m : func_decl), has_self) ->
            let full =
-             if has_self then
-               { m with
-                 params =
-                   { pname = "self"; pty = Struct_ty mangled;
-                     pborrow = false; pref = false }
-                   :: m.params }
-             else m
+             { m with
+               params =
+                 with_self_param has_self (Struct_ty mangled) m.params }
            in
            Hashtbl.replace ctx.methods (mangled, m.fname)
              (full, has_self))
@@ -369,13 +365,9 @@ let derive_enum_instantiation ctx span name mangled variants =
       List.iter
         (fun ((m : func_decl), has_self) ->
            let full =
-             if has_self then
-               { m with
-                 params =
-                   { pname = "self"; pty = Enum_ty mangled;
-                     pborrow = false; pref = false }
-                   :: m.params }
-             else m
+             { m with
+               params =
+                 with_self_param has_self (Enum_ty mangled) m.params }
            in
            Hashtbl.replace ctx.methods (mangled, m.fname)
              (full, has_self))
@@ -1074,11 +1066,20 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
       (match infer_ty ctx subst env v with
        | Some elem -> Some (Array_ty (elem, n))
        | None -> None)
-  | Index (target, _) ->
+  | Index (target, idx) ->
       (match infer_ty ctx subst env target with
        | Some (Array_ty (elem, _)) -> Some elem
        | Some (Vec_ty elem) -> Some elem
        | Some (Slice_ty elem) -> Some elem
+       | Some (Struct_ty name) -> (
+           (* slabob P0-C: [pair[i]] / [arr[i]] over the
+              generated numeric-field structs. *)
+           match idx.edesc with
+           | Int_lit (lexeme, _) -> (
+               match struct_fields_of ctx name with
+               | Some fields -> List.assoc_opt lexeme fields
+               | None -> None)
+           | _ -> None)
        | _ -> None)
   | Opt_chain (recv, ph, template) ->
       (* Optional chaining (2026-12-24): the template type
@@ -1809,7 +1810,7 @@ and resolve_using_ext ctx subst env span recv mname args :
           match rty with
           | Struct_ty tname | Enum_ty tname ->
               (match Hashtbl.find_opt ctx.methods (tname, mname) with
-               | Some (_, true) -> true
+               | Some (_, (Self_copy | Self_ref | Self_mut)) -> true
                | _ -> mname = "clone")
           | _ -> false
         in
@@ -2275,7 +2276,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       in
       let args' =
         match Hashtbl.find_opt ctx.methods (tname, mname) with
-        | Some (f, false) when List.length f.params = List.length args ->
+        | Some (f, No_self) when List.length f.params = List.length args ->
             List.map2
               (fun (p : param) a ->
                  rewrite_expr ctx subst env ~expected:(Some p.pty) a)
@@ -2311,7 +2312,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
             (match infer_ty ctx subst env a with
              | Some ((Struct_ty tname | Enum_ty tname) as aty) ->
                  (match Hashtbl.find_opt ctx.methods (tname, opname) with
-                  | Some (mf, true) ->
+                  | Some (mf, (Self_copy | Self_ref | Self_mut)) ->
                       let mangled =
                         Printf.sprintf "__sla_m_%s_%s" tname opname
                       in
@@ -2400,26 +2401,90 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
           cases
       in
       mk (Switch_expr (scrut', cases'))
-  | Array_lit elems ->
-      let elem_expected =
-        match expected with
-        | Some (Array_ty (elem, _)) -> Some elem
-        | _ -> None
-      in
-      mk
-        (Array_lit
-           (List.map
-              (rewrite_expr ctx subst env ~expected:elem_expected)
-              elems))
-  | Array_repeat (v, n) ->
-      let elem_expected =
-        match expected with
-        | Some (Array_ty (elem, _)) -> Some elem
-        | _ -> None
-      in
-      mk
-        (Array_repeat
-           (rewrite_expr ctx subst env ~expected:elem_expected v, n))
+  | Array_lit elems -> (
+      (* slabob P0-C: a tuple/array literal where a generated
+         numeric-field struct (tuple type, [Vec<[T; n]>]
+         element) is expected converts to its struct literal,
+         field by field with each field's expected type. *)
+      match expected with
+      | Some (Struct_ty name)
+        when (match struct_fields_of ctx name with
+              | Some fields ->
+                  List.length fields = List.length elems
+                  && List.for_all
+                       (fun (fname, _) ->
+                          String.length fname > 0
+                          && String.for_all
+                               (fun c -> c >= '0' && c <= '9')
+                               fname)
+                       fields
+              | None -> false) ->
+          let fields = Option.get (struct_fields_of ctx name) in
+          mk
+            (Struct_lit
+               ( name,
+                 List.map2
+                   (fun (fname, fty) elem ->
+                      ( fname,
+                        rewrite_expr ctx subst env
+                          ~expected:(Some fty) elem ))
+                   fields elems,
+                 None ))
+      | _ ->
+          let elem_expected =
+            match expected with
+            | Some (Array_ty (elem, _)) -> Some elem
+            | _ -> None
+          in
+          mk
+            (Array_lit
+               (List.map
+                  (rewrite_expr ctx subst env ~expected:elem_expected)
+                  elems)))
+  | Array_repeat (v, n) -> (
+      match expected with
+      | Some (Struct_ty name)
+        when (match struct_fields_of ctx name with
+              | Some fields ->
+                  List.length fields = n
+                  && List.for_all
+                       (fun (fname, _) ->
+                          String.length fname > 0
+                          && String.for_all
+                               (fun c -> c >= '0' && c <= '9')
+                               fname)
+                       fields
+              | None -> false) ->
+          (* [[v; n]] into a numeric struct: [v] is written
+             once per field, so only a literal/identifier
+             (side-effect-free) repeat converts. *)
+          (match v.edesc with
+           | Int_lit _ | Float_lit _ | Bool_lit _ | Ident _ -> ()
+           | _ ->
+               err e.espan
+                 "array repeat into a tuple/array element \
+                  needs a literal or identifier value in the \
+                  sla subset");
+          let fields = Option.get (struct_fields_of ctx name) in
+          mk
+            (Struct_lit
+               ( name,
+                 List.map
+                   (fun (fname, fty) ->
+                      ( fname,
+                        rewrite_expr ctx subst env
+                          ~expected:(Some fty) v ))
+                   fields,
+                 None ))
+      | _ ->
+          let elem_expected =
+            match expected with
+            | Some (Array_ty (elem, _)) -> Some elem
+            | _ -> None
+          in
+          mk
+            (Array_repeat
+               (rewrite_expr ctx subst env ~expected:elem_expected v, n)))
   | Closure (params, body) ->
       let params' =
         List.map
@@ -2842,9 +2907,26 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
                       List.map
                         (rewrite_expr ctx subst env ~expected:None)
                         args)
+             | Vec_ty elem -> (
+                 (* slabob P0-C: [push]/[insert] arguments take
+                    the element type as expected, so a tuple/
+                    array literal converts to a numeric-field
+                    element struct. *)
+                 match (mname, args) with
+                 | "push", [ a ] ->
+                     [ rewrite_expr ctx subst env
+                         ~expected:(Some elem) a ]
+                 | "insert", [ i; a ] ->
+                     [ rewrite_expr ctx subst env ~expected:None i;
+                       rewrite_expr ctx subst env
+                         ~expected:(Some elem) a ]
+                 | _ ->
+                     List.map
+                       (rewrite_expr ctx subst env ~expected:None)
+                       args)
              | Struct_ty tname | Enum_ty tname ->
                  (match Hashtbl.find_opt ctx.methods (tname, mname) with
-                  | Some (f, true)
+                  | Some (f, (Self_copy | Self_ref | Self_mut))
                     when List.length f.params - 1 = List.length args ->
                       List.map2
                         (fun (p : param) a ->
@@ -3935,12 +4017,7 @@ let make_ctx (prog : program) ~validate =
                 let ret_ty = resolve_ty ctx [] m.fspan m.ret_ty in
                 let full =
                   { m with
-                    params =
-                      (if has_self then
-                         { pname = "self"; pty = self_ty;
-                           pborrow = false; pref = false }
-                         :: params
-                       else params);
+                    params = with_self_param has_self self_ty params;
                     ret_ty }
                 in
                 Hashtbl.add ctx.methods (target_name, m.fname)
@@ -4041,7 +4118,7 @@ let monomorphize (prog : program) : program =
              let methods =
                List.map
                  (fun ((m : func_decl), has_self) ->
-                    ( (if has_self then
+                    ( (if has_self <> No_self then
                          rewrite_func ctx [] ~self_ty m
                        else rewrite_func ctx [] m),
                       has_self ))

@@ -162,23 +162,48 @@ let guard_struct_name elem =
 
 (* face4: generated pair structs for tuple types
    [(A, B)] (fields ["0"]/["1"]); registered by
-   [rewrite_ty], reset per program transform. *)
+   [rewrite_ty], reset per program transform.  slabob P0-C
+   generalises the registry to n-ary tuples [(A, B, C)] and
+   to fixed arrays in element position ([Vec<[T; n]>],
+   [&[[T; n]]]): both become a generated struct with numeric
+   fields ["0"]..["n-1"], so element index/field access,
+   push of an array/tuple literal (converted in
+   monomorphization) and destructuring share one shape.
+   A standalone [[T; n]] variable/field stays a fixed array. *)
 let pair_structs : (string * (string * ty) list) list ref = ref []
 
 let pair_struct_name a b =
   "__SlaPair2_" ^ ty_mangle a ^ "_" ^ ty_mangle b
 
+let tuple_struct_name tys =
+  match tys with
+  | [ a; b ] -> pair_struct_name a b
+  | _ ->
+      Printf.sprintf "__SlaTuple%d_%s" (List.length tys)
+        (String.concat "_" (List.map ty_mangle tys))
+
+let register_numeric_struct name fields =
+  if not (List.mem_assoc name !pair_structs) then
+    pair_structs := (name, fields) :: !pair_structs;
+  Struct_ty name
+
+let tuple_struct_ty tys =
+  register_numeric_struct (tuple_struct_name tys)
+    (List.mapi (fun i t -> (string_of_int i, t)) tys)
+
+let arr_struct_ty elem n =
+  register_numeric_struct
+    (Printf.sprintf "__SlaArr%d_%s" n (ty_mangle elem))
+    (List.init n (fun i -> (string_of_int i, elem)))
+
 let rec rewrite_ty = function
   | Generic_ty ("Chan", [ _elem ]) -> Prim Sa_types.U64
-  | Generic_ty ("__SlaTuple", [ a; b ]) ->
-      let a' = rewrite_ty a and b' = rewrite_ty b in
-      let name = pair_struct_name a' b' in
-      if not (List.mem_assoc name !pair_structs) then
-        pair_structs :=
-          (name, [ ("0", a'); ("1", b') ]) :: !pair_structs;
-      Struct_ty name
+  | Generic_ty ("__SlaTuple", tys) ->
+      tuple_struct_ty (List.map rewrite_ty tys)
   | Future_ty elem -> check_elem dummy elem; fut_struct_ty
   | Task_ty elem -> check_elem dummy elem; task_struct_ty
+  | Vec_ty (Array_ty (elem, n)) ->
+      Vec_ty (arr_struct_ty (rewrite_ty elem) n)
   | Vec_ty elem -> Vec_ty (rewrite_ty elem)
   | Array_ty (elem, n) -> Array_ty (rewrite_ty elem, n)
   | Box_ty elem when is_dyn_struct elem ->
@@ -186,16 +211,34 @@ let rec rewrite_ty = function
          representation (drop decrements the count; the
          concrete payload behind [data] is not dropped). *)
       Rc_ty (Rc, elem)
+  | Box_ty (Array_ty (elem, n)) ->
+      Box_ty (arr_struct_ty (rewrite_ty elem) n)
   | Box_ty elem -> Box_ty (rewrite_ty elem)
+  | Rc_ty (kind, Array_ty (elem, n)) ->
+      Rc_ty (kind, arr_struct_ty (rewrite_ty elem) n)
   | Rc_ty (kind, elem) -> Rc_ty (kind, rewrite_ty elem)
+  | Refcell_ty (Array_ty (elem, n)) ->
+      Refcell_ty (arr_struct_ty (rewrite_ty elem) n)
   | Refcell_ty elem -> Refcell_ty (rewrite_ty elem)
+  | Slice_ty (Array_ty (elem, n)) ->
+      Slice_ty (arr_struct_ty (rewrite_ty elem) n)
   | Slice_ty elem -> Slice_ty (rewrite_ty elem)
+  | Mut_ref_ty (Slice_ty (Array_ty (elem, n))) ->
+      Mut_ref_ty (Slice_ty (arr_struct_ty (rewrite_ty elem) n))
+  | Mut_ref_ty elem -> Mut_ref_ty (rewrite_ty elem)
   | Ref_ty elem when is_dyn_struct elem -> elem
   | Ref_ty elem -> Ref_ty (rewrite_ty elem)
   | Iter_ty elem -> Iter_ty (rewrite_ty elem)
   | Generic_ty ("Mutex", [ elem ]) ->
       Struct_ty (mutex_struct_name (rewrite_ty elem))
-  | Generic_ty (name, args) -> Generic_ty (name, List.map rewrite_ty args)
+  | Generic_ty (name, args) ->
+      Generic_ty
+        ( name,
+          List.map
+            (function
+             | Array_ty (elem, n) -> arr_struct_ty (rewrite_ty elem) n
+             | t -> rewrite_ty t)
+            args )
   | Closure_ty (params, ret) ->
       Closure_ty (List.map rewrite_ty params, rewrite_ty ret)
   | ty -> ty
@@ -239,10 +282,8 @@ let vty_of_ty = function
       VDyn (dyn_trait_of (Struct_ty name))
   | Ref_ty elem when is_dyn_struct elem -> VDyn (dyn_trait_of elem)
   | Generic_ty ("Chan", [ elem ]) -> VChan elem
-  | Generic_ty ("__SlaTuple", [ a; b ]) ->
-      VOther
-        (Struct_ty
-           (pair_struct_name (rewrite_ty a) (rewrite_ty b)))
+  | Generic_ty ("__SlaTuple", tys) ->
+      VOther (tuple_struct_ty (List.map rewrite_ty tys))
   | Generic_ty ("Mutex", [ elem ]) -> VMutex elem
   | Struct_ty name
     when String.length name > 10
@@ -390,8 +431,10 @@ let rec chan_payload_size ctx span ty =
   | Raw_ptr -> 8
   | Generic_ty ("Chan", [ _ ]) -> 8
   | Box_ty _ | Rc_ty _ | Refcell_ty _ -> 8
-  | Generic_ty ("__SlaTuple", [ a; b ]) ->
-      chan_payload_size ctx span a + chan_payload_size ctx span b
+  | Generic_ty ("__SlaTuple", tys) ->
+      List.fold_left
+        (fun acc t -> acc + chan_payload_size ctx span t)
+        0 tys
   | Struct_ty name -> (
       match Hashtbl.find_opt ctx.structs name with
       | Some fields ->
@@ -431,12 +474,15 @@ let rec chan_zero_expr ctx span ty =
   | Generic_ty ("Chan", [ _ ]) -> int_lit ~span 0
   | Box_ty _ | Rc_ty _ | Refcell_ty _ ->
       expr ~span (Cast (int_lit ~span 0, rewrite_ty ty))
-  | Generic_ty ("__SlaTuple", [ a; b ]) ->
+  | Generic_ty ("__SlaTuple", tys) ->
+      let tys' = List.map rewrite_ty tys in
+      ignore (tuple_struct_ty tys');
       expr ~span
         (Struct_lit
-           ( pair_struct_name (rewrite_ty a) (rewrite_ty b),
-             [ ("0", chan_zero_expr ctx span a);
-               ("1", chan_zero_expr ctx span b) ],
+           ( tuple_struct_name tys',
+             List.mapi
+               (fun i t -> (string_of_int i, chan_zero_expr ctx span t))
+               tys,
              None ))
   | Struct_ty name -> (
       match Hashtbl.find_opt ctx.structs name with
@@ -460,11 +506,15 @@ let chan_pack ctx span elem value' =
   ignore (register_chan_payload ctx span elem);
   let value' =
     match (elem, value'.edesc) with
-    | Generic_ty ("__SlaTuple", [ a; b ]), Array_lit [ x; y ] ->
+    | Generic_ty ("__SlaTuple", tys), Array_lit elems
+      when List.length elems = List.length tys ->
+        let tys' = List.map rewrite_ty tys in
+        ignore (tuple_struct_ty tys');
         expr ~span
           (Struct_lit
-             ( pair_struct_name (rewrite_ty a) (rewrite_ty b),
-               [ ("0", x); ("1", y) ], None ))
+             ( tuple_struct_name tys',
+               List.mapi (fun i e -> (string_of_int i, e)) elems,
+               None ))
     | _ -> value'
   in
   let w0 = fresh ctx "chanw0" in
@@ -1451,7 +1501,8 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
       (pre, expr ~span (Array_repeat (v', n)),
        VOther (Array_ty (ty_of_vty vv, n)))
   | Index (a, ({ edesc = Int_lit (lexeme, _); _ } as i))
-    when lexeme = "0" || lexeme = "1" -> (
+    when String.length lexeme > 0
+         && String.for_all (fun c -> c >= '0' && c <= '9') lexeme -> (
       let (pre, a', av) = rw a in
       match av with
       | VChanRecv elem ->
@@ -3413,8 +3464,10 @@ and rw_field ctx mode env ~allow_await span a fname =
     match (av, fname) with
     | (VChanRecv elem, "0") -> vty_of_ty elem
     | (VChanRecv _, "1") -> VScalar bool_ty
-    | (VOther (Struct_ty tname), ("0" | "1"))
-      when List.mem_assoc tname !pair_structs -> (
+    | (VOther (Struct_ty tname), fname)
+      when String.length fname > 0
+           && String.for_all (fun c -> c >= '0' && c <= '9') fname
+           && List.mem_assoc tname !pair_structs -> (
         match List.assoc_opt fname (List.assoc tname !pair_structs) with
         | Some ty -> vty_of_ty ty
         | None -> VOther i64_ty)
@@ -4650,9 +4703,18 @@ let uses_async_surface (prog : program) =
     | Generic_ty ("Mutex", _) -> true
     | Generic_ty ("Chan", _) -> true
     | Generic_ty ("__SlaTuple", _) -> true
+    (* slabob P0-C: element-position fixed arrays rewrite to
+       numeric-field structs in [rewrite_ty]. *)
+    | Vec_ty (Array_ty _) | Slice_ty (Array_ty _)
+    | Box_ty (Array_ty _) | Refcell_ty (Array_ty _)
+    | Rc_ty (_, Array_ty _) -> true
     | Vec_ty t | Array_ty (t, _) | Box_ty t | Refcell_ty t
-    | Rc_ty (_, t) | Slice_ty t | Ref_ty t | Iter_ty t -> ty_uses t
-    | Generic_ty (_, args) -> List.exists ty_uses args
+    | Rc_ty (_, t) | Slice_ty t | Ref_ty t | Mut_ref_ty t
+    | Iter_ty t -> ty_uses t
+    | Generic_ty (_, args) ->
+        List.exists
+          (function Array_ty _ -> true | t -> ty_uses t)
+          args
     | Closure_ty (ps, r) -> List.exists ty_uses ps || ty_uses r
     | _ -> false
   in
@@ -5544,7 +5606,7 @@ let transform_program (prog : program) : program =
         let info = Hashtbl.find ctx.methods (itype, m.fname) in
         let seg_prefix = sanitize (itype ^ "_" ^ m.fname) in
         let self_fields =
-          if has_self then
+          if has_self <> No_self then
             match Hashtbl.find_opt ctx.structs itype with
             | Some fields -> Some fields
             | None ->
@@ -5570,7 +5632,7 @@ let transform_program (prog : program) : program =
           has_self )
       end else
         let env =
-          (if has_self then
+          (if has_self <> No_self then
              [ { bname = "self"; bvty = VOther (Struct_ty itype);
                  bloc = LPlain } ]
            else [])

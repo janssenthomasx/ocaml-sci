@@ -146,7 +146,7 @@ type gen = {
   self_name : string;
       (* impl type name: assoc-helper/default call target *)
   mutable counter : int;
-  mutable helpers : (func_decl * bool) list;
+  mutable helpers : (func_decl * self_kind) list;
 }
 
 let expr g edesc = { edesc; espan = g.span }
@@ -445,7 +445,7 @@ let rec gen_debug g ty a : expr =
       g.helpers <-
         mk_method g helper
           [ param "xs" ty; param "i" (Prim Sa_types.I32) ]
-          (Prim Sa_types.Ptr) body false
+          (Prim Sa_types.Ptr) body No_self
         :: g.helpers;
       format_call g "[{}"
         [ expr g (Assoc_call (g.self_name, helper, [ a; int_lit g 0 ])) ]
@@ -520,7 +520,7 @@ let rec gen_debug g ty a : expr =
       g.helpers <-
         mk_method g helper
           [ param "m" ty; param "i" (Prim Sa_types.I32) ]
-          (Prim Sa_types.Ptr) body false
+          (Prim Sa_types.Ptr) body No_self
         :: g.helpers;
       format_call g "{{{}"
         [ expr g (Assoc_call (g.self_name, helper, [ a; int_lit g 0 ])) ]
@@ -565,7 +565,7 @@ and gen_debug_opt g payload a =
   g.helpers <-
     mk_method g helper
       [ param "o" (g.ctx.opt_ty payload) ]
-      (Prim Sa_types.Ptr) body false
+      (Prim Sa_types.Ptr) body No_self
     :: g.helpers;
   expr g (Assoc_call (g.self_name, helper, [ a ]))
 
@@ -600,7 +600,7 @@ and gen_debug_res g t e a =
   g.helpers <-
     mk_method g helper
       [ param "o" (g.ctx.res_ty t e) ]
-      (Prim Sa_types.Ptr) body false
+      (Prim Sa_types.Ptr) body No_self
     :: g.helpers;
   expr g (Assoc_call (g.self_name, helper, [ a ]))
 
@@ -920,7 +920,7 @@ let synthesize_struct ctx span ~validate ~display ~self_name ~self_ty
         [ param "other" self_ty ]
         (Prim Sa_types.I1)
         { stmts = !stmts; tail = Some (ident g "__derive_ok") }
-        true
+        Self_copy
       :: !methods
   end;
   if List.mem "PartialOrd" names then
@@ -938,7 +938,7 @@ let synthesize_struct ctx span ~validate ~display ~self_name ~self_ty
              [ param "other" self_ty ]
              (Prim Sa_types.I1)
              { stmts = []; tail = Some body }
-             true
+             Self_copy
            :: !methods)
       [ Lt; Le; Gt; Ge ];
   if List.mem "Debug" names then begin
@@ -960,7 +960,7 @@ let synthesize_struct ctx span ~validate ~display ~self_name ~self_ty
     methods :=
       mk_method g "debug" [] (Prim Sa_types.Ptr)
         { stmts = []; tail = Some (format_call g fmt args) }
-        true
+        Self_copy
       :: !methods;
     (* helpers collected during debug generation, post-order *)
     methods := List.rev g.helpers @ !methods;
@@ -992,7 +992,7 @@ let synthesize_struct ctx span ~validate ~display ~self_name ~self_ty
     methods :=
       mk_method g "hash" [] (Prim Sa_types.I64)
         { stmts = !stmts; tail = Some (ident g "__derive_h") }
-        true
+        Self_copy
       :: !methods
   end;
   if List.mem "Default" names then begin
@@ -1008,7 +1008,7 @@ let synthesize_struct ctx span ~validate ~display ~self_name ~self_ty
     methods :=
       mk_method g "default" [] self_ty
         { stmts = [ return_stmt g lit ]; tail = None }
-        false
+        No_self
       :: !methods
   end;
   List.rev !methods
@@ -1139,7 +1139,7 @@ let synthesize_enum ctx ?(validate = true) ?display ?self_name
     in
     methods :=
       mk_method g "eq" [ param "other" self_ty ]
-        (Prim Sa_types.I1) body true
+        (Prim Sa_types.I1) body Self_copy
       :: !methods
   end;
   if List.mem "Debug" names then begin
@@ -1180,7 +1180,7 @@ let synthesize_enum ctx ?(validate = true) ?display ?self_name
             tail = Some (expr g (String_lit "")) }
     in
     methods :=
-      mk_method g "debug" [] (Prim Sa_types.Ptr) body true :: !methods;
+      mk_method g "debug" [] (Prim Sa_types.Ptr) body Self_copy :: !methods;
     methods := List.rev g.helpers @ !methods;
     g.helpers <- []
   end;
@@ -1222,7 +1222,7 @@ let synthesize_enum ctx ?(validate = true) ?display ?self_name
                       (ident g "self", List.mapi arm variants))) }
     in
     methods :=
-      mk_method g "hash" [] (Prim Sa_types.I64) body true :: !methods
+      mk_method g "hash" [] (Prim Sa_types.I64) body Self_copy :: !methods
   end;
   if List.mem "Default" names then begin
     let v = List.hd ed.evariants in
@@ -1237,7 +1237,7 @@ let synthesize_enum ctx ?(validate = true) ?display ?self_name
     methods :=
       mk_method g "default" [] self_ty
         { stmts = [ return_stmt g lit ]; tail = None }
-        false
+        No_self
       :: !methods
   end;
   List.rev !methods

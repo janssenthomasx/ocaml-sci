@@ -101,7 +101,7 @@ type ctx = {
   enums : (string, enum_layout) Hashtbl.t;
   const_values : (string, const_value) Hashtbl.t;
   (* (type name, method name) -> (mangled function, has_self) *)
-  methods : (string * string, func_decl * bool) Hashtbl.t;
+  methods : (string * string, func_decl * self_kind) Hashtbl.t;
   out : Buffer.t;
   mutable reg_counter : int;
   mutable label_counter : int;
@@ -1069,6 +1069,12 @@ let scalar_size_align span ty : int * int =
       if is_integer_ty t || t = Sa_types.I1 then
         let s = elem_stride t in
         (s, s)
+      else if is_float_ty t then
+        (* slabob P0-C: float fields ([f64] 8/8, [f32] 4/4),
+           stored/loaded at their own width like [f64] array
+           elements already were. *)
+        let s = elem_stride t in
+        (s, s)
       else if t = Sa_types.Ptr then (16, 8)
       else if is_float_ty t then
         (* slabob P0-B: an [f64] field is one 8-byte slot
@@ -1173,7 +1179,8 @@ let build_layouts (prog : program) :
      [vec_check_elem]. *)
   let rec check_vec_field_elem span elem =
     match elem with
-    | Prim t when is_integer_ty t || t = Sa_types.I1 -> ()
+    | Prim t when is_integer_ty t || is_float_ty t || t = Sa_types.I1 ->
+        ()
     | Prim Sa_types.Ptr -> () (* unit 20 slice C: string elements *)
     | Raw_ptr ->
         err span
@@ -1183,8 +1190,7 @@ let build_layouts (prog : program) :
         err span
           (Printf.sprintf
              "Vec<%s> is not in the sla unit 9 subset (integer/\
-              bool, struct/enum, and nested Vec elements; float \
-              elements are a later unit)"
+              bool/float, struct/enum, and nested Vec elements)"
              (prim_name t))
     | Struct_ty name ->
         if not (Hashtbl.mem sdecls name) then
@@ -3446,7 +3452,9 @@ and static_ty ctx env (e : expr) : ty option =
             | "pop" | "pop_front" ->
                 Some (Enum_ty (opt_enum_name elem))
             | "push" | "push_back" | "rotate_left"
-            | "rotate_right" | "reserve" ->
+            | "rotate_right" | "reserve" | "truncate"
+            | "resize" | "sort" | "sort_unstable"
+            | "extend_from_slice" ->
                 Some (Prim Sa_types.Void)
             | "len" -> Some (Prim Sa_types.I32)
             | "clone" -> Some (Vec_ty elem)
@@ -4722,7 +4730,7 @@ let mw_scan_func ctx (target : string) (body : block) : bool =
           let cands =
             Hashtbl.fold
               (fun (_, m) (f, has_self) acc ->
-                 if m = mname && has_self then f :: acc else acc)
+                 if m = mname && has_self <> No_self then f :: acc else acc)
               ctx.methods []
           in
           if root_is_target shadow recv
@@ -4745,7 +4753,7 @@ let mw_scan_func ctx (target : string) (body : block) : bool =
       | Assoc_call (tname, mname, args) ->
           (match Hashtbl.find_opt ctx.methods (tname, mname) with
            | Some (f, has_self) ->
-               let off = if has_self then 1 else 0 in
+               let off = if has_self <> No_self then 1 else 0 in
                List.iteri
                  (fun i arg ->
                     if root_is_target shadow arg
@@ -4935,7 +4943,7 @@ let compute_borrow_writes ctx (stmts : stmt list) (tail : expr option) :
         let cands =
           Hashtbl.fold
             (fun (_, m) (f, has_self) acc ->
-               if m = mname && has_self then f :: acc else acc)
+               if m = mname && has_self <> No_self then f :: acc else acc)
             ctx.methods []
         in
         (match root_name recv with
@@ -4964,7 +4972,7 @@ let compute_borrow_writes ctx (stmts : stmt list) (tail : expr option) :
     | Assoc_call (tname, mname, args) ->
         (match Hashtbl.find_opt ctx.methods (tname, mname) with
          | Some (f, has_self) ->
-             let off = if has_self then 1 else 0 in
+             let off = if has_self <> No_self then 1 else 0 in
              List.iteri
                (fun i arg ->
                   match root_name arg with
@@ -7282,6 +7290,14 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
                        | _ -> false) ->
                  None
              | _ when is_float_ty pt -> None
+             (* slabob P0-C: an arithmetic operand keeps its
+                own type ([(value % 256) as u8] computes in
+                u32, then truncates); propagating the cast
+                target would fit-check [256] against u8. *)
+             | _ when (match inner.edesc with
+                       | Binary _ | Unary _ -> true
+                       | _ -> false) ->
+                 None
              | _ -> Some ty
            in
            let (opnd, ity) =
@@ -8132,6 +8148,20 @@ and array_elem_ptr ctx env (e : expr) : string * ty =
   | _ -> err e.espan "internal: array element ptr of a non-index"
 
 and lower_index_read ctx env (e : expr) target idx : operand * ty =
+  (* slabob P0-C: [pair[i]] / [arr[i]] over a generated
+     numeric-field struct reads the field. *)
+  (match (static_ty ctx env target, idx.edesc) with
+   | (Some (Struct_ty sname) | Some (Ref_ty (Struct_ty sname))),
+     Int_lit (lexeme, _)
+     when (match Hashtbl.find_opt ctx.structs sname with
+           | Some sl ->
+               List.exists (fun (n, _, _) -> n = lexeme) sl.sl_fields
+           | None -> false) ->
+       lower_expr ctx env ~expected:None
+         { edesc = Field (target, lexeme); espan = e.espan }
+   | _ -> lower_index_read_rest ctx env e target idx)
+
+and lower_index_read_rest ctx env (e : expr) target idx : operand * ty =
   (* Reading an element view after its origin was moved /
      invalidated rejects, like a plain view read. *)
   (match place_of_expr target with
@@ -9283,7 +9313,8 @@ and check_fallible_not_discarded ctx span ty =
 
 and vec_check_elem ctx span elem =
   match elem with
-  | Prim t when is_integer_ty t || t = Sa_types.I1 -> ()
+  | Prim t when is_integer_ty t || is_float_ty t || t = Sa_types.I1 ->
+      ()
   | Prim Sa_types.Ptr -> () (* unit 20 slice C: string elements *)
   | Raw_ptr ->
       err span
@@ -9293,8 +9324,7 @@ and vec_check_elem ctx span elem =
       err span
         (Printf.sprintf
            "Vec<%s> is not in the sla unit 9 subset (integer/\
-            bool, struct/enum, and nested Vec elements; float \
-            elements are a later unit)"
+            bool/float, struct/enum, and nested Vec elements)"
            (prim_name t))
   | Struct_ty name -> ignore (struct_layout ctx span name)
   | Enum_ty name -> ignore (enum_layout ctx span name)
@@ -10061,7 +10091,9 @@ and iter_bind_elem ctx (e : expr) addr elem pname denv =
       (pname, (pv, elem, false)) :: denv
   | Prim t ->
       let wide =
-        if is_signed_ty t then Sa_types.I64 else Sa_types.U64
+        if is_float_ty t then t
+        else if is_signed_ty t then Sa_types.I64
+        else Sa_types.U64
       in
       let ev = fresh_reg ctx in
       emit ctx
@@ -10788,12 +10820,16 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
         let opnd = coerce ctx arg.espan opnd ty (Prim t) in
         (* Store the canonical 8-byte slot word: narrow
            signed elements sign-extend, unsigned/bool
-           zero-extend (referee slot caliber). *)
+           zero-extend (referee slot caliber).  Float elements
+           store at their own width in the slot (a numeric
+           widening conversion would change the value). *)
         let wide =
-          if is_signed_ty t then Sa_types.I64 else Sa_types.U64
+          if is_float_ty t then t
+          else if is_signed_ty t then Sa_types.I64
+          else Sa_types.U64
         in
         let v =
-          if t = Sa_types.I1 then opnd
+          if t = Sa_types.I1 || is_float_ty t then opnd
           else convert ctx arg.espan opnd t wide
         in
         fun addr ->
@@ -12764,10 +12800,10 @@ and ensure_ret_view ctx : unit =
                    in
                    List.concat_map
                      (fun i ->
-                        if has_self && i = 0 then
+                        if has_self <> No_self && i = 0 then
                           expr_origins env recv
                         else
-                          let ai = if has_self then i - 1 else i in
+                          let ai = if has_self <> No_self then i - 1 else i in
                           match List.nth_opt args ai with
                           | Some arg -> expr_origins env arg
                           | None -> [])
@@ -12784,7 +12820,7 @@ and ensure_ret_view ctx : unit =
                 in
                 List.concat_map
                   (fun i ->
-                     let ai = if has_self then i - 1 else i in
+                     let ai = if has_self <> No_self then i - 1 else i in
                      if ai < 0 then []
                      else
                        match List.nth_opt args ai with
@@ -13227,7 +13263,7 @@ and aggregate_view_origins ctx env (key : string) (e : expr)
                     | Some idxs ->
                         List.mem
                           (if pos < 0 then 0
-                           else if has_self then pos + 1
+                           else if has_self <> No_self then pos + 1
                            else pos)
                           idxs
                     | None -> true)
@@ -13272,7 +13308,7 @@ and aggregate_view_origins ctx env (key : string) (e : expr)
                     Some
                       (List.filter_map
                          (fun i ->
-                            let ai = if has_self then i - 1 else i in
+                            let ai = if has_self <> No_self then i - 1 else i in
                             if ai >= 0 then Some ai else None)
                          idxs)
                 | None -> None)
@@ -16826,6 +16862,31 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            (Imm "0", Prim Sa_types.Void)
        | "reserve", _ ->
            err e.espan "Vec.reserve takes exactly one argument"
+       | "truncate", [ arg ] ->
+           (* slabob P0-C: [v.truncate(n)] drops the tail
+              (scalar/aggregate elements alike; dropped
+              aggregate homes leak like [clear]). *)
+           let (kopnd, kty) =
+             lower_expr ctx env ~expected:(Some (Prim Sa_types.U64))
+               arg
+           in
+           let kopnd =
+             coerce ctx arg.espan kopnd kty (Prim Sa_types.U64)
+           in
+           let kreg = fst (ptr_reg_of ctx kopnd) in
+           let len = vec_load_len ctx home in
+           let l_done = fresh_label ctx "VTRUNC_DONE" in
+           let l_cut = fresh_label ctx "VTRUNC_CUT" in
+           let more = fresh_reg ctx in
+           emit ctx (more ^ " = ugt " ^ len ^ ", " ^ kreg);
+           emit_terminator ctx
+             ("br " ^ more ^ " -> " ^ l_cut ^ ", " ^ l_done);
+           emit_label ctx l_cut;
+           emit ctx ("store " ^ home ^ "+8, " ^ kreg ^ " as u64");
+           emit_label ctx l_done;
+           (Imm "0", Prim Sa_types.Void)
+       | "truncate", _ ->
+           err e.espan "Vec.truncate takes exactly one argument"
        | _ ->
            err e.espan
              (Printf.sprintf
@@ -16964,13 +17025,13 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
        | None ->
            err e.espan
              ("type '" ^ (tname) ^ "' has no method '" ^ (mname) ^ "' in sla unit 7")
-       | Some (_, false) ->
+       | Some (_, No_self) ->
            err e.espan
              (Printf.sprintf
                 "'%s::%s' is an associated function without a \
                  receiver; call it as %s::%s(...)"
                 tname mname tname mname)
-       | Some (f, true) ->
+       | Some (f, (Self_copy | Self_ref | Self_mut)) ->
            (* unit 21 S3a: a method that writes through self
               may not run on a place a live local borrow
               overlaps, unless it runs through that borrow *)
@@ -17124,12 +17185,12 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            (match elem with
             | Struct_ty tname | Enum_ty tname -> (
                 match Hashtbl.find_opt ctx.methods (tname, mname) with
-                | Some (f, true) ->
+                | Some (f, (Self_copy | Self_ref | Self_mut)) ->
                     let home = fresh_reg ctx in
                     emit ctx
                       (Printf.sprintf "%s = ptr_add %s, 16" home base);
                     lower_user_call ctx env e f args (Some home)
-                | Some (_, false) ->
+                | Some (_, No_self) ->
                     err e.espan
                       (Printf.sprintf
                          "'%s::%s' is an associated function without \
@@ -17989,13 +18050,13 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
               declared in this program (module and std \
               associated functions are outside sla unit 7)"
              tname mname tname)
-  | Some (_, true) ->
+  | Some (_, (Self_copy | Self_ref | Self_mut)) ->
       err e.espan
         (Printf.sprintf
            "'%s::%s' is a method with a receiver; call it on a \
             value of type '%s'"
            tname mname tname)
-  | Some (f, false) -> lower_user_call ctx env e f args None
+  | Some (f, No_self) -> lower_user_call ctx env e f args None
 
 (* Format-string pieces for unit-4 [println]: literal text and
    [{}] holes.  [{{] and [}}] are literal-brace escapes (referee
@@ -18101,7 +18162,7 @@ and lower_fmt_arg_debug ctx env (a : expr) =
   match static_ty ctx env a with
   | Some (Struct_ty n) | Some (Enum_ty n) -> (
       match Hashtbl.find_opt ctx.methods (n, "debug") with
-      | Some (_, true) ->
+      | Some (_, (Self_copy | Self_ref | Self_mut)) ->
           let call =
             { edesc = Method_call (a, "debug", []); espan = a.espan }
           in
@@ -19741,7 +19802,7 @@ and lower_binary ctx env ~expected (e : expr) op a b =
        | Some (Enum_ty n), Some (Enum_ty m)
          when n = m
               && (match Hashtbl.find_opt ctx.methods (n, mname) with
-                  | Some (_, true) -> true
+                  | Some (_, (Self_copy | Self_ref | Self_mut)) -> true
                   | _ -> false) ->
            let call =
              { edesc = Method_call (a, mname, [ b ]); espan = e.espan }
@@ -22010,6 +22071,20 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
                 "field assignment on a value of type %s; only \
                  structs have fields in sla unit 7"
                 (ty_name bty)))
+  | Index (target, idx)
+    when (match (static_ty ctx env target, idx.edesc) with
+          | (Some (Struct_ty sname) | Some (Ref_ty (Struct_ty sname))),
+            Int_lit (lexeme, _) -> (
+              match Hashtbl.find_opt ctx.structs sname with
+              | Some sl ->
+                  List.exists (fun (n, _, _) -> n = lexeme) sl.sl_fields
+              | None -> false)
+          | _ -> false) ->
+      let lexeme =
+        match idx.edesc with Int_lit (l, _) -> l | _ -> assert false
+      in
+      resolve_place ctx env
+        { edesc = Field (target, lexeme); espan = e.espan }
   | Index (target, idx) ->
       (match static_ty ctx env target with
        | Some (Struct_ty _) | Some (Ref_ty (Struct_ty _))
@@ -24842,7 +24917,9 @@ and lower_stmt ctx env (s : stmt) : env * bool =
    return) are still rejected by the main pass at their
    own sites, as for annotated bindings. *)
 
-type vec_infer_rec = { vi_key : string; vi_elem : ty option ref }
+type vec_infer_rec =
+  { vi_key : string; vi_elem : ty option ref;
+    vi_bare : ty option ref }
 
 let vec_infer_key fname (span : Sla_error.span) =
   Printf.sprintf "%s:%d:%d" fname span.start span.stop
@@ -24920,7 +24997,9 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
       match Hashtbl.find_opt recs_by_key key with
       | Some r -> r
       | None ->
-          let r = { vi_key = key; vi_elem = ref None } in
+          let r =
+            { vi_key = key; vi_elem = ref None; vi_bare = ref None }
+          in
           Hashtbl.add recs_by_key key r;
           r
     in
@@ -25010,6 +25089,14 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
                                    "type mismatch: %s where %s \
                                     was expected"
                                    (ty_name t) (ty_name elem))
+                          (* slabob P0-C: a bare integer literal
+                             adapts to the element type, so it
+                             must not concretize it either
+                             ([out.resize(n, 0)] then returning
+                             [Vec<usize>]). *)
+                          | _ when vec_arg_is_bare_int_lit arg ->
+                              if !(r.vi_bare) = None then
+                                r.vi_bare := Some t
                           | _ -> refine r t)
                      | None -> ())
                 | None ->
@@ -25032,7 +25119,7 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
            | Some (Ref_ty (Enum_ty tname)) ->
                (match Hashtbl.find_opt ctx.methods (tname, mname) with
                 | Some (f, has_self) ->
-                    let off = if has_self then 1 else 0 in
+                    let off = if has_self <> No_self then 1 else 0 in
                     List.iteri
                       (fun i arg ->
                          match List.nth_opt f.params (i + off) with
@@ -25309,7 +25396,10 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
     (fun _ r ->
        match !(r.vi_elem) with
        | Some elem -> Hashtbl.replace ctx.vec_infer r.vi_key elem
-       | None -> ())
+       | None -> (
+           match !(r.vi_bare) with
+           | Some elem -> Hashtbl.replace ctx.vec_infer r.vi_key elem
+           | None -> ()))
     recs_by_key
 
 let lower_func_body ctx (f : func_decl) =
@@ -25483,6 +25573,16 @@ let lower_func_body ctx (f : func_decl) =
        if p.pborrow then Hashtbl.replace ctx.borrow_params p.pname ())
     f.params;
   Hashtbl.clear ctx.ref_params;
+  (* slabob P0-C: an [&self] receiver (Ref_ty self parameter)
+     is immutable in the body: field assignment and [&mut]
+     borrows of [self] reject like a const binding. *)
+  ctx.immutable_locals <-
+    (match f.params with
+     | (p : param) :: _
+       when p.pname = "self"
+            && (match p.pty with Ref_ty _ -> true | _ -> false) ->
+         [ "self" ]
+     | _ -> []);
   Hashtbl.clear ctx.fn_params;
   Hashtbl.clear owned_homes; Hashtbl.clear str_owned_homes;
   List.iter
@@ -26081,6 +26181,7 @@ let lower_test ctx (t : test_decl) =
   ctx.loop_frames <- [];
   Hashtbl.clear ctx.borrow_params;
   Hashtbl.clear ctx.ref_params;
+  ctx.immutable_locals <- [];
   Hashtbl.clear ctx.fn_params;
   Hashtbl.clear owned_homes; Hashtbl.clear str_owned_homes;
   Hashtbl.clear ctx.ref_slots;
@@ -26658,10 +26759,7 @@ let lower_program (prog : program) : string =
                   { m with
                     fname = mangled;
                     params =
-                      (if has_self then
-                         { pname = "self"; pty = self_ty; pborrow = false;
-                           pref = false } :: m.params
-                       else m.params) }
+                      with_self_param has_self self_ty m.params }
                 in
                 Hashtbl.add sigs mangled full;
                 Hashtbl.add methods (im.itype, m.fname)

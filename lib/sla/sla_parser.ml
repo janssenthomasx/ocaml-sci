@@ -445,10 +445,16 @@ and parse_ty_primary ?(sugar_ok = true) st =
       let first = parse_ty ~sugar_ok st in
       (match kind st with
        | Sla_lexer.Symbol Sla_lexer.Comma ->
-           advance st;
-           let second = parse_ty ~sugar_ok st in
+           let rec rest acc =
+             if accept_sym st Sla_lexer.Comma then
+               match kind st with
+               | Sla_lexer.Symbol Sla_lexer.R_paren -> List.rev acc
+               | _ -> rest (parse_ty ~sugar_ok st :: acc)
+             else List.rev acc
+           in
+           let elems = rest [ first ] in
            expect_sym st Sla_lexer.R_paren "')' after tuple type";
-           Generic_ty ("__SlaTuple", [ first; second ])
+           Generic_ty ("__SlaTuple", elems)
        | _ ->
            expect_sym st Sla_lexer.R_paren "')' after parenthesised type";
            first)
@@ -707,6 +713,217 @@ let parse_using_path st =
     else acc
   in
   go first
+
+(* slabob P0-C: tuple destructuring binders, shared by
+   [let (a, mut b, (c, _)) = expr;] and [for (i, x) in ...].
+   A binder is a plain name (optional [mut]), [_], or a
+   nested tuple of binders.  Desugaring binds the value once
+   to a synthetic let (a tuple literal binds its elements
+   directly, so heterogeneous literals work) and then one
+   let per leaf over the [tmp[i]] index form, which reads
+   pair/arr struct fields and fixed-array elements alike. *)
+type binder = BName of string * bool | BTuple of binder list
+
+let rec parse_binder st =
+  match kind st with
+  | Sla_lexer.Symbol Sla_lexer.L_paren ->
+      advance st;
+      let rec loop acc =
+        match kind st with
+        | Sla_lexer.Symbol Sla_lexer.R_paren ->
+            advance st;
+            BTuple (List.rev acc)
+        | _ ->
+            let b = parse_binder st in
+            ignore (accept_sym st Sla_lexer.Comma);
+            loop (b :: acc)
+      in
+      loop []
+  | _ ->
+      let is_mut = accept_kw st "mut" in
+      let name =
+        match kind st with
+        | Sla_lexer.Ident "_" -> advance st; "_"
+        | _ -> expect_ident st "a destructuring binder name"
+      in
+      BName (name, is_mut)
+
+let destructure_stmts sp ~immutable binder value =
+  let counter = ref 0 in
+  let rec go binder value =
+    match binder with
+    | BName ("_", _) ->
+        [ { sdesc = Expr_stmt value; sspan = sp } ]
+    | BName (name, is_mut) ->
+        let imm = immutable && not is_mut in
+        [ { sdesc =
+              (if imm then Let_const (name, None, value)
+               else Let (name, None, value));
+            sspan = sp } ]
+    | BTuple binders -> (
+        match value.edesc with
+        | Array_lit elems when List.length elems = List.length binders ->
+            List.concat (List.map2 go binders elems)
+        | _ ->
+            incr counter;
+            let tmp =
+              Printf.sprintf "__sla_destr%d_%d" sp.Sla_error.start
+                !counter
+            in
+            { sdesc = Let (tmp, None, value); sspan = sp }
+            :: List.concat
+                 (List.mapi
+                    (fun i b ->
+                       go b
+                         { edesc =
+                             Index
+                               ( { edesc = Ident tmp; espan = sp },
+                                 { edesc =
+                                     Int_lit (string_of_int i, None);
+                                   espan = sp } );
+                           espan = sp })
+                    binders))
+  in
+  go binder value
+
+(* slabob P0-C: statement-position Vec helpers bob uses
+   ([resize]/[sort]/[sort_unstable]/[extend_from_slice]/
+   [truncate]) desugar to index loops over the receiver
+   place.  Sort is insertion sort over scalar elements
+   (the [>] comparison rejects aggregates loudly); resize
+   clones the fill value per push (copy semantics). *)
+let desugar_vec_stmt (e : expr) : stmt list option =
+  let sp = e.espan in
+  let ident name = { edesc = Ident name; espan = sp } in
+  let int n =
+    { edesc = Int_lit (string_of_int n, None); espan = sp }
+  in
+  let stmt sdesc = { sdesc; sspan = sp } in
+  let method_call recv m args =
+    { edesc = Method_call (recv, m, args); espan = sp }
+  in
+  let bin op a b = { edesc = Binary (op, a, b); espan = sp } in
+  let uniq base =
+    Printf.sprintf "__sla_%s%d" base sp.Sla_error.start
+  in
+  match e.edesc with
+  | Method_call (recv, "resize", [ n; v ])
+    when (match recv.edesc with
+          | Ident _ | Field _ | Index _ -> true
+          | _ -> false) ->
+      let nname = uniq "resize_n" in
+      (* A place/literal fill pushes directly so Vec element
+         inference sees the literal/place type; a computed
+         fill evaluates once into a synthetic let. *)
+      let vname = uniq "resize_v" in
+      let fill, fill_stmts =
+        match v.edesc with
+        | Ident _ | Int_lit _ | Float_lit _ | Field _ | Index _ ->
+            (v, [])
+        | _ -> (ident vname, [ stmt (Let (vname, None, v)) ])
+      in
+      Some
+        ([ stmt (Let (nname, None, n)) ] @ fill_stmts
+         @ [ stmt
+            (While
+               ( bin Lt (method_call recv "len" []) (ident nname),
+                 { stmts =
+                     [ stmt
+                         (Expr_stmt
+                            (method_call recv "push" [ fill ])) ];
+                   tail = None } ));
+          stmt
+            (Expr_stmt
+               (method_call recv "truncate" [ ident nname ])) ])
+  | Method_call (recv, ("sort" | "sort_unstable"), [])
+    when (match recv.edesc with
+          | Ident _ | Field _ | Index _ -> true
+          | _ -> false) ->
+      let iname = uniq "sort_i" in
+      let jname = uniq "sort_j" in
+      let tname = uniq "sort_t" in
+      let idx name = { edesc = Index (recv, ident name); espan = sp } in
+      let idx_prev =
+        { edesc =
+            Index (recv, bin Sub (ident jname) (int 1));
+          espan = sp }
+      in
+      Some
+        [ stmt (Let (iname, None, int 1));
+          stmt
+            (While
+               ( bin Lt (ident iname) (method_call recv "len" []),
+                 { stmts =
+                     [ stmt (Let (jname, None, ident iname));
+                       stmt
+                         (While
+                            ( bin And
+                                (bin Gt (ident jname) (int 0))
+                                (bin Gt idx_prev (idx jname)),
+                              { stmts =
+                                  [ stmt (Let (tname, None, idx_prev));
+                                    stmt
+                                      (Place_assign
+                                         (idx_prev, None, idx jname));
+                                    stmt
+                                      (Place_assign
+                                         (idx jname, None,
+                                          ident tname));
+                                    stmt
+                                      (Place_assign
+                                         ( ident jname, Some Sub,
+                                           int 1 )) ];
+                                tail = None } ));
+                       stmt
+                         (Place_assign (ident iname, Some Add, int 1))
+                     ];
+                   tail = None } )) ]
+  | Method_call (recv, "extend_from_slice", [ arg ])
+    when (match recv.edesc with
+          | Ident _ | Field _ | Index _ -> true
+          | _ -> false) -> (
+      match arg.edesc with
+      | Ref { edesc = Array_lit elems; _ } ->
+          Some
+            (List.map
+               (fun el ->
+                  stmt (Expr_stmt (method_call recv "push" [ el ])))
+               elems)
+      | _ ->
+          let src =
+            match arg.edesc with
+            | Ref inner -> inner
+            | _ -> arg
+          in
+          let iname = uniq "ext_i" in
+          let src_stmts, src_expr =
+            match src.edesc with
+            | Ident _ | Field _ | Index _ -> ([], src)
+            | _ ->
+                let sname = uniq "ext_src" in
+                ([ stmt (Let (sname, None, src)) ], ident sname)
+          in
+          Some
+            (src_stmts
+             @ [ stmt (Let (iname, None, int 0));
+                 stmt
+                   (While
+                      ( bin Lt (ident iname)
+                          (method_call src_expr "len" []),
+                        { stmts =
+                            [ stmt
+                                (Expr_stmt
+                                   (method_call recv "push"
+                                      [ { edesc =
+                                            Index
+                                              (src_expr,
+                                               ident iname);
+                                          espan = sp } ]));
+                              stmt
+                                (Place_assign
+                                   (ident iname, Some Add, int 1)) ];
+                          tail = None } )) ]))
+  | _ -> None
 
 let rec parse_expr st =
   let cond = parse_nullish st in
@@ -1680,6 +1897,79 @@ and parse_template st =
       in
       { edesc = Call ("format", fmt_expr :: args); espan = sp }
 
+(* slabob P0-C: [match coll.get(i) { Some(x) => B, None => E }]
+   and the [get_mut] form desugar to a bounds-checked index
+   borrow, so [x] is a real [&]/[&mut] element binding and
+   [*x] reads/writes land in the collection (the kernel
+   [next.get_mut(k)] shape).  This is a frontend desugar
+   only: no [&mut] value is returned or stored, the borrow
+   lives inside the Some arm.  The receiver must be a place
+   (ident/field/index) so it can be named twice; the index
+   evaluates once into a synthetic let.  Any other shape
+   (guards, extra arms, temporary receiver) keeps the plain
+   match and its existing diagnostics. *)
+and desugar_get_match sp scrut arms =
+  let some_arm = ref None in
+  let none_arm = ref None in
+  let ok = ref (List.length arms = 2) in
+  List.iter
+    (fun (arm : match_arm) ->
+       if arm.guard <> None then ok := false;
+       match arm.pat.pdesc with
+       | PSome [ binder ] | PEnum ("Option", "Some", [ binder ]) ->
+           if !some_arm <> None then ok := false;
+           some_arm := Some (binder, arm.body)
+       | PNone | PEnum ("Option", "None", []) | PWildcard ->
+           if !none_arm <> None then ok := false;
+           none_arm := Some arm.body
+       | _ -> ok := false)
+    arms;
+  match (!ok, scrut.edesc, !some_arm, !none_arm) with
+  | true, Method_call (recv, ("get" | "get_mut" as mname), [ idx ]),
+    Some (binder, some_body), Some none_body
+    when (match recv.edesc with
+          | Ident _ | Field _ | Index _ -> true
+          | _ -> false) ->
+      let iname = Printf.sprintf "__sla_get_idx%d" sp.Sla_error.start in
+      let ident name = { edesc = Ident name; espan = sp } in
+      let elem =
+        { edesc = Index (recv, ident iname); espan = sp }
+      in
+      let borrow =
+        if mname = "get_mut" then
+          { edesc = Ref_mut elem; espan = sp }
+        else { edesc = Ref elem; espan = sp }
+      in
+      let bind_stmts =
+        if binder = "_" then []
+        else [ { sdesc = Let (binder, None, borrow); sspan = sp } ]
+      in
+      let cond =
+        { edesc =
+            Binary
+              ( Lt, ident iname,
+                { edesc = Method_call (recv, "len", []); espan = sp } );
+          espan = sp }
+      in
+      Some
+        { edesc =
+            If_expr
+              ( { edesc = Bool_lit true; espan = sp },
+                { stmts =
+                    [ { sdesc = Let (iname, None, idx); sspan = sp } ];
+                  tail =
+                    Some
+                      { edesc =
+                          If_expr
+                            ( cond,
+                              { stmts = bind_stmts @ some_body.stmts;
+                                tail = some_body.tail },
+                              Some none_body );
+                        espan = sp } },
+                None );
+          espan = sp }
+  | _ -> None
+
 and parse_if st =
   let sp = span st in
   expect_kw st "if";
@@ -1697,13 +1987,14 @@ and parse_if st =
         | _ -> parse_block st
       else { stmts = []; tail = None }
     in
-    { edesc =
-        Match_expr
-          ( scrut,
-            [ { pat; guard = None; body = then_block };
-              { pat = { pdesc = PWildcard; pspan = sp };
-                guard = None; body = else_block } ] );
-      espan = sp }
+    let arms =
+      [ { pat; guard = None; body = then_block };
+        { pat = { pdesc = PWildcard; pspan = sp };
+          guard = None; body = else_block } ]
+    in
+    (match desugar_get_match sp scrut arms with
+     | Some e -> e
+     | None -> { edesc = Match_expr (scrut, arms); espan = sp })
   end else
   let cond = parse_expr st in
   let then_block = parse_block st in
@@ -1895,7 +2186,10 @@ and parse_match st =
         loop ()
   in
   loop ();
-  { edesc = Match_expr (scrut, List.rev !arms); espan = sp }
+  let arms = List.rev !arms in
+  (match desugar_get_match sp scrut arms with
+   | Some e -> e
+   | None -> { edesc = Match_expr (scrut, arms); espan = sp })
 
 and parse_switch st =
   let sp = span st in
@@ -2035,8 +2329,60 @@ and parse_block st =
         let b = parse_block st in
         stmts := { sdesc = Block_stmt b; sspan = sp } :: !stmts;
         loop ()
+    | Sla_lexer.Keyword ("if" | "match" | "switch") ->
+        (* slabob P0-C: a block-like expression statement
+           ([if ... { ... }] with no else) followed by a
+           deref assignment ([*at = ...], the kernel meets
+           shape) must not swallow the [*] as multiplication.
+           Parse the block-like head alone; only when a real
+           binary operator follows (not [*]/[&], which start
+           the next statement) reparse as a full expression. *)
+        let save = st.pos in
+        let e =
+          match kind st with
+          | Sla_lexer.Keyword "if" -> parse_if st
+          | Sla_lexer.Keyword "match" -> parse_match st
+          | _ -> parse_switch st
+        in
+        (match kind st with
+         | Sla_lexer.Symbol
+             ( Sla_lexer.Plus | Sla_lexer.Minus | Sla_lexer.Slash
+             | Sla_lexer.Percent | Sla_lexer.Equal_equal
+             | Sla_lexer.Bang_equal | Sla_lexer.Less_than
+             | Sla_lexer.Greater_than | Sla_lexer.Less_equal
+             | Sla_lexer.Greater_equal | Sla_lexer.Pipe
+             | Sla_lexer.Caret | Sla_lexer.Less_less
+             | Sla_lexer.Greater_greater | Sla_lexer.Amp_amp
+             | Sla_lexer.Pipe_pipe | Sla_lexer.Question_question
+             | Sla_lexer.Dot ) ->
+             st.pos <- save;
+             let e = parse_expr st in
+             if accept_sym st Sla_lexer.Semicolon then begin
+               stmts := { sdesc = Expr_stmt e; sspan = e.espan } :: !stmts;
+               loop ()
+             end else
+               (match kind st with
+                | Sla_lexer.Symbol Sla_lexer.R_brace ->
+                    tail := Some e; advance st
+                | _ ->
+                    err st
+                      (Printf.sprintf
+                         "expected ';' or '}', found %s"
+                         (Sla_lexer.describe (cur st))))
+         | Sla_lexer.Symbol Sla_lexer.R_brace ->
+             tail := Some e; advance st
+         | _ ->
+             ignore (accept_sym st Sla_lexer.Semicolon);
+             stmts := { sdesc = Expr_stmt e; sspan = e.espan } :: !stmts;
+             loop ())
     | _ ->
         let e = parse_expr st in
+        (match (kind st, desugar_vec_stmt e) with
+         | Sla_lexer.Symbol Sla_lexer.Semicolon, Some stmts' ->
+             advance st;
+             stmts := List.rev_append stmts' !stmts;
+             loop ()
+         | _ ->
         (match kind st with
          | Sla_lexer.Symbol Sla_lexer.Question_question_equal ->
              (* [place ??= rhs] (2026-12-24): logical nullish
@@ -2144,7 +2490,7 @@ and parse_block st =
                          err st
                            (Printf.sprintf
                               "expected ';' or '}', found %s"
-                              (Sla_lexer.describe (cur st)))))))
+                              (Sla_lexer.describe (cur st))))))))
   in
   loop ();
   { stmts = List.rev !stmts; tail = !tail }
@@ -2242,52 +2588,126 @@ and parse_let st =
   let immutable = is_const_kw || (st.rattle_compat && not is_mut) in
   match kind st with
   | Sla_lexer.Symbol Sla_lexer.L_paren ->
-      (* face4: [let (a, b) = expr;] destructuring (the
-         [ch.recv()] shape) desugars to a synthetic let plus
-         one field let per binder over the generated pair
-         fields ["0"]/["1"].  Only plain names / [_]. *)
-      advance st;
-      let rec binders acc =
-        let name =
-          match kind st with
-          | Sla_lexer.Ident "_" -> advance st; "_"
-          | _ -> expect_ident st "a destructuring binder name"
-        in
-        if accept_sym st Sla_lexer.Comma then binders (name :: acc)
-        else List.rev (name :: acc)
+      let binder = parse_binder st in
+      (match binder with
+       | BTuple bs when List.length bs >= 2 -> ()
+       | _ ->
+           err st
+             "destructuring let takes at least two binders in \
+              the sla subset (let (a, b) = expr)");
+      let ann =
+        if accept_sym st Sla_lexer.Colon then Some (parse_ty st)
+        else None
       in
-      let names = binders [] in
-      expect_sym st Sla_lexer.R_paren "')' after destructuring binders";
-      if List.length names < 2 || List.length names > 2 then
-        err st
-          "destructuring let takes exactly two binders in the \
-           sla subset (let (a, b) = expr)";
       expect_sym st Sla_lexer.Equal "'='";
       let value = parse_expr st in
+      (* [let (a, b) = expr else { ... };] is not modelled;
+         name it instead of a bare ';' error. *)
+      (match kind st with
+       | Sla_lexer.Keyword "else" ->
+           unsupported st "let-else destructuring"
+       | _ -> ());
       expect_sym st Sla_lexer.Semicolon "';'";
-      let tmp = Printf.sprintf "__sla_destr%d" sp.Sla_error.start in
-      { sdesc = Let (tmp, None, value); sspan = sp }
-      :: List.mapi
-           (fun i name ->
-              { sdesc =
-                  (if immutable then
-                     Let_const
-                       ( name, None,
-                         { edesc =
-                             Field
-                               ( { edesc = Ident tmp; espan = sp },
-                                 string_of_int i );
-                           espan = sp } )
-                   else
-                     Let
-                    ( name, None,
-                      { edesc =
-                          Field
-                            ( { edesc = Ident tmp; espan = sp },
-                              string_of_int i );
-                        espan = sp } ));
-                sspan = sp })
-           names
+      (match ann with
+       | None -> destructure_stmts sp ~immutable binder value
+       | Some ty ->
+           (* Annotate through a synthetic let so a tuple
+              literal converts to the pair struct type. *)
+           let tmp =
+             Printf.sprintf "__sla_destr%d_ann" sp.Sla_error.start
+           in
+           { sdesc = Let (tmp, Some ty, value); sspan = sp }
+           :: destructure_stmts sp ~immutable binder
+                { edesc = Ident tmp; espan = sp })
+
+  | Sla_lexer.Ident (("Some" | "Ok") as ctor)
+    when st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
+           .Sla_lexer.kind
+         = Sla_lexer.Symbol Sla_lexer.L_paren ->
+      (* slabob P0-C: [let Some(x) = expr else { diverge };]
+         desugars to a guard plus an unwrap binding; the
+         [get]/[get_mut] scrutinee form guards on the index
+         and binds the element borrow directly, like the
+         match desugar.  A non-diverging else block stays
+         loud (it would fall through to the unwrap). *)
+      advance st;
+      expect_sym st Sla_lexer.L_paren "'('";
+      let binder = parse_binder st in
+      expect_sym st Sla_lexer.R_paren "')'";
+      expect_sym st Sla_lexer.Equal "'='";
+      let value = parse_expr st in
+      (match kind st with
+       | Sla_lexer.Keyword "else" -> advance st
+       | _ ->
+           err st
+             "let-pattern needs an else block in the sla \
+              subset (let Some(x) = expr else { return };)");
+      let else_block = parse_block st in
+      ignore (accept_sym st Sla_lexer.Semicolon);
+      let diverges =
+        List.exists
+          (fun (stmt : stmt) ->
+             match stmt.sdesc with
+             | Return _ | Break | Continue -> true
+             | _ -> false)
+          else_block.stmts
+      in
+      if not diverges then
+        unsupported st
+          "let-else with a non-diverging else block (the else \
+           block must return/break/continue)";
+      let ident name = { edesc = Ident name; espan = sp } in
+      let guard_stmt cond =
+        { sdesc =
+            Expr_stmt
+              { edesc = If_expr (cond, else_block, None);
+                espan = sp };
+          sspan = sp }
+      in
+      (match value.edesc with
+       | Method_call (recv, ("get" | "get_mut" as mname), [ idx ])
+         when ctor = "Some"
+              && (match recv.edesc with
+                  | Ident _ | Field _ | Index _ -> true
+                  | _ -> false) ->
+           let iname =
+             Printf.sprintf "__sla_get_idx%d" sp.Sla_error.start
+           in
+           let elem =
+             { edesc = Index (recv, ident iname); espan = sp }
+           in
+           let borrow =
+             if mname = "get_mut" then
+               { edesc = Ref_mut elem; espan = sp }
+             else { edesc = Ref elem; espan = sp }
+           in
+           let cond =
+             { edesc =
+                 Binary
+                   ( Ge, ident iname,
+                     { edesc = Method_call (recv, "len", []);
+                       espan = sp } );
+               espan = sp }
+           in
+           { sdesc = Let (iname, None, idx); sspan = sp }
+           :: guard_stmt cond
+           :: destructure_stmts sp ~immutable binder borrow
+       | _ ->
+           let tmp =
+             Printf.sprintf "__sla_letelse%d" sp.Sla_error.start
+           in
+           let check = if ctor = "Some" then "is_none" else "is_err" in
+           let cond =
+             { edesc = Method_call (ident tmp, check, []);
+               espan = sp }
+           in
+           let unwrap =
+             { edesc = Method_call (ident tmp, "unwrap", []);
+               espan = sp }
+           in
+           { sdesc = Let (tmp, None, value); sspan = sp }
+           :: guard_stmt cond
+           :: destructure_stmts sp ~immutable binder unwrap)
   | _ ->
       let name = expect_ident st "a variable name" in
       let ann =
@@ -2295,6 +2715,10 @@ and parse_let st =
       in
       expect_sym st Sla_lexer.Equal "'='";
       let value = parse_expr st in
+      (match kind st with
+       | Sla_lexer.Keyword "else" ->
+           unsupported st "let-else without a pattern"
+       | _ -> ());
       expect_sym st Sla_lexer.Semicolon "';'";
       [ { sdesc =
             (if immutable then Let_const (name, ann, value)
@@ -2352,14 +2776,15 @@ and parse_while st =
       let break_block =
         { stmts = [ { sdesc = Break; sspan = sp } ]; tail = None }
       in
+      let arms =
+        [ { pat; guard = None; body };
+          { pat = { pdesc = PNone; pspan = sp };
+            guard = None; body = break_block } ]
+      in
       let match_expr =
-        { edesc =
-            Match_expr
-              ( scrut,
-                [ { pat; guard = None; body };
-                  { pat = { pdesc = PNone; pspan = sp };
-                    guard = None; body = break_block } ] );
-          espan = sp }
+        match desugar_get_match sp scrut arms with
+        | Some e -> e
+        | None -> { edesc = Match_expr (scrut, arms); espan = sp }
       in
       { sdesc =
           While
@@ -2376,12 +2801,20 @@ and parse_while st =
 and parse_for st =
   let sp = span st in
   expect_kw st "for";
-  let name = expect_ident st "a loop variable name" in
+  let binder = parse_binder st in
   expect_kw st "in";
   let saved_no_range = st.no_range_expr in
   st.no_range_expr <- true;
   let lo = parse_expr st in
   st.no_range_expr <- saved_no_range;
+  let plain_name () =
+    match binder with
+    | BName (name, _) -> name
+    | BTuple _ ->
+        err st
+          "tuple binder in a range/key for loop is not in the \
+           sla subset (tuple binders iterate collections)"
+  in
   match kind st with
   | Sla_lexer.Symbol Sla_lexer.Range ->
       advance st;
@@ -2392,14 +2825,13 @@ and parse_for st =
       let hi = parse_expr st in
       let body = parse_block st in
       ignore (accept_sym st Sla_lexer.Semicolon);
-      { sdesc = For (name, lo, hi, body); sspan = sp }
+      { sdesc = For (plain_name (), lo, hi, body); sspan = sp }
   | _ ->
       (* Key iteration over a map/set: [for k in m.keys()] and
          [for k in keys(m)] (an optional [&] borrow marker on
          either spelling is accepted and dropped; the loop
          snapshots the collection at entry, so no borrow is
-         held across the body).  Any other collection form
-         stays loud. *)
+         held across the body). *)
       let rec keys_receiver (e : expr) =
         match e.edesc with
         | Method_call (recv, "keys", []) -> Some recv
@@ -2419,79 +2851,89 @@ and parse_for st =
        | Some recv ->
            let body = parse_block st in
            ignore (accept_sym st Sla_lexer.Semicolon);
-           { sdesc = For_keys (name, recv, body); sspan = sp }
+           { sdesc = For_keys (plain_name (), recv, body); sspan = sp }
        | None ->
-           (
-      (* CC: [for x in coll] over an array/Vec/slice
-         desugars to the range loop
-         [for __for_idx in 0..coll.len() {
-            let x = coll[__for_idx]; body }]
-         so break/continue, loop-carried and place-merge
-         handling are the range loop's own.  The element
-         binding is the usual let extraction (clone
-         semantics, the collection stays live and is not
-         consumed — borrow iteration, like [iter()]).
-         The length is read once at loop entry (the range
-         [hi] evaluation); elements are read live each
-         iteration.  A place collection (ident/field/
-         index, optionally [&]-borrowed or [.iter()]/
-         [.into_iter()]-wrapped) is indexed in place; any
-         other collection expression is bound once to a
-         synthetic let first so it evaluates once. *)
+      (* slabob P0-C collection iteration, desugared to the
+         range loop [for __for_idx in 0..coll.len() { ... }]
+         so break/continue and place-merge handling are the
+         range loop's own; the length is read once at entry,
+         elements are read live each iteration, and the
+         collection is not consumed.  Forms:
+           for x in coll / &coll / coll.iter()   (value copy)
+           for x in &mut coll / coll.iter_mut()  (&mut elem:
+             [let x = &mut coll[idx]], writes land in coll)
+           for (i, x) in coll.iter().enumerate() (i = index)
+           for (a, b) in coll                    (elem tuple/
+             array destructured per iteration)
+         A place collection is indexed in place; any other
+         collection expression is bound once first. *)
       let body = parse_block st in
       ignore (accept_sym st Sla_lexer.Semicolon);
-      let rec unwrap e =
-        match e.edesc with
-        | Ref inner | Ref_mut inner -> unwrap inner
-        | Method_call (recv, ("iter" | "into_iter"), []) ->
-            unwrap recv
-        | _ -> e
+      let (enumerate, lo) =
+        match lo.edesc with
+        | Method_call (inner, "enumerate", []) -> (true, inner)
+        | _ -> (false, lo)
       in
-      let coll = unwrap lo in
+      let rec unwrap mut_elem e =
+        match e.edesc with
+        | Ref inner -> unwrap mut_elem inner
+        | Ref_mut inner -> unwrap true inner
+        | Method_call (recv, ("iter" | "into_iter"), []) ->
+            unwrap mut_elem recv
+        | Method_call (recv, "iter_mut", []) -> unwrap true recv
+        | _ -> (mut_elem, e)
+      in
+      let (mut_elem, coll) = unwrap false lo in
       let idx = Printf.sprintf "__for_idx_%d" sp.start in
       let (pre, coll_expr) =
         match coll.edesc with
         | Ident _ | Field _ | Index _ -> ([], coll)
         | _ ->
-            let cname =
-              Printf.sprintf "__for_coll_%d" sp.start
-            in
-            ( [ { sdesc = Let (cname, None, coll);
-                  sspan = sp } ],
+            let cname = Printf.sprintf "__for_coll_%d" sp.start in
+            ( [ { sdesc = Let (cname, None, coll); sspan = sp } ],
               { edesc = Ident cname; espan = sp } )
       in
-      let elem_let =
-        { sdesc =
-            Let
-              ( name,
-                None,
-                { edesc =
-                    Index
-                      ( coll_expr,
-                        { edesc = Ident idx; espan = sp } );
-                  espan = sp } );
-          sspan = sp }
+      let elem_expr =
+        { edesc =
+            Index (coll_expr, { edesc = Ident idx; espan = sp });
+          espan = sp }
+      in
+      let elem_value =
+        if mut_elem then { edesc = Ref_mut elem_expr; espan = sp }
+        else elem_expr
+      in
+      let bind_stmts =
+        if enumerate then
+          match binder with
+          | BTuple [ index_binder; elem_binder ] ->
+              destructure_stmts sp ~immutable:false index_binder
+                { edesc = Ident idx; espan = sp }
+              @ destructure_stmts sp ~immutable:false elem_binder
+                  elem_value
+          | _ ->
+              err st
+                "enumerate() iteration takes a tuple binder in \
+                 the sla subset (for (i, x) in \
+                 coll.iter().enumerate())"
+        else
+          destructure_stmts sp ~immutable:false binder elem_value
       in
       let loop_stmt =
         { sdesc =
             For
               ( idx,
                 { edesc = Int_lit ("0", None); espan = sp },
-                { edesc =
-                    Method_call (coll_expr, "len", []);
+                { edesc = Method_call (coll_expr, "len", []);
                   espan = sp },
-                { stmts = elem_let :: body.stmts;
-                  tail = body.tail } );
+                { stmts = bind_stmts @ body.stmts; tail = body.tail } );
           sspan = sp }
       in
       (match pre with
        | [] -> loop_stmt
        | _ ->
            { sdesc =
-               Block_stmt
-                 { stmts = pre @ [ loop_stmt ]; tail = None };
-             sspan = sp })
-           ))
+               Block_stmt { stmts = pre @ [ loop_stmt ]; tail = None };
+             sspan = sp }))
 
 let parse_param_list st =
   (* Parses [name: type, ...] up to (not consuming) [')'].
@@ -2526,7 +2968,11 @@ let parse_param_list st =
                    (true, false)
                | _ -> (false, false)
              in
-             let pname = expect_ident st "a parameter name" in
+             (* slabob: [mut name: T] parameter (Rattle); SLA
+               parameters are mutable by default, so [mut] is
+               accepted and dropped. *)
+            ignore (accept_kw st "mut");
+            let pname = expect_ident st "a parameter name" in
              expect_sym st Sla_lexer.Colon "':'";
              (match kind st with
               | Sla_lexer.Symbol Sla_lexer.Ellipsis ->
@@ -2961,57 +3407,70 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
        unsupported st "generic methods"
    | _ -> ());
   expect_sym st Sla_lexer.L_paren "'('";
+  (* slabob P0-C: [&self] / [&mut self] receivers borrow the
+     receiver home (Self_ref / Self_mut, like a [pref]
+     parameter); plain [self] / [mut self] keep the historic
+     copy receiver.  Trait receivers stay copy receivers:
+     dyn dispatch passes a payload copy, so reads match the
+     referee and writes through self do not persist; a trait
+     [&mut self] has no dispatch home to write back to and
+     stays loud. *)
   let has_self =
+    let tok_at k =
+      st.toks.(min (st.pos + k) (Array.length st.toks - 1)).Sla_lexer.kind
+    in
     match kind st with
-    | Sla_lexer.Symbol Sla_lexer.Ampersand
-    | Sla_lexer.Symbol Sla_lexer.Caret ->
-        (* [&self] / [^self]: look ahead for the receiver name
-           to name the unsupported form precisely. *)
-        let next_kind =
-          st.toks.(min (st.pos + 1) (Array.length st.toks - 1)).Sla_lexer.kind
-        in
-        (match next_kind with
-         | Sla_lexer.Ident "self" when trait_ctx ->
-             (* BT: [&self] trait receiver; dispatch passes a
-                payload copy, so reads match the referee and
-                writes through self do not persist. *)
-             advance st; advance st;
-             ignore (accept_sym st Sla_lexer.Comma);
-             true
-         | Sla_lexer.Keyword "mut" when trait_ctx -> (
-             (* slabob P0-B: [&mut self] is recorded in a trait
-                declaration (signature only), but an impl body
-                cannot honour it yet: dispatch passes a payload
-                copy, so writes through self would silently not
-                persist, and [&mut T] returns are frozen.
-                Loud recorded blocker, never a silent copy. *)
-             let next2 =
-               st.toks.(min (st.pos + 2) (Array.length st.toks - 1))
-                 .Sla_lexer.kind
-             in
-             match next2 with
-             | Sla_lexer.Ident "self" ->
-                 if proto_ok then begin
-                   advance st; advance st; advance st;
-                   ignore (accept_sym st Sla_lexer.Comma);
-                   true
-                 end else
-                   err st
-                     "&mut self receiver in a trait impl is not \
-                      in the sla subset yet (slabob P0-B recorded \
-                      blocker: receiver dispatch passes a copy, \
-                      so writes would not persist, and &mut \
-                      returns are frozen)"
-             | _ ->
-                 unsupported st "borrow/move parameters (&name/^name)")
-         | Sla_lexer.Ident "self" ->
-             unsupported st "borrow/move self receivers (&self/^self)"
-         | _ -> unsupported st "borrow/move parameters (&name/^name)")
+    | Sla_lexer.Symbol Sla_lexer.Ampersand -> (
+        match (tok_at 1, tok_at 2) with
+        | Sla_lexer.Ident "self", _ ->
+            (* [&self]: trait receivers dispatch on a payload
+               copy (Self_copy, BT); inherent impls borrow the
+               receiver home read-only (Self_ref, slabob P0-C). *)
+            advance st; advance st;
+            ignore (accept_sym st Sla_lexer.Comma);
+            if trait_ctx then Self_copy else Self_ref
+        | Sla_lexer.Keyword "mut", Sla_lexer.Ident "self" ->
+            if trait_ctx then
+              (* slabob P0-B: [&mut self] is recorded in a trait
+                 declaration (signature only, copy receiver),
+                 but a trait impl body cannot honour it yet:
+                 dispatch passes a payload copy, so writes
+                 through self would silently not persist, and
+                 [&mut T] returns are frozen.  Loud recorded
+                 blocker, never a silent copy. *)
+              if proto_ok then begin
+                advance st; advance st; advance st;
+                ignore (accept_sym st Sla_lexer.Comma);
+                Self_copy
+              end else
+                err st
+                  "&mut self receiver in a trait impl is not \
+                   in the sla subset yet (slabob P0-B recorded \
+                   blocker: receiver dispatch passes a copy, \
+                   so writes would not persist, and &mut \
+                   returns are frozen)"
+            else begin
+              (* slabob P0-C: inherent [&mut self] borrows the
+                 receiver home for write-back. *)
+              advance st; advance st; advance st;
+              ignore (accept_sym st Sla_lexer.Comma);
+              Self_mut
+            end
+        | _ -> unsupported st "borrow/move parameters (&name/^name)")
+    | Sla_lexer.Symbol Sla_lexer.Caret -> (
+        match tok_at 1 with
+        | Sla_lexer.Ident "self" ->
+            unsupported st "move self receivers (^self)"
+        | _ -> unsupported st "borrow/move parameters (&name/^name)")
+    | Sla_lexer.Keyword "mut" when tok_at 1 = Sla_lexer.Ident "self" ->
+        advance st; advance st;
+        ignore (accept_sym st Sla_lexer.Comma);
+        Self_copy
     | Sla_lexer.Ident "self" ->
         advance st;
         ignore (accept_sym st Sla_lexer.Comma);
-        true
-    | _ -> false
+        Self_copy
+    | _ -> No_self
   in
   let (params, variadic) = parse_param_list st in
   (match variadic with
@@ -3238,7 +3697,7 @@ let parse_impl_decl st =
             is_extern = false; is_proto = false; is_variadic = false;
             va_name = None; fcaps = None; ffails = None;
             is_async = false; fpub = false; fno_mangle = false; fspan = sp },
-          false )
+          No_self )
         :: List.rev !methods
     | _ -> List.rev !methods
   in
@@ -3473,7 +3932,7 @@ let parse_overload_decl st sp =
                      "@overload %s self parameter must have type \
                       %s"
                      itype itype);
-              (rest, true)
+              (rest, Self_copy)
           | _ ->
               err st
                 "@overload methods take (self: T, ...) as their \
@@ -3613,33 +4072,33 @@ let derive_marker_impl sp tparams type_name default_tail names =
       marker "__derive_eq"
         [ { pname = "other"; pty = self_ty;
             pborrow = false; pref = false } ]
-        (Prim Sa_types.I1) (expr (Bool_lit true)) true
+        (Prim Sa_types.I1) (expr (Bool_lit true)) Self_copy
       :: !methods;
   if List.mem "Debug" names then
     methods :=
       marker "__derive_debug" [] (Prim Sa_types.Ptr)
-        (expr (String_lit "")) true
+        (expr (String_lit "")) Self_copy
       :: !methods;
   if List.mem "Hash" names then
     methods :=
       marker "__derive_hash" [] (Prim Sa_types.I64)
-        (expr (Int_lit ("0", None))) true
+        (expr (Int_lit ("0", None))) Self_copy
       :: !methods;
   if List.mem "Default" names then
     methods :=
-      marker "__derive_default" [] self_ty default_tail false
+      marker "__derive_default" [] self_ty default_tail No_self
       :: !methods;
   if List.mem "PartialOrd" names then
     methods :=
       marker "__derive_partialord"
         [ { pname = "other"; pty = self_ty;
             pborrow = false; pref = false } ]
-        (Prim Sa_types.I1) (expr (Bool_lit true)) true
+        (Prim Sa_types.I1) (expr (Bool_lit true)) Self_copy
       :: !methods;
   if List.mem "Copy" names then
     methods :=
       marker "__derive_copy" [] (Prim Sa_types.Void)
-        (expr (Int_lit ("0", None))) true
+        (expr (Int_lit ("0", None))) Self_copy
       :: !methods;
   match !methods with
   | [] -> []

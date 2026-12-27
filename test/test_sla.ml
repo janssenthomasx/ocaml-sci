@@ -1991,9 +1991,11 @@ let test_unit6 () =
   expect_sla_error "reject recursive struct"
     "struct Node { next: Node } fn main() -> i32 { return 0; }"
     "contains itself";
-  expect_sla_error "reject borrow self"
-    "struct C { n: i32 } impl C { fn get(&self) -> i32 { return self.n; } } fn main() -> i32 { return 0; }"
-    "borrow/move self";
+  (* slabob P0-C: [&self] receivers are accepted now
+     (read-only self parameter); this case used to reject. *)
+  expect_run "borrow self receiver exit42"
+    "struct C { n: i32 } impl C { fn get(&self) -> i32 { return self.n; } } fn main() -> i32 { let c = C { n: 42 }; return c.get(); }"
+    42;
   expect_sla_error "reject trait impl"
     "struct C { n: i32 } impl Show for C { } fn main() -> i32 { return 0; }"
     "trait impls";
@@ -2033,6 +2035,10 @@ let test_unit6 () =
   expect_run "slabob float field exit42"
     "struct P { x: f64 } fn main() -> i32 { let mut p = P { x: 1.5 }; \
      p.x = p.x + 0.5; if p.x != 2.0 { return 1; }; return 42; }"
+    42;
+  (* slabob P0-C: f64 fields are accepted now. *)
+  expect_run "float field exit42"
+    "struct P { x: f64 } fn main() -> i32 { let p = P { x: 42.0 }; return p.x as i32; }"
     42;
   expect_sla_error "reject duplicate struct field decl"
     "struct P { x: i32, x: i32 } fn main() -> i32 { return 0; }"
@@ -2552,9 +2558,9 @@ let test_unit8 () =
      let r = 0; if str_eq(v[0], \"hello\") { r = 1; }; \
      if str_eq(v[1], \"world!\") { r = r + 2; }; return r; }"
     3;
-  expect_sla_error "reject vec float elem"
-    "fn main() -> i32 { let v: Vec<f64> = Vec::new(); return 0; }"
-    "Vec<f64>";
+  expect_run "vec float elem exit42"
+    "fn main() -> i32 { let mut v: Vec<f64> = Vec::new(); v.push(42.0); return v[0] as i32; }"
+    42;
   expect_sla_error "reject vec new unannotated"
     "fn main() -> i32 { let v = Vec::new(); return 0; }"
     "cannot infer";
@@ -2747,13 +2753,13 @@ let test_unit9 () =
   expect_sla_error "reject bool to float cast"
     "fn main() -> i32 { let x = true as f64; return 0; }"
     "cannot cast";
-  expect_sla_error "reject vec float"
-    "fn f(v: Vec<f64>) -> i32 { return 0; } \
-     fn main() -> i32 { return 0; }"
-    "Vec<f64>";
-  expect_sla_error "reject float struct field"
-    "struct P { x: f64 } fn main() -> i32 { return 0; }"
-    "fields of type";
+  expect_run "vec float param exit42"
+    "fn f(v: Vec<f64>) -> i32 { return v[0] as i32; } \
+     fn main() -> i32 { let mut v: Vec<f64> = Vec::new(); v.push(42.0); return f(v); }"
+    42;
+  expect_run "float struct field exit42"
+    "struct P { x: f64 } fn main() -> i32 { let p = P { x: 42.0 }; return p.x as i32; }"
+    42;
   expect_sla_error "reject float switch"
     "fn main() -> i32 { let x = 1.5; \
      switch x { 1 => { return 1; }, default => { return 0; } } }"
@@ -9290,6 +9296,38 @@ let test_slabob_rattle () =
        fn at(&self, i: usize) -> i32 { return self.xs[i]; } } \
      fn main() -> i32 { return 0; }"
     "needs a declared generic trait"
+;
+  (* slabob P0-C: Rattle surface compat. *)
+  expect_run "slabob mut self writeback and ref self read exit42"
+    "struct C { v: u64 } impl C { fn bump(&mut self) { self.v = self.v + 1; } fn get(&self) -> u64 { return self.v; } } fn main() -> i32 { let mut c = C { v: 41 }; c.bump(); return c.get() as i32; }"
+    42;
+  expect_sla_error "slabob ref self field assign rejected"
+    "struct C { v: u64 } impl C { fn bad(&self) { self.v = 1; } } fn main() -> i32 { let mut c = C { v: 41 }; c.bad(); return 42; }"
+    "cannot assign to immutable binding 'self'";
+  expect_run "slabob enumerate exit42"
+    "fn main() -> i32 { let mut v: Vec<u64> = Vec::new(); v.push(10); v.push(20); v.push(12); let mut s: u64 = 0; for (i, x) in v.iter().enumerate() { s = s + x + i as u64; } return (s - 3) as i32; }"
+    42;
+  expect_run "slabob iter_mut write through exit42"
+    "fn main() -> i32 { let mut v: Vec<u64> = Vec::new(); v.push(1); v.push(2); for x in v.iter_mut() { *x = *x + 20; } return (v[0] + v[1] - 1) as i32; }"
+    42;
+  expect_run "slabob tuple3 return and nested destructure exit42"
+    "fn f() -> (u64, u64, u64) { return (10, 20, 12); } fn main() -> i32 { let (a, (b, c)) = (10, (20, 12)); let (x, y, z) = f(); return (a + b + c + x + y + z - 42) as i32; }"
+    42;
+  expect_run "slabob vec of arrays and slice of arrays exit42"
+    "fn sum(tris: &[[u32; 3]]) -> u32 { let mut s: u32 = 0; for t in tris { s = s + t[0] + t[1] + t[2]; } return s; } fn main() -> i32 { let mut v: Vec<[u64; 3]> = Vec::new(); v.push([10, 20, 12]); let mut w: Vec<[u32; 3]> = Vec::new(); w.push([1, 2, 3]); return (v[0][0] + v[0][1] + v[0][2]) as i32 + sum(&w) as i32 - 6; }"
+    42;
+  expect_run "slabob f64 fields and vec f64 exit42"
+    "struct P { x: f64, y: f64 } fn main() -> i32 { let p = P { x: 20.0, y: 22.0 }; let mut v: Vec<f64> = Vec::new(); v.push(1.5); v.push(2.5); let mut s: f64 = 0.0; for x in &v { s = s + x; } return (p.x + p.y + s - 4.0) as i32; }"
+    42;
+  expect_run "slabob get_mut match and let else get exit42"
+    "fn main() -> i32 { let mut v: Vec<usize> = Vec::new(); v.push(41); match v.get_mut(0) { Some(at) => { *at = *at + 1; } None => { return 0; } } let Some(x) = v.get(0) else { return 0; }; return (*x) as i32; }"
+    42;
+  expect_run "slabob mut params exit42"
+    "fn f(mut a: u64, mut b: Vec<u64>) -> u64 { a = a + 1; b.push(a); return b[0]; } fn main() -> i32 { let v: Vec<u64> = Vec::new(); return f(41, v) as i32; }"
+    42;
+  expect_run "slabob vec resize sort extend truncate exit42"
+    "fn main() -> i32 { let mut v: Vec<u64> = Vec::new(); v.resize(3, 7); v[0] = 30; v[1] = 10; v[2] = 2; v.sort_unstable(); let mut out: Vec<u8> = Vec::new(); out.extend_from_slice(&[40 as u8, 2 as u8]); v.truncate(2); return (v[0] + v[1] + out[0] as u64 + out[1] as u64 - 12) as i32; }"
+    42
 
 
 let () =

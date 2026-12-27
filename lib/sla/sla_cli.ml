@@ -75,7 +75,7 @@ type ctx = {
   funcs : (string, func_decl) Hashtbl.t;
   generic_funcs : (string, unit) Hashtbl.t;
   structs : (string, struct_decl) Hashtbl.t;
-  methods : (string * string, func_decl * bool) Hashtbl.t;
+  methods : (string * string, func_decl * self_kind) Hashtbl.t;
   consts : (string, const_decl) Hashtbl.t;
   mutable fresh : int;
   mutable ret_sty : sty;
@@ -2515,7 +2515,7 @@ let emit_js ~filename ~format src =
        js_function ctx buf
          ~name:(Printf.sprintf "sla_%s_%s" (sanitize tyname)
                   (sanitize mname))
-         m ~self_ty:(if has_self then Some tyname else None))
+         m ~self_ty:(if has_self <> No_self then Some tyname else None))
     (emitted_methods ctx);
   let main_f = Hashtbl.find ctx.funcs "main" in
   (match sty_of_ty ctx main_f.ret_ty with
@@ -2613,7 +2613,7 @@ let emit_c ~filename src =
          (c_signature ctx
             ~name:(Printf.sprintf "sla_%s_%s" (sanitize tyname)
                      (sanitize mname))
-            m ~self_ty:(if has_self then Some tyname else None)
+            m ~self_ty:(if has_self <> No_self then Some tyname else None)
           ^ ";\n"))
     (emitted_methods ctx);
   Buffer.add_string buf "\n";
@@ -2627,7 +2627,7 @@ let emit_c ~filename src =
        c_function ctx buf
          ~name:(Printf.sprintf "sla_%s_%s" (sanitize tyname)
                   (sanitize mname))
-         m ~self_ty:(if has_self then Some tyname else None))
+         m ~self_ty:(if has_self <> No_self then Some tyname else None))
     (emitted_methods ctx);
   let main_f = Hashtbl.find ctx.funcs "main" in
   (match sty_of_ty ctx main_f.ret_ty with

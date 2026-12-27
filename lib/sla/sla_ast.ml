@@ -460,6 +460,31 @@ type param = { pname : string; pty : ty; pborrow : bool; pref : bool }
    aggregates, a slot pointer for scalars) and reads/writes
    through it without consuming the place. *)
 
+(* Method receiver kind (slabob P0-C): plain [self] copies
+   ([Self_copy], the historic SLA form), [&self] / [&mut self]
+   borrow the receiver home like a [pref] parameter
+   ([Self_ref] / [Self_mut]); the receiver is not in
+   [params], [self_param] materialises it where a full
+   signature is built.  [&mut] return stays frozen: this is
+   parameter position only. *)
+type self_kind = No_self | Self_copy | Self_ref | Self_mut
+
+let self_param kind ty =
+  match kind with
+  | No_self -> None
+  | Self_copy ->
+      Some { pname = "self"; pty = ty; pborrow = false; pref = false }
+  | Self_ref ->
+      Some { pname = "self"; pty = Ref_ty ty; pborrow = false; pref = true }
+  | Self_mut ->
+      Some
+        { pname = "self"; pty = Mut_ref_ty ty; pborrow = false; pref = true }
+
+let with_self_param kind ty params =
+  match self_param kind ty with
+  | Some p -> p :: params
+  | None -> params
+
 type func_decl = {
   fname : string;
   ftparams : string list;
@@ -569,7 +594,7 @@ type impl_decl = {
          target (BI); empty for plain impls.  Monomorphization
          instantiates the target and rewrites [itype] to the
          mangled instantiation name with [itype_args = []]. *)
-  imethods : (func_decl * bool) list;
+  imethods : (func_decl * self_kind) list;
       (* method declaration and whether it takes a [self]
          receiver; the receiver is not in [params] *)
   ispan : Sla_error.span;
