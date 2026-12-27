@@ -3316,6 +3316,9 @@ let strip_density_reexec argv =
     set "SA_ALLOC_DIE" "1";
     set "SA_MEMCPY_CALL" "1";
     set "SA_FUNCTION_SECTIONS" "1";
+    (* release tier inlines mid-size leaf helpers (swap-class,
+       body <= 32) that the default compile budget skips *)
+    set "SA_INLINE_MAX_BODY" "32";
     if not (List.mem "--object" argv || List.mem "--runtime" argv
             || List.mem "--link=dynamic" argv) then
       set "SA_XMM15_ZERO" "1";

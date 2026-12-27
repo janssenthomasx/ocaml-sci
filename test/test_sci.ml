@@ -22999,6 +22999,51 @@ let test_sdiv_wrap () =
        (Printf.sprintf "code=%d out=[%s]" code out)
    with e -> report "sdiv-wrap asm" false (Printexc.to_string e))
 
+
+let test_mem2reg () =
+  (* Scalar stack_alloc slot promotion + scaled-index fusion:
+     loop-carried s/i slots become pinned variables, array
+     access becomes [base+idx*8]; an escaping slot (address
+     passed to a callee) must stay in memory. *)
+  let src =
+    prog
+      ("@poke(p: ptr) -> i64:\nL_ENTRY:\n    v = load p+0 as i64\n    v2 = add v, 1\n    store p+0, v2 as i64\n    return v2\n"
+       ^ "@ffi_wrapper main() -> i32:\nL_ENTRY:\n    arr = alloc 8192\n    s_slot = stack_alloc 8\n    i_slot = stack_alloc 8\n    e_slot = stack_alloc 8\n    store s_slot+0, 0 as i64\n    store i_slot+0, 0 as i64\n    store e_slot+0, 41 as i64\n    r = call @poke(e_slot)\n    jmp L_COND\nL_COND:\n    i = load i_slot+0 as i64\n    c = slt i, 1000\n    br c -> L_BODY, L_END\nL_BODY:\n    off = mul i, 8\n    p = ptr_add arr, off\n    store p+0, i as i64\n    s = load s_slot+0 as i64\n    s2 = add s, i\n    store s_slot+0, s2 as i64\n    i2 = add i, 1\n    store i_slot+0, i2 as i64\n    !off\n    !p\n    !s\n    !s2\n    !i2\n    !i\n    !c\n    jmp L_COND\nL_END:\n    s = load s_slot+0 as i64\n    e = load e_slot+0 as i64\n    ok1 = eq s, 499500\n    ok2 = eq e, 42\n    ok3 = eq r, 42\n    off2 = mul 999, 8\n    p2 = ptr_add arr, off2\n    last = load p2+0 as i64\n    ok4 = eq last, 999\n    ok = and ok1, ok2\n    ok = and ok, ok3\n    ok = and ok, ok4\n    !arr\n    !s_slot\n    !i_slot\n    !e_slot\n    !r\n    !i\n    !c\n    !s\n    !e\n    !ok1\n    !ok2\n    !ok3\n    !off2\n    !p2\n    !last\n    !ok4\n    br ok -> L_Y, L_N\nL_Y:\n    !ok\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    !ok\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n")
+  in
+  expect_run "mem2reg interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_NO_INLINE" "1";
+     let asm = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "mem2reg index fusion asm text"
+       (Util.contains asm "*8]")
+       "scaled-index memory operand not emitted";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_m2r_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "m2r.s" in
+     let opath = Filename.concat dir "m2r.o" in
+     let bpath = Filename.concat dir "m2r" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "mem2reg asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "mem2reg asm" false (Printexc.to_string e))
+
 let test_exn_check () =
   let src =
     prog
@@ -34300,7 +34345,8 @@ let test_peephole () =
      let has sub = Util.contains seg sub in
      report "peephole cmp+br fusion asm text"
        (has "cmp rax, 1000" && has "jl .Lmain_L_LOOP"
-        && has "lea rax, [rax + rax*2]" && has "add rax, 7"
+        && (has "lea rax, [rax + rax*2]"
+            || (has "imul r12, 3" && has "add r12, 7"))
         && not (has "setl") && not (has "test rax, rax"))
        "fusion/imm folding missing";
      let dir =
@@ -36330,7 +36376,8 @@ let test_constprop_asm () =
      ignore (Compile.verify m);
      let asm = Emit_asm.emit_asm m in
      report "constprop imm operands"
-       (Util.contains asm "and rax, 1023"
+       ((Util.contains asm "and rax, 1023"
+         || Util.contains asm "and r12, 1023")
         && Util.contains asm "cmp rax, 10000000")
        "entry constants not propagated as immediates";
      Unix.putenv "SA_NO_CONSTPROP" "1";
@@ -39487,6 +39534,7 @@ let () =
   test_word_copy ();
   test_sdiv_wrap ();
   test_exn_check ();
+  test_mem2reg ();
   test_exn_tick_real_shape ();
   test_bool_tag ();
   test_alloc_free_slim ();

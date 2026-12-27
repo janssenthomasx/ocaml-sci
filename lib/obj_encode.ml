@@ -954,6 +954,21 @@ let encode_inst st mnem prefix ops =
              ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
              ~opcode:(pack2 (0x0f) (0xaf)) ~rm:src ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex d)
+       | [ Reg d; Imm v ] when not (is_xmm d) ->
+           (* two-operand imul r64, imm (pin-direct mul) *)
+           if fits_i8 v then
+             emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
+               ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
+               ~opcode:(pack1 (0x6b)) ~rm:(Reg d) ~imm_n:1 ~imm_v:v
+               ~force_rex:(reg_needs_rex d)
+           else begin
+             check_imm_sext d.rwidth v;
+             emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
+               ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
+               ~opcode:(pack1 (0x69)) ~rm:(Reg d)
+               ~imm_n:(min 4 (d.rwidth / 8)) ~imm_v:v
+               ~force_rex:(reg_needs_rex d)
+           end
        | [ Reg d; (Reg _ | Mem _) as src; Imm v ] when not (is_xmm d) ->
            (match src with Mem m -> check_mem_width m d.rwidth | _ -> ());
            if fits_i8 v then
