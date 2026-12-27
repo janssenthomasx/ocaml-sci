@@ -12,11 +12,43 @@ let compile_to_sa ?filename
      expand_source materializes them.  A wasm32 compile never
      touches the native-keyed defcache. *)
   let src = Sla_decl_target.materialize decl_target src in
+  (* Slabob R5-B: a [.rt] file is Rattle source fed
+     unchanged; [@rattle_compat;] is implied (prepended on
+     the first line so line numbers hold).  Rattle sources
+     bypass the definition cache: whole-program module
+     files are dependencies the cache key does not cover. *)
+  let is_rt =
+    match filename with
+    | Some f -> Filename.check_suffix f ".rt"
+    | None -> false
+  in
+  let src =
+    if
+      is_rt
+      && not
+           (let needle = "@rattle_compat" in
+            let n = String.length src and m = String.length needle in
+            let rec go i =
+              i + m <= n && (String.sub src i m = needle || go (i + 1))
+            in
+            go 0)
+    then "@rattle_compat; " ^ src
+    else src
+  in
+  let rattle =
+    is_rt
+    || (let needle = "@rattle_compat" in
+        let n = String.length src and m = String.length needle in
+        let rec go i =
+          i + m <= n && (String.sub src i m = needle || go (i + 1))
+        in
+        go 0)
+  in
   let whole () =
     let prog =
       match filename with
       | Some f when f <> "<sla>" && f <> "<test>" ->
-          Sla_import.expand_source ~decl_target
+          Sla_import.expand_source ~decl_target ~filename:f
             ~dir:(Filename.dirname f) src
       | _ ->
           (* In-memory source: still expand imports so modelled
@@ -47,6 +79,7 @@ let compile_to_sa ?filename
   | Some f
     when f <> "<sla>" && f <> "<test>"
          && decl_target = Sla_decl_target.Native
+         && (not rattle)
          && Sla_def_cache.enabled_of_env () ->
       if Sla_def_cache.has_import src then
         fst

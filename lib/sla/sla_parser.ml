@@ -646,6 +646,20 @@ and parse_ty_primary ?(sugar_ok = true) st =
         | _ :: "fmt" :: _ -> true
         | _ -> false
       in
+      (* slabob R5-B: a qualified type path in rattle mode
+         keeps its module path encoded in the type name
+         ([crate::text::Words]); the whole-program module
+         resolver (Sla_rattle_mod) rewrites it to the
+         mangled declaration name before lowering.  [std::]
+         paths keep the last-segment reading the std surface
+         expects, and plain SLA is unchanged. *)
+      let qname =
+        if
+          st.rattle_compat && List.length path > 1
+          && List.hd path <> "std"
+        then String.concat "::" path
+        else name
+      in
       if name = "MaybeNan"
          && not (Hashtbl.mem st.struct_names name)
          && not (Hashtbl.mem st.enum_names name)
@@ -703,13 +717,13 @@ and parse_ty_primary ?(sugar_ok = true) st =
                     let args = parse_ty_args ~sugar_ok st in
                     expect_gt st
                       (Printf.sprintf "%s type arguments" name);
-                    Generic_ty (name, args)
+                    Generic_ty (qname, args)
                   end else
                     unsupported st
                       (Printf.sprintf "generic types (%s<...>)" name)
               | _ ->
-                  if Hashtbl.mem st.struct_names name then Struct_ty name
-                  else if Hashtbl.mem st.enum_names name then Enum_ty name
+                  if Hashtbl.mem st.struct_names name then Struct_ty qname
+                  else if Hashtbl.mem st.enum_names name then Enum_ty qname
                   else if
                     (* slabob P0-G: cross-module type imported
                        by glob ([use crate::mesh::*;] then
@@ -717,7 +731,7 @@ and parse_ty_primary ?(sugar_ok = true) st =
                        type in rattle compat mode only. *)
                     st.rattle_compat && String.length name > 0
                     && name.[0] >= 'A' && name.[0] <= 'Z'
-                  then Struct_ty name
+                  then Struct_ty qname
                   else if name = "Option" || name = "Result" then
                     err st
                       (Printf.sprintf
@@ -1804,6 +1818,39 @@ and parse_primary st =
                | _ -> !member
              in
              (match kind st with
+              | Sla_lexer.Symbol Sla_lexer.L_brace
+                when st.rattle_compat
+                     && (let peek off =
+                           st.toks.(
+                             min (st.pos + off)
+                               (Array.length st.toks - 1))
+                             .Sla_lexer.kind
+                         in
+                         match (peek 1, peek 2) with
+                         | Sla_lexer.Symbol Sla_lexer.R_brace, _ -> true
+                         | Sla_lexer.Symbol Sla_lexer.Ellipsis, _ -> true
+                         | Sla_lexer.Ident _,
+                           Sla_lexer.Symbol
+                             ( Sla_lexer.Colon | Sla_lexer.Comma
+                             | Sla_lexer.R_brace ) ->
+                             true
+                         | _ -> false) ->
+                  (* slabob R5-B: qualified struct literal
+                     [crate::mesh::Mesh { .. }] (or a struct
+                     variant [crate::lang::Value::Rig { .. }],
+                     which the module resolver reclassifies);
+                     the full path rides encoded in the
+                     struct name.  The field-init lookahead
+                     keeps a following block (after an
+                     associated const in a condition) from
+                     being swallowed. *)
+                  let (fields, update) =
+                    parse_field_inits st ~allow_update:true
+                  in
+                  { edesc =
+                      Struct_lit
+                        (!qualifier ^ "::" ^ member, fields, update);
+                    espan = sp }
               | Sla_lexer.Symbol Sla_lexer.L_paren ->
                   advance st;
                   let args = parse_args st in
@@ -2350,8 +2397,20 @@ and parse_pattern st =
            { pdesc = PGenericEnum (name, targs, variant, bindings);
              pspan = sp }
        | Sla_lexer.Symbol Sla_lexer.Double_colon ->
-           advance st;
-           let variant = expect_ident st "a variant name" in
+           (* slabob R5-B: a qualified variant pattern
+              [crate::lang::Value::Rig(a)] keeps the enum
+              path encoded in the enum name for the
+              whole-program module resolver. *)
+           let segs = ref [ name ] in
+           while accept_sym st Sla_lexer.Double_colon do
+             segs := expect_ident st "a variant name" :: !segs
+           done;
+           let segs = List.rev !segs in
+           let (name, variant) =
+             match List.rev segs with
+             | v :: rest -> (String.concat "::" (List.rev rest), v)
+             | [] -> assert false
+           in
            let bindings =
              match kind st with
              | Sla_lexer.Symbol Sla_lexer.L_brace ->
@@ -2566,6 +2625,44 @@ and parse_block st =
         let prefix = parse_using_path st in
         ignore (accept_sym st Sla_lexer.Semicolon);
         stmts := { sdesc = Using_stmt prefix; sspan = sp } :: !stmts;
+        loop ()
+    | Sla_lexer.Symbol Sla_lexer.Hash when st.rattle_compat ->
+        (* slabob R5-B: a statement attribute from a crate
+           macro body (#[allow(unused_imports)] before a
+           local [use] in bob's [cat!]/[words!]/[put!]):
+           recorded and skipped; the following statement
+           parses normally. *)
+        advance st;
+        ignore (accept_sym st Sla_lexer.Bang);
+        expect_sym st Sla_lexer.L_bracket "'[' after '#'";
+        let depth = ref 1 in
+        while !depth > 0 do
+          (match kind st with
+           | Sla_lexer.Eof -> err st "unterminated statement attribute"
+           | Sla_lexer.Symbol Sla_lexer.L_bracket -> incr depth
+           | Sla_lexer.Symbol Sla_lexer.R_bracket -> decr depth
+           | _ -> ());
+          advance st
+        done;
+        loop ()
+    | Sla_lexer.Ident "use" when st.rattle_compat ->
+        (* slabob R5-B: a local [use] (trait-in-scope import
+           in a macro body or function): recorded and
+           skipped; whole-program resolution reads [use]
+           lines from the token stream at file scope. *)
+        let depth = ref 0 in
+        let rec skip () =
+          match kind st with
+          | Sla_lexer.Eof -> err st "unterminated use statement"
+          | Sla_lexer.Symbol Sla_lexer.Semicolon when !depth = 0 ->
+              advance st
+          | Sla_lexer.Symbol Sla_lexer.L_brace ->
+              incr depth; advance st; skip ()
+          | Sla_lexer.Symbol Sla_lexer.R_brace ->
+              decr depth; advance st; skip ()
+          | _ -> advance st; skip ()
+        in
+        skip ();
         loop ()
     | Sla_lexer.Keyword "select" ->
         stmts := parse_select st :: !stmts; loop ()
@@ -3869,11 +3966,18 @@ let accept_assoc_item st =
    segment names the trait in this frontend (modules are
    spliced flat), matching how [use]d names resolve. *)
 let parse_trait_path st =
-  let name = ref (expect_ident st "a trait name") in
+  let segs = ref [ expect_ident st "a trait name" ] in
   while accept_sym st Sla_lexer.Double_colon do
-    name := expect_ident st "a trait path segment"
+    segs := expect_ident st "a trait path segment" :: !segs
   done;
-  !name
+  let segs = List.rev !segs in
+  (* slabob R5-B: in rattle mode keep the full path encoded
+     ([crate::conv::Strict] trait, [crate::mesh::Mesh] impl
+     target) for the whole-program module resolver; plain
+     SLA keeps the last-segment reading. *)
+  if st.rattle_compat && List.length segs > 1 && List.hd segs <> "std"
+  then String.concat "::" segs
+  else List.hd (List.rev segs)
 
 (* slabob P0-E: an associated const in an impl/trait body,
    [[pub] const NAME: Ty = expr;], desugars to a receiverless
@@ -4059,7 +4163,8 @@ let parse_impl_decl st =
        impl head names the module's own trait declaration. *)
     match (st.mod_prefix, trait_name) with
     | Some prefix, Some t
-      when not
+      when (not (String.contains t ':'))
+           && not
              (List.mem t
                 [ "Add"; "Sub"; "Mul"; "Div"; "Rem"; "Neg"; "Not";
                   "AddAssign"; "SubAssign"; "MulAssign"; "DivAssign";
@@ -4726,94 +4831,212 @@ let rec parse_mod_decl st prefix : decl list =
   else begin
   expect_sym st Sla_lexer.L_brace "'{' after module name";
   let decls = ref [] in
+  let peek1 () =
+    st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
+      .Sla_lexer.kind
+  in
+  (* Recorded-skip to the semicolon at bracket depth zero
+     (the [skip_recorded_decl] shape, defined below). *)
+  let skip_to_semi what =
+    let depth = ref 0 in
+    let rec go () =
+      match kind st with
+      | Sla_lexer.Eof -> err st ("unterminated " ^ what ^ " declaration")
+      | Sla_lexer.Symbol Sla_lexer.Semicolon when !depth = 0 ->
+          advance st
+      | Sla_lexer.Symbol
+          (Sla_lexer.L_paren | Sla_lexer.L_brace | Sla_lexer.L_bracket) ->
+          incr depth; advance st; go ()
+      | Sla_lexer.Symbol
+          (Sla_lexer.R_paren | Sla_lexer.R_brace | Sla_lexer.R_bracket) ->
+          decr depth; advance st; go ()
+      | _ -> advance st; go ()
+    in
+    go ()
+  in
+  let starts_with pre str =
+    String.length str >= String.length pre
+    && String.sub str 0 (String.length pre) = pre
+  in
+  let mangle_decl = function
+    | Func f when not f.is_extern ->
+        Func { f with fname = prefix ^ "__" ^ f.fname }
+    | Struct sd -> Struct { sd with sname = prefix ^ "__" ^ sd.sname }
+    | Enum ed -> Enum { ed with ename = prefix ^ "__" ^ ed.ename }
+    | Const cd -> Const { cd with cname = prefix ^ "__" ^ cd.cname }
+    | Macro md -> Macro { md with mname = prefix ^ "__" ^ md.mname }
+    | Impl im ->
+        if
+          starts_with "__BtTrait_" im.itype
+          || starts_with "__SlabobTrait_" im.itype
+          || starts_with "__SlabobBuiltin_" im.itype
+          || String.contains im.itype ':'
+        then Impl im
+        else Impl { im with itype = prefix ^ "__" ^ im.itype }
+    | d -> d
+  in
+  let add ds =
+    decls := List.rev_append (List.map mangle_decl ds) !decls
+  in
   let rec loop () =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
+    | Sla_lexer.Symbol Sla_lexer.Semicolon -> advance st; loop ()
     | Sla_lexer.Keyword "mod" ->
-        decls := List.rev_append (parse_mod_decl st (Some prefix)) !decls;
+        decls :=
+          List.rev_append (parse_mod_decl st (Some prefix)) !decls;
         ignore (accept_sym st Sla_lexer.Semicolon);
         loop ()
-    | Sla_lexer.Keyword "type" ->
-        unsupported st "type aliases inside a module (mod { type ... })"
-    | Sla_lexer.Keyword ("trait" | "impl" | "const")
-    | Sla_lexer.Keyword "pub" ->
-        (* slabob P0-E: a module may hold trait/impl/const
-           declarations (bob's [pub mod cold]); trait names
-           register under the module prefix.  A [pub fn]
-           still takes the function route below. *)
-        let peek1 =
-          st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
-            .Sla_lexer.kind
+    | Sla_lexer.Keyword "pub"
+      when peek1 () = Sla_lexer.Keyword "mod" ->
+        advance st;
+        decls :=
+          List.rev_append (parse_mod_decl st (Some prefix)) !decls;
+        ignore (accept_sym st Sla_lexer.Semicolon);
+        loop ()
+    | Sla_lexer.Ident "use" -> skip_to_semi "use"; loop ()
+    | Sla_lexer.Keyword "pub" when peek1 () = Sla_lexer.Ident "use" ->
+        skip_to_semi "pub use"; loop ()
+    | Sla_lexer.Keyword "type" -> skip_to_semi "type alias"; loop ()
+    | Sla_lexer.Keyword "pub"
+      when peek1 () = Sla_lexer.Keyword "type" ->
+        skip_to_semi "type alias"; loop ()
+    | Sla_lexer.Ident "static" -> skip_to_semi "static"; loop ()
+    | Sla_lexer.Keyword "pub"
+      when peek1 () = Sla_lexer.Ident "static" ->
+        skip_to_semi "static"; loop ()
+    | Sla_lexer.Ident "ghost" ->
+        advance st;
+        expect_sym st Sla_lexer.L_brace "'{' after ghost";
+        let depth = ref 1 in
+        while !depth > 0 do
+          (match kind st with
+           | Sla_lexer.Eof -> err st "unterminated ghost block"
+           | Sla_lexer.Symbol Sla_lexer.L_brace -> incr depth
+           | Sla_lexer.Symbol Sla_lexer.R_brace -> decr depth
+           | _ -> ());
+          advance st
+        done;
+        ignore (accept_sym st Sla_lexer.Semicolon);
+        loop ()
+    | Sla_lexer.Symbol Sla_lexer.Hash ->
+        advance st;
+        ignore (accept_sym st Sla_lexer.Bang);
+        expect_sym st Sla_lexer.L_bracket "'[' after '#'";
+        let aname =
+          match kind st with
+          | Sla_lexer.Ident n | Sla_lexer.Keyword n -> advance st; n
+          | _ -> err st "expected an attribute name after '#['"
         in
-        (match (kind st, peek1) with
-         | Sla_lexer.Keyword "pub", Sla_lexer.Keyword "fn" -> fn_route ()
-         | Sla_lexer.Keyword "pub", Sla_lexer.Keyword "mod" ->
-             advance st;
-             decls :=
-               List.rev_append (parse_mod_decl st (Some prefix))
-                 !decls;
-             ignore (accept_sym st Sla_lexer.Semicolon);
-             loop ()
-         | _ ->
-             ignore (accept_kw st "pub");
+        (match aname with
+         | "derive" ->
              let saved_prefix = st.mod_prefix in
              st.mod_prefix <- Some prefix;
-             (match kind st with
-              | Sla_lexer.Keyword "trait" ->
-                  decls := parse_trait_decl st :: !decls
-              | Sla_lexer.Keyword "impl" ->
-                  decls := parse_impl_decl st :: !decls
-              | Sla_lexer.Keyword "const" ->
-                  let c = parse_const_decl st in
-                  let c =
-                    match c with
-                    | Const cd ->
-                        Const { cd with cname = prefix ^ "__" ^ cd.cname }
-                    | d -> d
-                  in
-                  decls := c :: !decls
-              | _ ->
-                  err st
-                    (Printf.sprintf
-                       "expected a function, trait, impl, const or \
-                        nested module inside module '%s', found %s"
-                       prefix (Sla_lexer.describe (cur st))));
-             st.mod_prefix <- saved_prefix;
-             ignore (accept_sym st Sla_lexer.Semicolon);
-             loop ())
-    | _ -> fn_route ()
-  and fn_route () =
-        let is_pub = accept_kw st "pub" in
-        let is_extern = accept_kw st "extern" in
-        (if is_extern then
-           match kind st with
-           | Sla_lexer.String_lit raw ->
-               advance st;
-               let abi = decode_string st raw in
-               if abi <> "C" && abi <> "C-unwind" then
-                 unsupported st
-                   (Printf.sprintf
-                      "extern \"%s\" ABI (only \"C\" / \"C-unwind\")"
-                      abi)
-           | _ -> ());
-        (* [inline fn] in a module (face1 A2): an optimization
-           hint only, the same function node as plain [fn]. *)
-        ignore (accept_kw st "inline");
-        let is_async = accept_kw st "async" in
-        (match kind st with
-         | Sla_lexer.Keyword "fn" -> ()
-         | _ ->
+             add (parse_derive_decl st);
+             st.mod_prefix <- saved_prefix
+         | "inline" | "cold" | "unconfined" | "total" | "allow"
+         | "global_allocator" | "targets" ->
+             if accept_sym st Sla_lexer.L_paren then begin
+               let depth = ref 1 in
+               while !depth > 0 do
+                 (match kind st with
+                  | Sla_lexer.Eof ->
+                      err st "unterminated attribute arguments"
+                  | Sla_lexer.Symbol Sla_lexer.L_paren -> incr depth
+                  | Sla_lexer.Symbol Sla_lexer.R_paren -> decr depth
+                  | _ -> ());
+                 advance st
+               done
+             end;
+             expect_sym st Sla_lexer.R_bracket "']' after attribute"
+         | other ->
              err st
                (Printf.sprintf
-                  "expected a function declaration inside module \
-                   '%s', found %s (a module holds only functions \
-                   and nested modules)"
-                  prefix (Sla_lexer.describe (cur st))));
-        let f = parse_func ~is_pub st ~is_extern ~is_async () in
-        let f = { f with fname = prefix ^ "__" ^ f.fname } in
-        decls := Func f :: !decls;
-        ignore (accept_sym st Sla_lexer.Semicolon);
+                  "unknown attribute #[%s] is not in the sla subset \
+                   (known: inline/cold/unconfined/total/derive/allow)"
+                  other));
         loop ()
+    | _ -> decl_route ()
+  and decl_route () =
+    let saved_prefix = st.mod_prefix in
+    st.mod_prefix <- Some prefix;
+    let inline_rest is_pub =
+      match kind st with
+      | Sla_lexer.Keyword "fn" ->
+          [ Func (parse_func ~is_pub st ~is_extern:false ()) ]
+      | Sla_lexer.Keyword "async" ->
+          advance st;
+          [ Func
+              (parse_func ~is_pub st ~is_extern:false ~is_async:true
+                 ()) ]
+      | _ ->
+          err st
+            (Printf.sprintf
+               "expected 'fn' after 'inline' inside module '%s', \
+                found %s"
+               prefix (Sla_lexer.describe (cur st)))
+    in
+    let const_route is_pub =
+      (* [pub const fn] / [const fn]: const is a hint here *)
+      if peek1 () = Sla_lexer.Keyword "fn" then begin
+        advance st;
+        [ Func (parse_func ~is_pub st ~is_extern:false ()) ]
+      end else [ parse_const_decl st ]
+    in
+    let ds =
+      match kind st with
+      | Sla_lexer.Keyword "pub" -> (
+          advance st;
+          match kind st with
+          | Sla_lexer.Keyword "fn" ->
+              [ Func (parse_func ~is_pub:true st ~is_extern:false ()) ]
+          | Sla_lexer.Keyword "async" ->
+              advance st;
+              [ Func
+                  (parse_func ~is_pub:true st ~is_extern:false
+                     ~is_async:true ()) ]
+          | Sla_lexer.Keyword "struct" -> [ parse_struct_decl st ]
+          | Sla_lexer.Keyword "enum" -> [ parse_enum_decl st ]
+          | Sla_lexer.Keyword "impl" -> [ parse_impl_decl st ]
+          | Sla_lexer.Keyword "trait" -> [ parse_trait_decl st ]
+          | Sla_lexer.Keyword "const" -> const_route true
+          | Sla_lexer.Keyword "macro" -> [ parse_macro_decl st ]
+          | Sla_lexer.Keyword "extern" -> parse_extern_rest st
+          | Sla_lexer.Keyword "inline" -> advance st; inline_rest true
+          | _ ->
+              err st
+                (Printf.sprintf
+                   "expected a declaration after 'pub' inside \
+                    module '%s', found %s"
+                   prefix (Sla_lexer.describe (cur st))))
+      | Sla_lexer.Keyword "fn" ->
+          [ Func (parse_func st ~is_extern:false ()) ]
+      | Sla_lexer.Keyword "async" ->
+          advance st;
+          [ Func (parse_func st ~is_extern:false ~is_async:true ()) ]
+      | Sla_lexer.Keyword "struct" -> [ parse_struct_decl st ]
+      | Sla_lexer.Keyword "enum" -> [ parse_enum_decl st ]
+      | Sla_lexer.Keyword "impl" -> [ parse_impl_decl st ]
+      | Sla_lexer.Keyword "trait" -> [ parse_trait_decl st ]
+      | Sla_lexer.Keyword "const" -> const_route false
+      | Sla_lexer.Keyword "macro" -> [ parse_macro_decl st ]
+      | Sla_lexer.Keyword "extern" -> parse_extern_rest st
+      | Sla_lexer.Keyword "inline" -> advance st; inline_rest false
+      | Sla_lexer.Keyword "using" ->
+          let sp = span st in
+          advance st;
+          let p = parse_using_path st in
+          [ Using (p, sp) ]
+      | _ ->
+          err st
+            (Printf.sprintf
+               "expected a declaration inside module '%s', found %s"
+               prefix (Sla_lexer.describe (cur st)))
+    in
+    st.mod_prefix <- saved_prefix;
+    add ds;
+    ignore (accept_sym st Sla_lexer.Semicolon);
+    loop ()
   in
   loop ();
   ignore (accept_sym st Sla_lexer.Semicolon);

@@ -2266,6 +2266,8 @@ let build_stem path =
   let base = Filename.basename path in
   if Util.ends_with base ".sla" then
     String.sub base 0 (String.length base - 4)
+  else if Util.ends_with base ".rt" then
+    String.sub base 0 (String.length base - 3)
   else base
 
 (* Manifest: config.toml is the canonical project file
@@ -2549,11 +2551,15 @@ let do_build opts flags pos =
     | [ p ] when not (Util.ends_with p ".sla")
                  && Sys.file_exists (p ^ ".sla") ->
         ([ p ^ ".sla" ], Filename.concat (Sys.getcwd ()) (build_stem p))
-    | [ p ] when Sys.file_exists p && Util.ends_with p ".sla" ->
+    | [ p ]
+      when Sys.file_exists p
+           && (Util.ends_with p ".sla" || Util.ends_with p ".rt") ->
+        (* slabob R5-B: a Rattle crate root [.rt] builds as a
+           whole program through the module loader *)
         ([ p ], Filename.concat (Sys.getcwd ()) (build_stem p))
     | [ p ] ->
         Printf.eprintf
-          "error: build: '%s' is not a .sla file or project directory\n%!" p;
+          "error: build: '%s' is not a .sla/.rt file or project directory\n%!" p;
         exit 2
     | files ->
         List.iter

@@ -9526,7 +9526,77 @@ let test_slabob_rattle () =
      loop { i = i + 1; if i < 2 { continue } break }; \
      let s = if i == 2 { 0 } else { continue }; \
      return (p.x + p.y + c.go() + f(0) + i as u64 + s) as i32 - 2; }"
-    42
+    42;
+  (* slabob R5-B: whole-program module loading over a real
+     temp crate: [mod name;] file loading (sibling and
+     stem-directory submodule), root [macro_rules!] visible
+     in modules, [use] alias/glob/self, [crate::] paths,
+     qualified struct literal, inline [mod] with [super::],
+     and same-named functions in different modules. *)
+  let root =
+    let f = Filename.temp_file "slabob_r5b" "" in
+    Sys.remove f;
+    Unix.mkdir f 0o755;
+    f
+  in
+  let write path text =
+    let oc = open_out_bin path in
+    output_string oc text;
+    close_out oc
+  in
+  Unix.mkdir (Filename.concat root "util") 0o755;
+  write (Filename.concat root "main.rt")
+    "macro_rules! twice { ($e:expr) => {{ let v = $e; v + v }}; }\n\
+     mod util;\nmod shapes;\nmod cli;\n\
+     fn main() -> i32 { return cli::run(); }\n";
+  write (Filename.concat root "cli.rt")
+    "use crate::util::{self, helper};\n\
+     use crate::shapes::*;\n\
+     use crate::util::inner::bonus;\n\
+     pub fn run() -> i32 {\n\
+     let p = crate::shapes::Point { x: 10, y: 5 };\n\
+     let q = Point { x: 1, y: 2 };\n\
+     let s = Shape::Dot(p.x + q.x);\n\
+     let base = match s { Shape::Dot(v) => v, Shape::Empty => 0 };\n\
+     let r = Point { x: 2, y: 3 };\n\
+     return twice!(base) + util::twice_it(3) + helper::assist()\
+     + bonus() + area(&r); }\n";
+  write (Filename.concat root "util.rt")
+    "pub mod helper;\n\
+     pub fn twice_it(v: i32) -> i32 { return v * 2; }\n\
+     fn area(v: i32) -> i32 { return v + 100; }\n\
+     pub mod inner {\n\
+     pub fn bonus() -> i32 { return super::twice_it(1) + 1; } }\n";
+  write
+    (Filename.concat (Filename.concat root "util") "helper.rt")
+    "pub fn assist() -> i32 { return 4; }\n\
+     fn area(v: i32) -> i32 { return v + 200; }\n";
+  write (Filename.concat root "shapes.rt")
+    "pub struct Point { pub x: i32, pub y: i32 }\n\
+     pub enum Shape { Dot(i32), Empty }\n\
+     pub fn area(p: &Point) -> i32 { return p.x * p.y; }\n";
+  let main_rt = Filename.concat root "main.rt" in
+  let src =
+    let ic = open_in_bin main_rt in
+    let text = really_input_string ic (in_channel_length ic) in
+    close_in ic;
+    text
+  in
+  (try
+     let m = Sla_frontend.compile_and_verify ~filename:main_rt src in
+     let code =
+       Interp.run_module m ~argv:[ main_rt ] ~gas_limit:None
+         ~stdout:(fun _ -> ()) ~stderr:(fun _ -> ())
+     in
+     report "slabob r5b whole-program modules exit41" (code = 41)
+       (Printf.sprintf "exit code %d, expected 41" code)
+   with
+   | Sla_error.Error (span, msg) ->
+       report "slabob r5b whole-program modules exit41" false
+         (Sla_error.format ~filename:main_rt (span, msg))
+   | Trap.Trap_exn r ->
+       report "slabob r5b whole-program modules exit41" false
+         ("SA referee trap " ^ Trap.name r.Trap.trap))
 
 
 let () =

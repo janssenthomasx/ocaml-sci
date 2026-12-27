@@ -12949,7 +12949,7 @@ let lookup_modelled_sla path =
    surface of every file reached; phase two parses each file
    seeded with that surface and splices declarations in at
    each import point, each canonical path merged once. *)
-let expand_source ?(decl_target = Sla_decl_target.Native) ~dir src
+let expand_source_import ?(decl_target = Sla_decl_target.Native) ~dir src
     : program =
   (* Target-conditional declarations materialize per file,
      root and every disk import alike, before tokenizing
@@ -13195,3 +13195,18 @@ let expand_source ?(decl_target = Sla_decl_target.Native) ~dir src
   in
   let root = Sla_parser.parse_program ~seed root_toks in
   { decls = expand_decls ~dir ~is_root:true root.decls }
+
+(* Slabob R5-B: a Rattle crate root ([mod name;] with module
+   files on disk) expands through the whole-program module
+   loader; everything else keeps the [@import] expansion
+   above byte-for-byte. *)
+let expand_source ?(decl_target = Sla_decl_target.Native) ?filename ~dir
+    src : program =
+  let rattle =
+    if decl_target = Sla_decl_target.Native then
+      Sla_rattle_mod.expand ~dir ~filename src
+    else None
+  in
+  match rattle with
+  | Some prog -> prog
+  | None -> expand_source_import ~decl_target ~dir src
