@@ -9269,13 +9269,19 @@ let test_slabob_rattle () =
      fn main() -> i32 { let b = Bag { xs: [40, 1, 1] }; \
      return b.get(0) + b.get(1) + b.get(2); }"
     42;
-  expect_sla_error "slabob generic trait ref return recorded blocker"
-    "pub trait At<T> { fn at(&self, i: usize) -> &T; } \
+  expect_run "slabob generic trait ref return borrow exit42"
+    "@rattle_compat; \
+     pub trait At<T> { fn at(&self, i: usize) -> &T; } \
      struct Bag { xs: [i32; 3] } \
      impl At<i32> for Bag { \
        fn at(&self, i: usize) -> &i32 { return &self.xs[i]; } } \
+     fn main() -> i32 { let b = Bag { xs: [40, 1, 1] }; \
+     return *b.at(0) + *b.at(1) + *b.at(2); }"
+    42;
+  expect_sla_error "slabob ref return local borrow rejected"
+    "@rattle_compat; fn bad() -> &i64 { let x = 42; return &x; } \
      fn main() -> i32 { return 0; }"
-    "&T return values are not in the sla subset yet";
+    "does not provably borrow";
   expect_sla_error "slabob generic trait mut ref return frozen"
     "pub trait AtMut<T> { fn at_mut(&mut self, i: usize) -> &mut T; } \
      struct Bag { xs: [i32; 3] } \
@@ -9283,13 +9289,17 @@ let test_slabob_rattle () =
        fn at_mut(&self, i: usize) -> &mut i32 { return &mut self.xs[i]; } } \
      fn main() -> i32 { return 0; }"
     "&mut return values are frozen";
-  expect_sla_error "slabob generic trait impl Vec recorded blocker"
-    "pub trait Span<T> { fn span(&self, lo: usize, hi: usize) -> &[T]; } \
+  expect_run "slabob generic trait impl Vec span alias exit42"
+    "@rattle_compat; \
+     pub trait Span<T> { fn span(&self, lo: usize, hi: usize) -> &[T]; } \
      impl<T> Span<T> for Vec<T> { \
        fn span(&self, lo: usize, hi: usize) -> &[T] { \
-         return self[lo..hi]; } } \
-     fn main() -> i32 { return 0; }"
-    "generic trait impl 'Span' for a builtin target";
+         match self.get(lo..hi) { Some(x) => x, \
+           None => panic!(\"oob\") } } } \
+     fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
+     v.push(1); v.push(2); v.push(3); let s = v.span(0, 3); \
+     v[0] = 40; return (s[0] + s[1]) as i32; }"
+    42;
   expect_sla_error "slabob generic trait impl undeclared rejected"
     "struct Bag { xs: [i32; 3] } \
      impl At<i32> for Bag { \
@@ -9321,6 +9331,80 @@ let test_slabob_rattle () =
     42;
   expect_run "slabob get_mut match and let else get exit42"
     "fn main() -> i32 { let mut v: Vec<usize> = Vec::new(); v.push(41); match v.get_mut(0) { Some(at) => { *at = *at + 1; } None => { return 0; } } let Some(x) = v.get(0) else { return 0; }; return (*x) as i32; }"
+    42;
+  (* slabob P0-E: trait receivers, builtin-target trait
+     dispatch, std surface. *)
+  expect_run "slabob trait mut self writeback exit42"
+    "@rattle_compat; \
+     trait Counter { fn inc(&mut self); fn get(&self) -> i64; } \
+     struct C { n: i64 } \
+     impl Counter for C { \
+       fn inc(&mut self) { self.n = self.n + 1; } \
+       fn get(&self) -> i64 { return self.n; } } \
+     fn main() -> i32 { let mut c = C { n: 40 }; c.inc(); \
+     c.inc(); return c.get() as i32; }"
+    42;
+  expect_run "slabob builtin trait At Vec slice array strspan exit42"
+    "@rattle_compat; \
+     pub trait At<T> { fn at(&self, i: usize) -> &T; } \
+     pub trait StrSpan { fn span(&self, lo: usize, hi: usize) -> &str; } \
+     impl<T> At<T> for Vec<T> { \
+       fn at(&self, i: usize) -> &T { \
+         match self.get(i) { Some(x) => x, None => panic!(\"oob\") } } } \
+     impl<'a, T> At<T> for &'a [T] { \
+       fn at(&self, i: usize) -> &T { \
+         match self.get(i) { Some(x) => x, None => panic!(\"oob\") } } } \
+     impl<T, const N: usize> At<T> for [T; N] { \
+       fn at(&self, i: usize) -> &T { \
+         match self.get(i) { Some(x) => x, None => panic!(\"oob\") } } } \
+     impl<'a> StrSpan for &'a str { \
+       fn span(&self, lo: usize, hi: usize) -> &str { \
+         match self.get(lo..hi) { Some(x) => x, \
+           None => panic!(\"oob\") } } } \
+     fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
+     v.push(10); v.push(20); v.push(12); \
+     let arr: [i64; 3] = [1, 2, 39]; \
+     let t = \"hello\".span(1, 4); \
+     return (*v.at(2) + *arr.at(2) + t.len() as i64 - 12) as i32; }"
+    42;
+  expect_sla_error "slabob builtin trait mut ref return call frozen"
+    "@rattle_compat; \
+     pub trait AtMut<T> { fn at_mut(&mut self, i: usize) -> &mut T; } \
+     impl<T> AtMut<T> for Vec<T> { \
+       fn at_mut(&mut self, i: usize) -> &mut T { \
+         match self.get_mut(i) { Some(x) => x, \
+           None => panic!(\"oob\") } } } \
+     fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
+     v.push(1); *v.at_mut(0) = 42; return v[0] as i32; }"
+    "&mut return values are frozen";
+  expect_run "slabob get range and get value option exit42"
+    "@rattle_compat; \
+     fn main() -> i32 { let mut v: Vec<i64> = Vec::new(); \
+     v.push(10); v.push(20); v.push(12); \
+     let o = v.get(1); \
+     let a = match o { Some(x) => *x, None => 0 }; \
+     let b = v.get(9).copied().unwrap_or(7); \
+     let c = match v.get(1..3) { Some(s) => s[0] + s[1], \
+       None => 0 }; \
+     let d = match v.get(2..9) { Some(s) => s.len() as i64, \
+       None => 5 }; \
+     return (a + b + c + d - 22) as i32; }"
+    42;
+  expect_run "slabob maybenan assoc const operator exit42"
+    "@rattle_compat; use std::num::MaybeNan; \
+     pub struct Real(pub f64); \
+     fn wide(x: f64) -> MaybeNan<f64> { return MaybeNan::new(x); } \
+     fn narrow(x: MaybeNan<f64>) -> f64 { \
+       return f64::from_bits(x.to_bits()); } \
+     impl std::ops::Add for Real { type Output = Real; \
+       fn add(self, other: Real) -> Real { \
+         return Real(narrow(wide(self.0) + wide(other.0))); } } \
+     impl Real { pub const ZERO: Real = Real(0.0); \
+       pub const ONE: Real = Real(1.0); } \
+     fn main() -> i32 { let a = Real::ZERO + Real::ONE; \
+     let nan = 0.0 / 0.0; \
+     if !nan.is_nan() { return 1; }; \
+     return (a.0 as i32) + 41; }"
     42;
   expect_run "slabob mut params exit42"
     "fn f(mut a: u64, mut b: Vec<u64>) -> u64 { a = a + 1; b.push(a); return b[0]; } fn main() -> i32 { let v: Vec<u64> = Vec::new(); return f(41, v) as i32; }"

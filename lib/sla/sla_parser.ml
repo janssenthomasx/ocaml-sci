@@ -73,6 +73,11 @@ type state = {
   (* slabob P0-B: while parsing a [for] range's low bound,
      [..] belongs to the for-header, not a range value *)
   mutable no_range_expr : bool;
+  (* slabob P0-E: enclosing [mod] prefix while parsing a
+     module body, so trait declarations/impls inside the
+     module register under [prefix__Trait] instead of
+     colliding with a same-named outer trait *)
+  mutable mod_prefix : string option;
 }
 
 let cur st = st.toks.(st.pos)
@@ -549,31 +554,119 @@ and parse_ty_primary ?(sugar_ok = true) st =
            err st
              "bare 'Vec' without an element type is not in the \
               sla unit 8 subset (write Vec<T>)")
+  | Sla_lexer.Ident "MaybeNan"
+    when not (Hashtbl.mem st.struct_names "MaybeNan")
+         && not (Hashtbl.mem st.enum_names "MaybeNan") ->
+      (* slabob P0-E: std [MaybeNan<f64>] is modelled as the
+         plain [f64] it wraps: SLA float arithmetic is already
+         IEEE (no NaN proof goal), so the wrapper is the
+         identity representation.  [MaybeNan::new] /
+         [.to_bits()] / [f64::from_bits] lower in sla_lower. *)
+      advance st;
+      (match kind st with
+       | Sla_lexer.Symbol Sla_lexer.Less_than ->
+           advance st;
+           let elem = parse_ty ~sugar_ok st in
+           expect_gt st "MaybeNan element type";
+           (match elem with
+            | Prim (Sa_types.F64 | Sa_types.F32) -> elem
+            | _ ->
+                err st
+                  "MaybeNan<T> is only modelled for T = f64/f32 \
+                   in the slabob subset")
+       | _ ->
+           err st
+             "bare 'MaybeNan' without an element type is not in \
+              the slabob subset (write MaybeNan<f64>)")
   | Sla_lexer.Ident name ->
       advance st;
-      (* slabob P0-D: associated projection [Real::Output] /
-         [T::Output] / [u8::Output] (minimal subset, encoded
-         like [Self::Output] and resolved by target +
-         associated name in the lowering pre-rewrite; a
-         generic [T::Output] stays a loud unbound projection
-         in monomorphization).  Module paths ([std::fmt])
-         keep the historic undeclared-type error below. *)
-      if
-        (match kind st with
-         | Sla_lexer.Symbol Sla_lexer.Double_colon -> true
-         | _ -> false)
-        && (List.mem name st.tparams
-            || Hashtbl.mem st.struct_names name
-            || Hashtbl.mem st.enum_names name
-            || prim_of_name name <> None)
+      (* slabob P0-D+P0-E: associated projection
+         [Real::Output] / [T::Output] / [u8::Output] (encoded
+         like [Self::Output], resolved by target + associated
+         name in the lowering pre-rewrite) when the first
+         segment is a declared type / type parameter /
+         primitive and the second is not itself a declared
+         type; otherwise a path type [a::b::Name] resolves by
+         its last segment (modules splice flat), so
+         [std::num::MaybeNan<f64>] and [crate::Real] read as
+         the named type. *)
+      let assoc_proj =
+        match kind st with
+        | Sla_lexer.Symbol Sla_lexer.Double_colon -> (
+            let peek off =
+              st.toks.(
+                min (st.pos + off) (Array.length st.toks - 1))
+                .Sla_lexer.kind
+            in
+            match peek 1 with
+            | Sla_lexer.Ident seg
+              when (List.mem name st.tparams
+                    || Hashtbl.mem st.struct_names name
+                    || Hashtbl.mem st.enum_names name
+                    || prim_of_name name <> None)
+                   && not (Hashtbl.mem st.struct_names seg)
+                   && not (Hashtbl.mem st.enum_names seg)
+                   && prim_of_name seg = None
+                   && not (List.mem seg st.tparams)
+                   && peek 2 <> Sla_lexer.Symbol Sla_lexer.Double_colon ->
+                Some seg
+            | _ -> None)
+        | _ -> None
+      in
+      (match assoc_proj with
+       | Some seg ->
+           advance st;
+           advance st;
+           Ty_var
+             ((match prim_of_name name with
+               | Some t -> Sa_types.prim_type_name t
+               | None -> name)
+              ^ "::" ^ seg)
+       | None ->
+      let (name, path) =
+        let segs = ref [ name ] in
+        while accept_sym st Sla_lexer.Double_colon do
+          segs := expect_ident st "a type path segment" :: !segs
+        done;
+        (List.hd !segs, List.rev !segs)
+      in
+      let is_fmt_path =
+        match List.rev path with
+        | _ :: "fmt" :: _ -> true
+        | _ -> false
+      in
+      if name = "MaybeNan"
+         && not (Hashtbl.mem st.struct_names name)
+         && not (Hashtbl.mem st.enum_names name)
       then begin
-        advance st;
-        Ty_var
-          ((match prim_of_name name with
-            | Some t -> Sa_types.prim_type_name t
-            | None -> name)
-           ^ "::" ^ expect_ident st "an associated type name")
-      end else
+        expect_sym st Sla_lexer.Less_than "'<' after MaybeNan";
+        let elem = parse_ty ~sugar_ok st in
+        expect_gt st "MaybeNan element type";
+        match elem with
+        | Prim (Sa_types.F64 | Sa_types.F32) -> elem
+        | _ ->
+            err st
+              "MaybeNan<T> is only modelled for T = f64/f32 in \
+               the slabob subset"
+      end else if name = "Vec" || name = "VecDeque" then begin
+        expect_sym st Sla_lexer.Less_than "'<' after Vec";
+        let elem = parse_ty ~sugar_ok st in
+        expect_gt st "Vec element type";
+        Vec_ty elem
+      end else if is_fmt_path && name = "Formatter"
+                  && not (Hashtbl.mem st.struct_names name)
+      then
+        (* slabob P0-E: std [fmt::Formatter] is an opaque
+           handle (Prim Ptr); Display/Debug fmt lower to a
+           sink stub in sla_lower -- formatting output is
+           NOT modelled, only the compile/run surface *)
+        Prim Sa_types.Ptr
+      else if is_fmt_path && (name = "Result" || name = "Error")
+              && not (Hashtbl.mem st.struct_names name)
+              && not (Hashtbl.mem st.enum_names name)
+      then Prim Sa_types.I32
+      else if name = "Self" then Struct_ty "Self"
+      else
       (match prim_of_name name with
        | Some _ when name = "ptr" -> Raw_ptr
        | Some t -> Prim t
@@ -612,7 +705,7 @@ and parse_ty_primary ?(sugar_ok = true) st =
                           fixed arrays, Vec<T>, Option<T>, generic \
                           struct applications, and declared \
                           struct/enum types)"
-                         name)))
+                         name))))
 
   | Sla_lexer.Symbol Sla_lexer.L_bracket ->
       advance st;
@@ -688,6 +781,13 @@ and parse_ty_primary ?(sugar_ok = true) st =
                   "']' after slice owner"
             | _ -> ());
            Slice_ty elem)
+       | Sla_lexer.Ident ("str" | "String" | "string") ->
+           (* slabob P0-E: [&str] is the string (ptr, len) pair
+              value itself in this frontend, like a [string]
+              parameter/return; the borrow is read-only by
+              construction (no write surface on the pair). *)
+           advance st;
+           Prim Sa_types.Ptr
        | _ -> Ref_ty (parse_ty ~sugar_ok st))
   | _ ->
       err st
@@ -1629,6 +1729,32 @@ and parse_primary st =
                  { edesc = Enum_lit (name, member, fields); espan = sp }
              | _ -> { edesc = Enum_lit (name, member, []); espan = sp }
            end else begin
+             (* slabob P0-E: a longer path [a::b::member] keeps
+                [a::b] as the qualifier (so [super::At::at] and
+                [std::num::MaybeNan::new] stay distinguishable);
+                no parens is an associated const use
+                ([Real::ZERO]). *)
+             let qualifier = ref name in
+             let member = ref member in
+             let rec path () =
+               match kind st with
+               | Sla_lexer.Symbol Sla_lexer.Double_colon ->
+                   let peek1 =
+                     st.toks.(
+                       min (st.pos + 1) (Array.length st.toks - 1))
+                       .Sla_lexer.kind
+                   in
+                   (match peek1 with
+                    | Sla_lexer.Ident seg ->
+                        advance st;
+                        advance st;
+                        qualifier := !qualifier ^ "::" ^ !member;
+                        member := seg;
+                        path ()
+                    | _ -> ())
+               | _ -> ()
+             in
+             path ();
              let member =
                match kind st with
                | Sla_lexer.Symbol Sla_lexer.Double_colon ->
@@ -1640,25 +1766,26 @@ and parse_primary st =
                      "'<' after '::' in a turbofish call";
                    let ty = parse_ty st in
                    expect_gt st "turbofish type argument";
-                   member ^ "@" ^ ty_mangle ty
-               | _ -> member
+                   !member ^ "@" ^ ty_mangle ty
+               | _ -> !member
              in
              (match kind st with
               | Sla_lexer.Symbol Sla_lexer.L_paren ->
                   advance st;
                   let args = parse_args st in
                   expect_sym st Sla_lexer.R_paren "')'";
-                  { edesc = Assoc_call (name, member, args);
+                  { edesc = Assoc_call (!qualifier, member, args);
                     espan = sp }
               | _
                 when String.length member > 0
                      && member.[0] >= 'A' && member.[0] <= 'Z' ->
-                  (* slabob P0-D: associated const ([u32::MAX],
-                     [Real::ZERO], [Self::ZERO]) as a no-argument
-                     associated call; primitive consts resolve in
-                     mono/lowering, impl consts are renamed to
-                     the plain name by the pre-rewrite. *)
-                  { edesc = Assoc_call (name, member, []);
+                  (* slabob P0-D+E: associated const
+                     ([u32::MAX], [Real::ZERO], [Self::ZERO],
+                     qualified [a::b::CONST]) as a no-argument
+                     associated call; primitive consts resolve
+                     in mono/lowering, impl consts are renamed
+                     to the plain name by the pre-rewrite. *)
+                  { edesc = Assoc_call (!qualifier, member, []);
                     espan = sp }
               | _ ->
                   err st
@@ -2026,35 +2153,65 @@ and desugar_get_match sp scrut arms =
   | true, Method_call (recv, ("get" | "get_mut" as mname), [ idx ]),
     Some (binder, some_body), Some none_body
     when (match recv.edesc with
-          | Ident _ | Field _ | Index _ -> true
+          | Ident _ | Field _ | Index _ | Deref _ -> true
           | _ -> false) ->
       let iname = Printf.sprintf "__sla_get_idx%d" sp.Sla_error.start in
       let ident name = { edesc = Ident name; espan = sp } in
-      let elem =
-        { edesc = Index (recv, ident iname); espan = sp }
+      let len_expr =
+        { edesc = Method_call (recv, "len", []); espan = sp }
       in
-      let borrow =
-        if mname = "get_mut" then
-          { edesc = Ref_mut elem; espan = sp }
-        else { edesc = Ref elem; espan = sp }
+      (* slabob P0-E: [get(lo..hi)] / [get_mut(lo..hi)] is the
+         range form: [Some] iff [lo <= hi <= len], and the
+         binder is the zero-copy slice view of the receiver
+         buffer (a true borrow for [Vec]/slice/array/string
+         receivers; see the [__str_slice] lowering).  The
+         open end [lo..] reads [hi] as the receiver length. *)
+      let (pre_lets, borrow, cond) =
+        match idx.edesc with
+        | Call ("__sla_range", [ lo; hi ]) ->
+            let loname = iname ^ "_lo" in
+            let hiname = iname ^ "_hi" in
+            let hi_expr =
+              match hi.edesc with
+              | Call ("__sla_range_end", []) -> len_expr
+              | _ -> hi
+            in
+            ( [ { sdesc = Let (loname, None, lo); sspan = sp };
+                { sdesc = Let (hiname, None, hi_expr); sspan = sp } ],
+              { edesc =
+                  Call
+                    ( "__str_slice",
+                      [ recv; ident loname; ident hiname ] );
+                espan = sp },
+              { edesc =
+                  Binary
+                    ( And,
+                      { edesc =
+                          Binary (Le, ident loname, ident hiname);
+                        espan = sp },
+                      { edesc = Binary (Le, ident hiname, len_expr);
+                        espan = sp } );
+                espan = sp } )
+        | _ ->
+            let elem =
+              { edesc = Index (recv, ident iname); espan = sp }
+            in
+            ( [ { sdesc = Let (iname, None, idx); sspan = sp } ],
+              (if mname = "get_mut" then
+                 { edesc = Ref_mut elem; espan = sp }
+               else { edesc = Ref elem; espan = sp }),
+              { edesc = Binary (Lt, ident iname, len_expr);
+                espan = sp } )
       in
       let bind_stmts =
         if binder = "_" then []
         else [ { sdesc = Let (binder, None, borrow); sspan = sp } ]
       in
-      let cond =
-        { edesc =
-            Binary
-              ( Lt, ident iname,
-                { edesc = Method_call (recv, "len", []); espan = sp } );
-          espan = sp }
-      in
       Some
         { edesc =
             If_expr
               ( { edesc = Bool_lit true; espan = sp },
-                { stmts =
-                    [ { sdesc = Let (iname, None, idx); sspan = sp } ];
+                { stmts = pre_lets;
                   tail =
                     Some
                       { edesc =
@@ -3478,6 +3635,7 @@ let accept_hint_attrs st =
   loop ()
 
 let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
+  ignore trait_ctx;
   accept_hint_attrs st;
   let sp = span st in
   (* cap unit2: impl methods may carry @capability/@fails,
@@ -3521,39 +3679,24 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
     | Sla_lexer.Symbol Sla_lexer.Ampersand -> (
         match (tok_at 1, tok_at 2) with
         | Sla_lexer.Ident "self", _ ->
-            (* [&self]: trait receivers dispatch on a payload
-               copy (Self_copy, BT); inherent impls borrow the
-               receiver home read-only (Self_ref, slabob P0-C). *)
+            (* [&self] borrows the receiver home read-only
+               (Self_ref), inherent and trait impls alike
+               (slabob P0-E: trait dispatch is static/dyn over
+               the payload home, so a [&T] return can truly
+               borrow the receiver; the BT payload-copy
+               receiver is gone). *)
             advance st; advance st;
             ignore (accept_sym st Sla_lexer.Comma);
-            if trait_ctx then Self_copy else Self_ref
+            Self_ref
         | Sla_lexer.Keyword "mut", Sla_lexer.Ident "self" ->
-            if trait_ctx then
-              (* slabob P0-B: [&mut self] is recorded in a trait
-                 declaration (signature only, copy receiver),
-                 but a trait impl body cannot honour it yet:
-                 dispatch passes a payload copy, so writes
-                 through self would silently not persist, and
-                 [&mut T] returns are frozen.  Loud recorded
-                 blocker, never a silent copy. *)
-              if proto_ok then begin
-                advance st; advance st; advance st;
-                ignore (accept_sym st Sla_lexer.Comma);
-                Self_copy
-              end else
-                err st
-                  "&mut self receiver in a trait impl is not \
-                   in the sla subset yet (slabob P0-B recorded \
-                   blocker: receiver dispatch passes a copy, \
-                   so writes would not persist, and &mut \
-                   returns are frozen)"
-            else begin
-              (* slabob P0-C: inherent [&mut self] borrows the
-                 receiver home for write-back. *)
-              advance st; advance st; advance st;
-              ignore (accept_sym st Sla_lexer.Comma);
-              Self_mut
-            end
+            (* [&mut self] borrows the receiver home for
+               write-back (Self_mut), inherent and trait
+               impls alike (slabob P0-E).  [&mut] in return
+               position stays frozen: that rejection lives in
+               the lowering rewrite, not here. *)
+            advance st; advance st; advance st;
+            ignore (accept_sym st Sla_lexer.Comma);
+            Self_mut
         | _ -> unsupported st "borrow/move parameters (&name/^name)")
     | Sla_lexer.Symbol Sla_lexer.Caret -> (
         match tok_at 1 with
@@ -3679,6 +3822,49 @@ let parse_trait_path st =
     name := expect_ident st "a trait path segment"
   done;
   !name
+
+(* slabob P0-E: an associated const in an impl/trait body,
+   [[pub] const NAME: Ty = expr;], desugars to a receiverless
+   method named [NAME] returning the value, so [Real::ZERO]
+   resolves through the ordinary associated-call route and
+   each use constructs a fresh value (const inline/copy
+   semantics).  A trait declaration without a value
+   ([const NAME: Ty;]) is a signature only and is consumed. *)
+let parse_assoc_const_opt st =
+  let peek i =
+    st.toks.(min (st.pos + i) (Array.length st.toks - 1)).Sla_lexer.kind
+  in
+  let is_const =
+    match (kind st, peek 1) with
+    | Sla_lexer.Keyword "const", _ -> true
+    | Sla_lexer.Keyword "pub", Sla_lexer.Keyword "const" -> true
+    | _ -> false
+  in
+  if not is_const then None
+  else begin
+    let sp = span st in
+    let is_pub = accept_kw st "pub" in
+    expect_kw st "const";
+    let cname = expect_ident st "an associated const name" in
+    expect_sym st Sla_lexer.Colon "':' after associated const name";
+    let cty = parse_ty st in
+    if accept_sym st Sla_lexer.Semicolon then Some None
+    else begin
+      expect_sym st Sla_lexer.Equal "'=' in associated const";
+      let value = parse_expr st in
+      expect_sym st Sla_lexer.Semicolon
+        "';' after associated const value";
+      Some
+        (Some
+        { fname = cname; ftparams = []; params = []; ret_ty = cty;
+          ret_borrow_origin = None;
+          body = { stmts = []; tail = Some value };
+          is_extern = false; is_proto = false; is_variadic = false;
+          va_name = None; fcaps = None; ffails = None;
+          is_async = false; fpub = is_pub; fno_mangle = false;
+          fspan = sp })
+    end
+  end
 
 (* slabob P0-B impl head:
      impl [<tparams>] Trait [<args>] for Target { ... }
@@ -3816,6 +4002,23 @@ let parse_impl_decl st =
         let (itype, itype_args) = parse_target () in
         (None, [], itype, itype_args)
   in
+  let trait_name =
+    (* slabob P0-E: inside a [mod], a non-std trait name in an
+       impl head names the module's own trait declaration. *)
+    match (st.mod_prefix, trait_name) with
+    | Some prefix, Some t
+      when not
+             (List.mem t
+                [ "Add"; "Sub"; "Mul"; "Div"; "Rem"; "Neg"; "Not";
+                  "AddAssign"; "SubAssign"; "MulAssign"; "DivAssign";
+                  "RemAssign"; "BitAnd"; "BitOr"; "BitXor"; "Shl";
+                  "Shr"; "Display"; "Debug"; "Default"; "Clone";
+                  "Copy"; "PartialEq"; "Eq"; "PartialOrd"; "Ord";
+                  "Hash"; "Drop"; "From"; "Into"; "Iterator";
+                  "Deref"; "DerefMut"; "Index"; "IndexMut" ]) ->
+        Some (prefix ^ "__" ^ t)
+    | _, t -> t
+  in
   let generic_trait_impl =
     trait_name <> None
     && (impl_tparams <> [] || trait_args <> []
@@ -3834,7 +4037,14 @@ let parse_impl_decl st =
              loop ()
          | None ->
           let (m, has_self) =
-            parse_method ~trait_ctx:(trait_name <> None) st
+            match parse_assoc_const_opt st with
+            | Some (Some m) -> (m, No_self)
+            | Some None ->
+                (* signature-only assoc const in an impl: no
+                   value to register; parse the next member *)
+                parse_method ~trait_ctx:(trait_name <> None) st
+            | None ->
+                parse_method ~trait_ctx:(trait_name <> None) st
           in
           let m =
             match trait_name with
@@ -3888,6 +4098,11 @@ let parse_trait_decl st =
   let sp = span st in
   expect_kw st "trait";
   let tname = expect_ident st "a trait name" in
+  let tname =
+    match st.mod_prefix with
+    | Some prefix -> prefix ^ "__" ^ tname
+    | None -> tname
+  in
   let tparams = parse_tparams st in
   if accept_sym st Sla_lexer.Colon then begin
     (* supertrait bound(s): [trait A: B + C<T>] *)
@@ -3916,7 +4131,12 @@ let parse_trait_decl st =
              loop ()
          | None ->
           let (m, has_self) =
-            parse_method ~trait_ctx:true ~proto_ok:true st
+            match parse_assoc_const_opt st with
+            | Some (Some m) -> (m, No_self)
+            | Some None ->
+                parse_method ~trait_ctx:true ~proto_ok:true st
+            | None ->
+                parse_method ~trait_ctx:true ~proto_ok:true st
           in
           methods :=
             ({ m with ftparams = tparams }, has_self) :: !methods;
@@ -4458,7 +4678,54 @@ let rec parse_mod_decl st prefix : decl list =
         loop ()
     | Sla_lexer.Keyword "type" ->
         unsupported st "type aliases inside a module (mod { type ... })"
-    | _ ->
+    | Sla_lexer.Keyword ("trait" | "impl" | "const")
+    | Sla_lexer.Keyword "pub" ->
+        (* slabob P0-E: a module may hold trait/impl/const
+           declarations (bob's [pub mod cold]); trait names
+           register under the module prefix.  A [pub fn]
+           still takes the function route below. *)
+        let peek1 =
+          st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
+            .Sla_lexer.kind
+        in
+        (match (kind st, peek1) with
+         | Sla_lexer.Keyword "pub", Sla_lexer.Keyword "fn" -> fn_route ()
+         | Sla_lexer.Keyword "pub", Sla_lexer.Keyword "mod" ->
+             advance st;
+             decls :=
+               List.rev_append (parse_mod_decl st (Some prefix))
+                 !decls;
+             ignore (accept_sym st Sla_lexer.Semicolon);
+             loop ()
+         | _ ->
+             ignore (accept_kw st "pub");
+             let saved_prefix = st.mod_prefix in
+             st.mod_prefix <- Some prefix;
+             (match kind st with
+              | Sla_lexer.Keyword "trait" ->
+                  decls := parse_trait_decl st :: !decls
+              | Sla_lexer.Keyword "impl" ->
+                  decls := parse_impl_decl st :: !decls
+              | Sla_lexer.Keyword "const" ->
+                  let c = parse_const_decl st in
+                  let c =
+                    match c with
+                    | Const cd ->
+                        Const { cd with cname = prefix ^ "__" ^ cd.cname }
+                    | d -> d
+                  in
+                  decls := c :: !decls
+              | _ ->
+                  err st
+                    (Printf.sprintf
+                       "expected a function, trait, impl, const or \
+                        nested module inside module '%s', found %s"
+                       prefix (Sla_lexer.describe (cur st))));
+             st.mod_prefix <- saved_prefix;
+             ignore (accept_sym st Sla_lexer.Semicolon);
+             loop ())
+    | _ -> fn_route ()
+  and fn_route () =
         let is_pub = accept_kw st "pub" in
         let is_extern = accept_kw st "extern" in
         (if is_extern then
@@ -5123,7 +5390,20 @@ let rec parse_decl st : decl list =
        | Sla_lexer.Keyword "enum" ->  [parse_enum_decl st]
        | Sla_lexer.Keyword "impl" ->  [parse_impl_decl st]
        | Sla_lexer.Keyword "trait" ->  [parse_trait_decl st]
-       | Sla_lexer.Keyword "const" ->  [parse_const_decl st]
+       | Sla_lexer.Keyword "mod" -> parse_mod_decl st None
+       | Sla_lexer.Keyword "const" ->
+           (* [pub const fn] (bob): const is a hint here *)
+           let peek1 =
+             st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
+               .Sla_lexer.kind
+           in
+           (match peek1 with
+            | Sla_lexer.Keyword "fn" ->
+                advance st;
+                let f = parse_func ~is_pub:true st ~is_extern:false () in
+                ignore (accept_sym st Sla_lexer.Semicolon);
+                [ Func f ]
+            | _ -> [ parse_const_decl st ])
        | Sla_lexer.Keyword "macro" ->  [parse_macro_decl st]
        | _ ->
            err st
@@ -6447,7 +6727,7 @@ let parse_program ?seed ?(seed_complete = false) toks =
       in_async = false;
       sublanguages = [];
       saw_defer = false; rattle_compat = false;
-      no_range_expr = false }
+      no_range_expr = false; mod_prefix = None }
   in
   let decls = ref [] in
   while kind st <> Sla_lexer.Eof do
