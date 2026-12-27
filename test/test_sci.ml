@@ -14316,23 +14316,48 @@ let test_boundary () =
     (not
        (emit_ok
           "@main() -> i32:\nL_E:\n    ap = va_start\n    !ap\n    return 0\n"));
-  (* panic exit is 128 + (code & 0x7f) on both routes (sci spec) *)
-  let panic_asm =
-    let m =
-      Compile.load_source ~filename:"<boundary>"
-        "@main() -> i32:\nL_E:\n    panic(200)\n"
-    in
-    ignore (Compile.verify m);
-    Emit_asm.emit_asm m
+  (* panic exit is 128 + (code & 0x7f) on both routes (sci spec).
+     Assert the assembled program's exit status, not a literal
+     instruction shape: regalloc may rename the mask register
+     (and r8d, 127) or fold the constant into a panic stub. *)
+  let panic_exit code =
+    try
+      let m =
+        Compile.load_source ~filename:"<boundary>"
+          (Printf.sprintf "@main() -> i32:\nL_E:\n    panic(%d)\n" code)
+      in
+      ignore (Compile.verify m);
+      let dir =
+        let b = Filename.temp_file "panicmask" "" in
+        (try Sys.remove b with _ -> ());
+        Unix.mkdir b 0o755;
+        b
+      in
+      let spath = Filename.concat dir "p.s" in
+      let opath = Filename.concat dir "p.o" in
+      let bpath = Filename.concat dir "p" in
+      let oc = open_out spath in
+      output_string oc (Emit_asm.emit_asm m);
+      close_out oc;
+      let build =
+        Sys.command
+          (Printf.sprintf "as -o %s %s && ld -o %s %s" opath spath bpath
+             opath)
+      in
+      if build <> 0 then -1
+      else begin
+        let ic = Unix.open_process_in (bpath ^ " 2>/dev/null") in
+        (try while true do ignore (input_char ic) done
+         with End_of_file -> ());
+        match Unix.close_process_in ic with
+        | Unix.WEXITED c -> c
+        | _ -> -1
+      end
+    with _ -> -1
   in
   check "asm panic masks code to 7 bits"
-    (let needle = "and eax, 127" in
-     let rec find i =
-       i + String.length needle <= String.length panic_asm
-       && (String.sub panic_asm i (String.length needle) = needle
-           || find (i + 1))
-     in
-     find 0);
+    (panic_exit 200 = 200 && panic_exit 255 = 255
+     && panic_exit 128 = 128);
   expect_trap "REP expansion budget"
     "@main() -> i32:\nL_E:\n    [REP 20000000]\n    x = add 1, 2\n    [END_REP]\n    return 0\n"
     Trap.Macro_recursion_limit;
@@ -20867,8 +20892,9 @@ let test_fmt_bytes_into () =
    sa_std_compress_buffer_free really releases.  ASM churn: each side
    is a 32KiB class block, 10000 iterations exceeds the 256MiB arena
    per side if either encode or decode blocks are not recycled.
-   Double/zero free is ASM-only here (interp returns 2 for unknown
-   handles, ASM keeps its historical 0 with heap_free validation). *)
+   Double/zero free returns 2 on every route (CP 6f2a9fb unified
+   ASM with the interpreter; the historical ASM 0 is gone), checked
+   separately below so a failed first free cannot hide in a sum. *)
 let test_compress_recycling () =
   let big = String.make 30000 'A' in
   let src n extra =
@@ -20915,10 +20941,13 @@ let test_compress_recycling () =
     ^ (if extra then
          "       f3 = call @sa_std_compress_buffer_free(dh)\n\
           \032\032\032\032f4 = call @sa_std_compress_buffer_free(0)\n\
-          \032\032\032\032fsum0 = add f1, f2\n\
-          \032\032\032\032fsum1 = add fsum0, f3\n\
-          \032\032\032\032fsum = add fsum1, f4\n"
-       else "       fsum = add f1, f2\n")
+          \032\032\032\032fsum = add f1, f2\n\
+          \032\032\032\032okx1 = eq f3, 2\n\
+          \032\032\032\032okx2 = eq f4, 2\n\
+          \032\032\032\032okx = and okx1, okx2\n"
+       else
+         "       fsum = add f1, f2\n\
+          \032\032\032\032okx = eq fsum, 0\n")
     ^ "       ok1 = eq st1, 0\n\
        \032\032\032\032ok2 = eq el, 30023\n\
        \032\032\032\032ok3 = eq b1, 31\n\
@@ -20926,7 +20955,8 @@ let test_compress_recycling () =
        \032\032\032\032ok5 = eq dl, 30000\n\
        \032\032\032\032ok6 = eq b3, 65\n\
        \032\032\032\032ok7 = eq b4, 65\n\
-       \032\032\032\032ok8 = eq fsum, 0\n\
+       \032\032\032\032ok8a = eq fsum, 0\n\
+       \032\032\032\032ok8 = and ok8a, okx\n\
        \032\032\032\032a1 = and ok1, ok2\n\
        \032\032\032\032a2 = and ok3, ok4\n\
        \032\032\032\032a3 = and ok5, ok6\n\
@@ -20989,9 +21019,9 @@ let test_compress_recycling () =
    part body; each phase's live block is a 32KiB class, so any one
    of append-grow, buffer_free, unfinished builder_free or
    multipart_free failing to recycle exceeds the 256MiB arena.
-   Double buffer_free / buffer_free(0) checks are ASM-only (interp
-   returns 2 for a repeated buffer free; ASM keeps its historical
-   0/2 split with heap_free validation).  The repeated
+   Double buffer_free and buffer_free(0) both return 2 on every
+   route (CQ 0695844 unified ASM with the interpreter; the
+   historical ASM 0 for a repeated free is gone).  The repeated
    multipart_free -> 2 check holds on both routes. *)
 let test_multipart_recycling () =
   let big = String.make 30000 'A' in
@@ -21053,7 +21083,7 @@ let test_multipart_recycling () =
     ^ (if extra then
          "       f2 = call @sa_std_multipart_buffer_free(h)\n\
           \032\032\032\032f3 = call @sa_std_multipart_buffer_free(0)\n\
-          \032\032\032\032okx1 = eq f2, 0\n\
+          \032\032\032\032okx1 = eq f2, 2\n\
           \032\032\032\032okx2 = eq f3, 2\n\
           \032\032\032\032okx = and okx1, okx2\n"
        else "       okx = eq f1, 0\n")

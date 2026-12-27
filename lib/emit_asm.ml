@@ -40418,9 +40418,9 @@ e ".Lmp_fin_fail1:";
   if declared "sa_std_compress_buffer_len" && not (defined "sa_std_compress_buffer_len") then begin e "sa_std_compress_buffer_len:"; e "    test rdi, rdi"; e "    jz .Lcomp_blen_zero"; e "    lea rcx, [rip + sa_heap]"; e "    mov rax, rdi"; e "    sub rax, rcx"; e "    cmp rax, SA_HEAP_BYTES-16"; e "    ja .Lcomp_blen_zero"; e "    cmp qword ptr [rdi+8], -1"; e "    je .Lcomp_blen_zero"; e "    mov rax, [rdi]"; e "    ret"; e ".Lcomp_blen_zero:"; e "    xor eax, eax"; e "    ret" end;
   if declared "sa_std_compress_buffer_free" && not (defined "sa_std_compress_buffer_free") then begin
     (* core-allocator descriptors (encode/decode) are really
-       released; heap_free validates, so double/bogus/legacy bump
-       handles are a safe no-op returning 0; a null handle returns 2,
-       matching the interpreter's unknown-handle code. *)
+       released and marked descriptor+8=-1; double/bogus/null
+       handles return 2 without freeing again, matching the
+       interpreter's unknown-handle code (CP 6f2a9fb / CR 9046b33). *)
     e {|sa_std_compress_buffer_free:
     test rdi, rdi
     jnz .Lcomp_buf_free_go
