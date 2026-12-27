@@ -251,6 +251,11 @@ let extend ~single ~roots insts lo hi =
             escape_value n
         | Rdtsc _ -> ()
         | Va_op { operands; _ } -> List.iter escape operands
+        | Assert_pred { reg; bound; _ } ->
+            escape reg;
+            escape_value bound
+        | Assume_cap _ | Assert_cap _ | Register_contract _
+        | Assume_pred _ | Handle_fails _ -> ()
       done;
       (* per-slot store values, for slots that have a load and a
          non-escaping home; [None] marks a disqualified slot *)

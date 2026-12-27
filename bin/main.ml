@@ -18,6 +18,12 @@
                                               (BG CLI subset, sla_cli.ml)
      sa init [path] / sa lint <file-or-dir>...  aliases of sla init/lint
      (.sa inputs to build-js/build-wasm/build-c stay deferred stubs)
+     sa build-wasm <file.sa> [-o out.wasm]    WebAssembly binary (subset)
+     sa build-c <file.sa> [-o out.c] [--shrink[=0|1]]  C99 source (scalar/ptr
+     subset; shrink drops unreachable static runtime chunks, on by default,
+     --shrink=0 / --no-shrink / SA_EMIT_C_SHRINK=0 escapes to unshrunk;
+     constant pool dedups repeated string literals, on by default,
+     --constpool=0 / --no-constpool / SA_EMIT_C_CONSTPOOL=0 escapes)
      sa layout --name N --fields a:u32,b:f64 [--format text|json] [--target 64]
      sa explain <trap-code-or-name>
      sa test <file.sa> [--list] [--filter sub]
@@ -36,6 +42,9 @@ let usage =
   \n\
   commands:\n\
   \  check <file.sa> [--emit-sab <path>]      flatten + verify (.sa)\n\
+  \  dump-cap <file.sa> [--format text|json]  capability stats per function:\n\
+  \        declared/required/used sets, call-chain source, entry coverage;\n\
+  \        exit 1 if any function is uncovered (analysis, not the gate)\n\
   \  run <file.sa> [args...] [--gas N]        interpret the program\n\
   \  build-asm <file.sa>... [-o out.s] [--link=static|dynamic] [--object|--runtime]\n\
   \        [--emit-obj]  with --object: write .o directly (fallback to as)\n\
@@ -46,6 +55,13 @@ let usage =
   \        [--strip]  release density mode (H18 regalloc+density switches;\n\
   \                   ~4.7x build-asm time, smaller .text; NOT default;\n\
   \                   symbol stripping stays a packaging step)\n\
+  \        [--dce full|std|no]  dead-code elimination (sci --dce):\n\
+  \                   full (whole-mode default) drops every unreachable\n\
+  \                   function and dead const, std drops unreachable\n\
+  \                   sa_std bodies only, no/off emits everything;\n\
+  \                   object/runtime\n\
+  \                   never prune (cross-unit symbols; link --gc-sections\n\
+  \                   is the DCE there).  SA_DCE env sets the same.\n\
   \                                           x86-64 GNU assembler output\n\
   \  build-sla <file.sla>... [--object] [--emit-obj] [--cold|--defcache]\n\
   \        [--crate NAME]  single unit: override the crate namespace\n\
@@ -82,6 +98,8 @@ let usage =
   \        build, check, build-js, build-wasm, build-c (sla help)\n\
   \  init [path]                              scaffold an SLA project\n\
   \  lint <file-or-dir>... [--strict] [--max-lines <N>]\n\
+  \  build-wasm <file.sa> [-o out.wasm]       WebAssembly binary\n\
+  \  build-c <file.sa> [-o out.c] [--shrink[=0|1]] [--constpool[=0|1]]  C99 source (shrink+constpool on by default; =0 escapes)\n\
   \  test <file.sa> [--list] [--filter SUB]   run @test functions\n\
   \  layout --name N --fields a:u32,b:f64     struct layout as #def dict\n\
   \  explain <code-or-name>                    explain a trap code\n\
@@ -240,6 +258,10 @@ let split_options args =
     | "--debug" :: rest -> flags := "debug" :: !flags; go rest
     | "--keep-asm" :: rest -> flags := "keep-asm" :: !flags; go rest
     | "--strip" :: rest -> flags := "strip" :: !flags; go rest
+    | "--dce" :: v :: rest ->
+        flags := ("dce=" ^ v) :: !flags; go rest
+    | x :: rest when String.length x > 6 && String.sub x 0 6 = "--dce=" ->
+        flags := String.sub x 2 (String.length x - 2) :: !flags; go rest
     | "--object" :: rest -> flags := "object" :: !flags; go rest
     | "--emit-obj" :: rest -> flags := "emit-obj" :: !flags; go rest
     | "--cold" :: rest -> flags := "cold" :: !flags; go rest
@@ -248,6 +270,14 @@ let split_options args =
     | "--runtime" :: rest -> flags := "runtime" :: !flags; go rest
     | "--list" :: rest -> flags := "list" :: !flags; go rest
     | "--dump-ir" :: rest -> flags := "dump-ir" :: !flags; go rest
+    | "--shrink" :: rest -> flags := "shrink" :: !flags; go rest
+    | "--shrink=1" :: rest -> flags := "shrink" :: !flags; go rest
+    | "--shrink=0" :: rest -> flags := "no-shrink" :: !flags; go rest
+    | "--no-shrink" :: rest -> flags := "no-shrink" :: !flags; go rest
+    | "--constpool" :: rest -> flags := "constpool" :: !flags; go rest
+    | "--constpool=1" :: rest -> flags := "constpool" :: !flags; go rest
+    | "--constpool=0" :: rest -> flags := "no-constpool" :: !flags; go rest
+    | "--no-constpool" :: rest -> flags := "no-constpool" :: !flags; go rest
     | x :: rest -> pos := x :: !pos; go rest
   in
   go args;
@@ -362,6 +392,28 @@ let do_check opts flags pos =
       (Array.length m.Syntax.insts) gas;
   0
 
+let do_dump_cap opts pos =
+  let path = file_arg pos "dump-cap" in
+  let format =
+    match opt_value opts "format" with
+    | Some f -> f
+    | None -> if !json_mode then "json" else "text"
+  in
+  if format <> "text" && format <> "json" then begin
+    Printf.eprintf "error: dump-cap --format expects text|json (got '%s')\n%!"
+      format;
+    2
+  end
+  else begin
+    let m = Compile.load_path path in
+    let rows = Cap_contract.dump_rows m in
+    print_string
+      (if format = "json" then Cap_contract.dump_json rows
+       else Cap_contract.dump_text rows);
+    flush stdout;
+    if Cap_contract.dump_has_uncovered rows then 1 else 0
+  end
+
 let do_run opts pos =
   let path = file_arg pos "run" in
   let prog_args = match pos with _ :: r -> r | [] -> [] in
@@ -453,7 +505,22 @@ let do_build_asm_one ?contents ?root_lines opts flags path =
         end;
         Some ns
   in
-  let src = Emit_asm.emit_asm ~link ~mode ?crate_namespace m in
+  let dce =
+    match
+      List.find_opt
+        (fun f -> String.length f > 4 && String.sub f 0 4 = "dce=")
+        flags
+    with
+    | None -> None
+    | Some f ->
+        let v = String.sub f 4 (String.length f - 4) in
+        (match Dce.mode_of_string v with
+         | Some d -> Some d
+         | None ->
+             Printf.eprintf "error: --dce expects full|std|no|off (got '%s')\n%!" v;
+             exit 2)
+  in
+  let src = Emit_asm.emit_asm ~link ~mode ?crate_namespace ?dce m in
   (* Direct .o U1 (docs/OBJECT_MODE.md): SA_OBJ_STATS=1 parses the
      object-mode .s into the Obj_parse ADT and reports shape
      coverage / whole-unit fallback on stderr.  Observation only:
@@ -658,6 +725,41 @@ let cache_key opts flags path =
                       | None -> "0:"))
             |> String.concat ","
           in
+          (* Every SA_* switch in the environment is part of the
+             key, not just the hand-listed ones below: emission
+             reads dozens of them (SA_ALLOC_OUTLINE, the --strip
+             density bundle SA_REGALLOC/SA_SLOT_SHARE/SA_IMM32_MOV/
+             SA_FUNCTION_SECTIONS/... which strip_density_reexec
+             injects via env after removing --strip from argv, so
+             flags alone cannot distinguish the tiers), and a
+             hand-maintained list silently goes stale -- a shared
+             cache dir then serves the previous tier's bytes and
+             the new switch looks like it does nothing (alloc
+             outline, 2026-12-25).  SA_PATH/SA_STD_PATH are the
+             only exclusions: they enter normalized above, and
+             raw spellings would defeat that normalization.
+             Irrelevant SA_* vars changing costs a miss, never a
+             wrong hit.  Values are length-prefixed so no value
+             can forge another entry's boundary. *)
+          let sa_env_tag =
+            Unix.environment ()
+            |> Array.to_list
+            |> List.filter_map (fun kv ->
+                   match String.index_opt kv '=' with
+                   | Some i when i > 3
+                                 && String.sub kv 0 3 = "SA_" ->
+                       let k = String.sub kv 0 i in
+                       if k = "SA_PATH" || k = "SA_STD_PATH" then None
+                       else
+                         let v =
+                           String.sub kv (i + 1)
+                             (String.length kv - i - 1) in
+                         Some (Printf.sprintf "%s=%d:%s" k
+                                 (String.length v) v)
+                   | _ -> None)
+            |> List.sort_uniq String.compare
+            |> String.concat ","
+          in
           let tag =
             String.concat "|"
               [ fingerprint;
@@ -733,6 +835,7 @@ let cache_key opts flags path =
                 "sa_std_path=" ^ norm_env_path "SA_STD_PATH";
                 "maxsrc=" ^ env "SA_MAX_SOURCE_BYTES";
                 "heapmb=" ^ env "SA_HEAP_MB";
+                "saenv=" ^ sa_env_tag;
                 "envkeys=" ^ env_tag ]
           in
           (Some (Filename.concat dir
@@ -2911,18 +3014,85 @@ let do_build_wasm opts pos =
     | Some o -> o
     | None -> replace_extension path ".wasm"
   in
-  (try write_file out (Emit_wasm.emit_wasm m)
+  (try
+     (* SA_WASM_EXN=try_table selects the cluster-7 second
+        exception form (panic throws sa_exn_tag); default is
+        the exn-flag + trap form. *)
+     let try_table_form =
+       match Sys.getenv_opt "SA_WASM_EXN" with
+       | Some "try_table" -> true
+       | Some other ->
+           Printf.eprintf
+             "error: build-wasm: SA_WASM_EXN=%s unknown (want try_table)\n%!"
+             other;
+           exit 1
+       | None -> false
+     in
+     (* SA_WASM_STAGE=0..4 selects the shrink stage for A/B
+        size/perf readings (cluster 15); default is stage 4
+        (full shrink), matching emit_wasm. *)
+     let stage =
+       match Sys.getenv_opt "SA_WASM_STAGE" with
+       | None -> 4
+       | Some v ->
+           (match int_of_string_opt v with
+            | Some n when n >= 0 && n <= 4 -> n
+            | _ ->
+                Printf.eprintf
+                  "error: build-wasm: SA_WASM_STAGE=%s unknown (want 0..4)\n%!"
+                  v;
+                exit 1)
+     in
+     write_file out
+       (Emit_wasm.emit_wasm_stage_exn stage try_table_form m);
+     let glue, authfs_chunk =
+       Emit_wasm.emit_glue_files_stage_exn stage try_table_form m in
+     if glue <> "" then write_file (out ^ ".glue.mjs") glue;
+     (* cluster 32: authorized-fs lazy chunk, deployed beside
+        the glue; the glue dynamically imports ./sa-authfs.mjs
+        on first authorized-fs call *)
+     (match authfs_chunk with
+      | Some chunk ->
+          write_file
+            (Filename.concat (Filename.dirname out) "sa-authfs.mjs")
+            chunk
+      | None -> ())
    with Emit_wasm.Emit_error msg ->
      Printf.eprintf "error: build-wasm: %s\n%!" msg;
      exit 1);
   0
 
-let do_build_c opts pos =
-  ignore opts;
-  ignore (file_arg pos "build-c");
-  Printf.eprintf
-    "error: build-c is deferred in ocaml-sci (SA->C backend port is phase 4; see docs/MIGRATION.md)\n%!";
-  1
+let do_build_c opts flags pos =
+  let path = file_arg pos "build-c" in
+  let (m, _gas) = load_and_verify path in
+  let out =
+    match opt_value opts "o" with
+    | Some o -> o
+    | None -> replace_extension path ".c"
+  in
+  (* ruili segment77: shrink and constpool on by default;
+     the last explicit flag wins, else the =0 environment
+     escape applies.  Ported selectively from ruili
+     65e6460 (segment94 cap metadata) 2026-12-27. *)
+  let opt_on on_flag off_flag env =
+    let rec last = function
+      | [] -> Sys.getenv_opt env <> Some "0"
+      | f :: _ when f = on_flag -> true
+      | f :: _ when f = off_flag -> false
+      | _ :: r -> last r
+    in
+    last flags
+  in
+  let shrink = opt_on "shrink" "no-shrink" "SA_EMIT_C_SHRINK" in
+  let constpool =
+    opt_on "constpool" "no-constpool" "SA_EMIT_C_CONSTPOOL"
+  in
+  (try
+     write_file out (Emit_c.emit_c_opt ~shrink ~constpool m)
+   with Emit_c.Emit_error msg ->
+     Printf.eprintf "error: build-c: %s\n%!" msg;
+     exit 1);
+  0
 
 let do_build_ll opts pos =
   let path = file_arg pos "build-ll" in
@@ -3400,16 +3570,17 @@ let run argv =
            if List.exists (fun a -> Util.ends_with a ".sa") rest
               && not (List.exists (fun a -> Util.ends_with a ".sla") rest)
            then
-             let (opts, _flags, pos) = split_options rest in
+             let (opts, flags, pos) = split_options rest in
              (match cmd with
               | "build-js" -> do_build_js opts pos
               | "build-wasm" -> do_build_wasm opts pos
-              | _ -> do_build_c opts pos)
+              | _ -> do_build_c opts flags pos)
            else do_sla_build_target cmd rest
        | _ ->
            let (opts, flags, pos) = split_options rest in
            (match cmd with
        | "check" -> do_check opts flags pos
+       | "dump-cap" -> do_dump_cap opts pos
        | "run" -> do_run opts pos
        | "build-asm" -> do_build_asm opts flags pos
        | "build-sla" -> do_build_sla opts flags pos
@@ -3417,8 +3588,8 @@ let run argv =
        | "emit-runtime" -> do_emit_runtime opts flags pos
        | "build-js" -> do_build_js opts pos
        | "build-wasm" -> do_build_wasm opts pos
-       | "build-c" -> do_build_c opts pos
        | "build-ll" | "emit-llvm" -> do_build_ll opts pos
+       | "build-c" -> do_build_c opts flags pos
        | "sab-disasm" | "sab" -> do_sab_disasm opts pos
        | "layout" -> do_layout opts pos
        | "explain" -> do_explain pos

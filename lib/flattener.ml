@@ -1520,7 +1520,7 @@ let contract_line_ok t =
       && contract_ref_ok ("contract:" ^ id ^ ":" ^ n)
   | _ -> false
 
-let handle_line_ok t =
+let _handle_line_ok t =
   match Util.split_ws t with
   | [ "handle"; fails; "from"; src ] ->
       Util.starts_with fails "fails="
@@ -1528,6 +1528,28 @@ let handle_line_ok t =
            (String.sub fails 6 (String.length fails - 6))
       && (src = "entry_policy" || contract_ref_ok src)
   | _ -> false
+(* [fails io,net] / [fails none] clause (cap-contract unit 3).
+   Returns the mask; unknown kind / [none] mixed with kinds /
+   duplicates are forbidden syntax, never silently dropped. *)
+let parse_fails_list text ~file ~lineno =
+  let parts = String.split_on_char ',' (String.trim text) in
+  if parts = [ "none" ] then 0
+  else begin
+    let mask = ref 0 in
+    List.iter
+      (fun part ->
+         match List.assoc_opt part Syntax.fails_kind_bits with
+         | Some bit when !mask land bit = 0 -> mask := !mask lor bit
+         | _ ->
+             trap_at Trap.Forbidden_syntax ~file ~lineno
+               ~msg:
+                 (Printf.sprintf
+                    "invalid fails kind '%s' (want comma list of                      io,net,oom,parse,arith,unknown or none)"
+                    part)
+               ())
+      parts;
+    !mask
+  end
 
 let parse_header ctx ln ~entry =
   let t = String.trim ln.text in
@@ -1610,6 +1632,34 @@ let parse_header ctx ln ~entry =
   in
   let params_text = String.trim (String.sub body (open_idx + 1) (close - open_idx - 1)) in
   let tail = String.trim (String.sub body (close + 1) (String.length body - close - 1)) in
+  (* optional trailing [fails io,net] clause after the return type
+     (or alone for a void function: [@f() fails io:]) *)
+  let (tail, fails_declared) =
+    let split_fails s =
+      (* find " fails " / trailing " fails" word boundary *)
+      let n = String.length s in
+      let rec go i =
+        if i + 6 > n then None
+        else if String.sub s i 6 = " fails"
+                && (i + 6 = n || s.[i + 6] = ' ' || s.[i + 6] = '\t')
+        then Some i
+        else go (i + 1)
+      in
+      go 0
+    in
+    if Util.starts_with tail "fails " || tail = "fails" then
+      ("", Some (parse_fails_list
+                   (String.sub tail 5 (String.length tail - 5))
+                   ~file:ln.file ~lineno:ln.lineno))
+    else
+      match split_fails tail with
+      | Some i ->
+          (String.trim (String.sub tail 0 i),
+           Some (parse_fails_list
+                   (String.sub tail (i + 6) (String.length tail - i - 6))
+                   ~file:ln.file ~lineno:ln.lineno))
+      | None -> (tail, None)
+  in
   let (return_cap, return_ty, return_nominal, return_fallible) =
     if tail = "" then (None, Void, None, false)
     else if not (Util.starts_with tail "->") then
@@ -1680,6 +1730,7 @@ let parse_header ctx ln ~entry =
     return_ty;
     return_nominal;
     return_fallible;
+    fails_declared;
     entry;
     is_variadic;
     ignored;
@@ -3392,19 +3443,70 @@ let rec classify_line ctx ln =
     let label = intern_slice ctx t 0 (String.length t - 1) in
     append_inst ctx ln (Label label) ln.text
   end
-  else if starts_word t "handle" then begin
-    (* fails discharge metadata; intercepted here because the
-       [fails=] would otherwise read as an assignment *)
-    if not (handle_line_ok t) then
-      trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
-        ~msg:(Printf.sprintf "malformed handle contract line '%s'" t) ()
-  end
   else if Util.starts_with t "$" then begin
     if not (Util.ends_with t "$" && String.length t >= 2) then
       trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
         ~msg:"unterminated native escape ($ ... $)" ();
     let inner = String.sub t 1 (String.length t - 2) in
     append_inst ctx ln (Native (String.trim inner)) ln.text
+  end
+  else if starts_word t "assume_cap" || starts_word t "assert_cap"
+          || starts_word t "assume_pred" || starts_word t "assert_pred"
+          || Util.starts_with t "handle fails="
+          || starts_word t "contract" then begin
+    let words =
+      String.split_on_char ' ' (String.trim t)
+      |> List.map String.trim |> List.filter (fun w -> w <> "")
+    in
+    let pred_op op =
+      List.mem op [ "lt"; "le"; "gt"; "ge"; "eq"; "ne" ]
+    in
+    let pred_bound w =
+      match parse_int_token w with
+      | Some v -> Imm v
+      | None when Util.is_ident w -> Reg w
+      | None ->
+          trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+            ~msg:"predicate bound must be an integer or a register" ()
+    in
+    (match words with
+     | [ "assume_cap"; cap; "from"; source ] ->
+         append_inst ctx ln (Assume_cap { cap; source }) ln.text
+     | [ "assert_cap"; cap ] ->
+         append_inst ctx ln (Assert_cap { cap }) ln.text
+     | [ "contract"; id; kind; "line"; n ]
+       when Util.is_ident id
+            && List.mem kind [ "cap_fs"; "cap_net"; "pred"; "fails" ] ->
+         (match parse_int_token n with
+          | Some v when v > 0L && v <= 100000000L ->
+              append_inst ctx ln
+                (Register_contract
+                   { id; kind; line = Int64.to_int v })
+                ln.text
+          | _ ->
+              trap_at Trap.Forbidden_syntax ~file:ln.file
+                ~lineno:ln.lineno
+                ~msg:"contract <id> <cap_fs|cap_net|pred|fails> line <n>" ())
+     | [ "assume_pred"; reg; op; bound; "from"; source ]
+       when Util.is_ident reg && pred_op op ->
+         append_inst ctx ln
+           (Assume_pred { reg; op; bound = pred_bound bound; source })
+           ln.text
+     | [ "assert_pred"; reg; op; bound ]
+       when Util.is_ident reg && pred_op op ->
+         append_inst ctx ln
+           (Assert_pred { reg; op; bound = pred_bound bound }) ln.text
+     | [ "handle"; spec; "from"; source ]
+       when Util.starts_with spec "fails=" ->
+         let mask =
+           parse_fails_list
+             (String.sub spec 6 (String.length spec - 6))
+             ~file:ln.file ~lineno:ln.lineno
+         in
+         append_inst ctx ln (Handle_fails { mask; source }) ln.text
+     | _ ->
+         trap_at Trap.Forbidden_syntax ~file:ln.file ~lineno:ln.lineno
+           ~msg:"assume_cap/assert_cap/assume_pred/assert_pred/handle/contract form" ())
   end
   else begin
     if ctx.expand_prof then begin

@@ -90,16 +90,19 @@ let eval_op ~lhs_ty op a b c target_ty =
            let is_rem =
              match op with Op_srem | Op_rem | Op_urem -> true | _ -> false
            in
-           if (not unsigned) && a = Int64.min_int && y = -1L then None
-           else
-             let r =
-               if unsigned then
-                 if is_rem then Int64.unsigned_rem a y
-                 else Int64.unsigned_div a y
-               else if is_rem then Int64.rem a y
-               else Int64.div a y
-             in
-             Some (mask_target target_ty r))
+           (* SA wrap semantics: INT64_MIN / -1 = INT64_MIN,
+              INT64_MIN % -1 = 0 (interp/emit_c agree); fold it
+              explicitly instead of keeping a runtime idiv trap. *)
+           let r =
+             if (not unsigned) && a = Int64.min_int && y = -1L then
+               if is_rem then 0L else Int64.min_int
+             else if unsigned then
+               if is_rem then Int64.unsigned_rem a y
+               else Int64.unsigned_div a y
+             else if is_rem then Int64.rem a y
+             else Int64.div a y
+           in
+           Some (mask_target target_ty r))
   | Op_eq | Op_ne | Op_slt | Op_sle | Op_sgt | Op_sge | Op_ult | Op_ule
   | Op_ugt | Op_uge | Op_gt | Op_lt ->
       (match b with

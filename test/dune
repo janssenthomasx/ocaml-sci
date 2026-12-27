@@ -17,3 +17,8 @@
  (name sla_def_cache_test)
  (modules sla_def_cache_test)
  (libraries sci sla unix))
+
+(executable
+ (name test_wasm)
+ (modules test_wasm)
+ (libraries sci unix))

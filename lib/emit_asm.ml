@@ -253,8 +253,21 @@ type fnctx = {
   dynamic : bool;
   object_mode : bool;
   alloc_inline : bool;
+  (* SA_ALLOC_OUTLINE: 0=off (default), 1=all sites outlined,
+     2=hot (loop sites in small functions keep inline),
+     3=loop (all loop sites keep inline) *)
+  alloc_outline : int;
+  (* SA_CLEAR_OUTLINE: same tier encoding as alloc_outline;
+     outlines only the zero-fill sequences that stay inline
+     (alloc fast-path zeroing + full contiguous stack_alloc
+     32/48/64) to a shared clear helper *)
+  clear_outline : int;
   flush_elide : bool;
   modify_inline : bool;
+  tick_dec_mem : bool;
+  word_copy : bool;
+  exn_check : bool;
+  bool_tag : bool;
   (* slot cache: SA register whose current value is known to be in
      rax (write-through: slots always hold the value too).
      Invalidated at labels (join points) and after calls that do
@@ -1005,13 +1018,28 @@ let emit_op ctx dst op a b c target_ty =
             load_op ctx "rax" a;
             if use_unsigned then begin
               emit ctx "    xor edx, edx";
-              emit ctx "    div rcx"
+              emit ctx "    div rcx";
+              if is_rem then emit ctx "    mov rax, rdx"
             end
             else begin
+              (* SA signed div/rem wrap modulo 2^64 (interp Int64.div/rem,
+                 emit_c explicit wrap): INT64_MIN / -1 = INT64_MIN and
+                 INT64_MIN % -1 = 0, but bare idiv raises #DE there.
+                 Divisor -1 never reaches idiv: q = -a (neg wraps min
+                 to itself), r = 0 for every a. *)
+              let l_wrap = fresh_id ctx in
+              let l_done = fresh_id ctx in
+              emit ctx "    cmp rcx, -1";
+              emit_fresh ctx "    je " "sdiv_wrap" l_wrap "";
               emit ctx "    cqo";
-              emit ctx "    idiv rcx"
-            end;
-            if is_rem then emit ctx "    mov rax, rdx");
+              emit ctx "    idiv rcx";
+              if is_rem then emit ctx "    mov rax, rdx";
+              emit_fresh ctx "    jmp " "sdiv_done" l_done "";
+              emit_fresh ctx "" "sdiv_wrap" l_wrap ":";
+              if is_rem then emit ctx "    xor eax, eax"
+              else emit ctx "    neg rax";
+              emit_fresh ctx "" "sdiv_done" l_done ":"
+            end);
        trunc ();
        store_op ctx "rax" dst
    | Op_neg ->
@@ -1663,6 +1691,9 @@ let collect_regs_in_inst add inst =
   | Rdtsc dst -> add dst
   | Va_op { operands; _ } -> List.iter add operands
   | Fence _ | Jmp _ | Early_return | Label _ | Native _ -> ()
+  | Assume_cap _ | Assert_cap _ | Register_contract _ | Assume_pred _
+  | Handle_fails _ -> ()
+  | Assert_pred { reg; bound; _ } -> add reg; addv bound
 
 (* Approximate next-use scan for lazy pin reload: within a short
    linear window after a call/alloc/release, a pin read before
@@ -1714,8 +1745,10 @@ let inst_reads_writes inst =
    | Memset { dst; val_byte; n; _ } -> rv dst; rv val_byte; rv n
    | Rdtsc dst -> w dst
    | Va_op { operands; _ } -> List.iter r operands
+   | Assert_pred { reg; bound; _ } -> r reg; rv bound
    | Return None | Fence _ | Jmp _ | Early_return | Label _
-   | Native _ -> ());
+   | Native _ | Assume_cap _ | Assert_cap _ | Register_contract _
+   | Assume_pred _ | Handle_fails _ -> ());
   (!reads, !writes)
 
 (* hark sla-size r20m SA_ZERO_ELIDE: stack_alloc zero-init elision.
@@ -2230,7 +2263,7 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
   done;
   if !changed then Some (!arr, 0, Array.length !arr) else None
 
-let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_inline ~flush_elide ~modify_inline ~alloc_st_mode ~pure_callees m fsig texts buf =
+let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_inline ~alloc_outline ~clear_outline ~flush_elide ~modify_inline ~tick_dec_mem ~word_copy ~exn_check ~bool_tag ~alloc_st_mode ~pure_callees m fsig texts buf =
   (* range view: no per-function Array.sub copy of m.insts;
      inline expansion / constprop materialise only on change *)
   let (insts, lo, hi, ty_hints) =
@@ -2657,8 +2690,11 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
          mark_target then_label;
          mark_target else_label
      | Jmp l -> mark_target l
+     | Assert_pred { reg; bound; _ } -> use reg; usev bound
      | Release _ | Move_inst _ | Label _ | Fence _
-     | Early_return | Return None | Native _ -> ());
+     | Early_return | Return None | Native _ | Assume_cap _
+     | Assert_cap _ | Register_contract _ | Assume_pred _
+     | Handle_fails _ -> ());
   done;
   List.iter
     (fun d -> alloc_slot (status_slot_name d))
@@ -3085,7 +3121,7 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
     end
   end;
   let ctx =
-    { buf; fsig; reg_info; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; alloc_inline; flush_elide; modify_inline; rax_cache = None; pins; dirty_pins = Hashtbl.create 8; stale_pins = Hashtbl.create 8; reload_hint = Hashtbl.create 4; label_dirty; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
+    { buf; fsig; reg_info; texts; fallible_regs = Hashtbl.create 8; tmp_counter = 0; dynamic = link = Dynamic; object_mode = mode = Object; alloc_inline; alloc_outline; clear_outline; flush_elide; modify_inline; tick_dec_mem; word_copy; exn_check; bool_tag; rax_cache = None; pins; dirty_pins = Hashtbl.create 8; stale_pins = Hashtbl.create 8; reload_hint = Hashtbl.create 4; label_dirty; label_prefix = ".L" ^ sanitize fsig.fname ^ "_"; ret_label_str = ".L" ^ sanitize fsig.fname ^ "_ret"; scratch = Bytes.create 24; const_labels = ref None }
   in
   let label = fn_label_in crate_namespace fsig in
   emit2 ctx (if ctx.object_mode then "    .weak " else "    .globl ") (label);
@@ -3151,6 +3187,33 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
     end
   in
   let zlabels = lazy (try Some (cov_labels insts lo hi) with Cov_abort -> None) in
+  (* SA_CLEAR_OUTLINE tier predicate for the instruction at
+     index [j]: 1 outlines every remaining inline zero-fill,
+     2 (hot) keeps loop sites in small functions inline,
+     3 (loop) keeps every loop site inline -- the same
+     retention shape as SA_ALLOC_OUTLINE, applied to the
+     clear sequence only, so alloc_outline=loop +
+     clear_outline=1 keeps the alloc fast path inline but
+     shares its zeroing, and clear_outline=loop keeps hot
+     zeroing inline too.  The helper preserves every GPR
+     (rax = payload/area ptr in and out), flags and xmm15,
+     clobbering only xmm0 exactly like the inline sequence;
+     sa_regalloc models the call accordingly. *)
+  let clear_outline_this j =
+    match ctx.clear_outline with
+    | 0 -> false
+    | 1 -> true
+    | mode ->
+        let in_loop =
+          Array.length loop_bonus_at <> 0
+          && loop_bonus_at.(j - lo) > 0 in
+        if mode = 3 then not in_loop
+        else not (in_loop && n_insts <= 64)
+  in
+  let clear_call suffix =
+    "    call " ^ (if ctx.object_mode then "sa" else ".Lsa")
+    ^ "_clear_outline" ^ suffix
+  in
   let i = ref lo in
   while !i < hi do
     let inst = insts.(!i) in
@@ -3158,8 +3221,264 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
      | Call _ | Call_indirect _ ->
          scan_reload_hint ctx insts (!i + 1) hi
      | _ -> ());
+    (* Tick dec-mem fusion: exact frontend tick shape only
+       (load base+16568 / sub 1 / store / sle 0 / br to the tick
+       label, which follows immediately; the call tail may be a
+       plain @ocaml_thr_tick call or its inline expansion).
+       Only the five-instruction head is consumed; the
+       label/call tail emits normally, so pin flush and call
+       handling are unchanged.  b must be dead after
+       the sle (defs=2, uses=3: sub, store, sle) and z sole-Br,
+       because neither slot is written.  dec sets ZF/SF/OF for
+       the decremented word, so jg is exactly sle<=0 inverted
+       (signed >0), including the negative case a jne would
+       miss.  emit_cond_jump sees the tick label next and emits
+       the single jg to the ok label, falling through to the
+       call.  Gross strip shape was mov/sub/mov/test/jg
+       (7+4+7+3+2=23B); fused is dec-mem/jg (7+2=9B). *)
+    (* Word-copy fusion: >=12 interleaved load/store word pairs,
+       same src/dst base regs, offsets stepping +-8 with a fixed
+       dst-src delta.  Every temp must be dead outside the run
+       (defs=uses=occurrences, no br use) because no temp slot
+       is written.  The shared helper loops in the original
+       direction one word at a time, preserving overlap
+       semantics exactly; it clobbers rax/rcx/rdx/r8 only. *)
+    let word_copy_fused =
+      ctx.word_copy &&
+      (match inst.body with
+       | Load { dst = t0; base = src; offset = o0; ty = I64;
+                is_take = false } ->
+           let temps = Hashtbl.create 16 in
+           let dst0 =
+             match (if !i + 1 < hi then Some insts.(!i + 1).body
+                    else None) with
+             | Some (Store { base = d; _ }) -> d
+             | _ -> ""
+           in
+           let rec scan j n step delta =
+             if j + 1 < hi then
+               match (insts.(j).body, insts.(j + 1).body) with
+               | (Load { dst = t; base = s2; offset = o; ty = I64;
+                         is_take = false },
+                  Store { base = d2; offset = o2; value = Reg t2;
+                          ty = Some I64; _ })
+                 when s2 = src && d2 = dst0 && t = t2 && t <> src && t <> dst0
+                      && o = Int64.add o0 (Int64.mul (Int64.of_int n) step)
+                      && (match delta with
+                          | None -> true
+                          | Some dl -> Int64.sub o2 o = dl) ->
+                   let dl = match delta with
+                     | None -> Int64.sub o2 o | Some dl -> dl in
+                   Hashtbl.replace temps t
+                     (1 + (try Hashtbl.find temps t with Not_found -> 0));
+                   scan (j + 2) (n + 1) step (Some dl)
+               | _ -> (j, n, delta)
+             else (j, n, delta)
+           in
+           (* direction from the second pair's offset *)
+           let step_opt =
+             if !i + 3 < hi then
+               match insts.(!i + 2).body with
+               | Load { offset = o1; _ } ->
+                   let d = Int64.sub o1 o0 in
+                   if d = 8L || d = -8L then Some d else None
+               | _ -> None
+             else None
+           in
+           (match step_opt with
+            | None -> false
+            | Some step ->
+                (* dst base from first store *)
+                (match (if !i + 1 < hi then Some insts.(!i + 1).body
+                        else None) with
+                 | Some (Store { base = dst; _ }) when dst <> t0 ->
+                     let (j, n, delta) = scan !i 0 step None in
+                     let delta = match delta with
+                       | Some d -> d | None -> 0L in
+                     if n >= 12
+                        && not (Hashtbl.mem temps src)
+                        && not (Hashtbl.mem temps dst)
+                        && not (Hashtbl.mem ctx.fallible_regs src)
+                        && not (Hashtbl.mem ctx.fallible_regs dst)
+                        && Int64.abs o0 < 1073741824L
+                        && Int64.abs (Int64.add o0 delta) < 1073741824L
+                        && Hashtbl.fold
+                             (fun t occ ok ->
+                                ok && (match Hashtbl.find_opt reg_info t with
+                                       | Some info ->
+                                           info.defs = occ
+                                           && info.uses = occ
+                                           && info.br_uses = 0
+                                       | None -> false))
+                             temps true
+                     then begin
+                       load_op ctx "rax" (Reg src);
+                       load_op ctx "rcx" (Reg dst);
+                       if o0 <> 0L then
+                         emit3 ctx "    add rax, " (Int64.to_string o0) "";
+                       let doff = Int64.add o0 delta in
+                       if doff <> 0L then
+                         emit3 ctx "    add rcx, " (Int64.to_string doff) "";
+                       emit3 ctx "    mov edx, " (string_of_int n) "";
+                       emit ctx
+                         (if step > 0L then "    call .Lsa_word_copy_fwd"
+                          else "    call .Lsa_word_copy_rev");
+                       ctx.rax_cache <- None;
+                       i := j;
+                       true
+                     end else false
+                 | _ -> false))
+       | _ -> false)
+    in
+    (* Exn shape widened 2026-12-27 (komodo whole-stack A/B:
+       7/257,762 fused): the real frontend shape is
+       flag=load bounce+24 / br flag -> L_XR, L_XO / L_XO:
+       (OK falls through, exn label elsewhere, shared), not
+       EXN-next with a jmp/return tail.  Accept either label
+       falling through; emit_cond_jump picks je-OK/ne-XR
+       accordingly.  Census on 2026-12-26 frontend units:
+       3,466/3,476 exn sites are OK-next. *)
+    let exn_fused =
+      ctx.exn_check && !i + 2 < hi &&
+      (match (insts.(!i).body, insts.(!i + 1).body,
+              insts.(!i + 2).body) with
+       | (Load { dst = flag; base; offset = 24L; ty = I64;
+                 is_take = false },
+          Br { cond; then_label = lex; else_label = lok },
+          Label lnext)
+         when cond = flag && (lnext = lex || lnext = lok)
+              && lex <> lok
+              && base <> flag
+              && not (Hashtbl.mem ctx.fallible_regs base)
+              && (match Hashtbl.find_opt reg_info flag with
+                  | Some info ->
+                      info.defs = 1 && info.uses = 0
+                      && info.br_uses = 1
+                  | None -> false) ->
+           branch_merge_pins ctx;
+           load_op ctx "rax" (Reg base);
+           emit ctx "    cmp qword ptr [rax + 24], 0";
+           emit_cond_jump "e" lok lex (!i + 2);
+           ctx.rax_cache <- None;
+           i := !i + 2;
+           true
+       | _ -> false)
+    in
+    let bool_tag_fused =
+      ctx.bool_tag && !i + 2 < hi &&
+      (match (insts.(!i).body, insts.(!i + 1).body,
+              insts.(!i + 2).body) with
+       | (Op { dst = a; op = Op_shl; a = Reg x;
+               b = Some (Imm 1L | Imm_u 1L); target_ty = t1; _ },
+          Op { dst = b; op = Op_add; a = Reg a2;
+               b = Some (Imm 1L | Imm_u 1L); target_ty = t2; _ },
+          Op { dst = c; op = Op_ashr; a = Reg b2;
+               b = Some (Imm 1L | Imm_u 1L); target_ty = t3; _ })
+         when a = a2 && b = b2 && a <> b && a <> x && b <> x
+              && (match (t1, t2, t3) with
+                  | (None | Some I64), (None | Some I64),
+                    (None | Some I64) -> true
+                  | _ -> false)
+              && not (Hashtbl.mem ctx.fallible_regs x)
+              && (match Hashtbl.find_opt reg_info a with
+                  | Some info ->
+                      info.ty = I64 && info.defs = 1
+                      && info.uses = 1 && info.br_uses = 0
+                  | None -> false)
+              && (match Hashtbl.find_opt reg_info b with
+                  | Some info ->
+                      info.ty = I64 && info.defs = 1
+                      && info.uses = 1 && info.br_uses = 0
+                  | None -> false) ->
+           load_op ctx "rax" (Reg x);
+           emit ctx "    shl rax, 1";
+           emit ctx "    sar rax, 1";
+           store_op ctx "rax" c;
+           i := !i + 3;
+           true
+       | _ -> false)
+    in
+    let tick_fused =
+      ctx.tick_dec_mem && !i + 5 < hi &&
+      (match (insts.(!i).body, insts.(!i + 1).body,
+              insts.(!i + 2).body, insts.(!i + 3).body,
+              insts.(!i + 4).body, insts.(!i + 5).body) with
+       | (Load { dst = b; base; offset = 16568L; ty = I64;
+                 is_take = false },
+          Op { dst = b2; op = Op_sub; a = Reg b3;
+               b = Some (Imm 1L | Imm_u 1L); _ },
+          Store { base = base2; offset = 16568L; value = Reg b4;
+                  ty = (None | Some I64); _ },
+          Op { dst = z; op = Op_sle; a = Reg b5;
+               b = Some (Imm 0L | Imm_u 0L); _ },
+          Br { cond; then_label = lt; else_label = lok },
+          Label lnext)
+         when b = b2 && b = b3 && b = b4 && b = b5
+              && base = base2 && base <> b && base <> z && b <> z
+              && cond = z && (lnext = lt || lnext = lok) && lt <> lok
+              && not (Hashtbl.mem ctx.fallible_regs base)
+              && (match Hashtbl.find_opt reg_info b with
+                  | Some info ->
+                      info.defs = 2 && info.uses = 3
+                      && info.br_uses = 0
+                  | None -> false)
+              && (match Hashtbl.find_opt reg_info z with
+                  | Some info ->
+                      info.defs = 1 && info.uses = 0
+                      && info.br_uses = 1
+                  | None -> false) ->
+           branch_merge_pins ctx;
+           load_op ctx "rax" (Reg base);
+           emit ctx "    dec qword ptr [rax + 16568]";
+           emit_cond_jump "le" lt lok (!i + 5);
+           i := !i + 5;
+           true
+       | _ -> false)
+      ||
+      (* Tick shape widened 2026-12-27 (komodo whole-stack A/B:
+         0/27,987 fused): the real frontend shape has no sle;
+         it branches on the decremented value itself,
+         t=load bounce+16568 / t=sub t,1 / store bounce+16568,t
+         (no type annotation) / br t -> L_TICKOK, L_TICK /
+         L_TICK: call @ocaml_thr_tick.  Census on 2026-12-26
+         frontend units: 419/419 tick sites are this shape.
+         dec-mem ZF is exactly result=0, so je-TICK/ne-OK
+         preserves the br-on-value semantics bit for bit
+         (negative budget stays nonzero, as in the source). *)
+      (ctx.tick_dec_mem && !i + 4 < hi &&
+       (match (insts.(!i).body, insts.(!i + 1).body,
+               insts.(!i + 2).body, insts.(!i + 3).body,
+               insts.(!i + 4).body) with
+        | (Load { dst = b; base; offset = 16568L; ty = I64;
+                  is_take = false },
+           Op { dst = b2; op = Op_sub; a = Reg b3;
+                b = Some (Imm 1L | Imm_u 1L); _ },
+           Store { base = base2; offset = 16568L; value = Reg b4;
+                   ty = (None | Some I64); _ },
+           Br { cond; then_label = l1; else_label = l2 },
+           Label lnext)
+          when b = b2 && b = b3 && b = b4 && cond = b
+               && base = base2 && base <> b
+               && (lnext = l1 || lnext = l2) && l1 <> l2
+               && not (Hashtbl.mem ctx.fallible_regs base)
+               && (match Hashtbl.find_opt reg_info b with
+                   | Some info ->
+                       info.defs = 2 && info.uses = 2
+                       && info.br_uses = 1
+                   | None -> false) ->
+            branch_merge_pins ctx;
+            load_op ctx "rax" (Reg base);
+            emit ctx "    dec qword ptr [rax + 16568]";
+            (* br b -> l1,l2 means nonzero->l1, zero->l2 *)
+            emit_cond_jump "e" l2 l1 (!i + 4);
+            ctx.rax_cache <- None;
+            i := !i + 4;
+            true
+        | _ -> false))
+    in
     let fused =
-      match inst.body with
+      word_copy_fused || exn_fused || bool_tag_fused || tick_fused ||
+      (match inst.body with
       | Op { dst; op; a; b = Some bv; _ }
         when is_int_compare op
              && (match Hashtbl.find_opt reg_info dst with
@@ -3201,7 +3520,7 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
                i := j + 1;
                true
            | None -> false)
-      | _ -> false
+      | _ -> false)
     in
     if not fused then begin
     (match inst.body with
@@ -3227,16 +3546,38 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
             across the call.  Heap data symbols are global in
             runtime mode (sa_ prefix rule) and local in whole
             mode.  SA_NO_ALLOC_INLINE=1 restores the call path. *)
+         (* Alloc outline (size probe 2026-12-25, opt-in
+            SA_ALLOC_OUTLINE): mode 1 outlines every site to the
+            shared dying helper below; mode 2 (hot) keeps the
+            inline fast path only at loop sites inside small
+            functions (<=64 insts, the repeatedly-called helper
+            shape; loop-only retention keeps ~80% of the bytes
+            because generated deepcopy/esc loops hold most
+            sites), mode 3 (loop) keeps every loop site.
+            Default 0: emission unchanged.  The helper
+            preserves exactly the direct-call contract:
+            rdi=size -> rax=payload (never 0; OOM dies 235 via
+            .Lsa_oom_die), pins survive (helper touches only
+            rax/rcx/rdx/rsi/r8-r11/xmm0, never rbx/r12-r15),
+            stack alignment at heap_alloc entry identical on
+            the slow path (sub rsp,8 in the helper). *)
+         let outline_inline_ok =
+           ctx.alloc_outline = 0
+           || ((ctx.alloc_outline = 3
+                || (ctx.alloc_outline = 2 && n_insts <= 64))
+               && Array.length loop_bonus_at <> 0
+               && loop_bonus_at.(!i - lo) > 0)
+         in
          let bump =
            match size with
            | (Imm n | Imm_u n)
-             when ctx.alloc_inline && not ctx.dynamic
+             when ctx.alloc_inline && outline_inline_ok && not ctx.dynamic
                   && n > 0L && n <= 128L ->
                let n = Int64.to_int n in
                let cls = if n <= 32 then 32 else if n <= 64 then 64 else 128 in
                Some (`Fixed (n, cls, if cls = 32 then 0 else if cls = 64 then 1 else 2))
            | Reg _
-             when ctx.alloc_inline && not ctx.dynamic ->
+             when ctx.alloc_inline && outline_inline_ok && not ctx.dynamic ->
                (* dynamic size: runtime check <=128 picks class
                   32/64/128 in r11 with class index in esi (the
                   r11>>5 shortcut only works for 32/64), size
@@ -3247,7 +3588,10 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
          in
          let l_done = fresh_id ctx in
          let zero_fixed cls =
-           if not nozero then begin
+           if not nozero then
+             if clear_outline_this !i then
+               emit ctx (clear_call (string_of_int cls))
+             else begin
              (* payload is 16-aligned on both paths (bump aligns
                 the cursor, freelist pop validates alignment), so
                 zero in 16B movaps stores: half the stores of the
@@ -3258,10 +3602,14 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
                else
                  emit_imm_sfx ctx "    movaps [rax+" (k * 16) "], xmm0"
              done
-           end
+             end
          in
          let zero_dyn () =
-           if not nozero then begin
+           if not nozero then
+             if clear_outline_this !i then
+               (* r11 already holds the size class 32/64/128 *)
+               emit ctx (clear_call "_dyn")
+             else begin
              let l_zero = fresh_id ctx in
              let l_zero64 = fresh_id ctx in
              emit ctx "    xorps xmm0, xmm0";
@@ -3468,12 +3816,30 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
           | None -> ());
          (* F4 core allocator: 16B header, [ptr-8]=req size *)
          load_op ctx "rdi" size;
-         if ctx.object_mode && alloc_die_on then begin
+         if (ctx.object_mode && alloc_die_on) || ctx.alloc_outline <> 0 then begin
            (* hark sla-size SA_ALLOC_DIE=1 (--object): the runtime
               wrapper checks for 0 and dies with 235 itself, so the
-              site is one call (same result, same exit path) *)
-           emit ctx (if nozero then "    call sa_heap_alloc_nozero_die"
-                     else "    call sa_heap_alloc_die");
+              site is one call (same result, same exit path).
+              SA_ALLOC_OUTLINE instead calls the lean shared
+              helper (sa_alloc_outline*_die in object mode,
+              .Lsa_alloc_outline*_die in whole mode), dropping
+              the per-site test/jz/jmp/fail block. *)
+           emit ctx
+             (if ctx.alloc_outline <> 0 then
+                (* lean outline helper entries encode arena/nozero
+                   in the entry point, so the site stays one call *)
+                "    call " ^ (if ctx.object_mode then "sa" else ".Lsa")
+                ^ "_alloc_outline"
+                ^ (match size with
+                   | (Imm n | Imm_u n) when n > 0L && n <= 128L ->
+                       string_of_int
+                         (if n <= 32L then 32 else if n <= 64L then 64
+                          else 128)
+                   | _ -> "")
+                ^ (if arena then "_arena" else "")
+                ^ (if nozero then "_nozero" else "") ^ "_die"
+              else if nozero then "    call sa_heap_alloc_nozero_die"
+              else "    call sa_heap_alloc_die");
            emit_fresh ctx "" "alloc_done" l_done ":";
            store_op ctx "rax" dst
          end else begin
@@ -3512,7 +3878,17 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
               let n_need = ref 0 in
               for k = 0 to sz / 8 - 1 do if need k then incr n_need done;
               emit_imm_sfx ctx "    lea rax, [rbp" (-off) "]";
-              if sz <= 64 || (skip <> None && !n_need <= 8) then
+              if clear_outline_this !i
+                 && (sz = 32 || sz = 48 || sz = 64)
+                 && !n_need = sz / 8 then
+                (* full contiguous zero-fill only: sparse
+                   zero-elide patterns stay inline (a call
+                   would cost more than the surviving stores,
+                   and the helper writes the whole area);
+                   sz 16 stays inline too (one movups after
+                   regalloc beats a 5B call) *)
+                emit ctx (clear_call (string_of_int sz))
+              else if sz <= 64 || (skip <> None && !n_need <= 8) then
                 for k = 0 to sz / 8 - 1 do
                   if need k then
                   emit3 ctx "    mov qword ptr [rax"
@@ -3918,7 +4294,27 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
      | Raw_cast { dst; src } | Assume_safe { dst; src } | Assume_borrow { dst; src; _ } ->
          load_op ctx "rax" (Reg src);
          store_op ctx "rax" dst
-     | Transfer _ -> ()
+     | Transfer _ | Assume_cap _ | Assert_cap _ | Register_contract _
+     | Assume_pred _ | Handle_fails _ -> ()
+     | Assert_pred { reg; op; bound } ->
+         (* cap-contract runtime predicate check: trap (exit 128+63)
+            when reg op bound does not hold, signed compare *)
+         load_op ctx "rax" (Reg reg);
+         load_op ctx "rcx" bound;
+         ctx.rax_cache <- None;
+         emit ctx "    cmp rax, rcx";
+         let jcc =
+           match op with
+           | "lt" -> "    jl " | "le" -> "    jle " | "gt" -> "    jg "
+           | "ge" -> "    jge " | "eq" -> "    je " | _ -> "    jne "
+         in
+         let l_ok = fresh_id ctx in
+         emit_fresh ctx jcc "assert_pred_ok" l_ok "";
+         emit ctx "    mov edi, 191";
+         emit ctx "    mov eax, 231";
+         emit ctx "    syscall";
+         emit ctx "    ud2";
+         emit_fresh ctx "" "assert_pred_ok" l_ok ":" 
      | Memcpy { dst; src; n } | Memmove { dst; src; n } ->
          load_op ctx "rdi" dst;
          load_op ctx "rsi" src;
@@ -143205,7 +143601,39 @@ sa_mysql_result_warnings:
   end;
   !tui_needed
 
-let emit_asm ?(link = Static) ?(mode = Whole) ?crate_namespace m =
+let emit_asm ?(link = Static) ?(mode = Whole) ?crate_namespace ?dce m =
+  (* DCE (lib/dce.ml, sci --dce std|full): explicit ?dce wins,
+     then SA_DCE, then the default -- full in whole-program mode
+     (user ruling 2026-12-25: default dce full, --dce std/no to
+     opt down), off in object/runtime mode where every
+     definition is cross-unit visible and --gc-sections over
+     SA_FUNCTION_SECTIONS is the link-time DCE. *)
+  let dce_mode =
+    match dce with
+    | Some d -> d
+    | None ->
+        (match Sys.getenv_opt "SA_DCE" with
+         | Some v ->
+             (match Dce.mode_of_string v with
+              | Some d -> d
+              | None ->
+                  raise (Emit_error
+                           (Printf.sprintf
+                              "SA_DCE expects std|full|no|off (got '%s')" v)))
+         | None -> if mode = Whole then Dce.Full else Dce.Off)
+  in
+  let dce_result =
+    if mode = Whole then Dce.analyze m dce_mode else Dce.empty_result
+  in
+  (match Sys.getenv_opt "SA_DCE_STATS" with
+   | Some v when v <> "" && v <> "0" ->
+       Printf.eprintf
+         "[dce] mode=%s emit_mode=%s live_funcs=%d dead_funcs=%d dead_insts=%d dead_consts=%d\n%!"
+         (Dce.mode_name dce_mode)
+         (match mode with Whole -> "whole" | Object -> "object" | Runtime -> "runtime")
+         dce_result.Dce.live_funcs dce_result.Dce.dead_funcs
+         dce_result.Dce.dead_insts dce_result.Dce.dead_const_count
+   | _ -> ());
   let inline_plan =
     match Sys.getenv_opt "SA_NO_INLINE" with
     | None | Some "0" -> Some (Inline_asm.prepare m)
@@ -143225,6 +143653,40 @@ let emit_asm ?(link = Static) ?(mode = Whole) ?crate_namespace m =
     | None | Some "0" -> true
     | Some _ -> false
   in
+  (* SA_ALLOC_OUTLINE=1|all outlines every Alloc site to a shared
+     dying helper; =hot keeps loop sites in small functions
+     inline, =loop keeps all loop sites inline.  Opt-in probe
+     (2026-12-25 size census: inline alloc expansion is the
+     largest repeated .text pattern); default off, default
+     emission byte-identical. *)
+  let alloc_outline =
+    match Sys.getenv_opt "SA_ALLOC_OUTLINE" with
+    | Some ("1" | "all") -> 1
+    | Some "hot" -> 2
+    | Some "loop" -> 3
+    | _ -> 0
+  in
+  (* SA_CLEAR_OUTLINE=1|all|hot|loop (same tiers): outline
+     only the zero-fill sequences that remain inline -- the
+     alloc fast path's movaps clear (when SA_ALLOC_OUTLINE
+     keeps the site inline: off/loop/hot retention) and full
+     contiguous stack_alloc 32/48/64 -- to one shared clear
+     helper.  Independent of SA_ALLOC_OUTLINE so the tiers
+     compose: alloc=loop+clear=1 is the intermediate size
+     tier (fast path inline, zeroing shared); alloc=1
+     already shares alloc zeroing inside its helper, so
+     clear then only covers stack areas.  Opt-in probe
+     (2026-12-25 size census: movaps clear is 6.6% of
+     pooled strip .text, 5.9% under alloc=loop, ~0% under
+     alloc=1); default off, default emission
+     byte-identical, not in the --strip bundle. *)
+  let clear_outline =
+    match Sys.getenv_opt "SA_CLEAR_OUTLINE" with
+    | Some ("1" | "all") -> 1
+    | Some "hot" -> 2
+    | Some "loop" -> 3
+    | _ -> 0
+  in
   let flush_elide =
     match Sys.getenv_opt "SA_NO_FLUSH_ELIDE" with
     | None | Some "0" -> true
@@ -143234,6 +143696,67 @@ let emit_asm ?(link = Static) ?(mode = Whole) ?crate_namespace m =
     match Sys.getenv_opt "SA_NO_MODIFY_INLINE" with
     | None | Some "0" -> true
     | Some _ -> false
+  in
+  (* Tick dec-mem fusion (komodo size line, 2026-12-26): the
+     frontend preemption tick is 29,029 sites in the 194 final SA
+     (entry ~20,894 / late ~8,135), each load bounce+16568 /
+     sub 1 / store / sle 0 / br to call @ocaml_thr_tick.  The
+     budget word lives in the single shared bounce buffer, but
+     only the GIL holder executes ticks and the transient area
+     (budget included) is copied per thread on switch with the
+     budget reset on restore, so no two threads decrement it
+     concurrently; dec-mem is in any case a narrower RMW window
+     than the load/sub/store it replaces.  Default on;
+     SA_TICK_DEC_MEM=0 restores the plain sequence for A/B. *)
+  let tick_dec_mem =
+    match Sys.getenv_opt "SA_TICK_DEC_MEM" with
+    | Some "0" -> false
+    | _ -> true
+  in
+  (* Word-copy fusion (komodo size line, 2026-12-26): long runs
+     of interleaved load src+off / store dst+off word pairs
+     (frontend field-by-field copy; audit pool ~4.96MB over
+     8,087 segments, a 257-word segment 3,514B fwd and rev)
+     fuse to one call to a shared direction-preserving loop.
+     Not memcpy: the loop reads and writes one word at a time
+     in the original order, so overlapping src/dst behave
+     exactly as the unrolled sequence (fwd stays fwd, rev
+     stays rev).  Helper contract: rax=src rcx=dst edx=words,
+     clobbers rax/rcx/rdx/r8 only, pins preserved.
+     SA_WORD_COPY=0 restores the plain sequence for A/B. *)
+  let word_copy =
+    match Sys.getenv_opt "SA_WORD_COPY" with
+    | Some "0" -> false
+    | _ -> true
+  in
+  (* Exn-check fusion (komodo size line, 2026-12-26 audit:
+     210,886 sites, 2,943,895B gross): frontend check_exn shape
+     flag=load bounce+24 / br flag -> EXN,OK / EXN: jmp|return.
+     flag is dead after the br (defs=1 uses=0 br_uses=1), so the
+     load+slot-copy+test (4+3+3B strip) fuse to cmp qword
+     [base+24],0 (5B) + je OK, falling through to the EXN tail
+     which emits normally.  cmp reads the full word, so any
+     nonzero flag raises exactly as the load/test did; flags are
+     consumed by the je and no SA value carries them.
+     SA_EXN_CHECK=0 restores the plain sequence for A/B. *)
+  let exn_check =
+    match Sys.getenv_opt "SA_EXN_CHECK" with
+    | Some "0" -> false
+    | _ -> true
+  in
+  (* Bool tag/untag fusion (komodo size line, 2026-12-26 audit:
+     21,340 sites, 213,400B gross): a=shl x,1 / b=add a,1 /
+     c=ashr b,1.  The add only sets bit 0, which the ashr
+     discards, so for every 64-bit x the result is trunc63(x)
+     with or without it; a/b must be dead outside the triple
+     (defs=uses=1, no br use) because their slots are never
+     written.  Fused emission is load x / shl 1 / sar 1 /
+     store c, the same load/store shape the plain Ops use.
+     SA_BOOL_TAG=0 restores the plain sequence for A/B. *)
+  let bool_tag =
+    match Sys.getenv_opt "SA_BOOL_TAG" with
+    | Some "0" -> false
+    | _ -> true
   in
   let alloc_st_mode =
     match Sys.getenv_opt "SA_NO_ALLOC_ST_INLINE" with
@@ -143285,10 +143808,328 @@ let emit_asm ?(link = Static) ?(mode = Whole) ?crate_namespace m =
     e (Printf.sprintf "    .equ SA_HEAP_BYTES, %d"
          (heap_bytes_of_env ()));
   e "    .text";
+  (* Shared word-copy helpers, emitted once per unit only when a
+     >=12-pair run exists in the module (pre-scan is approximate:
+     a run crossing a function boundary only costs the ~40B
+     helper).  rax=src rcx=dst edx=words; one word at a time in
+     the named direction, so overlap matches the unrolled
+     sequence; clobbers rax/rcx/rdx/r8, pins preserved. *)
+  if word_copy then begin
+    let a = m.insts in
+    let na = Array.length a in
+    let rec run j n src dst step delta =
+      if j + 1 < na then
+        match (a.(j).body, a.(j + 1).body) with
+        | (Load { dst = t; base = s2; offset = o; ty = I64;
+                  is_take = false },
+           Store { base = d2; offset = o2; value = Reg t2;
+                   ty = Some I64; _ })
+          when t = t2 && (n = 0 || (s2 = src && d2 = dst
+                    && Int64.sub o2 o = delta)) ->
+            if n = 0 then run (j + 2) 1 s2 d2 0L (Int64.sub o2 o)
+            else if n = 1 then
+              let st = Int64.sub o (match a.(j - 2).body with
+                                    | Load { offset = po; _ } -> po
+                                    | _ -> o) in
+              if st = 8L || st = -8L then run (j + 2) 2 src dst st delta
+              else n
+            else
+              let po = match a.(j - 2).body with
+                | Load { offset = po; _ } -> po | _ -> o in
+              if Int64.sub o po = step then run (j + 2) (n + 1) src dst step delta
+              else n
+        | _ -> n
+      else n
+    in
+    let rec any j =
+      j < na && (run j 0 "" "" 0L 0L >= 12 || any (j + 1))
+    in
+    if any 0 then begin
+      (* 4-word unroll, still load/store interleaved per word in
+         the original direction, so overlap order is unchanged *)
+      e ".Lsa_word_copy_fwd:";
+      e "    cmp edx, 4";
+      e "    jb .Lsa_wc_fwd_tail";
+      e ".Lsa_wc_fwd4:";
+      e "    mov r8, [rax]";
+      e "    mov [rcx], r8";
+      e "    mov r8, [rax + 8]";
+      e "    mov [rcx + 8], r8";
+      e "    mov r8, [rax + 16]";
+      e "    mov [rcx + 16], r8";
+      e "    mov r8, [rax + 24]";
+      e "    mov [rcx + 24], r8";
+      e "    add rax, 32";
+      e "    add rcx, 32";
+      e "    sub edx, 4";
+      e "    cmp edx, 4";
+      e "    jae .Lsa_wc_fwd4";
+      e ".Lsa_wc_fwd_tail:";
+      e "    test edx, edx";
+      e "    je .Lsa_wc_ret";
+      e ".Lsa_wc_fwd1:";
+      e "    mov r8, [rax]";
+      e "    mov [rcx], r8";
+      e "    add rax, 8";
+      e "    add rcx, 8";
+      e "    dec edx";
+      e "    jne .Lsa_wc_fwd1";
+      e ".Lsa_wc_ret:";
+      e "    ret";
+      e ".Lsa_word_copy_rev:";
+      e "    cmp edx, 4";
+      e "    jb .Lsa_wc_rev_tail";
+      e ".Lsa_wc_rev4:";
+      e "    mov r8, [rax]";
+      e "    mov [rcx], r8";
+      e "    mov r8, [rax - 8]";
+      e "    mov [rcx - 8], r8";
+      e "    mov r8, [rax - 16]";
+      e "    mov [rcx - 16], r8";
+      e "    mov r8, [rax - 24]";
+      e "    mov [rcx - 24], r8";
+      e "    sub rax, 32";
+      e "    sub rcx, 32";
+      e "    sub edx, 4";
+      e "    cmp edx, 4";
+      e "    jae .Lsa_wc_rev4";
+      e ".Lsa_wc_rev_tail:";
+      e "    test edx, edx";
+      e "    je .Lsa_wc_ret";
+      e ".Lsa_wc_rev1:";
+      e "    mov r8, [rax]";
+      e "    mov [rcx], r8";
+      e "    sub rax, 8";
+      e "    sub rcx, 8";
+      e "    dec edx";
+      e "    jne .Lsa_wc_rev1";
+      e "    ret"
+    end
+  end;
   let tui_needed = ref false in
   if mode <> Object then begin
     e "sa_text_begin:";
     tui_needed := emit_builtins ~link ~mode m buf;
+    if (alloc_outline <> 0 && mode = Whole) || mode = Runtime then begin
+      (* Lean shared alloc-outline helper (SA_ALLOC_OUTLINE):
+         the inline fast-path body moved here once, so an
+         outlined site is load-size + one call and the runtime
+         cost vs inline is call/ret only -- no register saves,
+         no class recomputation beyond the inline template's.
+         Contract identical to the inline expansion and to
+         .Lsa_heap_alloc: rdi=size -> rax=payload (never 0;
+         OOM dies 235), 16-aligned, zeroed unless nozero entry,
+         header/meta/freelist updates byte-identical, pins
+         survive (only rax/rcx/rdx/rsi/r8-r11/xmm0 touched,
+         rbx/r12-r15 never written).  Entry points encode
+         arena (skip freelist, bump only) and nozero in esi
+         flags.  Size>128, threaded heap (sa_heap_mt<>0), bump
+         exhaustion and any freelist validation mismatch fall
+         back to .Lsa_heap_alloc(_nozero) with no state changed
+         (all validation precedes the unlink; cursor stores
+         only after the bound check), exactly like the inline
+         slow path.  sub rsp,8 on the slow call keeps
+         heap_alloc's entry alignment identical to a direct
+         site call.  Runtime mode always emits it (plus global
+         aliases below) so --object units can outline against
+         any runtime build. *)
+      List.iter
+        (fun (cls, idx) ->
+           List.iter
+             (fun (arena_sfx, nozero_sfx, flags) ->
+                e (Printf.sprintf ".Lsa_alloc_outline%d%s%s_die:"
+                     cls arena_sfx nozero_sfx);
+                e (Printf.sprintf "    mov esi, %d" flags);
+                e (Printf.sprintf "    mov r11d, %d" cls);
+                e (Printf.sprintf "    mov ecx, %d" idx);
+                e "    jmp .Lsa_ao_fixed")
+             [ ("", "", 0); ("", "_nozero", 2); ("_arena", "", 1);
+               ("_arena", "_nozero", 3) ])
+        [ (32, 0); (64, 1); (128, 2) ];
+      e {|.Lsa_alloc_outline_die:
+    xor esi, esi
+    jmp .Lsa_ao_go
+.Lsa_alloc_outline_nozero_die:
+    mov esi, 2
+    jmp .Lsa_ao_go
+.Lsa_alloc_outline_arena_die:
+    mov esi, 1
+    jmp .Lsa_ao_go
+.Lsa_alloc_outline_arena_nozero_die:
+    mov esi, 3
+.Lsa_ao_go:
+    cmp rdi, 128
+    ja .Lsa_ao_slow
+    cmp qword ptr [rip + sa_heap_mt], 0
+    jne .Lsa_ao_slow
+    mov r10, rdi
+    mov r11d, 32
+    xor ecx, ecx
+    cmp r10, 32
+    jbe .Lsa_ao_cls
+    mov r11d, 64
+    mov ecx, 1
+    cmp r10, 64
+    jbe .Lsa_ao_cls
+    mov r11d, 128
+    mov ecx, 2
+    jmp .Lsa_ao_cls
+.Lsa_ao_fixed:
+    cmp qword ptr [rip + sa_heap_mt], 0
+    jne .Lsa_ao_slow
+    mov r10, rdi
+.Lsa_ao_cls:
+    test esi, 1
+    jnz .Lsa_ao_bump
+    lea r8, [rip + sa_heap_freelist]
+    mov rax, qword ptr [r8+rcx*8]
+    test rax, rax
+    jz .Lsa_ao_bump
+    test rax, 15
+    jnz .Lsa_ao_slow
+    lea rdx, [rip + sa_heap]
+    lea r9, [rdx+16]
+    cmp rax, r9
+    jb .Lsa_ao_slow
+    mov r9, qword ptr [rip + sa_heap_cursor]
+    add r9, rdx
+    lea r8, [rax+r11]
+    cmp r8, r9
+    ja .Lsa_ao_slow
+    mov r8, rax
+    sub r8, rdx
+    shr r8, 4
+    lea r9, [rip + sa_heap_meta]
+    lea edx, [rcx+65]
+    cmp byte ptr [r9+r8], dl
+    jne .Lsa_ao_slow
+    mov r8, qword ptr [rax-16]
+    mov r9, r8
+    shr r9, 32
+    cmp r9d, 0xFEEE0001
+    jne .Lsa_ao_slow
+    cmp r8d, r11d
+    jne .Lsa_ao_slow
+    mov rdx, qword ptr [rax]
+    mov r9, rax
+    shr r9, 12
+    xor rdx, r9
+    lea r9, [rip + sa_heap_freelist]
+    mov qword ptr [r9+rcx*8], rdx
+    lea rdx, [rip + sa_heap]
+    mov r8, rax
+    sub r8, rdx
+    shr r8, 4
+    lea r9, [rip + sa_heap_meta]
+    lea edx, [rcx+1]
+    mov byte ptr [r9+r8], dl
+    mov rdx, 0xA110C00100000000
+    or rdx, r11
+    mov qword ptr [rax-16], rdx
+    mov qword ptr [rax-8], r10
+    jmp .Lsa_ao_zero
+.Lsa_ao_bump:
+    mov rdx, qword ptr [rip + sa_heap_cursor]
+    add rdx, 15
+    and rdx, -16
+    lea r9, [rdx+16]
+    add r9, r11
+    cmp r9, SA_HEAP_BYTES
+    ja .Lsa_ao_slow
+    mov qword ptr [rip + sa_heap_cursor], r9
+    lea rax, [rip + sa_heap]
+    lea rax, [rax+rdx+16]
+    mov r8, rdx
+    shr r8, 4
+    lea r9, [rip + sa_heap_meta]
+    lea edx, [rcx+1]
+    mov byte ptr [r9+r8+1], dl
+    mov rdx, 0xA110C00100000000
+    or rdx, r11
+    mov qword ptr [rax-16], rdx
+    mov qword ptr [rax-8], r10
+.Lsa_ao_zero:
+    test esi, 2
+    jnz .Lsa_ao_done
+    xorps xmm0, xmm0
+    movaps [rax], xmm0
+    movaps [rax+16], xmm0
+    cmp r11, 32
+    je .Lsa_ao_done
+    movaps [rax+32], xmm0
+    movaps [rax+48], xmm0
+    cmp r11, 64
+    je .Lsa_ao_done
+    movaps [rax+64], xmm0
+    movaps [rax+80], xmm0
+    movaps [rax+96], xmm0
+    movaps [rax+112], xmm0
+.Lsa_ao_done:
+    ret
+.Lsa_ao_slow:
+    test esi, 2
+    jnz .Lsa_ao_slow_nz
+    sub rsp, 8
+    call .Lsa_heap_alloc
+    add rsp, 8
+    test rax, rax
+    jz .Lsa_alloc_outline_fail
+    ret
+.Lsa_ao_slow_nz:
+    sub rsp, 8
+    call .Lsa_heap_alloc_nozero
+    add rsp, 8
+    test rax, rax
+    jz .Lsa_alloc_outline_fail
+    ret
+.Lsa_alloc_outline_fail:
+    mov edi, 235
+    jmp .Lsa_oom_die|}
+    end;
+    if (clear_outline <> 0 && mode = Whole) || mode = Runtime then begin
+      (* Shared clear-outline helper (SA_CLEAR_OUTLINE):
+         rax = ptr (heap payload, 16-aligned, or stack area,
+         alignment not assumed -- movups), entry encodes the
+         byte count 32/48/64/128, _dyn reads the alloc size
+         class from r11.  Preserves every GPR (rax in/out),
+         flags and xmm15; clobbers only xmm0, exactly the
+         inline sequence's footprint, so pins and the
+         regalloc forwarding facts survive the call
+         (sa_regalloc models these targets specially).
+         Runtime mode always emits it (plus global aliases
+         below) so --object units can outline against any
+         runtime build, like the alloc-outline helper. *)
+      e {|.Lsa_clear_outline_dyn:
+    cmp r11, 32
+    je .Lsa_clear_outline32
+    cmp r11, 64
+    je .Lsa_clear_outline64
+    jmp .Lsa_clear_outline128
+.Lsa_clear_outline128:
+    xorps xmm0, xmm0
+    movups [rax+112], xmm0
+    movups [rax+96], xmm0
+    movups [rax+80], xmm0
+    movups [rax+64], xmm0
+.Lsa_clear_outline64:
+    xorps xmm0, xmm0
+    movups [rax+48], xmm0
+    movups [rax+32], xmm0
+    movups [rax+16], xmm0
+    movups [rax], xmm0
+    ret
+.Lsa_clear_outline48:
+    xorps xmm0, xmm0
+    movups [rax+32], xmm0
+    movups [rax+16], xmm0
+    movups [rax], xmm0
+    ret
+.Lsa_clear_outline32:
+    xorps xmm0, xmm0
+    movups [rax+16], xmm0
+    movups [rax], xmm0
+    ret|}
+    end;
     if mode = Runtime then begin
       (* heap helpers as true global symbols for unit objects *)
       e "    .text";
@@ -143316,6 +144157,29 @@ let emit_asm ?(link = Static) ?(mode = Whole) ?crate_namespace m =
            e "    jmp .Lsa_oom_die")
         [ ("sa_heap_alloc_die", ".Lsa_heap_alloc");
           ("sa_heap_alloc_nozero_die", ".Lsa_heap_alloc_nozero") ];
+      List.iter
+        (fun n ->
+           e (Printf.sprintf "    .globl %s" n);
+           e (Printf.sprintf "%s:" n);
+           e (Printf.sprintf "    jmp .L%s" n))
+        ("sa_alloc_outline_die" :: "sa_alloc_outline_nozero_die"
+         :: "sa_alloc_outline_arena_die"
+         :: "sa_alloc_outline_arena_nozero_die"
+         :: List.concat_map
+              (fun cls ->
+                 List.map
+                   (fun sfx ->
+                      Printf.sprintf "sa_alloc_outline%d%s_die" cls sfx)
+                   [ ""; "_nozero"; "_arena"; "_arena_nozero" ])
+              [ 32; 64; 128 ]);
+      List.iter
+        (fun n ->
+           e (Printf.sprintf "    .globl %s" n);
+           e (Printf.sprintf "%s:" n);
+           e (Printf.sprintf "    jmp .L%s" n))
+        [ "sa_clear_outline32"; "sa_clear_outline48";
+          "sa_clear_outline64"; "sa_clear_outline128";
+          "sa_clear_outline_dyn" ];
       e {|    .globl sa_memmove_rcx
 sa_memmove_rcx:
     cmp rdi, rsi
@@ -143450,10 +144314,16 @@ sa_memmove_rcx:
       m.sigs
   end;
   let bare_aliases = ref 0 in
+  if dce_result.Dce.dead_funcs > 0 || dce_result.Dce.dead_const_count > 0
+  then
+    e (Printf.sprintf "# dce mode=%s dead_funcs=%d dead_consts=%d"
+         (Dce.mode_name dce_mode) dce_result.Dce.dead_funcs
+         dce_result.Dce.dead_const_count);
   if mode <> Runtime then
     List.iter
       (fun fsig ->
          if has_body fsig
+            && not (Hashtbl.mem dce_result.Dce.dead_fids fsig.fid)
             && not (mode = Object && fsig.fkind = Test_func)
          then begin
            (* hark sla-size: SLA copy/release helpers are generated
@@ -143507,7 +144377,7 @@ sa_memmove_rcx:
              Sys.getenv_opt "SA_RET_VOID" <> Some "0"
              && fsig.fkind = Normal && fsig.return_ty = Sa_types.Void
              && not fsig.return_fallible && fsig.fname <> "main";
-           emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_inline ~flush_elide ~modify_inline ~alloc_st_mode ~pure_callees m fsig texts buf;
+           emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_inline ~alloc_outline ~clear_outline ~flush_elide ~modify_inline ~tick_dec_mem ~word_copy ~exn_check ~bool_tag ~alloc_st_mode ~pure_callees m fsig texts buf;
            if regalloc then begin
              (* hark sla-size: SA_REGALLOC=1 post-emission pass *)
              let txt = Buffer.sub buf ra_start (Buffer.length buf - ra_start) in
@@ -143610,6 +144480,7 @@ sa_memmove_rcx:
     texts;
   List.iter
     (fun c ->
+       if not (Hashtbl.mem dce_result.Dce.dead_consts c.cname) then begin
        (* U0 hygiene: function-pointer tables need dynamic relocations
           in PIE mode; .rodata would force TEXTREL.  Static output
           keeps the historical .rodata placement byte-for-byte. *)
@@ -143642,7 +144513,8 @@ sa_memmove_rcx:
             e (Printf.sprintf "    .fill %d, 1, %d" n
                  (match c.crepeat_byte with Some b -> b | None -> 0))
         | None ->
-            e (Printf.sprintf "    .ascii \"%s\"" (escape_ascii c.cbytes)))))
+            e (Printf.sprintf "    .ascii \"%s\"" (escape_ascii c.cbytes))));
+       end)
     m.consts;
   end;
   (* GNU-stack note in every mode: whole-static used to omit it,

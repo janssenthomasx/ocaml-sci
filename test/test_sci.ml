@@ -7485,6 +7485,72 @@ let test_crate_mangling () =
    with e ->
      report "crate mangling same-name link and run" false
        (Printexc.to_string e))
+(* DCE (sci --dce std|full, 2026-12-25): whole mode std drops
+   only unreachable sa_std-origin bodies (user code always
+   stays), full drops every unreachable function plus consts
+   only they referenced; roots are main/@export/@ffi_wrapper/
+   @test/@gpu and vtable slots of live consts.  Object mode
+   never prunes (cross-unit sa_f_ symbols). *)
+let test_dce () =
+  let contains hay needle =
+    let hn = String.length hay and nn = String.length needle in
+    let rec go i =
+      i + nn <= hn && (String.sub hay i nn = needle || go (i + 1))
+    in
+    nn = 0 || go 0
+  in
+  let src =
+    "@extern sa_print_bytes(&msg: ptr, len: u64) -> void\n"
+    ^ "@const OK_MSG = utf8:\"ok\\n\"\n"
+    ^ "@const DEAD_MSG = utf8:\"dead payload\\n\"\n"
+    ^ "@const VT = vtable { call = @dbl }\n"
+    ^ "@dbl(&self: ptr) -> i64:\nL_E:\n"
+    ^ "    v = load self+0 as i64\n    r = add v, v\n"
+    ^ "    !v\n    !self\n    return r\n"
+    ^ "@dead_helper(x: i64) -> i64:\nL_E:\n"
+    ^ "    call @sa_print_bytes(&DEAD_MSG, 10)\n"
+    ^ "    r = add x, 1\n    !x\n    return r\n"
+    ^ "@export kept_export(x: i64) -> i64:\nL_E:\n"
+    ^ "    r = add x, 1\n    !x\n    return r\n"
+    ^ "@main() -> i32:\nL_E:\n"
+    ^ "    vt = &VT\n    fncell = load vt+0 as ptr\n    !vt\n"
+    ^ "    !fncell\n"
+    ^ "    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\n"
+  in
+  let emit ?mode ?dce () =
+    let m = Compile.load_source ~filename:"<test>" src in
+    ignore (Compile.verify m);
+    Emit_asm.emit_asm ?mode ?dce m
+  in
+  (try
+     let off = emit ~dce:Dce.Off () in
+     let std = emit ~dce:Dce.Std () in
+     let full = emit ~dce:Dce.Full () in
+     report "dce off emits dead function and const"
+       (contains off "sa_f_dead_helper:" && contains off "dead payload")
+       "off mode pruned something";
+     report "dce std keeps user dead function"
+       (contains std "sa_f_dead_helper:")
+       "std mode dropped user code";
+     report "dce full drops dead function and its const"
+       (not (contains full "sa_f_dead_helper:")
+        && not (contains full "dead payload")
+        && contains full "# dce mode=full dead_funcs=1 dead_consts=1")
+       "full mode kept dead code";
+     report "dce full keeps vtable slot and @export roots"
+       (contains full "sa_f_dbl:" && contains full "sa_f_kept_export:"
+        && contains full "sa_f_main:")
+       "full mode dropped a root";
+     let default = emit () in
+     report "dce whole-mode default is full, --dce no parses as off"
+       (default = full && Dce.mode_of_string "no" = Some Dce.Off)
+       "default is not full or no alias missing";
+     let obj = emit ~mode:Emit_asm.Object ~dce:Dce.Full () in
+     report "dce object mode never prunes"
+       (contains obj "sa_f_dead_helper:")
+       "object mode pruned a cross-unit-visible symbol"
+   with e ->
+     report "dce" false (Printexc.to_string e))
 
 (* Direct .o U1: Obj_parse ADT + shape classification over the
    object-mode subset.  Every directive/operand form the object
@@ -22427,6 +22493,62 @@ let test_alloc_bump_inline () =
      in
      report "alloc inline 128 asm" (bcode = 0 && bout = "ok\n")
        (Printf.sprintf "code=%d out=[%s]" bcode bout);
+     (* alloc outline (size probe 2026-12-25): SA_ALLOC_OUTLINE=1
+        replaces every inline expansion with one call to the lean
+        shared helper; semantics (zeroing/freelist/nozero) and the
+        OOM die path unchanged, default emission untouched. *)
+     Unix.putenv "SA_ALLOC_OUTLINE" "1";
+     let oasm = Emit_asm.emit_asm bm in
+     Unix.putenv "SA_ALLOC_OUTLINE" "";
+     report "alloc outline asm text"
+       (Util.contains oasm "call .Lsa_alloc_outline128_die"
+        && Util.contains oasm "call .Lsa_alloc_outline128_nozero_die"
+        && Util.contains oasm ".Lsa_ao_go:"
+        && not (Util.contains oasm "alloc_slow"))
+       "outline helper/call not emitted";
+     let osp = Filename.concat bdir "outline.s" in
+     let oop = Filename.concat bdir "outline.o" in
+     let obp = Filename.concat bdir "outline" in
+     let oc = open_out osp in output_string oc oasm; close_out oc;
+     let ocode = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          oop osp obp oop obp obp) in
+     let oout =
+       try let ic = open_in (obp ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "alloc outline asm" (ocode = 0 && oout = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" ocode oout);
+     (* clear outline (size probe 2026-12-25): SA_CLEAR_OUTLINE=1
+        keeps the alloc fast path inline but shares its movaps
+        zero-fill (and full stack_alloc 32/48/64) in one helper;
+        semantics unchanged, default emission untouched. *)
+     Unix.putenv "SA_CLEAR_OUTLINE" "1";
+     let casm = Emit_asm.emit_asm bm in
+     Unix.putenv "SA_CLEAR_OUTLINE" "";
+     report "clear outline asm text"
+       (Util.contains casm "call .Lsa_clear_outline128"
+        && Util.contains casm ".Lsa_clear_outline_dyn:"
+        && Util.contains casm "sa_heap_freelist+16"
+        && not (Util.contains casm "movaps [rax+112], xmm0"))
+       "clear helper/call not emitted or fast path lost";
+     let csp = Filename.concat bdir "clear.s" in
+     let cop = Filename.concat bdir "clear.o" in
+     let cbp = Filename.concat bdir "clear" in
+     let oc = open_out csp in output_string oc casm; close_out oc;
+     let ccode = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          cop csp cbp cop cbp cbp) in
+     let cout =
+       try let ic = open_in (cbp ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "clear outline asm" (ccode = 0 && cout = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" ccode cout);
      (* poisoned freelist (asm only): UAF write overwrites the
         safe-linked fd; the next pop decodes garbage into the
         head, the alloc after must fail inline validation, fall
@@ -22520,6 +22642,521 @@ let test_alloc_bump_inline () =
    bsr.  Churn 200B (class 256) and 1000B (class 1024) blocks:
    every fresh/reused block must read back zero at head/middle/tail
    (stale markers would show if zeroing or the freelist index broke). *)
+(* Tick dec-mem fusion (komodo size line, 2026-12-26): the exact
+   frontend tick shape load bounce+16568 / sub 1 / store / sle 0 /
+   br fuses to dec qword ptr [rax + 16568]; jg ok.  Budget 2 with
+   five ticks reaches 1,0,-1,-2,-3: the call must fire on zero
+   AND on every negative (jg, not jne), four calls total, and the
+   stored word must end at -3.  A site whose decremented value is
+   used afterwards must not fuse (its slot is never written). *)
+let test_tick_dec_mem () =
+  let tick_fn =
+    "@const T_MSG = utf8:\"T\\n\"\n\
+     @ocaml_thr_tick() -> void:\n\
+     L_ENTRY:\n\
+     \    call @sa_print_bytes(&T_MSG, 2)\n\
+     \    return\n\
+     @tick_site(bounce: i64) -> i64:\n\
+     L_ENTRY:\n\
+     \    b = load bounce+16568 as i64\n\
+     \    b = sub b, 1\n\
+     \    store bounce+16568, b as i64\n\
+     \    z = sle b, 0\n\
+     \    br z -> L_TICK, L_TICKOK\n\
+     L_TICK:\n\
+     \    call @ocaml_thr_tick()\n\
+     \    jmp L_TICKOK\n\
+     L_TICKOK:\n\
+     \    return 0\n"
+  in
+  let src =
+    prog
+      (tick_fn
+       ^ "@ffi_wrapper main() -> i32:\n\
+          L_ENTRY:\n\
+          \    bounce = alloc 16640\n\
+          \    store bounce+16568, 2 as i64\n\
+          \    r = call @tick_site(bounce)\n\
+          \    r = call @tick_site(bounce)\n\
+          \    r = call @tick_site(bounce)\n\
+          \    r = call @tick_site(bounce)\n\
+          \    r = call @tick_site(bounce)\n\
+          \    left = load bounce+16568 as i64\n\
+          \    ok = eq left, -3\n\
+          \    br ok -> L_Y, L_N\n\
+          L_Y:\n\
+          \    call @sa_print_bytes(&OK_MSG, 3)\n\
+          \    return 0\n\
+          L_N:\n\
+          \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+          \    return 1\n")
+  in
+  expect_run "tick dec-mem interp" src 0 "T\nT\nT\nT\nok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     report "tick dec-mem asm text"
+       (Util.contains asm "dec qword ptr [rax + 16568]")
+       "dec-mem not emitted";
+     Unix.putenv "SA_TICK_DEC_MEM" "0";
+     let asm_off = Emit_asm.emit_asm m in
+     Unix.putenv "SA_TICK_DEC_MEM" "";
+     report "tick dec-mem SA_TICK_DEC_MEM=0"
+       (not (Util.contains asm_off "dec qword ptr [rax + 16568]"))
+       "SA_TICK_DEC_MEM=0 did not restore plain sequence";
+     let live_src =
+       prog
+         (tick_fn
+          ^ "@tick_live(bounce: i64) -> i64:\n\
+             L_ENTRY:\n\
+             \    b = load bounce+16568 as i64\n\
+             \    b = sub b, 1\n\
+             \    store bounce+16568, b as i64\n\
+             \    z = sle b, 0\n\
+             \    br z -> L_TICK2, L_TICKOK2\n\
+             L_TICK2:\n\
+             \    call @ocaml_thr_tick()\n\
+             \    jmp L_TICKOK2\n\
+             L_TICKOK2:\n\
+             \    return b\n\
+             @ffi_wrapper main() -> i32:\n\
+             L_ENTRY:\n\
+             \    bounce = alloc 16640\n\
+             \    store bounce+16568, 7 as i64\n\
+             \    r0 = call @tick_site(bounce)\n\
+             \    r = call @tick_live(bounce)\n\
+             \    ok = eq r, 5\n\
+             \    br ok -> L_Y, L_N\n\
+             L_Y:\n\
+             \    call @sa_print_bytes(&OK_MSG, 3)\n\
+             \    return 0\n\
+             L_N:\n\
+             \    call @sa_print_bytes(&ERR_MSG, 4)\n\
+             \    return 1\n")
+     in
+     let lm = Compile.load_source ~filename:"<test>" live_src in
+     ignore (Compile.verify lm);
+     Unix.putenv "SA_NO_INLINE" "1";
+     let lasm = Emit_asm.emit_asm lm in
+     Unix.putenv "SA_NO_INLINE" "0";
+     (* tick_site in the same module still fuses; count dec-mem
+        sites: exactly one, so the live-b site did not *)
+     let count_dec =
+       let needle = "dec qword ptr [rax + 16568]" in
+       let nl = String.length needle and hl = String.length lasm in
+       let rec go i acc =
+         if i + nl > hl then acc
+         else if String.sub lasm i nl = needle then go (i + nl) (acc + 1)
+         else go (i + 1) acc
+       in
+       go 0 0
+     in
+     report "tick dec-mem live value not fused" (count_dec = 1)
+       (Printf.sprintf "dec-mem sites=%d, want 1" count_dec);
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_tick_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "tick.s" in
+     let opath = Filename.concat dir "tick.o" in
+     let bpath = Filename.concat dir "tick" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "tick dec-mem asm" (code = 0 && out = "T\nT\nT\nT\nok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     Unix.putenv "SA_TICK_DEC_MEM" "";
+     report "tick dec-mem asm" false (Printexc.to_string e))
+
+(* Word-copy fusion (komodo size line, 2026-12-26): >=12
+   interleaved load/store word pairs fuse to the shared
+   direction-preserving helper.  Fwd overlap dst=src+8 must
+   smear the first word exactly like the unrolled sequence;
+   rev copy must land every word; a temp live after the run
+   must not fuse. *)
+let test_word_copy () =
+  let fns =
+    "@wcopy_fwd(dst: i64, src: i64) -> i64:\nL_ENTRY:\n    v0 = load src+0 as i64\n    store dst+0, v0 as i64\n    v1 = load src+8 as i64\n    store dst+8, v1 as i64\n    v2 = load src+16 as i64\n    store dst+16, v2 as i64\n    v3 = load src+24 as i64\n    store dst+24, v3 as i64\n    v4 = load src+32 as i64\n    store dst+32, v4 as i64\n    v5 = load src+40 as i64\n    store dst+40, v5 as i64\n    v6 = load src+48 as i64\n    store dst+48, v6 as i64\n    v7 = load src+56 as i64\n    store dst+56, v7 as i64\n    v8 = load src+64 as i64\n    store dst+64, v8 as i64\n    v9 = load src+72 as i64\n    store dst+72, v9 as i64\n    v10 = load src+80 as i64\n    store dst+80, v10 as i64\n    v11 = load src+88 as i64\n    store dst+88, v11 as i64\n    v12 = load src+96 as i64\n    store dst+96, v12 as i64\n    v13 = load src+104 as i64\n    store dst+104, v13 as i64\n    v14 = load src+112 as i64\n    store dst+112, v14 as i64\n    v15 = load src+120 as i64\n    store dst+120, v15 as i64\n    v16 = load src+128 as i64\n    store dst+128, v16 as i64\n    v17 = load src+136 as i64\n    store dst+136, v17 as i64\n    v18 = load src+144 as i64\n    store dst+144, v18 as i64\n    v19 = load src+152 as i64\n    store dst+152, v19 as i64\n    return 0\n@wcopy_rev(dst: i64, src: i64) -> i64:\nL_ENTRY:\n    v19 = load src+152 as i64\n    store dst+152, v19 as i64\n    v18 = load src+144 as i64\n    store dst+144, v18 as i64\n    v17 = load src+136 as i64\n    store dst+136, v17 as i64\n    v16 = load src+128 as i64\n    store dst+128, v16 as i64\n    v15 = load src+120 as i64\n    store dst+120, v15 as i64\n    v14 = load src+112 as i64\n    store dst+112, v14 as i64\n    v13 = load src+104 as i64\n    store dst+104, v13 as i64\n    v12 = load src+96 as i64\n    store dst+96, v12 as i64\n    v11 = load src+88 as i64\n    store dst+88, v11 as i64\n    v10 = load src+80 as i64\n    store dst+80, v10 as i64\n    v9 = load src+72 as i64\n    store dst+72, v9 as i64\n    v8 = load src+64 as i64\n    store dst+64, v8 as i64\n    v7 = load src+56 as i64\n    store dst+56, v7 as i64\n    v6 = load src+48 as i64\n    store dst+48, v6 as i64\n    v5 = load src+40 as i64\n    store dst+40, v5 as i64\n    v4 = load src+32 as i64\n    store dst+32, v4 as i64\n    v3 = load src+24 as i64\n    store dst+24, v3 as i64\n    v2 = load src+16 as i64\n    store dst+16, v2 as i64\n    v1 = load src+8 as i64\n    store dst+8, v1 as i64\n    v0 = load src+0 as i64\n    store dst+0, v0 as i64\n    return 0\n"
+  in
+  let src =
+    prog
+      (fns
+       ^ "@ffi_wrapper main() -> i32:\n\
+          L_ENTRY:\n\
+          \    src = alloc 512\n\
+          \    dst = alloc 512\n\
+          \    store src+0, 11 as i64\n\
+          \    store src+8, 22 as i64\n\
+          \    store src+152, 99 as i64\n\
+          \    r = call @wcopy_fwd(dst, src)\n\
+          \    a = load dst+152 as i64\n\
+          \    r2 = call @wcopy_rev(dst, src)\n\
+          \    b = load dst+8 as i64\n\
+          \    shifted = add src, 8\n\
+          \    r3 = call @wcopy_fwd(shifted, src)\n\
+          \    c = load src+152 as i64\n\
+          \    ok1 = eq a, 99\n\
+          \    ok2 = eq b, 22\n\
+          \    ok3 = eq c, 11\n\
+          \    ok = and ok1, ok2\n\
+          \    ok = and ok, ok3\n\
+          \    br ok -> L_Y, L_N\n\
+          L_Y:\n\
+          \    call @sa_print_bytes(&OK_MSG, 3)\n\
+          \    return 0\n\
+          L_N:\n\
+          \    return 1\n")
+  in
+  expect_run "word-copy interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_NO_INLINE" "1";
+     let asm = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "word-copy asm text"
+       (Util.contains asm "call .Lsa_word_copy_fwd"
+        && Util.contains asm "call .Lsa_word_copy_rev")
+       "shared copy helper call not emitted";
+     Unix.putenv "SA_WORD_COPY" "0";
+     let asm_off = Emit_asm.emit_asm m in
+     Unix.putenv "SA_WORD_COPY" "";
+     report "word-copy SA_WORD_COPY=0"
+       (not (Util.contains asm_off "call .Lsa_word_copy"))
+       "SA_WORD_COPY=0 did not restore plain sequence";
+     let live_src =
+       prog
+         ("@wcopy_live(dst: i64, src: i64) -> i64:\nL_ENTRY:\n    v0 = load src+0 as i64\n    store dst+0, v0 as i64\n    v1 = load src+8 as i64\n    store dst+8, v1 as i64\n    v2 = load src+16 as i64\n    store dst+16, v2 as i64\n    v3 = load src+24 as i64\n    store dst+24, v3 as i64\n    v4 = load src+32 as i64\n    store dst+32, v4 as i64\n    v5 = load src+40 as i64\n    store dst+40, v5 as i64\n    v6 = load src+48 as i64\n    store dst+48, v6 as i64\n    v7 = load src+56 as i64\n    store dst+56, v7 as i64\n    v8 = load src+64 as i64\n    store dst+64, v8 as i64\n    v9 = load src+72 as i64\n    store dst+72, v9 as i64\n    v10 = load src+80 as i64\n    store dst+80, v10 as i64\n    v11 = load src+88 as i64\n    store dst+88, v11 as i64\n    v12 = load src+96 as i64\n    store dst+96, v12 as i64\n    v13 = load src+104 as i64\n    store dst+104, v13 as i64\n    v14 = load src+112 as i64\n    store dst+112, v14 as i64\n    v15 = load src+120 as i64\n    store dst+120, v15 as i64\n    v16 = load src+128 as i64\n    store dst+128, v16 as i64\n    v17 = load src+136 as i64\n    store dst+136, v17 as i64\n    v18 = load src+144 as i64\n    store dst+144, v18 as i64\n    v19 = load src+152 as i64\n    store dst+152, v19 as i64\n    return v0\n"
+          ^ "@ffi_wrapper main() -> i32:\n\
+             L_ENTRY:\n\
+             \    src = alloc 512\n\
+             \    dst = alloc 512\n\
+             \    store src+0, 7 as i64\n\
+             \    r = call @wcopy_live(dst, src)\n\
+             \    ok = eq r, 7\n\
+             \    br ok -> L_Y, L_N\n\
+             L_Y:\n\
+             \    call @sa_print_bytes(&OK_MSG, 3)\n\
+             \    return 0\n\
+             L_N:\n\
+             \    return 1\n")
+     in
+     let lm = Compile.load_source ~filename:"<test>" live_src in
+     ignore (Compile.verify lm);
+     Unix.putenv "SA_NO_INLINE" "1";
+     let lasm = Emit_asm.emit_asm lm in
+     Unix.putenv "SA_NO_INLINE" "0";
+     (* v0 is live (returned): its pair stays plain and only
+        the remaining 19 dead-temp pairs fuse *)
+     report "word-copy live temp head not fused"
+       (Util.contains lasm "mov edx, 19")
+       "live-temp head fused or tail run missed";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_wcopy_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "wcopy.s" in
+     let opath = Filename.concat dir "wcopy.o" in
+     let bpath = Filename.concat dir "wcopy" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "word-copy asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     Unix.putenv "SA_WORD_COPY" "";
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "word-copy asm" false (Printexc.to_string e))
+
+let test_sdiv_wrap () =
+  (* SA wrap: INT64_MIN / -1 = INT64_MIN, INT64_MIN % -1 = 0;
+     bare idiv would #DE.  Operands come from memory so the
+     runtime guard (not const folding) is what runs in asm;
+     the last two checks fold at compile time. *)
+  let src =
+    prog
+      ("@ffi_wrapper main() -> i32:\nL_ENTRY:\n\
+        \    buf = alloc 64\n\
+        \    one = 1 as i64\n\
+        \    mn = shl one, 63\n\
+        \    store buf+0, mn as i64\n\
+        \    store buf+8, -1 as i64\n\
+        \    store buf+16, -7 as i64\n\
+        \    a = load buf+0 as i64\n\
+        \    d = load buf+8 as i64\n\
+        \    q = sdiv a, d\n\
+        \    r = srem a, d\n\
+        \    q2 = div a, d\n\
+        \    r2 = rem a, d\n\
+        \    b = load buf+16 as i64\n\
+        \    q3 = sdiv b, d\n\
+        \    r3 = srem b, d\n\
+        \    q4 = sdiv a, 2\n\
+        \    ok1 = eq q, mn\n\
+        \    ok2 = eq r, 0\n\
+        \    ok3 = eq q2, mn\n\
+        \    ok4 = eq r2, 0\n\
+        \    ok5 = eq q3, 7\n\
+        \    ok6 = eq r3, 0\n\
+        \    half = shl one, 62\n\
+        \    neghalf = neg half\n\
+        \    ok7 = eq q4, neghalf\n\
+        \    qc = sdiv -9223372036854775808, -1\n\
+        \    rc = srem -9223372036854775808, -1\n\
+        \    ok8 = eq qc, mn\n\
+        \    ok9 = eq rc, 0\n\
+        \    ok = and ok1, ok2\n\
+        \    ok = and ok, ok3\n\
+        \    ok = and ok, ok4\n\
+        \    ok = and ok, ok5\n\
+        \    ok = and ok, ok6\n\
+        \    ok = and ok, ok7\n\
+        \    ok = and ok, ok8\n\
+        \    ok = and ok, ok9\n\
+        \    !buf\n    !one\n    !mn\n    !a\n    !d\n    !q\n    !r\n    !q2\n    !r2\n    !b\n    !q3\n    !r3\n    !q4\n    !ok1\n    !ok2\n    !ok3\n    !ok4\n    !ok5\n    !ok6\n    !half\n    !neghalf\n    !ok7\n    !qc\n    !rc\n    !ok8\n    !ok9\n\
+        \    br ok -> L_Y, L_N\n\
+        L_Y:\n\
+        \    call @sa_print_bytes(&OK_MSG, 3)\n\
+        \    return 0\n\
+        L_N:\n\
+        \    return 1\n")
+  in
+  expect_run "sdiv-wrap interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     let asm = Emit_asm.emit_asm m in
+     report "sdiv-wrap asm text"
+       (Util.contains asm "cmp rcx, -1" && Util.contains asm "sdiv_wrap")
+       "divisor -1 guard not emitted";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_sdiv_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "sdiv.s" in
+     let opath = Filename.concat dir "sdiv.o" in
+     let bpath = Filename.concat dir "sdiv" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "sdiv-wrap asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e -> report "sdiv-wrap asm" false (Printexc.to_string e))
+
+let test_exn_check () =
+  let src =
+    prog
+      ("@check_ret(bounce: i64) -> i64:\nL_ENTRY:\n    flag = load bounce+24 as i64\n    br flag -> L_EXN, L_OK\nL_EXN:\n    return 1\nL_OK:\n    return 0\n"
+       ^ "@check_jmp(bounce: i64) -> i64:\nL_ENTRY:\n    flag = load bounce+24 as i64\n    br flag -> L_EXN, L_OK\nL_EXN:\n    jmp L_HANDLER\nL_OK:\n    return 0\nL_HANDLER:\n    return 2\n"
+       ^ "@ffi_wrapper main() -> i32:\nL_ENTRY:\n    buf = alloc 256\n    store buf+24, 0 as i64\n    r = call @check_ret(buf)\n    store buf+24, 7 as i64\n    r2 = call @check_ret(buf)\n    r3 = call @check_jmp(buf)\n    store buf+24, 0 as i64\n    r4 = call @check_jmp(buf)\n    ok1 = eq r, 0\n    ok2 = eq r2, 1\n    ok3 = eq r3, 2\n    ok4 = eq r4, 0\n    ok = and ok1, ok2\n    ok = and ok, ok3\n    ok = and ok, ok4\n    br ok -> L_Y, L_N\nL_Y:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    return 1\n")
+  in
+  expect_run "exn-check interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_NO_INLINE" "1";
+     let asm = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "exn-check asm text"
+       (Util.contains asm "cmp qword ptr ["
+        && Util.contains asm "+ 24], 0")
+       "cmp-mem exn check not emitted";
+     Unix.putenv "SA_EXN_CHECK" "0";
+     let asm_off = Emit_asm.emit_asm m in
+     Unix.putenv "SA_EXN_CHECK" "";
+     report "exn-check SA_EXN_CHECK=0"
+       (not (Util.contains asm_off "+ 24], 0"))
+       "SA_EXN_CHECK=0 did not restore plain sequence";
+     (* live flag: returned after the check, must not fuse *)
+     let live_src =
+       prog
+         ("@check_live(bounce: i64) -> i64:\nL_ENTRY:\n    flag = load bounce+24 as i64\n    br flag -> L_EXN, L_OK\nL_EXN:\n    return flag\nL_OK:\n    return flag\n"
+          ^ "@ffi_wrapper main() -> i32:\nL_ENTRY:\n    buf = alloc 256\n    store buf+24, 5 as i64\n    r = call @check_live(buf)\n    ok = eq r, 5\n    br ok -> L_Y, L_N\nL_Y:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    return 1\n")
+     in
+     let lm = Compile.load_source ~filename:"<test>" live_src in
+     ignore (Compile.verify lm);
+     Unix.putenv "SA_NO_INLINE" "1";
+     let lasm = Emit_asm.emit_asm lm in
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "exn-check live flag not fused"
+       (not (Util.contains lasm "+ 24], 0"))
+       "live flag fused";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_exn_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "exn.s" in
+     let opath = Filename.concat dir "exn.o" in
+     let bpath = Filename.concat dir "exn" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "exn-check asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     Unix.putenv "SA_EXN_CHECK" "";
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "exn-check asm" false (Printexc.to_string e))
+
+(* Real frontend shapes (komodo whole-stack A/B 2026-12-27:
+   exn fused 7/257,762, tick 0/27,987): exn is OK-next
+   (br flag -> L_XR, L_XO / L_XO: ...), tick branches on the
+   decremented value with no sle and no type annotations.
+   Negative tick budget must NOT tick under br-on-value
+   semantics (nonzero), unlike the old sle shape. *)
+let test_exn_tick_real_shape () =
+  let src =
+    prog
+      ("@const T_MSG = utf8:\"T\\n\"\n"
+       ^ "@ocaml_thr_tick() -> void:\nL_ENTRY:\n    call @sa_print_bytes(&T_MSG, 2)\n    return\n"
+       ^ "@tick_real(bounce: i64) -> i64:\nL_ENTRY:\n    t1 = load bounce+16568\n    t1 = sub t1, 1\n    store bounce+16568, t1\n    br t1 -> L_TICKOK_1, L_TICK_1\nL_TICK_1:\n    call @ocaml_thr_tick()\nL_TICKOK_1:\n    return 0\n"
+       ^ "@check_real(bounce: i64) -> i64:\nL_ENTRY:\n    t2 = load bounce+24\n    br t2 -> L_XR, L_XO_1\nL_XO_1:\n    return 0\nL_XR:\n    return 1\n"
+       ^ "@ffi_wrapper main() -> i32:\nL_ENTRY:\n    bounce = alloc 16640\n    store bounce+16568, 2 as i64\n    r = call @tick_real(bounce)\n    r = call @tick_real(bounce)\n    r = call @tick_real(bounce)\n    r = call @tick_real(bounce)\n    left = load bounce+16568 as i64\n    store bounce+24, 0 as i64\n    a = call @check_real(bounce)\n    store bounce+24, 7 as i64\n    b = call @check_real(bounce)\n    ok1 = eq left, -2\n    ok2 = eq a, 0\n    ok3 = eq b, 1\n    ok = and ok1, ok2\n    ok = and ok, ok3\n    br ok -> L_Y, L_N\nL_Y:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    call @sa_print_bytes(&ERR_MSG, 4)\n    return 1\n")
+  in
+  expect_run "exn/tick real-shape interp" src 0 "T\nok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_NO_INLINE" "1";
+     let asm = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "exn/tick real-shape asm text"
+       (Util.contains asm "dec qword ptr [rax + 16568]"
+        && Util.contains asm "cmp qword ptr [rax + 24], 0")
+       "real-shape exn/tick not fused";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_realshape_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "rs.s" in
+     let opath = Filename.concat dir "rs.o" in
+     let bpath = Filename.concat dir "rs" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "exn/tick real-shape asm" (code = 0 && out = "T\nok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "exn/tick real-shape asm" false (Printexc.to_string e))
+
+let test_bool_tag () =
+  let src =
+    prog
+      ("@bool_rt(x: i64) -> i64:\nL_ENTRY:\n    a = shl x, 1\n    b = add a, 1\n    c = ashr b, 1\n    return c\n"
+       ^ "@ffi_wrapper main() -> i32:\nL_ENTRY:\n    r1 = call @bool_rt(1)\n    r2 = call @bool_rt(0)\n    r3 = call @bool_rt(-1)\n    r4 = call @bool_rt(4611686018427387904)\n    r5 = call @bool_rt(-4611686018427387905)\n    ok1 = eq r1, 1\n    ok2 = eq r2, 0\n    ok3 = eq r3, -1\n    ok4 = eq r4, -4611686018427387904\n    ok5 = eq r5, 4611686018427387903\n    ok = and ok1, ok2\n    ok = and ok, ok3\n    ok = and ok, ok4\n    ok = and ok, ok5\n    br ok -> L_Y, L_N\nL_Y:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    return 1\n")
+  in
+  expect_run "bool-tag interp" src 0 "ok\n";
+  (try
+     let m = Compile.load_source ~filename:"<test>" src in
+     ignore (Compile.verify m);
+     Unix.putenv "SA_NO_INLINE" "1";
+     let asm = Emit_asm.emit_asm m in
+     Unix.putenv "SA_NO_INLINE" "0";
+     let bool_rt_section a =
+       let i = try String.index a 's' with Not_found -> 0 in
+       ignore i;
+       let marker = "sa_f_bool_rt:" in
+       let rec find j =
+         if j + String.length marker > String.length a then ""
+         else if String.sub a j (String.length marker) = marker then
+           String.sub a j (min 400 (String.length a - j))
+         else find (j + 1)
+       in find 0
+     in
+     report "bool-tag asm text"
+       (Util.contains (bool_rt_section asm) "shl rax, 1"
+        && Util.contains (bool_rt_section asm) "sar rax, 1"
+        && not (Util.contains (bool_rt_section asm) "add rax, 1"))
+       "bool tag/untag not fused";
+     Unix.putenv "SA_BOOL_TAG" "0";
+     let asm_off = Emit_asm.emit_asm m in
+     Unix.putenv "SA_BOOL_TAG" "";
+     report "bool-tag SA_BOOL_TAG=0"
+       (Util.contains (bool_rt_section asm_off) "add rax, 1")
+       "SA_BOOL_TAG=0 did not restore plain sequence";
+     (* live a/b: used after the triple, must not fuse *)
+     let live_src =
+       prog
+         ("@bool_live(x: i64) -> i64:\nL_ENTRY:\n    a = shl x, 1\n    b = add a, 1\n    c = ashr b, 1\n    d = add a, b\n    e = add c, d\n    return e\n"
+          ^ "@ffi_wrapper main() -> i32:\nL_ENTRY:\n    r = call @bool_live(1)\n    ok = eq r, 6\n    br ok -> L_Y, L_N\nL_Y:\n    call @sa_print_bytes(&OK_MSG, 3)\n    return 0\nL_N:\n    return 1\n")
+     in
+     let lm = Compile.load_source ~filename:"<test>" live_src in
+     ignore (Compile.verify lm);
+     Unix.putenv "SA_NO_INLINE" "1";
+     let lasm = Emit_asm.emit_asm lm in
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "bool-tag live temps not fused"
+       (Util.contains lasm "add rax, 1")
+       "live a/b fused";
+     let dir =
+       let base = Filename.temp_file "ocaml_sci_bool_" "" in
+       (try Sys.remove base with _ -> ());
+       Unix.mkdir base 0o755; base
+     in
+     let spath = Filename.concat dir "bool.s" in
+     let opath = Filename.concat dir "bool.o" in
+     let bpath = Filename.concat dir "bool" in
+     let oc = open_out spath in output_string oc asm; close_out oc;
+     let code = Sys.command
+       (Printf.sprintf "as -o %s %s && ld -o %s %s && timeout 20 %s > %s.out"
+          opath spath bpath opath bpath bpath) in
+     let out =
+       try let ic = open_in (bpath ^ ".out") in
+         let s = really_input_string ic (in_channel_length ic) in
+         close_in ic; s
+       with _ -> ""
+     in
+     report "bool-tag asm" (code = 0 && out = "ok\n")
+       (Printf.sprintf "code=%d out=[%s]" code out)
+   with e ->
+     Unix.putenv "SA_BOOL_TAG" "";
+     Unix.putenv "SA_NO_INLINE" "0";
+     report "bool-tag asm" false (Printexc.to_string e))
+
+
 let test_alloc_free_slim () =
   let src =
     prog
@@ -38351,6 +38988,326 @@ let test_hark_density () =
      ^ "    !r\n    return 0\n")
     0 ""
 
+
+(* Capability contract FS/NET boundary (default-on, legacy passes
+   via call-graph inference + entry-policy root grant). *)
+let test_cap_contract () =
+  let fs_extern =
+    "@extern sa_fs_file_open(&path: ptr, path_len: u64, flags: i32) -> i64\n"
+  in
+  let net_extern =
+    "@extern sa_net_tcp_connect(&host: ptr, host_len: u64, port: u16) -> i64\n"
+  in
+  (* probe 1: annotated without cap_fs calling FS extern -> reject *)
+  expect_trap "cap-contract no-fs token fs call rejected"
+    (fs_extern
+     ^ "@reader(c: cap_net(i64), &p: ptr) -> i64:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n")
+    Trap.Capability_mismatch;
+  (* probe 2: annotated cap_net_none calling NET extern -> reject *)
+  expect_trap "cap-contract no-net token socket call rejected"
+    (net_extern
+     ^ "@dialer(c: cap_net_none(i64), &h: ptr) -> i64:\nL_ENTRY:\n    r = call @sa_net_tcp_connect(&h, 1, 80)\n    return r\n")
+    Trap.Capability_mismatch;
+  (* probe 3: pure local annotated function passes *)
+  expect_ok "cap-contract pure local annotated passes"
+    "@pure(c: cap_fs_none(i64), x: i64) -> i64:\nL_ENTRY:\n    y = add x, 1\n    !c\n    return y\n";
+  (* probe 4: forged assume rejected *)
+  expect_trap "cap-contract forged assume rejected"
+    (fs_extern
+     ^ "@reader(c: cap_fs_none(i64), &p: ptr) -> i64:\nL_ENTRY:\n    assume_cap cap_fs from forged:1\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n")
+    Trap.Capability_mismatch;
+  (* laundering: annotated-none calling legacy FS helper -> reject *)
+  expect_trap "cap-contract legacy helper laundering rejected"
+    (fs_extern
+     ^ "@helper(&p: ptr) -> i64:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n"
+     ^ "@pure(c: cap_fs_none(i64), &p: ptr) -> i64:\nL_ENTRY:\n    r = call @helper(&p)\n    return r\n")
+    Trap.Capability_mismatch;
+  (* legacy unannotated chain from root passes (entry grant) *)
+  expect_ok "cap-contract legacy chain from main passes"
+    (fs_extern ^ net_extern
+     ^ "@helper(&p: ptr) -> i64:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n"
+     ^ "@main() -> i32:\nL_ENTRY:\n    buf = alloc 8\n    r = call @helper(&buf)\n    !r\n    !buf\n    return 0\n");
+  (* annotated holding cap_fs may call FS extern *)
+  expect_ok "cap-contract cap_fs holder fs call passes"
+    (fs_extern
+     ^ "@reader(c: cap_fs(i64), &p: ptr) -> i64:\nL_ENTRY:\n    assert_cap cap_fs\n    r = call @sa_fs_file_open(&p, 1, 0)\n    !c\n    return r\n");
+  (* entry-policy assume in root grants annotated root *)
+  expect_ok "cap-contract entry policy assume root passes"
+    (fs_extern
+     ^ "@main(c: cap_fs_none(i64)) -> i32:\nL_ENTRY:\n    assume_cap cap_fs from entry_policy\n    buf = alloc 8\n    r = call @sa_fs_file_open(&buf, 1, 0)\n    !r\n    !buf\n    !c\n    return 0\n");
+  (* token linearity: passing token twice rejected *)
+  expect_trap "cap-contract token double use rejected"
+    ("@sink(c: cap_fs(i64)) -> i64:\nL_ENTRY:\n    return c\n"
+     ^ "@fwd(c: cap_fs(i64)) -> i64:\nL_ENTRY:\n    a = call @sink(c)\n    b = call @sink(c)\n    r = add a, b\n    return r\n")
+    Trap.Capability_mismatch;
+
+  (* --- unit 2: registration provenance + predicates --- *)
+  (* registered contract assume grants annotated non-root *)
+  expect_ok "cap-contract registered contract assume passes"
+    ("contract reader_fs cap_fs line 12\n" ^ fs_extern
+     ^ "@reader(c: cap_fs_none(i64), &p: ptr) -> i64:\nL_ENTRY:\n    assume_cap cap_fs from contract:reader_fs:12\n    r = call @sa_fs_file_open(&p, 1, 0)\n    !c\n    return r\n");
+  (* unregistered contract source is forged *)
+  expect_trap "cap-contract unregistered contract assume rejected"
+    (fs_extern
+     ^ "@reader(c: cap_fs_none(i64), &p: ptr) -> i64:\nL_ENTRY:\n    assume_cap cap_fs from contract:ghost:12\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n")
+    Trap.Capability_mismatch;
+  (* wrong line does not trace *)
+  expect_trap "cap-contract contract wrong line rejected"
+    ("contract reader_fs cap_fs line 12\n" ^ fs_extern
+     ^ "@reader(c: cap_fs_none(i64), &p: ptr) -> i64:\nL_ENTRY:\n    assume_cap cap_fs from contract:reader_fs:99\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n")
+    Trap.Capability_mismatch;
+  (* pred contract cannot grant a capability *)
+  expect_trap "cap-contract pred contract cap assume rejected"
+    ("contract bounds pred line 3\n" ^ fs_extern
+     ^ "@reader(c: cap_fs_none(i64), &p: ptr) -> i64:\nL_ENTRY:\n    assume_cap cap_fs from contract:bounds:3\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n")
+    Trap.Capability_mismatch;
+  (* duplicate registration rejected *)
+  expect_trap "cap-contract duplicate registration rejected"
+    ("contract a cap_fs line 1\ncontract a cap_fs line 1\n"
+     ^ "@main() -> i32:\nL_ENTRY:\n    return 0\n")
+    Trap.Capability_mismatch;
+  (* registration inside a function body rejected *)
+  expect_trap "cap-contract in-body registration rejected"
+    "@main() -> i32:\nL_ENTRY:\n    contract a cap_fs line 1\n    return 0\n"
+    Trap.Capability_mismatch;
+  (* assume grant is not retroactive over an earlier call *)
+  expect_trap "cap-contract assume after call rejected"
+    ("contract reader_fs cap_fs line 12\n" ^ fs_extern
+     ^ "@reader(c: cap_fs_none(i64), &p: ptr) -> i64:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    assume_cap cap_fs from contract:reader_fs:12\n    return r\n")
+    Trap.Capability_mismatch;
+  (* macro-generated assume / registration rejected *)
+  expect_trap "cap-contract macro assume rejected"
+    ("[MACRO] MINT\n    assume_cap cap_fs from entry_policy\n[END_MACRO]\n"
+     ^ fs_extern
+     ^ "@main(c: cap_fs_none(i64)) -> i32:\nL_ENTRY:\n    EXPAND MINT\n    buf = alloc 8\n    r = call @sa_fs_file_open(&buf, 1, 0)\n    !r\n    !buf\n    !c\n    return 0\n")
+    Trap.Capability_mismatch;
+  expect_trap "cap-contract macro registration rejected"
+    ("[MACRO] REG\n    contract a cap_fs line 1\n[END_MACRO]\nEXPAND REG\n"
+     ^ "@main() -> i32:\nL_ENTRY:\n    return 0\n")
+    Trap.Capability_mismatch;
+  (* predicate: assume bounds, assert entailed + runtime ok *)
+  expect_run "cap-contract assert_pred proven runs"
+    ("contract bounds pred line 3\n"
+     ^ "@main() -> i32:\nL_ENTRY:\n    x = add 40, 2\n    assume_pred x le 100 from contract:bounds:3\n    assert_pred x lt 101\n    assert_pred x ge 0\n    return 0\n")
+    0 "";
+  (* predicate: transitive difference constraints x<=y, y<=10 |- x<=10;
+     contradicting assert rejected *)
+  expect_trap "cap-contract assert_pred contradicting rejected"
+    ("contract bounds pred line 3\n"
+     ^ "@f(x: i64, y: i64) -> i64:\nL_ENTRY:\n    assume_pred x le y from contract:bounds:3\n    assume_pred y le 10 from contract:bounds:3\n    assert_pred x gt 10\n    return x\n")
+    Trap.Capability_mismatch;
+  (* inconsistent assumes rejected *)
+  expect_trap "cap-contract inconsistent assume_pred rejected"
+    ("contract bounds pred line 3\n"
+     ^ "@f(x: i64) -> i64:\nL_ENTRY:\n    assume_pred x le 0 from contract:bounds:3\n    assume_pred x ge 1 from contract:bounds:3\n    return x\n")
+    Trap.Capability_mismatch;
+  (* forged assume_pred rejected *)
+  expect_trap "cap-contract forged assume_pred rejected"
+    "@f(x: i64) -> i64:\nL_ENTRY:\n    assume_pred x le 0 from contract:ghost:1\n    return x\n"
+    Trap.Capability_mismatch;
+  (* ne cannot be assumed *)
+  expect_trap "cap-contract assume_pred ne rejected"
+    ("contract bounds pred line 3\n"
+     ^ "@f(x: i64) -> i64:\nL_ENTRY:\n    assume_pred x ne 0 from contract:bounds:3\n    return x\n")
+    Trap.Capability_mismatch;
+  (* writing the register drops the assumed fact: assert that would
+     contradict the stale fact is now a plain runtime check *)
+  expect_run "cap-contract pred dropped on write runs"
+    ("contract bounds pred line 3\n"
+     ^ "@main() -> i32:\nL_ENTRY:\n    x = add 1, 1\n    assume_pred x le 10 from contract:bounds:3\n    x = add x, 100\n    assert_pred x gt 10\n    return 0\n")
+    0 "";
+  (* assert_pred runtime failure traps in interp: panic 63, which
+     run_module maps to exit 128 + 63 = 191 (same as ASM exit) *)
+  expect_run "cap-contract assert_pred runtime trap"
+    "@main() -> i32:\nL_ENTRY:\n    x = add 40, 2\n    assert_pred x lt 10\n    return 0\n"
+    191 "";
+  (* dump-cap: per-function sets, call-chain source, entry verdict *)
+  let dump_src =
+    fs_extern ^ net_extern
+    ^ "@helper(&p: ptr) -> i64:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n"
+    ^ "@main() -> i32:\nL_ENTRY:\n    buf = alloc 8\n    r = call @helper(&buf)\n    !r\n    !buf\n    return 0\n"
+    ^ "@reader(c: cap_fs_none(i64), &p: ptr) -> i64:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n"
+  in
+  let rows =
+    Cap_contract.dump_rows
+      (Compile.load_source ~filename:"<test>" dump_src)
+  in
+  let row name = List.find (fun r -> r.Cap_contract.d_name = name) rows in
+  check "cap-dump main entry covered by entry policy"
+    ((row "main").Cap_contract.d_entry_coverage = Some true
+     && (row "main").Cap_contract.d_verdict = "covered_entry_policy"
+     && (row "main").Cap_contract.d_required = 1);
+  check "cap-dump helper propagates requirement"
+    ((row "helper").Cap_contract.d_verdict = "propagated_to_caller"
+     && (row "helper").Cap_contract.d_entry_coverage = None);
+  check "cap-dump annotated none uncovered, no trap"
+    ((row "reader").Cap_contract.d_verdict = "uncovered"
+     && (row "reader").Cap_contract.d_missing = 1
+     && Cap_contract.dump_has_uncovered rows);
+  check "cap-dump call-chain source main to extern"
+    (List.assoc_opt "cap_fs" (row "main").Cap_contract.d_sources
+     = Some [ "main"; "helper"; "sa_fs_file_open" ]);
+  let text = Cap_contract.dump_text rows in
+  let json = Cap_contract.dump_json rows in
+  check "cap-dump text carries verdict and chain"
+    (Util.contains text "verdict=uncovered"
+     && Util.contains text "main -> helper -> sa_fs_file_open");
+  check "cap-dump json schema and verdict"
+    (Util.contains json "\"schema\":\"sa.cap-dump/1\""
+     && Util.contains json "\"entry_coverage\":true"
+     && Util.contains json "\"verdict\":\"uncovered\"");
+  (* --- unit 3: fails registration + derivation + dump fields --- *)
+  (* declared fails io over an FS extern: derivation matches *)
+  expect_ok "fails declared io fs call passes"
+    (fs_extern
+     ^ "@reader(&p: ptr) -> i64 fails io:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n");
+  (* invalid kind / none mixed with kinds are forbidden syntax *)
+  expect_trap "fails unknown kind rejected"
+    "@f(x: i64) -> i64 fails bogus:\nL_ENTRY:\n    return x\n"
+    Trap.Forbidden_syntax;
+  expect_trap "fails none mixed rejected"
+    "@f(x: i64) -> i64 fails none,io:\nL_ENTRY:\n    return x\n"
+    Trap.Forbidden_syntax;
+  (* forged / macro / wrong-kind handle rejected *)
+  expect_trap "fails forged handle rejected"
+    (fs_extern
+     ^ "@reader(&p: ptr) -> i64 fails none:\nL_ENTRY:\n    handle fails=io from contract:ghost:1\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n")
+    Trap.Capability_mismatch;
+  expect_trap "fails cap contract cannot authorize handle"
+    ("contract a cap_fs line 1\n" ^ fs_extern
+     ^ "@reader(&p: ptr) -> i64 fails none:\nL_ENTRY:\n    handle fails=io from contract:a:1\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n")
+    Trap.Capability_mismatch;
+  expect_trap "fails macro handle rejected"
+    ("[MACRO] H\n    handle fails=io from entry_policy\n[END_MACRO]\n"
+     ^ fs_extern
+     ^ "@main() -> i32:\nL_ENTRY:\n    EXPAND H\n    buf = alloc 8\n    r = call @sa_fs_file_open(&buf, 1, 0)\n    !r\n    !buf\n    return 0\n")
+    Trap.Capability_mismatch;
+  (* derivation: helper io propagates to main (legacy root accepts
+     all), handle before the call subtracts, handle after does not,
+     unclassified extern is unknown, declared extern wins *)
+  let fails_src =
+    "contract h1 fails line 7\n" ^ fs_extern ^ net_extern
+    ^ "@extern my_foreign(&p: ptr) -> i64 fails parse\n"
+    ^ "@extern mystery(&p: ptr) -> i64\n"
+    ^ "@helper(&p: ptr) -> i64 fails io:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n"
+    ^ "@safe(&p: ptr) -> i64 fails none:\nL_ENTRY:\n    handle fails=io from contract:h1:7\n    r = call @helper(&p)\n    return r\n"
+    ^ "@late(&p: ptr) -> i64 fails none:\nL_ENTRY:\n    r = call @helper(&p)\n    handle fails=io from contract:h1:7\n    return r\n"
+    ^ "@dialer(&p: ptr) -> i64 fails io:\nL_ENTRY:\n    r = call @sa_net_tcp_connect(&p, 1, 80)\n    return r\n"
+    ^ "@main() -> i32:\nL_ENTRY:\n    buf = alloc 8\n    a = call @helper(&buf)\n    b = call @my_foreign(&buf)\n    c = call @mystery(&buf)\n    !a\n    !b\n    !c\n    !buf\n    return 0\n"
+  in
+  let frows =
+    Cap_contract.dump_rows
+      (Compile.load_source ~filename:"<test>" fails_src)
+  in
+  let frow name = List.find (fun r -> r.Cap_contract.d_name = name) frows in
+  check "fails helper required io covered by declaration"
+    ((frow "helper").Cap_contract.d_fails_required = Syntax.fails_io_bit
+     && (frow "helper").Cap_contract.d_fails_unhandled = 0
+     && (frow "helper").Cap_contract.d_fails_verdict = "fails_covered");
+  check "fails handle before call subtracts"
+    ((frow "safe").Cap_contract.d_fails_required = 0
+     && (frow "safe").Cap_contract.d_fails_handled = Syntax.fails_io_bit
+     && (frow "safe").Cap_contract.d_fails_unhandled = 0);
+  check "fails handle after call does not subtract"
+    ((frow "late").Cap_contract.d_fails_required = Syntax.fails_io_bit
+     && (frow "late").Cap_contract.d_fails_unhandled
+        = Syntax.fails_io_bit
+     && (frow "late").Cap_contract.d_fails_verdict = "fails_unhandled");
+  check "fails net extern beyond declared io is unhandled in dump"
+    ((frow "dialer").Cap_contract.d_fails_required
+     = Syntax.fails_net_bit
+     && (frow "dialer").Cap_contract.d_fails_unhandled
+        = Syntax.fails_net_bit);
+  check "fails main derives io+parse+unknown, legacy root accepts all"
+    ((frow "main").Cap_contract.d_fails_required
+     = (Syntax.fails_io_bit lor Syntax.fails_parse_bit
+        lor Syntax.fails_unknown_bit)
+     && (frow "main").Cap_contract.d_fails_unhandled = 0
+     && (frow "main").Cap_contract.d_fails_verdict
+        = "fails_covered_entry_policy");
+  check "fails source chain main to fs extern"
+    (List.assoc_opt "io" (frow "main").Cap_contract.d_fails_sources
+     = Some [ "main"; "helper"; "sa_fs_file_open" ]);
+  let ftext = Cap_contract.dump_text frows in
+  let fjson = Cap_contract.dump_json frows in
+  check "fails dump text and json fields"
+    (Util.contains ftext "fails_required=io+parse+unknown"
+     && Util.contains ftext "fails io source: main -> helper"
+     && Util.contains fjson "\"fails_required\":[\"io\",\"parse\",\"unknown\"]"
+     && Util.contains fjson "\"fails_verdict\":\"fails_unhandled\"");
+  (* --- unit 4: declared-set / narrowed-entry enforcement in
+     check (verify path), not just dump reporting --- *)
+  expect_trap "fails unit4 declared none fs call rejected"
+    (fs_extern
+     ^ "@reader(&p: ptr) -> i64 fails none:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n")
+    Trap.Capability_mismatch;
+  expect_trap "fails unit4 declared io net call rejected"
+    (net_extern
+     ^ "@dialer(&p: ptr) -> i64 fails io:\nL_ENTRY:\n    r = call @sa_net_tcp_connect(&p, 1, 80)\n    return r\n")
+    Trap.Capability_mismatch;
+  (* handle before the call subtracts in enforcement too *)
+  expect_ok "fails unit4 handle before call declared none passes"
+    ("contract h1 fails line 7\n" ^ fs_extern
+     ^ "@helper(&p: ptr) -> i64 fails io:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n"
+     ^ "@safe(&p: ptr) -> i64 fails none:\nL_ENTRY:\n    handle fails=io from contract:h1:7\n    r = call @helper(&p)\n    return r\n");
+  (* handle after the call does not subtract *)
+  expect_trap "fails unit4 handle after call rejected"
+    ("contract h1 fails line 7\n" ^ fs_extern
+     ^ "@helper(&p: ptr) -> i64 fails io:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n"
+     ^ "@late(&p: ptr) -> i64 fails none:\nL_ENTRY:\n    r = call @helper(&p)\n    handle fails=io from contract:h1:7\n    return r\n")
+    Trap.Capability_mismatch;
+  (* legacy helper does not launder failures into a declared set *)
+  expect_trap "fails unit4 legacy helper laundering rejected"
+    (fs_extern
+     ^ "@helper(&p: ptr) -> i64:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n"
+     ^ "@pure(&p: ptr) -> i64 fails none:\nL_ENTRY:\n    r = call @helper(&p)\n    return r\n")
+    Trap.Capability_mismatch;
+  (* narrowed root is held to its declaration *)
+  expect_trap "fails unit4 narrowed main rejected"
+    (fs_extern
+     ^ "@helper(&p: ptr) -> i64:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n"
+     ^ "@main() -> i32 fails none:\nL_ENTRY:\n    buf = alloc 8\n    r = call @helper(&buf)\n    !r\n    !buf\n    return 0\n")
+    Trap.Capability_mismatch;
+  (* legacy root with no declaration stays accepted-all *)
+  expect_ok "fails unit4 legacy main accepts all passes"
+    (fs_extern
+     ^ "@helper(&p: ptr) -> i64:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n"
+     ^ "@main() -> i32:\nL_ENTRY:\n    buf = alloc 8\n    r = call @helper(&buf)\n    !r\n    !buf\n    return 0\n");
+  (* entry-policy handle in a narrowed root subtracts *)
+  expect_ok "fails unit4 entry handle narrowed main passes"
+    (fs_extern
+     ^ "@main() -> i32 fails none:\nL_ENTRY:\n    handle fails=io from entry_policy\n    buf = alloc 8\n    r = call @sa_fs_file_open(&buf, 1, 0)\n    !r\n    !buf\n    return 0\n");
+  (* declared extern set wins over the backend table, both ways *)
+  expect_ok "fails unit4 extern declared none passes"
+    ("@extern mystery(&p: ptr) -> i64 fails none\n"
+     ^ "@pure(&p: ptr) -> i64 fails none:\nL_ENTRY:\n    r = call @mystery(&p)\n    return r\n");
+  expect_trap "fails unit4 extern declared parse rejected"
+    ("@extern my_foreign(&p: ptr) -> i64 fails parse\n"
+     ^ "@pure(&p: ptr) -> i64 fails none:\nL_ENTRY:\n    r = call @my_foreign(&p)\n    return r\n")
+    Trap.Capability_mismatch;
+  (* unclassified extern is unknown, never silently failure-free *)
+  expect_trap "fails unit4 unclassified extern unknown rejected"
+    ("@extern mystery(&p: ptr) -> i64\n"
+     ^ "@pure(&p: ptr) -> i64 fails io,net,oom,parse,arith:\nL_ENTRY:\n    r = call @mystery(&p)\n    return r\n")
+    Trap.Capability_mismatch;
+  (* indirect call charges unknown *)
+  expect_trap "fails unit4 indirect unknown rejected"
+    "@pure(fn: ptr, &p: ptr) -> i64 fails none:\nL_ENTRY:\n    r = call_indirect fn(&p)\n    return r\n"
+    Trap.Capability_mismatch;
+  expect_ok "fails unit4 indirect declared unknown passes"
+    "@pure(fn: ptr, &p: ptr) -> i64 fails unknown:\nL_ENTRY:\n    r = call_indirect fn(&p)\n    return r\n";
+  (* mutual recursion settles: io declared on both sides passes,
+     none on the entry side is caught through the cycle *)
+  expect_ok "fails unit4 mutual recursion declared io passes"
+    (fs_extern
+     ^ "@a(&p: ptr) -> i64 fails io:\nL_ENTRY:\n    r = call @b(&p)\n    return r\n"
+     ^ "@b(&p: ptr) -> i64 fails io:\nL_ENTRY:\n    r = call @sa_fs_file_open(&p, 1, 0)\n    return r\n");
+  expect_trap "fails unit4 mutual recursion none rejected"
+    (fs_extern
+     ^ "@a(&p: ptr) -> i64 fails none:\nL_ENTRY:\n    r = call @b(&p)\n    return r\n"
+     ^ "@b(&p: ptr) -> i64:\nL_ENTRY:\n    r = call @a(&p)\n    s = call @sa_fs_file_open(&p, 1, 0)\n    return s\n")
+    Trap.Capability_mismatch
+
 let () =
   test_hark_density ();
   test_tui_pty ();
@@ -38401,6 +39358,7 @@ let () =
   test_dtls_server ~sigalg:"rsa_pkcs1_sha512" "";
   test_dtls_server_asm ~sigalg:"rsa_pkcs1_sha512" "";
   test_types ();
+  test_cap_contract ();
   test_boundary ();
   test_canonicalize_root ();
   test_source_cap ();
@@ -38439,6 +39397,7 @@ let () =
   test_sigpipe_asm ();
   test_object_mode ();
   test_crate_mangling ();
+  test_dce ();
   test_gc_modify_inline ();
   test_gc_alloc_st_inline ();
   test_obj_parse ();
@@ -38494,6 +39453,12 @@ let () =
   test_alloc_nozero ();
   test_heap_mt_lazy ();
   test_alloc_bump_inline ();
+  test_tick_dec_mem ();
+  test_word_copy ();
+  test_sdiv_wrap ();
+  test_exn_check ();
+  test_exn_tick_real_shape ();
+  test_bool_tag ();
   test_alloc_free_slim ();
   test_wide_compare ();
   test_wide_scan ();

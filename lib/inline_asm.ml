@@ -879,6 +879,14 @@ let expand_function plan (caller : func_sig) =
                    Some (Assume_safe { dst = rn dst; src = rn src })
                | Assume_borrow { dst; src; mut } ->
                    Some (Assume_borrow { dst = rn dst; src = rn src; mut })
+               | Assume_cap _ | Assert_cap _ | Register_contract _ | Handle_fails _ as b ->
+                   Some b
+               | Assume_pred { reg; op; bound; source } ->
+                   Some
+                     (Assume_pred
+                        { reg = rn reg; op; bound = rv bound; source })
+               | Assert_pred { reg; op; bound } ->
+                   Some (Assert_pred { reg = rn reg; op; bound = rv bound })
                | Transfer { container; value_reg } ->
                    Some (Transfer { container = rn container;
                                     value_reg = rn value_reg })

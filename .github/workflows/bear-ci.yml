@@ -1,0 +1,87 @@
+# BEAR CI for branches without defcache suites: test_sci + obj_encode_test only.
+# Adapted from bear-defcache-all100-20261225 bear-ci.yml (which also runs
+# def_cache_test/defcache_all100 and TEST_SCI_SHARD, absent on these branches).
+name: bear-ci
+
+on:
+  push:
+    branches: ["bear-**"]
+  workflow_dispatch:
+
+concurrency:
+  group: bear-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: test_sci
+            exe: test_sci
+          - suite: obj_encode_test
+            exe: obj_encode_test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install runtime libraries
+        # Probes dlopen these sonames: libngtcp2.so.9,
+        # libngtcp2_crypto_gnutls.so.2, libnghttp3.so.3,
+        # libtree-sitter.so.0, libsecret-1.so.0, libbrotlidec.so.1,
+        # libzstd.so.1, libgnutls.so.30. Runner image ships no apt
+        # lists, so update first (install without it exits 100 and
+        # the ssh/asm-e2e probes then fail on missing libraries).
+        # Strict: a failed install must redden this step, not warn.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libngtcp2-dev libngtcp2-crypto-gnutls-dev \
+            libnghttp3-dev libtree-sitter-dev libsecret-1-0 \
+            libbrotli1 libzstd1 libgnutls30
+      - name: Ensure no sshd on 127.0.0.1:22
+        # ssh probe / asm e2e probe4 expect client_connect to
+        # 127.0.0.1:22 to fail with Net(7). If the runner image
+        # runs sshd, the handshake reaches a real server and the
+        # status differs. Stop it and verify the port is closed;
+        # fail loudly here rather than skipping the probes.
+        run: |
+          sudo systemctl stop ssh.socket ssh sshd 2>/dev/null || true
+          sudo service ssh stop 2>/dev/null || true
+          sudo ss -tlnp | grep -E ':22 ' || true
+          sudo fuser -k 22/tcp 2>/dev/null || true
+          sleep 1
+          if ss -tln | grep -qE '127\.0\.0\.1:22 |\[::1\]:22 |0\.0\.0\.0:22 |\[::\]:22 '; then
+            echo "::error::port 22 still listening"; ss -tlnp || ss -tln; exit 1
+          fi
+          echo "port 22 closed"
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 4.14.1
+      - name: Install dune
+        run: opam install -y dune
+      - name: Build
+        run: opam exec -- dune build -j 4
+      - name: Run ${{ matrix.suite }}
+        run: |
+          set -o pipefail
+          rc=0
+          ./_build/default/test/${{ matrix.exe }}.exe > test-output.log 2>&1 || rc=$?
+          cat test-output.log
+          grep '^FAIL' test-output.log | while IFS= read -r line; do
+            echo "::error::$line"
+          done || true
+          tail -n 3 test-output.log
+          exit $rc
+      - name: Upload log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-${{ matrix.exe }}-${{ strategy.job-index }}
+          path: test-output.log
+          if-no-files-found: ignore
