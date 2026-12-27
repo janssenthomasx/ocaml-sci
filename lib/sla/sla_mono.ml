@@ -129,6 +129,45 @@ type ctx = {
       (* top-level [using] module prefixes in declaration
          order (BI using static extension) *)
   using_scopes : string list ref;
+  gmethods :
+    (string * string, func_decl * self_kind * ty) Hashtbl.t;
+      (* slabob R7-B generic method templates
+         ([fn fail<T>(&self, x: T) -> T], lang.rt) keyed by
+         (target, method); instantiated per call site with
+         [T] bound from the arguments, like generic
+         functions.  The template params exclude [self]. *)
+  gmethod_queue :
+    (string * string * func_decl * self_kind * ty
+     * (string * ty) list)
+    Queue.t;
+  gmethod_started : (string * string, unit) Hashtbl.t;
+  dyn_templates : (string, func_decl) Hashtbl.t;
+      (* slabob R7-B [dyn Fn] templates: free functions with
+         a [Closure_ty] (or [&dyn Fn]) parameter, or a
+         [&dyn Fn] return ([clock]).  Never emitted as-is;
+         each call site defunctionalizes: the closure/fn
+         item argument becomes a synthesized helper
+         function (captures as extra parameters) and the
+         callee is cloned without the closure parameter,
+         its [f(args)] calls rewritten to the helper.  No
+         SA indirect call is needed. *)
+  dyn_queue :
+    (func_decl * (string * (string * string list)) list)
+    Queue.t;
+      (* clones/helpers awaiting body rewrite, with the
+         [dyn Fn] parameter substitution in force *)
+  dyn_counter : int ref;
+  dyn_subst : (string * (string * string list)) list ref;
+      (* in-force substitution while rewriting a clone:
+         closure parameter -> (helper, capture names) *)
+  closure_env :
+    (string
+     * (closure_param list * expr * (string * ty) list)
+       option)
+    list ref;
+      (* let-bound closure literals in scope, so passing
+         [&g] to a [dyn Fn] parameter can defunctionalize;
+         [None] tombstones a shadowed name *)
   bt_templates : (string * string * string * func_decl) list;
       (* slabob P0-E builtin-target trait templates:
          (target shape, trait, method, template fn) from the
@@ -592,6 +631,49 @@ let derive_enum_instantiation ctx span name mangled variants =
           { itype = mangled; itype_args = []; imethods = methods; ispan = span }
           :: !(ctx.inst_impls)
 
+let closure_sig_of_ty = function
+  | Closure_ty (ps, r)
+  | Ref_ty (Closure_ty (ps, r))
+  | Mut_ref_ty (Closure_ty (ps, r)) ->
+      Some (ps, r)
+  | _ -> None
+
+let is_dyn_template (f : func_decl) =
+  f.ftparams = []
+  && (List.exists
+        (fun (p : param) -> closure_sig_of_ty p.pty <> None)
+        f.params
+      || closure_sig_of_ty f.ret_ty <> None)
+
+let ty_var_names ty =
+  let rec go acc = function
+    | Ty_var n -> if List.mem n acc then acc else n :: acc
+    | Generic_ty (_, args) -> List.fold_left go acc args
+    | Vec_ty t | Slice_ty t | Ref_ty t | Mut_ref_ty t
+    | Box_ty t | Refcell_ty t | Future_ty t | Task_ty t
+    | Iter_ty t ->
+        go acc t
+    | Rc_ty (_, t) -> go acc t
+    | Array_ty (t, _) -> go acc t
+    | Closure_ty (ps, r) -> List.fold_left go (go acc r) ps
+    | Prim _ | Raw_ptr | Struct_ty _ | Enum_ty _
+    | Map_ty _ | Set_ty _ ->
+        acc
+  in
+  go [] ty
+
+(* The type parameters a method actually mentions in its
+   signature; an [impl<T>] parameter the method never uses
+   does not make it a generic method. *)
+let gmethod_tparams (f : func_decl) =
+  let mentioned =
+    List.fold_left
+      (fun acc (p : param) -> ty_var_names p.pty @ acc)
+      (ty_var_names f.ret_ty) f.params
+  in
+  List.filter (fun tp -> List.mem tp mentioned) f.ftparams
+
+
 let rec resolve_ty ctx subst span ty =
   match ty with
   | Ty_var n ->
@@ -837,6 +919,42 @@ and gen_impl_instantiation ctx span name mangled args self_ty =
              if !matches then begin
                List.iter
                  (fun ((m : func_decl), has_self) ->
+                    (* slabob R7-B: a generic method inside a
+                       generic impl keeps its own type
+                       parameters as a template over this
+                       instantiation. *)
+                    let leftover =
+                      List.filter
+                        (fun tp ->
+                           not (List.mem_assoc tp !subst))
+                        (gmethod_tparams m)
+                    in
+                    if leftover <> [] then begin
+                      let subst_id =
+                        !subst
+                        @ List.map
+                            (fun tp -> (tp, Ty_var tp))
+                            leftover
+                      in
+                      let params =
+                        List.map
+                          (fun (pp : param) ->
+                             { pp with
+                               pty =
+                                 resolve_ty ctx subst_id
+                                   m.fspan pp.pty })
+                          m.params
+                      in
+                      let ret_ty =
+                        resolve_ty ctx subst_id m.fspan m.ret_ty
+                      in
+                      Hashtbl.replace ctx.gmethods
+                        (mangled, m.fname)
+                        ( { m with
+                            ftparams = leftover; params;
+                            ret_ty },
+                          has_self, self_ty )
+                    end else begin
                     let params =
                       List.map
                         (fun (pp : param) ->
@@ -858,7 +976,8 @@ and gen_impl_instantiation ctx span name mangled args self_ty =
                         ret_ty }
                     in
                     Hashtbl.replace ctx.methods
-                      (mangled, m.fname) (full, has_self))
+                      (mangled, m.fname) (full, has_self)
+                    end)
                  im.imethods;
                if concrete && im.imethods <> [] then
                  ctx.pending_gen_impls :=
@@ -1307,10 +1426,18 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
   | Call ("__derive_empty_slice", _) ->
       Some (Slice_ty (Prim Sa_types.U8))
   | Call (name, args) ->
-      (match List.assoc_opt name env with
+      (match List.assoc_opt name !(ctx.dyn_subst) with
+       | Some (helper, _) -> (
+           match Hashtbl.find_opt ctx.fn_sigs helper with
+           | Some f -> Some f.ret_ty
+           | None -> None)
+       | None -> (
+      match List.assoc_opt name env with
        | Some (Closure_ty _) -> closure_result_ty ctx subst env name args
        | _ ->
-           if Hashtbl.mem ctx.gfns name then
+           if Hashtbl.mem ctx.dyn_templates name then
+             Some (Hashtbl.find ctx.dyn_templates name).ret_ty
+           else if Hashtbl.mem ctx.gfns name then
              Some (instantiate_inferred ctx subst env e name args)
            else if Hashtbl.mem ctx.ov_sets name then
              Some (resolve_overload ctx subst env e.espan name args).ret_ty
@@ -1334,7 +1461,7 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
                            found := Some f.ret_ty)
                       ctx.methods;
                     !found
-                  else None))
+                  else None)))
   | Generic_call (name, targs, _) ->
       let targs' = List.map (resolve_ty ctx subst e.espan) targs in
       let mangled = instantiate_fn ctx e.espan name targs' in
@@ -1774,6 +1901,24 @@ and arm_env ctx _subst env sty (arm : match_arm) : env =
 
 and infer_method_ty ctx subst env e recv mname args =
   let rty = infer_ty ctx subst env recv in
+  let gmethod_ret =
+    match rty with
+    | Some ty -> (
+        match gmethod_target_of_ty ty with
+        | Some target -> (
+            match
+              instantiate_gmethod ctx subst env e target mname
+                args ~soft:true
+            with
+            | Some (_, ret_ty, _) -> Some ret_ty
+            | None -> None)
+        | None -> None)
+    | None -> None
+  in
+  match gmethod_ret with
+  | Some _ as t -> t
+  | None -> (
+  let rty = rty in
   let bt_ret =
     match rty with
     | Some ty
@@ -2065,7 +2210,7 @@ and infer_method_ty ctx subst env e recv mname args =
                  | Some (Map_ty _) -> Some (Prim Sa_types.I32)
                  | _ -> None)
             | _ -> None)
-       | _ -> None)))
+       | _ -> None))))
 
 (* Result type of a one-parameter closure applied to a
    payload of type [payload] (the [Option.map]/[and_then]
@@ -2454,6 +2599,591 @@ and ty_name_of = function
    its parameter exactly, except that an untyped literal
    adapts to any same-class parameter.  Zero matches and
    multiple matches are loud errors naming the candidates. *)
+
+(* slabob R7-B: [dyn Fn] defunctionalization and generic
+   method instantiation.  Both live in monomorphization:
+   the SA text stays direct calls only. *)
+
+and pattern_binders (pat : pattern) =
+  let clean bs =
+    List.filter_map
+      (fun b ->
+         if b = "_" then None
+         else
+           match String.index_opt b '\x00' with
+           | Some i ->
+               Some
+                 (String.sub b (i + 1)
+                    (String.length b - i - 1))
+           | None -> Some b)
+      bs
+  in
+  match pat.pdesc with
+  | PEnum (_, _, bs) | PSome bs | POk bs | PErr bs
+  | PGenericEnum (_, _, _, bs) ->
+      clean bs
+  | PWildcard | PNone -> []
+
+(* Free identifiers of a closure body (candidates for
+   captures), in first-use order.  [bound] names are local
+   to the body; a [Call] name is a candidate only so a
+   captured closure binding is seen -- plain function names
+   are filtered out by the caller environment check. *)
+and dyn_free_expr bound (e : expr) acc =
+  let add name acc =
+    if List.mem name bound || List.mem name acc then acc
+    else acc @ [ name ]
+  in
+  let go bound acc es =
+    List.fold_left (fun a x -> dyn_free_expr bound x a) acc es
+  in
+  match e.edesc with
+  | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _
+  | None_ctor ->
+      acc
+  | Ident name -> add name acc
+  | Call (name, args) -> go bound (add name acc) args
+  | Generic_call (_, _, args) | Assoc_call (_, _, args) ->
+      go bound acc args
+  | Binary (_, a, b) -> go bound acc [ a; b ]
+  | Unary (_, a) | Cast (a, _) | Ref a | Ref_mut a
+  | Borrow a | Deref a | Try a | Await a | Some_ctor a
+  | Ok_ctor a | Err_ctor a | Go_spawn (_, a) ->
+      dyn_free_expr bound a acc
+  | If_expr (c, t, el) ->
+      let acc = dyn_free_expr bound c acc in
+      let acc = dyn_free_block bound t acc in
+      (match el with
+       | Some b -> dyn_free_block bound b acc
+       | None -> acc)
+  | Array_lit es -> go bound acc es
+  | Array_repeat (v, _) -> dyn_free_expr bound v acc
+  | Index (a, b) -> go bound acc [ a; b ]
+  | Struct_lit (_, fields, update) ->
+      let acc =
+        go bound acc (List.map snd fields)
+      in
+      (match update with
+       | Some u -> dyn_free_expr bound u acc
+       | None -> acc)
+  | Enum_lit (_, _, fields) ->
+      go bound acc (List.map snd fields)
+  | Generic_struct_lit (_, _, fields, update) ->
+      let acc = go bound acc (List.map snd fields) in
+      (match update with
+       | Some u -> dyn_free_expr bound u acc
+       | None -> acc)
+  | Generic_enum_lit (_, _, _, fields) ->
+      go bound acc (List.map snd fields)
+  | Field (a, _) -> dyn_free_expr bound a acc
+  | Method_call (recv, _, args) -> go bound acc (recv :: args)
+  | Match_expr (scrut, arms) ->
+      let acc = dyn_free_expr bound scrut acc in
+      List.fold_left
+        (fun acc (arm : match_arm) ->
+           let bound' = pattern_binders arm.pat @ bound in
+           let acc =
+             match arm.guard with
+             | Some g -> dyn_free_expr bound' g acc
+             | None -> acc
+           in
+           dyn_free_block bound' arm.body acc)
+        acc arms
+  | Switch_expr (scrut, cases) ->
+      let acc = dyn_free_expr bound scrut acc in
+      List.fold_left
+        (fun acc (c : switch_case) ->
+           dyn_free_block bound c.sbody acc)
+        acc cases
+  | Closure (params, body) ->
+      dyn_free_expr
+        (List.map (fun (p : closure_param) -> p.cpname) params
+         @ bound)
+        body acc
+  | Apply (callee, args) -> go bound acc (callee :: args)
+  | Opt_chain (recv, ph, template) ->
+      let acc = dyn_free_expr bound recv acc in
+      dyn_free_expr (ph :: bound) template acc
+  | Unsafe_expr b -> dyn_free_block bound b acc
+  | Nullish (a, b) -> go bound acc [ a; b ]
+
+and dyn_free_block bound (b : block) acc =
+  let (bound, acc) =
+    List.fold_left
+      (fun (bound, acc) (s : stmt) ->
+         dyn_free_stmt bound s acc)
+      (bound, acc) b.stmts
+  in
+  match b.tail with
+  | Some e -> dyn_free_expr bound e acc
+  | None -> acc
+
+and dyn_free_stmt bound (s : stmt) acc =
+  match s.sdesc with
+  | Let (name, _, v) | Let_const (name, _, v) ->
+      (name :: bound, dyn_free_expr bound v acc)
+  | Place_assign (place, _, v) ->
+      (bound, dyn_free_expr bound v (dyn_free_expr bound place acc))
+  | Nullish_assign (place, v) ->
+      (bound, dyn_free_expr bound v (dyn_free_expr bound place acc))
+  | Return (Some e) | Expr_stmt e | Defer e ->
+      (bound, dyn_free_expr bound e acc)
+  | Return None | Break | Continue | Handle_fails _
+  | Using_stmt _ ->
+      (bound, acc)
+  | Block_stmt b | Arena_block b ->
+      (bound, dyn_free_block bound b acc)
+  | While (cond, b) ->
+      ( bound,
+        dyn_free_block bound b (dyn_free_expr bound cond acc) )
+  | For (name, lo, hi, b) ->
+      let acc = dyn_free_expr bound hi (dyn_free_expr bound lo acc) in
+      (bound, dyn_free_block (name :: bound) b acc)
+  | For_keys (name, recv, b) ->
+      ( bound,
+        dyn_free_block (name :: bound) b
+          (dyn_free_expr bound recv acc) )
+  | Select_stmt _ -> (bound, acc)
+
+(* A capture assigned inside the closure would need
+   write-back to the caller's place ([FnMut] state); that
+   is not modelled, so it stays loud.  Reads, and mutation
+   through a [&mut]/interior reference capture, are fine. *)
+and dyn_check_capture_assign span captures (e : expr) =
+  let root_name (place : expr) =
+    let rec go (x : expr) =
+      match x.edesc with
+      | Ident n -> Some n
+      | Field (a, _) | Index (a, _) | Deref a -> go a
+      | _ -> None
+    in
+    go place
+  in
+  let rec expr (x : expr) =
+    match x.edesc with
+    | Closure (params, body) ->
+        let shadowed =
+          List.map (fun (p : closure_param) -> p.cpname) params
+        in
+        if
+          List.exists
+            (fun c -> not (List.mem c shadowed))
+            captures
+        then expr body
+    | If_expr (_, t, el) ->
+        block t;
+        Option.iter block el
+    | Match_expr (_, arms) ->
+        List.iter (fun (a : match_arm) -> block a.body) arms
+    | Switch_expr (_, cases) ->
+        List.iter (fun (c : switch_case) -> block c.sbody) cases
+    | Unsafe_expr b -> block b
+    | _ -> ()
+  and block (b : block) =
+    List.iter stmt b.stmts;
+    Option.iter expr b.tail
+  and stmt (s : stmt) =
+    match s.sdesc with
+    | Place_assign (place, _, _) | Nullish_assign (place, _) ->
+        (match root_name place with
+         | Some n when List.mem n captures ->
+             (match place.edesc with
+              | Deref _ -> ()
+              | _ ->
+                  err span
+                    (Printf.sprintf
+                       "dyn Fn closure assigns captured '%s': \
+                        FnMut capture write-back is not \
+                        modelled in the slabob subset \
+                        (recorded blocker)"
+                       n))
+         | _ -> ())
+    | Block_stmt b | Arena_block b -> block b
+    | While (_, b) | For (_, _, _, b) | For_keys (_, _, b) ->
+        block b
+    | Let (_, _, v) | Let_const (_, _, v) | Expr_stmt v
+    | Return (Some v) ->
+        expr v
+    | _ -> ()
+  in
+  expr e
+
+and dyn_param_of name ty =
+  { pname = name; pty = ty; pborrow = false;
+    pref =
+      (match ty with Ref_ty _ | Mut_ref_ty _ -> true | _ -> false);
+    pmut = (match ty with Mut_ref_ty _ -> true | _ -> false) }
+
+(* Synthesize the helper function for one closure literal
+   (or fn item) against a [dyn Fn] signature.  Returns the
+   helper name and its capture parameters; the caller
+   passes the capture identifiers at the call site and the
+   clone passes them on to the helper. *)
+and dyn_make_helper ctx span (sig_ps, sig_ret)
+    (params : closure_param list) body cap_env =
+  if List.length params <> List.length sig_ps then
+    err span
+      (Printf.sprintf
+         "dyn Fn closure takes %d argument(s), the dyn Fn \
+          signature takes %d"
+         (List.length params) (List.length sig_ps));
+  let bound =
+    List.map (fun (p : closure_param) -> p.cpname) params
+  in
+  let free = dyn_free_expr bound body [] in
+  let captures =
+    List.filter_map
+      (fun name ->
+         match List.assoc_opt name cap_env with
+         | Some (Closure_ty _) ->
+             err span
+               (Printf.sprintf
+                  "dyn Fn closure captures closure '%s': \
+                   nested dyn Fn captures are not modelled \
+                   in the slabob subset (recorded blocker)"
+                  name)
+         | Some ty -> Some (name, ty)
+         | None -> None)
+      free
+  in
+  dyn_check_capture_assign span (List.map fst captures) body;
+  incr ctx.dyn_counter;
+  let helper =
+    Printf.sprintf "__slabob_dyn_%d" !(ctx.dyn_counter)
+  in
+  let cap_params =
+    List.map (fun (n, ty) -> dyn_param_of n ty) captures
+  in
+  let sig_params =
+    List.map2
+      (fun (p : closure_param) ty -> dyn_param_of p.cpname ty)
+      params sig_ps
+  in
+  let body_block =
+    match body.edesc with
+    | If_expr ({ edesc = Bool_lit true; _ }, b, None) -> b
+    | _ -> { stmts = []; tail = Some body }
+  in
+  let decl =
+    { fname = helper; ftparams = [];
+      params = cap_params @ sig_params; ret_ty = sig_ret;
+      ret_borrow_origin = None; body = body_block;
+      fpub = false; is_extern = false; is_proto = false;
+      fno_mangle = false; is_variadic = false; va_name = None;
+      fcaps = None; ffails = None; is_async = false;
+      fspan = span }
+  in
+  Hashtbl.replace ctx.fn_sigs helper decl;
+  Queue.add (decl, []) ctx.dyn_queue;
+  (helper, cap_params)
+
+(* Resolve one [dyn Fn] argument to a helper: a closure
+   literal, [&closure], a let-bound closure, a fn item
+   ([&since]), a forwarded [dyn Fn] parameter, or a call
+   to a [&dyn Fn]-returning function whose body is a plain
+   [&fn]/[&closure] ([clock()]).  Anything else (a stored
+   or computed function value) stays loud. *)
+and dyn_resolve_arg ctx subst env span sig_ (arg : expr) =
+  let rec strip (a : expr) =
+    match a.edesc with
+    | Ref inner | Ref_mut inner | Borrow inner -> strip inner
+    | _ -> a
+  in
+  let a = strip arg in
+  match a.edesc with
+  | Closure (params, body) ->
+      dyn_make_helper ctx span sig_ params body env
+  | Ident name -> (
+      match List.assoc_opt name !(ctx.dyn_subst) with
+      | Some (helper, cap_names) ->
+          (* Forwarding: re-wrap the in-force helper as a
+             closure over the clone's capture parameters. *)
+          let (sig_ps, _) = sig_ in
+          let params =
+            List.mapi
+              (fun i ty ->
+                 { cpname = Printf.sprintf "__dyn_fwd_%d" i;
+                   cpty = Some ty })
+              sig_ps
+          in
+          let call_args =
+            List.map
+              (fun n -> { edesc = Ident n; espan = span })
+              (cap_names
+               @ List.map
+                   (fun (p : closure_param) -> p.cpname)
+                   params)
+          in
+          dyn_make_helper ctx span sig_ params
+            { edesc = Call (helper, call_args); espan = span }
+            env
+      | None -> (
+          match List.assoc_opt name !(ctx.closure_env) with
+          | Some (Some (params, body, cap_env)) ->
+              dyn_make_helper ctx span sig_ params body cap_env
+          | _ -> (
+              match Hashtbl.find_opt ctx.fn_sigs name with
+              | Some f when not (List.mem_assoc name env) ->
+                  let (sig_ps, _) = sig_ in
+                  let params =
+                    List.mapi
+                      (fun i ty ->
+                         { cpname =
+                             Printf.sprintf "__dyn_item_%d" i;
+                           cpty = Some ty })
+                      sig_ps
+                  in
+                  let call_args =
+                    List.map
+                      (fun (p : closure_param) ->
+                         { edesc = Ident p.cpname; espan = span })
+                      params
+                  in
+                  ignore f;
+                  dyn_make_helper ctx span sig_ params
+                    { edesc = Call (name, call_args);
+                      espan = span }
+                    env
+              | _ ->
+                  err span
+                    (Printf.sprintf
+                       "dyn Fn argument '%s' is not a closure \
+                        literal, let-bound closure, or fn \
+                        item in the slabob subset (stored \
+                        function values are a recorded \
+                        blocker)"
+                       name))))
+  | Call (name, []) -> (
+      match Hashtbl.find_opt ctx.dyn_templates name with
+      | Some f when closure_sig_of_ty f.ret_ty <> None -> (
+          let tail =
+            match (f.body.stmts, f.body.tail) with
+            | [], Some t -> Some t
+            | [ { sdesc = Return (Some t); _ } ], None -> Some t
+            | _ -> None
+          in
+          match tail with
+          | Some tail -> dyn_resolve_arg ctx subst env span sig_ tail
+          | None ->
+              err span
+                (Printf.sprintf
+                   "dyn Fn producer '%s' has no plain \
+                    &fn/&closure body in the slabob subset \
+                    (recorded blocker)"
+                   name))
+      | _ ->
+          err span
+            (Printf.sprintf
+               "dyn Fn argument is a call to '%s', not a \
+                closure literal, fn item, or plain dyn Fn \
+                producer in the slabob subset (recorded \
+                blocker)"
+               name))
+  | _ ->
+      err span
+        "dyn Fn argument is not a closure literal, \
+         let-bound closure, or fn item in the slabob subset \
+         (stored function values are a recorded blocker)"
+
+(* Instantiate one call to a [dyn Fn] template: clone the
+   callee without its closure parameters, captures become
+   extra clone parameters.  Returns the clone name and the
+   (parameter, argument) pairs in clone order; arguments
+   are still unrewritten. *)
+and dyn_instantiate_call ctx subst env (e : expr) name args =
+  let template = Hashtbl.find ctx.dyn_templates name in
+  if closure_sig_of_ty template.ret_ty <> None then
+    err e.espan
+      (Printf.sprintf
+         "'%s' returns a dyn Fn value: use it directly as a \
+          dyn Fn argument; a stored dyn Fn return is not \
+          modelled in the slabob subset (recorded blocker)"
+         name);
+  if List.length args <> List.length template.params then
+    err e.espan
+      (Printf.sprintf "function '%s' expects %d arguments, got %d"
+         name (List.length template.params) (List.length args));
+  let subst_map = ref [] in
+  let plain = ref [] in
+  let extra = ref [] in
+  List.iter2
+    (fun (p : param) a ->
+       match closure_sig_of_ty p.pty with
+       | Some sig_ ->
+           let (helper, cap_params) =
+             dyn_resolve_arg ctx subst env e.espan sig_ a
+           in
+           let renamed =
+             List.map
+               (fun (cp : param) ->
+                  let cp' =
+                    if
+                      List.exists
+                        (fun (q : param) -> q.pname = cp.pname)
+                        template.params
+                    then
+                      { cp with
+                        pname =
+                          "__dyn_cap_" ^ p.pname ^ "_" ^ cp.pname }
+                    else cp
+                  in
+                  (cp', cp.pname))
+               cap_params
+           in
+           subst_map :=
+             ( p.pname,
+               ( helper,
+                 List.map
+                   (fun ((cp : param), _) -> cp.pname)
+                   renamed ) )
+             :: !subst_map;
+           extra :=
+             !extra
+             @ List.map
+                 (fun ((cp : param), orig_name) ->
+                    ( cp,
+                      { edesc = Ident orig_name;
+                        espan = a.espan } ))
+                 renamed
+       | None -> plain := !plain @ [ (p, a) ])
+    template.params args;
+  incr ctx.dyn_counter;
+  let clone =
+    Printf.sprintf "%s__dyn%d" name !(ctx.dyn_counter)
+  in
+  let clone_params =
+    List.map fst !plain @ List.map fst !extra
+  in
+  let decl =
+    { template with
+      fname = clone; params = clone_params; fno_mangle = false }
+  in
+  Hashtbl.replace ctx.fn_sigs clone decl;
+  Queue.add (decl, List.rev !subst_map) ctx.dyn_queue;
+  (clone, !plain @ !extra)
+
+and gmethod_target_of_ty = function
+  | Struct_ty n | Enum_ty n -> Some n
+  | Ref_ty t | Mut_ref_ty t -> gmethod_target_of_ty t
+  | Prim t -> Some (Sa_types.prim_type_name t)
+  | _ -> None
+
+(* Instantiate a generic method at a call site, binding its
+   type parameters from the argument types (the [fail<T>]
+   shape: [T] from the [x: T] argument).  [soft] inference
+   probes return [None] instead of raising when [T] cannot
+   be bound yet. *)
+and instantiate_gmethod ctx subst env (e : expr) target mname
+    unify_args ~soft =
+  match Hashtbl.find_opt ctx.gmethods (target, mname) with
+  | None -> None
+  | Some (template, kind, self_ty) -> (
+      let tparams = gmethod_tparams template in
+      let work () =
+        if List.length unify_args <> List.length template.params
+        then
+          err e.espan
+            (Printf.sprintf
+               "generic method '%s' expects %d arguments, got %d"
+               mname (List.length template.params)
+               (List.length unify_args));
+        let subst_ref = ref [] in
+        let deferred = ref [] in
+        List.iter2
+          (fun (p : param) a ->
+             match infer_ty ctx subst env a with
+             | Some aty ->
+                 unify ctx e.espan mname subst_ref p.pty aty a
+             | None -> deferred := (p, a) :: !deferred)
+          template.params unify_args;
+        List.iter
+          (fun ((p : param), a) ->
+             let aty =
+               match (a.edesc, p.pty) with
+               | None_ctor, Generic_ty ("Option", [ t ]) ->
+                   let t' =
+                     match t with
+                     | Ty_var n ->
+                         (match List.assoc_opt n !subst_ref with
+                          | Some bound -> bound
+                          | None -> t)
+                     | _ -> t
+                   in
+                   Some (Enum_ty (register_opt ctx t'))
+               | Some_ctor v, Generic_ty ("Option", _) ->
+                   (match infer_ty ctx subst env v with
+                    | Some vt ->
+                        Some (Enum_ty (register_opt ctx vt))
+                    | None -> None)
+               | _ -> None
+             in
+             match aty with
+             | Some aty ->
+                 unify ctx e.espan mname subst_ref p.pty aty a
+             | None ->
+                 (* The argument type is not inferable alone;
+                    if its parameter mentions no unbound type
+                    variable the rewrite expected-type carries
+                    it, otherwise [T] stays unbound below. *)
+                 ())
+          (List.rev !deferred);
+        let targs =
+          List.map
+            (fun tp ->
+               match List.assoc_opt tp !subst_ref with
+               | Some t -> t
+               | None ->
+                   err e.espan
+                     (Printf.sprintf
+                        "cannot infer type argument '%s' for \
+                         generic method '%s' from its \
+                         arguments in the slabob subset \
+                         (return-only type parameters are a \
+                         recorded blocker)"
+                        tp mname))
+            tparams
+        in
+        let subst' = List.combine tparams targs in
+        let mangled = mangle_args mname targs in
+        let params =
+          List.map
+            (fun (p : param) ->
+               { p with
+                 pty = resolve_ty ctx subst' e.espan p.pty })
+            template.params
+        in
+        let ret_ty = resolve_ty ctx subst' e.espan template.ret_ty in
+        (match ret_ty with
+         | Mut_ref_ty elem when not (ty_mentions_ty_var elem) ->
+             err e.espan
+               (Printf.sprintf
+                  "generic method '%s' returns &mut: &mut \
+                   return values are frozen (the unified \
+                   &mut rule: &mut is parameter-only and \
+                   never escapes the call)"
+                  mname)
+         | _ -> ());
+        if not (Hashtbl.mem ctx.gmethod_started (target, mangled))
+        then begin
+          Hashtbl.replace ctx.gmethod_started (target, mangled) ();
+          let full =
+            { template with
+              fname = mangled; ftparams = [];
+              params = with_self_param kind self_ty params;
+              ret_ty }
+          in
+          Hashtbl.replace ctx.methods (target, mangled)
+            (full, kind);
+          Queue.add
+            (target, mangled, template, kind, self_ty, subst')
+            ctx.gmethod_queue
+        end;
+        Some (mangled, ret_ty, params)
+      in
+      if soft then
+        try work () with Sla_error.Error _ -> None
+      else work ())
+
 and resolve_overload ctx subst env span name args : func_decl =
   let members = Hashtbl.find ctx.ov_sets name in
   let arg_info =
@@ -2654,6 +3384,20 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
   match e.edesc with
   | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _ -> e
   | Ident name ->
+      if List.mem_assoc name !(ctx.dyn_subst) then
+        err e.espan
+          (Printf.sprintf
+             "dyn Fn parameter '%s' used as a value: only               calling it or forwarding it to another dyn Fn               parameter is modelled in the slabob subset               (recorded blocker)"
+             name)
+      else if
+        Hashtbl.mem ctx.dyn_templates name
+        && not (List.mem_assoc name env)
+      then
+        err e.espan
+          (Printf.sprintf
+             "'%s' is a dyn Fn template used as a value:               call it with a closure/fn-item argument, or               pass its dyn Fn result directly as a dyn Fn               argument (recorded blocker)"
+             name)
+      else
       (match List.assoc_opt name env with
        | Some _ -> e
        | None ->
@@ -2781,7 +3525,22 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       let v' = rewrite_expr ctx subst env ~expected:(Some payload) v in
       mk (Enum_lit (m, cname, [ ("0", v') ]))
   | Call (name, args) ->
-      (match List.assoc_opt name env with
+      (match List.assoc_opt name !(ctx.dyn_subst) with
+       | Some (helper, cap_names) ->
+           let cap_args =
+             List.map
+               (fun n -> { edesc = Ident n; espan = e.espan })
+               cap_names
+           in
+           mk
+             (Call
+                ( helper,
+                  cap_args
+                  @ List.map
+                      (rewrite_expr ctx subst env ~expected:None)
+                      args ))
+       | None -> (
+      match List.assoc_opt name env with
        | Some (Closure_ty _) ->
            mk
              (Call
@@ -2790,7 +3549,19 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                    (rewrite_expr ctx subst env ~expected:None)
                    args))
        | _ ->
-           if Hashtbl.mem ctx.gfns name then begin
+           if Hashtbl.mem ctx.dyn_templates name then begin
+             let (clone, pairs) =
+               dyn_instantiate_call ctx subst env e name args
+             in
+             let args' =
+               List.map
+                 (fun ((pp : param), a) ->
+                    rewrite_expr ctx subst env
+                      ~expected:(Some pp.pty) a)
+                 pairs
+             in
+             mk (Call (clone, args'))
+           end else if Hashtbl.mem ctx.gfns name then begin
              let targs = infer_generic_targs ctx subst env e name args in
              let mangled = instantiate_fn ctx e.espan name targs in
              let f = Hashtbl.find ctx.fn_sigs mangled in
@@ -2841,7 +3612,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                        (name,
                         List.map
                           (rewrite_expr ctx subst env ~expected:None)
-                          args))))
+                          args)))))
   | Generic_call (name, targs, args) ->
       if not (Hashtbl.mem ctx.gfns name) then
         err e.espan
@@ -3070,6 +3841,42 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                     | last :: _ -> last
                     | [] -> tname)))
       in
+      let gmethod =
+        match
+          Hashtbl.find_opt ctx.gmethods (tname, mname)
+        with
+        | Some (_, No_self, _) ->
+            instantiate_gmethod ctx subst env e tname mname
+              args ~soft:false
+        | Some (_, _, _) -> (
+            match args with
+            | _recv :: rest ->
+                instantiate_gmethod ctx subst env e tname mname
+                  rest ~soft:false
+            | [] -> None)
+        | None -> None
+      in
+      match gmethod with
+      | Some (mangled, _, params) ->
+          let full_params =
+            match Hashtbl.find_opt ctx.methods (tname, mangled) with
+            | Some (f, _) -> f.params
+            | None -> params
+          in
+          let args' =
+            if List.length full_params = List.length args then
+              List.map2
+                (fun (pp : param) a ->
+                   rewrite_expr ctx subst env
+                     ~expected:(Some pp.pty) a)
+                full_params args
+            else
+              List.map
+                (rewrite_expr ctx subst env ~expected:None)
+                args
+          in
+          mk (Assoc_call (tname, mangled, args'))
+      | None ->
       let args' =
         match Hashtbl.find_opt ctx.methods (tname, mname) with
         | Some (f, No_self) when List.length f.params = List.length args ->
@@ -3758,6 +4565,28 @@ and bt_dispatch ctx subst env (e : expr) recv mname args trait_filter =
 
 and rewrite_method_call ctx subst env (e : expr) recv mname args =
   let mk edesc = { edesc; espan = e.espan } in
+  let gmethod =
+    match infer_ty ctx subst env recv with
+    | Some ty -> (
+        match gmethod_target_of_ty ty with
+        | Some target ->
+            instantiate_gmethod ctx subst env e target mname
+              args ~soft:false
+        | None -> None)
+    | None -> None
+  in
+  match gmethod with
+  | Some (mangled, _, params) ->
+      let recv' = rewrite_expr ctx subst env ~expected:None recv in
+      let args' =
+        List.map2
+          (fun (pp : param) a ->
+             rewrite_expr ctx subst env ~expected:(Some pp.pty) a)
+          params args
+      in
+      mk (Method_call (recv', mangled, args'))
+  | None -> (
+  let _ = mk in
   (if List.mem mname [ "get"; "get_mut"; "first"; "last" ] then
      ignore (infer_method_ty ctx subst env e recv mname args));
   match bt_dispatch ctx subst env e recv mname args None with
@@ -3932,7 +4761,7 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
       mk
         (Method_call
            ( recv', mname,
-             List.map (rewrite_expr ctx subst env ~expected:None) args )))
+             List.map (rewrite_expr ctx subst env ~expected:None) args ))))
 
 and rewrite_iter_closure ctx subst env (e : expr) (c : expr) elem =
   match c.edesc with
@@ -4355,6 +5184,7 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
      restored away at the block boundary, mirroring the
      referee scope chain. *)
   let saved_scopes = !(ctx.using_scopes) in
+  let saved_closure_env = !(ctx.closure_env) in
   (* slabob R5-D: [let mut x = None] payload inference from
      later assignments in this block (nested blocks and
      match/if arms included): [x = Some(v)], [x = <Option
@@ -4451,6 +5281,7 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
     Option.map (rewrite_expr ctx subst env' ~expected) b.tail
   in
   ctx.using_scopes := saved_scopes;
+  ctx.closure_env := saved_closure_env;
   ctx.none_anns := saved_none_anns;
   { stmts = List.rev stmts'; tail }
 
@@ -4464,7 +5295,49 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
         | _ -> ann
       in
       let ann' = Option.map (resolve_ty ctx subst s.sspan) ann in
+      (* slabob R7-B: [let q: &dyn Fn(..) = &|..| ..] is a
+         plain closure binding in this frontend; strip the
+         reference so the lowering closure surface carries
+         it, and record the literal so [&q] can be passed
+         to a [dyn Fn] parameter. *)
+      let closure_lit =
+        let rec strip (a : expr) =
+          match a.edesc with
+          | Ref inner | Ref_mut inner | Borrow inner ->
+              strip inner
+          | _ -> a
+        in
+        match (strip value).edesc with
+        | Closure (params, body) -> Some (params, body)
+        | _ -> None
+      in
+      let (ann', value) =
+        match (closure_lit, ann') with
+        | Some _, Some ann_ty
+          when closure_sig_of_ty ann_ty <> None ->
+            ignore ann_ty;
+            ( None,
+              { value with
+                edesc =
+                  (let rec strip (a : expr) =
+                     match a.edesc with
+                     | Ref inner | Ref_mut inner
+                     | Borrow inner ->
+                         strip inner
+                     | _ -> a
+                   in
+                   (strip value).edesc) } )
+        | _ -> (ann', value)
+      in
       let value' = rewrite_expr ctx subst env ~expected:ann' value in
+      (match closure_lit with
+       | Some (params, body) ->
+           ctx.closure_env :=
+             (name, Some (params, body, env))
+             :: !(ctx.closure_env)
+       | None ->
+           ctx.closure_env :=
+             (name, None) :: !(ctx.closure_env));
       let ty =
         match ann' with
         | Some t -> t
@@ -4666,6 +5539,8 @@ let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
   ctx.cur_ret <- ret_ty;
   let saved_scopes = !(ctx.using_scopes) in
   ctx.using_scopes := [];
+  let saved_closure_env = !(ctx.closure_env) in
+  ctx.closure_env := [];
   let env =
     List.map (fun (p : param) -> (p.pname, p.pty)) params
   in
@@ -4685,6 +5560,7 @@ let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
   in
   ctx.cur_ret <- saved_ret;
   ctx.using_scopes := saved_scopes;
+  ctx.closure_env := saved_closure_env;
   { f with ftparams = []; params; ret_ty; body }
 
 let process_fn_queue ctx =
@@ -4820,6 +5696,14 @@ let make_ctx (prog : program) ~validate =
              match d with Using (prefix, _) -> Some prefix | _ -> None)
           prog.decls;
       using_scopes = ref [];
+      gmethods = Hashtbl.create 8;
+      gmethod_queue = Queue.create ();
+      gmethod_started = Hashtbl.create 8;
+      dyn_templates = Hashtbl.create 8;
+      dyn_queue = Queue.create ();
+      dyn_counter = ref 0;
+      dyn_subst = ref [];
+      closure_env = ref [];
       bt_templates =
         List.filter_map
           (fun d ->
@@ -5209,6 +6093,13 @@ let make_ctx (prog : program) ~validate =
            let (target_name, self_ty) = impl_target ctx im in
            List.iter
              (fun ((m : func_decl), has_self) ->
+                if gmethod_tparams m <> [] then
+                  (* slabob R7-B generic method template;
+                     signature types resolve at instantiation
+                     once [T] is bound from the arguments. *)
+                  Hashtbl.replace ctx.gmethods
+                    (target_name, m.fname) (m, has_self, self_ty)
+                else begin
                 let params =
                   List.map
                     (fun (p : param) ->
@@ -5218,11 +6109,13 @@ let make_ctx (prog : program) ~validate =
                 let ret_ty = resolve_ty ctx [] m.fspan m.ret_ty in
                 let full =
                   { m with
+                    ftparams = [];
                     params = with_self_param has_self self_ty params;
                     ret_ty }
                 in
                 Hashtbl.add ctx.methods (target_name, m.fname)
-                  (full, has_self))
+                  (full, has_self)
+                end)
              im.imethods
            end
        | Const c ->
@@ -5230,6 +6123,26 @@ let make_ctx (prog : program) ~validate =
              (resolve_ty ctx [] c.cspan c.cty)
        | _ -> ())
     prog.decls;
+  (* slabob R7-B: [dyn Fn] free functions become templates
+     (defunctionalized per call site); overload-set members
+     stay concrete so their loud downstream rejection is
+     unchanged. *)
+  let dyn_names =
+    Hashtbl.fold
+      (fun name f acc ->
+         if
+           is_dyn_template f
+           && not (Hashtbl.mem ctx.ov_sets name)
+         then name :: acc
+         else acc)
+      ctx.fn_sigs []
+  in
+  List.iter
+    (fun name ->
+       let f = Hashtbl.find ctx.fn_sigs name in
+       Hashtbl.remove ctx.fn_sigs name;
+       Hashtbl.replace ctx.dyn_templates name f)
+    dyn_names;
   ctx
 
 let monomorphize (prog : program) : program =
@@ -5256,6 +6169,11 @@ let monomorphize (prog : program) : program =
          | Struct sd -> sd.stparams <> []
          | Enum ed -> ed.etparams <> []
          | Func f -> f.ftparams <> []
+         | Impl im ->
+             List.exists
+               (fun ((m : func_decl), _) ->
+                  gmethod_tparams m <> [])
+               im.imethods
          | _ -> false)
       prog.decls
   in
@@ -5283,6 +6201,18 @@ let monomorphize (prog : program) : program =
        let subst = List.map (fun tp -> (tp, Ty_var tp)) f.ftparams in
        ignore (rewrite_func vctx subst f))
     vctx.gfns;
+  Hashtbl.iter
+    (fun _ ((m : func_decl), kind, self_ty) ->
+       let subst =
+         List.map
+           (fun tp -> (tp, Ty_var tp))
+           (gmethod_tparams m)
+       in
+       ignore
+         (if kind <> No_self then
+            rewrite_func vctx subst ~self_ty m
+          else rewrite_func vctx subst m))
+    vctx.gmethods;
   process_fn_queue vctx
   end;
   let ctx = make_ctx prog ~validate:false in
@@ -5291,6 +6221,8 @@ let monomorphize (prog : program) : program =
       (fun d ->
          match d with
          | Func f when f.ftparams <> [] -> None
+         | Func f when Hashtbl.mem ctx.dyn_templates f.fname ->
+             None
          | Func f ->
              (match
                 Hashtbl.find_opt ctx.fn_out (fn_out_key f.fname f)
@@ -5322,12 +6254,15 @@ let monomorphize (prog : program) : program =
          | Impl im ->
              let (target_name, self_ty) = impl_target ctx im in
              let methods =
-               List.map
+               List.filter_map
                  (fun ((m : func_decl), has_self) ->
-                    ( (if has_self <> No_self then
-                         rewrite_func ctx [] ~self_ty m
-                       else rewrite_func ctx [] m),
-                      has_self ))
+                    if gmethod_tparams m <> [] then None
+                    else
+                      Some
+                        ( (if has_self <> No_self then
+                             rewrite_func ctx [] ~self_ty m
+                           else rewrite_func ctx [] m),
+                          has_self ))
                  im.imethods
              in
              Some
@@ -5373,36 +6308,73 @@ let monomorphize (prog : program) : program =
          | Import _ | Using _ | Sublanguage_reg _ | Shader _ | Check_hook _ -> Some d)
       prog.decls
   in
-  process_fn_queue ctx;
-  (* slabob R5-D: rewrite queued generic-impl bodies;
-     rewriting one may instantiate further generic types
-     and queue more, so drain to a fixpoint (the fn queue
-     likewise). *)
-  let rec drain_gen_impls () =
-    match !(ctx.pending_gen_impls) with
-    | [] -> ()
-    | pending ->
-        ctx.pending_gen_impls := [];
-        List.iter
-          (fun (mangled, self_ty, subst, (im : impl_decl)) ->
-             let methods =
-               List.map
-                 (fun ((m : func_decl), has_self) ->
+  (* Drain every instantiation queue to a fixpoint:
+     rewriting one body may queue generic functions,
+     generic-impl instantiations, generic methods, or
+     [dyn Fn] clones/helpers (slabob R5-D/R7-B). *)
+  let rec drain_all () =
+    process_fn_queue ctx;
+    let pending = !(ctx.pending_gen_impls) in
+    ctx.pending_gen_impls := [];
+    List.iter
+      (fun (mangled, self_ty, subst, (im : impl_decl)) ->
+         let methods =
+           List.filter_map
+             (fun ((m : func_decl), has_self) ->
+                let leftover =
+                  List.filter
+                    (fun tp -> not (List.mem_assoc tp subst))
+                    (gmethod_tparams m)
+                in
+                if leftover <> [] then None
+                else
+                  Some
                     ( (if has_self <> No_self then
                          rewrite_func ctx subst ~self_ty m
                        else rewrite_func ctx subst m),
                       has_self ))
-                 im.imethods
-             in
-             ctx.inst_impls :=
-               { itype = mangled; itype_args = [];
-                 imethods = methods; ispan = im.ispan }
-               :: !(ctx.inst_impls))
-          (List.rev pending);
-        process_fn_queue ctx;
-        drain_gen_impls ()
+             im.imethods
+         in
+         if methods <> [] then
+           ctx.inst_impls :=
+             { itype = mangled; itype_args = [];
+               imethods = methods; ispan = im.ispan }
+             :: !(ctx.inst_impls))
+      (List.rev pending);
+    while not (Queue.is_empty ctx.gmethod_queue) do
+      let (target, mangled, template, kind, self_ty, subst) =
+        Queue.pop ctx.gmethod_queue
+      in
+      let decl =
+        if kind <> No_self then
+          rewrite_func ctx subst ~self_ty template
+        else rewrite_func ctx subst template
+      in
+      let decl =
+        { decl with fname = mangled; ftparams = [] }
+      in
+      ctx.inst_impls :=
+        { itype = target; itype_args = [];
+          imethods = [ (decl, kind) ]; ispan = template.fspan }
+        :: !(ctx.inst_impls)
+    done;
+    while not (Queue.is_empty ctx.dyn_queue) do
+      let (decl, subst_map) = Queue.pop ctx.dyn_queue in
+      let saved = !(ctx.dyn_subst) in
+      ctx.dyn_subst := subst_map;
+      let decl' = rewrite_func ctx [] decl in
+      ctx.dyn_subst := saved;
+      Hashtbl.replace ctx.inst_fns decl'.fname decl';
+      Hashtbl.replace ctx.fn_sigs decl'.fname decl'
+    done;
+    if
+      !(ctx.pending_gen_impls) <> []
+      || not (Queue.is_empty ctx.fn_queue)
+      || not (Queue.is_empty ctx.gmethod_queue)
+      || not (Queue.is_empty ctx.dyn_queue)
+    then drain_all ()
   in
-  drain_gen_impls ();
+  drain_all ();
   let opt_decls =
     Hashtbl.fold (fun _ ed acc -> Enum ed :: acc) ctx.opt_enums []
   in

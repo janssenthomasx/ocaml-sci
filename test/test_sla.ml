@@ -9707,12 +9707,85 @@ let test_slabob_rattle () =
      let mut b = 41; (a, b) = (b, a); \
      return (a + b) as i32; }"
     42;
-  expect_sla_error "slabob dyn Fn param loud downstream"
+  (* slabob R7-B: dyn Fn passing defunctionalizes in mono
+     (helper + clone, direct calls only) and generic
+     methods instantiate per call site. *)
+  expect_run "slabob dyn Fn closure capture fnitem exit42"
     "@rattle_compat; \
+     fn inc(x: i64) -> i64 { return x + 2; } \
      fn apply(f: &dyn Fn(i64) -> i64, x: i64) -> i64 { \
        return f(x); } \
-     fn main() -> i32 { return 42; }"
-    "closure parameters are not in the sla unit 12 subset";
+     fn main() -> i32 { let k = 9; \
+       let a = apply(&|x: i64| x + k, 11); \
+       let g = |x: i64| x + 2; \
+       return (a + apply(&inc, 10) + apply(&g, 8)) as i32; }"
+    42;
+  expect_run "slabob dyn Fn forward clock local exit42"
+    "@rattle_compat; \
+     fn inc(x: i64) -> i64 { return x + 2; } \
+     fn apply(f: &dyn Fn(i64) -> i64, x: i64) -> i64 { \
+       return f(x); } \
+     fn twice(f: &dyn Fn(i64) -> i64, x: i64) -> i64 { \
+       return apply(f, apply(f, x)); } \
+     fn clock() -> &'static (dyn Fn(i64) -> i64) { \
+       return &inc; } \
+     fn main() -> i32 { let k = 38; \
+       let q: &dyn Fn(i64) -> i64 = &|x: i64| x + k; \
+       return (twice(&|x: i64| x + 1, 1) + apply(clock(), 0) \
+         + q(2) - 3) as i32; }"
+    42;
+  expect_run "slabob dyn Fn struct void block exit42"
+    "@rattle_compat; \
+     struct V { x: i64, y: i64 } \
+     fn apply(f: &dyn Fn(V, i64) -> V, v: V, t: i64) -> V { \
+       return f(v, t); } \
+     fn run(f: &(dyn Fn() -> i64)) -> i64 { return f() + f(); } \
+     fn main() -> i32 { let base = V { x: 18, y: 0 }; \
+       let r = apply(&|p: V, t: i64| \
+         V { x: p.x + t, y: base.y + 1 }, base, 1); \
+       let k = 0; \
+       return (r.x + r.y + run(&|| { let mut n = k + 10; \
+         n = n + 1; n })) as i32; }"
+    42;
+  expect_sla_error "slabob dyn Fn mut capture loud"
+    "@rattle_compat; \
+     fn run(f: &(dyn Fn())) { f(); } \
+     fn main() -> i32 { let mut n = 0; \
+       run(&|| { n = 42; }); return n as i32; }"
+    "FnMut capture write-back is not modelled";
+  expect_run "slabob generic method fail types exit42"
+    "@rattle_compat; \
+     struct P { bad: i64 } \
+     impl P { fn fail<T>(&self, e: i64, x: T) -> T { \
+       return x; } } \
+     struct V { x: i64, y: i64 } \
+     fn main() -> i32 { let p = P { bad: 0 }; \
+       let a = p.fail(1, true); \
+       let v = p.fail(2, V { x: 40, y: 2 }); \
+       if a { return (v.x + v.y) as i32; } return 0; }"
+    42;
+  expect_run "slabob generic method genimpl option exit42"
+    "@rattle_compat; \
+     struct Wrap<T> { v: T } \
+     impl<T> Wrap<T> { \
+       fn id<U>(&self, x: U) -> U { return x; } \
+       fn get(&self) -> T { return self.v; } } \
+     struct P { bad: i64 } \
+     impl P { fn opt<T>(&self, x: Option<T>) -> Option<T> { \
+       return x; } } \
+     fn main() -> i32 { let w = Wrap<i64> { v: 40 }; \
+       let p = P { bad: 0 }; \
+       let o = p.opt(Some(2)); \
+       match o { Some(v) => return (w.get() + w.id(v)) as i32, \
+         None => return 0 } }"
+    42;
+  expect_sla_error "slabob generic method return-only loud"
+    "@rattle_compat; \
+     struct P { bad: i64 } \
+     impl P { fn make<T>(&self) -> T { return self.bad; } } \
+     fn main() -> i32 { let p = P { bad: 42 }; \
+       return p.make(); }"
+    "cannot infer type argument 'T' for generic method";
   (* slabob R6: u128 is the pair struct now, not a loud
      undeclared type (see the const-eval cases below) *)
   expect_run "slabob u128 param pair struct exit42"
