@@ -9667,6 +9667,17 @@ let test_slabob_rattle () =
        _ => 9 }; \
      return (a + b + c + d) as i32; }"
     42;
+  expect_run "slabob match slice rest pattern exit42"
+    "@rattle_compat; fn main() -> i32 { \
+     let a = [40, 1, 1, 0]; \
+     let x = match a { [h, .., t] => h + t, _ => 0 }; \
+     let b = [1, 41]; \
+     let y = match b { [.., last] => last, _ => 0 }; \
+     let c = [2, 9, 9]; \
+     let z = match c { [first, rest @ ..] => first + rest[0] - 9, \
+       _ => 0 }; \
+     return (x + y + z - 41) as i32; }"
+    42;
   expect_run "slabob if-let tuple pattern exit42"
     "@rattle_compat; fn main() -> i32 { let p = (40, 2); \
      if let (a, b) = p { return (a + b) as i32; } \

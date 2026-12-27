@@ -1371,6 +1371,9 @@ type ext_pat =
   | XBind_at of string * ext_pat
   | XTuple of ext_pat list
   | XArray of ext_pat list
+  | XArray_rest of ext_pat list * string option * ext_pat list
+      (* slabob r5a-diff: slice rest pattern
+         [[a, .., b]] / [[a, rest @ ..]] / [[.., b]] *)
   | XSome of ext_pat
   | XOk of ext_pat
   | XErr of ext_pat
@@ -1382,9 +1385,6 @@ type ext_pat =
      payload binders, inner patterns test/bind against the
      extracted payloads. *)
   | XVariant of pattern * ext_pat list
-  (* slabob R5-D: slice/array rest pattern [[a, .., b]]:
-     prefix and suffix patterns, middle ignored. *)
-  | XArray_rest of ext_pat list * ext_pat list
 
 let rec parse_expr st =
   let cond = parse_nullish st in
@@ -2633,28 +2633,43 @@ and parse_ext_pat_atom st =
             | pats -> XTuple pats))
   | Sla_lexer.Symbol Sla_lexer.L_bracket ->
       advance st;
-      let rec loop acc rest =
+      let peek off =
+        st.toks.(min (st.pos + off) (Array.length st.toks - 1))
+          .Sla_lexer.kind
+      in
+      let rec loop acc rest post =
         match kind st with
         | Sla_lexer.Symbol Sla_lexer.R_bracket ->
             advance st;
             (match rest with
              | None -> XArray (List.rev acc)
-             | Some prefix -> XArray_rest (prefix, List.rev acc))
+             | Some binder ->
+                 XArray_rest (List.rev acc, binder, List.rev post))
         | Sla_lexer.Symbol Sla_lexer.Range ->
-            (match rest with
-             | Some _ ->
-                 err st
-                   "a slice pattern has at most one [..] rest"
-             | None ->
-                 advance st;
-                 ignore (accept_sym st Sla_lexer.Comma);
-                 loop [] (Some (List.rev acc)))
+            if rest <> None then
+              err st
+                "a slice pattern has at most one rest (..) \
+                 in the slabob subset";
+            advance st;
+            ignore (accept_sym st Sla_lexer.Comma);
+            loop acc (Some None) post
+        | Sla_lexer.Ident name
+          when peek 1 = Sla_lexer.Symbol Sla_lexer.At
+               && peek 2 = Sla_lexer.Symbol Sla_lexer.Range ->
+            if rest <> None then
+              err st
+                "a slice pattern has at most one rest (..) \
+                 in the slabob subset";
+            advance st; advance st; advance st;
+            ignore (accept_sym st Sla_lexer.Comma);
+            loop acc (Some (Some name)) post
         | _ ->
             let p = parse_ext_pat st in
             ignore (accept_sym st Sla_lexer.Comma);
-            loop (p :: acc) rest
+            if rest = None then loop (p :: acc) rest post
+            else loop acc rest (p :: post)
       in
-      loop [] None
+      loop [] None []
   | Sla_lexer.Keyword "mut" ->
       advance st;
       (match parse_ext_pat_atom st with
@@ -2964,6 +2979,34 @@ and desugar_ext_match sp scrut arms fallback =
           (match conds with
            | c :: rest -> List.fold_left (bin And) c rest
            | [] -> bool_lit true)
+    | XArray_rest (pre, _binder, post) ->
+        let len_expr =
+          { edesc = Method_call (value, "len", []); espan = sp }
+        in
+        let int_lit n =
+          { edesc = Int_lit (string_of_int n, None); espan = sp }
+        in
+        let tail_index k =
+          (* element [k] from the end, 1-based *)
+          { edesc =
+              Index (value, bin Sub len_expr (int_lit k));
+            espan = sp }
+        in
+        let npost = List.length post in
+        let conds =
+          bin Ge len_expr (int_lit (List.length pre + npost))
+          :: (List.filter_map
+                (fun (i, p) -> cond_of p (index_of value i))
+                (List.mapi (fun i p -> (i, p)) pre)
+              @ List.filter_map
+                  (fun (i, p) ->
+                     cond_of p (tail_index (npost - i)))
+                  (List.mapi (fun i p -> (i, p)) post))
+        in
+        Some
+          (match conds with
+           | c :: rest -> List.fold_left (bin And) c rest
+           | [] -> bool_lit true)
     | XSome inner -> ctor_cond "Some" inner value
     | XOk inner -> ctor_cond "Ok" inner value
     | XErr inner -> ctor_cond "Err" inner value
@@ -2981,31 +3024,6 @@ and desugar_ext_match sp scrut arms fallback =
           (match conds with
            | c :: rest -> List.fold_left (bin And) c rest
            | [] -> bool_lit true)
-    | XArray_rest (prefix, suffix) ->
-        let total = List.length prefix + List.length suffix in
-        let len_cond = bin Ge (len_expr value) (int_expr total) in
-        let pre_conds =
-          List.filter_map
-            (fun (i, p) -> cond_of p (index_of value i))
-            (List.mapi (fun i p -> (i, p)) prefix)
-        in
-        let suf_conds =
-          List.filter_map
-            (fun (i, p) ->
-               let idx =
-                 { edesc =
-                     Binary
-                       ( Sub, len_expr value,
-                         int_expr (List.length suffix - i) );
-                   espan = sp }
-               in
-               cond_of p
-                 { edesc = Index (value, idx); espan = sp })
-            (List.mapi (fun i p -> (i, p)) suffix)
-        in
-        Some
-          (List.fold_left (bin And) len_cond
-             (pre_conds @ suf_conds))
     | XOr alts ->
         let conds =
           List.map
@@ -3058,24 +3076,44 @@ and desugar_ext_match sp scrut arms fallback =
           (List.mapi
              (fun i p -> bind_stmts_of p (index_of value i))
              pats)
-    | XArray_rest (prefix, suffix) ->
+    | XArray_rest (pre, binder, post) ->
+        let len_expr =
+          { edesc = Method_call (value, "len", []); espan = sp }
+        in
+        let int_lit n =
+          { edesc = Int_lit (string_of_int n, None); espan = sp }
+        in
+        let npost = List.length post in
+        let tail_index k =
+          { edesc =
+              Index (value, bin Sub len_expr (int_lit k));
+            espan = sp }
+        in
         List.concat
           (List.mapi
              (fun i p -> bind_stmts_of p (index_of value i))
-             prefix)
+             pre)
+        @ (match binder with
+           | Some name when name <> "_" ->
+               [ { sdesc =
+                     Let
+                       ( name,
+                         None,
+                         { edesc =
+                             Call
+                               ( "__str_slice",
+                                 [ value;
+                                   int_lit (List.length pre);
+                                   bin Sub len_expr
+                                     (int_lit npost) ] );
+                           espan = sp } );
+                   sspan = sp } ]
+           | _ -> [])
         @ List.concat
             (List.mapi
                (fun i p ->
-                  let idx =
-                    { edesc =
-                        Binary
-                          ( Sub, len_expr value,
-                            int_expr (List.length suffix - i) );
-                      espan = sp }
-                  in
-                  bind_stmts_of p
-                    { edesc = Index (value, idx); espan = sp })
-               suffix)
+                  bind_stmts_of p (tail_index (npost - i)))
+               post)
     | XVariant (pat, inners) ->
         let bs = pat_binders pat in
         List.concat
