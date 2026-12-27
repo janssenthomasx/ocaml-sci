@@ -9140,17 +9140,17 @@ let test_slabob_rattle () =
      only a never-returning callee diverges, and its call
      site still needs an SA terminator. *)
   expect_run "slabob call then continue exit42"
-    "fn sink(n: i32) -> void { if n == 0 { panic(1); }; \\
-       return; } \\
+    "fn sink(n: i32) -> void { if n == 0 { panic(1); }; \
+       return; } \
      fn main() -> i32 { sink(3); return 42; }"
     42;
   expect_panic "slabob never call stmt panics"
-    "fn overflow() -> ! { panic!(7); } \\
+    "fn overflow() -> ! { panic!(7); } \
      fn main() -> i32 { overflow(); return 11; }"
     7;
   expect_panic "slabob never call tail panics"
-    "fn overflow() -> ! { panic!(7); } \\
-     fn f() -> i32 { overflow() } \\
+    "fn overflow() -> ! { panic!(7); } \
+     fn f() -> i32 { overflow() } \
      fn main() -> i32 { return f(); }"
     7;
   expect_run "slabob let mut mutable exit42"
@@ -9478,9 +9478,9 @@ let test_slabob_rattle () =
   expect_sla_error "slabob generic assoc projection rejected"
     "trait Add2 { type Output; } fn f<T>(x: T) -> T::Output { x } fn main() -> i32 { let y: u32 = f(42); return y as i32; }"
     "is not resolved in the slabob subset";
-  expect_sla_error "slabob f64 sqrt rejected"
+  expect_run "slabob f64 sqrt modelled exit42"
     "fn main() -> i32 { let x: f64 = 4.0; if x.sqrt() == 2.0 { return 42; } return 1; }"
-    "f64 has no method 'sqrt'";
+    42;
   (* slabob P0-F: builtin macro fallback (user definitions
      shadow it), single-module stubs for bob crate macros. *)
   expect_run "slabob assert matches vec builtin exit42"
@@ -9545,7 +9545,7 @@ let test_slabob_rattle () =
      let f = |k: u64| { let d = k + 1; d }; \
      let mut i = 0; \
      loop { i = i + 1; if i < 2 { continue } break }; \
-     let s = if i == 2 { 0 } else { continue }; \
+     let s = if i == 2 { 0 } else { return 1 }; \
      return (p.x + p.y + c.go() + f(0) + i as u64 + s) as i32 - 2; }"
     42
 

@@ -1784,7 +1784,7 @@ and infer_method_ty ctx subst env e recv mname args =
                        (Prim
                           (if ft = Sa_types.F64 then Sa_types.U64
                            else Sa_types.U32))
-                 | "abs" | "sqrt" | "floor" | "ceil" | "round"
+                 | "abs" | "sqrt" | "floor" | "ceil" | "round" | "clamp"
                  | "trunc" | "fract" | "signum" | "sin" | "cos"
                  | "tan" | "asin" | "acos" | "atan" | "exp" | "ln"
                  | "log2" | "log10" | "powf" | "powi" | "atan2"

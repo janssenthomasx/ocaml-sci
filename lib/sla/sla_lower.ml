@@ -17507,6 +17507,17 @@ and lower_float_method ctx env (e : expr) recv ft mname args
       let adj = fresh_reg ctx in
       emit ctx (adj ^ " = fadd " ^ r ^ ", " ^ yabs);
       (Reg (select neg adj r), Prim ft)
+  | "clamp", [ lo_a; hi_a ] ->
+      let lo = arg_f64 lo_a in
+      let hi = arg_f64 hi_a in
+      let lt = fcmp "fcmp_lt" lo in
+      let inner = select lt lo x in
+      let gt =
+        let r = fresh_reg ctx in
+        emit ctx (r ^ " = fcmp_gt " ^ inner ^ ", " ^ hi);
+        r
+      in
+      (Reg (select gt hi inner), Prim ft)
   | "hypot", [ a ] ->
       let y = arg_f64 a in
       let xx = fbin "fmul" x in
@@ -29221,21 +29232,21 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                                 trait '%s'"
                                mname trait)
                       end;
-                      if (not declared) && not is_std then begin
-                        (* undeclared trait: keep the BT encoding
-                           so Sla_async raises its declared-trait
-                           error; a [&mut] return is frozen
-                           regardless *)
-                        (match m.ret_ty with
-                         | Mut_ref_ty _ ->
-                             err m.fspan
-                               "&mut return values are frozen \
-                                (the unified &mut rule: &mut is \
-                                parameter-only and never escapes \
-                                the call)"
-                         | _ -> ());
-                        methods := (m, has_self) :: !methods
-                      end else if
+                      if (not declared) && not is_std then
+                        (* Undeclared non-std trait: loud, never
+                           a silently unusable method table entry
+                           (the BT encoding used to slip through
+                           and the method simply did not exist at
+                           call sites). *)
+                        err m.fspan
+                          (Printf.sprintf
+                             "impl of trait '%s' needs a declared \
+                              generic trait in the slabob subset \
+                              (trait '%s' is not declared in this \
+                              program and is not a modelled std \
+                              trait)"
+                             trait trait)
+                      else if
                         builtin = None
                         && starts_with "__bt_dyn_" m.fname
                         && declared

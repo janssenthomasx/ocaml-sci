@@ -615,8 +615,12 @@ and parse_ty_primary ?(sugar_ok = true) st =
                     || Hashtbl.mem st.struct_names name
                     || Hashtbl.mem st.enum_names name
                     || prim_of_name name <> None)
-                   && not (Hashtbl.mem st.struct_names seg)
-                   && not (Hashtbl.mem st.enum_names seg)
+                   (* [seg] may itself be in [struct_names]:
+                      the pre-scan registers [type Output;]
+                      associated items as alias names, and a
+                      type cannot nest inside a type, so
+                      [<type>::<seg>] in type position is an
+                      associated projection either way. *)
                    && prim_of_name seg = None
                    && not (List.mem seg st.tparams)
                    && peek 2 <> Sla_lexer.Symbol Sla_lexer.Double_colon ->
@@ -4755,7 +4759,9 @@ let rec parse_mod_decl st prefix : decl list =
             .Sla_lexer.kind
         in
         (match (kind st, peek1) with
-         | Sla_lexer.Keyword "pub", Sla_lexer.Keyword "fn" -> fn_route ()
+         | Sla_lexer.Keyword "pub",
+           Sla_lexer.Keyword ("fn" | "inline" | "async" | "extern") ->
+             fn_route ()
          | Sla_lexer.Keyword "pub", Sla_lexer.Keyword "mod" ->
              advance st;
              decls :=
