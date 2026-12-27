@@ -7699,6 +7699,7 @@ let rec parse_decl st : decl list =
            advance st;
            expect_sym st Sla_lexer.Semicolon "';' after @rattle_compat";
            st.rattle_compat <- true;
+           Sla_error.set_rattle_compat true;
            parse_decl st
        | Sla_lexer.Ident "derive" ->
            advance st;

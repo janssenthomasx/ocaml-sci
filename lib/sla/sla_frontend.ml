@@ -6,6 +6,7 @@ let compile_to_sa ?filename
   Sla_error.set_filename
     (match filename with Some f -> f | None -> "<input>");
   Sla_error.reset_warnings ();
+  Sla_error.set_rattle_compat false;
   (* Target-conditional declarations reduce to this target's
      variant before anything else sees the source (referee:
      native everywhere except build-wasm).  Materializing the

@@ -30,6 +30,14 @@ let format ~filename (span, msg) =
    warnings still name the entry file with a module-local
    line, the same limitation errors have. *)
 let quiet = ref false
+(* Whether the current compilation is [@rattle_compat;]
+   (set by the frontend entry and by the parser directive);
+   rattle-only accept surface in later passes (mono generic
+   struct-literal inference) scopes on it so plain SLA
+   rejections stay loud. *)
+let rattle_compat = ref false
+let set_rattle_compat b = rattle_compat := b
+let is_rattle_compat () = !rattle_compat
 let current_filename = ref "<input>"
 let recorded : (span * string) list ref = ref []
 let seen : (string * int * int * string, unit) Hashtbl.t =

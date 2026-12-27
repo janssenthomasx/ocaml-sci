@@ -3849,8 +3849,14 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       let name =
         if Hashtbl.mem ctx.gstructs name then
           match
-            infer_generic_struct_args ctx subst env e.espan name
-              fields expected
+            (* slabob r7 merge GHA fix: generic struct-literal
+               type-argument inference is rattle-only; plain
+               SLA keeps the loud needs-type-arguments
+               rejection (unit13) *)
+            if Sla_error.is_rattle_compat () then
+              infer_generic_struct_args ctx subst env e.espan
+                name fields expected
+            else None
           with
           | Some targs -> instantiate_struct ctx e.espan name targs
           | None ->
