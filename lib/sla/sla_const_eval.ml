@@ -313,8 +313,8 @@ exception Continue_loop
 
 let step env span =
   env.steps <- env.steps + 1;
-  if env.steps > 4_000_000 then
-    hard span "const evaluation step limit exceeded (4M steps)"
+  if env.steps > 64_000_000 then
+    hard span "const evaluation step limit exceeded (64M steps)"
 
 let lookup_local locals name = List.assoc_opt name locals
 

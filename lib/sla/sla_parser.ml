@@ -260,7 +260,9 @@ let prim_of_name = function
   | "i32" -> Some Sa_types.I32
   | "i64" | "int" | "isize" -> Some Sa_types.I64
   | "u8" -> Some Sa_types.U8 | "u16" -> Some Sa_types.U16
-  | "u32" -> Some Sa_types.U32
+  | "u32" | "char" -> Some Sa_types.U32
+     (* slabob R6: [char] is a u32 codepoint word; char
+        literals already lex as codepoints. *)
   | "u64" | "usize" -> Some Sa_types.U64
   | "f32" -> Some Sa_types.F32 | "f64" | "float" -> Some Sa_types.F64
   | "bool" -> Some Sa_types.I1
@@ -777,6 +779,11 @@ and parse_ty_primary ?(sugar_ok = true) st =
          [monitor] results); [Sla_async] rewrites it to a
          generated pair struct with fields ["0"]/["1"]. *)
       advance st;
+      (* slabob R6: unit type [()] ([Result<(), Fail>]) is
+         one zero word ([i64]); [void] cannot be a payload
+         field in this frontend. *)
+      if accept_sym st Sla_lexer.R_paren then Prim Sa_types.I64
+      else
       let first = parse_ty ~sugar_ok st in
       (match kind st with
        | Sla_lexer.Symbol Sla_lexer.Comma ->
@@ -1018,7 +1025,7 @@ and parse_ty_primary ?(sugar_ok = true) st =
                             || name.[0] = 'u')
                         && (try
                               let x = String.index name 'x' in
-                              x >= 3
+                              x >= 2
                               && String.for_all
                                    (fun c -> c >= '0' && c <= '9')
                                    (String.sub name 1 (x - 1))
@@ -1078,8 +1085,12 @@ and parse_ty_primary ?(sugar_ok = true) st =
            advance st;
            Slice_ty elem
        | Sla_lexer.Symbol Sla_lexer.Semicolon ->
+           (* slabob R6: nested array type [[[T; N]; M]]
+              (export.rt YUV const) parses in rattle mode;
+              layout/lowering treat the inner array as the
+              element.  Plain SLA keeps the loud rejection. *)
            (match elem with
-            | Array_ty _ ->
+            | Array_ty _ when not st.rattle_compat ->
                 unsupported st "nested array types ([[T; N]; M])"
             | _ -> ());
            advance st;
@@ -1138,18 +1149,26 @@ and parse_ty_primary ?(sugar_ok = true) st =
            (Sla_lexer.describe (cur st)))
 
 and parse_ty_args ?(sugar_ok = true) st =
+  (* slabob R6: lifetime-only arguments ([Xml<'a>],
+     export.rt) carry no type; they are dropped, so a
+     lifetime-generic application has an empty argument
+     list and reads as the plain type downstream. *)
   let rec one () =
     if accept_lifetime st then
       if accept_sym st Sla_lexer.Comma then one ()
-      else err st "expected a type argument after a lifetime"
-    else parse_ty ~sugar_ok st
+      else None
+    else Some (parse_ty ~sugar_ok st)
   in
-  let first = one () in
   let rec rest acc =
-    if accept_sym st Sla_lexer.Comma then rest (one () :: acc)
+    if accept_sym st Sla_lexer.Comma then
+      match one () with
+      | Some ty -> rest (ty :: acc)
+      | None -> List.rev acc
     else List.rev acc
   in
-  rest [ first ]
+  match one () with
+  | Some first -> rest [ first ]
+  | None -> []
 
 let int_suffix_ty st lexeme =
   (* Strip a trailing type suffix (i32/u64/...) from a decimal or hex
@@ -1258,6 +1277,12 @@ let parse_using_path st =
 type binder = BName of string * bool | BTuple of binder list
 
 let rec parse_binder st =
+  (* slabob R6: ref-pattern binder ([for &(x, y) in p],
+     ops.rt; [let &x = ...]): the element value is already
+     handed over by value in this frontend, so [&]/[&mut]
+     is accepted and dropped. *)
+  if accept_sym st Sla_lexer.Ampersand then
+    ignore (accept_kw st "mut");
   match kind st with
   | Sla_lexer.Symbol Sla_lexer.L_paren ->
       advance st;
@@ -1283,9 +1308,14 @@ let rec parse_binder st =
             advance st;
             BTuple (List.rev acc)
         | Sla_lexer.Symbol Sla_lexer.Range ->
-            err st
-              "slice rest binders ([a, .., b]) are not in the \
-               slabob subset yet"
+            (* slabob R6: slice rest binder ([a, .., b] /
+               [a, b, ..], render.rt) is a [..] marker;
+               [destructure_stmts] indexes the tail binders
+               from the end.  A named rest ([rest @ ..])
+               stays loud (it binds a slice value). *)
+            advance st;
+            ignore (accept_sym st Sla_lexer.Comma);
+            loop (BName ("..", false) :: acc)
         | _ ->
             let b = parse_binder st in
             ignore (accept_sym st Sla_lexer.Comma);
@@ -1297,7 +1327,7 @@ let rec parse_binder st =
       let name =
         match kind st with
         | Sla_lexer.Ident "_" -> advance st; "_"
-        | _ -> expect_ident st "a destructuring binder name"
+        | _ -> expect_name st "a destructuring binder name"
       in
       BName (name, is_mut)
 
@@ -1323,19 +1353,49 @@ let destructure_stmts sp ~immutable binder value =
               Printf.sprintf "__sla_destr%d_%d" sp.Sla_error.start
                 !counter
             in
+            let tmp_expr = { edesc = Ident tmp; espan = sp } in
+            let index_expr idx =
+              { edesc = Index (tmp_expr, idx); espan = sp }
+            in
+            let int_expr n =
+              { edesc = Int_lit (string_of_int n, None); espan = sp }
+            in
+            (* slabob R6: [..] rest marker splits head/tail
+               binders; tail indexes from [len]. *)
+            let rec split acc = function
+              | BName ("..", _) :: rest -> (List.rev acc, rest)
+              | b :: rest -> split (b :: acc) rest
+              | [] -> (List.rev acc, [])
+            in
+            let (head, tail) =
+              if
+                List.exists
+                  (function BName ("..", _) -> true | _ -> false)
+                  binders
+              then split [] binders
+              else (binders, [])
+            in
             { sdesc = Let (tmp, None, value); sspan = sp }
-            :: List.concat
-                 (List.mapi
-                    (fun i b ->
-                       go b
-                         { edesc =
-                             Index
-                               ( { edesc = Ident tmp; espan = sp },
-                                 { edesc =
-                                     Int_lit (string_of_int i, None);
-                                   espan = sp } );
-                           espan = sp })
-                    binders))
+            :: (List.concat
+                  (List.mapi
+                     (fun i b -> go b (index_expr (int_expr i)))
+                     head)
+                @ List.concat
+                    (List.mapi
+                       (fun j b ->
+                          let from_end = List.length tail - j in
+                          go b
+                            (index_expr
+                               { edesc =
+                                   Binary
+                                     ( Sub,
+                                       { edesc =
+                                           Method_call
+                                             (tmp_expr, "len", []);
+                                         espan = sp },
+                                       int_expr from_end );
+                                 espan = sp }))
+                       tail)))
   in
   go binder value
 
@@ -1620,7 +1680,7 @@ and parse_binary st min_prec =
 and parse_unary st =
   let sp = span st in
   match kind st with
-  | Sla_lexer.Keyword "go" ->
+  | Sla_lexer.Keyword "go" when not st.rattle_compat ->
       (* face4: [go f(args)] / [go supervised f(args)]
          goroutine spawn; the operand is a call expression
          (plain, function-value, or method call). *)
@@ -1707,6 +1767,34 @@ and parse_postfix st =
           { edesc =
               Index (base, { edesc = Int_lit (lexeme, None); espan = sp });
             espan = sp }
+    | Sla_lexer.Float_lit lexeme ->
+        (* slabob R6: chained tuple fields ([self.0.0],
+           text.rt) lex the second [.0] into the float
+           lexeme [0.0]; split it back into two index
+           steps.  A genuine float after a dot is not a
+           field, so anything else stays loud. *)
+        advance st;
+        (match String.split_on_char '.' lexeme with
+         | [ a; b ]
+           when String.for_all
+                  (fun c -> c >= '0' && c <= '9') a
+                && String.for_all
+                     (fun c -> c >= '0' && c <= '9') b
+                && a <> "" && b <> "" ->
+             fun base ->
+               let idx n =
+                 { edesc = Int_lit (n, None); espan = sp }
+               in
+               { edesc =
+                   Index
+                     ( { edesc = Index (base, idx a); espan = sp },
+                       idx b );
+                 espan = sp }
+         | _ ->
+             err st
+               (Printf.sprintf
+                  "expected a field or method name, found '%s'"
+                  lexeme))
     | _ ->
         (* Face6: [union] is a declaration keyword but also
            the HashSet method name ([s.union(other)]); after
@@ -1969,10 +2057,44 @@ and parse_field_inits st ~allow_update =
    comma-separated, mirroring the referee parser (a missing
    annotation is the referee's [infer] type). *)
 and parse_closure_params st =
-  let rec loop acc =
+  let rec loop acc pre =
     match kind st with
-    | Sla_lexer.Symbol Sla_lexer.Pipe -> List.rev acc
+    | Sla_lexer.Symbol Sla_lexer.Pipe -> (List.rev acc, List.rev pre)
+    | Sla_lexer.Symbol (Sla_lexer.L_paren | Sla_lexer.L_bracket) ->
+        (* slabob R6: tuple/array destructuring closure
+           parameter ([|(r, _, a, b)| ...], csg.rt): a
+           synthetic parameter destructures at the top of
+           the body (returned as pre-statements). *)
+        let sp = span st in
+        let binder = parse_binder st in
+        let name =
+          Printf.sprintf "__sla_cparam%d" sp.Sla_error.start
+        in
+        let cpty =
+          if accept_sym st Sla_lexer.Colon then Some (parse_ty st)
+          else None
+        in
+        let pre =
+          List.rev_append
+            (destructure_stmts sp ~immutable:false binder
+               { edesc = Ident name; espan = sp })
+            pre
+        in
+        let acc = { cpname = name; cpty } :: acc in
+        if accept_sym st Sla_lexer.Comma then loop acc pre
+        else (List.rev acc, List.rev pre)
     | _ ->
+        (* slabob R6: [|mut f| ...] -- SLA bindings are
+           mutable by default, so [mut] is accepted and
+           dropped. *)
+        ignore (accept_kw st "mut");
+        (* slabob R6: [|&i| ...] / [|&mut i| ...] ref-pattern
+           closure parameter (cli.rt iter().any): the
+           iterator adapters already hand the element value
+           to the closure in this frontend, so the [&] is
+           accepted and dropped like [mut]. *)
+        if accept_sym st Sla_lexer.Ampersand then
+          ignore (accept_kw st "mut");
         let name = expect_ident st "a closure parameter name" in
         if List.exists (fun (p : closure_param) -> p.cpname = name) acc
         then
@@ -1983,9 +2105,10 @@ and parse_closure_params st =
           else None
         in
         let acc = { cpname = name; cpty } :: acc in
-        if accept_sym st Sla_lexer.Comma then loop acc else List.rev acc
+        if accept_sym st Sla_lexer.Comma then loop acc pre
+        else (List.rev acc, List.rev pre)
   in
-  loop []
+  loop [] []
 
 (* A closure body is an expression (unit 12), as in the
    referee parser; block bodies do not parse there and are
@@ -2135,6 +2258,30 @@ and parse_primary st =
            (* [E::V] enum literal or [T::m(...)] associated call *)
            advance st;
            advance st;
+           (* slabob R6: turbofish associated call
+              ([Vec::<u8>::new()], render.rt): type arguments
+              ride encoded in the qualifier like the generic
+              associated-call form. *)
+           let name =
+             if accept_sym st Sla_lexer.Less_than then begin
+               let targs = parse_ty_args st in
+               expect_gt st "turbofish type arguments";
+               expect_sym st Sla_lexer.Double_colon
+                 "'::' after turbofish type arguments";
+               let encoded =
+                 List.map
+                   (fun t ->
+                      match ty_encode t with
+                      | Some e -> e
+                      | None ->
+                          err st
+                            "this type argument is not in the \
+                             turbofish associated-call subset")
+                   targs
+               in
+               name ^ "<" ^ String.concat ";" encoded ^ ">"
+             end else name
+           in
            let member = expect_ident st "a variant or associated function name" in
            if Hashtbl.mem st.enum_names name then begin
              let vkind : [ `Unit | `Struct | `Tuple | `Unknown ] =
@@ -2211,6 +2358,18 @@ and parse_primary st =
              (match kind st with
               | Sla_lexer.Symbol Sla_lexer.L_brace
                 when st.rattle_compat
+                     (* slabob R6: a SCREAMING member is an
+                        associated const ([usize::MAX { s }
+                        else ...], files.rt), never a struct
+                        literal; the brace is the if-block. *)
+                     && not
+                          (String.length member > 0
+                           && String.for_all
+                                (fun c ->
+                                   (c >= 'A' && c <= 'Z')
+                                   || (c >= '0' && c <= '9')
+                                   || c = '_')
+                                member)
                      && (let peek off =
                            st.toks.(
                              min (st.pos + off)
@@ -2260,9 +2419,24 @@ and parse_primary st =
                   { edesc = Assoc_call (!qualifier, member, []);
                     espan = sp }
               | _ ->
-                  err st
-                    "expected '(' after Type::name (associated \
-                     function call)")
+                  (* slabob R6: associated function as a
+                     value ([.map(u32::swap_bytes)], math.rt)
+                     is the one-argument closure calling it;
+                     adapter inlining does the rest. *)
+                  let param =
+                    Printf.sprintf "__sla_assocfn%d"
+                      sp.Sla_error.start
+                  in
+                  { edesc =
+                      Closure
+                        ( [ { cpname = param; cpty = None } ],
+                          { edesc =
+                              Assoc_call
+                                ( !qualifier, member,
+                                  [ { edesc = Ident param;
+                                      espan = sp } ] );
+                            espan = sp } );
+                    espan = sp })
            end
        | Sla_lexer.Symbol Sla_lexer.L_brace
          when Hashtbl.mem st.struct_names name || name = "Self" ->
@@ -2404,19 +2578,36 @@ and parse_primary st =
                      (List.length args)))
        | _ when name = "None" ->
            advance st; { edesc = None_ctor; espan = sp }
-       | _ when name = "Some" ->
-           err st
-             "Some needs a payload argument in sla unit 13 \
-              (write Some(v))"
-       | _ when List.mem name [ "Ok"; "Err" ] ->
-           err st
-             (Printf.sprintf
-                "%s needs a payload argument in sla unit 14 \
-                 (write %s(v))"
-                name name)
+       | _ when List.mem name [ "Some"; "Ok"; "Err" ] ->
+           (* slabob R6: constructor as a function value
+              ([.map(Some)], lang.rt) is the one-argument
+              closure wrapping its payload; closure inlining
+              at the adapter call site does the rest, no
+              function-pointer value is formed. *)
+           advance st;
+           let param =
+             Printf.sprintf "__sla_ctor%d" sp.Sla_error.start
+           in
+           let arg = { edesc = Ident param; espan = sp } in
+           { edesc =
+               Closure
+                 ( [ { cpname = param; cpty = None } ],
+                   { edesc =
+                       (match name with
+                        | "Some" -> Some_ctor arg
+                        | "Ok" -> Ok_ctor arg
+                        | _ -> Err_ctor arg);
+                     espan = sp } );
+             espan = sp }
        | _ -> advance st; { edesc = Ident name; espan = sp })
   | Sla_lexer.Symbol Sla_lexer.L_paren ->
       advance st;
+      (* slabob R6: unit value [()] ([Ok(())]) is the zero
+         word; its type position is [Prim Void] (above), so
+         payload layout stays one word. *)
+      if accept_sym st Sla_lexer.R_paren then
+        { edesc = Int_lit ("0", None); espan = sp }
+      else
       let e = parse_expr st in
       (match kind st with
        | Sla_lexer.Symbol Sla_lexer.Comma ->
@@ -2477,10 +2668,40 @@ and parse_primary st =
          closure; binary [|] is handled by [parse_binary]
          after a left operand exists. *)
       advance st;
-      let params = parse_closure_params st in
+      let (params, pre_stmts) = parse_closure_params st in
       expect_sym st Sla_lexer.Pipe "'|' after closure parameters";
+      (* slabob R6: closure return annotation
+         ([|i: usize| -> bool { ... }], csg.rt) is recorded
+         nowhere; the body type is inferred as before. *)
+      if accept_sym st Sla_lexer.Arrow then
+        ignore (parse_ty st);
       let body = parse_closure_body st in
+      let body =
+        match pre_stmts with
+        | [] -> body
+        | _ ->
+            { edesc =
+                If_expr
+                  ( { edesc = Bool_lit true; espan = sp },
+                    { stmts = pre_stmts; tail = Some body },
+                    None );
+              espan = sp }
+      in
       { edesc = Closure (params, body); espan = sp }
+  | Sla_lexer.Keyword "go" when st.rattle_compat ->
+      (* slabob R6: in Rattle source [go] is an ordinary
+         name (render.rt binder), not a goroutine spawn. *)
+      advance st;
+      { edesc = Ident "go"; espan = sp }
+  | Sla_lexer.Symbol Sla_lexer.L_brace ->
+      (* slabob R6: block expression in value position
+         ([for chunk in [ihdr, { let mut d = ...; d }]],
+         export.rt), via the [if true { ... }] shape. *)
+      let b = parse_block st in
+      { edesc =
+          If_expr
+            ({ edesc = Bool_lit true; espan = sp }, b, None);
+        espan = sp }
   | Sla_lexer.Keyword "if" -> parse_if st
   | Sla_lexer.Keyword "unsafe" ->
       (* [unsafe { ... }] keeps its scope marker (2026-12-26):
@@ -3719,8 +3940,114 @@ and parse_match st =
                 tail = None }
           | _ ->
               (* slabob P0-B: Rust-style expression arm
-                 ([Some(x) => x,]) as a tail-only block. *)
-              { stmts = []; tail = Some (parse_expr st) }
+                 ([Some(x) => x,]) as a tail-only block.
+                 slabob R6: an assignment arm body
+                 ([0 => o.json = true,],
+                 [1 => (o.json, o.full) = (true, true),],
+                 compound [+=] alike) is a statement, not an
+                 expression: parse the place, then the assign
+                 operator, mirroring [parse_block]. *)
+              let e = parse_expr st in
+              let assign_op =
+                match kind st with
+                | Sla_lexer.Symbol Sla_lexer.Equal -> Some None
+                | Sla_lexer.Symbol Sla_lexer.Plus_equal ->
+                    Some (Some Add)
+                | Sla_lexer.Symbol Sla_lexer.Minus_equal ->
+                    Some (Some Sub)
+                | Sla_lexer.Symbol Sla_lexer.Asterisk_equal ->
+                    Some (Some Mul)
+                | Sla_lexer.Symbol Sla_lexer.Slash_equal ->
+                    Some (Some Div)
+                | Sla_lexer.Symbol Sla_lexer.Percent_equal ->
+                    Some (Some Rem)
+                | Sla_lexer.Symbol Sla_lexer.Pipe_equal ->
+                    Some (Some Bit_or)
+                | Sla_lexer.Symbol Sla_lexer.Ampersand_equal ->
+                    Some (Some Bit_and)
+                | Sla_lexer.Symbol Sla_lexer.Caret_equal ->
+                    Some (Some Bit_xor)
+                | Sla_lexer.Symbol Sla_lexer.Less_less_equal ->
+                    Some (Some Shl)
+                | Sla_lexer.Symbol Sla_lexer.Greater_greater_equal ->
+                    Some (Some Shr)
+                | _ -> None
+              in
+              (match assign_op with
+               | None -> { stmts = []; tail = Some e }
+               | Some op ->
+                   (match e.edesc with
+                    | Ident _ | Index _ | Field _ | Deref _ ->
+                        advance st;
+                        let value = parse_expr st in
+                        (match op with
+                         | Some _ ->
+                             { stmts =
+                                 [ { sdesc =
+                                       Place_assign (e, op, value);
+                                     sspan = e.espan } ];
+                               tail = None }
+                         | None ->
+                             (* right-assoc chain [a = b = v] *)
+                             let targets = ref [ e ] in
+                             let value = ref value in
+                             while
+                               kind st
+                               = Sla_lexer.Symbol Sla_lexer.Equal
+                             do
+                               (match (!value).edesc with
+                                | Ident _ | Index _ | Field _
+                                | Deref _ -> ()
+                                | _ ->
+                                    err st
+                                      "assignment target must be \
+                                       a variable, a field path, \
+                                       or an array index");
+                               targets := !value :: !targets;
+                               advance st;
+                               value := parse_expr st
+                             done;
+                             (match !targets with
+                              | [ _ ] ->
+                                  { stmts =
+                                      [ { sdesc =
+                                            Place_assign
+                                              (e, op, !value);
+                                          sspan = e.espan } ];
+                                    tail = None }
+                              | _ ->
+                                  let tmp =
+                                    Printf.sprintf "__chain%d"
+                                      st.pos
+                                  in
+                                  let tmp_expr =
+                                    { edesc = Ident tmp;
+                                      espan = e.espan }
+                                  in
+                                  { stmts =
+                                      { sdesc =
+                                          Let (tmp, None, !value);
+                                        sspan = e.espan }
+                                      :: List.map
+                                           (fun t ->
+                                              { sdesc =
+                                                  Place_assign
+                                                    (t, None,
+                                                     tmp_expr);
+                                                sspan = t.espan })
+                                           !targets;
+                                    tail = None }))
+                    | Array_lit targets when op = None ->
+                        advance st;
+                        let value = parse_expr st in
+                        { stmts =
+                            tuple_assign_stmts e.espan targets
+                              value;
+                          tail = None }
+                    | _ ->
+                        err st
+                          "assignment target must be a variable, \
+                           a field path, or an array index"))
         in
         arms := (pat, guard, body) :: !arms;
         ignore (accept_sym st Sla_lexer.Comma);
@@ -3834,6 +4161,68 @@ and parse_block st =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
     | Sla_lexer.Eof -> err st "expected '}', found end of file"
+    | Sla_lexer.Keyword "let"
+      when (let tok i =
+              st.toks.(min (st.pos + i) (Array.length st.toks - 1))
+                .Sla_lexer.kind
+            in
+            let i = if tok 1 = Sla_lexer.Keyword "mut" then 2 else 1 in
+            match tok i with
+            | Sla_lexer.Ident _ ->
+                let rec qualified j =
+                  tok j = Sla_lexer.Symbol Sla_lexer.Double_colon
+                  && (match tok (j + 1) with
+                      | Sla_lexer.Ident _ ->
+                          qualified (j + 2)
+                          || (match tok (j + 2) with
+                              | Sla_lexer.Symbol
+                                  ( Sla_lexer.L_paren
+                                  | Sla_lexer.L_brace
+                                  | Sla_lexer.Equal ) -> true
+                              | _ -> false)
+                      | _ -> false)
+                in
+                qualified (i + 1)
+            | _ -> false) ->
+        (* slabob R6: [let E::V(a, b) = scrut else { diverge };]
+           (cli.rt set_var): the rest of this block is the
+           match arm body, so payload bindings scope over it
+           exactly as written; the else block is the wildcard
+           arm.  A rest tail becomes the match value (the
+           enclosing block tail), a diverging else arm keeps
+           the result type from the rest arm. *)
+        let sp = span st in
+        advance st;
+        ignore (accept_kw st "mut");
+        let pat = parse_pattern st in
+        expect_sym st Sla_lexer.Equal "'=' in let-else pattern";
+        let scrut = parse_expr st in
+        expect_kw st "else";
+        let else_block = parse_block st in
+        ignore (accept_sym st Sla_lexer.Semicolon);
+        let saved_stmts = !stmts in
+        stmts := [];
+        tail := None;
+        loop ();
+        let rest = { stmts = List.rev !stmts; tail = !tail } in
+        let match_expr =
+          { edesc =
+              Match_expr
+                ( scrut,
+                  [ { pat; guard = None; body = rest };
+                    { pat = { pdesc = PWildcard; pspan = sp };
+                      guard = None; body = else_block } ] );
+            espan = sp }
+        in
+        (match rest.tail with
+         | Some _ ->
+             stmts := saved_stmts;
+             tail := Some match_expr
+         | None ->
+             stmts :=
+               { sdesc = Expr_stmt match_expr; sspan = sp }
+               :: saved_stmts;
+             tail := None)
     | Sla_lexer.Keyword ("let" | "const") ->
         stmts := List.rev_append (parse_let st) !stmts; loop ()
     | Sla_lexer.Keyword "return" ->
@@ -4230,7 +4619,11 @@ and parse_let st =
   let is_mut = (not is_const_kw) && accept_kw st "mut" in
   let immutable = is_const_kw || (st.rattle_compat && not is_mut) in
   match kind st with
-  | Sla_lexer.Symbol (Sla_lexer.L_paren | Sla_lexer.L_bracket) ->
+  | Sla_lexer.Symbol
+      (Sla_lexer.L_paren | Sla_lexer.L_bracket | Sla_lexer.Ampersand) ->
+      let is_array_binder =
+        kind st = Sla_lexer.Symbol Sla_lexer.L_bracket
+      in
       let binder = parse_binder st in
       (match binder with
        | BTuple bs when List.length bs >= 1 -> ()
@@ -4245,16 +4638,56 @@ and parse_let st =
       in
       expect_sym st Sla_lexer.Equal "'='";
       let value = parse_expr st in
-      (* [let (a, b) = expr else { ... };] is not modelled;
-         name it instead of a bare ';' error. *)
-      (match kind st with
-       | Sla_lexer.Keyword "else" ->
-           unsupported st "let-else destructuring"
-       | _ -> ());
-      expect_sym st Sla_lexer.Semicolon "';'";
-      (match ann with
-       | None -> destructure_stmts sp ~immutable binder value
-       | Some ty ->
+      (* slabob R6: [let [pose, wind] = items(...) else
+         { break };] (lang.rt): an array binder matches a
+         slice/Vec of exactly the binder length, guarded
+         before destructuring; a tuple binder always
+         matches, so its else block is unreachable but
+         parsed (it must still diverge in Rattle). *)
+      let else_block =
+        if accept_kw st "else" then Some (parse_block st)
+        else None
+      in
+      ignore (accept_sym st Sla_lexer.Semicolon);
+      (match (ann, else_block) with
+       | None, None -> destructure_stmts sp ~immutable binder value
+       | _, Some else_block ->
+           let tmp =
+             Printf.sprintf "__sla_letelse%d" sp.Sla_error.start
+           in
+           let tmp_expr = { edesc = Ident tmp; espan = sp } in
+           let guard =
+             if is_array_binder then
+               let n =
+                 match binder with
+                 | BTuple bs -> List.length bs
+                 | BName _ -> 0
+               in
+               [ { sdesc =
+                     Expr_stmt
+                       { edesc =
+                           If_expr
+                             ( { edesc =
+                                   Binary
+                                     ( Ne,
+                                       { edesc =
+                                           Method_call
+                                             (tmp_expr, "len", []);
+                                         espan = sp },
+                                       { edesc =
+                                           Int_lit
+                                             (string_of_int n, None);
+                                         espan = sp } );
+                                 espan = sp },
+                               else_block, None );
+                         espan = sp };
+                   sspan = sp } ]
+             else []
+           in
+           { sdesc = Let (tmp, ann, value); sspan = sp }
+           :: guard
+           @ destructure_stmts sp ~immutable binder tmp_expr
+       | Some ty, None ->
            (* Annotate through a synthetic let so a tuple
               literal converts to the pair struct type. *)
            let tmp =
@@ -4264,6 +4697,58 @@ and parse_let st =
            :: destructure_stmts sp ~immutable binder
                 { edesc = Ident tmp; espan = sp })
 
+  | Sla_lexer.Ident name
+    when st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
+           .Sla_lexer.kind
+         = Sla_lexer.Symbol Sla_lexer.L_brace
+         && (Hashtbl.mem st.struct_names name
+             || (String.length name > 0
+                 && name.[0] >= 'A' && name.[0] <= 'Z')) ->
+      (* slabob R6: struct destructuring let
+         ([let Wide { b, kid } = &w;], render.rt): bind the
+         value once, then one let per field (shorthand,
+         [field: binder], [..] rest ignored).  A refutable
+         else is not modelled for a plain struct pattern
+         (it always matches). *)
+      advance st;
+      expect_sym st Sla_lexer.L_brace "'{' in struct pattern";
+      let fields = ref [] in
+      let rec loop () =
+        match kind st with
+        | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
+        | Sla_lexer.Symbol Sla_lexer.Range ->
+            advance st;
+            ignore (accept_sym st Sla_lexer.Comma);
+            loop ()
+        | _ ->
+            ignore (accept_kw st "mut");
+            let field = expect_ident st "a struct pattern field" in
+            let binder =
+              if accept_sym st Sla_lexer.Colon then parse_binder st
+              else BName (field, false)
+            in
+            fields := (field, binder) :: !fields;
+            ignore (accept_sym st Sla_lexer.Comma);
+            loop ()
+      in
+      loop ();
+      expect_sym st Sla_lexer.Equal "'=' in struct destructuring let";
+      let value = parse_expr st in
+      (match kind st with
+       | Sla_lexer.Keyword "else" ->
+           unsupported st "let-else struct destructuring"
+       | _ -> ());
+      expect_sym st Sla_lexer.Semicolon "';'";
+      let tmp =
+        Printf.sprintf "__sla_structdestr%d" sp.Sla_error.start
+      in
+      let tmp_expr = { edesc = Ident tmp; espan = sp } in
+      { sdesc = Let (tmp, None, value); sspan = sp }
+      :: List.concat_map
+           (fun (field, binder) ->
+              destructure_stmts sp ~immutable binder
+                { edesc = Field (tmp_expr, field); espan = sp })
+           (List.rev !fields)
   | Sla_lexer.Ident (("Some" | "Ok") as ctor)
     when st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
            .Sla_lexer.kind
@@ -4353,7 +4838,7 @@ and parse_let st =
            :: guard_stmt cond
            :: destructure_stmts sp ~immutable binder unwrap)
   | _ ->
-      let name = expect_ident st "a variable name" in
+      let name = expect_name st "a variable name" in
       let ann =
         if accept_sym st Sla_lexer.Colon then Some (parse_ty st) else None
       in
@@ -4458,22 +4943,90 @@ and parse_while st =
          reset at the loop body as for a plain while).  Only
          the [Some(name)] pattern is in the subset. *)
       advance st;
+      if
+        (let tok i =
+           st.toks.(min (st.pos + i) (Array.length st.toks - 1))
+             .Sla_lexer.kind
+         in
+         match (tok 0, tok 1, tok 2, tok 3) with
+         | Sla_lexer.Ident "Some", Sla_lexer.Symbol Sla_lexer.L_paren,
+           Sla_lexer.Ident _, Sla_lexer.Symbol Sla_lexer.Double_colon ->
+             true
+         | Sla_lexer.Ident "Some", _, _, _ -> false
+         | _ -> true)
+      then begin
+        (* slabob R6: [while let Some(Stmt::Assign(n, e, _)) =
+           prog.get(i)] (lang.rt) and other extended
+           patterns desugar like match, with [break] as the
+           non-matching edge. *)
+        let xpat = parse_ext_pat st in
+        expect_sym st Sla_lexer.Equal "'=' in while-let";
+        let scrut = parse_expr st in
+        let body = parse_block st in
+        ignore (accept_sym st Sla_lexer.Semicolon);
+        let fallback =
+          { edesc =
+              If_expr
+                ( { edesc = Bool_lit true; espan = sp },
+                  { stmts = [ { sdesc = Break; sspan = sp } ];
+                    tail = None },
+                  Some
+                    { stmts = [];
+                      tail =
+                        Some
+                          { edesc =
+                              Call
+                                ( "panic",
+                                  [ { edesc =
+                                        String_lit
+                                          "unreachable while-let \
+                                           wrapper";
+                                      espan = sp } ] );
+                            espan = sp } } );
+            espan = sp }
+        in
+        let match_expr =
+          desugar_ext_match sp scrut [ (xpat, None, body) ] fallback
+        in
+        { sdesc =
+            While
+              ( { edesc = Bool_lit true; espan = sp },
+                { stmts =
+                    [ { sdesc = Expr_stmt match_expr; sspan = sp } ];
+                  tail = None } );
+          sspan = sp }
+      end else begin
       (match kind st with
        | Sla_lexer.Ident "Some" -> ()
        | _ ->
            err st
              "while-let pattern is not in the sla subset \
               (only while let Some(name) = expr)");
-      let pat = parse_pattern st in
-      (match pat.pdesc with
-       | PSome [ _ ] -> ()
-       | _ ->
-           err st
-             "while-let pattern is not in the sla subset \
-              (only while let Some(name) = expr)");
+      advance st;
+      expect_sym st Sla_lexer.L_paren "'(' after Some";
+      (* slabob R6: [while let Some((id, mut ps)) = work.pop()]
+         (csg.rt): a tuple/array binder destructures the
+         payload at the top of the arm body. *)
+      let binder = parse_binder st in
+      expect_sym st Sla_lexer.R_paren "')' after while-let binder";
+      let (pat, pre_stmts) =
+        match binder with
+        | BName (name, _) ->
+            ( { pdesc = PSome [ name ]; pspan = sp }, [] )
+        | BTuple _ ->
+            let tmp =
+              Printf.sprintf "__sla_whilelet%d" sp.Sla_error.start
+            in
+            ( { pdesc = PSome [ tmp ]; pspan = sp },
+              destructure_stmts sp ~immutable:false binder
+                { edesc = Ident tmp; espan = sp } )
+      in
       expect_sym st Sla_lexer.Equal "'='";
       let scrut = parse_expr st in
       let body = parse_block st in
+      let body =
+        { stmts = pre_stmts @ body.stmts; tail = body.tail }
+      in
       ignore (accept_sym st Sla_lexer.Semicolon);
       let break_block =
         { stmts = [ { sdesc = Break; sspan = sp } ]; tail = None }
@@ -4494,6 +5047,7 @@ and parse_while st =
               { stmts = [ { sdesc = Expr_stmt match_expr; sspan = sp } ];
                 tail = None } );
         sspan = sp }
+      end
   | _ ->
       let cond = parse_expr st in
       let body = parse_block st in
@@ -4505,10 +5059,11 @@ and parse_for st =
   expect_kw st "for";
   let binder = parse_binder st in
   expect_kw st "in";
-  let saved_no_range = st.no_range_expr in
-  st.no_range_expr <- true;
+  (* slabob R6: parse the iterable with range expressions
+     enabled so [(i..j).rev()] (csg.rt) and plain [i..j]
+     both arrive as the [__sla_range] placeholder node,
+     handled below; collection iterables carry no range. *)
   let lo = parse_expr st in
-  st.no_range_expr <- saved_no_range;
   let plain_name () =
     match binder with
     | BName (name, _) -> name
@@ -4517,6 +5072,44 @@ and parse_for st =
           "tuple binder in a range/key for loop is not in the \
            sla subset (tuple binders iterate collections)"
   in
+  match lo.edesc with
+  | Call ("__sla_range", [ rlo; rhi ]) ->
+      let body = parse_block st in
+      ignore (accept_sym st Sla_lexer.Semicolon);
+      { sdesc = For (plain_name (), rlo, rhi, body); sspan = sp }
+  | Method_call
+      ({ edesc = Call ("__sla_range", [ rlo; rhi ]); _ }, "rev", []) ->
+      (* slabob R6: descending [(lo..hi).rev()]: decrement
+         at the top of a while loop, so [continue] still
+         steps and [break] exits, matching the iterator. *)
+      let body = parse_block st in
+      ignore (accept_sym st Sla_lexer.Semicolon);
+      let name = plain_name () in
+      let ctr = Printf.sprintf "__for_rev_%d" sp.Sla_error.start in
+      let ident n = { edesc = Ident n; espan = sp } in
+      let int n = { edesc = Int_lit (string_of_int n, None); espan = sp } in
+      let stmt sdesc = { sdesc; sspan = sp } in
+      { sdesc =
+          Block_stmt
+            { stmts =
+                [ stmt (Let (ctr, None, rhi));
+                  stmt
+                    (While
+                       ( { edesc = Binary (Gt, ident ctr, rlo);
+                           espan = sp },
+                         { stmts =
+                             stmt
+                               (Place_assign
+                                  ( ident ctr, None,
+                                    { edesc =
+                                        Binary (Sub, ident ctr, int 1);
+                                      espan = sp } ))
+                             :: stmt (Let (name, None, ident ctr))
+                             :: body.stmts;
+                           tail = body.tail } )) ];
+              tail = None };
+        sspan = sp }
+  | _ -> (
   match kind st with
   | Sla_lexer.Symbol Sla_lexer.Range ->
       advance st;
@@ -4543,7 +5136,10 @@ and parse_for st =
         | Call ("keys", _) ->
             err st "keys(...) takes exactly one map/set argument"
         | Borrow inner | Ref inner | Ref_mut inner -> keys_receiver inner
-        | Method_call (_, "values", _) | Call ("values", _) ->
+        | Method_call (_, "values", []) | Call ("values", [ _ ]) ->
+            (* slabob R6: [self.values(k, 3)] (read.rt) is an
+               ordinary method returning a collection, not
+               map [values()] iteration. *)
             unsupported st
               "for over values (only key iteration 'for k in \
                m.keys()' / 'for k in keys(m)')"
@@ -4635,7 +5231,7 @@ and parse_for st =
        | _ ->
            { sdesc =
                Block_stmt { stmts = pre @ [ loop_stmt ]; tail = None };
-             sspan = sp }))
+             sspan = sp })))
 
 let parse_param_list st =
   (* Parses [name: type, ...] up to (not consuming) [')'].
@@ -4769,11 +5365,21 @@ let parse_tparams st =
            it here is the equivalent reading, not a relaxed
            check. *)
         if accept_sym st Sla_lexer.Colon then begin
-          ignore (accept_lifetime st);
-          ignore (expect_ident st "a bound name after ':'");
-          while accept_sym st Sla_lexer.Double_colon do
-            ignore (expect_ident st "a bound path segment")
-          done
+          (* slabob R6: multiple bounds ([T: Default + Drop],
+             math.rt) are dropped like the first. *)
+          let rec bound () =
+            ignore (accept_lifetime st);
+            ignore (expect_ident st "a bound name after ':'");
+            while accept_sym st Sla_lexer.Double_colon do
+              ignore (expect_ident st "a bound path segment")
+            done;
+            if accept_sym st Sla_lexer.Less_than then begin
+              ignore (parse_ty_args st);
+              expect_gt st "bound type arguments"
+            end;
+            if accept_sym st Sla_lexer.Plus then bound ()
+          in
+          bound ()
         end;
         let acc = name :: acc in
         if accept_sym st Sla_lexer.Comma then go acc else List.rev acc
@@ -5146,10 +5752,13 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
   let is_async = accept_kw st "async" in
   expect_kw st "fn";
   let fname = expect_name st "a method name" in
-  (match kind st with
-   | Sla_lexer.Symbol Sla_lexer.Less_than ->
-       unsupported st "generic methods"
-   | _ -> ());
+  (* slabob R6: generic method ([fn fail<T>(&self, x: T) -> T],
+     lang.rt): method type parameters join the impl's in
+     [ftparams] (union at the impl merge below) and scope
+     over the signature/body like a generic function. *)
+  let method_tparams = parse_tparams st in
+  let saved_tparams = st.tparams in
+  st.tparams <- method_tparams @ saved_tparams;
   expect_sym st Sla_lexer.L_paren "'('";
   (* slabob P0-C: [&self] / [&mut self] receivers borrow the
      receiver home (Self_ref / Self_mut, like a [pref]
@@ -5212,6 +5821,24 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
   in
   let ret_borrow_origin = st.slice_origin in
   st.slice_origin <- None;
+  (* slabob R6: proof-only [ensures { ... }] / [requires
+     { ... }] clauses (math.rt Put::put) are skipped;
+     proofs are out of scope for this frontend. *)
+  (match kind st with
+   | Sla_lexer.Ident ("ensures" | "requires")
+   | Sla_lexer.Keyword ("ensures" | "requires") ->
+       advance st;
+       expect_sym st Sla_lexer.L_brace "'{' after ensures/requires";
+       let depth = ref 1 in
+       while !depth > 0 do
+         (match kind st with
+          | Sla_lexer.Eof -> err st "unterminated ensures clause"
+          | Sla_lexer.Symbol Sla_lexer.L_brace -> incr depth
+          | Sla_lexer.Symbol Sla_lexer.R_brace -> decr depth
+          | _ -> ());
+         advance st
+       done
+   | _ -> ());
   let saved_async = st.in_async in
   st.in_async <- is_async;
   let body =
@@ -5224,7 +5851,9 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
   in
   let body = { body with stmts = prologue @ body.stmts } in
   st.in_async <- saved_async;
-  ({ fname; ftparams = []; params; ret_ty; ret_borrow_origin; body;
+  st.tparams <- saved_tparams;
+  ({ fname; ftparams = method_tparams; params; ret_ty;
+     ret_borrow_origin; body;
      fpub;
      is_extern = false; is_proto = false; fno_mangle = false; is_variadic = false;
      va_name = None; fcaps; ffails; is_async;
@@ -5256,7 +5885,33 @@ let accept_assoc_item st =
   let tok_at k =
     st.toks.(min (st.pos + k) (Array.length st.toks - 1)).Sla_lexer.kind
   in
-  if accept_kw st "type" then begin
+  if
+    (match kind st with
+     | Sla_lexer.Ident "ghost" | Sla_lexer.Keyword "ghost" -> true
+     | _ -> false)
+  then begin
+    (* slabob R6: proof-only [ghost] items (math.rt Put
+       trait) are skipped to their semicolon; proofs are
+       out of scope for this frontend. *)
+    advance st;
+    let name = expect_ident st "a ghost item name" in
+    let depth = ref 0 in
+    let rec skip () =
+      match kind st with
+      | Sla_lexer.Eof -> err st "unterminated ghost item"
+      | Sla_lexer.Symbol Sla_lexer.L_brace ->
+          incr depth; advance st; skip ()
+      | Sla_lexer.Symbol Sla_lexer.R_brace ->
+          decr depth; advance st; skip ()
+      | Sla_lexer.Symbol Sla_lexer.Semicolon when !depth <= 0 ->
+          advance st
+      | _ -> advance st; skip ()
+    in
+    skip ();
+    Some
+      (assoc_marker st ("__slabob_assoc___ghost_" ^ name)
+         (Prim Sa_types.Void) { stmts = []; tail = None })
+  end else if accept_kw st "type" then begin
     let name = expect_ident st "an associated type name" in
     ignore (parse_tparams st);
     (* bounds ([type Item: Clone + Send;]) are consumed;
@@ -5383,7 +6038,7 @@ let parse_impl_decl st =
   let impl_tparams = parse_tparams st in
   let saved_tparams = st.tparams in
   st.tparams <- impl_tparams @ saved_tparams;
-  let parse_target () : string * ty list =
+  let rec parse_target () : string * ty list =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.Ampersand ->
         advance st;
@@ -5391,6 +6046,13 @@ let parse_impl_decl st =
         let mut = accept_kw st "mut" in
         ignore (accept_lifetime st);
         (match kind st with
+         | Sla_lexer.Symbol Sla_lexer.Ampersand ->
+             (* slabob R6: nested reference impl target
+                ([impl Piece for &'a &'b str], text.rt). *)
+             let (_inner_name, inner_args) = parse_target () in
+             ( (if mut then "__SlabobBuiltin_RefMutRef"
+                else "__SlabobBuiltin_RefRef"),
+               inner_args )
          | Sla_lexer.Symbol Sla_lexer.L_bracket ->
              advance st;
              let elem = parse_ty st in
@@ -5401,11 +6063,19 @@ let parse_impl_decl st =
                [ elem ] )
          | Sla_lexer.Ident name ->
              advance st;
+             (* slabob R6: qualified reference target
+                ([&'a std::io::Error], text.rt). *)
+             let name = ref name in
+             while accept_sym st Sla_lexer.Double_colon do
+               name :=
+                 !name ^ "::"
+                 ^ expect_ident st "an impl target path segment"
+             done;
              ( (if mut then "__SlabobBuiltin_RefMut"
                 else "__SlabobBuiltin_Ref"),
-               [ (match prim_of_name name with
+               [ (match prim_of_name !name with
                   | Some t -> Prim t
-                  | None -> Struct_ty name) ] )
+                  | None -> Struct_ty !name) ] )
          | _ ->
              err st
                (Printf.sprintf
@@ -5548,10 +6218,20 @@ let parse_impl_decl st =
             | Some t when generic_trait_impl ->
                 { m with
                   fname = "__slabob_trait_" ^ t ^ "__" ^ m.fname;
-                  ftparams = impl_tparams }
+                  ftparams =
+                    impl_tparams
+                    @ List.filter
+                        (fun tp -> not (List.mem tp impl_tparams))
+                        m.ftparams }
             | Some t ->
                 { m with fname = "__bt_dyn_" ^ t ^ "_" ^ m.fname }
-            | None -> { m with ftparams = impl_tparams }
+            | None ->
+                { m with
+                  ftparams =
+                    impl_tparams
+                    @ List.filter
+                        (fun tp -> not (List.mem tp impl_tparams))
+                        m.ftparams }
           in
           methods := (m, has_self) :: !methods;
           ignore (accept_sym st Sla_lexer.Semicolon);
@@ -5636,7 +6316,14 @@ let parse_trait_decl st =
                 parse_method ~trait_ctx:true ~proto_ok:true st
           in
           methods :=
-            ({ m with ftparams = tparams }, has_self) :: !methods;
+            ( { m with
+                ftparams =
+                  tparams
+                  @ List.filter
+                      (fun tp -> not (List.mem tp tparams))
+                      m.ftparams },
+              has_self )
+            :: !methods;
           ignore (accept_sym st Sla_lexer.Semicolon);
           loop ())
   in
@@ -8505,6 +9192,40 @@ let mr_builtin_expand ~mname span inner =
         @ [ sym Sla_lexer.Semicolon ";" ] @ body
         @ [ id "__slabob_v"; sym Sla_lexer.R_brace "}";
             sym Sla_lexer.R_paren ")" ]
+  | "simd_swizzle" -> (
+      (* slabob R6: [simd_swizzle!(b, [4, 5, ...])] (render.rt)
+         expands to a placeholder call; SIMD lane semantics
+         are not modelled, so lowering rejects it loudly
+         naming the placeholder instead of a parse wall. *)
+      match mr_split_top Sla_lexer.Comma inner with
+      | value :: index_parts when value <> [] ->
+          let indices =
+            List.concat
+              (List.mapi
+                 (fun i part ->
+                    if i = 0 then part
+                    else sym Sla_lexer.Comma "," :: part)
+                 index_parts)
+          in
+          let indices =
+            match indices with
+            | { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.L_bracket; _ }
+              :: rest -> (
+                match List.rev rest with
+                | { Sla_lexer.kind =
+                      Sla_lexer.Symbol Sla_lexer.R_bracket; _ }
+                  :: rev_rest ->
+                    List.rev rev_rest
+                | _ -> indices)
+            | _ -> indices
+          in
+          [ id "__sla_simd_swizzle"; sym Sla_lexer.L_paren "(" ]
+          @ value
+          @ [ sym Sla_lexer.Comma "," ] @ indices
+          @ [ sym Sla_lexer.R_paren ")" ]
+      | _ ->
+          mr_err span
+            "simd_swizzle! needs a value and lane indices")
   | "free" | "put" -> unit_block
   | "cat" | "words" -> empty_string
   | "w" -> [ mr_make (Sla_lexer.Int_lit "0") "0" span ]

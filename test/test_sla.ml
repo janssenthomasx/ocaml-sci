@@ -9934,6 +9934,37 @@ let test_slabob_rattle () =
      const EPS: Real = rl(40.0); \
      fn main() -> i32 { return (EPS.0 + rl(2.0).0) as i32; }"
     42;
+  expect_run "slabob r6 match arm assign tuple unit let-else exit42"
+    "@rattle_compat; \
+     enum Stmt { Assign(String, i32, usize), Other } \
+     struct Opts { json: bool, full: bool, n: i32 } \
+     fn f(st: &Stmt) -> i32 { \
+       let Stmt::Assign(name, e, _) = st else { return 1; }; \
+       e + name.len() as i32 } \
+     fn g() -> Result<(), i32> { Ok(()) } \
+     fn main() -> i32 { \
+       let mut o = Opts { json: false, full: false, n: 0 }; \
+       let k = 1; \
+       match k { 0 => o.json = true, 1 => (o.json, o.full) = (true, true), _ => o.n = 9 } \
+       let mut s = 0; \
+       for i in (2..6).rev() { if i == 4 { continue; } s += i; } \
+       let o2 = Stmt::Other; \
+       let s2 = Stmt::Assign(\"abcd\", 20, 0); \
+       let r = match g() { Ok(_) => 2, Err(_) => 0 }; \
+       let c = 'A' as i32; \
+       if o.json && o.full { f(&s2) + f(&o2) + s + r + c - 60 } else { 0 } }"
+    42;
+  expect_run "slabob r6 closure mut ref tuple param float suffix exit42"
+    "@rattle_compat; \
+     fn main() -> i32 { \
+       let v = vec![1, 2, 3]; \
+       let a = v[1] == 2; \
+       let pair = (20, 22); let &(x, y) = &pair; \
+       let total = x + y; \
+       let f = |mut n: i32| -> i32 { n += 1; n }; \
+       let d = 0.0f64; \
+       if a && d == 0.0 { total + f(0) - 1 } else { 0 } }"
+    42;
   expect_sla_error "slabob const assert fails loudly"
     "@rattle_compat; \
      pub const fn pack(s: &str) -> u128 { \

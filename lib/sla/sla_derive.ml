@@ -97,7 +97,14 @@ let rec supported ctx derive ty =
   | Prim (Sa_types.Void | Sa_types.Blob_handle | Sa_types.V128) -> false
   | Prim t when (derive = "Eq" || derive = "Hash") && is_float_prim t ->
       false
-  | Prim Sa_types.Ptr -> derive <> "Copy"
+  | Prim Sa_types.Ptr ->
+      (* slabob R6: a [&str] field ([Xml<'a>(pub &'a str)])
+         is a non-owning (ptr, len) pair and Copy, but it
+         shares [Prim Ptr] with owning [String]; under
+         rattle compat the source derive was already
+         checked, which [copy_field_ok] reports.  Plain
+         SLA and mono layout checks still reject. *)
+      derive <> "Copy" || ctx.copy_field_ok ty
   | Prim _ | Raw_ptr -> true
   | Ty_var _ -> true (* conditional: checked per instantiation *)
   | Vec_ty elem -> derive <> "Copy" && supported ctx derive elem
@@ -131,7 +138,13 @@ let rec supported ctx derive ty =
        | Some I32_key -> kind = Hash
        | Some Str_key -> true
        | None -> false)
-  | Iter_ty _ | Ref_ty _ | Mut_ref_ty _ | Closure_ty _ | Future_ty _ | Task_ty _ -> false
+  | Ref_ty _ | Mut_ref_ty _ ->
+      (* slabob R6: a shared-reference field
+         ([TokText<'a>(&'a Tok)], lang.rt) is Copy; under
+         rattle compat the source derive was checked
+         ([copy_field_ok]), plain SLA/mono still reject. *)
+      derive = "Copy" && ctx.copy_field_ok ty
+  | Iter_ty _ | Closure_ty _ | Future_ty _ | Task_ty _ -> false
 
 (* The collection key type of a map/set field type;
    [supported] has already rejected unresolved and B-tree
