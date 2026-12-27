@@ -151,6 +151,135 @@ let register_opt ctx payload =
   end;
   m
 
+(* Slabob P0-D: primitive impl targets and primitive
+   inherent methods.  [slabob_prim_of_name] accepts the
+   canonical names plus the [usize]/[isize]/[int]/[float]/
+   [bool] aliases (impl targets are normalised by the
+   parser, associated calls like [usize::MAX] are not). *)
+let slabob_prim_of_name = function
+  | "i1" | "bool" -> Some Sa_types.I1
+  | "i8" -> Some Sa_types.I8 | "i16" -> Some Sa_types.I16
+  | "i32" -> Some Sa_types.I32
+  | "i64" | "int" | "isize" -> Some Sa_types.I64
+  | "u8" -> Some Sa_types.U8 | "u16" -> Some Sa_types.U16
+  | "u32" -> Some Sa_types.U32
+  | "u64" | "usize" -> Some Sa_types.U64
+  | "f32" -> Some Sa_types.F32
+  | "f64" | "float" -> Some Sa_types.F64
+  | _ -> None
+
+let slabob_is_integer_prim = function
+  | Sa_types.I8 | Sa_types.I16 | Sa_types.I32 | Sa_types.I64
+  | Sa_types.U8 | Sa_types.U16 | Sa_types.U32 | Sa_types.U64 ->
+      true
+  | _ -> false
+
+let slabob_is_signed_prim = function
+  | Sa_types.I8 | Sa_types.I16 | Sa_types.I32 | Sa_types.I64 ->
+      true
+  | _ -> false
+
+let slabob_unsigned_counterpart = function
+  | Sa_types.I8 -> Sa_types.U8 | Sa_types.I16 -> Sa_types.U16
+  | Sa_types.I32 -> Sa_types.U32 | _ -> Sa_types.U64
+
+(* Return type of a builtin primitive inherent method
+   (checked/wrapping/saturating arithmetic, unsigned_abs,
+   abs/min/max/clamp/rotate, f64 abs/min/max/clamp and
+   NaN/finite queries), or [None] when [mname] is not one.
+   The lowering implements the same surface; a user impl
+   method of the same name takes precedence in both. *)
+let slabob_prim_method_ret ctx (t : Sa_types.prim_type) mname :
+    ty option =
+  if slabob_is_integer_prim t then
+    match mname with
+    | "checked_add" | "checked_sub" | "checked_mul"
+    | "checked_div" | "checked_rem" | "checked_shl"
+    | "checked_shr" ->
+        Some (Enum_ty (register_opt ctx (Prim t)))
+    | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+    | "wrapping_div" | "wrapping_rem" | "wrapping_neg"
+    | "wrapping_shl" | "wrapping_shr" | "saturating_add"
+    | "saturating_sub" | "saturating_mul" | "saturating_div"
+    | "saturating_rem" | "min" | "max" | "clamp"
+    | "rotate_left" | "rotate_right" -> Some (Prim t)
+    | "unsigned_abs" when slabob_is_signed_prim t ->
+        Some (Prim (slabob_unsigned_counterpart t))
+    | "abs" | "signum" when slabob_is_signed_prim t ->
+        Some (Prim t)
+    | _ -> None
+  else if t = Sa_types.F64 then
+    match mname with
+    | "abs" | "min" | "max" | "clamp" -> Some (Prim t)
+    | "is_nan" | "is_finite" | "is_infinite" ->
+        Some (Prim Sa_types.I1)
+    | _ -> None
+  else None
+
+(* Expected argument types of a builtin primitive method. *)
+let slabob_prim_method_args (t : Sa_types.prim_type) mname :
+    ty list option =
+  match mname with
+  | "checked_shl" | "checked_shr" | "wrapping_shl"
+  | "wrapping_shr" | "rotate_left" | "rotate_right" ->
+      Some [ Prim Sa_types.U32 ]
+  | "clamp" -> Some [ Prim t; Prim t ]
+  | "wrapping_neg" | "unsigned_abs" | "abs" | "signum"
+  | "is_nan" | "is_finite" | "is_infinite" -> Some []
+  | "checked_add" | "checked_sub" | "checked_mul"
+  | "checked_div" | "checked_rem" | "wrapping_add"
+  | "wrapping_sub" | "wrapping_mul" | "wrapping_div"
+  | "wrapping_rem" | "saturating_add" | "saturating_sub"
+  | "saturating_mul" | "saturating_div" | "saturating_rem"
+  | "min" | "max" -> Some [ Prim t ]
+  | _ -> None
+
+(* User method on a primitive receiver: exact inherent name,
+   or the unique trait-renamed [__bt_dyn_<Trait>_<mname>]
+   (the async rename normally already resolved the call to
+   the renamed form; this covers self calls and any path
+   where it did not).  Ambiguity returns [None] here and is
+   loud in the lowering. *)
+let slabob_user_method ctx tname mname =
+  match Hashtbl.find_opt ctx.methods (tname, mname) with
+  | Some _ as hit -> hit
+  | None ->
+      let cands =
+        Hashtbl.fold
+          (fun (tt, fname) v acc ->
+             if
+               tt = tname
+               && String.length fname > String.length mname + 9
+               && String.sub fname 0 9 = "__bt_dyn_"
+               && String.sub fname
+                    (String.length fname - String.length mname - 1)
+                    (String.length mname + 1)
+                  = "_" ^ mname
+             then v :: acc
+             else acc)
+          ctx.methods []
+      in
+      (match cands with [ v ] -> Some v | _ -> None)
+
+let slabob_prim_user_method ctx (t : Sa_types.prim_type) mname =
+  match slabob_user_method ctx (Sa_types.prim_type_name t) mname with
+  | Some _ as hit -> hit
+  | None ->
+      let aliases =
+        match t with
+        | Sa_types.U64 -> [ "usize" ]
+        | Sa_types.I64 -> [ "isize"; "int" ]
+        | Sa_types.F64 -> [ "float" ]
+        | Sa_types.I1 -> [ "bool" ]
+        | _ -> []
+      in
+      List.fold_left
+        (fun acc alias ->
+           match acc with
+           | Some _ -> acc
+           | None -> slabob_user_method ctx alias mname)
+        None aliases
+
 let res_payloads_of ctx = function
   | Enum_ty m when is_res_enum_name m ->
       (match Hashtbl.find_opt ctx.inst_info m with
@@ -384,6 +513,14 @@ let rec resolve_ty ctx subst span ty =
        | Some t -> t
        | None ->
            if ctx.validate then Ty_var n
+           else if n = "Self" || String.contains n ':' then
+             err span
+               (Printf.sprintf
+                  "associated type '%s' is not resolved in the \
+                   slabob subset (Self/Self::Assoc resolve only \
+                   inside a trait impl; a generic T::Assoc \
+                   projection is not modelled yet)"
+                  n)
            else
              err span
                (Printf.sprintf
@@ -944,14 +1081,31 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
       let tname =
         match assoc_mangled ctx subst e.espan tname with
         | Some mangled -> mangled
-        | None -> tname
+        | None -> (
+            match slabob_prim_of_name tname with
+            | Some t
+              when not (Hashtbl.mem ctx.methods (tname, mname)) ->
+                Sa_types.prim_type_name t
+            | _ -> tname)
       in
       (match Hashtbl.find_opt ctx.methods (tname, mname) with
        | Some (f, _) -> Some f.ret_ty
        | None ->
-           (* Builtin [Box] (unit 21 S2a2), only when no user
-              type named [Box] claims the name. *)
+           (* Slabob P0-D: primitive associated consts and
+              [from] ([u32::MAX], [f64::INFINITY],
+              [f64::from(x)]). *)
            if
+             (match slabob_prim_of_name tname with
+              | Some _ ->
+                  List.mem mname
+                    [ "MAX"; "MIN"; "INFINITY"; "NEG_INFINITY";
+                      "NAN"; "EPSILON"; "MIN_POSITIVE"; "from" ]
+              | None -> false)
+           then
+             Some (Prim (Option.get (slabob_prim_of_name tname)))
+           else if
+             (* Builtin [Box] (unit 21 S2a2), only when no user
+                type named [Box] claims the name. *)
              tname = "Box"
              && not (Hashtbl.mem ctx.gstructs "Box")
              && not (Hashtbl.mem ctx.plain_structs "Box")
@@ -1277,7 +1431,7 @@ and infer_method_ty ctx subst env e recv mname args =
        | None ->
            (match ty with
             | Struct_ty tname | Enum_ty tname ->
-                (match Hashtbl.find_opt ctx.methods (tname, mname) with
+                (match slabob_user_method ctx tname mname with
                  | Some (f, _) -> Some f.ret_ty
                  | None when mname = "clone" -> Some ty
                  | None ->
@@ -1365,6 +1519,13 @@ and infer_method_ty ctx subst env e recv mname args =
                  | "clone" -> Some ty
                  | "len" -> Some (Prim Sa_types.I32)
                  | _ -> None)
+            | Prim t | Ref_ty (Prim t) | Mut_ref_ty (Prim t) ->
+                (* Slabob P0-D: primitive receiver dispatch
+                   (user impl method first, then the builtin
+                   inherent surface). *)
+                (match slabob_prim_user_method ctx t mname with
+                 | Some (f, _) -> Some f.ret_ty
+                 | None -> slabob_prim_method_ret ctx t mname)
             | _ ->
                 (match
                    resolve_using_ext ctx subst env e.espan recv mname
@@ -1812,6 +1973,9 @@ and resolve_using_ext ctx subst env span recv mname args :
               (match Hashtbl.find_opt ctx.methods (tname, mname) with
                | Some (_, (Self_copy | Self_ref | Self_mut)) -> true
                | _ -> mname = "clone")
+          | Prim t ->
+              slabob_prim_user_method ctx t mname <> None
+              || slabob_prim_method_ret ctx t mname <> None
           | _ -> false
         in
         let builtin =
@@ -2272,7 +2436,12 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       let tname =
         match assoc_mangled ctx subst e.espan tname with
         | Some mangled -> mangled
-        | None -> tname
+        | None -> (
+            match slabob_prim_of_name tname with
+            | Some t
+              when not (Hashtbl.mem ctx.methods (tname, mname)) ->
+                Sa_types.prim_type_name t
+            | _ -> tname)
       in
       let args' =
         match Hashtbl.find_opt ctx.methods (tname, mname) with
@@ -2925,7 +3094,7 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
                        (rewrite_expr ctx subst env ~expected:None)
                        args)
              | Struct_ty tname | Enum_ty tname ->
-                 (match Hashtbl.find_opt ctx.methods (tname, mname) with
+                 (match slabob_user_method ctx tname mname with
                   | Some (f, (Self_copy | Self_ref | Self_mut))
                     when List.length f.params - 1 = List.length args ->
                       List.map2
@@ -2937,6 +3106,36 @@ and rewrite_method_call ctx subst env (e : expr) recv mname args =
                       List.map
                         (rewrite_expr ctx subst env ~expected:None)
                         args)
+             | Prim t | Ref_ty (Prim t) | Mut_ref_ty (Prim t) ->
+                 (* Slabob P0-D: primitive receiver; expected
+                    argument types from the user impl method or
+                    the builtin inherent surface (this also
+                    registers the [Option<T>] enum a checked
+                    method returns). *)
+                 ignore (slabob_prim_method_ret ctx t mname);
+                 (match slabob_prim_user_method ctx t mname with
+                  | Some (f, (Self_copy | Self_ref | Self_mut))
+                    when List.length f.params - 1
+                         = List.length args ->
+                      List.map2
+                        (fun (p : param) a ->
+                           rewrite_expr ctx subst env
+                             ~expected:(Some p.pty) a)
+                        (List.tl f.params) args
+                  | _ -> (
+                      match slabob_prim_method_args t mname with
+                      | Some tys
+                        when List.length tys = List.length args ->
+                          List.map2
+                            (fun ty a ->
+                               rewrite_expr ctx subst env
+                                 ~expected:(Some ty) a)
+                            tys args
+                      | _ ->
+                          List.map
+                            (rewrite_expr ctx subst env
+                               ~expected:None)
+                            args))
              | _ ->
                  List.map (rewrite_expr ctx subst env ~expected:None) args
            in
@@ -3605,6 +3804,13 @@ let impl_target ctx (im : impl_decl) : string * ty =
         (im.itype, Struct_ty im.itype)
       else if Hashtbl.mem ctx.plain_enums im.itype then
         (im.itype, Enum_ty im.itype)
+      else if slabob_prim_of_name im.itype <> None then
+        (* Slabob P0-D: primitive impl target ([impl ToF64
+           for u8]); the spelling is the method-table key so
+           [impl ... for usize] and [impl ... for u64]
+           coexist, dispatch preferring the canonical name. *)
+        let t = Option.get (slabob_prim_of_name im.itype) in
+        (im.itype, Prim t)
       else
         err im.ispan
           (Printf.sprintf

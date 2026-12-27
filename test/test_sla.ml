@@ -9327,7 +9327,52 @@ let test_slabob_rattle () =
     42;
   expect_run "slabob vec resize sort extend truncate exit42"
     "fn main() -> i32 { let mut v: Vec<u64> = Vec::new(); v.resize(3, 7); v[0] = 30; v[1] = 10; v[2] = 2; v.sort_unstable(); let mut out: Vec<u8> = Vec::new(); out.extend_from_slice(&[40 as u8, 2 as u8]); v.truncate(2); return (v[0] + v[1] + out[0] as u64 + out[1] as u64 - 12) as i32; }"
-    42
+    42;
+  (* slabob P0-D: Self type, primitive trait impls and
+     receiver dispatch, associated types/consts, and the
+     primitive inherent method surface (bob conv.rt). *)
+  expect_run "slabob Self trait struct exit42"
+    "trait Strict { fn plus(self, other: Self) -> Self; fn up(self) -> Self; } struct N { v: u32 } impl Strict for N { fn plus(self, other: Self) -> Self { N { v: self.v + other.v } } fn up(self) -> Self { self.plus(N { v: 1 }) } } impl N { fn zero() -> Self { N { v: 0 } } fn get(self) -> u32 { self.v } } fn main() -> i32 { let a = N { v: 40 }; let b = N { v: 2 }; return (a.plus(b).get() + a.up().get() + N::zero().get() - 41) as i32; }"
+    42;
+  expect_run "slabob primitive trait impl conv exit42"
+    "pub trait ToF64 { fn f64(self) -> f64; fn f64_in(self) -> f64; } macro_rules! exact { ($t:ty) => { impl ToF64 for $t { fn f64(self) -> f64 { self as f64 } fn f64_in(self) -> f64 { self as f64 } } }; } exact!(u8); exact!(u16); exact!(u32); exact!(i32); impl ToF64 for usize { fn f64(self) -> f64 { self.f64_in() } fn f64_in(self) -> f64 { let hi = (self >> 32) as u32; let lo = self as u32; hi.f64() * 4294967296.0 + lo.f64() } } impl ToF64 for u64 { fn f64(self) -> f64 { self.f64_in() } fn f64_in(self) -> f64 { let hi = (self >> 32) as u32; let lo = self as u32; hi.f64() * 4294967296.0 + lo.f64() } } impl ToF64 for i64 { fn f64(self) -> f64 { if self < 0 { -(self.unsigned_abs().f64_in()) } else { self.unsigned_abs().f64_in() } } fn f64_in(self) -> f64 { self.f64() } } fn main() -> i32 { let a: u8 = 40; let b: u16 = 2; let e: usize = 4294967338; let g: i64 = -42; if e.f64() != 4294967338.0 { return 1; } if g.f64() != -42.0 { return 2; } return (a.f64() + b.f64()) as i32; }"
+    42;
+  expect_run "slabob strict shift checked exit42"
+    "pub trait Strict { fn plus(self, other: Self) -> Self; fn up(self) -> Self; } pub trait Shift { fn lsh(self, n: u32) -> Self; fn rsh(self, n: u32) -> Self; } fn overflow() -> ! { panic!(\"arithmetic overflow\") } macro_rules! strict { ($t:ty) => { impl Strict for $t { fn plus(self, other: Self) -> Self { match self.checked_add(other) { Some(v) => v, None => overflow() } } fn up(self) -> Self { self.plus(1) } } impl Shift for $t { fn lsh(self, n: u32) -> Self { match self.checked_shl(n) { Some(v) => v, None => overflow() } } fn rsh(self, n: u32) -> Self { match self.checked_shr(n) { Some(v) => v, None => overflow() } } } }; } strict!(usize); strict!(u64); strict!(u32); strict!(u8); strict!(i64); fn main() -> i32 { let x: u32 = 40; let y: u8 = 40; let z: i64 = 64; if y.plus(2) != 42 { return 1; } if x.lsh(2) != 160 { return 2; } if z.rsh(2) != 16 { return 3; } return x.plus(2) as i32; }"
+    42;
+  expect_run "slabob associated type and const exit42"
+    "struct Real(pub f64); impl Real { pub const ZERO: Real = Real(0.0); pub const TWO: Real = Real(2.0); fn get(self) -> f64 { self.0 } } trait Add2 { type Output; fn add2(self, other: Self) -> Self::Output; } impl Add2 for Real { type Output = Real; fn add2(self, other: Self) -> Self::Output { Real(self.0 + other.0) } } trait WithDefault { type Item = u32; fn item(self) -> Self::Item; } struct Box2 { v: u32 } impl WithDefault for Box2 { fn item(self) -> Self::Item { self.v } } trait HasConst { const K: u32 = 40; fn k(self) -> u32; } struct S1 { v: u32 } impl HasConst for S1 { fn k(self) -> u32 { self.v } } struct S2 { v: u32 } impl HasConst for S2 { const K: u32 = 2; fn k(self) -> u32 { self.v } } fn main() -> i32 { let r = Real::ZERO.add2(Real::TWO); let p: Real::Output = Real(40.0); let q: <Real as Add2>::Output = Real(2.0); let b = Box2 { v: 42 }; if b.item() != 42 { return 1; } if S1::K + S2::K != 42 { return 2; } return (r.get() + p.get() + q.get() - 2.0) as i32; }"
+    42;
+  expect_run "slabob checked bounds exit42"
+    "fn main() -> i32 { let a: u8 = 255; match a.checked_add(1) { Some(_) => { return 1; } None => {} } let m: i8 = -128; match m.checked_div(-1) { Some(_) => { return 2; } None => {} } let big: u64 = 18446744073709551615; match big.checked_mul(2) { Some(_) => { return 3; } None => {} } let mn: i64 = -9223372036854775808; match mn.checked_mul(-1) { Some(_) => { return 4; } None => {} } let x: u32 = 1; match x.checked_shl(32) { Some(_) => { return 5; } None => {} } let s: i32 = 100000; match s.checked_mul(s) { Some(_) => { return 6; } None => {} } let z: i64 = 40; match z.checked_div(0) { Some(_) => { return 7; } None => {} } return 42; }"
+    42;
+  expect_run "slabob wrapping saturating rotate exit42"
+    "fn main() -> i32 { let a: u8 = 255; if a.wrapping_add(1) != 0 { return 1; } if a.saturating_add(10) != 255 { return 2; } let m: i8 = -128; if m.saturating_sub(1) != -128 { return 3; } let mn: i64 = -9223372036854775808; let exp_abs: u64 = 9223372036854775808; if mn.unsigned_abs() != exp_abs { return 4; } if mn.wrapping_div(-1) != mn { return 5; } if mn.saturating_div(-1) != 9223372036854775807 { return 6; } let x: u32 = 2147483648; if x.rotate_left(1) != 1 { return 7; } if x.rotate_right(1) != 1073741824 { return 8; } let s: i32 = -5; if s.abs() != 5 { return 9; } if s.signum() != -1 { return 10; } if s.min(7) != -5 { return 11; } if s.max(7) != 7 { return 12; } if s.clamp(0, 5) != 0 { return 13; } let w: u32 = 1; if w.wrapping_shl(33) != 2 { return 14; } return 42; }"
+    42;
+  expect_run "slabob f64 methods and assoc consts exit42"
+    "fn main() -> i32 { let x: f64 = -42.0; if x.abs() != 42.0 { return 1; } let a: f64 = 1.5; let b: f64 = 2.5; if a.min(b) != 1.5 { return 2; } if a.max(b) != 2.5 { return 3; } if b.clamp(0.0, 2.0) != 2.0 { return 4; } let nan: f64 = f64::NAN; if !nan.is_nan() { return 5; } if nan.min(a) != 1.5 { return 6; } if !a.is_finite() { return 7; } if !f64::INFINITY.is_infinite() { return 8; } if u32::MAX != 4294967295 { return 9; } let exp_max: u64 = 18446744073709551615; if usize::MAX != exp_max { return 10; } if i64::MIN != -9223372036854775808 { return 11; } let n: u32 = 42; if u64::from(n) != 42 { return 12; } if f64::from(n) != 42.0 { return 13; } return 42; }"
+    42;
+  expect_run "slabob primitive inherent and ref receiver exit42"
+    "impl u8 { fn twice(self) -> u8 { self + self } } trait ToF64 { fn f64(self) -> f64; } impl ToF64 for u32 { fn f64(self) -> f64 { self as f64 } } fn take(r: &u32) -> f64 { r.f64() } fn main() -> i32 { let a: u8 = 21; let x: u32 = 42; let y: u32 = 40; if take(&x) != 42.0 { return 1; } if (&y).checked_add(2).unwrap() != 42 { return 2; } return a.twice() as i32; }"
+    42;
+  expect_sla_error "slabob Self outside impl rejected"
+    "fn f(x: Self) -> u32 { 1 } fn main() -> i32 { return 42; }"
+    "Self type outside a trait/impl";
+  expect_sla_error "slabob unbound Self assoc rejected"
+    "trait Add2 { type Output; fn add2(self, other: Self) -> Self::Output; } struct Real { v: f64 } impl Add2 for Real { fn add2(self, other: Self) -> Self::Output { Real { v: self.v } } } fn main() -> i32 { return 42; }"
+    "associated type Self::Output is not bound";
+  expect_sla_error "slabob ambiguous trait method rejected"
+    "trait A { fn m(self) -> u32; } trait B { fn m(self) -> u32; } impl A for u32 { fn m(self) -> u32 { 1 } } impl B for u32 { fn m(self) -> u32 { 2 } } fn main() -> i32 { let x: u32 = 1; return x.m() as i32; }"
+    "is ambiguous in the slabob subset";
+  expect_sla_error "slabob primitive mut self rejected"
+    "impl u32 { fn inc(&mut self) { *self = *self + 1; } } fn main() -> i32 { return 42; }"
+    "&mut self receiver on a";
+  expect_sla_error "slabob generic assoc projection rejected"
+    "trait Add2 { type Output; } fn f<T>(x: T) -> T::Output { x } fn main() -> i32 { let y: u32 = f(42); return y as i32; }"
+    "is not resolved in the slabob subset";
+  expect_sla_error "slabob f64 sqrt rejected"
+    "fn main() -> i32 { let x: f64 = 4.0; if x.sqrt() == 2.0 { return 42; } return 1; }"
+    "f64 has no method 'sqrt'"
 
 
 let () =

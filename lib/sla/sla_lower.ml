@@ -780,6 +780,101 @@ let is_signed_ty = function
   | Sa_types.I8 | Sa_types.I16 | Sa_types.I32 | Sa_types.I64 -> true
   | _ -> false
 
+(* Slabob P0-D: primitive names (canonical plus the
+   [usize]/[isize]/[int]/[float]/[bool] aliases), the builtin
+   primitive inherent method surface classification, and user
+   method lookup on a primitive receiver. *)
+let slabob_prim_of_name = function
+  | "i1" | "bool" -> Some Sa_types.I1
+  | "i8" -> Some Sa_types.I8 | "i16" -> Some Sa_types.I16
+  | "i32" -> Some Sa_types.I32
+  | "i64" | "int" | "isize" -> Some Sa_types.I64
+  | "u8" -> Some Sa_types.U8 | "u16" -> Some Sa_types.U16
+  | "u32" -> Some Sa_types.U32
+  | "u64" | "usize" -> Some Sa_types.U64
+  | "f32" -> Some Sa_types.F32
+  | "f64" | "float" -> Some Sa_types.F64
+  | _ -> None
+
+let slabob_prim_method_ret_ty (t : Sa_types.prim_type) mname :
+    ty option =
+  if is_integer_ty t then
+    match mname with
+    | "checked_add" | "checked_sub" | "checked_mul"
+    | "checked_div" | "checked_rem" | "checked_shl"
+    | "checked_shr" ->
+        Some (Enum_ty (opt_enum_name (Prim t)))
+    | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+    | "wrapping_div" | "wrapping_rem" | "wrapping_neg"
+    | "wrapping_shl" | "wrapping_shr" | "saturating_add"
+    | "saturating_sub" | "saturating_mul" | "saturating_div"
+    | "saturating_rem" | "min" | "max" | "clamp"
+    | "rotate_left" | "rotate_right" -> Some (Prim t)
+    | "unsigned_abs" when is_signed_ty t ->
+        Some
+          (Prim
+             (match t with
+              | Sa_types.I8 -> Sa_types.U8
+              | Sa_types.I16 -> Sa_types.U16
+              | Sa_types.I32 -> Sa_types.U32
+              | _ -> Sa_types.U64))
+    | "abs" | "signum" when is_signed_ty t -> Some (Prim t)
+    | _ -> None
+  else if t = Sa_types.F64 then
+    match mname with
+    | "abs" | "min" | "max" | "clamp" -> Some (Prim t)
+    | "is_nan" | "is_finite" | "is_infinite" ->
+        Some (Prim Sa_types.I1)
+    | _ -> None
+  else None
+
+(* Candidate user methods for [mname] on a primitive
+   receiver: the exact inherent name plus trait-renamed
+   [__bt_dyn_<Trait>_<mname>] impls.  More than one trait
+   candidate is ambiguous and loud at the call site. *)
+let slabob_user_methods ctx tname mname :
+    (string * (func_decl * self_kind)) list =
+  let exact =
+    match Hashtbl.find_opt ctx.methods (tname, mname) with
+    | Some v -> [ (mname, v) ]
+    | None -> []
+  in
+  if exact <> [] then exact
+  else
+    Hashtbl.fold
+      (fun (tt, fname) v acc ->
+         if
+           tt = tname
+           && String.length fname > String.length mname + 9
+           && String.sub fname 0 9 = "__bt_dyn_"
+           && String.sub fname
+                (String.length fname - String.length mname - 1)
+                (String.length mname + 1)
+              = "_" ^ mname
+         then (fname, v) :: acc
+         else acc)
+      ctx.methods []
+
+let slabob_prim_user_methods ctx (t : Sa_types.prim_type) mname =
+  match slabob_user_methods ctx (Sa_types.prim_type_name t) mname with
+  | [] ->
+      (* [impl ... for usize] beside [impl ... for u64]:
+         the canonical-name impl wins when both exist (the
+         two spellings are one primitive here); the alias
+         impl serves when no canonical impl does. *)
+      let aliases =
+        match t with
+        | Sa_types.U64 -> [ "usize" ]
+        | Sa_types.I64 -> [ "isize"; "int" ]
+        | Sa_types.F64 -> [ "float" ]
+        | Sa_types.I1 -> [ "bool" ]
+        | _ -> []
+      in
+      List.concat_map
+        (fun alias -> slabob_user_methods ctx alias mname)
+        aliases
+  | cands -> cands
+
 (* Unit 9 float surface: [f64] only.  The SA float ops operate
    on f64 values (f32 would need trunc/ext plumbing at every
    operation and has no corpus demand), so [f32] stays loudly
@@ -3418,15 +3513,15 @@ and static_ty ctx env (e : expr) : ty option =
                  | _ -> None)
             | _ -> None)
        | Some (Struct_ty tname) ->
-           (match Hashtbl.find_opt ctx.methods (tname, mname) with
-            | Some (f, _) -> Some f.ret_ty
-            | None when mname = "clone" -> Some (Struct_ty tname)
-            | None -> None)
+           (match slabob_user_methods ctx tname mname with
+            | [ (_, (f, _)) ] -> Some f.ret_ty
+            | _ when mname = "clone" -> Some (Struct_ty tname)
+            | _ -> None)
        | Some (Enum_ty tname) ->
-           (match Hashtbl.find_opt ctx.methods (tname, mname) with
-            | Some (f, _) -> Some f.ret_ty
-            | None when mname = "clone" -> Some (Enum_ty tname)
-            | None -> None)
+           (match slabob_user_methods ctx tname mname with
+            | [ (_, (f, _)) ] -> Some f.ret_ty
+            | _ when mname = "clone" -> Some (Enum_ty tname)
+            | _ -> None)
        | Some (Refcell_ty elem) ->
            (match mname with
             | "borrow" | "borrow_mut" -> Some (Ref_ty elem)
@@ -3476,10 +3571,23 @@ and static_ty ctx env (e : expr) : ty option =
                 Some (Slice_ty (Prim Sa_types.U8))
             | "as_ptr" -> Some (Ref_ty (Prim Sa_types.U8))
             | _ -> None)
+       | Some (Prim t)
+         when is_integer_ty t || t = Sa_types.F64
+              || t = Sa_types.I1 ->
+           (match slabob_prim_user_methods ctx t mname with
+            | [ (_, (f, _)) ] -> Some f.ret_ty
+            | _ -> slabob_prim_method_ret_ty t mname)
        | Some (Ref_ty elem) | Some (Mut_ref_ty elem) ->
-           (match mname with
-            | "add" | "sub" -> Some (Ref_ty elem)
-            | _ -> None)
+           (match (elem, mname) with
+            | Prim t, _
+              when is_integer_ty t || t = Sa_types.F64 ->
+                (match slabob_prim_user_methods ctx t mname with
+                 | [ (_, (f, _)) ] -> Some f.ret_ty
+                 | _ -> slabob_prim_method_ret_ty t mname)
+            | _ -> (
+                match mname with
+                | "add" | "sub" -> Some (Ref_ty elem)
+                | _ -> None))
        | Some (Iter_ty elem) ->
            (match mname with
             | "rev" | "skip" | "take" -> Some (Iter_ty elem)
@@ -3533,9 +3641,26 @@ and static_ty ctx env (e : expr) : ty option =
                  | _ -> None)
             | _ -> None)))
   | Assoc_call (tname, mname, args) ->
+      let tname =
+        match slabob_prim_of_name tname with
+        | Some t
+          when not (Hashtbl.mem ctx.methods (tname, mname)) ->
+            prim_name t
+        | _ -> tname
+      in
       (match Hashtbl.find_opt ctx.methods (tname, mname) with
        | Some (f, _) -> Some f.ret_ty
        | None ->
+           (match slabob_prim_of_name tname with
+            | Some t
+              when List.mem mname
+                     [ "MAX"; "MIN"; "INFINITY"; "NEG_INFINITY";
+                       "NAN"; "EPSILON"; "MIN_POSITIVE"; "from" ] ->
+                Some (Prim t)
+            | _ -> None)
+           |> (function
+               | Some _ as hit -> hit
+               | None ->
            (* Builtin [Box] (unit 21 S2a2), only when no user
               type named [Box] claims the name. *)
            if
@@ -3647,7 +3772,7 @@ and static_ty ctx env (e : expr) : ty option =
               with
               | Some elem -> Some (Vec_ty elem)
               | None -> None)
-           else None)
+           else None))
   | Match_expr (_, arms) ->
       let rec first_tail = function
         | [] -> None
@@ -16308,6 +16433,481 @@ and aggregate_clone ctx env (e : expr) recv ty : operand * ty =
   copy_aggregate ctx e.espan dst home ty;
   (Reg dst, ty)
 
+(* Slabob P0-D: builtin primitive inherent methods
+   (checked/wrapping/saturating arithmetic, unsigned_abs,
+   abs/signum/min/max/clamp/rotate, f64 abs/min/max/clamp
+   and NaN/finite queries).  Values ride in 64-bit registers
+   canonicalised to their declared width (sign-extended for
+   signed, zero-extended for unsigned), so overflow checks
+   are range checks below 64 bits and sign/carry/divide-back
+   checks at 64 bits.  Division always uses a guarded
+   divisor, so a checked [None] path never traps; wrapping
+   and saturating division panic on a zero divisor like
+   Rust.  A user impl method of the same name takes
+   precedence (the caller checks the method table first). *)
+and lower_prim_builtin ctx env (e : expr) recv
+    (t : Sa_types.prim_type) mname args : operand * ty =
+  let width = Sa_types.prim_type_bits t in
+  let signed = is_signed_ty t in
+  let emit_op op a b =
+    let r = fresh_reg ctx in
+    emit ctx (r ^ " = " ^ op ^ " " ^ a ^ ", " ^ b);
+    r
+  in
+  let emit_un op a =
+    let r = fresh_reg ctx in
+    emit ctx (r ^ " = " ^ op ^ " " ^ a);
+    r
+  in
+  let cmp_op kind =
+    match (kind, signed) with
+    | `Lt, true -> "slt" | `Lt, false -> "ult"
+    | `Le, true -> "sle" | `Le, false -> "ule"
+    | `Gt, true -> "sgt" | `Gt, false -> "ugt"
+    | `Ge, true -> "sge" | `Ge, false -> "uge"
+    | `Eq, _ -> "eq" | `Ne, _ -> "ne"
+  in
+  let min_text =
+    if signed then
+      if width >= 64 then "-9223372036854775808"
+      else string_of_int (-(1 lsl (width - 1)))
+    else "0"
+  in
+  let max_text =
+    if signed then
+      if width >= 64 then "9223372036854775807"
+      else string_of_int ((1 lsl (width - 1)) - 1)
+    else if width >= 64 then "-1"
+    else string_of_int ((1 lsl width) - 1)
+  in
+  let select cond then_text else_text (rty : Sa_types.prim_type) =
+    let slot = fresh_reg ctx in
+    emit ctx (slot ^ " = stack_alloc 8");
+    let l_then = fresh_label ctx "PRIM_SEL_THEN" in
+    let l_else = fresh_label ctx "PRIM_SEL_ELSE" in
+    let l_end = fresh_label ctx "PRIM_SEL_END" in
+    emit_terminator ctx
+      ("br " ^ cond ^ " -> " ^ l_then ^ ", " ^ l_else);
+    emit_label ctx l_then;
+    emit ctx
+      ("store " ^ slot ^ "+0, " ^ then_text ^ " as "
+       ^ prim_name rty);
+    emit_terminator ctx ("jmp " ^ l_end);
+    emit_label ctx l_else;
+    emit ctx
+      ("store " ^ slot ^ "+0, " ^ else_text ^ " as "
+       ^ prim_name rty);
+    emit_terminator ctx ("jmp " ^ l_end);
+    emit_label ctx l_end;
+    let r = fresh_reg ctx in
+    emit ctx
+      (r ^ " = load " ^ slot ^ "+0 as " ^ prim_name rty);
+    r
+  in
+  let eval_recv () =
+    let (opnd, rty) =
+      lower_expr ctx env ~expected:(Some (Prim t)) recv
+    in
+    operand_text (coerce ctx recv.espan opnd rty (Prim t))
+  in
+  let eval_arg arg expected =
+    let (opnd, aty) =
+      lower_expr ctx env ~expected:(Some expected) arg
+    in
+    operand_text (coerce ctx arg.espan opnd aty expected)
+  in
+  let arity n =
+    if List.length args <> n then
+      err e.espan
+        (Printf.sprintf "%s::%s takes %d argument(s), got %d"
+           (prim_name t) mname n (List.length args))
+  in
+  (* Checked core: (wrapped result text, ok flag text) for
+     add/sub/mul/div/rem/shl/shr at width [t]. *)
+  let checked_core op a b =
+    let range_ok r =
+      let ge = emit_op (cmp_op `Ge) r min_text in
+      let le = emit_op (cmp_op `Le) r max_text in
+      emit_op "and" ge le
+    in
+    match op with
+    | "add" ->
+        let r = emit_op "add" a b in
+        let ok =
+          if width < 64 then range_ok r
+          else if signed then begin
+            let x = emit_op "xor" a r in
+            let y = emit_op "xor" b r in
+            let v = emit_op "and" x y in
+            emit_op "sge" v "0"
+          end else begin
+            let c = emit_op "ult" r a in
+            emit_op "eq" c "0"
+          end
+        in
+        (r, ok)
+    | "sub" ->
+        let r = emit_op "sub" a b in
+        let ok =
+          if width < 64 then range_ok r
+          else if signed then begin
+            let x = emit_op "xor" a b in
+            let y = emit_op "xor" a r in
+            let v = emit_op "and" x y in
+            emit_op "sge" v "0"
+          end else emit_op "uge" a b
+        in
+        (r, ok)
+    | "mul" ->
+        let r = emit_op "mul" a b in
+        let ok =
+          if width < 64 then range_ok r
+          else if signed then begin
+            (* divide back with a guarded divisor: a = 0
+               divides by 1, a = -1 divides by 1 and the
+               MIN * -1 case is checked separately *)
+            let a_is_zero = emit_op "eq" a "0" in
+            let a_is_neg1 = emit_op "eq" a "-1" in
+            let adj1 = emit_op "add" a a_is_zero in
+            let two_neg1 = emit_op "add" a_is_neg1 a_is_neg1 in
+            let a' = emit_op "add" adj1 two_neg1 in
+            let q = emit_op "sdiv" r a' in
+            let q_ok = emit_op "eq" q b in
+            let b_is_min = emit_op "eq" b min_text in
+            let special = emit_op "and" a_is_neg1 b_is_min in
+            let not_special = emit_op "eq" special "0" in
+            let either = emit_op "or" a_is_zero q_ok in
+            emit_op "and" either not_special
+          end else begin
+            let a_is_zero = emit_op "eq" a "0" in
+            let a' = emit_op "add" a a_is_zero in
+            let q = emit_op "udiv" r a' in
+            let q_ok = emit_op "eq" q b in
+            emit_op "or" a_is_zero q_ok
+          end
+        in
+        (r, ok)
+    | "div" | "rem" ->
+        let b_is_zero = emit_op "eq" b "0" in
+        let b' = emit_op "add" b b_is_zero in
+        let (b'', overflow_case) =
+          if signed then begin
+            let a_is_min = emit_op "eq" a min_text in
+            let b_is_neg1 = emit_op "eq" b "-1" in
+            let oc = emit_op "and" a_is_min b_is_neg1 in
+            let two_oc = emit_op "add" oc oc in
+            (emit_op "add" b' two_oc, oc)
+          end else (b', "0")
+        in
+        let sa_op =
+          match (op, signed) with
+          | "div", true -> "sdiv" | "div", false -> "udiv"
+          | _, true -> "srem" | _, false -> "urem"
+        in
+        let r = emit_op sa_op a b'' in
+        let not_zero = emit_op "eq" b_is_zero "0" in
+        let not_overflow = emit_op "eq" overflow_case "0" in
+        (r, emit_op "and" not_zero not_overflow)
+    | "shl" | "shr" ->
+        let ok = emit_op "ult" b (string_of_int width) in
+        let n = emit_op "and" b "63" in
+        let sa_op =
+          match (op, signed) with
+          | "shl", _ -> "shl"
+          | _, true -> "ashr"
+          | _, false -> "lshr"
+        in
+        (emit_op sa_op a n, ok)
+    | _ -> err e.espan ("internal: checked_core " ^ op)
+  in
+  let wrap_text r = operand_text (wrap ctx e.espan (Reg r) t) in
+  let checked_op_of = function
+    | "checked_add" | "wrapping_add" | "saturating_add" ->
+        Some "add"
+    | "checked_sub" | "wrapping_sub" | "saturating_sub" ->
+        Some "sub"
+    | "checked_mul" | "wrapping_mul" | "saturating_mul" ->
+        Some "mul"
+    | "checked_div" | "wrapping_div" | "saturating_div" ->
+        Some "div"
+    | "checked_rem" | "wrapping_rem" | "saturating_rem" ->
+        Some "rem"
+    | "checked_shl" -> Some "shl"
+    | "checked_shr" -> Some "shr"
+    | _ -> None
+  in
+  if t = Sa_types.F64 then begin
+    let a = eval_recv () in
+    match mname with
+    | "abs" ->
+        arity 0;
+        let neg = emit_un "fneg" a in
+        let cond = emit_op "fcmp_lt" a "0.0" in
+        let r = select cond neg a t in
+        (* [-0.0 + 0.0 = +0.0]; NaN stays NaN *)
+        (Reg (emit_op "fadd" r "0.0"), Prim t)
+    | "min" | "max" ->
+        arity 1;
+        let b = eval_arg (List.hd args) (Prim t) in
+        (* Rust [f64::min]/[max]: a NaN operand yields the
+           other operand. *)
+        let a_nan = emit_op "fcmp_ne" a a in
+        let b_nan = emit_op "fcmp_ne" b b in
+        let lt = emit_op "fcmp_lt" a b in
+        let gt = emit_op "fcmp_gt" a b in
+        let pick_a =
+          if mname = "min" then lt else gt
+        in
+        let inner = select pick_a a b t in
+        let inner = select b_nan a inner t in
+        (Reg (select a_nan b inner t), Prim t)
+    | "clamp" ->
+        arity 2;
+        let lo = eval_arg (List.nth args 0) (Prim t) in
+        let hi = eval_arg (List.nth args 1) (Prim t) in
+        let lt = emit_op "fcmp_lt" a lo in
+        let gt = emit_op "fcmp_gt" a hi in
+        let inner = select gt hi a t in
+        (Reg (select lt lo inner t), Prim t)
+    | "is_nan" ->
+        arity 0;
+        (Reg (emit_op "fcmp_ne" a a), Prim Sa_types.I1)
+    | "is_finite" ->
+        arity 0;
+        let d = emit_op "fsub" a a in
+        (Reg (emit_op "fcmp_eq" d "0.0"), Prim Sa_types.I1)
+    | "is_infinite" ->
+        arity 0;
+        let d = emit_op "fsub" a a in
+        let not_finite = emit_op "fcmp_ne" d "0.0" in
+        let not_nan = emit_op "fcmp_eq" a a in
+        (Reg (emit_op "and" not_finite not_nan), Prim Sa_types.I1)
+    | _ ->
+        err e.espan
+          (Printf.sprintf
+             "f64 has no method '%s' in the slabob subset \\
+              (abs, min, max, clamp, is_nan, is_finite and \\
+              is_infinite are modelled; sqrt and the \\
+              transcendental surface need an SA float op and \\
+              stay loud)"
+             mname)
+  end else if is_integer_ty t then begin
+    match checked_op_of mname with
+    | Some op
+      when String.length mname >= 8
+           && String.sub mname 0 8 = "checked_" ->
+        arity 1;
+        let a = eval_recv () in
+        let b =
+          if op = "shl" || op = "shr" then
+            eval_arg (List.hd args) (Prim Sa_types.I64)
+          else eval_arg (List.hd args) (Prim t)
+        in
+        let (r, ok) = checked_core op a b in
+        let r = wrap_text r in
+        let rname = opt_enum_name (Prim t) in
+        if not (Hashtbl.mem ctx.enums rname) then
+          err e.espan
+            (Printf.sprintf
+               "%s::%s returns Option<%s>, which was not \\
+                registered by monomorphization in the slabob \\
+                subset (a checked method inside a user macro \\
+                body is a recorded blocker)"
+               (prim_name t) mname (prim_name t));
+        let rel = enum_layout ctx e.espan rname in
+        let disc_of vname =
+          let (_, disc, fields, _) =
+            List.find (fun (n, _, _, _) -> n = vname)
+              rel.el_variants
+          in
+          (disc, fields)
+        in
+        let (some_disc, some_fields) = disc_of "Some" in
+        let (none_disc, _) = disc_of "None" in
+        let payload_off =
+          match some_fields with [ (_, _, off) ] -> off | _ -> 8
+        in
+        let home = aggregate_alloc ctx rel.el_size in
+        let l_some = fresh_label ctx "PRIM_CHECKED_SOME" in
+        let l_none = fresh_label ctx "PRIM_CHECKED_NONE" in
+        let l_end = fresh_label ctx "PRIM_CHECKED_END" in
+        emit_terminator ctx
+          ("br " ^ ok ^ " -> " ^ l_some ^ ", " ^ l_none);
+        emit_label ctx l_some;
+        emit ctx
+          (Printf.sprintf "store %s+%d, %s as %s" home
+             payload_off r (prim_name t));
+        emit ctx
+          (Printf.sprintf "store %s+0, %Ld as i64" home
+             some_disc);
+        emit_terminator ctx ("jmp " ^ l_end);
+        emit_label ctx l_none;
+        emit ctx
+          (Printf.sprintf "store %s+0, %Ld as i64" home
+             none_disc);
+        emit_terminator ctx ("jmp " ^ l_end);
+        emit_label ctx l_end;
+        (Reg home, Enum_ty rname)
+    | Some op ->
+        (* wrapping_* / saturating_* *)
+        arity 1;
+        let a = eval_recv () in
+        let b = eval_arg (List.hd args) (Prim t) in
+        let (r, ok) = checked_core op a b in
+        let r = wrap_text r in
+        if String.sub mname 0 9 = "wrapping_" then begin
+          if op = "div" || op = "rem" then begin
+            (* Rust wrapping_div/rem still panic on zero *)
+            let b_is_zero = emit_op "eq" b "0" in
+            let l_panic = fresh_label ctx "PRIM_DIV_ZERO" in
+            let l_ok = fresh_label ctx "PRIM_DIV_OK" in
+            emit_terminator ctx
+              ("br " ^ b_is_zero ^ " -> " ^ l_panic ^ ", "
+               ^ l_ok);
+            emit_label ctx l_panic;
+            emit_terminator ctx "panic(101)";
+            emit_label ctx l_ok
+          end;
+          (Reg r, Prim t)
+        end else begin
+          (* saturating_*: clamp to the bound the overflow
+             ran past; division by zero panics like Rust. *)
+          if op = "div" || op = "rem" then begin
+            let b_is_zero = emit_op "eq" b "0" in
+            let l_panic = fresh_label ctx "PRIM_DIV_ZERO" in
+            let l_ok = fresh_label ctx "PRIM_DIV_OK" in
+            emit_terminator ctx
+              ("br " ^ b_is_zero ^ " -> " ^ l_panic ^ ", "
+               ^ l_ok);
+            emit_label ctx l_panic;
+            emit_terminator ctx "panic(101)";
+            emit_label ctx l_ok
+          end;
+          let bound =
+            match op with
+            | "add" | "sub" ->
+                if signed then begin
+                  let a_nonneg = emit_op "sge" a "0" in
+                  select a_nonneg max_text min_text t
+                end else if op = "add" then max_text
+                else min_text
+            | "mul" ->
+                if signed then begin
+                  let x = emit_op "xor" a b in
+                  let neg = emit_op "slt" x "0" in
+                  select neg min_text max_text t
+                end else max_text
+            | "div" -> max_text
+            | _ -> "0"
+          in
+          (Reg (select ok r bound t), Prim t)
+        end
+    | None -> (
+        match mname with
+        | "wrapping_neg" ->
+            arity 0;
+            let a = eval_recv () in
+            (Reg (wrap_text (emit_un "neg" a)), Prim t)
+        | "wrapping_shl" | "wrapping_shr" ->
+            arity 1;
+            let a = eval_recv () in
+            let n = eval_arg (List.hd args) (Prim Sa_types.I64) in
+            let masked =
+              emit_op "and" n (string_of_int (width - 1))
+            in
+            let sa_op =
+              if mname = "wrapping_shl" then "shl"
+              else if signed then "ashr"
+              else "lshr"
+            in
+            (Reg (wrap_text (emit_op sa_op a masked)), Prim t)
+        | "rotate_left" | "rotate_right" ->
+            arity 1;
+            let a = eval_recv () in
+            let n = eval_arg (List.hd args) (Prim Sa_types.I64) in
+            let n = emit_op "urem" n (string_of_int width) in
+            let bits =
+              if width >= 64 then a
+              else
+                emit_op "and" a
+                  (string_of_int ((1 lsl width) - 1))
+            in
+            let other =
+              emit_op "sub" (string_of_int width) n
+            in
+            let other =
+              emit_op "urem" other (string_of_int width)
+            in
+            let (hi, lo) =
+              if mname = "rotate_left" then
+                (emit_op "shl" bits n, emit_op "lshr" bits other)
+              else
+                (emit_op "lshr" bits n, emit_op "shl" bits other)
+            in
+            (Reg (wrap_text (emit_op "or" hi lo)), Prim t)
+        | "unsigned_abs" when signed ->
+            arity 0;
+            let a = eval_recv () in
+            let neg = emit_un "neg" a in
+            let cond = emit_op "slt" a "0" in
+            let uty =
+              match t with
+              | Sa_types.I8 -> Sa_types.U8
+              | Sa_types.I16 -> Sa_types.U16
+              | Sa_types.I32 -> Sa_types.U32
+              | _ -> Sa_types.U64
+            in
+            (Reg (select cond neg a uty), Prim uty)
+        | "abs" when signed ->
+            arity 0;
+            let a = eval_recv () in
+            let neg = emit_un "neg" a in
+            let cond = emit_op "slt" a "0" in
+            (Reg (wrap_text (select cond neg a t)), Prim t)
+        | "signum" when signed ->
+            arity 0;
+            let a = eval_recv () in
+            let pos = emit_op "sgt" a "0" in
+            let neg = emit_op "slt" a "0" in
+            let inner = select neg "-1" "0" t in
+            (Reg (select pos "1" inner t), Prim t)
+        | "min" | "max" ->
+            arity 1;
+            let a = eval_recv () in
+            let b = eval_arg (List.hd args) (Prim t) in
+            let cond =
+              emit_op
+                (cmp_op (if mname = "min" then `Le else `Ge))
+                a b
+            in
+            (Reg (select cond a b t), Prim t)
+        | "clamp" ->
+            arity 2;
+            let a = eval_recv () in
+            let lo = eval_arg (List.nth args 0) (Prim t) in
+            let hi = eval_arg (List.nth args 1) (Prim t) in
+            let lt = emit_op (cmp_op `Lt) a lo in
+            let gt = emit_op (cmp_op `Gt) a hi in
+            let inner = select gt hi a t in
+            (Reg (select lt lo inner t), Prim t)
+        | _ ->
+            err e.espan
+              (Printf.sprintf
+                 "%s has no method '%s' in the slabob subset \\
+                  (checked/wrapping/saturating arithmetic, \\
+                  unsigned_abs, abs, signum, min, max, clamp \\
+                  and rotate_left/right are modelled; \\
+                  count_ones/leading_zeros/trailing_zeros and \\
+                  swap_bytes stay loud)"
+                 (prim_name t) mname))
+  end else
+    err e.espan
+      (Printf.sprintf
+         "method call on a value of type %s; primitive \\
+          methods exist on integer and f64 receivers in the \\
+          slabob subset"
+         (prim_name t))
+
 and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
   (* Fused [v.pop().unwrap()] (the referee's DIAG fix-4
      shape): [pop] alone is an Option value, which this
@@ -17011,7 +17611,24 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
         (Option.get (opt_payload_ty ctx tname))
         mname args
   | Some (Struct_ty tname) | Some (Enum_ty tname) ->
-      (match Hashtbl.find_opt ctx.methods (tname, mname) with
+      (* Slabob P0-D: concrete trait dispatch falls back to
+         the trait-renamed impl when the async pass could not
+         classify the receiver; several trait impls providing
+         the name are ambiguous and loud. *)
+      (match
+         match slabob_user_methods ctx tname mname with
+         | [ (_, v) ] -> Some v
+         | [] -> None
+         | cands ->
+             err e.espan
+               (Printf.sprintf
+                  "method '%s' on %s is ambiguous in the \
+                   slabob subset (%d trait impls provide it: \
+                   %s; qualified trait calls are not modelled \
+                   yet)"
+                  mname tname (List.length cands)
+                  (String.concat ", " (List.map fst cands)))
+       with
        | None when mname = "clone" ->
            (match args with
             | [] ->
@@ -17516,16 +18133,60 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            (Reg r, Ref_ty elem)
        | ("add" | "sub"), _ ->
            err e.espan "ptr add/sub takes exactly one argument"
-       | _ ->
+       | _ -> (
+           match elem with
+           | Prim t
+             when is_integer_ty t || t = Sa_types.F64 ->
+               (* Slabob P0-D: [&u8] receiver auto-derefs to
+                  the primitive method surface. *)
+               lower_method_call ctx env e
+                 { edesc = Deref recv; espan = recv.espan }
+                 mname args
+           | _ ->
+               err e.espan
+                 (Printf.sprintf
+                    "typed ptr has no method '%s' in the sla \
+                     subset (add and sub are modelled)"
+                    mname)))
+  | Some (Prim t)
+    when is_integer_ty t || t = Sa_types.F64 || t = Sa_types.I1 ->
+      (* Slabob P0-D: primitive receiver dispatch.  A user
+         impl method ([impl ToF64 for u8], inherent
+         [impl u8]) wins over the builtin inherent surface;
+         several trait impls providing the same method name
+         are ambiguous and loud (qualified
+         [<u8 as Trait>::m(x)] calls are not modelled yet). *)
+      (match slabob_prim_user_methods ctx t mname with
+       | [ (_, (f, (Self_copy | Self_ref | Self_mut))) ] ->
+           let (opnd, rty) =
+             lower_expr ctx env ~expected:(Some (Prim t)) recv
+           in
+           let recv_text =
+             operand_text (coerce ctx recv.espan opnd rty (Prim t))
+           in
+           lower_user_call ctx env e f args (Some recv_text)
+       | [ (_, (_, No_self)) ] ->
            err e.espan
              (Printf.sprintf
-                "typed ptr has no method '%s' in the sla subset \
-                 (add and sub are modelled)" mname))
+                "'%s::%s' is an associated function without a \
+                 receiver; call it as %s::%s(...)"
+                (prim_name t) mname (prim_name t) mname)
+       | [] -> lower_prim_builtin ctx env e recv t mname args
+       | cands ->
+           err e.espan
+             (Printf.sprintf
+                "method '%s' on %s is ambiguous in the slabob \
+                 subset (%d trait impls provide it: %s; \
+                 qualified trait calls are not modelled yet)"
+                mname (prim_name t) (List.length cands)
+                (String.concat ", "
+                   (List.map fst cands))))
   | Some ty ->
       err e.espan
         (Printf.sprintf
            "method call on a value of type %s; methods exist only \
-            on struct/enum/Vec/map/set types in sla unit 10"
+            on struct/enum/Vec/map/set and primitive types in \
+            the slabob subset"
            (ty_name ty))
   | None ->
       let (_home, rty) = aggregate_home ctx env recv in
@@ -17537,6 +18198,87 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
 
 and lower_assoc_call ctx env ~expected (e : expr) tname mname args
     : operand * ty =
+  (* Slabob P0-D: primitive associated consts and [from]
+     ([u32::MAX], [usize::MAX], [f64::INFINITY],
+     [f64::from(x)], [u64::from(x)]); a user impl associated
+     function/const on the primitive wins.  Aliases
+     normalise to the canonical primitive name for the
+     method-table lookup below. *)
+  let tname =
+    match slabob_prim_of_name tname with
+    | Some t
+      when not (Hashtbl.mem ctx.methods (tname, mname)) ->
+        prim_name t
+    | _ -> tname
+  in
+  match slabob_prim_of_name tname with
+  | Some t
+    when not (Hashtbl.mem ctx.methods (tname, mname)) ->
+      let width = Sa_types.prim_type_bits t in
+      let materialise text =
+        let r = fresh_reg ctx in
+        emit ctx (r ^ " = " ^ text ^ " as " ^ prim_name t);
+        (Reg r, Prim t)
+      in
+      (match (mname, args) with
+       | "MAX", [] ->
+           materialise
+             (if t = Sa_types.F64 then "1.7976931348623157e308"
+              else if is_signed_ty t then
+                if width >= 64 then "9223372036854775807"
+                else string_of_int ((1 lsl (width - 1)) - 1)
+              else if width >= 64 then "-1"
+              else string_of_int ((1 lsl width) - 1))
+       | "MIN", [] ->
+           materialise
+             (if t = Sa_types.F64 then "-1.7976931348623157e308"
+              else if is_signed_ty t then
+                if width >= 64 then "-9223372036854775808"
+                else string_of_int (-(1 lsl (width - 1)))
+              else "0")
+       | "MIN_POSITIVE", [] when t = Sa_types.F64 ->
+           materialise "2.2250738585072014e-308"
+       | "EPSILON", [] when t = Sa_types.F64 ->
+           materialise "2.220446049250313e-16"
+       | "INFINITY", [] when t = Sa_types.F64 ->
+           let r = fresh_reg ctx in
+           emit ctx (r ^ " = fdiv 1.0, 0.0");
+           (Reg r, Prim t)
+       | "NEG_INFINITY", [] when t = Sa_types.F64 ->
+           let r = fresh_reg ctx in
+           emit ctx (r ^ " = fdiv -1.0, 0.0");
+           (Reg r, Prim t)
+       | "NAN", [] when t = Sa_types.F64 ->
+           let r = fresh_reg ctx in
+           emit ctx (r ^ " = fdiv 0.0, 0.0");
+           (Reg r, Prim t)
+       | "from", [ arg ] ->
+           let (opnd, aty) =
+             lower_expr ctx env ~expected:None arg
+           in
+           (match aty with
+            | Prim from_t
+              when (is_integer_ty from_t && is_integer_ty t)
+                   || (is_integer_ty from_t
+                       && t = Sa_types.F64) ->
+                (convert ctx arg.espan opnd from_t t, Prim t)
+            | _ ->
+                err e.espan
+                  (Printf.sprintf
+                     "%s::from(%s) is not in the slabob subset \
+                      (integer-to-integer and integer-to-f64 \
+                      conversions are modelled)"
+                     (prim_name t) (ty_name aty)))
+       | _ ->
+           err e.espan
+             (Printf.sprintf
+                "%s::%s is not in the slabob subset (primitive \
+                 associated consts MAX/MIN, f64 \
+                 INFINITY/NEG_INFINITY/NAN/EPSILON/\
+                 MIN_POSITIVE and from(x) are modelled; \
+                 try_from/from_bits/to_bits stay loud)"
+                (prim_name t) mname))
+  | _ ->
   if List.mem tname [ "HashMap"; "BTreeMap"; "HashSet"; "BTreeSet" ]
   then begin
     if mname <> "new" then
@@ -20672,6 +21414,16 @@ and lower_block_into ctx env (b : block) result =
         "branch used as a value must end with a tail expression or return"
   in
   (match (b.tail, result) with
+  | Some t, result
+    when result <> `Void
+         && static_ty ctx env' t = Some (Prim Sa_types.Void)
+         && block_diverges ctx env' b ->
+      (* Slabob P0-D: a diverging void tail ([None =>
+         overflow()] where [overflow() -> !] panics) yields
+         the branch value type like Rust's never type; the
+         result slot is never read on this edge. *)
+      let (_opnd, _ty) = lower_expr ctx env' ~expected:None t in
+      ()
   | Some t, `Scalar (r, rt) ->
       let (opnd, ty) = lower_expr ctx env' ~expected:(Some (Prim rt)) t in
       let opnd = coerce ctx t.espan opnd ty (Prim rt) in
@@ -20796,11 +21548,25 @@ and lower_block_into ctx env (b : block) result =
    [return] after it.  [env] is threaded so match scrutinee
    types resolve for the exhaustiveness check. *)
 and block_diverges ctx env (b : block) =
-  List.exists (stmt_diverges ctx env) b.stmts
+  block_diverges_seen ctx env [] b
+
+and block_diverges_seen ctx env seen (b : block) =
+  List.exists (stmt_diverges_seen ctx env seen) b.stmts
   || (match b.tail with
       | Some { edesc = If_expr (_, t, Some el); _ } ->
-          block_diverges ctx env t && block_diverges ctx env el
+          block_diverges_seen ctx env seen t
+          && block_diverges_seen ctx env seen el
       | Some { edesc = Call ("panic", _); _ } -> true
+      | Some { edesc = Call (name, _); _ } ->
+          (* Slabob P0-D: a call to a function whose body
+             diverges ([fn overflow() -> ! { panic!(..) }])
+             diverges; recursion is cut by [seen]. *)
+          (not (List.mem name seen))
+          && (match Hashtbl.find_opt ctx.sigs name with
+              | Some f ->
+                  block_diverges_seen ctx env (name :: seen)
+                    f.body
+              | None -> false)
       | Some { edesc = Match_expr (scrut, arms); _ } ->
           match_diverges ctx env scrut arms
       | Some { edesc = Switch_expr (_, cases); _ } ->
@@ -20808,18 +21574,30 @@ and block_diverges ctx env (b : block) =
       | _ -> false)
 
 and stmt_diverges ctx env (s : stmt) =
+  stmt_diverges_seen ctx env [] s
+
+and stmt_diverges_seen ctx env seen (s : stmt) =
   match s.sdesc with
   | Return _ | Break | Continue | Handle_fails _ | Defer _ -> true
   | Using_stmt _ -> false
   | Expr_stmt e ->
       (match e.edesc with
        | If_expr (_, t, Some el) ->
-           block_diverges ctx env t && block_diverges ctx env el
+           block_diverges_seen ctx env seen t
+           && block_diverges_seen ctx env seen el
        | Call ("panic", _) -> true
+       | Call (name, _) ->
+           (not (List.mem name seen))
+           && (match Hashtbl.find_opt ctx.sigs name with
+               | Some f ->
+                   block_diverges_seen ctx env (name :: seen)
+                     f.body
+               | None -> false)
        | Match_expr (scrut, arms) -> match_diverges ctx env scrut arms
        | Switch_expr (_, cases) -> switch_diverges ctx env cases
        | _ -> false)
-  | Block_stmt b | Arena_block b -> block_diverges ctx env b
+  | Block_stmt b | Arena_block b ->
+      block_diverges_seen ctx env seen b
   | _ -> false
 
 (* Environment extension with a match arm's payload bindings
@@ -26313,6 +27091,840 @@ let resolved_imports =
        Sla_async. *)
     "sa_std/timer.sla"; "sa_std/time.sla" ]
 
+(* Slabob P0-D: [Self] types, associated types/consts and
+   primitive impl targets, resolved as a whole-program
+   pre-rewrite before async/mono (the parser encodes [Self]
+   as [Ty_var "Self"], [Self::Output] / [Real::Output] /
+   [<Real as Add>::Output] as [Ty_var "<target>::<assoc>"],
+   and associated items as [__slabob_assoc_*] marker
+   methods).  For each impl, [Self] substitutes the target
+   type (declared struct/enum, generic application, builtin
+   shape, or primitive) and [Self::Assoc] substitutes the
+   impl's [type Assoc = T;] binding (or the trait default);
+   associated const markers rename to the plain name so
+   [Real::ZERO] dispatches as a no-receiver associated call,
+   inheriting a trait default when the impl omits one.
+   Trait signatures keep [Self] abstract.  A program with no
+   [Self]/associated item/primitive-receiver normalisation
+   is returned untouched, so existing output bytes and
+   defcache keys do not move.  Unresolved or ambiguous
+   associated types are loud, never silently dropped;
+   a generic [T::Output] projection is left for
+   monomorphization's loud unbound-projection error. *)
+let slabob_self_assoc_rewrite (prog : program) : program =
+  let structs = Hashtbl.create 16 in
+  let enums = Hashtbl.create 16 in
+  List.iter
+    (function
+      | Struct sd -> Hashtbl.replace structs sd.sname sd
+      | Enum ed -> Hashtbl.replace enums ed.ename ed
+      | _ -> ())
+    prog.decls;
+  let is_trait_marker itype =
+    (String.length itype > 10
+     && String.sub itype 0 10 = "__BtTrait_")
+    || (String.length itype > 14
+        && String.sub itype 0 14 = "__SlabobTrait_")
+  in
+  let trait_name_of_marker itype =
+    if String.length itype > 10 && String.sub itype 0 10 = "__BtTrait_"
+    then String.sub itype 10 (String.length itype - 10)
+    else String.sub itype 14 (String.length itype - 14)
+  in
+  let assoc_prefix = "__slabob_assoc_" in
+  let assoc_const_prefix = "__slabob_assoc_const_" in
+  let starts_with s pre =
+    String.length s >= String.length pre
+    && String.sub s 0 (String.length pre) = pre
+  in
+  let assoc_kind fname =
+    if starts_with fname assoc_const_prefix then
+      Some
+        (`Const,
+         String.sub fname (String.length assoc_const_prefix)
+           (String.length fname - String.length assoc_const_prefix))
+    else if starts_with fname assoc_prefix then
+      Some
+        (`Type,
+         String.sub fname (String.length assoc_prefix)
+           (String.length fname - String.length assoc_prefix))
+    else None
+  in
+  (* Registries: trait associated defaults and concrete
+     associated-type bindings by (target, assoc). *)
+  let trait_assoc_defaults = Hashtbl.create 8 in
+  let trait_const_defaults = Hashtbl.create 8 in
+  let assoc_bindings = Hashtbl.create 8 in
+  let trait_names = ref [] in
+  List.iter
+    (function
+      | Impl im when is_trait_marker im.itype ->
+          let tname = trait_name_of_marker im.itype in
+          trait_names := tname :: !trait_names;
+          List.iter
+            (fun ((m : func_decl), _) ->
+               match assoc_kind m.fname with
+               | Some (`Type, aname) ->
+                   (match m.ret_ty with
+                    | Prim Sa_types.Void -> ()
+                    | bound ->
+                        Hashtbl.replace trait_assoc_defaults
+                          (tname, aname) bound)
+               | Some (`Const, aname) ->
+                   if m.body.tail <> None then
+                     Hashtbl.replace trait_const_defaults
+                       (tname, aname) m
+               | None -> ())
+            im.imethods
+      | Impl im ->
+          List.iter
+            (fun ((m : func_decl), _) ->
+               match assoc_kind m.fname with
+               | Some (`Type, aname) ->
+                   (match m.ret_ty with
+                    | Prim Sa_types.Void -> ()
+                    | bound ->
+                        let key = (im.itype, aname) in
+                        let prev =
+                          Option.value
+                            (Hashtbl.find_opt assoc_bindings key)
+                            ~default:[]
+                        in
+                        if not (List.mem bound prev) then
+                          Hashtbl.replace assoc_bindings key
+                            (bound :: prev))
+               | _ -> ())
+            im.imethods
+      | _ -> ())
+    prog.decls;
+  let trait_of_impl (im : impl_decl) : string option =
+    let from_fname fname =
+      if starts_with fname "__slabob_trait_" then begin
+        let rest =
+          String.sub fname 15 (String.length fname - 15)
+        in
+        List.find_opt
+          (fun t -> starts_with rest (t ^ "__"))
+          !trait_names
+      end else if starts_with fname "__bt_dyn_" then begin
+        let rest = String.sub fname 9 (String.length fname - 9) in
+        List.find_opt
+          (fun t -> starts_with rest (t ^ "_"))
+          !trait_names
+      end else None
+    in
+    List.find_map
+      (fun ((m : func_decl), _) -> from_fname m.fname)
+      im.imethods
+  in
+  let target_ty_of_name name args : ty =
+    match slabob_prim_of_name name with
+    | Some t when args = [] -> Prim t
+    | _ ->
+        if args <> [] then Generic_ty (name, args)
+        else if Hashtbl.mem enums name then Enum_ty name
+        else Struct_ty name
+  in
+  let impl_self_ty (im : impl_decl) : ty =
+    if starts_with im.itype "__SlabobBuiltin_" then
+      match (im.itype, im.itype_args) with
+      | "__SlabobBuiltin_Vec", [ elem ] -> Vec_ty elem
+      | "__SlabobBuiltin_Slice", [ elem ] -> Slice_ty elem
+      | "__SlabobBuiltin_RefSlice", [ elem ] -> Slice_ty elem
+      | "__SlabobBuiltin_RefMutSlice", [ elem ] -> Slice_ty elem
+      | "__SlabobBuiltin_Array", [ elem ] -> Array_ty (elem, 0)
+      | "__SlabobBuiltin_Ref", [ elem ] -> Ref_ty elem
+      | "__SlabobBuiltin_RefMut", [ elem ] -> Mut_ref_ty elem
+      | "__SlabobBuiltin_RawPtr", [ _ ] -> Raw_ptr
+      | _ -> Struct_ty im.itype
+    else target_ty_of_name im.itype im.itype_args
+  in
+  (* Read-only scan: does this decl mention [Self] / an
+     associated projection / an associated item at all? *)
+  let rec ty_needs = function
+    | Ty_var "Self" -> true
+    | Ty_var n -> String.contains n ':'
+    | Array_ty (t, _) | Vec_ty t | Slice_ty t | Ref_ty t
+    | Mut_ref_ty t | Box_ty t | Refcell_ty t | Iter_ty t
+    | Future_ty t | Task_ty t -> ty_needs t
+    | Rc_ty (_, t) -> ty_needs t
+    | Generic_ty (_, args) -> List.exists ty_needs args
+    | Closure_ty (ps, r) -> List.exists ty_needs ps || ty_needs r
+    | Prim _ | Raw_ptr | Struct_ty _ | Enum_ty _ | Map_ty _
+    | Set_ty _ -> false
+  in
+  let rec expr_needs (e : expr) : bool =
+    match e.edesc with
+    | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _
+    | Ident _ | None_ctor -> false
+    | Call (name, args) ->
+        name = "Self" || List.exists expr_needs args
+    | Assoc_call (name, _, args) ->
+        name = "Self" || List.exists expr_needs args
+    | Struct_lit (name, fields, update) ->
+        name = "Self"
+        || List.exists (fun (_, v) -> expr_needs v) fields
+        || Option.fold ~none:false ~some:expr_needs update
+    | Enum_lit (name, _, fields) ->
+        name = "Self"
+        || List.exists (fun (_, v) -> expr_needs v) fields
+    | Binary (_, a, b) -> expr_needs a || expr_needs b
+    | Unary (_, a) | Index (a, _) | Field (a, _) | Cast (a, _)
+    | Ref a | Ref_mut a | Borrow a | Deref a | Try a
+    | Await a | Some_ctor a | Ok_ctor a | Err_ctor a ->
+        (match e.edesc with
+         | Cast (_, ty) -> ty_needs ty
+         | Index (a, b) -> expr_needs a || expr_needs b
+         | _ -> expr_needs a)
+    | If_expr (c, t, el) ->
+        expr_needs c || block_needs t
+        || Option.fold ~none:false ~some:block_needs el
+    | Array_lit elems -> List.exists expr_needs elems
+    | Array_repeat (v, _) -> expr_needs v
+    | Method_call (recv, _, args) ->
+        expr_needs recv || List.exists expr_needs args
+    | Match_expr (scrut, arms) ->
+        expr_needs scrut
+        || List.exists
+             (fun arm ->
+                (match arm.pat.pdesc with
+                 | PGenericEnum (_, targs, _, _) ->
+                     List.exists ty_needs targs
+                 | _ -> false)
+                || Option.fold ~none:false ~some:expr_needs
+                     arm.guard
+                || block_needs arm.body)
+             arms
+    | Switch_expr (scrut, cases) ->
+        expr_needs scrut
+        || List.exists (fun c -> block_needs c.sbody) cases
+    | Closure (ps, body) ->
+        List.exists
+          (fun p ->
+             Option.fold ~none:false ~some:ty_needs p.cpty)
+          ps
+        || expr_needs body
+    | Apply (callee, args) ->
+        expr_needs callee || List.exists expr_needs args
+    | Generic_call (_, targs, args) ->
+        List.exists ty_needs targs
+        || List.exists expr_needs args
+    | Generic_struct_lit (_, targs, fields, update) ->
+        List.exists ty_needs targs
+        || List.exists (fun (_, v) -> expr_needs v) fields
+        || Option.fold ~none:false ~some:expr_needs update
+    | Generic_enum_lit (_, targs, _, fields) ->
+        List.exists ty_needs targs
+        || List.exists (fun (_, v) -> expr_needs v) fields
+    | Opt_chain (recv, _, template) ->
+        expr_needs recv || expr_needs template
+    | Unsafe_expr b -> block_needs b
+    | Go_spawn (_, call) -> expr_needs call
+    | Nullish (a, b) -> expr_needs a || expr_needs b
+  and stmt_needs (s : stmt) : bool =
+    match s.sdesc with
+    | Let (_, ty, v) | Let_const (_, ty, v) ->
+        Option.fold ~none:false ~some:ty_needs ty
+        || expr_needs v
+    | Place_assign (place, _, v) | Nullish_assign (place, v) ->
+        expr_needs place || expr_needs v
+    | Return v ->
+        Option.fold ~none:false ~some:expr_needs v
+    | Expr_stmt e | Defer e -> expr_needs e
+    | Block_stmt b | Arena_block b -> block_needs b
+    | While (c, b) -> expr_needs c || block_needs b
+    | For (_, lo, hi, b) ->
+        expr_needs lo || expr_needs hi || block_needs b
+    | For_keys (_, recv, b) -> expr_needs recv || block_needs b
+    | Break | Continue | Handle_fails _ | Using_stmt _ -> false
+    | Select_stmt arms ->
+        List.exists
+          (fun arm ->
+             (match arm.skind with
+              | Sel_recv (ch, _) -> expr_needs ch
+              | Sel_send (ch, v) ->
+                  expr_needs ch || expr_needs v
+              | Sel_default -> false
+              | Sel_timeout e -> expr_needs e)
+             || block_needs arm.selbody)
+          arms
+  and block_needs (b : block) : bool =
+    List.exists stmt_needs b.stmts
+    || Option.fold ~none:false ~some:expr_needs b.tail
+  in
+  let func_needs (f : func_decl) : bool =
+    ty_needs f.ret_ty
+    || List.exists (fun p -> ty_needs p.pty) f.params
+    || block_needs f.body
+  in
+  let decl_needs = function
+    | Func f -> func_needs f
+    | Test t -> block_needs t.tbody
+    | Struct sd ->
+        List.exists (fun (_, ty) -> ty_needs ty) sd.sfields
+    | Enum ed ->
+        List.exists
+          (fun v ->
+             List.exists (fun (_, ty) -> ty_needs ty) v.vfields)
+          ed.evariants
+    | Impl im ->
+        List.exists
+          (fun ((m : func_decl), has_self) ->
+             assoc_kind m.fname <> None || func_needs m
+             || (slabob_prim_of_name im.itype <> None
+                 && has_self <> Self_copy && has_self <> No_self))
+          im.imethods
+        || (match trait_of_impl im with
+            | Some tname ->
+                Hashtbl.fold
+                  (fun (tt, name) _ acc ->
+                     acc
+                     || (tt = tname
+                         && not
+                              (List.exists
+                                 (fun ((m : func_decl), _) ->
+                                    m.fname
+                                    = "__slabob_assoc_const_"
+                                      ^ name)
+                                 im.imethods)))
+                  trait_const_defaults false
+            | None -> false)
+    | Const c -> ty_needs c.cty || expr_needs c.cvalue
+    | Macro m ->
+        List.exists
+          (fun p ->
+             Option.fold ~none:false ~some:ty_needs p.mpty)
+          m.mparams
+    | Import _ | Using _ | Sublanguage_reg _ | Shader _
+    | Check_hook _ -> false
+  in
+  if not (List.exists decl_needs prog.decls) then prog
+  else begin
+    (* Substitution context: the impl target (name + type)
+       and the associated bindings in scope for this impl. *)
+    let rec subst_ty ~span ~self_name ~self_ty ~assoc fuel ty =
+      if fuel <= 0 then
+        err span
+          "associated type binding is cyclic in the slabob \\
+           subset (type Assoc = Self::Assoc chains do not \\
+           resolve)";
+      match ty with
+      | Ty_var "Self" -> (
+          match self_ty with
+          | Some t -> t
+          | None ->
+              err span
+                "Self type outside a trait/impl is not in the \\
+                 slabob subset")
+      | Ty_var n when String.contains n ':' -> (
+          let i = String.index n ':' in
+          let target = String.sub n 0 i in
+          let aname =
+            String.sub n (i + 2) (String.length n - i - 2)
+          in
+          if target = "Self" then
+            match List.assoc_opt aname assoc with
+            | Some bound ->
+                subst_ty ~span ~self_name ~self_ty ~assoc
+                  (fuel - 1) bound
+            | None ->
+                err span
+                  (Printf.sprintf
+                     "associated type Self::%s is not bound in \\
+                      this impl in the slabob subset (add \
+                      [type %s = T;] to the impl, or a trait \\
+                      default)"
+                     aname aname)
+          else
+            match
+              Hashtbl.find_opt assoc_bindings (target, aname)
+            with
+            | Some [ bound ] ->
+                subst_ty ~span ~self_name:(Some target)
+                  ~self_ty:(Some (target_ty_of_name target []))
+                  ~assoc:[] (fuel - 1) bound
+            | Some _ ->
+                err span
+                  (Printf.sprintf
+                     "associated type %s::%s is ambiguous in \\
+                      the slabob subset (several traits bind \\
+                      it differently for %s; qualify by using \\
+                      the concrete type)"
+                     target aname target)
+            | None ->
+                if
+                  Hashtbl.mem structs target
+                  || Hashtbl.mem enums target
+                  || slabob_prim_of_name target <> None
+                then
+                  err span
+                    (Printf.sprintf
+                       "associated type %s::%s is not bound in \\
+                        this program in the slabob subset (no \\
+                        impl binds [type %s = T;] for %s)"
+                       target aname aname target)
+                else ty)
+      | Ty_var _ | Prim _ | Raw_ptr | Struct_ty _ | Enum_ty _
+      | Map_ty _ | Set_ty _ -> ty
+      | Array_ty (t, n) ->
+          Array_ty
+            (subst_ty ~span ~self_name ~self_ty ~assoc fuel t, n)
+      | Vec_ty t ->
+          Vec_ty (subst_ty ~span ~self_name ~self_ty ~assoc fuel t)
+      | Slice_ty t ->
+          Slice_ty
+            (subst_ty ~span ~self_name ~self_ty ~assoc fuel t)
+      | Ref_ty t ->
+          Ref_ty (subst_ty ~span ~self_name ~self_ty ~assoc fuel t)
+      | Mut_ref_ty t ->
+          Mut_ref_ty
+            (subst_ty ~span ~self_name ~self_ty ~assoc fuel t)
+      | Box_ty t ->
+          Box_ty (subst_ty ~span ~self_name ~self_ty ~assoc fuel t)
+      | Refcell_ty t ->
+          Refcell_ty
+            (subst_ty ~span ~self_name ~self_ty ~assoc fuel t)
+      | Iter_ty t ->
+          Iter_ty
+            (subst_ty ~span ~self_name ~self_ty ~assoc fuel t)
+      | Future_ty t ->
+          Future_ty
+            (subst_ty ~span ~self_name ~self_ty ~assoc fuel t)
+      | Task_ty t ->
+          Task_ty
+            (subst_ty ~span ~self_name ~self_ty ~assoc fuel t)
+      | Rc_ty (k, t) ->
+          Rc_ty
+            (k, subst_ty ~span ~self_name ~self_ty ~assoc fuel t)
+      | Generic_ty (name, args) ->
+          Generic_ty
+            ( name,
+              List.map
+                (subst_ty ~span ~self_name ~self_ty ~assoc fuel)
+                args )
+      | Closure_ty (ps, r) ->
+          Closure_ty
+            ( List.map
+                (subst_ty ~span ~self_name ~self_ty ~assoc fuel)
+                ps,
+              subst_ty ~span ~self_name ~self_ty ~assoc fuel r )
+    in
+    let subst ~span ~self_name ~self_ty ~assoc ty =
+      subst_ty ~span ~self_name ~self_ty ~assoc 16 ty
+    in
+    let rec expr ~self_name ~self_ty ~assoc (e : expr) : expr =
+      let mk edesc = { edesc; espan = e.espan } in
+      let go = expr ~self_name ~self_ty ~assoc in
+      let self_target () =
+        match self_name with
+        | Some n -> n
+        | None ->
+            err e.espan
+              "Self outside a trait/impl is not in the slabob \\
+               subset"
+      in
+      match e.edesc with
+      | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _
+      | Ident _ | None_ctor -> e
+      | Call (name, args) ->
+          mk
+            (Call
+               ( (if name = "Self" then self_target () else name),
+                 List.map go args ))
+      | Binary (op, a, b) -> mk (Binary (op, go a, go b))
+      | Unary (op, a) -> mk (Unary (op, go a))
+      | If_expr (c, t, el) ->
+          mk
+            (If_expr
+               ( go c,
+                 block ~self_name ~self_ty ~assoc t,
+                 Option.map (block ~self_name ~self_ty ~assoc) el ))
+      | Array_lit elems -> mk (Array_lit (List.map go elems))
+      | Array_repeat (v, n) -> mk (Array_repeat (go v, n))
+      | Index (t, i) -> mk (Index (go t, go i))
+      | Struct_lit (name, fields, update) ->
+          mk
+            (Struct_lit
+               ( (if name = "Self" then self_target () else name),
+                 List.map (fun (f, v) -> (f, go v)) fields,
+                 Option.map go update ))
+      | Enum_lit (name, vn, fields) ->
+          mk
+            (Enum_lit
+               ( (if name = "Self" then self_target () else name),
+                 vn,
+                 List.map (fun (f, v) -> (f, go v)) fields ))
+      | Field (b, f) -> mk (Field (go b, f))
+      | Method_call (recv, mn, args) ->
+          mk (Method_call (go recv, mn, List.map go args))
+      | Assoc_call (tn, mn, args) ->
+          if tn = "Self" then begin
+            let target = self_target () in
+            match Hashtbl.find_opt enums target with
+            | Some ed
+              when List.exists
+                     (fun v -> v.vname = mn)
+                     ed.evariants ->
+                mk
+                  (Enum_lit
+                     ( target, mn,
+                       List.mapi
+                         (fun i a -> (string_of_int i, go a))
+                         args ))
+            | _ -> mk (Assoc_call (target, mn, List.map go args))
+          end else
+            mk (Assoc_call (tn, mn, List.map go args))
+      | Match_expr (scrut, arms) ->
+          mk
+            (Match_expr
+               ( go scrut,
+                 List.map
+                   (fun arm ->
+                      let pat =
+                        match arm.pat.pdesc with
+                        | PGenericEnum (en, targs, vn, binds) ->
+                            { arm.pat with
+                              pdesc =
+                                PGenericEnum
+                                  ( en,
+                                    List.map
+                                      (subst ~span:e.espan
+                                         ~self_name ~self_ty ~assoc)
+                                      targs,
+                                    vn, binds ) }
+                        | _ -> arm.pat
+                      in
+                      { pat;
+                        guard = Option.map go arm.guard;
+                        body =
+                          block ~self_name ~self_ty ~assoc arm.body })
+                   arms ))
+      | Switch_expr (scrut, cases) ->
+          mk
+            (Switch_expr
+               ( go scrut,
+                 List.map
+                   (fun c ->
+                      { c with
+                        sbody =
+                          block ~self_name ~self_ty ~assoc c.sbody })
+                   cases ))
+      | Cast (a, ty) ->
+          mk
+            (Cast
+               ( go a,
+                 subst ~span:e.espan ~self_name ~self_ty ~assoc ty ))
+      | Ref a -> mk (Ref (go a))
+      | Ref_mut a -> mk (Ref_mut (go a))
+      | Borrow a -> mk (Borrow (go a))
+      | Deref a -> mk (Deref (go a))
+      | Try a -> mk (Try (go a))
+      | Closure (ps, body) ->
+          mk
+            (Closure
+               ( List.map
+                   (fun p ->
+                      { p with
+                        cpty =
+                          Option.map
+                            (subst ~span:e.espan ~self_name
+                               ~self_ty ~assoc)
+                            p.cpty })
+                   ps,
+                 go body ))
+      | Apply (callee, args) ->
+          mk (Apply (go callee, List.map go args))
+      | Generic_call (name, targs, args) ->
+          mk
+            (Generic_call
+               ( name,
+                 List.map
+                   (subst ~span:e.espan ~self_name ~self_ty ~assoc)
+                   targs,
+                 List.map go args ))
+      | Generic_struct_lit (name, targs, fields, update) ->
+          mk
+            (Generic_struct_lit
+               ( name,
+                 List.map
+                   (subst ~span:e.espan ~self_name ~self_ty ~assoc)
+                   targs,
+                 List.map (fun (f, v) -> (f, go v)) fields,
+                 Option.map go update ))
+      | Generic_enum_lit (en, targs, vn, fields) ->
+          mk
+            (Generic_enum_lit
+               ( en,
+                 List.map
+                   (subst ~span:e.espan ~self_name ~self_ty ~assoc)
+                   targs,
+                 vn,
+                 List.map (fun (f, v) -> (f, go v)) fields ))
+      | Opt_chain (recv, ph, template) ->
+          mk (Opt_chain (go recv, ph, go template))
+      | Unsafe_expr b ->
+          mk (Unsafe_expr (block ~self_name ~self_ty ~assoc b))
+      | Go_spawn (supervised, call) ->
+          mk (Go_spawn (supervised, go call))
+      | Nullish (a, b) -> mk (Nullish (go a, go b))
+      | Await a -> mk (Await (go a))
+      | Some_ctor v -> mk (Some_ctor (go v))
+      | Ok_ctor v -> mk (Ok_ctor (go v))
+      | Err_ctor v -> mk (Err_ctor (go v))
+    and stmt ~self_name ~self_ty ~assoc (s : stmt) : stmt =
+      let mk sdesc = { sdesc; sspan = s.sspan } in
+      let go = expr ~self_name ~self_ty ~assoc in
+      let gob = block ~self_name ~self_ty ~assoc in
+      match s.sdesc with
+      | Let (n, ty, v) ->
+          mk
+            (Let
+               ( n,
+                 Option.map
+                   (subst ~span:s.sspan ~self_name ~self_ty ~assoc)
+                   ty,
+                 go v ))
+      | Let_const (n, ty, v) ->
+          mk
+            (Let_const
+               ( n,
+                 Option.map
+                   (subst ~span:s.sspan ~self_name ~self_ty ~assoc)
+                   ty,
+                 go v ))
+      | Place_assign (place, op, v) ->
+          mk (Place_assign (go place, op, go v))
+      | Nullish_assign (place, v) ->
+          mk (Nullish_assign (go place, go v))
+      | Return v -> mk (Return (Option.map go v))
+      | Expr_stmt e -> mk (Expr_stmt (go e))
+      | Block_stmt b -> mk (Block_stmt (gob b))
+      | Arena_block b -> mk (Arena_block (gob b))
+      | While (c, b) -> mk (While (go c, gob b))
+      | For (n, lo, hi, b) -> mk (For (n, go lo, go hi, gob b))
+      | For_keys (n, recv, b) -> mk (For_keys (n, go recv, gob b))
+      | Break | Continue | Handle_fails _ | Using_stmt _ -> s
+      | Defer e -> mk (Defer (go e))
+      | Select_stmt arms ->
+          mk
+            (Select_stmt
+               (List.map
+                  (fun arm ->
+                     let skind =
+                       match arm.skind with
+                       | Sel_recv (ch, names) ->
+                           Sel_recv (go ch, names)
+                       | Sel_send (ch, v) -> Sel_send (go ch, go v)
+                       | Sel_default -> Sel_default
+                       | Sel_timeout e -> Sel_timeout (go e)
+                     in
+                     { skind; selbody = gob arm.selbody })
+                  arms))
+    and block ~self_name ~self_ty ~assoc (b : block) : block =
+      { stmts = List.map (stmt ~self_name ~self_ty ~assoc) b.stmts;
+        tail =
+          Option.map (expr ~self_name ~self_ty ~assoc) b.tail }
+    in
+    let func ~self_name ~self_ty ~assoc (f : func_decl) =
+      { f with
+        params =
+          List.map
+            (fun (p : param) ->
+               { p with
+                 pty =
+                   subst ~span:f.fspan ~self_name ~self_ty ~assoc
+                     p.pty })
+            f.params;
+        ret_ty =
+          subst ~span:f.fspan ~self_name ~self_ty ~assoc f.ret_ty;
+        body = block ~self_name ~self_ty ~assoc f.body }
+    in
+    let decls =
+      List.map
+        (fun d ->
+           if not (decl_needs d) then d
+           else
+             match d with
+             | Func f ->
+                 Func
+                   (func ~self_name:None ~self_ty:None ~assoc:[] f)
+             | Test t ->
+                 Test
+                   { t with
+                     tbody =
+                       block ~self_name:None ~self_ty:None
+                         ~assoc:[] t.tbody }
+             | Struct sd ->
+                 Struct
+                   { sd with
+                     sfields =
+                       List.map
+                         (fun (n, ty) ->
+                            ( n,
+                              subst ~span:sd.sspan ~self_name:None
+                                ~self_ty:None ~assoc:[] ty ))
+                         sd.sfields }
+             | Enum ed ->
+                 Enum
+                   { ed with
+                     evariants =
+                       List.map
+                         (fun v ->
+                            { v with
+                              vfields =
+                                List.map
+                                  (fun (n, ty) ->
+                                     ( n,
+                                       subst ~span:v.vspan
+                                         ~self_name:None
+                                         ~self_ty:None ~assoc:[] ty ))
+                                  v.vfields })
+                         ed.evariants }
+             | Const c ->
+                 Const
+                   { c with
+                     cty =
+                       subst ~span:c.cspan ~self_name:None
+                         ~self_ty:None ~assoc:[] c.cty;
+                     cvalue =
+                       expr ~self_name:None ~self_ty:None ~assoc:[]
+                         c.cvalue }
+             | Macro m ->
+                 Macro
+                   { m with
+                     mparams =
+                       List.map
+                         (fun p ->
+                            { p with
+                              mpty =
+                                Option.map
+                                  (subst ~span:p.mpspan
+                                     ~self_name:None ~self_ty:None
+                                     ~assoc:[])
+                                  p.mpty })
+                         m.mparams }
+             | Impl im when is_trait_marker im.itype ->
+                 (* Trait signature: [Self] stays abstract;
+                    associated markers are registered above and
+                    stripped here. *)
+                 Impl
+                   { im with
+                     imethods =
+                       List.filter
+                         (fun ((m : func_decl), _) ->
+                            assoc_kind m.fname = None)
+                         im.imethods }
+             | Impl im ->
+                 let self_name = Some im.itype in
+                 let self_ty = Some (impl_self_ty im) in
+                 let tname = trait_of_impl im in
+                 let local_assoc =
+                   List.filter_map
+                     (fun ((m : func_decl), _) ->
+                        match assoc_kind m.fname with
+                        | Some (`Type, aname) -> (
+                            match m.ret_ty with
+                            | Prim Sa_types.Void -> None
+                            | bound -> Some (aname, bound))
+                        | _ -> None)
+                     im.imethods
+                 in
+                 let assoc =
+                   local_assoc
+                   @ (match tname with
+                      | None -> []
+                      | Some t ->
+                          Hashtbl.fold
+                            (fun (tt, aname) bound acc ->
+                               if
+                                 tt = t
+                                 && not
+                                      (List.mem_assoc aname
+                                         local_assoc)
+                               then (aname, bound) :: acc
+                               else acc)
+                            trait_assoc_defaults [])
+                 in
+                 let prim_target =
+                   slabob_prim_of_name im.itype <> None
+                   && not (Hashtbl.mem structs im.itype)
+                   && not (Hashtbl.mem enums im.itype)
+                 in
+                 let provided_consts =
+                   List.filter_map
+                     (fun ((m : func_decl), _) ->
+                        match assoc_kind m.fname with
+                        | Some (`Const, aname) -> Some aname
+                        | _ -> None)
+                     im.imethods
+                 in
+                 let inherited_consts =
+                   match tname with
+                   | None -> []
+                   | Some t ->
+                       Hashtbl.fold
+                         (fun (tt, aname) (m : func_decl) acc ->
+                            if
+                              tt = t
+                              && not
+                                   (List.mem aname provided_consts)
+                            then
+                              ( func ~self_name ~self_ty ~assoc
+                                  { m with fname = aname },
+                                No_self )
+                              :: acc
+                            else acc)
+                         trait_const_defaults []
+                 in
+                 let methods =
+                   List.filter_map
+                     (fun ((m : func_decl), has_self) ->
+                        match assoc_kind m.fname with
+                        | Some (`Type, _) -> None
+                        | Some (`Const, aname) ->
+                            Some
+                              ( func ~self_name ~self_ty ~assoc
+                                  { m with fname = aname },
+                                No_self )
+                        | None ->
+                            let has_self =
+                              if prim_target then
+                                match has_self with
+                                | Self_ref ->
+                                    (* [&self] on a primitive is
+                                       read-only with no interior
+                                       to alias: a copy receiver
+                                       is observationally the
+                                       same in this subset. *)
+                                    Self_copy
+                                | Self_mut ->
+                                    err m.fspan
+                                      "&mut self receiver on a \\
+                                       primitive impl target is \\
+                                       not in the slabob subset \\
+                                       yet (slabob P0-D recorded \\
+                                       blocker: no receiver \\
+                                       place write-back for \\
+                                       primitive receivers; \\
+                                       &mut returns stay \\
+                                       frozen)"
+                                | other -> other
+                              else has_self
+                            in
+                            Some
+                              ( func ~self_name ~self_ty ~assoc m,
+                                has_self ))
+                     im.imethods
+                 in
+                 Impl
+                   { im with imethods = methods @ inherited_consts }
+             | (Import _ | Using _ | Sublanguage_reg _ | Shader _
+               | Check_hook _) as d -> d)
+        prog.decls
+    in
+    { decls }
+  end
+
 (* Slabob P0-B: tuple-struct construction.  The parser
    cannot tell [Real(1.5)] (a tuple-struct constructor) from
    a function call — the declaration may live in another
@@ -26327,6 +27939,7 @@ let resolved_imports =
    blocker (its type arguments cannot be inferred here);
    arity mismatches are loud too. *)
 let rewrite_tuple_struct_ctors (prog : program) : program =
+  let prog = slabob_self_assoc_rewrite prog in
   let is_numeric_name n =
     n <> ""
     && (let rec go i =
@@ -26737,6 +28350,9 @@ let lower_program (prog : program) : string =
            let self_ty =
              if Hashtbl.mem structs im.itype then Struct_ty im.itype
              else if Hashtbl.mem enums im.itype then Enum_ty im.itype
+             else if slabob_prim_of_name im.itype <> None then
+               (* Slabob P0-D: primitive impl target *)
+               Prim (Option.get (slabob_prim_of_name im.itype))
              else
                err im.ispan
                  (Printf.sprintf

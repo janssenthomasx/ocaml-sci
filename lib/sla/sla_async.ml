@@ -1422,9 +1422,46 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                       (Generic_ty ("Option", [ Rc_ty (Rc, elem) ]))
                 | (VOther (Rc_ty _), ("strong_count" | "weak_count")) ->
                     VScalar (Prim Sa_types.I32)
-                | (VOther (Struct_ty tname), _)
-                | (VOther (Enum_ty tname), _) -> (
-                    match Hashtbl.find_opt ctx.methods (tname, mname) with
+                | (VOther (Struct_ty _), _)
+                | (VOther (Enum_ty _), _)
+                | (VScalar (Prim _), _) -> (
+                    (* Slabob P0-D: trait-renamed impl methods
+                       ([__bt_dyn_<Trait>_<m>]) and primitive
+                       receivers classify by the impl return
+                       type, so chained concrete trait calls
+                       ([a.plus(b).up()], [x.f64_in()]) keep
+                       their receiver type. *)
+                    let tname =
+                      match rv with
+                      | VOther (Struct_ty n) | VOther (Enum_ty n) ->
+                          n
+                      | VScalar (Prim t) ->
+                          Sa_types.prim_type_name t
+                      | _ -> ""
+                    in
+                    let info =
+                      match
+                        Hashtbl.find_opt ctx.methods (tname, mname)
+                      with
+                      | Some _ as hit -> hit
+                      | None ->
+                          Hashtbl.fold
+                            (fun (tt, m) v acc ->
+                               if
+                                 tt = tname
+                                 && String.length m
+                                    > String.length mname + 9
+                                 && String.sub m 0 9 = "__bt_dyn_"
+                                 && String.sub m
+                                      (String.length m
+                                       - String.length mname - 1)
+                                      (String.length mname + 1)
+                                    = "_" ^ mname
+                               then Some v
+                               else acc)
+                            ctx.methods None
+                    in
+                    match info with
                     | Some { async_ret = Some elem; _ } -> VFut elem
                     | Some info -> info.sync_ret
                     | None -> VOther i64_ty)
@@ -1434,10 +1471,35 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                  value (including [self] inside another trait
                  method) resolves to the renamed impl method. *)
               let mname =
-                match rv with
-                | VOther (Struct_ty tname)
+                (* Slabob P0-D: primitive and enum concrete
+                   receivers rename the same way ([x.f64()] on
+                   a [u8] with [impl ToF64 for u8]). *)
+                let concrete_tname =
+                  match rv with
+                  | VOther (Struct_ty tname)
+                  | VOther (Enum_ty tname) -> Some tname
+                  | VScalar (Prim t) ->
+                      Some (Sa_types.prim_type_name t)
+                  | _ -> None
+                in
+                match concrete_tname with
+                | Some tname
                   when not (Hashtbl.mem ctx.methods (tname, mname)) ->
-                    let found =
+                    (* Slabob P0-D: rename only a unique trait
+                       candidate (canonical primitive name
+                       first, then its [usize]/[isize] alias);
+                       several candidates stay unrenamed so
+                       lowering reports the ambiguity loudly. *)
+                    let tnames =
+                      tname
+                      :: (match tname with
+                          | "u64" -> [ "usize" ]
+                          | "i64" -> [ "isize"; "int" ]
+                          | "f64" -> [ "float" ]
+                          | "i1" -> [ "bool" ]
+                          | _ -> [])
+                    in
+                    let found_for tname =
                       Hashtbl.fold
                         (fun (t, m) _ acc ->
                            if
@@ -1449,11 +1511,19 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                                 = "_" ^ mname
                              && String.length m > 9
                              && String.sub m 0 9 = "__bt_dyn_"
-                           then Some m
+                           then m :: acc
                            else acc)
-                        ctx.methods None
+                        ctx.methods []
                     in
-                    (match found with Some m -> m | None -> mname)
+                    let rec pick = function
+                      | [] -> mname
+                      | t :: rest -> (
+                          match found_for t with
+                          | [ m ] -> m
+                          | [] -> pick rest
+                          | _ -> mname)
+                    in
+                    pick tnames
                 | _ -> mname
               in
               ( pre @ pre2,
@@ -5633,7 +5703,26 @@ let transform_program (prog : program) : program =
       end else
         let env =
           (if has_self <> No_self then
-             [ { bname = "self"; bvty = VOther (Struct_ty itype);
+             [ { bname = "self";
+                 bvty =
+                   (* Slabob P0-D: primitive impl target
+                      ([impl ToF64 for u8]): [self] is the
+                      scalar value, so [self.f64_in()] /
+                      [self.checked_add(..)] classify as
+                      primitive method calls. *)
+                   (match itype with
+                    | "i1" -> VScalar (Prim Sa_types.I1)
+                    | "i8" -> VScalar (Prim Sa_types.I8)
+                    | "i16" -> VScalar (Prim Sa_types.I16)
+                    | "i32" -> VScalar (Prim Sa_types.I32)
+                    | "i64" | "isize" | "int" -> VScalar (Prim Sa_types.I64)
+                    | "u8" -> VScalar (Prim Sa_types.U8)
+                    | "u16" -> VScalar (Prim Sa_types.U16)
+                    | "u32" -> VScalar (Prim Sa_types.U32)
+                    | "u64" | "usize" -> VScalar (Prim Sa_types.U64)
+                    | "f32" -> VScalar (Prim Sa_types.F32)
+                    | "f64" | "float" -> VScalar (Prim Sa_types.F64)
+                    | _ -> VOther (Struct_ty itype));
                  bloc = LPlain } ]
            else [])
           @ sync_env_of_params m.params

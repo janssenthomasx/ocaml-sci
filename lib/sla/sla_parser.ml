@@ -170,6 +170,18 @@ let prim_of_name = function
   | "ptr" | "string" | "String" | "str" -> Some Sa_types.Ptr
   | _ -> None
 
+(* A path [a::b::Name] (trait position in a qualified
+   associated type): only the last segment names the trait
+   in this frontend (modules are spliced flat).  The impl
+   head parser has its own copy ([parse_trait_path] below);
+   this one sits before [parse_ty] for [<T as Trait>::Assoc]. *)
+let parse_trait_path_fwd st =
+  let name = ref (expect_ident st "a trait name") in
+  while accept_sym st Sla_lexer.Double_colon do
+    name := expect_ident st "a trait path segment"
+  done;
+  !name
+
 (* Array length: a plain decimal literal (underscores allowed).
    The cap keeps whole-array copy unrolling bounded; referee
    fixed arrays in the corpus are far below it. *)
@@ -259,6 +271,52 @@ and parse_ty_primary ?(sugar_ok = true) st =
              "typed raw pointers to non-struct types (*T; \
               only *<declared struct/enum> / ptr is in the \
               face8 subset)")
+  | Sla_lexer.Ident "Self" ->
+      (* slabob P0-D: [Self] and [Self::Assoc] in trait/impl
+         signatures and bodies.  Encoded as [Ty_var]s; the
+         lowering pre-rewrite substitutes the impl target
+         (and its associated-type bindings) before async/mono,
+         so no later pass sees them except a trait signature,
+         where [Self] stays abstract (dyn dispatch over a
+         [Self]-returning trait is object-unsafe and stays
+         loud downstream). *)
+      advance st;
+      if accept_sym st Sla_lexer.Double_colon then
+        Ty_var
+          ("Self::" ^ expect_ident st "an associated type name")
+      else Ty_var "Self"
+  | Sla_lexer.Symbol Sla_lexer.Less_than ->
+      (* slabob P0-D: qualified associated projection
+         [<Self as Trait>::Output] / [<Real as Add>::Output]
+         (minimal subset: the trait qualifier is recorded
+         nowhere, resolution is by target + associated name
+         in the lowering pre-rewrite, ambiguity is loud). *)
+      advance st;
+      let target =
+        match kind st with
+        | Sla_lexer.Ident name ->
+            advance st; name
+        | _ ->
+            err st
+              "expected a type name in a qualified associated \
+               type (<T as Trait>::Assoc)"
+      in
+      if accept_sym st Sla_lexer.Less_than then begin
+        ignore (parse_ty_args ~sugar_ok st);
+        expect_gt st "qualified associated type arguments"
+      end;
+      expect_kw st "as";
+      ignore (parse_trait_path_fwd st);
+      if accept_sym st Sla_lexer.Less_than then begin
+        ignore (parse_ty_args ~sugar_ok st);
+        expect_gt st "qualified associated trait arguments"
+      end;
+      expect_gt st "qualified associated type";
+      expect_sym st Sla_lexer.Double_colon
+        "'::' in a qualified associated type";
+      Ty_var
+        (target ^ "::"
+         ^ expect_ident st "an associated type name")
   | Sla_lexer.Ident ("Box" as name)
     when not (Hashtbl.mem st.struct_names name) ->
       (* Builtin [Box<T>] (unit 21 S2a2); a user-declared
@@ -493,6 +551,29 @@ and parse_ty_primary ?(sugar_ok = true) st =
               sla unit 8 subset (write Vec<T>)")
   | Sla_lexer.Ident name ->
       advance st;
+      (* slabob P0-D: associated projection [Real::Output] /
+         [T::Output] / [u8::Output] (minimal subset, encoded
+         like [Self::Output] and resolved by target +
+         associated name in the lowering pre-rewrite; a
+         generic [T::Output] stays a loud unbound projection
+         in monomorphization).  Module paths ([std::fmt])
+         keep the historic undeclared-type error below. *)
+      if
+        (match kind st with
+         | Sla_lexer.Symbol Sla_lexer.Double_colon -> true
+         | _ -> false)
+        && (List.mem name st.tparams
+            || Hashtbl.mem st.struct_names name
+            || Hashtbl.mem st.enum_names name
+            || prim_of_name name <> None)
+      then begin
+        advance st;
+        Ty_var
+          ((match prim_of_name name with
+            | Some t -> Sa_types.prim_type_name t
+            | None -> name)
+           ^ "::" ^ expect_ident st "an associated type name")
+      end else
       (match prim_of_name name with
        | Some _ when name = "ptr" -> Raw_ptr
        | Some t -> Prim t
@@ -1562,13 +1643,30 @@ and parse_primary st =
                    member ^ "@" ^ ty_mangle ty
                | _ -> member
              in
-             expect_sym st Sla_lexer.L_paren
-               "'(' after Type::name (associated function call)";
-             let args = parse_args st in
-             expect_sym st Sla_lexer.R_paren "')'";
-             { edesc = Assoc_call (name, member, args); espan = sp }
+             (match kind st with
+              | Sla_lexer.Symbol Sla_lexer.L_paren ->
+                  advance st;
+                  let args = parse_args st in
+                  expect_sym st Sla_lexer.R_paren "')'";
+                  { edesc = Assoc_call (name, member, args);
+                    espan = sp }
+              | _
+                when String.length member > 0
+                     && member.[0] >= 'A' && member.[0] <= 'Z' ->
+                  (* slabob P0-D: associated const ([u32::MAX],
+                     [Real::ZERO], [Self::ZERO]) as a no-argument
+                     associated call; primitive consts resolve in
+                     mono/lowering, impl consts are renamed to
+                     the plain name by the pre-rewrite. *)
+                  { edesc = Assoc_call (name, member, []);
+                    espan = sp }
+              | _ ->
+                  err st
+                    "expected '(' after Type::name (associated \
+                     function call)")
            end
-       | Sla_lexer.Symbol Sla_lexer.L_brace when Hashtbl.mem st.struct_names name ->
+       | Sla_lexer.Symbol Sla_lexer.L_brace
+         when Hashtbl.mem st.struct_names name || name = "Self" ->
            advance st;
            let (fields, update) = parse_field_inits st ~allow_update:true in
            { edesc = Struct_lit (name, fields, update); espan = sp }
@@ -3500,20 +3598,77 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
      va_name = None; fcaps; ffails; is_async;
        fspan = sp }, has_self)
 
-(* slabob P0-B: associated items inside a trait/impl body
-   ([type Output = Real;], [type Item;]) are consumed and
-   recorded nowhere: associated types are not modelled yet,
-   so using one in a signature stays a loud undeclared-type
-   error at that site.  Returns true when one was consumed. *)
-let accept_assoc_type st =
+(* slabob P0-D: associated items inside a trait/impl body.
+   [type Output = Real;] / [type Item;] and
+   [const ZERO: Real = Real(0.0);] / [const MAX: u32;] are
+   recorded as marker methods ([__slabob_assoc_<Name>] with
+   the bound type as [ret_ty], [__slabob_assoc_const_<Name>]
+   with the value as the body tail); the lowering
+   pre-rewrite registers them, substitutes [Self] /
+   [Self::Assoc] in the impl, renames an impl associated
+   const to its plain name (so [Real::ZERO] dispatches as a
+   no-receiver associated call) and strips every marker, so
+   async/mono/lowering never see one.  A trait associated
+   type without a default and an impl that omits it stay
+   accepted until [Self::Assoc] is actually used, matching
+   the P0-B accept surface; using it unresolved is loud. *)
+let assoc_marker st fname ret_ty body =
+  ( { fname; ftparams = []; params = []; ret_ty;
+      ret_borrow_origin = None; body; fpub = false;
+      is_extern = false; is_proto = false; fno_mangle = false;
+      is_variadic = false; va_name = None; fcaps = None;
+      ffails = None; is_async = false; fspan = span st },
+    No_self )
+
+let accept_assoc_item st =
+  let tok_at k =
+    st.toks.(min (st.pos + k) (Array.length st.toks - 1)).Sla_lexer.kind
+  in
   if accept_kw st "type" then begin
-    ignore (expect_ident st "an associated type name");
+    let name = expect_ident st "an associated type name" in
     ignore (parse_tparams st);
-    if accept_sym st Sla_lexer.Equal then
-      ignore (parse_ty st);
+    (* bounds ([type Item: Clone + Send;]) are consumed;
+       bound checking is not modelled in this subset *)
+    if accept_sym st Sla_lexer.Colon then begin
+      let rec bounds () =
+        ignore (accept_lifetime st);
+        ignore (parse_trait_path_fwd st);
+        if accept_sym st Sla_lexer.Less_than then begin
+          ignore (parse_ty_args st);
+          expect_gt st "associated type bound arguments"
+        end;
+        if accept_sym st Sla_lexer.Plus then bounds ()
+      in
+      bounds ()
+    end;
+    let bound =
+      if accept_sym st Sla_lexer.Equal then parse_ty st
+      else Prim Sa_types.Void
+    in
     expect_sym st Sla_lexer.Semicolon "';' after associated type";
-    true
-  end else false
+    Some
+      (assoc_marker st ("__slabob_assoc_" ^ name) bound
+         { stmts = []; tail = None })
+  end else if
+    (match (kind st, tok_at 1) with
+     | Sla_lexer.Keyword "const", _ -> true
+     | Sla_lexer.Keyword "pub", Sla_lexer.Keyword "const" -> true
+     | _ -> false)
+  then begin
+    ignore (accept_kw st "pub");
+    expect_kw st "const";
+    let name = expect_ident st "an associated const name" in
+    expect_sym st Sla_lexer.Colon "':' after associated const name";
+    let cty = parse_ty st in
+    let body =
+      if accept_sym st Sla_lexer.Equal then
+        { stmts = []; tail = Some (parse_expr st) }
+      else { stmts = []; tail = None }
+    in
+    expect_sym st Sla_lexer.Semicolon "';' after associated const";
+    Some
+      (assoc_marker st ("__slabob_assoc_const_" ^ name) cty body)
+  end else None
 
 (* A path [a::b::Name] in trait position: only the last
    segment names the trait in this frontend (modules are
@@ -3609,6 +3764,17 @@ let parse_impl_decl st =
         in
         if name = "Vec" && args <> [] then
           ("__SlabobBuiltin_Vec", args)
+        else if args = [] then
+          (* slabob P0-D: primitive impl target ([impl ToF64
+             for u8], [impl usize { ... }]).  The spelling is
+             kept as the method-table key: bob impls the same
+             trait for both [usize] and [u64], which are one
+             primitive here, and dispatch prefers the
+             canonical-name impl when both exist.
+             [ptr]/[string]/[str]/[void] targets stay loud
+             downstream (string receivers have their own
+             method surface). *)
+          (name, args)
         else (name, args)
     | _ ->
         err st
@@ -3662,8 +3828,11 @@ let parse_impl_decl st =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
     | _ ->
-        if accept_assoc_type st then loop ()
-        else begin
+        (match accept_assoc_item st with
+         | Some marker ->
+             methods := marker :: !methods;
+             loop ()
+         | None ->
           let (m, has_self) =
             parse_method ~trait_ctx:(trait_name <> None) st
           in
@@ -3679,8 +3848,7 @@ let parse_impl_decl st =
           in
           methods := (m, has_self) :: !methods;
           ignore (accept_sym st Sla_lexer.Semicolon);
-          loop ()
-        end
+          loop ())
   in
   loop ();
   st.tparams <- saved_tparams;
@@ -3742,16 +3910,18 @@ let parse_trait_decl st =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
     | _ ->
-        if accept_assoc_type st then loop ()
-        else begin
+        (match accept_assoc_item st with
+         | Some marker ->
+             methods := marker :: !methods;
+             loop ()
+         | None ->
           let (m, has_self) =
             parse_method ~trait_ctx:true ~proto_ok:true st
           in
           methods :=
             ({ m with ftparams = tparams }, has_self) :: !methods;
           ignore (accept_sym st Sla_lexer.Semicolon);
-          loop ()
-        end
+          loop ())
   in
   loop ();
   st.tparams <- saved_tparams;
