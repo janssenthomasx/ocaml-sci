@@ -9121,6 +9121,31 @@ let test_face4_go_chan () =
     "supervised trap readback"
 
 
+
+let test_slabob_rattle () =
+  expect_run "slabob let mut mutable exit42"
+    "fn main() -> i32 { let mut a = 41; a = a + 1; return a; }"
+    42;
+  expect_run "slabob const local readable exit42"
+    "fn main() -> i32 { const b = 42; return b; }"
+    42;
+  expect_sla_error "slabob const local assign rejected"
+    "fn main() -> i32 { const b = 1; b = 2; return b; }"
+    "cannot assign to immutable binding 'b'";
+  expect_run "slabob rattle_compat let mut exit42"
+    "@rattle_compat; fn main() -> i32 { let mut a = 41; a = a + 1; let b = a; return b; }"
+    42;
+  expect_sla_error "slabob rattle_compat let assign rejected"
+    "@rattle_compat; fn main() -> i32 { let b = 1; b = 2; return b; }"
+    "cannot assign to immutable binding 'b'";
+  expect_run "slabob attributes inline derive-drop exit42"
+    "#[inline(never)] fn f(x: i32) -> i32 { return x + 1; } #[derive(Drop, Clone)] struct P { v: i32 } #[unconfined] #[total] #[cold] fn main() -> i32 { return f(41); }"
+    42;
+  expect_sla_error "slabob unknown attribute rejected"
+    "#[frobnicate] fn main() -> i32 { return 42; }"
+    "unknown attribute #[frobnicate]"
+
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -9169,5 +9194,6 @@ let () =
       test_face3_ownership ();
       test_face6_stdlib ();
       test_face4_go_chan ();
+      test_slabob_rattle ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1

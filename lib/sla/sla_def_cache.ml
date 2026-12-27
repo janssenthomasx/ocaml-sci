@@ -2635,7 +2635,7 @@ let collect_ref_names prog changed_body changed_sig_tys =
     | None -> ()
   and walk_stmt (s : Sla_ast.stmt) =
     match s.Sla_ast.sdesc with
-    | Sla_ast.Let (n, ty, e) ->
+    | Sla_ast.Let (n, ty, e) | Sla_ast.Let_const (n, ty, e) ->
         add n;
         (match ty with Some t -> walk_ty t | None -> ());
         walk_expr e

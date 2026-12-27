@@ -9,7 +9,7 @@ type symbol =
   | L_paren | R_paren | L_brace | R_brace | L_bracket | R_bracket
   | Less_than | Greater_than | Arrow | Fat_arrow | Range
   | Question_mark | Question_question | Question_question_equal
-  | Question_dot | At
+  | Question_dot | At | Hash
 
 type kind =
   | Eof

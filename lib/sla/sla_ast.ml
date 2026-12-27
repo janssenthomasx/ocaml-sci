@@ -365,6 +365,11 @@ and stmt = { sdesc : stmt_desc; sspan : Sla_error.span }
 
 and stmt_desc =
   | Let of string * ty option * expr
+  | Let_const of string * ty option * expr
+      (* immutable local binding (slabob 2026-12-27): [const x = v;]
+         in default mode, plain [let] under [@rattle_compat;].
+         Assignment / &mut borrow of the binding is rejected in
+         lowering; [let mut] is plain [Let] (SLA let is mutable). *)
   | Place_assign of expr * binop option * expr
       (* assignment target place ([Ident], [Field] or [Index]
          chains), optional compound operator, value *)

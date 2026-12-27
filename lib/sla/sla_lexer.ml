@@ -16,7 +16,7 @@ type symbol =
   | L_paren | R_paren | L_brace | R_brace | L_bracket | R_bracket
   | Less_than | Greater_than | Arrow | Fat_arrow | Range
   | Question_mark | Question_question | Question_question_equal
-  | Question_dot | At
+  | Question_dot | At | Hash
 
 type kind =
   | Eof
@@ -60,7 +60,7 @@ let symbol_name = function
   | Question_mark -> "question_mark"
   | Question_question -> "question_question"
   | Question_question_equal -> "question_question_equal"
-  | Question_dot -> "question_dot" | At -> "at"
+  | Question_dot -> "question_dot" | At -> "at" | Hash -> "hash"
 
 let tag_name tok =
   match tok.kind with
@@ -117,7 +117,7 @@ let symbol_lexeme = function
   | Less_than -> "<" | Greater_than -> ">" | Arrow -> "->"
   | Fat_arrow -> "=>" | Range -> ".."
   | Question_mark -> "?" | Question_question -> "??"
-  | Question_question_equal -> "??=" | Question_dot -> "?." | At -> "@"
+  | Question_question_equal -> "??=" | Question_dot -> "?." | At -> "@" | Hash -> "#"
 
 type state = {
   src : string;
@@ -312,6 +312,7 @@ let next st =
       let two s = advance st; sym s in
       (match c with
        | '@' -> sym At
+       | '#' -> sym Hash
        | '?' ->
            if peek_code st = Char.code '?' then begin
              if peek_at_code st 1 = Char.code '='

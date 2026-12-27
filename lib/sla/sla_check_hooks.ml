@@ -64,7 +64,7 @@ let rec walk_block w shadow (b : block) =
 
 and walk_stmt w shadow (s : stmt) : string list =
   match s.sdesc with
-  | Let (name, _, value) ->
+  | Let (name, _, value) | Let_const (name, _, value) ->
       walk_expr w shadow value;
       name :: shadow
   | Place_assign (target, _, value) ->

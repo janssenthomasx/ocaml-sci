@@ -3301,7 +3301,7 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
 and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
   let mk sdesc = { sdesc; sspan = s.sspan } in
   match s.sdesc with
-  | Let (name, ann, value) ->
+  | (Let (name, ann, value) | Let_const (name, ann, value)) as orig ->
       let ann' = Option.map (resolve_ty ctx subst s.sspan) ann in
       let value' = rewrite_expr ctx subst env ~expected:ann' value in
       let ty =
@@ -3312,7 +3312,11 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
              | Some t -> t
              | None -> Prim Sa_types.I32)
       in
-      (mk (Let (name, ann', value')), (name, ty) :: env)
+      (mk
+         (match orig with
+          | Let_const _ -> Let_const (name, ann', value')
+          | _ -> Let (name, ann', value')),
+       (name, ty) :: env)
   | Place_assign (place, compound, value) ->
       let place' = rewrite_expr ctx subst env ~expected:None place in
       let pty = infer_ty ctx subst env place' in

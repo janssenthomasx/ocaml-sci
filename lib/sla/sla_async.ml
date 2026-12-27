@@ -2847,7 +2847,7 @@ and rw_stmts_plain ctx mode env stmts : stmt list * binding list =
     | (s : stmt) :: rest ->
         let span = s.sspan in
         (match s.sdesc with
-         | Let (name, ann, init) ->
+         | Let (name, ann, init) | Let_const (name, ann, init) ->
              (* BT dyn construction: [let o: Rc<dyn T> =
                 Rc::new(Concrete { ... })] (Box<dyn T> same,
                 Arc<dyn T> with an Arc outer handle since the
@@ -3482,7 +3482,7 @@ and contains_await_block (b : block) =
 
 and contains_await_stmt (s : stmt) =
   match s.sdesc with
-  | Let (_, _, e) | Expr_stmt e | Defer e -> contains_await e
+  | Let (_, _, e) | Let_const (_, _, e) | Expr_stmt e | Defer e -> contains_await e
   | Place_assign (p, _, v) -> contains_await p || contains_await v
   | Nullish_assign (p, v) -> contains_await p || contains_await v
   | Return (Some e) -> contains_await e
@@ -3612,7 +3612,7 @@ let rec hoist_block_awaits ctx (b : block) : block =
 
 and hoist_stmt_awaits ctx (s : stmt) : stmt list =
   match s.sdesc with
-  | Let (name, ann, init) ->
+  | Let (name, ann, init) | Let_const (name, ann, init) ->
       let (pre, init') = hoist_awaits ctx init in
       pre @ [ { s with sdesc = Let (name, ann, init') } ]
   | Place_assign (place, op, value) ->
@@ -3698,7 +3698,7 @@ let idents_of_stmts stmts =
     (match b.tail with Some t -> go_e t | None -> ())
   and go_s (s : stmt) =
     match s.sdesc with
-    | Let (_, _, e) | Expr_stmt e | Defer e -> go_e e
+    | Let (_, _, e) | Let_const (_, _, e) | Expr_stmt e | Defer e -> go_e e
     | Place_assign (p, _, v) -> go_e p; go_e v
     | Nullish_assign (p, v) -> go_e p; go_e v
     | Return (Some e) -> go_e e
@@ -3954,7 +3954,7 @@ let rec compile_seq ast env loop_ctx stmts cont_id : int =
            (* Await statement or plain run. *)
            let await_target =
              match s.sdesc with
-             | Let (name, ann, { edesc = Await inner; _ }) ->
+             | Let (name, ann, { edesc = Await inner; _ }) | Let_const (name, ann, { edesc = Await inner; _ }) ->
                  Some (inner, `Let (name, ann))
              | Place_assign (place, None, { edesc = Await inner; _ }) ->
                  Some (inner, `Assign place)
@@ -4719,7 +4719,7 @@ let uses_async_surface (prog : program) =
     || (match b.tail with Some t -> expr_uses t | None -> false)
   and stmt_uses (s : stmt) =
     match s.sdesc with
-    | Let (_, ann, e) ->
+    | Let (_, ann, e) | Let_const (_, ann, e) ->
         (match ann with Some ty -> ty_uses ty | None -> false)
         || expr_uses e
     | Place_assign (p, _, v) -> expr_uses p || expr_uses v
@@ -4864,7 +4864,7 @@ let bt_generic_async (prog : program) : program =
     and subst_stmt subst (s : stmt) : stmt =
       let sdesc =
         match s.sdesc with
-        | Let (n, ann, e) ->
+        | Let (n, ann, e) | Let_const (n, ann, e) ->
             Let (n, Option.map (subst_ty subst) ann, subst_expr subst e)
         | Place_assign (p, op, v) ->
             Place_assign (subst_expr subst p, op, subst_expr subst v)
@@ -5015,7 +5015,7 @@ let bt_generic_async (prog : program) : program =
           (fun (s : stmt) ->
              let sdesc =
                match s.sdesc with
-               | Let (n, ann, e) ->
+               | Let (n, ann, e) | Let_const (n, ann, e) ->
                    let e' = rw_calls !env e in
                    (match ann with
                     | Some ty -> env := (n, ty) :: !env

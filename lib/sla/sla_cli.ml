@@ -387,7 +387,7 @@ and infer_block_tail ctx env (b : block) : sty =
     List.fold_left
       (fun env stmt ->
          match stmt.sdesc with
-         | Let (name, ty_opt, init) ->
+         | Let (name, ty_opt, init) | Let_const (name, ty_opt, init) ->
              let sty =
                match ty_opt with
                | Some ty -> sty_of_ty ctx ty
@@ -792,7 +792,7 @@ and block_has_escape (b : block) =
     | Return _ | Break | Continue -> true
     | Block_stmt inner -> block_has_escape inner
     | While _ | For _ -> false (* escapes bind to the loop *)
-    | Let (_, _, e) | Expr_stmt e | Place_assign (_, _, e) ->
+    | Let (_, _, e) | Let_const (_, _, e) | Expr_stmt e | Place_assign (_, _, e) ->
         expr_escape e
     | Defer e -> expr_escape e
     | Handle_fails _ -> false
@@ -901,7 +901,7 @@ and js_block ctx env buf indent (b : block) ~tail_return
 and js_stmt ctx env buf indent stmt =
   let pad = String.make (indent * 2) ' ' in
   match stmt.sdesc with
-  | Let (name, ty_opt, init) ->
+  | Let (name, ty_opt, init) | Let_const (name, ty_opt, init) ->
       let sty =
         match ty_opt with
         | Some ty -> sty_of_ty ctx ty
@@ -1475,7 +1475,7 @@ and c_block ctx env buf indent (b : block) =
 and c_stmt ctx env buf indent stmt =
   let pad = String.make (indent * 2) ' ' in
   match stmt.sdesc with
-  | Let (name, ty_opt, init) ->
+  | Let (name, ty_opt, init) | Let_const (name, ty_opt, init) ->
       let sty =
         match ty_opt with
         | Some ty -> sty_of_ty ctx ty
@@ -2303,7 +2303,7 @@ and wasm_call st env name args =
 and wasm_stmt st env stmt =
   let ctx = st.wctx in
   match stmt.sdesc with
-  | Let (name, ty_opt, init) ->
+  | Let (name, ty_opt, init) | Let_const (name, ty_opt, init) ->
       let sty =
         match ty_opt with
         | Some ty -> sty_of_ty ctx ty
@@ -2669,7 +2669,7 @@ let program_uses_print (prog : program) =
     || (match b.tail with Some e -> expr_uses e | None -> false)
   and stmt_uses s =
     match s.sdesc with
-    | Let (_, _, e) | Expr_stmt e | Place_assign (_, _, e) | Defer e ->
+    | Let (_, _, e) | Let_const (_, _, e) | Expr_stmt e | Place_assign (_, _, e) | Defer e ->
         expr_uses e
     | Return (Some e) -> expr_uses e
     | Block_stmt b -> block_uses b

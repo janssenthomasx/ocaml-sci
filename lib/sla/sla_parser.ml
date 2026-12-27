@@ -67,6 +67,9 @@ type state = {
      identity then: no own defers, no emitted copies, no
      snapshots), so output bytes are unchanged *)
   mutable saw_defer : bool;
+  (* slabob: [@rattle_compat;] file switch; plain [let] then
+     parses as immutable [Let_const], [let mut] as [Let] *)
+  mutable rattle_compat : bool;
 }
 
 let cur st = st.toks.(st.pos)
@@ -211,6 +214,10 @@ let rec parse_ty ?(sugar_ok = true) st =
 
 and parse_ty_primary ?(sugar_ok = true) st =
   match kind st with
+  | Sla_lexer.Symbol Sla_lexer.Bang ->
+      (* Rattle/Rust never type [!] (panic stubs): Void *)
+      advance st;
+      Prim Sa_types.Void
   | Sla_lexer.Symbol Sla_lexer.Asterisk ->
       (* face8 typed raw pointer [*S] (referee FFI spelling,
          rosetta115 [*Opaque]): collapses to the untyped
@@ -1612,9 +1619,28 @@ and parse_template st =
 and parse_if st =
   let sp = span st in
   expect_kw st "if";
-  (match kind st with
-   | Sla_lexer.Keyword "let" -> unsupported st "if-let patterns"
-   | _ -> ());
+  if accept_kw st "let" then begin
+    let pat = parse_pattern st in
+    expect_sym st Sla_lexer.Equal "'=' in if-let";
+    let scrut = parse_expr st in
+    let then_block = parse_block st in
+    let else_block =
+      if accept_kw st "else" then
+        match kind st with
+        | Sla_lexer.Keyword "if" ->
+            let nested = parse_if st in
+            { stmts = []; tail = Some nested }
+        | _ -> parse_block st
+      else { stmts = []; tail = None }
+    in
+    { edesc =
+        Match_expr
+          ( scrut,
+            [ { pat; guard = None; body = then_block };
+              { pat = { pdesc = PWildcard; pspan = sp };
+                guard = None; body = else_block } ] );
+      espan = sp }
+  end else
   let cond = parse_expr st in
   let then_block = parse_block st in
   let else_block =
@@ -1866,7 +1892,7 @@ and parse_block st =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
     | Sla_lexer.Eof -> err st "expected '}', found end of file"
-    | Sla_lexer.Keyword "let" ->
+    | Sla_lexer.Keyword ("let" | "const") ->
         stmts := List.rev_append (parse_let st) !stmts; loop ()
     | Sla_lexer.Keyword "return" ->
         stmts := parse_return st :: !stmts; loop ()
@@ -2139,7 +2165,10 @@ and parse_select st =
 
 and parse_let st =
   let sp = span st in
-  expect_kw st "let";
+  let is_const_kw = accept_kw st "const" in
+  if not is_const_kw then expect_kw st "let";
+  let is_mut = (not is_const_kw) && accept_kw st "mut" in
+  let immutable = is_const_kw || (st.rattle_compat && not is_mut) in
   match kind st with
   | Sla_lexer.Symbol Sla_lexer.L_paren ->
       (* face4: [let (a, b) = expr;] destructuring (the
@@ -2170,13 +2199,22 @@ and parse_let st =
       :: List.mapi
            (fun i name ->
               { sdesc =
-                  Let
+                  (if immutable then
+                     Let_const
+                       ( name, None,
+                         { edesc =
+                             Field
+                               ( { edesc = Ident tmp; espan = sp },
+                                 string_of_int i );
+                           espan = sp } )
+                   else
+                     Let
                     ( name, None,
                       { edesc =
                           Field
                             ( { edesc = Ident tmp; espan = sp },
                               string_of_int i );
-                        espan = sp } );
+                        espan = sp } ));
                 sspan = sp })
            names
   | _ ->
@@ -2187,7 +2225,10 @@ and parse_let st =
       expect_sym st Sla_lexer.Equal "'='";
       let value = parse_expr st in
       expect_sym st Sla_lexer.Semicolon "';'";
-      [ { sdesc = Let (name, ann, value); sspan = sp } ]
+      [ { sdesc =
+            (if immutable then Let_const (name, ann, value)
+             else Let (name, ann, value));
+          sspan = sp } ]
 
 and parse_return st =
   let sp = span st in
@@ -2497,6 +2538,24 @@ let parse_func ?(fcaps = None) ?(ffails = None) ?(is_pub = false) ?(fno_mangle =
   in
   let ret_borrow_origin = st.slice_origin in
   st.slice_origin <- None;
+  let rec skip_contracts () =
+    match kind st with
+    | Sla_lexer.Ident ("ensures" | "requires") ->
+        advance st;
+        expect_sym st Sla_lexer.L_brace "'{' after contract clause";
+        let depth = ref 1 in
+        while !depth > 0 do
+          (match kind st with
+           | Sla_lexer.Eof -> err st "unterminated contract clause"
+           | Sla_lexer.Symbol Sla_lexer.L_brace -> incr depth
+           | Sla_lexer.Symbol Sla_lexer.R_brace -> decr depth
+           | _ -> ());
+          advance st
+        done;
+        skip_contracts ()
+    | _ -> ()
+  in
+  skip_contracts ();
   let result =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.L_brace ->
@@ -3289,6 +3348,8 @@ let parse_derive_decl st =
     | "hash" -> Some "Hash"
     | "default" -> Some "Default"
     | "copy" -> Some "Copy"
+    | "drop" -> Some "Drop"
+    | "ord" | "partialord" when st.rattle_compat -> Some "PartialOrd"
     | "ord" | "partialord" ->
         err st
           (Printf.sprintf
@@ -3326,6 +3387,8 @@ let parse_derive_decl st =
              (Sla_lexer.describe (cur st)))
   in
   loop ();
+  (* #[derive(...)] bracket closes before the declaration *)
+  ignore (accept_sym st Sla_lexer.R_bracket);
   if !raw_names = [] then
     err st "@derive() with no derive name is not in the sla unit 21 S4d subset";
   ignore (accept_kw st "pub");
@@ -3335,7 +3398,8 @@ let parse_derive_decl st =
        value), distinct from S4d @derive(Copy)
        validation/synthesis; mixed with other derives it is
        the Copy derive (referee @derive(copy, eq, ...)). *)
-    if !raw_names = [ "copy" ] then [] else !names
+    if !raw_names = [ "copy" ] then []
+    else List.filter (fun n -> n <> "Drop" && n <> "PartialOrd") !names
   in
   match kind st with
   | Sla_lexer.Keyword "struct" -> (
@@ -3774,9 +3838,51 @@ let parse_inline_rest ?(is_pub = false) st : decl list =
             found %s"
            (Sla_lexer.describe (cur st)))
 
-let parse_decl st : decl list =
+let rec parse_decl st : decl list =
   let sp = span st in
   match kind st with
+  | Sla_lexer.Symbol Sla_lexer.Hash ->
+      (* slabob Rattle attributes #[...] (2026-12-27): known
+         markers are accepted and recorded by name; semantics:
+         inline(never/always)/cold = layout hints (never is the
+         volume wall, recorded for emit), unconfined = effect
+         permission (SLA has no confinement check to lift),
+         total = unproven termination contract, derive(Drop) =
+         drop permission (SLA drops by default). Unknown
+         attributes are a loud error, never silently swallowed. *)
+      advance st;
+      ignore (accept_sym st Sla_lexer.Bang);
+      expect_sym st Sla_lexer.L_bracket "'[' after '#'";
+      let aname =
+        match kind st with
+        | Sla_lexer.Ident n | Sla_lexer.Keyword n -> advance st; n
+        | _ -> err st "expected an attribute name after '#['"
+      in
+      (match aname with
+       | "derive" ->
+           parse_derive_decl st
+       | "inline" | "cold" | "unconfined" | "total" | "allow"
+       | "global_allocator" | "targets" ->
+           (* optional (args) token soup, balanced parens *)
+           if accept_sym st Sla_lexer.L_paren then begin
+             let depth = ref 1 in
+             while !depth > 0 do
+               (match kind st with
+                | Sla_lexer.Eof -> err st "unterminated attribute arguments"
+                | Sla_lexer.Symbol Sla_lexer.L_paren -> incr depth
+                | Sla_lexer.Symbol Sla_lexer.R_paren -> decr depth
+                | _ -> ());
+               advance st
+             done
+           end;
+           expect_sym st Sla_lexer.R_bracket "']' after attribute";
+           parse_decl st
+       | other ->
+           err st
+             (Printf.sprintf
+                "unknown attribute #[%s] is not in the sla subset \
+                 (known: inline/cold/unconfined/total/derive/allow)"
+                other))
   | Sla_lexer.Symbol Sla_lexer.At ->
       advance st;
       (match kind st with
@@ -3861,6 +3967,11 @@ let parse_decl st : decl list =
            expect_sym st Sla_lexer.Semicolon
              "';' after @check_hook attachment";
            [Check_hook (hook_name, sp)]
+       | Sla_lexer.Ident "rattle_compat" ->
+           advance st;
+           expect_sym st Sla_lexer.Semicolon "';' after @rattle_compat";
+           st.rattle_compat <- true;
+           parse_decl st
        | Sla_lexer.Ident "derive" ->
            advance st;
            parse_derive_decl st
@@ -3944,6 +4055,33 @@ let parse_decl st : decl list =
            err st
              (Printf.sprintf "expected a declaration after '@', found %s"
                 (Sla_lexer.describe (cur st))))
+  | Sla_lexer.Ident "use" ->
+      advance st;
+      let depth = ref 0 in
+      let rec skip () =
+        match kind st with
+        | Sla_lexer.Eof -> err st "unterminated use declaration"
+        | Sla_lexer.Symbol Sla_lexer.Semicolon when !depth = 0 -> advance st
+        | Sla_lexer.Symbol Sla_lexer.L_brace -> incr depth; advance st; skip ()
+        | Sla_lexer.Symbol Sla_lexer.R_brace -> decr depth; advance st; skip ()
+        | _ -> advance st; skip ()
+      in
+      skip ();
+      parse_decl st
+  | Sla_lexer.Ident "ghost" ->
+      advance st;
+      expect_sym st Sla_lexer.L_brace "'{' after ghost";
+      let depth = ref 1 in
+      while !depth > 0 do
+        (match kind st with
+         | Sla_lexer.Eof -> err st "unterminated ghost block"
+         | Sla_lexer.Symbol Sla_lexer.L_brace -> incr depth
+         | Sla_lexer.Symbol Sla_lexer.R_brace -> decr depth
+         | _ -> ());
+        advance st
+      done;
+      ignore (accept_sym st Sla_lexer.Semicolon);
+      parse_decl st
   | Sla_lexer.Keyword "mod" -> parse_mod_decl st None
   | Sla_lexer.Keyword "using" ->
       advance st;
@@ -4318,6 +4456,7 @@ let desugar_defers (prog : program) : program =
     let desc =
       match stmt.sdesc with
       | Let (n, ty, v) -> Let (n, ty, pe v)
+      | Let_const (n, ty, v) -> Let_const (n, ty, pe v)
       | Place_assign (t, op, v) -> Place_assign (pe t, op, pe v)
       | Expr_stmt e -> Expr_stmt (pe e)
       | Block_stmt b -> Block_stmt (process_block chain b)
@@ -4490,7 +4629,7 @@ let parse_program ?seed ?(seed_complete = false) toks =
       macro_names = [];
       in_async = false;
       sublanguages = [];
-      saw_defer = false }
+      saw_defer = false; rattle_compat = false }
   in
   let decls = ref [] in
   while kind st <> Sla_lexer.Eof do

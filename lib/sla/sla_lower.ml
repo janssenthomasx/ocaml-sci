@@ -349,6 +349,9 @@ type ctx = {
      B2 control rejects a direct write after an unused
      borrow, so liveness is lexical, not last-use). *)
   mutable active_borrows : (string * string * int * bool) list; (* name, origin, group, is_mut (&mut, 2026-12-25) *)
+  (* slabob: immutable local bindings (const / rattle let);
+     block-scoped save/restore in lower_stmts_gen *)
+  mutable immutable_locals : string list;
   mutable borrow_group_counter : int;
   (* unit 21 S4b-2 (borrow-origin diagnostics, referee
      E_res): view bindings currently in scope as (binding,
@@ -3225,7 +3228,7 @@ and static_ty ctx env (e : expr) : ty option =
         List.fold_left
           (fun env (s : stmt) ->
              match s.sdesc with
-             | Let (name, ann, value) ->
+             | Let (name, ann, value) | Let_const (name, ann, value) ->
                  let ty =
                    match ann with
                    | Some t -> Some t
@@ -3756,7 +3759,7 @@ let macro_classify_params (macros : (string, macro_decl) Hashtbl.t)
     (match b.tail with Some e -> walk_expr shadowed e | None -> ())
   and walk_stmt shadowed (s : stmt) =
     match s.sdesc with
-    | Let (n, _, v) -> walk_expr shadowed v; n :: shadowed
+    | Let (n, _, v) | Let_const (n, _, v) -> walk_expr shadowed v; n :: shadowed
     | Place_assign (p, _, v) | Nullish_assign (p, v) ->
         (match macro_root_ident p with
          | Some n -> mark_place shadowed n
@@ -4033,7 +4036,7 @@ let macro_consume_classes (macros : (string, macro_decl) Hashtbl.t) =
         | None -> (st, true)
     and walk_stmt breaks shadowed st (s : stmt) =
       match s.sdesc with
-      | Let (n, _, v) ->
+      | Let (n, _, v) | Let_const (n, _, v) ->
           let (st, falls) = walk_expr breaks shadowed st v in
           (st, falls, n :: shadowed)
       | Place_assign (p, _, v) | Nullish_assign (p, v) ->
@@ -4395,7 +4398,7 @@ let macro_expand_body (fresh : string -> string) (m : macro_decl)
       : (string * macro_subst) list * stmt =
     let mk sdesc = { sdesc; sspan = s.sspan } in
     match s.sdesc with
-    | Let (n, ann, v) ->
+    | Let (n, ann, v) | Let_const (n, ann, v) ->
         if List.mem n !declared then
           err s.sspan
             (Printf.sprintf
@@ -4798,7 +4801,7 @@ let mw_scan_func ctx (target : string) (body : block) : bool =
       (fun st ->
          if not !found then
            match st.sdesc with
-           | Let (name, _, v) ->
+           | Let (name, _, v) | Let_const (name, _, v) ->
                scan_expr !shadow v;
                (match v.edesc with
                 | Ref inner | Ref_mut inner | Borrow inner ->
@@ -5011,7 +5014,7 @@ let compute_borrow_writes ctx (stmts : stmt list) (tail : expr option) :
     (match b.tail with Some t -> scan_expr shadow t | None -> ())
   and scan_stmt shadow (st : stmt) : unit =
     match st.sdesc with
-    | Let (name, _, v) ->
+    | Let (name, _, v) | Let_const (name, _, v) ->
         scan_expr shadow v;
         (match v.edesc with
          | Ident src -> aliases := (name, src) :: !aliases
@@ -12860,7 +12863,7 @@ and ensure_ret_view ctx : unit =
         List.fold_left scan_stmt env b.stmts
       and scan_stmt env (st : stmt) =
         match st.sdesc with
-        | Let (name, _, value) ->
+        | Let (name, _, value) | Let_const (name, _, value) ->
             let env = mutate_receiver env value in
             bind env name (expr_origins env value)
         | Place_assign (target, op, value) -> (
@@ -20350,7 +20353,7 @@ and block_tail_static_ty ctx env (b : block) : ty option =
     List.fold_left
       (fun env (s : stmt) ->
          match s.sdesc with
-         | Let (name, ann, value) ->
+         | Let (name, ann, value) | Let_const (name, ann, value) ->
              let ty =
                match ann with
                | Some t -> Some t
@@ -21600,7 +21603,7 @@ and free_scalar_captures (env : env) (params : closure_param list)
     (match b.tail with Some e -> walk_expr bound e | None -> ())
   and walk_stmt bound (s : stmt) =
     match s.sdesc with
-    | Let (n, _, v) -> walk_expr bound v; n :: bound
+    | Let (n, _, v) | Let_const (n, _, v) -> walk_expr bound v; n :: bound
     | Place_assign (place, _, v) | Nullish_assign (place, v) ->
         walk_expr bound place; walk_expr bound v; bound
     | Return (Some e) -> walk_expr bound e; bound
@@ -21668,7 +21671,7 @@ and collect_carried env (b : block) : string list =
     (match b.tail with Some e -> walk_expr locals e | None -> ())
   and walk_stmt locals (s : stmt) =
     match s.sdesc with
-    | Let (n, _, v) -> walk_expr locals v; n :: locals
+    | Let (n, _, v) | Let_const (n, _, v) -> walk_expr locals v; n :: locals
     | Place_assign (place, _, v) | Nullish_assign (place, v) ->
         walk_expr locals place;
         walk_expr locals v;
@@ -21810,7 +21813,7 @@ and body_has_continue (b : block) : bool =
     | Expr_stmt e -> in_expr e
     | Place_assign (p, _, v) | Nullish_assign (p, v) ->
         in_expr p || in_expr v
-    | Let (_, _, v) -> in_expr v
+    | Let (_, _, v) | Let_const (_, _, v) -> in_expr v
     | Return (Some e) -> in_expr e
     | _ -> false
   and in_expr (e : expr) =
@@ -22298,7 +22301,7 @@ and arena_check ctx env (b : block) =
     List.fold_left (walk_stmt ~capture) env stmts
   and walk_stmt ~capture env (s : stmt) =
     match s.sdesc with
-    | Let (name, ann, value) ->
+    | Let (name, ann, value) | Let_const (name, ann, value) ->
         let vty =
           match ann with
           | Some ty -> Some ty
@@ -22429,11 +22432,13 @@ and lower_stmts_gen ctx env stmts keep_views =
      the block's written-through map is live while it lowers *)
   let saved_borrows = ctx.active_borrows in
   let saved_views = ctx.view_origins in
+  let saved_immutable = ctx.immutable_locals in
   ctx.borrow_write_stack <-
     compute_borrow_writes ctx stmts None :: ctx.borrow_write_stack;
   let finish result =
     ctx.borrow_write_stack <- List.tl ctx.borrow_write_stack;
     ctx.active_borrows <- saved_borrows;
+    ctx.immutable_locals <- saved_immutable;
     if not keep_views then ctx.view_origins <- saved_views;
     result
   in
@@ -22494,7 +22499,7 @@ and lower_stmts_body ctx env stmts =
     | [] -> (env, false)
     | s :: rest ->
         (match s.sdesc with
-         | Let (name, _, _) ->
+         | Let (name, _, _) | Let_const (name, _, _) ->
              if List.mem name declared then
                err s.sspan
                  (Printf.sprintf
@@ -22506,14 +22511,14 @@ and lower_stmts_body ctx env stmts =
          | _ -> ());
         let declared' =
           match s.sdesc with
-          | Let (name, _, _) -> name :: declared
+          | Let (name, _, _) | Let_const (name, _, _) -> name :: declared
           | _ -> declared
         in
         let roots_since = List.length ctx.pending_temp_roots in
         let (env', diverged) = lower_stmt ctx env s in
         if not diverged then
           (match s.sdesc with
-           | Let (_, _, v) | Expr_stmt v ->
+           | Let (_, _, v) | Let_const (_, _, v) | Expr_stmt v ->
                if temp_drain_safe v then drain_temp_roots ctx roots_since
            | Place_assign (_, _, v) ->
                if temp_drain_safe v then drain_temp_roots ctx roots_since
@@ -22629,9 +22634,56 @@ and check_inline_refcell_borrows ctx env (expressions : expr list) =
   in
   ignore (scan_list [ [] ] expressions)
 and lower_stmt ctx env (s : stmt) : env * bool =
+  (* slabob immutable locals: assignment place rooted at a
+     const/rattle-let binding, or &mut borrow of it, is loud *)
+  let root_name e =
+    let rec go x =
+      match x.edesc with
+      | Ident n -> Some n
+      | Field (b, _) | Index (b, _) -> go b
+      | _ -> None
+    in
+    go e
+  in
+  let check_immutable_place place =
+    match root_name place with
+    | Some n when List.mem n ctx.immutable_locals ->
+        err s.sspan
+          (Printf.sprintf
+             "cannot assign to immutable binding '%s' \
+              (const / rattle let; declare it let mut to mutate)"
+             n)
+    | _ -> ()
+  in
+  (match s.sdesc with
+   | Place_assign (place, _, _) | Nullish_assign (place, _) ->
+       check_immutable_place place
+   | Let (name, _, _) | Let_const (name, _, _) ->
+       (* shadowing with a mutable let clears immutability *)
+       ctx.immutable_locals <-
+         List.filter (fun n -> n <> name) ctx.immutable_locals
+   | _ -> ());
+  let rec check_ref_mut e =
+    match e.edesc with
+    | Ref_mut inner -> (
+        match root_name inner with
+        | Some n when List.mem n ctx.immutable_locals ->
+            err e.espan
+              (Printf.sprintf
+                 "cannot borrow immutable binding '%s' as &mut \
+                  (const / rattle let; declare it let mut)"
+                 n)
+        | _ -> check_ref_mut inner)
+    | _ -> ()
+  in
+  (match s.sdesc with
+   | Let (_, _, v) | Let_const (_, _, v) | Expr_stmt v
+   | Return (Some v) -> check_ref_mut v
+   | Place_assign (_, _, v) | Nullish_assign (_, v) -> check_ref_mut v
+   | _ -> ());
   let expressions =
     match s.sdesc with
-    | Let (_, _, value) | Expr_stmt value | Return (Some value) -> [ value ]
+    | Let (_, _, value) | Let_const (_, _, value) | Expr_stmt value | Return (Some value) -> [ value ]
     | Place_assign (place, _, value) | Nullish_assign (place, value) ->
         [ place; value ]
     | While (condition, _) -> [ condition ]
@@ -22687,6 +22739,12 @@ and lower_stmt ctx env (s : stmt) : env * bool =
             | [] -> "none"
             | ks -> String.concat "," ks)) ^ " from " ^ (source));
       (env, false)
+  | Let_const (name, ann, value) ->
+      let (env', diverged) =
+        lower_stmt ctx env { s with sdesc = Let (name, ann, value) }
+      in
+      ctx.immutable_locals <- name :: ctx.immutable_locals;
+      (env', diverged)
   | Let (name, ann, value)
     when (match value.edesc with
           | Closure _ -> true
@@ -25084,7 +25142,7 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
     and walk_block (b : block) = ignore (walk_block_ty b)
     and walk_stmt (s : stmt) =
       match s.sdesc with
-      | Let (name, ann, value) ->
+      | Let (name, ann, value) | Let_const (name, ann, value) ->
           (match (ann, value.edesc) with
            | None, (Assoc_call (("Vec" | "VecDeque"), "new", [])
                    | Assoc_call ("Vec", "with_capacity", [ _ ])) ->
@@ -25739,7 +25797,7 @@ let lower_func_body ctx (f : func_decl) =
                           (List.fold_left
                              (fun env (s : stmt) ->
                                 match s.sdesc with
-                                | Let (name, ann, value) ->
+                                | Let (name, ann, value) | Let_const (name, ann, value) ->
                                     let ty =
                                       match ann with
                                       | Some t -> Some t
@@ -26259,6 +26317,7 @@ let lower_program (prog : program) : string =
       may_write = Hashtbl.create (max 64 ndecls); may_write_ready = false;
       ret_view = Hashtbl.create (max 64 ndecls); ret_view_ready = false;
       active_borrows = []; borrow_group_counter = 0;
+      immutable_locals = [];
       view_origins = []; view_invalidated = Hashtbl.create 8;
       cur_ret_origin = None;
       borrow_write_stack = [];
