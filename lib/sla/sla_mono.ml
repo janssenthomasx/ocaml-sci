@@ -698,7 +698,10 @@ let rec resolve_ty ctx subst span ty =
   | Refcell_ty t -> Refcell_ty (resolve_ty ctx subst span t)
   | Rc_ty (kind, t) -> Rc_ty (kind, resolve_ty ctx subst span t)
   | Slice_ty t -> Slice_ty (resolve_ty ctx subst span t)
-  | Ref_ty t -> Ref_ty (resolve_ty ctx subst span t)
+  | Ref_ty t -> (
+      match resolve_ty ctx subst span t with
+      | Prim Sa_types.Ptr -> Prim Sa_types.Ptr
+      | t' -> Ref_ty t')
   | Mut_ref_ty t -> Mut_ref_ty (resolve_ty ctx subst span t)
   | Iter_ty t -> Iter_ty (resolve_ty ctx subst span t)
   | Closure_ty (ps, r) ->
@@ -707,6 +710,12 @@ let rec resolve_ty ctx subst span ty =
          resolve_ty ctx subst span r)
   | Array_ty (elem, n) -> Array_ty (resolve_ty ctx subst span elem, n)
   | Prim _ | Raw_ptr | Map_ty _ | Set_ty _ -> ty
+
+and resolve_param ctx subst span (p : param) : param =
+  match p.pty with
+  | Ref_ty (Prim Sa_types.Ptr) ->
+      { p with pty = Prim Sa_types.Ptr; pref = true }
+  | _ -> { p with pty = resolve_ty ctx subst span p.pty }
 
 and instantiate_struct ctx span name args =
   let mangled = mangle_args name args in
@@ -1137,9 +1146,13 @@ let bt_shapes_of_ty = function
   | Array_ty _ -> [ "Array"; "RefSlice"; "Slice" ]
   | Ref_ty (Array_ty _) | Mut_ref_ty (Array_ty _) ->
       [ "Array"; "RefSlice"; "Slice" ]
-  | Prim Sa_types.Ptr -> [ "Ref" ]
-  | Ref_ty (Prim Sa_types.Ptr) | Mut_ref_ty (Prim Sa_types.Ptr) ->
-      [ "Ref" ]
+  | Prim Sa_types.Ptr -> [ "Ref"; "RefRef" ]
+  | Ref_ty (Prim Sa_types.Ptr) -> [ "Ref_String"; "Ref"; "RefRef" ]
+  | Mut_ref_ty (Prim Sa_types.Ptr) ->
+      [ "RefMut_String"; "Ref_String"; "Ref"; "RefMutRef"; "RefRef" ]
+  | Ref_ty (Struct_ty n | Enum_ty n) -> [ "Ref_" ^ n ]
+  | Mut_ref_ty (Struct_ty n | Enum_ty n) ->
+      [ "RefMut_" ^ n; "Ref_" ^ n ]
   | _ -> []
 
 let bt_candidate ctx span recv_ty mname trait_filter =
@@ -1175,17 +1188,31 @@ let bt_candidate ctx span recv_ty mname trait_filter =
     match cands with
     | [] -> None
     | _ ->
+        let self_mismatch (f : func_decl) =
+          match f.params with
+          | (p : param) :: _ ->
+              if p.pty = recv_ty then 0
+              else
+                (match (p.pty, recv_ty) with
+                 | Prim Sa_types.Ptr, Ref_ty (Prim Sa_types.Ptr) -> 1
+                 | Ref_ty t, t' when t = t' -> 1
+                 | Mut_ref_ty t, t' when t = t' -> 1
+                 | Ref_ty t, Mut_ref_ty t' when t = t' -> 1
+                 | _ -> 2)
+          | [] -> 2
+        in
         let sorted =
           List.sort
-            (fun (s1, t1, _, _) (s2, t2, _, _) ->
+            (fun (s1, t1, _, f1) (s2, t2, _, f2) ->
                compare
-                 (rank s1, String.length t1, t1)
-                 (rank s2, String.length t2, t2))
+                 (rank s1, self_mismatch f1, String.length t1, t1)
+                 (rank s2, self_mismatch f2, String.length t2, t2))
             cands
         in
         (match sorted with
-         | (s1, t1, _, _) :: (s2, t2, _, _) :: _
+         | (s1, t1, _, f1) :: (s2, t2, _, f2) :: _
            when rank s1 = rank s2
+                && self_mismatch f1 = self_mismatch f2
                 && String.length t1 = String.length t2
                 && t1 <> t2 ->
              err span
@@ -1392,6 +1419,9 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
            match args with
            | [ a ] -> infer_ty ctx subst env a
            | _ -> None)
+       | _, ("splat" | "from_array")
+         when simd_lane_ty tname <> None ->
+           Some (Struct_ty tname)
        | "f64", "from_bits" -> Some (Prim Sa_types.F64)
        | "f32", "from_bits" -> Some (Prim Sa_types.F32)
        | "f64", "to_bits" -> Some (Prim Sa_types.U64)
@@ -1862,6 +1892,64 @@ and infer_method_ty ctx subst env e recv mname args =
                 (match slabob_user_method ctx tname mname with
                  | Some (f, _) -> Some f.ret_ty
                  | None when mname = "clone" -> Some ty
+                 | None
+                   when (tname = "u128" || tname = "i128")
+                        && List.mem mname
+                             [ "checked_add"; "checked_sub";
+                               "checked_mul"; "checked_div";
+                               "checked_rem"; "checked_shl";
+                               "checked_shr" ] ->
+                     (* slabob R7-C: bob Strict checked_* over
+                        u128 registers Option<u128> *)
+                     Some (Enum_ty (register_opt ctx ty))
+                 | None
+                   when (tname = "u128" || tname = "i128")
+                        && List.mem mname
+                             [ "wrapping_add"; "wrapping_sub";
+                               "wrapping_mul"; "wrapping_div";
+                               "wrapping_rem"; "wrapping_neg";
+                               "wrapping_shl"; "wrapping_shr";
+                               "saturating_add"; "saturating_sub";
+                               "saturating_mul"; "saturating_div";
+                               "saturating_rem" ] ->
+                     Some ty
+                 | None
+                   when (tname = "u128" || tname = "i128")
+                        && List.mem mname
+                             [ "leading_zeros"; "trailing_zeros";
+                               "count_ones" ] ->
+                     Some (Prim Sa_types.U32)
+                 | None
+                   when (tname = "u128" || tname = "i128")
+                        && mname = "to_le_bytes" ->
+                     Some (Array_ty (Prim Sa_types.U8, 16))
+                 | None when simd_lane_ty tname <> None -> (
+                     match simd_lane_ty tname with
+                     | Some (elem, lanes) -> (
+                         match mname with
+                         | "to_array" ->
+                             Some (Array_ty (Prim elem, lanes))
+                         | "simd_eq" | "simd_ne" | "simd_lt"
+                         | "simd_le" | "simd_gt" | "simd_ge" ->
+                             Some (Struct_ty (simd_mask_name tname))
+                         | "abs" | "floor" | "ceil" | "sqrt"
+                         | "round" | "trunc" | "fract" ->
+                             Some ty
+                         | "reduce_sum" | "reduce_min"
+                         | "reduce_max" | "extract" ->
+                             Some (Prim elem)
+                         | "replace" -> Some ty
+                         | _ -> None)
+                     | None -> None)
+                 | None when simd_of_mask_name tname <> None -> (
+                     match simd_of_mask_name tname with
+                     | Some base -> (
+                         match mname with
+                         | "select" -> Some (Struct_ty base)
+                         | "to_bitmask" -> Some (Prim Sa_types.U64)
+                         | "any" | "all" -> Some (Prim Sa_types.I1)
+                         | _ -> None)
+                     | None -> None)
                  | None ->
                      (match
                         resolve_using_ext ctx subst env e.espan recv
@@ -2174,7 +2262,7 @@ and instantiate_fn ctx span name args =
     let params =
       List.map
         (fun (p : param) ->
-           { p with pty = resolve_ty ctx subst span p.pty })
+           resolve_param ctx subst span p)
         template.params
     in
     let ret_ty = resolve_ty ctx subst span template.ret_ty in
@@ -2649,6 +2737,64 @@ let check_ident ctx env (e : expr) name =
       else
         err e.espan (Printf.sprintf "undefined variable '%s'" name)
 
+(* slabob R7-C: generic struct literal without explicit
+   type arguments ([Near { s, v }] for [Near<'a, T>] --
+   lifetimes are erased, [T] is inferred from field values
+   or the expected type).  Uninferable parameters stay loud. *)
+let infer_generic_struct_args ctx subst env _span name fields
+    expected : ty list option =
+  match Hashtbl.find_opt ctx.gstructs name with
+  | None -> None
+  | Some template ->
+      let binds = Hashtbl.create 4 in
+      let rec unify tmpl actual =
+        match (tmpl, actual) with
+        | Ty_var v, t ->
+            (match Hashtbl.find_opt binds v with
+             | Some t' -> if t' <> t then raise Exit
+             | None -> Hashtbl.replace binds v t)
+        | Generic_ty (n, args), Generic_ty (n', args')
+          when n = n' && List.length args = List.length args' ->
+            List.iter2 unify args args'
+        | Vec_ty a, Vec_ty b | Box_ty a, Box_ty b
+        | Slice_ty a, Slice_ty b | Ref_ty a, Ref_ty b
+        | Mut_ref_ty a, Mut_ref_ty b | Iter_ty a, Iter_ty b
+        | Refcell_ty a, Refcell_ty b | Future_ty a, Future_ty b
+        | Task_ty a, Task_ty b ->
+            unify a b
+        | Array_ty (a, _), Array_ty (b, _) -> unify a b
+        | Rc_ty (_, a), Rc_ty (_, b) -> unify a b
+        | _ -> ()
+      in
+      (try
+         (match expected with
+          | Some (Struct_ty m) -> (
+              match Hashtbl.find_opt ctx.inst_info m with
+              | Some (base, args) when base = name ->
+                  List.iter2
+                    (fun v t -> Hashtbl.replace binds v t)
+                    template.stparams args
+              | _ -> ())
+          | _ -> ());
+         List.iter
+           (fun (fname, v) ->
+              match List.assoc_opt fname template.sfields with
+              | Some tmpl -> (
+                  match infer_ty ctx subst env v with
+                  | Some actual -> unify tmpl actual
+                  | None -> ())
+              | None -> ())
+           fields;
+         let args =
+           List.map
+             (fun v -> Hashtbl.find_opt binds v)
+             template.stparams
+         in
+         if List.for_all Option.is_some args then
+           Some (List.map Option.get args)
+         else None
+       with Exit -> None)
+
 let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
   let mk edesc = { edesc; espan = e.espan } in
   match e.edesc with
@@ -2901,12 +3047,21 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
               (face8: its layout is external; obtain a *%s / \
               ptr handle from the FFI surface)"
              name name);
-      if Hashtbl.mem ctx.gstructs name then
-        err e.espan
-          (Printf.sprintf
-             "generic struct '%s' needs type arguments in sla \
-              unit 13 (write %s<T> { ... })"
-             name name);
+      let name =
+        if Hashtbl.mem ctx.gstructs name then
+          match
+            infer_generic_struct_args ctx subst env e.espan name
+              fields expected
+          with
+          | Some targs -> instantiate_struct ctx e.espan name targs
+          | None ->
+              err e.espan
+                (Printf.sprintf
+                   "generic struct '%s' needs type arguments in \
+                    sla unit 13 (write %s<T> { ... })"
+                   name name)
+        else name
+      in
       let decl_fields =
         match struct_fields_of ctx name with
         | Some f -> f
@@ -3018,6 +3173,14 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
             Some (trait, true)
         | _ -> None
       in
+      match (tname, mname, args) with
+      | "String", ("new" | "with_capacity"), _ ->
+          (* slabob R7-C: [String::new()] is the empty owned
+             string (capacity is not observable in the subset) *)
+          mk (String_lit "")
+      | "String", "from", [ x ] ->
+          rewrite_expr ctx subst env ~expected:(Some (Prim Sa_types.Ptr)) x
+      | _ -> (
       match (qualified, args) with
       | Some (("Display" | "Debug") as trait, _), _ ->
           mk
@@ -3087,7 +3250,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
         | _ ->
             List.map (rewrite_expr ctx subst env ~expected:None) args
       in
-      mk (Assoc_call (tname, mname, args')))
+      mk (Assoc_call (tname, mname, args'))))
   | Field (base, fname) ->
       mk (Field (rewrite_expr ctx subst env ~expected:None base, fname))
   | Index (target, idx) ->
@@ -3712,6 +3875,16 @@ and bt_self_arg span (f : func_decl) recv recv_ty =
             espan = span }
       | Prim Sa_types.Ptr, Prim Sa_types.Ptr -> recv
       | Vec_ty _, Ref_ty (Vec_ty _) -> { edesc = Deref recv; espan = span }
+      | Ref_ty t, (Ref_ty _ | Mut_ref_ty _) when t = recv_ty ->
+          { edesc = Ref recv; espan = span }
+      | Ref_ty _, (Ref_ty _ | Mut_ref_ty _) -> recv
+      | Ref_ty _, _ -> { edesc = Ref recv; espan = span }
+      | Mut_ref_ty t, Mut_ref_ty _ when t = recv_ty ->
+          { edesc = Ref_mut recv; espan = span }
+      | Mut_ref_ty _, Mut_ref_ty _ -> recv
+      | Mut_ref_ty _, _ -> { edesc = Ref_mut recv; espan = span }
+      | Prim Sa_types.Ptr, Ref_ty (Prim Sa_types.Ptr) ->
+          { edesc = Deref recv; espan = span }
       | _ -> recv)
 
 and bt_dispatch ctx subst env (e : expr) recv mname args trait_filter =
@@ -4658,7 +4831,7 @@ let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
   let params =
     List.map
       (fun (p : param) ->
-         { p with pty = resolve_ty ctx subst f.fspan p.pty })
+         resolve_param ctx subst f.fspan p)
       f.params
   in
   let ret_ty = resolve_ty ctx subst f.fspan f.ret_ty in
@@ -4831,18 +5004,16 @@ let make_ctx (prog : program) ~validate =
                    String.sub f.fname 12
                      (String.length f.fname - 12)
                  in
-                 let shapes =
-                   [ "RefMutSlice"; "RefSlice"; "RefMut"; "Array";
-                     "Slice"; "Vec"; "Ref" ]
+                 let shape_opt =
+                   let rec find i =
+                     if i + 1 >= String.length rest then None
+                     else if rest.[i] = '_' && rest.[i + 1] = '_'
+                     then Some (String.sub rest 0 i)
+                     else find (i + 1)
+                   in
+                   find 0
                  in
-                 match
-                   List.find_opt
-                     (fun shape ->
-                        String.length rest > String.length shape + 2
-                        && String.sub rest 0 (String.length shape + 2)
-                           = shape ^ "__")
-                     shapes
-                 with
+                 match shape_opt with
                  | Some shape ->
                      let tm =
                        String.sub rest (String.length shape + 2)
@@ -5028,7 +5199,7 @@ let make_ctx (prog : program) ~validate =
            let params =
              List.map
                (fun (p : param) ->
-                  { p with pty = resolve_ty ctx [] f.fspan p.pty })
+                  resolve_param ctx [] f.fspan p)
                f.params
            in
            let ret_ty = resolve_ty ctx [] f.fspan f.ret_ty in
@@ -5212,7 +5383,7 @@ let make_ctx (prog : program) ~validate =
                 let params =
                   List.map
                     (fun (p : param) ->
-                       { p with pty = resolve_ty ctx [] m.fspan p.pty })
+                       resolve_param ctx [] m.fspan p)
                     m.params
                 in
                 let ret_ty = resolve_ty ctx [] m.fspan m.ret_ty in

@@ -1206,7 +1206,8 @@ let check_lowerable_ty span ty =
 let check_array_elem span elem =
   if
     not
-      (is_integer_ty elem || is_float_ty elem || elem = Sa_types.I1
+      (is_integer_ty elem || is_float_ty elem
+       || elem = Sa_types.F32 || elem = Sa_types.I1
        || elem = Sa_types.Ptr)
   then
     err span
@@ -1227,12 +1228,14 @@ let elem_stride elem =
    elements above plus declared struct/enum elements (the
    import52 chain fixture's [[ChainEntry; 4]]).  Vec, raw-ptr,
    nested-array and collection elements stay loud rejections. *)
-let check_array_elem_ty span elem =
+let rec check_array_elem_ty span elem =
   match elem with
   | Prim t -> check_array_elem span t
   | Struct_ty _ | Enum_ty _ -> ()
-  | Array_ty _ ->
-      err span "nested arrays are not in the sla unit 7 subset"
+  | Array_ty (inner, _) ->
+      (* slabob R7-C: nested array element (rattle parse face;
+         plain SLA nested type/literal inference stay loud) *)
+      check_array_elem_ty span inner
   | Rc_ty _ -> () (* BC: an Rc/Arc/Weak element slot is the 8-byte handle *)
   | Box_ty _ | Refcell_ty _ ->
       err span
@@ -1289,8 +1292,9 @@ let scalar_size_align span ty : int * int =
       if is_integer_ty t || t = Sa_types.I1 then
         let s = elem_stride t in
         (s, s)
-      else if is_float_ty t then
-        (* slabob P0-C: float fields ([f64] 8/8, [f32] 4/4),
+      else if is_float_ty t || t = Sa_types.F32 then
+        (* slabob P0-C/R7-C: float fields ([f64] 8/8,
+           [f32] 4/4 for SIMD lane structs and bob f32 fields),
            stored/loaded at their own width like [f64] array
            elements already were. *)
         let s = elem_stride t in
@@ -1460,7 +1464,10 @@ let build_layouts (prog : program) :
          | Struct_ty _ | Enum_ty _ ->
              let (esize, ealign) = size_align visiting span elem in
              (n * align_up esize ealign, ealign)
-         | _ -> check_array_elem_ty span elem; (0, 8))
+         | _ ->
+             check_array_elem_ty span elem;
+             let (esize, ealign) = size_align visiting span elem in
+             (n * align_up esize ealign, ealign))
     | Prim _ | Raw_ptr -> scalar_size_align span ty
     | Struct_ty name ->
         let sl = compute_struct visiting span name in
@@ -1647,9 +1654,21 @@ let enum_layout ctx span name =
   | Some el -> el
   | None -> err span ("enum '" ^ (name) ^ "' is not declared")
 
+let rec const_elem_stride ctx span = function
+  | Prim t -> elem_stride t
+  | Struct_ty name -> align_up (struct_layout ctx span name).sl_size 8
+  | Enum_ty name -> align_up (enum_layout ctx span name).el_size 8
+  | Slice_ty _ -> 16
+  | Rc_ty _ -> 8
+  | Array_ty (elem, n) -> n * const_elem_stride ctx span elem
+  | ty ->
+      err span
+        ("internal: const/array element stride of '" ^ ty_name ty ^ "'")
+
 let aggregate_size ctx span = function
   | Struct_ty name -> (struct_layout ctx span name).sl_size
   | Enum_ty name -> (enum_layout ctx span name).el_size
+  | Array_ty (elem, n) -> n * const_elem_stride ctx span elem
   | ty -> err span ("type " ^ ((ty_name ty)) ^ " is not an aggregate")
 
 (* cold27: const-blob length/durability live persistently in
@@ -2482,6 +2501,10 @@ let build_consts ctx (prog : program) =
                  { cv_ty =
                      Array_ty (Prim elem, List.length elems);
                    cv_val = `Arr elems }
+             | Array_ty _ ->
+                 (* slabob R7-C: const array of nested arrays /
+                    structs / tuples (bob YUV/MOVES/AXES) *)
+                 eval_const_value ctx cd.cty cd.cvalue
              | Struct_ty _ -> eval_const_value ctx cd.cty cd.cvalue
              | Ref_ty (Array_ty _ as arr_ty) ->
                  (* slabob R6: [const PAIRS: &[u8; 256] = b"..."]
@@ -2597,16 +2620,7 @@ let rec store_const_at ctx span home off (cv : const_value) =
   | `ArrV elems -> (
       match cv.cv_ty with
       | Array_ty (elem, _) ->
-          let stride =
-            match elem with
-            | Prim t -> elem_stride t
-            | Struct_ty name -> (
-                match Hashtbl.find_opt ctx.structs name with
-                | Some layout -> layout.sl_size
-                | None -> err span "internal: const array of unknown struct")
-            | Array_ty (Prim t, n) -> n * elem_stride t
-            | _ -> err span "internal: const array element stride"
-          in
+          let stride = const_elem_stride ctx span elem in
           List.iteri
             (fun i ev ->
                store_const_at ctx span home (off + (i * stride)) ev)
@@ -2667,7 +2681,8 @@ let const_operand ctx _span _name (cv : const_value) : operand * ty =
             match Hashtbl.find_opt ctx.structs name with
             | Some layout -> max 1 layout.sl_size
             | None -> err _span "internal: struct const without layout")
-        | Array_ty (Prim elem, n) -> max 1 (n * elem_stride elem)
+        | Array_ty (elem, n) ->
+            max 1 (n * const_elem_stride ctx _span elem)
         | _ -> err _span "internal: aggregate const without aggregate type"
       in
       let home = fresh_reg ctx in
@@ -3940,11 +3955,43 @@ and static_ty ctx env (e : expr) : ty option =
            Some (Prim Sa_types.Ptr)
        | _ ->
       (match static_ty ctx env recv with
+       | Some (Struct_ty sname) when simd_lane_ty sname <> None -> (
+           match simd_lane_ty sname with
+           | Some (elem, lanes) -> (
+               match mname with
+               | "to_array" -> Some (Array_ty (Prim elem, lanes))
+               | "simd_eq" | "simd_ne" | "simd_lt" | "simd_le"
+               | "simd_gt" | "simd_ge" ->
+                   Some (Struct_ty (simd_mask_name sname))
+               | "abs" | "floor" | "ceil" | "sqrt" | "round"
+               | "trunc" | "fract" | "replace" ->
+                   Some (Struct_ty sname)
+               | "reduce_sum" | "reduce_min" | "reduce_max"
+               | "extract" ->
+                   Some (Prim elem)
+               | _ -> None)
+           | None -> None)
+       | Some (Struct_ty sname) when simd_of_mask_name sname <> None -> (
+           match simd_of_mask_name sname with
+           | Some base -> (
+               match mname with
+               | "select" -> Some (Struct_ty base)
+               | "to_bitmask" -> Some (Prim Sa_types.U64)
+               | "any" | "all" -> Some (Prim Sa_types.I1)
+               | _ -> None)
+           | None -> None)
        | Some (Struct_ty ("u128" | "i128" as uname)) -> (
            match mname with
            | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
-           | "wrapping_neg" | "wrapping_shl" | "wrapping_shr" ->
+           | "wrapping_div" | "wrapping_rem"
+           | "wrapping_neg" | "wrapping_shl" | "wrapping_shr"
+           | "saturating_add" | "saturating_sub" | "saturating_mul"
+           | "saturating_div" | "saturating_rem" ->
                Some (Struct_ty uname)
+           | "checked_add" | "checked_sub" | "checked_mul"
+           | "checked_div" | "checked_rem" | "checked_shl"
+           | "checked_shr" ->
+               Some (Enum_ty (opt_enum_name (Struct_ty uname)))
            | "leading_zeros" | "trailing_zeros" | "count_ones" ->
                Some (Prim Sa_types.U32)
            | "to_le_bytes" -> Some (Array_ty (Prim Sa_types.U8, 16))
@@ -4201,6 +4248,9 @@ and static_ty ctx env (e : expr) : ty option =
         | _ -> tname
       in
       (match (tname, mname) with
+       | _, ("splat" | "from_array")
+         when simd_lane_ty tname <> None ->
+           Some (Struct_ty tname)
        | "MaybeNan", "new" -> (
            match args with
            | [ a ] -> static_ty ctx env a
@@ -7793,6 +7843,32 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
   | Index (target, idx) -> lower_index_read ctx env e target idx
   | Call (name, args) -> lower_call ctx env ~expected e name args
   | Binary (op, a, b) -> lower_binary ctx env ~expected e op a b
+  | Unary (Neg, inner)
+    when simd_info_of_ty (static_ty ctx env inner) <> None ->
+      let (name, elem, lanes) =
+        Option.get (simd_info_of_ty (static_ty ctx env inner))
+      in
+      let ls = simd_load_lanes ctx env inner name elem lanes in
+      let emit_op = u128_emit_op ctx in
+      let is_float = elem = Sa_types.F32 || elem = Sa_types.F64 in
+      simd_make ctx e.espan name elem lanes
+        (List.map
+           (fun x ->
+              if is_float then emit_op "fsub" "0.0" x
+              else emit_op "sub" "0" x)
+           ls)
+  | Unary (Neg, inner)
+    when is_u128_ty (static_ty ctx env inner) ->
+      let name =
+        match static_ty ctx env inner with
+        | Some (Struct_ty n) -> n
+        | _ -> "u128"
+      in
+      let parts = lower_u128_parts ctx env inner in
+      let (lo, hi) =
+        u128_op_parts ctx e.espan Sub ("0", "0") parts
+      in
+      make_u128 ctx name lo hi
   | Unary (Neg, inner) ->
       (match inner.edesc with
        | Int_lit (lexeme, suf) ->
@@ -7824,6 +7900,13 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
             | _ ->
                 err e.espan
                   "unary '-' requires an integer or float operand"))
+  | Unary (Not, inner)
+    when simd_info_of_ty (static_ty ctx env inner) <> None
+         || mask_info_of_ty (static_ty ctx env inner) <> None
+         || is_u128_ty (static_ty ctx env inner) ->
+      (* Rust [!v] on lane/mask/u128 values is bitwise not *)
+      lower_expr ctx env ~expected
+        { edesc = Unary (Bit_not, inner); espan = e.espan }
   | Unary (Not, inner) -> (
       (* Explicit release [!place] (S4c app bodies: [!ev;]
          after copying an event out): an aggregate operand
@@ -7844,6 +7927,34 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
           let r = fresh_reg ctx in
           emit ctx ((r) ^ " = eq " ^ ((operand_text opnd)) ^ ", 0");
           (Reg r, Prim Sa_types.I1))
+  | Unary (Bit_not, inner)
+    when simd_info_of_ty (static_ty ctx env inner) <> None
+         || mask_info_of_ty (static_ty ctx env inner) <> None ->
+      let (name, elem, lanes) =
+        match simd_info_of_ty (static_ty ctx env inner) with
+        | Some info -> info
+        | None ->
+            let (mname, _base, _elem, lanes) =
+              Option.get (mask_info_of_ty (static_ty ctx env inner))
+            in
+            (mname, Sa_types.U8, lanes)
+      in
+      let ls = simd_load_lanes ctx env inner name elem lanes in
+      let emit_op = u128_emit_op ctx in
+      let flip = if elem = Sa_types.U8 && simd_of_mask_name name <> None then "1" else "-1" in
+      simd_make ctx e.espan name elem lanes
+        (List.map (fun x -> emit_op "xor" x flip) ls)
+  | Unary (Bit_not, inner)
+    when is_u128_ty (static_ty ctx env inner) ->
+      let name =
+        match static_ty ctx env inner with
+        | Some (Struct_ty n) -> n
+        | _ -> "u128"
+      in
+      let (lo, hi) = lower_u128_parts ctx env inner in
+      let emit_op = u128_emit_op ctx in
+      make_u128 ctx name (emit_op "xor" lo "-1")
+        (emit_op "xor" hi "-1")
   | Unary (Bit_not, inner) ->
       let (opnd, ty) = lower_expr ctx env ~expected inner in
       let ty =
@@ -8118,7 +8229,11 @@ and string_operand ctx env (e : expr) : string * string =
   | Ident name ->
       (match List.assoc_opt name env with
        | Some (reg, ty, _pinned) ->
-           if ty <> Prim Sa_types.Ptr && ty <> Raw_ptr then
+           if
+             ty <> Prim Sa_types.Ptr && ty <> Raw_ptr
+             && ty <> Ref_ty (Prim Sa_types.Ptr)
+             && ty <> Mut_ref_ty (Prim Sa_types.Ptr)
+           then
              err e.espan
                ("expected a string, but '" ^ (name) ^ "' has type " ^ ((ty_name ty)));
            check_not_moved ctx e.espan name reg;
@@ -8176,6 +8291,7 @@ and string_operand ctx env (e : expr) : string * string =
             | _ ->
                 err e.espan
                   ("undefined variable '" ^ (name) ^ "'")))
+  | Deref inner -> string_operand ctx env inner
   | If_expr _ | Match_expr _ | Unsafe_expr _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:(Some (Prim Sa_types.Ptr)) e in
       if ty <> Prim Sa_types.Ptr then
@@ -8305,6 +8421,7 @@ and array_elem_stride ctx span elem =
   | Enum_ty name -> align_up (enum_layout ctx span name).el_size 8
   | Slice_ty _ -> 16 (* unit 21 slice S2: ptr+len pair slot *)
   | Rc_ty _ -> 8 (* BC: handle slot *)
+  | Array_ty (inner, n) -> n * array_elem_stride ctx span inner
   | _ ->
       check_array_elem_ty span elem;
       err span "internal: array stride of a rejected element type"
@@ -8420,7 +8537,7 @@ and array_copy ctx span dst src elem n =
         else rc_bump ctx kind r;
         emit ctx (Printf.sprintf "^%s" r)
       done
-  | Struct_ty _ | Enum_ty _ ->
+  | Struct_ty _ | Enum_ty _ | Array_ty _ ->
       let stride = array_elem_stride ctx span elem in
       for i = 0 to n - 1 do
         let off = i * stride in
@@ -8551,6 +8668,15 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
              consume_place_expr ctx env el
                "by the array literal element fill"
                ~record_loop_ident:true
+       | Array_ty _ ->
+           let (src, sty) = aggregate_home ctx env el in
+           if sty <> elem then
+             err el.espan
+               ("array element has type " ^ ((ty_name sty)) ^ ", expected " ^ ((ty_name elem)));
+           let off = i * array_elem_stride ctx el.espan elem in
+           let d = addr_of ctx home off in
+           copy_aggregate ctx el.espan d src elem;
+           if off <> 0 then emit ctx ("!" ^ (d))
        | Rc_ty (kind, _) ->
            let (opnd, ty) = lower_expr ctx env ~expected:(Some elem) el in
            if ty <> elem then
@@ -8841,7 +8967,7 @@ and array_elem_home ctx env (e : expr) : string * ty =
   | Index (target, idx) ->
       let (home, elem, n) = lower_array_value ctx env target in
       (match elem with
-       | Struct_ty _ | Enum_ty _ -> ()
+       | Struct_ty _ | Enum_ty _ | Array_ty _ -> ()
        | _ -> err e.espan "internal: array element home of a non-aggregate element");
       let size = aggregate_size ctx e.espan elem in
       let result = aggregate_alloc ctx size in
@@ -8874,7 +9000,7 @@ and array_elem_ptr ctx env (e : expr) : string * ty =
   | Index (target, idx) ->
       let (home, elem, n) = lower_array_value ctx env target in
       (match elem with
-       | Struct_ty _ | Enum_ty _ -> ()
+       | Struct_ty _ | Enum_ty _ | Array_ty _ -> ()
        | _ -> err e.espan "internal: array element ptr of a non-aggregate element");
       let (ptr, l_miss) = index_addr ctx env e home elem n idx in
       let l_end = fresh_label ctx "AIDX_END" in
@@ -8930,7 +9056,7 @@ and lower_index_read_rest ctx env (e : expr) target idx : operand * ty =
         "indexing a map or set is not in the sla unit 10 \
          subset (use m.get(k).copied().unwrap_or_default() or \
          .unwrap_or(v))"
-  | Some (Array_ty ((Struct_ty _ | Enum_ty _) as elem, _)) ->
+  | Some (Array_ty ((Struct_ty _ | Enum_ty _ | Array_ty _) as elem, _)) ->
       let (ptr, _elem) = array_elem_home ctx env e in
       (Reg ptr, elem)
   | Some (Array_ty (Rc_ty _ as elem, n)) ->
@@ -14688,6 +14814,30 @@ and deep_fixup ctx span dst src ty =
                 emit_label ctx l_next)
              active;
            emit_label ctx l_end)
+  | Array_ty (elem, n) ->
+      if ty_needs_fixup elem then begin
+        let stride = array_elem_stride ctx span elem in
+        for i = 0 to n - 1 do
+          let off = i * stride in
+          let da = addr_of ctx dst off in
+          let sa = addr_of ctx src off in
+          (match elem with
+           | Rc_ty (kind, _) ->
+               let r = fresh_reg ctx in
+               emit ctx (Printf.sprintf "%s = load %s+0 as ptr" r da);
+               if kind = Weak then rc_bump_weak ctx kind r
+               else rc_bump ctx kind r;
+               emit ctx (Printf.sprintf "^%s" r)
+           | Vec_ty velem -> vec_copy_into ctx span da sa velem
+           | Struct_ty _ | Enum_ty _ | Array_ty _ ->
+               deep_fixup ctx span da sa elem
+           | _ -> ());
+          if off <> 0 then begin
+            emit ctx ("!" ^ (sa));
+            emit ctx ("!" ^ (da))
+          end
+        done
+      end
   | _ -> err span "internal: deep_fixup on a non-aggregate type"
 
 (* Lower an aggregate-valued expression to its home register
@@ -16243,6 +16393,8 @@ and validate_closure_params span (params : closure_param list) =
                 "closure parameter '%s' has type f32; f32 is \
                  not in the sla unit 9 subset (floats are f64)"
                 p.cpname)
+       | Some (Struct_ty sname)
+         when is_builtin_lane_ty_name sname -> ()
        | Some ty ->
            err span
              (Printf.sprintf
@@ -16292,6 +16444,39 @@ and lower_closure_call ctx env (e : expr)
       let (text, len_text) = string_operand ctx env arg in
       Hashtbl.replace ctx.str_lens text len_text;
       (p.cpname, (text, Prim Sa_types.Ptr, false))
+    end else if
+      (match p.cpty with
+       | Some (Struct_ty sname) -> is_builtin_lane_ty_name sname
+       | _ -> false)
+      || (match static_ty ctx env arg with
+          | Some (Struct_ty sname) -> is_builtin_lane_ty_name sname
+          | _ -> false)
+    then begin
+      (* slabob R7-C: aggregate closure parameter (SIMD lane
+         closures in render.rt); value copy into a fresh home *)
+      let (src, aty) =
+        match static_ty ctx env arg with
+        | Some (Array_ty _) ->
+            let (h, elem, n) = lower_array_value ctx env arg in
+            (h, Array_ty (elem, n))
+        | _ -> aggregate_home ctx env arg
+      in
+      let pty = match p.cpty with Some t -> t | None -> aty in
+      if aty <> pty then
+        err arg.espan
+          (Printf.sprintf
+             "argument for closure parameter '%s' has type %s, \
+              expected %s"
+             p.cpname (ty_name aty) (ty_name pty));
+      let size =
+        match pty with
+        | Array_ty (elem, n) ->
+            n * array_elem_stride ctx arg.espan elem
+        | _ -> aggregate_size ctx arg.espan pty
+      in
+      let home = aggregate_alloc ctx (max 1 size) in
+      copy_bytes ctx home src size;
+      (p.cpname, (home, pty, true))
     end else begin
       let expected = Option.map (fun t -> Prim t) annotated in
       let (opnd, aty) = lower_expr ctx env ~expected arg in
@@ -16357,6 +16542,8 @@ and lower_closure_call ctx env (e : expr)
          | Prim Sa_types.Void -> (Imm "0", Prim Sa_types.Void)
          | Prim t
            when is_integer_ty t || is_float_ty t || t = Sa_types.I1 ->
+             (opnd, rty)
+         | Struct_ty sname when is_builtin_lane_ty_name sname ->
              (opnd, rty)
          | _ ->
              err e.espan
@@ -18015,6 +18202,16 @@ and lower_get_value ctx env (e : expr) recv mname args
 
 
 and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
+  (* Slabob R7-C: SIMD lane methods, unless a user impl
+     provides the method on the lane type. *)
+  match
+    (match simd_info_of_ty (static_ty ctx env recv) with
+     | Some (name, _, _)
+       when Hashtbl.mem ctx.methods (name, mname) -> None
+     | _ -> lower_simd_method ctx env e recv mname args)
+  with
+  | Some r -> r
+  | None -> (
   (* Slabob R6: u128 builtin methods, unless a user impl
      provides the method (conv [ToF64]/[Strict] for u128). *)
   match
@@ -18696,6 +18893,11 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            let (ptr, _len, _e) = slice_pair ctx env recv in
            (Reg ptr, Ref_ty elem)
        | "as_ptr", _ -> err e.espan "as_ptr takes no arguments"
+       | "as_str", [] ->
+           let (text, len_text) = string_operand ctx env recv in
+           Hashtbl.replace ctx.str_lens text len_text;
+           (Reg text, Prim Sa_types.Ptr)
+       | "as_str", _ -> err e.espan "as_str takes no arguments"
        | _ ->
            err e.espan
              (Printf.sprintf
@@ -19306,6 +19508,10 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            err e.espan "ptr add/sub takes exactly one argument"
        | _ -> (
            match elem with
+           | Prim Sa_types.Ptr ->
+               lower_method_call ctx env e
+                 { edesc = Deref recv; espan = recv.espan }
+                 mname args
            | Prim t
              when is_integer_ty t || t = Sa_types.F64 ->
                (* Slabob P0-D: [&u8] receiver auto-derefs to
@@ -19365,7 +19571,7 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
         (Printf.sprintf
            "method call on a value of type %s; methods exist only \
             on struct/enum/Vec/map/set types in sla unit 10"
-           (ty_name rty)))))
+           (ty_name rty))))))
 
 and lower_assoc_call ctx env ~expected (e : expr) tname mname args
     : operand * ty =
@@ -19384,6 +19590,12 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
         prim_name t
     | _ -> tname
   in
+  match
+    if Hashtbl.mem ctx.methods (tname, mname) then None
+    else lower_simd_assoc ctx env e tname mname args
+  with
+  | Some r -> r
+  | None -> (
   match (tname, mname, args) with
   | "MaybeNan", "new", [ a ] ->
       lower_expr ctx env ~expected a
@@ -20017,7 +20229,7 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
                "'%s::%s' is a method with a receiver; call it \
                 on a value of type '%s'"
                tname mname tname))
-  | Some (f, No_self) -> lower_user_call ctx env e f args None)
+  | Some (f, No_self) -> lower_user_call ctx env e f args None))
 
 (* Format-string pieces for unit-4 [println]: literal text and
    [{}] holes.  [{{] and [}}] are literal-brace escapes (referee
@@ -20601,6 +20813,65 @@ and raw_ptr_return_operand ctx env (e : expr) : operand =
         ("return value has type " ^ ((ty_name ty)) ^ ", expected ptr")
 
 and lower_call ctx env ~expected (e : expr) name args =
+  if name = "__sla_simd_swizzle" then begin
+    (* slabob R7-C: simd_swizzle!(v, [i, ...]) scalar lanes *)
+    match args with
+    | value :: index_args -> (
+        match simd_info_of_ty (static_ty ctx env value) with
+        | Some (vname, elem, lanes) ->
+            let indices =
+              List.map
+                (fun a ->
+                   match a.edesc with
+                   | Int_lit (lexeme, _) ->
+                       let i = int_of_string lexeme in
+                       if i < 0 || i >= lanes then
+                         err a.espan
+                           (Printf.sprintf
+                              "simd_swizzle! lane %d is out of \
+                               range for %s (0..%d) in the slabob \
+                               SIMD subset"
+                              i vname lanes);
+                       i
+                   | _ ->
+                       err a.espan
+                         "simd_swizzle! needs literal lane indices \
+                          in the slabob SIMD subset")
+                index_args
+            in
+            let out_lanes = List.length indices in
+            let elem_name =
+              match elem with
+              | Sa_types.F32 -> "f32"
+              | Sa_types.F64 -> "f64"
+              | Sa_types.I8 -> "i8"
+              | Sa_types.I16 -> "i16"
+              | Sa_types.I32 -> "i32"
+              | Sa_types.I64 -> "i64"
+              | Sa_types.U8 -> "u8"
+              | Sa_types.U16 -> "u16"
+              | Sa_types.U32 -> "u32"
+              | _ -> "u64"
+            in
+            let out_name =
+              elem_name ^ "x" ^ string_of_int out_lanes
+            in
+            if simd_lane_ty out_name = None then
+              err e.espan
+                (Printf.sprintf
+                   "simd_swizzle! result type '%s' is not a \
+                    standard lane shape in the slabob SIMD subset"
+                   out_name);
+            let ls = simd_load_lanes ctx env value vname elem lanes in
+            simd_make ctx e.espan out_name elem out_lanes
+              (List.map (fun i -> List.nth ls i) indices)
+        | None ->
+            err e.espan
+              "simd_swizzle! needs a SIMD lane value in the \
+               slabob SIMD subset")
+    | [] ->
+        err e.espan "simd_swizzle! needs a value and lane indices"
+  end else begin
   if name = "__sla_range" || name = "__sla_range_end" then
     err e.espan
       "range values (lo..hi) are not in the sla subset yet \
@@ -21425,6 +21696,8 @@ and lower_call ctx env ~expected (e : expr) name args =
    [break]/[continue] in the body bind to loops inside the
    body, so the caller's loop stack is cleared for the
    expansion and restored after it. *)
+  end
+
 and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
   let offset =
     match macro_call_offset m (List.length args) with
@@ -21745,8 +22018,10 @@ and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
    unsigned comparisons, casts to/from integers, and the
    [leading_zeros]/[trailing_zeros]/[count_ones]/
    [to_le_bytes]/[wrapping_*] methods bob's [Word] decode
-   and [num] formatting use.  Division/remainder and checked
-   forms stay loud (recorded subset limit).  Shift counts
+   and [num] formatting use.  Slabob R7-C adds [/]/[%] and
+   checked/wrapping/saturating div/rem (plus checked
+   add/sub/mul/shl/shr for bob's Strict trait) as frontend
+   long division; the SA backend is untouched.  Shift counts
    are taken modulo 128 by construction in bob; the masking
    below is exact for counts in [0, 128). *)
 and is_u128_ty = function
@@ -21882,10 +22157,151 @@ and u128_op_parts ctx span op (alo, ahi) (blo, bhi) : string * string =
       let lo_big = emit_op "and" (emit_op "lshr" ahi n63) mask_lo in
       (emit_op "or" lo_small lo_big, hi)
   | Div | Rem ->
-      err span
-        "u128 division/remainder is not in the slabob subset \
-         yet (const evaluation and [& | ^ << >> + - *] are)"
+      err span "internal: u128 div/rem goes through u128_divmod"
   | _ -> err span "u128 operator is not in the slabob subset"
+
+and u128_select ctx cond a b =
+  let emit_op = u128_emit_op ctx in
+  let mask = emit_op "sub" "0" cond in
+  let nmask = emit_op "xor" mask "-1" in
+  emit_op "or" (emit_op "and" a mask) (emit_op "and" b nmask)
+
+(* Slabob R7-C: unsigned 128/128 long division, emitted as a
+   128-step loop over stack homes (frontend lowering only;
+   the SA backend is untouched).  Divisor zero is the
+   caller's concern: plain/wrapping/saturating forms panic
+   first, checked forms discard the result (the loop itself
+   yields q = all-ones, r = dividend for a zero divisor). *)
+and u128_divmod ctx (alo, ahi) (blo, bhi) =
+  if ctx.diverged then (("0", "0"), ("0", "0"))
+  else begin
+    let emit_op = u128_emit_op ctx in
+    let home = fresh_reg ctx in
+    emit ctx (home ^ " = stack_alloc 48");
+    (* q +0/+8, r +16/+24, i +32 *)
+    List.iter
+      (fun off ->
+         emit ctx
+           ("store " ^ home ^ "+" ^ string_of_int off ^ ", 0 as u64"))
+      [ 0; 8; 16; 24 ];
+    emit ctx ("store " ^ home ^ "+32, 128 as u64");
+    let l_cond = fresh_label ctx "U128DIV_COND" in
+    let l_body = fresh_label ctx "U128DIV_BODY" in
+    let l_end = fresh_label ctx "U128DIV_END" in
+    emit_label ctx l_cond;
+    let i0 = fresh_reg ctx in
+    emit ctx (i0 ^ " = load " ^ home ^ "+32 as u64");
+    let done_ = emit_op "eq" i0 "0" in
+    emit_terminator ctx ("br " ^ done_ ^ " -> " ^ l_end ^ ", " ^ l_body);
+    emit_label ctx l_body;
+    let i = emit_op "sub" i0 "1" in
+    emit ctx ("store " ^ home ^ "+32, " ^ i ^ " as u64");
+    let load off =
+      let r = fresh_reg ctx in
+      emit ctx
+        (r ^ " = load " ^ home ^ "+" ^ string_of_int off ^ " as u64");
+      r
+    in
+    let qlo = load 0 and qhi = load 8 in
+    let rlo = load 16 and rhi = load 24 in
+    (* bit i of the dividend *)
+    let hi_sel = emit_op "lshr" i "6" in
+    let word = u128_select ctx hi_sel ahi alo in
+    let sh = emit_op "and" i "63" in
+    let bit = emit_op "and" (emit_op "lshr" word sh) "1" in
+    (* r = (r << 1) | bit *)
+    let rhi1 =
+      emit_op "or" (emit_op "shl" rhi "1") (emit_op "lshr" rlo "63")
+    in
+    let rlo1 = emit_op "or" (emit_op "shl" rlo "1") bit in
+    (* ge = r >= b (unsigned) *)
+    let hi_gt = emit_op "ugt" rhi1 bhi in
+    let hi_eq = emit_op "eq" rhi1 bhi in
+    let lo_ge = emit_op "uge" rlo1 blo in
+    let ge = emit_op "or" hi_gt (emit_op "and" hi_eq lo_ge) in
+    let (slo, shi) =
+      u128_op_parts ctx Sla_error.dummy_span Sub (rlo1, rhi1) (blo, bhi)
+    in
+    let rlo2 = u128_select ctx ge slo rlo1 in
+    let rhi2 = u128_select ctx ge shi rhi1 in
+    (* q |= ge << i *)
+    let (qblo, qbhi) =
+      u128_op_parts ctx Sla_error.dummy_span Shl (ge, "0") (i, "0")
+    in
+    let qlo2 = emit_op "or" qlo qblo in
+    let qhi2 = emit_op "or" qhi qbhi in
+    emit ctx ("store " ^ home ^ "+0, " ^ qlo2 ^ " as u64");
+    emit ctx ("store " ^ home ^ "+8, " ^ qhi2 ^ " as u64");
+    emit ctx ("store " ^ home ^ "+16, " ^ rlo2 ^ " as u64");
+    emit ctx ("store " ^ home ^ "+24, " ^ rhi2 ^ " as u64");
+    emit_terminator ctx ("jmp " ^ l_cond);
+    emit_label ctx l_end;
+    let load2 off =
+      let r = fresh_reg ctx in
+      emit ctx
+        (r ^ " = load " ^ home ^ "+" ^ string_of_int off ^ " as u64");
+      r
+    in
+    ((load2 0, load2 8), (load2 16, load2 24))
+  end
+
+and u128_is_zero ctx (lo, hi) =
+  let emit_op = u128_emit_op ctx in
+  emit_op "eq" (emit_op "or" lo hi) "0"
+
+and u128_panic_if_zero ctx parts =
+  if not ctx.diverged then begin
+    let z = u128_is_zero ctx parts in
+    let l_panic = fresh_label ctx "U128_DIV_ZERO" in
+    let l_ok = fresh_label ctx "U128_DIV_OK" in
+    emit_terminator ctx ("br " ^ z ^ " -> " ^ l_panic ^ ", " ^ l_ok);
+    emit_label ctx l_panic;
+    emit_terminator ctx "panic(101)";
+    emit_label ctx l_ok
+  end
+
+(* Signed (i128) or unsigned (u128) divmod with the Rust
+   overflow case (MIN / -1) reported, not trapped, so the
+   checked form can answer None and the plain form panics. *)
+and u128_divmod_signed ctx name pa pb =
+  let emit_op = u128_emit_op ctx in
+  if name <> "i128" then begin
+    let (q, r) = u128_divmod ctx pa pb in
+    (q, r, "0")
+  end else begin
+    let neg_a = emit_op "lshr" (snd pa) "63" in
+    let neg_b = emit_op "lshr" (snd pb) "63" in
+    let abs_parts neg p =
+      let (nlo, nhi) =
+        u128_op_parts ctx Sla_error.dummy_span Sub ("0", "0") p
+      in
+      (u128_select ctx neg nlo (fst p), u128_select ctx neg nhi (snd p))
+    in
+    let (q, r) = u128_divmod ctx (abs_parts neg_a pa) (abs_parts neg_b pb) in
+    let neg_q = emit_op "xor" neg_a neg_b in
+    let q = abs_parts neg_q q in
+    let r = abs_parts neg_a r in
+    (* overflow: a = MIN (lo 0, hi sign bit only) and b = -1 *)
+    let a_min =
+      emit_op "and" (emit_op "eq" (fst pa) "0")
+        (emit_op "eq" (snd pa) "-9223372036854775808")
+    in
+    let b_neg1 =
+      emit_op "and" (emit_op "eq" (fst pb) "-1")
+        (emit_op "eq" (snd pb) "-1")
+    in
+    (q, r, emit_op "and" a_min b_neg1)
+  end
+
+and u128_panic_if ctx cond =
+  if not ctx.diverged then begin
+    let l_panic = fresh_label ctx "U128_OVERFLOW" in
+    let l_ok = fresh_label ctx "U128_OVERFLOW_OK" in
+    emit_terminator ctx ("br " ^ cond ^ " -> " ^ l_panic ^ ", " ^ l_ok);
+    emit_label ctx l_panic;
+    emit_terminator ctx "panic(101)";
+    emit_label ctx l_ok
+  end
 
 and lower_u128_binary ctx env (e : expr) op a b : operand * ty =
   let name =
@@ -21940,6 +22356,14 @@ and lower_u128_binary ctx env (e : expr) op a b : operand * ty =
       let pa = lower_u128_parts ctx env a in
       let pb = lower_u128_parts ctx env b in
       let (lo, hi) = u128_op_parts ctx e.espan op pa pb in
+      make_u128 ctx name lo hi
+  | Div | Rem ->
+      let pa = lower_u128_parts ctx env a in
+      let pb = lower_u128_parts ctx env b in
+      u128_panic_if_zero ctx pb;
+      let (q, r, overflow) = u128_divmod_signed ctx name pa pb in
+      u128_panic_if ctx overflow;
+      let (lo, hi) = if op = Div then q else r in
       make_u128 ctx name lo hi
   | _ ->
       err e.espan "u128 operator is not in the slabob subset"
@@ -22076,11 +22500,782 @@ and lower_u128_method ctx env (e : expr) recv mname args
             u128_op_parts ctx e.espan op parts (count, "0")
           in
           make_u128 ctx name lo hi |> Option.some
+      | ( "checked_add" | "checked_sub" | "checked_mul"
+        | "checked_div" | "checked_rem" | "checked_shl"
+        | "checked_shr" | "wrapping_div" | "wrapping_rem"
+        | "saturating_add" | "saturating_sub" | "saturating_mul"
+        | "saturating_div" | "saturating_rem" ),
+        [ arg ] ->
+          (* Slabob R7-C: bob's Strict trait (conv.rt) is
+             checked_* over u128; wrapping/saturating div/rem
+             share the same long-division lowering.  i128
+             checked add/sub/mul overflow stays loud. *)
+          let pa = lower_u128_parts ctx env recv in
+          let is_shift = mname = "checked_shl" || mname = "checked_shr" in
+          let count =
+            if is_shift then begin
+              let (opnd, ty) = lower_expr ctx env ~expected:None arg in
+              match ty with
+              | Prim t when is_integer_ty t ->
+                  operand_text (convert ctx arg.espan opnd t Sa_types.U64)
+              | _ -> err arg.espan "u128 shift amount must be an integer"
+            end else "0"
+          in
+          let pb =
+            if is_shift then (count, "0")
+            else lower_u128_parts ctx env arg
+          in
+          let signed = name = "i128" in
+          let (result, ok) =
+            match mname with
+            | "checked_add" | "saturating_add" ->
+                if signed && mname = "checked_add" then
+                  err e.espan
+                    "i128 checked_add overflow is not in the slabob subset yet";
+                let r = u128_op_parts ctx e.espan Add pa pb in
+                let overflow =
+                  if signed then begin
+                    (* saturating i128 add: same-sign inputs,
+                       flipped result sign *)
+                    let sa = emit_op "lshr" (snd pa) "63" in
+                    let sb = emit_op "lshr" (snd pb) "63" in
+                    let sr = emit_op "lshr" (snd r) "63" in
+                    emit_op "and" (emit_op "eq" sa sb)
+                      (emit_op "ne" sr sa)
+                  end else
+                    emit_op "ult" (snd r) (snd pa)
+                in
+                (r, emit_op "eq" overflow "0")
+            | "checked_sub" | "saturating_sub" ->
+                if signed && mname = "checked_sub" then
+                  err e.espan
+                    "i128 checked_sub overflow is not in the slabob subset yet";
+                let r = u128_op_parts ctx e.espan Sub pa pb in
+                let overflow =
+                  if signed then begin
+                    let sa = emit_op "lshr" (snd pa) "63" in
+                    let sb = emit_op "lshr" (snd pb) "63" in
+                    let sr = emit_op "lshr" (snd r) "63" in
+                    emit_op "and" (emit_op "ne" sa sb)
+                      (emit_op "ne" sr sa)
+                  end else begin
+                    let hi_lt = emit_op "ult" (snd pa) (snd pb) in
+                    let hi_eq = emit_op "eq" (snd pa) (snd pb) in
+                    let lo_lt = emit_op "ult" (fst pa) (fst pb) in
+                    emit_op "or" hi_lt (emit_op "and" hi_eq lo_lt)
+                  end
+                in
+                (r, emit_op "eq" overflow "0")
+            | "checked_mul" | "saturating_mul" ->
+                if signed then
+                  err e.espan
+                    "i128 checked/saturating mul overflow is not in the slabob subset yet";
+                let r = u128_op_parts ctx e.espan Mul pa pb in
+                (* overflow iff a <> 0 and r / a <> b *)
+                let (q, _) = u128_divmod ctx r pa in
+                let q_eq_b =
+                  emit_op "and" (emit_op "eq" (fst q) (fst pb))
+                    (emit_op "eq" (snd q) (snd pb))
+                in
+                let ok =
+                  emit_op "or" (u128_is_zero ctx pa) q_eq_b
+                in
+                (r, ok)
+            | "checked_div" | "checked_rem" | "wrapping_div"
+            | "wrapping_rem" | "saturating_div" | "saturating_rem" ->
+                let want_rem =
+                  mname = "checked_rem" || mname = "wrapping_rem"
+                  || mname = "saturating_rem"
+                in
+                let (q, r, overflow) =
+                  u128_divmod_signed ctx name pa pb
+                in
+                let ok =
+                  emit_op "and"
+                    (emit_op "eq" (u128_is_zero ctx pb) "0")
+                    (emit_op "eq" overflow "0")
+                in
+                ((if want_rem then r else q), ok)
+            | _ ->
+                (* checked_shl / checked_shr *)
+                let op = if mname = "checked_shl" then Shl else Shr in
+                let r =
+                  if signed && op = Shr then begin
+                    (* arithmetic shift: logical shift plus sign
+                       fill for counts in [0, 128) *)
+                    let (lo, hi) =
+                      u128_op_parts ctx e.espan Shr pa (count, "0")
+                    in
+                    let sign = emit_op "lshr" (snd pa) "63" in
+                    let fill = emit_op "sub" "0" sign in
+                    let ge64 = emit_op "uge" count "64" in
+                    let hi =
+                      u128_select ctx ge64 fill
+                        (u128_select ctx sign
+                           (emit_op "or" hi
+                              (emit_op "shl" fill
+                                 (emit_op "and"
+                                    (emit_op "sub" "64" count) "63")))
+                           hi)
+                    in
+                    let lo =
+                      u128_select ctx
+                        (emit_op "and" ge64 sign)
+                        (emit_op "or" lo
+                           (emit_op "shl" fill
+                              (emit_op "and"
+                                 (emit_op "sub" "128" count) "63")))
+                        lo
+                    in
+                    (lo, hi)
+                  end else
+                    u128_op_parts ctx e.espan op pa (count, "0")
+                in
+                (r, emit_op "ult" count "128")
+          in
+          if String.length mname >= 8
+             && String.sub mname 0 8 = "checked_" then begin
+            let rname = opt_enum_name (Struct_ty name) in
+            if not (Hashtbl.mem ctx.enums rname) then
+              err e.espan
+                (Printf.sprintf
+                   "%s::%s returns Option<%s>, which was not \
+                    registered by monomorphization in the slabob \
+                    subset"
+                   name mname name);
+            let rel = enum_layout ctx e.espan rname in
+            let disc_of vname =
+              let (_, disc, fields, _) =
+                List.find (fun (n, _, _, _) -> n = vname)
+                  rel.el_variants
+              in
+              (disc, fields)
+            in
+            let (some_disc, some_fields) = disc_of "Some" in
+            let (none_disc, _) = disc_of "None" in
+            let payload_off =
+              match some_fields with [ (_, _, off) ] -> off | _ -> 8
+            in
+            let home = aggregate_alloc ctx rel.el_size in
+            let l_some = fresh_label ctx "U128_CHECKED_SOME" in
+            let l_none = fresh_label ctx "U128_CHECKED_NONE" in
+            let l_end = fresh_label ctx "U128_CHECKED_END" in
+            emit_terminator ctx
+              ("br " ^ ok ^ " -> " ^ l_some ^ ", " ^ l_none);
+            emit_label ctx l_some;
+            emit ctx
+              (Printf.sprintf "store %s+%d, %s as u64" home
+                 payload_off (fst result));
+            emit ctx
+              (Printf.sprintf "store %s+%d, %s as u64" home
+                 (payload_off + 8) (snd result));
+            emit ctx
+              (Printf.sprintf "store %s+0, %Ld as i64" home some_disc);
+            emit_terminator ctx ("jmp " ^ l_end);
+            emit_label ctx l_none;
+            emit ctx
+              (Printf.sprintf "store %s+0, %Ld as i64" home none_disc);
+            emit_terminator ctx ("jmp " ^ l_end);
+            emit_label ctx l_end;
+            (Reg home, Enum_ty rname) |> Option.some
+          end else if
+            String.length mname >= 9
+            && String.sub mname 0 9 = "wrapping_"
+          then begin
+            (* Rust wrapping_div/rem still panic on zero and
+               on MIN / -1 *)
+            u128_panic_if ctx (emit_op "eq" ok "0");
+            make_u128 ctx name (fst result) (snd result) |> Option.some
+          end else begin
+            (* saturating_*: div/rem panic on zero; overflow
+               clamps to the bound in the result's direction *)
+            if mname = "saturating_div" || mname = "saturating_rem"
+            then u128_panic_if_zero ctx pb;
+            let bound =
+              if mname = "saturating_rem" then ("0", "0")
+              else if not signed then ("-1", "-1")
+              else begin
+                let neg =
+                  match mname with
+                  | "saturating_add" -> emit_op "lshr" (snd pa) "63"
+                  | "saturating_sub" -> emit_op "lshr" (snd pa) "63"
+                  | _ -> "0" (* saturating_div overflow is MAX *)
+                in
+                ( u128_select ctx neg "0" "-1",
+                  u128_select ctx neg "-9223372036854775808"
+                    "9223372036854775807" )
+              end
+            in
+            let lo = u128_select ctx ok (fst result) (fst bound) in
+            let hi = u128_select ctx ok (snd result) (snd bound) in
+            make_u128 ctx name lo hi |> Option.some
+          end
       | _ -> None)
   | _ -> None
 
+(* Slabob R7-C: SIMD lane scalar fallback.  Lane values are
+   the parser-injected lane structs; every operation emits
+   per-lane scalar SA in the frontend (SA backend untouched).
+   f32 lanes compute in f64 and round on store, matching the
+   scalar f32 model (double-rounding is the recorded limit).
+   Unknown lane methods reject loudly, never silently. *)
+and simd_info_of_ty = function
+  | Some (Struct_ty name) -> (
+      match simd_lane_ty name with
+      | Some (elem, lanes) -> Some (name, elem, lanes)
+      | None -> None)
+  | _ -> None
+
+and mask_info_of_ty = function
+  | Some (Struct_ty name) -> (
+      match simd_of_mask_name name with
+      | Some base -> (
+          match simd_lane_ty base with
+          | Some (elem, lanes) -> Some (name, base, elem, lanes)
+          | None -> None)
+      | None -> None)
+  | _ -> None
+
+and simd_ensure_layout ctx span name elem lanes =
+  match Hashtbl.find_opt ctx.structs name with
+  | Some layout ->
+      let stride = elem_stride elem in
+      let ok =
+        List.length layout.sl_fields = lanes
+        && List.for_all
+             (fun (i, (fname, fty, foff)) ->
+                fname = "l" ^ string_of_int i
+                && fty = Prim elem && foff = i * stride)
+             (List.mapi (fun i f -> (i, f)) layout.sl_fields)
+      in
+      if not ok then
+        err span
+          (Printf.sprintf
+             "type '%s' is declared with a non-lane layout; SIMD \
+              scalar lowering needs the injected lane struct \
+              (rename the user type)"
+             name)
+  | None ->
+      let stride = elem_stride elem in
+      Hashtbl.add ctx.structs name
+        { sl_fields =
+            List.init lanes (fun i ->
+                ("l" ^ string_of_int i, Prim elem, i * stride));
+          sl_size = lanes * stride }
+
+and simd_load_lanes ctx env (e : expr) name elem lanes =
+  simd_ensure_layout ctx e.espan name elem lanes;
+  let (opnd, _ty) =
+    lower_expr ctx env ~expected:(Some (Struct_ty name)) e
+  in
+  let home = operand_text opnd in
+  let stride = elem_stride elem in
+  List.init lanes (fun i ->
+      let r = fresh_reg ctx in
+      emit ctx
+        (r ^ " = load " ^ home ^ "+" ^ string_of_int (i * stride)
+         ^ " as " ^ prim_name elem);
+      if elem = Sa_types.F32 then begin
+        let r2 = fresh_reg ctx in
+        emit ctx (r2 ^ " = fpext " ^ r ^ " as f64");
+        r2
+      end else r)
+
+and simd_make ctx span name elem lanes lane_texts =
+  simd_ensure_layout ctx span name elem lanes;
+  let stride = elem_stride elem in
+  let home = fresh_reg ctx in
+  emit ctx
+    (home ^ " = stack_alloc "
+     ^ string_of_int (max 1 (lanes * stride)));
+  List.iteri
+    (fun i text ->
+       let text =
+         if elem = Sa_types.F32 then begin
+           let r = fresh_reg ctx in
+           emit ctx (r ^ " = fptrunc " ^ text ^ " as f32");
+           r
+         end else if is_integer_ty elem then
+           operand_text (wrap ctx span (Reg text) elem)
+         else text
+       in
+       emit ctx
+         ("store " ^ home ^ "+" ^ string_of_int (i * stride)
+          ^ ", " ^ text ^ " as " ^ prim_name elem))
+    lane_texts;
+  (Reg home, Struct_ty name)
+
+and lower_simd_binary ctx env (e : expr) op a b : operand * ty =
+  let emit_op = u128_emit_op ctx in
+  match
+    ( mask_info_of_ty (static_ty ctx env a),
+      mask_info_of_ty (static_ty ctx env b) )
+  with
+  | Some (mname, _base, _elem, lanes), Some (mname2, _, _, _)
+    when mname = mname2 -> (
+      match op with
+      | Bit_and | Bit_or | Bit_xor ->
+          let la = simd_load_lanes ctx env a mname Sa_types.U8 lanes in
+          let lb = simd_load_lanes ctx env b mname Sa_types.U8 lanes in
+          let sa_op =
+            match op with
+            | Bit_and -> "and"
+            | Bit_or -> "or"
+            | _ -> "xor"
+          in
+          simd_make ctx e.espan mname Sa_types.U8 lanes
+            (List.map2 (fun x y -> emit_op sa_op x y) la lb)
+      | _ ->
+          err e.espan
+            "mask operator is not in the slabob SIMD subset \
+             (& | ^ and select/to_bitmask/any/all are)")
+  | _ -> (
+      match
+        ( simd_info_of_ty (static_ty ctx env a),
+          simd_info_of_ty (static_ty ctx env b) )
+      with
+      | Some (name, elem, lanes), Some (name2, _, _)
+        when name = name2 ->
+          let la = simd_load_lanes ctx env a name elem lanes in
+          let lb = simd_load_lanes ctx env b name elem lanes in
+          let is_float = elem = Sa_types.F32 || elem = Sa_types.F64 in
+          (match op with
+           | Eq | Ne | Lt | Le | Gt | Ge ->
+               let sa_op =
+                 if is_float then
+                   match op with
+                   | Eq -> "fcmp_eq"
+                   | Ne -> "fcmp_ne"
+                   | Lt -> "fcmp_lt"
+                   | Le -> "fcmp_le"
+                   | Gt -> "fcmp_gt"
+                   | _ -> "fcmp_ge"
+                 else
+                   match (op, is_signed_ty elem) with
+                   | Eq, _ -> "eq"
+                   | Ne, _ -> "ne"
+                   | Lt, true -> "slt"
+                   | Le, true -> "sle"
+                   | Gt, true -> "sgt"
+                   | Ge, true -> "sge"
+                   | Lt, false -> "ult"
+                   | Le, false -> "ule"
+                   | Gt, false -> "ugt"
+                   | Ge, false -> "uge"
+                   | _ -> "eq"
+               in
+               simd_make ctx e.espan (simd_mask_name name)
+                 Sa_types.U8 lanes
+                 (List.map2 (fun x y -> emit_op sa_op x y) la lb)
+           | Add | Sub | Mul | Div | Rem | Bit_and | Bit_or
+           | Bit_xor | Shl | Shr ->
+               if is_float
+                  && List.mem op [ Bit_and; Bit_or; Bit_xor; Shl; Shr ]
+               then
+                 err e.espan
+                   "bitwise/shift operator on float SIMD lanes \
+                    is not in the slabob subset";
+               let bits = Sa_types.prim_type_bits elem in
+               let lane_op x y =
+                 match op with
+                 | Add -> emit_op (if is_float then "fadd" else "add") x y
+                 | Sub -> emit_op (if is_float then "fsub" else "sub") x y
+                 | Mul -> emit_op (if is_float then "fmul" else "mul") x y
+                 | Div ->
+                     emit_op
+                       (if is_float then "fdiv"
+                        else if is_signed_ty elem then "sdiv"
+                        else "udiv")
+                       x y
+                 | Rem ->
+                     emit_op
+                       (if is_float then "frem"
+                        else if is_signed_ty elem then "srem"
+                        else "urem")
+                       x y
+                 | Bit_and -> emit_op "and" x y
+                 | Bit_or -> emit_op "or" x y
+                 | Bit_xor -> emit_op "xor" x y
+                 | Shl ->
+                     let n =
+                       emit_op "and" y (string_of_int (bits - 1))
+                     in
+                     emit_op "shl" x n
+                 | Shr ->
+                     let n =
+                       emit_op "and" y (string_of_int (bits - 1))
+                     in
+                     emit_op
+                       (if is_signed_ty elem then "ashr" else "lshr")
+                       x n
+                 | _ -> x
+               in
+               simd_make ctx e.espan name elem lanes
+                 (List.map2 lane_op la lb)
+           | _ ->
+               err e.espan
+                 "SIMD operator is not in the slabob subset \
+                  (+ - * / % & | ^ << >> and comparisons are)")
+      | Some (name, _, _), Some (name2, _, _) ->
+          err e.espan
+            (Printf.sprintf
+               "SIMD operands have different lane types '%s' \
+                and '%s' in the slabob subset"
+               name name2)
+      | _ ->
+          err e.espan
+            "SIMD binary operation needs two lane values of \
+             the same type in the slabob subset")
+
+and lower_simd_method ctx env (e : expr) recv mname args
+    : (operand * ty) option =
+  let emit_op = u128_emit_op ctx in
+  match mask_info_of_ty (static_ty ctx env recv) with
+  | Some (mname_ty, base, elem, lanes) -> (
+      match (mname, args) with
+      | "select", [ a; b ] ->
+          let mask =
+            simd_load_lanes ctx env recv mname_ty Sa_types.U8 lanes
+          in
+          let la = simd_load_lanes ctx env a base elem lanes in
+          let lb = simd_load_lanes ctx env b base elem lanes in
+          let is_float = elem = Sa_types.F32 || elem = Sa_types.F64 in
+          let pick m x y =
+            if is_float then begin
+              (* branch select: bit select would corrupt NaN
+                 payloads / -0.0 through integer ops *)
+              let result = fresh_reg ctx in
+              emit ctx (result ^ " = 0.0 as f64");
+              let l_t = fresh_label ctx "SIMD_SEL_T" in
+              let l_e = fresh_label ctx "SIMD_SEL_E" in
+              let l_end = fresh_label ctx "SIMD_SEL_END" in
+              emit_terminator ctx
+                ("br " ^ m ^ " -> " ^ l_t ^ ", " ^ l_e);
+              emit_label ctx l_t;
+              emit ctx (result ^ " = " ^ x);
+              emit_terminator ctx ("jmp " ^ l_end);
+              emit_label ctx l_e;
+              emit ctx (result ^ " = " ^ y);
+              emit_terminator ctx ("jmp " ^ l_end);
+              emit_label ctx l_end;
+              result
+            end else u128_select ctx m x y
+          in
+          simd_make ctx e.espan base elem lanes
+            (List.map2 (fun m (x, y) -> pick m x y) mask
+               (List.combine la lb))
+          |> Option.some
+      | "to_bitmask", [] ->
+          let mask =
+            simd_load_lanes ctx env recv mname_ty Sa_types.U8 lanes
+          in
+          let acc = ref "0" in
+          List.iteri
+            (fun i m ->
+               let bit =
+                 if i = 0 then m
+                 else emit_op "shl" m (string_of_int i)
+               in
+               acc := emit_op "or" !acc bit)
+            mask;
+          (Reg !acc, Prim Sa_types.U64) |> Option.some
+      | ("any" | "all"), [] ->
+          let mask =
+            simd_load_lanes ctx env recv mname_ty Sa_types.U8 lanes
+          in
+          let acc = ref (if mname = "all" then "1" else "0") in
+          List.iter
+            (fun m ->
+               acc :=
+                 emit_op (if mname = "all" then "and" else "or")
+                   !acc m)
+            mask;
+          (Reg !acc, Prim Sa_types.I1) |> Option.some
+      | _ -> None)
+  | None -> (
+      match simd_info_of_ty (static_ty ctx env recv) with
+      | None -> None
+      | Some (name, elem, lanes) -> (
+          let is_float = elem = Sa_types.F32 || elem = Sa_types.F64 in
+          match (mname, args) with
+          | "to_array", [] ->
+              let ls = simd_load_lanes ctx env recv name elem lanes in
+              let stride = elem_stride elem in
+              let home = fresh_reg ctx in
+              emit ctx
+                (home ^ " = stack_alloc "
+                 ^ string_of_int (max 1 (lanes * stride)));
+              List.iteri
+                (fun i text ->
+                   let text =
+                     if elem = Sa_types.F32 then begin
+                       let r = fresh_reg ctx in
+                       emit ctx (r ^ " = fptrunc " ^ text ^ " as f32");
+                       r
+                     end else if is_integer_ty elem then
+                       operand_text (wrap ctx e.espan (Reg text) elem)
+                     else text
+                   in
+                   emit ctx
+                     ("store " ^ home ^ "+"
+                      ^ string_of_int (i * stride) ^ ", " ^ text
+                      ^ " as " ^ prim_name elem))
+                ls;
+              (Reg home, Array_ty (Prim elem, lanes)) |> Option.some
+          | ( "simd_eq" | "simd_ne" | "simd_lt" | "simd_le"
+            | "simd_gt" | "simd_ge" ),
+            [ arg ] ->
+              let op =
+                match mname with
+                | "simd_eq" -> Eq
+                | "simd_ne" -> Ne
+                | "simd_lt" -> Lt
+                | "simd_le" -> Le
+                | "simd_gt" -> Gt
+                | _ -> Ge
+              in
+              lower_simd_binary ctx env e op recv arg |> Option.some
+          | ( "abs" | "floor" | "ceil" | "sqrt" | "round"
+            | "trunc" | "fract" ),
+            [] ->
+              if not is_float then
+                err e.espan
+                  (Printf.sprintf
+                     "%s::%s is a float lane method in the \
+                      slabob SIMD subset"
+                     name mname);
+              let ls = simd_load_lanes ctx env recv name elem lanes in
+              let lane_fn x =
+                match mname with
+                | "abs" ->
+                    let b = emit_op "bitcast" x "as u64" in
+                    let m = emit_op "and" b "9223372036854775807" in
+                    emit_op "bitcast" m "as f64"
+                | "floor" | "ceil" | "sqrt" ->
+                    let sym =
+                      match mname with
+                      | "floor" -> "sa_math_floor"
+                      | "ceil" -> "sa_math_ceil"
+                      | _ -> "sa_math_sqrt"
+                    in
+                    if not (List.mem sym ctx.need_math) then
+                      ctx.need_math <- sym :: ctx.need_math;
+                    let r = fresh_reg ctx in
+                    emit ctx (r ^ " = call @" ^ sym ^ "(" ^ x ^ ")");
+                    r
+                | "trunc" -> lower_float_trunc ctx e.espan x
+                | "fract" ->
+                    let t = lower_float_trunc ctx e.espan x in
+                    emit_op "fsub" x t
+                | _ ->
+                    (* round: floor(x+0.5) / ceil(x-0.5) *)
+                    let ge = emit_op "fcmp_ge" x "0.0" in
+                    if not (List.mem "sa_math_floor" ctx.need_math)
+                    then
+                      ctx.need_math <- "sa_math_floor" :: ctx.need_math;
+                    if not (List.mem "sa_math_ceil" ctx.need_math)
+                    then
+                      ctx.need_math <- "sa_math_ceil" :: ctx.need_math;
+                    let xp = emit_op "fadd" x "0.5" in
+                    let fl = fresh_reg ctx in
+                    emit ctx
+                      (fl ^ " = call @sa_math_floor(" ^ xp ^ ")");
+                    let xm = emit_op "fsub" x "0.5" in
+                    let ce = fresh_reg ctx in
+                    emit ctx
+                      (ce ^ " = call @sa_math_ceil(" ^ xm ^ ")");
+                    let result = fresh_reg ctx in
+                    emit ctx (result ^ " = 0.0 as f64");
+                    let l_t = fresh_label ctx "SIMD_RND_T" in
+                    let l_e = fresh_label ctx "SIMD_RND_E" in
+                    let l_end = fresh_label ctx "SIMD_RND_END" in
+                    emit_terminator ctx
+                      ("br " ^ ge ^ " -> " ^ l_t ^ ", " ^ l_e);
+                    emit_label ctx l_t;
+                    emit ctx (result ^ " = " ^ fl);
+                    emit_terminator ctx ("jmp " ^ l_end);
+                    emit_label ctx l_e;
+                    emit ctx (result ^ " = " ^ ce);
+                    emit_terminator ctx ("jmp " ^ l_end);
+                    emit_label ctx l_end;
+                    result
+              in
+              simd_make ctx e.espan name elem lanes
+                (List.map lane_fn ls)
+              |> Option.some
+          | ("reduce_sum" | "reduce_min" | "reduce_max"), [] ->
+              let ls = simd_load_lanes ctx env recv name elem lanes in
+              let combine x y =
+                match mname with
+                | "reduce_sum" ->
+                    emit_op (if is_float then "fadd" else "add") x y
+                | _ ->
+                    let cmp =
+                      if is_float then
+                        emit_op
+                          (if mname = "reduce_min" then "fcmp_lt"
+                           else "fcmp_gt")
+                          x y
+                      else
+                        emit_op
+                          (match (mname, is_signed_ty elem) with
+                           | "reduce_min", true -> "slt"
+                           | "reduce_max", true -> "sgt"
+                           | "reduce_min", false -> "ult"
+                           | _ -> "ugt")
+                          x y
+                    in
+                    if is_float then begin
+                      let result = fresh_reg ctx in
+                      emit ctx (result ^ " = 0.0 as f64");
+                      let l_t = fresh_label ctx "SIMD_RED_T" in
+                      let l_e = fresh_label ctx "SIMD_RED_E" in
+                      let l_end = fresh_label ctx "SIMD_RED_END" in
+                      emit_terminator ctx
+                        ("br " ^ cmp ^ " -> " ^ l_t ^ ", " ^ l_e);
+                      emit_label ctx l_t;
+                      emit ctx (result ^ " = " ^ x);
+                      emit_terminator ctx ("jmp " ^ l_end);
+                      emit_label ctx l_e;
+                      emit ctx (result ^ " = " ^ y);
+                      emit_terminator ctx ("jmp " ^ l_end);
+                      emit_label ctx l_end;
+                      result
+                    end else u128_select ctx cmp x y
+              in
+              let acc =
+                List.fold_left combine (List.hd ls) (List.tl ls)
+              in
+              let acc =
+                if elem = Sa_types.F32 then begin
+                  let r = fresh_reg ctx in
+                  emit ctx (r ^ " = fptrunc " ^ acc ^ " as f32");
+                  r
+                end else acc
+              in
+              (Reg acc, Prim elem) |> Option.some
+          | "extract", [ idx ] -> (
+              match idx.edesc with
+              | Int_lit (lexeme, _) ->
+                  let i = int_of_string lexeme in
+                  if i < 0 || i >= lanes then
+                    err e.espan
+                      (Printf.sprintf
+                         "%s::extract lane %d is out of range \
+                          (0..%d) in the slabob SIMD subset"
+                         name i lanes);
+                  let ls =
+                    simd_load_lanes ctx env recv name elem lanes
+                  in
+                  let text = List.nth ls i in
+                  let text =
+                    if elem = Sa_types.F32 then begin
+                      let r = fresh_reg ctx in
+                      emit ctx (r ^ " = fptrunc " ^ text ^ " as f32");
+                      r
+                    end else text
+                  in
+                  (Reg text, Prim elem) |> Option.some
+              | _ ->
+                  err e.espan
+                    "SIMD extract needs a literal lane index in \
+                     the slabob subset")
+          | "replace", [ idx; value ] -> (
+              match idx.edesc with
+              | Int_lit (lexeme, _) ->
+                  let i = int_of_string lexeme in
+                  if i < 0 || i >= lanes then
+                    err e.espan
+                      (Printf.sprintf
+                         "%s::replace lane %d is out of range \
+                          (0..%d) in the slabob SIMD subset"
+                         name i lanes);
+                  let ls =
+                    simd_load_lanes ctx env recv name elem lanes
+                  in
+                  let expected =
+                    if elem = Sa_types.F32 then Prim Sa_types.F64
+                    else Prim elem
+                  in
+                  let (opnd, _ty) =
+                    lower_expr ctx env ~expected:(Some expected) value
+                  in
+                  let ls =
+                    List.mapi
+                      (fun j x ->
+                         if j = i then operand_text opnd else x)
+                      ls
+                  in
+                  simd_make ctx e.espan name elem lanes ls
+                  |> Option.some
+              | _ ->
+                  err e.espan
+                    "SIMD replace needs a literal lane index in \
+                     the slabob subset")
+          | _ -> None))
+
+and lower_simd_assoc ctx env (e : expr) tname mname args
+    : (operand * ty) option =
+  match simd_lane_ty tname with
+  | None -> None
+  | Some (elem, lanes) -> (
+      match (mname, args) with
+      | "splat", [ arg ] ->
+          let expected =
+            if elem = Sa_types.F32 then Prim Sa_types.F64
+            else Prim elem
+          in
+          let (opnd, _ty) =
+            lower_expr ctx env ~expected:(Some expected) arg
+          in
+          let text = operand_text opnd in
+          simd_make ctx e.espan tname elem lanes
+            (List.init lanes (fun _ -> text))
+          |> Option.some
+      | "from_array", [ arg ] ->
+          let (home, ae, n) = lower_array_value ctx env arg in
+          if n <> lanes then
+            err e.espan
+              (Printf.sprintf
+                 "%s::from_array needs %d lanes, got an array \
+                  of %d in the slabob SIMD subset"
+                 tname lanes n);
+          let stride = array_elem_stride ctx e.espan ae in
+          let texts =
+            List.init lanes (fun i ->
+                let r = fresh_reg ctx in
+                (match ae with
+                 | Prim t ->
+                     emit ctx
+                       (r ^ " = load " ^ home ^ "+"
+                        ^ string_of_int (i * stride) ^ " as "
+                        ^ prim_name t);
+                     if t = Sa_types.F32 then begin
+                       let r2 = fresh_reg ctx in
+                       emit ctx (r2 ^ " = fpext " ^ r ^ " as f64");
+                       r2
+                     end else r
+                 | _ ->
+                     err e.espan
+                       "SIMD from_array needs a primitive lane \
+                        array in the slabob subset"))
+          in
+          simd_make ctx e.espan tname elem lanes texts |> Option.some
+      | _ ->
+          err e.espan
+            (Printf.sprintf
+               "%s::%s is not in the slabob SIMD subset \
+                (splat/from_array are modelled)"
+               tname mname))
+
 and lower_binary ctx env ~expected (e : expr) op a b =
-  if is_u128_ty (static_ty ctx env a) || is_u128_ty (static_ty ctx env b)
+  if
+    simd_info_of_ty (static_ty ctx env a) <> None
+    || simd_info_of_ty (static_ty ctx env b) <> None
+    || mask_info_of_ty (static_ty ctx env a) <> None
+    || mask_info_of_ty (static_ty ctx env b) <> None
+  then lower_simd_binary ctx env e op a b
+  else if is_u128_ty (static_ty ctx env a) || is_u128_ty (static_ty ctx env b)
   then lower_u128_binary ctx env e op a b
   else begin
   (* Maps and sets have no binary operators in this subset
@@ -25522,6 +26717,21 @@ and lower_stmt ctx env (s : stmt) : env * bool =
               else Reg text
             in
             (opnd, Raw_ptr)
+        | Some (Slice_ty elem) when ty <> Slice_ty elem -> (
+            (* slabob R7-C: [&[T; n]] coerces to the annotated
+               [&[T]] slice view *)
+            match ty with
+            | Ref_ty (Array_ty (aelem, _))
+            | Mut_ref_ty (Array_ty (aelem, _))
+              when aelem = elem ->
+                let (ptr, len, _eelem) = slice_pair ctx env value in
+                Hashtbl.replace ctx.str_lens ptr len;
+                (Reg ptr, Slice_ty elem)
+            | _ ->
+                err s.sspan
+                  ("let '" ^ (name) ^ "' annotated "
+                   ^ ty_name (Slice_ty elem)
+                   ^ " but value has type " ^ ty_name ty))
         | Some t when t <> ty ->
             err s.sspan
               ("let '" ^ (name) ^ "' annotated " ^ ((ty_name t)) ^ " but value has type " ^ ((ty_name ty)))
@@ -26105,6 +27315,28 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                               emit ctx ((reg) ^ " = " ^ (r)));
                        ((name, (reg, ty, false)) :: env, false)
                      end
+                 | Struct_ty sname
+                   when simd_lane_ty sname <> None
+                        || simd_of_mask_name sname <> None ->
+                     (* Slabob R7-C: [v ^= x] on a SIMD lane
+                        binding copies lanes back into the
+                        existing home. *)
+                     let bin =
+                       { edesc =
+                           Binary
+                             (op,
+                              { edesc = Ident name; espan = s.sspan },
+                              value);
+                         espan = s.sspan }
+                     in
+                     let (opnd, _vty) =
+                       lower_expr ctx env ~expected:(Some ty) bin
+                     in
+                     let src = operand_text opnd in
+                     if src <> old_reg then
+                       copy_bytes ctx old_reg src
+                         (aggregate_size ctx s.sspan ty);
+                     (env, false)
                  | Struct_ty ("u128" | "i128") ->
                      (* Slabob R6: [v |= x] / [q <<= 1] on a
                         u128 binding copies the pair back into
@@ -26824,6 +28056,29 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                      let v = wrap ctx s.sspan opnd t in
                      emit ctx
                        ("store " ^ (addr) ^ "+0, " ^ ((operand_text v)) ^ " as " ^ ((prim_name t)))
+                 | Struct_ty sname
+                   when simd_lane_ty sname <> None
+                        || simd_of_mask_name sname <> None
+                        || sname = "u128" || sname = "i128" ->
+                     let bin =
+                       { edesc =
+                           Binary
+                             (op,
+                              { edesc = Ident "__sla_place_old";
+                                espan = s.sspan },
+                              value);
+                         espan = s.sspan }
+                     in
+                     let env' =
+                       ("__sla_place_old", (addr, fty, true)) :: env
+                     in
+                     let (opnd, _vty) =
+                       lower_expr ctx env' ~expected:(Some fty) bin
+                     in
+                     let src = operand_text opnd in
+                     if src <> addr then
+                       copy_bytes ctx addr src
+                         (aggregate_size ctx s.sspan fty)
                  | _ ->
                      err s.sspan
                        (Printf.sprintf
@@ -29901,6 +31156,14 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                  [ elem ] ->
                    Slice_ty elem
                | Some "Ref", [ Prim Sa_types.Ptr ] -> Prim Sa_types.Ptr
+               | Some "Ref", [ Struct_ty "String" ] ->
+                   Ref_ty (Prim Sa_types.Ptr)
+               | Some "Ref", [ elem ] -> Ref_ty elem
+               | Some "RefMut", [ Struct_ty "String" ] ->
+                   Mut_ref_ty (Prim Sa_types.Ptr)
+               | Some "RefMut", [ elem ] -> Mut_ref_ty elem
+               | Some "RefRef", [ elem ] -> Ref_ty elem
+               | Some "RefMutRef", [ elem ] -> Mut_ref_ty elem
                | Some _, [ elem ] -> elem
                | _ -> Struct_ty im.itype
              in
@@ -30027,6 +31290,10 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                               | Slice_ty _ | Prim Sa_types.Ptr ->
                                   [ { pname = "self"; pty = self_ty;
                                       pref = false; pmut = false; pborrow = false } ]
+                              | Ref_ty _ | Mut_ref_ty _ ->
+                                  [ { pname = "self"; pty = self_ty;
+                                      pref = true; pmut = false;
+                                      pborrow = false } ]
                               | t ->
                                   [ { pname = "self";
                                       pty = Ref_ty t; pref = true; pmut = false;
@@ -30075,6 +31342,14 @@ let rewrite_tuple_struct_ctors (prog : program) : program =
                           List.filter
                             (fun tp -> List.mem tp mentioned)
                             m.ftparams
+                        in
+                        let shape =
+                          match (shape, im.itype_args) with
+                          | ( ("Ref" | "RefMut" | "RefRef"
+                              | "RefMutRef"),
+                              [ Struct_ty n ] ) ->
+                              shape ^ "_" ^ n
+                          | _ -> shape
                         in
                         let fname =
                           if is_std then

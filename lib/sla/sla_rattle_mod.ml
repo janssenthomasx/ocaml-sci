@@ -1046,7 +1046,13 @@ let rename_decl env (decl : decl) : decl list =
       let ctx = decl_ctx env sd.sname in
       [ Struct
           { sd with
-            sname = mangle path sd.sname;
+            (* slabob R7-C: injected u128/SIMD lane structs
+               keep their builtin name across modules (the
+               lowering recognises them by name); duplicates
+               are deduped at assembly below *)
+            sname =
+              (if is_builtin_lane_ty_name sd.sname then sd.sname
+               else mangle path sd.sname);
             sfields =
               List.map
                 (fun (n, t) -> (n, rename_ty env ~ctx t))
@@ -1202,7 +1208,10 @@ let register_file tables module_paths enum_variants (file : mfile) =
               { mangled = mangle file.path f.fname; ekind = KFn }
       | Struct sd ->
           add_with_inline sd.sname
-            { mangled = mangle file.path sd.sname; ekind = KStruct }
+            { mangled =
+                (if is_builtin_lane_ty_name sd.sname then sd.sname
+                 else mangle file.path sd.sname);
+              ekind = KStruct }
       | Enum ed ->
           let mangled = mangle file.path ed.ename in
           add_with_inline ed.ename { mangled; ekind = KEnum };
@@ -1429,6 +1438,23 @@ let expand ~dir ~filename src : program option =
             let env = { tables; module_paths; enum_variants; file = mf } in
             List.concat_map (rename_decl env) (Option.get mf.prog).decls)
           files
+      in
+      (* slabob R7-C: one copy of each injected builtin lane
+         struct (u128/i128/SIMD/mask), however many modules
+         injected it *)
+      let seen_builtin = Hashtbl.create 16 in
+      let decls =
+        List.filter
+          (fun d ->
+             match d with
+             | Struct sd when is_builtin_lane_ty_name sd.sname ->
+                 if Hashtbl.mem seen_builtin sd.sname then false
+                 else begin
+                   Hashtbl.add seen_builtin sd.sname ();
+                   true
+                 end
+             | _ -> true)
+          decls
       in
       Some { decls }
     end

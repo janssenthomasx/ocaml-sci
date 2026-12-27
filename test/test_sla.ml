@@ -9723,10 +9723,13 @@ let test_slabob_rattle () =
   expect_run "slabob block comment radix return-arm empty bytes"
     "@rattle_compat; fn f(x: i64) -> i64 {      return match x { /* one */ 1 => 0o52, _ => return 0 }; }      fn main() -> i32 { /* outer /* inner */ still */      let s = b\"\"; return (f(1) + 0b0) as i32; }"
     42;
-  expect_sla_error "slabob simd type parse then loud"
-    "@rattle_compat; fn f(x: f64x4) -> i64 { return 42; } \
-     fn main() -> i32 { return 42; }"
-    "struct 'f64x4' is not declared";
+  (* slabob R7-C: SIMD lane types are modelled by scalar
+     fallback; see the R7-C cases at the end *)
+  expect_run "slabob simd type param exit42"
+    "@rattle_compat; fn f(x: f64x4) -> i64 { \
+       return x.to_array()[0] as i64; } \
+     fn main() -> i32 { return f(f64x4::splat(42.0)) as i32; }"
+    42;
   (* slabob R5-D batch1: block-tail assignment, enum payload
      extended patterns (op @ range, literal, nested @),
      slice rest patterns, const &[u8] byte string. *)
@@ -9971,7 +9974,134 @@ let test_slabob_rattle () =
        assert!(s.as_bytes().len() <= 2); 0u128 } \
      fn main() -> i32 { const W: u128 = pack(\"toolong\"); \
        return (W & 255u128) as i32; }"
-    "const evaluation panicked"
+    "const evaluation panicked";
+  (* slabob R7-C: const array lowering, u128 div/rem plus
+     checked surface, SIMD lane scalar fallback, lifetime
+     impl semantics.  All frontend lowering; the SA backend
+     is untouched. *)
+  expect_run "slabob r7c const nested array exit42"
+    "@rattle_compat; const Y: [[usize; 3]; 2] = \
+       [[1, 2, 3], [4, 5, 6]]; \
+     fn main() -> i32 { let i = 1usize; \
+       return (Y[i][2] + Y[0][2] + 33) as i32; }"
+    42;
+  expect_run "slabob r7c const tuple str array exit42"
+    "@rattle_compat; const M: [(&str, f64, f64); 2] = \
+       [(\"a\", 1.0, 2.0), (\"bb\", 3.0, 4.0)]; \
+     fn main() -> i32 { return (M[1].0.len() + M[0].1 as usize \
+       + 39) as i32; }"
+    42;
+  expect_run "slabob r7c const struct elem array exit42"
+    "@rattle_compat; struct V { x: f64 } \
+     const fn vf(x: f64) -> V { V { x } } \
+     const A: [V; 3] = [vf(1.0), vf(2.0), vf(39.0)]; \
+     fn main() -> i32 { return (A[0].x + A[2].x + 2.0) as i32; }"
+    42;
+  expect_run "slabob r7c u128 div rem exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let a = (1u128 << 100) + 12345u128; \
+       let b = (1u128 << 64) + 7u128; \
+       return ((a / b) % 1000u128 + (a % b) % 100u128 - 709u128) as i32; }"
+    42;
+  expect_run "slabob r7c u128 checked exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let big: u128 = 340282366920938463463374607431768211455u128; \
+       let a: u128 = 1000000u128; let q = match a.checked_div(7u128) { \
+         Some(v) => v, None => 0u128 }; \
+       let q2 = q % 100u128; let five: u128 = 5u128; let z = match five.checked_div(0u128) { \
+         Some(_) => 100u128, None => 0u128 }; \
+       let o = match big.checked_add(1u128) { \
+         Some(_) => 100u128, None => 0u128 }; \
+       return (q2 + z + o - 15u128) as i32; }"
+    42;
+  expect_run "slabob r7c i128 div rem checked exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let a = -100i128; \
+       let m = match (-170141183460469231731687303715884105728i128) \
+           .checked_div(-1i128) { Some(_) => 100i128, None => 0i128 }; \
+       return (0i128 - a / 7i128 - a % 7i128 + m + 26i128) as i32; }"
+    42;
+  expect_run "slabob r7c const u128 div exit42"
+    "@rattle_compat; const Q: u128 = ((1u128 << 90) / 3u128) % 1000u128; \
+     fn main() -> i32 { return (Q - 699u128) as i32; }"
+    42;
+  expect_run "slabob r7c simd f64x4 splat add exit42"
+    "@rattle_compat; use std::simd::f64x4; \
+     fn main() -> i32 { \
+       let v = f64x4::from_array([1.0, 2.0, 3.0, 4.0]) \
+         + f64x4::splat(10.0); \
+       return (v.to_array()[3] + v.reduce_sum() - 22.0) as i32; }"
+    42;
+  expect_run "slabob r7c simd swizzle select exit42"
+    "@rattle_compat; use std::simd::{f32x8, Select}; \
+     fn main() -> i32 { \
+       let v = f32x8::from_array([0.0, 1.0, 2.0, 3.0, \
+         40.0, 5.0, 6.0, 7.0]); \
+       let w = simd_swizzle!(v, [4, 5, 6, 7, 0, 1, 2, 3]); \
+       let m = w.simd_gt(f32x8::splat(10.0)); \
+       let x = m.select(w, f32x8::splat(2.0)); \
+       return (x.to_array()[0] as f64 + x.to_array()[1] as f64) as i32; }"
+    42;
+  expect_run "slabob r7c simd u8x32 bitmask exit42"
+    "@rattle_compat; use std::simd::u8x32; \
+     fn main() -> i32 { \
+       let mut a = [0u8; 32]; a[0] = 7; a[5] = 7; \
+       let v = u8x32::from_array(a); \
+       let m = v.simd_eq(u8x32::splat(7)); \
+       return (m.to_bitmask() + 9) as i32; }"
+    42;
+  expect_run "slabob r7c simd u32x8 compound closure exit42"
+    "@rattle_compat; use std::simd::{u32x8, f32x8, Select}; \
+     fn main() -> i32 { \
+       let mut v = u32x8::splat(40); v ^= u32x8::splat(2); \
+       let lt = |a: f32x8, b: f32x8| a.simd_lt(b).select(a, b); \
+       let x = lt(f32x8::splat(0.0), f32x8::splat(1.0)); \
+       return (v.to_array()[0] + x.to_array()[0] as u32) as i32; }"
+    42;
+  expect_sla_error "slabob r7c simd unknown method loud"
+    "@rattle_compat; use std::simd::f64x4; \
+     fn main() -> i32 { let v = f64x4::splat(1.0); \
+       return v.frobnicate() as i32; }"
+    "has no method";
+  expect_sla_error "slabob r7c simd swizzle oob loud"
+    "@rattle_compat; use std::simd::f32x8; \
+     fn main() -> i32 { let v = f32x8::splat(1.0); \
+       let w = simd_swizzle!(v, [9]); return w.to_array()[0] as i32; }"
+    "out of range";
+  expect_run "slabob r7c lifetime generic struct lit exit42"
+    "@rattle_compat; struct Near<'a, T> { s: &'a str, v: T } \
+     impl<'a, T> Near<'a, T> { fn get(&self) -> usize { self.s.len() } } \
+     fn main() -> i32 { let n = Near { s: \"hi\", v: 40 }; \
+       return (n.get() + n.v) as i32; }"
+    42;
+  expect_run "slabob r7c lifetime ref targets exit42"
+    "@rattle_compat; struct V3 { x: f64 } \
+     trait Piece { fn n(&self) -> i64; } \
+     impl<'a> Piece for &'a V3 { fn n(&self) -> i64 { self.x as i64 } } \
+     impl<'a> Piece for &'a String { \
+       fn n(&self) -> i64 { self.len() as i64 } } \
+     impl<'a, 'b> Piece for &'a &'b str { \
+       fn n(&self) -> i64 { self.len() as i64 } } \
+     fn main() -> i32 { let v = V3 { x: 40.0 }; \
+       let s = String::from(\"ab\"); let t = \"c\"; let r = &t; \
+       return ((&v).n() + (&s).n() + r.n() - 1) as i32; }"
+    42;
+  expect_run "slabob r7c lifetime slice span exit42"
+    "@rattle_compat; trait Span<T> { fn head(&self) -> i64; } \
+     impl<'a, T> Span<T> for &'a [T] { fn head(&self) -> i64 { 41 } } \
+     impl<'a> Span<u8> for &'a str { \
+       fn head(&self) -> i64 { self.len() as i64 } } \
+     fn main() -> i32 { let a = [1i64, 2, 3]; \
+       let s: &[i64] = &a; return (s.head() + \"x\".head()) as i32; }"
+    42;
+  expect_run "slabob r7c lifetime tuple struct derive exit42"
+    "@rattle_compat; #[derive(Clone, Copy)] \
+     struct Xml<'a>(pub &'a str); \
+     impl<'a> Xml<'a> { fn len(&self) -> i64 { self.0.len() as i64 } } \
+     fn main() -> i32 { let x = Xml(\"hello\"); let y = x; \
+       return (y.len() + x.clone().len() + 32) as i32; }"
+    42
+
 
 
 
