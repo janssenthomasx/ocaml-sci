@@ -14180,7 +14180,21 @@ and exec_body it fsig args =
          set_reg frame dst (eval_value it frame (Reg src));
          set_ty dst Ptr;
          incr pc
-     | Transfer _ -> incr pc
+     | Transfer _ | Assume_cap _ | Assert_cap _ | Register_contract _
+     | Assume_pred _ | Handle_fails _ -> incr pc
+     | Assert_pred { reg; op; bound } ->
+         let x = to_int64 (eval_value it frame (Reg reg)) in
+         let y = to_int64 (eval_value it frame bound) in
+         let ok =
+           match op with
+           | "lt" -> x < y | "le" -> x <= y | "gt" -> x > y
+           | "ge" -> x >= y | "eq" -> x = y | _ -> x <> y
+         in
+         if not ok then
+           raise
+             (Panic_exn
+                (63, Printf.sprintf "assert_pred %s %s failed" reg op));
+         incr pc
      | Memcpy { dst; src; n } | Memmove { dst; src; n } ->
          let dv = eval_value it frame dst in
          let sv = eval_value it frame src in

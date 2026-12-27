@@ -1,5 +1,39 @@
 type param = { pname : string; pty : Sa_types.prim_type; pcap : Sa_types.cap; pnominal : string option }
 
+(* fails effect kinds (cap-contract unit 3, muse 84953): closed set,
+   bitmask like cap_fs/cap_net.  Signature spelling [fails io,net],
+   empty set [fails none]. *)
+let fails_io_bit = 1
+let fails_net_bit = 2
+let fails_oom_bit = 4
+let fails_parse_bit = 8
+let fails_arith_bit = 16
+let fails_unknown_bit = 32
+let fails_all =
+  fails_io_bit lor fails_net_bit lor fails_oom_bit lor fails_parse_bit
+  lor fails_arith_bit lor fails_unknown_bit
+
+let fails_kind_bits =
+  [ ("io", fails_io_bit); ("net", fails_net_bit); ("oom", fails_oom_bit);
+    ("parse", fails_parse_bit); ("arith", fails_arith_bit);
+    ("unknown", fails_unknown_bit) ]
+
+let fails_mask_names mask =
+  let parts =
+    List.filter_map
+      (fun (n, b) -> if mask land b <> 0 then Some n else None)
+      fails_kind_bits
+  in
+  match parts with [] -> "none" | _ -> String.concat "+" parts
+
+let fails_mask_csv mask =
+  let parts =
+    List.filter_map
+      (fun (n, b) -> if mask land b <> 0 then Some n else None)
+      fails_kind_bits
+  in
+  match parts with [] -> "none" | _ -> String.concat "," parts
+
 type func_sig = {
   fid : int;
   fname : string;
@@ -9,6 +43,7 @@ type func_sig = {
   return_ty : Sa_types.prim_type;
   return_nominal : string option;
   return_fallible : bool;
+  fails_declared : int option; (* [fails io,net] clause; None = legacy *)
   entry : int;
   is_variadic : bool;
   ignored : bool;
@@ -67,6 +102,11 @@ let write_header s =
      | None -> Buffer.add_string b (prim_type_name s.return_ty));
     if s.return_fallible then Buffer.add_char b '!'
   end;
+  (match s.fails_declared with
+   | Some mask ->
+       Buffer.add_string b " fails ";
+       Buffer.add_string b (fails_mask_csv mask)
+   | None -> ());
   if has_body s then Buffer.add_char b ':';
   Buffer.contents b
 
@@ -251,6 +291,12 @@ type body =
   | Raw_cast of { dst : string; src : string }
   | Assume_safe of { dst : string; src : string }
   | Assume_borrow of { dst : string; src : string; mut : bool }
+  | Assume_cap of { cap : string; source : string }
+  | Assert_cap of { cap : string }
+  | Register_contract of { id : string; kind : string; line : int }
+  | Assume_pred of { reg : string; op : string; bound : value; source : string }
+  | Assert_pred of { reg : string; op : string; bound : value }
+  | Handle_fails of { mask : int; source : string }
   | Transfer of { container : string; value_reg : string }
   | Memcpy of { dst : value; src : value; n : value }
   | Memset of { dst : value; val_byte : value; n : value }
@@ -293,6 +339,12 @@ let kind_tag (b : body) : inst_kind_tag =
   | Raw_cast _ -> Raw_cast
   | Assume_safe _ -> Assume_safe
   | Assume_borrow _ -> Assume_borrow
+  | Assume_cap _ -> Assume_safe
+  | Assert_cap _ -> Assume_safe
+  | Register_contract _ -> Assume_safe
+  | Assume_pred _ -> Assume_safe
+  | Assert_pred _ -> Assume_safe
+  | Handle_fails _ -> Assume_safe
   | Transfer _ -> Transfer
   | Memcpy _ -> Memcpy
   | Memset _ -> Memset

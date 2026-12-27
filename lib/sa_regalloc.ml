@@ -411,6 +411,17 @@ let reg_rw_uncached labels (l : line) =
       if op = "xorps" && nops = 2 && ops.(0) = "xmm15" && ops.(1) = "xmm15" then (0, 0, K_ok)
       else if (op = "movups" || op = "movq") && nops = 2 && ops.(1) = "xmm15" && info.(0).o_mem then
         (info.(0).o_regs, 0, K_ok)
+      else if op = "call" && nops = 1
+              && (starts ".Lsa_clear_outline" ops.(0)
+                  || starts "sa_clear_outline" ops.(0)) then
+        (* SA_CLEAR_OUTLINE shared clear helper: reads rax (ptr,
+           preserved) and r11 (dyn size class), writes only
+           [rax, rax+cls) heap/stack-area memory -- never a
+           candidate slot -- and clobbers no GPR, flags or
+           xmm15 (only xmm0, unmodelled).  Modelling it as a
+           generic call would kill rax and let dead-code
+           passes delete the lea/mov that produced the ptr. *)
+        (bit 0 lor bit 9, 0, K_ok)
       else if op = "call" then begin
         if cs_preserve_all && nops = 1 && not (starts ".L" ops.(0)) then
           (* SysV call to an SA function or runtime entry: no rax input
@@ -1457,6 +1468,11 @@ let flags_dead labels (a : line array) i =
             (if Array.length ops = 1 && Hashtbl.mem labels ops.(0)
              then go (Hashtbl.find labels ops.(0)) (steps + 1) else false)
           else if op.[0] = 'j' || starts "set" op || starts "cmov" op || List.mem op flag_readers then false
+          else if op = "call" && Array.length ops = 1
+                  && (starts ".Lsa_clear_outline" ops.(0)
+                      || starts "sa_clear_outline" ops.(0)) then
+            (* clear helper preserves flags: keep scanning *)
+            go (i + 1) (steps + 1)
           else if op = "call" || op = "ret" || op = "ud2" then true
           else if List.mem op flag_writers then true
           else if List.mem op [ "mov"; "movzx"; "movsx"; "movsxd"; "lea"; "push"; "pop"; "leave";

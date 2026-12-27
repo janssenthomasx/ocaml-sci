@@ -697,7 +697,7 @@ let synth_sys_sig func args =
                pnominal = None })
           args;
       return_cap = None; return_ty = I64;
-      return_nominal = None; return_fallible = false;
+      return_nominal = None; return_fallible = false; fails_declared = None;
       entry = 0; is_variadic = false; ignored = false;
       should_panic = false } in
   (s, List.length args)
@@ -1350,6 +1350,8 @@ let process_inst st fctx idx =
       ignore
         (bind st fctx inst (rid fctx inst dst) Cap.mask_active ~ephemeral:true ())
   | Native _ -> ()
+  | Assume_cap _ | Assert_cap _ | Register_contract _ | Assume_pred _
+  | Assert_pred _ | Handle_fails _ -> ()
 
 (* Join of two predecessor states at a phi point. *)
 type join_result =
@@ -1638,6 +1640,8 @@ let collect_setup m fsig lo hi =
     | Va_op { operands; _ } -> List.iter add operands
     | Rdtsc dst -> add dst
     | Fence _ | Jmp _ | Early_return | Label _ | Native _ -> ()
+    | Assume_cap _ | Assert_cap _ | Register_contract _ | Assume_pred _
+    | Assert_pred _ | Handle_fails _ -> ()
   done;
   let names = Array.of_list (List.rev !order) in
   let ids = Hashtbl.create 64 in
@@ -2109,6 +2113,7 @@ let verify module_ =
   let profile = Sys.getenv_opt "SA_PROFILE" <> None in
   prof_cached := profile;
   let t_pre = if profile then Unix.gettimeofday () else 0.0 in
+  Cap_contract.check module_;
   let callees = precheck_calls module_ in
   (* verify-body clock starts after precheck: the old single t0
      counted precheck in both segments, inflating verify-body *)
