@@ -55,6 +55,12 @@ type ctx = {
   none_pat : ty -> pattern_desc;
   ok_pat : ty -> ty -> string -> pattern_desc;
   err_pat : ty -> ty -> string -> pattern_desc;
+  copy_field_ok : ty -> bool;
+  (* whether a struct/enum/generic field type may sit in a
+     [derive(Copy)] type (parser: declared [derive(Copy)]
+     in this file, or any type under [@rattle_compat;]
+     where Rattle already checked the derive; mono:
+     recursive layout check over concrete fields) *)
   some_ctor : ty -> expr -> expr_desc;
   none_ctor : ty -> expr_desc;
   ok_ctor : ty -> ty -> expr -> expr_desc;
@@ -105,7 +111,13 @@ let rec supported ctx derive ty =
           match ctx.res_payloads ty with
           | Some (t, e) ->
               supported ctx derive t && supported ctx derive e
-          | None -> derive <> "Copy"))
+          | None ->
+              derive <> "Copy"
+              || (ctx.copy_field_ok ty
+                  && (match ty with
+                      | Generic_ty (_, args) ->
+                          List.for_all (supported ctx derive) args
+                      | _ -> true))))
   | Slice_ty elem ->
       (* A slice is a non-owning (ptr, len) pair: [Copy]
          always, [Default] is the empty slice regardless of

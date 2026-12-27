@@ -9755,6 +9755,29 @@ let test_slabob_rattle () =
      fn main() -> i32 { let w = Wrap<i64> { v: 40 }; \
      let e = E<i64>::A(1); \
      return (w.get() + e.val()) as i32; }"
+    42;
+  (* slabob R5-D batch3: nested derive(Copy) over
+     struct/generic fields, array lengths by const name. *)
+  expect_run "slabob derive copy nested array len const exit42"
+    "@rattle_compat; \
+     #[derive(Clone, Copy)] struct Real(pub f64); \
+     #[derive(Clone, Copy)] \
+     struct V3 { x: Real, y: Real } \
+     #[derive(Clone, Copy)] \
+     struct Spring { hz: Real, sag: V3 } \
+     #[derive(Clone, Copy)] struct Wrap<T> { v: T } \
+     #[derive(Clone, Copy)] \
+     struct Outer { w: Wrap<i64>, n: i64 } \
+     const STACK: usize = 4; \
+     const KEPT: usize = STACK - 2; \
+     fn main() -> i32 { \
+     let s = Spring { hz: Real(38.0), \
+       sag: V3 { x: Real(1.0), y: Real(1.0) } }; \
+     let o = Outer { w: Wrap<i64> { v: 2 }, n: 1 }; \
+     let a: [i64; STACK] = [1, 0, 0, 0]; \
+     let b = [1; KEPT]; \
+     return (s.hz.0 + s.sag.x.0 + s.sag.y.0) as i32 \
+       + (o.w.v + o.n + a[0] + b[0] - 3) as i32; }"
     42
 
 

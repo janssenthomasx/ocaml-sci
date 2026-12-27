@@ -362,7 +362,75 @@ let rec ty_mentions_ty_var = function
       false
 
 let derive_ctx ctx : Sla_derive.ctx =
-  { opt_payload =
+  { copy_field_ok =
+      (fun ty ->
+         (* slabob R5-D: recursive layout check over the
+            concrete struct/enum fields (owning containers
+            reject); unknown/opaque names reject. *)
+         let visiting = Hashtbl.create 8 in
+         let rec go ty =
+           match ty with
+           | Prim (Sa_types.Void | Sa_types.Blob_handle
+                  | Sa_types.V128 | Sa_types.Ptr) -> false
+           | Prim _ | Raw_ptr | Ty_var _ -> true
+           | Array_ty (elem, _) | Slice_ty elem -> go elem
+           | Struct_ty name ->
+               if Hashtbl.mem visiting name then true
+               else begin
+                 Hashtbl.replace visiting name ();
+                 let fields =
+                   match Hashtbl.find_opt ctx.plain_structs name with
+                   | Some sd -> Some sd.sfields
+                   | None -> (
+                       match
+                         Hashtbl.find_opt ctx.inst_structs name
+                       with
+                       | Some sd -> Some sd.sfields
+                       | None -> None)
+                 in
+                 match fields with
+                 | Some fields ->
+                     List.for_all (fun (_, t) -> go t) fields
+                 | None -> false
+               end
+           | Enum_ty name -> (
+               match opt_payload_of ctx ty with
+               | Some payload -> go payload
+               | None -> (
+                   match res_payloads_of ctx ty with
+                   | Some (t, e) -> go t && go e
+                   | None ->
+                       if Hashtbl.mem visiting name then true
+                       else begin
+                         Hashtbl.replace visiting name ();
+                         let variants =
+                           match
+                             Hashtbl.find_opt ctx.plain_enums name
+                           with
+                           | Some ed -> Some ed.evariants
+                           | None -> (
+                               match
+                                 Hashtbl.find_opt ctx.inst_enums
+                                   name
+                               with
+                               | Some ed -> Some ed.evariants
+                               | None -> None)
+                         in
+                         match variants with
+                         | Some variants ->
+                             List.for_all
+                               (fun (v : enum_variant) ->
+                                  List.for_all
+                                    (fun (_, t) -> go t)
+                                    v.vfields)
+                               variants
+                         | None -> false
+                       end))
+           | Generic_ty (_, args) -> List.for_all go args
+           | _ -> false
+         in
+         go ty);
+    opt_payload =
       (function
        | Enum_ty m -> (
            match Hashtbl.find_opt ctx.inst_info m with

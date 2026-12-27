@@ -78,6 +78,13 @@ type state = {
      module register under [prefix__Trait] instead of
      colliding with a same-named outer trait *)
   mutable mod_prefix : string option;
+  (* slabob R5-D: types declared [derive(Copy)] so far in
+     this file, for nested [derive(Copy)] validation *)
+  copy_types : (string, unit) Hashtbl.t;
+  (* slabob R5-D: integer consts declared in this file, for
+     array lengths spelled by name ([[Real; STACK]],
+     [[0; KEPT]]) *)
+  const_lens : (string, int) Hashtbl.t;
 }
 
 let cur st = st.toks.(st.pos)
@@ -264,6 +271,26 @@ let parse_trait_path_fwd st =
    fixed arrays in the corpus are far below it. *)
 let parse_array_len st =
   match kind st with
+  | Sla_lexer.Ident name -> (
+      (* slabob R5-D: [[T; STACK]] / [[0; KEPT]] array length
+         by const name (same-file integer const prescanned
+         in [parse_program]) *)
+      match Hashtbl.find_opt st.const_lens name with
+      | Some n when n >= 0 && n <= 8192 ->
+          advance st; n
+      | Some n ->
+          err st
+            (Printf.sprintf
+               "array length const '%s' = %d is not in the sla \
+                unit 7 subset (length 0..8192)"
+               name n)
+      | None ->
+          err st
+            (Printf.sprintf
+               "array length const '%s' is not an integer const \
+                declared in this file (cross-module array \
+                length consts are not in the slabob subset yet)"
+               name))
   | Sla_lexer.Int_lit lexeme ->
       advance st;
       let clean =
@@ -5651,8 +5678,22 @@ let parse_macro_decl st =
    whose fields fall outside the subset.  Other derive names,
    duplicates, and empty lists are loud errors, never silent
    no-ops. *)
-let derive_ctx : Sla_derive.ctx =
-  { opt_payload =
+let derive_ctx_of st : Sla_derive.ctx =
+  { copy_field_ok =
+      (fun ty ->
+         (* Under [@rattle_compat;] the source derive was
+            checked by Rattle (bob's [Spring { hz: Real,
+            sag: V3 }] derives Copy over cross-module
+            types this file cannot see); plain SLA requires
+            the field type to have derived Copy earlier in
+            the file. *)
+         st.rattle_compat
+         ||
+         match ty with
+         | Struct_ty n | Enum_ty n | Generic_ty (n, _) ->
+             Hashtbl.mem st.copy_types n
+         | _ -> false);
+    opt_payload =
       (function
        | Generic_ty ("Option", [ t ]) -> Some t
        | _ -> None);
@@ -5728,7 +5769,10 @@ let derive_marker_impl sp tparams type_name default_tail names =
   | [] -> []
   | ms -> [ Impl { itype = type_name; itype_args = []; imethods = List.rev ms; ispan = sp } ]
 
-let synthesize_derive_impl _st (sd : struct_decl) names =
+let synthesize_derive_impl st (sd : struct_decl) names =
+  let derive_ctx = derive_ctx_of st in
+  if List.mem "Copy" names then
+    Hashtbl.replace st.copy_types sd.sname ();
   let sp = sd.sspan in
   if sd.stparams <> [] then begin
     Sla_derive.validate_fields derive_ctx sp ~kind:"struct"
@@ -5752,7 +5796,10 @@ let synthesize_derive_impl _st (sd : struct_decl) names =
     | [] -> []
     | ms -> [ Impl { itype = sd.sname; itype_args = []; imethods = ms; ispan = sp } ]
 
-let synthesize_derive_enum_impl _st (ed : enum_decl) names =
+let synthesize_derive_enum_impl st (ed : enum_decl) names =
+  let derive_ctx = derive_ctx_of st in
+  if List.mem "Copy" names then
+    Hashtbl.replace st.copy_types ed.ename ();
   if ed.etparams <> [] then begin
     List.iter
       (fun (v : enum_variant) ->
@@ -8323,8 +8370,168 @@ let parse_program ?seed ?(seed_complete = false) toks =
       in_async = false;
       sublanguages = [];
       saw_defer = false; rattle_compat = false;
-      no_range_expr = false; mod_prefix = None }
+      no_range_expr = false; mod_prefix = None;
+      copy_types = Hashtbl.create 16;
+      const_lens = Hashtbl.create 16 }
   in
+  (* slabob R5-D: prescan integer const declarations for
+     array lengths by name; a few passes so a const may
+     build on an earlier/later one.  Only simple integer
+     expressions (literals, known consts, + - * / % << >>
+     and parentheses) register; anything else simply does
+     not, and the array-length site errors loudly. *)
+  let scan_const_lens () =
+    let n = Array.length toks in
+    let kind_at i =
+      if i < n then toks.(i).Sla_lexer.kind else Sla_lexer.Eof
+    in
+    let eval toks_slice =
+      let arr = Array.of_list toks_slice in
+      let pos = ref 0 in
+      let peek () =
+        if !pos < Array.length arr then arr.(!pos).Sla_lexer.kind
+        else Sla_lexer.Eof
+      in
+      let rec expr () =
+        let v = shift () in
+        match peek () with
+        | Sla_lexer.Symbol Sla_lexer.Plus ->
+            incr pos; v + expr ()
+        | Sla_lexer.Symbol Sla_lexer.Minus ->
+            incr pos; v - expr ()
+        | _ -> v
+      and shift () =
+        let v = term () in
+        match peek () with
+        | Sla_lexer.Symbol Sla_lexer.Less_less ->
+            incr pos; v lsl term ()
+        | Sla_lexer.Symbol Sla_lexer.Greater_greater ->
+            incr pos; v lsr term ()
+        | _ -> v
+      and term () =
+        let v = factor () in
+        match peek () with
+        | Sla_lexer.Symbol Sla_lexer.Asterisk ->
+            incr pos; v * term ()
+        | Sla_lexer.Symbol Sla_lexer.Slash ->
+            incr pos;
+            let d = term () in
+            if d = 0 then raise Exit else v / d
+        | Sla_lexer.Symbol Sla_lexer.Percent ->
+            incr pos;
+            let d = term () in
+            if d = 0 then raise Exit else v mod d
+        | _ -> v
+      and factor () =
+        match peek () with
+        | Sla_lexer.Int_lit lexeme ->
+            incr pos;
+            let clean =
+              String.concat ""
+                (String.split_on_char '_' lexeme)
+            in
+            let clean =
+              let rec strip s =
+                let l = String.length s in
+                if
+                  l > 0
+                  && (match s.[l - 1] with
+                      | 'u' | 'i' | 's' -> true
+                      | _ -> false)
+                then strip (String.sub s 0 (l - 1))
+                else s
+              in
+              (* strip a trailing type suffix like [usize] *)
+              let rec find i =
+                if i >= String.length clean then clean
+                else if
+                  (clean.[i] >= '0' && clean.[i] <= '9')
+                  || clean.[i] = 'x' || clean.[i] = 'b'
+                  || clean.[i] = 'o'
+                  || (clean.[i] >= 'a' && clean.[i] <= 'f')
+                  || (clean.[i] >= 'A' && clean.[i] <= 'F')
+                then find (i + 1)
+                else String.sub clean 0 i
+              in
+              ignore strip;
+              find 0
+            in
+            (match int_of_string_opt clean with
+             | Some v -> v
+             | None -> raise Exit)
+        | Sla_lexer.Ident name -> (
+            incr pos;
+            match Hashtbl.find_opt st.const_lens name with
+            | Some v -> v
+            | None -> raise Exit)
+        | Sla_lexer.Symbol Sla_lexer.Minus ->
+            incr pos; -factor ()
+        | Sla_lexer.Symbol Sla_lexer.L_paren ->
+            incr pos;
+            let v = expr () in
+            (match peek () with
+             | Sla_lexer.Symbol Sla_lexer.R_paren -> incr pos
+             | _ -> raise Exit);
+            v
+        | _ -> raise Exit
+      in
+      try
+        let v = expr () in
+        if !pos = Array.length arr then Some v else None
+      with Exit -> None
+    in
+    for _pass = 1 to 4 do
+      let i = ref 0 in
+      while !i < n do
+        (match (kind_at !i, kind_at (!i + 1)) with
+         | Sla_lexer.Keyword "const", Sla_lexer.Ident name
+           when not (Hashtbl.mem st.const_lens name) -> (
+             (* find [=] then slice to [;] at depth zero *)
+             let j = ref (!i + 2) in
+             while
+               !j < n
+               && kind_at !j <> Sla_lexer.Symbol Sla_lexer.Equal
+               && kind_at !j <> Sla_lexer.Symbol Sla_lexer.Semicolon
+             do
+               incr j
+             done;
+             if kind_at !j = Sla_lexer.Symbol Sla_lexer.Equal
+             then begin
+               let k = ref (!j + 1) in
+               let depth = ref 0 in
+               while
+                 !k < n
+                 && not
+                      (!depth = 0
+                      && kind_at !k
+                         = Sla_lexer.Symbol Sla_lexer.Semicolon)
+               do
+                 (match kind_at !k with
+                  | Sla_lexer.Symbol
+                      (Sla_lexer.L_paren | Sla_lexer.L_bracket
+                      | Sla_lexer.L_brace) ->
+                      incr depth
+                  | Sla_lexer.Symbol
+                      (Sla_lexer.R_paren | Sla_lexer.R_bracket
+                      | Sla_lexer.R_brace) ->
+                      decr depth
+                  | _ -> ());
+                 incr k
+               done;
+               let slice =
+                 Array.to_list (Array.sub toks (!j + 1) (!k - !j - 1))
+               in
+               (match eval slice with
+                | Some v -> Hashtbl.replace st.const_lens name v
+                | None -> ());
+               i := !k
+             end)
+         | _ -> ());
+        incr i
+      done
+    done
+  in
+  scan_const_lens ();
   let decls = ref [] in
   while kind st <> Sla_lexer.Eof do
     decls := List.rev_append (parse_decl st) !decls
