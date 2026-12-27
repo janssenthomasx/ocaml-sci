@@ -9526,7 +9526,94 @@ let test_slabob_rattle () =
      loop { i = i + 1; if i < 2 { continue } break }; \
      let s = if i == 2 { 0 } else { continue }; \
      return (p.x + p.y + c.go() + f(0) + i as u64 + s) as i32 - 2; }"
-    42
+    42  ;
+  (* slabob R5-C: println!/print!/eprintln!/format! macros,
+     compound shift/xor assignment, \x/\u escapes, extended
+     match patterns, let array destructuring, uninitialized
+     let, tuple assignment, dyn Fn / u128 / SIMD parse
+     surface.  eprintln! writes to stdout in this subset
+     (no stderr extern on the SA runtime surface). *)
+  expect_run_stdout "slabob println! print! eprintln! format!"
+    "@rattle_compat; fn main() -> i32 { \
+     println!(\"hello {} {:?}\", 42, true); \
+     print!(\"no-nl {}\", 7); eprintln!(\" err {}\", 1); \
+     println!(); let s = format!(\"v={}\", 42); \
+     println!(\"{}\", s); return 42; }"
+    42 "hello 42 true\nno-nl 7 err 1\n\nv=42\n";
+  expect_run "slabob compound shift xor assign exit42"
+    "@rattle_compat; fn main() -> i32 { let mut x = 168; \
+     x >>= 2; x <<= 1; x ^= 10; return (x - 52) as i32; }"
+    42;
+  expect_run_stdout "slabob hex and unicode escapes"
+    "@rattle_compat; fn main() -> i32 { \
+     println!(\"{}\", \"\\x2a\\u{41}\"); return 42; }"
+    42 "*A\n";
+  expect_sla_error "slabob bad hex escape rejected"
+    "@rattle_compat; fn main() -> i32 { let s = \"\\xzz\"; \
+     return 42; }"
+    "needs two hex digits";
+  expect_run "slabob match literal string const char or range"
+    "@rattle_compat; const K: i64 = 7; \
+     fn main() -> i32 { let x = 7; \
+     let a = match x { 1 => 1, K => 40, _ => 0 }; \
+     let s = \"hi\"; \
+     let b = match s { \"hi\" => 1, _ => 0 }; \
+     let c = match 46 { 46 | 47 => 1, _ => 0 }; \
+     let d = match x { 3..=9 => 0, _ => 9 }; \
+     return (a + b + c + d) as i32; }"
+    42;
+  expect_run "slabob match tuple array some-literal guard at"
+    "@rattle_compat; const OP_EQ: i64 = 3; \
+     const OP_GE: i64 = 9; \
+     fn main() -> i32 { let p = (1, 41); \
+     let a = match p { (1, b) if b > 40 => 1, _ => 0 }; \
+     let arr = [40, 2]; \
+     let b = match arr { [x, 2] => x, _ => 0 }; \
+     let o: Option<i64> = Some(5); \
+     let c = match o { Some(5) => 1, Some(v) => v, \
+       None => 0 }; \
+     let d = match 5 { op @ OP_EQ..=OP_GE => op - 5, \
+       _ => 9 }; \
+     return (a + b + c + d) as i32; }"
+    42;
+  expect_run "slabob if-let tuple pattern exit42"
+    "@rattle_compat; fn main() -> i32 { let p = (40, 2); \
+     if let (a, b) = p { return (a + b) as i32; } \
+     return 0; }"
+    42;
+  expect_run "slabob let array destructure exit42"
+    "@rattle_compat; fn main() -> i32 { \
+     let a = [10, 20, 12]; let [x, y, z] = a; \
+     let [mut m, n] = [0, 0]; m = x + y + z + n; \
+     return m as i32; }"
+    42;
+  expect_run "slabob let uninitialized then assign exit42"
+    "@rattle_compat; fn main() -> i32 { let mut x: i64; \
+     x = 40; let y; y = 2; return (x + y) as i32; }"
+    42;
+  expect_run "slabob tuple assignment swap exit42"
+    "@rattle_compat; fn main() -> i32 { let mut a = 1; \
+     let mut b = 41; (a, b) = (b, a); \
+     return (a + b) as i32; }"
+    42;
+  expect_sla_error "slabob dyn Fn param loud downstream"
+    "@rattle_compat; \
+     fn apply(f: &dyn Fn(i64) -> i64, x: i64) -> i64 { \
+       return f(x); } \
+     fn main() -> i32 { return 42; }"
+    "closure parameters are not in the sla unit 12 subset";
+  expect_sla_error "slabob u128 parse then loud, no truncation"
+    "@rattle_compat; fn f(x: u128) -> i64 { return 42; } \
+     fn main() -> i32 { return 42; }"
+    "struct 'u128' is not declared";
+  expect_run "slabob block comment radix return-arm empty bytes"
+    "@rattle_compat; fn f(x: i64) -> i64 {      return match x { /* one */ 1 => 0o52, _ => return 0 }; }      fn main() -> i32 { /* outer /* inner */ still */      let s = b\"\"; return (f(1) + 0b0) as i32; }"
+    42;
+  expect_sla_error "slabob simd type parse then loud"
+    "@rattle_compat; fn f(x: f64x4) -> i64 { return 42; } \
+     fn main() -> i32 { return 42; }"
+    "struct 'f64x4' is not declared"
+
 
 
 let () =
@@ -9534,6 +9621,12 @@ let () =
   | _ :: "--run-file" :: path :: _ -> run_file path
   | _ :: "--lex-file" :: path :: _ -> lex_file path
   | _ :: "--dump-sa" :: path :: _ -> dump_sa path
+  | _ :: "--only-slabob" :: _ ->
+      (* subset run for slabob rounds; the full suite is GHA *)
+      test_slabob_rattle ();
+      Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
+        !passed !failed 0;
+      if !failed > 0 then exit 1
   | _ ->
       test_lexer ();
       test_frontend ();

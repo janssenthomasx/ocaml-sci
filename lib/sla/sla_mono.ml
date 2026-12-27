@@ -1117,7 +1117,8 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
                             f.ret_ty ))
                  | None -> None)))
   | Call ("str_eq", _) -> Some (Prim Sa_types.I1)
-  | Call ("println", _) -> Some (Prim Sa_types.Void)
+  | Call (("println" | "print" | "eprintln" | "eprint"), _) ->
+      Some (Prim Sa_types.Void)
   | Call ("panic", _) -> Some (Prim Sa_types.Void)
   | Call ("format", _) -> Some (Prim Sa_types.Ptr)
   | Call ("len", _) -> Some (Prim Sa_types.I32)
@@ -1504,14 +1505,30 @@ and block_tail_ty ctx subst env (b : block) : ty option =
              let ty =
                match ann with
                | Some t -> Some (resolve_ty ctx subst s.sspan t)
-               | None -> infer_ty ctx subst env value
+               | None ->
+                   (match infer_ty ctx subst env value with
+                    | Some _ as t -> t
+                    | None ->
+                        (match value.edesc with
+                         | Int_lit _
+                         | Unary (Neg, { edesc = Int_lit _; _ }) ->
+                             Some (Prim Sa_types.I64)
+                         | _ -> None))
              in
              (match ty with Some t -> (name, t) :: env | None -> env)
          | _ -> env)
       env b.stmts
   in
   match b.tail with
-  | Some t -> infer_ty ctx subst env t
+  | Some t ->
+      (match infer_ty ctx subst env t with
+       | Some _ as ty -> ty
+       | None ->
+           (match t.edesc with
+            | Int_lit _
+            | Unary (Neg, { edesc = Int_lit _; _ }) ->
+                Some (Prim Sa_types.I64)
+            | _ -> None))
   | None -> None
 
 and closure_param_tys ctx subst env (params : closure_param list)
