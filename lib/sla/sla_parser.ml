@@ -85,6 +85,20 @@ type state = {
      array lengths spelled by name ([[Real; STACK]],
      [[0; KEPT]]) *)
   const_lens : (string, int) Hashtbl.t;
+  (* slabob R6 const-eval: known [const fn]s and top-level
+     consts (this file's prescan plus the whole-program seed
+     from [Sla_rattle_mod]), evaluated local [const] bindings
+     in scope for array lengths ([[u8; S.1]]), the const
+     generic parameters of the declaration being parsed
+     ([first<const N: usize>]), and whether a [u128]/[i128]
+     type or literal appeared (the pair struct declaration is
+     injected at [parse_program] exit). *)
+  mutable const_env : Sla_const_eval.env;
+  mutable const_locals : (string * Sla_const_eval.value) list;
+  mutable const_tparams : string list;
+  mutable last_const_tparams : string list;
+  mutable saw_u128 : bool;
+  mutable saw_i128 : bool;
 }
 
 let cur st = st.toks.(st.pos)
@@ -270,27 +284,106 @@ let parse_trait_path_fwd st =
    The cap keeps whole-array copy unrolling bounded; referee
    fixed arrays in the corpus are far below it. *)
 let parse_array_len st =
+  let check_len name n =
+    if n >= 0 && n <= 8192 then n
+    else
+      err st
+        (Printf.sprintf
+           "array length const '%s' = %d is not in the sla \
+            unit 7 subset (length 0..8192)"
+           name n)
+  in
   match kind st with
   | Sla_lexer.Ident name -> (
-      (* slabob R5-D: [[T; STACK]] / [[0; KEPT]] array length
-         by const name (same-file integer const prescanned
-         in [parse_program]) *)
-      match Hashtbl.find_opt st.const_lens name with
-      | Some n when n >= 0 && n <= 8192 ->
-          advance st; n
-      | Some n ->
-          err st
-            (Printf.sprintf
-               "array length const '%s' = %d is not in the sla \
-                unit 7 subset (length 0..8192)"
-               name n)
-      | None ->
-          err st
-            (Printf.sprintf
-               "array length const '%s' is not an integer const \
-                declared in this file (cross-module array \
-                length consts are not in the slabob subset yet)"
-               name))
+      let peek off =
+        st.toks.(min (st.pos + off) (Array.length st.toks - 1))
+          .Sla_lexer.kind
+      in
+      match (peek 1, peek 2) with
+      | Sla_lexer.Symbol Sla_lexer.Dot, Sla_lexer.Int_lit lexeme
+        when st.rattle_compat -> (
+          (* slabob R6: [[u8; S.1]] -- a const tuple field as
+             an array length (bob's [t!] macro body).  [S] is
+             the evaluated local [const] registered by
+             [parse_let]. *)
+          match List.assoc_opt name st.const_locals with
+          | Some v -> (
+              let idx = int_of_string_opt lexeme in
+              let field =
+                match (v, idx) with
+                | Sla_const_eval.VArr a, Some i
+                  when i >= 0 && i < Array.length a ->
+                    Some a.(i)
+                | Sla_const_eval.VTuple vs, Some i ->
+                    List.nth_opt vs i
+                | _ -> None
+              in
+              match field with
+              | Some (Sla_const_eval.VInt n) ->
+                  advance st; advance st; advance st;
+                  check_len (name ^ "." ^ lexeme) (Int64.to_int n)
+              | _ ->
+                  err st
+                    (Printf.sprintf
+                       "array length '%s.%s' is not an integer \
+                        field of an evaluated const tuple"
+                       name lexeme))
+          | None ->
+              err st
+                (Printf.sprintf
+                   "array length '%s.%s': '%s' is not an \
+                    evaluated const in scope"
+                   name lexeme name))
+      | _ -> (
+          (* slabob R5-D: [[T; STACK]] / [[0; KEPT]] array
+             length by const name (same-file integer const
+             prescanned in [parse_program]); R6 adds evaluated
+             local consts, const-generic parameters (the [-1]
+             sentinel, resolved by const evaluation at the
+             call site and loud anywhere else), and seeded
+             cross-module consts. *)
+          match List.assoc_opt name st.const_locals with
+          | Some (Sla_const_eval.VInt n) when st.rattle_compat ->
+              advance st;
+              check_len name (Int64.to_int n)
+          | _ -> (
+              match Hashtbl.find_opt st.const_lens name with
+              | Some n ->
+                  advance st;
+                  check_len name n
+              | None ->
+                  if List.mem name st.const_tparams then begin
+                    advance st; -1
+                  end else if st.rattle_compat then begin
+                    let evaluated =
+                      try
+                        Some
+                          (Sla_const_eval.eval_const_name st.const_env
+                             ~home:[] (span st) name)
+                      with
+                      | Sla_const_eval.Not_const _ -> None
+                      | Sla_const_eval.Const_error (sp, msg) ->
+                          Sla_error.error sp msg
+                    in
+                    match evaluated with
+                    | Some (Sla_const_eval.VInt n) ->
+                        advance st;
+                        check_len name (Int64.to_int n)
+                    | _ ->
+                        err st
+                          (Printf.sprintf
+                             "array length const '%s' is not an \
+                              integer const declared in this file \
+                              or seeded from another module"
+                             name)
+                  end else
+                    err st
+                      (Printf.sprintf
+                         "array length const '%s' is not an integer \
+                          const declared in this file (cross-module \
+                          array length consts are not in the slabob \
+                          subset yet)"
+                         name))))
   | Sla_lexer.Int_lit lexeme ->
       advance st;
       let clean =
@@ -308,6 +401,33 @@ let parse_array_len st =
       err st
         (Printf.sprintf "expected an array length, found %s"
            (Sla_lexer.describe (cur st)))
+
+(* Slabob R6 const-eval at a [const] declaration site: try to
+   evaluate [value] with the known const fns/consts and the
+   evaluated local consts in scope.  The annotation's array
+   length, when present, is the const-generic argument of a
+   [first<const N>] call.  Returns the value on success;
+   [Not_const] is [None] (the caller decides whether a
+   fallback is legal), a hard const failure (assert/div0/
+   bounds) is a loud parse error at its span. *)
+let try_const_eval st ann (value : expr) : Sla_const_eval.value option =
+  let env = st.const_env in
+  let saved_len = env.Sla_const_eval.generic_len in
+  env.Sla_const_eval.generic_len <-
+    (match ann with
+     | Some (Array_ty (_, n)) when n >= 0 -> Some n
+     | _ -> saved_len);
+  let locals =
+    List.map (fun (n, v) -> (n, ref v)) st.const_locals
+  in
+  let result =
+    try Some (Sla_const_eval.eval_expr env ~home:[] locals value)
+    with
+    | Sla_const_eval.Not_const _ -> None
+    | Sla_const_eval.Const_error (sp, msg) -> Sla_error.error sp msg
+  in
+  env.Sla_const_eval.generic_len <- saved_len;
+  result
 
 (* Consume the closing [>] of a generic argument list.  The
    lexer folds [>>] into one token; split it so nested
@@ -874,15 +994,19 @@ and parse_ty_primary ?(sugar_ok = true) st =
                     && name.[0] >= 'A' && name.[0] <= 'Z'
                   then Struct_ty qname
                   else if
-                    (* slabob R5-C parse+record only: [u128]/
-                       [i128] and SIMD lane types ([f64x4],
+                    (* slabob R5-C: SIMD lane types ([f64x4],
                        [f32x8], ...) parse as opaque struct
                        types so declarations/annotations/
-                       casts advance; width/lane semantics
-                       are NOT modelled (no silent truncation
-                       to u64, no lane mapping), so arithmetic
-                       on them fails loudly downstream naming
-                       the type. *)
+                       casts advance; lane semantics are NOT
+                       modelled (no lane mapping), so
+                       arithmetic on them fails loudly
+                       downstream naming the type.  R6:
+                       [u128]/[i128] are the (lo, hi) pair
+                       struct injected at [parse_program]
+                       exit in rattle mode, with const-eval
+                       and a runtime operator subset in the
+                       lowering; plain SLA keeps the opaque
+                       reading. *)
                     name = "u128" || name = "i128"
                     || (let n = String.length name in
                         n >= 4
@@ -899,7 +1023,13 @@ and parse_ty_primary ?(sugar_ok = true) st =
                                    (String.sub name (x + 1)
                                       (n - x - 1))
                             with Not_found -> false))
-                  then Struct_ty name
+                  then begin
+                    if st.rattle_compat && name = "u128" then
+                      st.saw_u128 <- true;
+                    if st.rattle_compat && name = "i128" then
+                      st.saw_i128 <- true;
+                    Struct_ty name
+                  end
                   else if name = "Option" || name = "Result" then
                     err st
                       (Printf.sprintf
@@ -1875,8 +2005,30 @@ and parse_primary st =
   match kind st with
   | Sla_lexer.Int_lit lexeme ->
       advance st;
-      let suf = int_suffix_ty st lexeme in
-      { edesc = Int_lit (lexeme, suf); espan = sp }
+      if st.rattle_compat && Sla_const_eval.is_u128_lexeme lexeme then begin
+        (* slabob R6: [1u128] / [0xffff...u128] materialise as
+           the (lo, hi) pair struct literal. *)
+        let (lo, hi) =
+          try Sla_const_eval.u128_of_lexeme lexeme
+          with Sla_const_eval.Not_const msg -> err st msg
+        in
+        let is_i128 =
+          let n = String.length lexeme in
+          n >= 4 && String.sub lexeme (n - 4) 4 = "i128"
+        in
+        if is_i128 then st.saw_i128 <- true else st.saw_u128 <- true;
+        Sla_const_eval.expr_of_value sp (Sla_const_eval.VU128 (lo, hi))
+        |> fun e ->
+        if is_i128 then
+          match e.edesc with
+          | Struct_lit (_, fields, update) ->
+              { edesc = Struct_lit ("i128", fields, update); espan = sp }
+          | _ -> e
+        else e
+      end else begin
+        let suf = int_suffix_ty st lexeme in
+        { edesc = Int_lit (lexeme, suf); espan = sp }
+      end
   | Sla_lexer.Float_lit lexeme ->
       advance st;
       let clean =
@@ -4193,6 +4345,33 @@ and parse_let st =
              unsupported st "let-else without a pattern"
          | _ -> ());
         expect_sym st Sla_lexer.Semicolon "';'";
+        let value =
+          if is_const_kw && st.rattle_compat then begin
+            (* Slabob R6: a local [const] is evaluated now
+               (bob's [t!]/[w!]/[m!]/[k!] macro bodies) and
+               materialised as a literal, so the runtime
+               binding carries the packed bytes/word/message
+               index and later array lengths ([[u8; S.1]])
+               resolve against the registered value.  A value
+               that mentions a known const fn must evaluate:
+               falling back to a runtime call would silently
+               change the constant's meaning.  Other values
+               keep the ordinary runtime form. *)
+            match try_const_eval st ann value with
+            | Some v ->
+                st.const_locals <- (name, v) :: st.const_locals;
+                Sla_const_eval.expr_of_value ?ty:ann sp v
+            | None ->
+                if Sla_const_eval.mentions_const_fn st.const_env value
+                then
+                  err st
+                    (Printf.sprintf
+                       "const '%s' calls a const fn but is not \
+                        const-evaluable in the slabob subset"
+                       name)
+                else value
+          end else value
+        in
         [ { sdesc =
               (if immutable then Let_const (name, ann, value)
                else Let (name, ann, value));
@@ -4515,6 +4694,7 @@ let parse_params st =
 (* Generic type parameter list [<T, U>] after a declaration
    name (unit 13); empty when no [<] follows. *)
 let parse_tparams st =
+  st.last_const_tparams <- [];
   match kind st with
   | Sla_lexer.Symbol Sla_lexer.Less_than ->
       advance st;
@@ -4523,12 +4703,16 @@ let parse_tparams st =
           if accept_sym st Sla_lexer.Comma then go acc
           else List.rev acc
         else
-        let () =
+        let is_const_param =
           (* [const N: usize] parameter (slabob P0-B): recorded
-             by name like a type parameter; using it as an
-             array length stays a loud error at that site. *)
-          if accept_kw st "const" then () in
+             by name like a type parameter; R6 also records it
+             in [last_const_tparams] so [[u8; N]] parses to the
+             const-generic sentinel length. *)
+          accept_kw st "const"
+        in
         let name = expect_ident st "a type parameter name" in
+        if is_const_param then
+          st.last_const_tparams <- name :: st.last_const_tparams;
         if List.mem name acc then
           err st
             (Printf.sprintf "duplicate type parameter '%s'" name);
@@ -4561,6 +4745,12 @@ let parse_func ?(fcaps = None) ?(ffails = None) ?(is_pub = false) ?(fno_mangle =
     unsupported st "generic extern functions";
   let saved_tparams = st.tparams in
   st.tparams <- ftparams;
+  let saved_const_tparams = st.const_tparams in
+  st.const_tparams <- st.last_const_tparams;
+  (* evaluated consts in scope at the declaration (top-level
+     consts) stay visible in the body; locals added while
+     parsing the body are dropped on exit *)
+  let saved_const_locals = st.const_locals in
   let (params, variadic, prologue) = parse_params st in
   let (is_variadic, va_name) =
     match variadic with
@@ -4621,6 +4811,8 @@ let parse_func ?(fcaps = None) ?(ffails = None) ?(is_pub = false) ?(fno_mangle =
           is_async = false; fspan = sp }
   in
   st.tparams <- saved_tparams;
+  st.const_tparams <- saved_const_tparams;
+  st.const_locals <- saved_const_locals;
   result
 
 let parse_struct_decl st =
@@ -5420,6 +5612,41 @@ let parse_const_decl st =
   expect_sym st Sla_lexer.Equal "'=' in const declaration";
   let cvalue = parse_expr st in
   expect_sym st Sla_lexer.Semicolon "';' after const declaration";
+  let cvalue =
+    if st.rattle_compat then begin
+      (* Slabob R6: register the declaration for later const
+         evaluation and array lengths, and materialise the
+         value when it calls a const fn ([const EPS: Real =
+         rl(1e-7)]) or its type is outside the lowering's
+         unit-8 const fold (tuple/struct/u128 consts).
+         Plain scalar/array/slice consts keep their written
+         form so the existing fold (with its overflow
+         checks) still owns them. *)
+      Sla_const_eval.register_const st.const_env ~path:[]
+        { cname; cty; cvalue; cspan = sp };
+      let needs_materialise =
+        Sla_const_eval.mentions_const_fn st.const_env cvalue
+        ||
+        match cty with
+        | Struct_ty _ | Generic_ty ("__SlaTuple", _) -> true
+        | _ -> false
+      in
+      match try_const_eval st (Some cty) cvalue with
+      | Some v ->
+          st.const_locals <- (cname, v) :: st.const_locals;
+          if needs_materialise then
+            Sla_const_eval.expr_of_value ~ty:cty sp v
+          else cvalue
+      | None ->
+          if needs_materialise then
+            err st
+              (Printf.sprintf
+                 "const '%s' is not const-evaluable in the \
+                  slabob subset"
+                 cname)
+          else cvalue
+    end else cvalue
+  in
   Const { cname; cty; cvalue; cspan = sp }
 
 (* After [extern]: an optional ABI string (["C"] and
@@ -6865,7 +7092,21 @@ let rec parse_decl st : decl list =
   | Sla_lexer.Keyword "enum" ->  [parse_enum_decl st]
   | Sla_lexer.Keyword "impl" ->  [parse_impl_decl st]
   | Sla_lexer.Keyword "trait" ->  [parse_trait_decl st]
-  | Sla_lexer.Keyword "const" ->  [parse_const_decl st]
+  | Sla_lexer.Keyword "const" ->
+      (* [const fn] at top level (bob's [read::key]): const is
+         a hint for the runtime declaration; the const-eval
+         registry comes from the prescan *)
+      let peek1 =
+        st.toks.(min (st.pos + 1) (Array.length st.toks - 1))
+          .Sla_lexer.kind
+      in
+      (match peek1 with
+       | Sla_lexer.Keyword "fn" ->
+           advance st;
+           let f = parse_func st ~is_extern:false () in
+           ignore (accept_sym st Sla_lexer.Semicolon);
+           [ Func f ]
+       | _ -> [ parse_const_decl st ])
   | Sla_lexer.Keyword "macro" ->  [parse_macro_decl st]
   | Sla_lexer.Keyword "inline" ->
       advance st;
@@ -8312,6 +8553,108 @@ let mr_expand_tokens toks =
     scan 0 toks []
 
 
+(* Slabob R6 const-eval prescan: extract the top-level
+   [const fn] and [const] declaration token slices of a file
+   so they can be parsed in isolation and registered in the
+   const-eval environment before the file itself parses
+   (a [t!] expansion in [cli] evaluates [text::squeeze],
+   whose body lives in another module; a same-file [const]
+   may also be used above its declaration).  Only brace
+   depth zero is scanned: associated consts and inline-module
+   items keep their existing routes.  A slice that fails to
+   parse in isolation is skipped -- the real parse of the
+   file still reports its own error at the real site. *)
+let const_prescan_depth = ref 0
+
+let extract_const_items (toks : Sla_lexer.token list)
+    : Sla_lexer.token list list =
+  let arr = Array.of_list toks in
+  let n = Array.length arr in
+  let kind_at i =
+    if i < n then arr.(i).Sla_lexer.kind else Sla_lexer.Eof
+  in
+  let is_open = function
+    | Sla_lexer.Symbol
+        (Sla_lexer.L_brace | Sla_lexer.L_paren | Sla_lexer.L_bracket) ->
+        true
+    | _ -> false
+  in
+  let is_close = function
+    | Sla_lexer.Symbol
+        (Sla_lexer.R_brace | Sla_lexer.R_paren | Sla_lexer.R_bracket) ->
+        true
+    | _ -> false
+  in
+  (* end index (exclusive) of a const-fn slice starting at
+     [start]: the matching close of the first [{] at bracket
+     depth zero (the body; struct literals inside it nest) *)
+  let fn_slice_end start =
+    let rec seek i depth =
+      if i >= n then n
+      else
+        match kind_at i with
+        | Sla_lexer.Symbol Sla_lexer.L_brace when depth = 0 ->
+            let rec close j d =
+              if j >= n then n
+              else if is_open (kind_at j) then close (j + 1) (d + 1)
+              else if is_close (kind_at j) then
+                if d <= 1 then j + 1 else close (j + 1) (d - 1)
+              else close (j + 1) d
+            in
+            close i 0
+        | k when is_open k -> seek (i + 1) (depth + 1)
+        | k when is_close k -> seek (i + 1) (depth - 1)
+        | Sla_lexer.Symbol Sla_lexer.Semicolon when depth = 0 -> i + 1
+        | _ -> seek (i + 1) depth
+    in
+    seek start 0
+  in
+  let const_slice_end start =
+    let rec go i depth =
+      if i >= n then n
+      else
+        match kind_at i with
+        | Sla_lexer.Symbol Sla_lexer.Semicolon when depth = 0 -> i + 1
+        | k when is_open k -> go (i + 1) (depth + 1)
+        | k when is_close k -> go (i + 1) (depth - 1)
+        | _ -> go (i + 1) depth
+    in
+    go start 0
+  in
+  let slices = ref [] in
+  let i = ref 0 in
+  let depth = ref 0 in
+  while !i < n do
+    let start =
+      if !depth = 0 then
+        match (kind_at !i, kind_at (!i + 1), kind_at (!i + 2)) with
+        | Sla_lexer.Keyword "pub", Sla_lexer.Keyword "const", _ ->
+            Some !i
+        | Sla_lexer.Keyword "const", Sla_lexer.Keyword "fn", _ ->
+            Some !i
+        | Sla_lexer.Keyword "const", Sla_lexer.Ident _, _ -> Some !i
+        | _ -> None
+      else None
+    in
+    match start with
+    | Some s ->
+        let is_fn =
+          kind_at (s + 1) = Sla_lexer.Keyword "fn"
+          || kind_at (s + 2) = Sla_lexer.Keyword "fn"
+        in
+        let e = if is_fn then fn_slice_end s else const_slice_end s in
+        if e > s then
+          slices := Array.to_list (Array.sub arr s (e - s)) :: !slices;
+        i := max e (s + 1)
+    | None ->
+        (match kind_at !i with
+         | k when is_open k -> incr depth
+         | k when is_close k -> decr depth
+         | _ -> ());
+        incr i
+  done;
+  List.rev !slices
+
 (* AX: [seed_complete] is the caller's proof that the
    text's own type surface is empty (no [struct]/[enum]
    declaration and no generic [fn] header anywhere in it,
@@ -8320,7 +8663,7 @@ let mr_expand_tokens toks =
    seeded parse is byte-identical without it.  Only the
    defcache seed path passes it, under its keyword-count
    guards; every other caller keeps the full scan. *)
-let parse_program ?seed ?(seed_complete = false) toks =
+let rec parse_program ?seed ?const_seed ?(seed_complete = false) toks =
   let toks = Array.of_list (mr_expand_tokens toks) in
   let (own_structs, own_enums, own_generic_fns, own_variants) =
     if seed_complete then ([], [], [], [])
@@ -8372,7 +8715,11 @@ let parse_program ?seed ?(seed_complete = false) toks =
       saw_defer = false; rattle_compat = false;
       no_range_expr = false; mod_prefix = None;
       copy_types = Hashtbl.create 16;
-      const_lens = Hashtbl.create 16 }
+      const_lens = Hashtbl.create 16;
+      const_env = Sla_const_eval.create_env ();
+      const_locals = []; const_tparams = [];
+      last_const_tparams = []; saw_u128 = false;
+      saw_i128 = false }
   in
   (* slabob R5-D: prescan integer const declarations for
      array lengths by name; a few passes so a const may
@@ -8532,12 +8879,120 @@ let parse_program ?seed ?(seed_complete = false) toks =
     done
   in
   scan_const_lens ();
+  (* Slabob R6 const-eval prescan (rattle mode only): register
+     this file's own const fns/consts first (bare names win),
+     then merge the whole-program seed from [Sla_rattle_mod]
+     (qualified [crate::text::squeeze] keys).  The compat
+     directive is a token in the stream at this point. *)
+  let rattle_file =
+    Array.exists
+      (fun t -> t.Sla_lexer.kind = Sla_lexer.Ident "rattle_compat")
+      toks
+  in
+  if rattle_file && !const_prescan_depth = 0 then begin
+    let seed_surface =
+      ( seed_structs @ own_structs, seed_enums @ own_enums,
+        seed_generic_fns @ own_generic_fns,
+        seed_variants @ own_variants )
+    in
+    register_const_items ~seed:seed_surface ~path:[]
+      st.const_env (Array.to_list toks);
+    match const_seed with
+    | Some seed_env -> Sla_const_eval.merge_env st.const_env seed_env
+    | None -> ()
+  end;
   let decls = ref [] in
   while kind st <> Sla_lexer.Eof do
     decls := List.rev_append (parse_decl st) !decls
   done;
-  let prog = { decls = List.rev !decls } in
+  let decls = List.rev !decls in
+  let decls =
+    if st.rattle_compat then begin
+      (* Slabob R6: a const-generic const fn ([first<const N>])
+         exists only for const evaluation -- its signature
+         carries the sentinel array length, so it must not
+         reach monomorphisation.  Ordinary const fns stay:
+         [rl]/[vf] are also called at runtime. *)
+      let decls =
+        List.filter
+          (fun d ->
+             match d with
+             | Func f ->
+                 not
+                   (Hashtbl.mem st.const_env.Sla_const_eval.fns
+                      f.fname
+                   && (match f.ret_ty with
+                       | Array_ty (_, n) -> n < 0
+                       | _ -> false))
+             | _ -> true)
+          decls
+      in
+      let pair_struct name =
+        Struct
+          { sname = name; stparams = [];
+            sfields =
+              [ ("lo", Prim Sa_types.U64);
+                ("hi", Prim Sa_types.U64) ];
+            sopaque = false; sspan = Sla_error.dummy_span }
+      in
+      let has_struct name =
+        List.exists
+          (function
+            | Struct sd -> sd.sname = name
+            | _ -> false)
+          decls
+      in
+      let decls =
+        if st.saw_u128 && not (has_struct "u128") then
+          pair_struct "u128" :: decls
+        else decls
+      in
+      if st.saw_i128 && not (has_struct "i128") then
+        pair_struct "i128" :: decls
+      else decls
+    end else decls
+  in
+  let prog = { decls } in
   if st.saw_defer then desugar_defers prog else prog
 
-let parse_source ?seed ?seed_complete src =
-  parse_program ?seed ?seed_complete (Sla_lexer.tokenize src)
+(* Parse each extracted slice in isolation (rattle compat,
+   seeded type surface) and register its const fns/consts
+   under [path].  [parse_program] is mutually recursive with
+   this through the prescan; the depth guard keeps a slice
+   parse from prescanning itself. *)
+and register_const_items ~seed ~path env toks =
+  let compat_toks =
+    List.filter
+      (fun t -> t.Sla_lexer.kind <> Sla_lexer.Eof)
+      (Sla_lexer.tokenize "@rattle_compat;")
+  in
+  List.iter
+    (fun slice ->
+       incr const_prescan_depth;
+       let prog =
+         try
+           Some
+             (parse_program ~seed
+                (compat_toks @ slice
+                 @ [ { Sla_lexer.kind = Sla_lexer.Eof;
+                       lexeme = "";
+                       span = Sla_error.dummy_span } ]))
+         with Sla_error.Error _ -> None
+       in
+       decr const_prescan_depth;
+       match prog with
+       | None -> ()
+       | Some prog ->
+           List.iter
+             (fun d ->
+                match d with
+                | Func f -> Sla_const_eval.register_fn env ~path f
+                | Const c -> Sla_const_eval.register_const env ~path c
+                | _ -> ())
+             prog.decls)
+    (extract_const_items toks)
+
+
+let parse_source ?seed ?const_seed ?seed_complete src =
+  parse_program ?seed ?const_seed ?seed_complete
+    (Sla_lexer.tokenize src)

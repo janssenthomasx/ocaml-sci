@@ -92,7 +92,11 @@ type const_scalar =
 
 type const_value = {
   cv_ty : ty;
-  cv_val : [ const_scalar | `Arr of const_scalar list ];
+  cv_val :
+    [ const_scalar
+    | `Arr of const_scalar list
+    | `Struct of (string * const_value) list
+    | `ArrV of const_value list ];
 }
 
 type ctx = {
@@ -2212,6 +2216,108 @@ and eval_const_str ctx (e : expr) : string =
 (* Evaluate and register every top-level const, in declaration
    order.  Called once from [lower_program] before any
    function lowers. *)
+
+(* Slabob R6: struct/tuple/u128 const values.  The parser
+   materialises a const-fn call in a [const] declaration as a
+   literal ([const EPS: Real = rl(1e-7)] becomes a [Real]
+   struct literal, a tuple const a pair-struct literal after
+   the async rewrite); this folds that literal into a
+   [const_value] the operand renderer materialises as a
+   fresh home at each use, like an array const. *)
+let rec eval_const_value ctx (ty : ty) (e : expr) : const_value =
+  match ty with
+  | Prim t when is_integer_ty t ->
+      { cv_ty = ty; cv_val = `Int (eval_const_int ctx t e) }
+  | Prim Sa_types.I1 ->
+      { cv_ty = ty; cv_val = `Bool (eval_const_bool ctx e) }
+  | Prim Sa_types.Ptr ->
+      { cv_ty = ty; cv_val = `Str (eval_const_str ctx e) }
+  | Prim t when is_float_ty t ->
+      { cv_ty = ty; cv_val = `Float (eval_const_float ctx e) }
+  | Array_ty (elem, n) -> (
+      match e.edesc with
+      | Array_lit els ->
+          if List.length els <> n then
+            err e.espan
+              (Printf.sprintf
+                 "const array literal has %d element(s) but the \
+                  declared type is %s"
+                 (List.length els) (ty_name ty));
+          { cv_ty = ty;
+            cv_val = `ArrV (List.map (eval_const_value ctx elem) els) }
+      | Array_repeat (v, m) ->
+          if m <> n then
+            err e.espan
+              "const array repeat length does not match the \
+               declared type";
+          let cv = eval_const_value ctx elem v in
+          { cv_ty = ty; cv_val = `ArrV (List.init n (fun _ -> cv)) }
+      | Ident other -> const_lookup ctx e.espan other
+      | _ ->
+          err e.espan
+            "array const values in the slabob subset are array \
+             literals, repeats, or earlier array consts")
+  | Struct_ty name -> (
+      match Hashtbl.find_opt ctx.structs name with
+      | None ->
+          err e.espan
+            (Printf.sprintf
+               "consts of type '%s' are not in the slabob subset \
+                (no layout for the type)"
+               name)
+      | Some layout -> (
+          let field_exprs =
+            match e.edesc with
+            | Struct_lit (_, fields, None) ->
+                List.map
+                  (fun (fname, fty, _) ->
+                     match List.assoc_opt fname fields with
+                     | Some fe -> (fname, fty, fe)
+                     | None ->
+                         err e.espan
+                           (Printf.sprintf
+                              "const struct literal is missing \
+                               field '%s'"
+                              fname))
+                  layout.sl_fields
+            | Array_lit els ->
+                if List.length els <> List.length layout.sl_fields
+                then
+                  err e.espan
+                    "const tuple literal arity does not match \
+                     the declared type";
+                List.map2
+                  (fun (fname, fty, _) fe -> (fname, fty, fe))
+                  layout.sl_fields els
+            | Ident other ->
+                let cv = const_lookup ctx e.espan other in
+                (match cv.cv_val with
+                 | `Struct _ -> []
+                 | _ ->
+                     err e.espan
+                       ("const '" ^ other ^ "' is not a struct const"))
+            | _ ->
+                err e.espan
+                  "struct const values in the slabob subset are \
+                   struct/tuple literals or earlier struct consts"
+          in
+          match e.edesc with
+          | Ident other -> const_lookup ctx e.espan other
+          | _ ->
+              { cv_ty = ty;
+                cv_val =
+                  `Struct
+                    (List.map
+                       (fun (fname, fty, fe) ->
+                          (fname, eval_const_value ctx fty fe))
+                       field_exprs) }))
+  | _ ->
+      err e.espan
+        (Printf.sprintf
+           "consts of type '%s' are not in the sla unit 8 subset \
+            (integer/bool/string consts)"
+           (ty_name ty))
+
 let build_consts ctx (prog : program) =
   List.iter
     (fun d ->
@@ -2366,6 +2472,39 @@ let build_consts ctx (prog : program) =
                  { cv_ty =
                      Array_ty (Prim elem, List.length elems);
                    cv_val = `Arr elems }
+             | Struct_ty _ -> eval_const_value ctx cd.cty cd.cvalue
+             | Ref_ty (Array_ty _ as arr_ty) ->
+                 (* slabob R6: [const PAIRS: &[u8; 256] = b"..."]
+                    materialises as the array const it views *)
+                 let elems =
+                   match cd.cvalue.edesc with
+                   | String_lit bytes -> (
+                       match arr_ty with
+                       | Array_ty (Prim Sa_types.U8, n) ->
+                           if String.length bytes <> n then
+                             err cd.cvalue.espan
+                               "byte string const length does not \
+                                match the declared array type";
+                           List.init n (fun i ->
+                               { cv_ty = Prim Sa_types.U8;
+                                 cv_val =
+                                   `Int
+                                     (Int64.of_int
+                                        (Char.code bytes.[i])) })
+                       | _ ->
+                           err cd.cvalue.espan
+                             "byte string const needs a [u8; N] type")
+                   | _ -> (
+                       match
+                         (eval_const_value ctx arr_ty cd.cvalue).cv_val
+                       with
+                       | `ArrV elems -> elems
+                       | _ ->
+                           err cd.cvalue.espan
+                             "array reference const value is not \
+                              an array literal")
+                 in
+                 { cv_ty = arr_ty; cv_val = `ArrV elems }
              | _ ->
                  err cd.cspan
                    (Printf.sprintf
@@ -2376,6 +2515,110 @@ let build_consts ctx (prog : program) =
            Hashtbl.add ctx.const_values cd.cname cv
        | _ -> ())
     prog.decls
+
+
+(* Store a folded const value into [home]+[off] (slabob R6
+   struct/tuple/u128 const materialisation). *)
+let rec store_const_at ctx span home off (cv : const_value) =
+  let store_scalar text prim =
+    emit ctx
+      ("store " ^ home ^ "+" ^ string_of_int off ^ ", " ^ text
+       ^ " as " ^ prim_name prim)
+  in
+  match cv.cv_val with
+  | `Int v -> (
+      match cv.cv_ty with
+      | Prim t ->
+          let text =
+            if is_signed_ty t || v >= 0L then Int64.to_string v
+            else begin
+              let buf = Buffer.create 20 in
+              let rec go x =
+                if x <> 0L then begin
+                  let d = Int64.unsigned_rem x 10L in
+                  go (Int64.unsigned_div x 10L);
+                  Buffer.add_char buf
+                    (Char.chr (Char.code '0' + Int64.to_int d))
+                end
+              in
+              go v;
+              Buffer.contents buf
+            end
+          in
+          let text =
+            match t with
+            | Sa_types.I8 | Sa_types.I16 | Sa_types.I32
+            | Sa_types.U8 | Sa_types.U16 | Sa_types.U32 ->
+                let r = fresh_reg ctx in
+                emit ctx
+                  (r ^ " = trunc " ^ text ^ " as " ^ prim_name t);
+                r
+            | _ -> text
+          in
+          store_scalar text t
+      | _ -> err span "internal: integer const without integer type")
+  | `Bool b -> store_scalar (if b then "1" else "0") Sa_types.I1
+  | `Float f -> (
+      match cv.cv_ty with
+      | Prim t -> store_scalar (float_text f) t
+      | _ -> store_scalar (float_text f) Sa_types.F64)
+  | `Str str ->
+      let text = string_const ctx str in
+      store_scalar text Sa_types.Ptr;
+      emit ctx
+        ("store " ^ home ^ "+" ^ string_of_int (off + 8) ^ ", "
+         ^ string_of_int (String.length str) ^ " as u64")
+  | `Arr elems -> (
+      match cv.cv_ty with
+      | Array_ty (Prim elem, _) ->
+          List.iteri
+            (fun i (sc : const_scalar) ->
+               store_const_at ctx span home
+                 (off + (i * elem_stride elem))
+                 { cv_ty = Prim elem;
+                   cv_val =
+                     (match sc with
+                      | `Int v -> `Int v
+                      | `Bool b -> `Bool b
+                      | `Str str -> `Str str
+                      | `Float f -> `Float f) })
+            elems
+      | _ -> err span "internal: array const without array type")
+  | `ArrV elems -> (
+      match cv.cv_ty with
+      | Array_ty (elem, _) ->
+          let stride =
+            match elem with
+            | Prim t -> elem_stride t
+            | Struct_ty name -> (
+                match Hashtbl.find_opt ctx.structs name with
+                | Some layout -> layout.sl_size
+                | None -> err span "internal: const array of unknown struct")
+            | Array_ty (Prim t, n) -> n * elem_stride t
+            | _ -> err span "internal: const array element stride"
+          in
+          List.iteri
+            (fun i ev ->
+               store_const_at ctx span home (off + (i * stride)) ev)
+            elems
+      | _ -> err span "internal: array const without array type")
+  | `Struct fields -> (
+      match cv.cv_ty with
+      | Struct_ty name -> (
+          match Hashtbl.find_opt ctx.structs name with
+          | Some layout ->
+              List.iter
+                (fun (fname, _fty, foff) ->
+                   match List.assoc_opt fname fields with
+                   | Some fv ->
+                       store_const_at ctx span home (off + foff) fv
+                   | None ->
+                       err span
+                         ("internal: struct const missing field "
+                          ^ fname))
+                layout.sl_fields
+          | None -> err span "internal: struct const without layout")
+      | _ -> err span "internal: struct const without struct type")
 
 (* Render a const value as an operand in expression position. *)
 let const_operand ctx _span _name (cv : const_value) : operand * ty =
@@ -2405,6 +2648,22 @@ let const_operand ctx _span _name (cv : const_value) : operand * ty =
   | `Bool b -> (Imm (if b then "1" else "0"), Prim Sa_types.I1)
   | `Str s -> (Imm (string_const ctx s), Prim Sa_types.Ptr)
   | `Float f -> (Imm (float_text f), Prim Sa_types.F64)
+  | `Struct _ | `ArrV _ ->
+      (* Slabob R6 struct/tuple/u128 const: fresh home at
+         each use, like an array const. *)
+      let size =
+        match cv.cv_ty with
+        | Struct_ty name -> (
+            match Hashtbl.find_opt ctx.structs name with
+            | Some layout -> max 1 layout.sl_size
+            | None -> err _span "internal: struct const without layout")
+        | Array_ty (Prim elem, n) -> max 1 (n * elem_stride elem)
+        | _ -> err _span "internal: aggregate const without aggregate type"
+      in
+      let home = fresh_reg ctx in
+      emit ctx (home ^ " = stack_alloc " ^ string_of_int size);
+      store_const_at ctx _span home 0 cv;
+      (Reg home, cv.cv_ty)
   | `Arr elems ->
       (* Array const (unit 17): materialise a fresh home at
          each use, like an array literal, so callers get
@@ -3671,6 +3930,15 @@ and static_ty ctx env (e : expr) : ty option =
            Some (Prim Sa_types.Ptr)
        | _ ->
       (match static_ty ctx env recv with
+       | Some (Struct_ty ("u128" | "i128" as uname)) -> (
+           match mname with
+           | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+           | "wrapping_neg" | "wrapping_shl" | "wrapping_shr" ->
+               Some (Struct_ty uname)
+           | "leading_zeros" | "trailing_zeros" | "count_ones" ->
+               Some (Prim Sa_types.U32)
+           | "to_le_bytes" -> Some (Array_ty (Prim Sa_types.U8, 16))
+           | _ -> None)
        | Some (Prim _)
          when List.mem mname
                 [ "f64"; "f32"; "i64"; "i32"; "u64"; "u32";
@@ -7660,8 +7928,21 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
       err e.espan "internal: await was not rewritten by the async transform"
   | Some_ctor _ | None_ctor | Ok_ctor _ | Err_ctor _ ->
       err e.espan "internal: generic construct was not monomorphized"
-  | Cast (inner, ty) ->
-      (match ty with
+  | Cast (inner, ty) -> (
+      (* Slabob R6 u128 casts: to/from integer types through
+         the (lo, hi) pair; float casts stay loud. *)
+      match (ty, static_ty ctx env inner) with
+      | Struct_ty ("u128" | "i128" as name), _ ->
+          let (lo, hi) = lower_u128_parts ctx env inner in
+          make_u128 ctx name lo hi
+      | Prim pt, Some (Struct_ty ("u128" | "i128")) ->
+          if not (is_integer_ty pt) then
+            err e.espan
+              "u128 cast to a float is not in the slabob subset";
+          let (lo, _hi) = lower_u128_parts ctx env inner in
+          (wrap ctx e.espan (Reg lo) pt, Prim pt)
+      | _ -> (
+      match ty with
        | Rc_ty _ | Box_ty _ | Refcell_ty _ ->
            (* BT: raw reinterpret into a smart-pointer handle
               (the [from_raw] direction): the integer/ptr bits
@@ -7798,7 +8079,7 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
              (Printf.sprintf
                 "casts to %s are not in the sla unit 9 subset \
                  (numeric casts between integer/bool/float types)"
-                (ty_name ty)))
+                (ty_name ty))))
 
 (* Resolve a string-typed expression to (ptr operand text, length
    operand text).  Literal and let-bound literal strings have a
@@ -8437,7 +8718,7 @@ and lower_array_value ctx env (e : expr) : string * ty * int =
       (match List.assoc_opt name env with
        | None ->
            (match Hashtbl.find_opt ctx.const_values name with
-            | Some ({ cv_val = `Arr _; _ } as cv) ->
+            | Some ({ cv_val = (`Arr _ | `ArrV _); _ } as cv) ->
                 let (opnd, ty) = const_operand ctx e.espan name cv in
                 (match ty with
                  | Array_ty (elem, n) -> (operand_text opnd, elem, n)
@@ -8495,8 +8776,15 @@ and lower_array_value ctx env (e : expr) : string * ty * int =
        | _ ->
            err e.espan
              ("this call produces " ^ ((ty_name ty)) ^ ", not an array"))
-  | Index _ ->
-      err e.espan "nested arrays are not in the sla unit 7 subset"
+  | Index _ -> (
+      (* slabob R6: [S.0[0]] -- a tuple-const array field
+         indexed through the [.0] index form *)
+      match static_ty ctx env e with
+      | Some (Array_ty (elem, n)) ->
+          let (opnd, _) = lower_expr ctx env ~expected:None e in
+          (operand_text opnd, elem, n)
+      | _ ->
+          err e.espan "nested arrays are not in the sla unit 7 subset")
   | _ ->
       err e.espan
         "only array variables, array fields, array literals, \
@@ -14407,6 +14695,22 @@ and aggregate_home ctx env (e : expr) : string * ty =
          deep literal fill) is a use after move; a moved
          descendant field does not block sibling navigation. *)
       check_place_nav ctx e.espan name;
+      (match List.assoc_opt name env with
+       | None -> (
+           (* slabob R6: a struct/tuple/u128 top-level const
+              materialises a fresh home at each use *)
+           match Hashtbl.find_opt ctx.const_values name with
+           | Some cv -> (
+               let (opnd, ty) = const_operand ctx e.espan name cv in
+               match ty with
+               | Struct_ty _ | Enum_ty _ -> (operand_text opnd, ty)
+               | _ ->
+                   err e.espan
+                     (Printf.sprintf
+                        "'%s' has type %s, not a struct/enum value"
+                        name (ty_name ty)))
+           | None -> err e.espan ("undefined variable '" ^ name ^ "'"))
+       | Some _ ->
       let (reg, ty, _pinned) = lookup_env e.espan env name in
       (match ty with
        | Struct_ty _ | Enum_ty _ -> (reg, ty)
@@ -14414,7 +14718,7 @@ and aggregate_home ctx env (e : expr) : string * ty =
            err e.espan
              (Printf.sprintf
                 "'%s' has type %s, not a struct/enum value" name
-                (ty_name ty)))
+                (ty_name ty))))
   | Field (base, fname)
     when (match static_ty ctx env base with
           | Some (Rc_ty (_, (Struct_ty _ | Enum_ty _))) -> true
@@ -17690,6 +17994,16 @@ and lower_get_value ctx env (e : expr) recv mname args
 
 
 and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
+  (* Slabob R6: u128 builtin methods, unless a user impl
+     provides the method (conv [ToF64]/[Strict] for u128). *)
+  match
+    if Hashtbl.mem ctx.methods ("u128", mname)
+       || Hashtbl.mem ctx.methods ("i128", mname)
+    then None
+    else lower_u128_method ctx env e recv mname args
+  with
+  | Some r -> r
+  | None -> (
   (* slabob P0-E: get/get_mut/first/last Option values,
      float methods, borrow-receiver method calls *)
   match
@@ -19030,7 +19344,7 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
         (Printf.sprintf
            "method call on a value of type %s; methods exist only \
             on struct/enum/Vec/map/set types in sla unit 10"
-           (ty_name rty))))
+           (ty_name rty)))))
 
 and lower_assoc_call ctx env ~expected (e : expr) tname mname args
     : operand * ty =
@@ -21405,7 +21719,349 @@ and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
         | _ -> ());
        (opnd, declared))
 
+(* Slabob R6 u128/i128 runtime subset: the (lo, hi) pair
+   struct the parser injects.  Operators [& | ^ << >> + - *],
+   unsigned comparisons, casts to/from integers, and the
+   [leading_zeros]/[trailing_zeros]/[count_ones]/
+   [to_le_bytes]/[wrapping_*] methods bob's [Word] decode
+   and [num] formatting use.  Division/remainder and checked
+   forms stay loud (recorded subset limit).  Shift counts
+   are taken modulo 128 by construction in bob; the masking
+   below is exact for counts in [0, 128). *)
+and is_u128_ty = function
+  | Some (Struct_ty ("u128" | "i128")) -> true
+  | _ -> false
+
+and u128_emit_op ctx op a b =
+  let r = fresh_reg ctx in
+  emit ctx (r ^ " = " ^ op ^ " " ^ a ^ ", " ^ b);
+  r
+
+and lower_u128_parts ctx env (e : expr) : string * string =
+  match static_ty ctx env e with
+  | Some (Struct_ty ("u128" | "i128" as name)) ->
+      let (opnd, _ty) =
+        lower_expr ctx env ~expected:(Some (Struct_ty name)) e
+      in
+      let home = operand_text opnd in
+      let lo = fresh_reg ctx in
+      emit ctx (lo ^ " = load " ^ home ^ "+0 as u64");
+      let hi = fresh_reg ctx in
+      emit ctx (hi ^ " = load " ^ home ^ "+8 as u64");
+      (lo, hi)
+  | _ ->
+      (* scalar operand widened to u128 *)
+      let (opnd, ty) = lower_expr ctx env ~expected:None e in
+      (match ty with
+       | Prim t when is_integer_ty t ->
+           let lo =
+             operand_text (convert ctx e.espan opnd t Sa_types.U64)
+           in
+           let hi =
+             if is_signed_ty t then
+               u128_emit_op ctx "ashr" lo "63"
+             else "0"
+           in
+           (lo, hi)
+       | _ ->
+           err e.espan
+             "u128 operation needs u128 or integer operands in \
+              the slabob subset")
+
+and make_u128 ctx name lo hi : operand * ty =
+  let home = fresh_reg ctx in
+  emit ctx (home ^ " = stack_alloc 16");
+  emit ctx ("store " ^ home ^ "+0, " ^ lo ^ " as u64");
+  emit ctx ("store " ^ home ^ "+8, " ^ hi ^ " as u64");
+  (Reg home, Struct_ty name)
+
+and u128_op_parts ctx span op (alo, ahi) (blo, bhi) : string * string =
+  let emit_op = u128_emit_op ctx in
+  match op with
+  | Bit_and -> (emit_op "and" alo blo, emit_op "and" ahi bhi)
+  | Bit_or -> (emit_op "or" alo blo, emit_op "or" ahi bhi)
+  | Bit_xor -> (emit_op "xor" alo blo, emit_op "xor" ahi bhi)
+  | Add ->
+      let lo = emit_op "add" alo blo in
+      let carry = emit_op "ult" lo alo in
+      let hi0 = emit_op "add" ahi bhi in
+      (lo, emit_op "add" hi0 carry)
+  | Sub ->
+      let lo = emit_op "sub" alo blo in
+      let borrow = emit_op "ult" alo blo in
+      let hi0 = emit_op "sub" ahi bhi in
+      (lo, emit_op "sub" hi0 borrow)
+  | Mul ->
+      (* low 128 bits via 32-bit limbs *)
+      let limb x i =
+        let shifted =
+          if i = 0 then x
+          else emit_op "lshr" x (string_of_int (32 * i))
+        in
+        emit_op "and" shifted "4294967295"
+      in
+      let a = [| limb alo 0; limb alo 1; limb ahi 0; limb ahi 1 |] in
+      let b = [| limb blo 0; limb blo 1; limb bhi 0; limb bhi 1 |] in
+      let out = Array.make 4 "0" in
+      for i = 0 to 3 do
+        let carry = ref "0" in
+        for j = 0 to 3 - i do
+          let idx = i + j in
+          let prod = emit_op "mul" a.(i) b.(j) in
+          let cur0 = emit_op "add" out.(idx) prod in
+          let cur = emit_op "add" cur0 !carry in
+          out.(idx) <- emit_op "and" cur "4294967295";
+          carry := emit_op "lshr" cur "32"
+        done
+      done;
+      let lo_hi = emit_op "shl" out.(1) "32" in
+      let hi_hi = emit_op "shl" out.(3) "32" in
+      (emit_op "or" lo_hi out.(0), emit_op "or" hi_hi out.(2))
+  | Shl ->
+      (* blo is the count *)
+      let n = blo in
+      let n63 = emit_op "and" n "63" in
+      let lt64 = emit_op "ult" n "64" in
+      let mask_lo = emit_op "sub" "0" lt64 in
+      let lo = emit_op "and" (emit_op "shl" alo n63) mask_lo in
+      let cross_n = emit_op "sub" "64" n63 in
+      let cross_n63 = emit_op "and" cross_n "63" in
+      let nz = emit_op "ne" n63 "0" in
+      let cross_mask = emit_op "sub" "0" nz in
+      let cross =
+        emit_op "and" (emit_op "lshr" alo cross_n63) cross_mask
+      in
+      let hi_small =
+        emit_op "or" (emit_op "shl" ahi n63) cross
+      in
+      let hi_small = emit_op "and" hi_small mask_lo in
+      let ge64 = emit_op "eq" lt64 "0" in
+      let mask_hi = emit_op "sub" "0" ge64 in
+      let hi_big = emit_op "and" (emit_op "shl" alo n63) mask_hi in
+      (lo, emit_op "or" hi_small hi_big)
+  | Shr ->
+      let n = blo in
+      let n63 = emit_op "and" n "63" in
+      let lt64 = emit_op "ult" n "64" in
+      let mask_hi = emit_op "sub" "0" lt64 in
+      let hi = emit_op "and" (emit_op "lshr" ahi n63) mask_hi in
+      let cross_n = emit_op "sub" "64" n63 in
+      let cross_n63 = emit_op "and" cross_n "63" in
+      let nz = emit_op "ne" n63 "0" in
+      let cross_mask = emit_op "sub" "0" nz in
+      let cross =
+        emit_op "and" (emit_op "shl" ahi cross_n63) cross_mask
+      in
+      let lo_small =
+        emit_op "or" (emit_op "lshr" alo n63) cross
+      in
+      let lo_small = emit_op "and" lo_small mask_hi in
+      let ge64 = emit_op "eq" lt64 "0" in
+      let mask_lo = emit_op "sub" "0" ge64 in
+      let lo_big = emit_op "and" (emit_op "lshr" ahi n63) mask_lo in
+      (emit_op "or" lo_small lo_big, hi)
+  | Div | Rem ->
+      err span
+        "u128 division/remainder is not in the slabob subset \
+         yet (const evaluation and [& | ^ << >> + - *] are)"
+  | _ -> err span "u128 operator is not in the slabob subset"
+
+and lower_u128_binary ctx env (e : expr) op a b : operand * ty =
+  let name =
+    match (static_ty ctx env a, static_ty ctx env b) with
+    | Some (Struct_ty n), _ | _, Some (Struct_ty n) -> n
+    | _ -> "u128"
+  in
+  match op with
+  | Eq | Ne | Lt | Le | Gt | Ge ->
+      let (alo, ahi) = lower_u128_parts ctx env a in
+      let (blo, bhi) = lower_u128_parts ctx env b in
+      let emit_op = u128_emit_op ctx in
+      let hi_eq = emit_op "eq" ahi bhi in
+      let r =
+        match op with
+        | Eq ->
+            let lo_eq = emit_op "eq" alo blo in
+            emit_op "and" hi_eq lo_eq
+        | Ne ->
+            let lo_eq = emit_op "eq" alo blo in
+            let both = emit_op "and" hi_eq lo_eq in
+            emit_op "eq" both "0"
+        | Lt | Le | Gt | Ge ->
+            let hi_op =
+              match op with
+              | Lt | Le -> "ult"
+              | _ -> "ugt"
+            in
+            let lo_op =
+              match op with
+              | Lt -> "ult" | Le -> "ule" | Gt -> "ugt" | _ -> "uge"
+            in
+            let hi_cmp = emit_op hi_op ahi bhi in
+            let lo_cmp = emit_op lo_op alo blo in
+            let eq_and_lo = emit_op "and" hi_eq lo_cmp in
+            emit_op "or" hi_cmp eq_and_lo
+        | _ -> "0"
+      in
+      (Reg r, Prim Sa_types.I1)
+  | Shl | Shr ->
+      let parts = lower_u128_parts ctx env a in
+      let (opnd, ty) = lower_expr ctx env ~expected:None b in
+      let count =
+        match ty with
+        | Prim t when is_integer_ty t ->
+            operand_text (convert ctx b.espan opnd t Sa_types.U64)
+        | _ -> err b.espan "u128 shift amount must be an integer"
+      in
+      let (lo, hi) = u128_op_parts ctx e.espan op parts (count, "0") in
+      make_u128 ctx name lo hi
+  | Add | Sub | Mul | Bit_and | Bit_or | Bit_xor ->
+      let pa = lower_u128_parts ctx env a in
+      let pb = lower_u128_parts ctx env b in
+      let (lo, hi) = u128_op_parts ctx e.espan op pa pb in
+      make_u128 ctx name lo hi
+  | _ ->
+      err e.espan "u128 operator is not in the slabob subset"
+
+and lower_u128_method ctx env (e : expr) recv mname args
+    : (operand * ty) option =
+  match static_ty ctx env recv with
+  | Some (Struct_ty ("u128" | "i128" as name)) -> (
+      let emit_op = u128_emit_op ctx in
+      let leading_zeros64 x =
+        let n = ref "0" and v = ref x in
+        List.iter
+          (fun k ->
+             let top = emit_op "lshr" !v (string_of_int (64 - k)) in
+             let cond = emit_op "eq" top "0" in
+             let add = emit_op "mul" cond (string_of_int k) in
+             n := emit_op "add" !n add;
+             v := emit_op "shl" !v add)
+          [ 32; 16; 8; 4; 2; 1 ];
+        let is_zero = emit_op "eq" !v "0" in
+        emit_op "add" !n is_zero
+      in
+      let trailing_zeros64 x =
+        let n = ref "0" and v = ref x in
+        List.iter
+          (fun k ->
+             let mask =
+               if k = 64 then "-1"
+               else Int64.to_string (Int64.sub (Int64.shift_left 1L k) 1L)
+             in
+             let low = emit_op "and" !v mask in
+             let cond = emit_op "eq" low "0" in
+             let add = emit_op "mul" cond (string_of_int k) in
+             n := emit_op "add" !n add;
+             v := emit_op "lshr" !v add)
+          [ 32; 16; 8; 4; 2; 1 ];
+        let is_zero = emit_op "eq" !v "0" in
+        emit_op "add" !n is_zero
+      in
+      let count_ones64 x =
+        let step v mask shift =
+          let a = emit_op "and" v mask in
+          let b = emit_op "and" (emit_op "lshr" v shift) mask in
+          emit_op "add" a b
+        in
+        let v = step x "6148914691236517205" "1" in
+        let v = step v "3689348814741910323" "2" in
+        let v = step v "1085102592571150095" "4" in
+        let v = emit_op "add" v (emit_op "lshr" v "8") in
+        let v = emit_op "add" v (emit_op "lshr" v "16") in
+        let v = emit_op "add" v (emit_op "lshr" v "32") in
+        emit_op "and" v "127"
+      in
+      match (mname, args) with
+      | "leading_zeros", [] ->
+          let (lo, hi) = lower_u128_parts ctx env recv in
+          let hi_n = leading_zeros64 hi in
+          let lo_n = leading_zeros64 lo in
+          let hi_zero = emit_op "eq" hi "0" in
+          let lo_part =
+            emit_op "mul" hi_zero (emit_op "add" "64" lo_n)
+          in
+          let hi_part =
+            emit_op "mul" (emit_op "eq" hi_zero "0") hi_n
+          in
+          (Reg (emit_op "add" lo_part hi_part), Prim Sa_types.U32)
+          |> Option.some
+      | "trailing_zeros", [] ->
+          let (lo, hi) = lower_u128_parts ctx env recv in
+          let lo_n = trailing_zeros64 lo in
+          let hi_n = trailing_zeros64 hi in
+          let lo_zero = emit_op "eq" lo "0" in
+          let hi_part =
+            emit_op "mul" lo_zero (emit_op "add" "64" hi_n)
+          in
+          let lo_part =
+            emit_op "mul" (emit_op "eq" lo_zero "0") lo_n
+          in
+          (Reg (emit_op "add" lo_part hi_part), Prim Sa_types.U32)
+          |> Option.some
+      | "count_ones", [] ->
+          let (lo, hi) = lower_u128_parts ctx env recv in
+          ( Reg (emit_op "add" (count_ones64 lo) (count_ones64 hi)),
+            Prim Sa_types.U32 )
+          |> Option.some
+      | "to_le_bytes", [] ->
+          let (lo, hi) = lower_u128_parts ctx env recv in
+          let home = fresh_reg ctx in
+          emit ctx (home ^ " = stack_alloc 16");
+          for i = 0 to 15 do
+            let w = if i < 8 then lo else hi in
+            let shifted =
+              if i land 7 = 0 then w
+              else emit_op "lshr" w (string_of_int ((i land 7) * 8))
+            in
+            let byte = emit_op "and" shifted "255" in
+            let trunc = fresh_reg ctx in
+            emit ctx (trunc ^ " = trunc " ^ byte ^ " as u8");
+            emit ctx
+              ("store " ^ home ^ "+" ^ string_of_int i ^ ", " ^ trunc
+               ^ " as u8")
+          done;
+          (Reg home, Array_ty (Prim Sa_types.U8, 16)) |> Option.some
+      | ("wrapping_add" | "wrapping_sub" | "wrapping_mul"), [ arg ] ->
+          let op =
+            match mname with
+            | "wrapping_add" -> Add
+            | "wrapping_sub" -> Sub
+            | _ -> Mul
+          in
+          let pa = lower_u128_parts ctx env recv in
+          let pb = lower_u128_parts ctx env arg in
+          let (lo, hi) = u128_op_parts ctx e.espan op pa pb in
+          make_u128 ctx name lo hi |> Option.some
+      | "wrapping_neg", [] ->
+          let (lo, hi) = lower_u128_parts ctx env recv in
+          let (lo, hi) =
+            u128_op_parts ctx e.espan Sub ("0", "0") (lo, hi)
+          in
+          make_u128 ctx name lo hi |> Option.some
+      | ("wrapping_shl" | "wrapping_shr"), [ arg ] ->
+          let op = if mname = "wrapping_shl" then Shl else Shr in
+          let parts = lower_u128_parts ctx env recv in
+          let (opnd, ty) = lower_expr ctx env ~expected:None arg in
+          let count =
+            match ty with
+            | Prim t when is_integer_ty t ->
+                operand_text
+                  (convert ctx arg.espan opnd t Sa_types.U64)
+            | _ -> err arg.espan "u128 shift amount must be an integer"
+          in
+          let count = emit_op "and" count "127" in
+          let (lo, hi) =
+            u128_op_parts ctx e.espan op parts (count, "0")
+          in
+          make_u128 ctx name lo hi |> Option.some
+      | _ -> None)
+  | _ -> None
+
 and lower_binary ctx env ~expected (e : expr) op a b =
+  if is_u128_ty (static_ty ctx env a) || is_u128_ty (static_ty ctx env b)
+  then lower_u128_binary ctx env e op a b
+  else begin
   (* Maps and sets have no binary operators in this subset
      (no [==] surface: the referee's content-equality ruling
      is Vec-specific, RESULT-VEC-EQ). *)
@@ -21448,6 +22104,7 @@ and lower_binary ctx env ~expected (e : expr) op a b =
            lower_expr ctx env ~expected call
        | _ -> lower_binary_vec ctx env ~expected e op a b)
    | _ -> lower_binary_vec ctx env ~expected e op a b)
+  end
 
 and lower_binary_vec ctx env ~expected (e : expr) op a b =
   (* Vec [==]/[!=] is content equality (referee
@@ -25392,6 +26049,33 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                               emit ctx ((reg) ^ " = " ^ (r)));
                        ((name, (reg, ty, false)) :: env, false)
                      end
+                 | Struct_ty ("u128" | "i128") ->
+                     (* Slabob R6: [v |= x] / [q <<= 1] on a
+                        u128 binding copies the pair back into
+                        the existing home. *)
+                     let bin =
+                       { edesc =
+                           Binary
+                             (op,
+                              { edesc = Ident name; espan = s.sspan },
+                              value);
+                         espan = s.sspan }
+                     in
+                     let (opnd, _vty) =
+                       lower_expr ctx env ~expected:(Some ty) bin
+                     in
+                     let src = operand_text opnd in
+                     if src <> old_reg then begin
+                       let lo = fresh_reg ctx in
+                       emit ctx (lo ^ " = load " ^ src ^ "+0 as u64");
+                       emit ctx
+                         ("store " ^ old_reg ^ "+0, " ^ lo ^ " as u64");
+                       let hi = fresh_reg ctx in
+                       emit ctx (hi ^ " = load " ^ src ^ "+8 as u64");
+                       emit ctx
+                         ("store " ^ old_reg ^ "+8, " ^ hi ^ " as u64")
+                     end;
+                     (env, false)
                  | _ ->
                      err s.sspan
                        (Printf.sprintf
