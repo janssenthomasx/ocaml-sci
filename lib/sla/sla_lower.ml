@@ -1070,13 +1070,18 @@ let scalar_size_align span ty : int * int =
         let s = elem_stride t in
         (s, s)
       else if t = Sa_types.Ptr then (16, 8)
+      else if is_float_ty t then
+        (* slabob P0-B: an [f64] field is one 8-byte slot
+           (bob's [Real(pub f64)] is the core numeric type;
+           without it no tuple-struct derive combination can
+           run).  [f32] stays rejected by [is_float_ty]. *)
+        (8, 8)
       else
         err span
           (Printf.sprintf
              "fields of type '%s' are not in the sla unit 9 subset \
-              (integer/bool/string fields, fixed arrays, and \
-              declared struct/enum types; float fields are a \
-              later unit)"
+              (integer/bool/float/string fields, fixed arrays, \
+              and declared struct/enum types)"
              (prim_name t))
   | Raw_ptr -> (8, 8) (* unit 20 slice B: a raw ptr field is one address *)
   | Array_ty (Prim elem, n) ->
@@ -3287,11 +3292,31 @@ and static_ty ctx env (e : expr) : ty option =
             | Int_lit _ -> Some (Array_ty (Prim Sa_types.I64, n))
             | _ -> None)
        | _ -> None)
-  | Index (target, _) ->
+  | Index (target, idx) ->
       (match static_ty ctx env target with
        | Some (Array_ty (elem, _)) -> Some elem
        | Some (Vec_ty elem) -> Some elem
        | Some (Slice_ty elem) -> Some elem
+       | Some (Struct_ty sname)
+       | Some (Ref_ty (Struct_ty sname))
+       | Some (Mut_ref_ty (Struct_ty sname))
+       | Some (Rc_ty (_, Struct_ty sname)) ->
+           (* slabob P0-B: tuple-struct field access [.0]
+              parses as a literal index; its type is the
+              positional field's. *)
+           (match idx.edesc with
+            | Int_lit (lexeme, _) -> (
+                match Hashtbl.find_opt ctx.structs sname with
+                | Some sl -> (
+                    match
+                      List.find_opt
+                        (fun (n, _, _) -> n = lexeme)
+                        sl.sl_fields
+                    with
+                    | Some (_, fty, _) -> Some fty
+                    | None -> None)
+                | None -> None)
+            | _ -> None)
        | _ -> None)
   | Struct_lit (name, _, _) -> Some (Struct_ty name)
   | Enum_lit (name, _, _) -> Some (Enum_ty name)
@@ -8119,6 +8144,19 @@ and lower_index_read ctx env (e : expr) target idx : operand * ty =
   | Some (Vec_ty elem) -> lower_vec_index_read ctx env e target idx elem
   | Some (Slice_ty elem) ->
       lower_slice_index_read ctx env e target idx elem
+  | Some (Struct_ty _) | Some (Ref_ty (Struct_ty _))
+  | Some (Mut_ref_ty (Struct_ty _)) | Some (Rc_ty (_, Struct_ty _)) ->
+      (* slabob P0-B: tuple-struct [.0] read is the positional
+         field read; a non-literal or out-of-range index is
+         loud here (the field lookup rejects unknown names). *)
+      (match idx.edesc with
+       | Int_lit (lexeme, _) ->
+           lower_field_read ctx env e target lexeme
+       | _ ->
+           err e.espan
+             "indexing a struct value is not in the sla subset \
+              (tuple-struct fields are read as .0, .1, ... with \
+              a literal index)")
   | Some (Map_ty _) | Some (Set_ty _) ->
       err e.espan
         "indexing a map or set is not in the sla unit 10 \
@@ -18541,6 +18579,12 @@ and raw_ptr_return_operand ctx env (e : expr) : operand =
         ("return value has type " ^ ((ty_name ty)) ^ ", expected ptr")
 
 and lower_call ctx env ~expected (e : expr) name args =
+  if name = "__sla_range" || name = "__sla_range_end" then
+    err e.espan
+      "range values (lo..hi) are not in the sla subset yet \
+       (slabob P0-B recorded blocker: no Range type or \
+       get(range) surface; index with a[i] or a[lo..hi] \
+       directly)";
   match List.assoc_opt name env with
   | Some (reg, Closure_ty _, _) ->
       (* A closure binding shadows function names (unit 12). *)
@@ -19681,22 +19725,30 @@ and lower_binary ctx env ~expected (e : expr) op a b =
      type has an [eq] method (derived [PartialEq]/[Eq] or
      hand-written), [a == b] is [a.eq(b)] and [a != b] its
      negation.  Without an [eq] method the aggregate binary
-     error below still fires loudly. *)
+     error below still fires loudly.  Slabob P0-B: the same
+     sugar for [<]/[<=]/[>]/[>=] through derived
+     [lt]/[le]/[gt]/[ge] methods ([@derive(PartialOrd)] in
+     rattle mode, or hand-written). *)
   (match op with
-   | Eq | Ne -> (
+   | Eq | Ne | Lt | Le | Gt | Ge -> (
+       let mname =
+         match op with
+         | Eq | Ne -> "eq"
+         | Lt -> "lt" | Le -> "le" | Gt -> "gt" | _ -> "ge"
+       in
        match (static_ty ctx env a, static_ty ctx env b) with
        | Some (Struct_ty n), Some (Struct_ty m)
        | Some (Enum_ty n), Some (Enum_ty m)
          when n = m
-              && (match Hashtbl.find_opt ctx.methods (n, "eq") with
+              && (match Hashtbl.find_opt ctx.methods (n, mname) with
                   | Some (_, true) -> true
                   | _ -> false) ->
            let call =
-             { edesc = Method_call (a, "eq", [ b ]); espan = e.espan }
+             { edesc = Method_call (a, mname, [ b ]); espan = e.espan }
            in
            let call =
-             if op = Eq then call
-             else { edesc = Unary (Not, call); espan = e.espan }
+             if op = Ne then { edesc = Unary (Not, call); espan = e.espan }
+             else call
            in
            lower_expr ctx env ~expected call
        | _ -> lower_binary_vec ctx env ~expected e op a b)
@@ -21960,6 +22012,19 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
                 (ty_name bty)))
   | Index (target, idx) ->
       (match static_ty ctx env target with
+       | Some (Struct_ty _) | Some (Ref_ty (Struct_ty _))
+       | Some (Mut_ref_ty (Struct_ty _)) ->
+           (* slabob P0-B: tuple-struct [.0] write is the
+              positional field write. *)
+           (match idx.edesc with
+            | Int_lit (lexeme, _) ->
+                resolve_place ctx env
+                  { edesc = Field (target, lexeme); espan = e.espan }
+            | _ ->
+                err e.espan
+                  "index assignment on a struct value is not in \
+                   the sla subset (tuple-struct fields are \
+                   assigned as .0, .1, ... with a literal index)")
        | Some (Vec_ty elem) ->
            let (home, _e) = lower_vec_value ctx env target in
            let (ptr, l_miss) = vec_index_addr ctx env home elem idx in
@@ -26147,7 +26212,401 @@ let resolved_imports =
        Sla_async. *)
     "sa_std/timer.sla"; "sa_std/time.sla" ]
 
+(* Slabob P0-B: tuple-struct construction.  The parser
+   cannot tell [Real(1.5)] (a tuple-struct constructor) from
+   a function call — the declaration may live in another
+   spliced file — so this whole-program rewrite runs first
+   in [lower_program], before async/mono: a [Call] whose
+   name is a tuple struct declared in the program (fields
+   named ["0"], ["1"], ..., as the parser emits them)
+   becomes the positional [Struct_lit].  Programs without a
+   tuple struct are returned untouched, so existing output
+   bytes and the defcache keys over them do not move.  A
+   generic tuple struct's constructor stays a loud recorded
+   blocker (its type arguments cannot be inferred here);
+   arity mismatches are loud too. *)
+let rewrite_tuple_struct_ctors (prog : program) : program =
+  let is_numeric_name n =
+    n <> ""
+    && (let rec go i =
+          i = String.length n
+          || (n.[i] >= '0' && n.[i] <= '9' && go (i + 1))
+        in
+        go 0)
+  in
+  let ctors = Hashtbl.create 8 in
+  List.iter
+    (fun d ->
+       match d with
+       | Struct sd
+         when (not sd.sopaque)
+              && List.for_all
+                   (fun (fname, _) -> is_numeric_name fname)
+                   sd.sfields ->
+           Hashtbl.replace ctors sd.sname sd
+       | _ -> ())
+    prog.decls;
+  (* Slabob P0-B generic traits: register [__SlabobTrait_]
+     marker impls, validate [__slabob_trait_] impl methods
+     against them, and strip both encodings.  Reference
+     returns are loud recorded blockers, never silently
+     copied: [&mut T] returns are frozen by the user's
+     unified &mut rule, and [&T]/[&[T]] returns would dangle
+     through the by-copy receiver dispatch.  A generic trait
+     impl on a builtin target ([Vec<T>], [[T; N]], [&[T]],
+     ...) likewise records its blocker here; the working
+     subset is a concrete trait application on a declared
+     struct/enum ([impl At<i32> for Bag]), whose methods then
+     dispatch as ordinary methods. *)
+  let slabob_traits = Hashtbl.create 8 in
+  let has_slabob = ref false in
+  List.iter
+    (fun d ->
+       match d with
+       | Impl im
+         when String.length im.itype > 14
+              && String.sub im.itype 0 14 = "__SlabobTrait_" ->
+           has_slabob := true;
+           let tname =
+             String.sub im.itype 14 (String.length im.itype - 14)
+           in
+           Hashtbl.replace slabob_traits tname im
+       | Impl im
+         when List.exists
+                (fun ((m : func_decl), _) ->
+                   String.length m.fname > 15
+                   && String.sub m.fname 0 15 = "__slabob_trait_")
+                im.imethods ->
+           has_slabob := true
+       | _ -> ())
+    prog.decls;
+  let ret_blocker (m : func_decl) =
+    match m.ret_ty with
+    | Mut_ref_ty _ ->
+        Some
+          "&mut return values are frozen (the unified &mut \
+           rule: &mut is parameter-only and never escapes \
+           the call)"
+    | Ref_ty _ ->
+        Some
+          "&T return values are not in the sla subset yet \
+           (reference returns would dangle through the \
+           by-copy receiver dispatch)"
+    | Slice_ty _ ->
+        Some
+          "&[T] slice return values from a trait method are \
+           not in the sla subset yet (no borrow origin for \
+           the receiver)"
+    | _ -> None
+  in
+  let decls =
+    if not !has_slabob then prog.decls
+    else
+      List.filter_map
+        (fun d ->
+           match d with
+           | Impl im
+             when String.length im.itype > 14
+                  && String.sub im.itype 0 14 = "__SlabobTrait_" ->
+               None
+           | Impl im
+             when List.exists
+                    (fun ((m : func_decl), _) ->
+                       String.length m.fname > 15
+                       && String.sub m.fname 0 15
+                          = "__slabob_trait_")
+                    im.imethods ->
+               let methods =
+                 List.map
+                   (fun ((m : func_decl), has_self) ->
+                      if
+                        String.length m.fname <= 15
+                        || String.sub m.fname 0 15
+                           <> "__slabob_trait_"
+                      then (m, has_self)
+                      else begin
+                        let rest =
+                          String.sub m.fname 15
+                            (String.length m.fname - 15)
+                        in
+                        let (tname, mname) =
+                          (* [<Trait>__<method>]: match the
+                             longest registered trait name that
+                             prefixes [rest], so trait names
+                             containing [_] survive. *)
+                          let found =
+                            Hashtbl.fold
+                              (fun t _ acc ->
+                                 if
+                                   String.length rest
+                                   > String.length t + 2
+                                   && String.sub rest 0
+                                        (String.length t + 2)
+                                      = t ^ "__"
+                                 then
+                                   match acc with
+                                   | Some o
+                                     when String.length o
+                                          >= String.length t ->
+                                       acc
+                                   | _ -> Some t
+                                 else acc)
+                              slabob_traits None
+                          in
+                          match found with
+                          | Some t ->
+                              ( t,
+                                String.sub rest
+                                  (String.length t + 2)
+                                  (String.length rest
+                                   - String.length t - 2) )
+                          | None -> (
+                              match String.index_opt rest '_' with
+                              | Some i
+                                when i + 1 < String.length rest
+                                     && rest.[i + 1] = '_' ->
+                                  ( String.sub rest 0 i,
+                                    String.sub rest (i + 2)
+                                      (String.length rest - i - 2) )
+                              | _ -> (rest, rest))
+                        in
+                        (match Hashtbl.find_opt slabob_traits tname with
+                         | None ->
+                             err m.fspan
+                               (Printf.sprintf
+                                  "generic trait impl '%s' for '%s' \
+                                   needs a declared generic trait \
+                                   in this program (slabob P0-B: \
+                                   builtin generic traits such as \
+                                   Add<T>/At<T> from std are not \
+                                   modelled yet)"
+                                  tname im.itype)
+                         | Some tim ->
+                             if
+                               not
+                                 (List.exists
+                                    (fun ((sm : func_decl), _) ->
+                                       sm.fname = mname)
+                                    tim.imethods)
+                             then
+                               err m.fspan
+                                 (Printf.sprintf
+                                    "method '%s' is not declared \
+                                     in generic trait '%s'"
+                                    mname tname));
+                        if
+                          String.length im.itype > 15
+                          && String.sub im.itype 0 15
+                             = "__SlabobBuiltin"
+                        then
+                          err m.fspan
+                            (Printf.sprintf
+                               "generic trait impl '%s' for a \
+                                builtin target (%s) is not in \
+                                the sla subset yet (slabob P0-B \
+                                recorded blocker: no \
+                                monomorphised method dispatch on \
+                                Vec/array/slice/str receivers%s)"
+                               tname
+                               (String.sub im.itype 15
+                                  (String.length im.itype - 15))
+                               (match ret_blocker m with
+                                | Some why -> "; also " ^ why
+                                | None -> ""));
+                        (match ret_blocker m with
+                         | Some why ->
+                             err m.fspan
+                               (Printf.sprintf
+                                  "generic trait method '%s::%s': \
+                                   %s (slabob P0-B recorded \
+                                   blocker)"
+                                  tname mname why)
+                         | None -> ());
+                        if m.ftparams <> [] then
+                          err m.fspan
+                            (Printf.sprintf
+                               "generic trait impl '%s' with \
+                                impl type parameters is not \
+                                monomorphised yet (slabob P0-B \
+                                recorded blocker; a concrete \
+                                trait application such as \
+                                [impl %s<i32> for %s] is the \
+                                working subset)"
+                               tname tname im.itype);
+                        ({ m with fname = mname; ftparams = [] },
+                         has_self)
+                      end)
+                   im.imethods
+               in
+               Some (Impl { im with imethods = methods })
+           | _ -> Some d)
+        prog.decls
+  in
+  if Hashtbl.length ctors = 0 then { decls }
+  else begin
+    let rec expr (e : expr) : expr =
+      let mk edesc = { edesc; espan = e.espan } in
+      match e.edesc with
+      | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _
+      | Ident _ | None_ctor -> e
+      | Call (name, args) -> (
+          match Hashtbl.find_opt ctors name with
+          | Some sd ->
+              if sd.stparams <> [] then
+                err e.espan
+                  (Printf.sprintf
+                     "generic tuple struct '%s' construction is \
+                      not in the sla subset yet (slabob P0-B \
+                      recorded blocker: constructor type \
+                      arguments are not inferred); use a named \
+                      generic struct literal"
+                     name);
+              if List.length args <> List.length sd.sfields then
+                err e.espan
+                  (Printf.sprintf
+                     "tuple struct '%s' takes %d field value(s), \
+                      got %d"
+                     name (List.length sd.sfields)
+                     (List.length args));
+              mk
+                (Struct_lit
+                   ( name,
+                     List.map2
+                       (fun (fname, _) arg -> (fname, expr arg))
+                       sd.sfields args,
+                     None ))
+          | None -> mk (Call (name, List.map expr args)))
+      | Binary (op, a, b) -> mk (Binary (op, expr a, expr b))
+      | Unary (op, a) -> mk (Unary (op, expr a))
+      | If_expr (c, t, el) ->
+          mk (If_expr (expr c, block t, Option.map block el))
+      | Array_lit elems -> mk (Array_lit (List.map expr elems))
+      | Array_repeat (v, n) -> mk (Array_repeat (expr v, n))
+      | Index (t, i) -> mk (Index (expr t, expr i))
+      | Struct_lit (name, fields, update) ->
+          mk
+            (Struct_lit
+               ( name,
+                 List.map (fun (f, v) -> (f, expr v)) fields,
+                 Option.map expr update ))
+      | Enum_lit (en, vn, fields) ->
+          mk
+            (Enum_lit
+               ( en, vn,
+                 List.map (fun (f, v) -> (f, expr v)) fields ))
+      | Field (b, f) -> mk (Field (expr b, f))
+      | Method_call (recv, mn, args) ->
+          mk (Method_call (expr recv, mn, List.map expr args))
+      | Assoc_call (tn, mn, args) ->
+          mk (Assoc_call (tn, mn, List.map expr args))
+      | Match_expr (scrut, arms) ->
+          mk
+            (Match_expr
+               ( expr scrut,
+                 List.map
+                   (fun arm ->
+                      { arm with
+                        guard = Option.map expr arm.guard;
+                        body = block arm.body })
+                   arms ))
+      | Switch_expr (scrut, cases) ->
+          mk
+            (Switch_expr
+               ( expr scrut,
+                 List.map
+                   (fun c -> { c with sbody = block c.sbody })
+                   cases ))
+      | Cast (a, ty) -> mk (Cast (expr a, ty))
+      | Ref a -> mk (Ref (expr a))
+      | Ref_mut a -> mk (Ref_mut (expr a))
+      | Borrow a -> mk (Borrow (expr a))
+      | Deref a -> mk (Deref (expr a))
+      | Try a -> mk (Try (expr a))
+      | Closure (ps, body) -> mk (Closure (ps, expr body))
+      | Apply (callee, args) ->
+          mk (Apply (expr callee, List.map expr args))
+      | Generic_call (name, targs, args) ->
+          mk (Generic_call (name, targs, List.map expr args))
+      | Generic_struct_lit (name, targs, fields, update) ->
+          mk
+            (Generic_struct_lit
+               ( name, targs,
+                 List.map (fun (f, v) -> (f, expr v)) fields,
+                 Option.map expr update ))
+      | Generic_enum_lit (en, targs, vn, fields) ->
+          mk
+            (Generic_enum_lit
+               ( en, targs, vn,
+                 List.map (fun (f, v) -> (f, expr v)) fields ))
+      | Opt_chain (recv, ph, template) ->
+          mk (Opt_chain (expr recv, ph, expr template))
+      | Nullish (a, b) -> mk (Nullish (expr a, expr b))
+      | Go_spawn (supervised, call) ->
+          mk (Go_spawn (supervised, expr call))
+      | Unsafe_expr b -> mk (Unsafe_expr (block b))
+      | Await a -> mk (Await (expr a))
+      | Some_ctor v -> mk (Some_ctor (expr v))
+      | Ok_ctor v -> mk (Ok_ctor (expr v))
+      | Err_ctor v -> mk (Err_ctor (expr v))
+    and stmt (s : stmt) : stmt =
+      let mk sdesc = { sdesc; sspan = s.sspan } in
+      match s.sdesc with
+      | Let (n, ty, v) -> mk (Let (n, ty, expr v))
+      | Let_const (n, ty, v) -> mk (Let_const (n, ty, expr v))
+      | Place_assign (place, op, v) ->
+          mk (Place_assign (expr place, op, expr v))
+      | Nullish_assign (place, v) ->
+          mk (Nullish_assign (expr place, expr v))
+      | Return v -> mk (Return (Option.map expr v))
+      | Expr_stmt e -> mk (Expr_stmt (expr e))
+      | Block_stmt b -> mk (Block_stmt (block b))
+      | Arena_block b -> mk (Arena_block (block b))
+      | While (c, b) -> mk (While (expr c, block b))
+      | For (n, lo, hi, b) -> mk (For (n, expr lo, expr hi, block b))
+      | For_keys (n, recv, b) -> mk (For_keys (n, expr recv, block b))
+      | Break | Continue | Handle_fails _ | Using_stmt _ -> s
+      | Defer e -> mk (Defer (expr e))
+      | Select_stmt arms ->
+          mk
+            (Select_stmt
+               (List.map
+                  (fun arm ->
+                     let skind =
+                       match arm.skind with
+                       | Sel_recv (ch, names) ->
+                           Sel_recv (expr ch, names)
+                       | Sel_send (ch, v) -> Sel_send (expr ch, expr v)
+                       | Sel_default -> Sel_default
+                       | Sel_timeout e -> Sel_timeout (expr e)
+                     in
+                     { skind; selbody = block arm.selbody })
+                  arms))
+    and block (b : block) : block =
+      { stmts = List.map stmt b.stmts;
+        tail = Option.map expr b.tail }
+    in
+    let func (f : func_decl) = { f with body = block f.body } in
+    { decls =
+        List.map
+          (fun d ->
+             match d with
+             | Func f -> Func (func f)
+             | Test t -> Test { t with tbody = block t.tbody }
+             | Impl im ->
+                 Impl
+                   { im with
+                     imethods =
+                       List.map
+                         (fun (m, has_self) -> (func m, has_self))
+                         im.imethods }
+             | Const c -> Const { c with cvalue = expr c.cvalue }
+             | Macro m -> Macro { m with mbody = block m.mbody }
+             | _ -> d)
+          decls }
+  end
+
 let lower_program (prog : program) : string =
+  let prog = rewrite_tuple_struct_ctors prog in
   (* xiaomao adopt fix: hark helper registries are module globals;
      reset per program or a later in-process compile re-emits
      helpers for types it does not declare (test_sla Bag failures). *)

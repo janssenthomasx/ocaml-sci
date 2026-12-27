@@ -70,6 +70,9 @@ type state = {
   (* slabob: [@rattle_compat;] file switch; plain [let] then
      parses as immutable [Let_const], [let mut] as [Let] *)
   mutable rattle_compat : bool;
+  (* slabob P0-B: while parsing a [for] range's low bound,
+     [..] belongs to the for-header, not a range value *)
+  mutable no_range_expr : bool;
 }
 
 let cur st = st.toks.(st.pos)
@@ -112,6 +115,19 @@ let expect_ident st what =
         (Printf.sprintf "expected %s, found %s" what
            (Sla_lexer.describe (cur st)))
 
+(* slabob P0-B: lifetimes lex as quoted identifiers (['a]);
+   they are accepted and dropped everywhere they may appear
+   (type parameters, references, type arguments) — the
+   frontend's borrow rules do not model lifetimes. *)
+let is_lifetime_name name =
+  String.length name > 1 && name.[0] = '\''
+
+let accept_lifetime st =
+  match kind st with
+  | Sla_lexer.Ident name when is_lifetime_name name ->
+      advance st; true
+  | _ -> false
+
 let unsupported st what =
   err st (what ^ " is not in the sla unit 7 subset")
 
@@ -151,7 +167,7 @@ let prim_of_name = function
   | "f32" -> Some Sa_types.F32 | "f64" | "float" -> Some Sa_types.F64
   | "bool" -> Some Sa_types.I1
   | "void" -> Some Sa_types.Void
-  | "ptr" | "string" | "String" -> Some Sa_types.Ptr
+  | "ptr" | "string" | "String" | "str" -> Some Sa_types.Ptr
   | _ -> None
 
 (* Array length: a plain decimal literal (underscores allowed).
@@ -555,9 +571,11 @@ and parse_ty_primary ?(sugar_ok = true) st =
                 (Sla_lexer.describe (cur st))))
   | Sla_lexer.Symbol Sla_lexer.Ampersand ->
       advance st;
+      ignore (accept_lifetime st);
       (match kind st with
        | Sla_lexer.Keyword "mut" ->
            advance st;
+           ignore (accept_lifetime st);
            Mut_ref_ty (parse_ty ~sugar_ok st)
        | Sla_lexer.Symbol Sla_lexer.L_bracket ->
            (* Slice type [&[T]] / [&[T][owner]] (unit 21 S2),
@@ -590,9 +608,15 @@ and parse_ty_primary ?(sugar_ok = true) st =
            (Sla_lexer.describe (cur st)))
 
 and parse_ty_args ?(sugar_ok = true) st =
-  let first = parse_ty ~sugar_ok st in
+  let rec one () =
+    if accept_lifetime st then
+      if accept_sym st Sla_lexer.Comma then one ()
+      else err st "expected a type argument after a lifetime"
+    else parse_ty ~sugar_ok st
+  in
+  let first = one () in
   let rec rest acc =
-    if accept_sym st Sla_lexer.Comma then rest (parse_ty ~sugar_ok st :: acc)
+    if accept_sym st Sla_lexer.Comma then rest (one () :: acc)
     else List.rev acc
   in
   rest [ first ]
@@ -701,8 +725,43 @@ let rec parse_expr st =
   | _ -> cond
 
 and parse_nullish st =
-  let lhs = parse_binary st 0 in
+  (* slabob P0-B: a range expression [lo..hi] / [lo..] /
+     [..hi] in value position (Rattle [v.get(lo..hi)])
+     parses to the [__sla_range] placeholder; lowering
+     rejects it with a recorded blocker unless a future
+     range surface consumes it.  Index/for ranges keep
+     their existing dedicated parses. *)
+  let lhs =
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.Range when not st.no_range_expr ->
+        let sp = span st in
+        advance st;
+        let hi = parse_binary st 0 in
+        { edesc =
+            Call
+              ( "__sla_range",
+                [ { edesc = Int_lit ("0", None); espan = sp }; hi ] );
+          espan = sp }
+    | _ -> parse_binary st 0
+  in
   match kind st with
+  | Sla_lexer.Symbol Sla_lexer.Range when not st.no_range_expr ->
+      let sp = span st in
+      advance st;
+      (match kind st with
+       | Sla_lexer.Symbol Sla_lexer.Equal ->
+           unsupported st "inclusive ranges (..=)"
+       | _ -> ());
+      let hi =
+        match kind st with
+        | Sla_lexer.Symbol
+            (Sla_lexer.R_paren | Sla_lexer.R_bracket
+            | Sla_lexer.Comma | Sla_lexer.Semicolon
+            | Sla_lexer.R_brace) ->
+            { edesc = Call ("__sla_range_end", []); espan = sp }
+        | _ -> parse_binary st 0
+      in
+      { edesc = Call ("__sla_range", [ lhs; hi ]); espan = sp }
   | Sla_lexer.Symbol Sla_lexer.Question_question ->
       let sp = span st in
       advance st;
@@ -906,7 +965,12 @@ and parse_postfix st =
     let lo =
       match kind st with
       | Sla_lexer.Symbol Sla_lexer.Range -> None
-      | _ -> Some (parse_expr st)
+      | _ ->
+          let saved_no_range = st.no_range_expr in
+          st.no_range_expr <- true;
+          let e = parse_expr st in
+          st.no_range_expr <- saved_no_range;
+          Some e
     in
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.Range ->
@@ -1818,7 +1882,14 @@ and parse_match st =
           if accept_kw st "if" then Some (parse_expr st) else None
         in
         expect_sym st Sla_lexer.Fat_arrow "'=>' after match pattern";
-        let body = parse_block st in
+        let body =
+          match kind st with
+          | Sla_lexer.Symbol Sla_lexer.L_brace -> parse_block st
+          | _ ->
+              (* slabob P0-B: Rust-style expression arm
+                 ([Some(x) => x,]) as a tail-only block. *)
+              { stmts = []; tail = Some (parse_expr st) }
+        in
         arms := { pat; guard; body } :: !arms;
         ignore (accept_sym st Sla_lexer.Comma);
         loop ()
@@ -2307,7 +2378,10 @@ and parse_for st =
   expect_kw st "for";
   let name = expect_ident st "a loop variable name" in
   expect_kw st "in";
+  let saved_no_range = st.no_range_expr in
+  st.no_range_expr <- true;
   let lo = parse_expr st in
+  st.no_range_expr <- saved_no_range;
   match kind st with
   | Sla_lexer.Symbol Sla_lexer.Range ->
       advance st;
@@ -2498,6 +2572,15 @@ let parse_tparams st =
   | Sla_lexer.Symbol Sla_lexer.Less_than ->
       advance st;
       let rec go acc =
+        if accept_lifetime st then
+          if accept_sym st Sla_lexer.Comma then go acc
+          else List.rev acc
+        else
+        let () =
+          (* [const N: usize] parameter (slabob P0-B): recorded
+             by name like a type parameter; using it as an
+             array length stays a loud error at that site. *)
+          if accept_kw st "const" then () in
         let name = expect_ident st "a type parameter name" in
         if List.mem name acc then
           err st
@@ -2507,8 +2590,13 @@ let parse_tparams st =
            never reaches the AST), so accepting and dropping
            it here is the equivalent reading, not a relaxed
            check. *)
-        if accept_sym st Sla_lexer.Colon then
+        if accept_sym st Sla_lexer.Colon then begin
+          ignore (accept_lifetime st);
           ignore (expect_ident st "a bound name after ':'");
+          while accept_sym st Sla_lexer.Double_colon do
+            ignore (expect_ident st "a bound path segment")
+          done
+        end;
         let acc = name :: acc in
         if accept_sym st Sla_lexer.Comma then go acc else List.rev acc
       in
@@ -2601,7 +2689,39 @@ let parse_struct_decl st =
         { sname; stparams; sfields = []; sopaque = true;
           sspan = sp }
   | Sla_lexer.Symbol Sla_lexer.L_paren ->
-      unsupported st "tuple structs (struct S(T, ...))"
+      (* slabob P0-B: tuple struct [struct S(pub T, U);]
+         (Rattle/Rust form).  Fields are named ["0"], ["1"],
+         ... exactly like tuple-variant payloads, so layout,
+         derive synthesis and field access reuse the named
+         paths; construction [S(v, ...)] is rewritten to a
+         positional [Struct_lit] by the lowering (it needs the
+         whole program to tell a tuple-struct constructor from
+         a function call), and [.0] reads/writes resolve there
+         too.  Field visibility is not modelled anywhere in
+         this frontend, so [pub] is accepted and dropped, as
+         on declarations. *)
+      advance st;
+      let saved_tparams = st.tparams in
+      st.tparams <- stparams;
+      let fields = ref [] in
+      let idx = ref 0 in
+      let rec loop () =
+        match kind st with
+        | Sla_lexer.Symbol Sla_lexer.R_paren -> advance st
+        | _ ->
+            ignore (accept_kw st "pub");
+            let fty = parse_ty st in
+            fields := (string_of_int !idx, fty) :: !fields;
+            incr idx;
+            ignore (accept_sym st Sla_lexer.Comma);
+            loop ()
+      in
+      loop ();
+      st.tparams <- saved_tparams;
+      ignore (accept_sym st Sla_lexer.Semicolon);
+      Struct
+        { sname; stparams; sfields = List.rev !fields;
+          sopaque = false; sspan = sp }
   | _ ->
   expect_sym st Sla_lexer.L_brace "'{' after struct name";
   let saved_tparams = st.tparams in
@@ -2611,6 +2731,7 @@ let parse_struct_decl st =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
     | _ ->
+        ignore (accept_kw st "pub");
         let fname = expect_ident st "a field name" in
         expect_sym st Sla_lexer.Colon "':' after field name";
         let fty = parse_ty st in
@@ -2767,12 +2888,11 @@ let parse_contract_attrs st =
   (!fcaps, !ffails)
 
 
-
-(* slabob: Rattle attributes before an impl/trait method
-   (#[inline(always)] inside the exact_f64! expansion, #[cold]
-   and friends).  Same known-name discipline as declaration
-   attributes: markers accepted, unknown names loud. *)
-let parse_method_attrs st =
+(* slabob P0-B: stacked Rattle hint attributes before an
+   impl/trait method (#[inline(always)], #[cold], ...), the
+   same known set and loud unknown-attribute error as at
+   declaration level. *)
+let accept_hint_attrs st =
   let rec loop () =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.Hash ->
@@ -2785,7 +2905,8 @@ let parse_method_attrs st =
           | _ -> err st "expected an attribute name after '#['"
         in
         (match aname with
-         | "inline" | "cold" | "unconfined" | "total" | "allow" ->
+         | "inline" | "cold" | "unconfined" | "total" | "allow"
+         | "global_allocator" | "targets" ->
              if accept_sym st Sla_lexer.L_paren then begin
                let depth = ref 1 in
                while !depth > 0 do
@@ -2798,21 +2919,23 @@ let parse_method_attrs st =
                  advance st
                done
              end;
-             expect_sym st Sla_lexer.R_bracket "']' after attribute";
+             expect_sym st Sla_lexer.R_bracket
+               "']' after attribute";
              loop ()
          | other ->
              err st
                (Printf.sprintf
-                  "unknown attribute #[%s] is not in the sla subset \
-                   (known: inline/cold/unconfined/total/derive/allow)"
+                  "unknown attribute #[%s] is not in the sla \
+                   subset (known: \
+                   inline/cold/unconfined/total/derive/allow)"
                   other))
     | _ -> ()
   in
   loop ()
 
 let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
+  accept_hint_attrs st;
   let sp = span st in
-  parse_method_attrs st;
   (* cap unit2: impl methods may carry @capability/@fails,
      same spelling as free functions; lowering charges the
      caller through lower_user_call like a direct call. *)
@@ -2829,6 +2952,7 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
     | _ -> (None, None)
   in
   let fpub = accept_kw st "pub" in
+  ignore (accept_kw st "const");
   let is_async = accept_kw st "async" in
   expect_kw st "fn";
   let fname = expect_ident st "a method name" in
@@ -2854,6 +2978,32 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
              advance st; advance st;
              ignore (accept_sym st Sla_lexer.Comma);
              true
+         | Sla_lexer.Keyword "mut" when trait_ctx -> (
+             (* slabob P0-B: [&mut self] is recorded in a trait
+                declaration (signature only), but an impl body
+                cannot honour it yet: dispatch passes a payload
+                copy, so writes through self would silently not
+                persist, and [&mut T] returns are frozen.
+                Loud recorded blocker, never a silent copy. *)
+             let next2 =
+               st.toks.(min (st.pos + 2) (Array.length st.toks - 1))
+                 .Sla_lexer.kind
+             in
+             match next2 with
+             | Sla_lexer.Ident "self" ->
+                 if proto_ok then begin
+                   advance st; advance st; advance st;
+                   ignore (accept_sym st Sla_lexer.Comma);
+                   true
+                 end else
+                   err st
+                     "&mut self receiver in a trait impl is not \
+                      in the sla subset yet (slabob P0-B recorded \
+                      blocker: receiver dispatch passes a copy, \
+                      so writes would not persist, and &mut \
+                      returns are frozen)"
+             | _ ->
+                 unsupported st "borrow/move parameters (&name/^name)")
          | Sla_lexer.Ident "self" ->
              unsupported st "borrow/move self receivers (&self/^self)"
          | _ -> unsupported st "borrow/move parameters (&name/^name)")
@@ -2891,24 +3041,161 @@ let parse_method ?(trait_ctx = false) ?(proto_ok = false) st =
      va_name = None; fcaps; ffails; is_async;
        fspan = sp }, has_self)
 
+(* slabob P0-B: associated items inside a trait/impl body
+   ([type Output = Real;], [type Item;]) are consumed and
+   recorded nowhere: associated types are not modelled yet,
+   so using one in a signature stays a loud undeclared-type
+   error at that site.  Returns true when one was consumed. *)
+let accept_assoc_type st =
+  if accept_kw st "type" then begin
+    ignore (expect_ident st "an associated type name");
+    ignore (parse_tparams st);
+    if accept_sym st Sla_lexer.Equal then
+      ignore (parse_ty st);
+    expect_sym st Sla_lexer.Semicolon "';' after associated type";
+    true
+  end else false
+
+(* A path [a::b::Name] in trait position: only the last
+   segment names the trait in this frontend (modules are
+   spliced flat), matching how [use]d names resolve. *)
+let parse_trait_path st =
+  let name = ref (expect_ident st "a trait name") in
+  while accept_sym st Sla_lexer.Double_colon do
+    name := expect_ident st "a trait path segment"
+  done;
+  !name
+
+(* slabob P0-B impl head:
+     impl [<tparams>] Trait [<args>] for Target { ... }
+     impl [<tparams>] Target { ... }
+   Target is a plain type name with optional arguments, or a
+   builtin shape ([Vec<T>], [[T; N]], [&[T]], [&str],
+   [&mut [T]], [*mut T]) encoded as [__SlabobBuiltin_<shape>]
+   so the lowering rewrite can reject it with a recorded
+   blocker naming the shape instead of a parse error.
+   Generic trait impls on a plain target rename their
+   methods [__slabob_trait_<Trait>__<method>]; the lowering
+   validates the trait declaration, rejects reference
+   returns loudly (&mut returns are frozen; &T returns would
+   dangle through the by-copy receiver), then strips the
+   prefix so calls dispatch as ordinary methods.  The
+   non-generic trait form keeps the BT [__bt_dyn_] desugar. *)
 let parse_impl_decl st =
   let sp = span st in
   expect_kw st "impl";
-  let first = expect_ident st "an impl target type name" in
-  (* BT: [impl Trait for Type] desugars to an inherent impl
-     whose methods are renamed [__bt_dyn_<Trait>_<method>];
-     Sla_async builds the dyn dispatch table from them and
-     rejects the impl loudly when no [trait Trait] was
-     declared. *)
-  let (trait_name, itype) =
+  let impl_tparams = parse_tparams st in
+  let saved_tparams = st.tparams in
+  st.tparams <- impl_tparams @ saved_tparams;
+  let parse_target () : string * ty list =
     match kind st with
-    | Sla_lexer.Keyword "for" ->
+    | Sla_lexer.Symbol Sla_lexer.Ampersand ->
         advance st;
-        let target = expect_ident st "an impl target type name" in
-        (Some first, target)
-    | Sla_lexer.Symbol Sla_lexer.Less_than ->
-        unsupported st "generic impls"
-    | _ -> (None, first)
+        ignore (accept_lifetime st);
+        let mut = accept_kw st "mut" in
+        ignore (accept_lifetime st);
+        (match kind st with
+         | Sla_lexer.Symbol Sla_lexer.L_bracket ->
+             advance st;
+             let elem = parse_ty st in
+             expect_sym st Sla_lexer.R_bracket
+               "']' after slice impl target";
+             ( (if mut then "__SlabobBuiltin_RefMutSlice"
+                else "__SlabobBuiltin_RefSlice"),
+               [ elem ] )
+         | Sla_lexer.Ident name ->
+             advance st;
+             ( (if mut then "__SlabobBuiltin_RefMut"
+                else "__SlabobBuiltin_Ref"),
+               [ (match prim_of_name name with
+                  | Some t -> Prim t
+                  | None -> Struct_ty name) ] )
+         | _ ->
+             err st
+               (Printf.sprintf
+                  "expected an impl target after '&', found %s"
+                  (Sla_lexer.describe (cur st))))
+    | Sla_lexer.Symbol Sla_lexer.L_bracket ->
+        advance st;
+        let elem = parse_ty st in
+        (match kind st with
+         | Sla_lexer.Symbol Sla_lexer.Semicolon ->
+             advance st;
+             (* [T; N]: N is a literal or a const parameter *)
+             (match kind st with
+              | Sla_lexer.Int_lit _ | Sla_lexer.Ident _ -> advance st
+              | _ ->
+                  err st "expected an array length in impl target");
+             expect_sym st Sla_lexer.R_bracket
+               "']' after array impl target";
+             ("__SlabobBuiltin_Array", [ elem ])
+         | _ ->
+             expect_sym st Sla_lexer.R_bracket
+               "']' after slice impl target";
+             ("__SlabobBuiltin_Slice", [ elem ]))
+    | Sla_lexer.Symbol Sla_lexer.Asterisk ->
+        advance st;
+        ignore (accept_kw st "mut");
+        ignore (accept_kw st "const");
+        let elem = parse_ty st in
+        ("__SlabobBuiltin_RawPtr", [ elem ])
+    | Sla_lexer.Ident _ ->
+        let name = parse_trait_path st in
+        let args =
+          if accept_sym st Sla_lexer.Less_than then begin
+            let args = parse_ty_args st in
+            expect_gt st "impl target type arguments";
+            args
+          end else []
+        in
+        if name = "Vec" && args <> [] then
+          ("__SlabobBuiltin_Vec", args)
+        else (name, args)
+    | _ ->
+        err st
+          (Printf.sprintf "expected an impl target, found %s"
+             (Sla_lexer.describe (cur st)))
+  in
+  (* Head: a trait path (with optional arguments) followed by
+     [for], or a plain target.  The first identifier may be
+     either, so look ahead past a path and optional [<...>]
+     for the [for] keyword; on failure rewind and read a
+     target. *)
+  let (trait_name, trait_args, itype, itype_args) =
+    let saved_pos = st.pos in
+    let saved_toks = Array.copy st.toks in
+    let speculative =
+      try
+        (match kind st with
+         | Sla_lexer.Ident _ ->
+             let tname = parse_trait_path st in
+             let targs =
+               if accept_sym st Sla_lexer.Less_than then begin
+                 let args = parse_ty_args st in
+                 expect_gt st "trait type arguments";
+                 args
+               end else []
+             in
+             if accept_kw st "for" then Some (tname, targs)
+             else None
+         | _ -> None)
+      with Sla_error.Error _ -> None
+    in
+    match speculative with
+    | Some (tname, targs) ->
+        let (itype, itype_args) = parse_target () in
+        (Some tname, targs, itype, itype_args)
+    | None ->
+        st.pos <- saved_pos;
+        Array.blit saved_toks 0 st.toks 0 (Array.length st.toks);
+        let (itype, itype_args) = parse_target () in
+        (None, [], itype, itype_args)
+  in
+  let generic_trait_impl =
+    trait_name <> None
+    && (impl_tparams <> [] || trait_args <> []
+        || (String.length itype > 15
+            && String.sub itype 0 15 = "__SlabobBuiltin"))
   in
   expect_sym st Sla_lexer.L_brace "'{' after impl target";
   let methods = ref [] in
@@ -2916,25 +3203,32 @@ let parse_impl_decl st =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
     | _ ->
-        let (m, has_self) =
-          parse_method ~trait_ctx:(trait_name <> None) st
-        in
-        let m =
-          match trait_name with
-          | Some t ->
-              { m with
-                fname = "__bt_dyn_" ^ t ^ "_" ^ m.fname }
-          | None -> m
-        in
-        methods := (m, has_self) :: !methods;
-        ignore (accept_sym st Sla_lexer.Semicolon);
-        loop ()
+        if accept_assoc_type st then loop ()
+        else begin
+          let (m, has_self) =
+            parse_method ~trait_ctx:(trait_name <> None) st
+          in
+          let m =
+            match trait_name with
+            | Some t when generic_trait_impl ->
+                { m with
+                  fname = "__slabob_trait_" ^ t ^ "__" ^ m.fname;
+                  ftparams = impl_tparams }
+            | Some t ->
+                { m with fname = "__bt_dyn_" ^ t ^ "_" ^ m.fname }
+            | None -> { m with ftparams = impl_tparams }
+          in
+          methods := (m, has_self) :: !methods;
+          ignore (accept_sym st Sla_lexer.Semicolon);
+          loop ()
+        end
   in
   loop ();
+  st.tparams <- saved_tparams;
   ignore (accept_sym st Sla_lexer.Semicolon);
   let methods =
     match trait_name with
-    | Some t ->
+    | Some t when not generic_trait_impl ->
         (* Marker so an empty trait impl still registers
            (and is rejected when the trait is undeclared). *)
         ( { fname = "__bt_dyn_" ^ t ^ "___marker"; ftparams = [];
@@ -2946,37 +3240,68 @@ let parse_impl_decl st =
             is_async = false; fpub = false; fno_mangle = false; fspan = sp },
           false )
         :: List.rev !methods
-    | None -> List.rev !methods
+    | _ -> List.rev !methods
   in
-  Impl { itype; itype_args = []; imethods = methods; ispan = sp }
+  Impl { itype; itype_args; imethods = methods; ispan = sp }
 
 (* BT: [trait Name { fn m(&self, ...) -> T; ... }] desugars
    to a marker impl on [__BtTrait_<Name>] carrying the method
    signatures; Sla_async consumes it and emits the dyn
-   fat-pointer struct plus dispatch functions. *)
+   fat-pointer struct plus dispatch functions.
+   Slabob P0-B: a generic trait [trait At<T> { ... }] instead
+   desugars to a marker impl on [__SlabobTrait_<Name>] whose
+   method signatures carry the trait parameters in
+   [ftparams]; the lowering rewrite registers it, validates
+   generic trait impls against it, and strips the marker
+   before async/mono (dyn dispatch over a generic trait is
+   not modelled).  Supertrait bounds and associated types
+   are consumed; default method bodies are recorded as
+   signatures only and are not inherited. *)
 let parse_trait_decl st =
   let sp = span st in
   expect_kw st "trait";
   let tname = expect_ident st "a trait name" in
-  (match kind st with
-   | Sla_lexer.Symbol Sla_lexer.Less_than ->
-       unsupported st "generic traits"
-   | _ -> ());
+  let tparams = parse_tparams st in
+  if accept_sym st Sla_lexer.Colon then begin
+    (* supertrait bound(s): [trait A: B + C<T>] *)
+    let rec bounds () =
+      ignore (accept_lifetime st);
+      ignore (parse_trait_path st);
+      if accept_sym st Sla_lexer.Less_than then begin
+        ignore (parse_ty_args st);
+        expect_gt st "supertrait type arguments"
+      end;
+      if accept_sym st Sla_lexer.Plus then bounds ()
+    in
+    bounds ()
+  end;
   expect_sym st Sla_lexer.L_brace "'{' after trait name";
+  let saved_tparams = st.tparams in
+  st.tparams <- tparams @ saved_tparams;
   let methods = ref [] in
   let rec loop () =
     match kind st with
     | Sla_lexer.Symbol Sla_lexer.R_brace -> advance st
     | _ ->
-        methods :=
-          parse_method ~trait_ctx:true ~proto_ok:true st :: !methods;
-        ignore (accept_sym st Sla_lexer.Semicolon);
-        loop ()
+        if accept_assoc_type st then loop ()
+        else begin
+          let (m, has_self) =
+            parse_method ~trait_ctx:true ~proto_ok:true st
+          in
+          methods :=
+            ({ m with ftparams = tparams }, has_self) :: !methods;
+          ignore (accept_sym st Sla_lexer.Semicolon);
+          loop ()
+        end
   in
   loop ();
+  st.tparams <- saved_tparams;
   ignore (accept_sym st Sla_lexer.Semicolon);
   Impl
-    { itype = "__BtTrait_" ^ tname; itype_args = [];
+    { itype =
+        (if tparams = [] then "__BtTrait_" ^ tname
+         else "__SlabobTrait_" ^ tname);
+      itype_args = [];
       imethods = List.rev !methods; ispan = sp }
 
 let parse_const_decl st =
@@ -3304,6 +3629,13 @@ let derive_marker_impl sp tparams type_name default_tail names =
     methods :=
       marker "__derive_default" [] self_ty default_tail false
       :: !methods;
+  if List.mem "PartialOrd" names then
+    methods :=
+      marker "__derive_partialord"
+        [ { pname = "other"; pty = self_ty;
+            pborrow = false; pref = false } ]
+        (Prim Sa_types.I1) (expr (Bool_lit true)) true
+      :: !methods;
   if List.mem "Copy" names then
     methods :=
       marker "__derive_copy" [] (Prim Sa_types.Void)
@@ -3380,9 +3712,11 @@ let parse_derive_decl st =
      derive), and an unrecognised name is a language-neutral
      annotation (test_unit_derive_component: @derive(Alpha)
      carries no semantics), not an error.  [ord]/[PartialOrd]
-     are recognised by the referee (lexicographic ordering)
-     but not synthesised here, so they stay a loud rejection
-     rather than a silent annotation. *)
+     are recognised by the referee (lexicographic ordering);
+     slabob P0-B synthesises them for structs under
+     [@rattle_compat;] ([lt]/[le]/[gt]/[ge] methods, see
+     Sla_derive), and they stay a loud rejection outside
+     rattle mode rather than a silent annotation. *)
   let canonical name =
     match String.lowercase_ascii name with
     | "clone" -> Some "Clone"
@@ -3398,9 +3732,8 @@ let parse_derive_decl st =
         err st
           (Printf.sprintf
              "@derive(%s): derived ordering (ord/PartialOrd) is \
-              not in the sla derive subset yet (no lexicographic \
-              compare synthesis); remove it or compare fields \
-              explicitly"
+              only synthesised under @rattle_compat; (slabob \
+              P0-B); remove it or compare fields explicitly"
              name)
     | _ -> None
   in
@@ -3443,7 +3776,7 @@ let parse_derive_decl st =
        validation/synthesis; mixed with other derives it is
        the Copy derive (referee @derive(copy, eq, ...)). *)
     if !raw_names = [ "copy" ] then []
-    else List.filter (fun n -> n <> "Drop" && n <> "PartialOrd") !names
+    else List.filter (fun n -> n <> "Drop") !names
   in
   match kind st with
   | Sla_lexer.Keyword "struct" -> (
@@ -5484,7 +5817,8 @@ let parse_program ?seed ?(seed_complete = false) toks =
       macro_names = [];
       in_async = false;
       sublanguages = [];
-      saw_defer = false; rattle_compat = false }
+      saw_defer = false; rattle_compat = false;
+      no_range_expr = false }
   in
   let decls = ref [] in
   while kind st <> Sla_lexer.Eof do

@@ -1984,9 +1984,10 @@ let test_unit6 () =
   expect_sla_error "reject generic struct undeclared type var"
     "struct Box<T> { v: U } fn main() -> i32 { return 0; }"
     "not declared";
-  expect_sla_error "reject tuple struct"
-    "struct S(i32, i32) fn main() -> i32 { return 0; }"
-    "tuple structs";
+  expect_run "slabob tuple struct construct and fields exit42"
+    "struct S(i32, i32); fn main() -> i32 { let s = S(40, 2); \
+     return s.0 + s.1; }"
+    42;
   expect_sla_error "reject recursive struct"
     "struct Node { next: Node } fn main() -> i32 { return 0; }"
     "contains itself";
@@ -2029,9 +2030,10 @@ let test_unit6 () =
   expect_sla_error "reject Result constructor"
     "fn main() -> i32 { let r = Ok(5); return 0; }"
     "cannot infer the error type";
-  expect_sla_error "reject float field"
-    "struct P { x: f64 } fn main() -> i32 { return 0; }"
-    "fields of type 'f64'";
+  expect_run "slabob float field exit42"
+    "struct P { x: f64 } fn main() -> i32 { let mut p = P { x: 1.5 }; \
+     p.x = p.x + 0.5; if p.x != 2.0 { return 1; }; return 42; }"
+    42;
   expect_sla_error "reject duplicate struct field decl"
     "struct P { x: i32, x: i32 } fn main() -> i32 { return 0; }"
     "duplicate field 'x'";
@@ -9216,7 +9218,78 @@ let test_slabob_rattle () =
   expect_sla_error "slabob macro invocation no arm rejected"
     "macro_rules! m { ($v:literal) => { $v }; } \
      fn main() -> i32 { return m!(x + 1); }"
-    "does not match any arm"
+    "does not match any arm";
+  (* slabob P0-B: tuple structs, derived PartialOrd in
+     rattle mode, generic traits. *)
+  expect_run "slabob tuple struct pub fields assign exit42"
+    "pub struct P(pub i32, pub i32); \
+     fn main() -> i32 { let mut p = P(40, 1); p.1 = 2; \
+     p.0 += 0; return p.0 + p.1; }"
+    42;
+  expect_sla_error "slabob tuple struct arity rejected"
+    "struct P(i32); fn main() -> i32 { let p = P(1, 2); return p.0; }"
+    "tuple struct 'P' takes 1 field value(s), got 2";
+  expect_sla_error "slabob tuple struct field range rejected"
+    "struct P(i32); fn main() -> i32 { let p = P(1); return p.5; }"
+    "struct 'P' has no field '5'";
+  expect_run "slabob rattle derive PartialOrd Real exit42"
+    "@rattle_compat; \
+     #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)] \
+     pub struct Real(pub f64); \
+     fn main() -> i32 { let r = Real(1.5); let s = Real(2.5); \
+     if !(r < s) { return 1; }; if r >= s { return 2; }; \
+     if r == s { return 3; }; if !(s > r) { return 4; }; \
+     if !(r <= r) { return 5; }; return 42; }"
+    42;
+  expect_run "slabob rattle derive PartialOrd lexicographic NaN exit42"
+    "@rattle_compat; \
+     #[derive(PartialEq, PartialOrd)] struct P(pub i32, pub i32); \
+     #[derive(PartialEq, PartialOrd)] struct R(pub f64); \
+     fn main() -> i32 { let a = P(1, 9); let b = P(2, 0); \
+     if !(a < b) { return 1; }; \
+     let nan = R(0.0 / 0.0); let one = R(1.0); \
+     if nan < one { return 2; }; if nan >= one { return 3; }; \
+     return 42; }"
+    42;
+  expect_sla_error "slabob derive PartialOrd enum rejected loudly"
+    "@rattle_compat; #[derive(PartialOrd)] enum E { A, B } \
+     fn main() -> i32 { return 0; }"
+    "derived ordering for enums is not in the sla derive subset";
+  expect_run "slabob generic trait concrete impl exit42"
+    "pub trait Get<T> { fn get(&self, i: usize) -> T; } \
+     struct Bag { xs: [i32; 3] } \
+     impl Get<i32> for Bag { \
+       fn get(&self, i: usize) -> i32 { return self.xs[i]; } } \
+     fn main() -> i32 { let b = Bag { xs: [40, 1, 1] }; \
+     return b.get(0) + b.get(1) + b.get(2); }"
+    42;
+  expect_sla_error "slabob generic trait ref return recorded blocker"
+    "pub trait At<T> { fn at(&self, i: usize) -> &T; } \
+     struct Bag { xs: [i32; 3] } \
+     impl At<i32> for Bag { \
+       fn at(&self, i: usize) -> &i32 { return &self.xs[i]; } } \
+     fn main() -> i32 { return 0; }"
+    "&T return values are not in the sla subset yet";
+  expect_sla_error "slabob generic trait mut ref return frozen"
+    "pub trait AtMut<T> { fn at_mut(&mut self, i: usize) -> &mut T; } \
+     struct Bag { xs: [i32; 3] } \
+     impl AtMut<i32> for Bag { \
+       fn at_mut(&self, i: usize) -> &mut i32 { return &mut self.xs[i]; } } \
+     fn main() -> i32 { return 0; }"
+    "&mut return values are frozen";
+  expect_sla_error "slabob generic trait impl Vec recorded blocker"
+    "pub trait Span<T> { fn span(&self, lo: usize, hi: usize) -> &[T]; } \
+     impl<T> Span<T> for Vec<T> { \
+       fn span(&self, lo: usize, hi: usize) -> &[T] { \
+         return self[lo..hi]; } } \
+     fn main() -> i32 { return 0; }"
+    "generic trait impl 'Span' for a builtin target";
+  expect_sla_error "slabob generic trait impl undeclared rejected"
+    "struct Bag { xs: [i32; 3] } \
+     impl At<i32> for Bag { \
+       fn at(&self, i: usize) -> i32 { return self.xs[i]; } } \
+     fn main() -> i32 { return 0; }"
+    "needs a declared generic trait"
 
 
 let () =

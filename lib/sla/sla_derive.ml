@@ -64,6 +64,29 @@ type ctx = {
 let is_float_prim = function Sa_types.F32 | Sa_types.F64 -> true | _ -> false
 
 let rec supported ctx derive ty =
+  if derive = "PartialOrd" then
+    (* slabob P0-B: derived ordering synthesizes
+       [lt]/[le]/[gt]/[ge] lexicographically over the fields
+       (the lowering sugars [<]/[<=]/[>]/[>=] on a struct to
+       those methods, as [==] sugars to [eq]).  Only field
+       types with a total-or-partial order in this subset:
+       numeric/bool primitives (floats included: NaN makes
+       every comparison false, matching Rust's derived
+       [partial_cmp] returning [None]), fixed arrays of
+       those, and struct/enum/generic fields through their
+       own derived [lt]/[eq] (a missing derive there is a
+       loud unknown-method error at lowering).  Strings,
+       Vec/slice/map/set/Box/Rc/RefCell/Option/Result fields
+       stay loud rejections, never a silent annotation. *)
+    match ty with
+    | Prim (Sa_types.Void | Sa_types.Blob_handle | Sa_types.V128
+           | Sa_types.Ptr) -> false
+    | Prim _ | Ty_var _ -> true
+    | Array_ty (elem, _) -> supported ctx derive elem
+    | Struct_ty _ | Enum_ty _ | Generic_ty _ ->
+        ctx.opt_payload ty = None && ctx.res_payloads ty = None
+    | _ -> false
+  else
   match ty with
   | Prim (Sa_types.Void | Sa_types.Blob_handle | Sa_types.V128) -> false
   | Prim t when (derive = "Eq" || derive = "Hash") && is_float_prim t ->
@@ -830,6 +853,45 @@ let validate_fields ctx span ~kind ~type_name ~variant fields names =
 
 let wants_eq names = List.mem "PartialEq" names || List.mem "Eq" names
 
+(* Derived ordering (slabob P0-B): [lt]/[le]/[gt]/[ge] over
+   the fields in declaration order.  The lexicographic fold
+   is [strict f0 || (f0 == o0 && rest)], with the last field
+   taking the operator itself; a NaN float field makes both
+   the strict test and the equality false, so every derived
+   comparison is false, as in Rust.  [gen_eq] under the
+   PartialOrd-supported field types never emits statements
+   (only Vec/map/set eq does, and those fields are rejected
+   by [supported]), so the fold is expression-only. *)
+let ord_method_name = function
+  | Lt -> "lt" | Le -> "le" | Gt -> "gt" | Ge -> "ge"
+  | _ -> assert false
+
+let rec gen_ord g op ty a b =
+  match ty with
+  | Array_ty (elem, n) ->
+      gen_ord_fields g op
+        (List.init n (fun i ->
+             ( elem,
+               expr g (Index (a, int_lit g i)),
+               expr g (Index (b, int_lit g i)) )))
+  | Struct_ty _ | Enum_ty _ | Generic_ty _ ->
+      expr g (Method_call (a, ord_method_name op, [ b ]))
+  | _ -> expr g (Binary (op, a, b))
+
+and gen_ord_fields g op fields =
+  match fields with
+  | [] -> expr g (Bool_lit (op = Le || op = Ge))
+  | [ (ty, a, b) ] -> gen_ord g op ty a b
+  | (ty, a, b) :: rest ->
+      let strict = match op with Lt | Le -> Lt | _ -> Gt in
+      let (_stmts, field_eq) = gen_eq g ty a b in
+      expr g
+        (Binary
+           ( Or,
+             gen_ord g strict ty a b,
+             expr g
+               (Binary (And, field_eq, gen_ord_fields g op rest)) ))
+
 let synthesize_struct ctx span ~validate ~display ~self_name ~self_ty
     ~fields names =
   if validate then
@@ -861,6 +923,24 @@ let synthesize_struct ctx span ~validate ~display ~self_name ~self_ty
         true
       :: !methods
   end;
+  if List.mem "PartialOrd" names then
+    List.iter
+      (fun op ->
+         let body =
+           gen_ord_fields g op
+             (List.map
+                (fun (fname, fty) ->
+                   (fty, field_of "self" fname, field_of "other" fname))
+                fields)
+         in
+         methods :=
+           mk_method g (ord_method_name op)
+             [ param "other" self_ty ]
+             (Prim Sa_types.I1)
+             { stmts = []; tail = Some body }
+             true
+           :: !methods)
+      [ Lt; Le; Gt; Ge ];
   if List.mem "Debug" names then begin
     let fmt =
       match fields with
@@ -948,6 +1028,16 @@ let synthesize_enum ctx ?(validate = true) ?display ?self_name
   let display = Option.value display ~default:ed.ename in
   let self_name = Option.value self_name ~default:ed.ename in
   let self_ty = Option.value self_ty ~default:(Enum_ty ed.ename) in
+  if List.mem "PartialOrd" names then
+    (* slabob P0-B recorded blocker: derived ordering is
+       synthesized for structs only; enum variant ordering
+       is not modelled yet.  Loud, never a silent drop. *)
+    Sla_error.error span
+      (Printf.sprintf
+         "@derive(PartialOrd) on enum '%s': derived ordering \
+          for enums is not in the sla derive subset yet \
+          (struct fields only); compare variants explicitly"
+         display);
   List.iter
     (fun (v : enum_variant) ->
        List.iter

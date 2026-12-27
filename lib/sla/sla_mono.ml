@@ -200,6 +200,7 @@ let derive_marker_method = function
   | "__derive_hash" -> Some "hash"
   | "__derive_default" -> Some "default"
   | "__derive_copy" -> Some "Copy"
+  | "__derive_partialord" -> Some "PartialOrd"
   | _ -> None
 
 let rec ty_mentions_ty_var = function

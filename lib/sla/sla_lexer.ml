@@ -312,6 +312,29 @@ let next st =
       let sym s = sym_token st s start in
       let two s = advance st; sym s in
       (match c with
+       | '\'' when peek_code st >= 0
+                   && is_ident_start (Char.chr (peek_code st)) ->
+           (* slabob P0-B: a lifetime ['a] / ['static] lexes as
+              an identifier carrying its quote, so the parser
+              can accept-and-drop lifetimes (they are not
+              modelled; borrow checking stays the frontend's
+              place rules).  A char literal ['a'] keeps the
+              old Invalid reading: the closing quote makes
+              this branch fall through only when the name is
+              not immediately closed. *)
+           let src = st.src and len = st.len in
+           let rec scan i =
+             if i < len && is_ident_char src.[i] then scan (i + 1)
+             else i
+           in
+           let stop = scan st.i in
+           if stop < len && src.[stop] = '\'' then
+             make st Invalid start
+           else begin
+             st.i <- stop;
+             let text = String.sub src start (stop - start) in
+             make_lexeme st (Ident text) text start
+           end
        | '@' -> sym At
        | '$' -> sym Dollar
        | '#' -> sym Hash
