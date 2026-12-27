@@ -370,9 +370,20 @@ let rec resolve_module_path env ~ctx segs : string list option =
   in
   match segs with
   | [] -> None
-  | "crate" :: rest -> canonical_module env rest
-  | "super" :: rest -> canonical_module env (parent cur @ rest)
-  | "self" :: rest -> canonical_module env (cur @ rest)
+  | ("crate" | "super" | "self") :: _ ->
+      (* slabob r7d: a leading chain of path keywords
+         ([super::super::Trait] from a nested inline module,
+         [self::super::...]) folds segment by segment:
+         [crate] resets to the root, [self] keeps the current
+         module, each [super] pops one level.  The remaining
+         plain segments append to that base. *)
+      let rec fold base = function
+        | "crate" :: rest -> fold [] rest
+        | "self" :: rest -> fold base rest
+        | "super" :: rest -> fold (parent base) rest
+        | rest -> canonical_module env (base @ rest)
+      in
+      fold cur segs
   | first :: rest -> (
       let candidates =
         [ cur @ segs; env.file.path @ segs; segs ]
@@ -955,13 +966,46 @@ let rename_trait_method env ~ctx fname =
     match cand with
     | Some en when en.ekind = KTrait -> Some en.mangled
     | _ ->
-        (* an unresolved qualified spelling ([fmt::Display])
-           falls back to the last segment, the std-trait
-           surface name *)
+        (* slabob r7d: an unresolved qualified spelling falls
+           back to its last segment only for a modelled std
+           trait under a std module prefix ([fmt::Display],
+           [core::ops::AddAssign]).  A local root
+           ([crate::text::Piece], [super::Tag], [self::Tag])
+           must resolve to the declared trait above; falling
+           back for any last segment let the longest split
+           win on the marker/method underscores
+           ([crate::text::Piece___marker] read as trait
+           [Piece], [crate::text::Piece_put_to] as
+           [Piece_put]) and the declared [text__Piece] was
+           never reached.  An unresolved local path now
+           stays spelled out, so the lowering rejects it
+           loudly under its qualified name. *)
         if String.contains t ':' then
-          match List.rev (split_path t) with
-          | last :: _ -> Some last
-          | [] -> None
+          match split_path t with
+          | first :: _ :: _ ->
+              let last =
+                match List.rev (split_path t) with
+                | l :: _ -> l
+                | [] -> t
+              in
+              if
+                List.mem first
+                  [ "core"; "std"; "fmt"; "ops"; "hash"; "cmp";
+                    "iter"; "borrow"; "convert"; "default";
+                    "marker"; "pin"; "task"; "future"; "io" ]
+                && List.mem last
+                     [ "Add"; "Sub"; "Mul"; "Div"; "Rem"; "Neg";
+                       "Not"; "AddAssign"; "SubAssign";
+                       "MulAssign"; "DivAssign"; "RemAssign";
+                       "BitAnd"; "BitOr"; "BitXor"; "Shl"; "Shr";
+                       "Display"; "Debug"; "Default"; "Clone";
+                       "Copy"; "PartialEq"; "Eq"; "PartialOrd";
+                       "Ord"; "Hash"; "Drop"; "From"; "Into";
+                       "Iterator"; "Deref"; "DerefMut"; "Index";
+                       "IndexMut" ]
+              then Some last
+              else None
+          | _ -> None
         else None
   in
   let try_prefix pre sep =
@@ -1121,7 +1165,24 @@ let rename_decl env (decl : decl) : decl list =
                         in
                         match resolve_unqualified env ~ctx:[] rest with
                         | Some en -> en.mangled
-                        | None -> im.itype
+                        | None ->
+                            (* slabob r7d: the inline prefix on
+                               a primitive impl target
+                               ([impl super::Tag for u32] inside
+                               [mod inner] parses as
+                               [inner__u32]) only carries the
+                               inline context [ctx] above; the
+                               target itself is the primitive,
+                               not a struct named [inner__u32]. *)
+                            if
+                              List.mem rest
+                                [ "i1"; "bool"; "i8"; "i16"; "i32";
+                                  "i64"; "int"; "isize"; "i128";
+                                  "u8"; "u16"; "u32"; "char"; "u64";
+                                  "usize"; "u128"; "f32"; "f64";
+                                  "float" ]
+                            then rest
+                            else im.itype
                       else im.itype))
       in
       [ Impl

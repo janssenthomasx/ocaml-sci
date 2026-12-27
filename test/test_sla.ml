@@ -9393,6 +9393,141 @@ let test_slabob_rattle () =
      fn main() -> i32 { return 0; }"
     "needs a declared generic trait"
 ;
+  (* slabob r7d: qualified trait paths in impl heads over a
+     whole-program crate (bob lang.rt:64
+     [impl crate::text::Piece for Line], trait declared in
+     text.rt, method name [put_to] with an underscore).
+     [crate::]/[self::]/[super::]/[super::super::] spellings
+     resolve to the declared trait's mangled name
+     ([text__Piece]); a qualified std trait
+     ([fmt::Display]) still falls back to the modelled std
+     surface; an undeclared qualified trait stays loud
+     under its qualified name. *)
+  let qroot =
+    let f = Filename.temp_file "slabob_r7d" "" in
+    Sys.remove f;
+    Unix.mkdir f 0o755;
+    f
+  in
+  let qwrite path text =
+    let oc = open_out_bin path in
+    output_string oc text;
+    close_out oc
+  in
+  let qrun name files expect =
+    List.iter
+      (fun (file, text) ->
+         qwrite (Filename.concat qroot file) text)
+      files;
+    let main_rt = Filename.concat qroot "main.rt" in
+    let src =
+      let ic = open_in_bin main_rt in
+      let text = really_input_string ic (in_channel_length ic) in
+      close_in ic;
+      text
+    in
+    try
+      let m =
+        Sla_frontend.compile_and_verify ~filename:main_rt src
+      in
+      let code =
+        Interp.run_module m ~argv:[ main_rt ] ~gas_limit:None
+          ~stdout:(fun _ -> ()) ~stderr:(fun _ -> ())
+      in
+      report name (code = expect)
+        (Printf.sprintf "exit code %d, expected %d" code expect)
+    with
+    | Sla_error.Error (span, msg) ->
+        report name false
+          (Sla_error.format ~filename:main_rt (span, msg))
+    | Trap.Trap_exn r ->
+        report name false
+          ("SA referee trap " ^ Trap.name r.Trap.trap)
+  in
+  qrun "slabob r7d qualified trait paths exit42"
+    [ ("main.rt",
+       "mod text;\nmod lang;\nmod outer;\n\
+        fn main() -> u8 { lang::run() + outer::run() }\n");
+      ("text.rt",
+       "pub trait Piece { fn put_to(self, out: &mut u64); }\n\
+        pub trait Grab<T> { fn grab_it(self, i: usize) -> T; }\n");
+      ("lang.rt",
+       "use crate::text::{Piece as _, Grab as _};\n\
+        use std::fmt;\n\
+        struct Line(usize);\n\
+        impl crate::text::Piece for Line {\n\
+        fn put_to(self, out: &mut u64) {\n\
+        *out = *out + self.0 as u64; } }\n\
+        struct TokText<'a>(&'a u64);\n\
+        impl<'a> crate::text::Piece for TokText<'a> {\n\
+        fn put_to(self, out: &mut u64) {\n\
+        *out = *out + *self.0; } }\n\
+        impl crate::text::Grab<u64> for u64 {\n\
+        fn grab_it(self, i: usize) -> u64 {\n\
+        if i == 0 { self } else { 2 } } }\n\
+        struct Real(f64);\n\
+        impl fmt::Display for Real {\n\
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n\
+        fmt::Display::fmt(&self.0, f) } }\n\
+        pub fn run() -> u8 {\n\
+        let mut total: u64 = 0;\n\
+        Line(10).put_to(&mut total);\n\
+        let two: u64 = 2;\n\
+        TokText(&two).put_to(&mut total);\n\
+        (total + (18 as u64).grab_it(0)\n\
+        + (0 as u64).grab_it(1)) as u8 }\n");
+      ("outer.rt",
+       "pub trait Tag { fn tag_value(self) -> u64; }\n\
+        impl self::Tag for u64 {\n\
+        fn tag_value(self) -> u64 { self } }\n\
+        pub mod inner {\n\
+        use super::Tag as _;\n\
+        impl super::Tag for u32 {\n\
+        fn tag_value(self) -> u64 { self as u64 + 1 } }\n\
+        impl crate::outer::Tag for u16 {\n\
+        fn tag_value(self) -> u64 { self as u64 + 2 } }\n\
+        pub fn inner_total() -> u64 {\n\
+        (3 as u32).tag_value() + (1 as u16).tag_value() } }\n\
+        pub mod mid { pub mod deep {\n\
+        use super::super::Tag as _;\n\
+        impl super::super::Tag for u8 {\n\
+        fn tag_value(self) -> u64 { self as u64 } }\n\
+        pub fn deep_total() -> u64 {\n\
+        (1 as u8).tag_value() } } }\n\
+        pub fn run() -> u8 {\n\
+        ((2 as u64).tag_value() + inner::inner_total()\n\
+        + mid::deep::deep_total()) as u8 }\n") ]
+    42;
+  (* lang::run = 10+2+18+2 = 32, outer::run = 2+4+3+1 = 10 *)
+  qwrite (Filename.concat qroot "main.rt")
+    "mod lang;\nfn main() -> u8 { lang::run() }\n";
+  qwrite (Filename.concat qroot "lang.rt")
+    "impl crate::text::Piece for u64 {\n\
+     fn put_to(self, out: &mut u64) { *out = self; } }\n\
+     pub fn run() -> u8 { 42 }\n";
+  (let main_rt = Filename.concat qroot "main.rt" in
+   let src =
+     let ic = open_in_bin main_rt in
+     let text = really_input_string ic (in_channel_length ic) in
+     close_in ic;
+     text
+   in
+   try
+     ignore
+       (Sla_frontend.compile_and_verify ~filename:main_rt src);
+     report "slabob r7d undeclared qualified trait rejected"
+       false "compiled but should reject"
+   with Sla_error.Error (_, msg) ->
+     let needle = "trait 'crate::text::Piece' is not declared" in
+     let found =
+       let n = String.length needle and h = String.length msg in
+       let rec go i =
+         i + n <= h && (String.sub msg i n = needle || go (i + 1))
+       in
+       go 0
+     in
+     report "slabob r7d undeclared qualified trait rejected"
+       found msg);
   (* slabob P0-C: Rattle surface compat. *)
   expect_run "slabob mut self writeback and ref self read exit42"
     "struct C { v: u64 } impl C { fn bump(&mut self) { self.v = self.v + 1; } fn get(&self) -> u64 { return self.v; } } fn main() -> i32 { let mut c = C { v: 41 }; c.bump(); return c.get() as i32; }"
