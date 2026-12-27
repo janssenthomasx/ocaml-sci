@@ -299,6 +299,78 @@ let scan_number st start =
     else make_lexeme st (Int_lit text) text start
   end
 
+(* slabob P0-G (2026-12-27): Rattle/Rust char and byte
+   literals ['{'] / ['\n'] / [b'.'] / [b"..."] lex as integer
+   (codepoint) / string literals.  Previously every one was
+   an [Invalid] token (or split into brace tokens inside a
+   macro invocation, unbalancing it); lifetimes ['a] keep
+   their identifier reading because a char literal requires
+   the closing quote. *)
+let scan_char_literal src len i =
+  (* [i] is just past the opening quote; returns
+     (codepoint, index past the closing quote) or [None]. *)
+  let hex_val c =
+    if c >= '0' && c <= '9' then Char.code c - Char.code '0'
+    else if c >= 'a' && c <= 'f' then Char.code c - Char.code 'a' + 10
+    else if c >= 'A' && c <= 'F' then Char.code c - Char.code 'A' + 10
+    else -1
+  in
+  let close code j =
+    if j < len && src.[j] = '\'' then Some (code, j + 1) else None
+  in
+  if i >= len then None
+  else if src.[i] = '\\' then
+    if i + 1 >= len then None
+    else
+      (match src.[i + 1] with
+       | 'n' -> close 10 (i + 2)
+       | 'r' -> close 13 (i + 2)
+       | 't' -> close 9 (i + 2)
+       | '0' -> close 0 (i + 2)
+       | '\\' -> close 92 (i + 2)
+       | '\'' -> close 39 (i + 2)
+       | '"' -> close 34 (i + 2)
+       | 'x' when i + 3 < len ->
+           let hi = hex_val src.[i + 2] and lo = hex_val src.[i + 3] in
+           if hi < 0 || lo < 0 then None
+           else close ((hi * 16) + lo) (i + 4)
+       | 'u' when i + 2 < len && src.[i + 2] = '{' ->
+           let rec go j acc ndig =
+             if j < len && hex_val src.[j] >= 0 then
+               go (j + 1) ((acc * 16) + hex_val src.[j]) (ndig + 1)
+             else if j < len && src.[j] = '}' && ndig > 0 then
+               close acc (j + 1)
+             else None
+           in
+           go (i + 3) 0 0
+       | _ -> None)
+  else if src.[i] = '\'' || src.[i] = '\n' then None
+  else
+    (* one UTF-8 codepoint *)
+    let b0 = Char.code src.[i] in
+    let cont j =
+      if j < len then
+        let b = Char.code src.[j] in
+        if b land 0xc0 = 0x80 then b land 0x3f else -1
+      else -1
+    in
+    if b0 < 0x80 then close b0 (i + 1)
+    else if b0 land 0xe0 = 0xc0 then
+      let c1 = cont (i + 1) in
+      if c1 < 0 then None else close (((b0 land 0x1f) lsl 6) lor c1) (i + 2)
+    else if b0 land 0xf0 = 0xe0 then
+      let c1 = cont (i + 1) and c2 = cont (i + 2) in
+      if c1 < 0 || c2 < 0 then None
+      else close (((b0 land 0x0f) lsl 12) lor (c1 lsl 6) lor c2) (i + 3)
+    else if b0 land 0xf8 = 0xf0 then
+      let c1 = cont (i + 1) and c2 = cont (i + 2) and c3 = cont (i + 3) in
+      if c1 < 0 || c2 < 0 || c3 < 0 then None
+      else
+        close
+          (((b0 land 0x07) lsl 18) lor (c1 lsl 12) lor (c2 lsl 6) lor c3)
+          (i + 4)
+    else None
+
 let next st =
   if st.in_template then next_template st
   else begin
@@ -312,29 +384,35 @@ let next st =
       let sym s = sym_token st s start in
       let two s = advance st; sym s in
       (match c with
-       | '\'' when peek_code st >= 0
-                   && is_ident_start (Char.chr (peek_code st)) ->
-           (* slabob P0-B: a lifetime ['a] / ['static] lexes as
-              an identifier carrying its quote, so the parser
-              can accept-and-drop lifetimes (they are not
-              modelled; borrow checking stays the frontend's
-              place rules).  A char literal ['a'] keeps the
-              old Invalid reading: the closing quote makes
-              this branch fall through only when the name is
-              not immediately closed. *)
+       | '\'' ->
+           (* slabob P0-B/P0-G: a lifetime ['a] / ['static]
+              lexes as an identifier carrying its quote, so
+              the parser can accept-and-drop lifetimes (they
+              are not modelled; borrow checking stays the
+              frontend's place rules); a closed char literal
+              ['a'] / ['{'] / ['\n'] lexes as its codepoint
+              integer literal. *)
            let src = st.src and len = st.len in
-           let rec scan i =
-             if i < len && is_ident_char src.[i] then scan (i + 1)
-             else i
-           in
-           let stop = scan st.i in
-           if stop < len && src.[stop] = '\'' then
-             make st Invalid start
-           else begin
-             st.i <- stop;
-             let text = String.sub src start (stop - start) in
-             make_lexeme st (Ident text) text start
-           end
+           (match scan_char_literal src len st.i with
+            | Some (code, stop) ->
+                st.i <- stop;
+                let text = String.sub src start (stop - start) in
+                make_lexeme st (Int_lit (string_of_int code)) text
+                  start
+            | None ->
+                if peek_code st >= 0
+                   && is_ident_start (Char.chr (peek_code st))
+                then begin
+                  let rec scan i =
+                    if i < len && is_ident_char src.[i] then
+                      scan (i + 1)
+                    else i
+                  in
+                  let stop = scan st.i in
+                  st.i <- stop;
+                  let text = String.sub src start (stop - start) in
+                  make_lexeme st (Ident text) text start
+                end else make st Invalid start)
        | '@' -> sym At
        | '$' -> sym Dollar
        | '#' -> sym Hash
@@ -429,10 +507,43 @@ let next st =
            let rec scan i =
              if i < len && is_ident_char src.[i] then scan (i + 1) else i
            in
-           st.i <- scan st.i;
-           let text = String.sub src start (st.i - start) in
-           if is_keyword text then make_lexeme st (Keyword text) text start
-           else make_lexeme st (Ident text) text start
+           let stop = scan st.i in
+           (* slabob P0-G: byte literals [b'x'] / [b"..."] (the
+              [b] prefix is never a valid juxtaposition after an
+              identifier, so this cannot steal a variable). *)
+           if stop = start + 1 && c = 'b' && stop < len
+              && src.[stop] = '\''
+           then
+             (match scan_char_literal src len (stop + 1) with
+              | Some (code, stop') when code < 256 ->
+                  st.i <- stop';
+                  let text = String.sub src start (stop' - start) in
+                  make_lexeme st (Int_lit (string_of_int code)) text
+                    start
+              | _ -> make st Invalid start)
+           else if stop = start + 1 && c = 'b' && stop < len
+                   && src.[stop] = '"'
+           then begin
+             st.i <- stop + 1;
+             let rec scan_str () =
+               match peek_code st with
+               | -1 -> ()
+               | 34 -> advance st
+               | 92 -> advance st; advance st; scan_str ()
+               | _ -> advance st; scan_str ()
+             in
+             scan_str ();
+             if st.i > stop + 2 && st.src.[st.i - 1] = '"' then
+               let text = String.sub src (stop) (st.i - stop) in
+               make_lexeme st (String_lit text) text start
+             else make st Invalid start
+           end else begin
+             st.i <- stop;
+             let text = String.sub src start (st.i - start) in
+             if is_keyword text then
+               make_lexeme st (Keyword text) text start
+             else make_lexeme st (Ident text) text start
+           end
        | c when is_digit c -> scan_number st start
        | _ -> make st Invalid start)
     end

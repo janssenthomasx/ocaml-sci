@@ -3515,9 +3515,10 @@ let test_unit12 () =
   expect_sla_error "reject bare closure value"
     "fn main() -> i32 { let f = |x: int| x; f; return 0; }"
     "used as a value";
-  expect_sla_error "reject closure block body"
-    "fn main() -> i32 { let f = |x: int| { x }; return f(1); }"
-    "closure block bodies";
+  (* slabob P0-H: closure block bodies are accepted now. *)
+  expect_run "closure block body exit42"
+    "fn main() -> i32 { let f = |x: int| { x + 1 }; return f(41); }"
+    42;
   expect_sla_error "reject closure aggregate param"
     "fn main() -> i32 { let f = |a: [int; 2]| a[0]; \
      return 0; }"
@@ -9214,9 +9215,11 @@ let test_slabob_rattle () =
      fn main() -> i32 { let mut s = 38; put!(s, 1, 1); \
        return s + choose!(two); }"
     42;
+  (* slabob P0-F: w! is a builtin stub now; a truly unknown
+     macro still rejects loudly. *)
   expect_sla_error "slabob unknown macro rejected"
-    "fn main() -> i32 { return w!(\"x\"); }"
-    "unknown macro w!";
+    "fn main() -> i32 { return nosuch!(\"x\"); }"
+    "unknown macro nosuch!";
   expect_sla_error "slabob macro fragment pat rejected"
     "macro_rules! m { ($p:pat) => { 1 }; } \
      fn main() -> i32 { return m!(x); }"
@@ -9456,7 +9459,74 @@ let test_slabob_rattle () =
     "is not resolved in the slabob subset";
   expect_sla_error "slabob f64 sqrt rejected"
     "fn main() -> i32 { let x: f64 = 4.0; if x.sqrt() == 2.0 { return 42; } return 1; }"
-    "f64 has no method 'sqrt'"
+    "f64 has no method 'sqrt'";
+  (* slabob P0-F: builtin macro fallback (user definitions
+     shadow it), single-module stubs for bob crate macros. *)
+  expect_run "slabob assert matches vec builtin exit42"
+    "@rattle_compat; enum Tok { Nl, Eof, Id(u64) } \
+     fn main() -> i32 { assert!(1 < 2); assert!(2 < 3, \"ok\"); \
+     let t = Tok::Id(42); \
+     let a = if matches!(t, Tok::Nl | Tok::Eof) { 0 } \
+       else if matches!(t, Tok::Id(n) if n == 42) { 40 } else { 1 }; \
+     let v = vec![1, 1]; let w: Vec<u64> = vec![0 as u64; 3]; \
+     let e: Vec<u64> = vec![]; \
+     return a + v[0] as i32 + v[1] as i32 + w.len() as i32 \
+       + e.len() as i32 - 3; }"
+    42;
+  expect_panic "slabob assert false panics"
+    "@rattle_compat; fn main() -> i32 { assert!(1 > 2, \"bad\"); return 42; }"
+    101;
+  expect_run "slabob free put cat words w t m stubs exit42"
+    "@rattle_compat; fn main() -> i32 { let mut v: Vec<u64> = Vec::new(); \
+     v.push(42); free!(v); let mut out = cat!(\"x\", 1); \
+     put!(out, t!(\"y\"), m!(\"z\")); \
+     let s = words!(w!(\"a\"), \"b\"); \
+     return v[0] as i32 + out.len() as i32 + s.len() as i32; }"
+    42;
+  expect_run "slabob macro_rules shadows builtin free exit42"
+    "@rattle_compat; macro_rules! free { ($x:expr) => {{ $x + 1 }}; } \
+     fn main() -> i32 { return free!(41); }"
+    42;
+  expect_sla_error "slabob unknown macro still rejected p0f"
+    "@rattle_compat; fn main() -> i32 { return nosuch!(41); }"
+    "unknown macro nosuch!"
+  ;
+  (* slabob P0-G: char/byte literals, opaque cross-module
+     types, type alias / pub use / static recorded decls. *)
+  expect_run "slabob char byte literals exit42"
+    "@rattle_compat; fn main() -> i32 { let a = '{'; \
+     let b = b'}'; let c = '\\n'; \
+     if a == 123 && b == 125 && c == 10 { return 42; } return 1; }"
+    42;
+  expect_run "slabob type alias pub use static exit42"
+    "@rattle_compat; pub use crate::real::{rl, Real}; \
+     type Quadric = [Real; 11]; pub type Place = (Real, Real); \
+     static HEAP: u64 = 0; \
+     fn area(q: &Quadric) -> u64 { return 42; } \
+     fn main() -> i32 { return 42; }"
+    42;
+  expect_sla_error "slabob opaque type needs rattle compat"
+    "fn f(m: Mesh) -> u64 { return 42; } \
+     fn main() -> i32 { return 42; }"
+    "type 'Mesh' is not declared"
+  ;
+  (* slabob P0-H: shorthand fields, loop, diverging
+     break/continue tails, mod; decl, closure block body,
+     keyword fn/method names. *)
+  expect_run "slabob shorthand loop closure-block go exit42"
+    "@rattle_compat; mod anim; \
+     struct P { x: u64, y: u64 } \
+     struct C { n: u64 } \
+     impl C { fn go(&mut self) -> u64 { self.n = self.n + 1; \
+       return self.n; } } \
+     fn main() -> i32 { let x = 38; let y = 2; \
+     let p = P { x, y }; let mut c = C { n: 0 }; \
+     let f = |k: u64| { let d = k + 1; d }; \
+     let mut i = 0; \
+     loop { i = i + 1; if i < 2 { continue } break }; \
+     let s = if i == 2 { 0 } else { continue }; \
+     return (p.x + p.y + c.go() + f(0) + i as u64 + s) as i32 - 2; }"
+    42
 
 
 let () =
