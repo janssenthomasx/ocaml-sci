@@ -3422,9 +3422,15 @@ and infer_method_ty ctx subst env e recv mname args =
                               (register_opt ctx
                                  (if mname = "get_mut" then
                                     Mut_ref_ty elem
-                                  else Ref_ty elem))))
+                                  else
+                                    (* slabob r9n: element already
+                                       a borrow: payload is the
+                                       [&T] word itself. *)
+                                    match elem with
+                                    | Ref_ty _ -> elem
+                                    | _ -> Ref_ty elem))))
                  | "first" | "last" ->
-                     Some (Enum_ty (register_opt ctx (Ref_ty elem)))
+                     Some (Enum_ty (register_opt ctx (match elem with Ref_ty _ -> elem | _ -> Ref_ty elem)))
                  | "is_empty" -> Some (Prim Sa_types.I1)
                  | "as_slice" -> Some (Slice_ty elem)
                  | "pop" ->
@@ -3609,9 +3615,15 @@ and infer_method_ty ctx subst env e recv mname args =
                               (register_opt ctx
                                  (if mname = "get_mut" then
                                     Mut_ref_ty elem
-                                  else Ref_ty elem))))
+                                  else
+                                    (* slabob r9n: element already
+                                       a borrow: payload is the
+                                       [&T] word itself. *)
+                                    match elem with
+                                    | Ref_ty _ -> elem
+                                    | _ -> Ref_ty elem))))
                  | "first" | "last" ->
-                     Some (Enum_ty (register_opt ctx (Ref_ty elem)))
+                     Some (Enum_ty (register_opt ctx (match elem with Ref_ty _ -> elem | _ -> Ref_ty elem)))
                  | "clone" -> Some (Slice_ty elem)
                  | "iter" | "iter_mut" | "into_iter" ->
                      Some (Iter_ty elem)

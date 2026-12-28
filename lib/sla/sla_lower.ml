@@ -409,6 +409,12 @@ type ctx = {
      directly and need no entry).  Reads load through the
      pointer, assignments store through it. *)
   ref_slots : (string, ty) Hashtbl.t;
+  (* slabob r9n: registers bound as a borrow of an element
+     slot (iterator binder over an aggregate element: env
+     type is the pointee, register is its home).  Lets a
+     [Vec<&T>] push tell [push(m)] (m: &T binder) from
+     [push(m)] (m: T local, loud).  Cleared per function. *)
+  borrow_regs : (string, unit) Hashtbl.t;
   (* unit 21 S3b L4: registers bound by an unannotated,
      unsuffixed integer-literal [let] (the slot took the
      i32 default).  A [&i64] argument against such a slot
@@ -613,7 +619,7 @@ let vgrow_on =
   | _ -> true
 let vgrow_used = ref false
 let memcpy_elem_ok = function
-  | Prim _ | Slice_ty _ -> true
+  | Prim _ | Slice_ty _ | Ref_ty _ -> true
   | _ -> false
 
 (* elem-type helper name -> element type, in registration order *)
@@ -1244,7 +1250,7 @@ let norm_param (p : param) : param =
    rejections.  The [declared] check is supplied by the
    caller (layout tables differ between [build_layouts] and
    the lowering context). *)
-let check_slice_elem_with span ~declared elem =
+let rec check_slice_elem_with span ~declared elem =
   match elem with
   | Prim t ->
       if
@@ -1272,10 +1278,23 @@ let check_slice_elem_with span ~declared elem =
       err span
         "slices of slices are not in the sla unit 21 subset \
          (nested slice views are a later slice)"
-  | Ref_ty _ | Mut_ref_ty _ ->
+  | Ref_ty inner ->
+      (* slabob r9n: a slice of readonly borrows (bob
+         [&[&Mesh]] tools parameters, fed by [&Vec<&Mesh>]
+         coercion and [[&t]] literals).  Each slot is the
+         pointee pointer (pair for [&str]); the view never
+         owns or drops the pointee. *)
+      (match inner with
+       | Struct_ty name | Enum_ty name ->
+           if not (declared name) then
+             err span ("type '" ^ name ^ "' is not declared")
+       | Slice_ty selem -> check_slice_elem_with span ~declared selem
+       | _ -> ())
+  | Mut_ref_ty _ ->
       err span
         "slices of references are not in the sla unit 21 subset \
-         (references cannot be stored)"
+         (&mut references cannot be stored; the &mut \
+          return/storage freeze is unchanged)"
   | Array_ty _ ->
       err span "slices of fixed arrays are not in the sla unit 21 subset"
   | Map_ty _ | Set_ty _ ->
@@ -1396,10 +1415,17 @@ let rec check_array_elem_ty span elem =
       (* An array of slice views: each slot is the 16-byte
          (ptr, len) pair, like a string element. *)
       check_slice_elem_with span ~declared:(fun _ -> true) inner
-  | Ref_ty _ | Mut_ref_ty _ ->
+  | Ref_ty _ ->
+      (* slabob r9n: an array of readonly borrows (bob
+         [[&Vec<String>; 3]] destructure, [[&str; 4]] const,
+         [[&t]] slice argument).  Pointer/pair slots; the
+         pointee is never dropped by the array. *)
+      ()
+  | Mut_ref_ty _ ->
       err span
         "arrays of references are not in the sla unit 21 subset \
-         (references cannot be stored)"
+         (&mut references cannot be stored; the &mut \
+          return/storage freeze is unchanged)"
   | Ty_var _ | Generic_ty _ | Future_ty _ | Task_ty _ ->
       err span "internal: generic type was not monomorphized"
 
@@ -1617,10 +1643,31 @@ let build_layouts (prog : program) :
           ~declared:(fun name ->
              Hashtbl.mem sdecls name || Hashtbl.mem edecls name)
           inner
-    | Ref_ty _ | Mut_ref_ty _ ->
+    | Ref_ty inner ->
+        (* slabob r9n: a Vec of readonly borrows (bob
+           [Vec<&Mesh>] family).  Each slot is the borrowed
+           pointee pointer (a [&str] element is the 16-byte
+           ptr+len pair); the pointee is never owned or
+           dropped by the container.  The pointee needs only
+           a declaration check. *)
+        (match inner with
+         | Struct_ty name ->
+             if not (Hashtbl.mem sdecls name) then
+               err span ("struct '" ^ name ^ "' is not declared")
+         | Enum_ty name ->
+             if not (Hashtbl.mem edecls name) then
+               err span ("enum '" ^ name ^ "' is not declared")
+         | Slice_ty selem ->
+             check_slice_elem_with span
+               ~declared:(fun name ->
+                  Hashtbl.mem sdecls name || Hashtbl.mem edecls name)
+               selem
+         | _ -> ())
+    | Mut_ref_ty _ ->
         err span
           "Vec of references is not in the sla unit 21 subset \
-           (references cannot be stored)"
+           (&mut references cannot be stored; the &mut \
+            return/storage freeze is unchanged)"
     | Ty_var _ | Generic_ty _ | Future_ty _ | Task_ty _ ->
         err span "internal: generic type was not monomorphized"
   in
@@ -1891,6 +1938,8 @@ let rec const_elem_stride ctx span = function
   | Enum_ty name -> align_up (enum_layout ctx span name).el_size 8
   | Slice_ty _ -> 16
   | Rc_ty _ -> 8
+  | Ref_ty (Prim Sa_types.Ptr) -> 16 (* [&str] pair slot *)
+  | Ref_ty _ -> 8 (* borrowed pointee pointer slot *)
   | Array_ty (elem, n) -> n * const_elem_stride ctx span elem
   | ty ->
       err span
@@ -4645,9 +4694,12 @@ and static_ty ctx env (e : expr) : ty option =
                          (opt_enum_name
                             (if mname = "get_mut" then
                                Mut_ref_ty elem
-                             else Ref_ty elem))))
+                             else
+                               match elem with
+                               | Ref_ty _ -> elem
+                               | _ -> Ref_ty elem))))
             | "first" | "last" ->
-                Some (Enum_ty (opt_enum_name (Ref_ty elem)))
+                Some (Enum_ty (opt_enum_name (match elem with Ref_ty _ -> elem | _ -> Ref_ty elem)))
             | "is_empty" -> Some (Prim Sa_types.I1)
             | "as_slice" | "as_mut_slice" -> Some (Slice_ty elem)
             | "pop" | "pop_front" ->
@@ -4709,9 +4761,12 @@ and static_ty ctx env (e : expr) : ty option =
                          (opt_enum_name
                             (if mname = "get_mut" then
                                Mut_ref_ty elem
-                             else Ref_ty elem))))
+                             else
+                               match elem with
+                               | Ref_ty _ -> elem
+                               | _ -> Ref_ty elem))))
             | "first" | "last" ->
-                Some (Enum_ty (opt_enum_name (Ref_ty elem)))
+                Some (Enum_ty (opt_enum_name (match elem with Ref_ty _ -> elem | _ -> Ref_ty elem)))
             | "clone" -> Some (Slice_ty elem)
             | "iter" | "into_iter" | "iter_mut" -> Some (Iter_ty elem)
             | "as_ptr" -> Some (Ref_ty elem)
@@ -9166,6 +9221,8 @@ and array_elem_stride ctx span elem =
   | Enum_ty name -> align_up (enum_layout ctx span name).el_size 8
   | Slice_ty _ -> 16 (* unit 21 slice S2: ptr+len pair slot *)
   | Rc_ty _ -> 8 (* BC: handle slot *)
+  | Ref_ty (Prim Sa_types.Ptr) -> 16 (* [&str] pair slot *)
+  | Ref_ty _ -> 8 (* borrowed pointee pointer slot *)
   | Array_ty (inner, n) -> n * array_elem_stride ctx span inner
   | _ ->
       check_array_elem_ty span elem;
@@ -9227,6 +9284,22 @@ and store_elem ctx span home elem i (opnd : operand) =
       emit ctx
         (Printf.sprintf "store %s+%d, %s as ptr" home (i * 8)
            (operand_text opnd))
+  | Ref_ty (Prim Sa_types.Ptr) ->
+      let text = operand_text opnd in
+      let len_text =
+        match str_len_opt ctx text with
+        | Some l -> l
+        | None -> err span "borrowed str array element lost its length"
+      in
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as ptr" home (i * 16) text);
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as u64" home (i * 16 + 8)
+           len_text)
+  | Ref_ty _ ->
+      emit ctx
+        (Printf.sprintf "store %s+%d, %s as ptr" home (i * 8)
+           (operand_text opnd))
   | _ -> err span "internal: store_elem on an aggregate element"
 
 and load_elem ctx home elem i =
@@ -9282,6 +9355,25 @@ and array_copy ctx span dst src elem n =
         else rc_bump ctx kind r;
         emit ctx (Printf.sprintf "^%s" r)
       done
+  | Ref_ty (Prim Sa_types.Ptr) ->
+      for i = 0 to n - 1 do
+        let p = fresh_reg ctx in
+        emit ctx
+          (Printf.sprintf "%s = load %s+%d as ptr" p src (i * 16));
+        emit ctx
+          (Printf.sprintf "store %s+%d, %s as ptr" dst (i * 16) p);
+        let l = fresh_reg ctx in
+        emit ctx
+          (Printf.sprintf "%s = load %s+%d as u64" l src (i * 16 + 8));
+        emit ctx
+          (Printf.sprintf "store %s+%d, %s as u64" dst (i * 16 + 8) l)
+      done
+  | Ref_ty _ ->
+      for i = 0 to n - 1 do
+        let r = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = load %s+%d as ptr" r src (i * 8));
+        emit ctx (Printf.sprintf "store %s+%d, %s as ptr" dst (i * 8) r)
+      done
   | Struct_ty _ | Enum_ty _ | Array_ty _ ->
       let stride = array_elem_stride ctx span elem in
       for i = 0 to n - 1 do
@@ -9325,6 +9417,7 @@ and array_lit_elem ctx env ~expected (e : expr) elems =
                 Prim Sa_types.Ptr
             | Some ((Struct_ty _ | Enum_ty _) as elem) -> elem
             | Some (Rc_ty _ as elem) -> elem
+            | Some (Ref_ty _ as elem) -> elem
             | Some (Slice_ty _ as elem) ->
                 check_slice_elem ctx e.espan
                   (match elem with Slice_ty i -> i | _ -> elem);
@@ -9451,6 +9544,59 @@ and lower_array_lit ctx env ~expected (e : expr) elems : operand * ty =
              ("store " ^ (home) ^ "+" ^ string_of_int ((i * 16)) ^ ", " ^ (ptr) ^ " as ptr");
            emit ctx
              ("store " ^ (home) ^ "+" ^ string_of_int ((i * 16 + 8)) ^ ", " ^ (len) ^ " as u64")
+       | Ref_ty (Prim Sa_types.Ptr) ->
+           Sla_error.warn el.espan
+             "storing a borrow in an array of &str downgrades \
+              the lifetime proof in the slabob subset (the \
+              array holds the borrowed ptr+len pair and never \
+              drops the pointee; proof omitted)";
+           let (text, len_text) = string_operand ctx env el in
+           store_elem ctx el.espan home elem i (Reg text);
+           ignore len_text
+       | Ref_ty inner ->
+           Sla_error.warn el.espan
+             (Printf.sprintf
+                "storing a borrow in an array of %s downgrades \
+                 the lifetime proof in the slabob subset (the \
+                 array holds the pointee pointer and never \
+                 drops the pointee; proof omitted)"
+                (ty_name elem));
+           let word =
+             match el.edesc with
+             | Ref place ->
+                 let (addr, pointee) = ref_value_addr ctx env place in
+                 if pointee <> inner then
+                   err el.espan
+                     (Printf.sprintf
+                        "array element has type &%s, expected %s"
+                        (ty_name pointee) (ty_name elem));
+                 addr
+             | Ident name -> (
+                 let (reg, ty, _pinned) =
+                   lookup_env el.espan env name
+                 in
+                 if
+                   (reg = name && Hashtbl.mem ctx.ref_params name)
+                   || Hashtbl.mem ctx.ref_slots reg
+                 then fst (ref_value_addr ctx env el)
+                 else if ty = elem then reg
+                 else
+                   err el.espan
+                     (Printf.sprintf
+                        "array element has type %s, expected %s"
+                        (ty_name ty) (ty_name elem)))
+             | _ ->
+                 let (opnd, ty) =
+                   lower_expr ctx env ~expected:(Some elem) el
+                 in
+                 if ty = elem || ty = inner then operand_text opnd
+                 else
+                   err el.espan
+                     (Printf.sprintf
+                        "array element has type %s, expected %s"
+                        (ty_name ty) (ty_name elem))
+           in
+           store_elem ctx el.espan home elem i (Reg word)
        | _ -> check_array_elem_ty el.espan elem)
     elems;
   (Reg home, Array_ty (elem, n))
@@ -9983,6 +10129,8 @@ and slice_elem_stride ctx span elem =
   | Struct_ty name -> align_up (struct_layout ctx span name).sl_size 8
   | Enum_ty name -> align_up (enum_layout ctx span name).el_size 8
   | Vec_ty _ -> 32
+  | Ref_ty (Prim Sa_types.Ptr) -> 16
+  | Ref_ty _ -> 8
   | _ -> err span "internal: slice stride of a rejected element type"
 
 and slice_pair_load ctx home =
@@ -10172,6 +10320,13 @@ and slice_pair ctx env (e : expr) : string * string * ty =
   | Call ("__str_slice", args) -> str_slice_pair ctx env e args
   | Deref inner -> slice_pair ctx env inner
   | Ref inner | Ref_mut inner -> slice_pair ctx env inner
+  | Array_lit (_ :: _) ->
+      (* slabob r9n: [[&t]] / [[1, 2]] array literal viewed
+         as a slice (bob ops/csg [&[&t]] tools argument). *)
+      let (home, elem, n) = lower_array_value ctx env e in
+      check_slice_elem ctx e.espan elem;
+      Hashtbl.replace ctx.str_durable home false;
+      (home, string_of_int n, elem)
   | Array_lit [] ->
       (* slabob r9c2: [&[]] empty-slice default (bob
          read.rt:576 [unwrap_or(&[])]); the element type
@@ -10552,6 +10707,43 @@ and lower_slice_index_read ctx env (e : expr) target idx elem
   | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
       let (ptr, _elem) = slice_elem_home ctx env e in
       (Reg ptr, elem)
+  | Ref_ty (Prim Sa_types.Ptr) ->
+      let result = fresh_reg ctx in
+      emit ctx ((result) ^ " = 0 as ptr");
+      let len_result = fresh_reg ctx in
+      emit ctx ((len_result) ^ " = 0 as u64");
+      let (ptr, l_miss) =
+        slice_index_addr ctx env ptr_text len_text elem idx
+      in
+      let v = fresh_reg ctx in
+      emit ctx ((v) ^ " = load " ^ (ptr) ^ "+0 as ptr");
+      emit ctx ((result) ^ " = " ^ (v));
+      let lv = fresh_reg ctx in
+      emit ctx ((lv) ^ " = load " ^ (ptr) ^ "+8 as u64");
+      emit ctx ((len_result) ^ " = " ^ (lv));
+      let l_end = fresh_label ctx "SIDX_END" in
+      emit_terminator ctx ("jmp " ^ (l_end));
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      Hashtbl.replace ctx.str_lens result len_result;
+      Hashtbl.replace ctx.str_durable result true;
+      (Reg result, elem)
+  | Ref_ty _ ->
+      let result = fresh_reg ctx in
+      emit ctx ((result) ^ " = 0 as ptr");
+      let (ptr, l_miss) =
+        slice_index_addr ctx env ptr_text len_text elem idx
+      in
+      let v = fresh_reg ctx in
+      emit ctx ((v) ^ " = load " ^ (ptr) ^ "+0 as ptr");
+      emit ctx ((result) ^ " = " ^ (v));
+      let l_end = fresh_label ctx "SIDX_END" in
+      emit_terminator ctx ("jmp " ^ (l_end));
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      (Reg result, elem)
   | _ ->
       err e.espan
         (Printf.sprintf
@@ -11057,10 +11249,31 @@ and vec_check_elem ctx span elem =
       err span
         "Vec of Box/RefCell is not in the sla unit 21 subset \
          (Box/RefCell elements are a later slice)"
-  | Ref_ty _ | Mut_ref_ty _ ->
+  | Ref_ty inner ->
+      (* slabob r9n: [Vec<&T>] borrowed-element container
+         (bob cli.rt:698 [Vec<&Mesh>], csg [Vec<&Poly>],
+         export [Vec<&'static str>]).  The slot holds the
+         pointee pointer (16-byte pair for [&str]); the
+         container never drops the pointee.  Storing a
+         borrow downgrades its lifetime proof to a warning
+         at the store site (see [vec_push]). *)
+      (match inner with
+       | Struct_ty name -> ignore (struct_layout ctx span name)
+       | Enum_ty name -> ignore (enum_layout ctx span name)
+       | Slice_ty selem -> check_slice_elem ctx span selem
+       | Vec_ty _ | Array_ty _ | Prim _ | Raw_ptr -> ()
+       | _ ->
+           err span
+             (Printf.sprintf
+                "Vec<%s> is not in the slabob subset (borrowed \
+                 element pointee must be a struct/enum/Vec/\
+                 array/primitive/slice/str)"
+                (ty_name elem)))
+  | Mut_ref_ty _ ->
       err span
         "Vec of references is not in the sla unit 21 subset \
-         (references cannot be stored)"
+         (&mut references cannot be stored; the &mut \
+          return/storage freeze is unchanged)"
   | Ty_var _ | Generic_ty _ | Future_ty _ | Task_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_elem_stride ctx span elem =
@@ -11085,7 +11298,9 @@ and vec_elem_stride ctx span elem =
   | Slice_ty _ -> 16 (* unit 21 slice S2: ptr+len pair slot *)
   | Rc_ty _ -> 8
   | Box_ty _ | Refcell_ty _ -> err span "internal: vec stride of a Box/RefCell element"
-  | Ref_ty _ | Mut_ref_ty _ -> err span "internal: vec stride of a reference element"
+  | Ref_ty (Prim Sa_types.Ptr) -> 16 (* [&str] ptr+len pair slot *)
+  | Ref_ty _ -> 8 (* borrowed pointee pointer slot *)
+  | Mut_ref_ty _ -> err span "internal: vec stride of a reference element"
   | Ty_var _ | Generic_ty _ | Future_ty _ | Task_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_home_alloc ctx =
@@ -11313,7 +11528,23 @@ and vec_copy_elem ctx span dst src elem =
       else rc_bump ctx kind r;
       emit ctx (Printf.sprintf "^%s" r)
   | Box_ty _ | Refcell_ty _ -> err span "internal: vec copy of a Box/RefCell element"
-  | Ref_ty _ | Mut_ref_ty _ -> err span "internal: vec copy of a reference element"
+  | Ref_ty (Prim Sa_types.Ptr) ->
+      (* [&str] element: copy the ptr+len pair; the bytes are
+         borrowed, never owned by either container. *)
+      let pv = fresh_reg ctx in
+      emit ctx ((pv) ^ " = load " ^ (src) ^ "+0 as ptr");
+      emit ctx ("store " ^ (dst) ^ "+0, " ^ (pv) ^ " as ptr");
+      let lv = fresh_reg ctx in
+      emit ctx ((lv) ^ " = load " ^ (src) ^ "+8 as u64");
+      emit ctx ("store " ^ (dst) ^ "+8, " ^ (lv) ^ " as u64")
+  | Ref_ty _ ->
+      (* Borrowed element: copy the pointee pointer word
+         only; no ownership moves with it. *)
+      let r = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" r src);
+      emit ctx (Printf.sprintf "store %s+0, %s as ptr" dst r);
+      emit ctx (Printf.sprintf "^%s" r)
+  | Mut_ref_ty _ -> err span "internal: vec copy of a reference element"
   | Ty_var _ | Generic_ty _ | Future_ty _ | Task_ty _ -> err span "internal: generic type was not monomorphized"
 
 (* Runtime element-copy loop: copy [n] elements of [elem] from
@@ -11850,6 +12081,7 @@ and iter_bind_elem ctx (e : expr) addr elem pname denv =
       let w = wrap ctx e.espan (Reg ev) t in
       (pname, (operand_text w, elem, false)) :: denv
   | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
+      Hashtbl.replace ctx.borrow_regs addr ();
       (pname, (addr, elem, true)) :: denv
   | Rc_ty _ ->
       (* slabob r9b: [Vec<Rc<T>>] element binds the handle
@@ -11865,6 +12097,23 @@ and iter_bind_elem ctx (e : expr) addr elem pname denv =
       emit ctx ((lv) ^ " = load " ^ (addr) ^ "+8 as u64");
       Hashtbl.replace ctx.str_lens pv lv;
       Hashtbl.replace ctx.str_durable pv true;
+      (pname, (pv, elem, false)) :: denv
+  | Ref_ty (Prim Sa_types.Ptr) ->
+      (* [&str] element binds the ptr+len pair. *)
+      let pv = fresh_reg ctx in
+      emit ctx ((pv) ^ " = load " ^ (addr) ^ "+0 as ptr");
+      let lv = fresh_reg ctx in
+      emit ctx ((lv) ^ " = load " ^ (addr) ^ "+8 as u64");
+      Hashtbl.replace ctx.str_lens pv lv;
+      Hashtbl.replace ctx.str_durable pv true;
+      (pname, (pv, elem, false)) :: denv
+  | Ref_ty _ ->
+      (* Borrowed element binds the pointee pointer word at
+         type [&T] (the iterator binder is [&&T] in the
+         source; field/method access auto-derefs through
+         the [&T] value, and [*binder] reads it back). *)
+      let pv = fresh_reg ctx in
+      emit ctx ((pv) ^ " = load " ^ (addr) ^ "+0 as ptr");
       (pname, (pv, elem, false)) :: denv
   | _ ->
       err e.espan
@@ -13448,7 +13697,7 @@ and lower_iter_index_read ctx env (e : expr) target idx elem
   | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
       let (ptr, _elem) = iter_elem_home ctx env e in
       (Reg ptr, elem)
-  | Prim Sa_types.Ptr | Slice_ty _ ->
+  | Prim Sa_types.Ptr | Slice_ty _ | Ref_ty (Prim Sa_types.Ptr) ->
       let (desc, _elem) = lower_iter_value ctx env target in
       let result = fresh_reg ctx in
       emit ctx ((result) ^ " = 0 as ptr");
@@ -13485,6 +13734,22 @@ and lower_iter_index_read ctx env (e : expr) target idx elem
       emit_label ctx l_end;
       (Reg result, Prim t)
   | Rc_ty _ ->
+      let (desc, _elem) = lower_iter_value ctx env target in
+      let result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as ptr" result);
+      let (ptr, l_miss) = iter_index_addr ctx env desc elem idx in
+      let v = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v ptr);
+      emit ctx (Printf.sprintf "%s = %s" result v);
+      let l_end = fresh_label ctx "IIDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      (Reg result, elem)
+  | Ref_ty _ ->
+      (* Borrowed element: the slot word is the pointee
+         pointer, read back at type [&T]. *)
       let (desc, _elem) = lower_iter_value ctx env target in
       let result = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = 0 as ptr" result);
@@ -13593,10 +13858,50 @@ and lower_vec_index_read ctx env (e : expr) target idx elem
       Hashtbl.replace ctx.str_lens result len_result;
       Hashtbl.replace ctx.str_durable result true;
       (Reg result, elem)
-  | Ref_ty _ | Mut_ref_ty _ ->
+  | Ref_ty (Prim Sa_types.Ptr) ->
+      (* [&str] element: load the ptr+len pair. *)
+      let (home, _elem) = lower_vec_value ctx env target in
+      let result = fresh_reg ctx in
+      emit ctx ((result) ^ " = 0 as ptr");
+      let len_result = fresh_reg ctx in
+      emit ctx ((len_result) ^ " = 0 as u64");
+      let (ptr, l_miss) = vec_index_addr ctx env home elem idx in
+      let v = fresh_reg ctx in
+      emit ctx ((v) ^ " = load " ^ (ptr) ^ "+0 as ptr");
+      emit ctx ((result) ^ " = " ^ (v));
+      let lv = fresh_reg ctx in
+      emit ctx ((lv) ^ " = load " ^ (ptr) ^ "+8 as u64");
+      emit ctx ((len_result) ^ " = " ^ (lv));
+      let l_end = fresh_label ctx "VIDX_END" in
+      emit_terminator ctx ("jmp " ^ (l_end));
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      Hashtbl.replace ctx.str_lens result len_result;
+      Hashtbl.replace ctx.str_durable result true;
+      (Reg result, elem)
+  | Ref_ty _ ->
+      (* Borrowed element: the slot word is the pointee
+         pointer, read back at type [&T]; the container
+         keeps no ownership of the pointee. *)
+      let (home, _elem) = lower_vec_value ctx env target in
+      let result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as ptr" result);
+      let (ptr, l_miss) = vec_index_addr ctx env home elem idx in
+      let v = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v ptr);
+      emit ctx (Printf.sprintf "%s = %s" result v);
+      let l_end = fresh_label ctx "VIDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      (Reg result, elem)
+  | Mut_ref_ty _ ->
       err e.espan
         "Vec of references is not in the sla unit 21 subset \
-         (references cannot be stored)"
+         (&mut references cannot be stored; the &mut \
+          return/storage freeze is unchanged)"
   | Raw_ptr ->
       err e.espan
         "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
@@ -13768,10 +14073,119 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
         fun addr ->
           emit ctx (Printf.sprintf "store %s+0, %s as ptr" addr text);
           emit ctx (Printf.sprintf "^%s" text)
-    | Ref_ty _ | Mut_ref_ty _ ->
+    | Ref_ty (Prim Sa_types.Ptr) ->
+        (* [&str] element (bob export [Vec<&'static str>] /
+           [Vec<&str>]): store the borrowed ptr+len pair
+           as-is -- no heap copy, the bytes stay owned by
+           the pointee/static, and the container never
+           drops them.  Storing the borrow downgrades the
+           lifetime proof: warned with file:line. *)
+        Sla_error.warn arg.espan
+          "storing a borrow in Vec<&str> downgrades the \
+           lifetime proof in the slabob subset (the \
+           container holds the borrowed ptr+len pair and \
+           never drops the pointee; proof omitted)";
+        let (text, len_text) = string_operand ctx env arg in
+        fun addr ->
+          emit ctx
+            ("store " ^ (addr) ^ "+0, " ^ (text) ^ " as ptr");
+          emit ctx
+            ("store " ^ (addr) ^ "+8, " ^ (len_text) ^ " as u64")
+    | Ref_ty inner ->
+        (* Borrowed element (bob [Vec<&Mesh>] family): store
+           the pointee pointer word only.  The container
+           never drops the pointee; storing the borrow
+           downgrades the lifetime proof: warned with
+           file:line.  The borrow word comes from a [&place]
+           value, a [&]-bound identifier (parameter/iterator
+           binder, whose register already is the pointee
+           address), a [&T]-typed value, or [*borrow] where
+           the deref reads the borrow back out. *)
+        Sla_error.warn arg.espan
+          (Printf.sprintf
+             "storing a borrow in Vec<%s> downgrades the \
+              lifetime proof in the slabob subset (the \
+              container holds the pointee pointer and never \
+              drops the pointee; proof omitted)"
+             (ty_name elem));
+        let word =
+          match arg.edesc with
+          | Ref place ->
+              let (addr, pointee) = ref_value_addr ctx env place in
+              if pointee <> inner then
+                err arg.espan
+                  (Printf.sprintf
+                     "push argument has type &%s, expected %s"
+                     (ty_name pointee) (ty_name elem));
+              addr
+          | Deref inner_expr
+            when static_ty ctx env arg = Some elem -> (
+              match inner_expr.edesc with
+              | Ident name -> (
+                  let (reg, ty, _pinned) =
+                    lookup_env arg.espan env name
+                  in
+                  match ty with
+                  | Ref_ty _ -> reg
+                  | _ ->
+                      let (opnd, _ty) =
+                        lower_expr ctx env ~expected:(Some elem) arg
+                      in
+                      operand_text opnd)
+              | _ ->
+                  let (opnd, _ty) =
+                    lower_expr ctx env ~expected:(Some elem) arg
+                  in
+                  operand_text opnd)
+          | Ident name -> (
+              let (reg, ty, _pinned) = lookup_env arg.espan env name in
+              if
+                static_ty ctx env arg = Some elem
+                || (ty = inner
+                    && (Hashtbl.mem ctx.borrow_regs reg
+                        || Hashtbl.mem ctx.ref_params name))
+              then
+                (* A [&T]-typed binding (iterator binder over
+                   the pointee collection, [&] parameter,
+                   let-bound borrow): its register already is
+                   the pointee address/home. *)
+                reg
+              else if
+                (reg = name && Hashtbl.mem ctx.ref_params name)
+                || Hashtbl.mem ctx.ref_slots reg
+              then begin
+                let (addr, pointee) = ref_value_addr ctx env arg in
+                if pointee <> inner then
+                  err arg.espan
+                    (Printf.sprintf
+                       "push argument has type &%s, expected %s"
+                       (ty_name pointee) (ty_name elem));
+                addr
+              end
+              else if ty = elem then reg
+              else
+                err arg.espan
+                  (Printf.sprintf
+                     "push argument has type %s, expected %s"
+                     (ty_name ty) (ty_name elem)))
+          | _ ->
+              let (opnd, ty) =
+                lower_expr ctx env ~expected:(Some elem) arg
+              in
+              if ty = elem || ty = inner then operand_text opnd
+              else
+                err arg.espan
+                  (Printf.sprintf
+                     "push argument has type %s, expected %s"
+                     (ty_name ty) (ty_name elem))
+        in
+        fun addr ->
+          emit ctx (Printf.sprintf "store %s+0, %s as ptr" addr word)
+    | Mut_ref_ty _ ->
         err arg.espan
           "Vec of references is not in the sla unit 21 subset \
-           (references cannot be stored)"
+           (&mut references cannot be stored; the &mut \
+            return/storage freeze is unchanged)"
     | Raw_ptr ->
         err arg.espan
           "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
@@ -14020,10 +14434,12 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
     | Vec_ty _ -> Some (vec_home_alloc ctx)
     | Slice_ty _ -> None (* pair result slots below *)
     | Rc_ty _ -> None (* BC: handle result slot below *)
-    | Ref_ty _ | Mut_ref_ty _ ->
+    | Ref_ty _ -> None (* borrowed pointee pointer slot below *)
+    | Mut_ref_ty _ ->
         err e.espan
           "Vec of references is not in the sla unit 21 subset \
-           (references cannot be stored)"
+           (&mut references cannot be stored; the &mut \
+            return/storage freeze is unchanged)"
     | Raw_ptr ->
         err e.espan
           "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
@@ -14052,7 +14468,7 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
         let r = fresh_reg ctx in
         emit ctx ((r) ^ " = 0 as " ^ ((prim_name t)));
         Some r
-    | Slice_ty _ | Rc_ty _ ->
+    | Slice_ty _ | Rc_ty _ | Ref_ty _ ->
         let r = fresh_reg ctx in
         emit ctx ((r) ^ " = 0 as ptr");
         Some r
@@ -14062,7 +14478,7 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
      slot beside the pointer result. *)
   let result_len_slot =
     match elem with
-    | Prim Sa_types.Ptr | Slice_ty _ ->
+    | Prim Sa_types.Ptr | Slice_ty _ | Ref_ty (Prim Sa_types.Ptr) ->
         let r = fresh_reg ctx in
         emit ctx ((r) ^ " = 0 as u64");
         Some r
@@ -14095,7 +14511,7 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
        emit ctx ((v) ^ " = load " ^ (addr) ^ "+0 as " ^ ((prim_name t)));
        let cv = copy_operand ctx e.espan (Reg v) t in
        emit ctx ((slot) ^ " = " ^ ((operand_text cv)))
-   | Slice_ty _, Some slot, _ ->
+   | (Slice_ty _ | Ref_ty (Prim Sa_types.Ptr)), Some slot, _ ->
        let v = fresh_reg ctx in
        emit ctx ((v) ^ " = load " ^ (addr) ^ "+0 as ptr");
        emit ctx ((slot) ^ " = " ^ (v));
@@ -14114,6 +14530,12 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
        let v = fresh_reg ctx in
        emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v addr);
        emit ctx (Printf.sprintf "%s = %s" slot v);
+   | Ref_ty _, Some slot, _ ->
+       (* Borrowed element: pop reads the pointee pointer
+          back out; the pointee is not dropped. *)
+       let v = fresh_reg ctx in
+       emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v addr);
+       emit ctx (Printf.sprintf "%s = %s" slot v);
    | _ -> err e.espan "internal: vec pop result shape");
   emit_terminator ctx ("jmp " ^ (l_end));
   emit_label ctx l_none;
@@ -14128,6 +14550,7 @@ and vec_pop_unwrap ctx _env (e : expr) home elem : operand * ty =
   | Prim t, Some slot, _ -> (Reg slot, Prim t)
   | Slice_ty _, Some slot, _ -> (Reg slot, elem)
   | Rc_ty _, Some slot, _ -> (Reg slot, elem)
+  | Ref_ty _, Some slot, _ -> (Reg slot, elem)
   | _, _, Some dst -> (Reg dst, elem)
   | _ -> err e.espan "internal: vec pop result shape"
 
@@ -14169,7 +14592,7 @@ and vec_pop_option ctx (e : expr) home elem : operand * ty =
   emit ctx
     ((dst) ^ " = ptr_add " ^ (result_home) ^ ", " ^ string_of_int (payload_off));
   (match elem with
-   | Prim Sa_types.Ptr | Slice_ty _ ->
+   | Prim Sa_types.Ptr | Slice_ty _ | Ref_ty (Prim Sa_types.Ptr) ->
        let v = fresh_reg ctx in
        emit ctx ((v) ^ " = load " ^ (addr) ^ "+0 as ptr");
        emit ctx ("store " ^ (dst) ^ "+0, " ^ (v) ^ " as ptr");
@@ -14184,7 +14607,7 @@ and vec_pop_option ctx (e : expr) home elem : operand * ty =
          ("store " ^ (dst) ^ "+0, " ^ (v) ^ " as " ^ ((prim_name t)))
    | Struct_ty _ | Enum_ty _ -> copy_aggregate ctx e.espan dst addr elem
    | Vec_ty inner -> vec_copy_into ctx e.espan dst addr inner
-   | Rc_ty _ ->
+   | Rc_ty _ | Ref_ty _ ->
        let v = fresh_reg ctx in
        emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v addr);
        emit ctx (Printf.sprintf "store %s+0, %s as ptr" dst v);
@@ -14229,10 +14652,12 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
     | Vec_ty _ -> Some (vec_home_alloc ctx)
     | Slice_ty _ -> None (* pair result slots below *)
     | Rc_ty _ -> None (* BC: handle result slot below *)
-    | Ref_ty _ | Mut_ref_ty _ ->
+    | Ref_ty _ -> None (* borrowed pointee pointer slot below *)
+    | Mut_ref_ty _ ->
         err e.espan
           "Vec of references is not in the sla unit 21 subset \
-           (references cannot be stored)"
+           (&mut references cannot be stored; the &mut \
+            return/storage freeze is unchanged)"
     | Raw_ptr ->
         err e.espan
           "Vec<ptr> is not in the sla unit 20 subset (raw ptr \
@@ -14261,7 +14686,7 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
         let r = fresh_reg ctx in
         emit ctx ((r) ^ " = 0 as " ^ ((prim_name t)));
         Some r
-    | Slice_ty _ ->
+    | Slice_ty _ | Rc_ty _ | Ref_ty _ ->
         let r = fresh_reg ctx in
         emit ctx ((r) ^ " = 0 as ptr");
         Some r
@@ -14269,7 +14694,7 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
   in
   let result_len_slot =
     match elem with
-    | Prim Sa_types.Ptr | Slice_ty _ ->
+    | Prim Sa_types.Ptr | Slice_ty _ | Ref_ty (Prim Sa_types.Ptr) ->
         let r = fresh_reg ctx in
         emit ctx ((r) ^ " = 0 as u64");
         Some r
@@ -14306,7 +14731,7 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
        emit ctx ((v) ^ " = load " ^ (addr) ^ "+0 as " ^ ((prim_name t)));
        let cv = copy_operand ctx e.espan (Reg v) t in
        emit ctx ((slot) ^ " = " ^ ((operand_text cv)))
-   | Slice_ty _, Some slot, _ ->
+   | (Slice_ty _ | Ref_ty (Prim Sa_types.Ptr)), Some slot, _ ->
        let v = fresh_reg ctx in
        emit ctx ((v) ^ " = load " ^ (addr) ^ "+0 as ptr");
        emit ctx ((slot) ^ " = " ^ (v));
@@ -14319,7 +14744,7 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
    | (Struct_ty _ | Enum_ty _), _, Some dst ->
        copy_aggregate ctx e.espan dst addr elem
    | Vec_ty inner, _, Some dst -> vec_copy_into ctx e.espan dst addr inner
-   | Rc_ty _, Some slot, _ ->
+   | (Rc_ty _ | Ref_ty _), Some slot, _ ->
        let v = fresh_reg ctx in
        emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v addr);
        emit ctx (Printf.sprintf "%s = %s" slot v);
@@ -14374,6 +14799,7 @@ and vec_remove ctx env (e : expr) home elem idx : operand * ty =
   | Prim t, Some slot, _ -> (Reg slot, Prim t)
   | Slice_ty _, Some slot, _ -> (Reg slot, elem)
   | Rc_ty _, Some slot, _ -> (Reg slot, elem)
+  | Ref_ty _, Some slot, _ -> (Reg slot, elem)
   | _, _, Some dst -> (Reg dst, elem)
   | _ -> err e.espan "internal: vec remove result shape"
 
@@ -15350,10 +15776,41 @@ and vec_elem_eq ctx span a_addr b_addr elem : string =
       err span
         "Vec of Box/RefCell is not in the sla unit 21 subset \
          (Box/RefCell elements are a later slice)"
-  | Ref_ty _ | Mut_ref_ty _ ->
+  | Ref_ty (Prim Sa_types.Ptr) ->
+      (* [&str] elements compare by viewed content, like
+         string elements. *)
+      ctx.need_str_eq_helper <- true;
+      let x = fresh_reg ctx in
+      emit ctx ((x) ^ " = load " ^ (a_addr) ^ "+0 as ptr");
+      let xl = fresh_reg ctx in
+      emit ctx ((xl) ^ " = load " ^ (a_addr) ^ "+8 as u64");
+      let y = fresh_reg ctx in
+      emit ctx ((y) ^ " = load " ^ (b_addr) ^ "+0 as ptr");
+      let yl = fresh_reg ctx in
+      emit ctx ((yl) ^ " = load " ^ (b_addr) ^ "+8 as u64");
+      let r = fresh_reg ctx in
+      emit ctx
+        ((r) ^ " = call @__sla_str_eq(" ^ ((borrow_text x)) ^ ", " ^ (xl) ^ ", " ^ ((borrow_text y)) ^ ", " ^ (yl) ^ ")");
+      let r1 = fresh_reg ctx in
+      emit ctx ((r1) ^ " = eq " ^ (r) ^ ", 1");
+      r1
+  | Ref_ty inner ->
+      (* Borrowed elements compare through the pointee
+         (the source [&T] equality), recursing at the
+         pointee addresses. *)
+      let pa = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" pa a_addr);
+      let pb = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" pb b_addr);
+      let r = vec_elem_eq ctx span pa pb inner in
+      emit ctx (Printf.sprintf "^%s" pa);
+      emit ctx (Printf.sprintf "^%s" pb);
+      r
+  | Mut_ref_ty _ ->
       err span
         "Vec of references is not in the sla unit 21 subset \
-         (references cannot be stored)"
+         (&mut references cannot be stored; the &mut \
+          return/storage freeze is unchanged)"
   | Ty_var _ | Generic_ty _ | Future_ty _ | Task_ty _ -> err span "internal: generic type was not monomorphized"
 
 and vec_content_eq ctx span a_home b_home elem : string =
@@ -16918,6 +17375,26 @@ and aggregate_home ctx env (e : expr) : string * ty =
       let (reg, ty, _pinned) = lookup_env e.espan env name in
       (match ty with
        | Struct_ty _ | Enum_ty _ -> (reg, ty)
+       | Ref_ty (Ref_ty ((Struct_ty _ | Enum_ty _) as elem))
+       | Mut_ref_ty (Ref_ty ((Struct_ty _ | Enum_ty _) as elem)) ->
+           (* [&&T] binding: the register names the slot
+              holding the pointee pointer. *)
+           let home = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = load %s+0 as ptr" home reg);
+           (home, elem)
+       | Ref_ty ((Struct_ty _ | Enum_ty _) as elem)
+       | Mut_ref_ty ((Struct_ty _ | Enum_ty _) as elem) ->
+           (* A [&T] value binding (Vec<&T> element / iterator
+              binder): the register is the pointee address,
+              which is the aggregate home.  A ref-slot
+              binding instead names the slot holding it. *)
+           if Hashtbl.mem ctx.ref_slots reg then begin
+             let home = fresh_reg ctx in
+             emit ctx
+               (Printf.sprintf "%s = load %s+0 as ptr" home reg);
+             (home, elem)
+           end else (reg, elem)
        | Box_ty ((Struct_ty _ | Enum_ty _) as elem) ->
            (* slabob r8c-b: a Box binding's aggregate home is
               its block base (through the caller's slot for a
@@ -16951,14 +17428,16 @@ and aggregate_home ctx env (e : expr) : string * ty =
           | Some (Rc_ty (_, (Struct_ty _ | Enum_ty _)))
           | Some (Box_ty (Struct_ty _ | Enum_ty _))
           | Some (Ref_ty (Box_ty (Struct_ty _ | Enum_ty _)))
-          | Some (Mut_ref_ty (Box_ty (Struct_ty _ | Enum_ty _))) ->
+          | Some (Mut_ref_ty (Box_ty (Struct_ty _ | Enum_ty _)))
+          | Some (Ref_ty (Struct_ty _ | Enum_ty _))
+          | Some (Mut_ref_ty (Struct_ty _ | Enum_ty _)) ->
               true
           | _ -> false) ->
       let (opnd, bty) = lower_expr ctx env ~expected:None base in
       let payload_ty =
         match bty with
         | Rc_ty (_, t) | Box_ty t | Ref_ty (Box_ty t)
-        | Mut_ref_ty (Box_ty t) ->
+        | Mut_ref_ty (Box_ty t) | Ref_ty t | Mut_ref_ty t ->
             t
         | _ -> bty
       in
@@ -17062,6 +17541,12 @@ and aggregate_home ctx env (e : expr) : string * ty =
              ("expected a struct/enum value, got " ^ ((ty_name ty))))
   | Index _ ->
       (match static_ty ctx env e with
+       | Some (Ref_ty ((Struct_ty _ | Enum_ty _) as elem))
+       | Some (Mut_ref_ty ((Struct_ty _ | Enum_ty _) as elem)) ->
+           (* Indexing a [Vec<&T>]: the element word is the
+              pointee address, which is the aggregate home. *)
+           let (opnd, _ty) = lower_expr ctx env ~expected:None e in
+           (operand_text opnd, elem)
        | Some ((Struct_ty _ | Enum_ty _) as elem) ->
            (* CB: navigating from a consumed literal-index
               element place rejects, like a moved field;
@@ -17624,7 +18109,11 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
       ( Rc_ty (_, Struct_ty sname)
       | Box_ty (Struct_ty sname)
       | Ref_ty (Box_ty (Struct_ty sname))
-      | Mut_ref_ty (Box_ty (Struct_ty sname)) ) ->
+      | Mut_ref_ty (Box_ty (Struct_ty sname))
+      | Ref_ty (Struct_ty sname)
+      | Mut_ref_ty (Struct_ty sname)
+      | Ref_ty (Ref_ty (Struct_ty sname))
+      | Mut_ref_ty (Ref_ty (Struct_ty sname)) ) ->
       (* BC / slabob r8c-b: [rc.field] / [box.field]
          auto-derefs to the payload home (Rc payload at
          base+16, Box payload inline at the block base; a
@@ -17646,7 +18135,11 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
                    (Printf.sprintf "%s = ptr_add %s, 16" home
                       (operand_text opnd));
                  home
-             | Ref_ty (Box_ty _) | Mut_ref_ty (Box_ty _) ->
+             | Ref_ty (Box_ty _) | Mut_ref_ty (Box_ty _)
+             | Ref_ty (Ref_ty _) | Mut_ref_ty (Ref_ty _) ->
+                 (* [&Box] slot / [&&T] slot (a [Vec<&T>] get
+                    binder): load the stored word to reach
+                    the aggregate home. *)
                  let home = fresh_reg ctx in
                  emit ctx
                    (Printf.sprintf "%s = load %s+0 as ptr" home
@@ -21209,11 +21702,22 @@ and lower_get_value ctx env (e : expr) recv mname args
               { edesc = Binary (Lt, ident iname, len_e); espan = sp },
               (if mname = "get_mut" then
                  { edesc = Ref_mut index_e; espan = sp }
-               else { edesc = Ref index_e; espan = sp }),
+               else
+                 match elem with
+                 | Ref_ty _ ->
+                     (* slabob r9n: the element already is a
+                        borrow ([Vec<&Mesh>] get/first): the
+                        payload is that [&T] word read out of
+                        the slot, not a borrow of the slot. *)
+                     index_e
+                 | _ -> { edesc = Ref index_e; espan = sp }),
               (* slabob r9l: the payload type matches the
                  borrow above ([&mut T] for [get_mut]). *)
               if mname = "get_mut" then Mut_ref_ty elem
-              else Ref_ty elem )
+              else
+                match elem with
+                | Ref_ty _ -> elem
+                | _ -> Ref_ty elem )
       in
       let opt_name = opt_enum_name payload in
       if not (Hashtbl.mem ctx.enums opt_name) then
@@ -22157,6 +22661,231 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            (Imm "0", Prim Sa_types.Void)
        | "truncate", _ ->
            err e.espan "Vec.truncate takes exactly one argument"
+       | "contains", [ arg ] ->
+           (* slabob r9n: [v.contains(&x)] linear scan with
+              element equality (bob chosen/seen/dup, and
+              [Vec<&Mesh>] identity-through-pointee).  The
+              argument is [&elem]; unwrap one borrow layer
+              to the element expression/word. *)
+           let stride = vec_elem_stride ctx e.espan elem in
+           let elem_expr =
+             match arg.edesc with
+             | Ref place | Ref_mut place -> place
+             | _ -> arg
+           in
+           let tmp = fresh_reg ctx in
+           emit ctx
+             (tmp ^ " = stack_alloc " ^ string_of_int stride);
+           (match elem with
+            | Prim Sa_types.Ptr | Ref_ty (Prim Sa_types.Ptr) ->
+                let (text, len_text) =
+                  string_operand ctx env elem_expr
+                in
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as ptr" tmp text);
+                emit ctx
+                  (Printf.sprintf "store %s+8, %s as u64" tmp
+                     len_text)
+            | Prim t ->
+                let (opnd, ty) =
+                  lower_expr ctx env ~expected:(Some (Prim t))
+                    elem_expr
+                in
+                let opnd = coerce ctx arg.espan opnd ty (Prim t) in
+                let wide =
+                  if is_float_prim_ty t then t
+                  else if is_signed_ty t then Sa_types.I64
+                  else Sa_types.U64
+                in
+                let v =
+                  if t = Sa_types.I1 || is_float_prim_ty t then opnd
+                  else convert ctx arg.espan opnd t wide
+                in
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as %s" tmp
+                     (operand_text v) (prim_name wide))
+            | Ref_ty inner ->
+                let word =
+                  match elem_expr.edesc with
+                  | Ref place ->
+                      fst (ref_value_addr ctx env place)
+                  | Ident name -> (
+                      let (reg, ty, _pinned) =
+                        lookup_env arg.espan env name
+                      in
+                      if
+                        ty = elem
+                        || static_ty ctx env elem_expr = Some elem
+                        || (ty = inner
+                            && (Hashtbl.mem ctx.borrow_regs reg
+                                || Hashtbl.mem ctx.ref_params name))
+                      then reg
+                      else
+                        err arg.espan
+                          (Printf.sprintf
+                             "contains argument has type %s, \
+                              expected &%s"
+                             (ty_name ty) (ty_name elem)))
+                  | _ ->
+                      let (opnd, ty) =
+                        lower_expr ctx env ~expected:(Some elem)
+                          elem_expr
+                      in
+                      if ty = elem || ty = inner then
+                        operand_text opnd
+                      else
+                        err arg.espan
+                          (Printf.sprintf
+                             "contains argument has type %s, \
+                              expected &%s"
+                             (ty_name ty) (ty_name elem))
+                in
+                emit ctx
+                  (Printf.sprintf "store %s+0, %s as ptr" tmp word)
+            | Struct_ty _ | Enum_ty _ ->
+                let (src, sty) = aggregate_home ctx env elem_expr in
+                if sty <> elem then
+                  err arg.espan
+                    (Printf.sprintf
+                       "contains argument has type %s, expected &%s"
+                       (ty_name sty) (ty_name elem));
+                copy_aggregate ctx arg.espan tmp src elem
+            | _ ->
+                err e.espan
+                  (Printf.sprintf
+                     "Vec.contains of %s elements is not in the \
+                      slabob subset"
+                     (ty_name elem)));
+           let buf = vec_load_buf ctx home in
+           let len = vec_load_len ctx home in
+           let result = fresh_reg ctx in
+           emit ctx (result ^ " = 0 as i1");
+           let i = fresh_reg ctx in
+           emit ctx (i ^ " = 0 as u64");
+           let l_cond = fresh_label ctx "VCONTAINS_COND" in
+           let l_body = fresh_label ctx "VCONTAINS_BODY" in
+           let l_done = fresh_label ctx "VCONTAINS_DONE" in
+           emit_label ctx l_cond;
+           let more = fresh_reg ctx in
+           emit ctx (more ^ " = ult " ^ i ^ ", " ^ len);
+           emit_terminator ctx
+             ("br " ^ more ^ " -> " ^ l_body ^ ", " ^ l_done);
+           emit_label ctx l_body;
+           let off = fresh_reg ctx in
+           emit ctx
+             (off ^ " = mul " ^ i ^ ", " ^ string_of_int stride);
+           let addr = fresh_reg ctx in
+           emit ctx (addr ^ " = ptr_add " ^ buf ^ ", " ^ off);
+           let eq = vec_elem_eq ctx e.espan addr tmp elem in
+           emit ctx ("^" ^ addr);
+           emit ctx (result ^ " = or " ^ result ^ ", " ^ eq);
+           emit ctx (i ^ " = add " ^ i ^ ", 1");
+           emit_terminator ctx ("jmp " ^ l_cond);
+           emit_label ctx l_done;
+           (Reg result, Prim Sa_types.I1)
+       | "contains", _ ->
+           err e.espan "Vec.contains takes exactly one argument"
+       | "clear", [] ->
+           (* slabob r9n: [v.clear()] is [truncate(0)] --
+              length reset, capacity kept; owned element
+              interiors leak like [truncate], and a
+              [Vec<&T>] clear drops no pointee. *)
+           emit ctx ("store " ^ home ^ "+8, 0 as u64");
+           (Imm "0", Prim Sa_types.Void)
+       | "clear", _ -> err e.espan "Vec.clear takes no arguments"
+       | "insert", [ idx; arg ] ->
+           (* slabob r9n: [v.insert(i, x)] for word/pair
+              elements (primitive, slice view, borrowed
+              [&T]/[&str]): push appends (materialising and
+              growing as usual), then the tail rotates one
+              slot right and the appended word lands at [i].
+              Aggregate/Rc elements stay loud (their copy
+              would duplicate ownership). *)
+           (match elem with
+            | Prim _ | Slice_ty _ | Ref_ty _ -> ()
+            | _ ->
+                err e.espan
+                  (Printf.sprintf
+                     "Vec.insert of %s elements is not in the \
+                      slabob subset (word/pair elements only)"
+                     (ty_name elem)));
+           let stride = vec_elem_stride ctx e.espan elem in
+           let (iopnd, ity) =
+             lower_expr ctx env ~expected:(Some (Prim Sa_types.U64))
+               idx
+           in
+           let iopnd =
+             coerce ctx idx.espan iopnd ity (Prim Sa_types.U64)
+           in
+           let ireg = fst (ptr_reg_of ctx iopnd) in
+           let len0 = vec_load_len ctx home in
+           let inb = fresh_reg ctx in
+           emit ctx (inb ^ " = ule " ^ ireg ^ ", " ^ len0);
+           let l_ok = fresh_label ctx "VINS_OK" in
+           let l_miss = fresh_label ctx "VINS_MISS" in
+           let l_end = fresh_label ctx "VINS_END" in
+           emit_terminator ctx
+             ("br " ^ inb ^ " -> " ^ l_ok ^ ", " ^ l_miss);
+           emit_label ctx l_miss;
+           emit_terminator ctx "panic(32)";
+           emit_label ctx l_ok;
+           ignore (vec_push ctx env e home elem arg);
+           let len = vec_load_len ctx home in
+           let buf = vec_load_buf ctx home in
+           let tmp = fresh_reg ctx in
+           emit ctx
+             (tmp ^ " = stack_alloc " ^ string_of_int stride);
+           let last_off = fresh_reg ctx in
+           let last_idx = fresh_reg ctx in
+           emit ctx (last_idx ^ " = sub " ^ len ^ ", 1");
+           emit ctx
+             (last_off ^ " = mul " ^ last_idx ^ ", "
+              ^ string_of_int stride);
+           let last_addr = fresh_reg ctx in
+           emit ctx (last_addr ^ " = ptr_add " ^ buf ^ ", " ^ last_off);
+           vec_copy_elem ctx e.espan tmp last_addr elem;
+           emit ctx ("^" ^ last_addr);
+           let i = fresh_reg ctx in
+           emit ctx (i ^ " = sub " ^ len ^ ", 1");
+           let l_cond = fresh_label ctx "VINS_COND" in
+           let l_body = fresh_label ctx "VINS_BODY" in
+           let l_done = fresh_label ctx "VINS_DONE" in
+           emit_label ctx l_cond;
+           let more = fresh_reg ctx in
+           emit ctx (more ^ " = ugt " ^ i ^ ", " ^ ireg);
+           emit_terminator ctx
+             ("br " ^ more ^ " -> " ^ l_body ^ ", " ^ l_done);
+           emit_label ctx l_body;
+           let prev = fresh_reg ctx in
+           emit ctx (prev ^ " = sub " ^ i ^ ", 1");
+           let soff = fresh_reg ctx in
+           emit ctx
+             (soff ^ " = mul " ^ prev ^ ", " ^ string_of_int stride);
+           let sp = fresh_reg ctx in
+           emit ctx (sp ^ " = ptr_add " ^ buf ^ ", " ^ soff);
+           let doff = fresh_reg ctx in
+           emit ctx
+             (doff ^ " = mul " ^ i ^ ", " ^ string_of_int stride);
+           let dp = fresh_reg ctx in
+           emit ctx (dp ^ " = ptr_add " ^ buf ^ ", " ^ doff);
+           vec_copy_elem ctx e.espan dp sp elem;
+           emit ctx ("^" ^ sp);
+           emit ctx ("^" ^ dp);
+           emit ctx (i ^ " = sub " ^ i ^ ", 1");
+           emit_terminator ctx ("jmp " ^ l_cond);
+           emit_label ctx l_done;
+           let ioff = fresh_reg ctx in
+           emit ctx
+             (ioff ^ " = mul " ^ ireg ^ ", " ^ string_of_int stride);
+           let iaddr = fresh_reg ctx in
+           emit ctx (iaddr ^ " = ptr_add " ^ buf ^ ", " ^ ioff);
+           vec_copy_elem ctx e.espan iaddr tmp elem;
+           emit ctx ("^" ^ iaddr);
+           emit_terminator ctx ("jmp " ^ l_end);
+           emit_label ctx l_end;
+           (Imm "0", Prim Sa_types.Void)
+       | "insert", _ ->
+           err e.espan "Vec.insert takes exactly two arguments"
        | "retain", [ c ] when Sla_error.is_rattle_compat () ->
            lower_vec_retain ctx env e home elem c
        | "binary_search", [ k ]
@@ -31546,6 +32275,29 @@ and lower_stmt ctx env (s : stmt) : env * bool =
                 let home = array_home ctx s.sspan elem n in
                 array_copy ctx s.sspan home (operand_text opnd) elem n;
                 ((name, (home, ty, true)) :: env, false))
+       | Struct_ty _ | Enum_ty _
+         when (match value.edesc with
+               | Index (target, _) ->
+                   (match target.edesc with
+                    | Ident tname ->
+                        Hashtbl.mem ctx.ref_params tname
+                    | _ -> false)
+                   || (match static_ty ctx env target with
+                       | Some
+                           ( Ref_ty _ | Mut_ref_ty _
+                           | Iter_ty _ ) ->
+                           true
+                       | _ -> false)
+               | _ -> false) ->
+           (* slabob r9n: a for-binder over a borrowed
+              collection desugars to [let m = coll[i]] with
+              [coll] a [&] parameter: the binder is [&elem]
+              and aliases the element home (no copy), so
+              storing it in a [Vec<&T>] keeps the element
+              address. *)
+           Hashtbl.replace ctx.borrow_regs (operand_text opnd) ();
+           Hashtbl.replace ctx.ref_params name ();
+           ((name, (operand_text opnd, ty, true)) :: env, false)
        | Struct_ty _ | Enum_ty _ ->
            (match value.edesc with
             | Struct_lit _ | Enum_lit _ | Call _ | Method_call _
@@ -31684,6 +32436,21 @@ and lower_stmt ctx env (s : stmt) : env * bool =
             | Refcell_ty _ | Rc_ty _ ->
                 Hashtbl.replace ctx.ref_slots reg elem
             | _ -> ());
+           let reg =
+             match elem with
+             | Ref_ty _ ->
+                 (* slabob r9n: [let m = &all[i]] over a
+                    [Vec<&Mesh>] is [&&Mesh]: the operand
+                    names the slot holding the borrow word,
+                    so load it -- the binder then carries the
+                    [&Mesh] value itself (field access and
+                    [*m] read through it directly). *)
+                 let w = fresh_reg ctx in
+                 emit ctx
+                   (Printf.sprintf "%s = load %s+0 as ptr" w reg);
+                 w
+             | _ -> reg
+           in
            ((name, (reg, elem, true)) :: env, false)
        | Map_ty _ | Set_ty _ ->
            (match value.edesc with
@@ -34127,6 +34894,7 @@ let lower_func_body ctx (f : func_decl) =
     (fun (p : param) -> Hashtbl.replace ctx.fn_params p.pname ())
     f.params;
   Hashtbl.clear ctx.ref_slots;
+  Hashtbl.clear ctx.borrow_regs;
   Hashtbl.clear ctx.pair_writeback;
   ctx.pending_writebacks <- [];
   ctx.pending_miss <- [];
@@ -34750,6 +35518,7 @@ let lower_test ctx (t : test_decl) =
   Hashtbl.clear ctx.fn_params;
   Hashtbl.clear owned_homes; Hashtbl.clear str_owned_homes;
   Hashtbl.clear ctx.ref_slots;
+  Hashtbl.clear ctx.borrow_regs;
   Hashtbl.clear ctx.pair_writeback;
   ctx.pending_writebacks <- [];
   ctx.pending_miss <- [];
@@ -36618,6 +37387,7 @@ let lower_program (prog : program) : string =
       borrow_write_stack = [];
       fn_params = Hashtbl.create 8;
       ref_slots = Hashtbl.create 8;
+      borrow_regs = Hashtbl.create 8;
       lit_slots = Hashtbl.create 16;
       pair_writeback = Hashtbl.create 8;
       slice_homes = Hashtbl.create 8;

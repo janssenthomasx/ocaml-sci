@@ -12268,8 +12268,148 @@ let test_slabob_rattle () =
        let s: &[u8] = &b[..]; \
        let o = s.get(0..).and_then(|x| x.first_chunk()); \
        match o { Some(x) => x[0] as i32, None => 0 } }"
-    "cannot infer the Option.and_then result type"
-
+    "cannot infer the Option.and_then result type";
+  (* slabob r9n Vec<&T> borrowed-element container (bob
+     cli.rt:698 Vec<&Mesh> family): ptr slots, pointee never
+     dropped by the container, lifetime downgrade warning
+     at the store site; &mut storage stays frozen. *)
+  expect_run "slabob r9n vec ref push iter param exit42"
+    "@rattle_compat; struct Mesh { v: i32 } \
+     fn total(all: &Vec<&Mesh>) -> i32 { \
+       let mut s = 0; \
+       for m in all.iter() { s += m.v; } s } \
+     fn main() -> i32 { \
+       let a = Mesh { v: 10 }; let b = Mesh { v: 32 }; \
+       let mut all: Vec<&Mesh> = Vec::new(); \
+       all.push(&a); all.push(&b); \
+       if all.len() != 2 { return 1; } total(&all) }"
+    42;
+  expect_run "slabob r9n vec ref str uses paths exit42"
+    "@rattle_compat; \
+     fn is(a: &str, b: &str) -> bool { str_eq(a, b) } \
+     fn uses(all: &mut Vec<&'static str>, name: &'static str) { \
+       if !all.iter().any(|x| is(x, name)) { all.push(name); } } \
+     fn main() -> i32 { \
+       let mut ext: Vec<&'static str> = Vec::new(); \
+       uses(&mut ext, \"aa\"); uses(&mut ext, \"bb\"); \
+       uses(&mut ext, \"aa\"); \
+       if ext.len() != 2 { return 1; } \
+       let mut paths: Vec<&str> = Vec::new(); \
+       let g = \"hello\"; \
+       for i in 1..6 { \
+         let p = g.get(..i).unwrap_or(\"\"); \
+         if !paths.iter().any(|q| is(q, p)) { paths.push(p); } } \
+       let mut s = 0; \
+       for (j, q) in paths.iter().enumerate() { s += q.len() + j; } \
+       if s != 25 { return 2; } \
+       if !str_eq(ext[0], \"aa\") { return 3; } \
+       let last = ext.pop().unwrap(); \
+       if !str_eq(last, \"bb\") || ext.len() != 1 { return 4; } 42 }"
+    42;
+  expect_run "slabob r9n vec ref face twin clone remove exit42"
+    "@rattle_compat; struct Poly { v: i32, w: i32 } \
+     fn face(crossing: &Vec<&Poly>, caps: &mut Vec<&Poly>) -> i32 { \
+       let mut s = 0; \
+       for q in crossing { s += q.v; caps.push(*q); } s } \
+     fn twin(known: &Vec<&Poly>, m: &Poly) -> Option<usize> { \
+       let mut i = known.len(); \
+       while i > 0 { i = i - 1; let o = *known.at(i); \
+         if o.v == m.v { return Some(i); } } None } \
+     fn main() -> i32 { \
+       let a = Poly { v: 10, w: 1 }; \
+       let b = Poly { v: 20, w: 2 }; \
+       let c = Poly { v: 12, w: 3 }; \
+       let mut crossing: Vec<&Poly> = Vec::new(); \
+       crossing.push(&a); crossing.push(&b); \
+       let mut caps: Vec<&Poly> = Vec::new(); \
+       if face(&crossing, &mut caps) != 30 { return 1; } \
+       if caps.len() != 2 || caps[1].w != 2 { return 2; } \
+       match twin(&caps, &c) { Some(_) => return 3, None => {} } \
+       match twin(&caps, &b) { \
+         Some(i) => if i != 1 { return 4; }, None => return 5 } \
+       let all = crossing.clone(); \
+       if all.len() != 2 || all[0].v != 10 { return 6; } \
+       if crossing == caps { } else { return 7; } \
+       let r = crossing.remove(0); \
+       if r.v != 10 || crossing[0].v != 20 { return 8; } 42 }"
+    42;
+  expect_run "slabob r9n slice array of refs holder exit42"
+    "@rattle_compat; \
+     struct Mesh { v: i32, faces: Vec<i32> } \
+     impl Mesh { fn score(&self) -> i32 { \
+       self.v + self.faces.len() as i32 } } \
+     struct Holder { items: Vec<&Mesh> } \
+     fn take_slice(parts: &[&Mesh]) -> i32 { \
+       let mut s = 0; \
+       for m in parts { s += m.score(); } s } \
+     fn main() -> i32 { \
+       let mut a = Mesh { v: 10, faces: Vec::new() }; \
+       a.faces.push(1); a.faces.push(2); \
+       let b = Mesh { v: 20, faces: Vec::new() }; \
+       let mut all: Vec<&Mesh> = Vec::new(); \
+       all.push(&a); all.push(&b); \
+       if take_slice(&all) != 32 { return 1; } \
+       if take_slice(&[&a]) != 12 { return 2; } \
+       let h = Holder { items: all.clone() }; \
+       if h.items.len() != 2 || h.items[1].v != 20 { return 3; } \
+       if all.iter().all(|m| m.v > 0) { } else { return 4; } \
+       match all.iter().position(|m| m.v == 20) { \
+         Some(i) => if i != 1 { return 5; }, None => return 6 } \
+       match all.first() { \
+         Some(m) => if m.v != 10 { return 7; }, None => return 8 } \
+       match all.get(1) { \
+         Some(m) => if m.v != 20 { return 9; }, None => return 10 } \
+       let lit: Vec<&Mesh> = vec![&a, &b]; \
+       if lit.len() != 2 || lit[0].v != 10 { return 11; } \
+       all.clear(); \
+       if !all.is_empty() { return 12; } \
+       all.push(&b); all.insert(0, &a); \
+       if all.len() != 2 || all[0].v != 10 { return 13; } 42 }"
+    42;
+  expect_run "slabob r9n vec ref collect return nested exit42"
+    "@rattle_compat; struct Mesh { v: i32 } \
+     fn collect_refs(src: &Vec<Mesh>) -> Vec<&Mesh> { \
+       let mut out: Vec<&Mesh> = Vec::new(); \
+       for m in src { out.push(m); } out } \
+     fn main() -> i32 { \
+       let mut src: Vec<Mesh> = Vec::new(); \
+       src.push(Mesh { v: 10 }); src.push(Mesh { v: 20 }); \
+       let (mut known, mut reports): (Vec<&Mesh>, Vec<i32>) = \
+         (Vec::new(), Vec::new()); \
+       for m in &src { known.push(m); reports.push(m.v); } \
+       if known.len() != 2 || known[0].v != 10 || reports[1] != 20 \
+         { return 1; } \
+       let all = collect_refs(&src); \
+       if all[0].v + all[1].v != 30 { return 2; } \
+       let a = Mesh { v: 12 }; \
+       known[0] = &a; \
+       if known[0].v != 12 { return 3; } \
+       let ra = &a; \
+       if known.contains(&ra) { } else { return 4; } \
+       let mut nested: Vec<Vec<&Mesh>> = Vec::new(); \
+       nested.push(all.clone()); \
+       if nested[0][1].v != 20 { return 6; } \
+       let mut grouped: Vec<(&str, usize)> = Vec::new(); \
+       grouped.push((\"aa\", 3)); grouped.push((\"bb\", 4)); \
+       let mut s = 0; \
+       for (g, n) in &grouped { s += g.len() + n; } \
+       if s != 11 { return 7; } \
+       let mut sum = 0; \
+       for m in known { sum += m.v; } \
+       if sum != 32 { return 8; } 42 }"
+    42;
+  expect_sla_error "slabob r9n vec ref value push loud"
+    "@rattle_compat; struct Mesh { v: i32 } \
+     fn main() -> i32 { \
+       let a = Mesh { v: 10 }; \
+       let mut all: Vec<&Mesh> = Vec::new(); \
+       all.push(a); all[0].v }"
+    "push argument has type Mesh, expected &Mesh";
+  expect_sla_error "slabob r9n vec mut ref store frozen"
+    "@rattle_compat; fn main() -> i32 { \
+       let x = 1; let v: Vec<&mut i32> = Vec::new(); \
+       v.push(&mut x); return *v[0]; }"
+    "Vec of references"
 
 
 

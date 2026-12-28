@@ -5680,14 +5680,23 @@ and parse_for st =
         | Method_call (inner, "enumerate", []) -> (true, inner)
         | _ -> (false, lo)
       in
-      let rec unwrap mut_elem e =
+      (* slabob r9n: track whether the binder is a borrow
+         ([for m in &coll] / [coll.iter()]) or owned
+         ([for m in coll] / [into_iter()]): a borrowed
+         binder binds [&elem] so it aliases the element
+         (pushing it into a [Vec<&T>] stores the element
+         address, not a per-iteration copy home). *)
+      let rec unwrap mut_elem borrowed e =
         match e.edesc with
-        | Ref inner -> unwrap mut_elem inner
-        | Ref_mut inner -> unwrap true inner
-        | Method_call (recv, ("iter" | "into_iter"), []) ->
-            unwrap mut_elem recv
-        | Method_call (recv, "iter_mut", []) -> unwrap true recv
-        | _ -> (mut_elem, e)
+        | Ref inner -> unwrap mut_elem true inner
+        | Ref_mut inner -> unwrap true true inner
+        | Method_call (recv, "iter", []) ->
+            unwrap mut_elem true recv
+        | Method_call (recv, "into_iter", []) ->
+            unwrap mut_elem borrowed recv
+        | Method_call (recv, "iter_mut", []) ->
+            unwrap true true recv
+        | _ -> (mut_elem, borrowed, e)
       in
       (* slabob r8a: [for v in coll.iter().rev()] indexes
          from the end; the binder is [&elem] as written *)
@@ -5746,17 +5755,22 @@ and parse_for st =
         match lo.edesc with
         | Method_call (inner, "zip", [ other ]) when not enumerate ->
             let arm e =
-              let (m, c) = unwrap false e in
-              (m || spine_mut e, c)
+              let (m, b, c) = unwrap false false e in
+              (m || spine_mut e, b, c)
             in
             Some (arm inner, arm other)
         | _ -> None
       in
-      let (mut_elem, coll) =
+      let (mut_elem, borrowed_elem, coll) =
         match zip with
-        | Some ((m, c), _) -> (m, c)
-        | None when is_adaptor_chain lo -> (spine_mut lo, lo)
-        | None -> unwrap false lo
+        (* Zip arms keep copy binders: both arms may borrow
+           the same collection ([r.iter().zip(r.iter())]),
+           which the borrow checker reads as overlapping
+           [&elem] lets. *)
+        | Some ((m, _b, c), _) -> (m, false, c)
+        | None when is_adaptor_chain lo ->
+            (spine_mut lo, not (spine_mut lo), lo)
+        | None -> unwrap false false lo
       in
       if mut_elem && zip = None && spine_materialises lo then
         Sla_error.warn sp
@@ -5776,12 +5790,12 @@ and parse_for st =
               { edesc = Ident cname; espan = sp } )
       in
       let (pre, coll_expr) = bind_coll "" coll in
-      let (pre2, coll2_expr, mut2) =
+      let (pre2, coll2_expr, mut2, _borrowed2) =
         match zip with
-        | Some (_, (m2, c2)) ->
+        | Some (_, (m2, b2, c2)) ->
             let (p2, e2) = bind_coll "2" c2 in
-            (p2, Some e2, m2)
-        | None -> ([], None, false)
+            (p2, Some e2, m2, b2)
+        | None -> ([], None, false, false)
       in
       let pre = pre @ pre2 in
       let elem_expr =
@@ -5808,7 +5822,7 @@ and parse_for st =
       in
       let elem_value =
         if mut_elem then { edesc = Ref_mut elem_expr; espan = sp }
-        else if rev_iter then
+        else if rev_iter || borrowed_elem then
           { edesc = Ref elem_expr; espan = sp }
         else elem_expr
       in
