@@ -63,3 +63,31 @@
 
 bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；AO-AV 忽略；
 --run-file 禁用；本件 docs-only，epoch 不升。
+
+## 01:00 整点预检 checkpoint（2026-12-29 01:0x CST，muse104506，未构建）
+
+- epoch70 现核：远端 ls-remote xiaomao-sla=d7e536a7（本清单落盘
+  提交，父 67ea8927）、bear-ocaml-asm=893034d；d7e536a7 树内
+  `lib/compiler_version.ml` cache_epoch=70，67ea8927 为其祖先，
+  bear 合并已含在内，无待合并前置。本地冷38树 b86db8ac 与
+  d7e536a7 树内容零差异。
+- 第一条命令预检 `tools/cold38/cold38-exec.sh preflight`：脚本
+  在盘、bash -n OK，preflight 判读 gate4GB 阈值 4194304kB 并
+  打印 ocaml/dune 版本，WAIT 时 gate 子命令直接 PREFLIGHT
+  FAIL 退出不构建——与清单判读一致。本轮 MemAvailable 约
+  95MB，未实跑 preflight 触发构建路径（只读预检），ocaml
+  4.14.1 / dune 3.14.0 现核就绪。
+- 第二条远端头复核命令预检：本轮实跑 ls-remote 两头成功
+  （上），命令形态可用；开建时若 xiaomao-sla 越过 d7e536a7
+  按清单改基线。
+- 第三条基线构建预检：`bin/main.ml` 与 `dune-project` 在盘，
+  `dune build bin/main.exe` 目标形态成立，未实跑（内存门）。
+- 第四条同臂自证预检：cold38-exec.sh gate 子命令接受
+  38a|38b|38c|38e + baseline/candidate 双 exe，缺参/不可执行
+  即 exit 2，先 preflight 再 self-check/self-test 后才跑
+  12 轮 tier；38c 三档 env（SA_SLOT_SHARE/SA_NO_REGALLOC/
+  SA_COMDAT_HELPERS）md5-only 形态在脚本内未退化。
+- 结论：第一批命令逐条形态全部预检通过，唯一拦路是内存门
+  （约 95MB << 4GB）；内存达 4GB 照清单 0→5 顺序开建，
+  任一红停在该步。bob 零改动、SA 未动、&mut 返回冻结、
+  SAB 未动；本节 docs-only，epoch 不升。
