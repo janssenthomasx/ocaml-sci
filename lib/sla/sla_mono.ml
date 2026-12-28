@@ -3399,11 +3399,71 @@ and unify ctx span fname subst_ref pat aty (a : expr) =
       check_compat ctx span fname resolved aty a
 
 and check_compat ctx span fname bound aty (_a : expr) =
-  let _ = ctx in
   if bound = aty then ()
   else
+    (* slabob r9: a generated tuple/pair struct whose fields
+       differ only by integer (or float) width is the same
+       value under the expected type: an unannotated
+       [let mut pi = 0] infers [i32], so [(pi, pivot, base,
+       &path)] infers [__SlaTuple4_i32_...] where the
+       receiver already bound [T] to the [usize]-first tuple
+       (bob export.rt movers.put).  A bare integer argument
+       already coerces Prim-to-Prim in this check; the tuple case
+       must agree, because the argument rewrite converts the
+       literal field by field against the expected tuple
+       struct and lowering coerces each Prim field store.
+       Non-numeric field mismatches stay loud. *)
+    let is_tuple_name n =
+      String.length n > 9
+      && (String.sub n 0 9 = "__SlaPair"
+          || String.sub n 0 9 = "__SlaTupl")
+    in
+    let is_float_prim = function
+      | Sa_types.F32 | Sa_types.F64 -> true
+      | _ -> false
+    in
+    let rec field_compat b a =
+      match (b, a) with
+      | Prim x, Prim y ->
+          if
+            x = y
+            || (slabob_is_integer_prim x
+                && slabob_is_integer_prim y)
+            || (is_float_prim x && is_float_prim y)
+          then ()
+          else
+            err span
+              (Printf.sprintf
+                 "argument to generic function '%s' has type \
+                  %s, expected %s"
+                 fname (ty_name_of aty) (ty_name_of bound))
+      | _ -> check_compat ctx span fname b a _a
+    in
+    let tuple_compat b a =
+      match (struct_fields_of ctx b, struct_fields_of ctx a) with
+      | Some bf, Some af
+        when List.length bf = List.length af ->
+          List.iter2
+            (fun (_, bt) (_, at) -> field_compat bt at)
+            bf af;
+          true
+      | _ -> false
+    in
     match (bound, aty) with
     | Prim _, Prim _ -> ()
+    | Struct_ty b, Struct_ty a
+      when is_tuple_name b && is_tuple_name a
+           && tuple_compat b a ->
+        ()
+    | Ref_ty (Struct_ty b), (Ref_ty (Struct_ty a)
+      | Mut_ref_ty (Struct_ty a))
+      when is_tuple_name b && is_tuple_name a
+           && tuple_compat b a ->
+        ()
+    | Mut_ref_ty (Struct_ty b), Mut_ref_ty (Struct_ty a)
+      when is_tuple_name b && is_tuple_name a
+           && tuple_compat b a ->
+        ()
     | Struct_ty n, Array_ty _
       when String.length n > 9
            && (String.sub n 0 9 = "__SlaPair"

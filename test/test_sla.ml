@@ -10999,6 +10999,41 @@ let test_slabob_rattle () =
        let a: u128 = 1u128; let b: u128 = 0u128; \
        return (a / b) as i32; }"
     101;
+  (* slabob r9: an unannotated integer binding infers [i32];
+     a tuple literal carrying it where the receiver already
+     bound the element type to a [usize]-first tuple coerces
+     field by field against the expected tuple struct (bob
+     export.rt [movers.put((pi, pivot, base_p, &t.path))]),
+     instead of rejecting [__SlaTuple4_i32_...] against
+     [__SlaTuple4_u64_...].  A genuinely wrong tuple field
+     stays loud. *)
+  expect_run "slabob r9 tuple int field expected coercion exit42"
+    "@rattle_compat; \
+     pub trait Put<T> { fn put(&mut self, x: T); } \
+     impl<T> Put<T> for Vec<T> { \
+       fn put(&mut self, x: T) { self.push(x); } } \
+     struct V3 { x: f64 } struct Moved { q: i32 } \
+     type Mover = (usize, V3, V3, Vec<Moved>); \
+     fn main() -> i32 { \
+       let mut movers: Vec<Mover> = Vec::new(); \
+       let mut pi = 40; \
+       let pivot = V3 { x: 1.0 }; \
+       let base = V3 { x: 2.0 }; \
+       let path: Vec<Moved> = Vec::new(); \
+       movers.put((pi, pivot, base, path)); \
+       pi = pi + 1; \
+       return if movers.len() == 1 && movers[0].0 == 40 \
+         && pi == 41 { 42 } else { 1 }; }"
+    42;
+  expect_sla_error "slabob r9 tuple wrong field rejected"
+    "@rattle_compat; \
+     pub trait Put<T> { fn put(&mut self, x: T); } \
+     impl<T> Put<T> for Vec<T> { \
+       fn put(&mut self, x: T) { self.push(x); } } \
+     fn main() -> i32 { \
+       let mut v: Vec<(usize, i32, i32)> = Vec::new(); \
+       v.put((true, 1, 2)); return 0; }"
+    "argument to generic function";
   let warns_of src =
     ignore (Sla_frontend.compile_to_sa src);
     List.map snd (Sla_error.warnings ())
