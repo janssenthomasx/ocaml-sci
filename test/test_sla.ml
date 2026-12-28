@@ -4866,9 +4866,11 @@ let test_s4d () =
      if a.eq(c) { return 5; }; \
      if a.hash() == c.hash() { return 6; }; return 7; }"
     7;
-  expect_sla_error "s4d derive Ord rejected loudly"
-    "@derive(Ord) struct C { n: i32 } fn main() -> i32 { return 0; }"
-    "derived ordering (ord/PartialOrd) is";
+  expect_run "z1 derive Ord native struct ordering"
+    "@derive(Ord) struct C { n: i32 } \
+     fn main() -> i32 { let a = C { n: 1 }; let b = C { n: 2 }; \
+     if a < b && b > a && a <= a && a >= a { return 42; } return 1; }"
+    42;
   expect_sla_error "s4d derive Copy Vec field rejected loudly"
     "@derive(Copy) struct C { xs: Vec<i32> } \
      fn main() -> i32 { return 0; }"
@@ -6796,6 +6798,142 @@ let test_bm_demos () =
 (* BQ demos: array/slice iterator chains, string len and
    array as_ptr (next frontend-reject classes after BM:
    array methods, slice iter, ptr len). *)
+
+(* Z1 (2026-12-28, user order: every original Zig feature):
+   supertrait inheritance + method resolution, derive
+   Ord/PartialOrd completion, union types.  Shapes mirror
+   the referee rosetta 110_trait_super_vtable,
+   113_union_ffi_types, 160_manually_drop_union and
+   syntax_sugar/spaceship_cmp demos. *)
+let test_z1 () =
+  expect_run "z1 supertrait static and bound dispatch exit42"
+    "trait A { fn a(&self) -> i32; } \
+     trait B: A { fn b(&self) -> i32; } \
+     trait C: B { fn c(&self) -> i32; } \
+     struct Item { value: i32 } \
+     impl A for Item { fn a(&self) -> i32 { self.value } } \
+     impl B for Item { fn b(&self) -> i32 { self.value + 1 } } \
+     impl C for Item { fn c(&self) -> i32 { self.value + 2 } } \
+     fn total<T: C>(x: T) -> i32 { return x.a() + x.b() + x.c(); } \
+     fn main() -> i32 { let item = Item { value: 13 }; \
+     return total(item); }"
+    42;
+  expect_run "z1 supertrait dyn dispatch and upcast exit42"
+    "trait A { fn a(&self) -> i32; } \
+     trait B: A { fn b(&self) -> i32; } \
+     struct Item { value: i32 } \
+     impl A for Item { fn a(&self) -> i32 { self.value } } \
+     impl B for Item { fn b(&self) -> i32 { self.value + 1 } } \
+     fn main() -> i32 { \
+       let obj: Rc<dyn B> = Rc::new(Item { value: 20 }); \
+       let borrowed: &dyn B = &*obj; \
+       let up: &dyn A = borrowed; \
+       return borrowed.a() + borrowed.b() + up.a() - 19; }"
+    42;
+  expect_sla_error "z1 supertrait missing super impl rejected"
+    "trait A { fn a(&self) -> i32; } \
+     trait B: A { fn b(&self) -> i32; } \
+     struct Item { value: i32 } \
+     impl B for Item { fn b(&self) -> i32 { self.value } } \
+     fn main() -> i32 { return 0; }"
+    "requires 'impl A for Item' (supertrait of 'B')";
+  expect_sla_error "z1 supertrait unknown rejected"
+    "trait B: Nope { fn b(&self) -> i32; } \
+     fn main() -> i32 { return 0; }"
+    "supertrait 'Nope' of trait 'B' is not declared";
+  expect_sla_error "z1 supertrait cycle rejected"
+    "trait A: B { fn a(&self) -> i32; } \
+     trait B: A { fn b(&self) -> i32; } \
+     fn main() -> i32 { return 0; }"
+    "supertrait cycle";
+  expect_sla_error "z1 trait impl missing method rejected"
+    "trait A { fn a(&self) -> i32; } \
+     struct Item { value: i32 } \
+     impl A for Item { } \
+     fn main() -> i32 { return 0; }"
+    "missing required method 'a'";
+  expect_run "z1 derive ord native lexicographic exit42"
+    "@derive(ord) struct K { g: i64, o: i64 } \
+     fn main() -> i32 { let a = K { g: 1, o: 20 }; \
+     let b = K { g: 2, o: 0 }; let c = K { g: 1, o: 20 }; \
+     if a < b && b > a && a <= c && a >= c && !(a > c) \
+     { return 42; } return 1; }"
+    42;
+  expect_run "z1 derive PartialOrd string field exit42"
+    "@derive(PartialEq, PartialOrd) \
+     struct S { name: string, n: i32 } \
+     fn main() -> i32 { let a = S { name: \"abc\", n: 9 }; \
+     let b = S { name: \"abd\", n: 0 }; \
+     if a < b && !(b < a) { return 42; } return 1; }"
+    42;
+  expect_run "z1 derive PartialOrd enum payload exit42"
+    "@derive(PartialEq, PartialOrd) \
+     enum E { A(i32), B(i32), C { x: i32 } } \
+     fn main() -> i32 { let a = E::A(9); let b = E::B(0); \
+     let c = E::B(1); let d = E::C { x: -5 }; \
+     if a < b && b < c && c < d && d > a && b <= b \
+     { return 42; } return 1; }"
+    42;
+  expect_run "z1 spaceship cmp Ordering exit42"
+    "@import \"sla_std/cmp.sla\" \
+     @derive(ord) struct SortKey { group: i64, order: i64 } \
+     fn main() -> i32 { \
+       let earlier = SortKey { group: 1, order: 20 }; \
+       let later = SortKey { group: 2, order: 0 }; \
+       let same = SortKey { group: 1, order: 20 }; \
+       if !(earlier <=> later).is_lt() { return 1; }; \
+       if ordering_value(earlier <=> later) != -1 { return 2; }; \
+       if !(earlier <=> same).is_eq() { return 3; }; \
+       if !(9 <=> 4).is_gt() { return 4; }; \
+       if !((9 <=> 4).reverse().is_lt()) { return 5; }; \
+       return 42; }"
+    42;
+  expect_run "z1 union overlap read write copy exit42"
+    "union Payload { i: i32, b: u8, w: u64 } \
+     fn main() -> i32 { \
+       let p = Payload { i: 4660 }; \
+       let lo = unsafe { p.b }; \
+       let mut q = Payload { b: 7 }; \
+       unsafe { q.i = 35; }; \
+       let r = p; \
+       if lo != 52 { return 1; }; \
+       if unsafe { r.i } != 4660 { return 2; }; \
+       return unsafe { q.i } + 7; }"
+    42;
+  expect_run "z1 union ManuallyDrop exit42"
+    "union Slot { a: ManuallyDrop<i32>, b: ManuallyDrop<i32> } \
+     fn main() -> i32 { \
+       let slot = Slot { a: ManuallyDrop::new(11) }; \
+       return unsafe { ManuallyDrop::into_inner(slot.a) } + 31; }"
+    42;
+  expect_run "z1 union generic nested vec exit42"
+    "union Cell<T> { v: T, w: u64 } \
+     union Payload { i: i32, b: u8 } \
+     struct Holder { p: Payload, n: i32 } \
+     fn get(c: Cell<i32>) -> i32 { return unsafe { c.v }; } \
+     fn main() -> i32 { \
+       let c = Cell<i32> { v: 40 }; \
+       let h = Holder { p: Payload { i: 1 }, n: 1 }; \
+       return get(c) + unsafe { h.p.i } + h.n; }"
+    42;
+  expect_sla_error "z1 union field access needs unsafe"
+    "union Payload { i: i32, b: u8 } \
+     fn main() -> i32 { let p = Payload { i: 36 }; return p.i; }"
+    "union field access requires an unsafe block";
+  expect_sla_error "z1 union literal exactly one field"
+    "union Payload { i: i32, b: u8 } \
+     fn main() -> i32 { let p = Payload { i: 36, b: 1 }; \
+     return 0; }"
+    "Union literal must initialize exactly one field: Payload";
+  expect_sla_error "z1 union owning field rejected"
+    "union Payload { s: string, i: i32 } \
+     fn main() -> i32 { return 0; }"
+    "owning type outside the sla union subset";
+  expect_sla_error "z1 union derive Eq rejected"
+    "@derive(Eq) union Payload { i: i32, b: u8 } \
+     fn main() -> i32 { return 0; }"
+    "unions derive only Clone/Copy"
+
 let test_bq_demos () =
   expect_run "bq array iter sum"
     "fn main() -> i32 { let values: [i32; 4] = [1, 2, 3, 4]; \
@@ -8712,9 +8850,11 @@ let test_face5_macro_attr () =
        if one.value + two.left + two.right != 17 { return 1; }; \
        return 7; }"
     7;
-  expect_sla_error "face5 derive ord rejected loudly not annotated"
-    "@derive(ord) struct C { n: i32 } fn main() -> i32 { return 0; }"
-    "derived ordering (ord/PartialOrd) is";
+  expect_run "z1 face5 derive ord native not annotated"
+    "@derive(ord) struct C { n: i32 } \
+     fn main() -> i32 { let a = C { n: 3 }; let b = C { n: 3 }; \
+     if a <= b && a >= b && !(a < b) { return 42; } return 1; }"
+    42;
   expect_sla_error "face5 derive duplicate after canonicalisation"
     "@derive(eq, EQ) struct C { n: i32 } \
      fn main() -> i32 { return 0; }"
@@ -9311,10 +9451,11 @@ let test_slabob_rattle () =
      if nan < one { return 2; }; if nan >= one { return 3; }; \
      return 42; }"
     42;
-  expect_sla_error "slabob derive PartialOrd enum rejected loudly"
+  expect_run "z1 slabob derive PartialOrd enum variant order exit42"
     "@rattle_compat; #[derive(PartialOrd)] enum E { A, B } \
-     fn main() -> i32 { return 0; }"
-    "derived ordering for enums is not in the sla derive subset";
+     fn main() -> i32 { let a = E::A; let b = E::B; \
+     if a < b && b > a && a <= a { return 42; } return 1; }"
+    42;
   expect_run "slabob generic trait concrete impl exit42"
     "pub trait Get<T> { fn get(&self, i: usize) -> T; } \
      struct Bag { xs: [i32; 3] } \
@@ -11693,6 +11834,12 @@ let () =
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
         !passed !failed 0;
       if !failed > 0 then exit 1
+  | _ :: "--only-z1" :: _ ->
+      (* subset run for the Z1 line; full suite is GHA *)
+      test_z1 ();
+      Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
+        !passed !failed 0;
+      if !failed > 0 then exit 1
   | _ :: "--only-slabob" :: _ ->
       (* subset run for slabob rounds; the full suite is GHA *)
       test_slabob_rattle ();
@@ -11743,5 +11890,6 @@ let () =
       test_face6_stdlib ();
       test_face4_go_chan ();
       test_slabob_rattle ();
+      test_z1 ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1

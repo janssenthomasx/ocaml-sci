@@ -588,6 +588,12 @@ type struct_decl = {
          only travel behind a raw pointer ([*S] / [ptr], the
          FFI handle shape); by-value use, construction and
          field access are loud errors in monomorphization. *)
+  sunion : bool;
+      (* [union U { f: T, g: U }] (Z1, referee is_union):
+         every field sits at offset 0, size is the largest
+         field, a literal initializes exactly one field,
+         field access requires [unsafe], and the value is
+         never dropped field-wise. *)
   sspan : Sla_error.span;
 }
 

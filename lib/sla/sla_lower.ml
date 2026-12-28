@@ -75,6 +75,10 @@ let zero_text = function Sa_types.F64 -> "0.0" | _ -> "0"
 type struct_layout = {
   sl_fields : (string * ty * int) list;
   sl_size : int;
+  sl_union : bool;
+      (* Z1 union layout: every field offset is 0 and
+         [sl_size] is the largest field (referee
+         structAbiSize/structFieldLayout is_union arms) *)
 }
 
 type enum_layout = {
@@ -1677,15 +1681,74 @@ let build_layouts (prog : program) :
          | None -> err span ("struct '" ^ (name) ^ "' is not declared")
          | Some sd ->
              let visiting = name :: visiting in
+             (* Z1 union field restriction: a union is never
+                dropped field-wise and reads copy the active
+                arm out, so an owning field (String/Vec/Box/
+                Rc/map/slice/ref) would leak or alias.  Only
+                plain-data fields are modelled; anything else
+                is a loud rejection naming the field (wrap
+                scalars in ManuallyDrop<T>, which is
+                transparent here, as the referee corpus does). *)
+             let rec union_field_ok seen ty =
+               match ty with
+               | Prim (Sa_types.Void | Sa_types.Blob_handle
+                      | Sa_types.V128 | Sa_types.Ptr) -> false
+               | Prim _ | Raw_ptr -> true
+               | Array_ty (elem, _) -> union_field_ok seen elem
+               | Struct_ty n -> (
+                   if List.mem n seen then false
+                   else
+                     match Hashtbl.find_opt sdecls n with
+                     | Some inner ->
+                         List.for_all
+                           (fun (_, fty) ->
+                              union_field_ok (n :: seen) fty)
+                           inner.sfields
+                     | None -> false)
+               | Enum_ty n -> (
+                   if List.mem n seen then false
+                   else
+                     match Hashtbl.find_opt edecls n with
+                     | Some ed ->
+                         List.for_all
+                           (fun (v : enum_variant) ->
+                              List.for_all
+                                (fun (_, fty) ->
+                                   union_field_ok (n :: seen) fty)
+                                v.vfields)
+                           ed.evariants
+                     | None -> false)
+               | _ -> false
+             in
+             if sd.sunion then
+               List.iter
+                 (fun (fname, fty) ->
+                    if not (union_field_ok [ name ] fty) then
+                      err sd.sspan
+                        (Printf.sprintf
+                           "union '%s' field '%s' has an owning \
+                            type outside the sla union subset \
+                            (plain-data fields only: numeric/\
+                            bool/raw-ptr/array/plain struct or \
+                            enum; String/Vec/Box/Rc/map/slice \
+                            fields would leak or alias because \
+                            a union is never dropped field-wise)"
+                           name fname))
+                 sd.sfields;
              let off = ref 0 in
              let laid =
                List.map
                  (fun (fname, fty) ->
                     let (size, align) = size_align visiting sd.sspan fty in
-                    off := align_up !off align;
-                    let o = !off in
-                    off := !off + size;
-                    (fname, fty, o))
+                    if sd.sunion then begin
+                      off := max !off size;
+                      (fname, fty, 0)
+                    end else begin
+                      off := align_up !off align;
+                      let o = !off in
+                      off := !off + size;
+                      (fname, fty, o)
+                    end)
                  sd.sfields
              in
              if !off > max_aggregate_size then
@@ -1694,7 +1757,11 @@ let build_layouts (prog : program) :
                     "struct '%s' layout is %d bytes, over the sla \
                      unit 7 cap of %d"
                     name !off max_aggregate_size);
-             let sl = { sl_fields = laid; sl_size = !off } in
+             let sl =
+               { sl_fields = laid;
+                 sl_size = (if sd.sunion then max !off 1 else !off);
+                 sl_union = sd.sunion }
+             in
              Hashtbl.add structs name sl;
              sl)
   and compute_enum visiting span name =
@@ -2447,17 +2514,32 @@ let rec eval_const_value ctx (ty : ty) (e : expr) : const_value =
           let field_exprs =
             match e.edesc with
             | Struct_lit (_, fields, None) ->
-                List.map
-                  (fun (fname, fty, _) ->
-                     match List.assoc_opt fname fields with
-                     | Some fe -> (fname, fty, fe)
-                     | None ->
-                         err e.espan
-                           (Printf.sprintf
-                              "const struct literal is missing \
-                               field '%s'"
-                              fname))
-                  layout.sl_fields
+                if layout.sl_union then begin
+                  (* Z1 const union: exactly one arm *)
+                  if List.length fields <> 1 then
+                    err e.espan
+                      (Printf.sprintf
+                         "Union literal must initialize \
+                          exactly one field: %s"
+                         name);
+                  List.filter_map
+                    (fun (fname, fty, _) ->
+                       match List.assoc_opt fname fields with
+                       | Some fe -> Some (fname, fty, fe)
+                       | None -> None)
+                    layout.sl_fields
+                end else
+                  List.map
+                    (fun (fname, fty, _) ->
+                       match List.assoc_opt fname fields with
+                       | Some fe -> (fname, fty, fe)
+                       | None ->
+                           err e.espan
+                             (Printf.sprintf
+                                "const struct literal is missing \
+                                 field '%s'"
+                                fname))
+                    layout.sl_fields
             | Array_lit els ->
                 if List.length els <> List.length layout.sl_fields
                 then
@@ -2786,9 +2868,10 @@ let rec store_const_at ctx span home off (cv : const_value) =
                    | Some fv ->
                        store_const_at ctx span home (off + foff) fv
                    | None ->
-                       err span
-                         ("internal: struct const missing field "
-                          ^ fname))
+                       if not layout.sl_union then
+                         err span
+                           ("internal: struct const missing field "
+                            ^ fname))
                 layout.sl_fields
           | None -> err span "internal: struct const without layout")
       | _ -> err span "internal: struct const without struct type")
@@ -4768,10 +4851,19 @@ and static_ty ctx env (e : expr) : ty option =
            Some (Struct_ty tname)
        | _, "new" when atomic_prim_of_name tname <> None ->
            Some (Struct_ty tname)
-       | "Ordering", _ -> Some (Prim Sa_types.U64)
+       | "Ordering",
+         ("Relaxed" | "Acquire" | "Release" | "AcqRel" | "SeqCst") ->
+           (* Z1: only the atomic spellings are the dummy u64
+              tag; [Ordering::less()] etc. are the cmp.sla
+              struct's associated functions. *)
+           Some (Prim Sa_types.U64)
        | ("u128" | "i128"), ("MAX" | "MIN" | "from_le_bytes" | "from_be_bytes") ->
            Some (Struct_ty tname)
        | "MaybeNan", "new" -> (
+           match args with
+           | [ a ] -> static_ty ctx env a
+           | _ -> None)
+       | "ManuallyDrop", ("new" | "into_inner") -> (
            match args with
            | [ a ] -> static_ty ctx env a
            | _ -> None)
@@ -7377,7 +7469,9 @@ and has_releasable_interior ctx ty =
         if List.mem name seen then true
         else
           let sl = struct_layout ctx Sla_error.dummy_span name in
-          List.exists
+          (* Z1: a union is never dropped field-wise *)
+          (not sl.sl_union)
+          && List.exists
                (fun (_, fty, _) -> go (name :: seen) fty)
                sl.sl_fields
     | Enum_ty name ->
@@ -13056,6 +13150,8 @@ and lower_vec_value ctx env ?expected (e : expr) : string * ty =
       (match bty with
        | Struct_ty sname ->
            let sl = struct_layout ctx e.espan sname in
+           if sl.sl_union then
+             require_unsafe ctx e.espan "union field assignment";
            (match
               List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields
             with
@@ -16634,7 +16730,11 @@ and deep_fixup ctx span dst src ty =
   match ty with
   | Struct_ty name ->
       let sl = struct_layout ctx span name in
-      if needs_fixup sl.sl_fields then fixup_fields sl.sl_fields
+      (* Z1: union copy is the plain byte copy already
+         landed (plain-data fields only); fixing up every
+         overlapping arm would double-process offset 0 *)
+      if (not sl.sl_union) && needs_fixup sl.sl_fields then
+        fixup_fields sl.sl_fields
   | Enum_ty name ->
       let el = enum_layout ctx span name in
       let active =
@@ -17127,6 +17227,24 @@ and store_value_at ctx env span home off fty (value : expr) =
 
 and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
   let sl = struct_layout ctx e.espan name in
+  (* Z1 union literal: exactly one field, no ..base update
+     (referee type_checker is_union arm).  The rest of the
+     home is whatever the allocator left; only the written
+     arm may be read back (inside unsafe), exactly as in
+     the referee. *)
+  if sl.sl_union then begin
+    if update <> None then
+      err e.espan
+        (Printf.sprintf
+           "union literal for '%s' does not take a ..base \
+            update (initialize exactly one field)"
+           name);
+    if List.length fields <> 1 then
+      err e.espan
+        (Printf.sprintf
+           "Union literal must initialize exactly one field: %s"
+           name)
+  end;
   let home = aggregate_alloc ctx sl.sl_size in
   let update_base_home =
     match update with
@@ -17235,7 +17353,7 @@ and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
              "by the struct literal field fill")
     fields;
   (match update with
-   | None ->
+   | None when not sl.sl_union ->
        List.iter
          (fun (fname, _, _) ->
             if not (List.mem fname !seen) then
@@ -17246,7 +17364,7 @@ and lower_struct_lit ctx env (e : expr) name fields update : operand * ty =
                     form)"
                    name fname))
          sl.sl_fields
-   | Some _ -> ());
+   | _ -> ());
   (* Heap temp batch: fresh update base copied+retained
      into the new home; release the base temporary. *)
   (match update_base_home with
@@ -17305,6 +17423,8 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
            fname)
   | Some (Struct_ty sname) ->
       let sl = struct_layout ctx e.espan sname in
+      if sl.sl_union then
+        require_unsafe ctx e.espan "union field access";
       (match List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields with
        | None ->
            err e.espan
@@ -17417,6 +17537,8 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
          base+16, Box payload inline at the block base; a
          [&Box] value is the slot holding the base). *)
       let sl = struct_layout ctx e.espan sname in
+      if sl.sl_union then
+        require_unsafe ctx e.espan "union field access";
       (match List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields with
        | None ->
            err e.espan
@@ -22937,7 +23059,10 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
       emit ctx
         ("store " ^ home ^ "+0, " ^ operand_text opnd ^ " as u64");
       (Reg home, Struct_ty tname)
-  | "Ordering", variant, [] ->
+  | "Ordering", variant, []
+    when List.mem variant
+           [ "Relaxed"; "Acquire"; "Release"; "AcqRel"; "SeqCst" ]
+         && not (Hashtbl.mem ctx.methods ("Ordering", variant)) ->
       if variant <> "Relaxed" then
         Sla_error.warn e.espan
           (Printf.sprintf
@@ -22992,6 +23117,9 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
       in
       make_u128 ctx uname lo hi
   | "MaybeNan", "new", [ a ] ->
+      lower_expr ctx env ~expected a
+  | "ManuallyDrop", ("new" | "into_inner"), [ a ] ->
+      (* Z1 transparent ManuallyDrop (see parser) *)
       lower_expr ctx env ~expected a
   | "f64", "from_bits", [ a ] ->
       let (opnd, _ty) =
@@ -26696,7 +26824,7 @@ and simd_ensure_layout ctx span name elem lanes =
         { sl_fields =
             List.init lanes (fun i ->
                 ("l" ^ string_of_int i, Prim elem, i * stride));
-          sl_size = lanes * stride }
+          sl_size = lanes * stride; sl_union = false }
 
 and simd_load_lanes ctx env (e : expr) name elem lanes =
   simd_ensure_layout ctx e.espan name elem lanes;

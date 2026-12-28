@@ -998,7 +998,25 @@ and parse_ty_primary ?(sugar_ok = true) st =
       then
         (* slabob r8a: modelled std time/num value types. *)
         Struct_ty ("__Sla" ^ name)
-      else if name = "MaybeNan"
+      else if name = "ManuallyDrop"
+         && not (Hashtbl.mem st.struct_names name)
+         && not (Hashtbl.mem st.enum_names name)
+      then begin
+        (* Z1: [ManuallyDrop<T>] is transparent in this
+           frontend (referee rosetta 160 union payload):
+           the wrapper has T's layout and
+           [ManuallyDrop::new]/[into_inner] are identities.
+           The one semantic difference is drop: a value
+           that is never taken back out is dropped at scope
+           end here where the referee leaks it -- safe
+           (never a double free), warned as a downgrade. *)
+        expect_sym st Sla_lexer.Less_than "'<' after ManuallyDrop";
+        let elem = parse_ty ~sugar_ok st in
+        expect_gt st "ManuallyDrop element type";
+        Sla_error.warn (span st)
+          "ManuallyDrop<T> is transparent here; a value            never taken back out is dropped instead of            leaked (downgrade)";
+        elem
+      end else if name = "MaybeNan"
          && not (Hashtbl.mem st.struct_names name)
          && not (Hashtbl.mem st.enum_names name)
       then begin
@@ -1806,14 +1824,76 @@ and binop_of st =
 and parse_binary st min_prec =
   let lhs = ref (parse_unary st) in
   let rec loop () =
-    match binop_of st with
-    | Some (op, prec) when prec >= min_prec ->
+    match kind st with
+    | Sla_lexer.Symbol Sla_lexer.Spaceship when 3 >= min_prec ->
+        (* Z1 spaceship ([a <=> b], referee BinaryOp.spaceship
+           at comparison precedence): yields the [Ordering]
+           struct from [sla_std/cmp.sla] ({value: -1|0|1});
+           without that import (or a user [Ordering] of the
+           same shape) the literal is a loud unknown-struct
+           error, as in the referee.  Desugared here to a
+           block that binds each operand once, then compares
+           with [<]/[>] -- numeric, string and
+           [@derive(ord)] struct operands all ride the
+           existing comparison lowering, and a NaN operand
+           compares neither less nor greater, so it yields
+           equal, matching the referee float spaceship. *)
         let sp = span st in
         advance st;
-        let rhs = parse_binary st (prec + 1) in
-        lhs := { edesc = Binary (op, !lhs, rhs); espan = sp };
+        let rhs = parse_binary st 4 in
+        let mk edesc = { edesc; espan = sp } in
+        let ordering v =
+          mk
+            (Struct_lit
+               ( "Ordering",
+                 [ ( "value",
+                     if v < 0 then
+                       mk (Unary (Neg, mk (Int_lit ("1", None))))
+                     else mk (Int_lit (string_of_int v, None)) ) ],
+                 None ))
+        in
+        let cmp op =
+          mk (Binary (op, mk (Ident "__cmp_lhs"), mk (Ident "__cmp_rhs")))
+        in
+        let tail =
+          mk
+            (If_expr
+               ( cmp Lt,
+                 { stmts = []; tail = Some (ordering (-1)) },
+                 Some
+                   { stmts = [];
+                     tail =
+                       Some
+                         (mk
+                            (If_expr
+                               ( cmp Gt,
+                                 { stmts = [];
+                                   tail = Some (ordering 1) },
+                                 Some
+                                   { stmts = [];
+                                     tail = Some (ordering 0) } ))) } ))
+        in
+        lhs :=
+          mk
+            (If_expr
+               ( mk (Bool_lit true),
+                 { stmts =
+                     [ { sdesc = Let ("__cmp_lhs", None, !lhs);
+                         sspan = sp };
+                       { sdesc = Let ("__cmp_rhs", None, rhs);
+                         sspan = sp } ];
+                   tail = Some tail },
+                 None ));
         loop ()
-    | _ -> ()
+    | _ -> (
+        match binop_of st with
+        | Some (op, prec) when prec >= min_prec ->
+            let sp = span st in
+            advance st;
+            let rhs = parse_binary st (prec + 1) in
+            lhs := { edesc = Binary (op, !lhs, rhs); espan = sp };
+            loop ()
+        | _ -> ())
   in
   loop ();
   !lhs
@@ -6003,10 +6083,16 @@ let parse_func ?(fcaps = None) ?(ffails = None) ?(is_pub = false) ?(fno_mangle =
   st.const_locals <- saved_const_locals;
   result
 
-let parse_struct_decl st =
+(* [struct]/[union] aggregate declaration (Z1 union: the
+   referee parseAggregateDecl is_union flag; same field
+   grammar, layout/access rules differ in the lowering). *)
+let parse_aggregate_decl st is_union =
   let sp = span st in
-  expect_kw st "struct";
-  let sname = expect_ident st "a struct name" in
+  expect_kw st (if is_union then "union" else "struct");
+  let sname =
+    expect_ident st
+      (if is_union then "a union name" else "a struct name")
+  in
   let stparams = parse_tparams st in
   match kind st with
   | Sla_lexer.Symbol Sla_lexer.Semicolon ->
@@ -6020,7 +6106,8 @@ let parse_struct_decl st =
       advance st;
       Struct
         { sname; stparams; sfields = [];
-          sopaque = not st.rattle_compat; sspan = sp }
+          sopaque = not st.rattle_compat; sunion = is_union;
+          sspan = sp }
   | Sla_lexer.Symbol Sla_lexer.L_paren ->
       (* slabob P0-B: tuple struct [struct S(pub T, U);]
          (Rattle/Rust form).  Fields are named ["0"], ["1"],
@@ -6054,7 +6141,7 @@ let parse_struct_decl st =
       ignore (accept_sym st Sla_lexer.Semicolon);
       Struct
         { sname; stparams; sfields = List.rev !fields;
-          sopaque = false; sspan = sp }
+          sopaque = false; sunion = is_union; sspan = sp }
   | _ ->
   expect_sym st Sla_lexer.L_brace "'{' after struct name";
   let saved_tparams = st.tparams in
@@ -6077,7 +6164,10 @@ let parse_struct_decl st =
   ignore (accept_sym st Sla_lexer.Semicolon);
   Struct
     { sname; stparams; sfields = List.rev !fields;
-      sopaque = false; sspan = sp }
+      sopaque = false; sunion = is_union; sspan = sp }
+
+let parse_struct_decl st = parse_aggregate_decl st false
+let parse_union_decl st = parse_aggregate_decl st true
 
 let parse_discriminant st =
   (* After [=]: optional minus, decimal digits with [_]
@@ -6836,9 +6926,15 @@ let parse_impl_decl st =
    [ftparams]; the lowering rewrite registers it, validates
    generic trait impls against it, and strips the marker
    before async/mono (dyn dispatch over a generic trait is
-   not modelled).  Supertrait bounds and associated types
-   are consumed; default method bodies are recorded as
-   signatures only and are not inherited. *)
+   not modelled).  Supertrait bounds ([trait B: A + C],
+   Z1) are recorded as [__bt_super_<Super>] marker methods
+   on the trait marker impl: Sla_async validates them
+   (declared, acyclic, every [impl B for T] also has
+   [impl A for T]) and expands the dyn method table
+   supertraits-first, mirroring the referee
+   traitMethodCount/dynMethodSlot/findTraitMethod order.
+   Associated types are consumed; default method bodies
+   are recorded as signatures only and are not inherited. *)
 let parse_trait_decl st =
   let sp = span st in
   expect_kw st "trait";
@@ -6849,21 +6945,58 @@ let parse_trait_decl st =
     | None -> tname
   in
   let tparams = parse_tparams st in
+  let saved_tparams0 = st.tparams in
+  st.tparams <- tparams @ saved_tparams0;
+  let supers = ref [] in
   if accept_sym st Sla_lexer.Colon then begin
-    (* supertrait bound(s): [trait A: B + C<T>] *)
+    (* supertrait bound(s): [trait B: A + C<T> + 'a] (Z1:
+       recorded, not consumed; a bare lifetime bound carries
+       no method surface and is dropped like every lifetime
+       in this frontend, generic supertrait arguments are
+       recorded by trait name only with a downgrade warning
+       because impl matching does not check them yet) *)
     let rec bounds () =
-      ignore (accept_lifetime st);
-      ignore (parse_trait_path st);
-      if accept_sym st Sla_lexer.Less_than then begin
-        ignore (parse_ty_args st);
-        expect_gt st "supertrait type arguments"
-      end;
+      let had_lifetime = accept_lifetime st in
+      (match kind st with
+       | Sla_lexer.Symbol (Sla_lexer.Plus | Sla_lexer.L_brace)
+         when had_lifetime -> ()
+       | _ ->
+           let super_name = parse_trait_path st in
+           let super_name =
+             match st.mod_prefix with
+             | Some prefix
+               when (not (String.contains super_name ':'))
+                    && not
+                         (List.mem super_name
+                            [ "Add"; "Sub"; "Mul"; "Div"; "Rem";
+                              "Neg"; "Not"; "AddAssign"; "SubAssign";
+                              "MulAssign"; "DivAssign"; "RemAssign";
+                              "BitAnd"; "BitOr"; "BitXor"; "Shl";
+                              "Shr"; "Display"; "Debug"; "Default";
+                              "Clone"; "Copy"; "PartialEq"; "Eq";
+                              "PartialOrd"; "Ord"; "Hash"; "Drop";
+                              "From"; "Into"; "Iterator"; "Deref";
+                              "DerefMut"; "Index"; "IndexMut";
+                              "Sized"; "Send"; "Sync" ]) ->
+                 prefix ^ "__" ^ super_name
+             | _ -> super_name
+           in
+           if accept_sym st Sla_lexer.Less_than then begin
+             ignore (parse_ty_args st);
+             expect_gt st "supertrait type arguments";
+             Sla_error.warn sp
+               (Printf.sprintf
+                  "supertrait '%s' type arguments are not checked against impls yet (trait name recorded only)"
+                  super_name)
+           end;
+           supers := super_name :: !supers);
       if accept_sym st Sla_lexer.Plus then bounds ()
     in
     bounds ()
   end;
+  let supers = List.rev !supers in
   expect_sym st Sla_lexer.L_brace "'{' after trait name";
-  let saved_tparams = st.tparams in
+  let saved_tparams = saved_tparams0 in
   st.tparams <- tparams @ saved_tparams;
   let methods = ref [] in
   let rec loop () =
@@ -6898,12 +7031,26 @@ let parse_trait_decl st =
   loop ();
   st.tparams <- saved_tparams;
   ignore (accept_sym st Sla_lexer.Semicolon);
+  let super_markers =
+    List.map
+      (fun super_name ->
+         ( { fname = "__bt_super_" ^ super_name; ftparams = [];
+             params = []; ret_ty = Prim Sa_types.Void;
+             ret_borrow_origin = None;
+             body = { stmts = []; tail = None };
+             is_extern = false; is_proto = true; is_variadic = false;
+             va_name = None; fcaps = None; ffails = None;
+             is_async = false; fpub = false; fno_mangle = false;
+             fspan = sp },
+           No_self ))
+      supers
+  in
   Impl
     { itype =
         (if tparams = [] then "__BtTrait_" ^ tname
          else "__SlabobTrait_" ^ tname);
       itype_args = [];
-      imethods = List.rev !methods; ispan = sp }
+      imethods = super_markers @ List.rev !methods; ispan = sp }
 
 let parse_const_decl st =
   let sp = span st in
@@ -7370,12 +7517,15 @@ let parse_derive_decl st =
      (structHasDerive: [eq] also matches a [PartialEq]
      derive), and an unrecognised name is a language-neutral
      annotation (test_unit_derive_component: @derive(Alpha)
-     carries no semantics), not an error.  [ord]/[PartialOrd]
-     are recognised by the referee (lexicographic ordering);
-     slabob P0-B synthesises them for structs under
-     [@rattle_compat;] ([lt]/[le]/[gt]/[ge] methods, see
-     Sla_derive), and they stay a loud rejection outside
-     rattle mode rather than a silent annotation. *)
+     carries no semantics), not an error.  [ord]/[PartialOrd]/
+     [Ord] are recognised by the referee (lexicographic
+     ordering, structHasDerive: [ord] also matches a
+     [PartialOrd] derive); slabob P0-B synthesised them for
+     structs under [@rattle_compat;] and Z1 (2026-12-28,
+     user order: every original Zig feature) lifts the
+     rattle gate -- native [@derive(ord)] synthesises the
+     same [lt]/[le]/[gt]/[ge] methods (see Sla_derive), and
+     enums order by variant then payload. *)
   let canonical name =
     match String.lowercase_ascii name with
     | "clone" -> Some "Clone"
@@ -7386,14 +7536,7 @@ let parse_derive_decl st =
     | "default" -> Some "Default"
     | "copy" -> Some "Copy"
     | "drop" -> Some "Drop"
-    | "ord" | "partialord" when st.rattle_compat -> Some "PartialOrd"
-    | "ord" | "partialord" ->
-        err st
-          (Printf.sprintf
-             "@derive(%s): derived ordering (ord/PartialOrd) is \
-              only synthesised under @rattle_compat; (slabob \
-              P0-B); remove it or compare fields explicitly"
-             name)
+    | "ord" | "partialord" -> Some "PartialOrd"
     | _ -> None
   in
   let names = ref [] in
@@ -7447,11 +7590,32 @@ let parse_derive_decl st =
       | Enum ed as decl ->
           decl :: synthesize_derive_enum_impl st ed names
       | _ -> assert false)
+  | Sla_lexer.Keyword "union" -> (
+      (* Z1: a union derives only Clone/Copy (the Rust
+         rule; field-wise eq/hash/debug/order over
+         overlapping fields would read the inactive arm).
+         Union values already copy shallowly and are never
+         dropped field-wise, so both are markers. *)
+      match parse_union_decl st with
+      | Struct sd as decl ->
+          List.iter
+            (fun n ->
+               if n <> "Clone" && n <> "Copy" then
+                 err st
+                   (Printf.sprintf
+                      "@derive(%s) on union '%s' is not in the \
+                       sla subset (unions derive only Clone/Copy)"
+                      n sd.sname))
+            names;
+          if List.mem "Copy" names then
+            Hashtbl.replace st.copy_types sd.sname ();
+          [ decl ]
+      | _ -> assert false)
   | _ ->
       err st
         (Printf.sprintf
-           "expected 'struct' or 'enum' after @derive(...), \
-            found %s"
+           "expected 'struct', 'union' or 'enum' after \
+            @derive(...), found %s"
            (Sla_lexer.describe (cur st)))
 
 (* Capability contract attributes (muse 84677/84954, bear
@@ -7702,6 +7866,7 @@ let rec parse_mod_decl st prefix : decl list =
                   (parse_func ~is_pub:true st ~is_extern:false
                      ~is_async:true ()) ]
           | Sla_lexer.Keyword "struct" -> [ parse_struct_decl st ]
+          | Sla_lexer.Keyword "union" -> [ parse_union_decl st ]
           | Sla_lexer.Keyword "enum" -> [ parse_enum_decl st ]
           | Sla_lexer.Keyword "impl" -> [ parse_impl_decl st ]
           | Sla_lexer.Keyword "trait" -> [ parse_trait_decl st ]
@@ -7721,6 +7886,7 @@ let rec parse_mod_decl st prefix : decl list =
           advance st;
           [ Func (parse_func st ~is_extern:false ~is_async:true ()) ]
       | Sla_lexer.Keyword "struct" -> [ parse_struct_decl st ]
+      | Sla_lexer.Keyword "union" -> [ parse_union_decl st ]
       | Sla_lexer.Keyword "enum" -> [ parse_enum_decl st ]
       | Sla_lexer.Keyword "impl" -> [ parse_impl_decl st ]
       | Sla_lexer.Keyword "trait" -> [ parse_trait_decl st ]
@@ -8403,6 +8569,7 @@ let rec parse_decl st : decl list =
            ignore (accept_sym st Sla_lexer.Semicolon);
            [ Func f ]
        | Sla_lexer.Keyword "struct" ->  [parse_struct_decl st]
+       | Sla_lexer.Keyword "union" ->  [parse_union_decl st]
        | Sla_lexer.Keyword "enum" ->  [parse_enum_decl st]
        | Sla_lexer.Keyword "impl" ->  [parse_impl_decl st]
        | Sla_lexer.Keyword "trait" ->  [parse_trait_decl st]
@@ -8446,6 +8613,7 @@ let rec parse_decl st : decl list =
       ignore (accept_sym st Sla_lexer.Semicolon);
       [ Func f ]
   | Sla_lexer.Keyword "struct" ->  [parse_struct_decl st]
+  | Sla_lexer.Keyword "union" ->  [parse_union_decl st]
   | Sla_lexer.Keyword "enum" ->  [parse_enum_decl st]
   | Sla_lexer.Keyword "impl" ->  [parse_impl_decl st]
   | Sla_lexer.Keyword "trait" ->  [parse_trait_decl st]
@@ -8474,7 +8642,6 @@ let rec parse_decl st : decl list =
   | Sla_lexer.Ident "static" ->
       skip_recorded_decl st "static";
       parse_decl st
-  | Sla_lexer.Keyword "union" -> unsupported st "union declarations"
   | Sla_lexer.Keyword kw ->
       err st
         (Printf.sprintf
@@ -8581,7 +8748,7 @@ let scan_type_surface_array toks =
               | Sla_lexer.Ident nm, Sla_lexer.Symbol Sla_lexer.Less_than ->
                   generic_fn_names := nm :: !generic_fn_names
               | _ -> ())
-       | Sla_lexer.Keyword "struct" ->
+       | Sla_lexer.Keyword ("struct" | "union") ->
            if i + 1 < n then
              (match toks.(i + 1).Sla_lexer.kind with
               | Sla_lexer.Ident nm -> struct_names := nm :: !struct_names
@@ -10323,7 +10490,7 @@ let rec parse_program ?seed ?const_seed ?(seed_complete = false) toks =
             sfields =
               [ ("lo", Prim Sa_types.U64);
                 ("hi", Prim Sa_types.U64) ];
-            sopaque = false; sspan = Sla_error.dummy_span }
+            sopaque = false; sunion = false; sspan = Sla_error.dummy_span }
       in
       let has_struct name =
         List.exists
@@ -10371,7 +10538,7 @@ let rec parse_program ?seed ?const_seed ?(seed_complete = false) toks =
                      sfields =
                        List.init lanes (fun i ->
                            ("l" ^ string_of_int i, Prim field_ty));
-                     sopaque = false;
+                     sopaque = false; sunion = false;
                      sspan = Sla_error.dummy_span }
                in
                let decls =
@@ -10405,7 +10572,7 @@ let rec parse_program ?seed ?const_seed ?(seed_complete = false) toks =
              Struct
                { sname = name; stparams = [];
                  sfields = [ ("v", Prim Sa_types.U64) ];
-                 sopaque = false; sspan = Sla_error.dummy_span }
+                 sopaque = false; sunion = false; sspan = Sla_error.dummy_span }
              :: decls)
         decls atomic_names
     end else decls

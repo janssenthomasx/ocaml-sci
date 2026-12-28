@@ -1887,6 +1887,36 @@ let modelled_sla : (string * string) list =
        [Duration::from_millis]) are modelled by Sla_async, so
        these imports splice no declarations.  Other names from
        the real files stay loud undefined-function errors. *)
+    (* Z1: [sla_std/cmp.sla] Ordering surface for the
+       spaceship operator (referee demos/syntax_sugar/
+       spaceship_cmp): a {value: i64} struct, -1/0/+1, with
+       the is_lt/is_eq/is_gt/is_le/is_ge/reverse/then
+       methods and [ordering_value].  Own implementation of
+       the referee semantics. *)
+    ( "sla_std/cmp.sla",
+      "struct Ordering { value: i64 }\n\
+       impl Ordering {\n\
+       \  fn less() -> Ordering { return Ordering { value: -1 }; }\n\
+       \  fn equal() -> Ordering { return Ordering { value: 0 }; }\n\
+       \  fn greater() -> Ordering { return Ordering { value: 1 }; }\n\
+       \  fn is_lt(self) -> bool { return self.value == -1; }\n\
+       \  fn is_eq(self) -> bool { return self.value == 0; }\n\
+       \  fn is_gt(self) -> bool { return self.value == 1; }\n\
+       \  fn is_le(self) -> bool { return self.value <= 0; }\n\
+       \  fn is_ge(self) -> bool { return self.value >= 0; }\n\
+       \  fn reverse(self) -> Ordering {\n\
+       \    if self.value < 0 { return Ordering::greater(); };\n\
+       \    if self.value > 0 { return Ordering::less(); };\n\
+       \    return Ordering::equal();\n\
+       \  }\n\
+       \  fn then(self, other: Ordering) -> Ordering {\n\
+       \    if self.value == 0 { return other; };\n\
+       \    return self;\n\
+       \  }\n\
+       }\n\
+       fn ordering_value(ordering: Ordering) -> i64 {\n\
+       \  return ordering.value;\n\
+       }\n" );
     ( "sa_std/timer.sla", "// modelled by Sla_async (delay_ms)\n" );
     ( "sa_std/time.sla",
       "// modelled by Sla_async (thread_sleep/Duration)\n" );

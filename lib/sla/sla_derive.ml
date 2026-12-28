@@ -78,15 +78,17 @@ let rec supported ctx derive ty =
        types with a total-or-partial order in this subset:
        numeric/bool primitives (floats included: NaN makes
        every comparison false, matching Rust's derived
-       [partial_cmp] returning [None]), fixed arrays of
-       those, and struct/enum/generic fields through their
-       own derived [lt]/[eq] (a missing derive there is a
-       loud unknown-method error at lowering).  Strings,
+       [partial_cmp] returning [None]), strings ([Prim Ptr],
+       lexicographic byte order through the lowering's string
+       comparison, Z1), fixed arrays of those, and
+       struct/enum/generic fields through their own derived
+       [lt]/[eq] (a missing derive there is a loud
+       unknown-method error at lowering).
        Vec/slice/map/set/Box/Rc/RefCell/Option/Result fields
        stay loud rejections, never a silent annotation. *)
     match ty with
-    | Prim (Sa_types.Void | Sa_types.Blob_handle | Sa_types.V128
-           | Sa_types.Ptr) -> false
+    | Prim (Sa_types.Void | Sa_types.Blob_handle | Sa_types.V128) ->
+        false
     | Prim _ | Ty_var _ -> true
     | Array_ty (elem, _) -> supported ctx derive elem
     | Struct_ty _ | Enum_ty _ | Generic_ty _ ->
@@ -1053,21 +1055,14 @@ let synthesize_enum ctx ?(validate = true) ?display ?self_name
   let display = Option.value display ~default:ed.ename in
   let self_name = Option.value self_name ~default:ed.ename in
   let self_ty = Option.value self_ty ~default:(Enum_ty ed.ename) in
-  if List.mem "PartialOrd" names then
-    (* slabob P0-B recorded blocker: derived ordering is
-       synthesized for structs only; enum variant ordering
-       is not modelled yet.  Loud, never a silent drop. *)
-    Sla_error.error span
-      (Printf.sprintf
-         "@derive(PartialOrd) on enum '%s': derived ordering \
-          for enums is not in the sla derive subset yet \
-          (struct fields only); compare variants explicitly"
-         display);
   List.iter
     (fun (v : enum_variant) ->
        List.iter
          (fun (fname, _) ->
-            if fname = "__derive_other" && wants_eq names then
+            if
+              fname = "__derive_other"
+              && (wants_eq names || List.mem "PartialOrd" names)
+            then
               Sla_error.error span
                 (Printf.sprintf
                    "@derive(PartialEq) on enum '%s': payload field \
@@ -1167,6 +1162,93 @@ let synthesize_enum ctx ?(validate = true) ?display ?self_name
         (Prim Sa_types.I1) body Self_copy
       :: !methods
   end;
+  if List.mem "PartialOrd" names then
+    (* Z1 derived enum ordering (Rust [PartialOrd] derive
+       shape, the rattle surface): variant declaration order
+       first, then payload fields lexicographically within
+       the same variant.  Nested [match] exactly like [eq]
+       above; the inner match has one arm per variant, so a
+       cross-variant comparison is a constant and only the
+       same-variant arm reads payloads.  Payload field types
+       were validated by [supported] (string payloads order
+       lexicographically; Vec/Option/Result payloads stay
+       loud). *)
+    List.iter
+      (fun op ->
+         let arm i (v : enum_variant) =
+           let a_binds = bindings "a" v in
+           let copies =
+             if v.vtuple then []
+             else
+               List.mapi
+                 (fun k bind ->
+                    let (_, fty) = List.nth v.vfields k in
+                    let init =
+                      match fty with
+                      | Prim Sa_types.Ptr ->
+                          format_call g "{}" [ ident g bind ]
+                      | _ -> ident g bind
+                    in
+                    stmt g
+                      (Let
+                         ( Printf.sprintf "__derive_a%d" k,
+                           None, init )))
+                 a_binds
+           in
+           let inner_arm j (w : enum_variant) =
+             let b_binds = bindings "b" w in
+             let tail =
+               if j < i then
+                 expr g (Bool_lit (op = Gt || op = Ge))
+               else if j > i then
+                 expr g (Bool_lit (op = Lt || op = Le))
+               else
+                 gen_ord_fields g op
+                   (List.mapi
+                      (fun k (_, fty) ->
+                         ( fty,
+                           ident g
+                             (Printf.sprintf "__derive_a%d" k),
+                           ident g (List.nth b_binds k) ))
+                      v.vfields)
+             in
+             { pat = pat w b_binds; guard = None;
+               body = { stmts = []; tail = Some tail } }
+           in
+           let inner =
+             expr g
+               (Match_expr
+                  ( ident g "__derive_other",
+                    List.mapi inner_arm ed.evariants ))
+           in
+           { pat = pat v a_binds; guard = None;
+             body = { stmts = copies; tail = Some inner } }
+         in
+         let body =
+           match ed.evariants with
+           | [] ->
+               { stmts = [];
+                 tail =
+                   Some (expr g (Bool_lit (op = Le || op = Ge))) }
+           | variants ->
+               { stmts =
+                   [ stmt g
+                       (Let
+                          ( "__derive_other", None,
+                            ident g "other" )) ];
+                 tail =
+                   Some
+                     (expr g
+                        (Match_expr
+                           ( ident g "self",
+                             List.mapi arm variants ))) }
+         in
+         methods :=
+           mk_method g (ord_method_name op)
+             [ param "other" self_ty ]
+             (Prim Sa_types.I1) body Self_copy
+           :: !methods)
+      [ Lt; Le; Gt; Ge ];
   if List.mem "Debug" names then begin
     let arm (v : enum_variant) =
       let binds = bindings "a" v in

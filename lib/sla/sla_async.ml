@@ -564,7 +564,10 @@ type ctx = {
   structs : (string, (string * ty) list) Hashtbl.t;
   mutable fresh : int;
   (* BT: trait name -> (method, params, ret) signatures *)
-  traits : (string, (string * param list * ty) list) Hashtbl.t;
+  traits :
+    (string, (string * param list * ty * string) list) Hashtbl.t;
+      (* method name, params, return, declaring trait (Z1
+         supertrait origin for dyn dispatch) *)
   (* BT: (trait, concrete type) -> dispatch tag (1-based) *)
   dyn_tags : (string * string, int) Hashtbl.t;
   mutable dyn_tag_counter : (string, int) Hashtbl.t;
@@ -582,6 +585,10 @@ type ctx = {
      let's initializer. *)
   mutable bt_mutex_field_hints : (int * ty) list;
   mutable bt_dyn_used : string list;
+  (* Z1 supertraits: trait -> direct supertraits, and the
+     (sub, super) dyn upcast pairs used in this program *)
+  trait_supers : (string, string list) Hashtbl.t;
+  mutable bt_dyn_upcasts : (string * string) list;
   (* face4 go/Chan/select *)
   fn_sigs : (string, param list * ty * bool * bool) Hashtbl.t;
   mutable chan_payloads : ty list;
@@ -1194,7 +1201,11 @@ let rec infer_ty ctx env (e : expr) : ty option =
   | Assoc_call (tname, "new", [ _ ])
     when atomic_prim_of_name tname <> None ->
       Some (Struct_ty tname)
-  | Assoc_call ("Ordering", _, []) -> Some (Prim Sa_types.U64)
+  | Assoc_call
+      ( "Ordering",
+        ("Relaxed" | "Acquire" | "Release" | "AcqRel" | "SeqCst"),
+        [] ) ->
+      Some (Prim Sa_types.U64)
   | Assoc_call ("Mutex", "new", [ a ]) ->
       Option.map
         (fun t -> Generic_ty ("Mutex", [ t ]))
@@ -2416,15 +2427,15 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
       match dyn_trait with
       | Some (t, base)
         when (match Hashtbl.find_opt ctx.traits t with
-              | Some ms -> List.exists (fun (n, _, _) -> n = mname) ms
+              | Some ms -> List.exists (fun (n, _, _, _) -> n = mname) ms
               | None -> false) ->
           if not (List.mem t ctx.bt_dyn_used) then
             ctx.bt_dyn_used <- t :: ctx.bt_dyn_used;
           let ret =
             match Hashtbl.find_opt ctx.traits t with
             | Some ms -> (
-                match List.find_opt (fun (n, _, _) -> n = mname) ms with
-                | Some (_, _, r) -> r
+                match List.find_opt (fun (n, _, _, _) -> n = mname) ms with
+                | Some (_, _, r, _) -> r
                 | None -> i64_ty)
             | None -> i64_ty
           in
@@ -4207,7 +4218,7 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
           in
           ctx.bt_decls <-
             Struct
-              { sname = arg_struct; stparams = []; sopaque = false;
+              { sname = arg_struct; stparams = []; sopaque = false; sunion = false;
                 sfields = cap_fields; sspan = span }
             :: ctx.bt_decls;
           let entry_env =
@@ -4377,7 +4388,7 @@ and rw_go_spawn ctx mode env span supervised call =
   in
   ctx.bt_decls <-
     Struct
-      { sname = arg_struct; stparams = []; sopaque = false;
+      { sname = arg_struct; stparams = []; sopaque = false; sunion = false;
         sfields = arg_fields;
         sspan = span }
     :: ctx.bt_decls;
@@ -5008,6 +5019,60 @@ and rw_stmts_plain ctx mode env stmts : stmt list * binding list =
                    ctx.chan_hint <- saved_chan_hint;
                    ctx.bt_mutex_field_hints <- saved_field_hints;
                    r
+             in
+             (* Z1 dyn upcast: [let up: &dyn A = borrowed]
+                where [borrowed: &dyn B] and [trait B: A]
+                rewrites through a generated tag-translation
+                function (dispatch tags are per-trait).  The
+                fat pointer is non-owning, so copying it is
+                sound; [Rc<dyn B>] -> [Rc<dyn A>] ownership
+                transfer is not modelled and stays a loud
+                type mismatch in the lowering. *)
+             let (init', iv) =
+               match (ann, iv) with
+               | Some ty, VDyn sub when vty_of_ty ty <> iv -> (
+                   match vty_of_ty ty with
+                   | VDyn super_name ->
+                       let rec is_super seen t =
+                         t = super_name
+                         || (not (List.mem t seen))
+                            && List.exists
+                                 (is_super (t :: seen))
+                                 (match
+                                    Hashtbl.find_opt
+                                      ctx.trait_supers t
+                                  with
+                                  | Some ss -> ss
+                                  | None -> [])
+                       in
+                       if not (is_super [] sub) then
+                         err span
+                           (Printf.sprintf
+                              "cannot upcast dyn %s to dyn %s:                                '%s' is not a supertrait of '%s'"
+                              sub super_name super_name sub);
+                       List.iter
+                         (fun t ->
+                            if not (List.mem t ctx.bt_dyn_used)
+                            then
+                              ctx.bt_dyn_used <-
+                                t :: ctx.bt_dyn_used)
+                         [ sub; super_name ];
+                       if
+                         not
+                           (List.mem (sub, super_name)
+                              ctx.bt_dyn_upcasts)
+                       then
+                         ctx.bt_dyn_upcasts <-
+                           (sub, super_name)
+                           :: ctx.bt_dyn_upcasts;
+                       ( expr ~span
+                           (Call
+                              ( "__bt_dyn_upcast_" ^ sub ^ "_"
+                                ^ super_name,
+                                [ init' ] )),
+                         VDyn super_name )
+                   | _ -> (init', iv))
+               | _ -> (init', iv)
              in
              let bvty =
                match ann with
@@ -6407,7 +6472,7 @@ let runtime_structs =
     List.init n_slots (fun i -> (slot_name i, i64_ty))
   in
   [ Struct
-      { sname = "__SlaFut"; stparams = []; sopaque = false;
+      { sname = "__SlaFut"; stparams = []; sopaque = false; sunion = false;
         sfields =
           [ ("kind", i64_ty); ("stage", i64_ty); ("value", i64_ty) ]
           @ slot_fields
@@ -6415,25 +6480,25 @@ let runtime_structs =
               ("child2", Vec_ty fut_struct_ty) ];
         sspan = dummy };
     Struct
-      { sname = "__SlaTask"; stparams = []; sopaque = false;
+      { sname = "__SlaTask"; stparams = []; sopaque = false; sunion = false;
         sfields =
           [ ("fut", fut_struct_ty); ("ready", i64_ty);
             ("result", i64_ty) ];
         sspan = dummy };
     Struct
-      { sname = "__SlaExec"; stparams = []; sopaque = false;
+      { sname = "__SlaExec"; stparams = []; sopaque = false; sunion = false;
         sfields = [ ("tasks", Vec_ty task_struct_ty) ];
         sspan = dummy };
     Struct
-      { sname = "__SlaPair"; stparams = []; sopaque = false;
+      { sname = "__SlaPair"; stparams = []; sopaque = false; sunion = false;
         sfields = [ ("left", i64_ty); ("right", i64_ty) ];
         sspan = dummy };
     Struct
-      { sname = "__SlaEither"; stparams = []; sopaque = false;
+      { sname = "__SlaEither"; stparams = []; sopaque = false; sunion = false;
         sfields = [ ("side", i64_ty); ("value", i64_ty) ];
         sspan = dummy };
     Struct
-      { sname = "__SlaPoll"; stparams = []; sopaque = false;
+      { sname = "__SlaPoll"; stparams = []; sopaque = false; sunion = false;
         sfields = [ ("ready", i64_ty); ("value", i64_ty) ];
         sspan = dummy } ]
 
@@ -8093,6 +8158,207 @@ fn __sla_from_utf8(buf: &[u8])
 }
 |}
 
+
+(* Z1 supertrait validation (2026-12-28, user order: every
+   original Zig feature).  The parser records [trait B: A]
+   as [__bt_super_A] marker methods on the trait marker
+   impl; this pass runs on the whole merged program before
+   the async transform strips those markers, so it covers
+   programs with and without dyn/async surface alike.
+   Checks, mirroring the referee trait registry
+   (type_checker traitExtendsTrait/findTraitMethod):
+   - every supertrait is declared (modelled std traits and
+     marker traits Sized/Send/Sync excepted: they carry no
+     method surface here);
+   - the supertrait graph is acyclic;
+   - [impl B for T] requires [impl A for T] for every
+     (transitive) declared supertrait [A] of [B] -- a
+     blanket impl over a type variable is exempt, its
+     bound is the caller's obligation;
+   - a trait impl provides every required method of its
+     own trait (default-bodied methods and associated
+     items excepted; supertrait methods come from the
+     supertrait impl, never from the subtrait impl). *)
+let validate_supertraits (prog : program) =
+  let starts_with pre str =
+    String.length str >= String.length pre
+    && String.sub str 0 (String.length pre) = pre
+  in
+  let std_traits =
+    [ "Add"; "Sub"; "Mul"; "Div"; "Rem"; "Neg"; "Not";
+      "AddAssign"; "SubAssign"; "MulAssign"; "DivAssign";
+      "RemAssign"; "BitAnd"; "BitOr"; "BitXor"; "Shl"; "Shr";
+      "Display"; "Debug"; "Default"; "Clone"; "Copy";
+      "PartialEq"; "Eq"; "PartialOrd"; "Ord"; "Hash"; "Drop";
+      "From"; "Into"; "Iterator"; "Deref"; "DerefMut";
+      "Index"; "IndexMut"; "Sized"; "Send"; "Sync" ]
+  in
+  (* trait name -> (supers, required method names, span) *)
+  let traits = Hashtbl.create 8 in
+  List.iter
+    (function
+      | Impl im ->
+          let tname =
+            if starts_with "__BtTrait_" im.itype then
+              Some
+                (String.sub im.itype 10
+                   (String.length im.itype - 10))
+            else if starts_with "__SlabobTrait_" im.itype then
+              Some
+                (String.sub im.itype 14
+                   (String.length im.itype - 14))
+            else None
+          in
+          (match tname with
+           | None -> ()
+           | Some t ->
+               let supers =
+                 List.filter_map
+                   (fun ((m : func_decl), _) ->
+                      if starts_with "__bt_super_" m.fname then
+                        Some
+                          (String.sub m.fname 11
+                             (String.length m.fname - 11))
+                      else None)
+                   im.imethods
+               in
+               let required =
+                 List.filter_map
+                   (fun ((m : func_decl), _) ->
+                      if
+                        starts_with "__" m.fname
+                        || m.body.stmts <> []
+                        || m.body.tail <> None
+                      then None
+                      else Some m.fname)
+                   im.imethods
+               in
+               Hashtbl.replace traits t (supers, required, im.ispan))
+      | _ -> ())
+    prog.decls;
+  if Hashtbl.length traits > 0 then begin
+    (* declared + acyclic *)
+    let rec visit path t =
+      if List.mem t path then
+        Sla_error.error
+          (let (_, _, sp) = Hashtbl.find traits t in sp)
+          (Printf.sprintf
+             "supertrait cycle: trait '%s' extends itself \
+              through %s"
+             t (String.concat " -> " (List.rev (t :: path))));
+      match Hashtbl.find_opt traits t with
+      | None -> ()
+      | Some (supers, _, sp) ->
+          List.iter
+            (fun super_name ->
+               if
+                 (not (Hashtbl.mem traits super_name))
+                 && not (List.mem super_name std_traits)
+               then
+                 Sla_error.error sp
+                   (Printf.sprintf
+                      "supertrait '%s' of trait '%s' is not \
+                       declared in this program"
+                      super_name t);
+               visit (t :: path) super_name)
+            supers
+    in
+    Hashtbl.iter (fun t _ -> visit [] t) traits;
+    let rec transitive_supers seen t =
+      match Hashtbl.find_opt traits t with
+      | None -> seen
+      | Some (supers, _, _) ->
+          List.fold_left
+            (fun seen super_name ->
+               if List.mem super_name seen then seen
+               else
+                 transitive_supers (super_name :: seen) super_name)
+            seen supers
+    in
+    (* (trait, target) -> provided method names *)
+    let impls = Hashtbl.create 16 in
+    let split_encoded pre sep fname =
+      if not (starts_with pre fname) then None
+      else
+        let rest =
+          String.sub fname (String.length pre)
+            (String.length fname - String.length pre)
+        in
+        Hashtbl.fold
+          (fun t _ acc ->
+             if starts_with (t ^ sep) rest then
+               match acc with
+               | Some (o, _) when String.length o >= String.length t ->
+                   acc
+               | _ ->
+                   Some
+                     ( t,
+                       String.sub rest
+                         (String.length t + String.length sep)
+                         (String.length rest - String.length t
+                          - String.length sep) )
+             else acc)
+          traits None
+    in
+    List.iter
+      (function
+        | Impl im
+          when not
+                 (starts_with "__BtTrait_" im.itype
+                  || starts_with "__SlabobTrait_" im.itype) ->
+            List.iter
+              (fun ((m : func_decl), _) ->
+                 let decoded =
+                   match split_encoded "__bt_dyn_" "_" m.fname with
+                   | Some _ as d -> d
+                   | None ->
+                       split_encoded "__slabob_trait_" "__" m.fname
+                 in
+                 match decoded with
+                 | None -> ()
+                 | Some (t, mname) ->
+                     let key = (t, im.itype) in
+                     let prev =
+                       match Hashtbl.find_opt impls key with
+                       | Some (names, ftparams, sp) ->
+                           (names, ftparams, sp)
+                       | None -> ([], [], im.ispan)
+                     in
+                     let (names, ftparams, sp) = prev in
+                     Hashtbl.replace impls key
+                       ( mname :: names,
+                         m.ftparams @ ftparams, sp ))
+              im.imethods
+        | _ -> ())
+      prog.decls;
+    Hashtbl.iter
+      (fun (t, target) (provided, ftparams, sp) ->
+         let (_, required, _) = Hashtbl.find traits t in
+         List.iter
+           (fun mname ->
+              if not (List.mem mname provided) then
+                Sla_error.error sp
+                  (Printf.sprintf
+                     "impl of trait '%s' for '%s' is missing \
+                      required method '%s'"
+                     t target mname))
+           required;
+         if not (List.mem target ftparams) then
+           List.iter
+             (fun super_name ->
+                if
+                  Hashtbl.mem traits super_name
+                  && not (Hashtbl.mem impls (super_name, target))
+                then
+                  Sla_error.error sp
+                    (Printf.sprintf
+                       "impl of trait '%s' for '%s' requires \
+                        'impl %s for %s' (supertrait of '%s')"
+                       t target super_name target t))
+             (transitive_supers [] t))
+      impls
+  end
+
 let transform_program (prog : program) : program =
   pair_structs := [];
   mutex_elem_registry := [];
@@ -8101,6 +8367,7 @@ let transform_program (prog : program) : program =
   struct_enum_names := [];
   alias_expand_depth := 0;
   let prog = bt_generic_async prog in
+  validate_supertraits prog;
   type_aliases :=
     List.filter_map
       (function
@@ -8131,11 +8398,20 @@ let transform_program (prog : program) : program =
         dyn_tag_counter = Hashtbl.create 8; bt_decls = [];
         bt_mutex_elems = []; bt_mutex_hint = None;
         bt_mutex_field_hints = []; bt_dyn_used = [];
+        trait_supers = Hashtbl.create 8; bt_dyn_upcasts = [];
         fn_sigs = Hashtbl.create 16; chan_payloads = [];
         chan_hint = None; go_chan_used = false }
     in
     (* BT trait registry: marker impls carry signatures;
-       [__bt_dyn_<T>_<m>] methods register dispatch tags. *)
+       [__bt_dyn_<T>_<m>] methods register dispatch tags.
+       Z1: the dyn method table expands supertraits first
+       (referee traitMethodCount/dynMethodSlot order), so
+       [dyn B] dispatches supertrait methods too; a name
+       declared in both keeps the supertrait slot
+       (findTraitMethod order).  The dispatch branch calls
+       [__bt_dyn_B_<m>] on the concrete value, which the
+       lowering resolves to the supertrait impl's method. *)
+    let raw_traits = Hashtbl.create 8 in
     List.iter
       (function
         | Impl im
@@ -8144,12 +8420,71 @@ let transform_program (prog : program) : program =
             let t =
               String.sub im.itype 10 (String.length im.itype - 10)
             in
-            Hashtbl.replace ctx.traits t
-              (List.map
-                 (fun ((m : func_decl), _) -> (m.fname, m.params, m.ret_ty))
-                 im.imethods)
+            Hashtbl.replace raw_traits t im.imethods
         | _ -> ())
       prog.decls;
+    Hashtbl.iter
+      (fun t methods ->
+         Hashtbl.replace ctx.trait_supers t
+           (List.filter_map
+              (fun ((m : func_decl), _) ->
+                 if
+                   String.length m.fname > 11
+                   && String.sub m.fname 0 11 = "__bt_super_"
+                 then
+                   Some
+                     (String.sub m.fname 11
+                        (String.length m.fname - 11))
+                 else None)
+              methods))
+      raw_traits;
+    let rec expand_trait seen t =
+      if List.mem t seen then []
+      else
+        match Hashtbl.find_opt raw_traits t with
+        | None -> []
+        | Some methods ->
+            let supers =
+              List.filter_map
+                (fun ((m : func_decl), _) ->
+                   if
+                     String.length m.fname > 11
+                     && String.sub m.fname 0 11 = "__bt_super_"
+                   then
+                     Some
+                       (String.sub m.fname 11
+                          (String.length m.fname - 11))
+                   else None)
+                methods
+            in
+            let own =
+              List.filter_map
+                (fun ((m : func_decl), _) ->
+                   if
+                     String.length m.fname >= 2
+                     && String.sub m.fname 0 2 = "__"
+                   then None
+                   else Some (m.fname, m.params, m.ret_ty, t))
+                methods
+            in
+            List.concat_map (expand_trait (t :: seen)) supers @ own
+    in
+    Hashtbl.iter
+      (fun t _ ->
+         let expanded = expand_trait [] t in
+         let seen = ref [] in
+         let deduped =
+           List.filter
+             (fun (mname, _, _, _) ->
+                if List.mem mname !seen then false
+                else begin
+                  seen := mname :: !seen;
+                  true
+                end)
+             expanded
+         in
+         Hashtbl.replace ctx.traits t deduped)
+      raw_traits;
     List.iter
       (function
         | Impl im ->
@@ -8540,11 +8875,11 @@ let transform_program (prog : program) : program =
                  |> List.sort compare
                in
                Struct
-                 { sname = "__BtDyn_" ^ trait; stparams = []; sopaque = false;
+                 { sname = "__BtDyn_" ^ trait; stparams = []; sopaque = false; sunion = false;
                    sfields = [ ("tag", i64_ty); ("data", i64_ty) ];
                    sspan = dummy }
                :: List.map
-                    (fun (mname, mparams, mret) ->
+                    (fun (mname, mparams, mret, origin) ->
                        let branches =
                          List.map
                            (fun (tag, concrete) ->
@@ -8552,7 +8887,7 @@ let transform_program (prog : program) : program =
                                 expr
                                   (Method_call
                                      ( ident "__bt_o",
-                                       "__bt_dyn_" ^ trait ^ "_" ^ mname,
+                                       "__bt_dyn_" ^ origin ^ "_" ^ mname,
                                        List.map
                                          (fun (p : param) -> ident p.pname)
                                          mparams ))
@@ -8700,6 +9035,95 @@ let transform_program (prog : program) : program =
                        fno_mangle = false; fspan = dummy } ])
         ctx.bt_dyn_used
     in
+    (* Z1 dyn upcast tag translation (see the let rewrite):
+       [__bt_dyn_upcast_B_A(fat) -> __BtDyn_A] maps each
+       concrete type's B dispatch tag to its A tag, data
+       word unchanged.  An unknown tag panics like dispatch
+       fall-through. *)
+    let bt_upcast_decls =
+      List.map
+        (fun (sub, super_name) ->
+           let branches =
+             Hashtbl.fold
+               (fun (t, concrete) tag acc ->
+                  if t <> sub then acc
+                  else
+                    match
+                      Hashtbl.find_opt ctx.dyn_tags
+                        (super_name, concrete)
+                    with
+                    | None ->
+                        err dummy
+                          (Printf.sprintf
+                             "dyn upcast %s -> %s: no impl %s for %s"
+                             sub super_name super_name concrete)
+                    | Some super_tag ->
+                        stmt
+                          (Expr_stmt
+                             (expr
+                                (If_expr
+                                   ( expr
+                                       (Binary
+                                          ( Eq,
+                                            expr
+                                              (Field
+                                                 ( ident "__bt_fat",
+                                                   "tag" )),
+                                            int_lit tag )),
+                                     { stmts =
+                                         [ stmt
+                                             (Return
+                                                (Some
+                                                   (expr
+                                                      (Struct_lit
+                                                         ( "__BtDyn_"
+                                                           ^ super_name,
+                                                           [ ( "tag",
+                                                               int_lit
+                                                                 super_tag );
+                                                             ( "data",
+                                                               expr
+                                                                 (Field
+                                                                    ( ident
+                                                                        "__bt_fat",
+                                                                      "data" )) ) ],
+                                                           None ))))) ];
+                                       tail = None },
+                                     None ))))
+                        :: acc)
+               ctx.dyn_tags []
+           in
+           Func
+             { fname =
+                 "__bt_dyn_upcast_" ^ sub ^ "_" ^ super_name;
+               ftparams = [];
+               params =
+                 [ mk_param "__bt_fat"
+                     (Struct_ty ("__BtDyn_" ^ sub)) ];
+               ret_ty = Struct_ty ("__BtDyn_" ^ super_name);
+               ret_borrow_origin = None;
+               body =
+                 { stmts =
+                     branches
+                     @ [ stmt
+                           (Expr_stmt
+                              (expr
+                                 (Call ("panic", [ int_lit 9602 ])))) ];
+                   tail =
+                     Some
+                       (expr
+                          (Struct_lit
+                             ( "__BtDyn_" ^ super_name,
+                               [ ("tag", int_lit 0);
+                                 ("data", int_lit 0) ],
+                               None ))) };
+               is_extern = false; is_proto = false;
+               is_variadic = false; va_name = None;
+               fcaps = None; ffails = None;
+               is_async = false; fpub = false;
+               fno_mangle = false; fspan = dummy })
+        ctx.bt_dyn_upcasts
+    in
     let bt_mutex_decls =
       let seen = Hashtbl.create 16 in
       List.concat_map
@@ -8709,16 +9133,16 @@ let transform_program (prog : program) : program =
              Hashtbl.add seen (mutex_struct_name elem) ();
              (fun elem ->
            [ Struct
-               { sname = mutex_struct_name elem; stparams = []; sopaque = false;
+               { sname = mutex_struct_name elem; stparams = []; sopaque = false; sunion = false;
                  sfields = [ ("handle", i64_ty); ("data", i64_ty) ];
                  sspan = dummy };
              Struct
-               { sname = guard_struct_name elem; stparams = []; sopaque = false;
+               { sname = guard_struct_name elem; stparams = []; sopaque = false; sunion = false;
                  sfields = [ ("handle", i64_ty); ("data", i64_ty) ];
                  sspan = dummy };
              Struct
                { sname = mutex_payload_name elem; stparams = [];
-                 sopaque = false;
+                 sopaque = false; sunion = false;
                  sfields = [ ("v", rewrite_ty elem) ];
                  sspan = dummy } ])
                elem
@@ -8767,7 +9191,7 @@ let transform_program (prog : program) : program =
           List.map
             (fun (name, fields) ->
                Struct
-                 { sname = name; stparams = []; sopaque = false;
+                 { sname = name; stparams = []; sopaque = false; sunion = false;
                    sfields = fields;
                    sspan = dummy })
             !pair_structs
@@ -8783,11 +9207,11 @@ let transform_program (prog : program) : program =
                in
                [ Struct
                    { sname = chan_slot_name elem; stparams = [];
-                     sopaque = false;
+                     sopaque = false; sunion = false;
                      sfields = slot_fields; sspan = dummy };
                  Struct
                    { sname = chan_recv_name elem; stparams = [];
-                     sopaque = false;
+                     sopaque = false; sunion = false;
                      sfields =
                        [ ("0", rewrite_ty elem); ("1", bool_ty) ];
                      sspan = dummy } ])
@@ -8869,5 +9293,5 @@ let transform_program (prog : program) : program =
         @ go_chan_externs @ go_chan_decls @ io_decls
         @ runtime_helpers (List.rev !async_kinds)
         @ List.map (fun f -> Func f) (List.rev !seg_decls)
-        @ bt_dyn_decls @ bt_mutex_decls @ ctx.bt_decls @ decls }
+        @ bt_dyn_decls @ bt_upcast_decls @ bt_mutex_decls @ ctx.bt_decls @ decls }
   end
