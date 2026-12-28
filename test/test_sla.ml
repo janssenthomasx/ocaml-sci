@@ -566,10 +566,15 @@ let test_frontend () =
     "fn f(r: &mut i32) -> &i32 { return &*r; } \
      fn main() -> i32 { let x = 1; return *f(&mut x); }"
     "does not provably borrow";
+  (* slabob r8a: the concrete instantiation [id<&mut i32>]
+     is rejected in mono by the &mut-return freeze, earlier
+     than lowering's borrow-provenance check; the rejection
+     is the same unified-rule escape ban, the message now
+     names the freeze (as the direct-return case above). *)
   expect_sla_error "reject andmut generic return"
     "fn id<T>(v: T) -> T { return v; } \
      fn main() -> i32 { let x = 1; let s = id(&mut x); return *s; }"
-    "does not provably borrow";
+    "&mut return values are frozen";
   expect_sla_error "reject andmut struct field"
     "struct S { r: &mut i32 } \
      fn main() -> i32 { let x = 1; let s = S { r: &mut x }; \

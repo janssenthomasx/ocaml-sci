@@ -2897,7 +2897,13 @@ and instantiate_fn ctx span name args =
            name
            (List.length template.ftparams)
            (List.length args));
-    Hashtbl.replace ctx.fn_started mangled ();
+    (* slabob r8a GHA fix: [fn_started] is marked only after
+       resolution and the &mut-return freeze check below have
+       succeeded.  The let-lookahead scan speculatively
+       instantiates calls and swallows errors; marking started
+       first poisoned the set, so the real rewrite returned a
+       mangled name with no registered signature and crashed
+       with [Not_found] instead of the freeze rejection. *)
     let subst = List.combine template.ftparams args in
     let params =
       List.map
@@ -2922,7 +2928,10 @@ and instantiate_fn ctx span name args =
               name)
      | _ -> ());
     (* Register the signature before rewriting the body so
-       recursive instantiations resolve. *)
+       recursive instantiations resolve.  [fn_started] and
+       [fn_sigs] are written together with no fallible step
+       between, keeping [started => signature registered]. *)
+    Hashtbl.replace ctx.fn_started mangled ();
     Hashtbl.replace ctx.fn_sigs mangled
       { template with
         fname = mangled; ftparams = []; params; ret_ty };
@@ -4301,7 +4310,13 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                  env e name args
              in
              let mangled = instantiate_fn ctx e.espan name targs in
-             let f = Hashtbl.find ctx.fn_sigs mangled in
+             let f =
+               match Hashtbl.find_opt ctx.fn_sigs mangled with
+               | Some f -> f
+               | None ->
+                   err e.espan
+                     "internal: generic instantiation missing"
+             in
              let args' =
                List.map2
                  (fun (p : param) a ->
@@ -4360,7 +4375,12 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
              name);
       let targs' = List.map (resolve_ty ctx subst e.espan) targs in
       let mangled = instantiate_fn ctx e.espan name targs' in
-      let f = Hashtbl.find ctx.fn_sigs mangled in
+      let f =
+        match Hashtbl.find_opt ctx.fn_sigs mangled with
+        | Some f -> f
+        | None ->
+            err e.espan "internal: generic instantiation missing"
+      in
       if List.length f.params <> List.length args then
         err e.espan
           (Printf.sprintf "function '%s' expects %d arguments, got %d"
@@ -5801,7 +5821,13 @@ and bt_dispatch ctx subst env (e : expr) recv mname args trait_filter =
                 infer_generic_targs ctx subst env e f.fname all_args
               in
               let mangled = instantiate_fn ctx e.espan f.fname targs in
-              let inst = Hashtbl.find ctx.fn_sigs mangled in
+              let inst =
+                match Hashtbl.find_opt ctx.fn_sigs mangled with
+                | Some inst -> inst
+                | None ->
+                    err e.espan
+                      "internal: generic instantiation missing"
+              in
               (mangled, inst.params)
             end
           in
