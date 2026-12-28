@@ -190,3 +190,41 @@ bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；AO-AV 忽略；
   已列；唯一拦路仍是内存门，达 4GB 照清单 0→5
   开建并实采 .o md5/计时基线。bob 零改动、SA 未动、
   &mut 返回冻结、SAB 未动；本节 docs-only，epoch 不升。
+
+## 04:00 第二批文件清单与合并面只读预检（2026-12-29 04:13 CST，muse104750，未构建）
+
+- 远端现核（ls-remote）：xiaomao-sla=bebc7404（epoch70，
+  上一节 docs-only checkpoint，父 cbe2e74d）、
+  bear-ocaml-asm=893034d 未动，仍为 bebc7404 祖先
+  （merge-base --is-ancestor 现核 YES），无待合并前置；
+  cbe2e74d..bebc7404 仅本清单 +52 行，合并面 8 文件
+  与第一批文件 blob 全部未变。MemAvailable 本轮约
+  499MB << 4GB 门：不本地构建、不跑编译器，只读预检。
+- 第二批文件面（bebc7404 树，blob 前8/字节现核）：
+  probes 明细（第一批只记件数，本批逐件钉盘）——
+  cold38a-work/probes 4 件：cycle3_dup.sa 758b2a24/884、
+  dag_dup.sa 729d5902/656、dup_self.sa c5ab457f/461、
+  mutual_dup.sa 2a9ddfae/732；cold38bc-work/probes
+  5 件：上 4 件同 blob，另 dup_wide.sa a386fbe0/837；
+  cold38be-work/probes 8 件：bc 5 件同 blob，另
+  fwd_only.sa 7204b5fd/349、loop_back.sa f727a68f/461、
+  loop_nested.sa 1d608463/655。三目录 probes 共 17 件、
+  8 个 distinct blob，同名文件跨目录 blob 全等，
+  无漂移副本。
+- cold38 文档面（bebc7404 树）：docs/COLD38A_STATIC_
+  AUDIT_20261227.md bf929b52/5134、cold38-gate-fix-
+  20261227.md eff7238e/2580、cold38-rollback-md5-
+  table-20261227.md 3d17fe08/3165、cold38be-static-
+  audit-20261227.md 198d6bac/11571、本清单
+  48ec2ee4/11322。旧审计/旧表数值继续作废，只作
+  刀法与格式参照（见上文各节），开建判据只认
+  03:00 节重采面 + 达 4GB 后实采 .o md5/计时。
+- tools/cold38 全树共 28 文件（exec/check/table 3 +
+  a-work 8 + bc-work 8 + be-work 9，subset8 与
+  md5gate 跨目录同 blob），第一批 + 第二批已逐件
+  钉盘，无未清单文件；开建时任一 blob 不符先重核
+  清单，不照旧表判读。
+- 结论：第二批文件齐、blob 已钉、bear 合并面未变，
+  唯一拦路仍是内存门；内存达 4GB 照清单 0→5 开建。
+  bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
+  本节 docs-only，epoch 不升。
