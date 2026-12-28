@@ -825,6 +825,22 @@ let slabob_prim_method_ret_ty (t : Sa_types.prim_type) mname :
               | Sa_types.I16 -> Sa_types.U16
               | Sa_types.I32 -> Sa_types.U32
               | _ -> Sa_types.U64))
+    | "cast_unsigned" when is_signed_ty t ->
+        Some
+          (Prim
+             (match t with
+              | Sa_types.I8 -> Sa_types.U8
+              | Sa_types.I16 -> Sa_types.U16
+              | Sa_types.I32 -> Sa_types.U32
+              | _ -> Sa_types.U64))
+    | "cast_signed" when not (is_signed_ty t) ->
+        Some
+          (Prim
+             (match t with
+              | Sa_types.U8 -> Sa_types.I8
+              | Sa_types.U16 -> Sa_types.I16
+              | Sa_types.U32 -> Sa_types.I32
+              | _ -> Sa_types.I64))
     | "abs" | "signum" when is_signed_ty t -> Some (Prim t)
     | _ -> None
   else if t = Sa_types.F64 then
@@ -1114,12 +1130,24 @@ let is_vec_ty = function Vec_ty _ -> true | _ -> false
 
 let is_slice_ty = function Slice_ty _ -> true | _ -> false
 
-(* Box payload types in this subset (unit 21 S2a2): scalar
-   payloads stored in the canonical 8-byte [Box_value] slot
-   at offset +0 — integers and bool widened to the full slot
-   (the canonical [BOX_NEW] stores [as u64]), [f64] bits, and
-   raw pointers.  String (pair) and aggregate payloads stay
-   loud rejections until a later slice models their slots.
+(* Box payload types in this subset (unit 21 S2a2, slabob
+   r8c-b aggregate slice): scalar payloads stored in the
+   canonical 8-byte [Box_value] slot at offset +0 — integers
+   and bool widened to the full slot (the canonical
+   [BOX_NEW] stores [as u64]), [f64] bits, and raw pointers.
+   Aggregate payloads (struct/enum, including the generated
+   tuple structs), [String] (the 16-byte ptr+len pair),
+   [Vec<T>] (the 32-byte home) and fixed arrays ride inline
+   in the heap block at offset +0, exactly like an
+   [Rc<T>]/[RefCell<T>] payload home minus the header: the
+   block is [alloc payload_size], construction is
+   [store_value_at] into the block, dereference/field/method
+   auto-deref reads through the block base, and the drop is
+   [release_at] on the payload followed by the block free
+   ([release_box_base] / the [Box_ty] arm of
+   [release_at_raw] already had that shape).  A recursive
+   payload ([Box<Expr>] inside [Expr]) needs no layout
+   recursion: the field slot is still the 8-byte base.
    Face3 ownership audit: an Rc/Arc/Weak handle payload also
    fits the 8-byte slot (the handle base); the box drop
    releases it through [release_at] and the word-copy sites
@@ -1129,6 +1157,7 @@ let is_slice_ty = function Slice_ty _ -> true | _ -> false
 let rec box_check_elem span elem =
   match elem with
   | Prim t when is_integer_ty t || t = Sa_types.I1 || t = Sa_types.F64 -> ()
+  | Prim Sa_types.Ptr -> ()
   | Raw_ptr -> ()
   | Box_ty inner ->
       (* unit 21 S3a L5: [Box<Box<T>>] stores the inner
@@ -1136,10 +1165,7 @@ let rec box_check_elem span elem =
       box_check_elem span inner
   | Refcell_ty _ -> ()
   | Rc_ty _ -> ()
-  | Prim Sa_types.Ptr ->
-      err span
-        "Box<string> is not in the sla unit 21 subset (string \
-         payloads are a later slice)"
+  | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _ -> ()
   | Prim t ->
       err span
         (Printf.sprintf
@@ -1149,9 +1175,18 @@ let rec box_check_elem span elem =
   | _ ->
       err span
         (Printf.sprintf
-           "Box<%s> is not in the sla unit 21 subset (scalar \
-            payloads only; aggregate payloads are a later slice)"
+           "Box<%s> is not in the sla unit 21 subset (scalar, \
+            string, Vec, array and aggregate payloads only)"
            (ty_name elem))
+
+(* Whether a Box payload rides inline in the heap block
+   (aggregate/String/Vec/array) instead of the canonical
+   8-byte scalar slot. *)
+let box_payload_inline = function
+  | Prim Sa_types.Ptr | Struct_ty _ | Enum_ty _ | Vec_ty _
+  | Array_ty _ ->
+      true
+  | _ -> false
 
 (* Normalise a parameter whose type still carries the [&T]
    borrow spelling (unit 21 slice S2): the parser unwraps it
@@ -3995,12 +4030,21 @@ and static_ty ctx env (e : expr) : ty option =
        | Some (Ref_ty (Slice_ty elem))
        | Some (Mut_ref_ty (Slice_ty elem))
        | Some (Ref_ty (Array_ty (elem, _)))
-       | Some (Mut_ref_ty (Array_ty (elem, _))) -> Some elem
+       | Some (Mut_ref_ty (Array_ty (elem, _)))
+       | Some (Box_ty (Vec_ty elem))
+       | Some (Box_ty (Array_ty (elem, _)))
+       | Some (Rc_ty (_, Vec_ty elem))
+       | Some (Rc_ty (_, Array_ty (elem, _)))
+       | Some (Refcell_ty (Vec_ty elem))
+       | Some (Refcell_ty (Array_ty (elem, _))) -> Some elem
        | Some (Prim Sa_types.Ptr) -> Some (Prim Sa_types.U8)
        | Some (Struct_ty sname)
        | Some (Ref_ty (Struct_ty sname))
        | Some (Mut_ref_ty (Struct_ty sname))
-       | Some (Rc_ty (_, Struct_ty sname)) ->
+       | Some (Rc_ty (_, Struct_ty sname))
+       | Some (Box_ty (Struct_ty sname))
+       | Some (Ref_ty (Box_ty (Struct_ty sname)))
+       | Some (Mut_ref_ty (Box_ty (Struct_ty sname))) ->
            (* slabob P0-B: tuple-struct field access [.0]
               parses as a literal index; its type is the
               positional field's. *)
@@ -4024,7 +4068,10 @@ and static_ty ctx env (e : expr) : ty option =
       (match static_ty ctx env base with
        | Some (Ref_ty (Struct_ty sname)) | Some (Struct_ty sname)
        | Some (Mut_ref_ty (Struct_ty sname))
-       | Some (Rc_ty (_, Struct_ty sname)) ->
+       | Some (Rc_ty (_, Struct_ty sname))
+       | Some (Box_ty (Struct_ty sname))
+       | Some (Ref_ty (Box_ty (Struct_ty sname)))
+       | Some (Mut_ref_ty (Box_ty (Struct_ty sname))) ->
            (match Hashtbl.find_opt ctx.structs sname with
             | Some sl ->
                 (match
@@ -4136,7 +4183,15 @@ and static_ty ctx env (e : expr) : ty option =
            (match mname with
             | "clone" -> Some (Box_ty elem)
             | "join" -> Some elem
-            | _ -> None)
+            | _ ->
+                (* slabob r8c-b: payload method through the
+                   auto-deref, like mono's infer. *)
+                static_ty ctx env
+                  { edesc =
+                      Method_call
+                        ( { edesc = Deref recv; espan = recv.espan },
+                          mname, [] );
+                    espan = e.espan })
        | Some (Enum_ty tname) when res_payloads_ty ctx tname <> None ->
            let (ok_ty, err_ty) =
              Option.get (res_payloads_ty ctx tname)
@@ -6335,7 +6390,7 @@ let check_mut_borrow_frozen ctx span (name : string) : unit =
               name v oplace))
     ctx.active_borrows
 
-let rec refcell_payload_size ctx span (elem : ty) : int =
+let rec heap_payload_size ctx span what (elem : ty) : int =
   match elem with
   | Prim Sa_types.Ptr -> 16
   | Prim _ | Raw_ptr | Box_ty _ | Refcell_ty _ | Rc_ty _ -> 8
@@ -6344,7 +6399,13 @@ let rec refcell_payload_size ctx span (elem : ty) : int =
   | Array_ty (e, n) -> n * array_elem_stride ctx span e
   | _ ->
       err span
-        ("RefCell<" ^ ((ty_name elem)) ^ "> is not in the sla unit 21 subset")
+        (what ^ "<" ^ ((ty_name elem)) ^ "> is not in the sla unit 21 subset")
+
+and refcell_payload_size ctx span (elem : ty) : int =
+  heap_payload_size ctx span "RefCell" elem
+
+and box_payload_size ctx span (elem : ty) : int =
+  heap_payload_size ctx span "Box" elem
 
 and refcell_clone ctx span (opnd : operand) (elem : ty) : string =
   (* Clone-transfer a RefCell value: a fresh block holding a
@@ -8499,6 +8560,22 @@ and string_operand ctx env (e : expr) : string * string =
             | _ ->
                 err e.espan
                   ("undefined variable '" ^ (name) ^ "'")))
+  | Deref inner
+    when (match static_ty ctx env inner with
+          | Some (Box_ty (Prim Sa_types.Ptr))
+          | Some (Refcell_ty (Prim Sa_types.Ptr))
+          | Some (Rc_ty (_, Prim Sa_types.Ptr)) -> true
+          | _ -> false) ->
+      (* slabob r8c-b: [*box_string] reads the (ptr, len)
+         pair inline in the block. *)
+      let (addr, _pointee) = deref_pointer ctx env inner in
+      let p = fresh_reg ctx in
+      emit ctx ((p) ^ " = load " ^ (addr) ^ "+0 as ptr");
+      let l = fresh_reg ctx in
+      emit ctx ((l) ^ " = load " ^ (addr) ^ "+8 as u64");
+      Hashtbl.replace ctx.str_lens p l;
+      Hashtbl.replace ctx.str_durable p true;
+      (p, l)
   | Deref inner -> string_operand ctx env inner
   | If_expr _ | Match_expr _ | Unsafe_expr _ ->
       let (opnd, ty) = lower_expr ctx env ~expected:(Some (Prim Sa_types.Ptr)) e in
@@ -9058,6 +9135,16 @@ and lower_array_repeat ctx env ~expected (e : expr) v n : operand * ty =
 (* Lower an array-valued expression to its home register. *)
 and lower_array_value ctx env (e : expr) : string * ty * int =
   match e.edesc with
+  | Deref inner
+    when (match static_ty ctx env inner with
+          | Some (Box_ty (Array_ty _))
+          | Some (Refcell_ty (Array_ty _))
+          | Some (Rc_ty (_, Array_ty _)) -> true
+          | _ -> false) ->
+      let (addr, pointee) = deref_pointer ctx env inner in
+      (match pointee with
+       | Some (Array_ty (elem, n)) -> (addr, elem, n)
+       | _ -> err e.espan "internal: deref array home of a non-array payload")
   | Ident name ->
       (match List.assoc_opt name env with
        | None ->
@@ -9243,6 +9330,12 @@ and lower_index_read_rest ctx env (e : expr) target idx : operand * ty =
        | Some root -> check_view_read ctx e.espan root
        | None -> ()));
   match static_ty ctx env target with
+  | Some (Box_ty (Vec_ty _ | Array_ty _ | Struct_ty _))
+  | Some (Rc_ty (_, (Vec_ty _ | Array_ty _ | Struct_ty _)))
+  | Some (Refcell_ty (Vec_ty _ | Array_ty _ | Struct_ty _)) ->
+      (* slabob r8c-b: index through the handle payload *)
+      lower_index_read_rest ctx env e
+        { target with edesc = Deref target } idx
   | Some (Vec_ty elem) -> lower_vec_index_read ctx env e target idx elem
   | Some (Slice_ty elem) ->
       lower_slice_index_read ctx env e target idx elem
@@ -11620,6 +11713,17 @@ and iter_filter ctx env (e : expr) src elem c : operand * ty =
    element type. *)
 and lower_vec_value ctx env ?expected (e : expr) : string * ty =
   match e.edesc with
+  | Deref inner
+    when (match static_ty ctx env inner with
+          | Some (Box_ty (Vec_ty _)) | Some (Refcell_ty (Vec_ty _))
+          | Some (Rc_ty (_, Vec_ty _)) -> true
+          | _ -> false) ->
+      (* slabob r8c-b: [*box_vec] home is the payload home
+         inside the block (Rc: base+16). *)
+      let (addr, pointee) = deref_pointer ctx env inner in
+      (match pointee with
+       | Some (Vec_ty elem) -> (addr, elem)
+       | _ -> err e.espan "internal: deref Vec home of a non-Vec payload")
   | Ident name ->
       (match List.assoc_opt name env with
        | Some (reg, Vec_ty elem, _) -> (reg, elem)
@@ -15082,6 +15186,29 @@ and aggregate_home ctx env (e : expr) : string * ty =
       let (reg, ty, _pinned) = lookup_env e.espan env name in
       (match ty with
        | Struct_ty _ | Enum_ty _ -> (reg, ty)
+       | Box_ty ((Struct_ty _ | Enum_ty _) as elem) ->
+           (* slabob r8c-b: a Box binding's aggregate home is
+              its block base (through the caller's slot for a
+              [&Box] binding). *)
+           if Hashtbl.mem ctx.ref_slots reg then begin
+             let home = fresh_reg ctx in
+             emit ctx
+               (Printf.sprintf "%s = load %s+0 as ptr" home reg);
+             (home, elem)
+           end else (reg, elem)
+       | Rc_ty (_, ((Struct_ty _ | Enum_ty _) as elem)) ->
+           let base =
+             if Hashtbl.mem ctx.ref_slots reg then begin
+               let b = fresh_reg ctx in
+               emit ctx
+                 (Printf.sprintf "%s = load %s+0 as ptr" b reg);
+               b
+             end else reg
+           in
+           let home = fresh_reg ctx in
+           emit ctx
+             (Printf.sprintf "%s = ptr_add %s, 16" home base);
+           (home, elem)
        | _ ->
            err e.espan
              (Printf.sprintf
@@ -15089,15 +15216,36 @@ and aggregate_home ctx env (e : expr) : string * ty =
                 (ty_name ty))))
   | Field (base, fname)
     when (match static_ty ctx env base with
-          | Some (Rc_ty (_, (Struct_ty _ | Enum_ty _))) -> true
+          | Some (Rc_ty (_, (Struct_ty _ | Enum_ty _)))
+          | Some (Box_ty (Struct_ty _ | Enum_ty _))
+          | Some (Ref_ty (Box_ty (Struct_ty _ | Enum_ty _)))
+          | Some (Mut_ref_ty (Box_ty (Struct_ty _ | Enum_ty _))) ->
+              true
           | _ -> false) ->
       let (opnd, bty) = lower_expr ctx env ~expected:None base in
       let payload_ty =
-        match bty with Rc_ty (_, t) -> t | _ -> bty
+        match bty with
+        | Rc_ty (_, t) | Box_ty t | Ref_ty (Box_ty t)
+        | Mut_ref_ty (Box_ty t) ->
+            t
+        | _ -> bty
       in
-      let home = fresh_reg ctx in
-      emit ctx
-        (Printf.sprintf "%s = ptr_add %s, 16" home (operand_text opnd));
+      let home =
+        match bty with
+        | Rc_ty _ ->
+            let home = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = ptr_add %s, 16" home
+                 (operand_text opnd));
+            home
+        | Ref_ty (Box_ty _) | Mut_ref_ty (Box_ty _) ->
+            let home = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = load %s+0 as ptr" home
+                 (operand_text opnd));
+            home
+        | _ -> operand_text opnd
+      in
       (match payload_ty with
        | Struct_ty sname ->
            let sl = struct_layout ctx e.espan sname in
@@ -15677,19 +15825,38 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
                   "iterator fields are not in the sla unit 20 \
                    subset (iterators cannot be stored)"
             | Ty_var _ | Generic_ty _ | Future_ty _ | Task_ty _ -> err e.espan "internal: generic type was not monomorphized"))
-  | Some (Rc_ty (_, Struct_ty sname)) ->
-      (* BC: [rc.field] auto-derefs to the payload home. *)
+  | Some
+      ( Rc_ty (_, Struct_ty sname)
+      | Box_ty (Struct_ty sname)
+      | Ref_ty (Box_ty (Struct_ty sname))
+      | Mut_ref_ty (Box_ty (Struct_ty sname)) ) ->
+      (* BC / slabob r8c-b: [rc.field] / [box.field]
+         auto-derefs to the payload home (Rc payload at
+         base+16, Box payload inline at the block base; a
+         [&Box] value is the slot holding the base). *)
       let sl = struct_layout ctx e.espan sname in
       (match List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields with
        | None ->
            err e.espan
              (Printf.sprintf "struct '%s' has no field '%s'" sname fname)
        | Some (_, fty, off) ->
-           let (opnd, _ty) = lower_expr ctx env ~expected:None base in
-           let home = fresh_reg ctx in
-           emit ctx
-             (Printf.sprintf "%s = ptr_add %s, 16" home
-                (operand_text opnd));
+           let (opnd, bty) = lower_expr ctx env ~expected:None base in
+           let home =
+             match bty with
+             | Rc_ty _ ->
+                 let home = fresh_reg ctx in
+                 emit ctx
+                   (Printf.sprintf "%s = ptr_add %s, 16" home
+                      (operand_text opnd));
+                 home
+             | Ref_ty (Box_ty _) | Mut_ref_ty (Box_ty _) ->
+                 let home = fresh_reg ctx in
+                 emit ctx
+                   (Printf.sprintf "%s = load %s+0 as ptr" home
+                      (operand_text opnd));
+                 home
+             | _ -> operand_text opnd
+           in
            (match fty with
             | Prim Sa_types.Ptr ->
                 let a = addr_of ctx home off in
@@ -18624,6 +18791,31 @@ and lower_prim_builtin ctx env (e : expr) recv
               | _ -> Sa_types.U64
             in
             (Reg (select cond neg a uty), Prim uty)
+        | "cast_unsigned" when signed ->
+            (* slabob r8c-b: same-width bit reinterpretation
+               ([fd.cast_unsigned()] in bob path_key); the
+               wrap to the unsigned width zero-extends. *)
+            arity 0;
+            let a = eval_recv () in
+            let uty =
+              match t with
+              | Sa_types.I8 -> Sa_types.U8
+              | Sa_types.I16 -> Sa_types.U16
+              | Sa_types.I32 -> Sa_types.U32
+              | _ -> Sa_types.U64
+            in
+            (wrap ctx e.espan (Reg a) uty, Prim uty)
+        | "cast_signed" when not signed ->
+            arity 0;
+            let a = eval_recv () in
+            let sty =
+              match t with
+              | Sa_types.U8 -> Sa_types.I8
+              | Sa_types.U16 -> Sa_types.I16
+              | Sa_types.U32 -> Sa_types.I32
+              | _ -> Sa_types.I64
+            in
+            (wrap ctx e.espan (Reg a) sty, Prim sty)
         | "abs" when signed ->
             arity 0;
             let a = eval_recv () in
@@ -19161,7 +19353,7 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
     when (match inner with
           | Vec_ty _ | Slice_ty _ | Array_ty _ | Struct_ty _
           | Enum_ty _ | Prim Sa_types.Ptr | Prim Sa_types.F64
-          | Prim Sa_types.F32 -> true
+          | Prim Sa_types.F32 | Box_ty _ | Rc_ty _ | Refcell_ty _ -> true
           | _ -> false) ->
       lower_method_call ctx env e
         { recv with edesc = Deref recv } mname args
@@ -20269,22 +20461,44 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            let (opnd, _ty) = lower_expr ctx env ~expected:None recv in
            let (base, _mat) = ptr_reg_of ctx opnd in
            let b = fresh_reg ctx in
-           emit ctx (b ^ " = alloc 8");
-           (match elem with
-            | Rc_ty (kind, _) ->
-                (* Face3: the cloned box owns a second handle,
-                   so the payload count bumps; both box drops
-                   then decrement exactly once each. *)
-                let w = fresh_reg ctx in
-                emit ctx (w ^ " = load " ^ base ^ "+0 as ptr");
-                if kind = Weak then rc_bump_weak ctx kind w
-                else rc_bump ctx kind w;
-                emit ctx ("store " ^ b ^ "+0, " ^ w ^ " as ptr");
-                emit ctx ("^" ^ w)
-            | _ ->
-                let w = fresh_reg ctx in
-                emit ctx (w ^ " = load " ^ base ^ "+0 as u64");
-                emit ctx ("store " ^ b ^ "+0, " ^ w ^ " as u64"));
+           if box_payload_inline elem then begin
+             (* slabob r8c-b: clone of an inline payload is a
+                fresh block holding a deep copy of the payload
+                home (Vec fields/buffers duplicated by
+                [copy_aggregate]/[vec_copy_into]; nested Box
+                slots byte-copy and share, the existing
+                aggregate-copy alias policy). *)
+             emit ctx
+               (b ^ " = alloc "
+                ^ string_of_int (box_payload_size ctx e.espan elem));
+             (match elem with
+              | Struct_ty _ | Enum_ty _ ->
+                  copy_aggregate ctx e.espan b base elem
+              | Vec_ty inner -> vec_copy_into ctx e.espan b base inner
+              | Array_ty _ ->
+                  copy_bytes ctx b base
+                    (box_payload_size ctx e.espan elem);
+                  deep_fixup ctx e.espan b base elem
+              | Prim Sa_types.Ptr -> copy_bytes ctx b base 16
+              | _ -> err e.espan "internal: Box clone of a rejected element")
+           end else begin
+             emit ctx (b ^ " = alloc 8");
+             (match elem with
+              | Rc_ty (kind, _) ->
+                  (* Face3: the cloned box owns a second handle,
+                     so the payload count bumps; both box drops
+                     then decrement exactly once each. *)
+                  let w = fresh_reg ctx in
+                  emit ctx (w ^ " = load " ^ base ^ "+0 as ptr");
+                  if kind = Weak then rc_bump_weak ctx kind w
+                  else rc_bump ctx kind w;
+                  emit ctx ("store " ^ b ^ "+0, " ^ w ^ " as ptr");
+                  emit ctx ("^" ^ w)
+              | _ ->
+                  let w = fresh_reg ctx in
+                  emit ctx (w ^ " = load " ^ base ^ "+0 as u64");
+                  emit ctx ("store " ^ b ^ "+0, " ^ w ^ " as u64"))
+           end;
            (Reg b, Box_ty elem)
        | "join", [] ->
            (match elem with
@@ -20320,10 +20534,48 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                  | _ -> ());
                 (wrap ctx e.espan (Reg r) t, Prim t)
             | _ -> err e.espan "join payload must be an integer")
-       | _ ->
-           err e.espan
-             (Printf.sprintf
-                "Box/Rc/Arc has no method '%s' in the sla subset                  (clone and join are modelled)" mname))
+       | _ -> (
+           (* slabob r8c-b: auto-deref to a payload method
+              ([box_mesh.bind()], [box_vec.len()],
+              [box_string.as_bytes()]); the payload home is
+              the block base.  A user [clone] on the payload
+              does not shadow [Box::clone] above. *)
+           match elem with
+           | Struct_ty tname | Enum_ty tname -> (
+               match slabob_user_methods ctx tname mname with
+               | [ (_, (f, (Self_copy | Self_ref | Self_mut))) ] ->
+                   let (opnd, _ty) =
+                     lower_expr ctx env ~expected:None recv
+                   in
+                   let (base, _mat) = ptr_reg_of ctx opnd in
+                   lower_user_call ctx env e f args (Some base)
+               | [ (_, (_, No_self)) ] ->
+                   err e.espan
+                     (Printf.sprintf
+                        "'%s::%s' is an associated function \
+                         without a receiver; call it as \
+                         %s::%s(...)"
+                        tname mname tname mname)
+               | [] ->
+                   err e.espan
+                     (Printf.sprintf
+                        "Box<%s> has no method '%s' in the sla \
+                         subset (clone, join and payload \
+                         methods are modelled)"
+                        (ty_name elem) mname)
+               | cands ->
+                   err e.espan
+                     (Printf.sprintf
+                        "method '%s' on %s is ambiguous in the \
+                         slabob subset (%d trait impls provide it)"
+                        mname tname (List.length cands)))
+           | Vec_ty _ | Prim Sa_types.Ptr | Array_ty _ ->
+               lower_method_call ctx env e
+                 { recv with edesc = Deref recv } mname args
+           | _ ->
+               err e.espan
+                 (Printf.sprintf
+                    "Box/Rc/Arc has no method '%s' in the sla subset                  (clone and join are modelled)" mname)))
   | Some (Array_ty (elem, n)) ->
       (match (mname, args) with
        | "fill", [ v ] ->
@@ -21075,6 +21327,24 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
                                 let b: Box<i32> = Box::new(v);)"))
              in
              box_check_elem e.espan elem;
+             if box_payload_inline elem then begin
+               (* slabob r8c-b: aggregate/String/Vec/array
+                  payload inline in the heap block (the
+                  [Rc::new] shape without the count header):
+                  [store_value_at] fills the payload home at
+                  +0, deep-copying a live binding and moving
+                  a fresh literal, like every aggregate
+                  store. *)
+               let b = fresh_reg ctx in
+               emit ctx
+                 ((b) ^ " = alloc "
+                  ^ string_of_int (box_payload_size ctx e.espan elem));
+               store_value_at ctx env v.espan b 0 elem v;
+               consume_place_expr ctx env v
+                 "by the Box::new argument"
+                 ~record_loop_ident:false;
+               (Reg b, Box_ty elem)
+             end else begin
              let (opnd, vty) =
                lower_expr ctx env ~expected:(Some elem) v
              in
@@ -21120,6 +21390,7 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
                     ("store " ^ (b) ^ "+0, " ^ ((operand_text opnd)) ^ " as ptr")
               | _ -> err e.espan "internal: Box store of a rejected element");
              (Reg b, Box_ty elem)
+             end
          | _ -> err e.espan "Box::new() takes exactly one argument")
     | "into_raw" ->
         (match args with
@@ -26958,7 +27229,12 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
   match e.edesc with
   | Field (base, fname) ->
       (match static_ty ctx env base with
-       | Some (Ref_ty (Struct_ty sname)) | Some (Struct_ty sname) ->
+       | Some (Ref_ty (Struct_ty sname)) | Some (Struct_ty sname)
+       | Some (Mut_ref_ty (Struct_ty sname))
+       | Some (Box_ty (Struct_ty sname))
+       | Some (Ref_ty (Box_ty (Struct_ty sname)))
+       | Some (Mut_ref_ty (Box_ty (Struct_ty sname)))
+       | Some (Rc_ty (_, Struct_ty sname)) ->
            let sl = struct_layout ctx e.espan sname in
            (match
               List.find_opt (fun (n, _, _) -> n = fname) sl.sl_fields

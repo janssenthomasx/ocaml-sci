@@ -330,6 +330,16 @@ let slabob_prim_method_ret ctx (t : Sa_types.prim_type) mname :
     | "rotate_left" | "rotate_right" -> Some (Prim t)
     | "unsigned_abs" when slabob_is_signed_prim t ->
         Some (Prim (slabob_unsigned_counterpart t))
+    | "cast_unsigned" when slabob_is_signed_prim t ->
+        Some (Prim (slabob_unsigned_counterpart t))
+    | "cast_signed" when not (slabob_is_signed_prim t) ->
+        Some
+          (Prim
+             (match t with
+              | Sa_types.U8 -> Sa_types.I8
+              | Sa_types.U16 -> Sa_types.I16
+              | Sa_types.U32 -> Sa_types.I32
+              | _ -> Sa_types.I64))
     | "abs" | "signum" when slabob_is_signed_prim t ->
         Some (Prim t)
     | _ -> None
@@ -350,6 +360,7 @@ let slabob_prim_method_args (t : Sa_types.prim_type) mname :
       Some [ Prim Sa_types.U32 ]
   | "clamp" -> Some [ Prim t; Prim t ]
   | "wrapping_neg" | "unsigned_abs" | "abs" | "signum"
+  | "cast_unsigned" | "cast_signed"
   | "is_nan" | "is_finite" | "is_infinite" -> Some []
   | "checked_add" | "checked_sub" | "checked_mul"
   | "checked_div" | "checked_rem" | "wrapping_add"
@@ -1639,6 +1650,10 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
   | Call ("__derive_coll_contains", _) -> Some (Prim Sa_types.I1)
   | Call ("__derive_empty_slice", _) ->
       Some (Slice_ty (Prim Sa_types.U8))
+  | Call ("fstat", [ _; _ ])
+    when Sla_error.is_rattle_compat ()
+         && not (Hashtbl.mem ctx.fn_sigs "fstat") ->
+      Some (Prim Sa_types.I32)
   | Call (name, args) ->
       (match List.assoc_opt name !(ctx.dyn_subst) with
        | Some (helper, _) -> (
@@ -1764,6 +1779,21 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
            Some (Struct_ty "__SlaDuration")
        | (("std::thread" | "thread"), "sleep") | (("std::process" | "process"), "exit") ->
            Some (Prim Sa_types.Void)
+       | ("std::env" | "env"), "args" ->
+           Some (Vec_ty (Prim Sa_types.Ptr))
+       | ("std::thread" | "thread"), "scope" -> (
+           (* serial downgrade: the scope result is the
+              closure body result *)
+           match args with
+           | [ { edesc = Closure ([ p ], body); _ } ] ->
+               infer_ty ctx subst
+                 ((p.cpname, Struct_ty "__SlaThreadScope") :: env)
+                 body
+           | _ -> None)
+       | ( "std::os::linux" | "os::linux" | "linux" | "std::os"
+         | "os" ),
+         "fstat" ->
+           Some (Prim Sa_types.I32)
        | "String", ("new" | "with_capacity" | "from") ->
            Some (Prim Sa_types.Ptr)
        | ( ("std::str" | "str" | "String"),
@@ -2206,6 +2236,11 @@ and arm_env ctx _subst env sty (arm : match_arm) : env =
 
 and infer_method_ty ctx subst env e recv mname args =
   let rty = infer_ty ctx subst env recv in
+  (match (rty, mname) with
+   | Some (Struct_ty "__SlaThreadScope"),
+     ("spawn_with_stack" | "spawn") ->
+       Some (Prim Sa_types.I64)
+   | _ ->
   (* slabob r8a: checked-index [at_mut]/[far_mut] on a
      Vec/array/slice inlines to the element place (below),
      so no [&mut] return value ever exists; infer the
@@ -2785,7 +2820,7 @@ and infer_method_ty ctx subst env e recv mname args =
                  | Some (Map_ty _) -> Some (Prim Sa_types.I32)
                  | _ -> None)
             | _ -> None)
-       | _ -> None))))))
+       | _ -> None)))))))
 
 (* Result type of a one-parameter closure applied to a
    payload of type [payload] (the [Option.map]/[and_then]
@@ -4273,6 +4308,31 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       let m = register_res ctx ok_ty err_ty in
       let v' = rewrite_expr ctx subst env ~expected:(Some payload) v in
       mk (Enum_lit (m, cname, [ ("0", v') ]))
+  | Call ("fstat", [ fd; buf ])
+    when Sla_error.is_rattle_compat ()
+         && not (Hashtbl.mem ctx.fn_sigs "fstat")
+         && not (Hashtbl.mem ctx.gfns "fstat")
+         && List.assoc_opt "fstat" env = None ->
+      (* slabob r8c-b: bare [fstat] imported from
+         [std::os::linux] (bob cli.rt path_key) over the SA
+         [sa_fstat] extern; see the qualified assoc form. *)
+      let buf' =
+        match buf.edesc with
+        | Ref_mut place | Ref place ->
+            { edesc =
+                Call
+                  ( "__str_slice",
+                    [ place;
+                      { edesc = Int_lit ("0", None);
+                        espan = buf.espan } ] );
+              espan = buf.espan }
+        | _ -> buf
+      in
+      mk
+        (Call
+           ( "__sla_fstat",
+             [ rewrite_expr ctx subst env ~expected:None fd;
+               rewrite_expr ctx subst env ~expected:None buf' ] ))
   | Call (name, args) ->
       (match List.assoc_opt name !(ctx.dyn_subst) with
        | Some (helper, cap_names) ->
@@ -4326,7 +4386,8 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
              let args' =
                List.map2
                  (fun (p : param) a ->
-                    rewrite_expr ctx subst env ~expected:(Some p.pty) a)
+                    rewrite_expr ctx subst env ~expected:(Some p.pty)
+                      (coerce_deref_param ctx subst env p a))
                  f.params args
              in
              mk (Call (mangled, args'))
@@ -4341,7 +4402,11 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                         Some (List.nth f.params i).pty
                       else None
                     in
-                    rewrite_expr ctx subst env ~expected a)
+                    rewrite_expr ctx subst env ~expected
+                      (if i < nfixed then
+                         coerce_deref_param ctx subst env
+                           (List.nth f.params i) a
+                       else a))
                  args
              in
              mk (Call (f.fname, args'))
@@ -4360,7 +4425,11 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                              Some (List.nth f.params i).pty
                            else None
                          in
-                         rewrite_expr ctx subst env ~expected a)
+                         rewrite_expr ctx subst env ~expected
+                           (if i < nfixed then
+                              coerce_deref_param ctx subst env
+                                (List.nth f.params i) a
+                            else a))
                       args
                   in
                   mk (Call (name, args'))
@@ -4394,7 +4463,8 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       let args' =
         List.map2
           (fun (p : param) a ->
-             rewrite_expr ctx subst env ~expected:(Some p.pty) a)
+             rewrite_expr ctx subst env ~expected:(Some p.pty)
+                      (coerce_deref_param ctx subst env p a))
           f.params args
       in
       mk (Call (mangled, args'))
@@ -4624,6 +4694,76 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                  List.map
                    (rewrite_expr ctx subst env ~expected:None)
                    args ))
+      | ("std::env" | "env"), "args", []
+        when Sla_error.is_rattle_compat () ->
+          (* slabob r8c-b: [std::env::args()] materialises the
+             whole argv as a [Vec<String>] through the
+             generated runtime helper over [sys_argc]/
+             [sys_argv] (bob's only use collects it into a
+             [Vec<String>], cli.rt run).  Non-UTF-8 arguments
+             become empty strings there. *)
+          Sla_error.warn e.espan
+            "std::env::args is materialised as a Vec<String> \
+             in the slabob subset (non-UTF-8 arguments \
+             become empty strings)";
+          mk (Call ("__sla_env_args", []))
+      | ("std::thread" | "thread"), "scope", [ clo ]
+        when Sla_error.is_rattle_compat () -> (
+          (* slabob r8c-b: [thread::scope] serial downgrade.
+             The scope closure runs on the current thread;
+             each [scope.spawn_with_stack(stack, move || f())]
+             inside it runs its closure immediately, in
+             order (see [rewrite_method_call]).  The crew
+             contract (run [f] once per thread, work split
+             by Mutex/Atomic) stays functionally covered,
+             with no parallelism and the requested stack
+             size ignored. *)
+          Sla_error.warn e.espan
+            "std::thread::scope is downgraded to serial \
+             execution on the current thread in the slabob \
+             subset (spawn_with_stack closures run \
+             immediately in order; no parallelism, stack \
+             size ignored)";
+          match clo.edesc with
+          | Closure ([ p ], body) ->
+              let env' =
+                (p.cpname, Struct_ty "__SlaThreadScope") :: env
+              in
+              rewrite_expr ctx subst env' ~expected body
+          | Closure _ ->
+              err e.espan
+                "std::thread::scope closure takes exactly \
+                 one parameter (the scope) in the slabob \
+                 subset"
+          | _ ->
+              err e.espan
+                "std::thread::scope takes a closure literal \
+                 in the slabob subset (recorded blocker)")
+      | ( "std::os::linux" | "os::linux" | "linux" | "std::os"
+        | "os" ),
+        "fstat",
+        [ fd; buf ]
+        when Sla_error.is_rattle_compat () ->
+          (* slabob r8c-b: [fstat(fd, &mut stat)] over the SA
+             [sa_fstat] extern through the generated helper;
+             the buffer place becomes its full slice view. *)
+          let buf' =
+            match buf.edesc with
+            | Ref_mut place | Ref place ->
+                { edesc =
+                    Call
+                      ( "__str_slice",
+                        [ place;
+                          { edesc = Int_lit ("0", None);
+                            espan = buf.espan } ] );
+                  espan = buf.espan }
+            | _ -> buf
+          in
+          mk
+            (Call
+               ( "__sla_fstat",
+                 [ rewrite_expr ctx subst env ~expected:None fd;
+                   rewrite_expr ctx subst env ~expected:None buf' ] ))
       | _, ("at_mut" | "far_mut" | "at" | "far"), [ recv; idx ]
         when (let rec indexable = function
                 | Vec_ty _ | Array_ty _ | Slice_ty _ -> true
@@ -4765,14 +4905,16 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
         | Some (f, No_self) when List.length f.params = List.length args ->
             List.map2
               (fun (p : param) a ->
-                 rewrite_expr ctx subst env ~expected:(Some p.pty) a)
+                 rewrite_expr ctx subst env ~expected:(Some p.pty)
+                      (coerce_deref_param ctx subst env p a))
               f.params args
         | Some (f, (Self_copy | Self_ref | Self_mut))
           when List.length f.params = List.length args ->
             (* [Type::method(recv, ...)] inherent qualified *)
             List.map2
               (fun (p : param) a ->
-                 rewrite_expr ctx subst env ~expected:(Some p.pty) a)
+                 rewrite_expr ctx subst env ~expected:(Some p.pty)
+                      (coerce_deref_param ctx subst env p a))
               f.params args
         | _ ->
             List.map (rewrite_expr ctx subst env ~expected:None) args
@@ -5828,6 +5970,41 @@ and coerce_deref_arg ctx subst env expected (a : expr) =
       | _ -> a)
   | _ -> a
 
+(* slabob r8c-b: Deref coercion against a borrow parameter
+   ([eval(x)] with [x: Box<Expr>] against [&Expr], bob
+   lang.rt; [f(&box)] likewise): materialise [&*x] /
+   [&mut *x] through the Box/Rc layers.  An argument
+   already at the pointee type, or a plain by-value
+   parameter, is untouched. *)
+and coerce_deref_param ctx subst env (p : param) (a : expr) =
+  if not (p.pref || p.pmut) then a
+  else
+    match infer_ty ctx subst env a with
+    | Some aty ->
+        let rec layers = function
+          | Rc_ty (_, t) | Box_ty t -> 1 + layers t
+          | Ref_ty t | Mut_ref_ty t -> layers t
+          | t -> if t = p.pty then 0 else -100
+        in
+        let n = layers aty in
+        if n <= 0 then a
+        else begin
+          let inner =
+            match a.edesc with
+            | Ref place | Ref_mut place -> place
+            | _ -> a
+          in
+          let rec wrap i e =
+            if i = 0 then e
+            else
+              wrap (i - 1) { edesc = Deref e; espan = a.espan }
+          in
+          let place = wrap n inner in
+          { edesc = (if p.pmut then Ref_mut place else Ref place);
+            espan = a.espan }
+        end
+    | None -> a
+
 and bt_dispatch ctx subst env (e : expr) recv mname args trait_filter =
   match infer_ty ctx subst env recv with
   | Some recv_ty
@@ -5880,6 +6057,65 @@ and bt_dispatch ctx subst env (e : expr) recv mname args trait_filter =
 and rewrite_method_call ?(expected : ty option) ctx subst env
     (e : expr) recv mname args =
   let mk edesc = { edesc; espan = e.espan } in
+  (* slabob r8c-b: [scope.spawn_with_stack(stack, move || f())]
+     / [scope.spawn(move || f())] inside the serial
+     [thread::scope] downgrade runs the closure immediately
+     on the current thread (captures read/write the live
+     places, which is exactly the serial semantics); the
+     stack argument is evaluated and discarded, and the
+     result is a dummy handle word (a [.join()] on it stays
+     loud). *)
+  let scope_spawn =
+    match (mname, args) with
+    | ("spawn_with_stack" | "spawn"), _
+      when Sla_error.is_rattle_compat ()
+           && (match infer_ty ctx subst env recv with
+               | Some (Struct_ty "__SlaThreadScope") -> true
+               | _ -> false) -> (
+        match (mname, args) with
+        | "spawn_with_stack", [ stack; clo ] -> Some (Some stack, clo)
+        | "spawn", [ clo ] -> Some (None, clo)
+        | _ ->
+            err e.espan
+              (Printf.sprintf
+                 "scope.%s argument count in the slabob subset"
+                 mname))
+    | _ -> None
+  in
+  match scope_spawn with
+  | Some (stack, clo) -> (
+      match clo.edesc with
+      | Closure ([], body) ->
+          let stack_stmts =
+            match stack with
+            | Some s ->
+                [ { sdesc =
+                      Expr_stmt
+                        (rewrite_expr ctx subst env ~expected:None s);
+                    sspan = e.espan } ]
+            | None -> []
+          in
+          let body' =
+            rewrite_expr ctx subst env ~expected:None body
+          in
+          mk
+            (Unsafe_expr
+               { stmts =
+                   stack_stmts
+                   @ [ { sdesc = Expr_stmt body'; sspan = e.espan } ];
+                 tail =
+                   Some
+                     { edesc = Int_lit ("0", None);
+                       espan = e.espan } })
+      | Closure _ ->
+          err e.espan
+            "scope spawn closure takes no parameters in the \
+             slabob subset"
+      | _ ->
+          err e.espan
+            "scope spawn takes a closure literal in the \
+             slabob subset (recorded blocker)")
+  | None -> (
   (* slabob r8a: checked-index [at_mut]/[far_mut] place
      inline (see [infer_method_ty]): the call becomes
      [&mut recv[i]], a place borrow, never a [&mut] return
@@ -6317,7 +6553,8 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
                       List.map2
                         (fun (p : param) a ->
                            rewrite_expr ctx subst env
-                             ~expected:(Some p.pty) a)
+                             ~expected:(Some p.pty)
+                             (coerce_deref_param ctx subst env p a))
                         (List.tl f.params) args
                   | _ ->
                       List.map
@@ -6337,7 +6574,8 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
                       List.map2
                         (fun (p : param) a ->
                            rewrite_expr ctx subst env
-                             ~expected:(Some p.pty) a)
+                             ~expected:(Some p.pty)
+                             (coerce_deref_param ctx subst env p a))
                         (List.tl f.params) args
                   | _ -> (
                       match slabob_prim_method_args t mname with
@@ -6361,7 +6599,7 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
       mk
         (Method_call
            ( recv', mname,
-             List.map (rewrite_expr ctx subst env ~expected:None) args ))))))))
+             List.map (rewrite_expr ctx subst env ~expected:None) args )))))))))
 
 and rewrite_iter_closure ctx subst env (e : expr) (c : expr) elem =
   match c.edesc with

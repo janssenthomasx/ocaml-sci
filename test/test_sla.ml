@@ -10747,6 +10747,125 @@ let test_slabob_rattle () =
      impl Piece for Sep { fn val(&self) -> i64 { 42 } } \
      fn main() -> i32 { return Sep.val() as i32; }"
     42;
+
+  (* slabob r8c-b: Box aggregate payload (bob Box<Mesh> /
+     Box<Expr> / Option<Box<..>>): the payload home is
+     inline in the block, field/method/index access
+     auto-derefs, clone deep-copies, and a Box argument
+     coerces to a borrow parameter. *)
+  expect_run "slabob r8cb box aggregate struct exit42"
+    "@rattle_compat; \
+     struct Mesh { a: i64, b: i64, v: Vec<i64> } \
+     impl Mesh { \
+       fn total(&self) -> i64 { return self.a + self.b; } \
+       fn bump(&mut self) { self.a = self.a + 1; } } \
+     fn read(m: &Mesh) -> i64 { return m.total(); } \
+     fn main() -> i32 { \
+       let mut m = Box::new(Mesh { a: 10, b: 20, v: Vec::new() }); \
+       m.v.push(3); m.bump(); \
+       let mut c = m.clone(); c.a = 100; c.v.push(9); \
+       return if m.a == 11 && c.a == 100 && m.v.len() == 1 \
+           && c.v.len() == 2 && m.v[0] == 3 \
+           && read(m) == 31 && read(&*m) == 31 \
+         { 42 } else { 1 }; }"
+    42;
+  expect_run "slabob r8cb box recursive enum exit42"
+    "@rattle_compat; \
+     enum Expr { Num(i64), Neg(Box<Expr>), \
+       Bin(Box<Expr>, Box<Expr>) } \
+     fn eval(e: &Expr) -> i64 { \
+       return match e { \
+         Expr::Num(n) => *n, \
+         Expr::Neg(x) => 0 - eval(x), \
+         Expr::Bin(a, b) => eval(a) + eval(b) }; } \
+     fn bx(e: Expr) -> Box<Expr> { return Box::new(e); } \
+     fn main() -> i32 { \
+       let e = Expr::Bin(bx(Expr::Num(50)), \
+         bx(Expr::Neg(bx(Expr::Num(8))))); \
+       return eval(&e) as i32; }"
+    42;
+  expect_run "slabob r8cb box option field tuple exit42"
+    "@rattle_compat; \
+     struct Mesh { a: i64 } \
+     struct Holder { inner: Box<Mesh>, tag: i64 } \
+     fn main() -> i32 { \
+       let h = Holder { inner: Box::new(Mesh { a: 20 }), tag: 1 }; \
+       let o: Option<Box<Mesh>> = Some(Box::new(Mesh { a: 21 })); \
+       let t = Box::new((String::from(\"hi\"), 40)); \
+       let got = match o { Some(m) => m.a, None => 0 }; \
+       return if h.inner.a + got == 41 && t.0.len() == 2 \
+           && t.1 == 40 { 42 } else { 1 }; }"
+    42;
+  expect_run "slabob r8cb box string vec array exit42"
+    "@rattle_compat; \
+     fn main() -> i32 { \
+       let mut w = Box::new(String::from(\"hello\")); \
+       let mut v = Box::new(Vec::new()); \
+       v.push(20); v.push(22); \
+       let arr = Box::new([1, 2, 39]); \
+       return if w.len() == 5 && w.as_bytes()[1] == 101 \
+           && v.len() == 2 && v[0] + v[1] == 42 \
+           && arr[0] + arr[1] + arr[2] == 42 \
+         { 42 } else { 1 }; }"
+    42;
+  (* slabob r8c-b: env::args materialises Vec<String>
+     (bob cli run collects it the same way). *)
+  expect_run "slabob r8cb env args exit42"
+    "@rattle_compat; \
+     fn main() -> i32 { \
+       let mut args: Vec<String> = Vec::new(); \
+       for a in std::env::args() { args.push(a); } \
+       return if args.len() >= 1 && args[0].len() > 0 \
+         { 42 } else { 1 }; }"
+    42;
+  (* slabob r8c-b: thread::scope serial downgrade (bob
+     render crew shape): spawn_with_stack closures run
+     inline, once per requested thread. *)
+  expect_run "slabob r8cb thread scope crew exit42"
+    "@rattle_compat; \
+     fn crew(threads: usize, f: &(dyn Fn() + Sync)) { \
+       std::thread::scope(|scope| { \
+         for t in 0..threads { \
+           scope.spawn_with_stack(1 << 23, move || f()); \
+         } \
+       }); } \
+     fn main() -> i32 { \
+       let m = Mutex::new((0, 0)); \
+       crew(3, &|| { let g = m.lock(); g.0 = g.0 + 14; }); \
+       let v = std::thread::scope(|scope| { \
+         scope.spawn(|| {}); 42 }); \
+       return if m.into_inner().0 == 42 && v == 42 \
+         { 42 } else { 1 }; }"
+    42;
+  (* slabob r8c-b: fstat/as_raw_fd/cast_unsigned (bob cli
+     path_key shape) over the SA sa_fstat extern. *)
+  expect_run "slabob r8cb fstat path_key exit42"
+    "@rattle_compat; \
+     fn opened(how: &std::fs::OpenOptions, path: &str) \
+         -> std::io::Result<std::fs::File> { how.open(path) } \
+     fn path_key(path: &str) -> u64 { \
+       use std::os::{fd::AsRawFd, linux::fstat, \
+         unix::fs::OpenOptionsExt}; \
+       let mut stat = [0u8; 144]; \
+       let there = match opened( \
+           std::fs::OpenOptions::new().read(true) \
+             .custom_flags(1 << 21), path) { \
+         Ok(f) => fstat(f.as_raw_fd().cast_unsigned(), \
+           &mut stat) == 0, \
+         Err(_) => false }; \
+       let name = if there { &stat[..16] } \
+         else { path.as_bytes() }; \
+       return name.iter().fold(5381, \
+         |h: u64, b| h.wrapping_mul(33) ^ (*b as u64)); } \
+     fn main() -> i32 { \
+       let k = path_key(\"/tmp\"); \
+       let bad = path_key(\"/tmp/slabob_r8cb_no_such_xyz\"); \
+       let neg: i32 = 0 - 1; \
+       return if k != 0 && bad != 0 \
+           && neg.cast_unsigned() == 4294967295u32 \
+           && (4294967295u32).cast_signed() == neg \
+         { 42 } else { 1 }; }"
+    42;
   let warns_of src =
     ignore (Sla_frontend.compile_to_sa src);
     List.map snd (Sla_error.warnings ())
@@ -10777,6 +10896,18 @@ let test_slabob_rattle () =
           "@rattle_compat; ghost { fn lemma() {} } \
            fn main() -> i32 { return 42; }"
           "ghost block is skipped");
+  check "slabob r8cb env args warn"
+    (has_warn
+       "@rattle_compat; fn main() -> i32 { \
+          let a = std::env::args(); return a.len() as i32; }"
+       "std::env::args is materialised as a Vec<String>");
+  check "slabob r8cb thread scope serial warn"
+    (has_warn
+       "@rattle_compat; fn main() -> i32 { \
+          std::thread::scope(|scope| { \
+            scope.spawn_with_stack(8192, move || {}); }); \
+          return 42; }"
+       "std::thread::scope is downgraded to serial");
   check "slabob r7merge eprintln simd warn"
     (has_warn
        "@rattle_compat; fn main() -> i32 { \
