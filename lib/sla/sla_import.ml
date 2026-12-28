@@ -13673,6 +13673,40 @@ let expand_source_import ?(decl_target = Sla_decl_target.Native) ~dir src
       dedup (fun n -> n) generic_fns,
       dedup (fun (en, vn, _) -> (en, vn)) variants )
   in
+  (* Z2 imported macros: every top-level [macro_rules!]
+     definition in the import graph seeds every file's
+     parse, so a macro defined in an imported [.sla] file
+     expands at the importer's invocation sites (and vice
+     versa under the splice model).  Dedup by (name,
+     definition text): a diamond import registers the macro
+     once, never twice, so an owned argument is expanded
+     (and released) exactly once per invocation; a
+     same-name definition in the file itself shadows the
+     seed. *)
+  let macro_seed =
+    let seen = Hashtbl.create 16 in
+    let entries =
+      ("", ("", "", root_toks))
+      :: Hashtbl.fold (fun k v acc -> (k, v) :: acc) files []
+      |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+    in
+    List.concat_map
+      (fun (_, (_, _, toks)) ->
+         List.concat_map
+           (fun (mname, _exported, dtoks) ->
+              let key =
+                mname ^ "\x00"
+                ^ String.concat " "
+                    (List.map (fun t -> t.Sla_lexer.lexeme) dtoks)
+              in
+              if Hashtbl.mem seen key then []
+              else begin
+                Hashtbl.add seen key ();
+                dtoks
+              end)
+           (Sla_parser.macro_def_tokens toks))
+      entries
+  in
   (* Phase two: seeded parse + splice. *)
   let spliced = Hashtbl.create 16 in
   let parsed = Hashtbl.create 16 in
@@ -13681,7 +13715,7 @@ let expand_source_import ?(decl_target = Sla_decl_target.Native) ~dir src
     match Hashtbl.find_opt parsed key with
     | Some p -> p
     | None ->
-        let p = Sla_parser.parse_program ~seed toks in
+        let p = Sla_parser.parse_program ~seed ~macro_seed toks in
         Hashtbl.add parsed key p;
         p
   in
@@ -13746,7 +13780,7 @@ let expand_source_import ?(decl_target = Sla_decl_target.Native) ~dir src
               else begin
                 Hashtbl.add spliced key ();
                 let (_, _, toks) = Hashtbl.find files key in
-                let sub = Sla_parser.parse_program ~seed toks in
+                let sub = Sla_parser.parse_program ~seed ~macro_seed toks in
                 (* Modelled std is trusted code (2026-12-26
                    unsafe boundary): its bodies use raw-pointer
                    operations internally, so splice them under
@@ -13828,7 +13862,7 @@ let expand_source_import ?(decl_target = Sla_decl_target.Native) ~dir src
     end
     else [ Import (path, span) ]
   in
-  let root = Sla_parser.parse_program ~seed root_toks in
+  let root = Sla_parser.parse_program ~seed ~macro_seed root_toks in
   { decls = expand_decls ~dir ~is_root:true root.decls }
 
 (* Slabob R5-B: a Rattle crate root ([mod name;] with module

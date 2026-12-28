@@ -1807,28 +1807,63 @@ and parse_nullish st =
   | _ -> lhs
 
 and binop_of st =
+  (* Z2: plain SLA follows the original Zig precedence table
+     (parser.zig getInfixPrecedence): [||] and [|] share 1,
+     [&&] and [^] share 2, [&] 3, [==]/[!=] 4, relational 5,
+     shifts 6, [+]/[-] 7, [*]/[/]/[%] 8 ([as] 9 and postfix
+     10 live in the postfix chain; [??]/[?:] are the loosest
+     level in [parse_expr]/[parse_nullish]).  So [a & b == c]
+     reads [a & (b == c)] and [a || b | c] reads
+     [(a || b) | c], exactly as the original.  Rattle/Rust
+     sources keep Rust precedence under [@rattle_compat;]
+     (bitwise tighter than comparison), since bob is Rust
+     semantics and must not regroup.  The original [<=>]
+     spaceship (precedence 4, Ordering result) stays loud:
+     it has no binop lowering in this frontend yet. *)
   match kind st with
   | Sla_lexer.Symbol s ->
-      (match s with
-       | Sla_lexer.Pipe_pipe -> Some (Or, 1)
-       | Sla_lexer.Amp_amp -> Some (And, 2)
-       | Sla_lexer.Equal_equal -> Some (Eq, 3)
-       | Sla_lexer.Bang_equal -> Some (Ne, 3)
-       | Sla_lexer.Less_than -> Some (Lt, 3)
-       | Sla_lexer.Less_equal -> Some (Le, 3)
-       | Sla_lexer.Greater_than -> Some (Gt, 3)
-       | Sla_lexer.Greater_equal -> Some (Ge, 3)
-       | Sla_lexer.Pipe -> Some (Bit_or, 4)
-       | Sla_lexer.Caret -> Some (Bit_xor, 5)
-       | Sla_lexer.Ampersand -> Some (Bit_and, 6)
-       | Sla_lexer.Less_less -> Some (Shl, 7)
-       | Sla_lexer.Greater_greater -> Some (Shr, 7)
-       | Sla_lexer.Plus -> Some (Add, 8)
-       | Sla_lexer.Minus -> Some (Sub, 8)
-       | Sla_lexer.Asterisk -> Some (Mul, 9)
-       | Sla_lexer.Slash -> Some (Div, 9)
-       | Sla_lexer.Percent -> Some (Rem, 9)
-       | _ -> None)
+      if st.rattle_compat then
+        (match s with
+         | Sla_lexer.Pipe_pipe -> Some (Or, 1)
+         | Sla_lexer.Amp_amp -> Some (And, 2)
+         | Sla_lexer.Equal_equal -> Some (Eq, 3)
+         | Sla_lexer.Bang_equal -> Some (Ne, 3)
+         | Sla_lexer.Less_than -> Some (Lt, 3)
+         | Sla_lexer.Less_equal -> Some (Le, 3)
+         | Sla_lexer.Greater_than -> Some (Gt, 3)
+         | Sla_lexer.Greater_equal -> Some (Ge, 3)
+         | Sla_lexer.Pipe -> Some (Bit_or, 4)
+         | Sla_lexer.Caret -> Some (Bit_xor, 5)
+         | Sla_lexer.Ampersand -> Some (Bit_and, 6)
+         | Sla_lexer.Less_less -> Some (Shl, 7)
+         | Sla_lexer.Greater_greater -> Some (Shr, 7)
+         | Sla_lexer.Plus -> Some (Add, 8)
+         | Sla_lexer.Minus -> Some (Sub, 8)
+         | Sla_lexer.Asterisk -> Some (Mul, 9)
+         | Sla_lexer.Slash -> Some (Div, 9)
+         | Sla_lexer.Percent -> Some (Rem, 9)
+         | _ -> None)
+      else
+        (match s with
+         | Sla_lexer.Pipe_pipe -> Some (Or, 1)
+         | Sla_lexer.Pipe -> Some (Bit_or, 1)
+         | Sla_lexer.Amp_amp -> Some (And, 2)
+         | Sla_lexer.Caret -> Some (Bit_xor, 2)
+         | Sla_lexer.Ampersand -> Some (Bit_and, 3)
+         | Sla_lexer.Equal_equal -> Some (Eq, 4)
+         | Sla_lexer.Bang_equal -> Some (Ne, 4)
+         | Sla_lexer.Less_than -> Some (Lt, 5)
+         | Sla_lexer.Less_equal -> Some (Le, 5)
+         | Sla_lexer.Greater_than -> Some (Gt, 5)
+         | Sla_lexer.Greater_equal -> Some (Ge, 5)
+         | Sla_lexer.Less_less -> Some (Shl, 6)
+         | Sla_lexer.Greater_greater -> Some (Shr, 6)
+         | Sla_lexer.Plus -> Some (Add, 7)
+         | Sla_lexer.Minus -> Some (Sub, 7)
+         | Sla_lexer.Asterisk -> Some (Mul, 8)
+         | Sla_lexer.Slash -> Some (Div, 8)
+         | Sla_lexer.Percent -> Some (Rem, 8)
+         | _ -> None)
   | _ -> None
 
 and parse_binary st min_prec =
@@ -10061,6 +10096,29 @@ let mr_expand_tokens toks =
     let rec scan depth toks acc_rev =
       match toks with
       | [] -> List.rev acc_rev
+      | { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Hash; _ }
+        :: { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.L_bracket; _ }
+        :: { Sla_lexer.kind =
+               Sla_lexer.Ident ("macro_export" | "macro_use"); _ }
+        :: { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.R_bracket; _ }
+        :: rest
+        when (match rest with
+              | { Sla_lexer.kind = Sla_lexer.Ident "macro_rules"; _ }
+                :: _ -> true
+              | { Sla_lexer.kind = Sla_lexer.Keyword "mod"; _ } :: _ ->
+                  true
+              | { Sla_lexer.kind = Sla_lexer.Keyword "pub"; _ }
+                :: { Sla_lexer.kind = Sla_lexer.Keyword "mod"; _ }
+                :: _ -> true
+              | _ -> false) ->
+          (* Z2 imported macros: the module loaders read
+             [#[macro_export]] / [#[macro_use]] off the raw
+             token stream to seed other modules; the
+             attribute itself carries no declaration, so it
+             is dropped here instead of hitting the
+             unknown-attribute error.  Before anything else
+             it stays loud. *)
+          scan depth rest acc_rev
       | { Sla_lexer.kind = Sla_lexer.Ident "macro_rules"; _ } as t1
         :: { Sla_lexer.kind = Sla_lexer.Symbol Sla_lexer.Bang; _ }
         :: { Sla_lexer.kind = Sla_lexer.Ident mname; _ } :: rest ->
@@ -10242,8 +10300,104 @@ let extract_const_items (toks : Sla_lexer.token list)
    seeded parse is byte-identical without it.  Only the
    defcache seed path passes it, under its keyword-count
    guards; every other caller keeps the full scan. *)
-let rec parse_program ?seed ?const_seed ?(seed_complete = false) toks =
-  let toks = Array.of_list (mr_expand_tokens toks) in
+(* Z2 imported macros: the top-level [macro_rules!]
+   definitions of a token stream as (name, exported, toks),
+   for seeding another file/module's parse (the [@import]
+   loader and the Rattle module loader).  [exported] is the
+   [#[macro_export]] marker (crate-root visibility in Rust).
+   Definitions inside a function/impl body are not exported:
+   only brace depth zero counts, matching Rust's textual
+   scoping for the un-annotated form. *)
+let macro_def_tokens (toks : Sla_lexer.token list)
+    : (string * bool * Sla_lexer.token list) list =
+  let arr = Array.of_list toks in
+  let n = Array.length arr in
+  let kind_at i =
+    if i < n then arr.(i).Sla_lexer.kind else Sla_lexer.Eof
+  in
+  let is_open = function
+    | Sla_lexer.Symbol
+        (Sla_lexer.L_brace | Sla_lexer.L_paren | Sla_lexer.L_bracket) ->
+        true
+    | _ -> false
+  in
+  let is_close = function
+    | Sla_lexer.Symbol
+        (Sla_lexer.R_brace | Sla_lexer.R_paren | Sla_lexer.R_bracket) ->
+        true
+    | _ -> false
+  in
+  let defs = ref [] in
+  let i = ref 0 in
+  let depth = ref 0 in
+  let exported = ref false in
+  while !i < n do
+    (match
+       (kind_at !i, kind_at (!i + 1), kind_at (!i + 2),
+        kind_at (!i + 3))
+     with
+     | Sla_lexer.Symbol Sla_lexer.Hash,
+       Sla_lexer.Symbol Sla_lexer.L_bracket,
+       Sla_lexer.Ident "macro_export",
+       Sla_lexer.Symbol Sla_lexer.R_bracket
+       when !depth = 0 ->
+         exported := true;
+         i := !i + 4
+     | Sla_lexer.Ident "macro_rules", Sla_lexer.Symbol Sla_lexer.Bang,
+       Sla_lexer.Ident mname, _
+       when !depth = 0 -> (
+         let j = ref (!i + 3) in
+         match kind_at !j with
+         | Sla_lexer.Symbol
+             (Sla_lexer.L_brace | Sla_lexer.L_paren
+             | Sla_lexer.L_bracket) ->
+             let d = ref 0 in
+             let started = ref false in
+             while !j < n && (not !started || !d > 0) do
+               (match kind_at !j with
+                | k when is_open k ->
+                    incr d;
+                    started := true
+                | k when is_close k -> decr d
+                | _ -> ());
+               incr j
+             done;
+             if kind_at !j = Sla_lexer.Symbol Sla_lexer.Semicolon
+             then incr j;
+             defs :=
+               ( mname, !exported,
+                 Array.to_list (Array.sub arr !i (!j - !i)) )
+               :: !defs;
+             exported := false;
+             i := !j
+         | _ ->
+             exported := false;
+             incr i)
+     | k, _, _, _ ->
+         if is_open k then incr depth
+         else if is_close k then decr depth;
+         if k <> Sla_lexer.Symbol Sla_lexer.Hash then
+           exported := false;
+         incr i)
+  done;
+  List.rev !defs
+
+let rec parse_program ?seed ?const_seed ?(seed_complete = false)
+    ?(macro_seed = []) toks =
+  (* Z2: imported [macro_rules!] definitions seed the
+     expansion table before the file's own tokens, so an
+     invocation expands with the defining module's body; a
+     same-name definition in the file itself shadows the
+     seed (the table replaces), and the seed definitions
+     themselves emit no declarations. *)
+  let toks =
+    Array.of_list
+      (mr_expand_tokens
+         (List.filter
+            (fun t -> t.Sla_lexer.kind <> Sla_lexer.Eof)
+            macro_seed
+          @ toks))
+  in
   let (own_structs, own_enums, own_generic_fns, own_variants) =
     if seed_complete then ([], [], [], [])
     else scan_type_surface_array toks

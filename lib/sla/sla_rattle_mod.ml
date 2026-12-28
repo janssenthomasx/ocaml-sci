@@ -73,6 +73,11 @@ type scan = {
   uses : use_item list;
   aliases : (string list * string) list;
   macros : L.token list;
+  (* Z2 imported macros: (inline ctx, name, #[macro_export],
+     definition tokens) per top-level [macro_rules!], and
+     (ctx, name) per [#[macro_use] mod name]. *)
+  macro_defs : (string list * string * bool * L.token list) list;
+  macro_use_mods : (string list * string) list;
 }
 
 let path_key path = String.concat "\x00" path
@@ -174,6 +179,10 @@ let scan_tokens (toks : L.token list) : scan =
   let uses = ref [] in
   let aliases = ref [] in
   let macros = ref [] in
+  let macro_defs = ref [] in
+  let macro_use_mods = ref [] in
+  let pending_export = ref false in
+  let pending_macro_use = ref false in
   (* brace stack: [Some name] for a [mod name {] brace *)
   let stack = ref [] in
   let pending_mod = ref None in
@@ -194,12 +203,29 @@ let scan_tokens (toks : L.token list) : scan =
   while !i < n do
     let k = kind_at !i in
     (match k with
+     | L.Symbol L.Hash
+       when kind_at (!i + 1) = L.Symbol L.L_bracket
+            && (kind_at (!i + 2) = L.Ident "macro_export"
+                || kind_at (!i + 2) = L.Ident "macro_use")
+            && kind_at (!i + 3) = L.Symbol L.R_bracket ->
+         if kind_at (!i + 2) = L.Ident "macro_export" then
+           pending_export := true
+         else pending_macro_use := true;
+         i := !i + 4
      | L.Keyword "mod" -> (
          match (kind_at (!i + 1), kind_at (!i + 2)) with
          | L.Ident name, L.Symbol L.Semicolon ->
+             if !pending_macro_use then
+               macro_use_mods := (ctx (), name) :: !macro_use_mods;
+             pending_macro_use := false;
+             pending_export := false;
              file_mods := (ctx (), name) :: !file_mods;
              i := !i + 3
          | L.Ident name, L.Symbol L.L_brace ->
+             if !pending_macro_use then
+               macro_use_mods := (ctx (), name) :: !macro_use_mods;
+             pending_macro_use := false;
+             pending_export := false;
              inline_mods := (ctx () @ [ name ]) :: !inline_mods;
              pending_mod := Some name;
              i := !i + 2
@@ -233,9 +259,20 @@ let scan_tokens (toks : L.token list) : scan =
                 incr j
               done;
               if kind_at !j = L.Symbol L.Semicolon then incr j;
-              if at_top () then
-                macros :=
-                  !macros @ Array.to_list (Array.sub arr !i (!j - !i));
+              if at_top () then begin
+                let dtoks =
+                  Array.to_list (Array.sub arr !i (!j - !i))
+                in
+                macros := !macros @ dtoks;
+                (match kind_at (!i + 2) with
+                 | L.Ident mname ->
+                     macro_defs :=
+                       (ctx (), mname, !pending_export, dtoks)
+                       :: !macro_defs
+                 | _ -> ())
+              end;
+              pending_export := false;
+              pending_macro_use := false;
               i := !j
           | None -> incr i))
      | L.Ident "use" when decl_prev !i ->
@@ -283,7 +320,9 @@ let scan_tokens (toks : L.token list) : scan =
     inline_mods = List.rev !inline_mods;
     uses = List.rev !uses;
     aliases = List.rev !aliases;
-    macros = !macros }
+    macros = !macros;
+    macro_defs = List.rev !macro_defs;
+    macro_use_mods = List.rev !macro_use_mods }
 
 (* ---- module tree ---- *)
 
@@ -1530,16 +1569,236 @@ let expand ~dir ~filename src : program option =
            Sla_parser.register_const_items ~seed ~path:mf.path
              const_seed (L.tokenize mf.src))
         files;
+
+      (* Z2 imported macros: a registry of every module's
+         [macro_rules!] definitions (#[macro_export] also
+         registers at the crate root), seeded into a file's
+         parse when the file imports it ([use crate::m::mac],
+         [use crate::m::*], [use crate::mac] for an exported
+         macro, [#[macro_use] mod m] in an ancestor), and
+         qualified invocations ([crate::m::mac!(...)],
+         [m::mac!(...)]) rewritten to a mangled seed name.
+         Seeds dedup by (bound name, definition text): a
+         macro reached through several import paths
+         registers once, so its expansion (and the release
+         of an owned argument) happens exactly once per
+         invocation.  Ancestor macros keep their historic
+         prepend route; a same-name definition in the file
+         shadows any seed. *)
+      let macro_registry =
+        List.concat_map
+          (fun mf ->
+             List.concat_map
+               (fun (ctx, mname, exported, dtoks) ->
+                  let path = mf.path @ ctx in
+                  (path, mname, dtoks)
+                  :: (if exported && path <> [] then
+                        [ ([], mname, dtoks) ]
+                      else []))
+               mf.scan.macro_defs)
+          files
+      in
+      let module_set =
+        List.concat_map
+          (fun mf ->
+             mf.path
+             :: List.map (fun ctx -> mf.path @ ctx) mf.scan.inline_mods)
+          files
+      in
+      let registry_lookup path mname =
+        List.find_map
+          (fun (p, n, dtoks) ->
+             if p = path && n = mname then Some dtoks else None)
+          macro_registry
+      in
+      let resolve_macro_path mf ~ctx segs =
+        let cur = mf.path @ ctx in
+        let parent p =
+          match List.rev p with _ :: r -> List.rev r | [] -> []
+        in
+        let known p =
+          List.mem p module_set
+          || List.exists (fun (rp, _, _) -> rp = p) macro_registry
+        in
+        match segs with
+        | ("crate" | "super" | "self") :: _ ->
+            let rec fold base = function
+              | "crate" :: rest -> fold [] rest
+              | "self" :: rest -> fold base rest
+              | "super" :: rest -> fold (parent base) rest
+              | rest ->
+                  let p = base @ rest in
+                  if known p then Some p else None
+            in
+            fold cur segs
+        | _ ->
+            List.find_map
+              (fun p -> if known p then Some p else None)
+              [ cur @ segs; mf.path @ segs; segs ]
+      in
+      let rename_macro_def dtoks bound =
+        List.mapi
+          (fun i t ->
+             if i = 2 then
+               { t with L.kind = L.Ident bound; lexeme = bound }
+             else t)
+          dtoks
+      in
+      let macro_seed_for mf src_toks =
+        let seen = Hashtbl.create 16 in
+        let seeds = ref [] in
+        let add bound dtoks =
+          let key =
+            bound ^ "\x00"
+            ^ String.concat " "
+                (List.map (fun t -> t.L.lexeme) dtoks)
+          in
+          if not (Hashtbl.mem seen key) then begin
+            Hashtbl.add seen key ();
+            seeds := rename_macro_def dtoks bound :: !seeds
+          end
+        in
+        List.iter
+          (fun u ->
+             match
+               resolve_macro_path mf ~ctx:u.uctx u.upath
+             with
+             | None -> ()
+             | Some base ->
+                 if u.uglob then
+                   List.iter
+                     (fun (p, n, dtoks) ->
+                        if p = base then add n dtoks)
+                     macro_registry
+                 else
+                   (match u.uname with
+                    | Some item -> (
+                        match registry_lookup base item with
+                        | Some dtoks ->
+                            add
+                              (Option.value u.ualias ~default:item)
+                              dtoks
+                        | None -> ())
+                    | None -> ()))
+          mf.scan.uses;
+        (* [#[macro_use] mod m] in this file or an ancestor
+           file: m's macros seed this file. *)
+        List.iter
+          (fun mf2 ->
+             let is_ancestor =
+               let rec pre a b =
+                 match (a, b) with
+                 | [], _ -> true
+                 | x :: a', y :: b' -> x = y && pre a' b'
+                 | _ -> false
+               in
+               pre mf2.path mf.path
+             in
+             if is_ancestor then
+               List.iter
+                 (fun (ctx, mname) ->
+                    let base = mf2.path @ ctx @ [ mname ] in
+                    List.iter
+                      (fun (p, n, dtoks) ->
+                         if p = base then add n dtoks)
+                      macro_registry)
+                 mf2.scan.macro_use_mods)
+          files;
+        (* Qualified invocations [path::mac!(...)]: seed
+           under a mangled name and rewrite the path to it,
+           so two same-name macros from different modules
+           never collide. *)
+        let rewrites = ref [] in
+        let rec scan_toks = function
+          | [] -> ()
+          | { L.kind = L.Ident first; _ } :: rest -> (
+              let rec collect segs = function
+                | { L.kind = L.Symbol L.Double_colon; _ }
+                  :: { L.kind = L.Ident seg; _ } :: rest ->
+                    collect (segs @ [ seg ]) rest
+                | { L.kind = L.Symbol L.Bang; _ }
+                  :: ({ L.kind =
+                          L.Symbol
+                            (L.L_paren | L.L_bracket | L.L_brace);
+                        _ }
+                      :: _ as rest) ->
+                    (segs, rest)
+                | rest -> (segs, rest)
+              in
+              match collect [ first ] rest with
+              | segs, _ :: _ when List.length segs >= 2 -> (
+                  match List.rev segs with
+                  | mname :: rev_prefix -> (
+                      match
+                        resolve_macro_path mf ~ctx:[]
+                          (List.rev rev_prefix)
+                      with
+                      | Some base -> (
+                          match registry_lookup base mname with
+                          | Some dtoks ->
+                              let bound =
+                                "__mr_"
+                                ^ String.concat "__"
+                                    (base @ [ mname ])
+                              in
+                              add bound dtoks;
+                              if
+                                not
+                                  (List.mem_assoc segs !rewrites)
+                              then
+                                rewrites :=
+                                  (segs, bound) :: !rewrites;
+                              scan_toks rest
+                          | None -> scan_toks rest)
+                      | None -> scan_toks rest)
+                  | [] -> scan_toks rest)
+              | _ -> scan_toks rest)
+          | _ :: rest -> scan_toks rest
+        in
+        scan_toks src_toks;
+        let rewrite toks =
+          if !rewrites = [] then toks
+          else
+            let rec go = function
+              | [] -> []
+              | ({ L.kind = L.Ident first; _ } as t) :: rest -> (
+                  let rec collect segs acc = function
+                    | ({ L.kind = L.Symbol L.Double_colon; _ } as dc)
+                      :: ({ L.kind = L.Ident seg; _ } as st)
+                      :: rest ->
+                        collect (segs @ [ seg ]) (acc @ [ dc; st ])
+                          rest
+                    | rest -> (segs, acc, rest)
+                  in
+                  match collect [ first ] [ t ] rest with
+                  | segs, _acc, ({ L.kind = L.Symbol L.Bang; _ } :: _
+                                 as rest')
+                    when List.mem_assoc segs !rewrites ->
+                      let bound = List.assoc segs !rewrites in
+                      { t with L.kind = L.Ident bound; lexeme = bound }
+                      :: go rest'
+                  | _ -> t :: go rest)
+              | t :: rest -> t :: go rest
+            in
+            go toks
+        in
+        (List.concat (List.rev !seeds), rewrite)
+      in
       List.iter
         (fun mf ->
           (* slabob r7 merge: parse-time downgrade warnings
              name the module file they occur in *)
           Sla_error.set_filename (mf : mfile).file;
+          let src_toks = L.tokenize mf.src in
+          let (macro_seed, rewrite) = macro_seed_for mf src_toks in
           let toks =
-            compat_toks @ mf.ancestor_macros @ L.tokenize mf.src
+            rewrite
+              (compat_toks @ mf.ancestor_macros @ src_toks)
           in
           let prog =
-            try Sla_parser.parse_program ~seed ~const_seed toks
+            try
+              Sla_parser.parse_program ~seed ~const_seed
+                ~macro_seed toks
             with Sla_error.Error (span, msg) ->
               Sla_error.error span
                 (Printf.sprintf "in module %s (%s): %s"

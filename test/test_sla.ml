@@ -9293,15 +9293,183 @@ let test_face4_go_chan () =
   expect_sla_error "face4 chan new unannotated rejected"
     "fn main() -> i32 { let ch = Chan::new(1); return 0; }"
     "cannot infer the Chan element type";
-  expect_sla_error "face4 trap info loud"
+  expect_sla_error "face4 trap info out shape loud"
     "fn worker() { } \
      fn main() -> i32 { \
        let h = go supervised worker(); \
        let code: i32 = 0; \
-       let rc = sa_task_trap_info(h, &code, &code, &code); \
+       let rc = sa_task_trap_info(h, code, &code, &code); \
        return rc; }"
-    "supervised trap readback"
+    "out arguments must be &place"
 
+
+
+
+let test_z2_zig_full () =
+  (* Z2 operator precedence: plain SLA follows the original
+     Zig table ([|] with [||] at 1, [^] with [&&] at 2,
+     [&] 3, [==] 4, relational 5, shift 6, additive 7,
+     multiplicative 8), so [6 & 3 == 2] reads
+     [6 & (3 == 2)] and is a type error, while the
+     parenthesized form and [@rattle_compat;] (Rust
+     precedence) keep the Rust grouping. *)
+  expect_sla_error "z2 precedence bitand looser than eq"
+    "fn main() -> i32 { let x = 6 & 3 == 2; return 0; }"
+    "arithmetic operands must be integers";
+  expect_sla_error "z2 precedence bitor looser than eq"
+    "fn main() -> i32 { let x = 1 == 2 | 3; return 0; }"
+    "arithmetic operands must be integers";
+  expect_run "z2 precedence parenthesized exit42"
+    "fn main() -> i32 { \
+       if (6 & 3) == 2 { return 42; } return 1; }"
+    42;
+  expect_run "z2 precedence shift add mul exit42"
+    "fn main() -> i32 { return (1 << 5) + 2 * 3 + 4; }"
+    42;
+  expect_run "z2 precedence rattle keeps rust exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       if 6 & 3 == 2 { return 42; } return 1; }"
+    42;
+  (* Z2 supervised trap: held trap, join 100 twice,
+     monitor trap code, trap_info code/message/consume,
+     panic code/message, clean task nonzero. *)
+  expect_run "z2 supervised trap held readback exit42"
+    "@import \"sa_std/task.sai\" \
+     fn trap_worker(arg: u64) { \
+       let ch: Chan<u64> = Chan::new(0); \
+       ch.close(); ch.close(); } \
+     fn panic_worker(arg: u64) { panic(77); } \
+     fn msg_worker(arg: u64) { panic!(\"boom\"); } \
+     fn clean_worker(arg: u64) { } \
+     fn main() -> i32 { \
+       let h = go supervised trap_worker(0); \
+       let m = monitor(h); \
+       if sa_task_join(h) != 100 { return 1; }; \
+       if sa_task_join(h) != 100 { return 2; }; \
+       let (msg, closed) = m.recv(); \
+       if closed { return 3; }; \
+       if msg.0 != h { return 4; }; \
+       if msg.1 != 4 { return 5; }; \
+       m.destroy(); \
+       let code: i32 = 0; \
+       let msg_ptr: ptr = PTR_NULL(); \
+       let msg_len: u64 = 0; \
+       if sa_task_trap_info(h, &code, &msg_ptr, &msg_len) != 0 \
+         { return 6; }; \
+       if code != 4 { return 7; }; \
+       if msg_len != 23 { return 8; }; \
+       if msg_ptr == PTR_NULL() { return 9; }; \
+       let code2: i32 = 0; \
+       let p2: ptr = PTR_NULL(); \
+       let l2: u64 = 0; \
+       if sa_task_trap_info(h, &code2, &p2, &l2) == 0 \
+         { return 10; }; \
+       let h2 = go supervised panic_worker(0); \
+       if sa_task_join(h2) != 100 { return 11; }; \
+       let c3: i32 = 0; let p3: ptr = PTR_NULL(); \
+       let l3: u64 = 0; \
+       if sa_task_trap_info(h2, &c3, &p3, &l3) != 0 \
+         { return 12; }; \
+       if c3 != 77 { return 13; }; \
+       if l3 != 5 { return 14; }; \
+       let h3 = go supervised msg_worker(0); \
+       if sa_task_join(h3) != 100 { return 15; }; \
+       let c4: i32 = 0; let p4: ptr = PTR_NULL(); \
+       let l4: u64 = 0; \
+       if sa_task_trap_info(h3, &c4, &p4, &l4) != 0 \
+         { return 16; }; \
+       if c4 != 101 { return 17; }; \
+       if l4 != 4 { return 18; }; \
+       let h4 = go supervised clean_worker(0); \
+       if sa_task_join(h4) != 0 { return 19; }; \
+       let c5: i32 = 0; let p5: ptr = PTR_NULL(); \
+       let l5: u64 = 0; \
+       if sa_task_trap_info(h4, &c5, &p5, &l5) == 0 \
+         { return 20; }; \
+       return 42; }"
+    42;
+  expect_panic "z2 plain go panic still panics"
+    "fn panic_worker(arg: u64) { panic(77); } \
+     fn main() -> i32 { \
+       let h = go panic_worker(0); \
+       return sa_task_join(h); }"
+    77;
+  (* Z2 imported macros over a real temp tree: [@import]
+     diamond (registered once), double-move of an owned
+     argument through an imported macro stays loud, and
+     the Rattle routes ([#[macro_export]] + [use
+     crate::mac], sibling [use]/glob/alias,
+     [#[macro_use] mod], qualified [crate::m::mac!],
+     inline-mod macro via [use]). *)
+  let root =
+    let f = Filename.temp_file "z2_macro" "" in
+    Sys.remove f;
+    Unix.mkdir f 0o755;
+    f
+  in
+  let write path text =
+    let oc = open_out_bin path in
+    output_string oc text;
+    close_out oc
+  in
+  write (Filename.concat root "mac.sla")
+    "macro_rules! plus2 { ($e:expr) => {{ $e + 2 }}; }\n\
+     macro_rules! dup_push { ($v:expr, $e:expr) => \
+       {{ $v.push($e); $v.push($e); }}; }\n";
+  write (Filename.concat root "mid.sla")
+    "@import \"mac.sla\"\n\
+     fn mid() -> i32 { return plus2!(38); }\n";
+  write (Filename.concat root "main.sla")
+    "@import \"mac.sla\"\n@import \"mid.sla\"\n\
+     fn main() -> i32 {\n\
+     if plus2!(40) != 42 { return 1; }\n\
+     if mid() != 40 { return 2; }\n\
+     return 42; }\n";
+  let run_file name =
+    let path = Filename.concat root name in
+    let ic = open_in_bin path in
+    let text = really_input_string ic (in_channel_length ic) in
+    close_in ic;
+    fst (Sla_frontend.run_main ~filename:path text)
+  in
+  check "z2 imported macro diamond exit42"
+    (run_file "main.sla" = 42);
+  expect_sla_error "z2 imported macro double move loud"
+    (Printf.sprintf
+       "@import \"%s/mac.sla\" \
+        fn main() -> i32 { \
+          let v: Vec<String> = Vec::new(); \
+          let s = format(\"hello\"); \
+          dup_push!(v, s); return 42; }"
+       root)
+    "use of moved String 's'";
+  write (Filename.concat root "main.rt")
+    "#[macro_use]\nmod mac;\nmod user;\nmod user2;\n\
+     fn main() -> i32 {\n\
+     if plus2!(40) != 42 { return 1; }\n\
+     if user::run() != 42 { return 2; }\n\
+     if user2::run() != 42 { return 3; }\n\
+     crate::mac::plus2!(40) }\n";
+  write (Filename.concat root "mac.rt")
+    "#[macro_export]\n\
+     macro_rules! plus2 { ($e:expr) => {{ $e + 2 }}; }\n\
+     macro_rules! twice { ($e:expr) => {{ $e + $e }}; }\n\
+     pub fn base() -> i32 { 40 }\n";
+  write (Filename.concat root "user.rt")
+    "use crate::mac::plus2 as add2;\nuse crate::mac::*;\n\
+     use crate::plus2;\n\
+     pub fn run() -> i32 {\n\
+     if add2!(20) != 22 { return 1; }\n\
+     if twice!(10) != 20 { return 2; }\n\
+     plus2!(40) }\n";
+  write (Filename.concat root "user2.rt")
+    "mod inner {\n\
+     macro_rules! plus1 { ($e:expr) => {{ $e + 1 }}; }\n\
+     pub fn v() -> i32 { 41 } }\n\
+     use inner::plus1;\n\
+     pub fn run() -> i32 { plus1!(inner::v()) }\n";
+  check "z2 rattle imported macro routes exit42"
+    (run_file "main.rt" = 42)
 
 
 let test_slabob_rattle () =
@@ -12153,6 +12321,12 @@ let () =
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
         !passed !failed 0;
       if !failed > 0 then exit 1
+  | _ :: "--only-z2" :: _ ->
+      (* subset run for the Z2 zig-full line; full suite is GHA *)
+      test_z2_zig_full ();
+      Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
+        !passed !failed 0;
+      if !failed > 0 then exit 1
   | _ :: "--only-slabob" :: _ ->
       (* subset run for slabob rounds; the full suite is GHA *)
       test_slabob_rattle ();
@@ -12202,6 +12376,7 @@ let () =
       test_face3_ownership ();
       test_face6_stdlib ();
       test_face4_go_chan ();
+      test_z2_zig_full ();
       test_slabob_rattle ();
       test_z3_std ();
       test_z1 ();
