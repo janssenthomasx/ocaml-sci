@@ -1,0 +1,65 @@
+# cold38-rebaseline-checklist 现核（2026-12-29 00:0x CST，muse104420，未构建）
+
+小节名：**cold38-rebaseline-checklist**。低内存静态小节：只现核口径与
+内存达 4GB 后第一批命令/判读，不本地构建、不跑全量。
+
+## 现核（本轮实测，htch-runtime）
+
+- 远端现核（ls-remote）：xiaomao-sla=67ea8927（epoch70，slabob r9r
+  5e23cfd 合并，bear 同步 893034d 已并入，Vec.clear rattle_compat 门
+  完好）；bear-ocaml-asm=893034d。**bear 合并这一步已完成，不再是
+  rebaseline 的前置动作**——旧口径「先合 bear 0592f56（epoch52→53）
+  再 rebaseline」作废。
+- 旧 cold38 基线全部过期：38a 审计基线 f87a4d48/epoch31、38b–e
+  审计基线 8b69f3f2、gate 修复基线 3b5d383a、cold37 1cde4536，
+  与现主线 67ea8927/epoch70 差 39 个 epoch。行号、blob、md5 表
+  （rollback-md5-table.json）一律不得再作判据，须在 67ea8927
+  （或开建时更新的主线头）上重采。
+- MemAvailable 本轮 107–142MB << 4GB 门：不合并、不构建、不跑
+  编译器。ocaml 4.14.1 / dune 3.14.0 现核就绪。
+- 静态自检本轮实跑全过（不起构建）：`bash -n cold38-exec.sh` OK；
+  selfcheck38be SELFCHECK PASS（8 探针）；run_subset38a
+  --self-check PASS（subset8 8/8 在盘，路径仍指
+  framed-clean-20261226 树，文件实存）；md5gate38bc --self-test
+  PASS。gate 双臂参数形态（gate <cut> <baseline> <candidate>）
+  与 38c 三档 env + 38d comdat 档仍在脚本内，未退化。
+
+## 内存达 4GB 后第一批命令（照序，任一红停在该步）
+
+0. `tools/cold38/cold38-exec.sh preflight`
+   判读：须打印 gate4GB=GO 且 ocaml/dune 版本行齐；WAIT 或缺
+   工具链 = 不开建，报 muse，不降门。
+1. 远端头复核：`git ls-remote origin refs/heads/xiaomao-sla
+   refs/heads/bear-ocaml-asm`
+   判读：xiaomao-sla 若已越过 67ea8927，rebaseline 基线改取
+   当时头并在本件补一行新基线号，旧审计行号继续作废；bear 若
+   有新头，先按 standing 规则同步合并、subset 过、推送读回，
+   再回到本步（合并改变 emit 面，基线必须在合并后采）。
+2. 基线构建（只建 baseline 一臂）：在主线头干净树
+   `dune build bin/main.exe`，产物拷为 baseline exe 并记
+   sha256 + 构建时 MemAvailable。
+   判读：构建失败或单步静默约 120s = 停、记录、报 muse，
+   不叠任何 38 刀；成功只证明基线可建，不证明冷编译达标。
+3. 基线自证（同臂双跑）：`tools/cold38/cold38-exec.sh gate 38a
+   <baseline> <baseline>`
+   判读：subset8 12 轮 jobs1 SA_TIMING + r1/r6/r12 .o md5 须
+   全等（同 exe 双跑不等 = 环境/非确定性问题，先修环境，
+   不进 38a 编辑）；记 emit_asm 段中位为新基线计时，口径
+   htch-runtime 本地，与 GHA 61.586s（jobs4）永不混比。
+4. 重采静态面：在基线头重跑 38a–e 审计的 grep（Inline_asm.
+   调用方、pure_callees、getenv 清单、loop_bonus），更新
+   行号/blob/md5 表后才许编辑第一刀 38a。
+   判读：任一刀的编辑面与旧审计不符（函数已改名/已删/调用方
+   新增）= 该刀回审计重写，不临场改刀法。
+5. 逐刀开建顺序不变：38a → 38b → 38c(+38d 顺带) → 38e，
+   每刀 gate 双臂实跑（38c 另加 SA_SLOT_SHARE=1 /
+   SA_NO_REGALLOC=1 / SA_COMDAT_HELPERS=1 三档 md5-only），
+   md5 任一不等或计时中位 > baseline+1% 整刀回退，不连坐
+   已过门刀；38e 编辑前先写死重复 label 策略二选一。
+   判读：±1% 内记中性可留；全量 test_sla 走 GHA，本地只
+   subset/二分。
+
+## 边界
+
+bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；AO-AV 忽略；
+--run-file 禁用；本件 docs-only，epoch 不升。
