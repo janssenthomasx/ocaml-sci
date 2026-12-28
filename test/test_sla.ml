@@ -10115,6 +10115,35 @@ let test_slabob_rattle () =
      fn main() -> i32 { let p = P { bad: 42 }; \
        return p.make(); }"
     "cannot infer type argument 'T' for generic method";
+  (* slabob r9: [fail<T>(&self, e, x: T) -> T] with an
+     argument that does not infer alone ([Vec::new()]):
+     [T] binds from the expected type (match sibling arm
+     / annotated binding), as in Rust; without an
+     expected type it stays loud. *)
+  expect_run "slabob generic method fail vecnew expected exit42"
+    "@rattle_compat; \
+     struct P { bad: i64 } \
+     impl P { fn fail<T>(&self, e: i64, x: T) -> T { \
+       return x; } } \
+     fn pick(p: &P, o: Option<Vec<i64>>) -> Vec<i64> { \
+       match o { Some(l) => l, \
+         None => p.fail(1, Vec::new()) } } \
+     fn main() -> i32 { let p = P { bad: 0 }; \
+       let mut v: Vec<i64> = Vec::new(); v.push(42); \
+       let a = pick(&p, Some(v)); \
+       let b = pick(&p, None); \
+       let mut c: Vec<i64> = p.fail(2, Vec::new()); \
+       c.push(0); \
+       return (a[0] + b.len() as i64 + c[0]) as i32; }"
+    42;
+  expect_sla_error "slabob generic method fail vecnew noexpected loud"
+    "@rattle_compat; \
+     struct P { bad: i64 } \
+     impl P { fn fail<T>(&self, e: i64, x: T) -> T { \
+       return x; } } \
+     fn main() -> i32 { let p = P { bad: 0 }; \
+       let v = p.fail(1, Vec::new()); return 0; }"
+    "cannot infer type argument 'T' for generic method";
   (* slabob R6: u128 is the pair struct now, not a loud
      undeclared type (see the const-eval cases below) *)
   expect_run "slabob u128 param pair struct exit42"

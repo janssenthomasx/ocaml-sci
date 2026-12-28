@@ -4171,11 +4171,24 @@ and instantiate_gmethod ?(expected : ty option) ctx subst env
            binds return-only parameters only through a
            composite return type ([-> Vec<T>]); a bare
            [-> T] stays the recorded loud blocker below,
-           not silently the caller's expected type. *)
+           not silently the caller's expected type.
+           slabob r9: a bare [-> T] whose [T] also appears
+           in a parameter ([fail<T>(&self, e, x: T) -> T],
+           lang.rt) is not return-only: the argument is
+           present but may not infer alone ([Vec::new()]
+           element unknown), so the expected type (match
+           sibling arm / annotated binding / function
+           return) binds [T], as in Rust.  A [T] absent
+           from every parameter stays loud. *)
         (match (expected, template.ret_ty) with
-         | Some ety, ret when (match ret with
-                               | Ty_var _ -> false
-                               | _ -> true) ->
+         | Some ety, ret
+           when (match ret with
+                 | Ty_var tp ->
+                     List.exists
+                       (fun (p : param) ->
+                          List.mem tp (ty_var_names p.pty))
+                       template.params
+                 | _ -> true) ->
              (try
                 unify ctx e.espan mname subst_ref ret ety e
               with _ -> ())
