@@ -396,3 +396,69 @@ bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；AO-AV 忽略；
   38a 先行、38b 次之，每刀 gate 双臂 md5+计时判读。
   bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
   本节 docs-only，epoch 不升。
+
+## 05:00 第六批 38d/38e 编辑面逐函数只读预检（2026-12-29 05:00 CST，muse104844，未构建）
+
+- 远端现核（ls-remote，SSH id_ed25519 + known_hosts 现核）：
+  xiaomao-sla=0d952b91（epoch70，第五批 docs-only checkpoint，
+  本地同树 528ad44e）、bear-ocaml-asm=893034d 未动，无待合并
+  前置。MemAvailable 本轮约 440MB << 4GB 门：不本地构建、
+  不跑编译器，只读预检。本批钉后两刀 38d/38e 的逐函数
+  编辑面，补 03:00 节行号级记录为语义级；至此 38a–38e
+  五刀编辑面全部逐函数钉盘。
+- 38e 面（lib/emit_asm.ml）：`loop_bonus_at` 建表 :2935-2976
+  三段——label_idx 建表 :2936-2941（`Hashtbl.replace`，
+  重复 label 后者覆盖、末位胜出）；回边区间收集 :2942-2957，
+  仅 Jmp/Br/Br_null 三种跳转且目标 label 位置 j<i 才记
+  interval (j,i)（前跳、未定义 label 一律无区间）；diff
+  数组扫深度 :2958-2976，深度 1 记 bonus 7、深度 ≥2 记 31、
+  无区间整表为空数组 [||]（消费者以 length=0 判无环）。
+  累加面：cur_bonus :3115-3117 逐 inst 取 bonus，use :3005
+  与 bump_br :3011 把 cur_bonus 累进 info.loop_bonus，
+  bump_def 不累（defs 无 bonus，注释 :2928-2934 口径：
+  rank-only，raw score 仍管 candidacy 与 r15 第五 pin 门）。
+  消费者共 7 处语义：alloc_st_selected 在环判定 :2987、
+  names 截断排序 :2884、pin candidacy（score≥3 且
+  loop_bonus≥7）:3334 与 rank（min bonus 64 + #m2r 32）
+  :3342-3348、第五 pin 保留（loop_bonus≥14）:3416、
+  slot-share score :3619、clear_outline 在环判定 :3772、
+  alloc outline 在环判定 :4238。loop_bonus 全仓只落
+  emit_asm.ml，外部零引用（本轮 grep 现核）。
+  38e 刀法约束：单遍化只许动 :2935-2976 建表段，bonus
+  值（7/31）、空表形态、消费者语义不变；重复 label 策略
+  须编辑前二选一写死——现实现末位胜出，单遍边建边查
+  天然是首位胜出（跳转在后位重复 label 之前已按首位
+  记区间），两策略区间集可不同、.o md5 必变，不得
+  默认单遍即等价；选断言 fail 须先证 subset8 与全量
+  语料无重复 label，选回退两遍须保留 replace 语义。
+- 38d 面（lib/emit_asm.ml :145034-145052）：comdat 布尔
+  五重门——mode=Object、fkind≠Test_func、
+  SA_COMDAT_HELPERS=1（opt-in，默认关）、
+  SA_NO_COMDAT_HELPERS 未设（设任意值即关）、fname 前缀
+  命中。pre 守卫 :145040-145042：`String.length n >
+  String.length p` 严格长于 + String.sub 等值，即 fname
+  恰等于前缀本身不命中；六个显式前缀 __sla_deepcopy_/
+  __sla_vcopy_/__sla_release_/__sla_reldup_/__sla_move_/
+  __sla_relelems_，外加兜底 pre "__sla_" 且
+  SA_COMDAT_ALL_SLA≠0（=0 时只剩六显式前缀）。
+  下游：comdat 真走 .pushsection ...comdat :145069-145071
+  并在函数尾 .popsection :145096，fsec 与 comdat 互斥
+  （not comdat 才判 SA_FUNCTION_SECTIONS）。
+  38d 刀法约束：pre 改 starts_with 顺带刀必须保留严格
+  长于守卫（String.starts_with 本身允许等长命中，
+  直接替换会改变 fname=前缀时的 comdat 判定）；
+  短路顺序不变——mode/fkind/env 门在前，pre 只在
+  SA_COMDAT_HELPERS=1 时才执行，默认路径零成本；
+  env 三名（SA_COMDAT_HELPERS/SA_NO_COMDAT_HELPERS/
+  SA_COMDAT_ALL_SLA）形态与 38c 上提名单交叉，
+  38c 快照不得改变 =1 opt-in / 未设关 / =0 关兜底
+  三种判定。验证档：38c 三档 md5-only 含
+  SA_COMDAT_HELPERS=1 一档即覆盖 38d，38d 不单独成刀、
+  不单独 gate，md5 不等与 38c 一并回退。
+- 结论：38d/38e 编辑面已逐函数钉盘（末位胜出重复
+  label、7/31 bonus、七处消费者；严格长于前缀守卫、
+  五重门、短路顺序），38a–38e 五刀语义面全部钉完，
+  唯一拦路仍是内存门；达 4GB 照清单 0→5 开建，
+  38e 编辑前先写死重复 label 策略二选一。
+  bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
+  本节 docs-only，epoch 不升。
