@@ -3499,26 +3499,83 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
   | ("Box", "new") -> (
       match args with
       | [ a ] -> (
-          let (pre, a', av) = rw a in
-          match av with
-          | VFut elem ->
-              (* BT: Box<future<T>> is the future value itself
-                 (the state struct is already a heap-shaped
-                 aggregate; *boxed copies it out). *)
-              (pre, a', VBoxFut elem)
-          | _ ->
+          (* slabob r8c GHA fix: a heterogeneous tuple literal
+             payload is the generated tuple struct (the
+             [Mutex::new] shape), not an array of the first
+             element type. *)
+          match (a.edesc, infer_ty ctx env a) with
+          | Array_lit elems, Some (Generic_ty ("__SlaTuple", tys))
+            when List.length elems = List.length tys ->
+              let (pre, elems', _) =
+                List.fold_left
+                  (fun (pre, es, vs) e ->
+                     let (p, e', v) = rw e in
+                     (pre @ p, es @ [ e' ], vs @ [ v ]))
+                  ([], [], []) elems
+              in
+              let tys' = List.map rewrite_ty tys in
+              ignore (tuple_struct_ty tys');
               ( pre,
-                expr ~span (Assoc_call ("Box", "new", [ a' ])),
-                VOther (Box_ty (ty_of_vty av)) ))
+                expr ~span
+                  (Assoc_call
+                     ( "Box", "new",
+                       [ expr ~span
+                           (Struct_lit
+                              ( tuple_struct_name tys',
+                                List.mapi
+                                  (fun i e ->
+                                     (string_of_int i, e))
+                                  elems',
+                                None )) ] )),
+                VOther (Box_ty (tuple_struct_ty tys')) )
+          | _ -> (
+              let (pre, a', av) = rw a in
+              match av with
+              | VFut elem ->
+                  (* BT: Box<future<T>> is the future value
+                     itself (the state struct is already a
+                     heap-shaped aggregate; *boxed copies it
+                     out). *)
+                  (pre, a', VBoxFut elem)
+              | _ ->
+                  ( pre,
+                    expr ~span (Assoc_call ("Box", "new", [ a' ])),
+                    VOther (Box_ty (ty_of_vty av)) )))
       | _ -> err span "Box::new takes one argument")
   | (("Rc" | "Arc"), "new") -> (
       match args with
-      | [ a ] ->
-          let (pre, a', av) = rw a in
+      | [ a ] -> (
           let kind = if tname = "Rc" then Rc else Arc in
-          ( pre,
-            expr ~span (Assoc_call (tname, "new", [ a' ])),
-            VOther (Rc_ty (kind, rewrite_ty (ty_of_vty av))) )
+          match (a.edesc, infer_ty ctx env a) with
+          | Array_lit elems, Some (Generic_ty ("__SlaTuple", tys))
+            when List.length elems = List.length tys ->
+              let (pre, elems', _) =
+                List.fold_left
+                  (fun (pre, es, vs) e ->
+                     let (p, e', v) = rw e in
+                     (pre @ p, es @ [ e' ], vs @ [ v ]))
+                  ([], [], []) elems
+              in
+              let tys' = List.map rewrite_ty tys in
+              ignore (tuple_struct_ty tys');
+              ( pre,
+                expr ~span
+                  (Assoc_call
+                     ( tname, "new",
+                       [ expr ~span
+                           (Struct_lit
+                              ( tuple_struct_name tys',
+                                List.mapi
+                                  (fun i e ->
+                                     (string_of_int i, e))
+                                  elems',
+                                None )) ] )),
+                VOther (Rc_ty (kind, tuple_struct_ty tys')) )
+          | _ ->
+              let (pre, a', av) = rw a in
+              ( pre,
+                expr ~span (Assoc_call (tname, "new", [ a' ])),
+                VOther (Rc_ty (kind, rewrite_ty (ty_of_vty av))) ))
       | _ -> err span (tname ^ "::new takes one argument"))
   | ("Chan", "new") -> (
       match args with
@@ -7688,8 +7745,8 @@ fn __sla_env_args() -> Vec<String> {
         let p = sys_argv(i);
         let bytes: Vec<u8> = Vec::new();
         let j: i64 = 0;
-        while PTR_BYTE_AT(p, j) != 0 {
-            bytes.push(PTR_BYTE_AT(p, j));
+        while unsafe { PTR_BYTE_AT(p, j) } != 0 {
+            bytes.push(unsafe { PTR_BYTE_AT(p, j) });
             j = j + 1;
         }
         match __sla_from_utf8(&bytes) {

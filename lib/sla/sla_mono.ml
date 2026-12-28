@@ -195,6 +195,13 @@ type ctx = {
   mutable cur_dyn_ret : (ty list * ty) option;
       (* [dyn Fn] return signature of the function being
          rewritten, for return-position coercion *)
+  borrow_params : (string * bool) list ref;
+      (* slabob r8c GHA fix: [&]/[&mut] parameters of the
+         function being rewritten (name -> is_mut).  The
+         body environment stores the pointee type only, so
+         a [dyn Fn] capture of such a parameter would
+         otherwise be modelled as an owned copy; the
+         capture slot must hold the borrow word. *)
   closure_env :
     (string
      * (closure_param list * expr * (string * ty) list)
@@ -3676,7 +3683,19 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
                         modelled in the slabob subset \
                         (recorded blocker)"
                        name))
-         | Some ty -> Some (name, ty)
+         | Some ty ->
+             (* slabob r8c GHA fix: a captured [&]/[&mut]
+                parameter is stored as the borrow word, not
+                an owned copy of the pointee (the body
+                environment carries the pointee type only). *)
+             let ty =
+               match (ty, List.assoc_opt name !(ctx.borrow_params)) with
+               | (Ref_ty _ | Mut_ref_ty _), _ -> ty
+               | _, Some true -> Mut_ref_ty ty
+               | _, Some false -> Ref_ty ty
+               | _, None -> ty
+             in
+             Some (name, ty)
          | None -> None)
       free
   in
@@ -3725,8 +3744,13 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
        | _ -> ())
     captures;
   let env_param =
+    (* The environment home stays owned by the coercion
+       site's frame; the helper only reads captures through
+       it (a by-value aggregate parameter would copy the
+       home, and a fn item's null environment would be
+       copied from). *)
     { pname = "__dyn_env"; pty = Struct_ty env_name;
-      pborrow = false; pref = false; pmut = false }
+      pborrow = false; pref = true; pmut = false }
   in
   let sig_params =
     List.map2
@@ -7905,12 +7929,34 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
             match closure_lit with
             | Some _ -> None
             | None -> (
-                match
-                  try infer_ty ctx subst env value
-                  with _ -> None
-                with
-                | Some t -> closure_sig_of_ty t
-                | None -> None))
+                (* slabob r8c GHA fix: probe only shapes that
+                   can forward a stored pair or produce one
+                   (a [dyn Fn] binding/field/element, a
+                   producer call).  Probing a generic
+                   struct/enum literal instantiates it as a
+                   side effect, and swallowing the derive
+                   validation error there left the cached
+                   instantiation unvalidated (s4d Hash/Copy
+                   marker regressions); a bare fn item stays
+                   the plain closure binding (overload member
+                   symbol), not a pair. *)
+                let probe =
+                  match value.edesc with
+                  | Ident name ->
+                      List.mem_assoc name env
+                      || List.mem_assoc name !(ctx.dyn_subst)
+                  | Field _ | Index _ | Call _ | Method_call _
+                  | Assoc_call _ -> true
+                  | _ -> false
+                in
+                if not probe then None
+                else
+                  match
+                    try infer_ty ctx subst env value
+                    with _ -> None
+                  with
+                  | Some t -> closure_sig_of_ty t
+                  | None -> None))
       in
       let dyn_resolved = ref None in
       let ann' =
@@ -8302,6 +8348,14 @@ let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
     @ saved_dyn_subst;
   let saved_scopes = !(ctx.using_scopes) in
   ctx.using_scopes := [];
+  let saved_borrow_params = !(ctx.borrow_params) in
+  ctx.borrow_params :=
+    List.filter_map
+      (fun (p : param) ->
+         if p.pref && closure_sig_of_ty p.pty = None then
+           Some (p.pname, p.pmut)
+         else None)
+      resolved_params;
   let saved_closure_env = !(ctx.closure_env) in
   ctx.closure_env := [];
   let env =
@@ -8325,6 +8379,7 @@ let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
   ctx.cur_dyn_ret <- saved_dyn_ret;
   ctx.dyn_subst := saved_dyn_subst;
   ctx.using_scopes := saved_scopes;
+  ctx.borrow_params := saved_borrow_params;
   ctx.closure_env := saved_closure_env;
   { f with ftparams = []; params; ret_ty; body }
 
@@ -8475,6 +8530,7 @@ let make_ctx (prog : program) ~validate =
       dyn_subst = ref [];
       dyn_invoke_cache = Hashtbl.create 8;
       cur_dyn_ret = None;
+      borrow_params = ref [];
       closure_env = ref [];
       bt_templates =
         List.filter_map

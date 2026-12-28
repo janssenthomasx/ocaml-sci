@@ -2288,6 +2288,23 @@ and parse_primary st =
       let next_kind =
         st.toks.(min (st.pos + 1) (Array.length st.toks - 1)).Sla_lexer.kind
       in
+      if
+        name = "move" && st.rattle_compat
+        && (next_kind = Sla_lexer.Symbol Sla_lexer.Pipe
+            || next_kind = Sla_lexer.Symbol Sla_lexer.Pipe_pipe)
+      then begin
+        (* slabob r8c GHA fix: Rust-style [move || ..] /
+           [move |x| ..] (thread::scope spawn argument).
+           Captures are modelled as live-place captures like
+           a plain closure (downgrade: move-into-environment
+           ownership transfer is not modelled). *)
+        Sla_error.warn sp
+          "move closure is modelled as a plain closure \
+           (downgrade: captures stay live places; \
+           move-into-environment ownership is not modelled)";
+        advance st;
+        parse_primary st
+      end else
       (match next_kind with
        | Sla_lexer.Symbol Sla_lexer.Double_colon when name = "Option" ->
            (* [Option::Some(v)] / [Option::None] / [Option::None()]

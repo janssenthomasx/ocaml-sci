@@ -9375,6 +9375,10 @@ and lower_index_read_rest ctx env (e : expr) target idx : operand * ty =
       lower_index_read_rest ctx env e
         { target with edesc = Deref target } idx
   | Some (Vec_ty elem) -> lower_vec_index_read ctx env e target idx elem
+  | Some (Ref_ty (Vec_ty elem) | Mut_ref_ty (Vec_ty elem)) ->
+      (* slabob r8c GHA fix: index through a stored [&Vec]
+         binding (a [dyn Fn] capture let). *)
+      lower_vec_index_read ctx env e target idx elem
   | Some (Slice_ty elem) ->
       lower_slice_index_read ctx env e target idx elem
   | Some (Struct_ty _) | Some (Ref_ty (Struct_ty _))
@@ -11762,9 +11766,41 @@ and lower_vec_value ctx env ?expected (e : expr) : string * ty =
       (match pointee with
        | Some (Vec_ty elem) -> (addr, elem)
        | _ -> err e.espan "internal: deref Vec home of a non-Vec payload")
+  | Deref inner
+    when (match static_ty ctx env inner with
+          | Some (Ref_ty (Vec_ty _)) | Some (Mut_ref_ty (Vec_ty _)) ->
+              true
+          | _ -> false) ->
+      (* slabob r8c GHA fix: a stored [&]/[&mut Vec] place
+         (bob Mutex<Film> guard [.1], a [dyn Fn] capture
+         slot) -- the Vec home is the stored borrow word.
+         Exclusivity of the stored [&mut] is not modelled. *)
+      Sla_error.warn e.espan
+        "stored &mut Vec place is dereferenced without an \
+         unsafe block (downgrade: capture/field-slot \
+         exclusivity is not modelled; no &mut value is \
+         returned)";
+      let elem =
+        match static_ty ctx env inner with
+        | Some (Ref_ty (Vec_ty elem) | Mut_ref_ty (Vec_ty elem)) ->
+            elem
+        | _ -> err e.espan "internal: deref Vec home of a non-Vec borrow"
+      in
+      let (opnd, _ty) = lower_expr ctx env ~expected:None inner in
+      (fst (ptr_reg_of ctx opnd), elem)
   | Ident name ->
       (match List.assoc_opt name env with
        | Some (reg, Vec_ty elem, _) -> (reg, elem)
+       | Some (reg, (Ref_ty (Vec_ty elem) | Mut_ref_ty (Vec_ty elem)), _) ->
+           (* slabob r8c GHA fix: a [&Vec] binding (a [dyn Fn]
+              capture let) -- the register is the borrow
+              word naming the Vec home. *)
+           Sla_error.warn e.espan
+             "stored &mut Vec place is dereferenced without \
+              an unsafe block (downgrade: capture/field-slot \
+              exclusivity is not modelled; no &mut value is \
+              returned)";
+           (reg, elem)
        | Some (_, ty, _) ->
            err e.espan
              ("'" ^ (name) ^ "' has type " ^ ((ty_name ty)) ^ ", not a Vec")
@@ -11893,7 +11929,9 @@ and vec_elem_home ctx env (e : expr) : string * ty =
   match e.edesc with
   | Index (target, idx) ->
       (match static_ty ctx env target with
-       | Some (Vec_ty elem) ->
+       | Some
+           (Vec_ty elem | Ref_ty (Vec_ty elem)
+           | Mut_ref_ty (Vec_ty elem)) ->
            let (home, _elem) = lower_vec_value ctx env target in
            if fresh_value_kind target then
              ctx.pending_temp_roots <-
@@ -15564,6 +15602,15 @@ and store_value_at ctx env span home off fty (value : expr) =
       let (opnd, vty) = lower_expr ctx env ~expected:(Some fty) value in
       (match vty with
        | Ref_ty e | Mut_ref_ty e when e = elem -> ()
+       | e
+         when e = elem
+              && (match value.edesc with
+                  | Ident name -> Hashtbl.mem ctx.ref_params name
+                  | _ -> false) ->
+           (* slabob r8c GHA fix: a [&]/[&mut] parameter
+              captured into a [dyn Fn] environment slot --
+              its register already is the borrow word. *)
+           ()
        | _ ->
            err span
              ("value has type " ^ (ty_name vty) ^ ", expected "
@@ -21530,12 +21577,40 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
                     | None ->
                         (match box_literal_elem v with
                          | Some elem -> elem
-                         | None ->
-                             err e.espan
-                               "cannot infer the Box element \
-                                type of Box::new() in sla unit \
-                                21 (annotate the binding, e.g. \
-                                let b: Box<i32> = Box::new(v);)"))
+                         | None -> (
+                             (* slabob r8c GHA fix:
+                                [Box::new(Vec::new())] takes
+                                the element type the Vec
+                                inference pre-pass refined
+                                from a later push through the
+                                box binding. *)
+                             match v.edesc with
+                             | Assoc_call
+                                 ( "Vec",
+                                   ("new" | "with_capacity"), _ ) -> (
+                                 match
+                                   Hashtbl.find_opt ctx.vec_infer
+                                     (ctx.cur_fname ^ ":"
+                                      ^ string_of_int v.espan.start
+                                      ^ ":"
+                                      ^ string_of_int v.espan.stop)
+                                 with
+                                 | Some elem -> Vec_ty elem
+                                 | None ->
+                                     err e.espan
+                                       "cannot infer the Box \
+                                        element type of \
+                                        Box::new() in sla unit \
+                                        21 (annotate the \
+                                        binding, e.g. let b: \
+                                        Box<i32> = Box::new(v);)")
+                             | _ ->
+                                 err e.espan
+                                   "cannot infer the Box \
+                                    element type of Box::new() \
+                                    in sla unit 21 (annotate \
+                                    the binding, e.g. let b: \
+                                    Box<i32> = Box::new(v);)")))
              in
              box_check_elem e.espan elem;
              if box_payload_inline elem then begin
@@ -25511,29 +25586,42 @@ and lower_binary_rest ctx env ~expected (e : expr) op a b =
         "cannot compare a string with a non-string operand"
   | Eq | Ne | Lt | Le | Gt | Ge ->
       let prim_of = function Some (Prim t) -> Some t | _ -> None in
+      (* slabob r8c GHA fix: SIMD lanes are [f32]; a lane
+         read compared against an [f64] literal widens with
+         [fpext] (the native float stays [f64]). *)
+      let is_float = function
+        | Sa_types.F32 | Sa_types.F64 -> true
+        | _ -> false
+      in
       let float_cmp =
         match (prim_of (static_ty ctx env a), prim_of (static_ty ctx env b)) with
-        | Some t, _ when is_float_ty t -> true
-        | _, Some t when is_float_ty t -> true
+        | Some t, _ when is_float t -> true
+        | _, Some t when is_float t -> true
         | _ -> false
       in
       if float_cmp then begin
-        (* Float comparisons: both operands must be f64 (the
-           referee's typesEqual keeps int and float apart);
-           [fcmp_*] carries IEEE semantics, so NaN compares
-           unequal to everything, itself included. *)
+        (* Float comparisons: both operands must be float
+           (the referee's typesEqual keeps int and float
+           apart); [fcmp_*] carries IEEE semantics, so NaN
+           compares unequal to everything, itself
+           included. *)
         let (oa, ta) =
           lower_expr ctx env ~expected:(Some (Prim Sa_types.F64)) a
         in
         let (ob, tb) =
           lower_expr ctx env ~expected:(Some (Prim Sa_types.F64)) b
         in
-        (match (ta, tb) with
-         | Prim pa, Prim pb when is_float_ty pa && is_float_ty pb -> ()
-         | _ ->
-             err e.espan
-               "comparison operand type mismatch (float comparisons \
-                need two f64 operands; cast explicitly)");
+        let (oa, ob) =
+          match (ta, tb) with
+          | Prim pa, Prim pb when is_float pa && is_float pb ->
+              ( convert ctx a.espan oa pa Sa_types.F64,
+                convert ctx b.espan ob pb Sa_types.F64 )
+          | _ ->
+              err e.espan
+                "comparison operand type mismatch (float \
+                 comparisons need two float operands; cast \
+                 explicitly)"
+        in
         let sa_op =
           match op with
           | Eq -> "fcmp_eq" | Ne -> "fcmp_ne" | Lt -> "fcmp_lt"
@@ -26955,6 +27043,16 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
          List.filter
            (fun (name, (reg, ty, _)) ->
               reg <> ""
+              (* slabob r8c GHA fix: a [Box]/[RefCell] payload
+                 binder aliases the scrutinee slot (no count
+                 to bump, unlike [Rc]); releasing it here and
+                 again with the scrutinee double-frees
+                 (recursive-enum match over a borrowed
+                 scrutinee).  Ownership stays with the
+                 scrutinee home. *)
+              && (match ty with
+                  | Box_ty _ | Refcell_ty _ -> false
+                  | _ -> true)
               && (ty_contains_rc ctx [] ty
                   || has_releasable_interior ctx ty
                   || (match ty with
@@ -27782,7 +27880,9 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
                   "index assignment on a struct value is not in \
                    the sla subset (tuple-struct fields are \
                    assigned as .0, .1, ... with a literal index)")
-       | Some (Vec_ty elem) ->
+       | Some
+           (Vec_ty elem | Ref_ty (Vec_ty elem)
+           | Mut_ref_ty (Vec_ty elem)) ->
            let (home, _e) = lower_vec_value ctx env target in
            let (ptr, l_miss) = vec_index_addr ctx env home elem idx in
            (ptr, elem, Some l_miss)
@@ -30768,7 +30868,13 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
               (p.pname, ("", p.pty, false)))
            params)
     in
-    let records : (string * vec_infer_rec) list ref = ref [] in
+    (* (name, record, boxed): [boxed] marks a
+       [let v = Box::new(Vec::new())] binding, whose
+       refined type is [Box<Vec<elem>>] (slabob r8c GHA
+       fix); pushes through the box refine the record. *)
+    let records : (string * vec_infer_rec * bool) list ref =
+      ref []
+    in
     let tenv_add name ty =
       tenv := (name, ("", ty, false)) :: List.remove_assoc name !tenv
     in
@@ -30778,11 +30884,20 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
       | None ->
           r.vi_elem := Some elem;
           List.iter
-            (fun (name, r') ->
-               if r' == r then tenv_add name (Vec_ty elem))
+            (fun (name, r', boxed) ->
+               if r' == r then
+                 tenv_add name
+                   (if boxed then Box_ty (Vec_ty elem)
+                    else Vec_ty elem))
             !records
     in
-    let record_of name = List.assoc_opt name !records in
+    let record_of name =
+      match
+        List.find_opt (fun (n, _, _) -> n = name) !records
+      with
+      | Some (_, r, _) -> Some r
+      | None -> None
+    in
     let rec_for_span (span : Sla_error.span) =
       let key = vec_infer_key fname span in
       match Hashtbl.find_opt recs_by_key key with
@@ -31090,9 +31205,22 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
            | None, (Assoc_call (("Vec" | "VecDeque"), "new", [])
                    | Assoc_call ("Vec", "with_capacity", [ _ ])) ->
                let r = rec_for_span value.espan in
-               records := (name, r) :: !records;
+               records := (name, r, false) :: !records;
                (match !(r.vi_elem) with
                 | Some elem -> tenv_add name (Vec_ty elem)
+                | None -> ())
+           | None,
+             Assoc_call
+               ( "Box", "new",
+                 [ { edesc =
+                       Assoc_call
+                         ( "Vec", ("new" | "with_capacity"), _ );
+                     espan = inner_span } ] ) ->
+               let r = rec_for_span inner_span in
+               records := (name, r, true) :: !records;
+               (match !(r.vi_elem) with
+                | Some elem ->
+                    tenv_add name (Box_ty (Vec_ty elem))
                 | None -> ())
            | _ ->
                walk_expr value;
@@ -31103,7 +31231,7 @@ let vec_infer_scan ctx fname ret_ty (params : param list) (body : block) =
                      | Ident src ->
                          (match record_of src with
                           | Some r ->
-                              records := (name, r) :: !records;
+                              records := (name, r, false) :: !records;
                               (match !(r.vi_elem) with
                                | Some elem ->
                                    tenv_add name (Vec_ty elem)
