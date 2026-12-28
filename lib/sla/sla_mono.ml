@@ -2067,6 +2067,13 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
                  | Some (ok_ty, _) -> Some ok_ty
                  | None -> None))
        | None -> None)
+  | Ref e' | Ref_mut e'
+    when (match e'.edesc with
+          | Call ("__str_slice", _) -> true
+          | _ -> false) ->
+      (* slabob r8c GHA fix round 2: [&stat[..16]] is the
+         slice value itself, not a borrow of a slice. *)
+      infer_ty ctx subst env e'
   | Ref e' ->
       (match infer_ty ctx subst env e' with
        | Some t -> Some (Ref_ty t)
@@ -5365,10 +5372,29 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       let e'' =
         rewrite_expr ctx subst env ~expected:inner_expected e'
       in
-      mk
-        (match e.edesc with
-         | Ref _ -> Ref e''
-         | _ -> Ref_mut e'')
+      (match e''.edesc with
+       | Call ("__str_slice", _) ->
+           (* slabob r8c GHA fix round 2: [&stat[..16]]
+              (bob cli path_key) is the slice value itself;
+              the parser desugar already yields the borrow
+              pair, so the written [&] is the identity and
+              must not reach lowering as a ref-of-a-call
+              place.  A written [&mut] slice keeps the same
+              pair (mutability of the view is not modelled),
+              so it warns. *)
+           (match e.edesc with
+            | Ref_mut _ ->
+                Sla_error.warn e.espan
+                  "&mut slice view is downgraded to a plain \
+                   slice view in the slabob subset (view \
+                   mutability is not modelled)"
+            | _ -> ());
+           e''
+       | _ ->
+           mk
+             (match e.edesc with
+              | Ref _ -> Ref e''
+              | _ -> Ref_mut e''))
   | Cast (e', ty) ->
       mk
         (Cast

@@ -1046,6 +1046,18 @@ let rec infer_ty ctx env (e : expr) : ty option =
           | VOther ty when ty = i64_ty -> None
           | v -> Some (ty_of_vty v))
       | None -> None)
+  | Call ("__str_slice", base :: _) -> (
+      match infer_ty ctx env base with
+      | Some (Vec_ty e) -> Some (Slice_ty e)
+      | Some (Array_ty (e, _)) -> Some (Slice_ty e)
+      | Some (Slice_ty e) -> Some (Slice_ty e)
+      | Some (Ref_ty (Vec_ty e)) | Some (Mut_ref_ty (Vec_ty e))
+      | Some (Ref_ty (Array_ty (e, _)))
+      | Some (Mut_ref_ty (Array_ty (e, _)))
+      | Some (Ref_ty (Slice_ty e)) | Some (Mut_ref_ty (Slice_ty e)) ->
+          Some (Slice_ty e)
+      | Some (Prim Sa_types.Ptr) -> Some (Slice_ty (Prim Sa_types.U8))
+      | _ -> None)
   | Call (name, _) -> (
       match Hashtbl.find_opt ctx.fns name with
       | Some info -> (
@@ -1053,7 +1065,13 @@ let rec infer_ty ctx env (e : expr) : ty option =
           | VOther ty when ty = i64_ty -> None
           | v -> Some (ty_of_vty v))
       | None -> None)
-  | Assoc_call ("String", "new", []) -> Some (Prim Sa_types.Ptr)
+  | Assoc_call ("String", ("new" | "from" | "with_capacity"), _) ->
+      (* slabob r8c GHA fix round 2: [String::from(..)] is a
+         String like [String::new()]; without this a tuple
+         literal [(String::from(..), 40)] inferred no tuple
+         type and [Box::new] fell back to an array reading
+         that expected the [40] to be a string. *)
+      Some (Prim Sa_types.Ptr)
   | Assoc_call ("Box", "new", [ a ]) ->
       Option.map (fun t -> Box_ty t) (infer_ty ctx env a)
   | Assoc_call (("Rc" | "Arc" as k), "new", [ a ]) ->
@@ -1084,6 +1102,14 @@ let rec infer_ty ctx env (e : expr) : ty option =
       | None -> infer_ty ctx env b)
   | Unary (Not, _) -> Some bool_ty
   | Unary (_, a) -> infer_ty ctx env a
+  | Ref a | Ref_mut a
+    when (match a.edesc with
+          | Call ("__str_slice", _) -> true
+          | _ -> false) ->
+      (* slabob r8c GHA fix round 2: [&stat[..16]] is the
+         slice value itself (the parser desugar already
+         yields the borrow pair), not a borrow of a slice. *)
+      infer_ty ctx env a
   | Ref a -> Option.map (fun t -> Ref_ty t) (infer_ty ctx env a)
   | Ref_mut a ->
       Option.map (fun t -> Mut_ref_ty t) (infer_ty ctx env a)
@@ -3770,6 +3796,22 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
                                        elements are not \
                                        modelled"))
                       in
+                      (* slabob r8c GHA fix round 2: the
+                         [rw] classification of a [&]/[&mut]
+                         field is the pointee's, so re-wrap
+                         it: bob's [Mutex<(usize, &mut
+                         Vec<..>, ..)>] field is one borrow
+                         word, not an inline Vec home (the
+                         guard side already lays it out as
+                         the borrow word). *)
+                      let ty =
+                        match (e.edesc, ty) with
+                        | Ref _, (Ref_ty _ | Mut_ref_ty _) -> ty
+                        | Ref _, _ -> Ref_ty ty
+                        | Ref_mut _, (Ref_ty _ | Mut_ref_ty _) -> ty
+                        | Ref_mut _, _ -> Mut_ref_ty ty
+                        | _ -> ty
+                      in
                       (pre, e', ty)
                 in
                 let (pre, elems', tys) =
@@ -3825,6 +3867,14 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
                       | Some ty when ty <> i64_ty -> ty
                       | _ -> elem_ty_of_vty av)
                   | _ -> elem_ty_of_vty av
+                in
+                let elem =
+                  match (a.edesc, elem) with
+                  | Ref _, (Ref_ty _ | Mut_ref_ty _) -> elem
+                  | Ref _, _ -> Ref_ty elem
+                  | Ref_mut _, (Ref_ty _ | Mut_ref_ty _) -> elem
+                  | Ref_mut _, _ -> Mut_ref_ty elem
+                  | _ -> elem
                 in
                 (pre, a', elem)
           in

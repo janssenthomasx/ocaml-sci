@@ -3955,6 +3955,13 @@ and static_ty ctx env (e : expr) : ty option =
       match b.tail with
       | Some t -> static_ty ctx env t
       | None -> Some (Prim Sa_types.I1))
+  | Ref e' | Ref_mut e'
+    when (match e'.edesc with
+          | Call ("__str_slice", _) -> true
+          | _ -> false) ->
+      (* slabob r8c GHA fix round 2: [&stat[..16]] is the
+         slice value itself, not a borrow of a slice. *)
+      static_ty ctx env e'
   | Ref e' | Ref_mut e' ->
       (match static_ty ctx env e' with
        | Some t -> Some (Ref_ty t)
@@ -6447,22 +6454,17 @@ and box_payload_size ctx span (elem : ty) : int =
 
 and refcell_clone ctx span (opnd : operand) (elem : ty) : string =
   (* Clone-transfer a RefCell value: a fresh block holding a
-     byte copy of the payload, like the Box clone.  A handle
-     payload (face3) bumps its count for the duplicate slot,
-     so the two cell drops decrement exactly once each. *)
+     deep copy of the payload (slabob r8c GHA fix round 2:
+     [clone_heap_payload], so aggregate/Vec/String/Box
+     payloads duplicate their interiors instead of aliasing
+     the source cell's).  A handle payload bumps its count
+     for the duplicate slot, so the two cell drops decrement
+     exactly once each. *)
   let (base, mat) = ptr_reg_of ctx opnd in
   let nb = fresh_reg ctx in
   emit ctx
     ((nb) ^ " = alloc " ^ string_of_int ((refcell_payload_size ctx span elem)));
-  copy_bytes ctx nb base (refcell_payload_size ctx span elem);
-  (match elem with
-   | Rc_ty (kind, _) ->
-       let w = fresh_reg ctx in
-       emit ctx (w ^ " = load " ^ nb ^ "+0 as ptr");
-       if kind = Weak then rc_bump_weak ctx kind w
-       else rc_bump ctx kind w;
-       emit ctx ("^" ^ w)
-   | _ -> ());
+  clone_heap_payload ctx span nb base elem;
   if mat then emit ctx ("!" ^ (base));
   nb
 
@@ -7166,12 +7168,14 @@ and has_releasable_interior ctx ty =
   in
   go [] ty
 
-(* The [release_dup_at] counterpart: Box/RefCell blocks are
-   shared with the copy and stay, so only Vec buffers (and
-   struct/array interiors holding them) count. *)
+(* The [release_dup_at] counterpart: a deep copy duplicates
+   Vec buffers and (slabob r8c GHA fix round 2) Box/RefCell
+   blocks -- [deep_fixup] clones the block instead of
+   byte-copying the alias slot, so the copy owns its block
+   and the copied-from slot's dup release frees its own. *)
 and has_dup_releasable_interior ctx ty =
   let rec go seen = function
-    | Rc_ty _ -> true
+    | Rc_ty _ | Box_ty _ | Refcell_ty _ -> true
     | Struct_ty "Str" -> true
     | Enum_ty name ->
         if List.mem name seen then true
@@ -7511,13 +7515,16 @@ and relelems_helper_name elem =
 
 (* Release only the interiors a deep copy duplicated (unit
    21 S4b-3): [deep_fixup] gives every Vec field a fresh
-   buffer but byte-copies Box/RefCell fields, so after a
-   copy the source slot still owns its Vec buffers while its
-   Box blocks are shared with (owned by) the destination.
-   Used where a copied-from slot dies but its copy lives on
-   (Vec grow): Vec buffers release in full, struct/array
-   interiors recurse, Box/RefCell blocks and enum payloads
-   stay. *)
+   buffer and (slabob r8c GHA fix round 2) every Box/RefCell
+   field a fresh cloned block, so after a copy each slot
+   owns its own buffers/blocks.  Used where a copied-from
+   slot dies but its copy lives on (Vec grow, a by-value
+   parameter's entry copy at exit): duplicated interiors
+   release in full, struct/array/enum interiors recurse.
+   Before round 2 the Box slot byte-copied as an alias, so
+   releasing the copied-from slot (an argument temporary
+   enum holding [Box<Expr>]) freed the block the copy still
+   pointed at -- the recursive-enum panic 105. *)
 and release_dup_at ctx addr ty =
   with_mark ctx "RELDUP" (ty_name ty) (fun () -> release_dup_at_raw ctx addr ty)
 
@@ -7533,6 +7540,11 @@ and release_dup_at_raw ctx addr ty =
       let base = fresh_reg ctx in
       emit ctx (Printf.sprintf "%s = load %s+0 as ptr" base addr);
       rc_drop_base ctx kind base elem
+  | Box_ty _ | Refcell_ty _ ->
+      (* slabob r8c GHA fix round 2: the deep copy cloned
+         the block, so this slot's block is solely its own
+         and releases in full (payload interior + free). *)
+      release_at ctx addr ty
   | Enum_ty name when List.mem name ctx.reldup_expanding ->
       if not (Hashtbl.mem ctx.reldup_helpers name) then begin
         Hashtbl.add ctx.reldup_helpers name ty;
@@ -7545,7 +7557,8 @@ and release_dup_at_raw ctx addr ty =
       (* Heap leak batch 2: duplicated enum payload interiors
          (Vec/Map/struct buffers from an entry/element copy)
          release like struct interiors; alias payloads
-         (String/Str/Box) stay. *)
+         (String/Str) stay, cloned Box/RefCell blocks
+         release (round 2). *)
       let el = enum_layout ctx Sla_error.dummy_span name in
       let active =
         List.filter
@@ -7684,9 +7697,10 @@ and release_owned_locals ctx env ~except =
          else if Hashtbl.mem ctx.fn_params name then
            (* A by-value aggregate/Vec/enum parameter copied at
               entry owns its duplicated interiors (Vec/Map
-              buffers, Rc counts); release exactly those via
-              [release_dup_at] -- alias interiors (String/Str/
-              Box byte copies) belong to the caller and stay.
+              buffers, Rc counts, cloned Box/RefCell blocks);
+              release exactly those via [release_dup_at] --
+              alias interiors (String/Str) belong to the
+              caller and stay.
               Borrow/ref parameters bind the caller home and
               are not in [owned_homes].  Heap leak batch 2:
               previously only Rc-containing aggregates released,
@@ -8333,6 +8347,14 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
       lower_borrow_move ctx env e inner
   | Deref inner -> lower_deref ctx env ~expected e inner
   | Try inner -> lower_try ctx env e inner
+  | Ref place | Ref_mut place
+    when (match place.edesc with
+          | Call ("__str_slice", _) -> true
+          | _ -> false) ->
+      (* slabob r8c GHA fix round 2: [&stat[..16]] is the
+         slice value itself (mono normally strips the
+         written [&]; this covers generated forms). *)
+      lower_expr ctx env ~expected place
   | Ref place ->
       (* A [&place] value (unit 21 S3a L5): call arguments
          against [&] parameters are intercepted in
@@ -12352,9 +12374,9 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
     (* unit 21 S4b-3: the grow copy duplicates every element
        into [root], so the old buffer is dead here.  Release
        exactly the interiors the copy duplicated (Vec
-       buffers, via [release_dup_at]: Box/RefCell blocks are
-       shared by the byte copy and stay owned by the new
-       slots), then free the old buffer through its root,
+       buffers and cloned Box/RefCell blocks, via
+       [release_dup_at]), then free the old buffer through
+       its root,
        so repeated growth leaks no generation. *)
     (* seg80 frontend cleanup (muse 69251): when the
        element has no dup-releasable interior the copy
@@ -15092,13 +15114,74 @@ and str_retain_at ctx addr =
   emit ctx ("call @__sla_str_retain(" ^ (pv) ^ ", " ^ (lv) ^ ")");
   emit ctx ("!" ^ (pv))
 
+(* slabob r8c GHA fix round 2: deep-clone a Box/RefCell
+   payload from the block at [old] into the fresh block at
+   [nb].  Aggregate payloads go through [copy_aggregate]
+   (whose copy-expanding guard turns a recursive payload
+   like [Box<Expr>] inside [Expr] into a call to the
+   generated deepcopy helper, so the recursion is a run-time
+   call, never a compile-time unroll); Vec payloads duplicate
+   their buffer; a String payload duplicates its bytes (the
+   pair alone would alias the source buffer, whose drop
+   frees it); an Rc payload bumps; a nested Box/RefCell
+   payload clones its slot recursively. *)
+and clone_heap_payload ctx span nb old elem =
+  match elem with
+  | Struct_ty _ | Enum_ty _ -> copy_aggregate ctx span nb old elem
+  | Vec_ty inner -> vec_copy_into ctx span nb old inner
+  | Array_ty _ ->
+      copy_bytes ctx nb old (heap_payload_size ctx span "Box" elem);
+      deep_fixup ctx span nb old elem
+  | Prim Sa_types.Ptr ->
+      let pv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" pv old);
+      let lv = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+8 as u64" lv old);
+      let hb = str_buf_alloc ctx "alloc" lv in
+      copy_string_into ctx hb (pv, lv);
+      emit ctx (Printf.sprintf "store %s+0, %s as ptr" nb hb);
+      emit ctx (Printf.sprintf "store %s+8, %s as u64" nb lv);
+      emit ctx (Printf.sprintf "^%s" hb);
+      emit ctx (Printf.sprintf "^%s" pv)
+  | Rc_ty (kind, _) ->
+      let w = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" w old);
+      emit ctx (Printf.sprintf "store %s+0, %s as ptr" nb w);
+      if kind = Weak then rc_bump_weak ctx kind w
+      else rc_bump ctx kind w;
+      emit ctx (Printf.sprintf "^%s" w)
+  | Box_ty inner ->
+      copy_bytes ctx nb old 8;
+      clone_heap_slot ctx span "Box" nb inner
+  | Refcell_ty inner ->
+      copy_bytes ctx nb old 8;
+      clone_heap_slot ctx span "RefCell" nb inner
+  | _ -> copy_bytes ctx nb old (heap_payload_size ctx span "Box" elem)
+
+(* Replace the Box/RefCell alias slot at [dst_addr] (landed
+   by a byte copy) with a fresh deep-cloned block, so the
+   destination aggregate owns its block independently of the
+   copied-from slot.  The loaded alias register and the new
+   alloc register settle as moves into/out of the slot. *)
+and clone_heap_slot ctx span what dst_addr elem =
+  let old = fresh_reg ctx in
+  emit ctx (Printf.sprintf "%s = load %s+0 as ptr" old dst_addr);
+  let nb = fresh_reg ctx in
+  emit ctx
+    (Printf.sprintf "%s = alloc %d" nb
+       (heap_payload_size ctx span what elem));
+  clone_heap_payload ctx span nb old elem;
+  emit ctx (Printf.sprintf "store %s+0, %s as ptr" dst_addr nb);
+  emit ctx (Printf.sprintf "^%s" old);
+  emit ctx (Printf.sprintf "^%s" nb)
+
 and deep_fixup ctx span dst src ty =
   (match ty with
    | Struct_ty "Str" when dst <> src -> str_retain_at ctx dst
    | _ -> ());
   let rec ty_needs_fixup = function
     | Vec_ty _ | Struct_ty _ | Enum_ty _ | Map_ty _ | Set_ty _
-    | Rc_ty _ ->
+    | Rc_ty _ | Box_ty _ | Refcell_ty _ ->
         true
     | Array_ty (elem, _) -> ty_needs_fixup elem
     | _ -> false
@@ -15123,6 +15206,18 @@ and deep_fixup ctx span dst src ty =
              if kind = Weak then rc_bump_weak ctx kind r
              else rc_bump ctx kind r;
              emit ctx (Printf.sprintf "^%s" r)
+         | Box_ty elem ->
+             (* slabob r8c GHA fix round 2: the byte copy
+                aliased the block; clone it so this copy
+                owns its block (recursive-enum [Box<Expr>]
+                fields included, via the deepcopy helper). *)
+             let da = addr_of ctx dst off in
+             clone_heap_slot ctx span "Box" da elem;
+             release da
+         | Refcell_ty elem ->
+             let da = addr_of ctx dst off in
+             clone_heap_slot ctx span "RefCell" da elem;
+             release da
          | Vec_ty elem ->
              let da = addr_of ctx dst off in
              let sa = addr_of ctx src off in
@@ -15167,10 +15262,15 @@ and deep_fixup ctx span dst src ty =
                     else rc_bump ctx kind r;
                     emit ctx (Printf.sprintf "^%s" r)
                 | Vec_ty velem -> vec_copy_into ctx span da sa velem
+                | Box_ty belem ->
+                    clone_heap_slot ctx span "Box" da belem
+                | Refcell_ty belem ->
+                    clone_heap_slot ctx span "RefCell" da belem
                 | Struct_ty ename | Enum_ty ename ->
                     if dc_is_heavy ctx span elem then
                       emit_copy_call ctx ename elem da sa
                     else deep_fixup ctx span da sa elem
+                | Array_ty _ -> deep_fixup ctx span da sa elem
                 | _ -> ());
                if eoff <> 0 then begin
                  emit ctx ("!" ^ (sa));
@@ -15229,6 +15329,9 @@ and deep_fixup ctx span dst src ty =
                else rc_bump ctx kind r;
                emit ctx (Printf.sprintf "^%s" r)
            | Vec_ty velem -> vec_copy_into ctx span da sa velem
+           | Box_ty belem -> clone_heap_slot ctx span "Box" da belem
+           | Refcell_ty belem ->
+               clone_heap_slot ctx span "RefCell" da belem
            | Struct_ty _ | Enum_ty _ | Array_ty _ ->
                deep_fixup ctx span da sa elem
            | _ -> ());
@@ -15598,7 +15701,27 @@ and store_value_at ctx env span home off fty (value : expr) =
       let a = addr_of ctx home off in
       emit ctx ("store " ^ (a) ^ "+0, " ^ (ptr) ^ " as ptr");
       emit ctx ("store " ^ (a) ^ "+8, " ^ (len) ^ " as u64")
-  | Ref_ty elem ->
+  | Ref_ty elem | Mut_ref_ty elem ->
+      (* slabob r8c GHA fix round 2: a stored [&mut] field
+         (bob's [Mutex<Film>] tuple field [&mut Vec<..>]) is
+         one borrow word like a [&] field, but only as a
+         rattle-compat downgrade with an explicit warning:
+         exclusivity/lifetime of the stored [&mut] is not
+         modelled.  Native SLA keeps the unified-rule freeze
+         (the negative tests are not [@rattle_compat;]). *)
+      (match fty with
+       | Mut_ref_ty _ ->
+           if Sla_error.is_rattle_compat () then
+             Sla_error.warn span
+               "stored &mut field is downgraded to a borrow \
+                word in the slabob subset (downgrade: \
+                exclusivity/lifetime of the stored &mut is \
+                not modelled)"
+           else
+             err span
+               "&mut fields are frozen (the unified &mut \
+                rule: &mut never escapes the call)"
+       | _ -> ());
       let (opnd, vty) = lower_expr ctx env ~expected:(Some fty) value in
       (match vty with
        | Ref_ty e | Mut_ref_ty e when e = elem -> ()
@@ -15618,10 +15741,6 @@ and store_value_at ctx env span home off fty (value : expr) =
       emit ctx
         ("store " ^ (home) ^ "+" ^ string_of_int (off) ^ ", "
          ^ (operand_text opnd) ^ " as ptr")
-  | Mut_ref_ty _ ->
-      err span
-        "&mut fields are frozen (the unified &mut rule: \
-         &mut never escapes the call)"
   | Map_ty _ | Set_ty _ ->
       (* Map/set field (unit 21 S4d): deep-copy the source
          collection into the field home (fresh entry buffer,
@@ -15886,16 +16005,31 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
                 let (p, _l) = slice_pair_load ctx a in
                 Hashtbl.replace ctx.str_durable p true;
                 (Reg p, fty)
-            | Ref_ty _ ->
+            | Ref_ty _ | Mut_ref_ty _ ->
+                (* slabob r8c GHA fix round 2: reading a
+                   stored [&mut] field ([g.1.push(..)] on
+                   bob's Mutex guard tuple) loads the borrow
+                   word, rattle-compat only with a warning;
+                   native SLA keeps the freeze. *)
+                (match fty with
+                 | Mut_ref_ty _ ->
+                     if Sla_error.is_rattle_compat () then
+                       Sla_error.warn e.espan
+                         "stored &mut field is read as a \
+                          borrow word in the slabob subset \
+                          (downgrade: exclusivity/lifetime \
+                          of the stored &mut is not modelled)"
+                     else
+                       err e.espan
+                         "&mut fields are frozen (the unified \
+                          &mut rule: &mut never escapes the \
+                          call)"
+                 | _ -> ());
                 let r = fresh_reg ctx in
                 emit ctx
                   ((r) ^ " = load " ^ (home) ^ "+"
                    ^ string_of_int (off) ^ " as ptr");
                 (Reg r, fty)
-            | Mut_ref_ty _ ->
-                err e.espan
-                  "&mut fields are frozen (the unified &mut \
-                   rule: &mut never escapes the call)"
             | Array_ty _ | Struct_ty _ | Enum_ty _ | Vec_ty _
             | Map_ty _ | Set_ty _ ->
                 (* Heap temp batch: aggregate field of a fresh
@@ -15969,7 +16103,22 @@ and lower_field_read ctx env (e : expr) base fname : operand * ty =
                   (Printf.sprintf "%s = load %s+%d as %s" r home off
                      (prim_name t));
                 (Reg r, Prim t)
-            | Raw_ptr | Box_ty _ | Refcell_ty _ | Rc_ty _ ->
+            | Raw_ptr | Box_ty _ | Refcell_ty _ | Rc_ty _
+            | Ref_ty _ | Mut_ref_ty _ ->
+                (match fty with
+                 | Mut_ref_ty _ ->
+                     if Sla_error.is_rattle_compat () then
+                       Sla_error.warn e.espan
+                         "stored &mut field is read as a \
+                          borrow word in the slabob subset \
+                          (downgrade: exclusivity/lifetime \
+                          of the stored &mut is not modelled)"
+                     else
+                       err e.espan
+                         "&mut fields are frozen (the unified \
+                          &mut rule: &mut never escapes the \
+                          call)"
+                 | _ -> ());
                 let r = fresh_reg ctx in
                 emit ctx
                   (Printf.sprintf "%s = load %s+%d as ptr" r home off);
@@ -20654,44 +20803,16 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            let (opnd, _ty) = lower_expr ctx env ~expected:None recv in
            let (base, _mat) = ptr_reg_of ctx opnd in
            let b = fresh_reg ctx in
-           if box_payload_inline elem then begin
-             (* slabob r8c-b: clone of an inline payload is a
-                fresh block holding a deep copy of the payload
-                home (Vec fields/buffers duplicated by
-                [copy_aggregate]/[vec_copy_into]; nested Box
-                slots byte-copy and share, the existing
-                aggregate-copy alias policy). *)
-             emit ctx
-               (b ^ " = alloc "
-                ^ string_of_int (box_payload_size ctx e.espan elem));
-             (match elem with
-              | Struct_ty _ | Enum_ty _ ->
-                  copy_aggregate ctx e.espan b base elem
-              | Vec_ty inner -> vec_copy_into ctx e.espan b base inner
-              | Array_ty _ ->
-                  copy_bytes ctx b base
-                    (box_payload_size ctx e.espan elem);
-                  deep_fixup ctx e.espan b base elem
-              | Prim Sa_types.Ptr -> copy_bytes ctx b base 16
-              | _ -> err e.espan "internal: Box clone of a rejected element")
-           end else begin
-             emit ctx (b ^ " = alloc 8");
-             (match elem with
-              | Rc_ty (kind, _) ->
-                  (* Face3: the cloned box owns a second handle,
-                     so the payload count bumps; both box drops
-                     then decrement exactly once each. *)
-                  let w = fresh_reg ctx in
-                  emit ctx (w ^ " = load " ^ base ^ "+0 as ptr");
-                  if kind = Weak then rc_bump_weak ctx kind w
-                  else rc_bump ctx kind w;
-                  emit ctx ("store " ^ b ^ "+0, " ^ w ^ " as ptr");
-                  emit ctx ("^" ^ w)
-              | _ ->
-                  let w = fresh_reg ctx in
-                  emit ctx (w ^ " = load " ^ base ^ "+0 as u64");
-                  emit ctx ("store " ^ b ^ "+0, " ^ w ^ " as u64"))
-           end;
+           (* slabob r8c GHA fix round 2: clone is a fresh
+              block holding a deep copy of the payload home
+              ([clone_heap_payload]: aggregate/Vec buffers
+              duplicated, String bytes duplicated, Rc count
+              bumped, nested Box/RefCell slots cloned rather
+              than shared). *)
+           emit ctx
+             (b ^ " = alloc "
+              ^ string_of_int (box_payload_size ctx e.espan elem));
+           clone_heap_payload ctx e.espan b base elem;
            (Reg b, Box_ty elem)
        | "join", [] ->
            (match elem with
