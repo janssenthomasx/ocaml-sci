@@ -11091,7 +11091,97 @@ let test_slabob_rattle () =
           "@rattle_compat; use std::simd::f64x4; \
            fn main() -> i32 { let v = f64x4::splat(1.0); \
              return v.to_array()[0] as i32; }"
-          "scalar fallback")
+          "scalar fallback");
+  (* slabob r9b: iterator any/all/position terminals,
+     range receivers, enumerate/zip follow-ons, and for-head
+     adaptor combinations.  Expected values are the Rattle
+     oracle's (short-circuit counts, position index in
+     iteration order, empty any=false / all=true). *)
+  expect_run "slabob r9b iter any all position exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut v: Vec<i32> = Vec::new(); \
+       v.push(1); v.push(2); v.push(3); \
+       let mut calls = 0; \
+       if !v.iter().any(|x| { calls = calls + 1; *x == 2 }) \
+         { return 1; } \
+       if calls != 2 { return 2; } \
+       calls = 0; \
+       if v.iter().all(|x| { calls = calls + 1; *x < 2 }) \
+         { return 3; } \
+       if calls != 2 { return 4; } \
+       if v.iter().position(|x| *x == 3).unwrap_or(9) != 2 \
+         { return 5; } \
+       if v.iter().position(|x| *x == 9).is_some() { return 6; } \
+       if v.iter().skip(1).position(|x| *x == 3).unwrap_or(9) != 1 \
+         { return 7; } \
+       if v.iter().skip(9).any(|x| *x > 0) { return 8; } \
+       if !v.iter().skip(9).all(|x| *x > 0) { return 9; } \
+       return 42; }"
+    42;
+  expect_run "slabob r9b range any all fold filter count exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       if !(0..3).any(|k| k == 2) { return 1; } \
+       if !(0..3).all(|k| k < 3) { return 2; } \
+       if (0..4).fold(0, |a, k| a + k) != 6 { return 3; } \
+       if (0..5).filter(|k| *k % 2 == 0).count() != 3 \
+         { return 4; } \
+       if (2..2).any(|k| k == 2) { return 5; } \
+       return 42; }"
+    42;
+  expect_run "slabob r9b enumerate zip any all exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut v: Vec<i32> = Vec::new(); \
+       v.push(5); v.push(6); v.push(7); \
+       let mut w: Vec<i32> = Vec::new(); \
+       w.push(5); w.push(6); \
+       if !v.iter().enumerate().any(|(i, x)| i == 1 && *x == 6) \
+         { return 1; } \
+       if !v.iter().zip(w.iter()).all(|(a, b)| *a == *b) \
+         { return 2; } \
+       if v.iter().zip(w.iter()).position(|(a, b)| *a != *b) \
+            .is_some() { return 3; } \
+       return 42; }"
+    42;
+  expect_run "slabob r9b for adaptor combos exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut v: Vec<i32> = Vec::new(); \
+       v.push(1); v.push(2); v.push(3); \
+       let mut w: Vec<i32> = Vec::new(); \
+       w.push(10); w.push(20); \
+       for x in v.iter_mut().skip(1) { *x = *x + 10; } \
+       let mut s = 0; \
+       for x in v.iter() { s = s + *x; } \
+       if s != 26 { return 1; } \
+       let mut t = 0; \
+       for x in v.iter().chain(w.iter()).step_by(2) \
+         { t = t + *x; } \
+       if t != 34 { return 2; } \
+       let even = true; \
+       let mut u = 0; \
+       for x in v.iter().filter(|_| even) { u = u + *x; } \
+       if u != 26 { return 3; } \
+       let mut z = 0; \
+       for (a, b) in v.iter().zip(w.iter()).take(1) \
+         { z = z + *a + *b; } \
+       if z != 11 { return 4; } \
+       let mut q = 0; \
+       for (k, x) in v.iter().chain(w.iter()).enumerate() \
+         { q = q + k as i32 + *x; } \
+       if q != 66 { return 5; } \
+       let mut r = 0; \
+       for x in v.iter().take(2) { r = r + *x; } \
+       if r != 13 { return 6; } \
+       return 42; }"
+    42;
+  check "slabob r9b iter_mut materialise warn"
+    (has_warn
+       "@rattle_compat; fn main() -> i32 { \
+          let mut v: Vec<i32> = Vec::new(); v.push(1); \
+          let mut s = 0; \
+          for (i, x) in v.iter_mut().enumerate().skip(0) \
+            { s = s + i as i32 + *x; } \
+          return s; }"
+       "materialises")
 
 
 

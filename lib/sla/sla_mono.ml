@@ -1718,6 +1718,29 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
                           ( List.map (fun (p : param) -> p.pty) f.params,
                             f.ret_ty ))
                  | None -> None))))
+  | Call ("__sla_range", [ lo; hi ]) ->
+      (* slabob r9b: a range value is an iterator over its
+         bounds' integer type ([usize] by default), so
+         [(0..n).any(...)] registers like any iterator
+         terminal (pair/Option instantiations included). *)
+      let int_ty x =
+        match infer_ty ctx subst env x with
+        | Some (Prim t)
+          when t = Sa_types.I8 || t = Sa_types.I16
+               || t = Sa_types.I32 || t = Sa_types.I64
+               || t = Sa_types.U8 || t = Sa_types.U16
+               || t = Sa_types.U32 || t = Sa_types.U64 ->
+            Some (Prim t)
+        | _ -> None
+      in
+      Some
+        (Iter_ty
+           (match int_ty hi with
+            | Some t -> t
+            | None -> (
+                match int_ty lo with
+                | Some t -> t
+                | None -> Prim Sa_types.U64)))
   | Call ("str_eq", _) -> Some (Prim Sa_types.I1)
   | Call (("println" | "print" | "eprintln" | "eprint"), _) ->
       Some (Prim Sa_types.Void)
@@ -2788,7 +2811,14 @@ and infer_method_ty ctx subst env e recv mname args =
                      Some
                        (Enum_ty
                           (register_opt ctx (Mut_ref_ty elem)))
-                 | "iter" | "iter_mut" -> Some (Iter_ty elem)
+                 | "iter" | "iter_mut" | "into_iter" ->
+                     Some (Iter_ty elem)
+                 | "count" -> Some (Prim Sa_types.U64)
+                 | "any" | "all" -> Some (Prim Sa_types.I1)
+                 | "position" ->
+                     Some
+                       (Enum_ty
+                          (register_opt ctx (Prim Sa_types.U64)))
                  | _ -> None)
             | Iter_ty elem ->
                 (match mname with
@@ -2811,7 +2841,7 @@ and infer_method_ty ctx subst env e recv mname args =
                          | _ -> Some (Iter_ty elem))
                      | _ -> Some (Iter_ty elem))
                  | "rev" | "skip" | "take" | "filter" | "chain"
-                 | "cloned" | "copied" ->
+                 | "step_by" | "cloned" | "copied" ->
                      Some (Iter_ty elem)
                  | "count" -> Some (Prim Sa_types.U64)
                  | "any" | "all" -> Some (Prim Sa_types.I1)
@@ -2859,7 +2889,9 @@ and infer_method_ty ctx subst env e recv mname args =
                        mname args)
             | Array_ty (elem, _) ->
                 (match mname with
-                 | "iter" -> Some (Iter_ty elem)
+                 | "iter" | "iter_mut" | "into_iter" ->
+                     Some (Iter_ty elem)
+                 | "len" -> Some (Prim Sa_types.U64)
                  | _ -> None)
             | Slice_ty elem ->
                 (match mname with
@@ -2876,6 +2908,8 @@ and infer_method_ty ctx subst env e recv mname args =
                  | "first" | "last" ->
                      Some (Enum_ty (register_opt ctx (Ref_ty elem)))
                  | "clone" -> Some (Slice_ty elem)
+                 | "iter" | "iter_mut" | "into_iter" ->
+                     Some (Iter_ty elem)
                  | _ -> None)
             | Prim (Sa_types.F64 | Sa_types.F32 as ft) ->
                 (match mname with
