@@ -3836,6 +3836,12 @@ and static_ty ctx env (e : expr) : ty option =
   | Call (("println" | "print" | "eprintln" | "eprint"), _) ->
       Some (Prim Sa_types.Void)
   | Call ("format", _) -> Some (Prim Sa_types.Ptr)
+  | Call (name, _)
+    when String.length name > 21
+         && String.sub name 0 21 = "__sla_try_into_slice:" ->
+      Some
+        (Enum_ty
+           (String.sub name 21 (String.length name - 21)))
   | Call ("__sla_char_str", _) -> Some (Prim Sa_types.Ptr)
   | Call ("__sla_from_utf8", _) ->
       Some
@@ -4568,8 +4574,14 @@ and static_ty ctx env (e : expr) : ty option =
                         (Prim Sa_types.U64)))
             | "starts_with" when Sla_error.is_rattle_compat () ->
                 Some (Prim Sa_types.I1)
-            | "to_vec" | "collect"
-              when Sla_error.is_rattle_compat () ->
+            | "to_vec" when Sla_error.is_rattle_compat () ->
+                Some (Vec_ty elem)
+            | "collect" -> Some (Vec_ty elem)
+            | "collect<ptr>" when elem = Prim Sa_types.U8 ->
+                Some (Prim Sa_types.Ptr)
+            | _ when String.length mname > 12
+                     && String.sub mname 0 12 = "collect<vec_"
+                     && mname = "collect<vec_" ^ ty_mangle elem ^ ">" ->
                 Some (Vec_ty elem)
             | "as_flattened" when Sla_error.is_rattle_compat () -> (
                 match flatten_inner_ty ctx e.espan elem with
@@ -4721,7 +4733,12 @@ and static_ty ctx env (e : expr) : ty option =
                  | _ -> None)
             | "filter" -> Some (Vec_ty elem)
             | "copied" -> Some (Iter_ty elem)
-            | "collect" when Sla_error.is_rattle_compat () ->
+            | "collect" -> Some (Vec_ty elem)
+            | "collect<ptr>" when elem = Prim Sa_types.U8 ->
+                Some (Prim Sa_types.Ptr)
+            | _ when String.length mname > 12
+                     && String.sub mname 0 12 = "collect<vec_"
+                     && mname = "collect<vec_" ^ ty_mangle elem ^ ">" ->
                 Some (Vec_ty elem)
             | _ -> None)
        | Some (Map_ty (_, keyref) as ty) ->
@@ -21145,6 +21162,33 @@ and lower_atomic_method ctx env (e : expr) recv mname args
                  name mname))
 
 and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
+  if
+    (mname = "try_into"
+    || (String.length mname > 9
+        && String.sub mname 0 9 = "try_into<"))
+    && not
+         (match static_ty ctx env recv with
+          | Some ty ->
+              let rec strip = function
+                | Ref_ty t | Mut_ref_ty t | Box_ty t
+                | Rc_ty (_, t) ->
+                    strip t
+                | t -> t
+              in
+              (match strip ty with
+               | Struct_ty tname | Enum_ty tname ->
+                   Hashtbl.mem ctx.methods (tname, "try_into")
+               | _ -> false)
+          | None -> false)
+  then
+    (* mono desugars every bound builtin try_into; reaching
+       lowering means no target bound it (a user try_into
+       method on the receiver type dispatches normally) *)
+    err e.espan
+      "cannot infer the try_into target type in the slabob \
+       subset (bind it with a Result<T, E> annotation, a \
+       try_into::<T>() turbofish, or a use of the Ok binder \
+       that names T)";
   match lower_atomic_method ctx env e recv mname args with
   | Some r -> r
   | None -> (
@@ -21405,8 +21449,15 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
             let (home, _elem, n) = lower_array_value ctx env brecv in
             (home, string_of_int n, Some n)
         | Some (Vec_ty (Prim Sa_types.U8)) ->
+            (* Vec primitive slots are 8-byte words; the packed
+               slice view materialises the byte copy, so the
+               string sees the bytes, not the slot padding
+               (z3: contiguous copy read [h,0,0] for "hi!"). *)
             let (home, _elem) = lower_vec_value ctx env brecv in
-            (vec_load_buf ctx home, vec_load_len ctx home, None)
+            let (ptr, len, _e) =
+              vec_slice_pair ctx home (Prim Sa_types.U8)
+            in
+            (ptr, len, None)
         | Some (Slice_ty (Prim Sa_types.U8)) ->
             let (ptr, len, _elem) = slice_pair ctx env brecv in
             (ptr, len, None)
@@ -21428,11 +21479,15 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
       (Reg buf, Prim Sa_types.Ptr)
   | Method_call (_, "iter", []), mname, _
     when String.length mname > 8
-         && String.sub mname 0 8 = "collect<" ->
+         && String.sub mname 0 8 = "collect<"
+         && not
+              (String.length mname > 12
+               && String.sub mname 0 12 = "collect<vec_") ->
       err e.espan
         (Printf.sprintf
            "iter().%s() is not in the sla subset (only \
-            collect<String>() over bytes is modelled)" mname)
+            collect<String>() over bytes and \
+            collect<Vec<T>>() are modelled)" mname)
   | _ ->
   match static_ty ctx env recv with
   | Some (Map_ty (kind, keyref)) ->
@@ -21923,11 +21978,46 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            let dst = vec_home_alloc ctx in
            vec_copy_into ctx e.espan dst home elem;
            (Reg dst, Vec_ty elem)
-       | "collect", [] when Sla_error.is_rattle_compat () -> (
-           (* [iter().map(f).collect()] (bob cli.rt:1225): the
-              map/filter receiver already materialised the Vec,
-              so collect is the identity on that fresh home
-              (and the home stops being a statement temp). *)
+       | "collect<ptr>", []
+         when elem = Prim Sa_types.U8
+              && (match recv.edesc with
+                  | Method_call (_, ("map" | "filter"), _) -> true
+                  | _ -> false) ->
+           (* [iter().map(f).collect<String>()]: the map/filter
+              receiver materialised a Vec<u8>; pack its bytes
+              into a fresh string buffer. *)
+           ctx.pending_temp_roots <-
+             List.filter
+               (fun (h, _) -> h <> home)
+               ctx.pending_temp_roots;
+           let (ptr, len_text, _e) = vec_slice_pair ctx home elem in
+           ctx.need_str_build <- true;
+           let buf = str_buf_alloc ctx "stack_alloc" len_text in
+           emit ctx
+             ("call @__sla_copy_bytes(" ^ buf ^ ", "
+              ^ borrow_text ptr ^ ", " ^ len_text ^ ")");
+           emit_str_nul ctx buf len_text;
+           let len_reg = len_reg_of ctx len_text in
+           Hashtbl.replace ctx.str_lens buf len_reg;
+           (Reg buf, Prim Sa_types.Ptr)
+       | _, []
+         when mname = "collect"
+              || (String.length mname > 12
+                  && String.sub mname 0 12 = "collect<vec_") -> (
+           (* [iter().map(f).collect()] / [.collect<Vec<T>>()]:
+              the map/filter receiver already materialised the
+              Vec, so collect is the identity on that fresh
+              home (and the home stops being a statement
+              temp).  A turbofish naming another element type
+              is a loud mismatch, never a reinterpretation. *)
+           (if mname <> "collect"
+               && mname <> "collect<vec_" ^ ty_mangle elem ^ ">"
+            then
+              err e.espan
+                (Printf.sprintf
+                   "%s() element type does not match the \
+                    iterator element type %s"
+                   mname (ty_name elem)));
            match recv.edesc with
            | Method_call (_, ("map" | "filter"), _) ->
                ctx.pending_temp_roots <-
@@ -21937,7 +22027,9 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                (Reg home, Vec_ty elem)
            | _ ->
                err e.espan
-                 "collect on a Vec receiver is only modelled                   after map/filter materialisation in the                   slabob subset")
+                 "collect on a Vec receiver is only modelled \
+                  after map/filter materialisation in the sla \
+                  subset")
        | "as_flattened", [] when Sla_error.is_rattle_compat () ->
            let buf = vec_load_buf ctx home in
            let len = vec_load_len ctx home in
@@ -22113,7 +22205,30 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            err e.espan "step_by takes exactly one argument"
        | "len", [] -> iter_count ctx e desc
        | "len", _ -> err e.espan "len takes no arguments"
-       | "collect", [] when Sla_error.is_rattle_compat () ->
+       | _, []
+         when mname = "collect"
+              || (String.length mname > 8
+                  && String.sub mname 0 8 = "collect<") -> (
+           (* Zig-full z3: [collect()], [collect<Vec<T>>()] and
+              [collect<String>()] over any adaptor chain
+              (rev/skip/take/step_by/chain/copied/enumerate/
+              zip).  The turbofish target must name the
+              iterator element type exactly; any other target
+              (HashMap, mismatched Vec) is loud. *)
+           let want_string = mname = "collect<ptr>" in
+           (if mname <> "collect" && not want_string
+               && mname <> "collect<vec_" ^ ty_mangle elem ^ ">"
+            then
+              err e.espan
+                (Printf.sprintf
+                   "iterator %s() is not modelled (only \
+                    collect(), collect<Vec<%s>>() and \
+                    collect<String>() over u8 are)"
+                   mname (ty_name elem)));
+           (if want_string && elem <> Prim Sa_types.U8 then
+              err e.espan
+                "collect<String>() needs a u8 iterator in the \
+                 sla subset");
            let dst = vec_home_alloc ctx in
            iter_walk ctx e desc elem (fun addr _i ->
                let env' =
@@ -22124,7 +22239,21 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                  (vec_push ctx env' e dst elem
                     { edesc = Ident "__sla_collect_x";
                       espan = e.espan }));
-           (Reg dst, Vec_ty elem)
+           if want_string then begin
+             let (ptr, len_text, _e) =
+               vec_slice_pair ctx dst elem
+             in
+             ctx.need_str_build <- true;
+             let buf = str_buf_alloc ctx "stack_alloc" len_text in
+             emit ctx
+               ("call @__sla_copy_bytes(" ^ buf ^ ", "
+                ^ borrow_text ptr ^ ", " ^ len_text ^ ")");
+             emit_str_nul ctx buf len_text;
+             let len_reg = len_reg_of ctx len_text in
+             Hashtbl.replace ctx.str_lens buf len_reg;
+             (Reg buf, Prim Sa_types.Ptr)
+           end
+           else (Reg dst, Vec_ty elem))
        | "collect", _ -> err e.espan "collect takes no arguments"
        | _ ->
            err e.espan
@@ -22133,7 +22262,7 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                  (the iterator method surface is rev, skip, \
                  take, step_by, chain, enumerate, zip, count, \
                  sum, find, max, fold, map, filter, copied, \
-                 any, all and position)"
+                 any, all, position and collect)"
                 mname))
   | Some (Enum_ty tname)
     when mname = "clone"
@@ -24556,7 +24685,76 @@ and lower_call ctx env ~expected (e : expr) name args =
        (slabob P0-B recorded blocker: no Range type or \
        get(range) surface; index with a[i] or a[lo..hi] \
        directly)"
-  else begin
+  else if
+    String.length name > 21
+    && String.sub name 0 21 = "__sla_try_into_slice:"
+  then begin
+    (* try_into slice -> array borrow (mono desugar): the
+       [Result] enum name rides in the call name; [Ok] is
+       the slice pointer word when the length matches the
+       array length exactly, [Err] the modelled
+       [__SlaTryFromSliceError] word otherwise.  The
+       element type is checked against the source slice. *)
+    let res_name =
+      String.sub name 21 (String.length name - 21)
+    in
+    match args with
+    | [ recv ] ->
+        let rel = enum_layout ctx e.espan res_name in
+        let (_, ok_disc, ok_fields, _) =
+          List.find (fun (n, _, _, _) -> n = "Ok") rel.el_variants
+        in
+        let (_, err_disc, err_fields, _) =
+          List.find (fun (n, _, _, _) -> n = "Err") rel.el_variants
+        in
+        let (ok_off, want_elem, want_len) =
+          match ok_fields with
+          | [ (_, Ref_ty (Array_ty (elem, n)), o) ]
+          | [ (_, Mut_ref_ty (Array_ty (elem, n)), o) ] ->
+              (o, elem, n)
+          | _ ->
+              err e.espan
+                "internal: try_into slice payload is not an \
+                 array borrow"
+        in
+        let err_off =
+          match err_fields with [ (_, _, o) ] -> o | _ -> 8
+        in
+        let (ptr, len_text, elem) = slice_pair ctx env recv in
+        if elem <> want_elem then
+          err e.espan
+            (Printf.sprintf
+               "try_into element type mismatch: source \
+                slice of %s cannot convert to an array \
+                borrow of %s in the slabob subset"
+               (ty_name elem) (ty_name want_elem));
+        let home = aggregate_alloc ctx rel.el_size in
+        let len = len_reg_of ctx len_text in
+        let fits = fresh_reg ctx in
+        emit ctx
+          (Printf.sprintf "%s = eq %s, %d" fits len want_len);
+        let l_ok = fresh_label ctx "TRY_INTO_OK" in
+        let l_err = fresh_label ctx "TRY_INTO_ERR" in
+        let l_end = fresh_label ctx "TRY_INTO_END" in
+        emit_terminator ctx
+          ("br " ^ fits ^ " -> " ^ l_ok ^ ", " ^ l_err);
+        emit_label ctx l_ok;
+        emit ctx
+          (Printf.sprintf "store %s+%d, %s as ptr" home ok_off
+             ptr);
+        emit ctx
+          (Printf.sprintf "store %s+0, %Ld as i64" home ok_disc);
+        emit_terminator ctx ("jmp " ^ l_end);
+        emit_label ctx l_err;
+        emit ctx
+          (Printf.sprintf "store %s+%d, 0 as u64" home err_off);
+        emit ctx
+          (Printf.sprintf "store %s+0, %Ld as i64" home err_disc);
+        emit_terminator ctx ("jmp " ^ l_end);
+        emit_label ctx l_end;
+        (Reg home, Enum_ty res_name)
+    | _ -> err e.espan "internal: malformed try_into slice"
+  end else begin
   match List.assoc_opt name env with
   | Some (reg, Closure_ty _, _) ->
       (* A closure binding shadows function names (unit 12). *)
@@ -36151,7 +36349,14 @@ let lower_program (prog : program) : string =
                    name in sla (the top-level namespace is shared)"
                   sh.shname);
            Hashtbl.add shader_names sh.shname ();
-           Sla_sublanguage.check_shader sh
+           Sla_sublanguage.check_shader sh;
+          Sla_error.warn sh.shspan
+            (Printf.sprintf
+               "shader `%s` is checked only: no \
+                GLSL/WGSL/SPIR-V artifact is emitted by this \
+                compiler and the declaration lowers to no SA \
+                (downgrade)"
+               sh.shname)
        | _ -> ())
     prog.decls;
   build_consts ctx prog;

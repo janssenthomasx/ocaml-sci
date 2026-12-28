@@ -1062,6 +1062,17 @@ let rec resolve_ty ctx subst span ty =
              "generic type '%s' is not declared in this program \
               in sla unit 13"
              name))
+  | Struct_ty
+      ( "TryFromSliceError" | "std::array::TryFromSliceError"
+      | "core::array::TryFromSliceError" ) ->
+      Struct_ty "__SlaTryFromSliceError"
+  | Struct_ty
+      ( "TryFromIntError" | "std::num::TryFromIntError"
+      | "core::num::TryFromIntError" ) ->
+      Struct_ty "__SlaTryFromIntError"
+  | Struct_ty ("Infallible" | "std::convert::Infallible"
+              | "core::convert::Infallible") ->
+      Struct_ty "__SlaInfallible"
   | Struct_ty name -> (
       match expand_alias name [] ty with
       | Some t -> t
@@ -1745,6 +1756,271 @@ let rec soft_unify subst_ref pat aty =
       | _ -> false)
   | _ -> pat = aty
 
+(* ---- try_into (slabob r9m): [recv.try_into()] is the
+   blanket [TryInto] conversion.  The target type is not
+   in the call, so it binds from, in order: a turbofish
+   ([try_into::<&mut [f32; 64]>()], riding in the method
+   name as [try_into<mangled>]), the expected [Result]
+   type (annotation / return / argument / assignment),
+   the [Ok] binder's uses in a match/if-let arm
+   ([self.near(.., a, ..)] binds [a: &mut Near]), a
+   let-bound result's later match, or the source type
+   alone for the identity-shaped forms ([&[T; N]] to
+   itself).  Modelled conversions: slice/array borrows to
+   array borrows (length checked at runtime, [Err] is the
+   modelled [__SlaTryFromSliceError]), integer to integer
+   (range checked, [__SlaTryFromIntError]), and identity
+   ([__SlaInfallible]).  Anything else, a readonly source
+   upgraded to [&mut], an element-type mismatch, or a
+   target nothing binds is loud.  A [&mut [T; N]] payload
+   is a stored [&mut] in the [Result]: rattle-compat
+   downgrade with a file:line warning, native freeze
+   unchanged (the unified &mut rule). *)
+let try_into_is_name mname =
+  mname = "try_into"
+  || (String.length mname > 9
+      && String.sub mname 0 9 = "try_into<")
+
+let rec try_into_ty_name = function
+  | Mut_ref_ty t -> "&mut " ^ try_into_ty_name t
+  | Ref_ty t -> "&" ^ try_into_ty_name t
+  | Slice_ty t -> "&[" ^ try_into_ty_name t ^ "]"
+  | Array_ty (t, n) ->
+      Printf.sprintf "[%s; %d]" (try_into_ty_name t) n
+  | Vec_ty t -> "Vec<" ^ try_into_ty_name t ^ ">"
+  | Prim Sa_types.I1 -> "bool"
+  | Prim Sa_types.Ptr -> "String"
+  | Prim t -> Sa_types.prim_type_name t
+  | Struct_ty n | Enum_ty n -> n
+  | t -> ov_ty_name t
+
+(* Decode a turbofish target from its [ty_mangle] form
+   ([mutref_arr_f32_64], [u32], [vec_i32], a plain struct
+   name).  Ambiguous struct names with prefix-like
+   spellings decode as the prefix form; the source check
+   then rejects loudly instead of silently converting. *)
+let try_into_turbofish_target mname =
+  if
+    String.length mname > 10
+    && String.sub mname 0 9 = "try_into<"
+    && mname.[String.length mname - 1] = '>'
+  then
+    let inner =
+      String.sub mname 9 (String.length mname - 10)
+    in
+    let prim_of = function
+      | "i8" -> Some Sa_types.I8
+      | "i16" -> Some Sa_types.I16
+      | "i32" -> Some Sa_types.I32
+      | "i64" | "isize" -> Some Sa_types.I64
+      | "u8" -> Some Sa_types.U8
+      | "u16" -> Some Sa_types.U16
+      | "u32" -> Some Sa_types.U32
+      | "u64" | "usize" -> Some Sa_types.U64
+      | "f32" -> Some Sa_types.F32
+      | "f64" -> Some Sa_types.F64
+      | "bool" -> Some Sa_types.I1
+      | "ptr" -> Some Sa_types.Ptr
+      | _ -> None
+    in
+    let rec decode s =
+      let strip prefix =
+        let lp = String.length prefix in
+        if String.length s > lp && String.sub s 0 lp = prefix
+        then Some (String.sub s lp (String.length s - lp))
+        else None
+      in
+      match strip "mutref_" with
+      | Some rest -> Option.map (fun t -> Mut_ref_ty t) (decode rest)
+      | None -> (
+          match strip "ref_" with
+          | Some rest -> Option.map (fun t -> Ref_ty t) (decode rest)
+          | None -> (
+              match strip "slice_" with
+              | Some rest ->
+                  Option.map (fun t -> Slice_ty t) (decode rest)
+              | None -> (
+                  match strip "vec_" with
+                  | Some rest ->
+                      Option.map (fun t -> Vec_ty t) (decode rest)
+                  | None -> (
+                      match strip "box_" with
+                      | Some rest ->
+                          Option.map (fun t -> Box_ty t) (decode rest)
+                      | None -> (
+                          match strip "arr_" with
+                          | Some rest -> (
+                              (* [arr_<elem>_<n>]: the length is
+                                 the trailing digit run *)
+                              let lr = String.length rest in
+                              let rec digits i =
+                                if
+                                  i > 0
+                                  && rest.[i - 1] >= '0'
+                                  && rest.[i - 1] <= '9'
+                                then digits (i - 1)
+                                else i
+                              in
+                              let di = digits lr in
+                              if
+                                di = lr || di < 2
+                                || rest.[di - 1] <> '_'
+                              then None
+                              else
+                                match
+                                  ( decode
+                                      (String.sub rest 0 (di - 1)),
+                                    int_of_string_opt
+                                      (String.sub rest di (lr - di)) )
+                                with
+                                | Some elem, Some n ->
+                                    Some (Array_ty (elem, n))
+                                | _ -> None)
+                          | None -> (
+                              match prim_of s with
+                              | Some t -> Some (Prim t)
+                              | None ->
+                                  if s = "rawptr" then Some Raw_ptr
+                                  else Some (Struct_ty s)))))))
+    in
+    decode inner
+  else None
+
+type try_into_plan =
+  | Ti_slice_array of ty * int * bool
+      (* element, length, mutable payload *)
+  | Ti_int of Sa_types.prim_type * Sa_types.prim_type
+  | Ti_identity of ty
+
+let try_into_err_ty = function
+  | Ti_slice_array _ -> Struct_ty "__SlaTryFromSliceError"
+  | Ti_int _ -> Struct_ty "__SlaTryFromIntError"
+  | Ti_identity _ -> Struct_ty "__SlaInfallible"
+
+let try_into_int_prim = function
+  | Prim
+      (( Sa_types.I8 | Sa_types.I16 | Sa_types.I32 | Sa_types.I64
+       | Sa_types.U8 | Sa_types.U16 | Sa_types.U32 | Sa_types.U64 )
+       as t) ->
+      Some t
+  | _ -> None
+
+(* Classify [source -> target]; [source] may be [None]
+   when the receiver type itself is uninferrable (bob's
+   [to] from [chunks_exact_mut(..).enumerate()]), in which
+   case the bound target alone decides and the runtime
+   length/range check still runs in lowering.  Returns
+   [Error msg] for a conversion outside the modelled
+   surface. *)
+let try_into_plan_of source target =
+  let slice_source = function
+    | Slice_ty elem -> Some (elem, false)
+    | Ref_ty (Slice_ty elem) -> Some (elem, false)
+    | Mut_ref_ty (Slice_ty elem) -> Some (elem, true)
+    | Ref_ty (Array_ty (elem, _)) -> Some (elem, false)
+    | Mut_ref_ty (Array_ty (elem, _)) -> Some (elem, true)
+    | _ -> None
+  in
+  match target with
+  | Ref_ty (Array_ty (elem, n)) | Mut_ref_ty (Array_ty (elem, n)) ->
+      let want_mut =
+        match target with Mut_ref_ty _ -> true | _ -> false
+      in
+      (match source with
+       | None -> Ok (Ti_slice_array (elem, n, want_mut))
+       | Some sty -> (
+           match slice_source sty with
+           | Some (selem, smut) ->
+               if selem <> elem then
+                 Error
+                   (Printf.sprintf
+                      "try_into element type mismatch: source \
+                       %s cannot convert to %s in the slabob \
+                       subset"
+                      (try_into_ty_name sty)
+                      (try_into_ty_name target))
+               else if want_mut && not smut then
+                 Error
+                   (Printf.sprintf
+                      "try_into cannot upgrade a readonly \
+                       source %s to %s in the slabob subset"
+                      (try_into_ty_name sty)
+                      (try_into_ty_name target))
+               else Ok (Ti_slice_array (elem, n, want_mut))
+           | None ->
+               Error
+                 (Printf.sprintf
+                    "try_into from %s to %s is not modelled \
+                     in the slabob subset (slice/array \
+                     borrows convert to array borrows)"
+                    (try_into_ty_name sty)
+                    (try_into_ty_name target))))
+  | _ -> (
+      match (source, try_into_int_prim target) with
+      | Some sty, Some dst -> (
+          match try_into_int_prim sty with
+          | Some src -> Ok (Ti_int (src, dst))
+          | None ->
+              Error
+                (Printf.sprintf
+                   "try_into from %s to %s is not modelled \
+                    in the slabob subset (integer sources \
+                    convert to integer targets)"
+                   (try_into_ty_name sty)
+                   (try_into_ty_name target)))
+      | None, Some _ ->
+          Error
+            "try_into integer target is bound but the \
+             source type cannot be inferred in the slabob \
+             subset (annotate the receiver)"
+      | _ ->
+          (match source with
+           | Some sty when sty = target -> Ok (Ti_identity target)
+           | Some sty ->
+               Error
+                 (Printf.sprintf
+                    "try_into from %s to %s is not modelled \
+                     in the slabob subset (modelled: \
+                     slice/array borrow to array borrow, \
+                     integer to integer, identity)"
+                    (try_into_ty_name sty)
+                    (try_into_ty_name target))
+           | None ->
+               Error
+                 (Printf.sprintf
+                    "try_into target %s is bound but the \
+                     source type cannot be inferred in the \
+                     slabob subset"
+                    (try_into_ty_name target))))
+
+(* A borrow parameter's env type is the pointee ([&mut
+   [T]] records [Slice_ty] with the mutability in
+   [borrow_params]); restore the borrow wrapper so the
+   source classification sees [&[T]] / [&mut [T; N]]. *)
+let try_into_source_ty ctx (recv : expr) rty =
+  match (recv.edesc, rty) with
+  | Ident name, Some ty -> (
+      match List.assoc_opt name !(ctx.borrow_params) with
+      | Some true -> (
+          match ty with
+          | Mut_ref_ty _ -> rty
+          | _ -> Some (Mut_ref_ty ty))
+      | Some false -> (
+          match ty with
+          | Ref_ty _ | Mut_ref_ty _ | Slice_ty _
+          | Prim Sa_types.Ptr ->
+              rty
+          | _ -> Some (Ref_ty ty))
+      | None -> rty)
+  | _ -> rty
+
+(* The target a source alone determines, if any: an
+   array borrow converts to itself. *)
+let try_into_source_target = function
+  | Some (Ref_ty (Array_ty _) as t) -> Some t
+  | Some (Mut_ref_ty (Array_ty _) as t) -> Some t
+  | _ -> None
+
 let rec infer_ty ctx subst env (e : expr) : ty option =
   match e.edesc with
   | Int_lit (lexeme, suf) ->
@@ -1815,6 +2091,12 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
            (register_res ctx (Prim Sa_types.Ptr)
               (Struct_ty "__SlaUtf8Error")))
   | Call ("format", _) -> Some (Prim Sa_types.Ptr)
+  | Call (name, _)
+    when String.length name > 21
+         && String.sub name 0 21 = "__sla_try_into_slice:" ->
+      Some
+        (Enum_ty
+           (String.sub name 21 (String.length name - 21)))
   | Call ("len", _) -> Some (Prim Sa_types.I32)
   | Call ("__str_slice", base :: _) -> (
       match infer_ty ctx subst env base with
@@ -2266,6 +2548,7 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
        | Some (Array_ty (elem, _)) -> Some elem
        | Some (Vec_ty elem) -> Some elem
        | Some (Slice_ty elem) -> Some elem
+       | Some (Iter_ty elem) -> Some elem
        | Some (Prim Sa_types.Ptr) -> Some (Prim Sa_types.U8)
        | Some (Struct_ty name) -> (
            (* slabob P0-C: [pair[i]] / [arr[i]] over the
@@ -2632,6 +2915,66 @@ and infer_method_ty ctx subst env e recv mname args =
   match inherent_ret with
   | Some _ as t -> t
   | None -> (
+  (* Chunk iterators type as iterators of slice views
+     ([row.chunks_exact_mut(64)] yields [&mut [f32]]), so
+     a for binder over them carries the view type into
+     the body (bob draw.rt [to.try_into()]); the lowering
+     of the chunk iterator itself is a separate wall. *)
+  let chunks_ret =
+    match (mname, args, rty) with
+    | ( ("chunks" | "chunks_exact" | "rchunks" | "windows"
+        | "chunks_mut" | "chunks_exact_mut" | "rchunks_mut"),
+        [ _ ],
+        Some ty ) ->
+        let rec elem_of = function
+          | Vec_ty elem | Array_ty (elem, _) | Slice_ty elem ->
+              Some elem
+          | Ref_ty t | Mut_ref_ty t -> elem_of t
+          | _ -> None
+        in
+        (match elem_of ty with
+         | Some elem ->
+             let view =
+               if
+                 mname = "chunks_mut"
+                 || mname = "chunks_exact_mut"
+                 || mname = "rchunks_mut"
+               then Mut_ref_ty (Slice_ty elem)
+               else Slice_ty elem
+             in
+             Some (Iter_ty view)
+         | None -> None)
+    | _ -> None
+  in
+  match chunks_ret with
+  | Some _ as t -> t
+  | None -> (
+  (* try_into: a turbofish target, or the source alone
+     for an array borrow, determines the [Result] type
+     here; an expected-type / [Ok]-binder-use binding is
+     applied by the rewrite, which desugars the call. *)
+  let try_into_ret =
+    if try_into_is_name mname && args = [] then
+      let rty = try_into_source_ty ctx recv rty in
+      let target =
+        match try_into_turbofish_target mname with
+        | Some _ as t -> t
+        | None -> try_into_source_target rty
+      in
+      match target with
+      | Some target -> (
+          match try_into_plan_of rty target with
+          | Ok plan ->
+              Some
+                (Enum_ty
+                   (register_res ctx target (try_into_err_ty plan)))
+          | Error _ -> None)
+      | None -> None
+    else None
+  in
+  match try_into_ret with
+  | Some _ as t -> t
+  | None -> (
   match (rty, mname, args) with
   | Some (Prim _), ("f64" | "f32" | "i64" | "i32" | "u64" | "u32"
                     | "usize" | "isize" | "u8" | "i8"), [] ->
@@ -2994,6 +3337,16 @@ and infer_method_ty ctx subst env e recv mname args =
                  | "find" | "max" | "min" | "last" | "nth" | "next" ->
                      Some (Enum_ty (register_opt ctx elem))
                  | "collect" -> Some (Vec_ty elem)
+                 | "collect<ptr>"
+                   when elem = Prim Sa_types.U8 ->
+                     Some (Prim Sa_types.Ptr)
+                 | _ when String.length mname > 12
+                          && String.sub mname 0 12
+                             = "collect<vec_"
+                          && mname
+                             = "collect<vec_"
+                               ^ Sla_ast.ty_mangle elem ^ ">" ->
+                     Some (Vec_ty elem)
                  | "fold" ->
                      (match args with
                       | [ init; c ] -> fold_acc_ty ctx subst env init c elem
@@ -3223,7 +3576,7 @@ and infer_method_ty ctx subst env e recv mname args =
                  | Some (Map_ty _) -> Some (Prim Sa_types.I32)
                  | _ -> None)
             | _ -> None)
-       | _ -> None)))))))
+       | _ -> None)))))))))
 
 (* Result type of a one-parameter closure applied to a
    payload of type [payload] (the [Option.map]/[and_then]
@@ -4816,6 +5169,333 @@ let param_expected_ty (p : param) : ty =
   | Slice_ty _ when p.pref && p.pmut -> Mut_ref_ty p.pty
   | _ -> p.pty
 
+(* try_into [Ok]-binder use-site binding: the types the
+   binder's uses in [blk] demand -- a call/method argument
+   against a declared parameter ([self.near(.., a, ..)]
+   with [a: &mut Near]), an annotated let, a place
+   assignment, a struct/enum field fill, or a return.
+   Slice/str parameters are coercion sites and bind
+   nothing (an array borrow also fits them); generic
+   parameters bind nothing.  Aliases ([let x = a]) are
+   followed; a shadowing binding stops the scan. *)
+let binder_use_tys ctx subst env binder (blk : block) : ty list =
+  let found = ref [] in
+  let aliases = ref [ binder ] in
+  let record ty =
+    if
+      (not (ty_mentions_ty_var ty))
+      && not (List.mem ty !found)
+    then found := ty :: !found
+  in
+  let param_ty (p : param) =
+    match p.pty with
+    | Slice_ty _ -> None
+    | Prim Sa_types.Ptr when p.pref || p.pstr -> None
+    | _ ->
+        Some
+          (if p.pmut then Mut_ref_ty p.pty
+           else if p.pref then Ref_ty p.pty
+           else p.pty)
+  in
+  let arg_candidate (p : param) (a : expr) =
+    let strip_ref = function
+      | Ref_ty t | Mut_ref_ty t -> Some t
+      | _ -> None
+    in
+    match a.edesc with
+    | Ident name when List.mem name !aliases ->
+        Option.iter record (param_ty p)
+    | Borrow { edesc = Ident name; _ }
+      when List.mem name !aliases ->
+        Option.iter record (param_ty p)
+    | (Ref { edesc = Ident name; _ }
+      | Ref_mut { edesc = Ident name; _ })
+      when List.mem name !aliases -> (
+        match param_ty p with
+        | Some t -> Option.iter record (strip_ref t)
+        | None -> ())
+    | _ -> ()
+  in
+  let args_candidate params args =
+    if List.length params = List.length args then
+      List.iter2 arg_candidate params args
+  in
+  let safe_infer e =
+    try infer_ty ctx subst env e with _ -> None
+  in
+  let rec scan_block (b : block) =
+    let rec go = function
+      | [] -> Option.iter scan_expr b.tail
+      | (s : stmt) :: rest ->
+          if scan_stmt s then go rest
+    in
+    go b.stmts
+  and scan_stmt (s : stmt) : bool =
+    match s.sdesc with
+    | Let (name, ann, v) | Let_const (name, ann, v) ->
+        (match (ann, v.edesc) with
+         | Some t, Ident n when List.mem n !aliases -> (
+             match
+               try Some (resolve_ty ctx subst s.sspan t)
+               with _ -> None
+             with
+             | Some ty -> record ty
+             | None -> ())
+         | None, Ident n when List.mem n !aliases ->
+             aliases := name :: !aliases
+         | _ -> ());
+        scan_expr v;
+        name <> binder
+    | Place_assign (place, None, v) ->
+        (match v.edesc with
+         | Ident n when List.mem n !aliases -> (
+             match safe_infer place with
+             | Some ty -> record ty
+             | None -> ())
+         | _ -> ());
+        scan_expr place;
+        scan_expr v;
+        true
+    | Place_assign (place, _, v) ->
+        scan_expr place;
+        scan_expr v;
+        true
+    | Return (Some ({ edesc = Ident n; _ } as e)) ->
+        if List.mem n !aliases && ctx.cur_ret <> Prim Sa_types.Void
+        then record ctx.cur_ret;
+        scan_expr e;
+        true
+    | Return (Some e) ->
+        scan_expr e;
+        true
+    | Expr_stmt e ->
+        scan_expr e;
+        true
+    | Block_stmt b | Arena_block b ->
+        scan_block b;
+        true
+    | While (c, b) ->
+        scan_expr c;
+        scan_block b;
+        true
+    | For (name, lo, hi, b) ->
+        scan_expr lo;
+        scan_expr hi;
+        if name <> binder then scan_block b;
+        true
+    | For_keys (name, recv, b) ->
+        scan_expr recv;
+        if name <> binder then scan_block b;
+        true
+    | Nullish_assign (place, v) ->
+        scan_expr place;
+        scan_expr v;
+        true
+    | Defer e ->
+        scan_expr e;
+        true
+    | _ -> true
+  and scan_expr (e : expr) =
+    match e.edesc with
+    | Call (fname, args) ->
+        (match Hashtbl.find_opt ctx.fn_sigs fname with
+         | Some f -> args_candidate f.params args
+         | None -> (
+             match Hashtbl.find_opt ctx.ov_sets fname with
+             | Some fs ->
+                 List.iter
+                   (fun (f : func_decl) ->
+                      args_candidate f.params args)
+                   fs
+             | None -> ()));
+        List.iter scan_expr args
+    | Generic_call (fname, targs, args) ->
+        (match Hashtbl.find_opt ctx.gfns fname with
+         | Some f
+           when List.length f.ftparams = List.length targs -> (
+             let subst' =
+               List.combine f.ftparams
+                 (List.map
+                    (fun t ->
+                       try resolve_ty ctx subst e.espan t
+                       with _ -> t)
+                    targs)
+               @ subst
+             in
+             let params =
+               List.map
+                 (fun (p : param) ->
+                    { p with
+                      pty =
+                        (try resolve_ty ctx subst' e.espan p.pty
+                         with _ -> p.pty) })
+                 f.params
+             in
+             args_candidate params args)
+         | _ -> ());
+        List.iter scan_expr args
+    | Method_call (recv, mname, args) ->
+        (match safe_infer recv with
+         | Some ty -> (
+             let rec strip = function
+               | Ref_ty t | Mut_ref_ty t | Box_ty t
+               | Rc_ty (_, t) ->
+                   strip t
+               | t -> t
+             in
+             match strip ty with
+             | Struct_ty tname | Enum_ty tname -> (
+                 match slabob_user_method ctx tname mname with
+                 | Some (f, _) ->
+                     if List.length f.params = List.length args + 1
+                     then args_candidate (List.tl f.params) args
+                     else args_candidate f.params args
+                 | None -> ())
+             | Prim t -> (
+                 match slabob_prim_user_method ctx t mname with
+                 | Some (f, _) ->
+                     if List.length f.params = List.length args + 1
+                     then args_candidate (List.tl f.params) args
+                     else args_candidate f.params args
+                 | None -> ())
+             | _ -> ())
+         | None -> ());
+        scan_expr recv;
+        List.iter scan_expr args
+    | Assoc_call (tname, mname, args) ->
+        (match Hashtbl.find_opt ctx.methods (tname, mname) with
+         | Some (f, _) -> args_candidate f.params args
+         | None -> ());
+        List.iter scan_expr args
+    | Struct_lit (name, fields, update) ->
+        (match struct_fields_of ctx name with
+         | Some sfields ->
+             List.iter
+               (fun (fname, fe) ->
+                  match fe.edesc with
+                  | Ident n when List.mem n !aliases -> (
+                      match List.assoc_opt fname sfields with
+                      | Some ty -> record ty
+                      | None -> ())
+                  | _ -> ())
+               fields
+         | None -> ());
+        List.iter (fun (_, fe) -> scan_expr fe) fields;
+        Option.iter scan_expr update
+    | Enum_lit (name, vname, fields) ->
+        let decl =
+          match Hashtbl.find_opt ctx.plain_enums name with
+          | Some _ as d -> d
+          | None -> Hashtbl.find_opt ctx.inst_enums name
+        in
+        (match decl with
+         | Some ed -> (
+             match
+               List.find_opt
+                 (fun (v : enum_variant) -> v.vname = vname)
+                 ed.evariants
+             with
+             | Some v ->
+                 List.iter
+                   (fun (fname, fe) ->
+                      match fe.edesc with
+                      | Ident n when List.mem n !aliases -> (
+                          match List.assoc_opt fname v.vfields with
+                          | Some ty -> record ty
+                          | None -> ())
+                      | _ -> ())
+                   fields
+             | None -> ())
+         | None -> ());
+        List.iter (fun (_, fe) -> scan_expr fe) fields
+    | If_expr (c, t, el) ->
+        scan_expr c;
+        scan_block t;
+        Option.iter scan_block el
+    | Match_expr (scrut, arms) ->
+        scan_expr scrut;
+        List.iter
+          (fun (arm : match_arm) ->
+             let binds_binder =
+               let pat_binds (p : pattern) =
+                 match p.pdesc with
+                 | PEnum (_, _, bs) | PSome bs | POk bs
+                 | PErr bs ->
+                     List.mem binder bs
+                 | _ -> false
+               in
+               pat_binds arm.pat
+             in
+             if not binds_binder then begin
+               Option.iter scan_expr arm.guard;
+               scan_block arm.body
+             end)
+          arms
+    | Closure (params, body) ->
+        if
+          not
+            (List.exists
+               (fun (p : closure_param) -> p.cpname = binder)
+               params)
+        then scan_expr body
+    | Unsafe_expr b -> scan_block b
+    | Binary (_, a, b) | Index (a, b) | Nullish (a, b) ->
+        scan_expr a;
+        scan_expr b
+    | Unary (_, a) | Field (a, _) | Cast (a, _) | Ref a
+    | Ref_mut a | Borrow a | Deref a | Try a | Await a
+    | Some_ctor a | Ok_ctor a | Err_ctor a | Array_repeat (a, _)
+    | Go_spawn (_, a) ->
+        scan_expr a
+    | Array_lit es -> List.iter scan_expr es
+    | Apply (f, args) ->
+        scan_expr f;
+        List.iter scan_expr args
+    | Generic_struct_lit (_, _, fields, update) ->
+        List.iter (fun (_, fe) -> scan_expr fe) fields;
+        Option.iter scan_expr update
+    | Generic_enum_lit (_, _, _, fields) ->
+        List.iter (fun (_, fe) -> scan_expr fe) fields
+    | Switch_expr (scrut, cases) ->
+        scan_expr scrut;
+        List.iter
+          (fun (c : switch_case) -> scan_block c.sbody)
+          cases
+    | Opt_chain (recv, _, template) ->
+        scan_expr recv;
+        scan_expr template
+    | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _
+    | Ident _ | None_ctor ->
+        ()
+  in
+  scan_block blk;
+  List.rev !found
+
+(* The [Result] type to rewrite a [try_into] receiver
+   against when only its [Ok] payload is expected
+   ([s.try_into().unwrap()], [s.try_into()?]): the error
+   type is the modelled default for the conversion. *)
+let try_into_result_expected ctx subst env (recv : expr) payload =
+  match recv.edesc with
+  | Method_call (r, mname, []) when try_into_is_name mname ->
+      let source =
+        try_into_source_ty ctx r
+          (try infer_ty ctx subst env r with _ -> None)
+      in
+      let err_ty =
+        match try_into_plan_of source payload with
+        | Ok plan -> try_into_err_ty plan
+        | Error _ -> (
+            match payload with
+            | Ref_ty (Array_ty _) | Mut_ref_ty (Array_ty _) ->
+                Struct_ty "__SlaTryFromSliceError"
+            | _ when try_into_int_prim payload <> None ->
+                Struct_ty "__SlaTryFromIntError"
+            | _ -> Struct_ty "__SlaInfallible")
+      in
+      Some (Enum_ty (register_res ctx payload err_ty))
+  | _ -> None
+
 let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
   let mk edesc = { edesc; espan = e.espan } in
   (* slabob r9f: a readonly slice view ([v.span(lo, hi)], a
@@ -5868,7 +6548,13 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       | _ ->
           mk (Deref (rewrite_expr ctx subst env ~expected:None e')))
   | Try e' ->
-      mk (Try (rewrite_expr ctx subst env ~expected:None e'))
+      let inner_expected =
+        match expected with
+        | Some payload ->
+            try_into_result_expected ctx subst env e' payload
+        | None -> None
+      in
+      mk (Try (rewrite_expr ctx subst env ~expected:inner_expected e'))
   | Opt_chain (recv, ph, template) ->
       rewrite_opt_chain ctx subst env expected e recv ph template
   | Nullish (lhs, rhs) ->
@@ -6049,7 +6735,85 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
              rewrite_block ctx subst env ~expected then_b,
              Option.map (rewrite_block ctx subst env ~expected) else_b ))
   | Match_expr (scrut, arms) ->
-      let scrut' = rewrite_expr ctx subst env ~expected:None scrut in
+      (* try_into scrutinee: the [Ok] binder's uses bind
+         the conversion target ([if let Ok(a) =
+         to.try_into() { self.near(.., a, ..) }] binds
+         [a: &mut Near] from [near]'s parameter), as does
+         an arm tail returning the binder against the
+         match's expected type. *)
+      let scrut_expected =
+        match scrut.edesc with
+        | Method_call (recv, mname, [])
+          when try_into_is_name mname
+               && try_into_turbofish_target mname = None ->
+            let source =
+              try_into_source_ty ctx recv
+                (try infer_ty ctx subst env recv with _ -> None)
+            in
+            if try_into_source_target source <> None then None
+            else
+              let candidates =
+                List.concat_map
+                  (fun (arm : match_arm) ->
+                     let binder =
+                       match arm.pat.pdesc with
+                       | POk [ b ] | PEnum ("Result", "Ok", [ b ])
+                         when b <> "_" ->
+                           Some b
+                       | _ -> None
+                     in
+                     match binder with
+                     | None -> []
+                     | Some b ->
+                         let from_uses =
+                           binder_use_tys ctx subst env b arm.body
+                         in
+                         let from_tail =
+                           match (arm.body.tail, expected) with
+                           | Some { edesc = Ident n; _ }, Some ty
+                             when n = b ->
+                               [ ty ]
+                           | _ -> []
+                         in
+                         from_uses @ from_tail)
+                  arms
+              in
+              let plausible =
+                List.filter
+                  (fun ty ->
+                     match try_into_plan_of source ty with
+                     | Ok _ -> true
+                     | Error _ -> false)
+                  candidates
+              in
+              let distinct =
+                List.fold_left
+                  (fun acc ty ->
+                     if List.mem ty acc then acc else ty :: acc)
+                  [] plausible
+              in
+              (match distinct with
+               | [ payload ] ->
+                   try_into_result_expected ctx subst env scrut
+                     payload
+               | [] -> None
+               | many ->
+                   err scrut.espan
+                     (Printf.sprintf
+                        "cannot infer the try_into target \
+                         type: the Ok binder's uses demand \
+                         conflicting types (%s) in the slabob \
+                         subset (annotate the conversion with \
+                         a Result<T, E> type or a \
+                         try_into::<T>() turbofish)"
+                        (String.concat ", "
+                           (List.map try_into_ty_name
+                              (List.rev many)))))
+        | _ -> None
+      in
+      let scrut' =
+        rewrite_expr ctx subst env ~expected:scrut_expected scrut
+      in
       let sty = infer_ty ctx subst env scrut' in
       let expected =
         match expected with
@@ -7244,6 +8008,280 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
       let place = { edesc = Index (recv', idx'); espan = e.espan } in
       mk (if is_mut then Ref_mut place else Ref place)
   | None -> (
+  (* [s.try_into().unwrap()] / [.expect(msg)]: the
+     expected payload binds the conversion target. *)
+  let try_into_unwrap =
+    match (mname, expected) with
+    | ("unwrap" | "expect"), Some payload -> (
+        match
+          try_into_result_expected ctx subst env recv payload
+        with
+        | Some res_ty ->
+            let recv' =
+              rewrite_expr ctx subst env ~expected:(Some res_ty)
+                recv
+            in
+            let args' =
+              List.map
+                (rewrite_expr ctx subst env ~expected:None)
+                args
+            in
+            Some (mk (Method_call (recv', mname, args')))
+        | None -> None)
+    | _ -> None
+  in
+  match try_into_unwrap with
+  | Some e' -> e'
+  | None -> (
+  (* try_into desugar (see [try_into_plan_of]): bind the
+     target from the turbofish, the expected [Result]
+     type, or the source alone; the match/if-let and
+     let-bound forms supply the expected type from the
+     [Ok] binder's uses.  A user [try_into] method on the
+     receiver type wins and falls through. *)
+  let try_into_desugar =
+    if try_into_is_name mname then
+      let rty0 =
+        try infer_ty ctx subst env recv with _ -> None
+      in
+      let user_method =
+        match rty0 with
+        | Some ty ->
+            let rec strip = function
+              | Ref_ty t | Mut_ref_ty t | Box_ty t
+              | Rc_ty (_, t) ->
+                  strip t
+              | t -> t
+            in
+            (match strip ty with
+             | Struct_ty tname | Enum_ty tname ->
+                 slabob_user_method ctx tname "try_into" <> None
+                 || bt_candidate ctx e.espan ty "try_into" None
+                    <> None
+             | Prim t ->
+                 slabob_prim_user_method ctx t "try_into" <> None
+             | _ -> false)
+        | None -> false
+      in
+      if user_method then None else Some rty0
+    else None
+  in
+  match try_into_desugar with
+  | Some rty0 ->
+      let rty0 = try_into_source_ty ctx recv rty0 in
+      if args <> [] then
+        err e.espan "try_into takes no arguments in the slabob subset";
+      let (target, expected_err) =
+        match try_into_turbofish_target mname with
+        | Some t ->
+            let expected_err =
+              match expected with
+              | Some ty -> (
+                  match res_payloads_of ctx ty with
+                  | Some (ok, er) ->
+                      if ok <> t then
+                        err e.espan
+                          (Printf.sprintf
+                             "try_into turbofish target %s does \
+                              not match the expected Result \
+                              payload %s in the slabob subset"
+                             (try_into_ty_name t)
+                             (try_into_ty_name ok));
+                      Some er
+                  | None -> None)
+              | None -> None
+            in
+            (Some t, expected_err)
+        | None -> (
+            match expected with
+            | Some ty -> (
+                match res_payloads_of ctx ty with
+                | Some (ok, er) -> (Some ok, Some er)
+                | None -> (try_into_source_target rty0, None))
+            | None -> (try_into_source_target rty0, None))
+      in
+      let target =
+        match target with
+        | Some t -> t
+        | None ->
+            err e.espan
+              (Printf.sprintf
+                 "cannot infer the try_into target type of \
+                  this conversion%s in the slabob subset \
+                  (bind it with a Result<T, E> annotation, \
+                  a try_into::<T>() turbofish, or a use of \
+                  the Ok binder that names T)"
+                 (match rty0 with
+                  | Some sty ->
+                      " from " ^ try_into_ty_name sty
+                  | None -> ""))
+      in
+      if
+        ty_mentions_ty_var target
+        || (match rty0 with
+            | Some sty -> ty_mentions_ty_var sty
+            | None -> false)
+      then
+        (* generic template validation: the concrete
+           instantiation rewrites this call again *)
+        mk
+          (Method_call
+             ( rewrite_expr ctx subst env ~expected:None recv,
+               mname, [] ))
+      else
+        let plan =
+          match try_into_plan_of rty0 target with
+          | Ok plan -> plan
+          | Error msg -> err e.espan msg
+        in
+        let err_ty = try_into_err_ty plan in
+        (match expected_err with
+         | Some er when er <> err_ty && er <> Ty_var "_" ->
+             err e.espan
+               (Printf.sprintf
+                  "try_into error type is %s, not the \
+                   expected %s, in the slabob subset"
+                  (try_into_ty_name err_ty)
+                  (try_into_ty_name er))
+         | _ -> ());
+        let mut_payload =
+          match plan with
+          | Ti_slice_array (_, _, want_mut) -> want_mut
+          | Ti_identity (Mut_ref_ty _) -> true
+          | _ -> false
+        in
+        if mut_payload then
+          if Sla_error.is_rattle_compat () then
+            Sla_error.warn e.espan
+              "try_into &mut payload is downgraded to a \
+               borrow word in the slabob subset (downgrade: \
+               exclusivity/lifetime of the &mut is not \
+               modelled)"
+          else
+            err e.espan
+              "&mut try_into payload is frozen (the unified \
+               &mut rule: &mut never escapes the call, and \
+               a Result<&mut _, _> stores the &mut)";
+        let res_name = register_res ctx target err_ty in
+        let recv' =
+          rewrite_expr ctx subst env ~expected:None recv
+        in
+        (match plan with
+         | Ti_slice_array _ ->
+             mk (Call ("__sla_try_into_slice:" ^ res_name, [ recv' ]))
+         | Ti_identity _ ->
+             mk (Enum_lit (res_name, "Ok", [ ("0", recv') ]))
+         | Ti_int (src, dst) ->
+             let bits = function
+               | Sa_types.I8 | Sa_types.U8 -> 8
+               | Sa_types.I16 | Sa_types.U16 -> 16
+               | Sa_types.I32 | Sa_types.U32 -> 32
+               | _ -> 64
+             in
+             let signed = function
+               | Sa_types.I8 | Sa_types.I16 | Sa_types.I32
+               | Sa_types.I64 ->
+                   true
+               | _ -> false
+             in
+             let vname =
+               Printf.sprintf "__sla_try_into_v%d"
+                 e.espan.Sla_error.start
+             in
+             let ident =
+               { edesc = Ident vname; espan = e.espan }
+             in
+             let lit lexeme =
+               { edesc = Int_lit (lexeme, Some src);
+                 espan = e.espan }
+             in
+             let cmp op lexeme =
+               { edesc = Binary (op, ident, lit lexeme);
+                 espan = e.espan }
+             in
+             let conds =
+               let lower =
+                 if signed src && not (signed dst) then
+                   [ cmp Ge "0" ]
+                 else []
+               in
+               (* upper bound when the destination maximum
+                  is below the source maximum *)
+               let dst_max_bits =
+                 if signed dst then bits dst - 1 else bits dst
+               in
+               let src_max_bits =
+                 if signed src then bits src - 1 else bits src
+               in
+               let upper =
+                 if dst_max_bits < src_max_bits then
+                   let maxv =
+                     Int64.sub
+                       (Int64.shift_left 1L dst_max_bits) 1L
+                   in
+                   [ cmp Le (Int64.to_string maxv) ]
+                 else []
+               in
+               lower @ upper
+             in
+             let ok_expr =
+               { edesc =
+                   Enum_lit
+                     ( res_name, "Ok",
+                       [ ( "0",
+                           { edesc = Cast (ident, Prim dst);
+                             espan = e.espan } ) ] );
+                 espan = e.espan }
+             in
+             let err_name =
+               match err_ty with
+               | Struct_ty n -> n
+               | _ -> assert false
+             in
+             let err_expr =
+               { edesc =
+                   Enum_lit
+                     ( res_name, "Err",
+                       [ ( "0",
+                           { edesc =
+                               Struct_lit
+                                 ( err_name,
+                                   [ ( "code",
+                                       { edesc =
+                                           Int_lit
+                                             ("0", Some Sa_types.U64);
+                                         espan = e.espan } ) ],
+                                   None );
+                             espan = e.espan } ) ] );
+                 espan = e.espan }
+             in
+             let tail =
+               match conds with
+               | [] -> ok_expr
+               | first :: rest ->
+                   let cond =
+                     List.fold_left
+                       (fun acc c ->
+                          { edesc = Binary (And, acc, c);
+                            espan = e.espan })
+                       first rest
+                   in
+                   { edesc =
+                       If_expr
+                         ( cond,
+                           { stmts = []; tail = Some ok_expr },
+                           Some
+                             { stmts = []; tail = Some err_expr } );
+                     espan = e.espan }
+             in
+             mk
+               (Unsafe_expr
+                  { stmts =
+                      [ { sdesc =
+                            Let (vname, Some (Prim src), recv');
+                          sspan = e.espan } ];
+                    tail = Some tail }))
+  | None -> (
   let gmethod =
     match infer_ty ctx subst env recv with
     | Some ty -> (
@@ -7523,7 +8561,7 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
       mk
         (Method_call
            ( recv', mname,
-             List.map (rewrite_expr ctx subst env ~expected:None) args )))))))))
+             List.map (rewrite_expr ctx subst env ~expected:None) args )))))))))))
 
 and rewrite_iter_closure ctx subst env (e : expr) (c : expr) elem =
   match c.edesc with
@@ -8244,6 +9282,16 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
                 Assoc_call ("Vec", ("new" | "with_capacity"), _);
               _ } ) ->
           name :: acc
+      | Let
+          ( name,
+            None,
+            { edesc = Method_call (_, mname, []); _ } )
+        when try_into_is_name mname
+             && try_into_turbofish_target mname = None ->
+          (* [let r = s.try_into()] binds its target from
+             later uses in this block (a match [Ok] binder
+             use, a [Result] parameter, the return type) *)
+          name :: acc
       | Block_stmt blk | Arena_block blk -> collect_block blk acc
       | While (_, blk) | For (_, _, _, blk)
       | For_keys (_, _, blk) ->
@@ -8305,6 +9353,9 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
        tuple element to the assigned type. *)
     let links = ref [] in
     let assign_tys = ref [] in
+    (* [let r = s.try_into()] bindings awaiting a target
+       from a later match's [Ok] binder uses *)
+    let try_into_lets = ref [] in
     let safe_infer e =
       try infer_ty ctx subst !scan_env e with _ -> None
     in
@@ -8330,6 +9381,23 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
         when List.mem tmp gen_lets ->
           links := (name, tmp, lex) :: !links
       | Let (name, ann, v) | Let_const (name, ann, v) ->
+          (match v.edesc with
+           | Method_call (recv, mname, [])
+             when ann = None && try_into_is_name mname
+                  && List.mem name gen_lets ->
+               if not (List.mem_assoc name !try_into_lets) then
+                 try_into_lets := (name, recv) :: !try_into_lets
+           | Ident other when ann <> None ->
+               (match ann with
+                | Some t -> (
+                    match
+                      try Some (resolve_ty ctx subst s.sspan t)
+                      with _ -> None
+                    with
+                    | Some ty -> record other ty
+                    | None -> ())
+                | None -> ())
+           | _ -> ());
           scan_expr v;
           let ty =
             match ann with
@@ -8517,6 +9585,54 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
           scan_block t;
           Option.iter scan_block el
       | Match_expr (scrut, arms) ->
+          (* [let r = s.try_into(); match r { Ok(a) => .. }]:
+             the [Ok] binder's uses bind [r]'s [Result] type *)
+          (match scrut.edesc with
+           | Ident name -> (
+               match List.assoc_opt name !try_into_lets with
+               | Some recv ->
+                   let source =
+                     try_into_source_ty ctx recv (safe_infer recv)
+                   in
+                   let candidates =
+                     List.concat_map
+                       (fun (arm : match_arm) ->
+                          match arm.pat.pdesc with
+                          | POk [ b ]
+                          | PEnum ("Result", "Ok", [ b ])
+                            when b <> "_" ->
+                              binder_use_tys ctx subst !scan_env b
+                                arm.body
+                          | _ -> [])
+                       arms
+                   in
+                   let plausible =
+                     List.filter
+                       (fun ty ->
+                          match try_into_plan_of source ty with
+                          | Ok _ -> true
+                          | Error _ -> false)
+                       candidates
+                   in
+                   let distinct =
+                     List.fold_left
+                       (fun acc ty ->
+                          if List.mem ty acc then acc
+                          else ty :: acc)
+                       [] plausible
+                   in
+                   (match distinct with
+                    | [ payload ] -> (
+                        match try_into_plan_of source payload with
+                        | Ok plan ->
+                            record name
+                              (Enum_ty
+                                 (register_res ctx payload
+                                    (try_into_err_ty plan)))
+                        | Error _ -> ())
+                    | _ -> ())
+               | None -> ())
+           | _ -> ());
           scan_expr scrut;
           let sty = safe_infer scrut in
           List.iter
@@ -8586,6 +9702,9 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
             match List.assoc_opt name !(ctx.gen_anns) with
             | Some _ as hit -> hit
             | None -> ann)
+        | None, Method_call (_, mname, [])
+          when try_into_is_name mname ->
+            List.assoc_opt name !(ctx.gen_anns)
         | _ -> ann
       in
       let ann' = Option.map (resolve_ty ctx subst s.sspan) ann in

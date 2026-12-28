@@ -234,6 +234,78 @@ let modelled_sai : (string * string list) list =
         "@extern sa_math_cos(x: f64) -> f64";
         "@extern sa_math_pow(base: f64, exp: f64) -> f64";
         "@extern sa_math_random() -> f64" ] );
+    (* zig-full z3 wrap核证: encoding/toml was the only
+       wrap family whose sai surface was unmodelled (the SA
+       runtime bodies exist); signatures mirror the
+       generated sla_std/wrap/encoding/toml.sla wrappers
+       (&name: T wrapper = name: &T extern). *)
+    ( "sa_std/encoding/toml.sai",
+      [ "@extern sa_toml_parse(toml_bytes: ptr, len: u64) -> u64";
+        "@extern sa_toml_free(^doc: u64) -> i32";
+        "@extern sa_toml_last_error(out_ptr: &u64, out_len: &u64) -> i32";
+        "@extern sa_toml_kind(doc: u64, path: ptr, path_len: u64, out_kind: &u64) -> i32";
+        "@extern sa_toml_get_string(doc: u64, path: ptr, path_len: u64, out_ptr: &u64, out_len: &u64) -> i32";
+        "@extern sa_toml_get_datetime(doc: u64, path: ptr, path_len: u64, out_ptr: &u64, out_len: &u64) -> i32";
+        "@extern sa_toml_get_i64(doc: u64, path: ptr, path_len: u64, out_value: &u64) -> i32";
+        "@extern sa_toml_get_f64(doc: u64, path: ptr, path_len: u64, out_value: &u64) -> i32";
+        "@extern sa_toml_get_bool(doc: u64, path: ptr, path_len: u64, out_value: &u64) -> i32";
+        "@extern sa_toml_array_len(doc: u64, path: ptr, path_len: u64, out_len: &u64) -> i32";
+        "@extern sa_toml_table_len(doc: u64, path: ptr, path_len: u64, out_len: &u64) -> i32";
+        "@extern sa_toml_array_get_string(doc: u64, path: ptr, path_len: u64, index: u64, out_ptr: &u64, out_len: &u64) -> i32";
+        "@extern sa_toml_array_get_i64(doc: u64, path: ptr, path_len: u64, index: u64, out_value: &u64) -> i32";
+        "@extern sa_toml_new() -> u64";
+        "@extern sa_toml_table_key_at(doc: u64, path: ptr, path_len: u64, index: u64, out_ptr: &u64, out_len: &u64) -> i32";
+        "@extern sa_toml_set_string(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32";
+        "@extern sa_toml_set_datetime(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32";
+        "@extern sa_toml_set_i64(doc: u64, path: ptr, path_len: u64, value: i64) -> i32";
+        "@extern sa_toml_set_f64(doc: u64, path: ptr, path_len: u64, value: f64) -> i32";
+        "@extern sa_toml_set_bool(doc: u64, path: ptr, path_len: u64, value: u32) -> i32";
+        "@extern sa_toml_set_table(doc: u64, path: ptr, path_len: u64) -> i32";
+        "@extern sa_toml_remove(doc: u64, path: ptr, path_len: u64) -> i32";
+        "@extern sa_toml_array_push_string(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32";
+        "@extern sa_toml_array_push_datetime(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32";
+        "@extern sa_toml_array_push_i64(doc: u64, path: ptr, path_len: u64, value: i64) -> i32";
+        "@extern sa_toml_array_push_f64(doc: u64, path: ptr, path_len: u64, value: f64) -> i32";
+        "@extern sa_toml_array_push_bool(doc: u64, path: ptr, path_len: u64, value: u32) -> i32";
+        "@extern sa_toml_array_push_table(doc: u64, path: ptr, path_len: u64) -> i32";
+        "@extern sa_toml_stringify(doc: u64, out_ptr: &u64, out_len: &u64) -> i32" ] );
+    (* zig-full z3 wrap核证: encoding/yaml was the only
+       wrap family whose sai surface was unmodelled (the SA
+       runtime bodies exist); signatures mirror the
+       generated sla_std/wrap/encoding/yaml.sla wrappers
+       (&name: T wrapper = name: &T extern). *)
+    ( "sa_std/encoding/yaml.sai",
+      [ "@extern sa_yaml_parse(yaml_bytes: ptr, len: u64) -> u64";
+        "@extern sa_yaml_parse_at(yaml_bytes: ptr, len: u64, index: u64) -> u64";
+        "@extern sa_yaml_count_documents(yaml_bytes: ptr, len: u64, out_count: &u64) -> i32";
+        "@extern sa_yaml_free(^doc: u64) -> i32";
+        "@extern sa_yaml_last_error(out_ptr: &u64, out_len: &u64) -> i32";
+        "@extern sa_yaml_kind(doc: u64, path: ptr, path_len: u64, out_kind: &u64) -> i32";
+        "@extern sa_yaml_get_string(doc: u64, path: ptr, path_len: u64, out_ptr: &u64, out_len: &u64) -> i32";
+        "@extern sa_yaml_get_i64(doc: u64, path: ptr, path_len: u64, out_value: &u64) -> i32";
+        "@extern sa_yaml_get_f64(doc: u64, path: ptr, path_len: u64, out_value: &u64) -> i32";
+        "@extern sa_yaml_get_bool(doc: u64, path: ptr, path_len: u64, out_value: &u64) -> i32";
+        "@extern sa_yaml_array_len(doc: u64, path: ptr, path_len: u64, out_len: &u64) -> i32";
+        "@extern sa_yaml_table_len(doc: u64, path: ptr, path_len: u64, out_len: &u64) -> i32";
+        "@extern sa_yaml_array_get_string(doc: u64, path: ptr, path_len: u64, index: u64, out_ptr: &u64, out_len: &u64) -> i32";
+        "@extern sa_yaml_array_get_i64(doc: u64, path: ptr, path_len: u64, index: u64, out_value: &u64) -> i32";
+        "@extern sa_yaml_table_key_at(doc: u64, path: ptr, path_len: u64, index: u64, out_ptr: &u64, out_len: &u64) -> i32";
+        "@extern sa_yaml_new() -> u64";
+        "@extern sa_yaml_set_string(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32";
+        "@extern sa_yaml_set_i64(doc: u64, path: ptr, path_len: u64, value: i64) -> i32";
+        "@extern sa_yaml_set_f64(doc: u64, path: ptr, path_len: u64, value: f64) -> i32";
+        "@extern sa_yaml_set_bool(doc: u64, path: ptr, path_len: u64, value: u32) -> i32";
+        "@extern sa_yaml_set_null(doc: u64, path: ptr, path_len: u64) -> i32";
+        "@extern sa_yaml_set_table(doc: u64, path: ptr, path_len: u64) -> i32";
+        "@extern sa_yaml_remove(doc: u64, path: ptr, path_len: u64) -> i32";
+        "@extern sa_yaml_array_push_string(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32";
+        "@extern sa_yaml_array_push_i64(doc: u64, path: ptr, path_len: u64, value: i64) -> i32";
+        "@extern sa_yaml_array_push_f64(doc: u64, path: ptr, path_len: u64, value: f64) -> i32";
+        "@extern sa_yaml_array_push_bool(doc: u64, path: ptr, path_len: u64, value: u32) -> i32";
+        "@extern sa_yaml_array_push_null(doc: u64, path: ptr, path_len: u64) -> i32";
+        "@extern sa_yaml_array_push_table(doc: u64, path: ptr, path_len: u64) -> i32";
+        "@extern sa_yaml_stringify(doc: u64, out_ptr: &u64, out_len: &u64) -> i32";
+        "@extern sa_yaml_to_json(doc: u64, out_ptr: &u64, out_len: &u64) -> i32" ] );
     ( "sa_std/num.sai",
       [ "@extern sa_num_add_checked(a: i64, b: i64) -> i64";
         "@extern sa_num_sub_checked(a: i64, b: i64) -> i64";
@@ -925,17 +997,32 @@ let modelled_sai : (string * string list) list =
         "@extern sa_global_u64_add(&name: ptr, name_len: u64, delta: i64, &out: ptr) -> i32";
         "@extern sa_global_bytes_set(&name: ptr, name_len: u64, &value: ptr, value_len: u64) -> i32";
         "@extern sa_global_bytes_get(&name: ptr, name_len: u64, &buf: ptr, cap: u64, &out_len: ptr) -> i32" ] );
-    (* growvec wrap surface (S4c app/wrap): canonical sa_std/growvec.sai signatures verbatim; shim sa_std/collections/growvec/growvec.sai aliases here. *)
+    (* growvec wrap surface (S4c app/wrap; z3 corrected):
+       the handle parameters are plain ptr values, not
+       borrows -- the [&gv: ptr] spelling made direct sai
+       callers pass the address of their local and read
+       len/capacity of the wrong word (probe: len=0
+       cap=4220576 after a push).  Shim
+       sa_std/collections/growvec/growvec.sai aliases here. *)
     ( "sa_std/growvec.sai",
       [ "@extern sa_growvec_new(elem_size: u64, max_elems: u64) -> ptr";
-        "@extern sa_growvec_len(&gv: ptr) -> u64";
-        "@extern sa_growvec_reserved(&gv: ptr) -> u64";
-        "@extern sa_growvec_capacity(&gv: ptr) -> u64";
-        "@extern sa_growvec_is_empty(&gv: ptr) -> i32";
-        "@extern sa_growvec_data_ptr(&gv: ptr) -> ptr";
-        "@extern sa_growvec_push(^gv: ptr, value: u64, elem_size: u64) -> ptr";
-        "@extern sa_growvec_extend_from_slice(^gv: ptr, &slice: ptr, elem_size: u64) -> ptr";
-        "@extern sa_growvec_free(^gv: ptr) -> void" ] );
+        "@extern sa_growvec_len(gv: ptr) -> u64";
+        "@extern sa_growvec_reserved(gv: ptr) -> u64";
+        "@extern sa_growvec_capacity(gv: ptr) -> u64";
+        "@extern sa_growvec_is_empty(gv: ptr) -> i32";
+        "@extern sa_growvec_data_ptr(gv: ptr) -> ptr";
+        "@extern sa_growvec_push(gv: ptr, value: u64, elem_size: u64) -> ptr";
+        "@extern sa_growvec_extend_from_slice(gv: ptr, slice: ptr, elem_size: u64) -> ptr";
+        "@extern sa_growvec_free(gv: ptr) -> void";
+        (* zig-full z3: the SA growvec runtime bodies call the
+           wide-copy core through sa_mem_copy/sa_mem_set, but
+           the backend only emits that core when one of those
+           names is declared in the unit; declaring the
+           dependency here (SLA-generated SA is ours) keeps
+           growvec programs linking.  SA-side gate fix is a
+           residual for the backend owner. *)
+        "@extern sa_mem_copy(dst: ptr, src: ptr, n: u64) -> ptr";
+        "@extern sa_mem_set(dst: ptr, value: i32, n: u64) -> ptr" ] );
     (* http2 wrap surface (S4c app/wrap): canonical sa_std/http/http2.sai signatures verbatim; shim sa_std/http2.sai aliases here. *)
     ( "sa_std/http/http2.sai",
       [ "@extern sa_std_http2_supported(&out_supported: ptr) -> i32";
@@ -12926,7 +13013,518 @@ fn smtp_client_close(c: SmtpClient) -> i32 {
     };
     return smtp_transport_close(c.handle, c.tls);
 }
-|sla} ); ]
+|sla} );
+    ( "sla_std/bytes.sla",
+      {sla|// Modelled sla_std/bytes.sla (zig-full z3): the Bytes value
+// type and its bytes_* surface, own implementation of the
+// original semantics (value semantics: mutating operations
+// take &Bytes and return a fresh Bytes; panic codes
+// 9010 index, 9011 hex, 9012 base64, 9013 slice step).
+// Divergence: bytes_to_str returns String here; the
+// original returns the sla_std/str.sla Str struct, which
+// this compiler does not model yet (importing this module
+// warns with file:line).
+struct Bytes {
+    data: Vec<u8>,
+}
+
+fn __bytes_clone_vec(v: &Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bytes_new() -> Bytes {
+    return Bytes { data: Vec::new() };
+}
+
+fn bytes_from_vec(v: &Vec<u8>) -> Bytes {
+    return Bytes { data: __bytes_clone_vec(v) };
+}
+
+fn bytes_clone(b: &Bytes) -> Bytes {
+    return bytes_from_vec(&b.data);
+}
+
+fn bytes_from_str(s: &String) -> Bytes {
+    let bs = s.as_bytes();
+    let v: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < len(bs) {
+        v.push(bs[i]);
+        i = i + 1;
+    }
+    return Bytes { data: v };
+}
+
+fn bytes_to_str(b: &Bytes) -> String {
+    let s: String = b.data.iter().collect<String>();
+    return s;
+}
+
+fn bytes_len(b: &Bytes) -> i64 {
+    return len(b.data) as i64;
+}
+
+fn __bytes_norm(b: &Bytes, idx: i64) -> i64 {
+    let n = len(b.data) as i64;
+    let j = idx;
+    if j < 0 { j = j + n; };
+    if j < 0 || j >= n { panic(9010); };
+    return j;
+}
+
+fn bytes_get(b: &Bytes, idx: i64) -> u8 {
+    return b.data[__bytes_norm(b, idx)];
+}
+
+fn bytes_set(b: &Bytes, idx: i64, x: u8) -> Bytes {
+    let j = __bytes_norm(b, idx);
+    let v = __bytes_clone_vec(&b.data);
+    v[j] = x;
+    return Bytes { data: v };
+}
+
+fn bytes_push(b: &Bytes, x: u8) -> Bytes {
+    let v = __bytes_clone_vec(&b.data);
+    v.push(x);
+    return Bytes { data: v };
+}
+
+fn bytes_concat(a: &Bytes, b: &Bytes) -> Bytes {
+    let out = __bytes_clone_vec(&a.data);
+    let i = 0;
+    while i < len(b.data) {
+        out.push(b.data[i]);
+        i = i + 1;
+    }
+    return Bytes { data: out };
+}
+
+fn bytes_repeat(a: &Bytes, n: i64) -> Bytes {
+    let out: Vec<u8> = Vec::new();
+    let r: i64 = 0;
+    while r < n {
+        let i = 0;
+        while i < len(a.data) {
+            out.push(a.data[i]);
+            i = i + 1;
+        }
+        r = r + 1;
+    }
+    return Bytes { data: out };
+}
+
+fn bytes_slice(b: &Bytes, lo: i64, hi: i64, step: i64) -> Bytes {
+    if step == 0 { panic(9013); };
+    let n = len(b.data) as i64;
+    let out: Vec<u8> = Vec::new();
+    if step > 0 {
+        let start = lo;
+        if start < 0 { start = start + n; };
+        if start < 0 { start = 0; };
+        if start > n { start = n; };
+        let stop = hi;
+        if stop < 0 { stop = stop + n; };
+        if stop < 0 { stop = 0; };
+        if stop > n { stop = n; };
+        let i = start;
+        while i < stop {
+            out.push(b.data[i]);
+            i = i + step;
+        }
+    } else {
+        let start = lo;
+        if start < 0 { start = start + n; };
+        if start < 0 { start = -1; };
+        if start >= n { start = n - 1; };
+        let stop = hi;
+        if stop < 0 { stop = stop + n; };
+        if stop < 0 { stop = -1; };
+        if stop >= n { stop = n - 1; };
+        let i = start;
+        while i > stop {
+            out.push(b.data[i]);
+            i = i + step;
+        }
+    };
+    return Bytes { data: out };
+}
+
+fn bytes_eq(a: &Bytes, b: &Bytes) -> bool {
+    if len(a.data) != len(b.data) { return false; };
+    let i = 0;
+    while i < len(a.data) {
+        if a.data[i] != b.data[i] { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn bytes_cmp(a: &Bytes, b: &Bytes) -> i64 {
+    let na = len(a.data);
+    let nb = len(b.data);
+    let n = na;
+    if nb < n { n = nb; };
+    let i = 0;
+    while i < n {
+        let x = a.data[i] as i64;
+        let y = b.data[i] as i64;
+        if x != y {
+            if x < y { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if na < nb { return -1; };
+    if na > nb { return 1; };
+    return 0;
+}
+
+fn bytes_find(hay: &Bytes, needle: &Bytes) -> i64 {
+    let n = len(hay.data) as i64;
+    let m = len(needle.data) as i64;
+    if m == 0 { return 0; };
+    if m > n { return -1; };
+    let s: i64 = 0;
+    while s <= n - m {
+        let k: i64 = 0;
+        let ok = true;
+        while k < m {
+            if hay.data[s + k] != needle.data[k] { ok = false; break; };
+            k = k + 1;
+        }
+        if ok { return s; };
+        s = s + 1;
+    }
+    return -1;
+}
+
+fn bytes_contains(hay: &Bytes, needle: &Bytes) -> bool {
+    return bytes_find(hay, needle) != -1;
+}
+
+fn __bytes_hex_digit(d: i64) -> u8 {
+    if d < 10 { return (48 + d) as u8; };
+    return (87 + d) as u8;
+}
+
+fn __bytes_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+fn bytes_to_hex(b: &Bytes) -> Bytes {
+    let out: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < len(b.data) {
+        let x = b.data[i] as i64;
+        out.push(__bytes_hex_digit(x >> 4));
+        out.push(__bytes_hex_digit(x & 15));
+        i = i + 1;
+    }
+    return Bytes { data: out };
+}
+
+fn bytes_from_hex(s: &String) -> Bytes {
+    // Whitespace only between byte pairs; odd digits or a
+    // non-hex digit panic 9011.
+    let bs = s.as_bytes();
+    let out: Vec<u8> = Vec::new();
+    let hi: i64 = 0;
+    let first = true;
+    let i = 0;
+    while i < len(bs) {
+        let c = bs[i] as i64;
+        if first {
+            let is_ws = c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+            if !is_ws {
+                let v = __bytes_hex_val(c);
+                if v < 0 { panic(9011); };
+                hi = v;
+                first = false;
+            };
+        } else {
+            let v = __bytes_hex_val(c);
+            if v < 0 { panic(9011); };
+            out.push(((hi << 4) | v) as u8);
+            first = true;
+        };
+        i = i + 1;
+    }
+    if !first { panic(9011); };
+    return Bytes { data: out };
+}
+
+fn __bytes_b64_chr(v: i64) -> u8 {
+    if v < 26 { return (65 + v) as u8; };
+    if v < 52 { return (97 + v - 26) as u8; };
+    if v < 62 { return (48 + v - 52) as u8; };
+    if v == 62 { return 43; };
+    return 47;
+}
+
+fn __bytes_b64_val(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c - 65; };
+    if c >= 97 && c <= 122 { return c - 71; };
+    if c >= 48 && c <= 57 { return c + 4; };
+    if c == 43 { return 62; };
+    if c == 47 { return 63; };
+    return -1;
+}
+
+fn bytes_to_b64(b: &Bytes) -> Bytes {
+    let out: Vec<u8> = Vec::new();
+    let n = len(b.data);
+    let i = 0;
+    while i + 3 <= n {
+        let x = b.data[i] as i64;
+        let y = b.data[i + 1] as i64;
+        let z = b.data[i + 2] as i64;
+        out.push(__bytes_b64_chr(x >> 2));
+        out.push(__bytes_b64_chr(((x & 3) << 4) | (y >> 4)));
+        out.push(__bytes_b64_chr(((y & 15) << 2) | (z >> 6)));
+        out.push(__bytes_b64_chr(z & 63));
+        i = i + 3;
+    }
+    let r = n - i;
+    if r == 1 {
+        let x = b.data[i] as i64;
+        out.push(__bytes_b64_chr(x >> 2));
+        out.push(__bytes_b64_chr((x & 3) << 4));
+        out.push(61);
+        out.push(61);
+    } else if r == 2 {
+        let x = b.data[i] as i64;
+        let y = b.data[i + 1] as i64;
+        out.push(__bytes_b64_chr(x >> 2));
+        out.push(__bytes_b64_chr(((x & 3) << 4) | (y >> 4)));
+        out.push(__bytes_b64_chr((y & 15) << 2));
+        out.push(61);
+    };
+    return Bytes { data: out };
+}
+
+fn bytes_from_b64(s: &String) -> Bytes {
+    // Strict: whitespace skipped, '=' only as final padding,
+    // cleaned length a multiple of 4; else panic 9012.
+    let bs = s.as_bytes();
+    let clean: Vec<u8> = Vec::new();
+    let i = 0;
+    while i < len(bs) {
+        let c = bs[i] as i64;
+        let is_ws = c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+        if c == 61 || __bytes_b64_val(c) >= 0 {
+            clean.push(bs[i]);
+        } else if !is_ws {
+            panic(9012);
+        };
+        i = i + 1;
+    }
+    let m = len(clean);
+    if m % 4 != 0 { panic(9012); };
+    let pad = 0;
+    if m >= 1 { if clean[m - 1] == 61 { pad = pad + 1; }; };
+    if m >= 2 { if clean[m - 2] == 61 { pad = pad + 1; }; };
+    let k = 0;
+    while k < m - pad {
+        if clean[k] == 61 { panic(9012); };
+        k = k + 1;
+    }
+    let out: Vec<u8> = Vec::new();
+    let j = 0;
+    while j < m {
+        let a = __bytes_b64_val(clean[j] as i64);
+        let b = __bytes_b64_val(clean[j + 1] as i64);
+        let c2 = clean[j + 2];
+        let d2 = clean[j + 3];
+        let c: i64 = 0;
+        if c2 != 61 { c = __bytes_b64_val(c2 as i64); };
+        let d: i64 = 0;
+        if d2 != 61 { d = __bytes_b64_val(d2 as i64); };
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if c2 != 61 { out.push((((b & 15) << 4) | (c >> 2)) as u8); };
+        if d2 != 61 { out.push((((c & 63) << 6) | d) as u8); };
+        j = j + 4;
+    }
+    return Bytes { data: out };
+}
+
+fn bytes_repr(b: &Bytes) -> Bytes {
+    // CPython-style b'...' repr with \xNN escapes.
+    let n = len(b.data);
+    let has_sq = false;
+    let has_dq = false;
+    let i = 0;
+    while i < n {
+        let x = b.data[i];
+        if x == 39 { has_sq = true; };
+        if x == 34 { has_dq = true; };
+        i = i + 1;
+    }
+    let q: u8 = 39;
+    if has_sq && !has_dq { q = 34; };
+    let out: Vec<u8> = Vec::new();
+    out.push(98);
+    out.push(q);
+    let k = 0;
+    while k < n {
+        let x = b.data[k];
+        if x == 92 { out.push(92); out.push(92); }
+        else if x == q { out.push(92); out.push(q); }
+        else if x == 10 { out.push(92); out.push(110); }
+        else if x == 9 { out.push(92); out.push(116); }
+        else if x == 13 { out.push(92); out.push(114); }
+        else if x < 32 || x >= 127 {
+            out.push(92);
+            out.push(120);
+            out.push(__bytes_hex_digit((x >> 4) as i64));
+            out.push(__bytes_hex_digit((x & 15) as i64));
+        }
+        else { out.push(x); };
+        k = k + 1;
+    }
+    out.push(q);
+    return Bytes { data: out };
+}
+
+fn __psa_bytes_set_h(p: ptr, i: i64, x: u8) {
+    // In-place carrier write through a Box<Bytes> pointer;
+    // bounds trap on the runtime index check.
+    let b: Box<Bytes> = unsafe { Box::from_raw(p as *Bytes) };
+    (*b).data[i] = x;
+    let rp: i64 = Box::into_raw(b) as i64;
+}
+|sla} );
+    ( "sla_std/wrap/growvec.sla",
+      {sla|// Modelled sla_std/wrap/growvec.sla (zig-full z3): thin
+// sla_growvec_* wrappers over sa_std/growvec.sai.  The
+// generated original spells the borrow parameters
+// &gv: u64, which this compiler's borrow checking rejects
+// at the call site (the handle is a ptr); the modelled
+// surface uses &gv: ptr so the wrappers are callable.
+@import "sa_std/growvec.sai"
+
+fn sla_growvec_new(elem_size: u64, max_elems: u64) -> ptr {
+    return sa_growvec_new(elem_size, max_elems);
+}
+fn sla_growvec_len(&gv: ptr) -> u64 {
+    return sa_growvec_len(gv);
+}
+fn sla_growvec_reserved(&gv: ptr) -> u64 {
+    return sa_growvec_reserved(gv);
+}
+fn sla_growvec_capacity(&gv: ptr) -> u64 {
+    return sa_growvec_capacity(gv);
+}
+fn sla_growvec_is_empty(&gv: ptr) -> i32 {
+    return sa_growvec_is_empty(gv);
+}
+fn sla_growvec_data_ptr(&gv: ptr) -> ptr {
+    return sa_growvec_data_ptr(gv);
+}
+fn sla_growvec_push(^gv: ptr, value: u64, elem_size: u64) -> ptr {
+    return sa_growvec_push(gv, value, elem_size);
+}
+fn sla_growvec_extend_from_slice(^gv: ptr, slice: Slice<u8>, elem_size: u64) -> ptr {
+    // The sai form takes an SA slice descriptor pointer;
+    // this wrapper takes the SLA slice value and pushes
+    // byte-wise.  Only elem_size 1 is modelled; anything
+    // else panics loudly instead of corrupting the buffer.
+    if elem_size != 1 { panic(9014); };
+    let cur = gv;
+    let i = 0;
+    while i < len(slice) {
+        cur = sa_growvec_push(cur, slice[i] as u64, 1);
+        i = i + 1;
+    }
+    return cur;
+}
+fn sla_growvec_free(^gv: ptr) -> void {
+    sa_growvec_free(gv);
+}
+|sla} );
+    ( "sla_std/wrap/encoding/toml.sla",
+      {sla|// Modelled sla_std/wrap/encoding/toml.sla (zig-full z3):
+// thin sla_toml_* wrappers over sa_std/encoding/toml.sai,
+// signatures mirroring the generated original.
+@import "sa_std/encoding/toml.sai"
+
+fn sla_toml_parse(toml_bytes: ptr, len: u64) -> u64 { return sa_toml_parse(toml_bytes, len); }
+fn sla_toml_free(^doc: u64) -> i32 { return sa_toml_free(doc); }
+fn sla_toml_last_error(&out_ptr: u64, &out_len: u64) -> i32 { return sa_toml_last_error(out_ptr, out_len); }
+fn sla_toml_kind(doc: u64, path: ptr, path_len: u64, &out_kind: u64) -> i32 { return sa_toml_kind(doc, path, path_len, out_kind); }
+fn sla_toml_get_string(doc: u64, path: ptr, path_len: u64, &out_ptr: u64, &out_len: u64) -> i32 { return sa_toml_get_string(doc, path, path_len, out_ptr, out_len); }
+fn sla_toml_get_datetime(doc: u64, path: ptr, path_len: u64, &out_ptr: u64, &out_len: u64) -> i32 { return sa_toml_get_datetime(doc, path, path_len, out_ptr, out_len); }
+fn sla_toml_get_i64(doc: u64, path: ptr, path_len: u64, &out_value: u64) -> i32 { return sa_toml_get_i64(doc, path, path_len, out_value); }
+fn sla_toml_get_f64(doc: u64, path: ptr, path_len: u64, &out_value: u64) -> i32 { return sa_toml_get_f64(doc, path, path_len, out_value); }
+fn sla_toml_get_bool(doc: u64, path: ptr, path_len: u64, &out_value: u64) -> i32 { return sa_toml_get_bool(doc, path, path_len, out_value); }
+fn sla_toml_array_len(doc: u64, path: ptr, path_len: u64, &out_len: u64) -> i32 { return sa_toml_array_len(doc, path, path_len, out_len); }
+fn sla_toml_table_len(doc: u64, path: ptr, path_len: u64, &out_len: u64) -> i32 { return sa_toml_table_len(doc, path, path_len, out_len); }
+fn sla_toml_array_get_string(doc: u64, path: ptr, path_len: u64, index: u64, &out_ptr: u64, &out_len: u64) -> i32 { return sa_toml_array_get_string(doc, path, path_len, index, out_ptr, out_len); }
+fn sla_toml_array_get_i64(doc: u64, path: ptr, path_len: u64, index: u64, &out_value: u64) -> i32 { return sa_toml_array_get_i64(doc, path, path_len, index, out_value); }
+fn sla_toml_new() -> u64 { return sa_toml_new(); }
+fn sla_toml_table_key_at(doc: u64, path: ptr, path_len: u64, index: u64, &out_ptr: u64, &out_len: u64) -> i32 { return sa_toml_table_key_at(doc, path, path_len, index, out_ptr, out_len); }
+fn sla_toml_set_string(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32 { return sa_toml_set_string(doc, path, path_len, value, value_len); }
+fn sla_toml_set_datetime(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32 { return sa_toml_set_datetime(doc, path, path_len, value, value_len); }
+fn sla_toml_set_i64(doc: u64, path: ptr, path_len: u64, value: i64) -> i32 { return sa_toml_set_i64(doc, path, path_len, value); }
+fn sla_toml_set_f64(doc: u64, path: ptr, path_len: u64, value: f64) -> i32 { return sa_toml_set_f64(doc, path, path_len, value); }
+fn sla_toml_set_bool(doc: u64, path: ptr, path_len: u64, value: u32) -> i32 { return sa_toml_set_bool(doc, path, path_len, value); }
+fn sla_toml_set_table(doc: u64, path: ptr, path_len: u64) -> i32 { return sa_toml_set_table(doc, path, path_len); }
+fn sla_toml_remove(doc: u64, path: ptr, path_len: u64) -> i32 { return sa_toml_remove(doc, path, path_len); }
+fn sla_toml_array_push_string(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32 { return sa_toml_array_push_string(doc, path, path_len, value, value_len); }
+fn sla_toml_array_push_datetime(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32 { return sa_toml_array_push_datetime(doc, path, path_len, value, value_len); }
+fn sla_toml_array_push_i64(doc: u64, path: ptr, path_len: u64, value: i64) -> i32 { return sa_toml_array_push_i64(doc, path, path_len, value); }
+fn sla_toml_array_push_f64(doc: u64, path: ptr, path_len: u64, value: f64) -> i32 { return sa_toml_array_push_f64(doc, path, path_len, value); }
+fn sla_toml_array_push_bool(doc: u64, path: ptr, path_len: u64, value: u32) -> i32 { return sa_toml_array_push_bool(doc, path, path_len, value); }
+fn sla_toml_array_push_table(doc: u64, path: ptr, path_len: u64) -> i32 { return sa_toml_array_push_table(doc, path, path_len); }
+fn sla_toml_stringify(doc: u64, &out_ptr: u64, &out_len: u64) -> i32 { return sa_toml_stringify(doc, out_ptr, out_len); }
+|sla} );
+    ( "sla_std/wrap/encoding/yaml.sla",
+      {sla|// Modelled sla_std/wrap/encoding/yaml.sla (zig-full z3):
+// thin sla_yaml_* wrappers over sa_std/encoding/yaml.sai,
+// signatures mirroring the generated original.
+@import "sa_std/encoding/yaml.sai"
+
+fn sla_yaml_parse(yaml_bytes: ptr, len: u64) -> u64 { return sa_yaml_parse(yaml_bytes, len); }
+fn sla_yaml_parse_at(yaml_bytes: ptr, len: u64, index: u64) -> u64 { return sa_yaml_parse_at(yaml_bytes, len, index); }
+fn sla_yaml_count_documents(yaml_bytes: ptr, len: u64, &out_count: u64) -> i32 { return sa_yaml_count_documents(yaml_bytes, len, out_count); }
+fn sla_yaml_free(^doc: u64) -> i32 { return sa_yaml_free(doc); }
+fn sla_yaml_last_error(&out_ptr: u64, &out_len: u64) -> i32 { return sa_yaml_last_error(out_ptr, out_len); }
+fn sla_yaml_kind(doc: u64, path: ptr, path_len: u64, &out_kind: u64) -> i32 { return sa_yaml_kind(doc, path, path_len, out_kind); }
+fn sla_yaml_get_string(doc: u64, path: ptr, path_len: u64, &out_ptr: u64, &out_len: u64) -> i32 { return sa_yaml_get_string(doc, path, path_len, out_ptr, out_len); }
+fn sla_yaml_get_i64(doc: u64, path: ptr, path_len: u64, &out_value: u64) -> i32 { return sa_yaml_get_i64(doc, path, path_len, out_value); }
+fn sla_yaml_get_f64(doc: u64, path: ptr, path_len: u64, &out_value: u64) -> i32 { return sa_yaml_get_f64(doc, path, path_len, out_value); }
+fn sla_yaml_get_bool(doc: u64, path: ptr, path_len: u64, &out_value: u64) -> i32 { return sa_yaml_get_bool(doc, path, path_len, out_value); }
+fn sla_yaml_array_len(doc: u64, path: ptr, path_len: u64, &out_len: u64) -> i32 { return sa_yaml_array_len(doc, path, path_len, out_len); }
+fn sla_yaml_table_len(doc: u64, path: ptr, path_len: u64, &out_len: u64) -> i32 { return sa_yaml_table_len(doc, path, path_len, out_len); }
+fn sla_yaml_array_get_string(doc: u64, path: ptr, path_len: u64, index: u64, &out_ptr: u64, &out_len: u64) -> i32 { return sa_yaml_array_get_string(doc, path, path_len, index, out_ptr, out_len); }
+fn sla_yaml_array_get_i64(doc: u64, path: ptr, path_len: u64, index: u64, &out_value: u64) -> i32 { return sa_yaml_array_get_i64(doc, path, path_len, index, out_value); }
+fn sla_yaml_table_key_at(doc: u64, path: ptr, path_len: u64, index: u64, &out_ptr: u64, &out_len: u64) -> i32 { return sa_yaml_table_key_at(doc, path, path_len, index, out_ptr, out_len); }
+fn sla_yaml_new() -> u64 { return sa_yaml_new(); }
+fn sla_yaml_set_string(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32 { return sa_yaml_set_string(doc, path, path_len, value, value_len); }
+fn sla_yaml_set_i64(doc: u64, path: ptr, path_len: u64, value: i64) -> i32 { return sa_yaml_set_i64(doc, path, path_len, value); }
+fn sla_yaml_set_f64(doc: u64, path: ptr, path_len: u64, value: f64) -> i32 { return sa_yaml_set_f64(doc, path, path_len, value); }
+fn sla_yaml_set_bool(doc: u64, path: ptr, path_len: u64, value: u32) -> i32 { return sa_yaml_set_bool(doc, path, path_len, value); }
+fn sla_yaml_set_null(doc: u64, path: ptr, path_len: u64) -> i32 { return sa_yaml_set_null(doc, path, path_len); }
+fn sla_yaml_set_table(doc: u64, path: ptr, path_len: u64) -> i32 { return sa_yaml_set_table(doc, path, path_len); }
+fn sla_yaml_remove(doc: u64, path: ptr, path_len: u64) -> i32 { return sa_yaml_remove(doc, path, path_len); }
+fn sla_yaml_array_push_string(doc: u64, path: ptr, path_len: u64, value: ptr, value_len: u64) -> i32 { return sa_yaml_array_push_string(doc, path, path_len, value, value_len); }
+fn sla_yaml_array_push_i64(doc: u64, path: ptr, path_len: u64, value: i64) -> i32 { return sa_yaml_array_push_i64(doc, path, path_len, value); }
+fn sla_yaml_array_push_f64(doc: u64, path: ptr, path_len: u64, value: f64) -> i32 { return sa_yaml_array_push_f64(doc, path, path_len, value); }
+fn sla_yaml_array_push_bool(doc: u64, path: ptr, path_len: u64, value: u32) -> i32 { return sa_yaml_array_push_bool(doc, path, path_len, value); }
+fn sla_yaml_array_push_null(doc: u64, path: ptr, path_len: u64) -> i32 { return sa_yaml_array_push_null(doc, path, path_len); }
+fn sla_yaml_array_push_table(doc: u64, path: ptr, path_len: u64) -> i32 { return sa_yaml_array_push_table(doc, path, path_len); }
+fn sla_yaml_stringify(doc: u64, &out_ptr: u64, &out_len: u64) -> i32 { return sa_yaml_stringify(doc, out_ptr, out_len); }
+fn sla_yaml_to_json(doc: u64, &out_ptr: u64, &out_len: u64) -> i32 { return sa_yaml_to_json(doc, out_ptr, out_len); }
+|sla} );
+  ]
 
 let canonical_modelled_sla_path path =
   match path with
@@ -12976,6 +13574,13 @@ let expand_source_import ?(decl_target = Sla_decl_target.Native) ~dir src
            | None -> (
                match lookup_modelled_sla path with
                | Some msrc ->
+                   (if canonical_modelled_sla_path path
+                       = "sla_std/bytes.sla"
+                    then
+                      Sla_error.warn span
+                        "modelled sla_std/bytes.sla: bytes_to_str \
+                         returns String here, not the original \
+                         sla_std/str.sla Str struct (downgrade)");
                    let key =
                      "modelled-sla:" ^ canonical_modelled_sla_path path
                    in

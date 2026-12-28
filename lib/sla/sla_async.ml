@@ -6759,11 +6759,16 @@ let io_ty_name name =
   (String.length name > 7 && String.sub name 0 7 = "__SlaIo")
   || List.mem name
        [ "__SlaInstant"; "__SlaDuration"; "__SlaNonZeroUsize";
-         "__SlaUtf8Error" ]
+         "__SlaUtf8Error"; "__SlaTryFromSliceError";
+         "__SlaTryFromIntError"; "__SlaInfallible" ]
 
+(* The modelled-std runtime is spliced in when the program
+   uses that surface.  The io/fs surface is rattle-only, but
+   [try_into] (whose [Err] payloads are the modelled
+   [__SlaTryFrom*Error] structs) is native SLA too, so its
+   detection is not gated on rattle-compat. *)
 let program_uses_io (prog : program) =
-  if not (Sla_error.is_rattle_compat ()) then false
-  else
+    let rattle = Sla_error.is_rattle_compat () in
     let rec ty_uses = function
       | Struct_ty name | Enum_ty name -> io_ty_name name
       | Vec_ty t | Slice_ty t | Ref_ty t | Mut_ref_ty t
@@ -6791,17 +6796,23 @@ let program_uses_io (prog : program) =
             | "std::os" | "os" ),
             _,
             _ ) ->
-          true
+          rattle
       | Call ("fstat", args) ->
           (* slabob r8c-b: bare [fstat] from [std::os::linux]
              needs the io runtime helper spliced in *)
           ignore args;
-          true
+          rattle
       | Call (_, args) | Apply (_, args) | Assoc_call (_, _, args)
       | Generic_call (_, _, args) ->
           List.exists expr_uses args
-      | Method_call (r, _, args) ->
-          expr_uses r || List.exists expr_uses args
+      | Method_call (r, mname, args) ->
+          (* [try_into] desugars in mono to a [Result] whose
+             [Err] payload is a modelled error struct from
+             this runtime (native and rattle alike). *)
+          mname = "try_into"
+          || (String.length mname > 9
+              && String.sub mname 0 9 = "try_into<")
+          || expr_uses r || List.exists expr_uses args
       | Binary (_, a, b) -> expr_uses a || expr_uses b
       | Unary (_, a) | Cast (a, _) | Ref a | Ref_mut a | Borrow a
       | Deref a | Try a | Await a | Some_ctor a | Ok_ctor a
@@ -8035,6 +8046,9 @@ fn __sla_fstat(fd: u32, buf: &[u8]) -> i32 {
     if buf.len() < 144 { return -22; };
     return unsafe { sa_fstat(fd as i32, buf.as_ptr()) };
 }
+struct __SlaTryFromSliceError { code: u64 }
+struct __SlaTryFromIntError { code: u64 }
+struct __SlaInfallible { code: u64 }
 struct __SlaUtf8Error { valid_up_to: u64 }
 impl __SlaUtf8Error {
     fn valid_up_to(self) -> u64 { return self.valid_up_to; }

@@ -1048,6 +1048,16 @@ and parse_ty_primary ?(sugar_ok = true) st =
               && not (Hashtbl.mem st.struct_names name)
               && not (Hashtbl.mem st.enum_names name)
       then Prim Sa_types.I32
+      else if
+        (name = "TryFromSliceError" || name = "TryFromIntError"
+        || name = "Infallible")
+        && not (Hashtbl.mem st.struct_names name)
+        && not (Hashtbl.mem st.enum_names name)
+      then
+        (* try_into [Err] payload types (native and rattle):
+           the modelled error structs injected by the async
+           transform. *)
+        Struct_ty ("__Sla" ^ name)
       else if name = "Self" then Struct_ty "Self"
       else if
         st.rattle_compat && atomic_prim_of_name name <> None
@@ -1984,16 +1994,29 @@ and parse_postfix st =
            rejects every other turbofish loudly. *)
         let field =
           match kind st with
-          | Sla_lexer.Symbol Sla_lexer.Less_than ->
+          | Sla_lexer.Symbol
+              (Sla_lexer.Less_than | Sla_lexer.Double_colon) ->
               (* Speculative: [a.end < n] is a field comparison,
-                 not a turbofish.  Only [<Ty>(] commits; any
-                 failure restores the token state (including
-                 the [>>] split [expect_gt] may have made). *)
+                 not a turbofish.  Only [<Ty>(] (or the Rust
+                 [::<Ty>(] spelling) commits; any failure
+                 restores the token state (including the [>>]
+                 split [expect_gt] may have made). *)
               let saved_pos = st.pos in
               let saved_toks = Array.copy st.toks in
               let saved_origin = st.slice_origin in
               (match
                  (try
+                    (match kind st with
+                     | Sla_lexer.Symbol Sla_lexer.Double_colon ->
+                         advance st;
+                         (match kind st with
+                          | Sla_lexer.Symbol Sla_lexer.Less_than ->
+                              ()
+                          | _ ->
+                              err st
+                                "expected '<' after '::' in a \
+                                 method turbofish")
+                     | _ -> ());
                     advance st;
                     let ty = parse_ty st in
                     expect_gt st "method type argument";

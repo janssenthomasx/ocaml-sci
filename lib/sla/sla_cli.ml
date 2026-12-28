@@ -179,8 +179,19 @@ let build_ctx target (prog : program) =
                    (m, has_self))
             im.imethods
       | Const c -> Hashtbl.replace ctx.consts c.cname c
+      | Shader sh ->
+          (* z3 (audit P0-3): the JS/C/WASM subset backends
+             have no shader emission (no GLSL/WGSL/SPIR-V);
+             dropping the declaration silently would claim a
+             complete compile.  Refuse loudly, with span. *)
+          unsupported
+            "shader declaration `%s` at %d:%d is outside the \
+             %s CLI subset (no GLSL/WGSL/SPIR-V emission; \
+             refusing to silently drop it)"
+            sh.shname sh.shspan.line sh.shspan.col
+            (target_name target)
       | Test _ | Import _ | Enum _ | Macro _ | Using _
-      | Sublanguage_reg _ | Shader _ | Check_hook _ | Type_alias _ -> ())
+      | Sublanguage_reg _ | Check_hook _ | Type_alias _ -> ())
     prog.decls;
   ctx
 
