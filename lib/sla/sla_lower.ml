@@ -25884,18 +25884,26 @@ and bind_payload_field ?(transfer = false) ctx env span home fty off bname =
   | Mut_ref_ty elem ->
       (* slabob r8a GHA fix: [Option<&mut T>] from
          [as_mut] (rattle compat) binds the payload
-         pointer as a [&mut] scoped to the match arm,
-         mirroring the [&] payload above; the borrow
-         itself never returns or stores.  A user-written
-         [&mut] payload type in native SLA still cannot
-         be constructed (the &mut return/wrap freeze in
-         monomorphization owns that surface). *)
+         pointer scoped to the match arm, mirroring the
+         [&] payload above; the borrow itself never
+         returns or stores.  A user-written [&mut]
+         payload type in native SLA still cannot be
+         constructed (the &mut return/wrap freeze in
+         monomorphization owns that surface).  The env
+         type is the pointee [elem], not [Mut_ref_ty
+         elem]: every [ref_slots] registration binds the
+         pointee type (the [&] payload above, reference
+         lets, [&] parameters), and [deref_pointer]
+         returns the env type as the pointee, so a
+         [Mut_ref_ty] env type made [*p = v] store
+         through a [&mut] field and hit the field
+         freeze (GHA run 52214626863). *)
       let r = fresh_reg ctx in
       emit ctx
         ((r) ^ " = load " ^ (home) ^ "+" ^ string_of_int (off)
          ^ " as ptr");
       Hashtbl.replace ctx.ref_slots r elem;
-      (bname, (r, Mut_ref_ty elem, false)) :: env
+      (bname, (r, elem, false)) :: env
   | Map_ty _ | Set_ty _ ->
       (* Map/set payload: deep-copy into a fresh home; the
          match consumes the scrutinee, so the binding owns

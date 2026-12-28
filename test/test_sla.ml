@@ -10624,7 +10624,7 @@ let test_slabob_rattle () =
        let taken = std::mem::take(&mut w); \
        let c: Cell<i64> = Cell::new(1); \
        c.set(c.get() + taken.len() as i64); \
-       return (old[0] + v[0] + c.take() - 1) as i32; }"
+       return (old[0] + v[0] + c.take()) as i32; }"
     42;
   expect_run "slabob r8a room expected tuple zip rev exit42"
     "@rattle_compat; \
@@ -10642,7 +10642,7 @@ let test_slabob_rattle () =
        let m = (1.0, usize::MAX); \
        let u = if m.1 == usize::MAX { 1 } else { 0 }; \
        let mut ls; ls = r; \
-       return (a + b + s + t + u + ls.len() as i64 - 41) as i32; }"
+       return (a + b + s + t + u + ls.len() as i64 - 43) as i32; }"
     42;
   expect_run "slabob r8a std misc from_utf8 string push exit42"
     "@rattle_compat; \
