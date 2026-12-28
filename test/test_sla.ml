@@ -2544,11 +2544,12 @@ let test_unit8 () =
        let u: u64 = 5; let w: i32 = u as i32; \
        if w != 5 { return 2; }; return 0; }"
     0;
-  (* Negatives: outside the unit-8 subset, loudly. *)
-  expect_sla_error "reject vec clear"
-    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.clear(); \
-       return 0; }"
-    "no method 'clear'";
+  (* Vec.clear modelled since slabob r9n: empties, capacity reusable. *)
+  expect_run "vec clear empties and reuses (r9n modelled)"
+    "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(1); \
+       v.push(2); v.clear(); if len(v) != 0 { return 1; }; \
+       v.push(42); if len(v) != 1 { return 2; }; return v[0]; }"
+    42;
   expect_run "vec pop match Option (S4c)"
     "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(1); \
        v.push(41); let r = 0; \
@@ -4486,8 +4487,8 @@ let test_unit19 () =
     "Vec.remove index must be an integer";
   expect_sla_error "reject vec unknown method"
     "fn main() -> i32 { let v: Vec<i32> = Vec::new(); \
-     v.clear(); return 0; }"
-    "Vec has no method 'clear'";
+     v.no_such_method(); return 0; }"
+    "Vec has no method 'no_such_method'";
   expect_sla_error "reject field move use after"
     "struct Holder { data: Vec<i32> } \
      fn consume(v: Vec<i32>) -> u64 { return len(v); } \
