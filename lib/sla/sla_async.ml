@@ -3153,6 +3153,20 @@ and rw_assoc ctx mode env ~allow_await span tname member args =
           err span
             (Printf.sprintf
                "std::io trait call %s needs a receiver" member))
+  | (("std::env" | "env"), "args")
+    when Sla_error.is_rattle_compat () -> (
+      (* slabob r8c-b: [std::env::args()] materialises the
+         whole argv as a [Vec<String>] (see mono). *)
+      Sla_error.warn span
+        "std::env::args is materialised as a Vec<String> \
+         in the slabob subset (non-UTF-8 arguments \
+         become empty strings)";
+      match args with
+      | [] ->
+          ( [],
+            expr ~span (Call ("__sla_env_args", [])),
+            VOther (Vec_ty (Prim Sa_types.Ptr)) )
+      | _ -> err span "std::env::args takes no arguments")
   | (("std::thread" | "thread"), "available_parallelism")
     when Sla_error.is_rattle_compat () ->
       ( [],
@@ -6436,11 +6450,18 @@ let program_uses_io (prog : program) =
             | "std::io::Read" | "io::Read" | "std::io::ErrorKind"
             | "io::ErrorKind" | "std::fs::OpenOptions"
             | "fs::OpenOptions" | "std::fs::File" | "fs::File"
-            | "std::thread" | "std::time::Instant"
+            | "std::thread" | "thread" | "std::time::Instant"
             | "std::time::Duration" | "std::process"
-            | "std::env" | "std::str" | "str" ),
+            | "std::env" | "env" | "std::str" | "str"
+            | "std::os::linux" | "os::linux" | "linux"
+            | "std::os" | "os" ),
             _,
             _ ) ->
+          true
+      | Call ("fstat", args) ->
+          (* slabob r8c-b: bare [fstat] from [std::os::linux]
+             needs the io runtime helper spliced in *)
+          ignore args;
           true
       | Call (_, args) | Apply (_, args) | Assoc_call (_, _, args)
       | Generic_call (_, _, args) ->
@@ -7655,6 +7676,30 @@ fn __sla_thread_sleep(d: __SlaDuration) {
 fn __sla_process_exit(code: i32) {
     panic!("process::exit");
 }
+fn __sla_env_args() -> Vec<String> {
+    let out: Vec<String> = Vec::new();
+    let n = sys_argc();
+    let i: i64 = 0;
+    while i < n {
+        let p = sys_argv(i);
+        let bytes: Vec<u8> = Vec::new();
+        let j: i64 = 0;
+        while PTR_BYTE_AT(p, j) != 0 {
+            bytes.push(PTR_BYTE_AT(p, j));
+            j = j + 1;
+        }
+        match __sla_from_utf8(&bytes) {
+            Ok(s) => { out.push(s); },
+            Err(_) => { out.push(""); },
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn __sla_fstat(fd: u32, buf: &[u8]) -> i32 {
+    if buf.len() < 144 { return -22; };
+    return unsafe { sa_fstat(fd as i32, buf.as_ptr()) };
+}
 struct __SlaUtf8Error { valid_up_to: u64 }
 impl __SlaUtf8Error {
     fn valid_up_to(self) -> u64 { return self.valid_up_to; }
@@ -8434,6 +8479,16 @@ let transform_program (prog : program) : program =
                   mk_param "len" (Prim Sa_types.U64) ]
                 i64_ty;
               mk_extern "sa_last_errno" [] (Prim Sa_types.I32);
+              (* slabob r8c-b: env::args argv surface and the
+                 fstat syscall wrapper, both existing SA
+                 externs. *)
+              mk_extern "sys_argc" [] i64_ty;
+              mk_extern "sys_argv"
+                [ mk_param "i" i64_ty ] Raw_ptr;
+              mk_extern "sa_fstat"
+                [ mk_param "fd" (Prim Sa_types.I32);
+                  mk_param "buf" Raw_ptr ]
+                (Prim Sa_types.I32);
               mk_extern "sa_std_fs_open_options"
                 [ mk_param "path" Raw_ptr;
                   mk_param "path_len" (Prim Sa_types.U64);
