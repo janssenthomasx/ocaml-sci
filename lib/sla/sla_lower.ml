@@ -915,6 +915,12 @@ let slabob_prim_user_methods ctx (t : Sa_types.prim_type) mname =
    rejected everywhere. *)
 let is_float_ty = function Sa_types.F64 -> true | _ -> false
 
+(* slabob r9h: either float width, for element slots that
+   store at their own width ([Vec<f32>] rows in bob). *)
+let is_float_prim_ty = function
+  | Sa_types.F32 | Sa_types.F64 -> true
+  | _ -> false
+
 let prim_name = Sa_types.prim_type_name
 
 let coll_kind_name is_map = function
@@ -1546,7 +1552,8 @@ let build_layouts (prog : program) :
      [vec_check_elem]. *)
   let rec check_vec_field_elem span elem =
     match elem with
-    | Prim t when is_integer_ty t || is_float_ty t || t = Sa_types.I1 ->
+    | Prim t
+      when is_integer_ty t || is_float_prim_ty t || t = Sa_types.I1 ->
         ()
     | Prim Sa_types.Ptr -> () (* unit 20 slice C: string elements *)
     | Raw_ptr ->
@@ -2165,7 +2172,7 @@ let rec eval_const_int ctx ty (e : expr) : int64 =
 
 and eval_const_float ctx (e : expr) : float =
   match e.edesc with
-  | Float_lit f -> f
+  | Float_lit (f, _) -> f
   | Ident name ->
       (match (const_lookup ctx e.espan name).cv_val with
        | `Float f -> f
@@ -3814,7 +3821,8 @@ and static_ty ctx env (e : expr) : ty option =
        | None ->
            if int_lit_fits lexeme suf Sa_types.I32 ~neg:false then None
            else Some (Prim Sa_types.I64))
-  | Float_lit _ -> Some (Prim Sa_types.F64)
+  | Float_lit (_, suf) ->
+      Some (Prim (Option.value suf ~default:Sa_types.F64))
   | String_lit _ -> Some (Prim Sa_types.Ptr)
   | Bool_lit _ -> Some (Prim Sa_types.I1)
   | Ident name ->
@@ -8261,19 +8269,35 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
           "integer literal used where a non-integer was expected \
            (write a float literal or an explicit cast)";
       (int_operand e.espan lexeme suf ty ~neg:false, Prim ty)
-  | Float_lit f ->
+  | Float_lit (f, suf) ->
+      (* slabob r9h: a suffixed literal is that float type;
+         an unsuffixed literal adopts an [f32] expectation
+         (bob kernel [0.375f32, 0.25, 0.0625]) and otherwise
+         stays [f64].  The immediate text is the [f32]-
+         rounded value when the type is [f32]. *)
+      let ty =
+        match suf with
+        | Some t -> t
+        | None -> (
+            match expected with
+            | Some (Prim Sa_types.F32) -> Sa_types.F32
+            | _ -> Sa_types.F64)
+      in
       (match expected with
-       | Some (Prim Sa_types.F32) ->
-           err e.espan
-             "f32 is not in the sla unit 9 subset (floats are f64)"
-       | Some (Prim t) when not (is_float_ty t) ->
+       | Some (Prim t)
+         when not (is_float_ty t || t = Sa_types.F32) ->
            err e.espan
              (Printf.sprintf
                 "float literal used where %s was expected (write an \
                  explicit cast)"
                 (prim_name t))
        | _ -> ());
-      (Imm (float_text f), Prim Sa_types.F64)
+      let f =
+        if ty = Sa_types.F32 then
+          Int32.float_of_bits (Int32.bits_of_float f)
+        else f
+      in
+      (Imm (float_text f), Prim ty)
   | String_lit s -> (Imm (string_const ctx s), Prim Sa_types.Ptr)
   | Bool_lit b -> (Imm (if b then "1" else "0"), Prim Sa_types.I1)
   | Ident name ->
@@ -8405,7 +8429,16 @@ and lower_expr ctx env ~expected (e : expr) : operand * ty =
            if not (is_signed_ty ty) then
              err e.espan "unary '-' on an unsigned literal";
            (int_operand e.espan lexeme suf ty ~neg:true, Prim ty)
-       | Float_lit f -> (Imm (float_text (-.f)), Prim Sa_types.F64)
+       | Float_lit (f, suf) ->
+           let ty =
+             match suf with
+             | Some t -> t
+             | None -> (
+                 match expected with
+                 | Some (Prim Sa_types.F32) -> Sa_types.F32
+                 | _ -> Sa_types.F64)
+           in
+           (Imm (float_text (-.f)), Prim ty)
        | _ ->
            let (opnd, ty) = lower_expr ctx env ~expected inner in
            (match ty with
@@ -10782,7 +10815,8 @@ and check_fallible_not_discarded ctx span ty =
 
 and vec_check_elem ctx span elem =
   match elem with
-  | Prim t when is_integer_ty t || is_float_ty t || t = Sa_types.I1 ->
+  | Prim t
+    when is_integer_ty t || is_float_prim_ty t || t = Sa_types.I1 ->
       ()
   | Prim Sa_types.Ptr -> () (* unit 20 slice C: string elements *)
   | Raw_ptr ->
@@ -11560,7 +11594,7 @@ and iter_bind_elem ctx (e : expr) addr elem pname denv =
       (pname, (pv, elem, false)) :: denv
   | Prim t ->
       let wide =
-        if is_float_ty t then t
+        if is_float_prim_ty t then t
         else if is_signed_ty t then Sa_types.I64
         else Sa_types.U64
       in
@@ -13395,12 +13429,12 @@ and vec_push ctx env (e : expr) home elem arg : operand * ty =
            store at their own width in the slot (a numeric
            widening conversion would change the value). *)
         let wide =
-          if is_float_ty t then t
+          if is_float_prim_ty t then t
           else if is_signed_ty t then Sa_types.I64
           else Sa_types.U64
         in
         let v =
-          if t = Sa_types.I1 || is_float_ty t then opnd
+          if t = Sa_types.I1 || is_float_prim_ty t then opnd
           else convert ctx arg.espan opnd t wide
         in
         fun addr ->
@@ -25659,7 +25693,7 @@ and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
           match declared with
           | Prim Sa_types.I1 -> `Let (mk (Bool_lit false))
           | Prim (Sa_types.F32 | Sa_types.F64) ->
-              `Let (mk (Float_lit 0.0))
+              `Let (mk (Float_lit (0.0, None)))
           | Prim p when is_integer_ty p ->
               `Let (mk (Int_lit ("0", Some p)))
           | Prim Sa_types.Ptr -> `Slot 16

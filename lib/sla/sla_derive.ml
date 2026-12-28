@@ -812,7 +812,7 @@ let rec gen_default g ty : expr =
   match ty with
   | Prim Sa_types.I1 -> expr g (Bool_lit false)
   | Prim Sa_types.Ptr -> expr g (String_lit "")
-  | Prim t when is_float_prim t -> expr g (Float_lit 0.0)
+  | Prim t when is_float_prim t -> expr g (Float_lit (0.0, None))
   | Prim _ | Ty_var _ -> int_lit g 0
   | Raw_ptr -> expr g (Cast (int_lit g 0, Raw_ptr))
   | Struct_ty name | Enum_ty name -> (

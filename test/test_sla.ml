@@ -9452,6 +9452,68 @@ let test_slabob_rattle () =
        return v.span_mut(0, 1); } \
      fn main() -> i32 { return 0; }"
     "&mut return values are frozen";
+  (* slabob r9h: bob render.rt:5226 [out.put(row)] where
+     [row = filled(w4.plus(8), 0.0f32)] was first borrowed
+     as [&mut [f32]] by [store(&mut row, ..)] and [out] is
+     an unannotated [Vec::new()] returned as [Rows =
+     Vec<Vec<f32>>].  Two inference faults composed: the
+     [0.0f32] suffix was dropped, binding [filled<T>] to
+     [f64], and the gen-ann lookahead annotated [row] from
+     the slice parameter as [&[f32]]; the put then rejected
+     [&[f32]] against [Vec<f64>].  The suffix now types the
+     literal, a slice parameter records no binding type,
+     and [Vec<f32>] elements lower at f32 width. *)
+  expect_run "slabob put row after slice borrow exit42"
+    "@rattle_compat; \
+     pub trait Put<T> { fn put(&mut self, x: T); } \
+     impl<T> Put<T> for Vec<T> { \
+       fn put(&mut self, x: T) { self.push(x); } } \
+     pub fn filled<T: Copy>(n: usize, v: T) -> Vec<T> { \
+       let mut out = Vec::new(); \
+       while out.len() < n { out.push(v); } out } \
+     pub type Rows = Vec<Vec<f32>>; \
+     fn store(v: &mut [f32], i: usize, x: f32) { v[i] = x; } \
+     fn band() -> Rows { \
+       let kernel = [0.375f32, 0.25, 0.0625]; \
+       let mut out = Vec::new(); \
+       let mut y = 0; \
+       while y < 2 { \
+         let mut row = filled(4, 0.1f32); \
+         store(&mut row, 0, kernel[0]); \
+         store(&mut row, 1, -1.5f32); \
+         out.put(row); y += 1; } \
+       out } \
+     fn main() -> i32 { let r = band(); \
+       if r.len() == 2 && r[1][0] == 0.375f32 \
+          && r[0][1] == -1.5f32 && r[0][2] == 0.1f32 \
+       { return 42; } return 1; }"
+    42;
+  (* slabob r9h: the suffix alone binds the generic: an
+     unsuffixed literal still binds [f64]. *)
+  expect_run "slabob float suffix binds generic exit42"
+    "@rattle_compat; \
+     pub fn filled<T: Copy>(n: usize, v: T) -> Vec<T> { \
+       let mut out = Vec::new(); \
+       while out.len() < n { out.push(v); } out } \
+     fn main() -> i32 { \
+       let a: Vec<f32> = filled(2, 0.5f32); \
+       let b: Vec<f64> = filled(2, 0.5); \
+       if a[1] == 0.5f32 && b[1] == 0.5 { return 42; } \
+       return 1; }"
+    42;
+  (* slabob r9h: a genuinely wrong row type stays loud,
+     never silently retyped to the expected element. *)
+  expect_sla_error "slabob put f64 row into f32 rows rejected"
+    "@rattle_compat; \
+     pub trait Put<T> { fn put(&mut self, x: T); } \
+     impl<T> Put<T> for Vec<T> { \
+       fn put(&mut self, x: T) { self.push(x); } } \
+     pub type Rows = Vec<Vec<f32>>; \
+     fn band() -> Rows { let mut out: Rows = Vec::new(); \
+       let mut row: Vec<f64> = Vec::new(); row.push(1.5); \
+       out.put(row); out } \
+     fn main() -> i32 { let r = band(); return 0; }"
+    "has type Vec<f64>, expected Vec<f32>";
   expect_sla_error "slabob generic trait impl undeclared rejected"
     "struct Bag { xs: [i32; 3] } \
      impl At<i32> for Bag { \

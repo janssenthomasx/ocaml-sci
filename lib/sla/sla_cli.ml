@@ -241,7 +241,8 @@ let rec infer ctx (env : env) (e : expr) : sty =
        | Sa_types.Ptr | Void | Blob_handle | V128 -> SInt Sa_types.I64
        | _ -> SInt p)
   | Int_lit (_, None) -> SInt Sa_types.I64
-  | Float_lit _ -> SFloat Sa_types.F64
+  | Float_lit (_, suf) ->
+      SFloat (Option.value suf ~default:Sa_types.F64)
   | String_lit _ -> SString
   | Bool_lit _ -> SBool
   | Ident name ->
@@ -582,7 +583,7 @@ let rec js_expr ctx env (e : expr) : string =
   let sty = infer ctx env e in
   match e.edesc with
   | Int_lit (raw, _) -> int_lexeme raw
-  | Float_lit v -> float_lexeme v
+  | Float_lit (v, _) -> float_lexeme v
   | String_lit s -> "\"" ^ escape_string s ^ "\""
   | Bool_lit b -> if b then "true" else "false"
   | Ident name ->
@@ -1148,7 +1149,7 @@ let rec c_expr ctx env (e : expr) : string =
   let sty = infer ctx env e in
   match e.edesc with
   | Int_lit (raw, _) -> c_int_literal raw sty
-  | Float_lit v -> float_lexeme v
+  | Float_lit (v, _) -> float_lexeme v
   | String_lit s -> "\"" ^ escape_string s ^ "\""
   | Bool_lit b -> if b then "true" else "false"
   | Ident name ->
@@ -1963,7 +1964,7 @@ let rec wasm_expr st env (e : expr) : unit =
       end else begin
         wbyte st '\x41'; leb_s64 st.wbuf (Int64.of_int32 (Int64.to_int32 v))
       end
-  | Float_lit v ->
+  | Float_lit (v, _) ->
       (match sty with
        | SFloat Sa_types.F32 ->
            wbyte st '\x43';

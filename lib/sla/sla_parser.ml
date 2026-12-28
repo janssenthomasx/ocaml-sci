@@ -1325,6 +1325,30 @@ let int_suffix_ty st lexeme =
         err st (Printf.sprintf "invalid integer literal '%s'" lexeme);
       None
 
+(* slabob r9h: a float lexeme with its [f32]/[f64] suffix
+   kept by the lexer; the value is rounded to [f32] when
+   suffixed so const folds and immediates agree. *)
+let float_lit_of_lexeme lexeme =
+  let n = String.length lexeme in
+  let (body, suf) =
+    if n > 3 && String.sub lexeme (n - 3) 3 = "f32" then
+      (String.sub lexeme 0 (n - 3), Some Sa_types.F32)
+    else if n > 3 && String.sub lexeme (n - 3) 3 = "f64" then
+      (String.sub lexeme 0 (n - 3), Some Sa_types.F64)
+    else (lexeme, None)
+  in
+  let clean = String.concat "" (String.split_on_char '_' body) in
+  match float_of_string_opt clean with
+  | Some f ->
+      let f =
+        match suf with
+        | Some Sa_types.F32 ->
+            Int32.float_of_bits (Int32.bits_of_float f)
+        | _ -> f
+      in
+      Some (f, suf)
+  | None -> None
+
 (* Ternary [c ? a : b] desugars to an if-expression (referee
    demo 185_nested_ternary); right-associative, lowest
    precedence.  Nullish coalescing [a ?? b] (2026-12-24)
@@ -2326,11 +2350,8 @@ and parse_primary st =
       end
   | Sla_lexer.Float_lit lexeme ->
       advance st;
-      let clean =
-        String.concat "" (String.split_on_char '_' lexeme)
-      in
-      (match float_of_string_opt clean with
-       | Some f -> { edesc = Float_lit f; espan = sp }
+      (match float_lit_of_lexeme lexeme with
+       | Some (f, suf) -> { edesc = Float_lit (f, suf); espan = sp }
        | None -> err st (Printf.sprintf "invalid float literal '%s'" lexeme))
   | Sla_lexer.String_lit raw ->
       advance st;
@@ -3126,11 +3147,8 @@ and parse_ext_pat_atom st =
           espan = sp }
     | Sla_lexer.Float_lit lexeme ->
         advance st;
-        let clean =
-          String.concat "" (String.split_on_char '_' lexeme)
-        in
-        (match float_of_string_opt clean with
-         | Some f -> { edesc = Float_lit f; espan = sp }
+        (match float_lit_of_lexeme lexeme with
+         | Some (f, suf) -> { edesc = Float_lit (f, suf); espan = sp }
          | None ->
              err st
                (Printf.sprintf "invalid float literal '%s'" lexeme))
@@ -5114,7 +5132,7 @@ and parse_let st =
           | Some (Prim Sa_types.I1) ->
               { edesc = Bool_lit false; espan = sp }
           | Some (Prim (Sa_types.F32 | Sa_types.F64)) ->
-              { edesc = Float_lit 0.0; espan = sp }
+              { edesc = Float_lit (0.0, None); espan = sp }
           | Some (Prim Sa_types.Ptr) ->
               { edesc = String_lit ""; espan = sp }
           | Some (Vec_ty _) ->
@@ -7792,8 +7810,8 @@ let rec parse_shader_literal st =
       Sh_lit_int (shader_int_of_lexeme st lexeme)
   | Sla_lexer.Float_lit lexeme ->
       advance st;
-      (match float_of_string_opt lexeme with
-       | Some v -> Sh_lit_float v
+      (match float_lit_of_lexeme lexeme with
+       | Some (v, _) -> Sh_lit_float v
        | None ->
            err st
              (Printf.sprintf
@@ -7876,8 +7894,8 @@ and parse_shader_primary st =
       Sh_int_lit (shader_int_of_lexeme st lexeme)
   | Sla_lexer.Float_lit lexeme ->
       advance st;
-      (match float_of_string_opt lexeme with
-       | Some v -> Sh_float_lit v
+      (match float_lit_of_lexeme lexeme with
+       | Some (v, _) -> Sh_float_lit v
        | None ->
            err st
              (Printf.sprintf

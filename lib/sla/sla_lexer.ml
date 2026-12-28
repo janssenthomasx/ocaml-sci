@@ -322,9 +322,10 @@ let scan_number st start =
         | _ -> (i, is_float)
     in
     let (i, is_float) = loop st.i false in
-    (* slabob R6: float suffix [0.0f64] / [1f32] (csg.rt):
-       consumed, not part of the lexeme text; the value is
-       the f64 reading either way in this frontend. *)
+    (* slabob R6/r9h: float suffix [0.0f64] / [1f32]
+       (csg.rt) stays in the lexeme text so the parser can
+       type the literal [f32]/[f64]; dropping it bound
+       generic [filled<T>(n, 0.0f32)] to [T = f64]. *)
     let (i, is_float) =
       if i + 3 <= len
          && (String.sub src i 3 = "f32"
@@ -334,10 +335,7 @@ let scan_number st start =
       else (i, is_float)
     in
     let (i, text_end) =
-      if is_float then (i, if i >= 3
-                             && (String.sub src (i - 3) 3 = "f32"
-                                 || String.sub src (i - 3) 3 = "f64")
-                           then i - 3 else i)
+      if is_float then (i, i)
       else
         let rec alnum j =
           if j < len && is_alnum src.[j] then alnum (j + 1) else j

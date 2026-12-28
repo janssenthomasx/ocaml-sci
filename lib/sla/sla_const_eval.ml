@@ -344,7 +344,7 @@ let rec eval_expr env ~home locals (e : expr) : value =
         let (lo, hi) = u128_of_lexeme lexeme in
         VU128 (lo, hi)
       else VInt (int_of_lexeme lexeme)
-  | Float_lit f -> VFloat f
+  | Float_lit (f, _) -> VFloat f
   | String_lit s -> VStr s
   | Bool_lit b -> VBool b
   | Ident name -> (
@@ -1032,7 +1032,7 @@ let rec expr_of_value ?ty span (v : value) : expr =
              [ ("lo", expr_of_value ~ty:(Prim Sa_types.U64) span (VInt lo));
                ("hi", expr_of_value ~ty:(Prim Sa_types.U64) span (VInt hi)) ],
              None ))
-  | VFloat f -> mk (Float_lit f)
+  | VFloat f -> mk (Float_lit (f, None))
   | VBool b -> mk (Bool_lit b)
   | VStr s -> mk (String_lit s)
   | VArr a ->

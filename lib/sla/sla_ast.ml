@@ -153,7 +153,10 @@ and expr_desc =
   | Int_lit of string * Sa_types.prim_type option
       (* raw lexeme (underscores/suffix preserved for diagnostics);
          the optional suffix type comes from e.g. [42i32] *)
-  | Float_lit of float
+  | Float_lit of float * Sa_types.prim_type option
+      (* slabob r9h: the optional suffix type from e.g.
+         [0.0f32]; dropping it bound generic [filled<T>]
+         to [f64] and silently retyped bob rows *)
   | String_lit of string
   | Bool_lit of bool
   | Ident of string

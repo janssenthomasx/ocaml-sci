@@ -1726,7 +1726,8 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
             | None ->
                 if int_lit_fits_i32 lexeme then Sa_types.I32
                 else Sa_types.I64))
-  | Float_lit _ -> Some (Prim Sa_types.F64)
+  | Float_lit (_, suf) ->
+      Some (Prim (Option.value suf ~default:Sa_types.F64))
   | String_lit _ -> Some (Prim Sa_types.Ptr)
   | Bool_lit _ -> Some (Prim Sa_types.I1)
   | Ident name ->
@@ -8146,6 +8147,19 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
         found := (name, ty) :: !found
       end
     in
+    (* slabob r9h: a slice parameter is a borrow coercion
+       site, not the binding's own type: [store(&mut row,
+       ..)] against [&mut [f32]] must not annotate the
+       [filled(..)] binding [row] as [&[f32]] (bob
+       render.rt:5226 [out.put(row)] then rejected the
+       slice against [Vec<f64>]).  The element type alone
+       cannot choose Vec/array/slice, so record nothing and
+       let the initializer / other uses bind it. *)
+    let record_param name (pp : param) =
+      match pp.pty with
+      | Slice_ty _ -> ()
+      | _ -> record name pp.pty
+    in
     let scan_env = ref env in
     (* slabob r8a: tuple-destructured bindings whose type
        only appears at a later assignment ([let (.., mut r)
@@ -8313,7 +8327,7 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
                     | Ref { edesc = Ident name; _ }
                     | Ref_mut { edesc = Ident name; _ }
                     | Borrow { edesc = Ident name; _ } ->
-                        record name pp.pty
+                        record_param name pp
                     | _ -> ())
                  f.params args
            | _ -> ());
@@ -8350,7 +8364,7 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
                             | Ref_mut
                                 { edesc = Ident name; _ }
                             | Borrow { edesc = Ident name; _ } ->
-                                record name pp.pty
+                                record_param name pp
                             | _ -> ())
                          params args
                    | _ -> ())
@@ -8525,7 +8539,7 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
               | Some (Prim Sa_types.I1) ->
                   { edesc = Bool_lit false; espan = value.espan }
               | Some (Prim (Sa_types.F32 | Sa_types.F64)) ->
-                  { edesc = Float_lit 0.0; espan = value.espan }
+                  { edesc = Float_lit (0.0, None); espan = value.espan }
               | _ ->
                   { edesc = Int_lit ("0", None);
                     espan = value.espan }

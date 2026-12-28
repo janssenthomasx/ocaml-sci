@@ -648,7 +648,7 @@ let rec chan_zero_expr ctx span ty =
   | Prim Sa_types.Ptr ->
       expr ~span (Call ("format", [ expr ~span (String_lit "") ]))
   | Prim Sa_types.F64 | Prim Sa_types.F32 ->
-      expr ~span (Float_lit 0.0)
+      expr ~span (Float_lit (0.0, None))
   | Prim _ -> int_lit ~span 0
   | Raw_ptr -> expr ~span (Cast (int_lit ~span 0, Raw_ptr))
   | Generic_ty ("Chan", [ _ ]) -> int_lit ~span 0
@@ -1148,7 +1148,8 @@ let rec infer_ty ctx env (e : expr) : ty option =
   match e.edesc with
   | Int_lit (_, Some p) -> Some (Prim p)
   | Int_lit _ -> Some i64_ty
-  | Float_lit _ -> Some (Prim Sa_types.F64)
+  | Float_lit (_, suf) ->
+      Some (Prim (Option.value suf ~default:Sa_types.F64))
   | String_lit _ -> Some (Prim Sa_types.Ptr)
   | Bool_lit _ -> Some bool_ty
   | Ident name -> (
@@ -1770,7 +1771,8 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
   match e.edesc with
   | Int_lit (_, Some p) -> ([], e, VScalar (Prim p))
   | Int_lit _ -> ([], e, VScalar i64_ty)
-  | Float_lit _ -> ([], e, VScalar (Prim Sa_types.F64))
+  | Float_lit (_, suf) ->
+      ([], e, VScalar (Prim (Option.value suf ~default:Sa_types.F64)))
   | String_lit _ -> ([], e, VScalar (Prim Sa_types.Ptr))
   | Bool_lit _ -> ([], e, VScalar bool_ty)
   | Ident name -> (
@@ -7200,7 +7202,8 @@ let bt_generic_async (prog : program) : program =
       | Int_lit (_, Some p) -> Some (Prim p)
       | Int_lit _ -> Some i64_ty
       | Bool_lit _ -> Some bool_ty
-      | Float_lit _ -> Some (Prim Sa_types.F64)
+      | Float_lit (_, suf) ->
+          Some (Prim (Option.value suf ~default:Sa_types.F64))
       | Ident n -> List.assoc_opt n env
       | Cast (_, ty) -> Some ty
       | Struct_lit (n, _, _) -> Some (Struct_ty n)
