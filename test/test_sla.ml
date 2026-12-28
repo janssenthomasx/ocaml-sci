@@ -11440,7 +11440,49 @@ let test_slabob_rattle () =
           let mut ts: Vec<[u32; 3]> = Vec::new(); \
           ts.push([1, 2, 3]); \
           return ts.as_flattened().len() as i32; }"
-       "as_flattened materialises a packed copy")
+       "as_flattened materialises a packed copy");
+  (* slabob r9e: under [@rattle_compat;] a prefix unary
+     binds tighter than [as] (Rust precedence): bob mesh.rt
+     [rings.put((base, !point as u32))] is [(!point) as u32],
+     not [!(point as u32)] whose inferred [i1] rejected the
+     tuple against [__SlaPair2_u32_u32].  The same grouping
+     covers deref/neg casts and nested [!*p as u32];
+     a parenthesised inner cast keeps its own [as]. *)
+  expect_run "slabob r9e not-cast tuple put exit42"
+    "@rattle_compat; \
+     pub trait Put<T> { fn put(&mut self, x: T); } \
+     impl<T> Put<T> for Vec<T> { \
+       fn put(&mut self, x: T) { self.push(x); } } \
+     fn main() -> i32 { \
+       let mut rings: Vec<(u32, u32)> = Vec::new(); \
+       let point = false; \
+       let base: u32 = 40; \
+       rings.put((base, !point as u32)); \
+       let last = true; \
+       let m: u32 = !last as u32; \
+       return (rings[0].0 + rings[0].1 + m) as i32 + 1; }"
+    42;
+  expect_run "slabob r9e unary cast precedence exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut v: Vec<u32> = Vec::new(); \
+       v.push(30); v.push(10); \
+       let mut s = 0; \
+       for k in &v { s = s + *k as i32; } \
+       let flag = false; \
+       let pf = &flag; \
+       let n = !*pf as u32; \
+       let w: i32 = 40; \
+       let neg = -w as i64; \
+       let z = !(0 as u32) as i32; \
+       return s + n as i32 + z + (neg + 40) as i32; }"
+    42;
+  (* Plain SLA keeps the historical grouping: without
+     [@rattle_compat;] the operand postfix chain still
+     swallows the cast, so the value stays [i1]. *)
+  expect_sla_error "slabob r9e plain sla cast grouping kept"
+    "fn main() -> i32 { \
+       let m: u32 = !true as u32; return m as i32; }"
+    "i1"
 
 
 

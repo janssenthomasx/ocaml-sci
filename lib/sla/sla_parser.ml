@@ -73,6 +73,13 @@ type state = {
   (* slabob P0-B: while parsing a [for] range's low bound,
      [..] belongs to the for-header, not a range value *)
   mutable no_range_expr : bool;
+  (* slabob r9e: while parsing a prefix-unary operand under
+     [@rattle_compat;], a trailing [as] belongs to the whole
+     unary expression (Rust precedence: [!point as u32] is
+     [(!point) as u32], bob mesh.rt rings.put), not to the
+     operand's postfix chain.  [parse_expr] clears it for
+     delimited subexpressions (parens, arguments, indexes). *)
+  mutable no_cast_expr : bool;
   (* slabob P0-E: enclosing [mod] prefix while parsing a
      module body, so trait declarations/impls inside the
      module register under [prefix__Trait] instead of
@@ -1677,20 +1684,30 @@ type ext_pat =
   | XVariant of pattern * ext_pat list
 
 let rec parse_expr st =
-  let cond = parse_nullish st in
-  match kind st with
-  | Sla_lexer.Symbol Sla_lexer.Question_mark ->
-      let sp = span st in
-      advance st;
-      let then_e = parse_expr st in
-      expect_sym st Sla_lexer.Colon "':' in ternary expression";
-      let else_e = parse_expr st in
-      { edesc =
-          If_expr
-            (cond, { stmts = []; tail = Some then_e },
-             Some { stmts = []; tail = Some else_e });
-        espan = sp }
-  | _ -> cond
+  (* slabob r9e: a delimited subexpression (parens, call
+     arguments, index, ...) owns its own trailing [as]; the
+     prefix-unary operand suppression in [no_cast_expr] only
+     applies at the operand's own postfix level. *)
+  let saved_no_cast = st.no_cast_expr in
+  st.no_cast_expr <- false;
+  Fun.protect
+    ~finally:(fun () -> st.no_cast_expr <- saved_no_cast)
+    (fun () ->
+       let cond = parse_nullish st in
+       match kind st with
+       | Sla_lexer.Symbol Sla_lexer.Question_mark ->
+           let sp = span st in
+           advance st;
+           let then_e = parse_expr st in
+           expect_sym st Sla_lexer.Colon
+             "':' in ternary expression";
+           let else_e = parse_expr st in
+           { edesc =
+               If_expr
+                 (cond, { stmts = []; tail = Some then_e },
+                  Some { stmts = []; tail = Some else_e });
+             espan = sp }
+       | _ -> cond)
 
 and parse_nullish st =
   (* slabob P0-B: a range expression [lo..hi] / [lo..] /
@@ -1779,6 +1796,42 @@ and parse_binary st min_prec =
 
 and parse_unary st =
   let sp = span st in
+  (* slabob r9e: under [@rattle_compat;] a prefix unary binds
+     tighter than [as] (Rust precedence), so [!point as u32]
+     is the cast of [!point] and [*k as i32] the cast of the
+     deref; previously the operand's postfix chain swallowed
+     the cast, giving the negation of a cast, inferred
+     [i1] and rejecting bob mesh.rt [rings.put((base,
+     !point as u32))] against [__SlaPair2_u32_u32].  The
+     operand parses with [no_cast_expr] set so its postfix
+     chain leaves a trailing [as] for the outermost unary
+     node, which then consumes the cast chain; nested
+     prefixes ([!*p as u32]) leave it to the outer node.
+     Plain SLA keeps the historical grouping. *)
+  let operand () =
+    if st.rattle_compat then begin
+      let saved = st.no_cast_expr in
+      st.no_cast_expr <- true;
+      let e = parse_unary st in
+      st.no_cast_expr <- saved;
+      e
+    end
+    else parse_unary st
+  in
+  let finish e =
+    if st.rattle_compat && not st.no_cast_expr then
+      let rec cast_loop e =
+        match kind st with
+        | Sla_lexer.Keyword "as" ->
+            let csp = span st in
+            advance st;
+            let ty = parse_ty st in
+            cast_loop { edesc = Cast (e, ty); espan = csp }
+        | _ -> e
+      in
+      cast_loop e
+    else e
+  in
   match kind st with
   | Sla_lexer.Keyword "go" when not st.rattle_compat ->
       (* face4: [go f(args)] / [go supervised f(args)]
@@ -1800,13 +1853,13 @@ and parse_unary st =
          suspends inside an [async fn], block-on polls in a
          sync function.  The operand must be a future. *)
       advance st;
-      { edesc = Await (parse_unary st); espan = sp }
+      finish { edesc = Await (operand ()); espan = sp }
   | Sla_lexer.Symbol Sla_lexer.Minus ->
       advance st;
-      { edesc = Unary (Neg, parse_unary st); espan = sp }
+      finish { edesc = Unary (Neg, operand ()); espan = sp }
   | Sla_lexer.Symbol Sla_lexer.Bang ->
       advance st;
-      { edesc = Unary (Not, parse_unary st); espan = sp }
+      finish { edesc = Unary (Not, operand ()); espan = sp }
   | Sla_lexer.Symbol Sla_lexer.Caret ->
       (* [^place] borrow argument (unit 11).  Parsing accepts
          it in prefix position; lowering only supports it as
@@ -1814,7 +1867,7 @@ and parse_unary st =
          every other position loudly.  The operand is a unary
          expression so [^*p] and [*^p] nest (unit 21 S3a L5). *)
       advance st;
-      { edesc = Borrow (parse_unary st); espan = sp }
+      finish { edesc = Borrow (operand ()); espan = sp }
   | Sla_lexer.Symbol Sla_lexer.Ampersand ->
       (* [&place] borrow argument (unit 21 slice S2); lowering
          only supports it as a call argument against an [&]
@@ -1825,14 +1878,14 @@ and parse_unary st =
       (match kind st with
        | Sla_lexer.Keyword "mut" ->
            advance st;
-           { edesc = Ref_mut (parse_unary st); espan = sp }
-       | _ -> { edesc = Ref (parse_unary st); espan = sp })
+           finish { edesc = Ref_mut (operand ()); espan = sp }
+       | _ -> finish { edesc = Ref (operand ()); espan = sp })
   | Sla_lexer.Symbol Sla_lexer.Asterisk ->
       (* [*e] dereference (unit 21 S3a L5): binds tighter
          than every binary operator and looser than postfix,
          so [*a.b] is [*(a.b)] and [**x] nests. *)
       advance st;
-      { edesc = Deref (parse_unary st); espan = sp }
+      finish { edesc = Deref (operand ()); espan = sp }
   | _ -> parse_postfix st
 
 and parse_postfix st =
@@ -2071,7 +2124,7 @@ and parse_postfix st =
                 Type::name associated function, or a closure \
                 literal in sla unit 12 (use ?.() for an optional \
                 call on an Option payload)")
-    | Sla_lexer.Keyword "as" ->
+    | Sla_lexer.Keyword "as" when not st.no_cast_expr ->
         let sp = span st in
         advance st;
         let ty = parse_ty st in
@@ -10031,7 +10084,8 @@ let rec parse_program ?seed ?const_seed ?(seed_complete = false) toks =
       in_async = false;
       sublanguages = [];
       saw_defer = false; rattle_compat = false;
-      no_range_expr = false; mod_prefix = None;
+      no_range_expr = false; no_cast_expr = false;
+      mod_prefix = None;
       copy_types = Hashtbl.create 16;
       const_lens = Hashtbl.create 16;
       const_env = Sla_const_eval.create_env ();
