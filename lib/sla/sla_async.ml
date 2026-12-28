@@ -89,9 +89,14 @@
      done-channel shape.  The backend [sa_chan_*] /
      [sa_task_spawn] synchronous model cannot express
      blocking rendezvous, so the frontend owns this
-     runtime; supervised trap readback
-     ([sa_task_trap_info] code/message, join status 100)
-     is not modelled yet and stays loud.  Subset (loud errors
+     runtime; supervised traps are held in the task
+     (join status 100, [sa_task_trap_info] code/message
+     readback consuming the handle, monitor delivering
+     the trap code): a [panic]/chan trap in a supervised
+     worker records into the TLS-armed task and exits the
+     thread instead of panicking the process.  Traps
+     emitted directly by lowering (bounds, division) are
+     not captured and still panic.  Subset (loud errors
    outside it): future element types are
    integer/bool/void (plus the join2 pair / select2 either
    results); async parameters and locals that live across an
@@ -587,6 +592,10 @@ type ctx = {
   mutable chan_payloads : ty list;
   mutable chan_hint : ty option;
   mutable go_chan_used : bool;
+  (* Z2 supervised trap: the program spawns a supervised
+     task, so [panic] calls rewrite to the trap-or-panic
+     form (see [__sla_trap_or_panic] in the runtime). *)
+  supervised_used : bool;
 }
 
 let fresh ctx prefix =
@@ -1961,6 +1970,58 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                  ( expr ~span (Call ("__sla_chan_try_recv", [ ch' ])),
                    "ready" )),
             VScalar bool_ty )
+      | ("panic", [ arg ])
+        when ctx.supervised_used && not user_defined ->
+          (* Z2 supervised trap: [panic(code)] /
+             [panic("msg")] becomes the two-argument
+             trap-or-panic form.  Lowering calls
+             [__sla_trap_or_panic], which records the trap
+             in the supervised task armed in TLS and exits
+             the thread, or panics exactly as before when no
+             supervised task is armed (main thread, plain
+             [go] worker).  The call keeps the name [panic]
+             so never-returning detection is unchanged. *)
+          let (pre, arg', _) = rw arg in
+          let (code, msg) =
+            match arg.edesc with
+            | String_lit _ -> (int_lit ~span 101, arg')
+            | _ ->
+                ( arg',
+                  expr ~span (String_lit "") )
+          in
+          ( pre,
+            expr ~span (Call ("panic", [ code; msg ])),
+            VOther i64_ty )
+      | ("sa_task_trap_info", [ h; a_code; a_ptr; a_len ]) ->
+          (* Z2: supervised trap readback (original
+             [sa_task_trap_info(handle, &code, &msg_ptr,
+             &msg_len)]): writes the held trap code/message
+             through the out places and consumes the handle;
+             a second read, a clean task, or an unfinished
+             task returns nonzero. *)
+          let (pre, h', _hv) = rw h in
+          ctx.go_chan_used <- true;
+          let out_place a =
+            match a.edesc with
+            | Borrow e | Ref e | Ref_mut e -> e
+            | _ ->
+                err span
+                  "sa_task_trap_info out arguments must be &place (e.g. &code, &msg_ptr, &msg_len)"
+          in
+          let (pre2, outs) =
+            List.fold_left
+              (fun (pre, acc) a ->
+                 let (p, e', _) = rw (out_place a) in
+                 (pre @ p, acc @ [ expr ~span (Ref_mut e') ]))
+              (pre, []) [ a_code; a_ptr; a_len ]
+          in
+          ( pre2,
+            expr ~span
+              (Call ("__sla_go_trap_info", h' :: outs)),
+            VScalar (Prim Sa_types.I32) )
+      | ("sa_task_trap_info", _) ->
+          err span
+            "sa_task_trap_info takes a task handle and three out places (&code, &msg_ptr, &msg_len)"
       | ("sa_task_join", [ h ]) ->
           let (pre, h', hv) = rw h in
           (match hv with
@@ -1973,10 +2034,6 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                ( pre,
                  expr ~span (Call ("sa_task_join", [ h' ])),
                  VScalar (Prim Sa_types.I32) ))
-      | ("sa_task_trap_info", _) ->
-          err span
-            "sa_task_trap_info (supervised trap readback) \
-             is not in the go/Chan subset yet"
       | _ -> (
       match (name, args) with
       | ("delay_ms", [ ms ]) when not user_defined ->
@@ -4401,6 +4458,17 @@ and rw_go_spawn ctx mode env span supervised call =
                          Printf.sprintf "a%d" i )) )))
         params
     @ [ stmt ~span
+          (Let
+             ( "__go_prev_trap", Some (Prim Sa_types.U64),
+               expr ~span
+                 (Call
+                    ( "__sla_go_trap_arm",
+                      [ if supervised then
+                          expr ~span
+                            (Field
+                               ( ident ~span "__go_packed", "task" ))
+                        else int_lit ~span 0 ] )) ));
+        stmt ~span
           (Expr_stmt
              (expr ~span
                 (Call
@@ -4408,6 +4476,12 @@ and rw_go_spawn ctx mode env span supervised call =
                      List.map
                        (fun (prm : param) -> ident ~span prm.pname)
                        params ))));
+        stmt ~span
+          (Expr_stmt
+             (expr ~span
+                (Call
+                   ( "__sla_go_trap_disarm",
+                     [ ident ~span "__go_prev_trap" ] ))));
         stmt ~span
           (Expr_stmt
              (expr ~span
@@ -6914,6 +6988,8 @@ let program_uses_io (prog : program) =
             false)
       prog.decls
 
+let supervised_seen = ref false
+
 let uses_async_surface_inner (prog : program) =
   let rec ty_uses = function
     | Future_ty _ | Task_ty _ -> true
@@ -6939,12 +7015,15 @@ let uses_async_surface_inner (prog : program) =
   let rec expr_uses (e : expr) =
     match e.edesc with
     | Await _ -> true
-    | Go_spawn _ -> true
+    | Go_spawn (supervised, call) ->
+        if supervised then supervised_seen := true;
+        ignore call;
+        true
     | Assoc_call (("future" | "task" | "executor" | "poll" | "Chan"), _, _) ->
         true
     | Call
         ( ( "monitor" | "sched_block_on_timeout" | "done_new"
-          | "done_signal" | "is_done" ),
+          | "done_signal" | "is_done" | "sa_task_trap_info" ),
           _ ) ->
         true
     | Assoc_call (("thread" | "Duration" | "Mutex" | "Instant"), _, args) ->
@@ -7021,7 +7100,9 @@ let uses_async_surface_inner (prog : program) =
     | Return None | Break | Continue | Handle_fails _ | Using_stmt _ -> false
   in
   List.exists
-    (function
+    (fun x -> x)
+    (List.map
+       (function
       | Func f ->
           f.is_async || ty_uses f.ret_ty
           || List.exists (fun p -> ty_uses p.pty) f.params
@@ -7047,7 +7128,7 @@ let uses_async_surface_inner (prog : program) =
       | Macro m -> block_uses m.mbody
       | Type_alias ad -> ty_uses ad.arhs
       | Import _ | Using _ | Sublanguage_reg _ | Shader _ | Check_hook _ -> false)
-    prog.decls
+       prog.decls)
 
 let uses_async_surface (prog : program) =
   program_uses_io prog || uses_async_surface_inner prog
@@ -7387,7 +7468,10 @@ struct __SlaChanState {
     mutex: i64, buf: Vec<u64>
 }
 struct __SlaChanWords { w0: u64, w1: u64, closed: bool, ready: bool }
-struct __SlaGoTask { thr: i64, done: u64, joined: u64, supervised: u64 }
+struct __SlaGoTask {
+    thr: i64, done: u64, joined: u64, supervised: u64,
+    trap_code: i64, trap_msg: String, consumed: u64
+}
 
 fn __sla_chan_make(cap: u64) -> u64 {
     let h: i64 = 0;
@@ -7414,7 +7498,7 @@ fn __sla_chan_try_send(ch: u64, w0: u64, w1: u64) -> u64 {
     sa_sync_mutex_lock((*st).mutex);
     if (*st).closed != 0 {
         sa_sync_mutex_unlock((*st).mutex);
-        panic(1);
+        __sla_trap_or_panic(1, format("send on closed channel"));
     };
     let room: bool = false;
     if (*st).cap == 0 {
@@ -7459,7 +7543,7 @@ fn __sla_chan_send_words(ch: u64, w0: u64, w1: u64) {
         sa_sync_mutex_lock((*s2).mutex);
         if (*s2).closed != 0 {
             sa_sync_mutex_unlock((*s2).mutex);
-            panic(1);
+            __sla_trap_or_panic(1, format("send on closed channel"));
         };
         if (*s2).len == 0 && (*s2).reserved == 0 {
             let idx = ((*s2).tail % 1) * 2;
@@ -7560,7 +7644,7 @@ fn __sla_chan_close(ch: u64) {
     sa_sync_mutex_lock((*st).mutex);
     if (*st).closed != 0 {
         sa_sync_mutex_unlock((*st).mutex);
-        panic(4);
+        __sla_trap_or_panic(4, format("close of closed channel"));
     };
     (*st).closed = 1;
     sa_sync_mutex_unlock((*st).mutex);
@@ -7605,9 +7689,71 @@ fn __sla_chan_cap(ch: u64) -> u64 {
 
 fn __sla_go_task_new(supervised: u64) -> u64 {
     let t = Rc::new(__SlaGoTask {
-        thr: 0, done: 0, joined: 0, supervised: supervised
+        thr: 0, done: 0, joined: 0, supervised: supervised,
+        trap_code: 0, trap_msg: format(""), consumed: 0
     });
     return Rc::into_raw(t) as u64;
+}
+
+// Z2 supervised trap: the armed task handle lives in TLS.
+// A supervised entry arms its own task, a plain entry arms
+// 0 (so a plain worker spawned from a supervised one does
+// not inherit the sink), and the previous value is
+// restored on clean exit for nested spawns.
+fn __sla_go_trap_arm(h: u64) -> u64 {
+    let prev = sa_thr_tls_get() as u64;
+    sa_thr_tls_set(h as i64);
+    return prev;
+}
+
+fn __sla_go_trap_disarm(prev: u64) {
+    sa_thr_tls_set(prev as i64);
+}
+
+// Record a trap in the armed supervised task and exit the
+// thread (skipping drops exactly as a panic would, so no
+// owned value is released twice); with no task armed this
+// is the ordinary panic: message printed, panic(code).
+fn __sla_trap_or_panic(code: i64, msg: String) -> i32 {
+    let h = sa_thr_tls_get() as u64;
+    if h != 0 {
+        let t: Rc<__SlaGoTask> = h as Rc<__SlaGoTask>;
+        (*t).trap_code = code;
+        if len(msg) > 0 {
+            (*t).trap_msg = msg;
+        } else if code == 1 {
+            (*t).trap_msg = format("send on closed channel");
+        } else if code == 4 {
+            (*t).trap_msg = format("close of closed channel");
+        } else {
+            (*t).trap_msg = format("panic");
+        };
+        (*t).done = 1;
+        mem::forget(t);
+        sa_thr_tls_set(0);
+        sa_thr_exit(0);
+        return 0;
+    };
+    if len(msg) > 0 {
+        println("{}", msg);
+    };
+    panic(code);
+    return 0;
+}
+
+fn __sla_go_trap_info(h: u64, code: &mut i32, msg_ptr: &mut ptr,
+                      msg_len: &mut u64) -> i32 {
+    let t: Rc<__SlaGoTask> = h as Rc<__SlaGoTask>;
+    if (*t).done == 0 || (*t).trap_code == 0 || (*t).consumed != 0 {
+        mem::forget(t);
+        return -1;
+    };
+    (*t).consumed = 1;
+    *code = (*t).trap_code as i32;
+    *msg_ptr = (*t).trap_msg as ptr;
+    *msg_len = len((*t).trap_msg) as u64;
+    mem::forget(t);
+    return 0;
 }
 
 fn __sla_go_task_set_thr(h: u64, thr: i64) {
@@ -7623,9 +7769,14 @@ fn __sla_go_done(h: u64) {
 }
 
 fn __sla_go_join(h: u64) -> i32 {
+    // Held trap: joining a trapped supervised task reports
+    // 100 every time until trap_info consumes it (and the
+    // trap code stays readable by monitor after that).
     let t: Rc<__SlaGoTask> = h as Rc<__SlaGoTask>;
     if (*t).joined != 0 {
+        let trapped = (*t).trap_code != 0;
         mem::forget(t);
+        if trapped { return 100; };
         return 0;
     };
     (*t).joined = 1;
@@ -7635,6 +7786,10 @@ fn __sla_go_join(h: u64) -> i32 {
         let r = __bt_thr_join(thr);
         if r == 999999 { panic(9403); };
     };
+    let t2: Rc<__SlaGoTask> = h as Rc<__SlaGoTask>;
+    let trapped = (*t2).trap_code != 0;
+    mem::forget(t2);
+    if trapped { return 100; };
     return 0;
 }
 
@@ -7646,7 +7801,10 @@ fn __sla_monitor_worker(h: u64, ch: u64) {
         mem::forget(t);
         if !done { sa_task_sleep_ns(100000); };
     }
-    __sla_chan_send_words(ch, h, 0);
+    let t: Rc<__SlaGoTask> = h as Rc<__SlaGoTask>;
+    let code = (*t).trap_code as u64;
+    mem::forget(t);
+    __sla_chan_send_words(ch, h, code);
 }
 |}
 
@@ -8122,6 +8280,7 @@ let transform_program (prog : program) : program =
         | Enum e -> Some e.ename
         | _ -> None)
       prog.decls;
+  supervised_seen := false;
   if not (uses_async_surface prog) then prog
   else begin
     let ctx =
@@ -8132,7 +8291,8 @@ let transform_program (prog : program) : program =
         bt_mutex_elems = []; bt_mutex_hint = None;
         bt_mutex_field_hints = []; bt_dyn_used = [];
         fn_sigs = Hashtbl.create 16; chan_payloads = [];
-        chan_hint = None; go_chan_used = false }
+        chan_hint = None; go_chan_used = false;
+        supervised_used = !supervised_seen }
     in
     (* BT trait registry: marker impls carry signatures;
        [__bt_dyn_<T>_<m>] methods register dispatch tags. *)
@@ -8753,7 +8913,12 @@ let transform_program (prog : program) : program =
                (Prim Sa_types.I32);
              mk_extern "sa_task_detach"
                [ mk_param "handle" (Prim Sa_types.U64) ]
-               (Prim Sa_types.I32) ])
+               (Prim Sa_types.I32);
+             mk_extern "sa_thr_tls_get" [] i64_ty;
+             mk_extern "sa_thr_tls_set"
+               [ mk_param "v" i64_ty ] i64_ty;
+             mk_extern "sa_thr_exit"
+               [ mk_param "r" i64_ty ] i64_ty ])
     in
     let go_chan_decls =
       if not ctx.go_chan_used && !pair_structs = [] then []
