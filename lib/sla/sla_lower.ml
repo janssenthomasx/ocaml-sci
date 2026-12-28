@@ -23112,7 +23112,7 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            (Reg result, Prim Sa_types.I1)
        | "contains", _ ->
            err e.espan "Vec.contains takes exactly one argument"
-       | "clear", [] ->
+       | "clear", [] when Sla_error.is_rattle_compat () ->
            (* slabob r9n: [v.clear()] is [truncate(0)] --
               length reset, capacity kept; owned element
               interiors leak like [truncate], and a
@@ -23127,7 +23127,8 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
             | _ -> ());
            emit ctx ("store " ^ home ^ "+8, 0 as u64");
            (Imm "0", Prim Sa_types.Void)
-       | "clear", _ -> err e.espan "Vec.clear takes no arguments"
+       | "clear", _ when Sla_error.is_rattle_compat () ->
+           err e.espan "Vec.clear takes no arguments"
        | "insert", [ idx; arg ] ->
            (* slabob r9n: [v.insert(i, x)] for word/pair
               elements (primitive, slice view, borrowed

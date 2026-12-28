@@ -3436,7 +3436,9 @@ and infer_method_ty ctx subst env e recv mname args =
                  | "pop" ->
                      if ctx.user_option then None
                      else Some (Enum_ty (register_opt ctx elem))
-                 | "push" | "insert" | "truncate" | "clear"
+                 | "clear" when Sla_error.is_rattle_compat () ->
+                     Some (Prim Sa_types.Void)
+                 | "push" | "insert" | "truncate"
                  | "resize" | "extend" | "extend_from_slice"
                  | "sort" | "sort_by" | "sort_by_key" | "retain"
                  | "dedup" | "reverse" | "append" | "reserve"
