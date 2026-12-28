@@ -47,7 +47,7 @@ let usage =
   \        exit 1 if any function is uncovered (analysis, not the gate)\n\
   \  run <file.sa> [args...] [--gas N]        interpret the program\n\
   \  build-asm <file.sa>... [-o out.s] [--link=static|dynamic] [--object|--runtime]\n\
-  \        [--emit-obj]  with --object: write .o directly (fallback to as)\n\
+  \        [--emit-obj]  write .o directly, whole or --object (fallback to as)\n\
   \        [--crate NAME]  with --object (single unit): crate-mangle\n\
   \                        ordinary symbols as sa_f_<len><crate>_<name>\n\
   \        [--jobs N] [--cache-dir DIR] [--out-dir DIR]  batch parallel + cache\n\
@@ -524,11 +524,12 @@ let do_build_asm_one ?contents ?root_lines opts flags path =
   let (code, cacheable, out_bytes, fallback, reject_bucket) =
     if emit_obj flags then begin
       (* runtime units permanently go through as (muse ruling
-         66463): direct .o is object-mode only, enforced here as
+         66463); whole and object units encode directly, with
+         as fallback on any uncovered shape.  Enforced here as
          well as at the CLI entry so no caller can bypass it *)
-      if mode <> Emit_asm.Object then begin
+      if mode = Emit_asm.Runtime then begin
         Printf.eprintf
-          "error: --emit-obj requires --object (runtime units use as)\n%!";
+          "error: --emit-obj is whole/object-only (runtime units use as)\n%!";
         exit 2
       end;
       let enc_t0 = timing_now () in
@@ -937,11 +938,7 @@ let do_build_asm opts flags pos =
   (if emit_obj flags then begin
      if List.mem "runtime" flags then begin
        Printf.eprintf
-         "error: --emit-obj is object-only (runtime units use as)\n%!";
-       exit 2
-     end;
-     if not (List.mem "object" flags) then begin
-       Printf.eprintf "error: --emit-obj requires --object\n%!";
+         "error: --emit-obj is whole/object-only (runtime units use as)\n%!";
        exit 2
      end;
      match opt_value opts "link" with
@@ -1606,10 +1603,9 @@ let do_build_sla opts flags pos =
       "error: build-sla has no --runtime (runtime units are .sa extern decls; use build-asm)\n%!";
     exit 2
   end;
-  if emit_obj flags && not (List.mem "object" flags) then begin
-    Printf.eprintf "error: --emit-obj requires --object\n%!";
-    exit 2
-  end;
+  (* --emit-obj without --object encodes the whole program
+     (runtime included) straight to .o; fallback to as on any
+     uncovered shape, same as object mode *)
   (match opt_value opts "link" with
    | None | Some "static" -> ()
    | Some other ->

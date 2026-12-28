@@ -82,6 +82,12 @@ let reg_table : (string, reg) Hashtbl.t =
            "r8w"; "r9w"; "r10w"; "r11w"; "r12w"; "r13w"; "r14w"; "r15w" ];
   add 8 [ "al"; "cl"; "dl"; "bl"; "spl"; "bpl"; "sil"; "dil";
           "r8b"; "r9b"; "r10b"; "r11b"; "r12b"; "r13b"; "r14b"; "r15b" ];
+  (* high-byte regs share indices 4-7 with spl/bpl/sil/dil and
+     are only encodable without a REX prefix; obj_encode
+     rejects any REX-requiring combination (fallback to as) *)
+  List.iter
+    (fun (n, i) -> Hashtbl.replace t n { rname = n; rwidth = 8; rindex = i })
+    [ ("ah", 4); ("ch", 5); ("dh", 6); ("bh", 7) ];
   add 128 [ "xmm0"; "xmm1"; "xmm2"; "xmm3"; "xmm4"; "xmm5"; "xmm6"; "xmm7";
            "xmm8"; "xmm9"; "xmm10"; "xmm11"; "xmm12"; "xmm13"; "xmm14"; "xmm15" ];
   t
@@ -364,13 +370,19 @@ let decode_ascii ~line ~text s =
       let e = s.[!i + 1] in
       if e = '"' then (Buffer.add_char b '"'; i := !i + 2)
       else if e = '\\' then (Buffer.add_char b '\\'; i := !i + 2)
+      else if e = 'n' then (Buffer.add_char b '\n'; i := !i + 2)
+      else if e = 't' then (Buffer.add_char b '\t'; i := !i + 2)
+      else if e = 'r' then (Buffer.add_char b '\r'; i := !i + 2)
       else if e >= '0' && e <= '7' then begin
-        if !i + 3 >= n then fallback line text "bad octal escape in .ascii";
-        let v = (Char.code e - 48) * 64
-              + (Char.code s.[!i + 2] - 48) * 8
-              + (Char.code s.[!i + 3] - 48) in
-        Buffer.add_char b (Char.chr (v land 0xff));
-        i := !i + 4
+        (* GAS octal escape: 1-3 digits *)
+        let v = ref (Char.code e - 48) and k = ref 2 in
+        while !k <= 3 && !i + !k < n - 1
+              && s.[!i + !k] >= '0' && s.[!i + !k] <= '7' do
+          v := !v * 8 + (Char.code s.[!i + !k] - 48);
+          incr k
+        done;
+        Buffer.add_char b (Char.chr (!v land 0xff));
+        i := !i + !k
       end else fallback line text "unknown escape in .ascii"
     end else begin
       Buffer.add_char b c;
@@ -431,16 +443,33 @@ let parse_directive ~line ~text s =
        | _ -> fallback line text "bad .p2align")
   | ".ascii" -> D_ascii (decode_ascii ~line ~text arg)
   | ".byte" ->
-      (match parse_imm arg with
-       | Some v when v >= -128L && v <= 255L ->
-           D_byte (Int64.to_int v land 0xff)
-       | _ -> fallback line text "bad .byte")
+      let vals =
+        List.map
+          (fun a ->
+             match parse_imm a with
+             | Some v when v >= -128L && v <= 255L -> v
+             | _ -> fallback line text "bad .byte")
+          (split_ops arg)
+      in
+      (match vals with
+       | [ v ] -> D_byte (Int64.to_int v land 0xff)
+       | _ -> D_data (1, vals))
   | ".quad" ->
-      (match parse_imm arg with
-       | Some v -> D_quad_imm v
-       | None ->
-           if is_label arg then D_quad_label arg
-           else fallback line text "bad .quad")
+      (match split_ops arg with
+       | [ a ] ->
+           (match parse_imm a with
+            | Some v -> D_quad_imm v
+            | None ->
+                if is_label a then D_quad_label a
+                else fallback line text "bad .quad")
+       | vals ->
+           D_data (8,
+             List.map
+               (fun a ->
+                  match parse_imm a with
+                  | Some v -> v
+                  | None -> fallback line text "bad .quad")
+               vals))
   | ".long" | ".int" | ".word" | ".short" | ".value" ->
       let size = if name = ".long" || name = ".int" then 4 else 2 in
       let vals =
@@ -452,9 +481,9 @@ let parse_directive ~line ~text s =
           (split_ops arg)
       in
       D_data (size, vals)
-  | ".zero" | ".space" ->
+  | ".zero" | ".space" | ".skip" ->
       (match parse_imm arg with
-       | Some v when v >= 0L && v <= 16777216L -> D_zero (Int64.to_int v)
+       | Some v when v >= 0L && v <= 1073741824L -> D_zero (Int64.to_int v)
        | _ -> fallback line text "bad .zero")
   | ".align" ->
       (match parse_imm arg with
@@ -1324,9 +1353,134 @@ let fast_parse_line emit src lo0 hi0 line : bool =
   with Bail -> false
 
 
+(* .equ NAME, imm (whole-program units only: SA_HEAP_BYTES):
+   expand equ names to their numeric value, evaluating a
+   trailing +/- imm, and blank the definition line (line
+   numbers preserved).  Tokens inside quotes or after a '#'
+   comment are data, never substituted.  Any .equ form outside
+   this shape, or a redefinition with a different value,
+   leaves the text untouched so the generic parser falls back
+   to as exactly as before.  Runs only when ".equ" occurs, so
+   object units pay one substring scan. *)
+let expand_equ src =
+  let n = String.length src in
+  let rec has_equ i =
+    match String.index_from_opt src i '.' with
+    | None -> false
+    | Some i ->
+        (i + 4 <= n && String.sub src i 4 = ".equ") || has_equ (i + 1)
+  in
+  if not (has_equ 0) then src
+  else begin
+  let n = n in
+  (* collect definitions first: lines whose trimmed form starts
+     with .equ ; record their byte ranges to blank *)
+  let defs : (string, int64) Hashtbl.t = Hashtbl.create 4 in
+  let def_ranges = ref [] in
+  let bad = ref false in
+  let rec scan_lines i =
+    if i < n then begin
+      let stop =
+        match String.index_from_opt src i '\n' with
+        | Some j -> j | None -> n
+      in
+      let j = ref i in
+      while !j < stop && (src.[!j] = ' ' || src.[!j] = '\t') do incr j done;
+      if !j + 4 <= stop && String.sub src !j 4 = ".equ" then begin
+        let rest = trim (String.sub src (!j + 4) (stop - !j - 4)) in
+        (match split_ops rest with
+         | [ name; v ] when is_label name ->
+             (match parse_imm v with
+              | Some value ->
+                  (match Hashtbl.find_opt defs name with
+                   | Some old when old <> value -> bad := true
+                   | _ -> Hashtbl.replace defs name value)
+              | None -> bad := true)
+         | _ -> bad := true);
+        def_ranges := (i, stop) :: !def_ranges
+      end;
+      scan_lines (stop + 1)
+    end
+  in
+  scan_lines 0;
+  if !bad || Hashtbl.length defs = 0 then src
+  else begin
+    (* single pass: copy verbatim chunks, substitute equ tokens
+       outside quotes/comments, blank definition ranges *)
+    let ranges = Array.of_list (List.rev !def_ranges) in
+    let nr = Array.length ranges in
+    let b = Buffer.create (n + 64) in
+    let i = ref 0 and chunk = ref 0 and ri = ref 0 in
+    let flush upto =
+      if upto > !chunk then
+        Buffer.add_substring b src !chunk (upto - !chunk)
+    in
+    while !i < n do
+      if !ri < nr && !i = fst ranges.(!ri) then begin
+        flush !i;
+        i := snd ranges.(!ri);
+        chunk := !i;
+        incr ri
+      end else begin
+        let c = src.[!i] in
+        if c = '"' then begin
+          (* skip quoted span verbatim *)
+          incr i;
+          while !i < n && src.[!i] <> '"' && src.[!i] <> '\n' do
+            if src.[!i] = '\\' then i := !i + 2 else incr i
+          done;
+          if !i < n && src.[!i] = '"' then incr i
+        end else if c = '#' then begin
+          while !i < n && src.[!i] <> '\n' do incr i done
+        end else if is_ident_start c then begin
+          let j = ref !i in
+          while !j < n && is_ident src.[!j] do incr j done;
+          (match Hashtbl.find_opt defs (String.sub src !i (!j - !i)) with
+           | None -> i := !j
+           | Some value ->
+               flush !i;
+               let k = ref !j in
+               let value =
+                 if !k < n
+                    && (src.[!k] = '+' || src.[!k] = '-'
+                        || src.[!k] = '*' || src.[!k] = '/')
+                 then begin
+                   let op = src.[!k] in
+                   let d0 = !k + 1 in
+                   let d = ref d0 in
+                   while !d < n && src.[!d] >= '0' && src.[!d] <= '9'
+                   do incr d done;
+                   if !d > d0 then begin
+                     let rhs =
+                       Int64.of_string (String.sub src d0 (!d - d0))
+                     in
+                     if op = '/' && rhs = 0L then value
+                     else begin
+                       k := !d;
+                       match op with
+                       | '+' -> Int64.add value rhs
+                       | '-' -> Int64.sub value rhs
+                       | '*' -> Int64.mul value rhs
+                       | _ -> Int64.div value rhs
+                     end
+                   end else value
+                 end else value
+               in
+               Buffer.add_string b (Int64.to_string value);
+               i := !k;
+               chunk := !i)
+        end else incr i
+      end
+    done;
+    flush n;
+    Buffer.contents b
+  end
+  end
+
 (* Streaming fold over a whole .s text: linear, no AST retained.
    Returns Error fallback for the first out-of-subset line. *)
 let parse_fold f init src =
+  let src = expand_equ src in
   let n = String.length src in
   let acc = ref init in
   (* one emit closure for the whole text, line_no/start as loop

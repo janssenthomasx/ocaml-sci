@@ -35,8 +35,12 @@ let reg_index (r : reg) : int = r.rindex
 let is_xmm (r : reg) = r.rwidth = 128
 
 (* byte registers spl/bpl/sil/dil and r8b..r15b need a REX byte *)
+let is_high_byte (r : reg) =
+  r.rwidth = 8
+  && (r.rname = "ah" || r.rname = "ch" || r.rname = "dh" || r.rname = "bh")
+
 let reg_needs_rex (r : reg) =
-  r.rwidth = 8 && reg_index r >= 4
+  r.rwidth = 8 && reg_index r >= 4 && not (is_high_byte r)
 
 (* ---------- immediates ---------- *)
 
@@ -821,6 +825,21 @@ let sse_binary = function
   | _ -> 0
 
 let encode_inst st mnem prefix ops =
+  (* high-byte regs (ah/ch/dh/bh) cannot coexist with a REX
+     prefix: index 4-7 would decode as spl/bpl/sil/dil.
+     Any REX-requiring sibling operand falls back to as. *)
+  if List.exists (function Reg r -> is_high_byte r | _ -> false) ops then begin
+    let rex_sibling = function
+      | Reg r -> reg_needs_rex r || reg_index r >= 8
+      | Mem m ->
+          (match m.mbase with Some r -> reg_index r >= 8 | None -> false)
+          || (match m.mindex with
+              | Some (r, _) -> reg_index r >= 8 | None -> false)
+      | _ -> false
+    in
+    if List.exists rex_sibling ops then
+      fail "high-byte register with REX-requiring operand"
+  end;
   let legacy =
     match prefix with
     | None -> 0
@@ -1504,8 +1523,11 @@ let encode_directive st = function
       st.aligns <-
         { asec = st.cur; astart = len; apad = pad; aalign = align;
           aseq = st.seq } :: st.aligns;
-      let fill = if st.cur = ".text" then '\x90' else '\x00' in
-      add_fill_char sec fill pad
+      if st.cur = ".bss" then sec.slen <- sec.slen + pad
+      else begin
+        let fill = if st.cur = ".text" then '\x90' else '\x00' in
+        add_fill_char sec fill pad
+      end
   | D_ascii bytes ->
       if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
         fail ".ascii in %s section" st.cur;
@@ -1549,7 +1571,10 @@ let encode_directive st = function
       if st.cur = ".note.GNU-stack" then fail ".zero in .note.GNU-stack";
       let sec = cur_section st in
       sec.spresent <- true;
-      add_fill_char sec '\x00' n
+      (* NOBITS: advance length only, never materialise the
+         zero bytes (whole-program heap arena is 256 MiB) *)
+      if st.cur = ".bss" then sec.slen <- sec.slen + n
+      else add_fill_char sec '\x00' n
   | D_align align ->
       let sec = cur_section st in
       sec.spresent <- true;
@@ -1560,8 +1585,11 @@ let encode_directive st = function
       st.aligns <-
         { asec = st.cur; astart = len; apad = pad; aalign = align;
           aseq = st.seq } :: st.aligns;
-      let fill = if st.cur = ".text" then '\x90' else '\x00' in
-      add_fill_char sec fill pad
+      if st.cur = ".bss" then sec.slen <- sec.slen + pad
+      else begin
+        let fill = if st.cur = ".text" then '\x90' else '\x00' in
+        add_fill_char sec fill pad
+      end
   | D_fill (count, size, value) ->
       if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
         fail ".fill in %s section" st.cur;
