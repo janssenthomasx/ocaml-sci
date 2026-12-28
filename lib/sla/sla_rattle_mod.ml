@@ -1033,12 +1033,22 @@ let rename_trait_method env ~ctx fname =
               (resolve_spelling t))
         !splits
   in
-  match try_prefix "__slabob_trait_" "__" with
-  | Some renamed -> renamed
-  | None -> (
-      match try_prefix "__bt_dyn_" "_" with
-      | Some renamed -> renamed
-      | None -> fname)
+  (* Z1: a supertrait marker ([__bt_super_<Super>]) carries
+     the whole supertrait spelling after the prefix. *)
+  if starts_with "__bt_super_" fname then
+    let rest =
+      String.sub fname 11 (String.length fname - 11)
+    in
+    match resolve_spelling rest with
+    | Some mangled -> "__bt_super_" ^ mangled
+    | None -> fname
+  else
+    match try_prefix "__slabob_trait_" "__" with
+    | Some renamed -> renamed
+    | None -> (
+        match try_prefix "__bt_dyn_" "_" with
+        | Some renamed -> renamed
+        | None -> fname)
 
 let trait_marker_name itype =
   if starts_with "__BtTrait_" itype then

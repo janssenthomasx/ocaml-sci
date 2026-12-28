@@ -280,7 +280,7 @@ let register_pair ctx a b =
   then begin
     let sd =
       { sname = m; stparams = [];
-        sfields = [ ("0", a); ("1", b) ]; sopaque = false;
+        sfields = [ ("0", a); ("1", b) ]; sopaque = false; sunion = false;
         sspan = Sla_error.dummy_span }
     in
     Hashtbl.add ctx.inst_structs m sd;
@@ -305,7 +305,7 @@ let register_tuple ctx tys =
           { sname = m; stparams = [];
             sfields =
               List.mapi (fun i t -> (string_of_int i, t)) tys;
-            sopaque = false; sspan = Sla_error.dummy_span }
+            sopaque = false; sunion = false; sspan = Sla_error.dummy_span }
         in
         Hashtbl.add ctx.inst_structs m sd;
         Hashtbl.replace ctx.plain_structs m sd
@@ -776,7 +776,7 @@ let register_dyn_pair ctx span =
         sfields =
           [ ("__fn", Prim Sa_types.U64);
             ("__env", Prim Sa_types.U64) ];
-        sopaque = false; sspan = span }
+        sopaque = false; sunion = false; sspan = span }
 
 (* Storage type of a captured value inside an environment
    struct (or a [dyn Fn] struct/enum field): a closure
@@ -1163,7 +1163,7 @@ and instantiate_struct ctx span name args =
     Hashtbl.remove ctx.struct_in_progress mangled;
     let decl =
       { sname = mangled; stparams = []; sfields = fields;
-        sopaque = template.sopaque; sspan = template.sspan }
+        sopaque = template.sopaque; sunion = template.sunion; sspan = template.sspan }
     in
     Hashtbl.add ctx.inst_structs mangled decl;
     Hashtbl.replace ctx.inst_info mangled (name, args);
@@ -2295,12 +2295,21 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
            match args with
            | [ a ] -> infer_ty ctx subst env a
            | _ -> None)
+       | "ManuallyDrop", ("new" | "into_inner") -> (
+           match args with
+           | [ a ] -> infer_ty ctx subst env a
+           | _ -> None)
        | _, ("splat" | "from_array")
          when simd_lane_ty tname <> None ->
            Some (Struct_ty tname)
        | _, "new" when atomic_prim_of_name tname <> None ->
            Some (Struct_ty tname)
-       | "Ordering", _ -> Some (Prim Sa_types.U64)
+       | "Ordering",
+         ("Relaxed" | "Acquire" | "Release" | "AcqRel" | "SeqCst") ->
+           (* Z1: only the atomic spellings are the dummy u64
+              tag; [Ordering::less()] etc. are the cmp.sla
+              struct's associated functions. *)
+           Some (Prim Sa_types.U64)
        | ("u128" | "i128"),
          ("MAX" | "MIN" | "from_le_bytes" | "from_be_bytes") ->
            Some (Struct_ty tname)
@@ -4499,7 +4508,7 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
         List.map
           (fun (name, ty, _) -> (name, dyn_storage_ty ty))
           captures;
-      sopaque = false; sspan = span };
+      sopaque = false; sunion = false; sspan = span };
   List.iter
     (fun (name, ty, _) ->
        match ty with
