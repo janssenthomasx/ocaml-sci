@@ -91,3 +91,50 @@ bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；AO-AV 忽略；
   （约 95MB << 4GB）；内存达 4GB 照清单 0→5 顺序开建，
   任一红停在该步。bob 零改动、SA 未动、&mut 返回冻结、
   SAB 未动；本节 docs-only，epoch 不升。
+
+## 02:00 第一批文件与 bear 893034d 合并面只读清单（2026-12-29 02:0x CST，muse104588，未构建）
+
+- 远端现核（ls-remote）：xiaomao-sla=b5f5e712（epoch70，
+  `lib/compiler_version.ml` cache_epoch=70）；bear-ocaml-asm=
+  893034d；bear=58a2d663（另一分支，非 bear-ocaml-asm 头，
+  已是 xiaomao-sla 祖先）。MemAvailable 本轮约 0.49–0.55GB
+  << 4GB 门：不本地构建、不跑编译器，只读清单。
+- 第一批文件面（b5f5e712 树，blob/字节现核）：
+  `tools/cold38/cold38-exec.sh` 75b2f409/3265（可执行）；
+  `check_rollback_md5_table.py` 98a2e4ba/2259；
+  `rollback-md5-table.json` 44dded52/4265（旧基线表，只作
+  格式参照，数值作废，见上）；
+  cold38a-work：README  bcf46a6c/2733、md5gate38a.py
+  e804b4a3/2546、run_subset38a.py 328488ef/5059、
+  subset8.txt 31dd277a/888、probes 4 件；
+  cold38bc-work：README 21020603/4734、md5gate38bc.py
+  e804b4a3/2546（与 38a 同 blob）、subset8.txt 同上、
+  probes 5 件；cold38be-work：selfcheck38be.py
+  91f418a7/2105、probes 7 件。构建面：`bin/main.ml`
+  070ee8af/147694、`dune-project` b078771e/849、
+  `lib/compiler_version.ml` 3f55e867/21517、本清单
+  0dc5f1be/5604。开建时若任一 blob 与此不符，先重核
+  清单再跑第一批，不照旧表判读。
+- bear 893034d 合并面（现核）：合并提交 39e6911e（epoch69），
+  父 cba4f55a（xiaomao 侧）+ 893034d（bear 侧），共同祖先
+  2a82854。bear 侧 2a82854..893034d 共 8 文件
+  +2224/-422：`bin/main.ml`、`lib/emit_asm.ml`、
+  `lib/emit_c.ml`、`lib/obj_encode.ml`、`lib/obj_parse.ml`、
+  `lib/sa_regalloc.ml`、`test/obj_encode_test.ml`、
+  `test/test_sci.ml`；合并结果对第一父多
+  `lib/compiler_version.ml` 一行 epoch 记录，共 9 文件
+  +2225/-423。重叠面 bin/main.ml + lib/emit_asm.ml 当时
+  自动合并无冲突（39e6911e 提交说明）。893034d 已是
+  b5f5e712 祖先（merge-base --is-ancestor 现核 YES，
+  其后 132 笔），无待合并前置；cold38 逐刀编辑面
+  （emit_asm 等）已含 mem2reg/coalesce/index-fusion
+  （SA_MEM2REG/SA_INDEX_FUSION）后的形态，旧审计行号
+  继续作废，须在开建头重采（清单第 4 步）。
+- 合并后至 b5f5e712 仅 6 文件变动（本清单、
+  compiler_version、sla_async/sla_lower/sla_mono、
+  test_sla），bear 合并面 8 文件未再被改，清单 blob
+  与合并面口径一致。
+- 结论：第一批文件齐、blob 已钉、bear 合并面已清，
+  唯一拦路仍是内存门；内存达 4GB 照清单 0→5 开建。
+  bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
+  本节 docs-only，epoch 不升。
