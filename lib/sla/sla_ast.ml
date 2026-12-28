@@ -1011,6 +1011,43 @@ let ty_decode (s : string) : ty option =
   | Some ty when !pos = n -> Some ty
   | _ -> None
 
+(* slabob r9j: turbofish associated call on a builtin
+   container ([Vec::<u8>::new()], bob render.rt:5394):
+   the parser encodes the type argument in the
+   [Assoc_call] qualifier ([Vec<enc>], see [ty_encode]);
+   decode it to the plain container name and the
+   container type it names.  Callers guard against a
+   user-declared type claiming the name (that keeps the
+   generic instantiation path).  [None] for a plain or
+   non-builtin qualifier. *)
+let builtin_turbofish_ty (tname : string) : (string * ty) option =
+  match String.index_opt tname '<' with
+  | None -> None
+  | Some i ->
+      let name = String.sub tname 0 i in
+      let rest =
+        String.sub tname (i + 1) (String.length tname - i - 1)
+      in
+      if rest = "" || rest.[String.length rest - 1] <> '>' then
+        None
+      else
+        let inner = String.sub rest 0 (String.length rest - 1) in
+        (match String.split_on_char ';' inner with
+         | [ enc ] -> (
+             match ty_decode enc with
+             | Some elem -> (
+                 match name with
+                 | "Vec" | "VecDeque" -> Some (name, Vec_ty elem)
+                 | "Box" -> Some (name, Box_ty elem)
+                 | "RefCell" | "Cell" ->
+                     Some (name, Refcell_ty elem)
+                 | "Rc" -> Some (name, Rc_ty (Rc, elem))
+                 | "Arc" -> Some (name, Rc_ty (Arc, elem))
+                 | "Weak" -> Some (name, Rc_ty (Weak, elem))
+                 | _ -> None)
+             | None -> None)
+         | _ -> None)
+
 let opt_enum_name payload = "__sla_opt_" ^ ty_mangle payload
 
 let is_opt_enum_name name =

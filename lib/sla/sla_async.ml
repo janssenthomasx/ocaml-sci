@@ -1199,6 +1199,13 @@ let rec infer_ty ctx env (e : expr) : ty option =
       Option.map
         (fun t -> Generic_ty ("Mutex", [ t ]))
         (infer_ty ctx env a)
+  | Assoc_call (tname, ("new" | "with_capacity"), _) -> (
+      (* slabob r9j: builtin container turbofish
+         ([Vec::<u8>::new()], bob render.rt:5394) names
+         its element type in the encoded qualifier. *)
+      match builtin_turbofish_ty tname with
+      | Some (_, ty) -> Some ty
+      | None -> None)
   | Assoc_call _ -> None
   | Struct_lit (name, _, _) -> Some (Struct_ty name)
   | Enum_lit (name, _, _) -> Some (Enum_ty name)

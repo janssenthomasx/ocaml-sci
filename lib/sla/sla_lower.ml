@@ -4534,10 +4534,17 @@ and static_ty ctx env (e : expr) : ty option =
             | "pop" | "pop_front" ->
                 Some (Enum_ty (opt_enum_name elem))
             | "push" | "push_back" | "rotate_left"
-            | "rotate_right" | "reserve" | "truncate"
-            | "resize" | "sort" | "sort_unstable"
+            | "rotate_right" | "reserve" | "reserve_exact"
+            | "truncate" | "resize" | "sort" | "sort_unstable"
             | "extend_from_slice" ->
                 Some (Prim Sa_types.Void)
+            | "try_reserve" | "try_reserve_exact"
+              when Sla_error.is_rattle_compat () ->
+                Some
+                  (Enum_ty
+                     (res_enum_name (Prim Sa_types.I64)
+                        (Prim Sa_types.U64)))
+            | "capacity" -> Some (Prim Sa_types.U64)
             | "len" -> Some (Prim Sa_types.I32)
             | "clone" -> Some (Vec_ty elem)
             | "remove" -> Some elem
@@ -4744,6 +4751,17 @@ and static_ty ctx env (e : expr) : ty option =
             prim_name t
         | _ -> tname
       in
+      (* slabob r9j: builtin container turbofish
+         ([Vec::<u8>::new()], bob render.rt:5394). *)
+      (match builtin_turbofish_ty tname with
+       | Some (name, ty)
+         when not (Hashtbl.mem ctx.structs name)
+              && not (Hashtbl.mem ctx.enums name) -> (
+           match mname with
+           | "new" | "with_capacity" | "from_raw" -> Some ty
+           | "into_raw" -> Some (Prim Sa_types.U64)
+           | _ -> None)
+       | _ ->
       (match (tname, mname) with
        | _, ("splat" | "from_array")
          when simd_lane_ty tname <> None ->
@@ -4901,7 +4919,7 @@ and static_ty ctx env (e : expr) : ty option =
               with
               | Some elem -> Some (Vec_ty elem)
               | None -> None)
-           else None))
+           else None)))
   | Match_expr (_, arms) ->
       let rec first_tail = function
         | [] -> None
@@ -10926,11 +10944,40 @@ and vec_home_alloc_cap ctx stride cap_text =
    grow geometrically until capacity covers len+additional;
    elements move verbatim (word copy), the old buffer is
    freed through a fresh home load like the push grow.  A
-   reserve already covered by the capacity is a no-op. *)
-and vec_reserve ctx home stride add_text =
+   reserve already covered by the capacity is a no-op.
+   slabob r9j: [exact] ([reserve_exact] /
+   [try_reserve_exact], bob render.rt:5394) grows to
+   exactly len+additional instead.  [bounded] (the
+   exact/try forms) caps the reserved buffer at
+   32MiB: bob reserves [1 << 26] [u8] elements, which
+   at the 8-byte slot stride is a 512MiB buffer --
+   past the whole SA heap arena -- where Rattle's
+   packed [u8] buffer is 64MiB.  The capacity word
+   stays honest (it reports the buffer actually
+   allocated, so [capacity()] may read less than
+   requested after a huge reservation) and pushes
+   grow on demand past it; the call-site warning
+   names the downgrade. *)
+and vec_reserve_gen ctx home stride add_text ~exact ~bounded =
   let len = vec_load_len ctx home in
   let need = fresh_reg ctx in
   emit ctx ((need) ^ " = add " ^ (len) ^ ", " ^ (add_text));
+  if bounded then begin
+    let limit = max 4 (33554432 / stride) in
+    let over = fresh_reg ctx in
+    emit ctx
+      ((over) ^ " = ugt " ^ (need) ^ ", "
+       ^ string_of_int limit);
+    let l_clamp = fresh_label ctx "VRES_CLAMP" in
+    let l_go = fresh_label ctx "VRES_GO" in
+    emit_terminator ctx
+      ("br " ^ (over) ^ " -> " ^ (l_clamp) ^ ", " ^ (l_go));
+    emit_label ctx l_clamp;
+    emit ctx
+      ((need) ^ " = " ^ string_of_int limit ^ " as u64");
+    emit_terminator ctx ("jmp " ^ (l_go));
+    emit_label ctx l_go
+  end;
   let l_cond = fresh_label ctx "VRES_COND" in
   let l_body = fresh_label ctx "VRES_BODY" in
   let l_done = fresh_label ctx "VRES_DONE" in
@@ -10942,15 +10989,23 @@ and vec_reserve ctx home stride add_text =
     ("br " ^ (more) ^ " -> " ^ (l_body) ^ ", " ^ (l_done));
   emit_label ctx l_body;
   let newcap = fresh_reg ctx in
-  emit ctx ((newcap) ^ " = mul " ^ (cap) ^ ", 2");
-  let small = fresh_reg ctx in
-  emit ctx ((small) ^ " = ult " ^ (newcap) ^ ", 4");
-  let l_cap4 = fresh_label ctx "VRES_CAP4" in
+  if exact then
+    emit ctx ((newcap) ^ " = add " ^ (need) ^ ", 0")
+  else begin
+    emit ctx ((newcap) ^ " = mul " ^ (cap) ^ ", 2");
+    let small = fresh_reg ctx in
+    emit ctx ((small) ^ " = ult " ^ (newcap) ^ ", 4");
+    let l_cap4 = fresh_label ctx "VRES_CAP4" in
+    let l_capneed0 = fresh_label ctx "VRES_CAPNEED0" in
+    emit_terminator ctx
+      ("br " ^ (small) ^ " -> " ^ (l_cap4) ^ ", "
+       ^ (l_capneed0));
+    emit_label ctx l_cap4;
+    emit ctx ((newcap) ^ " = 4 as u64");
+    emit_terminator ctx ("jmp " ^ (l_capneed0));
+    emit_label ctx l_capneed0
+  end;
   let l_capneed = fresh_label ctx "VRES_CAPNEED" in
-  emit_terminator ctx
-    ("br " ^ (small) ^ " -> " ^ (l_cap4) ^ ", " ^ (l_capneed));
-  emit_label ctx l_cap4;
-  emit ctx ((newcap) ^ " = 4 as u64");
   emit_terminator ctx ("jmp " ^ (l_capneed));
   emit_label ctx l_capneed;
   let short = fresh_reg ctx in
@@ -10988,6 +11043,10 @@ and vec_reserve ctx home stride add_text =
   emit ctx ("store " ^ (home) ^ "+24, 0 as u64");
   emit_terminator ctx ("jmp " ^ (l_cond));
   emit_label ctx l_done
+
+and vec_reserve ctx home stride add_text =
+  vec_reserve_gen ctx home stride add_text ~exact:false
+    ~bounded:false
 
 (* Heap temp batch: a Vec/Map/Set return out-home must not
    pre-alloc a buffer: a move return overwrites the home
@@ -21486,7 +21545,9 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
       if
         List.mem mname
           [ "push"; "push_back"; "remove"; "pop";
-            "rotate_left"; "rotate_right"; "reserve" ]
+            "rotate_left"; "rotate_right"; "reserve";
+            "reserve_exact"; "try_reserve";
+            "try_reserve_exact" ]
       then
         (match place_of_expr recv with
          | Some place ->
@@ -21707,7 +21768,50 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
        | "position", _ ->
            err e.espan
              "position takes exactly one argument (a closure)"
-       | "reserve", [ arg ] ->
+       | "capacity", [] ->
+           (Reg (vec_load_cap ctx home), Prim Sa_types.U64)
+       | "capacity", _ ->
+           err e.espan "capacity takes no arguments"
+       | ( "reserve" | "reserve_exact" | "try_reserve"
+         | "try_reserve_exact" ),
+         [ arg ]
+         when mname = "reserve" || mname = "reserve_exact"
+              || Sla_error.is_rattle_compat () ->
+           (* slabob r9j: [try_reserve_exact(n)] on a
+              temporary (bob render.rt:5394
+              [Vec::<u8>::new().try_reserve_exact(1 << 26)])
+              really reserves the capacity -- that heap
+              traffic is the point of the bob call -- and
+              yields [Ok(())].  The exact forms grow to
+              exactly len+additional, bounded to a 32MiB
+              buffer (see [vec_reserve_gen]: at the
+              8-byte slot stride bob's reservation alone
+              would exceed the SA heap arena); allocation
+              failure aborts instead of returning [Err].
+              Hence the downgrade warning. *)
+           let exact =
+             mname = "reserve_exact"
+             || mname = "try_reserve_exact"
+           in
+           let is_try =
+             mname = "try_reserve"
+             || mname = "try_reserve_exact"
+           in
+           if exact || is_try then
+             Sla_error.warn e.espan
+               (Printf.sprintf
+                  "%s really reserves the capacity in the \
+                   slabob subset, bounded to a 32MiB buffer \
+                   (a larger reservation is capped and \
+                   capacity() may report less than \
+                   requested; pushes grow on demand)%s"
+                  mname
+                  (if is_try then
+                     ", and allocation failure aborts \
+                      instead of returning Err \
+                      (TryReserveError payload modelled as \
+                      a u64 word)"
+                   else ""));
            let (kopnd, kty) =
              lower_expr ctx env ~expected:(Some (Prim Sa_types.U64))
                arg
@@ -21716,11 +21820,43 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
              coerce ctx arg.espan kopnd kty (Prim Sa_types.U64)
            in
            let kreg = fst (ptr_reg_of ctx kopnd) in
-           vec_reserve ctx home
-             (vec_elem_stride ctx e.espan elem) kreg;
-           (Imm "0", Prim Sa_types.Void)
-       | "reserve", _ ->
-           err e.espan "Vec.reserve takes exactly one argument"
+           vec_reserve_gen ctx home
+             (vec_elem_stride ctx e.espan elem) kreg ~exact
+             ~bounded:(exact || is_try);
+           if is_try then begin
+             let rname =
+               res_enum_name (Prim Sa_types.I64)
+                 (Prim Sa_types.U64)
+             in
+             let rel = enum_layout ctx e.espan rname in
+             let (_, ok_disc, _, _) =
+               List.find
+                 (fun (n, _, _, _) -> n = "Ok")
+                 rel.el_variants
+             in
+             let result_home = aggregate_alloc ctx rel.el_size in
+             emit ctx
+               (Printf.sprintf "store %s+0, %Ld as i64"
+                  result_home ok_disc);
+             (Reg result_home, Enum_ty rname)
+           end else
+             (Imm "0", Prim Sa_types.Void)
+       | ( "reserve" | "reserve_exact" | "try_reserve"
+         | "try_reserve_exact" ),
+         _ ->
+           err e.espan
+             (if
+                (mname = "try_reserve"
+                 || mname = "try_reserve_exact")
+                && not (Sla_error.is_rattle_compat ())
+              then
+                Printf.sprintf
+                  "Vec.%s is only modelled under \
+                   @rattle_compat in the slabob subset"
+                  mname
+              else
+                Printf.sprintf
+                  "Vec.%s takes exactly one argument" mname)
        | "truncate", [ arg ] ->
            (* slabob P0-C: [v.truncate(n)] drops the tail
               (scalar/aggregate elements alike; dropped
@@ -21796,8 +21932,10 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            err e.espan
              (Printf.sprintf
                 "Vec has no method '%s' in sla unit 8 (the Vec \
-                 method surface is push, len, clone, remove, \
-                 reserve, iter and pop().unwrap())"
+                 method surface is push, len, capacity, \
+                 clone, remove, reserve, reserve_exact, \
+                 try_reserve, try_reserve_exact, iter and \
+                 pop().unwrap())"
                 mname))
   | Some (Slice_ty elem) ->
       (match (mname, args) with
@@ -22755,6 +22893,31 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
       when not (Hashtbl.mem ctx.methods (tname, mname)) ->
         prim_name t
     | _ -> tname
+  in
+  (* slabob r9j: builtin container turbofish
+     ([Vec::<u8>::new()], bob render.rt:5394): the
+     encoded qualifier names the element type, so the
+     plain constructor below lowers at that type even
+     with no expected type (a temporary receiver).  A
+     same-family expected type that disagrees is loud. *)
+  let (tname, expected) =
+    match builtin_turbofish_ty tname with
+    | Some (name, ty)
+      when not (Hashtbl.mem ctx.structs name)
+           && not (Hashtbl.mem ctx.enums name) -> (
+        match expected with
+        | Some
+            (( Vec_ty _ | Box_ty _ | Refcell_ty _ | Rc_ty _ )
+             as et)
+          when et <> ty ->
+            err e.espan
+              (Printf.sprintf
+                 "%s turbofish constructor used where %s was \
+                  expected"
+                 name (ty_name et))
+        | Some _ -> (name, expected)
+        | None -> (name, Some ty))
+    | _ -> (tname, expected)
   in
   match
     if Hashtbl.mem ctx.methods (tname, mname) then None

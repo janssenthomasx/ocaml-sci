@@ -1320,6 +1320,19 @@ and gen_impl_instantiation ctx span name mangled args self_ty =
    enum), and return the mangled instantiation name.  [None]
    for a plain type name. *)
 let assoc_mangled ctx subst span tname =
+  (* slabob r9j: a builtin container turbofish
+     ([Vec::<u8>::new()]) is not a user generic
+     instantiation; [builtin_assoc_ty] below decodes it
+     and the encoded qualifier rides to lowering. *)
+  match builtin_turbofish_ty tname with
+  | Some (name, _)
+    when not (Hashtbl.mem ctx.gstructs name)
+         && not (Hashtbl.mem ctx.genums name)
+         && not (Hashtbl.mem ctx.plain_structs name)
+         && not (Hashtbl.mem ctx.plain_enums name) ->
+      ignore subst;
+      None
+  | _ -> (
   match String.index_opt tname '<' with
   | None -> None
   | Some i ->
@@ -1350,7 +1363,23 @@ let assoc_mangled ctx subst span tname =
       Some
         (if Hashtbl.mem ctx.genums name then
            instantiate_enum ctx span name args
-         else instantiate_struct ctx span name args)
+         else instantiate_struct ctx span name args))
+
+(* slabob r9j: turbofish associated call on a builtin
+   container ([Vec::<u8>::new()], bob render.rt:5394).
+   The encoded qualifier stays in the [Assoc_call] so
+   lowering reads the element type off it; a
+   user-declared type claiming the name keeps the
+   generic instantiation path above. *)
+let builtin_assoc_ty ctx subst span tname =
+  match builtin_turbofish_ty tname with
+  | Some (name, ty)
+    when not (Hashtbl.mem ctx.gstructs name)
+         && not (Hashtbl.mem ctx.genums name)
+         && not (Hashtbl.mem ctx.plain_structs name)
+         && not (Hashtbl.mem ctx.plain_enums name) ->
+      Some (name, resolve_ty ctx subst span ty)
+  | _ -> None
 
 let struct_fields_of ctx name =
   match Hashtbl.find_opt ctx.plain_structs name with
@@ -1907,7 +1936,16 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
        | _ -> None)
   | Method_call (recv, mname, args) ->
       infer_method_ty ctx subst env e recv mname args
-  | Assoc_call (tname, mname, args) ->
+  | Assoc_call (tname, mname, args) -> (
+      (* slabob r9j: [Vec::<u8>::new()] names its element
+         type in the turbofish (bob render.rt:5394). *)
+      match builtin_assoc_ty ctx subst e.espan tname with
+      | Some (_, ty) -> (
+          match mname with
+          | "new" | "with_capacity" | "from_raw" -> Some ty
+          | "into_raw" -> Some (Prim Sa_types.U64)
+          | _ -> None)
+      | None ->
       let tname =
         match assoc_mangled ctx subst e.espan tname with
         | Some mangled -> mangled
@@ -2047,7 +2085,7 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
                               elem ))
                    | None -> None)
               | _ -> None)
-           else None))
+           else None)))
   | Binary (op, a, b) ->
       (match op with
        | Eq | Ne | Lt | Le | Gt | Ge | And | Or -> Some (Prim Sa_types.I1)
@@ -2542,7 +2580,9 @@ and infer_method_ty ctx subst env e recv mname args =
                   "first"; "last"; "clone"; "iter"; "contains";
                   "clear"; "truncate"; "resize"; "extend"; "sort";
                   "remove"; "insert"; "as_slice"; "as_mut_slice";
-                  "as_ptr"; "as_bytes" ]) -> (
+                  "as_ptr"; "as_bytes"; "capacity"; "reserve";
+                  "reserve_exact"; "try_reserve";
+                  "try_reserve_exact" ]) -> (
         match bt_candidate ctx e.espan ty mname None with
         | Some f ->
             let subst_ref = ref [] in
@@ -2855,8 +2895,21 @@ and infer_method_ty ctx subst env e recv mname args =
                  | "push" | "insert" | "truncate" | "clear"
                  | "resize" | "extend" | "extend_from_slice"
                  | "sort" | "sort_by" | "sort_by_key" | "retain"
-                 | "dedup" | "reverse" | "append" ->
+                 | "dedup" | "reverse" | "append" | "reserve"
+                 | "reserve_exact" ->
                      Some (Prim Sa_types.Void)
+                 (* slabob r9j: [try_reserve_exact(n)] (bob
+                    render.rt:5394) really reserves; the
+                    [Result<(), TryReserveError>] error
+                    payload is modelled as a [u64] word
+                    (allocation failure aborts in lowering,
+                    see the warning there). *)
+                 | "try_reserve" | "try_reserve_exact"
+                   when Sla_error.is_rattle_compat () ->
+                     Some
+                       (Enum_ty
+                          (register_res ctx (Prim Sa_types.I64)
+                             (Prim Sa_types.U64)))
                  | "len" | "capacity" -> Some (Prim Sa_types.U64)
                  | "contains" -> Some (Prim Sa_types.I1)
                  | "clone" | "split_off" -> Some (Vec_ty elem)
@@ -4548,7 +4601,9 @@ and resolve_using_ext ctx subst env span recv mname args :
               List.mem mname
                 [ "len"; "push"; "pop"; "insert"; "remove"; "get";
                   "contains"; "contains_key"; "clear"; "clone";
-                  "reserve"; "union"; "keys"; "values";
+                  "reserve"; "reserve_exact"; "try_reserve";
+                  "try_reserve_exact"; "capacity"; "union";
+                  "keys"; "values";
                   "as_bytes"; "bytes"; "as_ptr"; "del";
                   "iter"; "borrow"; "borrow_mut"; "into_raw";
                   "is_some"; "is_none"; "is_ok"; "is_err"; "unwrap";
@@ -5253,6 +5308,33 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
             Some (trait, true)
         | _ -> None
       in
+      (* slabob r9j: builtin container turbofish
+         ([Vec::<u8>::new()], bob render.rt:5394): the
+         encoded qualifier rides to lowering, which reads
+         the element type off it; the constructor argument
+         rewrites against that element type. *)
+      match builtin_assoc_ty ctx subst e.espan tname with
+      | Some (_, ty) ->
+          let elem =
+            match ty with
+            | Vec_ty t | Box_ty t | Refcell_ty t | Rc_ty (_, t) ->
+                Some t
+            | _ -> None
+          in
+          let args' =
+            match (mname, args) with
+            | "new", [ v ] when elem <> None ->
+                [ rewrite_expr ctx subst env ~expected:elem v ]
+            | "with_capacity", [ v ] ->
+                [ rewrite_expr ctx subst env
+                    ~expected:(Some (Prim Sa_types.U64)) v ]
+            | _ ->
+                List.map
+                  (rewrite_expr ctx subst env ~expected:None)
+                  args
+          in
+          mk (Assoc_call (tname, mname, args'))
+      | None -> (
       match (tname, mname, args) with
       | ( ("Cell" | "RefCell" | "Box" | "Rc" | "Arc"),
           "new",
@@ -5556,7 +5638,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
         | _ ->
             List.map (rewrite_expr ctx subst env ~expected:None) args
       in
-      mk (Assoc_call (tname, mname, args'))))
+      mk (Assoc_call (tname, mname, args')))))
   | Field (base, fname) ->
       mk (Field (rewrite_expr ctx subst env ~expected:None base, fname))
   | Index (target, idx) ->
@@ -6676,7 +6758,9 @@ and bt_dispatch ctx subst env (e : expr) recv mname args trait_filter =
                 "first"; "last"; "clone"; "iter"; "contains";
                 "clear"; "truncate"; "resize"; "extend"; "sort";
                 "remove"; "insert"; "as_slice"; "as_mut_slice";
-                "as_ptr"; "as_bytes" ]) -> (
+                "as_ptr"; "as_bytes"; "capacity"; "reserve";
+                  "reserve_exact"; "try_reserve";
+                  "try_reserve_exact" ]) -> (
       match bt_candidate ctx e.espan recv_ty mname trait_filter with
       | Some f ->
           let self_arg = bt_self_arg e.espan f recv recv_ty in
@@ -7324,6 +7408,17 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
                        (register_res ctx (Prim Sa_types.U64)
                           (Prim Sa_types.U64));
                      [ rewrite_expr ctx subst env ~expected:None a ]
+                 | ("try_reserve" | "try_reserve_exact"), [ a ]
+                   when Sla_error.is_rattle_compat () ->
+                     (* slabob r9j: register the
+                        [Result<(), TryReserveError>] shape
+                        (error payload a [u64] word) so
+                        lowering can build the [Ok] value. *)
+                     ignore
+                       (register_res ctx (Prim Sa_types.I64)
+                          (Prim Sa_types.U64));
+                     [ rewrite_expr ctx subst env
+                         ~expected:(Some (Prim Sa_types.U64)) a ]
                  | _ ->
                      List.map
                        (rewrite_expr ctx subst env ~expected:None)

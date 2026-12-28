@@ -11605,7 +11605,63 @@ let test_slabob_rattle () =
   expect_sla_error "slabob r9e plain sla cast grouping kept"
     "fn main() -> i32 { \
        let m: u32 = !true as u32; return m as i32; }"
-    "i1"
+    "i1";
+  (* slabob r9j: builtin container turbofish assoc call
+     ([Vec::<u8>::new()], bob render.rt:5394) names its
+     element type in the encoded qualifier, and
+     [try_reserve_exact] on the temporary really reserves
+     (bounded to a 32MiB buffer: at the 8-byte slot
+     stride bob's [1 << 26] [u8] reservation would exceed
+     the SA heap arena) and yields [Ok(())].  The exact
+     forms grow to exactly len+additional below the
+     bound, [capacity()] reports the honest buffer, and
+     pushes grow on demand past a capped reservation. *)
+  expect_run "slabob r9j turbofish try_reserve_exact exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let _ = Vec::<u8>::new().try_reserve_exact(1 << 26); \
+       let mut v = Vec::<i32>::new(); \
+       v.push(40); v.push(2); \
+       let mut w: Vec<u8> = Vec::new(); \
+       w.reserve_exact(10); \
+       if w.capacity() != 10 { return 1; } \
+       let r = w.try_reserve_exact(20); \
+       if r.is_err() { return 2; } \
+       if w.capacity() != 20 { return 3; } \
+       w.push(7); \
+       if w[0] != 7 { return 4; } \
+       let b = Box::<i32>::new(41); \
+       let mut big: Vec<u8> = Vec::new(); \
+       let r2 = big.try_reserve_exact(1 << 26); \
+       if r2.is_err() { return 5; } \
+       if big.capacity() != 4194304 { return 6; } \
+       big.push(9); \
+       if big[0] != 9 { return 7; } \
+       return v[0] + v[1] + *b - 41; }"
+    42;
+  check "slabob r9j try_reserve_exact warn"
+    (has_warn
+       "@rattle_compat; fn main() -> i32 { \
+          let _ = Vec::<u8>::new().try_reserve_exact(4); \
+          return 0; }"
+       "bounded to a 32MiB buffer");
+  (* A turbofish element type disagreeing with the
+     annotated binding stays loud, an unknown turbofish
+     member stays loud, and plain SLA keeps
+     [try_reserve_exact] outside its Vec surface. *)
+  expect_sla_error "slabob r9j turbofish mismatch loud"
+    "@rattle_compat; fn main() -> i32 { \
+       let v: Vec<i32> = Vec::<u8>::new(); \
+       return v.len() as i32; }"
+    "turbofish";
+  expect_sla_error "slabob r9j turbofish unknown member loud"
+    "@rattle_compat; fn main() -> i32 { \
+       let v = Vec::<u8>::bogus(); return 0; }"
+    "no associated function 'bogus'";
+  expect_sla_error "slabob r9j plain try_reserve_exact loud"
+    "fn main() -> i32 { \
+       let mut v: Vec<u8> = Vec::new(); \
+       let _ = v.try_reserve_exact(4); return 0; }"
+    "try_reserve_exact"
 
 
 
