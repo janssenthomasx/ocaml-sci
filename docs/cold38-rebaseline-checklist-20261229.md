@@ -274,3 +274,70 @@ bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；AO-AV 忽略；
   唯一拦路仍是内存门；达 4GB 照清单 0→5 开建。
   bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
   本节 docs-only，epoch 不升。
+
+## 04:35 第四批 38c getenv 全清单只读预检（2026-12-29 04:35 CST，muse104812，未构建）
+
+- 远端现核：xiaomao-sla=fa651f4c（epoch70，上一节
+  docs-only checkpoint，本地同树 5bf0b4f5）、
+  bear-ocaml-asm=893034d 未动。MemAvailable 本轮约
+  444MB << 4GB 门：不本地构建、不跑编译器，只读预检。
+- getenv 直读面逐名钉盘（emit_asm/inline_asm/bin/main
+  三文件 `getenv(_opt) "NAME"` 现核）：emit_asm 45 处
+  40 名、inline_asm 8 处 8 名、bin/main 15 处 12 名，
+  去重共 58 名（与 03:00 节计数一致，本批补全名单）：
+  OCAMLRUNPARAM、SA_ALLOC_DIE、SA_ALLOC_OUTLINE、
+  SA_ALLOC_ST_CENSUS、SA_ALLOC_ST_INLINE、
+  SA_BATCH_SNAPSHOT_MB、SA_BOOL_TAG、SA_CLEAR_OUTLINE、
+  SA_COMDAT_ALL_SLA、SA_COMDAT_HELPERS、SA_CONST_COMDAT、
+  SA_CS_PRESERVE、SA_DCE、SA_DCE_STATS、SA_EXN_CHECK、
+  SA_FUNCTION_SECTIONS、SA_HEAP_MB、SA_IMM32_MOV、
+  SA_INDEX_FUSION、SA_INLINE_DEPTH2、SA_INLINE_EXPORTED、
+  SA_INLINE_FALLIBLE、SA_INLINE_INDIRECT、
+  SA_INLINE_MULTI_CALL、SA_INLINE_SINGLE_CALL、
+  SA_INLINE_SLA_COPY、SA_MEM2REG、SA_MEMCPY_CALL、
+  SA_MOVE_ELIDE、SA_MOVE_ELIDE_DEBUG、SA_MOVE_ELIDE_DLOCAL、
+  SA_MOVE_ELIDE_FW、SA_MOVE_ELIDE_ZFILL、
+  SA_NO_ALLOC_INLINE、SA_NO_ALLOC_ST_INLINE、
+  SA_NO_COMDAT_HELPERS、SA_NO_FLUSH_ELIDE、SA_NO_INLINE、
+  SA_NO_MODIFY_INLINE、SA_NO_REGALLOC、SA_OBJ_STATS、
+  SA_PANIC_STUB、SA_PIN_CENSUS、SA_PROFILE、SA_REGALLOC、
+  SA_RET_VOID、SA_SLOT_SHARE、SA_STRIP_DENSITY、
+  SA_TICK_DEC_MEM、SA_WASM_EXN、SA_WASM_STAGE、
+  SA_WORD_COPY、SA_ZERO_ELIDE、SLA_DEFCACHE、
+  SLA_EXPECT_EPOCH、SLA_EXPECT_VERSION、
+  SLA_FRAMED_BACKEND、SLA_GC_MINOR_WORDS。
+  SA_PROFILE 三文件共读，其余跨文件重名仅此一例。
+- default-on 形态现核：SA_MEM2REG（emit_asm:2368
+  `<> Some "0"`，模块级 let 只读一次）、SA_INDEX_FUSION
+  （:4050 同形态且受 mem2reg_on 门控）——38c 上提若把
+  这两名改成启动期快照，语义须保持「未设=开、=0 关、
+  其他值=开」，不得改成 =1 才开。三档门变量均为
+  opt-in `= Some "1"`：SA_NO_REGALLOC :3324、
+  SA_SLOT_SHARE :3576（另 bin/main:3661 strip 密度
+  bundle 主动 setenv 注入）、SA_COMDAT_HELPERS :145036。
+- cache-key 面与 38c 的交叉（本批新核）：bin/main
+  :786-843 显式 cache-key 名单共 65 名，其中 31 名不在
+  上面 58 名直读清单内（SA_ABS32_K、SA_CS_FRAME、
+  SA_CS_MIN_GAIN、SA_CS_PROMOTE、SA_DEAD、SA_DTLS_DEBUG、
+  SA_EPI_STUB、SA_FRAME_SHRINK、SA_FRAME_SORT、
+  SA_IMM32_ZX、SA_INLINE_MAX_ADDED/BODY/INNER_CALLS、
+  SA_MAX_SOURCE_BYTES、SA_NARROW、SA_NOFRAME、
+  SA_NO_CONSTPROP、SA_NO_REL8、SA_PATH、SA_PEEP、
+  SA_PRO_STUB、SA_PUSH_IMM、SA_REGALLOC_PROMOTE、
+  SA_REGALLOC_XZ、SA_REMAT、SA_RETARGET_FAR、
+  SA_RSP_FRAME、SA_STD_PATH、SA_XCHG、SA_XMM15_ZERO、
+  SA_ZERO_PAIR，读取点在其他 lib 文件）；58 名中 24 名
+  不在显式名单内（含 SA_MEM2REG/SA_INDEX_FUSION/
+  SA_COMDAT_HELPERS/SA_DCE 等），但 bin/main:750 起
+  sa_env_tag 兜底把环境里全部 SA_*（除 SA_PATH/
+  SA_STD_PATH）逐名带值进 cache key，故 SA_* 直读名
+  无一漏 key；SLA_* 五名与 OCAMLRUNPARAM 不进 sa_env_tag，
+  靠各自路径（defcache/epoch 校验/GC）区分，38c 上提
+  不得把它们并入 SA_* 快照表。结论：38c 上提清单 =
+  58 直读名 + 31 cache-only 名的读取点复核，编辑前
+  须逐名确认读取文件，旧 15var 表继续作废。
+- 结论：38c 变量面已逐名钉盘（58+31、default-on 两名
+  形态、三档 opt-in、cache 兜底覆盖），唯一拦路仍是
+  内存门；达 4GB 照清单 0→5 开建，38c 刀按本节名单。
+  bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
+  本节 docs-only，epoch 不升。
