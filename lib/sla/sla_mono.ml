@@ -363,6 +363,7 @@ let slabob_prim_method_ret ctx (t : Sa_types.prim_type) mname :
               | _ -> Sa_types.I64))
     | "abs" | "signum" when slabob_is_signed_prim t ->
         Some (Prim t)
+    | "is_ascii_digit" -> Some (Prim Sa_types.I1)
     | _ -> None
   else if t = Sa_types.F64 then
     match mname with
@@ -381,6 +382,7 @@ let slabob_prim_method_args (t : Sa_types.prim_type) mname :
       Some [ Prim Sa_types.U32 ]
   | "clamp" -> Some [ Prim t; Prim t ]
   | "wrapping_neg" | "unsigned_abs" | "abs" | "signum"
+  | "is_ascii_digit"
   | "cast_unsigned" | "cast_signed"
   | "is_nan" | "is_finite" | "is_infinite" -> Some []
   | "checked_add" | "checked_sub" | "checked_mul"
@@ -1343,6 +1345,22 @@ let struct_fields_of ctx name =
        | Some sd -> Some sd.sfields
        | None -> None)
 
+(* slabob r9c2: [as_flattened] element shape -- a fixed
+   array element, or the generated numeric-field struct an
+   array element becomes in element position
+   ([__SlaArr3_u32] for [Vec<[u32; 3]>], bob csg.rt
+   [ts.as_flattened()]); homogeneous fields only. *)
+let flatten_inner_ty ctx elem =
+  match elem with
+  | Array_ty (inner, _) -> Some inner
+  | Struct_ty name -> (
+      match struct_fields_of ctx name with
+      | Some ((_, t) :: rest)
+        when List.for_all (fun (_, ft) -> ft = t) rest ->
+          Some t
+      | _ -> None)
+  | _ -> None
+
 let enum_variants_of ctx name =
   match Hashtbl.find_opt ctx.plain_enums name with
   | Some ed -> Some ed.evariants
@@ -1718,6 +1736,29 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
                           ( List.map (fun (p : param) -> p.pty) f.params,
                             f.ret_ty ))
                  | None -> None))))
+  | Call ("__sla_range", [ lo; hi ]) ->
+      (* slabob r9b: a range value is an iterator over its
+         bounds' integer type ([usize] by default), so
+         [(0..n).any(...)] registers like any iterator
+         terminal (pair/Option instantiations included). *)
+      let int_ty x =
+        match infer_ty ctx subst env x with
+        | Some (Prim t)
+          when t = Sa_types.I8 || t = Sa_types.I16
+               || t = Sa_types.I32 || t = Sa_types.I64
+               || t = Sa_types.U8 || t = Sa_types.U16
+               || t = Sa_types.U32 || t = Sa_types.U64 ->
+            Some (Prim t)
+        | _ -> None
+      in
+      Some
+        (Iter_ty
+           (match int_ty hi with
+            | Some t -> t
+            | None -> (
+                match int_ty lo with
+                | Some t -> t
+                | None -> Prim Sa_types.U64)))
   | Call ("str_eq", _) -> Some (Prim Sa_types.I1)
   | Call (("println" | "print" | "eprintln" | "eprint"), _) ->
       Some (Prim Sa_types.Void)
@@ -2631,6 +2672,8 @@ and infer_method_ty ctx subst env e recv mname args =
                      (register_opt ctx (Mut_ref_ty payload)))
             | "filter" when Sla_error.is_rattle_compat () ->
                 Some ty
+            | "is_some_and" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.I1)
             | "take" when Sla_error.is_rattle_compat () ->
                 Some ty
             | "cloned"
@@ -2788,7 +2831,32 @@ and infer_method_ty ctx subst env e recv mname args =
                      Some
                        (Enum_ty
                           (register_opt ctx (Mut_ref_ty elem)))
-                 | "iter" | "iter_mut" -> Some (Iter_ty elem)
+                 | "iter" | "iter_mut" | "into_iter" ->
+                     Some (Iter_ty elem)
+                 | "count" -> Some (Prim Sa_types.U64)
+                 | "any" | "all" -> Some (Prim Sa_types.I1)
+                 | "position" ->
+                     Some
+                       (Enum_ty
+                          (register_opt ctx (Prim Sa_types.U64)))
+                 (* slabob r9c2 std small surface *)
+                 | "binary_search" when Sla_error.is_rattle_compat () ->
+                     Some
+                       (Enum_ty
+                          (register_res ctx (Prim Sa_types.U64)
+                             (Prim Sa_types.U64)))
+                 | "starts_with" when Sla_error.is_rattle_compat () ->
+                     Some (Prim Sa_types.I1)
+                 | "to_vec" | "collect"
+                   when Sla_error.is_rattle_compat () ->
+                     Some (Vec_ty elem)
+                 | "copy_from_slice"
+                   when Sla_error.is_rattle_compat () ->
+                     Some (Prim Sa_types.Void)
+                 | "as_flattened" when Sla_error.is_rattle_compat () -> (
+                     match flatten_inner_ty ctx elem with
+                     | Some inner -> Some (Slice_ty inner)
+                     | None -> None)
                  | _ -> None)
             | Iter_ty elem ->
                 (match mname with
@@ -2811,7 +2879,7 @@ and infer_method_ty ctx subst env e recv mname args =
                          | _ -> Some (Iter_ty elem))
                      | _ -> Some (Iter_ty elem))
                  | "rev" | "skip" | "take" | "filter" | "chain"
-                 | "cloned" | "copied" ->
+                 | "step_by" | "cloned" | "copied" ->
                      Some (Iter_ty elem)
                  | "count" -> Some (Prim Sa_types.U64)
                  | "any" | "all" -> Some (Prim Sa_types.I1)
@@ -2859,7 +2927,25 @@ and infer_method_ty ctx subst env e recv mname args =
                        mname args)
             | Array_ty (elem, _) ->
                 (match mname with
-                 | "iter" -> Some (Iter_ty elem)
+                 | "iter" | "iter_mut" | "into_iter" ->
+                     Some (Iter_ty elem)
+                 | "len" -> Some (Prim Sa_types.U64)
+                 | "binary_search" when Sla_error.is_rattle_compat () ->
+                     Some
+                       (Enum_ty
+                          (register_res ctx (Prim Sa_types.U64)
+                             (Prim Sa_types.U64)))
+                 | "starts_with" when Sla_error.is_rattle_compat () ->
+                     Some (Prim Sa_types.I1)
+                 | "to_vec" when Sla_error.is_rattle_compat () ->
+                     Some (Vec_ty elem)
+                 | "copy_from_slice"
+                   when Sla_error.is_rattle_compat () ->
+                     Some (Prim Sa_types.Void)
+                 | "as_flattened" when Sla_error.is_rattle_compat () -> (
+                     match flatten_inner_ty ctx elem with
+                     | Some inner -> Some (Slice_ty inner)
+                     | None -> None)
                  | _ -> None)
             | Slice_ty elem ->
                 (match mname with
@@ -2876,6 +2962,24 @@ and infer_method_ty ctx subst env e recv mname args =
                  | "first" | "last" ->
                      Some (Enum_ty (register_opt ctx (Ref_ty elem)))
                  | "clone" -> Some (Slice_ty elem)
+                 | "iter" | "iter_mut" | "into_iter" ->
+                     Some (Iter_ty elem)
+                 | "binary_search" when Sla_error.is_rattle_compat () ->
+                     Some
+                       (Enum_ty
+                          (register_res ctx (Prim Sa_types.U64)
+                             (Prim Sa_types.U64)))
+                 | "starts_with" when Sla_error.is_rattle_compat () ->
+                     Some (Prim Sa_types.I1)
+                 | "to_vec" when Sla_error.is_rattle_compat () ->
+                     Some (Vec_ty elem)
+                 | "copy_from_slice"
+                   when Sla_error.is_rattle_compat () ->
+                     Some (Prim Sa_types.Void)
+                 | "as_flattened" when Sla_error.is_rattle_compat () -> (
+                     match flatten_inner_ty ctx elem with
+                     | Some inner -> Some (Slice_ty inner)
+                     | None -> None)
                  | _ -> None)
             | Prim (Sa_types.F64 | Sa_types.F32 as ft) ->
                 (match mname with
@@ -2901,6 +3005,10 @@ and infer_method_ty ctx subst env e recv mname args =
                  | "as_bytes" -> Some (Slice_ty (Prim Sa_types.U8))
                  | "bytes" -> Some (Iter_ty (Prim Sa_types.U8))
                  | "as_str" -> Some (Prim Sa_types.Ptr)
+                 | "starts_with" when Sla_error.is_rattle_compat () ->
+                     Some (Prim Sa_types.I1)
+                 | "into_bytes" when Sla_error.is_rattle_compat () ->
+                     Some (Vec_ty (Prim Sa_types.U8))
                  | "chars" -> Some (Iter_ty (Prim Sa_types.U32))
                  | "get" -> (
                      match args with
@@ -4171,11 +4279,24 @@ and instantiate_gmethod ?(expected : ty option) ctx subst env
            binds return-only parameters only through a
            composite return type ([-> Vec<T>]); a bare
            [-> T] stays the recorded loud blocker below,
-           not silently the caller's expected type. *)
+           not silently the caller's expected type.
+           slabob r9: a bare [-> T] whose [T] also appears
+           in a parameter ([fail<T>(&self, e, x: T) -> T],
+           lang.rt) is not return-only: the argument is
+           present but may not infer alone ([Vec::new()]
+           element unknown), so the expected type (match
+           sibling arm / annotated binding / function
+           return) binds [T], as in Rust.  A [T] absent
+           from every parameter stays loud. *)
         (match (expected, template.ret_ty) with
-         | Some ety, ret when (match ret with
-                               | Ty_var _ -> false
-                               | _ -> true) ->
+         | Some ety, ret
+           when (match ret with
+                 | Ty_var tp ->
+                     List.exists
+                       (fun (p : param) ->
+                          List.mem tp (ty_var_names p.pty))
+                       template.params
+                 | _ -> true) ->
              (try
                 unify ctx e.espan mname subst_ref ret ety e
               with _ -> ())
@@ -6865,6 +6986,10 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
                when Sla_error.is_rattle_compat () ->
                  [ rewrite_opt_closure ctx subst env e c payload
                      `Filter ]
+             | "is_some_and", [ c ]
+               when Sla_error.is_rattle_compat () ->
+                 [ rewrite_opt_closure ctx subst env e c payload
+                     `Is_some_and ]
              | "ok_or_else", [ c ]
                when Sla_error.is_rattle_compat () ->
                  [ rewrite_opt_closure ctx subst env e c payload
@@ -6937,6 +7062,17 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
                      [ rewrite_expr ctx subst env ~expected:None i;
                        rewrite_expr ctx subst env
                          ~expected:(Some elem) a ]
+                 | "retain", [ c ]
+                   when Sla_error.is_rattle_compat () ->
+                     (* [retain(|x| ...)] binds [x: &elem] *)
+                     [ rewrite_opt_closure ctx subst env e c
+                         (Ref_ty elem) `Retain ]
+                 | "binary_search", [ a ]
+                   when Sla_error.is_rattle_compat () ->
+                     ignore
+                       (register_res ctx (Prim Sa_types.U64)
+                          (Prim Sa_types.U64));
+                     [ rewrite_expr ctx subst env ~expected:None a ]
                  | _ ->
                      List.map
                        (rewrite_expr ctx subst env ~expected:None)
@@ -7203,7 +7339,7 @@ and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
       let env' =
         match (kind, params') with
         | (`Unwrap_or_else | `Ok_or_else), [] -> env
-        | (`Map | `And_then | `Filter), [ p ] ->
+        | (`Map | `And_then | `Filter | `Is_some_and | `Retain), [ p ] ->
             (p.cpname, payload) :: env
         | (`Unwrap_or_else | `Ok_or_else), _ ->
             err e.espan
@@ -7217,7 +7353,8 @@ and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
       let expected =
         match kind with
         | `Unwrap_or_else -> Some payload
-        | `Filter -> Some (Prim Sa_types.I1)
+        | `Filter | `Is_some_and | `Retain ->
+            Some (Prim Sa_types.I1)
         | `Ok_or_else -> (
             match infer_ty ctx subst env' body with
             | Some err_ty ->

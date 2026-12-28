@@ -10115,6 +10115,35 @@ let test_slabob_rattle () =
      fn main() -> i32 { let p = P { bad: 42 }; \
        return p.make(); }"
     "cannot infer type argument 'T' for generic method";
+  (* slabob r9: [fail<T>(&self, e, x: T) -> T] with an
+     argument that does not infer alone ([Vec::new()]):
+     [T] binds from the expected type (match sibling arm
+     / annotated binding), as in Rust; without an
+     expected type it stays loud. *)
+  expect_run "slabob generic method fail vecnew expected exit42"
+    "@rattle_compat; \
+     struct P { bad: i64 } \
+     impl P { fn fail<T>(&self, e: i64, x: T) -> T { \
+       return x; } } \
+     fn pick(p: &P, o: Option<Vec<i64>>) -> Vec<i64> { \
+       match o { Some(l) => l, \
+         None => p.fail(1, Vec::new()) } } \
+     fn main() -> i32 { let p = P { bad: 0 }; \
+       let mut v: Vec<i64> = Vec::new(); v.push(42); \
+       let a = pick(&p, Some(v)); \
+       let b = pick(&p, None); \
+       let mut c: Vec<i64> = p.fail(2, Vec::new()); \
+       c.push(0); \
+       return (a[0] + b.len() as i64 + c[0]) as i32; }"
+    42;
+  expect_sla_error "slabob generic method fail vecnew noexpected loud"
+    "@rattle_compat; \
+     struct P { bad: i64 } \
+     impl P { fn fail<T>(&self, e: i64, x: T) -> T { \
+       return x; } } \
+     fn main() -> i32 { let p = P { bad: 0 }; \
+       let v = p.fail(1, Vec::new()); return 0; }"
+    "cannot infer type argument 'T' for generic method";
   (* slabob R6: u128 is the pair struct now, not a loud
      undeclared type (see the const-eval cases below) *)
   expect_run "slabob u128 param pair struct exit42"
@@ -11034,6 +11063,182 @@ let test_slabob_rattle () =
        let mut v: Vec<(usize, i32, i32)> = Vec::new(); \
        v.put((true, 1, 2)); return 0; }"
     "argument to generic function";
+  (* slabob r9c2 std small surface (bob shapes noted per
+     case; r9-next-walls.md conclusions 3-5). *)
+  expect_run "slabob r9c2 option is_some_and cloned exit42"
+    "@rattle_compat; use std::sync::Arc; \
+     struct P { x: i32, y: i32 } \
+     fn main() -> i32 { \
+       let mut v: Vec<P> = Vec::new(); \
+       v.push(P { x: 30, y: 12 }); \
+       let a = v.get(0).is_some_and(|p| p.x > 15); \
+       let b = v.get(9).is_some_and(|p| p.x > 15); \
+       let o: Option<i32> = Some(7); \
+       let c = o.is_some_and(|x| x == 7); \
+       let cloned = v.get(0).cloned(); \
+       let none = v.get(5).cloned(); \
+       let mut w: Vec<Arc<P>> = Vec::new(); \
+       w.push(Arc::new(P { x: 42, y: 0 })); \
+       let q = w.get(0).cloned(); \
+       return if a && !b && c && none.is_none() \
+         && q.unwrap().x == 42 \
+         { cloned.unwrap().x + cloned.unwrap().y } \
+         else { 1 }; }"
+    42;
+  expect_run "slabob r9c2 vec retain closure exit42"
+    "@rattle_compat; struct F { tag: i32 } \
+     fn is(a: &str, b: &str) -> bool { \
+       return a.len() == b.len() && a.starts_with(b); } \
+     fn main() -> i32 { \
+       let keep = 2; \
+       let mut v: Vec<i32> = Vec::new(); \
+       v.push(1); v.push(2); v.push(3); v.push(4); \
+       v.retain(|x| *x > keep); \
+       let mut fs: Vec<F> = Vec::new(); \
+       fs.push(F { tag: 1 }); fs.push(F { tag: 9 }); \
+       fs.retain(|f| f.tag > 5); \
+       let mut used: Vec<String> = Vec::new(); \
+       used.push(String::from(\"keep\")); \
+       used.push(String::from(\"drop\")); \
+       let name = \"drop\"; \
+       used.retain(|u| !is(u, name)); \
+       return if v.len() == 2 && v[0] == 3 && v[1] == 4 \
+         && fs.len() == 1 && fs[0].tag == 9 \
+         && used.len() == 1 { 42 } else { 1 }; }"
+    42;
+  expect_run "slabob r9c2 map collect exit42"
+    "@rattle_compat; \
+     fn take(v: &Vec<i32>) -> i32 { return v[0] + v[1]; } \
+     fn main() -> i32 { \
+       let mut v: Vec<(i32, i32)> = Vec::new(); \
+       v.push((1, 20)); v.push((2, 22)); \
+       let w: Vec<i32> = v.iter().map(|p| p.1).collect(); \
+       let it: Vec<i32> = w.iter().collect(); \
+       return if it.len() == 2 { take(&w) } else { 1 }; }"
+    42;
+  expect_sla_error "slabob r9c2 collect on named vec rejected"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut v: Vec<i32> = Vec::new(); v.push(1); \
+       let w = v.collect(); return w[0]; }"
+    "collect on a Vec receiver is only modelled";
+  expect_run "slabob r9c2 instant elapsed as_secs_f64 exit42"
+    "@rattle_compat; use std::time::Instant; \
+     fn main() -> i32 { \
+       let t = Instant::now(); \
+       let s = t.elapsed().as_secs_f64(); \
+       let t2 = std::time::Instant::now(); \
+       return if s >= 0.0 && s < 60.0 \
+         && t2.elapsed().as_secs_f64() >= 0.0 \
+         { 42 } else { 1 }; }"
+    42;
+  expect_run "slabob r9c2 chunks for head exit42"
+    "@rattle_compat; struct V { x: i32 } \
+     fn main() -> i32 { \
+       let mut v: Vec<u8> = Vec::new(); \
+       let mut i = 0; \
+       while i < 7 { v.push(i as u8); i = i + 1; } \
+       let mut total = 0; let mut n = 0; \
+       for ch in v.chunks(3) { \
+         total = total + ch.len() as i32 + ch[0] as i32; \
+         n = n + 1; } \
+       let mut vs: Vec<V> = Vec::new(); \
+       vs.push(V { x: 1 }); vs.push(V { x: 2 }); \
+       vs.push(V { x: 4 }); \
+       for c in vs.chunks(2) { total = total + c[0].x; } \
+       let empty: Vec<u8> = Vec::new(); \
+       for c in empty.chunks(4) { n = n + 100; } \
+       return if n == 3 && total == 16 + 1 + 4 \
+         { 42 } else { total }; }"
+    42;
+  expect_run "slabob r9c2 copy_from_slice exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut a = [0u8; 4]; \
+       if let Some(to) = a.get_mut(0..4) { \
+         to.copy_from_slice(&[10u8, 20u8, 30u8, 40u8]); }; \
+       let mut c = [0f32; 2]; \
+       c.copy_from_slice(&[1.5f32, 2.5f32]); \
+       let mut d = [0u8; 32]; \
+       let src = [7u8; 32]; \
+       if let Some(b) = src.get(0..32) { \
+         d.copy_from_slice(b); }; \
+       return if a[0] == 10 && a[3] == 40 && c[1] == 2.5 \
+         && d[31] == 7 { 42 } else { 1 }; }"
+    42;
+  expect_panic "slabob r9c2 copy_from_slice len mismatch panics"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut a = [0u8; 3]; \
+       a.copy_from_slice(&[1u8, 2u8]); return 42; }"
+    32;
+  expect_run "slabob r9c2 binary_search exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut v: Vec<u64> = Vec::new(); \
+       v.push(3); v.push(9); v.push(27); \
+       let k: u64 = 9; let k10: u64 = 10; \
+       let mut score = 0; \
+       match v.binary_search(&k) { \
+         Ok(i) => { score = score + i as i32; }, \
+         Err(_) => { score = score + 100; } }; \
+       match v.binary_search(&k10) { \
+         Ok(_) => { score = score + 100; }, \
+         Err(i) => { score = score + i as i32 * 10; } }; \
+       let a = [3i32, 9i32, 27i32]; \
+       let ka = 10; \
+       match a.binary_search(&ka) { \
+         Ok(_) => { score = score + 100; }, \
+         Err(i) => { score = score + i as i32; } }; \
+       return if v.binary_search(&k).is_ok() \
+         && v.binary_search(&k10).is_err() && score == 23 \
+         { 42 } else { score }; }"
+    42;
+  expect_run "slabob r9c2 into_bytes to_vec starts_with exit42"
+    "@rattle_compat; \
+     fn kind(w: &str) -> bool { \
+       return w.starts_with(\"walk\"); } \
+     fn main() -> i32 { \
+       let s = String::from(\"hi!\"); \
+       let b = s.into_bytes(); \
+       let mut v: Vec<i32> = Vec::new(); \
+       v.push(5); v.push(37); v.push(9); \
+       let w = v.get(1..).unwrap_or(&[]).to_vec(); \
+       let mut total = 0; \
+       for c in v.chunks(2) { \
+         let t = c.to_vec(); \
+         total = total + t.len() as i32; } \
+       let mut d: Vec<u8> = Vec::new(); \
+       d.push(137); d.push(80); d.push(78); d.push(71); \
+       return if b.len() == 3 && b[0] == 104 && b[2] == 33 \
+         && w.len() == 2 && w[0] + w[1] == 46 && total == 3 \
+         && kind(\"walking\") && !kind(\"run\") \
+         && d.starts_with(b\"\\x89PNG\") \
+         && !d.starts_with(b\"solid\") { 42 } else { 1 }; }"
+    42;
+  expect_run "slabob r9c2 as_flattened exit42"
+    "@rattle_compat; \
+     fn total(v: &[u32]) -> i32 { \
+       let mut s = 0; \
+       for k in v { s = s + *k as i32; } return s; } \
+     fn main() -> i32 { \
+       let mut ts: Vec<[u32; 3]> = Vec::new(); \
+       ts.push([10, 20, 12]); ts.push([1, 2, 3]); \
+       let f = ts.as_flattened(); \
+       return if f.len() == 6 && f[4] == 2 \
+         && total(ts.as_flattened()) == 48 \
+         { 42 } else { total(f) }; }"
+    42;
+  expect_run "slabob r9c2 is_ascii_digit exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let name = \"abc123\"; \
+       let b = name.as_bytes(); \
+       let mut n = 0; let mut i = 0; \
+       while i < b.len() { \
+         if b[i].is_ascii_digit() { n = n + 1; }; \
+         i = i + 1; } \
+       let d: u8 = 53; let e: u8 = 65; \
+       let first = b.get(3).filter(|x| x.is_ascii_digit()); \
+       return if n == 3 && d.is_ascii_digit() \
+         && !e.is_ascii_digit() && first.is_some() \
+         { 42 } else { n }; }"
+    42;
   let warns_of src =
     ignore (Sla_frontend.compile_to_sa src);
     List.map snd (Sla_error.warnings ())
@@ -11091,7 +11296,104 @@ let test_slabob_rattle () =
           "@rattle_compat; use std::simd::f64x4; \
            fn main() -> i32 { let v = f64x4::splat(1.0); \
              return v.to_array()[0] as i32; }"
-          "scalar fallback")
+          "scalar fallback");
+  (* slabob r9b: iterator any/all/position terminals,
+     range receivers, enumerate/zip follow-ons, and for-head
+     adaptor combinations.  Expected values are the Rattle
+     oracle's (short-circuit counts, position index in
+     iteration order, empty any=false / all=true). *)
+  expect_run "slabob r9b iter any all position exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut v: Vec<i32> = Vec::new(); \
+       v.push(1); v.push(2); v.push(3); \
+       let mut calls = 0; \
+       if !v.iter().any(|x| { calls = calls + 1; *x == 2 }) \
+         { return 1; } \
+       if calls != 2 { return 2; } \
+       calls = 0; \
+       if v.iter().all(|x| { calls = calls + 1; *x < 2 }) \
+         { return 3; } \
+       if calls != 2 { return 4; } \
+       if v.iter().position(|x| *x == 3).unwrap_or(9) != 2 \
+         { return 5; } \
+       if v.iter().position(|x| *x == 9).is_some() { return 6; } \
+       if v.iter().skip(1).position(|x| *x == 3).unwrap_or(9) != 1 \
+         { return 7; } \
+       if v.iter().skip(9).any(|x| *x > 0) { return 8; } \
+       if !v.iter().skip(9).all(|x| *x > 0) { return 9; } \
+       return 42; }"
+    42;
+  expect_run "slabob r9b range any all fold filter count exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       if !(0..3).any(|k| k == 2) { return 1; } \
+       if !(0..3).all(|k| k < 3) { return 2; } \
+       if (0..4).fold(0, |a, k| a + k) != 6 { return 3; } \
+       if (0..5).filter(|k| *k % 2 == 0).count() != 3 \
+         { return 4; } \
+       if (2..2).any(|k| k == 2) { return 5; } \
+       return 42; }"
+    42;
+  expect_run "slabob r9b enumerate zip any all exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut v: Vec<i32> = Vec::new(); \
+       v.push(5); v.push(6); v.push(7); \
+       let mut w: Vec<i32> = Vec::new(); \
+       w.push(5); w.push(6); \
+       if !v.iter().enumerate().any(|(i, x)| i == 1 && *x == 6) \
+         { return 1; } \
+       if !v.iter().zip(w.iter()).all(|(a, b)| *a == *b) \
+         { return 2; } \
+       if v.iter().zip(w.iter()).position(|(a, b)| *a != *b) \
+            .is_some() { return 3; } \
+       return 42; }"
+    42;
+  expect_run "slabob r9b for adaptor combos exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut v: Vec<i32> = Vec::new(); \
+       v.push(1); v.push(2); v.push(3); \
+       let mut w: Vec<i32> = Vec::new(); \
+       w.push(10); w.push(20); \
+       for x in v.iter_mut().skip(1) { *x = *x + 10; } \
+       let mut s = 0; \
+       for x in v.iter() { s = s + *x; } \
+       if s != 26 { return 1; } \
+       let mut t = 0; \
+       for x in v.iter().chain(w.iter()).step_by(2) \
+         { t = t + *x; } \
+       if t != 34 { return 2; } \
+       let even = true; \
+       let mut u = 0; \
+       for x in v.iter().filter(|_| even) { u = u + *x; } \
+       if u != 26 { return 3; } \
+       let mut z = 0; \
+       for (a, b) in v.iter().zip(w.iter()).take(1) \
+         { z = z + *a + *b; } \
+       if z != 11 { return 4; } \
+       let mut q = 0; \
+       for (k, x) in v.iter().chain(w.iter()).enumerate() \
+         { q = q + k as i32 + *x; } \
+       if q != 66 { return 5; } \
+       let mut r = 0; \
+       for x in v.iter().take(2) { r = r + *x; } \
+       if r != 13 { return 6; } \
+       return 42; }"
+    42;
+  check "slabob r9b iter_mut materialise warn"
+    (has_warn
+       "@rattle_compat; fn main() -> i32 { \
+          let mut v: Vec<i32> = Vec::new(); v.push(1); \
+          let mut s = 0; \
+          for (i, x) in v.iter_mut().enumerate().skip(0) \
+            { s = s + i as i32 + *x; } \
+          return s; }"
+       "materialises");
+  check "slabob r9c2 as_flattened copy warn"
+    (has_warn
+       "@rattle_compat; fn main() -> i32 { \
+          let mut ts: Vec<[u32; 3]> = Vec::new(); \
+          ts.push([1, 2, 3]); \
+          return ts.as_flattened().len() as i32; }"
+       "as_flattened materialises a packed copy")
 
 
 

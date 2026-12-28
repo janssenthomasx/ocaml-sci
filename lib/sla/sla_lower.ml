@@ -846,6 +846,7 @@ let slabob_prim_method_ret_ty (t : Sa_types.prim_type) mname :
               | Sa_types.U32 -> Sa_types.I32
               | _ -> Sa_types.I64))
     | "abs" | "signum" when is_signed_ty t -> Some (Prim t)
+    | "is_ascii_digit" -> Some (Prim Sa_types.I1)
     | _ -> None
   else if t = Sa_types.F64 then
     match mname with
@@ -1385,6 +1386,36 @@ let rec check_array_elem_ty span elem =
 
 let align_up off align =
   if align <= 1 then off else ((off + align - 1) / align) * align
+
+(* slabob r9c2: [as_flattened] element shape -- a fixed
+   array element, or the generated numeric-field struct an
+   array element becomes in element position
+   ([__SlaArr3_u32] for [Vec<[u32; 3]>], bob csg.rt
+   [ts.as_flattened()]).  Returns the inner element type,
+   the per-element count, and each inner slot's byte offset
+   within one outer element; homogeneous fields only. *)
+let flatten_inner_ty ctx span elem : (ty * int * int list) option =
+  ignore span;
+  match elem with
+  | Array_ty (inner, n) -> (
+      match inner with
+      | Prim t ->
+          let stride = elem_stride t in
+          Some (inner, n, List.init n (fun i -> i * stride))
+      | _ -> None)
+  | Struct_ty name -> (
+      match Hashtbl.find_opt ctx.structs name with
+      | Some sl -> (
+          match sl.sl_fields with
+          | (_, t, _) :: rest
+            when List.for_all (fun (_, ft, _) -> ft = t) rest ->
+              Some
+                ( t,
+                  List.length sl.sl_fields,
+                  List.map (fun (_, _, off) -> off) sl.sl_fields )
+          | _ -> None)
+      | None -> None)
+  | _ -> None
 
 (* Size/alignment of scalar and array field types; aggregate
    field sizes come from the memoised layout computation in
@@ -3796,6 +3827,22 @@ and static_ty ctx env (e : expr) : ty option =
            (res_enum_name (Prim Sa_types.Ptr)
               (Struct_ty "__SlaUtf8Error")))
   | Call ("len", _) -> Some (Prim Sa_types.I32)
+  | Call ("__sla_range", [ lo; hi ]) ->
+      (* slabob r9b: a range value is an iterator over its
+         bounds' integer type ([usize] by default). *)
+      let int_ty x =
+        match static_ty ctx env x with
+        | Some (Prim t) when is_integer_ty t -> Some (Prim t)
+        | _ -> None
+      in
+      Some
+        (Iter_ty
+           (match int_ty hi with
+            | Some t -> t
+            | None -> (
+                match int_ty lo with
+                | Some t -> t
+                | None -> Prim Sa_types.U64)))
   | Call (("__slice_view" | "VEC_AS_SLICE"), [ a ]) ->
       (match static_ty ctx env a with
        | Some (Vec_ty e) -> Some (Slice_ty e)
@@ -4049,6 +4096,7 @@ and static_ty ctx env (e : expr) : ty option =
        | Some (Array_ty (elem, _)) -> Some elem
        | Some (Vec_ty elem) -> Some elem
        | Some (Slice_ty elem) -> Some elem
+       | Some (Iter_ty elem) -> Some elem
        | Some (Ref_ty (Vec_ty elem)) | Some (Mut_ref_ty (Vec_ty elem))
        | Some (Ref_ty (Slice_ty elem))
        | Some (Mut_ref_ty (Slice_ty elem))
@@ -4137,6 +4185,67 @@ and static_ty ctx env (e : expr) : ty option =
            (* [bytes.iter().collect<String>()] (S4c app bodies):
               fused in the lowering; a String value. *)
            Some (Prim Sa_types.Ptr)
+       | Call ("__sla_range", [ lo; hi ]), _ ->
+           (* slabob r9b: range receiver iterator surface
+              ([(0..n).any(...)]); the element type is the
+              bounds' integer type, [usize] by default. *)
+           let elem =
+             let int_ty x =
+               match static_ty ctx env x with
+               | Some (Prim t) when is_integer_ty t ->
+                   Some (Prim t)
+               | _ -> None
+             in
+             match int_ty hi with
+             | Some t -> t
+             | None -> (
+                 match int_ty lo with
+                 | Some t -> t
+                 | None -> Prim Sa_types.U64)
+           in
+           (match mname with
+            | "rev" | "skip" | "take" | "step_by" | "chain"
+            | "copied" -> Some (Iter_ty elem)
+            | "enumerate" ->
+                Some
+                  (Iter_ty
+                     (Struct_ty
+                        ("__SlaPair2_"
+                         ^ ty_mangle (Prim Sa_types.U64) ^ "_"
+                         ^ ty_mangle elem)))
+            | "zip" -> (
+                match e.edesc with
+                | Method_call (_, _, [ other ]) -> (
+                    match static_ty ctx env other with
+                    | Some (Iter_ty oelem) ->
+                        Some
+                          (Iter_ty
+                             (Struct_ty
+                                ("__SlaPair2_" ^ ty_mangle elem
+                                 ^ "_" ^ ty_mangle oelem)))
+                    | _ -> Some (Iter_ty elem))
+                | _ -> Some (Iter_ty elem))
+            | "count" | "len" -> Some (Prim Sa_types.I32)
+            | "any" | "all" -> Some (Prim Sa_types.I1)
+            | "position" ->
+                Some (Enum_ty (opt_enum_name (Prim Sa_types.U64)))
+            | "sum" -> Some elem
+            | "find" | "max" ->
+                Some (Enum_ty (opt_enum_name elem))
+            | "fold" -> (
+                match e.edesc with
+                | Method_call (_, _, [ init; c ]) ->
+                    iter_fold_acc_ty ctx env init c elem
+                | _ -> None)
+            | "map" -> (
+                match e.edesc with
+                | Method_call (_, _, [ c ]) -> (
+                    match opt_closure_result_ty ctx env elem c with
+                    | Some u -> Some (Vec_ty u)
+                    | None -> None)
+                | _ -> None)
+            | "filter" -> Some (Vec_ty elem)
+            | _ -> None)
        | _ ->
       (match static_ty ctx env recv with
        | Some
@@ -4214,10 +4323,25 @@ and static_ty ctx env (e : expr) : ty option =
                  | _ -> Sa_types.I8))
        | Some (Array_ty (elem, _)) ->
            (match mname with
-            | "iter" | "into_iter" -> Some (Iter_ty elem)
+            | "iter" | "into_iter" | "iter_mut" -> Some (Iter_ty elem)
             | "len" -> Some (Prim Sa_types.I32)
             | "fill" -> Some (Prim Sa_types.Void)
             | "as_ptr" -> Some (Ref_ty elem)
+            | "binary_search" when Sla_error.is_rattle_compat () ->
+                Some
+                  (Enum_ty
+                     (res_enum_name (Prim Sa_types.U64)
+                        (Prim Sa_types.U64)))
+            | "starts_with" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.I1)
+            | "to_vec" when Sla_error.is_rattle_compat () ->
+                Some (Vec_ty elem)
+            | "copy_from_slice" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.Void)
+            | "as_flattened" when Sla_error.is_rattle_compat () -> (
+                match flatten_inner_ty ctx e.espan elem with
+                | Some (inner, _, _) -> Some (Slice_ty inner)
+                | None -> None)
             | _ -> None)
        | Some (Box_ty elem) ->
            (match mname with
@@ -4313,6 +4437,13 @@ and static_ty ctx env (e : expr) : ty option =
                   (Enum_ty (opt_enum_name (Mut_ref_ty payload)))
             | "filter" when Sla_error.is_rattle_compat () ->
                 Some (Enum_ty tname)
+            | "is_some_and" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.I1)
+            | "cloned" when Sla_error.is_rattle_compat () -> (
+                match payload with
+                | Ref_ty elem | Mut_ref_ty elem ->
+                    Some (Enum_ty (opt_enum_name elem))
+                | _ -> Some (Enum_ty tname))
             | "ok_or" when Sla_error.is_rattle_compat () -> (
                 match e.edesc with
                 | Method_call (_, _, [ d ]) -> (
@@ -4394,8 +4525,25 @@ and static_ty ctx env (e : expr) : ty option =
             | "len" -> Some (Prim Sa_types.I32)
             | "clone" -> Some (Vec_ty elem)
             | "remove" -> Some elem
-            | "iter" | "into_iter" -> Some (Iter_ty elem)
+            | "iter" | "into_iter" | "iter_mut" -> Some (Iter_ty elem)
             | "sum" -> Some elem
+            | "retain" | "copy_from_slice"
+              when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.Void)
+            | "binary_search" when Sla_error.is_rattle_compat () ->
+                Some
+                  (Enum_ty
+                     (res_enum_name (Prim Sa_types.U64)
+                        (Prim Sa_types.U64)))
+            | "starts_with" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.I1)
+            | "to_vec" | "collect"
+              when Sla_error.is_rattle_compat () ->
+                Some (Vec_ty elem)
+            | "as_flattened" when Sla_error.is_rattle_compat () -> (
+                match flatten_inner_ty ctx e.espan elem with
+                | Some (inner, _, _) -> Some (Slice_ty inner)
+                | None -> None)
             | _ -> None)
        | Some (Slice_ty elem) ->
            (match mname with
@@ -4409,8 +4557,23 @@ and static_ty ctx env (e : expr) : ty option =
             | "first" | "last" ->
                 Some (Enum_ty (opt_enum_name (Ref_ty elem)))
             | "clone" -> Some (Slice_ty elem)
-            | "iter" | "into_iter" -> Some (Iter_ty elem)
+            | "iter" | "into_iter" | "iter_mut" -> Some (Iter_ty elem)
             | "as_ptr" -> Some (Ref_ty elem)
+            | "binary_search" when Sla_error.is_rattle_compat () ->
+                Some
+                  (Enum_ty
+                     (res_enum_name (Prim Sa_types.U64)
+                        (Prim Sa_types.U64)))
+            | "starts_with" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.I1)
+            | "to_vec" when Sla_error.is_rattle_compat () ->
+                Some (Vec_ty elem)
+            | "copy_from_slice" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.Void)
+            | "as_flattened" when Sla_error.is_rattle_compat () -> (
+                match flatten_inner_ty ctx e.espan elem with
+                | Some (inner, _, _) -> Some (Slice_ty inner)
+                | None -> None)
             | _ -> None)
        | Some (Prim (Sa_types.F64 | Sa_types.F32 as ft)) ->
            (match mname with
@@ -4440,6 +4603,10 @@ and static_ty ctx env (e : expr) : ty option =
             | "as_bytes" | "bytes" ->
                 Some (Slice_ty (Prim Sa_types.U8))
             | "as_ptr" -> Some (Ref_ty (Prim Sa_types.U8))
+            | "starts_with" when Sla_error.is_rattle_compat () ->
+                Some (Prim Sa_types.I1)
+            | "into_bytes" when Sla_error.is_rattle_compat () ->
+                Some (Vec_ty (Prim Sa_types.U8))
             | _ -> None)
        | Some (Prim t)
          when is_integer_ty t || t = Sa_types.F64
@@ -4474,8 +4641,31 @@ and static_ty ctx env (e : expr) : ty option =
                         ({ recv with edesc = Deref recv }, mname, []) })
        | Some (Iter_ty elem) ->
            (match mname with
-            | "rev" | "skip" | "take" -> Some (Iter_ty elem)
-            | "count" -> Some (Prim Sa_types.I32)
+            | "rev" | "skip" | "take" | "step_by" | "chain" ->
+                Some (Iter_ty elem)
+            | "enumerate" ->
+                Some
+                  (Iter_ty
+                     (Struct_ty
+                        ("__SlaPair2_"
+                         ^ ty_mangle (Prim Sa_types.U64) ^ "_"
+                         ^ ty_mangle elem)))
+            | "zip" -> (
+                match e.edesc with
+                | Method_call (_, _, [ other ]) -> (
+                    match static_ty ctx env other with
+                    | Some (Iter_ty oelem) ->
+                        Some
+                          (Iter_ty
+                             (Struct_ty
+                                ("__SlaPair2_" ^ ty_mangle elem
+                                 ^ "_" ^ ty_mangle oelem)))
+                    | _ -> Some (Iter_ty elem))
+                | _ -> Some (Iter_ty elem))
+            | "count" | "len" -> Some (Prim Sa_types.I32)
+            | "any" | "all" -> Some (Prim Sa_types.I1)
+            | "position" ->
+                Some (Enum_ty (opt_enum_name (Prim Sa_types.U64)))
             | "sum" -> Some elem
             | "find" | "max" -> Some (Enum_ty (opt_enum_name elem))
             | "fold" ->
@@ -4492,6 +4682,8 @@ and static_ty ctx env (e : expr) : ty option =
                  | _ -> None)
             | "filter" -> Some (Vec_ty elem)
             | "copied" -> Some (Iter_ty elem)
+            | "collect" when Sla_error.is_rattle_compat () ->
+                Some (Vec_ty elem)
             | _ -> None)
        | Some (Map_ty (_, keyref) as ty) ->
            (match mname with
@@ -9397,6 +9589,8 @@ and lower_index_read_rest ctx env (e : expr) target idx : operand * ty =
       lower_index_read_rest ctx env e
         { target with edesc = Deref target } idx
   | Some (Vec_ty elem) -> lower_vec_index_read ctx env e target idx elem
+  | Some (Iter_ty elem) ->
+      lower_iter_index_read ctx env e target idx elem
   | Some (Ref_ty (Vec_ty elem) | Mut_ref_ty (Vec_ty elem)) ->
       (* slabob r8c GHA fix: index through a stored [&Vec]
          binding (a [dyn Fn] capture let). *)
@@ -9732,6 +9926,15 @@ and slice_pair ctx env (e : expr) : string * string * ty =
   | Call ("__str_slice", args) -> str_slice_pair ctx env e args
   | Deref inner -> slice_pair ctx env inner
   | Ref inner | Ref_mut inner -> slice_pair ctx env inner
+  | Array_lit [] ->
+      (* slabob r9c2: [&[]] empty-slice default (bob
+         read.rt:576 [unwrap_or(&[])]); the element type
+         comes from the consuming site. *)
+      let p = fresh_reg ctx in
+      emit ctx (p ^ " = 0 as ptr");
+      Hashtbl.replace ctx.str_lens p "0";
+      Hashtbl.replace ctx.str_durable p true;
+      (p, "0", Prim Sa_types.U8)
   | _ ->
       (match static_ty ctx env e with
        | Some (Prim Sa_types.Ptr) ->
@@ -11360,6 +11563,21 @@ and iter_bind_elem ctx (e : expr) addr elem pname denv =
       (pname, (operand_text w, elem, false)) :: denv
   | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
       (pname, (addr, elem, true)) :: denv
+  | Rc_ty _ ->
+      (* slabob r9b: [Vec<Rc<T>>] element binds the handle
+         word (borrowed: no bump; a [clone] in the body bumps
+         through the usual Rc surface). *)
+      let hv = fresh_reg ctx in
+      emit ctx ((hv) ^ " = load " ^ (addr) ^ "+0 as ptr");
+      (pname, (hv, elem, false)) :: denv
+  | Slice_ty _ ->
+      let pv = fresh_reg ctx in
+      emit ctx ((pv) ^ " = load " ^ (addr) ^ "+0 as ptr");
+      let lv = fresh_reg ctx in
+      emit ctx ((lv) ^ " = load " ^ (addr) ^ "+8 as u64");
+      Hashtbl.replace ctx.str_lens pv lv;
+      Hashtbl.replace ctx.str_durable pv true;
+      (pname, (pv, elem, false)) :: denv
   | _ ->
       err e.espan
         (Printf.sprintf
@@ -11773,6 +11991,905 @@ and iter_filter ctx env (e : expr) src elem c : operand * ty =
   ctx.closure_depth <- ctx.closure_depth - 1;
   (Reg dst, Vec_ty elem)
 
+(* slabob r9b: pair struct name for enumerate/zip elements,
+   the same generated name mono's [register_pair] uses. *)
+and iter_pair_ty a b =
+  Struct_ty ("__SlaPair2_" ^ ty_mangle a ^ "_" ^ ty_mangle b)
+
+and iter_expr_has_iter_mut (e : expr) =
+  match e.edesc with
+  | Method_call (recv, "iter_mut", []) -> true
+  | Method_call (recv, _, args) ->
+      iter_expr_has_iter_mut recv
+      || List.exists iter_expr_has_iter_mut args
+  | Ref_mut _ -> true
+  | _ -> false
+
+(* slabob r9b: [any]/[all] short-circuit scan (bob 66/22
+   sites): the predicate expands per element like [find];
+   [any] stops at the first true, [all] at the first false,
+   so closure side effects observe exactly the oracle order.
+   Empty iterator: [any] is false, [all] is true. *)
+and iter_any_all ctx env (e : expr) src elem mname c
+    : operand * ty =
+  let stride = vec_elem_stride ctx e.espan elem in
+  let (params, body, denv) = iter_closure ctx env mname c in
+  let (pname, bind_ty) =
+    match params with
+    | [ p ] ->
+        (p.cpname, iter_param_bind_ty e.espan mname elem p.cpty)
+    | _ ->
+        err e.espan
+          (Printf.sprintf
+             "iterator %s takes a one-parameter closure in sla \
+              unit 20"
+             mname)
+  in
+  if ctx.closure_depth >= 64 then
+    err e.espan
+      "closure expansion nested too deeply in sla unit 20 \
+       (inline expansion limit 64)";
+  ctx.closure_depth <- ctx.closure_depth + 1;
+  let slot = fresh_reg ctx in
+  emit ctx ((slot) ^ " = stack_alloc 8");
+  emit ctx
+    ("store " ^ (slot) ^ "+0, "
+     ^ (if mname = "all" then "1" else "0") ^ " as i64");
+  let vhome = iter_desc_load ctx src 0 "ptr" in
+  let buf = vec_load_buf ctx vhome in
+  let first = iter_desc_load ctx src 8 "i64" in
+  let count = iter_desc_load ctx src 16 "u64" in
+  let step = iter_desc_load ctx src 24 "i64" in
+  let i = fresh_reg ctx in
+  emit ctx ((i) ^ " = 0 as u64");
+  let l_cond = fresh_label ctx "IANY_COND" in
+  let l_body = fresh_label ctx "IANY_BODY" in
+  let l_stop = fresh_label ctx "IANY_STOP" in
+  let l_next = fresh_label ctx "IANY_NEXT" in
+  let l_end = fresh_label ctx "IANY_END" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx ((more) ^ " = ult " ^ (i) ^ ", " ^ (count));
+  emit_terminator ctx
+    ("br " ^ (more) ^ " -> " ^ (l_body) ^ ", " ^ (l_end));
+  emit_label ctx l_body;
+  let ioff = fresh_reg ctx in
+  emit ctx ((ioff) ^ " = mul " ^ (i) ^ ", " ^ (step));
+  let idx = fresh_reg ctx in
+  emit ctx ((idx) ^ " = add " ^ (first) ^ ", " ^ (ioff));
+  let off = fresh_reg ctx in
+  emit ctx ((off) ^ " = mul " ^ (idx) ^ ", " ^ string_of_int (stride));
+  let addr = fresh_reg ctx in
+  emit ctx ((addr) ^ " = ptr_add " ^ (buf) ^ ", " ^ (off));
+  let env' = iter_bind_elem ctx e addr bind_ty pname denv in
+  let (popnd, pty) =
+    lower_expr ctx env' ~expected:(Some (Prim Sa_types.I1)) body
+  in
+  if pty <> Prim Sa_types.I1 then
+    err body.espan
+      (Printf.sprintf
+         "iterator %s closure returns %s; it must return \
+          bool in sla unit 20"
+         mname (ty_name pty));
+  (* [any] stops on true, [all] stops on false. *)
+  let (l_true, l_false) =
+    if mname = "any" then (l_stop, l_next) else (l_next, l_stop)
+  in
+  emit_terminator ctx
+    ("br " ^ ((operand_text popnd)) ^ " -> " ^ (l_true) ^ ", "
+     ^ (l_false));
+  emit_label ctx l_stop;
+  emit ctx
+    ("store " ^ (slot) ^ "+0, "
+     ^ (if mname = "any" then "1" else "0") ^ " as i64");
+  emit ctx ("!" ^ (addr));
+  emit_terminator ctx ("jmp " ^ (l_end));
+  emit_label ctx l_next;
+  emit ctx ("!" ^ (addr));
+  emit ctx ((i) ^ " = add " ^ (i) ^ ", 1");
+  emit_terminator ctx ("jmp " ^ (l_cond));
+  emit_label ctx l_end;
+  ctx.closure_depth <- ctx.closure_depth - 1;
+  let rv = fresh_reg ctx in
+  emit ctx ((rv) ^ " = load " ^ (slot) ^ "+0 as i64");
+  (wrap ctx e.espan (Reg rv) Sa_types.I1, Prim Sa_types.I1)
+
+(* slabob r9b: [position] (bob 10 sites): the 0-based index
+   in iteration order of the first element the predicate
+   accepts, as [Option<usize>]; [None] when no element
+   matches.  Short-circuits like [find]. *)
+and iter_position ctx env (e : expr) src elem c : operand * ty =
+  let stride = vec_elem_stride ctx e.espan elem in
+  let rname = opt_enum_name (Prim Sa_types.U64) in
+  let rel = enum_layout ctx e.espan rname in
+  let (_, some_disc, some_fields, _) =
+    List.find (fun (n, _, _, _) -> n = "Some") rel.el_variants
+  in
+  let payload_off =
+    match some_fields with [ (_, _, off) ] -> off | _ -> 8
+  in
+  let (params, body, denv) = iter_closure ctx env "position" c in
+  let (pname, bind_ty) =
+    match params with
+    | [ p ] ->
+        (p.cpname, iter_param_bind_ty e.espan "position" elem p.cpty)
+    | _ ->
+        err e.espan
+          "iterator position takes a one-parameter closure in \
+           sla unit 20"
+  in
+  if ctx.closure_depth >= 64 then
+    err e.espan
+      "closure expansion nested too deeply in sla unit 20 \
+       (inline expansion limit 64)";
+  ctx.closure_depth <- ctx.closure_depth + 1;
+  let result_home = aggregate_alloc ctx rel.el_size in
+  emit ctx ("store " ^ (result_home) ^ "+0, 0 as i64");
+  let vhome = iter_desc_load ctx src 0 "ptr" in
+  let buf = vec_load_buf ctx vhome in
+  let first = iter_desc_load ctx src 8 "i64" in
+  let count = iter_desc_load ctx src 16 "u64" in
+  let step = iter_desc_load ctx src 24 "i64" in
+  let i = fresh_reg ctx in
+  emit ctx ((i) ^ " = 0 as u64");
+  let l_cond = fresh_label ctx "IPOS_COND" in
+  let l_body = fresh_label ctx "IPOS_BODY" in
+  let l_found = fresh_label ctx "IPOS_FOUND" in
+  let l_next = fresh_label ctx "IPOS_NEXT" in
+  let l_end = fresh_label ctx "IPOS_END" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx ((more) ^ " = ult " ^ (i) ^ ", " ^ (count));
+  emit_terminator ctx
+    ("br " ^ (more) ^ " -> " ^ (l_body) ^ ", " ^ (l_end));
+  emit_label ctx l_body;
+  let ioff = fresh_reg ctx in
+  emit ctx ((ioff) ^ " = mul " ^ (i) ^ ", " ^ (step));
+  let idx = fresh_reg ctx in
+  emit ctx ((idx) ^ " = add " ^ (first) ^ ", " ^ (ioff));
+  let off = fresh_reg ctx in
+  emit ctx ((off) ^ " = mul " ^ (idx) ^ ", " ^ string_of_int (stride));
+  let addr = fresh_reg ctx in
+  emit ctx ((addr) ^ " = ptr_add " ^ (buf) ^ ", " ^ (off));
+  let env' = iter_bind_elem ctx e addr bind_ty pname denv in
+  let (popnd, pty) =
+    lower_expr ctx env' ~expected:(Some (Prim Sa_types.I1)) body
+  in
+  if pty <> Prim Sa_types.I1 then
+    err body.espan
+      (Printf.sprintf
+         "iterator position closure returns %s; it must \
+          return bool in sla unit 20"
+         (ty_name pty));
+  emit_terminator ctx
+    ("br " ^ ((operand_text popnd)) ^ " -> " ^ (l_found) ^ ", "
+     ^ (l_next));
+  emit_label ctx l_found;
+  emit ctx
+    ("store " ^ (result_home) ^ "+"
+     ^ string_of_int payload_off ^ ", " ^ (i) ^ " as u64");
+  emit ctx
+    ("store " ^ (result_home) ^ "+0, "
+     ^ Int64.to_string some_disc ^ " as i64");
+  emit ctx ("!" ^ (addr));
+  emit_terminator ctx ("jmp " ^ (l_end));
+  emit_label ctx l_next;
+  emit ctx ("!" ^ (addr));
+  emit ctx ((i) ^ " = add " ^ (i) ^ ", 1");
+  emit_terminator ctx ("jmp " ^ (l_cond));
+  emit_label ctx l_end;
+  ctx.closure_depth <- ctx.closure_depth - 1;
+  (Reg result_home, Enum_ty rname)
+
+(* slabob r9b: [step_by(k)] as a descriptor transform (the
+   step field multiplies, the count becomes ceil(count/k)),
+   so write-through for-head binders keep landing in the
+   source.  [k = 0] panics like the oracle. *)
+and iter_step_by ctx env (e : expr) src arg =
+  let n = iter_count_arg ctx env arg in
+  let l_ok = fresh_label ctx "ISTEP_OK" in
+  let l_bad = fresh_label ctx "ISTEP_BAD" in
+  let nz = fresh_reg ctx in
+  emit ctx ((nz) ^ " = ne " ^ (n) ^ ", 0");
+  emit_terminator ctx ("br " ^ (nz) ^ " -> " ^ (l_ok) ^ ", " ^ (l_bad));
+  emit_label ctx l_bad;
+  emit_terminator ctx "panic(101)";
+  emit_label ctx l_ok;
+  let vhome = iter_desc_load ctx src 0 "ptr" in
+  let first = iter_desc_load ctx src 8 "i64" in
+  let count = iter_desc_load ctx src 16 "u64" in
+  let step = iter_desc_load ctx src 24 "i64" in
+  (* ncount = (count + k - 1) / k, with k in the u64 domain;
+     a negative k wraps huge and yields count 1 for a
+     non-empty iterator, where the oracle's usize k cannot
+     be negative at all. *)
+  let km1 = fresh_reg ctx in
+  emit ctx ((km1) ^ " = sub " ^ (n) ^ ", 1");
+  let numer = fresh_reg ctx in
+  emit ctx ((numer) ^ " = add " ^ (count) ^ ", " ^ (km1));
+  let ncount = fresh_reg ctx in
+  emit ctx ((ncount) ^ " = udiv " ^ (numer) ^ ", " ^ (n));
+  let nstep = fresh_reg ctx in
+  emit ctx ((nstep) ^ " = mul " ^ (step) ^ ", " ^ (n));
+  let desc = iter_desc_alloc ctx in
+  iter_desc_store ctx desc vhome first ncount nstep;
+  desc
+
+(* slabob r9b: [enumerate()] materialises a fresh Vec of
+   [(usize, elem)] pairs and hands out its iterator (the
+   map/filter materialisation precedent).  Elements copy, so
+   an [iter_mut] source's writes through the pair do not
+   land in the source: warned with file:line. *)
+and iter_enumerate ctx env (e : expr) recv src elem : operand * ty =
+  if iter_expr_has_iter_mut recv then
+    Sla_error.warn e.espan
+      "enumerate() materialises (index, element) pairs in \
+       the slabob subset (downgrade: writes through the \
+       pair do not land in the iter_mut source; proof \
+       omitted)";
+  let pair = iter_pair_ty (Prim Sa_types.U64) elem in
+  vec_check_elem ctx e.espan pair;
+  let dst = vec_home_alloc ctx in
+  iter_walk ctx e src elem (fun addr i ->
+      let env1 =
+        iter_bind_elem ctx e addr elem "__sla_enum_elem" env
+      in
+      let env2 =
+        ("__sla_enum_idx", (i, Prim Sa_types.U64, false)) :: env1
+      in
+      ignore
+        (vec_push ctx env2 e dst pair
+           { edesc =
+               Struct_lit
+                 ( (match pair with
+                    | Struct_ty n -> n
+                    | _ -> assert false),
+                   [ ("0",
+                      { edesc = Ident "__sla_enum_idx";
+                        espan = e.espan });
+                     ("1",
+                      { edesc = Ident "__sla_enum_elem";
+                        espan = e.espan }) ],
+                   None );
+             espan = e.espan }));
+  (Reg (vec_iter_make ctx dst), Iter_ty pair)
+
+(* slabob r9b: [chain(other)] materialises both sequences
+   into a fresh Vec (elements copy; [iter_mut] write-through
+   is lost and warned, like enumerate). *)
+and iter_chain ctx env (e : expr) recv src elem other
+    : operand * ty =
+  let (osrc, oelem) = lower_iter_value ctx env other in
+  if oelem <> elem then
+    err e.espan
+      (Printf.sprintf
+         "iterator chain element type %s does not match %s \
+          in sla unit 20"
+         (ty_name oelem) (ty_name elem));
+  if iter_expr_has_iter_mut recv || iter_expr_has_iter_mut other
+  then
+    Sla_error.warn e.espan
+      "chain() materialises a copy of both sequences in the \
+       slabob subset (downgrade: writes through the chained \
+       elements do not land in the iter_mut source; proof \
+       omitted)";
+  vec_check_elem ctx e.espan elem;
+  let dst = vec_home_alloc ctx in
+  let push_all d =
+    iter_walk ctx e d elem (fun addr _i ->
+        let env' =
+          iter_bind_elem ctx e addr elem "__sla_chain_elem" env
+        in
+        ignore
+          (vec_push ctx env' e dst elem
+             { edesc = Ident "__sla_chain_elem"; espan = e.espan }))
+  in
+  push_all src;
+  push_all osrc;
+  (Reg (vec_iter_make ctx dst), Iter_ty elem)
+
+(* slabob r9b: [zip(other)] materialises [(a, b)] pairs up
+   to the shorter sequence (elements copy; [iter_mut]
+   write-through is lost and warned, like enumerate). *)
+and iter_zip ctx env (e : expr) recv src elem other
+    : operand * ty =
+  let (osrc, oelem) = lower_iter_value ctx env other in
+  if iter_expr_has_iter_mut recv || iter_expr_has_iter_mut other
+  then
+    Sla_error.warn e.espan
+      "zip() materialises (a, b) pairs in the slabob subset \
+       (downgrade: writes through the pair do not land in \
+       the iter_mut source; proof omitted)";
+  let pair = iter_pair_ty elem oelem in
+  vec_check_elem ctx e.espan pair;
+  let stride = vec_elem_stride ctx e.espan elem in
+  let ostride = vec_elem_stride ctx e.espan oelem in
+  let dst = vec_home_alloc ctx in
+  let vhome = iter_desc_load ctx src 0 "ptr" in
+  let buf = vec_load_buf ctx vhome in
+  let first = iter_desc_load ctx src 8 "i64" in
+  let count = iter_desc_load ctx src 16 "u64" in
+  let step = iter_desc_load ctx src 24 "i64" in
+  let ovhome = iter_desc_load ctx osrc 0 "ptr" in
+  let obuf = vec_load_buf ctx ovhome in
+  let ofirst = iter_desc_load ctx osrc 8 "i64" in
+  let ocount = iter_desc_load ctx osrc 16 "u64" in
+  let ostep = iter_desc_load ctx osrc 24 "i64" in
+  let i = fresh_reg ctx in
+  emit ctx ((i) ^ " = 0 as u64");
+  let l_cond = fresh_label ctx "IZIP_COND" in
+  let l_body = fresh_label ctx "IZIP_BODY" in
+  let l_end = fresh_label ctx "IZIP_END" in
+  emit_label ctx l_cond;
+  let m1 = fresh_reg ctx in
+  emit ctx ((m1) ^ " = ult " ^ (i) ^ ", " ^ (count));
+  let m2 = fresh_reg ctx in
+  emit ctx ((m2) ^ " = ult " ^ (i) ^ ", " ^ (ocount));
+  let more = fresh_reg ctx in
+  emit ctx ((more) ^ " = and " ^ (m1) ^ ", " ^ (m2));
+  emit_terminator ctx
+    ("br " ^ (more) ^ " -> " ^ (l_body) ^ ", " ^ (l_end));
+  emit_label ctx l_body;
+  let addr_of buf first step stride =
+    let ioff = fresh_reg ctx in
+    emit ctx ((ioff) ^ " = mul " ^ (i) ^ ", " ^ (step));
+    let idx = fresh_reg ctx in
+    emit ctx ((idx) ^ " = add " ^ (first) ^ ", " ^ (ioff));
+    let off = fresh_reg ctx in
+    emit ctx
+      ((off) ^ " = mul " ^ (idx) ^ ", " ^ string_of_int stride);
+    let addr = fresh_reg ctx in
+    emit ctx ((addr) ^ " = ptr_add " ^ (buf) ^ ", " ^ (off));
+    addr
+  in
+  let addr = addr_of buf first step stride in
+  let oaddr = addr_of obuf ofirst ostep ostride in
+  let env1 = iter_bind_elem ctx e addr elem "__sla_zip_a" env in
+  let env2 = iter_bind_elem ctx e oaddr oelem "__sla_zip_b" env1 in
+  ignore
+    (vec_push ctx env2 e dst pair
+       { edesc =
+           Struct_lit
+             ( (match pair with
+                | Struct_ty n -> n
+                | _ -> assert false),
+               [ ("0",
+                  { edesc = Ident "__sla_zip_a"; espan = e.espan });
+                 ("1",
+                  { edesc = Ident "__sla_zip_b"; espan = e.espan }) ],
+               None );
+         espan = e.espan });
+  emit ctx ("!" ^ (addr));
+  emit ctx ("!" ^ (oaddr));
+  emit ctx ((i) ^ " = add " ^ (i) ^ ", 1");
+  emit_terminator ctx ("jmp " ^ (l_cond));
+  emit_label ctx l_end;
+  (Reg (vec_iter_make ctx dst), Iter_ty pair)
+
+(* slabob r9b: a range receiver [(lo..hi).any(...)] and the
+   rest of the iterator surface materialise the range values
+   into a fresh Vec and hand out its descriptor.  The element
+   type is the bounds' integer type ([usize] when the bounds
+   do not name one, matching bob's index ranges). *)
+and range_elem_ty ctx env lo hi =
+  let int_ty e =
+    match static_ty ctx env e with
+    | Some (Prim t) when is_integer_ty t -> Some (Prim t)
+    | _ -> None
+  in
+  match int_ty hi with
+  | Some t -> t
+  | None -> (
+      match int_ty lo with
+      | Some t -> t
+      | None -> Prim Sa_types.U64)
+
+and lower_range_iter ctx env (e : expr) lo hi : string * ty =
+  let elem = range_elem_ty ctx env lo hi in
+  let bound b =
+    let (opnd, ty) =
+      lower_expr ctx env ~expected:(Some (Prim Sa_types.I64)) b
+    in
+    (match ty with
+     | Prim t when is_integer_ty t -> ()
+     | _ -> err b.espan "range bound must be an integer");
+    operand_text
+      (ensure_reg ctx
+         (convert ctx b.espan opnd
+            (match ty with Prim t -> t | _ -> Sa_types.I64)
+            Sa_types.I64)
+         Sa_types.I64)
+  in
+  let lov = bound lo in
+  let hiv = bound hi in
+  let raw = fresh_reg ctx in
+  emit ctx ((raw) ^ " = sub " ^ (hiv) ^ ", " ^ (lov));
+  let pos = fresh_reg ctx in
+  emit ctx ((pos) ^ " = sgt " ^ (raw) ^ ", 0");
+  let count = fresh_reg ctx in
+  emit ctx ((count) ^ " = 0 as u64");
+  let l_fill = fresh_label ctx "IRANGE_FILL" in
+  let l_done = fresh_label ctx "IRANGE_DONE" in
+  emit_terminator ctx
+    ("br " ^ (pos) ^ " -> " ^ (l_fill) ^ ", " ^ (l_done));
+  emit_label ctx l_fill;
+  emit ctx ((count) ^ " = add " ^ (raw) ^ ", 0");
+  emit_terminator ctx ("jmp " ^ (l_done));
+  emit_label ctx l_done;
+  let stride = vec_elem_stride ctx e.espan elem in
+  let dst = vec_home_alloc_cap ctx stride count in
+  let buf = vec_load_buf ctx dst in
+  let i = fresh_reg ctx in
+  emit ctx ((i) ^ " = 0 as u64");
+  let l_cond = fresh_label ctx "IRANGE_COND" in
+  let l_body = fresh_label ctx "IRANGE_BODY" in
+  let l_end = fresh_label ctx "IRANGE_END" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx ((more) ^ " = ult " ^ (i) ^ ", " ^ (count));
+  emit_terminator ctx
+    ("br " ^ (more) ^ " -> " ^ (l_body) ^ ", " ^ (l_end));
+  emit_label ctx l_body;
+  let v = fresh_reg ctx in
+  emit ctx ((v) ^ " = add " ^ (lov) ^ ", " ^ (i));
+  let off = fresh_reg ctx in
+  emit ctx ((off) ^ " = mul " ^ (i) ^ ", " ^ string_of_int stride);
+  let addr = fresh_reg ctx in
+  emit ctx ((addr) ^ " = ptr_add " ^ (buf) ^ ", " ^ (off));
+  emit ctx ("store " ^ (addr) ^ "+0, " ^ (v) ^ " as i64");
+  emit ctx ("!" ^ (addr));
+  emit ctx ((i) ^ " = add " ^ (i) ^ ", 1");
+  emit_terminator ctx ("jmp " ^ (l_cond));
+  emit_label ctx l_end;
+  emit ctx ("store " ^ (dst) ^ "+8, " ^ (count) ^ " as u64");
+  (vec_iter_make ctx dst, elem)
+
+
+(* slabob r9c2 std small surface helpers.  All callers gate
+   on rattle-compat; bob shapes are noted per helper. *)
+
+(* [v.retain(|x| pred)] (bob csg.rt:3652/3678, lang.rt:1188,
+   mesh.rt:922): in-place compaction, the closure parameter
+   binds [&elem] (a slot address), captures read the defining
+   environment.  Kept elements move down verbatim (ownership
+   transfers with the slot words); dropped owned elements
+   leak their buffers, like [truncate]/[clear] already do. *)
+and lower_vec_retain ctx env (e : expr) home elem c
+    : operand * ty =
+  let stride = vec_elem_stride ctx e.espan elem in
+  let (params, body, denv) = iter_closure ctx env "retain" c in
+  let pname =
+    match params with
+    | [ p ] -> p.cpname
+    | _ ->
+        err e.espan
+          "Vec.retain takes a one-parameter closure in the \
+           slabob subset"
+  in
+  if ctx.closure_depth >= 64 then
+    err e.espan
+      "closure expansion nested too deeply in the slabob \
+       subset (inline expansion limit 64)";
+  ctx.closure_depth <- ctx.closure_depth + 1;
+  let buf = vec_load_buf ctx home in
+  let len = vec_load_len ctx home in
+  let i = fresh_reg ctx in
+  emit ctx (i ^ " = 0 as u64");
+  let w = fresh_reg ctx in
+  emit ctx (w ^ " = 0 as u64");
+  let l_cond = fresh_label ctx "VRETAIN_COND" in
+  let l_body = fresh_label ctx "VRETAIN_BODY" in
+  let l_keep = fresh_label ctx "VRETAIN_KEEP" in
+  let l_next = fresh_label ctx "VRETAIN_NEXT" in
+  let l_end = fresh_label ctx "VRETAIN_END" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx (more ^ " = ult " ^ i ^ ", " ^ len);
+  emit_terminator ctx
+    ("br " ^ more ^ " -> " ^ l_body ^ ", " ^ l_end);
+  emit_label ctx l_body;
+  let ioff = fresh_reg ctx in
+  emit ctx (ioff ^ " = mul " ^ i ^ ", " ^ string_of_int stride);
+  let addr = fresh_reg ctx in
+  emit ctx (addr ^ " = ptr_add " ^ buf ^ ", " ^ ioff);
+  (* Borrow-slot binding, like a [&] parameter: the env type
+     is the pointee and [ref_slots] marks [addr] as its slot,
+     so [*x], [x.field] and passing [x] where [&elem] is
+     expected all resolve through the slot. *)
+  Hashtbl.replace ctx.ref_slots addr elem;
+  let env' = (pname, (addr, elem, false)) :: denv in
+  let (popnd, pty) =
+    lower_expr ctx env' ~expected:(Some (Prim Sa_types.I1)) body
+  in
+  if pty <> Prim Sa_types.I1 then
+    err body.espan
+      (Printf.sprintf
+         "Vec.retain closure returns %s; it must return bool \
+          in the slabob subset"
+         (ty_name pty));
+  emit_terminator ctx
+    ("br " ^ operand_text popnd ^ " -> " ^ l_keep ^ ", "
+     ^ l_next);
+  emit_label ctx l_keep;
+  let same = fresh_reg ctx in
+  emit ctx (same ^ " = eq " ^ w ^ ", " ^ i);
+  let l_move = fresh_label ctx "VRETAIN_MOVE" in
+  let l_moved = fresh_label ctx "VRETAIN_MOVED" in
+  emit_terminator ctx
+    ("br " ^ same ^ " -> " ^ l_moved ^ ", " ^ l_move);
+  emit_label ctx l_move;
+  let woff = fresh_reg ctx in
+  emit ctx (woff ^ " = mul " ^ w ^ ", " ^ string_of_int stride);
+  let waddr = fresh_reg ctx in
+  emit ctx (waddr ^ " = ptr_add " ^ buf ^ ", " ^ woff);
+  copy_bytes ctx waddr addr stride;
+  emit ctx ("!" ^ waddr);
+  emit_terminator ctx ("jmp " ^ l_moved);
+  emit_label ctx l_moved;
+  emit ctx (w ^ " = add " ^ w ^ ", 1");
+  emit_terminator ctx ("jmp " ^ l_next);
+  emit_label ctx l_next;
+  emit ctx ("!" ^ addr);
+  emit ctx (i ^ " = add " ^ i ^ ", 1");
+  emit_terminator ctx ("jmp " ^ l_cond);
+  emit_label ctx l_end;
+  emit ctx ("store " ^ home ^ "+8, " ^ w ^ " as u64");
+  ctx.closure_depth <- ctx.closure_depth - 1;
+  (Imm "0", Prim Sa_types.Void)
+
+(* [binary_search(&key)] over a packed/strided primitive
+   buffer (bob csg.rt:2904/4063, mesh.rt:894): the standard
+   halving search, [Ok(index)] on a hit and
+   [Err(insertion point)] on a miss.  Integer elements only;
+   [load_ty] is the slot load width (the 8-byte Vec slot word
+   for a Vec receiver, the packed width for slice/array). *)
+and lower_binary_search ctx env (e : expr) ptr len_text elem
+    stride load_ty key_arg : operand * ty =
+  let t =
+    match elem with
+    | Prim t when is_integer_ty t || t = Sa_types.I1 -> t
+    | _ ->
+        err e.espan
+          (Printf.sprintf
+             "binary_search over %s elements is not in the \
+              slabob subset (integer elements only)"
+             (ty_name elem))
+  in
+  let key_expr =
+    match static_ty ctx env key_arg with
+    | Some (Ref_ty _ | Mut_ref_ty _) ->
+        { edesc = Deref key_arg; espan = key_arg.espan }
+    | _ -> key_arg
+  in
+  let (kopnd, kty) =
+    lower_expr ctx env ~expected:(Some (Prim load_ty)) key_expr
+  in
+  let kopnd = coerce ctx key_arg.espan kopnd kty (Prim load_ty) in
+  let key = operand_text (ensure_reg ctx kopnd load_ty) in
+  let rname =
+    res_enum_name (Prim Sa_types.U64) (Prim Sa_types.U64)
+  in
+  let rel = enum_layout ctx e.espan rname in
+  let (_, ok_disc, ok_fields, _) =
+    List.find (fun (n, _, _, _) -> n = "Ok") rel.el_variants
+  in
+  let (_, err_disc, err_fields, _) =
+    List.find (fun (n, _, _, _) -> n = "Err") rel.el_variants
+  in
+  let ok_off = match ok_fields with [ (_, _, o) ] -> o | _ -> 8 in
+  let err_off =
+    match err_fields with [ (_, _, o) ] -> o | _ -> 8
+  in
+  let result_home = aggregate_alloc ctx rel.el_size in
+  let len = len_reg_of ctx len_text in
+  let lo = fresh_reg ctx in
+  emit ctx (lo ^ " = 0 as u64");
+  let hi = fresh_reg ctx in
+  emit ctx (hi ^ " = add " ^ len ^ ", 0");
+  let l_cond = fresh_label ctx "BSEARCH_COND" in
+  let l_body = fresh_label ctx "BSEARCH_BODY" in
+  let l_left = fresh_label ctx "BSEARCH_LEFT" in
+  let l_found = fresh_label ctx "BSEARCH_FOUND" in
+  let l_miss = fresh_label ctx "BSEARCH_MISS" in
+  let l_end = fresh_label ctx "BSEARCH_END" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx (more ^ " = ult " ^ lo ^ ", " ^ hi);
+  emit_terminator ctx
+    ("br " ^ more ^ " -> " ^ l_body ^ ", " ^ l_miss);
+  emit_label ctx l_body;
+  let span = fresh_reg ctx in
+  emit ctx (span ^ " = sub " ^ hi ^ ", " ^ lo);
+  let half = fresh_reg ctx in
+  emit ctx (half ^ " = lshr " ^ span ^ ", 1");
+  let mid = fresh_reg ctx in
+  emit ctx (mid ^ " = add " ^ lo ^ ", " ^ half);
+  let off = fresh_reg ctx in
+  emit ctx (off ^ " = mul " ^ mid ^ ", " ^ string_of_int stride);
+  let base = ptr_slot_copy ctx ptr in
+  let addr = fresh_reg ctx in
+  emit ctx (addr ^ " = ptr_add " ^ base ^ ", " ^ off);
+  let ev = fresh_reg ctx in
+  emit ctx
+    (ev ^ " = load " ^ addr ^ "+0 as " ^ prim_name load_ty);
+  emit ctx ("!" ^ addr);
+  let signed = is_signed_ty t in
+  let lt = fresh_reg ctx in
+  emit ctx
+    (lt ^ " = " ^ (if signed then "slt" else "ult") ^ " " ^ ev
+     ^ ", " ^ key);
+  let l_right = fresh_label ctx "BSEARCH_RIGHT" in
+  let l_check = fresh_label ctx "BSEARCH_CHECK" in
+  emit_terminator ctx
+    ("br " ^ lt ^ " -> " ^ l_right ^ ", " ^ l_check);
+  emit_label ctx l_right;
+  emit ctx (lo ^ " = add " ^ mid ^ ", 1");
+  emit_terminator ctx ("jmp " ^ l_cond);
+  emit_label ctx l_check;
+  let gt = fresh_reg ctx in
+  emit ctx
+    (gt ^ " = " ^ (if signed then "sgt" else "ugt") ^ " " ^ ev
+     ^ ", " ^ key);
+  emit_terminator ctx
+    ("br " ^ gt ^ " -> " ^ l_left ^ ", " ^ l_found);
+  emit_label ctx l_left;
+  emit ctx (hi ^ " = add " ^ mid ^ ", 0");
+  emit_terminator ctx ("jmp " ^ l_cond);
+  emit_label ctx l_found;
+  emit ctx
+    (Printf.sprintf "store %s+%d, %s as u64" result_home ok_off
+       mid);
+  emit ctx
+    (Printf.sprintf "store %s+0, %Ld as i64" result_home
+       ok_disc);
+  emit_terminator ctx ("jmp " ^ l_end);
+  emit_label ctx l_miss;
+  emit ctx
+    (Printf.sprintf "store %s+%d, %s as u64" result_home err_off
+       lo);
+  emit ctx
+    (Printf.sprintf "store %s+0, %Ld as i64" result_home
+       err_disc);
+  emit_terminator ctx ("jmp " ^ l_end);
+  emit_label ctx l_end;
+  (Reg result_home, Enum_ty rname)
+
+(* [starts_with(prefix)] over two primitive buffers (bob
+   anim.rt:132 str prefix, cli.rt:552/1565 and read.rt:311
+   byte-string prefix over [Vec<u8>]/[&[u8]]). *)
+and lower_starts_with ctx (e : expr) ptr len_text elem stride
+    pptr plen_text : operand * ty =
+  let t =
+    match elem with
+    | Prim t when t <> Sa_types.Ptr -> t
+    | _ ->
+        err e.espan
+          (Printf.sprintf
+             "starts_with over %s elements is not in the \
+              slabob subset (primitive elements only)"
+             (ty_name elem))
+  in
+  let len = len_reg_of ctx len_text in
+  let plen = len_reg_of ctx plen_text in
+  let slot = fresh_reg ctx in
+  emit ctx (slot ^ " = stack_alloc 8");
+  emit ctx ("store " ^ slot ^ "+0, 1 as u64");
+  let i = fresh_reg ctx in
+  emit ctx (i ^ " = 0 as u64");
+  let l_cond = fresh_label ctx "STARTSW_COND" in
+  let l_body = fresh_label ctx "STARTSW_BODY" in
+  let l_false = fresh_label ctx "STARTSW_FALSE" in
+  let l_next = fresh_label ctx "STARTSW_NEXT" in
+  let l_end = fresh_label ctx "STARTSW_END" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx (more ^ " = ult " ^ i ^ ", " ^ plen);
+  emit_terminator ctx
+    ("br " ^ more ^ " -> " ^ l_body ^ ", " ^ l_end);
+  emit_label ctx l_body;
+  let inb = fresh_reg ctx in
+  emit ctx (inb ^ " = ult " ^ i ^ ", " ^ len);
+  emit_terminator ctx
+    ("br " ^ inb ^ " -> " ^ l_next ^ ", " ^ l_false);
+  emit_label ctx l_next;
+  let off = fresh_reg ctx in
+  emit ctx (off ^ " = mul " ^ i ^ ", " ^ string_of_int stride);
+  let base = ptr_slot_copy ctx ptr in
+  let addr = fresh_reg ctx in
+  emit ctx (addr ^ " = ptr_add " ^ base ^ ", " ^ off);
+  let ev = fresh_reg ctx in
+  emit ctx (ev ^ " = load " ^ addr ^ "+0 as " ^ prim_name t);
+  emit ctx ("!" ^ addr);
+  let pbase = ptr_slot_copy ctx pptr in
+  let paddr = fresh_reg ctx in
+  emit ctx (paddr ^ " = ptr_add " ^ pbase ^ ", " ^ off);
+  let pv = fresh_reg ctx in
+  emit ctx (pv ^ " = load " ^ paddr ^ "+0 as " ^ prim_name t);
+  emit ctx ("!" ^ paddr);
+  let same = fresh_reg ctx in
+  emit ctx (same ^ " = eq " ^ ev ^ ", " ^ pv);
+  let l_step = fresh_label ctx "STARTSW_STEP" in
+  emit_terminator ctx
+    ("br " ^ same ^ " -> " ^ l_step ^ ", " ^ l_false);
+  emit_label ctx l_step;
+  emit ctx (i ^ " = add " ^ i ^ ", 1");
+  emit_terminator ctx ("jmp " ^ l_cond);
+  emit_label ctx l_false;
+  emit ctx ("store " ^ slot ^ "+0, 0 as u64");
+  emit_terminator ctx ("jmp " ^ l_end);
+  emit_label ctx l_end;
+  let r = fresh_reg ctx in
+  emit ctx (r ^ " = load " ^ slot ^ "+0 as u64");
+  let c = fresh_reg ctx in
+  emit ctx (c ^ " = ne " ^ r ^ ", 0");
+  (Reg c, Prim Sa_types.I1)
+
+(* [copy_from_slice(src)] into a packed primitive buffer
+   (bob render.rt:4884/5042, text.rt:576/579): lengths must
+   match exactly (panic 32, the bounds caliber). *)
+and lower_copy_from_slice ctx (e : expr) ptr len_text elem
+    stride sptr slen_text : operand * ty =
+  let t =
+    match elem with
+    | Prim t when t <> Sa_types.Ptr -> t
+    | _ ->
+        err e.espan
+          (Printf.sprintf
+             "copy_from_slice over %s elements is not in the \
+              slabob subset (primitive elements only)"
+             (ty_name elem))
+  in
+  let len = len_reg_of ctx len_text in
+  let slen = len_reg_of ctx slen_text in
+  let same = fresh_reg ctx in
+  emit ctx (same ^ " = eq " ^ len ^ ", " ^ slen);
+  let l_go = fresh_label ctx "CFS_GO" in
+  let l_bad = fresh_label ctx "CFS_BAD" in
+  emit_terminator ctx
+    ("br " ^ same ^ " -> " ^ l_go ^ ", " ^ l_bad);
+  emit_label ctx l_bad;
+  emit_terminator ctx "panic(32)";
+  emit_label ctx l_go;
+  let i = fresh_reg ctx in
+  emit ctx (i ^ " = 0 as u64");
+  let l_cond = fresh_label ctx "CFS_COND" in
+  let l_body = fresh_label ctx "CFS_BODY" in
+  let l_end = fresh_label ctx "CFS_END" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx (more ^ " = ult " ^ i ^ ", " ^ len);
+  emit_terminator ctx
+    ("br " ^ more ^ " -> " ^ l_body ^ ", " ^ l_end);
+  emit_label ctx l_body;
+  let off = fresh_reg ctx in
+  emit ctx (off ^ " = mul " ^ i ^ ", " ^ string_of_int stride);
+  let sbase = ptr_slot_copy ctx sptr in
+  let saddr = fresh_reg ctx in
+  emit ctx (saddr ^ " = ptr_add " ^ sbase ^ ", " ^ off);
+  let v = fresh_reg ctx in
+  emit ctx (v ^ " = load " ^ saddr ^ "+0 as " ^ prim_name t);
+  emit ctx ("!" ^ saddr);
+  let base = ptr_slot_copy ctx ptr in
+  let addr = fresh_reg ctx in
+  emit ctx (addr ^ " = ptr_add " ^ base ^ ", " ^ off);
+  emit ctx ("store " ^ addr ^ "+0, " ^ v ^ " as " ^ prim_name t);
+  emit ctx ("!" ^ addr);
+  emit ctx (i ^ " = add " ^ i ^ ", 1");
+  emit_terminator ctx ("jmp " ^ l_cond);
+  emit_label ctx l_end;
+  (Imm "0", Prim Sa_types.Void)
+
+(* [to_vec()] / [into_bytes()] materialisation: push every
+   element of a packed buffer into a fresh Vec (bob
+   csg.rt:1642 span to_vec, ops.rt:1807 chunk to_vec,
+   read.rt:576 slice to_vec, export.rt:410/1132 and
+   files.rt:951 String into_bytes). *)
+and lower_to_vec ctx env (e : expr) ptr len_text elem stride
+    : operand * ty =
+  let dst = vec_home_alloc ctx in
+  let src =
+    packed_iter_make ctx e.espan ptr len_text elem stride
+  in
+  iter_walk ctx e src elem (fun addr _i ->
+      let env' =
+        iter_bind_elem ctx e addr elem "__sla_to_vec_x" env
+      in
+      ignore
+        (vec_push ctx env' e dst elem
+           { edesc = Ident "__sla_to_vec_x"; espan = e.espan }));
+  (Reg dst, Vec_ty elem)
+
+(* [as_flattened()] (bob csg.rt:1071, files.rt:328,
+   mesh.rt:2712): the outer elements are array-shaped slots
+   whose inner fields are packed at their own offsets, so
+   the flattened view materialises a packed copy (a write
+   through the view does not land in the source; bob only
+   reads it) and warns at the call site. *)
+and lower_as_flattened ctx (e : expr) ptr len_text elem
+    src_stride : operand * ty =
+  let (inner, count, offsets) =
+    match flatten_inner_ty ctx e.espan elem with
+    | Some shape -> shape
+    | None ->
+        err e.espan
+          (Printf.sprintf
+             "as_flattened needs an array-shaped element, got \
+              %s, in the slabob subset"
+             (ty_name elem))
+  in
+  let t =
+    match inner with
+    | Prim t when t <> Sa_types.Ptr -> t
+    | _ ->
+        err e.espan
+          (Printf.sprintf
+             "as_flattened over %s inner elements is not in \
+              the slabob subset (primitive elements only)"
+             (ty_name inner))
+  in
+  Sla_error.warn e.espan
+    "as_flattened materialises a packed copy in the slabob \
+     subset (writes through the view do not land in the \
+     source; proof omitted)";
+  let istride = elem_stride t in
+  let len = len_reg_of ctx len_text in
+  let total = fresh_reg ctx in
+  emit ctx
+    (total ^ " = mul " ^ len ^ ", " ^ string_of_int count);
+  let bytes = fresh_reg ctx in
+  emit ctx
+    (bytes ^ " = mul " ^ total ^ ", " ^ string_of_int istride);
+  let alloc_bytes = fresh_reg ctx in
+  emit ctx (alloc_bytes ^ " = add " ^ bytes ^ ", 8");
+  let dst = str_buf_alloc ctx "alloc" alloc_bytes in
+  let i = fresh_reg ctx in
+  emit ctx (i ^ " = 0 as u64");
+  let l_cond = fresh_label ctx "FLAT_COND" in
+  let l_body = fresh_label ctx "FLAT_BODY" in
+  let l_end = fresh_label ctx "FLAT_END" in
+  emit_label ctx l_cond;
+  let more = fresh_reg ctx in
+  emit ctx (more ^ " = ult " ^ i ^ ", " ^ len);
+  emit_terminator ctx
+    ("br " ^ more ^ " -> " ^ l_body ^ ", " ^ l_end);
+  emit_label ctx l_body;
+  let soff = fresh_reg ctx in
+  emit ctx
+    (soff ^ " = mul " ^ i ^ ", " ^ string_of_int src_stride);
+  let sbase = ptr_slot_copy ctx ptr in
+  let saddr = fresh_reg ctx in
+  emit ctx (saddr ^ " = ptr_add " ^ sbase ^ ", " ^ soff);
+  let doff0 = fresh_reg ctx in
+  emit ctx
+    (doff0 ^ " = mul " ^ i ^ ", "
+     ^ string_of_int (count * istride));
+  List.iteri
+    (fun j foff ->
+       let v = fresh_reg ctx in
+       emit ctx
+         (v ^ " = load " ^ saddr ^ "+" ^ string_of_int foff
+          ^ " as " ^ prim_name t);
+       let doff = fresh_reg ctx in
+       emit ctx
+         (doff ^ " = add " ^ doff0 ^ ", "
+          ^ string_of_int (j * istride));
+       let dbase = ptr_slot_copy ctx dst in
+       let daddr = fresh_reg ctx in
+       emit ctx (daddr ^ " = ptr_add " ^ dbase ^ ", " ^ doff);
+       emit ctx
+         ("store " ^ daddr ^ "+0, " ^ v ^ " as " ^ prim_name t);
+       emit ctx ("!" ^ daddr))
+    offsets;
+  emit ctx ("!" ^ saddr);
+  emit ctx (i ^ " = add " ^ i ^ ", 1");
+  emit_terminator ctx ("jmp " ^ l_cond);
+  emit_label ctx l_end;
+  emit_str_nul ctx dst bytes;
+  Hashtbl.replace ctx.str_lens dst total;
+  Hashtbl.replace ctx.str_durable dst true;
+  (Reg dst, Slice_ty inner)
+
+
 (* Lower a Vec-valued expression to its home register and
    element type. *)
 and lower_vec_value ctx env ?expected (e : expr) : string * ty =
@@ -11947,6 +13064,71 @@ and vec_index_addr ctx env home elem (idx : expr) =
 
 (* Element home of a Vec index expression (for struct/enum/Vec
    elements): bounds-checked, out-of-bounds panics 32. *)
+(* slabob r9b: element slot address of an iterator index
+   ([__for_coll[idx]] in the for-head adaptor desugar):
+   bounds-checked against the descriptor count, addressed
+   through first/step so skip/take/rev/step_by windows and
+   materialised enumerate/zip/chain sequences all read (and
+   [&mut]-write) the live slot. *)
+and iter_index_addr ctx env desc elem (idx : expr) =
+  let stride = vec_elem_stride ctx idx.espan elem in
+  let (oix, tix) =
+    lower_expr ctx env ~expected:(Some (Prim Sa_types.I64)) idx
+  in
+  (match tix with
+   | Prim t when is_integer_ty t -> ()
+   | _ -> err idx.espan "iterator index must be an integer");
+  let ix =
+    match tix with
+    | Prim t ->
+        ensure_reg ctx (convert ctx idx.espan oix t Sa_types.I64)
+          Sa_types.I64
+    | _ -> ensure_reg ctx oix Sa_types.I64
+  in
+  let count = iter_desc_load ctx desc 16 "u64" in
+  let inb = fresh_reg ctx in
+  emit ctx
+    ((inb) ^ " = ult " ^ ((operand_text ix)) ^ ", " ^ (count));
+  let l_hit = fresh_label ctx "IIDX_HIT" in
+  let l_miss = fresh_label ctx "IIDX_MISS" in
+  emit_terminator ctx
+    ("br " ^ (inb) ^ " -> " ^ (l_hit) ^ ", " ^ (l_miss));
+  emit_label ctx l_hit;
+  let vhome = iter_desc_load ctx desc 0 "ptr" in
+  let buf = vec_load_buf ctx vhome in
+  let first = iter_desc_load ctx desc 8 "i64" in
+  let step = iter_desc_load ctx desc 24 "i64" in
+  let ioff = fresh_reg ctx in
+  emit ctx ((ioff) ^ " = mul " ^ ((operand_text ix)) ^ ", " ^ (step));
+  let sidx = fresh_reg ctx in
+  emit ctx ((sidx) ^ " = add " ^ (first) ^ ", " ^ (ioff));
+  let off = fresh_reg ctx in
+  emit ctx
+    ((off) ^ " = mul " ^ (sidx) ^ ", " ^ string_of_int (stride));
+  let ptr = fresh_reg ctx in
+  emit ctx ((ptr) ^ " = ptr_add " ^ (buf) ^ ", " ^ (off));
+  canon_replace ctx ptr (vec_canon ctx buf ^ "+dyn");
+  (ptr, l_miss)
+
+and iter_elem_home ctx env (e : expr) : string * ty =
+  match e.edesc with
+  | Index (target, idx) ->
+      (match static_ty ctx env target with
+       | Some (Iter_ty elem) ->
+           let (desc, _elem) = lower_iter_value ctx env target in
+           let (ptr, l_miss) = iter_index_addr ctx env desc elem idx in
+           let l_end = fresh_label ctx "IIDX_END" in
+           emit_terminator ctx ("jmp " ^ (l_end));
+           emit_label ctx l_miss;
+           emit_terminator ctx "panic(32)";
+           emit_label ctx l_end;
+           (ptr, elem)
+       | _ ->
+           err e.espan
+             "internal: iterator element home of a non-iterator \
+              index")
+  | _ -> err e.espan "internal: iterator element home of a non-index"
+
 and vec_elem_home ctx env (e : expr) : string * ty =
   match e.edesc with
   | Index (target, idx) ->
@@ -11967,6 +13149,71 @@ and vec_elem_home ctx env (e : expr) : string * ty =
            (ptr, elem)
        | _ -> err e.espan "internal: vec element home of a non-Vec index")
   | _ -> err e.espan "internal: vec element home of a non-index"
+
+(* slabob r9b: iterator element read, mirroring the Vec
+   index read over the descriptor slot. *)
+and lower_iter_index_read ctx env (e : expr) target idx elem
+    : operand * ty =
+  match elem with
+  | Struct_ty _ | Enum_ty _ | Vec_ty _ ->
+      let (ptr, _elem) = iter_elem_home ctx env e in
+      (Reg ptr, elem)
+  | Prim Sa_types.Ptr | Slice_ty _ ->
+      let (desc, _elem) = lower_iter_value ctx env target in
+      let result = fresh_reg ctx in
+      emit ctx ((result) ^ " = 0 as ptr");
+      let len_result = fresh_reg ctx in
+      emit ctx ((len_result) ^ " = 0 as u64");
+      let (ptr, l_miss) = iter_index_addr ctx env desc elem idx in
+      let v = fresh_reg ctx in
+      emit ctx ((v) ^ " = load " ^ (ptr) ^ "+0 as ptr");
+      emit ctx ((result) ^ " = " ^ (v));
+      let lv = fresh_reg ctx in
+      emit ctx ((lv) ^ " = load " ^ (ptr) ^ "+8 as u64");
+      emit ctx ((len_result) ^ " = " ^ (lv));
+      let l_end = fresh_label ctx "IIDX_END" in
+      emit_terminator ctx ("jmp " ^ (l_end));
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      Hashtbl.replace ctx.str_lens result len_result;
+      Hashtbl.replace ctx.str_durable result true;
+      (Reg result, elem)
+  | Prim t ->
+      let (desc, _elem) = lower_iter_value ctx env target in
+      let result = fresh_reg ctx in
+      emit ctx ((result) ^ " = 0 as " ^ ((prim_name t)));
+      let (ptr, l_miss) = iter_index_addr ctx env desc elem idx in
+      let v = fresh_reg ctx in
+      emit ctx ((v) ^ " = load " ^ (ptr) ^ "+0 as " ^ ((prim_name t)));
+      let cv = copy_operand ctx e.espan (Reg v) t in
+      emit ctx ((result) ^ " = " ^ ((operand_text cv)));
+      let l_end = fresh_label ctx "IIDX_END" in
+      emit_terminator ctx ("jmp " ^ (l_end));
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      (Reg result, Prim t)
+  | Rc_ty _ ->
+      let (desc, _elem) = lower_iter_value ctx env target in
+      let result = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = 0 as ptr" result);
+      let (ptr, l_miss) = iter_index_addr ctx env desc elem idx in
+      let v = fresh_reg ctx in
+      emit ctx (Printf.sprintf "%s = load %s+0 as ptr" v ptr);
+      emit ctx (Printf.sprintf "%s = %s" result v);
+      let l_end = fresh_label ctx "IIDX_END" in
+      emit_terminator ctx (Printf.sprintf "jmp %s" l_end);
+      emit_label ctx l_miss;
+      emit_terminator ctx "panic(32)";
+      emit_label ctx l_end;
+      (Reg result, elem)
+  | _ ->
+      err e.espan
+        (Printf.sprintf
+           "iterator over %s elements is not in the sla unit \
+            20 subset"
+           (ty_name elem))
 
 and lower_vec_index_read ctx env (e : expr) target idx elem
     : operand * ty =
@@ -15543,6 +16790,9 @@ and aggregate_home ctx env (e : expr) : string * ty =
                  | Some (Slice_ty _) ->
                      let (ptr, _elem) = slice_elem_home ctx env e in
                      (ptr, elem)
+                 | Some (Iter_ty _) ->
+                     let (ptr, _elem) = iter_elem_home ctx env e in
+                     (ptr, elem)
                  | Some (Struct_ty _) -> (
                      (* slabob r8a GHA fix: tuple-pattern
                         desugar indexes the scrutinee
@@ -17335,6 +18585,12 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
         let (text, len_text) = string_operand ctx env d in
         Hashtbl.replace ctx.str_lens text len_text;
         ("__sla_opt_default", (text, payload, false)) :: env
+    | Slice_ty _ ->
+        (* slabob r9c2: [get(lo..).unwrap_or(&[])] (bob
+           read.rt:576) -- the default is a slice pair. *)
+        let (ptr, len_text, _e) = slice_pair ctx env d in
+        Hashtbl.replace ctx.str_lens ptr len_text;
+        ("__sla_opt_default", (ptr, payload, false)) :: env
     | Prim _ ->
         let (opnd, ty) = lower_expr ctx env ~expected:(Some payload) d in
         let opnd = coerce ctx d.espan opnd ty payload in
@@ -17455,7 +18711,7 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
   | "unwrap_or", [ d ] ->
       let env_d = bind_default d in
       (match payload with
-       | Prim Sa_types.Ptr ->
+       | Prim Sa_types.Ptr | Slice_ty _ ->
            let pair = fresh_reg ctx in
            emit ctx ((pair) ^ " = stack_alloc 16");
            let (l_some, l_none, l_end) = branch_on_tag () in
@@ -17464,8 +18720,18 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
            emit_terminator ctx ("jmp " ^ (l_end));
            emit_label ctx l_none;
            let (text, len_text) =
-             string_operand ctx env_d
-               { edesc = Ident "__sla_opt_default"; espan = e.espan }
+             match payload with
+             | Slice_ty _ ->
+                 let (ptr, len_text, _e) =
+                   slice_pair ctx env_d
+                     { edesc = Ident "__sla_opt_default";
+                       espan = e.espan }
+                 in
+                 (ptr, len_text)
+             | _ ->
+                 string_operand ctx env_d
+                   { edesc = Ident "__sla_opt_default";
+                     espan = e.espan }
            in
            emit ctx ("store " ^ (pair) ^ "+0, " ^ (text) ^ " as ptr");
            emit ctx ("store " ^ (pair) ^ "+8, " ^ (len_text) ^ " as u64");
@@ -17477,7 +18743,7 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
            emit ctx ((l) ^ " = load " ^ (pair) ^ "+8 as u64");
            Hashtbl.replace ctx.str_lens p l;
            Hashtbl.replace ctx.str_durable p false;
-           (Reg p, Prim Sa_types.Ptr)
+           (Reg p, payload)
        | _ ->
            let result = make_result_slot ctx e.espan payload 1 in
            let (l_some, l_none, l_end) = branch_on_tag () in
@@ -17587,10 +18853,14 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
                 (ty_name payload)))
   | "unwrap_or_default", _ ->
       err e.espan "unwrap_or_default takes no arguments"
-  | "copied", [] ->
+  | ("copied" | "cloned"), []
+    when mname = "copied" || Sla_error.is_rattle_compat () ->
       (* Plain-[Option] [copied]: [Option<&T>] dereferences to
          [Option<T>]; a plain copyable payload is the identity
-         copy (fresh home, source untouched). *)
+         copy (fresh home, source untouched).  [cloned]
+         (slabob r9c2, bob mesh.rt:286/288
+         [Option<&Arc<T>>], lang.rt:3351) additionally clones
+         Rc/Arc handles, strings and Vec payloads. *)
       (match payload with
        | Ref_ty elem | Mut_ref_ty elem ->
            let rname = opt_enum_name elem in
@@ -17606,6 +18876,21 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
            emit ctx
              ((ptr) ^ " = load " ^ (home) ^ "+" ^ string_of_int (payload_off) ^ " as ptr");
            (match elem with
+            | Prim Sa_types.Ptr when mname = "cloned" ->
+                let sp = fresh_reg ctx in
+                emit ctx (sp ^ " = load " ^ ptr ^ "+0 as ptr");
+                let sl = fresh_reg ctx in
+                emit ctx (sl ^ " = load " ^ ptr ^ "+8 as u64");
+                let alloc_bytes = fresh_reg ctx in
+                emit ctx (alloc_bytes ^ " = add " ^ sl ^ ", 8");
+                let dst = str_buf_alloc ctx "alloc" alloc_bytes in
+                copy_string_into ctx dst (sp, sl);
+                emit ctx
+                  (Printf.sprintf "store %s+%d, %s as ptr"
+                     result_home u_off dst);
+                emit ctx
+                  (Printf.sprintf "store %s+%d, %s as u64"
+                     result_home (u_off + 8) sl)
             | Prim t ->
                 let v = fresh_reg ctx in
                 emit ctx
@@ -17615,12 +18900,28 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
             | Struct_ty _ | Enum_ty _ ->
                 copy_aggregate ctx e.espan
                   (addr_of ctx result_home u_off) ptr elem
+            | Rc_ty (kind, _) when mname = "cloned" ->
+                let h = fresh_reg ctx in
+                emit ctx (h ^ " = load " ^ ptr ^ "+0 as ptr");
+                let cloned =
+                  rc_clone_handle_from_load ctx kind (Reg h)
+                in
+                emit ctx
+                  (Printf.sprintf "store %s+%d, %s as ptr"
+                     result_home u_off cloned)
+            | Vec_ty velem when mname = "cloned" ->
+                vec_copy_into ctx e.espan
+                  (addr_of ctx result_home u_off) ptr velem
+            | Array_ty _ when mname = "cloned" ->
+                copy_bytes ctx
+                  (addr_of ctx result_home u_off) ptr
+                  (aggregate_size ctx e.espan elem)
             | _ ->
                 err e.espan
                   (Printf.sprintf
-                     "Option.copied payloads of type %s are not in \
+                     "Option.%s payloads of type %s are not in \
                       the sla subset"
-                     (ty_name payload)));
+                     mname (ty_name payload)));
            emit ctx
              ("store " ^ (result_home) ^ "+0, " ^ Int64.to_string (rdisc) ^ " as i64");
            emit_terminator ctx ("jmp " ^ (l_end));
@@ -17640,7 +18941,8 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
                 "Option.copied payloads of type %s are not in the \
                  sla subset"
                 (ty_name payload)))
-  | "copied", _ -> err e.espan "copied takes no arguments"
+  | ("copied" | "cloned"), _ ->
+      err e.espan (mname ^ " takes no arguments")
   | "unwrap_or_else", [ c ] ->
       let (params, body, denv) = opt_closure c in
       if params <> [] then
@@ -17894,6 +19196,54 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
       emit_label ctx l_end;
       ctx.closure_depth <- ctx.closure_depth - 1;
       (Reg result_home, Enum_ty tname)
+  | "is_some_and", [ c ] when Sla_error.is_rattle_compat () ->
+      (* slabob r9c2 (bob 12 sites): [Some] runs the closure
+         on the payload, [None] is false; the receiver is
+         borrowed, not consumed. *)
+      let (params, body, denv) = opt_closure c in
+      let pname =
+        match params with
+        | [ p ] -> p.cpname
+        | _ ->
+            err e.espan
+              "Option.is_some_and takes a one-parameter                closure in the slabob subset"
+      in
+      if ctx.closure_depth >= 64 then
+        err e.espan
+          "closure expansion nested too deeply in the slabob            subset (inline expansion limit 64)";
+      ctx.closure_depth <- ctx.closure_depth + 1;
+      let slot = fresh_reg ctx in
+      emit ctx (slot ^ " = stack_alloc 8");
+      emit ctx ("store " ^ slot ^ "+0, 0 as u64");
+      let (l_some, l_none, l_end) = branch_on_tag () in
+      emit_label ctx l_some;
+      let env' =
+        bind_payload_field ctx denv e.espan home payload
+          payload_off pname
+      in
+      let (cond, cty) =
+        lower_expr ctx env' ~expected:(Some (Prim Sa_types.I1))
+          body
+      in
+      if cty <> Prim Sa_types.I1 then
+        err body.espan
+          (Printf.sprintf
+             "Option.is_some_and closure returns %s; it must               return bool in the slabob subset"
+             (ty_name cty));
+      let cv = fresh_reg ctx in
+      emit ctx
+        (cv ^ " = ne " ^ operand_text cond ^ ", 0");
+      emit ctx ("store " ^ slot ^ "+0, " ^ cv ^ " as u64");
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_none;
+      emit_terminator ctx ("jmp " ^ l_end);
+      emit_label ctx l_end;
+      ctx.closure_depth <- ctx.closure_depth - 1;
+      let r = fresh_reg ctx in
+      emit ctx (r ^ " = load " ^ slot ^ "+0 as u64");
+      let c2 = fresh_reg ctx in
+      emit ctx (c2 ^ " = ne " ^ r ^ ", 0");
+      (Reg c2, Prim Sa_types.I1)
   | "ok_or", [ d ] when Sla_error.is_rattle_compat () ->
       let err_ty =
         match
@@ -19086,6 +20436,12 @@ and lower_prim_builtin ctx env (e : expr) recv
                 a b
             in
             (Reg (select cond a b t), Prim t)
+        | "is_ascii_digit" ->
+            arity 0;
+            let a = eval_recv () in
+            let lo = emit_op (cmp_op `Ge) a "48" in
+            let hi = emit_op (cmp_op `Le) a "57" in
+            (Reg (emit_op "and" lo hi), Prim Sa_types.I1)
         | "clamp" ->
             arity 2;
             let a = eval_recv () in
@@ -20071,7 +21427,9 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
          borrow the buffer, so those keep the root. *)
       if
         fresh_value_kind recv
-        && not (List.mem mname [ "iter"; "into_iter"; "as_ptr" ])
+        && not
+             (List.mem mname
+                [ "iter"; "into_iter"; "iter_mut"; "as_ptr" ])
       then
         ctx.pending_temp_roots <-
           (home, Vec_ty elem) :: ctx.pending_temp_roots;
@@ -20249,11 +21607,32 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                   "by Vec into_iter"
             | None -> ());
            (Reg (vec_iter_make ctx home), Iter_ty elem)
-       | ("iter" | "into_iter"), _ ->
+       | "iter_mut", [] ->
+           (* slabob r9b: the descriptor walks the live Vec
+              home, so for-head [&mut] binders write through
+              the element slot into the source. *)
+           (match place_of_expr recv with
+            | Some place -> check_place_read ctx e.espan place
+            | None -> ());
+           (Reg (vec_iter_make ctx home), Iter_ty elem)
+       | ("iter" | "into_iter" | "iter_mut"), _ ->
            err e.espan "iter takes no arguments"
        | "sum", [] ->
            iter_sum ctx e (vec_iter_make ctx home) elem
        | "sum", _ -> err e.espan "sum takes no arguments"
+       | "count", [] -> iter_count ctx e (vec_iter_make ctx home)
+       | "count", _ -> err e.espan "count takes no arguments"
+       | ("any" | "all"), [ c ] ->
+           iter_any_all ctx env e (vec_iter_make ctx home) elem
+             mname c
+       | ("any" | "all"), _ ->
+           err e.espan
+             (mname ^ " takes exactly one argument (a closure)")
+       | "position", [ c ] ->
+           iter_position ctx env e (vec_iter_make ctx home) elem c
+       | "position", _ ->
+           err e.espan
+             "position takes exactly one argument (a closure)"
        | "reserve", [ arg ] ->
            let (kopnd, kty) =
              lower_expr ctx env ~expected:(Some (Prim Sa_types.U64))
@@ -20293,6 +21672,52 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            (Imm "0", Prim Sa_types.Void)
        | "truncate", _ ->
            err e.espan "Vec.truncate takes exactly one argument"
+       | "retain", [ c ] when Sla_error.is_rattle_compat () ->
+           lower_vec_retain ctx env e home elem c
+       | "binary_search", [ k ]
+         when Sla_error.is_rattle_compat () ->
+           let buf = vec_load_buf ctx home in
+           let len = vec_load_len ctx home in
+           let wide =
+             match elem with
+             | Prim t when is_signed_ty t -> Sa_types.I64
+             | _ -> Sa_types.U64
+           in
+           lower_binary_search ctx env e buf len elem
+             (vec_elem_stride ctx e.espan elem) wide k
+       | "starts_with", [ a ] when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = vec_slice_pair ctx home elem in
+           let (pptr, plen, _pe) = slice_pair ctx env a in
+           lower_starts_with ctx e ptr len elem
+             (slice_elem_stride ctx e.espan elem) pptr plen
+       | "to_vec", [] when Sla_error.is_rattle_compat () ->
+           let dst = vec_home_alloc ctx in
+           vec_copy_into ctx e.espan dst home elem;
+           (Reg dst, Vec_ty elem)
+       | "collect", [] when Sla_error.is_rattle_compat () -> (
+           (* [iter().map(f).collect()] (bob cli.rt:1225): the
+              map/filter receiver already materialised the Vec,
+              so collect is the identity on that fresh home
+              (and the home stops being a statement temp). *)
+           match recv.edesc with
+           | Method_call (_, ("map" | "filter"), _) ->
+               ctx.pending_temp_roots <-
+                 List.filter
+                   (fun (h, _) -> h <> home)
+                   ctx.pending_temp_roots;
+               (Reg home, Vec_ty elem)
+           | _ ->
+               err e.espan
+                 "collect on a Vec receiver is only modelled                   after map/filter materialisation in the                   slabob subset")
+       | "as_flattened", [] when Sla_error.is_rattle_compat () ->
+           let buf = vec_load_buf ctx home in
+           let len = vec_load_len ctx home in
+           lower_as_flattened ctx e buf len elem
+             (vec_elem_stride ctx e.espan elem)
+       | "copy_from_slice", [ _ ]
+         when Sla_error.is_rattle_compat () ->
+           err e.espan
+             "copy_from_slice needs a slice/array receiver in               the slabob subset (a Vec slice view is a packed               copy for narrow elements, so the write would               not land)"
        | _ ->
            err e.espan
              (Printf.sprintf
@@ -20319,13 +21744,19 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            let (ptr, _len, _e) = slice_pair ctx env recv in
            (Reg ptr, Slice_ty elem)
        | "clone", _ -> err e.espan "clone takes no arguments"
-       | ("iter" | "into_iter"), [] ->
+       | ("iter" | "into_iter" | "iter_mut"), [] ->
+           if mname = "iter_mut" then
+             Sla_error.warn e.espan
+               "slice iter_mut() walks a snapshot copy in the \
+                slabob subset (downgrade: writes through the \
+                elements do not land in the slice source; \
+                proof omitted)";
            let (ptr, len, _e) = slice_pair ctx env recv in
            (Reg
               (packed_iter_make ctx e.espan ptr len elem
                  (slice_elem_stride ctx e.espan elem)),
             Iter_ty elem)
-       | ("iter" | "into_iter"), _ ->
+       | ("iter" | "into_iter" | "iter_mut"), _ ->
            err e.espan "iter takes no arguments"
        | "as_ptr", [] ->
            let (ptr, _len, _e) = slice_pair ctx env recv in
@@ -20336,6 +21767,35 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            Hashtbl.replace ctx.str_lens text len_text;
            (Reg text, Prim Sa_types.Ptr)
        | "as_str", _ -> err e.espan "as_str takes no arguments"
+       | "binary_search", [ k ]
+         when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let load_ty =
+             match elem with
+             | Prim t -> t
+             | _ -> Sa_types.U64
+           in
+           lower_binary_search ctx env e ptr len elem
+             (slice_elem_stride ctx e.espan elem) load_ty k
+       | "starts_with", [ a ] when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let (pptr, plen, _pe) = slice_pair ctx env a in
+           lower_starts_with ctx e ptr len elem
+             (slice_elem_stride ctx e.espan elem) pptr plen
+       | "to_vec", [] when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           lower_to_vec ctx env e ptr len elem
+             (slice_elem_stride ctx e.espan elem)
+       | "copy_from_slice", [ a ]
+         when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let (sptr, slen, _se) = slice_pair ctx env a in
+           lower_copy_from_slice ctx e ptr len elem
+             (slice_elem_stride ctx e.espan elem) sptr slen
+       | "as_flattened", [] when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           lower_as_flattened ctx e ptr len elem
+             (slice_elem_stride ctx e.espan elem)
        | _ ->
            err e.espan
              (Printf.sprintf
@@ -20353,7 +21813,9 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
          are temporaries, not places, and stay unaffected. *)
       (match mname with
        | "rev" | "skip" | "take" | "count" | "sum" | "find"
-       | "max" | "fold" | "map" | "filter" | "copied" -> (
+       | "max" | "fold" | "map" | "filter" | "copied" | "any"
+       | "all" | "position" | "enumerate" | "zip" | "chain"
+       | "step_by" | "collect" -> (
            match recv.edesc with
            | Ident name when List.mem_assoc name env ->
                mark_place_moved ctx env e.espan name
@@ -20398,13 +21860,49 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
              "filter takes exactly one argument (a closure)"
        | "copied", [] -> (Reg (iter_desc_copy ctx desc), Iter_ty elem)
        | "copied", _ -> err e.espan "copied takes no arguments"
+       | ("any" | "all"), [ c ] ->
+           iter_any_all ctx env e desc elem mname c
+       | ("any" | "all"), _ ->
+           err e.espan
+             (mname ^ " takes exactly one argument (a closure)")
+       | "position", [ c ] -> iter_position ctx env e desc elem c
+       | "position", _ ->
+           err e.espan
+             "position takes exactly one argument (a closure)"
+       | "enumerate", [] -> iter_enumerate ctx env e recv desc elem
+       | "enumerate", _ -> err e.espan "enumerate takes no arguments"
+       | "zip", [ other ] -> iter_zip ctx env e recv desc elem other
+       | "zip", _ -> err e.espan "zip takes exactly one argument"
+       | "chain", [ other ] ->
+           iter_chain ctx env e recv desc elem other
+       | "chain", _ -> err e.espan "chain takes exactly one argument"
+       | "step_by", [ arg ] ->
+           (Reg (iter_step_by ctx env e desc arg), Iter_ty elem)
+       | "step_by", _ ->
+           err e.espan "step_by takes exactly one argument"
+       | "len", [] -> iter_count ctx e desc
+       | "len", _ -> err e.espan "len takes no arguments"
+       | "collect", [] when Sla_error.is_rattle_compat () ->
+           let dst = vec_home_alloc ctx in
+           iter_walk ctx e desc elem (fun addr _i ->
+               let env' =
+                 iter_bind_elem ctx e addr elem
+                   "__sla_collect_x" env
+               in
+               ignore
+                 (vec_push ctx env' e dst elem
+                    { edesc = Ident "__sla_collect_x";
+                      espan = e.espan }));
+           (Reg dst, Vec_ty elem)
+       | "collect", _ -> err e.espan "collect takes no arguments"
        | _ ->
            err e.espan
              (Printf.sprintf
                 "iterator has no method '%s' in sla unit 20 \
                  (the iterator method surface is rev, skip, \
-                 take, count, sum, find, max, fold, map, \
-                 filter and copied)"
+                 take, step_by, chain, enumerate, zip, count, \
+                 sum, find, max, fold, map, filter, copied, \
+                 any, all and position)"
                 mname))
   | Some (Enum_ty tname)
     when mname = "clone"
@@ -20931,7 +22429,13 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
             | Some place -> check_place_read ctx e.espan place
             | None -> ());
            (Imm (string_of_int n), Prim Sa_types.I32)
-       | "iter", [] ->
+       | ("iter" | "iter_mut"), [] ->
+           if mname = "iter_mut" then
+             Sla_error.warn e.espan
+               "array iter_mut() walks a snapshot copy in the \
+                slabob subset (downgrade: writes through the \
+                elements do not land in the array source; \
+                proof omitted)";
            (match place_of_expr recv with
             | Some place -> check_place_read ctx e.espan place
             | None -> ());
@@ -20968,7 +22472,7 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
                  (string_of_int n) elem
                  (array_elem_stride ctx e.espan elem)),
             Iter_ty elem)
-       | ("iter" | "into_iter"), _ ->
+       | ("iter" | "into_iter" | "iter_mut"), _ ->
            err e.espan "iter takes no arguments"
        | "as_ptr", [] ->
            (match place_of_expr recv with
@@ -20980,6 +22484,33 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            let (home, _elem, _n) = lower_array_value ctx env recv in
            (Reg home, Ref_ty elem)
        | "as_ptr", _ -> err e.espan "as_ptr takes no arguments"
+       | "binary_search", [ k ]
+         when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let load_ty =
+             match elem with Prim t -> t | _ -> Sa_types.U64
+           in
+           lower_binary_search ctx env e ptr len elem
+             (array_elem_stride ctx e.espan elem) load_ty k
+       | "starts_with", [ a ] when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let (pptr, plen, _pe) = slice_pair ctx env a in
+           lower_starts_with ctx e ptr len elem
+             (array_elem_stride ctx e.espan elem) pptr plen
+       | "to_vec", [] when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           lower_to_vec ctx env e ptr len elem
+             (array_elem_stride ctx e.espan elem)
+       | "copy_from_slice", [ a ]
+         when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           let (sptr, slen, _se) = slice_pair ctx env a in
+           lower_copy_from_slice ctx e ptr len elem
+             (array_elem_stride ctx e.espan elem) sptr slen
+       | "as_flattened", [] when Sla_error.is_rattle_compat () ->
+           let (ptr, len, _e) = slice_pair ctx env recv in
+           lower_as_flattened ctx e ptr len elem
+             (array_elem_stride ctx e.espan elem)
        | _ ->
            err e.espan
              (Printf.sprintf
@@ -21014,6 +22545,20 @@ and lower_method_call ctx env (e : expr) recv mname args : operand * ty =
            let (text, _len) = string_operand ctx env recv in
            (Reg text, Ref_ty (Prim Sa_types.U8))
        | "as_ptr", _ -> err e.espan "as_ptr takes no arguments"
+       | "starts_with", [ a ] when Sla_error.is_rattle_compat () ->
+           let (text, len_text) = string_operand ctx env recv in
+           let (ptext, plen_text) = string_operand ctx env a in
+           lower_starts_with ctx e text len_text
+             (Prim Sa_types.U8) 1 ptext plen_text
+       | "into_bytes", [] when Sla_error.is_rattle_compat () ->
+           let (text, len_text) = string_operand ctx env recv in
+           (match recv.edesc with
+            | Ident name when List.mem_assoc name env ->
+                mark_place_moved ctx env e.espan name
+                  "by String into_bytes"
+            | _ -> ());
+           lower_to_vec ctx env e text len_text
+             (Prim Sa_types.U8) 1
        | _ ->
            err e.espan
              (Printf.sprintf
@@ -22732,12 +24277,30 @@ and lower_call ctx env ~expected (e : expr) name args =
     | [] ->
         err e.espan "simd_swizzle! needs a value and lane indices"
   end else begin
-  if name = "__sla_range" || name = "__sla_range_end" then
+  if name = "__sla_range" then begin
+    (* slabob r9b: a range value lowers to an iterator over
+       its materialised values, so the whole iterator
+       surface ([(0..n).any(...)], for-head adaptors, a
+       bound range) works through the descriptor.  An open
+       end ([lo..] outside get/index) stays loud. *)
+    match args with
+    | [ lo; { edesc = Call ("__sla_range_end", []); _ } ] ->
+        err e.espan
+          "open-ended range values (lo..) are not in the sla \
+           subset (slabob recorded blocker: only bounded \
+           lo..hi ranges iterate; get(lo..) / a[lo..] keep \
+           their fused forms)"
+    | [ lo; hi ] ->
+        let (desc, elem) = lower_range_iter ctx env e lo hi in
+        (Reg desc, Iter_ty elem)
+    | _ -> err e.espan "internal: malformed range value"
+  end else if name = "__sla_range_end" then
     err e.espan
       "range values (lo..hi) are not in the sla subset yet \
        (slabob P0-B recorded blocker: no Range type or \
        get(range) surface; index with a[i] or a[lo..hi] \
-       directly)";
+       directly)"
+  else begin
   match List.assoc_opt name env with
   | Some (reg, Closure_ty _, _) ->
       (* A closure binding shadows function names (unit 12). *)
@@ -23829,6 +25392,7 @@ and lower_call ctx env ~expected (e : expr) name args =
    [break]/[continue] in the body bind to loops inside the
    body, so the caller's loop stack is cleared for the
    expansion and restored after it. *)
+  end
   end
 
 and lower_macro_call ctx env ~expected (e : expr) (m : macro_decl) args =
@@ -27948,6 +29512,14 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
                               elem idx
                           in
                           (addr_of ctx ptr off, fty, Some l_miss)
+                      | Some (Iter_ty elem) ->
+                          let (desc, _e) =
+                            lower_iter_value ctx env target
+                          in
+                          let (ptr, l_miss) =
+                            iter_index_addr ctx env desc elem idx
+                          in
+                          (addr_of ctx ptr off, fty, Some l_miss)
                       | _ ->
                           let (home, _) = aggregate_home ctx env base in
                           (addr_of ctx home off, fty, None))
@@ -28007,6 +29579,15 @@ and resolve_place ctx env (e : expr) : string * ty * string option =
            | Mut_ref_ty (Vec_ty elem)) ->
            let (home, _e) = lower_vec_value ctx env target in
            let (ptr, l_miss) = vec_index_addr ctx env home elem idx in
+           (ptr, elem, Some l_miss)
+       | Some (Iter_ty elem) ->
+           (* slabob r9b: [&mut] for-head binder over an
+              adaptor chain writes through the descriptor
+              slot into the source. *)
+           let (desc, _e) = lower_iter_value ctx env target in
+           let (ptr, l_miss) =
+             iter_index_addr ctx env desc elem idx
+           in
            (ptr, elem, Some l_miss)
        | Some (Slice_ty elem) ->
            (* A slice element write bounds-checks as a write

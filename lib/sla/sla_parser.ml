@@ -5374,6 +5374,84 @@ and parse_for st =
          collection expression is bound once first. *)
       let body = parse_block st in
       ignore (accept_sym st Sla_lexer.Semicolon);
+      (* slabob r9c2: [for ch in coll.chunks(n)] (bob
+         export.rt:1840, mesh.rt:1330, ops.rt:713/1806)
+         desugars to the index loop over ceil(len/n) chunk
+         slices; the last chunk is short.  [n = 0] divides
+         by zero in the bound, trapping like Rust's panic. *)
+      let chunks =
+        match lo.edesc with
+        | Method_call (coll, "chunks", [ n ]) -> Some (coll, n)
+        | _ -> None
+      in
+      match chunks with
+      | Some (coll, n) ->
+          let idx = Printf.sprintf "__for_idx_%d" sp.start in
+          let nname = Printf.sprintf "__for_chunk_n_%d" sp.start in
+          let ident nm = { edesc = Ident nm; espan = sp } in
+          let int v =
+            { edesc = Int_lit (string_of_int v, None); espan = sp }
+          in
+          let bin op a b = { edesc = Binary (op, a, b); espan = sp } in
+          let (pre, coll_expr) =
+            match coll.edesc with
+            | Ident _ | Field _ | Index _ -> ([], coll)
+            | _ ->
+                let cname =
+                  Printf.sprintf "__for_coll_%d" sp.start
+                in
+                ( [ { sdesc = Let (cname, None, coll); sspan = sp } ],
+                  ident cname )
+          in
+          let len_e =
+            { edesc = Method_call (coll_expr, "len", []);
+              espan = sp }
+          in
+          let lo_e = bin Mul (ident idx) (ident nname) in
+          let hi_raw =
+            bin Mul (bin Add (ident idx) (int 1)) (ident nname)
+          in
+          let hi_e =
+            { edesc =
+                If_expr
+                  ( bin Lt hi_raw len_e,
+                    { stmts = []; tail = Some hi_raw },
+                    Some { stmts = []; tail = Some len_e } );
+              espan = sp }
+          in
+          let chunk_e =
+            { edesc =
+                Call ("__str_slice", [ coll_expr; lo_e; hi_e ]);
+              espan = sp }
+          in
+          let bound =
+            bin Div
+              (bin Sub (bin Add len_e (ident nname)) (int 1))
+              (ident nname)
+          in
+          let loop_stmt =
+            { sdesc =
+                For
+                  ( idx,
+                    int 0,
+                    bound,
+                    { stmts =
+                        destructure_stmts sp ~immutable:false
+                          binder chunk_e
+                        @ body.stmts;
+                      tail = body.tail } );
+              sspan = sp }
+          in
+          { sdesc =
+              Block_stmt
+                { stmts =
+                    pre
+                    @ [ { sdesc = Let (nname, None, n);
+                          sspan = sp };
+                        loop_stmt ];
+                  tail = None };
+            sspan = sp }
+      | None ->
       let (enumerate, lo) =
         match lo.edesc with
         | Method_call (inner, "enumerate", []) -> (true, inner)
@@ -5395,21 +5473,74 @@ and parse_for st =
         | Method_call (inner, "rev", []) -> (true, inner)
         | _ -> (false, lo)
       in
+      (* slabob r9b: adaptor combinations in the for head
+         ([iter_mut().skip(1)], [zip(..).take(n)],
+         [chain(..).enumerate()], [filter(..)],
+         [step_by(3)], range adaptors) desugar to the same
+         index loop over the bound iterator value: the
+         lowering's iterator [len]/index read the descriptor
+         window (skip/take/rev/step_by) or the materialised
+         sequence (enumerate/zip/chain/filter/map), and an
+         [iter_mut] spine yields [&mut elem] writing through
+         the slot.  A materialising adaptor on an [iter_mut]
+         spine copies the elements, so writes do not land in
+         the source: warned with file:line. *)
+      let adaptors =
+        [ "skip"; "take"; "step_by"; "chain"; "filter"; "map";
+          "enumerate"; "zip"; "copied"; "cloned"; "rev" ]
+      in
+      let rec spine_mut e =
+        match e.edesc with
+        | Method_call (_, "iter_mut", []) -> true
+        | Method_call (recv, m, _) when List.mem m adaptors ->
+            spine_mut recv
+        | Ref_mut _ -> true
+        | _ -> false
+      in
+      let rec spine_materialises e =
+        match e.edesc with
+        | Method_call
+            (recv, ("filter" | "map" | "chain" | "zip" | "enumerate"),
+             _) ->
+            ignore recv;
+            true
+        | Method_call (recv, m, _) when List.mem m adaptors ->
+            spine_materialises recv
+        | _ -> false
+      in
+      let is_adaptor_chain e =
+        match e.edesc with
+        | Method_call (_, m, _) -> List.mem m adaptors
+        | Call ("__sla_range", _) -> true
+        | _ -> false
+      in
       (* slabob r8a: [for (a, b) in x.zip(y)] desugars to
          the index loop over the shorter collection, each
          binder reading its own collection element (with
-         [iter_mut] yielding [&mut elem] as usual). *)
+         [iter_mut] yielding [&mut elem] as usual).  Under
+         [enumerate] the zip stays a pair sequence instead. *)
       let zip =
         match lo.edesc with
-        | Method_call (inner, "zip", [ other ]) ->
-            Some (unwrap false inner, unwrap false other)
+        | Method_call (inner, "zip", [ other ]) when not enumerate ->
+            let arm e =
+              let (m, c) = unwrap false e in
+              (m || spine_mut e, c)
+            in
+            Some (arm inner, arm other)
         | _ -> None
       in
       let (mut_elem, coll) =
         match zip with
         | Some ((m, c), _) -> (m, c)
+        | None when is_adaptor_chain lo -> (spine_mut lo, lo)
         | None -> unwrap false lo
       in
+      if mut_elem && zip = None && spine_materialises lo then
+        Sla_error.warn sp
+          "for-head iterator adaptor materialises a copy in \
+           the slabob subset (downgrade: &mut writes through \
+           the binder do not land in the iter_mut source; \
+           proof omitted)";
       let idx = Printf.sprintf "__for_idx_%d" sp.start in
       let bind_coll suffix coll =
         match coll.edesc with
