@@ -10750,7 +10750,8 @@ let test_slabob_rattle () =
   expect_panic "slabob r8cd u128 div zero panics"
     "@rattle_compat; fn main() -> i32 { \
        let a: u128 = 1u128; let b: u128 = 0u128; \
-       return (a / b) as i32; }";
+       return (a / b) as i32; }"
+    101;
   let warns_of src =
     ignore (Sla_frontend.compile_to_sa src);
     List.map snd (Sla_error.warnings ())
