@@ -11998,7 +11998,7 @@ and iter_pair_ty a b =
 
 and iter_expr_has_iter_mut (e : expr) =
   match e.edesc with
-  | Method_call (recv, "iter_mut", []) -> true
+  | Method_call (_recv, "iter_mut", []) -> true
   | Method_call (recv, _, args) ->
       iter_expr_has_iter_mut recv
       || List.exists iter_expr_has_iter_mut args
@@ -12185,7 +12185,7 @@ and iter_position ctx env (e : expr) src elem c : operand * ty =
    step field multiplies, the count becomes ceil(count/k)),
    so write-through for-head binders keep landing in the
    source.  [k = 0] panics like the oracle. *)
-and iter_step_by ctx env (e : expr) src arg =
+and iter_step_by ctx env (_e : expr) src arg =
   let n = iter_count_arg ctx env arg in
   let l_ok = fresh_label ctx "ISTEP_OK" in
   let l_bad = fresh_label ctx "ISTEP_BAD" in
@@ -24284,7 +24284,7 @@ and lower_call ctx env ~expected (e : expr) name args =
        bound range) works through the descriptor.  An open
        end ([lo..] outside get/index) stays loud. *)
     match args with
-    | [ lo; { edesc = Call ("__sla_range_end", []); _ } ] ->
+    | [ _lo; { edesc = Call ("__sla_range_end", []); _ } ] ->
         err e.espan
           "open-ended range values (lo..) are not in the sla \
            subset (slabob recorded blocker: only bounded \

@@ -62,6 +62,23 @@ let err span msg = Sla_error.error span msg
 let fn_out_key name (f : func_decl) =
   (f.fspan.start, f.fspan.stop, name)
 
+(* Slabob r9d: a let-bound plain closure literal with the
+   type environment and the closure scope in force at its
+   definition point.  The scope snapshot is what a [dyn Fn]
+   coercion of an outer closure that captures this one
+   resolves the capture against, so a later rebinding of
+   the same name cannot substitute a different closure
+   body (bob mesh.rt [holds] captured by the [g.first]
+   argument closure). *)
+type closure_binding = {
+  cb_params : closure_param list;
+  cb_body : expr;
+  cb_env : (string * ty) list;
+  cb_scope : closure_scope;
+}
+
+and closure_scope = (string * closure_binding option) list
+
 type ctx = {
   gstructs : (string, struct_decl) Hashtbl.t;
   genums : (string, enum_decl) Hashtbl.t;
@@ -202,13 +219,11 @@ type ctx = {
          a [dyn Fn] capture of such a parameter would
          otherwise be modelled as an owned copy; the
          capture slot must hold the borrow word. *)
-  closure_env :
-    (string
-     * (closure_param list * expr * (string * ty) list)
-       option)
-    list ref;
+  closure_env : closure_scope ref;
       (* let-bound closure literals in scope, so passing
-         [&g] to a [dyn Fn] parameter can defunctionalize;
+         [&g] to a [dyn Fn] parameter can defunctionalize
+         and a [dyn Fn] closure capturing a plain closure
+         can model the capture as an inner pair;
          [None] tombstones a shadowed name *)
   bt_templates : (string * string * string * func_decl) list;
       (* slabob P0-E builtin-target trait templates:
@@ -3530,7 +3545,7 @@ and check_compat ctx span fname bound aty (_a : expr) =
       | Sa_types.F32 | Sa_types.F64 -> true
       | _ -> false
     in
-    let rec field_compat b a =
+    let field_compat b a =
       match (b, a) with
       | Prim x, Prim y ->
           if
@@ -3875,10 +3890,41 @@ and dyn_param_of name ty =
    placeholder return inferred from the body), and the
    capture list for the coercion site's environment
    literal.  A capture that is itself a [dyn Fn] binding
-   travels as its pair; an ordinary closure binding
-   capture stays loud. *)
+   travels as its pair.  Slabob r9d: a capture of an
+   ordinary let-bound closure literal (bob mesh.rt
+   [holds] inside the [g.first] argument closure) is
+   modelled the same way by recursing: the inner closure
+   gets its own helper and environment, and the inner
+   (fn, env) pair is stored in the outer environment
+   slot, so the outer helper calls it through the invoke
+   wrapper exactly like a captured [dyn Fn] binding.
+   The inner environment home is allocated in the same
+   coercion-site frame as the outer one, under the same
+   frame-lifetime assumption.  A closure capture that is
+   not a let-bound literal in the definition-point scope
+   (a computed closure value, a closure parameter) stays
+   loud.  Captures carry the value expression for the
+   environment literal: the capture identifier, or the
+   inner pair construction. *)
+and dyn_pair_expr span helper captures env_name =
+  let env_arg =
+    match captures with
+    | [] -> []
+    | _ ->
+        [ { edesc =
+              Struct_lit
+                ( env_name,
+                  List.map
+                    (fun (name, _ty, value) -> (name, value))
+                    captures,
+                  None );
+            espan = span } ]
+  in
+  { edesc = Call ("__sla_dyn_pair_" ^ helper, env_arg);
+    espan = span }
+
 and dyn_make_helper ctx subst span (sig_ps, sig_ret)
-    (params : closure_param list) body cap_env =
+    (params : closure_param list) body cap_env scope =
   if List.length params <> List.length sig_ps then
     err span
       (Printf.sprintf
@@ -3895,15 +3941,49 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
          match List.assoc_opt name cap_env with
          | Some (Closure_ty (ps, r)) ->
              (match List.assoc_opt name !(ctx.dyn_subst) with
-              | Some _ -> Some (name, Closure_ty (ps, r))
-              | None ->
-                  err span
-                    (Printf.sprintf
-                       "dyn Fn closure captures closure '%s': \
-                        nested plain-closure captures are not \
-                        modelled in the slabob subset \
-                        (recorded blocker)"
-                       name))
+              | Some _ ->
+                  Some
+                    ( name,
+                      Closure_ty (ps, r),
+                      { edesc = Ident name; espan = span } )
+              | None -> (
+                  match List.assoc_opt name scope with
+                  | Some (Some ib)
+                    when not
+                           (List.exists ty_mentions_ty_var ps)
+                         && not (ty_mentions_ty_var r) ->
+                      Sla_error.warn span
+                        (Printf.sprintf
+                           "dyn Fn closure captures plain \
+                            closure '%s': the nested closure \
+                            is modelled as an inner dyn Fn \
+                            (fn, env) pair stored in the \
+                            outer environment (downgrade: \
+                            its captures are snapshotted \
+                            into the inner environment at \
+                            the coercion site, like every \
+                            dyn Fn capture)"
+                           name);
+                      let (ihelper, isig, icaptures, ienv) =
+                        dyn_make_helper ctx subst span
+                          (ps, r) ib.cb_params ib.cb_body
+                          ib.cb_env ib.cb_scope
+                      in
+                      Some
+                        ( name,
+                          Closure_ty (fst isig, snd isig),
+                          dyn_pair_expr span ihelper
+                            icaptures ienv )
+                  | _ ->
+                      err span
+                        (Printf.sprintf
+                           "dyn Fn closure captures closure \
+                            '%s': nested plain-closure \
+                            captures are modelled only for \
+                            a let-bound closure literal in \
+                            scope in the slabob subset \
+                            (recorded blocker)"
+                           name)))
          | Some ty ->
              (* slabob r8c GHA fix: a captured [&]/[&mut]
                 parameter is stored as the borrow word, not
@@ -3916,11 +3996,15 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
                | _, Some false -> Ref_ty ty
                | _, None -> ty
              in
-             Some (name, ty)
+             Some
+               ( name,
+                 ty,
+                 { edesc = Ident name; espan = span } )
          | None -> None)
       free
   in
-  dyn_check_capture_assign span (List.map fst captures) body;
+  dyn_check_capture_assign span
+    (List.map (fun (name, _, _) -> name) captures) body;
   let sig_ret =
     if sig_ret = Ty_var "__dyn_ret" then begin
       let env' =
@@ -3947,11 +4031,11 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
     { sname = env_name; stparams = [];
       sfields =
         List.map
-          (fun (name, ty) -> (name, dyn_storage_ty ty))
+          (fun (name, ty, _) -> (name, dyn_storage_ty ty))
           captures;
       sopaque = false; sspan = span };
   List.iter
-    (fun (name, ty) ->
+    (fun (name, ty, _) ->
        match ty with
        | Mut_ref_ty _ ->
            Sla_error.warn span
@@ -3986,7 +4070,7 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
   in
   let capture_lets =
     List.map
-      (fun (name, ty) ->
+      (fun (name, ty, _) ->
          { sdesc =
              Let
                ( name,
@@ -4019,7 +4103,7 @@ and dyn_make_helper ctx subst span (sig_ps, sig_ret)
   Hashtbl.replace ctx.fn_sigs helper decl;
   let capture_sigs =
     List.filter_map
-      (fun (name, ty) ->
+      (fun (name, ty, _) ->
          match closure_sig_of_ty ty with
          | Some s -> Some (name, s)
          | None -> None)
@@ -4112,41 +4196,22 @@ and dyn_coerce ctx subst env span sig_ ~rewrite (arg : expr) =
     | Ref inner | Ref_mut inner | Borrow inner -> strip inner
     | _ -> a
   in
-  let pair_of_helper helper captures env_name =
-    let env_arg =
-      match captures with
-      | [] -> []
-      | _ ->
-          [ { edesc =
-                Struct_lit
-                  ( env_name,
-                    List.map
-                      (fun (name, _ty) ->
-                         ( name,
-                           { edesc = Ident name;
-                             espan = span } ))
-                      captures,
-                    None );
-              espan = span } ]
-    in
-    { edesc =
-        Call ("__sla_dyn_pair_" ^ helper, env_arg);
-      espan = span }
-  in
-  let from_closure params body cap_env =
+  let from_closure params body cap_env scope =
     let (helper, sig', captures, env_name) =
       dyn_make_helper ctx subst span sig_ params body
-        cap_env
+        cap_env scope
     in
-    (pair_of_helper helper captures env_name, sig')
+    (dyn_pair_expr span helper captures env_name, sig')
   in
   let a = strip arg in
   match a.edesc with
-  | Closure (params, body) -> from_closure params body env
+  | Closure (params, body) ->
+      from_closure params body env !(ctx.closure_env)
   | Ident name -> (
       match List.assoc_opt name !(ctx.closure_env) with
-      | Some (Some (params, body, cap_env)) ->
-          from_closure params body cap_env
+      | Some (Some b) ->
+          from_closure b.cb_params b.cb_body b.cb_env
+            b.cb_scope
       | _ -> (
           match List.assoc_opt name !(ctx.dyn_subst) with
           | Some _ -> (a, sig_)
@@ -4177,7 +4242,7 @@ and dyn_coerce ctx subst env span sig_ ~rewrite (arg : expr) =
                   from_closure params
                     { edesc = Call (name, call_args);
                       espan = span }
-                    env
+                    env []
                   |> fun (e, _) -> (e, (sig_ps, sig_ret))
               | _ ->
                   err span
@@ -8372,7 +8437,12 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
              (name, None) :: !(ctx.closure_env)
        | None, Some (params, body) ->
            ctx.closure_env :=
-             (name, Some (params, body, env))
+             ( name,
+               Some
+                 { cb_params = params;
+                   cb_body = body;
+                   cb_env = env;
+                   cb_scope = !(ctx.closure_env) } )
              :: !(ctx.closure_env)
        | None, None ->
            ctx.closure_env :=

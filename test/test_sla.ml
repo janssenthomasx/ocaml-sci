@@ -10082,6 +10082,44 @@ let test_slabob_rattle () =
        let bump: &dyn Fn() = &|| { *xs.at_mut(0) = 21; }; \
        bump(); return xs[0]; }"
     42;
+  (* Slabob r9d: a [dyn Fn] closure capturing a let-bound
+     plain closure (bob mesh.rt [holds] inside the
+     [g.first] argument closure) models the capture as an
+     inner (fn, env) pair in the outer environment slot,
+     recursively, resolved against the definition-point
+     closure scope so a later shadow cannot substitute. *)
+  expect_run "slabob dyn Fn nested plain capture exit42"
+    "@rattle_compat; \
+     fn first(f: &dyn Fn(usize) -> bool, n: usize) \
+       -> usize { let mut k = 0; \
+       while k < n { if f(k) { return k; } k = k + 1; } \
+       return n; } \
+     fn main() -> i32 { \
+       let mut ps: Vec<i64> = Vec::new(); \
+       ps.push(5); ps.push(9); ps.push(20); \
+       let mut ids: Vec<usize> = Vec::new(); \
+       ids.push(0); ids.push(2); ids.push(1); \
+       let wide = true; let lo = 8; \
+       let holds = |i: usize| { let p = *ps.at(i); \
+         (!wide || p >= lo) && p != 20 }; \
+       if !holds(1) { return 1; } \
+       let k = first(&|k: usize| holds(*ids.at(k)), \
+         ids.len()); \
+       return (*ids.at(k) + 41) as i32; }"
+    42;
+  expect_run "slabob dyn Fn nested plain deep shadow exit42"
+    "@rattle_compat; \
+     fn apply(f: &dyn Fn(i64) -> i64, x: i64) -> i64 { \
+       return f(x); } \
+     fn main() -> i32 { let base = 10; \
+       let inner = |x: i64| x + base; \
+       let mid = |x: i64| inner(x) * 2; \
+       let g = |x: i64| mid(x) + 1; \
+       let mut r = 0; \
+       { let inner = |x: i64| x + 1000; \
+         r = apply(&g, 5) + inner(0) - 1000; } \
+       return (r + 11) as i32; }"
+    42;
   expect_run "slabob generic method fail types exit42"
     "@rattle_compat; \
      struct P { bad: i64 } \
@@ -11254,6 +11292,15 @@ let test_slabob_rattle () =
          contains 0)
       (warns_of src)
   in
+  check "slabob r9d nested plain capture warn"
+    (has_warn
+       "@rattle_compat; \
+        fn apply(f: &dyn Fn(i64) -> i64, x: i64) -> i64 { \
+          return f(x); } \
+        fn main() -> i32 { let k = 1; \
+          let holds = |x: i64| x + k; \
+          return apply(&|x: i64| holds(x), 40) as i32; }"
+       "captures plain closure 'holds'");
   check "slabob r7merge lifetime drop warns"
     (has_warn
        "@rattle_compat; struct P<'a> { s: &'a str } \
