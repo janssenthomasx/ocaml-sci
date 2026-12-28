@@ -15158,6 +15158,20 @@ and aggregate_home ctx env (e : expr) : string * ty =
                  | Some (Slice_ty _) ->
                      let (ptr, _elem) = slice_elem_home ctx env e in
                      (ptr, elem)
+                 | Some (Struct_ty _) -> (
+                     (* slabob r8a GHA fix: tuple-pattern
+                        desugar indexes the scrutinee
+                        ([__sla_pat[0]]); a heterogeneous
+                        tuple is the generated numeric-field
+                        struct, so the index is that field. *)
+                     match e.edesc with
+                     | Index (target, { edesc = Int_lit (lexeme, _); _ }) ->
+                         aggregate_home ctx env
+                           { e with edesc = Field (target, lexeme) }
+                     | _ ->
+                         err e.espan
+                           "internal: aggregate home of a \
+                            struct index without a literal field")
                  | _ ->
                      let (ptr, _elem) = vec_elem_home ctx env e in
                      (ptr, elem))
@@ -25867,10 +25881,21 @@ and bind_payload_field ?(transfer = false) ctx env span home fty off bname =
          ^ " as ptr");
       Hashtbl.replace ctx.ref_slots r elem;
       (bname, (r, elem, false)) :: env
-  | Mut_ref_ty _ ->
-      err span
-        "&mut payload fields are frozen (the unified &mut \
-         rule: &mut never escapes the call)"
+  | Mut_ref_ty elem ->
+      (* slabob r8a GHA fix: [Option<&mut T>] from
+         [as_mut] (rattle compat) binds the payload
+         pointer as a [&mut] scoped to the match arm,
+         mirroring the [&] payload above; the borrow
+         itself never returns or stores.  A user-written
+         [&mut] payload type in native SLA still cannot
+         be constructed (the &mut return/wrap freeze in
+         monomorphization owns that surface). *)
+      let r = fresh_reg ctx in
+      emit ctx
+        ((r) ^ " = load " ^ (home) ^ "+" ^ string_of_int (off)
+         ^ " as ptr");
+      Hashtbl.replace ctx.ref_slots r elem;
+      (bname, (r, Mut_ref_ty elem, false)) :: env
   | Map_ty _ | Set_ty _ ->
       (* Map/set payload: deep-copy into a fresh home; the
          match consumes the scrutinee, so the binding owns

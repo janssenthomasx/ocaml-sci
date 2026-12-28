@@ -7971,6 +7971,40 @@ let transform_program (prog : program) : program =
             body = rw_block ctx Sync env m.body },
           has_self )
     in
+    (* slabob r8a GHA fix: a type alias whose right-hand
+       side mentions an undeclared (cross-module opaque)
+       name keeps its written form: rewriting a tuple RHS
+       would register a pair struct over the opaque name
+       and lowering then rejects the undeclared field
+       type, where the historic reading keeps the alias
+       itself opaque (monomorphization warns the
+       downgrade).  Declared RHSs rewrite as before so
+       tuple aliases stay usable. *)
+    let declared_ty_names =
+      List.filter_map
+        (function
+          | Struct s -> Some s.sname
+          | Enum e -> Some e.ename
+          | Type_alias ad -> Some ad.aname
+          | _ -> None)
+        prog.decls
+    in
+    let rec alias_rhs_declared = function
+      | Prim _ | Raw_ptr | Map_ty _ | Set_ty _ | Ty_var _ -> true
+      | Struct_ty n | Enum_ty n -> List.mem n declared_ty_names
+      | Generic_ty (n, args) ->
+          (List.mem n
+             [ "Option"; "Result"; "__SlaTuple"; "Mutex"; "Chan" ]
+           || List.mem n declared_ty_names)
+          && List.for_all alias_rhs_declared args
+      | Vec_ty t | Iter_ty t | Slice_ty t | Ref_ty t
+      | Mut_ref_ty t | Box_ty t | Refcell_ty t | Future_ty t
+      | Task_ty t | Rc_ty (_, t) | Array_ty (t, _) ->
+          alias_rhs_declared t
+      | Closure_ty (ps, r) ->
+          List.for_all alias_rhs_declared ps
+          && alias_rhs_declared r
+    in
     let decls =
       List.filter_map
         (function
@@ -8023,7 +8057,11 @@ let transform_program (prog : program) : program =
           | Sublanguage_reg _ as d -> Some d
           | Shader _ as d -> Some d
           | Type_alias ad ->
-              Some (Type_alias { ad with arhs = rewrite_ty ad.arhs })
+              Some
+                (Type_alias
+                   (if alias_rhs_declared ad.arhs then
+                      { ad with arhs = rewrite_ty ad.arhs }
+                    else ad))
           | Check_hook _ as d -> Some d)
         prog.decls
     in

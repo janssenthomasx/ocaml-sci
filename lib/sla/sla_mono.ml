@@ -3791,13 +3791,19 @@ and instantiate_gmethod ?(expected : ty option) ctx subst env
                     it, otherwise [T] stays unbound below. *)
                  ())
           (List.rev !deferred);
-        (match expected with
-         | Some ety ->
+        (* slabob r8a GHA fix: the expected result type
+           binds return-only parameters only through a
+           composite return type ([-> Vec<T>]); a bare
+           [-> T] stays the recorded loud blocker below,
+           not silently the caller's expected type. *)
+        (match (expected, template.ret_ty) with
+         | Some ety, ret when (match ret with
+                               | Ty_var _ -> false
+                               | _ -> true) ->
              (try
-                unify ctx e.espan mname subst_ref
-                  template.ret_ty ety e
+                unify ctx e.espan mname subst_ref ret ety e
               with _ -> ())
-         | None -> ());
+         | _ -> ());
         let targs =
           List.map
             (fun tp ->
@@ -5025,7 +5031,8 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
             in
             match tuple_tys with
             | Some tys
-              when List.exists (fun t -> t <> List.hd tys) tys ->
+              when Sla_error.is_rattle_compat ()
+                   && List.exists (fun t -> t <> List.hd tys) tys ->
                 Some (Struct_ty (register_tuple ctx tys))
             | _ -> (
                 (* slabob r8a: Ok/Err branches merge
@@ -5168,7 +5175,8 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
             in
             match tuple_tys with
             | Some tys
-              when List.exists (fun t -> t <> List.hd tys) tys ->
+              when Sla_error.is_rattle_compat ()
+                   && List.exists (fun t -> t <> List.hd tys) tys ->
                 Some (Struct_ty (register_tuple ctx tys))
             | _ ->
                 List.fold_left
@@ -7399,7 +7407,8 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
             in
             rewrite_expr ctx subst env ~expected:ann' zero
         | None, Array_lit elems
-          when List.length elems >= 2
+          when Sla_error.is_rattle_compat ()
+               && List.length elems >= 2
                && (let tys =
                      List.map
                        (fun el ->
@@ -7409,7 +7418,33 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
                    in
                    List.for_all Option.is_some tys
                    && (let ts = List.filter_map Fun.id tys in
-                       List.exists (fun t -> t <> List.hd ts) ts))
+                       List.exists (fun t -> t <> List.hd ts) ts)
+                   && (* slabob r8a GHA fix: tuple and array
+                         literals share [Array_lit]; a literal
+                         that still reads as an array (some
+                         element type [t] fits every element,
+                         numeric literals adopting [t] as the
+                         array element check allows) stays an
+                         array, so [[1i64, 2, 3]] keeps its
+                         slice coercion and [[1.5, 2]] keeps
+                         its loud integer-literal rejection.
+                         Only a literal no single element type
+                         fits is the heterogeneous tuple. *)
+                      not
+                        (List.exists
+                           (fun t ->
+                              List.for_all2
+                                (fun el et ->
+                                   et = t
+                                   || (match el.edesc with
+                                       | Int_lit _ ->
+                                           is_integer_class_ty t
+                                       | Float_lit _ ->
+                                           is_float_class_ty t
+                                       | _ -> false))
+                                elems
+                                (List.filter_map Fun.id tys))
+                           (List.filter_map Fun.id tys)))
           ->
             (* slabob r8a: heterogeneous tuple literal let
                ([let m = (rl(..), usize::MAX)]) is the
