@@ -38,5 +38,9 @@ jobs:
         run: ./_build/default/test/test_sla.exe
 
       - name: sla_def_cache_test (full)
+        # Run even when test_sla failed: the two suites are
+        # independent, and a skipped defcache step masks its
+        # status for a whole fix round (r8a rounds 1-4).
+        if: ${{ !cancelled() }}
         timeout-minutes: 10
         run: ./_build/default/test/sla_def_cache_test.exe

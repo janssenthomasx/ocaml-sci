@@ -10613,6 +10613,19 @@ let test_slabob_rattle () =
        let e = o.and(Some(0)).or(Some(0)).unwrap_or(9); \
        return (a + b + c + d + e - 1) as i32; }"
     42;
+  (* GHA fix round 4: pure literal combinator results take
+     the i32 default mono registers (ok_or above covers
+     ok_or(9); here map/ok_or_else/map_err). *)
+  expect_run "slabob r8a combinator literal default i32 exit42"
+    "@rattle_compat; \
+     fn main() -> i32 { \
+       let o: Option<i64> = Some(1); \
+       let a = o.map(|x| 40).unwrap_or(0); \
+       let b = o.ok_or_else(|| 9).unwrap_or(0); \
+       let r: Result<i64, i64> = Ok(1); \
+       let c = r.map_err(|e| 9).unwrap_or(0); \
+       return a + (b as i32) + (c as i32); }"
+    42;
   expect_run "slabob r8a alias mem cell exit42"
     "@rattle_compat; use core::cell::Cell; \
      type Words = Vec<i64>; type Fail = Words; \

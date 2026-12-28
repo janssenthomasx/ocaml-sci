@@ -3588,9 +3588,49 @@ and res_payloads_ty ctx tname : (ty * ty) option =
          | _ -> None)
     | None -> None
 
+(* Default type of a pure unanchored integer-literal
+   expression (slabob r8a GHA fix round 4): [static_ty] is
+   [None] for a literal that fits [i32] (unit 16), but the
+   monomorphizer's [infer_ty] anchors such a literal as
+   [i32] and registers e.g. [Result<T, i32>] for
+   [ok_or(9)] / [Option<i32>] for [map(|x| 42)], so the
+   lowering must agree or it rejects what mono accepted
+   ("cannot infer the Option.ok_or error type").  Only
+   literal-only expressions default; an unknown identifier
+   or call stays [None] and keeps the loud rejection. *)
+and unanchored_int_default_ty (e : expr) : ty option =
+  match e.edesc with
+  | Int_lit (lexeme, None)
+    when int_lit_fits lexeme None Sa_types.I32 ~neg:false ->
+      Some (Prim Sa_types.I32)
+  | Unary (Neg, { edesc = Int_lit (lexeme, None); _ })
+    when int_lit_fits lexeme None Sa_types.I32 ~neg:true ->
+      Some (Prim Sa_types.I32)
+  | Unary ((Neg | Bit_not), e') -> unanchored_int_default_ty e'
+  | Binary (op, a, b) -> (
+      match op with
+      | Eq | Ne | Lt | Le | Gt | Ge | And | Or -> None
+      | _ -> (
+          match
+            ( unanchored_int_default_ty a,
+              unanchored_int_default_ty b )
+          with
+          | Some _, Some _ -> Some (Prim Sa_types.I32)
+          | _ -> None))
+  | _ -> None
+
 (* Result type of a one-parameter closure applied to an
-   [Option] payload (unit 13 [map]/[and_then]). *)
+   [Option] payload (unit 13 [map]/[and_then]).  A body
+   whose static type is [None] only because it is a pure
+   unanchored integer literal takes the [i32] default
+   above, mirroring mono (slabob r8a GHA fix round 4:
+   [map(|x| 42)], [map_err(|e| 9)], [ok_or_else(|| 9)]). *)
 and opt_closure_result_ty ctx env payload (c : expr) : ty option =
+  let body_ty env body =
+    match static_ty ctx env body with
+    | Some _ as t -> t
+    | None -> unanchored_int_default_ty body
+  in
   match c.edesc with
   | Closure (params, body) ->
       (match params with
@@ -3599,11 +3639,11 @@ and opt_closure_result_ty ctx env payload (c : expr) : ty option =
              match p.cpty with Some t -> t | None -> payload
            in
            let env' = (p.cpname, ("", pty, false)) :: env in
-           static_ty ctx env' body
+           body_ty env' body
        | [] ->
            (* slabob r8a: zero-parameter closure
               ([ok_or_else(|| ...)]). *)
-           static_ty ctx env body
+           body_ty env body
        | _ -> None)
   | Ident name ->
       (match List.assoc_opt name env with
@@ -4181,7 +4221,13 @@ and static_ty ctx env (e : expr) : ty option =
             | "ok_or" when Sla_error.is_rattle_compat () -> (
                 match e.edesc with
                 | Method_call (_, _, [ d ]) -> (
-                    match static_ty ctx env d with
+                    (* Pure literal error ([ok_or(9)]) takes
+                       the [i32] default mono registered. *)
+                    match
+                      (match static_ty ctx env d with
+                       | Some _ as t -> t
+                       | None -> unanchored_int_default_ty d)
+                    with
                     | Some err_ty ->
                         Some
                           (Enum_ty
@@ -17436,7 +17482,11 @@ and lower_option_method ctx env (e : expr) recv tname payload mname args
       (Reg result_home, Enum_ty tname)
   | "ok_or", [ d ] when Sla_error.is_rattle_compat () ->
       let err_ty =
-        match static_ty ctx env d with
+        match
+          (match static_ty ctx env d with
+           | Some _ as t -> t
+           | None -> unanchored_int_default_ty d)
+        with
         | Some t -> t
         | None ->
             err e.espan
