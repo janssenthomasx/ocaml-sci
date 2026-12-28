@@ -35,8 +35,12 @@ let reg_index (r : reg) : int = r.rindex
 let is_xmm (r : reg) = r.rwidth = 128
 
 (* byte registers spl/bpl/sil/dil and r8b..r15b need a REX byte *)
+let is_high_byte (r : reg) =
+  r.rwidth = 8
+  && (r.rname = "ah" || r.rname = "ch" || r.rname = "dh" || r.rname = "bh")
+
 let reg_needs_rex (r : reg) =
-  r.rwidth = 8 && reg_index r >= 4
+  r.rwidth = 8 && reg_index r >= 4 && not (is_high_byte r)
 
 (* ---------- immediates ---------- *)
 
@@ -821,6 +825,21 @@ let sse_binary = function
   | _ -> 0
 
 let encode_inst st mnem prefix ops =
+  (* high-byte regs (ah/ch/dh/bh) cannot coexist with a REX
+     prefix: index 4-7 would decode as spl/bpl/sil/dil.
+     Any REX-requiring sibling operand falls back to as. *)
+  if List.exists (function Reg r -> is_high_byte r | _ -> false) ops then begin
+    let rex_sibling = function
+      | Reg r -> reg_needs_rex r || reg_index r >= 8
+      | Mem m ->
+          (match m.mbase with Some r -> reg_index r >= 8 | None -> false)
+          || (match m.mindex with
+              | Some (r, _) -> reg_index r >= 8 | None -> false)
+      | _ -> false
+    in
+    if List.exists rex_sibling ops then
+      fail "high-byte register with REX-requiring operand"
+  end;
   let legacy =
     match prefix with
     | None -> 0
@@ -954,6 +973,21 @@ let encode_inst st mnem prefix ops =
              ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
              ~opcode:(pack2 (0x0f) (0xaf)) ~rm:src ~imm_n:0 ~imm_v:0L
              ~force_rex:(reg_needs_rex d)
+       | [ Reg d; Imm v ] when not (is_xmm d) ->
+           (* two-operand imul r64, imm (pin-direct mul) *)
+           if fits_i8 v then
+             emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
+               ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
+               ~opcode:(pack1 (0x6b)) ~rm:(Reg d) ~imm_n:1 ~imm_v:v
+               ~force_rex:(reg_needs_rex d)
+           else begin
+             check_imm_sext d.rwidth v;
+             emit_rm st ~legacy:(append_packed legacy (width_packed d.rwidth))
+               ~w:(width_w d.rwidth) ~reg_idx:(reg_index d)
+               ~opcode:(pack1 (0x69)) ~rm:(Reg d)
+               ~imm_n:(min 4 (d.rwidth / 8)) ~imm_v:v
+               ~force_rex:(reg_needs_rex d)
+           end
        | [ Reg d; (Reg _ | Mem _) as src; Imm v ] when not (is_xmm d) ->
            (match src with Mem m -> check_mem_width m d.rwidth | _ -> ());
            if fits_i8 v then
@@ -1489,8 +1523,11 @@ let encode_directive st = function
       st.aligns <-
         { asec = st.cur; astart = len; apad = pad; aalign = align;
           aseq = st.seq } :: st.aligns;
-      let fill = if st.cur = ".text" then '\x90' else '\x00' in
-      add_fill_char sec fill pad
+      if st.cur = ".bss" then sec.slen <- sec.slen + pad
+      else begin
+        let fill = if st.cur = ".text" then '\x90' else '\x00' in
+        add_fill_char sec fill pad
+      end
   | D_ascii bytes ->
       if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
         fail ".ascii in %s section" st.cur;
@@ -1534,7 +1571,10 @@ let encode_directive st = function
       if st.cur = ".note.GNU-stack" then fail ".zero in .note.GNU-stack";
       let sec = cur_section st in
       sec.spresent <- true;
-      add_fill_char sec '\x00' n
+      (* NOBITS: advance length only, never materialise the
+         zero bytes (whole-program heap arena is 256 MiB) *)
+      if st.cur = ".bss" then sec.slen <- sec.slen + n
+      else add_fill_char sec '\x00' n
   | D_align align ->
       let sec = cur_section st in
       sec.spresent <- true;
@@ -1545,8 +1585,11 @@ let encode_directive st = function
       st.aligns <-
         { asec = st.cur; astart = len; apad = pad; aalign = align;
           aseq = st.seq } :: st.aligns;
-      let fill = if st.cur = ".text" then '\x90' else '\x00' in
-      add_fill_char sec fill pad
+      if st.cur = ".bss" then sec.slen <- sec.slen + pad
+      else begin
+        let fill = if st.cur = ".text" then '\x90' else '\x00' in
+        add_fill_char sec fill pad
+      end
   | D_fill (count, size, value) ->
       if st.cur = ".note.GNU-stack" || st.cur = ".bss" then
         fail ".fill in %s section" st.cur;

@@ -2106,7 +2106,13 @@ let pushimm_pass ?(entry = false) (a : line array) =
                          | _ -> false) do incr j done;
         let cs = List.rev !cs in
         let bytes = 1 + List.fold_left (fun s r -> s + pop_len r) 0 cs + 1 + 3 in
-        if !j + 1 < n && bytes > 5
+        (* BEAR 2026-12-27: threshold raised 5 -> 8.  A 6-byte
+           prologue stubbed to a 5-byte call saves 1 byte but
+           costs call/ret + a memory round-trip per invocation;
+           fib(35) strip was 1.8x slower than default for exactly
+           this (xchg isolation was neutral).  Only outline when
+           at least 4 bytes are saved.  SA_PRO_STUB=0 still off. *)
+        if !j + 1 < n && bytes > 8
            && (match a.(!j), a.(!j + 1) with
                | Ins { op = "push"; ops = [| "rbp" |]; _ }, Ins { op = "mov"; ops = [| "rbp"; "rsp" |]; _ } -> true
                | _ -> false)

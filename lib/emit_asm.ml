@@ -936,6 +936,57 @@ let emit_op ctx dst op a b c target_ty =
     end
   in
   (match op with
+   | Op_add | Op_sub | Op_mul | Op_and | Op_or | Op_xor
+     when (match pin_of ctx dst, a with
+           | Some pin, Reg r ->
+               (* mov pin, lhs must not destroy rhs: if rhs lives
+                  in the same pin and lhs is not dst itself, the
+                  rax form is required (interval-colored temps) *)
+               r = dst
+               || (match b with
+                   | Some (Reg br) -> pin_of ctx br <> Some pin
+                   | _ -> true)
+           | _ -> false)
+          && (match target_ty with
+              | None -> true
+              | Some t -> not (needs_truncation t 64)) ->
+       (* pin-direct binary op: dst pinned and lhs in a register/
+          slot: mov pin, lhs; op pin, rhs (one mov less than the
+          rax round-trip; self-op add pin, rhs is a single insn).
+          Flags are dead after SA ops (no flags value), as in the
+          rax form. *)
+       let pin = Option.get (pin_of ctx dst) in
+       let mnemonic =
+         match op with
+         | Op_add -> "add" | Op_sub -> "sub" | Op_mul -> "imul"
+         | Op_and -> "and" | Op_or -> "or" | _ -> "xor"
+       in
+       (match a with
+        | Reg r when r = dst ->
+            ignore (pin_operand ctx r)
+        | Reg r ->
+            emit4 ctx "    mov " pin ", " (pin_operand ctx r)
+        | _ -> assert false);
+       (match imm32_opt (b_required ()) with
+        | Some n when op = Op_mul ->
+            (match pow2_k n with
+             | Some 0 -> ()
+             | Some k -> emit_imm_3 ctx "    shl " pin ", " k
+             | None ->
+                 if n = 0L then emit4 ctx "    xor " (Option.get (reg32_of pin)) ", " (Option.get (reg32_of pin))
+                 else emit_imm64_3 ctx "    imul " pin ", " n)
+        | Some n -> emit_imm64_3 ctx "    " mnemonic (" " ^ pin ^ ", ") n
+        | None ->
+            (match b_required () with
+             | Reg r ->
+                 emit4 ctx "    " mnemonic (" " ^ pin ^ ", ")
+                   (pin_operand ctx r)
+             | v ->
+                 load_op ctx "rcx" v;
+                 emit4 ctx "    " mnemonic (" " ^ pin ^ ", rcx") ""));
+       Hashtbl.remove ctx.stale_pins dst;
+       Hashtbl.replace ctx.dirty_pins dst ();
+       if ctx.rax_cache = Some dst then ctx.rax_cache <- None
    | Op_add | Op_sub | Op_mul | Op_and | Op_or | Op_xor ->
        load_op ctx "rax" a;
        let mnemonic =
@@ -1052,6 +1103,35 @@ let emit_op ctx dst op a b c target_ty =
        emit ctx "    not rax";
        trunc ();
        store_op ctx "rax" dst
+   | Op_shl | Op_lshr | Op_ashr | Op_shr
+     when (match pin_of ctx dst, a, b with
+           | Some _, Reg _, Some (Imm _ | Imm_u _) -> true
+           | _ -> false)
+          && prim_type_bits lhs_ty >= 64
+          && (match target_ty with
+              | None -> true
+              | Some t -> not (needs_truncation t 64)) ->
+       let pin = Option.get (pin_of ctx dst) in
+       let n =
+         match b_required () with
+         | Imm n | Imm_u n -> Int64.to_int (Int64.logand n 63L)
+         | _ -> assert false
+       in
+       (match a with
+        | Reg r when r = dst -> ignore (pin_operand ctx r)
+        | Reg r -> emit4 ctx "    mov " pin ", " (pin_operand ctx r)
+        | _ -> assert false);
+       let mnemonic =
+         match op with
+         | Op_shl -> "shl"
+         | Op_lshr -> "shr"
+         | Op_shr -> if unsigned_lhs then "shr" else "sar"
+         | _ -> "sar"
+       in
+       emit_imm_3 ctx "    " mnemonic (" " ^ pin ^ ", ") n;
+       Hashtbl.remove ctx.stale_pins dst;
+       Hashtbl.replace ctx.dirty_pins dst ();
+       if ctx.rax_cache = Some dst then ctx.rax_cache <- None
    | Op_shl | Op_lshr | Op_ashr | Op_shr ->
        let shift_imm =
          match b_required () with
@@ -2263,6 +2343,466 @@ let move_elide (fsig : func_sig) (insts : instruction array) lo hi =
   done;
   if !changed then Some (!arr, 0, Array.length !arr) else None
 
+
+(* BEAR mem2reg (2026-12-27, rattle comparison): promote a
+   non-escaping 8-byte stack_alloc scalar slot to a plain SSA-ish
+   mutable variable.  Frontend mirror shape is
+     x_slot = stack_alloc 8; store x_slot+0, v; x = load x_slot+0
+   which otherwise pays a memory load/store per access even when
+   the pointer itself is pinned.  Eligibility is conservative:
+   - the slot dst is defined exactly once (the stack_alloc 8),
+     is not a parameter, and the function has no Native/Va_op;
+   - every mention of the slot is a Load/Store at offset 0 with
+     i64 width (no take/atomic/move), or a Release; the address
+     never escapes (no ptr_add/call/borrow/assign/compare), so
+     no other instruction can alias the area;
+   - stored values are not obviously pointers (alloc/ptr_add/
+     borrow/cast/load-ptr defined) and no loaded value is
+     released or dereferenced, so home-slot alloc provenance
+     (Release_prov) and pointer typing are untouched.
+   Transform: stack_alloc -> var = 0 (zeroing semantics, also on
+   loop re-execution), store -> var = value, load -> dst = var.
+   The variable then goes through ordinary slot/pin allocation;
+   loop-carried promoted vars are pin candidates.  Default on;
+   SA_MEM2REG=0 disables (cache key covers SA_* env). *)
+let mem2reg_on = Sys.getenv_opt "SA_MEM2REG" <> Some "0"
+let mem2reg (fsig : func_sig) (insts : instruction array) lo hi =
+  if not mem2reg_on then None
+  else if not (let rec go i =
+                 i < hi
+                 && (match insts.(i).body with
+                     | Alloc { size = (Imm 8L | Imm_u 8L);
+                               stack = true; _ } -> true
+                     | _ -> go (i + 1))
+               in
+               go lo)
+  then None
+  else begin
+    let n = hi - lo in
+    let cands : (string, bool ref) Hashtbl.t = Hashtbl.create 16 in
+    let defs : (string, int) Hashtbl.t = Hashtbl.create 256 in
+    let defbody : (string, body) Hashtbl.t = Hashtbl.create 256 in
+    let names : (string, unit) Hashtbl.t = Hashtbl.create 256 in
+    let bail = ref false in
+    for i = lo to hi - 1 do
+      let ins = insts.(i) in
+      (match ins.body with Native _ | Va_op _ -> bail := true | _ -> ());
+      let (rs, ws) = inst_reads_writes ins in
+      List.iter (fun r -> Hashtbl.replace names r ()) rs;
+      List.iter
+        (fun w ->
+           Hashtbl.replace names w ();
+           Hashtbl.replace defs w
+             (1 + (try Hashtbl.find defs w with Not_found -> 0));
+           Hashtbl.replace defbody w ins.body)
+        ws;
+      match ins.body with
+      | Alloc { dst; size = (Imm 8L | Imm_u 8L); stack = true; _ } ->
+          if not (List.exists (fun p -> p.pname = dst) fsig.params)
+          then Hashtbl.replace cands dst (ref true)
+      | _ -> ()
+    done;
+    if !bail || Hashtbl.length cands = 0 then None
+    else begin
+      let bad dst =
+        match Hashtbl.find_opt cands dst with
+        | Some ok -> ok := false
+        | None -> ()
+      in
+      let ptrish r =
+        match Hashtbl.find_opt defbody r with
+        | Some (Alloc _ | Ptr_add _ | Borrow _ | Raw_cast _
+               | Assume_safe _ | Assume_borrow _) -> true
+        | Some (Load { ty = Ptr; _ }) -> true
+        | Some (Assign { src = Reg s; _ }) ->
+            (match Hashtbl.find_opt defbody s with
+             | Some (Alloc _ | Ptr_add _ | Borrow _ | Raw_cast _
+                    | Assume_safe _ | Assume_borrow _) -> true
+             | Some (Load { ty = Ptr; _ }) -> true
+             | _ -> false)
+        | _ -> false
+      in
+      (* loaded values that are dereferenced: pointer home.
+         Release alone does not count: the frontend releases
+         every scalar temp, and home-slot provenance only
+         tracks alloc roots, already excluded via ptrish. *)
+      let ptr_used : (string, unit) Hashtbl.t = Hashtbl.create 64 in
+      for i = lo to hi - 1 do
+        match insts.(i).body with
+        | Load { base; _ } | Store { base; _ }
+        | Atomic_load { base; _ } | Atomic_store { base; _ }
+        | Cmpxchg { base; _ } | Atomic_rmw { base; _ } ->
+            Hashtbl.replace ptr_used base ()
+        | _ -> ()
+      done;
+      for i = lo to hi - 1 do
+        let ins = insts.(i) in
+        match ins.body with
+        | Alloc { dst; size = (Imm 8L | Imm_u 8L); stack = true; _ }
+          when Hashtbl.mem cands dst -> ()
+        | Load { dst; base; offset = 0L; ty = I64; is_take = false }
+          when Hashtbl.mem cands base ->
+            if dst = base || Hashtbl.mem ptr_used dst then bad base
+        | Store { base; offset = 0L; value; ty; move = false }
+          when Hashtbl.mem cands base ->
+            (match ty with
+             | None | Some I64 -> ()
+             | Some _ -> bad base);
+            (match value with
+             | Reg r when r = base || ptrish r -> bad base
+             | Const_ref _ | Text_lit _ -> bad base
+             | _ -> ())
+        | Release r when Hashtbl.mem cands r -> ()
+        | _ ->
+            let (rs, ws) = inst_reads_writes ins in
+            List.iter bad rs;
+            List.iter bad ws
+      done;
+      let promoted : (string, string) Hashtbl.t = Hashtbl.create 16 in
+      Hashtbl.iter
+        (fun dst ok ->
+           if !ok
+              && (try Hashtbl.find defs dst with Not_found -> 0) = 1
+           then begin
+             let var = ref (dst ^ "#m2r") in
+             while Hashtbl.mem names !var do var := !var ^ "#" done;
+             Hashtbl.replace promoted dst !var
+           end)
+        cands;
+      if Hashtbl.length promoted = 0 then None
+      else begin
+        let out = Array.sub insts lo n in
+        for i = 0 to n - 1 do
+          let ins = out.(i) in
+          let body =
+            match ins.body with
+            | Alloc { dst; _ } ->
+                (match Hashtbl.find_opt promoted dst with
+                 | Some var -> Assign { dst = var; src = Imm 0L }
+                 | None -> ins.body)
+            | Load { dst; base; _ } ->
+                (match Hashtbl.find_opt promoted base with
+                 | Some var -> Assign { dst; src = Reg var }
+                 | None -> ins.body)
+            | Store { base; value; _ } ->
+                (match Hashtbl.find_opt promoted base with
+                 | Some var -> Assign { dst = var; src = value }
+                 | None -> ins.body)
+            | Release r ->
+                (match Hashtbl.find_opt promoted r with
+                 | Some var -> Release var
+                 | None -> ins.body)
+            | b -> b
+          in
+          if body != ins.body then out.(i) <- { ins with body }
+        done;
+        Some (out, 0, n)
+      end
+    end
+  end
+
+
+(* BEAR copy coalescing (2026-12-27): local copy chains left by
+   mem2reg / frontend temps, distance <= 32 instructions:
+   (1) dst = src where src is defined once, used only here, by
+       an Op/Assign/Load/Ptr_add/Borrow: rename that definition
+       to dst and drop the copy, when dst is not touched between
+       definition and copy.  Turns s2 = add s, i; s#m2r = s2 into
+       s#m2r = add s, i.
+   (2) dst = src where dst is defined once and used once (Op
+       operand / Br cond / Return value) with src not rewritten
+       in between: substitute src at the use, drop the copy.
+       Turns s = s#m2r; .. = add s, i into add s#m2r, i.
+   Alloc/Call/Cmpxchg/Try definitions are never renamed
+   (provenance/status semantics).  Default on with mem2reg;
+   SA_MEM2REG=0 disables both. *)
+let coalesce (insts : instruction array) lo hi =
+  if not mem2reg_on then None
+  else if not (let rec go i =
+                 i < hi
+                 && (match insts.(i).body with
+                     | Assign { src = Reg _; _ } -> true
+                     | _ -> go (i + 1))
+               in
+               go lo)
+  then None
+  else if hi - lo > 4096
+          && not (let rec go i =
+                    i < hi
+                    && (match insts.(i).body with
+                        | Br _ | Jmp _ | Br_null _ -> true
+                        | _ -> go (i + 1))
+                  in
+                  go lo)
+  then None
+  else begin
+    let n = hi - lo in
+    let defs : (string, int) Hashtbl.t = Hashtbl.create 256 in
+    let uses : (string, int) Hashtbl.t = Hashtbl.create 256 in
+    let defidx : (string, int) Hashtbl.t = Hashtbl.create 256 in
+    let useidx : (string, int) Hashtbl.t = Hashtbl.create 256 in
+    let bump t r =
+      Hashtbl.replace t r (1 + (try Hashtbl.find t r with Not_found -> 0))
+    in
+    for i = lo to hi - 1 do
+      let (rs, ws) = inst_reads_writes insts.(i) in
+      (* Release/Move reads are ownership bookkeeping, not value
+         uses: the frontend releases every temp, and counting
+         them would block every copy chain *)
+      (match insts.(i).body with
+       | Release _ | Move_inst _ -> ()
+       | _ ->
+           List.iter (fun r -> bump uses r; Hashtbl.replace useidx r i) rs);
+      List.iter (fun w -> bump defs w; Hashtbl.replace defidx w i) ws
+    done;
+    let cnt t r = try Hashtbl.find t r with Not_found -> 0 in
+    let out = Array.sub insts lo n in
+    let changed = ref false in
+    let touched_between a b name =
+      let rec go k =
+        if k >= b then false
+        else
+          let (rs, ws) = inst_reads_writes out.(k - lo) in
+          List.mem name rs || List.mem name ws || go (k + 1)
+      in
+      go (a + 1)
+    in
+    let rename_def body dst =
+      match body with
+      | Op r -> Some (Op { r with dst })
+      | Assign r -> Some (Assign { r with dst })
+      | Load r -> Some (Load { r with dst })
+      | Ptr_add r -> Some (Ptr_add { r with dst })
+      | Borrow r -> Some (Borrow { r with dst })
+      | _ -> None
+    in
+    for i = lo to hi - 1 do
+      match out.(i - lo).body with
+      | Assign { dst; src = Reg src } when dst <> src ->
+          let done1 =
+            if cnt defs src = 1 && cnt uses src = 1 then
+              match Hashtbl.find_opt defidx src with
+              | Some d when d < i && i - d <= 32
+                            && not (touched_between d i dst) ->
+                  (match rename_def out.(d - lo).body dst with
+                   | Some nb ->
+                       out.(d - lo) <- { out.(d - lo) with body = nb };
+                       out.(i - lo) <-
+                         { out.(i - lo) with
+                           body = Assign { dst; src = Reg dst } };
+                       changed := true;
+                       true
+                   | None -> false)
+              | _ -> false
+            else false
+          in
+          if not done1 then begin
+            (* local form: dst may be redefined elsewhere (the
+               frontend reuses temp names per block); what matters
+               is this assign reaches exactly one use, src is not
+               rewritten before it, and dst is not read again
+               before its next definition *)
+            let u = ref (-1) and ok = ref true in
+            let k = ref (i + 1) in
+            while !ok && !u < 0 && !k < hi && !k - i <= 32 do
+              let (rs, ws) = inst_reads_writes out.(!k - lo) in
+              if List.mem src ws || List.mem dst ws then ok := false
+              else if List.mem dst rs then
+                (match out.(!k - lo).body with
+                 | Release _ | Move_inst _ -> ()
+                 | _ -> u := !k);
+              incr k
+            done;
+            if !ok && !u > 0 && cnt uses dst > 1 then begin
+              let k = ref (!u + 1) in
+              while !ok && !k < hi && !k - i <= 512 do
+                let (rs, ws) = inst_reads_writes out.(!k - lo) in
+                if List.mem dst ws then k := hi
+                else begin
+                  (match out.(!k - lo).body with
+                   | Release _ | Move_inst _ -> ()
+                   | _ -> if List.mem dst rs then ok := false);
+                  incr k
+                end
+              done;
+              if !k - i > 512 then ok := false
+            end;
+            if !ok && !u > 0 then begin
+              let sub_v = function
+                | Reg r when r = dst -> Reg src
+                | v -> v
+              in
+              let nb =
+                match out.(!u - lo).body with
+                | Op r ->
+                    Some (Op { r with a = sub_v r.a;
+                                      b = Option.map sub_v r.b;
+                                      c = Option.map sub_v r.c })
+                | Br r when r.cond = dst ->
+                    Some (Br { r with cond = src })
+                | Return (Some v) -> Some (Return (Some (sub_v v)))
+                | _ -> None
+              in
+              match nb with
+              | Some nb when nb != out.(!u - lo).body ->
+                  out.(!u - lo) <- { out.(!u - lo) with body = nb };
+                  out.(i - lo) <-
+                    { out.(i - lo) with
+                      body = Assign { dst; src = Reg dst } };
+                  changed := true
+              | _ -> ()
+            end
+          end
+      | _ -> ()
+    done;
+    if !changed then Some (out, 0, n) else None
+  end
+
+
+(* BEAR temp interval coloring (2026-12-27): single-def Op temps
+   whose live intervals are disjoint share one synthetic name,
+   so pin allocation sees one hot variable instead of many
+   one-use temps that each spill to a frame slot.  Candidates:
+   defined once by a non-compare/non-float Op with no target_ty,
+   used 1..3 times, every use an Op operand, interval <= 64
+   instructions with no label/branch/call/return inside.
+   Greedy interval coloring; renamed temps keep 64-bit integer
+   semantics and prescan type inference still sees each
+   definition before its uses.  SA_MEM2REG=0 disables. *)
+let tmp_color (insts : instruction array) lo hi =
+  if not mem2reg_on || hi - lo < 32 then None
+  else if hi - lo > 4096
+          && not (let rec go i =
+                    i < hi
+                    && (match insts.(i).body with
+                        | Br _ | Jmp _ | Br_null _ -> true
+                        | _ -> go (i + 1))
+                  in
+                  go lo)
+  then None
+  else begin
+    let n = hi - lo in
+    let defs : (string, int) Hashtbl.t = Hashtbl.create 256 in
+    let defidx : (string, int) Hashtbl.t = Hashtbl.create 256 in
+    let uses : (string, int list) Hashtbl.t = Hashtbl.create 256 in
+    let bad : (string, unit) Hashtbl.t = Hashtbl.create 64 in
+    let names : (string, unit) Hashtbl.t = Hashtbl.create 256 in
+    for i = lo to hi - 1 do
+      let (rs, ws) = inst_reads_writes insts.(i) in
+      List.iter (fun r -> Hashtbl.replace names r ()) rs;
+      List.iter
+        (fun w ->
+           Hashtbl.replace names w ();
+           Hashtbl.replace defs w
+             (1 + (try Hashtbl.find defs w with Not_found -> 0));
+           Hashtbl.replace defidx w i)
+        ws;
+      (match insts.(i).body with
+       | Release _ | Move_inst _ -> ()
+       | Op { a; b; c; _ } ->
+           let addv = function
+             | Reg r ->
+                 let l = try Hashtbl.find uses r with Not_found -> [] in
+                 Hashtbl.replace uses r (i :: l)
+             | _ -> ()
+           in
+           addv a; Option.iter addv b; Option.iter addv c
+       | _ ->
+           (* any other read disqualifies *)
+           List.iter (fun r -> Hashtbl.replace bad r ()) rs)
+    done;
+    let cands = ref [] in
+    Hashtbl.iter
+      (fun name d ->
+         if d = 1 then
+           match Hashtbl.find_opt uses name with
+           | Some ((_ :: _) as us)
+             when List.length us <= 3
+                  && not (Hashtbl.mem bad name) ->
+               let di = Hashtbl.find defidx name in
+               let last = List.fold_left max di us in
+               let ok_op =
+                 match insts.(di).body with
+                 | Op { op; target_ty = None; _ } ->
+                     not (op_is_compare op) && not (op_is_float op)
+                 | _ -> false
+               in
+               let straight =
+                 let rec go k =
+                   if k > last then true
+                   else
+                     match insts.(k).body with
+                     | Label _ | Jmp _ | Br _ | Br_null _ | Call _
+                     | Call_indirect _ | Return _ | Early_return
+                     | Try_op _ | Try_bare _ | Panic _ | Panic_msg _
+                     | Native _ | Va_op _ -> false
+                     | _ -> go (k + 1)
+                 in
+                 last - di <= 64 && go (di + 1)
+               in
+               if ok_op && straight
+                  && not (String.contains name '\000')
+               then cands := (di, last, name, us) :: !cands
+           | _ -> ())
+      defs;
+    match !cands with
+    | [] -> None
+    | cands ->
+        let cands =
+          List.sort (fun (a, _, _, _) (b, _, _, _) -> compare a b) cands
+        in
+        let out = Array.sub insts lo n in
+        let colors : (int * string) list ref = ref [] in
+        let next_color = ref 0 in
+        let changed = ref false in
+        List.iter
+          (fun (di, last, name, us) ->
+             let rec pick = function
+               | [] ->
+                   let cname = ref (Printf.sprintf "sa_tmp%d" !next_color) in
+                   incr next_color;
+                   while Hashtbl.mem names !cname do
+                     cname := !cname ^ "#"
+                   done;
+                   Hashtbl.replace names !cname ();
+                   colors := (last, !cname) :: !colors;
+                   !cname
+               | (end_, cname) :: rest ->
+                   if end_ <= di then begin (* use at the defining instruction reads before the write *)
+                     colors :=
+                       (last, cname)
+                       :: List.filter (fun (_, c) -> c <> cname) !colors;
+                     cname
+                   end else pick rest
+             in
+             let cname = pick !colors in
+             if cname <> name then begin
+               changed := true;
+               (match out.(di - lo).body with
+                | Op r ->
+                    out.(di - lo) <-
+                      { out.(di - lo) with body = Op { r with dst = cname } }
+                | _ -> ());
+               List.iter
+                 (fun u ->
+                    match out.(u - lo).body with
+                    | Op r ->
+                        let sub = function
+                          | Reg x when x = name -> Reg cname
+                          | v -> v
+                        in
+                        out.(u - lo) <-
+                          { out.(u - lo) with
+                            body = Op { r with a = sub r.a;
+                                               b = Option.map sub r.b;
+                                               c = Option.map sub r.c } }
+                    | _ -> ())
+                 us
+             end)
+          cands;
+        if !changed then Some (out, 0, n) else None
+  end
+
 let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_inline ~alloc_outline ~clear_outline ~flush_elide ~modify_inline ~tick_dec_mem ~word_copy ~exn_check ~bool_tag ~alloc_st_mode ~pure_callees m fsig texts buf =
   (* range view: no per-function Array.sub copy of m.insts;
      inline expansion / constprop materialise only on change *)
@@ -2275,6 +2815,18 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
         let (lo, hi) = func_range m fsig in
         (m.insts, lo, hi, [])
   in
+  let (insts, lo, hi) =
+    match mem2reg fsig insts lo hi with
+    | Some (a, lo', hi') -> (a, lo', hi')
+    | None -> (insts, lo, hi) in
+  let (insts, lo, hi) =
+    match coalesce insts lo hi with
+    | Some (a, lo', hi') -> (a, lo', hi')
+    | None -> (insts, lo, hi) in
+  let (insts, lo, hi) =
+    match tmp_color insts lo hi with
+    | Some (a, lo', hi') -> (a, lo', hi')
+    | None -> (insts, lo, hi) in
   let (insts, lo, hi) =
     if move_elide_on && Sys.getenv_opt "SA_REGALLOC" = Some "1" then
       match move_elide fsig insts lo hi with
@@ -2778,14 +3330,23 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
       Hashtbl.iter
         (fun name info ->
            let score = info.uses + info.br_uses + info.defs in
-           if info.slot <> "" && info.defs >= 1 && score >= 4
+           if info.slot <> "" && info.defs >= 1
+              && (score >= 4 || (score >= 3 && info.loop_bonus >= 7))
               && not (info.uses = 0 && info.br_uses = 1)
               && not (String.contains name '\000')
               && (match !fallible_payload with
                   | Some t -> not (Hashtbl.mem t name)
                   | None -> true)
            then
-             let rank = score + min info.loop_bonus 64 in
+             let rank =
+               score + min info.loop_bonus 64
+               (* promoted loop-carried scalar state outranks
+                  intra-iteration temps for pins *)
+               + (if info.loop_bonus > 0
+                     && String.length name > 4
+                     && String.sub name (String.length name - 4) 4
+                        = "#m2r"
+                  then 32 else 0) in
              cands := (rank, score, name) :: !cands)
         reg_info;
       let sorted =
@@ -2849,7 +3410,10 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
       in
       let chosen =
         match take 5 sorted with
-        | [ a; b; c; d; (_, score, _) ] when score < 6 + clobbers ->
+        | [ a; b; c; d; (_, score, name5) ]
+          when score < 6 + clobbers
+               && not (score >= 5 && clobbers = 0
+                       && (info_of name5).loop_bonus >= 14) ->
             [ a; b; c; d ]
         | l -> l
       in
@@ -3476,8 +4040,114 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
             true
         | _ -> false))
     in
+
+    (* Scaled-index fusion (BEAR 2026-12-27): the array-access
+       shape off = mul/shl idx, scale; p = ptr_add base, off;
+       t = load p+disp / store p+disp, v with off and p dead
+       outside the triple becomes one [base + idx*scale + disp]
+       memory operand instead of mul/ptr_add/load slot chains. *)
+    let index_fused =
+      mem2reg_on && Sys.getenv_opt "SA_INDEX_FUSION" <> Some "0" && !i + 2 < hi &&
+      (match inst.body, insts.(!i + 1).body, insts.(!i + 2).body with
+       | Op { dst = off; op; a = Reg idx; b = Some bv; _ },
+         Ptr_add { dst = ptr; base; off = Reg off2 },
+         ((Load { base = ptr2; offset = disp; ty = I64;
+                  is_take = false; _ }
+           | Store { base = ptr2; offset = disp;
+                     ty = (None | Some I64); move = false; _ })
+          as access)
+         when off = off2 && ptr = ptr2 && off <> ptr
+              && idx <> off && idx <> ptr && base <> off && base <> ptr
+              && Int64.abs disp < 1073741824L ->
+           let scale =
+             match op, bv with
+             | Op_mul, (Imm 1L | Imm_u 1L) -> Some 1
+             | Op_mul, (Imm 2L | Imm_u 2L) -> Some 2
+             | Op_mul, (Imm 4L | Imm_u 4L) -> Some 4
+             | Op_mul, (Imm 8L | Imm_u 8L) -> Some 8
+             | Op_shl, (Imm 0L | Imm_u 0L) -> Some 1
+             | Op_shl, (Imm 1L | Imm_u 1L) -> Some 2
+             | Op_shl, (Imm 2L | Imm_u 2L) -> Some 4
+             | Op_shl, (Imm 3L | Imm_u 3L) -> Some 8
+             | _ -> None
+           in
+           (* local dead: temp names are reused per block, so
+              global def/use counts do not apply; the name must
+              not be read after the triple before redefinition *)
+           let dead name =
+             let rec go k =
+               if k >= hi || k - !i > 512 then k - !i <= 512
+               else
+                 let (rs, ws) = inst_reads_writes insts.(k) in
+                 if List.mem name ws then true
+                 else if List.mem name rs then
+                   (match insts.(k).body with
+                    | Release _ | Move_inst _ -> go (k + 1)
+                    | _ -> false)
+                 else go (k + 1)
+             in
+             go (!i + 3)
+           in
+           (match scale with
+            | Some scale when dead off && dead ptr ->
+                let base_reg =
+                  match pin_of ctx base with
+                  | Some pin -> ignore (pin_operand ctx base); pin
+                  | None -> load_op ctx "rax" (Reg base); "rax"
+                in
+                let idx_reg =
+                  match pin_of ctx idx with
+                  | Some pin -> ignore (pin_operand ctx idx); pin
+                  | None -> load_op ctx "rcx" (Reg idx); "rcx"
+                in
+                let mem =
+                  "[" ^ base_reg ^ "+" ^ idx_reg ^ "*"
+                  ^ string_of_int scale
+                  ^ (if disp = 0L then ""
+                     else if disp > 0L then "+" ^ Int64.to_string disp
+                     else Int64.to_string disp)
+                  ^ "]"
+                in
+                (match access with
+                 | Load { dst; _ } ->
+                     (match pin_of ctx dst with
+                      | Some pin ->
+                          emit4 ctx "    mov " pin ", " mem;
+                          Hashtbl.remove ctx.stale_pins dst;
+                          Hashtbl.replace ctx.dirty_pins dst ();
+                          if ctx.rax_cache = Some dst then
+                            ctx.rax_cache <- None
+                      | None ->
+                          emit3 ctx "    mov rax, " mem "";
+                          store_op ctx "rax" dst)
+                 | Store { value; _ } ->
+                     (match value with
+                      | Reg r ->
+                          (match pin_of ctx r with
+                           | Some pin ->
+                               ignore (pin_operand ctx r);
+                               emit4 ctx "    mov " mem ", " pin
+                           | None ->
+                               load_op ctx "rdx" value;
+                               emit3 ctx "    mov " mem ", rdx")
+                      | _ ->
+                          (match imm32_opt value with
+                           | Some n ->
+                               emit_imm64_3 ctx "    mov qword ptr "
+                                 mem ", " n
+                           | None ->
+                               load_op ctx "rdx" value;
+                               emit3 ctx "    mov " mem ", rdx"))
+                 | _ -> assert false);
+                if base_reg = "rax" || idx_reg = "rcx" then
+                  ctx.rax_cache <- None;
+                i := !i + 3;
+                true
+            | _ -> false)
+       | _ -> false)
+    in
     let fused =
-      word_copy_fused || exn_fused || bool_tag_fused || tick_fused ||
+      index_fused || word_copy_fused || exn_fused || bool_tag_fused || tick_fused ||
       (match inst.body with
       | Op { dst; op; a; b = Some bv; _ }
         when is_int_compare op
@@ -4070,8 +4740,35 @@ let emit_function ~link ~mode ~crate_namespace ~inline_plan ~constprop ~alloc_in
                    emit_imm64_3 ctx "    mov qword ptr " (slot_op ctx dst)
                      ", " n)
           | None ->
-              load_op ctx "rax" src;
-              store_op ctx "rax" dst)
+              (match src with
+               | Reg r when r <> dst ->
+                   (* direct move (mem2reg copy chains): pin<->pin,
+                      pin->slot and slot->pin in one mov instead of
+                      the rax round-trip; slot->slot keeps rax *)
+                   let src_op = pin_operand ctx r in
+                   (match pin_of ctx dst with
+                    | Some pin ->
+                        if pin <> src_op then
+                          emit4 ctx "    mov " pin ", " src_op;
+                        Hashtbl.remove ctx.stale_pins dst;
+                        Hashtbl.replace ctx.dirty_pins dst ();
+                        if ctx.rax_cache = Some dst then
+                          ctx.rax_cache <- None
+                    | None ->
+                        if String.length src_op > 0
+                           && src_op.[0] = '[' then begin
+                          load_op ctx "rax" src;
+                          store_op ctx "rax" dst
+                        end else begin
+                          emit4 ctx "    mov " (slot_op ctx dst)
+                            ", " src_op;
+                          if ctx.rax_cache = Some dst then
+                            ctx.rax_cache <- None
+                        end)
+               | Reg _ -> ()
+               | _ ->
+                   load_op ctx "rax" src;
+                   store_op ctx "rax" dst))
      | Op { dst; op; a; b; c; target_ty } ->
          emit_op ctx dst op a b c target_ty
      | Ptr_add { dst; base; off } ->
@@ -40372,9 +41069,9 @@ e ".Lmp_fin_fail1:";
   if declared "sa_std_compress_buffer_len" && not (defined "sa_std_compress_buffer_len") then begin e "sa_std_compress_buffer_len:"; e "    test rdi, rdi"; e "    jz .Lcomp_blen_zero"; e "    lea rcx, [rip + sa_heap]"; e "    mov rax, rdi"; e "    sub rax, rcx"; e "    cmp rax, SA_HEAP_BYTES-16"; e "    ja .Lcomp_blen_zero"; e "    cmp qword ptr [rdi+8], -1"; e "    je .Lcomp_blen_zero"; e "    mov rax, [rdi]"; e "    ret"; e ".Lcomp_blen_zero:"; e "    xor eax, eax"; e "    ret" end;
   if declared "sa_std_compress_buffer_free" && not (defined "sa_std_compress_buffer_free") then begin
     (* core-allocator descriptors (encode/decode) are really
-       released; heap_free validates, so double/bogus/legacy bump
-       handles are a safe no-op returning 0; a null handle returns 2,
-       matching the interpreter's unknown-handle code. *)
+       released and marked descriptor+8=-1; double/bogus/null
+       handles return 2 without freeing again, matching the
+       interpreter's unknown-handle code (CP 6f2a9fb / CR 9046b33). *)
     e {|sa_std_compress_buffer_free:
     test rdi, rdi
     jnz .Lcomp_buf_free_go

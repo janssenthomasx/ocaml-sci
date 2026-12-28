@@ -353,6 +353,35 @@ let () =
     (contains (encoded_bytes (hdr ^ "    jmp .Lx\n    ret\n.Lx:\n    ret\n"))
        "\xe9\x01\x00\x00\x00\xc3\xc3");
   Unix.putenv "SA_NO_REL8" "";
+  (* whole-program --emit-obj shapes (2026-12-28): .equ heap
+     bound with +/-/*/ expressions, .ascii \n and short octal,
+     multi-value .byte/.quad, .skip incl. 256MiB .bss arena
+     (NOBITS length only), xchg al, ah high-byte pair *)
+  check "whole equ/ascii/byte/quad/skip/xchg shapes encode"
+    (encodes
+       (".intel_syntax noprefix\n    .equ SA_HEAP_BYTES, 268435456\n"
+        ^ ".text\n.globl _start\n_start:\n"
+        ^ "    cmp rax, SA_HEAP_BYTES\n"
+        ^ "    cmp rax, SA_HEAP_BYTES-16896\n"
+        ^ "    xchg al, ah\n    ret\n"
+        ^ "    .section .rodata\nmsg:\n"
+        ^ "    .ascii \"SA_HEAP_BYTES\\n\\0\"\n"
+        ^ "tbl:\n    .byte 255,0,1,2\n    .quad 32,48,64\n"
+        ^ "    .section .data\nsa_argc: .quad 0\n"
+        ^ "    .section .bss\nsa_heap: .skip SA_HEAP_BYTES\n"
+        ^ "sa_heap_meta: .skip SA_HEAP_BYTES/16\n"
+        ^ "    .section .note.GNU-stack,\"\",@progbits\n"));
+  check "equ token inside ascii not substituted"
+    (ascii_bytes
+       "    .equ SA_HEAP_BYTES, 268435456\n    .ascii \"SA_HEAP_BYTES\"\n"
+     = Ok "SA_HEAP_BYTES");
+  check "ascii newline and short octal escapes"
+    (ascii_bytes "    .ascii \"a\\nb\\0c\"\n" = Ok "a\nb\x00c");
+  check "high-byte with REX sibling falls back"
+    (not (encodes (hdr ^ "    xchg ah, r8b\n    ret\n"))
+     && not (encodes (hdr ^ "    mov ah, spl\n    ret\n")));
+  check "bad equ form falls back"
+    (not (encodes (hdr ^ "    .equ X, label\n    ret\n")));
   if !failures > 0 then begin
     Printf.printf "%d failures\n%!" !failures;
     exit 1
