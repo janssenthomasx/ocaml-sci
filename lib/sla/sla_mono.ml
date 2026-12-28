@@ -162,25 +162,39 @@ type ctx = {
      * (string * ty) list)
     Queue.t;
   gmethod_started : (string * string, unit) Hashtbl.t;
-  dyn_templates : (string, func_decl) Hashtbl.t;
-      (* slabob R7-B [dyn Fn] templates: free functions with
-         a [Closure_ty] (or [&dyn Fn]) parameter, or a
-         [&dyn Fn] return ([clock]).  Never emitted as-is;
-         each call site defunctionalizes: the closure/fn
-         item argument becomes a synthesized helper
-         function (captures as extra parameters) and the
-         callee is cloned without the closure parameter,
-         its [f(args)] calls rewritten to the helper.  No
-         SA indirect call is needed. *)
   dyn_queue :
-    (func_decl * (string * (string * string list)) list)
-    Queue.t;
-      (* clones/helpers awaiting body rewrite, with the
-         [dyn Fn] parameter substitution in force *)
+    (func_decl * (string * (ty list * ty)) list) Queue.t;
+      (* slabob R8-C [dyn Fn] (fn, env) pair helpers and
+         per-signature invoke wrappers awaiting body
+         rewrite, with the captured [dyn Fn] signatures
+         in force.  A [dyn Fn] type position lowers to
+         the pair struct [__SlaDynFn { __fn: u64,
+         __env: u64 }]: coercion of a closure synthesizes
+         a helper [__slabob_dyn_N(env, args...)] plus an
+         environment struct holding the captures, a fn
+         item coerces with env = null, and a call through
+         the pair goes to the invoke wrapper, which the
+         lowering emits as SA [call_indirect] over the
+         vtable-loaded fn pointer (extern+cap boundary:
+         the wrapper declares [fails unknown]).  This
+         replaces the R7-B defunctionalization, which
+         could not carry a [dyn Fn] value through a
+         nested closure capture ([let clock = || clock
+         (start)] in render.rt), storage, or a thread
+         boundary. *)
   dyn_counter : int ref;
-  dyn_subst : (string * (string * string list)) list ref;
-      (* in-force substitution while rewriting a clone:
-         closure parameter -> (helper, capture names) *)
+  dyn_subst : (string * (ty list * ty)) list ref;
+      (* in-scope [dyn Fn] bindings (parameters, locals,
+         helper captures): name -> signature.  A call of
+         such a name rewrites to the invoke wrapper; the
+         name as a value is the pair itself.  Block-scoped
+         like [closure_env]; an ordinary closure literal
+         binding of the same name shadows it. *)
+  dyn_invoke_cache : (string, string) Hashtbl.t;
+      (* signature mangle -> invoke wrapper name *)
+  mutable cur_dyn_ret : (ty list * ty) option;
+      (* [dyn Fn] return signature of the function being
+         rewritten, for return-position coercion *)
   closure_env :
     (string
      * (closure_param list * expr * (string * ty) list)
@@ -713,6 +727,97 @@ let is_dyn_template (f : func_decl) =
         f.params
       || closure_sig_of_ty f.ret_ty <> None)
 
+(* slabob R8-C: the [dyn Fn] (fn, env) pair handle.  One
+   struct for every signature; the signature lives in the
+   mono side tables ([dyn_subst], invoke wrappers), the
+   SA value is two words: vtable pointer (fn at +0 of the
+   vtable) and environment pointer (null for a fn item). *)
+let dyn_pair_ty = Struct_ty "__SlaDynFn"
+
+let register_dyn_pair ctx span =
+  if not (Hashtbl.mem ctx.inst_structs "__SlaDynFn") then
+    Hashtbl.replace ctx.inst_structs "__SlaDynFn"
+      { sname = "__SlaDynFn"; stparams = [];
+        sfields =
+          [ ("__fn", Prim Sa_types.U64);
+            ("__env", Prim Sa_types.U64) ];
+        sopaque = false; sspan = span }
+
+(* Storage type of a captured value inside an environment
+   struct (or a [dyn Fn] struct/enum field): a closure
+   type becomes the pair, [&mut T] becomes [&T] (the
+   pointer word is identical; exclusivity of the capture
+   slot is the recorded downgrade, warned at the
+   coercion site -- the &mut return freeze is untouched,
+   no &mut value is returned). *)
+let rec dyn_storage_ty = function
+  | Closure_ty _ -> dyn_pair_ty
+  | Ref_ty (Closure_ty _) | Mut_ref_ty (Closure_ty _) ->
+      dyn_pair_ty
+  | Mut_ref_ty t -> Ref_ty (dyn_storage_ty t)
+  | Ref_ty t -> Ref_ty (dyn_storage_ty t)
+  | Vec_ty t -> Vec_ty (dyn_storage_ty t)
+  | Slice_ty t -> Slice_ty (dyn_storage_ty t)
+  | Box_ty t -> Box_ty (dyn_storage_ty t)
+  | Refcell_ty t -> Refcell_ty (dyn_storage_ty t)
+  | Rc_ty (k, t) -> Rc_ty (k, dyn_storage_ty t)
+  | Array_ty (t, n) -> Array_ty (dyn_storage_ty t, n)
+  | Generic_ty (n, args) ->
+      Generic_ty (n, List.map dyn_storage_ty args)
+  | t -> t
+
+let dyn_sig_is_placeholder (_, ret) =
+  ret = Ty_var "__dyn_ret"
+
+(* Emitted struct/enum declarations store [dyn Fn] fields
+   as the pair; mono keeps the closure signature in its
+   own tables so coercion/call sites still see it. *)
+let rec dyn_ty_mentions_closure = function
+  | Closure_ty _ -> true
+  | Vec_ty t | Slice_ty t | Box_ty t | Refcell_ty t
+  | Ref_ty t | Mut_ref_ty t | Rc_ty (_, t)
+  | Array_ty (t, _) | Iter_ty t | Future_ty t | Task_ty t ->
+      dyn_ty_mentions_closure t
+  | Generic_ty (_, args) ->
+      List.exists dyn_ty_mentions_closure args
+  | _ -> false
+
+let dyn_storage_struct ctx (sd : struct_decl) =
+  if
+    List.exists
+      (fun (_, t) -> dyn_ty_mentions_closure t)
+      sd.sfields
+  then begin
+    register_dyn_pair ctx sd.sspan;
+    { sd with
+      sfields =
+        List.map
+          (fun (n, t) -> (n, dyn_storage_ty t))
+          sd.sfields }
+  end else sd
+
+let dyn_storage_enum ctx (ed : enum_decl) =
+  if
+    List.exists
+      (fun (v : enum_variant) ->
+         List.exists
+           (fun (_, t) -> dyn_ty_mentions_closure t)
+           v.vfields)
+      ed.evariants
+  then begin
+    register_dyn_pair ctx ed.espan;
+    { ed with
+      evariants =
+        List.map
+          (fun (v : enum_variant) ->
+             { v with
+               vfields =
+                 List.map
+                   (fun (n, t) -> (n, dyn_storage_ty t))
+                   v.vfields })
+          ed.evariants }
+  end else ed
+
 let ty_var_names ty =
   let rec go acc = function
     | Ty_var n -> if List.mem n acc then acc else n :: acc
@@ -830,7 +935,8 @@ let rec resolve_ty ctx subst span ty =
       (match List.assoc_opt n subst with
        | Some t -> t
        | None ->
-           if ctx.validate then Ty_var n
+           if n = "__dyn_ret" then Ty_var n
+           else if ctx.validate then Ty_var n
            else if n = "Self" || String.contains n ':' then
              err span
                (Printf.sprintf
@@ -1640,18 +1746,17 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
   | Call ("__derive_empty_slice", _) ->
       Some (Slice_ty (Prim Sa_types.U8))
   | Call (name, args) ->
-      (match List.assoc_opt name !(ctx.dyn_subst) with
-       | Some (helper, _) -> (
-           match Hashtbl.find_opt ctx.fn_sigs helper with
-           | Some f -> Some f.ret_ty
-           | None -> None)
-       | None -> (
+      (match
+         ( List.assoc_opt name !(ctx.dyn_subst),
+           List.assoc_opt name !(ctx.closure_env) )
+       with
+       | Some (_, ret), Some None | Some (_, ret), None ->
+           Some ret
+       | _ -> (
       match List.assoc_opt name env with
        | Some (Closure_ty _) -> closure_result_ty ctx subst env name args
        | _ ->
-           if Hashtbl.mem ctx.dyn_templates name then
-             Some (Hashtbl.find ctx.dyn_templates name).ret_ty
-           else if Hashtbl.mem ctx.gfns name then
+           if Hashtbl.mem ctx.gfns name then
              Some (instantiate_inferred ctx subst env e name args)
            else if Hashtbl.mem ctx.ov_sets name then
              Some (resolve_overload ctx subst env e.espan name args).ret_ty
@@ -3483,7 +3588,19 @@ and dyn_param_of name ty =
    helper name and its capture parameters; the caller
    passes the capture identifiers at the call site and the
    clone passes them on to the helper. *)
-and dyn_make_helper ctx span (sig_ps, sig_ret)
+(* Slabob R8-C: synthesize the helper for one closure
+   literal (or fn item wrapper) against a [dyn Fn]
+   signature.  The helper takes the environment pointer
+   first, then the signature arguments; captures travel
+   in a synthesized environment struct whose fields the
+   helper binds back to the capture names.  Returns the
+   helper name, the resolved signature (a [-> _]
+   placeholder return inferred from the body), and the
+   capture list for the coercion site's environment
+   literal.  A capture that is itself a [dyn Fn] binding
+   travels as its pair; an ordinary closure binding
+   capture stays loud. *)
+and dyn_make_helper ctx subst span (sig_ps, sig_ret)
     (params : closure_param list) body cap_env =
   if List.length params <> List.length sig_ps then
     err span
@@ -3499,28 +3616,73 @@ and dyn_make_helper ctx span (sig_ps, sig_ret)
     List.filter_map
       (fun name ->
          match List.assoc_opt name cap_env with
-         | Some (Closure_ty _) ->
-             err span
-               (Printf.sprintf
-                  "dyn Fn closure captures closure '%s': \
-                   nested dyn Fn captures are not modelled \
-                   in the slabob subset (recorded blocker)"
-                  name)
+         | Some (Closure_ty (ps, r)) ->
+             (match List.assoc_opt name !(ctx.dyn_subst) with
+              | Some _ -> Some (name, Closure_ty (ps, r))
+              | None ->
+                  err span
+                    (Printf.sprintf
+                       "dyn Fn closure captures closure '%s': \
+                        nested plain-closure captures are not \
+                        modelled in the slabob subset \
+                        (recorded blocker)"
+                       name))
          | Some ty -> Some (name, ty)
          | None -> None)
       free
   in
   dyn_check_capture_assign span (List.map fst captures) body;
-  incr ctx.dyn_counter;
-  let helper =
-    Printf.sprintf "__slabob_dyn_%d" !(ctx.dyn_counter)
+  let sig_ret =
+    if sig_ret = Ty_var "__dyn_ret" then begin
+      let env' =
+        List.map2
+          (fun (p : closure_param) t -> (p.cpname, t))
+          params sig_ps
+        @ cap_env
+      in
+      match infer_ty ctx subst env' body with
+      | Some t when t <> Ty_var "__dyn_ret" -> t
+      | _ ->
+          err span
+            "dyn Fn closure return type cannot be inferred \
+             for the [-> _] placeholder in the slabob \
+             subset (annotate the dyn Fn return type)"
+    end else sig_ret
   in
-  let cap_params =
-    List.map (fun (n, ty) -> dyn_param_of n ty) captures
+  incr ctx.dyn_counter;
+  let n = !(ctx.dyn_counter) in
+  let helper = Printf.sprintf "__slabob_dyn_%d" n in
+  let env_name = Printf.sprintf "__SlaDynEnv_%d" n in
+  register_dyn_pair ctx span;
+  Hashtbl.replace ctx.inst_structs env_name
+    { sname = env_name; stparams = [];
+      sfields =
+        List.map
+          (fun (name, ty) -> (name, dyn_storage_ty ty))
+          captures;
+      sopaque = false; sspan = span };
+  List.iter
+    (fun (name, ty) ->
+       match ty with
+       | Mut_ref_ty _ ->
+           Sla_error.warn span
+             (Printf.sprintf
+                "dyn Fn capture '%s' is &mut: the \
+                 environment slot stores it as a plain \
+                 borrow word (downgrade: capture-slot \
+                 exclusivity is not modelled; no &mut \
+                 value is returned)"
+                name)
+       | _ -> ())
+    captures;
+  let env_param =
+    { pname = "__dyn_env"; pty = Struct_ty env_name;
+      pborrow = false; pref = false; pmut = false }
   in
   let sig_params =
     List.map2
-      (fun (p : closure_param) ty -> dyn_param_of p.cpname ty)
+      (fun (p : closure_param) ty ->
+         dyn_param_of p.cpname (dyn_storage_ty ty))
       params sig_ps
   in
   let body_block =
@@ -3528,67 +3690,177 @@ and dyn_make_helper ctx span (sig_ps, sig_ret)
     | If_expr ({ edesc = Bool_lit true; _ }, b, None) -> b
     | _ -> { stmts = []; tail = Some body }
   in
+  let capture_lets =
+    List.map
+      (fun (name, ty) ->
+         { sdesc =
+             Let
+               ( name,
+                 Some
+                   (match ty with
+                    | Mut_ref_ty t -> Ref_ty t
+                    | _ -> ty),
+                 { edesc =
+                     Field
+                       ( { edesc = Ident "__dyn_env";
+                           espan = span },
+                         name );
+                   espan = span } );
+           sspan = span })
+      captures
+  in
   let decl =
     { fname = helper; ftparams = [];
-      params = cap_params @ sig_params; ret_ty = sig_ret;
-      ret_borrow_origin = None; body = body_block;
+      params = env_param :: sig_params;
+      ret_ty = sig_ret;
+      ret_borrow_origin = None;
+      body =
+        { stmts = capture_lets @ body_block.stmts;
+          tail = body_block.tail };
       fpub = false; is_extern = false; is_proto = false;
       fno_mangle = false; is_variadic = false; va_name = None;
       fcaps = None; ffails = None; is_async = false;
       fspan = span }
   in
   Hashtbl.replace ctx.fn_sigs helper decl;
-  Queue.add (decl, []) ctx.dyn_queue;
-  (helper, cap_params)
+  let capture_sigs =
+    List.filter_map
+      (fun (name, ty) ->
+         match closure_sig_of_ty ty with
+         | Some s -> Some (name, s)
+         | None -> None)
+      captures
+  in
+  Queue.add (decl, capture_sigs) ctx.dyn_queue;
+  (helper, (sig_ps, sig_ret), captures, env_name)
 
-(* Resolve one [dyn Fn] argument to a helper: a closure
-   literal, [&closure], a let-bound closure, a fn item
-   ([&since]), a forwarded [dyn Fn] parameter, or a call
-   to a [&dyn Fn]-returning function whose body is a plain
-   [&fn]/[&closure] ([clock()]).  Anything else (a stored
-   or computed function value) stays loud. *)
-and dyn_resolve_arg ctx subst env span sig_ (arg : expr) =
+(* The per-signature invoke wrapper: takes the pair plus
+   the signature arguments and performs the indirect
+   call.  Its body is the [__sla_dyn_indirect] intrinsic,
+   which the lowering emits as SA [call_indirect]
+   through the vtable-loaded fn pointer with the
+   environment word as first argument.  [fails unknown]
+   is the extern+cap boundary: the callee is not known
+   statically, so capability/failure accounting charges
+   the unknown set here, not at every call site. *)
+and dyn_invoke_name ctx span (sig_ps, sig_ret) =
+  if sig_ret = Ty_var "__dyn_ret" then
+    err span
+      "dyn Fn signature return type is the [-> _] \
+       placeholder at a call site; it resolves only at a \
+       coercion site in the slabob subset (recorded \
+       blocker)";
+  let key =
+    "f"
+    ^ String.concat "_" (List.map ov_ty_tag sig_ps)
+    ^ "_e" ^ ov_ty_tag sig_ret
+  in
+  match Hashtbl.find_opt ctx.dyn_invoke_cache key with
+  | Some name -> name
+  | None ->
+      let name = "__sla_dyn_invoke_" ^ key in
+      Hashtbl.replace ctx.dyn_invoke_cache key name;
+      register_dyn_pair ctx span;
+      let pair_param =
+        { pname = "__dyn_pair"; pty = dyn_pair_ty;
+          pborrow = false; pref = false; pmut = false }
+      in
+      let sig_params =
+        List.mapi
+          (fun i ty ->
+             dyn_param_of
+               (Printf.sprintf "__dyn_arg_%d" i) ty)
+          sig_ps
+      in
+      let call_args =
+        List.map
+          (fun (p : param) ->
+             { edesc = Ident p.pname; espan = span })
+          (pair_param :: sig_params)
+      in
+      let decl =
+        { fname = name; ftparams = [];
+          params = pair_param :: sig_params;
+          ret_ty = sig_ret;
+          ret_borrow_origin = None;
+          body =
+            { stmts = [];
+              tail =
+                Some
+                  { edesc =
+                      Call ("__sla_dyn_indirect", call_args);
+                    espan = span } };
+          fpub = false; is_extern = false; is_proto = false;
+          fno_mangle = false; is_variadic = false;
+          va_name = None; fcaps = None;
+          ffails = Some [ "unknown" ]; is_async = false;
+          fspan = span }
+      in
+      Hashtbl.replace ctx.fn_sigs name decl;
+      Queue.add (decl, []) ctx.dyn_queue;
+      name
+
+(* Coerce one value to a [dyn Fn] pair against a
+   signature: a closure literal, [&closure], a let-bound
+   closure, a fn item ([&since], env = null), a [dyn Fn]
+   binding (the pair itself, forwarding/storage), or a
+   call to a [dyn Fn]-returning function ([clock()]).
+   Returns the pair expression and the resolved
+   signature.  Anything else (a computed function value
+   of unknown provenance) stays loud. *)
+and dyn_coerce ctx subst env span sig_ (arg : expr) =
   let rec strip (a : expr) =
     match a.edesc with
     | Ref inner | Ref_mut inner | Borrow inner -> strip inner
     | _ -> a
   in
+  let pair_of_helper helper captures env_name =
+    let env_arg =
+      match captures with
+      | [] -> []
+      | _ ->
+          [ { edesc =
+                Struct_lit
+                  ( env_name,
+                    List.map
+                      (fun (name, _ty) ->
+                         ( name,
+                           { edesc = Ident name;
+                             espan = span } ))
+                      captures,
+                    None );
+              espan = span } ]
+    in
+    { edesc =
+        Call ("__sla_dyn_pair_" ^ helper, env_arg);
+      espan = span }
+  in
+  let from_closure params body cap_env =
+    let (helper, sig', captures, env_name) =
+      dyn_make_helper ctx subst span sig_ params body
+        cap_env
+    in
+    (pair_of_helper helper captures env_name, sig')
+  in
   let a = strip arg in
   match a.edesc with
-  | Closure (params, body) ->
-      dyn_make_helper ctx span sig_ params body env
+  | Closure (params, body) -> from_closure params body env
   | Ident name -> (
-      match List.assoc_opt name !(ctx.dyn_subst) with
-      | Some (helper, cap_names) ->
-          (* Forwarding: re-wrap the in-force helper as a
-             closure over the clone's capture parameters. *)
-          let (sig_ps, _) = sig_ in
-          let params =
-            List.mapi
-              (fun i ty ->
-                 { cpname = Printf.sprintf "__dyn_fwd_%d" i;
-                   cpty = Some ty })
-              sig_ps
-          in
-          let call_args =
-            List.map
-              (fun n -> { edesc = Ident n; espan = span })
-              (cap_names
-               @ List.map
-                   (fun (p : closure_param) -> p.cpname)
-                   params)
-          in
-          dyn_make_helper ctx span sig_ params
-            { edesc = Call (helper, call_args); espan = span }
-            env
-      | None -> (
-          match List.assoc_opt name !(ctx.closure_env) with
-          | Some (Some (params, body, cap_env)) ->
-              dyn_make_helper ctx span sig_ params body cap_env
-          | _ -> (
+      match List.assoc_opt name !(ctx.closure_env) with
+      | Some (Some (params, body, cap_env)) ->
+          from_closure params body cap_env
+      | _ -> (
+          match List.assoc_opt name !(ctx.dyn_subst) with
+          | Some _ -> (a, sig_)
+          | None -> (
               match Hashtbl.find_opt ctx.fn_sigs name with
               | Some f when not (List.mem_assoc name env) ->
-                  let (sig_ps, _) = sig_ in
+                  let (sig_ps, sig_ret) = sig_ in
+                  let sig_ret =
+                    if sig_ret = Ty_var "__dyn_ret" then
+                      f.ret_ty
+                    else sig_ret
+                  in
                   let params =
                     List.mapi
                       (fun i ty ->
@@ -3600,131 +3872,46 @@ and dyn_resolve_arg ctx subst env span sig_ (arg : expr) =
                   let call_args =
                     List.map
                       (fun (p : closure_param) ->
-                         { edesc = Ident p.cpname; espan = span })
+                         { edesc = Ident p.cpname;
+                           espan = span })
                       params
                   in
-                  ignore f;
-                  dyn_make_helper ctx span sig_ params
+                  from_closure params
                     { edesc = Call (name, call_args);
                       espan = span }
                     env
+                  |> fun (e, _) -> (e, (sig_ps, sig_ret))
               | _ ->
                   err span
                     (Printf.sprintf
                        "dyn Fn argument '%s' is not a closure \
-                        literal, let-bound closure, or fn \
-                        item in the slabob subset (stored \
-                        function values are a recorded \
-                        blocker)"
+                        literal, let-bound closure, dyn Fn \
+                        binding, or fn item in the slabob \
+                        subset (computed function values are \
+                        a recorded blocker)"
                        name))))
-  | Call (name, []) -> (
-      match Hashtbl.find_opt ctx.dyn_templates name with
-      | Some f when closure_sig_of_ty f.ret_ty <> None -> (
-          let tail =
-            match (f.body.stmts, f.body.tail) with
-            | [], Some t -> Some t
-            | [ { sdesc = Return (Some t); _ } ], None -> Some t
-            | _ -> None
-          in
-          match tail with
-          | Some tail -> dyn_resolve_arg ctx subst env span sig_ tail
-          | None ->
-              err span
-                (Printf.sprintf
-                   "dyn Fn producer '%s' has no plain \
-                    &fn/&closure body in the slabob subset \
-                    (recorded blocker)"
-                   name))
+  | Field _ | Index _ ->
+      (* A stored pair (struct/enum field, environment
+         slot, Vec element) forwards as-is. *)
+      (rewrite_expr ctx subst env ~expected:None arg, sig_)
+  | Call (name, _) -> (
+      match Hashtbl.find_opt ctx.fn_sigs name with
+      | Some f when closure_sig_of_ty f.ret_ty <> None ->
+          (rewrite_expr ctx subst env ~expected:None arg,
+           sig_)
       | _ ->
           err span
             (Printf.sprintf
-               "dyn Fn argument is a call to '%s', not a \
-                closure literal, fn item, or plain dyn Fn \
-                producer in the slabob subset (recorded \
-                blocker)"
+               "dyn Fn argument is a call to '%s', which \
+                does not return a dyn Fn value, in the \
+                slabob subset (recorded blocker)"
                name))
   | _ ->
       err span
         "dyn Fn argument is not a closure literal, \
-         let-bound closure, or fn item in the slabob subset \
-         (stored function values are a recorded blocker)"
-
-(* Instantiate one call to a [dyn Fn] template: clone the
-   callee without its closure parameters, captures become
-   extra clone parameters.  Returns the clone name and the
-   (parameter, argument) pairs in clone order; arguments
-   are still unrewritten. *)
-and dyn_instantiate_call ctx subst env (e : expr) name args =
-  let template = Hashtbl.find ctx.dyn_templates name in
-  if closure_sig_of_ty template.ret_ty <> None then
-    err e.espan
-      (Printf.sprintf
-         "'%s' returns a dyn Fn value: use it directly as a \
-          dyn Fn argument; a stored dyn Fn return is not \
-          modelled in the slabob subset (recorded blocker)"
-         name);
-  if List.length args <> List.length template.params then
-    err e.espan
-      (Printf.sprintf "function '%s' expects %d arguments, got %d"
-         name (List.length template.params) (List.length args));
-  let subst_map = ref [] in
-  let plain = ref [] in
-  let extra = ref [] in
-  List.iter2
-    (fun (p : param) a ->
-       match closure_sig_of_ty p.pty with
-       | Some sig_ ->
-           let (helper, cap_params) =
-             dyn_resolve_arg ctx subst env e.espan sig_ a
-           in
-           let renamed =
-             List.map
-               (fun (cp : param) ->
-                  let cp' =
-                    if
-                      List.exists
-                        (fun (q : param) -> q.pname = cp.pname)
-                        template.params
-                    then
-                      { cp with
-                        pname =
-                          "__dyn_cap_" ^ p.pname ^ "_" ^ cp.pname }
-                    else cp
-                  in
-                  (cp', cp.pname))
-               cap_params
-           in
-           subst_map :=
-             ( p.pname,
-               ( helper,
-                 List.map
-                   (fun ((cp : param), _) -> cp.pname)
-                   renamed ) )
-             :: !subst_map;
-           extra :=
-             !extra
-             @ List.map
-                 (fun ((cp : param), orig_name) ->
-                    ( cp,
-                      { edesc = Ident orig_name;
-                        espan = a.espan } ))
-                 renamed
-       | None -> plain := !plain @ [ (p, a) ])
-    template.params args;
-  incr ctx.dyn_counter;
-  let clone =
-    Printf.sprintf "%s__dyn%d" name !(ctx.dyn_counter)
-  in
-  let clone_params =
-    List.map fst !plain @ List.map fst !extra
-  in
-  let decl =
-    { template with
-      fname = clone; params = clone_params; fno_mangle = false }
-  in
-  Hashtbl.replace ctx.fn_sigs clone decl;
-  Queue.add (decl, List.rev !subst_map) ctx.dyn_queue;
-  (clone, !plain @ !extra)
+         let-bound closure, dyn Fn binding, or fn item in \
+         the slabob subset (computed function values are a \
+         recorded blocker)"
 
 and gmethod_target_of_ty = function
   | Struct_ty n | Enum_ty n -> Some n
@@ -4116,23 +4303,37 @@ let infer_generic_struct_args ctx subst env _span name fields
 
 let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
   let mk edesc = { edesc; espan = e.espan } in
+  (* Slabob R8-C: [dyn Fn] coercion sites.  An expected
+     closure signature (call argument, struct/enum field,
+     let annotation handled in [rewrite_stmt]) coerces the
+     value to the (fn, env) pair; an expected pair in
+     return position coerces against the enclosing
+     function's [dyn Fn] return signature.  Pair/intrinsic
+     calls are already coerced and pass through. *)
+  let dyn_expected_sig =
+    match expected with
+    | Some ty -> (
+        match closure_sig_of_ty ty with
+        | Some sig_ -> Some sig_
+        | None ->
+            if ty = dyn_pair_ty then ctx.cur_dyn_ret
+            else None)
+    | None -> None
+  in
+  let already_pair =
+    match e.edesc with
+    | Call (name, _) ->
+        String.length name > 10
+        && String.sub name 0 10 = "__sla_dyn_"
+    | _ -> false
+  in
+  match dyn_expected_sig with
+  | Some sig_ when not already_pair ->
+      fst (dyn_coerce ctx subst env e.espan sig_ e)
+  | _ -> (
   match e.edesc with
   | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _ -> e
   | Ident name ->
-      if List.mem_assoc name !(ctx.dyn_subst) then
-        err e.espan
-          (Printf.sprintf
-             "dyn Fn parameter '%s' used as a value: only               calling it or forwarding it to another dyn Fn               parameter is modelled in the slabob subset               (recorded blocker)"
-             name)
-      else if
-        Hashtbl.mem ctx.dyn_templates name
-        && not (List.mem_assoc name env)
-      then
-        err e.espan
-          (Printf.sprintf
-             "'%s' is a dyn Fn template used as a value:               call it with a closure/fn-item argument, or               pass its dyn Fn result directly as a dyn Fn               argument (recorded blocker)"
-             name)
-      else
       (match List.assoc_opt name env with
        | Some _ -> e
        | None ->
@@ -4274,21 +4475,33 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       let v' = rewrite_expr ctx subst env ~expected:(Some payload) v in
       mk (Enum_lit (m, cname, [ ("0", v') ]))
   | Call (name, args) ->
-      (match List.assoc_opt name !(ctx.dyn_subst) with
-       | Some (helper, cap_names) ->
-           let cap_args =
-             List.map
-               (fun n -> { edesc = Ident n; espan = e.espan })
-               cap_names
-           in
+      (match
+         ( List.assoc_opt name !(ctx.dyn_subst),
+           List.assoc_opt name !(ctx.closure_env) )
+       with
+       | Some ((sig_ps, _) as sig_), (Some None | None) ->
+           (* Slabob R8-C: call through the (fn, env) pair
+              via the per-signature invoke wrapper.  An
+              ordinary closure literal binding of the same
+              name shadows the [dyn Fn] binding. *)
+           if List.length args <> List.length sig_ps then
+             err e.espan
+               (Printf.sprintf
+                  "dyn Fn value '%s' expects %d arguments, \
+                   got %d"
+                  name (List.length sig_ps)
+                  (List.length args));
+           let invoke = dyn_invoke_name ctx e.espan sig_ in
            mk
              (Call
-                ( helper,
-                  cap_args
-                  @ List.map
-                      (rewrite_expr ctx subst env ~expected:None)
-                      args ))
-       | None -> (
+                ( invoke,
+                  { edesc = Ident name; espan = e.espan }
+                  :: List.map2
+                       (fun ty a ->
+                          rewrite_expr ctx subst env
+                            ~expected:(Some ty) a)
+                       sig_ps args ))
+       | _ -> (
       match List.assoc_opt name env with
        | Some (Closure_ty _) ->
            mk
@@ -4298,19 +4511,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                    (rewrite_expr ctx subst env ~expected:None)
                    args))
        | _ ->
-           if Hashtbl.mem ctx.dyn_templates name then begin
-             let (clone, pairs) =
-               dyn_instantiate_call ctx subst env e name args
-             in
-             let args' =
-               List.map
-                 (fun ((pp : param), a) ->
-                    rewrite_expr ctx subst env
-                      ~expected:(Some pp.pty) a)
-                 pairs
-             in
-             mk (Call (clone, args'))
-           end else if Hashtbl.mem ctx.gfns name then begin
+           if Hashtbl.mem ctx.gfns name then begin
              let targs =
                infer_generic_targs ~expected:expected ctx subst
                  env e name args
@@ -5428,10 +5629,16 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
       (match ret_ty with
        | Some t -> ctx.cur_ret <- t
        | None -> ());
+      let saved_dyn_ret = ctx.cur_dyn_ret in
+      ctx.cur_dyn_ret <-
+        (match ret_ty with
+         | Some t -> closure_sig_of_ty t
+         | None -> None);
       let body' =
         rewrite_expr ctx subst env' ~expected:ret_ty body
       in
       ctx.cur_ret <- saved_ret;
+      ctx.cur_dyn_ret <- saved_dyn_ret;
       mk (Closure (params', body'))
   | Apply (callee, args) ->
       let args' =
@@ -5471,7 +5678,7 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                 (rewrite_expr ctx subst env ~expected:None callee, args')))
   | Go_spawn _ ->
       Sla_error.error e.espan
-        "go spawn survived the async transform (internal error)"
+        "go spawn survived the async transform (internal error)")
 
 (* Optional chaining / nullish coalescing (2026-12-24):
    both desugar here, where the receiver's [Option]
@@ -6859,6 +7066,7 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
      referee scope chain. *)
   let saved_scopes = !(ctx.using_scopes) in
   let saved_closure_env = !(ctx.closure_env) in
+  let saved_dyn_subst = !(ctx.dyn_subst) in
   (* slabob R5-D: [let mut x = None] payload inference from
      later assignments in this block (nested blocks and
      match/if arms included): [x = Some(v)], [x = <Option
@@ -7328,6 +7536,7 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
   in
   ctx.using_scopes := saved_scopes;
   ctx.closure_env := saved_closure_env;
+  ctx.dyn_subst := saved_dyn_subst;
   ctx.none_anns := saved_none_anns;
   ctx.gen_anns := saved_gen_anns;
   { stmts = List.rev stmts'; tail }
@@ -7353,11 +7562,15 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
         | _ -> ann
       in
       let ann' = Option.map (resolve_ty ctx subst s.sspan) ann in
-      (* slabob R7-B: [let q: &dyn Fn(..) = &|..| ..] is a
-         plain closure binding in this frontend; strip the
-         reference so the lowering closure surface carries
-         it, and record the literal so [&q] can be passed
-         to a [dyn Fn] parameter. *)
+      (* Slabob R8-C: [let q: &dyn Fn(..) = &|..| ..] binds
+         the (fn, env) pair; a [-> _] return resolves from
+         the closure body.  An unannotated binding of a
+         [dyn Fn] value ([let c = clock()], aliasing a
+         [dyn Fn] parameter, reading a stored field) is
+         likewise a pair binding.  A plain closure literal
+         without a [dyn Fn] annotation stays the inline
+         closure surface and shadows any [dyn Fn] binding
+         of the same name. *)
       let closure_lit =
         let rec strip (a : expr) =
           match a.edesc with
@@ -7369,25 +7582,37 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
         | Closure (params, body) -> Some (params, body)
         | _ -> None
       in
-      let (ann', value) =
-        match (closure_lit, ann') with
-        | Some _, Some ann_ty
-          when closure_sig_of_ty ann_ty <> None ->
-            ignore ann_ty;
-            ( None,
-              { value with
-                edesc =
-                  (let rec strip (a : expr) =
-                     match a.edesc with
-                     | Ref inner | Ref_mut inner
-                     | Borrow inner ->
-                         strip inner
-                     | _ -> a
-                   in
-                   (strip value).edesc) } )
-        | _ -> (ann', value)
+      let dyn_let_sig =
+        match ann' with
+        | Some t -> closure_sig_of_ty t
+        | None -> (
+            match closure_lit with
+            | Some _ -> None
+            | None -> (
+                match
+                  try infer_ty ctx subst env value
+                  with _ -> None
+                with
+                | Some t -> closure_sig_of_ty t
+                | None -> None))
+      in
+      let dyn_resolved = ref None in
+      let ann' =
+        match dyn_let_sig with
+        | Some _ ->
+            register_dyn_pair ctx s.sspan;
+            Some dyn_pair_ty
+        | None -> ann'
       in
       let value' =
+        match dyn_let_sig with
+        | Some sig_ ->
+            let (v, sig') =
+              dyn_coerce ctx subst env value.espan sig_ value
+            in
+            dyn_resolved := Some sig';
+            v
+        | None -> (
         match (ann', value.edesc) with
         | _, Call ("__sla_uninit", _) ->
             let zero =
@@ -7488,23 +7713,30 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
                                !(ctx.gen_anns))
                           el)
                      elems) }
-        | _ -> rewrite_expr ctx subst env ~expected:ann' value
+        | _ -> rewrite_expr ctx subst env ~expected:ann' value)
       in
-      (match closure_lit with
-       | Some (params, body) ->
+      (match (!dyn_resolved, closure_lit) with
+       | Some sig_, _ ->
+           ctx.dyn_subst := (name, sig_) :: !(ctx.dyn_subst);
+           ctx.closure_env :=
+             (name, None) :: !(ctx.closure_env)
+       | None, Some (params, body) ->
            ctx.closure_env :=
              (name, Some (params, body, env))
              :: !(ctx.closure_env)
-       | None ->
+       | None, None ->
            ctx.closure_env :=
              (name, None) :: !(ctx.closure_env));
       let ty =
-        match ann' with
-        | Some t -> t
-        | None ->
-            (match infer_ty ctx subst env value' with
-             | Some t -> t
-             | None -> Prim Sa_types.I32)
+        match !dyn_resolved with
+        | Some (ps, r) -> Closure_ty (ps, r)
+        | None -> (
+            match ann' with
+            | Some t -> t
+            | None ->
+                (match infer_ty ctx subst env value' with
+                 | Some t -> t
+                 | None -> Prim Sa_types.I32))
       in
       (mk
          (match orig with
@@ -7706,21 +7938,55 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
         "defer survived desugar (internal error)"
 
 let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
-  let params =
+  let resolved_params =
     List.map
       (fun (p : param) ->
          resolve_param ctx subst f.fspan p)
       f.params
   in
-  let ret_ty = resolve_ty ctx subst f.fspan f.ret_ty in
+  let resolved_ret = resolve_ty ctx subst f.fspan f.ret_ty in
+  (* Slabob R8-C: [dyn Fn] parameters/return become the
+     (fn, env) pair struct in the emitted declaration;
+     the body environment keeps the closure signature so
+     calls dispatch through the invoke wrapper and the
+     value forwards as the pair. *)
+  let params =
+    List.map
+      (fun (p : param) ->
+         match closure_sig_of_ty p.pty with
+         | Some _ ->
+             register_dyn_pair ctx f.fspan;
+             { p with pty = dyn_pair_ty; pref = false;
+                      pborrow = false; pmut = false }
+         | None -> p)
+      resolved_params
+  in
+  let ret_ty =
+    match closure_sig_of_ty resolved_ret with
+    | Some _ ->
+        register_dyn_pair ctx f.fspan;
+        dyn_pair_ty
+    | None -> resolved_ret
+  in
   let saved_ret = ctx.cur_ret in
   ctx.cur_ret <- ret_ty;
+  let saved_dyn_ret = ctx.cur_dyn_ret in
+  ctx.cur_dyn_ret <- closure_sig_of_ty resolved_ret;
+  let saved_dyn_subst = !(ctx.dyn_subst) in
+  ctx.dyn_subst :=
+    List.filter_map
+      (fun (p : param) ->
+         match closure_sig_of_ty p.pty with
+         | Some sig_ -> Some (p.pname, sig_)
+         | None -> None)
+      resolved_params
+    @ saved_dyn_subst;
   let saved_scopes = !(ctx.using_scopes) in
   ctx.using_scopes := [];
   let saved_closure_env = !(ctx.closure_env) in
   ctx.closure_env := [];
   let env =
-    List.map (fun (p : param) -> (p.pname, p.pty)) params
+    List.map (fun (p : param) -> (p.pname, p.pty)) resolved_params
   in
   let env =
     match self_ty with
@@ -7737,6 +8003,8 @@ let rewrite_func ctx subst ?self_ty (f : func_decl) : func_decl =
     else rewrite_block ctx subst env ~expected:(Some ret_ty) f.body
   in
   ctx.cur_ret <- saved_ret;
+  ctx.cur_dyn_ret <- saved_dyn_ret;
+  ctx.dyn_subst := saved_dyn_subst;
   ctx.using_scopes := saved_scopes;
   ctx.closure_env := saved_closure_env;
   { f with ftparams = []; params; ret_ty; body }
@@ -7883,10 +8151,11 @@ let make_ctx (prog : program) ~validate =
       gmethods = Hashtbl.create 8;
       gmethod_queue = Queue.create ();
       gmethod_started = Hashtbl.create 8;
-      dyn_templates = Hashtbl.create 8;
       dyn_queue = Queue.create ();
       dyn_counter = ref 0;
       dyn_subst = ref [];
+      dyn_invoke_cache = Hashtbl.create 8;
+      cur_dyn_ret = None;
       closure_env = ref [];
       bt_templates =
         List.filter_map
@@ -8320,26 +8589,10 @@ let make_ctx (prog : program) ~validate =
              (resolve_ty ctx [] c.cspan c.cty)
        | _ -> ())
     prog.decls;
-  (* slabob R7-B: [dyn Fn] free functions become templates
-     (defunctionalized per call site); overload-set members
-     stay concrete so their loud downstream rejection is
-     unchanged. *)
-  let dyn_names =
-    Hashtbl.fold
-      (fun name f acc ->
-         if
-           is_dyn_template f
-           && not (Hashtbl.mem ctx.ov_sets name)
-         then name :: acc
-         else acc)
-      ctx.fn_sigs []
-  in
-  List.iter
-    (fun name ->
-       let f = Hashtbl.find ctx.fn_sigs name in
-       Hashtbl.remove ctx.fn_sigs name;
-       Hashtbl.replace ctx.dyn_templates name f)
-    dyn_names;
+  (* slabob R8-C: [dyn Fn] functions are ordinary
+     functions whose closure-typed parameters/return
+     rewrite to the (fn, env) pair struct in
+     [rewrite_func]; no template diversion. *)
   ctx
 
 let monomorphize (prog : program) : program =
@@ -8418,8 +8671,6 @@ let monomorphize (prog : program) : program =
       (fun d ->
          match d with
          | Func f when f.ftparams <> [] -> None
-         | Func f when Hashtbl.mem ctx.dyn_templates f.fname ->
-             None
          | Func f ->
              (match
                 Hashtbl.find_opt ctx.fn_out (fn_out_key f.fname f)
@@ -8436,9 +8687,16 @@ let monomorphize (prog : program) : program =
                   Some (Func decl))
          | Struct sd when sd.stparams <> [] -> None
          | Struct sd ->
-             Some (Struct (Hashtbl.find ctx.plain_structs sd.sname))
+             Some
+               (Struct
+                  (dyn_storage_struct ctx
+                     (Hashtbl.find ctx.plain_structs sd.sname)))
          | Enum ed when ed.etparams <> [] -> None
-         | Enum ed -> Some (Enum (Hashtbl.find ctx.plain_enums ed.ename))
+         | Enum ed ->
+             Some
+               (Enum
+                  (dyn_storage_enum ctx
+                     (Hashtbl.find ctx.plain_enums ed.ename)))
          | Impl im when Hashtbl.mem ctx.derive_templates im.itype ->
              (* @derive marker impl: the per-instantiation
                 impls in [ctx.inst_impls] replace it. *)
@@ -8572,6 +8830,18 @@ let monomorphize (prog : program) : program =
     then drain_all ()
   in
   drain_all ();
+  (* Pre-register the pair struct outside the folds below
+     so [dyn_storage_struct] never mutates [inst_structs]
+     during its own fold. *)
+  if
+    Hashtbl.fold
+      (fun _ (sd : struct_decl) acc ->
+         acc
+         || List.exists
+              (fun (_, t) -> dyn_ty_mentions_closure t)
+              sd.sfields)
+      ctx.inst_structs false
+  then register_dyn_pair ctx Sla_error.dummy_span;
   let opt_decls =
     Hashtbl.fold (fun _ ed acc -> Enum ed :: acc) ctx.opt_enums []
   in
@@ -8579,10 +8849,14 @@ let monomorphize (prog : program) : program =
     Hashtbl.fold (fun _ ed acc -> Enum ed :: acc) ctx.res_enums []
   in
   let inst_struct_decls =
-    Hashtbl.fold (fun _ sd acc -> Struct sd :: acc) ctx.inst_structs []
+    Hashtbl.fold
+      (fun _ sd acc -> Struct (dyn_storage_struct ctx sd) :: acc)
+      ctx.inst_structs []
   in
   let inst_enum_decls =
-    Hashtbl.fold (fun _ ed acc -> Enum ed :: acc) ctx.inst_enums []
+    Hashtbl.fold
+      (fun _ ed acc -> Enum (dyn_storage_enum ctx ed) :: acc)
+      ctx.inst_enums []
   in
   let inst_fn_decls =
     Hashtbl.fold (fun _ f acc -> Func f :: acc) ctx.inst_fns []

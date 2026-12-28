@@ -9954,6 +9954,67 @@ let test_slabob_rattle () =
      fn main() -> i32 { let mut n = 0; \
        run(&|| { n = 42; }); return n as i32; }"
     "FnMut capture write-back is not modelled";
+  (* Slabob R8-C: dyn Fn is a (fn, env) pair handle with
+     SA call_indirect dispatch (fn item env = null), not
+     defunctionalization: a dyn Fn value forwards, stores,
+     and is captured by a nested closure. *)
+  expect_run "slabob dyn Fn pair shadow clock nested exit42"
+    "@rattle_compat; \
+     fn inc(x: i64) -> i64 { return x + 2; } \
+     fn render(clock: &(dyn Fn(i64) -> i64), start: i64) \
+       -> i64 { let clock = || clock(start); \
+       return clock() + clock(); } \
+     fn clock() -> &'static (dyn Fn(i64) -> i64) { \
+       return &inc; } \
+     fn main() -> i32 { return render(clock(), 19) as i32; }"
+    42;
+  expect_run "slabob dyn Fn pair placeholder tuple struct exit42"
+    "@rattle_compat; \
+     struct V { x: f64, y: f64 } \
+     fn main() -> i32 { \
+       let mut ring: Vec<i64> = Vec::new(); \
+       ring.push(10); ring.push(20); \
+       let mut last: Vec<usize> = Vec::new(); \
+       last.push(1); last.push(0); \
+       let q: &dyn Fn(usize) -> _ = \
+         &|i: usize| (*ring.at((*last.at(i)))); \
+       let root = 2.0; \
+       let point: &dyn Fn((f64, f64)) -> _ = \
+         &|p: (f64, f64)| V { x: p.0 / root, y: p.1 / root }; \
+       let v = point((40.0, 44.0)); \
+       return (q(0) + q(1) - 30 + v.x as i64 + v.y as i64) \
+         as i32; }"
+    42;
+  expect_run "slabob dyn Fn pair crew stored capture exit42"
+    "@rattle_compat; \
+     struct Holder { f: &dyn Fn(i64) -> i64 } \
+     fn crew(threads: usize, \
+       f: &(dyn Fn() + Sync + Unconditional)) { \
+       for t in 0..threads { let g = || f(); g(); } } \
+     fn apply(f: &dyn Fn(i64) -> i64, x: i64) -> i64 { \
+       return f(x); } \
+     fn main() -> i32 { \
+       let mut xs: Vec<i64> = Vec::new(); xs.push(40); \
+       let k = 1; \
+       crew(2, &|| { let _ = xs.len() + k as usize; }); \
+       let h = Holder { f: &|x: i64| x + k }; \
+       let g = h.f; \
+       return (g(20) + apply(h.f, 20)) as i32; }"
+    42;
+  expect_run "slabob dyn Fn pair capture dyn mutref exit42"
+    "@rattle_compat; \
+     fn apply(f: &dyn Fn(i64) -> i64, x: i64) -> i64 { \
+       return f(x); } \
+     fn main() -> i32 { \
+       let mut xs: Vec<i64> = Vec::new(); \
+       xs.push(0); xs.push(1); \
+       let base: &dyn Fn(i64) -> i64 = &|x: i64| x + 20; \
+       let r = apply(&|x: i64| base(x) + xs[1], 0); \
+       return (r + make(&mut xs)) as i32; } \
+     fn make(xs: &mut Vec<i64>) -> i64 { \
+       let bump: &dyn Fn() = &|| { *xs.at_mut(0) = 21; }; \
+       bump(); return xs[0]; }"
+    42;
   expect_run "slabob generic method fail types exit42"
     "@rattle_compat; \
      struct P { bad: i64 } \

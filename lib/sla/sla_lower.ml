@@ -213,6 +213,10 @@ type ctx = {
      vtable const + ffi_wrapper per entry (sa_thr_create). *)
   mutable bt_spawn_entries : string list;
   mutable bt_need_thr_join : bool;
+  (* Slabob R8-C dyn Fn: helper fn names coerced to a
+     (fn, env) pair through [__sla_dyn_pair_<helper>];
+     the head emits one vtable const per helper. *)
+  mutable dyn_vt_entries : string list;
   (* BR heap reclaim: explicit @sa_mem_free drop sites (Vec/Map/Set
      buffer, Box/RefCell block, vgrow old generation) need the
      extern declared in the SA head when the program does not
@@ -3802,6 +3806,10 @@ and static_ty ctx env (e : expr) : ty option =
   | Call ("va_next_f64", _) -> Some (Prim Sa_types.F64)
   | Call ("va_next_ptr", _) -> Some Raw_ptr
   | Call ("stack_alloc", _) -> Some Raw_ptr
+  | Call (name, _)
+    when String.length name > 15
+         && String.sub name 0 15 = "__sla_dyn_pair_" ->
+      Some (Struct_ty "__SlaDynFn")
   | Call ("ONCE_NEW", _) -> Some Raw_ptr
   | Call ("PIN_GET_REF", _) -> Some Raw_ptr
   | Call ("ONCE_GET_OR_INIT", [ _; init_e ]) ->
@@ -22086,6 +22094,176 @@ and lower_call ctx env ~expected (e : expr) name args =
    | None ->
   if
     String.length name > 15
+    && String.sub name 0 15 = "__sla_dyn_pair_"
+  then begin
+    (* Slabob R8-C dyn Fn coercion: build the (fn, env)
+       pair home.  Word 0 is the helper's vtable pointer
+       (fn pointer at vtable +0), word 1 the environment
+       home address, or null for a fn item (no argument).
+       The environment home is the caller's stack home for
+       the synthesized env struct literal; the pair value
+       copies by value, the environment stays owned by
+       the coercion site's frame. *)
+    let helper = String.sub name 15 (String.length name - 15) in
+    if not (List.mem helper ctx.dyn_vt_entries) then
+      ctx.dyn_vt_entries <- helper :: ctx.dyn_vt_entries;
+    let home = fresh_reg ctx in
+    emit ctx (home ^ " = stack_alloc 16");
+    emit ctx
+      ("store " ^ home ^ "+0, &__SLA_DYN_VT_" ^ helper
+       ^ " as ptr");
+    (match args with
+     | [] ->
+         emit ctx ("store " ^ home ^ "+8, 0 as ptr")
+     | [ env_arg ] ->
+         let (opnd, _ty) =
+           lower_expr ctx env ~expected:None env_arg
+         in
+         emit ctx
+           ("store " ^ home ^ "+8, " ^ operand_text opnd
+            ^ " as ptr")
+     | _ ->
+         err e.espan
+           "internal: dyn Fn pair coercion takes at most \
+            one environment argument");
+    (Reg home, Struct_ty "__SlaDynFn")
+  end else if name = "__sla_dyn_indirect" then begin
+    (* Slabob R8-C dyn Fn dispatch, only inside the
+       synthesized invoke wrapper: load the fn pointer
+       through the pair's vtable word and [call_indirect]
+       with the environment word first, mirroring the
+       helper ABI (aggregate/string/slice returns through
+       a caller out-home first).  The wrapper declares
+       [fails unknown]: the extern+cap boundary. *)
+    let wrapper =
+      match Hashtbl.find_opt ctx.sigs ctx.cur_fname with
+      | Some f -> f
+      | None ->
+          err e.espan
+            "internal: dyn Fn indirect call outside an \
+             invoke wrapper"
+    in
+    let (pair_arg, sig_args) =
+      match args with
+      | p :: rest -> (p, rest)
+      | [] ->
+          err e.espan
+            "internal: dyn Fn indirect call without a pair"
+    in
+    let sig_params =
+      match wrapper.params with
+      | _ :: rest -> rest
+      | [] -> []
+    in
+    if List.length sig_args <> List.length sig_params then
+      err e.espan
+        "internal: dyn Fn indirect call arity mismatch";
+    let (pair_opnd, _pty) =
+      lower_expr ctx env
+        ~expected:(Some (Struct_ty "__SlaDynFn")) pair_arg
+    in
+    let pair_home = operand_text pair_opnd in
+    let vtp = fresh_reg ctx in
+    emit ctx (vtp ^ " = load " ^ pair_home ^ "+0 as ptr");
+    let fnreg = fresh_reg ctx in
+    emit ctx (fnreg ^ " = load " ^ vtp ^ "+0 as ptr");
+    let envreg = fresh_reg ctx in
+    emit ctx (envreg ^ " = load " ^ pair_home ^ "+8 as ptr");
+    let out_home =
+      match wrapper.ret_ty with
+      | Struct_ty _ | Enum_ty _ ->
+          Some
+            (aggregate_alloc ctx
+               (aggregate_size ctx e.espan wrapper.ret_ty))
+      | Vec_ty _ | Map_ty _ | Set_ty _ ->
+          Some (vec_out_home_alloc ctx)
+      | Array_ty (elem, n) -> Some (array_home ctx e.espan elem n)
+      | Prim Sa_types.Ptr | Slice_ty _ ->
+          let pair = fresh_reg ctx in
+          emit ctx (pair ^ " = stack_alloc 16");
+          Some pair
+      | _ -> None
+    in
+    let arg_results =
+      List.map2 (lower_arg ctx env) sig_params sig_args
+    in
+    let arg_texts = List.concat (List.map fst arg_results) in
+    let arg_temp_releases =
+      List.concat (List.map snd arg_results)
+    in
+    let abi_param_texts (p : param) =
+      let p = norm_param p in
+      if p.pref then [ "ptr" ]
+      else
+        match p.pty with
+        | Prim Sa_types.Ptr | Slice_ty _ -> [ "ptr"; "u64" ]
+        | Prim t -> [ prim_name t ]
+        | _ -> [ "ptr" ]
+    in
+    let abi_texts =
+      (match out_home with Some _ -> [ "ptr" ] | None -> [])
+      @ [ "ptr" ]
+      @ List.concat_map abi_param_texts sig_params
+    in
+    let abi_ret =
+      match wrapper.ret_ty with
+      | Prim Sa_types.Ptr -> "void"
+      | Raw_ptr | Box_ty _ | Rc_ty _ | Ref_ty _ -> "ptr"
+      | Prim t -> prim_name t
+      | _ -> "void"
+    in
+    let all_texts =
+      (match out_home with Some h -> [ h ] | None -> [])
+      @ [ envreg ] @ arg_texts
+    in
+    let call_text =
+      Printf.sprintf "call_indirect %s(%s) : (%s) -> %s"
+        fnreg
+        (String.concat ", " all_texts)
+        (String.concat ", " abi_texts)
+        abi_ret
+    in
+    let result =
+      match wrapper.ret_ty with
+      | Prim Sa_types.Void ->
+          emit ctx call_text;
+          drain_pending ctx;
+          (Imm "0", Prim Sa_types.Void)
+      | Struct_ty _ | Enum_ty _ | Vec_ty _ | Array_ty _
+      | Map_ty _ | Set_ty _ ->
+          emit ctx call_text;
+          drain_pending ctx;
+          (Reg (Option.get out_home), wrapper.ret_ty)
+      | Prim Sa_types.Ptr ->
+          emit ctx call_text;
+          drain_pending ctx;
+          let pair = Option.get out_home in
+          let p = fresh_reg ctx in
+          emit ctx (p ^ " = load " ^ pair ^ "+0 as ptr");
+          let l = fresh_reg ctx in
+          emit ctx (l ^ " = load " ^ pair ^ "+8 as u64");
+          Hashtbl.replace ctx.str_lens p l;
+          (Reg p, Prim Sa_types.Ptr)
+      | Slice_ty _ ->
+          emit ctx call_text;
+          drain_pending ctx;
+          let pair = Option.get out_home in
+          let (p, _l) = slice_pair_load ctx pair in
+          Hashtbl.replace ctx.str_durable p true;
+          (Reg p, wrapper.ret_ty)
+      | _ ->
+          let r = fresh_reg ctx in
+          emit ctx (r ^ " = " ^ call_text);
+          drain_pending ctx;
+          (Reg r, wrapper.ret_ty)
+    in
+    List.iter
+      (fun (home, ty) -> release_at ctx home ty)
+      arg_temp_releases;
+    result
+  end else
+  if
+    String.length name > 15
     && String.sub name 0 15 = "__bt_thr_spawn_"
   then begin
     (* BT thread pool: spawn [entry] on a real OS thread via
@@ -33128,7 +33306,8 @@ let lower_program (prog : program) : string =
     place_moved = Hashtbl.create 16;
     in_return = false; loop_frames = [];
       need_print_extern = false; bt_spawn_entries = [];
-      bt_need_thr_join = false; need_mem_free_extern = false;
+      bt_need_thr_join = false; dyn_vt_entries = [];
+      need_mem_free_extern = false;
       need_str_free_extern = false; need_str_retain_extern = false;
       pending_temp_roots = [];
       need_str_eq_helper = false;
@@ -33464,6 +33643,18 @@ let lower_program (prog : program) : string =
     Buffer.add_string head
       "@extern sa_fmt_f64_shortest_into(v: f64, out: ptr, cap: u64, \
        len: ptr) -> i32\n\n";
+  (* Slabob R8-C dyn Fn: one vtable const per coerced
+     helper; the pair's first word points at it and the
+     invoke wrapper loads the fn pointer from +0. *)
+  List.iter
+    (fun helper ->
+       Buffer.add_string head
+         (Printf.sprintf
+            "@const __SLA_DYN_VT_%s = vtable { call = @%s }\n"
+            helper helper))
+    (List.rev ctx.dyn_vt_entries);
+  if ctx.dyn_vt_entries <> [] then
+    Buffer.add_char head '\n';
   List.iter
     (fun sym ->
        if not (Hashtbl.mem ctx.sigs sym) then

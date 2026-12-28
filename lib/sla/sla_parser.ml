@@ -713,10 +713,20 @@ and parse_ty_primary ?(sugar_ok = true) st =
          [&(dyn Fn(V3, Real) -> V3 + Unconditional)]) parses
          to the closure type; trailing [+ Trait] bounds are
          recorded nowhere (Sync/Unconditional are proof-side
-         in Rattle).  A [_] return is the unit/unknown
-         placeholder and reads as void. *)
+         in Rattle) and warn as a downgrade.  Slabob R8-C:
+         a [_] return is the inferred-return placeholder
+         [Ty_var "__dyn_ret"] (csg.rt [q], lang.rt [point]
+         return a tuple/struct through it); mono resolves
+         it from the coerced closure/fn item, never void. *)
       advance st;
       let tname = expect_ident st "a trait name after 'dyn'" in
+      if tname = "FnMut" || tname = "FnOnce" then
+        Sla_error.warn (span st)
+          (Printf.sprintf
+             "dyn %s is modelled as dyn Fn (downgrade: \
+              FnMut capture write-back / FnOnce consumption \
+              are not modelled)"
+             tname);
       if
         List.mem tname [ "Fn"; "FnMut"; "FnOnce" ]
         && kind st = Sla_lexer.Symbol Sla_lexer.L_paren
@@ -751,11 +761,15 @@ and parse_ty_primary ?(sugar_ok = true) st =
           if accept_sym st Sla_lexer.Arrow then
             match kind st with
             | Sla_lexer.Ident "_" ->
-                advance st; Prim Sa_types.Void
+                advance st; Ty_var "__dyn_ret"
             | _ -> parse_ty ~sugar_ok st
           else Prim Sa_types.Void
         in
         while accept_sym st Sla_lexer.Plus do
+          Sla_error.warn (span st)
+            "dyn Fn bound (+ Sync / + Unconditional) is \
+             dropped; thread-safety of the captured \
+             environment is not modelled (proof omitted)";
           ignore (parse_trait_path_fwd st);
           if accept_sym st Sla_lexer.Less_than then begin
             ignore (parse_ty_args ~sugar_ok st);
