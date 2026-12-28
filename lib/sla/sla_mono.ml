@@ -3856,8 +3856,12 @@ and dyn_invoke_name ctx span (sig_ps, sig_ret) =
    call to a [dyn Fn]-returning function ([clock()]).
    Returns the pair expression and the resolved
    signature.  Anything else (a computed function value
-   of unknown provenance) stays loud. *)
-and dyn_coerce ctx subst env span sig_ (arg : expr) =
+   of unknown provenance) stays loud.  [rewrite] is the
+   caller's [rewrite_expr ~expected:None]: this group is
+   defined before the rewrite group, so it cannot call
+   [rewrite_expr] directly (GHA r8c merge: unbound value
+   at the stored-pair / producer-call arms below). *)
+and dyn_coerce ctx subst env span sig_ ~rewrite (arg : expr) =
   let rec strip (a : expr) =
     match a.edesc with
     | Ref inner | Ref_mut inner | Borrow inner -> strip inner
@@ -3942,12 +3946,11 @@ and dyn_coerce ctx subst env span sig_ (arg : expr) =
   | Field _ | Index _ ->
       (* A stored pair (struct/enum field, environment
          slot, Vec element) forwards as-is. *)
-      (rewrite_expr ctx subst env ~expected:None arg, sig_)
+      (rewrite arg, sig_)
   | Call (name, _) -> (
       match Hashtbl.find_opt ctx.fn_sigs name with
       | Some f when closure_sig_of_ty f.ret_ty <> None ->
-          (rewrite_expr ctx subst env ~expected:None arg,
-           sig_)
+          (rewrite arg, sig_)
       | _ ->
           err span
             (Printf.sprintf
@@ -4378,7 +4381,10 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
   in
   match dyn_expected_sig with
   | Some sig_ when not already_pair ->
-      fst (dyn_coerce ctx subst env e.espan sig_ e)
+      fst
+        (dyn_coerce ctx subst env e.espan sig_
+           ~rewrite:(rewrite_expr ctx subst env ~expected:None)
+           e)
   | _ -> (
   match e.edesc with
   | Int_lit _ | Float_lit _ | String_lit _ | Bool_lit _ -> e
@@ -7918,7 +7924,10 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
         match dyn_let_sig with
         | Some sig_ ->
             let (v, sig') =
-              dyn_coerce ctx subst env value.espan sig_ value
+              dyn_coerce ctx subst env value.espan sig_
+                ~rewrite:
+                  (rewrite_expr ctx subst env ~expected:None)
+                value
             in
             dyn_resolved := Some sig';
             v
