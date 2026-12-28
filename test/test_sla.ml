@@ -12551,6 +12551,93 @@ let test_slabob_rattle () =
        if total != 10000 { return 9; } \
        42 }"
     42;
+  (* slabob r9r: Vec<[T; N]> fixed-array elements.  The
+     declaration already rewrote to a numeric-field element
+     struct; mono-inferred containers (vec!/filled/collect)
+     now normalize to the same element type, and standalone
+     arrays convert to/from that layout at value positions. *)
+  expect_run "slabob r9r vec array vec macro infer exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let v = vec![[1u32, 2, 3], [4, 5, 6]]; \
+       if v[1][2] == 6 { 42 } else { 1 } }"
+    42;
+  expect_run "slabob r9r vec array filled generic exit42"
+    "@rattle_compat; fn filled<T>(n: usize, v: T) -> Vec<T> { \
+       let mut out = Vec::new(); \
+       for i in 0..n { out.push(v); } out } \
+     fn main() -> i32 { \
+       let mut v = filled(3, [9u32, 8, 7, 6]); \
+       v[1][0] = 42; \
+       if v[1][0] == 42 && v[2][3] == 6 { 42 } else { 1 } }"
+    42;
+  expect_run "slabob r9r vec array collect closure exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let v: Vec<[u32; 3]> = \
+         (0..2).map(|i| [i as u32, 2, 3]).collect(); \
+       if v[1][0] == 1 && v[1][2] == 3 { 42 } else { 1 } }"
+    42;
+  expect_run "slabob r9r vec array push standalone readback exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let a: [u32; 3] = [40, 1, 1]; \
+       let mut v: Vec<[u32; 3]> = Vec::new(); \
+       v.push(a); \
+       let b: [u32; 3] = v[0]; \
+       if a[0] == 40 && b[0] + b[1] + b[2] == 42 { 42 } \
+       else { 1 } }"
+    42;
+  expect_run "slabob r9r vec array insert contains eq exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut v: Vec<[u32; 3]> = vec![[1, 2, 3], [4, 5, 6]]; \
+       v.insert(0, [7, 8, 9]); \
+       let removed = v.remove(1); \
+       if removed[0] == 1 && v.contains(&[4, 5, 6]) \
+          && !v.contains(&[1, 2, 3]) && v[0] == [7, 8, 9] \
+          && v[0] != [9, 9, 9] { 42 } else { 1 } }"
+    42;
+  expect_run "slabob r9r vec array at map exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let v: Vec<[u32; 3]> = vec![[32, 2, 3]]; \
+       let w = v.at(0).map(|x| x + 10); \
+       if w[0] == 42 { 42 } else { 1 } }"
+    42;
+  expect_run "slabob r9r vec array borrow param exit42"
+    "@rattle_compat; fn apart(a: &[u32; 3], b: &[u32; 3]) -> u32 { \
+       a[0] + b[1] } \
+     fn main() -> i32 { \
+       let v: Vec<[u32; 3]> = vec![[40, 2, 3]]; \
+       if apart(v.at(0), v.at(0)) == 42 { 42 } else { 1 } }"
+    42;
+  expect_run "slabob r9r vec array at mut borrow param exit42"
+    "@rattle_compat; struct V { x: u32 } \
+     fn get(s: &[V; 3]) -> u32 { s[0].x } \
+     fn main() -> i32 { \
+       let mut slope: Vec<[V; 3]> = \
+         vec![[V { x: 42 }, V { x: 1 }, V { x: 2 }]]; \
+       let c = slope.at_mut(0); \
+       if get(c) == 42 { 42 } else { 1 } }"
+    42;
+  expect_run "slabob r9r array repeat tuple bind once exit42"
+    "@rattle_compat; struct V { x: u32 } struct R(f64); \
+     fn main() -> i32 { \
+       let from = V { x: 42 }; \
+       let mut cs = [(0usize, from, R(1.0)); 8]; \
+       if cs[0].1.x == 42 { 42 } else { 1 } }"
+    42;
+  expect_run "slabob r9r aggregate closure param result exit42"
+    "@rattle_compat; struct R(f64); \
+     fn main() -> i32 { \
+       let f = |d: R| R(d.0 + 1.0); \
+       if f(R(41.0)).0 == 42.0 { 42 } else { 1 } }"
+    42;
+  expect_run "slabob r9r u128 mask literal exit42"
+    "@rattle_compat; fn f(x: u128) -> u64 { \
+       ((x >> 64) & 0xffff_ffff_ffff_ffff) as u64 } \
+     fn main() -> i32 { if f(42u128) == 0 { 42 } else { 1 } }"
+    42;
+  expect_run "slabob r9r unsigned zero comparison exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let x: u64 = 5; if x < 0 { 1 } else { 42 } }"
+    42;
   expect_sla_error "slabob r9n vec mut ref store frozen"
     "@rattle_compat; fn main() -> i32 { \
        let x = 1; let v: Vec<&mut i32> = Vec::new(); \

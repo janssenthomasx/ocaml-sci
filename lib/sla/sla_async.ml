@@ -1394,6 +1394,21 @@ let rec infer_ty ctx env (e : expr) : ty option =
               | None -> None)
           | Some (Vec_ty elem) when mname = "pop" ->
               Some (Generic_ty ("Option", [ elem ]))
+          | Some
+              ( Vec_ty elem | Slice_ty elem | Array_ty (elem, _)
+              | Ref_ty (Vec_ty elem) | Mut_ref_ty (Vec_ty elem)
+              | Ref_ty (Slice_ty elem) | Mut_ref_ty (Slice_ty elem) )
+            when mname = "at" || mname = "first" || mname = "last" ->
+              (* slabob r9r: [px.at(i).map(..)] (bob mesh.rt:39)
+                 -- the array-map expansion needs the element
+                 shape of a borrowed container element. *)
+              Some (Ref_ty elem)
+          | Some
+              ( Vec_ty elem | Slice_ty elem | Array_ty (elem, _)
+              | Ref_ty (Vec_ty elem) | Mut_ref_ty (Vec_ty elem)
+              | Ref_ty (Slice_ty elem) | Mut_ref_ty (Slice_ty elem) )
+            when mname = "at_mut" ->
+              Some (Mut_ref_ty elem)
           | Some (Generic_ty ("Option", [ elem ]))
             when mname = "unwrap" -> Some elem
           | Some (Generic_ty ("Result", [ ok; _ ]))
@@ -2275,22 +2290,78 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                            n times)";
                       Some ([], env, List.init n (fun _ -> v))
                   | _ -> (
-                      match infer_ty ctx env recv with
-                      | Some (Array_ty (elem_ty, n)) ->
+                      (* slabob r9r: the receiver may be a
+                         container element struct
+                         ([__SlaArr3_f32] from [px.at(i)],
+                         bob mesh.rt:39) or a borrow of one /
+                         of a plain array; element reads are
+                         numeric fields there, indices on a
+                         plain array.  The result is the array
+                         literal of mapped elements either
+                         way. *)
+                      let recv_ty = infer_ty ctx env recv in
+                      let shape =
+                        match recv_ty with
+                        | Some (Array_ty (elem_ty, n)) ->
+                            Some (Array_ty (elem_ty, n), n, false)
+                        | Some
+                            ( Ref_ty (Array_ty (elem_ty, n))
+                            | Mut_ref_ty (Array_ty (elem_ty, n)) ) ->
+                            (* A borrow produced by [at]/index
+                               into a container is the element
+                               struct in mono/lowering, however
+                               this light typing spells it
+                               [[T; n]]; a named array borrow
+                               stays a plain array. *)
+                            let numeric =
+                              match recv.edesc with
+                              | Method_call _ | Index _ -> true
+                              | _ -> false
+                            in
+                            Some (Array_ty (elem_ty, n), n, numeric)
+                        | Some
+                            ( Struct_ty name
+                            | Ref_ty (Struct_ty name)
+                            | Mut_ref_ty (Struct_ty name) )
+                          when String.length name > 8
+                               && String.sub name 0 8 = "__SlaArr"
+                               && List.mem_assoc name
+                                    !pair_structs ->
+                            let fields =
+                              List.assoc name !pair_structs
+                            in
+                            Some
+                              ( Struct_ty name,
+                                List.length fields, true )
+                        | _ -> None
+                      in
+                      match shape with
+                      | Some (_ann_ty, n, numeric_fields) ->
                           if n = 0 then
                             err span
                               "cannot infer the array map \
                                result element type of an empty \
                                array in the async subset";
+                          let elem_read base i =
+                            if numeric_fields then
+                              expr ~span
+                                (Field (base, string_of_int i))
+                            else
+                              expr ~span
+                                (Index (base, int_lit ~span i))
+                          in
                           (match recv.edesc with
-                           | Ident _ | Field _ | Index _ ->
+                           | Ident _ | Field _ | Index _
+                           | Method_call
+                               (_, ("at" | "at_mut"), [ _ ]) ->
+                               (* [at(i)] is a place read; reading
+                                  its fields directly avoids a
+                                  synthetic binding, whose pre
+                                  statements a closure body would
+                                  drop (bob mesh.rt:39 closure). *)
                                Some
                                  ( [], env,
-                                   List.init n (fun i ->
-                                       expr ~span
-                                         (Index
-                                            ( recv,
-                                              int_lit ~span i ))) )
+                                   List.init n (elem_read recv) )
                            | _ ->
                                let (pre, recv', rv) = rw recv in
                                let tmp = fresh ctx "maparr" in
@@ -2298,20 +2369,14 @@ let rec rw_expr ctx mode env ~allow_await (e : expr) :
                                  ( pre
                                    @ [ stmt ~span
                                          (Let
-                                            ( tmp,
-                                              Some
-                                                (Array_ty
-                                                   (elem_ty, n)),
+                                            ( tmp, recv_ty,
                                               recv' )) ],
                                    { bname = tmp; bvty = rv;
                                      bloc = LPlain }
                                    :: env,
-                                   List.init n (fun i ->
-                                       expr ~span
-                                         (Index
-                                            ( ident ~span tmp,
-                                              int_lit ~span i ))) ))
-                      | _ -> None)
+                                   List.init n
+                                     (elem_read (ident ~span tmp)) ))
+                      | None -> None)
                 in
                 match elems_opt with
                 | None -> None
