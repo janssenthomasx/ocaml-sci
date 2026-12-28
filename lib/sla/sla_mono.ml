@@ -2882,9 +2882,23 @@ and infer_method_ty ctx subst env e recv mname args =
                      | [ { edesc = Call ("__sla_range", _); _ } ] ->
                          Some (Enum_ty (register_opt ctx (Slice_ty elem)))
                      | _ ->
+                         (* slabob r9l: [get_mut(i)] is
+                            [Option<&mut T>], not [Option<&T>]
+                            (bob render/draw.rt:618
+                            [while let (Some(l), true) =
+                            (out.get_mut(j), ..)] then
+                            [l.put(i)] through the [Put]
+                            trait's [&mut self]); typing the
+                            payload readonly made the trait
+                            dispatch reject a mutable place.
+                            The range form keeps the plain
+                            slice-view payload. *)
                          Some
                            (Enum_ty
-                              (register_opt ctx (Ref_ty elem))))
+                              (register_opt ctx
+                                 (if mname = "get_mut" then
+                                    Mut_ref_ty elem
+                                  else Ref_ty elem))))
                  | "first" | "last" ->
                      Some (Enum_ty (register_opt ctx (Ref_ty elem)))
                  | "is_empty" -> Some (Prim Sa_types.I1)
@@ -3045,9 +3059,23 @@ and infer_method_ty ctx subst env e recv mname args =
                      | [ { edesc = Call ("__sla_range", _); _ } ] ->
                          Some (Enum_ty (register_opt ctx (Slice_ty elem)))
                      | _ ->
+                         (* slabob r9l: [get_mut(i)] is
+                            [Option<&mut T>], not [Option<&T>]
+                            (bob render/draw.rt:618
+                            [while let (Some(l), true) =
+                            (out.get_mut(j), ..)] then
+                            [l.put(i)] through the [Put]
+                            trait's [&mut self]); typing the
+                            payload readonly made the trait
+                            dispatch reject a mutable place.
+                            The range form keeps the plain
+                            slice-view payload. *)
                          Some
                            (Enum_ty
-                              (register_opt ctx (Ref_ty elem))))
+                              (register_opt ctx
+                                 (if mname = "get_mut" then
+                                    Mut_ref_ty elem
+                                  else Ref_ty elem))))
                  | "first" | "last" ->
                      Some (Enum_ty (register_opt ctx (Ref_ty elem)))
                  | "clone" -> Some (Slice_ty elem)

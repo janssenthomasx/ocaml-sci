@@ -4526,7 +4526,15 @@ and static_ty ctx env (e : expr) : ty option =
                 match e.edesc with
                 | Method_call (_, _, [ { edesc = Call ("__sla_range", _); _ } ]) ->
                     Some (Enum_ty (opt_enum_name (Slice_ty elem)))
-                | _ -> Some (Enum_ty (opt_enum_name (Ref_ty elem))))
+                | _ ->
+                    (* slabob r9l: [get_mut(i)] payload is
+                       [&mut T] (see sla_mono). *)
+                    Some
+                      (Enum_ty
+                         (opt_enum_name
+                            (if mname = "get_mut" then
+                               Mut_ref_ty elem
+                             else Ref_ty elem))))
             | "first" | "last" ->
                 Some (Enum_ty (opt_enum_name (Ref_ty elem)))
             | "is_empty" -> Some (Prim Sa_types.I1)
@@ -4576,7 +4584,15 @@ and static_ty ctx env (e : expr) : ty option =
                 match e.edesc with
                 | Method_call (_, _, [ { edesc = Call ("__sla_range", _); _ } ]) ->
                     Some (Enum_ty (opt_enum_name (Slice_ty elem)))
-                | _ -> Some (Enum_ty (opt_enum_name (Ref_ty elem))))
+                | _ ->
+                    (* slabob r9l: [get_mut(i)] payload is
+                       [&mut T] (see sla_mono). *)
+                    Some
+                      (Enum_ty
+                         (opt_enum_name
+                            (if mname = "get_mut" then
+                               Mut_ref_ty elem
+                             else Ref_ty elem))))
             | "first" | "last" ->
                 Some (Enum_ty (opt_enum_name (Ref_ty elem)))
             | "clone" -> Some (Slice_ty elem)
@@ -20976,7 +20992,10 @@ and lower_get_value ctx env (e : expr) recv mname args
               (if mname = "get_mut" then
                  { edesc = Ref_mut index_e; espan = sp }
                else { edesc = Ref index_e; espan = sp }),
-              Ref_ty elem )
+              (* slabob r9l: the payload type matches the
+                 borrow above ([&mut T] for [get_mut]). *)
+              if mname = "get_mut" then Mut_ref_ty elem
+              else Ref_ty elem )
       in
       let opt_name = opt_enum_name payload in
       if not (Hashtbl.mem ctx.enums opt_name) then
@@ -27977,10 +27996,28 @@ and make_result_slot ctx span result_ty string_buf_size =
       emit ctx (Printf.sprintf "%s = 0 as ptr" r);
       `Ref (r, result_ty)
   | Mut_ref_ty _ ->
-      err span
-        "&mut branch results are frozen (the unified &mut \
-         rule: &mut is parameter-only and never escapes the \
-         call)"
+      (* slabob r9l: a [&mut] branch result is legitimate
+         rattle (the [Option<&mut T>] payload extraction
+         behind bob render/draw.rt:618 [l.put(i)]), so in
+         rattle-compat it rides a plain ptr slot like a
+         [&T] result, with an explicit downgrade warning
+         (exclusivity/lifetime not modelled; the return
+         site still freezes [&mut] escape).  Native SLA
+         keeps the unified-rule freeze. *)
+      if Sla_error.is_rattle_compat () then begin
+        Sla_error.warn span
+          "&mut branch result is downgraded to a borrow \
+           word in the slabob subset (downgrade: \
+           exclusivity/lifetime of the &mut is not \
+           modelled)";
+        let r = fresh_reg ctx in
+        emit ctx (Printf.sprintf "%s = 0 as ptr" r);
+        `Ref (r, result_ty)
+      end else
+        err span
+          "&mut branch results are frozen (the unified &mut \
+           rule: &mut is parameter-only and never escapes \
+           the call)"
   | Map_ty _ | Set_ty _ -> `Coll (vec_home_alloc ctx, result_ty)
   | Closure_ty _ ->
       err span
@@ -28345,7 +28382,8 @@ and lower_block_into ctx env (b : block) result =
   | Some t, `Ref (dst, rty) ->
       let (opnd, ty) = lower_expr ctx env' ~expected:(Some rty) t in
       (match (ty, rty) with
-       | (Ref_ty a | Mut_ref_ty a), Ref_ty b when a = b -> ()
+       | (Ref_ty a | Mut_ref_ty a), (Ref_ty b | Mut_ref_ty b)
+         when a = b -> ()
        | _ ->
            err t.espan
              (Printf.sprintf "branch tail has type %s, expected %s"
@@ -28976,6 +29014,17 @@ and lower_match ctx env ~expected (e : expr) scrut arms : operand * ty =
               && (match ty with
                   | Box_ty _ | Refcell_ty _ -> false
                   | _ -> true)
+              (* slabob r9l: a [&]/[&mut] payload binder
+                 ([Option<&mut Vec<T>>] from [get_mut], bob
+                 render/draw.rt:618) binds the pointee type
+                 with the borrow pointer in [ref_slots];
+                 releasing it here freed the borrowed
+                 pointee's buffer (the extraction match
+                 behind an extended pattern).  Ownership
+                 stays with the pointee's owner, like the
+                 [Box] alias above. *)
+              && not (Hashtbl.mem ctx.ref_slots reg)
+              && not (Hashtbl.mem ctx.ref_params name)
               && (ty_contains_rc ctx [] ty
                   || has_releasable_interior ctx ty
                   || (match ty with

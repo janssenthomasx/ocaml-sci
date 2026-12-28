@@ -11677,7 +11677,68 @@ let test_slabob_rattle () =
     "fn main() -> i32 { \
        let mut v: Vec<u8> = Vec::new(); \
        let _ = v.try_reserve_exact(4); return 0; }"
-    "try_reserve_exact"
+    "try_reserve_exact";
+  (* slabob r9l: [get_mut(i)] is [Option<&mut T>] (bob
+     render/draw.rt:618 [while let (Some(l), true) =
+     (out.get_mut(j), ..)] then [l.put(i)] through the
+     [Put] trait's [&mut self] on [Vec<T>]).  The payload
+     was typed [Option<&T>], so trait dispatch rejected
+     the mutable place as a [&Vec] receiver; the
+     extraction match also released the borrowed pointee
+     buffer.  Writes land in the receiver bands. *)
+  expect_run "slabob r9l get_mut trait put exit42"
+    "@rattle_compat; \
+     pub trait Put<T> { fn put(&mut self, x: T); } \
+     impl<T> Put<T> for Vec<T> { \
+       fn put(&mut self, x: T) { self.push(x); } } \
+     fn main() -> i32 { \
+       let mut out: Vec<Vec<i32>> = Vec::new(); \
+       out.put(Vec::new()); out.put(Vec::new()); \
+       out.put(Vec::new()); \
+       let mut j = 0; \
+       while let (Some(l), true) = (out.get_mut(j), j < 3) { \
+         l.put(10 + j as i32); j = j + 1; } \
+       if out[0].len() != 1 || out[1].len() != 1 \
+          || out[2].len() != 1 { return 1; } \
+       return out[0][0] + out[1][0] + out[2][0] - 33 + 42; }"
+    42;
+  check "slabob r9l get_mut downgrade warn"
+    (has_warn
+       "@rattle_compat; \
+        pub trait Put<T> { fn put(&mut self, x: T); } \
+        impl<T> Put<T> for Vec<T> { \
+          fn put(&mut self, x: T) { self.push(x); } } \
+        fn main() -> i32 { \
+          let mut out: Vec<Vec<i32>> = Vec::new(); \
+          out.put(Vec::new()); \
+          let mut j = 0; \
+          while let (Some(l), true) = \
+              (out.get_mut(j), j < 1) { \
+            l.put(1); j = j + 1; } \
+          return out[0].len() as i32; }"
+       "&mut branch result is downgraded");
+  (* The readonly [get] binder is a true [&Vec]: the
+     [&mut self] trait method stays loud there. *)
+  expect_sla_error "slabob r9l readonly get put loud"
+    "@rattle_compat; \
+     pub trait Put<T> { fn put(&mut self, x: T); } \
+     impl<T> Put<T> for Vec<T> { \
+       fn put(&mut self, x: T) { self.push(x); } } \
+     fn main() -> i32 { \
+       let mut out: Vec<Vec<i32>> = Vec::new(); \
+       out.put(Vec::new()); \
+       if let Some(l) = out.get(0) { l.put(1); } \
+       return 0; }"
+    "cannot borrow a &Vec receiver as &mut";
+  expect_run "slabob r9l get_mut scalar write exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut v: Vec<i32> = Vec::new(); \
+       v.push(1); v.push(2); \
+       let mut j = 0; \
+       while let (Some(x), true) = (v.get_mut(j), j < 2) { \
+         *x = *x + 10; j = j + 1; } \
+       return v[0] + v[1] - 23 + 42; }"
+    42
 
 
 
