@@ -12405,6 +12405,152 @@ let test_slabob_rattle () =
        let mut all: Vec<&Mesh> = Vec::new(); \
        all.push(a); all[0].v }"
     "push argument has type Mesh, expected &Mesh";
+  (* slabob r9q Vec<Box<T>>/Vec<RefCell<T>> owned-element
+     container (bob Vec<BoxMesh> csg.rt:3096/3122,
+     lang.rt:4138, read.rt:709): ptr slots, container drops
+     pointee, copies clone the block, grow/shift/reverse
+     word-move, pop/remove transfer ownership out. *)
+  expect_run "slabob r9q vec box union_all tools model exit42"
+    "@rattle_compat; \
+     struct Mesh { v: i32, faces: Vec<i32> } \
+     impl Mesh { fn bbox(&self) -> i32 { self.v } \
+       fn take(&mut self, o: &mut Mesh) { self.v += o.v; } } \
+     type BoxMesh = Box<Mesh>; \
+     fn all_apart(parts: &Vec<BoxMesh>) -> bool { \
+       for p in parts { \
+         if p.bbox() <= 0 { return false; } \
+         if !p.faces.is_empty() { return false; } } true } \
+     fn union_all(mut parts: Vec<BoxMesh>) -> BoxMesh { \
+       if parts.is_empty() { \
+         return Box::new(Mesh { v: 0, faces: Vec::new() }); } \
+       if parts.len() > 2 && all_apart(&parts) { \
+         let mut all = Box::new(Mesh { v: 0, faces: Vec::new() }); \
+         std::mem::swap(&mut all, parts.at_mut(0)); \
+         for p in parts.iter_mut().skip(1) { all.take(p); } \
+         return all; } \
+       while parts.len() > 1 { \
+         let mut next = Vec::new(); \
+         parts.reverse(); \
+         while let Some(a) = parts.pop() { \
+           next.push(match parts.pop() { \
+             Some(b) => Box::new(Mesh { v: a.v + b.v, \
+               faces: Vec::new() }), \
+             None => a }); } \
+         parts = next; } \
+       parts.pop().unwrap() } \
+     struct Model { meshes: Vec<BoxMesh> } \
+     fn tools() -> Result<Vec<BoxMesh>, i32> { \
+       let mut o = Vec::new(); \
+       o.push(Box::new(Mesh { v: 20, faces: Vec::new() })); \
+       o.push(Box::new(Mesh { v: 22, faces: Vec::new() })); \
+       Ok(o) } \
+     fn main() -> i32 { \
+       let a = union_all(tools().unwrap()); \
+       if a.v != 42 { return 1; } \
+       let mut m = Model { meshes: Vec::new() }; \
+       m.meshes.push(Box::new(Mesh { v: 10, faces: Vec::new() })); \
+       m.meshes.push(Box::new(Mesh { v: 32, faces: Vec::new() })); \
+       if let Some(last) = m.meshes.last_mut() { last.v += 0; } \
+       m.meshes.at(0).v + m.meshes.at(1).v }"
+    42;
+  expect_run "slabob r9q vec box clone clear insert retain exit42"
+    "@rattle_compat; \
+     struct Mesh { v: i32, faces: Vec<i32> } \
+     fn mk(v: i32) -> Box<Mesh> { \
+       let mut f: Vec<i32> = Vec::new(); f.push(v); \
+       Box::new(Mesh { v: v, faces: f }) } \
+     fn main() -> i32 { \
+       let mut a: Vec<Box<Mesh>> = Vec::new(); \
+       for i in 0..20 { a.push(mk(i)); } \
+       if a.len() != 20 || a[19].v != 19 { return 1; } \
+       let b = a.clone(); \
+       a[0].v = 100; \
+       if b[0].v != 0 { return 2; } \
+       let mut c = b; \
+       c.clear(); \
+       if !c.is_empty() { return 3; } \
+       c.push(mk(5)); c.push(mk(6)); c.push(mk(7)); \
+       c.truncate(2); \
+       if c.len() != 2 || c[1].v != 6 { return 4; } \
+       c.insert(1, mk(50)); \
+       if c.len() != 3 || c[1].v != 50 || c[2].v != 6 { return 5; } \
+       let r = c.remove(1); \
+       if r.v != 50 || c[1].v != 6 { return 6; } \
+       c.push(mk(8)); c.push(mk(9)); \
+       c.retain(|m| m.v % 2 == 1); \
+       if c.len() != 2 || c[0].v != 5 || c[1].v != 9 { return 7; } \
+       let probe = mk(5); \
+       if !c.contains(&probe) { return 8; } \
+       let mut d: Vec<Box<Mesh>> = Vec::new(); \
+       d.push(mk(5)); d.push(mk(9)); \
+       if c != d { return 9; } \
+       match c.first() { \
+         Some(m) => if m.v != 5 { return 10; }, None => return 11 } \
+       match c.get(1) { \
+         Some(m) => if m.v != 9 { return 12; }, None => return 13 } \
+       let mut s = 0; \
+       for (i, m) in c.iter().enumerate() { s += m.v + i; } \
+       if s != 15 { return 14; } \
+       if !c.iter().any(|m| m.v == 9) { return 15; } \
+       let lit: Vec<Box<Mesh>> = vec![mk(20), mk(22)]; \
+       if lit[0].v + lit[1].v != 42 { return 16; } \
+       let mut nested: Vec<Vec<Box<Mesh>>> = Vec::new(); \
+       nested.push(d.clone()); \
+       if nested[0][1].v != 9 { return 17; } \
+       let step: (i32, Vec<Box<Mesh>>, usize) = (1, d.clone(), 3); \
+       if step.1[0].v != 5 { return 18; } \
+       let mut cells: Vec<RefCell<i32>> = Vec::new(); \
+       cells.push(RefCell::new(20)); \
+       cells.push(RefCell::new(22)); \
+       if *cells[0].borrow() + *cells[1].borrow() != 42 \
+         { return 19; } \
+       let cells2 = cells.clone(); \
+       *cells[0].borrow_mut() = 99; \
+       if *cells2[0].borrow() != 20 { return 20; } \
+       42 }"
+    42;
+  expect_run "slabob r9q vec box assign slice swap stress exit42"
+    "@rattle_compat; \
+     struct Mesh { v: i32 } \
+     fn mk(v: i32) -> Box<Mesh> { Box::new(Mesh { v: v }) } \
+     struct Holder { item: Box<Mesh> } \
+     fn take_slice(parts: &[Box<Mesh>]) -> i32 { \
+       let mut s = 0; \
+       for m in parts { s += m.v; } s + parts[0].v } \
+     fn main() -> i32 { \
+       let mut a: Vec<Box<Mesh>> = Vec::new(); \
+       a.push(mk(1)); a.push(mk(2)); a.push(mk(3)); \
+       a[0] = mk(10); \
+       if a[0].v != 10 { return 1; } \
+       let h = Holder { item: mk(7) }; \
+       a.push(h.item); \
+       if a[3].v != 7 || h.item.v != 7 { return 2; } \
+       a.push(a[1]); \
+       if a[4].v != 2 { return 3; } \
+       a[1].v = 20; \
+       if a[4].v != 2 { return 4; } \
+       if take_slice(&a) != 52 { return 5; } \
+       let mut s = 0; \
+       for m in a { s += m.v; } \
+       if s != 42 { return 6; } \
+       let mut b: Vec<Box<Mesh>> = vec![mk(30), mk(12)]; \
+       b.swap(0, 1); \
+       if b[0].v != 12 { return 7; } \
+       let r = b.swap_remove(0); \
+       if r.v != 12 || b.len() != 1 || b[0].v != 30 { return 8; } \
+       let mut total = 0; \
+       for round in 0..100 { \
+         let mut v: Vec<Box<Mesh>> = Vec::new(); \
+         for i in 0..30 { v.push(mk(i)); } \
+         v[0] = mk(99); \
+         let w = v.clone(); \
+         total += w[0].v; \
+         v.clear(); \
+         v.push(mk(1)); \
+         total += v.pop().unwrap().v; } \
+       if total != 10000 { return 9; } \
+       42 }"
+    42;
   expect_sla_error "slabob r9n vec mut ref store frozen"
     "@rattle_compat; fn main() -> i32 { \
        let x = 1; let v: Vec<&mut i32> = Vec::new(); \

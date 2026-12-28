@@ -3624,6 +3624,8 @@ and infer_method_ty ctx subst env e recv mname args =
                                     | _ -> Ref_ty elem))))
                  | "first" | "last" ->
                      Some (Enum_ty (register_opt ctx (match elem with Ref_ty _ -> elem | _ -> Ref_ty elem)))
+                 | "first_mut" | "last_mut" ->
+                     Some (Enum_ty (register_opt ctx (Mut_ref_ty elem)))
                  | "clone" -> Some (Slice_ty elem)
                  | "iter" | "iter_mut" | "into_iter" ->
                      Some (Iter_ty elem)
@@ -7801,13 +7803,24 @@ and coerce_deref_arg ctx subst env expected (a : expr) =
   | Ref_ty b -> (
       match infer_ty ctx subst env a with
       | Some aty when aty <> expected ->
+          (* slabob r9q: count every pointer layer to the
+             pointee, borrow layers included -- a [&mut
+             Box<Mesh>] iterator binder against [&Mesh]
+             needs [**p], not [*p] (bob csg.rt union_all
+             [all.take(p)]).  Only fire when a smart-pointer
+             layer is present, so a plain [&Mesh] is left
+             alone. *)
           let rec layers = function
-            | Rc_ty (_, t) | Box_ty t -> 1 + layers t
-            | Ref_ty t | Mut_ref_ty t -> layers t
-            | t -> if t = b then 0 else -100
+            | Rc_ty (_, t) | Box_ty t ->
+                let (n, smart) = layers t in
+                (n + 1, smart + 1)
+            | Ref_ty t | Mut_ref_ty t ->
+                let (n, smart) = layers t in
+                (n + 1, smart)
+            | t -> if t = b then (0, 0) else (-100, 0)
           in
-          let n = layers aty in
-          if n > 0 then
+          let (n, smart) = layers aty in
+          if n > 0 && smart > 0 then
             let rec wrap i e =
               if i = 0 then e
               else
@@ -7830,13 +7843,24 @@ and coerce_deref_param ctx subst env (p : param) (a : expr) =
   else
     match infer_ty ctx subst env a with
     | Some aty ->
+        (* r9q: total pointer layers (see coerce_deref_arg);
+           a syntactic [&place] already supplies its borrow
+           layer through [inner], so it is not wrapped again. *)
         let rec layers = function
-          | Rc_ty (_, t) | Box_ty t -> 1 + layers t
-          | Ref_ty t | Mut_ref_ty t -> layers t
-          | t -> if t = p.pty then 0 else -100
+          | Rc_ty (_, t) | Box_ty t ->
+              let (n, smart) = layers t in
+              (n + 1, smart + 1)
+          | Ref_ty t | Mut_ref_ty t ->
+              let (n, smart) = layers t in
+              (n + 1, smart)
+          | t -> if t = p.pty then (0, 0) else (-100, 0)
         in
-        let n = layers aty in
-        if n <= 0 then a
+        let (total, smart) = layers aty in
+        let stripped =
+          match a.edesc with Ref _ | Ref_mut _ -> 1 | _ -> 0
+        in
+        let n = total - stripped in
+        if n <= 0 || smart <= 0 then a
         else begin
           let inner =
             match a.edesc with
