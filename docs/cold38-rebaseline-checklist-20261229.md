@@ -341,3 +341,58 @@ bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；AO-AV 忽略；
   内存门；达 4GB 照清单 0→5 开建，38c 刀按本节名单。
   bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
   本节 docs-only，epoch 不升。
+
+## 04:42 第五批 38a/38b 编辑面逐函数只读预检（2026-12-29 04:42 CST，muse104822，未构建）
+
+- 远端现核（ls-remote，SSH id_ed25519 + known_hosts 现核）：
+  xiaomao-sla=6d9a9d57（epoch70，第四批 docs-only checkpoint，
+  本地同树 6969faf3）、bear-ocaml-asm=893034d 未动且仍为
+  祖先（merge-base --is-ancestor 现核 YES），无待合并前置。
+  MemAvailable 本轮约 441MB << 4GB 门：不本地构建、不跑
+  编译器，只读预检。本批钉前两刀 38a/38b 的逐函数编辑面，
+  补 03:00 节的行号级记录为语义级。
+- 38a 面（lib/inline_asm.ml）：`recursive_funcs` :103-166
+  三段——defined 建表 :105-108（has_body 才入表，cap
+  64..8192 按 sigs 数钳制）；边构建 :109-122，逐 defined
+  函数扫 func_range 内全部 insts，仅 `Call` 且目标在
+  defined 内才 add edges/redges 双向（Call_indirect/
+  Native/外部 Call 一律无边，即递归判定只认直调已定义
+  函数）；Kosaraju :123-166，第一遍迭代 DFS 求 finish
+  order（显式栈防深调用链爆 OCaml 栈），第二遍 redges
+  逆序分量，单成员分量须自边才算 recursive、多成员全员
+  入 recursive 表。唯一调用 prepare :192 填 plan.recursive
+  字段（:68）；消费者仅 expand_function 内三处：
+  caller_recursive :613、max_added 钳 128 :615、
+  depth2_ok 关 :616、site_stack_recursive 拒绝 :1012-1015。
+  外部引用 Inline_asm. 全仓 3 处不变（emit_asm :2812
+  expand_function、:144336 prepare 且 SA_NO_INLINE
+  未设/为 0 才建 plan、:145561 profile_line 只读打印）。
+  38a 刀法约束：stamp/单遍化只许动 :109-122 边构建段，
+  Kosaraju 与消费者语义不变；边集须与现实现逐边全等
+  （含重复 Call 的重复边——add 不去重，第二遍 members
+  判定靠 comp 表防重，改去重须先证 order/members 不变）。
+- 38b 面（lib/emit_asm.ml）：pure_callees 建表 :144959、
+  填表 :145010、传参 :145077，唯一消费者 callee_info
+  :3084（cs_preserve_all 或 has_body 且 pure 才豁免
+  caller-saved 保存，结果进 callee_cache 按 func 名缓存）。
+  判定语义逐条钉盘：mode=Runtime 整表为空（:144960
+  门）；candidate = has_body 且 fkind 为 Normal/Exported
+  （:144965-144967，Test_func/Ffi_wrapper 等非 candidate
+  直接 impure）；一遍扫 candidate 函数体，Call_indirect/
+  Native 即 impure，Call 目标非 candidate 即 impure、
+  是 candidate 只记 callers 反向边（:144969-144995）；
+  随后 impure 沿 callers 反向 fixpoint 传播（:144996-
+  145008，队列式）；candidate 且未 impure 者入 pure 表
+  （:145009-145011）。注释口径 :144940 前「One O(insts)
+  pass plus reverse fixpoint」与实现一致。
+  38b 刀法约束：stamp 只加 callers 收集处、impure 守卫
+  不动（03:00 节口径复核仍成立）；三处易踩点——
+  candidate 定义含 fkind 白名单不得放宽、Runtime 空表
+  不得改成照常建表、callers 边只记 candidate 目标
+  （记全目标会改变传播集与 pure 集，.o md5 必变）。
+- 结论：38a/38b 编辑面已逐函数钉盘（边构建段/消费者
+  三处、candidate 白名单/Runtime 空表/反向传播），
+  唯一拦路仍是内存门；达 4GB 照清单 0→5 开建，
+  38a 先行、38b 次之，每刀 gate 双臂 md5+计时判读。
+  bob 零改动、SA 未动、&mut 返回冻结、SAB 未动；
+  本节 docs-only，epoch 不升。
