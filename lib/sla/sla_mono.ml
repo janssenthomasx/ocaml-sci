@@ -379,6 +379,10 @@ let slabob_prim_method_ret ctx (t : Sa_types.prim_type) mname :
     | "abs" | "signum" when slabob_is_signed_prim t ->
         Some (Prim t)
     | "is_ascii_digit" -> Some (Prim Sa_types.I1)
+    | "to_le_bytes" | "to_be_bytes" ->
+        Some
+          (Array_ty
+             (Prim Sa_types.U8, Sa_types.prim_type_bits t / 8))
     | _ -> None
   else if t = Sa_types.F64 then
     match mname with
@@ -397,7 +401,7 @@ let slabob_prim_method_args (t : Sa_types.prim_type) mname :
       Some [ Prim Sa_types.U32 ]
   | "clamp" -> Some [ Prim t; Prim t ]
   | "wrapping_neg" | "unsigned_abs" | "abs" | "signum"
-  | "is_ascii_digit"
+  | "is_ascii_digit" | "to_le_bytes" | "to_be_bytes"
   | "cast_unsigned" | "cast_signed"
   | "is_nan" | "is_finite" | "is_infinite" -> Some []
   | "checked_add" | "checked_sub" | "checked_mul"
@@ -2021,6 +2025,147 @@ let try_into_source_target = function
   | Some (Mut_ref_ty (Array_ty _) as t) -> Some t
   | _ -> None
 
+(* ---- first_chunk/last_chunk (slabob r9n): [recv.first_chunk()]
+   is [Option<&[T; N]>] (bob uv.rt:252
+   [b.get(from / 8..).and_then(|x| x.first_chunk())] then
+   [u64::from_le_bytes] of [x]).  [N] is not in the call, so it
+   binds from, in order: a const turbofish
+   ([first_chunk::<8>()], riding in the method name as
+   [first_chunk<8>]), the expected [Option<&[T; N]>] type
+   (annotation / return / argument / assignment, propagated
+   through [and_then]/[map] closure bodies), or the [Some]
+   binder's uses in a match/if-let arm ([*x] against
+   [from_le_bytes]'s [[u8; 8]]).  The length check runs at
+   runtime ([None] when the slice is shorter than [N]);
+   [last_chunk] views the tail.  A [&mut [T; N]] payload is a
+   stored [&mut]: rattle-compat downgrade with a file:line
+   warning, native freeze unchanged.  A readonly receiver
+   upgraded to a [_mut] chunk, an element mismatch, or an
+   [N] nothing binds is loud.  A user [first_chunk] method
+   still wins. *)
+let chunk_bases =
+  [ "first_chunk"; "last_chunk"; "first_chunk_mut";
+    "last_chunk_mut" ]
+
+let chunk_base_name mname =
+  match
+    List.find_opt
+      (fun base ->
+         mname = base
+         || (String.length mname > String.length base + 2
+             && String.sub mname 0 (String.length base + 1)
+                = base ^ "<"
+             && mname.[String.length mname - 1] = '>'))
+      chunk_bases
+  with
+  | Some _ as b -> b
+  | None -> None
+
+let chunk_is_name mname = chunk_base_name mname <> None
+
+let chunk_turbofish_n mname =
+  match chunk_base_name mname with
+  | Some base when mname <> base ->
+      let inner =
+        String.sub mname (String.length base + 1)
+          (String.length mname - String.length base - 2)
+      in
+      int_of_string_opt inner
+  | _ -> None
+
+let chunk_is_mut base =
+  base = "first_chunk_mut" || base = "last_chunk_mut"
+
+let chunk_is_last base =
+  base = "last_chunk" || base = "last_chunk_mut"
+
+(* Element type and receiver mutability ([`Mut] / [`Read] /
+   [`View]: a plain slice view carries no mutability in this
+   frontend, so a [_mut] chunk over it downgrades with a
+   warning instead of upgrading silently). *)
+let rec chunk_elem_of_ty = function
+  | Slice_ty elem -> Some (elem, `Read)
+  | Vec_ty elem -> Some (elem, `Mut)
+  | Array_ty (elem, _) -> Some (elem, `Mut)
+  | Mut_ref_ty t -> (
+      match chunk_elem_of_ty t with
+      | Some (elem, _) -> Some (elem, `Mut)
+      | None -> None)
+  | Ref_ty t -> (
+      match chunk_elem_of_ty t with
+      | Some (elem, _) -> Some (elem, `Read)
+      | None -> None)
+  | Prim Sa_types.Ptr -> Some (Prim Sa_types.U8, `Read)
+  | _ -> None
+
+let chunk_payload_ty base elem n =
+  if chunk_is_mut base then Mut_ref_ty (Array_ty (elem, n))
+  else Ref_ty (Array_ty (elem, n))
+
+(* Does [e] contain a chunk call whose length nothing in
+   the call binds (no const turbofish)?  Such a call's
+   [Option<&[T; N]>] must come from an expected type or a
+   [Some] binder's uses. *)
+let rec expr_has_unbound_chunk (e : expr) : bool =
+  match e.edesc with
+  | Method_call (recv, mname, args) ->
+      (chunk_is_name mname && chunk_turbofish_n mname = None)
+      || expr_has_unbound_chunk recv
+      || List.exists expr_has_unbound_chunk args
+  | Closure (_, body) -> expr_has_unbound_chunk body
+  | Call (_, args) | Generic_call (_, _, args)
+  | Assoc_call (_, _, args) | Array_lit args ->
+      List.exists expr_has_unbound_chunk args
+  | Binary (_, a, b) | Index (a, b) | Nullish (a, b) ->
+      expr_has_unbound_chunk a || expr_has_unbound_chunk b
+  | Unary (_, a) | Field (a, _) | Cast (a, _) | Ref a
+  | Ref_mut a | Borrow a | Deref a | Try a | Await a
+  | Some_ctor a | Ok_ctor a | Err_ctor a
+  | Array_repeat (a, _) | Go_spawn (_, a) ->
+      expr_has_unbound_chunk a
+  | If_expr (c, t, el) ->
+      expr_has_unbound_chunk c
+      || block_has_unbound_chunk t
+      || (match el with
+          | Some b -> block_has_unbound_chunk b
+          | None -> false)
+  | Match_expr (scrut, arms) ->
+      expr_has_unbound_chunk scrut
+      || List.exists
+           (fun (arm : match_arm) ->
+              block_has_unbound_chunk arm.body)
+           arms
+  | Unsafe_expr b -> block_has_unbound_chunk b
+  | Struct_lit (_, fields, update) ->
+      List.exists (fun (_, fe) -> expr_has_unbound_chunk fe) fields
+      || (match update with
+          | Some u -> expr_has_unbound_chunk u
+          | None -> false)
+  | Enum_lit (_, _, fields) ->
+      List.exists (fun (_, fe) -> expr_has_unbound_chunk fe) fields
+  | _ -> false
+
+and block_has_unbound_chunk (b : block) : bool =
+  List.exists
+    (fun (s : stmt) ->
+       match s.sdesc with
+       | Let (_, _, v) | Let_const (_, _, v) | Expr_stmt v
+       | Defer v | Nullish_assign (_, v) ->
+           expr_has_unbound_chunk v
+       | Place_assign (p, _, v) ->
+           expr_has_unbound_chunk p || expr_has_unbound_chunk v
+       | Return (Some v) -> expr_has_unbound_chunk v
+       | Block_stmt blk | Arena_block blk ->
+           block_has_unbound_chunk blk
+       | While (c, blk) ->
+           expr_has_unbound_chunk c
+           || block_has_unbound_chunk blk
+       | _ -> false)
+    b.stmts
+  || (match b.tail with
+      | Some t -> expr_has_unbound_chunk t
+      | None -> false)
+
 let rec infer_ty ctx subst env (e : expr) : ty option =
   match e.edesc with
   | Int_lit (lexeme, suf) ->
@@ -2097,6 +2242,15 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
       Some
         (Enum_ty
            (String.sub name 21 (String.length name - 21)))
+  | Call (name, _)
+    when String.length name > 18
+         && (String.sub name 0 18 = "__sla_first_chunk:"
+             || String.sub name 0 18 = "__sla_last_chunk_:") ->
+      (* [__sla_first_chunk:<opt-enum>] / [__sla_last_chunk_:
+         <opt-enum>] (mono desugar, slabob r9n) *)
+      Some
+        (Enum_ty
+           (String.sub name 18 (String.length name - 18)))
   | Call ("len", _) -> Some (Prim Sa_types.I32)
   | Call ("__str_slice", base :: _) -> (
       match infer_ty ctx subst env base with
@@ -2329,7 +2483,8 @@ let rec infer_ty ctx subst env (e : expr) : ty option =
               | Some _ ->
                   List.mem mname
                     [ "MAX"; "MIN"; "INFINITY"; "NEG_INFINITY";
-                      "NAN"; "EPSILON"; "MIN_POSITIVE"; "from" ]
+                      "NAN"; "EPSILON"; "MIN_POSITIVE"; "from";
+                      "from_le_bytes"; "from_be_bytes" ]
               | None -> false)
            then
              Some (Prim (Option.get (slabob_prim_of_name tname)))
@@ -2984,6 +3139,23 @@ and infer_method_ty ctx subst env e recv mname args =
   match try_into_ret with
   | Some _ as t -> t
   | None -> (
+  (* first_chunk/last_chunk: a const turbofish determines
+     [Option<&[T; N]>] here; an expected-type / [Some]-binder
+     binding is applied by the rewrite, which desugars. *)
+  let chunk_ret =
+    match (chunk_base_name mname, chunk_turbofish_n mname, rty) with
+    | Some base, Some n, Some ty when args = [] -> (
+        match chunk_elem_of_ty ty with
+        | Some (elem, _) ->
+            Some
+              (Enum_ty
+                 (register_opt ctx (chunk_payload_ty base elem n)))
+        | None -> None)
+    | _ -> None
+  in
+  match chunk_ret with
+  | Some _ as t -> t
+  | None -> (
   match (rty, mname, args) with
   | Some (Prim _), ("f64" | "f32" | "i64" | "i32" | "u64" | "u32"
                     | "usize" | "isize" | "u8" | "i8"), [] ->
@@ -3585,7 +3757,7 @@ and infer_method_ty ctx subst env e recv mname args =
                  | Some (Map_ty _) -> Some (Prim Sa_types.I32)
                  | _ -> None)
             | _ -> None)
-       | _ -> None)))))))))
+       | _ -> None))))))))))
 
 (* Result type of a one-parameter closure applied to a
    payload of type [payload] (the [Option.map]/[and_then]
@@ -5223,6 +5395,15 @@ let binder_use_tys ctx subst env binder (blk : block) : ty list =
         match param_ty p with
         | Some t -> Option.iter record (strip_ref t)
         | None -> ())
+    | Deref { edesc = Ident name; _ }
+      when List.mem name !aliases -> (
+        (* slabob r9n: [*x] against a value parameter binds
+           [x] as a borrow of it ([u64::from_le_bytes] of [x]
+           binds [x: &[u8; 8]] for a [first_chunk] binder). *)
+        match param_ty p with
+        | Some (Ref_ty _ | Mut_ref_ty _) -> ()
+        | Some t -> record (Ref_ty t)
+        | None -> ())
     | _ -> ()
   in
   let args_candidate params args =
@@ -5249,6 +5430,14 @@ let binder_use_tys ctx subst env binder (blk : block) : ty list =
                with _ -> None
              with
              | Some ty -> record ty
+             | None -> ())
+         | Some t, Deref { edesc = Ident n; _ }
+           when List.mem n !aliases -> (
+             match
+               try Some (resolve_ty ctx subst s.sspan t)
+               with _ -> None
+             with
+             | Some ty -> record (Ref_ty ty)
              | None -> ())
          | None, Ident n when List.mem n !aliases ->
              aliases := name :: !aliases
@@ -5374,7 +5563,28 @@ let binder_use_tys ctx subst env binder (blk : block) : ty list =
     | Assoc_call (tname, mname, args) ->
         (match Hashtbl.find_opt ctx.methods (tname, mname) with
          | Some (f, _) -> args_candidate f.params args
-         | None -> ());
+         | None -> (
+             (* slabob r9n: [u64::from_le_bytes] demands
+                [[u8; 8]]; synthesize the builtin parameter
+                so the binder scan can bind [x: &[u8; 8]]. *)
+             match (tname, mname) with
+             | ( ("u16" | "i16" | "u32" | "i32" | "u64" | "i64"
+                 | "u128" | "i128" | "usize" | "isize"),
+                 ("from_le_bytes" | "from_be_bytes") ) ->
+                 let width =
+                   match tname with
+                   | "u16" | "i16" -> 2
+                   | "u32" | "i32" -> 4
+                   | "u128" | "i128" -> 16
+                   | _ -> 8
+                 in
+                 args_candidate
+                   [ { pname = "__sla_bytes";
+                       pty = Array_ty (Prim Sa_types.U8, width);
+                       pborrow = false; pref = false;
+                       pmut = false; pstr = false } ]
+                   args
+             | _ -> ()));
         List.iter scan_expr args
     | Struct_lit (name, fields, update) ->
         (match struct_fields_of ctx name with
@@ -6818,6 +7028,73 @@ let rec rewrite_expr ctx subst env ~expected (e : expr) : expr =
                         (String.concat ", "
                            (List.map try_into_ty_name
                               (List.rev many)))))
+        | _ when expr_has_unbound_chunk scrut ->
+            (* slabob r9n: a chunk scrutinee (directly or
+               through [and_then]/[map]) binds its length
+               from the [Some] binder's uses (bob uv.rt:252
+               [if let Some(x) = b.get(..).and_then(|x|
+               x.first_chunk())] then
+               [u64::from_le_bytes] of [x] binds
+               [x: &[u8; 8]]), or an arm tail returning
+               the binder against the match's expected
+               type. *)
+            let candidates =
+              List.concat_map
+                (fun (arm : match_arm) ->
+                   let binder =
+                     match arm.pat.pdesc with
+                     | PSome [ b ]
+                     | PEnum ("Option", "Some", [ b ])
+                       when b <> "_" ->
+                         Some b
+                     | _ -> None
+                   in
+                   match binder with
+                   | None -> []
+                   | Some b ->
+                       let from_uses =
+                         binder_use_tys ctx subst env b arm.body
+                       in
+                       let from_tail =
+                         match (arm.body.tail, expected) with
+                         | Some { edesc = Ident n; _ }, Some ty
+                           when n = b ->
+                             [ ty ]
+                         | _ -> []
+                       in
+                       from_uses @ from_tail)
+                arms
+            in
+            let plausible =
+              List.filter
+                (function
+                  | Ref_ty (Array_ty _) | Mut_ref_ty (Array_ty _) ->
+                      true
+                  | _ -> false)
+                candidates
+            in
+            let distinct =
+              List.fold_left
+                (fun acc ty ->
+                   if List.mem ty acc then acc else ty :: acc)
+                [] plausible
+            in
+            (match distinct with
+             | [ payload ] ->
+                 Some (Enum_ty (register_opt ctx payload))
+             | [] -> None
+             | many ->
+                 err scrut.espan
+                   (Printf.sprintf
+                      "cannot infer the first_chunk/last_chunk \
+                       length: the Some binder's uses demand \
+                       conflicting types (%s) in the slabob \
+                       subset (annotate the conversion with \
+                       an Option<&[T; N]> type or a \
+                       first_chunk::<N>() turbofish)"
+                      (String.concat ", "
+                         (List.map try_into_ty_name
+                            (List.rev many)))))
         | _ -> None
       in
       let scrut' =
@@ -7782,6 +8059,146 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
             "scope spawn takes a closure literal in the \
              slabob subset (recorded blocker)")
   | None -> (
+  (* first_chunk/last_chunk desugar (slabob r9n, see
+     [chunk_base_name]): bind [N] from the const turbofish
+     or the expected [Option<&[T; N]>]; the match/if-let
+     form supplies the expected type from the [Some]
+     binder's uses.  A user [first_chunk] method on the
+     receiver type wins and falls through. *)
+  let chunk_desugar =
+    match chunk_base_name mname with
+    | None -> None
+    | Some base ->
+        let rty0 =
+          try infer_ty ctx subst env recv with _ -> None
+        in
+        let user_method =
+          match rty0 with
+          | Some ty ->
+              let rec strip = function
+                | Ref_ty t | Mut_ref_ty t | Box_ty t
+                | Rc_ty (_, t) ->
+                    strip t
+                | t -> t
+              in
+              (match strip ty with
+               | Struct_ty tname | Enum_ty tname ->
+                   slabob_user_method ctx tname base <> None
+                   || bt_candidate ctx e.espan ty base None
+                      <> None
+               | Prim t ->
+                   slabob_prim_user_method ctx t base <> None
+               | _ -> false)
+          | None -> false
+        in
+        if user_method then None else Some (base, rty0)
+  in
+  match chunk_desugar with
+  | Some (base, rty0) ->
+      if args <> [] then
+        err e.espan
+          (base ^ " takes no arguments in the slabob subset");
+      let (elem, recv_mut) =
+        match rty0 with
+        | Some ty -> (
+            match chunk_elem_of_ty ty with
+            | Some pair -> pair
+            | None ->
+                err e.espan
+                  (Printf.sprintf
+                     "%s receiver of type %s is not a slice,                       Vec, array or str in the slabob subset"
+                     base (try_into_ty_name ty)))
+        | None ->
+            err e.espan
+              ("cannot infer the " ^ base
+               ^ " receiver element type in the slabob subset")
+      in
+      let expected_payload =
+        match expected with
+        | Some ty -> opt_payload_of ctx ty
+        | None -> None
+      in
+      let n_of_payload = function
+        | Ref_ty (Array_ty (e2, n)) when not (chunk_is_mut base) ->
+            if e2 <> elem then
+              err e.espan
+                (Printf.sprintf
+                   "%s element type mismatch: receiver element                     %s, expected array element %s in the                     slabob subset"
+                   base (try_into_ty_name elem)
+                   (try_into_ty_name e2));
+            Some n
+        | Mut_ref_ty (Array_ty (e2, n)) when chunk_is_mut base ->
+            if e2 <> elem then
+              err e.espan
+                (Printf.sprintf
+                   "%s element type mismatch: receiver element                     %s, expected array element %s in the                     slabob subset"
+                   base (try_into_ty_name elem)
+                   (try_into_ty_name e2));
+            Some n
+        | Ref_ty (Array_ty _) | Mut_ref_ty (Array_ty _) ->
+            err e.espan
+              (Printf.sprintf
+                 "%s payload mutability does not match the                   expected Option payload in the slabob subset"
+                 base)
+        | _ -> None
+      in
+      let n =
+        match
+          ( chunk_turbofish_n mname,
+            Option.bind expected_payload n_of_payload )
+        with
+        | Some n, Some m when n <> m ->
+            err e.espan
+              (Printf.sprintf
+                 "%s turbofish length %d does not match the                   expected array length %d in the slabob subset"
+                 base n m)
+        | Some n, _ -> Some n
+        | None, (Some _ as m) -> m
+        | None, None -> None
+      in
+      let n =
+        match n with
+        | Some n -> n
+        | None ->
+            err e.espan
+              (Printf.sprintf
+                 "cannot infer the %s length of this %s                   conversion in the slabob subset (bind it                   with an Option<&[%s; N]> annotation, a                   %s::<N>() turbofish, or a use of the Some                   binder that names N)"
+                 base base (try_into_ty_name elem) base)
+      in
+      if chunk_is_mut base then begin
+        (match recv_mut with
+         | `Read ->
+             err e.espan
+               (base
+                ^ " cannot upgrade a readonly receiver to a                    &mut array borrow in the slabob subset")
+         | `View ->
+             Sla_error.warn e.espan
+               (base
+                ^ " over a slice view: view mutability is                    not modelled (downgrade)")
+         | `Mut -> ());
+        if Sla_error.is_rattle_compat () then
+          Sla_error.warn e.espan
+            (base
+             ^ " &mut payload is downgraded to a borrow word                 in the slabob subset (downgrade:                 exclusivity/lifetime of the &mut is not                 modelled)")
+        else
+          err e.espan
+            ("&mut " ^ base
+             ^ " payload is frozen (the unified &mut rule:                 &mut never escapes the call, and an                 Option<&mut _> stores the &mut)")
+      end;
+      let opt_name =
+        register_opt ctx (chunk_payload_ty base elem n)
+      in
+      let recv' = rewrite_expr ctx subst env ~expected:None recv in
+      if ty_mentions_ty_var elem then
+        mk (Method_call (recv', mname, []))
+      else
+        mk
+          (Call
+             ( (if chunk_is_last base then "__sla_last_chunk_:"
+                else "__sla_first_chunk:")
+               ^ opt_name,
+               [ recv' ] ))
+  | None -> (
   (* slabob r8a: checked-index [at_mut]/[far_mut] place
      inline (see [infer_method_ty]): the call becomes
      [&mut recv[i]], a place borrow, never a [&mut] return
@@ -7933,6 +8350,8 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
       let c' =
         match kind with
         | `Opt _ ->
+            (* map_or's expected is the closure result itself,
+               not an [Option] of it: do not propagate. *)
             rewrite_opt_closure ctx subst env e c payload `Map
         | `Res _ -> (
             match res_payloads_of ctx ty with
@@ -8362,15 +8781,15 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
              | "unwrap_or", [ d ] ->
                  [ rewrite_expr ctx subst env ~expected:(Some ok_ty) d ]
              | "map", [ c ] when Sla_error.is_rattle_compat () ->
-                 [ rewrite_res_closure ctx subst env e c ok_ty
+                 [ rewrite_res_closure ?expected ctx subst env e c ok_ty
                      err_ty `Map ]
              | "and_then", [ c ]
                when Sla_error.is_rattle_compat () ->
-                 [ rewrite_res_closure ctx subst env e c ok_ty
+                 [ rewrite_res_closure ?expected ctx subst env e c ok_ty
                      err_ty `And_then ]
              | "map_err", [ c ]
                when Sla_error.is_rattle_compat () ->
-                 [ rewrite_res_closure ctx subst env e c ok_ty
+                 [ rewrite_res_closure ?expected ctx subst env e c ok_ty
                      err_ty `Map_err ]
              | "unwrap_or_else", [ c ]
                when Sla_error.is_rattle_compat () ->
@@ -8401,9 +8820,9 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
              | "unwrap_or", [ d ] ->
                  [ rewrite_expr ctx subst env ~expected:(Some payload) d ]
              | "map", [ c ] ->
-                 [ rewrite_opt_closure ctx subst env e c payload `Map ]
+                 [ rewrite_opt_closure ?expected ctx subst env e c payload `Map ]
              | "and_then", [ c ] ->
-                 [ rewrite_opt_closure ctx subst env e c payload `And_then ]
+                 [ rewrite_opt_closure ?expected ctx subst env e c payload `And_then ]
              | "unwrap_or_else", [ c ] ->
                  [ rewrite_opt_closure ctx subst env e c payload
                      `Unwrap_or_else ]
@@ -8570,7 +8989,7 @@ and rewrite_method_call ?(expected : ty option) ctx subst env
       mk
         (Method_call
            ( recv', mname,
-             List.map (rewrite_expr ctx subst env ~expected:None) args )))))))))))
+             List.map (rewrite_expr ctx subst env ~expected:None) args ))))))))))))
 
 and rewrite_iter_closure ctx subst env (e : expr) (c : expr) elem =
   match c.edesc with
@@ -8762,7 +9181,7 @@ and rewrite_iter_fold_closure ctx subst env (e : expr) (c : expr) elem
         "iterator fold argument must be a closure literal or \
          closure binding in sla unit 20"
 
-and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
+and rewrite_opt_closure ?expected ctx subst env (e : expr) (c : expr) payload kind =
   match c.edesc with
   | Closure (params, body) ->
       let params' =
@@ -8805,10 +9224,26 @@ and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
              | Some u ->
                  ignore (register_opt ctx u);
                  Some u
-             | None ->
-                 err e.espan
-                   "cannot infer the Option.map result type in \
-                    sla unit 13")
+             | None -> (
+                 (* slabob r9n: the expected [Option<U>]
+                    (annotation / return / argument / match
+                    binder uses) binds a closure result
+                    inference alone cannot name
+                    ([first_chunk] length). *)
+                 match expected with
+                 | Some ty -> (
+                     match opt_payload_of ctx ty with
+                     | Some u ->
+                         ignore (register_opt ctx u);
+                         Some u
+                     | None ->
+                         err e.espan
+                           "cannot infer the Option.map result \
+                            type in sla unit 13")
+                 | None ->
+                     err e.espan
+                       "cannot infer the Option.map result type \
+                        in sla unit 13"))
         | `And_then ->
             (match infer_ty ctx subst env' body with
              | Some t ->
@@ -8820,10 +9255,17 @@ and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
                            "Option.and_then closure returns %s; \
                             it must return an Option in sla unit 13"
                            (ty_name_of t)))
-             | None ->
-                 err e.espan
-                   "cannot infer the Option.and_then result type \
-                    in sla unit 13")
+             | None -> (
+                 match expected with
+                 | Some ty
+                   when opt_payload_of ctx ty <> None ->
+                     Some ty
+                 | _ ->
+                     err e.espan
+                       "cannot infer the Option.and_then result \
+                        type in sla unit 13 (bind it with an \
+                        Option<T> annotation or a use of the \
+                        Some binder that names T)"))
       in
       { c with
         edesc =
@@ -8834,7 +9276,7 @@ and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
          && Hashtbl.mem ctx.fn_sigs name ->
       (* slabob r8a: fn item as combinator argument
          ([and_then(parse_i64)]) *)
-      rewrite_opt_closure ctx subst env e
+      rewrite_opt_closure ?expected ctx subst env e
         (rewrite_expr ctx subst env ~expected:None c)
         payload kind
   | Ident name ->
@@ -8867,7 +9309,7 @@ and rewrite_opt_closure ctx subst env (e : expr) (c : expr) payload kind =
    payload; the result enum is registered so the lowering
    finds its layout.  [and_then] must keep the error type
    (Rust's [E] is fixed), checked loudly. *)
-and rewrite_res_closure ctx subst env (e : expr) (c : expr)
+and rewrite_res_closure ?expected ctx subst env (e : expr) (c : expr)
     ok_ty err_ty kind =
   match c.edesc with
   | Closure (params, body) ->
@@ -8900,19 +9342,41 @@ and rewrite_res_closure ctx subst env (e : expr) (c : expr)
             | Some u ->
                 ignore (register_res ctx u err_ty);
                 Some u
-            | None ->
-                err e.espan
-                  "cannot infer the Result.map result type in \
-                   the slabob subset")
+            | None -> (
+                match expected with
+                | Some ty -> (
+                    match res_payloads_of ctx ty with
+                    | Some (u, f) when f = err_ty ->
+                        ignore (register_res ctx u err_ty);
+                        Some u
+                    | _ ->
+                        err e.espan
+                          "cannot infer the Result.map result \
+                           type in the slabob subset")
+                | None ->
+                    err e.espan
+                      "cannot infer the Result.map result type \
+                       in the slabob subset"))
         | `Map_err -> (
             match infer_ty ctx subst env' body with
             | Some f ->
                 ignore (register_res ctx ok_ty f);
                 Some f
-            | None ->
-                err e.espan
-                  "cannot infer the Result.map_err error type \
-                   in the slabob subset")
+            | None -> (
+                match expected with
+                | Some ty -> (
+                    match res_payloads_of ctx ty with
+                    | Some (u, f) when u = ok_ty ->
+                        ignore (register_res ctx ok_ty f);
+                        Some f
+                    | _ ->
+                        err e.espan
+                          "cannot infer the Result.map_err \
+                           error type in the slabob subset")
+                | None ->
+                    err e.espan
+                      "cannot infer the Result.map_err error \
+                       type in the slabob subset"))
         | `And_then -> (
             match infer_ty ctx subst env' body with
             | Some t -> (
@@ -8932,10 +9396,21 @@ and rewrite_res_closure ctx subst env (e : expr) (c : expr)
                           it must return a Result in the \
                           slabob subset"
                          (ty_name_of t)))
-            | None ->
-                err e.espan
-                  "cannot infer the Result.and_then result \
-                   type in the slabob subset")
+            | None -> (
+                match expected with
+                | Some ty -> (
+                    match res_payloads_of ctx ty with
+                    | Some (_, f) when f = err_ty -> Some ty
+                    | _ ->
+                        err e.espan
+                          "cannot infer the Result.and_then \
+                           result type in the slabob subset")
+                | None ->
+                    err e.espan
+                      "cannot infer the Result.and_then result \
+                       type in the slabob subset (bind it with \
+                       a Result<T, E> annotation or a use of \
+                       the Ok binder that names T)"))
       in
       { c with
         edesc =
@@ -8944,7 +9419,7 @@ and rewrite_res_closure ctx subst env (e : expr) (c : expr)
   | Ident name
     when (not (List.mem_assoc name env))
          && Hashtbl.mem ctx.fn_sigs name ->
-      rewrite_res_closure ctx subst env e
+      rewrite_res_closure ?expected ctx subst env e
         (rewrite_expr ctx subst env ~expected:None c)
         ok_ty err_ty kind
   | Ident name ->
@@ -9301,6 +9776,14 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
              later uses in this block (a match [Ok] binder
              use, a [Result] parameter, the return type) *)
           name :: acc
+      | (Let (name, None, v) | Let_const (name, None, v))
+        when expr_has_unbound_chunk v ->
+          (* [let r = s.first_chunk()] / [let r =
+             s.and_then(|x| x.first_chunk())] binds its
+             length from later uses in this block (a match
+             [Some] binder use, an [Option] parameter, the
+             return type) *)
+          name :: acc
       | Block_stmt blk | Arena_block blk -> collect_block blk acc
       | While (_, blk) | For (_, _, _, blk)
       | For_keys (_, _, blk) ->
@@ -9365,6 +9848,9 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
     (* [let r = s.try_into()] bindings awaiting a target
        from a later match's [Ok] binder uses *)
     let try_into_lets = ref [] in
+    (* [let r = s.first_chunk()] bindings awaiting a length
+       from a later match's [Some] binder uses *)
+    let chunk_lets = ref [] in
     let safe_infer e =
       try infer_ty ctx subst !scan_env e with _ -> None
     in
@@ -9396,6 +9882,10 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
                   && List.mem name gen_lets ->
                if not (List.mem_assoc name !try_into_lets) then
                  try_into_lets := (name, recv) :: !try_into_lets
+           | _ when ann = None && expr_has_unbound_chunk v
+                    && List.mem name gen_lets ->
+               if not (List.mem name !chunk_lets) then
+                 chunk_lets := name :: !chunk_lets
            | Ident other when ann <> None ->
                (match ann with
                 | Some t -> (
@@ -9640,7 +10130,40 @@ and rewrite_block ctx subst env ~expected (b : block) : block =
                                     (try_into_err_ty plan)))
                         | Error _ -> ())
                     | _ -> ())
-               | None -> ())
+               | None -> (
+                   if List.mem name !chunk_lets then
+                     let candidates =
+                       List.concat_map
+                         (fun (arm : match_arm) ->
+                            match arm.pat.pdesc with
+                            | PSome [ b ]
+                            | PEnum ("Option", "Some", [ b ])
+                              when b <> "_" ->
+                                binder_use_tys ctx subst
+                                  !scan_env b arm.body
+                            | _ -> [])
+                         arms
+                     in
+                     let plausible =
+                       List.filter
+                         (function
+                           | Ref_ty (Array_ty _)
+                           | Mut_ref_ty (Array_ty _) -> true
+                           | _ -> false)
+                         candidates
+                     in
+                     let distinct =
+                       List.fold_left
+                         (fun acc ty ->
+                            if List.mem ty acc then acc
+                            else ty :: acc)
+                         [] plausible
+                     in
+                     match distinct with
+                     | [ payload ] ->
+                         record name
+                           (Enum_ty (register_opt ctx payload))
+                     | _ -> ()))
            | _ -> ());
           scan_expr scrut;
           let sty = safe_infer scrut in
@@ -9713,6 +10236,8 @@ and rewrite_stmt ctx subst env (s : stmt) : stmt * env =
             | None -> ann)
         | None, Method_call (_, mname, [])
           when try_into_is_name mname ->
+            List.assoc_opt name !(ctx.gen_anns)
+        | None, _ when expr_has_unbound_chunk value ->
             List.assoc_opt name !(ctx.gen_anns)
         | _ -> ann
       in

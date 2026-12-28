@@ -8572,6 +8572,7 @@ let test_bg_cli () =
 let test_bh_sublang () =
   expect_tests_pass "shader declarations check alongside SLA code"
     "@sublanguage shader; \
+     @capability(gpu) extern fn gpu_draw() -> i32; \
      shader Base { \
        priority 0; \
        @global struct Camera { view_proj: mat4; } \
@@ -8611,6 +8612,7 @@ let test_bh_sublang () =
     1;
   expect_run_stdout "shader swizzle/mat/construct checks, no SA emitted"
     "@sublanguage shader; \
+     @capability(gpu) extern fn gpu_draw() -> i32; \
      shader Swz { \
        @param tint: vec4; \
        @const SCALE: f32 = 0.5; \
@@ -8687,6 +8689,29 @@ let test_bh_sublang () =
      shader thing { priority 0; } \
      fn thing() -> i64 { return 0; }"
     "Redeclaration";
+  (* BEAR caliber (2026-12-28): shader execution via
+     extern+cap token; no cap loud, GPU handle never a
+     raw ptr, caller without the gpu cap loud. *)
+  expect_sla_error "reject shader without gpu cap entry"
+    "@sublanguage shader; \
+     shader Base { priority 0; } \
+     fn main() -> i32 { return 0; }"
+    "has no extern entry holding @capability(gpu)";
+  expect_sla_error "reject gpu extern raw ptr handle"
+    "@sublanguage shader; \
+     @capability(gpu) extern fn gpu_draw(h: ptr) -> i32; \
+     shader Base { priority 0; } \
+     fn main() -> i32 { return 0; }"
+    "a GPU handle is never a raw ptr";
+  expect_sla_error "reject gpu call without cap"
+    "@capability(gpu) extern fn gpu_draw() -> i32; \
+     fn main() -> i32 { return gpu_draw(); }"
+    "requires @capability(gpu)";
+  expect_run "gpu cap extern call exit42"
+    "@capability(gpu) extern fn gpu_draw() -> i32; \
+     @capability(gpu) fn draw() -> i32 { return 42; } \
+     @capability(gpu) fn main() -> i32 { return draw(); }"
+    42;
   expect_sla_error "reject shader int literal overflow"
     "@sublanguage shader; \
      shader Bad { var n: i32; \
@@ -12155,7 +12180,95 @@ let test_slabob_rattle () =
        let s: &[i64] = &arr[..]; \
        if let Ok(a) = s.try_into() { return a[3] as i32; } \
        return 0; }"
-    "cannot infer the try_into target type"
+    "cannot infer the try_into target type";
+  (* slabob r9n: first_chunk/last_chunk length binding.
+     Bob uv.rt:252 [if let Some(x) = b.get(from / 8..)
+     .and_then(|x| x.first_chunk())] then
+     [u64::from_le_bytes] of [x]: the [Some] binder's use
+     binds [N = 8] through the [and_then] closure, whose
+     expected [Option] type now propagates.  The same
+     binding from an annotation, a const turbofish, a
+     let-bound result's later match, and [last_chunk]'s
+     tail view; a short slice is [None] at runtime. *)
+  expect_run "slabob r9n first_chunk binder use exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let b: [u8; 10] = [0, 0, 42, 0, 0, 0, 0, 0, 0, 0]; \
+       let s: &[u8] = &b[..]; \
+       if let Some(x) = s.get(2..).and_then(|x| x.first_chunk()) { \
+         return u64::from_le_bytes(*x) as i32; } \
+       return 0; }"
+    42;
+  expect_run "slabob r9n first_chunk annotation short exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let b: [u8; 3] = [1, 2, 3]; \
+       let s: &[u8] = &b[..]; \
+       let c: Option<&[u8; 8]> = s.first_chunk(); \
+       match c { Some(x) => x[0] as i32, None => 42 } }"
+    42;
+  expect_run "slabob r9n last_chunk turbofish exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let v: Vec<i64> = Vec::new(); \
+       let mut w = v; w.push(1); w.push(2); w.push(40); \
+       match w.last_chunk::<2>() { \
+         Some(x) => (x[0] + x[1]) as i32, None => 0 } }"
+    42;
+  expect_run "slabob r9n first_chunk let bound match exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let b: [u8; 8] = [42, 0, 0, 0, 0, 0, 0, 0]; \
+       let s: &[u8] = &b[..]; \
+       let r = s.first_chunk(); \
+       if let Some(x) = r { \
+         return u64::from_le_bytes(*x) as i32; } \
+       return 0; }"
+    42;
+  expect_run "slabob r9n first_chunk mut write exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let mut arr: [i64; 4] = [1, 2, 3, 4]; \
+       match arr.first_chunk_mut::<2>() { \
+         Some(x) => { x[1] = 41; }, None => {} } \
+       return (arr[0] + arr[1]) as i32; }"
+    42;
+  check "slabob r9n first_chunk mut downgrade warn"
+    (has_warn
+       "@rattle_compat; fn main() -> i32 { \
+          let mut arr: [i64; 4] = [42, 0, 0, 0]; \
+          match arr.first_chunk_mut::<2>() { \
+            Some(x) => x[0] as i32, None => 0 } }"
+       "first_chunk_mut &mut payload is downgraded");
+  expect_sla_error "slabob r9n first_chunk unbound length loud"
+    "@rattle_compat; fn main() -> i32 { \
+       let b: [u8; 8] = [42, 0, 0, 0, 0, 0, 0, 0]; \
+       let s: &[u8] = &b[..]; \
+       if let Some(x) = s.first_chunk() { return x[0] as i32; } \
+       return 0; }"
+    "cannot infer the first_chunk length";
+  expect_sla_error "slabob r9n first_chunk readonly mut loud"
+    "@rattle_compat; fn main() -> i32 { \
+       let b: [u8; 8] = [42, 0, 0, 0, 0, 0, 0, 0]; \
+       let s: &[u8] = &b[..]; \
+       match s.first_chunk_mut::<2>() { \
+         Some(x) => x[0] as i32, None => 0 } }"
+    "cannot upgrade a readonly receiver";
+  expect_sla_error "slabob r9n first_chunk native mut freeze loud"
+    "fn main() -> i32 { \
+       let mut arr: [i64; 4] = [42, 0, 0, 0]; \
+       match arr.first_chunk_mut::<2>() { \
+         Some(x) => x[0] as i32, None => 0 } }"
+    "&mut first_chunk_mut payload is frozen";
+  expect_run "slabob r9n int bytes roundtrip exit42"
+    "@rattle_compat; fn main() -> i32 { \
+       let v: u64 = 42; \
+       let b = v.to_le_bytes(); \
+       let w = u32::from_be_bytes([0, 0, 0, 42]); \
+       return (u64::from_le_bytes(b) + w as u64 - 42) as i32; }"
+    42;
+  expect_sla_error "slabob r9n and_then unbound result loud"
+    "@rattle_compat; fn main() -> i32 { \
+       let b: [u8; 8] = [42, 0, 0, 0, 0, 0, 0, 0]; \
+       let s: &[u8] = &b[..]; \
+       let o = s.get(0..).and_then(|x| x.first_chunk()); \
+       match o { Some(x) => x[0] as i32, None => 0 } }"
+    "cannot infer the Option.and_then result type"
 
 
 
@@ -12318,6 +12431,12 @@ let () =
   | _ :: "--only-z1" :: _ ->
       (* subset run for the Z1 line; full suite is GHA *)
       test_z1 ();
+      Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
+        !passed !failed 0;
+      if !failed > 0 then exit 1
+  | _ :: "--only-bh" :: _ ->
+      (* subset run for the BH sublanguage/shader line *)
+      test_bh_sublang ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
         !passed !failed 0;
       if !failed > 0 then exit 1

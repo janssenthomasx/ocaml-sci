@@ -2133,11 +2133,25 @@ and parse_postfix st =
                                  method turbofish")
                      | _ -> ());
                     advance st;
-                    let ty = parse_ty st in
+                    (* slabob r9n: const turbofish for the
+                       chunk family ([first_chunk::<8>()]);
+                       the length rides in the method name
+                       as [first_chunk<8>]. *)
+                    let encoded =
+                      match kind st with
+                      | Sla_lexer.Int_lit lexeme
+                        when List.mem field
+                               [ "first_chunk"; "last_chunk";
+                                 "first_chunk_mut";
+                                 "last_chunk_mut" ] ->
+                          advance st;
+                          lexeme
+                      | _ -> ty_mangle (parse_ty st)
+                    in
                     expect_gt st "method type argument";
                     (match kind st with
                      | Sla_lexer.Symbol Sla_lexer.L_paren ->
-                         Some (field ^ "<" ^ ty_mangle ty ^ ">")
+                         Some (field ^ "<" ^ encoded ^ ">")
                      | _ -> None)
                   with Sla_error.Error _ -> None)
                with
@@ -6353,7 +6367,7 @@ let parse_contract_attrs st =
         if !fcaps <> None then
           err st "duplicate @capability attribute";
         advance st;
-        fcaps := Some (parse_attr_kinds st "capability" [ "fs"; "net" ]);
+        fcaps := Some (parse_attr_kinds st "capability" [ "fs"; "net"; "gpu" ]);
         if accept_sym st Sla_lexer.At then loop ()
     | Sla_lexer.Ident "fails" ->
         if !ffails <> None then err st "duplicate @fails attribute";

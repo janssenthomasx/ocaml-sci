@@ -726,6 +726,17 @@ let cap_kind_name cap = "cap_" ^ cap
    binds the same token register name a parameter would
    carry (the native entry passes no token), so root call
    sites pass that register as explicit holding evidence. *)
+(* Cap universe for token plumbing: [fs]/[net] always (the
+   SA cap contract's kinds), [gpu] only where a declaration
+   names it (BEAR caliber 2026-12-28: shader execution
+   goes through an extern entry holding a gpu cap token;
+   the SA cap contract has no [cap_gpu] kind yet, so the
+   gpu token is frontend-checked only and no contract /
+   assume node is emitted for it -- see the warning at
+   program lowering). *)
+let cap_universe caps =
+  [ "fs"; "net" ] @ (if List.mem "gpu" caps then [ "gpu" ] else [])
+
 let cap_param_texts (f : func_decl) : string list =
   match f.fcaps with
   | None -> []
@@ -738,7 +749,7 @@ let cap_param_texts (f : func_decl) : string list =
            else
              cap_token_reg cap ^ "_none: " ^ cap_kind_name cap
              ^ "_none(i64)")
-        [ "fs"; "net" ]
+        (cap_universe caps)
 
 let fails_suffix (f : func_decl) : string =
   match f.ffails with
@@ -789,7 +800,7 @@ let cap_call_args ctx span (callee : func_decl) : string list =
                        caller '%s' does not hold it (annotate the \
                        caller; authority cannot be laundered)"
                       callee.fname cap ctx.cur_fname))
-        [ "fs"; "net" ]
+        (cap_universe caps)
 
 
 let is_integer_ty = function
@@ -857,6 +868,10 @@ let slabob_prim_method_ret_ty (t : Sa_types.prim_type) mname :
               | _ -> Sa_types.I64))
     | "abs" | "signum" when is_signed_ty t -> Some (Prim t)
     | "is_ascii_digit" -> Some (Prim Sa_types.I1)
+    | "to_le_bytes" | "to_be_bytes" ->
+        Some
+          (Array_ty
+             (Prim Sa_types.U8, Sa_types.prim_type_bits t / 8))
     | _ -> None
   else if t = Sa_types.F64 then
     match mname with
@@ -3925,6 +3940,13 @@ and static_ty ctx env (e : expr) : ty option =
       Some
         (Enum_ty
            (String.sub name 21 (String.length name - 21)))
+  | Call (name, _)
+    when String.length name > 18
+         && (String.sub name 0 18 = "__sla_first_chunk:"
+             || String.sub name 0 18 = "__sla_last_chunk_:") ->
+      Some
+        (Enum_ty
+           (String.sub name 18 (String.length name - 18)))
   | Call ("__sla_char_str", _) -> Some (Prim Sa_types.Ptr)
   | Call ("__sla_from_utf8", _) ->
       Some
@@ -9583,6 +9605,44 @@ and lower_array_value ctx env (e : expr) : string * ty * int =
       (match pointee with
        | Some (Array_ty (elem, n)) -> (addr, elem, n)
        | _ -> err e.espan "internal: deref array home of a non-array payload")
+  | Deref inner -> (
+      (* slabob r9n: [*x] where [x: &[T; N]] (a first_chunk
+         binder) is the array at the borrow word. *)
+      match static_ty ctx env inner with
+      | Some (Ref_ty (Array_ty (elem, n)))
+      | Some (Mut_ref_ty (Array_ty (elem, n))) ->
+          let (opnd, _ty) = lower_expr ctx env ~expected:None inner in
+          (operand_text opnd, elem, n)
+      | Some (Array_ty (elem, n)) -> (
+          (* An [Option<&[T; N]>] payload binder binds the
+             borrow pointer under the pointee type (see
+             [bind_payload_field]); its register is the
+             array home. *)
+          match inner.edesc with
+          | Ident name -> (
+              match List.assoc_opt name env with
+              | Some (reg, _, _)
+                when Hashtbl.mem ctx.ref_slots reg ->
+                  (reg, elem, n)
+              | _ ->
+                  err e.espan
+                    "only array variables, array fields, \
+                     array literals, array-valued if/match \
+                     expressions and array-returning calls \
+                     can be indexed or passed as arrays in \
+                     sla unit 11")
+          | _ ->
+              err e.espan
+                "only array variables, array fields, array \
+                 literals, array-valued if/match expressions \
+                 and array-returning calls can be indexed or \
+                 passed as arrays in sla unit 11")
+      | _ ->
+          err e.espan
+            "only array variables, array fields, array \
+             literals, array-valued if/match expressions and \
+             array-returning calls can be indexed or passed \
+             as arrays in sla unit 11")
   | Ident name ->
       (match List.assoc_opt name env with
        | None ->
@@ -20730,6 +20790,25 @@ and lower_prim_builtin ctx env (e : expr) recv
             let lo = emit_op (cmp_op `Ge) a "48" in
             let hi = emit_op (cmp_op `Le) a "57" in
             (Reg (emit_op "and" lo hi), Prim Sa_types.I1)
+        | "to_le_bytes" | "to_be_bytes" ->
+            arity 0;
+            let a = eval_recv () in
+            let n = width / 8 in
+            let home = aggregate_alloc ctx n in
+            for i = 0 to n - 1 do
+              let k =
+                if mname = "to_le_bytes" then i else n - 1 - i
+              in
+              let shifted =
+                if k = 0 then a
+                else emit_op "lshr" a (string_of_int (k * 8))
+              in
+              let byte = emit_op "and" shifted "255" in
+              emit ctx
+                (Printf.sprintf "store %s+%d, %s as u8" home i
+                   byte)
+            done;
+            (Reg home, Array_ty (Prim Sa_types.U8, n))
         | "clamp" ->
             arity 2;
             let a = eval_recv () in
@@ -23558,6 +23637,65 @@ and lower_assoc_call ctx env ~expected (e : expr) tname mname args
                       (integer-to-integer and integer-to-f64 \
                       conversions are modelled)"
                      (prim_name t) (ty_name aty)))
+       | ("from_le_bytes" | "from_be_bytes"), [ arg ]
+         when is_integer_ty t ->
+           let (home, ae, n) =
+             match arg.edesc with
+             | Array_lit _ ->
+                 let (opnd, ty) =
+                   lower_expr ctx env
+                     ~expected:
+                       (Some
+                          (Array_ty
+                             (Prim Sa_types.U8, width / 8)))
+                     arg
+                 in
+                 (match ty with
+                  | Array_ty (elem, n) ->
+                      (operand_text opnd, elem, n)
+                  | _ ->
+                      err e.espan
+                        "internal: byte array literal did not \
+                         lower to an array")
+             | _ -> lower_array_value ctx env arg
+           in
+           if ae <> Prim Sa_types.U8 then
+             err e.espan
+               (Printf.sprintf
+                  "%s::%s needs a [u8; %d] argument in the \
+                   slabob subset"
+                  (prim_name t) mname (width / 8));
+           if n <> width / 8 then
+             err e.espan
+               (Printf.sprintf
+                  "%s::%s needs %d bytes in the slabob subset"
+                  (prim_name t) mname (width / 8));
+           let acc = ref "0" in
+           for k = 0 to n - 1 do
+             let idx =
+               if mname = "from_le_bytes" then k else n - 1 - k
+             in
+             let b = fresh_reg ctx in
+             emit ctx
+               (b ^ " = load " ^ home ^ "+"
+                ^ string_of_int idx ^ " as u8");
+             let z = fresh_reg ctx in
+             emit ctx (z ^ " = zext " ^ b ^ " as u64");
+             let shifted =
+               if k = 0 then z
+               else begin
+                 let sh = fresh_reg ctx in
+                 emit ctx
+                   (Printf.sprintf "%s = shl %s, %d" sh z
+                      (k * 8));
+                 sh
+               end
+             in
+             let next = fresh_reg ctx in
+             emit ctx (next ^ " = or " ^ !acc ^ ", " ^ shifted);
+             acc := next
+           done;
+           materialise !acc
        | _ ->
            err e.espan
              (Printf.sprintf
@@ -24882,6 +25020,85 @@ and lower_call ctx env ~expected (e : expr) name args =
         emit_label ctx l_end;
         (Reg home, Enum_ty res_name)
     | _ -> err e.espan "internal: malformed try_into slice"
+  end else if
+    String.length name > 18
+    && (String.sub name 0 18 = "__sla_first_chunk:"
+        || String.sub name 0 18 = "__sla_last_chunk_:")
+  then begin
+    (* first_chunk/last_chunk (mono desugar, slabob r9n):
+       the [Option] enum name rides in the call name; [Some]
+       is the slice pointer word (the tail pointer for
+       [last_chunk]) when the length is at least the array
+       length, [None] otherwise.  The element type is
+       checked against the source slice. *)
+    let is_last = String.sub name 0 18 = "__sla_last_chunk_:" in
+    let opt_name =
+      String.sub name 18 (String.length name - 18)
+    in
+    match args with
+    | [ recv ] ->
+        let el = enum_layout ctx e.espan opt_name in
+        let (_, some_disc, some_fields, _) =
+          List.find (fun (n, _, _, _) -> n = "Some") el.el_variants
+        in
+        let (some_off, want_elem, want_len) =
+          match some_fields with
+          | [ (_, Ref_ty (Array_ty (elem, n)), o) ]
+          | [ (_, Mut_ref_ty (Array_ty (elem, n)), o) ] ->
+              (o, elem, n)
+          | _ ->
+              err e.espan
+                "internal: chunk payload is not an array borrow"
+        in
+        let (ptr, len_text, elem) = slice_pair ctx env recv in
+        if elem <> want_elem then
+          err e.espan
+            (Printf.sprintf
+               "chunk element type mismatch: source slice of                 %s cannot view an array borrow of %s in the                 slabob subset"
+               (ty_name elem) (ty_name want_elem));
+        let home = aggregate_alloc ctx el.el_size in
+        let len = len_reg_of ctx len_text in
+        let fits = fresh_reg ctx in
+        emit ctx
+          (Printf.sprintf "%s = uge %s, %d" fits len want_len);
+        let l_some = fresh_label ctx "CHUNK_SOME" in
+        let l_none = fresh_label ctx "CHUNK_NONE" in
+        let l_end = fresh_label ctx "CHUNK_END" in
+        emit_terminator ctx
+          ("br " ^ fits ^ " -> " ^ l_some ^ ", " ^ l_none);
+        emit_label ctx l_some;
+        let payload_ptr =
+          if is_last then begin
+            let stride = const_elem_stride ctx e.espan elem in
+            let off = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = sub %s, %d" off len want_len);
+            let bytes = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = mul %s, %d" bytes off stride);
+            let tail = fresh_reg ctx in
+            emit ctx
+              (Printf.sprintf "%s = ptr_add %s, %s" tail ptr
+                 bytes);
+            tail
+          end
+          else ptr
+        in
+        emit ctx
+          (Printf.sprintf "store %s+%d, %s as ptr" home some_off
+             payload_ptr);
+        emit ctx
+          (Printf.sprintf "store %s+0, %Ld as i64" home some_disc);
+        emit_terminator ctx ("jmp " ^ l_end);
+        emit_label ctx l_none;
+        emit ctx
+          (Printf.sprintf "store %s+%d, 0 as u64" home some_off);
+        emit ctx
+          (Printf.sprintf "store %s+0, 0 as i64" home);
+        emit_terminator ctx ("jmp " ^ l_end);
+        emit_label ctx l_end;
+        (Reg home, Enum_ty opt_name)
+    | _ -> err e.espan "internal: malformed chunk"
   end else begin
   match List.assoc_opt name env with
   | Some (reg, Closure_ty _, _) ->
@@ -34142,8 +34359,16 @@ let lower_func_body ctx (f : func_decl) =
      | Some caps when f.fname = "main" ->
          List.iter
            (fun cap ->
-              emit ctx
-                (((cap_token_reg cap)) ^ " = assume_cap " ^ ((cap_kind_name cap)) ^ " from contract:" ^ ((cap_contract_id f.fname cap)) ^ ":" ^ string_of_int (f.fspan.line)))
+              if cap = "gpu" then
+                (* BEAR caliber: the gpu token is
+                   frontend-checked only until the SA cap
+                   contract gains [cap_gpu]; the root binds
+                   the token word, no assume node. *)
+                emit ctx
+                  ((cap_token_reg cap) ^ " = 0 as i64")
+              else
+                emit ctx
+                  (((cap_token_reg cap)) ^ " = assume_cap " ^ ((cap_kind_name cap)) ^ " from contract:" ^ ((cap_contract_id f.fname cap)) ^ ":" ^ string_of_int (f.fspan.line)))
            caps
      | _ -> ());
     (* Aggregate parameters arrive as caller home pointers and
@@ -36425,7 +36650,7 @@ let lower_program (prog : program) : string =
                        Printf.sprintf "contract %s %s line %d"
                          (cap_contract_id f.fname cap)
                          (cap_kind_name cap) f.fspan.line)
-                    caps
+                    (List.filter (fun cap -> cap <> "gpu") caps)
               | None -> [])
              @ (match f.ffails with
                 | Some _ ->
@@ -36448,7 +36673,8 @@ let lower_program (prog : program) : string =
                             Printf.sprintf "contract %s %s line %d"
                               (cap_contract_id mangled cap)
                               (cap_kind_name cap) m.fspan.line)
-                         caps
+                         (List.filter
+                            (fun cap -> cap <> "gpu") caps)
                    | None -> [])
                   @ (match m.ffails with
                      | Some _ ->
@@ -36459,6 +36685,58 @@ let lower_program (prog : program) : string =
                im.imethods
          | _ -> [])
       prog.decls;
+  (* BEAR caliber (2026-12-28): shader execution goes
+     through an extern entry holding a gpu cap token; no
+     cap, loud refusal; a GPU handle is never a raw ptr.
+     The gpu token is frontend-checked only until the SA
+     cap contract gains [cap_gpu] (warning per gpu
+     declaration, file:line).  An extern produced by an
+     imported macro expansion counts: expansion happens
+     before this pass, so its [fcaps] are what is read. *)
+  let gpu_externs =
+    List.filter_map
+      (fun d ->
+         match d with
+         | Func f
+           when f.is_proto
+                && (match f.fcaps with
+                    | Some caps -> List.mem "gpu" caps
+                    | None -> false) ->
+             Some f
+         | _ -> None)
+      prog.decls
+  in
+  List.iter
+    (fun d ->
+       match d with
+       | Func f
+         when (match f.fcaps with
+               | Some caps -> List.mem "gpu" caps
+               | None -> false) ->
+           Sla_error.warn f.fspan
+             (Printf.sprintf
+                "@capability(gpu) on `%s`: the gpu cap token \
+                 is frontend-checked only (the SA cap \
+                 contract has no cap_gpu kind yet; downgrade)"
+                f.fname);
+           if f.is_proto then begin
+             let raw_ptr_param =
+               List.exists
+                 (fun (p : param) -> p.pty = Raw_ptr)
+                 f.params
+             in
+             if raw_ptr_param || f.ret_ty = Raw_ptr then
+               err f.fspan
+                 (Printf.sprintf
+                    "extern gpu entry `%s` takes or returns a \
+                     raw ptr: a GPU handle is never a raw \
+                     ptr in the slabob subset (BEAR caliber: \
+                     shader runs via extern+cap token with \
+                     an opaque handle type)"
+                    f.fname)
+           end
+       | _ -> ())
+    prog.decls;
   (* Declaration sublanguage (BH, referee J-1): registrations
      validate against the bound kinds, shader declarations
      enter the shared top-level name table (a shader may not
@@ -36495,13 +36773,24 @@ let lower_program (prog : program) : string =
                   sh.shname);
            Hashtbl.add shader_names sh.shname ();
            Sla_sublanguage.check_shader sh;
-          Sla_error.warn sh.shspan
-            (Printf.sprintf
-               "shader `%s` is checked only: no \
-                GLSL/WGSL/SPIR-V artifact is emitted by this \
-                compiler and the declaration lowers to no SA \
-                (downgrade)"
-               sh.shname)
+           if gpu_externs = [] then
+             err sh.shspan
+               (Printf.sprintf
+                  "shader `%s` has no extern entry holding \
+                   @capability(gpu): shader execution runs \
+                   via extern+cap token and no cap is a loud \
+                   refusal in the slabob subset (BEAR \
+                   caliber; declare an extern gpu entry, a \
+                   GPU handle is never a raw ptr)"
+                  sh.shname);
+           Sla_error.warn sh.shspan
+             (Printf.sprintf
+                "shader `%s` is checked only: no \
+                 GLSL/WGSL/SPIR-V artifact is emitted by this \
+                 compiler and the declaration lowers to no SA \
+                 (downgrade; execution is the extern gpu \
+                 entry's, behind its cap token)"
+                sh.shname)
        | _ -> ())
     prog.decls;
   build_consts ctx prog;
