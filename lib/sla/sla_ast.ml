@@ -1074,7 +1074,20 @@ let simd_of_mask_name name =
     | None -> None
   else None
 
+(* Slabob R8-C/D: [AtomicUsize] and friends are a single
+   u64 slot struct injected by the parser (like the u128
+   pair); operations lower to plain load/store in the
+   frontend with an explicit race warning (no SA atomic
+   instruction is modelled yet). *)
+let atomic_prim_of_name = function
+  | "AtomicUsize" | "AtomicU64" | "AtomicIsize" | "AtomicI64" ->
+      Some Sa_types.U64
+  | "AtomicU32" | "AtomicI32" -> Some Sa_types.U32
+  | "AtomicBool" -> Some Sa_types.U8
+  | _ -> None
+
 let is_builtin_lane_ty_name name =
   name = "u128" || name = "i128"
   || simd_lane_ty name <> None
   || simd_of_mask_name name <> None
+  || atomic_prim_of_name name <> None

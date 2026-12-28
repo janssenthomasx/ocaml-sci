@@ -1042,6 +1042,21 @@ and parse_ty_primary ?(sugar_ok = true) st =
               && not (Hashtbl.mem st.enum_names name)
       then Prim Sa_types.I32
       else if name = "Self" then Struct_ty "Self"
+      else if
+        st.rattle_compat && atomic_prim_of_name name <> None
+        && not (Hashtbl.mem st.struct_names name)
+      then
+        (* slabob R8-C/D: [AtomicUsize] slot struct, injected
+           at [parse_program] exit like the SIMD lanes. *)
+        Struct_ty name
+      else if
+        st.rattle_compat && name = "Ordering"
+        && not (Hashtbl.mem st.struct_names name)
+        && not (Hashtbl.mem st.enum_names name)
+      then
+        (* slabob R8-C/D: [Ordering] is a dummy u64 tag; the
+           lowering warns that ordering is not modelled. *)
+        Prim Sa_types.U64
       else
       (match prim_of_name name with
        | Some _ when name = "ptr" -> Raw_ptr
@@ -10098,9 +10113,10 @@ let rec parse_program ?seed ?const_seed ?(seed_complete = false) toks =
           st.toks;
         !seen
       in
-      List.fold_left
-        (fun decls name ->
-           match simd_lane_ty name with
+      let decls =
+        List.fold_left
+          (fun decls name ->
+             match simd_lane_ty name with
            | None -> decls
            | Some (elem, lanes) ->
                let lane_struct sname field_ty =
@@ -10119,7 +10135,33 @@ let rec parse_program ?seed ?const_seed ?(seed_complete = false) toks =
                let mask = simd_mask_name name in
                if has_struct mask then decls
                else lane_struct mask Sa_types.U8 :: decls)
-        decls simd_names
+          decls simd_names
+      in
+      (* Slabob R8-C/D: atomic slot structs ({v: u64}, stride
+         8 in Vec<AtomicUsize>); token scan like SIMD. *)
+      let atomic_names =
+        let seen = ref [] in
+        Array.iter
+          (fun tok ->
+             match tok.Sla_lexer.kind with
+             | Sla_lexer.Ident name
+               when atomic_prim_of_name name <> None
+                    && not (List.mem name !seen) ->
+                 seen := name :: !seen
+             | _ -> ())
+          st.toks;
+        !seen
+      in
+      List.fold_left
+        (fun decls name ->
+           if has_struct name then decls
+           else
+             Struct
+               { sname = name; stparams = [];
+                 sfields = [ ("v", Prim Sa_types.U64) ];
+                 sopaque = false; sspan = Sla_error.dummy_span }
+             :: decls)
+        decls atomic_names
     end else decls
   in
   let prog = { decls } in
