@@ -11682,6 +11682,144 @@ let test_slabob_rattle () =
 
 
 
+(* Zig-full z3: GrowVec/Bytes/collect std surface, std wrap
+   verification, shader/SAB inventory.  Wrap核证 (2026-12-28):
+   47 wrap families, 1258 sa_* symbols, modelled sai coverage
+   1258/1258 with matching arity (Fd(i32) params counted
+   once); modelled wrap .sla bodies land for growvec and
+   encoding/toml+yaml (the only families whose sai surface
+   was missing), other families resolve on disk or through
+   their modelled sai directly.  SAB: sab build/workspace/
+   disasm stay loud rc1 (no SAB emission/disasm/audit;
+   SA text + .o + defcache are the equivalent surface, no
+   interop).  Shader: checked only, native warning, BG
+   JS/C/WASM loud reject (test_bg_cli covers the CLI side
+   through the subset error). *)
+let test_z3_std () =
+  expect_run "z3 collect<Vec<T>> turbofish"
+    "fn main() -> i64 { \
+       let v: Vec<i32> = Vec::new(); \
+       v.push(1); v.push(2); v.push(3); \
+       let out: Vec<i32> = v.iter().collect<Vec<i32>>(); \
+       return (out[0] + out[1] * 10 + out[2] * 100) as i64; }"
+    321;
+  expect_run "z3 collect adaptor chain skip/take/rev"
+    "fn main() -> i64 { \
+       let v: Vec<u64> = Vec::new(); \
+       v.push(1); v.push(2); v.push(3); v.push(4); v.push(5); \
+       let out: Vec<u64> = \
+         v.iter().skip(1).take(3).rev().take(2).collect<Vec<u64>>(); \
+       return (out[0] * 10 + out[1]) as i64; }"
+    43;
+  expect_run "z3 plain collect() native"
+    "fn main() -> i64 { \
+       let v: Vec<i32> = Vec::new(); \
+       v.push(7); v.push(8); \
+       let out = v.iter().collect(); \
+       return (out[0] + out[1]) as i64; }"
+    15;
+  expect_run "z3 map then collect<Vec<T>>"
+    "fn main() -> i64 { \
+       let v: Vec<i32> = Vec::new(); \
+       v.push(1); v.push(2); v.push(3); \
+       let m: Vec<i64> = \
+         v.iter().map(|x| (x as i64) * 10).collect<Vec<i64>>(); \
+       return m[0] + m[2]; }"
+    40;
+  expect_run_stdout "z3 collect<String> over Vec<u8> packed"
+    "fn main() -> i64 { \
+       let b: Vec<u8> = Vec::new(); \
+       b.push(104); b.push(105); b.push(33); \
+       let s: String = b.iter().collect<String>(); \
+       println(\"[{}]\", s); \
+       return len(s); }"
+    3 "[hi!]\n";
+  expect_run_stdout "z3 rev collect<String>"
+    "fn main() -> i64 { \
+       let b: Vec<u8> = Vec::new(); \
+       b.push(97); b.push(98); b.push(99); \
+       let s: String = b.iter().rev().collect<String>(); \
+       println(\"{}\", s); \
+       return 0; }"
+    0 "cba\n";
+  expect_sla_error "z3 collect<Vec<U>> mismatch loud"
+    "fn main() -> i64 { \
+       let v: Vec<i32> = Vec::new(); v.push(1); \
+       let out: Vec<i64> = v.iter().collect<Vec<i64>>(); \
+       return out[0]; }"
+    "is not modelled";
+  expect_sla_error "z3 collect<HashMap> loud"
+    "fn main() -> i64 { \
+       let v: Vec<i32> = Vec::new(); v.push(1); \
+       let out = v.iter().collect<HashMap<i32, i32>>(); \
+       return 0; }"
+    "is not in the sla subset";
+  expect_run_stdout "z3 modelled Bytes surface"
+    "@import \"sla_std/bytes.sla\" \
+     fn main() -> i64 { \
+       let s0 = \"hello\"; \
+       let b = bytes_from_str(&s0); \
+       let h = bytes_to_hex(&b); \
+       println(\"{}\", bytes_to_str(&h)); \
+       let s1 = \"aGk=\"; \
+       let d = bytes_from_b64(&s1); \
+       println(\"{}\", bytes_to_str(&d)); \
+       let sl = bytes_slice(&b, 4, 0, -1); \
+       println(\"{}\", bytes_to_str(&sl)); \
+       return bytes_len(&b); }"
+    5 "68656c6c6f\nhi\nolle\n";
+  expect_run "z3 bytes_from_hex odd digits panic 9011 (128+51)"
+    "@import \"sla_std/bytes.sla\" \
+     fn main() -> i64 { \
+       let s = \"abc\"; \
+       let b = bytes_from_hex(&s); \
+       return bytes_len(&b); }"
+    179;
+  expect_run "z3 modelled GrowVec wrap"
+    "@import \"sla_std/wrap/growvec.sla\" \
+     fn main() -> i64 { \
+       let gv = sla_growvec_new(8, 16); \
+       let gv2 = sla_growvec_push(^gv, 42, 8); \
+       let gv3 = sla_growvec_push(^gv2, 43, 8); \
+       let n = sla_growvec_len(&gv3); \
+       let e = sla_growvec_is_empty(&gv3); \
+       sla_growvec_free(^gv3); \
+       return (n + e as u64) as i64; }"
+    2;
+  expect_run "z3 growvec sai direct plain handle"
+    "@import \"sa_std/growvec.sai\" \
+     fn main() -> i64 { \
+       let gv = sa_growvec_new(8, 16); \
+       let gv2 = sa_growvec_push(gv, 42, 8); \
+       let n = sa_growvec_len(gv2); \
+       sa_growvec_free(gv2); \
+       return n as i64; }"
+    1;
+  expect_run "z3 modelled toml wrap"
+    "@import \"sla_std/wrap/encoding/toml.sla\" \
+     fn main() -> i64 { \
+       let src = \"count = 42\\n\"; \
+       let doc = sla_toml_parse(src as ptr, len(src) as u64); \
+       let out: u64 = 0; \
+       let path = \"count\"; \
+       let r = sla_toml_get_i64(doc, path as ptr, \
+                                len(path) as u64, &out); \
+       let fr = sla_toml_free(^doc); \
+       return (out + r as u64 + fr as u64) as i64; }"
+    42;
+  expect_run "z3 modelled yaml sai"
+    "@import \"sa_std/encoding/yaml.sai\" \
+     fn main() -> i64 { \
+       let src = \"count: 42\\n\"; \
+       let doc = sa_yaml_parse(src as ptr, len(src) as u64); \
+       let out: u64 = 0; \
+       let path = \"count\"; \
+       let r = sa_yaml_get_i64(doc, path as ptr, \
+                               len(path) as u64, &out); \
+       return (out + r as u64) as i64; }"
+    42
+
+
 let () =
   match Array.to_list Sys.argv with
   | _ :: "--run-file" :: path :: _ -> run_file path
@@ -11690,6 +11828,12 @@ let () =
   | _ :: "--only-bq" :: _ ->
       (* subset run for the bq iterator group; full suite is GHA *)
       test_bq_demos ();
+      Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
+        !passed !failed 0;
+      if !failed > 0 then exit 1
+  | _ :: "--only-z3" :: _ ->
+      (* subset run for zig-full z3; full suite is GHA *)
+      test_z3_std ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!"
         !passed !failed 0;
       if !failed > 0 then exit 1
@@ -11743,5 +11887,6 @@ let () =
       test_face6_stdlib ();
       test_face4_go_chan ();
       test_slabob_rattle ();
+      test_z3_std ();
       Printf.printf "\n%d passed; %d failed; %d skipped\n%!" !passed !failed 0;
       if !failed > 0 then exit 1

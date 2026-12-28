@@ -2980,6 +2980,16 @@ and infer_method_ty ctx subst env e recv mname args =
                  | "find" | "max" | "min" | "last" | "nth" | "next" ->
                      Some (Enum_ty (register_opt ctx elem))
                  | "collect" -> Some (Vec_ty elem)
+                 | "collect<ptr>"
+                   when elem = Prim Sa_types.U8 ->
+                     Some (Prim Sa_types.Ptr)
+                 | _ when String.length mname > 12
+                          && String.sub mname 0 12
+                             = "collect<vec_"
+                          && mname
+                             = "collect<vec_"
+                               ^ Sla_ast.ty_mangle elem ^ ">" ->
+                     Some (Vec_ty elem)
                  | "fold" ->
                      (match args with
                       | [ init; c ] -> fold_acc_ty ctx subst env init c elem
